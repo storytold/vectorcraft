@@ -185,6 +185,7 @@ pub(super) fn named_fonts_draw(t: &TextObject, lay: &TextLayout) -> bool {
 pub(super) fn settings_suit_other_fonts(t: &TextObject, lay: &TextLayout) -> bool {
     let db = FontDb::global();
     let carried = super::carried_faces(db, t);
+    let separate = t.source_spacing_in_use().is_some_and(|spacing| spacing.separate);
     // The run and font of the glyph before.
     let mut last = None;
     lay.glyphs.iter().all(|g| {
@@ -200,7 +201,7 @@ pub(super) fn settings_suit_other_fonts(t: &TextObject, lay: &TextLayout) -> boo
         }
         let Some(drawn) = db.face_by_id(g.font_id) else { return true };
         let whole = drawn.embedding() == Embedding::Whole && drawn.variations().is_empty();
-        !whole || settings_suit(st, own.as_ref(), &drawn)
+        !whole || settings_suit(st, own.as_ref(), &drawn, separate)
     })
 }
 

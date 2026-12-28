@@ -954,7 +954,7 @@ fn read_pages(
         }
         let children: Vec<Arc<Node>> = parts.iter().flat_map(|(_, v)| v.iter().cloned()).collect();
         only_text &= ai && is_only_text(&children);
-        art_boxes |= crate::pages::states_art(page);
+        art_boxes |= only_text && crate::pages::states_art(page);
         let mut right = ab.x1;
         if opts.crop == CropTo::Bounding
             && let Some(art) = shown_bounds(&children, &b.outlined_lines)
@@ -1068,6 +1068,7 @@ fn read_pages(
     warn_missing_fonts(&mut b, &doc);
     doc.fix_next_id();
     doc.reserve_ids(b.next);
+    doc.recenter_canvas();
 
     let mut warnings = b.warnings;
     warnings.extend(vectorcraft_text::FontDb::global().bind_document_file_fonts(&mut doc));

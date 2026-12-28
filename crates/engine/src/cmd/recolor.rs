@@ -547,7 +547,8 @@ impl<'a> Theme<'a> {
         }
         // A clip group's clipping path paints whole, over the art it clips: it is read in the
         // marquee as given and under the clip groups around it alone.
-        let clip_child = n.children().and_then(|c| c.first()).filter(|_| n.clips());
+        let clip_at = n.clipping_path_index();
+        let clip_child = n.clipping_path();
         if let Some(first) = clip_child {
             self.read(first, area, depth + 1);
         }
@@ -562,7 +563,7 @@ impl<'a> Theme<'a> {
             });
         }
         // A Shaper Group's original shapes, which the group keeps but does not show, are left out.
-        for (i, c) in n.children().into_iter().flatten().enumerate().skip(usize::from(clip_child.is_some())) {
+        for (i, c) in n.children().into_iter().flatten().enumerate().filter(|&(i, _)| clip_at != Some(i)) {
             if !vectorcraft_doc::hit::shaper_hides(n, i, self.scope) {
                 self.read(c, area, depth + 1);
             }
@@ -876,10 +877,10 @@ fn without_template_layers(d: &Document, n: &Node, left: &mut usize) -> Option<N
     } else {
         n.clone()
     };
-    let clip = usize::from(art.clips());
+    let clip_at = art.clipping_path_index();
     if let Some(children) = art.children_mut() {
         for (i, c) in std::mem::take(children).into_iter().enumerate() {
-            if i < clip {
+            if clip_at == Some(i) {
                 children.push(c);
             } else if !c.is_template() {
                 children.push(without_template_layers(d, &c, left).map_or(c, std::sync::Arc::new));

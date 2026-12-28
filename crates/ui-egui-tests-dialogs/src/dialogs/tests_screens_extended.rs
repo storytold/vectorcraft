@@ -529,3 +529,76 @@ fn the_preset_list_sets_the_platform_rows() {
     assert_eq!(fields(&panel)["preset"], "");
     assert_eq!(fields(&panel)["formats"], f["formats"], "Custom keeps the rows");
 }
+
+/// The labels of the options pane share one column, so the controls after them start at one edge, in Format Settings too.
+#[test]
+fn the_controls_of_the_options_pane_start_at_one_edge() {
+    let mut panel = panel(true);
+    set(&panel, "__savePreset", json!("Digital"));
+    let mut lefts = |settings: &str, controls: &[(&str, Role)]| -> Vec<f32> {
+        set(&panel, "__settings", json!(settings));
+        for _ in 0..4 {
+            panel.frame();
+        }
+        controls.iter().map(|(name, role)| panel.rect_role(name, *role).left()).collect()
+    };
+    let options = [("Export Preset:", Role::COMBO_BOX), ("Folders:", Role::COMBO_BOX), ("Preset:", Role::COMBO_BOX), ("Name:", Role::TEXT_INPUT)];
+    let pdf = [("Format:", Role::COMBO_BOX), ("PDF Preset:", Role::COMBO_BOX)];
+    let png = [("Format:", Role::COMBO_BOX), ("Anti-aliasing", Role::COMBO_BOX)];
+    for (settings, controls) in [("", &options[..]), ("pdf", &pdf[..]), ("png", &png[..])] {
+        let lefts = lefts(settings, controls);
+        let first = lefts[0];
+        for left in &lefts[1..] {
+            assert!((left - first).abs() <= 0.5, "{settings:?}: {controls:?} start at {lefts:?}");
+        }
+    }
+}
+
+/// The options stand beside the items in a wide window and under them, inside the window, in a narrow one.
+#[test]
+fn the_options_go_under_the_items_in_a_narrow_window() {
+    let widths = [(1100.0, true), (480.0, false), (420.0, false)];
+    for (extended, (width, beside)) in [true, false].into_iter().flat_map(|extended| widths.map(|at| (extended, at))) {
+        let mut panel = panel(extended);
+        panel.exact_window(egui::vec2(width, 1000.0));
+        for _ in 0..10 {
+            panel.frame();
+        }
+        let items = panel.rect_role("Filename Pattern", Role::TEXT_INPUT);
+        let (name, role) = if extended { ("Export Preset:", Role::COMBO_BOX) } else { ("Export to:", Role::TEXT_INPUT) };
+        let options = panel.rect_role(name, role);
+        assert!(options.left() >= 0.0 && options.right() <= width, "{options:?} is inside the {width} pt window");
+        assert_eq!(options.left() >= items.right(), beside, "{options:?} beside {items:?} at {width} pt");
+        assert_eq!(options.top() >= items.bottom(), !beside, "{options:?} under {items:?} at {width} pt");
+        let clear = panel.painted_runs("Clear Selection");
+        assert!(clear.iter().any(|(rect, clip, elided)| !elided && clip.contains_rect(*rect)), "Clear Selection is whole at {width} pt: {clear:?}");
+        assert!(is_whole(&panel, "Prefix:", Role::TEXT_INPUT), "the Prefix field is whole at {width} pt");
+        let [bleed, fill] = ["Include Bleed", "Include Artboard Fill"].map(|caption| panel.painted(caption)[0].height());
+        assert!((fill - bleed).abs() < 1.0, "Include Artboard Fill is on one line at {width} pt: {fill} and {bleed}");
+    }
+}
+
+/// Whether the control of `role` named `name` shows with no part cut.
+fn is_whole(panel: &Panel, name: &str, role: Role) -> bool {
+    let whole = panel.rect_role(name, role);
+    panel.seen_rect_role(name, role).is_some_and(|seen| (seen.size() - whole.size()).length() < 1.0)
+}
+
+/// In a small window the dialog scrolls down to the last of the options, the Save button of a new preset.
+#[test]
+fn a_small_window_scrolls_to_the_last_option() {
+    for extended in [true, false] {
+        let mut panel = panel(extended);
+        set(&panel, "__savePreset", json!("Digital"));
+        panel.exact_window(egui::vec2(420.0, 360.0));
+        for _ in 0..10 {
+            panel.frame();
+        }
+        assert!(!is_whole(&panel, "Save", Role::BUTTON), "Save is below the window, more options {extended}");
+        panel.reveal("Save");
+        for _ in 0..10 {
+            panel.frame();
+        }
+        assert!(is_whole(&panel, "Save", Role::BUTTON), "the dialog scrolls to Save, more options {extended}");
+    }
+}

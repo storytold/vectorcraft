@@ -13065,7 +13065,7 @@ arrowhead	Target	Måltavla
 @msg	the byte offset of a {_1} must be a multiple of {size}	byteförskjutningen för en {_1} måste vara en multipel av {size}
 @msg	the character at byte {start} is not drawn: it falls before its path's start	tecknet vid byte {start} ritas inte: det hamnar före banans början
 @msg	the circle is too small to draw at these coordinates	cirkeln är för liten för att ritas vid dessa koordinater
-@msg	the clipping path stays at the bottom of its clip group; release the clipping mask first	urklippsbanan stannar längst ned i sin klippgrupp; släpp klippmasken först
+@msg	the clipping path stays in its clip group; release the clipping mask first	urklippsbanan stannar i sin klippgrupp; släpp klippmasken först
 	The color settings changed. Reopen this dialog to continue.	Färginställningarna har ändrats. Öppna dialogrutan igen för att fortsätta.
 @msg	the combined layers don't fit the canvas	de kombinerade lagren får inte plats på arbetsytan
 @msg	the command gave no name	kommandot angav inget namn

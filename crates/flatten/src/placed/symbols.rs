@@ -1106,6 +1106,7 @@ mod tests {
             clip: false,
             preview: true,
             dim_images: None,
+            dim_all_art: false,
         };
         let layer = Node::new(d.alloc_id(), kind);
         symbol(&mut d, "Panel", layer);

@@ -2,6 +2,7 @@
 
 use std::cell::OnceCell;
 use std::collections::{BTreeSet, HashSet};
+use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
 use vectorcraft_addons::packaging::roles::{ROLES_KEY, Role};
@@ -17,6 +18,14 @@ use vectorcraft_tools::distort::perspective;
 use super::super::super::textstyles::{NORMAL_CHAR, NORMAL_PARA};
 use super::{Brushes, Defs, Ref, Res, Source, Used, appearance_filter_names, node_filter_names};
 
+/// A copy of `doc` for a file or the clipboard, with `layers`, which hold some of its objects, in
+/// place of its own, and with only the resources those objects use ([`with_used_resources`]).
+pub(in crate::cmd) fn cut_to_layers(doc: &Document, layers: Vec<Arc<Node>>) -> Document {
+    let mut d = doc.clone();
+    d.layers = layers;
+    with_used_resources(d)
+}
+
 /// `d` with only the resources that the objects on its layers use, including paragraph sets and
 /// SVG filters. The saved selections, collected assets, variables and data sets
 /// keep what is about those objects. The saved views, the materials and Repeater styles in the
@@ -24,7 +33,7 @@ use super::{Brushes, Defs, Ref, Res, Source, Used, appearance_filter_names, node
 /// plug-ins and other apps are left out. The Default Graphic Style and the Normal text styles stay
 /// with the resources they use. The settings that decide how the objects are drawn stay too.
 /// A save leaves out the images that nothing in the document shows.
-pub(in crate::cmd) fn with_used_resources(mut d: Document) -> Document {
+fn with_used_resources(mut d: Document) -> Document {
     let held = drop_other_records(&mut d);
     let library = OnceCell::new();
     // An open path in brush art can use a fill that is hidden now.
@@ -37,14 +46,15 @@ pub(in crate::cmd) fn with_used_resources(mut d: Document) -> Document {
 
     let bases: VariantBases = d.variant_bases().into_iter().filter(|(name, of)| used.has(Res::Symbol, name) && !used.has(Res::Symbol, of)).collect();
     let stores_brushes = d.unknown.contains_key(vectorcraft_brush::DOC_KEY);
-    d.unknown = used_records(&d.unknown, &used, &brushes, &held).into();
-    d.symbols.retain(|s| used.has(Res::Symbol, &s.name));
-    d.patterns.retain(|p| used.has(Res::Pattern, &p.name));
-    d.graph_designs.retain(|g| used.has(Res::GraphDesign, &g.name));
     // A linked image that shows its preview, as while its file is missing, can have a plate of any
     // spot ink.
     let plates_unknown = d.images.iter().any(|(key, blob)| blob.is_proxy() && used.has(Res::Image, key));
     let keeps = |w: &Swatch| used.keeps(w) || plates_unknown && w.spot;
+    let swatches: HashSet<String> = d.swatches_iter().filter(|w| keeps(w)).map(|w| w.name.clone()).collect();
+    d.unknown = used_records(&d.unknown, &used, &brushes, &swatches, &held).into();
+    d.symbols.retain(|s| used.has(Res::Symbol, &s.name));
+    d.patterns.retain(|p| used.has(Res::Pattern, &p.name));
+    d.graph_designs.retain(|g| used.has(Res::GraphDesign, &g.name));
     d.swatches = d.swatches.iter().filter(|w| keeps(w)).cloned().collect::<Vec<_>>().into();
     let mut groups = d.swatch_groups.to_vec();
     groups.iter_mut().for_each(|g| g.swatches.retain(keeps));
@@ -134,8 +144,14 @@ fn drop_other_records(d: &mut Document) -> HashSet<NodeId> {
 
 /// The entries of `records` ([`Document::unknown`]) for the resources `used`, the perspective grid,
 /// and the Symbol Set Densities for the objects in `held`. A symbol variant keeps its link when
-/// its base symbol is used too. `brushes` are the brushes used.
-fn used_records(records: &Map<String, Value>, used: &Used, brushes: &[Brush], held: &HashSet<NodeId>) -> Map<String, Value> {
+/// its base symbol is used too. `brushes` are the brushes used, and `swatches` names the swatches kept.
+fn used_records(
+    records: &Map<String, Value>,
+    used: &Used,
+    brushes: &[Brush],
+    swatches: &HashSet<String>,
+    held: &HashSet<NodeId>,
+) -> Map<String, Value> {
     let entries = |value: &Value, keep: &dyn Fn(&str, &Value) -> bool| {
         let kept: Map<String, Value> =
             value.as_object()?.iter().filter(|(name, v)| keep(name, v)).map(|(name, v)| (name.clone(), v.clone())).collect();
@@ -160,11 +176,11 @@ fn used_records(records: &Map<String, Value>, used: &Used, brushes: &[Brush], he
         }
         vectorcraft_brush::CURRENT_KEY => names(Res::Brush, Some(value)).then(|| value.clone()),
         vectorcraft_brush::SEED_NAMES => entries(value, &|name, _| used.has(Res::Brush, name)),
-        // Dropping the table can give a used swatch a role by its default name.
+        // Dropping the table can give a swatch that stays a role by its default name.
         ROLES_KEY => {
-            let table = value.as_object()?;
-            (table.values().any(|swatch| names(Res::Swatch, Some(swatch))) || Role::ALL.into_iter().any(|role| used.has(Res::Swatch, role.name())))
-                .then(|| value.clone())
+            let stays = |name: &str| used.has(Res::Swatch, name) || swatches.contains(name);
+            let named = value.as_object()?.values().filter_map(Value::as_str).any(stays);
+            (named || Role::ALL.into_iter().map(Role::name).any(stays)).then(|| value.clone())
         }
         Document::SYMBOL_SET_DENSITY_KEY => entries(value, &|id, _| id.parse::<u64>().is_ok_and(|id| held.contains(&NodeId(id)))),
         perspective::DOC_KEY => Some(value.clone()),
@@ -274,7 +290,6 @@ impl NamedSets {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
-    use std::sync::Arc;
 
     use craft_geom::{Affine, PathData, Point, SubPath};
     use vectorcraft_color::{Color, SwatchGroup};
@@ -663,7 +678,31 @@ mod tests {
         assert!(super::super::Clipboard::gather(&d, vec![n]).swatches.is_empty());
     }
 
-    /// The preview of a linked image doesn't tell which spot plates the file has.
+    /// A plug-in that paints can name a pattern that its settings don't, so all of them stay with it. One
+    /// that only shapes keeps none.
+    #[test]
+    fn a_plug_in_effect_that_paints_keeps_every_swatch_and_pattern() {
+        for (id, paints) in [("test.cutout.paints", true), ("test.cutout.shapes", false)] {
+            let declared = if paints { r#","api":2,"paintOutput":true"# } else { "" };
+            let manifest = format!(r#"{{"id":"{id}","name":"Test {id}","version":"1","kind":"effect"{declared},"params":{{}}}}"#);
+            let module = wat::parse_str(vectorcraft_plugins::wat::returning(&manifest, r#"{"objects":[]}"#)).unwrap();
+            vectorcraft_plugins::registry::install_bytes(&module).unwrap();
+            let mut n = filled(2, Paint::None);
+            n.appearance.effects.push(Effect { id: vectorcraft_plugins::effect::effect_id(id), params: json!({}), visible: true });
+            let mut d = doc_of(vec![n]);
+            d.patterns.push(PatternDef::new("Checks", vec![Arc::new(filled(3, linked("Tile ink")))]));
+            d.swatches = ["Tile ink", "Other ink"].map(ink).to_vec().into();
+
+            let d = with_used_resources(d);
+            vectorcraft_plugins::registry::remove(id);
+            let (patterns, swatches): (&[&str], &[&str]) = if paints { (&["Checks"], &["Tile ink", "Other ink"]) } else { (&[], &[]) };
+            assert_eq!(names(&d.patterns, |p| &p.name), patterns, "{id}");
+            assert_eq!(names(&d.swatches, |w| &w.name), swatches, "{id}");
+        }
+    }
+
+    /// The preview of a linked image doesn't tell which spot plates the file has. The packaging roles stay
+    /// with the swatches kept for it.
     #[test]
     fn spot_swatches_stay_with_an_image_that_shows_its_preview() {
         for preview in [true, false] {
@@ -675,9 +714,14 @@ mod tests {
                 ImageObject { key: "plates".into(), width: 1, height: 1, xf: Affine::IDENTITY, link, placement: Default::default(), pixels: None };
             let mut d = doc_of(vec![Node::new(NodeId(2), NodeKind::Image(Box::new(image)))]);
             d.images.insert("plates".into(), blob);
-            d.swatches = vec![Swatch { spot: true, ..ink("Spot") }, ink("Process")].into();
-            let kept: &[&str] = if preview { &["Spot"] } else { &[] };
-            assert_eq!(names(&with_used_resources(d).swatches, |w| &w.name), kept);
+            let cut = Role::Cut.name();
+            d.swatches = vec![Swatch { spot: true, ..ink("Spot") }, Swatch { spot: true, ..ink(cut) }, ink("Process")].into();
+            let roles = json!({(Role::Cut.id()): "Knife"});
+            d.unknown.insert(ROLES_KEY.into(), roles.clone());
+            let kept: &[&str] = if preview { &["Spot", cut] } else { &[] };
+            let d = with_used_resources(d);
+            assert_eq!(names(&d.swatches, |w| &w.name), kept);
+            assert_eq!(d.unknown.get(ROLES_KEY), preview.then_some(&roles));
         }
     }
 

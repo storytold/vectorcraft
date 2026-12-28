@@ -1733,10 +1733,12 @@ impl Writer<'_> {
 
     /// The blend modes in the members of a container, with the brush tile rule for those members.
     fn blends_in_members(&self, n: &Node, children: &[Arc<Node>], live: bool) -> BlendsInside {
-        let clips = n.clips();
-        // The guides in it are not written. A clipping path can be one, and stays the first member.
+        let clip = if n.clips() { vectorcraft_doc::clipping_path_in(children) } else { None };
+        // The guides in it are not written. A clipping path can be one, and stays.
         let in_file: Vec<Arc<Node>> =
-            children.iter().enumerate().filter(|(i, c)| !c.is_guide() || (clips && *i == 0)).map(|(_, c)| c.clone()).collect();
+            children.iter().enumerate().filter(|(i, c)| !c.is_guide() || clip == Some(*i)).map(|(_, c)| c.clone()).collect();
+        // Its place among those written.
+        let clip = clip.map(|at| children.iter().take(at).filter(|c| !c.is_guide()).count());
         let written = Node::children_blend(&in_file, &mut |c| self.blends_of(c).written);
         let mut found = BlendsInside { any: false, written, sole: None, knockout: false, masked: false };
         if !written {
@@ -1750,7 +1752,7 @@ impl Writer<'_> {
             if live { inner.written } else { inner.any }
         };
         let paints = |(i, c): &(usize, &Arc<Node>)| {
-            if clips && *i == 0 {
+            if clip == Some(*i) {
                 let paint = c.clip_paint();
                 return paint.background.is_some() || paint.fill.is_some() || paint.stroke.is_some();
             }
@@ -4170,13 +4172,12 @@ fn knockout_import(w: &Writer, n: &Node, min_extent: f64) -> (bool, bool) {
         NodeKind::Group { children, clip } | NodeKind::Layer { children, clip, .. } => {
             let mut opaque_members = true;
             let mut survivors = 0;
-            let (clipping, members) = if *clip {
-                let Some((first, rest)) = children.split_first() else { return (false, false) };
-                (Some(first), rest)
-            } else {
-                (None, children.as_slice())
-            };
-            for c in members.iter().filter(|c| c.visible) {
+            let clip_at = if *clip { vectorcraft_doc::clipping_path_in(children) } else { None };
+            if *clip && clip_at.is_none() {
+                return (false, false);
+            }
+            let clipping = clip_at.and_then(|at| children.get(at));
+            for (_, c) in children.iter().enumerate().filter(|(i, c)| c.visible && clip_at != Some(*i)) {
                 let (safe, survives) = knockout_import(w, c, min_extent);
                 opaque_members &= c.opacity >= 1.0 && safe;
                 survivors += usize::from(survives);

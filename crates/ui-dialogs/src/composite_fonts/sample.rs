@@ -15,12 +15,15 @@
 //! <https://help.adobe.com/archive/en_US/illustrator/cs4/illustrator_cs4_help.pdf#page=352>,
 //! <https://web.archive.org/web/20220911143322/https://helpx.adobe.com/pdf/cs6/illustrator_reference.pdf#page=348>.
 
+use craft::behavior::ColumnWidth;
 use craft::theme::Srgba;
 use craft::ui::buttons::ToggleButton;
 use craft::ui::choice::Swatch;
 use craft::ui::contract::{Bind, Entry, Props as _, Show as _, ShowContainer as _};
-use craft::ui::display::{Picture, PictureSize, Text};
-use craft::ui::layout_components::{Row, Stack};
+use craft::ui::display::{Picture, PictureSize};
+use craft::ui::form::Field;
+use craft::ui::layout::CellAlign;
+use craft::ui::layout_components::{Grid, Row, Stack};
 use craft::ui::list::{ThumbAspect, ThumbSize};
 use craft::ui::pickers::Select;
 use craft::ui::primitives::Revision;
@@ -51,6 +54,9 @@ const INSET: f64 = 12.0;
 
 /// How wide the sample is rendered, in points.
 const WIDTH: f32 = 720.0;
+
+/// The columns of the sample's area: the picture, and the marks with Zoom, each as wide as its content.
+const BESIDE: [ColumnWidth; 2] = [ColumnWidth::Content, ColumnWidth::Content];
 
 /// The key the sample's picture is stored under; its revision says when the image changed.
 const PICTURE_KEY: u64 = 0;
@@ -294,7 +300,7 @@ thread_local! {
 }
 
 /// Show Sample's area under the table: the sample of `f` with the marks `fields` show, then a swatch
-/// and a toggle for each mark and Zoom beside it. Zoom writes live proposals into `fields`, restores
+/// and a toggle for each mark and Zoom beside it, or under it in a narrow window. Zoom writes live proposals into `fields`, restores
 /// its opening percentage on cancellation and preserves a later automation edit.
 pub fn show(ui: &mut Ui, fields: &mut Map<String, Value>, f: &CompositeFont) {
     let zoom_now = zoom(fields);
@@ -313,7 +319,7 @@ pub fn show(ui: &mut Ui, fields: &mut Map<String, Value>, f: &CompositeFont) {
     ));
     let render = || image(f, zoom_now, &marks, ppp, ink);
     let entries: Vec<Entry<u64>> = ZOOMS.iter().map(|z| Entry::new(*z, format!("{z}%"))).collect();
-    Row::new().show(ui, |ui, _| {
+    Grid::new(&BESIDE).cells(CellAlign::Top).show(ui, |ui, _| {
         Picture::new(tl!("Sample"), PICTURE_KEY, render)
             .revision(revision)
             .aspect(ThumbAspect::new(WIDTH as u16, HEIGHT as u16))
@@ -329,8 +335,7 @@ pub fn show(ui: &mut Ui, fields: &mut Map<String, Value>, f: &CompositeFont) {
                     }
                 });
             }
-            Row::new().id_salt("zoom").show(ui, |ui, _| {
-                Text::new(tl!("Zoom")).show(ui);
+            Field::new(tl!("Zoom")).id_salt("zoom").show(ui, |ui, _| {
                 let mut chosen_zoom = zoom_now;
                 Select::new(tl!("Zoom"), Bind::bound(&mut chosen_zoom), &entries).show(ui);
                 if chosen_zoom != zoom_now {

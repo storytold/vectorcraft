@@ -279,7 +279,7 @@ All 57 approximated Photoshop-style raster filters are available. The Effect Gal
 - an interaction-fidelity pass covering every tool's modifiers and small behaviours;
 - the rest of 3D and Materials (Adobe Substance materials, ray-traced rendering, exact visibility in the shaded view, and gradients, patterns and mapped graphics in the Rendered mode; material libraries and the base material's Roughness and Metallic are built; see [docs/three-d.md](docs/three-d.md));
 - type core still needs automatic hyphenation without a Language pack for some languages;
-- advanced type still needs a dialog for custom Mojikumi settings and support for `.mjk` files;
+- advanced type still needs the rest of Retype recognition;
 - remaining scripting compatibility and advanced workflow coverage; text, visibility, image and graph variables, CSV/TSV data set import and Actions Batch data set sources already exist. Direct workbook import and dedicated print-merge layout remain open ([#6029](https://github.com/storytold/vectorcraft/issues/6029));
 - Turntable views. Generative AI works through an ArtCraft account: [target-app-parity.md](docs/target-app-parity.md#parity-area-generative-ai-text-to-vector-generative-recolor-shape-fill-concept-to-vector-prompt-to-edit-rewrite-text) lists what is there and what VectorCraft leaves out.
 

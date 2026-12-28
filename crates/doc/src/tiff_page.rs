@@ -4,13 +4,13 @@
 use std::collections::HashSet;
 
 /// Most directories the search lists, those of the main chain and their SubIFDs together.
-const MAX_DIRECTORIES: usize = 10_000;
+pub(crate) const MAX_DIRECTORIES: usize = 10_000;
 /// Most entries a directory may have.
-const MAX_ENTRIES: u64 = u16::MAX as u64;
+pub(crate) const MAX_ENTRIES: u64 = u16::MAX as u64;
 /// How deep SubIFDs are followed.
 const MAX_SUB_DEPTH: usize = 4;
 /// Most SubIFDs followed for one directory.
-const MAX_SUB_IFDS: u64 = 256;
+pub(crate) const MAX_SUB_IFDS: u64 = 256;
 
 /// The image of a TIFF that the file is shown as ([`shown_page`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -207,7 +207,7 @@ impl<'a> Search<'a> {
 }
 
 /// The bytes one value of field type `ty` takes; `None` for unknown types.
-fn type_size(ty: u16) -> Option<u64> {
+pub(crate) fn type_size(ty: u16) -> Option<u64> {
     match ty {
         1 | 2 | 6 | 7 => Some(1),
         3 | 8 => Some(2),

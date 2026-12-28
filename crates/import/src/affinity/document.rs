@@ -94,6 +94,7 @@ impl Builder {
         if self.doc.artboards.is_empty() {
             return Err(err("the Affinity document has no page with a size"));
         }
+        self.doc.recenter_canvas();
         // Master pages are behind everything on the pages that show them.
         let mut masters = std::mem::take(&mut self.masters);
         masters.sort_by_key(|(m, _)| *m);

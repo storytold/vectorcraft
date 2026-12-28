@@ -242,7 +242,7 @@ fn type_gives_font_properties() {
     assert!(prop(&r, "background-color").is_none() && r.unsupported.is_none());
 }
 
-/// Turned characters leave the thickness and place of their underline to the reader, as in SVG export.
+/// CSS for turned characters omits underline thickness and position.
 #[test]
 fn turned_type_gives_no_thickness_or_place_of_its_line() {
     for (rotation, given) in [(0.0, true), (30.0, false)] {
@@ -514,6 +514,54 @@ fn shadows_and_unsupported_art() {
     assert_eq!(r.image.as_deref(), Some("path.png"));
     assert_eq!(prop(&r, "background-image"), Some("url(path.png)"));
     assert!(prop(&r, "background-color").is_none());
+}
+
+/// A shadow before a blur is a `box-shadow`, which the filter blurs, and one after it is cast from the
+/// blurred art by the filter. An Inner Glow after a blur follows the blurred edge, which CSS can't.
+#[test]
+fn effects_are_written_in_the_listed_order() {
+    let blur = || Effect { id: "blur.gaussian".into(), params: serde_json::json!({"radius": 6}), visible: true };
+    let shadow = || Effect { id: "stylize.dropShadow".into(), params: serde_json::json!({"x": 2, "y": 3, "blur": 4, "opacity": 50}), visible: true };
+    let glow = || Effect { id: "stylize.innerGlow".into(), params: serde_json::json!({"blur": 4, "opacity": 100}), visible: true };
+    let rule = |effects: Vec<Effect>| {
+        let mut d = doc();
+        let mut n = rect(&mut d, (0.0, 0.0, 50.0, 50.0), 0.0);
+        n.appearance.effects = effects;
+        let id = add(&mut d, n);
+        one(&d, id, &CssOptions::default())
+    };
+    let boxed = Some("2px 3px 4px rgba(0, 0, 0, 0.5)");
+    let cast = "drop-shadow(2px 3px 2px rgba(0, 0, 0, 0.5))";
+    let r = rule(vec![shadow(), blur()]);
+    assert_eq!((prop(&r, "box-shadow"), prop(&r, "filter")), (boxed, Some("blur(3px)")));
+    let r = rule(vec![blur(), shadow()]);
+    assert_eq!((prop(&r, "box-shadow"), prop(&r, "filter")), (None, Some(format!("blur(3px) {cast}").as_str())));
+    let mut zero_blur = blur();
+    zero_blur.params["radius"] = 0.into();
+    let r = rule(vec![zero_blur, shadow()]);
+    assert_eq!((prop(&r, "box-shadow"), prop(&r, "filter")), (boxed, Some("blur(0)")));
+    assert!(r.unsupported.is_none(), "{r:?}");
+    let r = rule(vec![shadow(), blur(), shadow(), blur()]);
+    assert_eq!((prop(&r, "box-shadow"), prop(&r, "filter")), (boxed, Some(format!("blur(3px) {cast} blur(3px)").as_str())));
+    assert!(r.unsupported.is_none(), "{r:?}");
+    let r = rule(vec![glow(), blur()]);
+    assert!(prop(&r, "box-shadow").is_some_and(|s| s.starts_with("inset ")) && r.unsupported.is_none(), "{r:?}");
+    let r = rule(vec![blur(), glow()]);
+    assert!(prop(&r, "box-shadow").is_none() && r.unsupported.is_some(), "{r:?}");
+    let mut clear = glow();
+    clear.params["opacity"] = 0.into();
+    let r = rule(vec![blur(), clear]);
+    assert_eq!(prop(&r, "filter"), Some("blur(3px)"));
+    assert!(prop(&r, "box-shadow").is_none() && r.unsupported.is_none(), "{r:?}");
+    // An Outer Glow falls from the whole shape of blurred art, which `drop-shadow()` does not.
+    let outer =
+        || Effect { id: "stylize.outerGlow".into(), params: serde_json::json!({"color": "#ff0000", "blur": 4, "opacity": 100}), visible: true };
+    let r = rule(vec![blur(), outer()]);
+    assert!(prop(&r, "filter").is_some_and(|f| f.contains("drop-shadow(0 0 2px")) && r.unsupported.is_some(), "{r:?}");
+    assert!(rule(vec![outer(), blur()]).unsupported.is_none());
+    let mut clear = outer();
+    clear.params["opacity"] = 0.into();
+    assert!(rule(vec![blur(), clear]).unsupported.is_none(), "a glow that paints nothing");
 }
 
 /// The rule of a rasterized symbol instance has the box of its symbol's art.

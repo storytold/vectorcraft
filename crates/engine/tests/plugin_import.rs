@@ -483,6 +483,189 @@ fn a_file_past_the_input_limit_is_refused() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The manifest of an importer `id` reading files of extension `ext` in parts.
+fn in_parts(id: &str, ext: &str) -> String {
+    format!(r#"{{"id":"{id}","name":"Test {id}","version":"1","kind":"importer","api":10,"extensions":["{ext}"],"readsParts":true}}"#)
+}
+
+/// A file at `path` holding `head`, then zeros up to `at`, where [`RECT`] is.
+fn sparse(path: &std::path::Path, head: &[u8], at: u64) {
+    use std::io::{Seek as _, SeekFrom, Write as _};
+    let mut file = std::fs::File::create(path).unwrap();
+    file.write_all(head).unwrap();
+    file.seek(SeekFrom::Start(at)).unwrap();
+    file.write_all(RECT.as_bytes()).unwrap();
+}
+
+/// A file that changes after the importer's last read opens nothing, though every read succeeded.
+#[test]
+fn a_change_after_the_last_import_read_prevents_opening() {
+    use std::io::Write as _;
+    use std::rc::Rc;
+    use vectorcraft_doc::cancel::{CancelToken, ProgressSink, scope};
+    use vectorcraft_doc::source::{HEAD, READ_STEP, SourceError};
+
+    let mut s = Session::new();
+    let dir = tmp_dir("parts-changed");
+    let path = dir.join("drawing.vcpartchange");
+    let len = 1 << 20;
+    let mut bytes = vec![b' '; HEAD + len + 1];
+    bytes[HEAD..HEAD + RECT.len()].copy_from_slice(RECT.as_bytes());
+    std::fs::write(&path, &bytes).unwrap();
+    install(&mut s, &tpl::returning_part(&in_parts("test.parts.changed", "vcpartchange"), "", HEAD as u64, len));
+    let changed = path.clone();
+    let sink: ProgressSink = Rc::new(move |done, total, what| {
+        // The prefix is too short to report progress. The importer reads one range,
+        // and its report comes after that range has been read.
+        if what == READ_STEP && done < total {
+            std::fs::OpenOptions::new().append(true).open(&changed).unwrap().write_all(b"x").unwrap();
+        }
+    });
+    let e = scope(&CancelToken::new(), Some(sink), || {
+        s.execute("document.open", &json!({"path": path_of(&path), "importer": "plugin.test.parts.changed"}))
+    })
+    .unwrap_err();
+    assert_eq!(e.to_string(), SourceError::Changed.to_string());
+    assert!(s.documents().is_empty());
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), bytes.len() as u64 + 1);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A script reads no file past the input limit, also with an importer that reads it in parts, named or
+/// chosen by the extension.
+#[test]
+fn scripted_open_refuses_a_large_file_even_when_the_importer_reads_in_parts() {
+    let mut s = Session::new();
+    let dir = tmp_dir("parts-script");
+    s.attach_script_data(dir.join("settings/Script Data"));
+    let at = vectorcraft_plugins::import::MAX_INPUT_BYTES as u64 + 7;
+    let path = dir.join("big.vcpartscript");
+    // No built-in format has this start or extension, so app.open chooses the importer.
+    sparse(&path, b"TSS", at);
+    install(&mut s, &tpl::returning_part(&in_parts("test.parts.script", "vcpartscript"), "", at, RECT.len()));
+    let script = dir.join("main.jsx");
+    let quoted = serde_json::to_string(&path_of(&path)).unwrap();
+    let params = json!({"path": path_of(&script)});
+    std::fs::write(&script, format!("Folder.userData; vc.run('document.open', {{path: {quoted}, importer: 'plugin.test.parts.script'}});")).unwrap();
+    let e = s.execute("script.run", &params).unwrap_err().to_string();
+    assert!(e.contains(&vectorcraft_plugins::import::too_large().to_string()), "{e}");
+    assert!(s.documents().is_empty());
+
+    std::fs::write(&script, format!("Folder.userData; app.open(new File({quoted}));")).unwrap();
+    let e = s.execute("script.run", &params).unwrap_err().to_string();
+    assert!(e.contains(&vectorcraft_plugins::import::too_large().to_string()), "{e}");
+    assert!(s.documents().is_empty());
+
+    let opened = s.execute("document.open", &json!({"path": path_of(&path), "importer": "plugin.test.parts.script"})).unwrap();
+    assert_eq!(opened["format"], "plugin.test.parts.script");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// An importer that reads its file in parts opens a file at a path past the input limit, by its
+/// extension or named. The limit applies to the same file given as data.
+#[test]
+fn a_file_read_in_parts_may_be_past_the_input_limit() {
+    let dir = tmp_dir("parts");
+    let mut s = Session::new();
+    let max = vectorcraft_plugins::import::MAX_INPUT_BYTES;
+    let at = max as u64 + 7;
+    let entry = install(&mut s, &tpl::returning_part(&in_parts("test.parts", "tsn"), "", at, RECT.len()));
+    assert_eq!((&entry["readsParts"], &entry["api"], &entry["permissions"]), (&json!(true), &json!(10), &json!(["import.read"])));
+    let listed = s.execute("plugin.info", &json!({"id": "test.parts"})).unwrap();
+    assert_eq!(listed["readsParts"], json!(true));
+    let path = dir.join("big.tsn");
+    sparse(&path, b"TSN", at);
+    for (count, extra) in [(1, json!({})), (2, json!({"importer": "plugin.test.parts"}))] {
+        let mut p = json!({"path": path_of(&path)});
+        p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        assert_eq!(s.execute("document.open", &p).unwrap()["format"], "plugin.test.parts");
+        assert_eq!((s.documents().len(), objects(&s), artboard(&s)), (count, 1, (10.0, 20.0, 110.0, 70.0)));
+    }
+    let e = open(&mut s, "big.tsn", &vec![0; max + 1], json!({})).unwrap_err();
+    assert!(e.to_string().contains("larger than"), "{e}");
+    assert_eq!(s.documents().len(), 2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A file whose built-in format shows only past its first bytes opens as that format though an importer
+/// that reads in parts lists its extension. A template is never handed to such an importer.
+#[test]
+fn an_importer_that_reads_in_parts_leaves_built_in_files_alone() {
+    let dir = tmp_dir("partsbuiltin");
+    let mut s = Session::new();
+    install(&mut s, &tpl::returning_part(&in_parts("test.partsbuiltin", "tsq"), "", 0, RECT.len()));
+    let line = b"@PJL COMMENT a job line of some length\r\n";
+    let lines = vectorcraft_doc::source::HEAD / line.len() + 1;
+    let plot = [&b"\x1b%-12345X"[..], &line.repeat(lines), b"\x1bE\x1b%0BIN;SP1;PD100,0;"].concat();
+    let path = dir.join("plot.tsq");
+    std::fs::write(&path, &plot).unwrap();
+    let r = s.execute("document.open", &json!({"path": path_of(&path)})).unwrap();
+    assert_eq!(r["format"], "hpgl");
+
+    let path = dir.join("art.tsq");
+    std::fs::write(&path, RECT).unwrap();
+    s.execute("file.newFromTemplate", &json!({"path": path_of(&path)})).unwrap_err();
+    assert_eq!(s.documents().len(), 1);
+    let r = s.execute("document.open", &json!({"path": path_of(&path)})).unwrap();
+    assert_eq!(r["format"], "plugin.test.partsbuiltin");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A file that starts as a ZIP archive goes to such an importer from disk only when it is named: what
+/// an archive holds is known at its end. A short file, and one given as data, open either way.
+#[test]
+fn an_archive_is_read_in_parts_by_a_named_importer() {
+    let dir = tmp_dir("partszip");
+    let mut s = Session::new();
+    let max = vectorcraft_plugins::import::MAX_INPUT_BYTES as u64;
+    install(&mut s, &tpl::returning_part(&in_parts("test.partszip", "tsz"), "", max + 7, RECT.len()));
+    let path = dir.join("big.tsz");
+    sparse(&path, b"PK\x03\x04", max + 7);
+    let e = s.execute("document.open", &json!({"path": path_of(&path)})).unwrap_err();
+    assert!(e.to_string().contains("larger than"), "{e}");
+    s.execute("document.open", &json!({"path": path_of(&path), "importer": "plugin.test.partszip"})).unwrap();
+    assert_eq!(artboard(&s), (10.0, 20.0, 110.0, 70.0));
+
+    install(&mut s, &tpl::returning_part(&in_parts("test.partsshort", "tsy"), "", 4, RECT.len()));
+    let path = dir.join("small.tsy");
+    let bytes = [b"PK\x03\x04", RECT.as_bytes()].concat();
+    std::fs::write(&path, &bytes).unwrap();
+    s.execute("document.open", &json!({"path": path_of(&path)})).unwrap();
+    open(&mut s, "small.tsy", &bytes, json!({})).unwrap();
+    assert_eq!(s.documents().len(), 3);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Without a named importer, the start of a file may leave its format uncertain. ZIP archives,
+/// possible FreeHand drawings, and files starting with `WL` can need more data. Templates open
+/// without importers.
+#[test]
+fn a_file_that_may_be_built_in_is_read_in_parts_by_a_named_importer() {
+    let mut s = Session::new();
+    let manifest = in_parts("test.partsmaybe", "ft11").replace(r#"["ft11"]"#, r#"["ft11","tsm"]"#);
+    install(&mut s, &tpl::returning_part(&manifest, "", 0, RECT.len()));
+    let (unnamed, named) = (json!({}), json!({"importer": "plugin.test.partsmaybe"}));
+    let max = vectorcraft_plugins::import::MAX_INPUT_BYTES as u64;
+    for (name, head, len, left) in [
+        ("art.tsm", b"head", 4, true),
+        ("art.tsm", b"head", 5, false),
+        ("art.tsm", b"head", max, false),
+        ("art.tsm", b"head", max + 1, true),
+        ("art.tsm", b"PK\x03\x04", max + 1, false),
+        ("art.tsm", b"\x1C\0\0\0", max + 1, false),
+        ("art.tsm", b"WL\0\0", max + 1, false),
+        ("art.ft11", b"head", 4, true),
+        ("art.ft11", b"head", max + 1, false),
+    ] {
+        assert_eq!(fileio::imports_in_parts(name, head, len, &unnamed), left, "{name}, {head:?}, {len}");
+        assert!(fileio::imports_in_parts(name, head, len, &named), "{name}, {head:?}, {len}, named");
+        assert!(!fileio::opens_in_parts(name, head, &unnamed), "a template: {name}, {head:?}");
+    }
+    assert!(!fileio::imports_in_parts("art.ft11", b"AGD6 and more", 13, &unnamed), "a built-in reader takes it");
+    assert!(!fileio::imports_in_parts("art.tsm", b"head", 4, &json!({"linkPages": true})));
+    assert!(!fileio::imports_in_parts("art.other", b"head", 4, &named), "an extension it doesn't list");
+}
+
 /// A file past the importer's input limit whose start shows a built-in format opens as that format,
 /// whatever its extension; named, the importer's limit applies to it.
 #[test]

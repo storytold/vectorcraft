@@ -704,7 +704,8 @@ fn a_typed_size_keeps_the_registration_point_in_place() {
 #[test]
 fn a_typed_width_can_be_smaller_than_the_bounding_box_drag_floor() {
     let mut app = new_app();
-    app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 100, "height": 20000})).unwrap();
+    // Its middle is on the page, so that turned it is still on the drawing area.
+    app.run("shape.rectangle", json!({"x": 100, "y": -9900, "width": 100, "height": 20000})).unwrap();
     set_pref(&mut app, "usePreviewBounds", false);
     set_pref(&mut app, "constrainProportions", false);
     app.run("object.rotate", json!({"angle": 90})).unwrap();

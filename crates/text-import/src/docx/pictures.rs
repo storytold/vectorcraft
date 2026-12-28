@@ -1519,6 +1519,7 @@ fn vml_fraction(v: &str) -> Option<f64> {
 mod tests {
     use vectorcraft_zip as zip;
 
+    use super::super::{FileSource, import_within};
     use super::*;
     use crate::tests::{READERS, png, rectangle_file};
 
@@ -1551,7 +1552,7 @@ mod tests {
     /// What is placed of the document `zip` within `limits`: the number of files its pictures
     /// show, the picture each character shows, and the warnings.
     fn placed(zip: &[u8], limits: Limits) -> (usize, Vec<usize>, Vec<String>) {
-        let (story, warnings) = super::super::import_within(zip, limits, READERS, "file.place").unwrap();
+        let (story, warnings) = import_within(FileSource::Borrowed(zip), limits, READERS, "file.place").unwrap();
         (story.pictures.art.len(), story.pictures.shown, warnings)
     }
 
@@ -1659,7 +1660,7 @@ mod tests {
         // Two of the three markers, of two pictures each, are within the limit, and so are both pictures
         // in the text.
         let limits = Limits { pictures: 5, ..Limits::default() };
-        let (story, warnings) = super::super::import_within(&zip, limits, READERS, "file.place").unwrap();
+        let (story, warnings) = import_within(FileSource::Borrowed(&zip), limits, READERS, "file.place").unwrap();
         let text: Vec<&str> = story.runs.iter().filter(|r| r.inline.is_none()).map(|r| r.text.trim_start()).collect();
         assert_eq!(text, ["Text\n", "Text\n==\tText\n"]);
         assert_eq!(story.pictures.shown, [0, 0, 0, 0, 1, 1]);
@@ -1668,7 +1669,8 @@ mod tests {
         let start = "picture bullets in the Word document were placed as characters: the first of them is past the limits";
         assert!(warnings[0].starts_with(start), "{}", warnings[0]);
         // With no room for the first marker, the bullet's picture makes no symbol.
-        let (story, warnings) = super::super::import_within(&zip, Limits { pictures: 1, ..Limits::default() }, READERS, "file.place").unwrap();
+        let (story, warnings) =
+            import_within(FileSource::Borrowed(&zip), Limits { pictures: 1, ..Limits::default() }, READERS, "file.place").unwrap();
         assert_eq!((story.pictures.shown, story.pictures.pictures.len(), story.pictures.art.len()), (vec![0], 1, 1));
         assert!(warnings[0].starts_with(start), "{warnings:?}");
         // The second picture of the bullet, which the text doesn't show here, isn't read.

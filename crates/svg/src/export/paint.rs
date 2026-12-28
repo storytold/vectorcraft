@@ -1391,7 +1391,8 @@ impl Writer<'_> {
                 RasterFx::InnerGlow { opacity, blur, color, center, .. } => {
                     inner_glow_filter(*blur, *center, &flood(color, *opacity), gain.as_deref())
                 }
-                RasterFx::Feather { radius } => {
+                RasterFx::Feather { radius, wide: true } => wide_feather_filter(*radius),
+                RasterFx::Feather { radius, .. } => {
                     let soft = self.filter_input_holds(n, item, |f| blurs(f) || has_halo(f));
                     let (filter, held) = feather_filter(*radius, fx.get(..k).unwrap_or_default(), soft);
                     written = held;
@@ -1776,6 +1777,27 @@ fn blurs(f: &vectorcraft_effects::RasterFx) -> bool {
 /// Whether the effect adds a shadow or glow outside the source silhouette.
 pub(super) fn has_halo(f: &vectorcraft_effects::RasterFx) -> bool {
     matches!(f, vectorcraft_effects::RasterFx::DropShadow { .. } | vectorcraft_effects::RasterFx::OuterGlow { .. })
+}
+
+/// The primitives of a Feather with the wide fade: a rise from the outline, from a blur that is half
+/// there, times the blurred silhouette over the part of its range that the canvas uses. The silhouette
+/// is solid (alpha × 255 makes any alpha full), so translucent art fades as opaque art does.
+fn wide_feather_filter(radius: f64) -> String {
+    use vectorcraft_effects::pixel::{WIDE_FEATHER_BLUR, WIDE_FEATHER_CLEAR, WIDE_FEATHER_RANGE};
+    let levels = |sigma: f64, slope: f64, intercept: f64, name: &str| {
+        format!(
+            "<feGaussianBlur in=\"solid\" stdDeviation=\"{}\"/><feComponentTransfer result=\"{name}\"><feFuncA type=\"linear\" slope=\"{}\" intercept=\"{}\"/></feComponentTransfer>",
+            sd(2.0 * sigma),
+            fmt_num(slope, 4),
+            fmt_num(intercept, 4)
+        )
+    };
+    let edge = levels(0.4 * radius, 2.0, -1.0, "edge");
+    let soft = levels(WIDE_FEATHER_BLUR * radius, 1.0 / WIDE_FEATHER_RANGE, -WIDE_FEATHER_CLEAR / WIDE_FEATHER_RANGE, "soft");
+    let solid = "<feComponentTransfer in=\"SourceAlpha\" result=\"solid\"><feFuncA type=\"linear\" slope=\"255\"/></feComponentTransfer>";
+    format!(
+        "{solid}{edge}{soft}<feComposite in=\"SourceGraphic\" in2=\"edge\" operator=\"in\"/><feComposite in2=\"soft\" operator=\"in\"/>"
+    )
 }
 
 /// The primitives of a Feather after the effects `before`: the blurred object, faded out to nothing at

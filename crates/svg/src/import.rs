@@ -428,6 +428,7 @@ fn import_after(
     }
     if let Some(boards) = inkscape_pages(&xml, user) {
         im.doc.artboards = boards;
+        im.doc.recenter_canvas();
     }
     // The units and guides Preserve Editing kept, in the root's user space (applied once layers
     // exist).

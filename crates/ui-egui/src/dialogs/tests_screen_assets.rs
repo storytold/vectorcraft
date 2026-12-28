@@ -95,6 +95,115 @@ fn a_queued_mesh_export_keeps_the_picture_settings_changed_meanwhile() {
     assert_eq!(saved["formats"][0]["format"], "jpg", "{saved}");
 }
 
+/// Open Location after Export shows the first file of an export that a person asks for. One that automation asks for is
+/// written, and the file manager stays closed.
+#[test]
+fn open_location_shows_only_the_export_of_a_person() {
+    let (mut app, log, [solid, flat]) = solid_and_flat(false, "usda");
+    let dir = vectorcraft_testkit::TempDir::new("open-location-automation");
+    for (name, three_d, two_d) in [("meshes", true, false), ("pictures", false, true), ("both", true, true)] {
+        for automated in [true, false] {
+            let out = dir.join(format!("{name}-{automated}"));
+            let folder = out.to_string_lossy().replace('\\', "/");
+            let meshes = three_d.then(|| json!({"assets": [solid], "folder": folder, "openLocation": true}));
+            let pictures = json!({"assets": [flat], "folder": folder, "formats": [{"format": "png"}], "openLocation": true});
+            let pictures = two_d.then_some(("document.exportForScreens", pictures));
+            app.ui.answering_control = automated;
+            crate::panels::asset_export::write_assets(&mut app, meshes, pictures).unwrap();
+            app.ui.answering_control = false;
+            assert_eq!(files_under(&out).len(), usize::from(three_d) + usize::from(two_d), "{name}: {}", app.ui.status);
+            let shown = std::mem::take(&mut *log.borrow_mut());
+            assert_eq!(shown.len(), usize::from(!automated), "{name}, asked by automation: {automated}");
+            assert!(shown.iter().all(|(path, _)| std::path::Path::new(path).starts_with(&out)), "{name}: {shown:?}");
+        }
+    }
+}
+
+/// Who asked for a background export decides whether it shows its file, not what runs when it ends: a person's export shows
+/// it also when it ends during a control request, and one asked for by automation does not after the request has ended.
+#[test]
+fn a_background_export_shows_its_file_for_the_person_who_asked_for_it() {
+    let (mut app, log, [solid, flat]) = solid_and_flat(false, "usda");
+    let dir = vectorcraft_testkit::TempDir::new("open-location-later");
+    app.services.write_shared = Some(std::sync::Arc::new(|path, bytes| std::fs::write(path, bytes).map_err(|error| error.to_string())));
+    app.services.write_new = Some(crate::testing::new_file_writer());
+    crate::tests::background::threaded(&mut app);
+    for (joint, automated) in [(false, false), (false, true), (true, false), (true, true)] {
+        let out = dir.join(format!("{joint}-{automated}"));
+        let folder = out.to_string_lossy().replace('\\', "/");
+        let meshes = joint.then(|| json!({"assets": [solid], "folder": folder, "openLocation": true}));
+        let pictures = json!({"assets": [flat], "folder": folder, "formats": [{"format": "png"}], "openLocation": true});
+        app.ui.answering_control = automated;
+        crate::panels::asset_export::write_assets(&mut app, meshes, Some(("document.exportForScreens", pictures))).unwrap();
+        assert!(!app.background.idle());
+        assert!(log.borrow().is_empty(), "joint: {joint}: nothing is shown yet");
+        app.ui.answering_control = !automated;
+        crate::background::wait_all(&mut app);
+        app.ui.answering_control = false;
+        assert_eq!(files_under(&out).len(), 1 + usize::from(joint), "{}", app.ui.status);
+        assert_eq!(log.take().len(), usize::from(!automated), "joint: {joint}, asked by automation: {automated}");
+    }
+}
+
+/// Approving a replacement keeps the Open Location decision made when the export started.
+#[test]
+fn a_replacement_export_shows_its_file_for_the_person_who_started_it() {
+    use std::path::Path;
+
+    use super::confirm::open_replace_files;
+    use crate::tests::picks::answer_replace;
+
+    let (mut app, log, [solid, flat]) = solid_and_flat(false, "usda");
+    let dir = vectorcraft_testkit::TempDir::new("open-location-replacement");
+    app.services.exists = Some(std::sync::Arc::new(|path| Path::new(path).exists()));
+    app.services.write_new = Some(crate::testing::new_file_writer());
+    for (joint, automated) in [(false, true), (false, false), (true, true), (true, false)] {
+        let out = dir.join(format!("{joint}-{automated}"));
+        std::fs::create_dir(&out).unwrap();
+        let picture = out.join("Flat.png");
+        let old = b"old picture";
+        std::fs::write(&picture, old).unwrap();
+        let folder = out.to_string_lossy().replace('\\', "/");
+        let meshes = joint.then(|| json!({"assets": [solid], "folder": folder, "openLocation": true}));
+        let pictures = json!({"assets": [flat], "folder": folder, "folders": "none", "formats": [{"format": "png"}], "openLocation": true});
+        app.ui.answering_control = automated;
+        crate::panels::asset_export::write_assets(&mut app, meshes, Some(("document.exportForScreens", pictures))).unwrap();
+        app.ui.answering_control = false;
+        let asked = open_replace_files(&app).expect("the export asks before replacing the picture");
+        assert!(asked.iter().map(Path::new).eq([picture.as_path()]), "{asked:?}");
+        assert_eq!(std::fs::read(&picture).unwrap().as_slice(), old);
+        assert!(log.borrow().is_empty());
+
+        answer_replace(&mut app, true);
+        assert!(std::fs::read(&picture).unwrap().starts_with(b"\x89PNG"), "{}", app.ui.status);
+        assert_eq!(out.join("Solid.usda").is_file(), joint, "{}", app.ui.status);
+        let shown = log.take();
+        assert_eq!(shown.len(), usize::from(!automated), "joint: {joint}, asked by automation: {automated}");
+        assert!(shown.iter().all(|(path, _)| Path::new(path) == picture.as_path()), "{shown:?}");
+    }
+}
+
+/// An `openLocation` that is not true, false or null is an error before a file is written or a setting is remembered.
+#[test]
+fn an_open_location_that_is_not_a_boolean_exports_nothing() {
+    let (mut app, log, [solid, flat]) = solid_and_flat(false, "usda");
+    let dir = vectorcraft_testkit::TempDir::new("open-location-text");
+    let folder = dir.to_string_lossy().replace('\\', "/");
+    let settings = app.run("document.exportSettings", json!({})).unwrap();
+    let text = || Some(json!("true"));
+    let on = || Some(json!(true));
+    for (mesh_open_location, picture_open_location) in [(text(), None), (None, text()), (text(), on()), (on(), text())] {
+        let meshes = mesh_open_location.map(|open| json!({"assets": [solid], "folder": folder, "openLocation": open}));
+        let pictures = picture_open_location.map(|open| {
+            ("document.exportForScreens", json!({"assets": [flat], "folder": folder, "formats": [{"format": "png"}], "openLocation": open}))
+        });
+        let error = crate::panels::asset_export::write_assets(&mut app, meshes, pictures).unwrap_err();
+        assert!(error.contains("`openLocation` is true or false"), "{error}");
+    }
+    assert!(files_under(&dir).is_empty() && log.borrow().is_empty());
+    assert_eq!(app.run("document.exportSettings", json!({})).unwrap(), settings);
+}
+
 /// With Background Export off, an export of 3D assets alone that cannot be written after the save before it says so in a
 /// dialog, since its own has closed by then, and the document does not remember the folder.
 #[test]
