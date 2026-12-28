@@ -449,8 +449,8 @@ fn panels_and_bars_are_named_by_their_place_in_the_current_layout() {
             [("panel:colorGuide", "color guide", guide), ("window.documentBar", "document bar", bar), ("object.group", "group", "Object › Group")]
         {
             let mut found = vec![];
-            let out = ctx.run_ui(egui::RawInput::default(), |ui| found = palette::command_matches(&mut app, ui, query, 40));
-            drop(out);
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| found = palette::command_matches(&mut app, ui, query, 40));
+            out.textures_delta.clear();
             let shown = found.iter().find(|(key, _)| key == id).map(|(_, name)| name.as_str());
             assert_eq!(shown, Some(name), "{id}, one list: {one_list}");
         }
