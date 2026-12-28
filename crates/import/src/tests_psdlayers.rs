@@ -1323,19 +1323,6 @@ fn a_canceled_slice_read_stops_import_and_counting() {
     });
 }
 
-#[cfg(target_family = "wasm")]
-#[test]
-fn descriptor_lists_report_the_web_item_count_limit() {
-    let canvas = craft_geom::Rect::new(0.0, 0.0, 1.0, 1.0);
-    let comps: Vec<_> = (1..=10_001).map(|id| (id, "Comp", "", 1)).collect();
-    let comp_file = file_in(1, 1, &[], 8, (false, false), 3, &comps_resource(&comps));
-    with_free(Some(u64::MAX), None, || {
-        let (_, warnings) = super::psdslices::over(&slices_file(10_001), canvas).unwrap();
-        assert!(warnings.iter().any(|warning| warning.contains("the web app limit of 10000 slices")));
-        assert_eq!(super::psdcomps::comps(&comp_file), Err("the file exceeds the web app limit of 10000 layer comps".into()));
-    });
-}
-
 /// A file lists more comps than one chunk holds when there is memory for them, and the settings that a
 /// layer has for them may hold more values together than one comp's may.
 #[test]

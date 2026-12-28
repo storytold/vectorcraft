@@ -1143,7 +1143,7 @@ fn psd_groups(mut doc: Document) -> Option<(Art, Rect)> {
 
 /// Lays the slices of the PSD or PSB file over `canvas` and appends any warnings.
 /// Returns an error if the read is canceled.
-fn psd_slices(bytes: Option<&[u8]>, canvas: Rect, warnings: &mut Vec<String>) -> Result<Slices, vectorcraft_doc::cancel::Cancelled> {
+fn psd_slices(bytes: Option<&[u8]>, canvas: Rect, warnings: &mut Vec<String>) -> Result<Slices> {
     let Some(bytes) = bytes else { return Ok(vec![]) };
     let (slices, notes) = fileio::psd_slices(bytes, canvas)?;
     warnings.extend(notes);

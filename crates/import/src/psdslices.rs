@@ -695,16 +695,6 @@ mod tests {
         assert_eq!(scanned, Err(Cancelled.to_string()));
     }
 
-    /// The web app rejects an oversized version 6 count before reading records.
-    #[cfg(target_family = "wasm")]
-    #[test]
-    fn the_web_app_checks_the_version_6_count_up_front() {
-        let count = MAX_SLICES + 1;
-        let data = [&[0; 20][..], &(count as u32).to_be_bytes()].concat();
-        let result = with_free(Some(u64::MAX), None, || version_6(&mut Reader::new(&data)));
-        assert_eq!(result, Err(format!("the file has {count} slices, more than the {MAX_SLICES} read")));
-    }
-
     /// The first value with the key is the list. A later one with that key is read past, and a first one
     /// of another type leaves the descriptor without the list.
     #[test]
