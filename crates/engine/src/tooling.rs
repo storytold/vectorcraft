@@ -487,7 +487,8 @@ impl Session {
     /// Direct Selection to the tools that edit anchors (the Pen) and Selection to the others.
     /// Cmd+Alt lends Group Selection while Direct Selection or Shared Points is active. Cmd still lends the last
     /// selection tool from other tools (Alt on the lent Direct Selection gesture stays copy/subtract).
-    /// Cmd alone lends Direct Selection and Shared Points the Selection tool, whose bounding box transforms the
+    /// Cmd alone lends Shared Points nothing: its clicks delete anchors.
+    /// Cmd alone lends Direct Selection the Selection tool, whose bounding box transforms the
     /// object (#3901; <https://community.adobe.com/t5/illustrator-discussions/handles-disappar-on-shape-with-direct-selection-tool/m-p/14848662>).
     /// Group Selection lends the Selection tool. The Selection tool lends Group Selection with
     /// Cmd+Alt, or the last-used Direct Selection, Group Selection or Shared Points with Cmd alone.
@@ -496,6 +497,9 @@ impl Session {
     fn lent_tool(&self, id: &str, mods: &Mods) -> Option<&'static str> {
         use vectorcraft_tools::catalog::{edits_anchors, is_selection_tool};
         if matches!(id, "hand" | "zoom" | "rotateView") {
+            return None;
+        }
+        if id == vectorcraft_tools::shared::ID && vectorcraft_tools::shared::deletes_points(mods) {
             return None;
         }
         if matches!(id, "directSelection" | vectorcraft_tools::shared::ID) && mods.cmd {
@@ -2712,7 +2716,8 @@ impl Session {
         self.hover_lent = lends.then_some((key, lent));
         match lent {
             Some(id) => {
-                let lent = self.make_tool(id);
+                let mut lent = self.make_tool(id);
+                lent.set_option("lentByCmd", &Value::Bool(true));
                 let own = std::mem::replace(&mut self.tool, lent);
                 let c = self.with_tool_cx(view, |t, cx| t.cursor(cx, p, Mods { cmd: false, ..mods }));
                 self.tool = own;

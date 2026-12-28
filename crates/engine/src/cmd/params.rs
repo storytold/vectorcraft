@@ -411,7 +411,9 @@ const MEMBER_KEYS: &[(&str, &str, &[&str])] = &[
     ("path.moveAnchors", "meshPoints", &["id", "index", "points"]),
     ("object.nudge", "with", &["id", "anchors", "segments"]),
     ("object.nudge", "meshPoints", &["id", "index", "points"]),
-    ("path.insertAnchor", "with", &["id", "subpath", "segment", "reversed"]),
+    ("path.setHandle", "with", &["id", "subpath", "anchor", "which"]),
+    ("path.removeAnchor", "with", &["id", "anchors"]),
+    ("path.insertAnchor", "with", &["id", "subpath", "segment", "reversed", "t"]),
     ("path.editSegment", "with", &["id", "subpath", "segment", "reversed"]),
     ("path.reshapeSegment", "with", &["id", "subpath", "segment", "reversed"]),
 ];

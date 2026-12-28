@@ -16501,11 +16501,15 @@ that is not there and an object that is locked or hidden are refused; an object 
 and the drag goes on without it. `object.transformAgain` does not repeat a move with `meshPoints`. `object.nudge`
 refuses them with `objects: false` or `typeAreas: true`, and with `copy: true` unless anchors are selected.
 `path.insertAnchor` takes
-`with: [{id, subpath?, segment, reversed?}]`, segments that get an anchor at `t` too (at `1 - t` with `reversed: true`),
-each once, in the same undo step. With `selectAnchor: true`, or when the path `id` was not selected, the new anchors of
+`with: [{id, subpath?, segment, reversed?, t?}]`, segments that get an anchor at `t` too (at `1 - t` with
+`reversed: true`, or at the `t` of the item, from 0 to 1, which cannot go with `reversed`), each once, in the same undo step. With `selectAnchor: true`, or when the path `id` was not selected, the new anchors of
 the listed paths are direct-selected with its own. Otherwise every path keeps its own selection: a new anchor is selected
 only where the segment it splits was. `path.editSegment` deletes or
-straightens the segments its `with` lists too.
+straightens the segments its `with` lists too. `path.removeAnchor` takes `with: [{id, anchors: [[subpath, anchor], ...]}]`,
+anchors that it removes too in the same undo step. `path.setHandle` takes `with: [{id, subpath?, anchor, which}]`, handles
+of paths that move in the same undo step. When both sides of an anchor are requested, both handles go to `(x, y)`
+and the anchor becomes a corner. When only one side is requested and both handles originally matched the primary
+pair, a change to the primary anchor also updates that pair and the anchor's kind.
 `path.reshapeSegment` refuses a delta of 1e9 pt or longer ("invalid delta"), as `object.blend.spine.reshapeSegment`
 does. `path.convertAnchor` (its `x`, `y`) and `path.freehand` (each of its `points`) refuse a point whose x or y is
 1e9 pt or more in size ("x and y must be finite"). The canvas check after an edit measures a segment of a selected
@@ -16673,7 +16677,9 @@ Selection, a click on the end of a direction handle of a path picks that handle,
 handles or takes it away, and Escape lets them go; picked handles show ringed. A Shift-press on a handle moves it only
 once the pointer has moved 3 pixels, so a Shift-click leaves it where it is. Dragging one of two or more picked handles
 moves all of them by the offset of the dragged one (`path.moveHandles`), which snaps as a single handle's drag does,
-and Alt sends `independent`; the handles stay picked after the drag. These rules are VectorCraft's own.
+and Alt sends `independent`; the handles stay picked after the drag. Shared Points also sends `shared: true`: listed
+anchors at one place whose two handles were at the same places too stay alike, also when one is smooth and another a
+corner. These rules are VectorCraft's own.
 `path.insertAnchor` keeps the direct-selected anchors and selected segments of the path on the same points: those
 after the new anchor on its subpath are numbered one higher, and a selected segment that the new anchor splits stays
 selected as its two halves, with the new anchor as an end of both that moves with them. Undo restores the path and
@@ -16933,6 +16939,7 @@ macOS, Ctrl elsewhere), drags with the selection tool chosen last (`select_tool`
 Curvature and anchor tools until one is chosen; the release gives the tool back as it was, so the Pen goes on drawing
 the path it had begun while that stays selected. With Direct Selection, Group Selection or Shared Points, `mods.cmd`
 drags with the Selection tool (with Direct Selection or Shared Points and `mods.alt` held too, with Group Selection).
+With Shared Points, `mods.cmd` alone deletes the anchors at the press instead.
 With the Selection tool, it drags with Direct Selection, Group Selection or Shared Points, whichever was chosen last
 (Direct Selection until one is). That first press
 arms Select Behind while `ctrlClickSelectsBehind` is on: until an event comes without `mods.cmd`, a press that lands on
@@ -16973,18 +16980,34 @@ A press on a point or an edge that a shape selected whole shares with one that i
 drag of the fill of a shape that isn't selected whole selects that shape and moves it alone; when it is selected whole,
 the drag moves the whole selection, the points picked on other shapes with the points that share their places included.
 The arrow keys also move the corners that a drag would take along, and bend the curves that lie on a picked one. With
-`doubleClickAddsAnchorPoints` on, a double-click on a shared edge adds an anchor in every shape.
-`mods.alt` at a drag copies the selected shapes, each one whole, and leaves their neighbors where they are. A press with
-`mods.alt` on a shape that isn't selected whole, on one of its picked points too, first selects that shape alone, so the
-drag copies only it. A corner that touches the
-middle of another shape's edge has no point there to move with, and a drag of a direction handle moves that handle alone.
+`doubleClickAddsAnchorPoints` on, a double-click on a shared edge adds an anchor wherever that edge is visible through its clipping masks.
+Straight segments that lie on each other for a part of their length count as shared too: they are picked and move together,
+each one whole. `mods.alt` alone adds an anchor on a shared edge or on an edge that passes through the pressed corner
+(`path.insertAnchor`). `mods.cmd` alone (Ctrl except on a Mac) deletes coincident anchors (`path.removeAnchor`). Each edit
+takes one undo step. The press finds its first path as a plain click does. A fill over all candidate paths blocks the edit.
+Once a visible path is hit, the edit includes shared anchors or edges covered by a fill. Clipping masks still limit which
+anchors and edges take part. A press that finds
+nothing to edit leaves the document and selection intact, including picked blend spine points and handles. `mods.alt`
+held after the press, during a drag, copies the selected shapes, each one whole, and leaves their neighbors where they are.
+A corner that touches the
+middle of another shape's edge has no point there to move with. A drag of a direction handle also moves the handles of
+other shapes that start and end at the same places, incoming or outgoing. The handle of an anchor that a clipping mask
+hides stays, unless its shape is selected.
+`select.sharedPoints {x, y, tolerance?, mode?}` selects what shares a place, without the tool: every
+visible coincident anchor at the nearest anchor within `tolerance` (1 pt), or the nearest visible segment with those
+that overlap it. Clipping masks can hide anchors and overlapping segments and limit the nearest segment hit. Anchors
+covered by a fill can still be selected. With `mode: "add"` it keeps the rest of the selection, and paths already selected
+whole stay selected whole. The default, `mode: "set"`, clears the selection first, so such a path keeps only what was found.
+It returns `{anchors: [{id, anchors}]}` or
+`{segments: [{id, segments}]}`, and is an error that keeps the selection when nothing is that near.
 A smooth point at the end of a bent curve turns its other handle as usual; a shape whose point there is a corner, or that
 shares only the next segment, does not follow that turn. Points picked at one place count as a single anchor for
-`showHandlesMultipleAnchors`. Drags run `path.moveAnchors` or `path.reshapeSegment`, selection nudges run `object.nudge`,
-and double-clicks run `path.insertAnchor`, each with the other shapes' anchors or segments in `with`. With
-`arrowKeysMoveHandles` on, an arrow key without Alt nudges shown, picked direction handles with `path.moveHandles`.
-`mods.shift` and `mods.alt` at a click straighten a shared curve in every shape. `mods.cmd` and `mods.alt` delete a
-shared edge in every shape (`path.editSegment` with `with`).
+`showHandlesMultipleAnchors`. Drags run `path.moveAnchors`, `path.reshapeSegment` or `path.setHandle`, selection nudges run
+`object.nudge`, and double-clicks run `path.insertAnchor`, each with the other shapes' anchors, segments or handles in `with`.
+With `arrowKeysMoveHandles` on, an arrow key without Alt nudges shown, picked direction handles, and the handles of other
+shapes that a drag would move with them, with `path.moveHandles`.
+`mods.shift` and `mods.alt` at a click straighten a shared curve in every shape. Cmd/Ctrl+Alt-click deletes the pressed edge
+and the matching edges with the same ends (`path.editSegment` with `with`). Edges that overlap only in part stay.
 
 ```json
 {"name":"pointer_gesture","arguments":{"tool":"pen","events":[{"kind":"down","x":100,"y":300},{"kind":"up","x":100,"y":300},{"kind":"down","x":200,"y":300},{"kind":"drag","x":250,"y":300},{"kind":"up","x":250,"y":300}]}}
