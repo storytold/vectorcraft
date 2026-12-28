@@ -5960,6 +5960,15 @@ pub(crate) fn as_art(doc: Option<&Document>, n: &Node, symbol_art: Option<&Node>
     as_art_with(doc, doc, n, symbol_art, &outline_text, &SymbolNodes::default())
 }
 
+/// Type outlined for painting, with its object geometry effects applied.
+pub(crate) fn painted_type_art(doc: &Document, n: &Node) -> Option<Node> {
+    if let Some(art) = reshape(Some(doc), n, None) {
+        return Some(art);
+    }
+    let _painted = PaintedType::enter(n);
+    as_art(Some(doc), n, None)
+}
+
 /// [`as_art`] with live objects evaluated through `outline` ([`evaluated_with`]). `symbols` is the
 /// document the symbols of the art come from; `paint_doc` is the one the swatches and patterns of
 /// painted pieces are looked up in.
@@ -8187,7 +8196,7 @@ fn is_inline_graphic(n: &Node) -> bool {
 }
 
 /// Remove the inline graphics in `n`, the outlines of type, at any depth of its groups.
-fn without_inlines(n: &mut Node) {
+pub(crate) fn without_inlines(n: &mut Node) {
     let Some(children) = n.children_mut() else { return };
     children.retain(|c| !is_inline_graphic(c));
     for c in children.iter_mut().filter(|c| matches!(c.kind, NodeKind::Group { .. })) {
@@ -8214,7 +8223,7 @@ fn letter_bounds(art: &Node, measure: impl FnOnce(&Node) -> Option<Rect>) -> Opt
 }
 
 /// Run `f` on the art of each inline graphic in `n`, a group of type's outlines, in order.
-fn each_inline<'a>(n: &'a Node, f: &mut dyn FnMut(&'a Node)) {
+pub(crate) fn each_inline<'a>(n: &'a Node, f: &mut dyn FnMut(&'a Node)) {
     for c in n.children().into_iter().flatten() {
         if c.extras().inline_art {
             f(c);

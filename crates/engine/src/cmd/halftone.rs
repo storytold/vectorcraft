@@ -12,7 +12,7 @@ use std::sync::Arc;
 use craft_geom::Rect;
 use serde_json::{Value, json};
 use vectorcraft_color::Color;
-use vectorcraft_doc::{Document, Node, TextWrap, cancel};
+use vectorcraft_doc::{Document, Node, NodeKind, TextWrap, cancel};
 use vectorcraft_render::addons::halftone::{Read, UNCUT_STROKES_WARNING, read, read_outline, uncut_strokes};
 use vectorcraft_render::effects;
 use vectorcraft_render::effects::addons::halftone::{
@@ -162,6 +162,24 @@ fn read_art(doc: &Document, nodes: &[Node], ht: &Halftone, (region, scale): (Rec
     Ok(sample(incomplete))
 }
 
+/// Whether contour paint on reshaped type needs bounds measured after the effects.
+fn needs_drawn_bounds(n: &Node) -> bool {
+    let outward = |paint: &vectorcraft_color::Paint| paint.contour().is_some_and(|c| c.outset() > 0.0);
+    let rows = |appearance: &vectorcraft_doc::Appearance| appearance.items.iter().any(|item| outward(item.paint()));
+    n.try_walk(&mut |node| {
+        if let NodeKind::Text(t) = &node.kind
+            && effects::has_geometry(&node.appearance.effects)
+            && (t.runs.iter().any(|r| outward(&r.style.fill) || outward(&r.style.stroke))
+                || rows(&node.appearance)
+                || t.type_path_appearance().is_some_and(rows))
+        {
+            return std::ops::ControlFlow::Break(());
+        }
+        std::ops::ControlFlow::Continue(())
+    })
+    .is_break()
+}
+
 fn halftone(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.vectorHalftone";
     let styled = match p.get("style") {
@@ -200,7 +218,18 @@ fn halftone(s: &mut Session, p: &Value) -> Result<Value> {
 
     let roots = selected_roots(s)?;
     let st = s.doc()?;
-    let b = st.doc.bounds_of(&roots, true).ok_or_else(|| bad(C, "the selection has no bounds"))?;
+    let symbols = st.doc.symbol_boxes();
+    let b = roots
+        .iter()
+        .filter_map(|id| st.doc.node(*id))
+        .filter_map(|n| {
+            needs_drawn_bounds(n)
+                .then(|| vectorcraft_render::drawn_bounds_with_brush_art(&st.doc, n))
+                .flatten()
+                .or_else(|| n.visual_bounds_with(&symbols))
+        })
+        .reduce(|a, b| a.union(b))
+        .ok_or_else(|| bad(C, "the selection has no bounds"))?;
     if b.width() <= 0.0 || b.height() <= 0.0 || !b.area().is_finite() {
         return Err(bad(C, "the selection has no area"));
     }
