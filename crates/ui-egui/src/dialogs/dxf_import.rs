@@ -2450,7 +2450,8 @@ pub(super) mod tests {
             windows.with(|h| h.confirm_by_id(&ctx, id));
             super::super::host::pump(&mut app, &ctx);
             assert_eq!(windows.with(|h| h.held_state(id)), Some(HeldOk::Waiting));
-            std::thread::spawn(move || jobs.run_all()).join().unwrap();
+            let preview = jobs.clone();
+            std::thread::spawn(move || preview.run_all()).join().unwrap();
             finish_preview(&app);
             pump(&mut app, &ctx);
             super::super::host::pump(&mut app, &ctx);
@@ -2462,6 +2463,7 @@ pub(super) mod tests {
             set(&app, "layout", json!(" model "));
             host::confirm(&mut app, KIND).unwrap();
             assert_eq!(app.opening.pending.len(), 1);
+            jobs.run_all();
             crate::opening::wait_read(&mut app);
             crate::opening::poll(&mut app);
             assert_eq!(app.session.documents().len(), 1);
