@@ -815,7 +815,7 @@ pub fn caret_position(layout: &TextLayout, byte: usize) -> (Point, Point) {
 /// Returns the alternate segment at the preceding cluster's trailing edge, and the direction of the
 /// primary caret (the following cluster). Ordinary caret hit testing and navigation keep using
 /// [`caret_position`]. A wrap, a ligature interior, or two coincident edges has no alternate caret.
-/// On a path the segment is turned as the preceding cluster is.
+/// On a path the segment is turned along the path at the preceding cluster.
 pub fn alternate_caret_position(layout: &TextLayout, byte: usize) -> Option<(Point, Point, bool)> {
     if layout.vertical {
         return None;
@@ -838,8 +838,9 @@ pub fn alternate_caret_position(layout: &TextLayout, byte: usize) -> Option<(Poi
     let up = Vec2::new(d.y, -d.x);
     let top = pos + up * line.ascent;
     let bottom = pos - up * line.descent;
-    let (primary, _) = caret_position(layout, byte);
-    if (primary - top).hypot2() < 1e-12 {
+    let primary = caret_position(layout, byte);
+    // On a path, marks at different angles can share one end only.
+    if (primary.0 - top).hypot2() < 1e-12 && (primary.1 - bottom).hypot2() < 1e-12 {
         return None;
     }
     Some((top, bottom, after.rtl))

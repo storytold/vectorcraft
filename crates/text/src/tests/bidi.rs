@@ -1013,8 +1013,30 @@ fn a_split_caret_needs_both_letters_on_the_path() {
     let shin = l.glyphs.iter().find(|g| g.byte == boundary).unwrap();
     let latin: f64 = l.glyphs.iter().filter(|g| g.byte < boundary).map(|g| g.advance).sum();
     let l = layout(FontDb::global(), &on_path(s, &line(latin + shin.advance * 0.5)));
-    assert!(l.overflow && l.glyphs.iter().all(|g| g.byte < boundary), "setup: only the Latin fits");
+    assert!(l.overflow && !l.glyphs.is_empty(), "setup: some of the text fits");
+    assert!(l.glyphs.iter().all(|g| g.byte < boundary), "setup: only the Latin fits");
     assert!(alternate_caret_position(&l, boundary).is_none());
+}
+
+/// Two marks that meet at their tops but lean apart, as at a sharp corner of the path, are two places.
+#[test]
+fn split_caret_marks_that_share_only_their_tops_both_show() {
+    let s = "abc שלום";
+    let boundary = s.find('ש').unwrap();
+    let mut l = layout(FontDb::global(), &on_path(s, &kurbo::Line::new((0.0, 0.0), (400.0, 0.0)).to_path(0.1)));
+    let (top, bottom) = caret_position(&l, boundary);
+    let ascent = l.lines[0].ascent;
+    // Turn the space before the Hebrew to run down the page, its end where its mark's top meets the caret's.
+    let space = l.glyphs.iter_mut().find(|g| g.byte == boundary - 1).unwrap();
+    space.angle = std::f64::consts::FRAC_PI_2;
+    let edge = top - kurbo::Vec2::new(ascent, 0.0);
+    space.origin = edge - kurbo::Vec2::new(0.0, space.advance);
+
+    let (other_top, other_bottom, rtl) = alternate_caret_position(&l, boundary).expect("two places");
+    assert!(rtl);
+    assert!((other_top - top).hypot() < 1e-9, "setup: the tops meet");
+    assert!((other_bottom - bottom).hypot() > 1.0);
+    assert!(stands_at((other_top, other_bottom), edge, std::f64::consts::FRAC_PI_2));
 }
 
 /// A mark in a cluster of its own letter (a Hebrew point, which comes before the letter in visual

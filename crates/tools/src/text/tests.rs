@@ -835,7 +835,7 @@ fn a_split_caret_on_a_turned_path_draws_both_marks_and_the_tick() {
     let [(top, bottom, false, _), (other_top, other_bottom, true, _), (tick, tip, false, _)] = marks[..] else {
         panic!("the caret, the second mark and the tick: {marks:?}")
     };
-    assert!(marks.iter().all(|m| m.3 == at));
+    assert_eq!(marks.iter().map(|m| m.3).collect::<Vec<_>>(), [at; 3]);
     for (a, b) in [(top, bottom), (other_top, other_bottom)] {
         assert!((a.y - b.y).abs() < 1e-6 && a.x > b.x, "a mark lies across the path: {a:?} {b:?}");
     }
