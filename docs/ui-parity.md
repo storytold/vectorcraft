@@ -1,5 +1,7 @@
 # UI and interaction parity
 
+Window menu paths on this page are those of the default layout. With Window › Show All Panels in One List on, the panels, bars and libraries are in Window itself ([where each one is](progress/window-menu-submenus.md)).
+
 A row marked done can describe a feature whose code is written but whose pull request is still open, so a build can lack it ([counting rule](target-app-parity.md#how-this-was-measured-2026-10-10)).
 
 > Status-bar snapping quick access (#8687, #8779): the bottom right offers Smart Guides, Snap to Point and Snap to Grid toggles plus the same live Snapping menu as the Control bar. Both use existing commands. Framework fit ranks omit the direct group first, then the dropdown, before the existing readouts or core status content narrow. The native buttons expose their current selected state. Scores and estimates are unchanged.

@@ -434,6 +434,33 @@ fn a_window_menu_path_of_either_layout_names_the_items_button() {
     }
 }
 
+/// Add Command's results and a button's name give the place of a panel and of a bar in the layout of the Window menu that
+/// is on. The label stays, and so does the name of a command of another menu.
+#[test]
+fn panels_and_bars_are_named_by_their_place_in_the_current_layout() {
+    crate::i18n::set_current(Lang::EN);
+    let mut app = app();
+    let ctx = crate::testing::ui_context();
+    for (one_list, guide, bar) in
+        [(false, "Window › Color Tools › Color Guide", "Window › Toolbars › Document Bar"), (true, "Window › Color Guide", "Window › Document Bar")]
+    {
+        app.session.prefs.window_panels_in_one_list = one_list;
+        for (id, query, name) in
+            [("panel:colorGuide", "color guide", guide), ("window.documentBar", "document bar", bar), ("object.group", "group", "Object › Group")]
+        {
+            let mut found = vec![];
+            let out = ctx.run_ui(egui::RawInput::default(), |ui| found = palette::command_matches(&mut app, ui, query, 40));
+            drop(out);
+            let shown = found.iter().find(|(key, _)| key == id).map(|(_, name)| name.as_str());
+            assert_eq!(shown, Some(name), "{id}, one list: {one_list}");
+        }
+        let listed = |name: &str| ButtonText { label: "Color Guide".into(), name: name.into(), command: CommandRef::new("window.panel") };
+        let text = button_text("panel:colorGuide", Some(listed("Window › Show Panel › Color Guide")), one_list).unwrap();
+        let toggles = CommandRef::with_params("window.panel", json!({"panel": "colorGuide", "toggle": true}));
+        assert_eq!(text, ButtonText { command: toggles, ..listed(guide) });
+    }
+}
+
 #[test]
 fn a_brush_library_item_keeps_its_id_and_search_shows_its_current_path() {
     crate::i18n::set_current(Lang::EN);

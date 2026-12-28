@@ -588,6 +588,7 @@ it and setting it for the next object drawn; Shift/Cmd-clicks select styles for 
 `window.graphicStyleLibrary.other {path?}` loads a `.vcstyles` file (or another
 document's graphic styles) and opens it there; opening a `.vcstyles` file with `app.open` does the same. The User
 Defined libraries are `window.userGraphicStyleLibrary1`…`10` in Window → Artwork Libraries → Graphic Style Libraries.
+With Window → Show All Panels in One List on, the library menus are in Window itself, without Artwork Libraries.
 `ui.saveGraphicStyleLibrary {names?}` opens the `saveGraphicStyleLibrary` dialog (fields `name`, `user`: save to the
 user library folder, `selectedOnly` with `names`); `ui.dialog.confirm` runs `graphicStyle.saveLibrary` (to a file it
 asks for a path and suggests `name` with `.vcstyles` as the file name; the web downloads the file under that name).
