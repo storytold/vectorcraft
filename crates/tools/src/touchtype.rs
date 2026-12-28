@@ -343,7 +343,8 @@ impl TouchTypeTool {
                 let (from, to) = (inv * d.press - b.pivot, inv * p - b.pivot);
                 // Text space has y down, so a growing angle turns clockwise; rotation counts
                 // counter-clockwise.
-                let turned = (to.y.atan2(to.x) - from.y.atan2(from.x)).to_degrees();
+                // The angle between them, within half a turn: a drag can cross where atan2 starts over.
+                let turned = from.cross(to).atan2(from.dot(to)).to_degrees();
                 out["rotation"] = json!(st.rotation - turned);
             }
         }
