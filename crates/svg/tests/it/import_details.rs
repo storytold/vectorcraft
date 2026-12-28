@@ -1662,6 +1662,44 @@ fn a_file_linked_from_a_filter_is_held_by_the_filter() {
     }
 }
 
+/// A TIFF that a filter in use links to warns about the extra channel that isn't shown, as one an
+/// `<image>` draws does, also when an `<image>` that isn't drawn links to the file too. A filter that
+/// nothing uses gives no warning.
+#[test]
+fn a_tiff_held_by_a_filter_warns_about_its_extra_channel() {
+    let channels = [vec![100; 4], vec![100; 4], vec![100; 4], vec![100; 4]];
+    let tiff =
+        vectorcraft_testkit::tiff::Tiff { width: 2, height: 2, photometric: 2, bits: 8, extra: &[0], channels: &channels, ..Default::default() };
+    let dir = folder("filterextrachannel");
+    std::fs::write(dir.join("img").join("a.tif"), vectorcraft_testkit::tiff::tiff(&tiff)).unwrap();
+    let undrawn = r#"<defs><image href="img/a.tif" width="9" height="9"/></defs>"#;
+    for (what, beside, uses) in [("used", "", 1), ("beside an image that isn't drawn", undrawn, 1), ("unused", "", 0)] {
+        let (d, w) = open_in(&dir, &format!("{}{beside}", filtered_by_image(r#"<feImage href="img/a.tif"/>"#, uses)));
+        assert_eq!(kept_filters(&d).len(), uses, "{what}");
+        let lost: Vec<&str> = w.iter().map(String::as_str).filter(|w| vectorcraft_svg::is_loss(w)).collect();
+        assert_eq!(lost, vec!["extra channels of TIFF images aren't shown"; uses], "{what}: {w:?}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A filter holds a BigTIFF file that it links to, as it holds a TIFF.
+#[test]
+fn a_filter_holds_a_bigtiff_file() {
+    use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image, SampleType, encode};
+
+    let img = Image::from_raw(2, 1, ChannelLayout::Rgb, SampleType::U8, vec![10, 200, 30, 10, 200, 30]).unwrap();
+    let dir = folder("filterbigtiff");
+    for big in [false, true] {
+        let tif = encode(&img, Format::Tiff, &EncodeOptions { tiff_bigtiff: big, ..Default::default() }).unwrap();
+        std::fs::write(dir.join("img").join("a.tif"), tif).unwrap();
+        let (d, w) = open_in(&dir, &filtered_by_image(r#"<feImage href="img/a.tif"/>"#, 1));
+        assert_eq!(w, ["images linked from filters are embedded in the document: img/a.tif"], "BigTIFF: {big}");
+        assert_eq!(kept_filters(&d).len(), 1, "BigTIFF: {big}");
+        assert_pixel(&render_artboard(&d), 10, 10, [10, 200, 30, 255], 12);
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// The filter of an object that a `<use>` shows from another SVG file holds the PNG file that its
 /// `<feImage>` links to, from the folder of that other file: the document draws it, also saved and opened
 /// again without the files, and a warning names the PNG file. A link that leads to no file from there is

@@ -425,8 +425,9 @@ fn a_clip_round_a_layer_that_does_not_print_is_split_by_layer() {
 }
 
 /// A transparency group that stays one object goes to the layer that doesn't print only when all of
-/// its art is on it, and else prints whole, with a warning. So does a clip in a knockout group,
-/// or round all of its art. A clip in a group that adds nothing, and goes, is split by layer.
+/// its art is on it, and else prints whole, with a warning. A clip beside other art in a knockout
+/// group stays one element of it. A clip around all of its art goes on the group, whose objects are
+/// then its elements. A clip in a group that adds nothing and goes is split by layer.
 #[test]
 fn a_transparency_group_with_art_outside_the_groups_prints_whole() {
     // The layer of each object on the page, how many objects it holds and its clip groups, and
@@ -449,12 +450,10 @@ fn a_transparency_group_with_art_outside_the_groups_prints_whole() {
     for bbox in [whole_page, "10 10 95 95"] {
         let element = (page.clone(), 2, vec![((40.0, 40.0), 2)]);
         assert_eq!(open(1.0, bbox, "/K true", &format!("{TWO} {clipped}")), (vec![element], true), "{bbox}");
-        // The clip round all of the art goes round the knockout group.
-        let around = (page.clone(), 2, vec![((40.0, 40.0), 1)]);
-        assert_eq!(open(1.0, bbox, "/K true", &clipped), (vec![around], true), "{bbox}");
-        // Each clip group holds its clip and one object.
-        let split = ["Hidden", "Page 1"].map(|layer| (layer.to_string(), 2, vec![((40.0, 40.0), 1)]));
-        assert_eq!(open(1.0, bbox, "", &clipped), (split.to_vec(), false), "{bbox}");
+        // Each clip group holds its clip and one object: the knockout group, or the art of one layer.
+        let clip = |layer: &str| (layer.to_string(), 2, vec![((40.0, 40.0), 1)]);
+        assert_eq!(open(1.0, bbox, "/K true", &clipped), (vec![clip("Page 1")], true), "{bbox}");
+        assert_eq!(open(1.0, bbox, "", &clipped), (vec![clip("Hidden"), clip("Page 1")], false), "{bbox}");
     }
 }
 
@@ -1289,7 +1288,7 @@ fn thousands_of_layers_hidden_ones_included_all_come_in() {
     assert!(d.layers.iter().enumerate().all(|(i, l)| l.visible == (i % 2 == 1) && l.children().is_some_and(|c| c.len() == 1)));
 }
 
-/// Import `bytes` with the scan's operator limit lowered to `n`.
+/// Import `bytes` with the scan's operator limit for a small page lowered to `n`.
 fn import_with_max_ops(bytes: &[u8], n: usize) -> Result<ImportReport, PdfError> {
     let old = crate::import_scan::TEST_MAX_OPS.replace(n);
     // (On this thread: the limit is this thread's.)
@@ -1298,32 +1297,56 @@ fn import_with_max_ops(bytes: &[u8], n: usize) -> Result<ImportReport, PdfError>
     r
 }
 
-#[test]
-fn art_past_the_scan_limit_is_rejected_with_hidden_layers() {
-    // "Shapes" draws 100 operators before its square, then "Hidden" (off, not printed) its own.
-    let (objs, catalog, ids) = groups(1, "/OFF [{B}]");
-    let filler = "q Q ".repeat(50);
+/// A page whose "Shapes" draws `filler` before its square, then "Hidden" (not printed) its own,
+/// then a square outside the groups. `/X0` is a form of 100 operators that draw nothing.
+fn filled_page(config: &str, filler: &str) -> Vec<u8> {
+    let (objs, catalog, ids) = groups(1, config);
+    let form = stream("/Type /XObject /Subtype /Form /BBox [0 0 100 100]", &"q Q ".repeat(50));
     let page = PdfPage {
-        resources: format!("/Properties << /MC0 {} 0 R /MC1 {} 0 R >>", ids[0], ids[1]),
+        resources: format!("/Properties << /MC0 {} 0 R /MC1 {} 0 R >> /XObject << /X0 {} 0 R >>", ids[0], ids[1], ids[1] + 1),
         ..PdfPage::new(
             100.0,
             100.0,
-            &format!("/OC /MC0 BDC {filler}1 0 0 rg 10 10 30 30 re f EMC /OC /MC1 BDC 0 0 1 rg 50 50 30 30 re f EMC 0 1 0 rg 0 0 5 5 re f"),
+            &format!("/OC /MC0 BDC {filler} 1 0 0 rg 10 10 30 30 re f EMC /OC /MC1 BDC 0 0 1 rg 50 50 30 30 re f EMC 0 1 0 rg 0 0 5 5 re f"),
         )
     };
-    let bytes = pdf_with_catalog(&[page], &[&objs[0], &objs[1]], &catalog, None);
-    // Within the limit, every group is told apart.
-    assert_eq!(names(&import(&bytes).unwrap()), ["Shapes", "Hidden", "Page 1"]);
-    let error = import_with_max_ops(&bytes, 60).unwrap_err();
-    assert!(error.to_string().contains("no document was imported"));
+    pdf_with_catalog(&[page], &[&objs[0], &objs[1], &form], &catalog, None)
 }
 
+/// With a hidden layer (which a first walk of the page looks for) and without one.
+const LAYER_CONFIGS: [&str; 2] = ["/OFF [{B}]", ""];
+
 #[test]
-fn art_past_the_scan_limit_is_rejected_with_shown_layers() {
-    let bytes = three_groups([&ocg("A", ""), &ocg("B", ""), &ocg("C", "")], &[], "");
-    assert_eq!(names(&import(&bytes).unwrap()), ["A", "B", "C"]);
-    let error = import_with_max_ops(&bytes, 4).unwrap_err();
-    assert!(error.to_string().contains("no document was imported"));
+fn art_past_the_scan_limit_is_rejected() {
+    for config in LAYER_CONFIGS {
+        // A small file drawing far more operators than it has bytes.
+        let bytes = filled_page(config, &"/X0 Do ".repeat(200));
+        assert!(bytes.len() < 200 * 100, "{} bytes", bytes.len());
+        // Within the limit, every group is told apart.
+        assert_eq!(names(&import(&bytes).unwrap()), ["Shapes", "Hidden", "Page 1"], "{config}");
+        // The page has fewer bytes than the limit, so they don't raise it.
+        assert!(bytes.len() < 10_000, "{} bytes", bytes.len());
+        let error = import_with_max_ops(&bytes, 10_000).unwrap_err().to_string();
+        assert!(error.contains("a page draws with more than 10000 operators"), "{config}: {error}");
+        assert!(error.contains("no document was imported"), "{config}: {error}");
+    }
+}
+
+/// A page with more operators than the limit opens when its content is large enough to have them
+/// all written out. The operators of its forms keep the limit.
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn the_scan_limit_follows_the_length_of_a_large_page_for_its_own_operators() {
+    let filler = "q Q ".repeat(500);
+    for config in LAYER_CONFIGS {
+        let report = import_with_max_ops(&filled_page(config, &filler), 60).unwrap();
+        assert_eq!(names(&report.document), ["Shapes", "Hidden", "Page 1"], "{config}");
+        assert_eq!(colors(&report.document.layers[0]), [Color::rgb(1.0, 0.0, 0.0)], "{config}");
+        // The form has 100 operators: drawn once it is within the limit, drawn twice it isn't.
+        assert!(import_with_max_ops(&filled_page(config, &format!("{filler}/X0 Do")), 150).is_ok(), "{config}");
+        let error = import_with_max_ops(&filled_page(config, &format!("{filler}/X0 Do /X0 Do")), 150).unwrap_err().to_string();
+        assert!(error.contains("the forms a page draws have more than 150 operators"), "{config}: {error}");
+    }
 }
 
 /// Art reaching past the page keeps a clip to it in a plain PDF (as viewers show it), but not in
@@ -1634,6 +1657,38 @@ fn type_reaching_past_a_larger_clip_of_an_ai_file_is_clipped() {
     assert_eq!(grouped, [((150.0, 110.0), 1)]);
 }
 
+/// The box of a form this app wrote for a layer makes no clip group. The box of another form in optional
+/// content does, and so does a clip put before the layer's form.
+#[test]
+fn only_the_box_of_a_layers_own_form_is_passed_over() {
+    let clips = |entry: &str, content: &str| {
+        let (group, form) = (first_extra(1), first_extra(1) + 1);
+        let dict = format!("/Type /XObject /Subtype /Form /BBox [20 10 40 40]{entry}");
+        // Red reaches past both sides of the box, inside the page.
+        let form_stream = stream(&dict, "1 0 0 rg 5 10 60 30 re f 0 0 1 rg 25 15 10 10 re f");
+        let page = PdfPage {
+            resources: format!(
+                "/Properties << /MC0 {group} 0 R >> /XObject << /X0 {form} 0 R >> \
+                 /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>"
+            ),
+            ..PdfPage::new(100.0, 100.0, content)
+        };
+        let catalog = format!("/OCProperties << /OCGs [{group} 0 R] /D << /Order [{group} 0 R] >> >>");
+        let bytes = pdf_with_catalog(&[page], &["<< /Type /OCG /Name (Art) >>", &form_stream], &catalog, None);
+        document_clips(&import(&bytes).unwrap()).len()
+    };
+    let (plain, artifact) = ("/OC /MC0 BDC /X0 Do EMC", "/OC /MC0 BDC /Artifact BMC /X0 Do EMC EMC");
+    assert_eq!(clips(" /VCLayer true", plain), 0);
+    assert_eq!(clips(" /VCLayer true", artifact), 0);
+    assert!(clips("", plain) > 0, "another form");
+    assert!(clips(" /VCLayer true", "/OC /MC0 BDC q 0 0 30 100 re W n /X0 Do Q EMC") > 0, "a clip before the form");
+    assert!(clips(" /VCLayer true", "q 0 0 30 100 re W /OC /MC0 BDC n /X0 Do EMC Q") > 0, "a clip that the layer's content ends");
+    let glyph_clip = "/OC /MC0 BDC q BT /F1 44 Tf 7 Tr 9 10 Td (H) Tj ET /X0 Do Q EMC";
+    let both = clips("", glyph_clip);
+    assert!(both > 0, "the glyphs clip");
+    assert_eq!(clips(" /VCLayer true", glyph_clip), both, "a glyph clip before the form");
+}
+
 /// Artboards on the bounds of the art stop where the art in a larger clip does.
 #[test]
 fn an_artboard_on_the_art_of_an_ai_file_is_no_larger_than_what_its_clip_shows() {
@@ -1882,6 +1937,35 @@ fn private_data_reads_without_a_pdf_part_that_cant_be_read() {
     let bare = pdf_with_catalog(&[PdfPage::new(100.0, 100.0, "")], &[], "", None);
     assert_eq!(read_illustrator_data_without_pdf_part(&bare, None), Ok(None));
     assert_eq!(read_illustrator_data_without_pdf_part(b"not a pdf", None), Ok(None));
+}
+
+/// The reader holds a shared file itself while its private data is read, and lets it go after that, also
+/// when the file can't be opened or the data can't be read.
+#[test]
+fn private_data_of_a_shared_file_is_read_without_a_copy_of_it() {
+    use std::sync::Arc;
+    let page = PdfPage {
+        entries: format!("/PieceInfo << /Illustrator << /Private << /AIPrivateData1 {} 0 R /NumBlock 1 >> >> >>", first_extra(1)),
+        ..PdfPage::new(100.0, 100.0, "1 0 0 rg 10 10 30 30 re f")
+    };
+    let file = |data: &str| Arc::new(pdf_with_catalog(std::slice::from_ref(&page), &[data], "", None));
+    let whole = file(&stream("", "%AI24_ZStandard_Data all"));
+    let read = read_shared_illustrator_data_without_pdf_part_with(&whole, None, |r| {
+        let mut data = vec![];
+        r.read_to_end(&mut data).unwrap();
+        (data, Arc::strong_count(&whole))
+    });
+    let (data, holders) = read.unwrap().unwrap().data;
+    assert_eq!(data, b"%AI24_ZStandard_Data all");
+    assert!(holders > 1, "the reader holds the file itself");
+    assert_eq!(Arc::strong_count(&whole), 1);
+    for (bytes, want) in [
+        (file(&stream("/Filter /Bogus", "x")), Err("it is stored in a form that isn't read".to_string())),
+        (Arc::new(b"not a pdf".to_vec()), Ok(None)),
+    ] {
+        assert_eq!(read_shared_illustrator_data_without_pdf_part_with(&bytes, None, |_| ()), want);
+        assert_eq!(Arc::strong_count(&bytes), 1);
+    }
 }
 
 /// The private data streams read one after the other, each decoded as it is reached, give what

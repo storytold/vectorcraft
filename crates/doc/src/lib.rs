@@ -24,12 +24,14 @@ pub mod cmyk;
 pub mod color_mask;
 pub mod compound_shape;
 pub mod connector;
+pub mod contour_corners;
 pub mod corners;
 pub mod coverage;
 pub mod decode;
 pub mod dependencies;
 pub mod depth;
 pub mod dimension;
+pub mod fitted_text;
 pub mod flare;
 pub mod generated;
 pub mod graph;
@@ -60,7 +62,9 @@ pub use symbol_nine_slice::{
 pub use symbol_overrides::SymbolOverride;
 pub use symbol_pixel_aligned::SYMBOL_PIXEL_ALIGNED;
 pub use symbol_registration::{SYMBOL_REGISTRATION, SymbolRegistration};
-pub use symbol_variants::{SYMBOL_VARIANTS, SymbolSwap, SymbolVariant, VariantBases, VariantLookup, name_template_sources, name_template_sources_in};
+pub use symbol_variants::{
+    SYMBOL_VARIANTS, SymbolSwap, SymbolVariant, VariantBases, VariantLookup, art_symbol_references, name_template_sources, name_template_sources_in,
+};
 pub mod action_studio;
 pub mod links;
 pub mod live;
@@ -80,9 +84,10 @@ pub mod overprint;
 pub mod pattern;
 pub mod perspective;
 mod pixels;
-pub use pixels::{DarknessAndAlpha, GraySource, ImageObjectSample, MAX_RASTER_ALLOC, NotCmyk, PixelPick, bilevel_coverage, header_size};
+pub use pixels::{DarknessAndAlpha, GraySource, ImageObjectSample, NotCmyk, PixelPick, bilevel_coverage, header_size};
 pub mod placed_document;
 pub mod plugin_data;
+pub mod png_rows;
 pub mod ppi;
 pub mod process_setting;
 pub mod profiles;
@@ -90,6 +95,13 @@ mod pucker_bloat;
 pub mod puppet;
 pub mod random_transform;
 pub mod range;
+mod raster_limit;
+#[cfg(any(test, feature = "image-room"))]
+#[doc(hidden)]
+pub use raster_limit::with_max_raster_alloc;
+pub use raster_limit::{
+    MAX_RASTER_ALLOC, allowance_for_len, drawn_allowance, drawn_whole_limit, follow_memory, max_raster_alloc, raster_allowance, too_large_to_draw,
+};
 pub mod rastersettings;
 mod reach;
 pub mod recolor;
@@ -106,8 +118,10 @@ pub mod segment_length;
 pub mod selection;
 pub mod separated;
 pub mod setup;
+pub mod shape_data;
 pub mod shaper;
 pub mod slices;
+pub mod source;
 pub mod source_icc;
 mod stored_brush;
 pub use stored_brush::find_stored_brush;
@@ -161,7 +175,7 @@ pub use node::changed_nodes;
 pub use node::ellipse_arc_with_anchors;
 pub use node::{
     BentType, ClipPaintBounds, Clipped, Extras, ExtrasMut, ImageMarks, ImageObject, LAYER_COLORS, LayerColor, LiveShape, MaskId, Node, NodeExtras,
-    NodeId, NodeKind, OpacityMask, ShapeSource, clipping_path_in, split_clipping_path,
+    NodeId, NodeKind, OpacityMask, ShapeSource, WovenPart, clipping_path_in, split_clipping_path,
 };
 pub use node::{ForeignAttribute, ImageMap, MAX_SVG_SCRIPTS, MAX_TAG_TEXT, MAX_TAGS, ObjectAttributes, ObjectTag, SVG_EVENTS, attribute_copies};
 pub use node::{RepeaterExtent, Scaling};
@@ -190,7 +204,7 @@ pub use text::{
 pub use text::{
     CharClass, CompositeClass, CompositeFont, CompositePart, CompositeParts, CustomCharSet, KinsokuSet, MojikumiClass, MojikumiSet, MojikumiSpacing,
 };
-pub use trace::{TRACE_NAME, TraceMade, TraceView};
+pub use trace::{TRACE_NAME, TraceMade, TraceView, is_trace_group};
 pub use variables::{DataSet, DataValue, Variable, VariableKind, Variables};
 pub use vectorcraft_color as color;
 

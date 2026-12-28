@@ -1089,8 +1089,15 @@ pub(super) struct InkImage {
     pub(super) note: Option<String>,
 }
 
+/// Whether [`decode_cmyk`] gives the inks of a PSD or PSB, when they fit in memory: its merged image
+/// is CMYK without transparency.
+pub(super) fn opaque_cmyk(bytes: &[u8]) -> bool {
+    header(&mut Reader::new(bytes)).is_ok_and(|h| h.mode == Mode::Cmyk && !merged_alpha(&h))
+}
+
 /// An opaque CMYK composite as its original 8- or 16-bit ink samples. Other modes,
-/// composites with transparency, and images beyond the native CMYK pixel or allocation limit return `None`.
+/// composites with transparency, and images whose inks take more than
+/// [`vectorcraft_doc::max_raster_alloc`] or that need more than `max_alloc` bytes return `None`.
 pub(super) fn decode_cmyk(bytes: &[u8], max_alloc: u64) -> Result<Option<InkImage>, String> {
     use craft_image_codecs::{ChannelLayout, Image, SampleType};
     let mut r = Reader::new(bytes);
@@ -1099,11 +1106,11 @@ pub(super) fn decode_cmyk(bytes: &[u8], max_alloc: u64) -> Result<Option<InkImag
         return Ok(None);
     }
     let pixels = u64::from(h.width) * u64::from(h.height);
-    if pixels > vectorcraft_doc::cmyk::MAX_CMYK_PIXELS {
-        return Ok(None);
-    }
     let sample_bytes = usize::from(h.depth / 8);
     let samples = pixels * 4 * sample_bytes as u64;
+    if samples > vectorcraft_doc::max_raster_alloc() {
+        return Ok(None);
+    }
     let profile = cmyk_profile(&h);
     let icc = profile.as_ref().ok().and_then(|profile| profile.as_ref()).map(|profile| profile.bytes);
     if samples.saturating_mul(2).saturating_add(icc.map_or(0, |p| p.len() as u64)) > max_alloc {

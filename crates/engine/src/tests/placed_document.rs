@@ -153,7 +153,7 @@ fn a_placed_file_is_read_for_drawing_without_its_template_sublayers() {
     for (sublayer, held) in [(Sublayer::Art, 1), (Sublayer::Template, 0)] {
         let src = dir.file("card.vectorcraft");
         dressed_group_source(&src, "fill", sublayer);
-        let bytes = std::fs::read(&src).unwrap();
+        let bytes = std::sync::Arc::new(std::fs::read(&src).unwrap());
         let p = PlacedDocument {
             link: vectorcraft_doc::LinkInfo { page: Some(1), ..vectorcraft_doc::LinkInfo::new(&src) },
             key: "card".into(),
@@ -418,7 +418,7 @@ fn ai_editing_copy_warns_about_missing_placed_files() {
     std::fs::remove_file(&src).unwrap();
     open(&mut s, &parent);
     let doc = &s.doc().unwrap().doc;
-    let (_, missing) = cmd::place::document::full_documents(doc);
+    let (_, missing) = cmd::place::document::full_documents(doc, Default::default());
     assert!(!missing.is_empty());
     for compatible in [true, false] {
         let enc = cmd::fileio::encode_all(doc, "ai", &json!({"pdfCompatible": compatible})).unwrap();
@@ -452,12 +452,17 @@ fn opening_with_a_raised_token_skips_linked_pdf_reads() {
         write(path, &bytes);
     }
 
+    // The document is in memory, so the cancel does not end the read before its links.
+    let bytes = std::fs::read(&doc_path).unwrap();
+    let open = || crate::cmd::fileio::read_for_open(&doc_path, &bytes, Some(doc_path.clone()), &json!({}), false, false).err();
     FILES_READ.with(|r| r.borrow_mut().clear());
     let token = CancelToken::new();
     token.cancel();
-    let result = cancel::scope(&token, None, || s.execute("document.open", &json!({"path": doc_path})));
-    assert!(matches!(result, Err(EngineError::Cancelled)), "{result:?}");
-    assert_eq!(FILES_READ.with(|r| r.take()), [doc_path]);
+    let error = cancel::scope(&token, None, open);
+    assert!(matches!(error, Some(EngineError::Cancelled)), "{error:?}");
+    assert_eq!(FILES_READ.with(|r| r.take()), [""; 0]);
+    assert!(open().is_none());
+    assert_ne!(FILES_READ.with(|r| r.take()), [""; 0], "CONTROL: without a cancel the PDFs are read");
 }
 
 #[test]
@@ -481,7 +486,7 @@ fn printing_a_recovered_placement_clips_a_never_read_raster() {
     write(&source, &bytes);
     write(&raster, &super::dcs::two_plates());
     let st = s.doc().unwrap();
-    let (full, warnings) = crate::cmd::place::document::full_documents(&st.doc);
+    let (full, warnings) = crate::cmd::place::document::full_documents(&st.doc, Default::default());
     assert!(!warnings.iter().any(|warning| warning.contains("output as its preview")), "{warnings:?}");
     let _reads = full.use_prepared_placed_reads();
     let child = read(&p, &full.images[&p.key].bytes).unwrap();

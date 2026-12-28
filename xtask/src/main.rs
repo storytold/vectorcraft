@@ -24,7 +24,9 @@ mod sha256;
 mod shards;
 mod stats;
 mod test262;
+mod test_crates;
 mod test_lint;
+mod test_seed;
 mod ui_commands;
 mod version;
 mod web_fonts;
@@ -53,15 +55,19 @@ commands:
                   runs and no command has
   catalog-rows    check the language catalogs for the rows that tests need: fail on a string in a list such as
                   UI_STRINGS that a catalog has no row for (xtask/src/test_lint/catalog_rows.rs)
+  icons           check the icons of the command buttons a toolbar can hold, the panels, the effects and the option
+                  buttons: fail on a button without one, and on an icon that is missing, unused or shared
+                  (xtask/src/test_lint/icons.rs)
   i18n-report     list the strings each language's catalog lacks, shown in English (fails only on a
                   broken scan; ci runs it too)
   ui-commands     regenerate crates/mcp/src/ui_catalog.rs from desktop UI_COMMANDS; --check fails on drift
   pdf-deps        verify immutable shared PDF writer, patched Krilla and patched usvg sources
-  layers          enforce the crate dependency layering (plan/architecture.md §3)
+  layers          enforce the crate dependency layering (plan/architecture.md §3), and that the engine's and the
+                  interface's test crates build their dependencies with the features the two crates' own tests do
   wasm            cargo check --target wasm32-unknown-unknown for the wasm-safe crates, the web app and its plug-in worker;
                   a lint warning in a workspace crate fails it
   test            the workspace tests (cargo nextest when installed, else cargo test), then the doctests
-  ci              fmt --check, clippy -D warnings, test, doctests, no-bundled-fonts, no-bundled-fonts-tests, font-folder-tests, pdf-deps, assets, brands, grant-sites, cursors (warnings only), test-lint, command-params, catalog-rows, ui-commands --check, layers, wasm (stops at first failure)
+  ci              fmt --check, clippy -D warnings, test, doctests, no-bundled-fonts, no-bundled-fonts-tests, font-folder-tests, pdf-deps, assets, brands, grant-sites, cursors (warnings only), test-lint, command-params, catalog-rows, icons, ui-commands --check, layers, wasm (stops at first failure)
   ci group <group> [build | tests | clean]
                   build and run the tests and the doctests of one group of xtask/src/gate_groups.rs,
                   as ci.yml's job for it does, with the features `cargo test --workspace` gives them;
@@ -143,6 +149,7 @@ fn main() -> ExitCode {
         Some("test-lint") => test_lint::run(&root(), &rest),
         Some("command-params") => test_lint::command_reads::run(&root()),
         Some("catalog-rows") => test_lint::catalog_rows::run(&root()),
+        Some("icons") => test_lint::icons::run(&root()),
         Some("i18n-report") => cmd_i18n_report(),
         Some("ui-commands") => ui_commands::run(&root(), rest.contains(&"--check")),
         Some("layers") => cmd_layers(),
@@ -202,15 +209,18 @@ pub fn repo_files(root: &Path) -> Result<Vec<String>, String> {
     Ok(String::from_utf8_lossy(&out.stdout).split('\0').filter(|l| !l.is_empty() && root.join(l).exists()).map(str::to_owned).collect())
 }
 
-/// A `cargo` command (the one running xtask, else `cargo` on the PATH) run in the workspace root.
+/// A `cargo` command (the one running xtask, else `cargo` on the PATH) run in the workspace root,
+/// with the property tests' seed of a scheduled run ([`test_seed::set`]).
 pub fn cargo() -> Command {
     let mut c = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
     c.current_dir(root());
+    test_seed::set(&mut c);
     c
 }
 
-/// Prints `what` and runs `cmd`, which must exit successfully.
+/// Prints `what`, with the seed `cmd` has, and runs `cmd`, which must exit successfully.
 fn run(mut cmd: Command, what: &str) -> Result<(), String> {
+    let what = test_seed::shown(&cmd, what);
     eprintln!("$ {what}");
     let status = cmd.status().map_err(|e| format!("{what}: failed to spawn: {e}"))?;
     if status.success() { Ok(()) } else { Err(format!("{what}: exited with {status}")) }
@@ -284,6 +294,7 @@ fn cmd_layers() -> Result<(), String> {
     }
     let mut violations: Vec<String> = layers::check(&crates).iter().map(ToString::to_string).collect();
     violations.extend(layers::harness_in_a_product(&meta)?);
+    violations.extend(test_crates::check(&meta)?);
     violations.extend(doc_tests::check(&meta)?);
     println!();
     if violations.is_empty() {
@@ -380,6 +391,9 @@ fn archive_tests(file: &Path, part: Option<shards::Part>) -> Result<(), String> 
         c.args(["nextest", sub, "--archive-file"]).arg(file).arg("--workspace-remap").arg(root());
         c
     };
+    if let Some(repeat) = test_seed::repeat_one(&nextest("run")) {
+        eprintln!("{repeat}");
+    }
     nextest_tests(&nextest, &format!("--archive-file {}", file.display()), part)
 }
 
@@ -1079,6 +1093,7 @@ fn ci_steps() -> Vec<Step> {
         ("test-lint", Box::new(|| test_lint::run(&root(), &[]))),
         ("command-params", Box::new(|| test_lint::command_reads::run(&root()))),
         ("catalog-rows", Box::new(|| test_lint::catalog_rows::run(&root()))),
+        ("icons", Box::new(|| test_lint::icons::run(&root()))),
         ("i18n-report", Box::new(cmd_ci_i18n_report)),
         ("ui-commands", Box::new(|| ui_commands::run(&root(), true))),
         ("layers", Box::new(cmd_layers)),

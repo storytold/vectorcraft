@@ -10,6 +10,7 @@
 //! Everything reads `svgInteractivity.info`.
 
 use std::hash::{DefaultHasher, Hash, Hasher};
+pub(crate) use vectorcraft_ui_dialogs::panels::svg_interactivity::caption;
 
 use craft::behavior::{IconId, Selection, SelectionChange, keyed};
 use craft::keymap::CommandRef;
@@ -73,13 +74,6 @@ pub(crate) struct Info {
 
 /// What [`info`] was read for: drawing (uid and File Revert count), revision, and selected objects.
 pub(crate) type SelKey = ((u64, u64), u64, Vec<NodeId>);
-
-/// A side label's text without its colon: the label draws the colon itself
-/// (`CommonWords::caption`), so the catalog's "Event:" keeps its translation here.
-// PLAN: the catalog keys carry the colon the side label now adds; strip it where a label is given.
-pub(crate) fn caption(label: &'static str) -> &'static str {
-    crate::i18n::t(label).trim_end_matches(':')
-}
 
 /// The memoized [`Info`] when it was read for the current document and selection.
 fn cached(app: &VectorcraftApp) -> Option<&Info> {

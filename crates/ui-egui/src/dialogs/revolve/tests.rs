@@ -19,7 +19,7 @@ fn maps(h: &ThreeD) -> Vec<vectorcraft_effects::SurfaceMap> {
 /// In a dialog too narrow for all the pages, the More tabs menu opens the page that does not fit.
 #[test]
 fn the_more_tabs_menu_opens_the_lighting_page() {
-    let fields = std::rc::Rc::new(std::cell::RefCell::new(super::DialogFields::new()));
+    let fields = std::rc::Rc::new(std::cell::RefCell::new(craft::ui::patterns::form_dialogs::DialogFields::new()));
     let drawn = std::rc::Rc::clone(&fields);
     let pages = super::pages(REVOLVE, super::Place::Dialog);
     let app = VectorcraftApp::new(Session::new(), Default::default());
@@ -325,7 +325,7 @@ fn the_track_cube_is_off_while_a_rotation_is_mixed() {
     ])));
     fields.borrow_mut().set_mixed("rotationX");
     let shown = fields.clone();
-    let params = [super::super::track_cube::row()];
+    let params = [vectorcraft_ui_dialogs::track_cube::testing::row()];
     let mut fixture = craft::ui::testing::Fixture::new(move |ui| {
         craft::ui::patterns::form_dialogs::ParamRows::new("Rotation", &params, craft::ui::contract::Bind::bound(&mut *shown.borrow_mut())).show(ui);
     });

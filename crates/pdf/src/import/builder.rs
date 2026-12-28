@@ -12,14 +12,14 @@ use super::overlap::{MAX_OVERLAP_WORK, outlines_cover_later_glyphs, paint_over_e
 use super::reshaped;
 use super::state::{
     Builder, Cover, Frame, FrameKind, GlyphRun, GlyphText, HeldStroke, KeptGlyphs, MaskCopy, MixedClip, OfText, Painted, PatternReading, Saved,
-    Shows, TextElement, bounds, gray_png, grouped, may_overlap, mean_scale, opacity_in_range, paints, round3, stroke_layer, touches, type_stroke,
+    Shows, TextElement, bounds, gray_png, grouped, may_overlap, mean_scale, opacity_in_range, paints, stroke_layer, touches, type_stroke,
 };
 use super::{
     Affine, Appearance, AppearanceItem, Arc, BezPath, BfString, BlendMode, BottomCover, CacheKey, CellBlends, Color, Colors, Families, FillLayer,
-    FillRule, FunctionBudget, FunctionPaint, HashMap, HashSet, ImageBlob, ImageObject, Knockout, Look, LumaData, MaskSpec, MaskType, Native, Node,
-    NodeId, NodeKind, OpacityMask, Paint, PathData, PathDrawMode, Pattern, PatternDef, Placement, Rect, Scan, Shape, SoftMask, StrokeProps, TextAs,
-    TextLine, TextOverprint, TilingPattern, Upright, Walked, cell_blend, clipped, contains, extend_clip, fold_stop_opacity, function_paint,
-    gradient_shape, gray_backdrop, hides_backdrop, holds_blending_cell, is_black_and_white, is_rectangle, luminance, mask_spec, mesh_shading,
+    FillRule, FunctionBudget, FunctionPaint, HashMap, HashSet, ImageBlob, ImageObject, Knockout, Look, LumaData, MaskSpec, MaskType, Node, NodeId,
+    NodeKind, OpacityMask, Paint, PathData, PathDrawMode, Pattern, PatternDef, Placement, Rect, Scan, Shape, SoftMask, StrokeProps, TextAs, TextLine,
+    TextOverprint, TilingPattern, Upright, Walked, cell_blend, clipped, contains, extend_clip, fold_stop_opacity, function_paint, gradient_shape,
+    gray_backdrop, hides_backdrop, holds_blending_cell, is_black_and_white, is_rectangle, luminance, mask_spec, mesh_shading, note_added_stops,
     shading_gradient,
 };
 use crate::import_fonts::program_facts;
@@ -145,6 +145,7 @@ impl<'p> Builder<'p> {
             jpeg_keys: HashSet::new(),
             intent_cmyk: None,
             written_here: false,
+            layer_begins: false,
             separation_paints: HashMap::new(),
             mixed_raster_declines: HashSet::new(),
             fill_overprint: (false, 0),
@@ -314,6 +315,7 @@ impl<'p> Builder<'p> {
         self.scans_repeatable &= scan.form_content <= crate::import_scan::form_content_limit() / 2;
         self.stack = vec![Frame::new(FrameKind::Root)];
         self.root_groups.clear();
+        self.layer_begins = false;
         self.open_groups = Default::default();
         self.plain_groups.clear();
         self.blend = BlendMode::Normal;
@@ -875,7 +877,10 @@ impl<'p> Builder<'p> {
     /// what the object knocks out, and its opacity mask does not.
     fn masked_object(&mut self, n: Node, mask: OpacityMask) -> Node {
         match self.stop_opacity(&n, &mask) {
-            Some(folded) if !self.is_over_art(&n) => folded,
+            Some(mut folded) if !self.is_over_art(&n) => {
+                note_added_stops(&n, &mut folded, &mut self.colors);
+                folded
+            }
             _ => n.with_mask(Some(Box::new(mask))),
         }
     }
@@ -3110,9 +3115,8 @@ impl<'p> Builder<'p> {
         let inks = walked.and_then(|w| self.scan.ink(w, stroke, pattern));
         match p {
             craft::pdf::interpret::Paint::Color(c) => {
-                let [r, g, b, a] = c.to_rgba().components();
-                let paint = self.colors.solid(c, inks).map_or_else(|| Paint::solid(Color::rgb(round3(r), round3(g), round3(b))), Native::paint);
-                (paint, a)
+                let [.., a] = c.to_rgba().components();
+                (self.colors.solid(c, inks).paint(), a)
             }
             craft::pdf::interpret::Paint::Pattern(pat) => match pat.as_ref() {
                 Pattern::Shading(sp) => {
@@ -5159,6 +5163,37 @@ mod tests {
         });
     }
 
+    /// The objects of a hidden neutral group, such as the glyphs of a Type 3 font on a hidden layer,
+    /// stay in it and hidden in a knockout group: right in it, and in a hidden group in a visible one.
+    #[test]
+    fn the_objects_of_a_hidden_neutral_group_stay_hidden_in_a_knockout_group() {
+        with_builder(9, usize::MAX, |b| {
+            let art = [0.5, 0.25].map(|opacity| {
+                let mut n = b.outline_node(glyph(0, true, false)).unwrap();
+                n.opacity = opacity;
+                Arc::new(n)
+            });
+            let mut glyphs = Node::group(b.id(), art.to_vec());
+            glyphs.visible = false;
+            let glyphs = Arc::new(glyphs);
+            let round = Arc::new(Node::group(b.id(), vec![glyphs.clone()]));
+            for hidden in [glyphs, round] {
+                let mut beside = b.outline_node(glyph(1, true, false)).unwrap();
+                beside.opacity = 1.0;
+                let mut g = Node::group(b.id(), vec![hidden, Arc::new(beside)]);
+                (g.knockout, g.opacity) = (Knockout::On, 0.5);
+                let elements = b.knockout_elements(vec![Arc::new(g)], 0);
+                // How many objects of an element show, each with the groups round it.
+                fn showing(n: &Node) -> usize {
+                    if !n.visible { 0 } else { n.children().map_or(1, |c| c.iter().map(|c| showing(c)).sum()) }
+                }
+                // The object beside it is the only one that shows, so the group stays one element.
+                let shown: Vec<_> = elements.iter().map(|n| (n.opacity, showing(n))).collect();
+                assert_eq!(shown, [(0.5, 1)]);
+            }
+        });
+    }
+
     /// Hidden art doesn't keep the opacity that the visible art of a group shares from the group, and
     /// visible art of another opacity does.
     #[test]
@@ -5798,6 +5833,31 @@ mod tests {
                 frame.children.push(backdrop);
                 frame.child_groups.push(layer);
                 assert_eq!(b.art_below().meets(everywhere), painted, "{layer:?}");
+            }
+        });
+    }
+
+    /// A hidden opaque rectangle hides nothing under a see-through object of its group, and a visible one
+    /// does.
+    #[test]
+    fn a_hidden_object_does_not_cover_the_art_below_its_group() {
+        with_builder(100, usize::MAX, |b| {
+            for visible in [true, false] {
+                let mut path = |r: Rect, opacity: f32, visible: bool| {
+                    let mut n = Node::path(b.id(), PathData::from_bezpath(&r.to_path(0.1)), Appearance::default());
+                    n.appearance.items.push(AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::rgb(1.0, 0.0, 0.0)))));
+                    (n.opacity, n.visible) = (opacity, visible);
+                    Arc::new(n)
+                };
+                let art = vec![path(Rect::new(0.0, 0.0, 100.0, 100.0), 1.0, visible), path(Rect::new(10.0, 10.0, 20.0, 20.0), 0.5, true)];
+                let group = Node::group(b.id(), art);
+                let everywhere = Rect::new(-500.0, -500.0, 500.0, 500.0);
+                // Art below the see-through square alone.
+                let mut below = Painted::default();
+                below.add(Rect::new(12.0, 12.0, 18.0, 18.0));
+                let mut corners = MAX_COVER_CORNERS;
+                // An opaque object hides the art below it by itself.
+                assert_eq!(b.shows_below(group.children().unwrap(), &[], everywhere, &below, &mut corners), !visible, "visible: {visible}");
             }
         });
     }

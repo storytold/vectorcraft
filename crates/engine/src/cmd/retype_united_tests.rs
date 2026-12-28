@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use kurbo::{Affine, BezPath, Circle, Point, Rect, Shape as _};
@@ -200,6 +200,40 @@ fn disconnected_ink_can_use_other_cuts_to_share_a_font() {
     right.retain(|(_, _, m): &(usize, usize, GlyphMatch)| m.face.id() == serif.id());
     cut.insert(1, Cut::from_fits(1, right, TOLERANCE));
     assert_eq!(read(&cut, 0..2), (20.0, vec![(serif.id(), 'b'), (serif.id(), 'o'), (serif.id(), 'n'), (serif.id(), 'd')]));
+}
+
+#[test]
+fn ink_of_an_outline_that_reads_as_no_lettering_is_unread() {
+    let (d, _) = document(0);
+    let search = Search { db: bundled(), d: &d, pieces: &[], fitted: &[], script: None, tolerance: TOLERANCE };
+    let serif = bundled().face("Source Serif 4", "Regular").unwrap();
+    let cut = |piece, face: &Arc<FontFace>, chars: [char; 2]| {
+        let fits = chars.into_iter().zip([(0, 1), (1, 3)]).map(|(ch, (from, to))| {
+            let (gid, scale) = (face.glyph_for(ch), 36.0 / face.units_per_em());
+            let glyph = GlyphMatch {
+                face: face.clone(),
+                gid,
+                ch,
+                angle: 0.0,
+                origin: Point::ZERO,
+                scale,
+                residual: 0.005,
+                exact: false,
+                contours: 1,
+                alts: vec![],
+                alt_residuals: vec![],
+                pose_residual: 0.0,
+            };
+            (from, to, glyph)
+        });
+        (piece, Cut::from_fits(piece, fits.collect(), TOLERANCE))
+    };
+    let whole = [Whole::default(), Whole::default()];
+    let unread = |cuts: [(usize, Cut); 2]| super::unread_ink(&search, &[Joined { piece: 0, ink: 0..2 }], &whole, &HashMap::from(cuts));
+    assert!(unread([cut(0, &sans(), ['d', 'o']), cut(1, &sans(), ['n', 'd'])]).is_empty());
+    let both = HashSet::from([0, 1]);
+    assert_eq!(unread([cut(0, &sans(), ['d', 'o']), cut(1, &serif, ['n', 'd'])]), both, "no font reads both pieces");
+    assert_eq!(unread([cut(0, &sans(), ['o', 'o']), cut(1, &sans(), ['o', 'o'])]), both, "one glyph repeated is a pattern");
 }
 
 #[test]

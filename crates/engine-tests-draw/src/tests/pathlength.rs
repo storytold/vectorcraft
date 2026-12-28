@@ -820,6 +820,7 @@ fn a_pie_widget_pressed_as_a_length_is_entered_turns_from_where_it_is_now() {
 #[test]
 fn a_direction_handle_pressed_as_a_length_is_entered_moves_from_where_it_is_now() {
     let mut s = session();
+    s.prefs.show_handles_multiple_anchors = true;
     let circle = id_of(&s.execute("shape.ellipse", &json!({"x": 100, "y": 100, "width": 100, "height": 100})).unwrap());
     s.select(|_, sel| {
         sel.anchors.insert(circle, (0..4).map(|anchor| (0, anchor)).collect());
@@ -841,6 +842,7 @@ fn a_direction_handle_pressed_as_a_length_is_entered_moves_from_where_it_is_now(
 #[test]
 fn a_direction_handle_scaled_as_a_length_is_entered_scales_from_where_it_is_now() {
     let mut s = session();
+    s.prefs.show_handles_multiple_anchors = true;
     s.prefs.cmd_drag_scales_handles = true;
     let circle = id_of(&s.execute("shape.ellipse", &json!({"x": 100, "y": 100, "width": 100, "height": 100})).unwrap());
     s.select(|_, sel| {

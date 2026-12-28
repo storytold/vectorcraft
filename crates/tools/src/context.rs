@@ -17,6 +17,9 @@ pub enum MarqueeMode {
 pub struct PaintDefaults {
     pub fill: Paint,
     pub stroke: Paint,
+    /// The shape that the swatches chosen as `fill` and `stroke` give their gradients, and whether
+    /// they are pattern swatches ([`PaintDefaults::swatch_place`]).
+    pub places: super::SwatchPlaces,
     pub stroke_width: f64,
     /// The appearance new art takes (stroke options, more fills and strokes, effects), its top
     /// fill and stroke repainted with `fill`, `stroke` and `stroke_width`; `None`: one plain fill
@@ -437,7 +440,8 @@ pub struct ToolContext<'a> {
     /// guide pulls the pointer while View → Snap to Point is on.
     pub snap_tolerance: f64,
     /// Selection & Anchor Display → Show handles when multiple anchors are selected: off, Direct
-    /// Selection shows and drags handles only while a single anchor is selected.
+    /// Selection shows and drags the handles of selected segments, and an anchor's only while no
+    /// other point is selected.
     pub handles_multiple: bool,
     /// Selection & Anchor Display → Cmd/Ctrl-Drag Scales Both Handles in Proportion (off by
     /// default): on, a Direct Selection Cmd/Ctrl-drag of a direction handle scales both of its

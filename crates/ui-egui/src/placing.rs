@@ -13,18 +13,21 @@
 //! ([`available`]).
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
+pub(crate) use vectorcraft_ui_dialogs::placing::Taken;
 
 use craft::ui::dialog::{DialogId, dialog_id};
 use serde_json::{Value, json};
 use vectorcraft_engine::cancel::{self, CancelToken};
 use vectorcraft_engine::cmd::clipboard::{Clipboard, Flavour, ImageRead, ImageWork};
-use vectorcraft_engine::cmd::fileio::ImagePolicies;
+use vectorcraft_engine::cmd::fileio::{self, ImagePolicies};
 use vectorcraft_engine::cmd::links::{EmbedRead, EmbedShown};
 use vectorcraft_engine::cmd::place::{PlaceRead, QueueRead};
-use vectorcraft_engine::file_access::ScopeHandle;
+use vectorcraft_engine::file_access::{ScopeHandle, check_read_opened};
+use vectorcraft_engine::{SourceFile, SourceStamp};
 use vectorcraft_text::FontWait;
 
 use crate::VectorcraftApp;
@@ -267,6 +270,24 @@ impl Pending {
     }
 }
 
+/// What a file was when the bytes kept from it were read ([`read_to_ask`]). The default knows nothing
+/// of the file.
+#[derive(Clone, Debug, Default)]
+pub struct ReadOrigin {
+    /// The file's stamp from just before the read; `None` when it isn't known.
+    pub(crate) stamp: Option<SourceStamp>,
+    /// The real path of the open file the bytes were read from ([`crate::OpenedFile::real`]); `None` when it
+    /// isn't known.
+    real: Option<PathBuf>,
+}
+
+/// A file read before it is placed ([`Placing::bytes_next`]).
+pub(crate) struct GivenFile {
+    pub(crate) path: String,
+    pub(crate) bytes: Arc<Vec<u8>>,
+    pub(crate) origin: ReadOrigin,
+}
+
 /// The files being read for Place, in the order they were started.
 #[derive(Default)]
 pub struct Placing {
@@ -281,10 +302,10 @@ pub struct Placing {
     /// file is not placed: the user's selection before a DWG drawing's Replace selected the object
     /// it swaps again.
     pub(crate) select_on_failure: Option<Reselect>,
-    /// The path and the bytes of a drawing placed through its import options: the next place of
-    /// that path ([`crate::place::run_for_user`]) places these bytes, the ones the dialog showed,
-    /// instead of reading the file again.
-    pub(crate) bytes_next: Option<(String, vectorcraft_engine::cmd::place::GivenBytes)>,
+    /// The file being placed through its import options ([`crate::place::run_from_dialog`]): the next
+    /// place of its path places these bytes, the ones the dialog showed, instead of reading the file
+    /// again.
+    pub(crate) bytes_next: Option<GivenFile>,
     /// A deferred paste awaiting its own Swatch Conflict dialog.
     swatch_paste: Option<PendingSwatch>,
     /// Set by unit tests whose app reads the files the user places off the UI thread.
@@ -403,21 +424,47 @@ pub fn start(app: &mut VectorcraftApp, p: &Value, dropped: bool) -> Result<Value
     // one selected after it.
     let r = app.session.finish_tool_edit();
     crate::canvas::apply_requests(app, r);
-    let given = given_bytes(app, p);
+    let given = given_file(app, p);
     let mut job = app.session.prepare_place(p).map_err(|e| e.to_string())?;
-    if let Some(bytes) = given {
-        job = job.with_bytes(bytes);
+    if let Some(file) = given {
+        job = job.with_bytes(file.bytes).read_when(file.origin.stamp);
     }
     let name = job.name();
     let insertion = Insertion::of(app).ok_or("no document")?;
     spawn(app, name.clone(), name, dropped, move || job.read().map(|r| Read::Place(Box::new(r), insertion)).map_err(|e| e.to_string()))
 }
 
-/// The bytes [`Placing::bytes_next`] holds for the file `p`'s `path` names, taken; `None` (and the
-/// bytes dropped) for any other place.
-pub(crate) fn given_bytes(app: &mut VectorcraftApp, p: &Value) -> Option<vectorcraft_engine::cmd::place::GivenBytes> {
-    let (path, bytes) = app.placing.bytes_next.take()?;
-    (p.get("path").and_then(Value::as_str) == Some(path.as_str())).then_some(bytes)
+/// The file [`Placing::bytes_next`] holds when `p`'s `path` names it, taken; `None` (and the file
+/// dropped) for any other place.
+pub(crate) fn given_file(app: &mut VectorcraftApp, p: &Value) -> Option<GivenFile> {
+    let path = p.get("path").and_then(Value::as_str);
+    app.placing.bytes_next.take().filter(|file| path == Some(file.path.as_str()))
+}
+
+/// Whether the caller may read the file whose bytes [`Placing::bytes_next`] holds, where it was when
+/// they were read: its path may lead to another file by now. Passes when no bytes are held.
+pub(crate) fn check_given(app: &VectorcraftApp) -> Result<(), String> {
+    app.placing.bytes_next.as_ref().map_or(Ok(()), |file| check_read_opened(file.origin.real.as_deref()))
+}
+
+/// The bytes of the file at `path` that a place asks about before it starts, and what the file was when
+/// they were read: those of [`Placing::bytes_next`] when it holds that file, else read through the
+/// app's services. A file read by its path alone, not through `open_reader`, has no known real path.
+pub(crate) fn read_to_ask(app: &VectorcraftApp, path: &str) -> Result<(Arc<Vec<u8>>, ReadOrigin), String> {
+    if let Some(file) = app.placing.bytes_next.as_ref().filter(|file| file.path == path) {
+        return Ok((Arc::clone(&file.bytes), file.origin.clone()));
+    }
+    let stamp = SourceFile::stamp_of(path);
+    let (bytes, real) = if let Some(open) = &app.services.open_reader {
+        let mut file = open(path)?;
+        let mut bytes = vec![];
+        file.reader.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+        (bytes, file.real)
+    } else {
+        let read = app.services.read.as_ref().ok_or("no file reader")?;
+        (read(path)?, None)
+    };
+    Ok((fileio::share_file(bytes), ReadOrigin { stamp, real }))
 }
 
 /// `file.place.queue` with `p` for the active document, its files read and their thumbnails made off
@@ -965,18 +1012,21 @@ impl Placed {
         Placed { warnings, clip_group: false }
     }
 
-    /// Show it in the status bar: the first warning, with how many there are, and all of them in the
-    /// status bar's hover ([`crate::io::show_with_notes`]). Art placed in a clip group also says how
-    /// to edit its contents or release it. A place without warnings outside a clip group shows nothing.
+    /// Show it in the status bar: [`Self::counted`], with all the warnings in the status bar's hover
+    /// ([`crate::io::show_with_notes`]). Art placed in a clip group also says how to edit its contents
+    /// or release it. A place without warnings outside a clip group shows nothing.
     pub(crate) fn report(self, app: &mut VectorcraftApp) {
-        let Placed { warnings, clip_group } = self;
-        let Some(first) = warnings.first() else {
-            if clip_group {
-                app.status(PLACED_CLIP_GROUP);
-            }
-            return;
-        };
-        let (one, other) = if clip_group {
+        if let Some(status) = self.counted() {
+            crate::io::show_with_notes(app, status, self.warnings);
+        } else if self.clip_group {
+            app.status(PLACED_CLIP_GROUP);
+        }
+    }
+
+    /// The message with the first warning and how many there are. `None` without warnings.
+    pub(crate) fn counted(&self) -> Option<String> {
+        let first = self.warnings.first()?;
+        let (one, other) = if self.clip_group {
             (
                 "Placed in a clip group (double-click it to edit its contents, or use Object › Clipping Mask › Release) with {n} note: {first}",
                 "Placed in a clip group (double-click it to edit its contents, or use Object › Clipping Mask › Release) with {n} notes: {first}",
@@ -984,8 +1034,7 @@ impl Placed {
         } else {
             ("Placed with {n} note: {first}", "Placed with {n} notes: {first}")
         };
-        let status = crate::i18n::msg_n(warnings.len() as u64, one, other, &[("first", first)]);
-        crate::io::show_with_notes(app, status, warnings);
+        Some(crate::i18n::msg_n(self.warnings.len() as u64, one, other, &[("first", first)]))
     }
 }
 
@@ -1144,16 +1193,6 @@ pub(crate) fn cancel_swatch_paste(app: &mut VectorcraftApp) {
         }
         finish_chain(app, waiting.chain);
     }
-}
-
-/// What a question a deferred paste waits on answered this pass.
-pub(crate) enum Taken {
-    /// The user answered; the value has the keys `command`, `params`, `deferred` and `asked`.
-    Answered(Value),
-    /// The question closed without an answer.
-    Cancelled,
-    /// The question is still open.
-    Open,
 }
 
 /// The questions a paste asks before it runs, which differ in the param that holds the answer and

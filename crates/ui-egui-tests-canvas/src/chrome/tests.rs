@@ -542,7 +542,8 @@ fn the_status_bar_rotation_picker_requires_a_document_view() {
 }
 
 /// While background work runs the status bar shows it where the message was, with the count of the jobs after the
-/// first, and the message of the work's result takes the same place when it ends. Screen readers find the progress.
+/// first, and the message of the work's result takes the same place when it ends. Screen readers find the progress. A
+/// command refused meanwhile shows why after the progress.
 #[test]
 fn background_activity_keeps_the_status_message_origin() {
     let mut bar = status_readout_app();
@@ -574,7 +575,14 @@ fn background_activity_keeps_the_status_message_origin() {
     let message = status_text(&several, "Saving test.vectorcraft");
     assert!(message.text.ends_with("(+1)"), "{message:?}");
     assert_eq!(message.at.x, before);
+    assert!(!several.iter().any(|t| t.text.starts_with("Exporting")), "the count stands for the second job's line: {several:?}");
     assert!(!bar.fixture.by_role(Role::PROGRESS_INDICATOR).is_empty(), "the busy progress stays accessible: {:?}", bar.names());
+    let refused = bar.app().run("layer.delete", json!({"ids": [999_999]})).unwrap_err();
+    assert_eq!(bar.app().ui.status, refused);
+    let both = status_readout_frame(&mut bar);
+    let progress = status_text(&both, "Saving test.vectorcraft");
+    assert_eq!(progress.at.x, before, "the progress stays where it was");
+    assert!(status_text(&both, "invalid parameters").at.x > progress.at.x, "the refusal shows after it: {both:?}");
     tx.send(()).unwrap();
     crate::background::wait_all(&mut bar.app());
     let after = status_readout_frame(&mut bar);
@@ -1115,7 +1123,7 @@ fn direct_selection_bar() -> (Shown, serde_json::Value) {
 fn the_point_options_menu_sets_each_preference() {
     let (mut bar, _) = direct_selection_bar();
     let rows = [
-        ("Show Handles When Multiple Anchors Are Selected", "showHandlesMultipleAnchors", false),
+        ("Show Handles When Multiple Anchors Are Selected", "showHandlesMultipleAnchors", true),
         ("Delete Removes Anchor Points and Keeps Paths Joined", "deleteKeepsPathsJoined", true),
         ("Double-Click Adds Anchor Points", "doubleClickAddsAnchorPoints", true),
         ("Keep Handle Angles When Reshaping Segments", "reshapeKeepsHandleAngles", true),
@@ -1141,10 +1149,10 @@ fn the_point_options_menu_sets_each_preference() {
 #[test]
 fn the_point_options_menu_follows_the_preferences() {
     let (mut bar, _) = direct_selection_bar();
-    bar.app().run("prefs.set", json!({"values": {"showHandlesMultipleAnchors": false, "reshapeKeepsHandleAngles": true}})).unwrap();
+    bar.app().run("prefs.set", json!({"values": {"showHandlesMultipleAnchors": true, "reshapeKeepsHandleAngles": true}})).unwrap();
     bar.settle().click("Point Options").settle();
     for (label, on) in [
-        ("Show Handles When Multiple Anchors Are Selected", false),
+        ("Show Handles When Multiple Anchors Are Selected", true),
         ("Double-Click Adds Anchor Points", false),
         ("Keep Handle Angles When Reshaping Segments", true),
     ] {

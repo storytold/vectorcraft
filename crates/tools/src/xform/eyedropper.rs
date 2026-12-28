@@ -36,6 +36,11 @@
 //! (the Live Paint Bucket's, the Shape Builder's fill), a click once its stop is no longer
 //! selected ends the pick without sampling and switches back to that tool.
 //!
+//! The eyedropper of a Fill or Stroke popover sets the `paint` option (the tool to return to): the next
+//! click on art samples the color under the cursor into the active fill or stroke (`paint.sampleColor`),
+//! also with Shift or Alt held, and switches back to that tool. While the Color Mixer view edits a
+//! gradient stop or a freeform point, the popover's eyedropper sets `stop` or `freeformPoint` instead.
+//!
 //! Gradient mesh points picked with the Mesh tool, Direct Selection or the Lasso before switching
 //! to the Eyedropper stay picked (its `meshPoints` option), and go back to one of those tools
 //! switched to next. While a selected, editable mesh has picked points, a click or Shift-click on an image or
@@ -83,6 +88,8 @@ pub struct EyedropperTool {
     stop: Option<String>,
     /// Sampling for the selected freeform point: the tool to switch back to afterwards.
     point: Option<String>,
+    /// Sampling one color for the active fill or stroke: the tool to switch back to afterwards.
+    paint: Option<String>,
     /// The Type tool's highlighted range while sampling, including its selection overlay.
     text_selection: crate::text::TypeTool,
     /// Brush Options › Key Color (Hue Shift): sample into the dialog, then [`Self::stop`].
@@ -93,6 +100,8 @@ pub struct EyedropperTool {
     mesh_points: MeshPointSelection,
     /// The points `meshPoints` was given, in its order; those in [`Self::mesh_points`] are still picked.
     given_mesh_points: Vec<(NodeId, usize)>,
+    /// Were those points picked together with the selection? Held for the tool chosen next.
+    mesh_points_join_selection: bool,
     /// A click where no art shows does nothing ([`Self::art_only`]).
     art_only: bool,
 }
@@ -1437,7 +1446,7 @@ impl Tool for EyedropperTool {
             }
             Click::NoMemory => vec![Action::Status(NO_MEMORY.into())],
             Click::BrushKeyColor(c, _) => {
-                let back = self.stop.take().unwrap_or_else(|| "selection".to_string());
+                let back = self.take_back();
                 self.brush_key_color = false;
                 vec![Action::Dialog("brushKeyColor".into(), json!({ "color": color_json(&c) })), Action::SwitchTool(back)]
             }
@@ -1451,6 +1460,10 @@ impl Tool for EyedropperTool {
                 self.point = None;
                 let params = json!({ "index": index, "stroke": !cx.fill_active, "color": color_json(&color), "keepModel": true });
                 vec![Action::Exec("paint.freeform.setPoint".into(), params), Action::SwitchTool(back)]
+            }
+            Click::SamplePaint(color, _, back) => {
+                self.paint = None;
+                vec![Action::Exec("paint.sampleColor".into(), json!({ "color": color_json(&color) })), Action::SwitchTool(back)]
             }
             Click::MeshPoints(id, points) => {
                 let mut params = json!({ "id": id.0, "points": points });
@@ -1509,7 +1522,7 @@ impl Tool for EyedropperTool {
         self.click_with_source(cx, p, mods, false, &source)?.object().map(|id| HoverTarget { id, arrow: None })
     }
 
-    /// Expose a transient text range alongside gradient-stop and brush-key sampling state.
+    /// Expose a transient text range alongside sampling state for stops, freeform points, paint and brush key colors.
     fn options(&self) -> Value {
         let selected = self.text_selection.options();
         let mut options = if selected.get("editing").is_some_and(|v| !v.is_null()) { selected } else { json!({}) };
@@ -1517,6 +1530,9 @@ impl Tool for EyedropperTool {
             o.insert("stop".into(), json!(self.stop));
             if let Some(back) = &self.point {
                 o.insert("freeformPoint".into(), json!(back));
+            }
+            if let Some(back) = &self.paint {
+                o.insert("paint".into(), json!(back));
             }
             o.insert("brushKeyColor".into(), json!(self.brush_key_color));
             if let Some(binding) = &self.image_trace_ignore_color {
@@ -1538,6 +1554,12 @@ impl Tool for EyedropperTool {
         self.given_mesh_points.extend(picked.iter().filter(|point| !given.contains(*point)).copied());
         self.mesh_points = picked;
     }
+    fn mesh_points_join_selection(&self) -> bool {
+        self.mesh_points_join_selection
+    }
+    fn set_mesh_points_join_selection(&mut self, join: bool) {
+        self.mesh_points_join_selection = join;
+    }
     fn replace_text_reselection(&mut self, before: Option<DrawingSelection>) -> Option<DrawingSelection> {
         self.text_selection.replace_text_reselection(before)
     }
@@ -1548,7 +1570,7 @@ impl Tool for EyedropperTool {
         self.text_selection.set_new_type(new_type);
     }
 
-    /// Accept a stop target, or the selection or the mesh points picked, transferred from the
+    /// Accept a stop, freeform point or paint pick, or a text selection or picked mesh points transferred from the
     /// Type tool or a tool that picks mesh points.
     fn set_option(&mut self, key: &str, value: &Value) {
         match key {
@@ -1556,12 +1578,21 @@ impl Tool for EyedropperTool {
                 self.stop = value.as_str().map(str::to_string);
                 if self.stop.is_some() {
                     self.point = None;
+                    self.paint = None;
                 }
             }
             "freeformPoint" => {
                 self.point = value.as_str().map(str::to_string);
                 if self.point.is_some() {
                     self.stop = None;
+                    self.paint = None;
+                }
+            }
+            "paint" => {
+                self.paint = value.as_str().map(str::to_string);
+                if self.paint.is_some() {
+                    self.stop = None;
+                    self.point = None;
                 }
             }
             "brushKeyColor" => self.brush_key_color = value.as_bool().unwrap_or(false),
@@ -1569,6 +1600,7 @@ impl Tool for EyedropperTool {
             "meshPoints" => {
                 self.given_mesh_points = crate::meshedit::points_of(value);
                 self.mesh_points = Arc::new(self.given_mesh_points.iter().copied().collect());
+                self.mesh_points_join_selection = false;
             }
             "textSelection" => self.text_selection.set_option(key, value),
             _ => {}
@@ -1578,7 +1610,7 @@ impl Tool for EyedropperTool {
     fn check_option(&self, key: &str, value: &Value) -> Result<(), String> {
         use crate::option_check as c;
         match key {
-            "stop" | "freeformPoint" => c::string_or_null(key, value),
+            "stop" | "freeformPoint" | "paint" => c::string_or_null(key, value),
             "brushKeyColor" => c::boolean(key, value),
             "textSelection" => self.text_selection.check_option(key, value),
             _ => Err(c::unknown(key)),
@@ -1612,10 +1644,10 @@ impl Tool for EyedropperTool {
             return vec![Action::SwitchTool(back)];
         }
         if let Some(binding) = self.image_trace_ignore_color.take() {
-            let back = self.stop.take().unwrap_or_else(|| "selection".to_string());
+            let back = self.take_back();
             return vec![Action::Dialog("imageTraceIgnoreColor".into(), json!({ "binding": binding, "cancel": true })), Action::SwitchTool(back)];
         }
-        let back = self.stop.take().unwrap_or_else(|| "selection".to_string());
+        let back = self.take_back();
         self.brush_key_color = false;
         vec![Action::SwitchTool(back)]
     }
@@ -1626,7 +1658,8 @@ impl Tool for EyedropperTool {
     }
 
     fn returns_to(&self) -> Option<&str> {
-        self.point.as_deref().or_else(|| self.stop.as_deref().filter(|_| !self.brush_key_color && self.image_trace_ignore_color.is_none()))
+        let paints = self.stop.as_deref().or(self.paint.as_deref());
+        self.point.as_deref().or_else(|| paints.filter(|_| !self.brush_key_color && self.image_trace_ignore_color.is_none()))
     }
 
     /// Escape is the tool's while a pick is armed, so it switches back and ends nothing else.
@@ -1651,6 +1684,8 @@ enum Click {
     Back(String),
     /// This color, sampled from this object, goes to the armed freeform point.
     SamplePoint(Color, NodeId, usize, String),
+    /// This color, sampled from this object, goes to the active fill or stroke for an armed `paint` pick.
+    SamplePaint(Color, NodeId, String),
     /// The fill color goes to these points of this selected gradient mesh.
     MeshPoints(NodeId, Vec<usize>),
     /// `appearance.copyFrom` this source, with `reverse` or `append` or neither.
@@ -1670,6 +1705,7 @@ impl Click {
             Click::ImageTrace(_) | Click::NoMemory | Click::Back(_) | Click::Paper(_) => None,
             Click::BrushKeyColor(_, id)
             | Click::SamplePoint(_, id, ..)
+            | Click::SamplePaint(_, id, _)
             | Click::MeshPoints(id, ..)
             | Click::CopyFrom(id, _)
             | Click::Sample { source: id, .. } => Some(*id),
@@ -1684,9 +1720,14 @@ impl EyedropperTool {
         Self { art_only: true, ..Self::default() }
     }
 
-    /// Is a gradient stop, freeform point, Brush Key Color or Image Trace Ignore Color pick armed?
+    /// Is a gradient stop, freeform point, active paint, Brush Key Color or Image Trace Ignore Color pick armed?
     fn picking(&self) -> bool {
-        self.stop.is_some() || self.point.is_some() || self.brush_key_color || self.image_trace_ignore_color.is_some()
+        self.stop.is_some() || self.point.is_some() || self.paint.is_some() || self.brush_key_color || self.image_trace_ignore_color.is_some()
+    }
+
+    /// Disarms a `stop` or `paint` pick and gives the tool to switch back to, the Selection tool when none was named.
+    fn take_back(&mut self) -> String {
+        self.stop.take().or_else(|| self.paint.take()).unwrap_or_else(|| "selection".to_string())
     }
 
     /// A click at `p`, where no art shows, as a sample of the paper the canvas shows there: the
@@ -1749,6 +1790,9 @@ impl EyedropperTool {
         }
         if self.brush_key_color {
             return sampled(&Click::BrushKeyColor);
+        }
+        if let Some(back) = &self.paint {
+            return sampled(&|color, source| Click::SamplePaint(color, source, back.clone()));
         }
         // A pick for a stop of the gradient of a tool that paints with the chosen colors (the
         // default paint's: the Live Paint Bucket's, or the Shape Builder's fill) ends without
@@ -2056,6 +2100,7 @@ mod tests {
         for (key, armed, off) in [
             ("stop", json!("gradient"), Value::Null),
             ("freeformPoint", json!("gradient"), Value::Null),
+            ("paint", json!("selection"), Value::Null),
             ("brushKeyColor", json!(true), json!(false)),
             ("imageTraceIgnoreColor", json!({}), Value::Null),
         ] {
@@ -2152,6 +2197,38 @@ mod tests {
         t.set_option("imageTraceIgnoreColor", &json!({"dialog": "imageTrace"}));
         t.set_option("stop", &json!("livePaintBucket"));
         assert_eq!(t.returns_to(), None);
+    }
+
+    /// Armed with `paint`, one click samples the color alone into the active paint, also with Shift or Alt held,
+    /// and switches back. A click where no art shows, and Escape, sample nothing.
+    #[test]
+    fn the_paint_option_samples_one_color_then_switches_back() {
+        let (d, id) = doc_with_rect();
+        let (s, p) = (Selection::default(), paint());
+        let cx = cx(&d, &s, &p);
+        let mut t = EyedropperTool::default();
+        for mods in [Mods::default(), Mods { alt: true, ..Mods::default() }, Mods { shift: true, ..Mods::default() }] {
+            t.set_option("paint", &json!("rectangle"));
+            assert_eq!(t.returns_to(), Some("rectangle"));
+            assert_eq!(t.hover_object(&cx, Point::new(100.0, 150.0), mods).map(|h| h.id), Some(id));
+            assert!(t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 400.0, 400.0).with_mods(mods)).is_empty(), "still armed");
+            let a = t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 100.0, 150.0).with_mods(mods));
+            let sample = Action::Exec("paint.sampleColor".into(), json!({"color": color_json(&Color::BLACK)}));
+            assert_eq!(a, vec![sample, Action::SwitchTool("rectangle".into())]);
+            assert_eq!(t.returns_to(), None, "one sample only");
+        }
+        t.set_option("paint", &json!("rectangle"));
+        assert!(t.claims_key(&cx, ToolKey::Escape));
+        assert_eq!(t.key(&cx, ToolKey::Escape, Mods::default()), vec![Action::SwitchTool("rectangle".into())]);
+        assert_eq!(t.returns_to(), None);
+        // The last pick armed takes the click.
+        for (first, last) in [("paint", "stop"), ("stop", "paint"), ("paint", "freeformPoint"), ("freeformPoint", "paint")] {
+            let mut t = EyedropperTool::default();
+            t.set_option(first, &json!("pen"));
+            t.set_option(last, &json!("rectangle"));
+            assert_eq!(t.returns_to(), Some("rectangle"), "{first} then {last}");
+            assert_eq!(t.options()[first].as_str(), None, "{first} then {last}");
+        }
     }
 
     /// #8024: Escape ends a gradient stop's pick and a Key Color pick without sampling and
@@ -2571,6 +2648,7 @@ mod tests {
         use craft_geom::shapes::rectangle;
         use vectorcraft_doc::Appearance;
         placed::set_loader(|pd, bytes| {
+            let bytes = bytes.as_slice();
             if matches!(pd.key.as_str(), "exposed-lower" | "eyedropper-loader-failure") {
                 LINKED_PAGE_FAILURES.with(|n| n.set(n.get() + 1));
             }

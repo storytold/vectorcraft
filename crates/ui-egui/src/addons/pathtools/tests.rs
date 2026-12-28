@@ -405,7 +405,7 @@ fn the_effect_choices_offer_the_effects_default_and_only_values_its_params_name(
         ("addon.path.split", "anchors"),
     ] {
         let doc = vectorcraft_effects::effect_info(effect).unwrap();
-        let options = super::effect_choices(effect, key).expect(key);
+        let options = vectorcraft_ui_dialogs::addons::pathtools::testing::effect_choices(effect, key).expect(key);
         let default = doc.defaults[key].as_str().unwrap();
         assert!(options.iter().any(|(_, value)| *value == default), "{effect} {key}");
         assert!(options.iter().all(|(_, value)| doc.params.contains(&format!("\"{value}\""))), "{effect} {key}");

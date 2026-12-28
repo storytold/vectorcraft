@@ -252,6 +252,7 @@ fn main() -> ExitCode {
     }
     // DWG drawings open through that copy, so a damaged file can't end this process.
     vectorcraft_engine::dwg::use_own_worker();
+    vectorcraft_render::follow_installed_memory();
     // Before the first render: the cores the process may run on.
     #[cfg(windows)]
     windows_cores::install();
@@ -261,6 +262,7 @@ fn main() -> ExitCode {
     #[cfg(target_os = "macos")]
     mac_fonts::install();
     prefs_dir::install_fonts();
+    prefs_dir::install_saved_font_list("cli");
     // The Language packs installed in the shared font store; `proof.installPack` returns once
     // installed.
     prefs_dir::use_language_packs();
@@ -722,12 +724,7 @@ fn thumbnail(args: &[String]) -> Result<(), String> {
     let [input, output] = <[&str; 2]>::try_from(files).map_err(|_| "thumbnail needs IN and OUT")?;
     // A DWG worker ends by then too, so the exit below leaves no conversion running.
     vectorcraft_engine::dwg::use_own_worker_for(THUMBNAIL_TIME);
-    // The process ends when the time is up, wherever the work is: OUT is written whole or not at all.
-    std::thread::spawn(|| {
-        std::thread::sleep(THUMBNAIL_TIME);
-        errln!("vectorcraft-cli: thumbnail: took longer than {} seconds", THUMBNAIL_TIME.as_secs());
-        std::process::exit(1);
-    });
+    limit_thumbnail_time(std::thread::Builder::new())?;
     let len = std::fs::metadata(input).map_err(|e| format!("{input}: {e}"))?.len();
     if len > THUMBNAIL_MAX_FILE {
         return Err(format!("{input}: larger than {} MiB", THUMBNAIL_MAX_FILE >> 20));
@@ -746,6 +743,18 @@ fn thumbnail(args: &[String]) -> Result<(), String> {
         .ok_or_else(|| format!("{input}: the document shows nothing"))?;
     let png = img.to_png().map_err(|e| format!("{input}: {e}"))?;
     write_whole(Path::new(output), &png, |tmp, out| std::fs::rename(tmp, out), &mut std::io::stderr()).map_err(|e| format!("{output}: {e}"))
+}
+
+/// Ends the process once [`THUMBNAIL_TIME`] is up, wherever the work is: OUT is written whole or not
+/// at all. The error says that the system did not start the thread, made by `timer`, that waits for
+/// the time.
+fn limit_thumbnail_time(timer: std::thread::Builder) -> Result<(), String> {
+    let started = timer.spawn(|| {
+        std::thread::sleep(THUMBNAIL_TIME);
+        errln!("vectorcraft-cli: thumbnail: took longer than {} seconds", THUMBNAIL_TIME.as_secs());
+        std::process::exit(1);
+    });
+    started.map(drop).map_err(|e| format!("thumbnail: the time limit could not start: {e}"))
 }
 
 /// The PNG `thumbnail` writes for a native document or template at `input` from the preview it
@@ -1108,6 +1117,19 @@ mod text_args_tests {
     fn unicode_arguments_pass_unchanged() {
         let args = text_args(["info", "画像 é.svg"].map(OsString::from)).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(args, ["info", "画像 é.svg"]);
+    }
+}
+
+#[cfg(all(test, target_pointer_width = "64"))]
+mod thumbnail_time_tests {
+    use super::limit_thumbnail_time;
+
+    #[test]
+    fn a_time_limit_that_cannot_start_is_an_error_not_a_panic() {
+        // (No system has room for a stack this large.)
+        let refused = std::thread::Builder::new().stack_size(1 << 62);
+        let e = limit_thumbnail_time(refused).unwrap_err();
+        assert!(e.contains("time limit could not start"), "{e}");
     }
 }
 

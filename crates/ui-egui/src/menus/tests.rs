@@ -2,6 +2,8 @@ use craft::menu::Node;
 
 use super::*;
 use crate::i18n::LangExt;
+use craft::keymap::CommandRef;
+use serde_json::Value;
 
 include!("../tests/support/menus/tests.rs");
 

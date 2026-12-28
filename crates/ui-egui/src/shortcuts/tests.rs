@@ -436,6 +436,45 @@ fn arrows_move_the_corner_a_neighbor_shares() {
     }
 }
 
+/// Mesh points that Direct Selection's marquee picked with a path move with it by an arrow key in one undo step, and
+/// the other mesh points stay. Alt copies objects selected whole, and the originals stay as they were.
+#[test]
+fn arrows_move_mesh_points_picked_with_a_path() {
+    use vectorcraft_tools::{PointerEvent, PointerKind};
+    // The marquee's far corner takes one corner of the square, or all four.
+    for (corner, alt) in [((110.0, 20.0), false), ((160.0, 70.0), false), ((160.0, 70.0), true)] {
+        let mut app = new_app();
+        let mut square = |x: i32| {
+            let params = json!({"x": x, "y": 10, "width": 50, "height": 50});
+            app.session.execute("shape.rectangle", &params).unwrap()["id"].as_u64().unwrap()
+        };
+        let (mesh, path) = (square(10), square(100));
+        app.session.execute("object.mesh.create", &json!({"ids": [mesh], "rows": 1, "cols": 1})).unwrap();
+        app.session.execute("select.none", &json!({})).unwrap();
+        app.select_tool("directSelection");
+        let view = app.view_info();
+        for (kind, (x, y)) in [(PointerKind::Down, (50.0, -5.0)), (PointerKind::Drag, corner), (PointerKind::Up, corner)] {
+            app.session.pointer(&PointerEvent::new(kind, x, y), view).unwrap();
+        }
+        let state = |app: &VectorcraftApp| {
+            let st = app.session.active().unwrap();
+            let node = |id| st.doc.node(NodeId(id)).unwrap();
+            let vectorcraft_doc::NodeKind::Mesh(grid) = &node(mesh).kind else { panic!("not a mesh") };
+            let xs: Vec<f64> = grid.points.iter().map(|p| p.p.x).collect();
+            (xs, node(path).path_data().unwrap().anchors().find(|(_, _, a)| a.p.y == 10.0).unwrap().2.p.x, st.history.undo.len())
+        };
+        let (xs, x, undo) = state(&app);
+        assert_eq!((xs, x), (vec![10.0, 60.0, 10.0, 60.0], 100.0));
+        super::nudge(&mut app, RIGHT, craft::keymap::Mods { alt, ..Default::default() }, false);
+        // The lower right mesh point is in the larger marquee only.
+        let lower = if corner.1 > 60.0 { 61.0 } else { 60.0 };
+        let moved = if alt { (vec![10.0, 60.0, 10.0, 60.0], 100.0) } else { (vec![10.0, 61.0, 10.0, lower], 101.0) };
+        let (xs, x, steps) = state(&app);
+        assert_eq!((xs, x), moved, "corner {corner:?}, alt {alt}: {}", app.ui.status);
+        assert_eq!(steps, undo + 1, "corner {corner:?}, alt {alt}");
+    }
+}
+
 /// Alt+arrows step the spacing of selected vertical type, Alt+Shift the baseline and Alt+Cmd by five.
 #[test]
 fn alt_arrows_rotate_for_selected_vertical_type() {
@@ -510,6 +549,32 @@ fn selected_vertical_area_and_path_type_use_vertical_spacing_chords() {
     for id in [area, on_path] {
         assert_eq!(last_style(&mut app, id, "tracking"), json!(20.0));
     }
+}
+
+/// With Backtick held, which nudges pattern paint only, Alt with an arrow leaves the spacing of selected type alone
+/// and copies neither type nor other art.
+#[test]
+fn a_pattern_only_alt_arrow_keeps_the_spacing_of_type() {
+    let mut app = new_app();
+    let params = json!({"x": 20, "y": 50, "text": "One Two", "size": 20});
+    let id = app.session.execute("text.create", &params).unwrap()["id"].as_u64().unwrap();
+    app.select_tool("directSelection");
+    app.session.execute("select.set", &json!({"ids": [id]})).unwrap();
+    let rect = app.session.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap();
+    let before = ["leading", "tracking"].map(|field| last_style(&mut app, id, field));
+    let alt = craft::keymap::Mods { alt: true, ..Default::default() };
+    for selected in [rect, id] {
+        app.session.execute("select.set", &json!({"ids": [selected]})).unwrap();
+        let steps = undo_len(&app);
+        for direction in [DOWN, RIGHT] {
+            super::nudge(&mut app, direction, alt, true);
+        }
+        assert_eq!(app.session.active().unwrap().selection.objects, [NodeId(selected)], "no copy is selected");
+        assert_eq!(undo_len(&app), steps, "nothing has a pattern to move");
+    }
+    assert_eq!(["leading", "tracking"].map(|field| last_style(&mut app, id, field)), before);
+    super::nudge(&mut app, DOWN, alt, false);
+    assert_eq!(last_style(&mut app, id, "leading"), json!(26.0), "without Backtick the arrow steps the leading");
 }
 
 /// Alt+arrows step a selected type object instead of copying it; a rectangle with Alt is copied.

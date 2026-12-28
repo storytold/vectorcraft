@@ -1568,6 +1568,13 @@ fn tile_frame(tile: &Node) -> Option<kurbo::Rect> {
     first.geometric_bounds().filter(|_| unpainted_rectangle(first))
 }
 
+/// The object that a Pattern brush takes for the tile `tile`, a group, when that is all it holds past
+/// its frame: the tile's id goes in place of the object's there ([`pattern_brush`]).
+pub(super) fn tile_object(tile: &Node) -> Option<NodeId> {
+    tile_frame(tile)?;
+    Some(without_first(tile.clone()).id).filter(|id| *id != tile.id)
+}
+
 /// [`finish_brushes`] with at most `budget` of [`art_weight`] copied into the brushes (each brush
 /// that uses a section holds its own copy): a brush whose art would go past it is left out.
 pub(super) fn finish_brushes_within(

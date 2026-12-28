@@ -253,6 +253,32 @@ impl SampleProfile {
             let _ = rgba_in_srgb(rgba, source, source.kind == vectorcraft_color::cms::ProfileKind::Gray, scratch);
         }
     }
+
+    /// Convert RGB pixels in place to the active document's RGB space, from the profile they are in
+    /// and not through sRGB, so that colors outside sRGB keep their place. Pixels that are in that
+    /// space already stay as they are. Pixels without a usable profile, and those that can't be
+    /// converted from theirs, are taken as sRGB, as the renderer shows them.
+    pub fn convert_to_working_rgb(&self, rgb: &mut [[u8; 3]]) {
+        let cms = vectorcraft_color::cms::active();
+        if self.working || (self.source.is_none() && cms.rgb_is_srgb()) {
+            return;
+        }
+        let (mut src, mut dst) = (Vec::with_capacity(RUN * 3), vec![0.0; RUN * 3]);
+        let mut convert = |source: Option<&IccProfile>, rgb: &mut [[u8; 3]]| {
+            for run in rgb.chunks_mut(RUN) {
+                src.clear();
+                src.extend(run.as_flattened().iter().map(|v| f32::from(*v) / 255.0));
+                let dst = dst.get_mut(..src.len())?;
+                // A failed conversion fails on its first run, before any sample changed.
+                cms.rgb_pixels_to_rgb(source, &src, dst)?;
+                run.as_flattened_mut().iter_mut().zip(dst).for_each(|(v, x)| *v = (*x * 255.0).round() as u8);
+            }
+            Some(())
+        };
+        if self.source.as_ref().and_then(|source| convert(Some(source), rgb)).is_none() && !cms.rgb_is_srgb() {
+            let _ = convert(None, rgb);
+        }
+    }
 }
 
 /// The largest change, as a fraction of a sample's full scale, that converting with an sRGB
@@ -347,6 +373,35 @@ pub fn rgba_in_srgb(rgba: &mut [[u8; 4]], p: &IccProfile, gray: bool, scratch: &
 pub fn rgba16_in_srgb(rgba: &mut [[u16; 4]], p: &IccProfile, gray: bool, scratch: &mut Scratch) -> Option<()> {
     let n = if gray { 1 } else { 3 };
     scratch.convert(rgba.as_flattened_mut(), [n, 4, 3], p, 65_535.0, |v| v.round() as u16)
+}
+
+/// 16-bit samples `data`, given as their bytes in this computer's order with `channels` samples a
+/// pixel (gray or RGB, with or without alpha), converted from `profile` to sRGB when there is one and
+/// then rounded to 8 bits. They stay in the buffer they came in, whose spare half is given back.
+/// When the CMS can't convert from `profile`, they are only rounded.
+pub(crate) fn eight_bit_srgb(mut data: Vec<u8>, channels: usize, mut profile: Option<&IccProfile>) -> Vec<u8> {
+    let colors = if channels < 3 { 1 } else { 3 };
+    let mut scratch = Scratch::default();
+    let mut run: Vec<u16> = Vec::with_capacity(RUN * channels);
+    let samples = data.len() / 2;
+    let mut done = 0;
+    while done < samples {
+        let end = samples.min(done + RUN * channels);
+        run.clear();
+        run.extend(data.get(done * 2..end * 2).unwrap_or_default().as_chunks::<2>().0.iter().map(|&s| u16::from_ne_bytes(s)));
+        // A failed conversion fails on its first run, before any sample changed.
+        if profile.is_some_and(|p| scratch.convert(&mut run, [colors, channels, colors], p, 65_535.0, |v| v.round() as u16).is_none()) {
+            profile = None;
+        }
+        // Each sample goes to half its own offset or before it, so none is written over unread.
+        for (to, &s) in data.get_mut(done..end).unwrap_or_default().iter_mut().zip(&run) {
+            *to = crate::cmyk::rounded(s);
+        }
+        done = end;
+    }
+    data.truncate(samples);
+    data.shrink_to_fit();
+    data
 }
 
 /// The mean of the sRGB channels, used to keep a converted gray sample neutral.
@@ -567,6 +622,45 @@ mod tests {
             assert_eq!(sampled(name), (true, [[200, 40, 90, 128]]), "{name}");
             let (working, px) = sampled(cms::SRGB);
             assert!(!working && px != [[200, 40, 90, 128]], "{name}: {px:?}");
+        }
+    }
+
+    /// Pixels converted to the document's RGB space show as they did: through that space's profile
+    /// they give the sRGB color of their own profile, or their own numbers without a usable one.
+    /// Those already in that space, sRGB included, keep their numbers.
+    #[test]
+    fn pixels_converted_to_the_working_space_show_the_same() {
+        let icc = |name: &str| Some(cms::icc_bytes(name).unwrap().to_vec());
+        let from = [[200u8, 60, 40], [90, 120, 100], [0, 0, 0], [255, 255, 255]];
+        for (own, working, kept) in [
+            (None, cms::DISPLAY_P3, false),
+            (Some(vec![7; 200]), cms::DISPLAY_P3, false),
+            (icc(cms::SRGB), cms::DISPLAY_P3, false),
+            (icc(cms::WIDE_GAMUT_RGB), cms::DISPLAY_P3, false),
+            (icc(cms::WIDE_GAMUT_RGB), cms::SRGB, false),
+            (icc(cms::DISPLAY_P3), cms::DISPLAY_P3, true),
+            (None, cms::SRGB, true),
+            (icc(cms::SRGB), cms::SRGB, true),
+        ] {
+            cms::with_active(cms::for_document(Some(working), None), || {
+                let profile = SampleProfile::resolve(own.as_deref(), true);
+                // More pixels than one run.
+                let mut px = from.repeat(RUN / 4 + 1);
+                profile.convert_to_working_rgb(&mut px);
+                assert_eq!(px[..4], px[RUN..], "{working}: the last run converts as the first");
+                assert_eq!(px[..4] == from, kept, "{working}: {:?}", &px[..4]);
+                let own = own.as_deref().and_then(|icc| IccProfile::from_bytes(None, icc).ok());
+                for (px, from) in px.iter().zip(from) {
+                    let unit = |px: [u8; 3]| px.map(|v| f32::from(v) / 255.0);
+                    let shown = cms::active().rgb_to_srgb(unit(*px));
+                    let want = own.as_ref().map_or(unit(from), |own| own.to_srgb(&unit(from), Intent::RelativeColorimetric).unwrap());
+                    assert_eq!(
+                        [0, 1, 2].map(|i| (shown[i] - want[i]).abs() < 0.02),
+                        [true; 3],
+                        "{working}: {from:?} as {px:?}, {shown:?} for {want:?}"
+                    );
+                }
+            });
         }
     }
 }

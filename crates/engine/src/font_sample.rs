@@ -8,7 +8,7 @@ use craft_geom::{Affine, BezPath, PathData, Rect, Shape as _, Vec2};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, Dash, Document, Node, NodeId};
 
-use crate::font_export::{Features, Letters, ShapeData, proof_instance, proof_lines, shape_glyphs};
+use crate::font_export::{Features, Letters, ShapeData, proof_instance, proof_lines, shape_glyphs, shape_vertical_glyphs};
 use crate::font_specimen::glyph_outline;
 
 /// The most characters of a sample line that are set.
@@ -41,9 +41,12 @@ pub struct SampleArt {
     /// The characters behind the dashed boxes.
     missing: BTreeSet<char>,
     units_per_em: f64,
-    /// The highest and the lowest point of the font's lines, in font units above the baseline.
+    /// The highest and the lowest point of the font's lines, in font units above the baseline. Vertical lines measure from
+    /// their start.
     top: f64,
     bottom: f64,
+    /// The distance between two vertical lines, in font units. `None` for horizontal lines.
+    column: Option<f64>,
 }
 
 impl std::fmt::Debug for SampleArt {
@@ -57,7 +60,8 @@ impl SampleArt {
     /// previews. It takes the samples the PNG proof takes: 1 to 20 lines of up to 80 characters, or the first 80
     /// characters of a single line. With letters collected for a preview
     /// ([`collect_for_preview`](crate::font_export::collect_for_preview)) a character that is not drawn yet, or not
-    /// mapped, is a dashed box; otherwise an unmapped one is an error.
+    /// mapped, is a dashed box; otherwise an unmapped one is an error. While `features` preview vertical writing, the lines
+    /// run from top to bottom and follow each other from right to left.
     pub fn new(bytes: &[u8], sample: &str, letters: &Letters, features: &Features) -> Result<Self, String> {
         let samples = proof_lines(sample, true)?;
         let mut face = ttf_parser::Face::parse(bytes, 0).map_err(|e| e.to_string())?;
@@ -71,14 +75,25 @@ impl SampleArt {
         let mut missing_characters = BTreeSet::new();
         let mut outlines = HashMap::new();
         let mut lines = Vec::with_capacity(samples.len());
-        let (mut top, mut bottom) = (f64::from(face.ascender()), f64::from(face.descender()));
+        let vertical = features.vertical_writing.previews();
+        // The right and the left edge of a vertical line, from its middle.
+        let edges = [face.vertical_ascender(), face.vertical_descender()].map(|edge| f64::from(edge.unwrap_or(0)));
+        let gap = f64::from(face.vertical_line_gap().unwrap_or(0));
+        let (mut top, mut bottom) = if vertical { (0., 0.) } else { (f64::from(face.ascender()), f64::from(face.descender())) };
         for sample in samples {
             let text: String = sample.chars().take(LINE_CHARACTERS).collect();
-            let bidi = unicode_bidi::BidiInfo::new(&text, None);
-            let (placed, advance, unmapped) = shape_glyphs(&face, &shaper, &data, &bidi, 0..text.len(), letters, features)?;
+            let (placed, advance, unmapped) = if vertical {
+                shape_vertical_glyphs(&face, &shaper, &data, &text, letters, features)?
+            } else {
+                let bidi = unicode_bidi::BidiInfo::new(&text, None);
+                shape_glyphs(&face, &shaper, &data, &bidi, 0..text.len(), letters, features)?
+            };
             missing_characters.extend(unmapped.chars().filter(|ch| !letters.contains_key(ch)));
             let mut glyphs = Vec::with_capacity(placed.len());
-            let (mut left, mut right) = (0_f64, f64::from(advance).max(0.));
+            let (mut left, mut right) = if vertical { (edges[1], edges[0]) } else { (0., f64::from(advance).max(0.)) };
+            if vertical {
+                bottom = bottom.min(-f64::from(advance));
+            }
             for (glyph, x, y, paint) in placed {
                 let missing = stand_ins.contains(&glyph.0);
                 missing_characters.extend(characters.get(&glyph.0).filter(|_| missing));
@@ -95,7 +110,8 @@ impl SampleArt {
             }
             lines.push(Line { text, glyphs, left, right });
         }
-        Ok(Self { lines, missing: missing_characters, units_per_em: f64::from(face.units_per_em()), top, bottom })
+        let column = vertical.then(|| edges[0] - edges[1] + gap);
+        Ok(Self { lines, missing: missing_characters, units_per_em: f64::from(face.units_per_em()), top, bottom, column })
     }
 
     /// The characters the sample shows a dashed box for. A letter typed as a base and an accent counts as the glyph it is
@@ -115,26 +131,39 @@ impl SampleArt {
     }
 
     /// The sample as a drawing of `width` by `height` points. All lines have one size, the largest up to `largest` points
-    /// that shows every line whole, and are centered in the drawing. Glyphs without colors of their own are filled with
-    /// `ink`. A drawing without room is empty.
+    /// that shows every line whole, and are centered in the drawing. Vertical lines start at one height. Glyphs without
+    /// colors of their own are filled with `ink`. A drawing without room is empty.
     pub fn fit(&self, width: f64, height: f64, largest: f64, ink: Color) -> Result<Document, String> {
         let mut doc = Document::new(width.max(1.), height.max(1.));
         if !(width > 0. && height > 0.) {
             return Ok(doc);
         }
         let pitch = self.top - self.bottom;
-        let widest = self.lines.iter().map(|line| line.right - line.left).fold(0., f64::max);
-        let mut scale = (largest / self.units_per_em).min(height / (pitch * self.lines.len() as f64));
+        // The vertical lines have one block, whose edges are from the middle of the first line.
+        let (mut block_left, mut block_right) = (0_f64, 0_f64);
+        for (index, line) in self.lines.iter().enumerate() {
+            let middle = -(index as f64) * self.column.unwrap_or(0.);
+            block_left = block_left.min(middle + line.left);
+            block_right = block_right.max(middle + line.right);
+        }
+        let (rows, widest) = match self.column {
+            Some(_) => (1., block_right - block_left),
+            None => (self.lines.len() as f64, self.lines.iter().map(|line| line.right - line.left).fold(0., f64::max)),
+        };
+        let mut scale = (largest / self.units_per_em).min(height / (pitch * rows));
         if widest > 0. {
             scale = scale.min(width / widest);
         }
         if !scale.is_finite() || scale <= 0. {
             return Ok(doc);
         }
-        let mut baseline = (height - pitch * scale * self.lines.len() as f64) / 2. + self.top * scale;
+        let mut baseline = (height - pitch * scale * rows) / 2. + self.top * scale;
         let mut nodes = Vec::new();
-        for line in &self.lines {
-            let start = (width - (line.left + line.right) * scale) / 2.;
+        for (index, line) in self.lines.iter().enumerate() {
+            let start = match self.column {
+                Some(column) => (width - (block_left + block_right) * scale) / 2. - index as f64 * column * scale,
+                None => (width - (line.left + line.right) * scale) / 2.,
+            };
             let place = Affine::new([scale, 0., 0., -scale, start, baseline]);
             for glyph in &line.glyphs {
                 let at = place * Affine::translate(glyph.at);
@@ -156,7 +185,9 @@ impl SampleArt {
                 let fill = Appearance::basic(paint, Paint::None, 0.);
                 nodes.push(Arc::new(Node::path(doc.alloc_id(), PathData::from_bezpath(&outline), fill)));
             }
-            baseline += pitch * scale;
+            if self.column.is_none() {
+                baseline += pitch * scale;
+            }
         }
         if !nodes.is_empty() {
             let group = Node::group(doc.alloc_id(), nodes);
@@ -165,6 +196,20 @@ impl SampleArt {
         }
         Ok(doc)
     }
+}
+
+/// The PNG proof of `sample` in vertical lines on a white square of 840 pixels. Color layers keep their colors.
+pub(crate) fn vertical_proof(bytes: &[u8], sample: &str, letters: &Letters, features: &Features) -> Result<tiny_skia::Pixmap, String> {
+    const SIDE: u32 = 840;
+    const MARGIN: f64 = 20.;
+    /// The largest size of the letters, in pixels.
+    const LARGEST: f64 = 140.;
+    let room = f64::from(SIDE) - 2. * MARGIN;
+    let doc = SampleArt::new(bytes, sample, letters, features)?.fit(room, room, LARGEST, Color::BLACK)?;
+    let options = vectorcraft_render::RenderOptions { background: Some([255; 4]), artboards: false, ..Default::default() };
+    let rendered = vectorcraft_render::Renderer::new().render(&doc, SIDE, SIDE, Affine::translate((MARGIN, MARGIN)), &options);
+    let size = tiny_skia::IntSize::from_wh(SIDE, SIDE).ok_or("Cannot allocate the preview.")?;
+    tiny_skia::Pixmap::from_vec(rendered.pixels, size).ok_or_else(|| "Cannot allocate the preview.".into())
 }
 
 /// A thin dashed box in a dimmed `ink` inside `bounds`: the place of a letter that is not drawn yet.
@@ -302,6 +347,75 @@ mod tests {
         assert!((first.height() - second.height()).abs() < 0.01 && first.y1 < second.y0, "{first:?}, {second:?}");
         assert!((first.center().x - second.center().x).abs() < 1., "{first:?}, {second:?}");
         assert!(first.y0 >= 0. && second.y1 <= 120.);
+        Ok(())
+    }
+
+    fn vertical(preview: bool) -> crate::font_export::VerticalWriting {
+        crate::font_export::VerticalWriting { enabled: true, preview, substitutes: "B=C".into(), ..Default::default() }
+    }
+
+    /// A vertical sample runs down one column for each line, from right to left, and takes the vertical forms.
+    #[test]
+    fn a_vertical_sample_runs_down_and_takes_vertical_forms() -> Result<(), String> {
+        let mut letters = Letters::from([('A', block(480.)), ('B', block(480.)), ('C', block(100.))]);
+        let features = Features { vertical_writing: vertical(true), ..Default::default() };
+        features.apply(&mut letters)?;
+        let found = glyphs(&art(&letters, "AB\nA", &features)?.fit(400., 400., 80., INK)?);
+        let bounds: Vec<_> = found.iter().map(|(bounds, _)| *bounds).collect();
+        assert_eq!(bounds.len(), 3);
+        let [first, second, next] = [bounds[0], bounds[1], bounds[2]];
+        assert!(second.y0 > first.y1, "the second letter is below the first: {bounds:?}");
+        assert!(second.width() < first.width() / 2., "the vertical form of B is the narrow C: {bounds:?}");
+        assert!(next.x1 < first.x0 && (next.y0 - first.y0).abs() < 0.01, "the next line starts left of the first: {bounds:?}");
+        // Letters of one em down the line are as far apart as their size.
+        assert!((second.y0 - first.y0 - 80.).abs() < 0.5, "{bounds:?}");
+        let all = whole(&found);
+        assert!(all.x0 >= 0. && all.x1 <= 400. && all.y0 >= 0. && all.y1 <= 400., "{all:?}");
+
+        let horizontal = Features { vertical_writing: vertical(false), ..Default::default() };
+        let row = glyphs(&art(&letters, "AB", &horizontal)?.fit(400., 400., 80., INK)?);
+        assert!(row[1].0.x0 > row[0].0.x1 && (row[1].0.width() - row[0].0.width()).abs() < 0.01, "a horizontal line keeps B: {row:?}");
+        Ok(())
+    }
+
+    /// The origin of a letter stays in place when a heavier drawing is taller, so the letter grows up from its baseline.
+    #[test]
+    fn a_taller_weight_keeps_its_vertical_baseline() -> Result<(), String> {
+        let tall = (Rect::new(20., 0., 480., 900.).to_path(0.1), 500);
+        let mut letters = Letters::from([('A', block(480.)), ('B', tall)]);
+        let writing = crate::font_export::VerticalWriting { enabled: true, preview: true, ..Default::default() };
+        let regular = Features { vertical_writing: writing, weight_masters: "A=B".into(), ..Default::default() };
+        regular.apply(&mut letters)?;
+        let bold = Features { preview_weight: 900, ..regular.clone() };
+        let measure = |features: &Features| -> Result<(f64, f64), String> {
+            let found = glyphs(&art(&letters, "AB", features)?.fit(400., 400., 80., INK)?);
+            Ok((found[0].0.height(), found[1].0.y1 - found[0].0.y1))
+        };
+        let (regular_height, regular_step) = measure(&regular)?;
+        let (bold_height, bold_step) = measure(&bold)?;
+        assert!(bold_height > regular_height);
+        // B has no masters, so the distance to the bottom of A shows whether A moved.
+        assert!((regular_step - bold_step).abs() < 0.1);
+        Ok(())
+    }
+
+    #[test]
+    fn the_png_proof_of_a_vertical_sample_is_a_square() -> Result<(), String> {
+        let mut letters = Letters::from([('A', block(480.)), ('B', block(480.)), ('C', block(100.))]);
+        let features = Features { vertical_writing: vertical(true), ..Default::default() };
+        features.apply(&mut letters)?;
+        let bytes = export(&letters, "Proof", "", "ttf")?;
+        let proof = |features: &Features| crate::font_export::proof_sample(&bytes, "AA", &letters, features);
+        let image = proof(&features)?;
+        assert_eq!((image.width(), image.height()), (840, 840));
+        let inked: Vec<u32> = (0_u32..).zip(image.pixels()).filter(|(_, pixel)| pixel.red() < 128).map(|(index, _)| index).collect();
+        let span = |place: fn(u32) -> u32| {
+            let places = inked.iter().map(|&index| place(index));
+            places.fold((u32::MAX, 0), |(low, high), at| (low.min(at), high.max(at)))
+        };
+        let ((left, right), (top, bottom)) = (span(|index| index % 840), span(|index| index / 840));
+        assert!(bottom - top > 2 * (right - left), "two letters below each other: {left}..{right}, {top}..{bottom}");
+        assert_eq!(proof(&Features::default())?.height(), 180);
         Ok(())
     }
 

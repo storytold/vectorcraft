@@ -67,8 +67,19 @@ fn meet((ps, p): (&[kurbo::Line], &BezPath), (qs, q): (&[kurbo::Line], &BezPath)
     inside(p, q) || inside(q, p) || ps.iter().any(|x| qs.iter().any(|y| distance(x, y) <= 3.0 * tolerance))
 }
 
+/// Whether the contour `inner` lies inside the contour `outer`, their edges at least 1/500 of
+/// `outer`'s size apart. `None` when that takes more than `checks` pairs of segments, which it uses up.
+pub(crate) fn encloses(outer: &BezPath, inner: &BezPath, checks: &mut usize) -> Option<bool> {
+    let bounds = outer.bounding_box();
+    let tolerance = bounds.width().max(bounds.height()) / 1000.0;
+    let (ps, qs) = (segments(outer, tolerance), segments(inner, tolerance));
+    *checks = checks.checked_sub(ps.len().saturating_mul(qs.len()))?;
+    let starts_inside = qs.first().is_some_and(|q| outer.winding(q.p0) != 0);
+    Some(starts_inside && !ps.iter().any(|p| qs.iter().any(|q| distance(p, q) <= 2.0 * tolerance)))
+}
+
 /// The outline `bp` flattened to segments within `tolerance`.
-fn segments(bp: &BezPath, tolerance: f64) -> Vec<kurbo::Line> {
+pub(crate) fn segments(bp: &BezPath, tolerance: f64) -> Vec<kurbo::Line> {
     let mut out = vec![];
     let (mut start, mut at) = (kurbo::Point::ZERO, kurbo::Point::ZERO);
     kurbo::flatten(bp.iter(), tolerance, |el| match el {
@@ -87,7 +98,7 @@ fn segments(bp: &BezPath, tolerance: f64) -> Vec<kurbo::Line> {
 }
 
 /// The distance between segments `a` and `b` (0 where they cross).
-fn distance(a: &kurbo::Line, b: &kurbo::Line) -> f64 {
+pub(crate) fn distance(a: &kurbo::Line, b: &kurbo::Line) -> f64 {
     let cross = |o: kurbo::Point, p: kurbo::Point, q: kurbo::Point| (p - o).cross(q - o);
     let crosses = cross(a.p0, a.p1, b.p0).signum() * cross(a.p0, a.p1, b.p1).signum() < 0.0
         && cross(b.p0, b.p1, a.p0).signum() * cross(b.p0, b.p1, a.p1).signum() < 0.0;

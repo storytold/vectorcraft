@@ -2,6 +2,7 @@
 //! runs the live preview, and refuses values the effect cannot draw. The rows are built by [`super::revolve`].
 
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, Weak};
+pub(crate) use vectorcraft_ui_dialogs::three_d::Data;
 
 use craft::ui::contract::Bind;
 use craft::ui::contract::overlay::{FloatPlace, OverlayFit, Place as OverlayPlace, ViewportShare, layer_room};
@@ -9,14 +10,15 @@ use craft::ui::dialog::DialogId;
 use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDialog, ParamDialog, ParamLayout, ParamResult};
 use craft::ui::runtime::env::{Env, Label};
 use serde_json::{Map, Value, json};
-use vectorcraft_doc::{Document, Selection, Unit};
+use vectorcraft_doc::Selection;
 use vectorcraft_effects::{MAP_ART, MAP_INVISIBLE, MAP_RUNS, MAP_SHADE, MapSurface, SurfaceKind, is_classic_three_d};
 use vectorcraft_engine::EngineError;
 
 use super::form::{fields_of, json_of};
 use super::host::{HeldOptions, open_held_with};
 use super::preview::LivePreview;
-use super::revolve::{self, BevelChoice, Place};
+use super::revolve;
+use super::revolve::Place;
 use crate::VectorcraftApp;
 use crate::caches::MapSurfacesKey;
 use crate::i18n::{Lang, in_language};
@@ -53,32 +55,6 @@ pub(crate) struct Session {
 struct PreviewOwner {
     selection: Weak<Selection>,
     command: Option<(String, Value)>,
-}
-
-/// The app facts the 3D dialog and panel read.
-#[derive(Clone)]
-pub(crate) struct Data {
-    /// The effect the rows are for.
-    pub effect: Option<String>,
-    /// The general unit lengths are shown in.
-    pub unit: Unit,
-    /// Numbers Without Units Are Points.
-    pub bare_points: bool,
-    /// The Bevel Shape entries.
-    pub bevels: Vec<BevelChoice>,
-    /// Whether a bevels file is open (Edit Bevels… needs it). PLAN: not in the contract's `Data`.
-    pub bevels_file: bool,
-    /// The active document, for the symbol pictures.
-    pub doc: Option<Arc<Document>>,
-    /// The opening document generation while it can still supply artwork to the Graphics drop target.
-    pub document: Option<(u64, u64)>,
-    /// The active document's version.
-    pub revision: u64,
-    /// Whether the active document has a selection.
-    pub selected: bool,
-    /// The numbered surfaces Map Art shows; set only while its page shows.
-    pub surfaces: Option<Arc<Vec<MapSurface>>>,
-    pub surface_error: Option<String>,
 }
 
 fn read(data: &RwLock<Data>) -> RwLockReadGuard<'_, Data> {
