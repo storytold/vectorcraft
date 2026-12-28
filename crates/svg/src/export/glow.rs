@@ -2,7 +2,7 @@
 //! paint, and a filter only has the object's alpha.
 
 use super::nodes::{item_paints, node_appearances, paints_nothing, shapeless};
-use super::paint::{pixel_gradient, sd};
+use super::paint::{filters_paint_silhouette, has_halo, pixel_gradient, sd};
 use super::{AppearanceItem, GradientKind, Node, NodeKind, Paint, Writer, fmt_num};
 use vectorcraft_effects::RasterFx;
 
@@ -86,14 +86,16 @@ fn masked(n: &Node) -> bool {
 impl Writer<'_> {
     /// The alpha gain for an Inner Glow on `n` or its fill or stroke `item` after the effects in
     /// `before`. Dividing by the least written opacity preserves fractional coverage for the
-    /// faintest paint, including edges softened by Gaussian Blur or Feather. An earlier Inner Glow
-    /// can only raise alpha. The fallback gain of 255 makes any nonzero 8-bit alpha full.
+    /// faintest paint, including the edges of a member softened by Gaussian Blur or Feather. An
+    /// earlier Inner Glow can only raise alpha. The fallback gain of 255 makes any nonzero 8-bit alpha full.
     ///
-    /// Opaque paint and images use raw alpha. Art with a Drop Shadow or Outer Glow also uses raw
-    /// alpha to preserve the halo. When the least opacity is unknown or too low for an exact gain,
-    /// Gaussian Blur and Feather use raw alpha to preserve their soft edges.
+    /// Opaque paint and images use raw alpha. So does a glow after an effect that changes the
+    /// silhouette ([`filters_paint_silhouette`]), as on the canvas, and art that holds a Drop Shadow
+    /// or Outer Glow of its own, which keeps the halo. When the least opacity is unknown or too low
+    /// for an exact gain, art that holds a Gaussian Blur or Feather uses raw alpha to preserve its
+    /// soft edges.
     pub(super) fn glow_gain(&self, n: &Node, item: Option<&AppearanceItem>, before: &[RasterFx]) -> Option<f64> {
-        if matches!(n.kind, NodeKind::Image(_)) {
+        if matches!(n.kind, NodeKind::Image(_)) || filters_paint_silhouette(before) {
             return None;
         }
         let least = match item {
@@ -111,14 +113,13 @@ impl Writer<'_> {
             return None;
         }
 
-        let has_effect = |matches: fn(&RasterFx) -> bool| before.iter().any(matches) || self.filter_input_holds(n, item, matches);
-        if has_effect(super::paint::has_halo) {
+        if self.filter_input_holds(n, item, has_halo) {
             return None;
         }
         if least * 255.0 > 1.0 {
             return Some(1.0 / least);
         }
-        let soft = has_effect(|f| match f {
+        let soft = self.filter_input_holds(n, item, |f| match f {
             RasterFx::GaussianBlur { radius, .. } => *radius > 0.0,
             RasterFx::Feather { .. } => true,
             _ => false,

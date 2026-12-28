@@ -916,39 +916,27 @@ fn a_feather_filter_without_its_solid_step_stays_a_filter() {
     }
 }
 
-/// A Feather blurs sRGB values. A filter whose Feather does so on linear RGB values looks different
-/// and stays a filter; a linear blur before the Feather is one of its own.
+/// A Feather blurs sRGB values, and only its own blur is in its filter. A filter that blurs linear RGB
+/// values, or that blurs its source once more, looks different and stays a filter.
 #[test]
-fn a_feather_filter_that_blurs_linear_values_stays_a_filter() {
-    let effects = [json!({"radius": 3.0}), json!({"radius": 4.0})];
-    let effects: Vec<Effect> =
-        ["blur.gaussian", "stylize.feather"].into_iter().zip(effects).map(|(id, params)| Effect { id: id.into(), params, visible: true }).collect();
-    let written = export(&faded_square(1.0, BlendMode::Normal, &effects, false), &ExportOptions::default());
-    let linear = |svg: &str, blur: &str| {
-        let changed = svg.replace(blur, &blur.replace("/>", " color-interpolation-filters=\"linearRGB\"/>"));
-        assert_ne!(svg, changed, "{svg}");
-        changed
-    };
-    let first = linear(&written, r#"<feGaussianBlur in="SourceGraphic" stdDeviation="1.5"/>"#);
-    let both = linear(&first, r#"<feGaussianBlur stdDeviation="2"/>"#);
-    let mixed = first.replace(
-        r#"<feGaussianBlur in="SourceGraphic" stdDeviation="1.5" color-interpolation-filters="linearRGB"/>"#,
-        r#"<feGaussianBlur in="SourceGraphic" stdDeviation="1"/><feGaussianBlur stdDeviation="1.5" color-interpolation-filters="linearRGB"/>"#,
-    );
-    assert_ne!(mixed, first);
-    for (svg, ids) in [(&first, vec!["blur.gaussian", "stylize.feather"]), (&both, vec!["svg.filter"]), (&mixed, vec!["svg.filter"])] {
+fn a_feather_filter_that_blurs_otherwise_stays_a_filter() {
+    let feather = Effect { id: "stylize.feather".into(), params: json!({"radius": 4.0}), visible: true };
+    let written = export(&faded_square(1.0, BlendMode::Normal, &[feather], false), &ExportOptions::default());
+    let own = r#"<feGaussianBlur in="SourceGraphic" stdDeviation="2"/>"#;
+    let linear = written.replace(own, &own.replace("/>", " color-interpolation-filters=\"linearRGB\"/>"));
+    let twice = written.replace(own, r#"<feGaussianBlur in="SourceGraphic" stdDeviation="1.5"/><feGaussianBlur stdDeviation="2"/>"#);
+    for (svg, id) in [(&written, "stylize.feather"), (&linear, "svg.filter"), (&twice, "svg.filter")] {
+        assert_eq!(svg == &written, id == "stylize.feather", "{svg}");
         let read: Vec<Effect> = art(&import(svg).unwrap()).iter().flat_map(|n| n.appearance.effects.clone()).collect();
-        assert_eq!(read.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ids, "{svg}");
+        assert_eq!(read.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), [id], "{svg}");
     }
 }
 
-/// Feather and its preceding blur must fit the live radii, and each fade step must match its share.
+/// A Feather must fit the live radii, and each fade step and its own blur must match their share.
 #[test]
 fn a_feather_filter_with_unrepresentable_deviations_stays_a_filter() {
-    let fx = |id: &str, radius| Effect { id: id.into(), params: json!({ "radius": radius }), visible: true };
-    let write = |effects: &[Effect]| export(&faded_square(1.0, BlendMode::Normal, effects, false), &ExportOptions::default());
-    let feather = write(&[fx("stylize.feather", 8.0)]);
-    let combined = write(&[fx("blur.gaussian", 6.0), fx("stylize.feather", 8.0)]);
+    let effect = Effect { id: "stylize.feather".into(), params: json!({"radius": 8.0}), visible: true };
+    let feather = export(&faded_square(1.0, BlendMode::Normal, &[effect], false), &ExportOptions::default());
     let changed = |svg: &str, from: &str, to: &str| {
         let modified = svg.replace(from, to);
         assert_ne!(modified, svg);
@@ -966,35 +954,37 @@ fn a_feather_filter_with_unrepresentable_deviations_stays_a_filter() {
         .replace("stdDeviation=\"4\"", "stdDeviation=\"400\"");
     assert_ne!(feather_radius, feather);
     let feather_radius = doubled(&feather_radius);
-    let blur_radius = doubled(&changed(
-        &combined,
-        r#"<feGaussianBlur in="SourceGraphic" stdDeviation="3"/>"#,
-        r#"<feGaussianBlur in="SourceGraphic" stdDeviation="400"/>"#,
-    ));
+    let own_blur =
+        changed(&feather, r#"<feGaussianBlur in="SourceGraphic" stdDeviation="4"/>"#, r#"<feGaussianBlur in="SourceGraphic" stdDeviation="4.01"/>"#);
     let middle = changed(&feather, r#"<feGaussianBlur in="shape" stdDeviation="2"/>"#, r#"<feGaussianBlur in="shape" stdDeviation="2.002"/>"#);
-    for svg in [&feather_radius, &blur_radius, &middle] {
+    for svg in [&feather_radius, &own_blur, &middle] {
         let back = import(svg).unwrap();
         let read: Vec<_> = art(&back).iter().flat_map(|n| n.appearance.effects.iter()).collect();
         assert!(matches!(read.as_slice(), [e] if e.id == "svg.filter"), "{svg}");
     }
 }
 
+/// A Feather leaves a narrow slot in the art clear. A blur listed before it fills the slot, and the
+/// Feather then fades only the outer edge of the blurred art, in the file as on the canvas.
 #[test]
-fn a_combined_blur_and_feather_leave_a_narrow_slot_clear() {
-    let mut d = faded_square(
-        1.0,
-        BlendMode::Normal,
-        &[
-            Effect { id: "blur.gaussian".into(), params: json!({"radius": 6.0}), visible: true },
-            Effect { id: "stylize.feather".into(), params: json!({"radius": 8.0}), visible: true },
-        ],
-        false,
-    );
-    let id = art(&d)[0].id;
-    let path = d.node_mut(id).unwrap().path_data_mut().unwrap();
-    *path = craft_geom::PathData::from_bezpath(&craft_geom::BezPath::from_svg("M50 20H99.5V100H50Z M100.5 20H150V100H100.5Z").unwrap());
-    let svg = export(&d, &ExportOptions::default());
+fn a_feather_leaves_a_narrow_slot_clear_until_a_blur_before_it_fills_the_slot() {
+    let slotted = |effects: &[Effect]| {
+        let mut d = faded_square(1.0, BlendMode::Normal, effects, false);
+        let id = art(&d)[0].id;
+        let path = d.node_mut(id).unwrap().path_data_mut().unwrap();
+        *path = craft_geom::PathData::from_bezpath(&craft_geom::BezPath::from_svg("M50 20H99.5V100H50Z M100.5 20H150V100H100.5Z").unwrap());
+        d
+    };
     let scale = 4.0;
+    let feather = Effect { id: "stylize.feather".into(), params: json!({"radius": 8.0}), visible: true };
+    let blur = Effect { id: "blur.gaussian".into(), params: json!({"radius": 6.0}), visible: true };
+    let filled = slotted(&[blur, feather.clone()]);
+    let canvas = render_region(&filled, filled.artboards[0].rect, scale);
+    let exported = resvg_render_at(&export(&filled, &ExportOptions::default()), canvas.width, canvas.height, scale as f32);
+    let ([c, ..], [e, ..]) = (canvas.over_white(400, 240), exported.over_white(400, 240));
+    assert!(c < 60 && c.abs_diff(e) <= 12, "the blurred art covers the slot: canvas {c}, file {e}");
+    let d = slotted(&[feather]);
+    let svg = export(&d, &ExportOptions::default());
     let canvas = render_region(&d, d.artboards[0].rect, scale);
     let draw = |s| resvg_render_at(s, canvas.width, canvas.height, scale as f32);
     let exported = draw(&svg);
@@ -1145,7 +1135,7 @@ fn feather_and_inner_glow_see_blur_in_drawn_brush_art() {
 }
 
 #[test]
-fn feather_uses_raw_alpha_after_a_shadow_or_outer_glow() {
+fn feather_uses_raw_alpha_over_a_shadow_or_outer_glow_in_the_art() {
     let fx = |id: &str, params| Effect { id: id.into(), params, visible: true };
     for halo in [fx("stylize.dropShadow", json!({"blur": 4.0, "x": 8.0})), fx("stylize.outerGlow", json!({"blur": 4.0}))] {
         for where_ in ["object", "fill", "stroke", "member"] {
@@ -1167,8 +1157,10 @@ fn feather_uses_raw_alpha_after_a_shadow_or_outer_glow() {
             n.appearance.effects.push(fx("stylize.feather", json!({"radius": 8.0})));
             d.insert(Some(d.layers[0].id), 0, n).unwrap();
             let svg = export(&d, &ExportOptions::default());
-            assert!(svg.contains(r#"<feComposite in="f" in2="SourceAlpha" operator="in"/>"#), "{where_}: {svg}");
-            assert!(!svg.contains(r#"result="shape""#), "{where_}: {svg}");
+            // After the object's own shadow or glow, the Feather fades the outline of all that it painted.
+            let listed = where_ == "object";
+            assert_eq!(svg.contains(r#"<feComposite in="f" in2="SourceAlpha" operator="in"/>"#), !listed, "{where_}: {svg}");
+            assert_eq!(svg.contains(r#"result="shape""#), listed, "{where_}: {svg}");
         }
     }
 }
@@ -1204,39 +1196,80 @@ fn exported_feathers_and_inner_glows_fade_as_the_canvas_draws_them() {
     let feather = |radius: f64| fx("stylize.feather", json!({ "radius": radius }));
     let glow = fx("stylize.innerGlow", json!({"blur": 20.0, "color": "#ffff00", "opacity": 100.0, "mode": "normal", "source": "edge"}));
     let blur = |radius: f64| fx("blur.gaussian", json!({ "radius": radius }));
-    // The square's width, its fill's opacity, its effects and how far its colors may be off.
-    for (what, width, opacity, effects, off) in [
-        ("a feather", 80.0, 1.0, vec![feather(20.0)], 25),
-        ("a feather on a faint fill", 80.0, 0.3, vec![feather(20.0)], 25),
-        ("a feather on a blurred faint fill", 80.0, 0.3, vec![blur(4.0), feather(20.0)], 25),
-        ("a feather on a blur as wide", 80.0, 1.0, vec![blur(8.0), feather(8.0)], 25),
-        ("a feather on a blur between two of radius 0", 80.0, 1.0, vec![blur(0.0), blur(8.0), blur(0.0), feather(8.0)], 25),
-        ("a feather on a wider blur of narrow art", 20.0, 1.0, vec![blur(40.0), feather(5.0)], 25),
-        ("an inner glow", 80.0, 1.0, vec![glow], 25),
+    // The square's width, its fill's opacity and its effects.
+    let cases = [
+        ("a feather", 80.0, 1.0, vec![feather(20.0)]),
+        ("a feather on a faint fill", 80.0, 0.3, vec![feather(20.0)]),
+        ("a feather on a blurred faint fill", 80.0, 0.3, vec![blur(4.0), feather(20.0)]),
+        ("a feather on a blur as wide", 80.0, 1.0, vec![blur(8.0), feather(8.0)]),
+        ("a feather on a blur between two of radius 0", 80.0, 1.0, vec![blur(0.0), blur(8.0), blur(0.0), feather(8.0)]),
+        ("a feather on a wider blur of narrow art", 20.0, 1.0, vec![blur(40.0), feather(5.0)]),
+        ("an inner glow", 80.0, 1.0, vec![glow]),
         // Narrow art fades out more than on the canvas, but not whole.
-        ("a feather as wide as its object", 10.0, 1.0, vec![feather(10.0)], 25),
-    ] {
-        let mut d = Document::new(200.0, 120.0);
-        let mut n = Node::path(
-            d.alloc_id(),
-            shapes::rectangle(Rect::new(50.0, 20.0, 50.0 + width, 100.0)),
-            Appearance::basic(Paint::solid(Color::rgb(0.0, 0.0, 0.5)), Paint::None, 0.0),
-        );
-        n.appearance.fill_mut().unwrap().opacity = opacity;
-        n.appearance.effects = effects;
-        let l = d.layers[0].id;
-        d.insert(Some(l), 0, n).unwrap();
-        let svg = export(&d, &ExportOptions::default());
-        // Four pixels to a point: at one, the small blurs of a narrow fade are too coarse to compare.
-        let scale = 4.0;
-        let canvas = render_region(&d, d.artboards[0].rect, scale);
-        let exported = resvg_render_at(&svg, canvas.width, canvas.height, scale as f32);
-        for x in 180..380 {
-            let (c, e) = (canvas.over_white(x, 240), exported.over_white(x, 240));
-            let most = (0..3).map(|i| c[i].abs_diff(e[i])).max().unwrap();
-            assert!(most <= off, "{what}, {} pt: canvas {c:?}, file {e:?}", f64::from(x) / scale);
-        }
-    }
+        ("a feather as wide as its object", 10.0, 1.0, vec![feather(10.0)]),
+    ];
+    let far: Vec<_> = cases.into_iter().filter_map(|(what, width, opacity, effects)| far_from_canvas(what, width, opacity, effects)).collect();
+    assert_eq!(far, Vec::<String>::new());
+}
+
+/// Each effect works on what the effects listed before it paint, in the file as on the canvas.
+#[test]
+fn exported_effects_draw_in_the_listed_order_as_on_the_canvas() {
+    let fx = |id: &str, p: serde_json::Value| Effect { id: id.into(), params: p, visible: true };
+    let feather = || fx("stylize.feather", json!({"radius": 8.0}));
+    let blur = || fx("blur.gaussian", json!({"radius": 8.0}));
+    let shadow = || fx("stylize.dropShadow", json!({"x": 12.0, "y": 0.0, "blur": 4.0, "opacity": 100.0, "color": "#ff0000", "mode": "normal"}));
+    let outer = || fx("stylize.outerGlow", json!({"blur": 8.0, "opacity": 100.0, "color": "#ff0000", "mode": "normal"}));
+    let inner = || fx("stylize.innerGlow", json!({"blur": 8.0, "opacity": 100.0, "color": "#ffff00", "mode": "normal", "source": "edge"}));
+    let cases = [
+        ("shadow, feather", vec![shadow(), feather()]),
+        ("feather, shadow", vec![feather(), shadow()]),
+        ("outer glow, feather", vec![outer(), feather()]),
+        ("feather, outer glow", vec![feather(), outer()]),
+        ("inner glow, feather", vec![inner(), feather()]),
+        ("feather, inner glow", vec![feather(), inner()]),
+        ("feather, feather", vec![feather(), feather()]),
+        ("shadow, blur", vec![shadow(), blur()]),
+        ("blur, shadow", vec![blur(), shadow()]),
+        ("outer glow, blur", vec![outer(), blur()]),
+        ("blur, outer glow", vec![blur(), outer()]),
+        ("inner glow, blur", vec![inner(), blur()]),
+        ("blur, inner glow", vec![blur(), inner()]),
+        ("shadow, inner glow", vec![shadow(), inner()]),
+        ("inner glow, shadow", vec![inner(), shadow()]),
+        ("shadow, blur, feather", vec![shadow(), blur(), feather()]),
+    ];
+    let far = |(what, effects): (&str, Vec<Effect>)| {
+        [1.0, 0.5].into_iter().filter_map(move |opacity| far_from_canvas(what, 80.0, opacity, effects.clone())).collect::<Vec<_>>()
+    };
+    assert_eq!(cases.into_iter().flat_map(far).collect::<Vec<_>>(), Vec::<String>::new());
+}
+
+/// Where a square `width` points wide, with `effects` and a fill of `opacity`, looks furthest apart on
+/// the canvas and in the exported file along a line across it, when a channel is off by more than 25.
+fn far_from_canvas(what: &str, width: f64, opacity: f32, effects: Vec<Effect>) -> Option<String> {
+    let mut d = Document::new(200.0, 120.0);
+    let mut n = Node::path(
+        d.alloc_id(),
+        shapes::rectangle(Rect::new(50.0, 20.0, 50.0 + width, 100.0)),
+        Appearance::basic(Paint::solid(Color::rgb(0.0, 0.0, 0.5)), Paint::None, 0.0),
+    );
+    n.appearance.fill_mut().unwrap().opacity = opacity;
+    n.appearance.effects = effects;
+    let l = d.layers[0].id;
+    d.insert(Some(l), 0, n).unwrap();
+    // Four pixels to a point: at one, the small blurs of a narrow fade are too coarse to compare.
+    let scale = 4.0;
+    let canvas = render_region(&d, d.artboards[0].rect, scale);
+    let exported = resvg_render_at(&export(&d, &ExportOptions::default()), canvas.width, canvas.height, scale as f32);
+    let apart = |x| {
+        let (c, e) = (canvas.over_white(x, 240), exported.over_white(x, 240));
+        let most = c.iter().zip(e).map(|(c, e)| c.abs_diff(e)).max().unwrap();
+        (most, x, c, e)
+    };
+    let (most, x, c, e) = (100..640).map(apart).max_by_key(|(most, ..)| *most).unwrap();
+    assert!((100..640).any(|x| canvas.over_white(x, 240) != [255; 3]), "{what}: the art is drawn");
+    (most > 25).then(|| format!("{what}, fill {opacity}, {} pt: canvas {c:?}, file {e:?}", f64::from(x) / scale))
 }
 
 #[test]
@@ -1587,6 +1620,14 @@ fn exported_inner_glows_reopen_and_follow_recoverable_silhouettes() {
         let image = resvg_render(&svg, 200, 120);
         let pixel = |x| image.over_white(x, 60);
         let middle = pixel(110);
+        if what == "a glow after a blur" {
+            // The glow follows the alpha of the blurred fill, so it colors the middle too.
+            assert!(glow_gains(&svg).is_empty(), "{svg}");
+            let canvas = render_artboard(&d).over_white(110, 60);
+            assert!(middle[0] > middle[2] + 20, "{what}: the glow tints the middle: {middle:?}");
+            assert!(middle.iter().zip(canvas).all(|(e, c)| e.abs_diff(c) <= 12), "{what}: canvas {canvas:?}, file {middle:?}");
+            continue;
+        }
         assert!(middle[0].abs_diff(middle[2]) <= 2, "{what}: the glow tints the middle: {middle:?}");
         match what {
             "a faint fill" => {
@@ -1596,7 +1637,7 @@ fn exported_inner_glows_reopen_and_follow_recoverable_silhouettes() {
             "a hidden member" | "a member without a path" => {
                 assert!(pixel(70)[2].abs_diff(faint_edge) <= 2, "{what}: the edge coverage changed");
             }
-            "a glow after a blur" | "a blurred member" => {
+            "a blurred member" => {
                 let (outside, rim, inside) = (pixel(66)[2], pixel(68)[2], pixel(72)[2]);
                 assert!(outside > rim && rim > inside, "{what}: the edge should fade gradually: {:?}", [outside, rim, inside]);
             }

@@ -321,9 +321,8 @@ impl Shape {
 enum V {
     /// `SourceGraphic`.
     Graphic,
-    /// The source blurred (σ), with a flag for any linear RGB blur, and the σ of the blurs after the
-    /// last linear blur. The last value is `None` if sRGB blur preceded a linear blur.
-    Blurred(f64, bool, Option<f64>),
+    /// The source blurred (σ), on linear RGB values when `true`.
+    Blurred(f64, bool),
     /// A black silhouette.
     Alpha(Shape),
     Flood(Color, f32),
@@ -336,13 +335,6 @@ enum V {
     },
     /// The source inside its own blurred silhouette (σ).
     Feathered(f64),
-    /// The source blurred (σ `before`, on linear RGB values when `linear`) and then feathered (σ `sd`),
-    /// along the silhouette it had before the blur.
-    BlurFeathered {
-        before: f64,
-        linear: bool,
-        sd: f64,
-    },
     /// The solid silhouette blurred (σ) and faded as this step of [`FEATHER_STEPS`].
     Fade(f64, usize),
     /// The combined feather fade clipped to the solid, unblurred silhouette.
@@ -385,10 +377,8 @@ impl V {
         let add = |a: f64| (a * a + sd * sd).sqrt();
         Some(match self {
             v if sd <= 0.0 => v,
-            V::Graphic => V::Blurred(sd, linear, Some(if linear { 0.0 } else { sd })),
-            V::Blurred(a, l, after) => {
-                V::Blurred(add(a), l || linear, after.and_then(|after| if linear { (after == 0.0).then_some(0.0) } else { Some(add(after)) }))
-            }
+            V::Graphic => V::Blurred(sd, linear),
+            V::Blurred(a, l) => V::Blurred(add(a), l || linear),
             V::Alpha(s) => V::Alpha(Shape { sd: add(s.sd), ..s }),
             V::Paint { shape, color, opacity, clipped: false } => {
                 V::Paint { shape: Shape { sd: add(shape.sd), ..shape }, color, opacity, clipped: false }
@@ -407,7 +397,7 @@ impl V {
             V::Paint { shape, color, opacity, clipped: false } => V::Paint { shape: moved(shape), color, opacity, clipped: false },
             v @ (V::Graphic | V::Blurred(..)) if dx == 0.0 && dy == 0.0 => v,
             V::Graphic => V::Shade { sd: 0.0, linear: false, dx, dy, keep: 1.0, subtract: 0.0, opacity: 1.0 },
-            V::Blurred(sd, linear, _) => V::Shade { sd, linear, dx, dy, keep: 1.0, subtract: 0.0, opacity: 1.0 },
+            V::Blurred(sd, linear) => V::Shade { sd, linear, dx, dy, keep: 1.0, subtract: 0.0, opacity: 1.0 },
             V::Shade { sd, linear, dx: x, dy: y, keep, subtract, opacity } => {
                 V::Shade { sd, linear, dx: x + dx, dy: y + dy, keep, subtract, opacity }
             }
@@ -420,7 +410,7 @@ impl V {
     fn scaled(self, keep: f32, opacity: f32) -> Option<V> {
         let (sd, linear, dx, dy, k, subtract, o) = match self {
             V::Graphic => (0.0, false, 0.0, 0.0, 1.0, 0.0, 1.0),
-            V::Blurred(sd, linear, _) => (sd, linear, 0.0, 0.0, 1.0, 0.0, 1.0),
+            V::Blurred(sd, linear) => (sd, linear, 0.0, 0.0, 1.0, 0.0, 1.0),
             V::Shade { sd, linear, dx, dy, keep, subtract, opacity } => (sd, linear, dx, dy, keep, subtract, opacity),
             _ => return None,
         };
@@ -448,19 +438,8 @@ impl V {
             (V::Graphic, V::Stack(steps)) if feather_sd(&steps)? == 0.0 => V::Feathered(0.0),
             (V::Stack(steps), V::Alpha(s)) if s == (Shape { solid: true, ..Shape::default() }) => V::ClippedFade(feather_sd(&steps)?),
             (V::Graphic, V::ClippedFade(0.0)) => V::Feathered(0.0),
-            (V::Blurred(all, linear, Some(after)), V::ClippedFade(sd)) => {
-                // Blurs add up as variances: what the feather's own leaves is a blur before it. The
-                // feather's blurs sRGB values, so one on linear values comes whole before it.
-                if linear && (after - sd).abs() > 1e-6 {
-                    return None;
-                }
-                let before = (all * all - sd * sd).max(0.0).sqrt();
-                match (before > 5e-4, linear) {
-                    (true, _) => V::BlurFeathered { before, linear, sd },
-                    (false, false) if all >= sd => V::Feathered(sd),
-                    _ => return None,
-                }
-            }
+            // A Feather blurs the sRGB values of its source by the σ of its fade.
+            (V::Blurred(blur, false), V::ClippedFade(sd)) if (blur - sd).abs() < 1e-6 => V::Feathered(sd),
             _ => return None,
         })
     }
@@ -470,7 +449,7 @@ impl V {
     fn color_matrix(self, m: &[f32]) -> Option<V> {
         let shape = match self {
             V::Alpha(s) => s,
-            V::Blurred(sd, ..) => Shape { sd, ..Shape::default() },
+            V::Blurred(sd, _) => Shape { sd, ..Shape::default() },
             _ => return None,
         };
         let row = |r: usize| m.get(r * 5..r * 5 + 5);
@@ -756,15 +735,9 @@ fn effects(filters: &[Arc<Filter>], ts: Affine, metadata: &HashMap<String, Filte
         let (id, params) = match eval(f, k, even, blurs, glow_gain)? {
             V::Graphic => continue,
             // SVG blurs in linear light unless the filter asks for sRGB (`color-interpolation-filters`).
-            V::Blurred(sd, true, _) => ("blur.gaussian", json!({ "radius": blur(sd), "linear": true })),
-            V::Blurred(sd, false, _) => ("blur.gaussian", json!({ "radius": blur(sd) })),
+            V::Blurred(sd, true) => ("blur.gaussian", json!({ "radius": blur(sd), "linear": true })),
+            V::Blurred(sd, false) => ("blur.gaussian", json!({ "radius": blur(sd) })),
             V::Feathered(sd) => ("stylize.feather", json!({ "radius": radius(sd, 1000.0)? })),
-            V::BlurFeathered { before, linear, sd } => {
-                let before = radius(before, vectorcraft_effects::GAUSSIAN_BLUR_MAX_RADIUS)?;
-                let params = if linear { json!({ "radius": before, "linear": true }) } else { json!({ "radius": before }) };
-                out.push(Effect { id: "blur.gaussian".into(), params, visible: true });
-                ("stylize.feather", json!({ "radius": radius(sd, 1000.0)? }))
-            }
             V::Stack(layers) => match layers.as_slice() {
                 [V::Paint { shape, color, opacity, clipped: false }, V::Graphic] if !shape.inverted && !shape.normalized => {
                     let (color, opacity) = paint(*color, *opacity);

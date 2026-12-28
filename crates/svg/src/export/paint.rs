@@ -1262,13 +1262,7 @@ impl Writer<'_> {
         let whole = item.is_none();
         let live = if whole { live_svg_filter(effects) } else { None };
         let turned = self.turned_filter_space(live.as_ref());
-        // How many of the next effects the Feather after them has written with itself.
-        let mut written = 0_usize;
         for (k, f) in fx.iter().enumerate().rev() {
-            if written > 0 {
-                written -= 1;
-                continue;
-            }
             if let RasterFx::Pixel(vectorcraft_effects::PixelFx::Svg(sf)) = f
                 && live.is_some()
                 && k + 1 == fx.len()
@@ -1340,9 +1334,7 @@ impl Writer<'_> {
                 }
             }
             let fid = self.fresh_id("filter");
-            // An Inner Glow from the edge blurs the area around the object inwards: the region has as
-            // much of it as an Outer Glow's ([`RasterFx::outset`]).
-            let around = if let RasterFx::InnerGlow { blur, center: false, .. } = f { 1.5 * blur } else { 0.0 };
+            let around = blur_room(f);
             let region_attr = match region.map(|r| r.inflate(around, around)) {
                 Some(r) => format!(
                     " filterUnits=\"userSpaceOnUse\" x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\"",
@@ -1393,10 +1385,8 @@ impl Writer<'_> {
                 }
                 RasterFx::Feather { radius, wide: true } => wide_feather_filter(*radius),
                 RasterFx::Feather { radius, .. } => {
-                    let soft = self.filter_input_holds(n, item, |f| blurs(f) || has_halo(f));
-                    let (filter, held) = feather_filter(*radius, fx.get(..k).unwrap_or_default(), soft);
-                    written = held;
-                    filter
+                    let painted = filters_paint_silhouette(fx.get(..k).unwrap_or_default());
+                    feather_filter(*radius, !painted && self.filter_input_holds(n, item, |f| blurs(f) || has_halo(f)))
                 }
                 RasterFx::GaussianBlur { radius, linear } => blur_filter(*radius, *linear),
                 RasterFx::Pixel(_) | RasterFx::Rasterize(_) => continue,
@@ -1795,34 +1785,42 @@ fn wide_feather_filter(radius: f64) -> String {
     let edge = levels(0.4 * radius, 2.0, -1.0, "edge");
     let soft = levels(WIDE_FEATHER_BLUR * radius, 1.0 / WIDE_FEATHER_RANGE, -WIDE_FEATHER_CLEAR / WIDE_FEATHER_RANGE, "soft");
     let solid = "<feComponentTransfer in=\"SourceAlpha\" result=\"solid\"><feFuncA type=\"linear\" slope=\"255\"/></feComponentTransfer>";
-    format!(
-        "{solid}{edge}{soft}<feComposite in=\"SourceGraphic\" in2=\"edge\" operator=\"in\"/><feComposite in2=\"soft\" operator=\"in\"/>"
-    )
+    format!("{solid}{edge}{soft}<feComposite in=\"SourceGraphic\" in2=\"edge\" operator=\"in\"/><feComposite in2=\"soft\" operator=\"in\"/>")
 }
 
-/// The primitives of a Feather after the effects `before`: the blurred object, faded out to nothing at
-/// its outline as the canvas does it ([`crate::import::FEATHER_STEPS`]). The fade follows a solid
-/// silhouette (alpha × 255 makes any alpha full), so faint art doesn't fade out whole. A Gaussian Blur
-/// right before the Feather would make its halo solid, so the filter blurs the object itself, after
-/// taking the silhouette. The second value is how many effects right before it the filter holds that
-/// way: that blur, and those of radius 0 after it. Over a blur or halo already in the input
-/// (`soft`), the Feather uses the input's raw alpha for its fade and clip.
-fn feather_filter(radius: f64, before: &[vectorcraft_effects::RasterFx], soft: bool) -> (String, usize) {
+/// How far past the art the region of an Inner Glow's or a Feather's filter reaches, as far as its blur
+/// does. Neither paints there, but an Inner Glow from the edge blurs the area around the art inwards,
+/// and some renderers draw a blur that is cut at the region's edge differently inside the region too. A
+/// Feather with the wide fade has none: it opens as an SVG filter effect, whose reach is its region.
+fn blur_room(f: &vectorcraft_effects::RasterFx) -> f64 {
     use vectorcraft_effects::RasterFx;
-    let still = |f: &&RasterFx| matches!(f, RasterFx::GaussianBlur { .. }) && !blurs(f);
-    let unmoved = before.iter().rev().take_while(still).count();
-    let last = before.len().checked_sub(unmoved + 1);
-    let blur = match last.and_then(|k| before.get(k)) {
-        Some(RasterFx::GaussianBlur { radius, linear }) => Some(blur_filter(*radius, *linear)),
-        _ => None,
-    };
-    let held = if blur.is_some() { unmoved + 1 } else { 0 };
-    if soft || before.iter().rev().skip(held).any(|f| blurs(f) || has_halo(f)) {
-        let cut = format!(
+    match f {
+        RasterFx::InnerGlow { blur, .. } | RasterFx::Feather { radius: blur, wide: false } => 1.5 * blur,
+        _ => 0.0,
+    }
+}
+
+/// Whether the filters written for `before`, the effects listed before another one, change the
+/// silhouette of the art: that effect then follows the pixels they paint, as on the canvas
+/// ([`vectorcraft_effects::paints_silhouette`]). The effects that SVG has no filter for are left out.
+pub(super) fn filters_paint_silhouette(before: &[vectorcraft_effects::RasterFx]) -> bool {
+    use vectorcraft_effects::RasterFx;
+    let written = |f: &&RasterFx| !matches!(f, RasterFx::Pixel(_) | RasterFx::Rasterize(_));
+    before.iter().filter(written).any(|f| vectorcraft_effects::paints_silhouette(false, std::slice::from_ref(f)))
+}
+
+/// The primitives of a Feather: the blurred object, faded out to nothing at its outline as the canvas
+/// does it ([`crate::import::FEATHER_STEPS`]). The fade follows a solid silhouette (alpha × 255 makes
+/// any alpha full), so faint art doesn't fade out whole. After effects that spread the art
+/// ([`filters_paint_silhouette`]) that is the silhouette of all they painted. For art that holds a
+/// blur or halo of its own, such as a blurred member (`soft`), the Feather uses the art's raw alpha
+/// for its fade and clip.
+fn feather_filter(radius: f64, soft: bool) -> String {
+    if soft {
+        return format!(
             "<feGaussianBlur in=\"SourceAlpha\" stdDeviation=\"{}\" result=\"soft\"/><feComposite in=\"SourceGraphic\" in2=\"soft\" operator=\"in\" result=\"f\"/><feComposite in=\"f\" in2=\"SourceAlpha\" operator=\"in\"/>",
             sd(radius)
         );
-        return (cut, 0);
     }
     let solid = "<feComponentTransfer in=\"SourceAlpha\" result=\"shape\"><feFuncA type=\"linear\" slope=\"255\"/></feComponentTransfer>";
     let mut xml = solid.to_string();
@@ -1836,13 +1834,11 @@ fn feather_filter(radius: f64, before: &[vectorcraft_effects::RasterFx], soft: b
         ));
         steps.push_str(&format!("<feMergeNode in=\"fade{i}\"/>"));
     }
-    let source = if blur.is_some() { "" } else { " in=\"SourceGraphic\"" };
     xml.push_str(&format!(
-        "<feMerge result=\"steps\">{steps}</feMerge><feComposite in=\"steps\" in2=\"shape\" operator=\"in\" result=\"fade\"/>{}<feGaussianBlur{source} stdDeviation=\"{}\"/><feComposite in2=\"fade\" operator=\"in\"/>",
-        blur.as_deref().unwrap_or_default(),
+        "<feMerge result=\"steps\">{steps}</feMerge><feComposite in=\"steps\" in2=\"shape\" operator=\"in\" result=\"fade\"/><feGaussianBlur in=\"SourceGraphic\" stdDeviation=\"{}\"/><feComposite in2=\"fade\" operator=\"in\"/>",
         sd(radius)
     ));
-    (xml, held)
+    xml
 }
 
 /// Any visible raster effect (shadow, glow, blur, feather) in `effects`?
