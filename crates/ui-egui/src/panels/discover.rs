@@ -276,7 +276,7 @@ pub(crate) fn command(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<R
                 set_query(app, query);
             }
             app.ui.discover.focus = true;
-            crate::panel_docking::reveal_panel(app, ID).map(|_| results(app))
+            crate::panel_docking::reveal_tool_panel(app, ID).map(|_| results(app))
         }
         "help.discover.choose" => {
             let hit = p

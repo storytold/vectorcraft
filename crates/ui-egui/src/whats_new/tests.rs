@@ -37,7 +37,8 @@ const GUIDES: [&str; 2] = ["Smarter Guides", "Level Guides While Rotating"];
 
 /// What the list has in a window that offers `ai_enlarge`, uses `artcraft` and picks no color outside itself.
 fn features(ai_enlarge: bool, artcraft: bool) -> Vec<&'static Feature> {
-    shown(MadeFor { lang: Lang::EN, ai_enlarge, artcraft, screen_colors: false }).map(|(_, feature)| feature).collect()
+    let avif = vectorcraft_engine::cmd::fileio::readable_format("avif").is_some();
+    shown(MadeFor { lang: Lang::EN, ai_enlarge, artcraft, screen_colors: false, avif }).map(|(_, feature)| feature).collect()
 }
 
 /// The window uses ArtCraft with nobody signed in, and has the model of AI Enlarge. Nothing is sent.
@@ -81,6 +82,16 @@ fn every_entry_opens_what_it_names() {
     }
 }
 
+#[test]
+fn every_entry_has_two_decodable_pictures_at_the_expected_size() {
+    for feature in SECTIONS.iter().flat_map(|section| section.features) {
+        for (theme, png) in ["light", "dark"].into_iter().zip(feature.pictures) {
+            let picture = brand::decoded(png).unwrap_or_else(|| panic!("{}: failed to decode the {theme} picture", feature.name));
+            assert_eq!(picture.size, [432, 288], "{}: the {theme} picture", feature.name);
+        }
+    }
+}
+
 /// A Turn On switch shows only for a setting that is on or off, and an entry has one only for a setting that starts off.
 #[test]
 fn the_turn_on_switches_are_for_settings_that_start_off() {
@@ -106,13 +117,20 @@ fn the_entries_are_of_what_the_window_offers() {
         assert_eq!(trace.line.contains("AI Enlarge"), ai_enlarge);
     }
     for screen_colors in [false, true] {
-        let mut colors = shown(MadeFor { lang: Lang::EN, ai_enlarge: true, artcraft: true, screen_colors })
+        let mut colors = shown(MadeFor { lang: Lang::EN, ai_enlarge: true, artcraft: true, screen_colors, avif: false })
             .filter(|(_, feature)| feature.name == "Colors Close at Hand");
         let (_, feature) = colors.next().expect("the colors have an entry");
         assert_eq!(feature.line.contains("Eyedropper"), screen_colors);
         // A drawn picture is kept under the entry's id, so each of the two has its own.
         assert_eq!(feature.id == "0.28.colorsAtHand", screen_colors);
         assert!(colors.next().is_none(), "there is one entry about the colors");
+    }
+    for avif in [false, true] {
+        let mut images = shown(MadeFor { lang: Lang::EN, ai_enlarge: true, artcraft: true, screen_colors: false, avif })
+            .filter(|(_, feature)| feature.id == "0.28.avifAndJpegXl");
+        let (_, feature) = images.next().expect("the image formats have an entry");
+        assert_eq!(feature.name.contains("AVIF"), avif);
+        assert!(images.next().is_none(), "there is one entry about the image formats");
     }
 }
 

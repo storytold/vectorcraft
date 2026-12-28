@@ -33,6 +33,7 @@ pub(super) enum Shows {
 /// one to the other while the app runs and their pictures differ: a drawn picture is kept under the id.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum When {
+    /// Shows in every window.
     Always,
     /// The app uses ArtCraft.
     #[cfg(not(target_arch = "wasm32"))]
@@ -57,13 +58,17 @@ pub(super) enum When {
 pub(super) struct Feature {
     /// Kept in the settings to know the entry was seen, so it never changes.
     pub(super) id: &'static str,
+    /// The entry's name as an English translation key.
     pub(super) name: &'static str,
+    /// The entry's description as an English translation key.
     pub(super) line: &'static str,
     /// The app with the feature in use, in a light and in a dark theme, as PNG files.
     pub(super) pictures: [&'static [u8]; 2],
+    /// What the Show Me button opens.
     pub(super) shows: Shows,
     /// The setting the entry's Turn On switch changes: one that is off by default.
     pub(super) turn_on: Option<&'static str>,
+    /// When the list includes the entry.
     pub(super) when: When,
 }
 
@@ -72,7 +77,9 @@ const FEATURE: Feature = Feature { id: "", name: "", line: "", pictures: [&[], &
 
 /// The entries of one heading.
 pub(super) struct Section {
+    /// The section heading as an English translation key.
     pub(super) title: &'static str,
+    /// The entries under this heading, in display order.
     pub(super) features: &'static [Feature],
 }
 

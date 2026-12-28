@@ -39,6 +39,8 @@ struct MadeFor {
     artcraft: bool,
     /// The Eyedropper can pick a color outside the window.
     screen_colors: bool,
+    /// The build reads AVIF images.
+    avif: bool,
 }
 
 /// Opens the list; one that is open stays as it is.
@@ -55,6 +57,7 @@ pub(crate) fn listed(app: &mut VectorcraftApp) -> &WhatsNew {
         artcraft: artcraft_generate::listed(app),
         // In a browser, the Eyedropper does not read the screen outside the page.
         screen_colors: cfg!(not(target_arch = "wasm32")) && screen_color::available(app),
+        avif: vectorcraft_engine::cmd::fileio::readable_format("avif").is_some(),
     };
     if app.whats_new.listed.as_ref().is_none_or(|(made, _)| *made != now) {
         app.whats_new.listed = Some((now, list(now)));
@@ -62,7 +65,7 @@ pub(crate) fn listed(app: &mut VectorcraftApp) -> &WhatsNew {
     &app.whats_new.listed.get_or_insert_with(|| (now, WhatsNew::default())).1
 }
 
-/// The state of [`COMMAND`], with the dot and the number of unread entries. `None` before the window's first frame.
+/// The state of [`COMMAND`], with the dot and the number of unread entries. `None` until the list has been built in a window.
 pub(crate) fn command_state(app: &VectorcraftApp) -> Option<CommandState> {
     let (_, list) = app.whats_new.listed.as_ref()?;
     Some(list.command_state(app.ui_ctx.as_ref()?))
@@ -136,7 +139,6 @@ fn show_me(app: &mut VectorcraftApp, shows: Shows) -> Result<Value, String> {
 
 /// The features the list made for `made` has, each with its section.
 fn shown(made: MadeFor) -> impl Iterator<Item = (&'static Section, &'static Feature)> {
-    let avif = vectorcraft_engine::cmd::fileio::readable_format("avif").is_some();
     let has = move |when: When| match when {
         When::Always => true,
         #[cfg(not(target_arch = "wasm32"))]
@@ -147,8 +149,8 @@ fn shown(made: MadeFor) -> impl Iterator<Item = (&'static Section, &'static Feat
         #[cfg(not(target_arch = "wasm32"))]
         When::ScreenColors => made.screen_colors,
         When::NoScreenColors => !made.screen_colors,
-        When::Avif => avif,
-        When::NoAvif => !avif,
+        When::Avif => made.avif,
+        When::NoAvif => !made.avif,
     };
     SECTIONS.iter().flat_map(|section| section.features.iter().map(move |feature| (section, feature))).filter(move |(_, feature)| has(feature.when))
 }

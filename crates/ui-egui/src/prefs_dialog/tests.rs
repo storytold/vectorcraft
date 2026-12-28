@@ -314,6 +314,19 @@ fn opening_at_a_setting_keeps_the_edits_of_an_open_window() {
     assert!(!a.session.prefs.align_push_together, "and not applied");
 }
 
+#[test]
+fn opening_at_a_hidden_setting_leaves_the_window_alone() {
+    let mut a = app();
+    let key = "hostSaveInPlace";
+    let error = format!("Preferences has no setting {key}");
+    assert_eq!(open_at(&mut a, key), Err(error.clone()));
+    assert!(a.prefs.is_none());
+
+    open(&mut a, Some("General"));
+    assert_eq!(open_at(&mut a, key), Err(error));
+    assert_eq!(page(&a), Some("General"));
+}
+
 /// Preferences opened at a setting far down its page scrolls to the setting's row.
 #[test]
 fn opening_at_a_setting_scrolls_to_its_row() {
