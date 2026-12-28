@@ -327,7 +327,7 @@ fn the_shared_settings_drive_the_export_and_arent_an_undo_step() {
     assert_eq!(out[0].0, "Asset-1.webp");
     assert_eq!(run(&mut s, "document.exportSettings", json!({}))["settings"]["formats"][0]["format"], "jpg");
     // Bad settings are refused and change nothing.
-    for bad in [json!({"formats": [{"format": "dxf"}]}), json!({"preset": "tiny"}), json!({"folder": "/tmp"}), json!([])] {
+    for bad in [json!({"formats": [{"format": "txt"}]}), json!({"preset": "tiny"}), json!({"folder": "/tmp"}), json!([])] {
         assert!(s.execute("assets.settings.set", &bad).is_err(), "{bad}");
     }
     assert_eq!(run(&mut s, "document.exportSettings", json!({}))["settings"]["formats"][0]["format"], "jpg");
