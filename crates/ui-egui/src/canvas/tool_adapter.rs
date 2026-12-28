@@ -532,6 +532,7 @@ impl CanvasTool for SessionTool<'_> {
         // tool gets no press, drag or release.
         if crate::dialogs::rearrange_artboards::refresh_placement(&mut app) && !app.any_dialog_open() {
             let at = pointer_event(PointerKind::Down, pointer, cx).pos;
+            app.session.tool_press_elsewhere();
             crate::dialogs::rearrange_artboards::place(&mut app, Some(at));
             return ToolAction::Done;
         }
@@ -713,10 +714,25 @@ impl CanvasTool for SessionTool<'_> {
     }
 
     fn hover(&mut self, pointer: &ToolPointer, cx: &mut ToolContext<'_>) {
+        self.send_samples();
         let mut app = self.app();
+        // Presentation Mode shows no guides of a plug-in's tool ([`run`]).
+        if app.ui.screen_mode == 3 && plugin_tool(&app) {
+            return;
+        }
+        if hover_withheld(&app, &self.ctx) {
+            app.canvas.tool_hover = ToolHover::Pending;
+            // No code of the plug-in runs while a button is held.
+            if self.ctx.input(|i| i.pointer.any_down()) {
+                app.session.tool_press_elsewhere();
+            } else {
+                app.session.tool_hover_ended(self.view);
+            }
+            self.ctx.request_repaint();
+            return;
+        }
         app.canvas.tool_hover = ToolHover::picked(self.view, &app.session, tool_mods(pointer.mods, cx.held(Key::Space)));
         drop(app);
-        self.send_samples();
         self.send(PointerKind::Move, pointer, cx);
     }
 
@@ -1326,6 +1342,13 @@ pub(super) fn run(app: &mut VectorcraftApp, ui: &mut Ui, pass: &ToolPass) -> (To
         (PressPhase::Idle, _) | (_, None) => None,
         (_, Some(view)) => pointer.map(|p| view.to_doc(p)),
     };
+    // Clear plug-in guides before a pointer leave can send hoverEnd.
+    if app.ui.screen_mode == 3 && plugin_tool(app) {
+        app.session.tool_press_elsewhere();
+        if app.canvas.tool_hover != ToolHover::None {
+            app.canvas.tool_hover = ToolHover::Pending;
+        }
+    }
     let free = app.canvas.grab.is_none() && !ToolHost::in_gesture(ui.ctx(), pass.id);
     if app.hover_doc.is_none() || !pointer.zip(view).is_some_and(|(at, view)| view.rect.contains(at)) {
         app.canvas.tool_hover = ToolHover::None;
@@ -1344,6 +1367,7 @@ pub(super) fn run(app: &mut VectorcraftApp, ui: &mut Ui, pass: &ToolPass) -> (To
             && !app.session.pointer_held()
             && !ui.input(|i| i.pointer.any_down())
             && app.ui.screen_mode != 3
+            && !hover_withheld(app, ui.ctx())
         {
             // Wait for a still view before hit-testing again (#2452). If this pass moved the view, the host's
             // sample needs the next pass's tool context.
@@ -1417,6 +1441,17 @@ fn work_held_brush(app: &mut VectorcraftApp, ui: &Ui, pass: &ToolPass, view: Vie
     dispatch(app, &PointerEvent { kind: PointerKind::Drag, ..pointer }, view);
     let r = app.session.tool_tick(due * HOLD_EVERY, view);
     apply_requests(app, r);
+}
+
+/// Whether the tool in use isn't told that the pointer hovers over the canvas: a plug-in's tool, whose code each hover
+/// runs, while a button is held or while a menu, list or other popup is open in the canvas's window.
+fn hover_withheld(app: &VectorcraftApp, ctx: &egui::Context) -> bool {
+    plugin_tool(app) && (ctx.input(|i| i.pointer.any_down()) || !craft::ui::runtime::overlay::open_popups(ctx).is_empty())
+}
+
+/// Whether the tool in use is a plug-in's.
+fn plugin_tool(app: &VectorcraftApp) -> bool {
+    vectorcraft_tools::plugin_tool::plugin_id(app.session.tool_id()).is_some()
 }
 
 /// Drops the press the canvas gave the tool ([`crate::caches::CanvasCache::grab`]) when neither its release nor a

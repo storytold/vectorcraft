@@ -127,6 +127,62 @@ fn a_gesture_is_one_undo_step_named_after_the_plugin() {
     assert_eq!(paths(&s), drawn, "redo doesn't run the plug-in again");
 }
 
+/// A pointer over the canvas with no button held runs a tool with `ui.hover`, which shows guides and
+/// leaves the document, its history and the selection as they are.
+#[test]
+fn a_hover_shows_guides_and_changes_nothing() {
+    let mut s = session();
+    let id = square(&mut s);
+    let permissions = [ALL, &["ui.hover"][..]].concat();
+    let mut manifest: Value = serde_json::from_str(&manifest("engine.tool.hovers", &permissions)).unwrap();
+    manifest["api"] = json!(vectorcraft_plugins::permissions::HOVER_API);
+    let guide = json!({"guides": [{"points": [[0, 0], [9, 9]], "dashed": true}], "state": {"seen": 1}}).to_string();
+    install(&mut s, &module::tool(&manifest.to_string(), &[("hover", guide.as_str()), ("hoverEnd", "{}")]), &permissions);
+    s.select_tool("plugin.engine.tool.hovers", ViewInfo::default()).unwrap();
+    let before = (steps(&s), selected(&s), s.doc().unwrap().revision);
+    let guides = |s: &mut Session| {
+        s.overlays(ViewInfo::default()).iter().filter(|o| matches!(o, vectorcraft_tools::Overlay::Path { dashed: true, .. })).count()
+    };
+    assert!(send(&mut s, PointerKind::Move, 110.0, 110.0).is_empty() && !s.tool_busy());
+    assert_eq!(guides(&mut s), 1);
+    s.tool_hover_ended(ViewInfo::default());
+    assert_eq!(guides(&mut s), 0);
+    assert_eq!((steps(&s), selected(&s), s.doc().unwrap().revision), before);
+    assert_eq!(selected(&s), [id]);
+}
+
+#[test]
+fn the_plane_widget_press_clears_a_plugin_hover() {
+    use vectorcraft_tools::distort::perspective::widget::WidgetPlace;
+    use vectorcraft_tools::distort::perspective::{PerspectiveGrid, Plane};
+
+    let mut s = session();
+    run(&mut s, "perspective.grid.preset", json!({"kind": 2}));
+    run(&mut s, "perspective.plane.set", json!({"plane": "left"}));
+    let permissions = ["ui.tool", "ui.hover"];
+    let id = "engine.tool.widget";
+    let mut m: Value = serde_json::from_str(&manifest(id, &permissions)).unwrap();
+    m["api"] = json!(vectorcraft_plugins::permissions::HOVER_API);
+    let guide = r#"{"guides":[{"points":[[0,0],[9,9]],"dashed":true}]}"#;
+    install(&mut s, &module::tool(&m.to_string(), &[("hover", guide)]), &permissions);
+    let view = ViewInfo::default();
+    s.select_tool(&format!("plugin.{id}"), view).unwrap();
+    send(&mut s, PointerKind::Move, 110.0, 110.0);
+    let shows_guide = |s: &mut Session| s.overlays(view).iter().any(|o| matches!(o, vectorcraft_tools::Overlay::Path { dashed: true, .. }));
+    assert!(shows_guide(&mut s));
+
+    let d = &s.doc().unwrap().doc;
+    let place = WidgetPlace { screen: view.screen.as_ref(), corner: s.prefs.perspective_widget.position };
+    let (faces, _) = PerspectiveGrid::current(d).widget_at(d, 1.0 / view.zoom, place);
+    let (_, face) = faces.into_iter().find(|(plane, _)| *plane == Plane::Right).unwrap();
+    let x = face.iter().map(|p| p.x).sum::<f64>() / 4.0;
+    let y = face.iter().map(|p| p.y).sum::<f64>() / 4.0;
+    s.pointer(&PointerEvent::new(PointerKind::Down, x, y), view).unwrap();
+    assert_eq!(PerspectiveGrid::current(&s.doc().unwrap().doc).plane, Plane::Right);
+    assert!(!shows_guide(&mut s));
+    s.pointer(&PointerEvent::new(PointerKind::Up, x, y), view).unwrap();
+}
+
 #[test]
 fn the_new_objects_are_selected_unless_the_preference_says_not() {
     let mut s = session();
