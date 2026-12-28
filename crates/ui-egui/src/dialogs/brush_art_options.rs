@@ -974,14 +974,22 @@ pub(super) fn key_color_pick(app: &mut VectorcraftApp, dialog: &mut HostedParamD
 }
 
 /// Ends the pick, if there is one: clears the transient mode it set on the Eyedropper tool and, when
-/// `restore` holds and the tool is still the Eyedropper, returns to the tool that armed it.
+/// `restore` holds and the tool is still the Eyedropper, returns to the tool that armed it. A paint or freeform point
+/// pick armed since keeps the Eyedropper for its click.
 pub(crate) fn end_key_color_pick(app: &mut VectorcraftApp, restore: bool) {
     let Some(pick) = app.ui.brush_key_color_pick.take() else { return };
     let options = Map::from_iter([("brushKeyColor".into(), json!(false)), ("stop".into(), Value::Null)]);
     app.session.set_tool_options(Some("eyedropper"), &options);
-    if restore && app.session.tool_id() == "eyedropper" {
+    if restore && app.session.tool_id() == "eyedropper" && !art_pick_armed(app) {
         app.return_to_tool(&pick.back);
     }
+}
+
+/// Whether the active Eyedropper waits for a click that samples into the active paint or a freeform point. Arming one
+/// ends the picks for a dialog or a panel.
+pub(crate) fn art_pick_armed(app: &VectorcraftApp) -> bool {
+    let options = app.session.tool_options();
+    app.session.tool_id() == "eyedropper" && (options["paint"].is_string() || options["freeformPoint"].is_string())
 }
 
 /// Applies a sampled colour to the Brush Options dialog that armed the pick (`brushKeyColor` tool

@@ -688,6 +688,8 @@ impl Tool for PluginTool {
         if replaced || self.stopped() || last.view.revision.0 != cx.revision.0 || !p.manifest().permissions().contains(&Permission::UiHover) {
             return self.guides.clear();
         }
+        // A tool that stopped and was chosen again has no document for its state yet.
+        self.settle(&p, cx.revision.0);
         self.unsaid = self.hover_event(cx, &p, Gesture { kind: EventKind::HoverEnd, ..last.gesture }).pop();
     }
 
@@ -1260,6 +1262,27 @@ mod tests {
         t.pointer(&cx, &ev(PointerKind::Up, 1.0, 1.0));
         assert!((1..MAX_FAILURES).all(|x| fail(&mut t, x).is_empty()), "the click started the count again");
         assert_eq!(names(&fail(&mut t, MAX_FAILURES)), ["status"]);
+    }
+
+    /// What a hover end leaves after the stopped tool is chosen again belongs to the document, so the next press gets it.
+    #[test]
+    fn a_hover_end_of_a_restarted_tool_keeps_its_state_for_the_press() {
+        let (d, s, p) = (Document::new(100.0, 100.0), Selection::default(), Default::default());
+        let mut cx = cx(&d, &s, &p);
+        cx.revision.0 = 7;
+        let id = "tools.hover.restarted";
+        let left = json!({"left": true});
+        install(&module::tool(&manifest(id, hovering(&[])), &[("hover", ""), ("hoverEnd", r#"{"state":{"left":true}}"#), ("down", "{}")]));
+        let mut t = PluginTool::new(id, Map::new());
+        for x in 1..=MAX_FAILURES {
+            t.pointer(&cx, &ev(PointerKind::Move, f64::from(x), 1.0));
+        }
+        assert!(t.stopped());
+        t.chosen_again(&cx);
+        t.hover_ended(&cx);
+        assert_eq!(t.state, (7, left.clone()));
+        t.pointer(&cx, &ev(PointerKind::Down, 1.0, 1.0));
+        assert_eq!(t.state, (7, left), "the press keeps it");
     }
 
     /// A refused release restores prior hover failures and defers the stop message.
