@@ -282,6 +282,28 @@ fn embedded_fonts_hold_only_the_glyphs_used() {
     assert!(!export_full(&d, &ExportOptions { embed_fonts: true, outline_text: true, ..Default::default() }, None).svg.contains("@font-face"));
 }
 
+/// Type in a font whose only character table is a Mac Roman one is written in that font, and the
+/// copy the file carries has a Unicode table, which browsers need, also when it is a whole one.
+#[test]
+fn a_mac_roman_font_embedded_whole_has_a_unicode_table() {
+    use skrifa::MetadataProvider;
+    use vectorcraft_text::test_fonts::{MacTables, mac_family, mac_font, with_fs_type};
+    let family = mac_family(MacTables::RomanFormat6);
+    let db = vectorcraft_text::FontDb::global();
+    // It may be embedded, and not as a subset.
+    assert_eq!(db.add_font(with_fs_type(mac_font(MacTables::RomanFormat6).unwrap(), 0x0100).unwrap()), 1);
+    let mut d = Document::new(300.0, 200.0);
+    add(&mut d, text(Point::new(20.0, 60.0), &[("HORSE é", style(family, "Regular"))]));
+    let o = export_full(&d, &ExportOptions { embed_fonts: true, ..Default::default() }, None);
+    let fonts = embedded(&o.svg);
+    assert_eq!(fonts.iter().map(|f| f.0.clone()).collect::<Vec<_>>(), [format!("\"{family}\"")], "{:?}", o.warnings);
+    let charmap = skrifa::FontRef::new(&fonts[0].2).unwrap().charmap();
+    let face = db.face(family, "Regular").unwrap();
+    for c in ['H', 'O', 'R', 'S', 'E', ' ', 'é', 'z'] {
+        assert_eq!(charmap.map(c).map(|g| g.to_u32()), Some(face.glyph_for(c)), "{c:?}");
+    }
+}
+
 /// A named instance of a variable font embeds as a static font of that instance: the variable
 /// file would show its default instance in browsers (#296).
 #[test]

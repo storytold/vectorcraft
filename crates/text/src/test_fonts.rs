@@ -2419,7 +2419,7 @@ pub fn large_cmap_font(count: u32) -> Option<Vec<u8>> {
     let glyphs = u32::from(font.maxp().ok()?.num_glyphs()).checked_sub(1).filter(|n| *n > 0)?;
     let mappings = (0..count).map(|i| Some((char::from_u32(0x2_0000_u32.checked_add(i)?)?, write_fonts::types::GlyphId::new(1 + i % glyphs))));
     let cmap = Cmap::from_mappings(mappings.collect::<Option<Vec<_>>>()?).ok()?;
-    source_sans_with_cmap(LARGE_CMAP_FAMILY, "LargecmapSans-Regular", Some(&cmap))
+    source_sans_with_cmap(LARGE_CMAP_FAMILY, "LargecmapSans-Regular", Some(write_fonts::dump_table(&cmap).ok()?))
 }
 
 /// The bundled Source Sans 3 Regular without a `cmap` table: it maps no character.
@@ -2427,16 +2427,93 @@ pub fn cmapless_font() -> Option<Vec<u8>> {
     source_sans_with_cmap(CMAPLESS_FAMILY, "CmaplessSans-Regular", None)
 }
 
+/// The character tables of a [`mac_font`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MacTables {
+    /// A Mac Roman table in format 0, which has no room for glyph ids past 255: the letters `A` to
+    /// `Z` and `a` to `z` only.
+    RomanFormat0,
+    /// A Mac Roman table in format 6: the letters, the space, `é` and `ﬁ`.
+    RomanFormat6,
+    /// The table of [`Self::RomanFormat6`] with `A`'s glyph for every code, beside a Windows Unicode
+    /// table with the characters' own glyphs.
+    RomanAndUnicode,
+    /// The table of [`Self::RomanFormat6`] marked as Mac Japanese.
+    Japanese,
+}
+
+/// The family of [`mac_font`].
+pub fn mac_family(tables: MacTables) -> &'static str {
+    match tables {
+        MacTables::RomanFormat0 => "Macroman Zero Sans",
+        MacTables::RomanFormat6 => "Macroman Six Sans",
+        MacTables::RomanAndUnicode => "Macroman Unicode Sans",
+        MacTables::Japanese => "Macjapanese Sans",
+    }
+}
+
+/// The bundled Source Sans 3 Regular as family [`mac_family`] with the character tables `tables`,
+/// as older Mac fonts have them.
+pub fn mac_font(tables: MacTables) -> Option<Vec<u8>> {
+    const BASE: &[u8] = include_bytes!("../../../assets/fonts/SourceSans3-Regular.ttf");
+    let charmap = skrifa::FontRef::new(BASE).ok()?.charmap();
+    let gid = |c: char| u16::try_from(charmap.map(c)?.to_u32()).ok();
+    let mut chars: Vec<(u8, char)> = (b'A'..=b'Z').chain(b'a'..=b'z').map(|code| (code, char::from(code))).collect();
+    if tables != MacTables::RomanFormat0 {
+        // Their codes in Mac Roman.
+        chars.extend([(0x20, ' '), (0x8E, 'é'), (0xDE, 'ﬁ')]);
+    }
+    let mut glyphs = [0_u16; 256];
+    let mut unicode = Vec::new();
+    for (code, c) in chars {
+        *glyphs.get_mut(usize::from(code))? = gid(if tables == MacTables::RomanAndUnicode { 'A' } else { c })?;
+        unicode.push((u32::from(c), gid(c)?));
+    }
+    unicode.sort_unstable();
+    let words = |words: &[u16]| words.iter().flat_map(|w| w.to_be_bytes()).collect::<Vec<u8>>();
+    let mac = if tables == MacTables::RomanFormat0 {
+        // Format, length and language.
+        let mut table = words(&[0, 262, 0]);
+        table.extend(glyphs.iter().map(|g| u8::try_from(*g).ok()).collect::<Option<Vec<u8>>>()?);
+        table
+    } else {
+        // Format, length, language, first code and count.
+        let mut table = words(&[6, 10 + 2 * 256, 0, 0, 256]);
+        table.extend(words(&glyphs));
+        table
+    };
+    // Version and count, then each table's platform, encoding and offset.
+    let encoding = u16::from(tables == MacTables::Japanese);
+    let cmap = if tables == MacTables::RomanAndUnicode {
+        // The header and the one record of the Windows table's own `cmap` are 12 bytes.
+        let windows = crate::sfnt::cmap(&unicode)?.split_off(12);
+        let after_mac = u16::try_from(20 + mac.len()).ok()?;
+        [words(&[0, 2, 1, encoding, 0, 20, 3, 1, 0, after_mac]), mac, windows].concat()
+    } else {
+        [words(&[0, 1, 1, encoding, 0, 12]), mac].concat()
+    };
+    let family = mac_family(tables);
+    source_sans_with_cmap(family, &format!("{}-Regular", family.replace(' ', "")), Some(cmap))
+}
+
+/// The font `data` with the embedding permissions `fs_type` in its `OS/2` table.
+pub fn with_fs_type(mut data: Vec<u8>, fs_type: u16) -> Option<Vec<u8>> {
+    let font = skrifa::FontRef::new(&data).ok()?;
+    let os2 = font.table_directory.table_records().iter().find(|r| r.tag() == skrifa::Tag::new(b"OS/2"))?.offset() as usize;
+    data.get_mut(os2 + 8..os2 + 10)?.copy_from_slice(&fs_type.to_be_bytes());
+    Some(data)
+}
+
 /// The bundled Source Sans 3 Regular named `family`, with `cmap` in place of its own (none when
 /// `cmap` is `None`), and its other tables kept.
-fn source_sans_with_cmap(family: &str, postscript: &str, cmap: Option<&write_fonts::tables::cmap::Cmap>) -> Option<Vec<u8>> {
+fn source_sans_with_cmap(family: &str, postscript: &str, cmap: Option<Vec<u8>>) -> Option<Vec<u8>> {
     const BASE: &[u8] = include_bytes!("../../../assets/fonts/SourceSans3-Regular.ttf");
     let font = skrifa::FontRef::new(BASE).ok()?;
     let full = format!("{family} Regular");
     let name = name_table(&[(1, family), (2, "Regular"), (4, full.as_str()), (6, postscript)])?;
     let mut builder = FontBuilder::new();
     if let Some(cmap) = cmap {
-        builder.add_table(cmap).ok()?;
+        builder.add_raw(Tag::new(b"cmap"), cmap);
     }
     builder.add_raw(Tag::new(b"name"), name);
     for r in font.table_directory.table_records() {

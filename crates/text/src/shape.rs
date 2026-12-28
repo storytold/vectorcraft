@@ -9,10 +9,10 @@ use unicode_bidi::Level;
 use unicode_script::{Script, UnicodeScript};
 use unicode_segmentation::UnicodeSegmentation;
 
+use craft_font_cmap::CharacterMap;
 use harfrust::{Direction, Feature, Tag};
 use kurbo::Shape;
 use skrifa::MetadataProvider;
-use skrifa::charmap::Charmap;
 use skrifa::instance::Size;
 use vectorcraft_doc::color::Color;
 use vectorcraft_doc::text::{INLINE_CHAR, MAX_AKI, MAX_TSUME};
@@ -845,7 +845,7 @@ pub(crate) fn shape_runs(
         }
         // A span's style is the style of its first source run.
         let Some(primary) = run_face(db, faces, source_runs.start, st) else { continue };
-        let pmap = character_map(&primary);
+        let pmap = primary.character_map();
         // Split into segments by font coverage (and case, for Small Caps).
         let mut seg = Segment { db, range: a..a, runs, source_runs, st, face: primary.clone(), small: false, level: level_at(a) };
         let mut cache: std::collections::HashMap<&str, Arc<FontFace>> = std::collections::HashMap::new();
@@ -1644,15 +1644,10 @@ fn small_capital(cluster: &str, st: &CharStyle) -> bool {
     st.small_caps.is_some() && !st.all_caps && cluster.chars().next().is_some_and(|c| !is_mark(c) && st.digits.map(c).is_lowercase())
 }
 
-/// Does the face with charmap `map` have a glyph for `c` (any face does when it has no charmap)?
-fn in_face(map: Option<&Charmap<'_>>, c: char) -> bool {
+/// Does the face with character map `map` have a glyph for `c`? Yes for a face that cannot be read
+/// (`None`); a face with an empty map has none.
+fn in_face(map: Option<&CharacterMap<'_>>, c: char) -> bool {
     map.is_none_or(|m| m.map(c).is_some())
-}
-
-/// The map from characters to glyphs that decides which characters `face` draws and which go to a
-/// fallback face ([`in_face`]).
-fn character_map(face: &FontFace) -> Option<Charmap<'_>> {
-    face.skrifa().map(|f| f.charmap())
 }
 
 /// Does shaping `text`, a piece of [`shaped_texts`], in style `st` with primary face `face` send a
@@ -1660,7 +1655,7 @@ fn character_map(face: &FontFace) -> Option<Charmap<'_>> {
 /// format controls ([`crate::justify::is_format_control`]) show nothing, so they don't count; a
 /// combining mark does.
 pub(crate) fn lacks_a_glyph(face: &FontFace, text: &str, st: &CharStyle) -> bool {
-    let map = character_map(face);
+    let map = face.character_map();
     cased_chars(text, st).any(|c| !c.is_whitespace() && !crate::justify::is_format_control(c) && !in_face(map.as_ref(), c))
 }
 
@@ -1668,7 +1663,7 @@ pub(crate) fn lacks_a_glyph(face: &FontFace, text: &str, st: &CharStyle) -> bool
 /// (charmap `pmap`) lacks a character of: the first fallback face with all of them, so that a
 /// letter's marks are shaped with it and attach to it (#4491); when there is none, the face its
 /// first character takes on its own.
-fn fallback_face(db: &FontDb, primary: &Arc<FontFace>, pmap: Option<&Charmap<'_>>, drawn: &str) -> Arc<FontFace> {
+fn fallback_face(db: &FontDb, primary: &Arc<FontFace>, pmap: Option<&CharacterMap<'_>>, drawn: &str) -> Arc<FontFace> {
     craft::font_catalog::cluster_face(
         drawn,
         primary,
@@ -2136,7 +2131,7 @@ fn shape_segment(text: &str, context: &Range<usize>, seg: &Segment, feats: &OtFe
             // Fallback: nominal glyphs and hmtx advances, no shaping (also a complex script under a
             // Standard composer).
             if let Some(f) = face.skrifa() {
-                let cmap = f.charmap();
+                let cmap = CharacterMap::new(&f);
                 let gm = f.glyph_metrics(Size::unscaled(), face.location());
                 for (i, c) in text_seg.char_indices() {
                     let cl = (range.start + i) as u32;
