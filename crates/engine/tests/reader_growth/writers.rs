@@ -155,13 +155,10 @@ fn a_blend_of_blends_is_written_within_the_limit() {
     check(nested_blends, &["eps"]);
 }
 
-/// Except in Expand and Expand Appearance, the copies that effects make of objects outside live art and
-/// symbols have no limit together.
+/// EPS export holds the paths of the copies of the group's members, which are not counted.
 #[test]
 fn copies_of_copies_are_written_within_the_limit() {
-    let formats = ["vectorcraft", "svg", "pdf", "ai", "dxf", "eps", "emf", "wmf", "hpgl", "cmx", "pict", "dwg"];
-    let commands = ["document.save", "object.flattenTransparency"];
-    check(copies_of_copies, &[formats.as_slice(), &commands].concat());
+    check(copies_of_copies, &["eps"]);
 }
 
 #[test]

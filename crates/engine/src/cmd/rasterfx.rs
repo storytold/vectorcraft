@@ -350,7 +350,7 @@ impl LeftOut {
 /// the distortion of their Repeaters, which no writer sees, or else
 /// [`effects::GROUP_EFFECTS_LEFT_OUT`] when the effects of a group or layer were left out. And
 /// [`effects::BLEND_STEPS_LEFT_OUT`] when a blend was left to be blended from its baked keys, and
-/// [`effects::ART_LEFT_OUT`] when the art of other live objects or of symbol instances did not fit.
+/// [`effects::ART_LEFT_OUT`] when what the effects in other objects make did not fit.
 pub(crate) fn left_out_warnings<'a>(before: LeftOut, given: impl Iterator<Item = &'a str>) -> Vec<&'static str> {
     let now = LeftOut::so_far();
     let (mut undistorted, mut group_effects) = (now.files != before.files, now.group_effects != before.group_effects);
@@ -1796,7 +1796,7 @@ fn walk_baked(out: &mut Document, art: &Node, report: &mut FlattenReport) -> Opt
         return None;
     }
     // Type whose rows blend with its painted frame is one image already ([`staged`]).
-    let baked = if report.keeps_live { None } else { effects::bake_art_within(out, art, &mut report.repeaters_left) };
+    let baked = if report.keeps_live { None } else { effects::bake_art_within(out, art, &mut report.art_left) };
     let Some(baked) = baked else { return walk(out, art, report) };
     Some(walk(out, &baked, report).unwrap_or(baked))
 }
