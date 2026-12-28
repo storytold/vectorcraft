@@ -297,6 +297,7 @@ mod tests {
         assert_eq!(archive.read("a", 5), Err(ReadError::Damaged("a".into())));
         // What the two files are larger packed, 5 and 6 bytes less than the most there can be.
         assert_eq!(archive.padding(), ((usize::MAX - 5) as u64).saturating_add((usize::MAX - 6) as u64));
+        drop(archive);
         zip[directory + 59..directory + 67].copy_from_slice(&5_u64.to_le_bytes());
         assert_eq!(Archive::open(&zip, 2).unwrap().read("a", 5), Ok(Some(b"first".to_vec())));
     }
