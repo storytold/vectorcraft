@@ -3502,7 +3502,7 @@ pub struct RasterStagingWork {
     discarded_steps: usize,
     hidden_repeaters: usize,
     nested: (u64, u64),
-    in_instances: (usize, usize),
+    made: made::Counts,
     placed: u64,
 }
 
@@ -3513,7 +3513,7 @@ pub fn raster_staging_work() -> RasterStagingWork {
         discarded_steps: DISCARDED_STEPS_LEFT.get(),
         hidden_repeaters: HIDDEN_REPEATERS.get(),
         nested: nested_counts(),
-        in_instances: made::in_instances(),
+        made: made::Counts::now(),
         placed: PLACED_NODES.get(),
     }
 }
@@ -4958,7 +4958,7 @@ fn bake_whole(d: &mut Document, n: &Node) -> Option<Node> {
 
 /// What many pieces of art baked one after another ([`bake_art_within`],
 /// [`bake_document_leaving_files_within`]) may still make together.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ArtAllowance {
     /// What their distorted Repeaters and expanded live objects may still generate.
     repeaters: usize,

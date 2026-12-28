@@ -1077,6 +1077,13 @@ impl<'a> Reader<'a> {
         }
     }
 
+    /// An object's own state block ends `6 () XW` (a layer's `7 () XW`): an `Xy` before it isn't the layer's.
+    fn end_object_state(&mut self, code: f64) {
+        if code == 6.0 {
+            self.layer_state = None;
+        }
+    }
+
     /// `n (style) XW` after an object: `1 (style)` after the object written on `%_` lines, its
     /// drawn look before it (all on `%_` lines inside another such object), and `0 (style)` after one
     /// without a drawn look ([`Self::style_without_look`]). Other markers end what follows an object.
@@ -1094,10 +1101,7 @@ impl<'a> Reader<'a> {
         let after = art.map_or(object_read || ended.is_some(), |art| art.is_some());
         let art = art.flatten();
         let (slots, unsure) = art.unwrap_or_default();
-        // An object's own state block ends `6 () XW` (a layer's `7 () XW`): an `Xy` before it isn't the layer's.
-        if code == 6.0 {
-            self.layer_state = None;
-        }
+        self.end_object_state(code);
         self.put_compound_back(after && code == 1.0);
         let (type_copies, drawn_type) = if after { self.take_look_type(code, hidden) } else { (0, None) };
         // That look draws the frame too, where it shows ([`Reader::text_frame`]): the frame is painted

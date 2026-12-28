@@ -1498,7 +1498,8 @@ mod mask_tests {
         let mut doc = Document::new(120.0, 100.0);
         let mut shadow = square(45);
         shadow.appearance.effects.push(crate::new_effect("stylize.dropShadow", &json!({"x": 5.0})).unwrap());
-        let members = vec![Arc::new(shadow); 25];
+        let shadow = Arc::new(shadow);
+        let members = vec![shadow; 25];
         doc.symbols.push(Symbol { name: "Badge".into(), art: Arc::new(Node::group(NodeId(50), members)), dynamic: false });
         let instance = Node::new(NodeId(51), NodeKind::SymbolInstance { symbol: "Badge".into(), xf: Affine::IDENTITY });
         let mut spec = vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(instance)], 10.0, 7.0);

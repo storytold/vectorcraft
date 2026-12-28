@@ -20,7 +20,7 @@ use super::{IN_REPEATER, INSTANCE_DEPTH, UNWRITTEN, charges_hidden, subtree_make
 type Added = (usize, usize);
 
 /// How many objects baking has added in the outermost bake.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub(super) struct Counts {
     /// Those in the art of symbol instances.
     pub(super) instances: Added,

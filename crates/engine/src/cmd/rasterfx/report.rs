@@ -47,7 +47,7 @@ pub(super) struct FlattenReport {
     mask_order: VecDeque<MaskContext>,
 }
 
-type MaskContext = (MaskId, bool, bool, usize, super::effects::RasterStagingWork);
+type MaskContext = (MaskId, bool, bool, super::effects::ArtAllowance, super::effects::RasterStagingWork);
 
 struct PreparedMask {
     // Keep the original allocation alive for as long as its address is a cache key.
@@ -183,15 +183,15 @@ impl FlattenReport {
             return self.in_mask(make).map(with_visibility);
         }
         let work = super::effects::raster_staging_work();
-        let key = (mask.id(), self.groups_live, self.keeps_live, self.repeaters_left, work);
+        let key = (mask.id(), self.groups_live, self.keeps_live, self.art_left, work);
         if let Some(prepared) = self.prepared_masks.get(&key) {
             super::effects::replay_raster_staging_losses(prepared.losses);
             return prepared.art.clone();
         }
-        let before = (self.checkpoint(), self.repeaters_left, work);
+        let before = (self.checkpoint(), self.art_left, work);
         let losses = super::effects::raster_staging_losses();
         let art = self.in_mask(make).map(with_visibility);
-        if before == (self.checkpoint(), self.repeaters_left, super::effects::raster_staging_work()) && !vectorcraft_doc::cancel::is_cancelled() {
+        if before == (self.checkpoint(), self.art_left, super::effects::raster_staging_work()) && !vectorcraft_doc::cancel::is_cancelled() {
             if self.mask_order.len() == 256
                 && let Some(oldest) = self.mask_order.pop_front()
             {
@@ -374,7 +374,7 @@ mod tests {
         report.groups_live = true;
         let limited = report
             .prepare_mask(&mask, |report| {
-                report.repeaters_left -= 1;
+                report.art_left = super::super::effects::ArtAllowance::new(vectorcraft_doc::live::max_generated() - 1);
                 Some(Node::group(NodeId(4), vec![]))
             })
             .unwrap();

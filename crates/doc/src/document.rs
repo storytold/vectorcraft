@@ -1507,7 +1507,8 @@ mod tests {
     #[test]
     fn the_read_size_counts_the_arrowheads_of_shaper_edits() {
         use crate::shaper::{EdgeEdit, FaceEdit, FaceSelector, ShaperSpec};
-        use crate::{AppearanceItem, Arrowhead, CustomArrowhead, Paint, StrokeLayer};
+        use crate::{AppearanceItem, Arrowhead, CustomArrowhead, StrokeLayer};
+        use vectorcraft_color::Paint;
 
         let anchor = Point::new(0.5, 0.5);
         let points = [Point::new(0.0, 0.0), Point::new(3.0, 2.0), Point::new(3.0, -1.0)];

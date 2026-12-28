@@ -430,7 +430,7 @@ mod tests {
         ]
         .concat();
         let image = af::Image { width: 2, height: 1, pixels: Pixels::Encoded(bytes), transform: af::Affine::IDENTITY };
-        let mut builder = Builder::new(1.0);
+        let mut builder = Builder::in_portion(1.0, super::super::portion::Portion::default());
         for _ in 0..2 {
             assert!(matches!(builder.image(&image, Affine::IDENTITY), Some(NodeKind::Image(im)) if im.width == 2 && im.height == 1));
         }

@@ -449,6 +449,7 @@ impl StackDialog for DxfImportDialog {
         // The app accepted the held OK: this pass closes the dialog with it. A measuring run closes nothing.
         let finish = self.held.is_accepted() && !craft::ui::runtime::measure::active(ui.ctx());
         let refusal = self.held.refusal().map(|(reason, refused)| (reason.clone(), refused.clone()));
+        let previewed = self.wanted_preview().is_none();
         let preview_refused = self.shown_refusal();
         let ctx = ui.ctx().clone();
         let waiting = self.held.is_waiting();
