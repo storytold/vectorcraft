@@ -1363,6 +1363,11 @@ pub(in crate::ai_editing) struct Styles {
     /// graphic style's id, and the ids of those an object would have named.
     held: HashMap<u32, String>,
     wanted: HashSet<u32>,
+    /// Pattern styles requested by an object, those confirmed in the first pass, and those whose
+    /// final position still has to be confirmed in this pass.
+    pattern_wanted: HashSet<u32>,
+    pattern_links: HashSet<u32>,
+    pending_pattern_links: HashSet<u32>,
     /// The names styles have, and the name of each object style by its text.
     names: HashSet<String>,
     by_text: HashMap<String, String>,
@@ -2293,7 +2298,16 @@ impl Writer<'_> {
     /// the panel's order that can be written: where those that wait decide whether it has a place for
     /// another style, that one waits too, unless an object is linked to it and may be written with it;
     /// one of a name in `past` waits also then.
-    pub(in crate::ai_editing) fn panel_styles(&mut self, own: bool, refused: &HashSet<String>, past: &HashSet<String>) {
+    pub(in crate::ai_editing) fn panel_styles(
+        &mut self,
+        own: bool,
+        refused: &HashSet<String>,
+        past: &HashSet<String>,
+        pattern_links: Option<&HashSet<u32>>,
+    ) {
+        if let Some(ids) = pattern_links {
+            self.styles.pattern_links.clone_from(ids);
+        }
         let doc = self.doc;
         // A new document's styles are what the reader gives a file without a style list; they are
         // still written when an object is linked to one of them, so that it keeps its link.
@@ -2380,6 +2394,29 @@ impl Writer<'_> {
         (wanted.iter().filter(|id| panel.contains_key(*id)).filter_map(|id| held.get(id).cloned()).collect(), past)
     }
 
+    /// Try named pattern links only for styles the ordinary pass successfully listed.
+    pub(in crate::ai_editing) fn plan_pattern_links(&self) -> Option<(HashSet<u32>, Vec<usize>)> {
+        if self.styles.pattern_wanted.is_empty() {
+            return None;
+        }
+        let listed_names: HashSet<&str> = self.styles.listed.iter().map(|(_, name)| name.as_str()).collect();
+        let ids: HashSet<u32> = self
+            .styles
+            .pattern_wanted
+            .iter()
+            .copied()
+            .filter(|id| {
+                self.styles.panel.get(id).and_then(|i| self.styles.known.get(*i)).is_some_and(|(name, _)| listed_names.contains(name.as_str()))
+            })
+            .collect();
+        (!ids.is_empty()).then(|| (ids, self.styles.listed.iter().map(|(index, _)| *index).collect()))
+    }
+
+    /// The retry may not change the set or order of listed styles or name a style that lost its slot.
+    pub(in crate::ai_editing) fn keeps_pattern_links(&self, listed: &[usize]) -> bool {
+        self.styles.pending_pattern_links.is_empty() && self.styles.listed.iter().map(|(index, _)| *index).eq(listed.iter().copied())
+    }
+
     /// Does the reader read `name` in the style list, and has no style written it?
     fn name_free(&self, name: &str) -> bool {
         !self.styles.listed_names.contains(name) && name_listed(name)
@@ -2388,16 +2425,27 @@ impl Writer<'_> {
     /// Write graphic style `g`, at `place` in the panel, or leave it out with a warning. One whose Free
     /// Distort would draw another outline once reopened ([`distorts_apart`]) is written with a warning.
     fn panel_style(&mut self, place: usize, g: &GraphicStyle) {
-        let Some(text) = self.name_free(&g.name).then(|| self.panel_text(g)).flatten() else { return self.warn(PANEL_STYLES) };
+        if !self.name_free(&g.name) {
+            return self.warn(PANEL_STYLES);
+        }
+        let Some(text) = self.panel_text(g) else { return self.warn(PANEL_STYLES) };
+        if self.styles.pending_pattern_links.contains(&g.id) {
+            let same = self.styles.panel.get(&g.id).and_then(|i| self.styles.known.get(*i)).is_some_and(|(_, early)| early == &text);
+            if !same {
+                return self.warn(PANEL_STYLES);
+            }
+            self.styles.pending_pattern_links.remove(&g.id);
+        } else {
+            if objects_name(g) {
+                self.styles.panel.insert(g.id, self.styles.known.len());
+            }
+            self.styles.known.push((g.name.clone(), text));
+        }
         if distorts_apart(&g.appearance) {
             self.warn(PANEL_DISTORTS);
         }
-        if objects_name(g) {
-            self.styles.panel.insert(g.id, self.styles.known.len());
-        }
         self.styles.listed_names.insert(g.name.clone());
         self.styles.listed.push((place, g.name.clone()));
-        self.styles.known.push((g.name.clone(), text));
     }
 
     /// The style text of graphic style `g`, `None` when the reader wouldn't read it as it is. The
@@ -2645,13 +2693,15 @@ impl Writer<'_> {
         let id = orig.extras().graphic_style?;
         let doc = self.doc;
         let g = doc.graphic_style_by_id(id).filter(|_| self.styles.panel.contains_key(&id) || self.styles.held.contains_key(&id))?;
-        // A fitted fill can be recovered from a plain path's placed gradient. The other shapes
-        // and paint stacks may draw that gradient on a different outline.
-        if has_fill(g, |p| matches!(p, Paint::Gradient(_)))
+        let patterned = has_fill(g, |p| matches!(p, Paint::Pattern { .. }));
+        // A plain path puts its fill on the same outline as the panel style. Other shapes and
+        // paint stacks may give the fill's gradient or pattern another place.
+        if (patterned || has_fill(g, |p| matches!(p, Paint::Gradient(_))))
             && (!matches!(orig.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
                 || g.appearance.items.iter().filter(|i| !i.paint().is_none()).count() != 1
                 || g.appearance.items.iter().any(|i| !i.effects().is_empty())
-                || !g.appearance.effects.is_empty())
+                || !g.appearance.effects.is_empty()
+                || orig.extras().mask.is_some())
         {
             return None;
         }
@@ -2665,11 +2715,24 @@ impl Writer<'_> {
         if !g.transparency_matches(orig) || !g.appearance_on(orig).approx_eq(&orig.appearance) || filled_even_odd(orig) {
             return None;
         }
+        if patterned && !self.styles.panel.contains_key(&id) {
+            self.styles.pattern_wanted.insert(id);
+            if !self.styles.pattern_links.contains(&id) || !self.name_free(&g.name) {
+                return None;
+            }
+            // This pass only prepares a pattern after the first pass found room for its panel style.
+            // Here the same pattern is also used by the path's drawn look.
+            let text = self.panel_text(g)?;
+            self.styles.pending_pattern_links.insert(id);
+            self.styles.panel.insert(id, self.styles.known.len());
+            self.styles.known.push((g.name.clone(), text));
+        }
         let Some((name, text)) = self.styles.panel.get(&id).and_then(|i| self.styles.known.get(*i)) else {
             self.styles.wanted.insert(id);
             return None;
         };
-        if !object_reads(doc, orig, text, &mut self.styles.parsed, None, Some((n, &mut self.stroke_bound_pairs))) {
+        let patterns = patterned.then(|| self.style_patterns(&orig.appearance));
+        if !object_reads(doc, orig, text, &mut self.styles.parsed, patterns.as_ref(), Some((n, &mut self.stroke_bound_pairs))) {
             return None;
         }
         if compared {
@@ -5489,10 +5552,9 @@ fn has_fill(g: &GraphicStyle, is: impl Fn(&Paint) -> bool) -> bool {
     g.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Fill(f) if is(&f.paint)))
 }
 
-/// Can an object be written with graphic style `g` when the panel has it? A pattern style waits until
-/// after the object's look and the swatches are written, so the object has no name for it yet.
+/// Can an object name graphic style `g`? The style needs a document identity to be linked.
 fn objects_name(g: &GraphicStyle) -> bool {
-    g.id != 0 && !g.appearance.items.iter().any(|i| matches!(i.paint(), Paint::Pattern { .. }))
+    g.id != 0
 }
 
 /// Does the reader read `name` in a style list?

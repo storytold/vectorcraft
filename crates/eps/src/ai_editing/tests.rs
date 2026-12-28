@@ -28274,14 +28274,13 @@ fn a_pattern_with_a_tile_height_the_file_rounds_keeps_its_place() {
     }
 }
 
-/// A plain path with a fitted style gradient keeps its link and its look. A style whose pattern
-/// definition is not ready when the path is written still keeps its look and warns about its link.
+/// A plain path keeps its look and its panel style link after the gradient fit or pattern
+/// placement has been checked during the round trip.
 #[test]
 fn an_object_linked_to_a_graphic_style_with_a_gradient_or_a_pattern_keeps_its_look() {
     let graded = Paint::Gradient(Box::new(fitted_gradient(GradientKind::Linear, 30.0)));
     let radial = Paint::Gradient(Box::new(fitted_gradient(GradientKind::Radial, 90.0)));
     for paint in [graded, radial, Paint::Pattern { pattern: "Dots".into(), xf: Affine::translate((3.0, 4.0)) }] {
-        let keeps_link = matches!(paint, Paint::Gradient(_));
         let mut doc = Document::new(200.0, 100.0);
         let grid = dot_pattern(&mut doc, "Dots");
         doc.patterns.push(grid);
@@ -28293,13 +28292,34 @@ fn an_object_linked_to_a_graphic_style_with_a_gradient_or_a_pattern_keeps_its_lo
         n.extras_mut().graphic_style = Some(9);
         put(&mut doc, n);
         let out = export_ai_editing(&doc, &opts()).unwrap();
-        assert_eq!(out.warnings.iter().any(|w| w == writer::STYLE_LINKS), !keeps_link, "{:?}", out.warnings);
+        assert!(!out.warnings.iter().any(|w| w == writer::STYLE_LINKS), "{:?}", out.warnings);
         assert!(!out.warnings.iter().any(|w| w == writer::PANEL_STYLES), "{:?}", out.warnings);
         let back = read_back(&doc);
         assert_eq!(style_looks(&back), style_looks(&doc));
         assert_eq!(art_looks(&back), art_looks(&doc));
-        assert_eq!(linked_style(&back, &back.layers[0].children().unwrap()[0]), keeps_link.then_some("Filled"));
+        assert_eq!(linked_style(&back, &back.layers[0].children().unwrap()[0]), Some("Filled"));
     }
+}
+
+#[test]
+fn a_pattern_style_link_does_not_replace_the_paths_own_pattern_placement() {
+    let mut doc = Document::new(200.0, 100.0);
+    let dots = dot_pattern(&mut doc, "Dots");
+    doc.patterns.push(dots);
+    let fill = |x| Appearance::basic(patterned("Dots", Affine::translate((x, 4.0))), Paint::None, 0.0);
+    let mut style = vectorcraft_doc::GraphicStyle::new("Filled", fill(3.0));
+    style.id = 9;
+    doc.graphic_styles.push(style);
+    let mut n = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 50.0, 40.0)), fill(17.0));
+    n.extras_mut().graphic_style = Some(9);
+    put(&mut doc, n);
+
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(out.warnings.iter().any(|w| w == writer::STYLE_LINKS), "{:?}", out.warnings);
+    let back = read_back(&doc);
+    assert_eq!(style_looks(&back), style_looks(&doc));
+    assert_eq!(art_looks(&back), art_looks(&doc));
+    assert_eq!(linked_style(&back, &back.layers[0].children().unwrap()[0]), None);
 }
 
 /// A path or compound path with no points writes nothing, with or without a style; a group with no
