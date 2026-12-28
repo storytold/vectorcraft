@@ -4,7 +4,7 @@
 //! 1. the bundle's full-size composite, when its manifest names one;
 //! 2. the canvas combined from its layers, when the document is RGB at 8 or 16 bits, every
 //!    visible layer is a raster layer that blends Normal and reading those layers stays within
-//!    one allowance for the whole file ([`combine`]);
+//!    one allowance for each 64 MB of the file ([`combine`]);
 //! 3. otherwise its composite preview, with a note that names the preview's size, the canvas's
 //!    and why the layers were not combined, unless the preview is the canvas's size.
 //!
@@ -19,15 +19,25 @@ use craft_doc::{Limits, Masks, PcraftBundle, PcraftLayers, RenditionKind, Sample
 use serde::Deserialize;
 use serde::de::{Deserializer, IgnoredAny, MapAccess, Visitor};
 use vectorcraft_doc::cancel;
-use vectorcraft_doc::source::Source;
+use vectorcraft_doc::source::{Chunks, Source, SourceError, need_memory};
 
 use super::load::{MAX_RASTER_ALLOC, RasterImage, as_png, err, raster_image};
 use super::ranges::Ranges;
 use super::{EngineError, Result};
 
-/// The most [`reading_work`] a file's layers are combined with: 64 layers of the largest canvas
-/// that [`combine`] takes.
+/// The bytes of a file that make one chunk, for which [`MAX_WORK`] and the limits on the manifest hold.
+const CHUNK_BYTES: u64 = 64 << 20;
+
+/// The most [`reading_work`] the layers of one chunk of a file are combined with: 64 layers of the
+/// largest canvas that [`combine`] takes.
 const MAX_WORK: u64 = MAX_RASTER_ALLOC / 16 * 64;
+
+/// How many times its own size a manifest takes in memory: its text and what is read from it.
+const MANIFEST_COPIES: u64 = 4;
+
+/// The bytes that [`combine`] takes for one pixel: 16 of the combined canvas, 8 of a 16-bit layer, 2 of
+/// its mask, and 8 of the image made, twice while it is stored.
+const PIXEL_MEMORY: u64 = 16 + 8 + 2 + 2 * 8;
 
 /// The side of the square tiles a layer's pixels are stored in.
 const TILE: u64 = 256;
@@ -41,7 +51,7 @@ pub fn is_pcraft(bytes: &[u8]) -> bool {
 /// [`RasterImage::note`] saying so when only a preview smaller than the canvas was read. Stops with
 /// [`EngineError::Cancelled`] when the work running on this thread is canceled.
 pub(super) fn image(bytes: &[u8]) -> Result<RasterImage> {
-    image_within(bytes, &limits(), MAX_WORK)
+    Ok(image_of(Source::Borrowed(bytes))?.0)
 }
 
 /// [`image`], each read within `limits`, and its layers combined only when that takes at most
@@ -53,15 +63,44 @@ pub(super) fn image_within(bytes: &[u8], limits: &Limits, max_work: u64) -> Resu
 /// The image of the `.pcraft` bundle `file`, as [`image`] gives it, and whether its document is RGB and
 /// names no color profile: the image can lack the profile the document has. Of a file with a full-size
 /// image, neither the layers nor the preview are read. The preview is read before the layers are
-/// combined.
+/// combined. The limits on the manifest and on the work of combining the layers hold for each 64 MB of
+/// the file.
 pub fn image_of(file: Source<'_>) -> Result<(RasterImage, bool)> {
-    source_within(file, &limits(), MAX_WORK)
+    image_in_chunks(file, CHUNK_BYTES)
+}
+
+/// [`image_of`] with the limits for each `chunk_bytes` of the file.
+pub(super) fn image_in_chunks(file: Source<'_>, chunk_bytes: u64) -> Result<(RasterImage, bool)> {
+    let chunks = Chunks::of(file.len(), chunk_bytes);
+    source_within(file, &limits_of(chunks), chunks.most(MAX_WORK))
+}
+
+/// [`limits`] for a file of `chunks`: its manifest may be as many times longer and list as many times
+/// more. The limits on one entry and on one read stay.
+pub(super) fn limits_of(chunks: Chunks) -> Limits {
+    let mut limits = limits();
+    limits.max_json = chunks.most(limits.max_json);
+    limits.max_items = chunks.most(limits.max_items);
+    limits
+}
+
+/// Fails when a manifest of `size` bytes, which is longer than one chunk of a file may have, has no room
+/// in the free memory with `pixels` pixels being combined.
+pub(super) fn need_memory_for_manifest(size: u64, pixels: u64) -> std::result::Result<(), SourceError> {
+    if size <= Limits::default().max_json {
+        return Ok(());
+    }
+    need_memory(size.saturating_mul(MANIFEST_COPIES).saturating_add(pixels.saturating_mul(PIXEL_MEMORY)))
 }
 
 /// [`image_of`] with the limits of [`image_within`].
 fn source_within(file: Source<'_>, limits: &Limits, max_work: u64) -> Result<(RasterImage, bool)> {
     let ranges = Ranges::new(file);
     let read = PcraftBundle::open(&ranges, limits, &cancel::is_cancelled).map_err(read_err).and_then(|bundle| {
+        // A manifest past the limit is refused before it is read.
+        if bundle.manifest_size() <= limits.max_json {
+            need_memory_for_manifest(bundle.manifest_size(), 0)?;
+        }
         let canvas: Canvas = bundle.document().map_err(read_err)?;
         let untagged_rgb = canvas.mode == "Rgb" && canvas.icc_profile.is_none();
         Ok((read(&bundle, &canvas, max_work)?, untagged_rgb))
@@ -370,6 +409,9 @@ fn combine(bundle: &PcraftBundle<'_>, canvas: &Canvas, max_work: u64) -> Result<
         return no("the document's color profile isn't an RGB profile");
     }
     let n = usize::try_from(pixels).map_err(err)?;
+    if need_memory_for_manifest(bundle.manifest_size(), pixels).is_err() {
+        return no("there isn't enough free memory to combine its layers");
+    }
     let mut out = vec![[0.0f32; 4]; n];
     let mut reader: Option<PcraftLayers<'_>> = None;
     for i in visible {

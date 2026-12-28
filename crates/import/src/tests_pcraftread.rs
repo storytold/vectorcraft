@@ -2,6 +2,46 @@
 
 include!("../../engine/src/tests/support/cmd/fileio/tests_pcraftread_import.rs");
 
+/// The limits on the manifest and on the work hold for each chunk of the file. Those on one entry and one
+/// read stay.
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn the_limits_on_the_manifest_grow_with_the_chunks_of_the_file() {
+    use super::pcraftread::{image_in_chunks, limits, limits_of};
+    use vectorcraft_doc::source::{Chunks, Source};
+
+    let (one, three) = (limits(), limits_of(Chunks::of(3, 1)));
+    assert_eq!(limits_of(Chunks::default()), one);
+    assert_eq!((three.max_json, three.max_items), (3 * one.max_json, 3 * one.max_items));
+    assert_eq!((three.max_entry, three.max_total), (one.max_entry, one.max_total));
+
+    // A hidden layer with more values than one chunk may list, in a file of more than two megabytes.
+    let values = usize::try_from(one.max_items).unwrap() + 1;
+    let hidden = layer(false, "Normal", 1.0, &raster(&rgba8([0; 4])), &format!(r#","xmp":[0{}]"#, ",0".repeat(values)));
+    let file = Bundle::new(vec![plain([255, 0, 0, 255], 1.0), hidden]).bytes();
+    let read = |chunk_bytes| image_in_chunks(Source::Borrowed(&file), chunk_bytes).map(|(img, _)| (img.width, img.note)).map_err(|e| e.to_string());
+    let refused = read(u64::MAX);
+    assert!(refused.as_ref().is_err_and(|e| e.contains("limit exceeded")), "{refused:?}");
+    assert_eq!(read(1 << 20), Ok((300, None)));
+}
+
+/// A manifest that is longer than one chunk may have needs free memory, with more for the canvas that is
+/// combined. A shorter one doesn't ask for it.
+#[test]
+fn a_long_manifest_needs_free_memory() {
+    use super::pcraftread::{limits, need_memory_for_manifest};
+    use vectorcraft_doc::source::{SPARE_MEMORY, SourceError, with_free};
+
+    let one = limits().max_json;
+    let need = |size, pixels, free| with_free(Some(free), None, || need_memory_for_manifest(size, pixels));
+    assert!(need(one, 1, 0).is_ok());
+    let room = SPARE_MEMORY + 8 * one;
+    assert!(need(2 * one, 0, room).is_ok());
+    for (pixels, free) in [(0, room - 1), (1, room)] {
+        assert!(matches!(need(2 * one, pixels, free), Err(SourceError::Memory)), "{pixels} {free}");
+    }
+}
+
 /// Each layer may take the bytes of one read: layers that are larger together are combined, and one
 /// that is larger alone is refused, also when the layers below it took less.
 #[test]

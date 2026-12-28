@@ -78,6 +78,9 @@ impl Builder {
     /// `n` with its colour and gradient overlays baked into its paint and pixels (VectorCraft has
     /// no overlay effect).
     fn overlaid<'n>(&mut self, n: &'n af::Node) -> std::borrow::Cow<'n, af::Node> {
+        if !self.has_memory_for_overlays(n) {
+            return std::borrow::Cow::Borrowed(n);
+        }
         // Each kind of message once, however often it is heard.
         let mut warnings: Vec<String> = Vec::new();
         let mut work = self.overlay_work;
@@ -105,6 +108,9 @@ impl Builder {
     ) -> Option<Arc<Node>> {
         if depth > MAX_DEPTH {
             self.warn("objects nested too deeply (left out)");
+            return None;
+        }
+        if !self.goes_on_to(n) {
             return None;
         }
         // VectorCraft documents stay within `MAX_COORD` of the origin (renderers and exports rely
@@ -309,7 +315,7 @@ mod tests {
     #[test]
     fn blend_modes_map_or_import_as_normal_with_a_warning() {
         let group = || NodeKind::Group { children: vec![], clip: false };
-        let mut b = Builder::new(1.0);
+        let mut b = Builder::in_portion(1.0, super::super::portion::Portion::default());
         assert_eq!(b.base(&blended(Blend::Multiply), group()).blend, BlendMode::Multiply);
         assert!(b.warnings.is_empty(), "{:?}", b.warnings);
         for _ in 0..2 {

@@ -1,10 +1,16 @@
 use super::layout::{master_instances, master_prefix, page_masters};
-use super::master_copies::{CopyCost, MAX_MASTER_COPIES, MasterPart, copy_cost};
+use super::master_copies::{CopyCost, MasterPart, copy_cost, master_copies};
 use super::nodes::rect_of;
+use super::portion::Portion;
 use super::{Affine, Arc, Artboard, Blend, Builder, Document, Kind, Node, NodeKind, Result, af, err};
 
+/// The warning of a document whose master pages are not copied onto every page.
+pub(super) const MASTERS_CUT: &str = "master pages shown on more pages than one import copies them to (left out on the rest)";
+
 impl Builder {
-    pub(super) fn new(k: f64) -> Self {
+    /// A builder of a document with `k` points per document pixel, which gets the import limits of
+    /// `portion`.
+    pub(super) fn in_portion(k: f64, portion: Portion) -> Self {
         Self {
             doc: Document::new(0.0, 0.0),
             warnings: Vec::new(),
@@ -15,9 +21,11 @@ impl Builder {
             cmyk_profile: None,
             cmyk_lut: None,
             working_cmyk: None,
-            overlay_work: vectorcraft_affinity::overlay::MAX_WORK,
-            copy_left: MAX_MASTER_COPIES,
+            overlay_work: portion.chunks.most(vectorcraft_affinity::overlay::MAX_WORK),
+            copy_left: master_copies(portion.chunks),
             master_parts: std::collections::HashMap::new(),
+            memory: portion.memory_check(),
+            no_memory: false,
         }
     }
 
@@ -132,7 +140,7 @@ impl Builder {
             let looked = CopyCost { work: parts.len() as u64, pixels: 0 };
             let cost = parts.iter().filter(|p| on_page(&p.bounds)).fold(looked, |c, p| c.plus(p.cost));
             let Some(left) = self.copy_left.minus(cost) else {
-                self.warn("master pages shown on more pages than one import copies them to (left out on the rest)");
+                self.warn(MASTERS_CUT);
                 return;
             };
             self.copy_left = left;

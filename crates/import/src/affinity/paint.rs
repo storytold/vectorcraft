@@ -371,6 +371,9 @@ impl Builder {
     }
 
     pub(super) fn image(&mut self, img: &af::Image, to_doc: Affine) -> Option<NodeKind> {
+        if !self.has_memory_for(img) {
+            return None;
+        }
         let bytes = match &img.pixels {
             Pixels::Encoded(b) => b.clone(),
             Pixels::Rgba8(rgba) => png(img.width, img.height, rgba.clone())?,
