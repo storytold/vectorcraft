@@ -6,13 +6,12 @@ use craft::host::target::{Caps, Os};
 use craft::theme::ControlSize;
 use craft::ui::bars::{Bar, BarBackgroundPress, BarKind, BreadcrumbBar};
 use craft::ui::buttons::{Button, IconButton};
-use craft::ui::contract::{Bind, Entry, Props as _, Show as _, ShowContainer as _};
-use craft::ui::display::Text;
+use craft::ui::contract::{Bind, Entry, Props as _, Show as _, ShowContainer as _, SideLabel};
+use craft::ui::form::Field;
 use craft::ui::layout::RowAlign;
 use craft::ui::layout_components::Row;
 use craft::ui::menu::{Menu, MenuItem};
 use craft::ui::runtime::windows::{WindowAction, WindowHost, shell_of};
-use craft::ui::style::TypeRole;
 use craft::ui::tabs::{DocumentTab, DocumentTabs, DocumentTabsEvent};
 use craft::ui::text::NumberField;
 use craft::ui::value_drag::Slider;
@@ -438,40 +437,41 @@ pub fn isolation_bar(app: &mut VectorcraftApp, ui: &mut Ui, area: egui::Rect) {
                 }
             });
             Row::new().wrap(false).align(RowAlign::Center).show(ui, |ui, _| {
-                let dim_row = Row::new().wrap(false).align(RowAlign::Center).show(ui, |ui, _| {
-                    Text::new(tl!("Dim others")).role(TypeRole::Caption).show(ui);
-                    let slid = Slider::new(Bind::given(dim_now), 0.0..=100.0)
-                        .short(true)
-                        .step(1.0)
-                        .label(tl!("Dim others"))
-                        .id_salt("isolation-dim-slider")
-                        .show(ui);
-                    if let Some(x) = slid.events.committed() {
-                        dim_update = Some((x.clamp(0.0, 100.0), true));
-                        dim_interacted = true;
-                    } else if let Some(x) = slid.events.value() {
-                        dim_update = Some((x.clamp(0.0, 100.0), false));
-                        dim_interacted = true;
-                    } else if let Some(x) = slid.events.landed() {
-                        dim_update = Some((x.clamp(0.0, 100.0), true));
-                        dim_interacted = true;
-                    }
-                    if slid.response.clicked() || slid.response.dragged() || slid.response.hovered() {
-                        dim_interacted = true;
-                    }
-                    let pct = NumberField::new(tl!("Dim others"), Bind::given(Some(dim_now)))
-                        .size(ControlSize::Sm)
-                        .range(0.0..=100.0)
-                        .unit("%")
-                        .id_salt("isolation-dim-pct")
-                        .show(ui);
-                    if let Some(x) = pct.edit.events.landed().and_then(|v| *v) {
-                        dim_update = Some((x.clamp(0.0, 100.0), true));
-                        dim_interacted = true;
-                    }
-                    if pct.response.clicked() || pct.response.hovered() || pct.response.has_focus() {
-                        dim_interacted = true;
-                    }
+                let dim_row = Field::new(tl!("Dim others")).side(SideLabel::new()).show(ui, |ui, _| {
+                    Row::new().wrap(false).align(RowAlign::Center).show(ui, |ui, _| {
+                        let slid = Slider::new(Bind::given(dim_now), 0.0..=100.0)
+                            .short(true)
+                            .step(1.0)
+                            .label(tl!("Dim others"))
+                            .id_salt("isolation-dim-slider")
+                            .show(ui);
+                        if let Some(x) = slid.events.committed() {
+                            dim_update = Some((x.clamp(0.0, 100.0), true));
+                            dim_interacted = true;
+                        } else if let Some(x) = slid.events.value() {
+                            dim_update = Some((x.clamp(0.0, 100.0), false));
+                            dim_interacted = true;
+                        } else if let Some(x) = slid.events.landed() {
+                            dim_update = Some((x.clamp(0.0, 100.0), true));
+                            dim_interacted = true;
+                        }
+                        if slid.response.clicked() || slid.response.dragged() || slid.response.hovered() {
+                            dim_interacted = true;
+                        }
+                        let pct = NumberField::new(tl!("Dim others"), Bind::given(Some(dim_now)))
+                            .size(ControlSize::Sm)
+                            .range(0.0..=100.0)
+                            .unit("%")
+                            .id_salt("isolation-dim-pct")
+                            .show(ui);
+                        if let Some(x) = pct.edit.events.landed().and_then(|v| *v) {
+                            dim_update = Some((x.clamp(0.0, 100.0), true));
+                            dim_interacted = true;
+                        }
+                        if pct.response.clicked() || pct.response.hovered() || pct.response.has_focus() {
+                            dim_interacted = true;
+                        }
+                    });
                 });
                 if dim_row.output.hovered() || dim_row.output.clicked() || dim_row.output.dragged() {
                     dim_interacted = true;

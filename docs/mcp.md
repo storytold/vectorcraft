@@ -19072,8 +19072,9 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   mode, which hides none of the art, exports and print do not change.
 - `isolationDimOpacity` (0–100%, 50 by default; changed from the Dim others control on the isolation mode bar): sets the
   opacity of non-isolated artwork in isolation mode in both Preview and Outline modes (0% skips drawing it, 100% draws it
-  without an extra dimming layer). When `showClippedArtInIsolation` is on, the clipped art outside the clipping paths
-  also follows this setting.
+  without an extra dimming layer). In Preview mode, when `showClippedArtInIsolation` is on, the clipped-art overlay
+  outside the clipping paths also follows this setting (Outline mode draws isolated clip-group members without clipping
+  and does not apply the clipped-art overlay).
 - `ungroupKeepsClippingMasks` (General › Ungroup Keeps Clipping Masks, off by default): the default of the
   `includeClipGroups` param of `object.ungroup` (Object › Ungroup, Cmd/Ctrl+Shift+G), inverted. Ungroup acts only on the
   outermost selected objects: an object selected inside a selected group is not taken apart on its own. When Ungroup
