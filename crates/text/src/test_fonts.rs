@@ -1665,6 +1665,103 @@ pub fn joining_alternates_font() -> Option<Vec<u8>> {
     Some(builder.build())
 }
 
+/// The family of [`typed_ligatures_font`].
+pub const TYPED_LIGATURES_FAMILY: &str = "Typed Ligature Sans";
+
+/// Builds Source Sans 3 Regular with a limited `cmap` and substitutions for ligature spelling and
+/// layout tests. Lowercase letters, `/`, `5` and space keep their glyphs. Alef maps to M, bet to N,
+/// U+FB00 to F, and `0` to L.
+///
+/// In `GSUB`, `calt` joins `/m5` into W, W and `x` into V, `jk` into J through a chained
+/// contextual rule, and `p u` into P. `dlig` joins `qx` into Q, `vv` into V, and B and B into C.
+/// Both `liga` and `hlig` join alef and bet into R. `hlig` also joins `zz` into T. `liga` joins
+/// `ff` into F, F and `i` into G, `ll` into L, and L and `i` into I. `smcp` gives B for `b`,
+/// `hist` gives B for `e`, and `salt` gives D and E for W. Nothing gives S or U+FFFD.
+pub fn typed_ligatures_font(family: &str) -> Option<Vec<u8>> {
+    use write_fonts::tables::cmap::Cmap;
+    use write_fonts::tables::gsub::{
+        AlternateSet, AlternateSubstFormat1, Gsub, Ligature, LigatureSet, LigatureSubstFormat1, SingleSubst, SingleSubstFormat2, SubstitutionLookup,
+        SubstitutionLookupList,
+    };
+    use write_fonts::tables::layout::{
+        ChainedSequenceContext, ChainedSequenceContextFormat3, CoverageFormat1, Feature, FeatureList, FeatureRecord, LangSys, Lookup, Script,
+        ScriptList, ScriptRecord, SequenceLookupRecord,
+    };
+    use write_fonts::types::{GlyphId, GlyphId16};
+
+    let font = skrifa::FontRef::new(SOURCE_SANS).ok()?;
+    let charmap = font.charmap();
+    let gid = |c: char| Some(GlyphId16::new(u16::try_from(charmap.map(c)?.to_u32()).ok()?));
+    let full = format!("{family} Regular");
+    let postscript = format!("{}-Regular", family.replace(' ', ""));
+    let name = name_table(&[(1, family), (2, "Regular"), (4, &full), (5, "Version 1.000"), (6, &postscript)])?;
+    let own = ('a'..='z').chain(['/', '5', ' ']).map(|c| (c, c));
+    let mappings = own
+        .chain([('0', 'L'), ('\u{5D0}', 'M'), ('\u{5D1}', 'N'), ('\u{FB00}', 'F')])
+        .map(|(c, source)| Some((c, GlyphId::new(charmap.map(source)?.to_u32()))));
+    let cmap = Cmap::from_mappings(mappings.collect::<Option<Vec<_>>>()?).ok()?;
+    let mut builder = FontBuilder::new();
+    builder.add_table(&cmap).ok()?;
+    builder.add_raw(Tag::new(b"name"), name);
+    let ligature = |first: char, rest: &[char], to: char| {
+        let rest = rest.iter().map(|c| gid(*c)).collect::<Option<Vec<_>>>()?;
+        let set = LigatureSet::new(vec![Ligature::new(gid(to)?, rest)]);
+        let table = LigatureSubstFormat1::new(CoverageFormat1::new(vec![gid(first)?]).into(), vec![set]);
+        Some(SubstitutionLookup::Ligature(Lookup::new(Default::default(), vec![table])))
+    };
+    let small = SingleSubst::from(SingleSubstFormat2::new(CoverageFormat1::new(vec![gid('b')?]).into(), vec![gid('B')?]));
+    let historical = SingleSubst::from(SingleSubstFormat2::new(CoverageFormat1::new(vec![gid('e')?]).into(), vec![gid('B')?]));
+    let swashes = AlternateSubstFormat1::new(CoverageFormat1::new(vec![gid('W')?]).into(), vec![AlternateSet::new(vec![gid('D')?, gid('E')?])]);
+    let context = ChainedSequenceContext::from(ChainedSequenceContextFormat3::new(
+        vec![],
+        vec![CoverageFormat1::new(vec![gid('j')?]).into(), CoverageFormat1::new(vec![gid('k')?]).into()],
+        vec![],
+        vec![SequenceLookupRecord::new(0, 10)],
+    ));
+    // Lookup 10 is called only by lookup 9. The other lookups are named by the features below.
+    let lookups = SubstitutionLookupList::new(vec![
+        ligature('/', &['m', '5'], 'W')?,
+        ligature('W', &['x'], 'V')?,
+        ligature('q', &['x'], 'Q')?,
+        ligature('z', &['z'], 'T')?,
+        ligature('M', &['N'], 'R')?,
+        SubstitutionLookup::Single(Lookup::new(Default::default(), vec![small])),
+        ligature('v', &['v'], 'V')?,
+        ligature('B', &['B'], 'C')?,
+        SubstitutionLookup::Alternate(Lookup::new(Default::default(), vec![swashes])),
+        SubstitutionLookup::ChainContextual(Lookup::new(Default::default(), vec![context.into()])),
+        ligature('j', &['k'], 'J')?,
+        ligature('f', &['f'], 'F')?,
+        ligature('F', &['i'], 'G')?,
+        ligature('l', &['l'], 'L')?,
+        ligature('L', &['i'], 'I')?,
+        SubstitutionLookup::Single(Lookup::new(Default::default(), vec![historical])),
+        ligature('p', &[' ', 'u'], 'P')?,
+    ]);
+    // Features sorted by tag, as OpenType requires.
+    let features: [(&[u8; 4], Vec<u16>); 7] = [
+        (b"calt", vec![0, 1, 9, 16]),
+        (b"dlig", vec![2, 6, 7]),
+        (b"hist", vec![15]),
+        (b"hlig", vec![3, 4]),
+        (b"liga", vec![4, 11, 12, 13, 14]),
+        (b"salt", vec![8]),
+        (b"smcp", vec![5]),
+    ];
+    let records: Vec<FeatureRecord> =
+        features.into_iter().map(|(tag, lookups)| FeatureRecord::new(Tag::new(tag), Feature::new(None, lookups))).collect();
+    let indices = (0..records.len() as u16).collect();
+    let scripts = ScriptList::new(vec![ScriptRecord::new(Tag::new(b"DFLT"), Script::new(Some(LangSys::new(indices)), vec![]))]);
+    builder.add_table(&Gsub::new(scripts, FeatureList::new(records), lookups)).ok()?;
+    for r in font.table_directory.table_records() {
+        let tag = Tag::new(&r.tag().to_be_bytes());
+        if !builder.contains(tag) {
+            builder.add_raw(tag, font.table_data(r.tag())?.as_bytes());
+        }
+    }
+    Some(builder.build())
+}
+
 /// The family of [`aliased_joining_font`].
 pub const ALIASED_JOINING_FAMILY: &str = "Alias Jointest Sans";
 

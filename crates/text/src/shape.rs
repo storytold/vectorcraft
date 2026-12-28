@@ -944,7 +944,8 @@ pub(crate) fn shape_runs(
             // Whitespace the primary font doesn't map goes to the fallback face like any other
             // character (#1844): an ideographic space set at zero width would remove an indent.
             // All Caps and Small Caps need a face with the capitals, not with the letters as typed.
-            let face = if cluster_chars(cluster, st).all(|c| in_face(pmap.as_ref(), c)) {
+            // A character whose chosen glyph the primary font has needs no glyph of its own there.
+            let face = if cluster_chars(cluster, st).all(|c| in_face(pmap.as_ref(), c)) || drawn_by_choice(own_runs, i, cluster, &primary) {
                 primary.clone()
             } else {
                 let whole = !starts_inside(own_runs, |(r, _)| r.start, &(i..i + cluster.len()));
@@ -1771,10 +1772,11 @@ fn starts_inside<T>(runs: &[T], start: impl Fn(&T) -> usize, cluster: &Range<usi
 
 /// The characters of `text` drawn in style `st` ([`cased_chars`]) that `face` has no glyph for (all
 /// of them without a face). A letter and its marks need no glyphs of their own in a face that has
-/// the composed letter: `e` and U+0301 are drawn with the glyph of `é`.
+/// the composed letter: `e` and U+0301 are drawn with the glyph of `é`. A character that starts
+/// `text` and that the face draws with a chosen glyph ([`CharStyle::glyph_alternate`]) needs none.
 pub fn undrawn_chars(face: Option<&FontFace>, text: &str, st: &CharStyle) -> Vec<char> {
     let Some(face) = face else { return cased_chars(text, st).collect() };
-    undrawn_in(face.character_map().as_ref(), text, &[], st).collect()
+    undrawn_in(face, face.character_map().as_ref(), text, &[], st).collect()
 }
 
 /// [`undrawn_chars`] of each of [`shaped_texts`] of `runs`, in the face that `face_of` gives for its
@@ -1783,19 +1785,25 @@ pub fn undrawn_in_runs(runs: &[TextRun], face_of: impl Fn(&CharStyle) -> Option<
     let mut undrawn = vec![];
     for Piece { st, text, starts, .. } in shaped_pieces(runs).into_iter().filter(|p| !p.inline) {
         match face_of(st) {
-            Some(face) => undrawn.extend(undrawn_in(face.character_map().as_ref(), &text, &starts, st)),
+            Some(face) => undrawn.extend(undrawn_in(&face, face.character_map().as_ref(), &text, &starts, st)),
             None => undrawn.extend(cased_chars(&text, st)),
         }
     }
     undrawn
 }
 
-/// [`undrawn_chars`] of `text`, whose runs after the first start at `starts`, in the face with
-/// character map `map`.
-fn undrawn_in<'a>(map: Option<&'a CharacterMap<'_>>, text: &'a str, starts: &'a [usize], st: &'a CharStyle) -> impl Iterator<Item = char> {
+/// [`undrawn_chars`] of `text`, whose runs after the first start at `starts`, in `face`, whose
+/// character map is `map`.
+fn undrawn_in<'a>(
+    face: &'a FontFace,
+    map: Option<&'a CharacterMap<'_>>,
+    text: &'a str,
+    starts: &'a [usize],
+    st: &'a CharStyle,
+) -> impl Iterator<Item = char> {
     let has = move |c| in_face(map, c);
     text.grapheme_indices(true).flat_map(move |(at, cluster)| {
-        if cluster_chars(cluster, st).all(has) {
+        if cluster_chars(cluster, st).all(has) || drawn_by_choice(&[(0..text.len(), st)], at, cluster, face) {
             return vec![];
         }
         let whole = !starts_inside(starts, |s| *s, &(at..at + cluster.len()));
@@ -1837,6 +1845,16 @@ fn small_capital(cluster: &str, st: &CharStyle) -> bool {
     st.small_caps.is_some() && !st.all_caps && cluster.chars().next().is_some_and(|c| !is_mark(c) && st.digits.map(c).is_lowercase())
 }
 
+/// Is `cluster`, at byte `at`, one character that starts one of `runs` and is drawn in `face` with
+/// the glyph chosen for it ([`CharStyle::glyph_alternate`])? A choice is drawn for the character as
+/// typed: not in All Caps, Small Caps or another numeral system.
+fn drawn_by_choice(runs: &[(Range<usize>, &CharStyle)], at: usize, cluster: &str, face: &FontFace) -> bool {
+    let Some((run, st)) = runs.get(runs.partition_point(|(r, _)| r.start < at)) else { return false };
+    let Some(choice) = st.glyph_alternate.as_ref().filter(|_| run.start == at) else { return false };
+    let as_typed = !st.all_caps && !small_capital(cluster, st) && st.digits.map(choice.ch) == choice.ch;
+    as_typed && cluster.strip_prefix(choice.ch) == Some("") && face.draws(choice, choice.ch)
+}
+
 /// Does the face with character map `map` have a glyph for `c`? Yes for a face that cannot be read
 /// (`None`); a face with an empty map has none.
 fn in_face(map: Option<&CharacterMap<'_>>, c: char) -> bool {
@@ -1848,7 +1866,7 @@ fn in_face(map: Option<&CharacterMap<'_>>, c: char) -> bool {
 /// ([`crate::justify::is_format_control`]) show nothing, so they don't count; a combining mark does.
 pub(crate) fn lacks_a_glyph(face: &FontFace, piece: &Piece<'_>) -> bool {
     let map = face.character_map();
-    undrawn_in(map.as_ref(), &piece.text, &piece.starts, piece.st).any(|c| !c.is_whitespace() && !crate::justify::is_format_control(c))
+    undrawn_in(face, map.as_ref(), &piece.text, &piece.starts, piece.st).any(|c| !c.is_whitespace() && !crate::justify::is_format_control(c))
 }
 
 /// The face of a grapheme cluster drawn as `drawn` ([`cased_text`]) that the primary face

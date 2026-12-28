@@ -510,6 +510,116 @@ fn ligatures_are_alternates_of_their_first_character_and_can_be_taken_apart() {
     assert_eq!(offered_in_text(&db, &both, 0), (g('T'), vec![(g('g'), "-liga -dlig".into(), 1, off)]));
 }
 
+/// The fonts of [`typed_ligatures_font`](crate::test_fonts::typed_ligatures_font) and of one that
+/// has a glyph for U+FFFD, and the first one's face.
+fn typed_db() -> (FontDb, std::sync::Arc<FontFace>) {
+    let db = FontDb::with_font_dirs(vec![]);
+    db.add_font(crate::test_fonts::typed_ligatures_font(crate::test_fonts::TYPED_LIGATURES_FAMILY).expect("the test font builds"));
+    let sign = crate::test_fonts::remapped_source_sans("Unknown Sign Sans", "UnknownSignSans-Regular", &[('\u{FFFD}', 'H')]);
+    db.add_font(sign.expect("the test font builds"));
+    let face = db.face(crate::test_fonts::TYPED_LIGATURES_FAMILY, "Regular").expect("the test face");
+    (db, face)
+}
+
+/// A ligature's characters are the ones the font maps to the glyphs it joins, those of a ligature
+/// inside it too, after those of characters alone. A ligature of a feature that no text can have on
+/// has none, unless another feature shares its lookup. A form of a letter counts as the letter, and
+/// an alternate of a ligature as the ligature.
+#[test]
+fn a_ligatures_characters_are_found_from_its_glyph() {
+    let (_, face) = typed_db();
+    let texts = |c| face.ligature_texts(g(c)).iter().map(|l| format!("{} {}", l.text, l.features.join(" "))).collect::<Vec<_>>();
+    assert_eq!(texts('W'), ["/m5 calt"]);
+    assert_eq!(texts('V'), ["vv dlig", "/m5x calt"]);
+    assert_eq!(texts('Q'), ["qx dlig"]);
+    assert_eq!(texts('R'), ["\u{5D0}\u{5D1} liga"], "hlig has the lookup too");
+    assert_eq!(texts('E'), ["/m5 calt salt=2"]);
+    assert_eq!(texts('J'), ["jk calt"]);
+    assert!(texts('T').is_empty(), "no style has a tag for hlig");
+    assert!(texts('B').is_empty(), "a single substitution");
+}
+
+/// A mapped component offers both spellings, with the ordinary character or the expansion of a
+/// compatibility ligature character first.
+#[test]
+fn a_mapped_ligature_component_also_offers_its_expansion() {
+    let (_, face) = typed_db();
+    let texts = |c| face.ligature_texts(g(c)).iter().map(|l| l.text.as_str()).collect::<Vec<_>>();
+    assert_eq!(face.glyph_for('\u{FB00}'), g('F'));
+    assert_eq!(texts('G'), ["ffi", "\u{FB00}i"]);
+    assert_eq!(face.glyph_for('0'), g('L'));
+    assert_eq!(texts('I'), ["0i", "lli"]);
+}
+
+/// Ligature spellings use the first usable origin while glyph discovery keeps the first origin.
+#[test]
+fn a_ligature_component_uses_the_first_usable_origin() {
+    let (_, face) = typed_db();
+    assert_eq!(face.feature_reaching(g('B')), Some(*b"hist"));
+    let origin = face.glyph_origin(g('B')).expect("the historical form");
+    assert_eq!(origin.ch, 'e');
+    assert_eq!(origin.features, [*b"hist"]);
+    let texts = face.ligature_texts(g('C'));
+    assert_eq!(texts.len(), 1);
+    assert_eq!(texts[0].text, "bb");
+    assert_eq!(texts[0].features, ["dlig", "smcp"]);
+}
+
+/// A character that the font has no glyph for is drawn in the font with the glyph chosen for it,
+/// not in another font, and does not count as one the font lacks.
+#[test]
+fn a_chosen_glyph_needs_no_glyph_of_its_character() {
+    let (db, face) = typed_db();
+    let family = crate::test_fonts::TYPED_LIGATURES_FAMILY;
+    let mut text = TextObject::point(Point::ZERO, "a\u{FFFD}b", style(family, &[]));
+    let lacking = |text: &TextObject| undrawn_in_runs(&text.runs, |st| db.style_face(st));
+    let plain = glyph_drawn_at(&db, &text, 1).expect("a glyph");
+    assert_ne!(plain.0, face.id(), "another font has a glyph for it");
+    assert_eq!(lacking(&text), ['\u{FFFD}']);
+    edit::style_range(&mut text.runs, 1, 4, |st| st.glyph_alternate = Some(face.choice('\u{FFFD}', g('S'))));
+    assert_eq!(glyph_drawn_at(&db, &text, 1), Some((face.id(), g('S'), 1..4)));
+    assert!(lacking(&text).is_empty());
+    // The rest of a run that starts with it is read as before.
+    let chosen = text.runs.iter().find(|r| r.style.glyph_alternate.is_some()).expect("the choice").style.clone();
+    let run = TextRun { text: "\u{FFFD}a\u{FFFD}".into(), style: chosen, inline: None };
+    assert_eq!(undrawn_in_runs(&[run], |st| db.style_face(st)), ['\u{FFFD}'], "the second one");
+    // Another version of the font does not draw the choice.
+    edit::style_range(&mut text.runs, 1, 4, |st| {
+        if let Some(choice) = &mut st.glyph_alternate {
+            choice.version = "Version 2.000".into();
+        }
+    });
+    assert_eq!(glyph_drawn_at(&db, &text, 1), Some(plain));
+}
+
+/// The glyph of a character outside its frame keeps the context of its paragraph across spaces.
+#[test]
+fn a_glyph_outside_its_frame_is_found() {
+    use kurbo::Shape;
+    let (db, face) = typed_db();
+    let mut text = TextObject::point(Point::ZERO, "a\nx/m5 p u", style(crate::test_fonts::TYPED_LIGATURES_FAMILY, &[]));
+    let frame = craft_geom::PathData::from_bezpath(&kurbo::Rect::new(0.0, 0.0, 400.0, 130.0).to_path(0.1));
+    text.kind = vectorcraft_doc::TextKind::Area { frame };
+    let laid_out = layout(&db, &text).glyphs;
+    assert!(!laid_out.is_empty());
+    assert!(laid_out.iter().all(|glyph| glyph.byte < 2), "the second line is outside the frame");
+    assert_eq!(glyph_drawn_at(&db, &text, 3), Some((face.id(), g('W'), 3..6)));
+    assert_eq!(glyph_drawn_at(&db, &text, 9), Some((face.id(), g('P'), 7..10)));
+    assert_eq!(alternates_in_context(&db, &text, 9).map(|a| a.current), Some(g('u')));
+    text.runs.clear();
+    assert_eq!(glyph_drawn_at(&db, &text, 3), None);
+}
+
+/// A letter drawn with its mark as two glyphs has no one glyph that draws it.
+#[test]
+fn a_letter_with_a_mark_has_no_one_glyph() {
+    let (db, _) = typed_db();
+    let text = TextObject::point(Point::ZERO, "ax\u{301}", style(FALLBACK_FAMILY, &[]));
+    assert_eq!(layout(&db, &text).glyphs.len(), 3, "a, x and the mark");
+    assert_eq!(glyph_drawn_at(&db, &text, 0).map(|d| d.1), Some(g('a')));
+    assert_eq!(glyph_drawn_at(&db, &text, 1), None);
+}
+
 /// The characters of a ligature that `dlig` makes keep their stylistic set, and a character with a
 /// mark on it is taken out of a ligature together with the mark.
 #[test]
