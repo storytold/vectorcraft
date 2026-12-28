@@ -11,6 +11,35 @@ use super::*;
 
 include!("../../tests/support/dialogs/tracing_presets/tests.rs");
 
+/// The selected preset's settings stand beside the list, and under it in a narrow window.
+#[test]
+fn the_settings_show_beside_the_list_and_under_it_in_a_narrow_window() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+
+    for (window, beside) in [(1200.0, true), (420.0, false)] {
+        let (app, _) = windowed(Default::default());
+        let mut panel = Panel::new(app, |app, ui| {
+            if let Some(dialogs) = app.dialogs() {
+                dialogs.with(|host| host.run(ui));
+            }
+            crate::dialogs::host::pump(app, ui.ctx());
+        });
+        panel.exact_window(egui::vec2(window, 1200.0));
+        panel.app().run("ui.tracingPresetsDialog", json!({"selected": "6 Colors"})).unwrap();
+        for _ in 0..6 {
+            panel.advance(0.1);
+            panel.frame();
+        }
+        let list = panel.rect_role("Presets", Role::LIST);
+        let mode = panel.rect_role("Mode:", Role::COMBO_BOX);
+        let seen = panel.seen_rect_role("Mode:", Role::COMBO_BOX).unwrap_or(egui::Rect::NOTHING);
+        assert!((seen.width() - mode.width()).abs() < 1.0, "a window {window} wide: {seen:?} of {mode:?}");
+        assert_eq!(mode.left() >= list.right(), beside, "a window {window} wide: {list:?} {mode:?}");
+        assert_eq!(mode.top() >= list.bottom(), !beside, "a window {window} wide: {list:?} {mode:?}");
+    }
+}
+
 /// Press a manager button, as its click files it.
 fn press(app: &mut VectorcraftApp, ctx: &egui::Context, act: Action) {
     assert!(with_manager(app, |m| m.action = Some(act)).is_some(), "the manager is open");

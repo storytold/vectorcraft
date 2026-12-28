@@ -5,6 +5,32 @@ use vectorcraft_engine::Session;
 
 include!("../../tests/support/dialogs/brush_options/tests.rs");
 
+/// The five tiles stand in one row of equal menus, and in a narrow window they go on in more rows with no menu cut.
+#[test]
+fn every_pattern_tile_shows_in_a_wide_and_in_a_narrow_dialog() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+
+    let tiles = ["Outer Corner Tile", "Side Tile", "Inner Corner Tile", "Start Tile", "End Tile"];
+    for (window, in_first_row) in [(1200.0, 5), (420.0, 2)] {
+        let mut panel = Panel::new(app(), draw_hosted_options);
+        panel.exact_window(egui::vec2(window, 1200.0));
+        open(&mut panel.app(), "Diamonds");
+        for _ in 0..6 {
+            panel.advance(0.1);
+            panel.frame();
+        }
+        let menus = tiles.map(|tile| panel.rect_role(tile, Role::COMBO_BOX));
+        for (tile, menu) in tiles.iter().zip(menus) {
+            let seen = panel.seen_rect_role(tile, Role::COMBO_BOX).unwrap_or(egui::Rect::NOTHING);
+            assert!((seen.width() - menu.width()).abs() < 1.0, "{tile} in a window {window} wide: {seen:?} of {menu:?}");
+            assert!((menu.width() - menus[0].width()).abs() < 1.0, "{tile} in a window {window} wide: {menus:?}");
+        }
+        let level = menus.iter().filter(|menu| (menu.top() - menus[0].top()).abs() < 1.0).count();
+        assert_eq!(level, in_first_row, "a window {window} wide: {menus:?}");
+    }
+}
+
 /// Bristle Brush Options' sliders: a held drag ended with Escape leaves the open dialog's field as it
 /// opened, and OK then leaves the brush as it was; a released drag is kept by OK.
 #[test]

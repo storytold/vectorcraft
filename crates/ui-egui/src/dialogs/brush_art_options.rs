@@ -27,21 +27,22 @@
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-use craft::behavior::IconId;
+use craft::behavior::{ColumnWidth, IconId};
 use craft::theme::Srgba;
 use craft::ui::buttons::{Button, IconButton};
 use craft::ui::choice::{CellMarks, Segmented, Swatch};
-use craft::ui::contract::{Bind, Entry, Outcome as _, Props as _, Show as _, ShowContainer as _, clicked};
+use craft::ui::contract::{Bind, Entry, FieldLayout, LeastHeight, Outcome as _, Props as _, Show as _, ShowContainer as _, Sizing, clicked};
 use craft::ui::dialog::{FieldRefusal, StackDialog};
 use craft::ui::display::{Picture, Shade, Text};
-use craft::ui::form::{FieldDecimals, SliderField, SliderFieldLayout};
-use craft::ui::layout_components::{Row, Stack};
+use craft::ui::form::{Field, FieldDecimals, SliderField, SliderFieldLayout};
+use craft::ui::layout::CellAlign;
+use craft::ui::layout_components::{Grid, Row, Stack};
 use craft::ui::list::ThumbAspect;
 use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDialog, Param, ParamKind};
 use craft::ui::pickers::Select;
 use craft::ui::popover::Popover;
 use craft::ui::primitives::{IconSpec, Revision};
-use craft::ui::runtime::env::UnitKind;
+use craft::ui::runtime::env::{Env, UnitKind};
 use craft::ui::runtime::requests::EyedropperRequest;
 use craft::ui::text::NumberField;
 use craft::ui::value_drag::SliderScale;
@@ -721,11 +722,24 @@ fn tiles_row(source: ArtSource, profiles: OwnerProfiles) -> Param {
         .full_width()
 }
 
+/// The least width that holds the five tiles in one row, in control heights.
+const WIDE_TILES: f32 = 18.0;
+
+/// The columns of the tiles in one row.
+const TILE_COLUMNS: [ColumnWidth; 5] = [ColumnWidth::fill(1.0); 5];
+
+/// The columns of the tiles in a dialog narrower than [`WIDE_TILES`].
+const TILE_PAIRS: [ColumnWidth; 2] = [ColumnWidth::fill(1.0); 2];
+
 /// The cells of [`tiles_row`], a tile per name and key.
 fn tiles_cells(ui: &mut Ui, f: &mut DialogFields, source: &ArtSource, names: [&'static str; 5], keys: &[String; 5]) -> Response {
     let revision = source.picture_revision();
     let preview_def = edited_def(f);
-    Row::new()
+    let control = Env::of(ui).tokens.size.control.md;
+    let columns: &'static [ColumnWidth] = if ui.available_width() < WIDE_TILES * control { &TILE_PAIRS } else { &TILE_COLUMNS };
+    Grid::new(columns)
+        .cells(CellAlign::Top)
+        .fill_width()
         .show(ui, |ui, _| {
             for (((field, _slot), name), key) in TILES.into_iter().zip(names).zip(keys) {
                 let corner = CORNER_TILES.iter().any(|(_, art, _, _)| *art == field);
@@ -742,8 +756,9 @@ fn tiles_cells(ui: &mut Ui, f: &mut DialogFields, source: &ArtSource, names: [&'
                     drawn.and_then(|d| preview_def.get(d)).filter(|_| shown.is_none()).and_then(|v| serde_json::from_value::<Node>(v.clone()).ok());
                 let label = shown.and_then(|c| choices.iter().find(|(id, _)| id == c)).map_or(tl!("None"), |(_, l)| l.as_str()).to_string();
                 let key_hash = drawn.and_then(|d| preview_def.get(d)).map_or(0, art_hash);
-                Stack::new().show(ui, |ui, _| {
-                    match &art {
+                Stack::new().fill_width().show(ui, |ui, _| {
+                    // A picture and a word take the same height, so the captions of a row of tiles stand level.
+                    Row::new().center_line().least_height(LeastHeight::Points(control)).show(ui, |ui, _| match &art {
                         Some(art) => {
                             let image = || art_image(&source.doc, art, TILE_SIZE);
                             Picture::new(name, key_hash, image).revision(revision).aspect(ThumbAspect::new(76, 44)).show(ui);
@@ -751,9 +766,13 @@ fn tiles_cells(ui: &mut Ui, f: &mut DialogFields, source: &ArtSource, names: [&'
                         None => {
                             Text::new(label.clone()).show(ui);
                         }
-                    }
-                    Text::new(name).show(ui);
-                    id_select(ui, f, key, name, &entries, choice.clone());
+                    });
+                    Field::new(name).layout(FieldLayout::Above).show(ui, |ui, _| {
+                        let select = Select::new(name, Bind::given(choice.clone()), &entries).id_salt(key).sizing(Sizing::FillWidth);
+                        if let Some(picked) = select.show(ui).events.committed() {
+                            f.set(key, picked.as_str());
+                        }
+                    });
                 });
             }
         })

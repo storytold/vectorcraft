@@ -57,6 +57,7 @@ use std::sync::Arc;
 use vectorcraft_ui_dialogs::script_run::close_question;
 pub(crate) use vectorcraft_ui_dialogs::script_run::{CloseQuestion, forget, with_host};
 
+use craft::behavior::ColumnWidth;
 use craft::color_ui::ui::ColorPickerDialog;
 use craft::host::{PickRequest, Picked};
 use craft::keymap::Key;
@@ -67,10 +68,13 @@ use craft::ui::dialog::{
     DialogHost, DialogId, DialogResult, DialogStack, FieldRefusal, HeldOk, Prompt, PromptAnswer, PromptChoice, StackDialog, StandardPrompt, dialog_id,
 };
 use craft::ui::display::Text;
-use craft::ui::layout_components::Stack;
+use craft::ui::layout::CellAlign;
+use craft::ui::layout_components::{Grid, Stack};
+use craft::ui::runtime::env::Env;
 use craft::ui::runtime::keys;
 use craft::ui::runtime::windows::WindowHost;
 use craft::ui::sections::{DialogRole, FooterButton};
+use craft::ui::style::Span;
 use craft::ui::text::TextField;
 use egui::Ui;
 use serde_json::{Value, json};
@@ -1091,6 +1095,60 @@ pub(crate) struct PrintAnswer {
     pub(crate) print: bool,
 }
 
+/// The most width of the print question's list, in control heights.
+const PRINT_LIST: f32 = 22.0;
+
+/// The width of the print question's Pages column, in control heights.
+const PAGES_COLUMN: f32 = 2.5;
+
+/// The room that the print question's list keeps for the gaps between its columns, in control heights.
+const PRINT_GAPS: f32 = 1.5;
+
+/// The columns of the print question's list: Document and Printer share the width that Pages and the gaps leave. The
+/// widths do not come from the names, so a long name breaks inside its column, the height of its row counts every
+/// line, and the values of a job stay in one row under their headings.
+fn print_columns(ui: &Ui) -> Vec<ColumnWidth> {
+    let control = Env::of(ui).tokens.size.control.md;
+    let room = ui.available_width().min(PRINT_LIST * control);
+    let name = ((room - (PAGES_COLUMN + PRINT_GAPS) * control) / 2.0).max(control);
+    vec![ColumnWidth::Fixed(name), ColumnWidth::Fixed(name), ColumnWidth::Fixed(PAGES_COLUMN * control)]
+}
+
+/// The most characters of a part of a name that ends with `c`: more for the scripts whose letters join or combine,
+/// so that their common words stay whole, and one for the wide characters of East Asian scripts.
+fn longest_part(c: char) -> usize {
+    match c {
+        '\0'..='\u{58F}' | '\u{1E00}'..='\u{2E7F}' => 8,
+        '\u{590}'..='\u{1DFF}' => 16,
+        _ => 1,
+    }
+}
+
+/// The name of a document or a printer, which breaks inside a word that is wider than its column. A text measures
+/// each of its spans as a word and takes the height of the lines it has at the widest one.
+fn name_text(name: &str) -> Text {
+    Text::styled(name_spans(&shown_text(name, false)).into_iter().map(Span::new).collect())
+}
+
+/// `name` in parts that are narrow enough for a column. A part ends after a mark such as `_` and after the letters
+/// that [`longest_part`] allows. An accent stays with its letter.
+fn name_spans(name: &str) -> Vec<String> {
+    let mut spans = vec![];
+    let mut span = String::new();
+    let mut chars = name.chars().peekable();
+    while let Some(c) = chars.next() {
+        span.push(c);
+        let ends = !c.is_alphanumeric() || span.chars().count() >= longest_part(c);
+        if ends && chars.peek().is_none_or(|next| next.is_ascii() || next.is_alphanumeric()) {
+            spans.push(std::mem::take(&mut span));
+        }
+    }
+    if !span.is_empty() {
+        spans.push(span);
+    }
+    spans
+}
+
 /// The question before the jobs a script prepared for a printer are sent. It lists the jobs as they
 /// were when it opened, so no field of the dialog changes what the person reads.
 pub(crate) struct ScriptPrint {
@@ -1141,16 +1199,14 @@ impl StackDialog for ScriptPrint {
                 .answers(buttons)
                 .extras(move |ui| {
                     egui::ScrollArea::vertical().id_salt("script-print-jobs").max_height(200.0).show(ui, |ui| {
-                        egui::Grid::new("script-print-jobs").num_columns(3).spacing([16.0, 4.0]).show(ui, |ui| {
+                        Grid::of_columns(print_columns(ui)).cells(CellAlign::Top).show(ui, |ui, _| {
                             for head in [tl!("Document"), tl!("Printer"), tl!("Pages")] {
                                 Text::new(head).show(ui);
                             }
-                            ui.end_row();
                             for job in jobs {
-                                Text::new(shown_text(&job.document, false)).show(ui);
-                                Text::new(shown_text(&job.printer, false)).show(ui);
+                                name_text(&job.document).show(ui);
+                                name_text(&job.printer).show(ui);
                                 Text::new(job.pages.to_string()).show(ui);
-                                ui.end_row();
                             }
                         });
                     });
@@ -1234,6 +1290,22 @@ mod tests {
             cmyk_document: false,
             profiles: (None, None),
             picker_document: None,
+        }
+    }
+
+    #[test]
+    fn a_name_breaks_after_marks_ideographs_and_long_runs_and_keeps_accents_and_joined_letters() {
+        for (name, parts) in [
+            ("Autumn_cover.vcraft", &["Autumn_", "cover.", "vcraft"][..]),
+            ("Autumn cover", &["Autumn ", "cover"]),
+            ("abcdefghijkl", &["abcdefgh", "ijkl"]),
+            ("Документация", &["Документ", "ация"]),
+            ("abcdefge\u{301}k", &["abcdefge\u{301}", "k"]),
+            ("日本か\u{3099}a", &["日", "本", "か\u{3099}", "a"]),
+            ("المطبوعات", &["المطبوعات"]),
+            ("", &[]),
+        ] {
+            assert_eq!(name_spans(name), parts, "{name}");
         }
     }
 

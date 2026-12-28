@@ -833,6 +833,17 @@ fn art_can_be_added_as_a_graphic_before_any_3d_effect() {
 }
 
 #[test]
+fn the_graphics_stand_side_by_side_where_the_panel_has_room() {
+    let (mut app, _) = materials_app();
+    app.run("threeD.addGraphic", json!({"name": "Second"})).unwrap();
+    let mut panel = crate::tests::panel_harness::Panel::new(app, show);
+    panel.room(egui::vec2(400.0, 1200.0));
+    panel.frame();
+    let [first, second] = ["Graphic", "Second"].map(|name| panel.rect(name));
+    assert!((first.top() - second.top()).abs() < 1.0 && first.right() <= second.left(), "{first:?} {second:?}");
+}
+
+#[test]
 fn a_right_click_deletes_a_graphic_without_mapping_it() {
     let (mut app, _) = materials_app();
     app.run("threeD.mapGraphic", json!({"symbol": "Graphic"})).unwrap();
