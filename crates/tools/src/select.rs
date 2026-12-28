@@ -3173,7 +3173,8 @@ impl SelectionTool {
     }
 
     /// Moves what the press `ev` took on `shown` to the art as it is `now`: a box drag works on the box there is now, and
-    /// a move of selected art, which can lie elsewhere now, snaps by the pointer. `out`: what the press asked for.
+    /// a move of selected art, which can lie elsewhere now, snaps by the pointer. The side widget and the blend widgets
+    /// read their shape or blend again as their drag begins, whichever tool drags them. `out`: what the press asked for.
     fn settle_press(&mut self, shown: &ToolContext, now: &ToolContext, ev: &PointerEvent, out: &[Action]) {
         self.guide.on_moved(now);
         let path_widget = match &self.state {

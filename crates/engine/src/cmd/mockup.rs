@@ -8,6 +8,7 @@
 //! with the envelope's Edit Contents. After an edit that moves the photo, [`refresh`] lays the
 //! artwork on it again.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use craft_geom::{Affine, Point, Rect};
@@ -60,7 +61,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Replace Artwork",
             ["Object", "Mockup"],
             None,
-            "{id: a Mockup, ids?: the new artwork (default: the other selected objects)} or {ids?: the new artwork for the selected Mockup} lay other artwork on the surface in place of the artwork there, about the same center and turned the same way, with its own proportions → {id}",
+            "{id: a Mockup, ids?: the new artwork (default: the other selected objects)} or {ids?: the new artwork for the selected Mockup} lay other artwork on the surface in place of the artwork there, about the same center and turned the same way, with its own proportions; text wrap options that all of it has, also from an envelope or another live object it leaves, go to the Mockup's envelope when that has none, unless its outline is too large → {id}",
             can_replace,
             replace_artwork
         ),
@@ -439,7 +440,13 @@ fn replace_artwork(s: &mut Session, p: &Value) -> Result<Value> {
     let (image, envelope) = (image.clone(), envelope.id);
     check_editable(d, &art, C)?;
     check_editable(d, &[id, envelope], C)?;
-    let nodes: Vec<Arc<Node>> = art.iter().filter_map(|a| d.node(*a).cloned()).map(Arc::new).collect();
+    // Artwork from an envelope or another live object takes that object's text wrap options along.
+    let mut outlines = HashMap::new();
+    let mut taken = |id: NodeId| {
+        let wrap = d.parent_of(id).and_then(|from| super::textwrap::wrap_to_take_along_among(d, id, from, Some(envelope), &mut outlines));
+        Some(Node::with_text_wrap(&Arc::new(d.node(id)?.clone()), wrap))
+    };
+    let nodes: Vec<Arc<Node>> = art.iter().filter_map(|a| taken(*a)).collect();
     if let Some(what) = nodes.iter().find_map(|n| super::intertwine::refused_in(d, Some(envelope), n)) {
         return Err(bad(C, format!("{what} can't be intertwined")));
     }

@@ -30983,7 +30983,9 @@ long and thin that, in its own proportions, a side is less than 0.1% of the surf
   preview, because its file is missing or was not read, is an error too: embed or relink it first.
 - `object.mockup.replaceArtwork {id?, ids?}` puts other artwork at the same center and rotation, with its own
   proportions. The greater of its width and height, in percent of the surface, is what the old artwork's was. Without
-  `ids` it takes the objects selected besides the Mockup.
+  `ids` it takes the objects selected besides the Mockup. Text wrap options that all of the new artwork has, also from
+  an envelope or another live object it leaves, go to the Mockup's envelope when that has none, unless the outline is
+  too large for them.
 - `object.mockup.release {id?}` gives the photo and the flat artwork back. When the Mockup itself has
   transparency settings (opacity, blend mode, isolation, knockout or an opacity mask), effects, fills or strokes, they stay
   in its group, which keeps those, and `ids` holds the group's id alone.
