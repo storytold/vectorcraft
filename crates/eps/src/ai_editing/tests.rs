@@ -2527,7 +2527,7 @@ fn a_midpoint_beside_a_gray_mixes_on_screen_in_an_opacity_mask() {
         let stop = g.gradient.stops.iter().find(|s| (s.offset - 0.25).abs() < 0.01).unwrap_or_else(|| panic!("a stop: {:?}", g.gradient.stops));
         stop.color
     };
-    let [masked, plain] = back.layers[0].children().unwrap() else { panic!("two objects") };
+    let [masked, plain] = back.layers[0].children().unwrap().as_slice() else { panic!("two objects") };
     let inks = middle(plain).to_cmyk();
     assert!(inks.iter().zip([0.5, 0.0, 0.0, 0.5]).all(|(got, want)| (got - want).abs() < 0.01), "{inks:?}");
     let shown = middle(&masked.extras().mask.as_ref().unwrap().art).to_rgb();
