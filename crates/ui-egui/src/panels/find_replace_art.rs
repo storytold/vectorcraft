@@ -6,6 +6,7 @@
 
 use craft::behavior::{IconId, NavShape};
 use craft::theme::variant::Tone;
+use craft::theme::{ControlSize, Variant};
 use craft::ui::buttons::{Button, IconButton};
 use craft::ui::choice::{Checkbox, Radio, RadioGroup, Segmented};
 use craft::ui::contract::{Bind, Entry, Politeness, Props as _, Show as _, ShowContainer as _};
@@ -14,9 +15,10 @@ use craft::ui::form::Field;
 use craft::ui::layout::RowAlign;
 use craft::ui::layout_components::Row;
 use craft::ui::notices::{Notice, NoticeLayout};
-use craft::ui::pickers::Select;
+use craft::ui::pickers::{Select, SelectLook};
 use craft::ui::primitives::IconSpec;
 use craft::ui::runtime::env::LengthUnits;
+use craft::ui::style::TypeRole;
 use craft::ui::text::{NumberField, TextField};
 use egui::Ui;
 use serde_json::{Map, Value, json};
@@ -40,21 +42,11 @@ pub enum ScopeChoice {
 }
 
 impl ScopeChoice {
-    const ALL: [Self; 3] = [Self::Document, Self::Artboard, Self::Selection];
-
     fn param(self) -> &'static str {
         match self {
             Self::Document => "document",
             Self::Artboard => "artboard",
             Self::Selection => "selection",
-        }
-    }
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::Document => "Document",
-            Self::Artboard => "Artboard",
-            Self::Selection => "Selection",
         }
     }
 }
@@ -85,27 +77,8 @@ impl MatchChoice {
     }
 }
 
-/// Path openness filter shown as a radio group when `Object Type` is `Path`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum PathOpenness {
-    Open,
-    Closed,
-    #[default]
-    Both,
-}
-
-impl PathOpenness {
-    fn object_type_param(self) -> &'static str {
-        match self {
-            Self::Open => "openPath",
-            Self::Closed => "closedPath",
-            Self::Both => "path",
-        }
-    }
-}
-
 /// Available object types in the `Object Type` selector.
-/// `Open Path` and `Closed Path` are intentionally folded into [`PathOpenness`] under `Path`.
+/// `Open Path` and `Closed Path` are intentionally folded into the `Path type:` checkboxes under `Path`.
 const OBJECT_TYPES: [(&str, &str); 11] = [
     ("any", "Any"),
     ("path", "Path"),
@@ -552,7 +525,8 @@ pub struct FindReplaceArtUi {
     pub hidden_layers: bool,
     pub locked_layers: bool,
     pub object_type: &'static str,
-    pub path_openness: PathOpenness,
+    pub path_open: bool,
+    pub path_closed: bool,
     pub conditions: Vec<ConditionRow>,
     next_id: u64,
     pub highlight_active: bool,
@@ -568,7 +542,8 @@ impl Default for FindReplaceArtUi {
             hidden_layers: false,
             locked_layers: false,
             object_type: "any",
-            path_openness: PathOpenness::Both,
+            path_open: true,
+            path_closed: true,
             conditions: vec![ConditionRow::new(1, ConditionKind::Color)],
             next_id: 2,
             highlight_active: false,
@@ -612,6 +587,11 @@ impl FindReplaceArtUi {
         }
     }
 
+    /// Returns `true` when `Object Type` is `Path` and neither `Open` nor `Closed` is checked.
+    pub fn matches_nothing(&self) -> bool {
+        self.object_type == "path" && !self.path_open && !self.path_closed
+    }
+
     /// Builds the `art.find` / `art.replace` filter object from scope, object type, and conditions.
     pub fn filter_params(&self, artboard: usize) -> Value {
         let mut map = Map::new();
@@ -622,7 +602,15 @@ impl FindReplaceArtUi {
         map.insert("match".into(), json!(self.combinator.param()));
         map.insert("hiddenLayers".into(), json!(self.hidden_layers));
         map.insert("lockedLayers".into(), json!(self.locked_layers));
-        let obj_param = if self.object_type == "path" { self.path_openness.object_type_param() } else { self.object_type };
+        let obj_param = if self.object_type == "path" {
+            match (self.path_open, self.path_closed) {
+                (true, false) => "openPath",
+                (false, true) => "closedPath",
+                _ => "path",
+            }
+        } else {
+            self.object_type
+        };
         if obj_param != "any" {
             map.insert("objectType".into(), json!(obj_param));
         }
@@ -668,11 +656,8 @@ fn load_from_selection(app: &mut VectorcraftApp) {
             panel.object_type = "path";
             let has_open = path.subpaths.iter().any(|sp| !sp.closed);
             let has_closed = path.subpaths.iter().any(|sp| sp.closed);
-            panel.path_openness = match (has_open, has_closed) {
-                (true, false) => PathOpenness::Open,
-                (false, true) => PathOpenness::Closed,
-                _ => PathOpenness::Both,
-            };
+            panel.path_open = has_open || !has_closed;
+            panel.path_closed = has_closed || !has_open;
         }
         NodeKind::Path { clipping: true, .. } => panel.object_type = "clippingMask",
         NodeKind::Compound { .. } => panel.object_type = "compound",
@@ -721,7 +706,10 @@ fn show_condition_row(ui: &mut Ui, row: &mut ConditionRow, allowed: &[ConditionK
     let mut remove = false;
     let kind_entries: Vec<Entry<ConditionKind>> = allowed.iter().copied().map(|k| Entry::new(k, tl!(k.label()))).collect();
     Row::new().fill_width().align(RowAlign::SpaceBetween).show(ui, |ui, _| {
-        Select::new(tl!("Condition"), Bind::bound(&mut row.kind), &kind_entries).id_salt(format!("fra-cond-kind-{}", row.id)).show(ui);
+        Select::new(tl!("Condition"), Bind::bound(&mut row.kind), &kind_entries)
+            .look(SelectLook::Caption)
+            .id_salt(format!("fra-cond-kind-{}", row.id))
+            .show(ui);
         if IconButton::new(IconSpec::svg(IconId::new("x")))
             .label(tl!("Remove Condition"))
             .id_salt(format!("fra-cond-rm-{}", row.id))
@@ -741,12 +729,14 @@ fn show_condition_row(ui: &mut Ui, row: &mut ConditionRow, allowed: &[ConditionK
             Row::new().wrap(true).show(ui, |ui, _| {
                 Field::new(tl!("Find:")).id_salt(format!("fra-cf-{}", row.id)).show(ui, |ui, _| {
                     TextField::new(tl!("Find:"), Bind::bound(&mut row.find_color))
+                        .role(TypeRole::Caption)
                         .placeholder("#rrggbb or none")
                         .id_salt(format!("fra-find-color-{}", row.id))
                         .show(ui);
                 });
                 Field::new(tl!("Replace:")).id_salt(format!("fra-cr-{}", row.id)).show(ui, |ui, _| {
                     TextField::new(tl!("Replace:"), Bind::bound(&mut row.replace_color))
+                        .role(TypeRole::Caption)
                         .placeholder("#rrggbb or none")
                         .id_salt(format!("fra-rep-color-{}", row.id))
                         .show(ui);
@@ -771,25 +761,33 @@ fn show_condition_row(ui: &mut Ui, row: &mut ConditionRow, allowed: &[ConditionK
         ConditionKind::FillType => {
             let entries: Vec<Entry<&'static str>> = FILL_TYPES.into_iter().map(|(v, l)| Entry::new(v, tl!(l))).collect();
             Field::new(tl!("Fill:")).show(ui, |ui, _| {
-                Select::new(tl!("Fill:"), Bind::bound(&mut row.fill_type), &entries).id_salt(format!("fra-fill-type-{}", row.id)).show(ui);
+                Select::new(tl!("Fill:"), Bind::bound(&mut row.fill_type), &entries)
+                    .look(SelectLook::Caption)
+                    .id_salt(format!("fra-fill-type-{}", row.id))
+                    .show(ui);
             });
         }
         ConditionKind::StrokeType => {
             let entries: Vec<Entry<&'static str>> = STROKE_TYPES.into_iter().map(|(v, l)| Entry::new(v, tl!(l))).collect();
             Field::new(tl!("Stroke:")).show(ui, |ui, _| {
-                Select::new(tl!("Stroke:"), Bind::bound(&mut row.stroke_type), &entries).id_salt(format!("fra-stroke-type-{}", row.id)).show(ui);
+                Select::new(tl!("Stroke:"), Bind::bound(&mut row.stroke_type), &entries)
+                    .look(SelectLook::Caption)
+                    .id_salt(format!("fra-stroke-type-{}", row.id))
+                    .show(ui);
             });
         }
         ConditionKind::StrokeWidth => {
-            Row::new().wrap(true).show(ui, |ui, _| {
+            Row::new().wrap(false).fill_width().show(ui, |ui, _| {
                 Field::new(tl!("Min:")).id_salt(format!("fra-sw-min-{}", row.id)).show(ui, |ui, _| {
                     NumberField::length(tl!("Min:"), Bind::bound(&mut row.stroke_min), lengths)
+                        .size(ControlSize::Sm)
                         .id_salt(format!("fra-sw-min-n-{}", row.id))
                         .range(0.0..=1000.0)
                         .show(ui);
                 });
                 Field::new(tl!("Max:")).id_salt(format!("fra-sw-max-{}", row.id)).show(ui, |ui, _| {
                     NumberField::length(tl!("Max:"), Bind::bound(&mut row.stroke_max), lengths)
+                        .size(ControlSize::Sm)
                         .id_salt(format!("fra-sw-max-n-{}", row.id))
                         .range(0.0..=1000.0)
                         .show(ui);
@@ -807,10 +805,16 @@ fn show_condition_row(ui: &mut Ui, row: &mut ConditionRow, allowed: &[ConditionK
             let rep: Vec<Entry<&'static str>> = REPLACE_CAPS.into_iter().map(|(v, l)| Entry::new(v, tl!(l))).collect();
             Row::new().wrap(true).show(ui, |ui, _| {
                 Field::new(tl!("Find:")).id_salt(format!("fra-cap-f-{}", row.id)).show(ui, |ui, _| {
-                    Select::new(tl!("Find:"), Bind::bound(&mut row.stroke_cap), &find).id_salt(format!("fra-cap-fs-{}", row.id)).show(ui);
+                    Select::new(tl!("Find:"), Bind::bound(&mut row.stroke_cap), &find)
+                        .look(SelectLook::Caption)
+                        .id_salt(format!("fra-cap-fs-{}", row.id))
+                        .show(ui);
                 });
                 Field::new(tl!("Replace:")).id_salt(format!("fra-cap-r-{}", row.id)).show(ui, |ui, _| {
-                    Select::new(tl!("Replace:"), Bind::bound(&mut row.replace_stroke_cap), &rep).id_salt(format!("fra-cap-rs-{}", row.id)).show(ui);
+                    Select::new(tl!("Replace:"), Bind::bound(&mut row.replace_stroke_cap), &rep)
+                        .look(SelectLook::Caption)
+                        .id_salt(format!("fra-cap-rs-{}", row.id))
+                        .show(ui);
                 });
             });
         }
@@ -819,17 +823,24 @@ fn show_condition_row(ui: &mut Ui, row: &mut ConditionRow, allowed: &[ConditionK
             let rep: Vec<Entry<&'static str>> = REPLACE_JOINS.into_iter().map(|(v, l)| Entry::new(v, tl!(l))).collect();
             Row::new().wrap(true).show(ui, |ui, _| {
                 Field::new(tl!("Find:")).id_salt(format!("fra-join-f-{}", row.id)).show(ui, |ui, _| {
-                    Select::new(tl!("Find:"), Bind::bound(&mut row.stroke_join), &find).id_salt(format!("fra-join-fs-{}", row.id)).show(ui);
+                    Select::new(tl!("Find:"), Bind::bound(&mut row.stroke_join), &find)
+                        .look(SelectLook::Caption)
+                        .id_salt(format!("fra-join-fs-{}", row.id))
+                        .show(ui);
                 });
                 Field::new(tl!("Replace:")).id_salt(format!("fra-join-r-{}", row.id)).show(ui, |ui, _| {
-                    Select::new(tl!("Replace:"), Bind::bound(&mut row.replace_stroke_join), &rep).id_salt(format!("fra-join-rs-{}", row.id)).show(ui);
+                    Select::new(tl!("Replace:"), Bind::bound(&mut row.replace_stroke_join), &rep)
+                        .look(SelectLook::Caption)
+                        .id_salt(format!("fra-join-rs-{}", row.id))
+                        .show(ui);
                 });
             });
         }
         ConditionKind::Opacity => {
-            Row::new().wrap(true).show(ui, |ui, _| {
+            Row::new().wrap(false).fill_width().show(ui, |ui, _| {
                 Field::new(tl!("Min:")).id_salt(format!("fra-op-min-{}", row.id)).show(ui, |ui, _| {
                     NumberField::new(tl!("Min:"), Bind::bound(&mut row.opacity_min))
+                        .size(ControlSize::Sm)
                         .id_salt(format!("fra-op-min-n-{}", row.id))
                         .range(0.0..=100.0)
                         .unit("%")
@@ -837,6 +848,7 @@ fn show_condition_row(ui: &mut Ui, row: &mut ConditionRow, allowed: &[ConditionK
                 });
                 Field::new(tl!("Max:")).id_salt(format!("fra-op-max-{}", row.id)).show(ui, |ui, _| {
                     NumberField::new(tl!("Max:"), Bind::bound(&mut row.opacity_max))
+                        .size(ControlSize::Sm)
                         .id_salt(format!("fra-op-max-n-{}", row.id))
                         .range(0.0..=100.0)
                         .unit("%")
@@ -859,28 +871,39 @@ fn show_condition_row(ui: &mut Ui, row: &mut ConditionRow, allowed: &[ConditionK
                 rep.push(Entry::new(b.label().to_string(), tl!(b.label())));
             }
             Field::new(tl!("Find:")).show(ui, |ui, _| {
-                Select::new(tl!("Find:"), Bind::bound(&mut row.blend_mode), &find).id_salt(format!("fra-blend-f-{}", row.id)).show(ui);
+                Select::new(tl!("Find:"), Bind::bound(&mut row.blend_mode), &find)
+                    .look(SelectLook::Caption)
+                    .id_salt(format!("fra-blend-f-{}", row.id))
+                    .show(ui);
             });
             Field::new(tl!("Replace:")).show(ui, |ui, _| {
-                Select::new(tl!("Replace:"), Bind::bound(&mut row.replace_blend_mode), &rep).id_salt(format!("fra-blend-r-{}", row.id)).show(ui);
+                Select::new(tl!("Replace:"), Bind::bound(&mut row.replace_blend_mode), &rep)
+                    .look(SelectLook::Caption)
+                    .id_salt(format!("fra-blend-r-{}", row.id))
+                    .show(ui);
             });
         }
         ConditionKind::Overprint => {
             let entries: Vec<Entry<&'static str>> = OVERPRINT_FILTERS.into_iter().map(|(v, l)| Entry::new(v, tl!(l))).collect();
             Field::new(tl!("Overprint:")).show(ui, |ui, _| {
-                Select::new(tl!("Overprint:"), Bind::bound(&mut row.overprint), &entries).id_salt(format!("fra-ov-{}", row.id)).show(ui);
+                Select::new(tl!("Overprint:"), Bind::bound(&mut row.overprint), &entries)
+                    .look(SelectLook::Caption)
+                    .id_salt(format!("fra-ov-{}", row.id))
+                    .show(ui);
             });
         }
         ConditionKind::Points => {
-            Row::new().wrap(true).show(ui, |ui, _| {
+            Row::new().wrap(false).fill_width().show(ui, |ui, _| {
                 Field::new(tl!("Min:")).id_salt(format!("fra-pts-min-{}", row.id)).show(ui, |ui, _| {
                     NumberField::new(tl!("Min:"), Bind::bound(&mut row.min_points))
+                        .size(ControlSize::Sm)
                         .id_salt(format!("fra-pts-min-n-{}", row.id))
                         .range(0.0..=100_000.0)
                         .show(ui);
                 });
                 Field::new(tl!("Max:")).id_salt(format!("fra-pts-max-{}", row.id)).show(ui, |ui, _| {
                     NumberField::new(tl!("Max:"), Bind::bound(&mut row.max_points))
+                        .size(ControlSize::Sm)
                         .id_salt(format!("fra-pts-max-n-{}", row.id))
                         .range(0.0..=100_000.0)
                         .show(ui);
@@ -890,31 +913,45 @@ fn show_condition_row(ui: &mut Ui, row: &mut ConditionRow, allowed: &[ConditionK
         ConditionKind::Font => {
             Row::new().wrap(true).show(ui, |ui, _| {
                 Field::new(tl!("Find:")).id_salt(format!("fra-ff-{}", row.id)).show(ui, |ui, _| {
-                    TextField::new(tl!("Find:"), Bind::bound(&mut row.font_family)).id_salt(format!("fra-ff-t-{}", row.id)).show(ui);
+                    TextField::new(tl!("Find:"), Bind::bound(&mut row.font_family))
+                        .role(TypeRole::Caption)
+                        .id_salt(format!("fra-ff-t-{}", row.id))
+                        .show(ui);
                 });
                 Field::new(tl!("Style:")).id_salt(format!("fra-fst-{}", row.id)).show(ui, |ui, _| {
-                    TextField::new(tl!("Style:"), Bind::bound(&mut row.font_style)).id_salt(format!("fra-fst-t-{}", row.id)).show(ui);
+                    TextField::new(tl!("Style:"), Bind::bound(&mut row.font_style))
+                        .role(TypeRole::Caption)
+                        .id_salt(format!("fra-fst-t-{}", row.id))
+                        .show(ui);
                 });
             });
             Row::new().wrap(true).show(ui, |ui, _| {
                 Field::new(tl!("Replace:")).id_salt(format!("fra-rff-{}", row.id)).show(ui, |ui, _| {
-                    TextField::new(tl!("Replace:"), Bind::bound(&mut row.replace_font_family)).id_salt(format!("fra-rff-t-{}", row.id)).show(ui);
+                    TextField::new(tl!("Replace:"), Bind::bound(&mut row.replace_font_family))
+                        .role(TypeRole::Caption)
+                        .id_salt(format!("fra-rff-t-{}", row.id))
+                        .show(ui);
                 });
                 Field::new(tl!("Style:")).id_salt(format!("fra-rfst-{}", row.id)).show(ui, |ui, _| {
-                    TextField::new(tl!("Style:"), Bind::bound(&mut row.replace_font_style)).id_salt(format!("fra-rfst-t-{}", row.id)).show(ui);
+                    TextField::new(tl!("Style:"), Bind::bound(&mut row.replace_font_style))
+                        .role(TypeRole::Caption)
+                        .id_salt(format!("fra-rfst-t-{}", row.id))
+                        .show(ui);
                 });
             });
         }
         ConditionKind::FontSize => {
-            Row::new().wrap(true).show(ui, |ui, _| {
+            Row::new().wrap(false).fill_width().show(ui, |ui, _| {
                 Field::new(tl!("Min:")).id_salt(format!("fra-fs-min-{}", row.id)).show(ui, |ui, _| {
                     NumberField::length(tl!("Min:"), Bind::bound(&mut row.font_size_min), lengths)
+                        .size(ControlSize::Sm)
                         .id_salt(format!("fra-fs-min-n-{}", row.id))
                         .range(0.0..=1296.0)
                         .show(ui);
                 });
                 Field::new(tl!("Max:")).id_salt(format!("fra-fs-max-{}", row.id)).show(ui, |ui, _| {
                     NumberField::length(tl!("Max:"), Bind::bound(&mut row.font_size_max), lengths)
+                        .size(ControlSize::Sm)
                         .id_salt(format!("fra-fs-max-n-{}", row.id))
                         .range(0.0..=1296.0)
                         .show(ui);
@@ -929,7 +966,10 @@ fn show_condition_row(ui: &mut Ui, row: &mut ConditionRow, allowed: &[ConditionK
         }
         ConditionKind::GraphicStyle => {
             Field::new(tl!("Style:")).show(ui, |ui, _| {
-                TextField::new(tl!("Style:"), Bind::bound(&mut row.graphic_style)).id_salt(format!("fra-gs-{}", row.id)).show(ui);
+                TextField::new(tl!("Style:"), Bind::bound(&mut row.graphic_style))
+                    .role(TypeRole::Caption)
+                    .id_salt(format!("fra-gs-{}", row.id))
+                    .show(ui);
             });
         }
         ConditionKind::BlendSteps => {
@@ -950,10 +990,13 @@ fn show_condition_row(ui: &mut Ui, row: &mut ConditionRow, allowed: &[ConditionK
         }
         ConditionKind::Name | ConditionKind::Note => {
             Field::new(tl!("Find:")).show(ui, |ui, _| {
-                TextField::new(tl!("Find:"), Bind::bound(&mut row.text)).id_salt(format!("fra-txt-f-{}", row.id)).show(ui);
+                TextField::new(tl!("Find:"), Bind::bound(&mut row.text)).role(TypeRole::Caption).id_salt(format!("fra-txt-f-{}", row.id)).show(ui);
             });
             Field::new(tl!("Replace:")).show(ui, |ui, _| {
-                TextField::new(tl!("Replace:"), Bind::bound(&mut row.replace_text)).id_salt(format!("fra-txt-r-{}", row.id)).show(ui);
+                TextField::new(tl!("Replace:"), Bind::bound(&mut row.replace_text))
+                    .role(TypeRole::Caption)
+                    .id_salt(format!("fra-txt-r-{}", row.id))
+                    .show(ui);
             });
             Row::new().wrap(true).show(ui, |ui, _| {
                 Checkbox::new(Bind::bound(&mut row.case_sensitive)).label(tl!("Case Sensitive")).id_salt(format!("fra-case-{}", row.id)).show(ui);
@@ -985,39 +1028,50 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
 
     {
         let state = &mut app.ui.find_replace_art_panel;
-        let scopes: Vec<Entry<ScopeChoice>> = ScopeChoice::ALL.into_iter().map(|s| Entry::new(s, tl!(s.label()))).collect();
-        Segmented::new(tl!("Scope"), Bind::bound(&mut state.scope), &scopes).id_salt("fra-scope").show(ui);
-
-        let obj_entries: Vec<Entry<&'static str>> = OBJECT_TYPES.into_iter().map(|(v, l)| Entry::new(v, tl!(l))).collect();
-        let prev_type = state.object_type;
-        Field::new(tl!("Object Type:")).show(ui, |ui, _| {
-            Select::new(tl!("Object Type:"), Bind::bound(&mut state.object_type), &obj_entries).id_salt("fra-object").show(ui);
-        });
-        if state.object_type != prev_type {
-            if state.object_type == "path" {
-                state.path_openness = PathOpenness::Both;
-            }
-            state.prune_conditions();
-        }
-
-        if state.object_type == "path" {
-            RadioGroup::new(tl!("Path Type"), Bind::bound(&mut state.path_openness)).nav(NavShape::Spatial).show(ui, |ui, _| {
-                Radio::new(PathOpenness::Open).label(tl!("Open")).show(ui);
-                Radio::new(PathOpenness::Closed).label(tl!("Closed")).show(ui);
-                Radio::new(PathOpenness::Both).label(tl!("Both")).show(ui);
+        RadioGroup::new(tl!("Scope"), Bind::bound(&mut state.scope)).nav(NavShape::Spatial).show(ui, |ui, _| {
+            Row::new().wrap(true).show(ui, |ui, _| {
+                Radio::new(ScopeChoice::Document).label(tl!("Document")).show(ui);
+                Radio::new(ScopeChoice::Artboard).label(tl!("Artboard")).show(ui);
+                Radio::new(ScopeChoice::Selection).label(tl!("Selection")).show(ui);
             });
-        }
+        });
 
         Row::new().wrap(true).show(ui, |ui, _| {
             Checkbox::new(Bind::bound(&mut state.hidden_layers)).label(tl!("Hidden Layers")).id_salt("fra-hidden").show(ui);
             Checkbox::new(Bind::bound(&mut state.locked_layers)).label(tl!("Locked Layers")).id_salt("fra-locked").show(ui);
         });
 
+        Divider::horizontal().show(ui);
+
+        let obj_entries: Vec<Entry<&'static str>> = OBJECT_TYPES.into_iter().map(|(v, l)| Entry::new(v, tl!(l))).collect();
+        let prev_type = state.object_type;
+        Field::new(tl!("Object Type:")).show(ui, |ui, _| {
+            Select::new(tl!("Object Type:"), Bind::bound(&mut state.object_type), &obj_entries)
+                .look(SelectLook::Caption)
+                .id_salt("fra-object")
+                .show(ui);
+        });
+        if state.object_type != prev_type {
+            if state.object_type == "path" {
+                state.path_open = true;
+                state.path_closed = true;
+            }
+            state.prune_conditions();
+        }
+
+        if state.object_type == "path" {
+            Row::new().wrap(false).align(RowAlign::Center).show(ui, |ui, _| {
+                Text::new(tl!("Path type:")).role(TypeRole::Caption).show(ui);
+                Checkbox::new(Bind::bound(&mut state.path_open)).label(tl!("Open")).id_salt("fra-path-open").show(ui);
+                Checkbox::new(Bind::bound(&mut state.path_closed)).label(tl!("Closed")).id_salt("fra-path-closed").show(ui);
+            });
+        }
+
         Row::new().wrap(true).show(ui, |ui, _| {
-            if Button::new(tl!("From Selection")).enabled(has_selection).show(ui).clicked() {
+            if Button::new(tl!("From Selection")).text_role(TypeRole::Caption).enabled(has_selection).show(ui).clicked() {
                 do_from_selection = true;
             }
-            if Button::new(tl!("Clear")).show(ui).clicked() {
+            if Button::new(tl!("Clear")).text_role(TypeRole::Caption).show(ui).clicked() {
                 do_clear = true;
             }
         });
@@ -1036,7 +1090,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             }
         }
 
-        if Button::new(tl!("Add Condition")).id_salt("fra-add-condition").show(ui).clicked() {
+        if Button::new(tl!("Add Condition")).text_role(TypeRole::Caption).id_salt("fra-add-condition").show(ui).clicked() {
             do_add_condition = true;
         }
     }
@@ -1054,11 +1108,16 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         app.ui.find_replace_art_panel.clear();
     }
 
-    let mut preview_params = app.ui.find_replace_art_panel.filter_params(active_artboard);
-    if let Some(m) = preview_params.as_object_mut() {
-        m.insert("mode".into(), json!("preview"));
-    }
-    let preview = app.session.execute("art.find", &preview_params);
+    let matches_nothing = app.ui.find_replace_art_panel.matches_nothing();
+    let preview = if matches_nothing {
+        Ok(json!({"count": 0, "ids": []}))
+    } else {
+        let mut preview_params = app.ui.find_replace_art_panel.filter_params(active_artboard);
+        if let Some(m) = preview_params.as_object_mut() {
+            m.insert("mode".into(), json!("preview"));
+        }
+        app.session.execute("art.find", &preview_params)
+    };
     let matched_ids: Vec<u64> =
         preview.as_ref().ok().and_then(|v| v["ids"].as_array()).map(|arr| arr.iter().filter_map(Value::as_u64).collect()).unwrap_or_default();
 
@@ -1076,22 +1135,27 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                 1 => tl!("1 object matches").to_string(),
                 n => format!("{n} objects match"),
             };
-            Text::new(label).shade(Shade::Muted).show(ui);
+            Text::new(label).role(TypeRole::Caption).shade(Shade::Muted).show(ui);
         }
         Err(err) => {
             Notice::new(Tone::Bad, err.to_string()).layout(NoticeLayout::Inline).announce(Politeness::Polite).show(ui);
         }
     }
 
-    let can_replace = preview.is_ok() && app.ui.find_replace_art_panel.has_replace_action();
+    let match_count = preview.as_ref().ok().and_then(|v| v["count"].as_u64()).unwrap_or(0);
+    let has_matches = preview.is_ok() && match_count > 0;
+    let can_replace = preview.is_ok() && !matches_nothing && app.ui.find_replace_art_panel.has_replace_action();
+    let highlight_active = app.ui.find_replace_art_panel.highlight_active;
     Row::new().wrap(true).show(ui, |ui, _| {
-        if Button::new(tl!("Highlight Matches")).enabled(preview.is_ok()).id_salt("fra-highlight-btn").show(ui).clicked() {
-            do_highlight = true;
-        }
-        if Button::new(tl!("Select Matches")).enabled(preview.is_ok()).id_salt("fra-select-btn").show(ui).clicked() {
+        if Button::new(tl!("Select")).text_role(TypeRole::Caption).enabled(has_matches).id_salt("fra-select-btn").show(ui).clicked() {
             do_select = true;
         }
-        if Button::new(tl!("Replace Matches")).enabled(can_replace).id_salt("fra-replace-btn").show(ui).clicked() {
+        let highlight_btn =
+            if highlight_active { Button::new(tl!("Clear Highlight")).variant(Variant::PRIMARY) } else { Button::new(tl!("Highlight")) };
+        if highlight_btn.text_role(TypeRole::Caption).enabled(has_matches || highlight_active).id_salt("fra-highlight-btn").show(ui).clicked() {
+            do_highlight = true;
+        }
+        if Button::new(tl!("Replace")).text_role(TypeRole::Caption).enabled(can_replace).id_salt("fra-replace-btn").show(ui).clicked() {
             do_replace = true;
         }
     });
@@ -1111,17 +1175,21 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
 
     if do_select {
-        let mut params = app.ui.find_replace_art_panel.filter_params(active_artboard);
-        if let Some(m) = params.as_object_mut() {
-            m.insert("mode".into(), json!("replace"));
-        }
-        match app.run("art.find", params) {
-            Ok(v) => {
-                let n = v["count"].as_u64().unwrap_or(0);
-                app.ui.find_replace_art_panel.status = Some((Tone::Neutral, format!("Selected {n} object(s).")));
+        if matches_nothing {
+            app.ui.find_replace_art_panel.status = Some((Tone::Neutral, tl!("Selected 0 object(s).").to_string()));
+        } else {
+            let mut params = app.ui.find_replace_art_panel.filter_params(active_artboard);
+            if let Some(m) = params.as_object_mut() {
+                m.insert("mode".into(), json!("replace"));
             }
-            Err(err) => {
-                app.ui.find_replace_art_panel.status = Some((Tone::Bad, err));
+            match app.run("art.find", params) {
+                Ok(v) => {
+                    let n = v["count"].as_u64().unwrap_or(0);
+                    app.ui.find_replace_art_panel.status = Some((Tone::Neutral, format!("Selected {n} object(s).")));
+                }
+                Err(err) => {
+                    app.ui.find_replace_art_panel.status = Some((Tone::Bad, err));
+                }
             }
         }
     }
@@ -1179,36 +1247,88 @@ mod tests {
 
     #[test]
     fn unified_panel_has_no_tabs_and_three_action_buttons() {
+        use craft::behavior::Mixed;
+        use craft::ui::contract::Role;
         let app = sample_app();
         let panel = Panel::new(app, show);
         assert_eq!(panel.count_named("Used"), 0);
         assert_eq!(panel.count_named("Add Condition"), 1);
-        assert_eq!(panel.count_named("Highlight Matches"), 1);
-        assert_eq!(panel.count_named("Select Matches"), 1);
-        assert_eq!(panel.count_named("Replace Matches"), 1);
+        assert!(panel.shows_role("Select", Role::BUTTON));
+        assert!(panel.shows_role("Highlight", Role::BUTTON));
+        assert!(panel.shows_role("Replace", Role::BUTTON));
+        assert_eq!(panel.count_named("Select Matches"), 0);
+        assert_eq!(panel.count_named("Highlight Matches"), 0);
+        assert_eq!(panel.count_named("Replace Matches"), 0);
         assert_eq!(panel.count_named("3 objects match"), 1);
         assert!(OBJECT_TYPES.iter().all(|(k, _)| *k != "openPath" && *k != "closedPath"));
+        assert!(panel.shows_role("Document", Role::RADIO_BUTTON));
+        assert!(panel.shows_role("Artboard", Role::RADIO_BUTTON));
+        assert!(panel.shows_role("Selection", Role::RADIO_BUTTON));
+        assert_eq!(panel.toggled_role("Document", Role::RADIO_BUTTON), Some(Mixed::Same(true)));
+        assert_eq!(panel.toggled_role("Artboard", Role::RADIO_BUTTON), Some(Mixed::Same(false)));
+        assert_eq!(panel.toggled_role("Selection", Role::RADIO_BUTTON), Some(Mixed::Same(false)));
+        assert!(panel.shows_role("Hidden Layers", Role::CHECK_BOX));
+        assert!(panel.shows_role("Locked Layers", Role::CHECK_BOX));
     }
 
     #[test]
-    fn path_object_type_shows_open_closed_both_radio_with_both_default() {
-        let mut app = sample_app();
-        app.ui.find_replace_art_panel.object_type = "path";
-        assert_eq!(app.ui.find_replace_art_panel.path_openness, PathOpenness::Both);
+    fn path_object_type_shows_open_and_closed_checkboxes_both_checked() {
         use craft::behavior::Mixed;
         use craft::ui::contract::Role;
+        let mut app = sample_app();
+        app.ui.find_replace_art_panel.object_type = "path";
+        assert!(app.ui.find_replace_art_panel.path_open);
+        assert!(app.ui.find_replace_art_panel.path_closed);
+        assert_eq!(app.ui.find_replace_art_panel.filter_params(0)["objectType"], json!("path"));
+
+        app.ui.find_replace_art_panel.path_closed = false;
+        assert_eq!(app.ui.find_replace_art_panel.filter_params(0)["objectType"], json!("openPath"));
+        app.ui.find_replace_art_panel.path_open = false;
+        app.ui.find_replace_art_panel.path_closed = true;
+        assert_eq!(app.ui.find_replace_art_panel.filter_params(0)["objectType"], json!("closedPath"));
+        app.ui.find_replace_art_panel.path_closed = false;
+        assert!(app.ui.find_replace_art_panel.matches_nothing());
+
+        app.ui.find_replace_art_panel.path_open = true;
+        app.ui.find_replace_art_panel.path_closed = true;
         let panel = Panel::new(app, show);
-        assert!(panel.shows_role("Open", Role::RADIO_BUTTON));
-        assert!(panel.shows_role("Closed", Role::RADIO_BUTTON));
-        assert!(panel.shows_role("Both", Role::RADIO_BUTTON));
-        assert_eq!(panel.toggled_role("Open", Role::RADIO_BUTTON), Some(Mixed::Same(false)));
-        assert_eq!(panel.toggled_role("Closed", Role::RADIO_BUTTON), Some(Mixed::Same(false)));
-        assert_eq!(panel.toggled_role("Both", Role::RADIO_BUTTON), Some(Mixed::Same(true)));
+        assert_eq!(panel.count_named("Path type:"), 1);
+        assert!(panel.shows_role("Open", Role::CHECK_BOX));
+        assert!(panel.shows_role("Closed", Role::CHECK_BOX));
+        assert!(!panel.shows_role("Both", Role::RADIO_BUTTON));
+        assert_eq!(panel.toggled_role("Open", Role::CHECK_BOX), Some(Mixed::Same(true)));
+        assert_eq!(panel.toggled_role("Closed", Role::CHECK_BOX), Some(Mixed::Same(true)));
 
         let allowed = ConditionKind::allowed_for("path");
         assert!(allowed.contains(&ConditionKind::Points));
         assert!(!allowed.contains(&ConditionKind::Font));
         assert!(!allowed.contains(&ConditionKind::BlendSteps));
+    }
+
+    #[test]
+    fn path_with_no_type_checked_matches_nothing() {
+        let mut app = sample_app();
+        app.ui.find_replace_art_panel.object_type = "path";
+        app.ui.find_replace_art_panel.path_open = false;
+        app.ui.find_replace_art_panel.path_closed = false;
+        let panel = Panel::new(app, show);
+        assert_eq!(panel.count_named("No matching objects"), 1);
+        assert!(!panel.enabled("Select"));
+        assert!(!panel.enabled("Highlight"));
+    }
+
+    #[test]
+    fn highlight_button_switches_to_clear_highlight_when_active() {
+        let mut app = sample_app();
+        app.ui.find_replace_art_panel.object_type = "path";
+        app.ui.find_replace_art_panel.path_open = false;
+        app.ui.find_replace_art_panel.path_closed = false;
+        app.ui.find_replace_art_panel.highlight_active = true;
+        let panel = Panel::new(app, show);
+        assert_eq!(panel.count_named("Highlight"), 0);
+        assert_eq!(panel.count_named("Clear Highlight"), 1);
+        assert!(panel.enabled("Clear Highlight"), "stays clickable to clear active highlight even with 0 matches");
+        assert!(!panel.enabled("Select"));
     }
 
     #[test]
@@ -1218,7 +1338,8 @@ mod tests {
         app.session.execute("select.set", &json!({"ids": [first_id.0]})).unwrap();
         load_from_selection(&mut app);
         assert_eq!(app.ui.find_replace_art_panel.object_type, "path");
-        assert_eq!(app.ui.find_replace_art_panel.path_openness, PathOpenness::Closed);
+        assert!(!app.ui.find_replace_art_panel.path_open);
+        assert!(app.ui.find_replace_art_panel.path_closed);
         assert_eq!(app.ui.find_replace_art_panel.conditions.len(), 2, "color + stroke width loaded");
         assert_eq!(app.ui.find_replace_art_panel.conditions[0].find_color, "#ff0000");
 
