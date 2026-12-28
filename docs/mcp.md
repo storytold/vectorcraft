@@ -19244,7 +19244,7 @@ their own Anti-aliasing option),
 control channel's `ui.drag` scrubs), `wholeInkPercents` (off by default: CMYK and Gray percent fields show and take
 up to two decimals; on, they show and take whole percents, and a color the Color panel's CMYK sliders convert to CMYK,
 such as a spectrum pick or a hex value, stores whole percents; colors already in the document keep their values), `showHomeScreen` (on by default: the Home screen while no document is open;
-off, an empty window, and the Home button or `app.home` still shows the screen), `autoCollapseIconPanels` (off by
+off, an empty window, and the Home button or `app.home` still shows the screen; its Recent Files show as List or Grid, and the choice is kept), `autoCollapseIconPanels` (off by
 default: on, a click away from a panel popped out of the icon column puts it away), `hideStatusBarSnapping` (off by
 default: on, the status bar leaves out its Smart Guides, Snap to Point and Snap to Grid buttons and its Smart Guides
 and Snapping menus),

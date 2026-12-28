@@ -1,1 +1,1 @@
-Home shows the preview embedded in a recent VectorCraft document when one is available. Files without a readable preview keep their file icon.
+Home's Recent Files show as a List or a Grid, and VectorCraft remembers the choice. Both show the preview embedded in a recent VectorCraft document or template. The file icon stays while a preview is read, and for a file without a readable preview.

@@ -147,6 +147,11 @@ pub fn is_native_ext(ext: &str) -> bool {
     ext.eq_ignore_ascii_case(EXTENSION) || ext.eq_ignore_ascii_case(LEGACY_EXTENSION)
 }
 
+/// Is `ext` (without the dot, any case) the extension of a native document or template, which can embed a preview?
+pub fn is_native_or_template_ext(ext: &str) -> bool {
+    is_native_ext(ext) || ext.eq_ignore_ascii_case("vctemplate")
+}
+
 /// Does the file name or path end in a native document extension?
 pub fn is_native_name(name: &str) -> bool {
     std::path::Path::new(name).extension().and_then(|e| e.to_str()).is_some_and(is_native_ext)
@@ -1559,6 +1564,7 @@ mod tests {
         assert!(sniff(legacy.as_bytes()));
         assert_eq!(load(legacy.as_bytes()).unwrap().artboards[0].rect, d.artboards[0].rect);
         assert!(is_native_name("old/Poster.DrawCraft") && is_native_name("new.vectorcraft") && !is_native_name("x.svg"));
+        assert!(is_native_or_template_ext("VCTemplate") && is_native_or_template_ext("DrawCraft") && !is_native_or_template_ext("svg"));
         assert!(load(br#"{"format":"other","version":1,"document":{}}"#).is_err());
     }
 

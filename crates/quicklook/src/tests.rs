@@ -118,6 +118,25 @@ fn streaming_preview_stops_at_the_end_of_the_requested_blob() {
 }
 
 #[test]
+fn streaming_thumbnail_reports_a_read_error_partway_through_a_document() {
+    struct FailingReader<'a>(&'a [u8]);
+
+    impl Read for FailingReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.0.is_empty() {
+                return Err(io::Error::other("document read failed"));
+            }
+            self.0.read(buf)
+        }
+    }
+
+    let bytes = saved(Some(png(64, 32)), false);
+    let reader = FailingReader(&bytes[..bytes.len() / 2]);
+    let result = thumbnail_from_reader(reader, bytes.len() as u64, 64.0, 64.0);
+    assert!(matches!(result, Err(QuickLookError::Read(message)) if message == "document read failed"));
+}
+
+#[test]
 fn files_from_before_the_rename_and_older_versions_have_thumbnails() {
     let text = String::from_utf8(saved(Some(png(64, 32)), false)).unwrap();
     let legacy = text.replacen("\"format\":\"vectorcraft\"", "\"format\":\"drawcraft\"", 1);

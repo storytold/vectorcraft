@@ -1,35 +1,78 @@
-//! Home shows the previews already embedded in recent native files.
+//! Home shows the previews already embedded in recent native documents and templates. A worker reads each preview
+//! with the file's stamp, and the file icon stays until the picture is ready.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, TryLockError};
 use std::time::{Duration, Instant};
 
-use craft::host::queue::{JobQueue, Priority, QueueOptions};
+use craft::host::queue::{Cancel, JobQueue, Priority, QueueOptions};
 use craft::host::{Jobs, Wake, default_jobs};
 use craft::platform::watch::FileStamp;
-use craft::ui::primitives::textures::{LoadedPicture, Revision, ThumbRender, ThumbRequest, ThumbSource, ThumbnailOptions, Thumbnails};
+use craft::ui::primitives::textures::{Revision, ThumbRender, ThumbRequest, ThumbSource, ThumbnailOptions, Thumbnails};
 use craft::ui::shell::{RecentFile, ThumbKey};
-use vectorcraft_engine::file_access::ScopeHandle;
+use vectorcraft_engine::file_access::{ScopeHandle, check_read};
+use vectorcraft_quicklook::QuickLookError;
 
 /// The same on-disk limit as the file manager's thumbnail command.
 const MAX_FILE: u64 = 256 << 20;
 /// Check for replacements while Home is visible without probing on every paint.
 const REFRESH: Duration = Duration::from_secs(2);
-/// A refused lane start has no result to wake Home. Space out attempts to restart it.
+/// Space out retries when a lane cannot start or another probe is reading a preview.
 const PROBE_RETRY: Duration = Duration::from_millis(250);
 
-struct Entry {
+/// A preview scaled to fit `side` pixels. `image` is `None` when no pixel is visible at that size, as faint artwork may
+/// be in a small picture only.
+struct Preview {
+    side: u32,
+    image: Option<egui::ColorImage>,
+}
+
+/// One version of a recent file and the preview read from it. The default is a file that is missing or can't be read.
+#[derive(Default)]
+struct Version {
     stamp: Option<FileStamp>,
+    preview: Option<Preview>,
+}
+
+impl Version {
+    fn revision(&self) -> Revision {
+        Revision::of(&(self.stamp, self.side()))
+    }
+
+    fn side(&self) -> Option<u32> {
+        self.preview.as_ref().map(|preview| preview.side)
+    }
+}
+
+/// The result of checking a recent file for a preview.
+enum Found {
+    /// Keep the version shown until the next regular check.
+    Keep,
+    /// Keep the version shown and retry soon because another probe is reading a preview.
+    Busy,
+    /// Replace the version shown with the result of this check.
+    New(Version),
+}
+
+#[derive(Default)]
+struct Entry {
+    shown: Version,
+    /// The side the newest probe was asked to fit.
+    side: u32,
     /// None while a probe is queued or running.
     next_check: Option<Instant>,
+    /// Wait until `next_check` even if Home asks for a different size.
+    waiting_for_turn: bool,
 }
 
 pub(crate) struct RecentPreviews {
     pub(super) ctx: Arc<egui::Context>,
     pub(super) thumbnails: Thumbnails<ThumbKey>,
-    probes: JobQueue<PathBuf, Option<FileStamp>>,
+    probes: JobQueue<PathBuf, Found>,
+    /// Held by the one probe that may read a preview. The other lane still reads stamps.
+    turn: Arc<Mutex<()>>,
     probe_retry_at: Cell<Option<Instant>>,
     entries: RefCell<HashMap<PathBuf, Entry>>,
 }
@@ -40,7 +83,7 @@ impl RecentPreviews {
     }
 
     fn with_jobs(ctx: &egui::Context, jobs: Arc<dyn Jobs>) -> Self {
-        let thumbnails = Thumbnails::in_context(ctx, "vectorcraft.home.recent-previews", ThumbnailOptions::new().lanes(1).jobs(jobs.clone()));
+        let thumbnails = Thumbnails::in_context(ctx, "vectorcraft.home.recent-previews", ThumbnailOptions::new());
         let ctx = Arc::new(ctx.clone());
         let repaint = Arc::downgrade(&ctx);
         let viewport = ctx.viewport_id();
@@ -51,9 +94,9 @@ impl RecentPreviews {
                     ctx.request_repaint_of(viewport);
                 }
             }),
-            QueueOptions { lanes: 2, name: "recent-preview-stamps", ..QueueOptions::default() },
+            QueueOptions { lanes: 2, name: "recent-previews", ..QueueOptions::default() },
         );
-        Self { ctx, thumbnails, probes, probe_retry_at: Cell::new(None), entries: RefCell::default() }
+        Self { ctx, thumbnails, probes, turn: Arc::default(), probe_retry_at: Cell::new(None), entries: RefCell::default() }
     }
 
     pub(super) fn refresh(&mut self, recent: &[RecentFile]) {
@@ -64,7 +107,7 @@ impl RecentPreviews {
         if craft::ui::runtime::measure::active(&self.ctx) {
             return;
         }
-        let wanted: HashSet<_> = recent.iter().map(|file| file.path.as_path()).filter(|path| is_native(path)).collect();
+        let wanted: HashSet<_> = recent.iter().map(|file| file.path.as_path()).filter(|path| holds_preview(path)).collect();
         let entries = self.entries.get_mut();
         let previous_count = entries.len();
         entries.retain(|path, _| wanted.contains(path.as_path()));
@@ -76,15 +119,23 @@ impl RecentPreviews {
         let mut changed = HashSet::new();
         while let Some(finished) = self.probes.try_recv() {
             if let Some(entry) = entries.get_mut(&finished.key) {
-                entry.next_check = Some(now + REFRESH);
-                if entry.stamp != finished.result {
-                    entry.stamp = finished.result;
-                    changed.insert(finished.key);
+                entry.waiting_for_turn = matches!(&finished.result, Found::Busy);
+                entry.next_check = Some(now + if entry.waiting_for_turn { PROBE_RETRY } else { REFRESH });
+                if let Found::New(version) = finished.result {
+                    if version.revision() != entry.shown.revision() {
+                        changed.insert(finished.key);
+                    }
+                    entry.shown = version;
                 }
             }
         }
+        if !changed.is_empty() {
+            // Another read has ended, so the files that waited for it are due now.
+            for entry in entries.values_mut().filter(|entry| entry.waiting_for_turn && entry.next_check.is_some()) {
+                entry.next_check = Some(now);
+            }
+        }
         if removed || !changed.is_empty() {
-            // The store would otherwise show the old picture while its replacement loads.
             self.thumbnails
                 .retain(&self.ctx, |key| matches!(key, ThumbKey::Recent(path) if wanted.contains(path.as_path()) && !changed.contains(path)));
         }
@@ -107,25 +158,30 @@ impl RecentPreviews {
         self.ctx.request_repaint_after(retry_at.duration_since(now));
     }
 
-    fn revision_with(&self, key: &ThumbKey, now: Instant, probe: impl FnOnce(&Path) -> Option<FileStamp> + Send + 'static) -> Revision {
+    /// The version of `key`'s picture that is ready, after asking for a probe when one is due.
+    /// Check every [`REFRESH`] or when the size changes, and wait [`PROBE_RETRY`] after a busy probe.
+    /// `stamp_of` reads the file's stamp on the worker.
+    fn revision_with(&self, key: &ThumbKey, side: u32, now: Instant, stamp_of: impl FnOnce(&Path) -> Option<FileStamp> + Send + 'static) -> Revision {
         let ThumbKey::Recent(path) = key else { return Revision::default() };
-        if !is_native(path) {
+        if !holds_preview(path) {
             return Revision::default();
         }
         let mut entries = self.entries.borrow_mut();
         if craft::ui::runtime::measure::active(&self.ctx) {
-            return Revision::of(&entries.get(path).and_then(|entry| entry.stamp));
+            return entries.get(path).map_or_else(|| Version::default().revision(), |entry| entry.shown.revision());
         }
-        let entry = entries.entry(path.clone()).or_insert(Entry { stamp: None, next_check: Some(now) });
+        let entry = entries.entry(path.clone()).or_insert_with(|| Entry { next_check: Some(now), ..Entry::default() });
         if let Some(next) = entry.next_check {
-            if now >= next {
+            let resized = !entry.waiting_for_turn && entry.shown.preview.is_some() && entry.side != side;
+            if now >= next || resized {
                 entry.next_check = None;
-                let path = path.clone();
-                let scope = ScopeHandle::capture();
-                self.probes.submit(path.clone(), Priority::VISIBLE, move |_| {
+                entry.side = side;
+                let (path, stamp, shown_side) = (path.clone(), entry.shown.stamp, entry.shown.side());
+                let (scope, turn) = (ScopeHandle::capture(), Arc::clone(&self.turn));
+                self.probes.submit(path.clone(), Priority::VISIBLE, move |cancel| {
                     scope.run(|| {
-                        vectorcraft_engine::file_access::check_read(&path.to_string_lossy()).ok()?;
-                        probe(&path)
+                        let current = |found: FileStamp| Some(found) == stamp && shown_side.is_none_or(|shown| shown == side);
+                        read_version(&path, side, &turn, cancel, current, stamp_of)
                     })
                 });
                 if self.probe_retry_at.get().is_none() {
@@ -135,46 +191,73 @@ impl RecentPreviews {
                 self.ctx.request_repaint_after(next.duration_since(now));
             }
         }
-        Revision::of(&entry.stamp)
+        entry.shown.revision()
     }
 }
 
-fn is_native(path: &Path) -> bool {
-    path.extension().and_then(|ext| ext.to_str()).is_some_and(vectorcraft_format::is_native_ext)
+/// Read a preview fitted to `side`. Keep the version shown if it is `current`, the probe is canceled,
+/// or the file changes during the read. Retry soon if another probe is reading a preview.
+/// `turn` is held while the preview is read, since a document's JSON can take up to 256 MiB in memory.
+fn read_version(
+    path: &Path,
+    side: u32,
+    turn: &Mutex<()>,
+    cancel: &Cancel,
+    current: impl FnOnce(FileStamp) -> bool,
+    stamp_of: impl FnOnce(&Path) -> Option<FileStamp>,
+) -> Found {
+    let allowed = || check_read(&path.to_string_lossy()).is_ok();
+    if !allowed() {
+        return Found::New(Version::default());
+    }
+    let Some(stamp) = stamp_of(path) else { return Found::New(Version::default()) };
+    if current(stamp) {
+        return Found::Keep;
+    }
+    let read = {
+        let _one = match turn.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::Poisoned(err)) => err.into_inner(),
+            Err(TryLockError::WouldBlock) => return Found::Busy,
+        };
+        if cancel.is_cancelled() {
+            return Found::Keep;
+        }
+        vectorcraft_quicklook::thumbnail_from_file(path, MAX_FILE, f64::from(side), f64::from(side))
+    };
+    if !allowed() {
+        return Found::New(Version::default());
+    }
+    if FileStamp::at(path) != Some(stamp) {
+        return Found::Keep;
+    }
+    // Without a stamp, the next probe tries again to read a file that could not be opened or read.
+    if matches!(read, Err(QuickLookError::Read(_))) {
+        return Found::New(Version::default());
+    }
+    let preview = read.ok().map(|picture| {
+        let visible = picture.rgba.as_chunks::<4>().0.iter().any(|pixel| pixel[3] != 0);
+        let size = [picture.width as usize, picture.height as usize];
+        Preview { side, image: visible.then(|| egui::ColorImage::from_rgba_unmultiplied(size, &picture.rgba)) }
+    });
+    Found::New(Version { stamp: Some(stamp), preview })
+}
+
+fn holds_preview(path: &Path) -> bool {
+    path.extension().and_then(|ext| ext.to_str()).is_some_and(vectorcraft_format::is_native_or_template_ext)
 }
 
 impl ThumbSource<ThumbKey> for RecentPreviews {
-    fn revision(&self, key: &ThumbKey, _: &ThumbRequest) -> Revision {
-        self.revision_with(key, Instant::now(), FileStamp::at)
+    fn revision(&self, key: &ThumbKey, request: &ThumbRequest) -> Revision {
+        self.revision_with(key, request.side, Instant::now(), FileStamp::at)
     }
 
-    fn render(&self, key: &ThumbKey, request: &ThumbRequest) -> ThumbRender {
+    /// The preview that is ready, for a moment at the size of the other view after a switch, or `Blank` for the icon.
+    fn render(&self, key: &ThumbKey, _: &ThumbRequest) -> ThumbRender {
         let ThumbKey::Recent(path) = key else { return ThumbRender::Blank };
-        let Some(stamp) = self.entries.borrow().get(path).and_then(|entry| entry.stamp) else { return ThumbRender::Blank };
-        let path = path.clone();
-        let side = f64::from(request.side);
-        let scope = ScopeHandle::capture();
-        ThumbRender::Later(Box::new(move |cancel| {
-            if cancel.is_cancelled() {
-                return Ok(LoadedPicture::Blank);
-            }
-            scope.run(|| {
-                let allowed = || vectorcraft_engine::file_access::check_read(&path.to_string_lossy()).is_ok();
-                if !allowed() || FileStamp::at(&path) != Some(stamp) {
-                    return Ok(LoadedPicture::Blank);
-                }
-                let picture = vectorcraft_quicklook::thumbnail_from_file(&path, MAX_FILE, side, side);
-                let Ok(picture) = picture else { return Ok(LoadedPicture::Blank) };
-                if cancel.is_cancelled()
-                    || !allowed()
-                    || FileStamp::at(&path) != Some(stamp)
-                    || !picture.rgba.as_chunks::<4>().0.iter().any(|pixel| pixel[3] != 0)
-                {
-                    return Ok(LoadedPicture::Blank);
-                }
-                Ok(LoadedPicture::Image(egui::ColorImage::from_rgba_unmultiplied([picture.width as usize, picture.height as usize], &picture.rgba)))
-            })
-        }))
+        let entries = self.entries.borrow();
+        let image = entries.get(path).and_then(|entry| entry.shown.preview.as_ref()?.image.clone());
+        image.map_or(ThumbRender::Blank, ThumbRender::Ready)
     }
 }
 

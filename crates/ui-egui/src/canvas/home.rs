@@ -1,13 +1,13 @@
 use craft::behavior::{ColumnWidth, IconId};
 use craft::i18n::WordSet as _;
 use craft::ui::buttons::{Link, LinkLook};
-use craft::ui::contract::{Bind, Gap, Pad, Props as _, Show as _, ShowContainer as _, clicked};
+use craft::ui::contract::{Gap, Pad, Props as _, Show as _, ShowContainer as _, clicked};
 use craft::ui::display::Text;
 use craft::ui::layout::CellAlign;
 use craft::ui::layout_components::{Grid, Stack};
 use craft::ui::runtime::env::{Env, Overrides, WordRows, WordsOverride, with_env};
 use craft::ui::sections::Section;
-use craft::ui::shell::{RecentFile, ShellWords, StartAction, StartLayout, StartLink, StartPlace, StartScreen, Template};
+use craft::ui::shell::{RecentFile, ShellWords, StartAction, StartLink, StartPlace, StartScreen, Template};
 use craft::ui::style::{SurfaceKind, TypeRole};
 
 use super::{Ui, VectorcraftApp, json};
@@ -78,7 +78,6 @@ pub(super) fn home(app: &mut VectorcraftApp, ui: &mut Ui, rect: egui::Rect) {
             overrides.words = Some(WordsOverride::Overlay(words));
         }
     };
-    // Learn follows the presets, which stand right under New and Open as in production 0.24.1.
     #[cfg(not(target_arch = "wasm32"))]
     let previews = {
         let ctx = child.ctx();
@@ -89,8 +88,8 @@ pub(super) fn home(app: &mut VectorcraftApp, ui: &mut Ui, rect: egui::Rect) {
         previews.refresh(&recent);
         previews
     };
-    let start = StartScreen::new(Bind::bound(&mut app.ui.home_view), Bind::bound(&mut app.ui.home_sort), &recent)
-        .layout(StartLayout::Column)
+    // Learn follows the presets, which stand right under New and Open as in production 0.24.1.
+    let start = StartScreen::column_with_recent_views(&mut app.ui.home_view, &recent)
         .title(tl!("Welcome to VectorCraft"))
         .subtitle(tl!("Vector illustration — fast, open, scriptable."))
         .new_label(tl!("New file"))

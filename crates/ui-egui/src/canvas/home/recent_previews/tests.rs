@@ -1,61 +1,88 @@
 use super::*;
 use craft::host::ManualJobs;
-use craft::host::queue::Cancel;
-use std::sync::Mutex;
+use craft::ui::shell::RecentView;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use vectorcraft_testkit::TempDir;
 
+/// A document at `path` that embeds a preview one pixel high: a color and how many pixels of it.
 fn write_document(path: &Path, preview: Option<([u8; 4], u32)>) {
+    write_pixels(path, preview.map(|(pixel, width)| pixel.repeat(width as usize)));
+}
+
+fn write_pixels(path: &Path, preview: Option<Vec<u8>>) {
     use image::ImageEncoder as _;
 
     let mut doc = vectorcraft_doc::Document::new(100.0, 100.0);
-    let preview = preview.map(|(pixel, width)| {
-        doc.title = "Test picture ".repeat(width as usize);
+    let preview = preview.map(|rgba| {
+        let width = rgba.len() / 4;
+        doc.title = "Test picture ".repeat(width);
         let mut png = Vec::new();
-        image::codecs::png::PngEncoder::new(&mut png).write_image(&pixel.repeat(width as usize), width, 1, image::ExtendedColorType::Rgba8).unwrap();
+        let encoder = image::codecs::png::PngEncoder::new(&mut png);
+        encoder.write_image(&rgba, u32::try_from(width).unwrap(), 1, image::ExtendedColorType::Rgba8).unwrap();
         png
     });
     let options = vectorcraft_format::SaveOptions { preview, ..Default::default() };
     std::fs::write(path, vectorcraft_format::save_with(&doc, &options).unwrap()).unwrap();
 }
 
+/// The preview side the tests ask for, unless they compare two sizes.
+const SIDE: u32 = 32;
+const RED: [u8; 4] = [230, 30, 20, 255];
+
+/// The picture Home draws for `key` now, or `None` for the file icon.
+fn shown(source: &RecentPreviews, key: &ThumbKey) -> Option<egui::ColorImage> {
+    match source.render(key, &ThumbRequest::for_cell(32.0, 1.0)) {
+        ThumbRender::Ready(image) => Some(image),
+        ThumbRender::Blank => None,
+        _ => panic!("Home paints an empty cell for a picture that is still to come"),
+    }
+}
+
+fn shown_color(source: &RecentPreviews, key: &ThumbKey) -> Option<egui::Color32> {
+    shown(source, key).map(|image| image.pixels[0])
+}
+
+fn finish_probe(source: &mut RecentPreviews, recent: &[RecentFile], key: &ThumbKey, jobs: &ManualJobs, now: Instant) {
+    source.revision_with(key, SIDE, now, FileStamp::at);
+    jobs.run_all();
+    source.collect(recent, now);
+}
+
 #[test]
 fn a_recent_native_file_uses_its_embedded_preview_and_keeps_the_icon_without_one() {
     let dir = TempDir::new("home-recent-preview");
-    let with = dir.join("with.vectorcraft");
-    let without = dir.join("without.vectorcraft");
-    let invalid = dir.join("invalid.vectorcraft");
-    let other = dir.join("other.svg");
-    write_document(&with, Some(([230, 30, 20, 255], 2)));
+    let [with, template, without, invalid, clear, other] =
+        ["with.vectorcraft", "template.VCTemplate", "without.vectorcraft", "invalid.vectorcraft", "clear.vectorcraft", "other.svg"]
+            .map(|name| dir.join(name));
+    write_document(&with, Some((RED, 2)));
+    std::fs::copy(&with, &template).unwrap();
     write_document(&without, None);
     std::fs::write(&invalid, b"invalid native file").unwrap();
+    write_document(&clear, Some(([230, 30, 20, 0], 2)));
     std::fs::copy(&with, &other).unwrap();
-    let paths = [with, without, invalid, other];
+    let paths = [with, template, without, invalid, clear, other];
     let recent = paths.iter().map(|p| RecentFile::new(p.clone(), "Example")).collect::<Vec<_>>();
     let ctx = egui::Context::default();
     let jobs = Arc::new(ManualJobs::new());
     let mut source = RecentPreviews::with_jobs(&ctx, jobs.clone());
     let now = Instant::now();
-    let request = ThumbRequest::for_cell(32.0, 1.0);
-    let [with, without, invalid, other] = paths.map(ThumbKey::Recent);
-    for key in [&with, &without, &invalid, &other] {
-        source.revision_with(key, now, FileStamp::at);
+    let keys = paths.map(ThumbKey::Recent);
+    for key in &keys {
+        source.revision_with(key, SIDE, now, FileStamp::at);
     }
+    let colors = |source: &RecentPreviews| keys.each_ref().map(|key| shown_color(source, key));
+    assert_eq!(colors(&source), [None; 6], "every file keeps its icon until its preview is read");
     jobs.run_all();
     source.collect(&recent, now);
 
-    let ThumbRender::Later(job) = source.render(&with, &request) else { panic!("native preview reads use the worker") };
-    let LoadedPicture::Image(image) = job(&Cancel::new()).unwrap() else { panic!("the saved preview draws") };
-    assert_eq!(image.pixels[0], egui::Color32::from_rgb(230, 30, 20));
-
-    for key in [without, invalid] {
-        let ThumbRender::Later(job) = source.render(&key, &request) else { panic!("native preview reads use the worker") };
-        assert!(matches!(job(&Cancel::new()).unwrap(), LoadedPicture::Blank), "a file with no readable preview keeps its icon");
-    }
-    assert!(matches!(source.render(&other, &request), ThumbRender::Blank), "other formats retain the file icon");
+    let red = Some(egui::Color32::from_rgb(RED[0], RED[1], RED[2]));
+    // A file with no preview, an unreadable or a fully transparent one, and another format keep the icon.
+    assert_eq!(colors(&source), [red, red, None, None, None, None]);
 }
 
+/// Home's list keeps both files' icons until the previews are read, then paints the embedded one. Its Grid button
+/// shows the same files as cards, and the preview stays painted while it is read again at the card's size.
 #[test]
 fn home_paints_recent_preview_pixels_and_keeps_the_file_icon_without_a_preview() {
     use crate::tests::panel_harness::Panel;
@@ -70,11 +97,11 @@ fn home_paints_recent_preview_pixels_and_keeps_the_file_icon_without_a_preview()
     let folder = plain.parent().unwrap().display();
     let preview_row_name = format!("{preview_name}, {folder}");
     let plain_row_name = format!("{plain_name}, {folder}");
-    let pixel = [230, 30, 20, 255];
-    write_document(&preview, Some((pixel, 2)));
+    write_document(&preview, Some((RED, 2)));
     write_document(&plain, None);
 
     let app = crate::VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+    assert_eq!(app.ui.home_view, RecentView::List, "Home starts with the list");
     let mut panel = Panel::recording(app, |app, ui| {
         if !app.ui.recent_files.is_empty() {
             let rect = ui.available_rect_before_wrap();
@@ -94,30 +121,65 @@ fn home_paints_recent_preview_pixels_and_keeps_the_file_icon_without_a_preview()
     let mut before = panel.take_paint();
     // No renderer applies texture updates in this test.
     before.textures_delta.clear();
-    let icon = row_images(&before, plain_row).next().expect("Home paints the file icon before the stamp probe");
+    let icon = row_images(&before, plain_row).next().expect("Home paints the file icon before the previews are read");
+    let has_icon = |paint: &egui::FullOutput, row| {
+        row_images(paint, row)
+            .any(|mesh| mesh.texture_id == icon.texture_id && mesh.vertices.iter().map(|v| v.uv).eq(icon.vertices.iter().map(|v| v.uv)))
+    };
+    let preview_row = panel.rect_role(&preview_row_name, Role::LIST_ITEM);
+    assert!(has_icon(&before, preview_row), "the file with a preview shows its icon until the preview is read");
 
-    jobs.run_all(); // File stamps are collected on the next Home frame.
+    assert!(jobs.waiting() > 0, "the previews are read on the worker");
+    jobs.run_all();
     panel.frame();
-    jobs.run_all(); // The thumbnail jobs can now read the saved previews.
-    panel.frame();
-
     let preview_row = panel.rect_role(&preview_row_name, Role::LIST_ITEM);
     let plain_row = panel.rect_role(&plain_row_name, Role::LIST_ITEM);
     let mut after = panel.take_paint();
-    let color = egui::Color32::from_rgb(pixel[0], pixel[1], pixel[2]);
-    let paints_preview = row_images(&after, preview_row).any(|mesh| {
-        after.textures_delta.set.get(&mesh.texture_id).into_iter().flatten().any(|delta| {
+    let paints_preview = paints_red(&after, preview_row);
+    after.textures_delta.clear();
+    assert!(paints_preview, "the recent-file row paints the embedded document color");
+    assert!(has_icon(&after, plain_row), "the document without an embedded preview still paints the same file icon");
+
+    panel.click_role("Grid", Role::RADIO_BUTTON);
+    assert_eq!(panel.app().ui.home_view, RecentView::Grid);
+    for read_again in [false, true] {
+        if read_again {
+            assert!(jobs.waiting() > 0, "the preview is read again at the card's size");
+            jobs.run_all();
+            panel.frame();
+        }
+        let preview_card = panel.rect_role(preview_name, Role::LIST_ITEM);
+        let plain_card = panel.rect_role(plain_name, Role::LIST_ITEM);
+        assert!(preview_card.height() > preview_row.height(), "a card is taller than a row");
+        let mut grid = panel.take_paint();
+        let (preview_painted, plain_painted) = (paints_red(&grid, preview_card), paints_red(&grid, plain_card));
+        grid.textures_delta.clear();
+        assert!(preview_painted && !plain_painted, "only the card with an embedded preview paints it, read again: {read_again}");
+        assert!(has_icon(&grid, plain_card), "the card without a preview paints the file icon");
+    }
+}
+
+/// Whether a picture that is `RED` throughout, uploaded in `paint`, is drawn in `row`.
+fn paints_red(paint: &egui::FullOutput, row: egui::Rect) -> bool {
+    let color = egui::Color32::from_rgb(RED[0], RED[1], RED[2]);
+    row_images(paint, row).any(|mesh| {
+        paint.textures_delta.set.get(&mesh.texture_id).into_iter().flatten().any(|delta| {
             let egui::ImageData::Color(image) = &delta.image;
             !image.pixels.is_empty() && image.pixels.iter().all(|texel| *texel == color)
         })
-    });
-    after.textures_delta.clear();
-    assert!(paints_preview, "the recent-file row paints the embedded document color");
-    assert!(
-        row_images(&after, plain_row)
-            .any(|mesh| { mesh.texture_id == icon.texture_id && mesh.vertices.iter().map(|v| v.uv).eq(icon.vertices.iter().map(|v| v.uv)) }),
-        "the document without an embedded preview still paints the same file icon"
-    );
+    })
+}
+
+/// The view the user picked for Home's recent files is saved, and preferences from before it was saved show the list.
+#[test]
+fn the_home_view_is_saved_and_older_preferences_show_the_list() {
+    let grid = crate::UiState { home_view: RecentView::Grid, ..Default::default() };
+    let mut saved = serde_json::to_value(&grid).unwrap();
+    let back: crate::UiState = serde_json::from_value(saved.clone()).unwrap();
+    assert_eq!(back.home_view, RecentView::Grid);
+    assert!(saved.as_object_mut().unwrap().remove("home_view").is_some());
+    let older: crate::UiState = serde_json::from_value(saved).unwrap();
+    assert_eq!(older.home_view, RecentView::List);
 }
 
 fn row_images(paint: &egui::FullOutput, row: egui::Rect) -> impl Iterator<Item = Arc<egui::Mesh>> {
@@ -137,16 +199,17 @@ fn recent_preview_workers_keep_the_captured_read_scope() {
     let allowed = dir.join("allowed");
     std::fs::create_dir(&allowed).unwrap();
     let path = dir.join("outside.vectorcraft");
-    write_document(&path, Some(([230, 30, 20, 255], 2)));
+    let recent = [RecentFile::new(path.clone(), "Outside")];
+    write_document(&path, Some((RED, 2)));
     let roots = vectorcraft_engine::file_access::AutomationRoots::new(&[allowed.as_path()], &[]).unwrap().unwrap();
     let key = ThumbKey::Recent(path.clone());
     let ctx = egui::Context::default();
     let jobs = Arc::new(ManualJobs::new());
-    let source = RecentPreviews::with_jobs(&ctx, jobs.clone());
+    let mut source = RecentPreviews::with_jobs(&ctx, jobs.clone());
     let now = Instant::now();
     let probes = Arc::new(AtomicUsize::new(0));
     vectorcraft_engine::file_access::confine(Some(&roots), || {
-        source.revision_with(&key, now, {
+        source.revision_with(&key, SIDE, now, {
             let probes = probes.clone();
             move |path| {
                 probes.fetch_add(1, Ordering::Relaxed);
@@ -156,16 +219,207 @@ fn recent_preview_workers_keep_the_captured_read_scope() {
     });
     jobs.run_all();
     assert_eq!(probes.load(Ordering::Relaxed), 0, "a denied stamp read never reaches the probe");
+    source.collect(&recent, now);
+    assert_eq!(shown(&source, &key), None, "a denied preview read keeps the file icon");
 
-    source.entries.borrow_mut().insert(path.clone(), Entry { stamp: FileStamp::at(&path), next_check: None });
-    let request = ThumbRequest::for_cell(32.0, 1.0);
-    let render = vectorcraft_engine::file_access::confine(Some(&roots), || source.render(&key, &request));
-    let ThumbRender::Later(job) = render else { panic!("the preview is deferred") };
-    assert!(matches!(job(&Cancel::new()).unwrap(), LoadedPicture::Blank), "a denied preview read keeps the file icon");
+    finish_probe(&mut source, &recent, &key, &jobs, now + REFRESH);
+    assert!(shown(&source, &key).is_some(), "a check outside the scope reads the preview");
+}
+
+/// A preview that is ready stays while it is read at the size of the other view, without waiting for the next check.
+/// A check of an unchanged file at the same size keeps the picture and its revision.
+#[test]
+fn a_preview_is_read_again_only_for_another_size() {
+    let dir = TempDir::new("home-recent-size");
+    let path = dir.join("art.vectorcraft");
+    write_document(&path, Some((RED, 2)));
+    let key = ThumbKey::Recent(path.clone());
+    let recent = [RecentFile::new(path, "Art")];
+    let ctx = egui::Context::default();
+    let jobs = Arc::new(ManualJobs::new());
+    let mut source = RecentPreviews::with_jobs(&ctx, jobs.clone());
+    let now = Instant::now();
+    finish_probe(&mut source, &recent, &key, &jobs, now);
+    let small = shown(&source, &key).expect("the preview is read");
+    assert_eq!(small.size[0], SIDE as usize);
+    let revision = source.revision_with(&key, SIDE, now, FileStamp::at);
+    assert_eq!(jobs.waiting(), 0, "no check is due yet");
+
+    finish_probe(&mut source, &recent, &key, &jobs, now + REFRESH);
+    assert_eq!(source.revision_with(&key, SIDE, now + REFRESH, FileStamp::at), revision, "an unchanged file keeps its picture");
+
+    assert_eq!(source.revision_with(&key, SIDE * 2, now + REFRESH, FileStamp::at), revision);
+    assert_eq!(jobs.waiting(), 1, "another size is read at once");
+    assert_eq!(shown(&source, &key), Some(small), "the ready picture stays until then");
+    jobs.run_all();
+    source.collect(&recent, now + REFRESH);
+    assert_ne!(source.revision_with(&key, SIDE * 2, now + REFRESH, FileStamp::at), revision);
+    assert_eq!(shown(&source, &key).map(|image| image.size[0]), Some(SIDE as usize * 2));
+}
+
+/// Artwork too faint to see in a small picture keeps the file icon there, and shows in a larger one.
+#[test]
+fn a_preview_with_nothing_visible_at_one_size_is_read_at_another() {
+    const WIDE: u32 = 512;
+    let dir = TempDir::new("home-recent-faint");
+    let path = dir.join("art.vectorcraft");
+    let mut pixels = vec![0; WIDE as usize * 4];
+    pixels[..4].copy_from_slice(&[255, 255, 255, 2]);
+    write_pixels(&path, Some(pixels));
+    let key = ThumbKey::Recent(path.clone());
+    let recent = [RecentFile::new(path, "Art")];
+    let ctx = egui::Context::default();
+    let jobs = Arc::new(ManualJobs::new());
+    let mut source = RecentPreviews::with_jobs(&ctx, jobs.clone());
+    let now = Instant::now();
+    finish_probe(&mut source, &recent, &key, &jobs, now);
+    assert_eq!(shown(&source, &key), None, "nothing is visible in the small picture");
+
+    source.revision_with(&key, WIDE, now, FileStamp::at);
+    jobs.run_all();
+    source.collect(&recent, now);
+    assert_eq!(shown(&source, &key).map(|image| (image.size, image.pixels[0].a())), Some(([WIDE as usize, 1], 2)));
+}
+
+/// A file that changes while it is read keeps the picture shown, and the next check reads the new version.
+#[test]
+fn a_file_changed_during_the_read_is_read_at_the_next_check() {
+    let dir = TempDir::new("home-recent-changing");
+    let path = dir.join("art.vectorcraft");
+    write_document(&path, Some((RED, 2)));
+    let key = ThumbKey::Recent(path.clone());
+    let recent = [RecentFile::new(path.clone(), "Art")];
+    let ctx = egui::Context::default();
+    let jobs = Arc::new(ManualJobs::new());
+    let mut source = RecentPreviews::with_jobs(&ctx, jobs.clone());
+    let now = Instant::now();
+    finish_probe(&mut source, &recent, &key, &jobs, now);
+    let red = shown_color(&source, &key).expect("the preview is read");
+
+    write_document(&path, Some(([0, 100, 225, 255], 3)));
+    source.revision_with(&key, SIDE, now + REFRESH, |path| {
+        let stamp = FileStamp::at(path);
+        write_document(path, Some(([20, 200, 40, 255], 4)));
+        stamp
+    });
+    jobs.run_all();
+    source.collect(&recent, now + REFRESH);
+    assert_eq!(shown_color(&source, &key), Some(red));
+
+    finish_probe(&mut source, &recent, &key, &jobs, now + REFRESH * 2);
+    assert_eq!(shown_color(&source, &key), Some(egui::Color32::from_rgb(20, 200, 40)));
+}
+
+/// A file that can't be opened shows its icon, and its preview once it can be, though its stamp may be the same.
+#[cfg(unix)]
+#[test]
+fn a_file_that_could_not_be_opened_is_tried_again() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = TempDir::new("home-recent-locked");
+    let path = dir.join("art.vectorcraft");
+    write_document(&path, Some((RED, 2)));
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::File::open(&path).is_ok() {
+        return; // An administrator can open the file all the same.
+    }
+    let stamp = FileStamp::at(&path);
+    assert!(stamp.is_some(), "the file's metadata can still be read");
+    let read_now = || read_version(&path, SIDE, &Mutex::default(), &Cancel::new(), |_| false, FileStamp::at);
+    let Found::New(read) = read_now() else { panic!("the file icon replaces an earlier picture") };
+    assert!(read.stamp.is_none() && read.preview.is_none(), "no stamp is kept, so the next check reads the file");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let Found::New(read) = read_now() else { panic!("the file can be read now") };
+    assert_eq!((read.stamp, read.side()), (FileStamp::at(&path), Some(SIDE)));
 }
 
 #[test]
-fn replacing_a_recent_file_retires_its_thumbnail_and_ignores_an_older_job() {
+fn a_busy_probe_keeps_the_preview_and_retries_at_its_deadline() {
+    let dir = TempDir::new("home-recent-turn");
+    let path = dir.join("art.vectorcraft");
+    write_document(&path, Some((RED, 2)));
+    let key = ThumbKey::Recent(path.clone());
+    let recent = [RecentFile::new(path.clone(), "Art")];
+    let ctx = egui::Context::default();
+    let jobs = Arc::new(ManualJobs::new());
+    let mut source = RecentPreviews::with_jobs(&ctx, jobs.clone());
+    let now = Instant::now();
+    finish_probe(&mut source, &recent, &key, &jobs, now);
+    let before = source.revision_with(&key, SIDE, now, FileStamp::at);
+    let picture = shown(&source, &key).unwrap();
+
+    let turn = Arc::clone(&source.turn);
+    let other = turn.lock().unwrap();
+    source.revision_with(&key, SIDE * 2, now, FileStamp::at);
+    assert_eq!(jobs.run_all(), 1);
+    source.collect(&recent, now);
+    let due = now + PROBE_RETRY;
+    assert_eq!(source.entries.borrow()[&path].next_check, Some(due));
+    assert_eq!(shown(&source, &key), Some(picture));
+
+    let repaints = observe_repaints(&ctx);
+    let early = now + PROBE_RETRY / 2;
+    let side = SIDE * 3;
+    assert_eq!(source.revision_with(&key, side, early, FileStamp::at), before);
+    assert_eq!(jobs.waiting(), 0, "a size change still waits for the retry");
+    assert_eq!(repaints.lock().unwrap().last(), Some(&(due - early)));
+
+    drop(other);
+    assert_eq!(source.revision_with(&key, side, due, FileStamp::at), before);
+    assert_eq!(jobs.run_all(), 1);
+    source.collect(&recent, due);
+    assert_eq!(shown(&source, &key).unwrap().size[0], side as usize);
+}
+
+/// The end of one file's read makes a file that waited for it due at once.
+#[test]
+fn a_waiting_file_is_read_when_another_read_ends() {
+    let dir = TempDir::new("home-recent-next-turn");
+    let paths = [dir.join("first.vectorcraft"), dir.join("second.vectorcraft")];
+    for path in &paths {
+        write_document(path, Some((RED, 2)));
+    }
+    let recent = paths.each_ref().map(|path| RecentFile::new(path.clone(), "Art"));
+    let [first, second] = paths.map(ThumbKey::Recent);
+    let ctx = egui::Context::default();
+    let jobs = Arc::new(ManualJobs::new());
+    let mut source = RecentPreviews::with_jobs(&ctx, jobs.clone());
+    let now = Instant::now();
+    let turn = Arc::clone(&source.turn);
+    let other = turn.lock().unwrap();
+    finish_probe(&mut source, &recent, &second, &jobs, now);
+    assert_eq!(shown(&source, &second), None, "the turn is taken");
+    drop(other);
+
+    finish_probe(&mut source, &recent, &first, &jobs, now);
+    assert!(shown(&source, &first).is_some());
+    finish_probe(&mut source, &recent, &second, &jobs, now);
+    assert!(shown(&source, &second).is_some(), "the second file is read without waiting for its retry");
+}
+
+#[test]
+fn a_canceled_probe_reads_no_preview() {
+    let dir = TempDir::new("home-recent-canceled");
+    let path = dir.join("art.vectorcraft");
+    write_document(&path, Some((RED, 2)));
+    let (turn, cancel) = (Mutex::new(()), Cancel::new());
+    let read = read_version(
+        &path,
+        SIDE,
+        &turn,
+        &cancel,
+        |_| false,
+        |path| {
+            cancel.cancel();
+            FileStamp::at(path)
+        },
+    );
+    assert!(matches!(read, Found::Keep));
+    assert!(matches!(read_version(&path, SIDE, &turn, &Cancel::new(), |_| false, FileStamp::at), Found::New(read) if read.side() == Some(SIDE)));
+}
+
+#[test]
+fn replacing_a_recent_file_retires_its_thumbnail() {
     let dir = TempDir::new("home-recent-replace");
     let path = dir.join("art.vectorcraft");
     let replaced = dir.join("old.vectorcraft");
@@ -177,9 +431,8 @@ fn replacing_a_recent_file_retires_its_thumbnail_and_ignores_an_older_job() {
     let mut source = RecentPreviews::with_jobs(&ctx, jobs.clone());
     let now = Instant::now();
     finish_probe(&mut source, &recent, &key, &jobs, now);
-    let request = ThumbRequest::for_cell(32.0, 1.0);
-    let before = source.revision(&key, &request);
-    let ThumbRender::Later(old_job) = source.render(&key, &request) else { panic!("the original preview queues a job") };
+    let before = source.revision_with(&key, SIDE, now, FileStamp::at);
+    assert_eq!(shown_color(&source, &key), Some(egui::Color32::from_rgb(220, 30, 20)));
     let red = egui::ColorImage::filled([2, 1], egui::Color32::RED);
     source.thumbnails.cache().put(&ctx, key.clone(), before, red);
     assert!(source.thumbnails.cache().state(&ctx, &key, before).shown().is_some());
@@ -187,25 +440,14 @@ fn replacing_a_recent_file_retires_its_thumbnail_and_ignores_an_older_job() {
     std::fs::rename(&path, &replaced).unwrap();
     write_document(&path, Some(([0, 100, 225, 255], 3)));
     finish_probe(&mut source, &recent, &key, &jobs, now + REFRESH);
-    let after = source.revision(&key, &request);
+    let after = source.revision_with(&key, SIDE, now + REFRESH, FileStamp::at);
     assert_ne!(after, before);
     assert!(source.thumbnails.cache().state(&ctx, &key, after).shown().is_none(), "the old pixels do not stand in for the replacement");
-    assert!(matches!(old_job(&Cancel::new()).unwrap(), LoadedPicture::Blank));
-    let ThumbRender::Later(job) = source.render(&key, &request) else { panic!("the replacement queues its own job") };
-    let LoadedPicture::Image(image) = job(&Cancel::new()).unwrap() else { panic!("the replacement has a preview") };
-    assert_eq!(image.pixels[0], egui::Color32::from_rgb(0, 100, 225));
-}
-
-fn finish_probe(source: &mut RecentPreviews, recent: &[RecentFile], key: &ThumbKey, jobs: &ManualJobs, now: Instant) {
-    source.revision_with(key, now, FileStamp::at);
-    jobs.run_all();
-    source.collect(recent, now);
+    assert_eq!(shown_color(&source, &key), Some(egui::Color32::from_rgb(0, 100, 225)));
 }
 
 #[test]
 fn home_keeps_cached_previews_while_recent_file_metadata_is_delayed() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
     let dir = TempDir::new("home-recent-metadata");
     let path = dir.join("art.vectorcraft");
     let key = ThumbKey::Recent(path.clone());
@@ -224,21 +466,21 @@ fn home_keeps_cached_previews_while_recent_file_metadata_is_delayed() {
     };
 
     // Leave the worker stopped while Home asks for a preview more than once.
-    let before = source.revision_with(&key, now, probe.clone());
-    assert!(matches!(source.render(&key, &request), ThumbRender::Blank));
-    assert_eq!(source.revision_with(&key, now + REFRESH, probe.clone()), before);
+    let before = source.revision_with(&key, SIDE, now, probe.clone());
+    assert_eq!(shown(&source, &key), None);
+    assert_eq!(source.revision_with(&key, SIDE, now + REFRESH, probe.clone()), before);
     assert_eq!(calls.load(Ordering::Relaxed), 0, "Home never calls the metadata probe");
     jobs.run_all();
     assert_eq!(calls.load(Ordering::Relaxed), 1, "pending frames ask for one probe");
     source.collect(&recent, now + REFRESH);
     let cached = source.revision(&key, &request);
     assert_ne!(cached, before);
-    assert!(matches!(source.render(&key, &request), ThumbRender::Later(_)));
+    assert!(shown(&source, &key).is_some());
     source.thumbnails.cache().put(&ctx, key.clone(), cached, egui::ColorImage::filled([2, 1], egui::Color32::RED));
 
     std::fs::remove_file(&path).unwrap();
     let later = now + REFRESH * 2;
-    assert_eq!(source.revision_with(&key, later, probe), cached);
+    assert_eq!(source.revision_with(&key, SIDE, later, probe), cached);
     assert!(source.thumbnails.cache().state(&ctx, &key, cached).shown().is_some());
     assert_eq!(calls.load(Ordering::Relaxed), 1);
 
@@ -247,7 +489,7 @@ fn home_keeps_cached_previews_while_recent_file_metadata_is_delayed() {
     let removed = source.revision(&key, &request);
     assert_ne!(removed, cached);
     assert!(source.thumbnails.cache().state(&ctx, &key, removed).shown().is_none());
-    assert!(matches!(source.render(&key, &request), ThumbRender::Blank));
+    assert_eq!(shown(&source, &key), None);
 }
 
 struct RefusingStarts {
@@ -293,25 +535,24 @@ fn home_retries_refused_recent_file_probe_on_its_deadline() {
     let jobs = Arc::new(RefusingStarts::new(&[1]));
     let mut source = RecentPreviews::with_jobs(&ctx, jobs.clone());
     let repaints = observe_repaints(&ctx);
-    let request = ThumbRequest::for_cell(32.0, 1.0);
     let now = Instant::now();
     let calls = Arc::new(AtomicUsize::new(0));
     let probe_calls = calls.clone();
 
     source.collect(&recent, now);
     assert!(repaints.lock().unwrap().is_empty(), "an idle Home needs no retry");
-    let before = source.revision_with(&key, now, move |path| {
+    let before = source.revision_with(&key, SIDE, now, move |path| {
         probe_calls.fetch_add(1, Ordering::Relaxed);
         FileStamp::at(path)
     });
     assert_eq!(jobs.attempts(), 1);
     assert_eq!(jobs.accepted.waiting(), 0);
     assert_eq!(*repaints.lock().unwrap(), [PROBE_RETRY], "the refused start must wake Home again");
-    assert!(matches!(source.render(&key, &request), ThumbRender::Blank));
+    assert_eq!(shown(&source, &key), None);
 
     let early = now + PROBE_RETRY / 2;
     source.collect(&recent, early);
-    assert_eq!(source.revision_with(&key, early, FileStamp::at), before);
+    assert_eq!(source.revision_with(&key, SIDE, early, FileStamp::at), before);
     assert_eq!(jobs.attempts(), 1, "a repaint before the deadline must not retry");
     assert_eq!(repaints.lock().unwrap().last(), Some(&(PROBE_RETRY / 2)));
 
@@ -321,7 +562,7 @@ fn home_retries_refused_recent_file_probe_on_its_deadline() {
     assert_eq!(jobs.accepted.waiting(), 1);
     let later = due + PROBE_RETRY;
     source.collect(&recent, later);
-    assert_eq!(source.revision_with(&key, later, FileStamp::at), before);
+    assert_eq!(source.revision_with(&key, SIDE, later, FileStamp::at), before);
     assert_eq!(jobs.attempts(), 2, "an accepted lane does not need another start");
     assert_eq!(calls.load(Ordering::Relaxed), 0, "Home never does the metadata work inline");
 
@@ -331,8 +572,8 @@ fn home_retries_refused_recent_file_probe_on_its_deadline() {
     source.collect(&recent, later);
     source.collect(&recent, later + PROBE_RETRY);
     assert!(repaints.lock().unwrap().iter().all(Duration::is_zero), "finished work must not keep a retry active");
-    assert_ne!(source.revision_with(&key, later, FileStamp::at), before);
-    assert!(matches!(source.render(&key, &request), ThumbRender::Later(_)));
+    assert_ne!(source.revision_with(&key, SIDE, later, FileStamp::at), before);
+    assert!(shown(&source, &key).is_some());
     assert_eq!(jobs.attempts(), 2, "collecting the result needs no more starts");
 }
 
@@ -352,33 +593,37 @@ fn home_retries_waiting_recent_file_probe_after_cancelling_a_running_probe() {
     let jobs = Arc::new(RefusingStarts::new(&[2, 3]));
     let mut source = RecentPreviews::with_jobs(&ctx, jobs.clone());
     let repaints = observe_repaints(&ctx);
-    let request = ThumbRequest::for_cell(32.0, 1.0);
     let now = Instant::now();
     let calls = Arc::new(AtomicUsize::new(0));
     let probe_calls = calls.clone();
-    let (started, running) = mpsc::channel();
+    let (events, worker_events) = mpsc::channel();
+    let started = events.clone();
     let (finish, release_probe) = mpsc::channel();
-    let before = source.revision_with(&key, now, move |path| {
+    let before = source.revision_with(&key, SIDE, now, move |path| {
         probe_calls.fetch_add(1, Ordering::Relaxed);
-        started.send(()).unwrap();
-        release_probe.recv_timeout(Duration::from_secs(5)).unwrap();
+        started.send("started").unwrap();
+        release_probe.recv().unwrap();
         FileStamp::at(path)
     });
 
     assert_eq!(calls.load(Ordering::Relaxed), 0);
     let accepted = jobs.clone();
-    let worker = std::thread::spawn(move || accepted.accepted.run_all());
-    running.recv_timeout(Duration::from_secs(5)).unwrap();
+    let worker = std::thread::spawn(move || {
+        let count = accepted.accepted.run_all();
+        let _ = events.send("finished");
+        count
+    });
+    assert_eq!(worker_events.recv().unwrap(), "started", "the worker runs the probe");
     let in_flight = now + PROBE_RETRY;
     repaints.lock().unwrap().clear();
     source.collect(&recent, in_flight);
-    assert_eq!(source.revision_with(&key, in_flight, FileStamp::at), before);
+    assert_eq!(source.revision_with(&key, SIDE, in_flight, FileStamp::at), before);
     assert_eq!(jobs.attempts(), 1, "a running probe needs no second lane");
     assert!(repaints.lock().unwrap().is_empty(), "a running probe will wake Home when it finishes");
 
     let other_calls = Arc::new(AtomicUsize::new(0));
     let counter = other_calls.clone();
-    let other_before = source.revision_with(&other_key, in_flight, move |path| {
+    let other_before = source.revision_with(&other_key, SIDE, in_flight, move |path| {
         counter.fetch_add(1, Ordering::Relaxed);
         FileStamp::at(path)
     });
@@ -409,8 +654,8 @@ fn home_retries_waiting_recent_file_probe_after_cancelling_a_running_probe() {
     source.collect(only_other, retry_at);
     source.collect(only_other, retry_at + PROBE_RETRY);
     assert!(repaints.lock().unwrap().iter().all(Duration::is_zero), "finished work must not keep a retry active");
-    assert!(matches!(source.render(&key, &request), ThumbRender::Blank), "cancelled work must not restore the removed entry");
-    assert_ne!(source.revision_with(&other_key, retry_at, FileStamp::at), other_before);
-    assert!(matches!(source.render(&other_key, &request), ThumbRender::Later(_)));
+    assert_eq!(shown(&source, &key), None, "canceled work must not restore the removed entry");
+    assert_ne!(source.revision_with(&other_key, SIDE, retry_at, FileStamp::at), other_before);
+    assert!(shown(&source, &other_key).is_some());
     assert_eq!(jobs.attempts(), 4, "collecting the result needs no more starts");
 }

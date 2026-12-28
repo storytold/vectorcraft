@@ -5,7 +5,7 @@
 #![doc(test(attr(forbid(unsafe_code))))]
 
 use std::fs::File;
-use std::io::{BufReader, Read as _};
+use std::io::{self, BufReader, Read};
 use std::path::Path;
 use vectorcraft_format::{FormatError, ReadCaps};
 
@@ -210,9 +210,28 @@ pub fn thumbnail_from_file(path: &Path, max_file: u64, max_w: f64, max_h: f64) -
     thumbnail_from_reader(file, max_file, max_w, max_h)
 }
 
-fn thumbnail_from_reader(reader: impl std::io::Read, max_file: u64, max_w: f64, max_h: f64) -> Result<Picture> {
-    let mut input = reader.take(max_file);
+/// Record I/O failures before the format reader maps them to format errors.
+struct PreviewReader<R> {
+    inner: R,
+    error: Option<String>,
+}
+
+impl<R: Read> Read for PreviewReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.inner.read(buf).inspect_err(|err| {
+            if err.kind() != io::ErrorKind::Interrupted {
+                self.error = Some(err.to_string());
+            }
+        })
+    }
+}
+
+fn thumbnail_from_reader(reader: impl Read, max_file: u64, max_w: f64, max_h: f64) -> Result<Picture> {
+    let mut input = PreviewReader { inner: reader, error: None }.take(max_file);
     let png = vectorcraft_format::preview_from_reader(BufReader::new(&mut input), PREVIEW_CAPS);
+    if let Some(message) = input.get_mut().error.take() {
+        return Err(QuickLookError::Read(message));
+    }
     let png = match png {
         Err(FormatError::TooBig) => return Err(QuickLookError::ReadLimit),
         Err(_) if input.limit() == 0 => return Err(QuickLookError::ReadLimit),
