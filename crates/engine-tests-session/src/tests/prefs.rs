@@ -40,6 +40,48 @@ fn hiding_anchors_with_the_selection_and_shape_tools_defaults_on_and_round_trips
     assert!(s.prefs.hide_anchors_with_selection_and_shape_tools);
 }
 
+/// Saved preferences whose value has the wrong type are named and get their defaults. The other preferences are read,
+/// and a key this version does not have is not named.
+#[test]
+fn saved_preferences_of_the_wrong_type_are_named_and_the_others_are_read() {
+    let saved = json!({"keyboardIncrement": 7, "lockGuidesByDefault": true, "notAPreference": 1});
+    let mut expected = Prefs::from_saved(saved.as_object().unwrap());
+    assert_eq!((expected.0.keyboard_increment, expected.0.lock_guides_by_default), (7.0, true));
+    assert_eq!(expected.1, Vec::<String>::new());
+
+    let bad = [
+        ("snappingTolerance", json!("wide")),
+        ("showSliceNumbers", json!(null)),
+        ("hyphenationLanguage", json!(5)),
+        ("printPresets", json!({"name": "Proof"})),
+    ];
+    let mut damaged = saved;
+    for (key, value) in bad {
+        damaged[key] = value;
+        expected.1.push(key.to_string());
+    }
+    let (prefs, mut unread) = Prefs::from_saved(damaged.as_object().unwrap());
+    unread.sort_unstable();
+    expected.1.sort_unstable();
+    assert_eq!((prefs, unread), expected);
+}
+
+/// A saved version that can't be read does not make the settings saved with it older ones: they stay as saved.
+#[test]
+fn a_saved_version_that_cannot_be_read_updates_no_setting() {
+    let saved = json!({
+        "smoothBitmaps": true, "defaultsVersion": "1",
+        "toolSettings": {"shapeBuilder": {"pickColorFrom": "artwork"}}, "toolSettingsVersion": "1"
+    });
+    let (mut prefs, mut unread) = Prefs::from_saved(saved.as_object().unwrap());
+    unread.sort_unstable();
+    assert_eq!(unread, ["defaultsVersion", "toolSettingsVersion"]);
+    prefs.migrate_defaults();
+    prefs.migrate_tool_settings();
+    assert!(prefs.smooth_bitmaps);
+    assert_eq!(prefs.tool_settings["shapeBuilder"]["pickColorFrom"], "artwork");
+}
+
 /// The Convert to Artboards Offset is 0 in new and older saved preferences, takes a length on either side of 0 and is
 /// saved. A value out of range or that is no length is refused.
 #[test]
@@ -752,7 +794,7 @@ fn plugin_instruction_budget_defaults_to_normal_and_validates() {
     let other_values = [json!("unlimited"), json!(5), json!(null), json!(["large"]), json!({"large": true}), json!("LARGE")];
     let saved_files = other_values.map(|v| json!({"keyboardIncrement": 4, "pluginInstructionBudget": v}));
     for saved in std::iter::once(json!({"keyboardIncrement": 4})).chain(saved_files) {
-        let read: Prefs = serde_json::from_value(saved.clone()).unwrap();
+        let (read, _) = Prefs::from_saved(saved.as_object().unwrap());
         assert_eq!((read.plugin_instruction_budget, read.keyboard_increment), (PluginBudget::Normal, 4.0), "{saved}");
     }
     let l = s.execute("prefs.list", &json!({})).unwrap();
@@ -809,7 +851,7 @@ fn explorer_app_icon_defaults_off_and_takes_only_a_boolean() {
     let back: Prefs = serde_json::from_value(s.prefs.to_json()).unwrap();
     assert!(back.explorer_app_icon);
     for saved in [json!({"keyboardIncrement": 4.0}), json!({"keyboardIncrement": 4.0, "explorerAppIcon": "yes"})] {
-        let read: Prefs = serde_json::from_value(saved.clone()).unwrap();
+        let (read, _) = Prefs::from_saved(saved.as_object().unwrap());
         assert_eq!((read.explorer_app_icon, read.keyboard_increment), (false, 4.0), "{saved}");
     }
     s.execute("prefs.reset", &json!({"category": "File Handling"})).unwrap();
