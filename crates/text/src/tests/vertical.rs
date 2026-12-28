@@ -1100,6 +1100,90 @@ fn manual_tate_chu_yoko_leaves_unmarked_digits_and_stays_on_one_line() {
     assert!(wrapped.lines.len() > 1, "unmarked 2026 is longer than the column");
 }
 
+#[test]
+fn tate_chu_yoko_wraps_as_a_whole_with_internal_breaks() {
+    use vectorcraft_doc::Composer;
+
+    let plain = CharStyle { size: 20.0, ..CharStyle::default() };
+    let marked = CharStyle { tate_chu_yoko: true, ..plain.clone() };
+    let mut t = vertical("");
+    t.kind = TextKind::Area { frame: PathData::from_bezpath(&Rect::new(0.0, 0.0, 100.0, 30.0).to_path(0.1)) };
+    t.runs = vec![TextRun::new("§", plain.clone()), TextRun::new("A- 0", marked), TextRun::new("§", plain)];
+
+    for composer in [Composer::SingleLine, Composer::EveryLine] {
+        t.para.composer = composer;
+        let l = layout(FontDb::global(), &t);
+        let (prefix, first, last, suffix) = (l.glyphs[0].line, l.glyphs[1].line, l.glyphs[4].line, l.glyphs[5].line);
+        assert_eq!(first, last, "{composer:?}: the marked text fits in one cell");
+        assert!(prefix < first && last < suffix, "{composer:?}: the 30 pt column holds one 20 pt cell");
+    }
+}
+
+#[test]
+fn tate_chu_yoko_keeps_its_cell_with_desired_spacing_and_full_justification() {
+    let plain = CharStyle { size: 20.0, ..CharStyle::default() };
+    let marked = CharStyle { tate_chu_yoko: true, ..plain.clone() };
+    let mut t = vertical("");
+    t.kind = TextKind::Area { frame: PathData::from_bezpath(&Rect::new(0.0, 0.0, 40.0, 200.0).to_path(0.1)) };
+    t.runs = vec![TextRun::new("§", plain.clone()), TextRun::new(" AB C", marked), TextRun::new("§", plain)];
+    let original = layout(FontDb::global(), &t);
+
+    t.para.justification.word_spacing = [100.0, 150.0, 200.0];
+    t.para.justification.letter_spacing = [0.0, 30.0, 60.0];
+    let desired = layout(FontDb::global(), &t);
+    assert!((desired.glyphs[1].advance - 20.0).abs() < 1e-6, "the leading space carries the 20 pt cell");
+    assert!(desired.glyphs[2..5].iter().all(|g| g.advance.abs() < 1e-6), "the interior glyphs share the cell");
+
+    t.para.justify = Justify::JustifyAll;
+    let justified = layout(FontDb::global(), &t);
+    let relative = |l: &TextLayout, i| ink(l, i).center() - ink(l, 2).center();
+    for i in [3, 5] {
+        assert!((relative(&justified, i) - relative(&original, i)).length() < 1e-6, "spacing inside the block is fixed");
+    }
+    assert!(ink(&justified, 6).y0 > ink(&desired, 6).y0 + 20.0, "justification spreads the column around the block");
+}
+
+#[test]
+fn tate_chu_yoko_controls_keep_letter_spacing_at_the_block_edges() {
+    let plain = CharStyle { size: 20.0, ..CharStyle::default() };
+    let marked = CharStyle { tate_chu_yoko: true, ..plain.clone() };
+    for (first, first_style, second, second_style) in
+        [("A", &plain, "\u{00AD}B", &marked), ("A\u{200B}", &marked, "B", &plain), ("A\u{00AD}", &marked, "B", &plain)]
+    {
+        let mut t = vertical("");
+        t.runs = vec![TextRun::new(first, first_style.clone()), TextRun::new(second, second_style.clone())];
+        let original = layout(FontDb::global(), &t);
+        t.para.justification.letter_spacing = [0.0, 50.0, 100.0];
+        let spaced = layout(FontDb::global(), &t);
+        let b = first.len() + second.len() - 1;
+        let y = |l: &TextLayout| l.glyphs.iter().find(|g| g.byte == b).unwrap().origin.y;
+        assert!(y(&spaced) > y(&original) + 1.0, "{first:?} {second:?}: the column gap stays outside the block");
+
+        t.para.kinsoku = vectorcraft_doc::Kinsoku::Hard;
+        t.para.kinsoku_set = Some(std::sync::Arc::new(vectorcraft_doc::KinsokuSet {
+            name: "Keep together".into(),
+            inseparable: vec![format!("{first}{second}")],
+            ..Default::default()
+        }));
+        t.para.bunri_kinshi = true;
+        let kept = layout(FontDb::global(), &t);
+        t.para.justification.letter_spacing = [0.0; 3];
+        let fixed = layout(FontDb::global(), &t);
+        assert!((y(&kept) - y(&fixed)).abs() < 1e-6, "{first:?} {second:?}: an inseparable boundary takes no gap");
+    }
+}
+
+#[test]
+fn a_tab_between_marked_characters_keeps_its_paragraph_stop() {
+    let marked = CharStyle { size: 20.0, tate_chu_yoko: true, ..CharStyle::default() };
+    let t = vertical_styled("A\tB", marked);
+    let l = layout(FontDb::global(), &t);
+    let left = l.glyphs.iter().find(|g| g.byte == 0).unwrap();
+    let right = l.glyphs.iter().find(|g| g.byte == 2).unwrap();
+    assert!((left.advance - 20.0).abs() < 1e-6 && (right.advance - 20.0).abs() < 1e-6, "each letter has a cell");
+    assert!(right.origin.y - left.origin.y > 20.0, "the tab advances to its paragraph stop");
+}
+
 /// Character panel menu › Standard Vertical Roman Alignment: marked Latin letters and digits stand
 /// upright one below the other, each in a cell of one em (the bundled font has no vertical
 /// metrics), centred on the column. A space keeps its width, two digits stay tate-chu-yoko,

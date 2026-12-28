@@ -55,6 +55,30 @@ fn a_row_count_of_many_bytes_reads_what_the_row_needs() {
     }
 }
 
+/// A profile too large to use is not held whole, and the file opens as it does from memory.
+#[test]
+fn a_profile_too_large_to_use_stays_on_disk() {
+    use vectorcraft_doc::cmyk::MAX_ICC;
+    use vectorcraft_doc::source::{OpenFile, Source};
+    let dir = tempfile::tempdir().unwrap();
+    for extra in [1, 2, 3, (8 << 20) + 1] {
+        // The block after the profile is still found.
+        let resources = [icc_resource(&vec![0; MAX_ICC + extra]), resource(1077, b"", &[7; 6])].concat();
+        let bytes = red_psd(&resources);
+        let path = dir.path().join(format!("{extra}.psd"));
+        std::fs::write(&path, &bytes).unwrap();
+        let open = OpenFile::open(&path).unwrap();
+        let file = PsdSource::from(Source::File(&open));
+        let (id, _, after) = super::psdread::resources(&file.header().unwrap().resources, false).nth(1).unwrap();
+        assert_eq!((id, after), (1077, &[7; 6][..]), "{extra} bytes past the limit");
+        let small = [icc_resource(&[]), resource(1077, b"", &[7; 6])].concat().len();
+        assert_eq!(file.header().unwrap().resources.len(), small + MAX_ICC + 2, "{extra} bytes past the limit");
+
+        let shown = |file: &PsdSource<'_>| super::psdread::decode_tagged(file, 1 << 30).map(|img| img.note);
+        assert_eq!(shown(&file), shown(&PsdSource::from(&bytes)), "{extra} bytes past the limit");
+    }
+}
+
 #[test]
 fn cmyk_psd_native_budget_keeps_the_rgba_fallback_available() {
     let bytes = psd(1, 4, (2, 1), 16, 4, &[], &[], &[], &raw(&[&[0xff; 4], &[0xff; 4], &[0xff; 4], &[0; 4]]));

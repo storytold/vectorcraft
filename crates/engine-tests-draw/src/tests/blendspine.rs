@@ -1046,6 +1046,30 @@ fn converting_anchors_of_a_replaced_spine_changes_only_its_handles() {
     assert_eq!(spec(&s, g).spine.unwrap().subpaths[0].anchors[1], middle, "one undo step");
 }
 
+/// Both neighbors of each point of a closed spine of two points are the other point, so smooth
+/// takes the directions of the spine's curves as they were before the first point was converted.
+#[test]
+fn converting_a_replaced_spine_of_two_points_follows_its_curves() {
+    let mut s = session();
+    let (_, _, g) = blend(&mut s);
+    let spine = id_of(&s.execute("path.create", &json!({"d": "M0 0 C0 90 90 0 90 0 Z"})).unwrap());
+    s.execute("select.set", &json!({"ids": [g.0, spine.0]})).unwrap();
+    s.execute("object.blend.replaceSpine", &json!({})).unwrap();
+    s.execute("select.set", &json!({"ids": [g.0]})).unwrap();
+    s.execute("path.convertAnchors", &json!({"to": "smooth"})).unwrap();
+    let sp = spec(&s, g);
+    assert!(sp.key_anchors.is_empty(), "{:?}", sp.key_anchors);
+    let anchors = sp.spine.unwrap().subpaths[0].anchors.to_vec();
+    let half = std::f64::consts::FRAC_1_SQRT_2;
+    // The curve leaves the first point downward and reaches the second from (0, 90); the closing
+    // line runs back along the x axis.
+    for (a, (x, y)) in anchors.iter().zip([(-1.0, 1.0), (half - 1.0, -half)]) {
+        let along = craft_geom::Vec2::new(x, y).normalize() * 30.0;
+        assert!(a.h_out.distance(a.p + along) < 1e-6 && a.h_in.distance(a.p - along) < 1e-6, "{a:?}");
+    }
+    assert_eq!(anchors.len(), 2);
+}
+
 /// The drag gives a replaced spine a point at each key object, which moves the converted point on in
 /// the count. Its handles still are the ones that show, also when the preference is turned off during
 /// the drag.

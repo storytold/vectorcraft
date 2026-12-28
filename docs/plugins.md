@@ -106,7 +106,8 @@ importers that set `place`: when no built-in format reads the file, the first su
 extension reads it, and `"importer": "plugin.<id>"` names one, which must set `place` and list the file's extension,
 also one a built-in format reads. `"params"?: {…}` holds its parameters, which take their defaults when left out. The
 importer is given at most 128 MiB of the file and `_context.mode` `"place"`, and returns its objects as it does for
-File › Open. An importer that sets `readsParts` also places a file on disk of any size
+File › Open. In the desktop app an importer that sets `readsParts` also places a file on disk of any size. Scripts keep
+the limit, and some larger files need `importer`
 ([Reading a file in parts](#reading-a-file-in-parts-api-level-10)). The visible layers' objects are placed in the open document as one group named after the file,
 from the bottom layer to the top, in each layer's listed object order. Without layers, objects keep their returned
 order. The group uses the place, size or object `at`, `rect`, `replace` and `template` give, as one undo step;

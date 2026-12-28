@@ -1709,6 +1709,22 @@ fn files_read_for_the_place_cursor_apart_from_the_session_load_it_as_file_place_
     assert_eq!(c.tool_id(), "selection");
 }
 
+/// A saved `file.place.queue` step plays with a key the command does not read, whatever its type. The same step run now
+/// is refused.
+#[test]
+fn a_saved_place_queue_step_plays_with_a_key_it_does_not_read() {
+    let dir = vectorcraft_testkit::TempDir::new("place-queue-saved-key");
+    let path = dir.join("image.png");
+    std::fs::write(&path, png(40, 20, [9, 9, 9, 255], None)).unwrap();
+    let step = json!({"paths": [path.to_string_lossy()], "path": []});
+    let mut s = session();
+    let refused = s.prepare_place_queue(&step).map(drop).unwrap_err().to_string();
+    assert!(refused.contains("`path` must be a string"), "{refused}");
+    s.replay("file.place.queue", &step).unwrap();
+    assert_eq!(s.tool_id(), "place");
+    assert_eq!(s.tool_options()["names"], json!(["image.png"]));
+}
+
 #[test]
 fn canceling_the_place_queue_keeps_the_existing_cursor() {
     use vectorcraft_doc::cancel::{self, CancelToken};

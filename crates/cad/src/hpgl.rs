@@ -135,6 +135,9 @@ fn starts_plot(mut lex: Lexer<'_>, strict: bool) -> Result<bool, SourceError> {
     lex.take_error().map_or(Ok(holds != Start::Other), Err)
 }
 
+/// How many bytes after a file's first instruction are checked for more of them ([`start`]).
+const CHECKED: u64 = 4096;
+
 /// What the start of a file holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Start {
@@ -156,12 +159,19 @@ fn start(lex: &mut Lexer, strict: bool) -> Start {
     let mut any_known = false;
     let known_or_other = |known: bool, start: Start| if known { start } else { Start::Other };
     for n in 0..8 {
-        if n > 0 && lex.pos() > first + 4096 {
+        if n > 0 && lex.pos() > first + CHECKED {
             return known_or_other(any_known, Start::Plot);
         }
-        let Some(op) = lex.op(true) else { return known_or_other(n > 0 && any_known && lex.done(), Start::Short) };
+        let Some(op) = lex.op(true) else {
+            if lex.is_cut() {
+                return known_or_other(any_known, Start::Plot);
+            }
+            return known_or_other(n > 0 && any_known && lex.done(), Start::Short);
+        };
         if n == 0 {
             first = lex.pos();
+            // What the check needs of an instruction that goes on past its end is known there.
+            lex.skip_until(first + CHECKED);
         }
         if strict && n == 0 && !FIRST.contains(&op) {
             return Start::Other;

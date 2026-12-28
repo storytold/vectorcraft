@@ -1243,18 +1243,24 @@ pub fn tiff_icc_profile_stored_len(bytes: &[u8]) -> Option<u64> {
     (u64::try_from(at).ok()?.checked_add(len)? <= bytes.len() as u64).then_some(len)
 }
 
-/// Bytes of ICC, layer and resource payloads copied when the default TIFF page opens in bands.
-/// Reads the tag entries without copying their values.
+/// The TIFF tags besides Photoshop's whose values are copied when a page opens in bands: the ICC
+/// profile, the XMP packet, and the description, make, model, software, date, artist and copyright.
+const COPIED_TAGS: [u16; 9] = [34675, 700, 270, 271, 272, 305, 306, 315, 33432];
+
+/// Bytes of the ICC, XMP, text, layer and resource payloads copied when the default TIFF page opens in
+/// bands. Reads the tag entries without copying their values. The values of the Exif and GPS
+/// directories are not counted.
 pub fn tiff_band_metadata_bytes(bytes: &[u8]) -> Option<u64> {
     let page = craft_image_codecs::tiff_default_page(bytes).ok()?;
     let entries = ShownEntries::at(bytes, usize::try_from(page.ifd_offset).ok()?)?;
     let size = |tag| entries.byte_tag_len(bytes, tag);
-    let icc = size(34675);
-    if page.index == 0 {
+    let (resources, layers) = if page.index == 0 {
         let (resources, layers) = craft_image_codecs::tiff_photoshop_tags(bytes);
-        return Some(icc.saturating_add(resources.map_or(0, |b| b.len() as u64)).saturating_add(layers.map_or(0, |b| b.len() as u64)));
-    }
-    Some(icc.saturating_add(size(34377)).saturating_add(size(37724)))
+        (resources.map_or(0, |b| b.len() as u64), layers.map_or(0, |b| b.len() as u64))
+    } else {
+        (size(34377), size(37724))
+    };
+    Some(COPIED_TAGS.into_iter().map(size).fold(resources.saturating_add(layers), u64::saturating_add))
 }
 
 /// The entries of the directory of the image a TIFF or BigTIFF is shown as ([`shown_page`]).
