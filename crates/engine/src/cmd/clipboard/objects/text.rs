@@ -126,7 +126,7 @@ fn unsupported(n: &Node, t: &TextObject) -> Vec<&'static str> {
     add(!t.wrap.is_empty(), needs::TEXT_WRAP);
     add(t.optical_margin || t.system_layout || !t.fractional_widths, needs::TEXT_LAYOUT);
     add(t.file_fonts.is_some(), needs::FILE_FONTS);
-    add(t.source_lines_in_use().is_some(), needs::TEXT_LAYOUT);
+    add(t.source_lines_in_use().is_some() || t.source_spacing_in_use().is_some(), needs::TEXT_LAYOUT);
     // Pasted type measures its lines by their cap height ([`frame_type`]).
     add(!t.cap_height_lines && vectorcraft_text::uses_shaped_frame(t), needs::TEXT_LAYOUT);
     add(t.type_path_appearance().is_some(), needs::TYPE_PATH_PAINT);

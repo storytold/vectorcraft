@@ -304,9 +304,9 @@ pub(crate) fn font_props(st: &CharStyle, face: &FaceNames, len: &dyn Fn(f64) -> 
     p
 }
 
-/// The spacing, kerning, OpenType features and decorations of character style `st`, whose face
-/// `face` names, lengths written by `len`. The decorations are drawn as `lines` ([`decoration_props`]).
-pub(crate) fn type_props(st: &CharStyle, face: &FaceNames, lines: Option<DecorationMetrics>, len: &dyn Fn(f64) -> String) -> Props {
+/// The spacing, kerning, OpenType features, and decorations of a character style.
+/// `separate` disables ligatures to match the source layout.
+pub(crate) fn type_props(st: &CharStyle, face: &FaceNames, lines: Option<DecorationMetrics>, len: &dyn Fn(f64) -> String, separate: bool) -> Props {
     let mut p = Props::new();
     // Tracking and manual kerning both add space after every character, in thousandths of the em
     // of the font size written (the vertical scale, see `font_props`). The canvas spaces them by
@@ -321,8 +321,14 @@ pub(crate) fn type_props(st: &CharStyle, face: &FaceNames, lines: Option<Decorat
         p.push(("font-kerning", "none".into()));
     }
     let mut listed = listed_features(st);
-    let differing = differing_features(st, &listed);
+    let differing = differing_features(st, &listed, separate);
     listed.extend(differing.into_iter().filter(|(tag, _)| face.features.contains(tag)));
+    if separate {
+        // The file's glyph boundaries take precedence over the run's ligature settings.
+        let ligatures = ["liga", "clig", "dlig"];
+        listed.retain(|(tag, _)| !ligatures.contains(tag));
+        listed.extend(ligatures.map(|tag| (tag, 0)));
+    }
     if !listed.is_empty() {
         let settings: Vec<String> = listed.iter().map(|(tag, value)| format!("\"{tag}\" {value}")).collect();
         p.push(("font-feature-settings", settings.join(", ")));
@@ -411,7 +417,7 @@ fn listed_features(st: &CharStyle) -> Vec<(&str, u32)> {
 /// letter-spaced type, and the layout only turns off the ligatures, past a tracking of its own
 /// ([`vectorcraft_text::ligatures_suppressed_by`]). A setting takes precedence over the reader's rule
 /// (<https://www.w3.org/TR/css-fonts-4/#feature-variation-precedence>).
-fn differing_features(st: &CharStyle, listed: &[(&str, u32)]) -> Vec<(&'static str, u32)> {
+fn differing_features(st: &CharStyle, listed: &[(&str, u32)], separate: bool) -> Vec<(&'static str, u32)> {
     let spaced = st.tracking + st.kerning.unwrap_or(0.0) != 0.0;
     let (own, explicit) = vectorcraft_text::OtFeatures::for_style(st, false);
     let ligatures = own.ligatures && (explicit || !vectorcraft_text::ligatures_suppressed_by(st.tracking));
@@ -419,6 +425,9 @@ fn differing_features(st: &CharStyle, listed: &[(&str, u32)]) -> Vec<(&'static s
     let default = [!spaced, !spaced, !spaced, false];
     let features = OWN_FEATURES.into_iter().zip(drawn).zip(default);
     let differing = features.filter_map(|((tag, drawn), default)| {
+        if separate && matches!(tag, "liga" | "clig") {
+            return None;
+        }
         let read = listed.iter().rev().find(|(t, _)| *t == tag).map_or(default, |(_, value)| *value != 0);
         (read != drawn).then_some((tag, u32::from(drawn)))
     });
@@ -429,8 +438,13 @@ fn differing_features(st: &CharStyle, listed: &[(&str, u32)]) -> Vec<(&'static s
 /// font `other`, which the file holds whole, needs for the characters it draws of the type: `other` has
 /// no feature that needs a setting and that `own` lacks, and a reader draws it at its default axis values
 /// ([`axes_suit`]).
-pub(crate) fn settings_suit(st: &CharStyle, own: Option<&std::sync::Arc<vectorcraft_text::FontFace>>, other: &vectorcraft_text::FontFace) -> bool {
-    let needed = differing_features(st, &listed_features(st));
+pub(crate) fn settings_suit(
+    st: &CharStyle,
+    own: Option<&std::sync::Arc<vectorcraft_text::FontFace>>,
+    other: &vectorcraft_text::FontFace,
+    separate: bool,
+) -> bool {
+    let needed = differing_features(st, &listed_features(st), separate);
     needed.into_iter().all(|(tag, _)| own.is_some_and(|own| has_feature(own, tag)) || !has_feature(other, tag)) && axes_suit(st, own, other)
 }
 
@@ -988,6 +1002,7 @@ impl Rules<'_> {
         if n.appearance.items.iter().any(|i| i.visible() && !i.paint().is_none()) {
             art.unsupported("fills or strokes on the type object");
         }
+        let separate = t.source_spacing_in_use().is_some_and(|spacing| spacing.separate);
         // Type that Shrink Text to Fit or Dynamic Text scales is written in the styles it draws in.
         let fitted = vectorcraft_text::drawn(t);
         let t = &*fitted;
@@ -1017,7 +1032,7 @@ impl Rules<'_> {
         // Turned characters have neither, as in SVG export.
         let lined = (st.underline || st.strikethrough) && st.rotation == 0.0;
         let lines = lined.then(|| vectorcraft_text::FontDb::global().style_face(&st)).flatten();
-        art.props.extend(type_props(&st, &face, lines.map(|f| f.decoration_metrics()), &len));
+        art.props.extend(type_props(&st, &face, lines.map(|f| f.decoration_metrics()), &len, separate));
         if let Some(l) = st.leading {
             art.props.push(("line-height", self.len(l)));
         }
@@ -1310,7 +1325,7 @@ mod tests {
         use vectorcraft_doc::GlyphForm;
         let prop = |form, key: &str| {
             let st = CharStyle { proportional_metrics: true, glyph_form: form, ..CharStyle::default() };
-            type_props(&st, &FaceNames::of(&st), None, &|v| format!("{v}px")).into_iter().find(|(k, _)| *k == key).map(|(_, v)| v)
+            type_props(&st, &FaceNames::of(&st), None, &|v| format!("{v}px"), false).into_iter().find(|(k, _)| *k == key).map(|(_, v)| v)
         };
         assert_eq!(prop(GlyphForm::Default, "font-feature-settings").as_deref(), Some("\"palt\" 1"));
         assert_eq!(prop(GlyphForm::Jis78, "font-feature-settings").as_deref(), Some("\"palt\" 1, \"jp78\" 1"));

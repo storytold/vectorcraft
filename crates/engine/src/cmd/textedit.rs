@@ -2564,6 +2564,7 @@ fn create_in_path(s: &mut Session, p: &Value) -> Result<Value> {
         file_fonts: None,
         source_lines: None,
         cap_height_lines: !on_path,
+        source_spacing: None,
         list_level_counts: Vec::new(),
         type_path_paint: None,
         fitted: None,
@@ -2965,6 +2966,7 @@ fn headline_tracking(t: &TextObject, target: f64) -> Option<f64> {
             file_fonts: None,
             source_lines: None,
             cap_height_lines: false,
+            source_spacing: None,
             list_level_counts: Vec::new(),
             type_path_paint: None,
             fitted: None,
@@ -2973,6 +2975,10 @@ fn headline_tracking(t: &TextObject, target: f64) -> Option<f64> {
             cached_ink: None,
             cached_fit: None,
         };
+        // The headline is spaced as the whole text is.
+        if let Some(spacing) = t.source_spacing_in_use() {
+            h.keep_source_spacing(spacing.optical.clone(), spacing.separate);
+        }
         for r in &mut h.runs {
             r.style.tracking = tr;
         }
