@@ -3915,7 +3915,7 @@ mod mask_tests {
         use craft_geom::{Rect, shapes};
         use vectorcraft_color::{Gradient, GradientMethod, GradientPaint};
         use vectorcraft_doc::blend::blend_expand;
-        use vectorcraft_doc::{Appearance, BlendSpacing, BlendSpec, NodeId};
+        use vectorcraft_doc::{Appearance, BlendSpacing, BlendSpec};
 
         let (cyan, magenta) = (Color::cmyk(1.0, 0.0, 0.0, 0.0), Color::cmyk(0.0, 1.0, 0.0, 0.0));
         let blank = Color::cmyk(0.0, 0.0, 0.0, 0.0);
@@ -3957,6 +3957,10 @@ mod mask_tests {
                 // Rounding would leave a trace of ink.
                 let traces = colors.iter().filter(|c| c.to_rgb().iter().any(|v| (0.9999..1.0).contains(v)));
                 assert_eq!(traces.count(), 0, "{case}: {colors:?}");
+                if other == GradientKind::Linear {
+                    // The freeform gradient has two of its four points in each half.
+                    assert_eq!(colors.iter().filter(|c| **c == Color::gray(0.0)).count(), 2, "{case}: {colors:?}");
+                }
                 if cleared == other {
                     let halves = g.gradient.stops.iter().filter(|s| if blank_first { s.offset <= 0.5 } else { s.offset >= 0.5 });
                     assert_eq!(halves.map(|s| s.color).collect::<Vec<_>>(), [Color::gray(0.0); 2], "{case}: {colors:?}");
