@@ -47,7 +47,7 @@ pub const DESCRIPTIONS: &[(&str, &str)] = &[
     ("showHomeScreen", "Shows the Home screen when no document is open; off, the window stays empty until you click Home."),
     (
         "usePreviewBounds",
-        "Measures objects with their strokes and shape-changing effects for size, position and alignment; shadows, glows and blurs are not measured.",
+        "Includes strokes and visible effects such as shadows, glows and blurs when measuring objects for size, position and alignment. Text measured by glyph bounds excludes raster effects.",
     ),
     ("alignOpticalCenters", "Uses enclosed shapes and glyph outlines to find visual centers for Align and Distribute."),
     (
