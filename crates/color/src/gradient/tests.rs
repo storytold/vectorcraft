@@ -936,6 +936,32 @@ fn refit_moves_a_placement_as_the_fit_moves() {
 }
 
 #[test]
+fn half_turns_pass_through_one_direction_in_either_order() {
+    // How far apart two directions are, in degrees.
+    let apart = |a: f64, b: f64| ((b - a + 180.0).rem_euclid(360.0) - 180.0).abs();
+    let halfway = |from: f64, to: f64| from + GradientGeom::shorter_turn(from, to) / 2.0;
+    for (from, to, through) in [
+        (0.0, 180.0, 90.0),
+        (0.0, -180.0, 90.0),
+        (-135.0, 45.0, 135.0),
+        (90.0, -90.0, 0.0),
+        // Within a thousandth of a degree of a half turn, on either side of it.
+        (0.0, 179.9995, 90.0),
+        (0.0, -179.9995, 90.0),
+        (89.9999, 269.9994, 0.0),
+    ] {
+        for (from, to) in [(from, to), (to, from)] {
+            assert!(apart(halfway(from, to), through) < 0.01, "{from} to {to} through {}", halfway(from, to));
+            assert!(apart(from + GradientGeom::shorter_turn(from, to), to) < 1e-9, "{from} to {to}");
+        }
+    }
+    // Shorter turns are as they were, across 180 degrees too.
+    for (from, to, turn) in [(10.0, 100.0, 90.0), (170.0, -170.0, 20.0), (0.0, -179.0, -179.0)] {
+        assert!((GradientGeom::shorter_turn(from, to) - turn).abs() < 1e-9, "{from} to {to}");
+    }
+}
+
+#[test]
 fn placements_interpolate_by_middle_angle_and_length() {
     // A vector without length takes the other's direction.
     let g = linear((50.0, 0.0), (50.0, 0.0)).lerp(&linear((100.0, 0.0), (100.0, 40.0)), GradientKind::Linear, 0.5);

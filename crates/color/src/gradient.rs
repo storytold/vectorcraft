@@ -1522,8 +1522,24 @@ impl GradientGeom {
         self.keep_focal_from(&before);
     }
 
+    /// The shorter turn from gradient angle `from` to `to`, with angles in counterclockwise degrees.
+    /// Within a thousandth of a degree of a half turn, it takes the way whose halfway direction
+    /// points upward, or rightward when both halfway directions are level (a sine of at most 1e-4),
+    /// even if that way is slightly longer.
+    pub fn shorter_turn(from: f64, to: f64) -> f64 {
+        const HALF_TURN: f64 = 180.0 - 1e-3;
+        let turn = (to - from + 180.0).rem_euclid(360.0) - 180.0;
+        if turn.abs() < HALF_TURN {
+            return turn;
+        }
+        // The direction halfway. The other way round passes through the opposite one.
+        let (rise, run) = (from + turn / 2.0).to_radians().sin_cos();
+        let keep = if rise.abs() > 1e-4 { rise > 0.0 } else { run > 0.0 };
+        if keep { turn } else { turn - 360.0_f64.copysign(turn) }
+    }
+
     /// The placement of a `kind` gradient at `t` between this one (0) and `other` (1): the middle,
-    /// length and aspect between theirs, the vector turned the shorter way round, and the focal
+    /// length and aspect between theirs, the vector turned by [`Self::shorter_turn`], and the focal
     /// point between their places in the extent ellipses. A vector without length takes the other's
     /// direction. Between a conic and a mirrored one, the sweep turns over halfway.
     pub fn lerp(&self, other: &Self, kind: GradientKind, t: f64) -> Self {
@@ -1537,8 +1553,8 @@ impl GradientGeom {
             (false, true) => (v.atan2(), v.atan2()),
             _ => (u.atan2(), v.atan2()),
         };
-        let half = std::f64::consts::PI;
-        let turn = (to - from + half).rem_euclid(2.0 * half) - half;
+        // Vector angles run clockwise on the page, gradient angles counterclockwise.
+        let turn = -Self::shorter_turn(-from.to_degrees(), -to.to_degrees()).to_radians();
         let vector = Vec2::from_angle(from + turn * t) * mix(u.hypot(), v.hypot());
         let mut out = self.with_vector(kind, self.middle(kind).lerp(other.middle(kind), t), vector);
         out.aspect = mix(self.aspect.abs(), other.aspect.abs()).copysign(if t < 0.5 { self.aspect } else { other.aspect });
