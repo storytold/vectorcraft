@@ -4120,12 +4120,22 @@ mod tests {
         let studio = panel.app().ui.font_studio.as_ref().ok_or("Missing Font Studio")?.clone();
         assert_eq!(studio.features.glyph_metrics[&'B'], GlyphMetrics { advance: 600, left_bearing: 30 });
         assert_eq!(studio.features.glyph_metric_links.len(), 1);
+        for (field, value) in [("Scale", "1.5"), ("Offset", "20")] {
+            panel.click_role(field, craft::ui::contract::Role::SPIN_BUTTON);
+            panel.key(egui::Key::A, egui::Modifiers::COMMAND);
+            panel.type_text(value);
+            panel.key(egui::Key::Tab, egui::Modifiers::NONE);
+        }
+        panel.click("Set metric link");
+        panel.frame();
+        let studio = panel.app().ui.font_studio.as_ref().ok_or("Missing Font Studio")?.clone();
+        assert_eq!(studio.features.glyph_metrics[&'B'].advance, 920, "1.5 times the advance of A, plus 20");
         panel.click("Update linked metrics");
         panel.frame();
         font_action(&mut panel, "Save Settings");
         let saved = panel.app().session.active().and_then(|state| state.doc.unknown.get(KEY)).cloned().ok_or("Missing saved settings")?;
         let reopened: Studio = serde_json::from_value(saved).map_err(|error| error.to_string())?;
-        assert_eq!(reopened.features.glyph_metrics[&'B'].advance, 600);
+        assert_eq!(reopened.features.glyph_metrics[&'B'].advance, 920);
         assert_eq!(reopened.features.glyph_metric_links, studio.features.glyph_metric_links);
         Ok(())
     }
