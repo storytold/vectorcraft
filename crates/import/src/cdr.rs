@@ -17,7 +17,7 @@ use craft_cdr::{Limits, ReadAt, ReadError, Warning};
 use kurbo::{Affine, Rect};
 use vectorcraft_doc::geom::path::MAX_READ_ANCHORS;
 use vectorcraft_doc::node::MAX_READ_NODES;
-use vectorcraft_doc::source::{OpenFile, Source, SourceError};
+use vectorcraft_doc::source::{Chunks, OpenFile, Source, SourceError};
 use vectorcraft_doc::{Artboard, ColorMode, Document, Guide, LayerColor, Node, NodeKind};
 
 use super::load::err;
@@ -348,7 +348,7 @@ pub fn cmx_pages_open_whole(mut d: cd::Drawing) -> bool {
     for l in d.pages.iter_mut().flat_map(|p| &mut p.layers) {
         l.objects = Vec::new();
     }
-    let mut b = shapes::Builder::new();
+    let mut b = shapes::Builder::in_chunks(Chunks::default());
     b.document(&d);
     !b.notes.contains(&Warning::TooDeep)
 }
@@ -478,7 +478,6 @@ fn may_have_left_more_out(portion: Portion, warnings: &[Warning], b: &shapes::Bu
 #[test]
 fn a_drawing_short_on_chunks_warns_when_it_may_have_left_more_out() {
     use vectorcraft_doc::pattern::PatternDef;
-    use vectorcraft_doc::source::Chunks;
 
     let mut portion = Portion::default();
     portion.chunks = Chunks::of(2, 1);
