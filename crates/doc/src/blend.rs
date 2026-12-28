@@ -6710,8 +6710,11 @@ fn moved_copy_residual(a: &Node, b: &Node, ca: Point, cb: Point) -> Option<f64> 
     matching_copy_points(a, b, &mut moved).then_some(largest)
 }
 
-/// Visit corresponding points in order until the structure or a point fails to match.
+/// Visit corresponding points in order until the structure, visibility, or a point fails to match.
 fn matching_copy_points(a: &Node, b: &Node, moved: &mut impl FnMut(Point, Point) -> bool) -> bool {
+    if a.visible != b.visible {
+        return false;
+    }
     let mut members_match = |x: &[Arc<Node>], y: &[Arc<Node>]| {
         x.len() == y.len()
             && a.editing_children().len() == b.editing_children().len()
@@ -15173,15 +15176,18 @@ mod tests {
         }
     }
 
+    fn square_and_diamond_keys() -> [Node; 2] {
+        let around = |id, points: &[(f64, f64)]| {
+            let points: Vec<Point> = points.iter().map(|&p| p.into()).collect();
+            Node::path(NodeId(id), PathData::single(SubPath::polyline(&points, true)), Appearance::default())
+        };
+        [around(1, &[(-50.0, -50.0), (50.0, -50.0), (50.0, 50.0), (-50.0, 50.0)]), around(2, &[(0.0, -50.0), (50.0, 0.0), (0.0, 50.0), (-50.0, 0.0)])]
+    }
+
     #[test]
     fn a_placed_blend_counts_the_steps_that_turning_its_keys_can_make() {
         let spec = BlendSpec { spacing: BlendSpacing::Distance(10.0), ..Default::default() };
-        let around = |points: &[(f64, f64)]| {
-            let points: Vec<Point> = points.iter().map(|&p| p.into()).collect();
-            Node::path(NodeId(1), PathData::single(SubPath::polyline(&points, true)), Appearance::default())
-        };
-        let square = around(&[(-50.0, -50.0), (50.0, -50.0), (50.0, 50.0), (-50.0, 50.0)]);
-        let diamond = around(&[(0.0, -50.0), (50.0, 0.0), (0.0, 50.0), (-50.0, 0.0)]);
+        let [square, diamond] = square_and_diamond_keys();
         let keys = [Arc::new(square.clone()), Arc::new(diamond.clone())];
         assert_eq!(blend_steps(&keys, &spec), [0], "the same bounds");
         let turned = [square.clone(), diamond].map(|mut key| {
@@ -15249,6 +15255,55 @@ mod tests {
         let keys = [Arc::new(square), Arc::new(moved)];
         assert_eq!(blend_steps_at(&keys, &spec, 1.0), [9]);
         assert_eq!(blend_steps_at(&keys, &spec, 2.0), [19]);
+    }
+
+    #[test]
+    fn different_clipping_member_visibility_changes_the_steps_when_turned() {
+        let clip_key = |show_square: bool| {
+            let [mut square, mut diamond] = square_and_diamond_keys();
+            square.visible = show_square;
+            diamond.visible = !show_square;
+            let mask = Node::group(NodeId(3), vec![Arc::new(square), Arc::new(diamond)]);
+            let art = Node::path(NodeId(4), shapes::rectangle(Rect::new(-100.0, -100.0, 100.0, 100.0)), Appearance::default_art());
+            Node::new(NodeId(5), NodeKind::Group { children: vec![Arc::new(mask), Arc::new(art)], clip: true })
+        };
+        let (a, b) = (clip_key(true), clip_key(false));
+        assert!(moved_copy_residual(&a, &b, center_of(&a), center_of(&b)).is_none());
+        let spec = BlendSpec { spacing: BlendSpacing::Distance(10.0), ..Default::default() };
+        let keys = [Arc::new(a.clone()), Arc::new(b.clone())];
+        let turned = [a, b].map(|mut key| {
+            key.transform(craft_geom::rotate_deg(45.0), false);
+            Arc::new(key)
+        });
+        let made = blend_steps(&turned, &spec)[0];
+        assert!(made > 0);
+        assert!(blend_steps_at(&keys, &spec, 1.0)[0] >= made);
+    }
+
+    #[test]
+    fn turning_a_nested_distance_blend_keeps_the_outer_step_count() {
+        let children = square_and_diamond_keys().map(Arc::new).to_vec();
+        let inner = BlendSpec { spacing: BlendSpacing::Distance(0.01), ..Default::default() };
+        let nested = Arc::new(Node::new(NodeId(3), NodeKind::Blend { children, spec: Box::new(inner) }));
+        let keys = [nested.clone(), nested];
+        let outer = BlendSpec { spacing: BlendSpacing::Steps(99), ..Default::default() };
+        assert_eq!(blend_steps(&keys, &outer), [99]);
+        let mut placed = StepCount { placed: Some(1.0), ..Default::default() };
+        assert!(placed.blend(&keys, &outer, None, |_, _| ()).0[0] < 99);
+        assert!(turning_changes_steps(&keys, &outer, None));
+        assert_eq!(blend_steps_at(&keys, &outer, 1.0), [99]);
+    }
+
+    #[test]
+    fn specified_distance_counts_from_centers_when_a_key_has_no_bounds() {
+        let spec = BlendSpec { spacing: BlendSpacing::Distance(2.0), ..Default::default() };
+        let empty = Node::path(NodeId(1), PathData::default(), Appearance::default());
+        let path = smooth_key((12.0, 16.0), (4.0, 4.0), Paint::solid(Color::BLACK), Paint::None, 0.0);
+        assert!(empty.geometric_bounds().is_none());
+        let len = center_of(&empty).distance(center_of(&path));
+        let count = blend_step_count(&empty, &path, spec.spacing, len);
+        assert!(count > 0);
+        assert_eq!(blend_steps(&[empty, path].map(Arc::new), &spec), [count]);
     }
 
     #[test]

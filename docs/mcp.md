@@ -30099,11 +30099,13 @@ compared paint is a gradient or a pattern, the count is the largest distance bet
 bounding-box edges divided by their mean width (left and right edges) or height (top and bottom), rounded, less one,
 from 1 to 1000. Keys with no width or no height are measured by their other side, keys with neither in points, and
 keys without bounds make 1 step. Print separations use the counts of the composite artwork on every plate.
-Specified Distance measures from the edges of one key to the corresponding edges of the next: the count is the diagonal
-of the larger distance between their left or right edges and the larger one between their top or bottom edges, without
-strokes, divided by `distance`, rounded, less one, from 0 to 1000. So keys of different sizes around one center make
-steps too. When a key is or holds a symbol instance, the distance between the keys' centers counts instead. A blend
-with an edited or replaced spine is measured along that spine, except between keys where the spine has no length.
+Specified Distance measures along an edited or replaced spine where it has length between the keys. Otherwise, it
+measures between corresponding edges of the keys' bounds without strokes. The edge distance is the diagonal of the
+larger gap between the left or right edges and the larger gap between the top or bottom edges. Keys of different
+sizes around one center can make steps too. If either key has no bounds, is a symbol instance, or contains one,
+the distance between the keys' centers counts in place of the edges.
+The count is the measured length divided by `distance`, rounded, less one, from 0 to 1000. A `distance` below 0.01 pt
+counts as 0.01 pt.
 A fill with a color or gradient against a key with no fill keeps its paint at
 every step. A stroke with a color or gradient on the front key against a back key's stroke with no paint is drawn at
 every step with its own style, its weight growing from 0 at the back key; a back key's stroke with a color or

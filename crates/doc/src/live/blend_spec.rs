@@ -18,8 +18,10 @@ pub enum BlendSpacing {
     SmoothColor,
     /// Specified number of steps between each pair of key objects (1–1000).
     Steps(u32),
-    /// Specified distance (pt) between the steps, measured between corresponding edges, or along the
-    /// spine when the blend stores one.
+    /// Specified distance in points between steps, with values below 0.01 pt counted as 0.01 pt.
+    /// Measures along an edited or replaced spine where it has length between the keys.
+    /// Otherwise, measures between corresponding edges, or between centers if either key has no
+    /// bounds, is a symbol instance, or contains one.
     Distance(f64),
 }
 
