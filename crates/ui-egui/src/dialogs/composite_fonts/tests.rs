@@ -730,8 +730,8 @@ fn the_sample_draws_color_glyphs_in_their_colors() {
     assert!(tall.ascender.unwrap() > plain.ascender.unwrap() * 1.5, "{plain:?} {tall:?}");
 }
 
-/// The Zoom menu stands beside the sample, and under it where the window is too narrow for both. A click on its caption
-/// moves the focus to it.
+/// The marks and the Zoom menu stand beside the sample, and under it where the window is too narrow for both. There a
+/// click on the caption Zoom moves the focus to its menu, and a click on a mark shows it.
 #[test]
 fn the_zoom_menu_stays_in_a_narrow_window_and_its_caption_focuses_it() {
     use craft::ui::contract::Role;
@@ -754,6 +754,10 @@ fn the_zoom_menu_stays_in_a_narrow_window_and_its_caption_focuses_it() {
     let at = p.painted("Zoom")[0].center();
     p.click_at(at);
     assert!(p.focused_role("Zoom", Role::COMBO_BOX));
+    let shown = |p: &crate::tests::panel_harness::Panel| dialog(&mut p.app(), |d| d.sample["lineCapHeight"].clone());
+    assert_eq!(shown(&p), json!(false));
+    p.click_role("Cap Height", Role::BUTTON);
+    assert_eq!(shown(&p), json!(true));
 }
 
 /// The menu of a font in the open Composite Font list renames and deletes that font. The font picked stays picked, a

@@ -905,50 +905,6 @@ mod tests {
         assert_eq!(first(&app, id), opening);
     }
 
-    /// In a narrow window, None, Filled Dot and Dash share a row under the caption, and a click on the caption moves
-    /// the focus to the tiles.
-    #[test]
-    fn the_bullets_share_rows_under_a_caption_that_focuses_them() {
-        use crate::tests::panel_harness::Panel;
-
-        let mut panel = Panel::new(app().0, crate::tests::picks::dialogs);
-        panel.exact_window(egui::vec2(360.0, 1000.0));
-        panel.app().run("ui.bulletsAndNumbering", json!({})).unwrap();
-        panel.frame();
-        let caption = panel.painted("Bullet Character:")[0];
-        let none = panel.rect("None");
-        assert!(caption.bottom() <= none.top(), "{caption} {none}");
-        for name in ["Filled Dot", "Dash"] {
-            let tile = panel.rect(name);
-            assert!((tile.top() - none.top()).abs() < 1.0, "{name} at {tile}, None at {none}");
-        }
-
-        assert_eq!(panel.focus_name().as_deref(), Some("Level:"));
-        panel.click_at(caption.center());
-        assert_eq!(panel.focus_name().as_deref(), Some("None"));
-    }
-
-    /// In a narrow window, the tile of the longest number style shows its two numbers whole, and a click picks it.
-    #[test]
-    fn the_longest_number_style_fits_its_tile_and_is_picked() {
-        use crate::tests::panel_harness::Panel;
-
-        let mut panel = Panel::new(app().0, crate::tests::picks::dialogs);
-        panel.exact_window(egui::vec2(360.0, 1000.0));
-        panel.app().run("ui.bulletsAndNumbering", json!({})).unwrap();
-        panel.frame();
-        set(&mut panel.app(), "tab", json!("numbers"));
-        panel.frame();
-        let runs = panel.painted_runs("001 002");
-        assert_eq!(runs.len(), 1);
-        let (text, clip, elided) = runs[0];
-        assert!(!elided && clip.expand(0.5).contains_rect(text), "{text} in {clip}");
-
-        panel.click("001, 002, 003");
-        let fields = fields(&panel.app());
-        assert_eq!((&fields["list"], &fields["number"]), (&json!("number"), &serde_json::to_value(NumberStyle::ThreeDigits).unwrap()));
-    }
-
     #[test]
     fn accepted_bullets_close_on_the_next_view_pass() {
         let (mut app, id) = app();

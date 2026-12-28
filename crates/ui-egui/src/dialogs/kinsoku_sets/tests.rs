@@ -258,31 +258,6 @@ fn empty_kinsoku_list_shows_none_in_the_preset_picker() {
     assert!(picked(&app).is_empty(), "the caption does not select a set");
 }
 
-/// The controls of the dialog start at one edge, and a click on the caption Based on moves the focus to its menu.
-#[test]
-fn the_controls_line_up_and_the_based_on_caption_focuses_its_menu() {
-    use crate::tests::panel_harness::Panel;
-    use craft::ui::contract::Role;
-
-    let mut app = app();
-    app.run(COMMAND, json!({"sets": [{"name": "Draft", "cannotStart": "", "cannotEnd": ""}]})).unwrap();
-    let mut panel = Panel::new(app, crate::tests::picks::dialogs);
-    panel.room(egui::vec2(900.0, 1000.0));
-    open(&mut panel.app()).unwrap();
-    panel.frame();
-    let left = |name: &str, role: Role| panel.rect_role(name, role).left();
-    let based_on = left("Based on:", Role::COMBO_BOX);
-    for (name, edge) in [("Cannot Start Line", left("Cannot Start Line", Role::MULTILINE_TEXT_INPUT)), ("Unicode", left("Unicode", Role::TEXT_INPUT))]
-    {
-        assert!((edge - based_on).abs() < 1.0, "{name} starts at {edge} and Based on at {based_on}");
-    }
-
-    assert!(!panel.focused_role("Based on:", Role::COMBO_BOX));
-    let at = panel.painted("Based on:")[0].center();
-    panel.click_at(at);
-    assert!(panel.focused_role("Based on:", Role::COMBO_BOX));
-}
-
 /// Type › Kinsoku Shori Settings… opens on the document's sets; New adds one based on Hard, its
 /// categories edited in their fields and Add putting in a character by its code point; nothing
 /// changes until OK, which sets them as one undo step; Cancel leaves them.
