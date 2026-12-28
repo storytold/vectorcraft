@@ -101,6 +101,63 @@ fn a_run_length_encoded_bmp_past_the_limit_keeps_the_places_its_codes_go_to() {
 }
 
 #[test]
+fn a_four_bit_run_length_bmp_skips_absolute_run_padding_before_the_next_band() {
+    // The first stored row ends the bottom band. Its five indices occupy three bytes and a pad byte.
+    let mut file = run_length_bmp(&[0, 5, 0x12, 0x34, 0x50, 0xff, 0, 0, 20, 0x67, 0, 1]);
+    file[28..30].copy_from_slice(&4u16.to_le_bytes());
+    file[30..34].copy_from_slice(&2u32.to_le_bytes());
+    let whole = same_in_bands(&file, "4-bit absolute run with padding");
+    assert_eq!(whole.get_pixel(4, 12).0, [5, 250, 7, 255]);
+    assert_eq!(whole.get_pixel(19, 11).0, [7, 248, 7, 255]);
+}
+
+#[test]
+fn a_bmp_with_a_cut_palette_is_refused() {
+    let mut file = run_length_bmp(&[]);
+    // The declared image data starts inside the palette, whose only two bytes could be read as END.
+    file[10..14].copy_from_slice(&54u32.to_le_bytes());
+    file.truncate(54);
+    file.extend([0, 1]);
+    assert!(raster_image(&file).err().unwrap().to_string().starts_with("Bmp: malformed data"));
+    assert!(in_bands(&file).err().unwrap().to_string().contains("too large to draw"));
+}
+
+#[test]
+fn a_sparse_run_length_encoded_bmp_of_70_000_rows_opens() {
+    let mut file = run_length_bmp(&[1, 1, 0, 1]);
+    // Two palette entries and the same codes, with one pixel in the bottom row.
+    file.drain(62..54 + 1024);
+    file[10..14].copy_from_slice(&62u32.to_le_bytes());
+    file[18..26].copy_from_slice(&[1u32, 70_000].map(u32::to_le_bytes).concat());
+    file[46..50].copy_from_slice(&2u32.to_le_bytes());
+    let read = with_free(Some(1 << 40), None, || raster_image(&file)).unwrap();
+    assert_eq!((read.width, read.height), (1, 70_000));
+    let shown = pixels(&read);
+    assert_eq!(shown.dimensions(), (1, 70_000));
+    assert_eq!(shown.get_pixel(0, 69_999).0, [1, 254, 7, 255]);
+    let mut empty = shown.pixels().take(69_999);
+    assert_eq!(empty.len(), 69_999);
+    assert!(empty.all(|p| p.0 == [0, 0, 0, 255]));
+}
+
+#[test]
+fn a_run_length_encoded_bmp_clips_only_overlong_repeated_8_bit_runs() {
+    let file = run_length_bmp(&[21, 5, 0, 2, 0, 0, 0, 1]);
+    let whole = same_in_bands(&file, "overlong 8-bit run");
+    assert_eq!(whole.get_pixel(19, 12).0, [5, 250, 7, 255]);
+    assert_eq!(whole.get_pixel(19, 11).0, [0, 0, 0, 255]);
+
+    let mut four = file;
+    four[28..30].copy_from_slice(&4u16.to_le_bytes());
+    four[30..34].copy_from_slice(&2u32.to_le_bytes());
+    let absolute = run_length_bmp(&[vec![0, 21], vec![5; 22], vec![0, 1]].concat());
+    for invalid in [four, absolute] {
+        assert!(raster_image(&invalid).err().unwrap().to_string().contains("Corrupt RLE data"));
+        assert_eq!(in_bands(&invalid).err().unwrap().to_string(), super::bmpread::BAD_DATA);
+    }
+}
+
+#[test]
 fn a_run_length_encoded_bmp_with_damaged_data_is_an_error_in_bands() {
     let codes = codes();
     // The last code goes past the last row, a row has more pixels than the image is wide before a code goes
@@ -198,6 +255,21 @@ fn a_pcx_file_past_the_limit_opens_a_band_of_rows_at_a_time() {
     assert!(in_bands(&file[..file.len() - 1]).is_err(), "the palette is cut short");
 }
 
+#[test]
+fn an_in_memory_pcx_can_be_canceled_after_its_first_band() {
+    let file = pcx(false);
+    let whole = same_in_bands(&file, "PCX");
+    let mut bands = super::pcxread::Bands::new(Source::Borrowed(&file)).unwrap();
+    let mut out = [0; LIMIT as usize];
+    let token = CancelToken::new();
+    scope(&token, None, || {
+        bands.read(&mut out).unwrap();
+        assert_eq!(&out, &whole.as_raw()[..out.len()]);
+        token.cancel();
+        assert!(matches!(bands.read(&mut out), Err(EngineError::Cancelled)));
+    });
+}
+
 /// A Pixar picture of 7 × 5 RGBA tiles, whose rows are not those of the bands, stored in the opposite order
 /// to that of the picture. The tile in the middle isn't stored.
 fn pixar(dumped: bool) -> Vec<u8> {
@@ -240,6 +312,38 @@ fn a_pixar_picture_past_the_limit_opens_a_band_of_rows_at_a_time() {
     }
     let file = pixar(false);
     assert!(in_bands(&file[..file.len() - 1]).is_err(), "the last tile is cut short");
+}
+
+#[test]
+fn a_pixar_tile_resumes_at_a_disk_block_marker_after_a_band() {
+    let mut file = vec![0x80, 0xe8, 0, 0];
+    file.resize(416, 0);
+    file.extend([H, W, H, W, 15, 0, 64, 1].map(u16::to_le_bytes).concat());
+    file.resize(512, 0);
+    file.extend([520u32, 56 + 7 * u32::from(H - 3)].map(u32::to_le_bytes).concat());
+    for row in 0..H as u8 {
+        if row == 3 {
+            file.extend([0, 0]);
+            file.resize(576, 0xff);
+        }
+        file.extend([0, 0x20, (W - 1) as u8, row, 7, 9, 255]);
+    }
+    let whole = same_in_bands(&file, "Pixar with a disk block marker");
+    assert_eq!([whole.get_pixel(19, 2).0, whole.get_pixel(19, 3).0], [[2, 7, 9, 255], [3, 7, 9, 255]]);
+}
+
+#[test]
+fn a_pixar_picture_with_a_zero_tile_side_has_a_damaged_header() {
+    for at in [420, 422] {
+        let mut file = pixar(true);
+        file[at..at + 2].fill(0);
+        let damaged = super::pxrread::DAMAGED;
+        assert_eq!(raster_image(&file).err().unwrap().to_string(), damaged);
+        let read = with_free(Some(0), None, || with_max_raster_alloc(LIMIT, || raster_image(&file)));
+        assert_eq!(read.err().unwrap().to_string(), damaged);
+        let bands = with_free(Some(0), None, || super::pxrread::Bands::new(Source::Borrowed(&file)));
+        assert_eq!(bands.err().unwrap().to_string(), damaged);
+    }
 }
 
 /// The decoder takes a BMP file stored from the bottom of at most 65,535 rows.
@@ -353,13 +457,28 @@ fn finding_the_bands_of_a_file_can_be_canceled() {
     let token = CancelToken::new();
     token.cancel();
     let (palette, tiles) = (pcx(true), pixar(true));
+    let bmp = run_length_bmp(&[0, 1]);
+    let targa = [targa(10, 16, 1), packets(|i| color(i).to_vec())].concat();
+    let size = (u32::from(W), u32::from(H));
+    let bands: Vec<_> = super::by_rows::bands(size.1, 3).collect();
     let canceled = |e: Option<EngineError>| assert!(matches!(e, Some(EngineError::Cancelled)), "{e:?}");
     scope(&token, None, || {
         with_free(Some(1 << 40), None, || {
+            canceled(super::bmpread::Bands::new(Source::Borrowed(&bmp), size, &bands).err());
+            canceled(super::tgaread::Bands::new(Source::Borrowed(&targa), size, &bands).err());
             canceled(super::pcxread::Bands::new(Source::Borrowed(&palette)).err());
             canceled(super::pxrread::Bands::new(Source::Borrowed(&tiles)).err());
         });
     });
+}
+
+#[test]
+fn an_image_with_a_row_past_the_limit_is_refused() {
+    let limit = u64::from(W) * 4 - 1;
+    for (what, file) in files() {
+        let read = with_free(Some(1 << 40), None, || with_max_raster_alloc(limit, || raster_image(&file)));
+        assert!(read.err().unwrap().to_string().starts_with("an image of 20 × 13 pixels is too large to draw"), "{what}");
+    }
 }
 
 /// An image read for its pixels within a number of bytes has to be whole, and so does one whose file is
@@ -379,14 +498,14 @@ fn a_finite_budget_or_a_short_file_still_refuses_the_image() {
     assert!(refused(in_bands(&file)).contains("too large to draw"));
 }
 
-/// A 40 × 24 RGB TIFF in strips of eight rows, with another resolution across than down.
-fn turned_tiff(orientation: u16) -> Vec<u8> {
+/// An RGB TIFF in strips of eight rows, with a different resolution across than down.
+fn turned_tiff(width: u32, height: u32, orientation: u16) -> Vec<u8> {
     use tiff::encoder::{Rational, TiffEncoder, colortype::RGB8};
     use tiff::tags::{ResolutionUnit, Tag};
-    let img = image::RgbImage::from_fn(40, 24, |x, y| image::Rgb([(x * 6) as u8, (y * 10) as u8, (x + y) as u8]));
+    let img = image::RgbImage::from_fn(width, height, |x, y| image::Rgb([(x * 6) as u8, (y * 10) as u8, (x + y) as u8]));
     let mut file = std::io::Cursor::new(Vec::new());
     let mut encoder = TiffEncoder::new(&mut file).unwrap();
-    let mut image = encoder.new_image::<RGB8>(40, 24).unwrap();
+    let mut image = encoder.new_image::<RGB8>(width, height).unwrap();
     image.rows_per_strip(8).unwrap();
     image.resolution_unit(ResolutionUnit::Inch);
     image.x_resolution(Rational { n: 300, d: 1 });
@@ -401,7 +520,7 @@ fn turned_tiff(orientation: u16) -> Vec<u8> {
 fn a_turned_tiff_past_the_limit_is_stored_as_it_is_shown() {
     let open = |file: &[u8], disk| with_free(Some(1 << 40), Some(disk), || with_max_raster_alloc(1_000, || raster_image(file)));
     for orientation in 1..=8 {
-        let file = turned_tiff(orientation);
+        let file = turned_tiff(40, 24, orientation);
         let (parts, whole) = (open(&file, 1 << 40).unwrap(), raster_image(&file).unwrap());
         let (size, ppi) = if orientation < 5 { ((40, 24), (300.0, 150.0)) } else { ((24, 40), (150.0, 300.0)) };
         assert_eq!((parts.width, parts.height, parts.ppi), (size.0, size.1, Some(ppi)), "orientation {orientation}");
@@ -410,4 +529,37 @@ fn a_turned_tiff_past_the_limit_is_stored_as_it_is_shown() {
         let full = open(&file, 2_879).err().map(|e| e.to_string());
         assert_eq!(full, (orientation > 2).then(|| SourceError::Disk.to_string()), "orientation {orientation}");
     }
+}
+
+#[test]
+fn a_tiff_whose_turned_row_is_past_the_limit_is_refused_before_using_disk() {
+    // Each strip takes up to 96 bytes, and a turned row takes 300.
+    let upright = same_in_bands(&turned_tiff(4, 100, 1), "TIFF with narrow strips");
+    let file = turned_tiff(4, 100, 6);
+    let whole = pixels(&raster_image(&file).unwrap());
+    assert_eq!(whole.get_pixel(99, 3).0, [18, 0, 3, 255]);
+    assert_eq!(whole, image::imageops::rotate90(&upright));
+    let refused = with_free(Some(1 << 40), Some(0), || with_max_raster_alloc(LIMIT, || raster_image(&file)));
+    assert_eq!(refused.err().unwrap().to_string(), vectorcraft_doc::too_large_to_draw(4, 100, 3, LIMIT));
+}
+
+/// The last eight rows of a TIFF turned clockwise are the leftmost eight columns of its image.
+#[test]
+fn a_turned_tiff_past_the_limit_leaves_its_missing_strip_empty() {
+    let mut file = turned_tiff(40, 24, 6);
+    let whole = pixels(&raster_image(&file).unwrap());
+    let mut decoder = tiff::decoder::Decoder::new(std::io::Cursor::new(file.as_slice())).unwrap();
+    let offsets = decoder.get_tag_u32_vec(tiff::tags::Tag::StripOffsets).unwrap();
+    assert_eq!(offsets.len(), 3);
+    let table = offsets.iter().flat_map(|at| at.to_le_bytes()).collect::<Vec<_>>();
+    let at = file.windows(table.len()).position(|bytes| bytes == table.as_slice()).unwrap() + 8;
+    file[at..at + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+
+    let read = with_free(Some(1 << 40), Some(1 << 40), || with_max_raster_alloc(1_000, || raster_image(&file))).unwrap();
+    assert_eq!(read.note.as_deref(), Some(super::large_tiff::CUT_SHORT));
+    let shown = pixels(&read);
+    assert_eq!(shown.dimensions(), (24, 40));
+    let expected = image::RgbaImage::from_fn(24, 40, |x, y| if x < 8 { image::Rgba([0, 0, 0, 255]) } else { *whole.get_pixel(x, y) });
+    assert_ne!(whole.get_pixel(0, 0), expected.get_pixel(0, 0));
+    assert!(shown == expected);
 }

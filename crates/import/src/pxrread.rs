@@ -38,7 +38,7 @@ const TRUNCATED: &str = "the Pixar file is cut short";
 
 /// The message for a header whose sizes, channels, storage mode or alpha mode the format doesn't
 /// define.
-const DAMAGED: &str = "the Pixar file's header is damaged";
+pub(super) const DAMAGED: &str = "the Pixar file's header is damaged";
 
 /// The message for a tile pointer into the header or the tile pointer table, and for encoded tile
 /// data with a packet the format doesn't define, or one that runs past the end of its scan line.
@@ -130,11 +130,12 @@ fn bytes_at<'b>(bytes: &'b mut Window<'_>, at: u64, len: usize) -> Result<&'b [u
 /// The pixels of Pixar picture `file`, which [`is_pxr`] accepts, refused when they take more
 /// than `max_alloc` bytes as RGBA before anything is decoded.
 pub(super) fn decode(file: Source<'_>, max_alloc: u64) -> Result<image::RgbaImage> {
-    let (w, h) = size(file)?;
+    let header = Header::read(file)?;
+    let (w, h) = (header.w as u32, header.h as u32);
     if u64::from(w) * u64::from(h) * 4 > max_alloc {
         return Err(err(format!("an image of {w} × {h} pixels is too large to draw")));
     }
-    let mut picture = Picture::new(file)?;
+    let mut picture = Picture::new(file, header)?;
     let mut img = image::RgbaImage::from_pixel(w, h, image::Rgba(picture.layout.empty()));
     let mut tiles = std::mem::take(&mut picture.tiles);
     tiles.sort_unstable();
@@ -148,10 +149,39 @@ pub(super) fn decode(file: Source<'_>, max_alloc: u64) -> Result<image::RgbaImag
 
 /// The width and height that the header of `file` gives, neither of them 0.
 pub(super) fn size(file: Source<'_>) -> Result<(u32, u32)> {
-    let head = file.head().get(..HEADER).ok_or_else(|| err(TRUNCATED))?;
-    let le = |at: usize| u32::from(u16::from_le_bytes([head[at], head[at + 1]]));
-    let (w, h) = (le(418), le(416));
-    if w == 0 || h == 0 { Err(err(DAMAGED)) } else { Ok((w, h)) }
+    let header = Header::read(file)?;
+    Ok((header.w as u32, header.h as u32))
+}
+
+/// The geometry and encoding of a Pixar picture.
+struct Header {
+    w: usize,
+    h: usize,
+    tile_w: usize,
+    tile_h: usize,
+    format: u16,
+    storage: u16,
+    block: u16,
+    alpha_mode: u16,
+}
+
+impl Header {
+    /// Reads the picture and tile sizes and checks the channel, storage and alpha fields.
+    fn read(file: Source<'_>) -> Result<Self> {
+        let head = file.head().get(..HEADER).ok_or_else(|| err(TRUNCATED))?;
+        let le = |at: usize| u16::from_le_bytes([head[at], head[at + 1]]);
+        let [h, w, tile_h, tile_w] = [416, 418, 420, 422].map(|at| usize::from(le(at)));
+        let (format, storage, block, alpha_mode) = (le(424), le(426), le(428), le(430));
+        if w == 0 || h == 0 || tile_w == 0 || tile_h == 0 || format == 0 || format > 15 || storage > 3 || alpha_mode > 1 {
+            return Err(err(DAMAGED));
+        }
+        Ok(Self { w, h, tile_w, tile_h, format, storage, block, alpha_mode })
+    }
+
+    /// The number of entries in the tile pointer table.
+    fn tile_count(&self) -> u64 {
+        self.w.div_ceil(self.tile_w) as u64 * self.h.div_ceil(self.tile_h) as u64
+    }
 }
 
 /// A Pixar picture file whose header and tile pointer table are read.
@@ -178,27 +208,14 @@ struct Encoded {
 }
 
 impl<'a> Picture<'a> {
-    fn new(file: Source<'a>) -> Result<Self> {
-        let head = file.head().get(..HEADER).ok_or_else(|| err(TRUNCATED))?;
-        let le = |at: usize| u16::from_le_bytes([head[at], head[at + 1]]);
-        let (h, w, tile_h, tile_w) = (le(416), le(418), le(420), le(422));
-        let (format, storage, block, alpha_mode) = (le(424), le(426), le(428), le(430));
-        // Sizes must be positive; the format field holds only the four channel bits; the storage modes
-        // are 0 to 3 and the alpha modes 0 and 1.
-        if w == 0 || h == 0 || tile_w == 0 || tile_h == 0 {
-            return Err(err(DAMAGED));
-        }
-        if format == 0 || format > 15 || storage > 3 || alpha_mode > 1 {
-            return Err(err(DAMAGED));
-        }
-        let (w, h, tile_w, tile_h) = (usize::from(w), usize::from(h), usize::from(tile_w), usize::from(tile_h));
+    fn new(file: Source<'a>, header: Header) -> Result<Self> {
+        let Header { w, h, tile_w, tile_h, format, storage, block, alpha_mode } = header;
         let stored: Vec<usize> = CHANNELS.iter().enumerate().filter(|(_, bit)| format & **bit != 0).map(|(i, _)| i).collect();
         let wide = storage % 2 == 1;
         let layout =
             Layout { gray: only_red(format), matted: alpha_mode == 0, alpha: format & 1 != 0, sample: if wide { 2 } else { 1 }, wide, stored };
         let mut bytes = Window::new(file);
-        // Both counts are at most 65,535.
-        let tiles = tile_table(&mut bytes, w.div_ceil(tile_w) as u64 * h.div_ceil(tile_h) as u64)?;
+        let tiles = tile_table(&mut bytes, header.tile_count())?;
         let encoded = (storage < 2).then_some(Encoded { block: u64::from(block), left: file.len() });
         Ok(Self { bytes, layout, w, h, tile_w, tile_h, encoded, tiles })
     }
@@ -243,13 +260,12 @@ impl<'a> Bands<'a> {
     /// Those of Pixar picture `file`, which [`is_pxr`] accepts. The free memory has to hold the list of its
     /// tiles.
     pub(super) fn new(file: Source<'a>) -> Result<Self> {
-        let (w, h) = size(file)?;
-        let side = |at: usize| file.head().get(at..at + 2).map_or(1, |b| u32::from(u16::from_le_bytes([b[0], b[1]])).max(1));
-        let table = u64::from(w.div_ceil(side(422))) * u64::from(h.div_ceil(side(420))) * 8;
+        let header = Header::read(file)?;
+        let table = header.tile_count() * 8;
         // The list takes up to twice the table, and its old half once more while it grows. A file shorter
         // than its table is refused.
         need_memory(table.min(file.len()) * 3)?;
-        Ok(Self { picture: Picture::new(file)?, row: 0, tiles: 0..0, places: vec![] })
+        Ok(Self { picture: Picture::new(file, header)?, row: 0, tiles: 0..0, places: vec![] })
     }
 
     /// The RGBA pixels of the rows `ys`, which follow those of the last call.

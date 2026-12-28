@@ -155,8 +155,9 @@ pub fn is_raster_image(bytes: &[u8]) -> bool {
 /// as RGBA, need more than [`raster_allowance`] is refused as too large to draw, except that a gray or
 /// RGB TIFF is then read a group of strips or rows of tiles at a time ([`super::large_tiff::image`]),
 /// and a BMP, Targa, PCX or Pixar file a band of rows at a time ([`super::by_rows::image`]).
-/// A gray or RGB TIFF whose file ends before its last strips or tiles leaves them empty, with a
-/// [`RasterImage::note`].
+/// When the TIFF reader can recover part of the image, it leaves the missing strips or tiles empty
+/// and reports a warning in [`RasterImage::note`].
+/// A file whose reader needs the missing data, such as a Group 3 fax TIFF, returns an error.
 /// A TIFF with more strips or tiles than the decoder can count
 /// ([`vectorcraft_doc::cmyk::oversized_tiff`]) is refused as too large to draw. JPEG XL images are
 /// read with [`jxlread`] and stored as PNG, with the ICC profile their colors are left in.

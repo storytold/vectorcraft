@@ -361,8 +361,12 @@ struct Packed<'a> {
 impl Packed<'_> {
     /// Fills `out` with the next bytes of the image data.
     fn unpack(&mut self, out: &mut [u8]) -> Result<()> {
-        let mut filled = 0;
+        let (mut filled, mut codes) = (0, 0u64);
         while let Some(rest) = out.get_mut(filled..).filter(|rest| !rest.is_empty()) {
+            if codes.is_multiple_of(CHECK_EVERY) {
+                cancel::check()?;
+            }
+            codes += 1;
             if self.run == 0 {
                 let b = self.byte()?;
                 (self.run, self.value) = if b & 0xc0 == 0xc0 { (usize::from(b & 0x3f), self.byte()?) } else { (1, b) };

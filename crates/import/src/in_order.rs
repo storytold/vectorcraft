@@ -76,24 +76,34 @@ pub(crate) fn read(kind: Kind, file: Source<'_>, most: u64) -> Result<RasterImag
     }
 }
 
-/// The size of the image of `file`, which is of the format `kind`, what a decoder gives for a pixel, and
-/// the bytes that the whole image takes to decode, as its pixels are stored or as RGBA. `None` for a file
-/// whose header the decoder refuses.
-fn extent(kind: Kind, file: Source<'_>) -> Result<Option<((u32, u32), ColorType, u64)>> {
+/// The dimensions and decoded size of an image.
+struct Extent {
+    /// The width and height in pixels.
+    size: (u32, u32),
+    /// The color type the decoder gives for a pixel.
+    color: ColorType,
+    /// The bytes the whole image takes to decode, including its RGBA pixels if they take more.
+    bytes: u64,
+}
+
+/// The extent of `file`, which is of the format `kind`. `None` for a file whose header the decoder
+/// refuses.
+fn extent(kind: Kind, file: Source<'_>) -> Result<Option<Extent>> {
     let of = |(w, h): (u32, u32), color: ColorType| {
         let pixels = u64::from(w) * u64::from(h);
-        ((w, h), color, pixels.saturating_mul(u64::from(color.bytes_per_pixel()).max(4)))
+        Extent { size: (w, h), color, bytes: pixels.saturating_mul(u64::from(color.bytes_per_pixel()).max(4)) }
     };
     Ok(match kind {
         Kind::Bmp => bmpread::one_row(file).and_then(|(height, row)| {
-            let decoder = BmpDecoder::new(BufReader::with_capacity(BUFFER, row)).ok()?;
+            let decoder = BmpDecoder::new(row).ok()?;
             Some(of((decoder.dimensions().0, height), decoder.color_type()))
         }),
         Kind::Targa => TgaDecoder::new(bytes_of(file)).ok().map(|decoder| of(decoder.dimensions(), decoder.color_type())),
         Kind::Pcx => {
             let (size, unpacked) = pcxread::size(file)?;
-            let (size, color, bytes) = of(size, ColorType::Rgba8);
-            Some((size, color, bytes.max(unpacked)))
+            let mut extent = of(size, ColorType::Rgba8);
+            extent.bytes = extent.bytes.max(unpacked);
+            Some(extent)
         }
         Kind::Pixar => Some(of(pxrread::size(file)?, ColorType::Rgba8)),
     })
@@ -104,13 +114,17 @@ fn extent(kind: Kind, file: Source<'_>) -> Result<Option<((u32, u32), ColorType,
 /// the decoder takes. The limit then holds for each band, and the free memory has to hold a band and
 /// the PNG.
 ///
-/// `None` for an image within the allowance, for a file too short for the size it declares, for one whose
-/// header the decoder refuses, and when the free memory isn't known.
+/// `None` for an image within the allowance or with a row past it, for a file too short for the size it
+/// declares or whose header the decoder refuses, and when the free memory isn't known.
 fn past_allowance(kind: Kind, file: Source<'_>, ppi: Option<(f64, f64)>, allowance: u64) -> Result<Option<RasterImage>> {
-    let Some(((width, height), color, bytes)) = extent(kind, file)? else { return Ok(None) };
+    let Some(Extent { size: (width, height), color, bytes }) = extent(kind, file)? else { return Ok(None) };
     let within = bytes <= allowance && !(kind == Kind::Bmp && height > BMP_ROWS && !bmpread::is_top_down(file.head()));
     let pixels = u64::from(width) * u64::from(height);
-    if pixels == 0 || within || free_memory().is_none() || !length_reads_in_parts(file.len(), pixels) {
+    if pixels == 0 || within || u64::from(width) * 4 > allowance || free_memory().is_none() {
+        return Ok(None);
+    }
+    let unbacked = if kind == Kind::Bmp && bmpread::is_run_length_encoded(file.head()) { UNBACKED / u64::from(color.bytes_per_pixel()) } else { 0 };
+    if !length_reads_in_parts(file.len(), pixels.saturating_sub(unbacked)) {
         return Ok(None);
     }
     vectorcraft_doc::decode::note_decode();

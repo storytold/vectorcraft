@@ -3,7 +3,7 @@
 //! uncompressed image data have one length. Run-length encoded image data is read once from start to end
 //! to find where each band starts. The file is untrusted: every read is checked.
 
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io::{self, Cursor, Read, Seek, SeekFrom};
 use std::ops::Range;
 
 use vectorcraft_doc::cancel;
@@ -22,7 +22,7 @@ const HEADERS: usize = 14 + 124 + 12 + 1024;
 const TRUNCATED: &str = "the BMP file is cut short";
 
 /// The message for run-length encoded image data that goes past the image's edges.
-const BAD_DATA: &str = "the BMP file's image data is damaged";
+pub(super) const BAD_DATA: &str = "the BMP file's image data is damaged";
 
 /// The code that ends run-length encoded image data and leaves the rest of the image unwritten.
 const END: [u8; 2] = [0, 1];
@@ -79,12 +79,21 @@ impl Headers {
     }
 }
 
-/// The height that BMP file `file` gives, and the file as one row without image data: the decoder reads
-/// from its headers what a pixel holds, whatever the height is. `None` for a height that isn't valid.
-pub(super) fn one_row(file: Source<'_>) -> Option<(u32, BandFile<'_>)> {
-    let headers = Headers::of(file.head());
-    let height = if headers.core { short(file.head(), 20)? } else { long(file.head(), 22)?.cast_signed().checked_abs()?.cast_unsigned() };
-    Some((height, BandFile { file, head: headers.with_rows(1), data: 0..0, at: 0 }))
+/// The height that BMP file `file` gives, and its first bytes with the height set to one row. The
+/// decoder reads the original headers, masks and palette. `None` for a height that isn't valid.
+pub(super) fn one_row(file: Source<'_>) -> Option<(u32, Cursor<Vec<u8>>)> {
+    let head = file.head();
+    let mut bytes = head[..head.len().min(HEADERS)].to_vec();
+    let height = if long(head, 14) == Some(12) {
+        put(&mut bytes, 20, &1u16.to_le_bytes());
+        short(head, 20)?
+    } else {
+        let height = long(head, 22)?.cast_signed();
+        let one = if height < 0 { -1i32 } else { 1 };
+        put(&mut bytes, 22, &one.to_le_bytes());
+        height.checked_abs()?.cast_unsigned()
+    };
+    Some((height, Cursor::new(bytes)))
 }
 
 /// A BMP file whose rows are read a band at a time.
@@ -148,7 +157,14 @@ fn run_length_parts(bytes: &mut Window<'_>, mut at: u64, (width, height): (u32, 
     let mut parts: Vec<Part> = Vec::new();
     let mut open = Part { before: vec![], data: at..at };
     let (mut row, mut x) = (0, 0u64);
-    while row < height {
+    let width = u64::from(width);
+    for codes in 0u64.. {
+        if row >= height {
+            break;
+        }
+        if codes.is_multiple_of(1 << 16) {
+            cancel::check()?;
+        }
         let start = at;
         let code: [u8; 2] = bytes.array(at)?.ok_or_else(|| err(TRUNCATED))?;
         at += 2;
@@ -163,7 +179,7 @@ fn run_length_parts(bytes: &mut Window<'_>, mut at: u64, (width, height): (u32, 
                 let [right, down] = bytes.array(at)?.ok_or_else(|| err(TRUNCATED))?;
                 at += 2;
                 x += u64::from(right);
-                if down > 0 && u32::from(down) >= height - row {
+                if ((right != 0 || down != 0) && x > width) || u32::from(down) >= height - row {
                     return Err(err(BAD_DATA));
                 }
                 (u32::from(down), start)
@@ -172,23 +188,29 @@ fn run_length_parts(bytes: &mut Window<'_>, mut at: u64, (width, height): (u32, 
                 let len = if four { u64::from(n).div_ceil(2) } else { u64::from(n) };
                 at += len.next_multiple_of(2);
                 x += u64::from(n);
+                if x > width {
+                    return Err(err(BAD_DATA));
+                }
                 (0, start)
             }
             [n, _] => {
                 x += u64::from(n);
+                // The decoder clips repeated 8-bit runs to the row.
+                if four && x > width {
+                    return Err(err(BAD_DATA));
+                }
                 (0, start)
             }
         };
         if down == 0 {
             continue;
         }
-        cancel::check()?;
         row += down;
         while let Some(first) = firsts.get(parts.len() + 1).copied().filter(|first| *first <= row) {
             open.data.end = end.max(open.data.start);
             let past = firsts.get(parts.len() + 2).is_some_and(|next| *next <= row);
             // A code can go past all of a band.
-            let before = if past { vec![] } else { go_to(x, row - first, width)? };
+            let before = if past { vec![] } else { go_to(x, row - first) };
             parts.push(std::mem::replace(&mut open, Part { before, data: at..at }));
         }
     }
@@ -198,16 +220,12 @@ fn run_length_parts(bytes: &mut Window<'_>, mut at: u64, (width, height): (u32, 
     Ok(parts)
 }
 
-/// The codes that go from the start of a band to pixel `x` of its row `row`, in an image `width` pixels
-/// wide.
-fn go_to(x: u64, row: u32, width: u32) -> Result<Vec<u8>> {
-    if x > u64::from(width) {
-        return Err(err(BAD_DATA));
-    }
+/// The codes that go from the start of a band to pixel `x` of its row `row`.
+fn go_to(x: u64, row: u32) -> Vec<u8> {
     let steps = |total: u64| (0..total.div_ceil(255)).map(move |i| (total - i * 255).min(255) as u8);
     let mut codes: Vec<u8> = steps(x).flat_map(|right| [0, 2, right, 0]).collect();
     codes.extend(steps(u64::from(row)).flat_map(|down| [0, 2, 0, down]));
-    Ok(codes)
+    codes
 }
 
 /// A band of a BMP file as a file of its own: its headers and codes, its part of the file's image data, and

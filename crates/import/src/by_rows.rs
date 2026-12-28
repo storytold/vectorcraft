@@ -24,7 +24,9 @@ const COPIES: u64 = 5;
 
 /// Why reading stopped.
 pub(super) enum Stop {
+    /// The codec could not decode the pixels or write the PNG.
     Codec(CodecError),
+    /// Reading a band, checking the available space or checking for cancellation failed.
     Read(EngineError),
 }
 
@@ -55,9 +57,8 @@ impl From<Stop> for EngineError {
     }
 }
 
-/// The rows in each band of an image `width` pixels wide, of about [`BAND_BYTES`] and at most
-/// `allowance` bytes as RGBA. The count is at least one and at most 65,535, the most rows the BMP
-/// decoder takes from the bottom or a Targa header can hold.
+/// The rows in each band of an image `width` pixels wide. The count targets [`BAND_BYTES`] as RGBA
+/// within `allowance` and is clamped to 1 through 65,535. The caller checks that one row fits.
 pub(super) fn band_rows(width: u32, allowance: u64) -> u32 {
     let row = u64::from(width.max(1)) * 4;
     (BAND_BYTES.min(allowance) / row).clamp(1, u64::from(u16::MAX)) as u32
@@ -79,7 +80,8 @@ pub(super) fn bands(height: u32, band: u32) -> impl Iterator<Item = Range<u32>> 
 }
 
 /// The image of `rows`, whose samples `read` gives for each of its [`bands`] of `band` rows. The free
-/// memory has to hold `room` bytes before each band, and the PNG at the end.
+/// memory has to hold `room` bytes before the PNG writer starts and before each band, and the PNG at
+/// the end.
 pub(super) fn image(
     rows: Rows,
     icc: Option<Vec<u8>>,
@@ -87,6 +89,7 @@ pub(super) fn image(
     (band, room): (u32, u64),
     mut read: impl FnMut(Range<u32>) -> Result<Vec<u8>>,
 ) -> Result<RasterImage> {
+    need_memory(room)?;
     let png = png_from_bands::<Stop>(rows, icc, |push| {
         for ys in bands(rows.height, band) {
             cancel::check()?;
