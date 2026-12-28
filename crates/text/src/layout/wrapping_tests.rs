@@ -148,7 +148,8 @@ fn composition_trim_stays_along_the_line_when_a_character_rotates() {
             glyph.bshift = 4.0;
             glyph.kern_shift = 3.0;
             glyph.rotation = rotation;
-            glyph.turn = (rotation != 0.0).then_some(crate::shape::Turn { cell: 15.0, own: 10.0, up: 6.0, width: 30.0 });
+            let turn = crate::shape::Turn { cell: 15.0, own: 10.0, up: 6.0, rise: 0.0, width: 30.0, along: 0.5, follows: false };
+            glyph.turn = (rotation != 0.0).then_some(turn);
             glyph.lead = lead;
             let mut cx = Ctx {
                 on_path: angle != 0.0,

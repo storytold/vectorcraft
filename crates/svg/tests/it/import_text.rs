@@ -1213,6 +1213,22 @@ fn rotated_rtl_text_keeps_its_drawn_pens() {
     assert!(flat.iter().zip(&turned).all(|(a, b)| a.distance(*b) < 0.01), "{flat:?} vs {turned:?}");
 }
 
+/// A soft hyphen takes no spacing: the letters beside it stay in place when the text turns.
+#[test]
+fn rotated_text_with_a_soft_hyphen_keeps_its_drawn_pens() {
+    let pens = |turns: &str| {
+        let d = open(&format!(r#"<text x="10" y="50" font-size="18" {turns}>co&#xad;operate</text>"#));
+        let t = only_text(&d);
+        assert_eq!(t.plain_text(), "co\u{ad}operate");
+        let lay = layout(FontDb::global(), t);
+        lay.glyphs.iter().filter(|g| g.byte != 2).map(|g| t.xf * (g.xf * g.pivot)).collect::<Vec<_>>()
+    };
+    let flat = pens("");
+    let turned = pens(r#"rotate="180""#);
+    assert_eq!((flat.len(), turned.len()), (9, 9));
+    assert!(flat.iter().zip(&turned).all(|(a, b)| a.distance(*b) < 0.01), "{flat:?} vs {turned:?}");
+}
+
 #[test]
 fn rotated_text_on_a_straight_path_keeps_its_drawn_pens() {
     let pens = |turns: &str| {
