@@ -34,13 +34,15 @@ fn spent(src: &str, failed: bool) -> u64 {
 #[test]
 fn the_circles_of_a_round_gradient_count_whole() {
     for paint in ["shfill", "<< /PatternType 2 /Shading 3 -1 roll >> matrix makepattern setpattern 0 0 100 100 rectfill"] {
-        let ops = |coords: &str| {
+        let ops = |extend: &str| {
             let function = "<< /FunctionType 2 /Domain [0 1] /C0 [0] /C1 [1] /N 1 >>";
-            spent(&format!("<< /ShadingType 3 /ColorSpace /DeviceGray /Coords [{coords}] /Function {function} >> {paint} false"), false)
+            let circles = "/Coords [-100000000000 50 100000000020 -100000000000 50 100000000050]";
+            spent(&format!("<< /ShadingType 3 /ColorSpace /DeviceGray {circles} /Extend [{extend}] /Function {function} >> {paint} false"), false)
         };
-        // Each of the large circles has about 100 pieces, a few of them near the page.
-        let (small, large) = (ops("50 50 10 50 50 30"), ops("-100000000000 50 100000000020 -100000000000 50 100000000050"));
-        assert!(large > small + 150, "{paint}: {small}, {large}");
+        // Extended at both ends, nothing bounds it. Each of the circles has 102 pieces, a few of
+        // them near the page.
+        let (whole, ring) = (ops("true true"), ops("false false"));
+        assert!(ring >= whole + 200, "{paint}: {whole}, {ring}");
     }
 }
 
