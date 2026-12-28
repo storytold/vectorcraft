@@ -1296,7 +1296,7 @@ impl Writer<'_> {
         let mut names = BTreeSet::new();
         for item in &ap.items {
             if let Paint::Pattern { pattern, xf } = item.paint() {
-                if !self.pattern_writable(pattern) || !self.pattern_matrix(pattern, *xf).is_some_and(written_places) {
+                if !self.pattern_writable(pattern) || !self.pattern_matrix(pattern, *xf).is_some_and(written_inverts) {
                     return false;
                 }
                 names.insert(pattern.as_str());
