@@ -480,14 +480,20 @@ A click on a chip runs `paint.setFill {swatch}` (`{none: true}` for None) and a 
 Shift+F10 (or the Menu key off macOS) on the focused chip, or a screen reader's context menu action runs `paint.setStroke`, both
 with `focus: false`, so the active proxy stays as it was.
 
-Fonts panel (`window.panel {panel: "fonts"}`, desktop only): its Browse tab searches the online fonts of a list that
-ships with the app, and its Installed tab lists the installed ones. Type selected in the document is the preview text.
+The Fonts panel (`window.panel {panel: "fonts"}`, desktop only) has a Browse tab that searches the font list on this
+computer. The list starts as the one that ships with the app and reflects updates and sources added in Font Sources.
+The Installed tab lists installed fonts. Type selected in the document is the preview text.
 Install downloads a family into the font store the Craft apps share, and the font is then in the font menus. Install also
 copies it into the operating system's font folder for other apps, unless its menu's choice for Craft apps only is
 picked. Apply runs `text.setStyle` (`text.setRangeStyle` while the Type tool edits text) as one undo step, or
 `text.newTypeStyle` when no type is selected. No font downloads until the person has allowed downloads, and opening and
 searching the panel makes no request unless the font store's settings name a preview service. A click the control channel
 injects cannot allow downloads, install fonts or remove them.
+Font Sources… in the panel menu (`ui.fonts.sources`) opens a dialog with the built-in font sources and the ones the
+person added. The person adds one by the `https` address of its index, removes one or updates the font list there, and
+the Fonts panel and the Missing Fonts dialog use the new list. The Retype panel looks its similar fonts up in it too, in
+the built-in sources only. The dialog has no fields for
+`ui.dialog.set`, and an injected click or key cannot add, remove or update a source.
 
 Color Themes panel (`window.panel {panel: "colorThemes"}`): its Create tab makes a theme on a harmony wheel and its
 My Themes tab lists the saved themes; every action runs a command (`colorTheme.save`, `colorTheme.delete`,
@@ -1091,9 +1097,11 @@ Fonts is refused while a font download runs. `ui.dialog.cancel` (Close) closes i
 After Find Fonts or Close, the dialog doesn't open again for that open.
 
 In the desktop app the dialog also downloads missing fonts into the font store the Craft apps share. These rules are
-VectorCraft's own. It looks each missing font up in the font list built into the app, by its exact family and style or
-its PostScript name, and offers no similar family. The lookup makes no network request. The `downloadable` field
-lists `[{family, style, source, license, size}]`, with `size` in bytes. `downloadAccess` is `on`, `notChosen` or `off`.
+VectorCraft's own. It looks each missing font up in the font list on this computer (the one the Fonts panel shows, with
+the sources the person added), by its exact family and style or its PostScript name, and offers no similar family. A
+built-in source comes before an added one that has the same font. The lookup makes no network request. The
+`downloadable` field lists `[{family, style, source, addedSource, license, size}]`, with `size` in bytes. `addedSource`
+is true for a font of a source the person added. `downloadAccess` is `on`, `notChosen` or `off`.
 It is empty only where there is no font store. `downloadState` is empty, `reading`, `downloading` or `stopping`.
 `downloadProgress` reports `{done, total}` in bytes while a download runs. `downloadErrors` lists the fonts the last
 download failed for as `[{family, style, error}]`. `downloadError` reports a refusal returned by the dialog's download

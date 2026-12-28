@@ -293,6 +293,18 @@ fn the_built_in_table_names_the_font_of_the_letters() {
     assert!(found.iter().any(|f| f.face.family == "Source Serif 4"), "{found:?}");
 }
 
+/// The table has the families of Craft Fonts as well as those of Google Fonts, and the command lists both.
+#[test]
+fn the_built_in_table_has_the_fonts_of_every_built_in_source() {
+    let mut s = session();
+    outlined(&mut s, "Handgloves", "Source Serif 4", "Regular");
+    let answer = s.execute("type.retypeSimilar", &json!({"count": 50})).unwrap();
+    let sources: BTreeSet<&str> = answer["fonts"].as_array().unwrap().iter().filter_map(|font| font["source"].as_str()).collect();
+    for source in ["google/fonts", "artcraft-fonts"] {
+        assert!(sources.contains(source), "{source}: {answer}");
+    }
+}
+
 #[test]
 fn a_search_ends_with_a_cancel() {
     let table = away();
