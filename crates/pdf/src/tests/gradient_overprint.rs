@@ -764,7 +764,7 @@ fn a_white_gray_in_overprinting_brush_art_knocks_out_with_discard_white_overprin
         let mut d = brushed(art, |st| st.overprint = true);
         d.setup.discard_white_overprint = discard;
         let pdf = text(&export_with_report(&d, &options()).unwrap());
-        let written = |op: &str| pdf.lines().any(|l| l.trim() == op);
+        let written = |op: &str| pdf.contains(&format!(" {op} "));
         assert!(pdf.contains("/OP true") && written("0 0 0 0.4 k"), "discard: {discard}: {pdf}");
         assert_eq!((written("1 g"), written("0 0 0 0 k")), (discard, !discard), "discard: {discard}: {pdf}");
     }
