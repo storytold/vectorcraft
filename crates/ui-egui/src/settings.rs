@@ -21,10 +21,10 @@ impl Settings for AppSettings {
     const SCHEMA_VERSION: u32 = 1;
 
     /// The last Export As is one choice: two windows' exports never save the format of one with the artboards of the other.
-    /// So is the record of who chose a folder ([`CONFINED_FOLDERS`]): it always names the folder it is about.
+    /// So are the last Export for Screens and the record of who chose a folder ([`CONFINED_FOLDERS`]): it always names the folder it is about.
     fn merge_rule(path: &[&str]) -> MergeRule {
         match path {
-            ["ui", "export_as_last"] => MergeRule::Whole,
+            ["ui", "export_as_last"] | ["ui", "engine_prefs", "lastScreenExport"] => MergeRule::Whole,
             [key] if CONFINED_FOLDERS.contains(key) => MergeRule::Whole,
             _ => MergeRule::ByKey,
         }
@@ -204,5 +204,22 @@ mod tests {
         let mut expected = folders;
         expected["showToolTips"] = json!(false);
         assert_eq!(SettingsStore::<AppSettings>::open_at(&*dir).0.get().ui.engine_prefs, expected);
+    }
+
+    /// Two windows that each export for screens leave the choices of one of the exports, not the folder of one with the
+    /// prefix of the other.
+    #[test]
+    fn the_last_export_for_screens_is_saved_whole() {
+        let dir = TempDir::new("settings-last-screens");
+        let last = |folder: &str, prefix: &str| json!({"lastScreenExport": {"folder": folder, "prefix": prefix}});
+        let (mut first, _) = SettingsStore::<AppSettings>::open_at(&*dir);
+        first.update(|s| s.ui.engine_prefs = last("/work/a", "a-"));
+        first.flush().unwrap();
+        let (mut second, _) = SettingsStore::<AppSettings>::open_at(&*dir);
+        first.update(|s| s.ui.engine_prefs = last("/work/b", "a-"));
+        first.flush().unwrap();
+        second.update(|s| s.ui.engine_prefs = last("/work/a", "c-"));
+        second.flush().unwrap();
+        assert_eq!(SettingsStore::<AppSettings>::open_at(&*dir).0.get().ui.engine_prefs, last("/work/a", "c-"));
     }
 }

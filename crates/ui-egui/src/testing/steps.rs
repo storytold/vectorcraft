@@ -289,7 +289,7 @@ pub mod dialogs {
     }
 
     pub mod export_for_screens {
-        pub use crate::dialogs::export_for_screens::KIND;
+        pub use crate::dialogs::export_for_screens::{Exports, KIND, params};
     }
 
     pub mod host {
