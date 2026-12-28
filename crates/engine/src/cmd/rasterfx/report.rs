@@ -365,7 +365,7 @@ mod tests {
     #[test]
     fn mask_preparation_reuses_only_results_in_the_same_context() {
         let mask = OpacityMask::new(Node::group(NodeId(2), vec![]), true);
-        let doc = Document::default();
+        let doc = Document::new(10.0, 10.0);
         let mut report = FlattenReport::new(Which::All, &doc);
         let prepare = |_: &mut FlattenReport| Some(Node::group(NodeId(3), vec![]));
         let first = report.prepare_mask(&mask, prepare).unwrap();
