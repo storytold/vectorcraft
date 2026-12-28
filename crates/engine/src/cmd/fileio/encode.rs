@@ -642,6 +642,8 @@ fn prepares_its_files(format: &str) -> bool {
 /// that Document Setup leaves unfilled in a path with closed ones too, which a plot draws, are then
 /// measured as well ([`with_open_parts`]).
 fn bounds_without(doc: &Document, format: &str, objects: bool, left_out: &dyn Fn(&Node) -> bool) -> Option<Rect> {
+    let transformed = matches!(format, "pdf" | "hpgl").then(|| transformed_symbols_for_bounds(doc, left_out)).flatten();
+    let doc = transformed.as_ref().unwrap_or(doc);
     let brushes = vectorcraft_brush::BrushLookup::default();
     let (with_used, used) = objects.then(|| with_used_symbols(doc, &brushes)).flatten().unzip();
     let (doc, used) = (with_used.as_ref().unwrap_or(doc), used.unwrap_or_default());
@@ -798,6 +800,81 @@ fn bounds_without(doc: &Document, format: &str, objects: bool, left_out: &dyn Fn
     }
     let with_open = objects.then(|| with_open_parts(&d, &brushes, &entries)).flatten();
     page_bounds(with_open.as_ref().unwrap_or(&d), format)
+}
+
+/// Materialize a plain symbol's own Transform before measuring its printable layers. The
+/// writer transforms the full symbol, using its unfiltered box, then leaves the layers out.
+fn transformed_symbols_for_bounds(doc: &Document, left_out: &dyn Fn(&Node) -> bool) -> Option<Document> {
+    use vectorcraft_render::effects;
+
+    fn plain(n: &Node) -> bool {
+        if n.projection().is_some() || n.extras().mask.is_some() || n.appearance.effects.iter().any(|e| e.visible) {
+            return false;
+        }
+        match &n.kind {
+            NodeKind::Group { children, clip: false } | NodeKind::Layer { children, clip: false, .. } => {
+                n.appearance.items.is_empty() && children.iter().all(|c| plain(c))
+            }
+            NodeKind::Path { guide: false, .. } => {
+                !vectorcraft_brush::has_brush(n) && n.appearance.items.iter().all(|i| !i.effects().iter().any(|e| e.visible))
+            }
+            _ => false,
+        }
+    }
+
+    fn measured(doc: &Document, n: &Node, left_out: &dyn Fn(&Node) -> bool, symbols: &mut HashMap<String, Option<Arc<Node>>>) -> Option<Arc<Node>> {
+        if !n.visible || n.opacity <= 0.0 || n.projection().is_some() || left_out(n) {
+            return None;
+        }
+        if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
+            let mut active = n.appearance.effects.iter().filter(|e| e.visible);
+            if !active.next().is_some_and(|e| e.id == "distort.transform")
+                || active.next().is_some()
+                || !n.appearance.items.is_empty()
+                || effects::has_transform_copies(n)
+                || doc.symbol_nine_slice(symbol).is_some()
+            {
+                return None;
+            }
+            let definition = symbols
+                .entry(symbol.clone())
+                .or_insert_with(|| {
+                    let art = &doc.symbol(symbol)?.art;
+                    let picked = |n: &Node| matches!(n.kind, NodeKind::Layer { .. }) && left_out(n);
+                    let has_picked_layer = art
+                        .try_walk(&mut |n| {
+                            if picked(n) { std::ops::ControlFlow::Break(()) } else { std::ops::ControlFlow::Continue(()) }
+                        })
+                        .is_break();
+                    (has_picked_layer && plain(art)).then(|| art.clone())
+                })
+                .as_ref()?;
+            let art = vectorcraft_doc::symbol_overrides::instance_art(definition, n);
+            if !n.extras().symbol_overrides.is_empty() && !plain(&art) {
+                return None;
+            }
+            return effects::try_whole_effects(|| effects::reshape(Some(doc), n, Some(&art))).ok().flatten().map(Arc::new);
+        }
+        // Leave the sources of other live objects and clipping paths in their authored form.
+        let container = matches!(n.kind, NodeKind::Layer { clip: false, .. } | NodeKind::Group { clip: false, .. });
+        if !container || n.appearance.effects.iter().any(|e| e.visible) || !n.appearance.items.is_empty() {
+            return None;
+        }
+        with_children(n, &mut |c| measured(doc, c, left_out, symbols))
+    }
+
+    let mut symbols = HashMap::new();
+    let layers: Vec<_> = doc.layers.iter().map(|n| measured(doc, n, left_out, &mut symbols)).collect();
+    if layers.iter().all(Option::is_none) {
+        return None;
+    }
+    let mut out = doc.clone();
+    for (layer, changed) in out.layers.iter_mut().zip(layers) {
+        if let Some(changed) = changed {
+            *layer = changed;
+        }
+    }
+    Some(out)
 }
 
 /// `doc`, a document as it is drawn, with the open subpaths of its paths with closed ones too filled
