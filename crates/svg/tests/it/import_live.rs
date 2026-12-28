@@ -988,7 +988,8 @@ fn a_feather_filter_that_changes_the_fade_stays_a_filter() {
     let styled = cut.replace("<defs>", "<style>feOffset { color: red }</style><defs>");
     assert_ne!(styled, cut);
     let (back, warnings) = import_with_report(&styled).unwrap();
-    assert!(art(&back).iter().all(|n| n.appearance.effects.is_empty()), "{styled}");
+    let read = art(&back);
+    assert!(!read.is_empty() && read.iter().all(|n| n.appearance.effects.is_empty()), "{styled}");
     assert!(matches!(warnings.as_slice(), [w] if w.contains("drawn without it")), "{warnings:?}");
 }
 
