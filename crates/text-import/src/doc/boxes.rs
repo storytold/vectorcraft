@@ -14,7 +14,7 @@
 
 use std::ops::Range;
 
-use super::{Char, Fib, Piece, Result, main_text, text, too_long, u16_at, u32_at};
+use super::{Char, Fib, Piece, Result, main_text, past, text, too_long, u16_at, u32_at};
 
 /// The FibRgFcLcb97 pairs of the shape anchors and of the text boxes of the main text, and of the
 /// headers and footers.
@@ -107,7 +107,7 @@ pub(super) fn anchor_places(text: &[Char]) -> Vec<(u32, Option<usize>)> {
 /// the owner's anchors, by character position: their places in `text`, or None for one in a header
 /// or footer that is not placed, whose text box is not placed either. None, and `text` as it was,
 /// when the text boxes are damaged. The characters of the text boxes are added to `stored`, which may
-/// be [`text::MAX_TEXT`].
+/// be [`text::MAX_TEXT`] for each chunk of the file.
 pub(super) fn append(
     text: &mut Vec<Char>,
     (owner, places): (Owner, &[(u32, Option<usize>)]),
@@ -122,7 +122,7 @@ pub(super) fn append(
         return Ok(Some(vec![]));
     }
     *stored = boxes.iter().fold(*stored, |n, b| n.saturating_add((b.cps.end - b.cps.start) as usize));
-    if *stored > text::MAX_TEXT {
+    if past(*stored, text::MAX_TEXT) {
         return Err(too_long(cmd));
     }
     let anchors = anchors(owner, places, &boxes, table, fib, cmd);

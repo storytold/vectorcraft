@@ -21,7 +21,8 @@ use super::{LoadOptions, RasterImage, load, trimmed};
 pub type ReadSource = fn(Source<'_>, &Reading<'_>) -> Result<Read>;
 
 /// Reads the image of a raster image file from the shared source, as [`ReadSource`] reads a document.
-pub type ReadImage = fn(Source<'_>) -> Result<RasterImage>;
+/// File › Open makes a document of the image and File › Place places it.
+pub type ReadImage = fn(Source<'_>, &Reading<'_>) -> Result<RasterImage>;
 
 /// Takes the parts of a file on disk that a read with these options needs, as a smaller file of the same
 /// format. `Ok(None)` requests the whole file. `Err` stops the read.
@@ -33,7 +34,8 @@ pub enum Reader {
     /// By a function that takes the parts it needs from the shared source. New formats use this one.
     Source(ReadSource),
     /// By a function that takes the parts of a raster image file it needs from the shared source. The
-    /// image opens as a document of its size. For formats with [`super::Format::raster`].
+    /// image opens as a document of its size, and is placed as it is. For formats with
+    /// [`super::Format::raster`].
     Image(ReadImage),
     /// From one buffer: the parts of the file that the function takes from the shared source, or the
     /// whole file when it takes none. For a format whose decoder only reads a buffer.
@@ -184,16 +186,17 @@ impl FileInput {
 
 /// Whether the file `name`, which starts with `head`, opens with `document.open`'s params `p` through
 /// a built-in reader that accepts the file on disk ([`FileInput::File`]). The reader can still read the
-/// whole file, as with `pages: "all"`. Text and RTF readers check the size on disk first.
+/// whole file, as with `pages: "all"`. Text and RTF readers check that a large file fits in the free memory
+/// before they read it.
 ///
 /// `false` for a named importer plug-in ([`imports_in_parts`] tells whether that one reads parts), linked
-/// pages and a text file with import options, which need the whole file, and for a file of another
-/// format with the name of a text file. For a [`Reader::Excerpt`] reader, the caller leaves the file on
+/// pages and a text file with import options other than `text`, which need the whole file, and for a file
+/// of another format with the name of a text file. For a [`Reader::Excerpt`] reader, the caller leaves the file on
 /// disk when `p` picks pages.
 pub fn opens_in_parts(name: &str, head: &[u8], p: &serde_json::Value) -> bool {
     use crate::cmd::place::{opens_as_text, text_in_parts};
     if opens_as_text(name, head) {
-        return !load::gives_import_options(p) && text_in_parts(name, head);
+        return !load::gives_options_besides_text(p) && text_in_parts(name, head);
     }
     match load::read_in_parts(name, head).map(|format| load::reader_of(format, head)) {
         Some(Reader::Excerpt(_)) => load::picks_pages(p),
@@ -227,10 +230,11 @@ pub(super) fn input_to_open(path: &str, p: &serde_json::Value, whole: impl FnOnc
     input(path, p, whole)
 }
 
-/// [`opens_in_parts`] for `file`, which also finds a drawing that only bytes past the first ones tell: a
-/// zipped `.cdr` drawing by the directory at its end. `false` for such a drawing when its
-/// first bytes and its name alone would pick an importer plug-in: it is read whole. The error of a file
-/// that changed, or whose read was canceled.
+/// [`opens_in_parts`] for `file`, which also finds a file that only bytes past the first ones tell: a
+/// zipped `.cdr` drawing by the directory at its end, and an HP-GL plot by the instructions after a long
+/// prolog. `false` for such a file when its first bytes and its name alone would pick an importer
+/// plug-in, which is asked first ([`imports_in_parts`]). Returns an error for cancellation, a changed
+/// file, or a plot check that runs out of memory.
 pub fn file_opens_in_parts(name: &str, file: &OpenFile, p: &serde_json::Value) -> Result<bool> {
     if opens_in_parts(name, file.head(), p) {
         return Ok(true);
@@ -238,8 +242,9 @@ pub fn file_opens_in_parts(name: &str, file: &OpenFile, p: &serde_json::Value) -
     if needs_whole(p) || crate::cmd::place::opens_as_text(name, file.head()) {
         return Ok(false);
     }
-    // The first bytes alone would hand a drawing with an importer's extension to the importer.
-    Ok(load::cdr_past_head(name, file)?.is_some() && super::importer::pick(name, file.head(), p)?.is_none())
+    // The first bytes alone would hand a file with an importer's extension to the importer, whose size
+    // limit is checked before more of the file is read.
+    Ok(super::importer::pick(name, file.head(), p)?.is_none() && load::past_head(name, file)?.is_some())
 }
 
 /// The file at `path` for a read with `document.open`'s params `p`: on disk when its reader accepts
@@ -258,7 +263,7 @@ pub(super) fn input(path: &str, p: &serde_json::Value, whole: impl FnOnce() -> R
 /// The file at `path` on disk, when a read with `document.open`'s params `p` takes parts of it
 /// ([`file_opens_in_parts`]). `None` also for one that can't be opened, which a read of the whole file
 /// reports.
-pub(super) fn in_parts(path: &str, p: &serde_json::Value) -> Result<Option<OpenFile>> {
+fn in_parts(path: &str, p: &serde_json::Value) -> Result<Option<OpenFile>> {
     match super::access::open_document_file(path)? {
         Some(file) if file_opens_in_parts(path, &file, p)? => Ok(Some(file)),
         _ => Ok(None),
@@ -268,9 +273,9 @@ pub(super) fn in_parts(path: &str, p: &serde_json::Value) -> Result<Option<OpenF
 /// Runs `read` on the library file at `path`: on disk when it is a document whose reader takes parts of
 /// it, whatever its name, else all of it. A file of more than `max` bytes is an error.
 pub(crate) fn read_library_file<T>(path: &str, max: Option<usize>, read: impl FnOnce(Source<'_>) -> Result<T>) -> Result<T> {
-    let open = || match super::access::open_document_file(path)?.filter(|file| load::read_in_parts(path, file.head()).is_some()) {
-        Some(file) => Ok(FileInput::from(file)),
-        None => super::read_document_file(path).map(FileInput::from),
+    let open = || match super::access::open_document_file(path)? {
+        Some(file) if load::format_in_parts(path, &file)?.is_some() => Ok(FileInput::from(file)),
+        _ => super::read_document_file(path).map(FileInput::from),
     };
     let file = match max {
         Some(max) => super::with_read_limit(max, open),

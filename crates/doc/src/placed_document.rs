@@ -639,7 +639,7 @@ impl Document {
             let own_designs = self.graph_designs.len();
             let designs = PlacedDesigns::join(self);
             let doc = self.clone();
-            let mut steps = Steps { next_id: doc.peek_next_id(), objects: crate::live::MAX_GENERATED, room: None };
+            let mut steps = Steps { next_id: doc.peek_next_id(), objects: crate::live::max_generated(), room: None };
             for design in self.graph_designs.iter_mut().filter(|g| holds(&g.art)) {
                 steps.room = Some(crate::GraphDesign::MAX_NODES.saturating_sub(design.art.count_with_masks()));
                 // A graph can draw the design in a knockout group ([`Document::roots_in_knockout_groups`]).

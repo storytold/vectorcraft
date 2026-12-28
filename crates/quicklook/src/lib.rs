@@ -5,7 +5,7 @@
 #![doc(test(attr(forbid(unsafe_code))))]
 
 use std::fs::File;
-use std::io::{BufReader, Read as _};
+use std::io::{self, BufReader, Read};
 use std::path::Path;
 use vectorcraft_format::{FormatError, ReadCaps};
 
@@ -68,7 +68,8 @@ pub fn read_file(path: &Path, max: u64) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn open_regular(path: &Path) -> Result<File> {
+/// Open a regular file for reading. On Unix, a nonblocking open lets the file type check reject FIFOs.
+pub fn open_regular(path: &Path) -> Result<File> {
     let read_err = |e: std::io::Error| QuickLookError::Read(e.to_string());
     // Opening a FIFO can block before the descriptor can be checked. Nonblocking open still
     // permits regular files and lets the check below reject special files via the descriptor.
@@ -196,6 +197,51 @@ fn embedded_preview(bytes: &[u8]) -> Result<image::DynamicImage> {
         })?
         .ok_or(QuickLookError::NoPreview)?;
     decode_png(&png, MAX_EMBEDDED_SIDE)
+}
+
+/// Read an embedded thumbnail from a file that [`open_regular`] opened, reading its JSON and any preview blob
+/// without loading the remaining blob data. The picture is scaled up or down to fit `max_w` by `max_h` pixels.
+/// Bounds below one pixel or non-finite bounds give [`QuickLookError::Empty`]. `max_file` may lower the crate's
+/// on-disk limit. The read ends with a read error when `stop` returns true, which is asked before each read.
+pub fn thumbnail_from_opened(file: File, max_file: u64, max_w: f64, max_h: f64, stop: impl Fn() -> bool) -> Result<Picture> {
+    let max_file = max_file.min(MAX_FILE);
+    let len = file.metadata().map_err(|err| QuickLookError::Read(err.to_string()))?.len();
+    if len > max_file {
+        return Err(QuickLookError::TooLarge(len));
+    }
+    thumbnail_from_reader(file, max_file, max_w, max_h, stop)
+}
+
+/// Check for cancellation before each read and record I/O failures for the caller.
+struct PreviewReader<R, S> {
+    inner: R,
+    stop: S,
+    error: Option<String>,
+}
+
+impl<R: Read, S: Fn() -> bool> Read for PreviewReader<R, S> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let result = if (self.stop)() { Err(io::Error::other("preview read canceled")) } else { self.inner.read(buf) };
+        result.inspect_err(|err| {
+            if err.kind() != io::ErrorKind::Interrupted {
+                self.error = Some(err.to_string());
+            }
+        })
+    }
+}
+
+fn thumbnail_from_reader(reader: impl Read, max_file: u64, max_w: f64, max_h: f64, stop: impl Fn() -> bool) -> Result<Picture> {
+    let mut input = PreviewReader { inner: reader, stop, error: None }.take(max_file);
+    let png = vectorcraft_format::preview_from_reader(BufReader::new(&mut input), PREVIEW_CAPS);
+    if let Some(message) = input.get_mut().error.take() {
+        return Err(QuickLookError::Read(message));
+    }
+    let png = match png {
+        Err(FormatError::TooBig) => return Err(QuickLookError::ReadLimit),
+        Err(_) if input.limit() == 0 => return Err(QuickLookError::ReadLimit),
+        result => result?.ok_or(QuickLookError::NoPreview)?,
+    };
+    scaled(decode_png(&png, MAX_EMBEDDED_SIDE)?, max_w, max_h)
 }
 
 fn finder_png(path: &Path) -> Result<Vec<u8>> {

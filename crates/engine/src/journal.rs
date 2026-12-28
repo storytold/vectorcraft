@@ -22,6 +22,19 @@ pub(crate) struct LiveTakeBack {
     pub doc_uid: u64,
     pub reverts: u64,
     pub recorded: vectorcraft_doc::RecordedEntry,
+    /// The pending stroke this entry replaced, if this entry was itself a stroke.
+    pub previous_stroke: Option<crate::cmd::actionstudio::PendingStroke>,
+}
+
+impl LiveTakeBack {
+    /// Take back this entry and restore any pending stroke it replaced.
+    pub(crate) fn undo(self, st: &mut crate::DocState) {
+        let id = self.recorded.id;
+        if st.pending_stroke.as_ref().is_some_and(|stroke| Some(stroke.entry) == id) {
+            st.pending_stroke = self.previous_stroke;
+        }
+        std::sync::Arc::make_mut(&mut st.action_studio).undo_tracked(&self.recorded);
+    }
 }
 
 #[derive(Clone, Debug, Default)]

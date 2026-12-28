@@ -324,6 +324,52 @@ fn html_output_with_slices_saves_the_page_and_images() {
     assert_eq!(std::fs::read_dir(dir.join("images")).unwrap().count(), n);
 }
 
+/// A document with slices opens on All Slices, whichever of all slices and one image is remembered, and saves a file
+/// for each slice. All User Slices saves the slices that were made and leaves out the ones that fill the rest of the
+/// artboard.
+#[test]
+fn a_document_with_slices_saves_a_file_for_each_slice() {
+    for (tag, remembered, picked) in [
+        ("all", None, Some("all")),
+        ("opened", None, None),
+        ("one-image", Some("none"), None),
+        ("user", None, Some("user")),
+        ("user-remembered", Some("user"), None),
+    ] {
+        let dir = vectorcraft_testkit::TempDir::new(&format!("sfw-slices-{tag}"));
+        let (mut app, _) = app(dir.as_ref(), false);
+        app.run("object.slice.create", json!({"x": 0, "y": 0, "width": 30, "height": 20})).unwrap();
+        if let Some(slices) = remembered {
+            app.run("webExport.settings", json!({"slices": slices})).unwrap();
+        }
+        app.run("file.saveForWeb", json!({})).unwrap();
+        let user = remembered == Some("user") || picked == Some("user");
+        if let Some(slices) = picked {
+            set(&mut app, "slices", json!(slices));
+        }
+        assert_eq!(fields(&app)["slices"], json!(if user { "user" } else { "all" }), "{tag}");
+        frame(&mut app);
+        save(&mut app);
+
+        let listed = app.session.execute("slice.list", &json!({})).unwrap()["slices"].as_array().unwrap().clone();
+        assert!(listed.iter().any(|slice| slice["source"] == "auto"), "{tag}: {listed:?}");
+        let mut wanted: Vec<String> = listed
+            .iter()
+            .filter(|slice| !user || slice["source"] == "user")
+            .map(|slice| format!("{}.gif", slice["name"].as_str().unwrap()))
+            .collect();
+        wanted.sort();
+        let mut written: Vec<String> =
+            std::fs::read_dir(dir.join("images")).unwrap().map(|entry| entry.unwrap().file_name().into_string().unwrap()).collect();
+        written.sort();
+        assert_eq!(written, wanted, "{tag}");
+        assert!(!dir.join("Untitled-1.gif").exists(), "{tag}: no image of the whole artboard");
+        if user {
+            assert!(app.ui.status.ends_with(&format!("images/{}", wanted[0])), "the status names the file written: {}", app.ui.status);
+        }
+    }
+}
+
 /// A page's image that is there already, which the save panel did not ask about, is asked about
 /// before anything is written: Cancel leaves it as it is and writes no page, OK writes both. The
 /// explicit path is also checked before replacement.

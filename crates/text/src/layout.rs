@@ -366,7 +366,7 @@ impl Ctx<'_> {
         let levels = bidi.map_or(&[][..], |b| &b.levels);
         let standard = !self.opts.composer.unwrap_or(para.composer).shapes_complex_scripts();
         let separate = self.opts.features.separate || self.source_spacing.is_some_and(|s| s.separate);
-        let feats = OtFeatures { unshaped_complex: standard, separate, ..self.opts.features };
+        let feats = OtFeatures { unshaped_complex: standard, separate, warichu_in_line: self.on_path, ..self.opts.features };
         shape_runs(self.db, self.text, r, &self.runs, &self.inlines, &self.faces, &feats, self.source_spacing, levels, &mut v);
         self.finish_shaping(&mut v, |g| self.style_at(g.byte));
         v
