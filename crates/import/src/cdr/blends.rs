@@ -123,6 +123,14 @@ impl Builder {
             }
         }
         self.blends_split |= keys.iter().any(|key| key.copy);
+        if !self.shadows.is_empty() && !self.blend_shadows {
+            for key in &keys {
+                key.node.walk(&mut |node| self.blend_shadows |= !node.appearance.effects.is_empty());
+                if self.blend_shadows {
+                    break;
+                }
+            }
+        }
         let (children, mut starts): (Vec<Arc<Node>>, Vec<Option<u32>>) = keys.into_iter().map(|key| (key.node, key.start)).unzip();
         if starts.iter().all(Option::is_none) {
             starts.clear();
@@ -254,6 +262,14 @@ fn same_settings(a: &BlendSteps, b: &BlendSteps) -> bool {
 /// box at its origin, along its width. `None` for an object that is not one shape.
 fn start_of(o: &Object, node: &Node, to_doc: Affine) -> Option<u32> {
     let Object::Shape(s) = o else { return None };
+    // A shadow wrapper counts its sole child's anchors from zero.
+    let node = if let NodeKind::Group { children, clip: false } = &node.kind
+        && let [child] = children.as_slice()
+    {
+        child.as_ref()
+    } else {
+        node
+    };
     let at = match &s.geometry {
         Geometry::Path(_) => return Some(0),
         Geometry::Rect { w, h, radii: [.., radius] } => {
