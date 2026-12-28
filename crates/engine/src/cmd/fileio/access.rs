@@ -665,7 +665,8 @@ pub(crate) fn file_sha256(path: &str) -> Option<[u8; 32]> {
     use sha2::Digest as _;
     use std::io::Read as _;
 
-    let before = file_metadata(path).filter(std::fs::Metadata::is_file)?;
+    may_read(path).ok()?;
+    let before = std::fs::metadata(path).ok().filter(std::fs::Metadata::is_file)?;
     let size = before.len();
     if !hash_read_allowed(size) {
         return None;
@@ -704,7 +705,10 @@ pub(crate) fn same_contents(path: &str, held: vectorcraft_doc::source::Source<'_
     use std::io::Read as _;
     use vectorcraft_doc::source::SourceError;
 
-    let Some(before) = file_metadata(path).filter(|meta| meta.is_file() && meta.len() == held.len()) else { return Ok(false) };
+    if may_read(path).is_err() {
+        return Ok(false);
+    }
+    let Some(before) = std::fs::metadata(path).ok().filter(|meta| meta.is_file() && meta.len() == held.len()) else { return Ok(false) };
     let Ok(mut file) = std::fs::File::open(path) else { return Ok(false) };
     let mut held_bytes = held.reader(0);
     let (mut there, mut here) = (vec![0; COMPARED_AT_ONCE], vec![0; COMPARED_AT_ONCE]);
