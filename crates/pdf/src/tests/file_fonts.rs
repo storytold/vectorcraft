@@ -835,31 +835,34 @@ fn a_restricted_font_the_file_carries_is_not_embedded_again() {
 }
 
 /// Two programs of one family and style in a PDF share one kept font, which takes the stricter of
-/// their license flags. A restricted program whose type comes in as outlines, as the kept font has
-/// another glyph for its character, leaves the flags of the other program's type.
+/// their license flags. A restricted program whose lines come in as outlines, as the kept font has
+/// another glyph for one of the characters or as an ActualText names another character, leaves the
+/// flags of the other program's type, though the kept font holds a glyph of those lines.
 #[test]
 fn a_program_drawn_as_outlines_leaves_the_kept_fonts_license_flags() {
     let face = FontDb::global().face("Source Serif 4", "Regular").unwrap();
-    for (first, second, from, lines, want) in
-        [(0x0008, 0x0002, 'a', 2, 0x0002), (0x0008, 0x0004, 'a', 2, 0x0004), (0x0008, 0x0002, 'b', 1, 0x0008), (0x0002, 0x0008, 'b', 1, 0x0002)]
+    for (first, second, drawn, lines, want) in
+        [(0x0008, 0x0002, "ab", 2, 0x0002), (0x0008, 0x0004, "ab", 2, 0x0004), (0x0008, 0x0002, "ac", 1, 0x0008), (0x0002, 0x0008, "ac", 1, 0x0002)]
     {
         let mut pdf = krilla::Document::new();
         let mut page = pdf.start_page_with(PageSettings::from_wh(400.0, 200.0).unwrap());
         let mut s = page.surface();
-        // A line of the glyph of `a`, and one of the glyph of `from`, each standing for "a".
-        for (y, fs_type, from) in [(40.0, first, 'a'), (100.0, second, from)] {
-            // Written again for its checksum, by which the PDF writer tells fonts apart.
-            let font = with_tables(&with_fs_type(uninstalled_serif(), fs_type).unwrap(), &[]).unwrap();
-            let font = Font::new(font.into(), 0).unwrap();
-            let glyph = KrillaGlyph::new(GlyphId::new(face.glyph_for(from)), 0.5, 0.0, 0.0, 0.0, 0..1, None);
-            s.draw_glyphs(KPoint::from_xy(20.0, y), &[glyph], font, "a", 30.0, false);
+        // Written again for its checksum, by which the PDF writer tells fonts apart.
+        let font = |fs_type| with_tables(&with_fs_type(uninstalled_serif(), fs_type).unwrap(), &[]).unwrap();
+        let [first_font, second_font] = [first, second].map(|fs_type| Font::new(font(fs_type).into(), 0).unwrap());
+        // The glyphs of the characters `drawn`, one for each character of `text`. The writer names
+        // the `c` of the last line, drawn with the glyph it has named `a`, in an ActualText.
+        for (y, font, drawn, text) in [(40.0, &first_font, "ab", "ab"), (100.0, &second_font, drawn, "ab"), (160.0, &second_font, "a", "c")] {
+            let glyph = |(i, c)| KrillaGlyph::new(GlyphId::new(face.glyph_for(c)), 0.5, 0.0, 0.0, 0.0, i..i + 1, None);
+            let glyphs: Vec<_> = drawn.char_indices().map(glyph).collect();
+            s.draw_glyphs(KPoint::from_xy(20.0, y), &glyphs, font.clone(), text, 30.0, false);
         }
         s.finish();
         page.finish();
 
         let d = import(&pdf.finish().unwrap()).document;
-        let case = format!("{first:#06x}, then {second:#06x} with the glyph of {from}");
-        assert_eq!(texts(&d).iter().map(TextObject::plain_text).collect::<Vec<_>>(), vec!["a"; lines], "{case}");
+        let case = format!("{first:#06x}, then {second:#06x} with the glyphs of {drawn}");
+        assert_eq!(texts(&d).iter().map(TextObject::plain_text).collect::<Vec<_>>(), vec!["ab"; lines], "{case}");
         let kept: Vec<_> = d.images.values().filter(|blob| blob.mime == FILE_FONT_MIME).collect();
         let [blob] = kept[..] else { panic!("{case}: one font is kept for both programs") };
         assert_eq!(FontDb::global().keep_file_font(blob).unwrap().fs_type(), want, "{case}");

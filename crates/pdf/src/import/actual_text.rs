@@ -1973,7 +1973,7 @@ impl Builder<'_> {
                     }
                 }
                 if let Some(line) = &mut self.text {
-                    line.file_conflict |= conflict;
+                    line.note_file_glyph(program, &outline, !conflict);
                 }
             }
         }

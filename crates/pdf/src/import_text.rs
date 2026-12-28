@@ -21,6 +21,7 @@ use vectorcraft_doc::{
 };
 use vectorcraft_text::TextLayout;
 
+use crate::import_fonts::FileProgram;
 use crate::import_reach::GlyphInk;
 use crate::import_syllables;
 
@@ -451,6 +452,9 @@ pub(crate) struct TextLine {
     pub has_type3: bool,
     /// A glyph of the line differs from the one its font keeps for the same character ([`crate::import_fonts::FileFontGlyphs::conflicts`]).
     pub file_conflict: bool,
+    /// The font programs of its glyphs with ink that their kept fonts hold ([`Self::note_file_glyph`]):
+    /// their licenses count when the line comes in as type.
+    pub programs: HashSet<FileProgram>,
     /// At least one glyph has both a paint operation and an outline.
     pub has_painted_ink: bool,
     /// Its glyphs are strokes over glyphs filled before them on another line, the fills or the
@@ -1105,6 +1109,7 @@ impl TextLine {
             runs_on: false,
             has_type3: false,
             file_conflict: false,
+            programs: HashSet::new(),
             has_painted_ink: false,
             over_fill: false,
             textless: false,
@@ -1186,6 +1191,16 @@ impl TextLine {
     /// from the file's own ActualText).
     pub fn mapped(&self) -> bool {
         self.upright.is_none() && !self.column && !self.has_actual_text()
+    }
+
+    /// A glyph of the line, drawn as `outline`, is one of `program`, whose kept font holds it for its
+    /// characters or not (`kept`).
+    pub fn note_file_glyph(&mut self, program: FileProgram, outline: &BezPath, kept: bool) {
+        self.file_font = true;
+        self.file_conflict |= !kept;
+        if kept && !outline.elements().is_empty() {
+            self.programs.insert(program);
+        }
     }
 
     pub fn remember_file_glyph_text(&mut self, text: String) {

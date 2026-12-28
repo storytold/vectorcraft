@@ -23155,9 +23155,10 @@ error when those definitions would take more than 64 MB. `none` sends no font pr
 copy of the font by its PostScript name (`%%DocumentNeededResources`, `%%IncludeResource`) and gives each glyph's name
 in an encoding, and a note names every font the printer needs. The file lists the fonts it sends in
 `%%DocumentSuppliedResources`. Type that the fonts don't carry prints as outlines, as before: type in a gradient or
-pattern, color glyphs, glyphs bent along a curved path, ruby, and with `none` a glyph the font gives no name. So does type in a
-font whose license forbids embedding, and in a font that may only be embedded whole with `subset`, or when only the
-document carries it (with just the glyphs its file shows); each with a warning naming the font. With any of the three, PDF output embeds subsets of the fonts whose licenses allow it and draws the
+pattern, color glyphs, glyphs bent along a curved path, ruby, and with `none` a glyph the font gives no name. With
+`subset` and `complete`, so does type in a font whose license forbids embedding. A font that may only be embedded whole
+prints as outlines with `subset`, and also with `complete` when only the document carries it (with just the glyphs its
+file shows). Each has a warning naming the font. With any of the three, PDF output embeds subsets of the fonts whose licenses allow it and draws the
 others as outlines, and `none` or `complete` adds a note saying so.
 
 ```json

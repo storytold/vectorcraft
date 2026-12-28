@@ -2753,6 +2753,7 @@ impl<'p> Builder<'p> {
         // outlines draw nothing, as the file does, where its type would draw the letter.
         let blank = (line.ink.is_empty() || (line.has_actual_text() && !line.has_painted_ink)) && glyphs.is_empty() && !line_type3;
         let conflict = line_conflict && (can_outline || blank);
+        self.file_glyphs.license_line(std::mem::take(&mut line.programs), conflict);
         let unlike_type = |&(at, own): &(usize, Option<usize>)| glyphs.get(at).is_some_and(|g| unlike(&glyphs, own, g));
         let mut over: Vec<usize> = line.strokes_by_type().filter(unlike_type).map(|(at, _)| at).collect();
         over.append(&mut line.strokes_apart);
@@ -4223,8 +4224,7 @@ impl<'p> Builder<'p> {
             };
             let kept = self.file_glyphs.gather_or_match(program, &logical, &outline, advance);
             if let Some(line) = &mut self.text {
-                line.file_font = true;
-                line.file_conflict |= !kept;
+                line.note_file_glyph(program, &outline, kept);
                 if kept && top.is_none() {
                     line.remember_file_glyph_text(logical);
                 }

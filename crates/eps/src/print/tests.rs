@@ -1297,6 +1297,10 @@ fn a_kept_font_that_may_only_be_sent_whole_prints_as_outlines() {
         assert_eq!(ps.contains("> show"), sent, "{fs_type:#06x}: {ps}");
         let warned = out.warnings.iter().any(|w| w.contains(family) && w.contains("doesn't allow"));
         assert_eq!(warned, !sent, "{fs_type:#06x}: {:?}", out.warnings);
+        // Either way the page shows the block, about 10 × 17 pt.
+        let back = crate::import(&out.bytes).unwrap().document;
+        let ink = render_region(&back, Rect::new(36.0, 36.0, 236.0, 136.0), 2.0).ink();
+        assert!(ink > 200, "{fs_type:#06x}: {ink}");
     }
 }
 
