@@ -4380,12 +4380,13 @@ pub fn scale_document(doc: &mut Document, k: f64, styles: bool, own: bool) {
 }
 
 /// Draw `n` `k` times as large, from the origin, with its strokes, effects, pattern tiles, text wrap
-/// offsets and the distances its blends are spaced by. The art of an opacity mask that doesn't move
+/// offsets, blend distances and Live Paint gap sizes. The art of an opacity mask that doesn't move
 /// with its object stays as it is. `own`: as [`data_effect_scaling`] takes it.
 pub fn scale_art(n: &mut Node, k: f64, own: bool) {
     n.transform(Affine::scale(k), document_scaling(own));
     scale_wrap_offsets(n, k);
     scale_blend_distances(n, k);
+    scale_live_paint_gaps(n, k);
 }
 
 pub(super) fn scale_style(style: &mut vectorcraft_doc::GraphicStyle, scale: f64, own: bool) {
@@ -4533,7 +4534,9 @@ fn transform_unlinked_masks(n: &mut Node, a: Affine, scaling: Scaling, compact_o
         let compact = art.extras_if_any().is_some_and(|extras| std::mem::take(&mut extras.compact_unlinked_mask));
         if !mask.linked && (!compact_only || compact) && a != Affine::IDENTITY {
             art.transform(a, scaling);
-            scale_blend_distances(art, a.determinant().abs().sqrt());
+            let k = a.determinant().abs().sqrt();
+            scale_blend_distances(art, k);
+            scale_live_paint_gaps(art, k);
         }
         transform_unlinked_masks(art, a, scaling, compact_only);
     }
@@ -4630,6 +4633,35 @@ fn scale_wrap_offsets(n: &mut Node, k: f64) {
         for c in children {
             scale_wrap_offsets(Arc::make_mut(c), k);
         }
+    }
+}
+
+/// The gap sizes of the Live Paint groups in `n` and what it holds, the opacity masks that move with
+/// their objects included, times `k`, up to the widest there is. Nothing is copied where there is no
+/// such group.
+fn scale_live_paint_gaps(n: &mut Node, k: f64) {
+    use vectorcraft_doc::GapSize;
+
+    fn painted(n: &Node) -> bool {
+        n.extras().live_paint_gaps.is_some()
+            || n.children().into_iter().flatten().any(|c| painted(c))
+            || n.extras().mask.as_ref().is_some_and(|m| m.linked && painted(&m.art))
+    }
+    fn scale(n: &mut Node, k: f64) {
+        if let Some(gaps) = n.extras_if_any().and_then(|e| e.live_paint_gaps.as_mut()) {
+            let points = (gaps.size.points() * k).min(GapSize::MAX);
+            let preset = GapSize::PRESETS.iter().map(|(size, _)| *size).find(|size| (size.points() - points).abs() < 0.0005);
+            gaps.size = preset.unwrap_or(GapSize::Custom(points));
+        }
+        if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut()).filter(|m| m.linked) {
+            scale(Arc::make_mut(&mut mask.art), k);
+        }
+        for c in n.children_mut().into_iter().flatten() {
+            scale(Arc::make_mut(c), k);
+        }
+    }
+    if k != 1.0 && painted(n) {
+        scale(n, k);
     }
 }
 
@@ -6109,6 +6141,28 @@ mod candidate_tests {
         assert_eq!(read(&art), [at(3.0), at(3.0), at(3.0)]);
     }
 
+    /// The gap sizes of Live Paint groups scale with the art, in the masks that move with it too.
+    #[test]
+    fn scaling_art_scales_the_gap_sizes_of_its_live_paint_groups() {
+        use vectorcraft_doc::{GapOptions, GapSize, OpacityMask};
+        let group = |id: u64, size: GapSize| {
+            let mut n = Node::group(NodeId(id), vec![]);
+            n.extras_mut().live_paint_gaps = Some(Box::new(GapOptions { detect: true, size, ..GapOptions::default() }));
+            n
+        };
+        let masked = |id: u64, linked: bool| {
+            let mut n = Node::group(NodeId(id), vec![]);
+            n.extras_mut().mask = Some(Box::new(OpacityMask { linked, ..OpacityMask::new(group(id + 1, GapSize::Small), true) }));
+            Arc::new(n)
+        };
+        let widest = Arc::new(group(11, GapSize::Custom(60.0)));
+        let mut art = Node::group(NodeId(1), vec![Arc::new(group(10, GapSize::Small)), widest, masked(20, true), masked(30, false)]);
+        scale_art(&mut art, 2.0, false);
+        let mut sizes = vec![];
+        vectorcraft_doc::swatches::walk_with_masks(&art, &mut |n| sizes.extend(n.extras().live_paint_gaps.as_ref().map(|g| g.size)));
+        assert_eq!(sizes, [GapSize::Medium, GapSize::Custom(GapSize::MAX), GapSize::Medium, GapSize::Small]);
+    }
+
     /// The wrap offsets in the opacity masks that are scaled with the document are scaled with them: all
     /// of them, on the layers and in symbols, or those linked to an object on a layer in data that has the
     /// others at their own size.
@@ -6602,12 +6656,16 @@ mod candidate_tests {
     /// wrote, where that mask's art is at its own size.
     #[test]
     fn scaling_a_read_document_scales_unlinked_opacity_masks() {
+        use vectorcraft_doc::{GapOptions, GapSize};
+
         for own_size in [false, true] {
             let mut doc = Document::new(100.0, 100.0);
             let mut boxes = vec![];
             for linked in [true, false] {
-                let mask = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(Rect::new(1.0, 2.0, 3.0, 4.0)), Default::default());
-                let mut mask = vectorcraft_doc::OpacityMask::new(mask, true);
+                let path = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(Rect::new(1.0, 2.0, 3.0, 4.0)), Default::default());
+                let mut art = Node::group(doc.alloc_id(), vec![Arc::new(path)]);
+                art.extras_mut().live_paint_gaps = Some(Box::new(GapOptions { detect: true, size: GapSize::Small, ..GapOptions::default() }));
+                let mut mask = vectorcraft_doc::OpacityMask::new(art, true);
                 mask.linked = linked;
                 let mut n = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), Default::default());
                 n.extras_mut().mask = Some(Box::new(mask));
@@ -6617,9 +6675,11 @@ mod candidate_tests {
             scale_read_document(&mut doc, 10.0, false, own_size, &mut notes);
             assert!(notes.is_empty(), "{notes:?}");
             for (linked, id) in boxes {
-                let mask = doc.node(id).and_then(|n| n.extras().mask.as_ref().and_then(|m| m.art.geometric_bounds()));
-                let want = if linked || !own_size { Rect::new(10.0, 20.0, 30.0, 40.0) } else { Rect::new(1.0, 2.0, 3.0, 4.0) };
-                assert_eq!(mask, Some(want), "linked {linked}, own size {own_size}");
+                let art = &doc.node(id).unwrap().extras().mask.as_ref().unwrap().art;
+                let scaled = linked || !own_size;
+                let want = if scaled { Rect::new(10.0, 20.0, 30.0, 40.0) } else { Rect::new(1.0, 2.0, 3.0, 4.0) };
+                assert_eq!(art.geometric_bounds(), Some(want), "linked {linked}, own size {own_size}");
+                assert_eq!(art.gap_options().size, if scaled { GapSize::Custom(30.0) } else { GapSize::Small });
             }
         }
     }

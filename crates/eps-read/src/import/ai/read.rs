@@ -44,6 +44,8 @@
 //!   `/Document` dictionary naming them, read by [`on_path`].
 //! - Image Trace: a source image on `%_` lines with the tracing's options in its dictionary, the
 //!   drawn tracing, and the plug-in's `XP`, read by [`trace`].
+//! - Live Paint: the source paths on `%_` lines, the painted faces and edges, and the plug-in's
+//!   `XP`, read by [`live_paint`].
 //! - Perspective: the grid in the `/Document` dictionary and the plane an object's dictionary puts it
 //!   on, read by [`perspective`].
 //! - Images: `%AI5_BeginRaster`, the colour space `XN`, `[matrix] bounds w h bits type alpha …`
@@ -190,6 +192,7 @@ mod document;
 mod dynamic;
 mod graph;
 mod legacy_object;
+mod live_paint;
 mod masks;
 mod member_looks;
 mod on_path;
@@ -1006,6 +1009,8 @@ struct Reader<'a> {
     /// The last live tracing named, and the file's name for it, which goes to its drawn look when
     /// that stands for it.
     trace_name: Option<(NodeId, String)>,
+    /// The Live Paint group whose source paths were read last ([`Reader::end_live_paint`]).
+    live_paint: live_paint::LivePaints,
     /// The linked images whose pixels aren't in the data (`XF`), in reading order: they show a
     /// placeholder.
     placeholder_images: Vec<NodeId>,
@@ -1716,6 +1721,7 @@ impl<'a> Reader<'a> {
             on_path: on_path::OnPath::default(),
             trace: None,
             trace_name: None,
+            live_paint: live_paint::LivePaints::default(),
             placeholder_images: vec![],
             perspective: perspective::Perspective::default(),
             assets: assets::Assets::default(),

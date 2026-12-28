@@ -1386,6 +1386,7 @@ impl<'a> Reader<'a> {
         sub.type_state.own_file = self.type_state.own_file;
         sub.type_beside = self.type_beside;
         sub.blend_budget = self.blend_budget;
+        sub.live_paint.work = std::mem::take(&mut self.live_paint.work);
         sub.envelope_checks = self.envelope_checks;
         sub.envelope_spent = std::mem::take(&mut self.envelope_spent);
         sub.dash_checks = self.dash_checks;
@@ -1418,8 +1419,9 @@ impl<'a> Reader<'a> {
     /// Take back from `sub` what [`Self::lend_budgets`] lent it, less what it spent, with the names of
     /// the patterns its art paints with, whether it left out a paint that waited for the color mode,
     /// which blacks it set and in which modes the definitions left out for their clipping paths can be
-    /// read.
+    /// read. Settle unclosed plug-in art before the definition takes its art.
     fn take_back_budgets(&mut self, sub: &mut Reader<'_>) {
+        sub.settle_unclosed_plugins();
         self.painted_patterns.extend(std::mem::take(&mut sub.painted_patterns));
         // The objects `sub` counted go on from this reader's, its designs among them.
         self.refused_nodes = self.refused_nodes.min(sub.refused_nodes.saturating_sub(self.design_objects));
@@ -1430,6 +1432,7 @@ impl<'a> Reader<'a> {
         self.type_state.totals = sub.type_state.totals;
         self.type_beside = sub.type_beside;
         self.blend_budget = sub.blend_budget;
+        self.live_paint.work = std::mem::take(&mut sub.live_paint.work);
         self.envelope_checks = sub.envelope_checks;
         self.envelope_spent = std::mem::take(&mut sub.envelope_spent);
         self.dash_checks = sub.dash_checks;

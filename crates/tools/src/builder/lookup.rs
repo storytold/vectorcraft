@@ -2,19 +2,11 @@ use vectorcraft_color::{GradientGeom, GradientKind, GradientPaint};
 
 use super::*;
 
+pub use vectorcraft_doc::live_paint::{EDGE_NAME, FACE_NAME, LIVE_PAINT_NAME, SOURCES_NAME};
+
 /// Names starting with this mark a Live Paint group that stores no Gap Options, together with its
 /// sources group ([`SOURCES_NAME`]).
 pub const LIVE_PAINT_PREFIX: &str = "Live Paint";
-
-/// Default name of a new Live Paint group.
-pub const LIVE_PAINT_NAME: &str = "Live Paint Group";
-
-/// The hidden child group holding the source paths.
-pub const SOURCES_NAME: &str = "Live Paint Sources";
-
-pub const FACE_NAME: &str = "Face";
-
-pub const EDGE_NAME: &str = "Edge";
 
 /// Is `n` a Live Paint group: an unclipped group that holds a group named [`SOURCES_NAME`] and
 /// whose name starts with [`LIVE_PAINT_PREFIX`], or that stores Gap Options, as a Live Paint group
