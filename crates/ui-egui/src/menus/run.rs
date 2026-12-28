@@ -2,7 +2,7 @@ use craft::behavior::dock::Action;
 use craft::ui::canvas::{ViewCommands, ViewRequest};
 use craft::ui::contract::{Politeness, announce};
 use craft::ui::runtime::frame::{ChromeToggle, request_chrome_toggle};
-pub(crate) use vectorcraft_ui_dialogs::menus::run::opt_bool;
+pub(crate) use vectorcraft_ui_dialogs::menus::run::{opt_bool, opt_text};
 
 use super::invoke::open_menu_dialog;
 use super::model::home_key;
@@ -1082,7 +1082,7 @@ fn run_ui_part7(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
             let on = |k: &str| opt_bool(p, k).map(|on| on.unwrap_or(false));
             on("spot")
                 .and_then(|spot| Ok((spot, on("global")?)))
-                .and_then(|(spot, global)| crate::dialogs::new_swatch::open(app, spot, global, s("group").as_deref()))
+                .and_then(|(spot, global)| crate::dialogs::new_swatch::open(app, spot, global, opt_text(p, "group")?))
         }
         "ui.newColorGroup" => {
             let names = p.get("swatches").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect());
@@ -1091,7 +1091,7 @@ fn run_ui_part7(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
         "ui.colorGroupOptions" => crate::dialogs::color_group_options::open(app, p),
         "ui.colorPicker" => crate::dialogs::open_color_picker(app, p),
         "ui.sampleScreenColor" => crate::screen_color::start(app, p),
-        "ui.graphicStyleOptions" => crate::dialogs::graphic_style_options::open(app, s("name").as_deref()),
+        "ui.graphicStyleOptions" => opt_text(p, "name").and_then(|name| crate::dialogs::graphic_style_options::open(app, name)),
         "ui.charStyleOptions" => match s("name") {
             Some(name) => crate::dialogs::char_style_options::open(app, &name),
             None => Err("missing `name`".into()),
@@ -1105,7 +1105,10 @@ fn run_ui_part7(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
         "ui.newCharStyle" => crate::panels::text_styles::open_new(app, crate::panels::text_styles::Kind::Char),
         "ui.newParaStyle" => crate::panels::text_styles::open_new(app, crate::panels::text_styles::Kind::Para),
         "ui.symbolOptions" => {
-            let name = s("name");
+            let name = match opt_text(p, "name") {
+                Ok(name) => name,
+                Err(e) => return Some(Err(e)),
+            };
             let edit = match opt_bool(p, "edit") {
                 Ok(edit) => edit.unwrap_or(false),
                 Err(e) => return Some(Err(e)),
@@ -1118,13 +1121,13 @@ fn run_ui_part7(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
                 if keep_art {
                     return Some(Err("`keepArt` applies only to a new symbol".into()));
                 }
-                crate::dialogs::symbol_options::open_edit(app, name.as_deref())
+                crate::dialogs::symbol_options::open_edit(app, name)
             } else {
                 crate::dialogs::symbol_options::open(app, keep_art)
             }
         }
         "ui.newBrush" => crate::dialogs::new_brush::open(app, p.get("ids").cloned()),
-        "ui.brushOptions" => crate::dialogs::brush_options::open(app, s("name").as_deref()),
+        "ui.brushOptions" => opt_text(p, "name").and_then(|name| crate::dialogs::brush_options::open(app, name)),
         "ui.brushObjectOptions" => crate::dialogs::brush_options::open_object(app),
         "tool.options" => match p.get("tool") {
             None | Some(Value::Null) => Err("missing `tool`".into()),
@@ -1198,10 +1201,7 @@ fn run_ui_part8(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
 fn run_ui_part9(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
     let s = |k: &str| p.get(k).and_then(Value::as_str).map(str::to_string);
     let r = match id {
-        "ui.flattenerPresetsDialog" => {
-            crate::dialogs::flattener_presets::open(app, s("selected").as_deref());
-            Ok(Value::Null)
-        }
+        "ui.flattenerPresetsDialog" => open_presets(app, p, |app, name| crate::dialogs::flattener_presets::open(app, name)),
         "ui.tracingPresetsDialog" => crate::dialogs::tracing_presets::open(app, p.get("selected")).map(|()| Value::Null),
         "ui.flattenerPreview" => crate::panels::flattener_preview::command(app, p),
         "ui.foldPreview" => crate::addons::packaging::preview::command(app, p),
@@ -1315,10 +1315,7 @@ fn run_ui_part11(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result
         "ui.rasterEffectsSettingsDialog" => crate::dialogs::raster_effects::open(app),
         "ui.effectGalleryDialog" => crate::dialogs::effect_gallery::open(app, p),
         "ui.threeDMaterials" => crate::panels::three_d::open_materials(app),
-        "ui.pdfPresetsDialog" => {
-            crate::dialogs::pdf_presets::open(app, s("selected").as_deref());
-            Ok(Value::Null)
-        }
+        "ui.pdfPresetsDialog" => open_presets(app, p, |app, name| crate::dialogs::pdf_presets::open(app, name)),
         "ui.pdfPresetDialog" => crate::dialogs::open_pdf_preset(app, p),
         // Save for Office Documents…: its dialog; with options, pick the file (or write `path`).
         "document.exportForOffice" if p.as_object().is_none_or(|o| o.is_empty()) => crate::dialogs::office_export::open(app),
@@ -1444,14 +1441,15 @@ fn run_ui_part12(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result
     Some(r)
 }
 
+/// Opens a preset manager with its `open` on the preset `{selected?}` names. A value that names no preset is an error.
+fn open_presets(app: &mut VectorcraftApp, p: &Value, open: fn(&mut VectorcraftApp, Option<&str>) -> Result<(), String>) -> Result<Value, String> {
+    open(app, opt_text(p, "selected")?).map(|()| Value::Null)
+}
+
 /// UI commands, part 13.
 fn run_ui_part13(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
-    let s = |k: &str| p.get(k).and_then(Value::as_str).map(str::to_string);
     let r = match id {
-        "ui.printPresetsDialog" => {
-            crate::dialogs::print_presets::open(app, s("selected").as_deref());
-            Ok(Value::Null)
-        }
+        "ui.printPresetsDialog" => open_presets(app, p, crate::dialogs::print_presets::open),
         "ui.printPresetDialog" => crate::dialogs::print::open_preset(app, p),
         "plugin.dialog" => crate::dialogs::plugin::open(app, p),
         crate::dialogs::plugin::EDIT_COMMAND => crate::dialogs::plugin::open_edit(app, p),
@@ -1468,10 +1466,7 @@ fn run_ui_part13(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result
         "ui.runScript" => crate::dialogs::script_run::command(app, p),
         crate::scripts_menu::COMMAND => crate::scripts_menu::run(app, p),
         "ui.perspectiveGridDialog" => crate::dialogs::perspective_grid::open(app),
-        "ui.perspectivePresetsDialog" => {
-            crate::dialogs::perspective_presets::open(app, s("selected").as_deref());
-            Ok(Value::Null)
-        }
+        "ui.perspectivePresetsDialog" => open_presets(app, p, |app, name| crate::dialogs::perspective_presets::open(app, name)),
         "ui.savePerspectivePreset" => crate::dialogs::perspective_grid::open_save(app),
         id if id.starts_with(crate::dialogs::perspective_presets::SLOT) => match crate::dialogs::perspective_presets::slot_preset(app, id) {
             Some(name) => app.run("perspective.grid.preset", json!({ "name": name })),

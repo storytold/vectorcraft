@@ -6,7 +6,7 @@
 //! what is particular to print presets.
 
 use serde_json::json;
-use vectorcraft_engine::cmd::printpresets::{DEFAULT_PRESET, PRESET_EXTS, PRESET_FORMAT, changes};
+use vectorcraft_engine::cmd::printpresets::{DEFAULT_PRESET, PRESET_EXTS, PRESET_FORMAT, changes, is_default};
 
 use vectorcraft_ui_dialogs::print_presets::{KEY, SOURCE, rows};
 
@@ -14,9 +14,10 @@ use super::preset_manager::{self, Detail, ManagerAction, ManagerEvent};
 use super::print::{changed_lines, labelled, open_preset, paper_unit, section_of};
 use crate::VectorcraftApp;
 
-/// Open the presets manager on `selected` (default: [Default]).
-pub fn open(app: &mut VectorcraftApp, selected: Option<&str>) {
-    preset_manager::open(app, &SOURCE, selected.unwrap_or(DEFAULT_PRESET));
+/// Open the presets manager on `selected`. Omission or `default` opens [Default].
+pub fn open(app: &mut VectorcraftApp, selected: Option<&str>) -> Result<(), String> {
+    let selected = selected.unwrap_or(DEFAULT_PRESET);
+    preset_manager::open(app, &SOURCE, if is_default(selected) { DEFAULT_PRESET } else { selected })
 }
 
 /// What the manager shows beside the list for the preset `name`: how it differs from [Default].
