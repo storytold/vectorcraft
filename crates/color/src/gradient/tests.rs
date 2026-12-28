@@ -692,6 +692,35 @@ fn ink_amounts(c: &Color) -> [f32; 4] {
     c.black_ink().map_or_else(|| c.to_cmyk(), |k| [0.0, 0.0, 0.0, k])
 }
 
+/// The stops of an ink ramp follow the mixed inks in display colors, where the gradient's own two stops
+/// don't, and are all CMYK. Grays and moved midpoints between blacks show as black ink.
+#[test]
+fn an_ink_ramp_follows_the_mixed_inks_in_display_colors() {
+    let (orange, green) = (Color::cmyk(0.0, 0.7, 1.0, 0.0), Color::cmyk(0.8, 0.0, 0.9, 0.2));
+    let paper = Color::cmyk(0.0, 0.0, 0.0, 0.0);
+    let mut gray = two_stops(Color::gray(0.0), Color::gray(1.0), GradientMethod::Classic);
+    gray.stops[0].midpoint = 0.3;
+    let mut fade = two_stops(orange, paper, GradientMethod::Classic);
+    fade.stops[1].opacity = 0.0;
+    for g in [two_stops(orange, green, GradientMethod::Classic), fade, two_stops(paper, Color::rgb(0.1, 0.4, 0.8), GradientMethod::Perceptual), gray]
+    {
+        let ramp = g.with_ink_curves(ink_amounts);
+        assert!(ramp.stops.iter().all(|s| matches!(s.color, Color::Cmyk { .. })), "{:?}", ramp.stops);
+        assert_eq!((ramp.stops[0].offset, ramp.stops.last().unwrap().offset), (0.0, 1.0));
+        let inks = g.in_inks(ink_amounts).unwrap_or(g);
+        for i in 0..=100 {
+            let t = i as f32 / 100.0;
+            let ((shown, opacity), (want, through)) = (ramp.sample(t), inks.sample_keep_model(t));
+            let [c, m, y, k] = ink_amounts(&want);
+            let want = Color::cmyk(c, m, y, k).to_rgb();
+            assert!(apart(shown.to_rgb(), want) <= 1.0 / 255.0 && (opacity - through).abs() < 0.01, "{:?} at {t}: {shown:?}", inks.stops);
+        }
+    }
+    let plain = two_stops(orange, green, GradientMethod::Classic);
+    let middle = |g: &Gradient| g.sample(0.5).0.to_rgb();
+    assert!(apart(middle(&plain), middle(&plain.with_ink_curves(ink_amounts))) > 10.0 / 255.0);
+}
+
 /// A Classic midpoint between two amounts of black mixes as inks already.
 #[test]
 fn a_moved_midpoint_between_grays_mixes_as_inks() {

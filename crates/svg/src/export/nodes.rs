@@ -7,7 +7,9 @@ use vectorcraft_doc::symbol_overrides::SymbolOverride;
 use vectorcraft_doc::{InlinePlacement, Knockout, MaskId, OpacityMask};
 
 use super::output::{sanitize_id, valid_xml_value, xml_attr_escape};
-use super::paint::{MAX_IMAGE_SIZES, SHARED_IMAGE_SIZE, StrokePlan, exact_matrix, has_raster, pixel_gradient, shown_ramp, shown_stroke};
+use super::paint::{
+    MAX_IMAGE_SIZES, SHARED_IMAGE_SIZE, StrokePlan, exact_matrix, has_raster, mixes_spot_inks, pixel_gradient, shown_ramp, shown_stroke,
+};
 use super::text::OUTLINE_TOLERANCE;
 use super::{
     Affine, AppearanceItem, ArtPlace, BezPath, BlendMode, Document, DrawnSize, FillRule, FilterContext, HashMap, ImageSizes, ImageTag, KnockoutMark,
@@ -1581,7 +1583,13 @@ impl Writer<'_> {
                                 p.extend(opacity);
                                 p.extend(blend);
                                 self.xf = slice_xf;
+                                // Slices of a ramp in display colors ([`shown_ramp`]) mix them, as mask
+                                // art does. The others mix their colors in inks.
+                                let on_screen =
+                                    in_mask || matches!(original.paint(), Paint::Gradient(g) if mixes_spot_inks(self.doc, &g.gradient, false));
+                                self.canvas_space.in_mask = on_screen;
                                 self.sliced(&ws, &p, &side);
+                                self.canvas_space.in_mask = in_mask;
                             }
                         }
                         (WrittenShape::Fill(outlines), _) => {
