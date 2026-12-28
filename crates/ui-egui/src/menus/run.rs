@@ -2,6 +2,8 @@ use craft::behavior::dock::Action;
 use craft::ui::canvas::{ViewCommands, ViewRequest};
 use craft::ui::contract::{Politeness, announce};
 use craft::ui::runtime::frame::{ChromeToggle, request_chrome_toggle};
+use vectorcraft_engine::EngineError;
+use vectorcraft_engine::cmd::params::{check_file_values, check_saved_file_values};
 pub(crate) use vectorcraft_ui_dialogs::menus::run::opt_bool;
 
 use super::invoke::open_menu_dialog;
@@ -107,21 +109,59 @@ fn opt_point(p: &Value, key: &str) -> Result<Option<craft_geom::Point>, String> 
     }
 }
 
-/// Handle a UI command. `None` = not a UI command (the engine handles it).
 /// `params` has only keys the params description of engine command `id` names, or the parameter
-/// error naming the one it doesn't (#1442). The UI's own commands aren't checked yet: their
-/// descriptions haven't been audited against what they read.
+/// error naming the one it doesn't (#1442). The keys of the UI's own commands aren't checked yet: their
+/// descriptions haven't been audited against what they read. A `path` or another file value of theirs
+/// that is of the wrong type is an error ([`check_file_values`]).
 /// `file.save` and `file.exportForScreens` take the params of the engine command they run.
 pub fn check_params(session: &vectorcraft_engine::Session, id: &str, params: &Value) -> Result<(), String> {
-    let id = match id {
+    let id = engine_command(id);
+    if UI_COMMANDS.iter().any(|c| c.0 == id) {
+        return check_files(id, params, false);
+    }
+    session.check_params(id, params).map_err(|e| e.to_string())
+}
+
+/// The engine command whose params `file.save` and `file.exportForScreens` take, else `id` itself.
+fn engine_command(id: &str) -> &str {
+    match id {
         "file.save" => "document.save",
         "file.exportForScreens" => "document.exportForScreens",
         id => id,
-    };
-    if UI_COMMANDS.iter().any(|c| c.0 == id) {
-        return Ok(());
     }
-    session.check_params(id, params).map_err(|e| e.to_string())
+}
+
+/// [`check_params`] for a command the app runs, in full when `full`, and only its file values ([`check_files`]) otherwise and
+/// for a saved step that is played.
+pub(crate) fn check_call(session: &vectorcraft_engine::Session, id: &str, params: &Value, full: bool) -> Result<(), String> {
+    let saved = session.replaying();
+    if full && !saved { check_params(session, id, params) } else { check_files(engine_command(id), params, saved) }
+}
+
+/// The files and folders `params` of command `id` name are of the type the command reads ([`check_file_values`], and
+/// [`check_saved_file_values`] when they are those of a `saved` step).
+fn check_files(id: &str, params: &Value, saved: bool) -> Result<(), String> {
+    // `file.place` passes its params on to the engine command of that id, whose description names them all.
+    let engine = vectorcraft_engine::find_command(id).map(|spec| spec.params);
+    let Some(doc) = engine.or_else(|| UI_COMMANDS.iter().find(|c| c.0 == id).map(|c| c.3)) else { return Ok(()) };
+    let checked = if saved { check_saved_file_values(id, doc, params) } else { check_file_values(id, doc, params) };
+    checked.map_err(|e| match e {
+        // As the UI's own commands word their errors.
+        EngineError::BadParams { msg, .. } => msg,
+        e => e.to_string(),
+    })
+}
+
+/// The control-channel requests that read their `path` themselves.
+const PATH_METHODS: &[&str] = &["app.open", "ui.render", "ui.screenshot"];
+
+/// The `path` in the params `p` of control-channel request `method`, when it is one of [`PATH_METHODS`], is a string
+/// or left out (missing or null).
+pub(crate) fn check_request_path(method: &str, p: &Value) -> Result<(), String> {
+    match p.get("path") {
+        Some(path) if PATH_METHODS.contains(&method) && !path.is_null() && !path.is_string() => Err("`path` must be a string".into()),
+        _ => Ok(()),
+    }
 }
 
 /// Runs `id` when the UI runs it itself: one of [`UI_COMMANDS`], or an engine command the UI

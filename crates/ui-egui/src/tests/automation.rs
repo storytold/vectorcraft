@@ -247,6 +247,55 @@ fn shortcut_sets_are_read_only_inside_the_read_root() {
     let _ = std::fs::remove_dir_all(base);
 }
 
+/// A control request whose file or folder is of the wrong type is an error. No dialog opens, and no document is opened or
+/// saved.
+#[test]
+fn a_file_of_the_wrong_type_is_refused_and_opens_no_picker() {
+    let (mut app, tx, base) = confined("path-types");
+    let own = s(base.join("out/doc.vectorcraft"));
+    app.run("file.new", json!({"width": 100, "height": 50})).unwrap();
+    app.run("file.saveAs", json!({"path": own})).unwrap();
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+    let list = json!([s(base.join("in/a.svg"))]);
+    let execute = |command: &str, params: Value| ("engine.execute", json!({"command": command, "params": params}));
+    let text = "`path` must be a string";
+    for ((method, params), says) in [
+        (execute("file.open", json!({"path": list})), text),
+        (execute("file.save", json!({"path": list})), text),
+        (execute("file.newFromTemplate", json!({"path": list})), text),
+        (execute("file.export.png", json!({"path": list})), text),
+        (execute("file.print", json!({"path": list})), text),
+        (execute("docInfo.save", json!({"path": list})), text),
+        (execute("ui.installPlugin", json!({"path": list})), text),
+        (execute("ui.installPlugin", json!({"dataBase64": list})), "`dataBase64` must be a string"),
+        (execute("ui.findFontsInFolder", json!({"folder": list})), "`folder` must be a string"),
+        (execute("file.place", json!({"paths": s(base.join("in/a.svg"))})), "`paths` must be a list"),
+        (execute("file.place", json!({"paths": [s(base.join("in/a.svg")), 5]})), "paths must be strings"),
+        (execute("file.place", json!({"path": s(base.join("in/a.svg")), "paths": [5]})), "paths must be strings"),
+        (execute("file.place", json!({"path": s(base.join("in/a.txt")), "name": 5})), "`name` must be a string"),
+        (("app.open", json!({"path": list})), text),
+        (("app.save", json!({"path": list})), text),
+        (("ui.render", json!({"path": list})), text),
+        (("ui.screenshot", json!({"path": list})), text),
+    ] {
+        let r = request(&mut app, &tx, method, params.clone());
+        assert!(r["error"].as_str().is_some_and(|e| e.contains(says)), "{method} {params}: {r}");
+        assert!(open_dialogs(&app).is_empty(), "{method} {params}: no dialog opens");
+    }
+    // Check file validation with full parameter checking disabled, then exercise the app entry point.
+    for (command, params) in [("file.open", json!({"path": list})), ("file.save", json!({"path": list})), ("file.print", json!({"path": list}))] {
+        let e = crate::menus::check_call(&app.session, command, &params, false).unwrap_err();
+        assert_eq!(e, text, "{command}");
+        assert!(crate::menus::check_call(&app.session, command, &json!({"path": null, "noSuchKey": 1}), false).is_ok(), "{command}");
+        let error = app.run(command, params).unwrap_err();
+        assert!(error.contains(text), "{command}: {error}");
+        assert!(open_dialogs(&app).is_empty(), "{command}: no dialog opens");
+    }
+    assert_eq!(app.session.documents().len(), 1);
+    assert!(app.session.active().unwrap().is_dirty(), "nothing is saved over the document's own file");
+    let _ = std::fs::remove_dir_all(base);
+}
+
 #[test]
 fn note_recent_records_the_spelling_without_a_key_when_read_is_refused() {
     let (mut app, _, base) = confined("recent-key");
