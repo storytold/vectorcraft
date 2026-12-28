@@ -261,15 +261,16 @@ fn read_path_for(path: &str, _: &Value, _: Mode, _: &str) -> Result<Vec<u8>> {
 /// The VectorCraft document that `path` of `file.place`'s params `p` names, left on disk when it is
 /// placed as an editable copy (`link` false): its reader takes parts of it ([`super::opens_in_parts`]).
 /// `None` for any other file, which [`place_bytes`] reads: a placed document that stays linked holds
-/// its whole file, and an importer that `importer` names is handed it.
+/// its whole file, an importer that `importer` names is handed it, and a file with the name of a text
+/// file is placed as text.
 pub(crate) fn place_in_parts(p: &Value, cmd: &str) -> Result<Option<OpenFile>> {
     let Some(path) = str_param(p, "path").filter(|_| !bool_or(p, "link", true)) else { return Ok(None) };
     // A layer comp is an error for a file of these formats, which the read of the whole file reports.
     if named(p, cmd)?.is_some() || p.get("layerComp").is_some_and(|v| !v.is_null()) {
         return Ok(None);
     }
-    let file = super::reader::in_parts(path, &Value::Null)?;
-    Ok(file.filter(|file| crate::cmd::place::document::is_native(path, file.head())))
+    let native = |head: &[u8]| !crate::cmd::place::opens_as_text(path, head) && crate::cmd::place::document::is_native(path, head);
+    Ok(super::reader::in_parts(path, &Value::Null)?.filter(|file| native(file.head())))
 }
 
 /// The bytes of the file `path` of `file.place`'s params `p` names, as [`place_source`] reads them for

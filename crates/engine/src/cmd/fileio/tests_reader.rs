@@ -89,6 +89,16 @@ fn a_native_file_placed_as_a_copy_is_not_read_whole() {
     assert_eq!(read_whole(&mut s, "file.place", json!({"path": path})), [path.as_str()]);
 }
 
+/// A native file with the name of a text file is placed as text, as its bytes are.
+#[test]
+fn a_native_file_named_as_text_is_not_placed_as_a_drawing() {
+    for name in ["art.txt", "art.vectorcraft"] {
+        let (_dir, path) = native_file(name, 1 << 10);
+        let file = super::importer::place_in_parts(&json!({"path": path, "link": false}), "file.place").unwrap();
+        assert_eq!(file.is_some(), name == "art.vectorcraft", "{name}");
+    }
+}
+
 #[test]
 fn an_oversized_native_file_is_refused_without_being_read_whole() {
     let (_dir, path) = native_file("art.vectorcraft", 1 << 10);
