@@ -217,12 +217,12 @@ fn looking_a_character_up_counts_the_character_maps_subtables() {
 }
 
 /// The outlines kept for the file's font count against the memory limit once for a character: type
-/// that shows it again holds no more.
+/// that shows it again holds no more, and type of spaces alone holds none.
 #[test]
 fn outlines_kept_for_the_files_font_count_against_the_memory_limit() {
-    // The bytes of the outlines kept and all bytes counted, for a glyph of `parts`.
-    let kept = |parts: &[u16], shows: usize| {
-        let set = font_of(&strings(&with_glyph_3(composite(parts))), &[3]).replace("/g1", "/A");
+    // The bytes of the outlines kept and all bytes counted, for a glyph of `parts` named `name`.
+    let kept_as = |name: &str, parts: &[u16], shows: usize| {
+        let set = font_of(&strings(&with_glyph_3(composite(parts))), &[3]).replace("/g1", name);
         let program = format!("{set}/Plain42 findfont 50 scalefont setfont 10 20 moveto {}", "<01> show ".repeat(shows));
         let mut it = after(program.as_bytes());
         let bytes = (it.out.file_glyphs.outline_bytes(), it.allocated());
@@ -231,9 +231,13 @@ fn outlines_kept_for_the_files_font_count_against_the_memory_limit() {
     };
     for shows in [1, 3] {
         // Fonts of the same size, whose glyph draws the square twice and once.
-        let (two, one) = (kept(&[1, 1], shows), kept(&[1, 2], shows));
+        let kept = |parts| kept_as("/A", parts, shows);
+        let (two, one) = (kept(&[1, 1]), kept(&[1, 2]));
         assert!(two.0 > one.0, "{two:?} {one:?}");
         assert_eq!(two.1 - one.1, two.0 - one.0, "shown {shows} times");
+        let spaces = |parts| kept_as("/space", parts, shows);
+        let (two, one) = (spaces(&[1, 1]), spaces(&[1, 2]));
+        assert_eq!((two.0, one.0, two.1), (0, 0, one.1), "spaces shown {shows} times");
     }
 }
 

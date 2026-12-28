@@ -213,6 +213,8 @@ pub fn doc_tabs(app: &mut VectorcraftApp, ui: &mut Ui) {
             DocumentTabsEvent::Selected(w) if held => {
                 ui.data_mut(|d| d.insert_temp(pressed, w));
             }
+            // The move of its patterns alone goes on in the document it began in.
+            DocumentTabsEvent::Selected(_) | DocumentTabsEvent::Picked(_) if carrying && app.canvas.moves_patterns => {}
             DocumentTabsEvent::Selected(w) | DocumentTabsEvent::Picked(w) => {
                 doc_windows::show_window(app, w);
                 if carrying {

@@ -602,6 +602,7 @@ impl From<NodeWire> for Node {
             operand_instance: false,
             outlined_text_stroke: false,
             shape_source: None,
+            woven: vec![],
             hidden_text_strokes: false,
             converted_type: false,
             repeater_copies: false,
