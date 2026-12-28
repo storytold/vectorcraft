@@ -255,6 +255,12 @@ pub struct ToolContext<'a> {
     /// every change of the document or the selection: what a tool keeps between pointer events
     /// for the document as it is (the snap targets of hovering) is keyed on it.
     pub revision: (u64, u64),
+    /// The newest step in the current undo history, even when `doc` is an older snapshot on
+    /// screen. The number is unique to the step and survives Undo and Redo. It is 0 with no step.
+    pub undo_step: u64,
+    /// Whether Undo took back the step with this number (see [`Self::undo_step`]). A step that the
+    /// history no longer keeps but that is still in effect was not undone.
+    pub step_undone: Option<&'a dyn Fn(u64) -> bool>,
     /// The document is still the snapshot of an unapplied typing preview. The Type tool's
     /// pending runs are current text, rather than an edit from outside the tool.
     pub deferred_text_preview: bool,

@@ -18,6 +18,7 @@ mod compound_shape;
 mod constrain_new;
 mod constrain_tools;
 mod curvature_circle;
+mod curvature_undo;
 mod cut;
 mod delete_keeps_joined;
 mod double_click_adds_anchor;

@@ -1048,11 +1048,14 @@ impl Session {
         });
         let new_type_attrs = crate::cmd::newtype::in_setup(st, &st.new_type_attrs);
         let fit_bounds = |id| st.clicked_art_bounds(doc, id);
+        let step_undone = |step| st.history.undone(step);
         let cx = ToolContext {
             doc,
             ruler_origin: doc.ruler_origin_for(view.artboard),
             ruler_ticks: view.ruler_ticks,
             revision: (st.uid, shown.map_or(st.revision, |shown| shown.revision)),
+            undo_step: st.history.undo.last().map_or(0, crate::HistoryEntry::origin),
+            step_undone: Some(&step_undone),
             deferred_text_preview: st.interaction.as_ref().is_some_and(|it| {
                 it.label == "Typing"
                     && std::sync::Arc::ptr_eq(&it.doc, &st.doc)
@@ -2560,6 +2563,7 @@ impl Session {
     /// Has the active tool started something that Escape ends while no button is pressed (see
     /// `Tool::ends_on_escape`)?
     pub fn tool_ends_on_escape(&mut self, view: ViewInfo) -> bool {
+        self.tell_tool_history_moved();
         self.with_tool_cx(view, |t, cx| t.ends_on_escape(cx))
     }
 
@@ -2667,6 +2671,7 @@ impl Session {
     /// The pointer the active tool shows at `p`. With Cmd held, the pointer of the selection tool a
     /// press would borrow ([`Self::lend_selection_tool`]).
     pub fn cursor(&mut self, p: Point, mods: Mods, view: ViewInfo) -> Cursor {
+        self.tell_tool_history_moved();
         if self.borrowed_handle_hover.is_some_and(|hover| {
             hover.key != self.hover_key(&mods) || hover.pointer != p || hover.view != view || hover.widget != self.prefs.perspective_widget
         }) {

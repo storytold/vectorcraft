@@ -1092,6 +1092,8 @@ pub(crate) mod testutil {
             ruler_origin: d.ruler_origin_for(0),
             ruler_ticks: None,
             revision: (0, 0),
+            undo_step: 0,
+            step_undone: None,
             deferred_text_preview: false,
             selection: s,
             cancel_selection: None,
