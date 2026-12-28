@@ -233,7 +233,7 @@ impl<'a> Unpacked<'a> {
                 let mut copied = 0u64;
                 let mut order: Vec<usize> = (0..wanted.len()).collect();
                 order.sort_by_key(|&i| wanted.get(i).map_or(0, |w| w[0]));
-                let mut s = Stream { r: Box::new(io::Cursor::new(read).chain(rest)), pos: 0, file, at, left: work };
+                let mut s = Stream { r: Box::new(io::Cursor::new(read).chain(rest)), replay: None, pos: 0, file, at, left: work };
                 // How far into the data the stream has been: the bytes copied stay within it.
                 let mut seen = 0u64;
                 for i in order {
@@ -276,6 +276,7 @@ fn within(wanted: &[[u64; 2]], each: u64, all: u64) -> Result<(), FormatError> {
 /// The data after a compressed file's JSON, being unpacked.
 struct Stream<'a> {
     r: Box<dyn Read + 'a>,
+    replay: Option<flate2::bufread::GzDecoder<io::Take<&'a [u8]>>>,
     /// Where `r` is in the data after the JSON.
     pos: u64,
     file: &'a [u8],
@@ -300,11 +301,29 @@ impl Stream<'_> {
         Ok(())
     }
 
+    /// Every restarted read, including a gap between entries, must bound both the
+    /// compressed input (empty stored blocks) and its output (high expansion).
+    fn read_with(&mut self, n: u64, f: impl FnOnce(&mut dyn Read) -> io::Result<u64>) -> Result<u64, FormatError> {
+        let cap = n.min(self.left.saturating_add(1));
+        let (got, input) = match &mut self.replay {
+            Some(dec) => {
+                dec.get_mut().set_limit(self.left);
+                let result = f(&mut (&mut *dec).take(cap));
+                let input = self.left - dec.get_ref().limit();
+                if input == self.left && !dec.get_ref().get_ref().is_empty() && !matches!(result,Ok(read) if read>=cap) {
+                    return Err(FormatError::TooBig);
+                }
+                (result.map_err(damaged)?, input)
+            }
+            None => (f(&mut (&mut self.r).take(cap)).map_err(damaged)?, 0),
+        };
+        self.spend(got.max(input))?;
+        Ok(got)
+    }
+
     /// Unpack and drop up to `n` bytes → how many there were.
     fn skip(&mut self, n: u64) -> Result<u64, FormatError> {
-        // One byte past the budget at most, so going over it is seen without doing the work.
-        let skipped = io::copy(&mut (&mut self.r).take(n.min(self.left.saturating_add(1))), &mut io::sink()).map_err(damaged)?;
-        self.spend(skipped)?;
+        let skipped = self.read_with(n, |r| io::copy(r, &mut io::sink()))?;
         self.pos += skipped;
         Ok(skipped)
     }
@@ -326,13 +345,11 @@ impl Stream<'_> {
                 return Err(FormatError::TooBig);
             }
             let skipped = replay.map_err(damaged)?;
-            // The remaining stream is consumed by the normal entry and gap accounting.
-            dec.get_mut().set_limit(u64::MAX);
             self.spend(skipped.max(read))?;
             if skipped < prefix {
                 return Ok(None);
             }
-            self.r = Box::new(dec);
+            self.replay = Some(dec);
             self.pos = offset;
         }
         let gap = offset - self.pos;
@@ -343,10 +360,9 @@ impl Stream<'_> {
         let n = usize::try_from(len).map_err(|_| FormatError::TooBig)?;
         // The length is the file's word: reserve up to a bound, and let real data grow the rest.
         bytes.try_reserve_exact(n.min(RESERVE_MAX)).map_err(|_| FormatError::TooBig)?;
-        let got = (&mut self.r).take(len.min(self.left.saturating_add(1))).read_to_end(&mut bytes).map_err(damaged)?;
-        self.spend(got as u64)?;
-        self.pos += got as u64;
-        Ok((got as u64 == len).then_some(bytes))
+        let got = self.read_with(len, |r| r.read_to_end(&mut bytes).map(|n| n as u64))?;
+        self.pos += got;
+        Ok((got == len).then_some(bytes))
     }
 }
 
@@ -447,6 +463,19 @@ mod tests {
         let wanted = [[1, 2], [2, 1]];
         assert_eq!(read(&wanted, 1 << 20).unwrap(), vec![Some(Arc::new(vec![7, 8])), Some(Arc::new(vec![8]))]);
         assert!(matches!(read(&wanted, 8000), Err(FormatError::TooBig)));
+
+        // Empty blocks after the first replayed byte also count, whether in a gap or an entry.
+        let mut after = file[..10].to_vec();
+        after.extend(stored(&[1], false));
+        for _ in 0..4000 {
+            after.extend(stored(&[], false));
+        }
+        after.extend(stored(&[2], true));
+        for gap in [0, 1] {
+            let mut stream = Stream { r: Box::new(io::empty()), replay: None, pos: 3, file: &after, at: 0, left: 8000 };
+            assert_eq!(stream.entry(0, 1).unwrap(), Some(vec![1]));
+            assert!(matches!(stream.entry(1 + gap, 1), Err(FormatError::TooBig)));
+        }
     }
 
     /// #3587: a compressed file's JSON is capped wherever the cap runs, so a small gzip that
