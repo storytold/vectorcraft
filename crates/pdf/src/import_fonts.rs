@@ -494,6 +494,24 @@ mod tests {
         assert_eq!(g.count, 2);
     }
 
+    #[test]
+    fn a_ligature_needs_room_for_its_missing_glyphs_in_the_file() {
+        let mut g = FileFontGlyphs::default();
+        let first = g.font("F", "Regular", FileFontInfo::default);
+        let font = g.font("G", "Regular", FileFontInfo::default);
+        let outline = BezPath::new();
+        assert!(g.gather_or_match(FileProgram { font: first, fs_type: None }, "i", &outline, 500.0));
+        let count = g.count;
+        TEST_MAX_GLYPHS.set(count + 1);
+        let program = FileProgram { font, fs_type: None };
+        assert!(!g.gather_or_match(program, "fi", &outline, 500.0));
+        assert!(!g.has_ligature(font, "fi"));
+        assert_eq!(g.count, count);
+        assert!(g.gather_or_match(program, "f", &outline, 500.0));
+        assert_eq!(g.count, max_glyphs());
+        TEST_MAX_GLYPHS.set(MAX_GLYPHS);
+    }
+
     /// Glyphs checked together share the room that is left in their font and in the whole file. A
     /// character that a ligature reserved room for, or one checked before, needs no more of it.
     #[test]

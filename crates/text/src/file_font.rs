@@ -27,8 +27,7 @@ const SCALE: f64 = FILE_FONT_UPEM as f64 / 1000.0;
 const ACCURACY: f64 = 0.5;
 /// The most glyphs a font is built with: TrueType counts them in 16 bits, `.notdef` included.
 pub const MAX_FILE_GLYPHS: usize = 65_534;
-/// The furthest a point may lie from the glyph's origin (font units): further, the glyph is left
-/// out (its character takes the substitute).
+/// The exclusive coordinate limit for the curve's bounds, in font units.
 const MAX_COORD: f64 = 30_000.0;
 
 /// A glyph a file drew: the character it shows, its outline (thousandths of an em, y up, as PDF
@@ -387,14 +386,19 @@ pub fn can_write_file_glyph(outline: &BezPath) -> bool {
     glyph(outline).is_some()
 }
 
-/// Whether `advance` (thousandths of an em) can be written into a font built from file glyphs. The
-/// font stores the nearest width it can hold for one that can't.
+/// Whether `advance` (thousandths of an em) fits after conversion to font units and rounding.
+/// The font stores the nearest width for finite widths outside its range, and 0 for nonfinite widths.
 pub fn can_write_file_advance(advance: f64) -> bool {
     (0.0..=f64::from(u16::MAX)).contains(&(advance * SCALE).round())
 }
 
-/// Whether the steps between consecutive points of `glyph` fit the 16 bits its table has for each.
-fn steps_fit(glyph: &SimpleGlyph) -> bool {
+/// Whether the glyph's contour count, point count, and coordinate steps fit the glyph table writer.
+fn simple_glyph_fits(glyph: &SimpleGlyph) -> bool {
+    // The writer requires fewer than i16::MAX contours and casts the point count to u16
+    // before subtracting one for each contour's end point index.
+    if glyph.contours.len() >= i16::MAX as usize || glyph.contours.iter().map(|c| c.len()).sum::<usize>() > u16::MAX as usize {
+        return false;
+    }
     let mut last = (0i16, 0i16);
     glyph.contours.iter().flat_map(|c| c.iter()).all(|p| {
         let (x, y) = std::mem::replace(&mut last, (p.x, p.y));
@@ -466,12 +470,17 @@ fn glyph(outline: &BezPath) -> Option<Glyph> {
     if out.elements().is_empty() {
         return Some(Glyph::Empty);
     }
-    // The control points are stored too, and can lie outside the curve.
-    let b = out.control_box();
+    let b = out.bounding_box();
     if !(b.is_finite() && b.x0 > -MAX_COORD && b.y0 > -MAX_COORD && b.x1 < MAX_COORD && b.y1 < MAX_COORD) {
         return None;
     }
-    SimpleGlyph::from_bezpath(&out).ok().filter(steps_fit).map(Glyph::Simple)
+    // Control points are stored too and can lie outside the curve bounds.
+    let b = out.control_box();
+    let coordinates = f64::from(i16::MIN)..=f64::from(i16::MAX);
+    if ![b.x0, b.y0, b.x1, b.y1].iter().all(|v| coordinates.contains(v)) {
+        return None;
+    }
+    SimpleGlyph::from_bezpath(&out).ok().filter(simple_glyph_fits).map(Glyph::Simple)
 }
 
 /// The most characters of a PostScript name.
@@ -708,13 +717,37 @@ mod tests {
         let mut apart = rect(-14000.0, 0.0, -13000.0, 500.0);
         apart.extend(rect(13000.0, 0.0, 14000.0, 500.0));
         assert!(!can_write_file_glyph(&apart));
-        for (control, fits) in [(14000.0, true), (20000.0, false)] {
+        for (control, fits) in [(16000.0, true), (20000.0, false)] {
             let mut curve = BezPath::new();
             curve.move_to((0.0, 0.0));
             curve.quad_to((0.0, control), (500.0, 0.0));
             curve.close_path();
             assert_eq!(can_write_file_glyph(&curve), fits, "{control}");
         }
+    }
+
+    #[test]
+    fn an_outline_with_too_many_contours_cannot_be_written() {
+        let contour = [PathEl::MoveTo((0.0, 0.0).into()), PathEl::LineTo((1.0, 1.0).into()), PathEl::ClosePath];
+        let mut outline = BezPath::new();
+        for _ in 0..i16::MAX - 1 {
+            outline.extend(contour);
+        }
+        assert!(can_write_file_glyph(&outline));
+        outline.extend(contour);
+        assert!(!can_write_file_glyph(&outline));
+    }
+
+    #[test]
+    fn an_outline_with_too_many_points_cannot_be_written() {
+        let mut outline = BezPath::new();
+        outline.move_to((0.0, 0.0));
+        for point in 1..u16::MAX {
+            outline.line_to((f64::from(point % 2), 1.0));
+        }
+        assert!(can_write_file_glyph(&outline));
+        outline.line_to((1.0, 1.0));
+        assert!(!can_write_file_glyph(&outline));
     }
 
     #[test]
