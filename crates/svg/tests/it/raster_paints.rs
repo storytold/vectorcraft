@@ -3,12 +3,16 @@
 //! the canvas paints it.
 
 use craft_geom::{Affine, FillRule, Point, Rect, shapes};
+use std::sync::Arc;
 use vectorcraft_color::freeform::spread_scale;
 use vectorcraft_color::{Color, Freeform, FreeformPoint, Gradient, GradientKind, GradientPaint, Paint};
-use vectorcraft_doc::{Appearance, AppearanceItem, CharStyle, Document, LineJoin, Node, NodeId, NodeKind, StrokeAlign, TextObject};
+use vectorcraft_doc::{
+    Appearance, AppearanceItem, CharStyle, Document, LineJoin, Node, NodeId, NodeKind, OpacityMask, PatternDef, StrokeAlign, Symbol, TextKind,
+    TextObject,
+};
 use vectorcraft_svg::{ExportOptions, ImageMode, export_full, import};
 use vectorcraft_testkit::format::base64_decode;
-use vectorcraft_testkit::raster::{assert_similar, render_artboard};
+use vectorcraft_testkit::raster::{assert_similar, render_artboard, render_region};
 
 /// Red at the top left, blue at the bottom right, a half-transparent green at the top right.
 fn freeform() -> Paint {
@@ -149,6 +153,219 @@ fn a_freeform_stroke_is_painted_to_the_tip_of_its_miter() {
     let (want, got) = (render_artboard(&d).over_white(100, 30), render_artboard(&back).over_white(100, 30));
     assert!(want[2] < 40, "the canvas paints the tip: {want:?}");
     assert!(want.iter().zip(got).all(|(w, g)| w.abs_diff(g) <= 16), "{got:?} vs {want:?}");
+}
+
+/// The canvas draws a pattern's tile as an image whose scale is a power of two, and the edge of a
+/// freeform gradient has the colors of the cells that size asks for. The image in the `<pattern>` has
+/// them too, in a tile drawn larger or smaller than its own size.
+#[test]
+fn a_freeform_gradient_in_a_tile_has_the_edge_colors_of_the_size_the_canvas_draws() {
+    // The gradient's box is 40 units wide from 8, and the center of its first cell on the canvas is
+    // halfway between the points. At 1.5 times its size the canvas draws the tile at 4 pixels a unit,
+    // so the box is 64 cells wide, and at a quarter of its size at half a pixel a unit, so the box is 8
+    // cells wide. At the tile's own size it would be 32 cells wide.
+    for (scale, red, y, (px, py)) in [(1.5, 8.625, 28.625, (18, 86)), (0.25, 13.0, 25.5, (3, 12))] {
+        let points = [(8.0, Color::rgb(0.0, 1.0, 0.0)), (red, Color::rgb(1.0, 0.0, 0.0))];
+        let mut g = GradientPaint::new(Gradient { kind: GradientKind::Freeform, ..Default::default() });
+        g.freeform = Some(Freeform { points: points.map(|(x, c)| FreeformPoint::new(Point::new(x, y), c)).to_vec(), ..Default::default() });
+        let mut ap = Appearance::basic(Paint::None, Paint::Gradient(Box::new(g)), 8.0);
+        for item in &mut ap.items {
+            if let AppearanceItem::Stroke(s) = item {
+                s.align = StrokeAlign::Outside;
+            }
+        }
+        let art = Node::path(NodeId(0), shapes::rectangle(Rect::new(12.0, 12.0, 44.0, 44.0)), ap);
+        let tiles = Paint::Pattern { pattern: "Tile".into(), xf: Affine::scale(scale) };
+        let mut d = doc_with(Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 160.0)), Appearance::basic(tiles, Paint::None, 0.0)));
+        let mut def = PatternDef::new("Tile", vec![Arc::new(art)]);
+        def.tile = Rect::new(0.0, 0.0, 200.0, 200.0);
+        d.patterns.push(def);
+        let back = import(&export_full(&d, &ExportOptions::default(), None).svg).unwrap();
+        // In the stroke's outer band, past the box, two pixels a point.
+        let [want, got] = [&d, &back].map(|d| render_region(d, d.artboards[0].rect, 2.0).over_white(px, py));
+        assert!(want[0] > 80 && want[1] > 80, "{scale}: the canvas mixes both points there: {want:?}");
+        assert!((0..3).all(|i| got[i].abs_diff(want[i]) <= 24), "{scale}: {got:?}, not {want:?}");
+    }
+}
+
+/// A pattern inside the tiles of another is written again for each size the canvas draws it at when
+/// its images depend on that size, up to a limit, and once when they don't.
+#[test]
+fn a_nested_tile_with_a_freeform_gradient_is_written_for_each_size_it_is_drawn_at() {
+    let square = |side: f64, paint: Paint| {
+        Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, side, side)), Appearance::basic(paint, Paint::None, 0.0))
+    };
+    // How many tiles are written for a page with a square of the outer pattern at each of `scales`, and
+    // whether the export warns that one stands in for another size.
+    let written = |inner: Node, scales: &[f64]| {
+        let mut d = Document::new(200.0, 160.0);
+        d.symbols.push(Symbol { dynamic: false, name: "Mark".into(), art: Arc::new(square(20.0, freeform())) });
+        let outer = square(40.0, Paint::Pattern { pattern: "Inner".into(), xf: Affine::IDENTITY });
+        for (name, art, side) in [("Inner", inner, 20.0), ("Outer", outer, 40.0)] {
+            let mut def = PatternDef::new(name, vec![Arc::new(art)]);
+            def.tile = Rect::new(0.0, 0.0, side, side);
+            d.patterns.push(def);
+        }
+        for (i, &scale) in scales.iter().enumerate() {
+            // Each placement is one of its own, also at the same scale.
+            let xf = Affine::translate((i as f64, 0.0)) * Affine::scale(scale);
+            let mut n = square(100.0, Paint::Pattern { pattern: "Outer".into(), xf });
+            n.id = d.alloc_id();
+            d.insert(d.default_layer(), 0, n).unwrap();
+        }
+        let out = export_full(&d, &ExportOptions::default(), None);
+        (out.svg.matches("<pattern ").count(), out.warnings.iter().any(|w| w.contains("at another size")))
+    };
+    assert_eq!(written(square(20.0, freeform()), &[1.0, 4.0]), (2 + 2, false));
+    assert_eq!(written(square(20.0, freeform()), &[1.0, 1.0]), (2 + 1, false), "both show the inner tile at one size");
+    assert_eq!(written(square(20.0, Paint::solid(Color::BLACK)), &[1.0, 4.0]), (2 + 1, false));
+    // The symbol's one definition serves every size.
+    let mark = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: Affine::IDENTITY });
+    assert_eq!(written(mark, &[1.0, 4.0]), (2 + 1, false));
+    let many: Vec<f64> = (-6..=3).map(|k| 2f64.powi(k)).collect();
+    assert_eq!(written(square(20.0, freeform()), &many), (10 + 8, true));
+}
+
+#[test]
+fn a_cached_lab_tile_makes_its_outer_tile_depend_on_mask_context() {
+    let tile = Rect::new(0.0, 0.0, 160.0, 160.0);
+    let square = |paint| Node::path(NodeId(0), shapes::rectangle(tile), Appearance::basic(paint, Paint::None, 0.0));
+    let tiled = |name: &str| square(Paint::Pattern { pattern: name.into(), xf: Affine::IDENTITY });
+    let mut g = GradientPaint::new(Gradient { kind: GradientKind::Freeform, ..Default::default() });
+    let points = [(0.0, Color::lab(0.0, 0.0, 0.0)), (2.0, Color::lab(100.0, 0.0, 0.0))];
+    g.freeform = Some(Freeform { points: points.map(|(x, c)| FreeformPoint::new(Point::new(x, 80.0), c)).to_vec(), ..Default::default() });
+    let mut d = doc_with(tiled("Inner"));
+    d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+    for (name, art) in [("Inner", square(Paint::Gradient(Box::new(g)))), ("Outer", tiled("Inner"))] {
+        let mut def = PatternDef::new(name, vec![Arc::new(art)]);
+        def.tile = tile;
+        d.patterns.push(def);
+    }
+    let mut outer = tiled("Outer");
+    outer.id = d.alloc_id();
+    d.insert(d.default_layer(), 1, outer).unwrap();
+    let patterns = |d: &Document| export_full(d, &ExportOptions::default(), None).svg.matches("<pattern ").count();
+    assert_eq!(patterns(&d), 2);
+
+    let mut masked = square(Paint::solid(Color::BLACK));
+    masked.id = d.alloc_id();
+    masked.extras_mut().mask = Some(Box::new(OpacityMask::new(tiled("Outer"), true)));
+    d.insert(d.default_layer(), 2, masked).unwrap();
+    assert_eq!(patterns(&d), 4);
+}
+
+/// Live type carries its scale on the `<text>`, so a pattern that fills its characters at two scales is
+/// written for both when its images depend on the size, in type on a path too.
+#[test]
+fn a_freeform_tile_in_scaled_live_type_is_written_for_the_size_of_the_type() {
+    let written = |on_path: bool, tile: Paint| {
+        let mut d = Document::new(200.0, 160.0);
+        let art = Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), Appearance::basic(tile, Paint::None, 0.0));
+        let mut def = PatternDef::new("Tile", vec![Arc::new(art)]);
+        def.tile = Rect::new(0.0, 0.0, 20.0, 20.0);
+        d.patterns.push(def);
+        for scale in [2.0, 4.0] {
+            let fill = Paint::Pattern { pattern: "Tile".into(), xf: Affine::IDENTITY };
+            let mut t = TextObject::point(Point::ZERO, "Type", CharStyle { fill, ..Default::default() });
+            if on_path {
+                t.kind = TextKind::OnPath { path: shapes::line(Point::ZERO, Point::new(60.0, 0.0)), start: 0.0, end: None };
+            }
+            t.xf = Affine::translate((20.0, 60.0)) * Affine::scale(scale);
+            let n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+            d.insert(d.default_layer(), 0, n).unwrap();
+        }
+        let svg = export_full(&d, &ExportOptions::default(), None).svg;
+        assert_eq!(svg.matches("<text ").count(), 2, "the type stays live: {svg}");
+        svg.matches("<pattern ").count()
+    };
+    for on_path in [false, true] {
+        assert_eq!(written(on_path, freeform()), 2, "on a path: {on_path}");
+        assert_eq!(written(on_path, Paint::solid(Color::BLACK)), 1, "on a path: {on_path}");
+    }
+}
+
+#[test]
+fn turned_type_on_a_path_shares_a_freeform_tile_at_the_same_size() {
+    let mut d = Document::new(200.0, 160.0);
+    let tile = Rect::new(0.0, 0.0, 20.0, 20.0);
+    let art = Node::path(NodeId(0), shapes::rectangle(tile), Appearance::basic(freeform(), Paint::None, 0.0));
+    let mut def = PatternDef::new("Tile", vec![Arc::new(art)]);
+    def.tile = tile;
+    d.patterns.push(def);
+    for turn in [-1.0, 1.0] {
+        let rotation = Affine::new([0.0, turn, -turn, 0.0, 0.0, 0.0]);
+        // Undo each quarter turn in the fill so both texts place the pattern at the same transform.
+        let fill = Paint::Pattern { pattern: "Tile".into(), xf: rotation.inverse() };
+        let mut t = TextObject::point(Point::ZERO, "Type", CharStyle { fill, ..Default::default() });
+        t.kind = TextKind::OnPath { path: shapes::line(Point::ZERO, Point::new(60.0, 0.0)), start: 0.0, end: None };
+        t.xf = Affine::translate((100.0, 80.0)) * rotation;
+        let n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+        d.insert(d.default_layer(), 0, n).unwrap();
+    }
+    let svg = export_full(&d, &ExportOptions::default(), None).svg;
+    assert_eq!(svg.matches("<pattern ").count(), 1);
+}
+
+/// In a CMYK document the canvas draws a gradient of Lab points in larger cells, so its colors past
+/// the box come from farther in, but not in an opacity mask, whose art it draws in screen colors.
+#[test]
+fn lab_points_past_the_box_take_the_larger_cells_of_a_cmyk_document() {
+    let art = {
+        // The gradient's box is 512 points wide from x 40: the center of its first cell is halfway
+        // between the points in cells of 8 points, and beside the black one in cells of 2.
+        let points = [(40.0, 0.0), (48.0, 100.0)].map(|(x, l)| FreeformPoint::new(Point::new(x, 296.0), Color::lab(l, 0.0, 0.0)));
+        let mut g = GradientPaint::new(Gradient { kind: GradientKind::Freeform, ..Default::default() });
+        g.freeform = Some(Freeform { points: points.to_vec(), ..Default::default() });
+        let mut ap = Appearance::basic(Paint::None, Paint::Gradient(Box::new(g)), 40.0);
+        for item in &mut ap.items {
+            if let AppearanceItem::Stroke(s) = item {
+                s.align = StrokeAlign::Outside;
+            }
+        }
+        Node::path(NodeId(0), shapes::rectangle(Rect::new(60.0, 60.0, 532.0, 532.0)), ap)
+    };
+    let masked = |art: Node| {
+        let page = shapes::rectangle(Rect::new(0.0, 0.0, 600.0, 600.0));
+        let mut n = Node::path(NodeId(0), page, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        n.extras_mut().mask = Some(Box::new(OpacityMask::new(art, true)));
+        n
+    };
+    let svg = |mut d: Document| {
+        d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+        d.artboards[0].rect = Rect::new(0.0, 0.0, 600.0, 600.0);
+        export_full(&d, &ExportOptions::default(), None).svg
+    };
+    let past_the_box = |svg: &str| {
+        let png = png_of(svg);
+        png.get_pixel(0, png.height() / 2).0
+    };
+    let mixed = Color::lab(50.0, 0.0, 0.0).to_rgba8(1.0);
+    let art_pixel = past_the_box(&svg(doc_with(art.clone())));
+    let mask_pixel = past_the_box(&svg(doc_with(masked(art.clone()))));
+    assert!((0..3).all(|i| art_pixel[i].abs_diff(mixed[i]) <= 24), "{art_pixel:?}, not {mixed:?}");
+    assert!(mask_pixel[..3].iter().all(|&v| v < 60), "beside the black point: {mask_pixel:?}");
+
+    let mark = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: Affine::IDENTITY });
+    let symbol = Symbol { dynamic: false, name: "Mark".into(), art: Arc::new(art) };
+    let symbol_doc = |n| {
+        let mut d = doc_with(n);
+        d.symbols.push(symbol.clone());
+        d
+    };
+    let symbol_pixels = |svg: &str| svg.split("<symbol ").skip(1).map(|def| past_the_box(def.split_once("</symbol>").unwrap().0)).collect::<Vec<_>>();
+    assert_eq!(symbol_pixels(&svg(symbol_doc(mark.clone()))), [art_pixel]);
+    assert_eq!(symbol_pixels(&svg(symbol_doc(masked(mark.clone())))), [mask_pixel]);
+
+    let mut d = symbol_doc(mark.clone());
+    let mut mask = masked(mark);
+    mask.id = d.alloc_id();
+    d.insert(d.default_layer(), 1, mask).unwrap();
+    let pixels = symbol_pixels(&svg(d.clone()));
+    assert_eq!(pixels.len(), 2);
+    assert!(pixels.contains(&art_pixel) && pixels.contains(&mask_pixel), "{pixels:?}");
+
+    d.symbols[0].art = Arc::new(masked((*d.symbols[0].art).clone()));
+    assert_eq!(svg(d).matches("<symbol ").count(), 1);
 }
 
 /// An outside stroke paints the hole of an even-odd path. When the hole is too narrow for the clean

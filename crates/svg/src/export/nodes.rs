@@ -35,8 +35,8 @@ pub(super) struct SymbolDef {
     warp_pieces: bool,
     /// The regular definitions and, when needed, those that retain clear bounds for live filters: for
     /// the symbol's own size and axes (`None`) and, when the art holds `warp_pieces`, for each other
-    /// size and turn on the page ([`Writer::symbol_placement`]). Each list has one for every nesting
-    /// of the patterns around an instance that the others don't serve ([`PatternNesting::serves`]).
+    /// size and turn on the page ([`Writer::symbol_placement`]). Each list can hold definitions for
+    /// different pattern nesting, link contexts, or opacity mask contexts.
     written: HashMap<SymbolPlacement, [Vec<WrittenSymbol>; 2]>,
 }
 
@@ -55,6 +55,8 @@ struct WrittenSymbol {
     in_link: bool,
     /// The links in its art, written or not.
     links: Option<FoundLinks>,
+    /// This records the symbol's mask context if any images depend on it.
+    in_mask: Option<bool>,
     /// The copies of symbol art written in the def ([`MaskLog::copies`]).
     copies: usize,
     /// The masks written with the def ([`MaskLog`]).
@@ -62,11 +64,9 @@ struct WrittenSymbol {
 }
 
 impl WrittenSymbol {
-    /// Whether an instance where the patterns nest as `nest` can use it, `in_link` when the instance is
-    /// inside an `<a>`. One that holds links serves outside other links only, and one without its links
-    /// inside them.
-    fn serves(&self, nest: u32, in_link: bool) -> bool {
-        self.nesting.serves(nest) && (self.links.is_none() || self.in_link == in_link)
+    /// Returns whether the definition serves the instance's pattern nesting, link context, and mask context.
+    fn serves(&self, nest: u32, in_link: bool, in_mask: bool) -> bool {
+        self.nesting.serves(nest) && (self.links.is_none() || self.in_link == in_link) && self.in_mask.is_none_or(|m| m == in_mask)
     }
 }
 
@@ -2111,7 +2111,12 @@ impl Writer<'_> {
         let shared_masks = std::mem::take(&mut self.shared_masks);
         // Nothing is below the art on the canvas.
         self.wrapped = true;
+        let in_mask = std::mem::replace(&mut self.canvas_space.in_mask, true);
+        let mask_images = self.canvas_space.mask_images;
         let art = self.detached_picture(2 + usize::from(isolated), |w| w.node(&drawn));
+        // This art always uses mask colors, so it adds no mask dependence to the enclosing definition.
+        self.canvas_space.mask_images = mask_images;
+        self.canvas_space.in_mask = in_mask;
         self.wrapped = false;
         self.shared_masks = shared_masks;
         self.knockout = knockout;
@@ -3885,10 +3890,10 @@ impl Writer<'_> {
         let defs = self.symbols.get_mut(&key)?.written.entry(placement).or_default();
         let active = self.filter_context.active;
         let variant = usize::from(active);
-        // A definition serves where the patterns in it nest as they would in the instance's own art.
         let nest = self.pattern_nest;
         let in_link = self.links.open.is_some();
-        let serves = |w: &&WrittenSymbol| w.serves(nest, in_link);
+        let in_mask = self.canvas_space.in_mask;
+        let serves = |w: &&WrittenSymbol| w.serves(nest, in_link, in_mask);
         let own = defs[variant].iter().find(serves);
         // A `<use>` that would take the placed 9-slice art past `MAX_SYMBOL_NODES` gives way to
         // the instance's own art, which leaves out the instances that don't fit.
@@ -3901,6 +3906,7 @@ impl Writer<'_> {
                 self.filter_context.note_filter_dependent_art();
             }
             self.pattern_reach = self.pattern_reach.max(self.pattern_nest + written.nesting.levels);
+            self.canvas_space.mask_images += usize::from(written.in_mask.is_some());
             self.links.find_all(written.links.as_ref());
             let drops = written.links.as_ref().zip(self.links.open.as_deref()).is_some_and(|(links, open)| links.differ_from(open));
             let id = written.id.clone();
@@ -3913,12 +3919,12 @@ impl Writer<'_> {
         // A knockout shape shares its element's definitions, so they are no copies it repeats. Where
         // the element took the one written for use in a live filter or inside an `<a>`, the shape's own
         // holds the same copies and uses its masks.
-        let same_nest = |w: &&WrittenSymbol| w.nesting.serves(nest);
-        let first = self.masks.copies_again.and_then(|_| defs[1 - variant].iter().chain(&defs[variant]).find(same_nest));
+        let same_context = |w: &&WrittenSymbol| w.nesting.serves(nest) && w.in_mask.is_none_or(|m| m == in_mask);
+        let first = self.masks.copies_again.and_then(|_| defs[1 - variant].iter().chain(&defs[variant]).find(same_context));
         let again = first.map(|w| (w.copies, VecDeque::from(w.masks.clone())));
         // Nested instances multiply the appearances a symbol is defined with, and the sizes and turns
         // a bent image is defined for, as they multiply its copies. The base definition at the
-        // symbol's own size is written once for each nesting of the patterns around it.
+        // symbol's own size can serve multiple instances when their contexts match.
         let copy = if appearance == SymbolAppearance::Base && placement.is_none() {
             None
         } else {
@@ -3942,6 +3948,9 @@ impl Writer<'_> {
         let saved_stroke_xf = std::mem::replace(&mut self.stroke_instance_xf, Affine::IDENTITY);
         let saved_stroke_space = std::mem::take(&mut self.stroke_space);
         let saved_outer_xf = std::mem::replace(&mut self.outer_xf, def_xf);
+        let saved_drawn = self.canvas_space.drawn.take();
+        let saved_images = self.canvas_space.images;
+        let mask_images = self.canvas_space.mask_images;
         let saved_decimals = self.decimals;
         self.decimals = self.placed_decimals(def_xf);
         (self.xf, self.instance_xf, self.anonymous) = (Affine::IDENTITY, Affine::IDENTITY, false);
@@ -3975,6 +3984,8 @@ impl Writer<'_> {
         (self.xf, self.instance_xf, self.knockout, self.names, self.anonymous) = saved;
         self.knockout_levels = saved_levels;
         (self.outer_xf, self.decimals) = (saved_outer_xf, saved_decimals);
+        self.canvas_space.drawn = saved_drawn;
+        self.canvas_space.images = saved_images;
         self.stroke_instance_xf = saved_stroke_xf;
         self.stroke_space = saved_stroke_space;
         // Restore the base symbol's name on import. Modified art has its own name.
@@ -3993,7 +4004,8 @@ impl Writer<'_> {
             self.end_symbol_copy(copy);
         }
         if let Some(defs) = self.symbols.get_mut(&key).and_then(|def| def.written.get_mut(&placement)) {
-            defs[variant].push(WrittenSymbol { id: id.clone(), filter_dependent, nodes, nesting, in_link, links, copies, masks });
+            let in_mask = (self.canvas_space.mask_images > mask_images).then_some(in_mask);
+            defs[variant].push(WrittenSymbol { id: id.clone(), filter_dependent, nodes, nesting, in_link, links, in_mask, copies, masks });
         }
         Some((id, own_placement))
     }
@@ -4006,11 +4018,12 @@ impl Writer<'_> {
     fn symbol_placement(&mut self, key: &SymbolKey, placed: Option<Affine>) -> Option<(Affine, SymbolPlacement)> {
         let written = &self.symbols.get(key)?.written;
         let (variant, nest, in_link) = (usize::from(self.filter_context.active), self.pattern_nest, self.links.open.is_some());
+        let in_mask = self.canvas_space.in_mask;
         // A knockout shape takes the def its element used, or writes its own like it, also past the
         // limit.
         let shape = self.masks.copies_again.is_some();
         let usable = |defs: &[Vec<WrittenSymbol>; 2]| {
-            let serves = |w: &WrittenSymbol| w.serves(nest, in_link);
+            let serves = |w: &WrittenSymbol| w.serves(nest, in_link, in_mask);
             defs[variant].iter().any(serves) || defs[1 - variant].iter().any(|w| (shape || !w.filter_dependent) && serves(w))
         };
         let mut found = (Affine::IDENTITY, None);

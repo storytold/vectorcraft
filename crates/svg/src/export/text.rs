@@ -1107,6 +1107,10 @@ impl Writer<'_> {
             self.decimals = decimals;
             return;
         };
+        let outer_xf = self.outer_xf;
+        if !moved {
+            self.outer_xf = outer_xf * m;
+        }
         // The canvas draws no underline or strikethrough on a path, so there are no lines to measure.
         let mut base = self.char_props(&first_run.style, space, None);
         // As for straight text, decorations belong to individual runs, not their ancestor.
@@ -1179,7 +1183,7 @@ impl Writer<'_> {
             s.push_str(&format!("<tspan{a}>{text}</tspan>"));
         }
         s.push_str("</textPath></text>");
-        self.decimals = decimals;
+        (self.outer_xf, self.decimals) = (outer_xf, decimals);
         self.line(&s);
         self.aligned_char_strokes(t, lay);
     }
