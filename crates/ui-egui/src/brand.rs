@@ -1,6 +1,6 @@
 //! The VectorCraft brand mark: the app icon (the engraved dragon, `assets/app-icon/`, see its
 //! README). The PNG carries the icon's rounded corners; it is decoded once and shared by the app
-//! bar's `Picture` and the About box, which upload and mipmap it themselves.
+//! bar's `Picture`, which takes it at the size it is drawn ([`image_at`]), and the About box.
 //!
 //! The ArtCraft mark (`docs/brand/`) is a trademark that is shown only as supplied, in blue or in
 //! black. [`ArtcraftMark`] draws it.
@@ -77,6 +77,11 @@ fn scaled(image: &ColorImage, side: u32) -> ColorImage {
     ColorImage::from_rgba_premultiplied([side as usize, side as usize], &small)
 }
 
+/// The brand mark's image at `side` pixels a side, for a `Picture` drawn at that size: its texture has no mipmaps.
+pub(crate) fn image_at(side: usize) -> ColorImage {
+    scaled(&image(), side as u32)
+}
+
 /// The ArtCraft mark as the icon of a button on the title bar. The bar's color picks the supplied
 /// mark; hover and press leave it as it is, and it never flips. Its texture has one texel for each pixel it covers, because textures have no mipmaps.
 #[derive(MemoProps)]
@@ -112,6 +117,22 @@ mod tests {
         let centre = img.pixels[(h / 2) * w + w / 2].a();
         assert_eq!(centre, 255, "the centre is opaque");
         assert!(img.pixels[0].a() < centre, "the rounded corner is more transparent than the centre");
+    }
+
+    /// At the title bar's size the icon has the asked side, and averages the pixels it covers: its mean color is the
+    /// full image's, which a sample of single pixels misses.
+    #[test]
+    fn the_icon_scaled_for_the_bar_keeps_its_mean_color() {
+        let mean = |image: &ColorImage| {
+            let sums =
+                image.pixels.iter().fold([0.0_f64; 3], |sum, p| [sum[0] + f64::from(p.r()), sum[1] + f64::from(p.g()), sum[2] + f64::from(p.b())]);
+            sums.map(|sum| sum / image.pixels.len() as f64)
+        };
+        let small = image_at(16);
+        assert_eq!(small.size, [16, 16]);
+        let (full, small) = (mean(&image()), mean(&small));
+        let largest = full.iter().zip(small).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+        assert!(largest < 1.5, "{full:?} became {small:?}");
     }
 
     /// At a size the title bar draws, each supplied mark is still a solid shape in its own color on a clear ground: not

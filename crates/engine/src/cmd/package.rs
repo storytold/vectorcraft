@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use crate::EngineError;
 
 use super::fileio::{ReplaceCheck, create_dir, document_path, replaced, replaces_reply, share_file, shown_link, shown_path, write_file};
-use super::links::LinkBase;
+use super::links::{LinkBase, LinkPlace, LinkedFile, ShownLink, link_place, linked_files};
 use super::{CommandSpec, Result, Session, bad, cmd, has_doc, switch_or, text_param, unique_name};
 
 const C: &str = "file.package";
@@ -108,6 +108,30 @@ fn safe_asset_name(name: &str) -> String {
 
 /// A file placed: (page, bounding, page box) of each placed object showing it.
 type PlacedPages = Vec<(u32, bool, vectorcraft_doc::PageBox)>;
+
+/// The pages that the links leading to `file` place, each once, from those `placed` by each link.
+/// `None` when no link to it is a placed document's.
+fn pages_placed(placed: &BTreeMap<ShownLink, PlacedPages>, file: &LinkedFile) -> Option<PlacedPages> {
+    let mut all: Option<PlacedPages> = None;
+    for pages in file.links.iter().filter_map(|link| placed.get(link)) {
+        let all = all.get_or_insert_default();
+        for page in pages {
+            if !all.contains(page) {
+                all.push(*page);
+            }
+        }
+    }
+    all
+}
+
+/// What a copy in the package was made from: the path of the file, and for a file that is missing or
+/// can't be read the hash of the content the document holds of it.
+type CopySource = (String, Option<String>);
+
+/// The [`CopySource`] of `file`. Documents can hold different content of files missing at one path.
+fn copy_source(file: &LinkedFile) -> CopySource {
+    (file.found_path.as_ref().unwrap_or(&file.path).clone(), file.held_hash.clone())
+}
 
 #[cfg(test)]
 thread_local! {
@@ -269,7 +293,10 @@ struct Collector<'a> {
     opts: &'a Options,
     root: Option<PathBuf>,
     entries: Vec<Entry>,
-    copies: BTreeMap<String, Copied>,
+    /// The files copied, by [`copy_source`].
+    copies: BTreeMap<CopySource, Copied>,
+    /// Where the links of the packaged document that Relink set to copies lead now.
+    relinked: BTreeSet<LinkPlace>,
     visiting: BTreeMap<String, String>,
     taken: HashSet<String>,
     link_names: HashSet<String>,
@@ -293,6 +320,7 @@ impl<'a> Collector<'a> {
             root,
             entries: Vec::new(),
             copies: BTreeMap::new(),
+            relinked: BTreeSet::new(),
             visiting: BTreeMap::new(),
             taken,
             link_names: HashSet::new(),
@@ -357,18 +385,9 @@ impl<'a> Collector<'a> {
     }
 
     /// Collects the files `doc` links. `by_name`: `doc` is a placed `.ai` or EPS file's editing
-    /// data, whose links are not rewritten, so its copy finds them by name beside it. `lookup`: the
-    /// document whose links (with the same paths as `doc`'s) are looked for, and where from, when
-    /// not `doc` from `source`.
-    fn collect(
-        &mut self,
-        doc: &mut Document,
-        source: &str,
-        destination: &str,
-        depth: usize,
-        by_name: bool,
-        lookup: Option<(&Document, LinkBase)>,
-    ) -> Result<()> {
+    /// data, whose links are not rewritten, so its copy finds them by name beside it. `base`:
+    /// where the links are looked for from.
+    fn collect(&mut self, doc: &mut Document, source: &str, destination: &str, depth: usize, by_name: bool, base: LinkBase) -> Result<()> {
         // The caller checks cycles and depth before descending; active documents have
         // a destination reserved so back-links can point at their single packaged copy.
         self.visiting.insert(source.to_string(), destination.to_string());
@@ -387,32 +406,32 @@ impl<'a> Collector<'a> {
         };
         // A file's saved path is only meaningful inside its own document.
         // Different linked documents can reuse the same stale absolute path yet
-        // resolve it to distinct local assets. Keep a mapping per document.
-        let mut local = BTreeMap::<String, Copied>::new();
+        // resolve it to distinct local assets, and so can the links of one document by
+        // their relative paths. The content shown of a missing file can differ at one place.
+        // Keep a mapping per document, place and content.
+        let mut local = BTreeMap::<ShownLink, Copied>::new();
         // The fonts of the type on the PDF, `.ai` and EPS pages placed linked.
         let mut placed_fonts = BTreeSet::new();
-        let mut placed = BTreeMap::<String, PlacedPages>::new();
-        let linked_files = |doc: &Document| match lookup {
-            Some((d, base)) => super::links::linked_files(d, base),
-            None => super::links::linked_files(doc, LinkBase::file(Some(source))),
-        };
+        let mut placed = BTreeMap::<ShownLink, PlacedPages>::new();
         super::links::with_brush_art(doc).visit_placed(|_, p| {
             let page = (p.link.page.unwrap_or(1), p.bounding, p.page_box);
-            let pages = placed.entry(p.link.path.clone()).or_default();
+            let pages = placed.entry((link_place(&p.link), p.key.clone())).or_default();
             if !pages.contains(&page) {
                 pages.push(page);
             }
         });
         if self.opts.copy_fonts && !self.opts.copy_links && !placed.is_empty() {
-            for file in linked_files(doc) {
-                if let (Some(pages), Some(bytes)) = (placed.get(&file.path), &file.bytes) {
-                    placed_fonts.extend(page_fonts(&file.name, bytes, file.found_path.as_deref().unwrap_or(&file.path), pages)?);
+            for file in linked_files(doc, base) {
+                if let (Some(pages), Some(bytes)) = (pages_placed(&placed, &file), &file.bytes) {
+                    placed_fonts.extend(page_fonts(&file.name, bytes, file.found_path.as_deref().unwrap_or(&file.path), &pages)?);
                 }
             }
         }
         if self.opts.copy_links {
             heading(&mut lines, "LINKED FILES");
-            for file in linked_files(doc) {
+            for file in linked_files(doc, base) {
+                let pages = pages_placed(&placed, &file);
+                let copied_from = copy_source(&file);
                 let found_path = file.found_path.as_deref().unwrap_or(&file.path);
                 // The stored path, whole when the place it names (read from this document's folder) is
                 // inside the read roots. A file found elsewhere does not show a stored path outside them.
@@ -423,20 +442,21 @@ impl<'a> Collector<'a> {
                     // cyclic reference cannot have a final content hash until both files
                     // have been written, so leave its size/hash unspecified, not stale.
                     self.warn(&mut lines, format!("{shown}: circular placed-document link to {ancestor}; stopped following the cycle"));
-                    local.insert(file.path.clone(), Copied { name: ancestor, size: None, hash: None });
+                    let copy = Copied { name: ancestor, size: None, hash: None };
+                    local.extend(file.links.into_iter().map(|link| (link, copy.clone())));
                     continue;
                 }
-                if let Some(existing) = self.copies.get(found_path).cloned() {
+                if let Some(existing) = self.copies.get(&copied_from).cloned() {
                     if by_name {
                         self.renamed(&mut lines, source, &shown, &file.name, &existing.name);
                     }
                     // Another document may place other pages of a PDF copied already.
                     if self.opts.copy_fonts
-                        && let (Some(pages), Some(bytes)) = (placed.get(&file.path), &file.bytes)
+                        && let (Some(pages), Some(bytes)) = (&pages, &file.bytes)
                     {
                         placed_fonts.extend(page_fonts(&file.name, bytes, found_path, pages)?);
                     }
-                    local.insert(file.path.clone(), existing);
+                    local.extend(file.links.into_iter().map(|link| (link, existing.clone())));
                     continue;
                 }
                 let Some(mut bytes) = file.bytes else {
@@ -457,17 +477,16 @@ impl<'a> Collector<'a> {
                 // A placed PDF, .ai or EPS file is copied as it is, as an image is; the files a .ai
                 // file read from its editing data, or an EPS file read from the native document it
                 // carries, links are copied beside it.
-                let pages = placed.get(&file.path);
                 let placed_file = pages.is_some();
                 check_carried_scripts(&file.name, &bytes, found_path)?;
                 if placed_file && let Some(mut art) = editing_data(&file.name, &bytes)? {
                     if depth >= vectorcraft_doc::placed_document::MAX_DEPTH {
                         self.warn(&mut lines, format!("{shown}: nesting limit reached; copied unchanged without collecting its own links"));
                     } else {
-                        self.collect(&mut art, found_path, &destination_file, depth + 1, true, None)?;
+                        self.collect(&mut art, found_path, &destination_file, depth + 1, true, LinkBase::file(Some(found_path)))?;
                     }
                 } else if self.opts.copy_fonts
-                    && let Some(pages) = pages
+                    && let Some(pages) = &pages
                 {
                     placed_fonts.extend(page_fonts(&file.name, &bytes, found_path, pages)?);
                 }
@@ -481,7 +500,7 @@ impl<'a> Collector<'a> {
                                 let include_linked =
                                     saved.doc.linked_only_images().iter().any(|key| saved.doc.images.get(key).is_some_and(|blob| !blob.is_proxy()));
                                 let mut nested = saved.doc;
-                                self.collect(&mut nested, found_path, &destination_file, depth + 1, false, None)?;
+                                self.collect(&mut nested, found_path, &destination_file, depth + 1, false, LinkBase::file(Some(found_path)))?;
                                 if self.opts.relink {
                                     #[cfg(test)]
                                     PARTS_READ.with(|c| c.set(c.get() + 1));
@@ -513,8 +532,8 @@ impl<'a> Collector<'a> {
                 }
                 check_carried_folder(&file.name, &bytes)?;
                 let copy = Copied { name: destination_file.clone(), size: Some(bytes.len() as u64), hash: Some(hash_bytes(&bytes)) };
-                self.copies.insert(found_path.to_string(), copy.clone());
-                local.insert(file.path.clone(), copy);
+                self.copies.insert(copied_from, copy.clone());
+                local.extend(file.links.into_iter().map(|link| (link, copy.clone())));
                 lines.push(format!("{shown} → {destination_file}"));
                 self.entries.push((destination_file, bytes));
             }
@@ -553,12 +572,17 @@ impl<'a> Collector<'a> {
             // target must reflect the *packaged* bytes rather than the original. The links in the
             // art of the stored brushes are written back into the brush library.
             let root = &self.root;
+            let place_of = |copy: &Copied| {
+                let path = root.as_ref().map_or_else(|| copy.name.clone(), |r| r.join(&copy.name).to_string_lossy().into_owned());
+                (path, Some(relative_in_package(destination, &copy.name)))
+            };
+            if depth == 0 {
+                self.relinked = local.values().map(place_of).collect();
+            }
             super::links::editing_brush_art(doc, |doc| {
-                doc.update_links(|link: &mut LinkInfo| {
-                    if let Some(copy) = local.get(&link.path) {
-                        let relative = relative_in_package(destination, &copy.name);
-                        link.path = root.as_ref().map_or_else(|| copy.name.clone(), |r| r.join(&copy.name).to_string_lossy().into_owned());
-                        link.relative = Some(relative);
+                doc.update_links_with_keys(|key: &str, link: &mut LinkInfo| {
+                    if let Some(copy) = local.get(&(link_place(link), key.to_string())) {
+                        (link.path, link.relative) = place_of(copy);
                         link.size = copy.size;
                         link.hash = copy.hash.clone();
                         link.modified = None;
@@ -785,21 +809,18 @@ fn collect_and_write(
     let base = LinkBase { doc: Some(&links_beside), relative: Some(&links_from), alternate: None };
     // After a save in another folder, links found away from their paths take the paths where they
     // were found, as a copy of the document has them.
-    let found = (links_from != doc_path || links_beside != doc_path).then(|| {
+    if links_from != doc_path || links_beside != doc_path {
         super::links::with_found_paths(&mut doc, base);
-        doc.clone()
-    });
-    let looked = found.as_ref().unwrap_or(&original);
-    // Prepare original links for the destination *before* rebasing copied links.
-    // Recalculating afterward would overwrite the portable relative paths.
+    }
+    let mut collector = Collector::new(&o, root.clone(), &doc_name);
+    collector.collect(&mut doc, &doc_path, &doc_name, 0, false, base)?;
+    // The links that do not lead to a copy take relative paths from the destination. This comes after
+    // the files were looked for by the stored relative paths, and leaves the copies' links as they are.
     if let Some(root) = &root
-        && let Some(d) = super::links::with_relative_paths(&doc, base, &root.join(&doc_name).to_string_lossy())
+        && let Some(d) = super::links::with_relative_paths_except(&doc, base, &root.join(&doc_name).to_string_lossy(), &collector.relinked)
     {
         doc = d;
     }
-    let mut collector = Collector::new(&o, root.clone(), &doc_name);
-    // The files are looked for where the links name them before the rebasing above.
-    collector.collect(&mut doc, &doc_path, &doc_name, 0, false, Some((looked, base)))?;
     let mut entries = std::mem::take(&mut collector.entries);
     entries.insert(0, (doc_name.clone(), share_file(vectorcraft_format::save_file(&doc))));
     let mut taken = std::mem::take(&mut collector.taken);
@@ -809,7 +830,7 @@ fn collect_and_write(
     let warnings = std::mem::take(&mut collector.warnings);
     let fonts = collector.fonts;
     let links = collector.copies.len();
-    let copied_sources: Vec<String> = collector.copies.keys().cloned().collect();
+    let copied_sources: Vec<String> = collector.copies.keys().map(|(path, _)| path.clone()).collect();
 
     // The report.
     if let Some(info) = info {
@@ -921,5 +942,31 @@ mod tests {
         assert_eq!(name(Some("/fonts/Kept.TTF"), otf), "Kept.TTF");
         assert_eq!(name(Some("/fonts/Kept.otc"), ttc), "Kept.otc");
         assert_eq!(name(None, ttf), "SomeFamily-Bold.ttf");
+    }
+
+    /// The pages of a file are those placed by the links that lead to it, not those placed by other
+    /// links with its stored path, nor by links of its own place that show other content.
+    #[test]
+    fn a_file_has_the_pages_its_own_links_place() {
+        let page = |n: u32| (n, false, vectorcraft_doc::PageBox::Crop);
+        let link = |relative: &str, key: &str| (("gone/a.pdf".to_string(), Some(relative.to_string())), key.to_string());
+        let placed = BTreeMap::from([
+            (link("one/a.pdf", "old"), vec![page(1), page(2)]),
+            (link("one/a.pdf", "new"), vec![page(4)]),
+            (link("two/a.pdf", "old"), vec![page(3)]),
+            (link("same/a.pdf", "old"), vec![page(2)]),
+        ]);
+        let file = |links: &[(&str, &str)]| LinkedFile {
+            path: "gone/a.pdf".into(),
+            links: links.iter().map(|(relative, key)| link(relative, key)).collect(),
+            name: "a.pdf".into(),
+            held_hash: None,
+            found_path: None,
+            bytes: None,
+        };
+        assert_eq!(pages_placed(&placed, &file(&[("one/a.pdf", "old"), ("same/a.pdf", "old")])), Some(vec![page(1), page(2)]));
+        assert_eq!(pages_placed(&placed, &file(&[("one/a.pdf", "new")])), Some(vec![page(4)]));
+        assert_eq!(pages_placed(&placed, &file(&[("two/a.pdf", "old")])), Some(vec![page(3)]));
+        assert_eq!(pages_placed(&placed, &file(&[("three/a.pdf", "old")])), None);
     }
 }

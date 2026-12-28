@@ -231,7 +231,7 @@ impl Renderer {
     fn set_shape_fill_paint(&mut self, ctx: &mut RenderContext, f: &Frame, fill: &vectorcraft_color::Paint, bounds: Rect, uncut: bool) -> bool {
         if self.alpha < 1.0
             && uncut
-            && f.ink == Ink::Display
+            && matches!(f.ink, Ink::Display | Ink::RichBlack)
             && let vectorcraft_color::Paint::Solid { color: color @ vectorcraft_color::Color::Rgb { .. }, .. } = fill
         {
             ctx.set_paint(f.ink.color(color, self.alpha));
