@@ -3769,7 +3769,7 @@ fn a_file_on_disk_opens_as_one_in_memory() {
     }
     let (_, whole) = &files[0];
     let merged = whole.len() - 4 * 8 * 8 - 2;
-    let rows = whole[merged + 2..].chunks_exact(8);
+    let rows = whole[merged + 2..].as_chunks::<8>().0.iter();
     let mut packbits = 1u16.to_be_bytes().to_vec();
     packbits.extend(rows.clone().flat_map(|_| 2u16.to_be_bytes()));
     packbits.extend(rows.clone().flat_map(|row| [249, row[0]]));
