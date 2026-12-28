@@ -111,7 +111,7 @@ pub fn retain_shown_contours(doc: &Document, id: NodeId, path: PathData) -> Opti
     Some(PathData::new(kept))
 }
 
-/// The first of `places` whose surrounding masks show the whole path, in the given order.
+/// The first of `places` whose surrounding masks show the whole path within the area tolerance.
 pub fn first_showing(doc: &Document, places: &[&Node], path: &PathData) -> Option<usize> {
     let lines = lines_of(doc, places);
     let whole = po::Shape::new(path.clone(), FillRule::NonZero, 0);
@@ -120,8 +120,11 @@ pub fn first_showing(doc: &Document, places: &[&Node], path: &PathData) -> Optio
         !is_masked(doc, line)
             || shown(doc, line, whole.clone(), &mut masks).is_some_and(|part| {
                 part == whole
-                    || po::try_boolean(path, whole.rule, &part.path, part.rule, po::BoolOp::Difference, po::DEFAULT_PRECISION)
-                        .is_ok_and(|outside| outside.is_empty())
+                    || po::try_boolean(path, whole.rule, &part.path, part.rule, po::BoolOp::Difference, po::DEFAULT_PRECISION).is_ok_and(|outside| {
+                        outside.is_empty()
+                            || po::try_area(&outside, FillRule::NonZero)
+                                .is_ok_and(|hidden| hidden <= 0.01 || po::try_area(path, whole.rule).is_ok_and(|area| hidden <= 1e-6 * area))
+                    })
             })
     })
 }
@@ -182,9 +185,11 @@ fn shows_whole(shape: &po::Shape, filled: bool, mask: &PathData, rule: FillRule)
 
 /// A path or compound path as the clipping masks around it show it.
 pub struct ShownPath<'a> {
+    /// The original path or compound path node.
     pub leaf: &'a Node,
     /// What the masks show of the leaf's outline; empty with `uncut`.
     pub path: PathData,
+    /// The fill rule of `path`, which can differ from the leaf's.
     pub rule: FillRule,
     /// Whether a mask hides a part of the leaf, so `path` is not the outline of `leaf`.
     pub cut: bool,

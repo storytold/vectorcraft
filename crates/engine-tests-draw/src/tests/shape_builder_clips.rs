@@ -129,6 +129,33 @@ fn shape_builder_delete_cuts_the_clipping_path() {
 }
 
 #[test]
+fn shape_builder_delete_replaces_a_group_mask_with_a_clipping_path() {
+    let mut s = session();
+    let art = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    paint(&mut s, art, shade(2), Paint::None);
+    let a = rect(&mut s, 0.0, 0.0, 80.0, 100.0);
+    let b = rect(&mut s, 20.0, 0.0, 80.0, 100.0);
+    s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+    let mask = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+    s.execute("select.set", &json!({"ids": [art.0, mask.0]})).unwrap();
+    let group = s.execute("object.clippingMask.make", &json!({})).unwrap();
+    let group = NodeId(group["id"].as_u64().unwrap());
+    let clipped = node(&s, group);
+    assert!(matches!(clipped.clipping_path().unwrap().kind, NodeKind::Group { .. }));
+    assert!(near(area(clip_area(&clipped).unwrap()), 6000.0));
+
+    let cutter = rect(&mut s, 50.0, 0.0, 50.0, 100.0);
+    let r = s.execute("shapeBuilder.merge", &json!({"ids": [group.0, cutter.0], "points": [[65, 50]], "erase": true})).unwrap();
+    let left = r["ids"].as_array().unwrap().iter().filter_map(Value::as_u64).map(|id| node(&s, NodeId(id))).find(|n| n.clips()).unwrap();
+    let mask = left.clipping_path().unwrap();
+    assert!(mask.is_clipping_path() && matches!(mask.kind, NodeKind::Path { .. }));
+    let (path, rule) = clip_area(&left).unwrap();
+    let bounds = path.bounds().unwrap();
+    assert!(near(bounds.x0, 20.0) && near(bounds.x1, 50.0), "{bounds:?}");
+    assert!(near(area((path, rule)), 3000.0));
+}
+
+#[test]
 fn shape_builder_erase_keeps_the_stroked_outline_under_a_mask() {
     let mut s = session();
     let square = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
@@ -156,6 +183,33 @@ fn shape_builder_erase_keeps_the_stroked_outline_under_a_mask() {
     let left = erase(&mut s, 45.0);
     let bounds = left.bounds().unwrap();
     assert!(near(bounds.x0, 0.0) && near(bounds.x1, 30.0), "{bounds:?}");
+}
+
+#[test]
+fn shape_builder_erases_an_edge_without_stroking_the_mask_edge() {
+    let mut s = session();
+    let art = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    paint(&mut s, art, shade(2), Paint::solid(Color::BLACK));
+    let group = clip(&mut s, &[art], 0.0, 60.0);
+    // Its outline crosses the square's left side at y 20 and 80, so the side between is an edge, and
+    // the rest of the visible outline, with the mask's side, is another.
+    let across = rect(&mut s, -30.0, 20.0, 60.0, 60.0);
+    for (at, gone, kept) in [([0, 50], (0.0, 50.0), (30.0, 0.0)), ([30, 0], (30.0, 0.0), (0.0, 50.0))] {
+        let r = s.execute("shapeBuilder.merge", &json!({"ids": [art.0, across.0], "points": [at], "erase": true})).unwrap();
+        assert_eq!((r["regions"].as_u64(), r["edges"].as_u64()), (Some(0), Some(1)), "{at:?}");
+        let group = node(&s, group);
+        let left = group.children().unwrap().iter().find(|n| !n.is_clipping_path()).unwrap();
+        let (path, _) = node_outline(left).unwrap();
+        let distance = |(x, y): (f64, f64)| {
+            let (.., distance) = path.nearest(craft_geom::Point::new(x, y)).unwrap();
+            distance
+        };
+        assert!(left.appearance.has_drawn_stroke());
+        assert!(distance(gone) > 1.0, "the erased edge is gone: {at:?}");
+        assert!(near(distance(kept), 0.0), "the other edge stays: {at:?}");
+        assert!(distance((60.0, 50.0)) > 1.0, "the mask adds no edge: {at:?}");
+        s.execute("edit.undo", &json!({})).unwrap();
+    }
 }
 
 /// A merge inside a clip group keeps the group's art in the new shape. A merge that goes past the
@@ -218,6 +272,35 @@ fn shape_builder_places_the_merge_where_the_whole_shape_shows() {
     assert_eq!(s.doc().unwrap().doc.parent_of(merged), Some(parent));
     assert!(near(area(node_outline(&node(&s, merged)).unwrap()), 15000.0));
     assert_eq!(node(&s, merged).appearance.fill_paint(), shade(2));
+}
+
+#[test]
+fn shape_builder_refuses_a_merge_when_every_placement_hides_part() {
+    let mut s = session();
+    let a = rect(&mut s, -10.0, -10.0, 170.0, 120.0);
+    paint(&mut s, a, shade(2), Paint::None);
+    clip(&mut s, &[a], 0.0, 100.0);
+    let b = rect(&mut s, -10.0, -10.0, 170.0, 120.0);
+    paint(&mut s, b, shade(3), Paint::None);
+    clip(&mut s, &[b], 50.0, 100.0);
+    let revision = s.doc().unwrap().revision;
+    let err = s.execute("shapeBuilder.merge", &json!({"ids": [a.0, b.0], "points": [[25, 50], [125, 50]]})).unwrap_err();
+    assert!(matches!(err, EngineError::Other(message) if message == "Shape Builder: no clipping path here shows the whole merged shape"));
+    assert_eq!(s.doc().unwrap().revision, revision);
+}
+
+#[test]
+fn shape_builder_merges_members_inside_one_clip_group() {
+    let mut s = session();
+    let a = rect(&mut s, -10.0, -10.0, 85.0, 120.0);
+    let b = rect(&mut s, 25.0, -10.0, 85.0, 120.0);
+    paint(&mut s, a, shade(2), Paint::None);
+    paint(&mut s, b, shade(3), Paint::None);
+    let group = clip(&mut s, &[a, b], 0.0, 100.0);
+    let r = s.execute("shapeBuilder.merge", &json!({"ids": [a.0, b.0], "points": [[10, 50], [90, 50]]})).unwrap();
+    let merged = NodeId(r["merged"].as_u64().unwrap());
+    assert_eq!(s.doc().unwrap().doc.parent_of(merged), Some(group));
+    assert!(near(area(node_outline(&node(&s, merged)).unwrap()), 10000.0));
 }
 
 #[test]
@@ -413,32 +496,77 @@ fn a_fill_replaces_clipped_type() {
     assert_eq!(merged.appearance.fill_paint(), Paint::solid(Color::rgb(0.0, 1.0, 0.0)));
 }
 
-/// Escape while a merge is computed on another thread cancels the merge and the clicks that wait for
-/// it; the document stays as it was and the next click works.
-#[test]
-fn escape_cancels_a_shape_builder_merge() {
+/// Select enough paths to build the region map and compute merges on another thread.
+fn large_builder_selection() -> (Session, ViewInfo) {
     let mut s = session();
     let ids: Vec<u64> = (0..40).map(|k| rect(&mut s, f64::from(k) * 10.0, 0.0, 20.0, 20.0).0).collect();
     s.execute("select.set", &json!({ "ids": ids })).unwrap();
     let v = ViewInfo::default();
     s.select_tool("shapeBuilder", v).unwrap();
+    (s, v)
+}
+
+fn builder_pointer(s: &mut Session, v: ViewInfo, kind: PointerKind, x: f64) {
+    s.pointer(&PointerEvent::new(kind, x, 10.0), v).unwrap();
+}
+
+fn builder_click(s: &mut Session, v: ViewInfo, x: f64) {
+    builder_pointer(s, v, PointerKind::Down, x);
+    builder_pointer(s, v, PointerKind::Up, x);
+}
+
+/// Escape cancels a pending merge and the clicks waiting for it.
+#[test]
+fn escape_cancels_a_shape_builder_merge() {
+    let (mut s, v) = large_builder_selection();
     s.pointer(&PointerEvent::new(PointerKind::Move, 15.0, 10.0), v).unwrap();
     s.tool_poll(v, true).unwrap();
-    let click = |s: &mut Session, x: f64| {
-        for kind in [PointerKind::Down, PointerKind::Up] {
-            s.pointer(&PointerEvent::new(kind, x, 10.0), v).unwrap();
-        }
-    };
     let undo = s.doc().unwrap().history.undo.len();
-    click(&mut s, 15.0);
-    click(&mut s, 55.0);
+    builder_click(&mut s, v, 15.0);
+    builder_click(&mut s, v, 55.0);
     assert!(s.tool_editing() && s.tool_claims_key(ToolKey::Escape, v));
     s.tool_key(ToolKey::Escape, Mods::default(), v).unwrap();
     assert!(!s.tool_editing());
     s.tool_poll(v, true).unwrap();
     assert_eq!(s.doc().unwrap().history.undo.len(), undo, "nothing merged");
     assert!(!s.tool_claims_key(ToolKey::Escape, v));
-    click(&mut s, 15.0);
+    builder_click(&mut s, v, 15.0);
+    s.tool_poll(v, true).unwrap();
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1, "the next click merges");
+}
+
+#[test]
+fn escape_cancels_a_held_press_queued_during_a_merge() {
+    let (mut s, v) = large_builder_selection();
+    builder_pointer(&mut s, v, PointerKind::Move, 15.0);
+    s.tool_poll(v, true).unwrap();
+    let undo = s.doc().unwrap().history.undo.len();
+    builder_click(&mut s, v, 15.0);
+    assert!(s.tool_editing());
+    builder_pointer(&mut s, v, PointerKind::Down, 55.0);
+    s.tool_key(ToolKey::Escape, Mods::default(), v).unwrap();
+    builder_pointer(&mut s, v, PointerKind::Up, 55.0);
+    s.tool_poll(v, true).unwrap();
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1, "the first merge is applied");
+    s.tool_poll(v, true).unwrap();
+    s.finish_tool_edit().unwrap();
+    assert!(!s.tool_editing());
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1, "the queued press changes nothing");
+}
+
+#[test]
+fn escape_cancels_a_released_gesture_waiting_for_its_first_map() {
+    let (mut s, v) = large_builder_selection();
+    let revision = s.doc().unwrap().revision;
+    let undo = s.doc().unwrap().history.undo.len();
+    builder_click(&mut s, v, 15.0);
+    assert!(s.tool_editing() && s.tool_waiting());
+    assert_eq!(s.doc().unwrap().revision, revision);
+    s.tool_key(ToolKey::Escape, Mods::default(), v).unwrap();
+    assert!(!s.tool_editing());
+    s.tool_poll(v, true).unwrap();
+    assert_eq!(s.doc().unwrap().revision, revision, "the released gesture is dropped");
+    builder_click(&mut s, v, 15.0);
     s.tool_poll(v, true).unwrap();
     assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1, "the next click merges");
 }

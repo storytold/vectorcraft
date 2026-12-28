@@ -29844,16 +29844,20 @@ as a click does, so with `clickStrokeSplitsPath` on, a Shift-click on a stroke s
 however little the pointer moves: the tool sends no `splitStroke` with `rect`, and `shapeBuilder.merge` does not split
 a stroke when it has `rect`. With both `rect` and `points`, the command also touches what the points touch.
 `press_key` Escape during a Shape Builder drag, a marquee included, cancels it: the release sends no
-`shapeBuilder.merge`. Escape while a merge is being computed cancels that merge and the clicks that wait for it.
+`shapeBuilder.merge`. During a pending merge, Escape cancels a queued press that is still held and lets the merge
+finish. Otherwise, Escape cancels the pending merge and the clicks waiting for it. Escape also cancels a released
+gesture waiting for its first region map.
 
 A clip group with filled art, an image or type in it is one object for the Shape Builder, with the outline of its
 clipping path. Its edges cannot be erased on their own. Deleting or merging a region makes the clipping path smaller
-and keeps the art inside. A merged shape that lies in the group is a copy of the group with the shape as its
-clipping path. The paths of other clip groups and of clipped layers, and paths in a clip group that you select on
-their own, bound regions where their masks show them. When a region is merged or erased from a closed, stroked path,
-its remainder follows its own outline under the masks. Contours the masks hide completely are dropped.
+and keeps the art inside. A merge inside the group that takes its paint copies the group with the merged shape as
+its clipping path. With `fill` or `pickColorFrom: "swatches"`, the merge makes a path with that paint. The paths of
+other clip groups and of clipped layers, and paths in a clip group that you select on their own, bound regions
+where their masks show them. When a region or edge is removed from a closed, stroked path, its remainder follows
+its own outline under the masks. Contours the masks hide completely are dropped.
 The merged shape goes in place of its style source. If a surrounding mask would hide part of the union, it goes in
-place of the front-most contributor whose surrounding masks show the whole union, if there is one.
+place of the front-most contributor whose surrounding masks show the whole union. If no placement shows the whole
+union, the merge returns an error and changes nothing.
 
 ```json
 {"name":"run_command","arguments":{"command":"shapeBuilder.merge","params":{"rect":[50,50,200,200]}}}

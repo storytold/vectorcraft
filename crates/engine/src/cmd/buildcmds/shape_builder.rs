@@ -5,7 +5,7 @@ use vectorcraft_tools::SwatchPlace;
 use super::super::gradient::{new_art_paint_on, new_stroke_bounds};
 use super::super::pathops::Style;
 use super::{
-    Arc, Beside, BuilderMap, Document, EngineError, FillRule, Node, NodeId, Paint, PathData, Point, Rect, Result, Session, Touched, Value,
+    Arc, Beside, BuilderMap, Document, EngineError, FillRule, Node, NodeId, Paint, PathData, Point, Rect, Result, Session, SubPath, Touched, Value,
     as_one_key, b, bad, check_numbers, f64_or, fill_param, finite, gap_param, ids_json, is_blend_key, json, marquee_param, named_ids, number_or,
     outermost, paint_param, po, point_param, points_param, remnant, replace_leaves, replace_with_pieces, root_ids, sb_gaps_too_many, shape_node,
     switch_or,
@@ -116,11 +116,13 @@ fn split_stroke(
 }
 
 /// The style source's place, or the front-most contributor whose masks show the whole union.
-fn merge_place(d: &Document, leaves: &[Node], picked: &[&po::Region], style: usize, union: &PathData) -> usize {
+fn merge_place(d: &Document, leaves: &[Node], picked: &[&po::Region], style: usize, union: &PathData) -> Result<usize> {
     let sources: HashSet<usize> = picked.iter().flat_map(|r| r.sources.iter().copied()).collect();
     let order: Vec<usize> = std::iter::once(style).chain((0..leaves.len()).rev().filter(|i| *i != style && sources.contains(i))).collect();
     let places: Vec<&Node> = order.iter().map(|&i| &leaves[i]).collect();
-    b::first_showing(d, &places, union).map_or(style, |i| order[i])
+    b::first_showing(d, &places, union)
+        .map(|i| order[i])
+        .ok_or_else(|| EngineError::Other("Shape Builder: no clipping path here shows the whole merged shape".into()))
 }
 
 /// Put the merged shape with its source's look into the chosen replacement list.
@@ -134,7 +136,7 @@ fn build_merged(
     outs: &mut [Option<Vec<Node>>],
 ) -> Result<(Option<usize>, Option<NodeId>)> {
     let Some(style) = style else { return Ok((None, None)) };
-    let place = merge_place(d, leaves, picked, style, union);
+    let place = merge_place(d, leaves, picked, style, union)?;
     let inside = picked.iter().all(|r| r.sources.contains(&style));
     let at = [first, last, po::interior_point(union)];
     let mut merged = merged_shape(d, &leaves[style], union.clone(), inside, fill.is_some(), at.into_iter().flatten())?;
@@ -146,7 +148,7 @@ fn build_merged(
     Ok((Some(place), Some(id)))
 }
 
-/// Subtract the touched regions from a stroked, closed path that a mask cuts.
+/// Remove touched regions and edges from the outline of a closed, stroked path that a mask cuts.
 fn clipped_stroke_rest(d: &Document, leaf: &Node, i: usize, map: &BuilderMap, input: &b::MergeInput, touched: &Touched) -> Option<PathData> {
     if !leaf.appearance.has_drawn_stroke() || leaf.opacity <= 0.0 {
         return None;
@@ -165,15 +167,33 @@ fn clipped_stroke_rest(d: &Document, leaf: &Node, i: usize, map: &BuilderMap, in
             .flat_map(|(r, ..)| r.path.subpaths.iter().cloned())
             .collect(),
     );
-    let rest = po::try_boolean(&outline, rule, &picked, FillRule::NonZero, po::BoolOp::Difference, po::DEFAULT_PRECISION).ok()?;
-    let mut rest = b::retain_shown_contours(d, leaf.id, rest)?;
     let snap = b::outline_snap(&map.shapes[i].path);
-    for edge in touched.edges.iter().filter_map(|&k| map.edges.get(k).and_then(|(e, _)| e.path.subpaths.first())) {
-        if let Some(path) = po::cut_out(&rest, edge, input.fill_closes, snap) {
+    let edges = touched.edges.iter().filter_map(|&k| map.edges.get(k)).filter_map(|(e, _)| e.path.subpaths.first());
+    let runs: Vec<SubPath> = edges.flat_map(|e| runs_along(e, &outline, snap)).collect();
+    let mut rest = if picked.is_empty() {
+        outline
+    } else {
+        po::try_boolean(&outline, rule, &picked, FillRule::NonZero, po::BoolOp::Difference, po::DEFAULT_PRECISION).ok()?
+    };
+    for run in &runs {
+        if let Some(path) = po::cut_out(&rest, run, input.fill_closes, snap) {
             rest = path;
         }
     }
-    Some(rest)
+    b::retain_shown_contours(d, leaf.id, rest)
+}
+
+/// The runs of `edge` that lie along `outline`, within `tol`: an edge of a path that a mask cuts can
+/// go on along the mask.
+fn runs_along(edge: &SubPath, outline: &PathData, tol: f64) -> Vec<SubPath> {
+    let along = |sp: &SubPath, k: usize| {
+        let p = kurbo::ParamCurve::eval(&sp.segment(k), 0.5);
+        outline.nearest(p).is_some_and(|(.., d)| d <= tol)
+    };
+    let on: Vec<bool> = (0..edge.segment_count()).map(|k| along(edge, k)).collect();
+    let before = |k: usize| if k > 0 { on.get(k - 1) } else { on.last().filter(|_| edge.closed) };
+    let cuts = on.iter().enumerate().filter(|(k, now)| before(*k).is_some_and(|b| b != *now)).map(|(k, _)| k).collect();
+    edge.cut_at(&cuts).into_iter().filter(|run| run.segment_count() > 0 && along(run, 0)).collect()
 }
 
 /// What replaces each input after its touched regions and line pieces are removed.
@@ -196,11 +216,7 @@ fn merge_rests(
         if rest.is_some() || keep.len() != pieces.len() {
             let mut kept = Vec::new();
             if let Some(rest) = rest {
-                let path = inputs
-                    .get(i)
-                    .filter(|_| rest.united)
-                    .and_then(|input| clipped_stroke_rest(d, leaf, i, map, input, touched))
-                    .unwrap_or_else(|| rest.path.clone());
+                let path = inputs.get(i).and_then(|input| clipped_stroke_rest(d, leaf, i, map, input, touched)).unwrap_or_else(|| rest.path.clone());
                 if !path.is_empty() {
                     kept.push(remnant(d, leaf, path, rest.united.then_some(FillRule::NonZero)));
                 }
