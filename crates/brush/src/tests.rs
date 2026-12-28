@@ -3280,7 +3280,8 @@ fn an_auto_sliced_corner_shows_the_wider_end_of_a_kept_stroke() {
     let mut slices = 0;
     for piece in stroke_pieces(&Document::new(100.0, 100.0), &brush, &track, &stroke) {
         let NodeKind::Group { children, clip: true } = &piece.kind else { continue };
-        let [mask, art] = children.as_slice() else { panic!("a mask and the art it shows") };
+        let [art, mask] = children.as_slice() else { panic!("the art and the mask that shows it") };
+        assert!(mask.is_clipping_path(), "the mask is on top");
         let shown = mask.geometric_bounds().expect("the mask has a box");
         for (path, st) in kept_strokes(&[(**art).clone()]) {
             slices += 1;
