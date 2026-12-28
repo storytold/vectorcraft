@@ -11,6 +11,7 @@ mod tests {
     use super::*;
 
     include!("../../../engine/src/tests/support/cmd/plugin_files/tests.rs");
+    include!("../../../engine/src/tests/support/cmd/plugin_files/tests_refused.rs");
 
     #[test]
     fn a_picked_file_opens_with_its_own_name_and_size() {

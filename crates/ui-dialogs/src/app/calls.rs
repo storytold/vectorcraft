@@ -12,6 +12,10 @@ pub trait HostCalls {
     /// is lost.
     fn confirm_tell(&mut self, message: &str, detail: &str);
 
+    /// [`Self::confirm_tell`] over the open dialog `parent`, at once: the message shows above it, and `parent` shows
+    /// again when the message closes.
+    fn confirm_tell_over(&mut self, parent: craft::ui::dialog::DialogId, message: &str, detail: &str);
+
     /// The options raster format `f` starts with (after the resolution): the document's background
     /// (New Document → Background Contents; JPEG has no alpha), anti-aliasing and the format's own.
     fn png_options_defaults(&self, f: &vectorcraft_engine::cmd::fileio::Format) -> serde_json::Map<String, serde_json::Value>;
