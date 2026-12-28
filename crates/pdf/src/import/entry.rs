@@ -935,7 +935,7 @@ fn read_pages(
         // draws it shifted by its own artboard spacing), so keep it only where it belongs.
         if picked.len() > 1 {
             for (_, art) in &mut parts {
-                art.retain(|n| n.visual_bounds().is_none_or(|r| touches(r, ab)));
+                art.retain(|n| crate::import_lines::page_art_bounds(n, &b.pages.round_strokes).is_none_or(|r| touches(r, ab)));
             }
             parts.retain(|(_, art)| !b.only_unpainted_lines(art));
         }
@@ -961,7 +961,13 @@ fn read_pages(
         // art its layers don't have there, and by `place_pages`). Such a page moves right until its
         // art clears the art before it.
         let mut art_right = f64::NEG_INFINITY;
-        if ai && let Some(art) = parts.iter().flat_map(|(_, v)| v.iter()).filter_map(|n| n.visual_bounds()).reduce(|a, b| a.union(b)) {
+        if ai
+            && let Some(art) = parts
+                .iter()
+                .flat_map(|(_, v)| v.iter())
+                .filter_map(|n| crate::import_lines::page_art_bounds(n, &b.pages.round_strokes))
+                .reduce(|a, b| a.union(b))
+        {
             let dx = shift_ai_page(&mut parts, &mut b, first_id, clear, art);
             ab = Rect::new(ab.x0 + dx, ab.y0, ab.x1 + dx, ab.y1);
             art_right = art.x1 + dx;
@@ -1332,6 +1338,9 @@ fn shift_ai_page(parts: &mut [(Option<usize>, Vec<Arc<Node>>)], b: &mut Builder<
         for ink in b.lines.iter_mut().filter(|(id, _)| id.0 >= first_id).flat_map(|(_, facts)| &mut facts.ink) {
             *ink = *ink + kurbo::Vec2::new(dx, 0.0);
         }
+        for (_, ink) in b.pages.round_strokes.iter_mut().filter(|(id, _)| id.0 >= first_id) {
+            *ink = *ink + kurbo::Vec2::new(dx, 0.0);
+        }
         for (_, (along, _)) in b.outlined_lines.iter_mut().filter(|(id, _)| id.0 >= first_id) {
             along.apply_affine(shift);
         }
@@ -1347,7 +1356,7 @@ fn clip_past_page(parts: &mut [(Option<usize>, Vec<Arc<Node>>)], b: &mut Builder
             if b.out_of_memory() {
                 return clipped;
             }
-            if n.visual_bounds().is_some_and(|r| !contains(page_box, r)) {
+            if crate::import_lines::page_art_bounds(n, &b.pages.round_strokes).is_some_and(|r| !contains(page_box, r)) {
                 let clip = Arc::new(b.clip_node(&shown.to_path(0.1), FillRule::NonZero));
                 *n = Arc::new(Node::new(b.id(), NodeKind::Group { children: vec![clip, n.clone()], clip: true }));
                 b.pages.clips.insert(n.id);

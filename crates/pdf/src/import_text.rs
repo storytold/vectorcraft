@@ -725,6 +725,8 @@ impl LostFills {
 pub(crate) struct FillPass {
     /// Each glyph's font, placement, opacity and text.
     fills: Vec<(u128, Placement, f32, String)>,
+    /// The operator for a dedicated fill-and-stroke pass, if it has one.
+    operator: Option<usize>,
     /// The first glyph the next stroke may be drawn over.
     next: usize,
     /// A stroke was drawn since the glyphs were filled: the next fill starts another pass.
@@ -738,21 +740,26 @@ impl FillPass {
     /// Forget the glyphs: something else is drawn over them.
     pub fn clear(&mut self) {
         self.fills.clear();
+        self.operator = None;
         (self.next, self.stroked) = (0, false);
     }
 
     /// Note glyph `text` filled in `font` at `at` at `opacity`.
-    pub fn fill(&mut self, font: u128, at: Placement, opacity: f32, text: &str) {
-        if self.stroked || self.fills.len() >= Self::MAX_FILLS {
+    pub fn fill(&mut self, operator: Option<usize>, font: u128, at: Placement, opacity: f32, text: &str) {
+        if self.stroked || self.fills.len() >= Self::MAX_FILLS || operator.is_some_and(|op| Some(op) != self.operator) {
             self.clear();
         }
+        self.operator = operator;
         self.fills.push((font, at, opacity, text.to_string()));
     }
 
     /// Whether glyph `text` stroked in `font` at `at` at `opacity` goes over one of the glyphs
     /// with the same text, either of the two see-through. A stroke over none of them is type of
     /// its own: no later stroke goes back over them.
-    pub fn stroke(&mut self, font: u128, at: Placement, opacity: f32, text: &str) -> bool {
+    pub fn stroke(&mut self, operator: Option<usize>, font: u128, at: Placement, opacity: f32, text: &str) -> bool {
+        if operator.is_some_and(|op| Some(op) != self.operator) {
+            return false;
+        }
         self.stroked = true;
         let rest = self.fills.get(self.next..).unwrap_or_default();
         let over = rest.iter().position(|(f, a, _, t)| *f == font && a.same_as(&at) && t == text);
