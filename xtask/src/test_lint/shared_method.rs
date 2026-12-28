@@ -359,6 +359,31 @@ const ROWS: &[Row] = &[
         ],
         older: &[],
     },
+    Row {
+        calls: &[
+            "std::hash::RandomState::new",
+            "std::hash::RandomState::default",
+            "std::collections::hash_map::RandomState::new",
+            "std::collections::hash_map::RandomState::default",
+        ],
+        within: &["crates/", "apps/"],
+        tests: false,
+        instead: "`getrandom::fill` or `getrandom::u64`",
+        reason: "each load of the web app gets the same keys, and no error tells that the system gave no random numbers",
+        keeps: &[
+            Keep {
+                file: "crates/doc/src/id_index.rs",
+                function: "multiplier",
+                why: "it spreads the entries of hash maps in memory, and nothing outside this run reads it",
+            },
+            Keep {
+                file: "crates/js/src/interp.rs",
+                function: "random_seed_from",
+                why: "`Math.random` cannot fail, so it still gets a seed when the system has no random numbers",
+            },
+        ],
+        older: &[],
+    },
 ];
 
 /// The captions that were placed by hand before their row.

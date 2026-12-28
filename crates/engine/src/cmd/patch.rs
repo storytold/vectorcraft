@@ -127,8 +127,7 @@ fn patch(s: &mut Session, p: &Value) -> Result<Value> {
     if !s.replaying() {
         let st = s.doc()?;
         let stale = || bad(CMD, "The document changed. Read it again before patching.");
-        let identity = st.svg_source_draft_identity();
-        if p.get("uid").and_then(Value::as_u64) != Some(st.uid) || p.get("identity").and_then(Value::as_str) != Some(identity.as_str()) {
+        if p.get("uid").and_then(Value::as_u64) != Some(st.uid) || !st.has_draft_identity(CMD, p.get("identity").and_then(Value::as_str))? {
             return Err(stale());
         }
         let revision = p.get("revision").and_then(Value::as_u64).ok_or_else(|| bad(CMD, "revision must be the document's revision"))?;
@@ -178,7 +177,8 @@ fn patch(s: &mut Session, p: &Value) -> Result<Value> {
     based(s, result)
 }
 
-/// `result` with the document's `uid`, `revision` and `identity`, the base of the next patch.
+/// Adds the document's `uid`, `revision` and `identity` to the result for the next patch.
+/// The identity is null without random numbers.
 fn based(s: &Session, mut result: Value) -> Result<Value> {
     let st = s.doc()?;
     result["uid"] = json!(st.uid);

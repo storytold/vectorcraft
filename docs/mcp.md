@@ -1844,6 +1844,8 @@ Every patch names the document its client's copy came from: `uid`, `revision` an
 returns them, and each patch's reply returns them for the next one. A patch from another document, or from before
 File › Revert, is refused; so is one from an older revision (after an edit or a selection change of the user's), unless
 it carries `keep`.
+When the system gives no random numbers, `document.inspect` returns `identity: null` and new patches are refused.
+Action playback skips the identity check for patches.
 
 `keep` names what changed in the document since the client read it, which the patch leaves out. The reply's `skipped`
 lists the objects left out and the parents whose order was, `skippedPatterns` and `skippedSymbols` the names of those, and
@@ -31892,7 +31894,8 @@ leaves the draft valid when the projected SVG stays the same. Undo, Redo, Revert
 when the SVG looks identical. Refresh reloads the canvas version.
 
 `document.svgSource` returns `{uid, revision, identity, source}`. `document.editSvgSource` accepts the same keys with edited
-source and applies supported changes in one undo step. Use the `data-vc-source-node` markers as supplied so the
+source and applies supported changes in one undo step. Both commands return an error when the system gives no random numbers.
+Use the `data-vc-source-node` markers as supplied so the
 editor can identify the original objects. Every draft must carry the current drawing's `identity`. To submit an
 older revision, also include the original source as `baseSource`. It must exactly match the current projection. New IDs can be up to
 256 bytes and start with an ASCII letter or underscore. The remaining characters can be ASCII letters, digits,
