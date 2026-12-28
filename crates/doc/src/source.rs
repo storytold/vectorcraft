@@ -17,6 +17,10 @@ use std::sync::{Arc, OnceLock};
 
 use crate::cancel;
 
+mod detached;
+
+pub use detached::DetachedReader;
+
 /// The bytes at the start of a file on disk that [`Source::head`] gives, which tell its format.
 pub const HEAD: usize = 64 << 10;
 
@@ -107,7 +111,7 @@ pub struct OpenFile {
     /// All of it, once a reader asked for that.
     whole: OnceLock<Arc<Vec<u8>>>,
     /// The bytes read so far, for the progress.
-    read: AtomicU64,
+    read: Arc<AtomicU64>,
 }
 
 impl OpenFile {
@@ -124,7 +128,7 @@ impl OpenFile {
             return Err(not_a_file());
         }
         let version = Version::of(&meta);
-        let mut open = Self { file, path: path.to_owned(), version, head: Vec::new(), whole: OnceLock::new(), read: AtomicU64::new(0) };
+        let mut open = Self { file, path: path.to_owned(), version, head: Vec::new(), whole: OnceLock::new(), read: Arc::default() };
         open.head = open.read_vec(0, version.len.min(HEAD as u64))?;
         // A caller may go by the first bytes alone and never finish the source.
         open.unchanged()?;

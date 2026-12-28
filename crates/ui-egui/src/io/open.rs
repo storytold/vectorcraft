@@ -1119,7 +1119,8 @@ fn read_document(app: &VectorcraftApp, path: &str, limit: usize, mode: Option<ve
 }
 
 /// Probes a document for a reader that takes it in parts. Changes and cancellation stop the open.
-/// Other probe failures fall back to the whole-file read, which reports its own errors.
+/// Other probe failures fall back to the whole-file read, which reports its own errors. A text file
+/// whose options are asked for first is read whole, for the preview of the dialog.
 fn open_in_parts(app: &VectorcraftApp, path: &str, p: &Value) -> Result<Option<OpenFile>, String> {
     let Some(open) = &app.services.open_source else { return Ok(None) };
     let file = match open(path) {
@@ -1127,7 +1128,7 @@ fn open_in_parts(app: &VectorcraftApp, path: &str, p: &Value) -> Result<Option<O
         Err(e @ (SourceError::Changed | SourceError::Cancelled)) => return Err(e.to_string()),
         Err(_) => return Ok(None),
     };
-    let document = opens_as_content(path, file.head()).is_none();
+    let document = opens_as_content(path, file.head()).is_none() && !crate::dialogs::text_import::asks(app, path, file.head(), p);
     Ok((document && fileio::opens_in_parts(path, file.head(), p)).then_some(file))
 }
 
@@ -1384,7 +1385,21 @@ fn a_native_file_is_left_on_disk_for_its_reader() {
     assert_eq!(*whole.borrow(), [""; 0]);
 
     open_unasked(&mut app, &svg).unwrap();
-    assert_eq!(*whole.borrow(), [svg]);
+    assert_eq!(whole.take(), [svg]);
+
+    let rtf = folder.join("letter.rtf").to_string_lossy().into_owned();
+    std::fs::write(&rtf, br"{\rtf1 words}").unwrap();
+    open_path(&mut app, &rtf).unwrap();
+    assert_eq!(app.session.doc().unwrap().doc.title, "letter.rtf");
+    assert_eq!(whole.take(), [""; 0]);
+    // A text file is read whole for the dialog that asks for its options.
+    let text = folder.join("notes.txt").to_string_lossy().into_owned();
+    std::fs::write(&text, b"one two").unwrap();
+    let open = app.session.documents().len();
+    open_path(&mut app, &text).unwrap();
+    assert_eq!(whole.take(), [text]);
+    assert!(app.any_dialog_open());
+    assert_eq!(app.session.documents().len(), open);
 }
 
 #[test]

@@ -1,4 +1,4 @@
-use super::super::unique_name;
+use super::super::{place, unique_name};
 use super::{
     Result, Session, TEMPLATE_FORMATS, UNSUPPORTED, Unsupported, Value, bad, cmx, dxf, eps, hpgl, json, metafile, native, pdf, screens, svg, text,
     unsupported,
@@ -346,13 +346,13 @@ const fn reader(
 
 /// Text files, which File › Place sets as type and File › Open opens as a document of their text.
 /// The `txt` row of [`FORMATS`] is what exports write.
-pub(crate) static TEXT_FILE: Format = Format { id: "txt", ..text_import::text::FORMAT.with_reader(Reader::WholeFile) };
+pub(crate) static TEXT_FILE: Format = Format { id: "txt", ..text_import::text::FORMAT.with_reader(Reader::Source(place::read_txt)) };
 /// RTF files, read as [`TEXT_FILE`] is.
-pub(crate) static RTF_FILE: Format = Format { id: "rtf", ..text_import::rtf::FORMAT.with_reader(Reader::WholeFile) };
+pub(crate) static RTF_FILE: Format = Format { id: "rtf", ..text_import::rtf::FORMAT.with_reader(Reader::Source(place::read_rtf)) };
 /// Word documents, read as [`TEXT_FILE`] is.
-pub(crate) static DOCX_FILE: Format = Format { id: "docx", ..text_import::docx::FORMAT.with_reader(Reader::WholeFile) };
+pub(crate) static DOCX_FILE: Format = Format { id: "docx", ..text_import::docx::FORMAT.with_reader(Reader::Source(place::read_docx)) };
 /// Word 97-2003 documents, read as [`TEXT_FILE`] is.
-pub(crate) static DOC_FILE: Format = Format { id: "doc", ..text_import::doc::FORMAT.with_reader(Reader::WholeFile) };
+pub(crate) static DOC_FILE: Format = Format { id: "doc", ..text_import::doc::FORMAT.with_reader(Reader::Source(place::read_doc)) };
 
 /// The description of the built-in format `f`, for a crate that doesn't read files through it.
 pub(crate) fn described(f: &Format) -> Option<&'static vectorcraft_engine_base::Format> {

@@ -63,6 +63,7 @@ use craft_geom::{Affine, Homography, Point, Rect, Size, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_color::BlendMode;
 use vectorcraft_color::cms::{self, Cms};
+use vectorcraft_doc::source::Source as FileSource;
 use vectorcraft_doc::source_icc::InkSource;
 use vectorcraft_doc::{Document, ImageBlob, ImageObject, Knockout, LinkInfo, Node, NodeId, NodeKind, PageBox, SliceOptions, SymbolBoxes};
 pub(crate) use vectorcraft_engine_art::placed;
@@ -75,7 +76,7 @@ use vectorcraft_text_import::{doc, docx, rtf, text};
 use super::clipboard::{layer_has_look, layer_looks};
 use super::fileio::dxfimport::KeptXrefs;
 pub(crate) use super::fileio::ppi::pt_per_px;
-use super::fileio::{self, Format, RasterImage};
+use super::fileio::{self, Format, LoadOptions, RasterImage, Read, Reader, Reading};
 use super::{
     CommandSpec, Result, Session, always, bad, bool_or, check_numbers, check_switches, cmd, finite_numbers, has_doc, object_param, str_param,
     switch_or,
@@ -84,6 +85,7 @@ use crate::{EngineError, Interaction};
 
 const PLACE: &str = "file.place";
 const QUEUE: &str = "file.place.queue";
+const OPEN: &str = "document.open";
 /// The error of a file read apart from the session while another document is active, or after the
 /// document it was read for closed ([`Session::place_read`], [`Session::place_queue_read`]).
 const NOT_ACTIVE: &str = "the document it was prepared for is no longer active";
@@ -324,32 +326,59 @@ pub fn hpgl_cursor_click_at_full_size(p: &mut Value) {
     }
 }
 
-/// The story of the text, RTF or Word file `name` holding `bytes`, with its format and warnings; a
-/// text file is decoded with the `text` options of `p` (errors of command `cmd`). `None` when the
-/// file is none of these.
-fn text_story(name: &str, bytes: &[u8], p: &Value, cmd: &str) -> Result<Option<(text::Story, &'static Format, Vec<String>)>> {
-    // An Affinity file is recognised by its signature, whatever its name says.
-    if fileio::TEXT_EXTS.contains(&fileio::extension(name).as_str()) && !vectorcraft_affinity::is_affinity(bytes) {
-        let text = text::import(bytes, text_options::parse(p, cmd)?, cmd)?;
-        return Ok(Some((text::Story::plain(text), &fileio::TEXT_FILE, vec![])));
+/// The kinds of files whose text File › Place sets as type and File › Open opens as a document.
+#[derive(Clone, Copy)]
+enum TextFile {
+    Text,
+    Rtf,
+    Docx,
+    Doc,
+}
+
+impl TextFile {
+    /// The kind of the file `file` named `name`; `None` when it is none of these.
+    fn of(name: &str, file: FileSource<'_>) -> Result<Option<Self>> {
+        // An Affinity file is recognised by its signature, whatever its name says.
+        if fileio::TEXT_EXTS.contains(&fileio::extension(name).as_str()) && !vectorcraft_affinity::is_affinity(file.head()) {
+            return Ok(Some(Self::Text));
+        }
+        // An RTF file is recognized by its content, whatever its name says (a .txt file is plain text).
+        if rtf::is_rtf(file)? {
+            return Ok(Some(Self::Rtf));
+        }
+        // A Word document is recognized by its name or by its package's `word/document.xml`.
+        if docx::is_docx(name, file)? {
+            return Ok(Some(Self::Docx));
+        }
+        // A Word 97-2003 document is recognized by its name or by its compound file's WordDocument
+        // stream.
+        Ok(doc::is_doc(name, file)?.then_some(Self::Doc))
     }
-    // An RTF file is recognized by its content, whatever its name says (a .txt file is plain text).
-    if rtf::is_rtf(bytes) {
-        let (story, warnings) = rtf::import(bytes, cmd)?;
-        return Ok(Some((story, &fileio::RTF_FILE, warnings)));
+
+    fn format(self) -> &'static Format {
+        match self {
+            Self::Text => &fileio::TEXT_FILE,
+            Self::Rtf => &fileio::RTF_FILE,
+            Self::Docx => &fileio::DOCX_FILE,
+            Self::Doc => &fileio::DOC_FILE,
+        }
     }
-    // A Word document is recognized by its name or by its package's `word/document.xml`.
-    if docx::is_docx(name, bytes) {
-        let (story, warnings) = docx::import(bytes, pictures::READERS, cmd)?;
-        return Ok(Some((story, &fileio::DOCX_FILE, warnings)));
+
+    /// The story of `file` and what was left out of it or changed; a text file is decoded as `options`
+    /// say (errors of command `cmd`).
+    fn story(self, file: FileSource<'_>, options: text::TextOptions, cmd: &str) -> Result<(text::Story, Vec<String>)> {
+        match self {
+            Self::Text => Ok((text::Story::plain(text::import(file, options, cmd)?), vec![])),
+            Self::Rtf => rtf::import(rtf::bytes(file, cmd)?, cmd),
+            Self::Docx => docx::import(file, pictures::READERS, cmd),
+            Self::Doc => doc::import(file, pictures::READERS, cmd),
+        }
     }
-    // A Word 97-2003 document is recognized by its name or by its compound file's WordDocument
-    // stream.
-    if doc::is_doc(name, bytes) {
-        let (story, warnings) = doc::import(bytes, pictures::READERS, cmd)?;
-        return Ok(Some((story, &fileio::DOC_FILE, warnings)));
+
+    /// The `text` options of `p` for command `cmd`, which only a text file has.
+    fn options(self, p: &Value, cmd: &str) -> Result<text::TextOptions> {
+        if matches!(self, Self::Text) { text_options::parse(p, cmd) } else { Ok(text::TextOptions::default()) }
     }
-    Ok(None)
 }
 
 /// Whether File › Open reads the file `name` holding `bytes` as a text, RTF or Word document: its
@@ -364,36 +393,76 @@ pub fn opens_as_text(name: &str, bytes: &[u8]) -> bool {
     fileio::TEXT_DOCUMENT_EXTS.contains(&fileio::extension(name).as_str()) && !pdf && !vectorcraft_affinity::is_affinity(bytes)
 }
 
+/// Whether the file `name`, which starts with `head`, can be left on disk for the readers of text, RTF
+/// and Word files: File › Open reads it as text ([`opens_as_text`]), and it is a text file or starts as
+/// an RTF or Word file does. Another file with the name of one may have options to ask for or a size
+/// limit of its own.
+pub(super) fn text_in_parts(name: &str, head: &[u8]) -> bool {
+    opens_as_text(name, head)
+        && (fileio::TEXT_EXTS.contains(&fileio::extension(name).as_str())
+            || rtf::may_be_rtf(head)
+            || fileio::zip::is_zip(head)
+            || doc::is_compound_file(head))
+}
+
 /// The size of the document File › Open makes of a text, RTF or Word file: a letter page.
 const TEXT_DOCUMENT: (f64, f64) = (612.0, 792.0);
 
-/// File › Open of the text, RTF or Word file `name` holding `bytes` (`document.open`, whose params
-/// `p` give a text file's `text` options): a new letter-size document whose first layer holds the
-/// file's text as area type, in a frame 36 pt inside the artboard, as File › Place sets it, with
-/// the file's format and warnings. `None` when the file's extension is not one of
-/// [`fileio::TEXT_DOCUMENT_EXTS`], when it starts with a PDF or Affinity signature
-/// ([`opens_as_text`]), or when its content is none of these files.
-pub(crate) fn text_document(name: &str, bytes: &[u8], p: &Value) -> Result<Option<(Document, &'static Format, Vec<String>)>> {
-    const C: &str = "document.open";
-    if !opens_as_text(name, bytes) {
+/// File › Open of the text, RTF or Word file `file` named `name` (`document.open`, whose params `p`
+/// give a text file's `text` options and `opts` the other ones), with its format, whose reader reads
+/// it. `None` when the file's extension is not one of [`fileio::TEXT_DOCUMENT_EXTS`], when it starts
+/// with a PDF or Affinity signature ([`opens_as_text`]), or when its content is none of these files.
+pub(crate) fn text_document(name: &str, file: FileSource<'_>, p: &Value, opts: &LoadOptions) -> Result<Option<(Read, &'static Format)>> {
+    if !opens_as_text(name, file.head()) {
         return Ok(None);
     }
-    let Some((story, format, warnings)) = text_story(name, bytes, p, C)? else { return Ok(None) };
+    let Some(kind) = TextFile::of(name, file)? else { return Ok(None) };
+    let format = kind.format();
+    let Reader::Source(read) = format.reader else { return Ok(None) };
+    let options = LoadOptions { text: kind.options(p, OPEN)?, ..opts.clone() };
+    Ok(Some((read(file, &Reading { name, options: &options })?, format)))
+}
+
+/// Reads a text file as a document of its text ([`read_text_file`]).
+pub(super) fn read_txt(file: FileSource<'_>, reading: &Reading<'_>) -> Result<Read> {
+    read_text_file(TextFile::Text, file, reading)
+}
+
+/// Reads an RTF file as a document of its text ([`read_text_file`]).
+pub(super) fn read_rtf(file: FileSource<'_>, reading: &Reading<'_>) -> Result<Read> {
+    read_text_file(TextFile::Rtf, file, reading)
+}
+
+/// Reads a Word document as a document of its text ([`read_text_file`]).
+pub(super) fn read_docx(file: FileSource<'_>, reading: &Reading<'_>) -> Result<Read> {
+    read_text_file(TextFile::Docx, file, reading)
+}
+
+/// Reads a Word 97-2003 document as a document of its text ([`read_text_file`]).
+pub(super) fn read_doc(file: FileSource<'_>, reading: &Reading<'_>) -> Result<Read> {
+    read_text_file(TextFile::Doc, file, reading)
+}
+
+/// `file` as a new letter-size document whose first layer holds the file's text as area type, in a
+/// frame 36 pt inside the artboard, as File › Place sets it.
+fn read_text_file(kind: TextFile, file: FileSource<'_>, reading: &Reading<'_>) -> Result<Read> {
+    let name = fileio::file_name(reading.name);
+    let (story, warnings) = kind.story(file, reading.options.text, OPEN)?;
     // The RTF reader places what it reads of a file cut short; File › Open refuses it as damaged.
-    if format.id == rtf::FORMAT.id && !rtf::is_complete(bytes) {
-        return Err(bad(C, format!("`{}` is damaged: it ends inside an RTF group", fileio::file_name(name))));
+    if matches!(kind, TextFile::Rtf) && !rtf::is_complete(rtf::bytes(file, OPEN)?) {
+        return Err(bad(OPEN, format!("`{name}` is damaged: it ends inside an RTF group")));
     }
     if story.plain_text().trim().is_empty() {
-        return Err(bad(C, format!("`{}` has no text to open", fileio::file_name(name))));
+        return Err(bad(OPEN, format!("`{name}` has no text to open")));
     }
-    let mut d = Document::new(TEXT_DOCUMENT.0, TEXT_DOCUMENT.1);
-    let frame = text_frame(d.artboards.first().map(|a| a.rect));
-    let node = story_node(&mut d, story, frame)?;
+    let mut doc = Document::new(TEXT_DOCUMENT.0, TEXT_DOCUMENT.1);
+    let frame = text_frame(doc.artboards.first().map(|a| a.rect));
+    let node = story_node(&mut doc, story, frame)?;
     let node = placed(node, Affine::translate(frame.origin().to_vec2()));
-    let layer = d.layers.first().map(|l| l.id);
-    d.insert(layer, usize::MAX, node)?;
-    d.title = fileio::file_name(name);
-    Ok(Some((d, format, warnings)))
+    let layer = doc.layers.first().map(|l| l.id);
+    doc.insert(layer, usize::MAX, node)?;
+    doc.title = name;
+    Ok(Read { doc, warnings, native: None })
 }
 
 /// Place a PSD's selected layers or its merged raster, carrying spot plates and slices.
@@ -545,7 +614,10 @@ fn load_into(
         }
         return plugin_art(name, &src, &plugin, p, cmd);
     }
-    if let Some((story, format, warnings)) = text_story(src.name, &src.bytes, p, cmd)? {
+    let file = FileSource::Borrowed(&src.bytes);
+    if let Some(kind) = TextFile::of(src.name, file)? {
+        let format = kind.format();
+        let (story, warnings) = kind.story(file, kind.options(p, cmd)?, cmd)?;
         if story.plain_text().trim().is_empty() {
             return Err(bad(cmd, format!("`{name}` has no text to place")));
         }

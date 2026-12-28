@@ -222,9 +222,10 @@ fn only_a_drawing_read_into_the_front_document_takes_its_cmyk_profile() {
         assert_eq!(colors(read(name, &file, uncalibrated_in_front()).document()), alone, "{name}");
         let placed = cms::with_active(uncalibrated_in_front(), || {
             // A Word file is read as text, which `load_with` doesn't take.
-            match crate::cmd::place::text_document(name, &file, &json!({})).unwrap() {
-                Some((doc, ..)) => doc,
-                None => load::load_with(name, &file, &LoadOptions::default()).unwrap().doc,
+            let options = LoadOptions::default();
+            match crate::cmd::place::text_document(name, reader::Source::Borrowed(&file), &json!({}), &options).unwrap() {
+                Some((read, _)) => read.doc,
+                None => load::load_with(name, &file, &options).unwrap().doc,
             }
         });
         assert_eq!(colors(&placed), BTreeSet::from([SHOWN]), "{name}");

@@ -59,7 +59,7 @@ fn a_native_file_opens_reverts_and_starts_a_document_without_being_read_whole() 
 }
 
 #[test]
-fn a_file_with_options_or_the_name_of_a_text_file_is_read_whole() {
+fn a_file_with_options_is_read_whole() {
     let (_dir, path) = native_file("art.vectorcraft", 1 << 10);
     let mut s = Session::new();
     let read_in_parts = std::rc::Rc::new(std::cell::Cell::new(false));
@@ -80,8 +80,13 @@ fn a_file_with_options_or_the_name_of_a_text_file_is_read_whole() {
     assert!(!opens_in_parts("art.vectorcraft", b"PK\x03\x04", &Value::Null));
     assert!(opens_in_parts("art.vectorcraft", &head, &Value::Null));
     assert!(opens_in_parts("renamed.svg", &head, &Value::Null), "the content tells the format");
-    assert!(!opens_in_parts("art.txt", &head, &Value::Null));
+    assert!(opens_in_parts("art.txt", &head, &Value::Null), "a text file");
+    assert!(!opens_in_parts("art.txt", &head, &json!({"text": {"removeLineReturns": true}})));
     assert!(!opens_in_parts("art.vectorcraft", &head, &json!({"importer": "plugin.any"})));
+    // A layered image or a drawing named as a text document asks for its options or has a size limit.
+    assert!(!opens_in_parts("art.rtf", b"8BPS\x00\x01", &Value::Null));
+    assert!(opens_in_parts("art.rtf", br" {\rtf1 words}", &Value::Null));
+    assert!(opens_in_parts("art.rtf", &[b' '; HEAD], &Value::Null), "its first word comes later");
     assert!(!opens_in_parts("art.svg", b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>", &Value::Null));
 }
 
@@ -124,6 +129,21 @@ fn a_file_that_changes_while_it_opens_opens_no_document() {
         let opened = scope(&CancelToken::new(), Some(sink), || s.execute("document.open", &json!({"path": path})));
         assert_eq!(opened.unwrap_err().to_string(), SourceError::Changed.to_string());
         assert_eq!(s.documents().len(), 0);
+    }
+}
+
+/// The first bytes hold all of these files, so a change after they are read shows only at the end.
+#[test]
+fn a_text_file_that_changes_after_it_is_read_opens_no_document() {
+    let dir = TempDir::new("reader-text");
+    // The second one has no text, which is not its error once the file has changed.
+    for words in [r"{\rtf1 words}", r"{\rtf1 }"] {
+        let path = dir.join("art.rtf");
+        std::fs::write(&path, words).unwrap();
+        let file = OpenFile::open(&path).unwrap();
+        std::fs::File::options().write(true).open(&path).unwrap().set_len(1 << 10).unwrap();
+        let read = read_input_for_open("art.rtf", file.into(), ReadFrom::default(), &Value::Null, false, false, false);
+        assert_eq!(read.map(drop).unwrap_err().to_string(), SourceError::Changed.to_string());
     }
 }
 
