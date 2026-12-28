@@ -987,8 +987,7 @@ impl<'a> Reader<'a> {
     /// drawn look before it (all on `%_` lines inside another such object). Other markers end what
     /// follows an object.
     fn style_marker(&mut self, vals: &[V], hidden: bool) {
-        use crate::import::ai::brush::PathBrush;
-        use crate::import::ai::style::{ArtStyle, StyleItem};
+        use crate::import::ai::style::ArtStyle;
         let code = Self::nums(vals).last().copied().unwrap_or(0.0);
         let style = vals.iter().rev().find_map(|v| self.names.text(v)).unwrap_or_default();
         // A plugin's `XP` comes between an envelope's or a blend's art and its style, and an envelope of
@@ -1032,15 +1031,8 @@ impl<'a> Reader<'a> {
         let (Some(at), Some(at_look)) = (n.checked_sub(1), n.checked_sub(2).and_then(|i| i.checked_sub(slots))) else { return };
         let (Some(object), Some(look)) = (f.children.get(at), f.children.get(at_look)) else { return };
         // Text of an older format version with no art is neither: it leaves the document.
-        if self.legacy_left_out.contains(&object.id) || self.legacy_left_out.contains(&look.id) {
-            return;
-        }
-        // The look is a group of paths, or one image where an effect (a blur, a shadow) rasterizes it.
-        if !self.hidden_ids.contains(&object.id)
-            || self.hidden_ids.contains(&look.id) != hidden
-            || self.text_looks.contains_key(&look.id)
-            || !matches!(look.kind, NodeKind::Group { clip: false, .. } | NodeKind::Image(_))
-        {
+        let left_out = self.legacy_left_out.contains(&object.id) || self.legacy_left_out.contains(&look.id);
+        if left_out || self.text_looks.contains_key(&look.id) || !are_object_and_look(object, look, hidden, &self.hidden_ids) {
             return;
         }
         // A stroke whose widths are one centered array, on an object other than type whose look draws
@@ -1061,15 +1053,6 @@ impl<'a> Reader<'a> {
         // With pen samples, keep the drawn look if a Calligraphic setting varies with the pen
         // or an Art brush has two different pen widths and follows no width profile.
         let sampled = self.pen_samples.contains(&object.id);
-        let follows_pen = |st: &ArtStyle| {
-            st.items.iter().any(|i| match i {
-                StyleItem::Stroke { brush: Some((_, PathBrush::Calligraphic(c))), .. } => {
-                    c.modes().iter().zip(c.variation).any(|(m, v)| m.follows_pen() && v != 0.0)
-                }
-                StyleItem::Stroke { brush: Some((_, PathBrush::Art(s))), profile: None, .. } => crate::import::ai::brush::follows_pen(s),
-                _ => false,
-            })
-        };
         let checks = (self.dash_checks, self.move_checks);
         let unchecked = centered && !self.styles.get(&style).is_some_and(|st| can_check_widths(object, st, self.in_brush_art, checks));
         // An envelope of type is the group of its drawn art until its type is laid out, and then takes
@@ -1079,7 +1062,7 @@ impl<'a> Reader<'a> {
         let of_type = slots > 0 || self.typed_envelopes.iter().any(|e| e.drawn == object.id);
         let keeps_look = unchecked || unsure || unresolved_instance(object, self.symbol.is_some());
         // One path as an envelope's drawn art would lose its own paint to a style without any.
-        let one_path = art.is_some() && matches!(object.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
+        let one_path = art.is_some() && is_outline(object);
         let unpainted = |st: &ArtStyle| one_path && st.items.is_empty();
         let reads = |st: &&ArtStyle| !(keeps_look || unpainted(st) || sampled && follows_pen(st) || of_type && !st.reads_on_envelopes());
         // A group with drawn looks put back in it is checked against its own look below.
@@ -1088,7 +1071,7 @@ impl<'a> Reader<'a> {
         let turn = self.turned.filter(|(id, _)| *id == object.id).map_or(0.0, |(_, turn)| turn);
         // In a brush's art, a path or compound path with a Warp, shown or hidden, keeps its look too:
         // an Art brush bends no art with an effect.
-        let live = |st: &ArtStyle| !(self.in_brush_art && st.path_warp && matches!(object.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }));
+        let live = |st: &ArtStyle| !(self.in_brush_art && warps_path(object, st));
         let paints = StylePaints {
             gradients: &self.gradients,
             patterns: &self.pattern_tiles,
@@ -3759,19 +3742,30 @@ fn member_has_stroke(n: &Node, depth: usize) -> bool {
 
 /// Can `object` be drawn at the resolution of the Rasterize effect in `appearance`: is the image at
 /// most 64 million pixels and [`vectorcraft_render::MAX_RASTER_SIDE`] to a side? `true` without one.
-/// Unresolved art, effects under Rasterize, or missing bounds keep the drawn look.
+/// Unresolved art, effects under Rasterize, strokes with a brush, whose art can reach past the stroke's
+/// bounds, or missing bounds keep the drawn look.
 fn rasterize_fits(object: &Node, appearance: &Appearance) -> bool {
     let Some(effect) = appearance.effects.iter().find(|e| e.visible && e.id == vectorcraft_effects::RASTERIZE) else { return true };
     fn has_item_effects(appearance: &Appearance) -> bool {
         appearance.items.iter().any(|i| i.visible() && i.effects().iter().any(|e| e.visible))
     }
+    fn has_brush(appearance: &Appearance) -> bool {
+        appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if s.visible && s.brush.is_some()))
+    }
+    fn unknown_reach(appearance: &Appearance) -> bool {
+        has_item_effects(appearance) || has_brush(appearance)
+    }
     fn unknown_bounds(n: &Node, depth: usize) -> bool {
+        // A hidden member draws nothing into the image.
+        if depth > 0 && !n.visible {
+            return false;
+        }
         depth > MAX_DEPTH
             || unresolved_art(n)
-            || (depth > 0 && (n.appearance.effects.iter().any(|e| e.visible) || has_item_effects(&n.appearance)))
+            || (depth > 0 && (n.appearance.effects.iter().any(|e| e.visible) || unknown_reach(&n.appearance)))
             || n.children().into_iter().flatten().any(|c| unknown_bounds(c, depth + 1))
     }
-    if has_item_effects(appearance) || unknown_bounds(object, 0) {
+    if unknown_reach(appearance) || unknown_bounds(object, 0) {
         return false;
     }
     let effects = vectorcraft_effects::raster_effects(std::slice::from_ref(effect));
@@ -5564,6 +5558,38 @@ fn draws_opaque(n: &Node, hidden: &HashSet<NodeId>, all: bool) -> bool {
         }
         _ => draws_with(n, hidden, all),
     }
+}
+
+/// Whether `st` has a Calligraphic brush with a setting that varies with the pen, or an Art brush that
+/// has two different pen widths and follows no width profile.
+fn follows_pen(st: &crate::import::ai::style::ArtStyle) -> bool {
+    use crate::import::ai::brush::PathBrush;
+    use crate::import::ai::style::StyleItem;
+    st.items.iter().any(|i| match i {
+        StyleItem::Stroke { brush: Some((_, PathBrush::Calligraphic(c))), .. } => {
+            c.modes().iter().zip(c.variation).any(|(m, v)| m.follows_pen() && v != 0.0)
+        }
+        StyleItem::Stroke { brush: Some((_, PathBrush::Art(s))), profile: None, .. } => crate::import::ai::brush::follows_pen(s),
+        _ => false,
+    })
+}
+
+/// Whether `n` is a path or compound path.
+fn is_outline(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
+}
+
+/// Whether `object` is a path or compound path that `st` warps, shown or hidden.
+fn warps_path(object: &Node, st: &crate::import::ai::style::ArtStyle) -> bool {
+    st.path_warp && is_outline(object)
+}
+
+/// Whether `object` was written on `%_` lines and `look` can be its drawn look, `hidden` or not: a group
+/// of paths, or one image where an effect (a blur, a shadow) rasterizes it.
+fn are_object_and_look(object: &Node, look: &Node, hidden: bool, hidden_ids: &HashSet<NodeId>) -> bool {
+    hidden_ids.contains(&object.id)
+        && hidden_ids.contains(&look.id) == hidden
+        && matches!(look.kind, NodeKind::Group { clip: false, .. } | NodeKind::Image(_))
 }
 
 /// Whether `n` draws when shown, skipping hidden or fully transparent children of its groups and
@@ -7388,5 +7414,27 @@ mod tests {
         let mut line = Node::clone(&solid());
         line.appearance.items.push(AppearanceItem::Stroke(brushed));
         assert!(!fits(&line));
+    }
+
+    /// A stroke that shows with a brush, on the object or on a member of it, keeps the drawn look of a
+    /// Rasterize effect: the brush can draw past the bounds of the stroke, and so past the pixel limits.
+    #[test]
+    fn rasterize_keeps_the_drawn_look_of_a_brushed_stroke() {
+        let params = serde_json::json!({"resolution": 72, "useDocumentResolution": false});
+        let rasterize = vectorcraft_effects::new_effect(vectorcraft_effects::RASTERIZE, &params).unwrap();
+        for (brush, visible, fits) in [(None, true, true), (Some("Oval"), true, false), (Some("Oval"), false, true)] {
+            let blue = Paint::solid(vectorcraft_color::Color::rgb(0.0, 0.0, 1.0));
+            let mut line = Node::clone(&square(2, blue.clone()));
+            line.appearance.items.push(AppearanceItem::Stroke(StrokeLayer { brush: brush.map(Into::into), visible, ..StrokeLayer::new(blue, 1.0) }));
+            let own = Appearance { effects: vec![rasterize.clone()], ..(*line.appearance).clone() };
+            assert_eq!(rasterize_fits(&line, &own), fits, "on the object: {brush:?}, shown: {visible}");
+            let group = Node::group(NodeId(1), vec![Arc::new(line)]);
+            let around = Appearance { effects: vec![rasterize.clone()], ..Default::default() };
+            assert_eq!(rasterize_fits(&group, &around), fits, "on a member: {brush:?}, shown: {visible}");
+            let mut hidden = Node::clone(&group.children().unwrap()[0]);
+            hidden.visible = false;
+            let group = Node::group(NodeId(1), vec![square(3, Paint::solid(vectorcraft_color::Color::BLACK)), Arc::new(hidden)]);
+            assert!(rasterize_fits(&group, &around), "on a hidden member: {brush:?}, shown: {visible}");
+        }
     }
 }

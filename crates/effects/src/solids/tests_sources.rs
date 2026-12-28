@@ -1588,6 +1588,70 @@ fn the_whole_art_of_a_cut_piece_counts_its_anchors_when_it_moves() {
     assert_eq!(vectorcraft_three_d::within_geometry_work(all - 1, || whole(Some(bars(20, true)))), None);
 }
 
+/// A Warp measured with the strokes takes them as the Transform effects before it leave them, before a 3D
+/// effect as on flat art: scaled with Scale Strokes & Effects on, for each copy that is a shape of its own
+/// too, and as they were with it off. The Warp of a group measures no strokes.
+#[test]
+fn a_warp_measures_the_strokes_that_transforms_before_it_scaled() {
+    let effect = |id: &str, params: Value| crate::new_effect(id, &params).unwrap();
+    let scale = |strokes: bool, copies: u32| effect("distort.transform", json!({"scaleH": 200, "scaleV": 200, "strokes": strokes, "copies": copies}));
+    let warp = |measured: bool| effect("warp.arc", json!({"bend": 50, "version": 1, "strokeBounds": measured}));
+    let (small, large) = (Rect::new(0.0, 0.0, 100.0, 100.0), Rect::new(-50.0, -50.0, 150.0, 150.0));
+    let path = shapes::rectangle(small);
+    let bent = |of: Rect, measured: Rect| crate::apply_geometry(&[warp(false)], &shapes::rectangle(of), measured).bounds().unwrap();
+    let near = |got: Rect, want: Rect, what: &str| {
+        let off = [got.x0 - want.x0, got.y0 - want.y0, got.x1 - want.x1, got.y1 - want.y1].into_iter().fold(0.0, |far: f64, d| far.max(d.abs()));
+        assert!(off < 1e-6, "{what}: {got:?}, want {want:?}");
+    };
+    let look = || Appearance::basic(red_to_blue(), Paint::solid(Color::BLACK), 20.0);
+    let object = |effects: Vec<crate::Effect>| Node::path(NodeId(1), path.clone(), Appearance { effects, ..look() });
+
+    for (strokes, reach) in [(true, 20.0), (false, 10.0)] {
+        let want = bent(large, large.inflate(reach, reach));
+        let n = object(vec![scale(strokes, 0), warp(true)]);
+        let items = n.appearance.items.to_vec();
+        let shapes = solid_shapes(&n, (path.clone(), FillRule::NonZero), items.clone(), &n.appearance.effects, (EXTRUDE, &json!({})));
+        assert_eq!(shapes.len(), 1);
+        near(shapes[0].path.bounds().unwrap(), want, &format!("before Extrude, scaled strokes: {strokes}"));
+        let flat = crate::apply_geometry_with(&n.appearance.effects, &path, small, &GeomContext::of(&n));
+        near(flat.bounds().unwrap(), want, &format!("flat, scaled strokes: {strokes}"));
+
+        // The Warp on the stroke itself, after the object's Transform.
+        let n = object(vec![scale(strokes, 0)]);
+        let own = own_shape(&n, path.clone(), FillRule::NonZero, items).unwrap();
+        let stroke = n.appearance.items.iter().find(|i| !i.is_fill()).unwrap();
+        let shape = own.item(stroke, stroke, &[warp(true)]).unwrap();
+        near(shape.path.bounds().unwrap(), want, &format!("on the stroke, scaled strokes: {strokes}"));
+
+        let n = object(vec![scale(strokes, 1), warp(true)]);
+        let mut made = vec![Profile::new(path.clone(), FillRule::NonZero, look().items)];
+        let room = carried::Room { most: carried::MAX_APART, drawn: carried::Drawn::Every };
+        carried::reshape(&n.appearance.effects, &mut made, &GeomContext::of(&n), room);
+        let [copy, original] = made.as_slice() else { panic!("{} shapes", made.len()) };
+        near(copy.path.bounds().unwrap(), bent(large, large.inflate(reach, reach)), &format!("the copy, scaled strokes: {strokes}"));
+        near(original.path.bounds().unwrap(), bent(small, large.inflate(reach, reach)), &format!("the original, scaled strokes: {strokes}"));
+    }
+
+    // A Transform that flattens the path leaves its strokes no width, unless it leaves the path alone.
+    for (objects, want) in [(true, 0.0), (false, 1.0)] {
+        let options = crate::distort::TransformOptions { objects, patterns: false, strokes: true };
+        assert_eq!(crate::geometry::stroke_scale(Affine::scale_non_uniform(1.0, 0.0), options), want, "Transform Objects: {objects}");
+    }
+
+    let mut group = Node::group(NodeId(2), vec![Arc::new(object(vec![]))]);
+    group.appearance = Appearance { effects: vec![warp(true)], ..look() }.into();
+    let nested = Node::group(NodeId(3), vec![Arc::new(group.clone())]);
+    for (what, n) in [("a group", &group), ("a group in a group", &nested)] {
+        let shapes = solid_members(n, "Extrude", &n.appearance.effects, (EXTRUDE, &json!({}))).unwrap();
+        assert_eq!(shapes.len(), 1, "{what}");
+        near(shapes[0].path.bounds().unwrap(), bent(small, small), what);
+        let mut turned = members(n, "Revolve").unwrap();
+        reshape_members(n, &n.appearance.effects, &mut turned);
+        assert_eq!(turned.len(), 1, "{what}, before Revolve");
+        near(turned[0].path.bounds().unwrap(), bent(small, small), &format!("{what}, before Revolve"));
+    }
+}
+
 /// The type path that a gradient fits counts its anchors when an effect reshapes it, those read and those
 /// made, and once for the shape itself and each copy that a Transform effect makes of it.
 #[test]

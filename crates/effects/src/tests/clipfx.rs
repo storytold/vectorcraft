@@ -2423,6 +2423,58 @@ fn the_fill_of_clipping_type_covers_the_region_that_outline_stroke_gives() {
     }
 }
 
+/// The fill of clipping type with a Warp measured with its strokes, 20 pt wide here on the characters or
+/// on the type itself, covers the region the type clips to, on the canvas, in print artwork and in an
+/// export. Type placed unevenly is measured without strokes in both.
+#[test]
+fn the_fill_of_clipping_type_covers_the_region_of_a_stroke_measured_warp() {
+    let warp = |measured: bool| fx("warp.arc", json!({"bend": 50, "version": 1, "strokeBounds": measured}));
+    let mut characters = painted_type(4, true, true);
+    if let NodeKind::Text(t) = &mut characters.kind {
+        t.runs[0].style.stroke_width = 20.0;
+    }
+    let mut object = painted_type(4, true, false);
+    object.appearance.items.push(vectorcraft_doc::AppearanceItem::Stroke(vectorcraft_doc::StrokeLayer::new(green(), 20.0)));
+    let doc = Document::new(400.0, 400.0);
+    for (case, plain, uneven) in [
+        ("characters", &characters, false),
+        ("the type", &object, false),
+        ("characters placed unevenly", &characters, true),
+        ("type placed unevenly", &object, true),
+    ] {
+        let [text, outline] = [true, false].map(|measured| {
+            let mut n = plain.clone();
+            n.appearance.effects.push(warp(measured));
+            if let NodeKind::Text(t) = &mut n.kind
+                && uneven
+            {
+                t.xf = craft_geom::Affine::scale_non_uniform(1.0, 1.5) * t.xf;
+            }
+            n
+        });
+        let region = bounds(&text);
+        assert_eq!(near_rect(region, bounds(&outline)), uneven, "{case}: strokes count only on type placed evenly");
+        let fill = text.clip_paint().fill.unwrap();
+        let drawn = crate::reshape::reshape(None, &fill, None).unwrap().geometric_bounds().unwrap();
+        assert!(near_rect(drawn, region), "{case}: the fill covers {drawn:?}, the region is {region:?}");
+        let print = crate::clipping_type_art(&text, &doc.inline_bounds(), |_| Ok::<_, ()>(())).unwrap().unwrap();
+        let glyphs = crate::reshape::clipping_glyph_region(&text).unwrap();
+        for (what, mut art) in [("print", print), ("live art", glyphs)] {
+            art.appearance.effects = text.appearance.effects.clone();
+            let got = bounds(&art);
+            assert!(near_rect(got, region), "{case}: the region in {what} is {got:?}, want {region:?}");
+        }
+
+        let mut doc = Document::new(400.0, 400.0);
+        let layer = doc.layers[0].id;
+        doc.insert(Some(layer), 0, clip_group(2, text)).unwrap();
+        let baked = bake_document(&doc).unwrap();
+        let (exported, fill, ..) = painted_clip(&baked.layers[0]).unwrap();
+        assert!(near_rect(exported, region), "{case}: the exported region is {exported:?}, want {region:?}");
+        assert!(near_rect(fill.unwrap(), region), "{case}: the exported fill covers {fill:?}, the region is {region:?}");
+    }
+}
+
 /// A Pathfinder effect past its evaluation limit leaves a clipping group as it is: the group still
 /// clips by its members' overlap.
 #[test]

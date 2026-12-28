@@ -231,8 +231,9 @@ pub struct NodeExtras {
     /// not save it.
     pub woven: Vec<WovenPart>,
     /// The fills of clipping type ([`Node::clip_paint`]) whose characters' strokes have no paint and
-    /// only give an Outline Stroke effect their settings: its glyph outlines get a hidden stroke for
-    /// each character with a stroke weight above 0. Documents do not save this flag.
+    /// only give an Outline Stroke effect their settings, or a Warp or Twist with stroke bounds their
+    /// reach: its glyph outlines get a hidden stroke for each character with a stroke weight above 0.
+    /// Documents do not save this flag.
     pub hidden_text_strokes: bool,
     /// An image drawn without smoothing: each pixel of the picture takes the color of the image
     /// pixel nearest to it (an envelope's distorted image with Envelope Options › Anti-Alias off,
