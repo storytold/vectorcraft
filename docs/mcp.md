@@ -31774,14 +31774,17 @@ Disable and Continue can't save the plug-in it turns off, this launch skips it a
 ## Colour adjustments
 
 Effect → Color Adjustments holds live effects that recolour what an object paints
-with (fills and strokes, gradient stops, type, gradient meshes, embedded images; on a group or layer every member),
+with (fills and strokes, gradient stops, type, gradient meshes, images; on a group or layer every member),
 each colour keeping its colour model: `adjust.brightnessContrast`, `adjust.curves` (`points` as `"x,y x,y …"` or
 `[[x, y], …]`, 0–255), `adjust.levels`, `adjust.hueSaturation`, `adjust.shiftToColor` and `adjust.temperatureTint`
 (`effect.list` documents their parameters). Apply them with `effect.apply` like any effect, or with `item` to recolour
 one fill or stroke; they stay editable (`effect.setParams`), export with the adjusted colours (an adjusted image as a
-recoloured copy) and become permanent with `effect.expandAppearance`. Patterns and the shadows and glows of raster
-effects keep their colours. These effects, and Exposure, Desaturate and Invert Colors of Effect → Color Effects, work on
-the colour as it shows. A CMYK colour takes the inks of the new look through the document's CMYK profile, with the
+recoloured copy, embedded: a linked image's no longer shows its file) and become permanent with
+`effect.expandAppearance`. The link itself stays as it is, and so does its file. A linked image whose file isn't loaded,
+only its preview, shows the preview recolored, exports as without the adjustment, and stops `effect.expandAppearance` with
+an error; one showing the missing-file placeholder keeps the placeholder's colors. Edit Colors, an edit, leaves linked
+images alone. Patterns and the shadows and glows of raster effects keep their colours. These effects, and Exposure,
+Desaturate and Invert Colors of Effect → Color Effects, work on the colour as it shows. A CMYK colour takes the inks of the new look through the document's CMYK profile, with the
 relative colorimetric intent. Black ink alone stays black ink alone unless the effect adds a hue to a neutral grey, and a
 colour with less than 5% of each other ink changes partly that way.
 

@@ -1,0 +1,286 @@
+//! Color adjustments (Effect > Color Adjustments) on linked images: recolored on the canvas and in
+//! exports from the file's pixels, the link and the document's image left as they are.
+
+use serde_json::json;
+
+use super::links::{Folder, centre_colour, image, near, place, png, session, write};
+use crate::*;
+
+/// The straight RGBA of the PNG or other image `blob` holds, and its size.
+fn pixels(blob: &vectorcraft_doc::ImageBlob) -> image::RgbaImage {
+    image::load_from_memory(&blob.bytes).unwrap().to_rgba8()
+}
+
+/// A color adjustment recolors a linked image on the canvas and in an export, whose copy links to no
+/// file; the document keeps the link and its pixels, and Edit Colors, an edit, leaves them alone.
+#[test]
+fn a_color_adjustment_recolors_a_linked_image_live_and_for_output() {
+    const FILE: [u8; 3] = [30, 60, 220];
+    let dir = Folder::new("adjust-linked");
+    let pic = dir.file("photo.png");
+    write(&pic, &png(600, 300, FILE));
+    let mut s = session();
+    let id = place(&mut s, &pic);
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    let before = image(&s, id);
+    assert_eq!(s.execute("edit.colors.invert", &json!({})).unwrap()["changed"], json!(0));
+    assert_eq!(image(&s, id), before);
+
+    let effect = vectorcraft_doc::Effect { id: "adjust.hueSaturation".into(), params: json!({"hue": 120}), visible: true };
+    let map = vectorcraft_render::effects::color_map(std::slice::from_ref(&effect)).unwrap();
+    s.execute("effect.apply", &json!({"effect": effect.id, "params": effect.params})).unwrap();
+    assert!(near(centre_colour(&s.doc().unwrap().doc), map.apply_rgb8(FILE)), "recolored on the canvas");
+    assert_eq!(image(&s, id), before, "still linked, its pixels its file's");
+
+    let doc = s.doc().unwrap().doc.clone();
+    let baked = vectorcraft_render::effects::bake_document(&doc).unwrap();
+    let NodeKind::Image(im) = &baked.node(id).unwrap().kind else { panic!("not an image") };
+    assert!(im.key != before.key && im.link.is_none(), "an embedded copy: {:?}", im.link);
+    let px = pixels(&baked.images[&im.key]);
+    assert_eq!(px.dimensions(), (600, 300), "at the file's size");
+    let [r, g, b, _] = px.get_pixel(300, 150).0;
+    assert!(near([r, g, b], map.apply_rgb8(FILE)));
+    let NodeKind::Image(kept) = &doc.node(id).unwrap().kind else { panic!("not an image") };
+    assert_eq!(**kept, before);
+
+    // Expand Appearance makes it permanent: an embedded, recolored image.
+    s.execute("effect.expandAppearance", &json!({})).unwrap();
+    let mut found = vec![];
+    s.doc().unwrap().doc.visit_images(|_, im| found.push(im.clone()));
+    assert!(matches!(&found[..], [im] if im.key != before.key && im.link.is_none()));
+}
+
+/// Two copies of a linked image in an adjusted group share one recolored copy, and both lose the link.
+#[test]
+fn linked_images_of_an_adjusted_group_share_the_recolored_copy() {
+    let dir = Folder::new("adjust-group");
+    let pic = dir.file("photo.png");
+    write(&pic, &png(60, 30, [30, 60, 220]));
+    let mut s = session();
+    let (a, b) = (place(&mut s, &pic), place(&mut s, &pic));
+    s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+    s.execute("object.group", &json!({})).unwrap();
+    s.execute("effect.apply", &json!({"effect": "adjust.hueSaturation", "params": {"hue": 120}})).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    let baked = vectorcraft_render::effects::bake_document(doc).unwrap();
+    let mut shown = vec![];
+    baked.visit_images(|_, im| shown.push((im.key.clone(), im.link.is_none())));
+    assert!(matches!(&shown[..], [(k, true), (l, true)] if k == l), "{shown:?}");
+}
+
+/// The straight RGBA `d` draws at document point `at`, on nothing.
+fn drawn_at(d: &vectorcraft_doc::Document, at: (f64, f64)) -> [u8; 4] {
+    let r = vectorcraft_render::Renderer::new().render_region(d, craft_geom::Rect::new(at.0 - 0.5, at.1 - 0.5, at.0 + 0.5, at.1 + 0.5), 1.0, false);
+    let px = r.to_straight();
+    [px[0], px[1], px[2], px[3]]
+}
+
+/// A file of `size` pixels in `rgb`, placed linked at `scale` (%), the document saved and opened
+/// again from its bytes with the file gone (as the web opens one) → the session and the image.
+fn opened_without_its_file(name: &str, size: (u32, u32), rgb: [u8; 3], scale: f64) -> (Session, NodeId) {
+    let dir = Folder::new(name);
+    let pic = dir.file(&format!("{name}.png"));
+    write(&pic, &png(size.0, size.1, rgb));
+    let mut s = session();
+    let id = place(&mut s, &pic);
+    if scale != 100.0 {
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        s.execute("object.scale", &json!({"sx": scale, "sy": scale})).unwrap();
+    }
+    let saved = vectorcraft_format::save(&s.doc().unwrap().doc, false);
+    std::fs::remove_file(&pic).unwrap();
+    s.execute("document.open", &json!({"name": format!("{name}.vectorcraft"), "dataBase64": vectorcraft_format::base64_encode(&saved)})).unwrap();
+    (s, id)
+}
+
+/// A color adjustment on a linked image with a color mask keeps what the mask hides hidden, on
+/// the canvas and in output, where the masked pixels it shows link to no file.
+#[test]
+fn a_color_adjustment_keeps_a_linked_images_color_mask() {
+    let dir = Folder::new("adjust-masked");
+    let pic = dir.file("masked.png");
+    // 12 × 10: white, a red block in the middle.
+    let mut bytes = vec![];
+    image::RgbaImage::from_fn(12, 10, |x, y| {
+        image::Rgba(if (3..9).contains(&x) && (3..7).contains(&y) { [220, 30, 30, 255] } else { [255, 255, 255, 255] })
+    })
+    .write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png)
+    .unwrap();
+    write(&pic, &bytes);
+    let mut s = session();
+    let id = place(&mut s, &pic);
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("addon.image.colorMask", &json!({"background": "colors", "colors": "#ffffff", "contiguous": false, "tolerance": 0, "softness": 0}))
+        .unwrap();
+    let corner = image(&s, id).xf * craft_geom::Point::new(0.5, 0.5);
+    assert_eq!(drawn_at(&s.doc().unwrap().doc, (corner.x, corner.y))[3], 0, "white is hidden");
+    s.execute("effect.apply", &json!({"effect": "adjust.hueSaturation", "params": {"hue": 120}})).unwrap();
+    assert_eq!(drawn_at(&s.doc().unwrap().doc, (corner.x, corner.y))[3], 0, "still hidden once recolored");
+    let st = s.doc().unwrap();
+    let node = st.doc.node(id).unwrap().clone();
+    let mut out = (*st.doc).clone();
+    let NodeKind::Image(baked) = vectorcraft_render::effects::adjust_in_document(&mut out, &node, None).unwrap().kind else { panic!("an image") };
+    assert!(baked.link.is_none(), "the masked pixels link to no file");
+}
+
+#[test]
+fn a_mask_that_hides_nothing_keeps_the_link_when_expansion_changes_no_pixels() {
+    let dir = Folder::new("adjust-clear-mask");
+    let pic = dir.file("gray.png");
+    write(&pic, &png(600, 300, [80; 3]));
+    let mut s = session();
+    let id = place(&mut s, &pic);
+    let before = image(&s, id);
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    let mask = s.execute("addon.image.colorMask", &json!({"background":"colors", "colors":"white"})).unwrap();
+    assert_eq!(mask["hidden"], 0);
+    s.execute("effect.apply", &json!({"effect":"adjust.hueSaturation", "params":{"hue":120}})).unwrap();
+    s.execute("effect.expandAppearance", &json!({})).unwrap();
+    let mut images = vec![];
+    s.doc().unwrap().doc.visit_images(|_, im| images.push(im.clone()));
+    assert_eq!(images, [before]);
+}
+
+/// A linked image showing the missing-file placeholder keeps it unrecolored: a broken link looks
+/// broken under a color adjustment too.
+#[test]
+fn a_missing_files_placeholder_is_not_recolored() {
+    let mut s = session();
+    let png = vectorcraft_doc::links::missing_placeholder().unwrap();
+    let id = s
+        .edit("t", |d, _| {
+            let bytes = std::sync::Arc::new(png.clone());
+            d.images.insert(
+                "missing-art".into(),
+                vectorcraft_doc::ImageBlob { mime: "image/png".into(), bytes: bytes.clone(), proxy: Some(bytes), file_font: Default::default() },
+            );
+            let im = vectorcraft_doc::ImageObject {
+                key: "missing-art".into(),
+                width: 64,
+                height: 64,
+                xf: craft_geom::Affine::translate((100.0, 100.0)),
+                link: Some(vectorcraft_doc::LinkInfo::new("/nowhere/art.png")),
+                placement: Default::default(),
+                pixels: None,
+            };
+            let n = vectorcraft_doc::Node::new(d.alloc_id(), NodeKind::Image(Box::new(im)));
+            let id = n.id;
+            let layer = d.layers[0].id;
+            d.insert(Some(layer), 0, n)?;
+            Ok(id)
+        })
+        .unwrap();
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("effect.apply", &json!({"effect": "adjust.hueSaturation", "params": {"hue": 120}})).unwrap();
+    let [r, g, b, _] = drawn_at(&s.doc().unwrap().doc, (100.5, 100.5));
+    assert!(near([r, g, b], [200, 60, 60]), "the placeholder's red edge: {:?}", [r, g, b]);
+}
+
+/// Expand Appearance of a color adjustment on a linked image whose file's pixels aren't loaded
+/// (only its preview shows) is refused: expanded, the adjustment would be dropped.
+#[test]
+fn expanding_an_adjusted_unloaded_link_is_refused() {
+    let (mut s, id) = opened_without_its_file("adjust-unloaded", (640, 320), [28, 39, 50], 100.0);
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("effect.apply", &json!({"effect": "adjust.hueSaturation", "params": {"hue": 120}})).unwrap();
+    let revision = s.doc().unwrap().revision;
+    let e = s.execute("effect.expandAppearance", &json!({}));
+    assert!(e.as_ref().is_err_and(|e| e.to_string().contains("isn't loaded")), "{e:?}");
+    assert_eq!(s.doc().unwrap().revision, revision, "nothing expanded");
+}
+
+/// Only what recolors the unloaded image's pixels refuses Expand Appearance: an adjustment on a fill row of the
+/// group around it, or one around a colorized image (its paint takes it), does not.
+#[test]
+fn an_adjustment_that_leaves_an_unloaded_links_pixels_alone_expands() {
+    use vectorcraft_doc::Effect;
+    let hue = || Effect { id: "adjust.hueSaturation".into(), params: json!({"hue": 120}), visible: true };
+    let grouped = |name: &str| {
+        let (mut s, id) = opened_without_its_file(name, (640, 320), [28, 39, 51], 100.0);
+        let g = NodeId(s.execute("object.group", &json!({"ids": [id.0]})).unwrap()["id"].as_u64().unwrap());
+        s.execute("select.set", &json!({"ids": [g.0]})).unwrap();
+        (s, id, g)
+    };
+    let expand = |s: &mut Session| {
+        let result = s.execute("effect.expandAppearance", &json!({})).unwrap();
+        assert!(!result["ids"].as_array().unwrap().is_empty(), "{result}");
+        let mut links = vec![];
+        s.doc().unwrap().doc.visit_images(|_, im| {
+            if let Some(link) = &im.link {
+                links.push(link.path.clone());
+            }
+        });
+        assert_eq!(links.len(), 1, "the unloaded link stays in the expanded art");
+    };
+    let (mut s, _, g) = grouped("adjust-row");
+    s.edit("t", |d, _| {
+        let red = vectorcraft_color::Paint::solid(vectorcraft_color::Color::rgb(1.0, 0.0, 0.0));
+        let n = d.node_mut(g).unwrap();
+        n.appearance = vectorcraft_doc::Appearance::basic(red, vectorcraft_color::Paint::None, 0.0).into();
+        n.appearance.items[0].effects_mut().push(hue());
+        Ok(())
+    })
+    .unwrap();
+    expand(&mut s);
+
+    let (mut s, id, g) = grouped("adjust-colorized");
+    s.edit("t", |d, _| {
+        let blue = vectorcraft_color::Paint::solid(vectorcraft_color::Color::rgb(0.0, 0.0, 1.0));
+        d.node_mut(id).unwrap().extras_mut().colorize = Some(Box::new(blue));
+        d.node_mut(g).unwrap().appearance.effects.push(hue());
+        Ok(())
+    })
+    .unwrap();
+    expand(&mut s);
+}
+
+#[test]
+fn expanding_a_group_only_unlinks_the_images_that_changed() {
+    let dir = Folder::new("adjust-same-result");
+    let (red, green) = (dir.file("red.png"), dir.file("green.png"));
+    let bytes = png(60, 30, [255, 0, 0]);
+    write(&red, &bytes);
+    let result = vectorcraft_doc::ImageBlob::png(bytes).map_rgb(|_| [0, 255, 0]).unwrap();
+    write(&green, &result.bytes);
+    let mut s = session();
+    let a = place(&mut s, &red);
+    let b = place(&mut s, &green);
+    let before = image(&s, b);
+    assert_eq!(before.key, result.content_key());
+    s.execute("object.group", &json!({"ids": [a.0, b.0]})).unwrap();
+    s.execute("effect.apply", &json!({"effect": "adjust.shiftToColor", "params": {"color": "#00ff00", "amount": 100, "preserveLightness": false}}))
+        .unwrap();
+    s.execute("effect.expandAppearance", &json!({})).unwrap();
+    let mut links = vec![];
+    s.doc().unwrap().doc.visit_images(|_, im| {
+        assert_eq!(im.key, before.key);
+        links.extend(im.link.clone());
+    });
+    assert_eq!(links, [before.link.unwrap()]);
+}
+
+#[test]
+fn a_group_adjustment_preserves_different_adjustments_on_copies_of_one_link() {
+    let dir = Folder::new("nested-adjust");
+    let pic = dir.file("photo.png");
+    write(&pic, &png(60, 30, [30, 60, 220]));
+    let mut s = session();
+    let (a, b) = (place(&mut s, &pic), place(&mut s, &pic));
+    s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+    s.execute("effect.apply", &json!({"effect":"adjust.hueSaturation", "params":{"hue":120}})).unwrap();
+    s.execute("object.move", &json!({"dx":100,"dy":0})).unwrap();
+    s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+    s.execute("object.group", &json!({})).unwrap();
+    s.execute("effect.apply", &json!({"effect":"adjust.hueSaturation", "params":{"hue":-60}})).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    let baked = vectorcraft_render::effects::bake_document(doc).unwrap();
+    let colors = |d: &Document| {
+        [a, b].map(|id| {
+            let p = doc.node(id).unwrap().geometric_bounds().unwrap().center();
+            drawn_at(d, (p.x, p.y))
+        })
+    };
+    let expected = colors(&baked);
+    assert_ne!(expected[0], expected[1]);
+    assert_eq!(colors(doc), expected);
+}
