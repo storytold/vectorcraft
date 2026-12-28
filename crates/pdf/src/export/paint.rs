@@ -692,17 +692,19 @@ impl Exporter<'_> {
     }
 
     /// Is `p` a white in the art of a brush on an overprinting stroke that Discard White Overprint lets knock
-    /// out, though the color it is written in puts nothing down and keeps the inks below it: `0 0 0 0 k`, with
-    /// the overprint mode of the file, or 0% of a spot ink? It is written as a gray instead
-    /// ([`Self::knocks_out_white`]).
+    /// out? The color it is written in would keep inks below it: `0 0 0 0 k` keeps all of them with the
+    /// overprint mode of the file, 0% of a spot ink the other ones, and a gray the spot inks. So it is written
+    /// as 0% of every plate. In an RGB file a white in process colors sets the process plates as it is, and in
+    /// PDF/A every color knocks out.
     fn brush_white_knocks_out(&mut self, p: &Paint) -> bool {
-        if !self.brush_overprints || !self.knocks_out_white(&Color::Gray { k: 0.0 }) || !self.paper_white(p) {
-            return false;
-        }
-        let Paint::Solid { color, swatch, .. } = p else { return false };
-        let spot = swatch.as_deref().is_some_and(|name| self.doc.swatch(name).is_some_and(|w| w.spot));
-        spot || ((!self.out.tagged || self.out.device_cmyk())
-            && matches!(self.page_color(color), Color::Cmyk { c, m, y, k } if c.max(m).max(y).max(k) <= 0.0))
+        let Paint::Solid { swatch, .. } = p else { return false };
+        self.brush_overprints
+            && self.doc.setup.discard_white_overprint
+            && self.keeps_inks_below()
+            && self.out.standard != Standard::PdfA2b
+            && (self.out.blends_cmyk(self.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk)
+                || swatch.as_deref().is_some_and(|name| self.doc.swatch(name).is_some_and(|w| w.spot)))
+            && self.paper_white(p)
     }
 
     /// Whether gradients of process colors in the brush art or pattern tiles being drawn knock out: the
@@ -1507,7 +1509,9 @@ impl Exporter<'_> {
     pub(super) fn paint_in(&mut self, s: &Surface, p: &Paint, bounds: Rect, space: Affine) -> Option<krilla::paint::Paint> {
         match p {
             Paint::None => None,
-            Paint::Solid { .. } if self.brush_white_knocks_out(p) => Some(self.solid(&Color::Gray { k: 0.0 }, None, 1.0).into()),
+            Paint::Solid { .. } if self.brush_white_knocks_out(p) => {
+                Some(self.solid(&Color::BLACK, Some(vectorcraft_color::swatch::REGISTRATION), 0.0).into())
+            }
             Paint::Solid { color: c, swatch, tint } => Some(self.solid(c, swatch.as_deref(), *tint).into()),
             Paint::Gradient(g) => {
                 let geom = g.resolve(bounds);

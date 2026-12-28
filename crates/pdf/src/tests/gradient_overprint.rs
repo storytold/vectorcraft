@@ -753,7 +753,7 @@ fn the_gray_pieces_of_a_see_through_mesh_in_every_ink_set_every_plate() {
 }
 
 /// A 0% gray shape in the brush art of an overprinting stroke knocks out with Discard White Overprint on, as in
-/// printed separations: it stays DeviceGray, which sets every process plate. With the setting off it leaves the
+/// printed separations: it is written as 0% of every plate. With the setting off it leaves the
 /// inks below it as they are, as a white in CMYK does.
 #[test]
 fn a_white_gray_in_overprinting_brush_art_knocks_out_with_discard_white_overprint() {
@@ -766,7 +766,7 @@ fn a_white_gray_in_overprinting_brush_art_knocks_out_with_discard_white_overprin
         let pdf = text(&export_with_report(&d, &options()).unwrap());
         let written = |op: &str| pdf.contains(&format!(" {op} "));
         assert!(pdf.contains("/OP true") && written("0 0 0 0.4 k"), "discard: {discard}: {pdf}");
-        assert_eq!((written("1 g"), written("0 0 0 0 k")), (discard, !discard), "discard: {discard}: {pdf}");
+        assert_eq!((pdf.contains("/Separation/All"), written("0 0 0 0 k")), (discard, !discard), "discard: {discard}: {pdf}");
     }
 }
 
@@ -1339,14 +1339,14 @@ fn a_white_gray_in_overprinting_brush_art_knocks_out_in_pdf_x_4() {
         let pdf = text(&export_with_report(&d, &opts).unwrap());
         assert!(pdf.contains("/OP true"), "{pdf}");
         let written = |op: &str| pdf.contains(&format!(" {op} "));
-        assert_eq!((written("1 scn"), written("0 0 0 0 k")), (discard, !discard), "discard: {discard}: {pdf}");
+        assert_eq!((pdf.contains("/Separation/All"), written("0 0 0 0 k")), (discard, !discard), "discard: {discard}: {pdf}");
     }
 }
 
 /// A white fill, stroke or character in the brush art of an overprinting stroke knocks out with Discard White
-/// Overprint on, in CMYK, in RGB and as 0% of a spot ink, as in printed separations: it is written as a gray, as
-/// `0 0 0 0 k` or 0% of the ink would keep the inks below it. With the setting off it keeps them, and a white
-/// spot ink overprints either way.
+/// Overprint on, in CMYK, in RGB, in gray and as 0% of a spot ink, as in printed separations: it is written as 0% of
+/// every plate, as its own color would keep inks below it. With the setting off it keeps them, and a white spot ink
+/// overprints either way.
 #[test]
 fn a_white_in_overprinting_brush_art_knocks_out_with_discard_white_overprint() {
     let spot = |tint| Paint::Solid { color: NONE, swatch: Some("Opaque White".into()), tint };
@@ -1362,7 +1362,13 @@ fn a_white_in_overprinting_brush_art_knocks_out_with_discard_white_overprint() {
     };
     let kinds: [(&str, &dyn Fn(Paint) -> Node, &str); _] = [("fill", &fill, "k"), ("stroke", &stroke, "K"), ("type", &letter, "k")];
     // Each white with whether it is written in a spot ink where it does not knock out, and whether it can.
-    let whites = [(Paint::solid(NONE), false, true), (Paint::solid(Color::WHITE), false, true), (spot(0.0), true, true), (spot(1.0), true, false)];
+    let whites = [
+        (Paint::solid(NONE), false, true),
+        (Paint::solid(Color::WHITE), false, true),
+        (Paint::solid(Color::gray(0.0)), false, true),
+        (spot(0.0), true, true),
+        (spot(1.0), true, false),
+    ];
     for (what, art, op) in kinds {
         for (white, in_spot, can) in &whites {
             for (standard, discard) in [(None, true), (None, false), (Some(Standard::PdfX1a), true), (Some(Standard::PdfX4), true)] {
@@ -1378,13 +1384,7 @@ fn a_white_in_overprinting_brush_art_knocks_out_with_discard_white_overprint() {
                 let pdf = text(&export_with_report(&d, &opts).unwrap()).split_whitespace().collect::<Vec<_>>().join(" ");
                 let knocks_out = *can && discard;
                 let case = format!("{what}, {white:?}, {standard:?}, discard: {discard}: {pdf}");
-                // A tagged gray in PDF/X-4, where nothing else here has a profile.
-                let gray = if standard == Some(Standard::PdfX4) {
-                    pdf.contains("[/ICCBased")
-                } else {
-                    pdf.contains(if op == "K" { " 1 G " } else { " 1 g " })
-                };
-                assert_eq!(gray, knocks_out, "{case}");
+                assert_eq!(pdf.contains("/Separation/All") && pdf.contains(if op == "K" { " 0 SCN" } else { " 0 scn" }), knocks_out, "{case}");
                 assert_eq!(pdf.contains(&format!(" 0 0 0 0 {op} ")), !in_spot && !knocks_out, "{case}");
                 assert_eq!(pdf.contains("/Separation/Opaque#20White"), *in_spot && !knocks_out, "{case}");
             }
@@ -1408,6 +1408,6 @@ fn a_white_in_the_tile_of_an_overprinting_pattern_is_written_in_cmyk() {
     tiled(&mut in_brush);
     for (what, d) in [("a fill", filled), ("a fill in brush art", in_brush)] {
         let pdf = text(&export_with_report(&d, &options()).unwrap());
-        assert!(pdf.contains("0 0 0 0 k") && !pdf.contains(" 1 g "), "{what}: {pdf}");
+        assert!(pdf.contains("0 0 0 0 k") && !pdf.contains("/Separation/All"), "{what}: {pdf}");
     }
 }

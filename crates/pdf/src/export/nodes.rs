@@ -2668,7 +2668,11 @@ impl Exporter<'_> {
         let mode = if mode == BlendMode::Normal && opacity >= 1.0 { found.blend } else { mode };
         let (p, opacity) = (found.paint, opacity * found.opacity);
         self.overprinting(s, found.overprint, &p, |ex, s| {
-            let Some(paint) = ex.paint(s, &p, area) else {
+            // It stands for tiles ([`Self::tile_instances`]).
+            let brush_overprints = std::mem::take(&mut ex.brush_overprints);
+            let paint = ex.paint(s, &p, area);
+            ex.brush_overprints = brush_overprints;
+            let Some(paint) = paint else {
                 ex.paint_past_limits(s, &p, area, (opacity > 0.0).then_some(page));
                 return;
             };
@@ -3405,6 +3409,7 @@ impl Exporter<'_> {
             art.iter_mut().for_each(|piece| colors.convert(piece));
         }
         self.mask_art_left_out |= self.in_knockout_mask && budget.left_out;
+        let brush_overprints = self.overprints(st.overprint, &st.paint);
         overprint.draw(self, s, &st.paint, blend_mode, |ex, s| {
             let mut pushes = 0;
             let plate = ex.brush_plate.is_some() && st.overprint && blend_mode == BlendMode::Normal;
@@ -3428,7 +3433,7 @@ impl Exporter<'_> {
             }
             let (outer_group, outer_cover) = (ex.gradients_in_group, ex.gradients_cover);
             ex.gradients_cover |= ex.keeps_inks_below() && ex.gradient_covers_pieces(&art);
-            let outer_brush = std::mem::replace(&mut ex.brush_overprints, st.overprint);
+            let outer_brush = std::mem::replace(&mut ex.brush_overprints, brush_overprints);
             ex.gradients_in_group |= masked;
             if st.opacity < 1.0 && !masked {
                 if plate {
