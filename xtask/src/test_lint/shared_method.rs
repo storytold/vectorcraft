@@ -182,7 +182,6 @@ const OLDER_CAPTIONS: &[Older] = &[
     Older { file: "crates/ui-egui/src/font_studio/vertical_writing.rs", function: "glyph_fields", places: 1 },
     Older { file: "crates/ui-egui/src/font_studio/window.rs", function: "Contents::assign_artboards", places: 1 },
     Older { file: "crates/ui-egui/src/font_studio/window.rs", function: "Contents::glyphs", places: 1 },
-    Older { file: "crates/ui-egui/src/font_studio/window.rs", function: "Contents::info", places: 1 },
     Older { file: "crates/ui-egui/src/font_studio/window.rs", function: "Contents::spacing", places: 1 },
     Older { file: "crates/ui-egui/src/panels/gradient.rs", function: "body", places: 1 },
     Older { file: "crates/ui-egui/src/panels/gradient.rs", function: "contour_fields", places: 1 },
