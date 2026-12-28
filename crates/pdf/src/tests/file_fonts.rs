@@ -858,9 +858,10 @@ fn a_program_drawn_as_outlines_leaves_the_kept_fonts_license_flags() {
         ("overlap", 8, 2, &overlap, None, 8),
     ] {
         let paint = if line == overlap { "/G gs" } else { "" };
-        // The last line is always a mismatched ActualText in the second program.
+        // The last line is always a mismatched ActualText in the second program. The second line starts
+        // past the end of the first, so that the two are not lines of one type object.
         let content = format!(
-            "BT /F1 30 Tf 20 160 Td {same} ET q {paint} BT /F2 30 Tf 20 100 Td {line} ET Q \
+            "BT /F1 30 Tf 20 160 Td {same} ET q {paint} BT /F2 30 Tf 200 100 Td {line} ET Q \
              BT /F2 30 Tf 20 40 Td /Span << /ActualText (c) >> BDC <{a:04X}> Tj EMC ET"
         );
         let n = first_extra(1);

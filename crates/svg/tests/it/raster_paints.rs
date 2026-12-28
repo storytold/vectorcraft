@@ -208,7 +208,9 @@ fn a_freeform_fill_in_a_tile_keeps_its_pixels_when_placed_in_a_symbol() {
             art
         };
         let mut def = PatternDef::new("Tile", vec![Arc::new(art)]);
-        def.tile = Rect::new(0.0, 0.0, 1500.0, 1500.0);
+        // The art is away from the edges: the box of an instance, taken without its symbol, would
+        // otherwise reach into the next tiles, which are then written too.
+        def.tile = Rect::new(-700.0, -700.0, 800.0, 800.0);
         doc.patterns.push(def);
         let svg = export_full(&doc, &ExportOptions::default(), None).svg;
         assert_eq!(svg.matches("<use ").count(), usize::from(in_symbol));
