@@ -18,7 +18,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Action Studio List",
             [],
             None,
-            "{} the active document's Action Studio list and its settings: the recorded entries and groups in order (each entry: {id, name, command, params, lock: none|history|full, pauseType, hotkey?, ranOnStroke?: id of the preceding stroke whose art was selected}; each group: {id, name, lock, collapsed, hotkey?, children}), plus {limit, recordingPaused} → {actionStudio}",
+            "{} the active document's Action Studio list and its settings: the recorded entries and groups in order (each entry: {id, name, command, params, lock: none|history|full, pauseType, hotkey?, ranOnStroke?: id of the preceding hand-drawn stroke entry that the command ran on}; each group: {id, name, lock, collapsed, hotkey?, children}), plus {limit, recordingPaused} → {actionStudio}",
             has_doc,
             list
         ),
@@ -355,16 +355,30 @@ impl StrokeSelectionSnapshot {
         Some(Self { doc_uid: st.uid, entry: stroke.entry, holders, selection })
     }
 
-    /// Return the stroke's entry if the command ran on it and it is still the newest entry. A command
-    /// with `ids` ran on those objects, whatever was selected.
+    /// Return the stroke's entry if the command ran on it and it is still the newest entry.
     pub(crate) fn entry_for(self, st: &crate::DocState, command: &str, params: &Value) -> Option<u64> {
-        let ran_on = match (params["ids"].as_array(), &self.selection) {
-            (Some(ids), _) => ids.iter().filter_map(Value::as_u64).any(|id| self.holders.contains(&NodeId(id))),
-            (None, StrokeSelection::Alone) => true,
-            (None, StrokeSelection::WithOthers) => !merges_only_with_selection(command, params),
-            (None, StrokeSelection::Unselected) => false,
-        };
+        let drops_target = matches!(self.selection, StrokeSelection::WithOthers) && merges_only_with_selection(command, params);
+        let ran_on = !drops_target && self.targeted_by(command, params);
         (ran_on && self.doc_uid == st.uid && st.action_studio.is_newest_entry(self.entry)).then_some(self.entry)
+    }
+
+    /// Did `command` with `params`, or a step of it when it is a batch, run on the stroke? One with
+    /// `ids` or a numeric `id` ran on those objects, whatever was selected, and one with
+    /// `defaultsOnly` ran on none.
+    fn targeted_by(&self, command: &str, params: &Value) -> bool {
+        if command == "command.batch" {
+            let steps = params["commands"].as_array().map_or(&[][..], Vec::as_slice);
+            return steps.iter().any(|step| self.targeted_by(step["command"].as_str().unwrap_or_default(), &step["params"]));
+        }
+        if super::paint::asks_defaults_only(params) {
+            return false;
+        }
+        let holds = |id: &Value| id.as_u64().is_some_and(|id| self.holders.contains(&NodeId(id)));
+        match (&params["ids"], &params["id"]) {
+            (Value::Array(ids), _) => ids.iter().any(holds),
+            (_, id @ Value::Number(_)) => holds(id),
+            _ => !matches!(self.selection, StrokeSelection::Unselected),
+        }
     }
 }
 
@@ -591,7 +605,7 @@ fn flattened_steps(s: &Session, steps: &[LiveEntry]) -> Vec<Value> {
         .iter()
         .rev()
         .map(|entry| {
-            let selects = later_marks.remove(&entry.id) && is_unselected_stroke(&entry.command, &entry.params);
+            let selects = later_marks.remove(&entry.id) && matches!(entry.params["keepSelected"], Value::Null | Value::Bool(false));
             later_marks.extend(entry.ran_on_stroke);
             selects
         })

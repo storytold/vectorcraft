@@ -43,7 +43,7 @@ pub struct LiveEntry {
     /// The command that was recorded, played back as it was journaled.
     pub command: String,
     pub params: serde_json::Value,
-    /// The preceding stroke whose art was selected when this command ran.
+    /// The entry of the preceding hand-drawn stroke that this command ran on, by selection or by id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ran_on_stroke: Option<u64>,
     #[serde(default)]
