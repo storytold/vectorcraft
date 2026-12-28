@@ -17,6 +17,7 @@ use super::{
     RasterFx, Rect, RenderContext, Renderer, Shape, blend_mode, effects, fill_rule, paint, peniko,
 };
 use crate::effects::stroke::{note_lobe_fallback, with_lobe_fallback, without_lobe_fallback};
+use crate::made_art::MadeArt;
 use crate::pattern::with_nesting;
 use crate::thin::Outline;
 use std::borrow::Cow;
@@ -153,6 +154,7 @@ type BitmapWork = (u64, u64, u64, u64, u32, u64, RepeatCharge);
 /// The work charged before draws of the same content that count once ([`Renderer::draw_work`]).
 pub(crate) struct DrawWork {
     counters: BitmapWork,
+    made: MadeArt,
     band_pixels: BandPixels,
     band_shared: SharedCharges,
 }
@@ -160,9 +162,10 @@ pub(crate) struct DrawWork {
 impl DrawWork {
     /// These charges, with each counter raised to that of `other`.
     pub(super) fn with_most_work(self, other: &Self) -> Self {
-        let ((a, b, c, d, e, g, charge), other) = (self.counters, other.counters);
+        let ((a, b, c, d, e, g, charge), other, most_made) = (self.counters, other.counters, other.made);
         Self {
             counters: (a.max(other.0), b.max(other.1), c.max(other.2), d.max(other.3), e.max(other.4), g.max(other.5), charge.max(other.6)),
+            made: self.made.max(most_made),
             ..self
         }
     }
@@ -482,6 +485,8 @@ impl Renderer {
                 tile_side.filter(|_| crop_margin.is_some()),
                 // What the symbols in it charged depends on this.
                 reads.can_draw_symbols().then_some(self.repeat_levels),
+                // And so does what counts as made art.
+                self.in_made_art,
             ))
         });
         let phase = inputs.as_ref().and_then(|inputs| f.type_phase(inputs.reads.text));
@@ -494,7 +499,7 @@ impl Renderer {
         };
         // A raster a drag kept draws during a drag, while what the frame shows of the content lies
         // where its pixels are right ([`PixelEntry::valid`]).
-        let work = self.work_state(content);
+        let work = self.work_state(content, f.opts.made_art);
         let exact = |e: &PixelEntry| {
             e.linear == linear
                 && in_place(e, exact_pans)
@@ -509,7 +514,6 @@ impl Renderer {
         };
         // During a drag, what the frame shows of the content, against the content's anchor.
         let crop = keep_k.map(|d| (d, shown(full, screen, f.view * content.reach.origin(), d)));
-        let made_start = self.made_drawn;
         if interacting
             && (whole || crop.is_some())
             && let Some(key) = key
@@ -575,7 +579,7 @@ impl Renderer {
         let size = content.object.size().to_vec2();
         let space = effects::PixelSpace { to_doc, px: frame.own_px(), center, size, channels, line, extent };
         let draw = PixelDraw { plan: f, output: &frame, size: (wu, hu), space: &space };
-        let charged = feathers_loose_art(content, &chain).then(|| (made_start, self.draw_work()));
+        let charged = feathers_loose_art(content, &chain).then(|| (self.made_art(), self.draw_work()));
         // The node can be a copy made by each renderer ([`Renderer::draw_staged`]), with the same id and effects.
         let owner = kept_image_owner(content.node, content.kept.map_or(0, |kept| kept.effects));
         let image = TileId::image(owner, colors, f.opts.plans_coverage());
@@ -583,10 +587,7 @@ impl Renderer {
         let tile = std::mem::replace(&mut self.tile_side, side);
         let (((mut pm, grid), lobe_fallback), nesting) = with_nesting(|| {
             with_lobe_fallback(|| {
-                // A failed move can already have drawn the source.
-                self.charge_image_once(content.kept, KeptMode::of(f.opts), image, |r| {
-                    r.drawing_again(made_start, |r| r.pixel_source(&draw, content, &chain, paint))
-                })
+                self.charge_image_once(content.kept, KeptMode::of(f.opts), image, |r| r.pixel_source(&draw, content, &chain, paint))
             })
         });
         // The art is drawn on the same grid, so the effects in it take the same scale.
@@ -823,7 +824,7 @@ impl Renderer {
         let repeat_symbols = self.repeat_symbol_nodes;
         let repeat_charge = self.repeat_charge;
         let band_pixels = self.band_pixels.clone();
-        let made = self.made_drawn;
+        let made = self.made_art();
         let (cmy, cmy_charge) = self.bitmap_band_pass(&band_pixels, BitmapPasses::Inks, |r| {
             r.render_apart(ctx, Default::default(), |r, ctx| paint(r, ctx, &Frame { ink: cmy_ink, ..*frame }))
         });
@@ -1474,7 +1475,7 @@ impl Renderer {
         use crate::RasterizeBand::{Rejected, WorkDenied};
 
         let before = self.bitmap_work();
-        let made = self.made_drawn;
+        let made = self.made_art();
         let band_pixels = self.band_pixels.clone();
         let band = self.rasterize_band;
         let live_opts = crate::RenderOptions { coverage_opacity: false, coverage_bands: false, ..opts.clone() };
@@ -1511,12 +1512,13 @@ impl Renderer {
 
     /// Save the work charged so far, for draws of the same content that each start from it.
     pub(crate) fn draw_work(&self) -> DrawWork {
-        DrawWork { counters: self.bitmap_work(), band_pixels: self.band_pixels.clone(), band_shared: self.band_shared.clone() }
+        DrawWork { counters: self.bitmap_work(), made: self.made_art(), band_pixels: self.band_pixels.clone(), band_shared: self.band_shared.clone() }
     }
 
     /// Restore the work that [`Self::draw_work`] saved, the record of shared draws around it included.
     pub(crate) fn set_draw_work(&mut self, work: &DrawWork) {
         self.set_bitmap_work(work.counters);
+        self.set_made_art(work.made);
         self.band_pixels = work.band_pixels.clone();
         self.band_shared = work.band_shared.clone();
     }
@@ -1602,7 +1604,7 @@ impl Renderer {
             let plan = Frame { opts, ..*draw.plan };
             let output = Frame { opts, ..*draw.output };
             let draw = PixelDraw { plan: &plan, output: &output, ..*draw };
-            let before = feathers_loose_art(&content, chain).then(|| (r.made_drawn, r.draw_work()));
+            let before = feathers_loose_art(&content, chain).then(|| (r.made_art(), r.draw_work()));
             let image = (last_bitmap > 0).then(|| r.pixel_source_image(&draw, &content, chain, paint)).flatten();
             let (mut pm, grid) = image.unwrap_or_else(|| (r.content_raster(&output, chain, draw.size, paint), SourceGrid::Output));
             let art = before.and_then(|before| r.feather_art(&output, &content, chain, (&pm, &grid, before), paint));
@@ -1620,7 +1622,7 @@ impl Renderer {
         frame: &Frame,
         content: &Content,
         chain: &[&RasterFx],
-        (pm, grid, (made, before)): (&Pixmap, &SourceGrid, (u64, DrawWork)),
+        (pm, grid, (made, before)): (&Pixmap, &SourceGrid, (MadeArt, DrawWork)),
         paint: &mut dyn FnMut(&mut Self, &mut RenderContext, &Frame),
     ) -> Option<Pixmap> {
         if matches!(grid, SourceGrid::Filtered) {
@@ -1873,9 +1875,8 @@ impl Renderer {
         #[cfg(test)]
         BAND_DESTINATION.set(data.as_ptr() as usize);
         let work = (self.symbol_nodes, self.stack_work);
-        let made = self.made_drawn;
+        let made = self.made_art();
         let repeat_charge = self.repeat_charge;
-        let made_left_out = crate::made_art_left_out();
         let mut largest_repeat_charge = repeat_charge;
         let mut largest_charge = (0, 0);
         // Several bands can each charge up to the stack budget, which may be u64::MAX.
@@ -1944,12 +1945,12 @@ impl Renderer {
         self.band_extra_symbol_nodes = self.band_extra_symbol_nodes.saturating_add(extra_symbols);
         self.band_extra_stack_work = self.band_extra_stack_work.saturating_add(extra_stacks);
         if let Some(rejection) = rejection {
-            (self.stats, self.image_left_out, self.made_drawn) = (stats, image_left_out, made);
+            (self.stats, self.image_left_out) = (stats, image_left_out);
+            self.set_made_art(made);
             failures.restore();
             restore_band_work_fallbacks(work_fallbacks);
             restore_rasterize_band_fallbacks(band_fallbacks);
             crate::pattern::restore_images_left_out(pattern_images_left_out);
-            crate::made_art::restore_made_art_left_out(made_left_out);
             for (mark, before) in marks.into_iter().flatten() {
                 mark.set(before);
             }
@@ -2152,6 +2153,10 @@ impl Renderer {
         mut cache: Option<&mut Vec<Option<ItemGeom>>>,
     ) {
         let bounds = g.bounding_box();
+        // The object is made art when the limit on it could leave the object out
+        // ([`Self::leaves_out_made`]), not when all its effects draw nothing. `n` can miss some of the
+        // effects of the object.
+        let counts = self.in_made_art || super::has_drawn_fx(gctx.source.unwrap_or(n));
         for (j, item) in n.appearance.items.iter().enumerate() {
             if !item.visible() || item.paint().is_none() {
                 continue;
@@ -2198,7 +2203,7 @@ impl Renderer {
                 if last {
                     break;
                 }
-                self.paint_item(ctx, f, n, source, item, ig, rule, ib, kept_geometry);
+                self.paint_item(ctx, f, n, source, item, ig, rule, ib, kept_geometry, counts);
                 continue;
             }
             // Clipping effects use the item's silhouette. Rasterize also measures it for its image.
@@ -2253,7 +2258,7 @@ impl Renderer {
                 blend: crate::renderer::coverage_item(f, item).blend(),
                 part: StackPart::default(),
             };
-            self.raster_fx(ctx, f, &content, &rfx, rfx.len() == 1, &mut |r, c, fr| r.paint_item(c, fr, n, source, item, ig, rule, ib, None));
+            self.raster_fx(ctx, f, &content, &rfx, rfx.len() == 1, &mut |r, c, fr| r.paint_item(c, fr, n, source, item, ig, rule, ib, None, counts));
             ctx.set_transform(Affine::IDENTITY);
             if last {
                 break;
@@ -2306,7 +2311,7 @@ impl Renderer {
         self.brush_area(f, n, ig, st, source, outlined)
     }
 
-    /// Paint one fill or stroke of `n` on its geometry `ig` (bounds `ib`).
+    /// Paint one fill or stroke of `n` on its geometry `ig` (bounds `ib`). `made`: it counts as made art.
     #[allow(clippy::too_many_arguments)]
     fn paint_item(
         &mut self,
@@ -2319,6 +2324,7 @@ impl Renderer {
         rule: FillRule,
         ib: Rect,
         kept_geometry: Option<&Arc<BezPath>>,
+        made: bool,
     ) {
         if f.opts.shadows_only {
             return;
@@ -2333,9 +2339,9 @@ impl Renderer {
                     if let vectorcraft_color::Paint::Gradient(g) = &fl.paint
                         && g.contour().is_some()
                     {
-                        r.draw_contour(ctx, f, g, ig, rule, (true, true));
+                        r.draw_contour(ctx, f, g, ig, rule, (true, made));
                     } else if paint::set_paint(ctx, &fl.paint, ib, f, r) {
-                        r.count_painted(ctx, f.view, ig, true);
+                        r.count_painted(ctx, f.view, ig, made);
                         r.fill_effect_path(ctx, f, ig, rule);
                     }
                 });
@@ -2348,7 +2354,7 @@ impl Renderer {
                 if st.brush.is_some() && self.draw_brush(ctx, f, n, ig, st, source) {
                     return;
                 }
-                self.draw_effect_stroke(ctx, f, ig, rule, st, ib, kept_geometry);
+                self.draw_effect_stroke(ctx, f, ig, rule, st, ib, kept_geometry, made);
             }
         }
     }

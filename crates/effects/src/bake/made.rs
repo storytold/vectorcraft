@@ -132,6 +132,11 @@ pub(super) fn instance_refused() -> bool {
     REFUSED.get()
 }
 
+/// Set what [`instance_refused`] gives, for a bake that starts again from an earlier state.
+pub(super) fn set_instance_refused(refused: bool) {
+    REFUSED.set(refused);
+}
+
 /// Is baking in the art of an instance or in another object with a limit ([`in_object`])?
 fn limited() -> bool {
     INSTANCE_DEPTH.get() > 0 || IN_OBJECT.get()

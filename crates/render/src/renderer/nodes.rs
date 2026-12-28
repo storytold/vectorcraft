@@ -2287,7 +2287,7 @@ impl Renderer {
                 return self.knockout_once(ctx, f, c, backdrop.as_ref());
             }
             self.knockout_passes += u32::from(nests);
-            let made = self.made_drawn;
+            let made = self.made_art();
             self.knockout_pass(ctx, f, c, Compose::DestOut);
             self.drawing_again(made, |r| r.knockout_add(ctx, f, c, backdrop.as_ref()));
             self.knockout_passes -= u32::from(nests);
@@ -2301,12 +2301,23 @@ impl Renderer {
     /// every pixel the image touches, so no seams show. `outline`, the area that all the pieces of
     /// the image show, then clips the layer. It keeps them out of the other images of the group and
     /// gives the image's outer edge its coverage once however many pieces meet there. With it comes
-    /// the area that they knock out, which reaches past an image that covers less than its pieces.
+    /// the area that they knock out, which reaches past an image that covers less than its pieces. The
+    /// limit on made art admits or leaves out all of them, so it erases nothing under a piece that isn't
+    /// drawn.
     fn draw_warp_pieces(&mut self, ctx: &mut RenderContext, f: &Frame, outline: Option<(&BezPath, &BezPath)>, mut pieces: Vec<Arc<Node>>) {
         if pieces.is_empty() || f.patch_rejected() || self.layer_is_full() {
             return;
         }
-        pieces.retain(|c| !self.skipped(f, c));
+        pieces.retain(|c| {
+            if self.skipped(f, c) {
+                return false;
+            }
+            let left_out = self.leaves_out_made(f, c);
+            if left_out {
+                self.count_left_out();
+            }
+            !left_out
+        });
         if pieces.is_empty() {
             return;
         }
@@ -2334,7 +2345,7 @@ impl Renderer {
         self.nested += 1;
         let outer = std::mem::replace(&mut self.in_warp_run, true);
         for piece in &pieces {
-            let made = self.made_drawn;
+            let made = self.made_art();
             self.knockout_pass(ctx, f, piece, Compose::DestOut);
             self.drawing_again(made, |r| r.knockout_pass(ctx, f, piece, Compose::Plus));
         }

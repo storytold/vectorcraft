@@ -326,6 +326,8 @@ pub struct Renderer {
     in_made_art: bool,
     /// How much of that art the frame has drawn, counted for [`RenderOptions::made_art`].
     made_drawn: u64,
+    /// [`made_art_left_out`] when the frame started ([`made_art::MadeArt::left_out`]).
+    left_out_before: u64,
     /// Whether this frame left out made art that could affect cached pixels.
     made_art_omitted: bool,
     /// About how many tiles the edges drawn into the current context cross since it was last
