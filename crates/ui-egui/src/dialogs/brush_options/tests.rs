@@ -245,6 +245,22 @@ fn brush_key_color_eyedropper_updates_the_open_dialog() {
     assert_ne!(fields_of(&app).bool("keyColorPick"), Some(true), "the pick is over");
 }
 
+/// Setting `keyColorPick` to false ends the pick: the tool that was active returns and the Key Color stays.
+#[test]
+fn setting_the_key_color_pick_to_false_returns_to_the_tool() {
+    let mut app = app();
+    open(&mut app, "Confetti");
+    let back = app.session.tool_id().to_string();
+    set(&mut app, json!({"colorization": "hueShift", "keyColor": "#446688", "keyColorPick": true}));
+    frame(&mut app, vec![]);
+    assert_eq!(app.session.tool_id(), "eyedropper");
+    set(&mut app, json!({"keyColorPick": false}));
+    frame(&mut app, vec![]);
+    assert_eq!(app.session.tool_id(), back);
+    assert!(app.ui.brush_key_color_pick.is_none());
+    assert_eq!(preview_key_color(&fields_of(&app)), Color::rgb8(0x44, 0x66, 0x88));
+}
+
 #[test]
 fn the_key_color_eyedropper_samples_the_original_art_in_the_brush_preview() {
     use crate::tests::panel_harness::Panel;
@@ -351,6 +367,7 @@ fn a_key_color_that_is_not_a_color_is_refused() {
         ("keyColor", json!("#44668880")),
         ("keyColor", json!({"model": "rgb", "r": 0.5})),
         ("keyColor", json!({"model": "gray", "k": 1e300})),
+        ("keyColor", json!({"model": "rgb", "c": 100, "m": 50, "y": 0, "k": 25})),
         ("keyColor", json!(5)),
         ("keyColor", json!(null)),
         ("keyColorPick", json!("yes")),

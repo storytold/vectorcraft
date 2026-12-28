@@ -293,13 +293,13 @@ pub(super) fn set_key_color(f: &mut DialogFields, key: &str, value: Value) -> Re
     Ok(())
 }
 
-/// The color `value` gives: a color object as a brush holds it, with its components unchanged, or another form that
-/// [`color_value`] reads. `None` for any other value.
+/// The color `value` gives: a color object with a `model`, as a brush holds it, with its components unchanged, or another
+/// form that [`color_value`] reads. `None` for any other value.
 fn given_key_color(value: &Value) -> Option<Color> {
-    match serde_json::from_value::<Color>(value.clone()) {
-        Ok(color) => Some(color).filter(color_is_finite),
-        Err(_) => color_value(value),
+    if value.get("model").is_some() {
+        return serde_json::from_value(value.clone()).ok().filter(color_is_finite);
     }
+    color_value(value)
 }
 
 /// The Key Color: the art's own color (JSON), from its swatches or the eyedropper, or the color set in the field.
