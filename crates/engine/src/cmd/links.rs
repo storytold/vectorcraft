@@ -1000,11 +1000,12 @@ pub(crate) struct LinkedFile {
     pub path: String,
     /// The stored relative paths of the links that lead to this file, each once.
     pub relatives: Vec<Option<String>>,
+    /// The file name of the stored path.
     pub name: String,
     /// For a missing file, the hash of the content the document holds of it, else the hash the link
     /// keeps of the file as last read. `None` when the file is found.
     pub missing_hash: Option<String>,
-    /// The file actually read, which may be next to the current document after a move.
+    /// Where the file is, which may be next to the current document after a move.
     /// Nested links must be resolved against this folder, not the obsolete original path.
     pub found_path: Option<String>,
     /// Read from where the file is found, else the pixels the document holds when they are the
@@ -7105,11 +7106,13 @@ mod tests {
         let (red, blue) = (png(40, 20, RED), png(40, 20, [0, 0, 255]));
         let mut preview = ImageBlob::png(png(20, 10, RED));
         preview.proxy = Some(preview.bytes.clone());
+        // A preview is met before the bytes it is of, and one after them.
         let shown = [
-            ("preview", preview, Some(hash_bytes(&red))),
+            ("preview", preview.clone(), Some(hash_bytes(&red))),
             ("one", ImageBlob::png(red.clone()), None),
             ("two", ImageBlob::png(red.clone()), None),
             ("other", ImageBlob::png(blue.clone()), None),
+            ("small", preview, Some(hash_bytes(&red))),
         ];
         for (key, blob, hash) in shown {
             let image = ImageObject {
@@ -7135,7 +7138,8 @@ mod tests {
             })
             .collect();
         read.sort_by(|a, b| a.0.cmp(&b.0));
-        assert_eq!(read, [(vec!["one/gone.png", "preview/gone.png", "two/gone.png"], red), (vec!["other/gone.png"], blue)]);
+        let same = vec!["one/gone.png", "preview/gone.png", "small/gone.png", "two/gone.png"];
+        assert_eq!(read, [(same, red), (vec!["other/gone.png"], blue)]);
     }
 
     /// The colors of inks that became RGB are those of the content they were read from: groups that show

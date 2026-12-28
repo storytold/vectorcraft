@@ -822,6 +822,39 @@ fn package_reports_only_the_object_whose_file_is_missing() {
     assert_eq!((link.path.as_str(), link.relative.as_deref()), (STALE, Some("../../a/x.png")));
 }
 
+/// The fonts of placed pages are read from the file each object finds, with and without its copy.
+#[test]
+fn package_reads_the_fonts_of_the_page_each_object_finds() {
+    let dir = Folder::new("package-fonts-per-relative");
+    let mut s = session();
+    for (relative, page, font) in [("a/x.pdf", 1, "SourceSans3-Regular"), ("b/x.pdf", 2, "SourceSans3-Semibold")] {
+        // The type is on the last page.
+        let mut art = session();
+        for _ in 1..page {
+            art.execute("artboard.new", &json!({"x": 1000, "y": 0, "width": 400, "height": 300})).unwrap();
+        }
+        let x = if page == 1 { 10 } else { 1010 };
+        art.execute("text.create", &json!({"x": x, "y": 40, "text": "Page", "font": font})).unwrap();
+        let pdf = art.execute("document.serialize", &json!({"format": "pdf", "preserveEditing": false})).unwrap();
+        write(&dir.file(relative), &vectorcraft_format::base64_decode(pdf["dataBase64"].as_str().unwrap()).unwrap());
+        let placed = s.execute("file.place", &json!({"path": dir.file(relative), "page": page})).unwrap();
+        let id = NodeId(placed["ids"][0].as_u64().unwrap());
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let Some(NodeKind::PlacedDocument(p)) = doc.node_mut(id).map(|n| &mut n.kind) else { panic!("not a placed document") };
+        p.link.path = r"\\192.0.2.1\share\x.pdf".into();
+        p.link.relative = Some(relative.into());
+    }
+    s.doc_mut().unwrap().path = Some(dir.file("doc.vectorcraft"));
+    // The document holds only previews, so the fonts come from the files.
+    for blob in std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).images.values_mut() {
+        blob.proxy = Some(blob.bytes.clone());
+    }
+    for (copy_links, links) in [(true, 2), (false, 0)] {
+        let r = s.execute("file.package", &json!({"copyLinks": copy_links, "report": false})).unwrap();
+        assert_eq!((&r["links"], &r["fonts"], &r["skippedFonts"]), (&json!(links), &json!(2), &json!([])), "copyLinks {copy_links}: {r}");
+    }
+}
+
 /// The content the document holds stands for each missing file: once for objects that show one
 /// content, and apart for an object that shows another.
 #[test]
