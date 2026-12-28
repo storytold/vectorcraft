@@ -1764,9 +1764,10 @@ fn blurs(f: &vectorcraft_effects::RasterFx) -> bool {
     matches!(f, vectorcraft_effects::RasterFx::GaussianBlur { radius, .. } if *radius > 0.0)
 }
 
-/// Whether the effect adds a shadow or glow outside the source silhouette.
+/// Whether the effect adds a shadow or glow outside the source silhouette. One at zero opacity doesn't.
 pub(super) fn has_halo(f: &vectorcraft_effects::RasterFx) -> bool {
-    matches!(f, vectorcraft_effects::RasterFx::DropShadow { .. } | vectorcraft_effects::RasterFx::OuterGlow { .. })
+    use vectorcraft_effects::RasterFx;
+    matches!(f, RasterFx::DropShadow { opacity, .. } | RasterFx::OuterGlow { opacity, .. } if *opacity > 0.0)
 }
 
 /// The primitives of a Feather with the wide fade: a rise from the outline, from a blur that is half

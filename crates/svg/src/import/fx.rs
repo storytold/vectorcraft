@@ -722,10 +722,11 @@ fn effects(filters: &[Arc<Filter>], ts: Affine, metadata: &HashMap<String, Filte
     let num = |v: f64| (v * 1000.0).round() / 1000.0;
     let mut out = vec![];
     let blur = |sd: f64| num(2.0 * sd * k);
-    // Keep filters the live effects would clamp to a different radius.
-    let radius = |sd, max| {
+    // Keep filters whose blur the live effects would clamp to their largest radius.
+    let radius = |sd: f64| {
         let r = blur(sd);
-        (0.0..=max).contains(&r).then_some(r)
+        let max = vectorcraft_effects::GAUSSIAN_BLUR_MAX_RADIUS;
+        ((0.0..=max).contains(&r) || blurs == Blurs::Nearest && r > max).then_some(r)
     };
     for f in filters {
         let recorded = metadata.get(f.id());
@@ -735,18 +736,20 @@ fn effects(filters: &[Arc<Filter>], ts: Affine, metadata: &HashMap<String, Filte
         let (id, params) = match eval(f, k, even, blurs, glow_gain)? {
             V::Graphic => continue,
             // SVG blurs in linear light unless the filter asks for sRGB (`color-interpolation-filters`).
-            V::Blurred(sd, true) => ("blur.gaussian", json!({ "radius": blur(sd), "linear": true })),
-            V::Blurred(sd, false) => ("blur.gaussian", json!({ "radius": blur(sd) })),
-            V::Feathered(sd) => ("stylize.feather", json!({ "radius": radius(sd, 1000.0)? })),
+            V::Blurred(sd, true) => ("blur.gaussian", json!({ "radius": radius(sd)?, "linear": true })),
+            V::Blurred(sd, false) => ("blur.gaussian", json!({ "radius": radius(sd)? })),
+            // A step with a region of its own can cut the art, which a Feather doesn't.
+            V::Feathered(_) if blurs == Blurs::Exact && f.primitives().iter().any(|p| p.rect() != f.rect()) => return None,
+            V::Feathered(sd) => ("stylize.feather", json!({ "radius": radius(sd)? })),
             V::Stack(layers) => match layers.as_slice() {
                 [V::Paint { shape, color, opacity, clipped: false }, V::Graphic] if !shape.inverted && !shape.normalized => {
                     let (color, opacity) = paint(*color, *opacity);
                     if shape.moved {
                         let v = along(shape.dx, shape.dy);
-                        let p = json!({ "x": num(v.x), "y": num(v.y), "blur": blur(shape.sd), "color": color, "opacity": opacity, "mode": mode });
+                        let p = json!({ "x": num(v.x), "y": num(v.y), "blur": radius(shape.sd)?, "color": color, "opacity": opacity, "mode": mode });
                         ("stylize.dropShadow", p)
                     } else {
-                        ("stylize.outerGlow", json!({ "blur": blur(shape.sd), "color": color, "opacity": opacity, "mode": mode }))
+                        ("stylize.outerGlow", json!({ "blur": radius(shape.sd)?, "color": color, "opacity": opacity, "mode": mode }))
                     }
                 }
                 // A fixed subtraction before blur maps to Darkness; proportional intermediate
@@ -754,13 +757,13 @@ fn effects(filters: &[Arc<Filter>], ts: Affine, metadata: &HashMap<String, Filte
                 [V::Shade { sd, linear, dx, dy, keep, subtract, opacity }, V::Graphic] if *keep == 0.0 || !*linear && *keep == 1.0 => {
                     let v = along(*dx, *dy);
                     let (darkness, opacity) = (num(if *keep == 0.0 { 100.0 } else { *subtract as f64 * 100.0 }), num(*opacity as f64 * 100.0));
-                    let p = json!({ "x": num(v.x), "y": num(v.y), "blur": blur(*sd), "shade": "darkness", "darkness": darkness, "opacity": opacity, "mode": mode });
+                    let p = json!({ "x": num(v.x), "y": num(v.y), "blur": radius(*sd)?, "shade": "darkness", "darkness": darkness, "opacity": opacity, "mode": mode });
                     ("stylize.dropShadow", p)
                 }
                 [V::Graphic, V::Paint { shape, color, opacity, clipped: true }] if !shape.moved => {
                     let (color, opacity) = paint(*color, *opacity);
                     let source = if shape.inverted { "edge" } else { "center" };
-                    ("stylize.innerGlow", json!({ "blur": blur(shape.sd), "color": color, "opacity": opacity, "mode": mode, "source": source }))
+                    ("stylize.innerGlow", json!({ "blur": radius(shape.sd)?, "color": color, "opacity": opacity, "mode": mode, "source": source }))
                 }
                 _ => return None,
             },

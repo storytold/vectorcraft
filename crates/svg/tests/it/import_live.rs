@@ -917,7 +917,7 @@ fn a_feather_filter_without_its_solid_step_stays_a_filter() {
 }
 
 /// A Feather blurs sRGB values, and only its own blur is in its filter. A filter that blurs linear RGB
-/// values, or that blurs its source once more, looks different and stays a filter.
+/// values, blurs its source once more or cuts the art to a step's region looks different and stays a filter.
 #[test]
 fn a_feather_filter_that_blurs_otherwise_stays_a_filter() {
     let feather = Effect { id: "stylize.feather".into(), params: json!({"radius": 4.0}), visible: true };
@@ -925,16 +925,18 @@ fn a_feather_filter_that_blurs_otherwise_stays_a_filter() {
     let own = r#"<feGaussianBlur in="SourceGraphic" stdDeviation="2"/>"#;
     let linear = written.replace(own, &own.replace("/>", " color-interpolation-filters=\"linearRGB\"/>"));
     let twice = written.replace(own, r#"<feGaussianBlur in="SourceGraphic" stdDeviation="1.5"/><feGaussianBlur stdDeviation="2"/>"#);
-    for (svg, id) in [(&written, "stylize.feather"), (&linear, "svg.filter"), (&twice, "svg.filter")] {
+    // A last step that shows only the left half of the square.
+    let cut = written.replace(r#"in2="fade" operator="in"/>"#, r#"in2="fade" operator="in" x="70" y="30" width="30" height="60"/>"#);
+    for (svg, id) in [(&written, "stylize.feather"), (&linear, "svg.filter"), (&twice, "svg.filter"), (&cut, "svg.filter")] {
         assert_eq!(svg == &written, id == "stylize.feather", "{svg}");
         let read: Vec<Effect> = art(&import(svg).unwrap()).iter().flat_map(|n| n.appearance.effects.clone()).collect();
         assert_eq!(read.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), [id], "{svg}");
     }
 }
 
-/// A Feather must fit the live radii, and each fade step and its own blur must match their share.
+/// Blurs must fit the live radii, and each fade step of a Feather and its own blur must match their share.
 #[test]
-fn a_feather_filter_with_unrepresentable_deviations_stays_a_filter() {
+fn a_filter_with_unrepresentable_deviations_stays_a_filter() {
     let effect = Effect { id: "stylize.feather".into(), params: json!({"radius": 8.0}), visible: true };
     let feather = export(&faded_square(1.0, BlendMode::Normal, &[effect], false), &ExportOptions::default());
     let changed = |svg: &str, from: &str, to: &str| {
@@ -957,10 +959,29 @@ fn a_feather_filter_with_unrepresentable_deviations_stays_a_filter() {
     let own_blur =
         changed(&feather, r#"<feGaussianBlur in="SourceGraphic" stdDeviation="4"/>"#, r#"<feGaussianBlur in="SourceGraphic" stdDeviation="4.01"/>"#);
     let middle = changed(&feather, r#"<feGaussianBlur in="shape" stdDeviation="2"/>"#, r#"<feGaussianBlur in="shape" stdDeviation="2.002"/>"#);
-    for svg in [&feather_radius, &own_blur, &middle] {
+    let read = |svg: &str| {
         let back = import(svg).unwrap();
-        let read: Vec<_> = art(&back).iter().flat_map(|n| n.appearance.effects.iter()).collect();
-        assert!(matches!(read.as_slice(), [e] if e.id == "svg.filter"), "{svg}");
+        art(&back).iter().flat_map(|n| n.appearance.effects.iter().map(|e| e.id.clone())).collect::<Vec<_>>()
+    };
+    for svg in [&feather_radius, &own_blur, &middle] {
+        assert_eq!(read(svg), ["svg.filter"], "{svg}");
+    }
+    // The other effects have the same largest blur.
+    for (id, params) in [
+        ("blur.gaussian", json!({"radius": 8.0})),
+        ("stylize.dropShadow", json!({"blur": 8.0, "mode": "normal"})),
+        ("stylize.dropShadow", json!({"blur": 8.0, "mode": "normal", "shade": "darkness", "darkness": 40.0})),
+        ("stylize.outerGlow", json!({"blur": 8.0, "mode": "normal"})),
+        ("stylize.innerGlow", json!({"blur": 8.0, "mode": "normal"})),
+    ] {
+        let effect = Effect { id: id.into(), params, visible: true };
+        let mut d = faded_square(1.0, BlendMode::Normal, &[effect], false);
+        // An Outer Glow's growth by a quarter of a raster pixel stays small enough to read when doubled.
+        d.raster_effects_ppi = 300.0;
+        let svg = export(&d, &ExportOptions::default());
+        assert_eq!(read(&doubled(&svg)), [id], "{svg}");
+        let wide = doubled(&changed(&svg, "stdDeviation=\"4\"", "stdDeviation=\"400\""));
+        assert_eq!(read(&wide), ["svg.filter"], "{wide}");
     }
 }
 
@@ -1137,7 +1158,11 @@ fn feather_and_inner_glow_see_blur_in_drawn_brush_art() {
 #[test]
 fn feather_uses_raw_alpha_over_a_shadow_or_outer_glow_in_the_art() {
     let fx = |id: &str, params| Effect { id: id.into(), params, visible: true };
-    for halo in [fx("stylize.dropShadow", json!({"blur": 4.0, "x": 8.0})), fx("stylize.outerGlow", json!({"blur": 4.0}))] {
+    let halos = [75.0, 0.0].into_iter().flat_map(|opacity| {
+        let shadow = fx("stylize.dropShadow", json!({"blur": 4.0, "x": 8.0, "opacity": opacity}));
+        [(opacity, shadow), (opacity, fx("stylize.outerGlow", json!({"blur": 4.0, "opacity": opacity})))]
+    });
+    for (opacity, halo) in halos {
         for where_ in ["object", "fill", "stroke", "member"] {
             let mut d = Document::new(200.0, 120.0);
             let mut n = Node::path(
@@ -1158,9 +1183,10 @@ fn feather_uses_raw_alpha_over_a_shadow_or_outer_glow_in_the_art() {
             d.insert(Some(d.layers[0].id), 0, n).unwrap();
             let svg = export(&d, &ExportOptions::default());
             // After the object's own shadow or glow, the Feather fades the outline of all that it painted.
-            let listed = where_ == "object";
-            assert_eq!(svg.contains(r#"<feComposite in="f" in2="SourceAlpha" operator="in"/>"#), !listed, "{where_}: {svg}");
-            assert_eq!(svg.contains(r#"result="shape""#), listed, "{where_}: {svg}");
+            // One at zero opacity paints nothing.
+            let solid = where_ == "object" || opacity == 0.0;
+            assert_eq!(svg.contains(r#"<feComposite in="f" in2="SourceAlpha" operator="in"/>"#), !solid, "{where_}, {opacity}: {svg}");
+            assert_eq!(svg.contains(r#"result="shape""#), solid, "{where_}, {opacity}: {svg}");
         }
     }
 }
@@ -1425,6 +1451,16 @@ fn a_translucent_inner_glow_keeps_fractional_edge_coverage() {
             translucent.replace("slope=\"2\"", "slope=\"3\""),
             translucent.replace("in2=\"silhouette\" operator=\"in\" result=\"paint\"", "in2=\"SourceAlpha\" operator=\"in\" result=\"paint\""),
             repeated,
+            // Unclipped and below the art, as an Outer Glow is.
+            translucent
+                .replace(
+                    r#"<feComposite in2="glow" operator="in"/><feComposite in2="silhouette" operator="in" result="paint"/>"#,
+                    r#"<feComposite in2="glow" operator="in" result="paint"/>"#,
+                )
+                .replace(
+                    r#"<feMergeNode in="SourceGraphic"/><feMergeNode in="paint"/>"#,
+                    r#"<feMergeNode in="paint"/><feMergeNode in="SourceGraphic"/>"#,
+                ),
             // Twice as strong as the silhouette: opacity can't say that.
             translucent.replace(
                 r##"<feFlood flood-color="#ffff00" flood-opacity="1"/><feComposite in2="glow" operator="in"/>"##,
