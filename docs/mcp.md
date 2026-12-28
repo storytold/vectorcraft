@@ -1859,7 +1859,8 @@ undo step:
   image data. To give an image object other data, also `replace` it with the new content key as its `key`.
 - What a patch sends is kept within the ranges a file's is: type values out of range are put back in it, and tags
   and opacity-mask art whose ids are missing or taken get ids of their own. Ruler guides in the art of a symbol or
-  pattern are left out, as they are when a file is opened. A Mockup whose settings can't be used is an error.
+  pattern are left out, as they are when a file is opened. A Mockup whose settings can't be used is an error,
+  and so is a distortion of an image that can't be used or a matched point of a blend that can't be read.
 
 Every patch names the document its client's copy came from: `uid`, `revision` and `identity`, as `document.inspect`
 returns them, and each patch's reply returns them for the next one. A patch from another document, or from before
@@ -13698,7 +13699,8 @@ center?, to?}` uses one: a graphic is placed centred on `center` (pasted with it
 gives another colour merges into the document's), a colour paints the selection's fill or stroke, and a style is added
 to the document under its name without the white space around it (numbered when that name is taken by other
 attributes) and applied to the selected text, each as one undo step. A graphic with a Mockup whose settings can't be used
-is placed as a plain group with a `warning`. `library.editGraphic {library?, item}` opens a
+is placed as a plain group with a `warning`. An item of any other kind that holds a file warns in the same way when a part
+of the file can't be used. `library.editGraphic {library?, item}` opens a
 graphic as a document named after it, without a file, or brings the document it is open in already to the front
 (→ `{library, item, index, title, warnings, missingLinks?, modifiedLinks?}`, the links as `document.open` lists them and
 only when it opens the document). `document.save` there without a path, format or option, while the document has no
@@ -16152,8 +16154,9 @@ An instance whose stroke needs this correction is written as its own art so SVG 
 
 After an SVG or SVGZ file opens with a warning about something the document left out or changed (an image, a color, a
 linked file that wasn't found, a script, a filter, editing or variable data…), a save or export to its own path needs
-`acknowledgeLoss: true`, and the desktop app asks first. A warning that a text came in as several objects needs no
-`acknowledgeLoss`. These are VectorCraft's own rules. For every format, `document.save`, `file.saveAs` and `file.saveCopy`
+`acknowledgeLoss: true`, and the desktop app asks first. The same holds for a VectorCraft document that opens without the
+settings of a Mockup, the distortion of an image or matched points of a blend. A warning that a text came in as several
+objects needs no `acknowledgeLoss`. These are VectorCraft's own rules. For every format, `document.save`, `file.saveAs` and `file.saveCopy`
 stop needing it once they have replaced the file, and `file.revert` decides it again from what it reads. After Save As,
 the file the document was opened from and the file a revert reads each need it, until a save has replaced that one. A
 document keeps 100 such files besides the first. With more, every other file that is there needs it until a save replaces it.
@@ -23019,7 +23022,8 @@ files in `Links/` (relinked: the packaged document points at the copies; the ope
 type uses in `Fonts/` (fonts whose licence doesn't allow embedding are listed in `skippedFonts` instead, and so
 is a font used from a document's own Fonts folder when its file is outside the automation read roots) and
 `<document> Report.txt`. A placed `.vectorcraft` document is packaged with its own linked files and fonts, relinked to
-the copies (each file copied once); one that can't be read is copied as it is, and a cycle of placed documents or one
+the copies (each file copied once); one that can't be read is copied as it is, one with a part that can't be used is
+written without that part when its links are relinked, and a cycle of placed documents or one
 past the nesting limit stops there, each with a line in `warnings` and the report. A `folder/name` where a packaged file
 would replace the document, one of its linked files (the document's own folder, say) or the file the document was read
 from when reading it left things out is an error, and nothing is written; when a packaged file's path comes to lead to
@@ -31134,6 +31138,7 @@ artwork follows the photo when the photo is moved, scaled, stretched or turned.
 When `object.cropImage` crops the photo, the artwork stays where it lies. A crop that would leave the surface more than
 the width or height of the cropped photo away from it is an error. A saved Mockup whose settings can't be used, or whose
 artwork has no place on its surface, opens as a plain group with the artwork as it was drawn, and `document.open` warns.
+It also warns when the distortion of an image can't be used, and when a blend loses matched points.
 Moving a mesh point of that envelope is refused, since the surface shapes it. Corners that do not make a convex shape in
 order, and a surface that the artwork would fold over on or reach past the vanishing line of, are errors that change
 nothing. A group that is no longer a photo with an envelope on it stops being a Mockup. To reuse a Mockup, add it to a

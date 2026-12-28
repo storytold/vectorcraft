@@ -4501,6 +4501,7 @@ fn is_loss(note: &str) -> bool {
         || note == psdread::MULTICHANNEL_NOTE
         || vectorcraft_pdf::is_layer_order_note(note)
         || vectorcraft_eps::is_loss(note)
+        || vectorcraft_doc::lost::is_note(note)
 }
 
 /// [`is_loss`] for a note of a file of format `format`. EPS now has an ordinary Save path: its

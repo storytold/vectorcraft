@@ -1919,6 +1919,29 @@ fn a_replaced_blends_start_follows_the_member_an_order_moves() {
     assert_eq!(start_from(mask, [mask, art]), Some(1), "the clipping path's own");
 }
 
+/// A distortion of an image or matched points of a blend that can't be used refuse the whole patch.
+#[test]
+fn settings_that_cannot_be_used_are_refused() {
+    let (mut s, layer, [a, b, _]) = three_rectangles();
+    let blend = id(&s.execute("object.blend.make", &json!({"ids": [a, b], "steps": 1})).unwrap());
+    let mut sent = node(&mut s, blend);
+    sent["kind"]["spec"]["matches"] = json!([{"keys": "none"}]);
+    let before = document(&mut s);
+    let error = patch(&mut s, &json!({"replace": [sent]})).unwrap_err();
+    assert!(error.to_string().contains("replace: the matched points of a blend can't be used"), "{error}");
+    assert_eq!(document(&mut s), before);
+
+    let data = vectorcraft_format::base64_encode(&png([255, 0, 0, 255]));
+    let placed = s.execute("file.place", &json!({"name": "red.png", "dataBase64": data, "link": false})).unwrap();
+    let before = document(&mut s);
+    let mut sent = node(&mut s, placed["ids"][0].as_u64().unwrap());
+    // The sides cross.
+    sent["image_quad"] = json!([[0, 0], [10, 0], [0, 10], [10, 10]]);
+    let error = patch(&mut s, &json!({"insert": [{"parent": layer, "node": sent}]})).unwrap_err();
+    assert!(error.to_string().contains("insert: the distortion of an image can't be used"), "{error}");
+    assert_eq!(document(&mut s), before);
+}
+
 /// An empty thread list names no frame: a patch of only that changes nothing and records no step.
 #[test]
 fn an_empty_thread_list_changes_nothing() {
