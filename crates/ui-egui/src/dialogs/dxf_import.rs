@@ -43,7 +43,7 @@ use super::host::open_held;
 use super::import_opens::Held;
 use super::import_pdf::{PlaceSource, next_token, other_place_params, place_source, preview_scale, render_preview, with_file};
 use super::missing_links::Asked;
-use crate::placing::ReadOrigin;
+use crate::placing::{MAX_HELD, ReadOrigin};
 use crate::{VectorcraftApp, file_asks, io};
 
 pub const KIND: &str = "dxfImport";
@@ -116,10 +116,6 @@ struct XrefRow {
     path: String,
     found: Option<String>,
 }
-
-/// The most bytes of a drawing that the dialog holds in memory, and of a text file that Text Import Options
-/// does: a larger one stays on disk.
-pub(super) const MAX_HELD: u64 = if cfg!(test) { 64 << 10 } else { fileio::MAX_HELD_DRAWING };
 
 /// The drawing the dialog asks about.
 struct Drawing {
@@ -837,12 +833,9 @@ pub fn convert_place_in_background(app: &mut VectorcraftApp, p: &Value) -> bool 
 }
 
 /// The drawing that the `path` of `file.place`'s params `p` names, when it stays on disk
-/// ([`crate::placing::drawing_on_disk`]): its path, the file and what it was then.
+/// ([`crate::placing::on_disk_to_ask`]): its path, the file and what it was then.
 fn place_on_disk(app: &VectorcraftApp, p: &Value) -> Option<(String, Held, ReadOrigin)> {
-    // An importer plug-in takes the whole file.
-    let path = p.get("path").and_then(Value::as_str).filter(|_| p.get("importer").is_none_or(Value::is_null))?;
-    let (file, origin) = crate::placing::drawing_on_disk(app, path)?;
-    Some((path.to_string(), file, origin))
+    crate::placing::on_disk_to_ask(app, p, is_drawing)
 }
 
 /// A drawing read off the UI thread ([`convert_in_background`]): its dialog opens, to

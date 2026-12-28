@@ -21,7 +21,8 @@ use super::{LoadOptions, RasterImage, load, trimmed};
 pub type ReadSource = fn(Source<'_>, &Reading<'_>) -> Result<Read>;
 
 /// Reads the image of a raster image file from the shared source, as [`ReadSource`] reads a document.
-pub type ReadImage = fn(Source<'_>) -> Result<RasterImage>;
+/// File › Open makes a document of the image and File › Place places it.
+pub type ReadImage = fn(Source<'_>, &Reading<'_>) -> Result<RasterImage>;
 
 /// Takes the parts of a file on disk that a read with these options needs, as a smaller file of the same
 /// format. `Ok(None)` requests the whole file. `Err` stops the read.
@@ -33,7 +34,8 @@ pub enum Reader {
     /// By a function that takes the parts it needs from the shared source. New formats use this one.
     Source(ReadSource),
     /// By a function that takes the parts of a raster image file it needs from the shared source. The
-    /// image opens as a document of its size. For formats with [`super::Format::raster`].
+    /// image opens as a document of its size, and is placed as it is. For formats with
+    /// [`super::Format::raster`].
     Image(ReadImage),
     /// From one buffer: the parts of the file that the function takes from the shared source, or the
     /// whole file when it takes none. For a format whose decoder only reads a buffer.

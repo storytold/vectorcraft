@@ -20799,7 +20799,11 @@ of its art, as one clipped group. A PDF, `.ai` or `.ait` page read from `path` (
 `textAs: "outlines"`) is a placed document the same way, showing page `page` clipped to its `crop` box (or its
 art's bounds); with `link: false` it is placed as one clipped group. An EPS file, a PostScript file or a PostScript `.ai` read from `path` is a placed document
 too, showing the art `link: false` places (clipped to its bounding box, or its art's bounds with `crop: "bounding"`);
-with `link: false` or from `dataBase64` it is one group. A top-level layer of the file with an opacity, blend mode,
+with `link: false` or from `dataBase64` it is one group. `file.place`, `file.place.info` and `file.place.queue` leave a
+file at `path` of more than 64 MB on disk when `document.open` leaves it there. They leave a VectorCraft document
+placed with `link: false` on disk at any size. Some readers still read the whole file, including those for PNG and
+JPEG images, which keep the file's own bytes unless they reorient the image. A placed document that stays linked holds its whole file.
+A top-level layer of the file with an opacity, blend mode,
 isolation, knockout, knockout shape, fill, stroke, effect or opacity mask of its own becomes an unlocked group with it.
 A top-level clipping layer that is placed becomes an unlocked clip group, which keeps any of these that the layer has.
 Other top-level layers give their objects. Hidden and template top-level layers are left out. On a clipped artboard, a
@@ -24923,8 +24927,9 @@ resources and layer records, then the image data in use. With layers requested a
 tries to decode the merged image only if named spot channels open as plates, the spot channels are damaged,
 the file has no layers, or its layers can't be read. `document.psdInfo` and PSD Import Options decode no pixels.
 A file that changes while it is read in parts opens nothing. If it changes before its inks are read again for
-new color settings, it keeps the colors from the first read and adds a note. `file.place` reads the whole file
-first. So does `document.open` when given `pages`, `page`, `cropTo`, `crop`, `password`, `textAs`, `editingData`,
+new color settings, it keeps the colors from the first read and adds a note. `file.place` and the import options of
+File › Place hold a file of up to 64 MB in memory and read a larger one from disk in parts. `document.open` reads the
+whole file first when given `pages`, `page`, `cropTo`, `crop`, `password`, `textAs`, `editingData`,
 `legacyNameEncoding`, `linkPages`, `colorMode`, `profileChoice`, `dxf`, `text`, `importer`, or `params`.
 `null` and empty objects count as omitted. `layers`, `hiddenLayers`, `layerComp`, and `importSlices` allow reads in parts.
 This only decides how the file is read. The values are still checked, so `layers: {}` is an error.
@@ -29092,9 +29097,11 @@ that reaches more than 4,000,000 pt from the origin, opens nothing (see docs/plu
 and `file.place.queue` take `importer?: "plugin.<id>"` (one that sets `place` and lists the file's extension) and
 `params?`, and without `importer` a file no built-in format reads goes to the first such importer by id that lists its
 extension. The importer is given at most 128 MiB of the file (a larger file is refused from its size, with `importer`
-before any of it is read or decoded, and without it after its first 64 KiB are read or decoded; an importer that sets
-`readsParts` reads ranges of the file under the same limit)
-and `_context.mode` `"place"`; its visible layers' objects, or all objects when it returns no layers, are placed
+before any of it is read or decoded, and without it after its first 64 KiB are read or decoded), except that one that
+sets `readsParts` reads the ranges it needs of a file at `path` at any size, as for `document.open`. A file over
+128 MiB requires `importer` if its first 64 KiB cannot rule out a built-in format, as with a file that starts as a ZIP
+archive. A script's `file.place` keeps the limit. The importer is given
+`_context.mode` `"place"`; its visible layers' objects, or all objects when it returns no layers, are placed
 as one group named after the file. Layers are placed from bottom to top, with objects in each layer's listed order.
 Without layers, objects keep their returned order. Guides are omitted. Placement records one undo step and embeds
 the group whatever `link` says (`linked: false`). `plugin.run` of an importer is

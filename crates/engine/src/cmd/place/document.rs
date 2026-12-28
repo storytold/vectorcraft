@@ -238,11 +238,20 @@ pub(crate) fn check_placed_file(path: &str, cmd: &str) -> Result<()> {
 }
 
 /// Fails for the file `name` of `len` bytes when it is longer than its [`file_room`].
-fn check_size(name: &str, len: u64, cmd: &str) -> Result<()> {
+pub(crate) fn check_size(name: &str, len: u64, cmd: &str) -> Result<()> {
     if len > file_room(len) as u64 {
         return Err(bad(cmd, format!("`{name}`: {}", no_room())));
     }
     Ok(())
+}
+
+/// All of the file `file` named `name`. One on disk that is longer than its [`file_room`] is an error, and
+/// isn't read.
+pub(super) fn held<'a>(name: &str, file: FileSource<'a>, cmd: &str) -> Result<fileio::FileBytes<'a>> {
+    if let FileSource::File(_) = file {
+        check_size(name, file.len(), cmd)?;
+    }
+    fileio::FileBytes::whole(file)
 }
 
 /// The art of the document `l`, read from the file `file`, as [`opened_document_art`] gives it.

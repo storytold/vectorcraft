@@ -21,7 +21,6 @@ use craft::ui::runtime::env::Label;
 use serde_json::{Value, json};
 use vectorcraft_engine::cmd::fileio::{FileBytes, OpenFile};
 
-use super::dxf_import;
 use super::host::open_held;
 use crate::VectorcraftApp;
 
@@ -165,9 +164,9 @@ pub(super) fn offer_open_on_disk(app: &mut VectorcraftApp, path: &str, file: &Ar
 }
 
 /// Whether Text Import Options leaves a text file on disk while it asks about it
-/// ([`dxf_import::MAX_HELD`]).
+/// ([`crate::placing::MAX_HELD`]).
 pub(crate) fn stays_on_disk(file: &OpenFile) -> bool {
-    file.len() > dxf_import::MAX_HELD
+    file.len() > crate::placing::MAX_HELD
 }
 
 /// Asks how to read a text file. OK calls `open` with the params `p` and the chosen options.
@@ -243,7 +242,7 @@ mod tests {
         let folder = vectorcraft_testkit::TempDir::new("text-import-large");
         let file = folder.join("notes.txt");
         // The spaces become one tab when the options say so.
-        let words = format!("words{}end", " ".repeat(dxf_import::MAX_HELD as usize));
+        let words = format!("words{}end", " ".repeat(crate::placing::MAX_HELD as usize));
         std::fs::write(&file, &words).unwrap();
         let path = file.to_string_lossy().into_owned();
         let mut app = host::app();
@@ -298,7 +297,7 @@ mod tests {
     fn a_failed_background_open_does_not_remember_text_options() {
         let folder = vectorcraft_testkit::TempDir::new("text-import-blank");
         let file = folder.join("blank.txt");
-        std::fs::write(&file, vec![b' '; dxf_import::MAX_HELD as usize + 1]).unwrap();
+        std::fs::write(&file, vec![b' '; crate::placing::MAX_HELD as usize + 1]).unwrap();
         let mut app = host::app();
         app.services.read = Some(Box::new(|_| panic!("the text file is left on disk")));
         app.services.open_source = Some(Box::new(|p| OpenFile::open(std::path::Path::new(p))));

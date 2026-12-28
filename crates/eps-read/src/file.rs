@@ -9,7 +9,7 @@ use std::cell::OnceCell;
 use std::io::{self, BufRead, BufReader, Read};
 use std::ops::Range;
 
-use vectorcraft_doc::source::{Chunks, Source, SourceError, need_memory};
+use vectorcraft_doc::source::{Chunks, SPARE_MEMORY, Source, SourceError, free_memory, need_memory};
 
 use crate::{BEGIN_DATA, DOS_HEADER, DOS_MAGIC, END_DATA, NATIVE, dcs, ps};
 
@@ -192,6 +192,15 @@ impl<'a> EpsFile<'a> {
     /// The whole program.
     pub(crate) fn program(&self) -> Result<Cow<'a, [u8]>, SourceError> {
         self.bytes(&self.program)
+    }
+
+    /// Reads the program from disk to look for an editing copy.
+    pub(crate) fn editing_program(&self) -> Result<Cow<'a, [u8]>, SourceError> {
+        let len = self.program.end - self.program.start;
+        if free_memory().is_some_and(|free| free < len.saturating_add(SPARE_MEMORY)) {
+            return Err(SourceError::Memory);
+        }
+        self.program()
     }
 
     /// The program when it is in memory already.

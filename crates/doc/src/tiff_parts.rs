@@ -51,9 +51,10 @@ impl From<SourceError> for Stop {
 /// Pixel runs of one image shorter than [`LEAST_GAP`] and bytes shared with data that is read are kept.
 /// Pixels of other images with damaged strip or tile tables are read.
 ///
-/// `None` for a file that has to be read whole: one in memory, one shown as a CMYK image, which a
-/// document can keep as it is, one with directories that can't be read, one whose shown image
-/// has damaged strip or tile tables, or one with a resolution of an unusual type.
+/// Returns `None` for a file that has to be read whole. This includes files in memory, files shown as
+/// a CMYK image, which a document can keep as it is, files with unreadable directories or damaged strip
+/// or tile tables for the shown image, files with a resolution of an unusual type, and files with nothing
+/// to leave out.
 pub fn shown_parts(source: Source<'_>) -> Result<Option<Vec<u8>>, SourceError> {
     if !matches!(source, Source::File(_)) {
         return Ok(None);
@@ -131,6 +132,9 @@ fn parts(source: Source<'_>) -> Result<Vec<u8>, Stop> {
         }
     }
     let left_out = wide(without(&joined(others), &joined(kept)));
+    if left_out.is_empty() && counts.is_empty() {
+        return Err(Stop::Whole);
+    }
     let all = 0..end;
     fill(source, &mut file, &without(std::slice::from_ref(&all), &left_out))?;
 
@@ -606,7 +610,7 @@ mod tests {
     fn small_images_and_a_file_of_one_image_are_read_in_full() {
         for pages in [vec![Page::gray(SIDE, 0)], vec![Page::gray(SIDE, 0), Page::gray(20, 1)]] {
             let bytes = tiff(&pages, false, false);
-            assert!(parts_of(&bytes).unwrap() == bytes);
+            assert_eq!(parts_of(&bytes), None);
         }
     }
 
@@ -617,7 +621,7 @@ mod tests {
             tiff(&[page], false, false)
         };
         let within = layered(MAX_LAYER_DATA);
-        assert!(parts_of(&within).unwrap() == within);
+        assert_eq!(parts_of(&within), None);
 
         let mut past = layered(MAX_LAYER_DATA + 1);
         let parts = parts_of(&past).unwrap();
@@ -705,7 +709,7 @@ mod tests {
         let Ok(Some(lengths)) = second.entry(279) else { panic!("the strip has no length") };
         let len = lengths.values.start as usize;
         bytes[len..len + 4].copy_from_slice(&u32::MAX.to_le_bytes());
-        assert_eq!(parts_of(&bytes).unwrap(), bytes);
+        assert_eq!(parts_of(&bytes), None);
 
         let Ok(Some(offsets)) = second.entry(273) else { panic!("the strip has no offset") };
         let at = offsets.values.start as usize;

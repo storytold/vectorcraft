@@ -11,8 +11,7 @@ use vectorcraft_doc::source_icc::{InkSource, watch_inks, watch_inks_and_previews
 use vectorcraft_doc::text::MAX_FILE_FONTS;
 use vectorcraft_doc::{CharStyle, Document, FileFont, FileFontFace, FileFonts, ImageBlob, LinkInfo, NodeId, NodeKind, TextObject, TextRun};
 pub use vectorcraft_engine_base::file_name;
-use vectorcraft_import::load::psd_image;
-use vectorcraft_import::load::raster_image_shared;
+pub(crate) use vectorcraft_import::load::psd_image;
 pub(crate) use vectorcraft_import::load::{
     CLIP_KEYWORD, MAX_PNG_CLIP, MAX_RASTER_ALLOC, as_png, err, file_clipped, has_dcs_identity, image_clip, is_raster_image, pixels_png,
     png_with_clip, preview_dcs_clip, preview_dcs_key, preview_dcs_stamps, preview_with_clip, preview_with_metadata, samples_png, size_note, stored,
@@ -20,6 +19,7 @@ pub(crate) use vectorcraft_import::load::{
 use vectorcraft_import::load::{PSD_CLIP_LEFT_OUT, image_doc};
 pub use vectorcraft_import::load::{RasterImage, raster_image, texture_image};
 pub(crate) use vectorcraft_import::load::{psd_comp_spot_note, psd_composite, psd_composite_before_layers, psd_spot_image};
+use vectorcraft_import::load::{raster_image_from, raster_image_shared};
 use vectorcraft_import::psdsource::PsdSource;
 pub(crate) const PSD_KEEP_SPOTS: &str = "PSD layers were merged to keep the spot channels";
 pub(crate) const PSD_MERGED_AFTER_SPOT_DAMAGE: &str = "the PSD was read as its merged image because its spot data is damaged";
@@ -1564,7 +1564,7 @@ fn compacted_source<'a: 'b, 'b>(name: &str, file: FileSource<'a>, compact: &'b m
 
 impl<'a> FileBytes<'a> {
     /// All of `file`, read now when it is on disk.
-    pub(super) fn whole(file: FileSource<'a>) -> Result<Self> {
+    pub(crate) fn whole(file: FileSource<'a>) -> Result<Self> {
         Ok(Self::at_hand(file.whole()?))
     }
 
@@ -1725,8 +1725,9 @@ fn readable<'a>(name: &str, file: FileSource<'a>, opts: &LoadOptions) -> Result<
 }
 
 /// The format of the file `name`, and the file as that format's reader takes it: in memory, unless the
-/// reader takes the parts it needs of one on disk. `None` for a file VectorCraft doesn't read.
-fn recognized<'a>(name: &str, file: FileSource<'a>) -> Result<(Option<&'static Format>, FileSource<'a>)> {
+/// reader takes the parts it needs of one on disk. `None` for a file VectorCraft doesn't read. File › Open
+/// and File › Place both read a file as this gives it.
+pub(crate) fn recognized<'a>(name: &str, file: FileSource<'a>) -> Result<(Option<&'static Format>, FileSource<'a>)> {
     if let FileSource::File(open) = file {
         let format = format_in_parts(name, open)?;
         if format.is_some() {
@@ -1848,14 +1849,11 @@ fn may_be_jpeg_ls(name: &str, head: &[u8]) -> bool {
         && super::formats::recognized_format(&super::extension(name)).is_none_or(|format| format.id != "jpg")
 }
 
-/// Reads a PNG, JPEG, GIF or WebP file as a document of its image. The document's image keeps the
-/// file's own bytes unless its orientation turns it, so the file is read whole, into one buffer that
-/// the image shares.
-pub(super) fn read_image_file(file: FileSource<'_>, reading: &Reading<'_>) -> Result<reader::Read> {
-    let mut img = FileBytes::whole(file)?.raster_image()?;
-    let warnings = img.note.take().into_iter().collect();
-    reading.icc_left_out.set(img.icc_left_out);
-    Ok(reader::Read::of(image_doc(&file_name(reading.name), img)?, warnings))
+/// Reads the image of a raster image file ([`raster_image_from`]). The image of a PNG, JPEG, GIF or WebP
+/// file keeps the file's own bytes unless its orientation turns it, so such a file is read whole, into one
+/// buffer that the image shares.
+pub(super) fn read_image(file: FileSource<'_>, _: &Reading<'_>) -> Result<RasterImage> {
+    raster_image_from(file)
 }
 
 /// What the raster image file `file` of `format`, read into `doc`, says about the profile of its
@@ -1872,29 +1870,68 @@ fn image_profile(doc: &Document, format: &Format, file: FileSource<'_>, stores_r
 
 /// The image of the raster image file `source`, read by the reader of `format`. A file on disk that
 /// changed during the read is an error.
-fn image_of(format: &Format, source: FileSource<'_>) -> Result<RasterImage> {
+fn image_of(format: &Format, source: FileSource<'_>, reading: &Reading<'_>) -> Result<RasterImage> {
     let Reader::Image(read) = format.reader else { return FileBytes::at_hand(source).raster_image() };
-    let image = read(source);
+    let image = read(source, reading);
     source.finish()?;
     image
 }
 
+/// Runs `read` with what a reader is told of the file `name` that File › Place reads with `options`. Its
+/// inks go through the active color settings.
+fn reading_to_place<T>(name: &str, options: &LoadOptions, read: impl FnOnce(&Reading<'_>) -> T) -> T {
+    let (icc_left_out, stores_rgb, layers_unread) = Default::default();
+    read(&Reading { name, options, through: None, icc_left_out: &icc_left_out, stores_rgb: &stores_rgb, layers_unread: &layers_unread })
+}
+
+/// The image of the raster image file `name` (`source`) for File › Place, read by the reader of `format`
+/// that File › Open uses.
+pub(crate) fn image_to_place(name: &str, format: &Format, source: FileSource<'_>, options: &LoadOptions) -> Result<RasterImage> {
+    reading_to_place(name, options, |reading| image_of(format, source, reading))
+}
+
+/// The parts of the file `name` (`source`) of `format` that File › Place of its page `page` (1-based) reads,
+/// which File › Open of that page reads too ([`excerpt_of`]). `None` when it takes the whole file.
+pub(crate) fn page_to_place<'b>(
+    name: &str,
+    format: &Format,
+    source: FileSource<'_>,
+    page: usize,
+    options: &LoadOptions,
+    excerpt: &'b mut Option<Arc<Vec<u8>>>,
+) -> Result<Option<FileSource<'b>>> {
+    let options = LoadOptions { pages: Some(page.to_string()), ..options.clone() };
+    reading_to_place(name, &options, |reading| excerpt_of(format, source, reading, excerpt))
+}
+
+/// The parts that a [`Reader::Excerpt`] reader of `format` takes of `source`, a file on disk, kept in
+/// `excerpt`. `None` when the reader takes the whole file, for any other reader and for a file in memory. A
+/// reader error is returned directly.
+fn excerpt_of<'b>(
+    format: &Format,
+    source: FileSource<'_>,
+    reading: &Reading<'_>,
+    excerpt: &'b mut Option<Arc<Vec<u8>>>,
+) -> Result<Option<FileSource<'b>>> {
+    let (Reader::Excerpt(take), FileSource::File(_)) = (reader_of(format, source.head()), source) else { return Ok(None) };
+    let Some(bytes) = take(source, reading)? else { return Ok(None) };
+    source.finish()?;
+    Ok(Some(FileSource::Shared(excerpt.insert(Arc::new(bytes)))))
+}
+
 /// `source` for the reader of `format`: for a [`Reader::Excerpt`] reader, the parts of a file on disk that
-/// it takes, kept in `excerpt`, or the whole file when the reader returns `Ok(None)`. A reader error
-/// is returned directly. Any other source is given back as it is.
+/// it takes ([`excerpt_of`]), or the whole file when it takes no parts. Any other source is given back as it
+/// is.
 fn excerpted<'a: 'b, 'b>(
     format: &Format,
     source: FileSource<'a>,
     reading: &Reading<'_>,
     excerpt: &'b mut Option<Arc<Vec<u8>>>,
 ) -> Result<FileSource<'b>> {
-    let (Reader::Excerpt(take), FileSource::File(_)) = (reader_of(format, source.head()), source) else { return Ok(source) };
-    match take(source, reading)? {
-        Some(bytes) => {
-            source.finish()?;
-            Ok(FileSource::Shared(excerpt.insert(Arc::new(bytes))))
-        }
-        None => Ok(source.whole()?),
+    match excerpt_of(format, source, reading, excerpt)? {
+        Some(parts) => Ok(parts),
+        None if matches!(reader_of(format, source.head()), Reader::Excerpt(_)) => Ok(source.whole()?),
+        None => Ok(source),
     }
 }
 
@@ -2281,7 +2318,10 @@ fn loaded(
             read
         }
         _ if format.raster => {
-            let mut img = noting_inks(&mut inks, raster_inks, || image_of(format, source))?;
+            let mut img = noting_inks(&mut inks, raster_inks, || image_of(format, source, reading))?;
+            if format.id == "pcraft" {
+                img.blob = crate::cmd::links::readable_and_kept(img.blob, true, false)?;
+            }
             let note = img.note.take();
             icc_left_out = img.icc_left_out;
             (image_doc(&title, img)?, note.into_iter().collect(), false)

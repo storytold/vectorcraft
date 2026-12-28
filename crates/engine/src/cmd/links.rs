@@ -33,8 +33,11 @@ use serde_json::{Value, json};
 use vectorcraft_brush::stored_art::StoredArt;
 use vectorcraft_color::cms::{self, Cms};
 use vectorcraft_doc::color_mask::ColorMask;
-use vectorcraft_doc::links::{Align, DROPPED_PATH, LinkGiven, PROXY_SIZE, Preserve, ShownFile, dropped_path_key, hash_bytes, path_separators};
+use vectorcraft_doc::links::{
+    Align, DROPPED_PATH, LinkGiven, PROXY_SIZE, Preserve, ShownFile, dropped_path_key, hash_bytes, hash_reader, path_separators,
+};
 use vectorcraft_doc::separated::PlateFile;
+use vectorcraft_doc::source::{Source, SourceError};
 use vectorcraft_doc::source_icc::{InkSource, watch_inks_within};
 use vectorcraft_doc::{
     Appearance, ColorMode, DataValue, Document, ImageBlob, ImageObject, LinkInfo, Node, NodeId, NodeKind, PageBox, PlacedDocument, PlacementOptions,
@@ -626,12 +629,28 @@ impl Found {
 /// The link to the file at `path` whose bytes were just read. It keeps the file's modification time
 /// when that time has settled ([`settled`]) and the file still has the size of `bytes`.
 pub(crate) fn link_info(path: &str, bytes: &[u8]) -> LinkInfo {
+    link_to(path, bytes.len() as u64, Some(hash_bytes(bytes)))
+}
+
+/// [`link_info`] of the file `file`, which was read from `path`. One on disk is read a chunk at a time for
+/// its hash, unless its reader holds all of it. Without `kept`, for art that is embedded or only described,
+/// the link has no hash and the file isn't read.
+pub(crate) fn link_info_of(path: &str, file: Source<'_>, kept: bool) -> Result<LinkInfo> {
+    let hash = match file {
+        _ if !kept => None,
+        Source::File(open) if !open.is_held_whole() => Some(hash_reader(file.reader(0)).map_err(SourceError::from)?),
+        held => Some(hash_bytes(held.whole()?.head())),
+    };
+    Ok(link_to(path, file.len(), hash))
+}
+
+/// The link to the file at `path` of `size` bytes with the hash `hash`.
+fn link_to(path: &str, size: u64, hash: Option<String>) -> LinkInfo {
     let path = absolute_path(path);
-    let size = bytes.len() as u64;
     LinkInfo {
         size: Some(size),
         modified: settled(file_stamp(&path).filter(|(now, _)| *now == size).and_then(|(_, m)| m)),
-        hash: Some(hash_bytes(bytes)),
+        hash,
         ..LinkInfo::new(path)
     }
 }
