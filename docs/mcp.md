@@ -1854,8 +1854,8 @@ undo step:
   image data. To give an image object other data, also `replace` it with the new content key as its `key`.
 - What a patch sends is kept within the ranges a file's is: type values out of range are put back in it, and tags
   and opacity-mask art whose ids are missing or taken get ids of their own. Ruler guides in the art of a symbol or
-  pattern are left out, as they are when a file is opened. A Mockup whose settings can't be used is an error.
-  The distortion of an image and the matched points of a blend are left out when they can't be used.
+  pattern are left out, as they are when a file is opened. A Mockup whose settings can't be used is an error,
+  and so is a distortion of an image that can't be used or a matched point of a blend that can't be read.
 
 Every patch names the document its client's copy came from: `uid`, `revision` and `identity`, as `document.inspect`
 returns them, and each patch's reply returns them for the next one. A patch from another document, or from before
