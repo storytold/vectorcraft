@@ -1112,6 +1112,7 @@ pub(crate) mod testutil {
             snap_to_slices: false,
             guides: true,
             guides_visible: true,
+            allow_snapping: true,
             hide_templates: false,
             snap_to_grid: false,
             force_snap_to_grid: true,

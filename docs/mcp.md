@@ -10416,6 +10416,7 @@ guides locked or hidden on their own and select them as guides.
 View › Guides › Lock Guides (`view.guides.lock`) deselects them and the paths made into guides, in every open
 document, and refuses these commands until unlocked. While it is on, a command that selects art, such as `edit.undo`,
 `edit.redo`, `object.exitIsolation`, `object.unlockAll`, `object.showAll` or `edit.paste`, leaves the guides out.
+Dragged and drawn points and art still snap to locked guides while the guides are shown.
 `view.guides.lock` rejects a `locked` value that is not a boolean. Omitting `locked` toggles the current value.
 While guides are locked, `guide.add` and a guide dragged out of a ruler still make new guides, which are locked too.
 Preferences › Guides & Grid › Lock Guides by Default (`lockGuidesByDefault`, off by default) locks guides when the
@@ -19837,7 +19838,7 @@ first" and leaves the preference unchanged. Empty params still read the set, and
 `view.smartGuides.preferences` opens Preferences at Smart Guides. Use `prefs.set` to set a preference to a given value.
 
 - `allowSnapping` is on by default. Set it to `false` with `prefs.set` to suspend Smart Guides and snapping to
-  points, the grid, pixels, and glyphs. Set it to `true` to use the selected snapping modes again. Move the
+  points, the grid, pixels, and glyphs, and of slices to ruler guides. Set it to `true` to use the selected snapping modes again. Move the
   pointer after changing this setting during a drag to update the preview before releasing. If snapping
   does not resume, start a new drag.
 - `snapToSizeReference` (off by default): resizing a selection snaps its width or height to the marked size within
@@ -19883,8 +19884,8 @@ first" and leaves the preference unchanged. Empty params still read the set, and
   a dragged selection, a bounding-box handle, a ruler guide or an artboard. With Smart Guides off, Snap to Point uses
   `snapToPointTolerance` instead. The reference point of the Rotate, Reflect, Scale and Shear tools, clicked or dragged,
   lands on an anchor, a center, a path or a ruler guide that near. A clicked one takes the anchors, centers and paths of
-  the selection and of the object under the pointer, also when that object is locked. Ruler guides count while they are shown and Lock Guides
-  is off (`view.guides.lock`), also one locked on its own or by its layer, guide objects while the guides are shown, and art on
+  the selection and of the object under the pointer, also when that object is locked. Ruler guides and guide
+  objects count while the guides are shown, locked or not (`view.guides.lock`), and art on
   template layers while those are shown. It is also how near a dragged pie widget's point on the outline must come to a 5°
   tick's to snap to it.
 - `constructionGuides` (on by default) and `constructionAngles` (`90° & 45° Angles` by default; also `90° Angles`,
