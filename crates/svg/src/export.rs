@@ -1,6 +1,7 @@
 //! The SVG writer.
 
 use craft_svg::tree::usvg;
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::sync::Arc;
@@ -38,6 +39,7 @@ use nodes::{BlendSearch, BlendsInside, Links, MaskLog, PaintReach, SharedMasks, 
 pub(crate) use nodes::{MASK_FLAGS, MIXES, Reuse, UNPAINTED};
 use output::{entity_value, latin1_refs, valid_xml_value, xml_attr_escape, xml_text};
 pub(crate) use output::{object_id_name, sanitize_id};
+pub use paint::SHARED_IMAGE_SIZE;
 pub(crate) use paint::{one_place, smooth_offset_decimals};
 use text::{CarriedFace, FaceKey, FontPlace, FontUse};
 
@@ -562,35 +564,155 @@ struct WrittenPattern {
     /// The [`Writer::around_stretch`] its clips outside strokes were written for: infinite when it has
     /// none ([`Writer::fine_clips`]).
     fine_for: f64,
-    /// This records the tile scales if any images depend on the tile size.
-    drawn_as: Option<[f64; 2]>,
+    /// The sizes its images were sampled for.
+    sampled: SampledFor,
     /// This records the tile's mask context if any images depend on it.
     in_mask: Option<bool>,
 }
 
-impl WrittenPattern {
-    /// Returns whether the definition serves a tile drawn at these scales.
-    fn is_sampled_for(&self, scales: [f64; 2]) -> bool {
-        // Transforms composed in another order can round differently.
+/// The size a space is drawn at: how long a unit along x and along y is, and the cosine of the angle
+/// between the two. A turn or a reflection does not change the size.
+#[derive(Clone, Copy)]
+struct DrawnSize {
+    lengths: [f64; 2],
+    lean: f64,
+}
+
+impl DrawnSize {
+    /// The size at which `a` draws its space.
+    fn of(a: Affine) -> Self {
+        let [a, b, c, d, ..] = a.as_coeffs();
+        let (x, y) = (a.hypot(b), c.hypot(d));
+        let lean = if x * y > 0.0 { (a * c + b * d) / (x * y) } else { 0.0 };
+        Self { lengths: [x, y], lean }
+    }
+
+    /// Whether two sizes are equal. Transforms composed in another order can round differently.
+    fn same(self, other: Self) -> bool {
         let same = |a: f64, b: f64| (a - b).abs() <= 1e-6 * a.abs().max(b.abs());
-        self.drawn_as.is_none_or(|own| {
-            let ([x, y], [across, down]) = (own, scales);
-            same(x, across) && same(y, down)
-        })
+        let ([x, y], [across, down]) = (self.lengths, other.lengths);
+        same(x, across) && same(y, down) && (self.lean - other.lean).abs() <= 1e-6
     }
 }
 
-/// Records the canvas context used to sample freeform gradients.
+/// The sizes a definition is drawn at, which its images of gradients are sampled for.
+#[derive(Clone, Copy)]
+struct ImageSizes {
+    /// The size on the canvas, which draws a pattern's tiles as an image. Freeform gradients use it.
+    canvas: DrawnSize,
+    /// The size on the page. The other gradients use it.
+    page: DrawnSize,
+}
+
+impl ImageSizes {
+    fn of(canvas: Affine, page: Affine) -> Self {
+        Self { canvas: DrawnSize::of(canvas), page: DrawnSize::of(page) }
+    }
+}
+
+/// The sizes the images in a definition were sampled for. A size is `None` when no image depends on it.
+#[derive(Clone, Copy)]
+struct SampledFor {
+    canvas: Option<DrawnSize>,
+    page: Option<DrawnSize>,
+}
+
+impl SampledFor {
+    /// Whether the images are those of a definition drawn at `sizes`.
+    fn serves(&self, sizes: &ImageSizes) -> bool {
+        self.canvas.is_none_or(|own| own.same(sizes.canvas)) && self.page.is_none_or(|own| own.same(sizes.page))
+    }
+
+    /// Ranks smaller sampling shortfall first, then closer lean, then smaller sampling area.
+    /// Each space's shortfall multiplies the undersampling factors along its axes. The comparison
+    /// uses the largest shortfall, absolute lean difference, and area among the spaces the images use.
+    fn fallback_cmp(&self, other: &Self, sizes: &ImageSizes) -> Ordering {
+        let shortfall = |sampled: &Self| {
+            [(sampled.canvas, sizes.canvas), (sampled.page, sizes.page)]
+                .into_iter()
+                .filter_map(|(own, want)| {
+                    let [x, y] = own?.lengths;
+                    let [across, down] = want.lengths;
+                    Some((across / x).max(1.0) * (down / y).max(1.0))
+                })
+                .fold(1.0, f64::max)
+        };
+        let lean = |sampled: &Self| {
+            [(sampled.canvas, sizes.canvas), (sampled.page, sizes.page)]
+                .into_iter()
+                .filter_map(|(own, want)| Some((own?.lean - want.lean).abs()))
+                .fold(0.0, f64::max)
+        };
+        let area =
+            |sampled: &Self| [sampled.canvas, sampled.page].into_iter().flatten().map(|size| size.lengths[0] * size.lengths[1]).fold(0.0, f64::max);
+        shortfall(other).total_cmp(&shortfall(self)).then_with(|| lean(other).total_cmp(&lean(self))).then_with(|| area(other).total_cmp(&area(self)))
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_raster_fallback_prefers_less_undersampling_then_closer_lean_then_smaller_area() {
+    let want = ImageSizes::of(Affine::IDENTITY, Affine::scale_non_uniform(128.0, 1.0));
+    let sampled = |x, y| SampledFor { canvas: None, page: Some(DrawnSize::of(Affine::scale_non_uniform(x, y))) };
+    assert_eq!(sampled(64.0, 1.0).fallback_cmp(&sampled(1.0, 128.0), &want), Ordering::Greater);
+    let want = ImageSizes::of(Affine::IDENTITY, Affine::IDENTITY);
+    assert_eq!(sampled(2.0, 2.0).fallback_cmp(&sampled(256.0, 256.0), &want), Ordering::Greater);
+
+    let slant = |across| Affine::new([1.0, 0.0, across, 4.0, 0.0, 0.0]);
+    let want = ImageSizes::of(slant(3.0), slant(-3.0));
+    let sampled = |canvas, page| SampledFor { canvas: Some(DrawnSize::of(canvas)), page: Some(DrawnSize::of(page)) };
+    let matching = sampled(slant(3.0), slant(-3.0));
+    assert_eq!(matching.fallback_cmp(&sampled(slant(-3.0), slant(-3.0)), &want), Ordering::Greater);
+    assert_eq!(matching.fallback_cmp(&sampled(slant(3.0), slant(3.0)), &want), Ordering::Greater);
+}
+
+/// How many images that depend on a size were written, and uses of definitions that contain them.
+#[derive(Clone, Copy, Default)]
+struct SizedImages {
+    /// Those that depend on the size on the canvas.
+    canvas: usize,
+    /// Those that depend on the size on the page.
+    page: usize,
+}
+
+impl SizedImages {
+    /// What a definition written since `before` for `sizes` was sampled for.
+    fn sampled_since(self, before: Self, sizes: &ImageSizes) -> SampledFor {
+        SampledFor { canvas: (self.canvas > before.canvas).then_some(sizes.canvas), page: (self.page > before.page).then_some(sizes.page) }
+    }
+
+    /// Counts a use of a definition whose images were `sampled`.
+    fn count(&mut self, sampled: &SampledFor) {
+        self.canvas += usize::from(sampled.canvas.is_some());
+        self.page += usize::from(sampled.page.is_some());
+    }
+}
+
+/// How the page and the canvas draw the space that [`Writer::outer_xf`] maps to.
+#[derive(Clone, Copy, Default)]
+struct ArtPlace {
+    /// This maps the space onto the page: the identity outside of symbol definitions, and in one the
+    /// size its images are sampled for ([`Writer::symbol_place`]).
+    page: Affine,
+    /// This maps the space onto the page at the actual size of the instance the symbol definition
+    /// was written for, before rounding for image sampling.
+    shown: Affine,
+    /// This maps the page to the surrounding tile's drawing space ([`vectorcraft_doc::PatternDef::drawn_space`]).
+    /// Outside tiles it is the identity, except in a symbol's definition, where it corrects the
+    /// rounded page size to the rounded canvas size.
+    drawn: Affine,
+}
+
+/// How the canvas and the page draw the art being written, which images of gradients are sampled for.
 #[derive(Default)]
 struct CanvasSpace {
-    /// This maps the page to the surrounding tile's drawing space ([`vectorcraft_doc::PatternDef::drawn_space`]).
-    /// It is `None` outside tiles and at the root of a symbol definition.
-    drawn: Option<Affine>,
+    /// Where the art is drawn.
+    place: ArtPlace,
     /// Whether the art is an opacity mask's, which the canvas draws in screen colors also in a CMYK
     /// document.
     in_mask: bool,
-    /// Counts tile-dependent images and uses of definitions that contain them.
-    images: usize,
+    /// Counts the images that depend on the size they are drawn at.
+    images: SizedImages,
     /// Counts images of all-Lab freeform gradients in CMYK documents and uses of definitions that contain them.
     mask_images: usize,
 }

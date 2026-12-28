@@ -2,15 +2,17 @@ use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::sync::Arc;
 
 use craft_geom::kurbo::PathEl;
+use vectorcraft_doc::image_quad::max_stretch;
 use vectorcraft_doc::symbol_overrides::SymbolOverride;
 use vectorcraft_doc::{InlinePlacement, Knockout, MaskId, OpacityMask};
 
 use super::output::{sanitize_id, valid_xml_value, xml_attr_escape};
-use super::paint::{StrokePlan, exact_matrix, has_raster, pixel_gradient};
+use super::paint::{MAX_IMAGE_SIZES, SHARED_IMAGE_SIZE, StrokePlan, exact_matrix, has_raster, pixel_gradient};
 use super::text::OUTLINE_TOLERANCE;
 use super::{
-    Affine, AppearanceItem, BezPath, BlendMode, Document, FillRule, FilterContext, HashMap, ImageTag, KnockoutMark, Node, NodeKind, Paint, PathData,
-    PatternNesting, Props, Rect, StrokeAlign, StrokeLayer, StrokeSpace, Writer, Written, WrittenShape, blend_css, css, fmt_num, stroke,
+    Affine, AppearanceItem, ArtPlace, BezPath, BlendMode, Document, DrawnSize, FillRule, FilterContext, HashMap, ImageSizes, ImageTag, KnockoutMark,
+    Node, NodeKind, Paint, PathData, PatternNesting, Props, Rect, SampledFor, StrokeAlign, StrokeLayer, StrokeSpace, Writer, Written, WrittenShape,
+    blend_css, css, fmt_num, stroke,
 };
 
 #[cfg(test)]
@@ -36,7 +38,7 @@ pub(super) struct SymbolDef {
     /// The regular definitions and, when needed, those that retain clear bounds for live filters: for
     /// the symbol's own size and axes (`None`) and, when the art holds `warp_pieces`, for each other
     /// size and turn on the page ([`Writer::symbol_placement`]). Each list can hold definitions for
-    /// different pattern nesting, link contexts, or opacity mask contexts.
+    /// different pattern nesting, link contexts, opacity mask contexts, or sizes of images.
     written: HashMap<SymbolPlacement, [Vec<WrittenSymbol>; 2]>,
 }
 
@@ -55,6 +57,8 @@ struct WrittenSymbol {
     in_link: bool,
     /// The links in its art, written or not.
     links: Option<FoundLinks>,
+    /// The sizes its images were sampled for.
+    sampled: SampledFor,
     /// This records the symbol's mask context if any images depend on it.
     in_mask: Option<bool>,
     /// The copies of symbol art written in the def ([`MaskLog::copies`]).
@@ -3140,7 +3144,7 @@ impl Writer<'_> {
     /// on the page. Enlarged, they keep the page's precision, or their overlap could be rounded
     /// away.
     pub(super) fn placed_decimals(&self, placed: Affine) -> u8 {
-        let extra = (vectorcraft_doc::image_quad::max_stretch(placed).log10() - 1e-9).ceil().clamp(0.0, 6.0) as u8;
+        let extra = (max_stretch(placed).log10() - 1e-9).ceil().clamp(0.0, 6.0) as u8;
         self.decimals.max(self.opts.decimals.saturating_add(extra))
     }
 
@@ -3847,9 +3851,8 @@ impl Writer<'_> {
         }
         let appearance = SymbolAppearance::of(inst)?;
         let modified_art = || (appearance != SymbolAppearance::Base).then(|| vectorcraft_brush::instance_art(&sym.art, inst));
-        let nesting = (appearance != SymbolAppearance::Base
-            && *self.symbol_has_placements.entry(sym.name.clone()).or_insert_with(|| has_symbol_placements(&sym.art)))
-        .then_some(self.symbol_nest);
+        let has_placements = *self.symbol_has_placements.entry(sym.name.clone()).or_insert_with(|| has_symbol_placements(&sym.art));
+        let nesting = (appearance != SymbolAppearance::Base && has_placements).then_some(self.symbol_nest);
         let key = SymbolKey { name: sym.name.clone(), appearance, nesting };
         let trim = stroke::trims_inner_lobes();
         let mut painted = None;
@@ -3887,17 +3890,22 @@ impl Writer<'_> {
         let placed = self.outer_xf * xf;
         let own_placement = def.warp_pieces && !keeps_page_axes(placed);
         let (def_xf, placement) = self.symbol_placement(&key, own_placement.then_some(placed))?;
+        let scales = self.symbols.get(&key)?.reuse.scales && placement.is_none() && !preserves_stroke_width(xf);
+        let least_page_scale = if has_placements { 0.0 } else { 1.0 };
+        let place = self.symbol_place(placed, def_xf, scales, least_page_scale);
+        let sizes = ImageSizes::of(place.drawn * place.page * def_xf, place.page * def_xf);
+        let text_left = self.symbol_text_left();
         let defs = self.symbols.get_mut(&key)?.written.entry(placement).or_default();
         let active = self.filter_context.active;
         let variant = usize::from(active);
         let nest = self.pattern_nest;
         let in_link = self.links.open.is_some();
         let in_mask = self.canvas_space.in_mask;
-        let serves = |w: &&WrittenSymbol| w.serves(nest, in_link, in_mask);
-        let own = defs[variant].iter().find(serves);
         // A `<use>` that would take the placed 9-slice art past `MAX_SYMBOL_NODES` gives way to
         // the instance's own art, which leaves out the instances that don't fit.
-        if let Some(written) = own.or_else(|| defs[1 - variant].iter().filter(|w| !w.filter_dependent).find(serves)) {
+        if let Some(written) = written_symbol(defs, variant, &sizes, text_left, |w| w.serves(nest, in_link, in_mask)) {
+            self.canvas_space.images.count(&written.sampled);
+            let other_size = !written.sampled.serves(&sizes);
             let nodes = written.nodes;
             if nodes > 0 && vectorcraft_doc::charge_symbol_art(&mut self.symbol_nodes, nodes, || ((), nodes)).is_none() {
                 return None;
@@ -3913,6 +3921,9 @@ impl Writer<'_> {
             if drops {
                 self.warn(NESTED_LINKS);
             }
+            if other_size {
+                self.warn(SHARED_IMAGE_SIZE);
+            }
             self.warn_shared_blends(&id, isolated);
             return Some((id, own_placement));
         }
@@ -3920,12 +3931,14 @@ impl Writer<'_> {
         // the element took the one written for use in a live filter or inside an `<a>`, the shape's own
         // holds the same copies and uses its masks.
         let same_context = |w: &&WrittenSymbol| w.nesting.serves(nest) && w.in_mask.is_none_or(|m| m == in_mask);
-        let first = self.masks.copies_again.and_then(|_| defs[1 - variant].iter().chain(&defs[variant]).find(same_context));
+        let same = || defs[1 - variant].iter().chain(&defs[variant]).filter(same_context);
+        let first = self.masks.copies_again.and_then(|_| same().find(|w| w.sampled.serves(&sizes)).or_else(|| same().next()));
         let again = first.map(|w| (w.copies, VecDeque::from(w.masks.clone())));
+        let resized = text_left && same().any(|w| !w.sampled.serves(&sizes));
         // Nested instances multiply the appearances a symbol is defined with, and the sizes and turns
-        // a bent image is defined for, as they multiply its copies. The base definition at the
-        // symbol's own size can serve multiple instances when their contexts match.
-        let copy = if appearance == SymbolAppearance::Base && placement.is_none() {
+        // a bent image or the image of a gradient is defined for, as they multiply its copies. The
+        // first base definition can serve multiple instances when their contexts match.
+        let copy = if appearance == SymbolAppearance::Base && placement.is_none() && !resized {
             None
         } else {
             let start = MaskLog { copies_again: again.as_ref().map(|_| 1), shapes: usize::from(again.is_some()), ..MaskLog::default() };
@@ -3948,8 +3961,9 @@ impl Writer<'_> {
         let saved_stroke_xf = std::mem::replace(&mut self.stroke_instance_xf, Affine::IDENTITY);
         let saved_stroke_space = std::mem::take(&mut self.stroke_space);
         let saved_outer_xf = std::mem::replace(&mut self.outer_xf, def_xf);
-        let saved_drawn = self.canvas_space.drawn.take();
-        let saved_images = self.canvas_space.images;
+        let saved_place = std::mem::replace(&mut self.canvas_space.place, place);
+        let saved_group_xf = std::mem::replace(&mut self.group_xf, Affine::IDENTITY);
+        let images = self.canvas_space.images;
         let mask_images = self.canvas_space.mask_images;
         let saved_decimals = self.decimals;
         self.decimals = self.placed_decimals(def_xf);
@@ -3984,8 +3998,8 @@ impl Writer<'_> {
         (self.xf, self.instance_xf, self.knockout, self.names, self.anonymous) = saved;
         self.knockout_levels = saved_levels;
         (self.outer_xf, self.decimals) = (saved_outer_xf, saved_decimals);
-        self.canvas_space.drawn = saved_drawn;
-        self.canvas_space.images = saved_images;
+        self.canvas_space.place = saved_place;
+        self.group_xf = saved_group_xf;
         self.stroke_instance_xf = saved_stroke_xf;
         self.stroke_space = saved_stroke_space;
         // Restore the base symbol's name on import. Modified art has its own name.
@@ -4005,9 +4019,41 @@ impl Writer<'_> {
         }
         if let Some(defs) = self.symbols.get_mut(&key).and_then(|def| def.written.get_mut(&placement)) {
             let in_mask = (self.canvas_space.mask_images > mask_images).then_some(in_mask);
-            defs[variant].push(WrittenSymbol { id: id.clone(), filter_dependent, nodes, nesting, in_link, links, in_mask, copies, masks });
+            let sampled = self.canvas_space.images.sampled_since(images, &sizes);
+            defs[variant].push(WrittenSymbol { id: id.clone(), filter_dependent, nodes, nesting, in_link, links, sampled, in_mask, copies, masks });
         }
         Some((id, own_placement))
+    }
+
+    /// Where the art of a symbol's definition written for `def_xf` is drawn, for an instance that `placed`
+    /// maps to the space [`Self::outer_xf`] maps to. When `scales` is true, instances can share
+    /// definitions made for powers of two of the symbol's own size where the axes are nearly
+    /// perpendicular. Instances whose own transform preserves lengths keep the surrounding canvas
+    /// and page scales. `least_page_scale` keeps a leaf symbol's rounded page sampling at its own size or
+    /// larger and lets a containing symbol pass its full scale to nested instances. Leaning placements
+    /// keep their affine transform for sampling. In the SVG the editor reads back, all instances share
+    /// one definition at the symbol's own size.
+    fn symbol_place(&self, placed: Affine, def_xf: Affine, scales: bool, least_page_scale: f64) -> ArtPlace {
+        if self.opts.editor_markers {
+            return ArtPlace::default();
+        }
+        let ArtPlace { page, shown, drawn } = self.canvas_space.place;
+        let (page, shown, canvas) = (page * placed, shown * placed, drawn * page * placed);
+        // Rounding up a tile's pixel dimensions can make a turned symbol lean slightly.
+        let leans = |a| DrawnSize::of(a).lean.abs() > 0.05;
+        if scales && ![page, canvas, shown].into_iter().any(leans) {
+            // The size of a symbol around this one is rounded up already. Twice the step of the size
+            // shown covers that, and the rounding does not add up from symbol to symbol.
+            let step = |sampled, shown, least: f64, slack| {
+                let [[x, y], [across, down]] = [sampled, shown].map(|space| drawn_lengths(space).map(|s| size_step(s.max(least), slack)));
+                Affine::scale_non_uniform(x.min(across * 2.0), y.min(down * 2.0))
+            };
+            // A freeform gradient uses the edge colors of its size on the canvas, including at smaller sizes.
+            let (sampled, canvas) = (step(page, shown, least_page_scale, 1e-6), step(canvas, drawn * shown, 0.0, 0.05));
+            return ArtPlace { page: sampled, shown, drawn: canvas * sampled.inverse() };
+        }
+        let back = Some(def_xf.inverse()).filter(|back| back.is_finite()).unwrap_or_default();
+        ArtPlace { page: page * back, shown: shown * back, drawn }
     }
 
     /// The size and turn that the definition of symbol `key` for the instance being written is written
@@ -4058,6 +4104,38 @@ impl Writer<'_> {
         }
         Some(found)
     }
+}
+
+/// The definition among `defs`, a symbol's at one placement, that an instance drawn at `sizes` uses: one
+/// of the regular definitions or those for live filters (`variant`), else one of the others that no
+/// filter changes. `serves` tells which of them fit where the instance is. Once there are
+/// [`MAX_IMAGE_SIZES`] of these, or there is no room for more text (`text_left`), the definition with
+/// the best sampling for the requested size stands in.
+fn written_symbol<'w>(
+    defs: &'w [Vec<WrittenSymbol>; 2],
+    variant: usize,
+    sizes: &ImageSizes,
+    text_left: bool,
+    serves: impl Fn(&WrittenSymbol) -> bool,
+) -> Option<&'w WrittenSymbol> {
+    let fitting = || defs[variant].iter().chain(defs[1 - variant].iter().filter(|w| !w.filter_dependent)).filter(|w| serves(w));
+    let own = fitting().find(|w| w.sampled.serves(sizes));
+    own.or_else(|| {
+        let full = !text_left || fitting().count() >= MAX_IMAGE_SIZES;
+        full.then(|| fitting().max_by(|a, b| a.sampled.fallback_cmp(&b.sampled, sizes)))?
+    })
+}
+
+/// How many times its own size along x and along y `a` draws a symbol at. 1 stands for a length that is
+/// not finite.
+fn drawn_lengths(a: Affine) -> [f64; 2] {
+    DrawnSize::of(a).lengths.map(|s| if s.is_finite() { s } else { 1.0 })
+}
+
+/// Rounds a drawn length up to a power of two, allowing `slack` in the base-two exponent.
+/// Canvas sizes allow for tiles rounded up to whole pixels. Page sizes allow for floating-point error.
+fn size_step(length: f64, slack: f64) -> f64 {
+    2f64.powf((length.log2() - slack).ceil().clamp(-60.0, 60.0))
 }
 
 /// The visible, nonempty member paths that SVG paints as a compound path.
@@ -4631,6 +4709,20 @@ mod symbol_copy_tests {
     use vectorcraft_color::Color;
     use vectorcraft_doc::{Appearance, Dash, NodeId, Symbol};
 
+    #[test]
+    fn a_size_step_is_a_power_of_two_that_covers_the_instance() {
+        let steps = |a: [f64; 4]| drawn_lengths(Affine::new([a[0], a[1], a[2], a[3], 5.0, 7.0])).map(|s| size_step(s, 0.05));
+        assert_eq!(steps([0.6, 0.8, -0.8, 0.6]), [1.0, 1.0], "a turn");
+        assert_eq!(steps([0.25, 0.0, 0.0, 3.0]), [0.25, 4.0]);
+        assert_eq!(steps([0.0, 0.0, 0.0, 1.0]), [2f64.powi(-60), 1.0], "a flat instance");
+        assert_eq!(steps([10_000.0, 0.0, 0.0, 1.0]), [16_384.0, 1.0]);
+        assert_eq!(steps([2.003, 0.0, 0.0, 2.2]), [2.0, 4.0], "a tile's pixels rounded up");
+        assert_eq!(size_step(1.03, 0.05), 1.0, "canvas scale");
+        assert_eq!(size_step(1.03, 1e-6), 2.0, "page scale");
+        assert_eq!(steps([1.0, 0.0, 1.0, 1.0]), [1.0, 2.0], "a slant lengthens only the y axis");
+        assert_eq!(steps([f64::NAN, 0.0, 0.0, f64::INFINITY]), [1.0, 1.0]);
+    }
+
     fn square(doc: &mut Document) -> Node {
         let ap = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
         Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), ap)
@@ -4697,6 +4789,27 @@ mod symbol_copy_tests {
         SYMBOL_TEXT_LIMIT.set(whole);
         let warned = out.warnings.iter().any(|w| w == SYMBOL_TEXT);
         (out, warned)
+    }
+
+    /// At the text limit, a scaled instance uses the base definition's gradient image.
+    #[test]
+    fn symbol_instances_share_a_gradient_image_at_the_text_limit() {
+        use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop};
+
+        let mut doc = Document::new(300.0, 200.0);
+        doc.raster_effects_ppi = 72.0;
+        let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
+        let gradient = Gradient { dither: true, ..Gradient::new(GradientKind::Linear, stops) };
+        let fill = Paint::Gradient(Box::new(GradientPaint::new(gradient)));
+        let art = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::basic(fill, Paint::None, 0.0));
+        add_symbol(&mut doc, "Mark", art);
+        add_instance(&mut doc, "Mark", Affine::IDENTITY);
+        add_instance(&mut doc, "Mark", Affine::translate((20.0, 0.0)) * Affine::scale(4.0));
+
+        let (out, _) = export_options_within(0, &doc, &crate::ExportOptions::default());
+        assert_eq!(out.svg.matches("<use ").count(), 2);
+        assert_eq!(out.svg.matches("<symbol ").count(), 1);
+        assert!(out.warnings.iter().any(|w| w == SHARED_IMAGE_SIZE), "{:?}", out.warnings);
     }
 
     /// Scaled instances of stroked art can't share a definition, so five levels of four write the

@@ -2,9 +2,9 @@ use super::nodes::{MASK, UNDECODED, doc_path, holds_warp_pieces, keeps_page_axes
 use super::output::sanitize_id;
 use super::text::extra_decimals;
 use super::{
-    Affine, BezPath, BlendMode, Color, FillLayer, FillRule, GradientKind, GradientPaint, HashMap, ImageBlob, ImageMode, ImageTag, LineCap, LineJoin,
-    LinkedImage, Node, Paint, PathData, PatternNesting, Point, Props, Rect, StrokeAlign, StrokeLayer, StrokeSpace, Writer, Written, WrittenPattern,
-    WrittenShape, base64_encode, blend_css, css, fmt_num, stroke,
+    Affine, BezPath, BlendMode, Color, FillLayer, FillRule, GradientKind, GradientPaint, HashMap, ImageBlob, ImageMode, ImageSizes, ImageTag,
+    LineCap, LineJoin, LinkedImage, Node, Paint, PathData, PatternNesting, Point, Props, Rect, StrokeAlign, StrokeLayer, StrokeSpace, Writer,
+    Written, WrittenPattern, WrittenShape, base64_encode, blend_css, css, fmt_num, stroke,
 };
 use std::borrow::Cow;
 use vectorcraft_color::{Freeform, cms::Model};
@@ -499,25 +499,27 @@ impl Writer<'_> {
         // The canvas draws the tile as an image, which can be larger or smaller than the tile is on the
         // page: the images of gradients in the def follow that size.
         let placed_on_page = self.outer_xf * m;
-        let drawn = def.drawn_space(placed_on_page, self.canvas_space.drawn.unwrap_or(Affine::IDENTITY));
-        let scales = axis_scales(drawn * placed_on_page);
+        let page = self.canvas_space.place.page * placed_on_page;
+        let drawn = def.drawn_space(page, self.canvas_space.place.drawn);
+        let sizes = ImageSizes::of(drawn * page, page);
         let in_mask = self.canvas_space.in_mask;
         let serving = || self.patterns.get(&key).into_iter().flatten().filter(|w| w.nesting.serves(nest) && w.in_mask.is_none_or(|m| m == in_mask));
         // Past the limit, a definition for another tile size can serve in the same mask context.
         let best = serving().max_by(|a, b| {
             let fine = |w: &WrittenPattern| w.fine_for.min(stretch);
-            fine(a).total_cmp(&fine(b)).then(a.is_sampled_for(scales).cmp(&b.is_sampled_for(scales)))
+            let served = a.sampled.serves(&sizes).cmp(&b.sampled.serves(&sizes));
+            fine(a).total_cmp(&fine(b)).then(served).then_with(|| a.sampled.fallback_cmp(&b.sampled, &sizes))
         });
         if let Some(written) =
-            best.filter(|w| (w.fine_for >= stretch && w.is_sampled_for(scales)) || nest >= MAX_TILE_DEPTH || serving().count() >= MAX_PATTERN_SIZES)
+            best.filter(|w| (w.fine_for >= stretch && w.sampled.serves(&sizes)) || nest >= MAX_TILE_DEPTH || serving().count() >= MAX_IMAGE_SIZES)
         {
             self.pattern_reach = self.pattern_reach.max(nest + written.nesting.levels);
             let (id, finest) = (written.id.clone(), written.fine_for);
             self.fine_clips += usize::from(finest.is_finite());
-            self.canvas_space.images += usize::from(written.drawn_as.is_some());
+            self.canvas_space.images.count(&written.sampled);
             self.canvas_space.mask_images += usize::from(written.in_mask.is_some());
-            if !written.is_sampled_for(scales) {
-                self.warn("some pattern tiles with freeform gradients share one tile at another size, so the colors at a gradient's edge can differ");
+            if !written.sampled.serves(&sizes) {
+                self.warn(SHARED_IMAGE_SIZE);
             }
             if finest < stretch {
                 self.warn(stroke::OUTSIDE_CLIP_INEXACT);
@@ -547,7 +549,7 @@ impl Writer<'_> {
         let clips = self.fine_clips;
         let saved_outer_xf = self.outer_xf;
         self.outer_xf = placed_on_page;
-        let saved_drawn = self.canvas_space.drawn.replace(drawn);
+        let saved_drawn = std::mem::replace(&mut self.canvas_space.place.drawn, drawn);
         let images = self.canvas_space.images;
         let mask_images = self.canvas_space.mask_images;
         let saved_decimals = self.decimals;
@@ -583,9 +585,9 @@ impl Writer<'_> {
         let nesting = PatternNesting { at: nest, levels: self.pattern_reach - nest };
         self.pattern_reach = self.pattern_reach.max(reach);
         let fine_for = if self.fine_clips > clips { stretch } else { f64::INFINITY };
-        let drawn_as = (self.canvas_space.images > images).then_some(scales);
+        let sampled = self.canvas_space.images.sampled_since(images, &sizes);
         let in_mask = (self.canvas_space.mask_images > mask_images).then_some(in_mask);
-        self.patterns.entry(key).or_default().push(WrittenPattern { id: id.clone(), nesting, fine_for, drawn_as, in_mask });
+        self.patterns.entry(key).or_default().push(WrittenPattern { id: id.clone(), nesting, fine_for, sampled, in_mask });
         self.masks = masks;
         self.shared_masks = shared_masks;
         self.filter_context = enclosing_filter;
@@ -599,7 +601,7 @@ impl Writer<'_> {
         self.around_stretch = around;
         self.group_xf = saved_group_xf;
         self.outer_xf = saved_outer_xf;
-        self.canvas_space.drawn = saved_drawn;
+        self.canvas_space.place.drawn = saved_drawn;
         self.depth = saved_depth;
         let head = format!(
             "<pattern id=\"{id}\" patternUnits=\"userSpaceOnUse\" width=\"{}\" height=\"{}\" patternTransform=\"{}\">",
@@ -927,7 +929,9 @@ impl Writer<'_> {
     /// document's raster effects resolution (at most [`MAX_GRADIENT_PX`] a side), with dither's
     /// noise on a fill and two spot inks side by side printed over each other
     /// ([`vectorcraft_doc::inks::shown_gradient_paint`]).
-    /// Enlarged art ([`Self::drawn_scale`]) is sampled for its drawn size. An empty box produces no image.
+    /// Art that the page shows enlarged ([`Self::page_placement`]) is sampled for its size there, so a
+    /// cell of dither's noise is one pixel at the raster effects resolution on the page. The noise
+    /// can be finer in symbols that share definitions sampled at powers of two. An empty box produces no image.
     ///
     /// A conic gradient (SVG has none) with opaque stops that isn't drawn as pixels is written as
     /// [`CONIC_WEDGES`] solid wedges around its center in the same clip group instead, each
@@ -980,7 +984,8 @@ impl Writer<'_> {
             } else {
                 let k = self.doc.raster_effects_ppi / 72.0;
                 let along = |len: f64, scale: f64| (len * k * scale.max(1.0)).ceil().clamp(1.0, MAX_GRADIENT_PX) as u16;
-                let [across, down] = self.drawn_axis_scales();
+                let (own, on_page) = (self.drawn_axis_scales(), axis_scales(self.page_placement()));
+                let [across, down] = [own[0].max(on_page[0]), own[1].max(on_page[1])];
                 let (cols, rows) = (along(cover.width(), across), along(cover.height(), down));
                 let shown = vectorcraft_doc::inks::shown_gradient_paint(self.doc, g);
                 (shown.pixels(b, cover, cols, rows, fill, &Color::to_rgb).flatten().collect(), cols, rows, false)
@@ -1152,20 +1157,43 @@ impl Writer<'_> {
     }
 
     /// How the canvas places the art being painted, whose freeform gradient is sampled for that size:
-    /// as [`Self::drawn_scale`] has it, and in a pattern's tile through the placement of the tiles
-    /// around it and the size the canvas draws the tile at. The def of the tile then depends on that
-    /// size.
+    /// through the pattern tiles, type and symbol instances around it, and the size the canvas draws a
+    /// tile at. The definition the art is in then depends on that size.
     fn canvas_placement(&mut self) -> Affine {
-        let Some(drawn) = self.canvas_space.drawn else { return self.group_xf * self.xf };
-        self.canvas_space.images += 1;
-        // The placement around a tile's art has the group that type is written in.
-        drawn * self.outer_xf * self.xf
+        self.canvas_space.images.canvas += 1;
+        self.canvas_space.place.drawn * self.canvas_space.place.page * self.outer_xf * self.xf
     }
 
+    /// How the page shows the art being painted, whose gradient of another kind is sampled for that
+    /// size, through all that is around it. The definition the art is in then depends on that size.
+    fn page_placement(&mut self) -> Affine {
+        self.canvas_space.images.page += 1;
+        self.canvas_space.place.page * self.outer_xf * self.xf
+    }
+
+    /// Writes a contour image at the outline's own density or at the higher page density for
+    /// enlarged art. Empty outlines paint nothing. If sampling at page density fails, retries at
+    /// the outline's own density.
     fn write_contour_image(&mut self, g: &GradientPaint, path: &BezPath, even_odd: bool, props: &Props, fill: bool) -> Option<()> {
-        let scale = self.drawn_scale() * self.doc.raster_effects_ppi / 72.0;
+        use vectorcraft_effects::contour::ContourRaster;
+        if path.elements().is_empty() {
+            return Some(());
+        }
+        if !ContourRaster::can_sample(path) {
+            return None;
+        }
+        let own = self.drawn_scale();
+        let on_page = near_one(max_stretch(self.page_placement()));
         let shown = vectorcraft_doc::inks::shown_gradient_paint(self.doc, g);
-        let Some(raster) = vectorcraft_effects::contour::ContourRaster::new(&shown, path, even_odd, scale, fill, &Color::to_rgb).ok()? else {
+        // An outline can have too many parts to measure at the page's size and not at its own.
+        let at = |scale: f64| {
+            let density = scale * self.doc.raster_effects_ppi / 72.0;
+            ContourRaster::new(&shown, path, even_odd, density, fill, &Color::to_rgb).ok()
+        };
+        let enlarged = (on_page > own).then_some(on_page);
+        let on_page = enlarged.and_then(at);
+        let falls_back = enlarged.is_some() && on_page.is_none();
+        let Some(raster) = on_page.or_else(|| at(own))? else {
             return Some(());
         };
         if !raster.has_visible_samples {
@@ -1182,8 +1210,8 @@ impl Writer<'_> {
         .ok()
         .and_then(|img| craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).ok())?;
         self.warn("contour gradients are exported as raster images");
-        if raster.is_reduced {
-            self.warn(vectorcraft_effects::contour::ContourRaster::REDUCED_WARNING);
+        if raster.is_reduced || falls_back {
+            self.warn(ContourRaster::REDUCED_WARNING);
         }
         self.note_gradient_paint(g);
         let href = self.made_href(&ImageBlob::new("image/png", png));
@@ -1514,9 +1542,12 @@ impl Writer<'_> {
     }
 }
 
-/// Most defs that a pattern at one placement gets for the sizes it is drawn at (for the clips of SVG
-/// Tiny and the images of freeform gradients), counting those that fit where the pattern is used.
-const MAX_PATTERN_SIZES: usize = 8;
+/// Most defs that a symbol, or a pattern at one placement, gets for the sizes it is drawn at (for the
+/// clips of SVG Tiny and the images of gradients), counting those that fit where it is used.
+pub(super) const MAX_IMAGE_SIZES: usize = 8;
+
+/// The warning for a definition that stands in for one at another size.
+pub const SHARED_IMAGE_SIZE: &str = "some pattern tiles and symbols share images of gradients made for another size, so the gradients can look coarser or have other colors at their edges";
 
 /// Most pixels along a side of a linear, radial, conic or diamond gradient's image.
 const MAX_GRADIENT_PX: f64 = 4096.0;
