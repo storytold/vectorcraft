@@ -6,7 +6,7 @@ use super::placed_pdf::Brought;
 use super::profile::{Foreign, ForeignColors};
 use super::raster::{self, Limits, Shape};
 use super::types::{
-    EPS_MIME, FLIP, Frame, GState, IMAGE_TOO_LARGE, Kind, LARGE_IMAGES, LINKED_PLACEHOLDERS, LINKED_PREVIEWS, MAX_NODES, MAX_PATTERNS, MAX_PIXELS,
+    EPS_MIME, FLIP, Frame, GState, IMAGE_TOO_LARGE, Kind, LARGE_IMAGES, LINKED_PLACEHOLDERS, LINKED_PREVIEWS, MAX_PATTERNS, MAX_PIXELS,
     MAX_PLACED_ELSEWHERE, MAX_POINTS, MAX_SIDE, NON_NATIVE_ART, NON_NATIVE_ART_UNREAD, PLACED_CROP, PLACED_PAGE, Place, PlacedEps, PlacedPage,
     PlacedTail, UNSET_BLACK,
 };
@@ -18,6 +18,7 @@ use crate::import::ai::mesh::name_bytes;
 use vectorcraft_doc::links::{hash_bytes, missing_placeholder};
 use vectorcraft_doc::overprint::is_white;
 use vectorcraft_doc::placed_document::key_for;
+use vectorcraft_doc::source::{Chunks, Room};
 use vectorcraft_doc::swatches::walk_with_masks;
 use vectorcraft_doc::{PlacedDocument, Scaling, cancel};
 use vectorcraft_pdf::is_postscript;
@@ -42,7 +43,8 @@ pub(super) const MESH_LINKS_LIMIT: &str = "some gradient meshes keep the colors 
      the swatch names of a file's meshes are read up to 16 MiB, and a large mesh whose patches name different swatches at one point is read \
      without them";
 
-/// The most objects that the placed PDFs in symbols make in one read of the editing data: fewer than
+/// The most objects that the placed PDFs in symbols make in one read of the editing data, for each of its
+/// chunks ([`Chunks::of_art`]): fewer than
 /// the PDF importer reads of one PDF, so that a PDF whose art it cuts short isn't kept. An import can
 /// read the editing data more than once, such as when its layers can't be used, each time with this
 /// limit.
@@ -53,7 +55,8 @@ const MAX_SYMBOL_PDF_OBJECTS: usize = vectorcraft_doc::node::MAX_READ_NODES / 4;
 /// how many of these PDFs one read of the editing data opens.
 pub(super) const MIN_SYMBOL_PDF_OBJECTS: usize = MAX_SYMBOL_PDF_OBJECTS / 64;
 
-/// The most bytes that the images of the placed PDFs in symbols take in one read of the editing data.
+/// The most bytes that the images of the placed PDFs in symbols take in one read of the editing data, for
+/// each of its chunks.
 const MAX_SYMBOL_PDF_BYTES: usize = 256 << 20;
 
 /// Is `note`, of a PDF's import, one that leaves none of the art its page shows out: art outside its
@@ -69,20 +72,37 @@ fn keeps_art(note: &str) -> bool {
 pub(super) struct SymbolPdfs {
     pub(super) objects: usize,
     pub(super) bytes: usize,
+    /// What `bytes` started with.
+    most_bytes: usize,
+    /// The memory for the images past those of one chunk.
+    room: Room,
     /// The keys of the images counted, which the document has once.
     images: BTreeSet<String>,
 }
 
+#[cfg(test)]
 impl Default for SymbolPdfs {
     fn default() -> Self {
-        Self { objects: MAX_SYMBOL_PDF_OBJECTS, bytes: MAX_SYMBOL_PDF_BYTES, images: BTreeSet::new() }
+        Self::in_chunks(Chunks::default())
     }
 }
 
 impl SymbolPdfs {
+    /// The room of one read for each of the `chunks` of the editing data.
+    pub(super) fn in_chunks(chunks: Chunks) -> Self {
+        let most_bytes = chunks.count(MAX_SYMBOL_PDF_BYTES);
+        Self {
+            objects: chunks.count(MAX_SYMBOL_PDF_OBJECTS),
+            bytes: most_bytes,
+            most_bytes,
+            room: Room::new(MAX_SYMBOL_PDF_BYTES, 1),
+            images: BTreeSet::new(),
+        }
+    }
+
     /// No room, for a reader whose symbols aren't used: it reads none of their PDFs.
     pub(super) fn none() -> Self {
-        Self { objects: 0, bytes: 0, images: BTreeSet::new() }
+        Self { objects: 0, bytes: 0, most_bytes: 0, room: Room::new(0, 1), images: BTreeSet::new() }
     }
 
     /// Is there room left? There is none after a PDF whose art took more than was left.
@@ -118,6 +138,10 @@ impl SymbolPdfs {
             *self = Self::none();
             return false;
         };
+        if self.room.check(self.most_bytes.saturating_sub(bytes)).is_err() {
+            *self = Self::none();
+            return false;
+        }
         (self.objects, self.bytes) = (objects, bytes);
         !typed
     }
@@ -335,7 +359,7 @@ impl<'a> Reader<'a> {
     /// maps that space onto the art (both read off files: the box lands on the clipping paths
     /// around it). The PDF importer reads the PDF, and its art is fitted to the box, as one
     /// group, with the patterns and spot inks it paints with ([`super::placed_pdf`]). Without data,
-    /// or with a PDF that can't be read or that takes the objects read past [`MAX_NODES`], nothing is
+    /// or with a PDF that can't be read or that takes the objects read past their room, nothing is
     /// drawn. What a pattern past [`MAX_PATTERNS`] paints isn't drawn either.
     ///
     /// In a symbol's art `/RTransform` is taken as an image's matrix is ([`Self::image_space`]).
@@ -461,9 +485,10 @@ impl<'a> Reader<'a> {
         // the group they come in as when it is added. Art that there is no room for is left out, and
         // the rest of the file still reads.
         let nodes = art.iter().fold(self.nodes.saturating_add(brought.objects()), |sum, n| sum.saturating_add(n.count_with_masks()));
-        if nodes >= MAX_NODES {
+        let most = self.node_room.most;
+        if nodes >= most {
             self.refused_nodes = self.refused_nodes.min(nodes.saturating_add(1).saturating_sub(self.design_objects));
-            self.foreign_left_out(&format!("{NON_NATIVE_ART_UNREAD} (the file has more than {MAX_NODES} objects with it)"));
+            self.foreign_left_out(&format!("{NON_NATIVE_ART_UNREAD} (the file has more than {most} objects with it)"));
             return Ok(());
         }
         self.nodes = nodes;

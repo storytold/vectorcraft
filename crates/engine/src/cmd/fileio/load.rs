@@ -1871,7 +1871,9 @@ fn load_through(
     let stores_rgb = std::cell::Cell::new(None);
     let reading = Reading { name, options: opts, through, icc_left_out: &left_out, stores_rgb: &stores_rgb, layers_unread: &unread };
     let mut excerpt = None;
+    let original_len = source.len();
     let source = excerpted(format, source, &reading, &mut excerpt)?;
+    let original_len = (source.len() != original_len).then_some(original_len);
     let raster_inks = through.map_or_else(vectorcraft_color::cms::working, std::sync::Arc::clone);
     // The fonts the file is read in, read first: importers measure type as they read it, and a
     // change of the fonts after this measures the document again ([`crate::Session::poll_fonts`]).
@@ -1888,7 +1890,7 @@ fn load_through(
         }
         _ => None,
     };
-    loaded(format, source, &reading, read, &raster_inks, fonts_generation)
+    loaded(format, source, &reading, read, &raster_inks, fonts_generation, original_len)
 }
 
 /// What a [`Reader::Source`] made of a file, with the file's format when it is another one.
@@ -1906,6 +1908,7 @@ fn loaded(
     read: Option<SourceRead>,
     raster_inks: &std::sync::Arc<Cms>,
     fonts_generation: u64,
+    original_len: Option<u64>,
 ) -> Result<Loaded> {
     let opts = reading.options;
     let file = FileBytes::at_hand(source);
@@ -1977,7 +1980,7 @@ fn loaded(
             let imported_placeholder = std::cell::Cell::new(None);
             let imported = || {
                 let result = match &opened {
-                    Ok(o) => super::pdfimport::import(bytes, o, opts, format.id != "pdf"),
+                    Ok(o) => super::pdfimport::import(bytes, o, opts, format.id != "pdf", original_len),
                     Err(e) => Err(err(e)),
                 };
                 imported_placeholder.set(Some(result.as_ref().is_err_and(is_placeholder)));
@@ -2164,7 +2167,7 @@ fn loaded(
                 && let Ok(o) = &opened
             {
                 let fallback = LoadOptions { text_as: fallback_text, ..recovery_opts.clone() };
-                let imported = super::pdfimport::import(bytes, o, &fallback, true)?;
+                let imported = super::pdfimport::import(bytes, o, &fallback, true, original_len)?;
                 read.0 = imported.document;
                 read.1.retain(|warning| !vectorcraft_text::UnavailableFonts::is_note(warning));
                 for warning in imported.warnings {

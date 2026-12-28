@@ -2,10 +2,10 @@ use super::actual_text::{ActualGlyph, ActualLetter};
 use super::cid::{CidText, FontInfo, comparable, font_chars, identify_glyph, matching_face, replacement, unify_radical};
 use super::entry::{
     AI_VIEW, ALPHA_KEY, CLIPS_LEFT_OUT, CONFLICTING_GLYPHS_NOTE, GLYPHS_PARTED, GROUP_SHOWS_BELOW, GROUP_TAKEN_APART, HIDDEN_ART_MOVED,
-    LAYERS_CLIPPED_TOGETHER, MASK_HIDES_BELOW, MASK_SHARED, MASKS_SHOW_BELOW, MAX_NESTED, OUTLINED_TEXT_NOTE, OVERLAPPING_GLYPHS_NOTE,
-    OVERPRINT_UNREAD, OVERPRINT_ZERO_MODE, PATTERN_REUSE, RESHAPED_TEXT_NOTE, SPAN_LETTERS_SHOW_BELOW, SPAN_OUTLINES_OVER_LETTERS,
-    SPAN_STROKES_OVER_FILLS, STROKES_KNOCK_OUT, TEXT_LINE_OUTLINES, TEXT_OUTLINES, TOO_MANY_OBJECTS, UNMATCHED_GLYPHS_NOTE, UNNAMED_CHARACTERS_NOTE,
-    UNSORTED, UNTOLD_OVERLAPS_NOTE, WITHHELD_ART_PRINTS, max_objects,
+    LAYERS_CLIPPED_TOGETHER, MASK_HIDES_BELOW, MASK_SHARED, MASKS_SHOW_BELOW, MAX_NESTED, OBJECT_MEMORY, OUTLINE_MEMORY, OUTLINED_TEXT_NOTE,
+    OVERLAPPING_GLYPHS_NOTE, OVERPRINT_UNREAD, OVERPRINT_ZERO_MODE, PATTERN_REUSE, RESHAPED_TEXT_NOTE, SPAN_LETTERS_SHOW_BELOW,
+    SPAN_OUTLINES_OVER_LETTERS, SPAN_STROKES_OVER_FILLS, STROKES_KNOCK_OUT, TEXT_LINE_OUTLINES, TEXT_OUTLINES, TOO_MANY_OBJECTS,
+    UNMATCHED_GLYPHS_NOTE, UNNAMED_CHARACTERS_NOTE, UNSORTED, UNTOLD_OVERLAPS_NOTE, WITHHELD_ART_PRINTS, max_objects,
 };
 use super::layer_clips::{Part, SharedClip};
 use super::overlap::{MAX_OVERLAP_WORK, outlines_cover_later_glyphs, paint_over_each_other, paint_over_without_strokes, strokes_cover_later_glyphs};
@@ -27,7 +27,8 @@ use crate::import_scan::MAX_NESTING;
 use crate::import_text::{LineFacts, LineStrokes, outlines_glyph, same_opacity};
 use crate::import_transfer::{TRANSFER_NOTE, Transfer, blends};
 use vectorcraft_doc::TextObject;
-use vectorcraft_doc::stroke_geometry::stretched::{LINE_OUTLINE, MAX_OUTLINED, shown_scale};
+use vectorcraft_doc::source::{Chunks, Room};
+use vectorcraft_doc::stroke_geometry::stretched::{LINE_OUTLINE, MAX_OUTLINED, MEAN_WEIGHTS, MEAN_WEIGHTS_MEMORY, shown_scale};
 use vectorcraft_text::FileFontInfo;
 
 /// The most lines of type kept for a text-showing operator's stroke pass ([`Builder::park_text`]):
@@ -111,6 +112,11 @@ impl<'p> Builder<'p> {
         Self {
             colors,
             next,
+            first: next,
+            room: None,
+            most_objects: max_objects().saturating_add(max_objects() / 4),
+            most_outlined: MAX_OUTLINED,
+            outline_room: Room::new(MAX_OUTLINED, OUTLINE_MEMORY),
             stack: vec![],
             root_groups: vec![],
             drawn: vec![],
@@ -227,13 +233,48 @@ impl<'p> Builder<'p> {
             && self.cover_corners_left >= MAX_COVER_CORNERS.div_ceil(2)
             && self.below_frames_left >= MAX_BELOW_FRAMES.div_ceil(2)
             && self.line_pairs_left >= crate::import_reach::MAX_LINE_PAIRS.div_ceil(2)
-            && self.outlined <= MAX_OUTLINED / 2
+            && self.outlined <= self.most_outlined / 2
     }
 
+    /// The id of the next object. Without memory for more objects than one chunk of the file may make,
+    /// nothing more is added to the art ([`Self::out_of_memory`]).
     pub(super) fn id(&mut self) -> NodeId {
         let id = NodeId(self.next);
         self.next += 1;
+        self.out_of_memory();
         id
+    }
+
+    /// Checks the memory for the objects past those of one chunk: the ones made, or the ones counted against
+    /// the import's objects where those are more, as the uses of a mask that share its art are copies of it in
+    /// the document ([`Self::fresh_mask`]). Whether the memory ran out, so that some of the art is missing.
+    pub(super) fn out_of_memory(&mut self) -> bool {
+        let Some(room) = &mut self.room else { return false };
+        let made = usize::try_from(self.next.saturating_sub(self.first)).unwrap_or(usize::MAX);
+        let left = self.objects_left.saturating_add(self.split_objects_left);
+        let full = room.check(made.max(self.most_objects.saturating_sub(left))).is_err();
+        if full {
+            (self.objects_left, self.split_objects_left) = (0, 0);
+        }
+        full
+    }
+
+    /// Allows another outline within the file's point and memory limits or returns the reason it cannot be made.
+    pub(super) fn outlines_fit(&mut self) -> Result<(), &'static str> {
+        if self.outlined >= self.most_outlined {
+            return Err(MEAN_WEIGHTS);
+        }
+        self.outline_room.check(self.outlined.saturating_add(1)).map_err(|_| MEAN_WEIGHTS_MEMORY)
+    }
+
+    /// Allows the import the objects and the outlines of lines of one chunk for each of the file's `chunks`.
+    pub(super) fn in_chunks(mut self, chunks: Chunks) -> Self {
+        self.most_outlined = chunks.count(MAX_OUTLINED);
+        self.objects_left = chunks.count(max_objects());
+        self.split_objects_left = self.objects_left / 4;
+        self.most_objects = self.objects_left.saturating_add(self.split_objects_left);
+        self.room = (chunks != Chunks::default()).then(|| Room::new(max_objects(), OBJECT_MEMORY));
+        self
     }
 
     /// A deep copy of `node` with fresh ids.

@@ -4,7 +4,7 @@
 
 use super::document::slot_of;
 use super::ops::{draws, section_marker};
-use super::types::{Frame, Kind, MAX_NODES};
+use super::types::{Frame, Kind};
 use super::{Arc, BlendMode, HashMap, HashSet, Knockout, Node, NodeId, NodeKind, Reader};
 
 /// The dictionary's type.
@@ -164,9 +164,7 @@ impl Reader<'_> {
         let mut art = children;
         if !itself && clips.is_empty() {
             self.nodes += 1;
-            if self.nodes > MAX_NODES {
-                return Err(format!("it has more than {MAX_NODES} objects"));
-            }
+            self.node_room.check(self.nodes)?;
             let id = self.doc.alloc_id();
             if matches!(art.as_slice(), [n] if slot_of(n.name.as_deref()).is_some()) {
                 self.legacy_slot_groups.insert(id);

@@ -15448,6 +15448,57 @@ fn large_private_streams_keep_area_type_only_with_room_and_enough_input() {
     assert!(Codec::Zstd.decode_with_room(repeated.as_slice(), Vec::new(), 512, 1024).is_err());
 }
 
+/// Data past the ordinary allowance is read while there is free memory for it, however it is stored, and
+/// the error names the memory when that runs out. Where the free memory is known, nothing else limits it.
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn growing_editing_data_needs_free_memory() {
+    use vectorcraft_doc::source::with_free;
+
+    let body = stream(&layer(&rect_path(0.0, 0.0, 10.0, 10.0)));
+    let ordinary = body.len() as u64 / 4;
+    for (what, raw) in [
+        ("Zstandard", [&b"%AI24_ZStandard_Data"[..], &zstd(body.as_bytes())].concat()),
+        ("zlib", [&b"%AI12_CompressedData"[..], &crate::ps::deflate(body.as_bytes())].concat()),
+        ("as it is", body.clone().into_bytes()),
+    ] {
+        let read = |free| with_free(free, None, || private_from(raw.as_slice(), ordinary, growth_ceiling()));
+        assert_eq!(read(Some(1 << 40)).as_deref(), Ok(body.as_bytes()), "{what}");
+        assert_eq!(read(Some(0)), Err(no_memory()), "{what}");
+    }
+    assert_eq!(with_free(Some(0), None, growth_ceiling), u64::MAX);
+    assert_eq!(with_free(None, None, growth_ceiling), large_stream_limit(vectorcraft_render::installed_memory()));
+}
+
+/// ASCII85 can expand past the limit of one chunk while the encoded text is still held.
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn growing_eps_ascii85_needs_free_memory() {
+    use vectorcraft_doc::source::{SPARE_MEMORY, with_art_chunk, with_free};
+
+    let body = b"10 10 m\n20 20 l\nS\n";
+    let mut packed = zstd(body);
+    let limit = packed.len().next_multiple_of(4);
+    packed.resize(limit, 0);
+    let section = |packed: &[u8]| {
+        let mut section = String::from("%AI24_DataStream\n");
+        ps::push_ascii85_comments(&mut section, packed);
+        section
+    };
+    let within = section(&packed);
+    packed.resize(limit + 16, 0);
+    let expanded = section(&packed);
+    let old = TEST_MAX_ASCII85.replace(Some(limit));
+    let read = |section: &str, chunk, free| with_free(free, None, || with_art_chunk(chunk, || eps_section(section.as_bytes())));
+    let enough = SPARE_MEMORY + packed.len() as u64;
+    assert_eq!(read(&within, 4, Some(0)).as_deref(), Ok(body.as_slice()));
+    assert_eq!(read(&expanded, 4, Some(enough)).as_deref(), Ok(body.as_slice()));
+    assert_eq!(read(&expanded, 4, Some(enough - 1)), Err(no_memory()));
+    assert_eq!(read(&expanded, 1 << 20, Some(enough)), Err(damaged("its ASCII85 encoding")));
+    assert_eq!(read(&expanded, 4, None), Err(damaged("its ASCII85 encoding")));
+    TEST_MAX_ASCII85.set(old);
+}
+
 #[cfg(target_pointer_width = "64")]
 #[test]
 fn large_streams_stay_within_the_machine_budget() {

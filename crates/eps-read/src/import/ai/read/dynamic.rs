@@ -6,7 +6,7 @@
 
 use super::document::slot_of;
 use super::ops::appearance_from_art_style;
-use super::types::{INSTANCE_CHANGES_LEFT_OUT, MAX_NODES, line_width};
+use super::types::{INSTANCE_CHANGES_LEFT_OUT, line_width};
 use super::{Appearance, AppearanceItem, Arc, BlendMode, CustomArrowhead, HashMap, HashSet, Knockout, Node, NodeId, NodeKind, Obj, Paint, Reader, V};
 use crate::import::ai::style::{ArtStyle, StyleItem};
 use vectorcraft_doc::{MAX_DEPTH, SymbolOverride, symbol_overrides};
@@ -93,13 +93,13 @@ fn holds(o: &Obj, key: &str) -> bool {
 impl Reader<'_> {
     /// In a symbol's art, the dynamic symbol entries of an object's dictionary `o`.
     pub(super) fn dynamic_entries(&mut self, o: &Obj) {
-        let outermost = self.frames.len() == 1;
+        let (outermost, most) = (self.frames.len() == 1, self.node_room.most);
         let id = o.text(PART_ID).and_then(|key| Some((self.last_object()?.id, key)));
         let Some(head) = self.symbol.as_mut() else { return };
         if outermost && o.nums(DYNAMIC).first().is_some_and(|v| *v != 0.0) {
             head.dynamic = true;
         }
-        if let Some(id) = id.filter(|_| head.parts.len() < MAX_NODES) {
+        if let Some(id) = id.filter(|_| head.parts.len() < most) {
             head.parts.push(id);
         }
     }

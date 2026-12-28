@@ -5,7 +5,7 @@
 
 use super::containers::TypePaint;
 use super::document::holds_wrap_object;
-use super::types::{Frame, GState, Kind, MAX_NODES};
+use super::types::{Frame, GState, Kind};
 use super::{Arc, Node, NodeId, NodeKind, Reader};
 use crate::import::ai::brush::{held, held_extras};
 use std::collections::HashSet;
@@ -115,11 +115,8 @@ impl Reader<'_> {
     /// Count copies that hold `weight` ([`copy_weight`]) toward the objects read. An error past the limit of objects, where
     /// the count stays just past it: a definition's reader hands its count on, and the next object's 1 can't overflow it.
     pub(super) fn count_copies(&mut self, weight: usize) -> Result<(), String> {
-        self.nodes = self.nodes.saturating_add(weight).min(MAX_NODES + 1);
-        if self.nodes > MAX_NODES {
-            return Err(format!("it has more than {MAX_NODES} objects"));
-        }
-        Ok(())
+        self.nodes = self.nodes.saturating_add(weight).min(self.node_room.most.saturating_add(1));
+        self.node_room.check(self.nodes)
     }
 
     /// A multi-layer mask's operator `w`: `Mb` (or `Mv`) starts the mask, `Md` (or `ME`) defines
@@ -494,6 +491,7 @@ impl Reader<'_> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::types::MAX_NODES;
     use super::*;
     use craft_geom::PathData;
     use vectorcraft_color::{Color, Gradient, GradientPaint};

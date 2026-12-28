@@ -4055,6 +4055,11 @@ with a picked page and images under 1 KB. It reads the whole file with `linkPage
 or nonempty `params`. It also reads the whole file if it is encrypted or damaged, its structure is unsupported
 by ranged reading, or the skipped data is less than an eighth of the file. A skipped image can be too large
 to decode without keeping the picked pages from opening.
+The limits on the objects, drawing operators, marked content and form content that a PDF may have, and on the objects
+of a `.ai` file's editing data and of an EPS file, hold for each 64 MB of the file (of the editing data itself, unpacked,
+for a `.ai` file). A larger file gets them once for each 64 MB. They hold for the whole file in the web app and where
+the free memory isn't known. Where it is known, the editing data itself is limited only by the free memory. A file that needs more memory than is
+free is refused with an error, or opens with a warning that names what is left out.
 `linkPages: true` (File › Open's Import PDF dialog: Import PDF pages as links) opens each page `pages` picks as a
 placed document linked to that page of the file, as `file.place` with `link` places one, instead of as editable art.
 Each page gets an artboard of its `cropTo` box (`bounding`: its art's bounds; a blank page gets its crop box), in a row from the left 36 pt apart, and
@@ -20668,7 +20673,7 @@ keeps the saved preview of other linked EPS files. These rules are VectorCraft's
 mixed into CMYK (each ink amount times the ink's CMYK values, plates combined as `1 − (1 − a)(1 − b)`); Separations
 Preview and `file.print` separations show each plate on its own ink, and a spot plate prints as the document's swatch
 of its ink (else its CMYK values) with `spotsToProcess` or that ink's own `convertToProcess`. Separations Preview shows a reduced image's plates as the
-mean of the plate pixels each shown pixel covers. A file may name 64 plates, a plate file may be 1 GB, and the plates together may hold 512 MB of
+mean of the plate pixels each shown pixel covers. A file may name 64 plates, a plate file may be 1 GB, or larger where the free memory is known and holds it, and the plates together may hold 512 MB of
 ink amounts; a plate that can't be read is an error naming the plate, and nothing is placed. The plates go on the first
 plate's pixel grid, grown to hold every plate where it prints; a plate of another size or position is resampled onto
 it, and a file naming more than 64 plates is an error. `file.place.info` answers `plates` (the ink names) for a DCS file.

@@ -46,7 +46,7 @@ use self::paints::{FileInks, PaintStyle, SeriesStyles};
 use super::directives::holds_text_slot;
 use super::legacy_object::only_kept;
 use super::ops::FilePatterns;
-use super::types::{GRAPH_OPS, GRAPH_PATTERN_UNREAD, GRAPH_PLAIN, GRAPH_UNENDED, Kind, MAX_NODES};
+use super::types::{GRAPH_OPS, GRAPH_PATTERN_UNREAD, GRAPH_PLAIN, GRAPH_UNENDED, Kind};
 use super::{Affine, AppearanceItem, BlendMode, Node, NodeId, NodeKind, Paint, Reader, Rect, V, obj};
 use crate::ai_graph::{
     CATEGORIES, Edges, LEGEND, Line, MAX_CUSTOMIZATIONS, NEAR_DEFAULT, PerKind, Plot, SeriesInks, UNCLIPPED, VALUES, axis_edges, axis_rows,
@@ -1465,7 +1465,7 @@ impl<'a> Reader<'a> {
 
     /// `None` when `objects` are more than a graph design may have, or the file with them.
     fn design_room(&mut self, objects: usize) -> Option<()> {
-        let room = self.nodes.saturating_add(objects) <= MAX_NODES;
+        let room = self.nodes.saturating_add(objects) <= self.node_room.most;
         self.design_past_limit |= !room;
         (room && objects <= GraphDesign::MAX_NODES).then_some(())
     }

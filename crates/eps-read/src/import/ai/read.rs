@@ -526,10 +526,10 @@ impl<'a> Reader<'a> {
         r.finish_boxed()
     }
 
-    /// Whether the graph designs made took the room of other art: the data has more than [`MAX_NODES`]
-    /// objects with them, or art was left out for that limit that has room without them.
+    /// Whether the graph designs made took the room of other art: the data has more objects than are read
+    /// ([`types::NodeRoom`]) with them, or art was left out for that limit that has room without them.
     fn designs_cut_art(&self) -> bool {
-        self.design_objects > 0 && (self.nodes > MAX_NODES || self.refused_nodes <= MAX_NODES)
+        self.design_objects > 0 && (self.nodes > self.node_room.most || self.refused_nodes <= self.node_room.most)
     }
 
     /// The reader `new` gives, run over its data. When the graph designs it made took the room of other art
@@ -1022,6 +1022,8 @@ struct Reader<'a> {
     /// The images whose alpha channel became their opacity mask.
     alpha_masked: HashSet<NodeId>,
     nodes: usize,
+    /// How many `nodes` there may be.
+    node_room: types::NodeRoom,
     /// What layers that show have that this reader doesn't read (errors).
     unsupported: BTreeSet<String>,
     /// Operators the reader doesn't know on layers that show.
@@ -1185,7 +1187,7 @@ struct Reader<'a> {
     masked_looks: BTreeMap<NodeId, Node>,
     /// How much more the looks in `masked_looks`, those of copied objects included, and the looks of warped
     /// type with some of those put back in them, may hold in all, as a copy of each would count toward the
-    /// objects read ([`MAX_NODES`]).
+    /// objects read ([`types::NodeRoom`]).
     looks_room: usize,
     /// The drawn looks of parts of compound paths on the layers that came in with their appearance, by the
     /// parts' ids, for the compound path to be compared with when it ends ([`Reader::take_parts_look`]).
@@ -1465,12 +1467,12 @@ struct Reader<'a> {
     /// The design art made of those a graph has named, with how many objects it holds; `None` for a
     /// pattern that makes none.
     built_designs: HashMap<String, Option<(Arc<Node>, usize)>>,
-    /// Whether a graph's design was not made because the file's objects would be past [`MAX_NODES`].
+    /// Whether a graph's design was not made because the file's objects would be past [`types::NodeRoom::most`].
     design_past_limit: bool,
     /// The objects counted for the graph designs made.
     design_objects: usize,
     /// How many objects there would have been with art that was left out because they are past
-    /// [`MAX_NODES`], less those of the graph designs made before it, the fewest of all such art;
+    /// [`types::NodeRoom::most`], less those of the graph designs made before it, the fewest of all such art;
     /// `usize::MAX` when there was none.
     refused_nodes: usize,
     /// Graph designs aren't made: the graphs that use them come in as their art ([`Self::read_whole`]).
@@ -1605,6 +1607,7 @@ impl<'a> Reader<'a> {
         vectorcraft_text::register_envelope_ink();
         let mut doc = Document::new(1.0, 1.0);
         doc.layers.clear();
+        let node_room = types::NodeRoom::of(data.len());
         Self {
             lex: Lexer::new(data),
             stack: Vec::new(),
@@ -1660,6 +1663,7 @@ impl<'a> Reader<'a> {
             mask_tail: false,
             alpha_masked: HashSet::new(),
             nodes: 0,
+            node_room,
             unsupported: BTreeSet::new(),
             unknown: BTreeSet::new(),
             hidden_unread: BTreeSet::new(),
@@ -1715,7 +1719,7 @@ impl<'a> Reader<'a> {
             look_comparisons: super::brush::max_look_comparisons(),
             type_cut_work: containers::MAX_TYPE_CUT_WORK,
             member_looks: member_looks::MemberLooks::new(member_looks::MAX_WORK),
-            symbol_pdfs: art::SymbolPdfs::default(),
+            symbol_pdfs: art::SymbolPdfs::in_chunks(node_room.chunks),
             placed_parts: Some(placed_pdf::PlacedParts::default()),
             copy_checks: super::CopyChecks::ALL,
             move_checks: super::MAX_MOVE_CHECKS,
@@ -1728,7 +1732,7 @@ impl<'a> Reader<'a> {
             dashed_type: Vec::new(),
             masked_looks: BTreeMap::new(),
             #[cfg(not(test))]
-            looks_room: types::MAX_NODES,
+            looks_room: node_room.most,
             #[cfg(test)]
             looks_room: ops::LOOKS_LIMIT.get(),
             part_looks: BTreeMap::new(),
@@ -1744,7 +1748,7 @@ impl<'a> Reader<'a> {
             compound_groups: HashSet::new(),
             text_looks: HashMap::new(),
             type_left_plain: HashMap::new(),
-            type_beside: types::MAX_NODES,
+            type_beside: node_room.most,
             kept_type: HashSet::new(),
             pen_samples: HashSet::new(),
             turned: None,

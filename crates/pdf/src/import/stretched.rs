@@ -3,7 +3,7 @@
 //! its outline, filled, unless a stroke of one weight draws the same
 //! ([`vectorcraft_doc::stroke_geometry::stretched`]).
 
-use vectorcraft_doc::stroke_geometry::stretched::{FileLine, LINE_OUTLINE, MAX_OUTLINE, MAX_OUTLINED, MEAN_WEIGHTS, stretch};
+use vectorcraft_doc::stroke_geometry::stretched::{FileLine, LINE_OUTLINE, MAX_OUTLINE, MEAN_WEIGHTS, stretch};
 
 use super::state::{Builder, line_cap, mean_scale, stroke_layer};
 use super::{Affine, Appearance, AppearanceItem, Arc, BezPath, FillLayer, Node, Paint, PathData, StrokeLayer, StrokeProps};
@@ -58,7 +58,8 @@ impl Builder<'_> {
         }
         if self.line_outlines {
             let k = line.outline_scale();
-            if self.outlined < MAX_OUTLINED
+            let fits = self.outlines_fit();
+            if fits.is_ok()
                 && line.width.is_finite()
                 && let Some((outline, work)) = line.outline(bp, stroke_layer(Paint::None, 1.0, p, (k, k), false), true)
             {
@@ -72,7 +73,7 @@ impl Builder<'_> {
                     return DrawnLine::Outline(outline);
                 }
             }
-            self.warn(MEAN_WEIGHTS);
+            self.warn(fits.err().unwrap_or(MEAN_WEIGHTS));
         }
         DrawnLine::Stroke((line.mean(), line.mean()))
     }

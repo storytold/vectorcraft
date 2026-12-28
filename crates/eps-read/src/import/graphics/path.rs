@@ -2,11 +2,11 @@ use super::paint::{Ends, Part, ends_key, part_of, polygon, shading_extent};
 use super::state::{GState, ccw_turn, turn};
 use super::{
     Affine, Appearance, AppearanceItem, Arc, BezPath, Clip, Dash, FillLayer, FillRule, HAIRLINE, Interp, Key, LineJoin, MAX_GSAVE, MAX_NEST,
-    MAX_OUTLINED, MAX_PATH, MEAN_WEIGHTS, Node, NodeId, Obj, Op, OpacityMask, Paint, PathData, PathEl, Point, PsError, Rect, Res, Shape, StrokeLayer,
-    Unsure, Vec2, deep_clips, ps_err,
+    MAX_PATH, Node, NodeId, Obj, Op, OpacityMask, Paint, PathData, PathEl, Point, PsError, Rect, Res, Shape, StrokeLayer, Unsure, Vec2, deep_clips,
+    ps_err,
 };
 use vectorcraft_doc::miter_limit_in_range;
-use vectorcraft_doc::stroke_geometry::stretched::FileLine;
+use vectorcraft_doc::stroke_geometry::stretched::{FileLine, MEAN_WEIGHTS};
 
 /// Work a point of the area a shading paints costs against the operation budget, to find it or to
 /// keep a clip of it.
@@ -358,7 +358,8 @@ impl Interp<'_> {
         let (weight, dashes) = match line.one_weight(&bp) {
             Some(scales) => scales,
             None => {
-                if self.out.outlined < MAX_OUTLINED
+                let fits = self.out.outlines_fit();
+                if fits.is_ok()
                     && let Some(outline) = self.outline_within_limits(&bp)?
                 {
                     let points = outline.elements().len();
@@ -381,7 +382,7 @@ impl Interp<'_> {
                         return Ok(());
                     }
                 }
-                self.out.warn(MEAN_WEIGHTS);
+                self.out.warn(fits.err().unwrap_or(MEAN_WEIGHTS));
                 (self.scale(), self.scale())
             }
         };
