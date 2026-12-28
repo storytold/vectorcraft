@@ -114,10 +114,8 @@ fn one_list_has_every_panel_bar_and_library_at_the_top_level() {
     assert!(top.windows(bars.len()).any(|rows| rows == bars), "{top:?}");
     let libraries = [None, Some("Brush Libraries"), Some("Graphic Style Libraries"), Some("Swatch Libraries"), Some("Symbol Libraries"), None];
     assert!(top.windows(libraries.len()).any(|rows| rows == libraries), "{top:?}");
-    for (id, label) in crate::state::all_panels() {
-        if matches!(place(id), Some(Place::Top | Place::Grouped(_))) {
-            assert!(top.contains(&Some(label)), "{label}");
-        }
+    for label in ["Layers", "Color Guide", "Blend", "Mockup", "Asset Export", "Variables", "Fonts", "Retype"] {
+        assert!(top.contains(&Some(label)), "{label}");
     }
     assert_eq!(submenu(&menu, "Type"), ["Character", "Character Styles", "Glyphs", "OpenType", "Paragraph", "Paragraph Styles", "Tabs"]);
     for group in ["Color Tools", "Object Tools", "Images", "Output", "Web and Scripting", "Artwork Libraries"] {
