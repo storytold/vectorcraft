@@ -2653,7 +2653,12 @@ fn flat_fill<'a>(c: &mut Composer<'a>, elems: &'a [Elem], got: &Composited, spot
     let Some((ink, amount)) = inked.next() else { return Filled::Paint(process) };
     if inked.next().is_some() {
         // Only an image can hold more than one spot ink.
-        return if spots.images { Filled::Complex } else { Filled::Mixed(process) };
+        return match c.top {
+            _ if spots.images => Filled::Complex,
+            // An overprinting paint stays in its own ink where the inks can't print together.
+            Some(f) if f.keeps_its_ink() => Filled::Paint(fill(f.paint.clone(), f.overprint)),
+            _ => Filled::Mixed(process),
+        };
     }
     let name = &spots.names[ink];
     let Some(solid) = spots.color(name) else { return Filled::Mixed(process) };

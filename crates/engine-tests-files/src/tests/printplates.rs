@@ -501,8 +501,8 @@ fn a_flattened_page_keeps_spot_art_in_its_ink() {
 }
 
 /// Art that overprints keeps the inks below it on a page that is flattened for see-through art
-/// elsewhere: a spot ink, process inks, black, a stroke, type and a pattern. Art that doesn't overprint
-/// knocks out, and so does white with Discard White Overprint.
+/// elsewhere: a spot ink, cyan, black and a pattern. Art that doesn't overprint knocks out, and so does
+/// white with Discard White Overprint.
 #[test]
 fn a_flattened_page_keeps_the_ink_under_overprinting_art() {
     let cyan = || json!({"color": {"c": 100, "m": 0, "y": 0, "k": 0}});
@@ -535,6 +535,28 @@ fn a_flattened_page_keeps_the_ink_under_overprinting_art() {
                 ((190, 10), &[("Yellow", 100)]),
             ],
         );
+    }
+}
+
+/// Overprinting art over see-through art leaves as much ink as that shows, and see-through art that
+/// overprints leaves the ink below it whole.
+#[test]
+fn overprints_keep_the_ink_below_them_where_the_art_is_see_through() {
+    let cyan = || json!({"color": {"c": 100, "m": 0, "y": 0, "k": 0}});
+    let mut s = session();
+    square(&mut s, 20.0, 100.0, cyan());
+    run(&mut s, "transparency.set", json!({"opacity": 50}));
+    let id = square(&mut s, 60.0, 100.0, black());
+    run(&mut s, "object.setOverprint", json!({"ids": [id], "fill": true}));
+    check_composite(&mut s, &[((40, 40), &[("Cyan", 50)]), ((90, 90), &[("Cyan", 50), ("Black", 100)]), ((140, 140), &[("Black", 100)])]);
+
+    for (fill, ink) in [(cyan(), "Cyan"), (red_ink(), "Red Ink")] {
+        let mut s = session();
+        square(&mut s, 20.0, 100.0, json!({"color": {"c": 0, "m": 0, "y": 100, "k": 0}}));
+        let id = square(&mut s, 60.0, 100.0, fill);
+        run(&mut s, "object.setOverprint", json!({"ids": [id], "fill": true}));
+        run(&mut s, "transparency.set", json!({"ids": [id], "opacity": 50}));
+        check_composite(&mut s, &[((40, 40), &[("Yellow", 100)]), ((90, 90), &[("Yellow", 100), (ink, 50)]), ((140, 140), &[(ink, 50)])]);
     }
 }
 

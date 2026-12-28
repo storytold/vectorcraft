@@ -251,7 +251,7 @@ impl FlattenOptions {
     /// Discard White Overprint for the overprints that art of `d` flattens with
     /// ([`Self::prints_overprints`]); `None` where they are not composited.
     pub(super) fn composited_overprints(&self, d: &Document) -> Option<DiscardWhite> {
-        (self.prints_overprints && self.preserve_overprints && !self.plate && d.color_mode == vectorcraft_doc::ColorMode::Cmyk)
+        (self.prints_overprints && self.preserve_overprints && !self.plate && !self.process_mixes && d.color_mode == vectorcraft_doc::ColorMode::Cmyk)
             .then(|| DiscardWhite::printing(d, |ink| !self.converted_spots.contains(ink)))
     }
 

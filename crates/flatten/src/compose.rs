@@ -271,6 +271,11 @@ impl Fill {
             && k.is_none_or(|k| near(ramps[1].at(t)[0], k))
     }
 
+    /// Whether it is an opaque solid paint that leaves the inks below it.
+    pub(super) fn keeps_its_ink(&self) -> bool {
+        self.leaves_inks && self.covers() && matches!(self.paint, Paint::Solid { .. })
+    }
+
     /// Whether nothing under it affects the colors it composites.
     fn covers(&self) -> bool {
         self.opacity >= 1.0
@@ -1035,7 +1040,8 @@ impl Builder<'_> {
             knockout_shape: n.knockout_shape,
             masked: masked(n) && warp_piece.is_none(),
             warp_piece,
-            blends: n.blends_through(),
+            // An overprint inside reaches the art below it as blending does.
+            blends: n.blends_through() || (self.overprints.is_some() && n.blend == BlendMode::Normal && n.has_overprint()),
             pass_through: n.passes_knockout_through(),
             shapes: start..self.shapes.len(),
             body,
@@ -1766,10 +1772,11 @@ impl<'a> Composer<'a> {
             Body::Fills { shape, fills } if self.inside(*shape) => fills.iter().fold(b, |acc, f| {
                 self.top = Some(f);
                 let ([mut r, mut g, mut b], a) = self.color(f);
-                if f.leaves_inks && acc[3] > 0.0 {
-                    // A channel at 1 is an ink it has none of.
+                if f.leaves_inks {
+                    // A channel at 1 is an ink it has none of: it prints as much of it as is there, over
+                    // the paper that see-through art below lets through.
                     for (ink, below) in [&mut r, &mut g, &mut b].into_iter().zip(acc) {
-                        *ink = if *ink >= 1.0 - NO_TRACE { below } else { *ink };
+                        *ink = if *ink >= 1.0 - NO_TRACE { 1.0 - acc[3] * (1.0 - below) } else { *ink };
                     }
                 }
                 composite(f.blend, acc, [r, g, b, a])
