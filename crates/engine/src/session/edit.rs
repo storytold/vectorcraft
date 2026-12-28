@@ -2848,7 +2848,7 @@ impl Session {
     /// The Type tool's place in threaded type as byte positions in its story without the preview, while an interaction
     /// the tool did not begin is open: the positions kept after the last preview while the tool still holds the place
     /// it held then, else the tool's place measured in the document on show, where the keys moved it.
-    pub(crate) fn preview_text_place(&self) -> Option<TextPlace> {
+    pub fn preview_text_place(&self) -> Option<(NodeId, usize, usize)> {
         if self.in_tool_actions {
             return None;
         }
@@ -2934,6 +2934,24 @@ impl Session {
         if let Some(place) = story.and_then(|story| Some(self.text_frame_bytes(&self.active()?.doc, story, TextAffinity::Current)?.0)) {
             self.put_tool_text_place(place);
         }
+    }
+
+    /// The frame and offsets of the story positions `story` ([`Self::preview_text_place`]) in the document on show, when
+    /// one frame the Type tool may edit holds them all.
+    pub fn text_place_on_show(&self, story: (NodeId, usize, usize)) -> Option<(NodeId, usize, usize)> {
+        let (place, whole) = self.text_frame_bytes(&self.active()?.doc, story, TextAffinity::Current)?;
+        whole.then_some(place)
+    }
+
+    /// Moves the Type tool's place to the story positions `story` in the document on show, for an edit of those
+    /// characters after a preview that moved them is kept. Returns false and leaves the tool as it is when
+    /// [`Self::text_place_on_show`] finds no frame for them.
+    pub fn move_text_place_to_story(&mut self, story: (NodeId, usize, usize)) -> bool {
+        let place = self.text_place_on_show(story);
+        if let Some(place) = place {
+            self.put_tool_text_place(place);
+        }
+        place.is_some()
     }
 
     /// Keep `story`, the place [`Self::preview_text_place`] gave before a preview, with the place the tool holds after it.

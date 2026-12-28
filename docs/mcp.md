@@ -28590,7 +28590,8 @@ off.
 
 After Alternates for Current Selection, the Glyphs panel's Show menu and panel menu list the OpenType categories the
 browsed font has, and choosing one shows the glyphs its features give: characters first, then glyphs no character maps,
-which a double-click applies to the selected character as Entire Font does. `text.glyphCategories {family, style?}`
+which a double-click applies to the selected character or inserts as Entire Font does (see
+[Glyphs that no character maps](#glyphs-that-no-character-maps)). `text.glyphCategories {family, style?}`
 lists them: `{family, style, categories: [{id, name?, glyphs: [glyph id]}]}`, from the single, alternate, multiple and
 ligature substitutions of the font's `GSUB` features, each glyph once, in this order: `ligatures` (`liga`, `dlig`,
 `hlig`), `swashes` (`swsh`, `cswh`), `stylisticAlternates` (`salt`), `ss01` to `ss20`, `smallCaps` (`smcp`, `c2sc`),
@@ -28642,6 +28643,34 @@ its own glyph (`text.setRangeStyle` takes it; any other value is refused). It is
 ```json
 {"name":"run_command","arguments":{"command":"text.setRangeStyle","params":{"id":7,"start":4,"end":6,"features":["salt=2"]}}}
 {"name":"run_command","arguments":{"command":"text.setRangeStyle","params":{"id":7,"start":4,"end":6,"featureChanges":["-salt"]}}}
+```
+
+### Glyphs that no character maps
+
+With the Type tool in a text, a double-click in the Glyphs panel's Show › Entire Font, or in an OpenType category, also
+inserts a glyph that no character maps, in the font the panel shows, as one `text.editRange` and one undo step:
+
+- A glyph that a ligature gives goes in as the characters of the ligature, at the caret or over the selected characters:
+  `/m5` for a glyph that the font draws for a slash, an m and a 5. The tooltip shows the first spelling tried. When the glyph is
+  not drawn with the features of the text there, the ligature's feature is turned on for the inserted characters, and All
+  Caps, Small Caps, the numeral system and alternate features that keep it from being drawn are turned off for them.
+- At a caret, a glyph that is a form of one letter (`A.salt`, a small capital) goes in as that letter, drawn with the
+  glyph. A form for one place in a word (`init`, `medi`, `fina`, `isol`) is not inserted.
+- At a caret, any other glyph goes in as U+FFFD, the replacement character, with a glyph choice. Copied text and Find
+  have U+FFFD in its place, and so does the text when the font is missing. A double-click with the U+FFFD selected
+  replaces it.
+
+A glyph that is an alternate of the selected character, or of the character before the caret, is applied to that
+character instead, unless the character is drawn with it already and nothing is selected. When the characters around the
+caret or their style keep the glyph from being drawn, the status says so and the text stays as it is.
+
+An agent inserts a ligature's glyph with `text.editRange` too, as the ligature's characters with its feature in the
+style's `features` (`"features":["dlig"]`), so that copied text and Find keep the characters. For a glyph that goes in as
+U+FFFD, the run's style has the glyph choice. `font` is the face's PostScript
+name and `version` its version string. `text.getRange` gives the whole style of the text there. The character is drawn in that font also when the font has no glyph for U+FFFD:
+
+```json
+{"name":"run_command","arguments":{"command":"text.editRange","params":{"id":7,"start":4,"end":4,"runs":[{"text":"\ufffd","style":{"font_family":"Example Sans","font_style":"Regular","size":24,"fill":{"type":"solid","color":{"model":"gray","k":1}},"glyphAlternate":{"ch":"\ufffd","gid":812,"font":"ExampleSans-Regular","version":"Version 1.000"}}}]}}}
 ```
 
 ### Ligatures and contextual forms
