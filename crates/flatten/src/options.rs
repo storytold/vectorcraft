@@ -124,6 +124,12 @@ pub struct FlattenOptions {
     /// alone. Not a preset option.
     #[serde(skip)]
     pub process_mixes: bool,
+    /// Flattening for a file that is printed or exported with [`Self::preserve_overprints`]: in a CMYK
+    /// document, art that overprints leaves the ink of the art it flattens with where it has none of
+    /// that ink, as [`vectorcraft_doc::overprint`] shows it. Off for Object › Flatten Transparency,
+    /// which keeps the look of the canvas. Not a preset option.
+    #[serde(skip)]
+    pub prints_overprints: bool,
     /// The output discards the overprints that [`Self::preserve_overprints`] would keep, which is
     /// off then: art in spot inks stays in them all the same. Not a preset option.
     #[serde(skip)]
@@ -227,6 +233,7 @@ impl FlattenOptions {
             ink_images: false,
             process_images: false,
             process_mixes: false,
+            prints_overprints: false,
             discards_overprints: false,
             converts_spots: false,
             keeps_colorize: false,
@@ -239,6 +246,13 @@ impl FlattenOptions {
             whole_effects: false,
             plate: false,
         }
+    }
+
+    /// Discard White Overprint for the overprints that art of `d` flattens with
+    /// ([`Self::prints_overprints`]); `None` where they are not composited.
+    pub(super) fn composited_overprints(&self, d: &Document) -> Option<DiscardWhite> {
+        (self.prints_overprints && self.preserve_overprints && !self.plate && d.color_mode == vectorcraft_doc::ColorMode::Cmyk)
+            .then(|| DiscardWhite::printing(d, |ink| !self.converted_spots.contains(ink)))
     }
 
     /// The built-in presets, finest first.

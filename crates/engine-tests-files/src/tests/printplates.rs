@@ -500,6 +500,44 @@ fn a_flattened_page_keeps_spot_art_in_its_ink() {
     check_composite(&mut s, &[((70, 70), &[("Red Ink", 100)]), ((180, 20), &[])]);
 }
 
+/// Art that overprints keeps the inks below it on a page that is flattened for see-through art
+/// elsewhere: a spot ink, process inks, black, a stroke, type and a pattern. Art that doesn't overprint
+/// knocks out, and so does white with Discard White Overprint.
+#[test]
+fn a_flattened_page_keeps_the_ink_under_overprinting_art() {
+    let cyan = || json!({"color": {"c": 100, "m": 0, "y": 0, "k": 0}});
+    for overprint in [true, false] {
+        let mut s = session();
+        let tile = square(&mut s, 0.0, 10.0, red_ink());
+        run(&mut s, "object.pattern.make", json!({"name": "Tile", "edit": false}));
+        run(&mut s, "select.set", json!({"ids": [tile]}));
+        run(&mut s, "edit.clear", json!({}));
+        square(&mut s, 0.0, 200.0, json!({"color": {"c": 0, "m": 0, "y": 100, "k": 0}}));
+        let white = json!({"color": {"c": 0, "m": 0, "y": 0, "k": 0}});
+        let fills = [red_ink(), cyan(), black(), json!({"swatch": "Tile"}), white];
+        for (x, fill) in [5.0, 35.0, 65.0, 95.0, 125.0].into_iter().zip(fills) {
+            let id = square(&mut s, x, 25.0, fill);
+            run(&mut s, "object.setOverprint", json!({"ids": [id], "fill": overprint}));
+        }
+        // See-through, and apart from the others.
+        square(&mut s, 160.0, 30.0, black());
+        run(&mut s, "transparency.set", json!({"opacity": 50}));
+        let below = if overprint { 100 } else { 0 };
+        check_composite(
+            &mut s,
+            &[
+                ((17, 17), &[("Red Ink", 100), ("Yellow", below)]),
+                ((47, 47), &[("Cyan", 100), ("Yellow", below)]),
+                ((77, 77), &[("Black", 100), ("Yellow", below)]),
+                ((107, 107), &[("Red Ink", 100), ("Yellow", below)]),
+                ((137, 137), &[]),
+                ((175, 175), &[("Black", 50), ("Yellow", 50)]),
+                ((190, 10), &[("Yellow", 100)]),
+            ],
+        );
+    }
+}
+
 /// A fade to transparent and an opacity mask keep a flattened page's spot art on the plate it has
 /// with live transparency.
 #[test]

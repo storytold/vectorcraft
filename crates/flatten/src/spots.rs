@@ -73,6 +73,14 @@ impl FlattenedSpots {
         let spots = Spots { inks, shared, symbols, patterns, needs_plates: false, overprints: None, image_plates: true };
         if kept { FlattenedSpots::Kept(spots) } else { FlattenedSpots::Process(spots) }
     }
+
+    /// These inks with plates that show the overprints of the art, as [`Spots::overprints`] says.
+    pub fn overprinting(mut self, overprints: Option<DiscardWhite>) -> Self {
+        if let Self::Kept(spots) | Self::Process(spots) = &mut self {
+            spots.overprints = overprints;
+        }
+        self
+    }
 }
 
 /// Whether `a` and `b` are the private names ([`Document::private_placed_swatches`]) of one spot ink
@@ -280,7 +288,8 @@ impl Spots {
                     !shown.iter().all(|p| discard_white.discards(p))
                         && match ink {
                             Some(ink) => place == Place::Image || !shown.iter().any(|p| solid_in_ink(p, ink)),
-                            None => shown.iter().all(|p| no_process_ink(d, p, discard_white)),
+                            // Flattened art holds what it covers, so its process inks print over those below.
+                            None => self.image_plates || shown.iter().all(|p| no_process_ink(d, p, discard_white)),
                         }
                 });
             }

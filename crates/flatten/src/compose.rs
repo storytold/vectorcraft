@@ -5,6 +5,7 @@ use vectorcraft_color::gradient::Ramp;
 use vectorcraft_color::swatch::REGISTRATION;
 use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop};
 use vectorcraft_doc::inks::{spot_color, swatch_ink};
+use vectorcraft_doc::overprint::DiscardWhite;
 
 use crate::spots::stops_need_color_mix;
 
@@ -49,6 +50,8 @@ pub struct Fill {
     blend: BlendMode,
     pub paint: Paint,
     pub overprint: bool,
+    /// Whether it leaves the inks below it that it has none of ([`Builder::overprints`]).
+    leaves_inks: bool,
     /// A gradient fill's colors and opacity in each of [`Self::planes`], mixed as the renderer
     /// mixes them: its expanded stops turned into the plane, then mixed linearly.
     ramp: Option<Box<[Ramp; 2]>>,
@@ -505,6 +508,9 @@ pub(super) struct Builder<'a> {
     pub(super) cmyk: bool,
     /// The pixels the art's effects run on.
     pub(super) grid: effects::PixelGrid,
+    /// Set where overprinting fills leave the inks below them that they have none of: they knock out
+    /// where it discards their white.
+    pub(super) overprints: Option<DiscardWhite>,
     /// The spot inks the group keeps; `None` when it composites them as process colors.
     pub(super) spots: Option<SpotInks<'a>>,
 }
@@ -944,6 +950,10 @@ impl Builder<'_> {
                     let one_ramp = shown().filter(|i| matches!(i.paint(), Paint::Gradient(g) if ramps(g))).count() == 1;
                     let mut ramp = None;
                     let mut fills = vec![];
+                    let discard_white = self.overprints.clone();
+                    let leaves_inks = |i: &vectorcraft_doc::AppearanceItem| {
+                        i.overprint() && i.blend() == BlendMode::Normal && discard_white.as_ref().is_some_and(|d| !d.discards(i.paint()))
+                    };
                     for item in shown() {
                         let fill = |planes, ramp, plates| Fill {
                             planes,
@@ -951,6 +961,7 @@ impl Builder<'_> {
                             blend: item.blend(),
                             paint: item.paint().clone(),
                             overprint: item.overprint(),
+                            leaves_inks: leaves_inks(item),
                             ramp,
                             plates,
                         };
@@ -1601,6 +1612,9 @@ impl Builder<'_> {
     }
 }
 
+/// Less of an ink than this, of 1, is a rounding error in a color that has none of it.
+const NO_TRACE: f32 = 1e-5;
+
 fn premul(p: Px) -> Px {
     [p[0] * p[3], p[1] * p[3], p[2] * p[3], p[3]]
 }
@@ -1751,7 +1765,13 @@ impl<'a> Composer<'a> {
         match &e.body {
             Body::Fills { shape, fills } if self.inside(*shape) => fills.iter().fold(b, |acc, f| {
                 self.top = Some(f);
-                let ([r, g, b], a) = self.color(f);
+                let ([mut r, mut g, mut b], a) = self.color(f);
+                if f.leaves_inks && acc[3] > 0.0 {
+                    // A channel at 1 is an ink it has none of.
+                    for (ink, below) in [&mut r, &mut g, &mut b].into_iter().zip(acc) {
+                        *ink = if *ink >= 1.0 - NO_TRACE { below } else { *ink };
+                    }
+                }
                 composite(f.blend, acc, [r, g, b, a])
             }),
             Body::Group { clip, children } if clip.is_none_or(|c| self.inside(c)) => {
