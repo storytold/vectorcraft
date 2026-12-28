@@ -49,7 +49,7 @@ impl FontDb {
     /// Same scan paths as [`FontDb::global`] (platform lister and font folders), for tests.
     #[cfg(test)]
     pub(crate) fn for_system_scan_test() -> Self {
-        Self::new(system_catalog())
+        Self::system()
     }
 
     /// A database whose catalog scans the platform folders of `env` and reads the files `lister`
@@ -57,6 +57,13 @@ impl FontDb {
     #[cfg(test)]
     pub(crate) fn for_platform_lister_test(env: FontEnv, lister: craft::font_catalog::Lister, complete: bool) -> Self {
         Self::new(with_platform_lister(Catalog::new(env).with_font_service(false), lister, complete))
+    }
+
+    fn system() -> Self {
+        let db = Self::new(system_catalog());
+        #[cfg(not(target_arch = "wasm32"))]
+        let db = Self { follows_app_dirs: true, ..db };
+        db
     }
 
     fn new(catalog: Catalog) -> Self {
@@ -69,6 +76,8 @@ impl FontDb {
             images: Mutex::new(GlyphCache::default()),
             colours: Mutex::new(GlyphCache::default()),
             catalog: Arc::new(catalog),
+            #[cfg(not(target_arch = "wasm32"))]
+            follows_app_dirs: false,
             file_faces: RwLock::new(super::FileFaces::default()),
             canonical_cache: Mutex::new(CanonicalNames::new()),
             #[cfg(not(target_arch = "wasm32"))]
@@ -114,7 +123,7 @@ impl FontDb {
     /// first time a lookup by family name needs them (or ahead of time by
     /// [`FontDb::scan_in_background`]).
     pub fn global() -> &'static FontDb {
-        GLOBAL.get_or_init(|| FontDb::new(system_catalog()))
+        GLOBAL.get_or_init(Self::system)
     }
 
     /// [`FontDb::global`] when it has been made, without making it.
@@ -130,6 +139,10 @@ impl FontDb {
     /// font pickers list them.
     pub fn catalog(&self) -> &Arc<Catalog> {
         self.load_bundled();
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.follows_app_dirs && !self.catalog.is_ready() {
+            super::dirs::refresh_app_dirs(&self.catalog);
+        }
         &self.catalog
     }
 
@@ -522,6 +535,9 @@ impl FontDb {
         // The first scan, or a rescan once it is done (never both at once). The count is of the installed faces: the
         // catalog's less the bundled faces no installed file also has.
         let catalog = self.catalog();
+        if self.follows_app_dirs {
+            super::dirs::refresh_app_dirs(catalog);
+        }
         let cataloged = catalog.rescan();
         let bundled_only = catalog.faces().iter().filter(|f| f.source == Source::Bundled && catalog.versions(f).len() == 1).count();
         let n = cataloged.saturating_sub(bundled_only);
@@ -575,6 +591,7 @@ impl FontDb {
             let mut sys = self.sys.lock().unwrap_or_else(|e| e.into_inner());
             sys.scans = sys.scans.wrapping_add(1);
             sys.misses.clear();
+            sys.coverage.retain(|path, _| installed.contains(path));
             sys.file_searches = 0;
         }
         self.changed();

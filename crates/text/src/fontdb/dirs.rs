@@ -96,7 +96,7 @@ pub(crate) fn uses_font_service() -> bool {
 }
 
 /// The catalog of [`FontDb::global`]: the platform's font folders, the platform's font service
-/// ([`uses_font_service`]), the font store, VectorCraft's own folders ([`app_dirs`]) and the files
+/// ([`uses_font_service`]), the font store, VectorCraft's own folders and the files
 /// [`set_platform_font_files`] lists. On Windows the scan reads the fonts the registry lists, and
 /// the change check compares them, also when the font service is off ([`Catalog::with_registry`]).
 /// On macOS, font lists leave out the fonts in the font folders that the lister leaves out
@@ -106,7 +106,8 @@ pub(super) fn system_catalog() -> Catalog {
     let service = uses_font_service();
     let catalog = Catalog::new(FontEnv::from_process()).with_font_service(service).with_registry(true);
     let catalog = with_platform_lister(catalog, Arc::new(platform_font_files), lister_hides_unlisted(service));
-    catalog.set_app_dirs(app_dirs());
+    #[cfg(not(target_arch = "wasm32"))]
+    refresh_app_dirs(&catalog);
     catalog
 }
 
@@ -141,20 +142,34 @@ fn lister_hides_unlisted(service: bool) -> bool {
     cfg!(target_os = "macos") && !service
 }
 
-/// The folders VectorCraft adds to the platform's: its own Fonts folder ([`set_app_font_dir`]),
-/// then the user's ([`set_user_font_dirs`]).
-fn app_dirs() -> Vec<PathBuf> {
-    app_font_dir().map(Path::to_path_buf).into_iter().chain(user_font_dirs()).collect()
-}
-
-/// Hands [`app_dirs`] and [`confined_font_dirs`] to [`FontDb::global`]'s catalog when it has been
+/// Hands the current folders to [`FontDb::global`]'s catalog when it has been
 /// made; one made later reads them itself. Its next check for installed fonts
 /// ([`FontDb::installed_fonts_changed`]) reports the change.
 #[cfg(not(target_arch = "wasm32"))]
 fn follow_app_dirs() {
     if let Some(db) = super::FontDb::global_if_made() {
-        db.catalog.set_app_dirs(app_dirs());
-        db.catalog.set_confined_dirs(confined_font_dirs());
+        refresh_app_dirs(&db.catalog);
+    }
+}
+
+/// Do not give a scanner a configured path whose current target differs from
+/// the root authorized at registration. The catalog must still verify each
+/// file as it opens it, since a folder may change during its walk.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn refresh_app_dirs(catalog: &Catalog) {
+    let dirs = USER_FONT_DIRS.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let roots = dirs.for_scan();
+    catalog.set_confined_dirs(if dirs.confined.is_some() { roots.clone() } else { Vec::new() });
+    catalog.set_app_dirs(app_font_dir().map(Path::to_path_buf).into_iter().chain(roots).collect());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl UserDirs {
+    fn for_scan(&self) -> Vec<PathBuf> {
+        match &self.confined {
+            Some(roots) => roots.iter().filter(|root| root.canonicalize().as_ref().ok() == Some(*root)).cloned().collect(),
+            None => self.chosen.clone(),
+        }
     }
 }
 
@@ -308,7 +323,8 @@ pub fn system_font_dirs() -> Vec<PathBuf> {
     let mut dirs = font_dirs(&FontEnv::from_process());
     dirs.extend(app_font_dir().map(Path::to_path_buf));
     dirs.extend(bounded_platform_files(platform_font_files()));
-    dirs.extend(user_font_dirs());
+    #[cfg(not(target_arch = "wasm32"))]
+    dirs.extend(USER_FONT_DIRS.read().unwrap_or_else(std::sync::PoisonError::into_inner).for_scan());
     dirs
 }
 
@@ -334,14 +350,28 @@ mod open_tests {
         set_user_font_dirs_confined(vec![inside.clone()], true);
         let opened = |p: std::path::PathBuf| open_font_file(&p).is_ok();
         let results = (opened(inside.join("ok.ttf")), opened(inside.join("file.ttf")), opened(inside.join("dir/secret.ttf")));
+        use kurbo::Shape;
+        let info = crate::FileFontInfo { family: "Outside confined folder".into(), style: "Regular".into(), ..Default::default() };
+        let glyph = crate::FileGlyph { ch: 'a', outline: kurbo::Rect::new(0.0, 0.0, 500.0, 700.0).to_path(0.1), advance: 600.0 };
+        std::fs::write(outside.join("escaped.ttf"), crate::build_file_font(&info, &[glyph]).unwrap()).unwrap();
         let saved = root.join("saved");
         std::fs::rename(&inside, &saved).unwrap();
         std::os::unix::fs::symlink(&outside, &inside).unwrap();
         let replaced = opened(inside.join("secret.ttf"));
+        let scan_after_replacement = USER_FONT_DIRS.read().unwrap().for_scan();
+        // The scanner opens files independently of open_font_file. Do not
+        // authorize an outside font by giving the catalog the replaced path.
+        let catalog = Catalog::new(FontEnv { os: craft::font_catalog::Os::None, ..FontEnv::default() }).with_font_service(false);
+        refresh_app_dirs(&catalog);
+        catalog.rescan();
+        let escaped =
+            catalog.faces().iter().flat_map(|face| catalog.versions(face)).filter_map(|face| face.path).any(|path| path.ends_with("escaped.ttf"));
         std::fs::remove_file(&inside).unwrap();
         std::fs::rename(saved, &inside).unwrap();
         set_user_font_dirs_confined(vec![], false);
         assert!(!replaced);
+        assert!(scan_after_replacement.is_empty());
+        assert!(!escaped);
         // Not confined, a link is followed as it always was.
         let free = opened(inside.join("file.ttf"));
         let _ = std::fs::remove_dir_all(&root);

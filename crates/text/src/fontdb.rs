@@ -111,6 +111,8 @@ pub struct FontDb {
     /// never depends on what ran before them. The first lookup registers the bundled faces,
     /// read from the binary in place.
     catalog: Arc<Catalog>,
+    #[cfg(not(target_arch = "wasm32"))]
+    follows_app_dirs: bool,
     /// Fonts files carried for their type ([`vectorcraft_doc::FileFonts`]): apart from the faces,
     /// so no family name, font menu, fallback or PostScript name lookup finds them.
     pub(super) file_faces: RwLock<FileFaces>,
@@ -261,6 +263,9 @@ mod alias_tests {
         assert!(!db.system_fallback('\u{E201}'));
         assert_eq!(db.sys.lock().unwrap().coverage_reads, read);
         assert!(held >= 1 && db.sys.lock().unwrap().coverage.len() == held, "the coverage was kept");
+        std::fs::remove_file(dir.join("Pua.ttf")).unwrap();
+        db.load_system_fonts();
+        assert!(db.sys.lock().unwrap().coverage.is_empty());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
