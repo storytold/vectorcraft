@@ -3304,7 +3304,7 @@ warning when its file is outside the automation read roots. Type drawn in a font
 written as outlines with a warning, since viewers can't find that font by name. With `embedFonts: true` it is
 written as type in an installed font is, with its font embedded, unless the font's license forbids embedding or
 subsetting (the document has only the glyphs the file shows, not the whole font), the type uses color glyphs, ligatures or combined characters, or `profile` is
-`tiny12`; the warning then names the reason. Some right-to-left and mixed-direction type is written as outlines with
+`tiny12`; the warning then names the reason, and the font when its license is the reason. Some right-to-left and mixed-direction type is written as outlines with
 `embedFonts: true` only (Character Direction, below, lists it). Type that is written as outlines anyway (vertical type, small caps,
 `outlineText`) gives no warning about the font. Type names its faces by numeric `font-weight` (600 for Semibold and for a Japanese face's W6, 300 for
 Light, `bold` for 700), embedded or not. When another face of the family fits the weight, slant and width as well or
@@ -4053,7 +4053,8 @@ clipping path, opacity, blending mode and opacity mask of the groups it was in, 
 Layers look different when they draw an object the page doesn't (or miss one it draws), and, for an EPS whose page
 is the box of its art, when they print art outside it. Live type on the page that the layers have as outlines is not such a
 difference when everything on the layers was read and none of their own type shows: the outlines stay outlines, and a
-warning counts the page's text objects they stand for. When the PDF
+warning counts the page's text objects they stand for. Paths that a live Transform, distort or warp effect can move, and
+paths whose outline is outside the clipping path around them, are not such outlines. When the PDF
 content of a `.ai` has a page for each artboard, the layers are compared with each page on its artboard, until the
 pages compared take 8,388,608 pixels at the comparison's scale (about 67 letter-size pages, or 4 when the PDF content
 is only images) or number 128; when it has pages for some of the artboards, or its pages are cropped to the art, they
