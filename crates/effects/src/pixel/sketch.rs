@@ -19,7 +19,7 @@ use std::f64::consts::{SQRT_2, TAU};
 use craft_geom::{Point, Vec2};
 
 use super::brushstrokes::{LEFT, RIGHT};
-use super::pixelate::{Around, Place, cell, point_in, rand};
+use super::pixelate::{Around, Place, cell, jittered, rand};
 use super::sketch_relief::{Field, paint, start};
 use super::texture::{Light, Texture, nearest_two, premultiply};
 use super::{PixelSpace, pick};
@@ -444,7 +444,7 @@ pub(super) fn reticulation(px: &mut [[u8; 4]], w: usize, h: usize, space: &Pixel
         if rise < 1.0 {
             // The cracks are darkest halfway between the middles of two clumps.
             let (u, v) = (q.x / clump, q.y / clump);
-            let two = nearest_two(u, v, &mut around, |i, j| point_in(SALT_RETICULATION + 1, i, j));
+            let two = nearest_two(u, v, &mut around, |i, j| jittered(SALT_RETICULATION + 1, i, j, 1.0));
             let cracked = two.map_or(1.0, |(near, next)| {
                 let apart = (next.x - u).hypot(next.y - v) - (near.x - u).hypot(near.y - v);
                 (apart / 0.5).clamp(0.0, 1.0) * (0.95 + 0.1 * speck(SALT_RETICULATION + 2, near.x, near.y))

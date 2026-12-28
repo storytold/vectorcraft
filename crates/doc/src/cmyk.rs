@@ -3862,7 +3862,7 @@ mod tests {
             assert_eq!(check_deep_inks_room(3 << 30, 6 << 30), Ok(()));
             assert_eq!(check_deep_inks_room((3 << 30) + 1, (6 << 30) + 2), Err(TooLarge));
             let size = (32_768, 13_000);
-            let limits = craft_image_codecs::Limits { max_alloc: crate::max_raster_alloc(),..Default::default() };
+            let limits = craft_image_codecs::Limits { max_alloc: crate::max_raster_alloc(), ..Default::default() };
             let samples = u64::from(size.0) * u64::from(size.1) * 8;
             // Refuse the reservation so the test can see whether it was attempted.
             let asked = |held| {
