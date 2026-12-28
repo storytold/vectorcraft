@@ -11,6 +11,60 @@ use crate::cancel;
 /// Memory that stays free beside what a chunk takes ([`need_memory`]).
 pub const SPARE_MEMORY: u64 = 512 << 20;
 
+/// The bytes of a file of art that one chunk's limits hold for ([`Chunks::of_art`]).
+const ART_CHUNK: u64 = 64 << 20;
+
+#[cfg(not(any(test, feature = "image-room")))]
+const fn art_chunk() -> u64 {
+    ART_CHUNK
+}
+
+#[cfg(any(test, feature = "image-room"))]
+fn art_chunk() -> u64 {
+    TEST_ART_CHUNK.get()
+}
+
+/// How many times [`Room`] checks the free memory for as many things as one chunk may make.
+const MEMORY_CHECKS: usize = 8;
+
+/// The memory for what a file makes past the limit of one chunk. The free memory is checked before each
+/// eighth of that limit.
+#[derive(Clone, Copy, Debug)]
+pub struct Room {
+    /// The most that one chunk may make.
+    limit: usize,
+    /// About the memory that each takes, in bytes.
+    each: u64,
+    /// The eighths past `limit` that memory was found for.
+    checked: usize,
+    full: bool,
+}
+
+impl Room {
+    /// Room for things that take about `each` bytes, of which one chunk may make `limit`.
+    pub const fn new(limit: usize, each: u64) -> Self {
+        Self { limit, each, checked: 0, full: false }
+    }
+
+    /// Fails with [`SourceError::Memory`] when `made` things are past the limit of one chunk and there is no
+    /// memory for the eighths not checked yet ([`need_memory`]), and on every call after that.
+    pub fn check(&mut self, made: usize) -> Result<(), SourceError> {
+        let step = (self.limit / MEMORY_CHECKS).max(1);
+        let past = made.saturating_sub(self.limit).div_ceil(step);
+        if past > self.checked && !self.full {
+            let things = (past - self.checked).saturating_mul(step) as u64;
+            self.full = need_memory(self.each.saturating_mul(things)).is_err();
+            self.checked = past;
+        }
+        if self.full { Err(SourceError::Memory) } else { Ok(()) }
+    }
+
+    /// Whether [`Self::check`] found no memory.
+    pub const fn is_full(&self) -> bool {
+        self.full
+    }
+}
+
 /// How many chunks a file is read in. A format's limit for one chunk times this is what the whole file
 /// may ask for, so a small file that asks for more than its size explains is still refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,6 +82,13 @@ impl Chunks {
     /// one in the web app. A zero `limit` is treated as one byte on native builds.
     pub fn of(len: u64, limit: u64) -> Self {
         if cfg!(target_family = "wasm") { Self::default() } else { Self(len.div_ceil(limit.max(1)).max(1)) }
+    }
+
+    /// The chunks of [`ART_CHUNK`] bytes that a file with `len` bytes of art is read in. It is one where
+    /// [`free_memory`] isn't known, as [`Room`] can't check the memory for more there.
+    pub fn of_art(len: u64) -> Self {
+        let chunks = Self::of(len, art_chunk());
+        if chunks == Self::default() || free_memory().is_some() { chunks } else { Self::default() }
     }
 
     /// The most that all the chunks may take of something of which one chunk may take `limit`.
@@ -124,6 +185,22 @@ fn free_disk(dir: &Path) -> Option<u64> {
 thread_local! {
     static TEST_FREE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
     static TEST_DISK: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    static TEST_ART_CHUNK: std::cell::Cell<u64> = const { std::cell::Cell::new(ART_CHUNK) };
+}
+
+/// What `f` gives when [`Chunks::of_art`] takes chunks of `len` bytes on this thread, for tests (the
+/// `image-room` feature, dev-dependencies only).
+#[cfg(any(test, feature = "image-room"))]
+#[doc(hidden)]
+pub fn with_art_chunk<T>(len: u64, f: impl FnOnce() -> T) -> T {
+    struct Outer(u64);
+    impl Drop for Outer {
+        fn drop(&mut self) {
+            TEST_ART_CHUNK.set(self.0);
+        }
+    }
+    let _outer = Outer(TEST_ART_CHUNK.replace(len));
+    f()
 }
 
 /// What `f` gives when `memory` bytes of memory and `disk` bytes of any disk are free on this thread (`None`:
@@ -157,6 +234,28 @@ mod tests {
         assert_eq!([LIMIT + 1, 6 * LIMIT].map(nodes), [4_000_000, 12_000_000]);
         assert_eq!(Chunks::of(u64::MAX, 1).most(8), u64::MAX);
         assert_eq!(Chunks::of(3, 0).most(8), 24, "a limit of nothing is read as one byte");
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn art_is_one_chunk_where_the_free_memory_is_not_known() {
+        let count = |free| with_free(free, None, || with_art_chunk(10, || Chunks::of_art(21).count(1)));
+        assert_eq!([count(Some(0)), count(None)], [3, 1]);
+    }
+
+    #[test]
+    fn what_is_past_one_chunk_needs_memory_for_each_eighth() {
+        // Eighths of 2 things, 10 bytes each.
+        let check = |room: &mut Room, free, made| with_free(Some(SPARE_MEMORY + free), None, || room.check(made).is_ok());
+        let mut room = Room::new(16, 10);
+        assert!(check(&mut room, 0, 16), "one chunk needs no look at the memory");
+        assert!(check(&mut room, 20, 17));
+        assert!(check(&mut room, 0, 18), "the eighth has been checked");
+        assert!(!check(&mut room, 19, 19) && room.is_full());
+        assert!(!check(&mut room, 20, 1), "a read that ran out stays so");
+        for (free, fits) in [(59, false), (60, true)] {
+            assert_eq!(check(&mut Room::new(16, 10), free, 22), fits, "three eighths at once, {free} bytes free");
+        }
     }
 
     #[test]

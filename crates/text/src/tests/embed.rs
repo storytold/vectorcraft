@@ -20,6 +20,30 @@ fn fs_type_flags_decide_the_embedding() {
     assert_eq!(Embedding::from_fs_type(0x0108), Embedding::Whole, "no subsetting");
 }
 
+/// The flags of a font with glyphs of two fonts hold the limits of both, in either order.
+#[test]
+fn the_stricter_flags_of_two_fonts_keep_the_limits_of_both() {
+    for (a, b, want) in [
+        (Some(0x0008), Some(0x0004), Some(0x0004)),
+        (Some(0), Some(0x0008), Some(0x0008)),
+        (Some(0x0004), Some(0x0002), Some(0x0002)),
+        // The most permissive usage bit of each counts.
+        (Some(0x000c), Some(0x0008), Some(0x0008)),
+        // No subsetting and bitmaps only add up with the usage of the other font.
+        (Some(0x0108), Some(0x0004), Some(0x0104)),
+        (Some(0x0108), Some(0x0204), Some(0x0304)),
+        (Some(0x0100), Some(0x0200), Some(0x0300)),
+        (Some(0x0100), Some(0x0002), Some(0x0102)),
+        // A font without flags reads as preview and print.
+        (None, Some(0x0008), Some(0x0004)),
+        (None, Some(0x0200), Some(0x0204)),
+        (None, None, None),
+    ] {
+        assert_eq!(embed::stricter_fs_type(a, b), want, "{a:?} and {b:?}");
+        assert_eq!(embed::stricter_fs_type(b, a), want, "{b:?} and {a:?}");
+    }
+}
+
 /// The bundled Source Sans 3 Regular renamed `family` (13 characters, as long as the original
 /// name) with OS/2 `fsType` set to `fs_type`.
 fn licensed_font(family: &str, fs_type: u16) -> Vec<u8> {

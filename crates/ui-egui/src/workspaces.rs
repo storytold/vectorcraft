@@ -187,17 +187,25 @@ impl Workspaces {
     /// Read the workspaces of a file saved before [`WorkspaceSet`]: `saved` holds the keys
     /// `workspace` (the current name), `custom_workspaces` and `workspace_changes`. A saved name
     /// that is a built-in's is refused and reported; a remembered layout whose name no workspace
-    /// has is dropped, and one per workspace is kept whatever the case.
-    pub(crate) fn from_legacy(saved: &Value, order: &[DockTab]) -> (Workspaces, Outcome) {
+    /// has is dropped, and one per workspace is kept whatever the case. A setting of a workspace
+    /// that cannot be read gets its default, and its key is in the list returned.
+    pub(crate) fn from_legacy(saved: &Value, order: &[DockTab]) -> (Workspaces, Outcome, Vec<String>) {
         let mut out = Workspaces::default();
+        let mut unread = Vec::new();
         let mut outcome = Outcome { intact: true, converted: false };
         let list = |key: &str| saved.get(key).and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]);
         let name_of = |v: &Value| v.get("name").and_then(Value::as_str).unwrap_or_default().to_string();
-        let read = |v: &Value, outcome: &mut Outcome| -> (WorkspaceRecord, Option<DockWorkspace<String>>) {
-            let mut record = serde_json::from_value::<WorkspaceRecord>(v.clone()).unwrap_or_else(|_| {
-                outcome.intact = false;
-                WorkspaceRecord::default()
-            });
+        let mut read = |list: &str, v: &Value, outcome: &mut Outcome| -> (WorkspaceRecord, Option<DockWorkspace<String>>) {
+            let mut record = match v.as_object().and_then(crate::settings::read_values::<WorkspaceRecord>) {
+                Some((record, keys)) => {
+                    unread.extend(keys.into_iter().map(|key| format!("{list}.{key}")));
+                    record
+                }
+                None => {
+                    unread.push(list.to_owned());
+                    WorkspaceRecord::default()
+                }
+            };
             crate::layout_migration::assign_toolbar_ids(&mut record.toolbars);
             let (layout, converted) = crate::layout_migration::legacy_layout(v, order);
             *outcome = outcome.and(converted);
@@ -205,7 +213,7 @@ impl Workspaces {
             (record, converted.converted.then_some(layout))
         };
         for v in list("custom_workspaces") {
-            let (record, layout) = read(v, &mut outcome);
+            let (record, layout) = read("custom_workspaces", v, &mut outcome);
             let layout = layout.unwrap_or_else(|| crate::panel_docking::default_workspace(&[]));
             match out.set.save(&name_of(v), layout, chrome_of(&record), WorkspaceKeeps::NONE) {
                 Ok(id) => {
@@ -219,13 +227,13 @@ impl Workspaces {
             if out.edited.contains_key(&id) {
                 continue;
             }
-            let (record, layout) = read(v, &mut outcome);
+            let (record, layout) = read("workspace_changes", v, &mut outcome);
             out.set.edited.insert(id.clone(), layout.unwrap_or(own));
             out.remember(&id, record);
         }
         let current = saved.get("workspace").and_then(Value::as_str).and_then(|n| resolve(&out.set, n)).map(|w| w.id.clone());
         out.set.current = current.unwrap_or_else(|| ESSENTIALS_ID.into());
-        (out, outcome)
+        (out, outcome, unread)
     }
 }
 
@@ -1403,8 +1411,9 @@ mod tests {
             "custom_workspaces": [{"name": "Mine"}, {"name": "painting"}],
             "workspace_changes": [{"name": "MINE", "controlBar": true}, {"name": "mine", "controlBar": false}, {"name": "Gone"}],
         });
-        let (w, outcome) = Workspaces::from_legacy(&file, &[]);
+        let (w, outcome, unread) = Workspaces::from_legacy(&file, &[]);
         assert!(!outcome.intact, "the built-in's name was refused");
+        assert!(unread.is_empty(), "{unread:?}");
         assert_eq!(w.set.saved.len(), 1);
         let id = w.set.saved[0].id.clone();
         assert_eq!(w.edit_order, std::slice::from_ref(&id));

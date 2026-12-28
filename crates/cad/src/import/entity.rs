@@ -15,8 +15,8 @@ use craft_dxf::model::{self, EntityRecord, Groups, HatchEdge, HatchPath};
 use super::build::MAX_ELEMENTS;
 use super::curve::{self, Vertex};
 use super::hatch::{self, Grad, NoPattern};
-use super::parts::CHUNK_MEMORY;
-use super::reader::{aci_paper, block_name, is_keyword_linetype, point};
+use super::parts::{CANCELED, CHUNK_MEMORY};
+use super::reader::{BlockDef, aci_paper, block_name, is_keyword_linetype, point, records_in};
 use super::refs::{AttributeDisplay, Constant, PointStyle, Refs};
 
 /// How far below the baseline the lowest descender reaches, as a fraction of the cap height.
@@ -396,42 +396,58 @@ impl Converter {
     }
 
     /// Convert block `name` with its own drawing's lookups, keeping shared limits and warnings.
-    /// `prefix`: the name of the external reference its art's names get put before them. In a drawing of
+    /// The name of an external reference gets put before the names its art uses. In a drawing of
     /// more than one chunk, `converted` gets each batch of items, and may keep the rest to one chunk.
-    pub fn block_items(
-        &mut self,
-        name: &str,
-        prefix: Option<&str>,
-        records: &[EntityRecord<'_>],
-        refs: Rc<Refs>,
-        mut converted: impl FnMut(&mut Self, &[Item]),
-    ) -> Vec<Item> {
+    /// Fails when the entities of a referenced drawing can't be read.
+    pub fn block_items(&mut self, name: &str, def: &BlockDef<'_>, mut converted: impl FnMut(&mut Self, &[Item])) -> Result<Vec<Item>, String> {
         let dimension = block_name(name).get(..2).is_some_and(|s| s.eq_ignore_ascii_case("*D"));
-        let prefix = prefix.map_or_else(String::new, |p| format!("{p}|"));
+        let prefix = def.prefix.as_ref().map_or_else(String::new, |p| format!("{p}|"));
         // Upper case, as linetypes take it, can be longer.
         let prefix_bytes = prefix.len().max(prefix.to_uppercase().len());
-        let refs = std::mem::replace(&mut self.refs, refs);
+        let refs = std::mem::replace(&mut self.refs, def.refs.clone());
         let in_block = std::mem::replace(&mut self.in_block, true);
         let in_dimension = std::mem::replace(&mut self.in_dimension, dimension);
         let prefix = std::mem::replace(&mut self.prefix, prefix);
         let prefix_bytes = std::mem::replace(&mut self.prefix_bytes, prefix_bytes);
-        let items = if self.chunks == Chunks::default() {
-            self.items(records)
+        let items = if def.batches.is_none() && self.chunks == Chunks::default() {
+            Ok(self.items(&def.records))
         } else {
-            let mut items = Vec::new();
-            for records in records.chunks(super::build::HELD_BATCH) {
-                let batch = self.items(records);
-                converted(self, &batch);
-                items.extend(batch);
-                if cancel::is_cancelled() {
-                    break;
-                }
-            }
-            items
+            self.items_in_batches(def, &mut converted)
         };
         (self.refs, self.in_block, self.in_dimension) = (refs, in_block, in_dimension);
         (self.prefix, self.prefix_bytes) = (prefix, prefix_bytes);
         items
+    }
+
+    /// The items of `def`, a batch at a time, each given to `converted`, until a cancel stops them.
+    fn items_in_batches(&mut self, def: &BlockDef<'_>, converted: &mut impl FnMut(&mut Self, &[Item])) -> Result<Vec<Item>, String> {
+        let mut items = Vec::new();
+        let mut add = |records: &[EntityRecord<'_>]| {
+            let batch = self.items(records);
+            converted(self, &batch);
+            items.extend(batch);
+            !cancel::is_cancelled()
+        };
+        if let Some(parts) = def.batches {
+            let mut more = true;
+            // The progress is that of the imported drawing. An error is the only way to end the read early.
+            let read = cancel::quiet(|| {
+                parts.each_batch(|entities| {
+                    more = add(&records_in(entities, false));
+                    if more { Ok(()) } else { Err(CANCELED.into()) }
+                })
+            });
+            if !more {
+                return Ok(items);
+            }
+            read?;
+        }
+        for records in def.records.chunks(super::build::HELD_BATCH) {
+            if !add(records) {
+                break;
+            }
+        }
+        Ok(items)
     }
 
     /// Whether a block's art on `layer` shows: art on layer 0 is on the layer of what places the

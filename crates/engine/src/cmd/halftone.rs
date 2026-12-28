@@ -12,12 +12,12 @@ use std::sync::Arc;
 use craft_geom::Rect;
 use serde_json::{Value, json};
 use vectorcraft_color::Color;
-use vectorcraft_doc::{Document, Node, NodeKind, TextWrap, cancel};
+use vectorcraft_doc::{Document, Node, NodeKind, SymbolBoxes, TextWrap, cancel};
 use vectorcraft_render::addons::halftone::{Read, UNCUT_STROKES_WARNING, read, read_outline, uncut_strokes};
 use vectorcraft_render::effects;
 use vectorcraft_render::effects::addons::halftone::{
     DotShape, Halftone, INKS, Ink, MAX_SEED, MIN_DOT_DEFAULT, MIN_DOT_RANGE, SPREAD_DEFAULT, SPREAD_RANGE, Screening, ScreeningSettings, dot_nodes,
-    ink_keys, style, style_ids,
+    ink_keys, inline_outward_contour, style, style_ids,
 };
 
 use super::edit::selected_roots;
@@ -31,7 +31,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Vector Halftone…",
         ["Object"],
         None,
-        "{shape?: \"circle\"|\"ellipse\"|\"square\"|\"diamond\"|\"line\"|\"euclidean\"|\"elliptical\"|\"merging\" (circle; with AM screening from 1% up to full tone circle, ellipse and diamond dots stay inside their cell, sized to preserve the tone's coverage; below 1% these three shapes draw no dot; euclidean: round dots that become diamonds with rounded corners from 39% and meet corner to corner at 50%, then light holes, diamonds with rounded corners at first and round from 61%; elliptical: long dots that join into chains at 40% and on all sides at 60%, then long holes; merging: round dots that touch at the middle of each side at 78.5%, then merge along the sides toward each corner past touching (a little over 78.5%; a corner's tone is the mean of the surrounding cells, with clip only those that reach into the art, when any does), leaving curved holes on the corners that shrink to points; with AM at full tone every shape but line is the cell's square, for euclidean, elliptical and merging once the surrounding cells are at full tone too; euclidean, elliptical and merging dots of one color that share a cell side join into one outline without that side, and separate color paths stay separate), style?: \"custom\"|\"grid\"|\"gridAngle\"|\"gridDots\"|\"gridDotsAngle\"|\"mergingDots\"|\"mergingDotsAngle\"|\"gridEllipses\"|\"gridEllipsesAngle\"|\"gridSquares\"|\"gridSquaresAngle\"|\"gridDiamonds\"|\"gridDiamondsAngle\"|\"gridLines\"|\"gridLinesAngle\"|\"gridChains\"|\"gridChainsAngle\" (custom; sets shape and angle unless they are given: grid euclidean, gridDots circle, mergingDots merging, gridEllipses ellipse, gridSquares square, gridDiamonds diamond, gridLines line and gridChains elliptical, each at 0°, and the same name ending in Angle at 45°), frequency?: lines per inch 1–300 (20), angle?: deg clockwise (45; 0: level rows of dots; CMYK: each ink's screen turns from it by that ink's own angle), mode?: \"mono\"|\"cmyk\" (mono), cyanAngle?: deg clockwise from angle (−30; CMYK), magentaAngle?: deg clockwise from angle (30; CMYK), yellowAngle?: deg clockwise from angle (−45; CMYK), blackAngle?: deg clockwise from angle (0; CMYK), cyanVisible?: bool (true; CMYK: false leaves out the cyan dots), magentaVisible?: bool (true; CMYK: false leaves out the magenta dots), yellowVisible?: bool (true; CMYK: false leaves out the yellow dots), blackVisible?: bool (true; CMYK: false leaves out the black dots; CMYK screens require at least one visible ink), color?: mono dot colour (\"#000000\"; #rrggbbaa and #rgba are refused), invert?: bool (dots for light tones), clip?: true (clip the dots to the art's outline, which holds the strokes of paths without a visible fill and of straight lines; the paper around the art then does not lighten the dots on its edge), screening?: \"am\"|\"hybrid\"|\"scattered\" (am; hybrid: below minDot dots keep that size and fewer cells get one, and above 100 − minDot the light holes keep that size and fewer corners get one, so the coverage still follows the tone; circle, ellipse, diamond, euclidean, elliptical and merging only, square and line screen as am; scattered: round dots at irregular positions, about one per cell, that run together into blobs with round necks as the tone rises, the coverage over an area following the tone; shape, style and angle are not used, and each CMYK screen has its own positions), minDot?: percent of the cell 1–20 (10; the smallest dot or hole hybrid screening draws), spread?: percent 0–100 (50; how readily scattered dots run together, from dots that join only where they touch to heavy blobs), seed?: whole number 0–999999 (0; picks the positions of scattered dots), keepOriginal?: false} the selection as vector halftone dots sized by its tone, a group of one path per screen (CMYK screens multiply), as one undo step; an opaque solid white stroke in Normal mode is not halftoned: it stays a stroke in the group, below or above the dots as it is in the art, and art with nothing but white strokes to draw gives those strokes with 0 dots; am closes light holes smaller than 1% of a cell; a geometry effect that shows in the art or shapes the Clip to Art outline gives an error without changes if it can't be applied in full (its result is too complex, or its plug-in fails, is missing or is turned off); with keepOriginal it gives a warning instead → {id, dots (scattered dots that have run together count as one), warning? (an image in the art couldn't be decoded, as object.rasterize says; the white strokes were halftoned with the art because they could not be cut apart from the objects over them; with keepOriginal, the dots were made with a geometry effect that could not be applied in full; the dots do not have the text wrap options of the art, because wrapping text around them would take too much work), warningDetails? (the same warnings as separate strings)}",
+        "{shape?: \"circle\"|\"ellipse\"|\"square\"|\"diamond\"|\"line\"|\"euclidean\"|\"elliptical\"|\"merging\" (circle; with AM screening from 1% up to full tone circle, ellipse and diamond dots stay inside their cell, sized to preserve the tone's coverage; below 1% these three shapes draw no dot; euclidean: round dots that become diamonds with rounded corners from 39% and meet corner to corner at 50%, then light holes, diamonds with rounded corners at first and round from 61%; elliptical: long dots that join into chains at 40% and on all sides at 60%, then long holes; merging: round dots that touch at the middle of each side at 78.5%, then merge along the sides toward each corner past touching (a little over 78.5%; a corner's tone is the mean of the surrounding cells, with clip only those that reach into the art, when any does), leaving curved holes on the corners that shrink to points; with AM at full tone every shape but line is the cell's square, for euclidean, elliptical and merging once the surrounding cells are at full tone too; euclidean, elliptical and merging dots of one color that share a cell side join into one outline without that side, and separate color paths stay separate), style?: \"custom\"|\"grid\"|\"gridAngle\"|\"gridDots\"|\"gridDotsAngle\"|\"mergingDots\"|\"mergingDotsAngle\"|\"gridEllipses\"|\"gridEllipsesAngle\"|\"gridSquares\"|\"gridSquaresAngle\"|\"gridDiamonds\"|\"gridDiamondsAngle\"|\"gridLines\"|\"gridLinesAngle\"|\"gridChains\"|\"gridChainsAngle\" (custom; sets shape and angle unless they are given: grid euclidean, gridDots circle, mergingDots merging, gridEllipses ellipse, gridSquares square, gridDiamonds diamond, gridLines line and gridChains elliptical, each at 0°, and the same name ending in Angle at 45°), frequency?: lines per inch 1–300 (20), angle?: deg clockwise (45; 0: level rows of dots; CMYK: each ink's screen turns from it by that ink's own angle), mode?: \"mono\"|\"cmyk\" (mono), cyanAngle?: deg clockwise from angle (−30; CMYK), magentaAngle?: deg clockwise from angle (30; CMYK), yellowAngle?: deg clockwise from angle (−45; CMYK), blackAngle?: deg clockwise from angle (0; CMYK), cyanVisible?: bool (true; CMYK: false leaves out the cyan dots), magentaVisible?: bool (true; CMYK: false leaves out the magenta dots), yellowVisible?: bool (true; CMYK: false leaves out the yellow dots), blackVisible?: bool (true; CMYK: false leaves out the black dots; CMYK screens require at least one visible ink), color?: mono dot colour (\"#000000\"; #rrggbbaa and #rgba are refused), invert?: bool (dots for light tones), clip?: true (clip the dots to the art's outline, which holds the strokes of paths without a visible fill and of straight lines; the paper around the art then does not lighten the dots on its edge), screening?: \"am\"|\"hybrid\"|\"scattered\" (am; hybrid: below minDot dots keep that size and fewer cells get one, and above 100 − minDot the light holes keep that size and fewer corners get one, so the coverage still follows the tone; circle, ellipse, diamond, euclidean, elliptical and merging only, square and line screen as am; scattered: round dots at irregular positions, about one per cell, that run together into blobs with round necks as the tone rises, the coverage over an area following the tone; shape, style and angle are not used, and each CMYK screen has its own positions), minDot?: percent of the cell 1–20 (10; the smallest dot or hole hybrid screening draws), spread?: percent 0–100 (50; how readily scattered dots run together, from dots that join only where they touch to heavy blobs), seed?: whole number 0–999999 (0; picks the positions of scattered dots), keepOriginal?: false} the selection as vector halftone dots sized by its tone, a group of one path per screen (CMYK screens multiply), as one undo step; an opaque solid white stroke in Normal mode is not halftoned: it stays a stroke in the group, below or above the dots as it is in the art, and art with nothing but white strokes to draw gives those strokes with 0 dots; am closes light holes smaller than 1% of a cell; a geometry effect that shows in the art or shapes the Clip to Art outline gives an error without changes if it can't be applied in full (its result is too complex, or its plug-in fails, is missing or is turned off), and so does an outward contour gradient too complex for that outline; with keepOriginal it gives a warning instead → {id, dots (scattered dots that have run together count as one), warning? (an image in the art couldn't be decoded, as object.rasterize says; the white strokes were halftoned with the art because they could not be cut apart from the objects over them; with keepOriginal, the dots were made with a geometry effect that could not be applied in full; the dots do not have the text wrap options of the art, because wrapping text around them would take too much work), warningDetails? (the same warnings as separate strings)}",
         has_selection,
         halftone
     )]
@@ -162,9 +162,9 @@ fn read_art(doc: &Document, nodes: &[Node], ht: &Halftone, (region, scale): (Rec
     Ok(sample(incomplete))
 }
 
-/// Whether contour paint, that of the symbols `n` shows too, needs bounds measured after geometry
+/// Whether contour paint, that of the `symbols` that `n` shows too, needs bounds measured after geometry
 /// effects.
-fn needs_drawn_bounds(doc: &Document, n: &Node, reshaped_by_container: bool) -> bool {
+fn needs_drawn_bounds(symbols: &SymbolBoxes, n: &Node, reshaped_by_container: bool) -> bool {
     let outward = |paint: &vectorcraft_color::Paint| paint.contour().is_some_and(|c| c.outset() > 0.0);
     let rows = |appearance: &vectorcraft_doc::Appearance| appearance.items.iter().any(|item| outward(item.paint()));
     let row_geometry = |appearance: &vectorcraft_doc::Appearance| appearance.items.iter().any(|item| effects::has_geometry(item.effects()));
@@ -174,22 +174,12 @@ fn needs_drawn_bounds(doc: &Document, n: &Node, reshaped_by_container: bool) -> 
         _ => None,
     };
     let characters = |t: &vectorcraft_doc::TextObject| t.runs.iter().any(|r| outward(&r.style.fill) || outward(&r.style.stroke));
-    let in_symbol = |name: &str| {
-        doc.symbol(name).is_some_and(|symbol| {
-            let mut found = false;
-            symbol.art.walk(&mut |n| found |= rows(&n.appearance) || matches!(&n.kind, NodeKind::Text(t) if characters(t)));
-            found
-        })
-    };
     let contour = rows(&n.appearance)
         || type_path.is_some_and(rows)
-        || match &n.kind {
-            NodeKind::Text(t) => characters(t) || (reshaped && t.runs.iter().filter_map(|r| r.inline.as_ref()).any(|i| in_symbol(&i.symbol))),
-            _ => false,
-        };
+        || matches!(&n.kind, NodeKind::Text(t) if characters(t) || (reshaped && inline_outward_contour(symbols, t)));
     let reshapes_members = reshaped && matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
     (contour && (reshaped || row_geometry(&n.appearance) || type_path.is_some_and(row_geometry)))
-        || n.children().into_iter().flatten().any(|child| needs_drawn_bounds(doc, child, reshapes_members))
+        || n.children().into_iter().flatten().any(|child| needs_drawn_bounds(symbols, child, reshapes_members))
 }
 
 fn halftone(s: &mut Session, p: &Value) -> Result<Value> {
@@ -235,7 +225,7 @@ fn halftone(s: &mut Session, p: &Value) -> Result<Value> {
         .iter()
         .filter_map(|id| st.doc.node(*id))
         .filter_map(|n| {
-            needs_drawn_bounds(&st.doc, n, false)
+            needs_drawn_bounds(&symbols, n, false)
                 .then(|| vectorcraft_render::drawn_bounds_with_brush_art(&st.doc, n))
                 .flatten()
                 .or_else(|| n.visual_bounds_with(&symbols))

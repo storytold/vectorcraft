@@ -391,7 +391,7 @@ impl TileWork {
                     brush_art,
                     type_art,
                     left: up_to,
-                    copies: live::MAX_GENERATED,
+                    copies: live::max_generated(),
                     nest: 0,
                     inlines: 0,
                     brush_overprints: false,

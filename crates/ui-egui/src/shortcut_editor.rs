@@ -26,7 +26,7 @@ use self::params_doc::{names_a_required_field, outside_marks};
 use crate::file_asks::{self, Owner};
 use crate::i18n::LangExt as _;
 use crate::keymap::{command_of, entry_key, read_entries, stored, stored_key, usable_bindings};
-use crate::menus::Node;
+use crate::menus::{Node, opt_text};
 use crate::shortcut_sheet::PageSize;
 use crate::shortcuts::switches;
 use crate::type_editing::{TypeEditorCommand, copied_command};
@@ -1856,14 +1856,9 @@ fn import_into_dialog(app: &mut VectorcraftApp, name: &str, bytes: &[u8]) -> Res
 
 // ---------- commands ----------
 
-/// The string `p` gives for `key`, or `None` when `p` leaves it out or gives null. Any other
-/// value, such as `5`, is an error: "`{key}` must be a string".
+/// The string `p` gives for `key` ([`opt_text`]), as text of its own.
 fn text_param(p: &Value, key: &str) -> Result<Option<String>, String> {
-    match p.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(v)) => Ok(Some(v.clone())),
-        Some(_) => Err(format!("`{key}` must be a string")),
-    }
+    opt_text(p, key).map(|text| text.map(str::to_owned))
 }
 
 /// The commands that change the sets wait while Keyboard Shortcuts is open: it edits them.

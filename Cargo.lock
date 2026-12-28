@@ -10256,6 +10256,7 @@ dependencies = [
  "thiserror 2.0.21",
  "vectorcraft-brush",
  "vectorcraft-doc",
+ "vectorcraft-format",
  "vectorcraft-testkit",
 ]
 
@@ -10619,6 +10620,7 @@ dependencies = [
  "flate2",
  "fontique",
  "harfrust 0.13.3",
+ "icu_normalizer",
  "icu_segmenter",
  "kurbo 0.13.1",
  "log",
@@ -10788,6 +10790,7 @@ dependencies = [
  "vectorcraft-freehand",
  "vectorcraft-pdf",
  "vectorcraft-plugins",
+ "vectorcraft-quicklook",
  "vectorcraft-render",
  "vectorcraft-svg",
  "vectorcraft-testkit",

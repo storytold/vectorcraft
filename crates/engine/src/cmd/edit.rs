@@ -772,18 +772,23 @@ pub(crate) fn settle_interaction(s: &mut Session) -> Result<()> {
         return s.cancel_interaction();
     }
     let typing = typing_in_progress(s);
-    match (!s.previewing).then(|| s.interaction_preview_for_commit()).flatten() {
+    // The preview applied again here still draws what the tool drew.
+    let by_tool = s.active().and_then(|st| st.interaction.as_ref()).is_some_and(|it| it.tool_preview);
+    let outer = s.set_drawn_by_hand(by_tool);
+    let settled = match (!s.previewing).then(|| s.interaction_preview_for_commit()).flatten() {
         Some((cmd, p)) => match s.preview(&cmd, &p) {
             Ok(v) => {
                 if let Some(w) = v.get("warning").and_then(Value::as_str) {
                     s.note_settled_warning(w);
                 }
-                s.commit_interaction()?
+                s.commit_interaction()
             }
-            Err(_) => s.cancel_interaction()?,
+            Err(_) => s.cancel_interaction(),
         },
-        None => s.commit_interaction()?,
-    }
+        None => s.commit_interaction(),
+    };
+    s.set_drawn_by_hand(outer);
+    settled?;
     if typing {
         s.set_tool_option("endTyping", &Value::Bool(true));
     }

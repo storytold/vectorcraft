@@ -24,6 +24,8 @@ use super::entity::{Alpha, Col, Converter, Geom, ImageItem, InsertItem, Item, Lw
 use super::hatch::{Grad, Second};
 use super::parts::{CANCELED, CHUNK_MEMORY, Parts};
 use super::reader::{self, Drawing, LayoutDef, block_name};
+use super::xref::not_drawn;
+use crate::dwg::NO_MEMORY;
 use crate::{CAP_HEIGHT, MAX_NEST};
 
 /// Points per millimetre.
@@ -84,6 +86,9 @@ const TOO_SMALL: &str = "block copies drawn too small to place are left out";
 const TOO_MUCH_TEXT: &str = "the drawing has more than 64 MB of text and block names for each 64 MB of it: the rest are left out";
 const TOO_LARGE_TO_SAVE: &str =
     "the drawing has more objects or path points than VectorCraft reads back from its own files: save a copy in another format, or import less of it";
+/// The object and anchor limits for a saved document in the web app. Desktop saves stay within
+/// the file's per-chunk limits, and opening them requires enough free memory for the read.
+const SAVE_BUDGET: Option<(usize, usize)> = if cfg!(target_family = "wasm") { Some((MAX_READ_NODES, MAX_READ_ANCHORS)) } else { None };
 const UNWRAPPED: &str = "some multiline text comes in wider than the width its drawing wraps it to: only its own line breaks are kept";
 const UNCHECKED_COLUMNS: &str =
     "some multiline text is not compared with the width its drawing wraps it to: only 1 MB in all for each 64 MB of the drawing is";
@@ -212,10 +217,56 @@ fn item_cost(it: &Item) -> Cost {
 #[derive(Default)]
 struct Art {
     items: Vec<Item>,
+    /// How many of the items are in `bounds`.
+    measured: usize,
+    /// The copies of blocks that were left out past the limits and are not in `bounds` yet.
+    left_out: Vec<LeftOut>,
+    /// Where each block with one linear part is in `left_out`.
+    places: HashMap<(String, [u64; 4]), usize>,
     /// Of the items, and of those left out past the limits.
     bounds: Option<Rect>,
     /// The cost of the layout items retained by [`Build::add_art`].
     cost: Cost,
+}
+
+/// How many differently turned or scaled copies of blocks that are left out of a drawing read in batches
+/// are kept before the art up to them is measured.
+const MAX_LEFT_OUT: usize = if cfg!(test) { 100 } else { 100_000 };
+
+/// Copies of one block, turned and scaled alike, that a drawing read in batches has no room for. They
+/// still place the drawing.
+struct LeftOut {
+    /// How many items were kept before the first of them.
+    before: usize,
+    block: String,
+    /// The first four numbers of their transforms.
+    linear: [f64; 4],
+    /// The box of the points that they are moved to.
+    offsets: Rect,
+}
+
+impl Art {
+    /// Notes where the copies that `insert` makes of its block are, without looking at the block: the
+    /// blocks are converted once all the entities are, in the order they are in, as for a drawing in
+    /// memory. The limit on the copies of array inserts then leaves out the same ones.
+    fn leave_out(&mut self, insert: InsertItem) {
+        let InsertItem { block, cells, .. } = insert;
+        let parts = |cell: &Affine| {
+            let [a, b, c, d, x, y] = cell.as_coeffs();
+            ([a, b, c, d], Point::new(x, y))
+        };
+        for alike in cells.chunk_by(|a, b| parts(a).0 == parts(b).0) {
+            let Some(first) = alike.first() else { continue };
+            let (linear, at) = parts(first);
+            let offsets = alike.iter().fold(Rect::from_points(at, at), |all, cell| all.union_pt(parts(cell).1));
+            let next = self.left_out.len();
+            let place = *self.places.entry((block.clone(), linear.map(f64::to_bits))).or_insert(next);
+            match self.left_out.get_mut(place) {
+                Some(kept) => kept.offsets = kept.offsets.union(offsets),
+                None => self.left_out.push(LeftOut { before: self.items.len(), block: block.clone(), linear, offsets }),
+            }
+        }
+    }
 }
 
 /// A drawing as a document.
@@ -260,6 +311,8 @@ pub(crate) struct Build<'d, 'a> {
     most: Most,
     /// How often the free memory was checked ([`Build::keep_within_memory`]).
     memory_checks: usize,
+    /// Why the art of a referenced drawing couldn't be read. Nothing more is made then ([`Build::check`]).
+    failed: Option<String>,
     conv: Converter,
     doc: Document,
     /// Block items by upper-case name.
@@ -378,6 +431,7 @@ impl<'d, 'a> Build<'d, 'a> {
             o,
             most: Most::of(Chunks::default()),
             memory_checks: 0,
+            failed: None,
             conv: Converter::new(d.refs.clone(), d.hidden_layers(), d.referenced_blocks()),
             doc: Document::new(1.0, 1.0),
             blocks: HashMap::new(),
@@ -460,6 +514,11 @@ impl<'d, 'a> Build<'d, 'a> {
         if self.conv.chunks == Chunks::default() {
             self.most = Most::of(self.conv.chunks);
         }
+    }
+
+    /// Fails once a referenced drawing couldn't be read.
+    fn check(&self) -> Result<(), String> {
+        self.failed.clone().map_or(Ok(()), Err)
     }
 
     /// Charge `bytes` against the text budget; false (with a warning) when they don't fit.
@@ -584,7 +643,7 @@ impl<'d, 'a> Build<'d, 'a> {
             // The items of a drawing of several chunks have a limit, which is that of one once memory is short.
             None if several_chunks => {
                 for records in self.d.layout_records(layout).chunks(HELD_BATCH) {
-                    self.add_art(&mut art, records);
+                    self.add_art(&mut art, records)?;
                     self.keep_items_within_memory();
                 }
             }
@@ -599,18 +658,18 @@ impl<'d, 'a> Build<'d, 'a> {
                 let (paper, block) = self.d.layout_art(layout);
                 if let Some(paper) = paper {
                     parts.each_batch(|entities| {
-                        self.add_art(&mut art, &reader::records_in(entities, paper));
+                        self.add_art(&mut art, &reader::records_in(entities, paper))?;
                         self.keep_items_within_memory();
                         Ok(())
                     })?;
                 }
                 for records in block.chunks(HELD_BATCH) {
-                    self.add_art(&mut art, records);
+                    self.add_art(&mut art, records)?;
                     self.keep_items_within_memory();
                 }
             }
         }
-        art.bounds = art.items.iter().fold(art.bounds, |acc, it| craft_geom::union_opt(acc, self.item_bounds(it, 0)));
+        self.measure(&mut art);
         Ok(art)
     }
 
@@ -631,8 +690,9 @@ impl<'d, 'a> Build<'d, 'a> {
     }
 
     /// Converts `records` and adds them to the items of `art`. Past [`KEPT_ITEMS`] times the limits of an
-    /// import they only add to its bounds, which place the drawing.
-    fn add_art(&mut self, art: &mut Art, records: &[EntityRecord<'_>]) {
+    /// import they only add to its bounds, which place the drawing. Fails when a referenced drawing that
+    /// those bounds need can't be read.
+    fn add_art(&mut self, art: &mut Art, records: &[EntityRecord<'_>]) -> Result<(), String> {
         for it in self.conv.items(records) {
             let own = item_cost(&it);
             let cost = art.cost.plus(own);
@@ -642,6 +702,12 @@ impl<'d, 'a> Build<'d, 'a> {
                 (cost.text_bytes > self.most.text_bytes.saturating_mul(KEPT_ITEMS), TOO_MUCH_TEXT),
             ];
             if let Some((_, warning)) = limit.into_iter().find(|(past, _)| *past) {
+                // The attributes alone may have too much text.
+                if matches!(it.geom, Geom::Insert(_)) {
+                    self.warn(warning);
+                    self.add_bare_insert(art, it, warning == TOO_MUCH_TEXT);
+                    continue;
+                }
                 self.warn(warning);
                 art.bounds = craft_geom::union_opt(art.bounds, self.item_bounds(&it, 0));
                 continue;
@@ -650,6 +716,7 @@ impl<'d, 'a> Build<'d, 'a> {
             self.held_cost = self.held_cost.plus(own);
             art.items.push(it);
         }
+        self.check()
     }
 
     /// Import `layout`, whose entities `parts` gives; `natural` and `ratio` are points per drawing unit in
@@ -657,23 +724,25 @@ impl<'d, 'a> Build<'d, 'a> {
     /// `fit_on_refusal`, a drawing that can't come in at that scale is fitted instead, and the reason
     /// is returned with it.
     pub fn run(self, layout: &LayoutDef, parts: &Parts<'_>, scale: (f64, f64), fit_on_refusal: bool) -> Result<Built, String> {
-        self.run_with_save_budget(layout, parts, scale, fit_on_refusal, (MAX_READ_NODES, MAX_READ_ANCHORS))
+        self.run_with_save_budget(layout, parts, scale, fit_on_refusal, SAVE_BUDGET)
     }
 
-    /// Builds the layout and warns when the finished document exceeds the given save budget.
+    /// Builds the layout and warns when the finished document has more objects or anchors than
+    /// `save_budget`.
     fn run_with_save_budget(
         mut self,
         layout: &LayoutDef,
         parts: &Parts<'_>,
         (natural, ratio): (f64, f64),
         fit_on_refusal: bool,
-        (max_nodes, max_anchors): (usize, usize),
+        save_budget: Option<(usize, usize)>,
     ) -> Result<Built, String> {
         if layout.block.is_some() {
             self.conv.points.leave_model_view();
         }
         let several_chunks = self.conv.chunks != Chunks::default();
         let Art { items, bounds, .. } = self.layout_art(layout, parts)?;
+        self.check()?;
         let mut refused = None;
         let (k, size, offset) = match self.placement(bounds, natural, ratio, self.o.fit) {
             Err(why) if fit_on_refusal && !self.o.fit => {
@@ -689,7 +758,9 @@ impl<'d, 'a> Build<'d, 'a> {
         if cancel::is_cancelled() {
             return Err(CANCELED.into());
         }
-        let check_save = several_chunks || self.nodes >= max_nodes / 2 || self.elements >= max_anchors / 2;
+        self.check()?;
+        let save_budget =
+            save_budget.filter(|(max_nodes, max_anchors)| several_chunks || self.nodes >= max_nodes / 2 || self.elements >= max_anchors / 2);
         let Self { mut doc, conv, warnings: notes, .. } = self;
         if !layers.is_empty() {
             doc.layers = layers;
@@ -702,7 +773,7 @@ impl<'d, 'a> Build<'d, 'a> {
         doc.fix_next_id();
         let mut warnings = conv.warnings;
         warnings.extend(notes);
-        if check_save {
+        if let Some((max_nodes, max_anchors)) = save_budget {
             let (nodes, anchors) = doc.native_read_size();
             if nodes > max_nodes || anchors > max_anchors {
                 warnings.push(TOO_LARGE_TO_SAVE.into());
@@ -768,6 +839,9 @@ impl<'d, 'a> Build<'d, 'a> {
 
     /// A block's items (read once).
     fn block(&mut self, name: &str) -> Option<Rc<Vec<Item>>> {
+        if self.failed.is_some() {
+            return None;
+        }
         if let Some(b) = self.blocks.get(name) {
             return Some(b.clone());
         }
@@ -777,10 +851,17 @@ impl<'d, 'a> Build<'d, 'a> {
             return None;
         }
         let mut cost = self.held_cost;
-        let mut items = self.conv.block_items(name, def.prefix.as_deref(), &def.records, def.refs.clone(), |conv, batch| {
+        let items = self.conv.block_items(name, def, |conv, batch| {
             cost = batch.iter().fold(cost, |cost, it| cost.plus(item_cost(it)));
             Self::check_items(conv, cost);
         });
+        let mut items = match items {
+            Ok(items) => items,
+            Err(why) => {
+                self.failed = Some(if why == NO_MEMORY { why } else { not_drawn(&def.name, &why) });
+                return None;
+            }
+        };
         self.held_cost = cost;
         self.follow_chunks();
         if let Some(prefix) = &def.prefix {
@@ -1002,6 +1083,54 @@ impl<'d, 'a> Build<'d, 'a> {
             self.block_height.insert(name.to_string(), h);
         }
         (h, hit)
+    }
+
+    /// Adds the items of `art` and the copies of blocks left out of it that are not measured yet to its
+    /// bounds, in the order they are in the drawing.
+    fn measure(&mut self, art: &mut Art) {
+        art.places.clear();
+        let mut left_out = std::mem::take(&mut art.left_out).into_iter().peekable();
+        let measured = std::mem::replace(&mut art.measured, art.items.len());
+        for (i, it) in art.items.iter().enumerate().skip(measured) {
+            while let Some(left) = left_out.next_if(|left| left.before <= i) {
+                art.bounds = craft_geom::union_opt(art.bounds, self.left_out_bounds(&left));
+            }
+            art.bounds = craft_geom::union_opt(art.bounds, self.item_bounds(it, 0));
+        }
+        for left in left_out {
+            art.bounds = craft_geom::union_opt(art.bounds, self.left_out_bounds(&left));
+        }
+    }
+
+    /// The bounds of the copies `left`, in world coordinates.
+    fn left_out_bounds(&mut self, left: &LeftOut) -> Option<Rect> {
+        let block = self.block_bounds(&left.block, 0)?;
+        let [a, b, c, d] = left.linear;
+        let at = |x, y| Affine::new([a, b, c, d, x, y]).transform_rect_bbox(block);
+        let all = at(left.offsets.x0, left.offsets.y0).union(at(left.offsets.x1, left.offsets.y1));
+        [all.x0, all.y0, all.x1, all.y1].iter().all(|v| v.is_finite()).then_some(all)
+    }
+
+    /// Adds `it`, an insert that is past the limits of a drawing read in batches with the text of its
+    /// attributes, to `art` without them, as an insert is drawn whose attributes there is no room for.
+    /// Without `room` for the insert itself, only its copies' places are kept. At [`MAX_LEFT_OUT`] of
+    /// those, the art so far is measured to make room for more.
+    fn add_bare_insert(&mut self, art: &mut Art, mut it: Item, room: bool) {
+        let Geom::Insert(insert) = &mut it.geom else { return };
+        for attrib in std::mem::take(&mut insert.attribs) {
+            art.bounds = craft_geom::union_opt(art.bounds, self.item_bounds(&attrib, 0));
+        }
+        if room {
+            let own = item_cost(&it);
+            art.cost = art.cost.plus(own);
+            self.held_cost = self.held_cost.plus(own);
+            art.items.push(it);
+        } else if let Geom::Insert(insert) = it.geom {
+            if art.left_out.len() >= MAX_LEFT_OUT {
+                self.measure(art);
+            }
+            art.leave_out(insert);
+        }
     }
 
     /// A block's bounds in its coordinates less its base point.
@@ -1302,6 +1431,9 @@ impl<'d, 'a> Build<'d, 'a> {
 
     /// One item as an object, drawn by `map` (world coordinates to its parent's space).
     fn item(&mut self, it: &Item, map: Affine, inh: &Inherit, depth: u32) -> Option<Node> {
+        if self.failed.is_some() {
+            return None;
+        }
         self.keep_within_memory(1);
         if self.nodes >= self.most.nodes {
             self.warn(TOO_MANY);
@@ -2374,7 +2506,8 @@ mod tests {
         let parts = Parts::read(Source::Borrowed(EMPTY), Room::default(), Want::Art).unwrap();
         let mut build = Build::new(&d, &o);
         build.elements = MAX_READ_ANCHORS + 1;
-        let built = build.run(d.layout("model").unwrap(), &parts, (1.0, 1.0), false).unwrap();
+        let budget = Some((MAX_READ_NODES, MAX_READ_ANCHORS));
+        let built = build.run_with_save_budget(d.layout("model").unwrap(), &parts, (1.0, 1.0), false, budget).unwrap();
         assert!(built.document.native_read_size().1 <= MAX_READ_ANCHORS);
         assert!(!built.warnings.contains(&TOO_LARGE_TO_SAVE.to_string()), "{:?}", built.warnings);
     }
@@ -2389,9 +2522,13 @@ mod tests {
         let parts = Parts::read(Source::Borrowed(bytes), Room::default(), Want::Art).unwrap();
         let d = Drawing::read(parts.document());
         let o = ImportOptions::default();
-        let built = Build::new(&d, &o).run_with_save_budget(d.layout("model").unwrap(), &parts, (1.0, 1.0), false, (MAX_READ_NODES, 1)).unwrap();
+        let run = |budget| Build::new(&d, &o).run_with_save_budget(d.layout("model").unwrap(), &parts, (1.0, 1.0), false, budget).unwrap();
+        let built = run(Some((MAX_READ_NODES, 1)));
         assert!(built.document.native_read_size().1 > 1);
         assert!(built.warnings.contains(&TOO_LARGE_TO_SAVE.to_string()));
+        // Desktop saves use the file's per-chunk limits.
+        assert_eq!(SAVE_BUDGET.is_none(), !cfg!(target_family = "wasm"));
+        assert!(!run(None).warnings.contains(&TOO_LARGE_TO_SAVE.to_string()));
     }
 
     /// Two dashes and two dots: the group, its two paths and four pieces, in 8 path elements.
@@ -2441,5 +2578,84 @@ mod tests {
         line.line_to((1.0, 1.0));
         line.line_to((0.0, 1.0));
         assert!(b.path(&line, Look::Line, 0.0, &p, Affine::IDENTITY, &inh).is_some());
+    }
+
+    /// A drawing of blocks, each its name and its entities, and of the entities `art`. The block `C` holds
+    /// a line.
+    fn drawing(blocks: &[(&str, &str)], art: &str) -> String {
+        let line = [("C", "  0\nLINE\n  8\n0\n 10\n0\n 20\n0\n 11\n1\n 21\n1\n")];
+        let block = |(name, art): &(&str, &str)| format!("  0\nBLOCK\n  8\n0\n  2\n{name}\n 70\n0\n 10\n0\n 20\n0\n{art}  0\nENDBLK\n");
+        let blocks: String = line.iter().chain(blocks).map(block).collect();
+        format!("  0\nSECTION\n  2\nBLOCKS\n{blocks}  0\nENDSEC\n  0\nSECTION\n  2\nENTITIES\n{art}  0\nENDSEC\n  0\nEOF\n")
+    }
+
+    /// Checks two boxes within what adding numbers in another order changes.
+    fn assert_same_box(a: Option<Rect>, b: Option<Rect>) {
+        let (a, b) = (a.unwrap(), b.unwrap());
+        assert!([a.x0 - b.x0, a.y0 - b.y0, a.x1 - b.x1, a.y1 - b.y1].iter().all(|d| d.abs() < 1e-6), "{a:?} {b:?}");
+    }
+
+    /// An array of 10,000 copies of the block `C`.
+    const ARRAY: &str = "  0\nINSERT\n  8\n0\n  2\nC\n 70\n100\n 71\n100\n 44\n2\n 45\n2\n";
+
+    /// How many copies the array of block `A` makes.
+    fn copies_in_a(b: &mut Build<'_, '_>) -> usize {
+        let items = b.block("A").unwrap();
+        let Geom::Insert(insert) = &items[0].geom else { panic!("an insert") };
+        insert.cells.len()
+    }
+
+    /// Past the number of copies that are noted, the ones left out still place the drawing, and their
+    /// blocks are looked at in the order of the drawing.
+    #[test]
+    fn the_notes_of_the_inserts_left_out_are_limited() {
+        let turned = |i: usize| format!("  0\nINSERT\n  8\n0\n  2\nC\n 10\n{}\n 50\n{}\n", i * 10, i as f64 / 4.0);
+        let turned: String = (0..MAX_LEFT_OUT + 4).map(turned).collect();
+        let inserts = format!("  0\nINSERT\n  8\n0\n  2\nA\n{turned}  0\nINSERT\n  8\n0\n  2\nB\n 10\n500\n");
+        let dxf = drawing(&[("A", ARRAY), ("B", &ARRAY.repeat(200))], &inserts);
+        let tags = craft_dxf::parse(dxf.as_bytes()).unwrap();
+        let d = Drawing::read(craft_dxf::model::Document::read(&tags));
+        let o = ImportOptions::default();
+        let records = d.layout_records(d.layout(reader::MODEL).unwrap());
+        let mut whole = Build::new(&d, &o);
+        let mut all = Art { items: whole.conv.items(&records), ..Art::default() };
+        whole.measure(&mut all);
+
+        let mut b = Build::new(&d, &o);
+        let mut art = Art::default();
+        art.cost.nodes = KEPT_ITEMS * MAX_NODES;
+        b.add_art(&mut art, &records).unwrap();
+        assert_eq!((art.items.len(), art.left_out.len(), art.places.len()), (0, 6, 6));
+        b.measure(&mut art);
+        assert_eq!((copies_in_a(&mut whole), copies_in_a(&mut b)), (10_000, 10_000));
+        assert_same_box(art.bounds, all.bounds);
+    }
+
+    /// The copies that the array inserts of a drawing may make go to the blocks in the order they are
+    /// placed in, also when the insert of a later block is left out past the limits.
+    #[test]
+    fn an_insert_left_out_takes_no_array_copies_from_the_ones_before_it() {
+        let inserts = "  0\nINSERT\n  8\n0\n  2\nA\n  0\nINSERT\n  8\n0\n  2\nB\n 10\n500\n 50\n90\n";
+        // The block B has as many copies as all array inserts may make together.
+        let dxf = drawing(&[("A", ARRAY), ("B", &ARRAY.repeat(200))], inserts);
+        let tags = craft_dxf::parse(dxf.as_bytes()).unwrap();
+        let d = Drawing::read(craft_dxf::model::Document::read(&tags));
+        let o = ImportOptions::default();
+        let records = d.layout_records(d.layout(reader::MODEL).unwrap());
+        assert_eq!(records.len(), 2);
+
+        let mut whole = Build::new(&d, &o);
+        let mut all = Art { items: whole.conv.items(&records), ..Art::default() };
+        whole.measure(&mut all);
+
+        let mut b = Build::new(&d, &o);
+        let mut art = Art::default();
+        b.add_art(&mut art, &records[..1]).unwrap();
+        art.cost.nodes = KEPT_ITEMS * MAX_NODES;
+        b.add_art(&mut art, &records[1..]).unwrap();
+        assert_eq!((art.items.len(), art.left_out.len(), art.bounds), (1, 1, None));
+        b.measure(&mut art);
+        assert_eq!((copies_in_a(&mut whole), copies_in_a(&mut b)), (10_000, 10_000));
+        assert_same_box(art.bounds, all.bounds);
     }
 }

@@ -1,16 +1,21 @@
 use craft::behavior::{ColumnWidth, IconId};
 use craft::i18n::WordSet as _;
 use craft::ui::buttons::{Link, LinkLook};
-use craft::ui::contract::{Bind, Gap, Pad, Props as _, Show as _, ShowContainer as _, clicked};
+use craft::ui::contract::{Gap, Pad, Props as _, Show as _, ShowContainer as _, clicked};
 use craft::ui::display::Text;
 use craft::ui::layout::CellAlign;
 use craft::ui::layout_components::{Grid, Stack};
 use craft::ui::runtime::env::{Env, Overrides, WordRows, WordsOverride, with_env};
 use craft::ui::sections::Section;
-use craft::ui::shell::{RecentFile, ShellWords, StartAction, StartLayout, StartLink, StartPlace, StartScreen, Template};
+use craft::ui::shell::{RecentFile, ShellWords, StartAction, StartLink, StartPlace, StartScreen, Template};
 use craft::ui::style::{SurfaceKind, TypeRole};
 
 use super::{Ui, VectorcraftApp, json};
+
+#[cfg(not(target_arch = "wasm32"))]
+mod recent_previews;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use recent_previews::RecentPreviews;
 
 /// The presets the Home screen offers as templates (`file.newPresets`).
 const TEMPLATES: [&str; 6] = ["Letter", "A4", "Web 1920×1080", "Phone 390×844", "Postcard", "Social Square Post 1080×1080"];
@@ -73,9 +78,18 @@ pub(super) fn home(app: &mut VectorcraftApp, ui: &mut Ui, rect: egui::Rect) {
             overrides.words = Some(WordsOverride::Overlay(words));
         }
     };
+    #[cfg(not(target_arch = "wasm32"))]
+    let previews = {
+        let ctx = child.ctx();
+        if app.home_previews.as_ref().is_some_and(|previews| !previews.ctx.ptr_eq(ctx)) {
+            app.home_previews = None;
+        }
+        let previews = app.home_previews.get_or_insert_with(|| RecentPreviews::new(ctx));
+        previews.refresh(&recent);
+        previews
+    };
     // Learn follows the presets, which stand right under New and Open as in production 0.24.1.
-    let start = StartScreen::new(Bind::bound(&mut app.ui.home_view), Bind::bound(&mut app.ui.home_sort), &recent)
-        .layout(StartLayout::Column)
+    let start = StartScreen::column_with_recent_views(&mut app.ui.home_view, &recent)
         .title(tl!("Welcome to VectorCraft"))
         .subtitle(tl!("Vector illustration — fast, open, scriptable."))
         .new_label(tl!("New file"))
@@ -86,6 +100,8 @@ pub(super) fn home(app: &mut VectorcraftApp, ui: &mut Ui, rect: egui::Rect) {
         .links(&links)
         .links_title(tl!("Community"))
         .section(StartPlace::AfterSections, |ui, _| learn(ui, &mut pressed));
+    #[cfg(not(target_arch = "wasm32"))]
+    let start = start.thumbnails(&previews.thumbnails, previews);
     let out = with_env(&mut child, set_env, |ui| start.show(ui));
     for action in out.actions {
         run_action(app, action);

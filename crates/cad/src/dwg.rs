@@ -101,7 +101,7 @@ const KEY_STEP: usize = 1 << 20;
 /// The largest DWG that one request to the converter holds (8 GiB).
 const MAX_DWG_BYTES: u64 = 8 << 30;
 /// The error of a drawing past [`MAX_DWG_BYTES`].
-const TOO_LARGE: &str = "the DWG drawing is larger than 8 GiB";
+pub(crate) const TOO_LARGE: &str = "the DWG drawing is larger than 8 GiB";
 
 /// How much of [`crate::import::STEPS`] the conversion of a DWG drawing takes.
 pub(crate) const CONVERTED: u64 = 400;
@@ -287,12 +287,13 @@ fn through(
     outcome
 }
 
-/// [`through`], and the conversion stays where `kept` finds it while the [`Held`] lasts, unless the file
-/// changed after its key was made.
+/// [`through`], and the conversion stays where `kept` finds it while the [`Held`] lasts. An error when the
+/// file changed after its key was made.
 fn hold_in(kept: &Mutex<Kept>, source: Source<'_>, convert: impl FnOnce(Source<'_>) -> Result<Converted, String>) -> Result<Held, String> {
     let key = key_in(kept, source);
     let converted = through(kept, (source, key), &now, convert)?;
-    if let Some(key) = key.filter(|_| cancel::quiet(|| source.finish()).is_ok()) {
+    cancel::quiet(|| source.finish()).map_err(|e| e.to_string())?;
+    if let Some(key) = key {
         kept.lock().unwrap_or_else(PoisonError::into_inner).hold(key, &converted);
     }
     Ok(Held { _converted: converted })
@@ -300,8 +301,8 @@ fn hold_in(kept: &Mutex<Kept>, source: Source<'_>, convert: impl FnOnce(Source<'
 
 static KEPT: LazyLock<Mutex<Kept>> = LazyLock::new(Mutex::default);
 
-/// Refuses a drawing whose size alone says that it can't be converted, before its bytes are read for its key.
-fn check_input_size(source: Source<'_>) -> Result<(), String> {
+/// Refuses a drawing whose size alone says that it can't be converted, without reading its bytes.
+pub fn check_input_size(source: Source<'_>) -> Result<(), String> {
     let len = source.len();
     if len > MAX_DWG_BYTES {
         return Err(TOO_LARGE.into());
@@ -537,17 +538,27 @@ mod tests {
         };
         super::through(&kept, (source, key_in(&kept, source)), &now, changing).unwrap();
         assert_eq!(dxf_of(&through(&kept, &bytes, counting(&calls, b"0\nEOF\n")).unwrap()), b"0\nEOF\n");
-        // Neither does one that is held.
-        std::fs::write(&path, &bytes).unwrap();
-        let file = vectorcraft_doc::source::OpenFile::open(&path).unwrap();
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn a_conversion_of_a_changed_file_is_not_held() {
+        use vectorcraft_doc::source::{OpenFile, SourceError};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("plan.dwg");
+        std::fs::write(&path, b"AC1015 one").unwrap();
+        let file = OpenFile::open(&path).unwrap();
         let kept = Mutex::new(Kept::default());
-        let held = super::hold_in(&kept, Source::File(&file), |source| {
+        let calls = std::cell::Cell::new(0);
+        let result = super::hold_in(&kept, Source::File(&file), |source| {
             std::fs::write(&path, b"AC1015 other").unwrap();
             counting(&calls, b"other")(source)
         });
-        let held = held.unwrap();
-        assert_eq!(dxf_of(&held._converted), b"other");
-        assert_eq!(dxf_of(&through(&kept, &bytes, counting(&calls, b"0\nEOF\n")).unwrap()), b"0\nEOF\n");
+        assert_eq!(result.unwrap_err(), SourceError::Changed.to_string());
+        let kept = kept.into_inner().unwrap();
+        assert!(kept.last.is_none());
+        assert!(kept.held.is_empty());
     }
 
     #[test]

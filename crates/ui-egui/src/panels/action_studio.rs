@@ -7,25 +7,27 @@
 
 use std::borrow::Cow;
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 
-use craft::behavior::{ColumnKey, ColumnWidth, DisplayOrder, EditEvent, IconId, ItemSource, Selection};
+use craft::behavior::{DisplayOrder, EditEvent, IconId, ItemSource, Selection};
 use craft::keymap::CommandRef;
 use craft::theme::variant::Tone;
 use craft::ui::buttons::IconButton;
 use craft::ui::contract::{
-    Bind, CollectionEvent, ColumnSpec, Props as _, ReorderRule, SelectMode, Show as _, ShowCollection as _, ShowContainer as _, Sizing, ToggleColumn,
+    Bind, CollectionEvent, Politeness, Props as _, ReorderRule, SelectMode, Show as _, ShowCollection as _, ShowContainer as _, Sizing, announce,
     request_rename,
 };
 use craft::ui::display::{Icon, Picture};
 use craft::ui::layout_components::Stack;
-use craft::ui::list::{List, ListRow, ThumbAspect};
+use craft::ui::list::{List, ListRow, ThumbAspect, TreeLeaves};
 use craft::ui::menu::{Menu, MenuItem, PanelRow};
 use craft::ui::notices::{Notice, NoticeLayout};
 use craft::ui::primitives::IconSpec;
 use craft::ui::runtime::commands::{CommandState, CommandStates};
-use craft::ui::runtime::env::Label;
+use craft::ui::runtime::env::{Env, Label};
 use craft::ui::sections::{FooterAction, FooterBar};
+use craft::ui::style::StyleCx;
 use egui::{Color32, Rect, Ui};
 use serde_json::{Value, json};
 use vectorcraft_doc::{ActionStudio, Document, LiveNode, Lock};
@@ -35,9 +37,6 @@ use crate::panels::actions::PlaybackSpeed;
 
 /// The panel's id in the dock and the Window menu.
 pub const ID: &str = "actionStudio";
-
-const PAUSE: ColumnKey = ColumnKey::new("pause");
-const NAME: ColumnKey = ColumnKey::new("name");
 
 /// The Action Studio panel's session state, which is not saved.
 #[derive(Clone, Debug, Default)]
@@ -56,30 +55,24 @@ pub struct ActionStudioUi {
     pub seen: u64,
     /// A group playback stepping through its entries, one at a time.
     pub playing: Option<LivePlaying>,
-    /// Temporary `"X items played"` notice shown in the footer, fading out over 2 seconds.
-    pub played_notice: Option<PlayedNotice>,
+    /// The number of entries played, pending announcement. The panel announces it in its own
+    /// window after drawing. If the panel is hidden, `advance_playback` announces it.
+    pub played: Option<usize>,
 }
 
-/// Temporary notice displayed in the bottom-left footer area after playing items.
-#[derive(Clone, Debug)]
-pub struct PlayedNotice {
-    /// Number of played entries.
-    pub count: usize,
-    /// When playback completed (seconds on the egui clock).
-    pub started: f64,
-}
-
-/// How long `"X items played"` remains visible before fully fading out.
-const PLAYED_NOTICE_SECS: f64 = 2.0;
-
-/// Ease-out alpha for `played_notice` (1.0 at start, smoothly easing to 0.0 at 2.0 s).
-fn notice_alpha(elapsed: f64) -> f32 {
-    let t = (elapsed / PLAYED_NOTICE_SECS).clamp(0.0, 1.0) as f32;
-    (1.0 - t).powi(3)
-}
-
-fn played_notice_text(count: usize) -> String {
+/// What screen readers hear when a playback of `count` entries ends.
+fn played_text(count: usize) -> String {
     if count == 1 { tl!("1 item played").to_string() } else { crate::i18n::fmt(tl!("{n} items played"), &[("n", &count.to_string())]) }
+}
+
+/// Queues a nonzero playback count for announcement and requests a repaint when a UI context is available.
+fn queue_played(app: &mut VectorcraftApp, count: usize) {
+    if count > 0 {
+        app.ui.action_studio_ui.played = Some(count);
+        if let Some(ctx) = app.ui_ctx.as_ref() {
+            ctx.request_repaint();
+        }
+    }
 }
 
 /// A stepped playback in progress: the document version `(uid, reverts)` it plays in, the
@@ -105,7 +98,6 @@ struct Row {
     name: String,
     detail: String,
     lock: Lock,
-    pause: bool,
     /// A paint entry's recorded colour, for its swatch and editor.
     swatch: Option<Swatch>,
     /// An effect entry's effect id, when the catalog still holds it.
@@ -125,8 +117,7 @@ impl Row {
     }
 }
 
-/// The shown rows as the list's source: groups report their children and open state, the
-/// pause column reports an entry's ticked field.
+/// The shown rows as the list's source: groups report their children and open state.
 struct Rows<'a> {
     rows: &'a [Row],
 }
@@ -152,14 +143,7 @@ impl DisplayOrder<u64> for Rows<'_> {
     }
 }
 
-impl ItemSource<u64> for Rows<'_> {
-    fn toggled(&self, at: usize, column: &ColumnKey) -> bool {
-        *column == PAUSE && self.rows[at].pause
-    }
-    fn toggle_enabled(&self, at: usize, column: &ColumnKey) -> bool {
-        *column == PAUSE && self.rows[at].entry()
-    }
-}
+impl ItemSource<u64> for Rows<'_> {}
 
 /// The display label for an entry's name: default command labels are translated for the
 /// current interface language, while user-renamed labels stay verbatim.
@@ -182,7 +166,6 @@ fn flatten(live: &ActionStudio, doc: &Document) -> Vec<Row> {
                     name,
                     detail,
                     lock: e.lock,
-                    pause: e.pause_type,
                     swatch: entry_swatch(&e.command, &e.params, doc),
                     effect: entry_effect(&e.command, &e.params),
                 });
@@ -196,7 +179,6 @@ fn flatten(live: &ActionStudio, doc: &Document) -> Vec<Row> {
                     name: g.name.clone(),
                     detail: group_detail(g.children.len(), &g.hotkey, g.lock),
                     lock: g.lock,
-                    pause: false,
                     swatch: None,
                     effect: None,
                 });
@@ -211,7 +193,6 @@ fn flatten(live: &ActionStudio, doc: &Document) -> Vec<Row> {
                             name,
                             detail,
                             lock: e.lock,
-                            pause: e.pause_type,
                             swatch: entry_swatch(&e.command, &e.params, doc),
                             effect: entry_effect(&e.command, &e.params),
                         });
@@ -463,31 +444,52 @@ fn group_detail(count: usize, hotkey: &Option<String>, lock: Lock) -> String {
     format!("[{}]", parts.join(" · "))
 }
 
-/// Draws each open group's link: a line from its header to its last shown child,
-/// with the chain icon at its middle, so grouped entries read as one. Collapsed
-/// groups show no children, so they draw no link. The line keeps to the indent
-/// gutter between the header's and the child's name column, falling back to just
-/// Past the header's name when the list draws no indent.
-fn paint_group_links(ui: &mut Ui, groups: &[(u64, Vec<u64>)], rows: &[(u64, Rect)]) {
-    use std::collections::HashMap;
+/// Returns the horizontal position and vertical span of a group's link. The link runs from just
+/// above the header's bottom edge, or from the top of the list when the header is above it, to the
+/// center of the last visible child's row or the bottom of the list. `inset` measures the distance
+/// to the center of the disclosure arrow's column from the leading edge of the row.
+fn group_link(list: Rect, head: Option<Rect>, last: Rect, inset: f32, rtl: bool) -> (f32, egui::Rangef) {
+    let x = if rtl { last.right() - inset } else { last.left() + inset };
+    let top = head.map_or(list.top(), |head| list.top().max(head.bottom() - 1.0));
+    (x, egui::Rangef::new(top, last.center().y.min(list.bottom())))
+}
+
+/// Finds the last child in group order whose row overlaps the list with positive area.
+fn last_visible_child(list: Rect, children: &[u64], rects: &HashMap<u64, Rect>) -> Option<Rect> {
+    children.iter().rev().filter_map(|id| rects.get(id).copied()).find(|rect| rect.intersect(list).is_positive())
+}
+
+/// Draws a link for each open group with a visible child. The line runs down the disclosure arrow's
+/// column to the last visible child, with a gap for the chain icon at its midpoint. Drawing is
+/// clipped to the list area.
+fn paint_group_links(ui: &mut Ui, list: Rect, groups: &[(u64, Vec<u64>)], rows: &[(u64, Rect)]) {
+    const ICON: f32 = 12.0;
     let rects: HashMap<u64, Rect> = rows.iter().copied().collect();
     let color = ui.visuals().text_color().gamma_multiply(0.5);
+    let env = Env::of(ui);
+    let rtl = env.direction.is_rtl();
+    // A row starts with its padding and then the arrow's column, one control icon wide.
+    let inset = {
+        let control = StyleCx::of_env(ui.ctx(), &env).control();
+        control.pad_x + control.icon * 0.5
+    };
+    let clip = ui.clip_rect();
+    ui.set_clip_rect(clip.intersect(list));
     for (group_id, children) in groups {
-        let Some(&head) = rects.get(group_id) else { continue };
-        let mut shown = children.iter().filter_map(|child_id| rects.get(child_id));
-        let Some(first) = shown.next() else { continue };
-        let last = shown.next_back().unwrap_or(first);
-        let bottom = last.center().y;
-        if bottom <= head.bottom() {
+        let Some(last) = last_visible_child(list, children, &rects) else { continue };
+        let (x, line) = group_link(list, rects.get(group_id).copied(), last, inset, rtl);
+        if line.max <= line.min {
             continue;
         }
-        let indent = first.left() - head.left();
-        let x = if indent >= 8.0 { head.left() + indent * 0.5 } else { head.left() + 10.0 };
-        let top = head.bottom() - 1.0;
-        ui.painter().line_segment([egui::pos2(x, top), egui::pos2(x, bottom)], egui::Stroke::new(1.0, color));
-        Icon::new(IconSpec::svg(IconId::new("link")))
-            .show_at(ui, Rect::from_center_size(egui::pos2(x, (top + bottom) * 0.5), egui::Vec2::splat(12.0)));
+        let icon = Rect::from_center_size(egui::pos2(x, line.center()), egui::Vec2::splat(ICON));
+        for (from, to) in [(line.min, icon.top()), (icon.bottom(), line.max)] {
+            if to > from {
+                ui.painter().line_segment([egui::pos2(x, from), egui::pos2(x, to)], egui::Stroke::new(1.0, color));
+            }
+        }
+        Icon::new(IconSpec::svg(IconId::new("link"))).show_at(ui, icon);
     }
+    ui.set_clip_rect(clip);
 }
 
 /// Attach click and hover handling to unlocked 2:1 colour swatch thumbs painted by the list rows.
@@ -532,8 +534,17 @@ enum Act {
     EffectSettings(u64),
 }
 
-/// Draws the panel and runs what the user did in it.
+/// Draws the panel, handles its input, and announces completed playback in the panel's window.
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
+    show_panel(app, ui);
+    if !ui.is_sizing_pass()
+        && let Some(count) = app.ui.action_studio_ui.played.take()
+    {
+        announce(ui.ctx(), played_text(count), Politeness::Polite);
+    }
+}
+
+fn show_panel(app: &mut VectorcraftApp, ui: &mut Ui) {
     let Some(doc_key) = app.session.active().map(|st| (st.uid, st.reverts)) else {
         super::empty_state(ui, ID, tl!("No document"), tl!("Open a document to see its Action Studio list."));
         return;
@@ -547,22 +558,8 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         app.ui.action_studio_ui.manual = false;
         app.ui.action_studio_ui.seen = 0;
         app.ui.action_studio_ui.playing = None;
-        app.ui.action_studio_ui.played_notice = None;
     }
-    let now = ui.ctx().input(|i| i.time);
     let playing = app.ui.action_studio_ui.playing.is_some();
-    let notice_display = app.ui.action_studio_ui.played_notice.as_ref().and_then(|notice| {
-        let elapsed = now - notice.started;
-        if elapsed >= PLAYED_NOTICE_SECS {
-            None
-        } else {
-            ui.ctx().request_repaint();
-            Some((played_notice_text(notice.count), notice_alpha(elapsed)))
-        }
-    });
-    if notice_display.is_none() {
-        app.ui.action_studio_ui.played_notice = None;
-    }
     let Some(active) = app.session.active() else { return };
     let recording_paused = active.action_studio.recording_paused;
     let group_links: Vec<(u64, Vec<u64>)> = active
@@ -612,7 +609,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     Stack::new()
         .fill()
         .footer(|ui, _| {
-            let (footer, _) = FooterBar::actions([
+            let footer = FooterBar::actions([
                 FooterAction::new(IconId::new("trash-2"), tl!("Clear Action Studio List")),
                 FooterAction::new(IconId::new("x"), tl!("Delete Selected Entries")).enabled(!selected.is_empty()),
                 FooterAction::new(IconId::new("save"), tl!("Save Selected as Action")).enabled(picked.is_some()),
@@ -633,17 +630,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                     FooterAction::new(IconId::new("play"), tl!("Play Selected Entry or Group")).enabled(!selected.is_empty())
                 },
             ])
-            .show_footer_leading(ui, |ui, _| {
-                if let Some((text, alpha)) = notice_display.as_ref() {
-                    let color = ui.visuals().text_color().gamma_multiply(*alpha);
-                    let font = egui::TextStyle::Body.resolve(ui.style());
-                    let galley = ui.painter().layout_no_wrap(text.clone(), font, color);
-                    let (_, rect) = ui.allocate_space(galley.size());
-                    if !ui.is_sizing_pass() {
-                        ui.painter().galley(rect.min, galley, color);
-                    }
-                }
-            });
+            .show_footer(ui);
             if !ui.is_sizing_pass() {
                 footer_pick = footer.picked;
             }
@@ -658,20 +645,19 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                 .layout(NoticeLayout::Centred)
                 .show(ui);
             }
-            let columns =
-                vec![ColumnSpec::toggle(PAUSE, Label::Empty, ToggleColumn::default()), ColumnSpec::new(NAME, Label::Empty, ColumnWidth::fill(1.0))];
             // Fully locked rows can be played and renamed but not dragged.
             let drag_locked: std::collections::HashSet<u64> = rows.iter().filter(|r| r.lock == Lock::Full).map(|r| r.key).collect();
             let sizing = ui.is_sizing_pass();
             let mut row_rects: Vec<(u64, Rect)> = Vec::new();
-            let mut hit_rects: Vec<Rect> = Vec::new();
             let swatch_rects: Rc<RefCell<Vec<(u64, Rect, bool)>>> = Rc::new(RefCell::new(Vec::new()));
             let gear_acts: Rc<RefCell<Vec<Act>>> = Rc::new(RefCell::new(Vec::new()));
             let swatch_border = ui.visuals().text_color().gamma_multiply(0.4);
             let mut list = List::<u64>::new(tl!("Action Studio"))
                 .id(ui.scope_id().with(("action-studio-rows", document)))
                 .tree(true)
-                .columns(columns)
+                // A child's name is cut before its indent narrows, so its icon stays clear of the
+                // group's link in a narrow panel.
+                .tree_leaves(TreeLeaves::NoDisclosure)
                 .select(SelectMode::Multi)
                 .command_click(true)
                 .deletable(true)
@@ -686,7 +672,8 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             }
             let out = list.show_items(ui, &Rows { rows: &rows }, &mut |key, icx| {
                 let row = &rows[icx.at];
-                let mut item = ListRow::new(row.name.clone()).depth(row.depth).cells(icx.cells()).state(icx.row.clone()).striped(icx.at % 2 == 1);
+                // Two steps in for a child: past the group's disclosure arrow and one level.
+                let mut item = ListRow::new(row.name.clone()).depth(row.depth * 2).state(icx.row.clone()).striped(icx.at % 2 == 1);
                 if row.group {
                     item = item.group(icx.row.open);
                 }
@@ -729,10 +716,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                     item = item.detail(row.detail.clone()).detail_after();
                 }
                 if !sizing {
-                    // The name cell starts past the tree indent, so the gap between a
-                    // header's and its child's left edge is the indent the link uses.
-                    row_rects.push((*key, icx.cell(&NAME).unwrap_or(icx.rect)));
-                    hit_rects.push(icx.rect);
+                    row_rects.push((*key, icx.rect));
                 }
                 item
             });
@@ -744,11 +728,6 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             }
             for event in &out.events {
                 match event {
-                    CollectionEvent::Toggle(edit) => {
-                        if let Some(after) = edit.value() {
-                            pending.push(("actionStudio.setPauseType", json!({ "id": after.key, "paused": after.on })));
-                        }
-                    }
                     CollectionEvent::Open(change) => {
                         pending.push(("actionStudio.setCollapsed", json!({ "id": change.key, "collapsed": !change.open })));
                     }
@@ -782,7 +761,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             // A click on no row clears the selection, back to the default behaviour.
             if out.response.clicked()
                 && let Some(pos) = out.response.interact_pointer_pos()
-                && !hit_rects.iter().any(|rect| rect.contains(pos))
+                && !row_rects.iter().any(|(_, rect)| rect.contains(pos))
             {
                 selection = Selection::default();
                 manual = false;
@@ -841,7 +820,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             if let Some(key) = rename_row {
                 request_rename(ui.ctx(), out.response.id, &key);
             }
-            paint_group_links(ui, &group_links, &row_rects);
+            paint_group_links(ui, out.response.rect, &group_links, &row_rects);
         });
     for (command, params) in pending {
         if app.session.active().map(|st| (st.uid, st.reverts)) != Some(doc_key) {
@@ -906,7 +885,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             if playing {
                 app.ui.action_studio_ui.playing = None;
             } else {
-                play_all(app, &selected, now);
+                play_all(app, &selected);
             }
         }
         _ => {}
@@ -921,7 +900,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             break;
         }
         match act {
-            Act::Play(id) => play(app, id, now),
+            Act::Play(id) => play(app, id),
             Act::Delete(id) => {
                 let _ = app.run("actionStudio.delete", json!({ "id": id }));
             }
@@ -1116,7 +1095,7 @@ fn entry_is_full_locked(live: &ActionStudio, id: u64) -> bool {
 }
 
 /// Play an entry or a group: at once with Accelerated, stepped with the other speeds.
-fn play(app: &mut VectorcraftApp, id: u64, now: f64) {
+fn play(app: &mut VectorcraftApp, id: u64) {
     let Some((count, entries)) = app.session.active().and_then(|st| {
         let live = &st.action_studio;
         if live.find_entry(id).is_some() {
@@ -1131,11 +1110,7 @@ fn play(app: &mut VectorcraftApp, id: u64, now: f64) {
     };
     match app.ui.action_playback.speed {
         PlaybackSpeed::Accelerated => match app.run("actionStudio.play", json!({ "id": id })) {
-            Ok(_) => {
-                if count > 0 {
-                    app.ui.action_studio_ui.played_notice = Some(PlayedNotice { count, started: now });
-                }
-            }
+            Ok(_) => queue_played(app, count),
             Err(e) => app.status(e),
         },
         _ => {
@@ -1248,7 +1223,7 @@ fn ungroup_groups(app: &mut VectorcraftApp, groups: &[u64]) {
 
 /// Play the selected entries and groups one by one in list order: each at once with
 /// Accelerated, their steps queued back to back with the other speeds.
-fn play_all(app: &mut VectorcraftApp, ids: &[u64], now: f64) {
+fn play_all(app: &mut VectorcraftApp, ids: &[u64]) {
     let Some(items): Option<Vec<(u64, Vec<u64>)>> = app.session.active().map(|st| {
         let live = &st.action_studio;
         ids.iter()
@@ -1280,9 +1255,7 @@ fn play_all(app: &mut VectorcraftApp, ids: &[u64], now: f64) {
                     }
                 }
             }
-            if played > 0 {
-                app.ui.action_studio_ui.played_notice = Some(PlayedNotice { count: played, started: now });
-            }
+            queue_played(app, played);
         }
         _ => {
             let entries: Vec<u64> = items.into_iter().flat_map(|(_, children)| children).collect();
@@ -1299,6 +1272,10 @@ fn play_all(app: &mut VectorcraftApp, ids: &[u64], now: f64) {
 /// driven from the app's frame loop so playback finishes (or cancels on doc switch) even
 /// while the Action Studio panel is hidden.
 pub(crate) fn advance_playback(app: &mut VectorcraftApp, ctx: &egui::Context, now: f64) {
+    // The panel was not drawn in the frame in which the playback ended.
+    if let Some(count) = app.ui.action_studio_ui.played.take() {
+        announce(ctx, played_text(count), Politeness::Polite);
+    }
     let Some(mut playing) = app.ui.action_studio_ui.playing.take() else { return };
     // The steps name entries of one document version; switch or revert and playback stops.
     if app.session.active().map(|st| (st.uid, st.reverts)) != Some(playing.document) {
@@ -1331,15 +1308,15 @@ pub(crate) fn advance_playback(app: &mut VectorcraftApp, ctx: &egui::Context, no
     playing.next += 1;
     if let Err(e) = app.run("actionStudio.play", json!({ "id": id })) {
         app.status(e);
+        queue_played(app, playing.next - 1);
         return;
     }
     if playing.next < playing.entries.len() {
         playing.pause_pending = pause > 0.0;
         ctx.request_repaint();
         app.ui.action_studio_ui.playing = Some(playing);
-    } else if !playing.entries.is_empty() {
-        app.ui.action_studio_ui.played_notice = Some(PlayedNotice { count: playing.entries.len(), started: now });
-        ctx.request_repaint();
+    } else {
+        queue_played(app, playing.entries.len());
     }
 }
 
@@ -1465,8 +1442,7 @@ pub(crate) fn run(app: &mut VectorcraftApp, id: &str, _params: &Value) -> Option
                 let rows = flatten(&active.action_studio, &active.doc);
                 ordered_selection(&rows, &app.ui.action_studio_ui.selection)
             };
-            let now = app.ui_ctx.as_ref().map_or(0.0, |ctx| ctx.input(|i| i.time));
-            play_all(app, &selected, now);
+            play_all(app, &selected);
             Some(Ok(Value::Null))
         }
         _ => None,
@@ -1477,6 +1453,7 @@ pub(crate) fn run(app: &mut VectorcraftApp, id: &str, _params: &Value) -> Option
 mod tests {
     use super::*;
     use crate::tests::panel_harness::{Panel, previews_of};
+    use craft::ui::contract::Role;
     use vectorcraft_color::Color;
     use vectorcraft_engine::Session;
 
@@ -1797,7 +1774,7 @@ mod tests {
         assert_eq!(first_two.len(), 2);
         let group = run(&mut app, "actionStudio.group", json!({ "id": first_two[1], "target": first_two[0] }))["group"].as_u64().unwrap();
         app.ui.action_playback.speed = PlaybackSpeed::Step;
-        play_all(&mut app, &[group], 0.0);
+        play_all(&mut app, &[group]);
         let playing = app.ui.action_studio_ui.playing.as_ref().expect("a stepped group play queues its entries");
         assert_eq!(playing.entries, first_two, "a played group starts from its first entry, in list order");
     }
@@ -2036,10 +2013,11 @@ mod tests {
         run(&mut app, "effect.apply", json!({ "ids": [drawn], "effect": "threeD.extrude", "params": {} }));
         let mut panel = Panel::new(app, show);
         panel.frame();
+        // A row's accessible name holds its name and its detail.
         let name = {
             let app = panel.app();
             let st = app.session.active().unwrap();
-            flatten(&st.action_studio, &st.doc).into_iter().find(|r| r.effect.is_some()).map(|r| r.name).unwrap()
+            flatten(&st.action_studio, &st.doc).into_iter().find(|r| r.effect.is_some()).map(|r| format!("{}, {}", r.name, r.detail)).unwrap()
         };
         panel.secondary_click(&name);
         assert!(panel.shows("Effect Settings…"), "a known effect offers its settings");
@@ -2147,12 +2125,216 @@ mod tests {
     }
 
     #[test]
-    fn played_notice_formats_and_fades_with_ease_out() {
-        assert_eq!(played_notice_text(1), "1 item played");
-        assert_eq!(played_notice_text(3), "3 items played");
-        assert!((notice_alpha(0.0) - 1.0).abs() < 1e-6);
-        assert!(notice_alpha(1.0) > 0.0 && notice_alpha(1.0) < 0.5, "cubic ease-out at midpoint: {}", notice_alpha(1.0));
-        assert!((notice_alpha(PLAYED_NOTICE_SECS) - 0.0).abs() < 1e-6);
+    fn played_text_counts_the_entries() {
+        assert_eq!(played_text(1), "1 item played");
+        assert_eq!(played_text(3), "3 items played");
+    }
+
+    /// An app whose list holds one open group of two entries, "First step" and "Second step", and
+    /// the group's id.
+    fn grouped_app() -> (VectorcraftApp, u64) {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        run(&mut app, "file.new", json!({ "width": 200, "height": 200 }));
+        run(&mut app, "actionStudio.setRecording", json!({ "paused": false }));
+        run(&mut app, "shape.rectangle", json!({ "x": 20, "y": 20, "width": 60, "height": 60 }));
+        run(&mut app, "shape.rectangle", json!({ "x": 90, "y": 20, "width": 60, "height": 60 }));
+        let ids = entry_ids(&app, "shape.rectangle");
+        run(&mut app, "actionStudio.rename", json!({ "id": ids[0], "name": "First step" }));
+        run(&mut app, "actionStudio.rename", json!({ "id": ids[1], "name": "Second step" }));
+        let group = run(&mut app, "actionStudio.group", json!({ "id": ids[1], "target": ids[0] }))["group"].as_u64().unwrap();
+        (app, group)
+    }
+
+    fn tick_playback(app: &mut VectorcraftApp, ui: &mut Ui) {
+        let (ctx, now) = (ui.ctx().clone(), ui.input(|i| i.time));
+        advance_playback(app, &ctx, now);
+    }
+
+    /// The panel with the step the app's frame loop runs before it, so stepped playback moves on.
+    fn show_with_playback(app: &mut VectorcraftApp, ui: &mut Ui) {
+        tick_playback(app, ui);
+        show(app, ui);
+    }
+
+    #[test]
+    fn playback_moves_no_footer_button_and_is_announced_once() {
+        const BUTTONS: [&str; 4] = ["Clear Action Studio List", "Delete Selected Entries", "Lock Selected Entries", "Ungroup Selected"];
+        for speed in [PlaybackSpeed::Accelerated, PlaybackSpeed::Pause] {
+            let (mut app, group) = grouped_app();
+            app.ui.action_playback.speed = speed;
+            app.ui.action_playback.seconds = 60;
+            let mut panel = Panel::new(app, if speed == PlaybackSpeed::Accelerated { show } else { show_with_playback });
+            // The buttons fill most of the footer, so there is no room beside them.
+            panel.room(egui::vec2(260.0, 400.0));
+            panel.frame();
+            panel.app().ui.action_studio_ui.selection = Selection::single(group);
+            panel.frame();
+            let places = |panel: &Panel| BUTTONS.map(|name| panel.rect_role(name, Role::BUTTON));
+            let still = places(&panel);
+            let play = panel.rect_role("Play Selected Entry or Group", Role::BUTTON);
+            panel.take_said();
+            panel.click_role("Play Selected Entry or Group", Role::BUTTON);
+            panel.frame();
+            if speed == PlaybackSpeed::Pause {
+                // The second step waits for its pause to end.
+                assert_eq!(panel.rect_role("Stop Playback", Role::BUTTON), play, "Stop takes the place of Play");
+                assert_eq!(places(&panel), still, "the buttons keep their places during the playback");
+                let mut app = panel.app();
+                app.ui.action_playback.speed = PlaybackSpeed::Step;
+                let playing = app.ui.action_studio_ui.playing.as_mut().expect("the playback waits before its second step");
+                playing.due = 0.0;
+                playing.pause_pending = false;
+            }
+            for _ in 0..3 {
+                panel.frame();
+                assert_eq!(places(&panel), still, "{speed:?}: the buttons keep their places");
+                assert_eq!(panel.rect_role("Play Selected Entry or Group", Role::BUTTON), play, "{speed:?}: Play is back in its place");
+                assert!(panel.painted(&played_text(2)).is_empty(), "{speed:?}: nothing is drawn for a finished playback");
+            }
+            let said: Vec<String> = panel.take_said().into_iter().filter(|said| *said == played_text(2)).collect();
+            assert_eq!(said.len(), 1, "{speed:?}: screen readers hear the count once");
+
+            if speed == PlaybackSpeed::Accelerated {
+                super::run(&mut panel.app(), "ui.actionStudio.playSelected", &Value::Null).unwrap().unwrap();
+                assert_eq!(panel.app().ui.action_studio_ui.played, Some(2), "menu playback queues the count");
+                panel.frame();
+                assert_eq!(panel.app().ui.action_studio_ui.played, None, "the panel consumes the count");
+                let both_played = played_text(2);
+                assert_eq!(panel.take_said().iter().filter(|said| **said == both_played).count(), 1);
+                panel.frame();
+                assert!(!panel.take_said().contains(&both_played), "the next frame does not repeat the announcement");
+            }
+        }
+    }
+
+    #[test]
+    fn a_double_clicked_entry_is_announced_and_a_failed_one_is_not() {
+        let (mut app, _) = grouped_app();
+        app.ui.action_playback.speed = PlaybackSpeed::Accelerated;
+        record_broken_step(&mut app);
+        let mut panel = Panel::new(app, show);
+        panel.frame();
+        panel.take_said();
+        let at = panel.painted("First step")[0].center();
+        panel.double_click_at(at);
+        panel.frame();
+        let single_played = played_text(1);
+        assert_eq!(panel.take_said().iter().filter(|said| **said == single_played).count(), 1, "the played entry is announced");
+
+        panel.advance(1.0);
+        panel.app().ui.status.clear();
+        let at = panel.painted("Broken step")[0].center();
+        panel.double_click_at(at);
+        panel.frame();
+        assert!(panel.app().ui.status.contains("no.such.command"), "the refusal is shown");
+        assert!(
+            !panel.take_said().iter().any(|said| said == &single_played || said.ends_with(" items played")),
+            "failed playback has no completion announcement"
+        );
+    }
+
+    fn record_broken_step(app: &mut VectorcraftApp) -> u64 {
+        let live = std::sync::Arc::make_mut(&mut app.session.active_mut().unwrap().action_studio);
+        live.record("Broken step".into(), "no.such.command".into(), json!({})).unwrap()
+    }
+
+    #[test]
+    fn stepped_playback_announces_successful_entries_after_an_error() {
+        let (mut app, group) = grouped_app();
+        let first = app.session.active().unwrap().action_studio.find_group(group).unwrap().children[0].id;
+        let broken = record_broken_step(&mut app);
+        app.ui.action_playback.speed = PlaybackSpeed::Step;
+        let mut panel = Panel::new(app, tick_playback);
+        play_all(&mut panel.app(), &[first, broken]);
+        for _ in 0..4 {
+            panel.frame();
+        }
+        assert!(panel.app().ui.status.contains("no.such.command"), "the playback error is shown");
+        let single_played = played_text(1);
+        assert_eq!(panel.take_said().iter().filter(|said| **said == single_played).count(), 1);
+    }
+
+    #[test]
+    fn last_visible_child_skips_rows_below_the_list() {
+        let list = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(100.0, 40.0));
+        let visible = Rect::from_min_max(egui::pos2(0.0, 30.0), egui::pos2(100.0, 50.0));
+        let below = Rect::from_min_max(egui::pos2(0.0, 50.0), egui::pos2(100.0, 70.0));
+        let rects = HashMap::from([(1, visible), (2, below)]);
+        assert_eq!(last_visible_child(list, &[2], &rects), None);
+        assert_eq!(last_visible_child(list, &[1, 2], &rects), Some(visible));
+    }
+
+    #[test]
+    fn a_group_link_starts_at_its_header_or_at_the_top_of_the_list_on_the_side_of_the_arrow() {
+        let row = |at: f32| Rect::from_min_size(egui::pos2(10.0, 100.0 + at * 20.0), egui::vec2(200.0, 20.0));
+        let list = Rect::from_min_size(egui::pos2(10.0, 90.0), egui::vec2(200.0, 300.0));
+        let (x, line) = group_link(list, Some(row(0.0)), row(2.0), 15.0, false);
+        assert_eq!((x, line.min, line.max), (25.0, 119.0, 150.0), "from under the header to the middle of the last child");
+        let (x, line) = group_link(list, None, row(2.0), 15.0, true);
+        assert_eq!((x, line.min, line.max), (195.0, 90.0, 150.0), "mirrored, and from the list's top without a header");
+        let (_, line) = group_link(list, Some(row(-3.0)), row(14.2), 15.0, false);
+        assert_eq!((line.min, line.max), (90.0, 390.0), "only the part inside the list when both rows reach past it");
+    }
+
+    #[test]
+    fn a_group_link_lies_beside_the_lock_icons_of_its_entries() {
+        let (mut app, group) = grouped_app();
+        // The colour swatch and, on the selected row, the menu button take room from the third row's name.
+        run(&mut app, "paint.setFill", json!({ "color": "#ff8800" }));
+        let fill = entry_ids(&app, "paint.setFill")[0];
+        run(&mut app, "actionStudio.rename", json!({ "id": fill, "name": "Third step" }));
+        run(&mut app, "actionStudio.move", json!({ "id": fill, "parent": group, "index": 2 }));
+        run(&mut app, "actionStudio.setLock", json!({ "id": group, "lock": "history" }));
+        let entries: Vec<u64> = app.session.active().unwrap().action_studio.find_group(group).unwrap().children.iter().map(|e| e.id).collect();
+        assert_eq!(entries.len(), 3, "the group holds the three steps");
+        for id in entries {
+            run(&mut app, "actionStudio.setLock", json!({ "id": id, "lock": "history" }));
+        }
+        let mut panel = Panel::new(app, show);
+        panel.frame();
+        panel.app().ui.action_studio_ui.selection = Selection::single(fill);
+        for width in [180.0, 260.0, 420.0] {
+            panel.room(egui::vec2(width, 400.0));
+            panel.frame();
+            let first = panel.painted("First step")[0];
+            let (top, names) = (first.top(), first.left());
+            let bottom = panel.painted("Third step")[0].bottom();
+            let icons: Vec<Rect> = panel
+                .clipped_shapes()
+                .iter()
+                .filter(|(_, shape)| match shape {
+                    egui::Shape::Mesh(mesh) => mesh.texture_id != egui::TextureId::default(),
+                    egui::Shape::Rect(rect) => rect.brush.is_some(),
+                    _ => false,
+                })
+                .map(|(_, shape)| shape.visual_bounding_rect())
+                .filter(|rect| rect.center().y > top && rect.center().y < bottom && rect.center().x < names)
+                .collect();
+            assert_eq!(icons.len(), 4, "width {width}: three locks and one chain, not {icons:?}");
+            for (at, icon) in icons.iter().enumerate() {
+                assert!(!icons[at + 1..].iter().any(|other| icon.intersects(*other)), "width {width}: the icons lie apart: {icons:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_click_on_a_row_icon_selects_the_row_and_pauses_nothing() {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        run(&mut app, "file.new", json!({ "width": 200, "height": 200 }));
+        run(&mut app, "actionStudio.setRecording", json!({ "paused": false }));
+        run(&mut app, "shape.rectangle", json!({ "x": 20, "y": 20, "width": 60, "height": 60 }));
+        run(&mut app, "shape.ellipse", json!({ "x": 90, "y": 20, "width": 60, "height": 60 }));
+        let id = entry_ids(&app, "shape.rectangle")[0];
+        run(&mut app, "actionStudio.rename", json!({ "id": id, "name": "First step" }));
+        run(&mut app, "actionStudio.setLock", json!({ "id": id, "lock": "history" }));
+        let mut panel = Panel::new(app, show);
+        panel.frame();
+        let name = panel.painted("First step")[0];
+        panel.click_at(egui::pos2(name.left() - 14.0, name.center().y));
+        panel.frame();
+        let app = panel.app();
+        assert_eq!(app.ui.action_studio_ui.selection.lead, Some(id), "the row is selected");
+        assert!(!app.session.active().unwrap().action_studio.find_entry(id).unwrap().pause_type, "its command type still records");
     }
 
     #[test]
@@ -2181,7 +2363,7 @@ mod tests {
 
     #[test]
     fn stepped_playback_advances_from_frame_loop_while_panel_is_hidden() {
-        let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
         run(&mut app, "file.new", json!({ "width": 200, "height": 200 }));
         run(&mut app, "actionStudio.setRecording", json!({ "paused": false }));
         run(&mut app, "shape.rectangle", json!({ "x": 10, "y": 10, "width": 20, "height": 20 }));
@@ -2189,15 +2371,17 @@ mod tests {
         let doc_key = app.session.active().map(|st| (st.uid, st.reverts)).unwrap();
         let before = app.session.active().unwrap().doc.layers[0].children().map_or(0, Vec::len);
         app.ui.action_playback.speed = PlaybackSpeed::Step;
-        app.ui.action_studio_ui.playing =
+        let mut panel = Panel::new(app, tick_playback);
+        panel.app().ui.action_studio_ui.playing =
             Some(LivePlaying { document: doc_key, entries: vec![rect_entry, rect_entry], next: 0, due: 0.0, pause_pending: false });
-        let ctx = app.ui_ctx.clone().unwrap();
-        // Run frame loop ticks without drawing the Action Studio panel.
-        advance_playback(&mut app, &ctx, 1.0);
-        advance_playback(&mut app, &ctx, 2.0);
-        assert!(app.ui.action_studio_ui.playing.is_none(), "stepped playback finishes while hidden");
-        let after = app.session.active().unwrap().doc.layers[0].children().map_or(0, Vec::len);
+        for _ in 0..4 {
+            panel.frame();
+        }
+        assert!(panel.app().ui.action_studio_ui.playing.is_none(), "stepped playback finishes while hidden");
+        let after = panel.app().session.active().unwrap().doc.layers[0].children().map_or(0, Vec::len);
         assert_eq!(after, before + 2, "both stepped entries played from frame loop");
+        let both_played = played_text(2);
+        assert_eq!(panel.take_said().iter().filter(|said| **said == both_played).count(), 1);
     }
 
     #[test]
