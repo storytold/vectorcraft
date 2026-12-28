@@ -15,6 +15,7 @@
 //!   cost doesn't grow with the radius, and sample counts come from the effect's quality.
 //! - Beyond the raster's edges is transparency.
 
+mod along;
 mod artistic;
 mod blur;
 mod brushstrokes;
@@ -251,9 +252,9 @@ pub enum PixelFx {
     /// Sketch › Bas Relief: low relief lit from `light`, keeping the finer features as `detail`
     /// (1..15) says and rounded by `smoothness` (1..15).
     BasRelief { detail: f64, smoothness: f64, light: Light },
-    /// Sketch › Charcoal: dark areas and edges smeared diagonally, more broadly the higher
-    /// `thickness` (1..7) is and as fine as `detail` (0..5) says; `balance` (0..100) sets how far
-    /// into the lights the charcoal reaches.
+    /// Sketch › Charcoal: dark detailed areas hatched along both diagonals, as fine as `detail`
+    /// (0..5) says, and lines along edges that rise to the right. Above 1, `thickness` (1..7) adds
+    /// outlines inside dark flat areas, broader the higher it is; `balance` (0..100) sets how far into the lights the charcoal reaches.
     Charcoal { thickness: f64, detail: f64, balance: f64 },
     /// Sketch › Photocopy: ink where a pixel is darker than its surroundings, which `detail`
     /// (1..24) widens, as dense as `darkness` (1..50) says.
@@ -774,6 +775,7 @@ impl PixelFx {
             | PixelFx::RoughPastels { .. }
             | PixelFx::Spatter { .. }
             | PixelFx::SprayedStrokes { .. }
+            | PixelFx::Stamp { .. }
             | PixelFx::Underpainting { .. }
             | PixelFx::DiffuseGlow { .. }
             | PixelFx::Glass { .. }
@@ -922,7 +924,9 @@ impl PixelFx {
             PixelFx::Glass { distortion, .. } if distortion > 0.0 => std::f64::consts::FRAC_1_SQRT_2,
             PixelFx::OceanRipple { magnitude, .. } if magnitude > 0.0 => std::f64::consts::FRAC_1_SQRT_2,
             PixelFx::Reticulation { .. } => sketch::MEDIAN_MARKS,
-            PixelFx::ChalkCharcoal { .. } | PixelFx::Charcoal { .. } | PixelFx::WaterPaper { .. } => sketch::MARKS_AROUND,
+            // The tones spread by a mark before the strokes are drawn.
+            PixelFx::ChalkCharcoal { .. } => 1.0 + sketch::MARKS_AROUND,
+            PixelFx::Charcoal { .. } | PixelFx::WaterPaper { .. } => sketch::MARKS_AROUND,
             PixelFx::AccentedEdges { .. } => brushstrokes::ACCENT_CELLS,
             PixelFx::AngledStrokes { .. } => brushstrokes::diagonal_cells(1),
             PixelFx::Crosshatch { strength, .. } => brushstrokes::diagonal_cells(strength),
