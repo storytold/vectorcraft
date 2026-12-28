@@ -20,11 +20,23 @@ pub(crate) fn in_order(font: &skrifa::FontRef<'_>) -> bool {
     font.table_directory.table_records().is_sorted_by_key(|record| record.tag())
 }
 
+/// The bytes at the start of the font file `data` that belong to no face: a collection's header, the
+/// places of its faces and, in version 2, the three fields of its signature.
+fn collection_header_len(data: &[u8]) -> usize {
+    let word = |at: usize| data.get(at..).and_then(|rest| rest.first_chunk()).map_or(0, |bytes| u32::from_be_bytes(*bytes));
+    if !data.starts_with(b"ttcf") {
+        return 0;
+    }
+    let signature = if word(4) >= 0x0002_0000 { 12 } else { 0 };
+    (word(8) as usize).saturating_mul(4).saturating_add(12 + signature)
+}
+
 /// Puts the table directories that are out of order in the font file `data` in order in `copy`, a
 /// copy of it. The tables stay where they are. A damaged entry of a collection can lead to the data
 /// of another face, and the bytes there can pass for a directory: `GPOS` and `head` start with the
 /// version number a font does. So a directory is only sorted when its face has a readable `cmap`
-/// table and its records lie outside the directories and tables of all such faces.
+/// table and its records lie outside the collection's own header and the directories and tables of
+/// all such faces.
 pub(crate) fn sort(copy: &mut [u8], data: &[u8]) {
     let faces = || skrifa::FontRef::fonts(data).take(MAX_FACES as usize).flatten().filter(|font| font.cmap().is_ok());
     // Each directory, its header included, and whether it is in order. Faces may share one.
@@ -38,11 +50,12 @@ pub(crate) fn sort(copy: &mut [u8], data: &[u8]) {
         .collect();
     directories.sort_unstable_by_key(|(place, _)| place.start);
     directories.dedup();
+    let header = collection_header_len(data);
     // The records to sort: apart from each other, by their place.
     let mut unsorted: Vec<Range<usize>> = Vec::new();
     for (place, _) in directories.iter().filter(|(_, in_order)| !in_order) {
         let records = place.start + HEADER_LEN..place.end;
-        if !directories.iter().any(|(other, _)| other != place && other.start < records.end && records.start < other.end) {
+        if records.start >= header && !directories.iter().any(|(other, _)| other != place && other.start < records.end && records.start < other.end) {
             unsorted.push(records);
         }
     }
@@ -53,6 +66,10 @@ pub(crate) fn sort(copy: &mut [u8], data: &[u8]) {
         for table in font.table_directory.table_records() {
             let start = table.offset() as usize;
             let end = start.saturating_add(table.length() as usize);
+            // A table without bytes, or not all in the file: the reader has none of it.
+            if start == end || end > data.len() {
+                continue;
+            }
             let first = unsorted.partition_point(|records| records.end <= start);
             let last = unsorted.partition_point(|records| records.start < end);
             if first < last {

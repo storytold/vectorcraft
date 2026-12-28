@@ -108,3 +108,45 @@ fn a_directory_in_the_data_of_another_face_is_left_alone() {
         assert!(copy == file, "{what}");
     }
 }
+
+/// The same with a damaged entry that leads into the header of the collection: into the places of
+/// its faces, or into the signature fields that follow them in version 2.
+#[test]
+fn a_directory_in_the_header_of_a_collection_is_left_alone() {
+    let mut font = pair_kerning_font().unwrap();
+    let len = 12 + 16 * usize::from(u16::from_be_bytes([font[4], font[5]]));
+    // The header, the places of two faces, the damaged directory and the font.
+    let base = 12 + 8 + len;
+    for record in font[12..len].as_chunks_mut::<16>().0 {
+        let offset = u32::from_be_bytes(record[8..12].try_into().unwrap()) + base as u32;
+        record[8..12].copy_from_slice(&offset.to_be_bytes());
+    }
+    // Every word of the directory counts as a place, or only the three before its records.
+    for (version, places) in [(1_u16, 2 + len / 4), (2, 2 + 3)] {
+        let words = [u32::from(version) << 16, places as u32, base as u32, 20];
+        let header = [&b"ttcf"[..], words.map(u32::to_be_bytes).as_flattened()].concat();
+        let file = [&header[..], &reversed(&font[..len]), &font].concat();
+        let damaged = skrifa::FontRef::from_index(&file, 1).unwrap();
+        assert!(damaged.table_data(skrifa::Tag::new(b"cmap")).is_some(), "version {version}");
+        assert!(!crate::table_order::in_order(&damaged), "version {version}");
+        let mut copy = file.clone();
+        crate::table_order::sort(&mut copy, &file);
+        assert!(copy == file, "version {version}");
+    }
+}
+
+/// A table without bytes, or one that runs past the end of the file, holds nothing to keep, also when
+/// it is said to start inside the directory.
+#[test]
+fn a_table_without_readable_bytes_does_not_keep_a_directory_out_of_order() {
+    let font = reversed(&pair_kerning_font().unwrap());
+    for length in [0, font.len() as u32] {
+        let mut font = font.clone();
+        let post = font[12..].as_chunks_mut::<16>().0.iter_mut().find(|record| record.starts_with(b"post")).unwrap();
+        // The offset 16 is inside the first record.
+        post[8..].copy_from_slice([16, length].map(u32::to_be_bytes).as_flattened());
+        let mut copy = font.clone();
+        crate::table_order::sort(&mut copy, &font);
+        assert!(crate::table_order::in_order(&skrifa::FontRef::new(&copy).unwrap()), "{length} bytes");
+    }
+}
