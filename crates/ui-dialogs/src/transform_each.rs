@@ -1,8 +1,8 @@
 //! Object → Transform → Transform Each: scale, move and rotate every selected object about its own
 //! reference point, with reflection, randomness, Transform Objects, Transform Patterns, Scale
 //! Corners and Scale Strokes & Effects (`object.transformEach`), previewed live on the canvas. Its
-//! Scale, Move and Rotate rows, the reflection checks and the reference point are the Transform
-//! effect's too ([`rows`], [`reflect_checks`], [`reference_point`]).
+//! Scale, Move and Rotate rows and the reference point are the Transform effect's too ([`rows`],
+//! [`reference_point`]).
 //!
 //! Fields: `scaleH`, `scaleV` (percentages, or with Absolute each object's width and height in pt),
 //! `relative` (Relative or Absolute scaling), `moveH`, `moveV` (pt), `rotate` (°), `reflectX`,
@@ -488,7 +488,7 @@ pub(crate) fn rows(ui: &mut Ui, fields: &mut DialogFields, lengths: LengthUnits,
     shown.output
 }
 
-/// The Reflect X, Reflect Y and Random options of Transform Each and the Transform effect.
+/// The Reflect X, Reflect Y and Random options of Transform Each, on one line with room for them.
 pub(crate) fn reflect_checks(ui: &mut Ui, fields: &mut DialogFields) -> Response {
     const KEYS: [&str; 3] = ["reflectX", "reflectY", "random"];
     let mut edits = [None; 3];
