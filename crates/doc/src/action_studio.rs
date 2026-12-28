@@ -56,6 +56,14 @@ pub struct LiveEntry {
     pub hotkey: Option<String>,
 }
 
+impl LiveEntry {
+    /// Whether the history limit leaves this entry in the list: either lock keeps it, and so does
+    /// a ticked pause field, so a paused command type stays paused until it is resumed.
+    pub fn survives_limit(&self) -> bool {
+        self.pause_type || self.lock.survives_limit()
+    }
+}
+
 /// A named group of entries, played and moved as one.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -122,12 +130,14 @@ pub struct RecordedEntry {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ActionStudio {
+    /// Entries and groups in list order. Change them through the list's methods, which keep the counts,
+    /// sizes, and revision up to date.
     #[serde(default)]
     pub nodes: Vec<LiveNode>,
     #[serde(default = "default_next_id")]
     pub next_id: u64,
-    /// History limit: at most this many entries are kept (0 keeps none). The oldest
-    /// removable entries go first when the limit is reached.
+    /// History limit in entries. The oldest removable entries go first, and 0 keeps only
+    /// entries protected by locks or by their ticked pause fields.
     #[serde(default = "default_limit")]
     pub limit: usize,
     /// Recording is paused: new commands are not recorded.
@@ -142,6 +152,15 @@ pub struct ActionStudio {
     /// Per-item (entry or group header) estimated size keyed by item id.
     #[serde(skip)]
     sizes: std::collections::HashMap<u64, usize>,
+    /// The list's version ([`Self::revision`]).
+    #[serde(skip, default = "new_revision")]
+    revision: u64,
+}
+
+/// A list version that no other list of the process has.
+fn new_revision() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 impl PartialEq for ActionStudio {
@@ -169,6 +188,7 @@ impl Default for ActionStudio {
             bytes: 0,
             entry_count: 0,
             sizes: std::collections::HashMap::new(),
+            revision: new_revision(),
         }
     }
 }
@@ -208,6 +228,22 @@ impl ActionStudio {
     /// How many entries the list holds (group children count individually).
     pub fn entry_count(&self) -> usize {
         self.entry_count
+    }
+
+    /// The version of the list as maintained by its methods. Changing `nodes` directly does not give it a new version.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// The entry recorded last, wherever it stands in the list or in a group.
+    pub fn newest_entry(&self) -> Option<&LiveEntry> {
+        self.nodes
+            .iter()
+            .flat_map(|node| match node {
+                LiveNode::Entry(e) => std::slice::from_ref(e),
+                LiveNode::Group(g) => g.children.as_slice(),
+            })
+            .max_by_key(|e| e.id)
     }
 
     /// Running estimated heap size of all retained entries and group headers.
@@ -292,6 +328,7 @@ impl ActionStudio {
             return None;
         }
         let id = self.alloc_id()?;
+        self.revision = new_revision();
         let entry = LiveEntry { id, name, command, params, ran_on_stroke, lock: Lock::None, pause_type: false, hotkey: None };
         let size = entry_bytes(&entry);
         self.nodes.push(LiveNode::Entry(entry));
@@ -314,6 +351,7 @@ impl ActionStudio {
     /// Undo a [`ActionStudio::record_tracked`] call: remove the entry it recorded and
     /// restore only the entries that call evicted, in reverse eviction order.
     pub fn undo_tracked(&mut self, recorded: &RecordedEntry) -> bool {
+        self.revision = new_revision();
         let mut removed = recorded.id.is_none();
         if let Some(eid) = recorded.id {
             if let Some(index) = self.nodes.iter().position(|n| n.id() == eid) {
@@ -385,7 +423,7 @@ impl ActionStudio {
 
     /// Remove the oldest removable entries until the list fits the count and byte limits,
     /// picking and removing all victims in a single pass. Entries and groups with either lock
-    /// stay; an emptied unlocked group goes with its children.
+    /// stay, as do entries that pause their command type; an emptied unlocked group goes with its children.
     fn enforce_limit(&mut self) {
         if self.entry_count <= self.limit && self.bytes <= Self::MAX_BYTES {
             return;
@@ -394,12 +432,12 @@ impl ActionStudio {
         let mut removable: Vec<(u64, usize)> = Vec::new();
         for node in &self.nodes {
             match node {
-                LiveNode::Entry(e) if !e.lock.survives_limit() => {
+                LiveNode::Entry(e) if !e.survives_limit() => {
                     removable.push((e.id, self.sizes.get(&e.id).copied().unwrap_or_else(|| entry_bytes(e))));
                 }
                 LiveNode::Group(g) if !g.lock.survives_limit() => {
                     for e in &g.children {
-                        if !e.lock.survives_limit() {
+                        if !e.survives_limit() {
                             removable.push((e.id, self.sizes.get(&e.id).copied().unwrap_or_else(|| entry_bytes(e))));
                         }
                     }
@@ -459,14 +497,14 @@ impl ActionStudio {
         let mut oldest: Option<(u64, usize, Option<usize>)> = None;
         for (index, node) in self.nodes.iter().enumerate() {
             match node {
-                LiveNode::Entry(e) if !e.lock.survives_limit() => {
+                LiveNode::Entry(e) if !e.survives_limit() => {
                     if oldest.is_none_or(|(id, _, _)| e.id < id) {
                         oldest = Some((e.id, index, None));
                     }
                 }
                 LiveNode::Group(g) if !g.lock.survives_limit() => {
                     for (child_idx, e) in g.children.iter().enumerate() {
-                        if !e.lock.survives_limit() && oldest.is_none_or(|(id, _, _)| e.id < id) {
+                        if !e.survives_limit() && oldest.is_none_or(|(id, _, _)| e.id < id) {
                             oldest = Some((e.id, index, Some(child_idx)));
                         }
                     }
@@ -557,6 +595,7 @@ impl ActionStudio {
 
     /// Rename an entry or a group.
     pub fn rename(&mut self, id: u64, name: String) -> bool {
+        self.revision = new_revision();
         if let Some(entry) = self.find_entry_mut(id) {
             entry.name = name;
             let size = entry_bytes(entry);
@@ -583,6 +622,7 @@ impl ActionStudio {
 
     /// Set an entry's or a group's lock.
     pub fn set_lock(&mut self, id: u64, lock: Lock) -> bool {
+        self.revision = new_revision();
         if let Some(entry) = self.find_entry_mut(id) {
             entry.lock = lock;
             return true;
@@ -604,11 +644,16 @@ impl ActionStudio {
         }
     }
 
-    /// Tick or untick an entry's pause-this-type field.
+    /// Tick or untick an entry's pause-this-type field. Unticking applies the history limit, which
+    /// can remove the entry.
     pub fn set_pause_type(&mut self, id: u64, paused: bool) -> bool {
+        self.revision = new_revision();
         match self.find_entry_mut(id) {
             Some(entry) => {
                 entry.pause_type = paused;
+                if !paused {
+                    self.enforce_limit();
+                }
                 true
             }
             None => false,
@@ -618,6 +663,7 @@ impl ActionStudio {
     /// Replace an entry's recorded params (what playing it replays). Groups hold no
     /// params, and a locked entry stays as it is, as does one in a locked group.
     pub fn set_params(&mut self, id: u64, params: serde_json::Value) -> bool {
+        self.revision = new_revision();
         if self.find_entry(id).is_none() {
             return false;
         }
@@ -643,12 +689,14 @@ impl ActionStudio {
     /// Set the history limit (clamped to [`Self::MAX_LIMIT`]), removing the oldest
     /// removable entries when it shrinks.
     pub fn set_limit(&mut self, limit: usize) {
+        self.revision = new_revision();
         self.limit = limit.min(Self::MAX_LIMIT);
         self.enforce_limit();
     }
 
     /// Collapse or expand a group in the list.
     pub fn set_collapsed(&mut self, id: u64, collapsed: bool) -> bool {
+        self.revision = new_revision();
         match self.nodes.iter_mut().find_map(|node| match node {
             LiveNode::Group(g) if g.id == id => Some(g),
             _ => None,
@@ -661,19 +709,22 @@ impl ActionStudio {
         }
     }
 
-    /// Untick every entry's pause-this-type field.
+    /// Untick every entry's pause-this-type field, then apply the history limit to the entries it kept.
     pub fn clear_pause_types(&mut self) {
+        self.revision = new_revision();
         for node in &mut self.nodes {
             match node {
                 LiveNode::Entry(e) => e.pause_type = false,
                 LiveNode::Group(g) => g.children.iter_mut().for_each(|e| e.pause_type = false),
             }
         }
+        self.enforce_limit();
     }
 
     /// Assign (or clear, with `None`) an entry's or a group's function key.
     /// Assigning a key clears it from any other entry or group that held it.
     pub fn set_hotkey(&mut self, id: u64, hotkey: Option<String>) -> bool {
+        self.revision = new_revision();
         if self.find_entry(id).is_none() && self.find_group(id).is_none() {
             return false;
         }
@@ -717,6 +768,7 @@ impl ActionStudio {
     /// Delete an entry or a group. A locked item stays, and so does a group that
     /// holds a locked entry.
     pub fn delete(&mut self, id: u64) -> bool {
+        self.revision = new_revision();
         if let Some(index) = self.nodes.iter().position(|n| n.id() == id) {
             match &self.nodes[index] {
                 LiveNode::Entry(e) if e.lock.survives_clear() => return false,
@@ -763,6 +815,7 @@ impl ActionStudio {
 
     /// Clear the list, keeping only locked entries and groups.
     pub fn clear(&mut self) {
+        self.revision = new_revision();
         self.nodes.retain(|node| match node {
             LiveNode::Entry(e) => e.lock.survives_clear(),
             LiveNode::Group(g) => g.lock.survives_clear() || g.children.iter().any(|e| e.lock.survives_clear()),
@@ -813,6 +866,7 @@ impl ActionStudio {
     /// two children left disbands. Locked items do not move, and nothing moves into a
     /// locked group; a refused move leaves the list unchanged.
     pub fn move_to(&mut self, id: u64, parent: Option<u64>, index: usize) -> bool {
+        self.revision = new_revision();
         if parent == Some(id) {
             return false;
         }
@@ -879,6 +933,7 @@ impl ActionStudio {
     /// Drop an entry onto another entry, grouping the pair (or joining the target's group).
     /// Returns the group's id. Locked entries neither move nor are grouped onto.
     pub fn group_onto(&mut self, moving_id: u64, target_id: u64) -> Option<u64> {
+        self.revision = new_revision();
         if moving_id == target_id || self.find_entry(moving_id).is_none() || self.find_entry(target_id).is_none() {
             return None;
         }
@@ -998,6 +1053,67 @@ mod tests {
         assert_eq!(live.entry_count(), 3);
     }
 
+    /// Every method that changes the list gives it a version of its own. A copy keeps the version, and two copies
+    /// that change apart from each other never come to share one.
+    #[test]
+    fn a_changed_list_has_a_new_revision() {
+        type Change = (&'static str, fn(&mut ActionStudio));
+        let changes: [Change; _] = [
+            ("record", |l| assert_eq!(l.record("d".into(), "d".into(), serde_json::json!({})), Some(4))),
+            ("rename", |l| assert!(l.rename(1, "First".into()))),
+            ("lock", |l| assert!(l.set_lock(3, Lock::History))),
+            ("pause", |l| assert!(l.set_pause_type(1, true))),
+            ("resume", ActionStudio::clear_pause_types),
+            ("params", |l| assert!(l.set_params(1, serde_json::json!({"x": 1})))),
+            ("hotkey", |l| assert!(l.set_hotkey(1, Some("F9".into())))),
+            ("group", |l| assert_eq!(l.group_onto(2, 1), Some(5))),
+            ("collapse", |l| assert!(l.set_collapsed(5, true))),
+            ("move", |l| assert!(l.move_to(4, None, 0))),
+            ("limit", |l| l.set_limit(3)),
+            ("delete", |l| assert!(l.delete(2))),
+            ("clear", ActionStudio::clear),
+        ];
+        let mut live = recorded(&["a", "b", "c"]);
+        for (name, change) in changes {
+            let before = live.clone();
+            assert_eq!(before.revision(), live.revision());
+            change(&mut live);
+            assert_ne!(live, before, "{name} changes the list");
+            assert_ne!(live.revision(), before.revision(), "{name}");
+        }
+        let mut live = recorded(&["a"]);
+        let mut copy = live.clone();
+        live.rename(1, "One".into());
+        copy.rename(1, "Two".into());
+        assert_ne!(live.revision(), copy.revision());
+
+        let mut live = recorded(&["a"]);
+        let kept = live.revision();
+        let recorded = live.record_tracked("b".into(), "b".into(), serde_json::json!({})).unwrap();
+        let with_b = live.revision();
+        assert!(live.undo_tracked(&recorded));
+        assert!(live.revision() != kept && live.revision() != with_b, "taking an entry back is a change");
+        let version = live.revision();
+        live.nodes.clear();
+        assert_eq!(live.revision(), version, "editing nodes directly leaves the revision as it was");
+    }
+
+    /// The newest entry is the one recorded last, also after it moved up the list or into a group.
+    #[test]
+    fn the_newest_entry_is_the_one_recorded_last() {
+        let newest = |live: &ActionStudio| live.newest_entry().map(|e| e.command.clone());
+        let mut live = recorded(&["a", "b", "c"]);
+        assert_eq!(newest(&live).as_deref(), Some("c"));
+        assert!(live.move_to(3, None, 0));
+        assert_eq!(newest(&live).as_deref(), Some("c"), "moved to the top");
+        assert!(live.group_onto(3, 1).is_some());
+        assert_eq!(newest(&live).as_deref(), Some("c"), "in a group, whose own id is greater");
+        assert!(live.delete(3));
+        assert_eq!(newest(&live).as_deref(), Some("b"));
+        live.clear();
+        assert_eq!(newest(&live), None);
+    }
+
     #[test]
     fn a_paused_recording_records_nothing() {
         let mut live = recorded(&["a"]);
@@ -1036,6 +1152,62 @@ mod tests {
             live.record(command.into(), command.into(), serde_json::json!({}));
         }
         assert_eq!(commands(&live), ["a", "c"]);
+    }
+
+    #[test]
+    fn a_paused_type_stays_paused_when_the_limit_is_reached() {
+        let mut live = ActionStudio { limit: 2, recording_paused: false, ..ActionStudio::default() };
+        live.record("a".into(), "a".into(), serde_json::json!({}));
+        let first = live.nodes[0].id();
+        live.set_pause_type(first, true);
+        for command in ["b", "c", "a"] {
+            live.record(command.into(), command.into(), serde_json::json!({}));
+        }
+        assert_eq!(commands(&live), ["a", "c"], "recording past the limit keeps the entry, and no second \"a\" is recorded");
+        live.set_limit(1);
+        assert_eq!(commands(&live), ["a"], "a lowered limit keeps it too");
+        live.clear_pause_types();
+        live.record("a".into(), "a".into(), serde_json::json!({}));
+        assert_eq!(live.nodes.len(), 1, "a resumed entry is removable again");
+        assert_ne!(live.nodes[0].id(), first, "the new entry took its place");
+    }
+
+    #[test]
+    fn the_limit_spares_a_paused_child_of_an_unlocked_group() {
+        let mut live = recorded(&["a", "b", "c", "d"]);
+        let ids: Vec<_> = live.nodes.iter().map(LiveNode::id).collect();
+        let group = live.group_onto(ids[1], ids[0]).expect("grouped");
+        for &id in &ids[2..] {
+            assert_eq!(live.group_onto(id, ids[0]), Some(group));
+        }
+        assert!(live.set_pause_type(ids[0], true));
+        live.set_limit(4);
+
+        assert!(live.record("e".into(), "e".into(), serde_json::json!({})).is_some());
+        assert_eq!(commands(&live), ["a", "c", "d", "e"]);
+        assert!(live.type_paused("a"));
+
+        live.set_limit(3);
+        let children = &live.find_group(group).unwrap().children;
+        assert_eq!(children.iter().map(|entry| entry.id).collect::<Vec<_>>(), [ids[0], ids[3]]);
+        assert!(children[0].pause_type);
+    }
+
+    #[test]
+    fn resuming_a_type_applies_the_history_limit() {
+        for resume_all in [false, true] {
+            let mut live = recorded(&["a"]);
+            let first = live.nodes[0].id();
+            live.set_pause_type(first, true);
+            live.set_limit(0);
+            assert_eq!(commands(&live), ["a"], "the paused entry stays");
+            if resume_all {
+                live.clear_pause_types();
+            } else {
+                live.set_pause_type(first, false);
+            }
+            assert_eq!(live.entry_count(), 0, "resume all: {resume_all}");
+        }
     }
 
     #[test]

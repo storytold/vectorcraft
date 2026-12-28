@@ -1081,6 +1081,7 @@ impl Session {
             snap_to_slices: self.prefs.snap_to_slices && !self.menu.slices_hidden,
             guides: view.guides && !self.menu.guides_locked,
             guides_visible: view.guides,
+            allow_snapping,
             hide_templates: view.hide_templates,
             snap_to_grid: allow_snapping && view.snap_to_grid,
             show_bbox: view.show_bbox,
@@ -1141,6 +1142,7 @@ impl Session {
             snap_tolerance: self.prefs.snap_to_point_tolerance,
             handles_multiple: self.prefs.show_handles_multiple_anchors,
             cmd_drag_scales_handles: self.prefs.cmd_drag_scales_handles,
+            arrow_keys_move_handles: self.prefs.arrow_keys_move_handles,
             alt_drag_keeps_copy: self.prefs.alt_drag_keeps_copy,
             copy_shown: st.interaction.as_ref().is_some_and(|it| it.copy_shown),
             reflect_drag_draws_axis: self.prefs.reflect_drag_draws_axis,
@@ -2591,12 +2593,13 @@ impl Session {
     /// The outlines of the art a drag of the active tool transforms, where the canvas drew it before
     /// the drag, while the tool asks for them ([`Tool::shows_original`]): the objects selected whole
     /// and the paths with selected anchors. None while no preview has moved the art, as with Real-time
-    /// Drawing off, where it stays in place until the release. They are kept for as long as the
-    /// previews start from the same document.
+    /// Drawing off, where it stays in place until the release, or with an object selected in a symbol
+    /// instance's art, which stays where it is. They are kept for as long as the previews start from
+    /// the same document.
     fn original_outlines(&mut self) -> Option<Overlay> {
         let kept = self.original_outlines.take();
         let st = self.active().filter(|_| self.tool.shows_original())?;
-        let it = st.interaction.as_ref().filter(|it| it.preview.is_some() && !it.preview_queued)?;
+        let it = st.interaction.as_ref().filter(|it| it.preview.is_some() && !it.preview_queued && !std::sync::Arc::ptr_eq(&it.doc, &st.doc))?;
         let snapshot = (st.uid, it.revision);
         let outlines = kept.filter(|o| o.snapshot == snapshot).unwrap_or_else(|| {
             let mut ids = it.selection.whole();

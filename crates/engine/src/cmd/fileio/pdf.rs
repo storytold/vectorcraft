@@ -680,7 +680,8 @@ pub(super) fn has_pasteboard_art(doc: &Document) -> bool {
         let bounds = if hidden && !container {
             node.geometric_bounds_with(&symbols)
         } else if !hidden && measure_drawn && !plain_layer {
-            vectorcraft_render::drawn_bounds_with(&symbols, node).or_else(|| node.geometric_bounds_with(&symbols))
+            vectorcraft_render::bounds_within_limit(&symbols, node, vectorcraft_render::drawn_bounds_with)
+                .or_else(|| node.geometric_bounds_with(&symbols))
         } else {
             None
         };
