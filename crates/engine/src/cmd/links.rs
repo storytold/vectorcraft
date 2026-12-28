@@ -40,7 +40,7 @@ use vectorcraft_doc::{
     Appearance, ColorMode, DataValue, Document, ImageBlob, ImageObject, LinkInfo, Node, NodeId, NodeKind, PageBox, PlacedDocument, PlacementOptions,
     StoredPlace, StoredRoot,
 };
-pub(crate) use vectorcraft_flatten::plates::with_brush_art;
+pub use vectorcraft_flatten::plates::with_brush_art;
 pub(super) use vectorcraft_flatten::plates::{document_plate_usage, mapped_plate_names, rename_image_plates, visit_plate_images};
 pub(crate) use vectorcraft_import::load::{kept_unread, readable, readable_and_kept};
 
