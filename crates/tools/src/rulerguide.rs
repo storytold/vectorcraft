@@ -166,6 +166,9 @@ impl GuideSnap {
     fn snap(&mut self, cx: &ToolContext, vertical: bool, v: f64, shift: bool) -> f64 {
         self.snapped.clear();
         if shift {
+            if let Some(ticks) = cx.ruler_ticks {
+                return ticks.snap(vertical, v);
+            }
             let origin = cx.ruler_origin;
             let origin = if vertical { origin.x } else { origin.y };
             return origin + cx.unit.snap_to_ruler_tick(v - origin, cx.zoom);

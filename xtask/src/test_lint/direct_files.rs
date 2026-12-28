@@ -345,7 +345,9 @@ fn member(m: &[u8], from: usize) -> Option<(usize, usize)> {
 /// The places where a function or a method is called by `name`, each with the opening parenthesis.
 fn called<'a>(m: &'a [u8], name: &'a str) -> impl Iterator<Item = (usize, usize)> + 'a {
     let is_call = |at: usize| {
-        let end = m[..at].trim_ascii_end().len();
+        // `fn r#check_read` declares `check_read` too.
+        let before = m[..at].strip_suffix(b"r#").unwrap_or(&m[..at]);
+        let end = before.trim_ascii_end().len();
         words(m, b"fn", end.saturating_sub("fn".len()), end).is_empty()
     };
     words(m, name.as_bytes(), 0, m.len()).into_iter().filter(move |&at| is_call(at)).filter_map(move |at| Some((at, opens_call(m, at + name.len())?)))
@@ -430,7 +432,8 @@ mod tests {
             "fn f(p: &Path) {\n    check_read(p)?;\n    fn g(p: &Path) {\n        fs::read(p);\n    }\n}\nfn h(p: &Path) {\n    fs::read(p);\n}\n";
         assert_eq!(found(split), [("g".to_owned(), vec![4]), ("h".to_owned(), vec![8])]);
         assert_eq!(found("fn check_read(p: &Path) {\n    fs::read(p);\n}\n"), [("check_read".to_owned(), vec![2])], "a definition is no check");
-        for space in [" ", "   ", "\n", " /* the name */ "] {
+        assert_eq!(in_function("r#check_read(p)?;\nfs::read(p);"), 0, "a call by the raw name");
+        for space in [" ", "   ", "\n", " /* the name */ ", " r#"] {
             assert_eq!(in_function(&format!("fn{space}check_read(_: &Path) {{}}\nfs::read(p);")), 1, "a definition inside, after {space:?}");
         }
         let inner = "fn f(p: &Path) {\n    fn g(p: &Path) {\n        check_read(p);\n    }\n    fs::read(p);\n}\n";

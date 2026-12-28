@@ -476,13 +476,19 @@ impl VectorcraftApp {
     /// [`Self::view_info`] with the zoom and the screen of `view`, the canvas's view in a pass whose zoom or pan the
     /// active view does not have yet.
     pub(crate) fn view_info_on(&self, view: &CanvasView) -> ViewInfo {
-        ViewInfo { zoom: view.zoom, screen: Some(self.screen_frame_of(view)), ..self.view_info() }
+        ViewInfo {
+            zoom: view.zoom,
+            screen: Some(self.screen_frame_of(view)),
+            ruler_ticks: crate::canvas::rulers::video_ticks(self, view.zoom),
+            ..self.view_info()
+        }
     }
 
     pub fn view_info(&self) -> ViewInfo {
+        // The tools measure their tolerances and widgets in the interface's points.
+        let zoom = self.view().map_or(1.0, |v| v.zoom / f64::from(self.ui_scaling()));
         ViewInfo {
-            // The tools measure their tolerances and widgets in the interface's points.
-            zoom: self.view().map_or(1.0, |v| v.zoom / f64::from(self.ui_scaling())),
+            zoom,
             outline: self.outline_view(),
             show_artboards: self.ui.view.artboards,
             smart_guides: self.ui.view.smart_guides,
@@ -500,6 +506,7 @@ impl VectorcraftApp {
             shape_widgets: self.ui.view.shape_widgets,
             screen: self.screen_frame(),
             artboard: self.view().map_or(0, |v| v.artboard),
+            ruler_ticks: crate::canvas::rulers::video_ticks(self, zoom),
             precise: self.precise_cursors(),
             // The handle side the canvas draws the bounding box's handles from, so that a press takes the whole drawn
             // handle.

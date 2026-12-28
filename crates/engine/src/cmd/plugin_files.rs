@@ -275,6 +275,9 @@ mod tests {
     use super::*;
 
     include!("../tests/support/cmd/plugin_files/tests.rs");
+    // Only the test with a symbolic link asks for a refusal here.
+    #[cfg(unix)]
+    include!("../tests/support/cmd/plugin_files/tests_refused.rs");
 
     /// A link is refused, also one put in the file's place once its path was checked.
     #[cfg(unix)]
