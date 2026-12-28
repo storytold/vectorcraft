@@ -16,6 +16,7 @@ use vectorcraft_doc::geom::{FillRule, PathData, shapes};
 use vectorcraft_doc::links::{MISSING_SIDE, PROXY_MIME, dropped_path_key, hash_bytes, on_windows_drive, see_through_placeholder};
 use vectorcraft_doc::live::{BlendSpacing, BlendSpec};
 use vectorcraft_doc::pattern::{MAX_TILE_DEPTH, add_pattern};
+use vectorcraft_doc::source::Source;
 use vectorcraft_doc::swatches::colorizes_transparency;
 use vectorcraft_doc::text::{CHAR_SPACING, CharStyle, INLINE_MAX_SCALE, InlineArt, MAX_AKI, TextKind, TextObject, TextRun};
 use vectorcraft_doc::{Artboard, Document, ImageBlob, ImageObject, Knockout, LayerColor, LinkInfo, Node, NodeKind, PatternDef, Symbol};
@@ -40,7 +41,20 @@ const MAX_PATTERNS: usize = 10_000;
 
 /// The drawing of a FreeHand file, with its warnings.
 pub fn import(bytes: &[u8]) -> Result<(Document, Vec<String>)> {
-    let drawn = fh::read(bytes, fh::Limits::default()).map_err(|e| err(e.to_string()))?;
+    import_source(Source::Borrowed(bytes))
+}
+
+/// [`import`] of a file that can be on disk. Its compressed records are decompressed as they are
+/// read, so the file is not held beside them. The caller ends with [`Source::finish`], also after an
+/// error, which tells whether the file changed during the read.
+pub fn import_source(file: Source<'_>) -> Result<(Document, Vec<String>)> {
+    let read = match file {
+        Source::File(_) => fh::read_parts(file.head(), file.len(), |at| file.reader(at), fh::Limits::default()),
+        Source::Borrowed(_) | Source::Shared(_) => fh::read(file.head(), fh::Limits::default()),
+    };
+    // A canceled read ends as a cancel and not as an error of the file.
+    vectorcraft_doc::cancel::check()?;
+    let drawn = read.map_err(|e| err(e.to_string()))?;
     let mut b = Builder::new(Document::new(612.0, 792.0));
     b.document(&drawn);
     b.doc.limit_depth_noting(&mut b.warnings);
@@ -798,7 +812,7 @@ fn is_gray(file: &[u8]) -> bool {
         return if tgaread::is_targa(file) {
             tgaread::is_gray(file) || targa_color_map_is_gray(file)
         } else {
-            pcxread::is_pcx(file) && pcxread::is_gray(file)
+            pcxread::is_pcx(file) && pcxread::is_gray(Source::Borrowed(file)).unwrap_or(false)
         };
     };
     match info.palette {

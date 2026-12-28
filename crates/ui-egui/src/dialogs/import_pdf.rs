@@ -85,9 +85,14 @@ pub struct DialogFile {
 impl DialogFile {
     /// The file `bytes` read from `origin`, with a token of its own.
     pub(super) fn new(bytes: Arc<Vec<u8>>, origin: ReadOrigin) -> Arc<Self> {
-        static TOKEN: AtomicU64 = AtomicU64::new(0);
-        Arc::new(Self { bytes, token: TOKEN.fetch_add(1, Ordering::Relaxed), origin })
+        Arc::new(Self { bytes, token: next_token(), origin })
     }
+}
+
+/// A token for a file a dialog asks about ([`DialogFile::token`]).
+pub(super) fn next_token() -> u64 {
+    static TOKEN: AtomicU64 = AtomicU64::new(0);
+    TOKEN.fetch_add(1, Ordering::Relaxed)
 }
 
 /// Equal by token: a token names one file's bytes, so a dialog's values compare without reading them.

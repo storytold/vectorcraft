@@ -1283,10 +1283,9 @@ impl Plot {
     fn polyline_encoded(&mut self, lex: &mut Lexer) {
         let mut st = Pe::default();
         let (mut rect, mut corner) = (false, false);
-        while let Some(item) = lex.pe(&mut st) {
-            if self.full {
-                continue;
-            }
+        while !self.full
+            && let Some(item) = lex.pe(&mut st)
+        {
             match item {
                 PeItem::Pen(n) => {
                     if self.poly.is_none() {

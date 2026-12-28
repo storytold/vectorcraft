@@ -635,6 +635,103 @@ pub(crate) fn hash_file(_: &str, _: u64) -> Option<String> {
     None
 }
 
+/// How many bytes [`file_sha256`] and [`same_contents`] hold of a file at a time.
+#[cfg(not(target_arch = "wasm32"))]
+const COMPARED_AT_ONCE: usize = 1 << 16;
+
+/// Whether the file at `path` can be opened, is still `size` bytes long and is within the command's read
+/// limit.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn can_read(path: &str, size: u64) -> bool {
+    hash_read_allowed(size) && read_file_head(path, 0).is_ok() && file_stamp(path).is_some_and(|(now, _)| now == size)
+}
+
+/// No file: the browser has none on disk.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn can_read(_: &str, _: u64) -> bool {
+    false
+}
+
+/// Whether the open `file` and the one at `path` are still the file whose metadata was `before`.
+#[cfg(not(target_arch = "wasm32"))]
+fn still_the_file(before: &std::fs::Metadata, file: &std::fs::File, path: &str) -> bool {
+    [file.metadata().ok(), file_metadata(path)].iter().flatten().filter(|now| same_hash_source(before, now)).count() == 2
+}
+
+/// The SHA-256 of the file at `path`, which is not held whole. `None` when it isn't a regular file, is
+/// larger than the command's read limit, changes while it is read or can't be read.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn file_sha256(path: &str) -> Option<[u8; 32]> {
+    use sha2::Digest as _;
+    use std::io::Read as _;
+
+    may_read(path).ok()?;
+    let before = std::fs::metadata(path).ok().filter(std::fs::Metadata::is_file)?;
+    let size = before.len();
+    if !hash_read_allowed(size) {
+        return None;
+    }
+    let mut file = std::fs::File::open(path).ok()?.take(size.saturating_add(1));
+    let mut part = vec![0; COMPARED_AT_ONCE];
+    let mut sha = sha2::Sha256::new();
+    let mut read = 0;
+    loop {
+        match file.read(&mut part) {
+            Ok(0) => {
+                let same = read == size && still_the_file(&before, file.get_ref(), path);
+                return same.then(|| sha.finalize().into());
+            }
+            Ok(n) => {
+                sha.update(part.get(..n)?);
+                read += n as u64;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return None,
+        }
+    }
+}
+
+/// No file: the browser has none on disk.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn file_sha256(_: &str) -> Option<[u8; 32]> {
+    None
+}
+
+/// Whether the file at `path` is a regular file with the contents of `held`. Neither is held whole for
+/// it. `false` when the file at `path` can't be read or changes meanwhile. An error when `held` can't
+/// be read or changed, once a file of its size was found at `path`.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn same_contents(path: &str, held: vectorcraft_doc::source::Source<'_>) -> Result<bool> {
+    use std::io::Read as _;
+    use vectorcraft_doc::source::SourceError;
+
+    if may_read(path).is_err() {
+        return Ok(false);
+    }
+    let Some(before) = std::fs::metadata(path).ok().filter(|meta| meta.is_file() && meta.len() == held.len()) else { return Ok(false) };
+    let Ok(mut file) = std::fs::File::open(path) else { return Ok(false) };
+    let mut held_bytes = held.reader(0);
+    let (mut there, mut here) = (vec![0; COMPARED_AT_ONCE], vec![0; COMPARED_AT_ONCE]);
+    let (mut left, mut same) = (held.len(), true);
+    while same && left > 0 {
+        let n = usize::try_from(left).unwrap_or(usize::MAX).min(COMPARED_AT_ONCE);
+        there.truncate(n);
+        here.truncate(n);
+        held_bytes.read_exact(&mut here).map_err(SourceError::from)?;
+        same = file.read_exact(&mut there).is_ok() && there == here;
+        left -= n as u64;
+    }
+    // Contents compared while `held` was written to are those of neither of its versions.
+    held.finish()?;
+    Ok(same && still_the_file(&before, &file, path))
+}
+
+/// No file: the browser has none on disk.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn same_contents(_: &str, _: vectorcraft_doc::source::Source<'_>) -> Result<bool> {
+    Ok(false)
+}
+
 /// The first `max` bytes of the file at `path` (all of it when it is shorter). Anything but a
 /// regular file (a folder, a pipe, a device) is refused, also through a link.
 #[cfg(not(target_arch = "wasm32"))]

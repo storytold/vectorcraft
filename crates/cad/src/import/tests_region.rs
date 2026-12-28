@@ -319,7 +319,7 @@ fn binary_data_in_the_acdsdata_section_reads_alike() {
     // ASM's signature in place of ACIS's, as DXF 2018 may write it.
     let asm = [b"ASM BinaryFile4".as_slice(), &bytes[b"ACIS BinaryFile".len()..]].concat();
     for data in [&bytes, &asm] {
-        let r = import(&drawing("AC1032", &e, &acds(data)), &points()).unwrap();
+        let r = super::tests_parts::alike(&drawing("AC1032", &e, &acds(data)), &points());
         assert!(r.warnings.is_empty(), "{:?}", r.warnings);
         filled_object(&r.document);
         check(&r.document, &[[10.0, 10.0], [50.0, 75.0]], &[[50.0, 50.0]]);

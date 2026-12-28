@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
+use vectorcraft_doc::source::Source;
 use vectorcraft_doc::style_libs::{self, STYLE_LIBRARIES, STYLES_EXT, builtin_style_library};
 use vectorcraft_doc::swatches::{graph_paints, node_paints};
 use vectorcraft_doc::{Appearance, AppearanceItem, ClippingPathAt, Document, GraphicStyle, Node, NodeKind, PatternDef, StyleLibrary};
@@ -508,19 +509,21 @@ fn check_library_tiles(lib: &StyleLibrary, cmd: &str, recovery: &str) -> Result<
 fn load(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "graphicStyle.loadLibrary";
     let mut warnings = vec![];
-    let (info, lib) = s.style_libraries.load(p, C, |bytes, file| {
-        // A library file, or a document whose graphic styles become the library.
-        match std::str::from_utf8(bytes).ok().filter(|t| style_libs::sniff(t)) {
+    let (info, lib) = s.style_libraries.load(p, C, |held, file| {
+        // A library file, or a document whose graphic styles become the library. A file left on disk
+        // is a document.
+        let text = (!matches!(held, Source::File(_))).then_some(held.head()).and_then(|bytes| std::str::from_utf8(bytes).ok());
+        match text.filter(|t| style_libs::sniff(t)) {
             Some(t) => read_library(t, stem(file)).map_err(|e| bad(C, e)),
             None => {
-                let mut loaded = super::fileio::load_library_document(file, bytes, p).map_err(|e| bad(C, e.to_string()))?;
+                let mut loaded = super::fileio::load_library_document(file, held, p, C)?;
                 if loaded.preview_only {
                     return Err(bad(C, "only this Affinity file's embedded preview could be read; use File › Open to see it with its warning"));
                 }
                 let check_tiles = !loaded.restored
                     && (matches!(loaded.format.id, "ai" | "ait" | "eps" | "ps")
                         || (loaded.format.id == "pdf" && loaded.editor_copy)
-                        || vectorcraft_pdf::is_postscript(bytes));
+                        || vectorcraft_pdf::is_postscript(held.head()));
                 if check_tiles && let Some(warning) = loaded.warnings.iter().find(|warning| vectorcraft_eps::is_graphic_style_tile_loss(warning)) {
                     return Err(bad(C, warning.clone()));
                 }
