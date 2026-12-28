@@ -1395,6 +1395,8 @@ fn the_import_options_a_place_cursor_asks_for_place_within_its_roots() {
 
 #[test]
 fn a_file_placed_while_idle_follows_its_changes() {
+    // The end of the first scan of the installed fonts asks for a frame.
+    vectorcraft_text::FontDb::global().wait_for_installed();
     let mut app = app();
     // Every frame renders on this thread, however long it takes: a frame finished by the render
     // worker during the idle frames asks for a repaint.
@@ -1431,6 +1433,8 @@ fn a_file_placed_while_idle_follows_its_changes() {
 /// 100 ms, and the next look, on schedule, reads a changed file again.
 #[test]
 fn a_look_whose_worker_stopped_does_not_stop_later_looks() {
+    // The end of the first scan of the installed fonts asks for a frame.
+    vectorcraft_text::FontDb::global().wait_for_installed();
     let mut app = app();
     // Every frame renders on this thread: a frame finished by the render worker asks for a repaint.
     app.canvas.worker_started = true;
