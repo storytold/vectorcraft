@@ -289,13 +289,40 @@ fn resolved(scope: Option<Scope>, process: Option<&Arc<AutomationRoots>>) -> Sco
 #[derive(Clone, Debug)]
 pub struct ScopeHandle(Option<Scope>, Option<Arc<ScriptGate>>, bool);
 
-/// Tells the calling thread's file-access scope apart from another's by what it allows (its roots
-/// and script gate), for caches whose entries were read under one scope and must not be shown
-/// under another. Equal for scopes that read the same files, so work is still shared.
+/// Cache identity of the calling thread's read permissions. Root order,
+/// display names and automation write roots don't affect it. Script write
+/// grants and open documents do grant reads ([`ScriptGate::allows_real`]).
 pub fn scope_id() -> u64 {
     use std::hash::{Hash, Hasher};
+    fn paths(h: &mut impl Hasher, items: &[PathBuf]) {
+        let mut sorted: Vec<_> = items.iter().collect();
+        sorted.sort_unstable();
+        sorted.dedup();
+        sorted.hash(h);
+    }
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    format!("{:?}", ScopeHandle::capture_now()).hash(&mut h);
+    let scope = ScopeHandle::capture_now();
+    if let Some(roots) = scope.roots() {
+        true.hash(&mut h);
+        let mut read: Vec<_> = roots.read.iter().map(|r| &r.resolved).collect();
+        read.sort_unstable();
+        read.dedup();
+        read.hash(&mut h);
+    } else {
+        false.hash(&mut h);
+    }
+    scope.2.hash(&mut h);
+    let mut gate = scope.1.as_deref();
+    while let Some(g) = gate {
+        for grants in [&g.read, &g.write] {
+            for list in [&grants.roots, &grants.files, &grants.fenced, &grants.open] {
+                paths(&mut h, list);
+            }
+        }
+        g.documents.hash(&mut h);
+        g.linked.files.hash(&mut h);
+        gate = g.also.as_deref();
+    }
     h.finish()
 }
 
@@ -1257,6 +1284,26 @@ mod tests {
 
     fn s(p: PathBuf) -> String {
         p.to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn read_cache_ignores_only_write_only_permissions() {
+        let (base, roots) = folders("cache-scope");
+        let read = AutomationRoots::new(&[&base.join("in")], &[]).unwrap().unwrap();
+        assert_eq!(confine(Some(&roots), scope_id), confine(Some(&read), scope_id));
+        assert_ne!(confine(Some(&roots), scope_id), scope_id());
+        let gate = ScriptGate {
+            read: ScriptScope::default(),
+            write: ScriptScope::default(),
+            documents: vec![],
+            held: vec![],
+            linked: LinkedFiles::default(),
+            also: None,
+        };
+        let key = with_script_gate(gate.clone(), scope_id);
+        assert_ne!(with_script_gate(ScriptGate { write: ScriptScope::of_folder(&base.join("in")), ..gate.clone() }, scope_id), key);
+        assert_ne!(with_script_gate(ScriptGate { documents: vec![s(base.join("in/a.svg"))], ..gate }, scope_id), key);
+        let _ = std::fs::remove_dir_all(base);
     }
 
     /// A file the caller already has is not opened: its size is not checked and no byte is read.
