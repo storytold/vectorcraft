@@ -862,14 +862,17 @@ fn tree_cost(n: &Node) -> (usize, usize) {
     let mut stack = vec![n];
     while let Some(n) = stack.pop() {
         seen += 1;
-        if seen > MAX_WALK {
-            return (MAX_ANCHORS, MAX_ANCHORS);
-        }
         nodes = nodes.saturating_add(node_cost(n));
         if let NodeKind::Path { path, .. } = &n.kind {
             anchors = anchors.saturating_add(path.subpaths.iter().map(|s| s.anchors.len()).sum::<usize>());
         }
-        if let Some(c) = n.children() {
+        let children = n.children();
+        let pending = stack.len() + children.map_or(0, |c| c.len()) + usize::from(n.extras().mask.is_some());
+        if pending > MAX_WALK - seen {
+            // Even a fresh stroke must reject an incomplete estimate before cloning.
+            return (MAX_ANCHORS, usize::MAX);
+        }
+        if let Some(c) = children {
             stack.extend(c.iter().map(Arc::as_ref));
         }
         if let Some(m) = &n.extras().mask {

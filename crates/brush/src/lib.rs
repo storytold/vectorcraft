@@ -1129,6 +1129,7 @@ fn scope_brush(brush: &mut Brush, key: &str) {
 pub struct BrushLookup {
     local: std::cell::RefCell<LocalBrushes>,
     mounted: std::cell::RefCell<HashMap<Arc<str>, MountedBrushes>>,
+    mounted_identity: std::cell::RefCell<Option<vectorcraft_doc::placed_document::PlacedBrushIdentity>>,
 }
 
 #[derive(Default)]
@@ -1156,6 +1157,13 @@ impl BrushLookup {
     pub fn stroke(&self, doc: &Document, stroke: &StrokeLayer) -> Option<Arc<Brush>> {
         let name = stroke.brush.as_deref()?;
         let Some(key) = &stroke.brush_placement else { return self.get(doc, name) };
+        let identity = doc.mounted_brush_identity();
+        let mut previous = self.mounted_identity.borrow_mut();
+        // Without a snapshot there is no guarantee the same key still names the same artwork.
+        if identity.is_none() || *previous != identity {
+            self.mounted.borrow_mut().clear();
+            *previous = identity;
+        }
         let source = doc.placed_brush_owner(key)?;
         self.mounted
             .borrow_mut()
