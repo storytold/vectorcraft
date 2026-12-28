@@ -24688,6 +24688,21 @@ transparency (version 7 and later) becomes the object's opacity, and its merge m
 VectorCraft reads the stored value as the transparency in percent, 0 opaque and 100 clear, and a set winding flag as
 the nonzero rule; both are VectorCraft's own readings.
 
+The arrowheads of outlines (version 3 and later) open as custom arrowheads of the stroke, `Arrowhead 1` and so on, at
+the size the drawing gives them in outline widths, with the line stopping under them where the drawing says, or half the stroke's width from its end where a round or
+square cap needs more room. The closed
+parts of an arrowhead are filled together with the even-odd rule, and its open parts are drawn as lines one outline
+width wide with butt caps and miter joins. The rule, caps and joins are VectorCraft's own readings. Open parts without
+a length take no arrowhead. A path whose parts are all closed takes no arrowhead and gives no warning. If a path
+asks for an arrowhead and has open parts that all have no length, it gives one warning.
+On a path with several open parts with a length, the start arrowhead goes on the first and the end arrowhead on the
+last. The arrowheads of the ends between are left out with a warning. An arrowhead with an anchor or handle more than
+64 outline widths from the end of its line along the line or across it, or with more than 4,096 anchors, is left out
+with a warning. The first arrowhead that would take the arrowheads of all strokes past 4,194,304 anchors together
+(524,288 in the browser) is left out with a warning, and so is every arrowhead after it.
+Arrowheads on a stroke thinner than 0.25 pt are drawn as large as
+on one of 0.25 pt, with a warning.
+
 Artistic text (version 7 and later) opens as point type and paragraph text as area type in its frame, with each
 paragraph's alignment and each run's font, size, weight, slant, fill and outline. The line spacing of version 16 and
 later becomes the leading: 100% is the ascent plus the descent of the run's font, or 1.2 times the size when that font is not
@@ -24700,8 +24715,8 @@ path are overset. Text that has
 several lines or a frame, is slanted or mirrored, or lies past the ends of its path opens straight, with a warning, and so does
 text whose paths together pass 262,144 subpaths and segments, a path counted for each text on it.
 
-Text of versions before 7, blends, drop shadows, extrusions, other objects the reader doesn't read yet, conical or square fountain fills, hue sweeps, radial fountain fills whose axes are not square, fountain fills before version 13 or on text or bitmaps, vector pattern and PostScript fills, pattern, bitmap and texture fills of text or
-without a picture the reader reads, and outline arrowheads are left out. Tiles that the drawing shifts, mirrors or
+Text of versions before 7, blends, drop shadows, extrusions, other objects the reader doesn't read yet, conical or square fountain fills, hue sweeps, radial fountain fills whose axes are not square, fountain fills before version 13 or on text or bitmaps, vector pattern and PostScript fills, and pattern, bitmap and texture fills of text or
+without a picture the reader reads are left out. Tiles that the drawing shifts, mirrors or
 changes with their object open as plain tiles, and lenses, graded transparency of other kinds or versions or on text or bitmaps or a clipping container, other transparency and merge modes without a VectorCraft
 blend mode are not applied. The `warnings` of `document.open` name each of these kinds the drawing had, and say when
 damaged parts or parts past the import limits were left out. Drawings of versions after 27 are refused with a message, and so are packages that are
@@ -24726,11 +24741,12 @@ the size of the drawing's bounds stored with it, centered on the art, or 612 × 
 for a `.cdr` page without one) when it stores none either. Layers keep their names, a layer without one is named by
 its place as in a `.cdr` drawing, and a layer that holds nothing is left out. Groups stay groups, and curves become
 paths with their uniform fills and outlines: colors in CMYK, CMY, RGB or gray, and library colors stored with their
-names as spot swatches; outline widths, caps, joins, dashes, an outline behind the fill and an outline scaled with the object. Text, images,
-rectangles, ellipses, clipping paths and other objects the reader doesn't read yet, fills other than uniform ones and
-outline arrowheads are left out, and lenses, canvases and containers are not applied. The objects a clipping path clips come in without it. The
+names as spot swatches; outline widths, caps, joins, dashes, an outline behind the fill and an outline scaled with the object; and outline arrowheads as in a `.cdr` drawing. Text, images,
+rectangles, ellipses, clipping paths and other objects the reader doesn't read yet and fills other than uniform ones
+are left out, and lenses, canvases and containers are not applied. The objects a clipping path clips come in without it. The
 `warnings` of `document.open` name each of these kinds the file had, and say when damaged parts or parts past the
-import limits were left out. Files in big-endian byte order and files with 16-bit coordinates are refused with a
+import limits were left out. A file that opens with arrowheads has a warning too, because CMX export writes them as
+plain shapes. Files in big-endian byte order and files with 16-bit coordinates are refused with a
 message. After a file opens with warnings, an export or Save As to its own path needs `acknowledgeLoss: true`.
 
 ## CMX export
