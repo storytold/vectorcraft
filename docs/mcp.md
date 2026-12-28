@@ -1562,12 +1562,13 @@ the suite) keep the agent to the folders you give it:
 - The same error refuses, before any file or folder is written, every output of these commands and
   `document.exportPdf` that carries the native document (the native file or template, EPS, `.ai`, `.ait` and
   PDF files the JavaScript rule above lists, with `selectedOnly` and `document.exportSelection` the selected
-  objects' document) when that document names a file outside the read roots: a linked image or placed file, the
+  objects' document, with only the resources they use) when that document names a file outside the read roots: a linked image or placed file, the
   relative path kept of one (taken from the document's folder), or a data set's image, in every symbol,
-  pattern, graph design and brush, used or not. A stored brush entry that does not read as a brush is refused
-  too, since its links cannot be checked. A file that also holds the art of placed documents is refused when a
-  linked image in that art, in the art of their brushes, symbols and patterns included, is outside the read
-  roots: a `.ai` or `.ait` file unless `editingData` is `false` or `aiVersion` is 14, 15 or 16, an EPS file with
+  pattern, graph design and brush, used or not. The output is also refused if the carried document still has a
+  stored brush entry that does not read as a brush. A file of some objects leaves out that entry.
+  A file that also holds the art of placed documents is refused when a linked image in that art, including
+  the art of their brushes, symbols and patterns, is outside the read roots: a `.ai` or `.ait` file unless
+  `editingData` is `false` or `aiVersion` is 14, 15 or 16, an EPS file with
   `editableEps`, a PDF with Preserve Editing whose art reaches past the artboards, and a native file or template
   in a `version` before 4. Files that carry no native document are written as before, and the
   document keeps every link and data set.
@@ -1647,7 +1648,7 @@ the suite) keep the agent to the folders you give it:
   field in Preferences, chooses OK, and then sets the folder again; typing the same path before choosing OK changes
   nothing. A client without roots can lift it too, with `prefs.set` to an empty value and then to the folder. A client
   under roots can't: the folder it sets is confined again, also when it sets it in the Preferences dialog. The app's own
-  folders (preferences, Data Recovery, the User Defined library folders, VectorCraft's Fonts folder) are not
+  folders (preferences, Data Recovery, the User Defined library folders, VectorCraft's Fonts and Font List folders) are not
   confined. These commands that act on a file there are confined: `stroke.arrowheads.edit` and
   `stroke.arrowheads.reload` refuse an arrowheads file outside the read roots, and `stroke.arrowheads.list` gives its
   `file` as `null` there (see [Arrowheads](#arrowheads)); `file.newProfiles.edit` needs read and write access to the
@@ -3604,6 +3605,20 @@ OK returns what `file.exportAs` returns, which has no `format` or `bounds` (Text
 option skips the options dialog, but without `path` the save panel still picks the file. To write without a
 dialog, pass `path`. `file.exportAs {path, exportSelection: true, …options}` writes the selection the same way.
 
+A file of some objects keeps only the symbols, patterns, swatches, graphic, character and paragraph styles,
+brushes, graph designs, composite fonts, Kinsoku Shori and Mojikumi sets and SVG filters that the objects use,
+directly or through another resource. The Default Graphic Style and the Normal text styles always stay with
+the resources they use. None and Registration stay. Every spot swatch stays when a linked image shows its
+preview. Swatches and patterns named in a plug-in effect's settings count as used. A stored brush entry that does
+not read as a brush is left out. Saved selections, collected assets, variables and data sets keep what is about
+the exported objects. A cropped export keeps the slices that meet the crop. Saved views, print and export
+settings, the document's material and Repeater style lists and the data that plug-ins stored in the document
+are left out. This holds for `document.exportSelection`, `selectedOnly`, `assets.export` and
+`document.exportForScreens` with `selection`,
+`layers` or `assets`, in every format, and for the native document that a PDF, `.ai`, EPS or SVG file carries for
+editing. With `selectedOnly`, export starts with the document's artboards and all its slices. The format's
+artboard options apply the same way as for the whole document.
+
 `file.exportAs` without `path` opens Export As. A `format` or `useArtboards` left out starts as in the last Export As
 that wrote its file, PNG and off before the first one. A `range` left out starts as all artboards. A canceled export or
 a failed write changes neither. A `format` or `range` that is not a string and a `useArtboards` that is not true or
@@ -4601,9 +4616,9 @@ an element below it: where its box overlaps the box of one that is not clear.
 `contourGradientReduced` when it draws a contour gradient at a lower resolution, which can leave out
 its thin parts. After such a frame, `contourGradientReduced` stays true while something is dragged,
 until a still frame draws none. Both are false until the active document has a frame of its own.
-The status bar says so too. Renders and exports give the same two warnings, also for
-the gradients that their raster effects turn into images. `object.rasterize`, Flatten Transparency and
-Expand Appearance give them in `warning`.
+The status bar says so too, also when leaving isolation mode shows the frame from before it again.
+Renders and exports give the same two warnings, also for the gradients that their raster effects turn
+into images. `object.rasterize`, Flatten Transparency and Expand Appearance give them in `warning`.
 Rasterize includes the outward band unless you enable Create Clipping Mask.
 The visual bounds of scaled type reach at least as far as an outward contour, with the distance
 scaled with the type. Type in perspective draws as outlines in document space, so its visual
@@ -15715,8 +15730,10 @@ colour is taken; documents store them as `{"model": "lab", …}`. `swatch.new {c
 `swatch.edit {name, mode: "lab"}` defines a spot colour in Lab (Swatch Options' Lab mode). `swatch.spotOptions
 {useLab}` sets the document's Spot Colors options: with `true` (the default) Lab spot colours show and print from
 their Lab values and PDF export writes their Separation spaces, and the DeviceN space of an image in one of them
-alone, with a Lab alternate (where an image or a gradient in a spot swatch named exactly `Cyan`, `Magenta`, `Yellow` or
-`Black` is written in that process ink, its space gets no Lab alternate); with `false` art linked to them
+alone, with a Lab alternate, and in an RGB document so is the space of a gradient, mesh or image that mixes only such
+colors (in a CMYK document it stays CMYK, in which the canvas mixes them; a spot swatch named exactly `Cyan`,
+`Magenta`, `Yellow` or `Black` prints on that process plate, and its spaces keep a CMYK alternate); with `false` art
+linked to them
 takes their working-CMYK equivalents and PDF uses a DeviceCMYK alternate. Without `useLab` it answers the current
 setting.
 
@@ -20591,12 +20608,12 @@ pixels still decode. Both keep the decoded pixels (except a CMYK JPEG's) in the 
 that draws the image does not decode the file again.
 Opaque CMYK PSD/PSB merged images retain their 8-bit or 16-bit ink samples, CMYK ICC profile, resolution, and
 clipping path when placed, linked, relinked, updated, or embedded. `file.place.info`, `image.info`, and `links.info`
-report CMYK for these images. VectorCraft's native CMYK limit is 536,870,912 pixels (134,217,728 on the web), or up to
-1,056,964,607 on a computer where one image may take more than 2 GiB. Opaque composites whose inks don't fit are read
-as RGB only up to 2 GiB (512 MiB in the web app). Composites with transparency,
-images beyond that limit, and native samples beyond the allocation allowance use the RGB import path, subject to
-its allocation limit; their inks convert through the CMYK profile the file embeds or, without a usable one, the
-active color settings. With `layers: true`, the layers of an 8-bit or 16-bit CMYK file keep their inks as described
+report CMYK for these images. The inks are kept when the ICC profile and twice the ink samples fit in the decode
+allowance (see `note` of `links.list`). A pixel's samples take 4 bytes at 8 bits per channel and 8 bytes at 16, so an
+allowance of 2 GiB holds just under 268,435,456 pixels at 8 bits or half as many at 16, the web app's 512 MiB holds a
+quarter of that, and a larger allowance holds more in proportion. Opaque composites whose inks don't fit are read as RGB
+only up to 2 GiB (512 MiB in the web app). Composites with transparency use the RGB import path, subject to its allocation limit. The inks of
+both convert through the CMYK profile the file embeds or, without a usable one, the active color settings. With `layers: true`, the layers of an 8-bit or 16-bit CMYK file keep their inks as described
 for `document.open` below.
 In Last Document State, a merged image with supported printing spot channels keeps its named plates as one
 image even with `layers: true`. If the file contains layers, Open and Place warn that they used the merged image.
@@ -22437,12 +22454,12 @@ found?, page?, preview?, note?, owner?}` (`owner`, for an object outside the lay
 opacity mask holds it, `index` a brush's place in the library as `brush.list` lists it and `tile` the pattern brush tile
 that holds it: `side`, `outerCorner`, `innerCorner`, `start` or `end`; `note`: the image takes more than the decode allowance (2 GiB,
 or a fifth of installed memory, on Linux of the process's cgroup memory limit where that is lower, when that is more and the file
-is long enough for the size it declares; 512 MiB in the web app; the inks of a CMYK image take at most just under 4 GiB;
-32-bit builds, Lab TIFFs, CMYK BigTIFFs, and RGB, gray, or CMYK TIFFs with extra channels other than a single alpha channel
-keep 2 GiB, as do gray or CMYK TIFFs whose alpha doesn't fit; an image with a side over 65,535 pixels is drawn within 2 GiB
-at most, whatever its format), as RGBA or as decoded, and it is drawn at the largest size within the allowance ("shown at
+is long enough for the size it declares; 512 MiB in the web app;
+32-bit builds keep 2 GiB. So do CMYK TIFFs and BigTIFFs and gray TIFFs with 32-bit offsets when their extra channels
+don't fit. The image decoder reads gray BigTIFFs with extra channels within the usual allowance. An image with a side over
+65,535 pixels is drawn within 2 GiB at most, whatever its format), as RGBA or as decoded, and it is drawn at the largest size within the allowance ("shown at
 reduced size"; the document keeps the whole file) or, when it can't be read that way or has more pixels than the
-allowance has bytes, drawn as a crossed gray box on the canvas and left out of exports ("too large to draw", with the memory it needs and the allowance, or without them for a TIFF refused for how it is laid out, such as one of more than 2,097,152 strips or tiles); `document.open` and `file.place` say the same in their `warnings`, but return an error for a TIFF file refused for its layout; an image of at most 134,217,728 pixels, 33,554,432 in the web app, never has a `note` in `links.list`, also when its TIFF is refused for its layout). `links.info {id?}` is the Link Info: `image.info`'s fields plus
+allowance has bytes, drawn as a crossed gray box on the canvas and left out of exports ("too large to draw", with the memory it needs and the allowance, or without them for a TIFF refused for how it is laid out, such as one of more than 2,097,152 strips or tiles); `document.open` and `file.place` say the same in their `warnings`, which also count a TIFF's extra channels that aren't shown: those besides one alpha channel, but return an error for a TIFF file refused for its layout; an image of at most 134,217,728 pixels, 33,554,432 in the web app, never has a `note` in `links.list`, also when its TIFF is refused for its layout). `links.info {id?}` is the Link Info: `image.info`'s fields plus
 `status`, `format`, the file's `ppi` and the `effectivePpi`, `scale` (% of 100%), `rotation` (degrees,
 counter-clockwise), `placement` and, for a linked file, `fileName`, `location`, `fileSize`, `created`, `modified`.
 With automation read roots, a file outside them has no `path` or `found` in `links.list` and `links.check`, and no
@@ -24623,11 +24640,12 @@ The rest are VectorCraft's own rules:
   samples at the file's depth, carrying the file's CMYK ICC profile and resolution. A solid color fill drawn over the
   canvas in a CMYK color becomes an 8-bit CMYK image of its inks. The stored TIFF uses Deflate when the memory allowance
   covers the compressed writer's worst case, including its growing output buffer; otherwise it stays uncompressed.
-  Layers with a missing ink channel, layers whose pixels have transparency, layers past the native CMYK pixel limit,
-  layers whose inks need more memory than allowed, and merged layers are read as RGB, converted with the color settings'
+  The allowance has to hold twice the ink samples, three copies of the profile, the TIFF's strip tables and 1 MiB.
+  Layers with a missing ink channel, layers whose pixels have transparency, layers whose inks need more memory
+  than allowed, and merged layers are read as RGB, converted with the color settings'
   CMYK, within the RGB path's own memory allowance. An opaque layer whose inks don't fit is read as RGB only up to 2 GiB (512 MiB in the web app),
   also where one image may take more; past that the file's layers aren't read, as for any layer too large to read.
-  A warning counts the CMYK layers read as RGB because their inks exceed the pixel or memory limit.
+  A warning counts the CMYK layers read as RGB because their inks need more memory than allowed.
 - An Invert, Threshold or Posterize adjustment layer (`nvrt`, `thrs` and `post` in the PSD file format
   specification) is merged with the visible layers below it in its group, which it changes. Clipped to a layer, it
   changes only that layer and the layers clipped to it. Each color channel is taken as an 8-bit sRGB value: Invert
@@ -26815,6 +26833,7 @@ SVG, PDF, EPS and legacy `.ai` export draw it in the font's parts also when the 
 name, and the type keeps its style. `text.fonts` lists a composite font by its name; its `status` is the worst among the
 parts its characters are drawn in, and `missingGlyphs` counts the different characters drawn that their part's font lacks (in
 any font, All Caps type and the lowercase letters of Small Caps type count as the capitals they are drawn in).
+A letter and its marks in one run are left out when the font draws them with composed letters.
 `text.missingFonts`, File › Package and the warnings about fonts that aren't available name the part fonts that the
 characters are drawn in. `text.glyphAlternates` lists the alternates of a character from its part's font.
 
@@ -28821,7 +28840,12 @@ Additional Fonts Folder) with its subfolders and, in the desktop app and `vector
 next to the preferences: `~/Library/Application Support/VectorCraft/Fonts` on macOS, `%APPDATA%\VectorCraft\Fonts` on
 Windows, and `$XDG_CONFIG_HOME/vectorcraft/Fonts` or `~/.config/vectorcraft/Fonts` on Linux and BSD. `text.addFontFiles`
 copies fonts into that folder. The installed fonts are cataloged once per session (in the background when the app starts, else on the first lookup
-by family name), so opening, placing, pasting and importing files find them whatever ran before. `text.fontList`
+by family name), so opening, placing, pasting and importing files find them whatever ran before. The desktop app and
+`vectorcraft-cli` each save a list of the fonts found, so the first scan of the next launch reads only new and changed font
+files, and those that gave no fonts. The first launch of another build reads every file. The lists are in the folder `Font List` in `~/Library/Caches/VectorCraft` on macOS, `%LOCALAPPDATA%\VectorCraft` on
+Windows, and `$XDG_CACHE_HOME/vectorcraft` or `~/.cache/vectorcraft` on Linux and BSD, or next to the preferences in a
+portable copy, a nightly build or with `VECTORCRAFT_CONFIG_DIR`. They can be deleted: the next launch reads every font
+file and saves the list again. With `VECTORCRAFT_NO_PREFS` no list is read or saved. `text.fontList`
 lists the active document's composite fonts first, then
 every other family available, the installed ones included, each by its English (canonical) name — the same string
 `text.setStyle {font}` and documents use — without the system's hidden families, whose names start with "."
@@ -28876,6 +28900,7 @@ other `limit` with `` `limit` must be a whole number from 1 to 100000 ``.
 changing the document. It returns `{id, fonts: [{font, style?, bounds, missing}]}`. `bounds` is a box that holds all
 the frame named by `id` paints before its opacity mask, and can take in letters without paint (`null` only when
 nothing of it is drawn). `missing` lists characters the font has no glyph for, excluding whitespace and controls.
+A letter and its marks in one run are left out when the font draws them with composed letters.
 `id` defaults to the one selected object. With `style` every character takes that style; without it each character keeps
 its own style, or the closest one the family has. A run that already draws with the chosen face keeps its stored font
 name, its variation axes and its font version, unless its own family is missing or `style` replaces a style its family

@@ -220,9 +220,8 @@ impl Gathered {
 /// says of the font's licence (OS/2 `fsType`) and its ascent and descent (thousandths of an em).
 pub(crate) fn program_facts(data: &[u8], index: u32) -> (Option<u16>, Option<(f64, f64)>) {
     use skrifa::MetadataProvider;
-    use skrifa::raw::TableProvider;
     let Ok(f) = skrifa::FontRef::from_index(data, index) else { return (None, None) };
-    let fs_type = f.os2().ok().map(|o| o.fs_type());
+    let fs_type = vectorcraft_text::embed::fs_type_of(&f);
     let m = f.metrics(skrifa::instance::Size::unscaled(), skrifa::instance::LocationRef::default());
     let k = 1000.0 / f64::from(m.units_per_em.max(1));
     let (ascent, descent) = (f64::from(m.ascent) * k, f64::from(m.descent) * k);
@@ -233,6 +232,17 @@ pub(crate) fn program_facts(data: &[u8], index: u32) -> (Option<u16>, Option<(f6
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The flags of a 68-byte `OS/2` table, as some old Mac fonts have, are read.
+    #[test]
+    fn a_short_os2_table_gives_the_licence() {
+        // The font's header and one table record, then the table with `fsType` 2 at byte 8.
+        let mut font = [&[0, 1, 0, 0, 0, 1, 0, 16, 0, 0, 0, 0][..], b"OS/2", &[0, 0, 0, 0, 0, 0, 0, 28, 0, 0, 0, 68]].concat();
+        let mut os2 = [0; 68];
+        os2[9] = 2;
+        font.extend(os2);
+        assert_eq!(program_facts(&font, 0).0, Some(2));
+    }
 
     /// Two programs of one family and style are one font here, and its flags are the stricter
     /// of theirs whichever came first (CodeRabbit, #4569).

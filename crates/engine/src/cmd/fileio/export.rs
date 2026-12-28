@@ -12,6 +12,7 @@ use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, trims_inner_lobe
 
 use crate::DocState;
 
+use super::super::clipboard::resources::with_used_resources;
 use super::super::links::{LinkBase, LinkPaths};
 use super::super::place::document::{PlacedLinks, placed_links, with_placed_files};
 use super::super::{Result, Session, bad, check_switches, edit, number_or, switch_or, text_param};
@@ -214,7 +215,8 @@ pub fn export_doc<'a>(st: &'a DocState, f: &Format, p: &Value, cmd: &str) -> Res
 }
 
 /// The document an export of `st` writes: the whole document, or with `selectedOnly` just the
-/// selected objects, each in its layers and groups (a clipping group keeps its clipping path).
+/// selected objects, each in its layers and groups (a clipping group keeps its clipping path), and
+/// the resources they use ([`with_used_resources`]).
 pub fn export_source<'a>(st: &'a DocState, p: &Value) -> Result<Cow<'a, Document>> {
     if !switch_or(p, "selectedOnly", false, "document.export")? {
         return Ok(Cow::Borrowed(&*st.doc));
@@ -225,7 +227,7 @@ pub fn export_source<'a>(st: &'a DocState, p: &Value) -> Result<Cow<'a, Document
     }
     let mut d = Document::clone(&st.doc);
     d.layers = enclosed(&st.doc, &keep, false);
-    Ok(Cow::Owned(d))
+    Ok(Cow::Owned(with_used_resources(d)))
 }
 
 /// The layers of `doc` with only the objects in `keep` (whole, with everything inside them), each
@@ -1085,24 +1087,24 @@ fn source<'a>(s: &'a Session, f: &Format, p: &Value, cmd: &str) -> Result<(Cow<'
 }
 
 /// Returns the selected artwork in its original layers and groups (see [`isolated`]) with one
-/// artboard sized to its crop. Objects on template layers are not selected artwork. For `format`
-/// `txt`, the output holds the selected objects on one layer and omits enclosing clipping paths, and
-/// selected type that its clips hide is exported too, measured without them. HP-GL and the formats that
-/// apply no clips have crops of their own ([`CropKind`]). `cmd` names the command in the error when the
-/// selection contains no exportable artwork, as when the clips around the objects hide them all.
+/// artboard sized to its crop, only the resources the objects use, and the slices that meet the crop.
+/// Objects on template layers are left out. For `txt`, the selected objects share one layer and
+/// enclosing clipping paths are left out. Type hidden by its clips is measured and exported without
+/// them. HP-GL and formats that apply no clips use their own crops ([`CropKind`]). The error for
+/// a selection with no exportable artwork names `cmd`.
 pub fn selection_doc(st: &DocState, cmd: &str, format: &str) -> Result<(Document, craft_geom::Rect)> {
     let ids = artwork_of(st);
     let doc = &st.doc;
     let kind = CropKind::of(format);
     let isolated = match kind {
-        CropKind::Plot | CropKind::Drawing => crop_by(doc, &ids, kind).map(|b| (with_single_artboard(alone(doc, &ids), b, "Selection"), b)),
+        CropKind::Plot | CropKind::Drawing => crop_by(doc, &ids, kind).map(|b| (cut_out(doc, &ids, b, "Selection"), b)),
         CropKind::Art => isolated(doc, &ids, "Selection"),
         CropKind::Whole => OutputCrops::of(doc, &ids).isolated_as(&ids, "Selection", kind),
     };
     let (mut d, bounds) = isolated
         .or_else(|| {
             let bounds = (format == "txt").then(|| type_bounds(doc, &ids)).flatten()?;
-            Some((with_single_artboard(alone(doc, &ids), bounds, "Selection"), bounds))
+            Some((cut_out(doc, &ids, bounds, "Selection"), bounds))
         })
         .ok_or_else(|| bad(cmd, "select something to export"))?;
     if format == "txt" {
@@ -1224,6 +1226,14 @@ fn restore_picked_clips(n: &mut Arc<Node>, held: &Arc<Node>, keep: &HashSet<Node
 fn alone(doc: &Document, ids: &[NodeId]) -> Document {
     let mut d = doc.clone();
     d.layers = enclosed(doc, &ids.iter().copied().collect(), true);
+    d
+}
+
+/// The document written for objects `ids` of `doc` [`alone`]: one artboard `bounds` named `name`, with
+/// only the resources those objects use ([`with_used_resources`]) and the slices over the artboard.
+fn cut_out(doc: &Document, ids: &[NodeId], bounds: craft_geom::Rect, name: &str) -> Document {
+    let mut d = with_single_artboard(with_used_resources(alone(doc, ids)), bounds, name);
+    d.slices.retain(|slice| slice.rect.overlaps(bounds));
     d
 }
 
@@ -1476,7 +1486,7 @@ impl OutputCrops {
         found
     }
 
-    /// Objects `ids` [`alone`], with one artboard named `name`: their [`Self::crop`] (`None` when
+    /// Objects `ids` [`alone`] with the resources they use, on one artboard named `name`: their [`Self::crop`] (`None` when
     /// they have none). The template sublayers that the crop leaves out keep their art here, for the
     /// editing data of the file: the writers leave them out of what they draw, except the legacy
     /// `.ai` one ([`for_format`]).
@@ -1487,7 +1497,7 @@ impl OutputCrops {
     /// [`Self::isolated`] with the crop of `kind`.
     fn isolated_as(&self, ids: &[NodeId], name: &str, kind: CropKind) -> Option<(Document, craft_geom::Rect)> {
         let bounds = self.crop_as(ids, kind)?;
-        Some((with_single_artboard(alone(&self.doc, ids), bounds, name), bounds))
+        Some((cut_out(&self.doc, ids, bounds, name), bounds))
     }
 }
 
@@ -1823,6 +1833,31 @@ mod tests {
         let mut out = Vec::new();
         assert!(encode_native_into(&mut out, &doc, format, &json!({}), LinkBase::default()).is_err());
         assert!(out.is_empty());
+    }
+
+    /// A writer that takes no bytes is a write failure, with the same message for a write that the
+    /// stream buffers and for one larger than its buffer, never an error of the encoder.
+    #[test]
+    fn a_writer_that_takes_nothing_fails_the_same_for_every_size() {
+        struct TakesNothing;
+        impl std::io::Write for TakesNothing {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Ok(0)
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let failure = |size: usize| {
+            let encode = |w: &mut dyn std::io::Write| -> Result<()> {
+                w.write_all(&vec![0; size]).map_err(|_| crate::EngineError::Other("encoder".to_owned()))
+            };
+            super::super::save::stream_to(&mut TakesNothing, encode).unwrap_err().to_string()
+        };
+        let buffered = failure(5);
+        assert_ne!(buffered, "encoder");
+        assert_eq!(failure(1 << 20), buffered);
     }
 
     /// Moves `link` to lead to `to` with each write.
