@@ -449,7 +449,7 @@ pub const FORMATS: &[Format] = &[
         write: true,
         raster: true,
         options: &[ARTBOARD, ARTBOARDS, RANGE, USE_ARTBOARDS, RECT, PPI, SCALE, WIDTH, HEIGHT, BACKGROUND, ANTI_ALIAS, INTERLACED, EMBED_ICC],
-        reader: Reader::WholeFile,
+        reader: Reader::Source(super::load::read_image_file),
     },
     Format {
         id: "jpg",
@@ -478,7 +478,7 @@ pub const FORMATS: &[Format] = &[
             EMBED_ICC,
             IMAGE_MAP,
         ],
-        reader: Reader::WholeFile,
+        reader: Reader::Source(super::load::read_image_file),
     },
     Format {
         id: "gif",
@@ -489,7 +489,7 @@ pub const FORMATS: &[Format] = &[
         write: true,
         raster: true,
         options: PALETTE_OPTIONS,
-        reader: Reader::WholeFile,
+        reader: Reader::Source(super::load::read_image_file),
     },
     Format {
         id: "webp",
@@ -515,7 +515,7 @@ pub const FORMATS: &[Format] = &[
             WEBP_QUALITY,
             EMBED_ICC,
         ],
-        reader: Reader::WholeFile,
+        reader: Reader::Source(super::load::read_image_file),
     },
     Format {
         id: "tiff",

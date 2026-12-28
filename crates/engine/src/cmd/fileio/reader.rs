@@ -4,6 +4,7 @@
 //! The source checks for cancellation, reports progress, and detects changes to files on disk.
 //! Library load commands read the whole file before decoding it.
 
+use std::cell::Cell;
 use std::sync::Arc;
 
 use vectorcraft_doc::Document;
@@ -48,6 +49,9 @@ pub struct Reading<'a> {
     pub name: &'a str,
     /// The options of `document.open`.
     pub options: &'a LoadOptions,
+    /// Set by the reader of a raster image whose file embeds an ICC profile that the image leaves out
+    /// ([`super::RasterImage::icc_left_out`]).
+    pub icc_left_out: &'a Cell<bool>,
 }
 
 /// A document as its reader read it.
