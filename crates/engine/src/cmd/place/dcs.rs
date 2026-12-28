@@ -159,7 +159,7 @@ fn plate_file(main: Option<&str>, name: &str, files: &mut Vec<PlateFile>) -> std
     }
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PlateComparison {
     Unchanged,
     Changed,
