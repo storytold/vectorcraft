@@ -873,6 +873,21 @@ fn commands_on_the_selection_leave_a_picked_objects_instance_alone() {
     assert!(node(&s, inst).extras().mask.as_ref().is_some_and(|m| m.invert), "the named instance's mask changes");
 }
 
+/// While an opacity mask is edited, `transparency.set` without ids sets the masked object that `transparency.info`
+/// answers for, also with an object of a dynamic instance in the mask picked.
+#[test]
+fn mask_editing_sets_the_masked_object_with_a_part_of_the_masks_art_picked() {
+    let mut s = session();
+    let masked = square(&mut s, 150.0);
+    s.execute("transparency.makeOpacityMask", &json!({"ids": [masked.0]})).unwrap();
+    let inst = pair(&mut s, "dynamic");
+    s.execute("symbol.instance.selectPart", &json!({"id": inst.0, "path": [1]})).unwrap();
+    s.execute("transparency.set", &json!({"opacity": 40})).unwrap();
+    assert_eq!(s.transparency_info().opacity, Some(40.0));
+    assert_eq!(s.transparency_info_of(&[masked]).opacity, Some(40.0));
+    assert!(node(&s, inst).extras().symbol_overrides.is_empty(), "the picked part keeps its opacity");
+}
+
 #[test]
 fn the_commands_without_a_check_for_a_picked_object_use_its_instance() {
     let setup = || {

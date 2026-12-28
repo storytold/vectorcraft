@@ -10561,12 +10561,15 @@ already walks Image Trace. Short agent entry points:
   (`symbol.instance.selectPart {id, path}`; Alt or Shift selects the instance whole). While it is selected,
   `paint.setFill` and `paint.setStroke` (solid, none, gradient or pattern) and `paint.invert` and `paint.complement`
   on a solid color change that object's fill or stroke for this instance only when `ids`, `id` and `item` are omitted.
-  `transparency.set` with opacity and/or blend does the same when `ids`, `id` and `item` are omitted; with `ids` or
-  `id` it edits those objects, so the instance's id changes the instance. `transparency.info` without `ids` or `id`
-  reports that object's opacity and blend mode for this instance, with the instance's isolate and knockout values; with
-  the instance's id it reports the instance. The Transparency panel shows and edits that object's opacity and blend
-  mode, and the Control bar's Opacity field shows and edits its opacity, both through `transparency.set`, leaving the
-  instance's own values as they are. `attributes.set` without `ids` or `id` changes the instance's `imageMap`,
+  Outside opacity mask editing, `transparency.set` with opacity and/or blend does the same when `ids`, `id` and
+  `item` are omitted. With `ids` or `id` it edits those objects, so the instance's id changes the instance.
+  Outside mask editing, `transparency.info` without `ids` or `id` reports that object's opacity and blend mode for
+  this instance, with the instance's isolate and knockout values. With the instance's id it reports the instance.
+  While a mask is edited, the masked object supplies opacity and blend to `transparency.info` without `ids` or `id`
+  and takes them from `transparency.set` without `ids`, `id` or `item`, subject to the `target: "contents"` rule above.
+  Outside mask editing, the Transparency panel shows and edits the picked object's opacity and blend mode, and the
+  Control bar's Opacity field shows and edits its opacity, both through `transparency.set`, leaving the instance's own
+  values as they are. `attributes.set` without `ids` or `id` changes the instance's `imageMap`,
   `url` and `note` as one undo step, and refuses `overprintFill`, `overprintStroke` and `showCenter`, which belong to the
   selected object; `attributes.info` and the Attributes panel show the instance's image map, URL and note, with
   `symbolPart` true, the selected object's own overprint values, and no value for Show Center, the fill rule and the
@@ -15238,6 +15241,18 @@ and `layerRows`, the rows highlighted in the panel.
   one of those states (an empty list takes every row) and its name holds the search text, or when a row inside it
   stays. A key left out keeps its list. The filter lasts the session and does not change the document, its open rows
   or the selection. `ui.layersFilter` answers `{objects, layers}`.
+- **Opacity in the Layers panel** (control channel and the app's MCP): `ui.layers.showOpacity {on?}` (Show Opacity in
+  the panel's menu, off by default) shows or hides an Opacity slider and number field under the Search All field, and
+  switches them without `on`. It answers `{on}`, and the choice is saved with the panel's options. The control runs
+  `transparency.set` with the `ids` of the highlighted rows, so a layer or group gets the opacity as a whole. A drag or a
+  typed value is one undo step, and the value the objects already have adds none. While an opacity mask is edited with
+  none of its art highlighted, it sets the masked object, also when the `<Opacity Mask>` row is highlighted. Otherwise,
+  with no row highlighted, it sets the targeted or selected art, else the current layer. With only a ruler guide
+  selected and no row highlighted, it is dimmed. Rows with different opacities show a dash in the field. As for the
+  panel's other commands, a row that the search or the filter leaves out stays highlighted. Locked and hidden objects
+  are left out, and the control is dimmed when nothing else is left to set. When every object it sets is a gradient
+  mesh with points picked, those points take the opacity in place of the meshes. With any other object among them, the
+  meshes take it as whole objects.
 
 These Layers panel commands refuse a string, a number or another value that is not true or false with
 `` `copy` must be true or false ``, naming the key, and leave the document, the selection, the highlighted rows and
