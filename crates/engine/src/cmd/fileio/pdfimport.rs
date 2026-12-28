@@ -53,6 +53,9 @@ pub struct LoadOptions {
     pub import_slices: bool,
     /// How a DXF drawing comes in (the `dxf` param, see [`super::dxfimport`]).
     pub dxf: vectorcraft_cad::ImportOptions,
+    /// How a text file is decoded (the `text` param). [`Self::from_params`] leaves it at its default:
+    /// the param is checked only for a text file.
+    pub text: vectorcraft_text_import::text::TextOptions,
     /// Sizing of SVG art read through the standard SVG parser.
     pub svg_sizing: vectorcraft_svg::ImportSizing,
     /// An Illustrator EPS or `.ai` that carries the editing copy of its art opens from it (its
@@ -104,6 +107,7 @@ impl Default for LoadOptions {
             layer_comp: None,
             import_slices: true,
             dxf: Default::default(),
+            text: Default::default(),
             svg_sizing: Default::default(),
             editing_data: true,
             trust_editing_data: false,
@@ -223,6 +227,7 @@ impl LoadOptions {
             layer_comp,
             import_slices,
             dxf,
+            text: Default::default(),
             svg_sizing,
             editing_data,
             trust_editing_data,

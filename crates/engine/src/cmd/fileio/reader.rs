@@ -93,7 +93,7 @@ pub struct Read {
 
 impl Read {
     /// `doc` as read from its file, with `warnings`, and nothing else to say about the file.
-    pub(super) fn of(doc: Document, warnings: Vec<String>) -> Self {
+    pub(crate) fn of(doc: Document, warnings: Vec<String>) -> Self {
         Self { doc, warnings, native: None, restored: false, inks: None, svg: Svg::default(), eps: None }
     }
 }
@@ -173,11 +173,14 @@ impl FileInput {
 }
 
 /// Whether the file `name`, which starts with `head`, opens with `document.open`'s params `p` through
-/// a reader that takes parts of it, so its caller can leave it on disk ([`FileInput::File`]). `false`
-/// for a file that import options other than those for layers and slices, an importer plug-in or the
-/// text readers may take: those are handed the whole file.
+/// a reader that can take it from disk ([`FileInput::File`]). Text and RTF readers check the size
+/// on disk before reading the whole file. Returns `false` when import options other than those for
+/// layers and slices, or an importer plug-in, may take the file, since those are handed the whole
+/// file. Also `false` for a file of another format with the name of a text file.
 pub fn opens_in_parts(name: &str, head: &[u8], p: &serde_json::Value) -> bool {
-    !load::gives_whole_file_options(p) && !crate::cmd::place::opens_as_text(name, head) && load::read_in_parts(name, head).is_some()
+    use crate::cmd::place::{opens_as_text, text_in_parts};
+    let in_parts = || if opens_as_text(name, head) { text_in_parts(name, head) } else { load::read_in_parts(name, head).is_some() };
+    !load::gives_whole_file_options(p) && in_parts()
 }
 
 /// The file at `path` for a read with `document.open`'s params `p`: on disk when its reader takes

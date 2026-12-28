@@ -116,7 +116,7 @@ pub fn open(app: &mut VectorcraftApp, params: &Value) -> Value {
 /// Whether File › Open of the file `name` holding `bytes` with `document.open`'s params `p` asks how
 /// to read it first: it is a text file that opens as text (not a PDF or Affinity file named `.txt`),
 /// and `p` gives no `text` options and names no importer.
-pub(super) fn asks(app: &VectorcraftApp, name: &str, bytes: &[u8], p: &Value) -> bool {
+pub(crate) fn asks(app: &VectorcraftApp, name: &str, bytes: &[u8], p: &Value) -> bool {
     is_text_name(name)
         && vectorcraft_engine::cmd::place::opens_as_text(name, bytes)
         && p.get("text").is_none()

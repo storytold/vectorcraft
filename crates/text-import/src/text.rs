@@ -1,12 +1,14 @@
 //! Placing a plain-text file (Text Import Options): its bytes decoded by character set and
 //! platform, extra returns and spaces cleaned up, the text set as area type.
 
+use vectorcraft_doc::source::Source;
 use vectorcraft_doc::text::{LIST_HANGING_INDENT, MAX_PARA_DISTANCE, ParaList};
 use vectorcraft_engine_art::type_layout::refresh_bounds;
 use vectorcraft_engine_art::{position_in, utf16_order_without_mark};
 
+use super::files::small;
 use super::pictures::Pictures;
-use super::{Format, Point, Rect, Result, TEXT_EXTS, bad, shapes};
+use super::{Format, Point, Rect, Result, TEXT_EXTS, shapes};
 
 /// Plain text files supported by `file.place` and `document.open`.
 pub const FORMAT: Format =
@@ -100,13 +102,10 @@ pub struct TextOptions {
     pub spaces_to_tab: Option<usize>,
 }
 
-/// The text of a text file's `bytes`, decoded and cleaned up as `o` says: paragraphs separated by
-/// `\n`.
-pub fn import(bytes: &[u8], o: TextOptions, cmd: &str) -> Result<String> {
-    if bytes.len() > MAX_TEXT {
-        return Err(bad(cmd, format!("the text file is too large to place as type (at most {} MB)", MAX_TEXT >> 20)));
-    }
-    Ok(clean(&decode(bytes, o), o))
+/// The text of the text file `file`, decoded and cleaned up as `o` says: paragraphs separated by `\n`.
+/// A file that is too large to place as type is an error, and isn't read.
+pub fn import(file: Source<'_>, o: TextOptions, cmd: &str) -> Result<String> {
+    Ok(clean(&decode(small(file, "text", cmd)?, o), o))
 }
 
 /// `bytes` as text: Unicode (UTF-8, or UTF-16 with a byte-order mark, or without one when the

@@ -10601,6 +10601,7 @@ dependencies = [
  "craft-xml",
  "encoding_rs",
  "flate2",
+ "tempfile",
  "vectorcraft-color",
  "vectorcraft-doc",
  "vectorcraft-engine-art",

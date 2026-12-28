@@ -339,7 +339,7 @@ pub(crate) fn open_unasked(app: &mut VectorcraftApp, path: &str) -> Result<Value
     }
     check_import_size(path, false)?;
     let stamp = vectorcraft_engine::SourceFile::stamp_of(path);
-    let input: FileInput = match open_in_parts(app, path, &Value::Null)? {
+    let input: FileInput = match open_in_parts(app, path, &Value::Null, false)? {
         Some(file) => file.into(),
         None => {
             let bytes = read_for_open(app, path, fileio::freehand_input_limit())?;
@@ -1127,15 +1127,16 @@ fn read_document(app: &VectorcraftApp, path: &str, limit: usize, mode: Option<ve
 }
 
 /// Probes a document for a reader that takes it in parts. Changes and cancellation stop the open.
-/// Other probe failures fall back to the whole-file read, which reports its own errors.
-fn open_in_parts(app: &VectorcraftApp, path: &str, p: &Value) -> Result<Option<OpenFile>, String> {
+/// Other probe failures fall back to a whole-file read. If `ask_options` is true, a text file
+/// that needs import options is read whole so the dialog can keep its bytes.
+fn open_in_parts(app: &VectorcraftApp, path: &str, p: &Value, ask_options: bool) -> Result<Option<OpenFile>, String> {
     let Some(open) = &app.services.open_source else { return Ok(None) };
     let file = match open(path) {
         Ok(file) => file,
         Err(e @ (SourceError::Changed | SourceError::Cancelled)) => return Err(e.to_string()),
         Err(_) => return Ok(None),
     };
-    let document = opens_as_content(path, file.head()).is_none();
+    let document = opens_as_content(path, file.head()).is_none() && !(ask_options && crate::dialogs::text_import::asks(app, path, file.head(), p));
     Ok((document && fileio::opens_in_parts(path, file.head(), p)).then_some(file))
 }
 
@@ -1229,7 +1230,7 @@ fn open_file_with(app: &mut VectorcraftApp, path: &str, background: bool, p: &Va
     // A file only an importer plug-in reads is not read past the importer's input limit.
     check_import_size(path, false)?;
     crate::opening::note_read(app, path);
-    if let Some(file) = open_in_parts(app, path, p)? {
+    if let Some(file) = open_in_parts(app, path, p, true)? {
         // A PSD file with several layers or with slices asks for its import options first.
         let Some(file) = dialogs::import_opens::offer_on_disk(app, path, file, p) else { return Ok(Value::Null) };
         if background {
@@ -1397,7 +1398,26 @@ fn a_native_file_is_left_on_disk_for_its_reader() {
     assert_eq!(*whole.borrow(), [""; 0]);
 
     open_unasked(&mut app, &untold).unwrap();
-    assert_eq!(*whole.borrow(), [untold]);
+    assert_eq!(whole.take(), [untold]);
+
+    let rtf = folder.join("letter.rtf").to_string_lossy().into_owned();
+    std::fs::write(&rtf, br"{\rtf1 words}").unwrap();
+    open_path(&mut app, &rtf).unwrap();
+    assert_eq!(app.session.doc().unwrap().doc.title, "letter.rtf");
+    assert_eq!(whole.take(), [""; 0]);
+    let text = folder.join("notes.txt").to_string_lossy().into_owned();
+    std::fs::write(&text, b"one two").unwrap();
+    let open = app.session.documents().len();
+    open_unasked(&mut app, &text).unwrap();
+    assert_eq!(app.session.documents().len(), open + 1);
+    assert!(whole.borrow().is_empty());
+    app.run("file.close", json!({})).unwrap();
+
+    // The dialog that asks for its options keeps the whole file.
+    open_path(&mut app, &text).unwrap();
+    assert_eq!(whole.take(), [text]);
+    assert!(app.any_dialog_open());
+    assert_eq!(app.session.documents().len(), open);
 }
 
 #[test]
@@ -1532,7 +1552,7 @@ pub fn new_from_template(app: &mut VectorcraftApp, path: Option<String>) -> Resu
 
 /// [`new_from_template`] for the file at `path`; with `background`, it is decoded off the UI thread.
 fn new_from_path(app: &mut VectorcraftApp, path: &str, background: bool) -> Result<Value, String> {
-    if let Some(file) = open_in_parts(app, path, &Value::Null)? {
+    if let Some(file) = open_in_parts(app, path, &Value::Null, false)? {
         if background {
             return Ok(crate::opening::start_template(app, path, file));
         }

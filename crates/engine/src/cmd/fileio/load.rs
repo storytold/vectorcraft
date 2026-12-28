@@ -2856,12 +2856,17 @@ pub fn read_open_file_for_open(
 fn text_or_load(name: &str, file: FileSource<'_>, p: &Value, opts: &LoadOptions, through: &std::sync::Arc<Cms>) -> Result<Loaded> {
     use crate::cmd::place::{opens_as_text, text_document};
     let mut inks = None;
-    let read = || {
-        let bytes = FileBytes::whole(file)?.bytes();
-        FontWait::current().waiting().run(|| text_document(name, bytes, p))
+    let read = || FontWait::current().waiting().run(|| text_document(name, file, p, opts));
+    let text = if opens_as_text(name, file.head()) {
+        let read = noting_inks(&mut inks, through, read);
+        if !matches!(read, Ok(None)) {
+            file.finish()?;
+        }
+        read?
+    } else {
+        None
     };
-    let text = if opens_as_text(name, file.head()) { noting_inks(&mut inks, through, read)? } else { None };
-    let Some((doc, format, warnings)) = text else { return load_through(name, file, opts, Some(through)) };
+    let Some((reader::Read { doc, warnings, .. }, format)) = text else { return load_through(name, file, opts, Some(through)) };
     Ok(Loaded {
         visual_mismatch: false,
         doc,
