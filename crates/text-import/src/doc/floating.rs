@@ -197,6 +197,14 @@ impl<'a> Floating<'a> {
         self.group(members, sides.of_group(size, held.shape.units), pictures)
     }
 
+    /// Whether the box's visible shape was left out when its anchor was read as a text box.
+    pub(super) fn omits_box_shape(&self, at: usize, shape: u32) -> bool {
+        let Some((id, size)) = self.anchors.get(&at).filter(|(id, _)| id.1 == shape) else { return false };
+        self.shapes
+            .get(id)
+            .is_some_and(|held| held.members.is_none() && !held.shape.hidden && held.shape.shows(held.shape.sides(Space::DRAWING), *size).is_none())
+    }
+
     /// The numbers among `pictures` of the pictures in the group whose shapes and groups are the records
     /// `members`, in `space`. What can't be read of it is left out.
     fn group(&mut self, members: &'a [u8], space: Space, pictures: &mut Inline<'_>) -> Vec<usize> {
