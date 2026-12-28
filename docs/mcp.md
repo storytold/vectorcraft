@@ -16295,7 +16295,7 @@ by the same canvas offset, in one undo step. `drawn` is accepted by `path.moveAn
 `path.setHandle`, `path.moveHandles`, `path.appendAnchor`, `path.close`, `path.convertAnchor`, `path.reshapeSegment`,
 `path.curvatureEdit`, `path.quickPen`, `path.quickPenLength`, `addon.pen.append`, `addon.pen.close`, `addon.pen.reshape`,
 `path.curvature` with `id`, `text.reshapeArea`, `text.reshapePath`,
-`text.setPathHandle`, `object.mesh.movePoint`, `object.mesh.movePoints` and `object.mesh.slidePoint`. On an object that
+`text.setPathHandle`, `object.mesh.movePoint`, `object.mesh.movePoints`, `object.mesh.slidePoint` and `object.mockup.set`. On an object that
 no blend turns, the result is the same with and without it, and a value that is not true or false is refused. On
 the canvas the Direct Selection, Mesh, Pen, Smart Pen, Quick Pen, Curvature and Anchor Point tools send `drawn`. The Smooth, Path
 Eraser, Slide Anchor and other freehand path tools use the stored coordinates
@@ -30769,10 +30769,12 @@ of its corners. `placement` is `{x, y, width, height, rotation}`: the artwork's 
 surface, and its rotation in degrees clockwise. Original and replacement artwork need a width and a height. Artwork so
 long and thin that, in its own proportions, a side is less than 0.1% of the surface is an error.
 
-- `object.mockup.set {id?, corners?, bend?, placement?, strength?}` changes the surface and the artwork's place on it. A
+- `object.mockup.set {id?, corners?, bend?, placement?, strength?, drawn?}` changes the surface and the artwork's place on it. A
   value left out stays, and so does a corner given as `null` and a value given as `object.mockup.info` reports it, which
   rounds to six decimals. That includes a `strength` of `null` without a relief, where a number is an error. A call that
-  changes nothing records no undo step.
+  changes nothing records no undo step. In a blend key that the blend turns, `drawn: true`
+  takes the corners where the canvas shows them and keeps the rest of the Mockup where it is drawn, as in
+  `path.moveAnchor`. The handles on the canvas send it there.
 - `object.mockup.relief {id?, source, depth?, strength?}` lets the artwork follow the relief of the surface: `photo`
   reads the folds that the light and dark of the photo show, and `depth` reads the image `depth` as a depth picture of
   the same view, white nearest. The Mockup keeps what it read, so the depth picture can be deleted. `none` makes the
@@ -30780,7 +30782,9 @@ long and thin that, in its own proportions, a side is less than 0.1% of the surf
   error without changing the Mockup. Make the artwork or the bend smaller.
 - `object.mockup.replaceArtwork {id?, ids?}` puts other artwork at the same center and rotation, with its own
   proportions. Without `ids` it takes the objects selected besides the Mockup.
-- `object.mockup.release {id?}` gives the photo and the flat artwork back.
+- `object.mockup.release {id?}` gives the photo and the flat artwork back. When the Mockup itself has
+  transparency settings (opacity, blend mode, isolation, knockout or an opacity mask), effects, fills or strokes, they stay
+  in its group, which keeps those, and `ids` holds the group's id alone.
 - `object.mockup.info {id?}` answers the photo's and the envelope's ids and the settings.
 
 `id` names a Mockup or an object in it; without it the selected Mockup is used. To edit the

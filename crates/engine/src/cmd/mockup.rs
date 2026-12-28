@@ -13,14 +13,16 @@ use std::sync::Arc;
 use craft_geom::{Affine, Point, Rect};
 use craft_texture::relief::SurfaceOffsets;
 use serde_json::{Value, json};
+use vectorcraft_doc::hit::drawn_transform;
 use vectorcraft_doc::live::{self, EnvelopeKind, EnvelopeOptions};
 use vectorcraft_doc::mockup::{MockupSpec, Placement, RELIEF_GRID, Relief, corners_under, parts};
 use vectorcraft_doc::{ColorMode, Document, ImageBlob, Node, NodeId, NodeKind, changed_nodes};
 
+use super::oncanvas::holding;
 use super::pathops::{Beside, as_one_key};
 use super::{
     CommandSpec, EngineError, Result, Session, bad, checked_id, checked_ids_or_selection, checked_ids_param, cmd, finite_numbers, has_doc, number_or,
-    object_param, text_param,
+    object_param, switch_or, text_param,
 };
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -39,7 +41,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Edit Mockup",
             [],
             None,
-            "{id?: a Mockup or an object in it (default: the selected one), corners?: [[x, y], [x, y], [x, y], [x, y]] (the surface's corners in the document: top left, top right, bottom right, bottom left; null in place of a corner leaves it), bend?: [down, across] (-100 to 100), placement?: {x?: number, y?: number, width?: number, height?: number, rotation?: degrees clockwise} (percent of the surface; a value left out stays), strength?: 0 to 100 (how far the artwork follows the relief; needs relief, and null without one changes nothing)} change the surface and the artwork's place on it; values left out stay → {id}",
+            "{id?: a Mockup or an object in it (default: the selected one), corners?: [[x, y], [x, y], [x, y], [x, y]] (the surface's corners in the document: top left, top right, bottom right, bottom left; null in place of a corner leaves it), bend?: [down, across] (-100 to 100), placement?: {x?: number, y?: number, width?: number, height?: number, rotation?: degrees clockwise} (percent of the surface; a value left out stays), strength?: 0 to 100 (how far the artwork follows the relief; needs relief, and null without one changes nothing), drawn?: bool (false; true: the corners are where the canvas shows them, in a blend key that the blend turns too, and what the call does not change stays where it is drawn)} change the surface and the artwork's place on it; values left out stay → {id}",
             has_doc,
             set
         ),
@@ -66,7 +68,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Release Mockup",
             ["Object", "Mockup"],
             None,
-            "{id?: a Mockup or an object in it (default: the selected one)} take the Mockup apart into the photo and the flat artwork above it → {ids}",
+            "{id?: a Mockup or an object in it (default: the selected one)} take the Mockup apart into the photo and the flat artwork above it; when the Mockup itself has transparency settings (opacity, blend mode, isolation, knockout, opacity mask), effects, fills or strokes, they stay in its group, which keeps those and is the one id → {ids}",
             has_mockup,
             release
         ),
@@ -143,8 +145,9 @@ fn check_editable(d: &Document, ids: &[NodeId], cmd: &str) -> Result<()> {
 
 // ---------- parameters ----------
 
-/// `corners` of `p`, points of the document, as shares of the photo. `None` for a corner given as null.
-fn corners_param(p: &Value, photo: &Node, cmd: &str) -> Result<Option<[Option<Point>; 4]>> {
+/// `corners` of `p`, points that `to_stored` takes to where the photo is stored, as shares of the photo.
+/// `None` for a corner given as null.
+fn corners_param(p: &Value, photo: &Node, to_stored: Affine, cmd: &str) -> Result<Option<[Option<Point>; 4]>> {
     let Some(v) = p.get("corners") else { return Ok(None) };
     let wrong = || bad(cmd, "`corners` must be four points, [[x, y], [x, y], [x, y], [x, y]]");
     let list = v.as_array().filter(|a| a.len() == 4).ok_or_else(wrong)?;
@@ -154,7 +157,7 @@ fn corners_param(p: &Value, photo: &Node, cmd: &str) -> Result<Option<[Option<Po
             continue;
         }
         let [x, y] = finite_numbers::<2>(v).ok_or_else(wrong)?;
-        let share = vectorcraft_doc::mockup::photo_share(photo, Point::new(x, y));
+        let share = vectorcraft_doc::mockup::photo_share(photo, to_stored * Point::new(x, y));
         *o = Some(share.ok_or_else(|| bad(cmd, "a corner has no place on the photo"))?);
     }
     Ok(Some(out))
@@ -223,7 +226,7 @@ fn make(s: &mut Session, p: &Value) -> Result<Value> {
     let art: Vec<Arc<Node>> = roots.iter().filter(|id| **id != photo).filter_map(|id| d.node(*id).cloned()).map(Arc::new).collect();
     let art = art_box(&art, C)?;
     let own_box = corners_under(image, art);
-    let given_corners = match corners_param(p, image, C)? {
+    let given_corners = match corners_param(p, image, Affine::IDENTITY, C)? {
         None => None,
         Some([Some(a), Some(b), Some(c), Some(d)]) => Some([a, b, c, d]),
         Some(_) => return Err(bad(C, "a new Mockup needs all four `corners`")),
@@ -265,16 +268,19 @@ fn make(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// Give Mockup `id` the surface `spec`, as one undo step `label`. Nothing is recorded when it has it.
-fn put(s: &mut Session, id: NodeId, spec: MockupSpec, label: &str, cmd: &str) -> Result<Value> {
+/// With `drawn`, what the edit does not change stays where a blend that turns the Mockup draws it.
+fn put(s: &mut Session, id: NodeId, spec: MockupSpec, drawn: bool, label: &str, cmd: &str) -> Result<Value> {
     let d = &s.doc()?.doc;
     let (image, envelope, now) = d.node(id).and_then(parts).ok_or(EngineError::NoNode(id))?;
     if *now != spec {
         check_editable(d, &[id, envelope.id], cmd)?;
         let kind = spec.envelope_on_canvas(image, d.canvas).map_err(|e| bad(cmd, e))?;
         let envelope = envelope.id;
-        s.edit(label, |d, _| {
-            d.node_mut(id).ok_or(EngineError::NoNode(id))?.extras_mut().mockup = Some(Box::new(spec));
-            set_mesh(d, envelope, kind)
+        holding(s, drawn.then_some(id), |s| {
+            s.edit(label, |d, _| {
+                d.node_mut(id).ok_or(EngineError::NoNode(id))?.extras_mut().mockup = Some(Box::new(spec));
+                set_mesh(d, envelope, kind)
+            })
         })?;
     }
     Ok(json!({ "id": id.0 }))
@@ -295,9 +301,12 @@ fn strength_param(p: &Value, default: f64, cmd: &str) -> Result<f64> {
 fn set(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.mockup.set";
     let id = target(s, p, C)?;
-    let (image, _, now) = s.doc()?.doc.node(id).and_then(parts).ok_or(EngineError::NoNode(id))?;
+    let drawn = switch_or(p, "drawn", false, C)?;
+    let d = &s.doc()?.doc;
+    let (image, _, now) = d.node(id).and_then(parts).ok_or(EngineError::NoNode(id))?;
     let mut spec = now.clone();
-    if let Some(corners) = corners_param(p, image, C)? {
+    let to_stored = if drawn { drawn_transform(d, id).inverse() } else { Affine::IDENTITY };
+    if let Some(corners) = corners_param(p, image, to_stored, C)? {
         // A corner given as `object.mockup.info` reports it, which rounds it, stays as it is.
         for (corner, new) in spec.corners.iter_mut().zip(corners) {
             if let Some(new) = new
@@ -328,7 +337,7 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
         let relief = spec.relief.as_mut().ok_or_else(|| bad(C, "the Mockup has no relief; add it with object.mockup.relief first"))?;
         relief.strength = unless_reported(relief.strength, strength_param(p, relief.strength, C)?, 1.0);
     }
-    put(s, id, spec, "Edit Mockup", C)
+    put(s, id, spec, drawn, "Edit Mockup", C)
 }
 
 /// The relief that the light and dark of `blob` shows (`shading`), or that it gives as a depth
@@ -388,7 +397,7 @@ fn relief(s: &mut Session, p: &Value) -> Result<Value> {
             _ => break,
         }
     }
-    put(s, id, spec, "Mockup Relief", C)
+    put(s, id, spec, false, "Mockup Relief", C)
 }
 
 fn replace_artwork(s: &mut Session, p: &Value) -> Result<Value> {
@@ -446,7 +455,11 @@ fn release(s: &mut Session, p: &Value) -> Result<Value> {
     let ids = s.edit_keeping_template_sources("Release Mockup", &[id], |d, sel| {
         let group = d.node(id).cloned().ok_or(EngineError::NoNode(id))?;
         let mut out = vec![];
-        for member in group.members_with_text_wrap() {
+        // A group with a look of its own stays around the parts and keeps its text wrap options too.
+        let look = &group.appearance;
+        let stays = !group.has_default_transparency() || !look.effects.is_empty() || !look.items.is_empty();
+        let members = if stays { group.children().cloned().unwrap_or_default() } else { group.members_with_text_wrap() };
+        for member in members {
             match &member.kind {
                 NodeKind::Envelope { content, .. } => {
                     let mut art = super::live::carry_look(d, &member, content.iter().map(|c| (**c).clone()).collect());
@@ -459,8 +472,17 @@ fn release(s: &mut Session, p: &Value) -> Result<Value> {
                 _ => out.push(Arc::unwrap_or_clone(member)),
             }
         }
-        // A blend keeps one key in the Mockup's place.
-        let out = as_one_key(d, id, out);
+        let out = if stays {
+            let mut plain = group;
+            plain.extras_mut().mockup = None;
+            if let Some(children) = plain.children_mut() {
+                *children = out.into_iter().map(Arc::new).collect();
+            }
+            vec![plain]
+        } else {
+            // A blend keeps one key in the Mockup's place.
+            as_one_key(d, id, out)
+        };
         let ids: Vec<NodeId> = out.iter().map(|n| n.id).collect();
         let mut released = Beside::replacing(d, &[id]);
         released.put(d, id, out)?;
