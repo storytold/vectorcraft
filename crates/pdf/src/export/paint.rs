@@ -698,7 +698,9 @@ impl Exporter<'_> {
     /// PDF/A every color knocks out.
     fn brush_white_knocks_out(&mut self, p: &Paint) -> bool {
         let Paint::Solid { swatch, .. } = p else { return false };
+        // The pieces of a mesh set the plates of the whole mesh ([`Self::mesh_plates`]).
         self.brush_overprints
+            && self.mesh_plates.is_none()
             && self.doc.setup.discard_white_overprint
             && self.keeps_inks_below()
             && self.out.standard != Standard::PdfA2b
