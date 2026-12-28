@@ -159,6 +159,12 @@ static DECODED: Mutex<Vec<(Vec<u8>, Arc<LoadedTexture>)>> = Mutex::new(Vec::new(
 /// [`KEEP`] textures decoded are kept for the next call, found by their PNG: values that differ
 /// only in how the base64 is spaced share one.
 pub fn texture(stored: &str) -> Option<Arc<LoadedTexture>> {
+    texture_within(stored, &std::cell::Cell::new(usize::MAX))
+}
+
+/// As [`texture`], charging each decode (including a repeat after eviction) to
+/// the caller's remaining pixel allowance. A cache hit requires no decode.
+pub fn texture_within(stored: &str, pixels: &std::cell::Cell<usize>) -> Option<Arc<LoadedTexture>> {
     let png = base64_decode(stored)?;
     let mut decoded = DECODED.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(i) = decoded.iter().position(|(p, _)| *p == png) {
@@ -167,6 +173,8 @@ pub fn texture(stored: &str) -> Option<Arc<LoadedTexture>> {
         decoded.push(entry);
         return Some(t);
     }
+    let (w, h) = LoadedTexture::png_ihdr_size(&png)?;
+    pixels.set(pixels.get().checked_sub((w as usize).checked_mul(h as usize)?)?);
     let t = Arc::new(LoadedTexture::from_png(&png)?);
     if decoded.len() >= KEEP {
         decoded.remove(0);
@@ -220,4 +228,16 @@ fn base64_decode(s: &str) -> Option<Vec<u8>> {
         }
     }
     Some(out)
+}
+
+#[test]
+fn texture_decodes_share_the_pixel_allowance() {
+    let pixels = std::cell::Cell::new((KEEP + 1) * 24);
+    for i in 0..=KEEP {
+        let png = LoadedTexture::new(6, 4, vec![31 + i as u8; 24]).to_stored().unwrap();
+        assert!(texture_within(&png, &pixels).is_some());
+    }
+    let png = LoadedTexture::new(6, 4, vec![31; 24]).to_stored().unwrap();
+    assert_eq!(pixels.get(), 0);
+    assert!(texture_within(&png, &pixels).is_none());
 }

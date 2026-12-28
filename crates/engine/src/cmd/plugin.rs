@@ -1393,12 +1393,14 @@ pub(crate) const MAX_TEXTURE_CHARS: usize = 128 << 20;
 /// What is left of [`MAX_TEXTURE_CHARS`] for the effects of one plug-in output ([`admit_effects_with`]).
 pub(crate) struct TextureBudget {
     remaining: std::cell::Cell<usize>,
+    /// One byte per decoded gray pixel, shared even across texture cache evictions.
+    pixels: std::cell::Cell<usize>,
     cancelled: std::cell::Cell<bool>,
 }
 
 impl TextureBudget {
     pub(crate) fn new() -> Self {
-        Self { remaining: std::cell::Cell::new(MAX_TEXTURE_CHARS), cancelled: std::cell::Cell::new(false) }
+        Self { pixels: std::cell::Cell::new(512 << 20), remaining: std::cell::Cell::new(MAX_TEXTURE_CHARS), cancelled: std::cell::Cell::new(false) }
     }
 
     /// The objects adapter accepts string refusals only. Keep the checkpoint outcome alongside
@@ -1457,8 +1459,8 @@ pub(crate) fn admit_effects_with(cmd: &str, fx: &[Effect], n: &Node, budget: &Te
                 budget.cancelled.set(true);
                 e.to_string()
             })?;
-            if effects::pixel::texture(text).is_none() {
-                return Err(refuse("`textureImage` must be a texture as effect.list gives it".into()));
+            if effects::pixel::texture_within(text, &budget.pixels).is_none() {
+                return Err(refuse("`textureImage` must be a texture as effect.list gives it and fit the output’s pixel budget".into()));
             }
         }
         let mut admitted = effects::new_effect(&e.id, &params).ok_or_else(|| refuse("no such effect".into()))?;
