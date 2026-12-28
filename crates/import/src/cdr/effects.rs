@@ -15,8 +15,15 @@ use vectorcraft_doc::{Effect, Node, NodeKind};
 use super::shapes::{Builder, affine, blend};
 use super::tiles::lays_tiles;
 
-/// The live shadows of each object, by the object's address in the drawing.
-pub(super) type Shadows = HashMap<*const Object, Vec<cd::DropShadow>>;
+/// The shadow choice for each caster, by its address in the drawing.
+pub(super) type Shadows = HashMap<*const Object, ShadowChoice>;
+
+/// The first drawable shadow and whether any shadows were dropped.
+#[derive(Default)]
+pub(super) struct ShadowChoice {
+    kept: Option<cd::DropShadow>,
+    dropped: bool,
+}
 
 /// The gray pictures made for opacity masks, by the address of the drawing's picture and the bits of
 /// the opacities at its black and its white.
@@ -29,12 +36,17 @@ const MAX_OFFSET: f64 = 10_000.0;
 /// The most a Drop Shadow effect blurs, in points.
 const MAX_BLUR: f64 = 1000.0;
 
-/// The live shadows of `shadows` by the object that casts them, for [`Builder::cast_shadows`].
+/// Pick the first drawable shadow for each caster.
 pub(super) fn shadows(d: &cd::Drawing, shadows: &[cd::DropShadow]) -> Shadows {
     let mut out = Shadows::new();
     for shadow in shadows {
         if let Some(caster) = shadow.caster(d) {
-            out.entry(std::ptr::from_ref(caster)).or_default().push(shadow.clone());
+            let choice = out.entry(std::ptr::from_ref(caster)).or_default();
+            if choice.kept.is_none() && drawable_shadow(shadow) {
+                choice.kept = Some(shadow.clone());
+            } else {
+                choice.dropped = true;
+            }
         }
     }
     out
@@ -45,11 +57,11 @@ impl Builder {
     /// or one with a non-Normal blend mode, put the effect on a neutral group. The child keeps its
     /// mask and blend mode, and the shadow keeps its own blend mode.
     pub(super) fn cast_shadows(&mut self, o: &Object, mut node: Arc<Node>, to_doc: Affine) -> Arc<Node> {
-        let Some(shadows) = self.shadows.get(&std::ptr::from_ref(o)) else { return node };
-        let kept = shadows.iter().find_map(|s| shadow_effect(s, to_doc).map(|effect| (s, effect)));
-        self.shadows_left_out |= kept.is_none() || shadows.len() > 1;
-        let Some((shadow, effect)) = kept else { return node };
+        let Some(choice) = self.shadows.get(&std::ptr::from_ref(o)) else { return node };
+        self.shadows_left_out |= choice.dropped;
+        let Some(shadow) = &choice.kept else { return node };
         self.shadow_inks_lost |= matches!(&shadow.color, cd::Color::Registration | cd::Color::Spot { .. });
+        let effect = shadow_effect(shadow, to_doc);
         if node.extras().mask.is_some() || node.blend != BlendMode::Normal {
             let (visible, locked) = (node.visible, node.locked);
             // The group is the object in the Layers panel, so it alone is hidden or locked.
@@ -112,18 +124,18 @@ fn level(picture: &OpacityPicture, gray: u8) -> u8 {
     (opacity.clamp(0.0, 1.0) * 255.0).round() as u8
 }
 
-/// The Drop Shadow effect of `s` on an object placed by `to_doc`. `None` for a shadow that falls
-/// away from its object, and for one farther off or softer than the effect draws.
-fn shadow_effect(s: &cd::DropShadow, to_doc: Affine) -> Option<Effect> {
-    if s.perspective.is_some() {
-        return None;
-    }
-    let offset: Vec2 = to_doc * Point::new(s.offset.x, s.offset.y) - to_doc * Point::ZERO;
+/// Whether the effect can draw `s`. Page placement only translates or flips the art.
+fn drawable_shadow(s: &cd::DropShadow) -> bool {
+    s.perspective.is_none()
+        && [s.offset.x, s.offset.y].into_iter().all(|v| v.is_finite() && v.abs() <= MAX_OFFSET)
+        && f64::from(s.feather) * FEATHER_UNIT <= MAX_BLUR
+        && s.opacity.is_finite()
+}
+
+/// The Drop Shadow effect of `s` on an object placed by `to_doc`.
+fn shadow_effect(s: &cd::DropShadow, to_doc: Affine) -> Effect {
+    let offset = to_doc.with_translation(Vec2::ZERO) * Point::new(s.offset.x, s.offset.y);
     let blur = f64::from(s.feather) * FEATHER_UNIT;
-    let reaches = [offset.x, offset.y].iter().all(|v| v.is_finite() && v.abs() <= MAX_OFFSET);
-    if !reaches || blur > MAX_BLUR || !s.opacity.is_finite() {
-        return None;
-    }
     let rounded = |v: f64| (v * 1000.0).round() / 1000.0;
     let params = json!({
         "mode": mode_name(s.blend),
@@ -133,7 +145,7 @@ fn shadow_effect(s: &cd::DropShadow, to_doc: Affine) -> Option<Effect> {
         "blur": rounded(blur),
         "color": color(&s.color),
     });
-    Some(Effect { id: "stylize.dropShadow".into(), params, visible: !s.flags.hidden })
+    Effect { id: "stylize.dropShadow".into(), params, visible: !s.flags.hidden }
 }
 
 /// The color of a shadow in its own inks. An effect has no swatch, so a spot color becomes its look at
@@ -166,7 +178,7 @@ mod tests {
     use vectorcraft_doc::{Document, Knockout};
 
     use super::super::tiles::MAX_PATTERNS;
-    use super::super::{BLEND_SHADOWS, LENSES, SHADOW_INKS, SHADOWS_LEFT_OUT, SPOT_LOOKS, UNSUPPORTED_OBJECTS, import};
+    use super::super::{BLEND_SHADOWS, BLENDS_APPROXIMATED, LENSES, SHADOW_INKS, SHADOWS_LEFT_OUT, SPOT_LOOKS, UNSUPPORTED_OBJECTS, import};
     use super::*;
 
     const MASK_TILE_SIZE: [i32; 2] = [70_556, 35_278];
@@ -307,6 +319,33 @@ mod tests {
             assert!(caster.extras().mask.is_none() && caster.appearance.effects.is_empty());
             let front_start = spec.starts[1].unwrap();
             assert_eq!(spec.starts[0], if nested { None } else { Some(front_start) });
+        }
+    }
+
+    /// A shadow wrapper changes how a bitmap blends even when the effect is hidden.
+    #[test]
+    fn a_shadow_wrapped_bitmap_key_warns_about_blend_approximation() {
+        let v = V(1600);
+        let bitmap = Bitmap { model: 5, bpp: 8, width: 2, height: 1, palette: vec![], rows: vec![vec![0, 255]] };
+        for hidden in [false, true] {
+            let front = synth::numbered(synth::bitmap_object(v, 1, (30.0, 20.0), (50.0, 0.0), None), 1);
+            let back = synth::bitmap_object_with(v, 1, (0.0, 20.0), (20.0, 0.0), None, &[synth::transparency(0.0, 28)]);
+            let steps = synth::blend(v, 8, &[(3000, synth::BlendSettings::even(4).record())]);
+            let mut shadow = synth::drop_shadow(v, 7, ShadowSettings::flat(1300, [6.0, 0.0]).record());
+            if hidden {
+                shadow = synth::flagged(shadow, [0, 1, 0, 0x18]);
+            }
+            let objects = vec![front, steps, synth::numbered(back, 2), shadow];
+            let bytes = file(1600, &[[0xe0, 7, 2, 0], [0x10, 8, 1, 2]], vec![], vec![synth::bmp(v, 1, &bitmap, None)], objects);
+            let (doc, warnings) = import(&bytes).unwrap();
+            assert!(warnings.iter().any(|w| w == BLENDS_APPROXIMATED), "{warnings:?}");
+            assert_eq!(warnings.iter().any(|w| w == BLEND_SHADOWS), !hidden, "{warnings:?}");
+            let [blend] = art(&doc) else { panic!("{:?}", art(&doc)) };
+            let NodeKind::Blend { children, .. } = &blend.kind else { panic!("{blend:?}") };
+            let [back, front] = children.as_slice() else { panic!("{children:?}") };
+            let NodeKind::Group { children, clip: false } = &back.kind else { panic!("{back:?}") };
+            let [bitmap] = children.as_slice() else { panic!("{children:?}") };
+            assert!(matches!(bitmap.kind, NodeKind::Image(_)) && matches!(front.kind, NodeKind::Image(_)));
         }
     }
 

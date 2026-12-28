@@ -38,8 +38,10 @@ const UNSUPPORTED_OBJECTS: &str = concat!(
 );
 const SHADOWS_LEFT_OUT: &str = "CDR drop shadows that fall away from their object, are farther off or softer than a Drop Shadow effect draws, or are a second shadow of one object were left out";
 const SHADOW_INKS: &str = "Registration and spot colors in CDR drop shadows were converted to process colors";
-const BLENDS_APPROXIMATED: &str =
-    "CDR blends opened without the turns, hue sweeps and paths a live blend can't follow, and their uneven steps were approximated";
+const BLENDS_APPROXIMATED: &str = concat!(
+    "CDR blends opened without the turns, hue sweeps and paths a live blend can't follow, their uneven steps were approximated, ",
+    "and text and bitmaps with both a drop shadow and a blend mode blend as groups"
+);
 const BLENDS_SPLIT: &str =
     "CDR blends with different settings between their objects opened as separate blends, with a hidden copy of the object they share";
 const BLEND_STEP_LOCKS_LOST: &str = "locks on CDR blend steps were dropped where a key object was unlocked";
