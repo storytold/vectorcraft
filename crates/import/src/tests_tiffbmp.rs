@@ -24,6 +24,103 @@ fn an_image_is_opened_within_the_current_limit() {
     assert_eq!(open(1 << 20), Err(refused.into()));
 }
 
+/// An RGB TIFF of 64 × 64 pixels, 300 pixels per inch, in strips of `rows` rows, with an ICC profile and
+/// the Photoshop layer data `layers`.
+fn striped_tiff(rows: u32, layers: Option<&[u8]>) -> Vec<u8> {
+    use tiff::encoder::{Rational, TiffEncoder, colortype::RGB8};
+    use tiff::tags::{ResolutionUnit, Tag};
+    let img = image::RgbImage::from_fn(64, 64, |x, y| image::Rgb([(x * 4) as u8, (y * 4) as u8, ((x ^ y) * 3) as u8]));
+    let icc = vectorcraft_color::cms::icc_bytes(vectorcraft_color::cms::WIDE_GAMUT_RGB).unwrap();
+    let mut file = std::io::Cursor::new(Vec::new());
+    let mut encoder = TiffEncoder::new(&mut file).unwrap();
+    let mut image = encoder.new_image::<RGB8>(64, 64).unwrap();
+    image.rows_per_strip(rows).unwrap();
+    image.resolution(ResolutionUnit::Inch, Rational { n: 300, d: 1 });
+    image.encoder().write_tag(Tag::IccProfile, &icc[..]).unwrap();
+    if let Some(layers) = layers {
+        image.encoder().write_tag(Tag::Unknown(37724), layers).unwrap();
+    }
+    image.write_data(img.as_raw()).unwrap();
+    file.into_inner()
+}
+
+/// The limit holds for each strip: with 8,000 bytes for one image, a TIFF of 16,384 as RGBA opens with
+/// the pixels, profile and resolution it has within a larger limit when its strips take 1,536 each, and
+/// not when they take 12,288.
+#[test]
+fn a_tiff_past_the_limit_opens_a_group_of_strips_at_a_time() {
+    use vectorcraft_doc::source::with_free;
+    let striped = striped_tiff(8, None);
+    let open = |file: &[u8], free: Option<u64>| with_free(free, None, || vectorcraft_doc::with_max_raster_alloc(8_000, || raster_image(file)));
+    let whole = raster_image(&striped).unwrap();
+    let parts = open(&striped, Some(1 << 40)).unwrap();
+    assert_eq!((parts.width, parts.height, parts.ppi, parts.icc_left_out), (64, 64, whole.ppi, false));
+    assert_eq!(parts.ppi, Some((300.0, 300.0)));
+    let read = |img: &super::load::RasterImage| {
+        let mut decoder = image::codecs::png::PngDecoder::new(std::io::Cursor::new(img.blob.bytes.as_slice())).unwrap();
+        let icc = image::ImageDecoder::icc_profile(&mut decoder).unwrap();
+        (icc, image::DynamicImage::from_decoder(decoder).unwrap())
+    };
+    let (parts, whole) = (read(&parts), read(&whole));
+    assert!(parts.0.is_some() && parts == whole, "the same pixels and profile");
+    let large = "an image of 64 × 64 pixels is too large to draw";
+    let refused = |file: &[u8], free| open(file, free).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(refused(&striped_tiff(64, None), Some(1 << 40)).starts_with(large), "one strip past the limit");
+    assert!(refused(&striped, None).starts_with(large), "free memory unknown");
+    assert_eq!(refused(&striped, Some(0)), vectorcraft_doc::source::SourceError::Memory.to_string());
+    // The table of the eight strips' offsets, 1,536 bytes apart, with the last one past the file's end.
+    let offsets = |at: usize| striped[at..at + 32].as_chunks::<4>().0.iter().map(|v| u32::from_le_bytes(*v)).collect::<Vec<_>>();
+    let table = (0..striped.len() - 32).find(|&at| offsets(at).windows(2).all(|o| o[1].checked_sub(o[0]) == Some(1536))).unwrap();
+    let mut cut = striped.clone();
+    cut[table + 28..table + 32].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert_eq!(open(&cut, Some(1 << 40)).unwrap().note.as_deref(), Some(super::large_tiff::CUT_SHORT));
+    let layered = open(&striped_tiff(8, Some(b"layers")), Some(1 << 40)).unwrap();
+    assert_eq!(layered.note.as_deref(), Some(super::large_tiff::LAYERS_LEFT_OUT));
+}
+
+#[test]
+fn a_large_tiff_keeps_both_layer_and_extra_channel_notes() {
+    use tiff::encoder::{TiffEncoder, colortype::RGB8};
+    use tiff::tags::{ExtraSamples, Tag};
+    use vectorcraft_doc::source::with_free;
+
+    let mut file = std::io::Cursor::new(Vec::new());
+    let mut encoder = TiffEncoder::new(&mut file).unwrap();
+    let mut image = encoder.new_image::<RGB8>(64, 64).unwrap();
+    image.rows_per_strip(8).unwrap();
+    image.extra_samples(&[ExtraSamples::Unspecified]).unwrap();
+    image.encoder().write_tag(Tag::Unknown(37724), &b"layers"[..]).unwrap();
+    image.write_data(&[64, 96, 128, 32].repeat(64 * 64)).unwrap();
+    let file = file.into_inner();
+    let opened = with_free(Some(1 << 40), None, || vectorcraft_doc::with_max_raster_alloc(8_000, || raster_image(&file))).unwrap();
+    let expected = format!("{}. an extra channel of this TIFF image isn't shown", super::large_tiff::LAYERS_LEFT_OUT);
+    assert_eq!(opened.note.as_deref(), Some(expected.as_str()));
+}
+
+/// A cancel stops a TIFF read a group of strips at a time.
+#[test]
+fn a_canceled_read_of_a_tiff_past_the_limit_is_a_cancel() {
+    use vectorcraft_doc::{cancel, source::with_free};
+    let token = cancel::CancelToken::new();
+    token.cancel();
+    let striped = striped_tiff(8, None);
+    let read =
+        cancel::scope(&token, None, || with_free(Some(1 << 40), None, || vectorcraft_doc::with_max_raster_alloc(8_000, || raster_image(&striped))));
+    assert!(matches!(read, Err(super::EngineError::Cancelled)), "{:?}", read.err());
+}
+
+/// An image read in tiles where it is enlarged has no note; one whose file is too short for its size
+/// is shown at reduced size.
+#[test]
+fn an_image_drawn_in_tiles_has_no_size_note() {
+    let mut png = Vec::new();
+    image::GrayImage::new(2000, 2000).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    // 16,000,000 bytes as RGBA. The header alone, 33 bytes, can't stand for 4,000,000 pixels.
+    let note = |file: &[u8]| vectorcraft_doc::with_max_raster_alloc(8_000_000, || super::load::size_note(file));
+    assert_eq!(note(&png), None);
+    assert_eq!(note(&png[..33]).as_deref(), Some("an image of 2000 × 2000 pixels is shown at reduced size"));
+}
+
 /// With 4 GB for one image, an interlaced image of 3.6 billion bytes as RGBA is not too large to
 /// draw. A file too short to hold it keeps the usual 2 GB.
 #[test]

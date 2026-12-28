@@ -66,6 +66,14 @@ fn file_allowance(bytes: &[u8]) -> u64 {
     allowance_for_len(bytes.len().saturating_mul(pixels_per_byte(bytes)))
 }
 
+/// Whether an image of `pixels` pixels past the memory one image may take is read in parts, each within
+/// that limit: its file `bytes` is long enough to hold the pixels. Always `false` in the web app, which
+/// keeps its limit for the whole image.
+pub fn reads_in_parts(bytes: &[u8], pixels: u64) -> bool {
+    let held = (bytes.len() as u64).saturating_mul(pixels_per_byte(bytes) as u64);
+    !cfg!(target_family = "wasm") && pixels <= held.saturating_mul(MAX_EXPANSION / 4)
+}
+
 /// How many pixels a byte of the samples of image `bytes` holds: 8, 4 or 2 in a PNG, TIFF or PSD of
 /// 1, 2 or 4 bits a sample, otherwise 1.
 fn pixels_per_byte(bytes: &[u8]) -> usize {
@@ -222,6 +230,17 @@ mod tests {
             assert_eq!(raster_allowance(&tiff_of(1, 1, 1, None, 1 << 20)), 16 * GB, "eight pixels a byte");
         });
         with_max_raster_alloc(1000, || assert_eq!(raster_allowance(&tiff(2, 3, 8 << 20)), 1000, "a lower limit holds for every file"));
+    }
+
+    /// Flate gives at most 1,032 bytes for a byte, each a pixel of 8-bit gray or eight 1-bit pixels.
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn an_image_is_read_in_parts_when_its_file_can_hold_the_pixels() {
+        for (bits, per_byte) in [(8, 1), (1, 8)] {
+            let file = tiff_of(bits, 1, 1, None, 1000);
+            let most = file.len() as u64 * 1032 * per_byte;
+            assert_eq!([most, most + 1].map(|pixels| reads_in_parts(&file, pixels)), [true, false], "{bits} bits");
+        }
     }
 
     /// A TIFF of any colors gets the larger limit, whichever extra channels it has. One whose
