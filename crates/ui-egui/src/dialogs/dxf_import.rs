@@ -37,9 +37,11 @@ use serde_json::{Value, json};
 use vectorcraft_doc::Unit;
 use vectorcraft_engine::cmd::fileio::{self, FileBytes};
 
+use super::dxf_options::scale_range;
 use super::host::open_held;
 use super::import_pdf::{DialogFile, PlaceSource, other_place_params, place_source, preview_scale, render_preview, with_file};
 use super::missing_links::Asked;
+use super::set_rules::number_in;
 use crate::placing::ReadOrigin;
 use crate::{VectorcraftApp, file_asks, io};
 
@@ -593,9 +595,7 @@ impl StackDialog for DxfImportDialog {
         match field {
             "layout" => c.layout = value.as_str().ok_or_else(rejected)?.to_owned(),
             "unit" => c.unit = value.as_str().and_then(Unit::named).ok_or_else(rejected)?,
-            "scale" => {
-                c.scale = value.as_f64().ok_or_else(rejected)?.clamp(*vectorcraft_cad::SCALE_RANGE.start(), *vectorcraft_cad::SCALE_RANGE.end())
-            }
+            "scale" => c.scale = number_in(field, &value, scale_range())?,
             "fit" => c.fit = flag()?,
             "scaleLineweights" => c.scale_lineweights = flag()?,
             "center" => c.center = flag()?,

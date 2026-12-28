@@ -26,6 +26,7 @@ use vectorcraft_effects::{BEVEL_NAME, BEVEL_PROFILE, CLASSIC_EXTRUDE, CLASSIC_RE
 use vectorcraft_three_d::DEFAULT_LIGHT;
 
 use super::form::json_of;
+use super::set_rules::{SetRule, set_count_in, set_number_in};
 use super::three_d::Data;
 use crate::VectorcraftApp;
 use crate::tab_picks::picked_tab;
@@ -184,13 +185,19 @@ pub(crate) fn cap_row() -> Param {
     )
 }
 
-/// Automation's write of `key` on a page that has no row for it: an on/off setting takes a Boolean, as its own
-/// row does. `null` clears a setting, except Cap, whose row refuses it.
+/// Automation's write of `key` on a page that has no row for it: an on/off setting takes a Boolean, a number setting a
+/// number and a rotation one within its range, as their own rows do. `null` clears a setting, except Cap, whose row
+/// refuses it.
 fn set_from_tabs(fields: &mut DialogFields, key: &str, value: Value) -> Result<(), String> {
-    let default = fields.text("__effect").and_then(vectorcraft_effects::default_params).and_then(|p| p.get(key).cloned());
+    let effect = fields.text("__effect");
+    let rotations = if effect == Some(REVOLVE) { REVOLVE_ROTATION } else { VIEW_ROTATION };
+    let default = effect.and_then(vectorcraft_effects::default_params).and_then(|p| p.get(key).cloned());
     let clears = value.is_null() && key != "cap";
-    if default.is_some_and(|d| d.is_boolean()) && !value.is_boolean() && !clears {
+    if !clears && default.is_some_and(|d| (d.is_boolean() && !value.is_boolean()) || (d.is_number() && !value.is_number())) {
         return Err(FieldRefusal::Rejects(&value).message(key));
+    }
+    if !clears && ROTATION_KEYS.contains(&key) {
+        return set_rotation(fields, key, &value, rotations);
     }
     set_dialog_field(fields, key, value)
 }
@@ -520,10 +527,10 @@ fn revolve_rows(rows: &Rows, effect: &str, place: Place) -> Vec<Param> {
         rows.length("offset", tl!("Offset"), (0.0, 100000.0)),
         cap,
         Param::section(tl!("View")),
-        presets_row(),
-        rows.rotation("rotationX", tl!("Rotation X"), (-360.0, 360.0), 0.1),
-        rows.rotation("rotationY", tl!("Rotation Y"), (-360.0, 360.0), 0.1),
-        rows.rotation("rotationZ", tl!("Rotation Z"), (-360.0, 360.0), 0.1),
+        presets_row(|fields, key, value| set_rotation(fields, key, &value, REVOLVE_ROTATION)),
+        rows.rotation("rotationX", tl!("Rotation X"), REVOLVE_ROTATION, 0.1),
+        rows.rotation("rotationY", tl!("Rotation Y"), REVOLVE_ROTATION, 0.1),
+        rows.rotation("rotationZ", tl!("Rotation Z"), REVOLVE_ROTATION, 0.1),
         rows.degrees("perspectiveAngle", tl!("Perspective"), (0.0, 160.0), 1),
         Param::group(tl!("Advanced")).initially_open(false),
     ];
@@ -536,20 +543,35 @@ fn revolve_rows(rows: &Rows, effect: &str, place: Place) -> Vec<Param> {
 /// which have the track cube below the presets.
 fn view_rows(rows: &Rows, effect: &str, classic: bool) -> Vec<Param> {
     let _ = effect;
-    let mut out = vec![Param::section(tl!("Rotation")), presets_row()];
+    let mut out = vec![Param::section(tl!("Rotation")), presets_row(|fields, key, value| set_rotation(fields, key, &value, VIEW_ROTATION))];
     if classic {
         out.push(super::track_cube::row());
     }
     for (key, name) in [("rotationX", tl!("Rotation X")), ("rotationY", tl!("Rotation Y")), ("rotationZ", tl!("Rotation Z"))] {
-        out.push(rows.rotation(key, name, (-180.0, 180.0), 0.01));
+        out.push(rows.rotation(key, name, VIEW_ROTATION, 0.01));
     }
     out.push(rows.degrees("perspectiveAngle", tl!("Perspective"), (0.0, 160.0), 1));
     out
 }
 
-/// The rotation presets by name, then Custom for angles none of them has.
-fn presets_row() -> Param {
-    const ROTATION_KEYS: [&str; 3] = ["rotationX", "rotationY", "rotationZ"];
+/// The fields a rotation preset writes.
+const ROTATION_KEYS: [&str; 3] = ["rotationX", "rotationY", "rotationZ"];
+/// The degrees Revolve's Rotation X, Y and Z rows take, and those the other effects' rows take.
+const REVOLVE_ROTATION: (f64, f64) = (-360.0, 360.0);
+const VIEW_ROTATION: (f64, f64) = (-180.0, 180.0);
+
+/// Sets a rotation from outside the rows: degrees in `range`. The presets row, which is listed before the rotations,
+/// takes their fields; its own key holds no value.
+fn set_rotation(fields: &mut DialogFields, key: &str, value: &Value, range: (f64, f64)) -> Result<(), String> {
+    if !ROTATION_KEYS.contains(&key) {
+        return Err(FieldRefusal::Unknown.message(key));
+    }
+    set_number_in(fields, key, value, range)
+}
+
+/// The rotation presets by name, then Custom for angles none of them has. `rule` is [`set_rotation`] over the range of
+/// the rows under it.
+fn presets_row(rule: SetRule) -> Param {
     let names = [
         tl!("Front"),
         tl!("Back"),
@@ -586,6 +608,7 @@ fn presets_row() -> Param {
         ui.response()
     })
     .companions(ROTATION_KEYS)
+    .on_set(rule)
 }
 
 /// The Lighting page of the effects that shade (the classic ones have `three_d_classic::surface_params`).
@@ -643,6 +666,10 @@ fn lighting_presets_row(effect: &str) -> Param {
         ui.response()
     })
     .companions(["__light"])
+    .on_set(|fields, key, value| match key {
+        "__light" => set_count_in(fields, key, &value, (0, vectorcraft_three_d::MAX_LIGHTS as i64 - 1)),
+        _ => Err(FieldRefusal::Unknown.message(key)),
+    })
 }
 
 /// The id of the footer's Reset all button.

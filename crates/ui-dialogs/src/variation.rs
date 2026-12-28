@@ -13,26 +13,30 @@ use craft::ui::text::NumberField;
 use egui::{Response, Ui};
 use vectorcraft_brush::Variation;
 
+use super::set_rules::SetRule;
+
 /// A `Number` row `key` with a mode menu before the field and a Variation field under it, greyed while the mode
 /// is Fixed. The mode is kept under `<key>Mode` (the mode's id) and the Variation under `<key>Variation`; both
 /// are companions of the row, so automation sets them as it sets `key`. `offered` lists the modes the menu has;
-/// a stored mode outside it reads as the default.
+/// a stored mode outside it reads as the default. `ranges` are the value's and the Variation's. `rule` sets the row's
+/// three keys from outside it: it refuses a mode outside `offered` and a number outside `ranges`.
 pub fn variation_param(
     key: &'static str,
     label: &'static str,
     unit: UnitKind,
     decimals: u32,
-    range: (f64, f64),
-    variation: (f64, f64),
+    ranges: ((f64, f64), (f64, f64)),
     offered: &'static [Variation],
+    rule: SetRule,
 ) -> Param {
     let (mode_key, var_key) = (format!("{key}Mode"), format!("{key}Variation"));
     let keys = [mode_key.clone(), var_key.clone()];
     let caption = label.trim_end_matches([':', '：', ' ', '\u{a0}']);
     Param::custom(key, label, move |ui, fields, cx| {
-        variation_rows(ui, fields, cx, (key, &mode_key, &var_key, caption), (unit, decimals as usize), (range, variation), offered)
+        variation_rows(ui, fields, cx, (key, &mode_key, &var_key, caption), (unit, decimals as usize), ranges, offered)
     })
     .companions(keys)
+    .on_set(rule)
 }
 
 /// The Variation field `field` of a value whose mode is `varies` (not Fixed), with a help line under it that says the

@@ -289,15 +289,23 @@ pub(crate) fn lookup(lut: &[f32], v: f32) -> f32 {
     a + (b - a) * (x - i as f32)
 }
 
+/// The maximum number of points read from the Curves parameter.
+pub const CURVE_POINT_LIMIT: usize = 256;
+
 /// Curves' points (0..1 each, sorted by input, one per input) from its `points` parameter:
-/// `"x,y x,y …"` or `[[x, y], …]` in 0..255. Missing or unreadable points give the identity line.
+/// `"x,y x,y …"` or `[[x, y], …]` in 0..255. Fewer than two normalized points give the identity line.
 pub fn curve_points(v: Option<&Value>) -> Vec<(f32, f32)> {
-    // At most a point per level is meaningful.
-    curve_points_on(v, 255.0, 256)
+    curve_points_on(v, 255.0, CURVE_POINT_LIMIT)
 }
 
 /// [`curve_points`] on a scale of 0..`max`, reading at most `cap` points.
 pub fn curve_points_on(v: Option<&Value>, max: f64, cap: usize) -> Vec<(f32, f32)> {
+    let pts = normalized_curve_points(v, max, cap);
+    if pts.len() < 2 { vec![(0.0, 0.0), (1.0, 1.0)] } else { pts }
+}
+
+/// Reads up to `cap` finite points on the given scale, clamps them to 0..1, and sorts and deduplicates by input.
+pub fn normalized_curve_points(v: Option<&Value>, max: f64, cap: usize) -> Vec<(f32, f32)> {
     let mut pts: Vec<(f64, f64)> = match v {
         Some(Value::String(s)) => s
             .split(|c: char| c.is_whitespace() || c == ';')
@@ -315,9 +323,6 @@ pub fn curve_points_on(v: Option<&Value>, max: f64, cap: usize) -> Vec<(f32, f32
     let mut pts: Vec<(f32, f32)> = pts.into_iter().map(|(x, y)| (unit(x), unit(y))).collect();
     pts.sort_by(|a, b| a.0.total_cmp(&b.0));
     pts.dedup_by(|a, b| (a.0 - b.0).abs() < 1e-6);
-    if pts.len() < 2 {
-        return vec![(0.0, 0.0), (1.0, 1.0)];
-    }
     pts
 }
 

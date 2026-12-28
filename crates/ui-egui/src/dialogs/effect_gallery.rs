@@ -37,6 +37,7 @@ use craft_geom::{Affine, Point};
 use egui::{Context, Ui};
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::Selection;
+use vectorcraft_effects::pixel::TEXTURE_IMAGE;
 use vectorcraft_effects::{EffectInfo, PIXEL_EFFECTS, PixelSpace};
 
 use super::effect;
@@ -224,6 +225,16 @@ fn commit(app: &mut VectorcraftApp, answer: &GalleryAnswer) -> Result<(), String
     }
     let ready = open
         .check_source(app)
+        .and_then(|()| {
+            answer.batch["commands"].as_array().into_iter().flatten().try_for_each(|command| {
+                let params = &command["params"];
+                effect::check_loaded_texture(
+                    params["effect"].as_str().unwrap_or_default(),
+                    params["params"]["texture"].as_str(),
+                    params["params"][TEXTURE_IMAGE].as_str(),
+                )
+            })
+        })
         .and_then(|()| if open.ready_to_edit(app)? { Ok(()) } else { Err(tl!("Finish the current edit before applying the effects").into()) });
     if let Err(why) = ready {
         app.effect_dialogs.gallery = Some(open);
@@ -1142,6 +1153,20 @@ mod tests {
             .write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png)
             .unwrap();
         bytes
+    }
+
+    #[test]
+    fn gallery_ok_refuses_a_loaded_texture_without_an_image() {
+        let (mut app, ctx, node) = drawing();
+        set(&app, &ctx, "preview", json!(false));
+        set(&app, &ctx, "effects", json!([{"filter": "distort.glass", "visible": true, "params": {"texture": "loaded"}}]));
+        hold_ok(&app, &ctx);
+        frame(&mut app, &ctx);
+
+        let held = app.dialogs().unwrap().with(|h| h.held_state(id()));
+        assert!(matches!(held, Some(craft::ui::dialog::HeldOk::Refused(reason)) if reason.as_str().contains("Load a texture image")));
+        assert!(app.effect_dialogs.gallery.is_some());
+        assert!(effects(&app, node).is_empty());
     }
 
     #[test]

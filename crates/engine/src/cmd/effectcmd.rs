@@ -1383,7 +1383,7 @@ pub(crate) fn texture_load_effect(id: &str) -> bool {
 }
 
 /// Glass's `textureImage` in `params` as Glass stores it: an image file (`{path}`, or `{name?,
-/// dataBase64}`) is read with [`fileio::texture_image`] and picked (`texture: "loaded"`) unless
+/// dataBase64}`) is read with [`read_texture_image`] and picked (`texture: "loaded"`) unless
 /// `params` give a `texture`; a string must be a texture as Glass stores it.
 fn load_texture(params: &mut Value, cmd: &str) -> Result<()> {
     let pick = params.get("texture").is_none();
@@ -1391,12 +1391,7 @@ fn load_texture(params: &mut Value, cmd: &str) -> Result<()> {
     match v {
         Value::String(s) if effects::pixel::texture(s).is_some() => {}
         Value::Object(_) => {
-            let bytes = fileio::source(v, cmd)?.bytes;
-            let texture = fileio::texture_image(&bytes).map_err(|e| match e {
-                EngineError::Cancelled => e,
-                e => bad(cmd, format!("textureImage: {e}")),
-            })?;
-            *v = json!(texture);
+            *v = json!(read_texture_image(v, cmd)?);
             if pick {
                 params["texture"] = json!(effects::pixel::LOADED);
             }
@@ -1404,6 +1399,15 @@ fn load_texture(params: &mut Value, cmd: &str) -> Result<()> {
         _ => return Err(bad(cmd, "textureImage: give {path} or {name, dataBase64} of an image file, or a texture as effect.list gives it")),
     }
     Ok(())
+}
+
+/// Reads a texture image from `{path}` or `{name?, dataBase64}` and returns the effect's stored string.
+pub fn read_texture_image(value: &Value, cmd: &str) -> Result<String> {
+    let bytes = fileio::source(value, cmd)?.bytes;
+    fileio::texture_image(&bytes).map_err(|e| match e {
+        EngineError::Cancelled => e,
+        e => bad(cmd, format!("textureImage: {e}")),
+    })
 }
 
 // ---------- Expand Appearance ----------

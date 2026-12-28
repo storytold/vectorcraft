@@ -44,6 +44,10 @@ fn png_options_name_the_pixel_size_in_the_accessibility_tree() {
     assert_eq!(at_72, ["60 × 40 px"]);
     set(&mut app, "ppi", json!(144));
     assert_eq!(sizes(&mut app), ["120 × 80 px"]);
+    for (field, value) in [("ppi", json!(0.5)), ("ppi", json!("300")), ("background", json!("mauve"))] {
+        assert!(try_set(&mut app, field, value.clone()).is_err(), "{field} {value}");
+    }
+    assert_eq!(sizes(&mut app), ["120 × 80 px"], "a refused value leaves the resolution");
 }
 
 /// PNG Options' Resolution and Background Color, and PNG-8 Options' Matte: an entry highlighted with the arrow keys
@@ -265,6 +269,7 @@ fn export_as_can_apply_its_inline_raster_options_and_keep_format_defaults_separa
     let (mut app, written) = app(2);
     app.run("prefs.set", json!({"key": "exportAsRasterOptions", "value": true})).unwrap();
     app.run("file.exportAs", json!({"format": "jpg", "useArtboards": true, "range": "2"})).unwrap();
+    assert!(try_set(&mut app, "quality", json!(101)).is_err());
     set(&mut app, "quality", json!(60));
     set(&mut app, "format", json!("png"));
     assert!(try_set(&mut app, "quality", json!(50)).is_err());

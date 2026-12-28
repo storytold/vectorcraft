@@ -40,6 +40,7 @@ pub mod documentfonts;
 mod draw2;
 mod edit;
 pub(crate) mod effectcmd;
+pub use effectcmd::read_texture_image;
 pub mod expand;
 pub(crate) mod fileinfo;
 pub mod fileio;

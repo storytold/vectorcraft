@@ -647,7 +647,7 @@ fn art_pictures_use_the_documents_patterns_and_symbols() {
     }
 }
 
-/// A menu field refuses a value its menu does not offer, and a number field refuses a value that is not a number. The
+/// A menu field refuses a value its menu does not offer, and a number field refuses a value outside its range. The
 /// dialog keeps the values it had, and OK changes nothing.
 #[test]
 fn values_a_field_does_not_offer_are_refused() {
@@ -656,6 +656,11 @@ fn values_a_field_does_not_offer_are_refused() {
         ("6 pt. Flat", "sizeMode", json!("wobble")),
         ("6 pt. Flat", "angleMode", json!("stylusWheel")),
         ("6 pt. Flat", "sizeVariation", json!("wide")),
+        ("6 pt. Flat", "angleVariation", json!(181)),
+        ("6 pt. Flat", "roundness", json!(-1)),
+        ("Bristle Round", "length", json!(24)),
+        ("Confetti", "spacingMin", json!(0)),
+        ("Arrow", "widthMax", json!(1001)),
         ("Bristle Round", "shape", json!("wobble")),
         ("Bristle Round", "density", json!("thick")),
         ("Confetti", "spacingMode", json!("wobble")),
@@ -676,7 +681,8 @@ fn values_a_field_does_not_offer_are_refused() {
         open(&mut app, brush);
         let (before, id, ctx) = (json!(fields_of(&app)), open_id(&app), ctx(&app));
         let refused = app.dialogs().unwrap().with(|host| host.set_json_field(&ctx, id, key, bad.clone()));
-        assert_eq!(refused, Err(FieldRefusal::Rejects(&bad).message(key)), "{brush}");
+        // A number field also names its range.
+        assert!(refused.is_err_and(|refusal| refusal.starts_with(&FieldRefusal::Rejects(&bad).message(key))), "{brush} {key}");
         assert_eq!(json!(fields_of(&app)), before, "{brush} {key}");
         confirm(&mut app).unwrap();
         assert_eq!(app.run("brush.get", json!({ "name": brush })).unwrap(), saved, "{brush} {key}");

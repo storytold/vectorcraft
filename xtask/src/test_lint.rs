@@ -274,6 +274,10 @@
 //! `dropped-refusal` also reads code that ships: a click in the desktop app that drops the error of the
 //! command it runs, so nothing tells the user why no dialog opens ([`dropped_refusal`]).
 //!
+//! Two more rules read the dialogs and panels that ship: `unchecked-row`, a dialog row that the app draws and that
+//! keeps any value set from outside ([`unchecked_row`]), and `dropped-range`, a number field whose range message or
+//! unread text the code drops ([`dropped_range`]).
+//!
 //! `random-source` also reads code that ships: a key, a salt, a token or a hash made from the time or the
 //! process id, and a read of the system's random numbers whose error is dropped ([`random_source`]).
 //!
@@ -335,6 +339,7 @@ mod document_date;
 mod double_borrow;
 mod dropped_frame;
 mod dropped_parse;
+mod dropped_range;
 mod dropped_refusal;
 mod effect_params;
 mod empty_maximum;
@@ -384,6 +389,7 @@ mod thread_limit;
 mod thread_spawn;
 mod timed_gate;
 mod unbounded_wait;
+mod unchecked_row;
 mod unheld_answer;
 mod unknown_command;
 mod unpainted_bounds;
@@ -521,6 +527,8 @@ pub enum Rule {
     ThreadSpawn,
     DroppedRefusal,
     RandomSource,
+    UncheckedRow,
+    DroppedRange,
 }
 
 impl Rule {
@@ -606,6 +614,8 @@ impl Rule {
         Rule::ThreadSpawn,
         Rule::DroppedRefusal,
         Rule::RandomSource,
+        Rule::UncheckedRow,
+        Rule::DroppedRange,
     ];
 
     pub fn id(self) -> &'static str {
@@ -691,6 +701,8 @@ impl Rule {
             Rule::ThreadSpawn => "thread-spawn",
             Rule::DroppedRefusal => "dropped-refusal",
             Rule::RandomSource => "random-source",
+            Rule::UncheckedRow => "unchecked-row",
+            Rule::DroppedRange => "dropped-range",
         }
     }
 
@@ -892,6 +904,12 @@ impl Rule {
             }
             Rule::RandomSource => {
                 "take the value from `getrandom::fill` or `getrandom::u64`, and give the caller the error when the system has no random numbers"
+            }
+            Rule::UncheckedRow => {
+                "add `.on_set(rule)`: the rule converts the value that `ui.dialog.set` gives and stores it, or returns `FieldRefusal::Rejects(&value).message(key)`. `dialogs::set_rules` has rules for a number in a range, a whole number, a check box and a list of choices. If OK or the command refuses a wrong value itself, say so in an allow comment"
+            }
+            Rule::DroppedRange => {
+                "keep the whole output of the field: show its `out_of_range` message, as `range_message` in `panels/properties/tool_rows.rs` does, and in a `Param::custom` row call `cx.unparsed(typed.edit.unparsed)`"
             }
         }
     }
@@ -3679,6 +3697,8 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(thread_spawn::hits(&file, inherited_cfgs));
     hits.extend(dropped_refusal::hits(&file, inherited_cfgs));
     hits.extend(random_source::hits(&file, inherited_cfgs));
+    hits.extend(unchecked_row::hits(&file, inherited_cfgs));
+    hits.extend(dropped_range::hits(&file, inherited_cfgs));
     hits.retain(|h| {
         let first = if h.rule == Rule::AllUnguarded { h.line } else { h.first };
         !is_allowed(&allows, h.rule, first, h.line)

@@ -356,7 +356,7 @@ pub(super) fn runs(file: &File, all: &[Callable], own: usize) -> Vec<usize> {
 }
 
 /// Whether the name at `at` is in the pattern of a `let`, which gives it to another value.
-fn binds(m: &[u8], at: usize) -> bool {
+pub(super) fn binds(m: &[u8], at: usize) -> bool {
     // The name after `let` or `let mut`; `&mut put` is a value.
     let head = m[..at].trim_ascii_end();
     let start = skip_ws(m, statement_start(m, 0, at));

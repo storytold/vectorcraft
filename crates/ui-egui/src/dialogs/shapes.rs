@@ -161,7 +161,7 @@ fn build(
 }
 
 /// The option rows of `tool`, one of [`OPTION_TOOLS`], for a panel section, with their current values. They are the rows
-/// of its Tool Options without the arc's picture. A count outside the range the tool takes is set to the nearest limit.
+/// of its Tool Options without the arc's picture.
 pub(crate) fn rows(app: &vectorcraft_ui_dialogs::VectorcraftApp, tool: &str) -> ToolRows {
     let mut values = saved_values(app, tool, true);
     if let Some((field, on)) = kept_value(app, tool) {
@@ -169,12 +169,6 @@ pub(crate) fn rows(app: &vectorcraft_ui_dialogs::VectorcraftApp, tool: &str) -> 
     }
     let mut params = shape_params(tool, &values, general_lengths(app), true);
     params.retain(|row| row.key != "preview");
-    for row in &mut params {
-        if let ParamKind::Int { default, .. } = row.kind {
-            let (least, most) = if row.key == "anchors" { (2, 1000) } else { (0, 999) };
-            row.kind = ParamKind::int(Some(least), Some(most), default);
-        }
-    }
     let fields = form::fields_of(&params, &values);
     ToolRows::new(params, fields, save_rows)
 }
@@ -283,7 +277,7 @@ fn shape_params(kind: &str, values: &Map<String, Value>, lengths: LengthUnits, t
             match kind {
                 "roundedRectangle" => params.push(Param::number("radius", tl!("Radius:"), 0.0, 1.0, 3).length(lengths)),
                 "ellipse" => {
-                    params.push(Param::new("anchors", tl!("Anchors:"), ParamKind::int(None, None, 4)));
+                    params.push(Param::new("anchors", tl!("Anchors:"), form::count_kind(kind, "anchors", 4, tool_options)));
                     params.push(Param::new("live", tl!("Keep Ellipses with Other Anchor Counts Live"), ParamKind::bool(false)).tooltip(live_help()));
                 }
                 _ => {}
@@ -296,7 +290,7 @@ fn shape_params(kind: &str, values: &Map<String, Value>, lengths: LengthUnits, t
             if matches!(kind, "rectangularGrid" | "polarGrid") {
                 params.push(reference_param("reference", ""));
             }
-            let shape = form::grid_params(kind, values, lengths);
+            let shape = form::grid_params(kind, values, lengths, tool_options);
             if matches!(kind, "polygon" | "star") {
                 params.push(Param::new("sizeByEdge", tl!("Size by Edge Length"), ParamKind::bool(false)));
                 params.push(Param::number("edgeLength", tl!("Edge Length:"), 50.0, 1.0, 3).length(lengths).visible_when("sizeByEdge", true));

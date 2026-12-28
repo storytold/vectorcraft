@@ -345,7 +345,10 @@ fn number_rows_show_their_own_decimals_and_keep_untouched_values() {
     assert_eq!(a.session.prefs.to_json(), saved, "focus alone changes no value");
 
     set_field(&mut a, "keyHoldDelay", json!(0.25)).unwrap();
-    set_field(&mut a, "selectionTolerance", json!(42.0)).unwrap();
+    // OK checks the draft too: `ui.dialog.set` refuses this number, and a preferences file can hold it.
+    assert!(set_field(&mut a, "selectionTolerance", json!(42.0)).is_err());
+    assert_eq!(field(&a, "selectionTolerance"), saved["selectionTolerance"]);
+    a.prefs.as_mut().unwrap().draft.set("selectionTolerance", &42.0);
     assert!(confirm(&mut a).is_err());
     assert!(is_open(&a));
     assert_eq!(a.session.prefs.to_json(), saved, "a refused value leaves the other edit unapplied");
@@ -418,7 +421,8 @@ fn automatic_render_threads_is_a_box_over_the_threads_field() {
     reset_section(&mut a, "Performance");
     assert_eq!(threads_rows(&mut a), (true, false, in_use), "Reset Section turns Automatic back on");
 
-    set_field(&mut a, "renderThreads", json!(65)).unwrap();
+    assert!(set_field(&mut a, "renderThreads", json!(65)).is_err());
+    a.prefs.as_mut().unwrap().draft.set("renderThreads", &65);
     assert!(confirm(&mut a).is_err());
     assert_eq!(a.session.prefs.render_threads, -1);
     assert!(a.run("prefs.set", json!({"key": "renderThreads", "value": -2})).is_err());

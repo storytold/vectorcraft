@@ -40,6 +40,7 @@ pub(super) use vectorcraft_ui_dialogs::rearrange_artboards::length_kind;
 
 use super::host::preview_canvas;
 use super::layer_options::check;
+use super::set_rules::count_in;
 use crate::VectorcraftApp;
 use crate::page_glyphs::LayoutGlyph;
 use crate::state::RearrangePlacement;
@@ -363,11 +364,10 @@ impl StackDialog for RearrangeArtboardsDialog {
                 v.set_order(order);
             }
             "columns" => {
-                let columns = value.as_f64().filter(|c| c.is_finite()).ok_or_else(rejects)?;
                 if !v.is_grid() {
                     return Err(inactive());
                 }
-                v.columns = columns.round().clamp(1.0, self.artboards.max(1) as f64);
+                v.columns = count_in(field, &value, (1, self.artboards.max(1) as i64))? as f64;
             }
             "spacing" => v.spacing = value.as_f64().filter(|s| s.is_finite()).ok_or_else(rejects)?,
             "moveArtwork" => v.move_artwork = value.as_bool().ok_or_else(rejects)?,

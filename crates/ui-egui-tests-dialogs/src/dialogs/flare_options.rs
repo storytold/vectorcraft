@@ -48,7 +48,7 @@ mod tests {
         pump(&mut app);
         assert_eq!(rings(&app), 3);
         assert_eq!(app.session.doc().unwrap().history.undo.len(), depth);
-        set(&app, "rings", json!(4.0));
+        set(&app, "rings", json!(4));
         pump(&mut app);
         assert_eq!(rings(&app), 4);
         press_reset(&app);

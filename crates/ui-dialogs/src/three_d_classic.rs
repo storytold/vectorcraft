@@ -14,6 +14,7 @@ use craft::ui::canvas::{CanvasSpace, canvas_space};
 use craft::ui::canvas_controls::SelectionOutline;
 use craft::ui::choice::Swatch;
 use craft::ui::contract::{Bind, Entry, Props as _, Show as _, ShowContainer as _};
+use craft::ui::dialog::FieldRefusal;
 use craft::ui::display::{Picture, Text};
 use craft::ui::form::Help;
 use craft::ui::layout_components::{Row, Stack};
@@ -35,6 +36,7 @@ use vectorcraft_effects::{
 };
 
 use super::revolve::{Place, bevel_row, c3, cap_row, light_editor, parse_rgb_hex};
+use super::set_rules::{outside, set_flag};
 use super::three_d::{Data, with_fields};
 use super::track_cube::{SHADE_DARK, SHADE_LIGHT};
 use crate::VectorcraftApp;
@@ -272,7 +274,36 @@ fn round_clamp(v: f64, places: i32, lo: f64, hi: f64) -> f64 {
     ((v * f).round() / f).clamp(lo, hi)
 }
 
-/// What a map row or the symbol select sets: the one place a typed value reaches `mapArt`.
+/// How far past an end of its range a map value may land, from the conversion of the end itself between units.
+const UNIT_SLACK: f64 = 1e-6;
+
+/// The values the map row `key` takes; `None` for a key that is no number row of [`MAP_KEYS`].
+fn map_range(key: &str) -> Option<(f64, f64)> {
+    match key {
+        "mapX" | "mapY" => Some((-GRAPHIC_MAX_OFFSET, GRAPHIC_MAX_OFFSET)),
+        "mapScaleX" | "mapScaleY" => Some(GRAPHIC_SCALE_RANGE),
+        "mapRotation" => Some((-360.0, 360.0)),
+        _ => None,
+    }
+}
+
+/// Sets the maps, or whether they are placed on every listed surface, from outside the rows. The maps are a list the
+/// effect takes: at most [`MAX_MAPS`], one for a surface.
+fn set_maps(fields: &mut DialogFields, key: &str, value: Value) -> Result<(), String> {
+    match key {
+        MAP_RUNS => set_flag(fields, key, &value),
+        MAP_ART => {
+            let maps = json!({ MAP_ART: value });
+            vectorcraft_effects::validate_map_art(fields.text("__effect").unwrap_or_default(), &maps)?;
+            fields.set(key, FieldValue::Json(value));
+            Ok(())
+        }
+        _ => Err(FieldRefusal::Unknown.message(key)),
+    }
+}
+
+/// What a map row or the symbol select sets: the one place a typed value reaches `mapArt`. A number outside its row's
+/// range is refused.
 fn set_map_value(fields: &mut DialogFields, key: &str, value: Value) -> Result<(), String> {
     let surface = surface_number(fields);
     let maps = maps_of(fields);
@@ -286,16 +317,17 @@ fn set_map_value(fields: &mut DialogFields, key: &str, value: Value) -> Result<(
             Some(_) => return Err("every map is in use".into()),
         }
     } else {
-        let n = value.as_f64().filter(|n| n.is_finite()).ok_or("not a number")?;
         let mut m = old.ok_or("the surface has no map")?;
+        let range = map_range(key).ok_or_else(|| FieldRefusal::Unknown.message(key))?;
+        let n = value.as_f64().filter(|n| (range.0 - UNIT_SLACK..=range.1 + UNIT_SLACK).contains(n));
+        let n = n.ok_or_else(|| outside(key, &value, range))?.clamp(range.0, range.1);
         match key {
             // X and Y arrive in points converted from the document's unit: rounding them would move a typed 10 mm.
-            "mapX" => m.x = n.clamp(-GRAPHIC_MAX_OFFSET, GRAPHIC_MAX_OFFSET),
-            "mapY" => m.y = n.clamp(-GRAPHIC_MAX_OFFSET, GRAPHIC_MAX_OFFSET),
-            "mapScaleX" => m.scale_x = round_clamp(n, 2, GRAPHIC_SCALE_RANGE.0, GRAPHIC_SCALE_RANGE.1),
-            "mapScaleY" => m.scale_y = round_clamp(n, 2, GRAPHIC_SCALE_RANGE.0, GRAPHIC_SCALE_RANGE.1),
-            "mapRotation" => m.rotation = n.clamp(-360.0, 360.0),
-            _ => return Err(format!("no map value {key}")),
+            "mapX" => m.x = n,
+            "mapY" => m.y = n,
+            "mapScaleX" => m.scale_x = round_clamp(n, 2, range.0, range.1),
+            "mapScaleY" => m.scale_y = round_clamp(n, 2, range.0, range.1),
+            _ => m.rotation = n,
         }
         Some(m)
     };
@@ -589,6 +621,7 @@ fn map_actions(flat_surface: Option<(Flat, bool)>, any_map: bool) -> Param {
     .full_width()
     // The page's maps: automation sets them whole, as the rows above edit them one surface at a time.
     .companions([MAP_ART, MAP_RUNS])
+    .on_set(set_maps)
 }
 
 /// Why Revolve (Classic) lists its whole side as one surface: the profile has too many parts, or the maps are of a
@@ -694,13 +727,7 @@ pub(crate) fn map_art_params(data: &Data, fields: &DialogFields, effect: &str) -
         let lengths = length_units(data.unit, data.bare_points);
         let values = [m.x, m.y, m.scale_x, m.scale_y, m.rotation];
         let labels = ["X", "Y", tl!("Horizontal Scale"), tl!("Vertical Scale"), tl!("Rotation")];
-        let bounds = [
-            (-GRAPHIC_MAX_OFFSET, GRAPHIC_MAX_OFFSET),
-            (-GRAPHIC_MAX_OFFSET, GRAPHIC_MAX_OFFSET),
-            GRAPHIC_SCALE_RANGE,
-            GRAPHIC_SCALE_RANGE,
-            (-360.0, 360.0),
-        ];
+        let bounds = MAP_KEYS.map(|key| map_range(key).unwrap_or_default());
         let x_track = surface.width.clamp(1.0, GRAPHIC_MAX_OFFSET);
         let y_track = surface.height.clamp(1.0, GRAPHIC_MAX_OFFSET);
         let tracks = [(-x_track, x_track), (-y_track, y_track), (GRAPHIC_SCALE_RANGE.0, 400.0), (GRAPHIC_SCALE_RANGE.0, 400.0), bounds[4]];

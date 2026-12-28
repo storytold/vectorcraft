@@ -208,10 +208,10 @@ fn dwg_options_leave_binary_dxf_out_and_keep_its_choice() {
 fn bad_dxf_options_keep_the_dialog_open() {
     let (mut app, written) = app(1);
     app.run("ui.dxfOptionsDialog", json!({"path": "/out/a.dxf"})).unwrap();
-    set(&mut app, "scale", json!(-1));
-    assert!(try_confirm(&mut app).is_err());
-    assert_eq!(kind(&app).as_deref(), Some("dxfOptions"));
     set(&mut app, "scale", json!(1));
+    let e = try_set(&mut app, "scale", json!(-1)).unwrap_err();
+    assert!(e.contains("`scale`") && e.contains("a number from"), "{e}");
+    assert_eq!(show(&fields(&app), "scale"), "1", "a refused scale leaves the one before it");
     let e = try_set(&mut app, "dxfPreset", json!("laser")).unwrap_err();
     assert!(e.contains("dxfPreset"), "{e}");
     set(&mut app, "dxfPreset", json!("custom"));

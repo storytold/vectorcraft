@@ -11,6 +11,7 @@
 //! and writes the file (asking where when there is no path); bad options keep the dialog open.
 
 use craft::ui::contract::{Bind, Entry, Show as _, ShowContainer as _};
+use craft::ui::dialog::FieldRefusal;
 use craft::ui::display::{Shade, Text};
 use craft::ui::layout_components::Row;
 use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDialog, Param, ParamDialog, ParamKind};
@@ -24,6 +25,7 @@ use vectorcraft_engine::cmd::fileio;
 
 use super::export_host::{self, After, Export, Open};
 use super::form;
+use super::set_rules::set_number_in;
 use crate::{VectorcraftApp, io};
 
 pub(super) const KIND: &str = "dxfOptions";
@@ -155,15 +157,24 @@ fn rows(selection: bool, has_selection: bool, note: bool, dwg: bool) -> Vec<Para
     rows
 }
 
+/// The units the Scale row's menu lists.
+fn scale_units() -> impl Iterator<Item = Unit> {
+    Unit::ALL.into_iter().filter(|unit| *unit != Unit::FeetInches)
+}
+
+/// The scales the Scale row takes, as (smallest, largest).
+pub(crate) fn scale_range() -> (f64, f64) {
+    (*vectorcraft_cad::SCALE_RANGE.start(), *vectorcraft_cad::SCALE_RANGE.end())
+}
+
 /// Scale: 1 [unit] = [scale] Units (the `unit` and `scale` fields; DXF import reads them too). The row is disabled
 /// while the check box `disabled_when` names holds the value it gives.
 pub(crate) fn scale_param(disabled_when: Option<(&str, FieldValue)>) -> Param {
     let row = Param::custom("scale", tl!("Scale:"), |ui, fields, _| {
-        let units: Vec<Entry<String>> =
-            Unit::ALL.iter().filter(|u| **u != Unit::FeetInches).map(|u| Entry::new(u.label().to_string(), tl!(u.label()))).collect();
+        let units: Vec<Entry<String>> = scale_units().map(|u| Entry::new(u.label().to_string(), tl!(u.label()))).collect();
         let mut unit = fields.text("unit").map_or_else(|| Unit::Millimeters.label().to_string(), str::to_string);
         let mut scale = Some(fields.number("scale").unwrap_or(1.0));
-        let (lo, hi) = (*vectorcraft_cad::SCALE_RANGE.start(), *vectorcraft_cad::SCALE_RANGE.end());
+        let (lo, hi) = scale_range();
         let shown = Row::new()
             .show(ui, |ui, _| {
                 Text::new("1").show(ui);
@@ -182,7 +193,16 @@ pub(crate) fn scale_param(disabled_when: Option<(&str, FieldValue)>) -> Param {
         }
         shown
     })
-    .companions(["unit"]);
+    .companions(["unit"])
+    .on_set(|fields, key, value| match key {
+        "scale" => set_number_in(fields, key, &value, scale_range()),
+        // The menu holds a unit by its name, which `Unit::named` reads from its other spellings too.
+        _ => {
+            let unit = value.as_str().and_then(Unit::named).filter(|unit| scale_units().any(|listed| listed == *unit));
+            fields.set(key, unit.ok_or_else(|| FieldRefusal::Rejects(&value).message(key))?.label());
+            Ok(())
+        }
+    });
     match disabled_when {
         Some((key, FieldValue::Bool(v))) => row.enabled_when(key, FieldValue::Bool(!v)),
         _ => row,

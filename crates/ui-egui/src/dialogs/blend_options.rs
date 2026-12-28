@@ -28,6 +28,7 @@ use vectorcraft_doc::{NodeId, Selection};
 use super::form;
 use super::host::{HeldOptions, PreviewsOn as _, open_held_with, preview_canvas};
 use super::preview::LivePreview; // PLAN: assumed path of wg.A20's `LivePreview`
+use super::set_rules::set_choice;
 use super::tool_options::ToolRows;
 use crate::VectorcraftApp;
 use crate::canvas::general_lengths;
@@ -373,7 +374,8 @@ fn option_params(lengths: LengthUnits) -> Vec<Param> {
             .enabled_when("spacing", "steps")
             .visible_when_in("spacing", ["smooth", "steps"]),
         Param::number("distance", tl!("Distance"), 10.0, 1.0, 3).length(lengths).bounds(Some(0.001), None).visible_when("spacing", "distance"),
-        Param::custom("orientation", tl!("Orientation:"), orientation_row),
+        Param::custom("orientation", tl!("Orientation:"), orientation_row)
+            .on_set(|fields, key, value| set_choice(fields, key, &value, ["page", "path"])),
     ]
 }
 
@@ -526,6 +528,8 @@ mod tests {
         set(&app, "spacing", json!("steps"));
         set(&app, "steps", json!(3));
         set(&app, "orientation", json!("path"));
+        let reply = crate::testing::control_reply(&mut app, "ui.dialog.set", json!({"field": "orientation", "value": "curve"}));
+        assert_eq!((&reply["ok"], fields(&app).text("orientation")), (&json!(false), Some("path")), "{reply}");
         frame(&mut app);
         assert_eq!(spec(&app, id).spacing, BlendSpacing::Steps(3), "previewed");
         cancel(&mut app);

@@ -30,7 +30,7 @@ pub(crate) use source::{placing_work, resolve, resolve_for, resolves_live, spend
 pub(crate) mod graphics;
 pub use graphics::map_art::{
     MAP_ART, MAP_ART_NOT_TAKEN, MAP_INVISIBLE, MAP_RUNS, MAP_SHADE, MAX_MAP_SURFACE, MAX_MAPS, MAX_RUN_SURFACES, MeshMap, SIDE_STAYS_WHOLE,
-    SurfaceMap, maps_runs, surface_maps, takes_map_art, with_surface_map,
+    SurfaceMap, maps_runs, surface_maps, takes_map_art, validate as validate_map_art, with_surface_map,
 };
 use graphics::map_art::{MapArt, MapBudget, MapSource, MeshMaps, SolidEnds, SolidLayout};
 pub use graphics::{
