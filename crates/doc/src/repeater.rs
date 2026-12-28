@@ -433,14 +433,14 @@ impl RepeaterGrid {
     }
 
     /// The saved outlines of the boundary, its distorted outline and its region.
-    pub(crate) fn boundary_outlines(&self) -> impl Iterator<Item = &PathData> {
+    pub(crate) fn boundary_outlines(&self) -> impl Iterator<Item = &craft_geom::PathData> {
         let distorted = self.boundary_distortion.as_deref().and_then(|distortion| distortion.outline.as_ref());
         distorted.into_iter().chain(self.boundary_region.as_deref()).map(|(outline, _)| outline)
     }
 
     /// The anchors of the saved outlines of the boundary ([`Self::boundary_outlines`]).
     pub(crate) fn boundary_outline_anchors(&self) -> usize {
-        self.boundary_outlines().map(PathData::anchor_count).fold(0, usize::saturating_add)
+        self.boundary_outlines().map(craft_geom::PathData::anchor_count).fold(0, usize::saturating_add)
     }
 
     /// Follow a transform `a` of the boundary alone: the saved outlines and the backdrop
