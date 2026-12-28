@@ -191,7 +191,7 @@ pub(crate) fn status_version(app: &VectorcraftApp, ctx: &egui::Context) -> Optio
         ctx,
         "status-slot",
         (
-            (Navigation::of(app), app.session.prefs.constrain_angle),
+            (Navigation::of(app), app.session.prefs.constrain_angle, crate::theme::panel_rules(&app.session.prefs)),
             artboards,
             // The readouts show in their own rooms (`status_readouts`), so a new time or pointer position replays the
             // bar. Language and number format changes can resize their reserved rooms.
@@ -336,7 +336,9 @@ pub fn status_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
         mark(row.output.rect);
     };
     // PLAN: assumed VectorcraftApp::canvas_view() -> Option<CanvasView> (cv.S4) and the label msgid "Status Bar".
-    let bar = Bar::new(tl!("Status Bar"), BarKind::Status).background_press(BarBackgroundPress::Absorb).trailing(readouts).show(ui, |ui, _| {
+    let rules = crate::theme::panel_rules(&app.session.prefs);
+    let bar = Bar::new(tl!("Status Bar"), BarKind::Status).rules(rules).background_press(BarBackgroundPress::Absorb).trailing(readouts);
+    let bar = bar.show(ui, |ui, _| {
         let body_start = ui.cursor().min;
         nav.show_zoom("status-bar-zoom", false, &mut picks, ui);
         let rotation = Rotation { has_view: nav.has_view, turned: nav.turned, degrees: nav.degrees, lang, picked: Outbox::new(&mut picks) };

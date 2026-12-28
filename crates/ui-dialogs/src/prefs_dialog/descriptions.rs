@@ -479,7 +479,7 @@ pub const DESCRIPTIONS: &[(&str, &str)] = &[
     ("showArtboardShadows", "Shows the shadows around artboards in normal Preview."),
     (
         "panelDividers",
-        "The lines between the sections of panels. Accent Tint and Accent Glow use the accent color of the interface. With high contrast the lines keep their high contrast color, and this setting has no effect.",
+        "The lines between the sections of panels and between the groups of the toolbars, the Control bar, the Document Bar and the status bar. In these bars Accent Glow is a plain line. Accent Tint and Accent Glow use the accent color of the interface. With high contrast the lines keep their high contrast color, and this setting has no effect.",
     ),
     (
         "autoCollapseIconPanels",
