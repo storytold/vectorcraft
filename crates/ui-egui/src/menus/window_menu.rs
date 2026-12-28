@@ -91,6 +91,7 @@ pub(super) fn place(id: &str) -> Option<Place> {
         | addons::packaging::ID
         | addons::packaging::preview::ID
         | addons::pathtools::ID
+        | addons::pathtools::parallel_offset::ID
         | addons::pathtools::shape::ID
         | addons::pen::ID
         | addons::units::ID => Place::Unlisted,
