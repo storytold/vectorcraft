@@ -3,40 +3,40 @@
 //! subsetter find tables with a binary search, which misses the ones out of place (#16037). They
 //! are given a copy with the directory in order.
 
+use skrifa::raw::{TableProvider, TableRecord};
+
 use crate::fontdb::MAX_FACES;
 
-/// The bytes of a table directory before its records: its version, count and search fields.
-const HEADER_LEN: usize = 12;
-
-/// The bytes of one record: the table's tag, checksum, offset and length.
-const RECORD_LEN: usize = 16;
+/// The bytes of one record in a table directory. The first four are the table's tag.
+const RECORD_LEN: usize = size_of::<TableRecord>();
 
 /// Whether the table directory of `font` is in order.
 pub(crate) fn in_order(font: &skrifa::FontRef<'_>) -> bool {
     font.table_directory.table_records().is_sorted_by_key(|record| record.tag())
 }
 
-/// Puts the table directory of each face of the font file `data` in order. The tables stay where
-/// they are. Directories that `data` is too short for are left alone.
-pub(crate) fn sort(data: &mut [u8]) {
-    let word = |data: &[u8], at: usize| Some(u32::from_be_bytes(*data.get(at..)?.first_chunk()?));
-    if !data.starts_with(b"ttcf") {
-        sort_directory(data, 0);
-        return;
+/// Puts the table directories that are out of order in the font file `data` in order in `copy`, a
+/// copy of it. The tables stay where they are. A damaged entry of a collection can lead to a table
+/// of another face, and the bytes there can pass for a directory: `GPOS` and `head` start with the
+/// version number a font does. So only the directory of a face with a readable `cmap` table is
+/// sorted, and only when no other such directory shares a part of it.
+pub(crate) fn sort(copy: &mut [u8], data: &[u8]) {
+    let faces = skrifa::FontRef::fonts(data).take(MAX_FACES as usize).flatten().filter(|font| font.cmap().is_ok());
+    let directories: Vec<_> = faces
+        .filter_map(|font| {
+            // `records` borrows from `data`, so its place there is its place in the copy.
+            let records = font.table_directory.table_records();
+            let start = records.as_ptr().addr().checked_sub(data.as_ptr().addr())?;
+            Some((start..start + size_of_val(records), in_order(&font)))
+        })
+        .collect();
+    for (place, in_order) in &directories {
+        // Faces may share a whole directory.
+        let overlapped = directories.iter().any(|(other, _)| other != place && other.start < place.end && place.start < other.end);
+        if *in_order || overlapped {
+            continue;
+        }
+        let Some(records) = copy.get_mut(place.clone()) else { continue };
+        records.as_chunks_mut::<RECORD_LEN>().0.sort_by_key(|record| record.first_chunk::<4>().copied());
     }
-    // A collection: its version, the number of faces and where each one's directory starts.
-    let faces = word(data, 8).unwrap_or(0).min(MAX_FACES) as usize;
-    for face in 0..faces {
-        let Some(start) = word(data, HEADER_LEN + 4 * face) else { break };
-        sort_directory(data, start as usize);
-    }
-}
-
-/// Puts the table directory at `start` in `data` in order.
-fn sort_directory(data: &mut [u8], start: usize) {
-    let Some(directory) = data.get_mut(start..) else { return };
-    let Some((header, records)) = directory.split_at_mut_checked(HEADER_LEN) else { return };
-    let count = usize::from(u16::from_be_bytes([header[4], header[5]]));
-    let Some(records) = records.get_mut(..count * RECORD_LEN) else { return };
-    records.as_chunks_mut::<RECORD_LEN>().0.sort_by_key(|record| record.first_chunk::<4>().copied());
 }

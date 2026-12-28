@@ -47,7 +47,7 @@ pub(super) fn for_shaping(bytes: &FontBytes, font: &skrifa::FontRef<'_>) -> Opti
     }
     // Made without the lock held: other threads keep loading fonts meanwhile.
     let mut data = with_sorted_pairs(bytes.as_slice());
-    table_order::sort(&mut data);
+    table_order::sort(&mut data, bytes.as_slice());
     let copy = Arc::new(SortedKern { file: bytes.clone(), data });
     let mut copies = COPIES.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(made) = kept(&copies) {
