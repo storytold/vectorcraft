@@ -1,7 +1,7 @@
 use super::super::unique_name;
 use super::{
-    Result, Session, TEMPLATE_FORMATS, UNSUPPORTED, Unsupported, Value, bad, cmx, dxf, eps, hpgl, json, metafile, native, pdf, screens, svg, text,
-    unsupported,
+    Result, Session, TEMPLATE_FORMATS, UNSUPPORTED, Unsupported, Value, bad, cmx, dxf, eps, hpgl, json, load, metafile, native, pdf, screens, svg,
+    text, unsupported,
 };
 
 pub use vectorcraft_engine_base::{DOC_EXTS, DOCX_EXTS, FormatOption, RTF_EXTS, TEXT_EXTS, extension};
@@ -683,8 +683,8 @@ pub const FORMATS: &[Format] = &[
     // `.cdr` drawings of versions 1 to 27 (`WL` files, RIFF files from version 3, and the ZIP packages of 14 on), read by
     // `craft-cdr`; a `.cdt` template opens as a new untitled document. Exports don't write
     // them.
-    reader("cdr", "CDR Drawing", &["cdr"], "application/vnd.corel-draw", false, Reader::WholeFile), // brand-ok: shared MIME type
-    reader("cdt", "CDR Template", &["cdt"], "application/vnd.corel-draw", false, Reader::WholeFile), // brand-ok: shared MIME type
+    reader("cdr", "CDR Drawing", &["cdr"], "application/vnd.corel-draw", false, Reader::Source(load::read_cdr)), // brand-ok: shared MIME type
+    reader("cdt", "CDR Template", &["cdt"], "application/vnd.corel-draw", false, Reader::Source(load::read_cdr)), // brand-ok: shared MIME type
     // `.cmx` exchange files with 32-bit coordinates, read and written by `craft-cdr`: a page for
     // each chosen artboard, with the art's fills and strokes in their colors.
     Format {
@@ -696,7 +696,7 @@ pub const FORMATS: &[Format] = &[
         write: true,
         raster: false,
         options: cmx::OPTIONS,
-        reader: Reader::WholeFile,
+        reader: Reader::Source(load::read_cmx),
     },
     // QuickDraw pictures, read by `vectorcraft_metafile::import_pict` into paths, type and images,
     // and written by `vectorcraft_metafile::export` as version 2 pictures (`.pct`).

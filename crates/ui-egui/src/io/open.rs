@@ -1127,8 +1127,11 @@ fn open_in_parts(app: &VectorcraftApp, path: &str, p: &Value) -> Result<Option<O
         Err(e @ (SourceError::Changed | SourceError::Cancelled)) => return Err(e.to_string()),
         Err(_) => return Ok(None),
     };
-    let document = opens_as_content(path, file.head()).is_none();
-    Ok((document && fileio::opens_in_parts(path, file.head(), p)).then_some(file))
+    // Only a zip's contents tell whether it is a material.
+    if opens_as(path).is_some() && fileio::extension(path) != "zip" {
+        return Ok(None);
+    }
+    Ok(fileio::file_opens_in_parts(path, &file, p).map_err(|e| e.to_string())?.then_some(file))
 }
 
 /// Open the file at `path` (see [`open_bytes`]) → `document.open`'s result, or null.
@@ -1385,6 +1388,25 @@ fn a_native_file_is_left_on_disk_for_its_reader() {
 
     open_unasked(&mut app, &svg).unwrap();
     assert_eq!(*whole.borrow(), [svg]);
+}
+
+/// A zipped drawing named `.zip` is left on disk; a material, which has that extension too, is not.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_zip_file_on_disk_is_a_drawing_or_a_material_by_its_members() {
+    let folder = vectorcraft_testkit::TempDir::new("zip-in-parts");
+    let services = crate::Services { open_source: Some(Box::new(|path| OpenFile::open(Path::new(path)))), ..Default::default() };
+    let app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), services));
+    for (member, on_disk) in [("content/riffData.cdr", true), ("material.mtlx", false)] {
+        // The directory comes after the first bytes that a file on disk gives.
+        let mut zip = craft_zip::Writer::new();
+        zip.add("preview.png", &vec![7; 200 << 10], craft_zip::Compression::Stored).unwrap();
+        zip.add(member, b"member", craft_zip::Compression::Stored).unwrap();
+        let path = folder.join("art.zip");
+        std::fs::write(&path, zip.finish().unwrap()).unwrap();
+        let found = open_in_parts(&app, &path.to_string_lossy(), &Value::Null).unwrap();
+        assert_eq!(found.is_some(), on_disk, "{member}");
+    }
 }
 
 #[test]

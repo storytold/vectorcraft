@@ -125,15 +125,30 @@ pub fn opens_in_parts(name: &str, head: &[u8], p: &serde_json::Value) -> bool {
     !load::gives_import_options(p) && !crate::cmd::place::opens_as_text(name, head) && load::read_in_parts(name, head).is_some()
 }
 
+/// [`opens_in_parts`] for `file`, which also finds a drawing that only bytes past the first ones tell: a
+/// zipped `.cdr` drawing by the directory at its end. `false` for such a drawing when its
+/// first bytes and its name alone would pick an importer plug-in: it is read whole. The error of a file
+/// that changed, or whose read was canceled.
+pub fn file_opens_in_parts(name: &str, file: &OpenFile, p: &serde_json::Value) -> Result<bool> {
+    if opens_in_parts(name, file.head(), p) {
+        return Ok(true);
+    }
+    if load::gives_import_options(p) || crate::cmd::place::opens_as_text(name, file.head()) {
+        return Ok(false);
+    }
+    // The first bytes alone would hand a drawing with an importer's extension to the importer.
+    Ok(load::cdr_past_head(name, file)?.is_some() && super::importer::pick(name, file.head(), p)?.is_none())
+}
+
 /// The file at `path` for a read with `document.open`'s params `p`: on disk when its reader takes
-/// parts of it ([`opens_in_parts`]), otherwise as `whole` reads it. With import options, `whole`
+/// parts of it ([`file_opens_in_parts`]), otherwise as `whole` reads it. With import options, `whole`
 /// runs first so it can check the importer's size limit before opening the file.
 pub(super) fn input(path: &str, p: &serde_json::Value, whole: impl FnOnce() -> Result<Vec<u8>>) -> Result<FileInput> {
     if load::gives_import_options(p) {
         return whole().map(Into::into);
     }
-    match super::access::open_document_file(path)?.filter(|file| opens_in_parts(path, file.head(), p)) {
-        Some(file) => Ok(file.into()),
-        None => whole().map(Into::into),
+    match super::access::open_document_file(path)? {
+        Some(file) if file_opens_in_parts(path, &file, p)? => Ok(file.into()),
+        _ => whole().map(Into::into),
     }
 }
