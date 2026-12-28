@@ -1617,6 +1617,14 @@ fn a_radial_shading_between_two_circles_paints_only_its_circles() {
             }
         }
     }
+    // Inside as many clips as are kept, it is cut by those, and still paints only its ring.
+    let r = read(
+        "1 1 200 { pop 0 0 50 50 rectclip } for << /ShadingType 3 /ColorSpace /DeviceRGB /Coords [50 25 5 50 25 20] \
+         /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> >> shfill",
+    );
+    let nodes = all(&r.document);
+    let art = nodes.iter().find(|n| matches!(fill(n), Some(Paint::Gradient(_)))).expect("a gradient fill");
+    assert!(holds(art, (35.0, 25.0)) && !holds(art, (10.0, 25.0)) && !holds(art, (48.0, 25.0)), "{art:?}");
     // A large circle is as exact as a small one: this one reaches 0.5 pt into the page, past a line
     // between points far apart on it.
     for (width, cut) in [("0.4", 0), ("0.6", 1)] {
@@ -1626,6 +1634,17 @@ fn a_radial_shading_between_two_circles_paints_only_its_circles() {
         ));
         let (clips, art) = clips_and_art(&r);
         assert_eq!((clips.len(), art.len()), (cut, 2), "{width}: {:#?}", objects(&r.document));
+    }
+    // A thin strip along the edge of the page is painted; one that only touches the edge isn't there.
+    for (start, strips) in [("99.98", 1), ("99.995", 1), ("100", 0)] {
+        let r = read(&format!(
+            "<< /ShadingType 2 /ColorSpace /DeviceRGB /Coords [{start} 0 110 0] \
+             /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> >> shfill 0 setgray 50 50 1 1 rectfill"
+        ));
+        let nodes = all(&r.document);
+        let found: Vec<_> = nodes.iter().filter(|n| matches!(fill(n), Some(Paint::Gradient(_)))).collect();
+        assert_eq!(found.len(), strips, "{start}: {found:?}");
+        assert!(found.iter().all(|n| (bounds(n).x0 - start.parse::<f64>().unwrap()).abs() < 1e-6), "{start}: {found:?}");
     }
     // Circles too large to outline leave it unbounded.
     let r = read(&format!("{} 0 0 100 100 rectfill", shading_pattern(3, "/Coords [0 0 1e200 0 0 2e200]", "matrix")));
@@ -1819,6 +1838,12 @@ fn art_in_one_shading_pattern_shares_the_clip_at_its_ends() {
     let first = font.replace("setcachedevice 0 0 900 900 rectfill", &format!("pop pop pop pop setcharwidth {shown}"));
     let o = objects(&read(&format!("{first} {pattern} 35 30 moveto (ab) show")).document);
     assert_eq!(o.iter().filter(|n| matches!(n.kind, NodeKind::Text(_))).count(), 2, "the letters are in no clip: {o:#?}");
+    let clipped: Vec<_> = o.iter().filter(|n| matches!(n.kind, NodeKind::Group { clip: true, .. })).collect();
+    let [clipped] = clipped.as_slice() else { panic!("one clip: {o:#?}") };
+    let [ends, last] = clipped.children().expect("a clipping group").as_slice() else { panic!("{clipped:#?}") };
+    let (ends, b) = (bounds(ends), bounds(last));
+    assert!((ends.x0 - 30.0).abs() < 1e-6 && (ends.x1 - 60.0).abs() < 1e-6, "{ends:?}");
+    assert!((b.x0 - 55.0).abs() < 1e-6 && (b.x1 - 73.0).abs() < 1e-6, "the last glyph's square alone is in it: {last:#?}");
     let masked = barred.replace("0 0 900 100 rectfill", "900 100 scale 8 1 true [8 0 0 1 0 0] <aa> imagemask");
     let o = objects(&read(&format!("{masked} {pattern} 15 30 moveto (abc) show")).document);
     assert_eq!(o.iter().filter(|n| matches!(n.kind, NodeKind::Image(_))).count(), 3, "the masks are in no clip: {o:#?}");

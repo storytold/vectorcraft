@@ -997,6 +997,9 @@ pub(crate) enum Part {
 /// How far (points) art may reach past the ends of a gradient that still paints it whole: a file
 /// rounds its numbers.
 const END_TOLERANCE: f64 = 0.01;
+/// How far (points) an end may reach into art it only touches, and paint none of it: what working
+/// out where it lies rounds off.
+const TOUCH_TOLERANCE: f64 = 1e-6;
 
 /// The part of the page a gradient that stops at an end paints.
 pub(crate) struct Painted {
@@ -1035,18 +1038,22 @@ impl Painted {
     /// How much of `area`, in the area it was found for, it covers.
     pub fn part_of(&self, area: Rect) -> Part {
         // Up to an end is not past it, and a path of no width or height has an area to paint too.
-        let side = |lo: f64, hi: f64| {
-            let by = if hi > lo { -END_TOLERANCE.min((hi - lo) / 4.0) } else { END_TOLERANCE };
-            (lo - by, hi + by)
+        let within = |tolerance: f64| {
+            let by = |size: f64| if size > 0.0 { -tolerance.min(size / 4.0) } else { tolerance };
+            area.inflate(by(area.width()), by(area.height()))
         };
-        let ((x0, x1), (y0, y1)) = (side(area.x0, area.x1), side(area.y0, area.y1));
-        let r = Rect::new(x0, y0, x1, y1);
+        let r = within(END_TOLERANCE);
         if self.edges.iter().any(|l| crosses(*l, r)) {
             return Part::Some;
         }
         let turns = self.path.winding(r.center());
         let inside = if self.rule == FillRule::EvenOdd { turns % 2 != 0 } else { turns != 0 };
-        if inside { Part::Whole } else { Part::Nothing }
+        if inside {
+            return Part::Whole;
+        }
+        // It can still paint a strip along a side, thinner than the tolerance.
+        let r = within(TOUCH_TOLERANCE);
+        if self.edges.iter().any(|l| crosses(*l, r)) { Part::Some } else { Part::Nothing }
     }
 }
 

@@ -2,7 +2,7 @@ use super::paint::{EXTENT_ARRAYS, Part, is_mesh, shading_area};
 use super::state::{GState, Space};
 use super::{
     Affine, Color, FillRule, Interp, Key, LineCap, LineJoin, MAX_DASH_ENTRIES, MAX_GSAVE, MAX_NEST, MAX_PATH, Obj, Op, Paint, Point, PsError, Rc,
-    Res, Shape, Vec2, deep_clips, matrix_obj, ps_err,
+    Res, Shape, Vec2, matrix_obj, ps_err,
 };
 
 impl Interp<'_> {
@@ -550,15 +550,13 @@ impl Interp<'_> {
             let painted = shading_area(&d, m, area);
             self.spend(painted.as_ref().map_or(0, |p| p.work()))?;
             let mut clips = self.g.clips.clone();
+            let room = clips.len() < MAX_NEST;
             let (path, rule) = match &painted {
                 Some(p) if p.part_of(area) == Part::Nothing => return Ok(()),
-                // What reaches past the clip's bounds is the area in a clip to it.
-                Some(p) if !area.inflate(0.01, 0.01).contains_rect(p.path.bounding_box()) => {
-                    if clips.len() < MAX_NEST {
-                        clips.push(self.out.new_clip(p.path.clone(), p.rule));
-                    } else {
-                        self.out.warn(&deep_clips());
-                    }
+                // What reaches past the clip's bounds is the area in a clip to it, where one more
+                // clip fits. Where none does, the clips around it cut it.
+                Some(p) if room && !area.inflate(0.01, 0.01).contains_rect(p.path.bounding_box()) => {
+                    clips.push(self.out.new_clip(p.path.clone(), p.rule));
                     (area.to_path(0.1), FillRule::NonZero)
                 }
                 Some(p) => (p.path.clone(), p.rule),
