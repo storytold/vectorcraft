@@ -12,6 +12,7 @@ use vectorcraft_doc::appearance::{Appearance, AppearanceItem, FillLayer};
 use vectorcraft_doc::geom::{FillRule, PathData};
 use vectorcraft_doc::{Effect, Node, NodeKind};
 
+use super::room::Room;
 use super::shapes::{Builder, affine, blend};
 use super::tiles::lays_tiles;
 
@@ -55,14 +56,21 @@ pub(super) fn shadows(d: &cd::Drawing, shadows: &[cd::DropShadow]) -> Shadows {
 impl Builder {
     /// Add the first supported shadow of `o` and warn about skipped shadows. For a masked caster
     /// or one with a non-Normal blend mode, put the effect on a neutral group. The child keeps its
-    /// mask and blend mode, and the shadow keeps its own blend mode.
+    /// mask and blend mode, and the shadow keeps its own blend mode. A shadow whose group the
+    /// document has no room for is left out.
     pub(super) fn cast_shadows(&mut self, o: &Object, mut node: Arc<Node>, to_doc: Affine) -> Arc<Node> {
         let Some(choice) = self.shadows.get(&std::ptr::from_ref(o)) else { return node };
         self.shadows_left_out |= choice.dropped;
         let Some(shadow) = &choice.kept else { return node };
-        self.shadow_inks_lost |= matches!(&shadow.color, cd::Color::Registration | cd::Color::Spot { .. });
+        let inks_lost = matches!(&shadow.color, cd::Color::Registration | cd::Color::Spot { .. });
         let effect = shadow_effect(shadow, to_doc);
-        if node.extras().mask.is_some() || node.blend != BlendMode::Normal {
+        let grouped = node.extras().mask.is_some() || node.blend != BlendMode::Normal;
+        if grouped && !self.take_room(0, 1) {
+            self.shadows_left_out = true;
+            return node;
+        }
+        self.shadow_inks_lost |= inks_lost;
+        if grouped {
             let (visible, locked) = (node.visible, node.locked);
             // The group is the object in the Layers panel, so it alone is hidden or locked.
             let caster = Arc::make_mut(&mut node);
@@ -85,8 +93,15 @@ impl Builder {
         if !lays_tiles(xf, f64::from(picture.raster.width), f64::from(picture.raster.height), area) {
             return None;
         }
-        let raster = self.graded_picture(picture, xf)?;
-        let paint = self.pattern_fill(&raster, None, xf, area)?;
+        let room = Room { anchors: mask_path.anchor_count(), objects: 1 };
+        if !self.take_room(room.anchors, room.objects) {
+            return None;
+        }
+        let paint = self.graded_picture(picture, xf).and_then(|raster| self.pattern_fill(&raster, None, xf, area));
+        let Some(paint) = paint else {
+            self.give_back(room);
+            return None;
+        };
         let kind = NodeKind::Path { path: mask_path.clone(), rule: FillRule::EvenOdd, live: None, clipping: false, guide: false };
         let mut art = Node::new(self.doc.alloc_id(), kind);
         art.appearance = Appearance { items: vec![AppearanceItem::Fill(FillLayer::new(paint))], ..Appearance::default() }.into();
@@ -177,6 +192,7 @@ mod tests {
     use vectorcraft_color::Paint;
     use vectorcraft_doc::{Document, Knockout};
 
+    use super::super::room::tests::reads_within;
     use super::super::tiles::MAX_PATTERNS;
     use super::super::{BLEND_SHADOWS, BLENDS_APPROXIMATED, LENSES, SHADOW_INKS, SHADOWS_LEFT_OUT, SPOT_LOOKS, UNSUPPORTED_OBJECTS, import};
     use super::*;
@@ -417,6 +433,32 @@ mod tests {
             let notes: Vec<&str> = b.notes.iter().map(|w| super::super::note(*w)).collect();
             assert_eq!(notes, if masked { vec![] } else { vec![LENSES] }, "{left}");
             assert_eq!(b.recolored_left, if masked { 0 } else { left });
+        }
+    }
+
+    /// The group of a shadow and the shape and picture of a mask count: the saved document reads back
+    /// with what the import took. Without room for the mask the shape opens opaque with its shadow,
+    /// and without room for the group the shadow is left out.
+    #[test]
+    fn a_shadow_and_a_mask_take_what_their_saved_document_is_read_with() {
+        let shadow = synth::drop_shadow(V(1300), 7, ShadowSettings::flat(1300, [60.0, 0.0]).record());
+        let bytes = graded_file(MASK_TILE_SIZE, vec![graded_rect(), shadow]);
+        let read = craft_cdr::read_with_effects(&bytes, Limits::default()).unwrap();
+        // The shape has four anchors, the shape of its mask four, and the mask's picture is an object.
+        for (anchors, objects, masked, effects, dropped) in [(8, 4, true, 1, false), (8, 3, true, 0, true), (7, 4, false, 1, false)] {
+            let mut b = Builder::new();
+            b.room = Room { anchors, objects };
+            b.shadows = shadows(&read.drawing, &read.shadows);
+            let doc = b.document(&read.drawing);
+            let [top] = art(&doc) else { panic!("{:?}", art(&doc)) };
+            let shape = top.children().map_or(top, |kids| &kids[0]);
+            assert_eq!((shape.extras().mask.is_some(), top.appearance.effects.len()), (masked, effects), "{anchors} {objects}");
+            assert_eq!(b.shadows_left_out, dropped, "{anchors} {objects}");
+            assert!(reads_within(&doc, anchors, objects + doc.layers.len()), "{anchors} {objects}");
+            if masked && !dropped {
+                assert_eq!(b.room, Room { anchors: 0, objects: 0 });
+                assert!(!reads_within(&doc, anchors, objects + doc.layers.len() - 1));
+            }
         }
     }
 

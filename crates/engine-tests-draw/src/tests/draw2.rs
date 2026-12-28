@@ -1999,6 +1999,34 @@ fn delete_anchor_on_circle_keeps_curve() {
     assert!(b.width() > 150.0 && b.height() > 150.0, "{b:?}");
 }
 
+/// A command that moves the path after a Shift-press on one of its anchors with the Anchor Point tool moves the dragged
+/// anchor too, and the drag moves it on from there, also when the button is let go without another movement.
+#[test]
+fn a_move_of_the_path_carries_the_anchor_the_anchor_point_tool_drags() {
+    let v = view();
+    let shift = Mods { shift: true, ..Mods::default() };
+    // Whether the pointer moves before the command, and where it is let go: with 110 it does not move after it.
+    for (dragged, to) in [(true, 120.0), (true, 110.0), (false, 120.0)] {
+        let mut s = session();
+        let id = rect(&mut s, 100.0, 100.0, 100.0, 100.0);
+        s.select_tool("anchorPoint", v).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Down, 100.0, 100.0).with_mods(shift), v).unwrap();
+        if dragged {
+            s.pointer(&PointerEvent::new(PointerKind::Drag, 100.0, 110.0).with_mods(shift), v).unwrap();
+            assert!(s.doc().unwrap().interaction.is_some(), "the drag is under way");
+        }
+        s.execute("object.move", &json!({"ids": [id.0], "dx": 0, "dy": 50})).unwrap();
+        if to > 110.0 {
+            s.pointer(&PointerEvent::new(PointerKind::Drag, 100.0, to).with_mods(shift), v).unwrap();
+        }
+        s.pointer(&PointerEvent::new(PointerKind::Up, 100.0, to).with_mods(shift), v).unwrap();
+        let after = path(&s, id);
+        let anchors = &after.subpaths[0].anchors;
+        assert!(anchors[0].p.distance(Point::new(100.0, to + 50.0)) < 0.01, "dragged {dragged} to {to}: {:?}", anchors[0].p);
+        assert!(anchors[1].p.distance(Point::new(200.0, 150.0)) < 0.01, "dragged {dragged} to {to}: {:?}", anchors[1].p);
+    }
+}
+
 #[test]
 fn anchor_point_tool_converts() {
     let mut s = session();

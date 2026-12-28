@@ -3,7 +3,7 @@
 //! never written back.
 
 use std::cell::OnceCell;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::hash::{DefaultHasher, Hasher as _};
 use std::rc::Rc;
@@ -200,9 +200,10 @@ impl Builder {
             let empty = self.layer_node("Layer 1", Vec::new(), true, false);
             self.doc.layers.push(empty);
         }
-        let mut deep = unblend_deep(&mut self.doc.layers, 1);
+        // This import copies no objects into its blends.
+        let mut deep = unblend_deep(&mut self.doc.layers, 1, &mut HashSet::new());
         for pattern in &mut self.doc.patterns {
-            deep |= unblend_deep(&mut pattern.art, 1);
+            deep |= unblend_deep(&mut pattern.art, 1, &mut HashSet::new());
         }
         if deep {
             self.warn(UNBLENDED);
@@ -653,7 +654,7 @@ impl Builder {
         let around = std::mem::replace(&mut self.pattern_levels, 0);
         let mut nodes: Vec<_> = shape.items.iter().filter_map(|item| self.item(item)).collect();
         let pattern_levels = std::mem::replace(&mut self.pattern_levels, around);
-        if unblend_deep(&mut nodes, 1) {
+        if unblend_deep(&mut nodes, 1, &mut HashSet::new()) {
             self.warn(UNBLENDED);
         }
         let art = match nodes.pop() {

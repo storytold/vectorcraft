@@ -22,7 +22,7 @@ use vectorcraft_render::effects::stroke::{
 
 use super::super::links::{LinkBase, LinkPaths};
 use super::super::{CommandSpec, Result, Session, always, bad, bool_or, bristle_strokes, clock_date, cmd, date_param, has_doc, str_param};
-use super::load::{WrittenFile, load_shared_with, share_file};
+use super::load::{WrittenFile, load_source_with};
 use super::{
     ARTBOARD_PARAMS, ArtboardPick, Encoded, Format, LoadOptions, Loaded, LossySource, file_stem, format, format_for_name, is_loss_of,
     read_document_file, same_file, with_compression_pref, write_encoded,
@@ -868,6 +868,8 @@ impl std::io::Write for Hashed<'_> {
 /// A writer that fails once the work running on this thread is canceled
 /// ([`crate::cancel::is_cancelled`]), so a streamed save stops writing into its temporary file.
 /// It sits under the stream's buffer: it is checked once per buffer written, not per write.
+/// A write that takes none of its bytes fails here too, so it is a write failure also when the
+/// buffer passes a large write on and the encoder is the one to see that nothing was taken.
 struct StopsWhenCancelled<W>(W);
 
 impl<W: std::io::Write> std::io::Write for StopsWhenCancelled<W> {
@@ -875,7 +877,10 @@ impl<W: std::io::Write> std::io::Write for StopsWhenCancelled<W> {
         if crate::cancel::is_cancelled() {
             return Err(std::io::Error::other(crate::cancel::Cancelled));
         }
-        self.0.write(buf)
+        match self.0.write(buf)? {
+            0 if !buf.is_empty() => Err(std::io::Error::new(std::io::ErrorKind::WriteZero, "the file took no more data")),
+            n => Ok(n),
+        }
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
@@ -2005,11 +2010,11 @@ fn revert(s: &mut Session, _: &Value) -> Result<Value> {
     let path = st.path.clone().ok_or_else(|| bad("file.revert", "the document has never been saved"))?;
     let svg_open_sizing = st.svg_open_sizing;
     let text_as = st.opened_text_as;
-    let bytes = share_file(read_document_file(&path).map_err(|e| super::access::naming_in_error(e, &path))?);
+    let input = super::reader::input(&path, &Value::Null, || read_document_file(&path)).map_err(|e| super::access::naming_in_error(e, &path))?;
     let opts = LoadOptions { svg_sizing: svg_open_sizing, text_as, path: Some(path.clone()), ..Default::default() };
     let Loaded {
         mut doc, native_pdf_compatible, native_has_preview, format, restored, svg_physical_size, editing_data, editor_copy, warnings, ..
-    } = load_shared_with(&path, &bytes, &opts)?.with_grid_prefs(&s.prefs).with_unit_prefs(&s.prefs);
+    } = input.read(|input| load_source_with(&path, input, &opts))?.with_grid_prefs(&s.prefs).with_unit_prefs(&s.prefs);
     doc.template = false;
     // The color management policies apply as when the file is opened, after the notes of reading it.
     let (policy_notes, policy_changed) = crate::cmd::colormgmt::apply_open_policies(&mut doc);

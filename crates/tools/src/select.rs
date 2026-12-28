@@ -3235,6 +3235,7 @@ impl SelectionTool {
             State::Corner(c) => *c = c.on_resized(now, ev, false),
             State::Bracket(b) => *b = b.clone().on_resized(now),
             State::Pie(d) => *d = d.clone().on_resized(now),
+            State::Mockup(d) => **d = MockupDrag::clone(d).on_resized(now, ev),
             State::Loaded(text) => *text = text.pressed_on(shown),
             _ => {}
         }

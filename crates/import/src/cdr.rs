@@ -1,9 +1,9 @@
 //! `.cdr` drawings of versions 1 to 27 (`.cdr`, and `.cdt` templates): the pages, layers,
 //! guidelines, groups, curves, rectangles, ellipses, arcs and polygons with uniform and fountain
-//! fills, two-color pattern, bitmap and texture fills and outlines, bitmaps, artistic text as point
-//! type or type on a path and paragraph text as area type, blends, hidden and locked object states,
-//! fill rules, uniform and graded transparency, and flat drop shadows with their hidden state.
-//! VectorCraft maps what `craft-cdr` reads to editable art. Pages become
+//! fills, two-color pattern, vector pattern, bitmap and texture fills and outlines, bitmaps,
+//! artistic text as point type or type on a path and paragraph text as area type, blends, hidden and
+//! locked object states, fill rules, uniform and graded transparency, and flat drop shadows with
+//! their hidden state. VectorCraft maps what `craft-cdr` reads to editable art. Pages become
 //! artboards side by side; layers of the same name on different pages become one layer where the
 //! pages stack them in the same order. What the reader leaves out is listed in the warnings, one
 //! line for each kind ([`note`]). `.cmx` exchange
@@ -21,13 +21,16 @@ use super::load::err;
 use crate::Result;
 use crate::blend_depth::{UNBLENDED, unblend_deep};
 
+mod arrows;
 mod bitmaps;
 mod blends;
 mod effects;
 mod fountain;
+mod room;
 mod shapes;
 mod text;
 mod tiles;
+mod vector_tiles;
 pub use text::line_height;
 
 const UNSUPPORTED_OBJECTS: &str = concat!(
@@ -49,9 +52,10 @@ const BLEND_SHADOWS: &str = "the steps of CDR blends next to an object with a dr
 const BLEND_STEPS_LOST: &str = "steps of some CDR blends were left out: they are hidden while the objects show, an object was left out or is past the import limits, or a live blend can't draw as many";
 const UNSUPPORTED_FILLS: &str = concat!(
     "CDR conical or square fountain fills, hue sweeps, radial fountain fills whose axes are not square, fountain fills before ",
-    "version 13 or on text or bitmaps, vector pattern and PostScript fills were left out, and so were two-color pattern, ",
+    "version 13 or on text or bitmaps and PostScript fills were left out, and so were two-color pattern, vector pattern, ",
     "bitmap and texture fills on text and bitmaps, in versions before 6, without a picture VectorCraft reads or past the ",
-    "import limits; tiles that the drawing shifts, mirrors or changes with their object were opened as plain tiles"
+    "import limits, and fills inside a vector pattern that are not uniform; tiles that the drawing shifts, mirrors or changes ",
+    "with their object were opened as plain tiles"
 );
 const FOUNTAIN_APPROXIMATED: &str = "Some CDR fountain fill placements or midpoints were approximated";
 const UNKNOWN_COLORS: &str = "colors in CDR color models VectorCraft doesn't read were opened as black";
@@ -75,6 +79,8 @@ const TEXT_STRAIGHT: &str = concat!(
 );
 /// Shown for `.cdr` and `.cmx` files alike.
 const SPOTS_CUT: &str = "spot colors past the import limits were opened as process colors";
+/// Shown for `.cdr` and `.cmx` files alike.
+pub(crate) const THIN_HEADS: &str = "arrowheads on lines thinner than 0.25 pt were drawn as large as on a line of 0.25 pt";
 
 const CMX_UNSUPPORTED_OBJECTS: &str =
     "CMX text, images, rectangles, ellipses, clipping paths and other objects VectorCraft doesn't read yet were left out";
@@ -82,6 +88,8 @@ const CMX_UNSUPPORTED_FILLS: &str = "CMX fills other than uniform colors were le
 const CMX_UNKNOWN_COLORS: &str = "colors in CMX color models VectorCraft doesn't read were opened as black";
 const CMX_SPOT_LOOKS: &str = "CMX library colors that the file stores only by number were opened as black spot colors";
 const CMX_ARROWHEADS: &str = "CMX outline arrowheads were left out";
+/// Shown while CMX export writes arrowheads as filled outlines, so that a save over the file asks.
+const CMX_ARROWHEADS_FLATTEN: &str = "saving this file as CMX again turns its arrowheads into plain shapes";
 const CMX_LENSES: &str = "CMX lenses were not applied";
 const CMX_PAGES_CUT: &str = "CMX pages longer than 163,830 pt were opened at that length, and art near their edges lies outside the artboard";
 const CMX_BITMAPS_CUT: &str = "CMX bitmaps past the import limits, placed outside the document's range or too large to store, were left out";
@@ -167,7 +175,7 @@ pub fn import(bytes: &[u8]) -> Result<(Document, Vec<String>)> {
         }
         why => err(format!("this CDR drawing can't be read ({why})")),
     })?;
-    let (doc, mut warnings, frames_emptied) = build(&read.drawing, &read.blends, &read.shadows, note, PAGES_CUT, BITMAPS_CUT);
+    let (doc, mut warnings, frames_emptied) = build(&read.drawing, &read.blends, &read.shadows, note, PAGES_CUT, BITMAPS_CUT, None);
     if read.drawing.left_out.emptied_clips > 0 || frames_emptied {
         warnings.push(EMPTY_FRAMES.to_string());
     }
@@ -183,13 +191,24 @@ pub fn is_cmx(bytes: &[u8]) -> bool {
 /// and outlines, mapped as a `.cdr` drawing's are.
 pub fn import_cmx(bytes: &[u8]) -> Result<(Document, Vec<String>)> {
     let d = craft_cdr::read_cmx(bytes, limits_for_len(bytes.len())).map_err(|why| err(format!("this CMX file can't be read ({why})")))?;
-    let (doc, warnings, _) = build(&d, &[], &[], cmx_note, CMX_PAGES_CUT, CMX_BITMAPS_CUT);
+    let (doc, warnings, _) = build(&d, &[], &[], cmx_note, CMX_PAGES_CUT, CMX_BITMAPS_CUT, Some(CMX_ARROWHEADS_FLATTEN));
     Ok((doc, warnings))
+}
+
+/// Maps a `.cdr` file within the given limits and returns the document and the mapping's own notes.
+/// Reader warnings are excluded. The `objects` limit excludes layers.
+#[cfg(test)]
+pub(crate) fn document_within(bytes: &[u8], anchors: usize, objects: usize) -> (Document, Vec<Warning>) {
+    let d = craft_cdr::read(bytes, Limits::default()).unwrap();
+    let mut b = shapes::Builder::new();
+    b.room = room::Room { anchors, objects };
+    let doc = b.document(&d);
+    (doc, b.notes)
 }
 
 /// The document of `d` with its `blends` and `shadows`, one warning for each kind of content left out
 /// or changed, and whether a container was left clipping nothing because the mapping left out its
-/// contents.
+/// contents. `with_arrowheads` is the warning of a drawing that opens with arrowheads.
 fn build(
     d: &cd::Drawing,
     blends: &[cd::BlendChain],
@@ -197,6 +216,7 @@ fn build(
     note: fn(Warning) -> &'static str,
     pages_cut: &str,
     bitmaps_cut: &str,
+    with_arrowheads: Option<&str>,
 ) -> (Document, Vec<String>, bool) {
     let mut b = shapes::Builder::new();
     b.blends = blends::chains(d, blends);
@@ -238,21 +258,29 @@ fn build(
     if b.shadow_inks_lost {
         warnings.push(SHADOW_INKS.to_string());
     }
-    warnings.extend(blend_warnings(&b, &mut doc));
+    warnings.extend(blend_warnings(&mut b, &mut doc));
+    if b.thin_heads {
+        warnings.push(THIN_HEADS.to_string());
+    }
+    if let Some(warning) = with_arrowheads.filter(|_| b.arrows.any()) {
+        warnings.push(warning.to_string());
+    }
     doc.limit_depth_noting(&mut warnings);
     (doc, warnings, b.frames_emptied)
 }
 
 /// The warnings for the blends that `b` changed, and for those nested too deep for `doc`, which it
 /// takes apart.
-fn blend_warnings(b: &shapes::Builder, doc: &mut Document) -> Vec<String> {
+fn blend_warnings(b: &mut shapes::Builder, doc: &mut Document) -> Vec<String> {
+    // First, because this removes the copies of the blends it takes apart.
+    let unblended = unblend_deep(&mut doc.layers, 1, &mut b.shared_copies);
     [
         (b.blends_approximated, BLENDS_APPROXIMATED),
-        (b.blends_split, BLENDS_SPLIT),
+        (!b.shared_copies.is_empty(), BLENDS_SPLIT),
         (b.blend_step_locks_lost, BLEND_STEP_LOCKS_LOST),
         (b.blend_shadows, BLEND_SHADOWS),
         (b.blend_steps_lost, BLEND_STEPS_LOST),
-        (unblend_deep(&mut doc.layers, 1), UNBLENDED),
+        (unblended, UNBLENDED),
     ]
     .into_iter()
     .filter(|(shown, _)| *shown)
@@ -347,7 +375,6 @@ impl shapes::Builder {
                 if l.kind != LayerKind::Drawing && l.kind != LayerKind::Desktop {
                     continue;
                 }
-                let art = self.objects(&l.objects, p.to_doc);
                 let n = seen.entry(l.name.as_str()).or_insert(0);
                 let key = (l.name.clone(), *n);
                 *n += 1;
@@ -358,7 +385,7 @@ impl shapes::Builder {
                 match by_name.get(&key).and_then(|is| is.iter().copied().find(|&i| below.is_none_or(|b| i > b))) {
                     Some(i) => {
                         if let Some(out) = layers.get_mut(i) {
-                            out.add(art, l.flags);
+                            out.add(self.objects(&l.objects, p.to_doc), l.flags);
                         }
                         below = Some(i);
                     }
@@ -395,7 +422,7 @@ impl shapes::Builder {
                         let is = by_name.entry(key).or_default();
                         is.insert(is.partition_point(|&i| i < at), at);
                         let mut out = LayerOut::new(l.name.clone());
-                        out.add(art, l.flags);
+                        out.add(self.objects(&l.objects, p.to_doc), l.flags);
                         layers.insert(at, out);
                         below = Some(at);
                     }
@@ -516,13 +543,13 @@ impl shapes::Builder {
                 self.notes.push(Warning::TooDeep);
                 continue;
             }
-            let list = if g.hidden { &mut self.hidden_guides } else { &mut self.guide_list };
-            if turn.abs() < 1e-9 {
-                list.push(Guide { artboard, ..Guide::new(false, at.y) });
-            } else if (turn - 90.0).abs() < 1e-9 {
-                list.push(Guide { artboard, ..Guide::new(true, at.x) });
-            } else {
+            let vertical = (turn - 90.0).abs() < 1e-9;
+            let straight = vertical || turn.abs() < 1e-9;
+            if !straight {
                 self.angled_guide(at, g.angle, p.rect, g.hidden);
+            } else if self.take_room(0, 1) {
+                let list = if g.hidden { &mut self.hidden_guides } else { &mut self.guide_list };
+                list.push(Guide { artboard, ..Guide::new(vertical, if vertical { at.x } else { at.y }) });
             }
         }
     }

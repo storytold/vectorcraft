@@ -7,11 +7,12 @@
 //! the photo's width and height, so the artwork stays on its surface when the photo is moved,
 //! turned, scaled or distorted.
 
-use craft_geom::{Affine, Point, Rect, Vec2};
+use craft_geom::kurbo::Shape as _;
+use craft_geom::{Point, Rect, Vec2};
 use craft_texture::relief::SurfaceOffsets;
 use serde::{Deserialize, Serialize};
 
-use crate::live::{EnvelopeKind, EnvelopeOptions, H_DOWN, H_LEFT, H_RIGHT, H_UP, envelope_bounds, smooth_handles};
+use crate::live::{EnvelopeKind, H_DOWN, H_LEFT, H_RIGHT, H_UP, envelope_grid, smooth_handles};
 use crate::{CanvasKind, Node, NodeKind};
 
 /// How far past the photo's edges a corner of the surface may lie, as a share of the photo.
@@ -279,11 +280,16 @@ impl MockupSpec {
         Ok(EnvelopeKind::Mesh { rows: cells, cols: cells, points, handles })
     }
 
-    /// Build the envelope and check the same geometric bounds the file reader checks.
+    /// Build the envelope and check that its curved outline lies on the canvas.
     pub fn envelope_on_canvas(&self, image: &Node, canvas: CanvasKind) -> Result<EnvelopeKind, &'static str> {
         let mesh = self.envelope(image)?;
-        // Mesh bounds depend only on the mesh, including any curved edges.
-        if envelope_bounds(&[], &mesh, Affine::IDENTITY, EnvelopeOptions::NEW).is_some_and(|bounds| !canvas.contains_rect(bounds)) {
+        // A mesh without handles of its own still curves past its points, which are all that
+        // `envelope_bounds` measures of it.
+        let outline = match &mesh {
+            EnvelopeKind::Mesh { rows, cols, points, handles } => envelope_grid(*rows, *cols, points, handles).map(|grid| grid.outline()),
+            _ => None,
+        };
+        if outline.is_some_and(|outline| !canvas.contains_rect(outline.to_bezpath().bounding_box())) {
             return Err("the Mockup artwork reaches beyond the canvas");
         }
         Ok(mesh)
@@ -529,6 +535,25 @@ mod tests {
         };
         let (across, down) = (points[0].distance(points[width - 1]), points[0].distance(points[points.len() - width]));
         assert!((across - down).abs() < 1e-6, "{across} × {down}");
+    }
+
+    /// The lowest place of a bent edge lies between two points of the mesh, about 0.4 pt below them:
+    /// the edge has to fit the canvas there too.
+    #[test]
+    fn a_curve_past_the_points_of_the_mesh_has_to_fit_the_canvas() {
+        let canvas = CanvasKind::default();
+        let corners = [Point::new(0.0, 0.0), Point::new(1.0, 0.0), Point::new(1.0, 1.0), Point::new(0.0, 1.0)];
+        let placement = Placement { x: 0.5 + 1.0 / 32.0, ..Placement::FULL };
+        let spec = MockupSpec { corners, bend: [1.0, 0.0], placement, ..spec() };
+        let mut image = photo();
+        let EnvelopeKind::Mesh { points, handles, .. } = spec.envelope(&image).unwrap() else { panic!("a mesh") };
+        assert_eq!(handles, Vec::<[Vec2; 4]>::new());
+        let lowest = points.iter().map(|p| p.y).fold(f64::MIN, f64::max);
+        for (gap, fits) in [(1.0, true), (0.1, false)] {
+            let NodeKind::Image(im) = &mut image.kind else { panic!("an image") };
+            im.xf = Affine::translate((10.0, 20.0 + canvas.coord_limit() - lowest - gap));
+            assert_eq!(spec.envelope_on_canvas(&image, canvas).is_ok(), fits, "{gap}");
+        }
     }
 
     /// A mesh with one point pulled past its neighbors folds over.

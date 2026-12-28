@@ -428,6 +428,7 @@ fn release(s: &mut Session, p: &Value) -> Result<Value> {
                     let mut art = super::live::carry_look(d, &member, content.iter().map(|c| (**c).clone()).collect());
                     for node in &mut art {
                         node.visible &= member.visible;
+                        node.locked |= member.locked;
                     }
                     out.extend(art);
                 }

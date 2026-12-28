@@ -643,7 +643,7 @@ impl MeshEdit {
         }
     }
 
-    /// A Shift-press outside the meshes, or a Shift marquee or Lasso loop, adds to the selection, and the points
+    /// A Shift-press outside the meshes, or a Shift marquee or Lasso loop, added to the selection, and the points
     /// picked before belong to it.
     pub(crate) fn join_selection(&mut self) {
         if !self.picked.is_empty() {
@@ -691,11 +691,12 @@ impl MeshEdit {
 
     /// A marquee's picks: the points `inside` it are picked (with `toggle`, those picked are
     /// taken away and the others added). Returns each mesh with points inside and whether any of
-    /// its points are picked now.
+    /// its points are picked now. With `toggle`, one that only takes points away leaves the others
+    /// picked as they were.
     pub fn marquee(&mut self, inside: &[(NodeId, usize)], toggle: bool) -> Vec<(NodeId, bool)> {
         self.lost_focus = None;
         self.lost_click = None;
-        if !toggle || !inside.is_empty() {
+        if !toggle || inside.iter().any(|k| !self.picked.contains(k)) {
             self.picked_with = PickedWith::Selection;
         }
         if !toggle {

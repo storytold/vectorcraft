@@ -9,7 +9,8 @@
 //! inks did are read again. A file that takes longer than
 //! [`crate::export_progress::DELAY`] shows a progress window ([`shown`]): its name, a bar (for a PDF
 //! of several pages, the pages read and "Page n of N", or "Second reading: page n of N" while they are
-//! read again; else a bar that moves while it is read), Cancel (also Esc, `file.cancelOpen`: the file
+//! read again; for a file read in parts, how much of it has been read; else a bar that moves while it
+//! is read), Cancel (also Esc, `file.cancelOpen`: the file
 //! doesn't open, and a PDF's import stops before its next page) and Continue in Background
 //! (`file.openInBackground`: it goes on, shown in the status bar). On wasm (no threads) and in unit
 //! tests it opens at once ([`available`]).
@@ -21,8 +22,9 @@ use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use serde_json::{Value, json};
+use vectorcraft_doc::source::READ_STEP;
 use vectorcraft_engine::cancel::{self, CancelToken, ProgressSink};
-use vectorcraft_engine::cmd::fileio::{self, ReadFile};
+use vectorcraft_engine::cmd::fileio::{self, FileInput, ReadFile, trimmed};
 use vectorcraft_engine::file_access::ScopeHandle;
 use vectorcraft_engine::{SourceFile, SourceStamp};
 use vectorcraft_text::FontWait;
@@ -56,12 +58,15 @@ pub struct Pending {
 }
 
 /// How far the thread reading a file has got through a PDF's pages: the counts its import
-/// reports as [`vectorcraft_pdf::PAGE_STEP`] and [`vectorcraft_pdf::PAGE_AGAIN_STEP`] steps. The other
-/// steps a read reports are not counted. It also tells while the read waits for the installed fonts.
+/// reports as [`vectorcraft_pdf::PAGE_STEP`] and [`vectorcraft_pdf::PAGE_AGAIN_STEP`] steps, or
+/// through a file read in parts ([`READ_STEP`]). The other steps a read reports are not counted. It
+/// also tells while the read waits for the installed fonts.
 #[derive(Debug, Default)]
 pub(crate) struct PageCount {
     /// The last page step; `None` until an import of more than one page reports.
     last: Mutex<Option<PageStep>>,
+    /// How much of a file read in parts has been read, 0 to 1; `None` once all of it has been.
+    part: Mutex<Option<f32>>,
     /// The read waits for the installed fonts' first scan.
     fonts: Arc<AtomicBool>,
 }
@@ -95,16 +100,28 @@ impl PageCount {
         *self.last.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// How much of a file read in parts has been read, 0 to 1; `None` once all of it has been, and for
+    /// any other file.
+    fn part(&self) -> Option<f32> {
+        *self.part.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// How the reading thread's lookups treat the installed fonts' first scan: as this thread's do,
     /// noting while they wait for it.
     fn font_wait(&self) -> FontWait {
         FontWait::current().noting(Arc::clone(&self.fonts))
     }
 
-    /// The sink that counts the page steps reported on the reading thread into `count`.
+    /// The sink that counts the page steps and the bytes reported on the reading thread into `count`.
     fn sink(count: &Arc<Self>) -> ProgressSink {
         let count = Arc::clone(count);
         Rc::new(move |done, total, what| {
+            if what == READ_STEP {
+                // The document is still made of what was read, which reports nothing.
+                let part = (done < total).then_some((done as f64 / total as f64) as f32);
+                *count.part.lock().unwrap_or_else(PoisonError::into_inner) = part;
+                return;
+            }
             let again = what == vectorcraft_pdf::PAGE_AGAIN_STEP;
             if total > 0 && (again || what == vectorcraft_pdf::PAGE_STEP) {
                 *count.last.lock().unwrap_or_else(PoisonError::into_inner) = Some(PageStep { done: done.min(total), total, again });
@@ -309,35 +326,23 @@ pub fn available() -> bool {
     tests::threads_on()
 }
 
-/// Decode `bytes`, the file at `path`, read its linked files and lay out its type on a job of its
-/// own ([`fileio::read_for_open`]) → `{background: true, status}`. A job that could not start
-/// leaves the result channel closed, which [`poll`] reports.
-pub fn start(app: &mut VectorcraftApp, path: &str, bytes: Vec<u8>) -> Value {
-    start_with(app, path, bytes, Value::Null)
+/// Decode `input`, the file at `path` (its bytes, or the file on disk to read in parts), read its
+/// linked files and lay out its type on a job of its own ([`fileio::read_for_open`]) →
+/// `{background: true, status}`. A job that could not start leaves the result channel closed, which
+/// [`poll`] reports.
+pub fn start(app: &mut VectorcraftApp, path: &str, input: impl Into<FileInput>) -> Value {
+    start_with(app, path, input, Value::Null)
 }
 
 /// [`start`] with the `document.open` options in `params` (`importer` and its `params`).
-pub fn start_with(app: &mut VectorcraftApp, path: &str, bytes: Vec<u8>, params: Value) -> Value {
-    start_shared(app, path, Arc::new(bytes), params)
-}
-
-/// Like [`start_with`], with a shared file. The job keeps its buffer unless it has much spare room
-/// at the end ([`trimmed`]).
-pub(crate) fn start_shared(app: &mut VectorcraftApp, path: &str, bytes: Arc<Vec<u8>>, params: Value) -> Value {
-    start_with_then(app, path, bytes, params, false, None)
-}
-
-/// Gives back excess spare room in `bytes` by shrinking the buffer when held exclusively or
-/// copying the bytes when shared. The job does this off the UI thread because it can move the whole file.
-fn trimmed(bytes: Arc<Vec<u8>>) -> Arc<Vec<u8>> {
-    match Arc::try_unwrap(bytes) {
-        Ok(bytes) => fileio::share_file(bytes),
-        Err(shared) => fileio::FileBytes::Shared(&shared).to_shared(),
-    }
+/// The job keeps the buffer of shared bytes unless it has much spare room at the end
+/// ([`fileio::trimmed`]).
+pub fn start_with(app: &mut VectorcraftApp, path: &str, input: impl Into<FileInput>, params: Value) -> Value {
+    start_with_then(app, path, input.into(), params, false, None)
 }
 
 /// Start a read with its completion already attached to the pending file.
-fn start_with_then(app: &mut VectorcraftApp, path: &str, bytes: Arc<Vec<u8>>, params: Value, hidden: bool, then: Option<Then>) -> Value {
+fn start_with_then(app: &mut VectorcraftApp, path: &str, input: FileInput, params: Value, hidden: bool, then: Option<Then>) -> Value {
     // A plug-in still loading may be the importer that reads the file.
     app.session.finish_plugin_loads();
     let name = path.to_string();
@@ -349,26 +354,23 @@ fn start_with_then(app: &mut VectorcraftApp, path: &str, bytes: Arc<Vec<u8>>, pa
     // Another program may replace the file from its read on, also before the job starts.
     let from = read_from(app, Some(path.to_string()));
     let reading = read_on_job(app, scope.clone(), move || {
-        let bytes = trimmed(bytes);
         // A profile question Edit › Color Settings asks waits for the UI thread.
-        fileio::read_stamped_for_open(&name, (&bytes).into(), from, &open_params, update_links, low_res_proxy_eps, true)
+        fileio::read_input_for_open(&name, input, from, &open_params, update_links, low_res_proxy_eps, true)
     });
     track(app, path, reading, scope, false, hidden, then)
 }
 
-/// Decode `bytes`, the file at `path` picked for File › New from Template…, read its linked files and
+/// Decode `input`, the file at `path` picked for File › New from Template…, read its linked files and
 /// the fonts next to it and lay out its type on a job of its own ([`fileio::read_for_template`]) →
 /// `{background: true, status}`. It then opens as a new untitled document, as
 /// [`fileio::open_template`] opens it.
-pub(crate) fn start_template(app: &mut VectorcraftApp, path: &str, bytes: Vec<u8>) -> Value {
+pub(crate) fn start_template(app: &mut VectorcraftApp, path: &str, input: impl Into<FileInput>) -> Value {
+    let input = input.into();
     let name = path.to_string();
     // The preferences apply there as they are set now.
     let prefs = fileio::TemplatePrefs::of(&app.session.prefs);
     let scope = ScopeHandle::capture();
-    let reading = read_on_job(app, scope.clone(), move || {
-        let bytes = fileio::share_file(bytes);
-        fileio::read_shared_for_template(&name, &bytes, Some(&name), &prefs)
-    });
+    let reading = read_on_job(app, scope.clone(), move || fileio::read_input_for_template(&name, input, Some(&name), &prefs));
     track(app, path, reading, scope, true, false, None)
 }
 
@@ -396,7 +398,7 @@ fn read_on_job(app: &VectorcraftApp, scope: ScopeHandle, read: impl FnOnce() -> 
     Reading { done, token, pages }
 }
 
-/// [`start_shared`], then `then` once the file opens, after any profile question and remaining read.
+/// [`start_with`], then `then` once the file opens, after any profile question and remaining read.
 /// `then` does not run when opening fails or is canceled.
 pub(crate) fn start_then(
     app: &mut VectorcraftApp,
@@ -406,7 +408,7 @@ pub(crate) fn start_then(
     hidden: bool,
     then: impl FnOnce(&mut VectorcraftApp) + Send + 'static,
 ) -> Value {
-    start_with_then(app, path, bytes, params, hidden, Some(Box::new(then)))
+    start_with_then(app, path, bytes.into(), params, hidden, Some(Box::new(then)))
 }
 
 /// Do what is left of the read of `file` ([`ReadFile::read_left`]) on a worker under `scope`: after an
@@ -713,15 +715,17 @@ pub(crate) fn shown(app: &mut VectorcraftApp) -> Option<Shown> {
     let converting = app.opening.converting.iter().filter(|c| !c.hidden).map(|c| (&c.label, c.started, None));
     let waiting: Vec<_> = pending.chain(converting).collect();
     let &(label, started, read) = waiting.first()?;
-    // A PDF of several pages counts them; any other file shows a moving bar.
+    // A PDF of several pages counts them, and a file read in parts fills the bar as it is read; any
+    // other file shows a moving bar. The bar and the count are of one report.
     let pages = read.and_then(|p| p.step());
+    let fraction = pages.map(PageStep::fraction).or_else(|| read.and_then(|p| p.part()));
     let fonts = read.is_some_and(|p| p.fonts.load(Ordering::Acquire));
     // The files picked with it that wait their turn are counted too.
     let more = waiting.len() - 1 + app.opening.queued.len();
     Some(Shown {
         title: format!("{}…", crate::i18n::msg(label)),
         step: reading_step(fonts),
-        fraction: pages.map(PageStep::fraction),
+        fraction,
         counts: pages.map(PageStep::label),
         queued: (more > 0).then(|| crate::i18n::tn(more as u64, "{n} more file waiting", "{n} more files waiting").to_string()),
         started,

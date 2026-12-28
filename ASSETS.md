@@ -807,7 +807,6 @@ The rectangle, ellipse and polyline fixtures in `crates/doc/src/blend.rs`, `crat
 | `assets/icons/dc-missing-fonts.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Missing Fonts Dialog (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-missing-links.svg` | VectorCraft contributors, revised by Auriga | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | View › Show Missing Links, on a custom toolbar |
 | `assets/icons/dc-mockup.svg` | VectorCraft contributors | Original work, drawn for VectorCraft (a shirt with a print on it) | MIT OR Apache-2.0 | Object › Mockup › Make, on a custom toolbar |
-| `assets/icons/dc-mockup-edit.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Edit Mockup (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-mockup-release.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Mockup › Release, on a custom toolbar |
 | `assets/icons/dc-mockup-replace-artwork.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Mockup › Replace Artwork, on a custom toolbar |
 | `assets/icons/dc-mojikumi.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Type › Mojikumi Settings…, on a custom toolbar |
@@ -926,6 +925,7 @@ The rectangle, ellipse and polyline fixtures in `crates/doc/src/blend.rs`, `crat
 | `assets/icons/dc-pathtools-add-points.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Path Precision Tools' Add Points to Segments… (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-pathtools-centerline.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Path Precision Tools' Centerline… (a Command Palette command, and a menu row while its preference is on), on a custom toolbar |
 | `assets/icons/dc-pathtools-close.svg` | VectorCraft contributors, revised by Auriga | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Path Precision Tools' Close Path (a Command Palette command), on a custom toolbar |
+| `assets/icons/dc-pathtools-closest-distance.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Plug-ins › Path Precision Tools › Measure Closest Distance, on a custom toolbar |
 | `assets/icons/dc-pathtools-corner.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Path Precision Tools' Make Corner (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-pathtools-equalize.svg` | VectorCraft contributors, revised by Auriga | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Path Precision Tools' Equalize Handles (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-pathtools-points-together.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Keep Shared Points Together (a Command Palette command), on a custom toolbar |

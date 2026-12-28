@@ -39,7 +39,9 @@
 //! - A pattern has no single color to compare, so it spreads into the color or gradient next to
 //!   it: the trap goes on with the same tiles, at the Tint Reduction percentage as its opacity,
 //!   which adds the same ink as a tint does. Where the tiles leave a gap, nothing is added. Between
-//!   two patterns, the one in front spreads. Traps with Process Color leaves a pattern's inks alone.
+//!   two patterns, the one in front spreads: the one that an Intertwine raises over the other wherever
+//!   their overlap shows, else the later one in the stack. Traps with Process Color leaves a pattern's
+//!   inks alone.
 //!
 //! Behaviour from the public descriptions only:
 //! <https://helpx.adobe.com/illustrator/using/trapping.html> and
@@ -47,7 +49,7 @@
 //! option ranges; the defaults of 0.25 pt, 100% and 40% are VectorCraft's own choices, the pages
 //! give none).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 use craft_geom::kurbo::{ParamCurve, ParamCurveArclen, ParamCurveNearest, PathSeg, Shape};
 use craft_geom::{FillRule, PathData, Point, Rect};
@@ -514,29 +516,41 @@ fn trap_paint(p: &Paint, o: &TrapOptions) -> (Paint, f32) {
     (paint, 1.0)
 }
 
+/// Where some sources are raised over others, for a stack of the sources with the given indices.
+pub(crate) type WeavesOf<'a> = &'a dyn Fn(&[usize]) -> Vec<po::Weave>;
+
 /// The visible part of each source: the faces of their arrangement that it is the top one of.
-/// Sources that paint no fill hide nothing and have none.
-fn visible(sources: &[TrapSource]) -> Vec<PathData> {
+/// Sources that paint no fill hide nothing and have none. `weaves` raise some of them over others. With
+/// them, the pairs `(i, j)` of patterns where `i` shows in front of `j` in some place, whichever comes
+/// later in the stack. There are none without weaves, where the later one always is in front.
+fn visible(sources: &[TrapSource], weaves: WeavesOf) -> (Vec<PathData>, HashSet<(usize, usize)>) {
+    let is_pattern = |i: usize| sources.get(i).is_some_and(|s| matches!(s.fill, Paint::Pattern { .. }));
+    let mut over = HashSet::new();
     let mut shapes = vec![];
+    let mut kept = vec![];
     for (i, s) in sources.iter().enumerate() {
         if !s.fill.is_none() && !s.path.is_empty() && finite(&s.path) {
             shapes.push(po::Shape::new(s.path.clone(), s.rule, i as u64));
+            kept.push(i);
         }
     }
     let mut faces: Vec<Vec<PathData>> = vec![vec![]; sources.len()];
-    for r in po::regions(&shapes) {
+    let weaves = weaves(&kept);
+    for r in po::regions_woven(&shapes, &weaves, po::DEFAULT_PRECISION, po::WovenSplit::Front) {
+        let mut stack = r.sources.iter().filter_map(|&si| shapes.get(si)).map(|s| s.key as usize).rev();
+        if let Some(front) = stack.next().filter(|&i| !weaves.is_empty() && is_pattern(i)) {
+            over.extend(stack.filter(|&j| is_pattern(j)).map(|j| (front, j)));
+        }
         if let Some(face) = r.sources.last().and_then(|&si| shapes.get(si)).and_then(|s| faces.get_mut(s.key as usize)) {
             face.push(r.path);
         }
     }
-    faces
-        .into_iter()
-        .map(|mut f| match f.len() {
-            0 => PathData::default(),
-            1 => f.pop().unwrap_or_default(),
-            _ => po::unite_all(&f.iter().map(|p| (p, FillRule::NonZero)).collect::<Vec<_>>()),
-        })
-        .collect()
+    let faces = faces.into_iter().map(|mut f| match f.len() {
+        0 => PathData::default(),
+        1 => f.pop().unwrap_or_default(),
+        _ => po::unite_all(&f.iter().map(|p| (p, FillRule::NonZero)).collect::<Vec<_>>()),
+    });
+    (faces.collect(), over)
 }
 
 /// Has [`visible`] given no areas at all, though one of `sources` has some? The shapes are then too
@@ -625,6 +639,22 @@ pub enum TrapFailure {
 /// [`try_traps`] of only the pairs of sources that `wanted` holds for. The other sources still hide
 /// the art below them.
 pub fn try_traps_between(sources: &[TrapSource], o: &TrapOptions, wanted: impl Fn(usize, usize) -> bool) -> Result<Vec<TrapPiece>, TrapFailure> {
+    woven_traps_between(sources, &|_| vec![], o, wanted)
+}
+
+/// [`try_traps`] of sources that `weaves` raise over each other in some areas: the traps follow the edges
+/// that show there.
+pub(crate) fn try_woven_traps(sources: &[TrapSource], weaves: WeavesOf, o: &TrapOptions) -> Option<Vec<TrapPiece>> {
+    woven_traps_between(sources, weaves, o, |_, _| true).ok()
+}
+
+/// [`try_traps_between`] of sources that `weaves` raise over each other in some areas.
+fn woven_traps_between(
+    sources: &[TrapSource],
+    weaves: WeavesOf,
+    o: &TrapOptions,
+    wanted: impl Fn(usize, usize) -> bool,
+) -> Result<Vec<TrapPiece>, TrapFailure> {
     let fills: Vec<Option<Paint>> = sources.iter().map(placed_fill).collect();
     if fills.iter().flatten().count() < 2 {
         return Ok(vec![]);
@@ -633,7 +663,7 @@ pub fn try_traps_between(sources: &[TrapSource], o: &TrapOptions, wanted: impl F
     if !(w.is_finite() && w > 0.0 && r.is_finite() && r > 0.0) {
         return Ok(vec![]); // `trap_band` cuts nothing with these.
     }
-    let vis = visible(sources);
+    let (vis, over) = visible(sources, weaves);
     if lost(sources, &vis) {
         return Err(TrapFailure::NoAreas);
     }
@@ -675,6 +705,7 @@ pub fn try_traps_between(sources: &[TrapSource], o: &TrapOptions, wanted: impl F
             (Some(ci), Some(cj)) => lighter(ci, cj),
             // A pattern spreads, the front one of two.
             (None, Some(_)) => true,
+            (None, None) => over.contains(&(i, j)) && !over.contains(&(j, i)),
             (_, None) => false,
         };
         let (mut from, mut into, dark) = if back_spreads { (i, j, &cj) } else { (j, i, &ci) };
@@ -825,10 +856,10 @@ mod tests {
     #[test]
     fn shapes_without_any_visible_area_are_told_from_shapes_too_complex_to_trap() {
         let s = abutting();
-        assert!(!lost(&s, &visible(&s)));
+        assert!(!lost(&s, &visible(&s, &|_| vec![]).0));
         assert!(lost(&s, &[PathData::default(), PathData::default()]));
         let flat = vec![src(Rect::new(0.0, 0.0, 50.0, 0.0), yellow()), src(Rect::new(0.0, 0.0, 0.0, 40.0), blue())];
-        assert!(!lost(&flat, &visible(&flat)), "neither shape has an area to see");
+        assert!(!lost(&flat, &visible(&flat, &|_| vec![]).0), "neither shape has an area to see");
         let hair = vec![src(Rect::new(0.0, 0.0, 2000.0, 0.004), yellow())];
         assert!(!lost(&hair, &[PathData::default()]), "thinner than the precision");
     }
@@ -990,6 +1021,28 @@ mod tests {
         let two = [pattern(LEFT, "Dots"), pattern(RIGHT, "Lines")];
         assert_eq!(traps(&two, &o)[0].from, 1, "the front one of two patterns spreads");
         assert_eq!(traps(&two, &reverse)[0].from, 0);
+    }
+
+    /// Of two patterns that overlap, the one raised over the whole overlap is in front and spreads past its
+    /// own far edge. One raised in only a part of the overlap leaves the later one in the stack to spread.
+    #[test]
+    fn a_raised_pattern_spreads_into_the_one_it_passes_over() {
+        let two = [pattern(Rect::new(0.0, 0.0, 60.0, 40.0), "Dots"), pattern(Rect::new(40.0, 0.0, 100.0, 40.0), "Lines")];
+        let o = TrapOptions { thickness: 2.0, tint: 0.4, ..Default::default() };
+        let raised_to = |bottom: f64, o: &TrapOptions| {
+            let area = rectangle(Rect::new(30.0, -10.0, 70.0, bottom));
+            let raised = vec![po::Raised { part: 0, area, rule: FillRule::NonZero }];
+            let made = try_woven_traps(&two, &|_| vec![po::Weave { parts: vec![0..1, 1..2], raised: raised.clone() }], o).unwrap();
+            assert_eq!(made.len(), 1);
+            (made[0].from, made[0].into, made[0].path.bounds().unwrap())
+        };
+        let (from, into, b) = raised_to(50.0, &o);
+        assert_eq!((from, into), (0, 1));
+        assert!(near(b.x0, 60.0) && near(b.x1, 62.0), "past the far edge of the raised one: {b:?}");
+        let (from, into, _) = raised_to(50.0, &TrapOptions { reverse: true, ..o });
+        assert_eq!((from, into), (1, 0));
+        let (from, into, _) = raised_to(20.0, &o);
+        assert_eq!((from, into), (1, 0), "raised in the upper half");
     }
 
     #[test]
