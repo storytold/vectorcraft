@@ -369,10 +369,12 @@ mod tests {
 
     /// An id that no set has draws nothing and raises no error at build time. Every icon id the code of this crate and
     /// of the dialogs' crate writes as a literal or a `const`, and every icon panel's and dock tab's icon, resolves in the catalog or the
-    /// app's set. Other ids built in match arms and tuple tables are not scanned.
+    /// app's set. The ids in `cursors.rs` can also name the pointers of `CURSOR_ICONS`. Other ids built in match arms and
+    /// tuple tables are not scanned.
     #[test]
     fn every_icon_id_literal_and_panel_icon_resolves() {
         register();
+        let cursors: std::collections::HashSet<&str> = crate::cursors::CURSOR_ICONS.icons.iter().map(|(name, _)| *name).collect();
         let resolves = |id: &str| has_icon(&IconId::from(std::borrow::Cow::Owned(id.to_owned())));
         let (mut seen, mut unknown) = (0, Vec::new());
         let here = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -400,7 +402,8 @@ mod tests {
                     };
                     for id in FORMS.iter().flat_map(literal).chain(const_icon(line, code)) {
                         seen += 1;
-                        if !resolves(id) {
+                        let cursor = path == here.join("src/cursors.rs") && cursors.contains(id);
+                        if !cursor && !resolves(id) {
                             unknown.push(format!("{}:{}: {id:?}", path.display(), number + 1));
                         }
                     }

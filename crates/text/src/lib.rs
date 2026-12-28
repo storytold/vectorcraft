@@ -26,6 +26,7 @@ mod fitted;
 #[cfg(not(target_arch = "wasm32"))]
 mod font_folder;
 mod fontdb;
+mod glyph_needs;
 mod harakat;
 pub mod hyphen;
 mod justify;
@@ -73,6 +74,7 @@ pub use fontdb::{
     set_saved_font_list_dir, set_user_font_dirs, set_user_font_dirs_confined, style_weight, system_font_dirs, take_back_user_font_dirs,
     user_font_dirs, with_deep_stack,
 };
+pub use glyph_needs::GlyphNeeds;
 pub use hyphen::{
     hyphenation_exceptions, save_hyphenation_exceptions, set_hyphenation_exceptions, set_hyphenation_exceptions_by, take_back_hyphenation_exceptions,
 };
@@ -88,8 +90,9 @@ pub use layout::{
     take_source_composer, uses_shaped_frame,
 };
 pub use shape::{
-    aki_space, cased_chars, cased_text, drawn_chars, drawn_clusters, has_single_ligature_segment, inseparable, is_cjk, is_mark, kinsoku_set_from,
-    line_breaks, line_start_space, repeat_base, shaped_texts, spacing_scale, undrawn_chars, undrawn_in_runs, upright_spacing_scale,
+    aki_space, cased_chars, cased_text, drawn_chars, drawn_clusters, has_single_ligature_segment, inseparable, is_cjk, is_east_asian_character,
+    is_mark, kinsoku_set_from, line_breaks, line_start_space, repeat_base, shaped_texts, spacing_scale, undrawn_chars, undrawn_in_runs,
+    upright_spacing_scale,
 };
 pub use vectorcraft_doc::TextObject;
 

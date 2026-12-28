@@ -934,6 +934,8 @@ fn light_ink_takes_the_mean_color_of_its_solid_pixels() {
         _ => [240, 230, 200, 255],
     });
     assert_eq!(color(&mixed, &letter), Color::rgb8(240, 230, 200));
+    let midtone = vectorcraft_trace::Raster::from_fn(10, 10, |x, y| if (x, y) == (5, 5) { [255; 4] } else { [255, 165, 0, 255] });
+    assert_eq!(color(&midtone, &letter), Color::rgb8(255, 166, 3));
     let edges = vectorcraft_trace::Raster::from_fn(10, 10, |_, _| [150, 150, 150, 255]);
     assert_eq!(color(&edges, &letter), Color::rgb8(150, 150, 150));
     assert_eq!(color(&edges, &[]), Color::rgb8(255, 255, 255));
@@ -1536,6 +1538,46 @@ fn image_parts_stacked_over_a_letter_join_it_and_rows_read_in_order() {
 }
 
 #[test]
+fn retype_does_not_mix_rows_inside_an_image_frame() {
+    use kurbo::{Rect, Shape};
+
+    let top_left = Rect::new(10.0, 10.0, 18.0, 15.0);
+    let top_right = Rect::new(30.0, 10.0, 38.0, 15.0);
+    let bottom_left = Rect::new(10.0, 35.0, 18.0, 40.0);
+    let bottom_right = Rect::new(30.0, 35.0, 38.0, 40.0);
+    let mut frame = Rect::new(0.0, 0.0, 50.0, 58.0).to_path(0.1);
+    frame.extend(Rect::new(3.0, 3.0, 47.0, 55.0).path_elements(0.1));
+    let mut counter = top_right.to_path(0.1);
+    counter.extend(Rect::new(32.0, 11.0, 36.0, 14.0).path_elements(0.1));
+    let parts = vec![frame, bottom_left.to_path(0.1), counter, bottom_right.to_path(0.1), top_left.to_path(0.1)];
+    let mut truncated = false;
+    let letters = super::image::letters_of(parts, |_| true, &mut truncated).unwrap();
+
+    assert_eq!(letters.iter().map(Shape::bounding_box).collect::<Vec<_>>(), [top_left, top_right, bottom_left, bottom_right]);
+    assert_eq!(letters[1].subpaths().count(), 2, "the letter keeps its counter");
+    assert!(!truncated);
+}
+
+#[test]
+fn specks_inside_a_counter_do_not_hide_the_letter() {
+    use kurbo::{Rect, Shape};
+
+    let outer = Rect::new(0.0, 0.0, 40.0, 60.0);
+    let mut letter = outer.to_path(0.1);
+    letter.extend(Rect::new(5.0, 5.0, 35.0, 55.0).path_elements(0.1));
+    let mut truncated = false;
+    let letters = super::image::letters_of(
+        vec![letter, Rect::new(17.0, 15.0, 23.0, 21.0).to_path(0.1), Rect::new(17.0, 39.0, 23.0, 45.0).to_path(0.1)],
+        |_| true,
+        &mut truncated,
+    )
+    .unwrap();
+
+    assert!(letters.iter().any(|letter| letter.bounding_box() == outer && letter.subpaths().count() == 2));
+    assert!(!truncated);
+}
+
+#[test]
 fn a_mark_raised_over_lowercase_letters_reads_in_their_row() {
     use kurbo::Shape;
     let rect = |x0: f64, y0: f64, x1: f64, y1: f64| kurbo::Rect::new(x0, y0, x1, y1).to_path(0.1);
@@ -1927,7 +1969,8 @@ fn image_fill_samples_only_opaque_retained_ink_and_honors_cancel() {
         }
     });
     assert_eq!(super::image::ink_color(&raster, 128, std::slice::from_ref(&ring)).unwrap(), Color::rgb8(80, 80, 80));
-    let dark = vectorcraft_trace::Raster::from_fn(10, 10, |x, _| if x < 2 { [20, 20, 20, 255] } else { [80, 80, 80, 255] });
+    // The two shades each cover 32 of the ring's 64 retained pixels.
+    let dark = vectorcraft_trace::Raster::from_fn(10, 10, |x, _| if x < 5 { [20, 20, 20, 255] } else { [80, 80, 80, 255] });
     assert_eq!(super::image::ink_color(&dark, 128, std::slice::from_ref(&ring)).unwrap(), Color::rgb8(20, 20, 20));
     assert_eq!(super::image::ink_color(&raster, 0, std::slice::from_ref(&ring)).unwrap(), Color::rgb8(0, 0, 0));
     assert_eq!(super::image::ink_color(&raster, 128, &[]).unwrap(), Color::rgb8(0, 0, 0));
@@ -2043,6 +2086,55 @@ fn image_letter_room_excludes_omitted_ink_from_the_fill() {
             assert_eq!(first.appearance.fill_paint(), Paint::solid(Color::rgb8(gray, gray, gray)));
         }
     }
+}
+
+#[test]
+fn matched_image_letters_on_one_line_keep_distinct_colors_of_the_same_tone() {
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{CharStyle, TextObject};
+
+    let mut s = session();
+    let raster = vectorcraft_trace::Raster::from_fn(100, 60, |x, y| {
+        if (10..50).contains(&y) && (10..30).contains(&x) {
+            [120, 0, 0, 255]
+        } else if (10..50).contains(&y) && (60..80).contains(&x) {
+            [0, 0, 120, 255]
+        } else {
+            [255, 255, 255, 255]
+        }
+    });
+    let (id, _) = placed_image(&mut s, &raster.encode_png());
+    let d = &s.doc().unwrap().doc;
+    let n = d.node(NodeId(id)).unwrap();
+    let NodeKind::Image(img) = &n.kind else { panic!("image") };
+    let (mut next, mut cut) = (d.peek_next_id(), false);
+    let (pieces, _) = super::image::letters(d, n, img, 128, (2, 0), &mut next, &mut cut).unwrap();
+    let [a, b] = pieces.as_slice() else { panic!("two letters") };
+    assert_eq!(a.appearance, b.appearance, "matching still sees one ink");
+    let fills: Vec<_> = pieces.iter().map(|pc| pc.sampled.as_ref().and_then(|sample| sample.fill())).collect();
+    let style = CharStyle { fill: a.appearance.fill_paint(), ..CharStyle::default() };
+    let mut text = TextObject::point(kurbo::Point::ORIGIN, "A V", style.clone());
+    super::apply_image_ink(&mut text, &fills);
+
+    assert_eq!(text.plain_text(), "A V");
+    let [red, blue] = text.runs.as_slice() else { panic!("{:?}", text.runs) };
+    assert_eq!((&*red.text, &*blue.text), ("A ", "V"));
+    assert_eq!(red.style.fill, Paint::solid(Color::rgb8(120, 0, 0)));
+    assert_eq!(blue.style.fill, Paint::solid(Color::rgb8(0, 0, 120)));
+
+    // A second row or a one-letter result still starts with the pooled color.
+    for (letter, fill) in ["A", "V"].into_iter().zip(&fills) {
+        let mut line = TextObject::point(kurbo::Point::ORIGIN, letter, style.clone());
+        super::apply_image_ink(&mut line, std::slice::from_ref(fill));
+        assert_eq!(line.runs.len(), 1);
+        assert_eq!(&line.runs[0].style.fill, fill.as_ref().expect("the letter's sampled fill"));
+    }
+
+    // The matching pass can recover several characters from one connected ink shape.
+    let read = super::touching::Touching::new(0, vec![(a.path.clone(), vec![]), (a.path.clone(), vec![])], 1);
+    let split = super::touching::separated(pieces, vec![read], None);
+    let after: Vec<_> = split.pieces.iter().map(|pc| pc.sampled.as_ref().and_then(|sample| sample.fill())).collect();
+    assert_eq!(after, [fills[0].clone(), fills[0].clone(), fills[1].clone()]);
 }
 
 #[test]

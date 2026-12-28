@@ -59,7 +59,9 @@ pub(super) struct Start {
     /// Where its text starts.
     pub(super) at: usize,
     /// Where its anchor is, or [`NO_ANCHOR`].
-    anchor: usize,
+    pub(super) anchor: usize,
+    /// The drawing shape that owns this text box.
+    pub(super) shape: u32,
     /// Its anchor has been read, in text that is placed, or it has none.
     pub(super) shown: bool,
     /// Its anchor is in a cell that a merged cell covers.
@@ -135,13 +137,13 @@ pub(super) fn append(
             None => Some(Anchor::Unread),
         };
         let at = if let Some(Anchor::At(at)) = anchor { at } else { NO_ANCHOR };
-        ordered.push((at, anchor, b.cps));
+        ordered.push((at, anchor, b.cps, b.shape));
     }
     ordered.sort_by_key(|(at, ..)| *at);
     // One text box is decoded at a time, so the text is the only copy of them all.
     let before = text.len();
     let mut out = Vec::with_capacity(ordered.len());
-    for (at, anchor, cps) in ordered {
+    for (at, anchor, cps, shape) in ordered {
         let Ok(chars) = main_text(wd, &clipped(pieces, &cps), cps.end - cps.start, cmd) else {
             text.truncate(before);
             return Ok(None);
@@ -151,7 +153,7 @@ pub(super) fn append(
             continue;
         }
         let unread_anchor = anchor == Some(Anchor::Unread);
-        out.push(Start { at: text.len(), anchor: at, shown: at == NO_ANCHOR, covered: false, unread_anchor });
+        out.push(Start { at: text.len(), anchor: at, shape, shown: at == NO_ANCHOR, covered: false, unread_anchor });
         text.extend(chars);
     }
     Ok(Some(out))

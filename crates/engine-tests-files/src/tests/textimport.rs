@@ -593,7 +593,7 @@ fn malformed_docx_fails_cleanly() {
     let e = place(&mut s, "a.docx", &longer).unwrap_err();
     assert!(e.contains("damaged"), "{e}");
     // A file whose directory record sets the encryption flag (bit 0) or names a compression method other than stored
-    // or deflated, and an end record with the values that mean a ZIP64 record holds the real ones.
+    // or deflated.
     let words = || store(&[("word/document.xml", document("<w:p><w:r><w:t>words</w:t></w:r></w:p>").as_bytes())]);
     let record = |zip: &[u8]| zip.windows(4).position(|w| w == 0x0201_4b50u32.to_le_bytes()).unwrap();
     let mut encrypted = words();
@@ -606,11 +606,16 @@ fn malformed_docx_fails_cleanly() {
     method[at + 10..at + 12].copy_from_slice(&99u16.to_le_bytes());
     let e = place(&mut s, "a.docx", &method).unwrap_err();
     assert!(e.contains("uses compression method 99"), "{e}");
-    let mut zip64 = words();
-    let end = zip64.len() - 22;
-    zip64[end + 10..end + 12].copy_from_slice(&0xFFFFu16.to_le_bytes());
+    // A package whose sizes, offsets and file count are in ZIP64 records is placed; one whose locator, which ends
+    // where the 22-byte end record starts, gives another offset is damaged.
+    let mut zip64 = crate::cmd::fileio::zip::with_zip64_records(&words(), 0).unwrap();
+    let mut other = session();
+    let r = place(&mut other, "a.docx", &zip64).unwrap();
+    assert_eq!(placed(&other, &r).0, "words");
+    let locator = zip64.len() - 22 - 20;
+    zip64[locator + 8] ^= 1;
     let e = place(&mut s, "a.docx", &zip64).unwrap_err();
-    assert!(e.contains("uses ZIP64 records"), "{e}");
+    assert!(e.contains("package is damaged"), "{e}");
     // One paragraph more than placed type takes.
     let e = place(&mut s, "a.docx", &store(&[("word/document.xml", document(&"<w:p/>".repeat(100_001)).as_bytes())])).unwrap_err();
     assert!(e.contains("too much text or formatting"), "{e}");
@@ -2922,10 +2927,15 @@ fn doc_property_runs_paragraphs_and_properties_read_are_limited() {
     }
     assert_eq!(s.doc().unwrap().history.undo.len(), 0, "failed places leave no undo step");
     // 270 character styles of 64,800 bytes of properties each: more than 16 MB, which a file that long
-    // may have.
+    // may have while there is the memory for them.
     let filler = prls(&[(0x0835, &[0])]).repeat(21_600);
     let styles = (0..270).map(|_| Some((2, 0x0FFF, vec![], filler.clone()))).collect();
-    place(&mut s, &Word97 { pieces: vec![("words\r", true)], styles, ..Word97::default() }).unwrap();
+    let styled = Word97 { pieces: vec![("words\r", true)], styles, ..Word97::default() };
+    let refused = with_free(Some(0), None, || place(&mut s, &styled)).unwrap_err();
+    assert_eq!(refused, SourceError::Memory.to_string());
+    assert_eq!(s.doc().unwrap().history.undo.len(), 0, "a refused place leaves no undo step");
+    with_free(Some(1 << 40), None, || place(&mut s, &styled)).unwrap();
+    assert_eq!(s.doc().unwrap().history.undo.len(), 1);
 }
 
 #[test]

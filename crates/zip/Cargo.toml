@@ -10,7 +10,8 @@ description = "VectorCraft's ZIP archives: files written stored or deflated, and
 workspace = true
 
 [features]
-# `entries`, which the tests of other crates check an archive with.
+# `entries`, which the tests of other crates check an archive with, and `with_zip64_records`, which
+# gives them an archive with 64-bit records.
 test-access = []
 
 [dependencies]

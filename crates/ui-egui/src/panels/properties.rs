@@ -47,6 +47,10 @@ pub struct PropertiesUi {
     pub(super) stroke_popover_open: bool,
     /// The Tool Options value being typed or scrubbed, not committed yet.
     tool_draft: Option<tool_section::ToolDraft>,
+    /// The values of the tool's option rows during an edit that has not ended.
+    rows_draft: Option<tool_rows::RowsDraft>,
+    /// What the tool's option rows remember beside the saved options.
+    remembered: tool_rows::Remembered,
 }
 
 impl PropertiesUi {
@@ -54,6 +58,7 @@ impl PropertiesUi {
     pub(crate) fn memo_pending(&self) -> bool {
         self.focus_selection.is_some()
             || self.tool_draft.is_some()
+            || self.rows_draft.is_some()
             || self.global_edit_open
             || self.more_options_open
             || self.grid_options_open
@@ -709,6 +714,7 @@ mod document_sections;
 mod grid_options;
 mod object_sections;
 mod selection_sections;
+mod tool_rows;
 mod tool_section;
 mod transform_section;
 mod type_sections;
@@ -716,10 +722,12 @@ mod type_sections;
 pub(crate) use appearance_section::{GlobalEditKey, global_edit_popover};
 pub(crate) use artboard_sections::{ArtboardSizeChoice, artboard_presets, artboard_size_controls, artboard_size_row};
 pub(crate) use object_sections::objects_on_path_detachable;
+#[cfg(any(test, feature = "testing"))]
+pub(crate) use tool_section::commit_tool_draft;
 pub use tool_section::install_tool_draft_input;
 #[cfg(any(test, feature = "testing"))]
 pub(crate) use tool_section::note_routed_text_input;
-pub(crate) use tool_section::{commit_tool_draft, drop_unshown_tool_draft};
+pub(crate) use tool_section::{commit_tool_draft_on_press, drop_unshown_tool_draft};
 pub use transform_section::transform_section;
 pub(crate) use type_sections::focus_off_canvas;
 pub use type_sections::type_sections;

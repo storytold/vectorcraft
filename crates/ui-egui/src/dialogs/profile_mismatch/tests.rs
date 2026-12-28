@@ -243,6 +243,41 @@ fn an_image_file_without_a_profile_asks_about_it(app: &mut VectorcraftApp) {
     assert!(only_png(app).1, "the image has the profile too");
 }
 
+/// The options of Text Import Options are remembered once the text file has opened: not when the question
+/// about its missing profile is canceled, for a file held in memory and for a larger one left on disk. The box
+/// for a missing profile is on.
+fn text_options_are_remembered_once_the_question_is_answered() {
+    use crate::dialogs::text_import::{KIND, test_support as text};
+
+    let folder = vectorcraft_testkit::TempDir::new("text-options-after-question");
+    let app = &mut app();
+    app.services.read = Some(Box::new(|p: &str| std::fs::read(p).map_err(|e| e.to_string())));
+    app.services.open_source = Some(Box::new(|p| vectorcraft_doc::source::OpenFile::open(std::path::Path::new(p))));
+    for (name, len) in [("small.txt", 5), ("large.txt", crate::placing::MAX_HELD as usize + 1)] {
+        let path = folder.join(name);
+        std::fs::write(&path, "words\n".repeat(len / 6 + 1)).unwrap();
+        let last = json!({ "removeLineReturns": false });
+        app.ui.text_import = last.clone();
+        for answered in [false, true] {
+            let docs = app.session.documents().len();
+            crate::io::open_file(app, &path.to_string_lossy(), false).unwrap();
+            text::set(app, KIND, "removeLineReturns", json!(true));
+            text::confirm(app, KIND).unwrap();
+            pump(app);
+            let id = open_id::<ProfileMismatchDialog>(app);
+            assert_eq!(app.ui.text_import, last, "{name}: still asking");
+            if answered {
+                answer_ok(app, id);
+                assert_eq!(app.ui.text_import["removeLineReturns"], true, "{name}");
+            } else {
+                answer_cancel(app, id);
+                assert_eq!(app.ui.text_import, last, "{name}: canceled");
+            }
+            assert_eq!(app.session.documents().len(), docs + usize::from(answered), "{name}");
+        }
+    }
+}
+
 /// The linked files of a document asked about under automation roots, and confirmed outside them,
 /// are read under those roots, apart from where the document is installed: of two linked files
 /// changed since the save, the one inside the roots updates, and the one outside keeps the picture
@@ -844,6 +879,7 @@ fn opening_and_pasting_ask_about_profiles() {
     // Missing Profiles: Ask When Opening, and a profile the list doesn't offer.
     app.run("edit.colorSettings", json!({"askMismatchOpen": false, "askMissingOpen": true, "rgbPolicy": "preserveEmbedded"})).unwrap();
     an_image_file_without_a_profile_asks_about_it(&mut app);
+    text_options_are_remembered_once_the_question_is_answered();
     crate::io::open_bytes(&mut app, "plain.vectorcraft", &plain, None).unwrap();
     let id = open_id::<ProfileMismatchDialog>(&app);
     assert_eq!(fields(&app, id)["action"], "leaveAsIs");

@@ -1163,6 +1163,141 @@ fn review_playback_rejects_malformed_outer_options_before_saving() {
     }
 }
 
+/// An app whose first action draws a rectangle that it does not select, picks it, moves it 40 pt and
+/// moves it again, recorded from the panel → (the app, the object selected before the recording).
+fn app_that_records_a_pick_of_new_art() -> (VectorcraftApp, u64) {
+    let (mut app, _, [first, _]) = app_with_two_rectangles();
+    app.ui.actions.replace(ActionList::new());
+    push_set(&mut app, "Test", vec![]);
+    app.run(START_RECORDING, json!({"set": 0})).unwrap();
+    let drawn = app.run("shape.rectangle", json!({"x": 50, "y": 50, "width": 20, "height": 20, "select": false})).unwrap()["id"].clone();
+    app.run("select.set", json!({"ids": [drawn]})).unwrap();
+    app.run("object.move", json!({"dx": 40, "dy": 0})).unwrap();
+    app.run("object.move", json!({"ids": [drawn], "dx": 5, "dy": 0})).unwrap();
+    app.run(STOP_RECORDING, json!({})).unwrap();
+    assert_eq!(set_actions(&app, 0)[0].steps.len(), 4);
+    app.run("select.set", json!({"ids": [first]})).unwrap();
+    (app, first)
+}
+
+/// The left edge of each object of the first layer, in stacking order.
+fn lefts(app: &VectorcraftApp) -> Vec<f64> {
+    let doc = &app.session.active().unwrap().doc;
+    doc.layers[0].children().unwrap().iter().map(|node| node.geometric_bounds().unwrap().x0).collect()
+}
+
+#[test]
+fn a_recorded_pick_of_new_art_plays_on_the_new_art_at_each_speed() {
+    for speed in [PlaybackSpeed::Accelerated, PlaybackSpeed::Step, PlaybackSpeed::Pause] {
+        let (mut app, _) = app_that_records_a_pick_of_new_art();
+        let before = lefts(&app);
+        app.ui.action_playback = PlaybackOptions { speed, seconds: 1 };
+        play(&mut app, 0, 0).unwrap();
+        let mut now = 0.0;
+        while app.ui.action_playing.is_some() && now < 20.0 {
+            now += 2.0;
+            frame(&mut app, now);
+        }
+        assert!(app.ui.action_playing.is_none(), "{speed:?}: {}", app.ui.status);
+        assert_eq!(lefts(&app), [before, vec![95.0]].concat(), "{speed:?}: only the art of this run moved");
+    }
+}
+
+/// The step's dialog keeps its references, and playback goes on from it with the art made before.
+#[test]
+fn a_step_confirmed_in_its_dialog_acts_on_the_new_art() {
+    use craft::ui::patterns::form_dialogs::HostedParamDialog;
+
+    let (mut app, _) = app_that_records_a_pick_of_new_art();
+    let before = lefts(&app);
+    for step in [2, 3] {
+        app.run(STEP_DIALOGS, json!({"set": 0, "action": 0, "step": step, "dialog": true})).unwrap();
+    }
+    play(&mut app, 0, 0).unwrap();
+    confirm_dialog::<HostedParamDialog>(&mut app).unwrap();
+    // The dialog of the next step opens in the frame after the one that closes this step's.
+    assert_eq!(frame(&mut app, 0.0), None, "the playback waits at the next dialog");
+    confirm_dialog::<HostedParamDialog>(&mut app).unwrap();
+    assert!(app.ui.action_playing.is_none(), "{}", app.ui.status);
+    assert_eq!(lefts(&app), [before, vec![95.0]].concat());
+}
+
+/// Steps keep their references as they move in the action and between a set and its file. A step
+/// whose art is not made, since that step is off or plays later, ends the playback with nothing
+/// changed.
+#[test]
+fn a_recorded_pick_of_new_art_follows_moved_steps_and_reports_a_step_that_is_off() {
+    let (mut app, _) = app_that_records_a_pick_of_new_art();
+    app.ui.actions = ActionList::from_file(app.ui.actions.to_file());
+    let before = lefts(&app);
+    app.ui.actions.insert_step(first_action(&app), 0, ActionStep::new("object.move", json!({"dx": 0, "dy": 3}))).unwrap();
+    app.run(MOVE_STEP, json!({"set": 0, "action": 0, "step": 4, "before": 2})).unwrap();
+    play(&mut app, 0, 0).unwrap();
+    let after = [before, vec![95.0]].concat();
+    assert_eq!(lefts(&app), after);
+
+    for speed in [PlaybackSpeed::Accelerated, PlaybackSpeed::Step] {
+        app.ui.action_playback.speed = speed;
+        app.run(INCLUDE_STEPS, json!({"set": 0, "action": 0, "step": 1, "included": false})).unwrap();
+        let error = play(&mut app, 0, 0).err().unwrap_or_else(|| {
+            play_out(&mut app);
+            app.ui.status.clone()
+        });
+        assert!(error.contains("a step that did not run before it"), "{speed:?}: {error}");
+        assert_eq!(lefts(&app), after, "{speed:?}: no other art moved");
+    }
+}
+
+/// The steps after the original go on acting on its art, and a step in the copied batch acts on the
+/// art of the copy.
+#[test]
+fn duplicating_a_batch_step_keeps_the_original_art_and_relinks_the_copy() {
+    use craft::automation::ui::actions::{ActionSelection, ActionsPanelCommands};
+    use craft::keymap::CommandRef;
+
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+    let rectangle = |x, mark: &str| json!({"x": x, "y": 10, "width": 20, "height": 20, "select": false, "madeArt": [mark]});
+    let batch = json!({"madeArt": ["outer"], "commands": [
+        {"command": "shape.rectangle", "params": rectangle(50, "nested")},
+        {"command": "shape.rectangle", "params": rectangle(100, "+nested")},
+        {"command": "object.move", "params": {"ids": [0, 0], "dx": 5, "dy": 0, "pickedArt": {"/ids/0": "nested:1/2", "/ids/1": "copy-1:0/1"}}}
+    ]});
+    let steps = [
+        ("shape.rectangle", rectangle(10, "copy-1")),
+        ("command.batch", batch),
+        ("object.move", json!({"ids": [0, 0], "dx": 40, "dy": 0, "pickedArt": {"/ids/0": "outer:0/2", "/ids/1": "nested:1/2"}})),
+    ];
+    app.ui.actions.replace(ActionList::new());
+    push_set(&mut app, "Test", vec![action("Move", &steps)]);
+    app.ui.actions_panel.selected = Some(ActionSelection::Step(first_action(&app), 1));
+    app.run(&CommandRef::from(ActionsPanelCommands::Duplicate).id, json!({})).unwrap();
+
+    play(&mut app, 0, 0).unwrap();
+    assert_eq!(lefts(&app), [20.0, 90.0, 145.0, 50.0, 105.0]);
+}
+
+/// An action recorded while another plays holds that one's steps in batches, which play on new art
+/// too, also when a later step names the art of a batch.
+#[test]
+fn a_recorded_playback_of_new_art_plays_on_the_new_art() {
+    let (mut app, _) = app_that_records_a_pick_of_new_art();
+    app.run(START_RECORDING, json!({"set": 0})).unwrap();
+    play(&mut app, 0, 0).unwrap();
+    let new = app.session.active().unwrap().selection.objects[0].0;
+    app.run("object.move", json!({"ids": [new], "dx": 100, "dy": 0})).unwrap();
+    app.run(STOP_RECORDING, json!({})).unwrap();
+    let before = lefts(&app);
+    assert_eq!(before.last(), Some(&195.0));
+    for speed in [PlaybackSpeed::Accelerated, PlaybackSpeed::Step] {
+        app.ui.action_playback.speed = speed;
+        let before = lefts(&app);
+        play(&mut app, 0, 1).unwrap();
+        play_out(&mut app);
+        assert_eq!(lefts(&app), [before, vec![195.0]].concat(), "{speed:?}");
+    }
+}
+
 /// Flattening a recorded batch must retain malformed step flags for preflight.
 #[test]
 fn malformed_step_options_survive_restrictive_batch_options() {

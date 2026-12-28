@@ -5,13 +5,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use craft_geom::{Anchor, CubicBez, ParamCurve, PathData, Point};
+use craft_geom::{Anchor, CubicBez, ParamCurve, PathData, PathSeg, Point};
 use craft_pathops::addons::pathtools::COINCIDENCE;
 use serde_json::{Value, json};
 use vectorcraft_doc::hit::walk_drawn;
 use vectorcraft_doc::{AnchorRef, Document, Node, NodeId, NodeKind, SegmentRef, Selection};
 
-use crate::direct::{HandleRef, Masks, anchor_picked, in_selection, in_selection_all};
+use crate::direct::{HandleRef, Masks, PickedHandles, anchor_picked, in_selection, in_selection_all};
 use crate::{Action, Mods, ToolContext, drawn};
 
 /// The Shared Points tool's id.
@@ -201,26 +201,32 @@ fn side(a: &Anchor, out: bool) -> (bool, Point) {
 /// The direction handles of other anchors that are the same as one of `handles`: both the anchors and
 /// the ends of the handles are at one place. The paths can run either way, so the outgoing handle of one
 /// can be the incoming handle of another. Of an anchor with both handles at one place, it is the handle
-/// on the same side.
-pub(crate) fn handles_with(cx: &ToolContext, handles: &[(NodeId, HandleRef)]) -> Vec<(NodeId, HandleRef)> {
+/// on the same side. A handle on its own anchor has no length to find it by: only one of `picked` takes part.
+/// Anchors that a clipping mask hides are left out ([`Masks`]).
+pub(crate) fn handles_with(cx: &ToolContext, handles: &[(NodeId, HandleRef)], picked: &PickedHandles) -> Vec<(NodeId, HandleRef)> {
+    let is_picked = |id: NodeId, handle: &HandleRef| picked.get(&id).is_some_and(|set| set.contains(handle));
     let end = |&(id, (si, ai, out)): &(NodeId, HandleRef)| {
         let a = drawn::anchor(cx.doc, id, si, ai).filter(|_| applies(cx, id))?;
         let (has, end) = side(&a, out);
-        has.then_some((end, (a.p, out)))
+        (has || is_picked(id, &(si, ai, out))).then_some((end, (a.p, out)))
     };
+    let masks = Masks::new(cx);
     let index = PointIndex::new(handles.iter().filter_map(end).collect());
     let mut found = vec![];
     if index.0.is_empty() {
         return found;
     }
     walk_sharing(cx, |id, path| {
+        let shows = masks.show(id);
         for (si, ai, a) in path.anchors() {
             let one_place = a.h_in.distance(a.h_out) <= COINCIDENCE;
             for out in [false, true] {
                 let (has, end) = side(a, out);
-                let same = |(at, of_out): &(Point, bool)| at.distance(a.p) <= COINCIDENCE && (!one_place || *of_out == out);
-                if has && index.all_within(end, COINCIDENCE).any(same) && !handles.contains(&(id, (si, ai, out))) {
-                    found.push((id, (si, ai, out)));
+                let handle = (si, ai, out);
+                let on_anchor = !has && is_picked(id, &handle);
+                let same = |(at, of_out): &(Point, bool)| at.distance(a.p) <= COINCIDENCE && (on_anchor || !one_place || *of_out == out);
+                if (has || on_anchor) && index.all_within(end, COINCIDENCE).any(same) && !handles.contains(&(id, handle)) && shows(a.p) {
+                    found.push((id, handle));
                 }
             }
         }
@@ -368,8 +374,23 @@ fn visible_anchors_with(cx: &ToolContext, masks: &Masks<'_, '_>, id: NodeId, anc
     joined
 }
 
+/// Whether clipping masks show a stretch of both the segment `s` and segment `segment` of path `id`, which it lies on.
+fn shows_on(cx: &ToolContext, masks: &Masks<'_, '_>, (id, subpath, segment): (NodeId, usize, usize), s: &SharedSegment) -> bool {
+    let curve = |id: NodeId, si: usize, seg: usize| drawn::subpath(cx.doc, id, si).filter(|sp| seg < sp.segment_count()).map(|sp| sp.segment(seg));
+    let Some((under, own)) = curve(id, subpath, segment).zip(curve(s.id, s.subpath, s.segment)) else { return false };
+    let shown = |id: NodeId, c: CubicBez| masks.around(id).map_or_else(|| vec![(0.0, 1.0)], |clips| clips.shown_ranges(&PathSeg::Cubic(c)));
+    let under_shown = shown(id, under);
+    let on_shown = |(from, to): (f64, f64)| {
+        let (first, last) = if s.reversed { (1.0 - to, 1.0 - from) } else { (from, to) };
+        under_shown.iter().any(|&(start, end)| {
+            if s.partly { overlaps((under.eval(start), under.eval(end)), (own.eval(from), own.eval(to))) } else { first.max(start) < last.min(end) }
+        })
+    };
+    shown(s.id, own).into_iter().any(on_shown)
+}
+
 /// Find the nearest visible anchor or, failing that, segment within `tol` and its shared set.
-/// Fills do not block hits. Clipping masks hide anchors and limit segment hits.
+/// Fills do not block hits. Clipping masks hide anchors and segments and limit segment hits.
 pub fn set_at(cx: &ToolContext, p: Point, tol: f64) -> Option<SharedSet> {
     let mut paths = vec![];
     let mut nearest: Option<(f64, NodeId, AnchorRef)> = None;
@@ -394,8 +415,9 @@ pub fn set_at(cx: &ToolContext, p: Point, tol: f64) -> Option<SharedSet> {
     }
     // Of two edges as near, the one in front.
     let hit = crate::draw2::nearest_segment(cx, paths.into_iter().rev(), p, tol, |_, _| true)?;
+    let pressed = (hit.id, hit.subpath, hit.segment);
     let mut segments = BTreeMap::from([(hit.id, BTreeSet::from([(hit.subpath, hit.segment)]))]);
-    for s in segments_with(cx, hit.id, (hit.subpath, hit.segment)) {
+    for s in segments_with(cx, hit.id, (hit.subpath, hit.segment)).into_iter().filter(|s| shows_on(cx, &masks, pressed, s)) {
         segments.entry(s.id).or_default().insert((s.subpath, s.segment));
     }
     Some(SharedSet::Segments(segments))
