@@ -1028,6 +1028,8 @@ fn boundary_later_effects(n: &Node) -> Option<crate::raster::LaterGroups> {
 thread_local! {
     /// Are the strokes that become filled paths marked ([`MarkedStrokes`])?
     static MARKED_STROKES: Cell<bool> = const { Cell::new(false) };
+    /// Are only outlined character strokes marked ([`MarkedCharacterStrokes`])?
+    static MARKED_CHARACTER_STROKES: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Should a stroke that becomes a filled path be marked now ([`MarkedStrokes`])?
@@ -1049,6 +1051,30 @@ impl MarkedStrokes {
 impl Drop for MarkedStrokes {
     fn drop(&mut self) {
         MARKED_STROKES.set(self.0);
+    }
+}
+
+fn marks_character_strokes() -> bool {
+    marks_strokes() || MARKED_CHARACTER_STROKES.get()
+}
+
+/// Mark outlined character strokes for symbol row effects without changing how live art is
+/// evaluated. An enclosing stroke-marking scope keeps ownership of its marks.
+struct MarkedCharacterStrokes;
+
+impl MarkedCharacterStrokes {
+    fn for_instance(n: &Node) -> Option<Self> {
+        (!marks_character_strokes() && matches!(n.kind, NodeKind::SymbolInstance { .. }) && (has_item_geometry(n) || has_instance_row_raster(n)))
+            .then(|| {
+                MARKED_CHARACTER_STROKES.set(true);
+                Self
+            })
+    }
+}
+
+impl Drop for MarkedCharacterStrokes {
+    fn drop(&mut self) {
+        MARKED_CHARACTER_STROKES.set(false);
     }
 }
 
@@ -2928,7 +2954,7 @@ fn dress_run_piece((piece, stroke): (&mut Node, &mut Option<Node>), rows: &Insta
     // receives the effects of the original stroke row.
     if let Some(stroke) = stroke {
         keep_source(stroke, None, true);
-        if print || marks_strokes() {
+        if print || marks_character_strokes() {
             stroke.extras_mut().outlined_text_stroke = true;
         }
         for item in stroke.appearance.items.iter_mut().filter(|item| crate::paints(item)) {
@@ -3570,8 +3596,9 @@ fn outlined_art(
     let reshaped_instance = matches!(n.kind, NodeKind::SymbolInstance { .. }) && !geometry_effects(n).is_empty();
     // Held until the effects of what `n` holds are applied, those the boundary's effects follow included.
     let _total = if reshaped_instance { crate::group::PlacedTotal::enter() } else { live_total(n) };
-    // Whether that art has marks for the effects of the instance's stroke ([`MarkedStrokes`]).
-    let mut marked = false;
+    let marked_type = MarkedCharacterStrokes::for_instance(n);
+    // Whether evaluating the live members marked their strokes ([`MarkedStrokes`]).
+    let mut marked_live = false;
     let mut art = match &n.kind {
         NodeKind::Text(_) => match symbol_art {
             Some(outlines) => {
@@ -3587,7 +3614,7 @@ fn outlined_art(
         NodeKind::SymbolInstance { symbol, xf } => {
             let mut art = Node::group(n.id, vec![Arc::new(placed_art_of(symbols, symbol, symbol_art?, *xf)?)]);
             if reshaped_instance {
-                marked = live_members_as_art((symbols, paint_doc), n, &mut art, outline, (nodes, shown, reserve));
+                marked_live = live_members_as_art((symbols, paint_doc), n, &mut art, outline, (nodes, shown, reserve));
             }
             art
         }
@@ -3618,11 +3645,11 @@ fn outlined_art(
     if matches!(n.kind, NodeKind::SymbolInstance { .. }) {
         // The instance's own geometry effects reshape what the symbol's members draw.
         if reshaped_instance {
-            let _marked = marked.then(MarkedStrokes::enter);
+            let _marked = marked_live.then(MarkedStrokes::enter);
             crate::group::instance_members_as_drawn(paint_doc, n, &mut art);
         }
         add_instance_row_effects(symbols, n, &mut art);
-        if marked {
+        if marked_type.is_some() || (marked_live && !marks_character_strokes()) {
             // Expand Appearance can make this art objects of the document, which does not save the mark.
             unmark_strokes(&mut art);
         }
