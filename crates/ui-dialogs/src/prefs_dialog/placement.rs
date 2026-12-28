@@ -282,6 +282,7 @@ pub const PREF_PLACEMENT: &[Page] = &[
             section(
                 "Panels and Tools",
                 &[
+                    "panelDividers",
                     "autoCollapseIconPanels",
                     "toolGroupLabels",
                     "toolStripsInRow",
@@ -369,6 +370,7 @@ const SYNONYMS: &[(&str, &str)] = &[
     ("saveToFileInterval", "autosave"),
     ("uiBrightness", "theme dark light"),
     ("uiColorScheme", "theme"),
+    ("panelDividers", "separator line section"),
     ("renderThreads", "CPU cores"),
     (super::controls::AUTO_THREADS_KEY, "CPU cores"),
     ("interfaceLanguage", "locale"),
