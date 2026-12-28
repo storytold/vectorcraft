@@ -3924,7 +3924,9 @@ The editing copy of a CMYK document, in a PDF-compatible `.ai` file and in an EP
 CMYK, converted through the document's color settings: fills and strokes, type, gradient stops, mesh points and the colors of
 drop shadows and glows. Fills, strokes and type linked to a global or spot swatch and gradient stops linked to a spot one
 keep the link, and the swatch's own RGB or Lab color is written beside its CMYK equivalent. The document that the file
-also carries keeps the colors as they are, and VectorCraft opens that one.
+also carries keeps the colors as they are, and VectorCraft opens that one. If native serialization fails, EPS export writes
+the visible artwork with a warning and omits the native document, even with `includeLinkedFiles` or `editableEps`. That EPS
+cannot reopen as the original document.
 
 An Illustrator EPS (version 9 on) or `.ai` file opens from the editing data it carries (after the EPS page; in the
 `.ai` file's PDF private data): layers and sublayers (name, order, visibility, lock, printing, preview, dimming,
@@ -22452,8 +22454,8 @@ with a warning. Points, leaders and multilines past 4,000,000 path points in all
 any path that would take all the art past 4,000,000 path points. These limits are VectorCraft's own. Those on a drawing's
 dashes, clipping steps, measured text, objects and path points in all hold for each 64 MB of its DXF, that of the
 drawings it references included, so a larger drawing gets them once for each 64 MB; in the web app they hold for the
-whole drawing. A drawing of more than 64 MB that needs more memory than is free is refused with an error. A document with more than 4,194,304 objects or 33,554,432
-anchors can't be saved as a VectorCraft file, which holds no more: a drawing that brings more gives a warning, and the save gives an error. A block shows the text of
+whole drawing. A drawing of more than 64 MB that needs more memory than is free is refused with an error. Native saves allow up to 4,194,304 objects and 33,554,432 anchors on desktop, and 524,288 objects and
+4,194,304 anchors in the web app. An import that exceeds either limit gives a warning. A native save above either limit returns an error. A block shows the text of
 its constant attributes, and an insert's attribute that repeats one shown there adds nothing. The drawing's `$ATTMODE` says which
 attributes show, in the drawings it references too: 0 none, 1 the ones that are not invisible, 2 all. An attribute of
 an insert or multileader is left out when its layer is off or frozen, unless the insert or multileader is on that layer
@@ -22472,8 +22474,9 @@ unit to the host's, as a symbol named after the reference; its layers, linetypes
 `<reference>|<name>` (its linetypes, text styles and blocks replace copies the host saved), and its dashes keep its own `$LTSCALE`. Its layer `0` is not
 renamed: art on it takes the layer of the insert that places the reference. References nest up to
 8 deep, and the blocks of each referenced drawing nest up to 8 deep within it, as the imported drawing's do; a reference back to a drawing that holds it (by any path to that file), and an overlay inside a referenced
-drawing, are not followed. One import reads at most 64 referenced drawings and 256 MB of them, or an eighth of the free memory where that is more and is known, and looks for at most 256 references at their stored paths, found or not
-(VectorCraft's own limits; a path `xrefPaths` gives is read past the 256 lookups, within the others). A reference that isn't found, is too large or can't be read is left out with a warning naming
+drawing, are not followed. One import reads at most 64 referenced drawings and looks for at most 256 references at their stored paths, found or not.
+For each next file, the byte allowance is the larger of the remaining 256 MiB and one eighth of current free memory after reserving 512 MiB.
+When free memory is unknown or in the web app, only the remaining fixed allowance applies. A path given in `xrefPaths` does not count toward the lookup limit. A reference that isn't found, is too large or can't be read is left out with a warning naming
 it, and the DXF Import Options dialog lists it with Locate…. A drawing placed by the user shows its warnings in the status bar ("Placed with 2 notes: …", each warning in the
 message's hover), and a drawing with no art left to place names the warnings in its error. `dxf.xrefPaths: {name: path}` reads a reference (by its name, `Plan|Doors` for one nested in `Plan`) from another
 file, a relative path from the working folder. `document.dxfInfo` lists `xrefs: [{name, path, found, checked}]`, `found`

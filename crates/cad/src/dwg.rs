@@ -109,7 +109,7 @@ pub(crate) const CONVERTED: u64 = 400;
 /// The error of a drawing that needs more memory than there is.
 pub(crate) const NO_MEMORY: &str = "there is not enough memory to open the drawing";
 /// The error of a drawing whose DXF does not fit on the disk of the temporary files.
-const NO_DISK: &str = "there is not enough free disk space to open the drawing: free some on the disk that holds the temporary files";
+pub(crate) const NO_DISK: &str = "there is not enough free disk space to open the drawing: free some on the disk that holds the temporary files";
 
 /// Is `bytes` a DWG drawing (an `AC10nn` or `AD10nn` version code first)?
 pub fn is_dwg(bytes: &[u8]) -> bool {
@@ -594,6 +594,38 @@ mod tests {
             });
             assert_eq!(read.get(), KEY_STEP as u64);
         }
+    }
+
+    /// A held conversion can be reused under low memory only by a drawing with matching bytes.
+    #[cfg(unix)]
+    #[test]
+    fn an_oversized_drawing_reuses_only_its_held_conversion() {
+        use vectorcraft_doc::source::{OpenFile, with_free};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("held.dwg");
+        std::fs::write(&path, b"AC1015 held").unwrap();
+        let len = StreamLimits::default().max_dwg_bytes + 1;
+        std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_len(len).unwrap();
+        let file = OpenFile::open(&path).unwrap();
+        let source = Source::File(&file);
+        let mut dxf = Rendition::new();
+        std::io::Write::write_all(&mut dxf, b"0\nEOF\n").unwrap();
+        let converted = Arc::new(Converted { dxf, notes: vec![] });
+        let key = key_in(&KEPT, source).unwrap();
+        KEPT.lock().unwrap_or_else(PoisonError::into_inner).hold(key, &converted);
+        let held = Held { _converted: converted };
+
+        with_free(Some(0), None, || {
+            let reused = hold_from(source).unwrap();
+            assert!(reused.same(&held));
+
+            use std::io::Write;
+            std::fs::OpenOptions::new().write(true).open(&path).unwrap().write_all(b"AC1015 else").unwrap();
+            let other = OpenFile::open(&path).unwrap();
+            assert_eq!(other.len(), len);
+            assert_eq!(to_dxf(Source::File(&other)).unwrap_err(), NO_MEMORY);
+        });
     }
 
     /// A limit that follows the memory is one whose error names the memory; a fixed one says that the

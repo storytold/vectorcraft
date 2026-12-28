@@ -14,7 +14,7 @@ use super::ImportOptions;
 use super::parts::{Parts, Room, Want};
 use super::reader::Drawing;
 use crate::MAX_NEST;
-use crate::dwg::NO_MEMORY;
+use crate::dwg::{NO_DISK, NO_MEMORY};
 
 /// The most referenced drawings one import reads.
 pub const MAX_XREF_FILES: usize = 64;
@@ -32,6 +32,8 @@ pub const MAX_XREF_NAME: usize = 512;
 const NESTED: &str = "external references nested more than 8 deep, or naming a drawing that holds them, are left out";
 const TOO_MANY: &str = "external references past 64 drawings are left out";
 const TOO_MANY_LOOKUPS: &str = "external references past the first 256 looked for are left out";
+/// The warning cause for a reference that exceeds available memory.
+const XREF_MEMORY: &str = "needs more memory than is free";
 const LONG_NAME: &str = "external references whose full names are longer than 512 bytes are left out";
 
 /// What [`Xrefs::read`] found at a path.
@@ -207,7 +209,7 @@ impl<'o, 'r> Loader<'o, 'r> {
                 XrefFile::Read { path, bytes } => (path, bytes),
                 // Listed with the missing ones, so that a smaller drawing can be given for it.
                 XrefFile::TooLarge { .. } => {
-                    let past = if known_free_memory().is_some() { "needs more memory than is free" } else { "is past the 256 MB allowance" };
+                    let past = if known_free_memory().is_some() { XREF_MEMORY } else { "is past the 256 MB allowance" };
                     self.warn(format!("the external reference `{full}` ({stored}) {past}: it is left out"));
                     self.missing.push(Xref { name: full, path: listed });
                     continue;
@@ -227,7 +229,11 @@ impl<'o, 'r> Loader<'o, 'r> {
                 continue;
             }
             let read = Parts::read(Source::Borrowed(&bytes), Room::default(), Want::Whole);
-            let past_memory = read.as_ref().is_err_and(|why| why == NO_MEMORY);
+            let (separator, why) = match read.as_ref().err().map(String::as_str) {
+                Some(NO_MEMORY) => (" ", XREF_MEMORY),
+                Some(NO_DISK) => (": ", NO_DISK),
+                _ => (" ", "isn't a drawing that can be read"),
+            };
             let read = read.ok().and_then(|parts| {
                 let inner = {
                     let d = Drawing::read(parts.document());
@@ -237,8 +243,7 @@ impl<'o, 'r> Loader<'o, 'r> {
                 inner.map(|inner| (parts.held, parts.notes, inner, dxf_bytes))
             });
             let Some((tags, notes, inner, dxf_bytes)) = read else {
-                let why = if past_memory { "needs more memory than is free" } else { "isn't a drawing that can be read" };
-                self.warn(format!("the external reference `{full}` ({stored}) {why}: it is left out"));
+                self.warn(format!("the external reference `{full}` ({stored}){separator}{why}: it is left out"));
                 self.missing.push(Xref { name: full, path: listed });
                 continue;
             };
@@ -285,4 +290,59 @@ fn unit_points(h: &super::reader::Header, inherited: Option<f64>) -> f64 {
     super::build::insunits_points(h.insunits).or(inherited).unwrap_or_else(|| {
         if h.measurement == Some(0) { vectorcraft_doc::Unit::Inches.points() } else { vectorcraft_doc::Unit::Millimeters.points() }
     })
+}
+
+/// Reference loader tests for memory allowances and conversion errors.
+#[cfg(all(test, not(target_family = "wasm")))]
+mod tests {
+    use super::*;
+    use vectorcraft_doc::source::with_free;
+
+    /// Loads one reference after charging the given number of bytes to the fixed allowance.
+    fn load_reference(bytes: &[u8], spent: u64) -> (usize, Vec<Xref>, Vec<String>) {
+        let options = ImportOptions::default();
+        let read = |path: &str, _: Option<&str>, max| {
+            if bytes.len() as u64 <= max {
+                XrefFile::Read { path: path.into(), bytes: bytes.to_vec() }
+            } else {
+                XrefFile::TooLarge { path: path.into() }
+            }
+        };
+        let xrefs = Xrefs { read: &read, ..Xrefs::none() };
+        let mut loader = Loader::new(&options, &xrefs);
+        loader.bytes = spent;
+        loader.load(vec![("PLAN".into(), "Plan".into(), Some("plan.dwg".into()), false)], None, None, "", 0);
+        (loader.files.len(), loader.missing, loader.warnings)
+    }
+
+    /// Free memory extends the fixed allowance for a read, and less memory leaves the reference out.
+    #[test]
+    fn a_reference_can_use_more_than_the_remaining_fixed_allowance() {
+        let bytes = b"0\nSECTION\n2\nENTITIES\n0\nENDSEC\n0\nEOF\n";
+        let free = SPARE_MEMORY + MEMORY_PER_BYTE * bytes.len() as u64;
+        let load = |free| with_free(Some(free), None, || load_reference(bytes, MAX_XREF_BYTES - 1));
+        let (loaded, missing, _) = load(free);
+        assert_eq!(loaded, 1);
+        assert!(missing.is_empty());
+
+        let (loaded, missing, warnings) = load(free - 1);
+        assert_eq!(loaded, 0);
+        assert_eq!(missing, [Xref { name: "Plan".into(), path: "plan.dwg".into() }]);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains(XREF_MEMORY), "{warnings:?}");
+    }
+
+    /// A referenced DWG that cannot write its temporary DXF reports the disk-space error.
+    #[cfg(not(all(target_os = "freebsd", target_arch = "aarch64")))]
+    #[test]
+    fn a_referenced_dwg_reports_full_temporary_storage() {
+        crate::dwg::allow_in_process();
+        let dxf = b"0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1018\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n0\nLINE\n8\nDiskTest\n10\n0\n20\n0\n11\n42\n21\n42\n0\nENDSEC\n0\nEOF\n";
+        let dwg = craft_dwg::dxf_to_dwg_as(dxf, "AC1018").unwrap();
+        let (loaded, missing, warnings) = with_free(None, Some(0), || crate::rendition::on_disk(|| load_reference(&dwg, 0)));
+        assert_eq!(loaded, 0);
+        assert_eq!(missing, [Xref { name: "Plan".into(), path: "plan.dwg".into() }]);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains(NO_DISK), "{warnings:?}");
+    }
 }

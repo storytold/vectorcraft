@@ -1,6 +1,5 @@
-//! A large file is read in chunks, and a format's limits hold for one chunk: [`Source::chunks`] gives the
-//! chunks, [`Chunks`] what the limits allow all of them together, and [`need_memory`] and [`need_disk`]
-//! the error of a computer without room for the next one.
+//! [`Source::chunks`] reads a file in chunks. Readers can use [`Chunks`] to scale selected limits
+//! by chunk count and [`need_memory`] and [`need_disk`] to check room for the next chunk.
 
 use std::borrow::Cow;
 use std::path::Path;
@@ -26,7 +25,7 @@ impl Default for Chunks {
 
 impl Chunks {
     /// The chunks of at most `limit` bytes that a file of `len` bytes is read in: at least one, and always
-    /// one in the web app, whose limits hold for the whole file.
+    /// one in the web app. A zero `limit` is treated as one byte on native builds.
     pub fn of(len: u64, limit: u64) -> Self {
         if cfg!(target_family = "wasm") { Self::default() } else { Self(len.div_ceil(limit.max(1)).max(1)) }
     }
@@ -44,7 +43,7 @@ impl Chunks {
 
 impl<'a> Source<'a> {
     /// The file in chunks of `limit` bytes, the last one shorter. A chunk of a file on disk is read when it
-    /// is asked for; the iterator ends after an error, which a cancel gives too.
+    /// is asked for. A zero `limit` yields one-byte chunks. The iterator ends after an error or cancellation.
     pub fn chunks(self, limit: usize) -> impl Iterator<Item = Result<Cow<'a, [u8]>, SourceError>> {
         let limit = limit.max(1) as u64;
         let mut at = 0;
@@ -89,12 +88,11 @@ pub fn free_memory() -> Option<u64> {
     FREE.get().and_then(|read| read())
 }
 
-/// Fails with [`SourceError::Memory`] when `bytes` more, with [`SPARE_MEMORY`] beside them, don't fit in the
-/// free memory. Where the free memory isn't known, only a failed allocation says that it ran out.
+/// Requires known free memory for `bytes` and the [`SPARE_MEMORY`] reserve.
 pub fn need_memory(bytes: u64) -> Result<(), SourceError> {
     match free_memory() {
-        Some(free) if free < bytes.saturating_add(SPARE_MEMORY) => Err(SourceError::Memory),
-        _ => Ok(()),
+        Some(free) if free >= bytes.saturating_add(SPARE_MEMORY) => Ok(()),
+        _ => Err(SourceError::Memory),
     }
 }
 

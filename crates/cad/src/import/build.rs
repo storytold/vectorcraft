@@ -554,7 +554,10 @@ impl<'d, 'a> Build<'d, 'a> {
                         Self::has_room_for_more(&self.conv, self.held_cost)
                     })?;
                 }
-                self.add_art(&mut art, &block)?;
+                for records in block.chunks(HELD_BATCH) {
+                    self.add_art(&mut art, records)?;
+                    Self::has_room_for_more(&self.conv, self.held_cost)?;
+                }
             }
         }
         art.bounds = art.items.iter().fold(art.bounds, |acc, it| craft_geom::union_opt(acc, self.item_bounds(it, 0)));
@@ -600,7 +603,19 @@ impl<'d, 'a> Build<'d, 'a> {
     /// the drawing's own unit and at the scale asked for (fitting computes its own). With
     /// `fit_on_refusal`, a drawing that can't come in at that scale is fitted instead, and the reason
     /// is returned with it.
-    pub fn run(mut self, layout: &LayoutDef, parts: &Parts<'_>, (natural, ratio): (f64, f64), fit_on_refusal: bool) -> Result<Built, String> {
+    pub fn run(self, layout: &LayoutDef, parts: &Parts<'_>, scale: (f64, f64), fit_on_refusal: bool) -> Result<Built, String> {
+        self.run_with_save_budget(layout, parts, scale, fit_on_refusal, (MAX_READ_NODES, MAX_READ_ANCHORS))
+    }
+
+    /// Builds the layout and warns when the finished document exceeds the given save budget.
+    fn run_with_save_budget(
+        mut self,
+        layout: &LayoutDef,
+        parts: &Parts<'_>,
+        (natural, ratio): (f64, f64),
+        fit_on_refusal: bool,
+        (max_nodes, max_anchors): (usize, usize),
+    ) -> Result<Built, String> {
         if layout.block.is_some() {
             self.conv.points.leave_model_view();
         }
@@ -626,7 +641,7 @@ impl<'d, 'a> Build<'d, 'a> {
         if self.no_memory {
             return Err(NO_MEMORY.into());
         }
-        let check_save = self.conv.chunks != Chunks::default() || self.nodes >= MAX_READ_NODES / 2 || self.elements >= MAX_READ_ANCHORS / 2;
+        let check_save = self.conv.chunks != Chunks::default() || self.nodes >= max_nodes / 2 || self.elements >= max_anchors / 2;
         let Self { mut doc, conv, warnings: notes, .. } = self;
         if !layers.is_empty() {
             doc.layers = layers;
@@ -640,7 +655,7 @@ impl<'d, 'a> Build<'d, 'a> {
         warnings.extend(notes);
         if check_save {
             let (nodes, anchors) = doc.native_read_size();
-            if nodes > MAX_READ_NODES || anchors > MAX_READ_ANCHORS {
+            if nodes > max_nodes || anchors > max_anchors {
                 warnings.push(TOO_LARGE_TO_SAVE.into());
             }
         }
@@ -2306,7 +2321,22 @@ mod tests {
         build.elements = MAX_READ_ANCHORS + 1;
         let built = build.run(d.layout("model").unwrap(), &parts, (1.0, 1.0), false).unwrap();
         assert!(built.document.native_read_size().1 <= MAX_READ_ANCHORS);
-        assert!(!built.warnings.iter().any(|w| w == TOO_LARGE_TO_SAVE), "{:?}", built.warnings);
+        assert!(!built.warnings.contains(&TOO_LARGE_TO_SAVE.to_string()), "{:?}", built.warnings);
+    }
+
+    /// An import that exceeds the save budget still returns its artwork with a warning.
+    #[test]
+    fn an_oversized_finished_document_warns() {
+        use super::super::parts::{Room, Want};
+        use vectorcraft_doc::source::Source;
+
+        let bytes = b"0\nSECTION\n2\nENTITIES\n0\nLINE\n8\n0\n10\n0\n20\n0\n11\n10\n21\n10\n0\nENDSEC\n0\nEOF\n";
+        let parts = Parts::read(Source::Borrowed(bytes), Room::default(), Want::Art).unwrap();
+        let d = Drawing::read(parts.document());
+        let o = ImportOptions::default();
+        let built = Build::new(&d, &o).run_with_save_budget(d.layout("model").unwrap(), &parts, (1.0, 1.0), false, (MAX_READ_NODES, 1)).unwrap();
+        assert!(built.document.native_read_size().1 > 1);
+        assert!(built.warnings.contains(&TOO_LARGE_TO_SAVE.to_string()));
     }
 
     /// Two dashes and two dots: the group, its two paths and four pieces, in 8 path elements.

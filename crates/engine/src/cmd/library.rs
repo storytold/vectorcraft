@@ -1566,7 +1566,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
             let para = kind == Kind::ParaStyle;
             let attrs = super::textstyles::selected_style_attrs(s, para)?.ok_or_else(|| bad(C, "select some type first"))?;
             let patterns = super::clipboard::resources::pattern_resources(&s.doc()?.doc, if para { &attrs.chars } else { &attrs.attrs });
-            let data = patterns.map(|d| vectorcraft_format::base64_encode(&vectorcraft_format::save(&d, false))).unwrap_or_default();
+            let data = patterns.map(|d| encode_art(&d, C)).transpose()?.unwrap_or_default();
             Item::Style(para, attrs, data)
         }
         Kind::Text => {
@@ -1857,9 +1857,16 @@ fn stored_art(clip: &Clipboard, from: &[NodeId], mode: ColorMode, nothing: &str,
         Some(a) => a.rect = board,
         None => return Err(bad(cmd, "the graphic's document has no artboard")),
     }
+    let data = encode_art(&doc, cmd)?;
     let thumbnail = super::fileio::small_preview_png(&doc)?.map(|b| vectorcraft_format::base64_encode(&b)).unwrap_or_default();
-    let data = vectorcraft_format::base64_encode(&vectorcraft_format::save(&doc, false));
     Ok(StoredArt { bounds, data, thumbnail })
+}
+
+/// Serializes library artwork as base64-encoded native document data.
+fn encode_art(doc: &Document, cmd: &str) -> Result<String> {
+    let options = vectorcraft_format::SaveOptions { version: vectorcraft_format::version_for(doc), ..Default::default() };
+    let bytes = vectorcraft_format::save_with(doc, &options).map_err(|e| bad(cmd, e.to_string()))?;
+    Ok(vectorcraft_format::base64_encode(&bytes))
 }
 
 fn edit_graphic(s: &mut Session, p: &Value) -> Result<Value> {
@@ -2155,8 +2162,8 @@ fn pattern_item(d: &Document, name: &str, cmd: &str) -> Result<Item> {
     if !CanvasKind::Standard.contains_rect(r) {
         doc.canvas = CanvasKind::Infinite;
     }
+    let data = encode_art(&doc, cmd)?;
     let thumbnail = super::fileio::small_preview_png(&doc)?.map(|b| vectorcraft_format::base64_encode(&b)).unwrap_or_default();
-    let data = vectorcraft_format::base64_encode(&vectorcraft_format::save(&doc, false));
     Ok(Item::Pattern(LibraryPattern { name: name.to_string(), pattern: name.to_string(), data, thumbnail }, Box::new(doc)))
 }
 

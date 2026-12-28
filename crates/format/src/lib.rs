@@ -170,6 +170,8 @@ pub enum FormatError {
     TooBig,
     #[error("the document is too large to save compressed ({0}): save it with Use Compression off")]
     TooBigToCompress(String),
+    /// Compressed and uncompressed native saves return this before writing if the saved document
+    /// would exceed the native reader's object or anchor budget.
     #[error("the document has more objects or path points than a VectorCraft file can hold. Save it in another format or split it.")]
     TooMuchArt,
     #[error("can't encode the document: {0}")]

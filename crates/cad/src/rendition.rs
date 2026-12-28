@@ -93,9 +93,33 @@ enum Kept {
     File(Mutex<std::fs::File>),
 }
 
+#[cfg(all(test, not(target_family = "wasm")))]
+thread_local! {
+    /// Whether new renditions on this thread go straight to disk.
+    static FORCE_DISK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Sends renditions created by `f` to disk.
+#[cfg(all(test, not(any(target_family = "wasm", all(target_os = "freebsd", target_arch = "aarch64")))))]
+pub(crate) fn on_disk<T>(f: impl FnOnce() -> T) -> T {
+    /// Restores the previous rendition setting.
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            FORCE_DISK.set(self.0);
+        }
+    }
+    let _restore = Restore(FORCE_DISK.replace(true));
+    f()
+}
+
 impl Rendition {
     /// An empty one to write to.
     pub fn new() -> Self {
+        #[cfg(all(test, not(target_family = "wasm")))]
+        if FORCE_DISK.get() {
+            return Self::within(0);
+        }
         Self::within(IN_MEMORY)
     }
 

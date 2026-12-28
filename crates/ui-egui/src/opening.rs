@@ -141,9 +141,11 @@ struct Reading {
 /// What [`start_then`] runs once the file opens.
 pub(crate) type Then = Box<dyn FnOnce(&mut VectorcraftApp) + Send>;
 
-/// What reading a drawing before its import options hands back: the drawing, and its layouts and units with
-/// the conversion of a DWG kept for its dialog's reads, or why it can't be read.
-pub(crate) type Conversion = (Held, Result<(vectorcraft_cad::DxfInfo, Option<vectorcraft_cad::dwg::Held>), String>);
+/// The drawing's layouts and units, with its DWG conversion if it has one.
+type DrawingInfo = Result<(vectorcraft_cad::DxfInfo, Option<vectorcraft_cad::dwg::Held>), String>;
+
+/// The drawing and the result of reading it before its import options open.
+pub(crate) type Conversion = (Held, DrawingInfo);
 
 /// A DWG drawing being converted to DXF, or a large drawing being read from disk, off the UI thread before
 /// its import options open ([`convert_drawing`]).
@@ -441,7 +443,24 @@ pub(crate) fn continue_read(
 /// open once that is done ([`poll`], [`crate::dialogs::dxf_import::converted`]), to place it with the
 /// `file.place` params `place` in the document active now, where new art goes now and, with
 /// `replace`, in place of the object selected now, or else to open it.
-pub(crate) fn convert_drawing(app: &mut VectorcraftApp, name: &str, file: Held, (path, origin): (Option<String>, ReadOrigin), place: Option<Value>) {
+pub(crate) fn convert_drawing(app: &mut VectorcraftApp, name: &str, file: Held, origin: (Option<String>, ReadOrigin), place: Option<Value>) {
+    convert_drawing_with(app, name, file, origin, place, |file, converts| {
+        let held = converts.then(|| vectorcraft_cad::dwg::hold_from(file.source())).transpose()?;
+        let info = vectorcraft_cad::info_of(file.source())?;
+        file.source().finish().map_err(|e| e.to_string())?;
+        Ok((info, held))
+    });
+}
+
+/// Runs the drawing reader in a background job under the conversion's cancellation token.
+fn convert_drawing_with(
+    app: &mut VectorcraftApp,
+    name: &str,
+    file: Held,
+    (path, origin): (Option<String>, ReadOrigin),
+    place: Option<Value>,
+    read: impl FnOnce(&Held, bool) -> DrawingInfo + Send + 'static,
+) {
     let replace = place.as_ref().is_some_and(|p| p.get("replace").and_then(Value::as_bool) == Some(true));
     let placed_in = match place {
         Some(_) => app.session.doc().ok().map(|st| Placement {
@@ -465,15 +484,8 @@ pub(crate) fn convert_drawing(app: &mut VectorcraftApp, name: &str, file: Held, 
     app.jobs().spawn(
         "vectorcraft-dwg",
         Box::new(move || {
-            let read = || {
-                // Held first, so that reading its layouts reuses the one conversion.
-                let held = converts.then(|| vectorcraft_cad::dwg::hold_from(file.source())).transpose()?;
-                let info = vectorcraft_cad::info_of(file.source())?;
-                file.source().finish().map_err(|e| e.to_string())?;
-                Ok((info, held))
-            };
             let info = run
-                .run(|| cancel::scope(&stop, None, || vectorcraft_engine::guard::catch_panic(read)))
+                .run(|| cancel::scope(&stop, None, || vectorcraft_engine::guard::catch_panic(|| read(&file, converts))))
                 .unwrap_or_else(|msg| Err(format!("internal error: {msg} (please report this bug)")));
             let file = match file {
                 Held::Bytes(bytes) => Held::Bytes(trimmed(bytes)),

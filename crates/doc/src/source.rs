@@ -9,8 +9,8 @@
 //! fails when the file was changed, replaced or removed since it was opened: what was read may then
 //! mix two versions of it.
 //!
-//! A format's size and count limits hold for one chunk of a file ([`Chunks`]), so a file has no limit of
-//! its own: [`need_memory`] and [`need_disk`] tell a reader when the computer has no room for more.
+//! Readers can use [`Chunks`] to scale selected limits by chunk count. Format-specific and
+//! whole-file limits still apply. [`need_memory`] and [`need_disk`] check available room.
 
 use std::fs::{File, Metadata};
 use std::io::{self, Read};

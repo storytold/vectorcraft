@@ -8,6 +8,24 @@ use crate::*;
 
 include!("support/library.rs");
 
+/// A refused native save leaves both the library's artwork and its save count unchanged.
+#[test]
+fn oversized_artwork_is_not_added_to_a_library() {
+    let mut s = session();
+    run(&mut s, "library.create", json!({"name": "Brand"}));
+    let id = run(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20}))["id"].clone();
+    run(&mut s, "object.pattern.make", json!({"ids": [id], "name": "Dots", "edit": false}));
+    let saves = s.libraries.saves();
+    let too_much_art = vectorcraft_format::FormatError::TooMuchArt.to_string();
+    for params in [json!({"kind": "graphic", "ids": [id]}), json!({"kind": "fillPattern", "swatch": "Dots"})] {
+        let result = vectorcraft_format::with_save_node_budget(0, || s.execute("library.add", &params));
+        assert!(result.unwrap_err().to_string().contains(&too_much_art), "{params}");
+        let library = s.libraries.get("Brand").unwrap();
+        assert!(library.graphics.is_empty() && library.patterns.is_empty());
+        assert_eq!(s.libraries.saves(), saves);
+    }
+}
+
 /// Saving while a dialog previews a change writes the drawing without the preview, and writes nothing
 /// when that drawing has no unsaved changes.
 #[test]

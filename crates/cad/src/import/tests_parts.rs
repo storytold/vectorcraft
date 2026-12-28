@@ -215,6 +215,27 @@ fn the_copies_of_array_inserts_past_one_chunk_need_free_memory() {
     }
 }
 
+/// Array inserts in a paper layout's own block check available memory in the batched path.
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn a_batched_paper_layout_block_checks_available_memory() {
+    let array = [(0, "INSERT"), (8, "0"), (2, "B"), (10, "0"), (20, "0"), (70, "100"), (71, "100"), (44, "1"), (45, "1")];
+    let mut block = vec![(0, "BLOCK"), (8, "0"), (2, "*Paper_Space"), (70, "0"), (10, "0"), (20, "0")];
+    block.extend(array.repeat(201));
+    block.push((0, "ENDBLK"));
+    let mut paper = LINE.to_vec();
+    paper.push((67, "1"));
+    let bytes = file(&[("BLOCKS", &block), ("ENTITIES", &paper)]);
+    let room = Room { chunk_bytes: 1 << 10, ..NO_ROOM };
+    let source = Source::Borrowed(&bytes);
+    let parts = Parts::read(source, room, Want::Art).unwrap();
+    assert!(parts.not_held().is_some());
+    let options = ImportOptions { layout: Some("Layout1".into()), ..ImportOptions::default() };
+    let read = |free| with_free(Some(free), None, || import_impl(source, &options, &Xrefs::none(), false, room));
+    assert!(read(CHUNK_MEMORY + SPARE_MEMORY).is_ok());
+    assert_eq!(read(0).err().as_deref(), Some(NO_MEMORY));
+}
+
 #[test]
 fn a_file_that_is_cut_short_says_so_when_it_is_read_in_batches() {
     let whole = lines(3);
