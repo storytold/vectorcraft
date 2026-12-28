@@ -161,6 +161,18 @@ fn link_in(stops: &[GradientStop], curve: MidpointCurve, t: f32) -> (Option<Stri
 /// where either gradient steps there: two of its stops at the same offset).
 const STEP: f32 = 1e-4;
 
+/// [`Gradient::sample_keep_model`], with the colors of the stops as they are at the stops and between two
+/// of one color, as in [`Gradient::expanded_stops`]. A mix through OKLab rounds their numbers, and a plate
+/// without ink would no longer be exactly blank there.
+fn sample_exactly(g: &Gradient, t: f32) -> (Color, f32) {
+    g.sample_with(t, |a, b, v| match g.method {
+        _ if v <= 0.0 || a == b => *a,
+        _ if v >= 1.0 => *b,
+        GradientMethod::Classic => a.lerp_keep_model(b, v),
+        method => method.mix(a, b, v),
+    })
+}
+
 /// `g` with its stops at `offsets`, each painting what `g` paints there (midpoints centred). An
 /// offset given twice is a step: the second stop paints what `g` steps to there (the last of its
 /// stops at one offset within [`STEP`] of it), or what it paints there when it does not step.
@@ -178,18 +190,7 @@ fn resample_stops(g: &Gradient, offsets: &[f32]) -> Gradient {
                     GradientStop { opacity: s.opacity, swatch: s.swatch.clone(), tint: s.tint, plates: s.plates, ..GradientStop::new(o, s.color) }
                 }
                 None => {
-                    // Two stops of one color keep it as it is, as in [`Gradient::expanded_stops`]: a mix through
-                    // OKLab rounds its numbers, and a plate without ink would no longer be exactly blank.
-                    let keep = |a: &Color, b: &Color, v| {
-                        if a == b {
-                            *a
-                        } else if g.method.is_classic() {
-                            a.lerp_keep_model(b, v)
-                        } else {
-                            g.method.mix(a, b, v)
-                        }
-                    };
-                    let (color, opacity) = g.sample_with(o, keep);
+                    let (color, opacity) = sample_exactly(g, o);
                     let (swatch, tint, plates) = link_at(g, o);
                     GradientStop { opacity, swatch, tint, plates, ..GradientStop::new(o, color) }
                 }
@@ -304,17 +305,19 @@ fn needs_boxes(p: &Paint) -> bool {
 
 /// `free`, a freeform gradient on box `from`, as a gradient `of` another kind on box `on` paints:
 /// its points at the same places relative to `on`, each in the color `of` has there. `None` when
-/// `of` has no color at a place ([`GradientPaint::colors_at`]).
+/// `of` has no color at a place (as [`GradientPaint::colors_at`]).
 fn freeform_like(of: &GradientPaint, on: Rect, free: &GradientPaint, from: Rect) -> Option<GradientPaint> {
     let mut out = free.clone();
     out.refit(from, on);
     out.swatch = None;
     let mut points = out.freeform.take()?;
-    let places: Vec<Point> = points.points.iter().map(|p| p.at).collect();
-    // Stops of one color give it to the points as it is ([`resample_stops`]).
-    let flat = of.gradient.stops.first().map(|s| s.color).filter(|c| of.gradient.stops.iter().all(|s| s.color == *c));
-    for (p, (color, opacity)) in points.points.iter_mut().zip(of.colors_at(on, &places)?) {
-        (p.color, p.opacity) = (flat.unwrap_or(color), opacity);
+    let g = &of.gradient;
+    if matches!(g.kind, GradientKind::Freeform | GradientKind::Contour) || g.stops.is_empty() {
+        return None;
+    }
+    let (geom, spread) = (of.resolve(on), g.spreader());
+    for p in &mut points.points {
+        (p.color, p.opacity) = sample_exactly(g, spread(geom.param_at(g.kind, p.at)) as f32);
     }
     out.set_freeform(points);
     Some(out)

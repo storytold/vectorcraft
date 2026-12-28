@@ -3919,43 +3919,48 @@ mod mask_tests {
 
         let (cyan, magenta) = (Color::cmyk(1.0, 0.0, 0.0, 0.0), Color::cmyk(0.0, 1.0, 0.0, 0.0));
         let blank = Color::cmyk(0.0, 0.0, 0.0, 0.0);
-        let gradient = |kind, stops| Gradient::new(kind, stops);
         let two = vec![GradientStop::new(0.0, cyan), GradientStop::new(1.0, cyan.tinted(0.5))];
-        // Blank up to the middle.
-        let half = vec![GradientStop::new(0.0, blank), GradientStop::new(0.5, blank), GradientStop::new(1.0, magenta)];
-        for method in [GradientMethod::Classic, GradientMethod::Perceptual] {
-            for kind in [GradientKind::Linear, GradientKind::Freeform] {
-                let mut d = Document::new(200.0, 200.0);
-                let mut cleared = gradient(GradientKind::Linear, two.clone());
-                cleared.method = method;
-                let other = gradient(kind, half.clone());
-                let children = [(cleared, 0.0), (other, 50.0)].map(|(g, x)| {
-                    let mut a = Appearance::basic(Paint::Gradient(Box::new(GradientPaint::new(g))), Paint::None, 0.0);
-                    a.fill_mut().unwrap().overprint = true;
-                    Arc::new(Node::path(d.alloc_id(), shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0)), a))
-                });
-                let spec = BlendSpec { spacing: BlendSpacing::Steps(3), no_spine: true, ..Default::default() };
-                let id = d.alloc_id();
-                d.insert(d.default_layer(), 0, Node::new(id, NodeKind::Blend { children: children.into(), spec: Box::new(spec) })).unwrap();
-                let set = process_plate("Magenta");
-                let plate = Separator::new(&d, &set, true).plate("Magenta");
-                let NodeKind::Blend { children, spec } = &plate.node(id).unwrap().kind else { panic!("live blend keys") };
-                let steps = blend_expand(children, spec);
-                let mut seen = 0;
-                for (i, step) in steps.iter().enumerate().skip(1).take(3) {
-                    let case = format!("{method:?} against {kind:?}, step {i}");
-                    let Some(Paint::Gradient(g)) = step.appearance.fill().map(|f| &f.paint) else { continue };
-                    if kind == GradientKind::Linear {
-                        assert!(g.gradient.stops.iter().any(|s| s.color != Color::gray(0.0)), "{case}: {:?}", g.gradient.stops);
-                        let blank = g.gradient.stops.iter().filter(|s| s.offset <= 0.5);
-                        assert!(blank.clone().count() >= 2 && blank.clone().all(|s| s.color == Color::gray(0.0)), "{case}: {:?}", g.gradient.stops);
-                    }
-                    for p in g.freeform.iter().flat_map(|f| &f.points) {
-                        assert!(matches!(p.color, Color::Gray { .. }), "{case}: {:?}", p.color);
-                    }
-                    seen += 1;
+        let half = |blank_first: bool| {
+            let ends = if blank_first { [blank, magenta] } else { [magenta, blank] };
+            vec![GradientStop::new(0.0, ends[0]), GradientStop::new(0.5, blank), GradientStop::new(1.0, ends[1])]
+        };
+        let kinds = [
+            (GradientKind::Linear, GradientKind::Linear),
+            (GradientKind::Linear, GradientKind::Freeform),
+            (GradientKind::Freeform, GradientKind::Linear),
+        ];
+        for ((cleared, other), blank_first) in kinds.into_iter().flat_map(|k| [(k, true), (k, false)]) {
+            let mut d = Document::new(200.0, 200.0);
+            let children = [(cleared, two.clone(), 0.0), (other, half(blank_first), 50.0)].map(|(kind, stops, x)| {
+                let mut g = Gradient::new(kind, stops);
+                if kind == GradientKind::Linear {
+                    g.method = GradientMethod::Perceptual;
                 }
-                assert_eq!(seen, 3, "{method:?} against {kind:?}");
+                let mut a = Appearance::basic(Paint::Gradient(Box::new(GradientPaint::new(g))), Paint::None, 0.0);
+                a.fill_mut().unwrap().overprint = true;
+                Arc::new(Node::path(d.alloc_id(), shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0)), a))
+            });
+            let spec = BlendSpec { spacing: BlendSpacing::Steps(3), no_spine: true, ..Default::default() };
+            let id = d.alloc_id();
+            d.insert(d.default_layer(), 0, Node::new(id, NodeKind::Blend { children: children.into(), spec: Box::new(spec) })).unwrap();
+            let set = process_plate("Magenta");
+            let plate = Separator::new(&d, &set, true).plate("Magenta");
+            let NodeKind::Blend { children, spec } = &plate.node(id).unwrap().kind else { panic!("live blend keys") };
+            let steps = blend_expand(children, spec);
+            assert_eq!(steps.len(), 5);
+            for step in &steps[1..4] {
+                let case = format!("{cleared:?} against {other:?}, blank first: {blank_first}");
+                let Some(Paint::Gradient(g)) = step.appearance.fill().map(|f| &f.paint) else { panic!("{case}: {:?}", step.appearance.items) };
+                let points = g.freeform.iter().flat_map(|f| &f.points).map(|p| p.color);
+                let colors: Vec<Color> = if cleared == other { g.gradient.stops.iter().map(|s| s.color).collect() } else { points.collect() };
+                assert!(!colors.is_empty(), "{case}: {g:?}");
+                // Rounding would leave a trace of ink.
+                let traces = colors.iter().filter(|c| c.to_rgb().iter().any(|v| (0.9999..1.0).contains(v)));
+                assert_eq!(traces.count(), 0, "{case}: {colors:?}");
+                if cleared == other {
+                    let halves = g.gradient.stops.iter().filter(|s| if blank_first { s.offset <= 0.5 } else { s.offset >= 0.5 });
+                    assert_eq!(halves.map(|s| s.color).collect::<Vec<_>>(), [Color::gray(0.0); 2], "{case}: {colors:?}");
+                }
             }
         }
     }
