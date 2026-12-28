@@ -1,6 +1,7 @@
 use super::*;
 use craft::ui::dialog::{DialogId, HeldOk};
 use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDialog};
+use vectorcraft_color::Color;
 use vectorcraft_engine::Session;
 
 include!("../../tests/support/dialogs/brush_options/tests.rs");
@@ -258,6 +259,7 @@ fn the_key_color_eyedropper_samples_the_original_art_in_the_brush_preview() {
     panel.room(vec2(1200.0, 1200.0));
     open(&mut panel.app(), "Preview color");
     set(&mut panel.app(), json!({"colorization": "hueShift", "keyColor": "#446688", "keyColorPick": true}));
+    assert_eq!(preview_key_color(&fields_of(&panel.app())), Color::rgb8(0x44, 0x66, 0x88));
     panel.frame();
     assert_eq!(panel.app().session.tool_id(), "eyedropper");
     let blank = panel.rect("Sample Key Color from Brush Preview").left_top() + vec2(1.0, 1.0);
@@ -291,6 +293,7 @@ fn sampling_the_scatter_preview_uses_source_color_and_preserves_jitter_settings(
         json!({"colorization": "hueShift", "keyColor": "#446688", "keyColorPick": true,
                "hueJitter": 90, "saturationJitter": 50, "brightnessJitter": 30}),
     );
+    assert_eq!(preview_key_color(&fields_of(&panel.app())), Color::rgb8(0x44, 0x66, 0x88));
     panel.frame();
     panel.click("Sample Key Color from Brush Preview");
     panel.frame();
@@ -306,8 +309,69 @@ fn sampling_the_scatter_preview_uses_source_color_and_preserves_jitter_settings(
     assert_eq!(brush["brightness_jitter"], 30.0);
 }
 
-fn preview_key_color(fields: &DialogFields) -> vectorcraft_color::Color {
+fn preview_key_color(fields: &DialogFields) -> Color {
     serde_json::from_value(brush_art_options::params(fields)["colorization"]["key"].clone()).expect("the preview supplied a color")
+}
+
+/// The Key Color takes each form of a color that the commands read, and OK saves that color.
+#[test]
+fn a_key_color_set_in_any_form_is_saved() {
+    let mut app = app();
+    for (given, want) in [
+        (json!("#446688"), Color::rgb8(0x44, 0x66, 0x88)),
+        (json!({"model": "rgb", "r": 0.25, "g": 0.5, "b": 0.75}), Color::rgb(0.25, 0.5, 0.75)),
+        (json!({"c": 100, "m": 50, "y": 0, "k": 25}), Color::cmyk(1.0, 0.5, 0.0, 0.25)),
+        // A color object holds inks from 0 to 1, so an ink above 1 is not a percentage.
+        (json!({"model": "cmyk", "c": 1.5, "m": 0.5, "y": 0, "k": 0}), Color::cmyk(1.5, 0.5, 0.0, 0.0)),
+    ] {
+        open(&mut app, "Confetti");
+        set(&mut app, json!({"colorization": "hueShift", "keyColor": given}));
+        confirm(&mut app).unwrap();
+        let brush = app.run("brush.get", json!({"name": "Confetti"})).unwrap();
+        assert_eq!(brush["colorization"], json!({"method": "hueShift", "key": want}), "{given}");
+        // The color as the dialog reports it can be set again.
+        open(&mut app, "Confetti");
+        let reported = json!(fields_of(&app))["keyColor"].clone();
+        set(&mut app, json!({"keyColor": reported}));
+        assert_eq!(preview_key_color(&fields_of(&app)), want, "{given}");
+        cancel(&mut app);
+    }
+}
+
+/// The Key Color refuses a value that is not a color and its eyedropper a value that is not a switch. The dialog keeps
+/// the values it had. A brush that is a nib has no Key Color.
+#[test]
+fn a_key_color_that_is_not_a_color_is_refused() {
+    let mut app = app();
+    open(&mut app, "Confetti");
+    set(&mut app, json!({"colorization": "hueShift", "keyColor": "#446688"}));
+    let (before, id, ctx) = (json!(fields_of(&app)), open_id(&app), ctx(&app));
+    for (key, bad) in [
+        ("keyColor", json!("mauvish")),
+        ("keyColor", json!("#44668880")),
+        ("keyColor", json!({"model": "rgb", "r": 0.5})),
+        ("keyColor", json!({"model": "gray", "k": 1e300})),
+        ("keyColor", json!(5)),
+        ("keyColor", json!(null)),
+        ("keyColorPick", json!("yes")),
+        ("keyColors", json!("#446688")),
+        ("preview", json!(true)),
+    ] {
+        let refused = app.dialogs().unwrap().with(|host| host.set_json_field(&ctx, id, key, bad.clone()));
+        assert_eq!(refused, Err(FieldRefusal::Rejects(&bad).message(key)));
+        assert_eq!(json!(fields_of(&app)), before, "{key} {bad}");
+    }
+    cancel(&mut app);
+
+    for nib in ["6 pt. Flat", "Bristle Round"] {
+        open(&mut app, nib);
+        let id = open_id(&app);
+        for (key, value) in [("keyColor", json!("#446688")), ("keyColorPick", json!(true))] {
+            let refused = app.dialogs().unwrap().with(|host| host.set_json_field(&ctx, id, key, value));
+            assert_eq!(refused, Err(FieldRefusal::Unknown.message(key)), "{nib}");
+        }
+        cancel(&mut app);
+    }
 }
 
 #[test]
@@ -329,6 +393,7 @@ fn sampling_the_brush_preview_preserves_the_document_rgb_profile() {
     panel.room(vec2(1200.0, 1200.0));
     open(&mut panel.app(), "Preview color");
     set(&mut panel.app(), json!({"colorization": "hueShift", "keyColor": "#446688", "keyColorPick": true}));
+    assert_eq!(preview_key_color(&fields_of(&panel.app())), Color::rgb8(0x44, 0x66, 0x88));
     panel.frame();
     panel.click("Sample Key Color from Brush Preview");
 
@@ -476,7 +541,7 @@ fn art_pictures_print_two_spot_inks_over_each_other() {
 fn art_pictures_use_the_documents_patterns_and_symbols() {
     use crate::tests::panel_harness::Panel;
     use craft_geom::{Affine, Rect, shapes};
-    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_color::Paint;
     use vectorcraft_doc::{Appearance, Node, NodeKind, PatternDef, Symbol};
 
     let blue = Color::rgb(0.0, 0.0, 1.0);

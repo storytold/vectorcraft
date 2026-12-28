@@ -729,8 +729,9 @@ impl PreviewDrawing {
 }
 
 /// Preview the stroke painted with the current brush settings and the resources of `doc`, in the colors that `profiles`
-/// show them in. A Calligraphic brush also shows its nib.
+/// show them in. A Calligraphic brush also shows its nib. The preview of a brush made of art samples the Key Color.
 fn preview_row(doc: Option<Arc<Document>>, profiles: &OwnerProfiles, ty: &str) -> Param {
+    let key_color_fields: &[&str] = if matches!(ty, "calligraphic" | "bristle") { &[] } else { &brush_art_options::KEY_COLOR_FIELDS };
     let (ty, profiles) = (ty.to_owned(), profiles.clone());
     let drawing = doc.map(|doc| Mutex::new(PreviewDrawing::new(doc, &profiles)));
     Param::custom("preview", "", move |ui, d, _| {
@@ -778,7 +779,8 @@ fn preview_row(doc: Option<Arc<Document>>, profiles: &OwnerProfiles, ty: &str) -
             })
             .output
     })
-    .companions(["keyColor", "keyColorPick"])
+    .companions(key_color_fields.iter().copied())
+    .on_set(brush_art_options::set_key_color)
     .full_width()
 }
 
