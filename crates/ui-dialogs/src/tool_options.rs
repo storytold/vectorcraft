@@ -36,6 +36,9 @@ pub fn set_changed_options(app: &mut VectorcraftApp, tool: &str, opened: &Map<St
     if values.is_empty() { Ok(()) } else { set_options(app, tool, values) }
 }
 
+/// Saves values of a tool's option rows, by row key and in the rows' units.
+pub type SaveOptions = fn(&mut VectorcraftApp, &str, Map<String, Value>) -> Result<(), String>;
+
 /// The option rows of a tool: its options dialog shows them, and so does the Tool Options section of the Properties
 /// panel.
 pub struct ToolRows {
@@ -43,8 +46,8 @@ pub struct ToolRows {
     pub params: Vec<Param>,
     /// The saved values as the rows hold them.
     pub fields: DialogFields,
-    /// Saves values the user changed, by row key and in the rows' units.
-    pub save: fn(&mut VectorcraftApp, &str, Map<String, Value>) -> Result<(), String>,
+    /// Saves the values the user changed.
+    pub save: SaveOptions,
 }
 
 impl ToolRows {

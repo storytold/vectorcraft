@@ -2086,7 +2086,7 @@ fn a_pending_liquify_draft_requires_a_visible_tool_options_section() {
 /// A tool with an options dialog shows its options in the section too, unless it is listed here with the reason.
 #[test]
 fn each_tool_with_an_options_dialog_shows_its_options_in_the_section() {
-    const DIALOG_ONLY: [(&str, &str); 9] = [
+    const DIALOG_ONLY: &[(&str, &str)] = &[
         ("rectangularGrid", "the section has no rows for the grid's dividers and skew"),
         ("polarGrid", "the section has no rows for the grid's dividers and skew"),
         ("arc", "the section has no rows for the arc's lengths, type and slope"),
