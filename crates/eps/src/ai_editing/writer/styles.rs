@@ -1201,6 +1201,22 @@ fn paint_stack(n: &Node) -> bool {
     own || fills > 1 || strokes > 1
 }
 
+/// Is one pattern fill all that path or compound path `n` paints, shown, opaque, in Normal mode and
+/// without effects? The reader takes a style with a pattern as a stack
+/// ([`crate::import::read_parsed_style`]'s `stacked`), also one of a single fill, and places the
+/// pattern where the drawn look has it.
+fn pattern_filled(n: &Node) -> bool {
+    let mut painting = n.appearance.items.iter().filter(|i| !i.paint().is_none());
+    let (Some(item), None) = (painting.next(), painting.next()) else { return false };
+    matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
+        && item.is_fill()
+        && matches!(item.paint(), Paint::Pattern { .. })
+        && item.visible()
+        && !super::translucent(item)
+        && item.effects().is_empty()
+        && n.appearance.effects.is_empty()
+}
+
 /// How many objects `orig` counts as without its look: type its stubs, `live` art one.
 fn own_objects(orig: &Node, typed: Option<&StyledType>, live: Option<&LiveArt>) -> usize {
     match &orig.kind {
@@ -5599,8 +5615,8 @@ fn in_document_colors<'a>(doc: &Document, ap: &'a Appearance) -> Cow<'a, Appeara
 }
 
 /// Does the reader read object `n` written with style text `text` as it is: a path or compound
-/// path with a style it reads on any object, a paint stack ([`paint_stack`]) or Warps and effects on
-/// fills and strokes ([`warped_path`]), or a group, symbol instance, gradient mesh, blend or envelope with no fills or strokes of its own and no Zig Zag (which the reader compares with the drawn look
+/// path with a style it reads on any object, a paint stack ([`paint_stack`]), one pattern fill
+/// ([`pattern_filled`]) or Warps and effects on fills and strokes ([`warped_path`]), or a group, symbol instance, gradient mesh, blend or envelope with no fills or strokes of its own and no Zig Zag (which the reader compares with the drawn look
 /// of a path or compound path), with effects that move the outline only where the reader reads them
 /// ([`crate::import::parsed_moves_with`]), and Pucker & Bloat and Pathfinder effects only on a group
 /// that doesn't clip, or an image with a style of one Warp ([`warped_image`]),
@@ -5643,7 +5659,7 @@ fn object_reads(
     let zig_zag = || read.appearance.effects.iter().any(|e| e.id == "distort.zigZag");
     let image_reads = read.image_shape && (warped_image(n) || shaped_image(n)) || read.simple && raster_effects_image(n);
     if (image && !image_reads)
-        || (!image && !(read.simple || read.stacked && paint_stack(n) || read.path_warp && warped_path(n)))
+        || (!image && !(read.simple || read.stacked && (paint_stack(n) || pattern_filled(n)) || read.path_warp && warped_path(n)))
         || ((group || instance || live) && (!read.appearance.items.is_empty() || zig_zag()))
         || ((instance || matches!(n.kind, NodeKind::Group { clip: true, .. })) && crate::import::puckers_outline(&read.appearance.effects))
         || (!matches!(n.kind, NodeKind::Group { clip: false, .. }) && read.pathfinder)

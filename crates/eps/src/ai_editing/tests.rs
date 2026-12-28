@@ -28325,6 +28325,32 @@ fn a_pattern_style_link_does_not_replace_the_paths_own_pattern_placement() {
     assert_eq!(linked_style(&back, &back.layers[0].children().unwrap()[0]), None);
 }
 
+/// A linked path whose one pattern fill is hidden, translucent or blended is written without its link,
+/// with a warning.
+#[test]
+fn a_pattern_fill_with_a_look_of_its_own_loses_its_style_link_with_a_warning() {
+    let hidden: fn(&mut FillLayer) = |f| f.visible = false;
+    for (what, change) in [("hidden", hidden), ("translucent", |f| f.opacity = 0.5), ("blended", |f| f.blend = BlendMode::Multiply)] {
+        let mut doc = Document::new(200.0, 100.0);
+        let dots = dot_pattern(&mut doc, "Dots");
+        doc.patterns.push(dots);
+        let mut ap = Appearance::basic(patterned("Dots", Affine::translate((3.0, 4.0))), Paint::None, 0.0);
+        let AppearanceItem::Fill(fill) = &mut ap.items[0] else { panic!("a fill") };
+        change(fill);
+        let mut style = vectorcraft_doc::GraphicStyle::new("Filled", ap.clone());
+        style.id = 9;
+        doc.graphic_styles.push(style);
+        let mut n = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 50.0, 40.0)), ap);
+        n.extras_mut().graphic_style = Some(9);
+        put(&mut doc, n);
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(out.warnings.iter().any(|w| w == writer::STYLE_LINKS), "{what}: {:?}", out.warnings);
+        let back = read_back(&doc);
+        let linked: Vec<_> = back.layers[0].children().unwrap().iter().filter_map(|n| linked_style(&back, n)).collect();
+        assert_eq!(linked, Vec::<&str>::new(), "{what}");
+    }
+}
+
 #[test]
 fn a_pattern_whose_definition_name_is_shortened_keeps_its_style_link() {
     let mut doc = Document::new(200.0, 100.0);
