@@ -47,6 +47,10 @@ const MOST_GROWTH: f64 = 2.0;
 /// The memory that [`LIMIT`] objects take, with room to spare: work that holds less is not too much.
 const LIMIT_BYTES: usize = LIMIT * 2048;
 
+/// The memory that drawing the most copies of one image takes, with room to spare. The copies past the
+/// limit are drawn into one image for each object.
+const DRAWN_BYTES: usize = 16 << 20;
+
 /// Save to a native file, and the commands that make plain art of the selection.
 const COMMANDS: [&str; 4] = ["document.save", "object.expand", "effect.expandAppearance", "object.flattenTransparency"];
 
@@ -88,8 +92,9 @@ fn write(doc: Document, writer: &str) -> Work {
     Work { objects: counts.objects(), peak: counts.peak(), refused: done.err().map(|e| e.to_string()) }
 }
 
-/// Whether `writer` makes more than the limit of the documents that `doc` gives, and what it took.
-fn passes_the_limit(doc: fn(usize) -> Document, writer: &str) -> (bool, String) {
+/// Whether `writer` makes more than the limit of the documents that `doc` gives, or holds more than
+/// `most_bytes` for them, and what it took.
+fn passes_the_limit(doc: fn(usize) -> Document, writer: &str, most_bytes: usize) -> (bool, String) {
     // What the process makes once is made here, by a document that fits.
     let fits = write(doc(FITS), writer);
     assert_eq!(fits.refused, None, "{writer} with {FITS} copies");
@@ -106,7 +111,7 @@ fn passes_the_limit(doc: fn(usize) -> Document, writer: &str) -> (bool, String) 
         work
     });
     let grows = |small: usize, large: usize, most: usize| large > most && large as f64 > MOST_GROWTH * small as f64;
-    let over = grows(small.objects, large.objects, LIMIT) || grows(small.peak, large.peak, LIMIT_BYTES);
+    let over = grows(small.objects, large.objects, LIMIT) || grows(small.peak, large.peak, most_bytes);
     let took = |w: &Work| format!("{} objects and {} KiB", w.objects, w.peak >> 10);
     (over, format!("{writer}: {} for {} copies, {} for {}", took(&small), PAST[0], took(&large), PAST[1]))
 }
@@ -114,13 +119,18 @@ fn passes_the_limit(doc: fn(usize) -> Document, writer: &str) -> (bool, String) 
 /// Writes the documents that `doc` gives with every writer: those named in `over` pass the limit on
 /// generated objects, and the others stay within it.
 fn check(doc: fn(usize) -> Document, over: &[&str]) {
+    check_with_memory(doc, over, LIMIT_BYTES);
+}
+
+/// [`check`] where work that holds less than `most_bytes` is not too much.
+fn check_with_memory(doc: fn(usize) -> Document, over: &[&str], most_bytes: usize) {
     let _one = measuring();
     set_up();
     let known: Vec<&str> = writers().filter(|w| over.contains(w)).collect();
     assert_eq!(known.len(), over.len(), "{over:?} names something that writes no art");
     let mut wrong = vec![];
     for writer in writers() {
-        let (passes, took) = passes_the_limit(doc, writer);
+        let (passes, took) = passes_the_limit(doc, writer, most_bytes);
         match (passes, over.contains(&writer)) {
             (true, false) => wrong.push(format!("past the limit: {took}")),
             (false, true) => wrong.push(format!("within the limit now, so remove its name: {took}")),
@@ -158,6 +168,20 @@ fn a_blend_of_blends_is_written_within_the_limit() {
 #[test]
 fn copies_of_copies_are_written_within_the_limit() {
     check(copies_of_copies, &["eps"]);
+}
+
+/// An export that leaves the copies of clipping paths out does not make them again for the regions. The
+/// formats named here first measure what each clip group shows, with the effects of its clipping path,
+/// and the editing data of `ai` holds the region with them too. No limit counts either.
+#[test]
+fn copied_clipping_paths_are_written_within_the_limit() {
+    check(copied_clips, &["vectorcraft", "svg", "pdf", "ai", "eps", "emf", "wmf", "hpgl", "cmx", "pict", "document.save"]);
+}
+
+/// EPS export draws the copies when it flattens them, which takes memory that no limit counts.
+#[test]
+fn copied_images_are_written_within_the_limit() {
+    check_with_memory(copied_images, &["eps"], DRAWN_BYTES);
 }
 
 #[test]
@@ -370,6 +394,37 @@ fn copies_of_copies(copies: usize) -> Document {
         let mut art = group(d, vec![square]);
         art.appearance.effects.push(copying(63));
         art
+    })
+}
+
+/// 64 clip groups, whose clipping paths are groups that make `copies` copies of a square.
+fn copied_clips(copies: usize) -> Document {
+    holding(|d| {
+        let clipped = |d: &mut Document| {
+            let member = square(d, 0);
+            let mut clip = group(d, vec![member]);
+            clip.appearance.effects.push(copying(copies));
+            let art = square(d, 0);
+            let mut clipped = group(d, vec![clip, art]);
+            clipped.set_clips(true);
+            clipped
+        };
+        let groups = (0..64).map(|_| clipped(d)).collect();
+        group(d, groups)
+    })
+}
+
+/// 32 squares, each an image that a Transform effect makes `copies` copies of.
+fn copied_images(copies: usize) -> Document {
+    holding(|d| {
+        let image = |d: &mut Document| {
+            let mut n = square(d, 0);
+            let params = json!({"useDocumentResolution": false, "resolution": 72, "background": "white"});
+            n.appearance.effects = vec![Effect { id: "rasterize".into(), params, visible: true }, copying(copies)];
+            n
+        };
+        let images = (0..32).map(|_| image(d)).collect();
+        group(d, images)
     })
 }
 
