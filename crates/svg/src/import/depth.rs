@@ -48,9 +48,26 @@ const INHERITED: [&str; 6] = ["fill", "stroke", "marker", "marker-start", "marke
 
 /// The ids of the `url(#id)` references in a property value.
 fn urls(value: &str) -> impl Iterator<Item = &str> {
-    value.split("url(").skip(1).filter_map(|rest| {
-        let id = rest.trim_start().trim_start_matches(['"', '\'']).trim_start().strip_prefix('#')?;
-        id.split([')', '"', '\'']).next().map(str::trim).filter(|id| !id.is_empty())
+    let mut rest = value;
+    std::iter::from_fn(move || {
+        loop {
+            rest = rest.split_once("url(")?.1.trim_start();
+            let quote = rest.chars().next().filter(|c| matches!(*c, '\'' | '"'));
+            if quote.is_some() {
+                rest = rest[1..].trim_start();
+            }
+            let Some(body) = rest.strip_prefix('#') else { continue };
+            let (id, tail) = body.split_once(quote.unwrap_or(')'))?;
+            rest = tail.trim_start();
+            if quote.is_some() {
+                let Some(tail) = rest.strip_prefix(')') else { continue };
+                rest = tail;
+            }
+            let id = id.trim_end();
+            if !id.is_empty() {
+                return Some(id);
+            }
+        }
     })
 }
 
@@ -98,10 +115,27 @@ fn resource_loop<'a, 'i>(xml: &'a roxmltree::Document<'i>, ids: &HashMap<&str, X
     let mut left = LIMIT;
     // <use> resolves the first element of an id. The resource lookup retains the last.
     let resources: HashMap<_, _> = nodes.iter().copied().filter_map(|n| Some((n.attribute("id")?, n))).collect();
-    let mut seen = vec![usize::MAX; nodes.len()];
+    let count = nodes.len();
+    let mut seen = vec![usize::MAX; count * 2];
     let index: HashMap<_, _> = nodes.iter().enumerate().map(|(i, n)| (n.id(), i)).collect();
-    let mut edges = vec![Vec::new(); nodes.len()];
-    for (from, (n, out)) in nodes.iter().copied().zip(&mut edges).enumerate() {
+    // usvg removes the filter attribute of a directly self-filtered feImage
+    // target before conversion. Indirect cycles still need the graph check.
+    let mut image_filters = std::collections::HashSet::new();
+    for n in nodes.iter().filter(|n| n.tag_name().name() == "feImage") {
+        let Some(filter) = n.parent_element().and_then(|p| p.attribute("id")) else { continue };
+        for a in n.attributes().filter(|a| a.name() == "href") {
+            if let Some(target) = a.value().trim().strip_prefix('#').and_then(|id| resources.get(id)) {
+                image_filters.insert((target.id(), filter));
+            }
+        }
+    }
+    // A use inside a clip path converts its target as clip content too. Keep
+    // that traversal separate when the same geometry is also drawn normally.
+    let mut edges = vec![Vec::new(); count * 2];
+    for (from, out) in edges.iter_mut().enumerate() {
+        let n = nodes[from % count];
+        let clip = from >= count || n.tag_name().name() == "clipPath";
+        let context = if clip { count } else { 0 };
         let mut add = |to: usize| {
             if seen[to] != from {
                 seen[to] = from;
@@ -110,19 +144,29 @@ fn resource_loop<'a, 'i>(xml: &'a roxmltree::Document<'i>, ids: &HashMap<&str, X
         };
         for child in n.children().filter(XNode::is_element) {
             if !is_resource(child) && !matches!(child.tag_name().name(), "defs" | "symbol" | "marker" | "pattern") {
-                add(index[&child.id()]);
+                add(context + index[&child.id()]);
             }
         }
         if matches!(n.tag_name().name(), "use" | "feImage") {
             for href in n.attributes().filter(|a| a.name() == "href") {
                 let targets = if n.tag_name().name() == "use" { ids } else { &resources };
                 if let Some(target) = href.value().trim().strip_prefix('#').and_then(|id| targets.get(id)) {
-                    add(index[&target.id()]);
+                    add(context + index[&target.id()]);
                 }
             }
         }
         for (name, kind) in RESOURCE_PROPERTIES {
+            if clip && name != "clip-path" {
+                continue;
+            }
             let Some(value) = css.own(n, name) else { continue };
+            if name == "filter"
+                && svgtypes::FilterValueListParser::from(value.as_str())
+                    .flatten()
+                    .any(|v| matches!(v,svgtypes::FilterValue::Url(id) if image_filters.contains(&(n.id(),id))))
+            {
+                continue;
+            }
             for id in urls(&value) {
                 let Some(next) = left.checked_sub(1) else { return true };
                 left = next;
@@ -136,7 +180,7 @@ fn resource_loop<'a, 'i>(xml: &'a roxmltree::Document<'i>, ids: &HashMap<&str, X
     // Strongly connected parts (Tarjan, without recursion): one of three resources or more is a
     // loop that usvg doesn't take out.
     const UNSEEN: usize = usize::MAX;
-    let n = nodes.len();
+    let n = edges.len();
     let (mut order, mut low, mut on_stack) = (vec![UNSEEN; n], vec![0usize; n], vec![false; n]);
     let (mut stack, mut counter) = (vec![], 0usize);
     for root in 0..n {
@@ -171,8 +215,8 @@ fn resource_loop<'a, 'i>(xml: &'a roxmltree::Document<'i>, ids: &HashMap<&str, X
                 let mut image = false;
                 while let Some(g) = stack.pop() {
                     on_stack[g] = false;
-                    size += usize::from(is_resource(nodes[g]));
-                    image |= nodes[g].tag_name().name() == "feImage";
+                    size += usize::from(is_resource(nodes[g % count]));
+                    image |= nodes[g % count].tag_name().name() == "feImage";
                     if g == f {
                         break;
                     }
@@ -554,11 +598,18 @@ mod tests {
         // Through held content with matching target types.
         let held = "<defs><clipPath id='a'><rect mask='url(#b)' width='1' height='1'/></clipPath><mask id='b'><g filter='url(#c)'/></mask>\
                     <filter id='c'><feFlood/><rect clip-path='url(#a)'/></filter></defs><rect clip-path='url(#a)' width='5' height='5'/>";
-        assert!(deep(&svg(held)));
+        assert!(!deep(&svg(held)));
+        let clip_use = "<g id='art' mask='url(#b)'/><clipPath id='a'><use href='#art'/></clipPath><mask id='b' mask='url(#c)'/><mask id='c' clip-path='url(#a)'/>";
+        assert!(!deep(&svg(clip_use)));
+        let quoted =
+            r#"<clipPath id="a)" clip-path="url('#b)')"/><clipPath id="b)" clip-path="url('#c)')"/><clipPath id="c)" clip-path="url('#a)')"/>"#;
+        assert!(deep(&svg(quoted)));
         let duplicate = format!("<g id='a'/><g id='b'/><g id='c'/>{}", ring("mask", "mask"));
         assert!(deep(&svg(&duplicate)));
         let filter = "<filter id='f'><feImage href='#art'/></filter><rect id='art' filter='url(#f)' width='1' height='1'/>";
-        assert!(deep(&svg(filter)));
+        assert!(!deep(&svg(filter)));
+        let indirect = "<filter id='f'><feImage href='#art'/></filter><g id='art'><rect filter='url(#f)' width='1' height='1'/></g>";
+        assert!(deep(&svg(indirect)));
         // A loop of one or two is left out by usvg, and one that is not a loop is fine.
         let two = "<defs><clipPath id='a' clip-path='url(#b)'><rect width='1' height='1'/></clipPath><clipPath id='b' clip-path='url(#a)'><rect width='1' height='1'/></clipPath></defs><rect clip-path='url(#a)' width='5' height='5'/>";
         assert!(!deep(&svg(two)));
