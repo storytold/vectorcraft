@@ -730,8 +730,12 @@ fn nine_slice_instances_share_one_object_limit_in_an_export() {
         }
         d
     };
-    assert_eq!(leaves(&roundtrip(&doc(2))).len(), 18);
-    assert_eq!(leaves(&roundtrip(&doc(1_000))).len(), 9);
+    for (mask_objects, expected, omitted) in [(2, 18, false), (1_000, 9, true)] {
+        let report = export_with_report(&doc(mask_objects), &PdfOptions::default()).expect("export");
+        let art = import(&report.bytes).expect("import");
+        assert_eq!(leaves(&art).len(), expected);
+        assert_eq!(report.warnings.iter().any(|warning| warning.contains("symbol instances") && warning.contains("object limit")), omitted);
+    }
 }
 
 #[test]
