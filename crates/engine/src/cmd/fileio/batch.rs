@@ -1154,7 +1154,9 @@ mod tests {
         let mut s = Session::new();
         s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
         let recorded_id = s.doc().unwrap().doc.peek_next_id() + 100;
-        s.batch_input_notes = Some(crate::BatchInputNotes { depth: 1, notes: Vec::new(), remaining: Some(4096) });
+        // A command that plays the steps of an action keeps the notes, and runs the batch inside it.
+        s.depth = 1;
+        s.batch_input_notes = Some(crate::BatchInputNotes { depth: 2, notes: Vec::new(), remaining: Some(4096) });
         let params = json!({"commands": [
             {"command": "shape.rectangle", "params": {"x": 100, "y": 100, "width": 20, "height": 20, (MADE_ART): ["rectangle"]}},
             {"command": "object.scale", "params": {"ids": [recorded_id], "sx": 120, (PICKED_ART): {"/ids/0": "rectangle:0/1"}}}

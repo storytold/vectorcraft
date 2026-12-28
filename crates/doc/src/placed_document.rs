@@ -4641,6 +4641,7 @@ pub(crate) mod tests {
         let blob = ImageBlob::new("application/json", b"plain-grid".to_vec());
         host.keep_placed_read(&placed, blob.bytes.clone(), (Document::new(120.0, 100.0), art, frame));
         host.images.insert(placed.key.clone(), blob);
+        let _reads = host.use_prepared_placed_reads();
 
         let place = |placed: &PlacedDocument, hook: Option<FileArtHook>| {
             let n = Node::new(NodeId(60), NodeKind::PlacedDocument(Box::new(placed.clone())));
