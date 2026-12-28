@@ -34,6 +34,13 @@ impl Counts {
         COUNTS.get()
     }
 
+    /// Counts with room for `room` more objects of each kind before the limit, or for as many as it allows
+    /// when that is less.
+    pub(super) fn leaving(room: usize) -> Self {
+        let used = limit().saturating_sub(room);
+        Self { instances: (used, used), objects: (used, used) }
+    }
+
     /// Makes these the counts.
     pub(super) fn put_back(self) {
         COUNTS.set(self);

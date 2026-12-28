@@ -3439,7 +3439,7 @@ fn evaluated_container(d: &Document, n: &Node, placing: bool) -> Result<Option<N
 /// made of, with those effects still on them. The members keep the ids they have on the canvas, so
 /// several can share one. One with Crop Marks is the group of `n` without them and the marks. `None` for
 /// any other object ([`draws_members`]) or when the group exceeds a shared generation allowance
-/// ([`evaluating_before_raster`]). The later bake evaluates a group that exceeds an allowance here.
+/// ([`evaluating_before_raster`]). The export then warns, and the later bake evaluates the group.
 pub fn drawn_container_before_raster(d: &Document, n: &Node) -> Option<Node> {
     if !draws_members(n) || vectorcraft_doc::cancel::is_cancelled() {
         return None;
@@ -3464,8 +3464,14 @@ pub fn drawn_container_before_raster(d: &Document, n: &Node) -> Option<Node> {
     };
     let art = if made::starts_object() {
         let (art, refused) = made::in_object(|| made::made(n, evaluate));
-        // The later bake reports any effects it leaves out.
-        if refused { None } else { art }
+        // The later bake can still apply the effects of `n`, but to the images of its members in place of
+        // their paths.
+        if refused {
+            leave_out_object(n);
+            None
+        } else {
+            art
+        }
     } else {
         evaluate()
     };
@@ -3483,7 +3489,7 @@ pub fn draws_members(n: &Node) -> bool {
 
 /// Run `f`, which evaluates groups and layers of one document with [`drawn_container_before_raster`]
 /// before an export bakes it. Their distorted Repeaters, nested symbol art and plain objects share
-/// the corresponding allowances for this evaluation.
+/// the corresponding allowances for this evaluation. The bake after it has its own.
 pub fn evaluating_before_raster<T>(f: impl FnOnce() -> T) -> T {
     let _budget = RepeaterBudget::enter();
     let before = nested_counts();
@@ -4844,7 +4850,8 @@ fn bake_whole(d: &mut Document, n: &Node) -> Option<Node> {
     Some(art)
 }
 
-/// What many pieces of art baked one after another ([`bake_art_within`]) may still make together.
+/// What many pieces of art baked one after another ([`bake_art_within`],
+/// [`bake_document_leaving_files_within`]) may still make together.
 #[derive(Clone, Copy, Debug)]
 pub struct ArtAllowance {
     /// What their distorted Repeaters and expanded live objects may still generate.
@@ -4859,20 +4866,37 @@ impl ArtAllowance {
     pub fn new(repeaters: usize) -> Self {
         Self { repeaters, made: Default::default() }
     }
+
+    /// This allowance with nothing made yet and room for only `objects` objects that effects add, where the
+    /// limit on them is higher: as many in shown art, and as many in hidden art.
+    pub fn with_added_objects(self, objects: usize) -> Self {
+        Self { made: made::Counts::leaving(objects), ..self }
+    }
+
+    /// Runs `bake` within what is left, which is then less by what it made.
+    fn spend<T>(&mut self, bake: impl FnOnce() -> T) -> T {
+        let limit = REPEATER_LEFT.with(|c| c.get()).map_or(self.repeaters, |outer| outer.min(self.repeaters));
+        let (baked, rest) = within_allowance(limit, || {
+            self.made.put_back();
+            let baked = bake();
+            self.made = made::Counts::now();
+            baked
+        });
+        self.repeaters = rest;
+        baked
+    }
 }
 
 /// [`bake_art`] for one of many pieces of art that share the limits on what baking makes: `left` is less
 /// by what baking made of `n`. A Repeater or object that does not fit stays as it is.
 pub fn bake_art_within(doc: &mut Document, n: &Node, left: &mut ArtAllowance) -> Option<Node> {
-    let limit = REPEATER_LEFT.with(|c| c.get()).map_or(left.repeaters, |outer| outer.min(left.repeaters));
-    let (baked, rest) = within_allowance(limit, || {
-        left.made.put_back();
-        let baked = bake_art(doc, n);
-        left.made = made::Counts::now();
-        baked
-    });
-    left.repeaters = rest;
-    baked
+    left.spend(|| bake_art(doc, n))
+}
+
+/// [`bake_document_leaving_files`] for one of many documents that share the limits on what baking makes,
+/// as [`bake_art_within`] does for art.
+pub fn bake_document_leaving_files_within(doc: &Document, left: &mut ArtAllowance) -> Option<Document> {
+    left.spend(|| bake_document_leaving_files(doc))
 }
 
 /// [`bake_document`], and every symbol instance whose symbol's art draws something baking changes

@@ -4871,7 +4871,8 @@ fn a_group_with_crop_marks_has_its_marks_beside_it_before_raster_effects() {
 }
 
 /// Groups evaluated before raster effects share the plain-object allowance, including groups with Crop
-/// Marks. Preparation leaves any warning to the later bake.
+/// Marks. The export warns of one that does not fit: the later bake has room of its own, but only the
+/// images of the members.
 #[test]
 fn groups_evaluated_before_raster_effects_share_the_object_allowance() {
     for marks in [false, true] {
@@ -4892,7 +4893,7 @@ fn groups_evaluated_before_raster_effects_share_the_object_allowance() {
         let fits = evaluating_before_raster(|| [&group, &second].map(|n| drawn_container_before_raster(&d, n).is_some()));
         made::LIMIT.set(before);
         assert_eq!(fits, [true, false], "only one group fits with Crop Marks set to {marks}");
-        assert_eq!((art_left_out(), group_effects_left_out()), lost, "preparation leaves the warning to the bake");
+        assert_eq!((art_left_out(), group_effects_left_out()), (lost.0 + 1, lost.1), "the group that did not fit is counted");
         assert_eq!(made::Counts::now(), made::Counts::default());
     }
 }

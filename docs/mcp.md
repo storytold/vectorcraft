@@ -14691,7 +14691,9 @@ flattens transparency for a print job, a PDF or an EPS, and each pass that makes
 `.ai`, PDF or EPS file, counts its own. Each copy that effects leave in the art counts: 100 copies of a path are 100
 objects. In an export that writes opacity masks, the objects in a mask count in each step and cell that draws it. The
 effects in the art of symbol instances outside these objects may make another 4,000,000, and those of all other objects
-4,000,000 as well. A mask that several objects share counts for each of them. An object that does not fit, such as a
+4,000,000 as well. Groups and layers whose effects are applied before the raster effects in them become images, and the
+opacity masks and pattern tiles prepared after that, each have limits of their own of the same size. A mask that several
+objects share counts for each of them. An object that does not fit, such as a
 symbol instance, an envelope, a blend, a repeat or a group with effects, is written without the effects and copies that
 it and the objects in it have, and so are the later objects whose copies count toward the same limit. The steps of a
 blend can differ from the canvas. The reply has a warning for each of these. A distorted Repeater that does not fit is written without the distortion and without
