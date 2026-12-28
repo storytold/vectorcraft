@@ -42,9 +42,13 @@
          both desktops are searched and the one for the chosen scope decides. -->
     <Property Id="INSTALLDESKTOPSHORTCUT" Secure="yes" />
     <Property Id="EXISTINGDESKTOPSHORTCUT_USER">
-      <DirectorySearch Id="DesktopSearchUser" Path="[DesktopFolder]" Depth="0">
-        <FileSearch Name="VectorCraft.lnk" />
-      </DirectorySearch>
+      <!-- DesktopFolder follows the initial ALLUSERS. Read this user's expanded desktop path
+           independently, including redirected desktops, before the wizard can change scope. -->
+      <RegistrySearch Id="DesktopRegistryUser" Root="HKCU" Key="Software\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders" Name="Desktop" Type="directory">
+        <DirectorySearch Id="DesktopSearchUser" Path="." Depth="0">
+          <FileSearch Name="VectorCraft.lnk" />
+        </DirectorySearch>
+      </RegistrySearch>
     </Property>
     <Property Id="EXISTINGDESKTOPSHORTCUT_MACHINE">
       <DirectorySearch Id="DesktopSearchMachine" Path="[%PUBLIC]\Desktop" Depth="0">
