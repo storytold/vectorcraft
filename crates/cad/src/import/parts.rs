@@ -80,6 +80,12 @@ impl ReadFrom for &Dxf<'_> {
     }
 }
 
+/// Takes the progress of a read and says whether to go on.
+type Watch = Box<dyn FnMut(PartProgress) -> ControlFlow<()>>;
+
+/// A [`Dxf`] opened to read its parts.
+type Opened<'a, 's> = PartReader<Reader<&'a Dxf<'s>>, Watch>;
+
 impl<'s> Dxf<'s> {
     /// The DXF of the drawing in `source`, and the notes of its conversion.
     fn of(source: Source<'s>) -> Result<(Self, Vec<String>), String> {
@@ -100,14 +106,14 @@ impl<'s> Dxf<'s> {
     }
 
     /// Reads it from its start, reporting how far it is to `steps`.
-    fn open(&self, room: Room, mut steps: Steps) -> Result<PartReader<Reader<&Self>, impl FnMut(PartProgress) -> ControlFlow<()>>, String> {
+    fn open(&self, room: Room, mut steps: Steps) -> Result<Opened<'_, 's>, String> {
         let mut options = PartOptions::default();
         options.batch_bytes = room.batch_bytes;
         options.max_tags = room.tags;
-        let watch = move |p: PartProgress| {
+        let watch: Watch = Box::new(move |p| {
             steps.at(p.done, p.total);
             if cancel::is_cancelled() { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
-        };
+        });
         PartReader::open(Reader::new(self), options, watch).map_err(|e| self.refusal(&e))
     }
 
