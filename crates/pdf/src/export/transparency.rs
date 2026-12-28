@@ -15,6 +15,7 @@ use vectorcraft_doc::symbol_overrides::{instance_art, part, scales_art_strokes, 
 use vectorcraft_doc::{ImageBlob, ImageObject, PatternDef, StandIn, SymbolBoxes};
 
 use super::exporter::address;
+use super::nodes::character_overprints;
 use super::paint::{drawn_about, may_move_object, may_move_tiles, tile_origin, writes_tiling};
 use super::{
     AppearanceItem, BezPath, BlendMode, Exporter, MAX_INLINE_DEPTH, Node, NodeKind, Paint, Rect, Shape, StrokeLayer, TextLayout, TextObject,
@@ -164,6 +165,12 @@ impl Exporter<'_> {
         let mut search = Search::new(self, Sought::Mixing, self.symbol_limit.saturating_sub(self.symbol_nodes));
         search.pattern_depth = self.pattern_depth;
         search.node(n, Some(TILE_PAGE), At { inline_depth: self.inline_depth, area: Some(TILE_PAGE), ..At::default() })
+    }
+
+    /// Whether the instance `n` of the symbol `name`, placed by `xf`, fits in the symbol objects the page
+    /// may still draw. One that does not is left out.
+    pub(super) fn has_room_for(&self, n: &Node, name: &str, xf: Affine) -> bool {
+        Search::new(self, Sought::Mixing, self.symbol_limit.saturating_sub(self.symbol_nodes)).instance_fits(n, name, xf, true)
     }
 
     /// Whether blending in `art`, the art of an opacity mask, reaches what the mask draws below it. The
@@ -611,7 +618,7 @@ impl<'s, 'a> Search<'s, 'a> {
         // A symbol instance's fill stains its art and is not drawn.
         let rows = if matches!(n.kind, NodeKind::SymbolInstance { .. }) { &[][..] } else { &n.appearance.items[..] };
         rows.iter().any(|i| i.overprint() && (!image || image_row_draws(i)) && self.row_overprints(i))
-            || matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| self.run_overprints(r)))
+            || ((ex.overprint || ex.darken_overprints) && matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| self.run_overprints(r))))
             || (ex.overprint
                 && n.colorize_overprints()
                 && n.extras().colorize.as_deref().is_some_and(|p| !self.discards_white(p))
@@ -640,10 +647,10 @@ impl<'s, 'a> Search<'s, 'a> {
     /// Whether the fill or stroke of the characters `r` overprints where they are drawn
     /// ([`Exporter::char_overprinting`]).
     fn run_overprints(&mut self, r: &vectorcraft_doc::TextRun) -> bool {
-        // Preparing a plate applies Discard White Overprint to characters.
-        let plate = self.ex.brush_plate.is_some();
-        let mut inks = |p: &Paint| !p.is_none() && (plate || !self.discards_white(p));
-        (r.style.overprint_fill && inks(&r.style.fill)) || (r.style.overprint_stroke && r.style.has_stroke() && inks(&r.style.stroke))
+        let ex = self.ex;
+        let mut inks = |on, p: &Paint| ex.paint_shows(p, 1.0) && character_overprints(on, p, ex.brush_plate.is_some(), |p| self.discards_white(p));
+        let c = &r.style;
+        r.inline.is_none() && (inks(c.overprint_fill, &c.fill) || (c.has_stroke() && inks(c.overprint_stroke, &c.stroke)))
     }
 
     /// Whether paint `p` loses its overprint to Discard White Overprint.

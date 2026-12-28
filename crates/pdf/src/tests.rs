@@ -48,6 +48,7 @@ mod measuring;
 mod mesh_export;
 mod mesh_plates;
 mod nested_patterns;
+mod object_blend;
 mod output;
 mod pattern_overprint;
 mod pdf13;
