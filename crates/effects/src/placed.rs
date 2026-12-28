@@ -369,6 +369,7 @@ impl<'a> LiveInstances<'a> {
         {
             let before = self.nodes.left();
             let given = self.given.get();
+            let placement = vectorcraft_doc::live::PlacementCharges::now();
             let mut outlined = r.clone();
             for c in &mut outlined.source {
                 if matches!(&c.kind, NodeKind::SymbolInstance { xf, .. } if keeps_axes(*xf)) {
@@ -377,13 +378,17 @@ impl<'a> LiveInstances<'a> {
             }
             // The art keeps the layout square, but its paths can cost more than an instance.
             // Keep the live source if that would change the placements retained by the Grid.
-            if [None, Some(self.doc)].into_iter().all(|doc| r.instances(doc) == outlined.instances(doc)) {
+            if !self.nodes.spent()
+                && vectorcraft_doc::live::fits_placement_work(0)
+                && [None, Some(self.doc)].into_iter().all(|doc| r.instances(doc) == outlined.instances(doc))
+            {
                 r.source = outlined.source;
             } else {
-                let discarded = before.saturating_sub(self.nodes.left());
+                let discarded = before.saturating_sub(self.nodes.left()).max(1);
                 self.discarded_grid_nodes.set(self.discarded_grid_nodes.get().saturating_add(discarded));
                 self.nodes.restart_with(before);
                 self.given.set(given);
+                placement.take_back();
             }
         } else if !vectorcraft_doc::live::is_live(n) && !stays {
             let clip = n.clipping_path_index();
@@ -1445,17 +1450,27 @@ mod mask_tests {
         let mut spec = vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(instance)], 10.0, 7.0);
         let vectorcraft_doc::RepeatKind::Grid { rows, cols, .. } = &mut spec.kind else { panic!("expected a Grid Repeat") };
         (*rows, *cols) = (500, 500);
-        let mut grid = Node::new(NodeId(52), NodeKind::Repeat(spec));
-        let live = LiveInstances { grid_sources: true, ..LiveInstances::new(&doc, HashSet::from(["Badge".to_owned()])) };
-        live.nodes.restart_with(128);
+        // A retained-art limit or a placement limit can refuse the outline. Otherwise it fits but
+        // reduces the Grid's copies, so all three attempts keep the live source.
+        for (allowance, placement_limit) in [(8, 128), (128, 8), (128, 128)] {
+            let mut grid = Node::new(NodeId(52), NodeKind::Repeat(spec.clone()));
+            let live = LiveInstances { grid_sources: true, ..LiveInstances::new(&doc, HashSet::from(["Badge".to_owned()])) };
+            live.nodes.restart_with(allowance);
+            let mut placement_room = placement_limit;
 
-        live.outline_in(&mut grid, &mut Vec::new(), 0, false);
+            vectorcraft_doc::live::with_placement_work(&mut placement_room, || {
+                live.outline_in(&mut grid, &mut Vec::new(), 0, false);
+                ((), 0)
+            })
+            .expect("discarded outlines leave room for the live Grid");
 
-        let NodeKind::Repeat(spec) = &grid.kind else { panic!("a grid") };
-        assert!(holds_instance(&spec.repeated()[0]));
-        assert_eq!(spec.instances(Some(&doc)), 250_000);
-        assert!(live.discarded_grid_nodes.get() > 0);
-        assert_eq!(live.nodes.left(), 128);
+            let NodeKind::Repeat(spec) = &grid.kind else { panic!("a grid") };
+            assert!(holds_instance(&spec.repeated()[0]));
+            assert_eq!(spec.instances(Some(&doc)), 250_000);
+            assert!(live.discarded_grid_nodes.get() > 0);
+            assert_eq!(live.nodes.left(), allowance);
+            assert_eq!(placement_room, placement_limit);
+        }
     }
 
     /// Three squares, each with an unlinked opacity mask that shows `art`.
