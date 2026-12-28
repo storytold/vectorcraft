@@ -25,6 +25,8 @@ log = { workspace = true }
 # from one; the index and the check build on every target. Natively it brings its store and HTTP
 # client too, already in every app through vectorcraft-engine.
 craft-font-store = { workspace = true }
+# The characters of a font whose only character table is a Mac Roman one.
+craft-font-cmap = { workspace = true }
 thiserror = { workspace = true }
 # Font subsets for embedding (SVG @font-face); MIT OR Apache-2.0, already used by the PDF writer
 # (which turns on `variable-fonts` too: named instances of variable fonts are instanced).

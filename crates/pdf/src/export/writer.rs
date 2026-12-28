@@ -19,7 +19,10 @@ pub(crate) struct Writer {
     /// `cmyk_blending`).
     cmyk: bool,
     /// Spot colours written with a Lab alternate, gathered from the exporters ([`Self::absorb`]).
-    lab_spots: Vec<(String, vectorcraft_color::cms::Lab)>,
+    lab_spots: Vec<crate::lab_spot::LabSpot>,
+    /// The document is CMYK, so its canvas mixes two spot inks of a gradient in CMYK
+    /// ([`vectorcraft_doc::inks::shown_gradient`]).
+    mixes_in_cmyk: bool,
     /// Spot colors written with an RGB alternate, gathered from the exporters ([`Self::absorb`]).
     rgb_spots: Vec<crate::rgb_spot::RgbSpot>,
     warnings: Vec<String>,
@@ -160,6 +163,7 @@ impl Writer {
             cmyk: out.blends_cmyk(cmyk),
             out: Arc::new(out),
             lab_spots: vec![],
+            mixes_in_cmyk: doc.color_mode == vectorcraft_doc::ColorMode::Cmyk,
             rgb_spots: vec![],
             warnings,
             rgb_in_cmyk: RgbInCmyk::default(),
@@ -375,7 +379,7 @@ impl Writer {
             cmyk_blending(&mut bytes, self.out.tagged, profile.as_deref(), without);
         }
         let lab = !self.lab_spots.is_empty() && !self.out.standard.cmyk_only();
-        let bytes = if lab { crate::lab_spot::lab_alternates(bytes, &self.lab_spots) } else { bytes };
+        let bytes = if lab { crate::lab_spot::lab_alternates(bytes, &self.lab_spots, self.mixes_in_cmyk)? } else { bytes };
         let bytes =
             if self.rgb_spots.is_empty() { bytes } else { crate::rgb_spot::rgb_alternates(bytes, &self.rgb_spots, self.out.tagged, self.version)? };
         let (bytes, settings) = self.out.write_catalog(bytes, display_doc_title)?;
