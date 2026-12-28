@@ -252,6 +252,6 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
 
 fn run_ui(app: &mut VectorcraftApp, id: &str, params: Value) {
     if let Err(e) = app.run(id, params) {
-        app.ui.status = e;
+        app.status(e);
     }
 }

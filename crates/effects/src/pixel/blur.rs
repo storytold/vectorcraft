@@ -1,9 +1,11 @@
 //! Blur › Radial Blur and Smart Blur (Normal, Edge Only and Overlay Edge).
 
+use std::ops::Range;
+
 use craft_geom::{Affine, Point, Rect, Vec2};
 
 use super::pixelate::{Place, cell, rand};
-use super::{PixelSpace, Px16, box_blur, pick, to8, to16, with_margin};
+use super::{PixelSpace, Px16, add, mean, pick, sub, to8, to16};
 
 /// Zoom's total spread, in log scale: `amount` 100 scales the content between 1/√2 and √2.
 pub(super) fn zoom_extent(amount: f64) -> f64 {
@@ -171,15 +173,122 @@ pub(super) fn edge_reach(radius: f64, samples: u32) -> f64 {
     radius + radius / (samples.clamp(3, 15) as f64 - 1.0)
 }
 
-/// `src` (rows of `w` pixels) box-blurred with radius `prefilter`, the copy that the offsets of
-/// [`smart_grid`] are read from, with the `prefilter` pixels on each side of the raster that the blur
-/// spreads into; `None` when they are read from `src` itself.
-fn smart_near(src: &[Px16], w: usize, h: usize, prefilter: usize) -> Option<Vec<Px16>> {
-    (prefilter > 0).then(|| {
-        let mut b = with_margin(src, w, h, prefilter);
-        box_blur(&mut b, w + 2 * prefilter, prefilter);
-        b
-    })
+/// The box-blurred copy of a raster that the offsets of [`smart_grid`] are read from, with the
+/// pixels on each side of the raster that the blur spreads into. It is made a row at a time from the
+/// top, and only in the columns that are read, so that it holds one row however wide the blur is.
+struct SmartCopy<'a> {
+    /// The raster: rows of `w` pixels, `h` of them.
+    src: &'a [Px16],
+    w: usize,
+    h: usize,
+    /// The radius of the blur, and how far the copy goes past each side of the raster.
+    r: usize,
+    /// The columns that are read, counted from `r` pixels before the raster: in order and apart.
+    spans: Vec<Range<usize>>,
+    /// For each column, the sum over the rows in reach of the raster's rows blurred along themselves.
+    sums: Vec<[u64; 4]>,
+    /// A row of the raster blurred along itself, and then the copy's row.
+    line: Vec<Px16>,
+    /// The first row of the copy that `sums` has not reached.
+    next: isize,
+}
+
+impl<'a> SmartCopy<'a> {
+    /// The copy of `src` (`w` × `h`) blurred with radius `r`, read at `offsets` from its pixels.
+    fn new(src: &'a [Px16], w: usize, h: usize, r: usize, offsets: &[(isize, isize)]) -> Self {
+        let wide = w + 2 * r;
+        let mut starts: Vec<isize> = offsets.iter().map(|(dx, _)| dx + r as isize).collect();
+        starts.sort_unstable();
+        starts.dedup();
+        let inside = |x: isize| x.clamp(0, wide as isize) as usize;
+        let mut spans: Vec<Range<usize>> = Vec::new();
+        for span in starts.into_iter().map(|x| inside(x)..inside(x + w as isize)).filter(|span| !span.is_empty()) {
+            match spans.last_mut() {
+                Some(last) if span.start <= last.end => last.end = last.end.max(span.end),
+                _ => spans.push(span),
+            }
+        }
+        Self { src, w, h, r, spans, sums: vec![[0; 4]; wide], line: vec![[0; 4]; wide], next: -(r as isize) }
+    }
+
+    /// Row `y` of the copy (from -`r`, and no row before the last one asked for), whose first pixel
+    /// lies `r` pixels before the raster. Only the columns of `spans` hold it.
+    fn row(&mut self, y: isize) -> &[Px16] {
+        let r = self.r as isize;
+        while self.next <= y {
+            // The row that comes into reach, and the one that leaves it.
+            self.change(self.next + r, add);
+            self.change(self.next - r - 1, sub);
+            self.next += 1;
+        }
+        let n = 2 * self.r as u64 + 1;
+        for span in &self.spans {
+            for (o, sum) in self.line.iter_mut().zip(&self.sums).take(span.end).skip(span.start) {
+                *o = mean(sum, n);
+            }
+        }
+        &self.line
+    }
+
+    /// Adds row `y` of the raster, blurred along itself, to the sums or takes it away (`change`);
+    /// nothing for a row outside the raster.
+    fn change(&mut self, y: isize, change: fn(&mut [u64; 4], &Px16)) {
+        let Some(y) = usize::try_from(y).ok().filter(|y| *y < self.h) else { return };
+        let Some(row) = self.src.get(y * self.w..(y + 1) * self.w) else { return };
+        let n = 2 * self.r + 1;
+        for span in &self.spans {
+            // The pixels in reach of the one before the span. Those in reach of column `x` end at
+            // the raster's pixel `x`, as the columns start `r` pixels before the raster.
+            let mut acc = [0u64; 4];
+            row.iter().take(span.start).skip(span.start.saturating_sub(n)).for_each(|p| add(&mut acc, p));
+            let columns = self.line.iter_mut().zip(&mut self.sums).enumerate();
+            for (x, (o, sum)) in columns.take(span.end).skip(span.start) {
+                if let Some(p) = row.get(x) {
+                    add(&mut acc, p);
+                }
+                if let Some(p) = x.checked_sub(n).and_then(|i| row.get(i)) {
+                    sub(&mut acc, p);
+                }
+                *o = mean(&acc, n as u64);
+                change(sum, o);
+            }
+        }
+    }
+}
+
+/// Is a pixel `c` on an edge beside `n`: does a channel of `n` lie more than `t` levels from its own,
+/// and do `c`'s channels add up to at least `n`'s?
+fn on_edge(c: &Px16, n: &Px16, t: i32) -> bool {
+    let sum = |p: &Px16| p.iter().map(|v| u32::from(*v)).sum::<u32>();
+    !close(n, c, t) && sum(c) >= sum(n)
+}
+
+/// Marks in `edge` the pixels of `src` (`w` × `h`) on an edge ([`on_edge`]) beside a pixel at one of
+/// `offsets` in the copy blurred with radius `r` ([`SmartCopy`]).
+fn mark_copy_edges(src: &[Px16], (w, h): (usize, usize), r: usize, offsets: &[(isize, isize)], t: i32, edge: &mut [bool]) {
+    let mut copy = SmartCopy::new(src, w, h, r, offsets);
+    // The rows with a pixel that isn't marked yet: the others have nothing to look for.
+    let open: Vec<bool> = edge.chunks_exact(w).map(|row| row.contains(&false)).collect();
+    for y in -(r as isize)..(h + r) as isize {
+        // The raster's rows that read row `y` of the copy, and how far to the side.
+        let readers = offsets.iter().filter_map(|(dx, dy)| Some((*dx, usize::try_from(y - dy).ok().filter(|row| open.get(*row) == Some(&true))?)));
+        let mut readers = readers.peekable();
+        if readers.peek().is_none() {
+            continue;
+        }
+        let line = copy.row(y);
+        for (dx, row) in readers {
+            // Where the raster's first pixel reads the row. What lies past its ends is transparent,
+            // as it is in the raster itself.
+            let start = dx + r as isize;
+            let (skip, from) = (usize::try_from(-start).unwrap_or(0), usize::try_from(start).unwrap_or(0));
+            let pixels = row * w..(row + 1) * w;
+            let (Some(own), Some(edge)) = (src.get(pixels.clone()), edge.get_mut(pixels)) else { continue };
+            for ((e, c), n) in edge.iter_mut().zip(own).skip(skip).zip(line.iter().skip(from)) {
+                *e = *e || on_edge(c, n, t);
+            }
+        }
+    }
 }
 
 /// How far Smart Blur's passes look, in their standard deviations.
@@ -359,32 +468,24 @@ pub(super) fn smart(data: &mut [[u8; 4]], w: usize, h: usize, px: f64, radius: f
 pub(super) fn smart_edges(data: &mut [[u8; 4]], w: usize, h: usize, px: f64, radius: f64, threshold: f64, samples: u32, overlay: bool) {
     let src = to16(data);
     let t = levels(threshold);
-    let sum = |p: &Px16| p.iter().map(|v| u32::from(*v)).sum::<u32>();
     let r = if radius.is_nan() { 0.0 } else { (radius / px).min(MAX_SMART) };
     // Spread over whole pixels, so that the outermost offsets lie within `r` and are kept.
     let (offsets, prefilter) = smart_grid(r.floor(), samples);
     let wide: Vec<(isize, isize)> = offsets.into_iter().filter(|o| o.hypot() > 1.0 && o.hypot() <= r).map(|o| (o.x as isize, o.y as isize)).collect();
     let nearest = [(1, 0), (-1, 0), (0, 1), (0, -1)];
-    let blurred = smart_near(&src, w, h, prefilter);
-    // Pixel (`x`, `y`) of a `w` × `h` raster; transparent beyond it.
-    let read = |px: &[Px16], (w, h): (usize, usize), x: isize, y: isize| match (usize::try_from(x), usize::try_from(y)) {
-        (Ok(x), Ok(y)) if x < w && y < h => px.get(y * w + x).copied().unwrap_or_default(),
+    // Pixel (`x`, `y`) of the raster; transparent beyond it.
+    let read = |x: isize, y: isize| match (usize::try_from(x), usize::try_from(y)) {
+        (Ok(x), Ok(y)) if x < w && y < h => src.get(y * w + x).copied().unwrap_or_default(),
         _ => [0; 4],
     };
-    let around = prefilter as isize;
     let mut edge = vec![false; src.len()];
     for (y, (row, out)) in src.chunks_exact(w).zip(edge.chunks_exact_mut(w)).enumerate().take(h) {
         for (x, (c, e)) in row.iter().zip(out.iter_mut()).enumerate() {
-            let own = sum(c);
-            let differs = |n: &Px16| !close(n, c, t) && own >= sum(n);
-            // The pixel at the offset and, with `copy`, its blurred copy, which spreads past the raster.
-            let found = |(dx, dy): &(isize, isize), copy: bool| {
-                let (sx, sy) = (x as isize + dx, y as isize + dy);
-                let near = |b: &[Px16]| differs(&read(b, (w + 2 * prefilter, h + 2 * prefilter), sx + around, sy + around));
-                differs(&read(&src, (w, h), sx, sy)) || (copy && blurred.as_deref().is_some_and(near))
-            };
-            *e = nearest.iter().any(|o| found(o, false)) || wide.iter().any(|o| found(o, true));
+            *e = nearest.iter().chain(&wide).any(|(dx, dy)| on_edge(c, &read(x as isize + dx, y as isize + dy), t));
         }
+    }
+    if prefilter > 0 {
+        mark_copy_edges(&src, (w, h), prefilter, &wide, t, &mut edge);
     }
     if overlay {
         smart(data, w, h, px, radius, threshold, samples);
@@ -395,6 +496,109 @@ pub(super) fn smart_edges(data: &mut [[u8; 4]], w: usize, h: usize, px: f64, rad
             *p = [a; 4];
         } else if !overlay {
             *p = [0, 0, 0, a];
+        }
+    }
+}
+
+#[cfg(test)]
+mod copy_tests {
+    use super::super::{box_cols, box_rows, with_margin};
+    use super::*;
+
+    /// `src` (`w` × `h`) with `r` clear pixels on each side, box-blurred with radius `r` at once.
+    fn whole_copy(src: &[Px16], w: usize, h: usize, r: usize) -> Vec<Px16> {
+        let mut copy = with_margin(src, w, h, r);
+        let mut rows = vec![[0u16; 4]; copy.len()];
+        box_rows(&copy, &mut rows, w + 2 * r, r);
+        box_cols(&rows, &mut copy, w + 2 * r, r);
+        copy
+    }
+
+    /// The offsets of [`smart_grid`] in whole pixels, and the radius of the blur.
+    fn grid(radius: f64, samples: u32) -> (Vec<(isize, isize)>, usize) {
+        let (offsets, r) = smart_grid(radius, samples);
+        (offsets.into_iter().map(|o| (o.x as isize, o.y as isize)).collect(), r)
+    }
+
+    /// The copy made a row at a time holds, in each column that is read, the pixels of the one
+    /// blurred at once: in rasters wider and narrower than the gaps between the offsets.
+    #[test]
+    fn a_copy_made_by_rows_is_the_one_blurred_at_once() {
+        for (w, h, radius, samples, columns) in
+            [(40, 9, 37.0, 5, 58), (7, 50, 37.0, 5, 7), (15, 11, 60.0, 7, 25), (64, 48, 20.0, 9, 68), (1, 1, 60.0, 7, 1)]
+        {
+            let src: Vec<Px16> = (0..w * h).map(|i| [i * 7_919, i * 104_729 + 11, i * i * 31, 65_535 - i].map(|v| (v % 65_536) as u16)).collect();
+            let (offsets, r) = grid(radius, samples);
+            let whole = whole_copy(&src, w, h, r);
+            let mut copy = SmartCopy::new(&src, w, h, r, &offsets);
+            let spans = copy.spans.clone();
+            assert_eq!(spans.iter().map(Range::len).sum::<usize>(), columns, "{w} × {h}");
+            let (mut got, mut want) = (Vec::new(), Vec::new());
+            for (y, row) in whole.chunks_exact(w + 2 * r).enumerate() {
+                let line = copy.row(y as isize - r as isize);
+                for span in &spans {
+                    got.extend_from_slice(&line[span.clone()]);
+                    want.extend_from_slice(&row[span.clone()]);
+                }
+            }
+            assert_eq!(want.len(), columns * (h + 2 * r), "{w} × {h}");
+            assert_eq!(got, want, "{w} × {h}");
+        }
+    }
+
+    /// The copy of a wide and low raster holds one row of it, not the hundreds of rows its blur
+    /// spreads into above and below.
+    #[test]
+    fn a_copy_of_a_low_raster_holds_one_row() {
+        let (w, h) = (30_000, 8);
+        let src = vec![[65_535u16; 4]; w * h];
+        let (offsets, r) = grid(3333.0, 5);
+        assert_eq!(r, 833);
+        let mut copy = SmartCopy::new(&src, w, h, r, &offsets);
+        copy.row((h + r) as isize - 1);
+        // 32 bytes a column for the sums and 8 for the row.
+        let held = copy.sums.capacity() * size_of::<[u64; 4]>() + copy.line.capacity() * size_of::<Px16>();
+        assert!(held <= (w + 2 * r) * 40, "{held} bytes");
+    }
+
+    /// Edge Only draws the edges that a search through the copy blurred at once finds, some of which
+    /// the pixels at the offsets alone don't show.
+    #[test]
+    fn edges_are_those_the_whole_copy_shows() {
+        // A dark band and a dark spot, narrower than the gaps between the offsets.
+        let dark = |x: usize, y: usize| (20..24).contains(&x) || ((60..66).contains(&x) && (10..15).contains(&y));
+        for (w, h, radius, samples) in [(90, 90, 30.0, 5), (90, 4, 30.0, 5), (26, 90, 30.0, 5), (100, 90, 41.0, 7)] {
+            let data: Vec<[u8; 4]> = (0..w * h).map(|i| if dark(i % w, i / w) { [60, 60, 60, 255] } else { [200, 200, 200, 255] }).collect();
+            let src = to16(&data);
+            let (offsets, r) = grid(radius, samples);
+            let whole = whole_copy(&src, w, h, r);
+            let read = |px: &[Px16], w: usize, x: isize, y: isize| match (usize::try_from(x), usize::try_from(y)) {
+                (Ok(x), Ok(y)) if x < w => px.get(y * w + x).copied().unwrap_or_default(),
+                _ => [0; 4],
+            };
+            let t = levels(20.0);
+            let search = |with_copy: bool| -> Vec<[u8; 4]> {
+                let found = |i: usize| {
+                    let (x, y) = ((i % w) as isize, (i / w) as isize);
+                    let nearest = [(1, 0), (-1, 0), (0, 1), (0, -1)].iter().any(|(dx, dy)| on_edge(&src[i], &read(&src, w, x + dx, y + dy), t));
+                    let around = r as isize;
+                    nearest
+                        || offsets.iter().filter(|(dx, dy)| (1.5..=radius).contains(&(*dx as f64).hypot(*dy as f64))).any(|(dx, dy)| {
+                            let (x, y) = (x + dx, y + dy);
+                            on_edge(&src[i], &read(&src, w, x, y), t)
+                                || (with_copy && on_edge(&src[i], &read(&whole, w + 2 * r, x + around, y + around), t))
+                        })
+                };
+                (0..w * h).map(|i| if found(i) { [255; 4] } else { [0, 0, 0, 255] }).collect()
+            };
+            let mut drawn = data.clone();
+            smart_edges(&mut drawn, w, h, 1.0, radius, 20.0, samples, false);
+            assert_eq!(drawn, search(true), "{w} × {h}, radius {radius}");
+            // In the middle of the raster no sample lies outside it. At (43, 45) the samples lie on
+            // columns 13, 28, 43, 58 and 73, beside the band, and the copy's column 28 holds part of it.
+            if (w, h) == (90, 90) {
+                assert_eq!((drawn[45 * w + 43], search(false)[45 * w + 43]), ([255; 4], [0, 0, 0, 255]));
+            }
         }
     }
 }

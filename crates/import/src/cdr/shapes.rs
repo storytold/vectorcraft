@@ -1,6 +1,6 @@
 //! A drawing's objects as VectorCraft art: paths, live rectangles and ellipses, groups, solid and
 //! gradient fills, strokes, and the spot colors they and the text use as swatches. Fills of tiles
-//! are made in [`super::tiles`].
+//! are made in [`super::tiles`] and [`super::vector_tiles`].
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -22,6 +22,8 @@ const MAX_DEPTH: usize = 256;
 /// The width, in points, of a stroke made from an outline of width 0: the width PDF import gives a
 /// line width of 0 (`crates/pdf/src/import/state.rs`).
 const HAIRLINE: f64 = 0.25;
+/// The widest outline the CDR importer draws, in points.
+pub(super) const MAX_OUTLINE_WIDTH: f64 = 1000.0;
 /// Stops of editable gradients placed during a CDR import, master copies included.
 const MAX_FOUNTAIN_STOPS: usize = 262_144;
 
@@ -46,6 +48,9 @@ pub(super) struct Builder {
     /// What copies of master art onto the pages may still take ([`super::MAX_MASTER_COPIES`] at
     /// the start).
     pub(super) copies_left: usize,
+    /// How many anchors and objects the document may still get ([`super::room::Room::FULL`] at the
+    /// start).
+    pub(super) room: super::room::Room,
     /// Horizontal and vertical guidelines, as guides of the pages' artboards.
     pub(super) guide_list: Vec<Guide>,
     /// Guidelines at other angles, as guide paths.
@@ -53,9 +58,10 @@ pub(super) struct Builder {
     /// Hidden guidelines, as guides and guide paths of a hidden layer of their own.
     pub(super) hidden_guides: Vec<Guide>,
     pub(super) hidden_paths: Vec<Arc<Node>>,
-    /// Colors read in each model, which picks the document's color mode.
-    pub(super) cmyk: usize,
-    pub(super) rgb: usize,
+    /// CMYK color uses read for the document's color mode.
+    pub(super) cmyk: u64,
+    /// RGB color uses read for the document's color mode.
+    pub(super) rgb: u64,
     /// The spot colors used, in the order first seen, with their full-strength color and the tint
     /// of the use it was worked out from (`None`: the file stores no color for it).
     spots: Vec<(String, Color, Option<f32>)>,
@@ -71,6 +77,15 @@ pub(super) struct Builder {
     pub(super) recolored_left: u64,
     /// The pattern swatches already made for fills of tiles.
     pub(super) patterns: super::tiles::Made,
+    /// The pattern swatches already made for vector pattern fills.
+    pub(super) vector_patterns: super::vector_tiles::Made,
+    /// The bounds and outlines of each vector pattern drawing.
+    pub(super) pattern_drawings: super::vector_tiles::Drawings,
+    /// What the drawings of vector pattern swatches may still take, excluding tile clipping groups
+    /// ([`super::vector_tiles::MAX_PATTERN_ART`] at the start).
+    pub(super) pattern_art_left: usize,
+    /// Scale from drawing points to the current swatch's points, or 1 on a page.
+    pub(super) pattern_scale: f64,
     /// How many rectangles the tiles of two-color pictures may still take
     /// ([`super::tiles::MAX_ALL_CELLS`] at the start).
     pub(super) cells_left: usize,
@@ -78,14 +93,15 @@ pub(super) struct Builder {
     pub(super) pattern_inks_lost: bool,
     /// The names the document's swatches and the drawing's spot colors leave free.
     pub(super) names: FreeSwatchNames,
-    /// How many bitmaps were left out because they lay past the document's range or could not be
-    /// stored.
+    /// How many bitmaps were left out because they lay past the document's range, did not fit
+    /// [`Self::room`] or could not be stored.
     pub(super) bitmaps_left_out: usize,
     /// How many text objects were left out because their matrices placed them nowhere or past the
-    /// document's range.
+    /// document's range, or because they did not fit [`Self::room`].
     pub(super) text_left_out: usize,
-    /// How many shapes were left out because they had no path or lay past the document's range, and
-    /// how many lists of objects because they were nested past [`MAX_DEPTH`].
+    /// How many shapes were left out because they had no path, lay past the document's range or did
+    /// not fit [`Self::room`], how many groups because they did not fit it, and how many lists of
+    /// objects because they were nested past [`MAX_DEPTH`].
     shapes_left_out: usize,
     /// A container was left clipping nothing because its shapes, bitmaps or text were left out.
     pub(super) frames_emptied: bool,
@@ -105,6 +121,10 @@ pub(super) struct Builder {
     pub(super) line_heights: HashMap<(String, String), f64>,
     /// An editable fountain was kept without applying an unverified placement field.
     pub(super) fountain_approximated: bool,
+    /// The arrowheads made for outlines.
+    pub(super) arrows: super::arrows::Made,
+    /// An arrowhead is on a stroke thinner than the least weight arrowheads are drawn at.
+    pub(super) thin_heads: bool,
     /// Placed copies of a shared CDR paint each take their own editable stops.
     fountain_stops_left: usize,
 }
@@ -118,6 +138,7 @@ impl Builder {
             notes: Vec::new(),
             pages_cut: false,
             copies_left: super::MAX_MASTER_COPIES,
+            room: super::room::Room::FULL,
             guide_list: Vec::new(),
             guide_paths: Vec::new(),
             hidden_guides: Vec::new(),
@@ -131,6 +152,10 @@ impl Builder {
             bitmaps_seen: HashSet::new(),
             recolored_left: super::bitmaps::MAX_RECOLORED_PIXELS,
             patterns: HashMap::new(),
+            vector_patterns: HashMap::new(),
+            pattern_drawings: HashMap::new(),
+            pattern_art_left: super::vector_tiles::MAX_PATTERN_ART,
+            pattern_scale: 1.0,
             cells_left: super::tiles::MAX_ALL_CELLS,
             pattern_inks_lost: false,
             bitmaps_left_out: 0,
@@ -144,6 +169,8 @@ impl Builder {
             text_path_costs: HashMap::new(),
             line_heights: HashMap::new(),
             fountain_approximated: false,
+            arrows: super::arrows::Made::new(),
+            thin_heads: false,
             fountain_stops_left: MAX_FOUNTAIN_STOPS,
         }
     }
@@ -154,9 +181,13 @@ impl Builder {
         let layers = d.pages.iter().flat_map(|p| &p.layers).chain(&d.master);
         let mut stack: Vec<&cd::Object> = layers.flat_map(|l| &l.objects).collect();
         let mut fountains = HashSet::new();
+        let mut drawings = HashSet::new();
         while let Some(o) = stack.pop() {
             match o {
-                cd::Object::Shape(s) => self.learn_shape_spots(s, &mut fountains),
+                cd::Object::Shape(s) => {
+                    self.learn_shape_spots(s, &mut fountains);
+                    stack.extend(pattern_drawing(s, &mut drawings));
+                }
                 // A bitmap's colors become its pixels, so they add no swatch.
                 cd::Object::Image(_) => {}
                 cd::Object::Text(t) => {
@@ -169,6 +200,7 @@ impl Builder {
                 cd::Object::Group { objects: kids, .. } => stack.extend(kids),
                 cd::Object::Clip { container, objects } => {
                     self.learn_shape_spots(container, &mut fountains);
+                    stack.extend(pattern_drawing(container, &mut drawings));
                     stack.extend(objects);
                 }
             }
@@ -232,11 +264,7 @@ impl Builder {
                 cd::Object::Image(img) => out.extend(self.image(img, to_doc).map(|n| with_flags(n, img.flags))),
                 cd::Object::Text(t) => out.extend(self.text(t, to_doc).map(|n| with_flags(n, t.flags))),
                 cd::Object::Group { objects: kids, flags } => {
-                    let children = self.objects_at(kids, to_doc, depth + 1);
-                    if !children.is_empty() {
-                        let group = Arc::new(Node::new(self.doc.alloc_id(), NodeKind::Group { children, clip: false }));
-                        out.push(with_flags(group, *flags));
-                    }
+                    out.extend(self.group(kids, to_doc, depth).map(|n| with_flags(n, *flags)));
                 }
                 // A clipping group whose clipping path keeps the container's paint: its fill
                 // behind the clipped objects and its outline over them.
@@ -245,13 +273,10 @@ impl Builder {
                     // behind the fill becomes a shape of its own below the clipping group, the
                     // two in a group of their own.
                     let behind = container.outline.as_ref().is_some_and(|o| o.behind_fill);
-                    let (outline, clip) = if behind {
-                        // The clipping path takes no graded transparency, so its outline takes none.
-                        let only = cd::Shape { fill: None, fountain: None, tiles: None, opacity_mask: None, ..(**container).clone() };
-                        let outline = self.shape(&only, to_doc, false);
-                        (outline, self.shape(&cd::Shape { outline: None, ..(**container).clone() }, to_doc, true))
+                    let clip = if behind {
+                        self.grouped(|b| b.shape(&cd::Shape { outline: None, ..(**container).clone() }, to_doc, true))
                     } else {
-                        (None, self.shape(container, to_doc, true))
+                        self.grouped(|b| b.shape(container, to_doc, true))
                     };
                     let Some(clip) = clip else { continue };
                     let mut children = vec![clip];
@@ -260,6 +285,15 @@ impl Builder {
                     if children.len() == 1 && dropped != (self.shapes_left_out, self.bitmaps_left_out, self.text_left_out) {
                         self.frames_emptied = true;
                     }
+                    // The outline takes its room after the clipped objects. The clipping path takes
+                    // no graded transparency, so its outline takes none.
+                    let outline = if behind {
+                        let only =
+                            cd::Shape { fill: None, fountain: None, tiles: None, vector_tiles: None, opacity_mask: None, ..(**container).clone() };
+                        self.grouped(|b| b.shape(&only, to_doc, false))
+                    } else {
+                        None
+                    };
                     let mut group = Node::new(self.doc.alloc_id(), NodeKind::Group { children, clip: true });
                     // A see-through container's fill knocks out the outline behind it, so the two
                     // parts do not add up their transparency where they overlap; the clipped
@@ -288,11 +322,33 @@ impl Builder {
         out
     }
 
+    /// Makes a group if it has children and fits in the document.
+    fn group(&mut self, kids: &[cd::Object], to_doc: Affine, depth: usize) -> Option<Arc<Node>> {
+        if kids.is_empty() {
+            return None;
+        }
+        let children = self.grouped(|b| Some(b.objects_at(kids, to_doc, depth + 1)).filter(|children| !children.is_empty()))?;
+        Some(Arc::new(Node::new(self.doc.alloc_id(), NodeKind::Group { children, clip: false })))
+    }
+
+    /// What `make` gives a group to hold, after taking the room of the group itself, which is given
+    /// back when `make` gives nothing. A group without room counts as left out, and nothing is made
+    /// for it.
+    fn grouped<T>(&mut self, make: impl FnOnce(&mut Self) -> Option<T>) -> Option<T> {
+        if !self.take_room(0, 1) {
+            self.shapes_left_out += 1;
+            return None;
+        }
+        let made = make(self);
+        self.room.objects += usize::from(made.is_none());
+        made
+    }
+
     /// Shape `s` placed by `to_doc`; as a clipping path when `clipping`.
     fn shape(&mut self, s: &cd::Shape, to_doc: Affine, clipping: bool) -> Option<Arc<Node>> {
         let m = to_doc * affine(&s.matrix);
-        let (path, live) = outline_of(&s.geometry, m)?;
-        if path.is_empty() || !in_range(&path) {
+        let (mut path, live) = outline_of(&s.geometry, m)?;
+        if path.is_empty() || !in_range(&path) || !self.take_room(path.anchor_count(), 1) {
             self.shapes_left_out += 1;
             self.note(Warning::TooDeep);
             return None;
@@ -300,7 +356,7 @@ impl Builder {
         // In paint order: an outline behind the fill comes first.
         let mut items = Vec::new();
         if let Some(o) = s.outline.as_ref().filter(|o| o.behind_fill) {
-            items.push(AppearanceItem::Stroke(self.stroke(o, &s.matrix)));
+            items.push(AppearanceItem::Stroke(self.arrowed_stroke(o, s, &mut path)));
         }
         let fill = if let Some(f) = &s.fountain {
             let bounds = match &s.geometry {
@@ -319,16 +375,12 @@ impl Builder {
             let paint = self.tile_fill(t, to_doc, path.control_bounds().unwrap_or_default());
             items.extend(paint.map(|p| AppearanceItem::Fill(FillLayer::new(p))));
         }
-        // The reader gives the vector pattern it read without a warning, and it is not drawn yet.
-        if s.vector_tiles.is_some() {
-            self.note(Warning::UnsupportedFills);
-        }
-        // The reader gives the arrowheads it read without a warning.
-        if s.arrowheads.start.is_some() || s.arrowheads.end.is_some() {
-            self.note(Warning::Arrowheads);
+        if let Some(t) = &s.vector_tiles {
+            let paint = self.vector_tile_fill(t, to_doc, path.control_bounds().unwrap_or_default());
+            items.extend(paint.map(|p| AppearanceItem::Fill(FillLayer::new(p))));
         }
         if let Some(o) = s.outline.as_ref().filter(|o| !o.behind_fill) {
-            items.push(AppearanceItem::Stroke(self.stroke(o, &s.matrix)));
+            items.push(AppearanceItem::Stroke(self.arrowed_stroke(o, s, &mut path)));
         }
         // Without the winding flag, a curve of several subpaths is filled with holes where they
         // overlap: VectorCraft's own choice of rule for it.
@@ -410,6 +462,9 @@ impl Builder {
         if stops.len() == 2 {
             stops[0].midpoint = midpoint;
         }
+        if !self.take_room(mask_path.anchor_count(), 1) {
+            return None;
+        }
         // A mask left out above uses none of the stops and approximates nothing.
         self.fountain_stops_left = left;
         self.fountain_approximated |= midpoint != raw_midpoint || (midpoint != 0.5 && fill.stops.len() != 2);
@@ -470,20 +525,10 @@ impl Builder {
     }
 
     /// The stroke of outline `o`, with width and dash lengths in the drawing's points on the
-    /// page, scaled by `matrix` when the outline scales with the object. Callers drawing in
-    /// another space rescale those lengths.
+    /// page, scaled by `matrix` when the outline scales with the object and by the uniform scale
+    /// of the swatch when drawing one. Callers drawing text convert the lengths to type space.
     pub(super) fn stroke(&mut self, o: &cd::Outline, matrix: &cd::Matrix) -> StrokeLayer {
-        // The width of an outline scaled with the shape is multiplied by the square root of the
-        // matrix's area factor (R50). For a matrix that scales x and y differently, that width is
-        // VectorCraft's own value.
-        let width = if o.scale_with {
-            let [a, b, c, d, _, _] = matrix.0;
-            o.width * (a * d - b * c).abs().sqrt()
-        } else {
-            o.width
-        };
-        // A drawn outline of width 0 shows as a hairline, as a PDF line width of 0 does.
-        let width = if width.is_finite() && width > 0.0 { width.min(1000.0) } else { HAIRLINE };
+        let width = (outline_width(o, matrix) * self.pattern_scale).min(MAX_OUTLINE_WIDTH);
         let mut l = StrokeLayer::new(self.paint(&o.color), width);
         l.cap = match o.cap {
             cd::Cap::Butt => LineCap::Butt,
@@ -596,9 +641,25 @@ impl Builder {
             self.note(Warning::TooDeep);
             return;
         }
+        if !self.take_room(path.anchor_count(), 1) {
+            return;
+        }
         let n = Node::new(self.doc.alloc_id(), NodeKind::Path { path, rule: FillRule::NonZero, live: None, clipping: false, guide: true });
         if hidden { self.hidden_paths.push(Arc::new(n)) } else { self.guide_paths.push(Arc::new(n)) }
     }
+}
+
+/// The uncapped width of an outline in drawing points, using a hairline for a missing width.
+pub(super) fn outline_width(o: &cd::Outline, matrix: &cd::Matrix) -> f64 {
+    // An outline scaled with its shape uses the square root of the matrix's area factor (R50).
+    // For unequal axis scales, that width is VectorCraft's own value.
+    let width = if o.scale_with {
+        let [a, b, c, d, _, _] = matrix.0;
+        o.width * (a * d - b * c).abs().sqrt()
+    } else {
+        o.width
+    };
+    if width.is_finite() && width > 0.0 { width } else { HAIRLINE }
 }
 
 /// Where the line through `at` along the unit vector `dir` crosses `rect`: the distances along
@@ -642,6 +703,15 @@ pub(super) fn blend(b: cd::Blend) -> BlendMode {
         cd::Blend::Saturation => BlendMode::Saturation,
         cd::Blend::Color => BlendMode::Color,
         cd::Blend::Luminosity => BlendMode::Luminosity,
+    }
+}
+
+/// The objects of the vector pattern that fills `s`, the first time `seen` is asked for its drawing:
+/// many shapes may show one.
+fn pattern_drawing<'a>(s: &'a cd::Shape, seen: &mut HashSet<*const Vec<cd::Object>>) -> &'a [cd::Object] {
+    match &s.vector_tiles {
+        Some(t) if seen.insert(Arc::as_ptr(&t.objects)) => &t.objects,
+        _ => &[],
     }
 }
 
@@ -856,7 +926,7 @@ mod tests {
         let max = super::super::MAX_SPOTS;
         let links = |spots: usize| {
             let d = filled((0..spots).map(|i| ink(i, 0.5)));
-            let (doc, warnings, _) = super::super::build(&d, super::super::note, super::super::PAGES_CUT, super::super::BITMAPS_CUT);
+            let (doc, warnings, _) = super::super::build(&d, super::super::note, super::super::PAGES_CUT, super::super::BITMAPS_CUT, None);
             let names: HashSet<&str> = doc.swatches.iter().filter(|s| s.spot).map(|s| s.name.as_str()).collect();
             let layer = doc.layers.first().unwrap().children().unwrap();
             let mut plain = 0;
