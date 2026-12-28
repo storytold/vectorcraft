@@ -1442,7 +1442,6 @@ impl TextLine {
         let mut shift = 0.0;
         if let Some((last, last_shift, run)) = self.runs.last_mut() {
             let size = self.at.size.max(at.size);
-            let gap = (at.origin - self.next).dot(self.last_dir);
             // How far the glyph sits above the line's baseline. The file raises a superscript or
             // lowers a subscript (text rise, `Ts`) with the glyphs turned exactly as the rest of
             // the line (`level`): it stays on the line, shifted off its baseline. Up to half an em
@@ -1451,6 +1450,10 @@ impl TextLine {
             // little higher).
             let above = (at.origin - self.at.origin).dot(self.at.up());
             let level = at.dir.dot(self.at.dir) > 1.0 - 1e-9 && !curved;
+            // Slanted type leans along the line as it rises. That is no part of the gap before the glyph:
+            // the type's own slant draws it.
+            let lean = if level { self.at.slant * (at.origin - self.last).dot(self.at.up()) } else { 0.0 };
+            let gap = (at.origin - self.next).dot(self.last_dir) - lean;
             let on_line = opacity == self.opacity
                 && at.dir.dot(self.at.dir) > 0.9995
                 && (at.slant - self.at.slant).abs() < 1e-3
@@ -2583,8 +2586,10 @@ impl TextLine {
         };
         // A horizontal line is measured to its last glyph that isn't a space (the spaces after it
         // were dropped), a column to the end of its last glyph.
-        let length = (if t.vertical { self.next } else { self.visible } - origin).dot(start);
+        let mut length = (if t.vertical { self.next } else { self.visible } - origin).dot(start);
         if path.is_none() && !t.vertical {
+            // Less how far the type's slant leans a last glyph that the file raised.
+            length -= self.at.slant * (self.visible - origin).dot(self.at.up());
             facts.length = length;
         }
         if let Some(path) = &path {

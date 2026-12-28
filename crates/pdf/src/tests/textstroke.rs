@@ -2044,7 +2044,8 @@ fn opaque_strokes_on_slanted_type_keep_the_file_pen() {
 fn a_shifted_glyph_keeps_the_same_round_stroke_on_slanted_type() {
     use vectorcraft_testkit::raster::{assert_similar, render_artboard};
     let content = "0 0 1 RG 1 0 0 rg 3 w BT /F1 28 Tf 2 Tr 1 0 0.6 1 10 25 Tm [(A) -250] TJ 4 Ts (A) Tj ET";
-    let bytes = crate::tests::reader_compat::text_pdf_with("/ca 1 /CA 1", content);
+    // The outlines keep the file's widths and type takes the font's, so both have to be the same here.
+    let bytes = crate::tests::reader_compat::text_pdf_with_widths("/ca 1 /CA 1", [690, 654, 730], content);
     let read = |text_as| import_with_report(&bytes, &ImportOptions { text_as, ..Default::default() }).unwrap().document;
     let (typed, outlined) = (read(TextAs::Text), read(TextAs::Outlines));
     let looks = type_looks(&typed);

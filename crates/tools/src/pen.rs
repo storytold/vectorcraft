@@ -252,12 +252,17 @@ pub(crate) fn open_end_where(
         return Some(end);
     }
     // 2. Hit-tested object (clicked directly on an unselected path, group, or compound path), or the one below
-    // it when its end here is of a path that is not taken.
+    // it when its end here is of a path that is not taken. A blend is hit all over its box once its keys are
+    // passed over, so the one that holds such a path is passed over with it.
     let mut passed: Vec<NodeId> = vec![];
     loop {
         let leaf = hit_test_passing(cx.doc, p, cx.hit_options(), &|id| passed.contains(&id))?.leaf;
         if passed.contains(&leaf) || !cx.doc.is_editable(leaf) {
             return None;
+        }
+        if passed.iter().any(|id| cx.doc.ancestry(*id).is_some_and(|held_by| held_by.contains(&leaf))) {
+            passed.push(leaf);
+            continue;
         }
         let ids: Vec<NodeId> = match cx.doc.node(leaf).map(|n| &n.kind) {
             Some(NodeKind::Compound { children, .. }) => children.iter().map(|c| c.id).collect(),
