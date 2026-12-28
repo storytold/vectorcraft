@@ -1,4 +1,5 @@
 use craft::font_catalog::LocalizedName;
+use craft_font_cmap::CharacterMap;
 
 use super::build::base_values;
 use super::names::{all_names, localized, name, norm};
@@ -351,6 +352,16 @@ pub struct IcfMargins {
     pub left: f64,
 }
 
+/// The lines under and through type in a face as the canvas draws them ([`crate::decorations`]), in
+/// ems of the type's height (its size at its Vertical Scale).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DecorationMetrics {
+    /// From the baseline down to the underline's top edge.
+    pub underline_offset: f64,
+    pub underline_thickness: f64,
+    pub strikethrough_thickness: f64,
+}
+
 /// The heights above the baseline, in ems, that Type on a Path's Align to Path runs along the
 /// path ([`FontFace::path_align_heights`]). These are VectorCraft's own values.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -383,6 +394,12 @@ impl FontFace {
     }
     pub(crate) fn skrifa(&self) -> Option<skrifa::FontRef<'_>> {
         skrifa::FontRef::from_index(self.data(), self.index).ok()
+    }
+    /// The face's nominal map from Unicode characters to glyphs: from a Unicode or symbol table, or
+    /// from the Mac Roman table of a font with neither. Empty for a font with no table it reads,
+    /// `None` when the font cannot be read.
+    pub(crate) fn character_map(&self) -> Option<CharacterMap<'_>> {
+        self.skrifa().map(|font| CharacterMap::new(&font))
     }
     /// The face as the shaper reads it: from [`Self::sorted_kern`] when it has one, as
     /// [`Self::shaper`] and the shaping plans were made.
@@ -471,11 +488,20 @@ impl FontFace {
     }
     /// Does the face map `c` to a glyph?
     pub fn covers(&self, c: char) -> bool {
-        self.skrifa().is_some_and(|f| f.charmap().map(c).is_some())
+        self.character_map().is_some_and(|m| m.map(c).is_some())
     }
     /// Units per em.
     pub fn units_per_em(&self) -> f64 {
         self.upem
+    }
+    /// The underline and strikethrough of type in the face.
+    pub fn decoration_metrics(&self) -> DecorationMetrics {
+        let (offset, thickness) = self.underline;
+        DecorationMetrics {
+            underline_offset: -offset / self.upem,
+            underline_thickness: thickness / self.upem,
+            strikethrough_thickness: self.strikeout.1 / self.upem,
+        }
     }
     /// (ascent, descent) in font units, both positive.
     pub fn vertical_metrics(&self) -> (f64, f64) {
@@ -533,8 +559,8 @@ impl FontFace {
     pub fn mapped_chars(&self) -> Arc<[(char, u32)]> {
         self.char_list
             .get_or_init(|| {
-                let Some(f) = self.skrifa() else { return Arc::from([]) };
-                let mut v: Vec<(char, u32)> = f.charmap().mappings().filter_map(|(cp, g)| char::from_u32(cp).map(|c| (c, g.to_u32()))).collect();
+                let Some(map) = self.character_map() else { return Arc::from([]) };
+                let mut v: Vec<(char, u32)> = map.mappings().filter_map(|(cp, g)| char::from_u32(cp).map(|c| (c, g.to_u32()))).collect();
                 v.sort_unstable_by_key(|x| x.0);
                 v.dedup_by_key(|x| x.0);
                 v.into()
@@ -911,7 +937,7 @@ impl FontFace {
 
     /// Glyph id for `c` (0 = .notdef).
     pub fn glyph_for(&self, c: char) -> u32 {
-        self.skrifa().and_then(|f| f.charmap().map(c)).map(|g| g.to_u32()).unwrap_or(0)
+        self.character_map().and_then(|m| m.map(c)).map(|g| g.to_u32()).unwrap_or(0)
     }
     /// The file the face was read from (cataloged system fonts).
     pub fn path(&self) -> Option<&std::path::Path> {
@@ -934,8 +960,7 @@ impl FontFace {
     }
     /// The embedding permissions of the OS/2 table (`fsType`; 0, installable, when it has none).
     pub fn fs_type(&self) -> u16 {
-        use skrifa::raw::TableProvider;
-        self.skrifa().and_then(|f| f.os2().ok()).map_or(0, |t| t.fs_type())
+        self.skrifa().and_then(|f| crate::embed::fs_type_of(&f)).unwrap_or(0)
     }
     /// May the font file be copied along with a document? Its license allows embedding its
     /// outlines, as exports check it ([`Self::embedding`]).

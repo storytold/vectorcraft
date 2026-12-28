@@ -11,8 +11,15 @@ fn id(v: &Value) -> NodeId {
 /// An image Object › Rasterize or Expand Appearance made, `n` or the image in its clip group:
 /// (width, height, where its pixels lie, its PNG, the clipping path's geometry).
 fn rasterized(d: &Document, n: &vectorcraft_doc::Node) -> (u32, u32, craft_geom::Affine, Vec<u8>, Option<craft_geom::PathData>) {
+    // An outline of several contours is a compound path.
+    let outline = |clip: &vectorcraft_doc::Node| match &clip.kind {
+        NodeKind::Compound { children, .. } => {
+            Some(craft_geom::PathData::new(children.iter().filter_map(|c| c.path_data()).flat_map(|p| p.subpaths.iter().cloned()).collect()))
+        }
+        _ => clip.path_data().cloned(),
+    };
     let (image, clip) = match &n.kind {
-        NodeKind::Group { children, clip: true } => (&*children[1], children[0].path_data().cloned()),
+        NodeKind::Group { children, clip: true } => (&*children[1], outline(&children[0])),
         _ => (n, None),
     };
     let NodeKind::Image(im) = &image.kind else { panic!("an image: {:?}", image.kind_label()) };

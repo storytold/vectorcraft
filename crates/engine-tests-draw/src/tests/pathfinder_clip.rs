@@ -105,6 +105,22 @@ fn divide_on_a_clip_group_keeps_only_what_the_mask_shows() {
     assert!(ps.iter().all(|p| p.0 != Paint::solid(green())), "the clipping path adds no piece: {ps:?}");
 }
 
+/// A clipping path marked as the copy of a raised member of an Intertwine still clips, and all the
+/// members it shows take part.
+#[test]
+fn a_marked_copy_that_clips_leaves_no_member_out() {
+    let mut s = session();
+    let g = clipped_pair(&mut s);
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let mask = doc.node_mut(g).unwrap().children_mut().unwrap().first_mut().unwrap();
+    std::sync::Arc::make_mut(mask).extras_mut().raised_copy = true;
+    select(&mut s, &[g]);
+    let ps = pieces(&mut s, "object.pathfinder.divide");
+    let total: f64 = ps.iter().map(area).sum();
+    assert_eq!(ps.len(), 3, "red alone, the overlap and blue alone: {ps:?}");
+    assert!((total - 8750.0).abs() < 1.0, "{total}");
+}
+
 /// An irregular mask: a square clipped by a circle divides into a disc.
 #[test]
 fn divide_cuts_along_a_curved_clipping_path() {

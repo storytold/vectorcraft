@@ -78,7 +78,7 @@ impl EffectWork {
         let whole = held || own_effects(n);
         let outlines: Vec<PathData> = match &n.kind {
             NodeKind::Path { .. } | NodeKind::Compound { .. } => leaf_geometry(n).map(|(path, _)| path).into_iter().collect(),
-            NodeKind::Text(t) => vec![PathData::from_bezpath(&glyph_outlines(t).1).transformed(t.xf)],
+            NodeKind::Text(t) => vec![PathData::from_bezpath(&glyph_outlines(t)).transformed(t.xf)],
             NodeKind::Image(_) => n.image_frame().map(|frame| PathData::from_bezpath(&frame)).into_iter().collect(),
             // The effects of a gradient mesh work on each of the pieces it is drawn with.
             NodeKind::Mesh(_) if whole => self.all(&expand_live_for_drawing(None, n), true)?,
@@ -110,9 +110,10 @@ impl EffectWork {
             }
             _ if n.clips() => {
                 let mut outlines = vec![];
+                let clip = n.clipping_path_index();
                 for (i, c) in n.children().into_iter().flatten().enumerate() {
                     self.mask(c)?;
-                    outlines.extend(if i == 0 { self.clipping(c, whole, true)? } else { self.unmasked(c, whole)? });
+                    outlines.extend(if Some(i) == clip { self.clipping(c, whole, true)? } else { self.unmasked(c, whole)? });
                 }
                 outlines
             }
@@ -160,11 +161,9 @@ impl EffectWork {
     }
 
     /// The art that envelope `n` bends, spending what the effects worked out to bend with it take:
-    /// with Distort Appearance those of paths, compound paths, images, gradient meshes and the pieces
-    /// of type, on their outlines before the bend. Such objects can be in an envelope that `n` holds,
-    /// and are then bent once for each step or instance of a blend or repeat round it. The effects of
-    /// type, groups and live objects themselves stay on their bent art, as all effects do without
-    /// Distort Appearance.
+    /// with Distort Appearance those of the objects in it, on their outlines before the bend. Such
+    /// objects can be in an envelope that `n` holds, and are then bent once for each step or instance
+    /// of a blend or repeat round it. Without Distort Appearance all effects stay on the bent art.
     fn bent(&mut self, n: &Node) -> Option<Vec<Node>> {
         let (left, fits) = (Cell::new(*self), Cell::new(true));
         let art = expand_live_taking(n, &|c, clipping| {
@@ -246,7 +245,7 @@ fn copied(n: &Node, costs: &[Budget]) -> Budget {
 fn type_cost(n: &Node) -> Budget {
     let none = Budget { anchors: 0, lines: 0 };
     match &n.kind {
-        NodeKind::Text(t) => Budget { anchors: PathData::from_bezpath(&glyph_outlines(t).1).anchor_count(), lines: 0 },
+        NodeKind::Text(t) => Budget { anchors: PathData::from_bezpath(&glyph_outlines(t)).anchor_count(), lines: 0 },
         NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => children.iter().map(|c| type_cost(c)).fold(none, Budget::plus),
         _ => none,
     }
@@ -283,7 +282,7 @@ fn copied_by(n: &Node, costs: &[Budget], step: fn(Budget, Budget) -> Budget) -> 
 fn reshapes(n: &Node) -> bool {
     own_effects(n)
         || n.extras().mask.as_ref().is_some_and(|m| reshapes(&m.art))
-        || (n.clips() && n.children().and_then(|c| c.first()).is_some_and(|clip| clip_takes_geometry(clip, true)))
+        || n.clipping_path().is_some_and(|clip| clip_takes_geometry(clip, true))
         || n.children().into_iter().flatten().any(|c| reshapes(c))
 }
 
@@ -440,19 +439,16 @@ mod tests {
         costs("the square, then four of it", &arched(square(2, vec![copies(3)]), true), 4 + 16, 4 + 16);
     }
 
-    /// With Distort Appearance too, the effects of type and of a group work on their bent art. Those of
-    /// the fill of type work on its outline before it is bent.
+    /// With Distort Appearance the effects of type and of a group work on their outlines before they are
+    /// bent, and so do those of the fill of type.
     #[test]
-    fn effects_of_type_and_groups_count_their_bent_art_with_distort_appearance() {
+    fn effects_of_type_and_groups_count_their_flat_art_with_distort_appearance() {
         let mut group = Node::group(NodeId(4), vec![Arc::new(square(2, vec![])), Arc::new(square(3, vec![]))]);
         group.appearance.effects.push(copies(3));
         let text = type_with(vec![copies(3)]);
         let glyphs = art_cost(&crate::outline_text(&text).unwrap()).anchors;
         for (what, n, plain) in [("a group", group, 8), ("type", text, glyphs)] {
-            let envelope = arched(n, true);
-            let outline = made_anchors(&envelope);
-            assert!(outline > plain, "{what}: {outline}");
-            assert_eq!(cost(&envelope), Some(outline + 4 * outline), "{what}");
+            assert_eq!(cost(&arched(n, true)), Some(plain + 4 * plain), "{what}");
         }
 
         let mut filled = type_with(vec![]);
@@ -498,15 +494,15 @@ mod tests {
     /// there are too many steps to make.
     #[test]
     fn a_blend_in_an_envelope_that_does_not_fit_makes_no_steps() {
-        use vectorcraft_doc::live::{generation_refusals, with_generation_budget};
         let envelope = arched(three_steps(square(2, vec![copies(3)])), true);
         // Making the steps would refuse them: there is room for one object.
         let worked_out = |anchors: usize| {
-            with_generation_budget(1, || {
-                let before = generation_refusals();
-                let spent = EffectWork::new(anchors, 100_000).work_out(&envelope).map(EffectWork::anchors);
-                (spent, generation_refusals() > before)
-            })
+            let mut spent = None;
+            let placed = vectorcraft_doc::live::with_placement_work(&mut 1, || {
+                spent = EffectWork::new(anchors, 100_000).work_out(&envelope).map(EffectWork::anchors);
+                ((), 0)
+            });
+            (spent, placed.is_none())
         };
         assert_eq!(worked_out(5 * (4 + 16) - 1), (None, false), "an anchor less than the five squares take");
         assert_eq!(worked_out(5 * (4 + 16)), (Some(5 * (4 + 16)), true), "the steps are left out, and their effects count");
@@ -586,7 +582,7 @@ mod tests {
     fn type_counts_its_glyphs_outlines() {
         let n = type_with(vec![copies(2)]);
         let NodeKind::Text(text) = &n.kind else { panic!("type") };
-        let glyphs = PathData::from_bezpath(&glyph_outlines(text).1).anchor_count();
+        let glyphs = PathData::from_bezpath(&glyph_outlines(text)).anchor_count();
         assert!(glyphs > 8, "{glyphs}");
         assert_eq!(cost(&n), Some(4 * glyphs), "the glyphs, then three times as many");
     }

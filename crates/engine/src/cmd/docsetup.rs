@@ -5,6 +5,7 @@ use craft_geom::Point;
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::setup::{DEFAULT_FLATTENER, GRID_COLOR_PRESETS, LANGUAGES, MAX_BLEED};
 use vectorcraft_doc::{Background, CanvasKind, CharPosition, CharStyle, DocSetup, Document, ExportText, GridSize, NodeKind, Quotes, ScriptMetrics};
+use vectorcraft_engine_art::position_in;
 
 use super::flatten::{FlattenOptions, FlattenerPreset};
 
@@ -329,15 +330,6 @@ pub(crate) fn script_params(p: &Value, setup: &DocSetup, cmd: &str) -> Result<(O
         Some(v) => Some(v.as_bool().ok_or_else(|| bad(cmd, "smallCaps must be true or false"))?.then_some(setup.small_caps_size)),
     };
     Ok((position, small_caps))
-}
-
-/// A superscript or subscript in `setup`'s proportions.
-pub(crate) fn position_in(setup: &DocSetup, p: CharPosition) -> CharPosition {
-    match p {
-        CharPosition::Normal => CharPosition::Normal,
-        CharPosition::Superscript(_) => CharPosition::Superscript(setup.superscript),
-        CharPosition::Subscript(_) => CharPosition::Subscript(setup.subscript),
-    }
 }
 
 /// After the superscript, subscript or small caps proportions changed: every run (in the art, and in

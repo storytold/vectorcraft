@@ -75,9 +75,10 @@ impl PartialEq for TypeMeasured {
     }
 }
 
+/// Leaves the count out, as it follows changes anywhere in the process and is not document content.
 impl std::fmt::Debug for TypeMeasured {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_tuple("TypeMeasured").field(&self.get()).finish()
+        f.write_str("TypeMeasured")
     }
 }
 

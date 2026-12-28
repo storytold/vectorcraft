@@ -99,6 +99,28 @@ fn open_paths_start_and_end_mid_dash_and_runs_hold_whole_periods() {
     assert!(near(length(&d.path), 2.0, 1e-6));
 }
 
+/// A run halfway between two counts of periods holds the larger one, and so does a run that is shorter
+/// only by the rounding of its ends: the sides of a square that measure alike have as many dashes each.
+#[test]
+fn runs_that_differ_by_rounding_hold_as_many_periods() {
+    // 2.5 periods of 6/4.
+    for run in [25.0, 25.0 - 4e-15, 24.9999] {
+        let d = dash(&line(run), &fitted(&[6.0, 4.0], 0.0)).unwrap();
+        assert_eq!(moves(&d.path), 4, "{run}");
+    }
+    // A line and its dashes scaled together hold as many.
+    for scale in [0.1, 1.0, 2.0, 50.0] {
+        for (run, count) in [(24.9995, 4), (24.99, 3)] {
+            let d = dash(&line(run * scale), &fitted(&[6.0 * scale, 4.0 * scale], 0.0)).unwrap();
+            assert_eq!(moves(&d.path), count, "{run} at {scale}");
+        }
+    }
+    // The vertical sides measure 24.999999999999996 from these corners.
+    let square = Rect::new(10.0, 7.3, 35.0, 32.3).to_path(0.1);
+    let d = dash(&square, &fitted(&[6.0, 4.0], 0.0)).unwrap();
+    assert_eq!(moves(&d.path), 4 * 2 + 4, "two inner dashes a side and one at each corner");
+}
+
 #[test]
 fn fitted_dashes_ignore_the_offset_and_keep_exact_dashes_unchanged() {
     let r = Rect::new(0.0, 0.0, 100.0, 50.0).to_path(0.1);
@@ -251,4 +273,52 @@ fn a_long_pattern_restarted_on_many_short_subpaths_draws_solid() {
     }
     let d = Dash { pattern, offset: 0.0, align_corners: false };
     assert!(dash(&b, &d).is_none());
+    assert_eq!(dash_count(&b, &d), 0);
+}
+
+/// The count of dashes is within one of those made, also where dashes fitted to corners put a whole
+/// period on every run shorter than the pattern, and where the path ends before a pattern's long gap.
+#[test]
+fn dashes_are_counted_as_they_are_made() {
+    let staircase = |close: bool| {
+        let mut b = BezPath::new();
+        b.move_to((0.0, 0.0));
+        for i in 0..50 {
+            let at = f64::from(i) * 10.0;
+            b.line_to((at + 10.0, at));
+            b.line_to((at + 10.0, at + 10.0));
+        }
+        if close {
+            b.close_path();
+        }
+        b
+    };
+    // Fifty dashes, the last before a gap longer than the path.
+    let mut bunched = vec![1.0; 100];
+    bunched[99] = 10_000.0;
+    // Dots in one place are one, also the last of a period and the first of the next.
+    let line = BezPath::from_vec(vec![kurbo::PathEl::MoveTo((0.0, 0.0).into()), kurbo::PathEl::LineTo((1000.0, 0.0).into())]);
+    for pattern in [vec![0.0, 0.0, 0.0, 0.0, 0.0, 10.0], vec![0.0, 10.0, 0.0, 0.0], vec![3.0, 2.0, 0.0, 5.0, 0.0, 0.0]] {
+        let dots = Dash { pattern, offset: 0.0, align_corners: false };
+        let made = dash(&line, &dots).expect("dashed");
+        let (made, counted) = (made.spans.len() + made.dots.len(), dash_count(&line, &dots));
+        assert!(made.abs_diff(counted) <= 1, "{dots:?}: {counted} for {made}");
+    }
+    for close in [false, true] {
+        let path = staircase(close);
+        for (align_corners, offset) in [(false, 0.0), (false, 7.5), (true, 0.0)] {
+            for pattern in [vec![30.0, 10.0], vec![30.0], vec![0.0, 40.0], vec![3.0, 2.0], bunched.clone()] {
+                let d = Dash { pattern, offset, align_corners };
+                let made = dash(&path, &d).expect("dashed");
+                let (made, counted) = (made.spans.len() + made.dots.len(), dash_count(&path, &d));
+                assert!(made.abs_diff(counted) <= 1, "closed {close}, {d:?}: {counted} for {made}");
+                if align_corners {
+                    assert!(counted >= 100, "one for each of the hundred steps: {d:?}, {counted}");
+                }
+            }
+        }
+        let fine = Dash { pattern: vec![0.001, 0.001], offset: 0.0, align_corners: true };
+        assert!(dash(&path, &fine).is_none());
+        assert_eq!(dash_count(&path, &fine), 0, "a line drawn solid");
+    }
 }

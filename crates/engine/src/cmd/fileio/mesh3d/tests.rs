@@ -173,11 +173,24 @@ fn prim_names_are_usd_identifiers() {
 /// A red square, then a blue one whose corners show picture `png` (u to the right, v down).
 fn textured(png: &[u8]) -> (Vec<SolidMesh>, Vec<Option<Texture>>) {
     let uv = vec![[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 1.0], [1.0, 0.0], [0.0, 0.0]];
-    let texture = Texture { png: Arc::new(png.to_vec()), opacity: None, uv, map_art: false };
+    let texture = Texture { png: Arc::new(png.to_vec()), opacity: None, uv, size: (1, 1), map_art: false };
     // The picture's coordinates replace the mesh's own.
     let mut blue = square(BLUE);
     blue.mesh.uvs = vec![[0.25, 0.25]; 6];
     (vec![square(RED), blue], vec![None, Some(texture)])
+}
+
+/// Textures drawn apart may be one picture at a larger size when their sides are within a pixel. A picture two parts share
+/// is no match for itself, and a texture of another shape matches none.
+#[test]
+fn only_textures_of_about_the_same_shape_may_match_at_a_larger_size() {
+    let texture = |png: &Arc<Vec<u8>>, size| Some(Texture { png: png.clone(), opacity: None, uv: vec![], size, map_art: false });
+    let [shared, apart, narrow] = [b"shared", b"apart ", b"narrow"].map(|png| Arc::new(png.to_vec()));
+    let (first, second) = (texture(&shared, (128, 64)), texture(&shared, (128, 64)));
+    assert_eq!(may_match_larger(&[first.clone(), second.clone(), None]), [false, false, false]);
+    let near = texture(&apart, (128, 65));
+    assert_eq!(may_match_larger(&[first.clone(), near, None, second]), [true, true, false, true]);
+    assert_eq!(may_match_larger(&[first, texture(&narrow, (128, 66))]), [false, false]);
 }
 
 #[test]
@@ -269,6 +282,31 @@ fn a_textured_face_that_is_not_opaque_takes_its_opacity_from_the_picture() {
     assert!(!u.contains("outputs:a") && u.contains("float inputs:opacity = 1"), "{u}");
     let mtl = text(&mesh_files("Box", "obj", &opaque, &plain).unwrap(), "Box.mtl");
     assert!(!mtl.contains("map_d") && mtl.contains("Kd 1 1 1\nd 1\n"), "{mtl}");
+}
+
+/// A face's picture isn't made without the memory for the inks of a CMYK image on it, where it would
+/// show the bare face, and is once there is memory.
+#[test]
+fn a_picture_is_refused_without_the_memory_for_an_images_inks() {
+    use vectorcraft_doc::cmyk::{Inks, with_image_room};
+    let mut doc = Document::new(40.0, 40.0);
+    doc.images.insert("inks".into(), vectorcraft_doc::ImageBlob::cmyk_tiff(&Inks::new(4, 4, [0, 177, 163, 31].repeat(16)).unwrap()).unwrap());
+    let im = vectorcraft_doc::ImageObject {
+        key: "inks".into(),
+        width: 4,
+        height: 4,
+        xf: Affine::scale(10.0),
+        link: None,
+        placement: Default::default(),
+        pixels: None,
+    };
+    let art = Node::new(NodeId(3), vectorcraft_doc::NodeKind::Image(Box::new(im)));
+    let mut renderer = vectorcraft_render::Renderer::new();
+    let frame = (Rect::new(0.0, 0.0, 40.0, 40.0), 1.0);
+    let mut draw = || picture(&doc, &mut renderer, ((RED, 1.0, 1.0), Ground::Color, false), Some(art.clone()), frame, (40, 40));
+    let e = with_image_room(1, &mut draw).unwrap_err();
+    assert!(e.contains("there isn't enough memory for the inks of a CMYK image in the art"), "{e}");
+    assert!(draw().is_ok());
 }
 
 #[test]
@@ -445,7 +483,8 @@ fn a_freeform_gradients_points_spread_by_the_box_it_fits() {
         g.pin(fit);
         // The corners of the 100 × 100 square at the top left of the box.
         let art = [(0.0, 100.0), (100.0, 100.0), (100.0, 0.0), (0.0, 100.0), (100.0, 0.0), (0.0, 0.0)].map(|(x, y)| craft_geom::Point::new(x, y));
-        let paint = MeshPaint { paint: Paint::Gradient(Box::new(g)), fit: Some(fit), traced: None, art: art.to_vec(), opacity: 1.0, object: 1.0 };
+        let paint = Paint::Gradient(Box::new(g));
+        let paint = MeshPaint { paint, fit: Some(fit), traced: None, area: None, art: art.to_vec(), opacity: 1.0, object: 1.0 };
         SolidMesh { paint: Some(paint), ..square(RED) }
     };
     let made = |parts: &[SolidMesh]| textures(&doc, parts, 100, &mut TextureBudget::default(), &mut TextureReads::default()).unwrap();

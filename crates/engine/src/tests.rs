@@ -2,6 +2,7 @@ use serde_json::json;
 
 use super::*;
 
+mod actionstudio;
 pub(super) mod adjust;
 mod appearance;
 mod areafit;
@@ -15,6 +16,7 @@ mod canvas;
 pub(super) mod clip;
 mod clipboard;
 mod clipflavours;
+mod closed_documents;
 mod cmdsplit;
 mod colorcontrast;
 mod colorize;
@@ -27,6 +29,7 @@ mod document_move;
 mod draw2;
 mod dynamic_symbols;
 mod dynamic_text;
+mod effect_inks;
 mod envelope_edit;
 pub(super) mod expand;
 mod expand_incomplete_effects;
@@ -89,7 +92,7 @@ mod plugin_events;
 mod plugins;
 mod prefs;
 mod prefs_roots;
-mod previewbounds;
+pub(super) mod previewbounds;
 mod print;
 mod printadvanced;
 mod rastersettings;
@@ -117,6 +120,7 @@ mod script_run;
 mod script_save_open;
 mod script_screens;
 mod script_styles;
+mod script_swatch_colors;
 mod script_tags;
 mod script_text;
 mod script_text_lists;
@@ -143,13 +147,15 @@ mod turn_direction;
 mod turnedkeys;
 mod typearea;
 pub(super) mod typeclip;
+mod typeedge;
 mod typepath;
 mod undo_during_drag;
 mod variables;
+mod vector_bevel;
 mod xform;
 
 include!("tests/support/shared/tests.rs");
-include!("tests/support/tests.rs");
+include!("tests/support/shared/tagged_ink.rs");
 
 /// An unknown command id or parameter key of 200,000 characters is answered without measuring
 /// its distance to every id and key: it takes no more character comparisons than one of 20.

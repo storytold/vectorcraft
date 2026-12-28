@@ -471,7 +471,10 @@ fn a_half_circle_from_minus_front_rounds_at_both_corners() {
     assert_eq!(half.anchor_count(), 3, "{half:?}");
 
     let check = |what: &str, rounded: &craft_geom::PathData| {
+        assert_eq!(rounded.subpaths.len(), 1, "{what}: {rounded:?}");
         let outline = &rounded.subpaths[0];
+        // Two anchors for each of the two corners, and the one in the middle of the arc.
+        assert_eq!(outline.anchors.len(), 5, "{what}: {rounded:?}");
         // Each cut starts 15 pt from the corner along the straight side, and the corner is gone.
         for (corner, cut) in [(50.0, 65.0), (150.0, 135.0)] {
             let (corner, cut) = (Point::new(100.0, corner), Point::new(100.0, cut));
@@ -1238,7 +1241,7 @@ fn shape_edits_take_a_linked_mask_and_placed_gradient_along() {
             // Scaled unevenly and turned first, so Make Sides Equal has a shear and an uneven scale to drop.
             s.execute("object.scale", &json!({"ids": [polygon.0], "sx": 200, "sy": 100})).unwrap();
             s.execute("object.rotate", &json!({"ids": [polygon.0], "angle": 30})).unwrap();
-            s.execute("object.scale", &json!({"ids": [polygon.0], "sx": 100, "sy": 150})).unwrap();
+            s.execute("object.scale", &json!({"ids": [polygon.0], "sx": 100, "sy": 150, "basis": "box"})).unwrap();
         }
         let angle = s.doc().unwrap().doc.node(id).unwrap().bbox_angle;
         let (was, _) = local(&s, id);

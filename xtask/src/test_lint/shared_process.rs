@@ -36,9 +36,9 @@ use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::{
-    CI_TARGETS, File, Hit, Rule, Target, TestFn, WINDOWS_TARGET, block_close, cfg_spans_of, cfg_value, cfgs_at, enclosing_open, find, in_regions,
-    inline_module_name, is_ident, item_at, let_binding, let_pattern_end, matching, norm, norm_words, skip_ws, split_args, statement_end, unescape,
-    words,
+    CI_TARGETS, File, Hit, Rule, Target, TestFn, WINDOWS_TARGET, angle_end, block_close, cfg_spans_of, cfg_value, cfgs_at, enclosing_open, find,
+    in_regions, inline_module_name, is_ident, item_at, let_binding, let_pattern_end, matching, norm, norm_words, skip_ws, split_args, statement_end,
+    unescape, words,
 };
 
 type Span = (usize, usize);
@@ -408,7 +408,7 @@ pub(super) fn type_head(m: &[u8], at: usize) -> Option<(usize, usize)> {
 
 /// The inline modules and the blocks around `at`, the outermost first: a module by its name, and a
 /// block as a `{` with its offset.
-fn scope_at(m: &[u8], at: usize) -> Vec<String> {
+pub(super) fn scope_at(m: &[u8], at: usize) -> Vec<String> {
     let around = std::iter::successors(enclosing_brace(m, at), |&open| enclosing_brace(m, open));
     let mut scope: Vec<String> = around
         .map(|open| inline_module_name(&m[..open]).map_or_else(|| format!("{{{open}"), |name| String::from_utf8_lossy(name).into_owned()))
@@ -434,7 +434,7 @@ struct Import {
 }
 
 /// The names of the `use` tree in `m[from..to]`, each with the path it stands for.
-fn use_tree(m: &[u8], (from, to): Span, prefix: &[String], out: &mut Vec<(String, Vec<String>)>) {
+pub(super) fn use_tree(m: &[u8], (from, to): Span, prefix: &[String], out: &mut Vec<(String, Vec<String>)>) {
     let group = m[from..to].iter().position(|&c| c == b'{').map(|p| from + p);
     let text = norm_words(&m[from..group.unwrap_or(to)]);
     let (path, alias) = text.split_once(" as ").map_or((text.as_str(), None), |(path, alias)| (path, Some(alias)));
@@ -511,6 +511,13 @@ impl Scope {
         });
         let statics = functions.map(|at| [scope_at(m, at), vec![name.to_owned()]].concat()).collect();
         Scope { statics, ..Scope::of(file) }
+    }
+
+    /// The scope with the items `name` that an `include!` brings into the file, each by its scope
+    /// ([`scope_at`]) and its name.
+    pub(super) fn including(mut self, name: &str, included: &[Vec<String>]) -> Scope {
+        self.statics.extend(included.iter().filter(|path| path.last().is_some_and(|last| last == name)).cloned());
+        self
     }
 
     /// The path from the crate of the function `name` declared at `at`.
@@ -737,7 +744,7 @@ impl Scope {
     }
 
     /// The path from the crate of what `path` names from the top of the file.
-    fn crate_path(&self, path: &[String]) -> Vec<String> {
+    pub(super) fn crate_path(&self, path: &[String]) -> Vec<String> {
         [&["crate".to_owned()][..], &self.file, path].concat()
     }
 }
@@ -1056,10 +1063,57 @@ pub(super) fn expected_to_fail(m: &[u8], (open, close): Span) -> bool {
     let after = norm(&m[close + 1..statement_end(m, close + 1)]);
     // `assert!(app.run(…).is_err())`, not `!app.run(…).is_err()`.
     let asserted = || {
-        enclosing_open(m, open).is_some_and(|outer| m[..outer].trim_ascii_end().ends_with(b"assert!") && m[skip_ws(m, outer + 1)] != b'!')
-            && after.strip_prefix(".is_err()").is_some_and(|rest| !["||", "==", "!="].iter().any(|op| rest.starts_with(op)))
+        let outer = enclosing_open(m, open).filter(|&outer| m[..outer].trim_ascii_end().ends_with(b"assert!"))?;
+        let condition = split_args(m, outer + 1, matching(m, outer)?).into_iter().next().filter(|&(_, end)| close < end)?;
+        let (from, to) = required_operand(m, condition, open)?;
+        let (before, after) = (norm(&m[from..open]), norm(&m[close + 1..to]));
+        let and = ".is_err_and";
+        let fails = after == ".is_err()" || (after.starts_with(and) && matching(after.as_bytes(), and.len()) == Some(after.len() - 1));
+        Some(fails && !before.starts_with('!') && !compares(m, (from, open)))
     };
-    [".unwrap_err()", ".expect_err("].iter().any(|e| after.starts_with(e)) || asserted()
+    [".unwrap_err()", ".expect_err("].iter().any(|e| after.starts_with(e)) || asserted() == Some(true)
+}
+
+/// Whether the code has a comparison outside its brackets. Generic arguments (`app::<Fake>()`) and
+/// the type of a path (`<App as Make>::new()`) are in brackets too.
+fn compares(m: &[u8], (from, to): Span) -> bool {
+    let mut at = from;
+    while at < to {
+        let opens_type = || matches!(m[from..at].trim_ascii_end().last(), None | Some(b':' | b'&'));
+        at = match m[at] {
+            b'(' | b'[' | b'{' => matching(m, at).map_or(to, |close| close + 1),
+            b'<' if opens_type() => angle_end(m, at),
+            b'<' | b'>' => return true,
+            b'=' | b'!' if m[at + 1] == b'=' => return true,
+            _ => at + 1,
+        };
+    }
+    false
+}
+
+/// The operand with the bracket at `at` that has to be true for the condition in `from..to` to be:
+/// the whole condition, or the part between two `&&`. With a `||` beside it, none has to be.
+fn required_operand(m: &[u8], (from, to): Span, at: usize) -> Option<Span> {
+    let (mut start, mut end, mut depth) = (from, to, 0usize);
+    // The last `|` or `^` before the bracket. One after it is a part of what follows the call.
+    let mut joined = None;
+    for i in from..to {
+        match m[i] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            b'|' if depth == 0 && m[i + 1] == b'|' => return None,
+            b'|' | b'^' if depth == 0 && i < at => joined = Some(i),
+            b'&' if depth == 0 && m[i + 1] == b'&' => {
+                if i < at {
+                    start = i + 2;
+                } else {
+                    end = end.min(i);
+                }
+            }
+            _ => {}
+        }
+    }
+    joined.is_none_or(|i| i < start).then_some((start, end))
 }
 
 /// Whether the string at `at` is a command that changes the color settings in use, with
@@ -1556,6 +1610,17 @@ mod tests {
             "app.run(\"edit.colorSettings\", json!({\"intent\": \"saturation\"})).unwrap();",
             "app.run(\"edit.colorSettings\", json!({\"rgbPolicy\": \"off\"})).unwrap();",
             "assert!(!app.run(\"edit.colorSettings\", json!({\"rgbPolicy\": \"off\"})).is_err());",
+            "assert!(app.run(\"edit.colorSettings\", json!({\"rgbPolicy\": \"off\"})).is_err_and(|e| e.contains(\"a\")) || fallback);",
+            // The assertion can hold after the command changed the setting.
+            "assert!(app.run(\"edit.colorSettings\", json!({\"rgbPolicy\": \"off\"})).is_err_and(|_| true) && extra || fallback);",
+            "assert!(fallback || app.run(\"edit.colorSettings\", json!({\"rgbPolicy\": \"off\"})).is_err());",
+            "assert!(fallback | app.run(\"edit.colorSettings\", json!({\"rgbPolicy\": \"off\"})).is_err());",
+            "assert!(extra && !app.run(\"edit.colorSettings\", json!({\"rgbPolicy\": \"off\"})).is_err());",
+            "assert!(refused == app.run(\"edit.colorSettings\", json!({\"rgbPolicy\": \"off\"})).is_err());",
+            "assert!(true > app.run(\"edit.colorSettings\", json!({\"rgbPolicy\": \"off\"})).is_err());",
+            "assert!(false <= app.run(\"edit.colorSettings\", json!({\"rgbPolicy\": \"off\"})).is_err());",
+            "assert!(false==app.run(\"edit.colorSettings\", json!({\"rgbPolicy\": \"off\"})).is_err());",
+            "assert!(true>app::<Fake>().run(\"edit.colorSettings\", json!({\"rgbPolicy\": \"off\"})).is_err());",
             "app.run(\"edit.colorSettings\", json!({\"askMissingOpen\": true})).unwrap();",
             "app.run(\"command.batch\", json!([{\"command\": \"edit.assignProfile\", \"params\": {\"cmyk\": name}}])).unwrap();",
             "assert_eq!(s.execute(\"command.batch\", &json!([{\"command\": \"edit.assignProfile\", \"params\": {\"rgb\": name}}])).unwrap(), 1);",
@@ -1568,6 +1633,13 @@ mod tests {
             "app.run(\"edit.colorSettings\", json!({})).unwrap();",
             "assert!(app.run(\"edit.colorSettings\", json!({\"rgbPolicy\": \"of\"})).is_err());",
             "assert!(app.run(\"edit.colorSettings\", json!({\"rgbPolicy\": \"of\"})).is_err(), \"no such policy\");",
+            "assert!(app.run(\"edit.colorSettings\", json!({\"rgbPolicy\": \"of\"})).is_err_and(|e| e.contains(\"a\") || e.contains(\"b\")));",
+            "assert!(extra && app.run(\"edit.colorSettings\", json!({\"rgbPolicy\": \"of\"})).is_err() && (one || two), \"no such policy\");",
+            "assert!(app::<Fake>().run(\"edit.colorSettings\", json!({\"rgbPolicy\": \"of\"})).is_err());",
+            "assert!(<App as Make>::new().run(\"edit.colorSettings\", json!({\"rgbPolicy\": \"of\"})).is_err());",
+            "assert!((if one > two { &mut app } else { &mut other }).run(\"edit.colorSettings\", json!({\"rgbPolicy\": \"of\"})).is_err());",
+            "assert!(one > two && app.run(\"edit.colorSettings\", json!({\"rgbPolicy\": \"of\"})).is_err());",
+            "assert!(one | two && app.run(\"edit.colorSettings\", json!({\"rgbPolicy\": \"of\"})).is_err() && one | two);",
             "let c = \"edit.colorSettings\";\n    refused(c, json!({\"rgb\": \"none\"}));",
             "assert_eq!(steps(), vec![json!({\"command\": \"edit.assignProfile\", \"params\": {\"cmyk\": name}})]);",
         ] {

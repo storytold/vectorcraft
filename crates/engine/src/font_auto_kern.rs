@@ -16,6 +16,7 @@ use vectorcraft_doc::{Document, cancel};
 use crate::cmd::bad;
 use crate::font_design::{Letters, MAX_PAIRS, parse_pairs, parse_pairs_up_to};
 use crate::font_export::{KEY, OutlineUse, Settings};
+use crate::font_kerning::ClassAmounts;
 
 pub const COMMAND: &str = "document.autoSpaceAndKern";
 
@@ -409,8 +410,23 @@ fn add_to_group(groups: &mut Vec<Group>, ch: char, side: Side) {
     }
 }
 
-/// The pairs of `font`, sorted, and how many more there were than the `room` for them. No pair of `settled` is made.
+/// The pairs of `font`, sorted, and how many more there were than the `room` for them. No pair of `settled` is made, and
+/// none that a kerning class adjusts, because a pair takes the place of the class adjustment.
 fn kern(font: &Font, margin: u16, clearance: u16, settled: &BTreeMap<Pair, i16>, room: usize) -> crate::Result<(Vec<Kern>, usize)> {
+    let pairs = |classes: &ClassAmounts<'_>| {
+        kern_apart_from(font, margin, clearance, room, |a, b| settled.contains_key(&(a, b)) || classes.get(a, b).is_some())
+    };
+    font.letters.plan.kerning_classes.with_amounts(pairs).map_err(|e| bad(COMMAND, e))?
+}
+
+/// The pairs of `font` as [`kern`] gives them, without those that `is_settled` has.
+fn kern_apart_from(
+    font: &Font,
+    margin: u16,
+    clearance: u16,
+    room: usize,
+    is_settled: impl Fn(char, char) -> bool,
+) -> crate::Result<(Vec<Kern>, usize)> {
     let count = font.kerned.len() as u64;
     let (mut lefts, mut rights) = (Vec::new(), Vec::new());
     for (done, &ch) in font.kerned.iter().enumerate() {
@@ -436,7 +452,7 @@ fn kern(font: &Font, margin: u16, clearance: u16, settled: &BTreeMap<Pair, i16>,
                 for &b in &left.members {
                     let widths = [advance(a), advance(b)];
                     // Digits of one width line up in columns.
-                    if settled.contains_key(&(a, b)) || (a.is_numeric() && b.is_numeric() && widths[0] == widths[1]) {
+                    if is_settled(a, b) || (a.is_numeric() && b.is_numeric() && widths[0] == widths[1]) {
                         continue;
                     }
                     let Some(rank) = rank(a, b) else { continue };
@@ -568,6 +584,26 @@ mod tests {
         assert_eq!(run(&mut session, json!({"margin": 50, "replace": true}))["byHand"], 0);
         assert_eq!((kern_of(&session, "AV"), kern_of(&session, "VA"), kern_of(&session, "MW")), automatic);
         assert_eq!(kern_of(&session, "HH"), None);
+    }
+
+    #[test]
+    fn pairs_of_kerning_classes_get_no_automatic_pair() {
+        let mut session = session(&[('A', TRIANGLE), ('V', WEDGE)]);
+        run(&mut session, json!({"family": "Proof"}));
+        assert!(kern_of(&session, "AV").is_some() && kern_of(&session, "VA").is_some());
+        let mut settings = saved(&session);
+        settings["features"]["kerningClasses"] = json!({
+            "left": [{"name": "A", "glyphs": ["A"]}],
+            "right": [{"name": "V", "glyphs": ["V"]}],
+            "pairs": [{"left": "A", "right": "V", "amount": -5}],
+        });
+        session.execute("document.setFontSettings", &settings).unwrap();
+        for replace in [false, true] {
+            run(&mut session, json!({"replace": replace}));
+            assert_eq!(kern_of(&session, "AV"), None, "the class keeps the pair, replace: {replace}");
+            assert!(kern_of(&session, "VA").is_some());
+            assert_eq!(saved(&session)["features"]["kerningClasses"], settings["features"]["kerningClasses"]);
+        }
     }
 
     #[test]

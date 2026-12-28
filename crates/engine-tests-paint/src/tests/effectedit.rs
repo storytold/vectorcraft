@@ -180,6 +180,25 @@ fn warps_keep_the_map_their_version_names() {
     assert_eq!(node(&s, id).appearance.effects.len(), 2);
 }
 
+/// A Free Distort applied now bends the whole outline (no `version`), an edit of its corners keeps
+/// the map it has, and a map this build doesn't draw is refused.
+#[test]
+fn a_free_distort_keeps_the_map_its_version_names() {
+    let (mut s, id) = session_with_rect();
+    let version = |s: &Session| node(s, id).appearance.effects[0].params.get("version").cloned();
+    run(&mut s, "effect.apply", json!({"effect": "distort.freeDistort", "params": {"corners": [[0, 0], [1, 0.2], [1, 1], [0, 1]]}}));
+    assert_eq!(version(&s), None);
+    run(&mut s, "effect.setParams", json!({"index": 0, "params": {"version": 1.0}}));
+    assert_eq!(version(&s), Some(json!(1)));
+    run(&mut s, "effect.setParams", json!({"index": 0, "params": {"corners": [[0, 0], [1, 0.4], [1, 1], [0, 1]]}}));
+    assert_eq!(version(&s), Some(json!(1)));
+    for bad in [json!(2), json!(-1), json!(0.5), json!("1")] {
+        assert!(s.execute("effect.apply", &json!({"effect": "distort.freeDistort", "params": {"version": bad}})).is_err(), "{bad}");
+        assert!(s.execute("effect.setParams", &json!({"index": 0, "params": {"version": bad}})).is_err(), "{bad}");
+    }
+    assert_eq!(node(&s, id).appearance.effects.len(), 1);
+}
+
 #[test]
 fn rendered_warning_is_in_effect_command_results() {
     let (mut s, _) = session_with_rect();
@@ -235,11 +254,11 @@ fn image_spaces(bytes: &[u8]) -> Vec<String> {
     out
 }
 
-/// In a CMYK document, PDF export writes a rendered 3D object as it writes a raster effect: one
-/// image in the color space a drop shadow's image takes, kept in RGB by default and converted to
-/// CMYK by Press Quality.
+/// In a CMYK document, PDF export writes a rendered 3D object as one image, kept in the RGB it is
+/// lit in by default and converted to CMYK by Press Quality. A drop shadow's image holds the ink
+/// amounts of its color either way.
 #[test]
-fn a_rendered_3d_object_in_a_cmyk_pdf_is_written_as_raster_effects_are() {
+fn a_rendered_3d_object_in_a_cmyk_pdf_is_an_rgb_image_and_a_shadow_a_cmyk_one() {
     let spaces = |effect: &str, params: Value, preset: Option<&str>| {
         let mut s = Session::new();
         s.execute("file.new", &json!({"width": 300, "height": 300, "colorMode": "cmyk"})).unwrap();
@@ -256,10 +275,9 @@ fn a_rendered_3d_object_in_a_cmyk_pdf_is_written_as_raster_effects_are() {
         let three_d = spaces("threeD.extrude", rendered.clone(), preset);
         let dropped = spaces("stylize.dropShadow", shadow.clone(), preset);
         assert_eq!(three_d.len(), 1, "{preset:?}: one image of the rendered object: {three_d:?}");
-        assert_eq!(dropped.len(), 1, "{preset:?}: {dropped:?}");
-        assert_eq!(three_d, dropped, "{preset:?}: the rendered image takes the drop shadow's color space");
+        assert_eq!(dropped, ["DeviceCMYK"], "{preset:?}: the shadow's inks");
+        assert_eq!(three_d == ["DeviceCMYK"], preset.is_some(), "{preset:?}: the rendered object: {three_d:?}");
     }
-    assert_eq!(spaces("threeD.extrude", rendered, Some("Press Quality")), vec!["DeviceCMYK".to_string()]);
 }
 
 /// A selected 100 pt square filled blue with no stroke, rendered by Extrude at Low quality, and

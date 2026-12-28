@@ -8,7 +8,7 @@
 //!   Stroke effect. The Outline Stroke command uses [`try_outline_region`]. A trimmed body that
 //!   exceeds the union limit retries with its lobes.
 
-use std::cell::{LazyCell, OnceCell, RefCell};
+use std::cell::{LazyCell, RefCell};
 
 use crate::image_quad::max_stretch;
 use crate::{Dash, LineCap, LineJoin, StrokeAlign, StrokeLayer, WidthProfile};
@@ -22,7 +22,8 @@ use super::expand::expand_lobes;
 use super::width::{corner_outline, flatten, starts_along};
 use super::{
     StrokePieces, aligned_width, is_closed, line_outline, line_outline_pieces, line_outline_untrimmed, lobe_outline, note_lobe_fallback,
-    note_trimmed_outline, outline_by, plain_outline, profile_outline, stroke_pieces, trim_key, trims_inner_lobes, width_outline_untrimmed,
+    note_trimmed_outline, outline_by, plain_outline, point_dots, profile_outline, stroke_pieces, trim_key, trims_inner_lobes,
+    width_outline_untrimmed, with_enlarged_lobe_cutoff,
 };
 
 /// Flattening/fitting tolerance of written and outlined strokes (document points).
@@ -133,20 +134,19 @@ pub fn trimmed_stroke_hit_segment(st: &StrokeLayer, bp: &BezPath, rule: FillRule
         if !probe_bounds(untrimmed).overlaps(probe.bounding_box()) || !segment_meets_outline(untrimmed, probe) {
             return None;
         }
-        let mut cuts = vec![0.0, 1.0];
-        cuts.extend(bp.segments().flat_map(|seg| seg.intersect_line(probe)).map(|hit| hit.line_t.clamp(0.0, 1.0)));
-        cuts.sort_unstable_by(f64::total_cmp);
-        let spans: Vec<_> = cuts.windows(2).map(|t| (probe.subsegment(t[0]..t[1]), (t[0] + t[1]) / 2.0, OnceCell::new())).collect();
+        let (parts, mut touches) = probe_on_side(probe, bp, rule, inside);
+        // A nearby fill edge counts only where the stroke's side starts.
+        touches.extend([probe.p0, probe.p1].into_iter().filter(|&p| {
+            fill_edges(bp).any(|edge| edge.nearest(p, 1e-9).distance_sq <= PROBE_TOL * PROBE_TOL)
+                && (0..8_i32).any(|k| {
+                    let off = Vec2::from_angle(f64::from(k) * std::f64::consts::FRAC_PI_4) * (2.0 * PROBE_TOL);
+                    fill_contains(bp, rule, p + off) == inside
+                })
+        }));
         outline.hit(|path| {
             let bounds = probe_bounds(path);
-            spans.iter().any(|(span, mid, on_side)| {
-                bounds.overlaps(span.bounding_box())
-                    && *on_side.get_or_init(|| {
-                        let p = probe.eval(*mid);
-                        fill_contains(bp, rule, p) == inside || stroke_contains(bp, 0.0, PROBE_TOL, p)
-                    })
-                    && segment_meets_outline(path, *span)
-            })
+            parts.iter().any(|part| bounds.overlaps(part.bounding_box()) && segment_meets_outline(path, *part))
+                || touches.iter().any(|p| bounds.contains(*p) && paints_near(path, *p, PROBE_TOL))
         })
     })
 }
@@ -256,9 +256,11 @@ impl Windings {
 }
 
 /// The parts of `probe` that are inside (`inside`) or outside the fill of `path` with `rule`, in order. A part
-/// along an edge of the fill that this side starts at counts too. The points are those between the ends of
-/// `probe` that are in none of the parts, where it only touches the side, such as at a corner of the fill.
-/// The edges of the fill are gone through up to three times.
+/// within [`PROBE_TOL`] of an edge of the fill that this side starts at counts too, as far as that edge runs
+/// beside it. A strip of the side that lies between `probe` and the lines [`PROBE_TOL`] from it does not count,
+/// since nothing painted there can be seen. The points are those between the ends of `probe` that are in none of
+/// the parts, where it only touches the side, such as at a corner of the fill.
+/// The winding calculation scans the fill edges up to three times.
 pub(crate) fn probe_on_side(probe: Line, path: &BezPath, rule: FillRule, inside: bool) -> (Vec<Line>, Vec<Point>) {
     #[cfg(test)]
     PROBE_SPLITS.with(|splits| splits.set(splits.get() + 1));
@@ -296,20 +298,42 @@ pub(crate) fn probe_on_side(probe: Line, path: &BezPath, rule: FillRule, inside:
     // Edges that cross the probe at one point can differ there by rounding.
     let rounding = (1e-9 + 1e-12 * (probe.p0.to_vec2().hypot() + probe.p1.to_vec2().hypot())) / len;
     cuts.dedup_by(|t, before| *t - *before <= rounding);
-    let mut spans: Vec<(f64, f64)> = Vec::new();
-    for t in cuts.windows(2) {
-        let mid = 0.5 * (t[0] + t[1]);
-        if !on_side(windings.at(mid)) && !beside.iter().any(|along| on_side(along.at(mid))) {
-            continue;
-        }
-        match spans.last_mut() {
-            Some(last) if last.1 == t[0] => last.1 = t[1],
-            _ => spans.push((t[0], t[1])),
-        }
+    // A probe no longer than that still runs from one end to the other.
+    if cuts.len() == 1 {
+        cuts.push(1.0);
     }
     // A corner of the side reaches a line beside the probe this near, unless it is almost along the probe.
     let around = 1e3 * PROBE_TOL / len;
     let near = LazyCell::new(|| beside.each_ref().map(|along| along.stretches(rounding, on_side)));
+    let mut spans: Vec<(f64, f64)> = Vec::new();
+    for t in cuts.windows(2) {
+        let (start, end) = (t[0], t[1]);
+        let mid = 0.5 * (start + end);
+        let mut parts: Vec<(f64, f64)> = Vec::new();
+        if on_side(windings.at(mid)) {
+            parts.push((start, end));
+        } else {
+            // An edge beside the probe can start and end between two cuts, so only what is along it counts.
+            for stretches in near.iter() {
+                let first = stretches.partition_point(|stretch| stretch.1 <= start);
+                for stretch in stretches[first..].iter().take_while(|stretch| stretch.0 < end) {
+                    let part = (stretch.0.max(start), stretch.1.min(end));
+                    // Short stretches near interior cuts can come from crossings or touches.
+                    let apart = (start <= 0.0 || part.0 - start > around) && (end >= 1.0 || end - part.1 > around);
+                    if apart || part.1 - part.0 > around || (part.0..=part.1).contains(&mid) {
+                        parts.push(part);
+                    }
+                }
+            }
+            parts.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        }
+        for part in parts {
+            match spans.last_mut() {
+                Some(last) if part.0 <= last.1 => last.1 = last.1.max(part.1),
+                _ => spans.push(part),
+            }
+        }
+    }
     let touches = |t: f64| {
         let next = spans.partition_point(|span| span.1 < t);
         spans.get(next).is_none_or(|span| t < span.0)
@@ -618,13 +642,16 @@ pub(crate) fn corner_outline_hit_segment(
         }
         // Between these cuts the probe stays in or out of each outline and on one side of the path.
         // It is nearest to the canvas's round join where it is nearest to the corner.
-        let crossings =
-            |path: &BezPath| -> Vec<f64> { path.segments().flat_map(|s| s.intersect_line(probe)).map(|x| x.line_t.clamp(0.0, 1.0)).collect() };
+        let crossings = |s: PathSeg| s.intersect_line(probe).into_iter().map(|x| x.line_t.clamp(0.0, 1.0));
         let [first, second] = corner.points().map(|at| probe.nearest(at, 1e-9).t);
         let mut cuts = vec![0.0, 1.0, first, second];
-        cuts.extend(crossings(&outline.written));
-        cuts.extend(outline.drawn.as_ref().map(|(body, _)| crossings(body)).unwrap_or_default());
-        cuts.extend(side.map(|(path, ..)| crossings(path)).unwrap_or_default());
+        cuts.extend(outline.written.segments().flat_map(crossings));
+        if let Some((body, _)) = &outline.drawn {
+            cuts.extend(body.segments().flat_map(crossings));
+        }
+        if let Some((path, ..)) = side {
+            cuts.extend(fill_edges(path).flat_map(crossings));
+        }
         cuts.sort_unstable_by(f64::total_cmp);
         cuts.windows(2).filter(|t| t[1] - t[0] > 1e-9).any(|t| {
             let mid = 0.5 * (t[0] + t[1]);
@@ -678,6 +705,27 @@ impl Written {
             WrittenShape::Fill(fills) => fills.iter().map(Shape::bounding_box).fold(path_bounds, |a, b| a.union(b)),
         }
     }
+
+    /// The stroke for PDF and PostScript, whose stroke operators paint a subpath that never leaves
+    /// its first point only with round caps (ISO 32000-1, 8.5.3.2): one that would lose the square
+    /// dot of a projecting cap there is its filled outline. With `all_dots`, for a file that can't
+    /// hold the stroke of a path all in one point, so is one with the round dot of such a path.
+    /// Dashed strokes have no dots there on the canvas either ([`line_outline`]). `bp` and `st` are
+    /// those given to [`for_writer`].
+    pub fn with_dots(self, bp: &BezPath, st: &StrokeLayer, all_dots: bool) -> Self {
+        let dashed = st.dash.as_ref().is_some_and(|d| d.is_dashed());
+        let lost = match st.cap {
+            LineCap::Butt => false,
+            LineCap::Round => all_dots,
+            LineCap::Square => all_dots || !point_dots(bp).is_empty(),
+        };
+        match self.shape {
+            WrittenShape::Stroke { width } if lost && !dashed => {
+                Self { shape: WrittenShape::Fill(vec![line_outline(bp, st, width, OUTLINE_TOL)]), ..self }
+            }
+            _ => self,
+        }
+    }
 }
 
 /// `path` and `st` as large as `placed` draws them, and what takes that size back to their own
@@ -703,6 +751,11 @@ pub(super) fn enlarged(path: &BezPath, st: &StrokeLayer, placed: Affine) -> Opti
     Some((Affine::scale(k) * path, st, Affine::scale(k.recip())))
 }
 
+/// [`enlarged`] of `path`, which is left as it is where `placed` doesn't enlarge it.
+fn enlarged_data(path: &PathData, st: &StrokeLayer, placed: Affine) -> Option<(BezPath, StrokeLayer, Affine)> {
+    (max_stretch(placed) > 1.0).then(|| enlarged(&path.to_bezpath(), st, placed)).flatten()
+}
+
 /// [`for_writer`] for a stroke the writer draws under `placed`: its outlines are as close to the
 /// stroke there as other outlines are, however much `placed` enlarges them.
 pub fn for_writer_placed(bp: &BezPath, rule: FillRule, st: &StrokeLayer, placed: Affine) -> Written {
@@ -718,7 +771,7 @@ pub fn for_writer_placed(bp: &BezPath, rule: FillRule, st: &StrokeLayer, placed:
 /// [`outline_region`] for a stroke that `placed` places: as close to the stroke there as other
 /// outlines are, however much `placed` enlarges it.
 pub fn outline_region_placed(path: &PathData, rule: FillRule, st: &StrokeLayer, placed: Affine) -> PathData {
-    match enlarged(&path.to_bezpath(), st, placed) {
+    match enlarged_data(path, st, placed) {
         Some((large, st, back)) => outline_region(&PathData::from_bezpath(&large), rule, &st).transformed(back),
         None => outline_region(path, rule, st),
     }
@@ -726,7 +779,7 @@ pub fn outline_region_placed(path: &PathData, rule: FillRule, st: &StrokeLayer, 
 
 /// [`contour_region`] for a stroke that `placed` places, as [`outline_region_placed`] makes it.
 pub fn contour_region_placed(path: &PathData, rule: FillRule, st: &StrokeLayer, placed: Affine) -> Result<PathData, PathOpsError> {
-    match enlarged(&path.to_bezpath(), st, placed) {
+    match enlarged_data(path, st, placed) {
         Some((large, st, back)) => contour_region(&PathData::from_bezpath(&large), rule, &st, 0.0).map(|region| region.transformed(back)),
         None => contour_region(path, rule, st, 0.0),
     }
@@ -759,6 +812,15 @@ pub struct TooComplex;
 /// cannot be completed. A stroke that paints no area returns an empty path.
 pub fn try_outline_region(path: &PathData, rule: FillRule, st: &StrokeLayer) -> Result<PathData, TooComplex> {
     region_by(path, rule, st, trims_inner_lobes(), false, &clean, &clip_region).map(|(region, _)| region)
+}
+
+/// [`try_outline_region`] for a stroke that `placed` places, as close to the stroke there as
+/// [`outline_region_placed`] makes it. Of a stroke without a width profile, the inner lobes that it loses at
+/// its own size are trimmed.
+pub fn try_outline_region_placed(path: &PathData, rule: FillRule, st: &StrokeLayer, placed: Affine) -> Result<PathData, TooComplex> {
+    let Some((large, st, back)) = enlarged_data(path, st, placed) else { return try_outline_region(path, rule, st) };
+    let region = with_enlarged_lobe_cutoff(max_stretch(placed), || try_outline_region(&PathData::from_bezpath(&large), rule, &st))?;
+    Ok(region.transformed(back))
 }
 
 /// Apply the alignment Boolean, preserving the distinction between failure and an empty region.

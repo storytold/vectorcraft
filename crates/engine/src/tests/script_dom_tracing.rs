@@ -448,6 +448,21 @@ fn trace_presets_load_and_locked_store() {
     let _ = std::fs::remove_dir_all(base);
 }
 
+/// AI Enlarge belongs to no built-in preset: loading the same one again traces nothing, and another one keeps it.
+#[test]
+fn trace_load_preset_keeps_ai_enlarge() {
+    let base = folder("presets-enlarge");
+    let (mut s, image) = session(&base, false);
+    s.execute("imageTrace.make", &json!({"id": image.0, "preset": "Default", "params": {"enlarge": true}})).unwrap();
+    let before = (undo_steps(&s), traces(&s));
+    log(&mut s, &base, "app.activeDocument.pageItems[0].tracing.tracingOptions.loadFromPreset('Default');");
+    assert_eq!((undo_steps(&s), traces(&s)), before);
+    log(&mut s, &base, "app.activeDocument.pageItems[0].tracing.tracingOptions.loadFromPreset('Silhouettes');");
+    let t = trace_of(&s, traces(&s)[0]);
+    assert_eq!((&t["preset"], &t["params"]["enlarge"]), (&json!("Silhouettes"), &json!(true)));
+    let _ = std::fs::remove_dir_all(base);
+}
+
 /// After two option changes, an Undo puts back the tracing the first change made, and the objects
 /// of the first tracing follow it there.
 #[test]

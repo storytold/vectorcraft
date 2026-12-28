@@ -142,10 +142,30 @@ impl Renderer {
     }
 
     /// Draw `part` of what a clipping path paints, whose parts share the masks in `shared`.
-    pub(crate) fn draw_clip_part(&mut self, ctx: &mut RenderContext, f: &Frame, part: &Arc<Node>, shared: &mut SharedMasks) {
+    pub(crate) fn draw_clip_part(&mut self, ctx: &mut RenderContext, f: &Frame, part: &Arc<Node>, shared: &mut SharedMasks, source: Option<&Node>) {
         std::mem::swap(&mut self.shared_masks, shared);
-        self.draw_arc(ctx, f, part);
+        if let Some(source) = source.filter(|_| crate::fx::draws_type_rows(part)) {
+            let art = crate::frame::SourceArt::new(source);
+            self.draw_arc(ctx, &Frame { unseparated_art: Some(&art), ..*f }, part);
+        } else {
+            self.draw_arc(ctx, f, part);
+        }
         std::mem::swap(&mut self.shared_masks, shared);
+    }
+
+    /// [`Self::draw_clip_part`] of what the strokes of a clipping path paint, with the clipping path in
+    /// its own inks when they are strokes of type.
+    pub(crate) fn draw_clip_stroke(
+        &mut self,
+        ctx: &mut RenderContext,
+        f: &Frame,
+        stroke: Option<&Arc<Node>>,
+        shared: &mut SharedMasks,
+        source: Option<&vectorcraft_doc::node::ClipPaint>,
+    ) {
+        if let Some(stroke) = stroke {
+            self.draw_clip_part(ctx, f, stroke, shared, source.and_then(|p| p.stroke.as_ref()));
+        }
     }
 
     /// [`Self::mask_values`] of an object's mask, taken from the drawing that the parts of the
@@ -182,7 +202,9 @@ impl Renderer {
             } else {
                 None
             };
-            self.shared_masks.keep(id, KeptMask { work, values, failure: failure.clone() });
+            if !crate::effects::render_allowance::refused() {
+                self.shared_masks.keep(id, KeptMask { work, values, failure: failure.clone() });
+            }
             (work, own, failure)
         };
         // A mask with none in its art is drawn at most once more for each part.

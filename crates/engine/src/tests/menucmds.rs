@@ -6,7 +6,6 @@ use vectorcraft_doc::{Node, NodeKind};
 
 use crate::*;
 
-include!("support/shared/menucmds.rs");
 include!("support/menucmds.rs");
 
 /// Change Case over every frame of a threaded story looks up which frame follows which once for the

@@ -3,7 +3,7 @@
 
 use craft_geom::{Point, Rect};
 use vectorcraft_color::{GradientKind, Paint};
-use vectorcraft_doc::{CharStyle, Document, Justify, Node, NodeKind, TextKind, TextObject};
+use vectorcraft_doc::{CharStyle, Document, GlyphForm, Justify, Node, NodeKind, TextKind, TextObject};
 use vectorcraft_svg::{import, import_with_report};
 use vectorcraft_text::{FontDb, layout, spacing_scale};
 
@@ -222,6 +222,484 @@ fn a_use_of_a_text_passes_its_properties_on_to_the_text() {
     assert_eq!(s.fill, Paint::solid(vectorcraft_color::Color::rgb8(0, 0, 255)));
 }
 
+fn red() -> Paint {
+    Paint::solid(vectorcraft_color::Color::rgb8(255, 0, 0))
+}
+
+/// A text in what a `<use>` shows inherits through it from the `<use>` too, each `<use>` its own.
+#[test]
+fn a_use_passes_its_properties_on_to_the_texts_in_what_it_shows() {
+    let inner = r#"<g id="inner"><text y="50">HI</text></g>"#;
+    for shown in [
+        r#"<g id="shown"><text y="50">HI</text></g>"#.to_string(),
+        r#"<g id="shown"><g><text y="50">HI</text></g></g>"#.to_string(),
+        format!(r##"{inner}<use id="shown" href="#inner"/>"##),
+        r##"<text id="t" y="50">HI</text><g id="shown"><use xlink:href="#t"/></g>"##.to_string(),
+        format!(r##"{inner}<g id="shown"><use href="#inner"/></g>"##),
+    ] {
+        let d = open(&format!(
+            r##"<defs font-size="30">{shown}</defs><use href="#shown" font-size="100" fill="red" font-weight="bold"/>
+            <g style="font-size:20px"><use xlink:href="#shown" y="100"/></g><use href="#shown" y="200"/>"##
+        ));
+        let t = texts(&d);
+        assert_eq!(t.len(), 3, "{shown}: {t:?}");
+        let s: Vec<CharStyle> = t.iter().map(|t| t.first_style()).collect();
+        for (i, size) in [100.0, 20.0, 12.0].into_iter().enumerate() {
+            assert!(close(s[i].size, size, 1e-9), "{shown}: {} for {size}", s[i].size);
+            let at = Point::new(0.0, 50.0 + 100.0 * i as f64);
+            assert!(t[i].xf.translation().to_point().distance(at) < 1e-9, "{shown}: {:?}", t[i].xf);
+        }
+        assert_eq!((&s[0].fill, s[0].font_style.as_str()), (&red(), "Bold"), "{shown}");
+        assert_eq!(s[1].fill, Paint::solid(vectorcraft_color::Color::BLACK), "{shown}");
+        assert_ne!(s[1].font_style, "Bold", "{shown}");
+    }
+}
+
+/// What a container sets itself wins over the `<use>`, and what it doesn't set is inherited.
+#[test]
+fn a_container_shown_by_a_use_keeps_what_it_sets() {
+    let d = open(r##"<defs><g id="g" font-size="30"><text y="50">HI</text></g></defs><use href="#g" font-size="100" fill="red"/>"##);
+    let s = only_text(&d).first_style();
+    assert!(close(s.size, 30.0, 1e-9), "{}", s.size);
+    assert_eq!(s.fill, red());
+}
+
+/// A container drawn where it stands keeps the properties it inherits there.
+#[test]
+fn a_drawn_container_and_a_use_of_it_each_inherit_where_they_stand() {
+    let d = open(r##"<g font-size="20"><g id="g"><text y="50">HI</text></g></g><use href="#g" y="100" fill="red"/>"##);
+    let s: Vec<CharStyle> = texts(&d).iter().map(|t| t.first_style()).collect();
+    assert_eq!(s.len(), 2, "{s:?}");
+    assert!(close(s[0].size, 20.0, 1e-9) && close(s[1].size, 12.0, 1e-9), "{s:?}");
+    assert_eq!((&s[0].fill, &s[1].fill), (&Paint::solid(vectorcraft_color::Color::BLACK), &red()));
+}
+
+/// The text of a symbol inherits from the `<use>` that makes the symbol, and a `<use>` that passes
+/// other properties on shows its own.
+#[test]
+fn uses_of_a_symbol_pass_their_properties_on_to_its_text() {
+    let d = open(
+        r##"<symbol id="s"><text x="20" y="150">HI</text></symbol><use href="#s" font-size="40" fill="red"/>
+        <use href="#s" font-size="20"/>"##,
+    );
+    assert_eq!(d.symbols.len(), 1);
+    fn text_in(n: &Node) -> Option<&TextObject> {
+        match &n.kind {
+            NodeKind::Text(t) => Some(t),
+            _ => n.children()?.iter().find_map(|c| text_in(c)),
+        }
+    }
+    let made = text_in(&d.symbols[0].art).unwrap();
+    assert!(close(made.first_style().size, 40.0, 1e-9), "{made:?}");
+    assert_eq!(made.first_style().fill, red());
+    let t = texts(&d);
+    let last = t.last().unwrap().first_style();
+    assert!(close(last.size, 20.0, 1e-9), "{last:?}");
+    assert_eq!(last.fill, Paint::solid(vectorcraft_color::Color::BLACK));
+}
+
+/// The fills of the paths of `d`, in paint order.
+fn path_fills(d: &Document) -> Vec<Paint> {
+    art(d).into_iter().filter(|n| matches!(n.kind, NodeKind::Path { .. })).map(|n| n.appearance.fill_paint()).collect()
+}
+
+/// The art beside a text in what a `<use>` shows keeps the style that rules give it there, however
+/// they select it.
+#[test]
+fn art_beside_a_text_in_a_use_keeps_the_style_of_its_rules() {
+    let blue = Paint::solid(vectorcraft_color::Color::rgb8(0, 0, 255));
+    let nested = r#"style="background:linear-gradient(rgb(0,0,0),red)""#;
+    for (rules, before, style, fill) in [
+        ("#g > rect{fill:#f00}", "", "", red()),
+        ("#r{fill:#f00}", "", "", red()),
+        ("#r{fill:#f00}", "", r#"style="""#, red()),
+        ("#r{fill:#f00}", "", nested, red()),
+        ("#g rect:first-child{fill:#f00}", "", "", red()),
+        ("path + g{fill:#f00}", "<path/>", "", red()),
+        ("rect{fill:#f00!important} #r{fill:#0f0}", "", "", red()),
+        ("g:first-child{fill:#f00}", "", "", red()),
+        ("g:first-child{fill:#f00}", "<path/>", "", blue),
+    ] {
+        let d = open(&format!(
+            r##"<style>{rules}</style><defs>{before}<g id="g"><rect id="r" {style} width="9" height="9"/><text y="50">HI</text></g></defs>
+            <use href="#g" font-size="40" fill="#00f"/>"##
+        ));
+        assert!(close(only_text(&d).first_style().size, 40.0, 1e-9), "{rules}");
+        assert_eq!(path_fills(&d), [fill], "{rules} {before} {style}");
+    }
+}
+
+/// Rules that name what stands around a container style it in a `<use>` as where it stands.
+#[test]
+fn rules_match_what_a_use_shows_where_it_stands() {
+    let shown = r#"<g id="g"><rect width="9" height="9"/><text y="50">HI</text></g>"#;
+    let d = open(&format!(r##"<style>rect{{fill:#f00}} defs rect{{fill:none}}</style>{shown}<use href="#g" y="100" font-size="40"/>"##));
+    assert_eq!(path_fills(&d), [red(), red()]);
+    let d = open(&format!(
+        r##"<style>.art rect{{fill:#f00}}</style><defs><switch class="art">{shown}</switch></defs><use href="#g" font-size="40" fill="#00f"/>"##
+    ));
+    assert_eq!(path_fills(&d), [red()]);
+    assert!(close(only_text(&d).first_style().size, 40.0, 1e-9));
+}
+
+/// A file opens where an entity repeats elements that rules match, and where the container shown
+/// uses namespaces that elements around or in it declare.
+#[test]
+fn containers_with_entities_and_namespaces_open() {
+    let d = import(
+        r##"<!DOCTYPE svg [<!ENTITY r "<rect width='9' height='9'/>">]><svg xmlns="http://www.w3.org/2000/svg" width="400" height="300">
+        <style>rect{fill:#f00}</style><defs><g id="g"><text y="50">HI</text>&r;&r;</g></defs><use href="#g"/></svg>"##,
+    )
+    .unwrap();
+    assert_eq!(path_fills(&d), [red(), red()]);
+    assert_eq!(only_text(&d).plain_text(), "HI");
+    // A `<use>` an entity repeats passes on the same in each place, as it did.
+    let d = import(
+        r##"<!DOCTYPE svg [<!ENTITY u "<use href='#g'/>">]><svg xmlns="http://www.w3.org/2000/svg" width="400" height="300">
+        <defs><g id="g"><text y="50">HI</text></g></defs><g>&u;</g><g fill="#f00">&u;</g></svg>"##,
+    )
+    .unwrap();
+    assert_eq!(texts(&d)[0].first_style().fill, Paint::solid(vectorcraft_color::Color::BLACK));
+    let d = open(
+        r##"<defs><switch xmlns:o="urn:other"><g id="g"><p:note xmlns:p="urn:p"/><text y="50">HI</text><rect o:note="x" width="9" height="9"/></g></switch></defs>
+        <use href="#g" font-size="40"/>"##,
+    );
+    assert!(close(only_text(&d).first_style().size, 40.0, 1e-9));
+    assert_eq!(path_fills(&d).len(), 1);
+}
+
+/// `xml:space` passes from a `<use>` to a text as the other properties do.
+#[test]
+fn a_use_passes_its_white_space_on_to_the_text() {
+    let d = open(
+        r##"<defs><text id="t" y="50">a  b</text><g id="g"><text y="90">a  b</text></g></defs><use href="#t"/>
+        <use href="#t" xml:space="preserve"/><use href="#g" xml:space="preserve"/>"##,
+    );
+    let t: Vec<String> = texts(&d).iter().map(|t| t.plain_text()).collect();
+    assert_eq!(t, ["a b", "a  b", "a  b"]);
+}
+
+/// A `<use>` in the container it shows is left out, and the container opens as it stands.
+#[test]
+fn a_use_inside_the_container_it_shows_opens() {
+    let d = open(r##"<g><g id="g" font-size="20"><text y="50">HI</text><use href="#g" fill="red"/></g></g>"##);
+    let s = only_text(&d).first_style();
+    assert!(close(s.size, 20.0, 1e-9), "{}", s.size);
+    assert_eq!(s.fill, Paint::solid(vectorcraft_color::Color::BLACK));
+    // So is one of a container around the one shown.
+    let d = open(r##"<defs><g id="a"><g id="b"><text y="50">HI</text><use href="#a"/></g></g></defs><use href="#b" fill="red"/>"##);
+    assert_eq!(only_text(&d).first_style().fill, red());
+}
+
+/// A container past the limit on what is copied for `<use>` elements shows its text as it stands,
+/// and the `<use>` elements after it still pass their properties on.
+#[test]
+fn a_use_of_a_container_past_the_limit_leaves_the_others_theirs() {
+    let long = "x".repeat(1 << 20);
+    let (d, w) = import_with_report(&svg(&format!(
+        r##"<defs><g id="big"><!--{long}--><text y="50">HI</text></g><g id="g"><text y="50">HI</text></g><text id="t" y="50">HI</text></defs>
+        <use href="#big" font-size="30"/><use href="#g" font-size="40"/><use href="#t" font-size="50"/>"##
+    )))
+    .unwrap();
+    let sizes: Vec<f64> = texts(&d).iter().map(|t| t.first_style().size).collect();
+    assert_eq!(sizes.len(), 3, "{sizes:?}");
+    assert!(sizes.iter().zip([12.0, 40.0, 50.0]).all(|(&size, given)| close(size, given, 1e-9)), "{sizes:?}");
+    assert_eq!(w.iter().filter(|w| w.contains("groups with text shown through <use> elements")).count(), 1, "{w:?}");
+    // One whose text stays as it is needs no copy, and one that nothing shows doesn't count first.
+    let group = |id: &str| format!(r##"<g id="{id}"><!--{}--><text y="50">HI</text></g>"##, "x".repeat(600 << 10));
+    let unseen = r##"<use href="#a" font-size="30"/>"##;
+    // In an unused symbol, an element the import doesn't read, a switch that shows its first child, and a
+    // group for another language.
+    for unseen in [
+        format!("<symbol>{unseen}</symbol>"),
+        format!("<unknown>{unseen}</unknown>"),
+        format!("<switch><g/>{unseen}</switch>"),
+        format!(r#"<g systemLanguage="de">{unseen}</g>"#),
+    ] {
+        let (d, w) = import_with_report(&svg(&format!(
+            r##"<defs>{}{}</defs>{unseen}<use href="#a"/><use href="#b" font-size="40"/>"##,
+            group("a"),
+            group("b")
+        )))
+        .unwrap();
+        let sizes: Vec<f64> = texts(&d).iter().map(|t| t.first_style().size).collect();
+        assert_eq!(sizes.len(), 2, "{unseen} {sizes:?}");
+        assert!(close(sizes[0], 12.0, 1e-9) && close(sizes[1], 40.0, 1e-9), "{unseen} {sizes:?} {w:?}");
+    }
+    // Nor does one that doesn't show in a group that is copied: in a switch after its first child, in a
+    // shape, and in a group for another language or that isn't displayed.
+    for hidden in [
+        format!("<switch><g/>{unseen}</switch>"),
+        format!(r#"<path d="M0 0H9V9Z">{unseen}</path>"#),
+        format!(r#"<g systemLanguage="de">{unseen}</g>"#),
+        format!(r#"<g display="none">{unseen}</g>"#),
+        format!(r#"<style>.n{{display:none}}</style><g class="n">{unseen}</g>"#),
+    ] {
+        let (d, w) = import_with_report(&svg(&format!(
+            r##"<defs>{}{}<g id="h"><text y="50">HI</text>{hidden}</g></defs><use href="#h" font-size="20"/><use href="#b" font-size="40"/>"##,
+            group("a"),
+            group("b")
+        )))
+        .unwrap();
+        let sizes: Vec<f64> = texts(&d).iter().map(|t| t.first_style().size).collect();
+        assert_eq!(sizes.len(), 2, "{hidden} {sizes:?}");
+        assert!(close(sizes[0], 20.0, 1e-9) && close(sizes[1], 40.0, 1e-9), "{hidden} {sizes:?} {w:?}");
+    }
+}
+
+/// A condition such as `systemLanguage` in a namespace of its own is none: the element shows, and its
+/// text takes the properties of the `<use>` that shows it.
+#[test]
+fn conditions_in_another_namespace_hide_nothing() {
+    let conditions = r#"xmlns:m="urn:m" m:systemLanguage="de" m:requiredFeatures="none" m:requiredExtensions="none""#;
+    for body in [
+        r##"<text GIVEN y="50">HI</text>"##,
+        r##"<clipPath id="c"><text GIVEN y="50">HI</text></clipPath><rect width="99" height="99" clip-path="url(#c)"/>"##,
+        r##"<defs><g id="g"><text y="50">HI</text></g></defs><switch><use GIVEN href="#g" fill="red"/><g/></switch>"##,
+        r##"<defs><g id="g"><switch><text GIVEN y="50">HI</text><g/></switch></g></defs><use href="#g" fill="red"/>"##,
+    ] {
+        let plain = open(&body.replace("GIVEN ", ""));
+        assert!(!texts(&plain).is_empty(), "{body}");
+        // The texts alone: the object of a `<use>` keeps the attributes of other namespaces.
+        assert_eq!(texts(&open(&body.replace("GIVEN", conditions))), texts(&plain), "{body}");
+    }
+}
+
+/// A container that can't be copied takes nothing from the limit on what is copied.
+#[test]
+fn a_container_that_is_not_copied_leaves_the_limit_to_the_others() {
+    let group = |id: &str| format!(r##"<g id="{id}"><!--{}--><text y="50">HI</text></g>"##, "x".repeat(600 << 10));
+    // The elements around the first give a prefix of the root another meaning.
+    let (d, w) = import_with_report(&svg(&format!(
+        r##"<defs><g xmlns:xlink="urn:other">{}</g>{}</defs><use href="#a" font-size="30"/><use href="#b" font-size="40"/>"##,
+        group("a"),
+        group("b")
+    )))
+    .unwrap();
+    let sizes: Vec<f64> = texts(&d).iter().map(|t| t.first_style().size).collect();
+    assert_eq!(sizes.len(), 2, "{sizes:?}");
+    assert!(close(sizes[0], 12.0, 1e-9) && close(sizes[1], 40.0, 1e-9), "{sizes:?} {w:?}");
+    // Nor does what a `<use>` in it shows.
+    let (d, w) = import_with_report(&svg(&format!(
+        r##"<defs>{}{}<g xmlns:xlink="urn:other"><g id="h"><use href="#a"/></g></g></defs>
+        <use href="#h" font-size="30"/><use href="#b" font-size="40"/>"##,
+        group("a"),
+        group("b")
+    )))
+    .unwrap();
+    let sizes: Vec<f64> = texts(&d).iter().map(|t| t.first_style().size).collect();
+    assert_eq!(sizes.len(), 2, "{sizes:?}");
+    assert!(close(sizes[0], 12.0, 1e-9) && close(sizes[1], 40.0, 1e-9), "{sizes:?} {w:?}");
+    // Nor is it read again for each `<use>`: 1,100 elements 1,000 times over are past what is read.
+    let unread = "<o/>".repeat(1100);
+    let uses: String = (0..1000).map(|i| format!(r##"<use href="#a" font-size="{}"/>"##, 50 + i)).collect();
+    let (d, w) = import_with_report(&svg(&format!(
+        r##"<defs><g xmlns:xlink="urn:other"><g id="a"><text y="50">HI</text>{unread}</g></g><g id="b"><text y="50">HI</text></g></defs>
+        {uses}<use href="#b" font-size="40"/>"##
+    )))
+    .unwrap();
+    let last = texts(&d).last().unwrap().first_style().size;
+    assert!(close(last, 40.0, 1e-9), "{last} {w:?}");
+    assert!(!w.iter().any(|w| w.contains("groups with text shown through <use> elements")), "{w:?}");
+}
+
+/// A text or a `<use>` of one that declares its own namespace prefix opens as one without a prefix.
+#[test]
+fn texts_and_uses_that_declare_their_prefix_open_as_the_others() {
+    let text = r#"<text id="t" y="50">HI</text>"#;
+    for body in [
+        // In a copy, where the text it links to stands for the `<use>`.
+        format!(r##"<defs>{text}<g id="g"><S:use NS href="#t"/></g></defs><use href="#g" fill="red"/>"##),
+        format!(r##"<defs>{text}</defs><S:use NS href="#t" fill="red"/>"##),
+        r##"<S:text NS y="50" fill="red">HI</S:text>"##.to_string(),
+        r##"<clipPath id="c"><S:text NS id="t" y="50">HI</S:text></clipPath><rect width="99" height="99" clip-path="url(#c)"/><use href="#t"/>"##
+            .to_string(),
+        format!(
+            r##"<defs>{}</defs><clipPath id="d"><rect width="40" height="90"/></clipPath>
+            <clipPath id="c"><S:use NS id="u" href="#t" clip-path="url(#d)"/></clipPath><rect width="99" height="99" clip-path="url(#c)"/><use href="#u"/>"##,
+            text.replace("<text", r##"<text clip-path="url(#d)""##)
+        ),
+    ] {
+        let plain = import_with_report(&svg(&body.replace("S:", "").replace("NS ", ""))).unwrap();
+        let prefixed = body.replace("S:", "s:").replace("NS ", r#"xmlns:s="http://www.w3.org/2000/svg" "#);
+        assert_eq!(import_with_report(&svg(&prefixed)).unwrap(), plain, "{body}");
+        assert!(!texts(&plain.0).is_empty(), "{body}");
+    }
+    let d =
+        open(&format!(r##"<defs>{text}<g id="g"><s:use xmlns:s="http://www.w3.org/2000/svg" href="#t"/></g></defs><use href="#g" fill="red"/>"##));
+    assert_eq!(only_text(&d).first_style().fill, red());
+}
+
+/// Style sheets with too many rules to write in the elements stay, and the text in a group a
+/// `<use>` shows then keeps its own properties, with a warning.
+#[test]
+fn a_use_of_a_container_under_too_many_rules_opens_with_a_warning() {
+    let rules: String = (0..1001).map(|i| format!(".c{i}{{fill:#f00}}")).collect();
+    let rects = r#"<rect width="9" height="9"/>"#.repeat(1000);
+    let (d, w) = import_with_report(&svg(&format!(
+        r##"<style>{rules}</style>{rects}<defs><g id="g"><text y="50">HI</text></g></defs><use href="#g" font-size="40"/>"##
+    )))
+    .unwrap();
+    assert!(close(only_text(&d).first_style().size, 12.0, 1e-9));
+    assert_eq!(w.iter().filter(|w| w.contains("style sheets could not be written")).count(), 1, "{w:?}");
+    // simplecss keeps the function as one value. The parts counter sees a comment in the
+    // function and counts every semicolon from there on: 3,999,999 parts before inlining.
+    // Inlining adds the fill declaration and a final semicolon, for 4,000,001 parts.
+    let parts = ";".repeat(3_999_998);
+    let (d, w) = import_with_report(&svg(&format!(
+        r##"<style>rect{{fill:#f00}}</style><rect style="x:f(/*{parts}*/)" width="9" height="9"/>
+        <defs><g id="g"><text y="50">HI</text></g></defs><use href="#g" font-size="40"/>"##
+    )))
+    .unwrap();
+    assert!(close(only_text(&d).first_style().size, 12.0, 1e-9));
+    assert_eq!(path_fills(&d), [red()]);
+    assert_eq!(w.iter().filter(|w| w.contains("style sheets could not be written")).count(), 1, "{w:?}");
+}
+
+/// A long declaration on artwork outside the copied group fits within the parts limit.
+#[test]
+fn a_long_style_value_allows_style_sheets_to_be_written() {
+    let family = "x".repeat(4_000_001);
+    let (d, w) = import_with_report(&svg(&format!(
+        r##"<style>rect{{fill:#f00}}</style><rect style="font-family:{family}" width="9" height="9"/>
+        <defs><g id="g"><text y="50">HI</text></g></defs><use href="#g" font-size="40"/>"##
+    )))
+    .unwrap();
+    assert!(close(only_text(&d).first_style().size, 40.0, 1e-9), "{w:?}");
+    assert!(!w.iter().any(|w| w.contains("style sheets could not be written")), "{w:?}");
+}
+
+/// A `<use>` of a group past the limit on what is copied leaves the work on texts to the others, and one
+/// of a group that is copied leaves it to those that link to a text.
+#[test]
+fn uses_of_groups_leave_the_work_on_texts_to_the_others() {
+    // As above, the text on this path in more than eleven sizes is past the limit on that work.
+    let path = format!(r#"<path id="p" d="M0 0{}"/>"#, "h1".repeat(90_000));
+    let uses: String = (1..=13).map(|i| format!(r##"<use href="#long" font-size="{}"/>"##, i * 10)).collect();
+    let long = "x".repeat(1 << 20);
+    for (comment, last, over) in [(long.as_str(), "g", false), ("", "t", true)] {
+        let (d, w) = import_with_report(&svg(&format!(
+            r##"<defs>{path}<g id="long"><!--{comment}--><text><textPath href="#p">HI</textPath></text></g>
+            <text id="t" y="50">HI</text><g id="g"><text y="50">HI</text></g></defs>{uses}<use href="#{last}" font-size="45"/>"##
+        )))
+        .unwrap();
+        let sizes: Vec<f64> = texts(&d).iter().map(|t| t.first_style().size).collect();
+        assert_eq!(sizes.len(), 14, "{last} {sizes:?}");
+        assert!(close(sizes[13], 45.0, 1e-9), "{last} {sizes:?} {w:?}");
+        assert!(close(sizes[0], if over { 10.0 } else { 12.0 }, 1e-9), "{last} {sizes:?}");
+        assert_eq!(w.iter().any(|w| w.contains("KiB of text and text paths shown through <use> elements")), over, "{last} {w:?}");
+        assert_eq!(w.iter().any(|w| w.contains("groups with text shown through <use> elements")), !over, "{last} {w:?}");
+    }
+    // Nor do groups that an entity holds part of take any of it.
+    let groups: String = (1..=13).map(|i| format!(r##"<g id="e{i}"><text><textPath href="#p">HI</textPath></text>&e;</g>"##)).collect();
+    let uses: String = (1..=13).map(|i| format!(r##"<use href="#e{i}" font-size="{}"/>"##, i * 10)).collect();
+    let (d, w) = import_with_report(&format!(
+        "<!DOCTYPE svg [<!ENTITY e \"<rect width='9' height='9'/>\">]>{}",
+        svg(&format!(r##"<defs>{path}{groups}<g id="g"><text y="50">HI</text></g></defs>{uses}<use href="#g" font-size="45"/>"##))
+    ))
+    .unwrap();
+    let last = texts(&d).last().unwrap().first_style().size;
+    assert!(close(last, 45.0, 1e-9), "{last} {w:?}");
+}
+
+/// What a group draws beside its text stays in the copy that shows the text in other properties, also
+/// where white space in its `display` keeps it from being `none`, or its `style` gives it two.
+#[test]
+fn a_copied_group_keeps_its_other_art() {
+    let twice = "display:inline!important;display:none!important";
+    for display in [r#"display=" none ""#.to_string(), format!(r#"style="{twice}""#)] {
+        let art = |size: &str| {
+            open(&format!(
+                r##"<defs><g id="g"><text y="50">HI</text><rect {display} width="9" height="9" fill="#f00"/></g></defs><use href="#g" {size}/>"##
+            ))
+        };
+        let (plain, copied) = (art(""), art(r#"font-size="40""#));
+        assert_eq!(path_fills(&plain), [red()], "{display}");
+        assert_eq!(path_fills(&copied), [red()], "{display}");
+        assert!(close(only_text(&copied).first_style().size, 40.0, 1e-9), "{display}");
+    }
+    // A `<use>` in such a group shows too, also where a rule gives the first of the two.
+    for (sheet, style) in [("", twice), (".a{display:inline!important}", "display:none!important")] {
+        let shown = format!(r#"class="a" style="{style}""#);
+        // On the group, and on the `<use>` itself.
+        for (group, used) in [(shown.as_str(), ""), ("", shown.as_str())] {
+            let d = open(&format!(
+                r##"<style>{sheet}</style><defs><text id="t" y="50">HI</text><g id="g"><g {group}><use href="#t" font-size="40" {used}/></g></g></defs>
+                <use href="#g"/>"##
+            ));
+            assert!(close(only_text(&d).first_style().size, 40.0, 1e-9), "{sheet} {group} {used}");
+        }
+    }
+}
+
+/// A name in capitals in a `style` is no `display` to usvg, so it doesn't show a `<use>` the next one hides.
+#[test]
+fn a_display_in_capitals_shows_no_use() {
+    let d = open(
+        r##"<defs><text id="t" y="50">HI</text><g id="g"><use href="#t" font-size="40" style="DISPLAY:inline!important;display:none!important"/></g></defs>
+        <use href="#g"/>"##,
+    );
+    assert_eq!(texts(&d).len(), 0);
+}
+
+/// A text or a `<use>` of one in the value of an entity opens, whichever quotes the value stands in.
+#[test]
+fn texts_in_entities_open_whatever_the_quotes() {
+    let text = r#"<defs><text id="t" y="50">HI</text></defs>"#;
+    for (held, defs) in [("<text y='50' font-size='40'>HI</text>", ""), ("<use href='#t' font-size='40'/>", text)] {
+        for value in [format!("\"{held}\""), format!("'{}'", held.replace('\'', "\""))] {
+            let d = import(&format!("<!DOCTYPE svg [<!ENTITY e {value}>]>{}", svg(&format!("{defs}<g>&e;</g>")))).unwrap();
+            assert_eq!(only_text(&d).plain_text(), "HI", "{value}");
+            assert!(close(only_text(&d).first_style().size, 40.0, 1e-9), "{value}");
+        }
+    }
+}
+
+/// A property an attribute in the SVG namespace sets passes on as one without a namespace does, the first
+/// of a name counting, and one in another namespace sets none.
+#[test]
+fn properties_with_a_namespace_prefix_pass_on_to_the_texts() {
+    let text = r#"<text id="t" y="50">HI</text>"#;
+    let s = r#"xmlns:s="http://www.w3.org/2000/svg""#;
+    for (body, given) in [
+        (format!(r##"<g {s} s:font-size="40">{text}</g><use href="#t"/>"##), vec![40.0, 12.0]),
+        (format!(r##"<defs>{text}</defs><g {s} s:font-size="40"><use href="#t"/></g><use href="#t"/>"##), vec![40.0, 12.0]),
+        (
+            format!(r##"<defs><g {s} s:font-size="40" font-size="20">{text}</g></defs><g {s} font-size="20" s:font-size="40"><use href="#t"/></g>"##),
+            vec![20.0],
+        ),
+        (format!(r##"<g xmlns:o="urn:o" o:font-size="40">{text}</g>"##), vec![12.0]),
+    ] {
+        let sizes: Vec<f64> = texts(&open(&body)).iter().map(|t| t.first_style().size).collect();
+        assert_eq!(sizes.len(), given.len(), "{body} {sizes:?}");
+        assert!(sizes.iter().zip(given).all(|(&size, given)| close(size, given, 1e-9)), "{body} {sizes:?}");
+    }
+}
+
+/// Where a group can't be copied for the namespaces around it or for an entity, and its text would take
+/// something from the `<use>`, the import says so once.
+#[test]
+fn uses_of_groups_that_can_not_be_copied_open_with_a_warning() {
+    let warned = |doctype: &str, body: &str, warning: &str, size: f64| {
+        let (d, w) = import_with_report(&format!("{doctype}{}", svg(body))).unwrap();
+        let sizes: Vec<f64> = texts(&d).iter().map(|t| t.first_style().size).collect();
+        assert!(sizes.len() == 2 && sizes.iter().all(|&s| close(s, size, 1e-9)), "{body} {sizes:?}");
+        w.iter().filter(|w| w.contains(warning)).count()
+    };
+    let uses = r##"<use href="#g" font-size="30"/><use href="#g" y="90" font-size="40"/>"##;
+    let rebound = |text: &str| format!(r##"<defs><g xmlns:xlink="urn:other"><g id="g"><text y="50" {text}>HI</text></g></g></defs>{uses}"##);
+    assert_eq!(warned("", &rebound(""), "namespace prefix", 12.0), 1);
+    assert_eq!(warned("", &rebound(r#"font-size="9""#), "namespace prefix", 9.0), 0, "the text takes nothing from the <use>");
+
+    let entity = |text: &str| format!("<!DOCTYPE svg [<!ENTITY e \"{text}\">]>");
+    let part = r##"<defs><g id="g"><text y="50">HI</text>&e;</g></defs>"##;
+    assert_eq!(warned(&entity("<rect width='9' height='9'/>"), &format!("{part}{uses}"), "XML entity", 12.0), 1);
+    let whole = r##"<defs><g id="g">&e;</g></defs>"##;
+    assert_eq!(warned(&entity("<text y='50'>HI</text>"), &format!("{whole}{uses}"), "XML entity", 12.0), 1);
+    let shown = r##"<defs><g id="g"><text y="50">HI</text></g></defs>&e;&e;"##;
+    assert_eq!(warned(&entity("<use href='#g' font-size='30'/>"), shown, "XML entity", 12.0), 1);
+}
+
 /// The language of the run that holds `part`.
 fn language_of<'a>(t: &'a TextObject, part: &str) -> Option<&'a str> {
     let run = t.runs.iter().find(|r| r.text.contains(part)).unwrap_or_else(|| panic!("no run holds {part}: {:?}", t.runs));
@@ -258,7 +736,12 @@ fn language_tags_are_read_as_type_stores_them() {
         ("en", None),
         ("en-AU", Some("en-AU")),
         (" TR ", Some("tr")),
+        ("EL", Some("el")),
+        ("Uk", Some("uk")),
         ("fr-CA", Some("fr-CA")),
+        ("en-ca", Some("en-CA")),
+        ("PT-br", Some("pt-BR")),
+        ("NN", Some("nn")),
         ("x-unknown", Some("x-unknown")),
         (longest, Some(longest)),
         (too_long.as_str(), None),
@@ -1609,6 +2092,351 @@ fn font_variation_settings_become_variable_font_settings() {
     }
 }
 
+/// `font-kerning: none` turns the font's pair kerning off, `auto` and `normal` inside it turn it on
+/// again, and it is inherited as CSS inherits it. As an attribute it does nothing, in browsers too:
+/// it is no presentation attribute.
+#[test]
+fn font_kerning_none_leaves_the_letters_at_their_own_widths() {
+    let open_text = |body: &str| only_text(&open(body)).clone();
+    let (own, kerned) = (r#"<text y="90" font-size="80" kerning="0">AVAX</text>"#, r#"<text y="90" font-size="80">AVAX</text>"#);
+    let (own, kerned) = (glyph_origins(&open_text(own)), glyph_origins(&open_text(kerned)));
+    assert!(own[1].x > kerned[1].x + 1.0, "the font kerns A and V: {own:?} {kerned:?}");
+    let inside = |css: &str| format!(r#"<text y="90" font-size="80" style="font-kerning:none"><tspan style="{css}">AVAX</tspan></text>"#);
+    for (body, expected) in [
+        (r#"<text y="90" font-size="80" style="font-kerning:none">AVAX</text>"#.to_string(), &own),
+        (r#"<style>g{font-kerning:NONE}</style><g><text y="90" font-size="80">AVAX</text></g>"#.to_string(), &own),
+        (inside("font-kerning:unset"), &own),
+        (inside("font-kerning:nonsense"), &own),
+        (inside("font:80px sans-serif;font-kerning:none"), &own),
+        (inside("font-kerning:auto"), &kerned),
+        (inside("font-kerning:normal"), &kerned),
+        (inside("font-kerning:initial"), &kerned),
+        (r#"<text y="90" font-size="80" font-kerning="none">AVAX</text>"#.to_string(), &kerned),
+    ] {
+        let got = glyph_origins(&open_text(&body));
+        assert!(got.len() == 4 && got.iter().zip(expected).all(|(a, b)| close(a.x, b.x, 1e-6)), "{body}: {got:?}, not {expected:?}");
+    }
+    // The `font` shorthand sets `font-kerning` back to `auto`.
+    let t = open_text(&inside("font:80px sans-serif"));
+    assert_eq!(t.runs[0].style.kerning, None);
+}
+
+/// A manually kerned letter saved as SVG opens with the next one where it was, and saving again
+/// writes the same file.
+#[test]
+fn manual_kerning_saved_as_svg_opens_in_place() {
+    for kerning in [-250.0, 0.0, 120.0] {
+        let st = CharStyle { size: 80.0, ..CharStyle::default() };
+        let mut t = TextObject::point(Point::new(10.0, 90.0), "A", CharStyle { kerning: Some(kerning), ..st.clone() });
+        t.runs.push(vectorcraft_doc::TextRun { text: "VAX".into(), style: st, inline: None });
+        let mut d = Document::new(400.0, 120.0);
+        let (layer, node) = (d.layers[0].id, Node::new(d.alloc_id(), NodeKind::Text(Box::new(t))));
+        d.insert(Some(layer), 0, node).unwrap();
+        let save = |d: &Document| vectorcraft_svg::export(d, &vectorcraft_svg::ExportOptions::default());
+        let saved = save(&d);
+        let back = import(&saved).unwrap();
+        let (was, is) = (glyph_origins(only_text(&d)), glyph_origins(only_text(&back)));
+        assert!(was.len() == is.len() && was.iter().zip(&is).all(|(a, b)| a.distance(*b) < 0.05), "{kerning}: {was:?} opened at {is:?}\n{saved}");
+        let again = save(&back);
+        assert_eq!(save(&import(&again).unwrap()), again, "{kerning}");
+    }
+}
+
+/// `font-feature-settings` becomes the characters' OpenType settings, inherited as CSS inherits it.
+/// Capital forms (`case`) are those of All Caps, which would turn other letters to capitals, so they
+/// are read where an element's characters are all capitals.
+#[test]
+fn font_feature_settings_become_opentype_settings() {
+    let d = open(
+        r#"<text y="20" style="font-feature-settings: 'case', &quot;dlig&quot; 2, 'salt' 2, 'zzzz' 1">A<tspan>b</tspan><tspan style="font-feature-settings: normal">C</tspan><tspan style="font-feature-settings: 'dlig' maybe">D</tspan><tspan style="font-feature-settings: unset">E</tspan><tspan style="font-feature-settings: 'liga' 0, 'calt' off, 'fwid', 'palt'">F</tspan></text>"#,
+    );
+    let t = only_text(&d);
+    let settings = |c: char| {
+        let st = &t.runs.iter().find(|r| r.text.contains(c)).unwrap().style;
+        (st.features.join(" "), st.all_caps, st.glyph_form, st.proportional_metrics)
+    };
+    let default = GlyphForm::Default;
+    for c in ['A', 'D', 'E'] {
+        assert_eq!(settings(c), ("dlig salt=2".to_string(), true, default, false), "{c}");
+    }
+    assert_eq!(settings('b'), ("dlig salt=2".to_string(), false, default, false));
+    assert_eq!(settings('C'), (String::new(), false, default, false));
+    assert_eq!(settings('F'), ("-calt -liga".to_string(), false, GlyphForm::FullWidth, true));
+}
+
+/// A declaration of font settings that CSS ignores leaves the ones it follows, on the element, in a rule
+/// or in an attribute. One that a variable makes invalid counts as not set: the inherited settings
+/// apply, and not those it follows.
+#[test]
+fn ignored_font_settings_leave_the_ones_they_follow() {
+    // Longer than the values that are read.
+    let long = format!("{}1", " ".repeat(5000));
+    let d = open(&format!(
+        r#"<style>.r {{ font-feature-settings: 'dlig'; font-variation-settings: 'wght' 300 }} .s {{ font-feature-settings: 'dlig' maybe; font-variation-settings: 'wght' }}</style>
+        <text y="20" style="--bad: nope; font-feature-settings: 'liga' 0; font-variation-settings: 'wght' 650">a<tspan style="font-feature-settings: 'dlig'; font-feature-settings: 'liga' nope; font-variation-settings: 'wght' 300; font-variation-settings: 'wght' heavy">b</tspan><tspan class="r s">c</tspan><tspan class="r" style="font-feature-settings: {long}; font-variation-settings: 'wdth' 80{long}">d</tspan><tspan class="r" style="font-feature-settings: var(--bad); font-variation-settings: var(--bad)">e</tspan><tspan class="r" style="font-feature-settings: unset; font-variation-settings: inherit">f</tspan><tspan font-feature-settings="{long}" font-variation-settings="{long}">g</tspan><tspan style="font-feature-settings: 'dlig'; font-feature-settings: 'var(' -1; font-variation-settings: 'wght' 300; font-variation-settings: 'var(' heavy">h</tspan></text>"#
+    ));
+    let t = only_text(&d);
+    for (c, features, weight) in [
+        ('a', "-liga", 650.0),
+        ('b', "dlig", 300.0),
+        ('c', "dlig", 300.0),
+        ('d', "dlig", 300.0),
+        ('e', "-liga", 650.0),
+        ('f', "-liga", 650.0),
+        ('g', "-liga", 650.0),
+        // A `var(` in quotes is no variable.
+        ('h', "dlig", 300.0),
+    ] {
+        let st = &t.runs.iter().find(|r| r.text.contains(c)).unwrap().style;
+        assert_eq!((st.features.join(" ").as_str(), st.font_axes.get("wght")), (features, Some(&weight)), "{c}");
+    }
+}
+
+/// `revert-layer` in a `style` attribute leaves what the rules set, over the attribute's other
+/// declarations of the property, and in a rule what the presentation attribute sets. A later or an
+/// important value overrides it.
+#[test]
+fn revert_layer_leaves_the_settings_of_the_layer_below() {
+    let d = open(
+        r#"<style>.r { font-feature-settings: 'dlig'; font-size: 20px } .i { font-feature-settings: 'dlig' !important } .l { font-feature-settings: revert-layer } .m { font-feature-settings: revert-layer !important }</style>
+        <text y="20" style="font-feature-settings: 'liga' 0; font-size: 30px">a<tspan class="r" style="font-feature-settings: revert-layer; font-size: revert-layer">b</tspan><tspan class="r" style="font-feature-settings: 'smcp' !important; font-feature-settings: Revert-Layer !important; font-size: 9px; font-size: revert-layer">c</tspan><tspan class="r" style="font-feature-settings: revert-layer; font-feature-settings: 'smcp'; font-size: 9px !important; font-size: revert-layer">d</tspan><tspan class="r" style="font-feature-settings: revert-layer; font-feature-settings: 'smcp' nope">e</tspan><tspan class="i r" style="font-feature-settings: revert-layer !important">f</tspan><tspan style="font-feature-settings: revert-layer">g</tspan><tspan class="r l" font-feature-settings="'smcp'">h</tspan><tspan class="r m" style="font-feature-settings: 'smcp'">i</tspan></text>"#,
+    );
+    let t = only_text(&d);
+    for (c, features, size) in [
+        ('a', "-liga", 30.0),
+        ('b', "dlig", 20.0),
+        ('c', "dlig", 20.0),
+        ('d', "smcp", 9.0),
+        ('e', "dlig", 20.0),
+        ('f', "dlig", 20.0),
+        ('g', "-liga", 30.0),
+        ('h', "smcp", 20.0),
+        ('i', "-liga", 20.0),
+    ] {
+        let st = &t.runs.iter().find(|r| r.text.contains(c)).unwrap().style;
+        assert_eq!((st.features.join(" ").as_str(), st.size), (features, size), "{c}");
+    }
+}
+
+/// A value that isn't a size, a weight or a style overrides none, and `revert-layer` before it still
+/// leaves what the rules set.
+#[test]
+fn a_font_value_that_is_none_overrides_nothing() {
+    let sheet = "text{font-family:'Source Sans 3'}.r{font-size:20px;font-weight:bold;font-style:italic}";
+    for (style, size, name) in [
+        ("font-size:bogus;font-weight:bogus;font-style:bogus", 20.0, "Bold Italic"),
+        ("font-size:-1px;font-weight:0;font-style:12deg", 20.0, "Bold Italic"),
+        ("font-size:1bogus", 20.0, "Bold Italic"),
+        ("font-size:9px;font-size:revert-layer;font-size:bogus", 20.0, "Bold Italic"),
+        ("font-weight:normal;font-weight:revert-layer;font-weight:bogus", 20.0, "Bold Italic"),
+        ("font-style:normal;font-style:revert-layer;font-style:bogus", 20.0, "Bold Italic"),
+        ("font-size:revert-layer;font-weight:revert-layer;font-size:9px;font-weight:normal", 9.0, "Italic"),
+    ] {
+        let d = open(&format!(r#"<style>{sheet}</style><text y="20" class="r" style="{style}">a</text>"#));
+        let st = &only_text(&d).runs[0].style;
+        assert_eq!((st.size, st.font_style.as_str()), (size, name), "{style}");
+    }
+}
+
+/// The `font` shorthand sets the font features and variation settings back to none, with a variable
+/// in it too, and settings after it are kept.
+#[test]
+fn the_font_shorthand_clears_inherited_font_settings() {
+    let d = open(
+        r#"<text y="20" style="--size: 12px; font-feature-settings: 'smcp', 'liga' 0; font-variation-settings: 'wght' 650">a<tspan style="font: 12px Inter">b</tspan><tspan style="font: var(--size) Inter">c</tspan><tspan style="font: 12px Inter; font-feature-settings: 'dlig'">d</tspan><tspan style="font-feature-settings: 'dlig'; font: 12px 'var(x'">e</tspan></text>"#,
+    );
+    let t = only_text(&d);
+    for (c, features, axes) in [('a', "-liga smcp", 1), ('b', "", 0), ('c', "", 0), ('d', "dlig", 0), ('e', "", 0)] {
+        let st = &t.runs.iter().find(|r| r.text.contains(c)).unwrap().style;
+        assert_eq!((st.features.join(" ").as_str(), st.font_axes.len()), (features, axes), "{c}");
+    }
+}
+
+/// A `font` shorthand that names a keyword of CSS as a family, without quotes, is ignored with all it
+/// sets, as in CSS (https://www.w3.org/TR/css-fonts-4/#family-name-syntax). In quotes or with another
+/// word it is a name.
+#[test]
+fn a_font_shorthand_with_a_keyword_for_a_family_is_ignored() {
+    let open_with = |font: &str| {
+        open(&format!(
+            r#"<text y="20" font-size="30" style="font-feature-settings: 'dlig'; font-variation-settings: 'wght' 650"><tspan style="font: {font}">a</tspan></text>"#
+        ))
+    };
+    for (font, ignored) in [
+        ("12px inherit", true),
+        ("bold 12px/1.5 Initial", true),
+        ("12px Inter, unset", true),
+        ("12px revert-layer, Inter", true),
+        ("12px default", true),
+        ("12px 'inherit'", false),
+        ("12px Inherit Sans", false),
+        ("12px 'One, unset, two'", false),
+    ] {
+        let d = open_with(font);
+        let st = &only_text(&d).runs[0].style;
+        let around = (st.size, st.features.join(" "), st.font_axes.len());
+        let expected = if ignored { (30.0, "dlig".to_string(), 1) } else { (12.0, String::new(), 0) };
+        assert_eq!(around, expected, "{font}");
+    }
+}
+
+/// A value from a variable keeps the `!important` of its declaration, over another important one of the
+/// element or of a rule.
+#[test]
+fn a_value_from_a_variable_keeps_its_importance() {
+    let d = open(
+        r#"<style>.off { font-feature-settings: 'dlig' !important; font-weight: 400 !important; fill: #00f !important }
+        #c { font-feature-settings: var(--f) !important; font-weight: var(--w) !important; fill: var(--p) !important }</style>
+        <text y="20" style="--f: 'smcp'; --w: 700; --p: #f00"><tspan style="font-feature-settings: 'dlig' !important; font-feature-settings: var(--f) !important; font-weight: 400 !important; font-weight: var(--w) !important; fill: #00f !important; fill: var(--p) !important">a</tspan><tspan class="off" style="font-feature-settings: var(--f) !important; font-weight: var(--w) !important; fill: var(--p) !important">b</tspan><tspan class="off" id="c">c</tspan><tspan class="off" style="font-feature-settings: var(--f); font-weight: var(--w); fill: var(--p)">d</tspan></text>"#,
+    );
+    let t = only_text(&d);
+    for (c, features, weight, fill) in [
+        ('a', "smcp", "Bold", (255, 0, 0)),
+        ('b', "smcp", "Bold", (255, 0, 0)),
+        ('c', "smcp", "Bold", (255, 0, 0)),
+        // Without it, the important one of the rule stays.
+        ('d', "dlig", "Regular", (0, 0, 255)),
+    ] {
+        let st = &t.runs.iter().find(|r| r.text.contains(c)).unwrap().style;
+        assert_eq!((st.features.join(" ").as_str(), st.font_style.as_str()), (features, weight), "{c}");
+        assert_eq!(st.fill, Paint::solid(vectorcraft_color::Color::rgb8(fill.0, fill.1, fill.2)), "{c}");
+    }
+    // An object it hides opens hidden.
+    let d = open(r#"<rect width="9" height="9" style="--d: none; display: var(--d) !important"/>"#);
+    assert_eq!(art(&d).iter().map(|n| n.visible).collect::<Vec<_>>(), [false]);
+}
+
+/// A `font` that is a keyword sets the size and the settings too: `initial` to the ones type starts
+/// with, and the others to the ones around the element, over those that the element sets before.
+#[test]
+fn a_font_keyword_sets_the_size_and_the_font_settings() {
+    for (font, inherits) in [
+        ("initial", false),
+        ("Initial", false),
+        ("var(--missing, initial)", false),
+        ("inherit", true),
+        ("unset", true),
+        ("revert", true),
+        ("var(--missing, inherit)", true),
+    ] {
+        let d = open(&format!(
+            r#"<text y="20" style="font-size: 30px; font-feature-settings: 'smcp'; font-variation-settings: 'wght' 650">a<tspan style="font-size: 20px; font-feature-settings: 'dlig'; font-variation-settings: 'wght' 300; font: {font}">b</tspan></text>"#
+        ));
+        let t = only_text(&d);
+        let style = |c: char| &t.runs.iter().find(|r| r.text.contains(c)).unwrap().style;
+        let (around, st) = (style('a'), style('b'));
+        assert_eq!((around.features.join(" ").as_str(), around.font_axes.get("wght")), ("smcp", Some(&650.0)), "{font}");
+        if inherits {
+            assert_eq!((&st.features, &st.font_axes, st.size), (&around.features, &around.font_axes, around.size), "{font}");
+        } else {
+            assert!(st.features.is_empty() && st.font_axes.is_empty(), "{font}: {:?} {:?}", st.features, st.font_axes);
+            assert!((st.size - 12.0).abs() < 1e-9, "{font}: {}", st.size);
+        }
+    }
+}
+
+/// The optical size setting of the characters of `t` that hold `c`.
+fn optical_size(t: &TextObject, c: char) -> Option<f64> {
+    t.runs.iter().find(|r| r.text.contains(c)).unwrap().style.font_axes.get("opsz").copied()
+}
+
+/// Type in a font with an optical size axis takes the font size as its optical size, within the axis,
+/// unless `font-optical-sizing` is `none` or the variation settings hold one
+/// (https://www.w3.org/TR/css-fonts-4/#font-optical-sizing-def). The font's axis runs from 6 to 144
+/// and is 12 by default.
+#[test]
+fn type_takes_its_optical_size_from_the_font_size() {
+    use vectorcraft_text::test_fonts::{OPTICAL_SIZE_FAMILY, optical_size_font};
+    FontDb::global().add_font(optical_size_font().unwrap());
+    let font = format!("'{OPTICAL_SIZE_FAMILY}'");
+    let d = open(&format!(
+        r#"<text y="20" font-family="{font}" font-size="30" style="--size: 40px; --auto: auto">a
+        <tspan font-size="2">b</tspan><tspan font-size="500">c</tspan><tspan font-size="12">d</tspan>
+        <tspan font-optical-sizing="none">e</tspan>
+        <tspan style="font-variation-settings: 'wght' 650">f</tspan><tspan style="font-variation-settings: 'opsz' 20">g</tspan>
+        <tspan font-family="No Such Font">h</tspan><tspan font-family="Source Sans 3">i</tspan>
+        <tspan style="font-optical-sizing: none">j
+        <tspan style="font-optical-sizing: inherit">k</tspan><tspan style="font-optical-sizing: small">l</tspan>
+        <tspan style="font-variation-settings: 'opsz' 20">m</tspan><tspan style="font-optical-sizing: AUTO">n</tspan>
+        <tspan style="font-optical-sizing: initial">o</tspan><tspan style="font-optical-sizing: var(--auto)">p</tspan>
+        <tspan style="font-optical-sizing: var(--missing, initial)">q</tspan><tspan style="font: 40px {font}">r</tspan>
+        <tspan style="font: var(--size) {font}">s</tspan><tspan style="font: initial; font-size: 50px">t</tspan>
+        </tspan><tspan style="font-optical-sizing: none; font-optical-sizing: small">u</tspan>
+        <tspan style="font-optical-sizing: none !important; font-optical-sizing: var(--auto) !important">v</tspan>
+        <tspan style="font-variation-settings: 'opsz' 12">w</tspan>
+        <tspan style="font-variation-settings: 'opsz' 12; font-optical-sizing: none">x</tspan></text>"#
+    ));
+    let t = only_text(&d);
+    for (c, size) in [
+        ('a', Some(30.0)),
+        ('b', Some(6.0)),
+        ('c', Some(144.0)),
+        // The size the font has by default is no setting.
+        ('d', None),
+        // No presentation attribute.
+        ('e', Some(30.0)),
+        ('f', Some(30.0)),
+        ('g', Some(20.0)),
+        ('h', None),
+        ('i', None),
+        ('j', None),
+        ('k', None),
+        ('l', None),
+        ('m', Some(20.0)),
+        ('n', Some(30.0)),
+        ('o', Some(30.0)),
+        ('p', Some(30.0)),
+        ('q', Some(30.0)),
+        ('r', Some(40.0)),
+        ('s', Some(40.0)),
+        ('t', Some(50.0)),
+        ('u', None),
+        // The variable's value keeps the importance of its declaration.
+        ('v', Some(30.0)),
+        // The file sets the font's own size: with `none` the type draws at it without a setting.
+        ('w', Some(12.0)),
+        ('x', None),
+    ] {
+        assert_eq!(optical_size(t, c), size, "{c}");
+    }
+    let weight = t.runs.iter().find(|r| r.text.contains('f')).unwrap().style.font_axes.get("wght");
+    assert_eq!(weight, Some(&650.0));
+}
+
+/// The font size that gives the optical size is the one in the text's user units: a transform and the
+/// size of the drawing don't change it, and a `<use>` with another font size does. Saved as SVG, the
+/// type opens with the same one.
+#[test]
+fn the_optical_size_follows_the_font_size_in_user_units() {
+    use vectorcraft_text::test_fonts::{OPTICAL_SIZE_FAMILY, optical_size_font};
+    FontDb::global().add_font(optical_size_font().unwrap());
+    let sizes = |d: &Document| texts(d).into_iter().map(|t| optical_size(t, 'a')).collect::<Vec<_>>();
+    let family = format!(r#"font-family="{OPTICAL_SIZE_FAMILY}""#);
+    let scaled = open(&format!(r#"<g transform="scale(3)"><text y="20" {family} font-size="30">a</text></g>"#));
+    assert_eq!(sizes(&scaled), [Some(30.0)]);
+    let uses = r##"<use href="#t" font-size="20"/><use href="#t" font-size="60"/>"##;
+    let used = open(&format!(r#"<defs><text id="t" y="50" {family}>a</text></defs>{uses}"#));
+    assert_eq!(sizes(&used), [Some(20.0), Some(60.0)]);
+    // 12 points are 16 pixels in a drawing with a physical size.
+    let text = format!(r#"<text y="50" {family} font-size="12pt">a</text>"#);
+    let physical = import(&format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="4in" height="3in">{text}</svg>"#)).unwrap();
+    assert_eq!(sizes(&physical), [Some(16.0)]);
+    let saved = vectorcraft_svg::export(&physical, &vectorcraft_svg::ExportOptions::default());
+    assert!(saved.contains("&quot;opsz&quot; 16") && !saved.contains("font-optical-sizing"), "{saved}");
+    assert_eq!(sizes(&import(&saved).unwrap()), [Some(16.0)]);
+}
+
+/// Flowed text takes one style, that of its first paragraph, so its capitals there aren't All Caps.
+#[test]
+fn flowed_text_with_capital_forms_keeps_its_letters() {
+    let d = open(
+        r#"<flowRoot style="font-feature-settings: 'case', 'dlig'"><flowRegion><rect width="200" height="100"/></flowRegion><flowPara>TITLE</flowPara><flowPara>body</flowPara></flowRoot>"#,
+    );
+    let t = only_text(&d);
+    assert_eq!(t.plain_text(), "TITLE\nbody");
+    assert!(t.runs.iter().map(|r| (r.style.all_caps, r.style.features.join(" "))).eq([(false, "dlig".to_string())]), "{:?}", t.runs);
+}
+
 #[test]
 fn comment_markers_inside_css_strings_are_not_comments() {
     let d = open(r#"<style>text { font-family: "A/*B"; fill: red }</style><text y="10">x</text>"#);
@@ -1721,6 +2549,106 @@ fn white_space_handling() {
     let t = texts(&d);
     assert_eq!(t[0].plain_text(), "Hello big world");
     assert_eq!(t[1].plain_text(), " a  b ");
+}
+
+/// The nearest `white-space` or `xml:space` decides, and `white-space` where one element has both.
+#[test]
+fn css_white_space_decides_which_spaces_are_kept() {
+    let d = open(concat!(
+        "<style>.chart text { white-space: pre; }</style>",
+        "<g class=\"chart\"><text y=\"10\">Coef    Est  SE </text></g>",
+        "<text y=\"30\" style=\"white-space: pre;\">    return\n1</text>",
+        "<text y=\"50\"><tspan style=\"white-space:pre-wrap\">  a  b </tspan>  c  </text>",
+        "<text y=\"70\" xml:space=\"preserve\" style=\"white-space:normal\">  d  e  </text>",
+        "<g xml:space=\"preserve\"><text y=\"90\">  f  g</text></g>",
+        "<text y=\"110\" style=\"--spaces:pre;white-space:var(--spaces)\">  h  i</text>",
+        "<g style=\"white-space:pre\"><text y=\"130\" style=\"white-space:initial\">j  k</text></g>",
+        "<text y=\"150\" style=\"white-space:pre\">l  m<tspan style=\"white-space:initial\">n  o</tspan></text>",
+        "<text y=\"170\">p<tspan xml:space=\"preserve\" style=\"white-space:inherit\">q  r</tspan></text>",
+        "<text y=\"190\">s<tspan xml:space=\"preserve\" style=\"white-space:unset\">t  u</tspan></text>",
+        "<text y=\"210\">v<tspan xml:space=\"preserve\" style=\"white-space:var(--none)\">w  x</tspan></text>",
+    ));
+    let found: Vec<String> = texts(&d).iter().map(|t| t.plain_text()).collect();
+    assert_eq!(found, ["Coef    Est  SE ", "    return 1", "  a  b  c", "d e", "  f  g", "  h  i", "j k", "l  mn o", "pq r", "st u", "vw x"]);
+}
+
+/// A `white-space` that isn't one leaves the one it follows, in the same declarations and in those of a rule, and the
+/// presentation attribute.
+#[test]
+fn an_invalid_white_space_overrides_none() {
+    let d = open(concat!(
+        "<style>.kept { white-space: pre; } .late { white-space: bogus !important; }</style>",
+        "<text y=\"10\" style=\"white-space:pre;white-space:bogus\">a  b</text>",
+        "<text y=\"30\" class=\"kept\" style=\"white-space:bogus\">c  d</text>",
+        "<text y=\"50\" class=\"late\" style=\"white-space:PRE-wrap\">e  f</text>",
+        "<text y=\"70\" white-space=\"pre\" style=\"white-space:bogus\">g  h</text>",
+        // One that a variable gives is known too late for that: the element inherits.
+        "<text y=\"90\" class=\"kept\" style=\"--ws:bogus;white-space:var(--ws)\">i  j</text>",
+    ));
+    let found: Vec<String> = texts(&d).iter().map(|t| t.plain_text()).collect();
+    assert_eq!(found, ["a  b", "c  d", "e  f", "g  h", "i j"]);
+}
+
+/// The values of the longhands are values too, one of each at most.
+#[test]
+fn white_space_takes_the_values_of_its_longhands() {
+    let read = |value: &str| {
+        let d = open(&format!("<text y=\"10\" style=\"white-space:pre;white-space:{value}\">a  b</text>"));
+        texts(&d)[0].plain_text()
+    };
+    assert_eq!(["collapse", "wrap", "nowrap collapse", "preserve-breaks"].map(read), ["a b"; 4]);
+    let read = |value: &str| {
+        let d = open(&format!("<text y=\"10\" style=\"white-space:normal;white-space:{value}\">a  b</text>"));
+        texts(&d)[0].plain_text()
+    };
+    assert_eq!(["preserve", "Preserve nowrap", "wrap break-spaces"].map(read), ["a  b"; 3]);
+    assert_eq!(["preserve preserve", "pre nowrap", "wrap preserve wrap"].map(read), ["a b"; 3], "these aren't values");
+}
+
+/// A comment doesn't join the words beside it, and a no-break space is part of the value, in a `style` attribute, in a
+/// rule and in a variable.
+#[test]
+fn white_space_is_read_with_its_comments_and_no_break_spaces() {
+    for (value, shown) in [
+        ("pre/**/-wrap", "a b"),
+        ("pre/* one *//* two */-wrap", "a b"),
+        ("preserve\u{a0}", "a b"),
+        ("preserve\u{a0}!important", "a b"),
+        ("preserve ", "a  b"),
+        ("pre-wrap/* note */", "a  b"),
+        ("preserve/**/nowrap", "a  b"),
+    ] {
+        for (place, svg) in [
+            ("style", format!("<text y=\"10\" style=\"white-space:normal;white-space:{value}\">a  b</text>")),
+            ("rule", format!("<style>text {{ white-space:normal;white-space:{value} }}</style><text y=\"10\">a  b</text>")),
+            ("variable", format!("<text y=\"10\" style=\"--ws:{value};white-space:var(--ws)\">a  b</text>")),
+        ] {
+            assert_eq!(texts(&open(&svg))[0].plain_text(), shown, "{place}: {value:?}");
+        }
+    }
+    // A comment in a selector is no descendant combinator.
+    let d = open("<style>.a/**/.b { white-space:pre }</style><text y=\"10\" class=\"a b\">a  b</text>");
+    assert_eq!(texts(&d)[0].plain_text(), "a  b");
+    let d = open("<style>g/**/text { white-space:pre }</style><g><text y=\"10\">a  b</text></g>");
+    assert_eq!(texts(&d)[0].plain_text(), "a b");
+    // Braces in a value end no `style` attribute.
+    let d = open("<text y=\"10\" style=\"--c:{};white-space:normal;white-space:pre/**/-wrap\">a  b</text>");
+    assert_eq!(texts(&d)[0].plain_text(), "a b");
+}
+
+/// A value from a variable overrides an `!important` one where its declaration did, and no other.
+#[test]
+fn a_white_space_from_a_variable_stays_important() {
+    let d = open(concat!(
+        "<style>text { --ws: pre; } .one { white-space: normal !important; } .two.b { white-space: var(--ws) !important; }",
+        ".two { white-space: normal !important; }</style>",
+        "<text y=\"10\" class=\"one\" style=\"white-space:var(--ws)!important\">a  b</text>",
+        "<text y=\"30\" class=\"one\" style=\"white-space:var(--ws)\">c  d</text>",
+        "<text y=\"50\" class=\"two b\">e  f</text>",
+        "<text y=\"70\" style=\"white-space:normal!important;white-space:var(--ws)!important\">g  h</text>",
+    ));
+    let found: Vec<String> = texts(&d).iter().map(|t| t.plain_text()).collect();
+    assert_eq!(found, ["a  b", "c d", "e  f", "g  h"]);
 }
 
 #[test]
