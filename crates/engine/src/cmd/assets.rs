@@ -764,13 +764,15 @@ fn export_params(s: &Session, p: &Value) -> Result<Value> {
     if let Some(o) = p.as_object() {
         overlay(&mut q, o);
     }
-    // Create Sub-folders off puts every file in the folder itself, mobile and density rows too. A saved folder per
-    // format or item is kept with it off, and stays unless `p` itself turns it off.
-    let sorted = q.get("folders").and_then(Value::as_str).is_some_and(|folders| folders != "rows");
-    if q.get("subfolders").and_then(Value::as_bool) == Some(false) && p.get("folders").is_none() && (p["subfolders"] == false || !sorted) {
-        q.insert("folders".into(), json!("none"));
-    }
     let d = &s.doc()?.doc;
+    // Create Sub-folders off puts every file in the folder itself, mobile and density rows too. A saved folder per
+    // format or item is kept with it off, and stays unless `p` itself turns it off. The shared settings leave
+    // `folders` out, so it is read from the document.
+    if q.get("subfolders").and_then(Value::as_bool) == Some(false) && p.get("folders").is_none() {
+        let saved = d.export_settings.get("folders").and_then(Value::as_str);
+        let sorted = saved.filter(|folders| p["subfolders"] != false && *folders != "rows");
+        q.insert("folders".into(), json!(sorted.unwrap_or("none")));
+    }
     // 3D assets are written as mesh files, by assets.export3D: the export refuses one it is given.
     if !q.contains_key("assets") {
         let all: Vec<u64> = d.assets.iter().filter(|a| a.format_3d.is_none()).map(|a| a.id).collect();

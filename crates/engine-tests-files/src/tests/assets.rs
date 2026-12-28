@@ -442,8 +442,9 @@ fn create_sub_folders_off_alone_ends_a_folder_per_format_or_item() {
 }
 
 /// An export preset applied to the shared settings keeps its folders, with Create Sub-folders on
-/// for a folder per row; with Create Sub-folders off every file goes into the folder itself,
-/// mobile and density rows too.
+/// for a folder per row. With Create Sub-folders off every file goes into the folder itself, mobile
+/// and density rows too, but for a saved folder per format or item, which an export keeps unless it
+/// turns Create Sub-folders off itself.
 #[test]
 fn create_sub_folders_off_puts_every_asset_file_in_the_folder() {
     let mut s = session();
@@ -465,9 +466,11 @@ fn create_sub_folders_off_puts_every_asset_file_in_the_folder() {
     assert_eq!(paths(&mut s, json!({})), ["SVG/Asset-1.svg"]);
     assert_eq!(paths(&mut s, json!({"subfolders": false})), ["Asset-1.svg"]);
     run(&mut s, "assets.settings.set", json!({"exportPreset": "Logo Package"}));
-    let out = paths(&mut s, json!({}));
-    assert_eq!(out.len(), 5, "{out:?}");
-    assert!(out.iter().all(|f| !f.contains('/')), "{out:?}");
+    let flat = paths(&mut s, json!({"subfolders": false}));
+    assert_eq!(flat.len(), 5, "{flat:?}");
+    assert!(flat.iter().all(|f| !f.contains('/')), "{flat:?}");
+    let by_format: Vec<String> = flat.iter().map(|f| format!("{}/{f}", f.rsplit_once('.').unwrap().1)).collect();
+    assert_eq!(paths(&mut s, json!({})), by_format);
     // Create Sub-folders set in the panel is the dialog's folder per row, on and off.
     let folders = |s: &mut Session| run(s, "document.exportSettings", json!({}))["settings"]["folders"].clone();
     run(&mut s, "assets.settings.set", json!({"subfolders": true}));
