@@ -4183,7 +4183,7 @@ pub(crate) fn source<'a>(p: &'a Value, cmd: &str) -> Result<Source<'a>> {
         (Some(path), _) => Ok(Source { name: path, bytes: read_file(path)?, path: Some(path) }),
         (None, Some(b64)) => {
             let bytes = vectorcraft_format::base64_decode(b64).ok_or_else(|| bad(cmd, "bad base64"))?;
-            Ok(Source { name: str_param(p, "name").unwrap_or("Untitled"), bytes, path: None })
+            Ok(Source { name: crate::cmd::text_param(p, "name", cmd)?.unwrap_or("Untitled"), bytes, path: None })
         }
         _ => Err(bad(cmd, "give path, or name and dataBase64")),
     }
@@ -4234,7 +4234,8 @@ pub(super) fn new_from_template(s: &mut Session, p: &Value) -> Result<Value> {
         Some(path) => (path, reader::input(path, &Value::Null, || super::read_document_file(path))?),
         None => {
             if let Some(data) = str_param(p, "dataBase64") {
-                super::check_document_data(str_param(p, "name").unwrap_or("Untitled"), data, super::freehand_input_limit())?;
+                let name = crate::cmd::text_param(p, "name", "file.newFromTemplate")?.unwrap_or("Untitled");
+                super::check_document_data(name, data, super::freehand_input_limit())?;
             }
             let src = source(p, "file.newFromTemplate")?;
             (src.name, src.bytes.into())

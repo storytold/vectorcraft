@@ -217,12 +217,34 @@ struct Row {
     bleed_given: bool,
 }
 
+/// The text format row `row` gives for `key`, `None` when it leaves `key` out or gives null.
+fn row_text<'a>(row: &'a Value, key: &str) -> Result<Option<&'a str>> {
+    match row.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => Ok(Some(text)),
+        Some(_) => Err(bad(C, format!("`{key}` of a format must be a string"))),
+    }
+}
+
+/// The `settings` of `p`, by format id (`Null` when they are left out). Settings that are not an object,
+/// and settings of a format that are neither an object nor null, are an error.
+fn settings_of(p: &Value) -> Result<Value> {
+    match p.get("settings") {
+        None | Some(Value::Null) => Ok(Value::Null),
+        Some(Value::Object(all)) => match all.iter().find(|(_, own)| !own.is_object() && !own.is_null()) {
+            Some((id, _)) => Err(bad(C, format!("`settings.{id}` must be an object"))),
+            None => Ok(Value::Object(all.clone())),
+        },
+        Some(_) => Err(bad(C, format!("`{key}` must be an object", key = "settings"))),
+    }
+}
+
 impl Row {
     fn parse(s: &Session, row: &Value, settings: &Value) -> Result<Self> {
         if !row.is_object() {
             return Err(bad(C, "each format is an object {format, scale?, suffix?}"));
         }
-        let format = writable(C, Some(str_param(row, "format").unwrap_or("png")), None)?;
+        let format = writable(C, Some(row_text(row, "format")?.unwrap_or("png")), None)?;
         if UNWRITTEN_FORMATS.contains(&format.id) {
             return Err(bad(
                 C,
@@ -232,12 +254,12 @@ impl Row {
         // Vector formats have no pixel size: it doesn't apply and adds no @2x suffix (not even one
         // left over from a raster row switched to SVG or PDF).
         let size = if format.raster { ScreenSize::of_row(row)? } else { ScreenSize::Scale(1.0) };
-        let suffix = match str_param(row, "suffix") {
+        let suffix = match row_text(row, "suffix")? {
             Some(s) if !format.raster && is_size_suffix(s) => String::new(),
             Some(s) => file_part(s),
             None => size.suffix(),
         };
-        let folder = match str_param(row, "folder").and_then(safe_name) {
+        let folder = match row_text(row, "folder")?.and_then(safe_name) {
             Some(f) => f,
             None if format.raster => size.label(),
             None => format.id.to_uppercase(),
@@ -546,7 +568,7 @@ impl Naming {
 /// The format rows `p` asks for (`formats`, else `preset`'s, else one PNG at 1x), each with the
 /// format's `settings` and the top-level `antiAlias`.
 fn rows_of(s: &Session, p: &Value, preset: Option<&str>) -> Result<Vec<Row>> {
-    let settings = p.get("settings").cloned().unwrap_or(Value::Null);
+    let settings = settings_of(p)?;
     let rows: Vec<Value> = match (preset, p.get("formats")) {
         (Some(_), Some(f)) if !f.is_null() => return Err(bad(C, "give formats or a preset, not both")),
         (Some(id), _) => preset_rows(id).ok_or_else(|| bad(C, format!("preset `{id}`: mobile or density")))?,
@@ -883,6 +905,21 @@ fn leave_out_folder(r: &mut Value, folder: &str) {
     }
 }
 
+/// Export settings kept in the document or a preset, without the values that [`settings_of`] and
+/// [`row_text`] refuse, such as `{"settings": {"png": "transparent"}}`. Older versions kept those and
+/// exported as if they were left out.
+pub(crate) fn readable_settings(mut settings: Map<String, Value>) -> Map<String, Value> {
+    match settings.get_mut("settings") {
+        Some(Value::Object(all)) => all.retain(|_, own| own.is_object()),
+        Some(_) => _ = settings.remove("settings"),
+        None => {}
+    }
+    for row in settings.get_mut("formats").and_then(Value::as_array_mut).into_iter().flatten().filter_map(Value::as_object_mut) {
+        row.retain(|key, value| value.is_string() || !["format", "suffix", "folder"].contains(&key.as_str()));
+    }
+    settings
+}
+
 /// Export settings kept in the document or a preset, as the request being served may see them: a
 /// `folder` outside the read roots ([`super::access::shown`]) is left out.
 pub(super) fn leave_out_unreadable_settings_folder(mut settings: Map<String, Value>) -> Map<String, Value> {
@@ -948,12 +985,15 @@ pub fn builtin_presets() -> Vec<ScreenExportPreset> {
 
 /// The preset called `name`: a saved one, else a built-in one.
 fn find_preset(s: &Session, name: &str) -> Option<ScreenExportPreset> {
-    s.prefs.screen_export_presets.iter().find(|p| p.name == name).cloned().or_else(|| builtin_presets().into_iter().find(|p| p.name == name))
+    let saved = s.prefs.screen_export_presets.iter().find(|p| p.name == name);
+    saved
+        .map(|p| ScreenExportPreset { name: p.name.clone(), settings: readable_settings(p.settings.clone()) })
+        .or_else(|| builtin_presets().into_iter().find(|p| p.name == name))
 }
 
 /// `p` over the settings of its `exportPreset`, when it names one (its own keys win).
 pub(super) fn with_preset(s: &Session, p: &Value) -> Result<Value> {
-    let Some(name) = str_param(p, "exportPreset") else { return Ok(p.clone()) };
+    let Some(name) = crate::cmd::text_param(p, "exportPreset", C)? else { return Ok(p.clone()) };
     let preset = find_preset(s, name).ok_or_else(|| bad(C, format!("no export preset `{name}` (see document.exportPresets.list)")))?;
     let mut merged = preset.settings;
     if let Some(o) = p.as_object() {
@@ -965,7 +1005,8 @@ pub(super) fn with_preset(s: &Session, p: &Value) -> Result<Value> {
 /// The rows of `document.exportPresets.list`: the built-in presets, then `saved`, each
 /// `{name, builtIn, settings}`.
 pub fn preset_list(saved: &[ScreenExportPreset]) -> Value {
-    let row = |p: &ScreenExportPreset, built_in: bool| json!({"name": p.name, "builtIn": built_in, "settings": p.settings});
+    let row =
+        |p: &ScreenExportPreset, built_in: bool| json!({"name": p.name, "builtIn": built_in, "settings": readable_settings(p.settings.clone())});
     Value::Array(builtin_presets().iter().map(|p| row(p, true)).chain(saved.iter().map(|p| row(p, false))).collect())
 }
 
@@ -1096,8 +1137,10 @@ pub(super) fn presets_export(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(too_many());
     }
     let count = presets.len();
-    let presets: Vec<ScreenExportPreset> =
-        presets.into_iter().map(|p| ScreenExportPreset { settings: leave_out_unreadable_settings_folder(p.settings), ..p }).collect();
+    let presets: Vec<ScreenExportPreset> = presets
+        .into_iter()
+        .map(|p| ScreenExportPreset { settings: leave_out_unreadable_settings_folder(readable_settings(p.settings)), ..p })
+        .collect();
     let text = serde_json::to_string_pretty(&PresetFile { format: PRESET_FILE_FORMAT.into(), presets }).map_err(|e| bad(EXPORT, e.to_string()))?;
     if text.len() > MAX_PRESET_FILE_BYTES {
         return Err(bad(EXPORT, format!("export presets file is larger than {MAX_PRESET_FILE_BYTES} bytes")));
@@ -1139,11 +1182,10 @@ pub(super) fn presets_import(s: &mut Session, p: &Value) -> Result<Value> {
     if file.presets.len() > MAX_IMPORT {
         return Err(bad(IMPORT, format!("more than {MAX_IMPORT} presets")));
     }
-    // Settings a hand-edited file may carry are refused as document.exportPresets.save refuses
-    // them, before any preset is added.
+    // Check the readable settings of every preset before adding any.
     let mut presets = vec![];
     for q in file.presets {
-        let settings = preset_settings(s, IMPORT, &q.settings).map_err(|e| match e {
+        let settings = preset_settings(s, IMPORT, &readable_settings(q.settings)).map_err(|e| match e {
             EngineError::BadParams { msg, .. } => bad(IMPORT, format!("`{}`: {msg}", q.name)),
             e => e,
         })?;
@@ -1200,6 +1242,8 @@ pub(crate) fn with_export_preset(s: &Session, cmd: &str, settings: &mut Map<Stri
             for (id, o) in given {
                 match (all.get_mut(id).and_then(Value::as_object_mut), o.as_object()) {
                     (Some(mine), Some(o)) => mine.extend(o.iter().map(|(k, v)| (k.clone(), v.clone()))),
+                    // Null leaves the format's settings as they are.
+                    _ if o.is_null() => {}
                     _ => _ = all.insert(id.clone(), o.clone()),
                 }
             }
@@ -2130,7 +2174,8 @@ pub(crate) fn store_settings(s: &mut Session, mut settings: Map<String, Value>) 
 
 /// `document.exportSettings`: the Export for Screens settings the document last exported with.
 pub(super) fn export_settings(s: &mut Session, _: &Value) -> Result<Value> {
-    Ok(json!({ "settings": leave_out_unreadable_settings_folder(s.doc()?.doc.export_settings.clone()) }))
+    let settings = readable_settings(s.doc()?.doc.export_settings.clone());
+    Ok(json!({ "settings": leave_out_unreadable_settings_folder(settings) }))
 }
 
 #[cfg(test)]

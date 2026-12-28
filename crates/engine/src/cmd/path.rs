@@ -1137,11 +1137,16 @@ fn set_handle(s: &mut Session, p: &Value) -> Result<Value> {
     let si = usize_opt(p, "subpath", "path.setHandle")?.unwrap_or(0);
     let ai = index_opt(p, "anchor", "path.setHandle")?.ok_or_else(|| bad("path.setHandle", "missing anchor"))?;
     let pos = Point::new(f64_req(p, "x", "path.setHandle")?, f64_req(p, "y", "path.setHandle")?);
-    if is_proportional(p, pos, "path.setHandle")? {
-        let out = super::object::choice(p, "path.setHandle", "which", &["in", "out"])? != Some("in");
+    let proportional = is_proportional(p, pos, "path.setHandle")?;
+    let which = if super::is_reading_saved_step() && !proportional {
+        str_param(p, "which")
+    } else {
+        super::object::choice(p, "path.setHandle", "which", &["in", "out"])?
+    };
+    let out = which != Some("in");
+    if proportional {
         return scale_handle_pair(s, p, id, si, ai, out, pos);
     }
-    let out = str_param(p, "which") != Some("in");
     if switch_or(p, "link", false, "path.setHandle")? {
         return link_handle(s, p, id, si, ai, out, pos);
     }
@@ -2598,6 +2603,12 @@ pub(super) fn anchor_targets(s: &Session) -> Result<AnchorTargets> {
 /// Average: the selected anchors, or every anchor of the paths selected whole, move to the average
 /// of the places the canvas draws them at. A turned blend key keeps its placement ([`holding`]).
 fn average(s: &mut Session, p: &Value) -> Result<Value> {
+    let axis = if super::is_reading_saved_step() {
+        str_param(p, "axis")
+    } else {
+        super::object::choice(p, "path.average", "axis", &["horizontal", "vertical", "both"])?
+    }
+    .unwrap_or("both");
     let st = s.doc()?;
     let t: AnchorTargets = if st.selection.anchors.is_empty() {
         let editable = st.doc.editable();
@@ -2619,7 +2630,6 @@ fn average(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let count = paths.iter().map(|path| path.points.len()).sum::<usize>() as f64;
     let c = Point::new(points().map(|p| p.x).sum::<f64>() / count, points().map(|p| p.y).sum::<f64>() / count);
-    let axis = str_param(p, "axis").unwrap_or("both");
     let offset = |q: Point| match axis {
         "horizontal" => Vec2::new(0.0, c.y - q.y),
         "vertical" => Vec2::new(c.x - q.x, 0.0),

@@ -23,7 +23,7 @@ use super::brushsym::{apply_brush, brush_stroke, brush_targets, roots};
 use super::clipboard::Clipboard;
 use super::clipboard::resources::{Imported, SwatchChoices};
 use super::patterncmds::add_pattern;
-use super::swatch::str_list;
+use super::swatchlib::names_param;
 use super::swatchlib::{FileData, LibraryFile, LibraryInfo, concealed_library_id, concealed_library_ids, shown_id, shown_library_id, stem};
 use super::{CommandSpec, Result, Session, always, bad, bool_or, cmd, has_doc, str_param};
 
@@ -1340,8 +1340,8 @@ fn get(s: &mut Session, p: &Value) -> Result<Value> {
 fn add(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "brush.addFromLibrary";
     let (info, lib) = library_param(s, p, C)?;
-    let mut names = str_list(p, "names");
-    names.extend(str_param(p, "name").map(str::to_string));
+    let mut names = names_param(p, C)?;
+    names.extend(super::text_param(p, "name", C)?.map(str::to_string));
     if let Some(n) = names.iter().find(|n| lib.brush(n).is_none()) {
         return Err(bad(C, format!("no brush `{n}` in `{}`", lib.name)));
     }
@@ -1398,8 +1398,8 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
 fn save(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "brush.saveLibrary";
     let st = s.doc()?;
-    let name = str_param(p, "name").map(str::trim).filter(|n| !n.is_empty()).map_or_else(|| stem(&st.title()).to_string(), str::to_string);
-    let lib = BrushLibrary::from_document(&st.doc, &str_list(p, "names"), name).map_err(|e| bad(C, e))?;
+    let name = super::trimmed_param(p, "name", C)?.map_or_else(|| stem(&st.title()).to_string(), str::to_string);
+    let lib = BrushLibrary::from_document(&st.doc, &names_param(p, C)?, name).map_err(|e| bad(C, e))?;
     if lib.is_empty() {
         return Err(bad(C, "the document has no brushes to save"));
     }

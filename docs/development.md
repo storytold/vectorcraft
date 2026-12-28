@@ -825,6 +825,12 @@ A method row matches the name on every type, and so does a field assignment row:
 
 The lint fails on a hit of `dropped-refusal`, which reads the code of `crates/ui-egui` and `crates/ui-dialogs` that ships. It reports a statement that drops the result (`.ok();`, `let _ = …;`) of a `run` with a literal id that starts with `ui.` or that `OPENERS` in `xtask/src/test_lint/dropped_refusal.rs` lists. It also reports a call whose result is dropped of a function in `LIVE_EDITS` of that file, such as `try_live_run`, which returns why an edit is refused. The rule does not report the other commands of the app, such as `view.setZoom`, or a `run` whose id is not a literal. When the refusal needs no message, write `// test-lint: allow dropped-refusal <reason>` above the statement.
 
+### Command params of the wrong type
+
+`str_param(p, "axis").unwrap_or("vertical")` gives the default for `{"axis": 5}`, so the command runs with a value nobody asked for and returns no error. In the engine, read an optional param with `text_param`, `trimmed_param`, `number_or`, `switch_or` or `index_opt`, or with `choice` for a fixed list of values. In the interface, use `opt_text`, `opt_texts` and `opt_bool`. They give an error for a value of another type.
+
+- `ignored-type` reads the code of the commands that ships (`crates/engine/src/cmd` and `crates/ui-egui/src/menus`), in the lines a change has. It reports a `str_param` with a literal key, and `p.get("key").and_then(Value::as_…)`, when the result goes to a fallback such as `unwrap_or`, `map_or`, `is_some` or `== Some(…)`, or to a `match` that accepts `None` without an error, including as an alternative in an arm. It skips an `if` that tests `is_none()` and directly returns an error. It does not report a key that the same function also gives to another call with the params, such as `check_numbers(p, &["size"], C)` (a `p.get("size").is_some()` does not count), a result that an `ok_or_else` or an `if let` takes, or a key that is not a literal. When another function checked the value, write `// test-lint: allow ignored-type <reason>` on the line above.
+
 ## Tests
 
 Use `craft::keymap::Mods::to_egui(platform)` when synthesizing shortcut modifiers. `Mods::CMD` is the platform command key, and `Mods::CTRL` is physical Control. Use the fixture context's platform when simulating another operating system. Test both macOS and Windows when a shortcut distinguishes the two keys.

@@ -72,6 +72,8 @@ fn bad_params_are_refused_and_writes_stay_inside_the_automation_roots() {
         json!({"folder": dir, "format": "dxf"}),
         json!({"folder": dir, "time": "now"}),
         json!({"folder": dir, "time": 1.5}),
+        json!({"folder": dir, "time": TIME, "format": 5}),
+        json!({"folder": 5, "time": TIME}),
         json!({"folder": dir.join("missing").join("deeper"), "time": TIME}),
     ] {
         assert!(stamp(&mut s, p.clone()).is_err(), "{p}");

@@ -709,6 +709,18 @@ fn an_applied_preset_keeps_its_item_folders() {
     }
 }
 
+/// A preset whose settings of a format are null leaves the dialog's settings of that format as they are.
+#[test]
+fn a_preset_with_null_format_settings_keeps_the_dialogs_own() {
+    let (mut app, _) = app(1, false);
+    open(&mut app);
+    let mut f = values(&app);
+    f.insert("settings".into(), json!({"png": {"background": "black"}}));
+    let settings = json!({"formats": [{"format": "png"}], "settings": {"png": null}});
+    screen_formats::apply_preset(&mut f, &json!({"name": "Null", "settings": settings})).unwrap();
+    assert_eq!(f["settings"]["png"]["background"], json!("black"));
+}
+
 /// A preset whose `folders` is empty turns Create Sub-folders off whatever its `subfolders`, as
 /// the export command puts every file in the folder itself; without `folders` it uses its
 /// `subfolders`, and without either it keeps the dialog's sub-folders.

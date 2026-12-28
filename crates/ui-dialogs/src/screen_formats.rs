@@ -352,6 +352,8 @@ pub(crate) fn apply_preset(fields: &mut Map<String, Value>, preset: &Value) -> R
         for (id, o) in given {
             match (all.get_mut(id).and_then(Value::as_object_mut), o.as_object()) {
                 (Some(mine), Some(o)) => mine.extend(o.iter().map(|(k, v)| (k.clone(), v.clone()))),
+                // Null leaves the format's settings as they are.
+                _ if o.is_null() => {}
                 _ => _ = all.insert(id.clone(), o.clone()),
             }
         }

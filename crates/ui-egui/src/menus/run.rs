@@ -3,6 +3,7 @@ use craft::ui::canvas::{ViewCommands, ViewRequest};
 use craft::ui::contract::{Politeness, announce};
 use craft::ui::runtime::frame::{ChromeToggle, request_chrome_toggle};
 pub(crate) use vectorcraft_ui_dialogs::menus::run::opt_bool;
+use vectorcraft_ui_dialogs::menus::run::{opt_text, opt_texts};
 
 use super::invoke::open_menu_dialog;
 use super::model::home_key;
@@ -125,10 +126,53 @@ pub fn check_params(session: &vectorcraft_engine::Session, id: &str, params: &Va
     session.check_params(id, params).map_err(|e| e.to_string())
 }
 
+/// The text params that the commands below can go without: the command and its param.
+pub(crate) const OPTIONAL_TEXTS: &[(&str, &str)] = &[
+    ("edit.preferences", "category"),
+    ("print.printerSetup", "printer"),
+    ("ui.brushOptions", "name"),
+    ("ui.flattenerPresetsDialog", "selected"),
+    ("ui.graphicStyleOptions", "name"),
+    ("ui.newSwatch", "group"),
+    ("ui.pdfPresetsDialog", "selected"),
+    ("ui.perspectivePresetsDialog", "selected"),
+    ("ui.printPresetsDialog", "selected"),
+    ("ui.symbolOptions", "name"),
+    // These need the text, and name what is wrong with one that is not a string.
+    ("tool.select", "tool"),
+    ("ui.charStyleOptions", "name"),
+    ("ui.paraStyleOptions", "name"),
+    ("ui.swatchOptions", "name"),
+];
+
+/// The lists of names that the commands below can go without: the command and its param.
+pub(crate) const OPTIONAL_NAMES: &[(&str, &str)] = &[
+    ("ui.mergeGraphicStyles", "names"),
+    ("ui.newColorGroup", "swatches"),
+    ("ui.saveBrushLibrary", "names"),
+    ("ui.saveGraphicStyleLibrary", "names"),
+    ("ui.saveSwatchLibrary", "names"),
+    ("ui.saveSymbolLibrary", "names"),
+];
+
+/// Refuses a param of [`OPTIONAL_TEXTS`] or [`OPTIONAL_NAMES`] that command `id` is given with a value of another type.
+fn check_ui_texts(id: &str, p: &Value) -> Result<(), String> {
+    for (_, key) in OPTIONAL_TEXTS.iter().filter(|(command, _)| *command == id) {
+        opt_text(p, key)?;
+    }
+    for (_, key) in OPTIONAL_NAMES.iter().filter(|(command, _)| *command == id) {
+        opt_texts(p, key)?;
+    }
+    Ok(())
+}
+
 /// Runs `id` when the UI runs it itself: one of [`UI_COMMANDS`], or an engine command the UI
 /// handles its own way (a Window menu panel item that toggles, …) → `None` to leave it to the
 /// engine.
 pub fn run_ui_command(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
+    if let Err(e) = check_ui_texts(id, p) {
+        return Some(Err(e));
+    }
     // Window menu items and the named panel function keys toggle against the checked state;
     // other commands that open panels show them.
     let toggles = if id == "window.panel" { opt_bool(p, "toggle").and_then(|t| Ok((t, opt_bool(p, "toggleGroup")?))) } else { Ok((None, None)) };

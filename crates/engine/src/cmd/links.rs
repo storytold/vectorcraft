@@ -4675,7 +4675,7 @@ fn other_instances(doc: &Document, base: LinkBase, ids: &[NodeId], there: impl F
 
 /// How the new file takes the image's place this time (default: its Placement Options).
 fn preserve_param(p: &Value, command: &str) -> Result<Option<Preserve>> {
-    let Some(v) = str_param(p, "preserve") else { return Ok(None) };
+    let Some(v) = text_param(p, "preserve", command)? else { return Ok(None) };
     let preserve = Preserve::from_id(v);
     preserve.map(Some).ok_or_else(|| bad(command, format!("preserve `{v}` is not transforms|bounds|fileDimensions|fit|fill")))
 }
@@ -5314,11 +5314,11 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
 fn list_with_plates(s: &Session, p: &Value, scanned: Option<&BTreeSet<NodeId>>) -> Result<Value> {
     const C: &str = "links.list";
     let st = s.doc()?;
-    let show = str_param(p, "show").unwrap_or("all");
+    let show = text_param(p, "show", C)?.unwrap_or("all");
     if !matches!(show, "all" | "missing" | "modified" | "embedded") {
         return Err(bad(C, format!("show `{show}`: all, missing, modified or embedded")));
     }
-    let sort = str_param(p, "sort");
+    let sort = text_param(p, "sort", C)?;
     if let Some(x) = sort.filter(|x| !matches!(*x, "name" | "kind" | "status" | "size")) {
         return Err(bad(C, format!("sort `{x}`: name, kind, status or size")));
     }

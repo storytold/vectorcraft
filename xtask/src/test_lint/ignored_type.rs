@@ -1,0 +1,320 @@
+//! The `ignored-type` rule: a command param of another type that counts as left out.
+//!
+//! `str_param(p, "axis").unwrap_or("vertical")` and `p.get("size").and_then(Value::as_f64).unwrap_or(12.0)`
+//! give the default for `{"axis": 5}` and `{"size": "12 pt"}` as they do for `{}`, so the command does
+//! something other than it was asked and answers that all went well. `text_param`, `number_or`,
+//! `switch_or`, `index_opt` and `choice` give an error for a value of another type.
+//!
+//! In the code of the commands that ships, the rule reports a `str_param` with a literal key, and a `get`
+//! with a literal key on `p` or `params` that an `and_then(Value::as_…)` reads, when the result goes to a
+//! fallback (`unwrap_or`, `map_or`, `is_some`, `== Some(…)`) or to a `match` that accepts `None` without
+//! an error, including as an alternative in an arm. The rule follows adapters such as `map` and
+//! `filter`. It skips `if let`, `ok_or_else` and an `if` that tests `is_none()` and directly returns
+//! an error. It also skips a key that the same function gives to another call with the params, such
+//! as `check_numbers(p, &["size"], C)`. A `p.get("size").is_some()` does not count as such a call.
+
+use super::flow::{Callable, Span, arguments, callables, receiver, unborrowed};
+use super::loops::shipped;
+use super::{File, Hit, Rule, calls_at, enclosing_open, is_ident, match_arm_arrow, matching, skip_turbofish, skip_ws, split_args};
+
+/// Where the commands read their params.
+const COMMANDS: [&str; 3] = ["crates/engine/src/cmd/", "crates/engine/src/cmd.rs", "crates/ui-egui/src/menus/"];
+
+/// The methods that pass on a `None`.
+const ADAPTERS: [&str; 5] = ["and_then", "cloned", "copied", "filter", "map"];
+
+/// The methods that take a `None` for a param that was left out.
+const FALLBACKS: [&str; 9] =
+    ["is_none", "is_none_or", "is_some", "is_some_and", "map_or", "map_or_else", "unwrap_or", "unwrap_or_default", "unwrap_or_else"];
+
+/// A param read by a literal key: the literal with its quotes, and the end of the fallback that takes it.
+struct Read {
+    at: usize,
+    key: Span,
+    fallback: Option<usize>,
+}
+
+pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
+    if !COMMANDS.iter().any(|start| file.path.starts_with(start)) {
+        return vec![];
+    }
+    let Some(m) = shipped(file, module_cfgs) else { return vec![] };
+    let m = m.as_slice();
+    let reads: Vec<Read> = calls_at(m, 0, m.len()).into_iter().filter_map(|(at, name, method)| read(file, m, at, &name, method)).collect();
+    if reads.iter().all(|read| read.fallback.is_none()) {
+        return vec![];
+    }
+    let all = callables(m);
+    let mut hits = vec![];
+    for (read, end) in reads.iter().filter_map(|read| Some((read, read.fallback?))) {
+        if checked(file, m, &all, &reads, read) {
+            continue;
+        }
+        let key = String::from_utf8_lossy(&file.src[read.key.0 + 1..read.key.1 - 1]);
+        let mut hit = file.hit(read.at, Rule::IgnoredType, "", format!("a `{key}` of another type counts as left out"));
+        hit.last = hit.last.max(file.lines.of(end));
+        hits.push(hit);
+    }
+    hits
+}
+
+/// The param that the call `name` at `at` reads, when its key is a literal.
+fn read(file: &File, m: &[u8], at: usize, name: &str, method: bool) -> Option<Read> {
+    let arguments = arguments(m, at);
+    let (from, key, typed) = match (name, method, arguments.as_slice()) {
+        ("str_param", false, [_, key]) => (at, *key, true),
+        ("get", true, [key]) => {
+            let (from, to) = receiver(m, at);
+            if !matches!(m[from..to].trim_ascii(), b"p" | b"params") {
+                return None;
+            }
+            (skip_ws(m, from), *key, false)
+        }
+        _ => return None,
+    };
+    let key = literal(m, key)?;
+    let end = matching(m, skip_turbofish(m, skip_ws(m, at + name.len())))? + 1;
+    Some(Read { at, key, fallback: fallback(file, m, (from, end), typed) })
+}
+
+/// Checks for a keyword before the call, including a call with a module path.
+fn follows_keyword(m: &[u8], start: usize, keyword: &[u8]) -> bool {
+    let path = m[..start].iter().rposition(|&c| !is_ident(c) && c != b':').map_or(0, |i| i + 1);
+    m[..path].trim_ascii_end().strip_suffix(keyword).is_some_and(|before| !before.last().is_some_and(|&c| is_ident(c)))
+}
+
+/// Finds a `match` arm that accepts `None` without an error.
+fn default_arm(m: &[u8], (start, end): Span) -> Option<usize> {
+    if !follows_keyword(m, start, b"match") {
+        return None;
+    }
+    let open = skip_ws(m, end);
+    let close = matching(m, open).filter(|_| m[open] == b'{')?;
+    let mut i = open + 1;
+    while i < close {
+        if matches!(m[i], b'(' | b'[' | b'{') {
+            i = matching(m, i)?;
+        } else if m[i..].starts_with(b"None") && !is_ident(m[i - 1]) {
+            let next = skip_ws(m, i + 4);
+            let arrow = if m.get(next) == Some(&b'|') { match_arm_arrow(m, next + 1, close)? } else { next };
+            if m[arrow..].starts_with(b"=>") {
+                let from = skip_ws(m, arrow + 2);
+                let refuses = match m[from] {
+                    b'{' => m[from..=matching(m, from)?].windows(4).any(|part| part == b"Err("),
+                    _ => m[from..].starts_with(b"Err(") || m[from..].starts_with(b"return Err("),
+                };
+                return (!refuses).then_some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Checks whether the `is_none()` condition leads straight to a return of `Err`.
+fn none_returns_error(m: &[u8], (start, end): Span) -> bool {
+    let block = skip_ws(m, end);
+    if !follows_keyword(m, start, b"if") || m.get(block) != Some(&b'{') {
+        return false;
+    }
+    let Some(after_return) = m[block + 1..].trim_ascii_start().strip_prefix(b"return") else { return false };
+    if !after_return.first().is_some_and(u8::is_ascii_whitespace) {
+        return false;
+    }
+    let Some(call) = after_return.trim_ascii_start().strip_prefix(b"Err").map(<[u8]>::trim_ascii_start) else { return false };
+    call.starts_with(b"(") && matching(call, 0).is_some_and(|close| matches!(call.get(skip_ws(call, close + 1)), Some(b';' | b'}')))
+}
+
+/// The span of the argument without the space around it, when it is one string literal.
+fn literal(m: &[u8], (from, to): Span) -> Option<Span> {
+    let from = skip_ws(m, from);
+    let to = from + m.get(from..to)?.trim_ascii_end().len();
+    let quoted = to > from + 1 && m[from] == b'"' && m[to - 1] == b'"' && !m[from + 1..to - 1].contains(&b'"');
+    quoted.then_some((from, to))
+}
+
+/// The end of the fallback that takes the value before `at`, after the methods that pass on a `None`.
+/// `typed`: the value is already of the type that the command reads.
+fn fallback(file: &File, m: &[u8], (start, end): Span, mut typed: bool) -> Option<usize> {
+    let mut at = end;
+    loop {
+        at = skip_ws(m, at);
+        if typed && [&b"=="[..], b"!="].iter().any(|equals| m[at..].starts_with(equals)) {
+            return Some(at + 1);
+        }
+        if m.get(at) != Some(&b'.') {
+            return default_arm(m, (start, at)).filter(|_| typed);
+        }
+        let name = skip_ws(m, at + 1);
+        let to = name + m[name..].iter().take_while(|&&c| is_ident(c)).count();
+        let open = skip_turbofish(m, skip_ws(m, to));
+        let close = matching(m, open).filter(|_| m[open] == b'(')?;
+        let method = std::str::from_utf8(&m[name..to]).ok()?;
+        if typed && FALLBACKS.contains(&method) {
+            return (method != "is_none" || !none_returns_error(m, (start, close + 1))).then_some(close);
+        }
+        if !ADAPTERS.contains(&method) {
+            return None;
+        }
+        typed |= method == "and_then" && reads_type(file.src[open + 1..close].trim_ascii());
+        at = close + 1;
+    }
+}
+
+/// Whether the argument of an `and_then` is `Value::as_str` or another reader of one type.
+fn reads_type(argument: &[u8]) -> bool {
+    let path = argument.strip_prefix(b"serde_json::").unwrap_or(argument);
+    path.strip_prefix(b"Value::as_").is_some_and(|kind| kind.iter().all(|&c| is_ident(c)))
+}
+
+/// Whether the key at `at` goes to a call that can refuse the value: one that also takes the params, as
+/// `check_numbers(p, &["size"], C)`, or `p.get("size")`. A key in a list that a loop or an iterator goes
+/// through counts too. A call that only tells whether the param was given (`given(p, "size").is_some()`)
+/// does not.
+fn refusing(m: &[u8], at: usize) -> bool {
+    let is_params = |span: Span| {
+        let (from, to) = unborrowed(m, span);
+        matches!(&m[from..to], b"p" | b"params")
+    };
+    let mut open = enclosing_open(m, at);
+    while let Some(from) = open.filter(|&from| m[from] == b'[') {
+        let before = m[..from].trim_ascii_end();
+        let before = before.strip_suffix(b"&").unwrap_or(before).trim_ascii_end();
+        let listed = before.strip_suffix(b"in").is_some_and(|b| b.last().is_some_and(u8::is_ascii_whitespace));
+        if listed || matching(m, from).is_some_and(|close| m.get(skip_ws(m, close + 1)) == Some(&b'.')) {
+            return true;
+        }
+        open = enclosing_open(m, from);
+    }
+    let Some(open) = open.filter(|&open| m[open] == b'(') else { return false };
+    let Some(close) = matching(m, open) else { return false };
+    let after = &m[skip_ws(m, close + 1)..];
+    if after.starts_with(b".is_some()") || after.starts_with(b".is_none()") {
+        return false;
+    }
+    let name = m[..open].iter().rposition(|&c| !is_ident(c)).map_or(0, |i| i + 1);
+    (&m[name..open] == b"get" && is_params(receiver(m, name))) || split_args(m, open + 1, close).into_iter().any(is_params)
+}
+
+/// Whether the function around `read` gives the same key to another call, which can refuse the value.
+fn checked(file: &File, m: &[u8], all: &[Callable], reads: &[Read], read: &Read) -> bool {
+    let holds = |c: &&Callable| c.scope.is_none() && c.span.0 <= read.at && read.at < c.span.1;
+    let Some(function) = all.iter().filter(holds).min_by_key(|c| c.span.1 - c.span.0) else { return false };
+    let key = &file.src[read.key.0..read.key.1];
+    (function.span.0..function.span.1).any(|at| {
+        let given = m[at] == b'"' && file.src[at..].starts_with(key) && refusing(m, at);
+        given && !reads.iter().any(|other| other.key.0 == at && other.fallback.is_some())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{Ctx, finish, lint_file, touches};
+    use super::Hit;
+
+    const COMMAND: &str = "crates/engine/src/cmd/cut.rs";
+
+    fn hits_in(path: &str, src: &str) -> Vec<Hit> {
+        lint_file(path, src, &Ctx::default()).into_iter().filter(|h| h.rule.id() == "ignored-type").collect()
+    }
+
+    fn in_command(body: &str) -> usize {
+        hits_in(COMMAND, &format!("fn cut(s: &mut Session, p: &Value) -> Result<Value> {{\n{body}\n}}\n")).len()
+    }
+
+    #[test]
+    fn a_param_of_another_type_that_takes_the_default_is_reported() {
+        for body in [
+            "    let axis = str_param(p, \"axis\").unwrap_or(\"vertical\");",
+            "    let axis = super::str_param(p, \"axis\").unwrap_or_default();",
+            "    let smooth = str_param(p, \"to\") == Some(\"smooth\");",
+            "    let out = str_param(p, \"which\") != Some(\"in\");",
+            "    let named = str_param(p, \"name\").is_some();",
+            "    if str_param(p, \"name\").is_none() { note(\"give a name\"); }",
+            "    let name = str_param(p, \"name\")\n        .map(str::trim)\n        .filter(|n| !n.is_empty())\n        .unwrap_or(\"New Symbol\");",
+            "    let size = p.get(\"size\").and_then(Value::as_f64).unwrap_or(12.0);",
+            "    let size = p.get(\"size\").filter(|v| !v.is_null()).and_then(serde_json::Value::as_f64).map_or(12.0, f64::abs);",
+            "    let on = params.get(\"on\").and_then(Value::as_bool).unwrap_or(true);",
+            "    let fill = match str_param(p, \"to\") {\n        Some(\"fill\") => true,\n        Some(_) => return Err(bad(C, \"x\")),\n        None => kind.fills(),\n    };",
+            "    match str_param(p, \"format\") { None | Some(\"json\") => false, Some(_) => true }",
+            "    match str_param(p, \"format\") { Some(\"json\") | None => false, Some(_) => true }",
+            "    match super::str_param(p, \"key\") {\n        None => Ok(all),\n        Some(k) => one(k),\n    }",
+            "    let folder = match str_param(p, \"folder\").filter(|f| !f.is_empty()) {\n        Some(f) => f,\n        None => beside(st),\n    };",
+            "    let size = match p.get(\"size\").and_then(Value::as_f64) {\n        Some(size) => size,\n        None => 12.0,\n    };",
+            "    let name = match str_param(p, \"name\") {\n        Some(n) => n,\n        None => {\n            count += 1;\n            \"New\"\n        }\n    };",
+            // Asking whether the param was given does not refuse another type.
+            "    let given = p.get(\"axis\").is_some();\n    let axis = str_param(p, \"axis\").unwrap_or(\"vertical\");",
+            "    let given = given(p, \"axis\").is_some();\n    let axis = str_param(p, \"axis\").unwrap_or(\"vertical\");",
+            // A key that the function writes to its answer, or names in a message.
+            "    let axis = str_param(p, \"axis\").unwrap_or(\"vertical\");\n    reply.insert(\"axis\", json!(axis));",
+            "    let axis = str_param(p, \"axis\").unwrap_or(\"vertical\");\n    note(\"axis\");",
+            "    let name = str_param(p, \"name\").unwrap_or(\"A\");\n    Ok(json!({\"name\": name}))",
+        ] {
+            assert_eq!(in_command(body), 1, "{body}");
+        }
+        // Neither read refuses the value for the other.
+        assert_eq!(in_command("    if str_param(p, \"name\").is_none() {}\n    str_param(p, \"name\").unwrap_or(\"A\");"), 2);
+    }
+
+    #[test]
+    fn a_param_that_is_refused_or_that_no_default_replaces_is_not_reported() {
+        for body in [
+            "    let axis = text_param(p, \"axis\", C)?.unwrap_or(\"vertical\");",
+            "    let name = str_param(p, \"name\").ok_or_else(|| bad(C, \"missing `name`\"))?;",
+            "    if str_param(p, \"name\").is_none() { return Err(bad(C, \"give a name\")); }",
+            "    let name = str_param(p, \"name\").map(str::trim).filter(|n| !n.is_empty()).ok_or_else(|| bad(C, \"missing `name`\"))?;",
+            "    let Some(size) = p.get(\"size\").and_then(Value::as_f64) else { return Err(bad(C, \"missing `size`\")) };",
+            "    check_numbers(p, &[\"size\", \"x\"], C)?;\n    let size = p.get(\"size\").and_then(Value::as_f64).unwrap_or(12.0);",
+            "    for key in [\"size\", \"x\"] {\n        number_or(p, key, 0.0, C)?;\n    }\n    let size = p.get(\"size\").and_then(Value::as_f64).unwrap_or(12.0);",
+            "    [\"size\", \"x\"].iter().try_for_each(|key| check(p, key))?;\n    let size = p.get(\"size\").and_then(Value::as_f64).unwrap_or(12.0);",
+            "    if let Some(v) = p.get(\"size\") {\n        size_of(v)?;\n    }\n    let size = p.get(\"size\").and_then(Value::as_f64).unwrap_or(12.0);",
+            "    text_param(p, \"name\", C)?;\n    let named = str_param(p, \"name\").is_some();",
+            "    let given = p.get(\"size\").is_some();",
+            "    let smooth = match str_param(p, \"to\") {\n        Some(\"smooth\") => true,\n        _ => return Err(bad(C, \"x\")),\n    };",
+            "    match str_param(p, \"op\") {\n        Some(o) => run(o, match hint { None => 1, Some(n) => n }),\n        None => Err(bad(C, \"missing op\")),\n    }",
+            "    match str_param(p, \"op\") {\n        Some(o) => run(o),\n        None => return Err(bad(C, \"missing op\")),\n    }",
+            "    match str_param(p, \"op\") {\n        Some(o) => run(o),\n        None => {\n            let known = ops();\n            return Err(bad(C, known));\n        }\n    }",
+            "    match text_param(p, \"key\", C)? {\n        None => Ok(all),\n        Some(k) => one(k),\n    }",
+            "    let first = p.get(\"names\").and_then(first_name).unwrap_or(\"A\");",
+            // The value of a stored object, and a key that is no literal.
+            "    let size = saved.get(\"size\").and_then(Value::as_f64).unwrap_or(12.0);",
+            "    let size = p.get(key).and_then(Value::as_f64).unwrap_or(12.0);",
+        ] {
+            assert_eq!(in_command(body), 0, "{body}");
+        }
+    }
+
+    #[test]
+    fn a_check_in_another_function_does_not_count() {
+        let src = "fn check(p: &Value) -> Result<()> {\n    text_param(p, \"axis\", C)?;\n    Ok(())\n}\n\
+            fn cut(p: &Value) {\n    str_param(p, \"axis\").unwrap_or(\"vertical\");\n}\n";
+        assert_eq!(hits_in(COMMAND, src).iter().map(|h| h.line).collect::<Vec<_>>(), [6]);
+    }
+
+    #[test]
+    fn only_the_commands_that_ship_are_read() {
+        let src = "fn cut(p: &Value) {\n    str_param(p, \"axis\").unwrap_or(\"vertical\");\n}\n";
+        for path in [COMMAND, "crates/engine/src/cmd.rs", "crates/ui-egui/src/menus/run.rs"] {
+            assert_eq!(hits_in(path, src).len(), 1, "{path}");
+        }
+        for path in ["crates/svg/src/import.rs", "crates/engine/src/cmd/tests.rs", "xtask/src/main.rs"] {
+            assert_eq!(hits_in(path, src), [], "{path}");
+        }
+        assert_eq!(hits_in(COMMAND, &format!("#[cfg(test)]\nmod tests {{\n{src}}}\n")), []);
+    }
+
+    #[test]
+    fn the_hit_names_the_key_and_takes_a_reason() {
+        let src = "fn cut(p: &Value) {\n    str_param(p, \"axis\")\n        .unwrap_or(\"vertical\");\n}\n";
+        let found = hits_in(COMMAND, src);
+        let shown: Vec<_> = found.iter().map(|h| (h.line, h.note.as_str())).collect();
+        assert_eq!(shown, [(2, "a `axis` of another type counts as left out")]);
+        assert!(touches(&found[0], Some(&[3].into())), "the line of the default");
+        assert!(!touches(&found[0], Some(&[1].into())), "the line above the read");
+        let failed = finish(&found, 0, 1, "main").unwrap_err();
+        assert!(failed.contains("ignored-type") && failed.contains("text_param"), "{failed}");
+        let allowed = src.replace("    str_param", "    // test-lint: allow ignored-type the caller checked it\n    str_param");
+        assert_ne!(src, allowed);
+        assert_eq!(hits_in(COMMAND, &allowed), []);
+    }
+}

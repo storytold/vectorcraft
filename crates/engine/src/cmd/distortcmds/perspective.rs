@@ -140,14 +140,24 @@ pub(super) fn plane_set(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn plane_param(g: &PerspectiveGrid, p: &Value, cmd: &str) -> Result<Plane> {
-    let plane = match str_param(p, "plane") {
+    fallback_plane(g, p, cmd)?.ok_or_else(|| EngineError::Other("no active perspective plane".into()))
+}
+
+/// The `plane` param, else the active plane; `None` when that is no plane.
+fn fallback_plane(g: &PerspectiveGrid, p: &Value, cmd: &str) -> Result<Option<Plane>> {
+    let plane = match crate::cmd::text_param(p, "plane", cmd)? {
         Some(v) => Plane::parse(v).ok_or_else(|| bad(cmd, "plane must be left|right|ground"))?,
         None => g.plane,
     };
-    if plane == Plane::None {
-        return Err(EngineError::Other("no active perspective plane".into()));
+    Ok(Some(plane).filter(|plane| *plane != Plane::None))
+}
+
+/// A saved move or transform with an unknown plane uses no fallback plane.
+fn edit_fallback_plane(g: &PerspectiveGrid, p: &Value, cmd: &str) -> Result<Option<Plane>> {
+    if crate::cmd::is_reading_saved_step() && crate::cmd::text_param(p, "plane", cmd)?.is_some_and(|v| Plane::parse(v).is_none()) {
+        return Ok(None);
     }
-    Ok(plane)
+    fallback_plane(g, p, cmd)
 }
 
 enum TargetEdit {
@@ -565,7 +575,7 @@ pub(super) fn persp_move(s: &mut Session, p: &Value) -> Result<Value> {
     if ![from.x, from.y, to.x, to.y].iter().all(|v| v.is_finite()) {
         return Err(bad(C, "from and to must be finite"));
     }
-    let fallback = plane_param(&grid_of(&s.doc()?.doc), p, C).ok();
+    let fallback = edit_fallback_plane(&grid_of(&s.doc()?.doc), p, C)?;
     let constrain = switch_or(p, "constrain", false, C)?;
     // `snap_fix` uses Snap to Grid's setting for a `snap` that is not true or false.
     check_switches(p, &["snap"], C)?;
@@ -715,7 +725,7 @@ fn apply_transform(s: &mut Session, p: &Value, repeat_edited_roots: bool) -> Res
         moved_roots(s, p, given, skip)?
     };
     note_skip(s, p, skip)?;
-    let fallback = plane_param(&grid_of(&s.doc()?.doc), p, C).ok();
+    let fallback = edit_fallback_plane(&grid_of(&s.doc()?.doc), p, C)?;
     let step = |g: &PerspectiveGrid, pl: Plane, depth: f64| -> Result<(Homography, f64)> {
         let to = depth + dz;
         if to.abs() > persp::MAX_DEPTH {
@@ -766,10 +776,7 @@ pub(super) fn plane_move(s: &mut Session, p: &Value) -> Result<Value> {
         (None, Some(b)) => from + b,
         (None, None) => return Err(bad(C, "give offset or by")),
     };
-    let objects = str_param(p, "objects").unwrap_or("none");
-    if !matches!(objects, "none" | "move" | "copy") {
-        return Err(bad(C, "objects must be none, move or copy"));
-    }
+    let objects = crate::cmd::object::choice(p, C, "objects", &["none", "move", "copy"])?.unwrap_or("none");
     let mut g = PerspectiveGrid { inferred: None, ..old.clone() };
     g.set_offset(plane, to);
     g.validate().map_err(|e| bad(C, e))?;

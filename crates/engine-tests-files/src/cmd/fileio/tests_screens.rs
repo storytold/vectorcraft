@@ -1175,6 +1175,75 @@ fn a_cancel_after_the_last_file_keeps_a_finished_folder_export() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A format row and the settings of a format refuse a value of the wrong type in an export, a saved
+/// export preset and the document's settings. Null counts as left out.
+#[test]
+fn a_row_or_format_setting_of_the_wrong_type_is_refused() {
+    let mut s = session(1);
+    let preset_count = |s: &mut Session| s.execute("document.exportPresets.list", &json!({})).unwrap()["presets"].as_array().unwrap().len();
+    let presets = preset_count(&mut s);
+    for (p, want) in [
+        (json!({"formats": [{"format": 5}]}), "`format`"),
+        (json!({"formats": [{"format": "png", "suffix": 2}]}), "`suffix`"),
+        (json!({"formats": [{"format": "png", "folder": ["a"]}]}), "`folder`"),
+        (json!({"settings": "transparent"}), "`settings`"),
+        (json!({"settings": {"png": "transparent"}}), "`settings.png`"),
+    ] {
+        for (command, p) in [
+            ("document.exportForScreens", p.clone()),
+            ("document.exportPresets.save", json!({"name": "Wrong", "settings": p})),
+            ("assets.settings.set", p.clone()),
+        ] {
+            let error = s.execute(command, &p).unwrap_err().to_string();
+            assert!(error.contains(want), "{command} {p}: {error}");
+        }
+    }
+    assert_eq!(preset_count(&mut s), presets, "no preset is saved");
+    assert!(s.doc().unwrap().doc.export_settings.is_empty(), "the document keeps no settings");
+    let nulls = json!({"formats": [{"format": null, "suffix": null, "folder": null}], "settings": {"png": null}});
+    assert_eq!(names(&export(&mut s, nulls)), ["Artboard-1.png"]);
+    assert_eq!(names(&export(&mut s, json!({"settings": null}))), ["Artboard-1.png"]);
+}
+
+/// Settings that an older version kept with a value of the wrong type, in a saved export preset or in
+/// the document, still export, with that value left out.
+#[test]
+fn kept_settings_of_the_wrong_type_still_export() {
+    let mut s = session(1);
+    let old = json!({"formats": [{"format": "png", "suffix": 2, "folder": 3}], "settings": {"png": "transparent", "jpg": {"quality": 80}}});
+    let old = old.as_object().unwrap().clone();
+    s.prefs.screen_export_presets.push(crate::cmd::fileio::ScreenExportPreset { name: "Old".into(), settings: old.clone() });
+    assert_eq!(names(&export(&mut s, json!({"exportPreset": "Old"}))), ["Artboard-1.png"]);
+    let error = s.execute("document.exportForScreens", &json!({"exportPreset": "Old", "settings": {"png": 1}})).unwrap_err().to_string();
+    assert!(error.contains("`settings.png`"), "{error}");
+    let read = json!({"formats": [{"format": "png"}], "settings": {"jpg": {"quality": 80}}});
+    let exported = s.execute("document.exportPresets.export", &json!({})).unwrap();
+    let file: Value = serde_json::from_str(exported["data"].as_str().unwrap()).unwrap();
+    assert_eq!(file["presets"][0]["settings"], read);
+    let legacy_file = json!({"format": "vcexportpresets", "presets": [{"name": "Imported", "settings": old}]}).to_string();
+    let imported = s.execute("document.exportPresets.import", &json!({"data": legacy_file})).unwrap();
+    assert_eq!(imported["imported"], json!(["Imported"]));
+    assert_eq!(&s.prefs.screen_export_presets[1].settings, read.as_object().unwrap());
+    assert_eq!(names(&export(&mut s, json!({"exportPreset": "Imported"}))), ["Artboard-1.png"]);
+    let st = s.doc_mut().unwrap();
+    std::sync::Arc::make_mut(&mut st.doc).export_settings = old;
+    assert_eq!(s.execute("document.exportSettings", &json!({})).unwrap()["settings"], read);
+    s.execute("assets.settings.set", &json!({"prefix": "p-"})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.export_settings["settings"], read["settings"]);
+}
+
+/// A null among the format settings of a saved export preset leaves the document's own settings of that
+/// format as they are.
+#[test]
+fn a_presets_null_format_settings_keep_the_documents_own() {
+    let mut s = session(1);
+    s.execute("document.exportPresets.save", &json!({"name": "Null", "settings": {"formats": [{"format": "png"}], "settings": {"png": null}}}))
+        .unwrap();
+    s.execute("assets.settings.set", &json!({"settings": {"png": {"background": "black"}}})).unwrap();
+    s.execute("assets.settings.set", &json!({"exportPreset": "Null"})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.export_settings["settings"], json!({"png": {"background": "black"}}));
+}
+
 #[test]
 fn the_document_remembers_its_export_settings() {
     let mut s = session(2);

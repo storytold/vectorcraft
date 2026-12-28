@@ -1495,7 +1495,7 @@ fn new_from(s: &mut Session, p: &Value, kind: Kind, copied: Option<&StyleAttrs>)
         },
     };
     let d = &s.doc()?.doc;
-    let name = match str_param(p, "name") {
+    let name = match super::text_param(p, "name", &c)? {
         Some(n) => n.trim().to_string(),
         None => new_style_name(d, kind == Kind::Para),
     };

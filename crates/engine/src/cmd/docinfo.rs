@@ -10,7 +10,7 @@ use vectorcraft_doc::{ColorMode, Document, Node, NodeId, NodeKind, RepeatKind, R
 use vectorcraft_engine_art::type_layout::drawn_runs;
 use vectorcraft_text::embed::Embedding;
 
-use super::{CommandSpec, Result, Session, bad, bool_or, cmd, has_doc, has_selection, str_param, targets};
+use super::{CommandSpec, Result, Session, bad, bool_or, cmd, has_doc, has_selection, targets};
 
 mod held_gradients;
 
@@ -806,12 +806,12 @@ fn collect_compound_subpaths(n: &Node, subs: &mut Vec<craft_geom::SubPath>) {
 
 fn info(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "document.info";
-    let category = str_param(p, "category");
+    let category = super::text_param(p, "category", C)?;
     if let Some(c) = category.filter(|c| !CATEGORIES.iter().any(|(id, _)| id == c)) {
         let ids: Vec<&str> = CATEGORIES.iter().map(|(id, _)| *id).collect();
         return Err(bad(C, format!("category `{c}`: one of {}", ids.join(", "))));
     }
-    let text = match str_param(p, "format") {
+    let text = match super::text_param(p, "format", C)? {
         None | Some("json") => false,
         Some("text") => true,
         Some(f) => return Err(bad(C, format!("format `{f}`: text or json"))),

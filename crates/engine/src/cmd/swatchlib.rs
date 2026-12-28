@@ -24,7 +24,7 @@ use super::fileio::{self, create_dir, extension, read_file, write_file, write_ne
 use super::menucmds::squash;
 use super::package::free_name;
 use super::patternlib;
-use super::swatch::{map_default_paints, map_default_paints_by, map_swatch_links, relink_ramp, relink_ramps, str_list, swatch_json};
+use super::swatch::{map_default_paints, map_default_paints_by, map_swatch_links, relink_ramp, relink_ramps, swatch_json};
 use super::textwrap::AddedWrap;
 use super::{Color, CommandSpec, Result, Session, always, bad, cmd, has_doc, switch_or, text_param};
 
@@ -821,14 +821,13 @@ pub(crate) fn limit_param(s: &Session, p: &Value, cmd: &str) -> Result<Option<Pa
     Ok(Some(palette))
 }
 
-/// The `names` parameter ([`str_list`]): empty when it is left out; anything but a list of
-/// strings is an error.
+/// The `names` parameter: empty when it is left out; anything but a list of strings is an error.
 pub(super) fn names_param(p: &Value, cmd: &str) -> Result<Vec<String>> {
-    match crate::cmd::given(p, "names") {
-        None => Ok(vec![]),
-        Some(Value::Array(a)) if a.iter().all(Value::is_string) => Ok(str_list(p, "names")),
-        Some(_) => Err(bad(cmd, "`names` must be a list of names")),
-    }
+    let names = match crate::cmd::given(p, "names") {
+        None => return Ok(vec![]),
+        Some(names) => names.as_array().and_then(|a| a.iter().map(|n| n.as_str().map(str::to_string)).collect()),
+    };
+    names.ok_or_else(|| bad(cmd, "`names` must be a list of names"))
 }
 
 fn library_param(s: &Session, p: &Value, cmd: &str) -> Result<(LibraryInfo, Arc<SwatchLibrary>)> {

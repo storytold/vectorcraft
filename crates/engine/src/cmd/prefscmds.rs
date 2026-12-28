@@ -9,7 +9,7 @@ use std::path::PathBuf;
 
 use serde_json::{Map, Value, json};
 
-use super::{CommandSpec, EngineError, Result, Session, always, bad, cmd, str_param, switch_or, text_param};
+use super::{CommandSpec, EngineError, Result, Session, always, bad, cmd, switch_or, text_param};
 use crate::units::Measure;
 use crate::{CONVERT_TO_ARTBOARDS_OFFSET_RANGE, ConfinedFolder, Prefs};
 use vectorcraft_doc::process_setting::SavedSetting;
@@ -1523,7 +1523,7 @@ fn shown_prefs(prefs: &Prefs) -> Value {
 fn get(s: &mut Session, p: &Value) -> Result<Value> {
     s.refresh_stroke_trimming();
     let all = shown_prefs(&s.prefs);
-    match str_param(p, "key") {
+    match text_param(p, "key", "prefs.get")? {
         Some(k) if spec(k).is_some() || PREF_GROUPS.contains(&k) => Ok(all[k].clone()),
         Some(k) => Err(bad("prefs.get", format!("unknown preference `{k}`"))),
         None => Ok(json!({ "prefs": all })),
@@ -1559,8 +1559,11 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// Sets preferences and reports warnings for the given build.
 pub(crate) fn set_for_build(s: &mut Session, p: &Value, face_embedded: bool, web_build: bool) -> Result<Value> {
-    let mut values = p.get("values").and_then(Value::as_object).cloned().unwrap_or_default();
-    if let Some(k) = str_param(p, "key") {
+    let mut values = match super::given(p, "values") {
+        None => serde_json::Map::new(),
+        Some(values) => values.as_object().cloned().ok_or_else(|| bad("prefs.set", "`values` must be an object"))?,
+    };
+    if let Some(k) = super::text_param(p, "key", "prefs.set")? {
         values.insert(k.to_string(), p.get("value").cloned().ok_or_else(|| bad("prefs.set", "missing `value`"))?);
     }
     if values.is_empty() {

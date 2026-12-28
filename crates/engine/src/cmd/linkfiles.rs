@@ -122,6 +122,16 @@ fn lock(sizes: &Mutex<HashMap<PathBuf, u64>>) -> MutexGuard<'_, HashMap<PathBuf,
     sizes.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// The `maxSeconds` of a search for files, 60 when it is left out. A number outside 1 to 600 is an
+/// error, except in a saved step, where the nearest end is used as when it was recorded.
+pub(super) fn seconds_param(p: &Value, cmd: &str) -> Result<f64> {
+    let seconds = super::number_or(p, "maxSeconds", 60.0, cmd)?;
+    if !(1.0..=600.0).contains(&seconds) && !super::is_reading_saved_step() {
+        return Err(bad(cmd, format!("`maxSeconds` must be from 1 to 600, not {seconds}")));
+    }
+    Ok(seconds.clamp(1.0, 600.0))
+}
+
 fn find(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "links.findFiles";
     static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -132,7 +142,7 @@ fn find(s: &mut Session, p: &Value) -> Result<Value> {
         return Ok(state(s));
     }
     let Some(folder) = p.get("folder").filter(|f| !f.is_null()) else { return Ok(state(s)) };
-    let seconds = p.get("maxSeconds").and_then(Value::as_f64).filter(|x| x.is_finite()).unwrap_or(60.0).clamp(1.0, 600.0);
+    let seconds = seconds_param(p, C)?;
     // Only checked here: the folder is read on a walker thread.
     let folder = folder
         .as_str()

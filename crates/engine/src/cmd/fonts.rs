@@ -2915,7 +2915,7 @@ const REPLACE_SKIPPED: &str = "some text is hidden or locked, so its font wasn't
 
 fn select_font(s: &mut Session, p: &Value) -> Result<Value> {
     let family = str_param(p, "family").ok_or_else(|| bad("select.font", "missing `family`"))?.to_string();
-    let style = str_param(p, "style").map(str::to_string);
+    let style = super::text_param(p, "style", "select.font")?.map(str::to_string);
     let (ids, masked) = scope(s, false, None)?;
     let d = &s.doc()?.doc;
     let within = FontScope::read(d, p)?;
@@ -3029,9 +3029,10 @@ impl FontScope {
 }
 
 fn font_list(s: &mut Session, p: &Value) -> Result<Value> {
+    let (family, given_style) = (super::text_param(p, "family", "text.fontList")?, super::text_param(p, "style", "text.fontList")?);
     let db = vectorcraft_text::FontDb::global();
     let _fonts = super::compositefonts::lend_active(s, db);
-    let result = match str_param(p, "family") {
+    let result = match family {
         Some(family) => {
             if !db.has_family(family) {
                 return Err(font_unavailable("text.fontList", format!("font family `{family}` is not available")));
@@ -3041,7 +3042,7 @@ fn font_list(s: &mut Session, p: &Value) -> Result<Value> {
             let installed = || db.family_list().iter().find(|f| f.eq_ignore_ascii_case(family)).cloned();
             let name = composite.or_else(installed).unwrap_or_else(|| family.to_string());
             let styles = db.styles(family);
-            let style = str_param(p, "style").map(str::to_string).or_else(|| styles.first().cloned()).unwrap_or_else(|| "Regular".into());
+            let style = given_style.map(str::to_string).or_else(|| styles.first().cloned()).unwrap_or_else(|| "Regular".into());
             let axes: Vec<Value> = db
                 .face(family, &style)
                 .map(|face| {

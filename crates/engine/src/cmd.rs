@@ -167,7 +167,7 @@ use serde::Serialize;
 use serde_json::Value;
 use vectorcraft_color::Color;
 pub(crate) use vectorcraft_color::value::hex_with_alpha;
-pub use vectorcraft_color::value::{color_is_finite, color_value};
+pub use vectorcraft_color::value::{color_is_finite, color_value, stored_color_value};
 pub(crate) use vectorcraft_doc::owns_members_appearance;
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
 pub(crate) use vectorcraft_engine_base::{bad, str_param};
@@ -599,7 +599,7 @@ pub(crate) fn run_checked(s: &mut Session, spec: &CommandSpec, p: &Value) -> Res
 // ---------- param helpers ----------
 
 pub(crate) use vectorcraft_engine_base::params::reading_saved_step;
-pub(crate) use vectorcraft_engine_base::params::{f64_req, finite_numbers, number_or, switch_or, text_param};
+pub(crate) use vectorcraft_engine_base::params::{f64_req, finite_numbers, list_param, number_or, switch_or, text_param, texts_param, trimmed_param};
 use vectorcraft_engine_base::params::{given, is_reading_saved_step};
 
 /// The values `p` gives for `keys`, as params for another command: a key `p` leaves out stays out,

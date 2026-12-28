@@ -7,6 +7,25 @@ use serde_json::Value;
 
 include!("../tests/support/menus/tests.rs");
 
+/// A UI command refuses an optional text or list of names of another type, and runs with a null as it does
+/// without the param.
+#[test]
+fn ui_commands_refuse_an_optional_text_of_another_type() {
+    use super::run::{OPTIONAL_NAMES, OPTIONAL_TEXTS, run_ui_command};
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    app.run("file.new", json!({})).unwrap();
+    for (rows, wrong) in [(OPTIONAL_TEXTS, vec![json!(5), json!(["A"])]), (OPTIONAL_NAMES, vec![json!("A"), json!(["A", 5])])] {
+        for &(id, key) in rows {
+            for value in &wrong {
+                let error = run_ui_command(&mut app, id, &json!({key: value})).and_then(Result::err).unwrap_or_else(|| panic!("{id} {key}: {value}"));
+                assert!(error.contains(&format!("`{key}`")), "{id} {value}: {error}");
+            }
+        }
+    }
+    assert!(!app.any_dialog_open(), "no dialog opened");
+    app.run("ui.printPresetsDialog", json!({"selected": null})).unwrap();
+}
+
 #[test]
 fn snapping_presets_apply_only_the_named_switches_and_track_custom_state() {
     let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
