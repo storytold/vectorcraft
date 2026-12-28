@@ -39,7 +39,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Edit Mockup",
             [],
             None,
-            "{id?: a Mockup or an object in it (default: the selected one), corners?: [[x, y], [x, y], [x, y], [x, y]] (the surface's corners in the document: top left, top right, bottom right, bottom left), bend?: [down, across] (-100 to 100), placement?: {x?: number, y?: number, width?: number, height?: number, rotation?: degrees clockwise} (percent of the surface; a value left out stays), strength?: 0 to 100 (how far the artwork follows the relief; needs relief)} change the surface and the artwork's place on it; values left out stay → {id}",
+            "{id?: a Mockup or an object in it (default: the selected one), corners?: [[x, y], [x, y], [x, y], [x, y]] (the surface's corners in the document: top left, top right, bottom right, bottom left; null in place of a corner leaves it as it is), bend?: [down, across] (-100 to 100), placement?: {x?: number, y?: number, width?: number, height?: number, rotation?: degrees clockwise} (percent of the surface; a value left out stays), strength?: 0 to 100 (how far the artwork follows the relief; needs relief)} change the surface and the artwork's place on it; values left out stay → {id}",
             has_doc,
             set
         ),
@@ -143,16 +143,29 @@ fn check_editable(d: &Document, ids: &[NodeId], cmd: &str) -> Result<()> {
 
 // ---------- parameters ----------
 
-/// `corners` of `p`, points of the document, as shares of the photo.
-fn corners_param(p: &Value, photo: &Node, cmd: &str) -> Result<Option<[Point; 4]>> {
+/// Said when `corners` is not a list of four points.
+const FOUR_POINTS: &str = "`corners` must be four points, [[x, y], [x, y], [x, y], [x, y]]";
+
+/// `corners` of `p`, points of the document, as shares of the photo. A null in the list is none.
+fn corners_param(p: &Value, photo: &Node, cmd: &str) -> Result<Option<[Option<Point>; 4]>> {
     let Some(v) = p.get("corners") else { return Ok(None) };
-    let list = v.as_array().filter(|a| a.len() == 4).and_then(|a| a.iter().map(finite_numbers::<2>).collect::<Option<Vec<_>>>());
-    let list = list.ok_or_else(|| bad(cmd, "`corners` must be four points, [[x, y], [x, y], [x, y], [x, y]]"))?;
-    let mut out = [Point::ZERO; 4];
-    for (o, [x, y]) in out.iter_mut().zip(list) {
-        *o = vectorcraft_doc::mockup::photo_share(photo, Point::new(x, y)).ok_or_else(|| bad(cmd, "a corner has no place on the photo"))?;
+    let list = v.as_array().filter(|a| a.len() == 4).ok_or_else(|| bad(cmd, FOUR_POINTS))?;
+    let mut out = [None; 4];
+    for (o, v) in out.iter_mut().zip(list).filter(|(_, v)| !v.is_null()) {
+        let [x, y] = finite_numbers::<2>(v).ok_or_else(|| bad(cmd, FOUR_POINTS))?;
+        let share = vectorcraft_doc::mockup::photo_share(photo, Point::new(x, y));
+        *o = Some(share.ok_or_else(|| bad(cmd, "a corner has no place on the photo"))?);
     }
     Ok(Some(out))
+}
+
+/// [`corners_param`] for a new surface, which has no corner to keep in place of a null.
+fn new_corners_param(p: &Value, photo: &Node, cmd: &str) -> Result<Option<[Point; 4]>> {
+    match corners_param(p, photo, cmd)? {
+        None => Ok(None),
+        Some([Some(a), Some(b), Some(c), Some(d)]) => Ok(Some([a, b, c, d])),
+        Some(_) => Err(bad(cmd, FOUR_POINTS)),
+    }
 }
 
 /// `bend` of `p`, percent, as a share.
@@ -218,7 +231,7 @@ fn make(s: &mut Session, p: &Value) -> Result<Value> {
     let art: Vec<Arc<Node>> = roots.iter().filter(|id| **id != photo).filter_map(|id| d.node(*id).cloned()).map(Arc::new).collect();
     let art = art_box(&art, C)?;
     let own_box = corners_under(image, art);
-    let given_corners = corners_param(p, image, C)?;
+    let given_corners = new_corners_param(p, image, C)?;
     let covers = given_corners.is_none() && own_box.is_some();
     let middle = [Point::new(0.2, 0.2), Point::new(0.8, 0.2), Point::new(0.8, 0.8), Point::new(0.2, 0.8)];
     let mut spec = MockupSpec {
@@ -291,7 +304,9 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(corners) = corners_param(p, image, C)? {
         // A corner given as `object.mockup.info` reports it, which rounds it, stays as it is.
         for (corner, new) in spec.corners.iter_mut().zip(corners) {
-            if reported(image, new) != reported(image, *corner) {
+            if let Some(new) = new
+                && reported(image, new) != reported(image, *corner)
+            {
                 *corner = new;
             }
         }

@@ -1,0 +1,3 @@
+PDF export writes live type in a font whose `post` table is damaged. The export failed when the table was shorter than its version field, and when a version 2 table had no list of glyph name indices, a list that ends early, or a list without the used glyphs. The export now takes the subset from a copy of the font with a `post` table without glyph names. That table keeps the italic angle and underline that the font's own table has in full. SVG export with embedded fonts makes the same repair before it takes a subset of the font.
+
+Tests: `type_in_a_font_with_a_damaged_post_table_is_real_text`, `a_damaged_post_table_is_replaced_before_subsetting`, `a_damaged_post_table_in_a_collection_is_replaced_in_its_own_face` and `a_cut_post_header_keeps_its_complete_fields`.

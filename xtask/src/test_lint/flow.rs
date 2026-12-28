@@ -16,7 +16,7 @@ pub(super) type Span = (usize, usize);
 const STEPS: usize = 8;
 
 /// Words that [`locals`] does not take for names.
-const KEYWORDS: &[&str] = &[
+pub(super) const KEYWORDS: &[&str] = &[
     "as", "async", "await", "break", "continue", "else", "false", "for", "if", "in", "let", "loop", "match", "move", "mut", "ref", "return", "true",
     "unsafe", "while",
 ];

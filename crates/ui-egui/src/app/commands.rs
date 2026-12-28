@@ -271,6 +271,29 @@ fn command_status_warning_stays_english_until_drawn() {
     assert_eq!(i18n::msg(&app.ui.status), warning);
 }
 
+/// A job that ends after a tool's error keeps the error in the status bar, also when the same error was there
+/// when the job started.
+#[cfg(test)]
+#[test]
+fn a_repeated_tool_error_counts_as_a_new_message() {
+    let mut app = VectorcraftApp::new(Default::default(), Default::default());
+    app.fail_next_tool_choice = Some("no switch".into());
+    app.select_tool("pen");
+    let started = app.ui.status_sets;
+    app.fail_next_tool_choice = Some("no switch".into());
+    app.select_tool("pen");
+    assert_eq!(app.ui.status, "no switch");
+    assert!(!crate::background::status_unchanged(&app, started, ""), "the second error is a message of its own");
+
+    let back = app.session.tool_id().to_owned();
+    app.activate_tool("eyedropper", false).unwrap();
+    let started = app.ui.status_sets;
+    app.fail_next_tool_choice = Some("no switch".into());
+    app.return_to_tool(&back);
+    assert_eq!(app.ui.status, "no switch");
+    assert!(!crate::background::status_unchanged(&app, started, ""), "a failed return is a message of its own");
+}
+
 #[cfg(test)]
 #[test]
 fn svg_source_direct_save_status_preserves_a_newer_message() {
@@ -819,6 +842,8 @@ impl VectorcraftApp {
         } else if saved {
             let left = self.ui.svg_source_save_warning.take();
             io::clear_notes_left(self, left);
+        } else if id == crate::addons::pathtools::CLOSEST_DISTANCE {
+            crate::addons::pathtools::report_closest_distance(self, reply);
         }
     }
 
@@ -993,7 +1018,7 @@ impl VectorcraftApp {
     /// in the status bar.
     pub fn select_tool(&mut self, id: &str) {
         if let Err(e) = self.try_select_tool(id) {
-            self.ui.status = e;
+            self.status(e);
         }
     }
 
@@ -1032,7 +1057,7 @@ impl VectorcraftApp {
         let gone = vectorcraft_tools::plugin_tool::plugin_id(id).is_some() && vectorcraft_tools::tool_info(id).is_none();
         let id = if gone { "selection" } else { id };
         if let Err(e) = self.activate_tool(id, false) {
-            self.ui.status = e;
+            self.status(e);
         }
     }
 
