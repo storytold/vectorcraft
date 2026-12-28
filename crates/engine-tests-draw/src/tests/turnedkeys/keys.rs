@@ -5,6 +5,50 @@ use craft_geom::Vec2;
 
 use super::*;
 
+/// A Mockup that its blend draws a quarter turn round takes the corners of `object.mockup.set` with
+/// `drawn` where the canvas shows them. Artwork moved past the photo moves the middle that the blend
+/// turns the key about, and the photo and the corners stay where they are drawn. The same values again
+/// record nothing.
+#[test]
+fn a_mockup_in_a_quarter_turned_key_is_set_where_it_is_drawn() {
+    use vectorcraft_doc::hit::drawn_transform;
+    use vectorcraft_doc::mockup::parts;
+    let mut s = session();
+    let a = rect(&mut s, (50.0, 50.0), (20.0, 20.0));
+    let png = vectorcraft_trace::Raster::from_fn(100, 100, |_, _| [128, 128, 128, 255]).encode_png();
+    s.execute("file.place", &json!({"name": "wall.png", "dataBase64": vectorcraft_format::base64_encode(&png), "link": false})).unwrap();
+    let photo = s.doc().unwrap().selection.objects[0];
+    s.execute("object.setBounds", &json!({"x": 150, "y": 150, "width": 200, "height": 200, "reference": 0})).unwrap();
+    let square = rect(&mut s, (250.0, 250.0), (100.0, 100.0));
+    let key = id_of(&s.execute("object.mockup.make", &json!({"photo": photo.0, "ids": [square.0]})).unwrap());
+    blend_round(&mut s, (a, Point::new(50.0, 50.0)), (key, Point::new(250.0, 250.0)), &[Point::new(250.0, 50.0)]);
+
+    // Where the canvas draws the photo's top left corner and the surface's top right one.
+    let drawn_at = |s: &Session| {
+        let d = &s.doc().unwrap().doc;
+        let (image, _, spec) = parts(d.node(key).unwrap()).unwrap();
+        let NodeKind::Image(im) = &image.kind else { panic!("no photo") };
+        let corner = Point::new(spec.corners[1].x * f64::from(im.width), spec.corners[1].y * f64::from(im.height));
+        [Point::ORIGIN, corner].map(|p| drawn_transform(d, key) * im.xf * p)
+    };
+    let before = drawn_at(&s);
+    let to = before[1] + Vec2::new(-10.0, 5.0);
+    let steps = undo_steps(&s);
+    let corners = json!({"id": key.0, "corners": [null, [to.x, to.y], null, null], "drawn": true});
+    s.execute("object.mockup.set", &corners).unwrap();
+    assert_at(&drawn_at(&s), &[before[0], to], "a corner");
+    s.execute("object.mockup.set", &corners).unwrap();
+    assert_eq!(undo_steps(&s), steps + 1);
+
+    let stored_middle = |s: &Session| s.doc().unwrap().doc.node(key).unwrap().geometric_bounds().unwrap().center();
+    let middle = stored_middle(&s);
+    s.execute("object.mockup.set", &json!({"id": key.0, "placement": {"x": 180}, "drawn": true})).unwrap();
+    assert!(stored_middle(&s).distance(middle) > 5.0, "the artwork does not reach past the photo");
+    assert_at(&drawn_at(&s), &[before[0], to], "the artwork past the photo");
+    assert!(s.execute("object.mockup.set", &json!({"id": key.0, "drawn": "yes"})).is_err());
+    assert_eq!(undo_steps(&s), steps + 2);
+}
+
 fn select(s: &mut Session, id: NodeId) {
     s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
 }

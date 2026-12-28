@@ -611,6 +611,7 @@ impl Renderer {
         };
         let mut draw = |r: &mut Self, c: &mut RenderContext, fr: &Frame| r.draw_brush_pieces(c, fr, &pieces, kept);
         if st.opacity < 1.0 || blend != vectorcraft_color::BlendMode::Normal {
+            self.render_queued(ctx);
             // On a drawn PostScript plate, brush art that overprints by itself shows the ink below too.
             let overprints = |plate: &vectorcraft_doc::BrushPlate| {
                 st.overprint || plate.is_drawn() && pieces.iter().any(|p| vectorcraft_doc::overprint::any_overprints(p))
@@ -639,7 +640,11 @@ impl Renderer {
     fn draw_brush_pieces(&mut self, ctx: &mut RenderContext, f: &Frame, pieces: &[Arc<Node>], kept: bool) {
         let outer = (std::mem::replace(&mut self.made_again, !kept), self.cur.take());
         for p in pieces {
-            self.cur = (matches!(p.kind, NodeKind::Path { guide: false, .. }) && !crate::fx::has_fx(p)).then(|| p.clone());
+            if self.layer_is_full() {
+                break;
+            }
+            self.render_queued(ctx);
+            self.cur = (matches!(p.kind, NodeKind::Path { guide: false, .. }) && !crate::fx::has_fx(p)).then_some(p).cloned();
             if kept {
                 let owner = self.fx_owner.replace(p.clone());
                 self.draw_kept_node(ctx, f, p);

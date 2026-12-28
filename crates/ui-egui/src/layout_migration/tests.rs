@@ -213,8 +213,69 @@ fn unreadable_docking_data_is_dropped_and_reported() {
         assert!(read.ui.dock_workspace.validate().is_ok(), "{key}: what is left still converts");
     }
     assert!(UiState::read_preferences(b"[1, 2]").is_none());
-    // `toolbar` (Window › Tools) is the layout's now, so another of the old fields stands in.
-    assert!(UiState::read_preferences(br#"{"toolbar_compact": "invalid"}"#).is_none(), "other fields stay strict");
+}
+
+/// A value of an unknown kind or the wrong type gets its default and is reported by its key; every
+/// other value, beside it in the same object too, is read.
+#[test]
+fn an_unreadable_value_resets_only_itself() {
+    let read = read(&json!({
+        "brightness": "Light",
+        "toolbar_compact": "invalid",
+        "toolbar_advanced": true,
+        "flattener_preview": {"highlight": "futureHighlight", "showOptions": true},
+        "strips_hidden_with": {"tools": ["strip"], "layers": 7},
+        "window": {"maximized": "yes", "pos": [1, 2], "size": [300.0, 200.0]},
+        "recent_files": ["a.svg", 7],
+        "recent_keys": {"/home/user/a.svg": 7},
+    }));
+    let ui = &read.ui;
+    assert_eq!((ui.brightness, ui.toolbar_compact, ui.toolbar_advanced), (crate::theme::Brightness::Light, false, true));
+    let highlight = UiState::default().flattener_preview.highlight;
+    assert_eq!((ui.flattener_preview.highlight, ui.flattener_preview.show_options), (highlight, true));
+    assert_eq!(ui.strips_hidden_with, BTreeMap::from([("tools".to_string(), vec!["strip".to_string()])]));
+    let window = ui.legacy_window.as_ref().map(|w| (w.pos, w.size, w.maximized));
+    assert_eq!(window, Some((Some([1, 2]), [300.0, 200.0], false)), "a position reads beside the size it needs");
+    assert!(ui.recent_files.is_empty(), "a list is reset whole");
+    assert!(read.intact, "the docking data is untouched");
+    let mut unread = read.unread;
+    unread.sort_unstable();
+    let expected = ["flattener_preview.highlight", "recent_files", "recent_keys", "strips_hidden_with", "toolbar_compact", "window"];
+    assert_eq!(unread, expected, "by the settings' names, without the user's");
+}
+
+/// An object without a value it needs, and with no default for it, is reset whole.
+#[test]
+fn an_object_that_cannot_be_completed_is_reset_whole() {
+    let read = read(&json!({"window": {"pos": [1, 2]}, "toolbar_advanced": true}));
+    assert!(read.ui.legacy_window.is_none() && read.ui.toolbar_advanced);
+    assert_eq!(read.unread, ["window"]);
+}
+
+/// Toolbar edits saved without a version are version 0 still when another of their values is reset,
+/// so they are brought up to date.
+#[test]
+fn a_reset_value_leaves_a_missing_one_beside_it_missing() {
+    let read = read(&json!({"toolbar_edits": {"basic": 7}}));
+    assert_eq!(read.ui.toolbar_edits.version, 0);
+    assert_eq!(read.unread, ["toolbar_edits.basic"]);
+}
+
+/// A workspace saved with a value that cannot be read keeps its other settings and its layout.
+#[test]
+fn an_unreadable_value_of_a_workspace_resets_only_itself() {
+    let record = json!({"name": "Mine", "controlBar": true, "rulers": "yes", "dockWidth": 400.0, "dockCollapsed": "yes"});
+    let changes = json!({"name": "Mine", "controlBar": true, "statusBar": 7});
+    let file = json!({"custom_workspaces": [record, 7], "workspace_changes": [changes]});
+    let (workspaces, outcome, unread) = Workspaces::from_legacy(&file, &[]);
+    assert!(!outcome.intact, "part of the layout is reset");
+    assert_eq!(unread, ["custom_workspaces.rulers", "custom_workspaces", "workspace_changes.statusBar"]);
+    assert_eq!(workspaces.set.saved.len(), 1, "a workspace that is not an object is left out");
+    let saved = &workspaces.set.saved[0];
+    let kept = &workspaces.records[&saved.id];
+    assert_eq!((kept.control_bar, kept.rulers), (true, false));
+    assert!(workspaces.edited[&saved.id].control_bar && workspaces.edited[&saved.id].status_bar);
+    assert_eq!(dock(&saved.layout, DockEdge::End)[0].width, Some(400.0));
 }
 
 /// A hand-edited file: unknown and repeated panels, sizes out of range, more groups than any

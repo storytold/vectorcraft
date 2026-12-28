@@ -144,6 +144,32 @@ pub(crate) fn has_fx(n: &Node) -> bool {
         })
 }
 
+/// Does a node's own appearance draw effects that count against the frame's limit?
+pub(crate) fn has_drawn_fx(n: &Node) -> bool {
+    if !matches!(n.kind, NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. }) {
+        return has_object_fx(n);
+    }
+    let reshapes = |e: &Effect| {
+        e.visible
+            && ((effects::is_geometry(&e.id) && effects::transform_translation(e).is_none_or(|(by, copies)| by != Vec2::ZERO || copies != 0))
+                || effects::is_adjustment(&e.id)
+                || effects::is_three_d(&e.id))
+    };
+    let draws = |fx: &[Effect]| {
+        fx.iter().any(reshapes)
+            || (fx.iter().any(|e| e.visible && effects::is_raster(&e.id))
+                && effects::raster_effects_of(fx, n.id.0).iter().any(|fx| effects::changes_pixels(fx) || effects::paints_with_mode(fx)))
+    };
+    draws(&n.appearance.effects)
+        || effects::has_crop_marks(n)
+        || effects::has_vector_bevel(n)
+        || effects::addons::halftone::has_halftone(n)
+        || effects::has_pathfinder(n)
+        || n.appearance.items.iter().any(|i| {
+            !i.effects().is_empty() && effects::draws(i) && (i.opacity() > 0.0 || effects::item_paints_without_input(i)) && draws(i.effects())
+        })
+}
+
 /// Does `n` carry visible object-level effects that only apply through its art (type, images,
 /// symbol instances, live objects; Crop Marks and colour adjustments on anything), is it type with
 /// a geometry or raster effect on a fill or stroke of its own ([`effects::has_type_row_raster`]) or an

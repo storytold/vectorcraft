@@ -1,6 +1,6 @@
 use super::common::{
     PenRecord, SIZES, Sample, brush_region, fills_part_of, path_kind, path_mut, path_of, poly_bounds, pressure_region, ranged, samples_param,
-    size_profile, smooth_blob_pressure, stroke_paint, subpath_len, target_paths, within_input_bound,
+    size_profile, smooth_blob_pressure, stroke_paint, subpath_len, target_paths, usize_opt, within_input_bound,
 };
 use super::tip::{PenTip, Variations, draw_random, tip_variations};
 use super::{
@@ -514,6 +514,48 @@ fn brush_target(d: &Document, id: NodeId) -> NodeId {
     d.parent_of(id).filter(|p| d.node(*p).is_some_and(|n| matches!(n.kind, NodeKind::Compound { .. }))).unwrap_or(id)
 }
 
+/// The open subpath of `path` that the `extend` or `connect` value `v` (`what`) names with `subpath`, or
+/// without one the last open subpath, `None` when the path has none. A `subpath` that is no open subpath of
+/// the path is an error.
+fn open_subpath(path: &PathData, v: &Value, what: &str) -> Result<Option<usize>> {
+    const C: &str = "path.freehand";
+    let open = |sp: &SubPath| !sp.closed && !sp.anchors.is_empty();
+    let Some(si) = usize_opt(v, "subpath", C)? else {
+        return Ok(path.subpaths.iter().rposition(open));
+    };
+    if path.subpaths.get(si).is_some_and(open) {
+        Ok(Some(si))
+    } else {
+        Err(bad(C, format!("{what} subpath {si} is not an open subpath of the path")))
+    }
+}
+
+/// The path that the `connect` value `cn` of a stroke continuing path `id` names, its open subpath, that
+/// subpath starting at the end the stroke ends on, and whether that is its end. A clipping path is
+/// refused ([`Document::join_takes_clipping_path`]).
+fn connected(d: &Document, id: NodeId, cn: &Value) -> Result<(NodeId, usize, SubPath, bool)> {
+    const C: &str = "path.freehand";
+    let other = object_param(cn, "id", C)?.ok_or_else(|| bad(C, "connect needs id"))?;
+    if other == id {
+        return Err(bad(C, "connect needs a path other than the one extended"));
+    }
+    let (opd, _) = path_of(d, other)?;
+    let osi = open_subpath(&opd, cn, "connect")?.ok_or_else(|| bad(C, "connect path has no open end"))?;
+    let mut y = opd.subpaths[osi].clone();
+    let at_end = match str_param(cn, "end") {
+        Some("start") => false,
+        Some("end") => true,
+        _ => return Err(bad(C, "connect end must be \"start\" or \"end\"")),
+    };
+    if d.join_takes_clipping_path(id, other) {
+        return Err(bad(C, "connect names a clipping path, which is not joined on to another path"));
+    }
+    if at_end {
+        y.reverse();
+    }
+    Ok((other, osi, y, at_end))
+}
+
 /// Whether `ap` has a stroke a brush can paint: a stroke whose paint is not None.
 fn can_brush(ap: &Appearance) -> bool {
     ap.stroke().is_some_and(|st| !st.paint.is_none())
@@ -531,6 +573,18 @@ fn set_brush(d: &mut Document, id: NodeId, name: &str) {
             st.clear_brush_options();
         }
         st.brush = Some(name.to_string());
+    }
+}
+
+/// Updates selection after continuing a path, keeping its compound path selected when appropriate.
+fn select_continuation(sel: &mut Selection, id: NodeId, target: NodeId, keep_selected: bool, key: Option<(NodeId, (usize, usize))>) {
+    if keep_selected {
+        let whole = if sel.objects.contains(&id) { id } else { target };
+        sel.set([whole]);
+        sel.key_anchor = key.filter(|(id, _)| *id == whole);
+    } else {
+        sel.remove(id);
+        sel.remove(target);
     }
 }
 
@@ -607,7 +661,7 @@ pub(crate) fn freehand_brushed(s: &mut Session, p: &Value, brush_name: Option<&s
             Some(_) => return Err(bad(C, "extend end must be \"start\" or \"end\"")),
         };
         let (pd, _) = path_of(&s.doc()?.doc, id)?;
-        let si = pd.subpaths.iter().rposition(|s| !s.closed && !s.anchors.is_empty()).ok_or_else(|| bad(C, "path has no open end"))?;
+        let si = open_subpath(&pd, ext, "extend")?.ok_or_else(|| bad(C, "path has no open end"))?;
         let target = brush_target(&s.doc()?.doc, id);
         if let Some(name) = brush_name
             && !s.doc()?.doc.node(target).is_some_and(|n| can_brush(&n.appearance))
@@ -624,29 +678,11 @@ pub(crate) fn freehand_brushed(s: &mut Session, p: &Value, brush_name: Option<&s
         };
         let Some(p0) = pts.first_mut() else { return Err(bad(C, "needs points")) };
         *p0 = end;
-        // A stroke that ends on an open end of another path connects the two: (that path, its last
-        // open subpath, that subpath starting at the end the stroke ends on, it ends at its end).
+        // A stroke that ends on an open end of another path connects the two: (that path, its open
+        // subpath, that subpath starting at the end the stroke ends on, it ends at its end).
         // It is checked before a stroke of one point returns, so a bad `connect` is refused there too.
         let connect = match p.get("connect").filter(|v| !v.is_null()) {
-            Some(cn) => {
-                let other = object_param(cn, "id", C)?.ok_or_else(|| bad(C, "connect needs id"))?;
-                if other == id {
-                    return Err(bad(C, "connect needs a path other than the one extended"));
-                }
-                let (opd, _) = path_of(&s.doc()?.doc, other)?;
-                let osi =
-                    opd.subpaths.iter().rposition(|s| !s.closed && !s.anchors.is_empty()).ok_or_else(|| bad(C, "connect path has no open end"))?;
-                let mut y = opd.subpaths[osi].clone();
-                let at_end = match str_param(cn, "end") {
-                    Some("start") => false,
-                    Some("end") => true,
-                    _ => return Err(bad(C, "connect end must be \"start\" or \"end\"")),
-                };
-                if at_end {
-                    y.reverse();
-                }
-                Some((other, osi, y, at_end))
-            }
+            Some(cn) => Some(connected(&s.doc()?.doc, id, cn)?),
             None => None,
         };
         if pts.len() < 2 {
@@ -657,13 +693,8 @@ pub(crate) fn freehand_brushed(s: &mut Session, p: &Value, brush_name: Option<&s
             {
                 s.edit("Paintbrush", |d, sel| {
                     set_brush(d, target, name);
-                    if keep_selected {
-                        let key = sel.key_anchor.filter(|(key, _)| *key == id);
-                        sel.set([id]);
-                        sel.key_anchor = key;
-                    } else {
-                        sel.remove(id);
-                    }
+                    let key = sel.key_anchor.filter(|(key, _)| *key == id);
+                    select_continuation(sel, id, target, keep_selected, key);
                     Ok(())
                 })?;
             }
@@ -770,8 +801,14 @@ pub(crate) fn freehand_brushed(s: &mut Session, p: &Value, brush_name: Option<&s
                     o.subpaths.remove(*osi);
                 }
                 if o.is_empty() {
+                    let holder = brush_target(d, *other);
                     d.remove(*other)?;
                     sel.remove(*other);
+                    // The path was the only one of its compound path.
+                    if holder != *other && d.node(holder).and_then(Node::children).is_some_and(|c| c.is_empty()) {
+                        d.remove(holder)?;
+                        sel.remove(holder);
+                    }
                 }
                 // Direct-selected anchors and segments, and the key anchor, of the subpaths after the
                 // one removed move down one; those of the one removed go, and a path left with no
@@ -803,12 +840,7 @@ pub(crate) fn freehand_brushed(s: &mut Session, p: &Value, brush_name: Option<&s
             if let Some(name) = brush_name {
                 set_brush(d, target, name);
             }
-            if keep_selected {
-                sel.set([id]);
-                sel.key_anchor = joined_key;
-            } else {
-                sel.remove(id);
-            }
+            select_continuation(sel, id, target, keep_selected, joined_key);
             Ok(())
         };
         s.edit_with_unselected_geometry(label, continue_path, |()| (!keep_selected).then_some(id))?;

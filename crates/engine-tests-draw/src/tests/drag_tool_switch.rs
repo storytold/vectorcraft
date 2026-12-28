@@ -220,6 +220,37 @@ fn a_press_after_a_lost_release_keeps_a_drag_not_drawn_yet() {
     }
 }
 
+/// The next press keeps no change from a Reflect drag that returned to its start.
+#[test]
+fn a_press_after_a_lost_reflect_release_keeps_no_axis_without_a_line() {
+    for live in [true, false] {
+        for anchors in [false, true] {
+            let mut s = with_square("reflect");
+            s.prefs.reflect_drag_draws_axis = true;
+            s.prefs.real_time_drawing = live;
+            s.prefs.allow_snapping = false;
+            if anchors {
+                let id = s.doc().unwrap().selection.objects[0];
+                s.execute("select.anchors", &json!({"id": id.0, "anchors": [[0, 0], [0, 1]]})).unwrap();
+                assert!(!s.doc().unwrap().selection.anchors.is_empty());
+            }
+            let (before, steps) = (drawing(&s), labels(&s));
+            send(&mut s, PointerKind::Down, 270.0, 50.0);
+            send(&mut s, PointerKind::Drag, 270.0, 20.0);
+            if live {
+                assert_ne!(drawing(&s), before, "anchors: {anchors}");
+            }
+            send(&mut s, PointerKind::Drag, 270.0, 50.0);
+            assert!(s.in_interaction());
+            assert_eq!(drawing(&s), before, "live: {live}, anchors: {anchors}");
+            send(&mut s, PointerKind::Move, 500.0, 400.0);
+            click_away(&mut s, false);
+            assert!(!s.in_interaction());
+            assert_eq!((drawing(&s), labels(&s)), (before, steps), "live: {live}, anchors: {anchors}");
+        }
+    }
+}
+
 /// A press after a lost release that picks or drags another object leaves the first drag its own
 /// undo step, with Real-time Drawing on or off.
 #[test]

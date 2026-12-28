@@ -25,10 +25,12 @@ mod layout;
 mod master_copies;
 mod nodes;
 mod paint;
+mod portion;
 mod text;
 
 pub use import::import;
 use master_copies::{CopyCost, MasterPart};
+pub(crate) use portion::MemoryCheck;
 
 struct Builder {
     doc: Document,
@@ -54,4 +56,8 @@ struct Builder {
     copy_left: CopyCost,
     /// Each master spread's objects as its pages show them, made the first time one does.
     master_parts: std::collections::HashMap<usize, Arc<[MasterPart]>>,
+    /// The check of the free memory, for a file that gets the limits of more than one chunk.
+    memory: Option<MemoryCheck>,
+    /// The memory ran out: nothing more is mapped, and the import fails.
+    no_memory: bool,
 }

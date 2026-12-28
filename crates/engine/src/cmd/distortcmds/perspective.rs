@@ -978,7 +978,7 @@ impl DrawRequest {
         };
         // A shape the command itself refuses (a missing size) leaves pending typing as it is.
         if !s.previewing && crate::cmd::typing_in_progress(s) {
-            s.check_before_edit(|s| crate::cmd::run_spec(s, spec, checked.as_ref().unwrap_or(&params)))?;
+            crate::cmd::create::check_perspective_shape(s, spec, checked.as_ref().unwrap_or(&params))?;
         }
         Ok(DrawRequest { command, params, g, plane, snap, map })
     }
@@ -991,6 +991,10 @@ fn draw_on_plane(s: &mut Session, req: DrawRequest) -> Result<Value> {
     // What the shape resolved from the preferences (`shape.arc`'s `easeEnds`) joins this step's
     // `params`, so a replay draws the shape that was drawn.
     let (r, noted) = s.execute_step(&command, &params)?;
+    // Projection would move the entire joined path.
+    if r["joined"].as_bool() == Some(true) {
+        crate::cmd::create::refuse_perspective_join(s)?;
+    }
     if noted != params {
         s.note_journal("params", noted);
     }
