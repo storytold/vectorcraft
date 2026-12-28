@@ -169,7 +169,14 @@ pub(crate) fn rows(app: &vectorcraft_ui_dialogs::VectorcraftApp, tool: &str) -> 
     }
     let mut params = shape_params(tool, &values, general_lengths(app), true);
     params.retain(|row| row.key != "preview");
+    // Short captions, so that the arc's two lengths fit on one line of a panel.
+    let axis = |text| Label::from(crate::i18n::tr_ctx(crate::i18n::current(), "axis", text));
     for row in &mut params {
+        match row.key.as_str() {
+            "lengthX" => row.label = axis("X Axis"),
+            "lengthY" => row.label = axis("Y Axis"),
+            _ => {}
+        }
         if let ParamKind::Int { default, .. } = row.kind {
             let (least, most) = if row.key == "anchors" { (2, 1000) } else { (0, 999) };
             row.kind = ParamKind::int(Some(least), Some(most), default);

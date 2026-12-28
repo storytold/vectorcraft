@@ -2549,7 +2549,7 @@ fn a_number_typed_for_a_drawing_tool_is_saved_before_the_canvas_takes_the_press(
         ("rectangularGrid", "Width", "width"),
         ("rectangularGrid", "Horizontal Dividers", "rows"),
         ("polarGrid", "Radial Dividers", "radial"),
-        ("arc", "Length X-Axis", "lengthX"),
+        ("arc", "X Axis", "lengthX"),
         ("lineSegment", "Length", "length"),
         ("lineSegment", "Angle", "angle"),
         ("ellipse", "Anchors", "anchors"),
@@ -2581,6 +2581,19 @@ fn a_negative_line_length_turns_the_angle() {
         assert_eq!(tool_option(&panel, "lineSegment", "angle").as_f64(), Some(210.0), "{text}");
     }
 
+    // Enter after a press on the canvas ends the edit the press saved, and does not turn the angle again.
+    let mut panel = tool_panel("lineSegment");
+    panel.app().run("tool.setOption", json!({"values": {"length": 80, "angle": 30}})).unwrap();
+    type_over(&mut panel, "Length", "-80");
+    commit_tool_draft(&mut panel.app());
+    panel.frame();
+    assert!(panel.app().ui.properties_panel.rows_saved_on_press.is_some());
+    assert!(panel.focused_role("Length", Role::SPIN_BUTTON));
+    panel.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(tool_option(&panel, "lineSegment", "length").as_f64(), Some(80.0));
+    assert_eq!(tool_option(&panel, "lineSegment", "angle").as_f64(), Some(210.0));
+
+    // Another option that changes in between keeps its new value.
     let mut panel = tool_panel("lineSegment");
     panel.app().run("tool.setOption", json!({"values": {"length": 80, "angle": 30}})).unwrap();
     type_over(&mut panel, "Length", "-80");
@@ -2588,7 +2601,6 @@ fn a_negative_line_length_turns_the_angle() {
     assert_eq!(tool_option(&panel, "lineSegment", "angle").as_f64(), Some(210.0));
     panel.app().run("tool.setOption", json!({"key": "fillLine", "value": true})).unwrap();
     panel.frame();
-    assert!(panel.app().ui.properties_panel.rows_saved_on_press.is_some());
     panel.key(Key::Enter, Modifiers::NONE);
     assert_eq!(tool_option(&panel, "lineSegment", "length").as_f64(), Some(80.0));
     assert_eq!(tool_option(&panel, "lineSegment", "angle").as_f64(), Some(210.0));
@@ -2642,6 +2654,30 @@ fn a_fraction_typed_for_the_flares_rays_is_saved_whole() {
     panel.type_text("12.4");
     commit_tool_draft(&mut panel.app());
     assert_eq!(tool_option(&panel, "flare", "rays"), json!(12), "{}", panel.app().ui.status);
+}
+
+/// Groups and fields that belong together share a line in a panel of the default width.
+#[test]
+fn paired_tool_options_stand_side_by_side() {
+    for (tool, pairs) in [
+        ("flare", vec![("Center", "Halo"), ("Rays", "Rings")]),
+        ("arc", vec![("X Axis", "Y Axis")]),
+        ("rectangularGrid", vec![("Width", "Height")]),
+        ("polarGrid", vec![("Width", "Height")]),
+    ] {
+        let mut app = new_app();
+        app.select_tool(tool);
+        let mut panel = Panel::new(app, |app, ui| {
+            ui.set_max_width(290.0);
+            show(app, ui);
+        });
+        panel.frame();
+        let at = |name: &str| *panel.painted(name).first().unwrap_or_else(|| panic!("{tool} shows {name}"));
+        for (first, second) in pairs {
+            assert!(at(second).left() > at(first).right(), "{tool}: {second} is to the right of {first}");
+            assert!((at(second).center().y - at(first).center().y).abs() < 2.0, "{tool}: {second} is on the line of {first}");
+        }
+    }
 }
 
 #[test]
