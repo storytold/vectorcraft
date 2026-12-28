@@ -23955,7 +23955,11 @@ GIF/JPEG comment, and in a JPEG also as an XMP packet, which `copyright` gives t
 keywords and rating, but not the created and modified dates (a packet over 65,504 bytes is left out with a warning); `convertToSrgb` marks PNGs as sRGB. `<stem>` is the name of `path` without its extension, or
 without `path` the document's title with the characters Windows does not allow in a file name as `-` and a `-` after
 a Windows device name. With slices (`slice.list`) each image slice becomes `images/<slice name>.<ext>`, with a `-`
-after a Windows device name such as `aux` (`slices: selected` writes the selected ones, `none` one image);
+after a Windows device name such as `aux`. `slices` is `all` (default), `user` (the user and object slices, without the
+auto slices that fill the rest), `selected` or `none` (one image). `user` is an error when the document has slices and
+no user or object slice is in the image, and so is `selected` when no selected slice is. Without a page, slices that
+are all No Image or HTML Text are an error too. The dialog's Slices list has All Slices, All User Slices and
+Selected Slices; it opens on All Slices when `none` is remembered.
 `output: html` adds
 `<stem>.html` placing them, with each slice's URL, target, alt text and status message, and No Image / HTML Text cells.
 Without `path` the files come back as `{name, dataBase64}`. As in the raster exports, `warnings` says when an image
