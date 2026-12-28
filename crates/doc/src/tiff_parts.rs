@@ -75,7 +75,8 @@ fn parts(source: Source<'_>) -> Result<Vec<u8>, Stop> {
         searched.push(directory.table.clone());
         searched.extend(directory.entries.iter().filter(|entry| SEARCHED.contains(&entry.tag)).map(|entry| entry.values.clone()));
     }
-    searched.push(0..end.min(16));
+    // A BigTIFF has a header of 16 bytes, and any other TIFF one of 8.
+    searched.push(0..tables.word as u64 * 2);
     if searched.iter().any(|span| span.end > end) {
         return Err(Stop::Whole);
     }
