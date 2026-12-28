@@ -627,9 +627,8 @@ impl ImportPdfDialog {
         let title = if self.s.place.is_some() { tl!("Place PDF") } else { tl!("Import PDF") };
         // The answer to an OK takes the place of the preview's reason.
         let refusal = self.held.refusal().map(|(reason, _)| reason.clone());
-        let why = self.preview_error().filter(|_| refusal.is_none()).map(crate::i18n::msg);
-        self.announce_reason(ui.ctx(), why.as_deref());
-        let reason = refusal.or_else(|| why.map(Label::from));
+        let refused = refusal.is_some();
+        let reason = refusal.or_else(|| self.preview_error().map(|why| Label::from(crate::i18n::msg(why))));
         let preview = self.preview.as_ref().and_then(|(revision, preview)| Some((*revision, preview.clone().ok()?)));
         let token = self.s.file.token;
         let waiting = self.held.is_waiting();
@@ -643,6 +642,9 @@ impl ImportPdfDialog {
                 pages_body(ui, s, preview.as_ref(), token, reason.as_ref());
                 true
             });
+        // A page picked in this frame has no reason yet.
+        let why = self.preview_error().filter(|_| !refused).map(crate::i18n::msg);
+        self.announce_reason(ui.ctx(), why.as_deref());
         if self.held.refusal().is_some_and(|(_, refused)| *refused != self.s) {
             self.held.clear_refusal();
         }
