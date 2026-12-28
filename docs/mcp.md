@@ -1846,6 +1846,7 @@ undo step:
 - What a patch sends is kept within the ranges a file's is: type values out of range are put back in it, and tags
   and opacity-mask art whose ids are missing or taken get ids of their own. Ruler guides in the art of a symbol or
   pattern are left out, as they are when a file is opened. A Mockup whose settings can't be used is an error.
+  The distortion of an image and the matched points of a blend are left out when they can't be used.
 
 Every patch names the document its client's copy came from: `uid`, `revision` and `identity`, as `document.inspect`
 returns them, and each patch's reply returns them for the next one. A patch from another document, or from before
