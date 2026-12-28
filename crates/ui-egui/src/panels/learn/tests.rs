@@ -103,15 +103,19 @@ fn learn_locate_tool_finds_a_toolbar_that_shift_tab_leaves() {
     }
 }
 
-/// Floating windows stay hidden while a panel's flyout is open, so the flyout closes for a tool on a strip.
+/// Floating windows stay hidden while a panel's flyout is open, so the flyout closes for a tool on a strip or on a
+/// floating Tools panel.
 #[test]
-fn learn_locate_tool_closes_a_flyout_that_hides_the_strip() {
+fn learn_locate_tool_closes_a_flyout_that_hides_the_toolbar() {
     let mut app = app();
     app.run("file.new", json!({})).unwrap();
     app.run("window.floatTools", json!({"tool": "pen"})).unwrap();
-    app.ui.open_panel = Some("color".into());
-    assert_eq!(app.run("learn.locateTool", json!({"tool": "addAnchor"})).unwrap()["location"], "strip");
-    assert_eq!(app.ui.open_panel, None);
+    app.run("window.panel.float", json!({"panel": crate::toolbar::TOOLS, "x": 200, "y": 200})).unwrap();
+    for (tool, location) in [("addAnchor", "strip"), ("gradient", "toolbar")] {
+        app.ui.open_panel = Some("color".into());
+        assert_eq!(app.run("learn.locateTool", json!({"tool": tool})).unwrap()["location"], location);
+        assert_eq!(app.ui.open_panel, None, "{tool}");
+    }
 }
 
 /// With the toolbars hidden by Presentation Mode or by Tab, nothing can be marked: the reply says

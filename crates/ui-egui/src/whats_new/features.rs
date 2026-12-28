@@ -141,11 +141,13 @@ const FIRST: &[Feature] = &[
         name: tl_later!("Turn Your Drawings into a Font"),
         #[cfg(not(target_arch = "wasm32"))]
         line: tl_later!(
-            "Select the letters you drew and add them all to a font in one step. Create Font also spaces and kerns the font, and installs it."
+            "Select the letters you drew, set the character for each, and add them all to a font. Create Font also spaces and kerns the font, and installs it."
         ),
         // The web build cannot install a font.
         #[cfg(target_arch = "wasm32")]
-        line: tl_later!("Select the letters you drew and add them all to a font in one step. Create Font also spaces and kerns the font."),
+        line: tl_later!(
+            "Select the letters you drew, set the character for each, and add them all to a font. Create Font also spaces and kerns the font."
+        ),
         pictures: pictures!("drawn-font"),
         shows: Shows::CreateFont(SettingsTab::Glyphs),
         ..FEATURE
@@ -346,7 +348,7 @@ const EVERYDAY: &[Feature] = &[
         id: "0.28.getWorkBack",
         name: tl_later!("Get Your Work Back"),
         line: tl_later!(
-            "File › Reopen Closed Document brings back a document with its undo steps and unsaved changes. Bookmark a state in the History panel to go back to it later."
+            "File › Reopen Closed Document › Last Closed brings back a document with its undo steps and unsaved changes. Bookmark a state in the History panel to go back to it later."
         ),
         pictures: pictures!("reopen-closed"),
         shows: Shows::MenuRow(closed_docs::LAST),
@@ -437,7 +439,7 @@ const FILES: &[Feature] = &[
         id: "0.28.modelExport",
         name: tl_later!("3D Models for Other Apps"),
         line: tl_later!(
-            "Export 3D Object puts the 3D objects you select in the Asset Export panel, which writes glTF, USDZ, USDA and OBJ files with your materials."
+            "Export 3D Object puts the 3D objects you select in the Asset Export panel, which writes glTF, USDZ, USDA and OBJ files. A file has the parts of your materials that its format supports."
         ),
         pictures: pictures!("model-export"),
         shows: Shows::Panel(panels::three_d::ID),

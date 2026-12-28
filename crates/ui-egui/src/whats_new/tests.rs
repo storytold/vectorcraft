@@ -25,7 +25,8 @@ fn list_of(mut app: VectorcraftApp) -> Panel {
     crate::i18n::set_current(Lang::EN);
     app.run(COMMAND, json!({})).expect("the command opens the list");
     let mut panel = Panel::new(app, show);
-    panel.exact_window(vec2(900.0, 1600.0));
+    // Tall enough for the entry of GUIDES to show without scrolling.
+    panel.exact_window(vec2(900.0, 2400.0));
     for _ in 0..4 {
         panel.frame();
     }
@@ -170,7 +171,7 @@ fn the_entries_are_of_what_the_window_offers() {
 #[test]
 fn show_me_closes_the_list_and_opens_the_feature() {
     let mut panel = list_of(app());
-    panel.click("Show Me: Repeater Hex Grid");
+    panel.click("Show Me: Repeater");
     let app = panel.app();
     assert!(!app.whats_new.open, "the list is out of the way");
     assert!(panel_docking::visible(&app, panels::repeater::ID));

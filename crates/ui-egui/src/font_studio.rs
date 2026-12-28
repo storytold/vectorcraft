@@ -51,7 +51,9 @@ mod preview_well;
 mod vertical_writing;
 mod window;
 
-pub(crate) use window::{Tab as SettingsTab, View};
+/// The tabs of Create Font, which [`open_at`] opens.
+pub(crate) use window::Tab as SettingsTab;
+pub(crate) use window::View;
 
 /// Opens Create Font on `tab`.
 pub(crate) fn open_at(app: &mut VectorcraftApp, tab: SettingsTab) {
