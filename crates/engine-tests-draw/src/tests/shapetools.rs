@@ -567,7 +567,8 @@ fn played_drawing_and_move(select_new: bool, draw: fn(&mut Session)) -> Vec<Rect
 /// off as they do with it on (#16012).
 #[test]
 fn action_studio_plays_a_drawing_alike_with_select_newly_drawn_objects_on_and_off() {
-    let draws: [(&str, fn(&mut Session)); _] = [
+    type Draw = (&'static str, fn(&mut Session));
+    let draws: [Draw; _] = [
         ("a drag", |s| {
             s.select_tool("rectangle", view()).unwrap();
             gesture(s, NONE, &[(PointerKind::Down, 100.0, 100.0), (PointerKind::Drag, 200.0, 180.0), (PointerKind::Up, 200.0, 180.0)]);
