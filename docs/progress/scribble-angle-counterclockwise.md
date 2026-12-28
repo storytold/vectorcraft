@@ -15,6 +15,8 @@ Tests
 - `crates/doc/src/scribble.rs`: `angles_are_read_as_the_effect_reads_them`, `documents_before_version_5_are_turned_and_turned_back`, `style_libraries_before_version_4_are_turned`
 - `crates/format/src/lib.rs`: `scribble_angles_follow_the_document_version`
 - `crates/engine-tests-paint/src/cmd/effectcmd/tests.rs`: `an_angle_given_clockwise_is_turned_for_a_scribble_only`
-- `crates/ui-egui/src/panels/actions/scribble.rs`: `an_action_set_from_before_keeps_its_lines`, `a_saved_action_set_reads_back_with_its_angles`, `preferences_keep_the_angles_and_read_those_from_before`
+- `crates/engine-tests-paint/src/tests/effectedit.rs`: `a_batch_checks_scribble_angle_before_saving`
+- `crates/eps-read/src/import/ai/style/tests.rs`: `a_scribble_reads_its_settings`
+- `crates/ui-egui/src/panels/actions/scribble.rs`: `an_action_set_from_before_keeps_its_lines`, `a_saved_action_set_reads_back_with_its_angles`, `scribble_angles_in_batch_previews_and_nested_actions_turn_both_ways`, `preferences_keep_the_angles_and_read_those_from_before`
 
 Headline numbers unchanged.

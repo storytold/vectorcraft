@@ -468,8 +468,8 @@ fn a_scribble_reads_its_settings() {
         near(&scribble.params, key, v);
     }
     assert!(style.simple);
-    // Half a turn either way is the end the effect's range has.
-    for (file, want) in [("0", "0.0"), ("180", "180.0"), ("-180", "180.0")] {
+    // Angles wrap into the stored range, which includes 180 and excludes -180.
+    for (file, want) in [("0", "0.0"), ("180", "180.0"), ("-180", "180.0"), ("270", "-90.0")] {
         let keys = SCRIBBLE_KEYS.replace("67 /Real (Angle)", &format!("{file} /Real (Angle)"));
         let style = effect_style("Adobe Scribble Fill", &keys);
         assert_eq!(only_effect(&style).params["angle"].to_string(), want, "{file}");

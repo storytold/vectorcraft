@@ -24,7 +24,9 @@ const COUNTERCLOCKWISE: &str = "counterclockwise";
 /// Whether a step goes to a file or the preferences, or comes from there.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Way {
+    /// Converts a step to the form written to a file or the preferences.
     Save,
+    /// Converts a saved step to the form the app plays.
     Read,
 }
 
@@ -39,8 +41,7 @@ fn applies_scribble(command: &str, params: &Value) -> bool {
 
 /// Whether an `effect.setParams` step supplies an angle. The command turns it only for a Scribble.
 fn edits_angle(command: &str, params: &Value) -> bool {
-    command == "effect.setParams"
-        && params.get("params").and_then(Value::as_object).is_some_and(|given| given.contains_key("angle"))
+    command == "effect.setParams" && params.get("params").and_then(Value::as_object).is_some_and(|given| given.contains_key("angle"))
 }
 
 fn runs_steps(command: &str) -> bool {
@@ -210,6 +211,24 @@ mod tests {
             let added = files::write_set("New", &[action(&more)]).len() - saved.len();
             assert_eq!(added, files::step_bytes(command, params), "{command} {params}");
         }
+    }
+
+    #[test]
+    fn scribble_angles_in_batch_previews_and_nested_actions_turn_both_ways() {
+        let scribble = |angle| json!({"command": "effect.apply", "params": {"effect": SCRIBBLE, "params": {"angle": angle}}});
+        let steps = json!([
+            {"command": "command.batch", "params": {"discard": true, "commands": [{"command": "select.all"}], "preview": scribble(45)}},
+            {"command": "command.batch", "params": {"commands": [
+                {"command": "action.batch", "params": {"commands": [scribble(60)]}}
+            ]}},
+        ]);
+        let file = json!({"format": "vcactions", "version": 1, "name": "Old", "actions": [{"name": "Hatch", "steps": steps}]});
+        let actions = read(&file.to_string());
+        let steps_in_app = &actions[0].steps;
+        assert_eq!(steps_in_app[0].params["preview"]["params"]["params"]["angle"], json!(-45));
+        assert_eq!(steps_in_app[1].params["commands"][0]["params"]["commands"][0]["params"]["params"]["angle"], json!(-60));
+        let saved: Value = serde_json::from_str(&files::write_set("Old", &actions)).unwrap();
+        assert_eq!(saved["actions"][0]["steps"], steps);
     }
 
     /// The preferences hold the steps as the files do, in the current file and in the older one.

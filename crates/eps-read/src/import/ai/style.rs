@@ -1705,9 +1705,9 @@ fn stylize(f: &Filter) -> Option<Option<(&'static str, serde_json::Value)>> {
         ROUND_CORNERS => {
             s.only(&["radius"], &[]).then(|| s.real("radius", 0.0..=1e4)).flatten().map(|r| ("stylize.roundCorners", json!({"radius": r})))
         }
-        // `Angle` in degrees, counterclockwise as the effect counts it (at 30 the drawn look's lines
-        // rise to the right), half a turn as the 180 the effect stores; widths, spacings and
-        // overlaps in points; `Scribbliness` (Curviness) and `ScribbleVariation` as fractions. The
+        // `Angle` is in degrees, counterclockwise as the effect counts it (at 30 the drawn look's lines
+        // rise to the right), and wraps into the effect's stored range. Widths, spacings, and overlaps
+        // are in points. `Scribbliness` (Curviness) and `ScribbleVariation` are fractions. The
         // catalog's Scribble has no color, so a Scribble with `sclr` keeps the drawn look.
         SCRIBBLE => (|| {
             let keys =
@@ -1715,7 +1715,7 @@ fn stylize(f: &Filter) -> Option<Option<(&'static str, serde_json::Value)>> {
             s.only(&keys, &[]).then_some(())?;
             let angle = s.real("Angle", -360.0..=360.0)?;
             let params = json!({
-                "angle": if angle == -180.0 { 180.0 } else { angle },
+                "angle": angle,
                 "overlap": s.real("EdgeOverlap", -1000.0..=1000.0)?,
                 "overlapVariation": s.real("EdgeOverlapVariation", 0.0..=100.0)?,
                 "strokeWidth": s.real("StrokeWidth", 0.01..=1000.0)?,
@@ -1724,7 +1724,7 @@ fn stylize(f: &Filter) -> Option<Option<(&'static str, serde_json::Value)>> {
                 "spacing": s.real("Spacing", 0.1..=1000.0)?,
                 "spacingVariation": s.real("SpacingVariation", 0.0..=100.0)?,
             });
-            Some(("stylize.scribble", params))
+            Some(("stylize.scribble", vectorcraft_effects::upgrade_params("stylize.scribble", &params)))
         })(),
         _ => return None,
     })

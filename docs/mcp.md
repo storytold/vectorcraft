@@ -11210,8 +11210,9 @@ already walks Image Trace. Short agent entry points:
   instead of playing the excluded steps or failing at a stop, a Select Object step, a Select Path step or a View menu
   step; other files use version 1, and earlier files still load. A step that applies a Scribble holds its `angle` clockwise in
   the file, as earlier versions play it, and loading and saving negate it: a step recorded with `angle` 30 is saved with
-  -30. An `effect.setParams` step with an `angle` is saved with `scribbleAngle: "counterclockwise"`;
-  one saved without `scribbleAngle` loads with `scribbleAngle: "clockwise"`. A file with another `format` or a `version` other than
+  -30. An `effect.setParams` step with an `angle` and no `scribbleAngle` loads with `scribbleAngle: "clockwise"`.
+  Saving a step loaded as clockwise omits `scribbleAngle` again and keeps its angle number unchanged. Other
+  `effect.setParams` steps with an `angle` are saved with `scribbleAngle: "counterclockwise"`. A file with another `format` or a `version` other than
   1 to 12, a stop whose message is not text or whose `allowContinue` is not true or false, a Select Object step whose params `ui.action.insertSelectObject` would refuse, a View menu step whose params are not an object, a Window menu step whose params are neither an object, null nor left out (null and left out play as `{}`), a file larger than 8 MiB, one with more than 1,000 actions and one with an action of more than 10,000 steps are
   refused, and no set is added. So is a file whose set `ui.actionSet.save` would write larger than 8 MiB (a file with
   less white space, a set name that gets a number, or an `.aia` set), with the error `the action set would be larger

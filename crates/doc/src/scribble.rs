@@ -52,9 +52,8 @@ pub(crate) fn turn_library(lib: &mut StyleLibrary) {
 }
 
 impl Document {
-    /// A document before version 5: negate each Scribble angle, which turned clockwise. Call it
-    /// before [`Document::migrate_halftone_radii`], which brings the document to today's version;
-    /// this leaves the version as it is.
+    /// Negate the clockwise Scribble angles in a document before version 5. This leaves the version
+    /// as it is. The caller sets the version after all conversions, as the file reader does.
     pub fn migrate_scribble_angles(&mut self) {
         if self.version < COUNTERCLOCKWISE_SINCE {
             self.each_effect(SCRIBBLE, &mut |e| turn_params(&mut e.params));
@@ -75,8 +74,10 @@ impl Document {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
-    use crate::{Appearance, Effect, GraphicStyle, Node};
+    use crate::{Appearance, Effect, GraphicStyle, Node, NodeId, PatternDef};
 
     fn scribble(params: Value) -> Effect {
         Effect { id: SCRIBBLE.into(), params, visible: true }
@@ -135,14 +136,29 @@ mod tests {
     fn style_libraries_before_version_4_are_turned() {
         let mut look = Appearance::default_art();
         look.effects = vec![scribble(json!({"angle": 45.0}))];
-        let lib = StyleLibrary { styles: vec![GraphicStyle::new("G", look)], ..Default::default() };
+        let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
+        let tile = Arc::new(Node::path(NodeId(1), square, look.clone()));
+        let brush = json!({"name": "B", "type": "art", "art": {"appearance": look}});
+        let lib = StyleLibrary {
+            styles: vec![GraphicStyle::new("G", look)],
+            patterns: vec![PatternDef::new("P", vec![tile])],
+            brushes: vec![brush],
+            ..Default::default()
+        };
         let text = crate::style_libs::write(&lib);
-        let angle = |text: &str| crate::style_libs::read(text, "L").unwrap().styles[0].appearance.effects[0].params[ANGLE].as_f64();
-        assert_eq!(angle(&text), Some(45.0));
+        let angles = |text: &str| {
+            let lib = crate::style_libs::read(text, "L").unwrap();
+            [
+                lib.styles[0].appearance.effects[0].params[ANGLE].as_f64(),
+                lib.patterns[0].art[0].appearance.effects[0].params[ANGLE].as_f64(),
+                lib.brushes[0]["art"]["appearance"]["effects"][0]["params"][ANGLE].as_f64(),
+            ]
+        };
+        assert_eq!(angles(&text), [Some(45.0); 3]);
         for version in 1..4 {
             let mut old: Value = serde_json::from_str(&text).unwrap();
             old["version"] = version.into();
-            assert_eq!(angle(&old.to_string()), Some(-45.0), "version {version}");
+            assert_eq!(angles(&old.to_string()), [Some(-45.0); 3], "version {version}");
         }
     }
 }

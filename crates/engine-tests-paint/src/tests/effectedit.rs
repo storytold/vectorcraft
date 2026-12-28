@@ -261,6 +261,21 @@ fn a_batch_checks_default_on_art_before_running_its_first_step() {
     }
 }
 
+#[test]
+fn a_batch_checks_scribble_angle_before_saving() {
+    let dir = vectorcraft_testkit::TempDir::new("batch-scribble-angle");
+    let path = dir.join("scribble.vectorcraft");
+    let (mut s, id) = session_with_rect();
+    run(&mut s, "effect.apply", json!({"effect": "stylize.scribble", "ids": [id.0], "item": null}));
+    let batch = json!({"commands": [
+        {"command": "file.saveAs", "params": {"path": path, "modified": 2_000_000_100}},
+        {"command": "effect.setParams", "params": {"index": 0, "ids": [id.0], "item": null, "params": {"angle": 45}, "scribbleAngle": "left"}}
+    ]});
+    let err = s.execute("command.batch", &batch).unwrap_err().to_string();
+    assert!(err.contains("effect.setParams") && err.contains("`scribbleAngle` must be counterclockwise or clockwise"), "{err}");
+    assert!(!path.exists());
+}
+
 /// An effect with `onArt` on that moves or is copied to a fill or stroke loses the option there, and
 /// moving it back leaves it off. The original of a copy keeps it.
 #[test]

@@ -509,6 +509,12 @@ fn an_angle_given_clockwise_is_turned_for_a_scribble_only() {
     let step = json!({"index": 0, "params": {"angle": null}, "ids": [id.0], "item": null, "scribbleAngle": "clockwise"});
     s.replay("effect.setParams", &step).unwrap();
     assert_eq!(node(&s, id).appearance.effects[0].params["angle"].as_f64(), Some(-30.0));
+
+    let step = json!({"index": 0, "params": {"spacing": 9}, "ids": [id.0], "item": null, "scribbleAngle": "clockwise"});
+    s.replay("effect.setParams", &step).unwrap();
+    let scribble = &node(&s, id).appearance.effects[0];
+    assert_eq!(scribble.params["spacing"].as_f64(), Some(9.0));
+    assert_eq!(scribble.params["angle"].as_f64(), Some(-30.0));
 }
 
 fn effects_for_test(s: &Session, id: NodeId) -> vectorcraft_doc::Node {

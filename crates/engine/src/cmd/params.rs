@@ -1132,6 +1132,18 @@ pub fn check_params(id: &str, params: &Value) -> Result<()> {
     check_params_in(id, params, false)
 }
 
+/// Whether the `effect.setParams` angle is clockwise. A missing or null word uses the default.
+pub(crate) fn scribble_angle_is_clockwise(id: &str, params: &Value) -> Result<bool> {
+    match params.get("scribbleAngle") {
+        None | Some(Value::Null) => Ok(false),
+        Some(way) => match way.as_str() {
+            Some("clockwise") => Ok(true),
+            Some("counterclockwise") => Ok(false),
+            _ => Err(bad(id, "`scribbleAngle` must be counterclockwise or clockwise")),
+        },
+    }
+}
+
 /// Check each step of a top-level batch and each basic shape in a bounded drawing trail.
 fn check_params_in(id: &str, params: &Value, in_batch: bool) -> Result<()> {
     let Some(spec) = find_command(id) else {
@@ -1144,6 +1156,8 @@ fn check_params_in(id: &str, params: &Value, in_batch: bool) -> Result<()> {
         if let (Some(effect), Some(given)) = (super::effectcmd::requested_effect(params), params.get("params")) {
             check_effect_params(id, effect, given)?;
         }
+    } else if id == "effect.setParams" {
+        scribble_angle_is_clockwise(id, params)?;
     }
     check_export_options(id, params)?;
     // Ungroup's switch is checked before `ids` selects anything and before a batch's first step.

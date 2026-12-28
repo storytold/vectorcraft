@@ -1095,15 +1095,7 @@ pub(crate) fn set_params(s: &mut Session, p: &Value) -> Result<Value> {
 /// clockwise; None when there is no angle to turn. A null one, which a saved step may give, draws as
 /// the default angle did.
 fn clockwise_scribble_params(p: &Value, params: &Value, cmd: &str) -> Result<Option<Value>> {
-    let clockwise = match p.get("scribbleAngle") {
-        None | Some(Value::Null) => false,
-        Some(way) => match way.as_str() {
-            Some("clockwise") => true,
-            Some("counterclockwise") => false,
-            _ => return Err(bad(cmd, "`scribbleAngle` must be counterclockwise or clockwise")),
-        },
-    };
-    if !clockwise || params.get("angle").is_none() {
+    if !super::params::scribble_angle_is_clockwise(cmd, p)? || params.get("angle").is_none() {
         return Ok(None);
     }
     let mut turned = params.clone();
