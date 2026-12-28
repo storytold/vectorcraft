@@ -231,6 +231,8 @@ struct LiveInstances<'a> {
     leave_reshaped: bool,
     /// Whether directly repeated symbols of a placed Grid may be outlined in the file's frame.
     grid_sources: bool,
+    /// Objects made for Grid candidates whose outlines were discarded. They have their own allowance.
+    discarded_grid_nodes: Cell<u64>,
     /// The art is a placed tile of a pattern: its instances are cut before the tile is placed.
     tile: Option<Tile>,
     /// The transform that the patterns and unlinked masks of the art given in a tile move by
@@ -271,6 +273,7 @@ impl<'a> LiveInstances<'a> {
             given: Cell::new(0),
             leave_reshaped: false,
             grid_sources: false,
+            discarded_grid_nodes: Cell::new(0),
             tile: None,
             frame: Cell::new(Affine::IDENTITY),
             refused: RefCell::default(),
@@ -358,10 +361,14 @@ impl<'a> LiveInstances<'a> {
             *n = art;
         } else if self.grid_sources
             && !stays
+            && self.nodes.left() > 0
+            && self.discarded_grid_nodes.get() < crate::SYMBOL_ART_MAX_NODES
             && !n.appearance.effects.iter().any(|e| e.visible)
             && let NodeKind::Repeat(r) = &mut n.kind
             && matches!(r.kind, vectorcraft_doc::RepeatKind::Grid { flip_rows: false, flip_cols: false, .. })
         {
+            let before = self.nodes.left();
+            let given = self.given.get();
             let mut outlined = r.clone();
             for c in &mut outlined.source {
                 if matches!(&c.kind, NodeKind::SymbolInstance { xf, .. } if keeps_axes(*xf)) {
@@ -372,6 +379,11 @@ impl<'a> LiveInstances<'a> {
             // Keep the live source if that would change the placements retained by the Grid.
             if [None, Some(self.doc)].into_iter().all(|doc| r.instances(doc) == outlined.instances(doc)) {
                 r.source = outlined.source;
+            } else {
+                let discarded = before.saturating_sub(self.nodes.left());
+                self.discarded_grid_nodes.set(self.discarded_grid_nodes.get().saturating_add(discarded));
+                self.nodes.restart_with(before);
+                self.given.set(given);
             }
         } else if !vectorcraft_doc::live::is_live(n) && !stays {
             let clip = n.clipping_path_index();
@@ -1435,12 +1447,15 @@ mod mask_tests {
         (*rows, *cols) = (500, 500);
         let mut grid = Node::new(NodeId(52), NodeKind::Repeat(spec));
         let live = LiveInstances { grid_sources: true, ..LiveInstances::new(&doc, HashSet::from(["Badge".to_owned()])) };
+        live.nodes.restart_with(128);
 
         live.outline_in(&mut grid, &mut Vec::new(), 0, false);
 
         let NodeKind::Repeat(spec) = &grid.kind else { panic!("a grid") };
         assert!(holds_instance(&spec.repeated()[0]));
         assert_eq!(spec.instances(Some(&doc)), 250_000);
+        assert!(live.discarded_grid_nodes.get() > 0);
+        assert_eq!(live.nodes.left(), 128);
     }
 
     /// Three squares, each with an unlinked opacity mask that shows `art`.
