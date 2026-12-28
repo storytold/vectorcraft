@@ -110,6 +110,7 @@ mod panel_drag;
 pub mod panels;
 pub mod place;
 pub mod placing;
+mod plugin_icons;
 pub mod plugin_runs;
 pub mod prefs_dialog;
 mod preset_keys {

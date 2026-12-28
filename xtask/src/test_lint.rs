@@ -274,6 +274,9 @@
 //! `dropped-refusal` also reads code that ships: a click in the desktop app that drops the error of the
 //! command it runs, so nothing tells the user why no dialog opens ([`dropped_refusal`]).
 //!
+//! `random-source` also reads code that ships: a key, a salt, a token or a hash made from the time or the
+//! process id, and a read of the system's random numbers whose error is dropped ([`random_source`]).
+//!
 //! One rule reads all the code at every run, and fails on every hit:
 //! - `shared-method`: code that does by itself what a shared method does, from a table of the methods, the
 //!   calls that go around each one and the functions that keep such a call ([`shared_method`]).
@@ -363,6 +366,7 @@ mod parallel;
 mod path_word;
 mod plugin_time;
 mod private_guides;
+mod random_source;
 mod reach;
 mod refused_boolean;
 mod render_origin;
@@ -516,6 +520,7 @@ pub enum Rule {
     CopiedFile,
     ThreadSpawn,
     DroppedRefusal,
+    RandomSource,
 }
 
 impl Rule {
@@ -600,6 +605,7 @@ impl Rule {
         Rule::CopiedFile,
         Rule::ThreadSpawn,
         Rule::DroppedRefusal,
+        Rule::RandomSource,
     ];
 
     pub fn id(self) -> &'static str {
@@ -684,6 +690,7 @@ impl Rule {
             Rule::CopiedFile => "copied-file",
             Rule::ThreadSpawn => "thread-spawn",
             Rule::DroppedRefusal => "dropped-refusal",
+            Rule::RandomSource => "random-source",
         }
     }
 
@@ -883,6 +890,9 @@ impl Rule {
             Rule::DroppedRefusal => {
                 "run the command with `crate::panels::run_or_report(app, id, params)`, or show the error with `if let Err(e) = … { app.status(e); }`: otherwise the click does nothing and nothing says why"
             }
+            Rule::RandomSource => {
+                "take the value from `getrandom::fill` or `getrandom::u64`, and give the caller the error when the system has no random numbers"
+            }
         }
     }
 
@@ -982,10 +992,10 @@ fn route_gate_changed(
 /// Whether `hit` is a slow loop, a copied file or a thread start, which also counts on an unchanged line
 /// when the lint did not report it at the base: only test builds had the code, in a module file or in an
 /// inline module, an allow comment left it out, a parameter that is copied had another type, or an
-/// import gave the name of the start to other code. The same holds for the hits of `refused-boolean`,
-/// which reads the code that ships too.
+/// import gave the name of the start to other code. The same holds for the hits of `refused-boolean` and
+/// `random-source`, which read the code that ships too.
 fn counts_unchanged(hit: &Hit) -> bool {
-    matches!(hit.rule, Rule::NameScanInLoop | Rule::PairedSearch | Rule::RefusedBoolean | Rule::CopiedFile | Rule::ThreadSpawn)
+    matches!(hit.rule, Rule::NameScanInLoop | Rule::PairedSearch | Rule::RefusedBoolean | Rule::CopiedFile | Rule::ThreadSpawn | Rule::RandomSource)
 }
 
 /// The place of a hit at the base.
@@ -3668,6 +3678,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(copied_file::hits(&file, inherited_cfgs));
     hits.extend(thread_spawn::hits(&file, inherited_cfgs));
     hits.extend(dropped_refusal::hits(&file, inherited_cfgs));
+    hits.extend(random_source::hits(&file, inherited_cfgs));
     hits.retain(|h| {
         let first = if h.rule == Rule::AllUnguarded { h.line } else { h.first };
         !is_allowed(&allows, h.rule, first, h.line)

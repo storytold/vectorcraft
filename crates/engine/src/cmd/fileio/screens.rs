@@ -1297,6 +1297,9 @@ fn board_document(item: &Item, grown: bool) -> Document {
 pub(crate) fn export(s: &mut Session, p: &Value, asked: &Value) -> Result<Value> {
     check_passwords(p)?;
     switch_or(asked, "acknowledgeLoss", false, C)?;
+    if asked.get("openLocation").is_some_and(|v| !v.is_boolean() && !v.is_null()) {
+        return Err(bad(C, "`openLocation` is true or false"));
+    }
     let unused = unused_option_notes(asked, p);
     let o = ScreenParams::of(p)?;
     let rows = rows_of(s, p, o.preset.as_deref())?;

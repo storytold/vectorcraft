@@ -1848,6 +1848,8 @@ Every patch names the document its client's copy came from: `uid`, `revision` an
 returns them, and each patch's reply returns them for the next one. A patch from another document, or from before
 File › Revert, is refused; so is one from an older revision (after an edit or a selection change of the user's), unless
 it carries `keep`.
+When the system gives no random numbers, `document.inspect` returns `identity: null` and new patches are refused.
+Action playback skips the identity check for patches.
 
 `keep` names what changed in the document since the client read it, which the patch leaves out. The reply's `skipped`
 lists the objects left out and the parents whose order was, `skippedPatterns` and `skippedSymbols` the names of those, and
@@ -22647,8 +22649,8 @@ The UI commands `links.editOriginal` and
 `links.reveal` open the linked file in its app or show it in its folder (desktop). Both use the file where the
 Links panel found it, for example by name in the document's folder, and return its place as `path`; a stored path that
 is not followed is never opened. Edit Original is unavailable for missing links.
-Relink the file to make the action available. Edit Original runs only from the app's window,
-except for a placed document, which opens in a tab. With the preference `editOriginalSystemDefaults` (Preferences ›
+Relink the file to make the action available. Both run only from the app's window, except Edit Original of
+a placed document, which opens in a tab. The same goes for `file.reveal`, which shows the document's own file in its folder. With the preference `editOriginalSystemDefaults` (Preferences ›
 File Handling › Use System Defaults for Edit Original, on by default) off, Edit Original opens a raster image in the app
 that made it, PhotoCraft, where it is installed, and anything else in the system's default app (#5236).
 The UI command `links.copyInfo {ids?}` (the panel menu's Copy Info) copies the file names of images and placed
@@ -24239,7 +24241,8 @@ format row of the document's export settings, the ones Export for Screens rememb
 those shared settings (not an undo step); its `subfolders: true` sets Export for Screens' Folders to a folder per row,
 and `subfolders: false` sets a folder per row (without `exportPreset`, also a folder per format or item) back to All
 in One Folder. Its `openLocation: true|false`
-is Open Location after Export, kept in `document.exportSettings` (not in presets). The panel menu's Create Sub-folders and
+is Open Location after Export, kept in `document.exportSettings` (not in presets). The file manager opens only for an
+export that a person asks for, not for one that a control or MCP request asks for. The panel menu's Create Sub-folders and
 Open Location after Export run these two (sub-folders sort the pictures; `assets.export3D` writes mesh files in the
 folder itself), and its Format Settings… opens Export for Screens on the first row's format
 settings (it is off when the panel would export 3D assets alone). `document.exportForScreens {assets: [id…]}` does the
@@ -28807,7 +28810,8 @@ number-only rows retain their behavior. A panel that requires sliders declares `
 See [Panel controls](plugins.md#panels) for the bounds and typing policy. No new permission or command authority is
 granted by the slider. A tool plug-in, whose manifest declares `api: 8`
 ([plug-ins](plugins.md#tools)), adds the tool its `plugin.list` entry names in `tool`, `plugin.<id>`, which
-`ui.tool.list` lists in its last group: `select_tool` chooses it, `tool.setOption {key: "params", value: {…}}` sets its
+`ui.tool.list` lists in its last group, with that id as its `icon` when the plug-in
+[draws its icon itself](plugins.md#a-tools-own-icon): `select_tool` chooses it, `tool.setOption {key: "params", value: {…}}` sets its
 parameters, keeping the ones not named, and `pointer_gesture` draws with it. A `move` event reaches a tool whose
 manifest declares `api: 10` and lists `ui.hover` ([hover events](plugins.md#hover-events-api-level-10)). At `api: 10` a gesture may also transform the whole selection,
 as `object.transform` does ([transforming the selection](plugins.md#transforming-the-selection-api-level-10)). What a
@@ -31925,7 +31929,8 @@ leaves the draft valid when the projected SVG stays the same. Undo, Redo, Revert
 when the SVG looks identical. Refresh reloads the canvas version.
 
 `document.svgSource` returns `{uid, revision, identity, source}`. `document.editSvgSource` accepts the same keys with edited
-source and applies supported changes in one undo step. Use the `data-vc-source-node` markers as supplied so the
+source and applies supported changes in one undo step. Both commands return an error when the system gives no random numbers.
+Use the `data-vc-source-node` markers as supplied so the
 editor can identify the original objects. Every draft must carry the current drawing's `identity`. To submit an
 older revision, also include the original source as `baseSource`. It must exactly match the current projection. New IDs can be up to
 256 bytes and start with an ASCII letter or underscore. The remaining characters can be ASCII letters, digits,
