@@ -25,8 +25,8 @@ pub(super) const CANCELED: &str = "the reading was canceled";
 
 /// How far the first pass, the pass for the texts of leaders and the one that draws the entities bring
 /// the progress ([`super::STEPS`]).
-const READ: u64 = 700;
-const TEXTS: u64 = 800;
+pub(super) const READ: u64 = 700;
+pub(super) const TEXTS: u64 = 800;
 
 /// How much of a drawing is in memory at a time.
 #[derive(Clone, Copy, Debug)]

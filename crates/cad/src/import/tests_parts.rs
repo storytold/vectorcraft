@@ -198,3 +198,41 @@ fn a_read_in_batches_reports_its_progress_and_stops_when_it_is_canceled() {
     assert_eq!(read, Err(parts::CANCELED.to_string()));
     assert_eq!(seen.borrow().len(), 1, "stopped at its first step");
 }
+
+#[test]
+fn a_read_can_be_canceled_during_either_later_pass() {
+    let mut entities = vec![(0, "LEADER"), (8, "0"), (340, "B7"), (10, "0"), (20, "0"), (10, "9"), (20, "9")];
+    entities.extend([(0, "MTEXT"), (5, "B7"), (8, "0"), (10, "9"), (20, "9"), (40, "5"), (1, "Note")]);
+    entities.extend(LINE.repeat(50));
+    let bytes = file(&[("ENTITIES", &entities)]);
+    let source = Source::Borrowed(&bytes);
+    let size = source.len();
+    for (from, to) in [(parts::READ, parts::TEXTS), (parts::TEXTS, STEPS)] {
+        let start = size * from / STEPS;
+        let end = size * to / STEPS;
+        let token = CancelToken::new();
+        let cancel = token.clone();
+        let sink: ProgressSink = Rc::new(move |done, total, what| {
+            if what == READ_STEP && total == size && start < done && done < end {
+                cancel.cancel();
+            }
+        });
+        let result = scope(&token, Some(sink), || import_impl(source, &ImportOptions::default(), &Xrefs::none(), false, NO_ROOM));
+        assert!(token.is_cancelled(), "no progress inside pass {from}..{to}");
+        assert_eq!(result.err().as_deref(), Some(parts::CANCELED), "pass {from}..{to}");
+    }
+}
+
+#[test]
+fn a_read_can_be_canceled_at_its_final_report() {
+    let bytes = lines(3);
+    let token = CancelToken::new();
+    let cancel = token.clone();
+    let sink: ProgressSink = Rc::new(move |done, total, what| {
+        if what == READ_STEP && done == total {
+            cancel.cancel();
+        }
+    });
+    let result = scope(&token, Some(sink), || import(&bytes, &ImportOptions::default()));
+    assert_eq!(result.err().as_deref(), Some(parts::CANCELED));
+}

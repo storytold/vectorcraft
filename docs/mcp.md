@@ -22301,7 +22301,8 @@ place (see CGM import) but can't be written.
 places one as a group. Both take `dxf: {layout, unit, scale, fit, fitTo, scaleLineweights, center, mergeLayers, xrefPaths}`
 (all optional). `document.open` without `dxf` and `document.dxfInfo` read a drawing given by `path` in parts: its header,
 tables, objects and blocks are kept in memory, and entities that take more than about 256 MB are read a batch at a time.
-Both can be canceled while they read. `document.dxfInfo` reads a drawing without opening it: its `version`, drawing `units`, `layouts`
+Both can be canceled while they read. File › Open shows the import options and reads the whole file, as do `file.place`
+and `document.open` with `dxf` options. `document.dxfInfo` reads a drawing without opening it: its `version`, drawing `units`, `layouts`
 (`Model` first, then the paper layouts), `layers`, and the default ratio (`unit`, `scale`: the drawing at 1:1 in its
 own unit; unitless metric drawings read millimetres, imperial ones inches). A ratio is 1 `unit` of the art = `scale`
 drawing units; `fit: true` instead scales the art to fit `fitTo` (a letter page when opening; when placing, the

@@ -230,6 +230,8 @@ pub fn info(bytes: &[u8]) -> Result<DxfInfo, String> {
 }
 
 /// [`info`] of the drawing in `source`, which can be on disk. The entities are not kept in memory.
+/// For a file on disk, the caller must call [`Source::finish`] afterward, even if the read fails.
+/// It returns an error if the file changed during the read.
 pub fn info_of(source: Source<'_>) -> Result<DxfInfo, String> {
     let parts = Parts::read(source, Room::default(), Want::Info)?;
     let d = reader::Drawing::read(parts.document());
@@ -267,6 +269,8 @@ pub fn import_with(bytes: &[u8], o: &ImportOptions, x: &Xrefs<'_>) -> Result<Imp
 /// tables, objects and blocks stay in memory, and the entities of a large drawing are read a batch at
 /// a time. The read reports [`READ_STEP`] steps, and ends with an error once it is canceled
 /// ([`vectorcraft_doc::cancel`]).
+/// For a file on disk, the caller must call [`Source::finish`] afterward, even if the read fails.
+/// It returns an error if the file changed during the read.
 pub fn import_from(source: Source<'_>, o: &ImportOptions, x: &Xrefs<'_>) -> Result<Imported, String> {
     import_impl(source, o, x, false, Room::default()).map(|(imported, _)| imported)
 }
@@ -322,6 +326,9 @@ fn import_impl(source: Source<'_>, o: &ImportOptions, x: &Xrefs<'_>, fit_on_refu
     let build::Built { mut document, mut warnings, refused } = built;
     // A drawing read in one pass has reported that pass only.
     cancel::progress(source.len(), source.len(), READ_STEP);
+    if cancel::is_cancelled() {
+        return Err(parts::CANCELED.into());
+    }
     document.units = if o.fit || refused.is_some() { unit } else { o.unit.unwrap_or(unit) };
     warnings.extend(notes);
     document.limit_depth_noting(&mut warnings);
