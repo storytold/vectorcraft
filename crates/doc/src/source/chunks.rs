@@ -87,7 +87,8 @@ impl Chunks {
     /// The chunks of [`ART_CHUNK`] bytes that a file with `len` bytes of art is read in. It is one where
     /// [`free_memory`] isn't known, as [`Room`] can't check the memory for more there.
     pub fn of_art(len: u64) -> Self {
-        if free_memory().is_some() { Self::of(len, art_chunk()) } else { Self::default() }
+        let chunks = Self::of(len, art_chunk());
+        if chunks == Self::default() || free_memory().is_some() { chunks } else { Self::default() }
     }
 
     /// The most that all the chunks may take of something of which one chunk may take `limit`.

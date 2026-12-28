@@ -316,7 +316,7 @@ fn the_objects_of_an_import_are_limited_for_each_chunk_of_the_file() {
         let old = crate::import::TEST_MAX_OBJECTS.replace(8);
         let result = with_free(free, None, || with_art_chunk(chunk, || crate::import::read(&bytes, &ImportOptions::default())));
         crate::import::TEST_MAX_OBJECTS.set(old);
-        result.map(|report| (fills(&report).len(), report.warnings.iter().any(|w| w.contains("more objects than can be imported"))))
+        result.map(|report| (fills(&report).len(), report.warnings.iter().any(|w| w == crate::import::TOO_MANY_OBJECTS)))
     };
     assert_eq!(read(1 << 20, Some(1 << 40)).unwrap(), (8, true));
     assert_eq!(read(10, None).unwrap(), (8, true));

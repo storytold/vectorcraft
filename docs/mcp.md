@@ -4055,11 +4055,11 @@ with a picked page and images under 1 KB. It reads the whole file with `linkPage
 or nonempty `params`. It also reads the whole file if it is encrypted or damaged, its structure is unsupported
 by ranged reading, or the skipped data is less than an eighth of the file. A skipped image can be too large
 to decode without keeping the picked pages from opening.
-The limits on the objects, drawing operators, marked content and form content that a PDF may have, and on the objects
-of a `.ai` file's editing data and of an EPS file, hold for each 64 MB of the file (of the editing data itself, unpacked,
-for a `.ai` file). A larger file gets them once for each 64 MB. They hold for the whole file in the web app and where
-the free memory isn't known. Where it is known, the editing data itself is limited only by the free memory. A file that needs more memory than is
-free is refused with an error, or opens with a warning that names what is left out.
+The limits on PDF objects, drawing operators, marked content and form content, and on EPS objects, hold for each
+64 MB of the file. Object limits for `.ai` editing data hold for each 64 MB of unpacked data. These limits apply
+once in the web app and when free memory is unknown. A single editing-data stream keeps its encoded and decoded size limits.
+Distinct unfiltered streams can grow beyond the ordinary decoded limit subject to the expansion and free-memory
+checks. A file that runs out of memory reports an error or warns about art left out.
 `linkPages: true` (File › Open's Import PDF dialog: Import PDF pages as links) opens each page `pages` picks as a
 placed document linked to that page of the file, as `file.place` with `link` places one, instead of as editable art.
 Each page gets an artboard of its `cropTo` box (`bounding`: its art's bounds; a blank page gets its crop box), in a row from the left 36 pt apart, and

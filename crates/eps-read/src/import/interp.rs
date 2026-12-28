@@ -2326,3 +2326,31 @@ pub(crate) fn matrix_of(items: &[Obj]) -> Option<Affine> {
 pub(crate) fn matrix_obj(m: Affine) -> Obj {
     Obj::array(m.as_coeffs().iter().map(|v| Obj::Real(*v)).collect())
 }
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod tests {
+    use super::*;
+    use craft_geom::Rect;
+    use vectorcraft_doc::Document;
+    use vectorcraft_doc::source::{SPARE_MEMORY, with_art_chunk, with_free};
+
+    /// The bytes charged by an operator need free memory past one chunk even when it holds no new objects.
+    #[test]
+    fn allocations_past_one_chunk_need_memory() {
+        for (free, expected) in [(SPARE_MEMORY, Err(NO_MEMORY)), (SPARE_MEMORY + MAX_MEMORY as u64, Ok(()))] {
+            with_free(Some(free), None, || {
+                with_art_chunk(1, || {
+                    let page = Rect::new(0.0, 0.0, 10.0, 10.0);
+                    let out = Out::new(Document::new(10.0, 10.0), Affine::IDENTITY, page);
+                    let mut it = Interp::new(b"  ", GState::default(), out);
+                    let held = it.held();
+                    assert_eq!(it.alloc(MAX_MEMORY), Ok(()));
+                    assert_eq!(it.alloc(1), expected);
+                    assert_eq!(it.allocated(), MAX_MEMORY + usize::from(expected.is_ok()));
+                    assert_eq!(it.held(), held);
+                    it.release();
+                });
+            });
+        }
+    }
+}

@@ -1467,13 +1467,12 @@ struct Reader<'a> {
     /// The design art made of those a graph has named, with how many objects it holds; `None` for a
     /// pattern that makes none.
     built_designs: HashMap<String, Option<(Arc<Node>, usize)>>,
-    /// Whether a graph's design was not made because the file's objects would be past [`types::NodeRoom::most`].
+    /// Whether a graph's design was left out because the file had no room for its objects.
     design_past_limit: bool,
     /// The objects counted for the graph designs made.
     design_objects: usize,
-    /// How many objects there would have been with art that was left out because they are past
-    /// [`types::NodeRoom::most`], less those of the graph designs made before it, the fewest of all such art;
-    /// `usize::MAX` when there was none.
+    /// The fewest objects the file would have had with art left out for lack of room, excluding the graph
+    /// designs made before that art. The value is `usize::MAX` when no art was left out for lack of room.
     refused_nodes: usize,
     /// Graph designs aren't made: the graphs that use them come in as their art ([`Self::read_whole`]).
     designs_plain: bool,

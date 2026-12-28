@@ -1279,12 +1279,29 @@ const fn max_tags() -> usize {
 
 #[cfg(test)]
 thread_local! {
+    /// The marked-content limit for one chunk that tests can lower on this thread.
     pub(crate) static TEST_MAX_TAGS: std::cell::Cell<usize> = const { std::cell::Cell::new(MAX_TAGS) };
 }
 
 #[cfg(test)]
 fn max_tags() -> usize {
     TEST_MAX_TAGS.with(std::cell::Cell::get)
+}
+
+#[cfg(not(test))]
+const fn max_ink_changes() -> usize {
+    MAX_INK_CHANGES
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The ink change limit for one chunk that tests can lower on this thread.
+    pub(crate) static TEST_MAX_INK_CHANGES: std::cell::Cell<usize> = const { std::cell::Cell::new(MAX_INK_CHANGES) };
+}
+
+#[cfg(test)]
+fn max_ink_changes() -> usize {
+    TEST_MAX_INK_CHANGES.with(std::cell::Cell::get)
 }
 
 #[cfg(test)]
@@ -2046,7 +2063,7 @@ impl<'p> Walker<'_, 'p> {
         let k = self.out.paints.len();
         self.out.paints.push(on);
         self.out.texts.push(std::mem::take(&mut self.text));
-        let most = self.chunks.count(MAX_INK_CHANGES);
+        let most = self.chunks.count(max_ink_changes());
         self.inks_cut |= !self.out.paint_inks.set(k, s.inks[usize::from(stroke)], most);
         self.inks_cut |= !self.out.text_inks.set(k, std::mem::take(&mut self.text_inks).map(RunInk::ink), most);
     }
@@ -3464,7 +3481,7 @@ pub(crate) fn walk_page<'w, 'p>(
             [
                 Room::new(max_ops(), OP_MEMORY),
                 Room::new(max_tags(), TAG_MEMORY),
-                Room::new(MAX_INK_CHANGES, 2 * INK_MEMORY),
+                Room::new(max_ink_changes(), 2 * INK_MEMORY),
                 Room::new(form_content_limit(), 1),
             ]
         }),
@@ -3500,7 +3517,14 @@ pub(crate) fn walk_page<'w, 'p>(
     };
     w.page(page);
     w.out.has_transfer_images |= w.transfer_seen && w.transfer_restore_uncertain;
-    w.inks_cut |= !w.out.text_inks.set(w.out.paints.len(), w.text_inks.map(RunInk::ink), chunks.count(MAX_INK_CHANGES));
+    w.inks_cut |= !w.out.text_inks.set(w.out.paints.len(), w.text_inks.map(RunInk::ink), chunks.count(max_ink_changes()));
+    let changes = w.out.paint_inks.0.len().max(w.out.text_inks.0.len());
+    if w.out.cut.is_none()
+        && let Some([_, _, room, _]) = &mut w.room
+        && room.check(changes).is_err()
+    {
+        w.cut(Cut::Memory);
+    }
     if w.inks_cut {
         w.out.inks.clear();
     }
@@ -3561,4 +3585,40 @@ fn trailer_at(bytes: &[u8], at: usize) -> Option<&[u8]> {
 #[cfg(test)]
 thread_local! {
     pub(crate) static TEST_FORM_CONTENT_LIMIT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod tests {
+    use super::*;
+    use vectorcraft_doc::source::with_free;
+    use vectorcraft_testkit::pdf::{PdfPage, pdf_with};
+
+    /// The page keeps ink changes past one chunk's limit only when there is free memory for them.
+    #[test]
+    fn ink_changes_past_one_chunk_need_memory() {
+        let content = "/Spot cs 1 scn 10 10 10 10 re f /DeviceGray cs 0 sc 30 10 10 10 re f /Spot cs 1 scn 50 10 10 10 re f";
+        let resources = "/ColorSpace << /Spot [/Separation /Harbor /DeviceGray << /FunctionType 2 /Domain [0 1] /C0 [1] /C1 [0] /N 1 >>] >>";
+        let page = PdfPage { resources: resources.into(), ..PdfPage::new(100.0, 100.0, content) };
+        let pdf = Pdf::new(std::sync::Arc::new(pdf_with(&[page], &[], None))).unwrap();
+        let read = |chunks, free| {
+            with_free(Some(free), None, || {
+                scan_page(
+                    &pdf.pages()[0],
+                    &mut Ocgs::read(&pdf),
+                    false,
+                    &mut FontNames::new(),
+                    pdf.decode_limits().max_decoded_stream(),
+                    Chunks::of(chunks, 1),
+                )
+                .map(|scan| scan.ink(Walked::Path(2), false, false).map(|names| names.to_vec()))
+                .map_err(|why| why.to_string())
+            })
+        };
+        let old = TEST_MAX_INK_CHANGES.replace(2);
+        let (single, enough, short) = (read(1, 1 << 40), read(2, 1 << 40), read(2, 0));
+        TEST_MAX_INK_CHANGES.set(old);
+        assert_eq!(single, Ok(None));
+        assert_eq!(enough, Ok(Some(vec![String::from("Harbor")])));
+        assert!(short.unwrap_err().contains("not enough memory"));
+    }
 }

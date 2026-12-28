@@ -409,25 +409,35 @@ fn what_a_file_draws_is_limited_for_each_chunk_of_it() {
     }
 }
 
-/// A line drawn at its mean weight warns why its outline was left out.
+/// An outline can cross the first chunk's limit. A line drawn at its mean weight warns why its outline was left out.
 #[cfg(not(target_family = "wasm"))]
 #[test]
 fn the_note_for_a_mean_weight_names_the_outline_limit() {
     use vectorcraft_doc::stroke_geometry::stretched::{MAX_OUTLINED, MEAN_WEIGHTS, MEAN_WEIGHTS_MEMORY};
 
     let src = b"1 3 scale 1 setlinewidth 10 5 moveto 15 25 lineto 20 5 lineto stroke";
-    for (chunk, free, expected) in [(src.len() as u64, 0, Some(MEAN_WEIGHTS)), (1, 0, Some(MEAN_WEIGHTS_MEMORY)), (1, 1 << 40, None)] {
+    for (chunk, outlined, free, expected) in [
+        (src.len() as u64, MAX_OUTLINED, 0, Some(MEAN_WEIGHTS)),
+        (src.len() as u64, MAX_OUTLINED - 1, 0, None),
+        (1, MAX_OUTLINED - 1, 0, Some(MEAN_WEIGHTS_MEMORY)),
+        (1, MAX_OUTLINED - 1, 1 << 40, None),
+    ] {
         let (mut it, end) = with_free(Some(free), None, || {
             with_art_chunk(chunk, || {
                 let page = Rect::new(0.0, 0.0, 100.0, 100.0);
                 let out = Out::new(Document::new(100.0, 100.0), Affine::IDENTITY, page);
                 let mut it = Interp::new(src, GState::default(), out);
-                it.out.outlined = MAX_OUTLINED;
+                it.out.outlined = outlined;
                 let end = it.run();
                 (it, end)
             })
         });
         assert_eq!(end, Ok(()));
+        if outlined < MAX_OUTLINED {
+            assert!(it.out.outlined > MAX_OUTLINED, "the line's outline crosses the first chunk");
+        } else {
+            assert_eq!(it.out.outlined, outlined, "the outline was skipped at the file's limit");
+        }
         assert_eq!(it.out.warnings, expected.map(String::from).into_iter().collect::<Vec<_>>());
         it.release();
     }

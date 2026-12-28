@@ -301,9 +301,9 @@ impl<'a> EpsFile<'a> {
         Ok(self.marks()?.editable)
     }
 
-    /// The native document the program carries, decoded as it is read; `None` without one, or when it is
-    /// damaged or larger than [`MAX_NATIVE`] for each chunk of the program. [`SourceError::Memory`] when
-    /// there is no memory for one larger than a chunk's.
+    /// Decodes the native document as it is read. Returns `None` if it is absent, damaged or larger than
+    /// [`MAX_NATIVE`] for each chunk of the native data's text. Returns [`SourceError::Memory`] when there
+    /// is no memory for data beyond one chunk's limit.
     pub fn native(&self) -> Result<Option<Vec<u8>>, SourceError> {
         let Some(at) = self.marks()?.native else { return Ok(None) };
         // The byte before the mark tells whether the mark starts a line.

@@ -547,13 +547,16 @@ impl Out {
         fits.is_err().then_some(NO_MEMORY_FOR_ART)
     }
 
-    /// Allows another outline within the file's point and memory limits or returns the reason it cannot be made.
-    pub(super) fn outlines_fit(&mut self) -> Result<(), &'static str> {
+    /// Checks whether another outline may be made and whether there is memory for its `points`.
+    pub(super) fn outlines_fit(&mut self, points: usize) -> Result<(), &'static str> {
         if self.outlined >= self.chunks.count(super::MAX_OUTLINED) {
             return Err(MEAN_WEIGHTS);
         }
-        let [.., outlines] = &mut self.room;
-        outlines.check(self.outlined.saturating_add(1)).map_err(|_| MEAN_WEIGHTS_MEMORY)
+        if self.chunks != Chunks::default() {
+            let [.., outlines] = &mut self.room;
+            outlines.check(self.outlined.saturating_add(points)).map_err(|_| MEAN_WEIGHTS_MEMORY)?;
+        }
+        Ok(())
     }
 
     /// List `tiling`, whose hash is `hash`, in [`Self::tilings`].

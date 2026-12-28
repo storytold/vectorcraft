@@ -57,25 +57,32 @@ impl Builder<'_> {
             return DrawnLine::Stroke(scales);
         }
         if self.line_outlines {
-            let k = line.outline_scale();
-            let fits = self.outlines_fit();
-            if fits.is_ok()
-                && line.width.is_finite()
-                && let Some((outline, work)) = line.outline(bp, stroke_layer(Paint::None, 1.0, p, (k, k), false), true)
-            {
-                let points = outline.elements().len();
-                // All that was done for it counts, so lines that paint nothing reach the limit too.
-                self.outlined = self.outlined.saturating_add(work);
-                if points == 0 {
-                    return DrawnLine::Nothing;
-                }
-                if points < MAX_OUTLINE {
-                    return DrawnLine::Outline(outline);
-                }
+            match self.stretched_outline(bp, &line, p) {
+                Ok(drawn) => return drawn,
+                Err(note) => self.warn(note),
             }
-            self.warn(fits.err().unwrap_or(MEAN_WEIGHTS));
         }
         DrawnLine::Stroke((line.mean(), line.mean()))
+    }
+
+    /// Draws the line as an outline, or gives the reason to use the mean weight.
+    fn stretched_outline(&mut self, bp: &BezPath, line: &FileLine, p: &StrokeProps) -> Result<DrawnLine, &'static str> {
+        self.outlines_fit(0)?;
+        let k = line.outline_scale();
+        if !line.width.is_finite() {
+            return Err(MEAN_WEIGHTS);
+        }
+        let (outline, work) = line.outline(bp, stroke_layer(Paint::None, 1.0, p, (k, k), false), true).ok_or(MEAN_WEIGHTS)?;
+        let points = outline.elements().len();
+        let fits = self.outlines_fit(points);
+        // All that was done for it counts, so lines that paint nothing reach the limit too.
+        self.outlined = self.outlined.saturating_add(work);
+        fits?;
+        match points {
+            0 => Ok(DrawnLine::Nothing),
+            points if points < MAX_OUTLINE => Ok(DrawnLine::Outline(outline)),
+            _ => Err(MEAN_WEIGHTS),
+        }
     }
 
     /// The path that draws the line `p` along `bp` (document space) under the matrix `ctm`, with

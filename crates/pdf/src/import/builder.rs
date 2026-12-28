@@ -249,22 +249,30 @@ impl<'p> Builder<'p> {
     /// the import's objects where those are more, as the uses of a mask that share its art are copies of it in
     /// the document ([`Self::fresh_mask`]). Whether the memory ran out, so that some of the art is missing.
     pub(super) fn out_of_memory(&mut self) -> bool {
+        self.out_of_memory_for(0)
+    }
+
+    /// Checks the memory for `objects` more objects before making them.
+    fn out_of_memory_for(&mut self, objects: usize) -> bool {
         let Some(room) = &mut self.room else { return false };
         let made = usize::try_from(self.next.saturating_sub(self.first)).unwrap_or(usize::MAX);
         let left = self.objects_left.saturating_add(self.split_objects_left);
-        let full = room.check(made.max(self.most_objects.saturating_sub(left))).is_err();
+        let full = room.check(made.max(self.most_objects.saturating_sub(left)).saturating_add(objects)).is_err();
         if full {
             (self.objects_left, self.split_objects_left) = (0, 0);
         }
         full
     }
 
-    /// Allows another outline within the file's point and memory limits or returns the reason it cannot be made.
-    pub(super) fn outlines_fit(&mut self) -> Result<(), &'static str> {
+    /// Checks whether another outline may be made and whether there is memory for its `points`.
+    pub(super) fn outlines_fit(&mut self, points: usize) -> Result<(), &'static str> {
         if self.outlined >= self.most_outlined {
             return Err(MEAN_WEIGHTS);
         }
-        self.outline_room.check(self.outlined.saturating_add(1)).map_err(|_| MEAN_WEIGHTS_MEMORY)
+        if self.most_outlined > MAX_OUTLINED {
+            self.outline_room.check(self.outlined.saturating_add(points)).map_err(|_| MEAN_WEIGHTS_MEMORY)?;
+        }
+        Ok(())
     }
 
     /// Allows the import the objects and the outlines of lines of one chunk for each of the file's `chunks`.
@@ -277,40 +285,52 @@ impl<'p> Builder<'p> {
         self
     }
 
-    /// A deep copy of `node` with fresh ids.
-    fn reid(&mut self, node: &Node) -> Node {
-        // Each copy counts against the import's objects: once they are spent nothing more is
-        // drawn through a mask, so the copying stops too.
+    /// Makes a deep copy of `node` with fresh ids after [`Self::fresh_mask`] checks memory for the whole copy.
+    fn reid(&mut self, node: &Node) -> Option<Node> {
+        // Each copy counts against the import's objects.
         self.objects_left = self.objects_left.saturating_sub(1);
+        let id = self.id();
+        if self.room.as_ref().is_some_and(Room::is_full) {
+            return None;
+        }
         let mut n = node.clone();
-        n.id = self.id();
+        n.id = id;
         if let Some(ch) = n.children_mut() {
             let old = std::mem::take(ch);
-            *ch = old.iter().map(|c| Arc::new(self.reid(c))).collect();
+            *ch = old.iter().map(|c| self.reid(c).map(Arc::new)).collect::<Option<Vec<_>>>()?;
         }
         if let Some(m) = n.extras_if_any().and_then(|e| e.mask.clone()) {
-            n.extras_mut().mask = Some(Box::new(self.copied_mask(*m)));
+            n.extras_mut().mask = Some(Box::new(self.copied_mask(*m)?));
         }
-        n
+        Some(n)
     }
 
-    /// `m` with a copy of its art, with fresh ids.
-    fn copied_mask(&mut self, mut m: OpacityMask) -> OpacityMask {
-        m.art = Arc::new(self.reid(&m.art));
-        m
+    /// Copies the art of `m` with fresh ids if there is memory for it.
+    fn copied_mask(&mut self, mut m: OpacityMask) -> Option<OpacityMask> {
+        m.art = Arc::new(self.reid(&m.art)?);
+        Some(m)
     }
 
-    /// `m` with fresh ids for its art: a mask read once can mask several objects. Without enough left of
-    /// [`MAX_MASK_COPY_POINTS`], `m` with the art read, which draws the same. Its objects count as those
-    /// of a copy do: the finished document gives each of them an id of its own
-    /// ([`vectorcraft_doc::Document::fix_next_id`]), which copies the object and its
-    /// [`MaskCopy::unshared`] points. Those count as objects too.
-    fn fresh_mask(&mut self, m: OpacityMask) -> OpacityMask {
+    /// Gives the art of `m` fresh ids so that a mask read once can mask several objects. When
+    /// [`MAX_MASK_COPY_POINTS`] is spent, the mask shares its art until the document gives each object
+    /// a fresh id ([`vectorcraft_doc::Document::fix_next_id`]). The objects and their [`MaskCopy::unshared`]
+    /// points count toward the object budget. Returns `None` when memory runs out.
+    fn fresh_mask(&mut self, m: OpacityMask) -> Option<OpacityMask> {
+        if self.out_of_memory() {
+            return None;
+        }
         let copy = self.mask_copy(&m);
         let Some(left) = self.mask_points_left.checked_sub(copy.points) else {
-            self.objects_left = self.objects_left.saturating_sub(copy.objects_of_shared());
-            return m;
+            let objects = copy.objects_of_shared();
+            if self.out_of_memory_for(objects) {
+                return None;
+            }
+            self.objects_left = self.objects_left.saturating_sub(objects);
+            return Some(m);
         };
+        if self.out_of_memory_for(copy.objects) {
+            return None;
+        }
         self.mask_points_left = left;
         self.copied_mask(m)
     }
@@ -891,7 +911,7 @@ impl<'p> Builder<'p> {
                 }
             }
             MaskSpec::Mask(m) => {
-                let m = self.fresh_mask(m.clone());
+                let Some(m) = self.fresh_mask(m.clone()) else { return };
                 let node = match <[Arc<Node>; 1]>::try_from(art) {
                     Ok([one]) if one.extras().mask.is_none() => self.masked_object(Arc::unwrap_or_clone(one), m),
                     Ok([one]) => self.masked_group(vec![one], m),
@@ -1012,7 +1032,7 @@ impl<'p> Builder<'p> {
     /// The object `n`, all the art of a group, drawn through a copy of `mask`, the mask of the group. One with
     /// a mask of its own gets one mask that is both ([`Self::both_masks`]).
     fn through_group_mask(&mut self, mut n: Node, mask: OpacityMask) -> Node {
-        let mask = self.fresh_mask(mask);
+        let Some(mask) = self.fresh_mask(mask) else { return n };
         let own = n.extras_if_any().and_then(|e| e.mask.take());
         match own {
             None => self.masked_object(n, mask),
@@ -1538,7 +1558,7 @@ impl<'p> Builder<'p> {
                     } else if off {
                         g.knockout = Knockout::Off;
                     }
-                    g.extras_mut().mask = mask.map(|m| Box::new(self.fresh_mask(m)));
+                    g.extras_mut().mask = mask.and_then(|m| self.fresh_mask(m)).map(Box::new);
                     Some(g)
                 };
                 clips.into_iter().rev().fold(node, |inner, mut clip| {
@@ -2086,7 +2106,7 @@ impl<'p> Builder<'p> {
                 c.blend = n.blend;
             }
             if let Some(m) = mask {
-                c.extras_mut().mask = Some(Box::new(self.fresh_mask(m.clone())));
+                c.extras_mut().mask = Some(Box::new(self.fresh_mask(m.clone())?));
             }
             c.isolate |= n.isolate;
             if !n.passes_knockout_through() && c.passes_knockout_through() {
@@ -4828,6 +4848,64 @@ mod tests {
         out
     }
 
+    /// A soft mask needs memory for its whole copy before any of its objects get fresh ids.
+    #[test]
+    fn a_mask_copy_checks_memory_for_all_its_objects() {
+        use vectorcraft_doc::source::{SPARE_MEMORY, with_free};
+
+        for (free, copied) in [(OBJECT_MEMORY, false), (2 * OBJECT_MEMORY, true)] {
+            with_builder(16, usize::MAX, |b| {
+                b.most_objects = b.objects_left + b.split_objects_left;
+                b.room = Some(Room::new(4, OBJECT_MEMORY));
+                let mut child = Node::group(b.id(), vec![]);
+                child.extras_mut().mask = Some(Box::new(OpacityMask::new(Node::group(b.id(), vec![]), true)));
+                let mask = OpacityMask::new(Node::group(b.id(), vec![Arc::new(child)]), true);
+                let next = b.next;
+                with_free(Some(SPARE_MEMORY + free), None, || {
+                    let copy = b.fresh_mask(mask.clone());
+                    assert_eq!(copy.is_some(), copied);
+                    if let Some(copy) = copy {
+                        assert!(!Arc::ptr_eq(&copy.art, &mask.art));
+                        assert_eq!(b.next - next, 3);
+                    } else {
+                        assert_eq!(b.next, next);
+                        assert!(b.out_of_memory());
+                        assert!(b.fresh_mask(mask).is_none());
+                    }
+                });
+            });
+        }
+    }
+
+    /// One stretched line can cross a chunk's outline limit only where there is room for its outline.
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn an_outline_that_crosses_the_first_chunk_needs_memory() {
+        use super::super::stretched::DrawnLine;
+        use vectorcraft_doc::source::with_free;
+
+        let mut path = BezPath::new();
+        path.move_to((10.0, 15.0));
+        path.line_to((15.0, 75.0));
+        path.line_to((20.0, 15.0));
+        let ctm = Affine::scale_non_uniform(1.0, 3.0);
+        let stroke = StrokeProps { line_width: 1.0, ..StrokeProps::default() };
+        for (chunks, free, note) in [(1, 0, None), (2, 0, Some(MEAN_WEIGHTS_MEMORY)), (2, 1 << 40, None)] {
+            with_builder(16, usize::MAX, |b| {
+                b.most_outlined = Chunks::of(chunks, 1).count(MAX_OUTLINED);
+                b.outlined = MAX_OUTLINED - 1;
+                let drawn = with_free(Some(free), None, || b.draw_line(&path, ctm, &stroke));
+                if note.is_none() {
+                    assert!(matches!(drawn, DrawnLine::Outline(outline) if outline.elements().len() > 1));
+                } else {
+                    let mean = super::super::state::mean_scale(ctm);
+                    assert!(matches!(drawn, DrawnLine::Stroke((weight, dashes)) if (weight, dashes) == (mean, mean)));
+                }
+                assert_eq!(b.warnings, note.map(String::from).into_iter().collect::<Vec<_>>());
+            });
+        }
+    }
+
     /// Each copy of a soft mask takes its points off those left, whatever ends the run of objects drawn
     /// through it. The runs that only an overlap ends have points of their own. Without enough of those,
     /// objects that overlap share a mask. Without enough of the others, a run is drawn through the art read,
@@ -4887,7 +4965,7 @@ mod tests {
                 let art = art(b);
                 let id = art.id;
                 b.mask_points_left = 0;
-                let used = b.fresh_mask(OpacityMask::new(art, true));
+                let used = b.fresh_mask(OpacityMask::new(art, true)).unwrap();
                 assert_eq!(used.art.id, id, "not a copy");
                 100_000 - b.objects_left
             })
@@ -4915,7 +4993,7 @@ mod tests {
             let read = OpacityMask::new(text(b, 10 * POINTS_PER_OBJECT), true);
             let masked = |b: &mut Builder<'_>| {
                 let mut n = Node::group(b.id(), vec![]);
-                n.extras_mut().mask = Some(Box::new(b.fresh_mask(read.clone())));
+                n.extras_mut().mask = Some(Box::new(b.fresh_mask(read.clone()).unwrap()));
                 Arc::new(n)
             };
             let children = vec![masked(b), masked(b)];

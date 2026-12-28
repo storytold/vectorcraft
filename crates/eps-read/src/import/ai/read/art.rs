@@ -485,12 +485,14 @@ impl<'a> Reader<'a> {
         // the group they come in as when it is added. Art that there is no room for is left out, and
         // the rest of the file still reads.
         let nodes = art.iter().fold(self.nodes.saturating_add(brought.objects()), |sum, n| sum.saturating_add(n.count_with_masks()));
-        let most = self.node_room.most;
-        if nodes >= most {
-            self.refused_nodes = self.refused_nodes.min(nodes.saturating_add(1).saturating_sub(self.design_objects));
-            self.foreign_left_out(&format!("{NON_NATIVE_ART_UNREAD} (the file has more than {most} objects with it)"));
+        let with_group = nodes.saturating_add(1);
+        let mut room = self.node_room;
+        if let Err(why) = room.check(with_group) {
+            self.refused_nodes = self.refused_nodes.min(with_group.saturating_sub(self.design_objects));
+            self.foreign_left_out(&format!("{NON_NATIVE_ART_UNREAD} ({why} with the placed PDF)"));
             return Ok(());
         }
+        self.node_room = room;
         self.nodes = nodes;
         // The art's own box onto the object's box (its measure of the same art), then its placement,
         // which can turn, slant or mirror it. The PDF importer hands the art back as the page shows
@@ -1970,6 +1972,21 @@ mod tests {
             assert!(pdfs.start(), "{objects}");
             assert_eq!(pdfs.takes(&pdf(objects)), kept, "{objects}");
             assert!(!pdfs.start(), "{objects}");
+        }
+    }
+
+    /// A placed PDF in a symbol needs free memory for images past one chunk's bytes.
+    #[test]
+    fn a_symbols_placed_pdf_needs_memory_for_more_images() {
+        use vectorcraft_doc::source::{SPARE_MEMORY, with_free};
+
+        let mut pdf = Document::new(10.0, 10.0);
+        pdf.images.insert("image".into(), ImageBlob::new("image/png", vec![0; 2]));
+        for (free, kept) in [(0, false), (1, true)] {
+            let mut pdfs = SymbolPdfs { bytes: 3, most_bytes: 3, room: Room::new(1, 1), ..SymbolPdfs::default() };
+            assert!(pdfs.start());
+            assert_eq!(with_free(Some(SPARE_MEMORY + free), None, || pdfs.takes(&pdf)), kept);
+            assert_eq!(pdfs.has_room(), kept);
         }
     }
 
