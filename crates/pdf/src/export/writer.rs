@@ -483,7 +483,16 @@ fn cmyk_group(dict: &mut [u8], spaces: &[(String, String)]) {
 /// only they draw, at any depth. The writer writes identical forms once: one that a page or an alpha
 /// mask draws too is left out.
 pub(crate) fn mask_groups(pdf: &[u8]) -> HashSet<u32> {
-    let masks = luminosity_mask_groups(pdf);
+    let (mut inside, elsewhere) = mask_art(pdf);
+    inside.retain(|n| !elsewhere.contains(n));
+    inside.extend(luminosity_mask_groups(pdf).into_iter().map(|(_, n)| n));
+    inside
+}
+
+/// Object numbers of what luminosity soft masks draw, their groups included, at any depth, and of what
+/// is drawn elsewhere: identical art of a mask and of a page is in both.
+pub(crate) fn mask_art(pdf: &[u8]) -> (HashSet<u32>, HashSet<u32>) {
+    let masks: Vec<u32> = luminosity_mask_groups(pdf).into_iter().map(|(_, n)| n).collect();
     let draws = if masks.is_empty() { HashMap::new() } else { drawn_objects(pdf) };
     let reached = |mut next: Vec<u32>| {
         let mut seen = HashSet::new();
@@ -494,11 +503,9 @@ pub(crate) fn mask_groups(pdf: &[u8]) -> HashSet<u32> {
         }
         seen
     };
-    let mut inside = reached(masks.clone());
+    let inside = reached(masks);
     let elsewhere = reached(draws.iter().filter(|(n, _)| !inside.contains(n)).flat_map(|(_, drawn)| drawn).copied().collect());
-    inside.retain(|n| !elsewhere.contains(n));
-    inside.extend(masks);
-    inside
+    (inside, elsewhere)
 }
 
 /// The forms, images and patterns that each page, form and pattern of `pdf` names in its resources,
@@ -532,8 +539,9 @@ fn drawn_objects(pdf: &[u8]) -> HashMap<u32, Vec<u32>> {
     objects.iter().filter_map(|(n, object)| Some((*n, drawn(object)?))).collect()
 }
 
-/// Object numbers of the groups luminosity soft masks draw (`/G n 0 R` in their dictionaries).
-fn luminosity_mask_groups(pdf: &[u8]) -> Vec<u32> {
+/// Object numbers of the groups luminosity soft masks draw (`/G n 0 R` in their dictionaries), each with
+/// where its digits start.
+pub(crate) fn luminosity_mask_groups(pdf: &[u8]) -> Vec<(usize, u32)> {
     let mut out = vec![];
     let mut from = 0;
     while let Some(at) = find(pdf, b"/Type/Mask", from) {
@@ -543,7 +551,7 @@ fn luminosity_mask_groups(pdf: &[u8]) -> Vec<u32> {
             && let Some(g) = find(dict, b"/G ", 0)
         {
             let rest = &dict[g + 3..];
-            out.extend(number(&rest[..rest.iter().take_while(|b| b.is_ascii_digit()).count()]));
+            out.extend(number(&rest[..rest.iter().take_while(|b| b.is_ascii_digit()).count()]).map(|n| (at + g + 3, n)));
         }
         from = end;
     }

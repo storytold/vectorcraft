@@ -1688,6 +1688,26 @@ fn grays_in_an_opacity_mask_stay_gray_in_pdf_x() {
         assert_eq!(spaces, [false, true], "{mode:?}: the mask's image and the page's");
         import(&r.bytes).unwrap();
     }
+    // So is one in a group that the page and the mask share: a see-through image, and an image that is
+    // its own mask.
+    for (opacity, own) in [(0.5, false), (1.0, true), (0.5, true)] {
+        let mut d = image.clone();
+        let id = d.layers[0].children().unwrap()[0].id;
+        d.node_mut(id).unwrap().opacity = opacity;
+        let art = Node::clone(&d.layers[0].children().unwrap()[0]);
+        let target = if own { id } else { vectorcraft_doc::NodeId(901) };
+        if !own {
+            let red = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
+            d.insert(Some(d.layers[0].id), 1, Node::path(target, shapes::rectangle(Rect::new(0.0, 0.0, 90.0, 90.0)), red)).unwrap();
+        }
+        d.node_mut(target).unwrap().extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(art, true)));
+        let r = standard_pdf(&d, json!({"standard": "pdfX4"}));
+        let t = String::from_utf8_lossy(&r.bytes).into_owned();
+        let mut found = spaces(&t);
+        found.sort_unstable();
+        assert_eq!(found, [false, true], "opacity {opacity}, own mask {own}: {t}");
+        import(&r.bytes).unwrap();
+    }
 }
 
 /// The profiles assigned to a document (Edit › Assign Profile) are its colour spaces whatever the

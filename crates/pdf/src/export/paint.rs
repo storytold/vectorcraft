@@ -864,11 +864,14 @@ impl Exporter<'_> {
         }
         let spot = link.is_some_and(|n| self.doc.swatch(n).is_some_and(|w| w.spot));
         if !spot {
-            // DeviceRGB and Lab colors set every process plate themselves. A gray can be written as black
-            // ink, which leaves the other plates as they are.
+            // DeviceGray, DeviceRGB and Lab colors set every process plate themselves. A gray written as
+            // black ink leaves the other plates as they are.
             let every = plates.process == [true; 4] && plates.spots.is_empty();
             let keeps = match self.page_color(color) {
-                Color::Cmyk { .. } | Color::Gray { .. } => true,
+                Color::Cmyk { .. } => true,
+                Color::Gray { .. } => {
+                    !every || matches!(self.solid(color, None, 0.0), krilla::color::Color::Regular(krilla::color::RegularColor::Cmyk(_)))
+                }
                 Color::Rgb { .. } | Color::Lab { .. } => !every && vectorcraft_doc::overprint::is_white(paint),
             };
             if !keeps {

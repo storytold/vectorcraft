@@ -5,7 +5,7 @@
 //! DeviceGray, which prints with black ink alone beside DeviceCMYK
 //! ([`crate::output::ColorOut::device_cmyk`]). An image that carries a gray profile keeps it, unless it
 //! is the writer's own, which the file can't tell apart. So does the image an opacity mask draws, whose
-//! brightness masks: the writer writes an image that the page draws too once, so the mask gets a copy.
+//! brightness masks: the writer writes art that the page draws too once, so the mask gets a copy.
 
 use std::collections::{HashMap, HashSet};
 
@@ -15,11 +15,11 @@ use krilla::configure::PdfVersion;
 use crate::PdfError;
 use crate::device_n::HEAD;
 use crate::encrypt::Obj;
-use crate::export::mask_groups;
+use crate::export::{luminosity_mask_groups, mask_art};
 use crate::lab_spot::find;
 use crate::patch::{Patch, Xref, number};
 use crate::rgb_spot::writer_profile;
-use crate::syntax::{indirect, ref_spans};
+use crate::syntax::{Indirect, indirect, ref_spans};
 
 const COLOR_SPACE: &[u8] = b"/ColorSpace";
 
@@ -55,58 +55,93 @@ pub(crate) fn untagged(pdf: Vec<u8>, version: PdfVersion) -> Result<Vec<u8>, Pdf
     if spaces.is_empty() {
         return Ok(pdf);
     }
-    let masks = mask_groups(&pdf);
-    let mut patch = Patch::new(&xref);
-    images.retain(|(n, .., space)| !masks.contains(n) && spaces.iter().any(|(n, _)| *n as usize == *space));
-    copy_for_masks(&pdf, &xref, &mut patch, &masks, &images.iter().map(|(n, ..)| *n).collect());
+    let (inside, elsewhere) = mask_art(&pdf);
+    images.retain(|(n, .., space)| (elsewhere.contains(n) || !inside.contains(n)) && spaces.iter().any(|(n, _)| *n as usize == *space));
+    let numbers = images.iter().map(|(n, ..)| *n).collect();
+    let mut masks = MaskCopies { pdf: &pdf, xref: &xref, patch: Patch::new(&xref), images: numbers, elsewhere, copies: HashMap::new() };
+    for (at, group) in luminosity_mask_groups(&pdf) {
+        if let Some(copy) = masks.copy(group) {
+            masks.patch.replace(at, at + group.to_string().len(), copy.to_string().into_bytes());
+        }
+    }
+    let mut patch = masks.patch;
     for (_, start, end, _) in images {
         patch.replace(start, end, b"/DeviceGray".to_vec());
     }
     patch.apply(&pdf, &xref)
 }
 
-/// Give the forms and patterns `masks`, which only opacity masks draw, copies of their own of those
-/// `images` they draw, which the page draws too.
-fn copy_for_masks(pdf: &[u8], xref: &Xref, patch: &mut Patch, masks: &HashSet<u32>, images: &HashSet<u32>) {
-    let object = |n: u32| indirect(pdf, xref.offset(pdf, n)?);
-    // The copy of each image, and the resources that name copies, by the number of the original.
-    let (mut copies, mut resources) = (HashMap::new(), HashMap::new());
-    let mut masks: Vec<u32> = masks.iter().copied().collect();
-    masks.sort_unstable();
-    for mask in masks.into_iter().filter_map(object) {
-        let Some(named) = mask.value.get(b"Resources") else { continue };
-        let refs = ref_spans(pdf, mask.value_span.0, mask.value_span.1);
-        // The dictionary that names the images: the mask's own, or the object its resources are in.
-        let shared = if let Obj::Ref(n, _) = named { object(*n).map(|o| (*n, o.value_span)) } else { None };
-        let (start, end) = shared.map_or(mask.value_span, |(_, span)| span);
-        let drawn: Vec<_> = ref_spans(pdf, start, end).into_iter().filter(|(.., n)| images.contains(n)).collect();
-        if drawn.is_empty() {
-            continue;
+/// Art that opacity masks share with the pages: the writer writes identical images, forms and patterns once.
+struct MaskCopies<'p, 'x> {
+    pdf: &'p [u8],
+    xref: &'x Xref,
+    patch: Patch<'p>,
+    /// The images that become DeviceGray.
+    images: HashSet<u32>,
+    /// What is drawn outside the masks ([`mask_art`]).
+    elsewhere: HashSet<u32>,
+    /// What masks draw instead of each object visited, when it isn't the object itself.
+    copies: HashMap<u32, Option<u32>>,
+}
+
+impl MaskCopies<'_, '_> {
+    /// The copy of object `n` that masks draw, whose images keep their profile. `None` when they can draw
+    /// `n` itself: it has none of [`Self::images`], or only masks draw it and it now names the copies.
+    fn copy(&mut self, n: u32) -> Option<u32> {
+        if let Some(copy) = self.copies.get(&n) {
+            return *copy;
         }
-        let mut copied = vec![];
-        for (from, to, n) in drawn {
-            let Some(body) = object(n).and_then(|o| pdf.get(o.value_span.0..o.endobj)) else { continue };
-            let copy = *copies.entry(n).or_insert_with(|| patch.add_object(body.trim_ascii_end().to_vec()));
-            copied.push((from, to, format!("{copy} 0 R").into_bytes()));
+        self.copies.insert(n, None);
+        let object = indirect(self.pdf, self.xref.offset(self.pdf, n)?)?;
+        let (start, end) = (object.value_span.0, object.endobj);
+        let edits = if self.images.contains(&n) { vec![] } else { self.resources(&object)? };
+        if !self.images.contains(&n) && !self.elsewhere.contains(&n) {
+            edits.into_iter().for_each(|(from, to, new)| self.patch.replace(from, to, new));
+            return None;
         }
-        let Some((n, _)) = shared else {
-            copied.into_iter().for_each(|(from, to, copy)| patch.replace(from, to, copy));
-            continue;
-        };
-        let own = *resources.entry(n).or_insert_with(|| {
-            let (mut dict, mut at) = (vec![], start);
-            for (from, to, copy) in copied {
-                dict.extend_from_slice(pdf.get(at..from).unwrap_or_default());
-                dict.extend(copy);
-                at = to;
-            }
-            dict.extend_from_slice(pdf.get(at..end).unwrap_or_default());
-            patch.add_object(dict)
-        });
-        if let Some((from, to, _)) = refs.into_iter().find(|(.., to)| *to == n) {
-            patch.replace(from, to, format!("{own} 0 R").into_bytes());
-        }
+        let copy = self.patch.add_object(spliced(self.pdf, start, end, edits));
+        self.copies.insert(n, Some(copy));
+        Some(copy)
     }
+
+    /// The edits that make form or pattern `object` name the copies of what it draws, `None` without any.
+    /// Resources in an object of their own, which others can name too, get a copy.
+    fn resources(&mut self, object: &Indirect) -> Option<Vec<(usize, usize, Vec<u8>)>> {
+        if matches!(object.value.get(b"Type"), Some(Obj::Name(b"Font"))) {
+            return None;
+        }
+        let own = object.value_span;
+        let shared = match object.value.get(b"Resources")? {
+            Obj::Ref(n, _) => Some((*n, indirect(self.pdf, self.xref.offset(self.pdf, *n)?)?.value_span)),
+            _ => None,
+        };
+        let (start, end) = shared.map_or(own, |(_, span)| span);
+        let mut edits = vec![];
+        for (from, to, n) in ref_spans(self.pdf, start, end) {
+            if let Some(copy) = self.copy(n) {
+                edits.push((from, to, format!("{copy} 0 R").into_bytes()));
+            }
+        }
+        if edits.is_empty() {
+            return None;
+        }
+        let Some((n, _)) = shared else { return Some(edits) };
+        let (from, to, _) = ref_spans(self.pdf, own.0, own.1).into_iter().find(|(.., to)| *to == n)?;
+        let copy = self.patch.add_object(spliced(self.pdf, start, end, edits));
+        Some(vec![(from, to, format!("{copy} 0 R").into_bytes())])
+    }
+}
+
+/// `pdf[start..end]` with `edits`, which are in order.
+fn spliced(pdf: &[u8], start: usize, end: usize, edits: Vec<(usize, usize, Vec<u8>)>) -> Vec<u8> {
+    let (mut out, mut at) = (vec![], start);
+    for (from, to, new) in edits {
+        out.extend_from_slice(pdf.get(at..from).unwrap_or_default());
+        out.extend(new);
+        at = to;
+    }
+    out.extend_from_slice(pdf.get(at..end).unwrap_or_default().trim_ascii_end());
+    out
 }
 
 /// Where the dictionary of object `n`, an image, refers to its color space (`5 0 R`); `None` when it
