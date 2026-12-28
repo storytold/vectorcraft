@@ -202,6 +202,7 @@ impl Builder {
             self.doc.artboards = Document::new(612.0, 792.0).artboards;
             self.warn("the file had no page with a size; a US Letter page was used");
         }
+        self.doc.recenter_canvas();
         self.doc.layers = drawn
             .layers
             .iter()
@@ -979,6 +980,18 @@ mod tests {
         let mut ids: std::collections::HashSet<_> = builder.doc.artboards.iter().map(|board| board.id).collect();
         assert_eq!(ids.len(), drawing.pages.len());
         assert!(ids.insert(builder.doc.next_artboard_id()));
+    }
+
+    #[test]
+    fn imported_far_pages_recenter_drawing_area() {
+        let pages = vec![fh::Page { x: 0.0, y: 0.0, width: 600.0, height: 800.0 }, fh::Page { x: 20_000.0, y: 0.0, width: 600.0, height: 800.0 }];
+        let drawing = fh::Document { pages, layers: vec![], warnings: vec![] };
+        let mut builder = Builder::new(Document::new(612.0, 792.0));
+        builder.document(&drawing);
+        assert!(builder.doc.is_large_canvas());
+        assert_eq!(builder.doc.canvas_center, Some(builder.doc.artboards_center()));
+        assert_eq!(builder.doc.artboards.len(), 2);
+        assert!(builder.doc.artboards.iter().all(|b| builder.doc.artboard_fits_drawing_area(b.rect)));
     }
 
     /// The art is 10 by 10 points and drawn at twice its size.

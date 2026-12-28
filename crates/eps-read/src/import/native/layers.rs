@@ -109,6 +109,7 @@ pub(in super::super) fn on_header_artboard(page: &mut Imported, ps: &[u8], space
     for layer in &mut doc.layers {
         place_art(Arc::make_mut(layer), &[old], &[by]);
     }
+    doc.recenter_canvas();
     for stroke in page.line_strokes.values_mut() {
         Arc::make_mut(stroke).transform(Affine::translate(by), PAGE_MOVE);
     }
@@ -559,6 +560,7 @@ pub fn layered_ai_with_mismatch(
                 && let [board] = done.artboards.as_mut_slice()
             {
                 board.rect = crop;
+                done.recenter_canvas();
             }
             let mut all = warnings;
             // The layers keep their inks: the notes on the page's mixed inks are only for its own art.
@@ -1413,6 +1415,7 @@ fn place_pages(boards: &[(String, Rect)], active: Option<usize>, doc: &mut Docum
     for (a, v) in doc.artboards.iter_mut().zip(&moves) {
         a.rect = a.rect + *v;
     }
+    doc.recenter_canvas();
     true
 }
 
