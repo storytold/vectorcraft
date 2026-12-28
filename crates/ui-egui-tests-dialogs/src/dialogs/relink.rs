@@ -353,6 +353,17 @@ mod tests {
     }
 
     #[test]
+    fn an_unknown_id_prevents_the_relink_dialog_from_opening() {
+        let (mut app, dir) = setup("unknown-id", &["one.png"]);
+        let id = place(&mut app, &dir.join("one.png"));
+        let unknown = 987_654_321_u64;
+        let error = app.run("ui.relinkDialog", json!({"ids": [id, unknown]})).unwrap_err();
+        assert!(error.to_string().contains(&unknown.to_string()), "{error}");
+        assert!(open_dialogs(&app).is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn different_files_found_from_one_stored_path_get_separate_rows() {
         let (mut app, dir) = setup("found-per-relative", &[]);
         let [a, b] = ["a/x.png", "b/x.png"].map(|relative| {
@@ -372,6 +383,164 @@ mod tests {
         app.session.active_mut().unwrap().path = Some(dir.join("doc.vectorcraft").to_string_lossy().into_owned());
         app.run("ui.relinkDialog", json!({"ids": [a, b]})).unwrap();
         assert_eq!(fields(&app)["links"], json!([{"name": "x.png", "ids": [a]}, {"name": "x.png", "ids": [b]}]));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn different_hidden_stored_paths_that_find_one_file_get_separate_rows() {
+        use vectorcraft_engine::file_access::{AutomationRoots, confine};
+
+        let (mut app, dir) = setup("hidden-paths-one-found", &["new/x.png"]);
+        let found = dir.join("new/x.png");
+        let ids = ["a/x.png", "b/x.png"].map(|stored| {
+            let id = place(&mut app, &found);
+            let doc = std::sync::Arc::make_mut(&mut app.session.active_mut().unwrap().doc);
+            let Some(vectorcraft_doc::NodeKind::Image(im)) = doc.node_mut(vectorcraft_doc::NodeId(id)).map(|n| &mut n.kind) else {
+                panic!("expected a linked image");
+            };
+            let link = im.link.as_mut().unwrap();
+            link.path = dir.join(stored).to_string_lossy().into_owned();
+            link.relative = Some("new/x.png".into());
+            id
+        });
+        app.session.active_mut().unwrap().path = Some(dir.join("doc.vectorcraft").to_string_lossy().into_owned());
+        let roots = AutomationRoots::new(&[&dir.join("new")], &[]).unwrap().unwrap();
+        confine(Some(&roots), || {
+            let check = app.run("links.check", json!({"ids": ids})).unwrap();
+            let links = check["links"].as_array().unwrap();
+            assert_eq!(links.len(), ids.len());
+            for link in links {
+                assert_eq!(link.get("path"), None);
+                let path = std::path::Path::new(link["found"].as_str().unwrap());
+                assert_eq!(path.canonicalize().unwrap(), found.canonicalize().unwrap());
+            }
+            app.run("ui.relinkDialog", json!({"ids": ids})).unwrap();
+        });
+        let [a, b] = ids;
+        assert_eq!(fields(&app)["links"], json!([{"name": "x.png", "ids": [a]}, {"name": "x.png", "ids": [b]}]));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A document with two linked images named x.png, in the folders `a` and `b` → (app, folder, ids).
+    fn two_of_one_name(name: &str) -> (VectorcraftApp, std::path::PathBuf, [u64; 2]) {
+        let (mut app, dir) = setup(name, &[]);
+        let ids = ["a", "b"].map(|folder| {
+            let path = dir.join(folder).join("x.png");
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, png([200, 0, 0])).unwrap();
+            place(&mut app, &path)
+        });
+        (app, dir, ids)
+    }
+
+    #[test]
+    fn rows_for_files_of_one_name_show_their_folders() {
+        use crate::tests::panel_harness::Panel;
+        use craft::ui::runtime::windows::WindowHost;
+
+        let (mut app, dir, [a, b]) = two_of_one_name("folders");
+        let other = new_file(&dir, "y.png");
+        let c = place(&mut app, std::path::Path::new(&other));
+        let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+        panel.room(egui::vec2(900.0, 700.0));
+        panel.app().run("ui.relinkDialog", json!({"ids": [a, b, c]})).unwrap();
+        panel.frame();
+        let (names, folders) = (panel.painted("x.png"), [panel.painted("a"), panel.painted("b")]);
+        assert_eq!((names.len(), folders[0].len(), folders[1].len()), (2, 1, 1));
+        let middles = [names[0], folders[0][0], names[1], folders[1][0]].map(|text| text.center().y);
+        assert!(middles.is_sorted_by(|above, below| above < below), "each folder is under its name: {middles:?}");
+        assert_eq!((panel.painted("y.png").len(), panel.painted("new").len()), (1, 0), "a name of its own shows no folder");
+        let tree = WindowHost::of(panel.ctx()).access_tree(egui::ViewportId::ROOT).expect("an accessibility tree");
+        let mut descriptions: Vec<_> =
+            tree.keys().into_iter().filter(|&key| tree.name_of(key) == Some("x.png")).map(|key| tree.description_of(key)).collect();
+        descriptions.sort_unstable();
+        assert_eq!(descriptions, [Some("a"), Some("b")]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Under a read root that leaves the files out, each has a row of its own that shows no folder.
+    #[test]
+    fn files_outside_the_read_roots_keep_their_rows_and_show_no_folder() {
+        use crate::tests::panel_harness::Panel;
+        use vectorcraft_engine::file_access::{AutomationRoots, confine};
+
+        let (mut app, dir, [a, b]) = two_of_one_name("outside-roots");
+        let path = dir.join("a").join("x.png");
+        std::fs::write(&path, png([0, 200, 0])).unwrap();
+        let a_again = place(&mut app, &path);
+        let roots = AutomationRoots::new(&[&dir.join("new")], &[]).unwrap().unwrap();
+        let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+        panel.room(egui::vec2(900.0, 700.0));
+        confine(Some(&roots), || panel.app().run("ui.relinkDialog", json!({"ids": [a, b, a_again]}))).unwrap();
+        panel.frame();
+        assert_eq!(fields(&panel.app())["links"], json!([{"name": "x.png", "ids": [a, a_again]}, {"name": "x.png", "ids": [b]}]));
+        assert_eq!([panel.painted("x.png").len(), panel.painted("a").len(), panel.painted("b").len()], [2, 0, 0]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn placed_documents_outside_the_read_roots_share_a_row_by_stored_path() {
+        use vectorcraft_engine::file_access::{AutomationRoots, confine};
+
+        let (mut app, dir) = setup("placed-outside-roots", &[]);
+        let source = dir.join("a/card.vectorcraft");
+        let other = dir.join("b/card.vectorcraft");
+        for path in [&source, &other] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        }
+        let mut writer = Session::new();
+        writer.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+        writer.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+        writer.execute("document.save", &json!({"path": source})).unwrap();
+        let a = place(&mut app, &source);
+        writer.execute("shape.rectangle", &json!({"x": 40, "y": 40, "width": 30, "height": 30})).unwrap();
+        writer.execute("document.save", &json!({"path": source})).unwrap();
+        let b = place(&mut app, &source);
+        writer.execute("document.save", &json!({"path": other})).unwrap();
+        let c = place(&mut app, &other);
+
+        let doc = &app.session.active().unwrap().doc;
+        let [first, second, _] = [a, b, c].map(|id| {
+            let node = doc.node(vectorcraft_doc::NodeId(id)).unwrap();
+            let vectorcraft_doc::NodeKind::PlacedDocument(placed) = &node.kind else {
+                panic!("expected a linked placed document");
+            };
+            placed.key.clone()
+        });
+        assert_ne!(first, second);
+
+        let roots = AutomationRoots::new(&[&dir.join("new")], &[]).unwrap().unwrap();
+        confine(Some(&roots), || app.run("ui.relinkDialog", json!({"ids": [a, b, c]}))).unwrap();
+        assert_eq!(fields(&app)["links"], json!([{"name": "card.vectorcraft", "ids": [a, b]}, {"name": "card.vectorcraft", "ids": [c]}]));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_layer_and_a_brush_share_one_row_for_a_file_outside_the_read_roots() {
+        use vectorcraft_engine::file_access::{AutomationRoots, confine};
+
+        let (mut app, dir) = setup("brush-outside-roots", &["photo.png"]);
+        let path = dir.join("photo.png");
+        let source = place(&mut app, &path);
+        app.run("brush.new", json!({"type": "scatter", "name": "Photo", "ids": [source]})).unwrap();
+        app.run("edit.clear", json!({"ids": [source]})).unwrap();
+        std::fs::write(&path, png([0, 200, 0])).unwrap();
+        place(&mut app, &path);
+
+        let list = app.run("links.list", json!({})).unwrap();
+        let rows = list["links"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1]["owner"]["kind"], "brush");
+        let ids = [0, 1].map(|i| rows[i]["id"].as_u64().unwrap());
+        let roots = AutomationRoots::new(&[&dir.join("new")], &[]).unwrap().unwrap();
+        confine(Some(&roots), || {
+            let check = app.run("links.check", json!({"ids": ids})).unwrap();
+            let links = check["links"].as_array().unwrap();
+            assert_eq!(links.len(), 2);
+            assert!(links.iter().all(|link| link["path"].is_null() && link["found"].is_null()));
+            app.run("ui.relinkDialog", json!({"ids": ids})).unwrap();
+        });
+        assert_eq!(fields(&app)["links"], json!([{"name": "photo.png", "ids": ids}]));
         let _ = std::fs::remove_dir_all(dir);
     }
 

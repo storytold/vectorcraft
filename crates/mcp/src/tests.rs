@@ -1049,11 +1049,11 @@ fn fake_app_with(refusal: Option<&'static str>, set_answer: SetAnswer) -> (Strin
     let addr = listener.local_addr().unwrap().to_string();
     let h = std::thread::spawn(move || {
         let (stream, _) = listener.accept().unwrap();
-        let mut out = stream.try_clone().unwrap();
+        let mut out = &stream;
         let mut seen = vec![];
         // A dialog is open until `ui.dialog.cancel` closes it; then `ui.dialog.set` is refused, as in the app.
         let mut dialog_open = true;
-        for line in BufReader::new(stream).lines() {
+        for line in BufReader::new(&stream).lines() {
             let msg: Value = serde_json::from_str(&line.unwrap()).unwrap();
             let reply = match msg["method"].as_str().unwrap() {
                 "auth" if msg["params"]["token"] == TOKEN => json!({"ok": true}),
@@ -1281,9 +1281,9 @@ fn remote_does_not_replay_when_edit_reply_is_lost() {
             stream.set_nonblocking(false).unwrap();
             stream.set_read_timeout(Some(timeout)).unwrap();
             stream.set_write_timeout(Some(timeout)).unwrap();
-            let mut out = stream.try_clone().unwrap();
-            let mut reader = BufReader::new(stream);
-            accept_sign_in(&mut reader, &out);
+            let mut out = &stream;
+            let mut reader = BufReader::new(&stream);
+            accept_sign_in(&mut reader, out);
             for _ in 0..2 {
                 let mut line = String::new();
                 reader.read_line(&mut line).unwrap();
@@ -1408,6 +1408,11 @@ fn headless_file_tools_send_paths_as_given() {
     call(&mut s, 3, "export", json!({"path": "rel/out.png"}));
     call(&mut s, 4, "export", json!({"format": "svg", "options": {"path": "rel/opt.svg"}}));
     call(&mut s, 5, "screenshot", json!({"path": "rel/shot.png"}));
+    // A path that is not a string is refused before anything is sent.
+    for tool in ["save_file", "screenshot"] {
+        let r = call(&mut s, 6, tool, json!({"path": ["rel/a.svg"]}));
+        assert_eq!(r["isError"], true, "{tool}: {r}");
+    }
     let seen = seen.borrow();
     assert_eq!(seen.len(), 5, "{seen:?}");
     assert_eq!(seen[0]["path"], "rel/in.svg");
@@ -1450,9 +1455,9 @@ fn remote_rejects_uncorrelated_replies_without_replaying() {
                 stream.set_nonblocking(false).unwrap();
                 stream.set_read_timeout(Some(timeout)).unwrap();
                 stream.set_write_timeout(Some(timeout)).unwrap();
-                let mut out = stream.try_clone().unwrap();
-                let mut reader = BufReader::new(stream);
-                accept_sign_in(&mut reader, &out);
+                let mut out = &stream;
+                let mut reader = BufReader::new(&stream);
+                accept_sign_in(&mut reader, out);
                 let mut line = String::new();
                 reader.read_line(&mut line).unwrap();
                 let msg: Value = serde_json::from_str(&line).unwrap();
@@ -1500,9 +1505,9 @@ fn remote_rejects_a_reply_with_a_mismatched_id_and_reconnects() {
         let mut seen = vec![];
         for stream in listener.incoming().flatten().take(2) {
             stream.set_read_timeout(Some(WAIT)).unwrap();
-            let mut out = stream.try_clone().unwrap();
-            let mut reader = BufReader::new(stream);
-            accept_sign_in(&mut reader, &out);
+            let mut out = &stream;
+            let mut reader = BufReader::new(&stream);
+            accept_sign_in(&mut reader, out);
             let mut line = String::new();
             if reader.read_line(&mut line).unwrap_or(0) == 0 {
                 continue;
@@ -1536,14 +1541,14 @@ fn remote_reports_the_reason_of_a_refusal_without_an_id() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap().to_string();
     let h = std::thread::spawn(move || {
-        let (mut refused, _) = listener.accept().unwrap();
+        let (refused, _) = listener.accept().unwrap();
         // The request is read first, so the refusal answers it and the close is orderly.
         refused.set_read_timeout(Some(WAIT)).unwrap();
-        let mut reader = BufReader::new(refused.try_clone().unwrap());
+        let mut reader = BufReader::new(&refused);
         accept_sign_in(&mut reader, &refused);
         let _ = reader.read_line(&mut String::new());
-        writeln!(refused, "{}", json!({"id": null, "ok": false, "error": "request exceeds 16 bytes"})).unwrap();
-        drop((reader, refused));
+        writeln!(&refused, "{}", json!({"id": null, "ok": false, "error": "request exceeds 16 bytes"})).unwrap();
+        drop(refused);
         let (mut over, _) = listener.accept().unwrap();
         over.set_read_timeout(Some(WAIT)).unwrap();
         writeln!(over, "{}", json!({"id": null, "ok": false, "error": "connection limit reached"})).unwrap();
@@ -1552,10 +1557,10 @@ fn remote_reports_the_reason_of_a_refusal_without_an_id() {
         drop(over);
         let (stream, _) = listener.accept().unwrap();
         stream.set_read_timeout(Some(WAIT)).unwrap();
-        let mut out = stream.try_clone().unwrap();
+        let mut out = &stream;
         let mut line = String::new();
-        let mut reader = BufReader::new(stream);
-        accept_sign_in(&mut reader, &out);
+        let mut reader = BufReader::new(&stream);
+        accept_sign_in(&mut reader, out);
         reader.read_line(&mut line).unwrap();
         let msg: Value = serde_json::from_str(&line).unwrap();
         writeln!(out, "{}", json!({"ok": true, "result": 7, "id": msg["id"]})).unwrap();
@@ -1645,7 +1650,7 @@ fn signed_in_with(listener: &std::net::TcpListener, connect: crate::backend::Con
         let app = scope.spawn(|| {
             let (stream, _) = listener.accept().unwrap();
             stream.set_read_timeout(Some(WAIT)).unwrap();
-            accept_sign_in(&mut BufReader::new(stream.try_clone().unwrap()), &stream);
+            accept_sign_in(&mut BufReader::new(&stream), &stream);
             stream
         });
         let remote = Remote::connect_with(&addr, TOKEN, connect).unwrap();
@@ -1689,15 +1694,14 @@ fn remote_edit_succeeds_once_when_app_restarts() {
         let timeout = WAIT;
         old_connection.set_read_timeout(Some(timeout)).unwrap();
         old_connection.set_write_timeout(Some(timeout)).unwrap();
-        let mut reader = BufReader::new(old_connection.try_clone().unwrap());
-        let mut writer = old_connection;
+        let mut reader = BufReader::new(&old_connection);
         let mut line = String::new();
         reader.read_line(&mut line).unwrap();
         let message: Value = serde_json::from_str(&line).unwrap();
         assert_eq!(message["method"], "document.inspect");
         let result = Headless::with_document().call("document.inspect", message["params"].clone()).unwrap();
-        writeln!(writer, "{}", json!({"id": message["id"], "ok": true, "result": result})).unwrap();
-        writer
+        writeln!(&old_connection, "{}", json!({"id": message["id"], "ok": true, "result": result})).unwrap();
+        old_connection
     });
     let inspected = remote.call("document.inspect", json!({})).unwrap();
     assert!(inspected["objects"].as_u64().unwrap() > 0);
@@ -1725,12 +1729,12 @@ fn remote_edit_succeeds_once_when_app_restarts() {
         stream.set_nonblocking(false).unwrap();
         stream.set_read_timeout(Some(timeout)).unwrap();
         stream.set_write_timeout(Some(timeout)).unwrap();
-        let mut writer = stream.try_clone().unwrap();
+        let mut writer = &stream;
         let mut backend = Headless::with_document();
         let base = backend.call("document.inspect", json!({})).unwrap()["objects"].as_u64().unwrap();
         let mut requests = 0;
-        let mut reader = BufReader::new(stream);
-        accept_sign_in(&mut reader, &writer);
+        let mut reader = BufReader::new(&stream);
+        accept_sign_in(&mut reader, writer);
         for line in reader.lines() {
             let message: Value = serde_json::from_str(&line.unwrap()).unwrap();
             let result = backend.call(message["method"].as_str().unwrap(), message["params"].clone()).unwrap();
@@ -1761,10 +1765,10 @@ fn remote_does_not_send_on_a_connection_with_a_stray_line() {
     let h = std::thread::spawn(move || {
         let (stream, _) = listener.accept().unwrap();
         stream.set_read_timeout(Some(WAIT)).unwrap();
-        let mut out = stream.try_clone().unwrap();
+        let mut out = &stream;
         let mut line = String::new();
-        let mut reader = BufReader::new(stream);
-        accept_sign_in(&mut reader, &out);
+        let mut reader = BufReader::new(&stream);
+        accept_sign_in(&mut reader, out);
         reader.read_line(&mut line).unwrap();
         let msg: Value = serde_json::from_str(&line).unwrap();
         writeln!(out, "{}", json!({"ok": true, "result": 7, "id": msg["id"]})).unwrap();
@@ -1822,17 +1826,19 @@ fn a_remote_call_stops_waiting_for_a_sign_in_the_app_does_not_answer() {
             let accept = || {
                 let (stream, _) = listener.accept().unwrap();
                 stream.set_read_timeout(Some(WAIT)).unwrap();
-                (BufReader::new(stream.try_clone().unwrap()), stream)
+                stream
             };
-            let (mut reader, mut stream) = accept();
+            let mut stream = accept();
+            let mut reader = BufReader::new(&stream);
             reader.fill_buf().unwrap();
             if canceled {
                 raise.cancel();
             }
             let ended = call_ended.recv_timeout(WAIT);
             if app_closes {
-                drop((reader, stream));
-                (reader, stream) = accept();
+                drop(stream);
+                stream = accept();
+                reader = BufReader::new(&stream);
             }
             accept_sign_in(&mut reader, &stream);
             let mut line = String::new();
@@ -1873,7 +1879,7 @@ fn a_canceled_remote_call_reconnects_only_to_close_an_undo_group() {
     let app = std::thread::spawn(move || {
         let (stream, _) = listener.accept().unwrap();
         stream.set_read_timeout(Some(WAIT)).unwrap();
-        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut reader = BufReader::new(&stream);
         accept_sign_in(&mut reader, &stream);
         let mut line = String::new();
         reader.read_line(&mut line).unwrap();

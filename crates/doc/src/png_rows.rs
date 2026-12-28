@@ -5,7 +5,7 @@ use std::io::{Error, Write};
 
 use craft_image_codecs::{ChannelLayout, CodecError, EncodeOptions, Format, Image, PngCompression, PngRows, SampleType};
 
-use crate::cmyk::{copied, reserved};
+use crate::cmyk::{copied, reserved, zeroed};
 
 /// The minimum size of the samples, in bytes, for which importers use [`png_by_rows`]. It uses up to
 /// about 16 MiB beside the samples and the PNG, or more if a row is longer than 4 MiB.
@@ -29,6 +29,12 @@ pub struct Samples<'a> {
 /// The most bytes of the PNG in each of its [`PngParts`].
 const PART_BYTES: usize = 4 << 20;
 
+/// Bytes to allow for the first output part and the rows held between pushes to the encoder.
+pub fn band_writer_buffer_bytes() -> u64 {
+    // The codec compresses bands of about 512 KiB.
+    PART_BYTES as u64 + (512 << 10)
+}
+
 /// The bytes of a PNG's signature and header chunk.
 const HEADER: usize = 33;
 
@@ -41,6 +47,11 @@ const NO_MEMORY: &str = "not enough memory for the PNG";
 pub struct PngParts(Vec<Vec<u8>>);
 
 impl PngParts {
+    /// The bytes of the PNG in all its parts. [`Self::into_file`] takes as many again.
+    pub fn bytes(&self) -> u64 {
+        self.0.iter().map(|part| part.len() as u64).sum()
+    }
+
     /// The PNG file, declaring `ppi`, its horizontal and vertical resolution in pixels per inch. Each
     /// part is dropped once it is copied. An error when there isn't the memory for the file.
     pub fn into_file(self, ppi: Option<(f64, f64)>) -> Result<Vec<u8>, CodecError> {
@@ -90,10 +101,7 @@ fn png_in_bands(samples: Samples, icc: Option<Vec<u8>>, band_bytes: usize) -> Re
     if stride == 0 || height == 0 {
         return Err(invalid("the image is empty"));
     }
-    let gray_or_rgb = matches!(layout, ChannelLayout::Gray | ChannelLayout::GrayA | ChannelLayout::Rgb | ChannelLayout::Rgba);
-    if !gray_or_rgb || !matches!(sample, SampleType::U8 | SampleType::U16) {
-        return Err(CodecError::Unsupported { format: Format::Png, reason: "a PNG holds 8- or 16-bit gray or RGB samples".into() });
-    }
+    check_samples(layout, sample)?;
     let rows = stride.checked_mul(height as usize).and_then(|len| data.get(..len)).ok_or_else(|| invalid("the image has too few samples"))?;
     let mut bands = rows.chunks((band_bytes / stride).max(1) * stride).map(|band| {
         let copy = copied(band).map_err(|_| CodecError::LimitExceeded(NO_MEMORY.into()))?;
@@ -110,6 +118,59 @@ fn png_in_bands(samples: Samples, icc: Option<Vec<u8>>, band_bytes: usize) -> Re
     for band in bands {
         png.push(&band?)?;
     }
+    png.finish()?;
+    Ok(out)
+}
+
+/// Checks that PNG can store the declared layout and samples.
+fn check_samples(layout: ChannelLayout, sample: SampleType) -> Result<(), CodecError> {
+    let gray_or_rgb = matches!(layout, ChannelLayout::Gray | ChannelLayout::GrayA | ChannelLayout::Rgb | ChannelLayout::Rgba);
+    if !gray_or_rgb || !matches!(sample, SampleType::U8 | SampleType::U16) {
+        return Err(CodecError::Unsupported { format: Format::Png, reason: "a PNG holds 8- or 16-bit gray or RGB samples".into() });
+    }
+    Ok(())
+}
+
+/// The size and the samples of an image whose rows [`png_from_bands`] is given.
+#[derive(Clone, Copy)]
+pub struct Rows {
+    /// Each row has this many pixels.
+    pub width: u32,
+    /// The image has this many rows.
+    pub height: u32,
+    /// Each pixel uses this channel layout.
+    pub layout: ChannelLayout,
+    /// Each channel uses this sample type.
+    pub sample: SampleType,
+}
+
+/// The PNG, with fast compression, of the image whose bands of whole rows `read` hands over from the
+/// top. It carries `icc`, the ICC profile its colors are in. Beside the PNG, the writer holds a band
+/// and rows it has yet to compress. Returns an error if the declaration is unsupported, the bands
+/// don't make up the image, `read` fails, or there isn't enough memory.
+pub fn png_from_bands<E: From<CodecError>>(
+    rows: Rows,
+    icc: Option<Vec<u8>>,
+    read: impl FnOnce(&mut dyn FnMut(&Image) -> Result<(), E>) -> Result<(), E>,
+) -> Result<PngParts, E> {
+    let Rows { width, height, layout, sample } = rows;
+    check_samples(layout, sample)?;
+    let invalid = || CodecError::InvalidImage("the image is too wide".into());
+    let stride = (width as usize).checked_mul(layout.channels() * sample.bytes()).ok_or_else(invalid)?;
+    // An empty row gives the header its width, layout, depth and profile.
+    let row = zeroed(stride).map_err(|_| CodecError::LimitExceeded(NO_MEMORY.into()))?;
+    let mut first = Image::from_raw(width, 1, layout, sample, row)?;
+    first.icc = icc.filter(|icc| !icc.is_empty());
+    let options = EncodeOptions { png_compression: PngCompression::Fast, ..EncodeOptions::default() };
+    let mut out = PngParts(Vec::new());
+    let mut png = PngRows::new(&mut out, &first, height, &options)?;
+    drop(first);
+    read(&mut |band| {
+        if band.layout() != layout || band.sample_type() != sample {
+            return Err(CodecError::InvalidImage("the band has a different channel layout or sample type".into()).into());
+        }
+        Ok(png.push(band)?)
+    })?;
     png.finish()?;
     Ok(out)
 }
@@ -170,6 +231,50 @@ mod tests {
                 assert_eq!(icc.as_deref(), Some(b"a profile".as_slice()));
             }
             assert_eq!(read(png_by_rows(samples, Some(vec![])).unwrap()), (img.clone(), None), "an empty profile is left out");
+        }
+    }
+
+    /// Bands of any number of rows make the same picture as the samples in one buffer. An image whose
+    /// bands stop early, and one whose reading fails, give an error.
+    #[test]
+    fn bands_handed_over_one_by_one_make_the_image() {
+        let img = image::RgbImage::from_fn(7, 5, |x, y| image::Rgb([(x * 31) as u8, (y * 47) as u8, (x * y * 9) as u8]));
+        let rows = Rows { width: 7, height: 5, layout: ChannelLayout::Rgb, sample: SampleType::U8 };
+        let written = |bands: &[std::ops::Range<usize>]| {
+            png_from_bands::<CodecError>(rows, Some(b"a profile".to_vec()), |push| {
+                bands.iter().try_for_each(|band| {
+                    let data = img.as_raw()[band.start * 21..band.end * 21].to_vec();
+                    push(&Image::from_raw(7, band.len() as u32, ChannelLayout::Rgb, SampleType::U8, data)?)
+                })
+            })
+        };
+        let png = written(&[0..1, 1..4, 4..5]).unwrap();
+        assert_eq!(png.bytes(), png.0.concat().len() as u64);
+        assert_eq!(read(png), (DynamicImage::ImageRgb8(img.clone()), Some(b"a profile".to_vec())));
+        assert!(written(&[0..1, 1..4]).is_err(), "a row is missing");
+        let failed = png_from_bands(rows, None, |_| Err(CodecError::InvalidImage("damaged".into()))).err();
+        assert!(matches!(failed, Some(CodecError::InvalidImage(why)) if why == "damaged"));
+    }
+
+    #[test]
+    fn bands_must_match_the_declared_layout_and_sample_type() {
+        let rows = Rows { width: 4, height: 2, layout: ChannelLayout::Rgb, sample: SampleType::U8 };
+        let wrong_layout = Image::from_u8(4, 2, ChannelLayout::Gray, vec![0; 8]).unwrap();
+        let wrong_sample = Image::from_u16(4, 2, ChannelLayout::Rgb, &[0; 24]).unwrap();
+        for band in [wrong_layout, wrong_sample] {
+            assert!(matches!(png_from_bands::<CodecError>(rows, None, |push| push(&band)), Err(CodecError::InvalidImage(_))));
+        }
+    }
+
+    #[test]
+    fn both_row_writers_refuse_unsupported_samples() {
+        for (layout, sample) in [(ChannelLayout::Cmyk, SampleType::U8), (ChannelLayout::Rgb, SampleType::F32)] {
+            let rows = Rows { width: 1, height: 1, layout, sample };
+            let samples = Samples { width: 1, height: 1, layout, sample, data: &[0; 12] };
+            let bands = png_from_bands::<CodecError>(rows, None, |_| panic!("the declaration was accepted"));
+            for result in [png_by_rows(samples, None), bands] {
+                assert!(matches!(result, Err(CodecError::Unsupported { format: Format::Png, .. })));
+            }
         }
     }
 

@@ -23,7 +23,8 @@
 //! before; on a layer that doesn't show it is left out of that layer, with a warning. The page is
 //! also the safety net: when the layers' art looks different from it (one draws an object the
 //! other doesn't, or much of it differs; an EPS whose page is its art's box has nothing printed
-//! outside it), the page is used. A `.ai` whose text document makes all of its type, with no
+//! outside it), the page is used. Type of the page that layers read completely have only as
+//! outlines isn't such a difference: the page is then another version of the art. A `.ai` whose text document makes all of its type, with no
 //! object unread and nothing else that the page would decide, opens from its layers without its
 //! PDF part being imported, so nothing is compared ([`ai_layers_alone`]).
 //!
@@ -59,7 +60,7 @@ pub(super) use build::placed_documents;
 use build::{Frame, MADE, prune_unseen};
 pub use build::{MAX_WRAP_WORK, scale_art, scale_blend_distances, scale_document};
 #[cfg(test)]
-pub(crate) use build::{READ_AFRESH, StepsRead, ready_blends, waiting_art};
+pub(crate) use build::{PAGE_TYPE_ALONE, PAGE_TYPE_AS_OUTLINES, READ_AFRESH, StepsRead, ready_blends, waiting_art};
 pub(crate) use build::{data_effect_scaling, keep_steps_in_symbols, place_instances_by, put_back_in_symbols, scale_read_symbols};
 #[cfg(test)]
 use compare::{

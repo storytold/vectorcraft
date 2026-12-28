@@ -43,6 +43,9 @@ pub struct LiveEntry {
     /// The command that was recorded, played back as it was journaled.
     pub command: String,
     pub params: serde_json::Value,
+    /// The entry of the preceding hand-drawn stroke that this command ran on, by selection or by id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ran_on_stroke: Option<u64>,
     #[serde(default)]
     pub lock: Lock,
     /// Pause recording commands of this entry's type while ticked.
@@ -282,11 +285,22 @@ impl ActionStudio {
     /// Record a command and return take-back info for the journal entry that recorded it,
     /// or `None` when nothing was recorded (paused, type-paused, limit 0, or id overflow).
     pub fn record_tracked(&mut self, name: String, command: String, params: serde_json::Value) -> Option<RecordedEntry> {
+        self.record_tracked_on_stroke(name, command, params, None)
+    }
+
+    /// Record a command with the id of the stroke it ran on, if any.
+    pub fn record_tracked_on_stroke(
+        &mut self,
+        name: String,
+        command: String,
+        params: serde_json::Value,
+        ran_on_stroke: Option<u64>,
+    ) -> Option<RecordedEntry> {
         if self.recording_paused || self.limit == 0 || self.type_paused(&command) {
             return None;
         }
         let id = self.alloc_id()?;
-        let entry = LiveEntry { id, name, command, params, lock: Lock::None, pause_type: false, hotkey: None };
+        let entry = LiveEntry { id, name, command, params, ran_on_stroke, lock: Lock::None, pause_type: false, hotkey: None };
         let size = entry_bytes(&entry);
         self.nodes.push(LiveNode::Entry(entry));
         self.set_size(id, size);
@@ -922,16 +936,28 @@ impl ActionStudio {
         Some(id)
     }
 
+    /// Is `id` the entry recorded last of those still in the list, wherever it was moved?
+    pub fn is_newest_entry(&self, id: u64) -> bool {
+        // A newer entry is usually at the end, so the search starts there.
+        let newer = self.nodes.iter().rev().any(|node| match node {
+            LiveNode::Entry(entry) => entry.id > id,
+            LiveNode::Group(group) => group.children.iter().any(|entry| entry.id > id),
+        });
+        !newer && self.find_entry(id).is_some()
+    }
+
+    /// The recorded entries an item plays, in playback order.
+    pub fn entries_to_play(&self, id: u64) -> &[LiveEntry] {
+        if let Some(entry) = self.find_entry(id) {
+            return std::slice::from_ref(entry);
+        }
+        self.find_group(id).map_or(&[], |group| group.children.as_slice())
+    }
+
     /// The steps an entry or a group plays, in order: one step for an entry, the group's
     /// children for a group.
     pub fn steps(&self, id: u64) -> Vec<(String, serde_json::Value)> {
-        if let Some(entry) = self.find_entry(id) {
-            return vec![(entry.command.clone(), entry.params.clone())];
-        }
-        match self.find_group(id) {
-            Some(group) => group.children.iter().map(|e| (e.command.clone(), e.params.clone())).collect(),
-            None => Vec::new(),
-        }
+        self.entries_to_play(id).iter().map(|entry| (entry.command.clone(), entry.params.clone())).collect()
     }
 }
 

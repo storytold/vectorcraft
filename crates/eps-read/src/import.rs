@@ -429,7 +429,7 @@ fn held_program<'a>(file: &EpsFile<'a>, dsc: &Dsc, editing_data: bool) -> Result
         return Ok(Some(ps));
     }
     let has_copy = |marks: Marks| marks.private || marks.layers;
-    if editing_data && (dsc.own_legacy || dsc.illustrator || has_copy(file.marks()?)) { file.program().map(Some) } else { Ok(None) }
+    if editing_data && (dsc.own_legacy || dsc.illustrator || has_copy(file.marks()?)) { file.editing_program().map(Some) } else { Ok(None) }
 }
 
 /// [`import_names`] before the type's fonts are checked (a `.ai` when `ai_file`, see [`import_ai`]).
