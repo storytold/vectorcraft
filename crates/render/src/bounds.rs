@@ -65,7 +65,7 @@ pub fn with_path_brush_hits<R>(symbols: &SymbolBoxes, f: impl FnOnce(&dyn Fn(&No
             let path = matches!(n.kind, NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. });
             let mask = as_clip && (matches!(n.kind, NodeKind::Text(_)) || n.extras().clip_pieces);
             if (path || mask) && brush_fx::holds_brushed(symbols, n) {
-                PathBrushBounds::Cull(fx::object_brush_cull_bounds(symbols, &brushes, &shown_for_brush(n), as_clip))
+                PathBrushBounds::Cull(fx::object_brush_cull_bounds(symbols, &brushes, &shown_for_brush(n, as_clip), as_clip))
             } else {
                 PathBrushBounds::Drawn(None)
             }
@@ -80,17 +80,40 @@ pub fn with_path_brush_hits<R>(symbols: &SymbolBoxes, f: impl FnOnce(&dyn Fn(&No
             }
             PathBrushBounds::Cull(None) => {}
         }
-        let drawn = fx::object_brush_bounds(symbols, &brushes, &shown_for_brush(n), as_clip);
+        let drawn = fx::object_brush_bounds(symbols, &brushes, &shown_for_brush(n, as_clip), as_clip);
         *bounds = PathBrushBounds::Drawn(drawn);
         drawn.is_some_and(meets)
     })
 }
 
-fn shown_for_brush(n: &Node) -> Cow<'_, Node> {
+/// `n` as if it were shown. A clipping path made of pieces ([`vectorcraft_doc::NodeExtras::clip_pieces`])
+/// paints as one path, so its hidden pieces are shown too.
+fn shown_for_brush(n: &Node, as_clip: bool) -> Cow<'_, Node> {
+    if as_clip && n.extras().clip_pieces {
+        return shown_pieces(n);
+    }
     let mut shown = Cow::Borrowed(n);
     // The clip paint split itself checks visibility when extracting a text background.
     if !n.visible {
         shown.to_mut().visible = true;
+    }
+    shown
+}
+
+/// `n` and the pieces in it, at every depth of its plain groups, as if they were shown. Only hidden
+/// pieces and the groups that hold them are copied.
+fn shown_pieces(n: &Node) -> Cow<'_, Node> {
+    let mut shown = Cow::Borrowed(n);
+    if !n.visible {
+        shown.to_mut().visible = true;
+    }
+    let NodeKind::Group { children, clip: false } = &n.kind else { return shown };
+    for (i, piece) in children.iter().enumerate() {
+        if let Cow::Owned(piece) = shown_pieces(piece)
+            && let Some(slot) = shown.to_mut().children_mut().and_then(|pieces| pieces.get_mut(i))
+        {
+            *slot = Arc::new(piece);
+        }
     }
     shown
 }
