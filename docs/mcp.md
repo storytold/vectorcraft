@@ -24247,7 +24247,9 @@ A role counts only when the top stroke is visible and has positive width and opa
 lines on layers other than the cut layer and the marks layer are in neither file. Their fills are omitted too.
 A warning names each affected layer. Artwork in separate objects still prints. If a blend, envelope, repeat,
 or Intertwine object on a printing artwork layer contains both role lines and other artwork, the command fails
-and asks you to put them in separate objects. A clipping path's own visible fill or stroke counts as artwork.
+and asks you to put them in separate objects. A clipping path's own visible fill or stroke counts as artwork, and so
+does paint on the blend, envelope, repeat or Intertwine object itself, such as Crop Marks. A source of a Template
+Repeater that matches no area by name does not count.
 Lines inside a symbol or a placed file are not recognized and print with the rest of its art.
 Both PDFs have every artboard and no editing data, and both are made before either is written.
 The suffixes must differ after case and Unicode normalization. If either destination name is taken, including by

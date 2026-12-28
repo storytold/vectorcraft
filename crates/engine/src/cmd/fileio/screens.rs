@@ -206,7 +206,9 @@ pub(crate) const UNWRITTEN_FORMATS: [&str; 9] = ["template", "txt", "dxf", "emf"
 /// Whether a format row can write a file with the extension `ext`, in lower case.
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn writes_extension(ext: &str) -> bool {
-    super::format(ext).is_some_and(|f| f.write && !UNWRITTEN_FORMATS.contains(&f.id) && f.extensions.first() == Some(&ext))
+    let added = super::plugin_formats();
+    let mut written = super::FORMATS.iter().chain(added.iter().copied()).filter(|f| f.write && !UNWRITTEN_FORMATS.contains(&f.id));
+    written.any(|f| f.extensions.first() == Some(&ext))
 }
 
 /// The extensions of the files an export with params `p` writes besides a ZIP.

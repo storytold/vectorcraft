@@ -24,7 +24,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Export Print and Cut PDFs…",
         ["Object", "Cutting"],
         None,
-        "{folder: absolute path of a folder (created when missing), name: job name (surrounding spaces and a lowercase .pdf ending are removed; control characters are refused), cut?: top-level layer id (default: the only layer of nothing but Cut and fold lines that has Cut lines, or when no layer has Cut lines the only one of nothing but fold lines), marks?: top-level layer id or null for none (default: the layer cut.marks made), printSuffix?: \"_print\", cutSuffix?: \"_cut\"} write <name><printSuffix>.pdf, the visible printing layers and the marks with the cut layer hidden and set not to print, and <name><cutSuffix>.pdf, only the cut layer and the marks. Both have every artboard and no editing data. A role counts only on a visible top stroke with positive width and opacity. Objects with cut or fold lines on other layers are in neither file, including their fills. A warning names each layer. A blend, envelope, repeat, or Intertwine object on a printing artwork layer that mixes role lines with other artwork must be separated into distinct objects before exporting. A clipping path's own paint counts as artwork. An error when several cut layers fit and none is given, and when either file exists: neither is written then → {print, cut, warnings}",
+        "{folder: absolute path of a folder (created when missing), name: job name (surrounding spaces and a lowercase .pdf ending are removed; control characters are refused), cut?: top-level layer id (default: the only layer of nothing but Cut and fold lines that has Cut lines, or when no layer has Cut lines the only one of nothing but fold lines), marks?: top-level layer id or null for none (default: the layer cut.marks made), printSuffix?: \"_print\", cutSuffix?: \"_cut\"} write <name><printSuffix>.pdf, the visible printing layers and the marks with the cut layer hidden and set not to print, and <name><cutSuffix>.pdf, only the cut layer and the marks. Both have every artboard and no editing data. A role counts only on a visible top stroke with positive width and opacity. Objects with cut or fold lines on other layers are in neither file, including their fills. A warning names each layer. A blend, envelope, repeat, or Intertwine object on a printing artwork layer that mixes role lines with other artwork must be separated into distinct objects before exporting. Such an object's own paint (Crop Marks, say) and a clipping path's own paint count as artwork. An error when several cut layers fit and none is given, and when either file exists: neither is written then → {print, cut, warnings}",
         has_doc,
         export
     )]
@@ -880,11 +880,19 @@ mod tests {
         };
         let ends = [line(&mut s, 200.0), line(&mut s, 400.0)];
         s.execute("select.set", &json!({"ids": ends})).unwrap();
-        s.execute("object.blend.make", &json!({})).unwrap();
+        let blend = s.execute("object.blend.make", &json!({})).unwrap()["id"].as_u64().unwrap();
         add_lines(&mut s, "Knife", "cut", 320.0);
         let dir = TempDir::new("paired-blend");
         let (_, print, _) = pair(&mut s, &dir, json!({}));
         assert!(shows(&print, 120.0) && !shows(&print, 420.0));
+        // Crop Marks on the blend itself are artwork.
+        s.edit("Add crop marks", |d, _| {
+            let marks = vectorcraft_doc::Effect { id: "cropMarks".into(), params: json!({}), visible: true };
+            d.node_mut(NodeId(blend)).unwrap().appearance.effects.push(marks);
+            Ok(())
+        })
+        .unwrap();
+        assert!(refused(&mut s, json!({})).contains(&format!("Object {blend} on layer")));
     }
 
     /// A Template Repeater does not draw a source that shares no name with an area, so a role on that

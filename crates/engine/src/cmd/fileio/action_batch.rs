@@ -2696,6 +2696,10 @@ mod tests {
         let saved = json!({"command": "document.exportForScreens", "params": {"exportPreset": "Icons"}});
         let assets = json!({"command": "assets.export", "params": {"folder": folder}});
         let meshes = json!({"command": "assets.export3D", "params": {"folder": folder}});
+        // The values of a data set are data, and a step whose params are refused writes nothing.
+        let values = json!({"command": "dataset.set", "params": {"values": {"Art": pdfs}}});
+        let unnamed = json!({"command": "cut.exportPdfs", "params": {"folder": folder}});
+        let unknown_preset = json!({"command": "document.exportForScreens", "params": {"folder": folder, "exportPreset": "Missing"}});
         let cases: &[(&Value, &str, bool)] = &[
             (&pdfs, "Panel_print.pdf", true),
             (&pdfs, "Panel-knife.pdf", true),
@@ -2723,6 +2727,10 @@ mod tests {
             (&assets, "Logo.txt", false),
             (&meshes, "Box.mtl", true),
             (&meshes, "2x/Box.mtl", false),
+            (&values, "Panel_print.pdf", false),
+            (&unnamed, "Panel_print.pdf", false),
+            (&unknown_preset, "Logo.png", false),
+            (&sorted("sideways"), "Logo.png", false),
         ];
         for &(step, name, written) in cases {
             let file = out.join(name);
@@ -2746,12 +2754,16 @@ mod tests {
         }
         let print = out.join("Panel_print.pdf");
         std::fs::write(&print, "kept").unwrap();
-        let mut p = failing_batch(Path::new("unused"), &print, true);
-        p["source"] = json!("datasets");
+        let sources = vectorcraft_testkit::TempDir::new("log-folder-export-sources");
+        write_svg(&sources, "a.svg", "red");
+        let mut p = failing_batch(&sources, &print, true);
         p["commands"] = json!([pdfs]);
-        let e = s.execute("action.batch", &p).unwrap_err().to_string();
-        assert!(e.contains("names a file a step of the action uses"), "{e}");
-        assert_eq!(std::fs::read(&print).unwrap(), b"kept");
+        for source in ["folder", "datasets"] {
+            p["source"] = json!(source);
+            let e = s.execute("action.batch", &p).unwrap_err().to_string();
+            assert!(e.contains("names a file a step of the action uses"), "{source}: {e}");
+            assert_eq!(std::fs::read(&print).unwrap(), b"kept", "{source}");
+        }
         // Override Export gives the step a folder of its own, so the batch plays; the step then fails,
         // as this document has no cut lines, and the log says so.
         let dest = vectorcraft_testkit::TempDir::new("log-folder-export-out");
