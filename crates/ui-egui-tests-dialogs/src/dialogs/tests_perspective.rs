@@ -1145,10 +1145,11 @@ fn the_presets_manager_selects_accented_names_in_any_case() {
 }
 
 /// The selected preset's settings stand beside the list, and under it in a narrow window, where a pick still shows the
-/// settings of the picked preset.
+/// settings of the picked preset. In a window 420 wide the buttons under the list wrap, and the settings still fit
+/// beside it.
 #[test]
 fn the_presets_managers_settings_go_under_the_list_in_a_narrow_window() {
-    for (width, beside) in [(1200.0, true), (420.0, false)] {
+    for (width, beside) in [(1200.0, true), (420.0, true), (360.0, false)] {
         let mut panel = Panel::new(app(), crate::tests::picks::dialogs);
         panel.exact_window(egui::vec2(width, 1200.0));
         panel.app().run("ui.perspectivePresetsDialog", json!({})).unwrap();
