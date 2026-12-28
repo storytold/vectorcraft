@@ -215,7 +215,7 @@ pub trait Tool: Send {
         false
     }
     /// Does the drag in progress ask the host to show the outlines of the art as it was before the
-    /// drag, under the tool's own overlays?
+    /// drag, beside the tool's own overlays?
     fn shows_original(&self) -> bool {
         false
     }

@@ -2580,20 +2580,18 @@ impl Session {
 
     /// The outlines of the art a drag of the active tool transforms, where the canvas drew it before
     /// the drag, while the tool asks for them ([`Tool::shows_original`]): the objects selected whole
-    /// and the paths with selected anchors. None with Real-time Drawing off, where the art itself
-    /// stays in place until the release. They are kept for as long as the previews start from the
-    /// same document.
+    /// and the paths with selected anchors. None while no preview has moved the art, as with Real-time
+    /// Drawing off, where it stays in place until the release. They are kept for as long as the
+    /// previews start from the same document.
     fn original_outlines(&mut self) -> Option<Overlay> {
-        let wanted = self.prefs.real_time_drawing && self.tool.shows_original();
         let kept = self.original_outlines.take();
-        let st = self.active().filter(|_| wanted)?;
-        let it = st.interaction.as_ref()?;
+        let st = self.active().filter(|_| self.tool.shows_original())?;
+        let it = st.interaction.as_ref().filter(|it| it.preview.is_some() && !it.preview_queued)?;
         let snapshot = (st.uid, it.revision);
         let outlines = kept.filter(|o| o.snapshot == snapshot).unwrap_or_else(|| {
             let mut ids = it.selection.whole();
             ids.extend(it.selection.anchors.keys());
-            let doc = vectorcraft_doc::hit::drawn_document(&it.doc, ids.iter().copied());
-            let paths = outlines_of(&doc, &ids).into();
+            let paths = outlines_of(&it.doc, &ids).into();
             let revision = crate::cmd::globaledit::next_outlines_revision();
             OriginalOutlines { snapshot, overlay: Overlay::Outlines { paths, color: FEEDBACK, revision } }
         });
@@ -2602,6 +2600,10 @@ impl Session {
         Some(overlay)
     }
 
+    /// What the canvas draws over the document in `view`: the active tool's own marks, the perspective
+    /// grid, guides and Global Edit highlights, the outlines of a preview that Real-time Drawing off
+    /// holds back, and the outlines of the art as it was, for a drag that asks for them
+    /// ([`Tool::shows_original`]).
     pub fn overlays(&mut self, view: ViewInfo) -> Vec<Overlay> {
         // The Blend tool's first pick is not marked after an edit that dropped it.
         self.tell_tool_history_moved();
@@ -3870,11 +3872,12 @@ fn outlines_for_selection(doc: &vectorcraft_doc::Document, selection: &Selection
     outlines_of(doc, objects).into_iter().map(|path| Overlay::Path { path, color: FEEDBACK, width: 1.0, dashed: false }).collect()
 }
 
-/// The outlines of `objects`, a group's members each with their own, or the bounds of them all past
-/// [`FEEDBACK_MAX_POINTS`].
+/// The outlines of `objects` where the canvas draws them, a group's members each with their own, or
+/// the bounds of them all past [`FEEDBACK_MAX_POINTS`].
 fn outlines_of(doc: &vectorcraft_doc::Document, objects: &[NodeId]) -> Vec<craft_geom::BezPath> {
+    let doc = vectorcraft_doc::hit::drawn_document(doc, objects.iter().copied());
     let nodes = objects.iter().filter_map(|&id| doc.node(id));
-    vectorcraft_render::drawn_outlines(doc, nodes, FEEDBACK_MAX_POINTS)
+    vectorcraft_render::drawn_outlines(&doc, nodes, FEEDBACK_MAX_POINTS)
         .unwrap_or_else(|| doc.bounds_of(objects, true).map(|b| craft_geom::shapes::rectangle(b).to_bezpath()).into_iter().collect())
 }
 

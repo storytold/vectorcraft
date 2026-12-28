@@ -731,6 +731,28 @@ fn a_one_drag_reflect_axis_outlines_the_art_as_it_was() {
     assert_eq!(drag(&mut s), vec![Rect::new(200.0, 100.0, 240.0, 140.0)]);
 }
 
+/// The outlines of the art as it was are the same set in every step of a Reflect drag, and a new set
+/// once a command run during the drag has moved the art.
+#[test]
+fn the_outlines_of_a_one_drag_reflect_axis_follow_an_edit_during_the_drag() {
+    let v = ViewInfo { smart_guides: false, ..ViewInfo::default() };
+    let (mut s, [_, b, _]) = three_squares();
+    s.execute("prefs.set", &json!({"key": "reflectDragDrawsAxis", "value": true})).unwrap();
+    s.select_tool("reflect", v).unwrap();
+    let step = |s: &mut Session, kind, y| {
+        s.pointer(&PointerEvent::new(kind, 270.0, y), v).unwrap();
+        s.overlays(v).into_iter().find_map(|o| if let vectorcraft_tools::Overlay::Outlines { revision, .. } = o { Some(revision) } else { None })
+    };
+    assert_eq!(step(&mut s, PointerKind::Down, 50.0), None, "a press moves nothing");
+    let first = step(&mut s, PointerKind::Drag, 30.0);
+    assert!(first.is_some());
+    assert_eq!(step(&mut s, PointerKind::Drag, 20.0), first);
+    s.execute("object.transform", &json!({"ids": [b.0], "matrix": [1, 0, 0, 1, 0, 10]})).unwrap();
+    let moved = step(&mut s, PointerKind::Drag, 15.0);
+    assert!(moved.is_some() && moved != first, "{moved:?}");
+    assert_eq!(original_boxes(&mut s, v), vec![Rect::new(200.0, 110.0, 240.0, 150.0)]);
+}
+
 /// With `reflectDragDrawsAxis` on, one drag with the Reflect tool reflects the selection across the
 /// vertical line it draws. While the button is down an outline shows where the art was; the
 /// release leaves the reflected object alone, or with Alt the original and a copy, in one undo step,

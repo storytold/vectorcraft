@@ -555,6 +555,41 @@ fn a_distort_of_a_blend_of_instances_is_about_the_art_its_turned_keys_draw() {
     assert!((map * drawn_center).distance(want) < 1e-6, "{:?}, not {want:?}", map * drawn_center);
 }
 
+/// A Reflect drag that draws its axis outlines a turned key where the canvas draws it: the key as it
+/// was while the drag moves it, and with Real-time Drawing off the key as the release leaves it.
+#[test]
+fn a_reflect_drag_outlines_a_turned_key_where_it_is_drawn() {
+    use vectorcraft_tools::{Overlay, PointerEvent, PointerKind};
+    let v = ViewInfo { smart_guides: false, ..ViewInfo::default() };
+    let around = |at: &[Point]| at.iter().fold(Rect::from_points(at[0], at[0]), |b, p| b.union_pt(*p));
+    for live in [true, false] {
+        let mut s = session();
+        let bar = quarter_turned_bar(&mut s);
+        select(&mut s, &[bar]);
+        let before = around(&drawn(&s, bar));
+        s.execute("prefs.set", &json!({"values": {"reflectDragDrawsAxis": true, "realTimeDrawing": live}})).unwrap();
+        s.select_tool("reflect", v).unwrap();
+        for (kind, y) in [(PointerKind::Down, 50.0), (PointerKind::Drag, 20.0)] {
+            s.pointer(&PointerEvent::new(kind, 400.0, y), v).unwrap();
+        }
+        // The other solid paths are the ring of the target on the pressed point.
+        let boxes: Vec<Rect> = s
+            .overlays(v)
+            .iter()
+            .flat_map(|o| match o {
+                Overlay::Outlines { paths, .. } => paths.iter().map(craft_geom::Shape::bounding_box).collect(),
+                Overlay::Path { path, color, .. } if *color == vectorcraft_tools::draw2::FEEDBACK => vec![craft_geom::Shape::bounding_box(path)],
+                _ => vec![],
+            })
+            .collect();
+        assert_eq!(boxes.len(), 1, "live: {live}, {boxes:?}");
+        s.pointer(&PointerEvent::new(PointerKind::Up, 400.0, 20.0), v).unwrap();
+        let after = around(&drawn(&s, bar));
+        assert!(after.x0 > 400.0, "the key is on the other side: {after:?}");
+        assert_rect(boxes[0], if live { before } else { after }, &format!("live: {live}"));
+    }
+}
+
 #[test]
 fn replaying_a_distort_preserves_inferred_box_rounding() {
     let mut s = session();

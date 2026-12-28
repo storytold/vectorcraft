@@ -134,6 +134,12 @@ impl Drag {
     fn transforming(&self) -> bool {
         self.began && !self.pivot
     }
+
+    /// Did a drag that draws a Reflect axis end on the point it started from? One point sets no line,
+    /// as for a second click on the first point of an axis.
+    fn draws_no_line(&self, cx: &ToolContext) -> bool {
+        self.began && self.draws_axis && self.pointer.distance(self.origin) < cx.tol(3.0)
+    }
 }
 
 /// The axes a drag acts along: those of the selection's bounding box for Shear, and the page's for
@@ -750,6 +756,9 @@ impl Tool for TransformTool {
                         self.drop_axis();
                     }
                     vec![]
+                } else if d.draws_no_line(cx) {
+                    self.drop_axis();
+                    vec![Action::Cancel]
                 } else if d.began {
                     // The Alt and backquote states at release decide whether the result is a copy
                     // or moves only pattern tiles, and with anchors selected, whether Shear acts
@@ -2546,6 +2555,13 @@ mod tests {
         t.pointer(&c, &ev(PointerKind::Drag, 250.0, 20.0));
         assert_eq!(t.key(&c, ToolKey::Escape, Mods::default()), vec![Action::Cancel]);
         assert!(t.pointer(&c, &ev(PointerKind::Up, 250.0, 20.0)).is_empty());
+        assert_eq!(t.reference_point(&c), Some(clicked));
+        // A drag let go back on the pressed point has drawn no line, so it changes nothing.
+        t.pointer(&c, &ev(PointerKind::Down, 250.0, 50.0));
+        for y in [20.0, 51.0] {
+            t.pointer(&c, &ev(PointerKind::Drag, 250.0, y));
+        }
+        assert_eq!(t.pointer(&c, &ev(PointerKind::Up, 250.0, 51.0)), vec![Action::Cancel]);
         assert_eq!(t.reference_point(&c), Some(clicked));
     }
 
