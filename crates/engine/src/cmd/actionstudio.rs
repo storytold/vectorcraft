@@ -3,8 +3,10 @@
 //! not an undo step, and is not saved with the document. These commands are not journaled: an
 //! action or a replay naming entries by id would name another document's list.
 
+use std::{collections::HashSet, sync::Arc};
+
 use serde_json::{Value, json};
-use vectorcraft_doc::Lock;
+use vectorcraft_doc::{LiveEntry, Lock, NodeId};
 
 use super::{CommandSpec, Result, Session, bad, cmd, has_doc, switch_or, text_param, u64_req};
 
@@ -16,7 +18,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Action Studio List",
             [],
             None,
-            "{} the active document's Action Studio list and its settings: the recorded entries and groups in order (each entry: {id, name, command, params, lock: none|history|full, pauseType, hotkey?}; each group: {id, name, lock, collapsed, hotkey?, children}), plus {limit, recordingPaused} → {actionStudio}",
+            "{} the active document's Action Studio list and its settings: the recorded entries and groups in order (each entry: {id, name, command, params, lock: none|history|full, pauseType, hotkey?, ranOnStroke?: id of the preceding stroke whose art was selected}; each group: {id, name, lock, collapsed, hotkey?, children}), plus {limit, recordingPaused} → {actionStudio}",
             has_doc,
             list
         ),
@@ -300,6 +302,52 @@ pub(crate) fn selecting_new_art(command: &str, mut params: Value) -> (&str, Valu
     (command, params)
 }
 
+/// The commands of the tools with a Keep Selected option: the Pencil, the Paintbrush and the Blob Brush.
+const STROKES: [&str; 3] = ["path.freehand", "brush.freehand", "path.blob"];
+
+/// Is `command` with `params` a stroke that leaves its art unselected (Keep Selected off)?
+pub(crate) fn is_unselected_stroke(command: &str, params: &Value) -> bool {
+    STROKES.contains(&command) && params["keepSelected"] == false
+}
+
+/// The art a stroke command drew or changed.
+pub(crate) fn stroke_art(command: &str, result: &Value) -> Option<NodeId> {
+    result.get("id").filter(|_| STROKES.contains(&command)).and_then(Value::as_u64).map(NodeId)
+}
+
+/// A recorded hand-drawn stroke with Keep Selected off.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct PendingStroke {
+    /// The stroke's entry in the list.
+    pub(crate) entry: u64,
+    /// The object the stroke drew or changed.
+    pub(crate) art: NodeId,
+    /// The undo group that was open when the stroke was drawn.
+    pub(crate) group: Option<Arc<()>>,
+}
+
+impl PendingStroke {
+    /// Does this stroke share the document's open undo group?
+    pub(crate) fn in_open_group(&self, st: &crate::DocState) -> bool {
+        self.group.as_ref().zip(st.undo_group.as_ref()).is_some_and(|(id, group)| Arc::ptr_eq(id, &group.id))
+    }
+
+    /// Did `command` with `params`, which just ran in `st`, have this stroke selected? `step` is the
+    /// undo step the command made, which holds the selection from before it. In the stroke's own
+    /// undo group the step holds the selection from before the stroke, so the selection now counts,
+    /// and so does a stroke that is gone. A Blob Brush stroke that merges only with the selection
+    /// needs this stroke selected alone: selecting it at playback would drop the other merge targets.
+    pub(crate) fn ran_on(&self, st: &crate::DocState, step: Option<&crate::HistoryEntry>, command: &str, params: &Value) -> bool {
+        let same_group = self.in_open_group(st);
+        let step = step.filter(|_| !same_group);
+        let (doc, selection) = step.map_or((&st.doc, &st.selection), |step| (&step.doc, step.selection.as_ref()));
+        if command == "path.blob" && params["mergeOnlySelection"] == true {
+            return selection.objects == [self.art];
+        }
+        selection.contains_object(doc, self.art) || (same_group && doc.node(self.art).is_none())
+    }
+}
+
 /// What a recorded `command.batch` carries into the steps it flattens into. Restrictions
 /// combine with each nested batch's own as the runner combines them: file access ANDs (an
 /// outer `false` confines every step), save-path requirements OR. The artboard is the
@@ -436,7 +484,7 @@ pub(crate) fn resolve_transform_origin(s: &Session, command: &str, params: &mut 
 /// the journal's; replay takes the replay-only values out, as an action's steps do. `s`
 /// resolves the recorded batch's artboard into each step's own parameter, as the batch
 /// runner would resolve its outer artboard at playback.
-fn flattened_steps(s: &Session, steps: Vec<(String, Value)>) -> Vec<Value> {
+fn flattened_steps(s: &Session, steps: &[LiveEntry]) -> Vec<Value> {
     fn expand(s: &Session, step: Value, carry: &Carry, out: &mut Vec<Value>) {
         let Some(command) = step.get("command").and_then(Value::as_str).map(str::to_string) else { return };
         if command != "command.batch" {
@@ -507,10 +555,25 @@ fn flattened_steps(s: &Session, steps: Vec<(String, Value)>) -> Vec<Value> {
             }
         }
     }
+    let mut later_marks = HashSet::new();
+    let selecting: Vec<_> = steps
+        .iter()
+        .rev()
+        .map(|entry| {
+            let selects = later_marks.remove(&entry.id) && is_unselected_stroke(&entry.command, &entry.params);
+            later_marks.extend(entry.ran_on_stroke);
+            selects
+        })
+        .collect();
     let mut out = Vec::new();
     let carry = Carry { file_access: true, require_save_path: false, artboard: None };
-    for (command, params) in steps {
-        expand(s, json!({ "command": command, "params": params }), &carry, &mut out);
+    for (entry, selects) in steps.iter().zip(selecting.into_iter().rev()) {
+        let mut params = entry.params.clone();
+        if selects && let Some(fields) = params.as_object_mut() {
+            fields.insert("keepSelected".into(), Value::Bool(true));
+            fields.remove("select");
+        }
+        expand(s, json!({ "command": entry.command, "params": params }), &carry, &mut out);
     }
     out
 }
@@ -568,9 +631,9 @@ fn play(s: &mut Session, p: &Value) -> Result<Value> {
     let id = u64_req(p, "id", C)?;
     let live = &s.doc()?.action_studio;
     let (name, steps) = if let Some(entry) = live.find_entry(id) {
-        (entry.name.clone(), live.steps(id))
+        (entry.name.clone(), live.entries_to_play(id))
     } else if let Some(group) = live.find_group(id) {
-        (group.name.clone(), live.steps(id))
+        (group.name.clone(), live.entries_to_play(id))
     } else {
         return Err(bad(C, format!("no Action Studio item {id}")));
     };
@@ -592,7 +655,7 @@ fn steps(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         return Err(bad(C, format!("no Action Studio item {id}")));
     };
-    let steps = flattened_steps(s, live.steps(id));
+    let steps = flattened_steps(s, live.entries_to_play(id));
     Ok(json!({ "name": name, "steps": steps }))
 }
 

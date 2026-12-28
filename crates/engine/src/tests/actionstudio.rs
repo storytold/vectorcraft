@@ -664,9 +664,10 @@ fn drawings_are_recorded_selecting_their_art() {
     }
 }
 
-/// A drawing command run directly keeps its `select: false`, with Select Newly Drawn Objects on or off.
+/// A drawing command run directly keeps its `select: false` and `keepSelected: false`, with Select
+/// Newly Drawn Objects on or off.
 #[test]
-fn a_direct_drawing_is_recorded_with_its_select_false() {
+fn a_direct_drawing_is_recorded_with_its_own_selection_params() {
     for select_new in [true, false] {
         let mut s = session_with_doc();
         s.prefs.select_newly_drawn_objects = select_new;
@@ -674,6 +675,10 @@ fn a_direct_drawing_is_recorded_with_its_select_false() {
         let entry = entry_id(&mut s, "shape.rectangle");
         let steps = s.execute("actionStudio.steps", &json!({ "id": entry })).unwrap();
         assert_eq!(steps["steps"][0]["params"]["select"], json!(false), "select new: {select_new}");
+        s.execute("path.blob", &json!({ "points": [[100, 100], [150, 100]], "keepSelected": false })).unwrap();
+        let entry = entry_id(&mut s, "path.blob");
+        let steps = s.execute("actionStudio.steps", &json!({ "id": entry })).unwrap();
+        assert_eq!(steps["steps"][0]["params"]["keepSelected"], json!(false), "select new: {select_new}");
     }
 }
 

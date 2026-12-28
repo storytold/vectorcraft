@@ -541,13 +541,14 @@ fn rectangle_drag_in_a_panel_preview(s: &mut Session) -> NodeId {
 }
 
 /// Action Studio records what `draw` draws, picked by hand, and a move of it. The group of the two
-/// plays with the seed rectangle selected. Returns the bounds of all objects, back to front.
-fn played_drawing_and_move(select_new: bool, draw: fn(&mut Session)) -> Vec<Rect> {
+/// plays with the seed rectangle selected. `picked` tells what is selected after the drawing, from the
+/// seed and the drawn object. Returns the bounds of all objects, back to front.
+fn played_drawing_and_move(select_new: bool, draw: impl Fn(&mut Session), picked: fn(NodeId, NodeId) -> Vec<NodeId>) -> Vec<Rect> {
     let (mut s, seed) = seeded(select_new);
     s.execute("actionStudio.setRecording", &json!({"paused": false})).unwrap();
     draw(&mut s);
     let drawn = newest(&s);
-    assert_eq!(selected(&s), [if select_new { drawn } else { seed }], "select new: {select_new}");
+    assert_eq!(selected(&s), picked(seed, drawn), "select new: {select_new}");
     s.execute("select.set", &json!({"ids": [drawn.0]})).unwrap();
     s.execute("object.move", &json!({"dx": 40, "dy": 60})).unwrap();
     s.execute("actionStudio.setRecording", &json!({"paused": true})).unwrap();
@@ -588,11 +589,163 @@ fn action_studio_plays_a_drawing_alike_with_select_newly_drawn_objects_on_and_of
         }),
     ];
     for (what, draw) in draws {
-        let off = played_drawing_and_move(false, draw);
-        assert_eq!(off, played_drawing_and_move(true, draw), "{what}");
+        let off = played_drawing_and_move(false, draw, |seed, _| vec![seed]);
+        assert_eq!(off, played_drawing_and_move(true, draw, |_, drawn| vec![drawn]), "{what}");
         let copies = off.len().div_ceil(2);
         assert_eq!(off.last(), off.get(copies - 1), "{what}: the art drawn by hand stays, and playback moves its own copy as far");
     }
+}
+
+/// A stroke of `tool` from (100, `y`) to (200, `y` + 10), with Keep Selected as `keep`.
+fn stroke_with(s: &mut Session, tool: &str, keep: bool, y: f64) {
+    s.select_tool(tool, view()).unwrap();
+    s.set_tool_option("keepSelected", &json!(keep));
+    gesture(s, NONE, &[(PointerKind::Down, 100.0, y), (PointerKind::Drag, 150.0, y + 5.0), (PointerKind::Up, 200.0, y + 10.0)]);
+}
+
+/// The steps after a stroke in Action Studio act on the stroke with Keep Selected off as they do with
+/// it on, whatever Select Newly Drawn Objects is.
+#[test]
+fn action_studio_plays_a_stroke_alike_with_keep_selected_on_and_off() {
+    type Picked = fn(NodeId, NodeId) -> Vec<NodeId>;
+    let prior: Picked = |seed, _| vec![seed];
+    let tools: [(&str, Picked); _] = [("pencil", |_, _| vec![]), ("paintbrush", |_, _| vec![]), ("blobBrush", prior)];
+    for (tool, picked) in tools {
+        let kept = played_drawing_and_move(true, |s| stroke_with(s, tool, true, 100.0), |_, drawn| vec![drawn]);
+        assert_eq!(kept.len(), 3, "{tool}: the seed, the stroke and its played copy");
+        for (select_new, picked) in [(true, picked), (false, prior)] {
+            let unkept = played_drawing_and_move(select_new, |s| stroke_with(s, tool, false, 100.0), picked);
+            assert_eq!(unkept, kept, "{tool}: select new {select_new}");
+        }
+    }
+}
+
+/// Blob Brush strokes drawn with Merge Only with Selection on and Keep Selected off stay apart at
+/// playback as they did by hand, and one that merged into the selection still merges into it.
+#[test]
+fn action_studio_plays_blob_strokes_merging_only_with_the_selection_as_drawn() {
+    for select_new in [true, false] {
+        let (mut s, _) = seeded(select_new);
+        s.execute("actionStudio.setRecording", &json!({"paused": false})).unwrap();
+        s.select_tool("blobBrush", view()).unwrap();
+        s.set_tool_option("mergeOnlySelection", &json!(true));
+        stroke_with(&mut s, "blobBrush", false, 100.0);
+        stroke_with(&mut s, "blobBrush", false, 104.0);
+        assert_eq!(objects(&s), 3, "select new {select_new}: the seed and two strokes");
+        let nodes = s.doc().unwrap().action_studio.nodes.iter().map(vectorcraft_doc::LiveNode::id).collect::<Vec<_>>();
+        assert_eq!(nodes.len(), 2, "one entry a stroke");
+        let group = s.execute("actionStudio.group", &json!({"id": nodes[1], "target": nodes[0]})).unwrap()["group"].as_u64().unwrap();
+        s.execute("actionStudio.play", &json!({"id": group})).unwrap();
+        assert_eq!(objects(&s), 5, "select new {select_new}: playback draws two strokes");
+
+        let last = newest(&s);
+        s.execute("select.set", &json!({"ids": [last.0]})).unwrap();
+        stroke_with(&mut s, "blobBrush", false, 102.0);
+        // With the preference off the stroke leaves the selection as it was.
+        let picked = if select_new { vec![] } else { vec![last] };
+        assert_eq!((objects(&s), selected(&s)), (5, picked.clone()), "select new {select_new}: the stroke merged into the selected one");
+        let entry = s.doc().unwrap().action_studio.nodes.last().map(vectorcraft_doc::LiveNode::id).unwrap();
+        s.execute("select.set", &json!({"ids": [last.0]})).unwrap();
+        s.execute("actionStudio.play", &json!({"id": entry})).unwrap();
+        assert_eq!((objects(&s), selected(&s)), (5, picked), "select new {select_new}: playback merges into the selected one");
+    }
+}
+
+/// The Action Studio group containing the two recorded commands, in order.
+fn group_recorded_pair(s: &mut Session) -> u64 {
+    let nodes = &s.doc().unwrap().action_studio.nodes;
+    assert_eq!(nodes.len(), 2);
+    let (first, second) = (nodes[0].id(), nodes[1].id());
+    s.execute("actionStudio.group", &json!({"id": second, "target": first})).unwrap()["group"].as_u64().unwrap()
+}
+
+/// A move that a canceled undo group takes out of the list leaves the stroke ready for the next one.
+#[test]
+fn action_studio_plays_the_move_recorded_after_a_canceled_one_on_the_stroke() {
+    let mut s = new_doc();
+    s.execute("actionStudio.setRecording", &json!({"paused": false})).unwrap();
+    stroke_with(&mut s, "blobBrush", false, 100.0);
+    let drawn = newest(&s);
+    s.execute("select.set", &json!({"ids": [drawn.0]})).unwrap();
+    s.execute("edit.undoGroup.begin", &json!({})).unwrap();
+    s.execute("object.move", &json!({"dx": 20, "dy": 0})).unwrap();
+    s.execute("edit.undoGroup.end", &json!({"cancel": true})).unwrap();
+    assert_eq!(selected(&s), [drawn], "canceling keeps the pick");
+    s.execute("object.move", &json!({"dx": 0, "dy": 60})).unwrap();
+
+    let stroke = s.doc().unwrap().action_studio.nodes[0].id();
+    let alone = s.execute("actionStudio.steps", &json!({"id": stroke})).unwrap();
+    assert_eq!(alone["steps"][0]["params"]["keepSelected"], false);
+
+    let group = group_recorded_pair(&mut s);
+    s.execute("select.none", &json!({})).unwrap();
+    s.execute("actionStudio.play", &json!({"id": group})).unwrap();
+    assert_eq!(objects(&s), 2);
+    assert_eq!(selected(&s), [newest(&s)]);
+    assert_eq!(bounds(&s, newest(&s)), bounds(&s, drawn));
+}
+
+/// A color chosen with nothing selected after a stroke does not recolor the stroke at playback.
+#[test]
+fn action_studio_plays_a_color_chosen_after_an_unselected_stroke_for_new_art_only() {
+    let mut s = new_doc();
+    let color = |s: &mut Session, hex: &str| s.execute("paint.setStroke", &json!({"color": hex})).unwrap();
+    color(&mut s, "#ff0000");
+    s.execute("actionStudio.setRecording", &json!({"paused": false})).unwrap();
+    stroke_with(&mut s, "blobBrush", false, 100.0);
+    assert!(selected(&s).is_empty(), "the stroke is not selected");
+    color(&mut s, "#0000ff");
+    s.execute("actionStudio.setRecording", &json!({"paused": true})).unwrap();
+    let group = group_recorded_pair(&mut s);
+
+    s.execute("select.all", &json!({})).unwrap();
+    s.execute("edit.clear", &json!({})).unwrap();
+    color(&mut s, "#ff0000");
+    s.execute("actionStudio.play", &json!({"id": group})).unwrap();
+    assert_eq!((objects(&s), selected(&s)), (1, vec![]));
+    let art = s.doc().unwrap().doc.node(newest(&s)).unwrap();
+    assert_eq!(art.appearance.fill_paint().color().map(|c| c.to_hex()).as_deref(), Some("#ff0000"));
+    assert!(art.appearance.stroke_paint().is_none());
+    assert_eq!(s.paint.stroke.color().map(|c| c.to_hex()).as_deref(), Some("#0000ff"));
+}
+
+/// With two blobs selected and Merge Only with Selection on, a stroke merges at playback into the one
+/// it merged into by hand.
+#[test]
+fn action_studio_preserves_the_merge_target_when_two_blobs_were_selected() {
+    let mut s = new_doc();
+    s.execute("prefs.set", &json!({"key": "selectNewlyDrawnObjects", "value": false})).unwrap();
+    stroke_with(&mut s, "blobBrush", false, 100.0);
+    let a = newest(&s);
+    s.set_tool_option("mergeOnlySelection", &json!(true));
+    s.execute("actionStudio.setRecording", &json!({"paused": false})).unwrap();
+    stroke_with(&mut s, "blobBrush", false, 130.0);
+    let b = newest(&s);
+    s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+    stroke_with(&mut s, "blobBrush", false, 104.0);
+    assert_eq!(objects(&s), 2, "the last stroke merged into A");
+
+    let group = group_recorded_pair(&mut s);
+    s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+    s.execute("actionStudio.play", &json!({"id": group})).unwrap();
+    assert_eq!((objects(&s), selected(&s)), (3, vec![a]), "playback adds a copy of B and merges into A");
+}
+
+/// A stroke drawn and cleared in one undo group is cleared at playback too.
+#[test]
+fn action_studio_plays_a_clear_of_the_stroke_in_the_same_undo_group() {
+    let mut s = new_doc();
+    s.execute("actionStudio.setRecording", &json!({"paused": false})).unwrap();
+    s.execute("edit.undoGroup.begin", &json!({"label": "Draw and clear"})).unwrap();
+    stroke_with(&mut s, "blobBrush", false, 100.0);
+    s.execute("select.set", &json!({"ids": [newest(&s).0]})).unwrap();
+    s.execute("edit.clear", &json!({})).unwrap();
+    s.execute("edit.undoGroup.end", &json!({})).unwrap();
+    assert_eq!(objects(&s), 0);
+
+    let group = group_recorded_pair(&mut s);
+    s.execute("actionStudio.play", &json!({"id": group})).unwrap();
+    assert_eq!(objects(&s), 0, "playback clears its own stroke");
 }
 
 /// A drag that a batch ends before its release is recorded as a released one is.

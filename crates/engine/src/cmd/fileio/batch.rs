@@ -441,7 +441,8 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
             if let Some(o) = e.as_object_mut() {
                 o.insert("commands".into(), Value::Array(live_cmds));
             }
-            s.record_action_studio("command.batch", &e)
+            let undo_head = s.active().and_then(|st| start.iter().find(|before| before.uid == st.uid)).map(crate::DocState::action_studio_undo_head);
+            s.record_action_studio_after("command.batch", &e, undo_head, None)
         } else {
             None
         };

@@ -628,6 +628,7 @@ impl Session {
         // the group of the document it starts in when it ends there too.
         let (doc, mut journal, grouped) = (self.active().map(|d| d.uid), self.journal.len(), self.undo_group_docs());
         let open = (self.depth == 0).then(|| self.docs.iter().map(|d| d.uid).collect::<Vec<_>>());
+        let undo_head = self.active().map(crate::DocState::action_studio_undo_head);
         let r = if self.depth == 0 { self.run_guarded(id, run) } else { self.run_nested(run) };
         // Colors are drawn and converted through the profiles of the document in front now, also
         // after an undone or redone Assign Profile, a failed or panicked command's documents put
@@ -717,7 +718,7 @@ impl Session {
                 self.journal.push((id.to_string(), p.clone()));
                 // The Action Studio list records what the journal records, into the document
                 // the command leaves in front, bound to this exact journal entry slot.
-                let live = self.record_action_studio(id, &p);
+                let live = self.record_action_studio_after(id, &p, undo_head, cmd::actionstudio::stroke_art(id, &r));
                 if let Some(slot) = self.journal.len().checked_sub(1) {
                     self.journal.set_live(slot, live);
                 }
@@ -891,6 +892,17 @@ impl Session {
     /// commands, which are not journaled anyway. Returns the take-back target bound to the
     /// journal slot.
     pub(crate) fn record_action_studio(&mut self, id: &str, params: &Value) -> Option<crate::journal::LiveTakeBack> {
+        self.record_action_studio_after(id, params, self.active().map(crate::DocState::action_studio_undo_head), None)
+    }
+
+    /// Record a command with its starting undo step and any art it drew.
+    pub(crate) fn record_action_studio_after(
+        &mut self,
+        id: &str,
+        params: &Value,
+        undo_head: Option<(u64, Option<u64>)>,
+        stroke_art: Option<NodeId>,
+    ) -> Option<crate::journal::LiveTakeBack> {
         let is_xform = matches!(id, "object.rotate" | "object.scale" | "object.reflect" | "object.shear" | "object.transform" | "command.batch");
         if !self.action_studio_recording() || id.starts_with("actionStudio.") || Self::action_studio_silent(id) {
             if is_xform {
@@ -906,8 +918,9 @@ impl Session {
             return None;
         }
         let rotate_rel = if is_xform { self.rotate_pivot_rel.take() } else { None };
-        let selecting =
-            (self.drawn_by_hand && !self.prefs.select_newly_drawn_objects).then(|| crate::cmd::actionstudio::selecting_new_art(id, params.clone()));
+        let unselected = self.drawn_by_hand && crate::cmd::actionstudio::is_unselected_stroke(id, params);
+        let selecting = (self.drawn_by_hand && !unselected && !self.prefs.select_newly_drawn_objects)
+            .then(|| crate::cmd::actionstudio::selecting_new_art(id, params.clone()));
         let (id, params) = selecting.as_ref().map_or((id, params), |(id, params)| (*id, params));
         let (rec_id, recorded_params) = if id == "object.transform"
             && let Some(rotated) = crate::cmd::actionstudio::rotate_params_from_transform(params, rotate_rel)
@@ -1008,13 +1021,10 @@ impl Session {
             && let Some(prev_tb) = self.journal.take_live(prev_slot)
             && let Some(st) = self.docs.iter_mut().find(|st| st.uid == prev_tb.doc_uid && st.reverts == prev_tb.reverts)
         {
-            std::sync::Arc::make_mut(&mut st.action_studio).undo_tracked(&prev_tb.recorded);
+            prev_tb.undo(st);
         }
         let label = crate::cmd::find_command(rec_id).map(|spec| spec.label)?;
-        let st = self.active_mut()?;
-        let (doc_uid, reverts) = (st.uid, st.reverts);
-        let recorded = std::sync::Arc::make_mut(&mut st.action_studio).record_tracked(label.to_string(), rec_id.to_string(), recorded_params)?;
-        Some(crate::journal::LiveTakeBack { doc_uid, reverts, recorded })
+        self.active_mut()?.record_live_entry(label, rec_id, recorded_params, undo_head, stroke_art.filter(|_| unselected))
     }
 
     /// Whether `params` hold a non-empty PDF password anywhere in them (`openPassword`,
@@ -1155,7 +1165,7 @@ impl Session {
         if let Some(take_back) = live
             && let Some(st) = self.docs.iter_mut().find(|st| st.uid == take_back.doc_uid && st.reverts == take_back.reverts)
         {
-            std::sync::Arc::make_mut(&mut st.action_studio).undo_tracked(&take_back.recorded);
+            take_back.undo(st);
         }
         for st in &mut self.docs {
             if let Some(g) = &mut st.undo_group {
