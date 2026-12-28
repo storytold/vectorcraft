@@ -49,7 +49,7 @@ const INHERITED: [&str; 6] = ["fill", "stroke", "marker", "marker-start", "marke
 /// The ids of the `url(#id)` references in a property value.
 fn urls(value: &str) -> impl Iterator<Item = &str> {
     value.split("url(").skip(1).filter_map(|rest| {
-        let id = rest.trim_start().trim_start_matches(['"', '\'']).strip_prefix('#')?;
+        let id = rest.trim_start().trim_start_matches(['"', '\'']).trim_start().strip_prefix('#')?;
         id.split([')', '"', '\'']).next().map(str::trim).filter(|id| !id.is_empty())
     })
 }
@@ -75,7 +75,7 @@ fn references<'a, 'i>(n: XNode<'a, 'i>, ids: &HashMap<&str, XNode<'a, 'i>>, css:
 }
 
 /// The properties that make a clip path, mask or filter convert another one while it is converted.
-const RESOURCE_PROPERTIES: [&str; 3] = ["clip-path", "mask", "filter"];
+const RESOURCE_PROPERTIES: [(&str, &str); 3] = [("clip-path", "clipPath"), ("mask", "mask"), ("filter", "filter")];
 
 /// Do three or more clip paths, masks and filters refer to one another in a loop, each through
 /// itself or what it holds? usvg takes out a loop of one or of two, and converts a longer one
@@ -83,36 +83,60 @@ const RESOURCE_PROPERTIES: [&str; 3] = ["clip-path", "mask", "filter"];
 /// nested without end. Without recursion.
 fn resource_loop<'a, 'i>(xml: &'a roxmltree::Document<'i>, ids: &HashMap<&str, XNode<'a, 'i>>, css: &Styles) -> bool {
     let is_resource = |n: XNode| n.is_element() && matches!(n.tag_name().name(), "clipPath" | "mask" | "filter");
-    let resources: Vec<XNode<'a, 'i>> = xml.descendants().filter(|n| is_resource(*n)).collect();
-    if resources.len() < 3 {
+    if !xml.descendants().any(is_resource) {
         return false;
     }
-    let index: HashMap<roxmltree::NodeId, usize> = resources.iter().enumerate().map(|(i, n)| (n.id(), i)).collect();
-    // What each resource refers to, by what it holds or is.
-    let mut edges: Vec<Vec<usize>> = vec![vec![]; resources.len()];
-    for (from, r) in resources.iter().enumerate() {
-        for n in r.descendants().filter(XNode::is_element) {
-            let mut add = |name: &str, value: &str| {
-                if RESOURCE_PROPERTIES.contains(&name) {
-                    edges[from].extend(urls(value).filter_map(|id| ids.get(id)).filter_map(|t| index.get(&t.id()).copied()));
-                }
-            };
-            for a in n.attributes() {
-                match a.name() {
-                    "style" if css.has_rules() => {}
-                    "style" => parse_decls(a.value()).iter().for_each(|(k, v, _)| add(k, v)),
-                    name => add(name, a.value()),
+    // Share instantiated subtrees across users. Definitions are reached through explicit
+    // references only, so unused definitions cannot supply dependencies to their parents.
+    // Match usvg's one-million-element ceiling. Tree edges are linear in this count.
+    // Limit reference work separately, including duplicate URLs, before retaining edges.
+    const LIMIT: usize = 1_000_000;
+    let nodes: Vec<_> = xml.descendants().filter(XNode::is_element).take(LIMIT + 1).collect();
+    if nodes.len() > LIMIT {
+        return true;
+    }
+    let mut left = LIMIT;
+    // <use> resolves the first element of an id. The resource lookup retains the last.
+    let resources: HashMap<_, _> = nodes.iter().copied().filter_map(|n| Some((n.attribute("id")?, n))).collect();
+    let mut seen = vec![usize::MAX; nodes.len()];
+    let index: HashMap<_, _> = nodes.iter().enumerate().map(|(i, n)| (n.id(), i)).collect();
+    let mut edges = vec![Vec::new(); nodes.len()];
+    for (from, (n, out)) in nodes.iter().copied().zip(&mut edges).enumerate() {
+        let mut add = |to: usize| {
+            if seen[to] != from {
+                seen[to] = from;
+                out.push(to);
+            }
+        };
+        for child in n.children().filter(XNode::is_element) {
+            if !is_resource(child) && !matches!(child.tag_name().name(), "defs" | "symbol" | "marker" | "pattern") {
+                add(index[&child.id()]);
+            }
+        }
+        if matches!(n.tag_name().name(), "use" | "feImage") {
+            for href in n.attributes().filter(|a| a.name() == "href") {
+                let targets = if n.tag_name().name() == "use" { ids } else { &resources };
+                if let Some(target) = href.value().trim().strip_prefix('#').and_then(|id| targets.get(id)) {
+                    add(index[&target.id()]);
                 }
             }
-            if css.has_rules() {
-                css.declared(n).iter().for_each(|(k, v)| add(k, v));
+        }
+        for (name, kind) in RESOURCE_PROPERTIES {
+            let Some(value) = css.own(n, name) else { continue };
+            for id in urls(&value) {
+                let Some(next) = left.checked_sub(1) else { return true };
+                left = next;
+                let Some(target) = resources.get(id) else { continue };
+                if target.tag_name().name() == kind {
+                    add(index[&target.id()]);
+                }
             }
         }
     }
     // Strongly connected parts (Tarjan, without recursion): one of three resources or more is a
     // loop that usvg doesn't take out.
     const UNSEEN: usize = usize::MAX;
-    let n = resources.len();
+    let n = nodes.len();
     let (mut order, mut low, mut on_stack) = (vec![UNSEEN; n], vec![0usize; n], vec![false; n]);
     let (mut stack, mut counter) = (vec![], 0usize);
     for root in 0..n {
@@ -144,14 +168,17 @@ fn resource_loop<'a, 'i>(xml: &'a roxmltree::Document<'i>, ids: &HashMap<&str, X
             }
             if low[f] == order[f] {
                 let mut size = 0;
+                let mut image = false;
                 while let Some(g) = stack.pop() {
                     on_stack[g] = false;
-                    size += 1;
+                    size += usize::from(is_resource(nodes[g]));
+                    image |= nodes[g].tag_name().name() == "feImage";
                     if g == f {
                         break;
                     }
                 }
-                if size >= 3 {
+                // A filter image converts its linked art without usvg's short-loop removal.
+                if size >= 3 || (image && size > 0) {
                     return true;
                 }
             }
@@ -509,10 +536,29 @@ mod tests {
         for (tag, property) in [("clipPath", "clip-path"), ("mask", "mask"), ("filter", "filter")] {
             assert!(deep(&svg(&ring(tag, property))), "{tag}");
         }
-        // Through what a clip path holds, and mixed.
-        let held = "<defs><clipPath id='a'><rect clip-path='url(#b)' width='1' height='1'/></clipPath><mask id='b'><g mask='url(#c)'/></mask>\
-                    <filter id='c'><feFlood/><rect filter='url(#a)'/></filter></defs><rect clip-path='url(#a)' width='5' height='5'/>";
+        // The property must match the target kind. Inline style wins over presentation.
+        assert!(!deep(&svg(&ring("mask", "filter"))));
+        assert!(!deep(&svg(&ring("clipPath", "clip-path").replace("<clipPath ", "<clipPath style='clip-path:none' "))));
+        let masks = |body: &str| {
+            let mut defs = String::new();
+            for (id, next) in [("a", "b"), ("b", "c"), ("c", "a")] {
+                defs.push_str(&format!(
+                    "<mask id='{id}'><defs><g id='g{id}'><rect mask='url(#{next})' width='2' height='2'/></g></defs>{}</mask>",
+                    body.replace("ID", id)
+                ));
+            }
+            svg(&format!("<defs>{defs}</defs><rect mask='url(#a)' width='2' height='2'/>"))
+        };
+        assert!(!deep(&masks("<rect width='2' height='2'/>")));
+        assert!(deep(&masks("<use href='#gID'/>")));
+        // Through held content with matching target types.
+        let held = "<defs><clipPath id='a'><rect mask='url(#b)' width='1' height='1'/></clipPath><mask id='b'><g filter='url(#c)'/></mask>\
+                    <filter id='c'><feFlood/><rect clip-path='url(#a)'/></filter></defs><rect clip-path='url(#a)' width='5' height='5'/>";
         assert!(deep(&svg(held)));
+        let duplicate = format!("<g id='a'/><g id='b'/><g id='c'/>{}", ring("mask", "mask"));
+        assert!(deep(&svg(&duplicate)));
+        let filter = "<filter id='f'><feImage href='#art'/></filter><rect id='art' filter='url(#f)' width='1' height='1'/>";
+        assert!(deep(&svg(filter)));
         // A loop of one or two is left out by usvg, and one that is not a loop is fine.
         let two = "<defs><clipPath id='a' clip-path='url(#b)'><rect width='1' height='1'/></clipPath><clipPath id='b' clip-path='url(#a)'><rect width='1' height='1'/></clipPath></defs><rect clip-path='url(#a)' width='5' height='5'/>";
         assert!(!deep(&svg(two)));
