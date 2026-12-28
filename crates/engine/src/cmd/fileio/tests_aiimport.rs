@@ -955,8 +955,7 @@ fn an_installed_thread_font_keeps_a_subset_with_the_composed_letter_as_a_fallbac
     let frame = imported_frame(&doc, a);
     assert_eq!(frame.plain_text(), text);
     assert_eq!(frame.file_fonts_in_use(), &[font]);
-    let in_subset: Vec<bool> = db.file_faces(frame).iter().map(Option::is_some).collect();
-    assert_eq!(in_subset, [false], "the installed font draws the type");
+    assert_eq!(db.file_faces(frame).len(), 0, "the installed font draws the type");
 }
 
 /// A native save of an imported thread keeps its frame breaks and carried font on reopen.

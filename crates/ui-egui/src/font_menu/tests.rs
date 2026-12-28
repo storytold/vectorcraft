@@ -506,6 +506,8 @@ fn a_sample_with_a_mark_needs_the_composed_letter_or_the_mark() {
         ("cafeé", "cafe\u{301}", true),
         ("cafeé", "e\u{301} e", true),
         ("cafeé", "cafe\u{302}", false),
+        // U+0341 is U+0301 in another form. With no letter before it, it needs its own glyph.
+        ("e\u{300}\u{301}", "\u{341}\u{300}", false),
         // Nothing to see: a joiner, a variation selector.
         ("cafeé", "\u{200D}", false),
         ("cafeé", " \u{FE0F}", false),
