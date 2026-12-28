@@ -13,6 +13,8 @@ use vectorcraft_doc::source::{OpenFile, SPARE_MEMORY, SourceError, with_free};
 #[cfg(not(target_family = "wasm"))]
 use super::entity::MANY_ARRAYS;
 #[cfg(not(target_family = "wasm"))]
+use super::mline::NO_ROOM_FOR_NAMES;
+#[cfg(not(target_family = "wasm"))]
 use super::parts::{CHUNK_MEMORY, Size};
 use super::*;
 #[cfg(not(target_family = "wasm"))]
@@ -360,7 +362,7 @@ fn the_names_of_multilines_past_one_chunk_need_free_memory() {
         let read = with_free(Some(free), None, || import_impl(Source::Borrowed(&bytes), &options, &Xrefs::none(), false, room));
         let read = read.unwrap().0;
         let drawn: usize = read.document.layers.iter().map(|layer| layer.children().map_or(0, Vec::len)).sum();
-        (drawn, read.warnings.iter().any(|w| w.contains("don't fit in the free memory")))
+        (drawn, read.warnings.iter().any(|w| w == NO_ROOM_FOR_NAMES))
     };
     assert_eq!(read(CHUNK_MEMORY + SPARE_MEMORY), (40, false));
     let (drawn, warned) = read(0);
