@@ -5374,7 +5374,9 @@ format's settings also take `includeArtboardFill`, `richBlack`, `params` (an exp
 `security.passwordRequired` (which remembered settings hold where PDF passwords were left out), and `settings`
 takes an exporter plug-in's format. The error names the row (`formats[1].marks.useDocumentBleed`). A `format`, `suffix` or
 `folder` of a row that is not a string, `settings` that are not an object, and settings of a format that are not an object
-(`{"png": "transparent"}`) are errors too, and null counts as left out when reading these options.
+(`{"png": "transparent"}`) are errors too, and null counts as left out when reading these options. So are an EPS or PDF
+`flattener` that is not an object, a `selectedOnly` of DXF and DWG and a `useArtboards` of the plot, drawing and metafile formats that
+are not true or false. Saved steps, saved presets and the settings a document keeps leave such values out instead.
 If the request supplies `settings`, that value replaces the preset's entire `settings` object, including when the value is null.
 A key that only another format takes is accepted and not used, and the reply's `warnings` name it as the request does
 ("`formats[0].quality` was not used: PNG files don't read it", `settings.png.quality`), with the `.ai` rules of an
@@ -5766,6 +5768,9 @@ commands that make, save, rename, delete or export symbols, brushes, styles, swa
 error names the key (`` `name` must be a string ``, `` `names` must be a list ``), and the command changes nothing.
 Omit an optional key to use its default. Some commands also treat null as omitted. The shared optional text
 and name-list readers also treat null as omitted in saved steps and in `ui.*` commands.
+A few saved steps also keep the default that they were recorded with: `path.average` averages both axes when `axis` is another
+word or type, `path.setHandle` without `proportional` moves the outgoing handle when `which` is, and the `perspective.*` edits use the
+active plane when `plane` is not a string.
 
 `text.setStyle` refuses a `size` that is neither a number nor a length with a unit (`"12 pt"`, `"5 mm"`) with
 `` `size` must be a number, not true ``, and a `tracking` that is neither a number nor a number written as a string
@@ -16378,7 +16383,7 @@ undo step: without `ids`, two direct-selected anchors, which must be open path e
 selection (both ends of one, closing it). Two paths whose other two ends lie on one another become a closed path when it has three or more anchors, unless `ids` is left out and the ends are direct-selected. Anything else is refused. `path.convertAnchor {id, subpath?, anchor, to, x?, y?}` and
 `path.split {id, subpath?, anchor}` do the same to one anchor (the Anchor Point and Scissors tools); with `to: "smooth"` and no `x` and `y`, `path.convertAnchor` curves a point as
 the Curvature tool does and leaves it as it is where the path turns back on itself. `path.convertAnchor` refuses a
-`to` that is missing or is neither `corner` nor `smooth`, and changes nothing. On Shift+Alt+click the
+`to` that is missing or is neither `corner` nor `smooth`, and changes nothing; a saved step with such a `to` retracts both handles. On Shift+Alt+click the
 Scissors tool sends `path.split` with `cutWidthProfile: true`, which also divides an open path's width profile between the
 pieces or rotates a closed path's, so the widths stay in place. The preference `scissorsCutWidthProfile` is stored but no
 longer read. With the Anchor Point tool, a `pointer_gesture` that sets `mods.shift` on `down` moves the anchor; one that leaves Shift off on `down` and sets
@@ -29675,7 +29680,7 @@ returns the last search's state with the files found so far for each font: `sear
 and the `name`, `fvar` and `OS/2` tables of `.ttf`, `.otf`, `.ttc` and `.otc` files and, on macOS, of suitcase fonts
 (extensionless or `.suit` files whose fonts are in their resource fork), and it lists a file for a font only when adding
 the file makes the font resolve exactly as `text.fonts` resolves it. It ends after `maxSeconds` (60 by default, 1 to
-600; another number is an error), at its limits on the entries listed (10,000,000), the folders waiting to be listed (1,000,000), the font files
+600; another number is an error, except in a saved step, which uses the nearest end of the range), at its limits on the entries listed (10,000,000), the folders waiting to be listed (1,000,000), the font files
 read (10,000) and the files kept (1,000), or once every font has a file. Folders more than 64 levels below the picked
 one are skipped and counted in `skipped`. A search does not read a font file larger than 256 MB, which
 `text.addFontFiles` does not copy, or a suitcase font whose resource fork is larger than 8 MB.

@@ -9,10 +9,11 @@
 //! with a literal key on `p` or `params` that an `and_then(Value::as_…)` reads, when the result goes to a
 //! fallback (`unwrap_or`, `map_or`, `is_some`, `== Some(…)`) or to a `match` that accepts `None` without
 //! an error. It checks explicit `None` arms (including alternatives) and otherwise checks a wildcard
-//! arm. The rule follows adapters such as `map` and
+//! arm. When a `None` arm with a guard returns an error, it goes on to the arms after it. The rule follows adapters such as `map` and
 //! `filter`. It skips `if let`, `ok_or_else` and an `if` that tests `is_none()` and directly returns
 //! an error. It also skips a key that the same function gives to another call with the params, such
-//! as `check_numbers(p, &["size"], C)`. A `p.get("size").is_some()` does not count as such a call.
+//! as `check_numbers(p, &["size"], C)`. A `p.get("size").is_some()` does not count as such a call, and
+//! neither does a call in a function declared inside that function.
 
 use super::flow::{Callable, Span, arguments, callables, receiver, unborrowed};
 use super::loops::shipped;
@@ -103,7 +104,8 @@ fn default_arm(m: &[u8], (start, end): Span) -> Option<usize> {
         } else if (m[i] == b'_' || m[i..].starts_with(b"None")) && !is_ident(m[i - 1]) {
             let none = m[i] != b'_';
             let next = skip_ws(m, i + if none { 4 } else { 1 });
-            let arrow = if none && m.get(next) == Some(&b'|') { match_arm_arrow(m, next + 1, close)? } else { next };
+            let longer = none && (m[next] == b'|' || has_guard(m, (next, next + 1)));
+            let arrow = if longer { match_arm_arrow(m, next + 1, close)? } else { next };
             if m[arrow..].starts_with(b"=>") {
                 let from = skip_ws(m, arrow + 2);
                 let to = block_arm_end(m, from).unwrap_or_else(|| arm_end(m, from).min(close));
@@ -114,15 +116,39 @@ fn default_arm(m: &[u8], (start, end): Span) -> Option<usize> {
                     body
                 };
                 let hit = (!returns_err(last)).then_some((from + body.len()).saturating_sub(1));
-                if none {
+                // An arm with a guard can still pass a `None` on to the arms after it: when it returns an error, and
+                // when its default is only for a param that was left out (`None if p.get("axis").is_none()`).
+                let left_out = m[next..arrow].windows(b".is_none()".len()).any(|call| call == b".is_none()");
+                let passes_on = (hit.is_none() || left_out) && has_guard(m, (next, arrow));
+                if none && !passes_on {
                     return hit;
                 }
-                wildcard = hit;
+                if !none {
+                    wildcard = hit;
+                }
+                i = to;
+                continue;
             }
         }
         i += 1;
     }
     wildcard
+}
+
+/// Checks for an `if` outside brackets between a pattern of a `match` arm and its arrow.
+fn has_guard(m: &[u8], (from, arrow): Span) -> bool {
+    let mut at = from;
+    while at < arrow {
+        if matches!(m[at], b'(' | b'[' | b'{')
+            && let Some(close) = matching(m, at)
+        {
+            at = close;
+        } else if m[at..].starts_with(b"if") && !is_ident(m[at - 1]) && !is_ident(m[at + 2]) {
+            return true;
+        }
+        at += 1;
+    }
+    false
 }
 
 /// Finds the last statement or expression at the top level of a block body.
@@ -234,14 +260,17 @@ fn refusing(m: &[u8], at: usize) -> bool {
     (&m[name..open] == b"get" && is_params(receiver(m, name))) || split_args(m, open + 1, close).into_iter().any(is_params)
 }
 
-/// Whether the function around `read` gives the same key to another call, which can refuse the value.
+/// Whether the function around `read` gives the same key to another call, which can refuse the value. A
+/// function declared in it does not count: nothing says that it runs.
 fn checked(file: &File, m: &[u8], all: &[Callable], reads: &[Read], read: &Read) -> bool {
     let holds = |c: &&Callable| c.scope.is_none() && c.span.0 <= read.at && read.at < c.span.1;
     let Some(function) = all.iter().filter(holds).min_by_key(|c| c.span.1 - c.span.0) else { return false };
     let key = &file.src[read.key.0..read.key.1];
-    (function.span.0..function.span.1).any(|at| {
+    let (start, end) = function.span;
+    let nested: Vec<Span> = all.iter().filter(|c| c.scope.is_none() && start < c.span.0 && c.span.1 <= end).map(|c| c.span).collect();
+    (start..end).any(|at| {
         let given = m[at] == b'"' && file.src[at..].starts_with(key) && refusing(m, at);
-        given && !reads.iter().any(|other| other.key.0 == at && other.fallback.is_some())
+        given && !nested.iter().any(|&(from, to)| from <= at && at < to) && !reads.iter().any(|other| other.key.0 == at && other.fallback.is_some())
     })
 }
 
@@ -282,6 +311,15 @@ mod tests {
             "    let size = match p.get(\"size\").and_then(Value::as_f64) {\n        Some(size) => size,\n        None => 12.0,\n    };",
             "    let name = match str_param(p, \"name\") {\n        Some(n) => n,\n        None => {\n            count += 1;\n            \"New\"\n        }\n    };",
             "    match str_param(p, \"axis\") {\n        Some(_) => Ok(x),\n        None => {\n            if strict { return Err(bad(C, \"axis\")); }\n            Ok(y)\n        }\n    }",
+            // With a guard, the `None` can go on to the wildcard arm.
+            "    match str_param(p, \"axis\") {\n        None | Some(\"\") if strict => return Err(bad(C, \"axis\")),\n        Some(axis) => axis,\n        _ => \"both\",\n    }",
+            "    match str_param(p, \"axis\") {\n        None if strict => return Err(bad(C, \"axis\")),\n        Some(axis) => axis,\n        _ => \"both\",\n    }",
+            "    match str_param(p, \"axis\") { None if other == None => Err(bad(C, \"axis\")), Some(_) => Ok(x), _ => Ok(y) }",
+            // With the guard true, the default is taken before the arm that returns an error.
+            "    match str_param(p, \"axis\") { None | Some(\"\") if lenient => Ok(y), Some(_) => Ok(x), None => Err(bad(C, \"axis\")) }",
+            "    match str_param(p, \"axis\") { None if lenient => Ok(y), Some(_) => Ok(x), None => Err(bad(C, \"axis\")) }",
+            // A function declared in the command, which nothing calls.
+            "    fn check(p: &Value) -> Result<()> {\n        text_param(p, \"axis\", C)?;\n        Ok(())\n    }\n    let axis = str_param(p, \"axis\").unwrap_or(\"vertical\");",
             // Asking whether the param was given does not refuse another type.
             "    let given = p.get(\"axis\").is_some();\n    let axis = str_param(p, \"axis\").unwrap_or(\"vertical\");",
             "    let given = given(p, \"axis\").is_some();\n    let axis = str_param(p, \"axis\").unwrap_or(\"vertical\");",
@@ -313,6 +351,9 @@ mod tests {
             "    let smooth = match str_param(p, \"to\") {\n        Some(\"smooth\") => true,\n        _ => return Err(bad(C, \"x\")),\n    };",
             "    match str_param(p, \"axis\") { Some(\"horizontal\") => Ok(x), _ => Err(bad(C, \"axis\")) }",
             "    match str_param(p, \"axis\") { Some(_) => Ok(x), None => Err(bad(C, \"axis\")) }",
+            "    match str_param(p, \"axis\") { None if p.get(\"axis\").is_none() => Ok(y), Some(_) => Ok(x), _ => Err(bad(C, \"axis\")) }",
+            "    match str_param(p, \"axis\") { None | Some(\"\") => Err(bad(C, \"axis\")), _ => Ok(x) }",
+            "    match str_param(p, \"axis\") { None | Some(\"\") if strict => Err(bad(C, \"axis\")), Some(_) => Ok(x), None => Err(bad(C, \"axis\")) }",
             "    match str_param(p, \"op\") {\n        Some(o) => run(o, match hint { None => 1, Some(n) => n }),\n        None => Err(bad(C, \"missing op\")),\n    }",
             "    match str_param(p, \"op\") {\n        Some(o) => run(o),\n        None => return Err(bad(C, \"missing op\")),\n    }",
             "    match str_param(p, \"op\") {\n        Some(o) => run(o),\n        None => {\n            let known = ops();\n            return Err(bad(C, known));\n        }\n    }",

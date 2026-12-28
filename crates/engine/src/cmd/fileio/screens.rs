@@ -253,16 +253,44 @@ fn row_text<'a>(row: &'a Value, key: &str) -> Result<Option<&'a str>> {
 }
 
 /// The `settings` of `p`, by format id (`Null` when they are left out). Settings that are not an object,
-/// and settings of a format that are neither an object nor null, are an error.
+/// and settings of a format that are neither an object nor null, are an error. So is an option of the
+/// wrong type in them ([`check_option_types`]), also for a format without a row.
 fn settings_of(p: &Value) -> Result<Value> {
     match p.get("settings") {
         None | Some(Value::Null) => Ok(Value::Null),
-        Some(Value::Object(all)) => match all.iter().find(|(_, own)| !own.is_object() && !own.is_null()) {
-            Some((id, _)) => Err(bad(C, format!("`settings.{id}` must be an object"))),
-            None => Ok(Value::Object(all.clone())),
-        },
+        Some(Value::Object(all)) => {
+            for (id, own) in all {
+                if !own.is_object() && !own.is_null() {
+                    return Err(bad(C, format!("`settings.{id}` must be an object")));
+                }
+                check_option_types(id, own)?;
+            }
+            Ok(Value::Object(all.clone()))
+        }
         Some(_) => Err(bad(C, format!("`{key}` must be an object", key = "settings"))),
     }
+}
+
+/// Is `format` a plot, drawing or metafile? Its `useArtboards` is checked and then not used: the export
+/// picks the artboards.
+fn ignores_use_artboards(format: &str) -> bool {
+    matches!(format, "hpgl" | "dxf" | "dwg" | "emf" | "wmf" | "pict" | "cmx")
+}
+
+/// Refuse the values of `options`, a row in format `format` or the settings of that format, that have the
+/// wrong type and that the encoder reads late or not at all. [`readable_settings`] leaves the same values
+/// out of stored settings.
+fn check_option_types(format: &str, options: &Value) -> Result<()> {
+    if ignores_use_artboards(format) {
+        super::encode::use_artboards(C, options)?;
+    }
+    if matches!(format, "dxf" | "dwg") && options.get("selectedOnly").is_some_and(|value| !value.is_null()) {
+        switch_or(options, "selectedOnly", false, C)?;
+    }
+    if options.get("flattener").is_some_and(|value| is_refused_option(format, "flattener", value)) {
+        return Err(bad(C, "`flattener` must be an object"));
+    }
+    Ok(())
 }
 
 impl Row {
@@ -292,18 +320,7 @@ impl Row {
             None => format.id.to_uppercase(),
         };
         let format_settings = &settings[format.id];
-        let ignores_use_artboards = matches!(format.id, "hpgl" | "dxf" | "dwg" | "emf" | "wmf" | "pict" | "cmx");
-        if ignores_use_artboards {
-            super::encode::use_artboards(C, row)?;
-            super::encode::use_artboards(C, format_settings)?;
-        }
-        if matches!(format.id, "dxf" | "dwg") {
-            for options in [row, format_settings] {
-                if options.get("selectedOnly").is_some_and(|value| !value.is_null()) {
-                    switch_or(options, "selectedOnly", false, C)?;
-                }
-            }
-        }
+        check_option_types(format.id, row)?;
         // The format's settings, without anything that picks artboards or sizes (rows do that).
         let mut options = Map::new();
         if let Some(o) = format_settings.as_object() {
@@ -316,7 +333,7 @@ impl Row {
         for k in ARTBOARD_PARAMS {
             options.remove(k);
         }
-        if ignores_use_artboards {
+        if ignores_use_artboards(format.id) {
             options.remove("useArtboards");
             options.remove("rect");
         }
@@ -697,8 +714,12 @@ impl Naming {
 }
 
 /// The format rows `p` asks for (`formats`, else `preset`'s, else one PNG at 1x), each with the
-/// format's `settings` and the top-level `antiAlias`.
+/// format's `settings` and the top-level `antiAlias`. A saved step plays without the values that are
+/// refused now, as when it was recorded ([`readable_settings`]).
 fn rows_of(s: &Session, p: &Value, preset: Option<&str>) -> Result<Vec<Row>> {
+    let recorded = p.as_object().filter(|_| crate::cmd::is_reading_saved_step());
+    let recorded = recorded.map(|p| Value::Object(readable_settings(p.clone())));
+    let p = recorded.as_ref().unwrap_or(p);
     let settings = settings_of(p)?;
     let rows: Vec<Value> = match (preset, p.get("formats")) {
         (Some(_), Some(f)) if !f.is_null() => return Err(bad(C, "give formats or a preset, not both")),
@@ -1094,15 +1115,39 @@ fn leave_out_folder(r: &mut Value, folder: &str) {
     }
 }
 
+/// Is `value` of a type that an export refuses for option `key` of a row in format `format` or of the
+/// settings of that format ([`check_option_types`])? An option that the format does not read is not refused.
+fn is_refused_option(format: &str, key: &str, value: &Value) -> bool {
+    !value.is_null()
+        && match key {
+            "flattener" => matches!(format, "eps" | "pdf") && !value.is_object(),
+            "useArtboards" => ignores_use_artboards(format) && !value.is_boolean(),
+            "selectedOnly" => matches!(format, "dxf" | "dwg") && !value.is_boolean(),
+            _ => false,
+        }
+}
+
 /// Removes values from stored export settings that the settings and row readers refuse.
 pub fn readable_settings(mut settings: Map<String, Value>) -> Map<String, Value> {
     match settings.get_mut("settings") {
-        Some(Value::Object(all)) => all.retain(|_, own| own.is_object()),
+        Some(Value::Object(all)) => {
+            all.retain(|_, own| own.is_object());
+            for (format, own) in all.iter_mut() {
+                if let Some(own) = own.as_object_mut() {
+                    own.retain(|key, value| !is_refused_option(format, key, value));
+                }
+            }
+        }
         Some(_) => _ = settings.remove("settings"),
         None => {}
     }
     for row in settings.get_mut("formats").and_then(Value::as_array_mut).into_iter().flatten().filter_map(Value::as_object_mut) {
-        row.retain(|key, value| value.is_string() || !["format", "suffix", "folder"].contains(&key.as_str()));
+        // A name of the format in a row can be another one than its id, such as an extension.
+        let format = row.get("format").and_then(Value::as_str).and_then(super::format).map_or("png", |f| f.id);
+        row.retain(|key, value| match key.as_str() {
+            "format" | "suffix" | "folder" => value.is_string(),
+            key => !is_refused_option(format, key, value),
+        });
     }
     settings
 }

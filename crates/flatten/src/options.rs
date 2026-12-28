@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet};
 use vectorcraft_doc::appearance::AppearanceItem;
 use vectorcraft_doc::overprint::{DiscardWhite, image_overprints_whole};
 use vectorcraft_doc::pattern::uses_pattern;
+use vectorcraft_engine_base::params::given;
 
 use super::analysis::{draws_image, reach};
 use super::apply::hidden_keys_draw;
@@ -269,9 +270,10 @@ impl FlattenOptions {
     }
 
     /// The options `p` asks for: `preset` (built-in or one of `saved`; default medium) adjusted by
-    /// the option keys given at the top level or in `options`.
+    /// the option keys given at the top level or in `options`. A null `preset` is an error, except in a
+    /// saved step, where it reads as left out ([`given`]).
     pub fn from_params_with(p: &Value, saved: &[FlattenerPreset]) -> std::result::Result<Self, String> {
-        let base = match p.get("preset") {
+        let base = match given(p, "preset") {
             Some(Value::String(name)) => Self::find_preset(name, saved)
                 .ok_or_else(|| format!("unknown preset `{name}` (high, medium, low or a saved one: see flattener.presets.list)"))?,
             None => Self::default(),
@@ -814,6 +816,17 @@ mod tests {
         let n = Node::path(d.alloc_id(), shapes::rectangle(r), Appearance::basic(Paint::solid(color), Paint::None, 0.0));
         let layer = d.layers[0].id;
         d.insert(Some(layer), 0, n).unwrap();
+    }
+
+    /// A saved step with a null `preset` flattens with the default preset, as when it was recorded.
+    #[test]
+    fn a_null_preset_is_left_out_only_in_a_saved_step() {
+        use vectorcraft_engine_base::params::reading_saved_step;
+
+        let p = json!({"preset": null, "balance": 40});
+        assert_eq!(FlattenOptions::from_params(&p).unwrap_err(), "`preset` must be a string");
+        let saved = reading_saved_step(true, || FlattenOptions::from_params(&p)).unwrap();
+        assert!(saved == FlattenOptions { balance: 40.0, ..FlattenOptions::default() }, "{saved:?}");
     }
 
     /// Flattening an object draws the tiles of its patterns and its opacity mask, so a group there can

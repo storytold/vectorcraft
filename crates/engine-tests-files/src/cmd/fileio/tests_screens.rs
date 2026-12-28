@@ -1195,6 +1195,14 @@ fn a_row_or_format_setting_of_the_wrong_type_is_refused() {
         (json!({"formats": [{"format": "png", "folder": ["a"]}]}), "`folder`"),
         (json!({"settings": "transparent"}), "`settings`"),
         (json!({"settings": {"png": "transparent"}}), "`settings.png`"),
+        (json!({"formats": [{"format": "dxf", "suffix": 2}]}), "`suffix`"),
+        (json!({"formats": [{"format": "emf", "folder": 3}]}), "`folder`"),
+        (json!({"formats": [{"format": "hpgl"}], "settings": {"hpgl": 1}}), "`settings.hpgl`"),
+        (json!({"formats": [{"format": "dxf", "selectedOnly": "yes"}]}), "`selectedOnly`"),
+        (json!({"formats": [{"format": "cmx", "useArtboards": 1}]}), "useArtboards"),
+        (json!({"formats": [{"format": "eps", "flattener": 5}]}), "`flattener`"),
+        // The settings of a format are checked without a row of it too.
+        (json!({"formats": [{"format": "png"}], "settings": {"pdf": {"flattener": "high"}}}), "`flattener`"),
     ] {
         for (command, p) in [
             ("document.exportForScreens", p.clone()),
@@ -1237,6 +1245,46 @@ fn kept_settings_of_the_wrong_type_still_export() {
     assert_eq!(s.execute("document.exportSettings", &json!({})).unwrap()["settings"], read);
     s.execute("assets.settings.set", &json!({"prefix": "p-"})).unwrap();
     assert_eq!(s.doc().unwrap().doc.export_settings["settings"], read["settings"]);
+}
+
+/// Options of a row and of a format's settings that are kept with a value of the wrong type are left out: EPS
+/// transparency flattening and the choices of a drawing.
+#[test]
+fn kept_row_options_of_the_wrong_type_still_export() {
+    for (format, wrong, file) in
+        [("eps", json!({"flattener": 5}), "Artboard-1.eps"), ("dxf", json!({"useArtboards": "all", "selectedOnly": 1}), "Artboard-1.dxf")]
+    {
+        let mut row = wrong.clone();
+        row["format"] = json!(format);
+        let old = json!({"formats": [row], "settings": {format: wrong}});
+        let mut s = session(1);
+        s.prefs.screen_export_presets.push(crate::cmd::fileio::ScreenExportPreset { name: "Old".into(), settings: old.as_object().unwrap().clone() });
+        assert_eq!(names(&export(&mut s, json!({"exportPreset": "Old"}))), [file]);
+        let st = s.doc_mut().unwrap();
+        std::sync::Arc::make_mut(&mut st.doc).export_settings = old.as_object().unwrap().clone();
+        let read = json!({"formats": [{"format": format}], "settings": {format: {}}});
+        assert_eq!(s.execute("document.exportSettings", &json!({})).unwrap()["settings"], read, "{format}");
+    }
+}
+
+/// A saved step plays without the row values that are refused now, as it did when it was recorded.
+#[test]
+fn a_saved_export_step_plays_without_values_of_the_wrong_type() {
+    let mut s = session(1);
+    for (step, file) in [
+        (json!({"formats": [{"format": "png", "suffix": 2, "folder": 3}], "settings": {"png": "transparent"}}), "Artboard-1.png"),
+        (json!({"formats": [{"format": 5}], "settings": "transparent"}), "Artboard-1.png"),
+        (json!({"formats": [{"format": "eps", "flattener": 5}]}), "Artboard-1.eps"),
+    ] {
+        let live = s.execute("document.exportForScreens", &step);
+        assert!(matches!(live, Err(EngineError::BadParams { .. })), "{step}");
+        assert_eq!(names(&s.replay("document.exportForScreens", &step).unwrap()), [file], "{step}");
+    }
+    // PNG does not read `flattener`, but it still makes the second row a file of its own.
+    let step = json!({"formats": [{"format": "png"}, {"format": "png", "flattener": 5}]});
+    let live = names(&export(&mut s, step.clone()));
+    assert_eq!(live.len(), 2, "{live:?}");
+    assert_eq!(names(&s.replay("document.exportForScreens", &step).unwrap()), live);
 }
 
 /// A null among the format settings of a saved export preset leaves the document's own settings of that

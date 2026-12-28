@@ -56,13 +56,8 @@ impl Session {
         let own = self.active().map(|st| readable_settings(st.doc.export_settings.clone())).unwrap_or_default();
         let has = |key: &str| own.get(key).is_some_and(|v| !v.is_null());
         let decided = |key: &str| GROUPS.iter().find(|group| group.contains(&key)).map_or_else(|| has(key), |group| group.iter().any(|k| has(k)));
-        let added: Vec<(String, Value)> = self
-            .prefs
-            .last_screen_export
-            .iter()
-            .filter(|(key, _)| !WINDOW_KEYS.contains(&key.as_str()) && !decided(key))
-            .map(|(key, value)| (key.clone(), value.clone()))
-            .collect();
+        let last = readable_settings(self.prefs.last_screen_export.clone());
+        let added: Vec<(String, Value)> = last.into_iter().filter(|(key, _)| !WINDOW_KEYS.contains(&key.as_str()) && !decided(key)).collect();
         let mut all = own;
         all.extend(added);
         all
@@ -146,6 +141,15 @@ mod tests {
         let mut s = Session::new();
         s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
         s
+    }
+
+    /// The choices of the last export are read as those of a document are: without values of the wrong type.
+    #[test]
+    fn the_last_exports_values_of_the_wrong_type_are_left_out() {
+        let mut s = session();
+        s.prefs.last_screen_export = map(json!({"formats": [{"format": "eps", "suffix": 2, "flattener": 5}], "settings": {"png": "transparent"}}));
+        let shown = s.screen_export_settings();
+        assert_eq!((&shown["formats"], &shown["settings"]), (&json!([{"format": "eps"}]), &json!({})));
     }
 
     #[test]
