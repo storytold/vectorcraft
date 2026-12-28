@@ -10,6 +10,7 @@ use egui::{Pos2, Rect, vec2};
 use serde_json::json;
 use vectorcraft_engine::Session;
 
+use super::panel_harness::Panel;
 use super::script_dialogs::{cancel, confirm, fields, is_open, pump, set};
 use crate::dialogs::script_run::{self, PRINT_BY_PERSON, PRINT_ENABLE_DELAY_SECS, PRINT_KIND, PRINTS_DROPPED, PrintAnswer, ScriptPrint};
 use crate::print::{PrintJob, PrintService, Printer};
@@ -778,6 +779,44 @@ fn a_startup_scripts_jobs_are_asked_about_before_the_chosen_script_starts() {
     assert!(asking(&app), "the chosen script's job is asked about");
     assert!(app.queued_script_printers.is_none());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Names with no place to break wrap in their columns: the values of the job stay in one row, and the list stays
+/// inside the dialog.
+#[test]
+fn long_names_keep_a_print_job_in_one_row_of_the_dialog() {
+    let (mut app, _, names) = print_app(true);
+    let printer = "Second_floor_large_format_color_plotter_for_the_autumn_catalog_and_every_poster";
+    let title = "Autumn_catalog_cover_and_inside_pages_with_every_correction_of_the_final_proof.vcraft";
+    names.borrow_mut()[1] = printer.into();
+    app.session
+        .edit("Title", |doc, _| {
+            doc.title = title.into();
+            Ok(())
+        })
+        .unwrap();
+    let mut panel = Panel::new(app, |app, ui| app.ui(ui));
+    panel.exact_window(vec2(420.0, 800.0));
+    run(&mut panel.app(), &PRINT_TO_LAB.replace("Lab", printer));
+    for _ in 0..8 {
+        panel.advance(0.1);
+        panel.frame();
+    }
+    let painted_name = |name: &str| {
+        let (wrapped, _) = panel.texts().into_iter().find(|(text, _)| text.replace('\n', "") == name).expect("the name is painted whole");
+        assert!(wrapped.contains('\n'), "the name wraps inside its column");
+        let runs = panel.painted_runs(&wrapped);
+        let [(rect, clip, elided)] = runs.as_slice() else { panic!("expected one text run for {name}: {runs:?}") };
+        assert!(!elided && clip.bottom() >= rect.bottom() - 1.0, "every line shows: {rect:?} in {clip:?}");
+        *rect
+    };
+    let (document, printer) = (painted_name(title), painted_name(printer));
+    let [heading] = panel.painted("Pages")[..] else { panic!("the question lists one job: {:?}", panel.texts()) };
+    assert!((document.top() - printer.top()).abs() < 1.0, "{document:?} {printer:?}");
+    assert!(document.right() <= printer.left() && printer.right() <= heading.left(), "{document:?} {printer:?} {heading:?}");
+    let pages = panel.painted("1").into_iter().find(|pages| (pages.top() - document.top()).abs() < 1.0 && pages.left() >= heading.left() - 1.0);
+    assert!(pages.is_some(), "the number of pages stands under its heading: {:?}", panel.painted("1"));
+    assert!(heading.right() <= panel.rect("Cancel").right() + 1.0, "{heading:?}");
 }
 
 /// Space on Print, once Tab gave it the keyboard focus after [`PRINT_ENABLE_DELAY_SECS`], prints:

@@ -150,15 +150,12 @@ const ROWS: &[Row] = &[
         instead: "`craft::ui::layout_components::Grid`",
         reason: "it puts its cells one under another where they do not fit beside each other",
         keeps: &[],
-        older: &[Older { file: "crates/ui-egui/src/dialogs/script_run.rs", function: "ScriptPrint::show", places: 1 }],
+        older: &[],
     },
 ];
 
 /// The captions that were placed by hand before their row.
 const OLDER_CAPTIONS: &[Older] = &[
-    Older { file: "crates/ui-dialogs/src/three_d_materials.rs", function: "library", places: 1 },
-    Older { file: "crates/ui-egui/src/dialogs/brush_art_options.rs", function: "tiles_cells", places: 1 },
-    Older { file: "crates/ui-egui/src/dialogs/tracing_presets.rs", function: "Manager::show", places: 1 },
     Older { file: "crates/ui-egui/src/font_studio.rs", function: "captioned_number", places: 1 },
     Older { file: "crates/ui-egui/src/font_studio.rs", function: "captioned_slider", places: 1 },
     Older { file: "crates/ui-egui/src/font_studio.rs", function: "captioned_text", places: 1 },

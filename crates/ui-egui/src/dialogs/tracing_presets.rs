@@ -1,6 +1,7 @@
 //! Edit → Tracing Presets: every tracing preset in a list (built-in ones in brackets, protected,
-//! then the saved ones) with the selected one's settings under it; New… (a preset starting from
-//! the selected one), Edit… and Delete (saved presets), Import… and Export… (every saved preset).
+//! then the saved ones). The selected preset's settings appear beside the list, or below it in a
+//! narrow window. New… starts from the selected preset, Edit… and Delete act on saved presets,
+//! and Import… and Export… apply to the full set of saved presets.
 //! New… and Edit… open the preset editor (kind `tracingPreset`): its OK saves the preset with
 //! `imageTrace.presets.save` and selects it here, and its Cancel saves nothing. An import whose
 //! file holds presets with the names of saved ones asks whether to replace them (kind
@@ -15,13 +16,17 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use craft::behavior::{DisplayOrder, ItemSource, Selection, SelectionChange};
+use craft::behavior::{ColumnWidth, DisplayOrder, ItemSource, Selection, SelectionChange};
 use craft::host::{PickRequest, Picked};
 use craft::ui::buttons::Button;
 use craft::ui::contract::SelectMode;
-use craft::ui::contract::{Bind, CollectionEvent, Props as _, Show as _, ShowCollection as _, ShowContainer as _, clicked};
+use craft::ui::contract::{
+    Bind, CollectionEvent, FieldLabelRole, FieldLayout, Props as _, Show as _, ShowCollection as _, ShowContainer as _, SideLabel, WrapWidth, clicked,
+};
 use craft::ui::display::{Shade, Text};
-use craft::ui::layout_components::{Row, Stack};
+use craft::ui::form::Field;
+use craft::ui::layout::CellAlign;
+use craft::ui::layout_components::{Grid, Row, Stack};
 use craft::ui::list::{List, ListRow};
 // PLAN: assumed `craft::ui::patterns::form_dialogs::FieldValue` and `craft::ui::runtime::env::Label` paths.
 use craft::ui::dialog::{Dialog, DialogId, DialogResult, DialogStack, FieldRefusal, PromptChoice, StackDialog, StandardPrompt, dialog_id};
@@ -46,6 +51,9 @@ pub(crate) const PRESET_KIND: &str = "tracingPreset";
 
 /// The dialog kind of the question whether an import replaces saved presets of the same names.
 pub(crate) const REPLACE_KIND: &str = "tracingPresetsReplace";
+
+/// The columns of the manager: the list with its buttons, and the selected preset's settings.
+const COLUMNS: [ColumnWidth; 2] = [ColumnWidth::Content; 2];
 
 /// The rows the preset list shows before it scrolls.
 const LIST_ROWS: u16 = 10;
@@ -126,23 +134,27 @@ impl StackDialog for Manager {
         let (data, action) = (&self.data, &mut self.action);
         let dialog = Dialog::new(tl!("Tracing Presets")).buttons([FooterButton::new(tl!("Close"), DialogRole::Cancel)]);
         let shown = dialog.show(ui, |ui, _| {
-            // The list and its buttons on the left, the selected preset's name and settings on the right.
-            Row::new().id_salt("presets-body").show(ui, |ui, _| {
+            // The list and its buttons on the left, the selected preset's name and settings on the right, or under the
+            // list in a narrow window.
+            Grid::new(&COLUMNS).cells(CellAlign::Top).id_salt("presets-body").show(ui, |ui, _| {
                 Stack::new().id_salt("presets-list").show(ui, |ui, _| {
-                    Text::new(tl!("Presets:")).role(TypeRole::Caption).shade(Shade::Muted).show(ui);
-                    let out = List::new(tl!("Presets"))
-                        .select(SelectMode::Single)
-                        .max_rows(LIST_ROWS)
-                        .selection(Bind::given(Selection::single(at)))
-                        .show_items(ui, &labels, &mut |&k, _| ListRow::new(list_label(&list.presets[k]).into_owned()));
-                    for event in out.events {
+                    let side = SideLabel::new().role(FieldLabelRole::Describes);
+                    let shown = Field::new(tl!("Presets:")).layout(FieldLayout::Above).side(side).show(ui, |ui, _| {
+                        List::new(tl!("Presets"))
+                            .select(SelectMode::Single)
+                            .max_rows(LIST_ROWS)
+                            .selection(Bind::given(Selection::single(at)))
+                            .show_items(ui, &labels, &mut |&k, _| ListRow::new(list_label(&list.presets[k]).into_owned()))
+                            .events
+                    });
+                    for event in shown.inner.unwrap_or_default() {
                         if let CollectionEvent::Selection { change: SelectionChange::Set(keys), .. } = event
                             && let Some(p) = keys.last().and_then(|&k| list.presets.get(k))
                         {
                             *action = Some(Action::Select(p.0.clone()));
                         }
                     }
-                    Row::new().show(ui, |ui, _| {
+                    Row::new().wrap(true).wrap_width(WrapWidth::Room).show(ui, |ui, _| {
                         let buttons = [
                             (Button::new(tl!("New…")).tooltip(tl!("A new preset starting from the selected one")), Action::New, true),
                             (Button::new(tl!("Edit…")), Action::Edit, !builtin),
