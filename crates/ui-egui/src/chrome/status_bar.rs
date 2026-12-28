@@ -832,12 +832,23 @@ pub enum StatusBarShow {
     Undos,
     /// The profile the active document's colors use.
     ColorProfile,
+    /// How many objects are selected.
+    SelectedObjects,
+    /// The selected paths' total length and area.
+    SelectionPathMetrics,
 }
 
 impl StatusBarShow {
     /// Every choice, in the Show menu's order.
-    pub const ALL: [StatusBarShow; 5] =
-        [StatusBarShow::ArtboardName, StatusBarShow::CurrentTool, StatusBarShow::DateTime, StatusBarShow::Undos, StatusBarShow::ColorProfile];
+    pub const ALL: [StatusBarShow; 7] = [
+        StatusBarShow::ArtboardName,
+        StatusBarShow::CurrentTool,
+        StatusBarShow::DateTime,
+        StatusBarShow::Undos,
+        StatusBarShow::ColorProfile,
+        StatusBarShow::SelectedObjects,
+        StatusBarShow::SelectionPathMetrics,
+    ];
 
     /// The `show` param of `view.statusBarShow`.
     pub fn param(self) -> &'static str {
@@ -847,6 +858,8 @@ impl StatusBarShow {
             StatusBarShow::DateTime => "dateTime",
             StatusBarShow::Undos => "undos",
             StatusBarShow::ColorProfile => "colorProfile",
+            StatusBarShow::SelectedObjects => "selectedObjects",
+            StatusBarShow::SelectionPathMetrics => "selectionPathMetrics",
         }
     }
 
@@ -863,6 +876,8 @@ impl StatusBarShow {
             StatusBarShow::DateTime => tl!("Date and Time"),
             StatusBarShow::Undos => tl!("Number of Undos"),
             StatusBarShow::ColorProfile => tl!("Document Color Profile"),
+            StatusBarShow::SelectedObjects => tl!("Selected Objects"),
+            StatusBarShow::SelectionPathMetrics => tl!("Selection Path Length and Area"),
         }
     }
 }
@@ -917,7 +932,39 @@ pub(super) fn info_text(app: &VectorcraftApp, held: &vectorcraft_tools::Mods) ->
             (text.unwrap_or_default(), None)
         }
         StatusBarShow::ColorProfile => (st.map(|d| color_profile_name(&d.doc)).unwrap_or_default(), None),
+        StatusBarShow::SelectedObjects => (st.map(|d| crate::panels::properties::object_count(d.selection.len())).unwrap_or_default(), None),
+        StatusBarShow::SelectionPathMetrics => {
+            (app.session.selection_path_metrics().map(|metrics| path_metrics_text(app, metrics)).unwrap_or_default(), None)
+        }
     }
+}
+
+/// The selected paths' total length and area in the document's units. The area is a dash when the paths enclose none, and
+/// says when some or all of it could not be measured.
+fn path_metrics_text(app: &VectorcraftApp, metrics: vectorcraft_engine::cmd::PathMetrics) -> String {
+    if metrics.paths == 0 {
+        return tl!("No selected paths").to_owned();
+    }
+    let (unit, format) = (app.session.general_unit(), readout_format(app));
+    let length = local_number(&format, &unit.format(metrics.length));
+    let measured = (metrics.area > 0.0).then(|| local_number(&format, &unit.format_area(metrics.area)));
+    let area = match (measured, metrics.unmeasured) {
+        (Some(area), 0) => area,
+        (Some(area), _) => crate::i18n::fmt(tl!("{area} (incomplete)"), &[("area", &area)]),
+        (None, 0) => "\u{2013}".to_owned(),
+        (None, _) => tl!("not measured").to_owned(),
+    };
+    let (length_label, area_label) = (crate::i18n::colon(tl!("Path Length")), crate::i18n::colon(tl!("Path Area")));
+    format!("{length_label} {length}  {area_label} {area}")
+}
+
+/// A number with its unit (`12.5 mm²`), as the units write it, with the number in `format`'s digits and separators and the
+/// same decimals.
+fn local_number(format: &craft::i18n::Format, shown: &str) -> String {
+    let Some((number, unit)) = shown.split_once(' ') else { return shown.to_owned() };
+    let Ok(value) = number.parse::<f64>() else { return shown.to_owned() };
+    let decimals = number.split_once('.').map_or(0, |(_, digits)| digits.len());
+    format!("{} {unit}", format.number_ungrouped(value, decimals))
 }
 
 /// The profile `doc`'s colors use for its color mode, as the context it draws through has it
@@ -1358,6 +1405,107 @@ mod tests {
         panel.frame();
         panel.frame();
         panel
+    }
+
+    /// Selects the objects with these ids.
+    fn select(panel: &Panel, ids: &[&serde_json::Value]) {
+        panel.app().run("select.set", json!({ "ids": ids })).unwrap();
+    }
+
+    /// The id of the object that `command` makes.
+    fn made(panel: &Panel, command: &str, params: serde_json::Value) -> serde_json::Value {
+        panel.app().run(command, params).unwrap()["id"].clone()
+    }
+
+    /// Draws a frame and checks that the status bar painted `want`.
+    #[track_caller]
+    fn assert_painted(panel: &mut Panel, want: &str) {
+        panel.frame();
+        let texts = panel.texts();
+        assert!(texts.iter().any(|(text, _)| text == want), "{want:?} was not painted: {texts:?}");
+    }
+
+    /// Selected Objects counts a group as one object and updates after selection commands and Undo.
+    #[test]
+    fn selected_objects_counts_the_selection() {
+        let mut panel = settled_status_bar();
+        let a = made(&panel, "shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 10}));
+        let b = made(&panel, "shape.rectangle", json!({"x": 70, "y": 10, "width": 30, "height": 20}));
+        select(&panel, &[&a, &b]);
+        panel.frame();
+        assert!(!panel.texts().iter().any(|(text, _)| text == "2 Objects"), "the default readout names the tool");
+
+        panel.app().run("view.statusBarShow", json!({"show": "selectedObjects"})).unwrap();
+        assert_painted(&mut panel, "2 Objects");
+        select(&panel, &[&a]);
+        assert_painted(&mut panel, "1 Object");
+        panel.app().run("select.none", json!({})).unwrap();
+        assert_painted(&mut panel, "0 Objects");
+        select(&panel, &[&a, &b]);
+        panel.app().run("object.group", json!({})).unwrap();
+        assert_painted(&mut panel, "1 Object");
+        panel.app().run("edit.undo", json!({})).unwrap();
+        assert_painted(&mut panel, "2 Objects");
+
+        let guide = panel.app().run("guide.add", json!({"vertical": true, "pos": 50})).unwrap();
+        let picked = panel.app().run("guide.select", json!({"indexes": [guide["index"]]})).unwrap();
+        assert_eq!(picked["selected"], json!([guide["index"]]));
+        assert_painted(&mut panel, "0 Objects");
+    }
+
+    #[test]
+    fn selection_readouts_are_empty_without_a_document() {
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        for show in ["selectedObjects", "selectionPathMetrics"] {
+            app.run("view.statusBarShow", json!({"show": show})).unwrap();
+            assert_eq!(info_text(&app, &vectorcraft_tools::Mods::default()), (String::new(), None), "{show}");
+        }
+    }
+
+    /// The path readout gives the length and area of the selected paths, a dash for the area of open paths, and names a
+    /// selection without paths. An edit of the selected path and its Undo show at once.
+    #[test]
+    fn the_path_readout_follows_the_selection_and_its_edits() {
+        let mut panel = settled_status_bar();
+        let rect = made(&panel, "shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 10}));
+        let line = made(&panel, "shape.line", json!({"x1": 0, "y1": 0, "x2": 30.5, "y2": 0}));
+        let text = made(&panel, "text.create", json!({"x": 0, "y": 60, "text": "Label"}));
+        panel.app().run("view.statusBarShow", json!({"show": "selectionPathMetrics"})).unwrap();
+        for (ids, want) in [
+            (&[&rect][..], "Path Length: 60 pt  Path Area: 200 pt²"),
+            (&[&line][..], "Path Length: 30.5 pt  Path Area: –"),
+            (&[&rect, &line, &text][..], "Path Length: 90.5 pt  Path Area: 200 pt²"),
+            (&[&text][..], "No selected paths"),
+        ] {
+            select(&panel, ids);
+            assert_painted(&mut panel, want);
+        }
+        panel.app().run("select.none", json!({})).unwrap();
+        assert_painted(&mut panel, "No selected paths");
+
+        select(&panel, &[&rect]);
+        panel.app().run("object.scale", json!({"sx": 200, "sy": 200})).unwrap();
+        assert_painted(&mut panel, "Path Length: 120 pt  Path Area: 800 pt²");
+        panel.app().run("edit.undo", json!({})).unwrap();
+        assert_painted(&mut panel, "Path Length: 60 pt  Path Area: 200 pt²");
+
+        panel.frame();
+        let settled = bar_runs();
+        panel.frame();
+        panel.frame();
+        assert_eq!(bar_runs(), settled, "frames that change nothing replay the bar");
+    }
+
+    /// An area that could not be measured is not shown as a dash or as the whole area.
+    #[test]
+    fn the_path_readout_says_when_an_area_is_not_measured() {
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        test_readout_region(&mut app, "de-DE");
+        app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
+        let metrics = vectorcraft_engine::cmd::PathMetrics { paths: 2, length: 60.25, area: 200.5, unmeasured: 1 };
+        assert_eq!(path_metrics_text(&app, metrics), "Path Length: 60,25 pt  Path Area: 200,5 pt² (incomplete)");
+        let metrics = vectorcraft_engine::cmd::PathMetrics { area: 0.0, ..metrics };
+        assert_eq!(path_metrics_text(&app, metrics), "Path Length: 60,25 pt  Path Area: not measured");
     }
 
     /// Frames that change nothing the trailing readouts show replay the pointer readout, the timings and the snapping

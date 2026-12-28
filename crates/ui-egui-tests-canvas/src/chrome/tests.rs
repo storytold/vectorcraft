@@ -468,7 +468,7 @@ fn status_messages_keep_their_origin_when_the_pointer_enters_and_leaves() {
     }
 }
 
-/// `view.statusBarShow` takes only the five readouts, leaving the choice as it was otherwise, and the
+/// `view.statusBarShow` takes only the readouts of the Show menu, leaving the choice as it was otherwise, and the
 /// choice is saved with the UI state, which reads a value it does not know as Current Tool.
 #[test]
 fn the_status_bar_show_choice_is_checked_and_saved() {
@@ -477,7 +477,8 @@ fn the_status_bar_show_choice_is_checked_and_saved() {
     assert_eq!(app.run("view.statusBarShow", json!({"show": "dateTime"})).unwrap(), json!("dateTime"));
     for bad in [json!({}), json!({"show": "zoom"}), json!({"show": 2}), json!({"show": null}), json!({"show": "DateTime"})] {
         let err = app.run("view.statusBarShow", bad.clone()).unwrap_err();
-        assert!(err.contains("`show` must be one of artboardName, currentTool, dateTime, undos, colorProfile"), "{bad}: {err}");
+        let choices = "artboardName, currentTool, dateTime, undos, colorProfile, selectedObjects, selectionPathMetrics";
+        assert!(err.contains(&format!("`show` must be one of {choices}")), "{bad}: {err}");
         assert_eq!(app.ui.status_bar_show, super::StatusBarShow::DateTime, "{bad} leaves the choice");
     }
     let saved = serde_json::to_value(&app.ui).unwrap();
@@ -486,6 +487,8 @@ fn the_status_bar_show_choice_is_checked_and_saved() {
     assert_eq!(read.status_bar_show, super::StatusBarShow::DateTime);
     for (stored, shown) in [
         (json!("colorProfile"), super::StatusBarShow::ColorProfile),
+        (json!("selectedObjects"), super::StatusBarShow::SelectedObjects),
+        (json!("selectionPathMetrics"), super::StatusBarShow::SelectionPathMetrics),
         (json!("zoom"), super::StatusBarShow::CurrentTool),
         (json!(7), super::StatusBarShow::CurrentTool),
     ] {
