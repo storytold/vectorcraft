@@ -407,6 +407,7 @@ impl<'a> Interp<'a> {
         ] {
             system.borrow_mut().insert(Key::name(name), Obj::Dict(d.clone()));
         }
+        let max_ops = max_ops().saturating_add((lex.left() as u64).saturating_mul(OPS_PER_BYTE));
         Self {
             made,
             live_before,
@@ -429,7 +430,7 @@ impl<'a> Interp<'a> {
             stack_start: stack_address(),
             stack_room: STACK_ROOM,
             ops: 0,
-            max_ops: max_ops().saturating_add((src.len() as u64).saturating_mul(OPS_PER_BYTE)),
+            max_ops,
             allocated: 0,
             peak: 0,
             sparing: false,
