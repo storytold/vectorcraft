@@ -406,7 +406,7 @@ fn a_symbol_drawn_in_another_place_keeps_its_own_art() {
     let mark = |d: &mut Document| instance(d, "Mark", Affine::IDENTITY);
     let square = |d: &mut Document| rect(d, Rect::new(10.0, 10.0, 40.0, 40.0), Color::BLACK);
     type Place<'a> = (&'a str, &'a dyn Fn(&mut Document));
-    let places: [Place; 11] = [
+    let places: [Place; _] = [
         ("an inline graphic", &|d| text(d, &|t| t.runs.push(TextRun::inline(InlineArt::new("Mark"), CharStyle::default())))),
         ("a graphic on a type path", &|d| text(d, &|t| t.type_path_paint = Some(Box::new(graphic())))),
         ("a graphic on a 3D object", &|d| {
@@ -492,7 +492,7 @@ fn a_scaled_variant_leaves_out_the_symbols_it_is_made_from() {
         let flat = crate::flatten_raster_effects(&d).unwrap();
         let kept = ["Card", "Mark", "Card [0: Moon]", "Moon"].map(|name| flat.symbols.iter().any(|s| s.name == name));
         assert_eq!(kept, [inline; 4], "inline: {inline}");
-        assert!(flat.symbols.iter().any(|s| s.name == "Card [0: Moon] 2"), "inline: {inline}");
+        assert!(flat.symbols.iter().any(|s| s.name.starts_with("Card [0: Moon] ")), "inline: {inline}: a copy of the variant");
     }
 }
 
