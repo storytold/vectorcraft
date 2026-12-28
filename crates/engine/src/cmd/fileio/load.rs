@@ -1662,9 +1662,22 @@ fn recognized<'a>(name: &str, file: FileSource<'a>) -> Result<(Option<&'static F
 
 /// The format of the file `name`, which starts with `head`, when its reader takes parts of the file and
 /// the bytes tell the format. A name alone doesn't: the signature of a zipped drawing is at its end.
+/// It does for a Targa file, which has no signature, when the header is one of a Targa file.
 pub(super) fn read_in_parts(name: &str, head: &[u8]) -> Option<&'static Format> {
-    detect("", head).filter(|format| format.reader.takes_parts())?;
-    detect(name, head).filter(|format| format.reader.takes_parts())
+    let named = detect(name, head).filter(|format| format.reader.takes_parts())?;
+    let told = detect("", head).map_or_else(|| named.id == "tga" && super::tgaread::is_targa(head), |format| format.reader.takes_parts());
+    told.then_some(named)
+}
+
+/// What the raster image file `file` of `format`, read into `doc`, says about the profile of its
+/// colors; `None` for a file of another kind. Fails when the file changed until this was read.
+fn image_profile(doc: &Document, format: &Format, file: FileSource<'_>) -> Result<Option<ImageProfile>> {
+    if !format.raster {
+        return Ok(None);
+    }
+    let profile = ImageProfile::of(doc, format.id, file)?;
+    file.finish()?;
+    Ok(profile)
 }
 
 /// [`load_with`], the inks of a raster image file or of a drawing's images turned into RGB with the
@@ -2116,7 +2129,7 @@ fn load_through(
     warnings.extend(crate::cmd::plugin_generated::open_notes(&doc));
     warnings.extend(crate::cmd::compositefonts::installed_names_note(&doc));
     let native_editable_eps = format.id == "eps" && restored && vectorcraft_eps::has_editable_eps_data(bytes);
-    let image_profile = if format.raster { ImageProfile::of(&doc, format.id, bytes) } else { None };
+    let image_profile = image_profile(&doc, format, source)?;
     Ok(Loaded {
         visual_mismatch,
         doc,

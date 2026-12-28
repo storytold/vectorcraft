@@ -23,6 +23,7 @@
 //! - `hpgl`: HP-GL export options and plots.
 //! - `importer`: files that importer plug-ins open (`document.open {importer}`, and extensions no
 //!   built-in format reads).
+//! - `in_order`: BMP, Targa, PCX and Pixar files, read a part at a time.
 //! - `mesh3d`: 3D assets as OBJ, glTF, USDA and USDZ mesh files (`assets.export3D`).
 //!
 //! `vectorcraft-import` decodes the files that need no session: images, PSD layers, `.pcraft`,
@@ -51,6 +52,7 @@ mod imagepolicy;
 pub use imagepolicy::ImagePolicies;
 pub(crate) use imagepolicy::{keep_policy_note, rgb_icc, set_shown_profile, unusable_profile_note};
 pub(crate) mod importer;
+mod in_order;
 mod legacy_ai;
 mod load;
 mod losses;

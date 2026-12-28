@@ -16,6 +16,7 @@ use vectorcraft_doc::geom::{FillRule, PathData, shapes};
 use vectorcraft_doc::links::{MISSING_SIDE, PROXY_MIME, dropped_path_key, hash_bytes, on_windows_drive, see_through_placeholder};
 use vectorcraft_doc::live::{BlendSpacing, BlendSpec};
 use vectorcraft_doc::pattern::{MAX_TILE_DEPTH, add_pattern};
+use vectorcraft_doc::source::Source;
 use vectorcraft_doc::swatches::colorizes_transparency;
 use vectorcraft_doc::text::{CHAR_SPACING, CharStyle, INLINE_MAX_SCALE, InlineArt, MAX_AKI, TextKind, TextObject, TextRun};
 use vectorcraft_doc::{Artboard, Document, ImageBlob, ImageObject, Knockout, LayerColor, LinkInfo, MAX_DEPTH, Node, NodeKind, PatternDef, Symbol};
@@ -830,7 +831,7 @@ fn is_gray(file: &[u8]) -> bool {
         return if tgaread::is_targa(file) {
             tgaread::is_gray(file) || targa_color_map_is_gray(file)
         } else {
-            pcxread::is_pcx(file) && pcxread::is_gray(file)
+            pcxread::is_pcx(file) && pcxread::is_gray(Source::Borrowed(file)).unwrap_or(false)
         };
     };
     match info.palette {

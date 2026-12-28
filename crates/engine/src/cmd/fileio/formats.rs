@@ -1,7 +1,7 @@
 use super::super::unique_name;
 use super::{
-    Result, Session, TEMPLATE_FORMATS, UNSUPPORTED, Unsupported, Value, bad, cmx, dxf, eps, hpgl, json, metafile, native, pdf, screens, svg, text,
-    unsupported,
+    Result, Session, TEMPLATE_FORMATS, UNSUPPORTED, Unsupported, Value, bad, cmx, dxf, eps, hpgl, in_order, json, metafile, native, pdf, screens,
+    svg, text, unsupported,
 };
 
 pub use vectorcraft_engine_base::{DOC_EXTS, DOCX_EXTS, FormatOption, RTF_EXTS, TEXT_EXTS, extension};
@@ -537,7 +537,7 @@ pub const FORMATS: &[Format] = &[
         write: true,
         raster: true,
         options: BMP_OPTIONS,
-        reader: Reader::WholeFile,
+        reader: Reader::Source(in_order::read),
     },
     Format {
         id: "template",
@@ -637,7 +637,7 @@ pub const FORMATS: &[Format] = &[
         write: true,
         raster: true,
         options: TGA_OPTIONS,
-        reader: Reader::WholeFile,
+        reader: Reader::Source(in_order::read),
     },
     Format {
         id: "psd",
@@ -659,9 +659,9 @@ pub const FORMATS: &[Format] = &[
     // PostScript programs, read as EPS files are; Print to PostScript writes them, exports don't.
     reader("ps", "PostScript", &["ps"], "application/postscript", false, Reader::WholeFile),
     // ZSoft PCX images, read by `pcxread` and stored as PNG; exports don't write them.
-    reader("pcx", "PCX", &["pcx"], "image/x-pcx", true, Reader::WholeFile),
+    reader("pcx", "PCX", &["pcx"], "image/x-pcx", true, Reader::Source(in_order::read)),
     // Pixar picture files, read by `pxrread` and stored as PNG; exports don't write them.
-    reader("pxr", "Pixar", &["pxr"], "image/x-pixar", true, Reader::WholeFile),
+    reader("pxr", "Pixar", &["pxr"], "image/x-pixar", true, Reader::Source(in_order::read)),
     // JP2 and raw codestreams are decoded to PNG; JPX composition is not supported.
     reader("jpeg2000", "JPEG 2000", &["jpf", "jpx", "jp2", "j2k", "j2c", "jpc"], "image/jp2", true, Reader::WholeFile),
     // HEVC-coded HEIF still images, decoded to PNG; image sequences are not read.

@@ -8,12 +8,13 @@ use craft_geom::Affine;
 use craft_image_codecs::Format as ImageFormat;
 use vectorcraft_color::{Color, Paint, Swatch, cms};
 use vectorcraft_doc::png_rows::{LARGE_IMAGE_BYTES, Samples, png_by_rows};
+use vectorcraft_doc::source::Source;
 use vectorcraft_doc::{Document, ImageBlob, ImageObject, Node, NodeKind};
 use vectorcraft_render::effects::pixel::LoadedTexture;
 
 use super::pcraftread::is_pcraft;
 use super::ppi::pt_per_px;
-use super::{EngineError, Result, jxlread, psdread};
+use super::{EngineError, Result, in_order, jxlread, psdread};
 
 /// Can [`raster_image`] read the pixels of `kind`, an image format craft-image-codecs tells?
 pub(crate) fn reads_kind(kind: ImageFormat) -> bool {
@@ -132,6 +133,7 @@ pub fn is_raster_image(bytes: &[u8]) -> bool {
 /// too ([`vectorcraft_doc::cmyk::group3_tiff_rgba`]).
 /// Grayscale TIFFs with an alpha channel or other extra channels, which the decoder can't read
 /// either, become RGBA too, whether they store their channels together or one plane per channel.
+/// BMP, Targa, PCX and Pixar files are read in order ([`in_order::image`]).
 /// A PCX file is recognized by its header ([`super::pcxread::is_pcx`]) and read by
 /// [`super::pcxread::decode`], which refuses an image past [`raster_allowance`] before decoding.
 /// A Pixar picture file is recognized by its magic number ([`super::pxrread::is_pxr`]) and read by
@@ -210,17 +212,10 @@ fn read_raster(bytes: &[u8], shared: Option<&std::sync::Arc<Vec<u8>>>, most: u64
         let (img, avif_ppi) = super::avifread::decode(bytes, allowance).map_err(err)?;
         return as_png(img, None, avif_ppi);
     }
-    if super::pxrread::is_pxr(bytes) {
-        return as_png(super::pxrread::decode(bytes, allowance).map_err(err)?, None, ppi);
+    if let Some(kind) = in_order::Kind::of(bytes) {
+        return in_order::read(kind, Source::Borrowed(bytes), most);
     }
-    let mut detected = craft_image_codecs::detect(bytes);
-    if detected.is_none() && super::tgaread::is_targa(bytes) {
-        detected = Some(craft_image_codecs::Format::Tga);
-    }
-    if (detected.is_none() || detected == Some(craft_image_codecs::Format::Pcx)) && super::pcxread::is_pcx(bytes) {
-        return as_png(super::pcxread::decode(bytes, allowance).map_err(err)?, None, ppi);
-    }
-    let kind = detected.ok_or_else(|| err("not an image VectorCraft reads (see document.formats)"))?;
+    let kind = craft_image_codecs::detect(bytes).ok_or_else(|| err("not an image VectorCraft reads (see document.formats)"))?;
     if !reads_kind(kind) {
         return Err(err(format!("{kind:?} images can't be opened (see document.formats)")));
     }
@@ -263,10 +258,7 @@ fn read_raster(bytes: &[u8], shared: Option<&std::sync::Arc<Vec<u8>>>, most: u64
             Some(read) => image::DynamicImage::ImageRgba8(read.map_err(err)?),
             None => {
                 // The allowance counts the decoded samples and the RGBA pixels they become (#1717).
-                // A Targa file's size is read from its header, which no signature points a probe at.
-                let tga = || (kind == craft_image_codecs::Format::Tga).then(|| super::tgaread::size(bytes)).flatten().map(|(w, h)| (w, h, 4));
-                let (w, h, per_pixel) =
-                    vectorcraft_doc::decode::decoded_layout(bytes, kind).or_else(tga).ok_or_else(|| err("the image's size can't be read"))?;
+                let (w, h, per_pixel) = vectorcraft_doc::decode::decoded_layout(bytes, kind).ok_or_else(|| err("the image's size can't be read"))?;
                 let pixels = u64::from(w) * u64::from(h);
                 if pixels.saturating_mul(per_pixel.max(4)) > allowance {
                     return Err(err(too_large_to_draw(w, h, per_pixel, allowance)));
@@ -294,11 +286,6 @@ fn read_raster(bytes: &[u8], shared: Option<&std::sync::Arc<Vec<u8>>>, most: u64
         },
     };
     img.apply_orientation(orientation.unwrap_or(image::metadata::Orientation::NoTransforms));
-    if kind == F::Tga {
-        let mut img = img.into_rgba8();
-        super::tgaread::fix_alpha(bytes, &mut img);
-        return as_png(img, None, shown_ppi);
-    }
     use image::DynamicImage as D;
     let img = match img {
         D::ImageLuma8(_) | D::ImageLumaA8(_) | D::ImageRgb8(_) | D::ImageRgba8(_) => img,

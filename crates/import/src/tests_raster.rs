@@ -39,7 +39,7 @@ fn opened_rasters_are_the_pixels_the_image_crate_read() {
             }
             if f == F::Tga {
                 let mut px = want.to_rgba8();
-                super::tgaread::fix_alpha(&bytes, &mut px);
+                super::tgaread::fix_alpha(vectorcraft_doc::source::Source::Borrowed(&bytes), &mut px).unwrap();
                 want = D::ImageRgba8(px);
             }
             let got = image::load_from_memory_with_format(&opened.blob.bytes, F::Png).unwrap();
