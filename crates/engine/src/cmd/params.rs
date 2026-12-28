@@ -334,6 +334,47 @@ pub(crate) fn check_exclusive_keys(id: &str, params: &Value) -> Result<()> {
     Ok(())
 }
 
+/// The type command `id`, described by `doc`, reads its top-level param `key` as when `key` says
+/// which file to use: a list under `paths` and `files`, and a string under every other key that
+/// names a file or a folder ([`super::key_location`]) and under `dataBase64`, the bytes given in
+/// place of a file, with the `data` (text) and `name` beside it. `None` for any other key.
+fn file_value_type(id: &str, doc: &'static str, key: &str) -> Option<&'static str> {
+    let text = match key {
+        "dataBase64" => true,
+        "data" | "name" => takes_key(doc, "dataBase64"),
+        _ => {
+            super::key_location(key)?;
+            // A key that names part of the document in this command is the command's to read.
+            super::ParamsPlace::of(id).member(key, None).1?;
+            !matches!(key, "paths" | "files")
+        }
+    };
+    text.then_some("a string").or((key == "paths" || key == "files").then_some("a list"))
+}
+
+/// The files and folders `params` of command `id`, described by `doc`, name are of the type the
+/// command reads ([`file_value_type`]), or the parameter error naming the first that isn't: a
+/// `path` given as a list doesn't count as left out. A null is the command's to read, and so is
+/// every key of `plugin.run`: a plug-in's manifest says what its parameters of these names hold.
+pub fn check_file_values(id: &str, doc: &'static str, params: &Value) -> Result<()> {
+    let Value::Object(given) = params else { return Ok(()) };
+    if id == "plugin.run" {
+        return Ok(());
+    }
+    for (key, v) in given {
+        let wrong = match file_value_type(id, doc, key) {
+            _ if v.is_null() => None,
+            Some("a list") if v.is_array() => None,
+            Some("a string") if v.is_string() => None,
+            what => what,
+        };
+        if let Some(what) = wrong {
+            return Err(bad(id, format!("`{key}` must be {what}")));
+        }
+    }
+    Ok(())
+}
+
 /// The parameter error of command `id` for `key`, which isn't one of `keys`: with the nearest of
 /// them, or all of them.
 pub(crate) fn unknown(id: &str, key: &str, keys: &[&str]) -> crate::EngineError {
@@ -1118,7 +1159,7 @@ fn check_export_options(id: &str, params: &Value) -> Result<()> {
     check_option_keys(id, "", given, &keys, why_not, &trees)
 }
 
-/// [`check_object`], [`check_keys`], [`check_exclusive_keys`] and [`check_member_keys`] for an engine command, the steps of a `command.batch` or an
+/// [`check_object`], [`check_keys`], [`check_file_values`], [`check_exclusive_keys`] and [`check_member_keys`] for an engine command, the steps of a `command.batch` or an
 /// `action.batch` included, [`check_effect_params`] for the effect `effect.apply` adds and
 /// [`check_export_options`] for an export. A command the engine doesn't have passes: running it reports that.
 /// A batch step with a plug-in command's id gets [`check_object`] even so: an earlier step may install its plug-in.
@@ -1152,9 +1193,10 @@ fn check_params_in(id: &str, params: &Value, in_batch: bool) -> Result<()> {
         super::switch_or(params, "selectShapesOnly", false, id)?;
     }
     if UNCHECKED.contains(&id) {
-        return Ok(());
+        return check_file_values(id, spec.params, params);
     }
     check_keys(id, spec.params, params)?;
+    check_file_values(id, spec.params, params)?;
     check_exclusive_keys(id, params)?;
     check_member_keys(id, params)?;
     if in_batch {

@@ -322,7 +322,10 @@ fn place_file_in(app: &mut VectorcraftApp, p: &Value, read: Read) -> Result<Valu
     }
     if p.get("path").is_none() && p.get("dataBase64").is_none() {
         let files: Vec<Value> = match p.get("paths").and_then(Value::as_array) {
-            Some(a) => a.iter().filter_map(Value::as_str).map(|path| with_importer(json!({ "path": path }), &p)).collect(),
+            Some(a) => {
+                let paths = a.iter().map(Value::as_str).collect::<Option<Vec<_>>>().ok_or("paths must be strings")?;
+                paths.into_iter().map(|path| with_importer(json!({ "path": path }), &p)).collect()
+            }
             None => return Ok(pick(app, &p)),
         };
         if files.is_empty() {

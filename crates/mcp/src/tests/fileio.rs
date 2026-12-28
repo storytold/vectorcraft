@@ -234,6 +234,34 @@ fn headless_open_of_an_open_file_outside_the_read_folders_is_refused() {
     assert_eq!(h.call("document.json", json!({})).unwrap(), front, "the document in front stays there");
 }
 
+/// A file tool given a path that is not a string is an error: `save_file` does not write over the document's own file, and
+/// `screenshot` does not answer without the file it was asked to write.
+#[test]
+fn a_tool_path_that_is_not_a_string_is_refused() {
+    let dir = TempFolder::new("fileio-path-type");
+    let mut h = two_boards();
+    let own = tmp(&dir, "own.vectorcraft");
+    text(&call_tool(&mut h, "save_file", &json!({"path": own})));
+    let before = std::fs::read(&own).unwrap();
+    h.call("engine.execute", json!({"command": "shape.rectangle", "params": {"x": 0, "y": 0, "width": 5, "height": 5}})).unwrap();
+    let wrong = json!([tmp(&dir, "copy.vectorcraft")]);
+    for tool in ["save_file", "screenshot", "export"] {
+        let r = call_tool(&mut h, tool, &json!({"path": wrong, "format": "svg"}));
+        assert!(r.is_error && r.content[0]["text"].as_str().unwrap().contains("`path` must be a string"), "{tool}: {r:?}");
+    }
+    for (method, params) in [
+        ("app.open", json!({"path": wrong})),
+        ("app.save", json!({"path": wrong})),
+        ("ui.render", json!({"path": wrong})),
+        ("engine.execute", json!({"command": "file.open", "params": {"path": wrong}})),
+    ] {
+        let e = h.call(method, params).unwrap_err();
+        assert!(e.contains("`path` must be a string"), "{method}: {e}");
+    }
+    assert_eq!(std::fs::read(&own).unwrap(), before, "the document's own file is not written");
+    assert_eq!(h.session.documents().len(), 1);
+}
+
 #[test]
 fn export_tool_lists_engine_formats_and_options() {
     let tools = tool_definitions();

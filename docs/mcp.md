@@ -5029,6 +5029,10 @@ that meaning, and so does a parameter whose schema allows null (see [Parameter s
 steps played from a journal, the Actions panel or a batch read an explicit `null` as the key left out, so actions
 recorded by earlier versions still play.
 
+A `path`, `folder` or other key that names a file is a string, and so are `dataBase64` and the `data` and `name` beside
+it; `paths` and `files` are lists. Any other type, such as `"path": ["a.svg"]`, is an error (`` `path` must be a string ``)
+in every command, the app's own included: the command doesn't run as if the key were left out.
+
 Only the top level is checked, except for the export and save commands below: the keys of an object inside a value
 (`artboardLayout: {…}`) are the command's to read. Another exception is an effect's `params`: `effect.apply` (and `appearance.addEffect`) and `effect.setParams`
 check them against the effect's own entry in `effect.list`, its `defaults` and the keys its `params` text names. A key

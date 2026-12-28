@@ -113,6 +113,69 @@ fn a_command_does_not_run_with_params_that_are_not_an_object() {
     assert_eq!(s.execute("prefs.get", &json!({"key": "usePreviewBounds"})).unwrap(), json!(false));
 }
 
+/// Every command refuses a file or a folder that isn't a string (or a list, under `paths` and `files`), so a command
+/// added later is covered. A key that names part of the document keeps its own type.
+#[test]
+fn every_command_refuses_a_file_of_the_wrong_type() {
+    let mut checked = 0;
+    let mut taken = vec![];
+    for spec in command_specs() {
+        for (key, _) in vectorcraft_engine::cmd::location_keys(spec) {
+            checked += 1;
+            for wrong in [json!(5), json!({"path": "a.svg"})] {
+                if check_params(spec.id, &json!({key: wrong})).is_ok() {
+                    taken.push(format!("{} {key}: {wrong}", spec.id));
+                }
+            }
+        }
+    }
+    assert!(checked > 0);
+    assert!(taken.is_empty(), "{taken:?}");
+    let list = json!(["a.svg"]);
+    for (id, params, says) in [
+        ("document.save", json!({"path": list}), "`path` must be a string"),
+        ("document.exportPdf", json!({"path": list}), "`path` must be a string"),
+        ("file.print", json!({"path": list}), "`path` must be a string"),
+        ("document.exportForWeb", json!({"path": list}), "`path` must be a string"),
+        ("document.open", json!({"path": 5, "dataBase64": "AAAA"}), "`path` must be a string"),
+        ("document.open", json!({"name": 5, "dataBase64": "AAAA"}), "`name` must be a string"),
+        ("document.psdInfo", json!({"dataBase64": list}), "`dataBase64` must be a string"),
+        ("swatch.library.load", json!({"data": list}), "`data` must be a string"),
+        ("file.place.queue", json!({"paths": "a.svg", "files": []}), "`paths` must be a list"),
+    ] {
+        assert_eq!(refusal(id, params), says, "{id}");
+    }
+    for (id, params) in [
+        ("symbol.instance.selectPart", json!({"path": [0]})),
+        ("document.open", json!({"path": null, "name": "a.svg", "dataBase64": "AAAA"})),
+        ("file.place.queue", json!({"paths": list, "files": null})),
+        ("object.setProps", json!({"data": {"pivot": "1,2"}})),
+        ("plugin.run", json!({"id": "test.plugin", "path": [1, 2], "file": []})),
+    ] {
+        assert!(check_params(id, &params).is_ok(), "{id} {params}");
+    }
+}
+
+/// Save with a list as its path writes no file, returns no bytes and leaves the document modified, and a batch with such a
+/// step runs none of its steps.
+#[test]
+fn a_save_does_not_run_with_a_path_that_is_a_list() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    let rectangle = json!({"x": 0, "y": 0, "width": 10, "height": 10});
+    s.execute("shape.rectangle", &rectangle).unwrap();
+    let before = s.active().unwrap().doc.clone();
+    let save = json!({"path": ["/x/a.svg"]});
+    let steps = json!([{"command": "shape.rectangle", "params": rectangle}, {"command": "document.save", "params": save}]);
+    for (id, params) in [("document.save", save), ("command.batch", json!({"commands": steps}))] {
+        let error = s.execute(id, &params).unwrap_err().to_string();
+        assert!(error.contains("`path` must be a string"), "{id}: {error}");
+        let st = s.active().unwrap();
+        assert!(st.is_dirty(), "{id}");
+        assert_eq!(st.doc, before, "{id}: no step ran");
+    }
+}
+
 /// An export's options: a key no format reads is refused, at the top level and in the PDF objects,
 /// under each command that takes them.
 #[test]
