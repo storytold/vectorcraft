@@ -637,14 +637,24 @@ mod tests {
         let name = ("Page Font".to_owned(), "Regular".to_owned());
         let info = FileFontInfo { family: name.0.clone(), style: name.1.clone(), ..Default::default() };
         let ligatures = [FileLigature { text: "éf".to_owned(), outline: glyph('f').outline, advance: 850.0 }];
-        let bytes = build_merged_file_font(&info, &[], &[glyph('c'), glyph('e')], &ligatures).unwrap();
-        let blob = ImageBlob::new(FILE_FONT_MIME, bytes);
-        let face = FontDb::global().keep_file_font(&blob).unwrap();
-        assert!(face.covers('é'), "the font maps é for its ligature");
-        let page = PageFonts { fonts: HashMap::from([(name.clone(), vec![(blob, face)])]) };
-        let style = CharStyle { font_family: name.0, font_style: name.1, ..Default::default() };
-        assert!(page.taken(&TextObject::point(kurbo::Point::ORIGIN, "e\u{301}", style.clone()), false).is_empty());
-        assert_eq!(page.taken(&TextObject::point(kurbo::Point::ORIGIN, "ec", style), false).len(), 1);
+        let style = CharStyle { font_family: name.0.clone(), font_style: name.1.clone(), ..Default::default() };
+        for split in [false, true] {
+            let mut glyphs = vec![glyph('c'), glyph('e')];
+            let mut t = TextObject::point(kurbo::Point::ORIGIN, "e\u{301}", style.clone());
+            if split {
+                glyphs.push(glyph('\u{301}'));
+                t.runs[0].text = "e".into();
+                t.runs.push(vectorcraft_doc::TextRun::new("\u{301}", style.clone()));
+            }
+            let bytes = build_merged_file_font(&info, &[], &glyphs, &ligatures).unwrap();
+            let blob = ImageBlob::new(FILE_FONT_MIME, bytes);
+            let face = FontDb::global().keep_file_font(&blob).unwrap();
+            assert!(face.covers('é'), "the font maps é for its ligature");
+            assert_eq!(face.covers('\u{301}'), split);
+            let page = PageFonts { fonts: HashMap::from([(name.clone(), vec![(blob, face)])]) };
+            assert!(page.taken(&t, false).is_empty(), "split runs: {split}");
+            assert_eq!(page.taken(&TextObject::point(kurbo::Point::ORIGIN, "ec", style.clone()), false).len(), 1);
+        }
     }
 
     /// A glyph too far out to be written isn't in the kept font, so the license of its program doesn't

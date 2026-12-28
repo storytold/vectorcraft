@@ -17,6 +17,8 @@ pub struct GlyphNeeds {
     chars: HashSet<char>,
     /// The clusters of several characters in one run, which a font can draw with composed letters.
     clusters: HashSet<String>,
+    /// Clusters across run boundaries that can still compose during shaping.
+    split_clusters: HashSet<String>,
 }
 
 impl GlyphNeeds {
@@ -35,6 +37,9 @@ impl GlyphNeeds {
                 needs.clusters.insert(piece.cased_cluster(cluster));
             } else {
                 needs.chars.extend(cluster_chars(cluster, piece.st).filter(|c| !c.is_whitespace()));
+                if several {
+                    needs.split_clusters.insert(piece.cased_cluster(cluster));
+                }
             }
         }
         needs
@@ -44,6 +49,7 @@ impl GlyphNeeds {
     pub fn extend(&mut self, other: Self) {
         self.chars.extend(other.chars);
         self.clusters.extend(other.clusters);
+        self.split_clusters.extend(other.split_clusters);
     }
 
     /// Does `face` have a glyph for each character, or for the letter that a letter and its marks
@@ -59,7 +65,8 @@ impl GlyphNeeds {
     /// those of [`FontFace::composed_in_cluster`].
     pub fn drawn_in<'a>(&'a self, face: &'a FontFace) -> impl Iterator<Item = char> + 'a {
         let clusters = self.clusters.iter().flat_map(|c| visible_chars(c).chain(face.composed_in_cluster(c)));
-        self.chars.iter().copied().chain(clusters)
+        let split_compositions = self.split_clusters.iter().flat_map(|c| face.composed_in_cluster(c));
+        self.chars.iter().copied().chain(clusters).chain(split_compositions)
     }
 }
 

@@ -531,9 +531,9 @@ pub(crate) fn covered_sample<'a>(row: &mut impl Remember, family: &str, style: &
     matches!(result, Pending::Ready(true)).then_some(text)
 }
 
-/// Does `face` draw the sample `text`? A mark needs no glyph of its own when it composes with its letter
-/// into one the face has. The letter itself does, since the sample is painted in the face that has a glyph
-/// for the first character of each grapheme cluster.
+/// Does `face` draw the sample `text`? The sample is painted in the face with a glyph for the first
+/// character of each grapheme cluster, so every character except marks and whitespace needs its own
+/// glyph. A mark can use the glyph of its composed letter.
 fn sample_covers(face: Option<&FontFace>, text: &str) -> bool {
     #[cfg(test)]
     SAMPLE_COVERAGE_CHECKS.with(|count| count.set(count.get() + 1));

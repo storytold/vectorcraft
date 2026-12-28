@@ -24597,8 +24597,9 @@ Asian setting or language other than the default English: USA), whose paragraphs
 and line breaking (no indents, spacing, tabs, bullets or numbers, Auto Leading, word or letter spacing, Standard
 composer, and no Mojikumi other than the default in type with Chinese, Japanese or Korean characters) and run left to right (set, or from their first strong
 character), and that has no inline graphics, ruby, System Layout, whole-point advances that Scale Text Attributes keeps
-at another width than 1 pt, Optical Margin Alignment, effects, appearance of its own or opacity mask as a type layer; other type, area type and type on a path stay pixels. Without `maxEditability`, a
-layer or sublayer that holds such type becomes a group of its type layers and one pixel layer for each stretch of art
+at another width than 1 pt, Optical Margin Alignment, effects, appearance of its own or opacity mask as a type layer; other type, area type and type on a path stay pixels.
+A letter and its marks in one run count as covered when the font draws them with a composed letter. Empty runs do not count.
+Without `maxEditability`, a layer or sublayer that holds such type becomes a group of its type layers and one pixel layer for each stretch of art
 between them. Objects that blend with the art below them are layers of their own there too. A layer holding blending that
 PSD layers can't hold stays one pixel layer (on a page that is a knockout group, one holding any blending), but one
 that can't hold it only because the layer has a blend mode of its own is still a group of its type layers: it blends in

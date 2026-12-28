@@ -927,6 +927,38 @@ fn a_document_folder_font_does_not_replace_a_threads_embedded_font() {
     assert_eq!(row["missingGlyphs"], 0, "{row}");
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn an_installed_thread_font_keeps_a_subset_with_the_composed_letter_as_a_fallback() {
+    use vectorcraft_text::{FontDb, test_fonts::limited_font};
+
+    // The font it adds stays installed for the whole process.
+    if !crate::tests::in_own_process("cmd::fileio::tests_aiimport::an_installed_thread_font_keeps_a_subset_with_the_composed_letter_as_a_fallback") {
+        return;
+    }
+    let family = "Thread Composed Fallback Fixture";
+    let (mut doc, a, _) = thread_with_named_carried_font("eé", family);
+    let font = imported_frame(&doc, a).file_fonts_in_use()[0].clone();
+    let db = FontDb::global();
+    let carried = db.keep_file_font(&doc.images[&font.key]).unwrap();
+    assert!(carried.covers('é') && !carried.covers('\u{301}'));
+
+    let text = "e\u{301}";
+    let NodeKind::Text(t) = &mut doc.node_mut(a).unwrap().kind else { panic!("not text") };
+    t.runs = vec![vectorcraft_doc::TextRun::new(text, t.runs[0].style.clone())];
+    t.file_fonts = Some(Box::new(vectorcraft_doc::FileFonts::new(vec![font.clone()], text)));
+
+    assert_eq!(db.add_font(limited_font(family, "ThreadComposedFallbackFixture-Installed", "eé").unwrap()), 1);
+    assert!(db.overrides_file_font(family, "Regular"));
+    load::initialize_file_threads(&mut doc, false, true);
+
+    let frame = imported_frame(&doc, a);
+    assert_eq!(frame.plain_text(), text);
+    assert_eq!(frame.file_fonts_in_use(), &[font]);
+    let in_subset: Vec<bool> = db.file_faces(frame).iter().map(Option::is_some).collect();
+    assert_eq!(in_subset, [false], "the installed font draws the type");
+}
+
 /// A native save of an imported thread keeps its frame breaks and carried font on reopen.
 #[test]
 fn an_imported_thread_reopens_in_its_carried_font_after_a_native_save() {

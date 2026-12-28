@@ -740,15 +740,15 @@ fn a_letter_with_a_mark_is_a_type_layer_when_its_font_has_the_composed_letter() 
 fn an_empty_run_in_a_missing_font_does_not_keep_type_from_a_type_layer() {
     use vectorcraft_doc::{CharStyle, TextRun};
 
-    for (text, editable) in [("", true), ("x", false)] {
+    for (text, tracking, editable) in [("", 0.0, true), ("", 0.5, true), ("\n", 0.0, false), ("x", 0.0, false)] {
         let mut b = DocBuilder::new(100.0, 60.0);
         let t = type_node(&mut b, (20.0, 40.0), "Hi", |t| {
-            let missing = CharStyle { font_family: "Missing Family 28665".into(), ..t.runs[0].style.clone() };
+            let missing = CharStyle { font_family: "Missing Family 28665".into(), tracking, ..t.runs[0].style.clone() };
             t.runs.push(TextRun::new(text, missing));
         });
         b.add(t);
         let file = export(&b.build(), &opts(PsdOptions { preserve_text: true, ..PsdOptions::default() }));
-        assert_eq!(parse(&file).records.iter().any(|r| r.type_tool.is_some()), editable, "{text:?}");
+        assert_eq!(parse(&file).records.iter().any(|r| r.type_tool.is_some()), editable, "{text:?} with tracking {tracking}");
     }
 }
 
