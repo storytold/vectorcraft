@@ -19,7 +19,7 @@
 use std::sync::Arc;
 
 use craft::ui::contract::Bind;
-use craft::ui::patterns::form_dialogs::{HostedParamDialog, Param, ParamDialog, ParamResult};
+use craft::ui::patterns::form_dialogs::{HostedParamDialog, Param, ParamDialog, ParamKind, ParamResult};
 use craft::ui::runtime::env::{LengthUnits, UnitKind};
 use craft_geom::Point;
 use serde_json::{Map, Value, json};
@@ -28,7 +28,7 @@ use vectorcraft_tools::extra::{FLARE_OPTIONS, flare_params};
 use super::form;
 use super::host::{HeldOptions, PreviewsOn as _, open_held_with, preview_canvas};
 use super::preview::LivePreview;
-use super::tool_options;
+use super::tool_options::{self, ToolRows};
 use crate::VectorcraftApp;
 use crate::canvas::general_lengths;
 use craft::ui::dialog::DialogId;
@@ -236,6 +236,21 @@ fn params(lengths: LengthUnits) -> Vec<Param> {
         row("largest", tl!("Largest:")),
         row("direction", tl!("Direction:")),
     ]
+}
+
+/// The option rows of the Flare tool with the values the next flare is drawn with. They edit no selected flare. Halo and
+/// Rays both have a Fuzziness, and Rays and Rings both have a Number, so a panel section shows the headings. The two
+/// numbers are whole.
+pub fn rows(app: &VectorcraftApp) -> ToolRows {
+    let mut params = params(general_lengths(app));
+    for row in &mut params {
+        if matches!(row.key.as_str(), "rays" | "rings")
+            && let ParamKind::Number { min, max, default, .. } = row.kind
+        {
+            row.kind = ParamKind::int(min.map(|n| n as i64), max.map(|n| n as i64), default as i64);
+        }
+    }
+    ToolRows::of(app, "flare", params).with_headings()
 }
 
 /// What the preview and OK run for the dialog `open` with the values `fields`: a click-created flare at that

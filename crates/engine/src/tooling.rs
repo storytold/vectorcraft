@@ -2963,8 +2963,14 @@ impl Session {
     /// not an object are an error; none (null) read the options. Every option given is checked
     /// first ([`vectorcraft_tools::Tool::check_option`]): an unknown option, a value of the wrong
     /// type or a number out of range is an error that sets none of them.
+    /// A Dimension `style` that omits all three measurement fields (`units`, `precision`, and
+    /// `scale`) keeps the measurements in use.
+    /// A style with any of those fields uses defaults for the fields left out.
     pub fn set_tool_option_cmd(&mut self, p: &Value) -> std::result::Result<Value, String> {
-        let (tool, values) = vectorcraft_tools::option_check::set_option_params(p)?;
+        use vectorcraft_doc::dimension::{DimensionMeasurement, DimensionOptions};
+
+        const MEASUREMENT_KEYS: [&str; 3] = ["units", "precision", "scale"];
+        let (tool, mut values) = vectorcraft_tools::option_check::set_option_params(p)?;
         if let Some(t) = tool
             && vectorcraft_tools::tool_info(t).is_none()
         {
@@ -2976,6 +2982,17 @@ impl Session {
         let active = id == self.tool.id();
         if values.is_empty() {
             return Ok(self.tool_options_of(id));
+        }
+        let mut appearance_only = false;
+        if id == "dimension"
+            && let Some(style) = values.get_mut("style").and_then(Value::as_object_mut)
+            && MEASUREMENT_KEYS.iter().all(|key| !style.contains_key(*key))
+        {
+            appearance_only = true;
+            let effective = self.effective_dimension_style();
+            for key in MEASUREMENT_KEYS {
+                style.insert(key.into(), effective[key].clone());
+            }
         }
         // Every value is checked before any is set, so an invalid one changes nothing.
         vectorcraft_tools::builder::check_builder_options(id, &values)?;
@@ -3004,7 +3021,7 @@ impl Session {
         }
         if id == "dimension" {
             if let Some(style) = values.get("style") {
-                vectorcraft_doc::dimension::DimensionOptions::from_params(style.clone())?;
+                DimensionOptions::from_params(style.clone())?;
             }
             if let Some(mode) = values.get("mode")
                 && !mode.as_str().is_some_and(|m| ["linear", "angular", "radial", "radius", "diameter"].contains(&m))
@@ -3026,14 +3043,22 @@ impl Session {
             && id == "dimension"
             && let Some(style) = values.get("style")
         {
-            let options = vectorcraft_doc::dimension::DimensionOptions::from_params(style.clone())?;
-            let measurement = vectorcraft_doc::dimension::DimensionMeasurement::from_options(&options);
+            let options = DimensionOptions::from_params(style.clone())?;
+            let measurement = DimensionMeasurement::from_options(&options);
+            let saved = self.prefs.tool_settings.get("dimension").and_then(|settings| settings.get("style"));
             // Match the document outside_interaction will edit for this command.
             let can_detach = !crate::cmd::typing_in_progress(self);
             let detaches_tool = self.tool.id() != vectorcraft_tools::quickpen::ID;
             let changed = self.active().is_some_and(|st| {
                 let base = st.interaction.as_ref().filter(|it| can_detach && (it.dialog || (it.tool && detaches_tool))).map_or(&st.doc, |it| &it.doc);
-                base.dimension_measurement.as_ref() != Some(&measurement)
+                if appearance_only {
+                    base.dimension_measurement.as_ref() != Some(&measurement)
+                        && saved.is_some_and(|style| {
+                            !serde_json::from_value::<DimensionOptions>(style.clone()).is_ok_and(|style| style.validate().is_ok())
+                        })
+                } else {
+                    base.dimension_measurement.as_ref() != Some(&measurement)
+                }
             });
             // An open tool gesture's cancel restores its snapshot, so the save stays out of it.
             if changed {
@@ -3042,6 +3067,16 @@ impl Session {
                     Ok(Value::Null)
                 })
                 .map_err(|e| e.to_string())?;
+            }
+            if appearance_only
+                && let Some(saved) = self.prefs.tool_settings.get_mut("dimension").and_then(|settings| settings.get_mut("style"))
+                && let Some(saved) = saved.as_object_mut()
+            {
+                // Clear measurement fields that cannot be read or fail validation so the new style can load.
+                saved.retain(|key, value| {
+                    !MEASUREMENT_KEYS.contains(&key.as_str())
+                        || serde_json::from_value::<DimensionOptions>(serde_json::json!({(key): value})).is_ok_and(|style| style.validate().is_ok())
+                });
             }
         }
         let result = self.set_tool_options(Some(id), &values);

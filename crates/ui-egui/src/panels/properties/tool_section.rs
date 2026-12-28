@@ -16,7 +16,7 @@ use vectorcraft_tools::addons::{anchor_eraser, extend_path, measure_inspect, tan
 use vectorcraft_tools::distort::liquify::LiquifyKind;
 use vectorcraft_tools::settings::{LIQUIFY, SYMBOLISM};
 
-use super::tool_rows::{RowsOf, option_rows, range_message};
+use super::tool_rows::{RowsOf, dimension_rows, option_rows, range_message};
 use crate::VectorcraftApp;
 use crate::dialogs::tool_options::ToolRows;
 
@@ -135,7 +135,7 @@ pub(crate) fn commit_tool_draft_on_press(app: &mut VectorcraftApp, ui: &Ui) {
     }
 }
 
-/// Forgets a draft whose section was not drawn in the pass that ends: its field is gone, and the edit with it.
+/// Forgets pending edits and saves on press when their section was hidden in the pass that ends.
 pub(crate) fn drop_unshown_tool_draft(app: &mut VectorcraftApp) {
     let draft = &mut app.ui.properties_panel.tool_draft;
     if draft.as_mut().is_some_and(|draft| !std::mem::take(&mut draft.shown)) {
@@ -144,6 +144,10 @@ pub(crate) fn drop_unshown_tool_draft(app: &mut VectorcraftApp) {
     let draft = &mut app.ui.properties_panel.rows_draft;
     if draft.as_mut().is_some_and(|draft| !std::mem::take(&mut draft.shown)) {
         *draft = None;
+    }
+    let saved_on_press = &mut app.ui.properties_panel.rows_saved_on_press;
+    if saved_on_press.as_mut().is_some_and(|press| !std::mem::take(&mut press.shown)) {
+        *saved_on_press = None;
     }
 }
 
@@ -182,6 +186,11 @@ static OPTIONS: &[(&[&str], Options)] = &[
     (&[vectorcraft_tools::curvature_circle::ID], Options::Rows(|app, _| crate::dialogs::curvature_circle_options::rows(app))),
     (&crate::dialogs::freehand::TOOLS, Options::Rows(crate::dialogs::freehand::rows)),
     (&[anchor_eraser::ID, extend_path::ID, measure_inspect::ID, tangent_circle::ID], Options::Rows(crate::addons::pathtools::rows)),
+    (&crate::dialogs::shapes::OPTION_TOOLS, Options::Rows(|app, tool| crate::dialogs::shapes::rows(app, tool))),
+    (&["flare"], Options::Rows(|app, _| crate::dialogs::flare_options::rows(app))),
+    (&["blend"], Options::Rows(|app, _| crate::dialogs::blend_options::rows(app))),
+    (&["dimension"], Options::Fields(dimension_rows)),
+    (&["perspectiveGrid"], Options::Rows(|app, _| crate::dialogs::perspective_options::rows(app))),
 ];
 
 /// How the section shows the options of `tool`, if it does.

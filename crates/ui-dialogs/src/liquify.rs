@@ -106,7 +106,7 @@ fn rows(app: &VectorcraftApp, k: LiquifyKind) -> ToolRows {
         }
     }
     let fields = form::fields_of(&params, &values);
-    ToolRows { params, fields, save }
+    ToolRows::new(params, fields, save)
 }
 
 /// The Liquify option rows for Properties. Percentage sliders display whole numbers and hold the exact saved values
@@ -139,7 +139,7 @@ fn save(app: &mut VectorcraftApp, tool: &str, mut values: Map<String, Value>) ->
 /// Open the options of Liquify tool `tool` with its current values.
 pub fn open(app: &mut VectorcraftApp, tool: &str) -> Result<Value, String> {
     let k = LiquifyKind::parse(tool).ok_or_else(|| format!("`{tool}` isn't a Liquify tool"))?;
-    let ToolRows { params, fields, save } = rows(app, k);
+    let ToolRows { params, fields, save, .. } = rows(app, k);
     let params = form::paired(params, &[("width", "height"), ("angle", "intensity"), ("affectIn", "affectOut")]);
     let opened = form::json_of(&params, &fields);
     let title = crate::i18n::fmt(tl!("{tool} Tool Options"), &[("tool", tl!(k.label()))]);
