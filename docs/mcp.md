@@ -18785,8 +18785,9 @@ the buttons are shown and are an error with the Artboard tool chosen. Push Toget
 ## Align to Glyph Bounds
 
 Align and Distribute normally measure type by its em box (point type) or its frame (area type). With the preference
-`alignGlyphBoundsPoint` on (`prefs.set {key: "alignGlyphBoundsPoint", value: true}`; also the Align panel flyout's
-Align to Glyph Bounds › Point Text), `object.align`, `object.distribute` and `object.distributeSpacing` measure point
+`alignGlyphBoundsPoint` on (`prefs.set {key: "alignGlyphBoundsPoint", value: true}`; also Align to Glyph Bounds › Point
+Text in the Align panel flyout, the Control bar's Align To menu and the Properties panel's More Align options),
+`object.align`, `object.distribute` and `object.distributeSpacing` measure point
 type by the ink of its glyphs instead: lowercase "ace" aligned to the top of a rectangle lines up the tops of its
 letters, not the space above them that the em box keeps for capitals and ascenders. `alignGlyphBoundsArea` (Area Text)
 does the same for area type. The two are independent and off by default; type on a path, type that draws nothing and

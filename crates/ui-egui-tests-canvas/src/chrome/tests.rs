@@ -4238,6 +4238,41 @@ fn the_control_bar_align_to_menu_chooses_what_align_aligns_to() {
     assert_eq!(menu(&mut bar).1.as_deref(), Some("Align to Selection"));
 }
 
+/// Below the choices, the Control bar's Align To menu has the Align panel's rows that change how Align measures objects.
+/// Each is checked while its preference is on, and a pick turns it on.
+#[test]
+fn the_control_bar_align_to_menu_sets_how_align_measures() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    app.run("text.create", json!({"x": 50, "y": 80, "text": "ace"})).unwrap();
+    let mut bar = control_shown(app);
+    let open = |bar: &mut Shown| {
+        let opener = bar.settle().named("Align To:");
+        bar.click_on(&opener).settle();
+    };
+    let checked = |bar: &mut Shown, name: &str| {
+        let row = bar.named(name);
+        bar.checked(&row)
+    };
+    open(&mut bar);
+    let (last_choice, first_row) = (bar.named("Align to Artboard").rect, bar.named("Use Preview Bounds").rect);
+    assert!(last_choice.bottom() < first_row.top(), "the choices come first");
+    assert!(!checked(&mut bar, "Use Preview Bounds") && !checked(&mut bar, "Align by Optical Center"));
+    bar.click("Align to Glyph Bounds").settle();
+    assert!(!checked(&mut bar, "Point Text") && !checked(&mut bar, "Area Text"));
+    bar.click("Point Text").settle();
+    {
+        let app = bar.app();
+        let prefs = &app.session.prefs;
+        assert_eq!((prefs.align_glyph_bounds_point, prefs.align_glyph_bounds_area), (true, false), "{}", app.ui.status);
+    }
+    assert!(bar.find("Align to Artboard").is_none(), "the menu closes");
+    open(&mut bar);
+    bar.click("Align to Glyph Bounds").settle();
+    assert!(checked(&mut bar, "Point Text") && !checked(&mut bar, "Area Text"));
+}
+
 /// What the latest frame paints in the Control bar's Style field.
 struct StyleFace {
     /// The field's rect.

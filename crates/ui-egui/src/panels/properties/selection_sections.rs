@@ -137,8 +137,7 @@ fn align_body(p: &mut SectionProps<'_, Language>, ui: &mut Ui) {
     super::section(tl!("Align")).show(ui, |ui, _| {
         Row::new().wrap(true).show(ui, |ui, _| {
             panels::align::align_buttons(p.app, ui);
-            // The rest (Distribute Objects, Distribute Spacing, Align To) is the Align panel's.
-            super::more_options(ui, "align", tl!("More Align options"));
+            panels::align::more_options(ui);
         });
     });
 }
