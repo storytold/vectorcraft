@@ -688,8 +688,11 @@ impl HoldsOk for DxfImportDialog {
     }
 
     fn take_ok(&mut self) -> Option<DxfChoices> {
-        // Keep OK filed until the matching preview has kept its reference conversions.
-        if crate::opening::available() && !self.xrefs.is_empty() && self.wanted_preview().is_some() {
+        // Keep OK filed until the matching preview has kept its reference conversions, or has told whether
+        // the scale of a large drawing, which opens once the dialog is closed, is refused.
+        // Fitted art is never refused for its scale.
+        let opens_later = self.place.is_none() && !self.choices.fit && matches!(self.file.file, Held::OnDisk(_));
+        if crate::opening::available() && (opens_later || !self.xrefs.is_empty()) && self.wanted_preview().is_some() {
             return None;
         }
         self.held.take()
@@ -2126,6 +2129,41 @@ pub(super) mod tests {
             crate::opening::wait_read(&mut app);
             crate::opening::poll(&mut app);
             assert_eq!(app.session.documents().len(), 1);
+        });
+    }
+
+    /// OK given to a large drawing before its preview is there waits for it, so a refused scale keeps the
+    /// options open.
+    #[cfg(not(any(target_arch = "wasm32", all(target_os = "freebsd", target_arch = "aarch64"))))]
+    #[test]
+    fn ok_waits_for_the_preview_of_a_large_drawing() {
+        let dir = crate::tests_folder::Folder::new("dxf-import-large-waits");
+        let mut large = outlined();
+        large.resize(MAX_HELD as usize + 1, b'\n');
+        let path = dir.join("plan.dxf");
+        std::fs::write(&path, &large).unwrap();
+        crate::opening::tests::with_threads(|| {
+            let mut app = host::app();
+            app.services.open_source = Some(Box::new(|p| OpenFile::open(std::path::Path::new(p))));
+            io::open_file(&mut app, &path.to_string_lossy(), true).unwrap();
+            finish_conversions(&mut app);
+            let jobs = preview_jobs(&mut app);
+            let ctx = app.ui_ctx.clone().unwrap();
+            set(&app, "fit", json!(false));
+            set(&app, "scale", json!(1e-6));
+            pump(&mut app, &ctx);
+            let windows = app.dialogs().unwrap();
+            let id = host::open_dialog(&app, KIND).unwrap().id;
+            windows.with(|h| h.confirm_by_id(&ctx, id));
+            super::super::host::pump(&mut app, &ctx);
+            assert_eq!(windows.with(|h| h.held_state(id)), Some(HeldOk::Waiting));
+            std::thread::spawn(move || jobs.run_all()).join().unwrap();
+            finish_preview(&app);
+            pump(&mut app, &ctx);
+            super::super::host::pump(&mut app, &ctx);
+            let state = windows.with(|h| h.held_state(id));
+            assert!(matches!(state, Some(HeldOk::Refused(_))), "{state:?}");
+            assert!(host::is_open(&app, KIND) && app.opening.pending.is_empty(), "nothing is read");
         });
     }
 

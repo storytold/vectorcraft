@@ -1447,11 +1447,14 @@ fn a_large_drawing_that_is_gone_is_laid_out_again_as_it_was_read() {
     let dir = TempDir::new("reader-large-drawing-gone");
     let path = dir.join("plan.dxf");
     let params = json!({"path": path.to_string_lossy(), "dxf": {"fit": true}});
-    let placed = |gone: bool| {
+    let placed = |gone: bool, given: bool| {
         std::fs::write(&path, &large).unwrap();
         let mut s = Session::new();
         s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
-        let read = s.prepare_place(&params).unwrap().read().unwrap();
+        let job = s.prepare_place(&params).unwrap();
+        // The import options give the file they read, and any other place opens it by its path.
+        let job = if given { job.with_file(std::sync::Arc::new(OpenFile::open(&path).unwrap())) } else { job };
+        let read = job.read().unwrap();
         s.execute("artboard.setProps", &json!({"index": 0, "width": 1200, "height": 800})).unwrap();
         if gone {
             std::fs::remove_file(&path).unwrap();
@@ -1460,10 +1463,12 @@ fn a_large_drawing_that_is_gone_is_laid_out_again_as_it_was_read() {
         let notes = r["warnings"].as_array().map_or(0, |w| w.iter().filter(|w| *w == crate::cmd::place::KEPT_FILES).count());
         (notes, serde_json::to_value(&s.doc().unwrap().doc.layers).unwrap())
     };
-    let (none, there) = placed(false);
-    let (one, gone) = placed(true);
+    let (none, there) = placed(false, false);
+    let (one, gone) = placed(true, false);
     assert_eq!((none, one), (0, 1));
     assert_eq!(gone, there);
+    // The file that was given is still the one that is open.
+    assert_eq!(placed(true, true), (0, there));
 }
 
 #[test]
