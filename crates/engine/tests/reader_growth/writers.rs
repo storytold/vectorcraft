@@ -28,6 +28,7 @@ use vectorcraft_doc::{
 };
 use vectorcraft_engine::Session;
 use vectorcraft_engine::cmd::fileio;
+use vectorcraft_flatten::testing::EFFECT_INCOMPLETE;
 
 use crate::counting::Counts;
 use crate::{measuring, set_up};
@@ -95,7 +96,7 @@ fn passes_the_limit(doc: fn(usize) -> Document, writer: &str) -> (bool, String) 
     let [small, large] = PAST.map(|copies| {
         let work = write(doc(copies), writer);
         // Flatten Transparency refuses art past the limit. The others leave its effects out.
-        let expected = |e: &str| writer == "object.flattenTransparency" && e.contains("a geometry effect could not be applied in full");
+        let expected = |e: &str| writer == "object.flattenTransparency" && e.contains(EFFECT_INCOMPLETE);
         assert!(work.refused.as_deref().is_none_or(expected), "{writer} with {copies} copies: {:?}", work.refused);
         work
     });
