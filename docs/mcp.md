@@ -11097,8 +11097,18 @@ already walks Image Trace. Short agent entry points:
   renames the row, in the same undo step; Edit Data Set's Name field sends it), `dataset.rename`,
   `dataset.delete`, `dataset.capture`, `dataset.update`, `dataset.select {name}`, `dataset.next` /
   `dataset.prev` (each `dataset.select` / next / prev is one undo step over every bound object), `dataset.import {path|data|dataBase64|csv, base?}` /
-  `dataset.export {path?}` (CSV: one column per variable, and no column of data set names). `dataset.import` also
-  reads tab-separated files. Every header cell is a variable, whatever its case (`name` and `Name` included). The
+  `dataset.export {path?}` (CSV: one column per variable, and no column of data set names). `dataset.import`
+  reads files separated by commas, tabs or semicolons, and the reply's `separator` is the character it read between the
+  cells. A first line of `sep=` and one character, such as `sep=;`, names the separator (a tab, or an ASCII punctuation
+  character other than a straight quote) and is not a row. In a file without that line, tabs separate the cells when
+  the header has a tab and no comma, and semicolons do when the header has a semicolon and no comma or tab and one of the
+  ten rows after it has a semicolon too, or there are no data rows. Commas also take precedence over the semicolon
+  guess when the first line reads as one comma-separated header cell that names an existing variable under the
+  usual prefix rules. This keeps older one-column exports such as `Product;Variant` intact in their document.
+  Commas separate the cells in any other file. Characters inside quoted cells don't count.
+  A decimal comma in a semicolon-separated file stays in its cell
+  (`1,5`). `dataset.export` writes commas, and quotes a header that holds a semicolon or starts with `sep=`. These rules
+  are VectorCraft's own. Every header cell is a variable, whatever its case (`name` and `Name` included). The
   first row holds the field names, as the
   [set-up page](https://helpx.adobe.com/illustrator/desktop/automate-visualize-data/automate-actions/set-up-data-source-files.html)
   describes. The rows replace every data set of the document and are named `Data Set 1`, `Data Set 2` and so on, in file order;
@@ -11108,9 +11118,16 @@ already walks Image Trace. Short agent entry points:
   graph variable `Sales`, and a cell without a prefix defines a text variable. The cells of a `%` column are paths of
   graph data files, as the set-up page's example shows. Each file is read as the Graph Data window's Import Data reads
   one ([add graph data](https://helpx.adobe.com/illustrator/desktop/automate-visualize-data/visualize-data/add-graph-data.html)):
-  at most 1 MB; tab-separated when any line holds a tab outside quoted cells, whether its cells are read as tab- or
-  comma-separated, else comma-separated. In the comma reading, a quote hides a tab only when another straight quote
-  follows the tab. A cell whose first character other than spaces is a straight quote runs to its closing quote,
+  at most 1 MB; separated as a first line such as `sep=;` says, else by semicolons when the first nonblank line
+  has a semicolon and no comma outside quotes and one of the next ten rows has a semicolon outside quotes too, or
+  there are no data rows. A line of just semicolons counts as a header for unnamed series. A tab outside quotes
+  anywhere in the semicolon reading rules out the semicolon guess. The file is otherwise separated
+  by tabs when any line holds a tab outside quoted cells, whether its cells are read as tab- or comma-separated, else
+  by commas. In the comma reading, a quote hides a tab only when another straight quote
+  follows the tab. In a semicolon-separated file, a value with a decimal comma is read with a decimal point (`1,5` is
+  1.5); the labels in the first row and column stay as they are. The Graph Data window reads text pasted into its sheet
+  the same way, except that a decimal comma in the first pasted line is not a separator when that line has semicolons
+  and goes below the first row. A cell whose first character other than spaces is a straight quote runs to its closing quote,
   commas, tabs and line breaks included, with `""` for a quote in it. A number in quotes stays a label, including
   after the 256-character cell limit is applied; quote wrappers fit within that limit. Interior carriage returns
   become spaces; CRLF outside quotes ends a record. The first row holds the series labels
@@ -11431,7 +11448,7 @@ already walks Image Trace. Short agent entry points:
   Such a Save or Save As step, and the save or export of `destination: "folder"`, fail before they write when one of
   their files, named with the artboard names the document has when they run, is a file that a save wrote for another
   file or data set or from another document, or that any other step wrote earlier in the batch, also at a path of its
-  own (`overrideExport` off, or a step such as `document.exportPdf` or `file.saveCopy` that the batch does not point
+  own (`overrideExport` off, or a step such as `file.print` or `file.saveCopy` that the batch does not point
   there). A file that a Save or Save As step saved the same document to for the same file or data set is written
   again, and so is a linked image that the batch last wrote with the same bytes and cannot read back (the Batch entry
   above has the conditions). Two names count as one file when the folder opens them as one, as names that differ only
@@ -11439,7 +11456,17 @@ already walks Image Trace. Short agent entry points:
   `overrideExport` also points recorded `document.exportFont` steps there, ending the name in the step's `format`
   (`ttf`, `otf`, `woff`, `woff2`, `svg`, `ufoz`, `png` or `csv`, and `.zip` for `web`), and `document.exportFontSpecimen` steps, ending it in
   `.pdf`. A later redirected export in the same pass numbers its name past an earlier `web` package's `.zip`.
-  With `overrideExport` off, a recorded font or specimen export with a `path` writes the same file for every
+  It points `document.exportPdf` steps there too, ending the name in `.pdf`, `document.exportEps` in `.eps`,
+  `document.exportDxf` in `.dxf` (`.dwg` with `format: "dwg"`), `document.exportForOffice` in `.png`, `cut.export` in the
+  extension of the step's machine or language (`.plt`, `.dmpl`, `.gpgl`, `.dmp`), and `document.exportForWeb` in the
+  extension of its image format. A `document.exportForWeb` step that writes a page (`output: "html"`), or images of the
+  document's slices, writes into a folder for each source file or data set, `<stem>/<stem>.html` for the page.
+  The first page uses the next free sibling folder (`<stem>-2`, `<stem>-3`, and so on) if its folder name is
+  unavailable when the step runs. This also applies when an earlier step saves the HTML preset and the batch
+  only then learns that the export needs a folder. Batch skips names planned or used by other passes. Later pages
+  go inside the folder this pass created for Save for Web, in subfolders named `<stem>-2`, `<stem>-3`, and so on.
+  A `css.export` or `file.print` step keeps its own path.
+  With `overrideExport` off, a recorded export with a `path` writes the same file for every
   source file or data set, and a Data Sets batch warns about it as it does for the other exports.
 - Actions: `ui.action.options {set, action, name?, key?, cmd?, shift?, color?, automaticAlignTo?}` changes the action at
   `action` in set `set` and keeps its steps: `name` renames it, `key` with `cmd` and `shift` sets its function key,
@@ -18605,8 +18632,8 @@ refused before a data set is selected, unless a recorded Save or Save As step (n
 file and makes it the document's own first. When `destinationFolder` is set and Override Save points a recorded Save or
 Save As step into it, that step makes each data set's file the document's own, and `saveAndClose` saves each data
 set to its own file. The result carries `warning` when every data set saves over the same file:
-with `saveAndClose` without such a step, or with a Save, Save a Copy, Save as Template or export step (PDF, EPS, DXF, Save for Web,
-Save for Office Documents and the asset, 3D asset, font, font feature, font collection and specimen exports included) that writes a file and that the batch does not point into `destinationFolder`. The dialog shows the same
+with `saveAndClose` without such a step, or with a Save, Save a Copy, Save as Template, print or export step (PDF, EPS, DXF, Save for Web,
+Save for Office Documents, cut file, CSS and the asset, 3D asset, font, font feature, font collection and specimen exports included) that writes a file and that the batch does not point into `destinationFolder`. The dialog shows the same
 warning. For a Data Sets source,
 `datasetFileNaming?: fileNumber | fileDataSetName | dataSetName` chooses File + Number (`source001`),
 File + Data Set Name (`source_Alpha`), or Data Set Name (`Alpha`). An omitted parameter keeps File + Data Set Name
@@ -18623,10 +18650,11 @@ URL and an Image Map shape. A visible object of that kind anywhere in the docume
 for an export with `useArtboards: false`. It also counts when Batch estimates names up front for a document with data
 sets, or for an export after any step other than `document.save`, `file.saveAs`, `document.export`,
 `document.exportSelection`, `document.exportFont`, `document.exportFontFeatures`, `document.exportFontCollection`,
-`document.exportFontSpecimen`, `document.exportForScreens`, `assets.export` and `assets.export3D`, even when that step changes no art (`select.all`, `document.exportPdf`). An export that writes
+`document.exportFontSpecimen`, `document.exportPdf`, `document.exportEps`, `document.exportDxf`, `document.exportForWeb`,
+`document.exportForOffice`, `cut.export`, `document.exportForScreens`, `assets.export` and `assets.export3D`, even when that step changes no art (`select.all`, `file.print`). An export that writes
 one file compares only that file's name, so after an export that
 wrote only artboard files it can take the unnumbered name. It also skips the names of files that any other step wrote
-directly in the destination folder earlier in the batch, at a path of its own, such as a `document.exportPdf` or
+directly in the destination folder earlier in the batch, at a path of its own, such as a `css.export` or
 `file.print` step with a `path` there or a save of a document whose file is there; a later source file or data set
 whose stem would write such a name moves to the next free suffix. For numbered
 names, Batch also skips candidates whose files already exist in the destination folder. A font, font feature, font collection or specimen
@@ -18763,8 +18791,9 @@ VectorCraft's own:
   changes only when a step saves it. When `destinationFolder` is given, `overrideSave` still points `document.save` and
   `file.saveAs` steps into it, and `overrideExport` points `document.export`, `document.exportSelection`,
   `document.exportFont`, `document.exportFontFeatures`, `document.exportFontCollection`, `document.exportFontSpecimen`,
-  `document.exportForScreens`, `assets.export`, `assets.export3D` and `cut.exportPdfs` steps into it. Any other step that writes a file, such as
-  `file.saveCopy` or `document.exportPdf`, keeps its own path. A document that a step opens stays open and is not
+  `document.exportPdf`, `document.exportEps`, `document.exportDxf`, `document.exportForWeb`, `document.exportForOffice`,
+  `document.exportForScreens`, `assets.export`, `assets.export3D`, `cut.export` and `cut.exportPdfs` steps into it. Any other step that writes a file, such as
+  `file.saveCopy` or `file.print`, keeps its own path. A document that a step opens stays open and is not
   placed.
 - A file's art becomes one group named after the file, as an editable copy, with the resources it uses. It takes in the
   art on and beside all the artboards and the artboards' background colors. A layer with its own opacity, blending

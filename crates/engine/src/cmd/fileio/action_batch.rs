@@ -28,6 +28,8 @@ use crate::EngineError;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::cmd::swatchlib::{concealed_file_name, concealed_library_ids};
 #[cfg(not(target_arch = "wasm32"))]
+use crate::cmd::webexport::WebPreset;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::journal::{Journal, json_heap_bytes, json_member_overhead};
 #[cfg(not(target_arch = "wasm32"))]
 use vectorcraft_doc::cancel;
@@ -127,6 +129,8 @@ struct Run<'a> {
     /// It replays a batch whose `standalonePaints` steps each updated the last color, the last gradient and the recent
     /// colors ([`super::REMEMBERS_EACH_PAINT`]).
     remembers_each_paint: bool,
+    /// The presets a Save for Web step can name, read again before each such step.
+    web_presets: &'a std::cell::RefCell<Vec<WebPreset>>,
     captured: &'a std::cell::RefCell<Capture>,
     written: &'a std::rc::Rc<std::cell::RefCell<Written>>,
     written_files: &'a std::cell::RefCell<HashSet<FileIdentity>>,
@@ -530,6 +534,7 @@ pub(super) fn action_batch(s: &mut Session, p: &Value) -> Result<Value> {
     let captured = std::cell::RefCell::new(captured);
     let written = std::rc::Rc::new(std::cell::RefCell::new(Written::new()));
     let written_files = std::cell::RefCell::new(HashSet::new());
+    let web_presets = std::cell::RefCell::new(s.web_presets());
     let run = Run {
         label: &label,
         steps: cmds,
@@ -541,6 +546,7 @@ pub(super) fn action_batch(s: &mut Session, p: &Value) -> Result<Value> {
         dataset_file_naming,
         resolved: s.replaying().then(|| p.get(RESOLVED_STEPS)).flatten(),
         remembers_each_paint: s.replaying() && p[super::REMEMBERS_EACH_PAINT] == true,
+        web_presets: &web_presets,
         captured: &captured,
         written: &written,
         written_files: &written_files,
@@ -573,13 +579,19 @@ pub(super) fn action_batch(s: &mut Session, p: &Value) -> Result<Value> {
 #[cfg(not(target_arch = "wasm32"))]
 const ONE_FILE_WARNING: &str = "each data set saves over the same file, which keeps only the last data set";
 
+/// Save for Web, whose settings give the file its extension.
+const WEB_EXPORT: &str = "document.exportForWeb";
+
+/// Export Cut File, whose machine or language gives the file its extension.
+const CUT_EXPORT: &str = "cut.export";
+
 /// Whether an `action.batch` with params `p` plays on data sets of the open document in `s` and
 /// writes each data set to the same file. Save and Close saves the open document over its own file
 /// after every data set, unless a Save step that Override Save points into `destinationFolder`
 /// first makes each data set's file the document's own. A step that the batch does not point into `destinationFolder` writes the
 /// same file every time when it writes one: a Save, Save As, Save a Copy, Save as Template, Export,
 /// Export Selection, Export Font, Export Font Features, Export Font Collection, Export Font Specimen, PDF, EPS, DXF, Save for Web, Save for Office
-/// Documents or Export Cut File step that gives a `path`; a Save step without a `path` when the
+/// Documents, Export Cut File, Export CSS or Print step that gives a `path`; a Save step without a `path` when the
 /// document has a file of its own (saved, and not converted from an older version or restored by
 /// Data Recovery) and the step gives no `format` or
 /// the document's own; a Save step that puts the document back into the library graphic or text item it
@@ -613,13 +625,9 @@ pub fn batch_overwrites_one_file(s: &Session, p: &Value) -> bool {
             "file.saveAs" => !save && path,
             "file.saveCopy" | "file.saveAsTemplate" => path,
             id if redirects_export_file(id) => !export && path,
-            // The batch does not point these exports into `destinationFolder`.
-            "document.exportPdf"
-            | "document.exportEps"
-            | "document.exportDxf"
-            | "document.exportForWeb"
-            | "document.exportForOffice"
-            | "cut.export" => path,
+            // The batch does not point these into `destinationFolder`: pictures that a style sheet
+            // refers to are named after the objects, and a print is no export.
+            "css.export" | "file.print" => path,
             // Override Export gives a folder export a folder for each data set; otherwise its `folder` stays.
             "document.exportForScreens" => !export && super::screens::with_preset(s, &params).is_ok_and(|p| names(p.get("folder"))),
             // Asset exports use the step's folder. Paired PDFs refuse to replace existing files.
@@ -629,13 +637,20 @@ pub fn batch_overwrites_one_file(s: &Session, p: &Value) -> bool {
     })
 }
 
-/// Is `id` an export that writes one file at its `path`, which Override Export points into the
-/// destination folder?
+/// Is `id` an export that writes a file at its `path`, which Override Export points into the
+/// destination folder? A Save for Web step that writes more files than one gets a folder of its own
+/// there ([`web_output`]).
 fn redirects_export_file(id: &str) -> bool {
     matches!(
         id,
         "document.export"
             | "document.exportSelection"
+            | "document.exportPdf"
+            | "document.exportEps"
+            | "document.exportDxf"
+            | WEB_EXPORT
+            | "document.exportForOffice"
+            | CUT_EXPORT
             | "document.exportFont"
             | "document.exportFontFeatures"
             | "document.exportFontCollection"
@@ -887,7 +902,7 @@ fn play_folder(
         let ext = super::extension(path);
         let base = source_stem(std::path::Path::new(path).file_stem().and_then(|s| s.to_str()).unwrap_or(""));
         let own = place.as_ref().filter(|(_, own)| *own).map(|(name, _)| name.clone());
-        let pick = |st: &crate::DocState| {
+        let pick = |st: &crate::DocState, picker: &mut StemPicker| {
             if let Some(same) = same {
                 same.source.set(Some(st.uid));
             }
@@ -897,13 +912,14 @@ fn play_folder(
             let existing = |stem: &str| {
                 dataset_existing_outputs(run.dest_folder, stem, &outputs, doc).iter().any(|out| !same_entry(out, std::path::Path::new(path)))
             };
-            picker.pick(&base, |stem| output_names(run.dest_folder, stem, &outputs, doc), existing, own.as_deref())
+            let stem = picker.pick(&base, |stem| output_names(run.dest_folder, stem, &outputs, doc), existing, own.as_deref());
+            (stem, outputs.iter().any(|output| output.folder))
         };
         let guard = kept.as_ref().map(|kept| KeptFiles::guard(kept, Some(path)));
         if let Some(log) = log {
             log.start(path);
         }
-        let (open, result) = process_one_file(s, &run, &places, path, pick, guard, &mut written);
+        let (open, result) = process_one_file(s, &run, &places, path, (&mut picker, pick), guard, &mut written);
         picker.written.extend(written.iter().cloned());
         // A file that stays open shows its own missing links; a placed one is closed, failed or not.
         let warnings = same.map(|_| open_warnings(&open)).unwrap_or_default();
@@ -989,6 +1005,7 @@ fn batch_datasets(s: &mut Session, cmd: &str, run: &Run<'_>, log: Option<&ErrorL
     let keys = capture_keys(&names);
     for (i, ((name, stem), key)) in names.iter().zip(&stems).zip(&keys).enumerate() {
         let mut stem = stem.as_str();
+        let mut planned_folder = outputs.iter().any(|output| output.folder);
         let replacement;
         if let Some(st) = s.active() {
             let doc = &st.doc;
@@ -1005,12 +1022,15 @@ fn batch_datasets(s: &mut Session, cmd: &str, run: &Run<'_>, log: Option<&ErrorL
                 taken.insert(replacement.to_lowercase());
                 reserved.extend(output_names(&replacement));
                 stem = &replacement;
+                planned_folder = outputs.iter().any(|output| output.folder);
             }
         }
         if let Some(log) = log {
             log.start(name);
         }
-        let mut pass = || process_one_dataset(s, &run, &places, key, name, stem, &mut written);
+        let lower = stem.to_lowercase();
+        let reserved_folder = |name: &str| (name != lower && taken.contains(name)) || (reserved.contains(name) && !(name == lower && planned_folder));
+        let mut pass = || process_one_dataset(s, &run, &places, key, name, (stem, &reserved_folder), &mut written);
         let result = match &kept {
             Some(kept) => crate::file_access::with_write_guard(KeptFiles::guard(kept, own.as_deref()), pass),
             None => pass(),
@@ -1245,15 +1265,7 @@ fn filter_steps(cmds: &[Value], drop_open: bool) -> (Vec<Value>, Vec<usize>) {
 /// it writes a file when one of its files is a file that an earlier step wrote
 /// ([`play_checking_saves`]).
 #[cfg(not(target_arch = "wasm32"))]
-fn play_steps(
-    s: &mut Session,
-    run: &Run<'_>,
-    places: &[usize],
-    source: &str,
-    stem: &str,
-    default_ext: &str,
-    written: &mut HashSet<String>,
-) -> Result<Value> {
+fn play_steps(s: &mut Session, run: &Run<'_>, places: &[usize], source: &str, names: &PassNames<'_>, written: &mut HashSet<String>) -> Result<Value> {
     use super::batch::{Step, batch_with};
 
     let mut commands = run.steps.to_vec();
@@ -1286,8 +1298,7 @@ fn play_steps(
         params[super::REMEMBERS_EACH_PAINT] = json!(true);
     }
     let mut assigned: Option<PathBuf> = None;
-    let saved = s.active().map(|st| remembered_options(st, default_ext)).unwrap_or_default();
-    let names = PassNames { stem, ext: output_extension(default_ext), saved };
+    let mut web_root = None;
     // The file the steps play on, which keeps its name after a Save As step moves the document.
     let input = s.active().and_then(|st| st.path.clone().or_else(|| st.links_from.clone()));
     // The files the steps put in place, as the file writers report them, until a step completes.
@@ -1298,6 +1309,10 @@ fn play_steps(
             if run.dest_folder.is_none() {
                 return;
             }
+            if step["command"] == WEB_EXPORT {
+                // An earlier step may have saved the preset this one names.
+                run.web_presets.replace(s.web_presets());
+            }
             assigned = s.active().and_then(|st| {
                 let sources = s
                     .documents()
@@ -1306,7 +1321,7 @@ fn play_steps(
                     .flatten()
                     .chain(input.as_deref())
                     .map(Path::new);
-                rewrite_paths(run, &st.doc, &names, step, written, sources)
+                rewrite_paths(run, &st.doc, names, step, written, sources, &mut web_root)
             });
         }
         Step::Completed(result) => {
@@ -1480,7 +1495,7 @@ fn process_one_file(
     run: &Run<'_>,
     places: &[usize],
     path: &str,
-    stem_for: impl FnOnce(&crate::DocState) -> String,
+    (picker, stem_for): (&mut StemPicker, impl FnOnce(&crate::DocState, &mut StemPicker) -> (String, bool)),
     guard: Option<crate::file_access::WriteGuard>,
     written: &mut HashSet<String>,
 ) -> (Value, Result<Value>) {
@@ -1490,8 +1505,12 @@ fn process_one_file(
     };
     let ext = super::extension(path);
     let pass = || -> Result<Value> {
-        let stem = stem_for(s.doc()?);
-        let batch = play_steps(s, run, places, path, &stem, &ext, written)?;
+        let (stem, planned_folder) = stem_for(s.doc()?, picker);
+        let lower = stem.to_lowercase();
+        let reserved =
+            |name: &str| (name != lower && picker.stems.contains(name)) || (picker.written.contains(name) && !(name == lower && planned_folder));
+        let names = PassNames::new(s, &stem, &ext, &reserved);
+        let batch = play_steps(s, run, places, path, &names, written)?;
         // Folder sources open a file per pass: close after Save and Close / Folder.
         finish_destination(s, run, &stem, &ext, path, true, written)?;
         Ok(json!({"path": path, "result": batch}))
@@ -1530,11 +1549,12 @@ fn process_one_dataset(
     places: &[usize],
     key: &str,
     name: &str,
-    stem: &str,
+    (stem, reserved): (&str, &dyn Fn(&str) -> bool),
     written: &mut HashSet<String>,
 ) -> Result<Value> {
     s.execute("dataset.select", &json!({"name": name}))?;
-    let batch = play_steps(s, run, places, key, stem, "vectorcraft", written)?;
+    let names = PassNames::new(s, stem, "vectorcraft", reserved);
+    let batch = play_steps(s, run, places, key, &names, written)?;
     // Data sets share one open document: write each row out but leave it open for the next.
     finish_destination(s, run, stem, "vectorcraft", key, false, written)?;
     Ok(json!({"dataset": name, "result": batch}))
@@ -1664,7 +1684,8 @@ struct DatasetOutput {
     step_number: usize,
     artboards: bool,
     joiner: &'static str,
-    /// A folder export writes into the folder `{stem}`.
+    /// A folder export writes into the folder `{stem}`. A Save for Web step that writes several files
+    /// writes `{stem}.{ext}` and the others there.
     folder: bool,
     /// The artboard name suffixes of the artboards an export picks, in the order it writes them.
     picked: Vec<String>,
@@ -1818,27 +1839,57 @@ fn destination_writes_artboards(steps: &[Value], doc: &vectorcraft_doc::Document
     artboards
 }
 
+/// The output of a Save for Web or Export Cut File step, whose settings give the file its extension;
+/// `None` for another command `id`.
+#[cfg(not(target_arch = "wasm32"))]
+fn named_by_settings(run: &Run<'_>, id: &str, step: &Value, doc: &vectorcraft_doc::Document) -> Option<DatasetOutput> {
+    let params = step.get("params").unwrap_or(&Value::Null);
+    match id {
+        WEB_EXPORT => Some(web_output(run, params, doc)),
+        CUT_EXPORT => Some(DatasetOutput::plain(crate::cmd::cutjob::file_extension(doc, params).into(), false)),
+        _ => None,
+    }
+}
+
+/// The output of a Save for Web step with `params`: the image, or, when the step writes a page or an
+/// image for each slice, the folder `{stem}`, which holds them, so that images named after the
+/// document's slices are written once for each source.
+#[cfg(not(target_arch = "wasm32"))]
+fn web_output(run: &Run<'_>, params: &Value, doc: &vectorcraft_doc::Document) -> DatasetOutput {
+    let (ext, several) = crate::cmd::webexport::written_at_path(doc, &run.web_presets.borrow(), params);
+    DatasetOutput::plain(ext.into(), several)
+}
+
+/// The format a save or export step writes: its command's own, else its `format`. `None` when it
+/// gives none.
+#[cfg(not(target_arch = "wasm32"))]
+fn step_format<'a>(id: &str, step: &'a Value) -> Option<&'a str> {
+    let format = step.get("params").and_then(|p| p.get("format")).and_then(Value::as_str).filter(|f| !f.is_empty());
+    match id {
+        "document.exportPdf" => Some("pdf"),
+        "document.exportEps" => Some("eps"),
+        "document.exportDxf" => Some(format.filter(|f| super::format(f).is_some_and(|f| f.id == "dwg")).map_or("dxf", |_| "dwg")),
+        "document.exportForOffice" => Some("png"),
+        _ => format,
+    }
+}
+
 /// The unnumbered output of a step that Batch redirects. `settled`: the step writes the art as it is
 /// in `doc`, which no step or data set changes before it runs.
 #[cfg(not(target_arch = "wasm32"))]
 fn redirected_output(run: &Run<'_>, step: &Value, doc: &vectorcraft_doc::Document, default_ext: &str, settled: bool) -> Option<DatasetOutput> {
     let id = step.get("command").and_then(Value::as_str).unwrap_or("");
     if run.override_export && exports_folder(id) {
-        return Some(DatasetOutput {
-            ext: String::new(),
-            step_number: 1,
-            artboards: false,
-            joiner: "-",
-            folder: true,
-            picked: Vec::new(),
-            map: None,
-        });
+        return Some(DatasetOutput::plain(String::new(), true));
     }
     let is_save = is_save(step);
     if !(run.override_save && is_save || run.override_export && redirects_export_file(id)) {
         return None;
     }
-    let format = step.get("params").and_then(|p| p.get("format")).and_then(Value::as_str).filter(|f| !f.is_empty());
+    if let Some(output) = named_by_settings(run, id, step, doc) {
+        return Some(output);
+    }
+    let format = step_format(id, step);
     let ext = step_extension(id, format, default_ext)?;
     let format_id = super::format(format.unwrap_or(default_ext)).map_or("vectorcraft", |f| f.id);
     let given = |key: &str| step_value(step, key).and_then(Value::as_bool);
@@ -1855,7 +1906,7 @@ fn redirected_output(run: &Run<'_>, step: &Value, doc: &vectorcraft_doc::Documen
         }
     } else {
         doc.artboards.len() > 1
-            && id == "document.export"
+            && matches!(id, "document.export" | "document.exportEps" | "document.exportDxf")
             && matches!(
                 format_id,
                 "svg"
@@ -2031,6 +2082,11 @@ fn artboard_output_parts(doc: &vectorcraft_doc::Document) -> Vec<String> {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl DatasetOutput {
+    /// One file with the extension `ext`, or with `folder` the folder `{stem}`.
+    fn plain(ext: String, folder: bool) -> Self {
+        Self { ext, step_number: 1, artboards: false, joiner: "-", folder, picked: Vec::new(), map: None }
+    }
+
     /// The output file names in lower case for collision checks, image maps included.
     fn file_names(&self, stem: &str, parts: &[String]) -> Vec<String> {
         let stems = self.file_stems(stem, parts);
@@ -2253,6 +2309,54 @@ struct PassNames<'a> {
     stem: &'a str,
     ext: &'a str,
     saved: serde_json::Map<String, Value>,
+    /// Whether a lowercase folder name is reserved by another pass.
+    reserved: &'a dyn Fn(&str) -> bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<'a> PassNames<'a> {
+    /// The names and remembered save options at the start of a pass.
+    fn new(s: &Session, stem: &'a str, ext: &'a str, reserved: &'a dyn Fn(&str) -> bool) -> Self {
+        let saved = s.active().map(|st| remembered_options(st, ext)).unwrap_or_default();
+        Self { stem, ext: output_extension(ext), saved, reserved }
+    }
+}
+
+/// The first folder this pass created for Save for Web, with its identity.
+#[cfg(not(target_arch = "wasm32"))]
+type WebRoot = Option<(PathBuf, FileIdentity)>;
+
+/// Pick a free folder for a Save for Web page or set of slice images. Later pages go inside the
+/// first folder this pass made for them. If creation fails, the export reports the error.
+#[cfg(not(target_arch = "wasm32"))]
+fn web_folder(folder: &str, pass: &PassNames<'_>, step: &Value, written: &mut HashSet<String>, root: &mut WebRoot) -> Option<PathBuf> {
+    let parent = root.as_ref().filter(|(path, id)| path.is_dir() && file_identity(path).as_ref() == Some(id));
+    let nested = parent.is_some();
+    let parent = parent.map_or(Cow::Borrowed(folder), |(path, _)| path.to_string_lossy());
+    let first = if nested { 2 } else { 1 };
+    for number in first.. {
+        let stem = file_step_stem(pass.stem, number);
+        let name = stem.to_lowercase();
+        let path = output_folder(&parent, &stem)?;
+        if (!nested && ((pass.reserved)(&name) || written.contains(&name))) || !existing_outputs(folder, vec![path.clone()]).is_empty() {
+            continue;
+        }
+        if step.get("fileAccess") != Some(&Value::Bool(false))
+            && super::may_write(&path.to_string_lossy()).is_ok()
+            && super::create_dir(folder).is_ok()
+        {
+            match std::fs::create_dir(&path) {
+                Ok(()) if !nested => {
+                    written.insert(name);
+                    *root = file_identity(&path).map(|id| (path.clone(), id));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                _ => {}
+            }
+        }
+        return Some(path);
+    }
+    None
 }
 
 /// Number a redirected export against current artboard names, reserved saves, prior writes, and existing files.
@@ -2264,10 +2368,11 @@ fn rewrite_paths<'a>(
     doc: &vectorcraft_doc::Document,
     pass: &PassNames<'_>,
     step: &mut Value,
-    written: &HashSet<String>,
+    written: &mut HashSet<String>,
     sources: impl Iterator<Item = &'a Path>,
+    web_root: &mut WebRoot,
 ) -> Option<PathBuf> {
-    let PassNames { stem, ext, ref saved } = *pass;
+    let PassNames { stem, ext, ref saved, .. } = *pass;
     let folder = run.dest_folder?;
     let mut output = redirected_output(run, step, doc, ext, true)?;
     if !output.folder && !is_save(step) {
@@ -2294,21 +2399,32 @@ fn rewrite_paths<'a>(
             let already_written = files.iter().any(|file| same_file(&identity, file));
             already_written || names_in_destination(path, Path::new(folder)).iter().any(|name| written.contains(name))
         };
+        // An earlier step may have changed the preset or the marks that pick the extension, so the
+        // file it now has may not be the one that was free when the stem was picked.
+        let settled_late = step["command"] == WEB_EXPORT || step["command"] == CUT_EXPORT;
         let _ = output.number_export(
             stem,
             &parts,
             Some(folder),
             |name| reserved.contains(name) || written.contains(name) || open.iter().any(|open| open == name),
-            leads_to_written,
+            |path| leads_to_written(path) || settled_late && !existing_outputs(folder, vec![path.to_path_buf()]).is_empty(),
         );
     }
-    set_output_path(step, folder, stem, &output)
+    if output.folder && step["command"] == WEB_EXPORT {
+        let inner = web_folder(folder, pass, step, written, web_root)?;
+        return set_output_path(step, folder, stem, &output, Some(inner));
+    }
+    set_output_path(step, folder, stem, &output, None)
 }
 
 /// Point a step at its destination and return the assigned path for file exports and saves.
+/// A planned Save for Web folder uses `stem` until the pass assigns `web_dir`.
 #[cfg(not(target_arch = "wasm32"))]
-fn set_output_path(step: &mut Value, folder: &str, stem: &str, output: &DatasetOutput) -> Option<PathBuf> {
-    let (key, path) = if output.folder {
+fn set_output_path(step: &mut Value, folder: &str, stem: &str, output: &DatasetOutput, web_dir: Option<PathBuf>) -> Option<PathBuf> {
+    let (key, path) = if output.folder && step["command"] == WEB_EXPORT {
+        let inner = web_dir.or_else(|| output_folder(folder, stem))?;
+        ("path", output_path(&inner.to_string_lossy(), stem, &output.ext))
+    } else if output.folder {
         ("folder", output_folder(folder, stem))
     } else {
         ("path", output_path(folder, &file_step_stem(stem, output.step_number), &output.ext))
@@ -2427,7 +2543,7 @@ mod tests {
             let (_, outputs) = allocate_outputs(run, doc, &Default::default(), default_ext);
             for (step, output) in steps.iter_mut().zip(outputs) {
                 if let Some(output) = output {
-                    let _ = set_output_path(step, folder, stem, &output);
+                    let _ = set_output_path(step, folder, stem, &output, None);
                 }
             }
         }
@@ -3152,6 +3268,7 @@ mod tests {
             dataset_file_naming: "fileDataSetName",
             resolved: None,
             remembers_each_paint: false,
+            web_presets: &std::cell::RefCell::default(),
             captured: &std::cell::RefCell::new(Capture::default()),
             written: &Default::default(),
             written_files: &Default::default(),
@@ -3182,6 +3299,7 @@ mod tests {
             dataset_file_naming: "fileDataSetName",
             resolved: None,
             remembers_each_paint: false,
+            web_presets: &std::cell::RefCell::default(),
             captured: &std::cell::RefCell::new(Capture::default()),
             written: &Default::default(),
             written_files: &Default::default(),
@@ -3226,6 +3344,7 @@ mod tests {
             dataset_file_naming: "fileDataSetName",
             resolved: None,
             remembers_each_paint: false,
+            web_presets: &std::cell::RefCell::default(),
             captured: &std::cell::RefCell::new(Capture::default()),
             written: &Default::default(),
             written_files: &Default::default(),
@@ -3272,6 +3391,7 @@ mod tests {
                 dataset_file_naming: "fileDataSetName",
                 resolved: None,
                 remembers_each_paint: false,
+                web_presets: &std::cell::RefCell::default(),
                 captured: &std::cell::RefCell::new(Capture::default()),
                 written: &Default::default(),
                 written_files: &Default::default(),
@@ -3313,6 +3433,7 @@ mod tests {
                 dataset_file_naming: "dataSetName",
                 resolved: None,
                 remembers_each_paint: false,
+                web_presets: &std::cell::RefCell::default(),
                 captured: &std::cell::RefCell::new(Capture::default()),
                 written: &Default::default(),
                 written_files: &Default::default(),
@@ -3371,6 +3492,7 @@ mod tests {
                 dataset_file_naming: "dataSetName",
                 resolved: None,
                 remembers_each_paint: false,
+                web_presets: &std::cell::RefCell::default(),
                 captured: &std::cell::RefCell::new(Capture::default()),
                 written: &Default::default(),
                 written_files: &Default::default(),
@@ -3403,6 +3525,7 @@ mod tests {
             dataset_file_naming: "dataSetName",
             resolved: None,
             remembers_each_paint: false,
+            web_presets: &std::cell::RefCell::default(),
             captured: &std::cell::RefCell::new(Capture::default()),
             written: &Default::default(),
             written_files: &Default::default(),
@@ -3510,7 +3633,7 @@ mod tests {
                     "source": "datasets", "datasetFileNaming": "dataSetName",
                     "destinationFolder": dest,
                     "commands": [
-                        {"command": "document.exportPdf", "params": {"path": earlier}},
+                        {"command": "file.print", "params": {"path": earlier, "format": "pdf"}},
                         {"command": "artboard.rename", "params": {"index": 0, "name": "A"}},
                         {"command": "document.export", "params": {"format": "svg", "artboards": [0, 1]}}
                     ],
@@ -3679,6 +3802,23 @@ mod tests {
     }
 
     #[test]
+    fn a_step_writes_the_format_of_its_command_whatever_format_it_gives() {
+        let format = |id: &str, params: Value| step_format(id, &json!({"command": id, "params": params})).map(str::to_string);
+        for (id, given, want) in [
+            ("document.exportPdf", "svg", "pdf"),
+            ("document.exportEps", "svg", "eps"),
+            ("document.exportDxf", "svg", "dxf"),
+            ("document.exportDxf", "DWG", "dwg"),
+            ("document.exportForOffice", "svg", "png"),
+            ("document.export", "svg", "svg"),
+        ] {
+            assert_eq!(format(id, json!({"format": given})).as_deref(), Some(want), "{id} {given}");
+        }
+        assert_eq!(format("document.exportDxf", json!({})).as_deref(), Some("dxf"));
+        assert_eq!(format("document.export", json!({})), None);
+    }
+
+    #[test]
     fn picked_artboard_parts_follow_the_pick_only_when_the_export_writes_artboard_files() {
         let mut doc = vectorcraft_doc::Document::new(100., 100.);
         for name in ["X", "X", "X-2"] {
@@ -3714,6 +3854,7 @@ mod tests {
             dataset_file_naming: "dataSetName",
             resolved: None,
             remembers_each_paint: false,
+            web_presets: &std::cell::RefCell::default(),
             captured: &std::cell::RefCell::new(Capture::default()),
             written: &Default::default(),
             written_files: &Default::default(),
@@ -3741,6 +3882,7 @@ mod tests {
             dataset_file_naming: "dataSetName",
             resolved: None,
             remembers_each_paint: false,
+            web_presets: &std::cell::RefCell::default(),
             captured: &std::cell::RefCell::new(Capture::default()),
             written: &Default::default(),
             written_files: &Default::default(),
@@ -3768,6 +3910,7 @@ mod tests {
             dataset_file_naming: "dataSetName",
             resolved: None,
             remembers_each_paint: false,
+            web_presets: &std::cell::RefCell::default(),
             captured: &std::cell::RefCell::new(Capture::default()),
             written: &Default::default(),
             written_files: &Default::default(),
@@ -3798,6 +3941,7 @@ mod tests {
             dataset_file_naming: "fileDataSetName",
             resolved: None,
             remembers_each_paint: false,
+            web_presets: &std::cell::RefCell::default(),
             captured: &std::cell::RefCell::new(Capture::default()),
             written: &Default::default(),
             written_files: &Default::default(),

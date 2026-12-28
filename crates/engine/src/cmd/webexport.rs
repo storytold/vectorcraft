@@ -645,6 +645,32 @@ fn is_builtin(name: &str) -> bool {
     builtin_presets().iter().any(|p| p.name.eq_ignore_ascii_case(name.trim()))
 }
 
+/// The settings `p` asks for: its `preset`, one of `presets` (else `base`), with its settings keys.
+fn settings_over(presets: &[WebPreset], base: &WebSettings, p: &Value) -> std::result::Result<WebSettings, String> {
+    let start = match p.get("preset").and_then(Value::as_str) {
+        Some(name) => {
+            let key = name.trim();
+            let preset = presets.iter().find(|q| q.name.eq_ignore_ascii_case(key));
+            &preset.ok_or_else(|| format!("unknown preset `{name}` (see webExport.presets.list)"))?.settings
+        }
+        None => base,
+    };
+    start.merged(p)
+}
+
+/// The extension of the file that a `document.exportForWeb` call with the params `p` writes at its
+/// path, and whether it writes other files beside it: a page with its images, or an image for each
+/// slice of `doc`. `presets` holds the presets `p` can name. Params the export refuses count as the
+/// default settings.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn written_at_path(doc: &Document, presets: &[WebPreset], p: &Value) -> (&'static str, bool) {
+    let settings = settings_over(presets, &WebSettings::default(), p).unwrap_or_default();
+    if settings.output == WebOutput::Html {
+        return ("html", true);
+    }
+    (settings.format.ext(), !settings.without_slices() && !doc.slice_ids().is_empty())
+}
+
 impl Session {
     /// Every Save for Web preset: the built-in ones, then the saved ones.
     pub fn web_presets(&self) -> Vec<WebPreset> {
@@ -655,18 +681,7 @@ impl Session {
 
     /// The settings `p` asks for: its `preset` (else `base`) with its settings keys.
     pub fn web_settings_over(&self, base: &WebSettings, p: &Value) -> std::result::Result<WebSettings, String> {
-        let start = match p.get("preset").and_then(Value::as_str) {
-            Some(name) => {
-                let key = name.trim();
-                self.web_presets()
-                    .into_iter()
-                    .find(|q| q.name.eq_ignore_ascii_case(key))
-                    .ok_or_else(|| format!("unknown preset `{name}` (see webExport.presets.list)"))?
-                    .settings
-            }
-            None => base.clone(),
-        };
-        start.merged(p)
+        settings_over(&self.web_presets(), base, p)
     }
 
     /// The settings of a `document.exportForWeb` call: the defaults (or its preset) with its keys.

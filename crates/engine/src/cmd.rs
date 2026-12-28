@@ -1118,8 +1118,9 @@ pub(crate) use brushsym::{drop_unused_variants, refresh_symbol_variants};
 pub use variablecmds::utf16_order_without_mark;
 
 /// How the Graph Data window's Import Data and Import Data Sets' `%` columns read a graph data
-/// file: its size limit, its text, its cells and the data `graph.setData` takes from them.
-pub use graph::{MAX_GRAPH_DATA_FILE, graph_cell_text, graph_data_from_grid, graph_data_text, graph_grid_from_text};
+/// file: its size limit, its text, its cells (those of a pasted block too) and the data
+/// `graph.setData` takes from them.
+pub use graph::{MAX_GRAPH_DATA_FILE, graph_block_from_text, graph_cell_text, graph_data_from_grid, graph_data_text, graph_grid_from_text};
 
 /// The kind of variable that drives an object's content (`variable.setBinding`).
 pub(crate) use variablecmds::content_kind;
