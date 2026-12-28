@@ -566,7 +566,7 @@ struct WrittenPattern {
     fine_for: f64,
     /// The sizes its images were sampled for.
     sampled: SampledFor,
-    /// This records the tile's mask context if any images depend on it.
+    /// This records the tile's mask context if any gradients depend on it.
     in_mask: Option<bool>,
 }
 

@@ -753,7 +753,8 @@ impl Writer<'_> {
     /// ([`vectorcraft_doc::inks::shown_gradient_in`]): the definition it is in serves only art in a
     /// mask or only art outside one.
     fn note_mask_mix(&mut self, g: &vectorcraft_color::Gradient) {
-        let differs = self.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk && g.mixes_inks();
+        let mixes = |in_mask| vectorcraft_doc::inks::shown_gradient_in(self.doc, g, in_mask).is_some();
+        let differs = self.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk && (mixes(false) || mixes(true));
         self.canvas_space.mask_images += usize::from(differs);
     }
 
