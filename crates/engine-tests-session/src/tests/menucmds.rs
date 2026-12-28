@@ -3878,6 +3878,18 @@ fn object_isolate_without_id_isolates_the_active_layer_only_when_the_preference_
     assert!(s.execute("object.isolate", &json!({})).is_err());
     assert_eq!(s.doc().unwrap().isolation, Some(g));
 
+    // On, but only a ruler guide is selected: that is still a selection, so it fails and the
+    // guide stays selected.
+    let mut s = session();
+    s.prefs.isolate_active_layer_when_nothing_selected = true;
+    let _first = two_layers(&mut s);
+    s.execute("guide.add", &json!({"vertical": true, "pos": 120})).unwrap();
+    s.execute("guide.select", &json!({"indexes": [0]})).unwrap();
+    assert!(s.doc().unwrap().selection.objects.is_empty() && s.doc().unwrap().selection.guides.len() == 1);
+    assert!(s.execute("object.isolate", &json!({})).is_err());
+    assert_eq!(s.doc().unwrap().isolation, None);
+    assert_eq!(s.doc().unwrap().selection.guides.len(), 1);
+
     // On, but the active layer is hidden: isolating it is refused as for an explicit id.
     let mut s = session();
     s.prefs.isolate_active_layer_when_nothing_selected = true;

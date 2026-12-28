@@ -455,11 +455,13 @@ pub(super) fn isolate(s: &mut Session, p: &Value) -> Result<Value> {
             // General › Enter Isolation Mode Isolates the Active Layer When Nothing Is Selected
             // (off by default): with no id and no selection, isolate the active layer, but only
             // when the document has more than one top-level layer and no isolation mode is active.
+            // A guide- or slice-only selection is still a selection, so it stays as it was.
             if !s.prefs.isolate_active_layer_when_nothing_selected {
                 return None;
             }
             let st = s.active()?;
-            (st.isolation.is_none() && st.doc.layers.len() > 1).then(|| st.current_layer()).flatten()
+            let nothing_selected = st.selection.guides.is_empty() && st.selection.slices.is_empty();
+            (st.isolation.is_none() && nothing_selected && st.doc.layers.len() > 1).then(|| st.current_layer()).flatten()
         })
         .ok_or_else(|| bad("object.isolate", "missing id"))?;
     let guides_locked = s.menu.guides_locked;
