@@ -266,17 +266,18 @@ impl LibraryKind for SwatchLibraries {
         describe(&w.paint, w.global, w.spot)
     }
     /// Adds the swatch and applies it to the active proxy (Alt: the inactive one), as one step. A
-    /// color swatch also becomes the Color Guide's base color.
+    /// color swatch that was applied also becomes the Color Guide's base color.
     fn click(app: &mut VectorcraftApp, ui: &Ui, id: &str, name: &str) {
-        if let Some(c) = swatchlib::library(&app.session, id).and_then(|(_, lib)| lib.iter().find(|w| w.name == name).and_then(|w| w.paint.color())) {
-            crate::panels::color_guide::choose_base(app, c);
-        }
         let alt = crate::panels::alt_held(ui);
         let apply = if crate::panels::proxy_cmd(app, alt) == "paint.setFill" { "fill" } else { "stroke" };
-        add_from_library(app, json!({"library": id, "names": [name], "apply": apply, "focus": !alt}));
+        let added = app.run("swatch.library.add", json!({"library": id, "names": [name], "apply": apply, "focus": !alt}));
+        // The document's swatch that the paint took, under the name it has there.
+        let applied = added.as_ref().ok().and_then(|answer| answer["applied"].as_str());
+        let color = applied.and_then(|name| app.session.active()?.doc.swatch(name)?.paint.color());
+        crate::panels::color_guide::choose_applied_base(app, added.map(drop), color, None);
     }
     fn add(app: &mut VectorcraftApp, id: &str, names: Vec<String>) {
-        add_from_library(app, json!({"library": id, "names": names}));
+        crate::panels::run_or_report(app, "swatch.library.add", json!({"library": id, "names": names}));
     }
     fn menu_head(app: &mut VectorcraftApp, ui: &mut Ui) {
         if item(ui, tl!("Default Swatches"), app.session.active().is_some(), None) {
@@ -295,14 +296,8 @@ impl LibraryKind for SwatchLibraries {
         }
         if item(ui, tl!("Save Swatch Library…"), app.session.active().is_some(), None) {
             let names = deletable(app, &selected(app));
-            app.run("ui.saveSwatchLibrary", json!({ "names": names })).ok();
+            crate::panels::run_or_report(app, "ui.saveSwatchLibrary", json!({ "names": names }));
         }
-    }
-}
-
-fn add_from_library(app: &mut VectorcraftApp, params: Value) {
-    if let Err(e) = app.run("swatch.library.add", params) {
-        app.status(e);
     }
 }
 

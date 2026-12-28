@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::{Deserialize, NodeId, PathData, Serialize};
 use crate::Node;
@@ -141,9 +142,38 @@ pub struct BlendSpec {
     /// Composite keys for measuring Smooth Color after separation changes strokes and fills.
     #[serde(skip)]
     pub plate_source_keys: Vec<Arc<Node>>,
+    /// Which numbering of its points the spine has ([`Self::renumber_spine`]).
+    #[serde(skip)]
+    pub spine_numbering: SpineNumbering,
+}
+
+/// Which numbering of its points a blend's spine has. An edit that gives numbers to other points, some
+/// or all of them, gives the spine a new one, and Undo brings back the one before. Editing state, not document
+/// content: two blends are equal whatever numbering they have ([`Self::is`] compares them).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SpineNumbering(u64);
+
+impl SpineNumbering {
+    /// Whether the two are the same numbering.
+    pub fn is(self, other: Self) -> bool {
+        self.0 == other.0
+    }
+}
+
+impl PartialEq for SpineNumbering {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
 }
 
 impl BlendSpec {
+    /// Note that an edit gave the numbers of the spine's points to other points, so that a tool which
+    /// holds points by number can tell ([`Self::spine_numbering`]).
+    pub fn renumber_spine(&mut self) {
+        static LAST: AtomicU64 = AtomicU64::new(0);
+        self.spine_numbering = SpineNumbering(LAST.fetch_add(1, Ordering::Relaxed) + 1);
+    }
+
     /// Retarget stored matches after a copy assigns fresh IDs to the keys and their descendants.
     /// For ambiguous old key IDs, use a complete match list by position when the key counts
     /// agree; otherwise discard the matches. A pair with a member ID that several descendants
