@@ -278,7 +278,7 @@ impl Reader<'_> {
     fn mask_type_paint(&mut self, mask: &mut Node) -> Result<TypePaint, String> {
         let mut paint = self.type_paint_of(mask)?;
         if matches!(mask.kind, NodeKind::Text(_)) {
-            let gs = GState { hidden: !mask.visible, locked: mask.locked, ..self.gs.clone() };
+            let gs = GState { hidden: !mask.visible, locked: mask.locked, lock_origin: self.lock_origins.origin(mask.id), ..self.gs.clone() };
             let hidden = self.hidden_ids.contains(&mask.id);
             let own = self.own_states.get(&mask.id).copied();
             self.take_type_paint(Some(mask), None, &mut paint, &gs, hidden)?;

@@ -189,6 +189,11 @@ impl<'a> Reader<'a> {
         let mut n = Node::new(self.doc.alloc_id(), kind);
         n.visible = !gs.hidden;
         n.locked = gs.locked;
+        if n.locked
+            && let Some(origin) = gs.lock_origin
+        {
+            self.lock_origins.insert(n.id, origin);
+        }
         n
     }
 
