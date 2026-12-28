@@ -10226,7 +10226,7 @@ first start with no saved interface state has nothing unread. The web build save
 list opens from the menu, the bell and Home, and the bell has no dot.
 
 The list leaves out what the app does not have. The web build has no entry for Generate Image, the Fonts panel, dragging
-art between windows or files that are read from disk in parts, and its other entries do not name installing a font, similar fonts to
+art between windows, automatic saves or files that are read from disk in parts, and its other entries do not name installing a font, similar fonts to
 download, AI Enlarge or picking colors outside the window. In the desktop app, Generate Image has an entry
 while Use ArtCraft in This App is on, and the Image Trace entry names AI Enlarge while Image Trace offers
 it. On a system where the app cannot sample the screen, the entry about colors does not name the Eyedropper.

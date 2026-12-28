@@ -125,12 +125,14 @@ fn every_entry_has_two_decodable_pictures_at_the_expected_size() {
 
 /// A Turn On switch shows only for a setting that is on or off, and an entry has one only for a setting that starts off.
 #[test]
-fn the_turn_on_switches_are_for_settings_that_start_off() {
-    let prefs = app().session.prefs.to_json();
+fn the_turn_on_switches_set_settings_that_start_off() {
+    let mut app = app();
     let switches: Vec<&str> = features(true, true).iter().filter_map(|feature| feature.turn_on).collect();
     assert!(!switches.is_empty());
     for key in switches {
-        assert_eq!(prefs.get(key), Some(&json!(false)), "{key}");
+        assert_eq!(app.session.prefs.to_json().get(key), Some(&json!(false)), "{key}");
+        assert_eq!(option_rows::set_setting(&mut app, key, true), Ok(()), "{key}");
+        assert_eq!(app.session.prefs.to_json().get(key), Some(&json!(true)), "{key}");
     }
 }
 

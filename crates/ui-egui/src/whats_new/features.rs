@@ -203,10 +203,12 @@ const DRAWING: &[Feature] = &[
         ..FEATURE
     },
     Feature {
-        id: "0.28.hexGrid",
-        name: tl_later!("Repeater Hex Grid"),
-        line: tl_later!("Repeat a shape in a hexagon grid. Hexagons fit together with the same gap on all sides."),
-        pictures: pictures!("hex-grid"),
+        id: "0.28.repeater",
+        name: tl_later!("Repeater"),
+        line: tl_later!(
+            "Repeat art in a grid, hexagons, rings, a spiral or at random, and keep changing it. Object › Repeat › Convert to Symbol Set turns the copies into symbols that you can move, scale and tint with the symbolism tools."
+        ),
+        pictures: pictures!("repeater"),
         shows: Shows::Panel(panels::repeater::ID),
         ..FEATURE
     },
@@ -232,9 +234,9 @@ const DRAWING: &[Feature] = &[
         id: "0.28.smarterGuides",
         name: tl_later!("Smarter Guides"),
         line: tl_later!(
-            "Level Guides While Rotating, a part of View › Smart Guides, shows when an edge is level or upright. Points also snap to the middle of a segment, and curves snap to where they touch."
+            "Level Guides While Rotating, a part of View › Smart Guides, shows when an edge is level or upright. Art you drag snaps to where it touches a curve, or two at once. Points also snap to the middle of a segment."
         ),
-        pictures: pictures!("level-guides"),
+        pictures: pictures!("smarter-guides"),
         shows: Shows::Setting("rotationLevelGuides"),
         turn_on: Some("rotationLevelGuides"),
         ..FEATURE
@@ -247,6 +249,16 @@ const DRAWING: &[Feature] = &[
         ),
         pictures: pictures!("slices"),
         shows: Shows::Panel(addons::pathtools::shape::ID),
+        ..FEATURE
+    },
+    Feature {
+        id: "0.28.centerline",
+        name: tl_later!("Centerline"),
+        line: tl_later!(
+            "Turn filled shapes into strokes along their middle. Select them and choose Object › Plug-ins › Path Precision Tools › Centerline. Variable Width keeps the thick and thin parts of strokes with open ends."
+        ),
+        pictures: pictures!("centerline"),
+        shows: Shows::MenuRow(addons::pathtools::CENTERLINE),
         ..FEATURE
     },
 ];
@@ -338,6 +350,19 @@ const EVERYDAY: &[Feature] = &[
         ),
         pictures: pictures!("reopen-closed"),
         shows: Shows::MenuRow(closed_docs::LAST),
+        ..FEATURE
+    },
+    // The web build saves by downloading, so it makes no automatic saves.
+    #[cfg(not(target_arch = "wasm32"))]
+    Feature {
+        id: "0.28.autosave",
+        name: tl_later!("Autosave"),
+        line: tl_later!(
+            "Turn on Save Changes to File Automatically, and the app saves the .vectorcraft document in front every few minutes. Save a new document yourself the first time, in the .vectorcraft format."
+        ),
+        pictures: pictures!("autosave"),
+        shows: Shows::Setting("saveToFileAutomatically"),
+        turn_on: Some("saveToFileAutomatically"),
         ..FEATURE
     },
     Feature {
