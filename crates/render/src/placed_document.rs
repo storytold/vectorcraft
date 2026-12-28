@@ -67,14 +67,46 @@ pub(crate) struct Expansions {
     visits: HashMap<u64, (u32, u32)>,
 }
 
+thread_local! {
+    // Cold pattern tiles render synchronously on this thread, with their own Renderer.
+    static FRAME_EXPANSIONS: std::cell::RefCell<Option<Expansions>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Only the outer frame owns the admission table. Drop also resets it on unwind.
+pub(crate) struct ExpansionFrame(bool);
+
+impl ExpansionFrame {
+    pub(crate) fn begin() -> Self {
+        FRAME_EXPANSIONS.with_borrow_mut(|frame| {
+            let outer = frame.is_none();
+            frame.get_or_insert_with(Expansions::default);
+            Self(outer)
+        })
+    }
+}
+
+impl Drop for ExpansionFrame {
+    fn drop(&mut self) {
+        if self.0 {
+            FRAME_EXPANSIONS.with_borrow_mut(|frame| *frame = None);
+        }
+    }
+}
+
 impl Expansions {
     pub(crate) fn replay(&mut self) {
-        for (_, seen) in self.visits.values_mut() {
-            *seen = 0;
-        }
+        FRAME_EXPANSIONS.with_borrow_mut(|frame| {
+            for (_, seen) in frame.as_mut().unwrap_or(self).visits.values_mut() {
+                *seen = 0;
+            }
+        });
     }
 
     fn admit(&mut self, key: u64) -> bool {
+        FRAME_EXPANSIONS.with_borrow_mut(|frame| frame.as_mut().unwrap_or(self).charge(key))
+    }
+
+    fn charge(&mut self, key: u64) -> bool {
         if let Some((allowed, seen)) = self.visits.get_mut(&key)
             && *seen < *allowed
         {
@@ -90,6 +122,23 @@ impl Expansions {
         *seen += 1;
         true
     }
+}
+
+#[test]
+fn cold_tile_renderers_share_the_outer_placement_limit() {
+    {
+        let _outer = ExpansionFrame::begin();
+        for _ in 0..2 {
+            let _tile = ExpansionFrame::begin();
+            let mut tile = Expansions::default();
+            for _ in 0..MAX_PLACED_EXPANSIONS / 2 {
+                assert!(tile.admit(1));
+            }
+        }
+        assert!(!Expansions::default().admit(2));
+    }
+    let _next = ExpansionFrame::begin();
+    assert!(Expansions::default().admit(2));
 }
 
 #[test]
@@ -929,6 +978,9 @@ impl Renderer {
         if depth() > 0 {
             EXPANDED.with(|n| n.set(n.get() + u64::from(!spent)));
         }
+        // Pixel effects, shadows and pattern tiles already reject frame-dependent
+        // raster fallbacks. A missing nested placement is equally frame-dependent.
+        crate::fx::note_band_work_fallback(spent);
         let mounted = mounted.filter(|_| !spent);
         // A draft draws the file exactly, read again now when it is no longer kept read, rather
         // than from its bitmap or its preview. A file that could not be read is tried once a draft.

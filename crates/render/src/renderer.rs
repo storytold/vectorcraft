@@ -381,6 +381,7 @@ impl Renderer {
         };
         self.draft_three_d(opts.three_d_draft);
         let _crossed = self.cross_placed(&frame);
+        let _placements = crate::placed_document::ExpansionFrame::begin();
         let _tiles = crate::pattern::TileFrame::begin();
         self.begin_frame();
         // View Opacity Mask: the mask's coverage in greyscale instead of the artwork.
@@ -1014,6 +1015,7 @@ impl Renderer {
         let raster = std::mem::replace(&mut self.raster, raster_settings(opts));
         self.draft_three_d(opts.three_d_draft);
         let _crossed = self.cross_placed(&frame);
+        let _placements = crate::placed_document::ExpansionFrame::begin();
         let _tiles = crate::pattern::TileFrame::begin();
         self.begin_frame();
         (self.knockout, self.nested, self.backdrop, self.picture) = (false, 0, None, None);

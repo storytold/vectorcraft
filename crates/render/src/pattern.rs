@@ -404,7 +404,9 @@ fn rasterize_as<T>(
     r.check_plugins(doc);
     r.check_symbols(doc);
     let symbols = doc.symbol_boxes().quick();
-    // Each tile pass gets a fresh work allowance, including both planes of a swatch.
+    // A standalone swatch starts a frame. A tile inside a document borrows
+    // that frame's placement allowance, including across sibling patterns.
+    let _placements = crate::placed_document::ExpansionFrame::begin();
     r.stats.contour_fallbacks = 0;
     r.begin_frame();
     let px_rect = Rect::new(0.0, 0.0, w as f64, h as f64);

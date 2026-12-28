@@ -2262,3 +2262,25 @@ fn a_document_that_places_itself_several_times_draws_a_bounded_number_of_placeme
     assert!(drawn <= u64::from(placed_document::MAX_PLACED_EXPANSIONS), "drawn {drawn} times");
     assert_eq!(&r.pixel(50, 30)[..3], &[0, 0, 255]);
 }
+
+#[test]
+fn cold_sibling_pattern_tiles_do_not_each_get_a_placement_allowance() {
+    let _serial = serial();
+    vectorcraft_doc::placed_document::set_loader(gated_blue_page);
+    let mut d = Document::new(100.0, 100.0);
+    let layer = d.layers[0].id;
+    for (key, x) in [("fan-pattern-left", 0.0), ("fan-pattern-right", 50.0)] {
+        d.images.insert(key.into(), ImageBlob::new("application/json", b"fan".to_vec()));
+        let art = placed_node(d.alloc_id().0, key, 40.0, 20.0, Affine::IDENTITY);
+        let mut def = vectorcraft_doc::pattern::PatternDef::new(key, vec![Arc::new(art)]);
+        def.tile = Rect::new(0.0, 0.0, 40.0, 20.0);
+        d.patterns.push(def);
+        let fill = vectorcraft_doc::pattern::pattern_paint(key);
+        let n = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(x, 0.0, x + 50.0, 100.0)), Appearance::basic(fill, Paint::None, 0.0));
+        d.insert(Some(layer), 0, n).unwrap();
+    }
+    placed_document::EXPANDED.with(|n| n.set(0));
+    let _ = render(&d, false);
+    let draws = placed_document::EXPANDED.with(|n| n.get());
+    assert!(draws > 100 && draws <= u64::from(placed_document::MAX_PLACED_EXPANSIONS), "expanded {draws} placements");
+}
