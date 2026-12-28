@@ -1689,10 +1689,20 @@ fn recognized<'a>(name: &str, file: FileSource<'a>) -> Result<(Option<&'static F
 /// The format of the file `name`, which starts with `head`, when its reader takes parts of the file and
 /// the bytes tell the format. A name alone doesn't: the signature of a zipped drawing is at its end.
 /// It does for a Targa file, which has no signature, when the header is one of a Targa file.
+/// A plot has no signature: its first instructions tell it, when `head` holds as many as are checked.
 pub(super) fn read_in_parts(name: &str, head: &[u8]) -> Option<&'static Format> {
     let takes_parts = |format: &Format| reader_of(format, head).takes_parts();
     let named = detect(name, head).filter(|format| takes_parts(format) && !may_be_jpeg_ls(name, head))?;
-    let told = detect("", head).map_or_else(|| named.id == "tga" && super::tgaread::is_targa(head), takes_parts);
+    let told = match named.id {
+        // A shorter head is the whole file.
+        "hpgl" if head.len() < vectorcraft_doc::source::HEAD => vectorcraft_cad::hpgl::is_named_hpgl(head),
+        "hpgl" => vectorcraft_cad::hpgl::head_tells_hpgl(head),
+        // Plot instructions only identify the HP-GL format.
+        _ => match detect("", head).filter(|format| format.id != "hpgl") {
+            Some(format) => takes_parts(format),
+            None => named.id == "tga" && super::tgaread::is_targa(head),
+        },
+    };
     told.then_some(named)
 }
 
@@ -2075,10 +2085,6 @@ fn load_through(
         "cgm" => {
             let (doc, warnings) = super::metafile::import_cgm(bytes)?;
             (doc, warnings, false)
-        }
-        "hpgl" => {
-            let i = vectorcraft_cad::hpgl::import(bytes).map_err(err)?;
-            (i.document, i.warnings, false)
         }
         "affinity" => {
             let i = importing_drawing(&mut inks, through, || super::affinity::import(&title, bytes))?;

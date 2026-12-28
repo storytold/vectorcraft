@@ -2,7 +2,7 @@
 
 use serde_json::json;
 use vectorcraft_doc::cancel::{CancelToken, ProgressSink, scope};
-use vectorcraft_doc::source::{HEAD, READ_STEP, SourceError};
+use vectorcraft_doc::source::{HEAD, READ_STEP, Source, SourceError};
 use vectorcraft_doc::{ColorMode, ImageBlob, ImageObject, Node, NodeKind};
 use vectorcraft_testkit::TempDir;
 
@@ -537,14 +537,96 @@ fn an_eps_file_on_disk_that_can_t_open_says_why() {
     }
 }
 
+/// A folder with a plot file of two lines, a label of `len` bytes between them.
+fn plot_file(len: usize) -> (TempDir, String) {
+    let dir = TempDir::new("reader-plot");
+    let path = dir.join("part.plt");
+    std::fs::write(&path, format!("IN;SP1;PD1016,0;LB{}\u{3}PU0,508;PD0,1016;PU;", "x".repeat(len))).unwrap();
+    let path = path.to_string_lossy().into_owned();
+    (dir, path)
+}
+
+/// A plot longer than the first bytes that tell its format is read from disk to its end.
+#[test]
+fn a_plot_file_opens_from_disk_without_being_held_whole() {
+    let (_dir, path) = plot_file(1 << 20);
+    let mut s = Session::new();
+    assert_eq!(read_whole(&mut s, "document.open", json!({"path": path})), [""; 0]);
+    let file = OpenFile::open(std::path::Path::new(&path)).unwrap();
+    let read = load_source_with(&path, reader::Source::File(&file), &LoadOptions::default()).unwrap();
+    assert!(!file.is_held_whole());
+    let memory = load_with(&path, &std::fs::read(&path).unwrap(), &LoadOptions::default()).unwrap();
+    // The layer and the two lines.
+    assert_eq!((read.format.id, read.doc.node_count(), &read.warnings), ("hpgl", 3, &memory.warnings));
+    assert_eq!(serde_json::to_value(&read.doc).unwrap(), serde_json::to_value(&memory.doc).unwrap());
+}
+
+/// A plot has no signature. When the first bytes of a file end within the instructions that tell one,
+/// after a long prolog, the whole file tells its format.
+#[test]
+fn a_plot_that_starts_at_the_end_of_the_first_bytes_is_told_by_the_whole_file() {
+    let prolog = |len: usize| format!("\x1b%-12345X@PJL COMMENT {}\n@PJL ENTER LANGUAGE=HPGL2\nIN;", "x".repeat(len));
+    let frame = prolog(0).len();
+    let head = |text: String| text.into_bytes().into_iter().chain(b"SP1;PD1016,0;".repeat(HEAD)).take(HEAD).collect::<Vec<u8>>();
+    let (short, long) = (head(prolog(100)), head(prolog(HEAD - frame)));
+    assert!(short.len() == HEAD && long.len() == HEAD && long.ends_with(b"IN;"));
+    for name in ["part.plt", "part.prn"] {
+        assert!(opens_in_parts(name, &short, &Value::Null), "{name}");
+        assert_eq!(detect(name, &long).map(|f| f.id), Some("hpgl"), "{name}");
+        assert!(!opens_in_parts(name, &long, &Value::Null), "{name}");
+        // White space goes on for longer than the instructions are checked, or a comment may start.
+        for text in ["IN;", "IN;CO"] {
+            let blank = head(format!("{text}{}", " ".repeat(HEAD)));
+            assert_eq!(detect(name, &blank).map(|f| f.id), Some("hpgl"), "{name}: {text}");
+            assert!(!opens_in_parts(name, &blank, &Value::Null), "{name}: {text}");
+        }
+    }
+    // Only a plot file's own name lets any instruction come first.
+    let scaled = head("SI0.2,0.3;".to_owned());
+    assert!(opens_in_parts("part.plt", &scaled, &Value::Null) && !opens_in_parts("part.prn", &scaled, &Value::Null));
+    assert!(opens_in_parts("part.plt", b"SI0.2,0.3;SP1;PD1016,0;", &Value::Null));
+    assert!(!opens_in_parts("art.vectorcraft", b"IN;SP1;PD1016,0;", &Value::Null));
+    assert!(!opens_in_parts("graph.plt", b"set terminal png\n", &Value::Null));
+    let dir = TempDir::new("reader-prolog");
+    for (rest, opens) in [("SP1;PD1016,0;", true), ("Hello, world;", false)] {
+        let path = dir.join("part.prn");
+        std::fs::write(&path, [&long, rest.as_bytes()].concat()).unwrap();
+        let opened = Session::new().execute("document.open", &json!({"path": path.to_string_lossy()}));
+        assert_eq!(opened.is_ok(), opens, "{rest}: {opened:?}");
+    }
+}
+
+#[test]
+fn a_canceled_plot_read_reports_cancellation_during_format_check_or_playback() {
+    use vectorcraft_cad::hpgl::{ReadError, head_tells_hpgl, import_file};
+
+    let (_plot_dir, plot) = plot_file(1 << 20);
+    let dir = TempDir::new("reader-canceled-prolog");
+    let prolog = dir.join("part.plt");
+    let bytes = format!("\x1b%-12345X@PJL COMMENT {}\n@PJL ENTER LANGUAGE=HPGL2\nIN;SP1;PD1016,0;", "x".repeat(HEAD));
+    std::fs::write(&prolog, bytes).unwrap();
+
+    let token = CancelToken::new();
+    token.cancel();
+    for (path, told) in [(std::path::Path::new(&plot), true), (prolog.as_path(), false)] {
+        let file = OpenFile::open(path).unwrap();
+        assert_eq!(head_tells_hpgl(file.head()), told);
+        let read = scope(&token, None, || import_file(Source::File(&file)));
+        assert!(matches!(read, Err(ReadError::Source(SourceError::Cancelled))), "{:?}", read.err());
+    }
+}
+
 /// A file that changes or goes while it is read opens nothing, and says why.
 #[test]
 fn a_file_that_changes_while_it_opens_opens_no_document() {
     type Change = fn(&str);
-    let changes: [Change; 2] =
-        [|p| std::fs::File::options().write(true).open(p).unwrap().set_len(1 << 20).unwrap(), |p| std::fs::remove_file(p).unwrap()];
-    for change in changes {
-        let (_dir, path) = native_file("art.vectorcraft", 3 << 20);
+    type Make = fn() -> (TempDir, String);
+    let shorten: Change = |p| std::fs::File::options().write(true).open(p).unwrap().set_len(1 << 20).unwrap();
+    let remove: Change = |p| std::fs::remove_file(p).unwrap();
+    let native: Make = || native_file("art.vectorcraft", 3 << 20);
+    let plot: Make = || plot_file(3 << 20);
+    for (make, change) in [(native, shorten), (native, remove), (plot, shorten), (plot, remove)] {
+        let (_dir, path) = make();
         let changed = std::cell::Cell::new(false);
         let at = path.clone();
         let sink: ProgressSink = std::rc::Rc::new(move |_, _, what| {

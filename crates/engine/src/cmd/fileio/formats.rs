@@ -627,7 +627,7 @@ pub const FORMATS: &[Format] = &[
         write: true,
         raster: false,
         options: hpgl::OPTIONS,
-        reader: Reader::WholeFile,
+        reader: Reader::Source(hpgl::read),
     },
     Format {
         id: "tga",
