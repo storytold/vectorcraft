@@ -207,7 +207,7 @@ use graph::Graph;
 pub(crate) use graph::{GraphLabels, settle_label_styles};
 #[cfg(test)]
 pub(crate) use legacy_object::{LEGACY_MASK_LEFT_OUT, LEGACY_TEXT_LEFT_OUT, legacy_data_lines};
-pub(crate) use legacy_text::NESTED_MASK_LEFT_OUT;
+pub(crate) use legacy_text::{NESTED_MASK_LEFT_OUT, PATHS_MASK_LEFT_OUT, TYPE_MASK_LEFT_OUT};
 #[cfg(test)]
 pub(crate) use on_path::on_path_measured;
 #[cfg(test)]
@@ -977,6 +977,9 @@ struct Reader<'a> {
     /// The objects in the tiles of placed PDFs' patterns that the document takes, by their ids
     /// ([`Self::finish`]).
     foreign_tiles: HashMap<NodeId, profile::ForeignColors>,
+    /// The notes of an opacity mask's art while its block ends ([`Self::end_mask`]): its frame is closed, and its
+    /// dictionary, which says whether the mask is enabled, is still open. `None` at any other time.
+    closed_mask_notes: Option<Vec<&'static str>>,
     gradients: HashMap<String, Gradient>,
     /// The names the gradients and patterns get in the document, by their names in the file.
     global_names: ShownNames,
@@ -1638,6 +1641,7 @@ impl<'a> Reader<'a> {
             rgb_rasters: HashSet::new(),
             foreign_groups: HashMap::new(),
             foreign_tiles: HashMap::new(),
+            closed_mask_notes: None,
             gradients: HashMap::new(),
             global_names: ShownNames::default(),
             gradient_def: None,

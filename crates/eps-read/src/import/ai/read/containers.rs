@@ -1,7 +1,7 @@
 use super::directives::{holds_text_slot, masks_with_text_slot, pair_ids};
 use super::document::{BindingRef, holds_wrap_object, is_wrap_object, slot_frame, slot_of};
 use super::legacy_object::{LEGACY_MASK_LEFT_OUT, LEGACY_TEXT, holds_art, is_legacy_text, last_kept, only_kept};
-use super::legacy_text::{MASK_NOT_CLIPPED, NESTED_MASK_LEFT_OUT, PATHS_MASK_LEFT_OUT, is_painted};
+use super::legacy_text::{MASK_NOT_CLIPPED, NESTED_MASK_LEFT_OUT, PATHS_MASK_LEFT_OUT, TYPE_MASK_LEFT_OUT, is_painted};
 use super::masks::{copy_weight, fill_weight, weight_with_looks};
 use super::ops::{check_left_for, keep_contents, paints_apart, path_rule, show_look_members, take_attributes, takes_room};
 use super::profile::{Foreign, ForeignColors};
@@ -339,10 +339,10 @@ impl<'a> Reader<'a> {
     }
 
     /// Type used as a mask doesn't clip: a warning. It counts as [`Self::skipped`], hidden or not, since
-    /// what it would clip shows whole.
+    /// what it would clip shows whole. In the art of an opacity mask, only an enabled mask gives the warning.
     pub(super) fn type_unclipped(&mut self) {
         self.skipped += 1;
-        self.warn(MASK_NOT_CLIPPED);
+        self.warn_once_shown(MASK_NOT_CLIPPED);
     }
 
     /// Count the embedded image that nothing ended, if there is one, as [`Self::skipped`] and
@@ -1047,6 +1047,8 @@ impl<'a> Reader<'a> {
                 continue;
             }
             after_paths |= painted;
+            // Below, its type and paths go out of the groups that non-native art is known by.
+            self.note_ungrouped(std::slice::from_ref(&k));
             let fill_count = beside.own_fills.len();
             let mut paint = self.paint_apart(&mut k, &mut beside.own_fills)?;
             // The last path that paints sets the fill rule ([`Self::end_compound`]), including when its fill paints apart.
@@ -2209,16 +2211,22 @@ impl<'a> Reader<'a> {
         slots
     }
 
-    /// Note each object that [`ungrouped`] takes out of a group of non-native art in `kids` as such art
-    /// itself, since the group it is known by goes.
+    /// Note each object that [`ungrouped`] or [`take_type`] takes out of a group of non-native art in `kids`
+    /// as such art itself, since the group it is known by goes, and so the opacity mask's art of a group in
+    /// it, as [`take_type`] keeps such a group for its type.
     fn note_ungrouped(&mut self, kids: &[Node]) {
         fn note(n: &Node, held: Option<&ForeignColors>, known: &mut HashMap<NodeId, Foreign>) {
             let own = match known.get(&n.id) {
                 Some(Foreign::Members(colors)) => Some(colors.clone()),
                 _ => None,
             };
+            // The opacity mask of the group the art came in as is the file's own.
+            let inner = own.is_none();
             let held = own.as_ref().or(held);
             if let NodeKind::Group { children, clip: false } = &n.kind {
+                if let (true, Some(colors), Some(mask)) = (inner, held, &n.extras().mask) {
+                    known.insert(mask.art.id, Foreign::Whole(colors.clone()));
+                }
                 children.iter().for_each(|c| note(c, held, known));
             } else if let Some(colors) = held {
                 known.insert(n.id, Foreign::Whole(colors.clone()));
@@ -2399,7 +2407,7 @@ impl<'a> Reader<'a> {
         let others: Vec<usize> = clips.iter().copied().filter(|&i| thread_of(i).is_none()).collect();
         // A group adds a level over its frames. The levels that other clipping paths add are checked where they nest
         // ([`Self::clip_first`]). The art of the frames' opacity masks can be too deep: the document leaves the mask out
-        // and the letters still clip.
+        // and the letters still clip, with a warning where the type is painted ([`Self::unclip_deep_linked_type`]).
         if at + 2 > vectorcraft_doc::MAX_DEPTH {
             self.type_unclipped();
             return (kids, others);
@@ -2441,7 +2449,8 @@ impl<'a> Reader<'a> {
 
     /// Take apart the groups of linked type used as a mask that are too deep for the document after all, for a mask over
     /// several layers or an outer clipping path added a level around them since [`Self::group_linked_type`]: their type
-    /// doesn't clip, with a warning. An error past the limit of objects.
+    /// doesn't clip, with a warning. Another one when painted frames keep an opacity mask whose art is too deep, which the
+    /// document leaves out. An error past the limit of objects.
     pub(super) fn unclip_deep_linked_type(&mut self) -> Result<(), String> {
         if self.linked_clips.is_empty() {
             return Ok(());
@@ -2453,6 +2462,11 @@ impl<'a> Reader<'a> {
         }
         if any {
             self.type_unclipped();
+        }
+        let mut depths = HashMap::new();
+        if self.doc.layers.iter().any(|layer| loses_type_mask(layer, 1, &self.linked_clips, &mut depths)) {
+            self.skipped += 1;
+            self.warn(TYPE_MASK_LEFT_OUT);
         }
         self.count_copies(copies)
     }
@@ -3148,9 +3162,11 @@ impl<'a> Reader<'a> {
     pub(super) fn end_mask(&mut self) -> Result<(), String> {
         self.end_path_quietly();
         let mut f = self.close("X+", |k| matches!(k, Kind::Mask))?;
+        self.closed_mask_notes = Some(f.notes);
         self.take_wraparound_looks(&mut f.children, &mut f.clips)?;
         // The mask's art is one level under the object it masks.
         let (children, clip) = self.clip_first(f.children, &f.clips, false, self.nesting() + 2)?;
+        let notes = self.closed_mask_notes.take().unwrap_or_default();
         // One shown object is the art itself. A hidden object or a guide stays in a group: the canvas draws the art's root
         // whether it is shown or not and whether guides show, and a group doesn't draw a hidden member or a left-out guide.
         let art = match children.as_slice() {
@@ -3187,7 +3203,7 @@ impl<'a> Reader<'a> {
         if o.art.replace(art).is_some() {
             return Err("a mask has more than one art block".into());
         }
-        (o.unread, o.notes) = (f.unread, f.notes);
+        (o.unread, o.notes) = (f.unread, notes);
         o.partly_read = partly_read;
         // It counts for the groups around the mask's object once the mask is known to be enabled.
         o.skipped = self.skipped - f.skipped;
@@ -3398,6 +3414,16 @@ impl<'a> Reader<'a> {
         }
     }
 
+    /// [`Self::reid`] for `art` read as a document of its own. Its ids can be those of objects read here, which are other
+    /// ones: it takes nothing that is known of those ([`Reader::foreign_groups`]).
+    pub(super) fn reid_imported(&mut self, art: &mut [Node]) {
+        let known = std::mem::take(&mut self.foreign_groups);
+        for n in art {
+            self.reid(n);
+        }
+        self.foreign_groups = known;
+    }
+
     /// Mark omitted art in a definition that needs complete artwork.
     pub(super) fn definition_art_left_out(&mut self, what: &str, hidden: bool) -> bool {
         if self.symbol.is_some() {
@@ -3436,11 +3462,13 @@ impl<'a> Reader<'a> {
     }
 
     /// Give the warning `note` about art just read. In an opacity mask's art it stays with the mask, until its
-    /// dictionary says whether the mask is enabled: a disabled one shapes nothing that shows.
+    /// dictionary says whether the mask is enabled: a disabled one shapes nothing that shows. That includes art whose
+    /// block just ended ([`Reader::closed_mask_notes`]).
     pub(super) fn warn_once_shown(&mut self, note: &'static str) {
-        let Some(f) = self.frames.iter_mut().rev().find(|f| matches!(f.kind, Kind::Mask)) else { return self.warn(note) };
-        if !f.notes.contains(&note) {
-            f.notes.push(note);
+        let open = self.frames.iter_mut().rev().find(|f| matches!(f.kind, Kind::Mask)).map(|f| &mut f.notes);
+        let Some(notes) = self.closed_mask_notes.as_mut().or(open) else { return self.warn(note) };
+        if !notes.contains(&note) {
+            notes.push(note);
         }
     }
 
@@ -5337,6 +5365,20 @@ fn holds_frames(n: &Node, linked: &HashMap<NodeId, NodeId>) -> bool {
     n.children().and_then(|c| c.first()).is_some_and(|frame| linked.contains_key(&frame.id))
 }
 
+/// Does `n`, at depth `level`, hold a painted frame of linked type used as a mask, or the group of such frames, with an
+/// enabled opacity mask whose art is too deep for the document, which leaves the mask out? `linked`: the frames of such type.
+/// `depths`: the levels of each mask's art measured so far, which the frames share.
+fn loses_type_mask(n: &Node, level: usize, linked: &HashMap<NodeId, NodeId>, depths: &mut HashMap<*const Node, usize>) -> bool {
+    let painted = (linked.contains_key(&n.id) && is_painted(n)) || (n.extras().clip_pieces && holds_frames(n, linked));
+    if painted
+        && let Some(mask) = n.extras().mask.as_ref().filter(|m| !m.disabled)
+        && level + *depths.entry(Arc::as_ptr(&mask.art)).or_insert_with(|| depth(&mask.art)) > vectorcraft_doc::MAX_DEPTH
+    {
+        return true;
+    }
+    n.children().into_iter().flatten().any(|c| loses_type_mask(c, level + 1, linked, depths))
+}
+
 /// Is a group of a linked text object's frames ([`holds_frames`]) a member of `n`, a clipping path?
 fn holds_linked_group(n: &Node, linked: &HashMap<NodeId, NodeId>) -> bool {
     n.children().is_some_and(|parts| parts.iter().any(|c| holds_frames(c, linked)))
@@ -6845,6 +6887,45 @@ mod tests {
             assert!(matches!(reader.foreign_groups.get(&path.id), Some(Foreign::Whole(None))), "{n:?}");
         }
         assert_ne!(clip.id, fill.id);
+    }
+
+    /// Type and paths of non-native art in a compound path go out of the group they came in as. Each is then known as such
+    /// art itself, and so is the art of an opacity mask that a group in it keeps for its type.
+    #[test]
+    fn non_native_type_beside_paths_is_known_as_such_art() {
+        let mut reader = Reader::new(&[]);
+        let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
+        let ids: [NodeId; 7] = std::array::from_fn(|_| reader.doc.alloc_id());
+        let [text, path, masked_text, mask, masked_group, wrapper, own_mask] = ids;
+        let type_of = |id| {
+            let text = vectorcraft_doc::TextObject::point(Point::ZERO, "Hi", vectorcraft_doc::CharStyle::default());
+            Node::new(id, NodeKind::Text(Box::new(text)))
+        };
+        let mask_of = |id| Some(Box::new(vectorcraft_doc::OpacityMask::new(Node::path(id, square.clone(), Default::default()), true)));
+        let inner = Node::group(masked_group, vec![Arc::new(type_of(masked_text))]).with_mask(mask_of(mask));
+        let members = vec![Arc::new(inner), Arc::new(type_of(text)), Arc::new(Node::path(path, square.clone(), Default::default()))];
+        let group = Node::group(wrapper, members).with_mask(mask_of(own_mask));
+        reader.foreign_groups.insert(wrapper, Foreign::Members(None));
+        let (paths, _) = reader.beside_paths(vec![group], false).unwrap();
+        assert_eq!(paths.iter().map(|n| n.id).collect::<Vec<_>>(), [path]);
+        let whole = ids.map(|id| matches!(reader.foreign_groups.get(&id), Some(Foreign::Whole(None))));
+        assert_eq!(whole, [true, true, true, true, false, false, false]);
+    }
+
+    /// A placed PDF is read as a document of its own, whose ids can be those of non-native art read before it: it doesn't
+    /// take what is known of that art. A copy of art read here does.
+    #[test]
+    fn a_placed_pdf_takes_nothing_known_of_the_art_with_its_ids() {
+        let mut reader = Reader::new(&[]);
+        let known = reader.doc.alloc_id();
+        reader.foreign_groups.insert(known, Foreign::Members(None));
+        let mut art = [Node::group(known, vec![])];
+        reader.reid_imported(&mut art);
+        assert_ne!(art[0].id, known);
+        assert_eq!(reader.foreign_groups.keys().copied().collect::<Vec<_>>(), [known]);
+        let mut copy = Node::group(known, vec![]);
+        reader.reid(&mut copy);
+        assert!(matches!(reader.foreign_groups.get(&copy.id), Some(Foreign::Members(None))));
     }
 
     /// A path taken out of a nested compound path is painted as that is, so its paint is non-native art's
