@@ -11,7 +11,7 @@ use craft_geom::{Affine, Point, Rect, Vec2};
 use craft_texture::relief::SurfaceOffsets;
 use serde::{Deserialize, Serialize};
 
-use crate::live::{EnvelopeKind, EnvelopeOptions, H_DOWN, H_LEFT, H_RIGHT, H_UP, envelope_bounds, smooth_handles};
+use crate::live::{EnvelopeKind, EnvelopeOptions, GradientMesh, H_DOWN, H_LEFT, H_RIGHT, H_UP, envelope_bounds, envelope_grid, smooth_handles};
 use crate::{CanvasKind, Node, NodeKind};
 
 /// How far past the photo's edges a corner of the surface may lie, as a share of the photo.
@@ -82,6 +82,54 @@ pub struct Relief {
     pub offsets: SurfaceOffsets,
     /// How far the artwork follows it, 0 to 100.
     pub strength: f64,
+    /// The photo it was read from, when the mockup's photo is now a crop of that one.
+    pub uncropped: Option<Uncropped>,
+}
+
+/// The photo that a [`Relief`] was read from, seen from the crop of it that the mockup shows now.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Uncropped {
+    /// Maps shares of the crop's width and height to shares of the whole photo's.
+    pub map: Affine,
+    /// The whole photo's width over its height, in pixels.
+    pub aspect: f64,
+}
+
+impl Uncropped {
+    fn check(&self) -> Result<(), &'static str> {
+        let turns = self.map.determinant();
+        if self.map.is_finite() && turns.is_finite() && turns != 0.0 && self.aspect.is_finite() && self.aspect > 0.0 {
+            return Ok(());
+        }
+        Err("the relief's place on the photo must be made of numbers and have an area")
+    }
+}
+
+/// A [`Relief`] on the mockup's photo, in shares of the photo's width and height.
+struct Shift<'a> {
+    offsets: &'a SurfaceOffsets,
+    /// How far an offset of 1 moves the artwork, as shares of the width and height of the photo the
+    /// offsets were read from.
+    scale: [f64; 2],
+    /// From the mockup's photo to that one, and back.
+    map: Affine,
+    back: Affine,
+}
+
+impl Shift<'_> {
+    /// Where the flat artwork's point `p` lands.
+    fn place(&self, p: Point) -> Option<Point> {
+        let p = self.map * p;
+        let [x, y] = self.offsets.place(p.x, p.y, self.scale)?;
+        Some(self.back * Point::new(x, y))
+    }
+
+    /// The flat artwork's point that lands at `p`: the reverse of [`Self::place`].
+    fn lift(&self, p: Point) -> Point {
+        let p = self.map * p;
+        let [x, y] = self.offsets.sample(p.x, p.y);
+        self.back * (p + Vec2::new(x * self.scale[0], y * self.scale[1]))
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -91,12 +139,15 @@ struct ReliefWire {
     /// The x and y offset of each sample, row by row.
     offsets: Vec<f32>,
     strength: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    uncropped: Option<Uncropped>,
 }
 
 impl Serialize for Relief {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         let offsets = self.offsets.offsets().iter().flatten().copied().collect();
-        ReliefWire { columns: self.offsets.width(), rows: self.offsets.height(), offsets, strength: self.strength }.serialize(s)
+        let (columns, rows) = (self.offsets.width(), self.offsets.height());
+        ReliefWire { columns, rows, offsets, strength: self.strength, uncropped: self.uncropped }.serialize(s)
     }
 }
 
@@ -109,7 +160,7 @@ impl<'de> Deserialize<'de> for Relief {
             return Err(D::Error::custom("a mockup's relief needs an x and a y offset for each sample"));
         }
         let offsets = SurfaceOffsets::new(wire.columns, wire.rows, pairs.to_vec()).map_err(D::Error::custom)?;
-        Ok(Self { offsets, strength: wire.strength })
+        Ok(Self { offsets, strength: wire.strength, uncropped: wire.uncropped })
     }
 }
 
@@ -136,6 +187,14 @@ pub struct MockupSpec {
 pub(crate) fn from_file<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Box<MockupSpec>>, D::Error> {
     let value = serde_json::Value::deserialize(d)?;
     Ok(serde_json::from_value::<MockupSpec>(value).ok().filter(|m| m.check().is_ok()).map(Box::new))
+}
+
+/// Makes a mockup read from a file plain art when its surface gives no mesh on its photo, as one past
+/// the vanishing line does. It keeps the artwork as the file draws it, and the photo can be moved.
+pub(crate) fn drop_unusable(node: &mut Node) {
+    if parts(node).is_some_and(|(image, _, spec)| spec.envelope(image).is_err()) {
+        node.extras_mut().mockup = None;
+    }
 }
 
 /// How far a bend of 1 moves the point at `t` along the other axis: nothing at the corners, half
@@ -166,6 +225,9 @@ impl MockupSpec {
         if self.relief.as_ref().is_some_and(|r| !(0.0..=100.0).contains(&r.strength)) {
             return Err("the relief strength must be 0 to 100");
         }
+        if let Some(uncropped) = self.relief.as_ref().and_then(|r| r.uncropped) {
+            uncropped.check()?;
+        }
         if !self.aspect.is_finite() || self.aspect <= 0.0 {
             return Err("the surface's proportions must be a positive number");
         }
@@ -186,36 +248,51 @@ impl MockupSpec {
         Self { aspect, ..self }
     }
 
-    /// The relief's offsets and how far an offset of 1 moves the artwork on a photo of `w` × `h`
-    /// pixels, as shares of its width and height.
-    fn relief_on(&self, w: f64, h: f64) -> Option<(&SurfaceOffsets, [f64; 2])> {
+    /// This surface for `cut`, an image that shows a part of `photo`, the mockup's photo, in place on
+    /// the page: the surface and its relief stay where they are there. Neither image is distorted.
+    /// `None` when one of them has no area.
+    pub fn cropped(&self, photo: &Node, cut: &Node) -> Option<Self> {
+        let NodeKind::Image(im) = &photo.kind else { return None };
+        let whole_share = |x: f64, y: f64| photo_share(photo, on_page(cut, Point::new(x, y))?);
+        let mut spec = self.clone();
+        for corner in &mut spec.corners {
+            *corner = photo_share(cut, on_page(photo, *corner)?)?;
+        }
+        if let Some(relief) = &mut spec.relief {
+            let (o, x, y) = (whole_share(0.0, 0.0)?, whole_share(1.0, 0.0)?, whole_share(0.0, 1.0)?);
+            let map = Affine::new([x.x - o.x, x.y - o.y, y.x - o.x, y.y - o.y, o.x, o.y]);
+            relief.uncropped = Some(match relief.uncropped {
+                Some(first) => Uncropped { map: first.map * map, ..first },
+                None => Uncropped { map, aspect: f64::from(im.width) / f64::from(im.height) },
+            });
+        }
+        Some(spec)
+    }
+
+    /// How the relief moves the artwork on a photo of `w` × `h` pixels.
+    fn relief_on(&self, w: f64, h: f64) -> Option<Shift<'_>> {
         let relief = self.relief.as_ref()?;
+        let (map, (w, h)) = relief.uncropped.map_or((Affine::IDENTITY, (w, h)), |u| (u.map, (u.aspect, 1.0)));
         let reach = RELIEF_SHARE * relief.strength / 100.0 * w.min(h);
-        Some((&relief.offsets, [reach / w, reach / h]))
+        Some(Shift { offsets: &relief.offsets, scale: [reach / w, reach / h], map, back: map.inverse() })
     }
 
     /// Where the middle of the artwork is drawn, with the surface's relief.
     pub fn center(&self, image: &Node) -> Option<Point> {
         let NodeKind::Image(im) = &image.kind else { return None };
-        let (w, h) = (f64::from(im.width), f64::from(im.height));
-        let mut p = self.flat(Point::new(self.placement.x, self.placement.y))?;
-        if let Some((offsets, scale)) = self.relief_on(w, h) {
-            let [x, y] = offsets.place(p.x, p.y, scale)?;
-            p = Point::new(x, y);
+        let p = self.flat(Point::new(self.placement.x, self.placement.y))?;
+        match self.relief_on(f64::from(im.width), f64::from(im.height)) {
+            Some(relief) => on_page(image, relief.place(p)?),
+            None => on_page(image, p),
         }
-        image.image_map()?.apply(Point::new(p.x * w, p.y * h))
     }
 
     /// The point of the surface that [`Self::center`] draws at the document's point `p` when the
     /// middle of the artwork lies on it.
     pub fn center_at(&self, image: &Node, p: Point) -> Option<Point> {
         let NodeKind::Image(im) = &image.kind else { return None };
-        let mut q = photo_share(image, p)?;
-        if let Some((offsets, scale)) = self.relief_on(f64::from(im.width), f64::from(im.height)) {
-            let [x, y] = offsets.sample(q.x, q.y);
-            q += Vec2::new(x * scale[0], y * scale[1]);
-        }
-        self.flat_reverse(q)
+        let q = photo_share(image, p)?;
+        self.flat_reverse(self.relief_on(f64::from(im.width), f64::from(im.height)).map_or(q, |relief| relief.lift(q)))
     }
 
     /// The point of the photo, as shares of its size, at `uv` of the surface without its relief.
@@ -227,9 +304,7 @@ impl MockupSpec {
 
     /// Where `uv` of the surface, without its relief, is in the document. `image` is the mockup's photo.
     pub fn photo_point(&self, image: &Node, uv: Point) -> Option<Point> {
-        let NodeKind::Image(im) = &image.kind else { return None };
-        let p = self.flat(uv)?;
-        image.image_map()?.apply(Point::new(p.x * f64::from(im.width), p.y * f64::from(im.height)))
+        on_page(image, self.flat(uv)?)
     }
 
     /// The reverse of [`Self::flat`].
@@ -259,9 +334,8 @@ impl MockupSpec {
             // Turned in the surface's own proportions, so the artwork keeps its angles.
             let arm = turn * Point::new((s - 0.5) * place.width * aspect, (t - 0.5) * place.height);
             let mut p = self.flat(Point::new(place.x + arm.x / aspect, place.y + arm.y)).ok_or(VANISHED)?;
-            if let Some((offsets, scale)) = relief {
-                let [x, y] = offsets.place(p.x, p.y, scale).ok_or(FOLDED)?;
-                p = Point::new(x, y);
+            if let Some(relief) = &relief {
+                p = relief.place(p).ok_or(FOLDED)?;
             }
             map.apply(Point::new(p.x * w, p.y * h)).filter(|p| p.is_finite()).ok_or(VANISHED)
         };
@@ -276,6 +350,9 @@ impl MockupSpec {
             return Err(FOLDED);
         }
         let handles = short_handles(cells, &points);
+        if envelope_grid(cells, cells, &points, &handles).is_none_or(|mesh| patches_fold(&mesh)) {
+            return Err(FOLDED);
+        }
         Ok(EnvelopeKind::Mesh { rows: cells, cols: cells, points, handles })
     }
 
@@ -322,6 +399,13 @@ fn short_handles(cells: u32, points: &[Point]) -> Vec<[Vec2; 4]> {
     if long { handles } else { vec![] }
 }
 
+/// The document's point at `share` of the width and height of the photo `image`: the reverse of
+/// [`photo_share`].
+fn on_page(image: &Node, share: Point) -> Option<Point> {
+    let NodeKind::Image(im) = &image.kind else { return None };
+    image.image_map()?.apply(Point::new(share.x * f64::from(im.width), share.y * f64::from(im.height)))
+}
+
 /// The document's point `p` as a share of the width and height of the photo `image`.
 pub fn photo_share(image: &Node, p: Point) -> Option<Point> {
     let NodeKind::Image(im) = &image.kind else { return None };
@@ -340,20 +424,36 @@ pub fn corners_under(image: &Node, art: Rect) -> Option<[Point; 4]> {
     crate::image_quad::check(&corners).is_ok().then_some(corners)
 }
 
+/// Whether one of `turns`, areas with a sign for the way round, goes the other way round from the
+/// first, or is no area.
+fn turns_over(mut turns: impl Iterator<Item = f64>) -> bool {
+    let mut first = 0.0;
+    turns.any(|turn| {
+        if first == 0.0 {
+            first = turn.signum();
+        }
+        turn == 0.0 || !turn.is_finite() || turn.signum() != first
+    })
+}
+
 /// Whether some cell of a grid of `cells` × `cells` turns the other way round from the first, or
 /// has no area.
 fn folds(cells: usize, points: &[Point]) -> bool {
     let width = cells + 1;
-    let mut first = 0.0;
-    (0..cells).flat_map(|row| (0..cells).map(move |col| row * width + col)).any(|i| {
+    let corners = (0..cells).flat_map(|row| (0..cells).map(move |col| row * width + col));
+    turns_over(corners.flat_map(|i| {
         let [a, b, c, d] = [i, i + 1, i + width, i + width + 1].map(|i| points[i]);
-        [(b - a).cross(c - a), (d - b).cross(c - b)].into_iter().any(|turn| {
-            if first == 0.0 {
-                first = turn.signum();
-            }
-            turn == 0.0 || !turn.is_finite() || turn.signum() != first
-        })
-    })
+        [(b - a).cross(c - a), (d - b).cross(c - b)]
+    }))
+}
+
+/// [`folds`] for the curved patches of `mesh`, which can turn over between points that do not. Each
+/// patch is measured at its corners and at places between them.
+fn patches_fold(mesh: &GradientMesh) -> bool {
+    const PLACES: [f64; 5] = [0.0, 0.25, 0.5, 0.75, 1.0];
+    let places = || PLACES.into_iter().flat_map(|v| PLACES.map(|u| (u, v)));
+    let patches = (0..mesh.rows as usize).flat_map(|r| (0..mesh.cols as usize).map(move |c| (r, c)));
+    turns_over(patches.flat_map(|(r, c)| places().map(move |(u, v)| mesh.turn_at((r, c), u, v))))
 }
 
 /// The photo, the envelope around the artwork and the surface of the mockup `node`. `None` for any
@@ -369,6 +469,8 @@ pub fn parts(node: &Node) -> Option<(&Node, &Node, &MockupSpec)> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
     use crate::{ImageObject, NodeId};
     use craft_geom::Affine;
@@ -440,7 +542,7 @@ mod tests {
     fn the_middle_of_the_artwork_is_found_both_ways() {
         let image = photo();
         let offsets = SurfaceOffsets::new(2, 2, vec![[0.3, -0.1], [0.1, 0.2], [0.2, 0.0], [0.4, 0.3]]).unwrap();
-        for relief in [None, Some(Relief { offsets, strength: 60.0 })] {
+        for relief in [None, Some(Relief { offsets, strength: 60.0, uncropped: None })] {
             for uv in [Point::new(0.1, 0.9), Point::new(0.5, 0.5), Point::new(0.8, 0.2)] {
                 let placement = Placement { x: uv.x, y: uv.y, width: 0.1, height: 0.1, rotation: 0.0 };
                 let spec = MockupSpec { bend: [0.5, -0.3], relief: relief.clone(), placement, ..spec() };
@@ -469,7 +571,7 @@ mod tests {
     #[test]
     fn relief_moves_the_artwork_against_its_offsets() {
         let offsets = SurfaceOffsets::new(2, 2, vec![[0.3, 0.0]; 4]).unwrap();
-        let with = |strength| MockupSpec { relief: Some(Relief { offsets: offsets.clone(), strength }), ..spec() };
+        let with = |strength| MockupSpec { relief: Some(Relief { offsets: offsets.clone(), strength, uncropped: None }), ..spec() };
         let (flat, half, full) = (mesh(&with(0.0)).1, mesh(&with(50.0)).1, mesh(&with(100.0)).1);
         for ((flat, half), full) in flat.iter().zip(&half).zip(&full) {
             assert!(full.x < half.x && half.x < flat.x && (full.y - flat.y).abs() < 1e-9);
@@ -483,13 +585,17 @@ mod tests {
         crossed.swap(0, 1);
         let far = [Point::new(-5.0, 0.0), CORNERS[1], CORNERS[2], CORNERS[3]];
         let offsets = SurfaceOffsets::new(1, 1, vec![[0.0; 2]]).unwrap();
+        let cropped = |map, aspect| Some(Relief { offsets: offsets.clone(), strength: 50.0, uncropped: Some(Uncropped { map, aspect }) });
         for bad in [
+            MockupSpec { relief: cropped(Affine::scale(0.0), 1.0), ..spec() },
+            MockupSpec { relief: cropped(Affine::translate((f64::NAN, 0.0)), 1.0), ..spec() },
+            MockupSpec { relief: cropped(Affine::IDENTITY, 0.0), ..spec() },
             MockupSpec { corners: crossed, ..spec() },
             MockupSpec { corners: far, ..spec() },
             MockupSpec { bend: [f64::NAN, 0.0], ..spec() },
             MockupSpec { bend: [0.0, 1.5], ..spec() },
             MockupSpec { aspect: 0.0, ..spec() },
-            MockupSpec { relief: Some(Relief { offsets, strength: 101.0 }), ..spec() },
+            MockupSpec { relief: Some(Relief { offsets: offsets.clone(), strength: 101.0, uncropped: None }), ..spec() },
             MockupSpec { placement: Placement { width: 0.0, ..place }, ..spec() },
             MockupSpec { placement: Placement { rotation: f64::INFINITY, ..place }, ..spec() },
         ] {
@@ -540,6 +646,50 @@ mod tests {
         assert!(folds(4, &points));
     }
 
+    /// Points that do not turn over can have curves between them that do.
+    #[test]
+    fn a_curved_patch_that_folds_is_refused() {
+        let corners = [Point::new(0.0, 0.0), Point::new(1.0, 0.0), Point::new(1.0, 1.0), Point::new(0.0, 1.0)];
+        let placement = Placement {
+            x: -1.798486422419689,
+            y: 2.217470205524144,
+            width: 1.1611410524021626,
+            height: 0.12853122851049592,
+            rotation: 2.4789641486730716,
+        };
+        let flat = MockupSpec { corners, aspect: 1.0, bend: [0.0; 2], relief: None, placement };
+        assert_eq!(mesh(&flat).1.len(), 81);
+        let bent = MockupSpec { bend: [-0.9880422336003603, -0.7468409730466028], ..flat };
+        assert_eq!(bent.envelope(&photo()).err(), Some(FOLDED));
+    }
+
+    /// A file's surface that passes the checks of its values and still has no mesh on its photo.
+    #[test]
+    fn a_surface_without_a_mesh_opens_as_plain_art() {
+        let opened = |surface: MockupSpec| {
+            let art = Node::path(NodeId(2), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 50.0)), crate::Appearance::default_art());
+            let envelope = NodeKind::Envelope {
+                content: vec![Arc::new(art)],
+                kind: Box::new(spec().envelope(&photo()).unwrap()),
+                fidelity: crate::live::default_fidelity(),
+                editing: false,
+                options: EnvelopeOptions::NEW,
+                frame: Box::new(Affine::IDENTITY),
+            };
+            let mut group = Node::group(NodeId(4), vec![Arc::new(photo()), Arc::new(Node::new(NodeId(3), envelope))]);
+            group.extras_mut().mockup = Some(Box::new(surface));
+            Node::from_value(serde_json::to_value(&group).unwrap()).unwrap()
+        };
+        assert_eq!(opened(spec()).extras().mockup.as_deref(), Some(&spec()));
+        // The middle row of the mesh is on the surface's vanishing line.
+        let corners = [Point::new(0.0, 0.0), Point::new(1.0, 0.0), Point::new(0.5, 1.0), Point::new(0.0, 1.0)];
+        let vanished = MockupSpec { corners, aspect: 1.0, bend: [0.0; 2], relief: None, placement: Placement { y: -1.0, ..Placement::FULL } };
+        assert_eq!((vanished.check(), vanished.envelope(&photo()).err()), (Ok(()), Some(VANISHED)));
+        let group = opened(vanished);
+        assert_eq!(group.extras().mockup, None);
+        assert_eq!(group.children().map(|c| c.iter().map(|n| n.id).collect()), Some(vec![NodeId(1), NodeId(3)]));
+    }
+
     #[test]
     fn artwork_keeps_its_proportions_when_it_is_fitted() {
         for (art, surface) in [(2.0, 1.0), (0.5, 1.0), (1.0, 3.0), (4.0, 0.5)] {
@@ -562,7 +712,8 @@ mod tests {
     #[test]
     fn a_surface_is_saved_and_checked_on_reading() {
         let offsets = SurfaceOffsets::new(2, 1, vec![[0.25, -0.125], [0.0, 0.5]]).unwrap();
-        let spec = MockupSpec { bend: [0.25, 0.0], relief: Some(Relief { offsets, strength: 40.0 }), ..spec() };
+        let uncropped = Some(Uncropped { map: Affine::new([0.5, 0.0, 0.0, 0.25, 0.125, 0.5]), aspect: 1.5 });
+        let spec = MockupSpec { bend: [0.25, 0.0], relief: Some(Relief { offsets, strength: 40.0, uncropped }), ..spec() };
         let json = serde_json::to_value(&spec).unwrap();
         assert_eq!(serde_json::from_value::<MockupSpec>(json.clone()).unwrap(), spec);
         for offsets in [serde_json::json!([0.1, 0.2, 0.3]), serde_json::json!([0.1, 0.2]), serde_json::json!([0.1, 0.2, 0.3, 9.0])] {

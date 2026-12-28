@@ -27,7 +27,8 @@ const FILLED_AT_ONCE: usize = 1 << 20;
 /// A part of fewer pixels of the copy is one piece: at any Edge Simplicity its pieces are too small.
 const SMALLEST: usize = 25;
 
-/// The maximum total area of part boxes, in multiples of the copy's area. Larger totals use one trace.
+/// The maximum total area of the boxes of the parts that are traced, in multiples of the copy's area.
+/// Larger totals use one trace.
 const MOST_TRACED: usize = 4;
 
 /// The straight colour of a pixel, each channel 0..1.
@@ -271,22 +272,31 @@ fn parts(small: &Small) -> (Vec<u32>, Vec<Part>) {
             part.paint(x..x + 1, y..y + 1);
         }
     }
-    let traced: u64 = parts.iter().map(|p| p.columns.len() as u64 * p.rows.len() as u64).sum();
+    let traced: u64 = parts.iter().filter(|p| p.flat().is_none()).map(|p| p.columns.len() as u64 * p.rows.len() as u64).sum();
     if traced > (MOST_TRACED * len) as u64 {
-        let mut all = Part::NONE;
-        for part in &parts {
-            all.cells += part.cells;
-            for (sum, value) in all.sum.iter_mut().zip(part.sum) {
-                *sum += value;
-            }
-            all.paint(part.columns.clone(), part.rows.clone());
-        }
-        for of in owner.iter_mut().filter(|of| **of != NO_PART) {
-            *of = 0;
-        }
-        parts = vec![all];
+        join_traced(&mut owner, &mut parts);
     }
     (owner, parts)
+}
+
+/// Make the parts that need a trace one part, in the place of the first of them; those of the others
+/// are left empty. Parts of one colour need no trace and stay as they are.
+fn join_traced(owner: &mut [u32], parts: &mut [Part]) {
+    let traced: Vec<bool> = parts.iter().map(|p| p.flat().is_none()).collect();
+    let Some(first) = traced.iter().position(|t| *t) else { return };
+    let mut all = Part::NONE;
+    for (part, _) in parts.iter_mut().zip(&traced).filter(|(_, traced)| **traced) {
+        let part = std::mem::replace(part, Part::NONE);
+        all.cells += part.cells;
+        for (sum, value) in all.sum.iter_mut().zip(part.sum) {
+            *sum += value;
+        }
+        all.paint(part.columns, part.rows);
+    }
+    parts[first] = all;
+    for of in owner.iter_mut().filter(|of| traced.get(**of as usize) == Some(&true)) {
+        *of = first as u32;
+    }
 }
 
 /// Cutout: the object as flat sheets of paper. Its tones, the plain mean of the three channels, fall
@@ -311,12 +321,29 @@ fn cut(px: &mut [[u8; 4]], (w, h): (usize, usize), space: &PixelSpace, (levels, 
     let lines = grid.lines(w, h);
     let small = Small::new(px, &grid, &lines, levels);
     let (owner, parts) = parts(&small);
-    for (k, part) in parts.iter().enumerate() {
+    let flats: Vec<Option<Colour>> = parts.iter().map(Part::flat).collect();
+    if flats.iter().any(Option::is_some) {
+        fill_flat(px, &grid, &lines, &owner, &flats);
+    }
+    for (k, (part, _)) in parts.iter().zip(&flats).enumerate().filter(|(_, (_, flat))| flat.is_none()) {
         fill(px, &grid, &lines, (&small, &owner, k as u32), part, &settings);
     }
 }
 
-/// Paint `part`, the `k`th, over the pixels of `px` that belong to it by `owner`.
+/// Paint the parts of one colour, `flats` by `owner`, over the pixels of `px`: all in one pass, as
+/// there can be very many of them.
+fn fill_flat(px: &mut [[u8; 4]], grid: &Grid, [columns, rows]: &[Vec<usize>; 2], owner: &[u32], flats: &[Option<Colour>]) {
+    for (row, y) in px.chunks_exact_mut(columns.len().max(1)).zip(rows) {
+        let owners = &owner[y * grid.w..][..grid.w];
+        for (p, column) in row.iter_mut().zip(columns).filter(|(p, _)| p[3] > 0) {
+            if let Some(c) = flats.get(owners[*column] as usize).copied().flatten() {
+                *p = premultiply(c, f32::from(p[3]) / 255.0);
+            }
+        }
+    }
+}
+
+/// Trace `part`, the `k`th, and paint it over the pixels of `px` that belong to it by `owner`.
 fn fill(
     px: &mut [[u8; 4]],
     grid: &Grid,
@@ -327,14 +354,13 @@ fn fill(
 ) {
     let within = |lines: &[usize], of: &Range<usize>| lines.partition_point(|v| *v < of.start)..lines.partition_point(|v| *v < of.end);
     let (across, down) = (within(columns, &part.columns), within(rows, &part.rows));
-    let flat = part.flat();
-    let paper = flat.is_none().then(|| traced(small, owner, k, part, settings).scaled(grid.cell, [grid.start.x, grid.start.y])).flatten();
-    if across.is_empty() || (flat.is_none() && paper.is_none()) {
+    if across.is_empty() {
         return;
     }
+    let Some(paper) = traced(small, owner, k, part, settings).scaled(grid.cell, [grid.start.x, grid.start.y]) else { return };
     for top in down.clone().step_by((FILLED_AT_ONCE / across.len()).max(1)) {
         let bottom = (top + (FILLED_AT_ONCE / across.len()).max(1)).min(down.end);
-        let filled = paper.as_ref().map(|p| p.render(Rect::new(across.start as i32, top as i32, across.end as i32, bottom as i32)));
+        let filled = paper.render(Rect::new(across.start as i32, top as i32, across.end as i32, bottom as i32));
         for y in top..bottom {
             let row = &mut px[y * columns.len()..][across.clone()];
             let owners = &owner[rows[y] * grid.w..][..grid.w];
@@ -342,7 +368,7 @@ fn fill(
                 if p[3] == 0 || owners[*column] != k {
                     continue;
                 }
-                if let Some(c) = flat.or_else(|| filled.as_ref()?.get((y - top) * across.len() + i).copied()) {
+                if let Some(c) = filled.get((y - top) * across.len() + i).copied() {
                     *p = premultiply(c, f32::from(p[3]) / 255.0);
                 }
             }
@@ -581,31 +607,52 @@ mod tests {
         assert!((grid.w * grid.h) as f64 <= MOST_CELLS, "{grid:?}");
     }
 
+    /// How many parts of `px`, a raster of `w` × `h` pixels a point wide, are traced.
+    fn traces(px: &[[u8; 4]], w: usize, h: usize) -> usize {
+        let grid = Grid::new(&Place::new(&space(w, h, 1.0), w, h).unwrap(), (w, h), MOST_CELLS).unwrap();
+        parts(&Small::new(px, &grid, &grid.lines(w, h), 4)).1.iter().filter(|p| p.flat().is_none()).count()
+    }
+
     /// Square rings in one another, each in the area of the next, are traced in one, and all are painted.
+    /// The one in the middle, of 12 pixels, is too small to trace and keeps its own colour of the same tone.
     #[test]
     fn many_rings_in_one_another_are_traced_together() {
         let (w, h) = (80, 80);
         let ring = |i: usize| (i % w).min(w - 1 - i % w).min(i / w).min(h - 1 - i / w);
-        let px: Vec<[u8; 4]> = (0..w * h).map(|i| if ring(i) % 2 == 0 { [90, 60, 30, 255] } else { [0; 4] }).collect();
-        let grid = Grid::new(&Place::new(&space(w, h, 1.0), w, h).unwrap(), (w, h), MOST_CELLS).unwrap();
-        assert_eq!(parts(&Small::new(&px, &grid, &grid.lines(w, h), 4)).1.len(), 1);
+        let px: Vec<[u8; 4]> = (0..w * h)
+            .map(|i| match ring(i) {
+                38 => [30, 60, 90, 255],
+                r if r.is_multiple_of(2) => [90, 60, 30, 255],
+                _ => [0; 4],
+            })
+            .collect();
+        assert_eq!(traces(&px, w, h), 1);
         assert_eq!(cut_paper(px.clone(), w, h, 1.0, DEFAULTS), px);
     }
 
+    /// Faint rings in one another, each running on from one opaque pixel, take the colour of that pixel
+    /// without a trace, however much of the picture their boxes take together.
     #[test]
-    fn flat_parts_with_overlapping_boxes_use_one_trace() {
+    fn small_parts_with_overlapping_boxes_keep_their_own_colours() {
         let (w, h) = (80, 80);
-        let colour = [0.5, 0.25, 0.125];
-        let mut small = Small { w, colour: vec![colour; w * h], covered: vec![false; w * h], painted: vec![false; w * h] };
-        // Each faint ring runs on from one covered pixel.
-        for i in 0..w * h {
-            let (x, y) = (i % w, i / w);
-            let ring = x.min(w - 1 - x).min(y).min(h - 1 - y);
-            small.painted[i] = ring.is_multiple_of(2);
-            small.covered[i] = small.painted[i] && x == ring && y == ring;
-        }
-        let (_, parts) = parts(&small);
-        assert_eq!(parts.len(), 1);
-        assert_eq!(parts[0].flat(), Some(colour));
+        // Each pixel with its ring's opaque one in red or blue, and the rest of the ring `faint`.
+        let rings = |faint: [[u8; 4]; 2]| -> Vec<[u8; 4]> {
+            (0..w * h)
+                .map(|i| {
+                    let (x, y) = (i % w, i / w);
+                    let ring = x.min(w - 1 - x).min(y).min(h - 1 - y);
+                    match (ring % 4, x == ring && y == ring) {
+                        (0, true) => [200, 40, 40, 255],
+                        (2, true) => [40, 40, 200, 255],
+                        (0, false) => faint[0],
+                        (2, false) => faint[1],
+                        _ => [0; 4],
+                    }
+                })
+                .collect()
+        };
+        let px = rings([[0, 2, 0, 2]; 2]);
+        assert_eq!(traces(&px, w, h), 0);
+        assert_eq!(cut_paper(px, w, h, 1.0, DEFAULTS), rings([[2, 0, 0, 2], [0, 0, 2, 2]]));
     }
 }

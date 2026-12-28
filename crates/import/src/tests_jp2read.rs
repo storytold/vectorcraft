@@ -133,17 +133,18 @@ fn palette_needs_one_mapping_per_column() {
     let mapped = with_header_boxes(&[pclr.clone(), cmap(&[[0, 0, 1, 0], [0, 1, 1, 1], [0, 2, 0, 0]])]);
     assert_eq!(pixels(&mapped), COLORS);
     // 1,024 rows of three 8-byte values and a 24-byte list each (49,152 bytes) pass a 40,000-byte allowance and
-    // 256 rows do not. With no decomposition levels the decoder's own records (17,064 bytes) fit in it.
-    let too_large = |mut file: Vec<u8>| {
+    // 256 rows do not. With no decomposition levels the decoder's own records (17,064 bytes) fit in it, and the
+    // first packets, which are empty, make every sample the middle one, 128.
+    let decoded = |mut file: Vec<u8>| {
         let cod = file.windows(2).position(|w| w == [0xff, 0x52]).unwrap();
         file[cod + 9] = 0;
-        super::jp2read::decode(&file, 40_000).is_err_and(|e| e.contains("too large to draw"))
+        super::jp2read::decode(&file, 40_000).map(|(image, _)| image.pixels().map(|p| p.0).collect::<Vec<_>>())
     };
     let mut long = vec![4, 0, 3, 7, 7, 7];
     long.extend([0; 3 * 1024]);
     let columns = cmap(&[[0, 0, 1, 0], [0, 1, 1, 1], [0, 2, 1, 2]]);
-    assert!(too_large(with_header_boxes(&[boxed(b"pclr", &long), columns.clone()])));
-    assert!(!too_large(with_header_boxes(&[pclr.clone(), columns])));
+    assert!(decoded(with_header_boxes(&[boxed(b"pclr", &long), columns.clone()])).unwrap_err().contains("too large to draw"));
+    assert_eq!(decoded(with_header_boxes(&[pclr.clone(), columns])), Ok(vec![[128, 128, 128, 255]; 4]));
     for extra in [
         vec![pclr.clone(), cmap(&[[0, 0, 1, 0], [0, 1, 1, 1], [0, 2, 1, 2], [0, 0, 1, 0]])],
         vec![pclr.clone(), cmap(&[[0, 0, 1, 0], [0, 1, 1, 1], [0, 9, 1, 2]])],

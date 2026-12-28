@@ -30440,7 +30440,8 @@ surface, and its rotation in degrees clockwise. Original and replacement artwork
 long and thin that, in its own proportions, a side is less than 0.1% of the surface is an error.
 
 - `object.mockup.set {id?, corners?, bend?, placement?, strength?}` changes the surface and the artwork's place on it. A
-  value left out stays, and a call that changes nothing records no undo step.
+  value left out stays, and so does one given as `object.mockup.info` reports it, which rounds to six decimals. A call
+  that changes nothing records no undo step.
 - `object.mockup.relief {id?, source, depth?, strength?}` lets the artwork follow the relief of the surface: `photo`
   reads the folds that the light and dark of the photo show, and `depth` reads the image `depth` as a depth picture of
   the same view, white nearest. The Mockup keeps what it read, so the depth picture can be deleted. `none` makes the
@@ -30453,6 +30454,9 @@ long and thin that, in its own proportions, a side is less than 0.1% of the surf
 
 `id` names a Mockup or an object in it; without it the selected Mockup is used. The artwork itself is edited with
 `object.envelope.editContents` on the envelope, and follows the photo when the photo is moved, scaled, stretched or turned.
+When `object.cropImage` crops the photo, the artwork stays where it lies. A crop that would leave the surface more than
+the width or height of the cropped photo away from it is an error. A saved Mockup whose artwork has no place on its
+surface opens as a plain group with the artwork as it was drawn.
 Moving a mesh point of that envelope is refused, since the surface shapes it. Corners that do not make a convex shape in
 order, and a surface that the artwork would fold over on or reach past the vanishing line of, are errors that change
 nothing. A group that is no longer a photo with an envelope on it stops being a Mockup. To reuse a Mockup, add it to a

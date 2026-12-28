@@ -299,13 +299,22 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
             spec = spec.measured(image);
         }
     }
-    if let Some(bend) = bend_param(p, C)? {
-        spec.bend = bend;
-    }
+    spec.bend = bend_param(p, C)?.unwrap_or(spec.bend);
     spec.placement = placement_param(p, spec.placement, C)?;
+    // Before the values given as they are reported are put back, so that one just out of range is an error.
+    spec.check().map_err(|e| bad(C, e))?;
+    let ([down, across], to, at) = (spec.bend, spec.placement, now.placement);
+    spec.bend = [unless_reported(now.bend[0], down, PERCENT), unless_reported(now.bend[1], across, PERCENT)];
+    spec.placement = Placement {
+        x: unless_reported(at.x, to.x, PERCENT),
+        y: unless_reported(at.y, to.y, PERCENT),
+        width: unless_reported(at.width, to.width, PERCENT),
+        height: unless_reported(at.height, to.height, PERCENT),
+        rotation: unless_reported(at.rotation, to.rotation, 1.0),
+    };
     if p.get("strength").is_some() {
         let relief = spec.relief.as_mut().ok_or_else(|| bad(C, "the Mockup has no relief; add it with object.mockup.relief first"))?;
-        relief.strength = strength_param(p, relief.strength, C)?;
+        relief.strength = unless_reported(relief.strength, strength_param(p, relief.strength, C)?, 1.0);
     }
     put(s, id, spec, "Edit Mockup", C)
 }
@@ -331,7 +340,8 @@ fn relief(s: &mut Session, p: &Value) -> Result<Value> {
     let d = &s.doc()?.doc;
     let (image, _, now) = d.node(id).and_then(parts).ok_or(EngineError::NoNode(id))?;
     let mut spec = now.clone();
-    let strength = strength_param(p, spec.relief.as_ref().map_or(50.0, |r| r.strength), C)?;
+    let current = spec.relief.as_ref().map_or(50.0, |r| r.strength);
+    let strength = unless_reported(current, strength_param(p, current, C)?, 1.0);
     let source = text_param(p, "source", C)?;
     let depth = object_param(p, "depth", C)?;
     if depth.is_some() && source != Some("depth") {
@@ -353,7 +363,7 @@ fn relief(s: &mut Session, p: &Value) -> Result<Value> {
             let blob = d.images.get(&im.key).ok_or_else(|| bad(C, "the picture has no pixels in the document"))?;
             let own_profile = node.extras().embedded_profile && d.color_mode != ColorMode::Cmyk;
             let offsets = offsets_of(blob, own_profile, source == Some("photo"), C)?;
-            Some(Relief { offsets, strength })
+            Some(Relief { offsets, strength, uncropped: None })
         }
     };
     // Sharp folds need less strength than the default. A strength that was asked for is not changed.
@@ -449,6 +459,15 @@ fn tidy(v: f64) -> f64 {
     (v * 1e6).round() / 1e6
 }
 
+/// Percent of a share.
+const PERCENT: f64 = 100.0;
+
+/// The setting `given`, or `now` when `object.mockup.info` reports the two alike, so that a reported
+/// value given back changes nothing. It reports them times `scale`.
+fn unless_reported(now: f64, given: f64, scale: f64) -> f64 {
+    if tidy(now * scale) == tidy(given * scale) { now } else { given }
+}
+
 /// The place in the document that `object.mockup.info` gives for the point `share` of the photo `image`.
 fn reported(image: &Node, share: Point) -> Option<[f64; 2]> {
     let NodeKind::Image(im) = &image.kind else { return None };
@@ -462,7 +481,7 @@ fn info(s: &mut Session, p: &Value) -> Result<Value> {
     let (image, envelope, spec) = s.doc()?.doc.node(id).and_then(parts).ok_or(EngineError::NoNode(id))?;
     let corners = spec.corners.map(|c| reported(image, c));
     let q = spec.placement;
-    let percent = |v: f64| tidy(v * 100.0);
+    let percent = |v: f64| tidy(v * PERCENT);
     Ok(json!({
         "id": id.0,
         "photo": image.id.0,
@@ -512,6 +531,22 @@ pub(crate) fn refresh(before: &Document, doc: &mut Document) -> Result<bool> {
         }
     }
     Ok(changed)
+}
+
+/// After Crop Image cut the photo `before` of a Mockup: keep the surface and its relief where they were
+/// on the page. [`refresh`] would take the cut for a photo that moved. An error, which refuses the
+/// crop, when the surface would lie too far off the photo. Any other image is left alone.
+pub(crate) fn photo_cropped(d: &mut Document, before: &Node) -> Result<()> {
+    let Some(id) = mockup_around(d, before.id) else { return Ok(()) };
+    let Some((cut, _, spec)) = d.node(id).and_then(parts).filter(|(photo, ..)| photo.id == before.id) else { return Ok(()) };
+    let spec = spec.cropped(before, cut).filter(|spec| spec.check().is_ok()).ok_or_else(|| {
+        bad(
+            "object.cropImage",
+            "the Mockup's surface would lie too far from what is left of its photo; keep more of the photo, or release the Mockup first",
+        )
+    })?;
+    d.node_mut(id).ok_or(EngineError::NoNode(id))?.extras_mut().mockup = Some(Box::new(spec));
+    Ok(())
 }
 
 /// Where a photo's pixels lie on the page.

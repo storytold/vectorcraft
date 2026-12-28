@@ -111,6 +111,16 @@ impl MockupDrag {
         Some(Self { id, handle, grip: at - ev.pos, start: ev.pos, at: ev.pos, keys: Vec2::ZERO, image, spec, revision, began: false })
     }
 
+    /// Takes the Mockup as it is `now`, after an edit that the press `ev` committed too
+    /// ([`crate::Tool::press_shown`]): the handle then moves from where it is now by the pointer's
+    /// travel. When the Mockup has no such handle any more, the drag stays [`stale`](Self::stale).
+    pub fn on_resized(&mut self, now: &ToolContext, ev: &PointerEvent) {
+        let Some(widget) = MockupWidget::of(now.doc, now.selection).filter(|w| w.id == self.id) else { return };
+        let Some((_, at)) = widget.handles.into_iter().find(|(handle, _)| *handle == self.handle) else { return };
+        let Some((image, _, spec)) = now.doc.node(self.id).and_then(parts) else { return };
+        (self.grip, self.image, self.spec, self.revision) = (at - ev.pos, image.clone(), spec.clone(), now.revision);
+    }
+
     /// The Mockup's settings with the handle at the document's point `p`, and the parameters that
     /// set them. `None` where the artwork can't lie on the surface.
     fn moved(&self, p: Point, canvas: CanvasKind) -> Option<serde_json::Value> {
@@ -300,6 +310,32 @@ mod tests {
         let on = to + Vec2::new(5.0, 0.0);
         previewed(&t.pointer(&changed, &ev(PointerKind::Drag, on)));
         assert_eq!(t.pointer(&changed, &ev(PointerKind::Up, on)), vec![Action::Commit]);
+    }
+
+    /// A press on a handle that also commits a panel's edit, which moved the photo here: the drag goes
+    /// on from where the handle is after the edit. An edit after the press still drops it.
+    #[test]
+    fn a_press_that_commits_an_edit_drags_the_handle_where_it_is_now() {
+        let (d, id, s) = mockup_doc();
+        let p = paint();
+        let mut edited = d.clone();
+        let photo = parts(edited.node(id).unwrap()).unwrap().0.id;
+        let NodeKind::Image(im) = &mut edited.node_mut(photo).unwrap().kind else { panic!("an image") };
+        im.xf = Affine::translate((10.0, 0.0));
+        let shown = cx(&d, &s, &p);
+        let now = ToolContext { revision: (0, 1), ..cx(&edited, &s, &p) };
+        let (corner, to) = (Point::new(300.0, 100.0), Point::new(330.0, 110.0));
+        let mut t = SelectionTool::default();
+        assert_eq!(t.press_shown(&shown, &now, &ev(PointerKind::Down, corner)), vec![]);
+        let a = t.pointer(&now, &ev(PointerKind::Drag, to));
+        let corners = &previewed(&a)["corners"];
+        assert!(close(&corners[1][0], 340.0) && close(&corners[1][1], 110.0), "{corners}");
+        assert!(close(&corners[0][0], 110.0) && close(&corners[0][1], 100.0), "{corners}");
+        assert_eq!(t.pointer(&now, &ev(PointerKind::Up, to)), vec![Action::Commit]);
+
+        assert_eq!(t.press_shown(&shown, &now, &ev(PointerKind::Down, corner)), vec![]);
+        let later = ToolContext { revision: (0, 2), ..cx(&edited, &s, &p) };
+        assert_eq!(t.pointer(&later, &ev(PointerKind::Drag, to)), vec![]);
     }
 
     #[test]

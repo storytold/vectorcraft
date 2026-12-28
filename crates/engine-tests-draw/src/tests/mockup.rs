@@ -1,8 +1,9 @@
 //! Object › Mockup (#2534): artwork laid on a surface of a photo, kept editable and laid again when
 //! the photo or the surface changes.
 
-use craft_geom::Rect;
+use craft_geom::{Point, Rect};
 use serde_json::{Value, json};
+use vectorcraft_doc::live::EnvelopeKind;
 use vectorcraft_tools::{PointerEvent, PointerKind};
 use vectorcraft_trace::Raster;
 
@@ -268,6 +269,57 @@ fn the_corners_that_info_reports_change_nothing_when_they_are_set() {
     let (steps, at, lies) = (undo_steps(&s), info(&mut s, id), artwork(&mut s, id));
     s.execute("object.mockup.set", &json!({"id": id.0, "corners": at["corners"]})).unwrap();
     assert_eq!((undo_steps(&s), info(&mut s, id), artwork(&mut s, id)), (steps, at, lies));
+}
+
+/// `object.mockup.info` rounds the other settings too. Given back, they change nothing.
+#[test]
+fn the_settings_that_info_reports_change_nothing_when_they_are_set() {
+    let (mut s, .., id) = mockup();
+    s.execute("object.mockup.relief", &json!({"id": id.0, "source": "photo"})).unwrap();
+    let placement = json!({"x": 160.0 / 3.0, "y": 140.0 / 3.0, "width": 200.0 / 3.0, "height": 100.0 / 3.0, "rotation": 100.0 / 7.0});
+    let settings = json!({"id": id.0, "bend": [100.0 / 7.0, -100.0 / 11.0], "placement": placement, "strength": 100.0 / 3.0});
+    s.execute("object.mockup.set", &settings).unwrap();
+    let (steps, at) = (undo_steps(&s), info(&mut s, id));
+    for setting in ["bend", "placement", "strength"] {
+        let mut same = json!({"id": id.0});
+        same[setting] = at[setting].clone();
+        s.execute("object.mockup.set", &same).unwrap();
+        assert_eq!(undo_steps(&s), steps, "{setting}");
+    }
+    s.execute("object.mockup.relief", &json!({"id": id.0, "source": "photo", "strength": at["strength"]})).unwrap();
+    assert_eq!((undo_steps(&s), info(&mut s, id)), (steps, at));
+    // A value that would be reported as the greatest bend and is past it is an error.
+    s.execute("object.mockup.set", &json!({"id": id.0, "bend": [100, 0], "strength": 0})).unwrap();
+    refused(&mut s, "object.mockup.set", json!({"id": id.0, "bend": [100.0000001, 0]}), "the bend must be from -100% to 100%");
+}
+
+/// The points of the mesh that lays the artwork of the Mockup `id` on its surface.
+fn mesh(s: &mut Session, id: NodeId) -> Vec<Point> {
+    let envelope = NodeId(info(s, id)["artwork"].as_u64().unwrap());
+    let NodeKind::Envelope { kind, .. } = &s.doc().unwrap().doc.node(envelope).unwrap().kind else { panic!("an envelope") };
+    let EnvelopeKind::Mesh { points, .. } = &**kind else { panic!("a mesh") };
+    points.clone()
+}
+
+/// Cropping the photo leaves the artwork where it is, bent and with its relief: cut on its pixels, cut
+/// again between them, and at another resolution.
+#[test]
+fn the_artwork_stays_when_its_photo_is_cropped() {
+    let (mut s, photo, _, id) = mockup();
+    s.execute("object.mockup.relief", &json!({"id": id.0, "source": "photo", "strength": 60})).unwrap();
+    s.execute("object.mockup.set", &json!({"id": id.0, "bend": [20, -10], "placement": {"rotation": 15}})).unwrap();
+    let (before, steps) = (mesh(&mut s, id), undo_steps(&s));
+    select(&mut s, &[photo]);
+    let crops = [json!({"rect": [0, 0, 200, 400]}), json!({"rect": [50, 50, 130, 310]}), json!({"rect": [90, 60, 80, 200], "ppi": 10})];
+    for (i, crop) in crops.iter().enumerate() {
+        s.execute("object.cropImage", crop).unwrap();
+        let after = mesh(&mut s, id);
+        assert_eq!((after.len(), undo_steps(&s)), (before.len(), steps + i + 1), "{crop}");
+        let moved = after.iter().zip(&before).map(|(a, b)| a.distance(*b)).fold(0.0, f64::max);
+        assert!(moved < 1e-4, "{crop} moved the artwork by {moved}");
+    }
+    let far = json!({"rect": [160, 220, 10, 10]});
+    refused(&mut s, "object.cropImage", far, "too far from what is left of its photo");
 }
 
 /// The surface shapes the envelope, so its mesh points do not move on their own.
