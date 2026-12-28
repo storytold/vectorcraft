@@ -119,8 +119,8 @@ fn row() {
 }
 
 /// The part counts used to estimate how much each part adds to the output. No case compares files of
-/// these counts.
-const FEW: [usize; 2] = [2, 5];
+/// these counts. Both are even: an SVG repeats a list of an odd number of dashes.
+const FEW: [usize; 2] = [2, 6];
 
 /// Warms up the reader and records the output sizes for [`FEW`].
 fn read_few(case: &Case) -> Result<[usize; 2], String> {
@@ -178,8 +178,8 @@ fn a_failed_baseline_read_fails_the_case() {
         name: "svg: unreadable baseline",
         reader: Reader::Open("a.svg"),
         file: |parts| if parts == FEW[1] { Vec::new() } else { files::svg_paths(parts) },
-        start: 6,
-        most: 24,
+        start: 7,
+        most: 28,
         memory: 1_000,
         limit: None,
     };

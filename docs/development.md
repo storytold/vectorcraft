@@ -1007,7 +1007,7 @@ also decode the pixels.
 When the reader refuses larger files at a limit of its own, the row names words of that error with
 `.refused(…)`; the command fails on any other refusal. A file some of whose parts a command skips, by
 its own result, counts as refused. So does a file that opens with a warning that parts are missing, or
-that gives less than half of what files of two and five parts let expect.
+that gives less than half of what files of two and six parts let expect.
 
 ## Bidirectional type
 
