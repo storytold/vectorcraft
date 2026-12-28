@@ -625,7 +625,7 @@ impl Exporter<'_> {
                     c,
                     interpolate,
                     out.pixels(),
-                    crate::images::ImageOutput { profiles, to_srgb, sixteen_bit: self.sixteen_bit },
+                    crate::images::ImageOutput { profiles, to_srgb, sixteen_bit: self.sixteen_bit, keeps_rgb: out.keeps_neutral_rgb() },
                 )
             };
             no_memory = r.no_memory;

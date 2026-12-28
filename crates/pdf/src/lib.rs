@@ -51,6 +51,7 @@ mod excerpt;
 mod export;
 mod file_info;
 mod forms;
+mod gray_images;
 mod images;
 mod import;
 mod import_color;
