@@ -1069,6 +1069,90 @@ fn invalid_tab_view_and_document_folder_values_are_refused() {
     }
 }
 
+/// `ui.dialog.set` refuses a value outside a field's list of values, or of another type, and changes no field.
+#[test]
+fn values_the_fields_cannot_hold_are_refused() {
+    let (mut app, _) = app(2, false);
+    open(&mut app);
+    for (key, value) in [
+        ("pdfs", json!("both")),
+        ("select", json!("some")),
+        ("subfolderBy", json!("artboard")),
+        ("preset", json!("desktop")),
+        ("__settings", json!("bmp")),
+        ("range", json!(2)),
+        ("folder", json!(2)),
+        ("prefix", json!(2)),
+        ("exportPreset", json!(2)),
+        ("__savePreset", json!(2)),
+        ("openLocation", json!("yes")),
+        ("subfolders", json!("no")),
+        ("includeBleed", json!("yes")),
+        ("includeArtboardFill", json!("yes")),
+        ("boards", json!(true)),
+        ("boards", json!([true, "no"])),
+        ("assets", json!(1)),
+        ("assets", json!([-1])),
+        ("formats", json!({"format": "png"})),
+        ("formats", json!(["png"])),
+        ("formats", json!([{"format": 42}])),
+        ("formats", json!([{"format": "png", "scale": 2}])),
+        ("formats", json!([{"format": "png", "width": 100}])),
+        ("formats", json!([{"format": "png", "height": 100}])),
+        ("formats", json!([{"format": "png", "ppi": 144}])),
+        ("formats", json!([{"format": "png", "suffix": 2}])),
+        ("formats", json!([{"format": "png", "folder": 2}])),
+        ("settings", json!([])),
+        ("settings", json!({"png": "transparent"})),
+        ("settings", json!({"pnng": {}})),
+    ] {
+        let before = values(&app);
+        let reply = crate::testing::control_reply(&mut app, "ui.dialog.set", json!({"field": key, "value": value}));
+        assert_eq!(reply["ok"], false, "{key}: {reply}");
+        assert_eq!(values(&app), before, "{key}");
+    }
+}
+
+/// `ui.dialog.set` changes no fields when any value in the request is refused.
+#[test]
+fn a_refused_field_value_leaves_all_fields_unchanged() {
+    let (mut app, _) = app(2, false);
+    open(&mut app);
+    let before = values(&app);
+    let fields = json!({"fields": [{"field": "prefix", "value": "proof-"}, {"field": "pdfs", "value": "both"}]});
+    let reply = crate::testing::control_reply(&mut app, "ui.dialog.set", fields);
+    assert_eq!(reply["ok"], false, "{reply}");
+    assert_eq!(values(&app), before);
+}
+
+/// `ui.dialog.set` takes every value of the fields that have a list of values.
+#[test]
+fn the_listed_values_of_a_field_are_accepted() {
+    let (mut app, _) = app(2, false);
+    open(&mut app);
+    for (key, listed) in [
+        ("pdfs", ["single", "multiple"].as_slice()),
+        ("select", &["range", "full", "all"]),
+        ("subfolderBy", &["format", "scale"]),
+        ("preset", &["mobile", "density", ""]),
+        ("__settings", &["svg", ""]),
+    ] {
+        for value in listed {
+            let reply = crate::testing::control_reply(&mut app, "ui.dialog.set", json!({"field": key, "value": value}));
+            assert_eq!(reply["ok"], true, "{key}: {reply}");
+            assert_eq!(field(&app, key), *value, "{key}");
+        }
+    }
+    // A format without settings, as an applied preset can leave it.
+    set(&mut app, "settings", json!({"png": null}));
+    assert_eq!(field(&app, "settings"), json!({"png": null}));
+    let formats = json!([{
+        "format": "png", "scale": "2x", "suffix": null, "folder": null, "width": null, "height": null, "ppi": null
+    }]);
+    set(&mut app, "formats", formats.clone());
+    assert_eq!(field(&app, "formats"), formats);
+}
+
 /// `ui.dialog.set` of `exportPreset` applies the preset it names, as a pick in the ☰ menu does, so
 /// the dialog holds the settings of the preset it names; a name that is no preset's is an error and
 /// leaves the dialog as it was.

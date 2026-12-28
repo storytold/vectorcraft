@@ -31,10 +31,10 @@
 //! `pdfs` (single|multiple),
 //! `prefix`, `name` (filename pattern), `counterStart` (the counter's first value, a whole number from 0 to
 //! 999999; Start at in the extended options), `preset` (""|mobile|density: where the rows came from), `formats` (rows of
-//! `document.exportForScreens`, `scale` as text), `settings` ({png|png8|jpg|webp|jxl|gif|tiff|svg|pdf:
-//! {…}}), `view` (grid|list), `exportPreset` (the format preset applied last, "" for none);
+//! `document.exportForScreens` with size as text in `scale`), `settings` (writable screen format ids mapped to objects
+//! or null), `view` (grid|list), `exportPreset` (the format preset applied last, "" for none);
 //! `__settings` names the format whose Format Settings show ("" when closed), `__savePreset` is the
-//! name being typed to save a preset (absent when not saving).
+//! name being typed to save a preset (absent when not saving). A value a field cannot hold is refused.
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -472,15 +472,40 @@ fn document_folder(app: &VectorcraftApp, fields: &Map<String, Value>) -> Option<
     flag(fields, "documentFolder").then(|| app.session().document_export_folder()).flatten()
 }
 
-/// Whether a field accepts the given JSON value before applying it.
+/// Whether a field of [`SETTABLE`] accepts the given JSON value before applying it: a value of the field's type and, for a
+/// field with a list of values, one of them. `settings` maps writable screen format ids to objects or null.
+/// `counterStart`, `folders` and the preset name of `exportPreset` are checked where they are applied.
 fn accepts_field_value(field: &str, value: &Value) -> bool {
     match field {
         "tab" => value.as_str().is_some_and(|tab| TABS.contains(&tab)),
         "view" => matches!(value.as_str(), Some("grid" | "list")),
-        "name" => value.is_string(),
-        "openLocation" | "documentFolder" => value.is_boolean(),
+        "select" => matches!(value.as_str(), Some("all" | "range" | "full")),
+        "subfolderBy" => matches!(value.as_str(), Some("scale" | "format")),
+        "pdfs" => matches!(value.as_str(), Some("single" | "multiple")),
+        "preset" => value.as_str().is_some_and(|id| id.is_empty() || fileio::screen_preset_rows(id).is_some()),
+        "__settings" => value.as_str().is_some_and(|id| id.is_empty() || SETTINGS.iter().any(|(format, _)| *format == id)),
+        "range" | "folder" | "prefix" | "name" | "exportPreset" | "__savePreset" => value.is_string(),
+        "openLocation" | "documentFolder" | "subfolders" | "includeBleed" | "includeArtboardFill" => value.is_boolean(),
+        "boards" => value.as_array().is_some_and(|boards| boards.iter().all(Value::is_boolean)),
+        "assets" => value.as_array().is_some_and(|assets| assets.iter().all(Value::is_u64)),
+        "formats" => value.as_array().is_some_and(|rows| rows.iter().all(is_format_row)),
+        // A preset can hold null for a format, which stands for no settings.
+        "settings" => value.as_object().is_some_and(|settings| {
+            let formats = vectorcraft_engine::cmd::params::screen_formats();
+            settings.iter().all(|(id, options)| formats.contains(&id.as_str()) && (options.is_object() || options.is_null()))
+        }),
         _ => true,
     }
+}
+
+/// Whether `row` is a dialog format row. `format`, `scale`, `suffix` and `folder` accept text, null or omission.
+/// `width`, `height` and `ppi` must be null or omitted. The export checks the size text and the format's own options.
+fn is_format_row(row: &Value) -> bool {
+    let text_or_null = |key: &str| row.get(key).is_none_or(|value| value.is_null() || value.is_string());
+    let null_or_absent = |key: &str| row.get(key).is_none_or(Value::is_null);
+    row.is_object()
+        && ["format", "scale", "suffix", "folder"].into_iter().all(text_or_null)
+        && ["width", "height", "ppi"].into_iter().all(null_or_absent)
 }
 
 /// Runs the exports the dialog's `fields` describe, and keeps its choices for the next window. After 3D assets alone the
