@@ -2028,14 +2028,20 @@ fn a_font_height_reference_is_written_as_the_size_drawn() {
     assert!((all(&e[0], 40)[0] - 14.0).abs() < 1e-6, "{:?}", all(&e[0], 40));
 }
 
+/// A family that no computer has, for type whose font is missing.
+pub(crate) const MISSING_FAMILY: &str = "Missingcapstest Sans";
+
 /// A font that gives no cap height, or one that a font size can't measure (2.5 em), is written
-/// with capitals 0.7 of its size high.
+/// with capitals 0.7 of its size high. So is a font that is missing: the font that stands in for
+/// it, whose capitals are not 0.7 of its size high, is not measured.
 #[test]
-fn type_in_a_font_without_a_cap_height_is_text_seven_tenths_of_its_size_high() {
+fn type_without_a_cap_height_to_measure_is_text_seven_tenths_of_its_size_high() {
     use vectorcraft_text::test_fonts::{HEIGHT_OUTSIDE_FAMILY, HEIGHTLESS_FAMILY, height_font, height_outside_font};
     vectorcraft_text::FontDb::global().add_font(height_font(false).unwrap());
     vectorcraft_text::FontDb::global().add_font(height_outside_font().unwrap());
-    for family in [HEIGHTLESS_FAMILY, HEIGHT_OUTSIDE_FAMILY] {
+    let stand_in = capital_height(&CharStyle { size: 20.0, font_family: MISSING_FAMILY.into(), ..CharStyle::default() });
+    assert!((stand_in - 14.0).abs() > 0.1, "the stand-in's capitals at 20 pt: {stand_in}");
+    for family in [HEIGHTLESS_FAMILY, HEIGHT_OUTSIDE_FAMILY, MISSING_FAMILY] {
         let mut d = text_doc("Plan A", 20.0);
         let id = d.layers[0].children().and_then(|c| c.first()).map(|n| n.id).unwrap();
         if let Some(NodeKind::Text(t)) = d.node_mut(id).map(|n| &mut n.kind) {
@@ -2045,6 +2051,51 @@ fn type_in_a_font_without_a_cap_height_is_text_seven_tenths_of_its_size_high() {
         let e = entities(&editable);
         assert!((all(&e[0], 40)[0] - 14.0).abs() < 1e-6, "{family}: {:?}", all(&e[0], 40));
     }
+}
+
+/// `text` at 20 pt in the font `bytes` of family `family` and style `style`, which the document
+/// carries and nothing installs.
+fn carried_font_doc(text: &str, family: &str, style: &str, bytes: Vec<u8>) -> Document {
+    use vectorcraft_doc::{FILE_FONT_MIME, FileFont, FileFonts};
+    let mut d = doc_with(|d| {
+        let st = CharStyle { size: 20.0, font_family: family.into(), font_style: style.into(), ..CharStyle::default() };
+        let mut t = TextObject::point(Point::new(10.0, 50.0), text, st);
+        t.file_fonts = Some(Box::new(FileFonts::new(vec![FileFont { family: family.into(), style: style.into(), key: "carried".into() }], text)));
+        vec![Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)))]
+    });
+    d.images.insert("carried".into(), ImageBlob::new(FILE_FONT_MIME, bytes));
+    assert!(vectorcraft_text::FontDb::global().bind_document_file_fonts(&mut d).is_empty());
+    d
+}
+
+/// Type in a font the document carries is as high as that font's capitals, not as those of the
+/// installed font its name would find: a carried font without a cap height, named as another style
+/// of an installed family, is written 0.7 of its size high; one with a cap height, at that height.
+#[test]
+fn type_in_a_carried_font_is_text_as_high_as_its_own_capitals() {
+    use vectorcraft_doc::FontHeightReference::CapHeight;
+    use vectorcraft_text::{FileFontInfo, FileGlyph, FontDb, build_file_font};
+    let height = |d: &Document| {
+        let editable = export(d, &DxfOptions { preserve: Preserve::Editability, ..opts(d) }).unwrap();
+        let e = entities(&editable);
+        assert_eq!(kind(&e[0]), "TEXT");
+        all(&e[0], 40)[0]
+    };
+    let default = CharStyle::default();
+    let stand_in = 20.0 * cap_height(&default);
+    assert!((stand_in - 14.0).abs() > 0.1, "the installed family's capitals at 20 pt: {stand_in}");
+
+    let info = FileFontInfo { family: default.font_family.clone(), style: "Carried Poster".into(), ..Default::default() };
+    let glyph = FileGlyph { ch: 'H', outline: Rect::new(0.0, 0.0, 500.0, 700.0).to_path(0.1), advance: 600.0 };
+    let heightless = carried_font_doc("H", &info.family, &info.style, build_file_font(&info, &[glyph]).unwrap());
+    assert!((height(&heightless) - 14.0).abs() < 1e-6, "no cap height: {}, the installed family's {stand_in}", height(&heightless));
+
+    let bytes = include_bytes!("../../../assets/fonts/Inter-Regular.ttf").to_vec();
+    let capped = carried_font_doc("Plan A", "Carried Capstest Sans", "Regular", bytes);
+    let blob = &capped.images["carried"];
+    let own = 20.0 * FontDb::global().keep_file_font(blob).and_then(|f| f.font_height(CapHeight, false)).unwrap();
+    assert!((own - 14.0).abs() > 0.1 && (own - stand_in).abs() > 0.1, "a cap height of its own: {own}");
+    assert!((height(&capped) - own).abs() < 1e-6, "{} for capitals {own} high", height(&capped));
 }
 
 #[test]

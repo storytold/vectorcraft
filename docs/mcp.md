@@ -27944,9 +27944,12 @@ em, the size measures the em box. Auto leading, tracking and kerning follow the 
 Character panel's Leading field shows that Auto leading, and `type.step {attribute: "leading"}` starts from it);
 explicit leading and baseline shift stay in points, and an inline graphic keeps its size.
 SVG, PDF and legacy `.ai` export and the CSS Properties rules write the em size. DXF export writes the cap height
-of the font the type is drawn in, at the em size, as each TEXT entity's height (group 40, the height of its
-capitals), and 0.7 times the em size for a font that gives no cap height or one outside 0.1 to 2 em; DXF and DWG
-import size text the same way.
+of the run's font, at the em size, as each TEXT entity's height (group 40, the height of its capitals). That font
+is the one the document carries for the run, else the installed face of its family and style or the closest style
+of that family, for a composite font its base font; a character that another font draws for lack of a glyph does
+not change it. The height is 0.7 times the em size for a font that gives no cap height or one outside 0.1 to 2 em,
+and for a family that is missing (the font that stands in is not measured). DXF and DWG import size text the same
+way.
 Saved only when not `emBox`. One undo step.
 
 ```json

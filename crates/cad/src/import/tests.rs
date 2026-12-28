@@ -3238,14 +3238,32 @@ fn a_lone_segment_reads_back_from_the_line_the_export_writes() {
     }
 }
 
+/// Text in a font that is missing is set at the size its height is 0.7 of: the font that stands
+/// in for it, whose capitals are not 0.7 of its size high, is not measured, so the size does not
+/// depend on which font that is.
+#[test]
+fn text_in_a_missing_font_is_set_at_the_size_its_height_is_seven_tenths_of() {
+    let font = format!("{}.ttf", crate::tests::MISSING_FAMILY);
+    let tables = [(0, "TABLE"), (2, "STYLE"), (0, "STYLE"), (2, "Notes"), (3, font.as_str()), (0, "ENDTAB")];
+    let e = [(0, "TEXT"), (10, "10"), (20, "10"), (40, "7"), (1, "Gap"), (7, "Notes")];
+    let doc = open(&drawing(&[], &tables, &[], &e), &points()).document;
+    let [text] = &leaves(&doc)[..] else { panic!() };
+    let st = text_of(text).first_style();
+    assert_eq!(st.font_family, crate::tests::MISSING_FAMILY);
+    assert!((st.size * 0.7 - 7.0).abs() < 1e-9, "{}", st.size);
+    let capitals = crate::tests::capital_height(&st);
+    assert!((capitals - 7.0).abs() > 0.07, "the stand-in's capitals: {capitals} at {} pt", st.size);
+}
+
 /// Type comes back from a drawing the export wrote at the size it had: both measure the capitals
-/// of the font it is set in, also for a font that gives no cap height.
+/// of the font it is set in, and both take 0.7 for a font that gives no cap height and for one
+/// that is missing.
 #[test]
 fn type_keeps_its_size_through_export_and_import() {
     use vectorcraft_text::test_fonts::{HEIGHTLESS_FAMILY, height_font};
     vectorcraft_text::FontDb::global().add_font(height_font(false).unwrap());
     let default = vectorcraft_doc::CharStyle::default().font_family;
-    for family in [default.as_str(), HEIGHTLESS_FAMILY] {
+    for family in [default.as_str(), HEIGHTLESS_FAMILY, crate::tests::MISSING_FAMILY] {
         let mut doc = Document::new(200.0, 100.0);
         let style = vectorcraft_doc::CharStyle { size: 20.0, font_family: family.into(), ..Default::default() };
         let id = doc.alloc_id();

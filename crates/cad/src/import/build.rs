@@ -2230,8 +2230,8 @@ pub(super) fn family_of<'t>(t: &'t TextItem, styles: &'t HashMap<String, String>
 }
 
 /// The type `t` is set in, in the font `family`, at `s` points per drawing unit; its fill is the
-/// default. Its size is the one at which the capitals of the font it is drawn in are as high as
-/// the drawing asks ([`cap_height`]): the font the drawing names, or the one that stands in for it.
+/// default. Its size is the one at which the capitals of the font the drawing names are as high as
+/// the drawing asks ([`cap_height`]); when that font is missing, the size the height is 0.7 of.
 fn char_style(t: &TextItem, family: Option<&str>, s: f64) -> CharStyle {
     let default = CharStyle::default();
     let mut style = CharStyle {

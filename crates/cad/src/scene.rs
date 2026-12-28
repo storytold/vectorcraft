@@ -1602,8 +1602,9 @@ impl<'a> Scene<'a> {
     }
 
     /// Type: glyph outlines ([`Self::outlines_type`]), else one text entity per run of each line,
-    /// whose height (group 40) is the cap height of its font ([`cap_height`]) at the em size its
-    /// run is drawn at ([`vectorcraft_text::FontDb::font_heights_resolved`]).
+    /// whose height (group 40) is the cap height of its run's font ([`cap_height`]: the font the
+    /// document carries for it, where one draws it) at the em size its run is drawn at
+    /// ([`vectorcraft_text::FontDb::font_heights_resolved`]).
     fn text(&mut self, n: &Node, t: &TextObject) {
         if self.outlines_type(t) {
             if let Some(o) = vectorcraft_effects::outline_text_with_graphics(self.doc, n) {
@@ -1617,9 +1618,15 @@ impl<'a> Scene<'a> {
         if !n.appearance.items.is_empty() {
             self.warn(TYPE_ITEMS);
         }
-        let resolved = vectorcraft_text::FontDb::global().font_heights_resolved(t);
+        // Laid out as it is drawn. The styles are read from the runs as layout sets them: each run
+        // that a font the document carries draws is bound to that font, whose face is kept until
+        // the heights are written, and takes its em size in it.
+        let db = vectorcraft_text::FontDb::global();
+        let layout = vectorcraft_text::layout(db, t);
+        let carried = vectorcraft_text::in_file_fonts(db, t);
+        let t = carried.as_ref().map_or(t, |(bound, _)| bound);
+        let resolved = db.font_heights_resolved(t);
         let t = &*resolved;
-        let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
         let plain = t.plain_text();
         let xf = self.to_dxf * t.xf;
         let [a, b, c, d, _, _] = xf.as_coeffs();
