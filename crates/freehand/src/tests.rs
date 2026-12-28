@@ -405,6 +405,97 @@ fn a_drawing_in_a_macbinary_file_opens_like_the_drawing_itself() {
     }
 }
 
+/// Reads `file` in parts after its first `head` bytes, with the offsets that it was read from.
+fn in_parts(file: &[u8], head: usize) -> (Result<Document, Error>, Vec<u64>) {
+    let offsets = std::cell::RefCell::new(vec![]);
+    let from = |at: u64| {
+        offsets.borrow_mut().push(at);
+        &file[usize::try_from(at).unwrap()..]
+    };
+    let read = crate::read_parts(&file[..head.min(file.len())], file.len() as u64, from, Limits::default());
+    (read, offsets.into_inner())
+}
+
+#[test]
+fn a_file_read_in_parts_gives_the_same_drawing_or_error() {
+    for version in 8..=11 {
+        let drawing = synth::demo_at(version);
+        let wrapped = chunk_wrapped(&drawing);
+        let both = synth::macbinary(b"Drawing", &wrapped);
+        // Each with the length of what comes before the compressed records.
+        for (file, header) in [(drawing, 12), (wrapped, 9 + 12), (both, 128 + 9 + 12)] {
+            let whole = read(&file, Limits::default());
+            assert!(whole.is_ok(), "v{version}");
+            let dictionary = header as u64 - 12 + u64::from(u32::from_be_bytes(file[header - 4..header].try_into().unwrap()));
+            assert_eq!(in_parts(&file, header), (whole.clone(), vec![header as u64, dictionary]), "v{version}: the records, then the dictionary");
+            assert_eq!(in_parts(&file, header - 1), (whole.clone(), vec![0]), "v{version}: a header past the first bytes");
+            assert_eq!(in_parts(&file, file.len()), (whole, vec![]), "v{version}: all of it is in the first bytes");
+
+            let mut damaged = file.clone();
+            damaged[header..header + 4].fill(0xff);
+            let cuts = [header + 1, usize::try_from(dictionary).unwrap() + 1, file.len() - 1];
+            for bad in cuts.map(|cut| &file[..cut]).into_iter().chain([damaged.as_slice()]) {
+                assert_eq!(in_parts(bad, header).0, read(bad, Limits::default()), "v{version}: {} bytes", bad.len());
+            }
+        }
+    }
+}
+
+#[test]
+fn a_long_trailer_is_left_out_and_a_long_dictionary_is_read_to_its_end() {
+    let drawing = synth::demo_at(11);
+    let whole = read(&drawing, Limits::default()).unwrap();
+    let dictionary = u32::from_be_bytes(drawing[8..12].try_into().unwrap()) as usize;
+
+    let mut trailer = drawing.clone();
+    trailer.resize(drawing.len() + (6 << 20), 7);
+    let (read_back, offsets) = in_parts(&trailer, 12);
+    assert_eq!((read_back.as_ref(), offsets), (Ok(&whole), vec![12, dictionary as u64]));
+
+    // Six more names of a megabyte each, which no record uses, come first in the dictionary.
+    let count = u16::from_be_bytes([drawing[dictionary], drawing[dictionary + 1]]);
+    let mut named = drawing[..dictionary].to_vec();
+    named.extend((count + 6).to_be_bytes());
+    named.extend(&drawing[dictionary + 2..dictionary + 4]);
+    for id in 0xFFF0..0xFFF6u16 {
+        named.extend(id.to_be_bytes());
+        named.resize(named.len() + (1 << 20) - 1, b'a');
+        named.push(0);
+    }
+    named.extend(&drawing[dictionary + 4..]);
+    let (read_back, offsets) = in_parts(&named, 12);
+    assert_eq!((read_back.as_ref(), offsets), (Ok(&whole), vec![12, dictionary as u64, dictionary as u64]));
+}
+
+#[test]
+fn a_file_that_cannot_be_read_any_further_says_why() {
+    use std::io::ErrorKind::{InvalidData, InvalidInput, Other, UnexpectedEof};
+    struct Gone(std::io::ErrorKind);
+    impl std::io::Read for Gone {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::new(self.0, "the disk is gone"))
+        }
+    }
+    for version in [8, 11] {
+        let file = synth::demo_at(version);
+        for (head, kind) in [(0, Other), (12, Other), (12, InvalidData), (12, InvalidInput), (12, UnexpectedEof)] {
+            let read = crate::read_parts(&file[..head], file.len() as u64, |_| Gone(kind), Limits::default());
+            assert_eq!(read, Err("the disk is gone".into()), "v{version}, {head} bytes at hand, {kind}");
+        }
+    }
+}
+
+#[test]
+fn a_file_past_the_limit_is_refused_before_it_is_read() {
+    let file = synth::demo();
+    let limits = Limits { max_input: file.len() - 1, ..Limits::default() };
+    for head in [0, 12] {
+        let from = |at: u64| -> &[u8] { panic!("read from {at}") };
+        let read = crate::read_parts(&file[..head], file.len() as u64, from, limits);
+        assert_eq!(read, Err("the FreeHand file is larger than can be read".into()));
+    }
+}
+
 #[test]
 fn a_macbinary_file_reports_what_is_wrong_with_its_data_fork() {
     let drawing = synth::demo_at(11);

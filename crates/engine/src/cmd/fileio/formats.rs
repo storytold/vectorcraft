@@ -724,7 +724,7 @@ pub const FORMATS: &[Format] = &[
         &["fh", "fh3", "fh4", "fh5", "fh7", "fh8", "fh9", "fh10", "fh11", "ft8", "ft9", "ft10", "ft11"],
         "application/x-freehand",
         false,
-        Reader::WholeFile,
+        Reader::Source(super::load::read_freehand),
     ),
     // DWG drawings, converted to DXF by craft-dwg (`vectorcraft_cad::dwg`) and read by the DXF
     // reader with the DXF import options; `.dws` drawing standards files are DWG drawings too.
