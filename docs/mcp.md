@@ -21874,7 +21874,8 @@ margin.
 A text, RTF or Word file, placed or opened with `document.open`, can be as long as the free memory allows. A `.docx`
 package that requires ZIP64 records, such as one over 4 GiB, is refused. The limits on text, paragraphs, runs of one
 formatting, list markers and automatic numbers given below are for each 4 MiB of the file, begun or whole, and so are
-those of a `.doc` file's streams and records. For a `.docx` document, the text limits are for each 4 MiB of its XML
+those of a `.doc` file's streams and of the records of all its drawings, while the 256 records that one shape can have
+are the same for a file of any length. For a `.docx` document, the text limits are for each 4 MiB of its XML
 parts unpacked, the file and picture limits are for each 4 MiB of the package, and the unpacked part sizes are for
 each 64 KiB of the package. A file that needs more memory than is free is refused with an error that says so, and a
 picture that does is left out with a warning. When the memory for more than one 4 MiB part's worth isn't free, a
