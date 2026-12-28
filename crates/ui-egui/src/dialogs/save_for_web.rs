@@ -21,7 +21,7 @@ use vectorcraft_render::effects::stroke::{trim_key, with_trim_inner_lobes};
 use vectorcraft_render::encode::quantize::Reduction;
 
 use craft::behavior::PixelSize;
-use craft::host::{PickKind, PickRequest};
+use craft::host::{PickKind, PickRequest, Picked};
 use craft::theme::Srgba;
 use craft::ui::dialog::{DialogHost, DialogId, DialogResult, HeldOk, StackDialog, dialog_id};
 use craft::ui::patterns::form_dialogs::{
@@ -214,6 +214,11 @@ fn export_of(app: &VectorcraftApp, options: &SaveForWebOptions, table: &Value) -
     v
 }
 
+/// Uses forward slashes for Windows path separators.
+fn export_path(path: &str) -> String {
+    if cfg!(windows) { path.replace('\\', "/") } else { path.to_string() }
+}
+
 /// Refuses an automation confirm that saves to a path the request may not write, or a page with a background image it may
 /// not see. The app answers Save for Web and Output Settings at a later pass, within the request's file access scope,
 /// which this keeps ([`WebExport::scope`]).
@@ -230,7 +235,7 @@ pub(crate) fn check_confirm(app: &mut VectorcraftApp, host: &mut DialogHost, par
     let fields = dialog.json_fields().unwrap_or_default();
     let choice = params.get("choice").unwrap_or(&fields["choice"]);
     if choice != "done" {
-        let path = fields["path"].as_str().map(|path| path.replace('\\', "/"));
+        let path = fields["path"].as_str().map(export_path);
         if let Some(path) = &path {
             check_write(path)?;
         }
@@ -436,15 +441,19 @@ fn write(app: &mut VectorcraftApp, p: Value, path: String, destination: Destinat
     )
 }
 
-/// Asks for a folder and writes the export `p` there under the file name of `path`, the save panel's answer; the
-/// status bar says why. Cancel writes nothing.
+/// Asks for a folder and writes the export there using the file name from the save panel.
+/// Cancel writes nothing. Picker failures appear in the status bar.
 fn ask_folder(app: &mut VectorcraftApp, mut p: Value, path: &str) -> Value {
     let name = fileio::file_name(path);
     app.status(format!("The file chooser can only save “{name}”: choose a folder for all the files of this export"));
     let request = PickRequest::folder("export").title(crate::i18n::t("Choose a folder"));
     file_asks::ask(app, request, Owner::Document, move |app, picked| {
+        if let Picked::Failed(error) = picked {
+            return Err(error);
+        }
         let folder = picked.first_path().ok_or("cancelled")?;
-        let path = folder.join(&name).to_string_lossy().into_owned();
+        let path = folder.join(&name);
+        let path = export_path(path.to_str().ok_or("The folder's path is not Unicode text: choose another folder")?);
         p["path"] = json!(path);
         write(app, p, path, Destination::Given)
     })
@@ -960,7 +969,7 @@ fn ask_path(app: &mut VectorcraftApp, host: &craft::ui::shell::WindowDialogs, id
 
 /// Gives the dialog `id` the path its request `key` asked for.
 fn answer_path(app: &mut VectorcraftApp, id: DialogId, key: &str, path: PathBuf) {
-    let approved = !io::is_web(app) && app.services.exists.as_ref().is_some_and(|exists| exists(&path.to_string_lossy()));
+    let approved = !io::is_web(app) && path.to_str().is_some_and(|path| app.services.exists.as_ref().is_some_and(|exists| exists(path)));
     app.web_export.panel = Some((path.clone(), approved));
     if let Some(host) = app.dialogs() {
         app.web_export.answered = host.with(|h| h.get_mut_by_id::<HostedSaveForWeb>(id).map(|d| d.answer_path(key, path))).is_some();
@@ -991,15 +1000,14 @@ fn finish_in_scope(app: &mut VectorcraftApp, result: SaveForWebResult) {
     }
     let Some(path) = result.path else { return };
     let mut p = export_of(app, &result.options, &table);
-    // The web downloads, so the name the panel stood in for is no path.
-    if !io::is_web(app) {
-        p["path"] = json!(path.to_string_lossy().replace('\\', "/"));
-    }
     let result = if io::is_web(app) {
+        // The web downloads, so the name the panel stood in for is no path.
         save(app, p)
     } else {
         let destination = panel.filter(|(answer, _)| *answer == path).map_or(Destination::Given, |(_, approved)| Destination::Panel { approved });
-        let path = path.to_string_lossy().replace('\\', "/");
+        let Some(path) = path.to_str() else { return app.status("Choose a Unicode file name.") };
+        let path = export_path(path);
+        p["path"] = json!(path);
         write(app, p, path, destination)
     };
     if let Err(e) = result {

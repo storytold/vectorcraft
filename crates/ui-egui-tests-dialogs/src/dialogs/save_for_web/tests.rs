@@ -450,6 +450,69 @@ fn the_document_portal_asks_for_a_folder_only_after_a_save_panel_and_for_several
     assert!(written.borrow().is_empty(), "{:?}", written.borrow());
 }
 
+#[test]
+fn a_portal_export_asks_before_replacing_an_image_in_the_picked_folder() {
+    let dir = vectorcraft_testkit::TempDir::new("sfw-portal-replace");
+    let (mut app, _) = app(&dir, false);
+    app.services.exists = Some(Arc::new(|p: &str| std::path::Path::new(p).exists()));
+    let image = dir.join("images/Untitled-1.gif");
+    std::fs::create_dir(dir.join("images")).unwrap();
+    std::fs::write(&image, b"other art").unwrap();
+    let kinds = portal_panels(&mut app, Some(dir.as_ref()));
+    app.run("file.saveForWeb", json!({"output": "html", "format": "gif"})).unwrap();
+    answer_saves(&mut app);
+    answer_saves(&mut app);
+    assert_eq!(*kinds.borrow(), [PickKind::Save, PickKind::Folder]);
+    let asked = crate::dialogs::confirm::open_replace_files(&app).unwrap();
+    assert_eq!(asked.iter().map(std::path::Path::new).collect::<Vec<_>>(), [image.as_path()]);
+    assert!(!dir.join("Untitled-1.html").exists());
+    assert_eq!(std::fs::read(&image).unwrap(), b"other art");
+    crate::tests::picks::answer_replace(&mut app, false);
+    settle(&mut app);
+    assert!(!dir.join("Untitled-1.html").exists());
+    assert_eq!(std::fs::read(&image).unwrap(), b"other art");
+}
+
+#[test]
+fn a_failed_portal_folder_pick_reports_its_error_without_writing() {
+    let dir = vectorcraft_testkit::TempDir::new("sfw-portal-pick-failed");
+    let (mut app, _) = app(&dir, false);
+    let picker = crate::tests::picks::scripted(&mut app);
+    let ctx = app.ui_ctx().clone().unwrap();
+    app.run("file.saveForWeb", json!({"output": "html", "format": "gif"})).unwrap();
+    picker.answer_saved(&format!("{PORTAL}/art.html"), None);
+    crate::tests::picks::poll(&mut app, &ctx);
+    assert_eq!(picker.requests().iter().map(|request| request.kind).collect::<Vec<_>>(), [PickKind::Save, PickKind::Folder]);
+    picker.fail("folder picker refused");
+    crate::tests::picks::poll(&mut app, &ctx);
+    assert_eq!(app.ui.status, "folder picker refused");
+    assert_eq!(picker.written(), Vec::<String>::new());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_portal_save_from_the_dialog_keeps_a_backslash_in_the_page_name() {
+    let dir = vectorcraft_testkit::TempDir::new("sfw-portal-backslash");
+    let (mut app, _) = app(&dir, false);
+    let folder = dir.to_str().unwrap().to_owned();
+    let name = r"art\proof.html";
+    save_panel(&mut app, move |request| match request.kind {
+        PickKind::Save => Some(format!("{PORTAL}/{name}")),
+        PickKind::Folder => Some(folder.clone()),
+        _ => None,
+    });
+    app.run("file.saveForWeb", json!({})).unwrap();
+    set(&mut app, "html", json!(true));
+    frame(&mut app);
+    save(&mut app);
+    assert_eq!(app.ui.status, format!("The file chooser can only save “{name}”: choose a folder for all the files of this export"));
+    assert_eq!(std::fs::read_dir(dir.as_ref()).unwrap().count(), 0);
+    answer_saves(&mut app);
+    settle(&mut app);
+    assert!(std::fs::read_to_string(dir.join(name)).unwrap().contains("images/art%5Cproof.gif"));
+    assert!(std::fs::read(dir.join(r"images/art\proof.gif")).unwrap().starts_with(b"GIF89a"));
+}
+
 /// A page's image that is there already, which the save panel did not ask about, is asked about
 /// before anything is written: Cancel leaves it as it is and writes no page, OK writes both. The
 /// explicit path is also checked before replacement.
