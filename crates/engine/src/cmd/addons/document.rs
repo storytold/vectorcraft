@@ -108,6 +108,18 @@ fn free_name(folder: &str, base: &str, ext: &str, taken: impl Fn(&str) -> bool) 
         .find(|path| !taken(path))
 }
 
+/// Checks whether the name is taken. If the path can be written, it takes the name when it
+/// exists. Otherwise, any directory entry in a writable parent folder takes the name. If neither
+/// can be written, the name counts as free without looking up the entry.
+fn is_taken(path: &str) -> bool {
+    let may_write = |path: &str| crate::file_access::check_write_unguarded(path).is_ok();
+    let at = std::path::Path::new(path);
+    if may_write(path) {
+        return at.exists();
+    }
+    at.parent().is_some_and(|folder| may_write(&folder.to_string_lossy())) && std::fs::symlink_metadata(at).is_ok()
+}
+
 fn save_timestamped_copy(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "addon.document.saveTimestampedCopy";
     let st = s.doc()?;
@@ -132,9 +144,7 @@ fn save_timestamped_copy(s: &mut Session, p: &Value) -> Result<Value> {
     let t = clock_date(s, "time", given).ok_or_else(|| bad(C, "there is no clock here: give `time` (Unix seconds)"))?;
     let [y, mo, d, h, mi, _] = vectorcraft_doc::metadata::civil(t);
     let base = format!("{stem}_{y:04}-{mo:02}-{d:02}_{h:02}-{mi:02}");
-    // Only whether something is there: the write itself goes through the automation roots.
-    let path = free_name(&folder, &base, format.extensions[0], |p| std::path::Path::new(p).exists())
-        .ok_or_else(|| bad(C, "every numbered name for the copy is taken"))?;
+    let path = free_name(&folder, &base, format.extensions[0], is_taken).ok_or_else(|| bad(C, "every numbered name for the copy is taken"))?;
     fileio::save_document(s, SaveMode::Copy, &json!({ "path": path, "format": format.id }))
 }
 
@@ -169,7 +179,7 @@ fn export_all_open(s: &mut Session, p: &Value) -> Result<Value> {
         let title = st.doc.title.clone();
         let stem = fileio::file_stem(st.path.as_deref().unwrap_or(&title));
         // Names the copies already took count as taken, as do files on disk.
-        let Some(path) = free_name(&folder, &stem, ext, |p| written.iter().any(|w| w == p) || std::path::Path::new(p).exists()) else {
+        let Some(path) = free_name(&folder, &stem, ext, |p| written.iter().any(|w| w == p) || is_taken(p)) else {
             failed.push(json!({ "title": title, "error": "every numbered name for the copy is taken" }));
             continue;
         };

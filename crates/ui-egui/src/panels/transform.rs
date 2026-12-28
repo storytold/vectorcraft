@@ -5,6 +5,7 @@
 //! their X (vertical guides) and Y (horizontal ones), and a Rotate field that turns them.
 
 use std::ops::RangeInclusive;
+pub(crate) use vectorcraft_ui_dialogs::panels::transform::SQUARE_BOX;
 
 use craft::behavior::CancelReason;
 use craft::behavior::EditEvent;
@@ -25,6 +26,7 @@ use craft::ui::menu::PanelRow;
 use craft::ui::pickers::{Anchor9, ReferencePointLook};
 use craft::ui::popover::Popover;
 use craft::ui::runtime::commands::{CommandState, CommandStates};
+use craft::ui::runtime::env::UnitKind;
 use craft::ui::runtime::focus;
 use craft::ui::runtime::overlay::CloseReason;
 use craft::ui::text::{NumberField, NumberOutput, NumberPick, StepArrows};
@@ -277,7 +279,7 @@ fn kept_reference_origin(app: &mut VectorcraftApp) -> Value {
 
 /// [`reference_origin`] on the box square to the page, which X, Y, W and H go by: the `origin` param of
 /// a transform along the page's axes.
-fn page_reference_origin(app: &mut VectorcraftApp) -> Value {
+pub(crate) fn page_reference_origin(app: &mut VectorcraftApp) -> Value {
     app.selection_page_box().map_or(Value::Null, |b| panel_reference(app, &b).origin())
 }
 
@@ -477,7 +479,14 @@ fn fields<'a>(
         .groups(groups)
         .enabled(has)
         .edit_target(target);
+    let fields = with_length_steps(app, fields);
     if bar { fields.bar() } else { fields.arrangement(FieldArrangement::PositionFirst) }
+}
+
+/// `fields` with X, Y, W and H stepping by their unit's own step (0.1 cm, 0.1 in, 1 mm) while Smaller Steps for X, Y, W
+/// and H in Large Units is on, else by one whole unit.
+pub(crate) fn with_length_steps<'a>(app: &VectorcraftApp, fields: TransformFields<'a>) -> TransformFields<'a> {
+    if app.session.prefs.transform_unit_steps { fields.length_steps(UnitKind::step) } else { fields }
 }
 
 /// The active document's identity across content replacements: its id and its revert, history restore and rollback
@@ -1011,9 +1020,6 @@ pub(crate) fn turned_flip_icons(degrees: f64) -> [&'static str; 2] {
 /// selection's bounding box is turned.
 pub(crate) const FLIP_BUTTONS: [(&str, &str); 2] = [(FLIP_HORIZONTAL, FLIP_LEFT_RIGHT_ICON), (FLIP_VERTICAL, FLIP_TOP_BOTTOM_ICON)];
 
-/// View › Keep Bounding Box Square to the Page (`boundingBoxStaysSquare`).
-pub(crate) const SQUARE_BOX: &str = "view.boundingBoxStaysSquare";
-
 /// The icon of [`SQUARE_BOX`]: a tilted shape inside an upright box.
 pub(crate) const SQUARE_BOX_ICON: &str = "dc-square-bounding-box";
 
@@ -1288,7 +1294,7 @@ fn menu_command(app: &mut VectorcraftApp, id: &str, params: &Value) -> Option<Re
             if app.selection_box().is_none() {
                 return Some(Err(tl!("Nothing selected").to_string()));
             }
-            crate::dialogs::transform::open_with_origin(app, crate::dialogs::transform::Kind::Scale, |app| Some(page_reference_origin(app)));
+            crate::dialogs::transform::open_with_origin(app, crate::dialogs::transform::Kind::Scale, |app| Some(app.page_reference_origin()));
             Ok(json!({"dialog": "object.scale"}))
         }
         // The flips mirror across the panel's reference point, on the box that `basis` names.

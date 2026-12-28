@@ -117,7 +117,7 @@
 pub(crate) mod edit_tab;
 #[cfg(test)]
 pub(crate) mod fixture;
-mod prominent;
+use vectorcraft_ui_dialogs::recolor::prominent;
 
 use std::borrow::Cow;
 use std::cell::RefCell;

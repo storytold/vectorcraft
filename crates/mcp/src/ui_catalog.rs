@@ -12,6 +12,12 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "{} choose the Shared Edge Merge Tool and show the Anchor Inspector panel with its brush, coincidence and Keep Shared Points Together",
     ),
     (
+        "addon.pathtools.parallelOffsetTool",
+        "Parallel Offset Tool",
+        "",
+        "{} choose the Parallel Offset Tool and show the Parallel Offset panel with its distance, copies, corners, miter limit and Delete Original Curve",
+    ),
+    (
         "addon.arrange.zoomSelection",
         "Zoom to Selection",
         "",
@@ -127,7 +133,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "file.reopenClosed",
         "Reopen Closed Document",
         "",
-        "{position?: 1-5} undo close, restore tab, reopen tab: bring back the document closed last, or the one at `position` in File › Reopen Closed Document (1 is the newest), in its old tab place with its view, undo steps and unsaved changes, and take it off the list → {index, title}; document.activate's result when its file is open already, and a version with unsaved changes or whose file has changed then stays on the list; {pending: \"reopenClosed\"} while a dialog asks whether to reopen the closed version or the file, which has changed on disk since; document.open's result when memory ran short and the file is read again. The list holds the 5 documents a person closed last. Closes by control requests, scripts, actions and plug-ins are not on it, except a control request's close while a person's Close All or Quit waits for a file to be written, and a document that a person asks to close while a request's own close waits for one",
+        "{position?: 1-5} undo close, restore tab, reopen tab: bring back the document closed last, or the one at `position` in File › Reopen Closed Document (1 is the newest), in its old tab place with its view, undo steps and unsaved changes, and take it off the list → {index, title}; document.activate's result when its file is open already, and a version with unsaved changes or whose file has changed then stays on the list; {pending: \"reopenClosed\"} while a dialog asks whether to reopen the closed version or the file, which has changed on disk since; document.open's result when memory ran short and the file is read again. A document opened from a library item no longer saves to it when the item was deleted since the close or another document has it open for editing or saved to it since, and `warnings` says so. The list holds the 5 documents a person closed last. Closes by control requests, scripts, actions and plug-ins are not on it, except a control request's close while a person's Close All or Quit waits for a file to be written, and a document that a person asks to close while a request's own close waits for one",
     ),
     ("file.reopenClosed1", "Reopen Closed Document 1", "", "{} bring back the document closed last (file.reopenClosed)"),
     ("file.reopenClosed2", "Reopen Closed Document 2", "", "{} bring back the document closed second to last (file.reopenClosed)"),
@@ -194,7 +200,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "file.exportForScreens",
         "Export for Screens…",
         "Cmd+Alt+E",
-        "{} opens the dialog (on the document's last settings; while the Artboard tool is in use, with the artboards it has selected chosen); with params = document.exportForScreens (name?: filename pattern, blank restores the default item names and omitted uses any preset pattern; no folder on the web: downloads the files or the zip; openLocation: shows the first file in the file manager; a folder on the desktop with Background Export on and no action recording: the files are written in the background → {background: true, status}; when a file to write is there, it asks before it writes → {pending: \"replaceFiles\"})",
+        "{} opens the dialog (on the document's last settings; while the Artboard tool is in use, with the artboards it has selected chosen); with params = document.exportForScreens (name?: filename pattern, blank restores the default item names and omitted uses any preset pattern; no folder on the web: downloads the files or the zip; openLocation: shows the first file in the file manager, except for a control or MCP request; a folder on the desktop with Background Export on and no action recording: the files are written in the background → {background: true, status}; when a file to write is there, it asks before it writes → {pending: \"replaceFiles\"})",
     ),
     ("file.documentSetup", "Document Setup…", "Cmd+Alt+P", "{}"),
     ("file.newDialog", "New…", "Cmd+N", "{} opens the New Document dialog"),
@@ -447,7 +453,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "pointOptions.showHandles",
         "Show Handles When Multiple Anchors Are Selected",
         "",
-        "{} toggle Selection & Anchor Display › Show Handles When Multiple Anchors Are Selected: off, Direct Selection, the Anchor Point tool and the Pen with Alt show direction handles only while a single anchor is selected → true when on",
+        "{} toggle Selection & Anchor Display › Show Handles When Multiple Anchors Are Selected (showHandlesMultipleAnchors, false by default): off, Direct Selection, the Anchor Point tool and the Pen with Alt show only the direction handles of selected segments, and those of an anchor selected on its own with the ones that face it → true when on",
     ),
     (
         "pointOptions.deleteKeepsPathsJoined",
@@ -992,6 +998,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "{on?: bool} macOS desktop app: shows or hides the bar at the top of the screen while the Application Frame is off, and is an error while it is on; a full screen mode does not use the setting until it ends; without `on` it toggles; saved with the preferences; returns the saved setting",
     ),
     ("window.control", "Control", "", "{}"),
+    ("window.statusBar", "Status Bar", "", "{} toggle the status bar at the bottom of the window; returns the new visibility"),
     ("window.helpBar", "Help Bar", "", "{} toggle the tool-help strip independently of the status bar; returns the new visibility"),
     (
         "window.documentBar",
@@ -1010,6 +1017,12 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "Control Bar Options",
         "",
         "{group: \"snapping\"|\"anchors\"|\"toolOptions\"|\"objectOptions\"|\"imageOptions\"|\"fillStroke\"|\"opacity\"|\"graphicStyle\"|\"character\"|\"paragraph\"|\"verticalAlignment\"|\"alignDistribute\"|\"transform\"|\"artboardOptions\"|\"documentOptions\", visible?: bool} turn a group of the Control bar's options on (true), off (false) or toggle it (omitted), as the bar's panel menu does; a group that is off stays out of the bar even while its tool or object is selected, and one that is on shows only while the selection or the tool calls for it; every group starts on; kept with the workspace; another group or a `visible` that is not true or false is an error and changes nothing; returns {group, visible}",
+    ),
+    (
+        "window.panelsInOneList",
+        "Show All Panels in One List",
+        "",
+        "{} toggle User Interface › Menus › Show All Panels in One List to move items from Color Tools, Object Tools, Images, Output, Web and Scripting, and Artwork Libraries to the top level of Window, along with the bars in Toolbars and Fonts and Retype in Type → true when on",
     ),
     (
         "window.toolbar",
@@ -1173,7 +1186,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "window.quickPenToolbar",
         "Quick Pen Toolbar",
         "",
-        "{} show or hide the toolbar the Quick Pen tool shows on the canvas (toggles; returns whether it shows), as Window › Quick Pen Toolbar and the toolbar's More Options › Hide Toolbar do; selecting the Quick Pen tool shows it again",
+        "{} show or hide the toolbar the Quick Pen tool shows on the canvas (toggles; returns whether it shows), as Quick Pen Toolbar in the Window menu and the toolbar's More Options › Hide Toolbar do; selecting the Quick Pen tool shows it again",
     ),
     (
         "window.quickPenToolbar.pin",
@@ -1950,7 +1963,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "ui.tracingPresetsDialog",
         "Tracing Presets…",
         "",
-        "{selected?: preset name (default Default)} open Edit → Tracing Presets (dialog `tracingPresets`, field `selected`): the built-in presets (in brackets, read-only) and the saved ones, with the selected one's settings. New… (from the selected preset) and Edit… (a saved one) open the preset editor (dialog `tracingPreset`, fields `name` and `params`, the tracing settings): OK runs imageTrace.presets.save and returns to Tracing Presets, and a name of a built-in preset, Custom or another saved preset keeps the editor open; Cancel returns with nothing saved. Delete runs imageTrace.presets.delete; Import… runs imageTrace.presets.import, and when saved presets have names in the file, asks (dialog `tracingPresetsReplace`) whether to replace them (OK) or keep them (Cancel); Export… runs imageTrace.presets.export on every saved preset",
+        "{selected?: preset name (default Default)} open Edit → Tracing Presets (dialog `tracingPresets`, field `selected`; a name that no preset has is an error, here and in the field): the built-in presets (in brackets, read-only) and the saved ones, with the selected one's settings. New… (from the selected preset) and Edit… (a saved one) open the preset editor (dialog `tracingPreset`, fields `name` and `params`, the tracing settings): OK runs imageTrace.presets.save and returns to Tracing Presets, and a name of a built-in preset, Custom or another saved preset keeps the editor open; Cancel returns with nothing saved. Delete runs imageTrace.presets.delete; Import… runs imageTrace.presets.import, and when saved presets have names in the file, asks (dialog `tracingPresetsReplace`) whether to replace them (OK) or keep them (Cancel); Export… runs imageTrace.presets.export on every saved preset",
     ),
     (
         "ui.flattenerPreview",
@@ -2117,7 +2130,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "ui.menuDialog",
         "Menu Dialog",
         "",
-        "{command: object.move|object.rotate|object.scale|object.reflect|object.shear|object.transformEach|path.average|path.averageJoin|object.path.offsetPath|object.path.simplify|object.path.smooth|object.path.splitIntoGrid|object.vectorHalftone|object.stepAndRepeat|artboard.rearrange|artboard.rename|object.envelope.makeWithWarp|object.envelope.resetWithWarp|object.envelope.makeWithMesh|object.envelope.resetWithMesh|object.envelope.options|addon.arrange.grid|addon.arrange.offset|addon.arrange.replace|addon.arrange.size|addon.arrange.match|addon.arrange.groupRows|addon.packaging.setFoldAngle|addon.pathtools.cornerSet|addon.pathtools.divideDashes|addon.pathtools.bridge|addon.pathtools.commonTangents|addon.pathtools.tangentCircle|addon.type.textTweaker|addon.type.fontSheet|addon.type.numbers|addon.color.swatchLegend|addon.color.screenMarks|addon.arrange.randomizeOpacity|addon.arrange.sort|addon.arrange.artboardGuides|addon.arrange.markBounds|addon.color.applyNearestSwatch|addon.color.randomFill|addon.select.byArtboards|addon.select.editPointsOnly|addon.cleanup.releaseAll|addon.document.floodFillArtboards|type.smartPunctuation|variable.define|variable.rename|variable.bind|dataset.new|dataset.set|dataset.rename|dataset.select} open the dialog that command's menu item opens (its `key` in ui.inspect is the command id, except `transformEach` for object.transformEach, `envelopeWarp` for object.envelope.makeWithWarp and object.envelope.resetWithWarp, `envelopeMesh` for object.envelope.makeWithMesh and object.envelope.resetWithMesh, `variables` for variable.define and variable.rename and variable.bind and dataset.new and dataset.set and dataset.rename and dataset.select, `envelopeOptions` for object.envelope.options, `addon.pathtools.commonTangents` for addon.pathtools.bridge, `smoothSlider` for object.path.smooth, and `simplifySlider` for object.path.simplify; the dialogs of addon.color.applyNearestSwatch and addon.select.byArtboards have no `key`; smoothSlider and simplifySlider are the sliders over the canvas, with field `level`, and object.path.simplify opens its dialog `object.path.simplify` instead once OK in that dialog keeps the settings (`retain`); addon.arrange.artboardGuides fails when the document has no artboards; Set Fold Angle's `angle` is the selected fold lines' angle, and it is refused while the selection has no fold line it can change; addon.document.floodFillArtboards is refused, with the command's reason, while that command is disabled (for example with no document open); Scale and Transform Each have `corners` and `strokes`, from the preferences, which OK updates; Transform Each opens on the values it was last confirmed with (not `copy`), and its Copy button confirms with `copy: true`; the envelope dialogs start from the selected envelope, Make opens as Reset (`reset: true`) while one is selected; variable.rename opens only while the document has a variable, and dataset.set and dataset.rename only while it has a data set, and otherwise the status bar says why; ui.dialog.set, ui.dialog.confirm and ui.dialog.cancel take the dialog's `id` from ui.inspect, or `top`, not its `key`)",
+        "{command: object.move|object.rotate|object.scale|object.reflect|object.shear|object.transformEach|path.average|path.averageJoin|object.path.offsetPath|object.path.simplify|object.path.smooth|object.path.splitIntoGrid|object.vectorHalftone|object.stepAndRepeat|artboard.rearrange|artboard.rename|object.envelope.makeWithWarp|object.envelope.resetWithWarp|object.envelope.makeWithMesh|object.envelope.resetWithMesh|object.envelope.options|addon.arrange.grid|addon.arrange.offset|addon.arrange.replace|addon.arrange.size|addon.arrange.match|addon.arrange.groupRows|addon.packaging.setFoldAngle|addon.pathtools.cornerSet|addon.pathtools.divideDashes|addon.pathtools.bridge|addon.pathtools.commonTangents|addon.pathtools.tangentCircle|addon.type.textTweaker|addon.type.fontSheet|addon.type.numbers|addon.color.swatchLegend|addon.color.screenMarks|addon.arrange.randomizeOpacity|addon.arrange.sort|addon.arrange.artboardGuides|addon.arrange.markBounds|addon.color.applyNearestSwatch|addon.color.randomFill|addon.select.byArtboards|addon.select.editPointsOnly|addon.cleanup.releaseAll|addon.document.floodFillArtboards|type.smartPunctuation|type.compositeFonts.set|type.kinsokuSets.set|type.mojikumiSets.set|variable.define|variable.rename|variable.bind|dataset.new|dataset.set|dataset.rename|dataset.select} open the dialog that command's menu item opens (its `key` in ui.inspect is the command id, except `transformEach` for object.transformEach, `envelopeWarp` for object.envelope.makeWithWarp and object.envelope.resetWithWarp, `envelopeMesh` for object.envelope.makeWithMesh and object.envelope.resetWithMesh, `variables` for variable.define and variable.rename and variable.bind and dataset.new and dataset.set and dataset.rename and dataset.select, `envelopeOptions` for object.envelope.options, `compositeFonts` for type.compositeFonts.set, `addon.pathtools.commonTangents` for addon.pathtools.bridge, `smoothSlider` for object.path.smooth, and `simplifySlider` for object.path.simplify; the dialogs of addon.color.applyNearestSwatch and addon.select.byArtboards have no `key`; smoothSlider and simplifySlider are the sliders over the canvas, with field `level`, and object.path.simplify opens its dialog `object.path.simplify` instead once OK in that dialog keeps the settings (`retain`); addon.arrange.artboardGuides fails when the document has no artboards; Set Fold Angle's `angle` is the selected fold lines' angle, and it is refused while the selection has no fold line it can change; addon.document.floodFillArtboards is refused, with the command's reason, while that command is disabled (for example with no document open); Scale and Transform Each have `corners` and `strokes`, from the preferences, which OK updates; Transform Each opens on the values it was last confirmed with (not `copy`), and its Copy button confirms with `copy: true`; the envelope dialogs start from the selected envelope, Make opens as Reset (`reset: true`) while one is selected; variable.rename opens only while the document has a variable, and dataset.set and dataset.rename only while it has a data set, and otherwise the status bar says why; ui.dialog.set, ui.dialog.confirm and ui.dialog.cancel take the dialog's `id` from ui.inspect, or `top`, not its `key`)",
     ),
     (
         "ui.widthPointEdit",
@@ -2141,7 +2154,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "ui.smoothAuto",
         "Auto-Smooth",
         "",
-        "{} the open Smooth slider (Object › Path › Smooth, the canvas context menu's Smooth… and the Contextual Task Bar's Smooth open it: a canvas popover with slider `level` 0..100, object.path.smooth's level, opening at the level object.path.smooth {auto: true} picks, previewed on the canvas until Enter or a click outside the popover keeps the result, recording one undo step if the paths changed and none otherwise; Escape restores the paths; ui.inspect lists the popover as dialog `smoothSlider` with field `level`, ui.dialog.set moves the slider (refusing a level outside 0..100), ui.dialog.confirm keeps the result as Enter does, and ui.dialog.cancel restores the paths as Escape does) moves to the level object.path.smooth {auto: true} picks and previews it → {level}; an error when the slider isn't open",
+        "{} the open Smooth slider (Object › Path › Smooth, the canvas context menu's Smooth… and the Contextual Task Bar's Smooth open it: a canvas popover with slider `level` 0..100, object.path.smooth's level, opening at 0 (untouched), previewed on the canvas until Enter, Close, or a click outside the popover keeps the result, recording one undo step if the paths changed and none otherwise; Escape restores the paths; ui.inspect lists the popover as dialog `smoothSlider` with field `level`, ui.dialog.set moves the slider (refusing a level outside 0..100), ui.dialog.confirm keeps the result as Enter does, and ui.dialog.cancel restores the paths as Escape does) moves to the adaptive level object.path.smooth {auto: true} picks and previews it → {level}; an error when the slider isn't open",
     ),
     (
         "ui.simplifyMoreOptions",
@@ -2272,7 +2285,12 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
     ("file.openRecent28", "Open Recent File 28", "", "{}"),
     ("file.openRecent29", "Open Recent File 29", "", "{}"),
     ("file.openRecent30", "Open Recent File 30", "", "{}"),
-    ("file.reveal", "Show in Folder", "", "{} show the document's file in the system file manager (desktop) → {path}"),
+    (
+        "file.reveal",
+        "Show in Folder",
+        "",
+        "{} show the document's file in the system file manager (desktop; not over the control channel or MCP) → {path}",
+    ),
     (
         "file.cancelExport",
         "Cancel Export",
@@ -2325,13 +2343,13 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "links.editOriginal",
         "Edit Original",
         "",
-        "{id?} open the file of linked image `id` (default: the selected linked image) in the system's default app for its type (Links panel, Edit › Edit Original; only a regular file with the extension of a format document.open reads, and not over the control channel or MCP); a placed document's file opens here in a new tab, and saving it updates the documents placing it → {path}; edits saved elsewhere show after links.update",
+        "{id?} open the file of linked image `id` (default: the selected linked image) in the system's default app for its type (Links panel, Edit › Edit Original; only a regular file with the extension of a format document.open reads, and not over the control channel or MCP); a placed document's file opens here in a new tab, and saving it updates the documents placing it → {path} (where the file was found); edits saved elsewhere show after links.update",
     ),
     (
         "links.reveal",
         "Show in Folder",
         "",
-        "{id?} show the file of linked image `id` (default: the selected linked image) in the system's file manager → {path}",
+        "{id?} show the file of linked image or placed document `id` (default: the selected linked image or placed document) in the system's file manager (not over the control channel or MCP) → {path} (where the file was found)",
     ),
     (
         "links.copyInfo",
@@ -2704,7 +2722,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "ui.runInstalledScript",
         "Run Script",
         "",
-        "{path: a script's path as script.listInstalled gives it} run a script of the Scripts folder, as its File › Scripts item does (script.run with installed reads the file once, checks it again and runs that text, so its #include lines and $.evalFile read in the folder that read found), without the warning Other Script… shows; a file that is no longer a .js, .mjs or .jsx file in the folder or a subfolder at most 4 levels below it, or that is or lies behind a link or is hidden, is not run, and the menu's listing is read again; with Preferences › General › Run Startup Scripts on, the startup scripts run first (script.startup.run) and script.run's reply also holds `startup`, script.startup.run's reply; while a startup script runs before it the reply is {running: true, queued: true}, and a later failure to start shows in the status bar",
+        "{path: a script's path as script.listInstalled gives it | script: its path below the Scripts folder with / between the folders, as its menu item, its shortcut and its toolbar button give it} run a script of the Scripts folder, as its File › Scripts item does (script.run with installed reads the file once, checks it again and runs that text, so its #include lines and $.evalFile read in the folder that read found), without the warning Other Script… shows; a file that is no longer a .js, .mjs or .jsx file in the folder or a subfolder at most 4 levels below it, or that is or lies behind a link or is hidden, is not run, and the menu's listing is read again; with Preferences › General › Run Startup Scripts on, the startup scripts run first (script.startup.run) and script.run's reply also holds `startup`, script.startup.run's reply; while a startup script runs before it the reply is {running: true, queued: true}, and a later failure to start shows in the status bar",
     ),
     (
         "ui.checkScript",
@@ -2844,5 +2862,5 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "",
         "{} open the Find and Replace dialog (Edit › Find and Replace…; listed last in ui.inspect's `dialogs`, with key null; fields and buttons as ui.paramDialog with edit.findReplace)",
     ),
-    ("ui.retype", "Retype", "", "{} open the Retype panel (Window › Retype) or start Retype"),
+    ("ui.retype", "Retype", "", "{} open the Retype panel (Retype in the Window menu) or start Retype"),
 ];

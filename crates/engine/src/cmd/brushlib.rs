@@ -19,7 +19,7 @@ use vectorcraft_brush::{
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, FillLayer, ImageBlob, ImageObject, Node, NodeId, NodeKind, PatternDef, Symbol};
 
-use super::brushsym::{apply_brush, brush_targets, roots, stroke_paint};
+use super::brushsym::{apply_brush, brush_stroke, brush_targets, roots};
 use super::clipboard::Clipboard;
 use super::clipboard::resources::{Imported, SwatchChoices};
 use super::patterncmds::add_pattern;
@@ -1374,14 +1374,14 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     let imported = clip.import_into(&mut probe, &choices, false)?;
     let doc_names: Vec<String> = picked.iter().map(|n| target(&imported.renamed, n)).collect();
     let paths = if apply { brush_targets(&st.doc, &roots(s, p)?) } else { vec![] };
-    let paint = stroke_paint(s);
+    let look = brush_stroke(s);
     if imported.added > 0 || !paths.is_empty() {
         let label = if imported.added > 0 { "Add to Brushes" } else { "Apply Brush" };
         s.edit(label, |d, _| {
             *d = probe;
             if let Some(first) = doc_names.first() {
                 d.unknown.insert(brush::CURRENT_KEY.into(), json!(first));
-                apply_brush(d, &paths, first, &paint);
+                apply_brush(d, &paths, first, &look);
             }
             Ok(())
         })?;
@@ -1412,8 +1412,8 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
 fn load(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "brush.loadLibrary";
     let mut warnings = vec![];
-    let (info, lib) = s.brush_libraries.load(p, C, |bytes, file| {
-        let mut loaded = super::fileio::load_library_document(file, bytes, p).map_err(|e| bad(C, e.to_string()))?;
+    let (info, lib) = s.brush_libraries.load(p, C, |held, file| {
+        let mut loaded = super::fileio::load_library_document(file, held, p, C)?;
         if loaded.preview_only {
             return Err(bad(C, "only this Affinity file's embedded preview could be read; use File › Open to see it with its warning"));
         }

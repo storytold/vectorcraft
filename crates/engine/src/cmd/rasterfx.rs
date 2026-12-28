@@ -285,6 +285,23 @@ pub(crate) fn rasterize_band_warning(before: u64) -> Option<&'static str> {
     (vectorcraft_render::rasterize_band_fallbacks() != before).then_some(RASTERIZE_BAND_FALLBACK)
 }
 
+/// The note for a contour gradient drawn with its first stop.
+pub const CONTOUR_FALLBACK: &str = "a contour gradient could not be rasterized and uses its first color stop";
+
+/// The contour gradients drawn with their first stop, and at a lower resolution, on this thread so far.
+pub(crate) fn contour_counts() -> (usize, usize) {
+    (vectorcraft_render::contour_fallbacks(), vectorcraft_render::contour_reductions())
+}
+
+/// The notes for the contour gradients drawn since [`contour_counts`] stood at `before`:
+/// [`CONTOUR_FALLBACK`], and the one for a gradient drawn at a lower resolution to fit the cell or
+/// work limit.
+pub(crate) fn contour_warnings(before: (usize, usize)) -> impl Iterator<Item = &'static str> {
+    let (fallbacks, reduced) = contour_counts();
+    let coarser = effects::contour::ContourRaster::REDUCED_WARNING;
+    (fallbacks != before.0).then_some(CONTOUR_FALLBACK).into_iter().chain((reduced != before.1).then_some(coarser))
+}
+
 /// What baking has left out on this thread so far, for [`left_out_warnings`].
 #[derive(Clone, Copy)]
 pub(crate) struct LeftOut {
@@ -294,11 +311,18 @@ pub(crate) struct LeftOut {
     blend_steps: u64,
     /// [`effects::files_shown_unbaked`].
     files: u64,
+    /// [`effects::art_left_out`].
+    art: u64,
 }
 
 impl LeftOut {
     pub(crate) fn so_far() -> Self {
-        Self { group_effects: effects::group_effects_left_out(), blend_steps: effects::blend_steps_left_out(), files: effects::files_shown_unbaked() }
+        Self {
+            group_effects: effects::group_effects_left_out(),
+            blend_steps: effects::blend_steps_left_out(),
+            files: effects::files_shown_unbaked(),
+            art: effects::art_left_out(),
+        }
     }
 
     /// Whether baking has left out the steps of a blend since then.
@@ -325,18 +349,21 @@ impl LeftOut {
 /// tell already. [`effects::REPEATER_UNDISTORTED`] when placed files were taken into other art without
 /// the distortion of their Repeaters, which no writer sees, or else
 /// [`effects::GROUP_EFFECTS_LEFT_OUT`] when the effects of a group or layer were left out. And
-/// [`effects::BLEND_STEPS_LEFT_OUT`] when a blend was left to be blended from its baked keys.
+/// [`effects::BLEND_STEPS_LEFT_OUT`] when a blend was left to be blended from its baked keys, and
+/// [`effects::ART_LEFT_OUT`] when the art of other live objects or of symbol instances did not fit.
 pub(crate) fn left_out_warnings<'a>(before: LeftOut, given: impl Iterator<Item = &'a str>) -> Vec<&'static str> {
     let now = LeftOut::so_far();
     let (mut undistorted, mut group_effects) = (now.files != before.files, now.group_effects != before.group_effects);
-    let mut blend_steps = now.blend_steps != before.blend_steps;
+    let (mut blend_steps, mut art) = (now.blend_steps != before.blend_steps, now.art != before.art);
     for w in given {
         undistorted &= w != effects::REPEATER_UNDISTORTED;
         group_effects &= w != effects::REPEATER_UNDISTORTED && w != effects::GROUP_EFFECTS_LEFT_OUT;
         blend_steps &= w != effects::BLEND_STEPS_LEFT_OUT;
+        art &= w != effects::ART_LEFT_OUT;
     }
     let left_out = if undistorted { Some(effects::REPEATER_UNDISTORTED) } else { group_effects.then_some(effects::GROUP_EFFECTS_LEFT_OUT) };
-    left_out.into_iter().chain(blend_steps.then_some(effects::BLEND_STEPS_LEFT_OUT)).collect()
+    let others = [blend_steps.then_some(effects::BLEND_STEPS_LEFT_OUT), art.then_some(effects::ART_LEFT_OUT)];
+    left_out.into_iter().chain(others.into_iter().flatten()).collect()
 }
 
 /// Add [`left_out_warnings`] to `warnings`.
@@ -347,13 +374,19 @@ pub(crate) fn note_left_out(before: LeftOut, warnings: &mut Vec<String>) {
 
 /// What `draw` returns, with the notes a raster export gives for the pixels it draws on this thread,
 /// in a PNG export's order: an image that couldn't be decoded ([`undecoded_warning`]), then a
-/// Rasterize image made at the surrounding drawing's resolution, then white strokes left in halftone dots.
+/// Rasterize image made at the surrounding drawing's resolution, then contour gradients drawn with
+/// their first stop or at a lower resolution, then white strokes left in halftone dots.
 pub fn with_render_warnings<R>(draw: impl FnOnce() -> R) -> (R, Vec<&'static str>) {
     let failed = vectorcraft_render::decode_failures();
     let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
+    let contours = contour_counts();
     let uncut_before = uncut_strokes();
     let drawn = draw();
-    let warnings = undecoded_warning(failed).into_iter().chain(rasterize_band_warning(band_fallbacks)).chain(uncut_strokes_warning(uncut_before));
+    let warnings = undecoded_warning(failed)
+        .into_iter()
+        .chain(rasterize_band_warning(band_fallbacks))
+        .chain(contour_warnings(contours))
+        .chain(uncut_strokes_warning(uncut_before));
     (drawn, warnings.collect())
 }
 
@@ -381,11 +414,18 @@ pub use super::fonts::checking_type_edges;
 /// runs over its edge, then a stroke outline drawn with its inner lobes
 /// (`STROKE_OUTLINE_LOBES`), then those of [`with_render_warnings`], then type in a missing font or
 /// style (drawn in another one), then linked files drawn from their previews. A canceled draw gives
-/// no notes.
-pub fn with_png_export_warnings<R>(doc: &Document, artboard: usize, draw: impl FnOnce(&Document) -> R) -> (R, Vec<String>) {
+/// no notes. The document's links are looked for from `base`. `trace_options` identifies
+/// which Image Trace views draw their source images in the render.
+pub fn with_png_export_warnings<R>(
+    doc: &Document,
+    base: super::links::LinkBase<'_>,
+    artboard: usize,
+    trace_options: Option<&RenderOptions>,
+    draw: impl FnOnce(&Document) -> R,
+) -> (R, Vec<String>) {
     use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
 
-    let (full, linked) = super::place::document::full_documents(doc);
+    let (full, linked) = super::place::document::full_documents(doc, base);
     let _reads = full.use_prepared_placed_reads();
     let art = full.without_edit_modes();
     let art = art.without_template_sublayers();
@@ -401,8 +441,9 @@ pub fn with_png_export_warnings<R>(doc: &Document, artboard: usize, draw: impl F
         warnings.push(STROKE_OUTLINE_LOBES.into());
     }
     warnings.extend(notes.into_iter().map(str::to_owned));
-    warnings.extend(super::fonts::substitution_warning(shown, &shown.layers, Some(&regions), super::fileio::HiddenArtwork::Omitted));
-    warnings.extend(linked);
+    let hidden = super::fileio::HiddenArtwork::Omitted;
+    warnings.extend(super::fonts::substitution_warning(shown, &shown.layers, Some(&regions), hidden));
+    warnings.extend(super::fonts::drawn_preview_warnings_with_trace_views(&linked, shown, &[], Some(&regions), hidden, trace_options));
     (drawn, warnings)
 }
 
@@ -862,20 +903,20 @@ pub(crate) fn raster_images(d: &Document, n: &Node, below: bool, members: bool) 
     1 + u32::from(masked)
 }
 
-/// The images [`raster_image`] made in `n`: those it shows, an opacity mask's included, each once.
-pub(crate) fn images_made(n: &Node) -> u32 {
-    fn keys(n: &Node, found: &mut std::collections::BTreeSet<String>) {
+/// The keys of the images `n` shows, an opacity mask's included.
+pub(crate) fn image_keys(n: &Node) -> BTreeSet<String> {
+    let mut found = BTreeSet::new();
+    vectorcraft_doc::swatches::walk_with_masks(n, &mut |n| {
         if let NodeKind::Image(im) = &n.kind {
             found.insert(im.key.clone());
         }
-        if let Some(m) = &n.extras().mask {
-            keys(&m.art, found);
-        }
-        n.children().into_iter().flatten().for_each(|c| keys(c, found));
-    }
-    let mut found = Default::default();
-    keys(n, &mut found);
-    u32::try_from(found.len()).unwrap_or(u32::MAX)
+    });
+    found
+}
+
+/// The images [`raster_image`] made in `n`: those it shows ([`image_keys`]), each once.
+pub(crate) fn images_made(n: &Node) -> u32 {
+    u32::try_from(image_keys(n).len()).unwrap_or(u32::MAX)
 }
 
 /// The pixels of each image [`raster_image`] makes of the raster effects of `n` in `d` with `below`
@@ -1119,18 +1160,22 @@ fn places(map: Affine) -> bool {
     det.is_finite() && det.abs() > 1e-12
 }
 
-/// The blending mode of the one fill or stroke that path or compound path `n` paints, which the image
-/// of that fill or stroke takes: rendered alone, over nothing, it can't blend with the art below. `None`
-/// for a mode of Normal, for an object that blends or isolates itself or has raster effects around its
-/// fills and strokes, and with shadows and outer glows, which have modes of their own.
+/// The blend mode that an image of a path or compound path inherits from its single painted fill or
+/// stroke. The object must use Normal blending without isolation or object-level raster effects.
+/// A fill or stroke in Normal returns `None`, as does one with a shadow or outer glow that draws
+/// beside its pixels. A later pixel-changing effect on the same fill or stroke absorbs that shadow
+/// or glow into the image.
 pub(crate) fn row_blend(n: &Node) -> Option<BlendMode> {
     let alone = matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
         && n.blend == BlendMode::Normal
         && !n.isolate
-        && effects::raster_effects(&n.appearance.effects).is_empty()
-        && !raster_fx(n).iter().any(RasterFx::is_below);
+        && effects::raster_effects(&n.appearance.effects).is_empty();
     let mut painted = n.appearance.items.iter().filter(|i| effects::paints(i));
     let item = painted.next().filter(|_| alone && painted.next().is_none())?;
+    let fx = effects::raster_effects(item.effects());
+    if effects::beside_pixels(&fx).iter().any(RasterFx::is_below) {
+        return None;
+    }
     Some(item.blend()).filter(|blend| *blend != BlendMode::Normal)
 }
 
@@ -1191,9 +1236,10 @@ pub(crate) fn replace_with_image(mut v: Node, image: Node) -> Node {
 /// group alone has the object's attributes (SVG id, data, events, URL, tags) and slice options, but
 /// the art keeps the data that tools read from a path itself ([`vectorcraft_doc::ObjectAttributes::tool_data`]).
 pub(crate) fn put_below(d: &mut Document, m: &mut Node, image: Node) {
+    let above_clip = usize::from(m.clipping_path_index() == Some(0));
     match &mut m.kind {
         NodeKind::Group { children, clip: false } => children.insert(0, Arc::new(image)),
-        NodeKind::Layer { children, clip, .. } => children.insert(usize::from(*clip).min(children.len()), Arc::new(image)),
+        NodeKind::Layer { children, .. } => children.insert(above_clip.min(children.len()), Arc::new(image)),
         _ => {
             // Taken before the copy is made, as tags can hold megabytes of text.
             let mut extras = m.extras_mut();
@@ -1310,12 +1356,14 @@ pub(crate) fn loses_blend(n: &Node) -> bool {
 }
 
 /// [`loses_blend`] for an image of `n` that takes the blend mode of its one fill or stroke
-/// ([`row_blend`]): that mode is not lost, and what other effects paint with modes of their own is.
+/// ([`row_blend`]). The image keeps that mode. Shadows and glows drawn beside the pixels can lose
+/// their separate blending.
 pub(crate) fn image_loses_blend(n: &Node) -> bool {
     if row_blend(n).is_none() {
         return loses_blend(n);
     }
-    effects::pixels_blend(n) != BlendMode::Normal || mixes_blends(n) || loses_inner_glow(n)
+    let beside = |i: &AppearanceItem| effects::beside_pixels(&effects::raster_effects(i.effects())).iter().any(effects::paints_with_mode);
+    effects::pixels_blend(n) != BlendMode::Normal || n.appearance.items.iter().filter(|i| effects::paints(i)).any(beside) || loses_inner_glow(n)
 }
 
 /// Does shadow or outer glow `fx` paint with a blend mode?
@@ -1328,7 +1376,7 @@ fn loses_row_or_shadow_blend(n: &Node) -> bool {
     if effects::pixels_blend(n) != BlendMode::Normal {
         return true;
     }
-    let shadows = |effects: &[Effect]| effects::raster_effects(effects).iter().any(blends_below);
+    let shadows = |effects: &[Effect]| effects::beside_pixels(&effects::raster_effects(effects)).iter().any(blends_below);
     let row_blends = |i: &AppearanceItem| effects::paints(i) && (i.blend() != BlendMode::Normal || shadows(i.effects()));
     let rows = || row_blends_reach_backdrop(n) && n.appearance.items.iter().any(row_blends);
     !n.isolate && (shadows(&n.appearance.effects) || rows())
@@ -1341,20 +1389,23 @@ fn loses_inner_glow(n: &Node) -> bool {
 /// Does an Inner Glow with a blend mode, of `n` or of a fill or stroke of it, blend with the art under
 /// what it paints on, through translucent paint?
 fn inner_glow_blends(n: &Node) -> bool {
-    let blends = |fx: &RasterFx| matches!(fx, RasterFx::InnerGlow { mode, opacity, .. } if *mode != BlendMode::Normal && *opacity > 0.0);
+    let mode_glow = |fx: &RasterFx| matches!(fx, RasterFx::InnerGlow { mode, opacity, .. } if *mode != BlendMode::Normal && *opacity > 0.0);
+    let blends = |fx: &[RasterFx]| effects::beside_pixels(fx).iter().any(mode_glow);
     let see_through = |paint: &Paint| matches!(paint, Paint::Pattern { .. }) || effects::opaque_paint(paint).1.is_some();
     let translucent = |i: &AppearanceItem| i.opacity() < 1.0 || see_through(i.paint());
     // A positive blur or Feather radius leaves the fill or stroke translucent along its edges.
     let soft_edges =
-        |fx: &[RasterFx]| fx.iter().any(|fx| matches!(fx, RasterFx::GaussianBlur { radius, .. } | RasterFx::Feather { radius } if *radius > 0.0));
-    if matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Text(_))
-        && effects::raster_effects(&n.appearance.effects).iter().any(blends)
-    {
-        // An opaque fill with hard edges covers all that the glow paints on, and a stroke does not.
-        let covers_glow = |i: &AppearanceItem| i.is_fill() && !translucent(i) && !soft_edges(&effects::raster_effects(i.effects()));
+        |fx: &[RasterFx]| fx.iter().any(|fx| matches!(fx, RasterFx::GaussianBlur { radius, .. } | RasterFx::Feather { radius, .. } if *radius > 0.0));
+    let own = effects::raster_effects(&n.appearance.effects);
+    if matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Text(_)) && blends(&own) {
+        let soft = effects::inner_glow_over_soft_paint(&own);
+        // An opaque fill with hard edges covers all that the glow paints on, unless an effect of the
+        // object changed them, and a stroke does not.
+        let covers_glow = |i: &AppearanceItem| !soft && i.is_fill() && !translucent(i) && !soft_edges(&effects::raster_effects(i.effects()));
         let mut rows = n.appearance.items.iter().filter(|i| effects::paints(i)).peekable();
         // Type without fills and strokes of its own has those of its characters.
-        let characters = matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| !r.style.fill.is_none() && see_through(&r.style.fill)));
+        let shows = |fill: &Paint| !fill.is_none() && (soft || see_through(fill));
+        let characters = matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| shows(&r.style.fill)));
         if (characters || rows.peek().is_some()) && !rows.any(covers_glow) {
             return true;
         }
@@ -1362,7 +1413,7 @@ fn inner_glow_blends(n: &Node) -> bool {
     draws_rows_directly(n)
         && n.appearance.items.iter().any(|i| {
             let fx = effects::raster_effects(i.effects());
-            effects::paints(i) && fx.iter().any(blends) && (translucent(i) || soft_edges(&fx))
+            effects::paints(i) && blends(&fx) && (translucent(i) || effects::inner_glow_over_soft_paint(&fx))
         })
 }
 
@@ -1420,16 +1471,17 @@ pub(crate) fn splits_for_blends(n: &Node) -> bool {
         }
 }
 
-/// Does one image hold a fill or stroke of `n` with a shadow or glow of its own, where the canvas
-/// blends one of the two with the art under them: the fill or stroke by its blend mode, or its shadow
-/// or outer glow? The image has one blend mode for both. Effects that paint only below have an image
-/// of their own.
+/// An image of a fill or stroke of `n` has one blend mode for the paint and its effects.
+/// The canvas can blend the paint separately even when a pixel effect takes an earlier shadow or
+/// glow into its pixels. Only shadows and glows after the last pixel effect blend with the backdrop
+/// on their own. Effects that paint only below have an image of their own.
 fn mixes_blends(n: &Node) -> bool {
     n.appearance.items.iter().filter(|i| effects::paints(i)).any(|i| {
         let mut fx = effects::raster_effects(i.effects());
         fx.retain(|fx| fx.mode().is_none() || effects::paints_with_mode(fx));
         let blended = i.blend() != BlendMode::Normal;
-        !fx.iter().all(RasterFx::is_below) && fx.iter().any(|fx| blends_below(fx) || (blended && fx.mode().is_some()))
+        !fx.iter().all(RasterFx::is_below)
+            && (effects::beside_pixels(&fx).iter().any(blends_below) || (blended && fx.iter().any(|fx| fx.mode().is_some())))
     })
 }
 
@@ -1586,10 +1638,12 @@ fn needs_shown(n: &Node, which: Which) -> bool {
 /// [`needs`] of the members of group or layer `n`. The clipping path of one with a Pathfinder effect
 /// counts as the member it is in that effect, too.
 fn members_need(n: &Node, which: Which) -> bool {
-    let Some((first, rest)) = n.children().and_then(|ch| ch.split_first()) else { return false };
-    let first_needs =
-        if n.clips() { clip_paint_needs(first, which) || (effects::has_pathfinder(n) && needs(first, which)) } else { needs(first, which) };
-    first_needs || rest.iter().any(|c| needs(c, which))
+    let clip = n.clipping_path_index();
+    n.children()
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .any(|(i, c)| if clip == Some(i) { clip_paint_needs(c, which) || (effects::has_pathfinder(n) && needs(c, which)) } else { needs(c, which) })
 }
 
 /// Does what `clip`, the clipping path of a clip group or clipping layer, paints
@@ -1787,19 +1841,22 @@ fn walk_inner(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Optio
     if !imaged(n, which) {
         let mut m = n.clone();
         walk_mask(out, &mut m, report);
-        // The first member of a clip group gives the region it clips to: an image in its place would
+        // The clipping path of a clip group gives the region it clips to: an image in its place would
         // clip to the image's frame.
-        let clip = usize::from(n.clips());
         if is_container(&m) {
-            let members = n.children()?.get(clip..).unwrap_or_default();
+            let clip = n.clipping_path_index().zip(n.clipping_path().cloned());
+            let members: Vec<Arc<Node>> = n.children_over_clipping_path().skip(usize::from(clip.is_some())).cloned().collect();
             let enclosing = report.knocked_out;
             report.knocked_out = n.knocks_out(enclosing);
-            let ch = walk_all(out, members, report);
+            let ch = walk_all(out, &members, report);
             report.knocked_out = enclosing;
-            if let Some(ch) = ch
+            if let Some(mut ch) = ch
                 && let Some(slot) = m.children_mut()
             {
-                slot.splice(clip.., ch);
+                if let Some((at, clip)) = clip {
+                    ch.insert(at.min(ch.len()), clip);
+                }
+                *slot = ch;
             }
         }
         return Some(m);
@@ -1868,30 +1925,36 @@ fn walk_inner(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Optio
     Some(m)
 }
 
-/// Keep the glyph clip separate from the type paint that becomes an image.
+/// Freeze a type clipping region before rasterizing its paint can turn the clip into an image rectangle.
 fn separate_raster_type_clip(n: &Node, which: Which) -> Option<Node> {
-    let first = n.clipping_path()?;
     if !n.visible || matches!(n.kind, NodeKind::Layer { template: true, .. }) {
         return None;
     }
-    let frame = first.type_path_shape().is_some_and(|shape| needs(&shape, which));
-    let rows = first.visible && effects::has_type_row_raster(first) && imaged(first, which);
-    (frame || rows).then(|| effects::separate_type_clip(n)).flatten()
+    let first = n.clipping_path()?;
+    let rasterizes = match &first.kind {
+        NodeKind::Group { .. } if first.clips_as_type() => {
+            let paint = first.clip_paint();
+            [paint.background, paint.fill, paint.stroke].iter().flatten().any(|part| needs(part, which))
+        }
+        _ => {
+            let frame = first.type_path_shape().is_some_and(|shape| needs(&shape, which));
+            frame || first.visible && effects::has_type_row_raster(first) && imaged(first, which)
+        }
+    };
+    rasterizes.then(|| effects::separate_type_clip(n)).flatten()
 }
 
 /// Clip group or clipping layer `n` with the region it clips to and what its clipping path paints
 /// taken apart ([`effects::expand_clipping`]), when that paint becomes an image. `None` for a layer
 /// with a Pathfinder effect, whose members the effect replaces.
 fn separate_raster_clip(n: &Node, which: Which) -> Option<Node> {
-    let clip = n.children().filter(|_| n.clips() && !effects::has_pathfinder(n))?.first()?;
+    let clip = n.clipping_path().filter(|_| !effects::has_pathfinder(n))?;
     clip_paint_needs(clip, which).then(|| effects::expand_clipping(n)).flatten()
 }
 
 /// Does the fill or stroke of the clipping path meet `placed` when it paints on its own?
 fn clip_paint_places(n: &Node, placed: impl FnMut(&Node) -> bool) -> bool {
-    let Some(clip) = n.children().filter(|_| n.clips() && !effects::has_pathfinder(n)).and_then(|ch| ch.first()) else {
-        return false;
-    };
+    let Some(clip) = n.clipping_path().filter(|_| !effects::has_pathfinder(n)) else { return false };
     if !n.visible || !clip.visible || matches!(n.kind, NodeKind::Layer { template: true, .. }) {
         return false;
     }
@@ -2006,20 +2069,24 @@ fn staged_inner(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Opt
 }
 
 /// Apply [`staged`] to the members of group or layer `n` and return `true` when one changes.
-/// The first member of a clip group defines the clip region, so stage only its opacity mask and
-/// only when that member is visible.
+/// The clipping path of a clip group defines the clip region, so stage only its opacity mask and
+/// only when it is visible.
 fn staged_members(out: &mut Document, n: &mut Node, report: &mut FlattenReport) -> bool {
-    let clip = usize::from(n.clips());
+    let clip_at = n.clipping_path_index();
+    let clipped: Vec<Arc<Node>> = n.children_over_clipping_path().skip(usize::from(clip_at.is_some())).cloned().collect();
     let enclosing = report.knocked_out;
     let knocked_out = n.knocks_out(enclosing);
     let Some(members) = n.children_mut() else { return false };
     report.knocked_out = knocked_out;
     let mut changed = false;
-    if let Some(first) = members.first_mut().filter(|c| clip == 1 && c.visible && c.extras().mask.is_some()) {
-        changed = staged_mask(out, Arc::make_mut(first), report);
+    if let Some(clip) = clip_at.and_then(|at| members.get_mut(at)).filter(|c| c.visible && c.extras().mask.is_some()) {
+        changed = staged_mask(out, Arc::make_mut(clip), report);
     }
-    if let Some(ch) = staged_all(out, members.get(clip..).unwrap_or_default(), report) {
-        members.splice(clip.., ch);
+    if let Some(mut ch) = staged_all(out, &clipped, report) {
+        if let Some((at, clip)) = clip_at.and_then(|at| Some((at, members.get(at)?.clone()))) {
+            ch.insert(at.min(ch.len()), clip);
+        }
+        *members = ch;
         changed = true;
     }
     report.knocked_out = enclosing;
@@ -2447,6 +2514,45 @@ mod tests {
 
     include!("../tests/support/cmd/rasterfx/tests.rs");
 
+    /// A fill can have its own blend mode when a blur takes its shadow into its pixels.
+    #[test]
+    fn a_blurred_shadow_mixes_blends_with_a_multiply_fill() {
+        use craft_geom::{Rect, shapes};
+        use vectorcraft_color::BlendMode;
+        use vectorcraft_doc::{Appearance, Effect, Node, NodeId};
+
+        let mut n = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+        let fill = n.appearance.fill_mut().unwrap();
+        fill.effects = vec![
+            Effect { id: "stylize.dropShadow".into(), params: json!({"mode": "multiply", "opacity": 75}), visible: true },
+            Effect { id: "blur.gaussian".into(), params: json!({"radius": 2}), visible: true },
+        ];
+        fill.blend = BlendMode::Multiply;
+        assert!(super::mixes_blends(&n));
+        n.appearance.fill_mut().unwrap().blend = BlendMode::Normal;
+        assert!(!super::mixes_blends(&n));
+    }
+
+    #[test]
+    fn a_multiply_fill_passes_its_blend_to_an_image_when_its_shadow_is_blurred() {
+        use craft_geom::{Rect, shapes};
+        use vectorcraft_color::{BlendMode, Color, Paint};
+        use vectorcraft_doc::{Appearance, Effect, Node, NodeId};
+
+        // Its one painted row is the fill.
+        let look = Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0);
+        let mut n = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look);
+        let fill = n.appearance.fill_mut().unwrap();
+        fill.blend = BlendMode::Multiply;
+        fill.effects = vec![
+            Effect { id: "stylize.dropShadow".into(), params: json!({"mode": "normal", "opacity": 75}), visible: true },
+            Effect { id: "blur.gaussian".into(), params: json!({"radius": 2}), visible: true },
+        ];
+        assert_eq!(super::row_blend(&n), Some(BlendMode::Multiply));
+        n.appearance.fill_mut().unwrap().effects.reverse();
+        assert_eq!(super::row_blend(&n), None);
+    }
+
     /// An export says that Repeaters are not distorted when baking took placed files into other art as
     /// the files have them, which no writer sees. One such warning is enough.
     #[test]
@@ -2494,6 +2600,21 @@ mod tests {
         {
             assert_eq!(left_out_warnings(before, given.into_iter()), Vec::from_iter(want), "after {given:?}");
         }
+    }
+
+    /// Art that did not fit is warned of once, also beside the warning of a distorted Repeater.
+    #[test]
+    fn art_left_out_is_warned_of_beside_a_distorted_repeater() {
+        use vectorcraft_render::effects::{ART_LEFT_OUT, REPEATER_UNDISTORTED};
+
+        use super::{LeftOut, left_out_warnings};
+
+        let now = LeftOut::so_far();
+        let before = LeftOut { art: now.art.wrapping_sub(1), ..now };
+        let warned = |before, given: &[&'static str]| left_out_warnings(before, given.iter().copied());
+        assert_eq!(warned(before, &[REPEATER_UNDISTORTED]), [ART_LEFT_OUT]);
+        assert_eq!(warned(before, &[ART_LEFT_OUT]), [""; 0]);
+        assert_eq!(warned(now, &[]), [""; 0]);
     }
 
     /// The image of a shadow on a wide brushed stroke is as large as its art, so it keeps the
@@ -2796,6 +2917,52 @@ mod tests {
         let region = clip_outline(written).unwrap();
         assert!(!region.0.elements().is_empty());
         assert_eq!(region, drawn);
+    }
+
+    #[test]
+    fn raster_type_group_preserves_glyphs_when_character_paint_becomes_an_image() {
+        use std::sync::Arc;
+        use vectorcraft_color::Paint;
+        use vectorcraft_doc::{Effect, Node};
+
+        for stroke in [false, true] {
+            let mut doc = type_clip_fixture(false, false, false, true);
+            let pieces_id = doc.alloc_id();
+            let layer = Arc::make_mut(&mut doc.layers[0]);
+            let clip = Arc::make_mut(&mut layer.children_mut().unwrap()[0]);
+            let mask = &mut clip.children_mut().unwrap()[0];
+            let text = Arc::make_mut(mask);
+            let NodeKind::Text(t) = &mut text.kind else { panic!("text fixture") };
+            t.type_path_paint = None;
+            for run in &mut t.runs {
+                if stroke {
+                    run.style.fill = Paint::None;
+                } else {
+                    run.style.stroke = Paint::None;
+                }
+            }
+            text.appearance.effects.push(Effect { id: "blur.gaussian".into(), params: json!({"radius": 3}), visible: true });
+            let mut pieces = Node::group(pieces_id, vec![mask.clone()]);
+            pieces.extras_mut().clip_pieces = true;
+            let glyphs = super::effects::clip_region_path(&pieces).unwrap();
+            assert!(!glyphs.path_data().unwrap().subpaths.is_empty());
+            *mask = Arc::new(pieces);
+
+            let mut out = doc.clone();
+            let mut report = super::FlattenReport::new(super::Which::All, &doc);
+            let prepared = super::walk(&mut out, &doc.layers[0], &mut report).unwrap();
+            let mut has_image = false;
+            let mut keeps_glyph_clip = false;
+            prepared.walk(&mut |n| {
+                has_image |= matches!(n.kind, NodeKind::Image(_));
+                if n.clips() {
+                    let mask = &n.children().unwrap()[0];
+                    keeps_glyph_clip |= mask.is_clipping_path() && mask.path_data() == glyphs.path_data();
+                }
+            });
+            assert!(has_image, "character paint becomes an image; stroke={stroke}");
+            assert!(keeps_glyph_clip, "clipped art stays inside the glyph outlines; stroke={stroke}");
+        }
     }
 
     /// The groups that stand in for a symbol instance while its raster effects become images and

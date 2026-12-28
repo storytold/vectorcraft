@@ -2019,7 +2019,7 @@ fn restyling_one_character_keeps_its_kerning_with_its_neighbors() {
     let unkerned = pens(&TextObject::point(Point::ZERO, "AVAV", CharStyle { kerning: Some(0.0), ..style(40.0) }));
     assert!((plain[0].2 - unkerned[0].2).abs() > 0.1, "the font kerns A and V: {plain:?} {unkerned:?}");
     type Restyle = fn(&mut CharStyle);
-    let restyles: [(&str, Restyle); 10] = [
+    let restyles: [(&str, Restyle); _] = [
         ("fill", |s| s.fill = Default::default()),
         ("stroke", |s| {
             s.stroke = s.fill.clone();
@@ -2031,7 +2031,6 @@ fn restyling_one_character_keeps_its_kerning_with_its_neighbors() {
         ("character style", |s| s.style_name = Some("Accent".into())),
         ("leading", |s| s.leading = Some(60.0)),
         ("baseline shift", |s| s.baseline_shift = 5.0),
-        ("rotation", |s| s.rotation = 15.0),
         ("character alignment", |s| s.char_align = vectorcraft_doc::CharAlign::EmBoxCenter),
     ];
     for byte in 0..4 {
@@ -2047,13 +2046,10 @@ fn restyling_one_character_keeps_its_kerning_with_its_neighbors() {
             }
         }
     }
-    // The V keeps its own baseline shift and rotation.
+    // The V keeps its own baseline shift.
     let l = layout(db(), &avav(1, |s| s.baseline_shift = 5.0));
     let y: Vec<f64> = l.glyphs.iter().map(|g| g.xf.as_coeffs()[5]).collect();
     assert!((y[0] - y[1] - 5.0).abs() < 1e-9 && y[0] == y[2] && y[0] == y[3], "{y:?}");
-    let l = layout(db(), &avav(1, |s| s.rotation = 90.0));
-    assert!(l.glyphs[1].xf.as_coeffs()[1].abs() > l.glyphs[1].xf.as_coeffs()[0].abs(), "the V stands rotated: {:?}", l.glyphs[1].xf);
-    assert_eq!(l.glyphs[0].xf.as_coeffs()[1], 0.0, "the A does not");
     // A V with 60 pt leading on the second line sets that line 60 pt below the first.
     let mut t = TextObject::point(Point::ZERO, "AVAV\nAVAV", style(40.0));
     edit::style_range(&mut t.runs, 6, 7, |s| s.leading = Some(60.0));
@@ -2061,10 +2057,206 @@ fn restyling_one_character_keeps_its_kerning_with_its_neighbors() {
     assert!((l.lines[1].baseline - l.lines[0].baseline - 60.0).abs() < 1e-9, "{:?}", l.lines);
 }
 
-/// Baseline shift moves a rotated character up from its line by the shift, at any rotation, in
-/// point type and on a slanted path, and leaves its neighbors where they are. It turns about its
-/// pen position moved by the shift (`xf * pivot`), and `xf * unturned` still places the shifted
-/// glyph without its rotation.
+#[test]
+fn turned_letters_and_spaces_take_the_projected_cell() {
+    use vectorcraft_doc::{CharPosition, ScriptMetrics};
+    for (src, position) in [
+        ("V", CharPosition::Normal),
+        (" ", CharPosition::Normal),
+        ("ב", CharPosition::Normal),
+        ("V", CharPosition::Superscript(ScriptMetrics { size: 50.0, position: 30.0 })),
+    ] {
+        let st = CharStyle { v_scale: 125.0, position, ..style(40.0) };
+        let (scale, _) = position.scale_shift(st.size);
+        let flat = layout(db(), &point(src, st.clone()));
+        let g = &flat.glyphs[0];
+        let face = db().face_by_id(g.font_id).unwrap();
+        let center = Point::new(face.advance(g.gid) * 0.5, -face.cap_height() * 0.5);
+        assert!((g.xf * g.turn_center).distance(g.xf * center) < 1e-6);
+        for angle in [30.0_f64, 90.0, -20.0] {
+            let (sin, cos) = angle.to_radians().sin_cos();
+            let width = (g.advance * cos).abs() + (st.size * scale * st.v_scale / 100.0 * sin).abs();
+            let t = point(src, CharStyle { rotation: angle, ..st.clone() });
+            let turned = layout(db(), &t);
+            let h = &turned.glyphs[0];
+            assert_eq!(h.rtl, src == "ב");
+            assert!((h.advance - width).abs() < 1e-6, "{src:?}, {angle}: {}", h.advance);
+            assert!((h.width - width).abs() < 1e-6, "{src:?}, {angle}: {}", h.width);
+            let expected = Point::new(h.origin.x + width * 0.5, (g.xf * center).y);
+            assert!((h.xf * h.turn_center).distance(expected) < 1e-6);
+            assert!((h.xf * center).distance(expected) < 1e-6, "{src:?}, {angle}: {:?}", h.xf * center);
+            assert!((h.xf * h.pivot).distance(h.xf * Point::ZERO) < 1e-6);
+        }
+    }
+}
+
+#[test]
+fn rotated_clusters_use_their_own_advances() {
+    let st = CharStyle { font_family: "Source Sans 3".into(), ..style(40.0) };
+    let flat = layout(db(), &point("AV", st.clone()));
+    let bare = layout(db(), &point("AV", CharStyle { kerning: Some(0.0), ..st.clone() }));
+    assert!((bare.glyphs[0].advance - flat.glyphs[0].advance).abs() > 0.1);
+    let angle = 30.0_f64;
+    let (sin, cos) = angle.to_radians().sin_cos();
+    let projected = |width: f64| (width * cos).abs() + (st.size * sin).abs();
+    let turned = layout(db(), &point("AV", CharStyle { rotation: angle, ..st.clone() }));
+    for (g, u) in turned.glyphs.iter().zip(&bare.glyphs) {
+        assert!((g.advance - projected(u.advance)).abs() < 1e-6);
+    }
+    let one = layout(db(), &avav(1, |s| s.rotation = 90.0));
+    let flat = layout(db(), &avav(1, |_| {}));
+    assert_eq!(one.glyphs[0].advance, flat.glyphs[0].advance);
+    assert_eq!(one.glyphs[0].xf, flat.glyphs[0].xf);
+    assert!((one.glyphs[1].advance - st.size).abs() < 1e-6);
+    assert!(one.glyphs[1].xf.as_coeffs()[1].abs() > one.glyphs[1].xf.as_coeffs()[0].abs());
+    assert!((one.glyphs[2].origin.x - one.glyphs[1].origin.x - st.size).abs() < 1e-6);
+}
+
+/// The font's pair takes 6 pt off the A's advance and moves the V 10 pt left at 100 pt. Both halves
+/// stay before a turned character, and both are off after one.
+#[test]
+fn a_turned_character_keeps_or_drops_both_halves_of_a_pair() {
+    use crate::test_fonts::{PAIR_KERNING_FAMILY, pair_kerning_font};
+    let db = FontDb::with_font_dirs(vec![]);
+    db.add_font(pair_kerning_font().unwrap());
+    let st = CharStyle { font_family: PAIR_KERNING_FAMILY.into(), ..style(100.0) };
+    // The A's advance, and how far the V's turning center is from the middle of its advance.
+    let set = |turned: std::ops::Range<usize>| {
+        let mut t = point("AV", st.clone());
+        edit::style_range(&mut t.runs, turned.start, turned.end, |s| s.rotation = 90.0);
+        let l = layout(&db, &t);
+        assert_eq!(l.glyphs.len(), 2);
+        let v = &l.glyphs[1];
+        (l.glyphs[0].advance, (v.xf * v.turn_center).x - v.origin.x - v.advance * 0.5)
+    };
+    let own = layout(&db, &point("A", st.clone())).glyphs[0].advance;
+    for (turned, advance, shift) in [(0..0, own - 6.0, -10.0), (1..2, own - 6.0, -10.0), (0..1, 100.0, 0.0), (0..2, 100.0, 0.0)] {
+        let (a, v) = set(turned.clone());
+        assert!((a - advance).abs() < 1e-6 && (v - shift).abs() < 1e-6, "{turned:?} turned: {a} and {v}");
+    }
+    // Two pairs with the first V turned: the V and the A after it are no pair, and both pairs stay.
+    let mut t = point("AVAV", st.clone());
+    edit::style_range(&mut t.runs, 1, 2, |s| s.rotation = 90.0);
+    let l = layout(&db, &t);
+    assert_eq!(l.glyphs.len(), 4);
+    let drawn = |i: usize| (l.glyphs[i].xf * l.glyphs[i].turn_center).x - l.glyphs[i].origin.x;
+    assert!((l.glyphs[0].advance - own + 6.0).abs() < 1e-6 && (l.glyphs[2].advance - own + 6.0).abs() < 1e-6);
+    assert!((l.glyphs[1].advance - 100.0).abs() < 1e-6 && (drawn(1) - 40.0).abs() < 1e-6, "{}", drawn(1));
+    assert!((drawn(2) - own * 0.5).abs() < 1e-6 && (drawn(3) - l.glyphs[3].advance * 0.5 + 10.0).abs() < 1e-6, "{} {}", drawn(2), drawn(3));
+}
+
+/// Pair kerning stays the same in text with more turned characters than are shaped at once, and a
+/// turned ß set as SS takes no kerning of its own.
+#[test]
+fn many_turned_characters_keep_the_pairs_before_them() {
+    use crate::test_fonts::{PAIR_KERNING_FAMILY, pair_kerning_font};
+    let db = FontDb::with_font_dirs(vec![]);
+    db.add_font(pair_kerning_font().unwrap());
+    let st = CharStyle { font_family: PAIR_KERNING_FAMILY.into(), ..style(100.0) };
+    let own = layout(&db, &point("A", st.clone())).glyphs[0].advance;
+    let mut t = point("", st.clone());
+    let turned = CharStyle { rotation: 90.0, ..st.clone() };
+    t.runs = (0..200).flat_map(|_| [("A", &st), ("V", &turned)]).map(|(c, s)| TextRun { text: c.into(), style: s.clone(), inline: None }).collect();
+    let l = layout(&db, &t);
+    assert_eq!(l.glyphs.len(), 400);
+    let wrong: Vec<usize> = (0..400).filter(|&i| (l.glyphs[i].advance - if i % 2 == 0 { own - 6.0 } else { 100.0 }).abs() > 1e-6).collect();
+    assert_eq!(wrong, [0usize; 0]);
+    let caps = layout(&db, &point("ß", CharStyle { all_caps: true, ..turned }));
+    assert_eq!(caps.glyphs.len(), 2);
+    assert!((caps.glyphs.iter().map(|g| g.advance).sum::<f64>() - 100.0).abs() < 1e-6);
+}
+
+/// A pair that also lifts its second character by 5 pt at 100 pt lifts it when it turns too.
+#[test]
+fn a_turned_character_keeps_the_rise_of_the_pair_before_it() {
+    use crate::test_fonts::{RAISED_PAIR_FAMILY, raised_pair_font};
+    let db = FontDb::with_font_dirs(vec![]);
+    db.add_font(raised_pair_font().unwrap());
+    let st = CharStyle { font_family: RAISED_PAIR_FAMILY.into(), ..style(100.0) };
+    let center = |text: &str, rotation: f64| {
+        let mut t = point(text, st.clone());
+        let v = text.len() - 1;
+        edit::style_range(&mut t.runs, v, v + 1, |s| s.rotation = rotation);
+        let l = layout(&db, &t);
+        let g = l.glyphs.iter().find(|g| g.byte == v).unwrap();
+        (g.xf * g.turn_center).y
+    };
+    let alone = center("V", 0.0);
+    for rotation in [0.0, 90.0] {
+        let y = center("AV", rotation);
+        assert!((y - alone + 5.0).abs() < 1e-6, "{rotation}: {y} against {alone}");
+    }
+}
+
+/// A character whose glyph depends on the next one (`calt`) keeps that glyph when it turns.
+#[test]
+fn a_turned_character_keeps_its_contextual_glyph() {
+    use crate::test_fonts::{SUBSTITUTIONS_IN_TEXT_FAMILY, substitutions_in_text_font};
+    let db = FontDb::with_font_dirs(vec![]);
+    db.add_font(substitutions_in_text_font().unwrap());
+    let glyphs = |text: &str, rotation: f64| {
+        let mut t = point(text, CharStyle { font_family: SUBSTITUTIONS_IN_TEXT_FAMILY.into(), ..style(40.0) });
+        edit::style_range(&mut t.runs, 0, 1, |s| s.rotation = rotation);
+        layout(&db, &t).glyphs.iter().map(|g| g.gid).collect::<Vec<_>>()
+    };
+    let flat = glyphs("ab", 0.0);
+    assert_eq!(flat.len(), 2);
+    assert_ne!(flat[0], glyphs("a", 0.0)[0], "`calt` changes an a before b");
+    assert_eq!(glyphs("ab", 90.0), flat);
+}
+
+/// A width that a feature other than pair kerning sets counts in the turning center of an unturned
+/// character, which stays where it is as the character starts to turn.
+#[test]
+fn the_turning_center_keeps_the_widths_that_features_set() {
+    use crate::test_fonts::{PROPORTIONAL_PAIR_FAMILY, proportional_pair_font};
+    let db = FontDb::with_font_dirs(vec![]);
+    db.add_font(proportional_pair_font().unwrap());
+    let lay = |proportional_metrics: bool, rotation: f64| {
+        let st = CharStyle { font_family: PROPORTIONAL_PAIR_FAMILY.into(), proportional_metrics, rotation, ..style(100.0) };
+        layout(&db, &point("AV", st))
+    };
+    let (plain, flat, turned) = (lay(false, 0.0), lay(true, 0.0), lay(true, 1e-6));
+    let (g, h) = (&flat.glyphs[0], &turned.glyphs[0]);
+    assert!((plain.glyphs[0].advance - g.advance - 6.0).abs() < 1e-6, "`palt` narrows the A");
+    let center = g.xf * g.turn_center;
+    assert!((center.x - g.origin.x - g.advance * 0.5).abs() < 1e-6, "{center:?}");
+    assert!(center.distance(h.xf * h.turn_center) < 1e-4, "{center:?}");
+    // Turning the A alone leaves out pair kerning, not the 10 pt that `palt` moves the V.
+    let mut t = point("AV", CharStyle { font_family: PROPORTIONAL_PAIR_FAMILY.into(), proportional_metrics: true, ..style(100.0) });
+    edit::style_range(&mut t.runs, 0, 1, |s| s.rotation = 90.0);
+    let l = layout(&db, &t);
+    assert_eq!(l.glyphs.len(), 2);
+    assert!(((l.glyphs[1].xf * Point::ZERO).x - l.glyphs[1].origin.x + 10.0).abs() < 1e-6);
+}
+
+#[test]
+fn a_base_and_its_mark_turn_together() {
+    let st = CharStyle { font_family: "Source Sans 3".into(), kerning: Some(0.0), ..style(40.0) };
+    let mut t = point("x\u{301}", st);
+    let flat = layout(db(), &t);
+    assert_eq!(flat.glyphs.len(), 2);
+    assert!(flat.glyphs.iter().all(|g| g.byte == 0 && g.gid != 0));
+    t.runs[0].style.rotation = 30.0;
+    let turned = layout(db(), &t);
+    assert_eq!(turned.glyphs.len(), 2);
+    let rotation = Affine::rotate(-30.0_f64.to_radians());
+    let delta = |lay: &TextLayout| lay.glyphs[1].xf * Point::ZERO - lay.glyphs[0].xf * Point::ZERO;
+    assert!((delta(&turned) - (rotation * (Point::ZERO + delta(&flat)) - Point::ZERO)).hypot() < 1e-6);
+}
+
+#[test]
+fn vertical_characters_keep_their_advance_when_turned() {
+    let mut t = point("AVあ ", style(40.0));
+    t.vertical = true;
+    let flat = layout(db(), &t);
+    t.runs[0].style.rotation = 30.0;
+    let turned = layout(db(), &t);
+    let advances = |l: &TextLayout| l.glyphs.iter().map(|g| g.advance).collect::<Vec<_>>();
+    assert_eq!(advances(&flat), advances(&turned));
+}
+
+/// Baseline shift moves the turned cluster across its line.
 #[test]
 fn baseline_shift_moves_a_rotated_character_across_its_line() {
     let slanted = craft_geom::PathData::from_bezpath(&kurbo::Line::new((0.0, 0.0), (300.0, -300.0)).to_path(1e-3));
@@ -2090,8 +2282,16 @@ fn baseline_shift_moves_a_rotated_character_across_its_line() {
                 assert!((pen(&shifted, byte) - pen(&plain, byte)).hypot() < 1e-6, "on a path {on_path}, {rotation}°: byte {byte} moved");
             }
             let g = shifted.glyphs.iter().find(|g| g.byte == 1).unwrap();
-            let turn_at = g.xf * g.pivot;
-            assert!((turn_at - (v.origin + up * 10.0)).hypot() < 1e-6, "on a path {on_path}, {rotation}°: turns about {turn_at:?}");
+            let face = db().face_by_id(g.font_id).unwrap();
+            let em = style(40.0).size / face.units_per_em();
+            let width = face.advance(g.gid) * em;
+            let cap = face.cap_height() * em * 0.5;
+            let axes = Affine::translate(v.origin.to_vec2()) * Affine::rotate(v.angle);
+            let cell = if rotation == 0.0 { width } else { g.advance };
+            let expected =
+                axes * Affine::translate((cell * 0.5, -10.0 - cap)) * Affine::rotate(-rotation.to_radians()) * Point::new(-width * 0.5, cap);
+            let drawn_pen = g.xf * g.pivot;
+            assert!(drawn_pen.distance(expected) < 1e-6, "on a path {on_path}, {rotation}: {drawn_pen:?} vs {expected:?}");
             let unrotated = layout(db(), &{
                 let mut t = avav(1, |s| s.baseline_shift = 10.0);
                 if on_path {
@@ -2100,7 +2300,10 @@ fn baseline_shift_moves_a_rotated_character_across_its_line() {
                 t
             });
             let u = unrotated.glyphs.iter().find(|g| g.byte == 1).unwrap();
-            let (a, b) = ((g.xf * g.unturned).as_coeffs(), u.xf.as_coeffs());
+            let along = kurbo::Vec2::new(g.angle.cos(), g.angle.sin());
+            let shift = if rotation == 0.0 { 0.0 } else { (g.advance - width) * 0.5 };
+            let expected = Affine::translate(g.origin - u.origin + along * shift) * u.xf;
+            let (a, b) = ((g.xf * g.unturned).as_coeffs(), expected.as_coeffs());
             let diffs: Vec<f64> = a.iter().zip(b).map(|(a, b)| (a - b).abs()).collect();
             assert_eq!(diffs.len(), 6, "on a path {on_path}, {rotation}°: {a:?} vs {b:?}");
             assert!(diffs.iter().all(|&d| d < 1e-6), "on a path {on_path}, {rotation}°: {a:?} vs {b:?}");
@@ -2356,10 +2559,12 @@ fn mojikumi_trim_keeps_a_rotated_opening_bracket_on_its_line() {
         t.para.mojikumi = mojikumi;
         layout(db(), &t)
     };
-    for rotation in [0.0, 45.0, 90.0, -90.0] {
+    for rotation in [0.0_f64, 45.0, 90.0, -90.0] {
         let (plain, trimmed) = (lay(rotation, Mojikumi::None), lay(rotation, Mojikumi::LineEndHalf));
         let (a, b) = (&plain.glyphs[0], &trimmed.glyphs[0]);
-        assert!((a.advance - 20.0).abs() < 0.01 && (b.advance - 10.0).abs() < 0.01, "full-width bracket fixture");
+        let (sin, cos) = rotation.to_radians().sin_cos();
+        let width = 20.0 * (cos.abs() + sin.abs());
+        assert!((a.advance - width).abs() < 0.01 && (b.advance - (width - 10.0)).abs() < 0.01, "full-width bracket fixture");
         let shift = b.xf * Point::ZERO - a.xf * Point::ZERO;
         assert!((shift.x + 10.0).abs() < 0.01 && shift.y.abs() < 0.01, "{rotation} degrees: {shift:?}");
     }

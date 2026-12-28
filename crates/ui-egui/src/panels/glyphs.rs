@@ -306,7 +306,7 @@ fn inserted_font(app: &VectorcraftApp) -> (String, String) {
 /// surrounding text. The return value contains any font warning on success.
 fn insert(app: &mut VectorcraftApp, ch: char) -> Option<Value> {
     if !can_insert(app) {
-        app.ui.status = "Select text or click into text with the Type tool to insert glyphs".into();
+        app.status("Select text or click into text with the Type tool to insert glyphs");
         return None;
     }
     let (family, style) = inserted_font(app);
@@ -1131,7 +1131,7 @@ fn insert_alternate(app: &mut VectorcraftApp, face: &FontFace, c: char, gid: u32
     }
     let db = FontDb::global();
     let Some((editing, a, b)) = super::character::text_editing(app) else {
-        app.ui.status = "Select text or click into text with the Type tool to insert glyphs".into();
+        app.status("Select text or click into text with the Type tool to insert glyphs");
         return;
     };
     let style = super::character::text_style(app).map(|(s, _)| s);

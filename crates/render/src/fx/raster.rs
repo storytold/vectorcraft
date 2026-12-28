@@ -300,6 +300,17 @@ pub(super) fn image_owner(n: &Node) -> u64 {
     }
 }
 
+/// [`image_owner`] of the image that holds the first `effects` effects of `n` for a later drawing pass
+/// ([`super::entries::Kept::effects`]), or of its Rasterize image when that is 0.
+pub(super) fn kept_image_owner(n: &Node, effects: usize) -> u64 {
+    if effects == 0 {
+        return image_owner(n);
+    }
+    let mut h = DefaultHasher::new();
+    (image_owner(n), effects).hash(&mut h);
+    h.finish()
+}
+
 /// What a pattern tile or a Rasterize image shows, and whether its bands are planned as for a coverage
 /// draw ([`crate::RenderOptions::plans_coverage`]). The live and coverage tiles of one pattern have
 /// the same `art`, as do the live and coverage images of one object in the same colors.
@@ -1007,9 +1018,10 @@ pub(super) fn reads_whole_color(fx: &RasterFx) -> bool {
 
 /// Whether `fx` draws the art again from its tones instead of adjusting its colors: the Sketch
 /// filters except Plaster and Water Paper, which keep the art's colors, Neon Glow, Colored Pencil,
-/// which draws on gray paper, and Glowing Edges and Smart Blur's Edge Only mode, which draw bright
-/// lines on black. On each ink plane alone they would take the ink the plane lacks for white and
-/// paint the finished picture once per plane.
+/// which draws on gray paper, Glowing Edges and Smart Blur's Edge Only mode, which draw bright
+/// lines on black, and Cutout, which cuts one set of shapes by tone. On each ink plane alone they
+/// would take the ink the plane lacks for white and paint the finished picture once per plane, and
+/// Cutout would cut other shapes on each.
 pub(super) fn redraws_tones(fx: &PixelFx) -> bool {
     matches!(
         fx,
@@ -1019,6 +1031,7 @@ pub(super) fn redraws_tones(fx: &PixelFx) -> bool {
             | PixelFx::Chrome { .. }
             | PixelFx::ColoredPencil { .. }
             | PixelFx::ConteCrayon { .. }
+            | PixelFx::Cutout { .. }
             | PixelFx::GraphicPen { .. }
             | PixelFx::HalftonePattern { .. }
             | PixelFx::NotePaper { .. }
@@ -1113,20 +1126,39 @@ pub(super) fn separate_pixels(plane: Option<super::Ink>, pixels: &mut [u8]) {
 
 /// How far (document units) from a pixel the content deciding it after `fx` lies, with the
 /// document's raster grid lines `line` apart; `None` when anywhere in the object.
+/// The distance excludes pixel-size adjustments such as [`RasterFx::narrow_step_extra`]. A Drop
+/// Shadow's is around the place its offset takes the content from; [`RasterFx::carries`] counts both.
 pub(super) fn looks_around(fx: &RasterFx, line: f64) -> Option<f64> {
     match fx {
-        RasterFx::Feather { radius } | RasterFx::GaussianBlur { radius, .. } => Some(1.5 * radius),
+        // A blur's three boxes reach three σ together.
+        RasterFx::Feather { radius, wide: true } => Some(3.0 * crate::effects::pixel::WIDE_FEATHER_BLUR * radius),
+        RasterFx::Feather { radius: blur, .. }
+        | RasterFx::GaussianBlur { radius: blur, .. }
+        | RasterFx::DropShadow { blur, .. }
+        | RasterFx::OuterGlow { blur, .. }
+        | RasterFx::InnerGlow { blur, .. } => Some(1.5 * blur + fx.silhouette_growth(line)),
         RasterFx::Pixel(p) => p.reach(line),
         RasterFx::Rasterize(r) => Some(r.reach()),
-        _ => Some(0.0),
+    }
+}
+
+/// Does what `fx` draws depend on the pixels of the content before it? Not for a shadow or glow at
+/// zero opacity, nor for an Inner Glow cast by the outline of paths (`from_outline`).
+pub(super) fn shows_pixels(fx: &RasterFx, from_outline: bool) -> bool {
+    match fx {
+        RasterFx::DropShadow { opacity, .. } | RasterFx::OuterGlow { opacity, .. } => *opacity > 0.0,
+        RasterFx::InnerGlow { opacity, .. } => *opacity > 0.0 && !from_outline,
+        _ => true,
     }
 }
 
 /// How far (device pixels, `px` document units wide) around a view of `size` device pixels the
 /// raster [`Renderer::pixel_content`] crops to it holds what `effects` look at, with raster grid
-/// lines `line` apart, and how many device pixels wide that raster's pixels get at most (1 when no
-/// effect looks across pixels whatever their size). `None` when an effect looks anywhere in the
-/// object, or when no raster within `budget` pixels holds all the pixels the effects look across.
+/// lines `line` apart. The margin includes two spare device pixels, and a whole pixel of the raster
+/// for each step of an effect ([`RasterFx::neighbor_steps`]) narrower than that pixel. Also returns the
+/// raster's maximum pixel width in device pixels (1 when no effect looks across pixels whatever
+/// their size and no step is narrower than them). `None` when an effect looks anywhere in the object,
+/// or when no raster within `budget` holds the pixels the effects look across.
 pub(super) fn view_margin<'a>(
     effects: impl IntoIterator<Item = &'a RasterFx>,
     line: f64,
@@ -1135,15 +1167,31 @@ pub(super) fn view_margin<'a>(
     budget: f64,
 ) -> Option<(f64, f64)> {
     let (mut margin, mut pixels) = (2.0, 0.0);
+    // How far each step of each effect looks, and how much of that the margin holds, in device pixels.
+    let mut steps = Vec::new();
     for fx in effects {
-        margin += looks_around(fx, line)? / px;
+        let looks = looks_around(fx, line)? / px;
+        margin += looks;
         pixels += fx.pixels_around();
+        steps.extend(fx.neighbor_steps(line).into_iter().map(|step| (step / px, looks.min(step / px))));
+    }
+    let widest = |margin: f64, pixels: f64| widest_pixel((size.0 + 2.0 * margin, size.1 + 2.0 * margin), pixels, budget);
+    let Some(mut wide) = widest(margin, pixels) else { return (pixels <= 0.0).then_some((margin, 1.0)) };
+    // A step narrower than a pixel reads one pixel instead of its reach. Holding that pixel can make
+    // the pixels wider than the next step's reach too, so the narrowest steps come first.
+    steps.sort_by(|a, b| a.0.total_cmp(&b.0));
+    for (reach, held) in steps {
+        if wide <= reach {
+            break;
+        }
+        margin -= held;
+        pixels += 1.0;
+        wide = widest(margin, pixels)?;
     }
     if pixels <= 0.0 {
         return Some((margin, 1.0));
     }
-    let widest = widest_pixel((size.0 + 2.0 * margin, size.1 + 2.0 * margin), pixels, budget)?;
-    Some((margin + pixels * widest, widest))
+    Some((margin + pixels * wide, wide))
 }
 
 /// The view size and the pixels that [`view_margin`] and [`split_window`] take for a raster cropped
@@ -1179,11 +1227,23 @@ pub(super) fn widest_pixel((w, h): (f64, f64), pixels: f64, budget: f64) -> Opti
 /// what they look at around that, or all of the content, which lies in `whole`, when one of them
 /// looks anywhere in the object.
 pub(super) fn carried_window(visible: Rect, whole: Rect, after: &[RasterFx], line: f64, px: f64) -> Rect {
+    let grid = effects::PixelGrid { px, line };
     let window = after.iter().try_fold(visible, |w, fx| {
-        let o = fx.carries(w).max(looks_around(fx, line)?) + fx.pixels_around() * px;
+        let o = fx.carries(w).max(looks_around(fx, line)?) + fx.narrow_step_extra(grid) + fx.pixels_around() * px;
         Some(w.inflate(o, o))
     });
     window.unwrap_or(whole)
+}
+
+/// How far (document units) around what shows the Inner Glows of `fx` read the content's alpha, with
+/// device pixels `px` document units wide. 0 when they follow its outline and not what earlier effects
+/// `painted`.
+pub(super) fn inner_glows_look_around(painted: bool, fx: &[RasterFx], px: f64) -> f64 {
+    let looks = |fx: &RasterFx| match fx {
+        RasterFx::InnerGlow { opacity, blur, .. } if painted && *opacity > 0.0 => 2.0 * blur + 4.0 * px,
+        _ => 0.0,
+    };
+    fx.iter().map(looks).fold(0.0, f64::max)
 }
 
 /// The part of the content that the effects `after` it need ([`carried_window`]) in a view of
@@ -1276,7 +1336,8 @@ pub(crate) struct PixelEntry {
     /// Whether an image in the content failed to draw while the raster was made: each frame that
     /// draws the raster inside opacity-mask art notes it again.
     pub(crate) image_left_out: bool,
-    pub(super) contour_fallbacks: usize,
+    /// The contour gradients in the content, which each draw of this raster counts again.
+    pub(super) contours: crate::contour::ContourCounts,
     pub(crate) stamp: u64,
 }
 

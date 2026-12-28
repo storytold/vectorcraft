@@ -301,7 +301,7 @@ impl<'a> Visited<'a> {
         // Layers round the isolated node that are shown in outline do not lift the masks from it, as they
         // do from the art beside it, so it shares none with that.
         let isolated = view.scope == Some(self.node.id);
-        let is_mask = || holder.node.children().and_then(|c| c.first()).is_some_and(|mask| mask.id == self.node.id);
+        let is_mask = || holder.node.clips_by(self.node);
         if !isolated && (!holder.masks_children || !holder.node.clips() || is_mask()) {
             return holder.masks(view);
         }
@@ -325,7 +325,7 @@ fn holds_any(n: &Node, ids: &HashSet<NodeId>) -> bool {
 /// Does the clipping mask of `n` stay put while the nodes in `moving` are dragged? One that is moved,
 /// resized or reshaped hides nothing: where it stood is not where it will be.
 fn mask_stays(n: &Node, moving: &HashSet<NodeId>) -> bool {
-    moving.is_empty() || !n.clips() || !n.children().and_then(|c| c.first()).is_some_and(|mask| holds_any(mask, moving))
+    moving.is_empty() || n.clipping_path().is_none_or(|mask| !holds_any(mask, moving))
 }
 
 /// [`walk_but`] from the children of `holder` (`None` for the layers), with the containers of each node,
@@ -843,7 +843,7 @@ impl Targets {
     pub fn for_drawing<'a>(art: impl Into<SnapArt<'a>>, exclude: &[NodeId], visible: Option<Rect>, glyphs: Option<GlyphSnap>) -> Self {
         let art = art.into();
         let mut t = Self::collect_inner(art, exclude, &[], visible, Gather::Drawing);
-        t.push_paths(art.doc, exclude, true);
+        t.push_paths(art.doc, exclude, true, None);
         if let Some(o) = glyphs {
             t.push_glyphs(art, exclude, visible, o);
         }
@@ -913,23 +913,39 @@ impl Targets {
     /// (its bounds and the segments through the handle move with it, so they would chase it).
     pub fn for_handle<'a>(art: impl Into<SnapArt<'a>>, id: NodeId) -> Self {
         let art = art.into();
+        Self::for_handle_at(art, art.doc, id, None)
+    }
+
+    /// Handle targets with the dragged anchor at its current position.
+    pub(super) fn for_handle_at(art: SnapArt<'_>, path_doc: &Document, id: NodeId, moved: Option<((NodeId, usize, usize), Point)>) -> Self {
         let mut t = Self::collect_inner(art, &[id], &[], None, Gather::Midpoints);
-        t.push_paths(art.doc, &[id], false);
+        t.push_paths(path_doc, &[id], false, moved);
         t.index()
     }
 
     /// The anchors of the paths `ids` as targets, on them and in line, and their segments too
-    /// when `segments`: at most [`BUDGET`] of each.
-    fn push_paths(&mut self, doc: &Document, ids: &[NodeId], segments: bool) {
+    /// when `segments`. The moved anchor remains a target beyond the usual budget.
+    fn push_paths(&mut self, doc: &Document, ids: &[NodeId], segments: bool, mut moved: Option<((NodeId, usize, usize), Point)>) {
         let (mut anchors, mut segment_budget) = (BUDGET, if segments { BUDGET } else { 0 });
-        for path in ids.iter().filter_map(|id| crate::drawn::path(doc, *id)) {
-            for sp in &path.subpaths {
-                for a in sp.anchors.iter().take(anchors) {
-                    self.push_anchor(a.p);
+        for (id, path) in ids.iter().filter_map(|&id| Some((id, crate::drawn::path(doc, id)?))) {
+            for (si, sp) in path.subpaths.iter().enumerate() {
+                for (ai, a) in sp.anchors.iter().take(anchors).enumerate() {
+                    let p = if let Some((key, at)) = moved
+                        && key == (id, si, ai)
+                    {
+                        moved = None;
+                        at
+                    } else {
+                        a.p
+                    };
+                    self.push_anchor(p);
                     anchors -= 1;
                 }
                 self.push_segments(sp, |_| false, &mut segment_budget);
             }
+        }
+        if let Some((_, at)) = moved {
+            self.push_anchor(at);
         }
     }
 
@@ -1685,14 +1701,14 @@ impl Targets {
             if !reaches(&with_corners(b, corners)) {
                 return;
             }
-            // The masks are prepared once for all the art of a container, but for its first object, which may
-            // be its clipping path, and for the isolated object, which is masked on its own.
+            // The masks are prepared once for all the art of a container, but for its clipping path and for
+            // the isolated object, which is masked on its own.
             let lineage = doc.ancestry(c.id).unwrap_or_default();
             let holder = lineage.iter().rev().nth(1).and_then(|id| doc.node(*id));
-            let first = holder.and_then(|h| h.children()).and_then(|ch| ch.first()).is_some_and(|n| n.id == c.id);
+            let is_mask = holder.is_some_and(|h| h.clips_by(c));
             let prepare = || Rc::new(AncestorClips::as_drawn(doc, c.id, art.masks));
             let masks = match holder {
-                Some(h) if !first && art.masks.scope != Some(c.id) => prepared.entry(h.id).or_insert_with(prepare).clone(),
+                Some(h) if !is_mask && art.masks.scope != Some(c.id) => prepared.entry(h.id).or_insert_with(prepare).clone(),
                 _ => prepare(),
             };
             let shows = |p: &Point| masks.contains_inclusive(*p);

@@ -796,9 +796,9 @@ fn a_clip_groups_own_brush_names_type_at_the_moved_clip() {
     let id = stroke_owner(&mut s, "clip group");
     add_brushed_stroke(&mut s, id, "Words", 1.0);
     s.edit("Move the clipping path", |d, _| {
-        let clip = d.node_mut(id).unwrap().children_mut().unwrap().first_mut().unwrap();
+        let clip = d.node(id).unwrap().clipping_path().unwrap().id;
         let effect = vectorcraft_doc::Effect { id: "distort.transform".into(), params: json!({"moveH": 300}), visible: true };
-        std::sync::Arc::make_mut(clip).appearance.effects.push(effect);
+        d.node_mut(clip).unwrap().appearance.effects.push(effect);
         Ok(())
     })
     .unwrap();

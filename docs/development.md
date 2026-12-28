@@ -208,12 +208,22 @@ CRAFT_FONTS_DIR="$PWD/../craft-fonts" cargo xtask ci   # also runs the Japanese-
 - `VECTORCRAFT_EMBED_FONTS=1` at build time compiles every face into a desktop build, which then
   has no font folder. The nightly builds use it, and so should `cargo install`, whose program
   otherwise reads the fonts from the checkout's build folder.
+- `build.rs` stores the fonts it compiles into the program deflated: `vectorcraft_text::PACKED_FONTS`
+  has the craft-fonts faces. `craft_fonts::BUNDLED_FONTS` has the `assets/fonts` faces and is private
+  to the crate. Each font's names, metrics, axes and character map stay uncompressed, so listing fonts
+  and finding the one that has a character unpack nothing. The program unpacks a font in memory once
+  and keeps it until it quits: for a document, when something first needs the whole file, such as text
+  drawn in the font, a preview in a font menu or a file that embeds it; for the interface, at the start
+  for the faces that lead a font family and those of the interface language, and otherwise when the
+  interface first needs one of the font's characters. In `CRAFT_FONTS` the `bytes` of these faces are
+  empty; `craft_fonts::with_bytes` unpacks them. The language-name face is stored as it is, and so
+  are the files of the font folder.
 - The tests that CI's groups and shards run are built with `VECTORCRAFT_EMBED_FONTS=1`. The
   `font-folder-tests` step of `cargo xtask ci` runs without `VECTORCRAFT_EMBED_FONTS`, in CI's
   `font-tests` job. The text library tests read the build's font folder, and the CLI test checks
   that a missing folder is reported in JSON and on stderr.
-- Web (wasm32) builds embed only BIZ UDPGothic Regular (+4.7 MB of `.wasm`) and a few characters of
-  Noto Sans CJK SC for the language names (see Localisation below), to stay well under
+- Web (wasm32) builds embed only BIZ UDPGothic Regular (4.7 MB for the uncompressed file) and a few
+  characters of Noto Sans CJK SC for the language names (see Localisation below), to stay well under
   static hosts' per-file limits (Cloudflare Pages: 25 MiB). Shippori Mincho, which this repo used to
   embed everywhere, was 8.7 MB, so the web build is still smaller than before.
 - Document text: the Japanese faces join the font database after the bundled fonts (Mincho first),
@@ -363,8 +373,9 @@ other `sv-*` locale resolve to it), Georgian (`ka`, complete; `ka-GE` and `ka_GE
   (`save_panel_file_types_are_in_complete_catalogs`), and every language in `COMPLETE_MESSAGES` needs the
   cutting-banner and recovery messages (`banner_and_recovery_messages_are_translated_in_every_complete_catalog`)
   and the script warning question (`script_warning_off_question_is_translated`). `cargo xtask i18n-report` prints, per language, the strings its catalog lacks (menu strings,
-  `tl!` and `tl_later!` literals, undo step names, menu labels, render-site labels, status and error messages, PostScript
-  error meanings, default swatch names, run-time choice names), and `cargo xtask ci` prints the same list in its `i18n-report` step.
+  `tl!` and `tl_later!` literals and literals given to `tr`, plural forms given to `trn`, undo step names, menu labels,
+  render-site labels, status and error messages, font messages, PostScript error meanings, default swatch names,
+  run-time choice names), and `cargo xtask ci` prints the same list in its `i18n-report` step.
   The report is the test `i18n::tests::untranslated_report`, run with `--nocapture`; it fails only when a
   scan finds too few strings to be working. Tests don't check one language's exact wording: a test that needs a
   translation compares with the catalog lookup (`tr(lang, "English")`).
@@ -376,6 +387,20 @@ other `sv-*` locale resolve to it), Georgian (`ka`, complete; `ka-GE` and `ka_GE
   names, and a new test that needs a row in every catalog gets an entry there. The strings of these lists have to be
   written out as literals. The step does not see strings that a test collects while it runs, such as the menus of
   palette results that share a name, or a banner message that is not the argument of a `bad` call.
+- `cargo xtask icons`, a step of `cargo xtask ci`, reads the sources and fails when a button has no icon: a command that
+  a custom toolbar can hold, a panel, an effect, or a button of the Control bar, the bars at the selection and the
+  Properties panel. It also fails on an icon name that nothing draws, an icon that two commands share, and a command
+  with more than one row in `ICONS`. Every drawing in `COMMAND_DRAWINGS` needs a row in `ICONS` or `SLOT_ICONS`.
+  A row of `SLOT_ICONS` gives its icon only up to its last number. Write that as a decimal number, or as a constant whose
+  own value is one. When a list that the step reads moves, the error names the file and the path to correct.
+  For a new command, draw `assets/icons/dc-<name>.svg`, list it in `ASSETS.md`, and add it to `COMMAND_DRAWINGS` and
+  `ICONS` in `crates/ui-egui/src/custom_toolbars/icons.rs`. Drawings for other buttons belong in `icon_data.rs`.
+  A command whose button shows text by design, such as a size, is an entry of
+  `crates/ui-egui/src/custom_toolbars/text_buttons.txt` with its reason, and an
+  option button that shows a word is an entry of `WORD_BUTTONS` in `xtask/src/test_lint/icons.rs`. The source scan can
+  miss menu rows with computed command IDs and effects with IDs it cannot read. The test
+  `a_button_without_an_icon_is_listed_as_text` in `crates/ui-egui` checks palette results, including every built-in
+  effect in the Effect menu, and menu buttons.
 - Translations are clean-room: written from the meaning of the English text in ordinary vocabulary, never
   from another product's localisation resources. Product and technology names stay in Latin letters.
 - Status-bar messages and errors stay English where they are made (`app.ui.status`, `EngineError`: the
@@ -458,7 +483,7 @@ The pull request gate runs on Linux and gives each test a process of its own. Th
 - `clock-step`: test code adds to a `SystemTime`, or takes from it, a duration that is not a whole number of 100 ns steps. Windows drops the rest, so `clock + Duration::from_nanos(1)` equals `clock` there. Use `Duration::from_nanos(100)` or more. The rule works out the nanoseconds through constants, locals, sums and products. An `Instant` and a plain `Duration` can take any step.
 - `shared-folder`: two tests of one file use the same folder under `std::env::temp_dir()`, and one of them, or the function that makes the folder, removes it. A process id in the name does not tell two tests of one process apart. Use `vectorcraft_testkit::TempDir`, or give each test a name of its own.
 - `shared-color`: a unit test assigns a document color profile (`edit.assignProfile`), or changes Color Settings, in the process it shares. Other tests then convert colors through that profile, also when the change is made inside `cms::with_active`. Start the test with `if !in_own_process("path::of::the_test") { return; }` (`crate::tests::in_own_process` in the engine and the renderer, `crate::testing::in_own_process` in the app). A test that starts its child process itself has to do so, and return, in the branch that runs without the child's variable or argument: `if std::env::var_os(CHILD).is_none() { … return; }`.
-- `shared-state`: a test changes another setting of the whole process with nothing that holds the tests beside it back: the hyphenation exceptions, the trimming of inner stroke lobes, the font folders, the proof view, the language pack backend, Safe Mode, or, in an integration test, a language other than English. Start the test with `in_own_process`, or hold a guard from its first line (`let _serial = serial();`) that every test reading the setting takes. A guard does not restore the setting: put the earlier value back before the guard goes away, also when the test fails, in the `Drop` of a value declared after the guard. `SETTERS` in `xtask/src/test_lint/shared_state.rs` lists the functions. The rule leaves out the only test of a file in the `tests` folder itself, and a call that sets the value in use again.
+- `shared-state`: a test changes another setting of the whole process with nothing that holds the tests beside it back: the hyphenation exceptions, the trimming of inner stroke lobes, the font folders, the proof view, the language pack backend, Safe Mode, or, in an integration test, a language other than English. Start the test with `in_own_process`, or hold a guard from its first line (`let _serial = serial();`) that every test reading the setting takes. A guard does not restore the setting: put the earlier value back before the guard goes away, also when the test fails, in the `Drop` of a value declared after the guard. `SETTERS` in `xtask/src/test_lint/shared_state.rs` lists the functions. The rule leaves out the only test of a file in the `tests` folder itself, and a call that sets the value in use again. In a unit test of an engine crate, a guard is not enough for a change of the fonts or the Language packs, because the documents of the tests beside it get a new revision: the commands of `FONT_COMMANDS` in the same file (such as `text.rescanFonts`), the `fontsFolder` preference, `loadDocumentFonts` as a preference or in an open and the `load_document_fonts` field (each unless set to `false`), `use_document_fonts`, `fonts_changed`, `packs_changed` and `packs::set_backend`, also with the backend in use, need `in_own_process`.
 - `cache-key`: two tests of one file call `placed_document::prime` with one literal key. The cache of placed files belongs to the process, so each test can draw the file of the other. Give each test a key of its own. The rule follows the key through the `PlacedDocument`, locals, constants, and the parameters of the file's functions and closures. It does not follow a key from `format!` or an `if`, or compare the keys of two files. It does not report two tests that each keep the guard of one lock, such as `serial()` or `TURN.lock()`, in a local until they use the key. Name a lock of another file by the same path in both tests.
 
 A value the rules cannot work out is not reported, and neither is a change to shared state that a test makes through a helper function, except for `cache-key`. `cargo xtask test-lint` does not find these two cases, so check for them in review:
@@ -702,6 +727,17 @@ Two rules read the code that ships instead of the tests.
 
 When the angle is never a quarter turn, or when nothing is lost at the limit, write `// test-lint: allow <rule> <reason>` on the line above.
 
+### Time for a plug-in's events
+
+An event of a plug-in tool and an event handler (`vc_event`) end after 200 ms, which can pass on a machine that also compiles or runs other tests. The feature `test-steady` of `vectorcraft-plugins` gives them at least a minute in test builds, except where a test sets a time of 0. The lint also fails on a hit of `plugin-time`, which reports a file whose tests make a plug-in tool or an event handler, in a crate that depends on a `vectorcraft-` crate and leaves the feature off. Turn it on in the crate's `Cargo.toml`:
+
+```toml
+[dev-dependencies]
+vectorcraft-plugins = { workspace = true, features = ["test-steady"] }
+```
+
+The rule looks for a manifest with `"kind": "tool"`, for `vc_event` in a string, and for calls of `tool`, `tool_keeping_input` and `reacting` of `vectorcraft_plugins::wat`. It names the first of these places in a file. A change to any of them, or to the test around it, counts. Any other change to the file, such as one to its imports, and a parent module edit count if the file had no hit at the base. A change to `Cargo.toml` that takes the feature away counts for every hit in the crate. The rule knows the crate as `vectorcraft_plugins` and by the names that a `use` gives it, not by a name from `Cargo.toml`. A table for one target, such as `[target.'cfg(unix)'.dev-dependencies]`, does not count. Put the entry in `[dev-dependencies]`. The rule does not count the feature when only another crate turns it on, because the crate's tests can also be built without that crate, and it does not report the other kinds of plug-ins. It reads a file for the crate whose folder holds it, also when another crate includes it. When the time of the app is under test, write `// test-lint: allow plugin-time <reason>` above each such place, or above the first line of the string that holds it.
+
 ### Searches repeated in a loop
 
 Two rules read the code that ships instead of the tests. They report loops whose time grows with the square of what a file holds: a file with twice as many names or characters takes four times as long to open.
@@ -716,6 +752,78 @@ Neither rule reads code that only test builds have, and neither follows a search
 `craft_pathops::boolean` gives an empty path for shapes that cross too often to combine, and `area` gives 0 for a path it cannot resolve. A check such as `po::area(&po::boolean(&art, rule, &region, rule, BoolOp::Intersect), rule) > 1e-6` then takes art that covers the region for art away from it.
 
 - `refused-boolean` reports `area` of a `boolean` or `boolean_n` in the code that ships, written as its argument or through one local. Use `try_boolean` or `try_boolean_n` with `try_area`, and decide what the error means: a command that changes art stops with it and leaves the document as it was, and a check that must not lose art takes the shapes to overlap. The rule does not follow a second local, a parameter or a helper, and it does not report a result tested with `is_empty`, so check for those in review. Where the shapes cannot be refused, write `// test-lint: allow refused-boolean <reason>` on the line above.
+
+### Files copied in memory
+
+`copied-file` also reads the code that ships. It reports a function that gets bytes as a `&[u8]` and copies all of them to keep them, such as `app.file = Arc::new(bytes.to_vec())` or `DialogFile::new(bytes.to_vec())`. The caller still holds the bytes, so a large file is in memory twice. Take the file as an `&Arc<Vec<u8>>` and share it with `Arc::clone`. A type that holds the bytes itself, such as `DialogFile`, needs to store an `Arc<Vec<u8>>` to share them this way.
+
+The rule also reports a copy that `.into()` turns into a type that shares its bytes, such as `data: native.to_vec().into()`. It reads the `bytes` field of another value in the same way as a parameter, for example `blob.bytes.to_vec().into()`, also through a local such as `let bytes = blob.bytes.as_slice();`. An image holds its file in an `Arc`, so write `blob.bytes.clone().into()`.
+
+The rule does not report a copy of part of the bytes. It does not find a copy named by a `let` before it goes into the `Arc`. It also does not find `Arc::from(bytes)`. It does not check the type that `.into()` makes, or the type of a `bytes` field. When the bytes are few, no caller holds an `Arc`, or the copy is a buffer that the function changes, write `// test-lint: allow copied-file <reason>` on the line above the copy.
+
+### Threads that cannot start
+
+`thread-spawn` also reads the code that ships. It reports `std::thread::spawn` and the `spawn` of a `std::thread::scope`, called or passed on as a value (`jobs.map(thread::spawn)`). Both panic when the system can start no more threads. Start the thread with `std::thread::Builder::new().spawn(…)`, or with `.spawn_scoped(scope, …)` in a scope, and handle the error: do the work on the current thread, or report that it cannot be done.
+
+The rule follows the imports of the file and takes a scope from the closure of `std::thread::scope`, from a parameter or a local of the type `std::thread::Scope`, or from a local that holds one. It does not report the `spawn` of another library, such as a `rayon` scope, or code that only `test` or a feature for tests (`any(test, feature = "test-access")`) turns on. Code under `any(test, windows)` ships, so the rule reads it. The rule reads the code of each system by itself, with each feature on and off, so an import or a local under a `cfg` counts only where it builds. It does not follow a path that starts with `crate::` or a name that another file exports again.
+
+### Files read and written directly
+
+`cargo xtask test-lint` also fails when code that ships in `crates/engine`, `crates/text`, `crates/ui-dialogs` or `crates/ui-egui` asks the file system about a path that nothing checked. It looks for calls of the functions of `std::fs`, for `File::open`, `File::create`, `File::create_new`, `File::options` and `OpenOptions::new`, and for `exists()`, `try_exists()`, `canonicalize()`, `read_dir()`, `read_link()` and `symlink_metadata()` of a path. In a command, read and write with the functions of `crates/engine/src/cmd/fileio/access.rs`, such as `fileio::read_file` and `fileio::write_file`, or call `file_access::check_read` or `file_access::check_write` before the first such call, `metadata` included. Read and write the app's own folders inside `file_access::unconfined`.
+
+`DIRECT` in `xtask/src/test_lint/direct_files.rs` lists the calls that need no check, by function, with their number and the reason. When a call goes, lower its number or take the function off the list; the lint fails until the list matches. `OWN_FILES` lists the files that use only the app's own folders. Unlike the other rules, this one reads the whole of these crates on every run, not only the changed lines.
+
+A call that changes the disk, such as `std::fs::write` or `File::create`, needs a check for writing. Otherwise the rule accepts any check that comes earlier in the same function and in the same builds, so see for yourself that it checks the path that is opened and that a refusal stops the function. The rule does not tell whether `OpenOptions` or `File::options` opens a file for writing, so a write opened that way passes after a check for reading. It does not find `is_file()`, `is_dir()` and `metadata()` of a path, a function imported by name (`use std::fs::read;`), or a call through a library.
+
+### Random values
+
+A key, a salt, a token or an id that no other run may get comes from `getrandom::fill` or `getrandom::u64`. Both give random numbers on each system and in the browser, and an error when there are none. Return the error, or leave out what needs the value.
+To build for `wasm32-unknown-unknown`, a program must select a `getrandom` source, as the web app does with the `wasm_js` feature.
+
+`random-source` reads the code that ships and reports two things:
+
+- A value made from `SystemTime::now()`, `now_unix()` or `std::process::id()`. The value goes into a name with the word `entropy`, `guid`, `id`, `key`, `nonce`, `salt`, `secret`, `seed`, `token` or `uuid`, such as `let salt = …` or `seed_from_u64(…)`, or into a hash, such as `h.write_u32(std::process::id())`. The time and the process id can be the same in two runs, and a hash of them is then the same too.
+- A call of `getrandom` or a `try_fill_bytes` whose error is dropped (`let _ = getrandom::fill(&mut salt);`) or replaced with another value (`getrandom::u64().unwrap_or_default()`).
+
+The rule follows the locals of one function. It does not follow the time into another function or a field, does not read `Instant::now()`, and does not find an error that a `match` or an `if` drops. When the value may repeat, write `// test-lint: allow random-source <reason>` on the line above it.
+
+`shared-method` below reports `RandomState::new()` and `RandomState::default()`.
+
+### Methods that code has to go through
+
+`shared-method` reports code that does by itself what a shared method does. `ROWS` in `xtask/src/test_lint/shared_method.rs` lists the methods:
+
+| Direct call | Use instead |
+|---|---|
+| `app.ui.status = …` in the interface | `app.status(…)`, which counts the message and clears the previous message's command warnings, print details, and reveal error |
+| `d.layers = …` in the engine's code for files and the clipboard | `cut_to_layers(doc, layers)`, which copies a document with other layers and leaves out the resources and records that the objects on them do not use. A file of one artboard keeps the resources of the whole document, so `keep_art_on` is in `keeps` |
+| `alone(doc, ids)` and `all_crops(doc, ids)` of `fileio/export.rs`, which make copies for measuring | `cut_out(doc, ids, bounds, name)`, which makes the document of a file with some of the objects |
+| `craft_doc::pcraft_layer_rgba`, `craft_doc::pcraft_layer_rgba_with_cancel` | `craft_doc::PcraftLayers`, which opens the file once for all its layers |
+| `Text::new(caption).show(ui)` right before the control with the same caption | `Field::new(caption)` around the control, in a `FieldGroup` with the fields beside it, or in a `Grid` for fields side by side |
+| `egui::Grid`, `ui.columns(…)`, `ui.columns_const(…)` | `craft::ui::layout_components::Grid`, which puts its cells one under another where they do not fit beside each other |
+| The host services `reveal`, `open_file`, `open_file_url`, `open_in_photocraft` and `open_in_application`, the open and reveal functions of `craft::platform::open`, and `std::process::Command::new` in the interface | `io::reveal_path`, `io::open_in_app` or `io::open_original`, which refuse a control request |
+| `io::file_url` in `ui-egui` and `ui-dialogs`, for a file to open in the browser | `io::save::view_written` in `ui-egui`, which opens a written file only for a person; a dialog leaves the opening to `ui-egui` |
+| `RandomState::new`, `RandomState::default` of the standard library | `getrandom::fill` or `getrandom::u64`. In the web app `RandomState` has the same keys at each load, and it reports no error when the system has no random numbers |
+
+The two layout rows cover all shipped code in `crates/ui-egui/src/` and `crates/ui-dialogs/src/`.
+
+To add a method, add a row with the calls that go around it, the folders the row applies to, the method and the reason. A call is written as `a::b::name` for a function or a constant, `.name()` for a method of any type, `.name(_, _)` for such a call with two arguments, `Type::new(caption) before its control` for a caption, `a.b` for any use of a field, or `a.b =` for an assignment to a field. `.a.b` and `.a.b =`, with a dot at the start, leave out a local named `a`, and `.b =` takes that field of any value. List each path that a function has, because the rule does not follow a name that another file exports again.
+
+The rule scans the whole repository and the normal run fails on every hit, including hits on unchanged lines. `--all` lists the hits and does not fail on them. A `// test-lint: allow` comment does not exempt a hit. A function that has to keep the direct call goes into `keeps` of the row with the reason. An entry in `keeps` is reported if its function no longer has the call.
+
+`older` of the row lists the places that were there before the row and still have to change, with their number in each function. Do not add to it. When a change removes such a place, lower the number, or remove the entry when no place is left; the rule reports a number that is too high.
+
+A caption counts when the next statement that uses the same `ui` gives the same text to a constructor, to `.label(…)` or to a function after its `ui`. The rule compares `ui` by the name of the local. It treats `cells[0]` and `cells[1]` as the same `ui`. A colon at the end makes no difference. `FieldLayout::Above` places the caption of a `Field` over the control. A caption in a cell of its own in a `Grid` is not reported. The rule does not find a caption whose `Text` or response goes into a local, one at the end of a closure, one that is written in another way than the name of its control, or one whose `Text` is imported under another name.
+
+The rule checks shipped code by default. A row with `tests: true` includes test code and looks up names with the imports of all builds together.
+
+A method row matches the name on every type, and so does a field assignment row: `.layers =` reports a field `layers` of another type too. A field row does not find a field whose owner has another name, such as `let host = &mut app.services; host.reveal`, or a field taken out by a pattern, such as `let Services { reveal, .. } = services`. A field assignment row does not find changes through a method, such as `app.ui.status.push_str(…)`, through a reference, such as `std::mem::replace(&mut d.layers, …)`, or fields assigned in a destructuring pattern, such as `(app.ui.status, other) = pair`.
+
+### Clicks that fail without a message
+
+`app.run(id, params)` shows the error of an engine command in the status bar, and any refusal while a plug-in run holds the documents. The error that a command of the app gives itself is only returned. `app.run("ui.swatchOptions", params).ok();` then does nothing and shows nothing when the dialog can't open. Use `run_or_report(app, "ui.swatchOptions", params)` of `crates/ui-egui/src/panels.rs`, or `if let Err(e) = … { app.status(e); }`.
+
+The lint fails on a hit of `dropped-refusal`, which reads the code of `crates/ui-egui` and `crates/ui-dialogs` that ships. It reports a statement that drops the result (`.ok();`, `let _ = …;`) of a `run` with a literal id that starts with `ui.` or that `OPENERS` in `xtask/src/test_lint/dropped_refusal.rs` lists. It also reports a call whose result is dropped of a function in `LIVE_EDITS` of that file, such as `try_live_run`, which returns why an edit is refused. The rule does not report the other commands of the app, such as `view.setZoom`, or a `run` whose id is not a literal. When the refusal needs no message, write `// test-lint: allow dropped-refusal <reason>` above the statement.
 
 ## Tests
 
@@ -754,8 +862,12 @@ Use `craft::keymap::Mods::to_egui(platform)` when synthesizing shortcut modifier
   `crates/engine/src/tests`. In the four crates, the tests of `crates/engine/src/cmd/wand.rs` are in
   `src/cmd/wand.rs` or `src/cmd/wand/tests.rs`, and the same goes for the other files of the engine.
   Helpers that more than one of the four crates uses are in `crates/engine-test-support`; helpers that
-  the engine's own tests use too are in `crates/engine/src/tests/support`. After a change to the
-  engine, run its own tests and those of the four crates;
+  the engine's own tests use too are in `crates/engine/src/tests/support`. Both sides compile those
+  files, so a test in one runs twice, and `cargo xtask test-lint` fails on it (`shared-test`), except in
+  the files of `support/shared`, which `crates/engine-test-support` includes and does not test. The
+  four crates turn on the same features as the engine's dev-dependencies, so that its dependencies
+  build once for all of them; `cargo xtask layers` fails when a package that both link has others in
+  the Linux or the macOS build. After a change to the engine, run its own tests and those of the four crates;
   `cargo nextest run -p vectorcraft-engine-tests-draw` runs one of them.
 - `crates/eps-read` reads EPS, PostScript and `.ai` editing data, and `crates/eps` writes them.
   `vectorcraft-eps` depends on the reader and exports its functions, so other crates use
@@ -798,7 +910,8 @@ Use `craft::keymap::Mods::to_egui(platform)` when synthesizing shortcut modifier
   private item or field, or something that exists only in the interface's own test build, stays in
   `crates/ui-egui`; do not make an item public for a test. A helper that the interface's own tests and
   one test crate use is in `crates/ui-egui/src/tests/support`; one that several test crates use, or that
-  shares a file with such a helper, is in `crates/ui-egui/src/testing/`. Inside the interface, code that runs otherwise in a test asks
+  shares a file with such a helper, is in `crates/ui-egui/src/testing/`. The two checks of the engine's
+  test crates, `shared-test` and the one of their features, are also for these. Inside the interface, code that runs otherwise in a test asks
   `crate::under_test()` at run time, because Cargo turns the feature on for every program of a build that
   has a test crate. After a change to the interface, run them all:
   `cargo nextest run -p vectorcraft-ui-egui -p 'vectorcraft-ui-egui-tests-*'`.
@@ -900,6 +1013,24 @@ CI runs a few dozen cases each. Before touching an importer, run a deeper search
 `PROPTEST_CASES=20000 cargo test --release -p vectorcraft-engine --test import_fuzz`. When it finds a
 panic, fix the code and add the input as a regular test.
 
+Every run of the tests, in CI and on your machine, takes the inputs of its property tests from the
+fixed `PROPTEST_RNG_SEED` in `.cargo/config.toml`, so running the test again repeats a failure. To try
+other inputs, set the variable to another number: `PROPTEST_RNG_SEED=$RANDOM cargo test …`. The
+scheduled runs of `ci.yml` and `windows-tests.yml` use the number of the workflow run as the seed. To
+repeat a failure of one, copy the command with the seed from its log, or run the one test:
+`PROPTEST_RNG_SEED=<seed> cargo nextest run -p <crate> <test>`. In PowerShell, set the variable first:
+`$env:PROPTEST_RNG_SEED = "<seed>"`.
+
+`cargo xtask test-lint` fails on a hit of `unseeded-random`, which reports test code that takes random
+input from anywhere else: `rand::rng()`, `thread_rng()`, `from_os_rng()`, `getrandom::fill(…)`,
+`RandomState::new()`, or a config with its own `RngSeed`. Start a config from
+`ProptestConfig::default()` or `with_cases(…)`, or write the seed in the test
+(`StdRng::seed_from_u64(7)`). When a test needs a random value, write
+`// test-lint: allow unseeded-random <reason>` on the line above. The rule does not follow an import of
+the code that ships into its tests. The lint also fails when `.cargo/config.toml` has no fixed seed, or
+when a workflow names the variable, even in a comment. When a workflow has to name it, write
+`# test-lint: allow unseeded-random <reason>` as a comment of its own on the line above.
+
 ### Time and memory in proportion to the file
 
 `crates/engine/tests/reader_growth/cases.rs` lists files made of repeated parts for the file readers:
@@ -913,10 +1044,15 @@ long lists, many small records, one long value, nested groups, long names, one s
   as too quick to compare: only its memory counts. The `reader-growth.yml` workflow runs the command
   every week.
 
-For a new reader, or a new kind of repeated part, add a builder to `files.rs` and a row to `cases.rs`,
-and run the command with the case's name. When the reader refuses larger files at a limit of its own,
-the row names words of that error with `.refused(…)`; the command fails on any other refusal. A file
-some of whose parts a command skips, by its own result, counts as refused.
+For a new reader, or a new kind of repeated part, add a builder to `files.rs` (pictures and fonts are
+in `pictures.rs`) and a row to `cases.rs`, and run the command with the case's name. A document keeps
+PNG, JPEG, GIF and WebP pictures as their files have them, so the cases named "rows" of these formats
+also decode the pixels.
+
+When the reader refuses larger files at a limit of its own, the row names words of that error with
+`.refused(…)`; the command fails on any other refusal. A file some of whose parts a command skips, by
+its own result, counts as refused. So does a file that opens with a warning that parts are missing, or
+that gives less than half of what files of two and six parts let expect.
 
 ## Bidirectional type
 
@@ -993,7 +1129,9 @@ the current window, the grab point lands under the pointer in that pane's own zo
 the source move is rolled back, including when the pointer enters the pane and the button is released
 in the same frame. A release over another view of the source document (Window › New Window) moves the
 artwork there with `object.move`, and Alt copies it. While the artwork is held over a pane, the cursor
-shows a copy or a move. A release over a pane's rulers or scroll bars, or after Escape, changes
+shows a copy or a move. A move with Backquote held shifts only the patterns, so no document takes the
+artwork: released over another pane or window, it shifts the patterns in the source document. A
+release over a pane's rulers or scroll bars, or after Escape, changes
 neither document. A press in another pane with no artwork carried still only makes its document
 current. Page 14 of [the help page](https://help.adobe.com/archive/en_US/illustrator/cs4/illustrator_cs4_help.pdf)
 describes documents arranged side by side, with items dragged from one document into another.
@@ -1043,7 +1181,10 @@ and cancelling a transfer.
 before editing, targets the current editable insertion context (Paste Remembers Layers does
 not reroute a drag into a matching source layer), and uses the existing
 lossless paste resource pipeline: groups, editable paths/type, images, symbols and patterns
-travel together. Same-name conflicting swatches are added under unique names to preserve
+travel together. A compound path's member dragged without the others arrives as an ordinary path,
+and all its members arrive as the compound path unless a compound path is isolated in the source document,
+in which case the members arrive as separate paths, just as with Copy.
+Same-name conflicting swatches are added under unique names to preserve
 source colours; pattern fills/strokes translate with the dropped artwork to preserve their alignment. The target receives one Undo/Redo step. Invalid or closed sources fail before
 editing. Existing artwork-to-panel drags retain their original behavior.
 

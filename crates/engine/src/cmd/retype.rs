@@ -2389,10 +2389,10 @@ fn still_cut<'a>(
 /// Compares the outlines `cut` (each a number in `pieces` and its contour groups) again in `indexes`,
 /// once the letters in the images' `other` ink are read. The comparisons those letters took come out
 /// of the first index. What is left after the outlines is shared out with the indexes of `other`,
-/// for the lookups in the face of a line. Updates `found` with [`apply_retry`]; an outline whose
-/// matches are replaced is no longer one of `rescued`. Returns the votes of every shape
-/// ([`face_votes`]) when an outline gains matches, and whether the comparisons ran out for some
-/// outline. A cancel stops it before the first outline.
+/// for the lookups in the face of a line, also when `cut` is empty. Updates `found` with
+/// [`apply_retry`]; an outline whose matches are replaced is no longer one of `rescued`. Returns the
+/// votes of every shape ([`face_votes`]) when an outline gains matches, and whether the comparisons
+/// ran out for some outline. A cancel stops it before the first outline.
 fn retry_cut(
     pieces: &[Piece],
     cut: &[(usize, &[BezPath])],
@@ -2402,9 +2402,6 @@ fn retry_cut(
     other: &inks::OtherInk,
     tolerance: f64,
 ) -> Result<(Option<Vec<FaceVote>>, bool)> {
-    if cut.is_empty() {
-        return Ok((None, false));
-    }
     vectorcraft_doc::cancel::check()?;
     let every: Vec<&RetypeIndex> = indexes.iter().collect();
     if let Some(first) = indexes.first() {
@@ -3227,6 +3224,10 @@ fn retype(s: &mut Session, p: &Value) -> Result<Value> {
             // The glyphs' own transparency (the group's, kept, still applies over it).
             node.opacity = l.opacity;
             node.blend = l.blend;
+            // Type made of a clipping path alone clips in its place.
+            if l.image.is_none() {
+                super::object::mark_replacement(d, &l.pieces, &mut node);
+            }
             d.insert(par, idx, node)?;
             ids.push(id);
         }
@@ -3267,8 +3268,11 @@ fn retype(s: &mut Session, p: &Value) -> Result<Value> {
             if children.is_empty() {
                 d.remove(g)?;
             } else if plain && only_type {
-                let kids: Vec<Arc<Node>> = children.clone();
+                let mut kids: Vec<Arc<Node>> = children.clone();
                 let (par, idx, _) = d.position(g).ok_or(EngineError::NoNode(g))?;
+                if let [only] = kids.as_mut_slice() {
+                    super::object::mark_replacement(d, &[g], Arc::make_mut(only));
+                }
                 d.remove(g)?;
                 for (i, k) in kids.into_iter().enumerate() {
                     d.insert(par, idx + i, (*k).clone())?;

@@ -60,7 +60,7 @@ use craft::font_catalog::LocalizedName;
 pub use css_face::{CssFace, CssFaceGap};
 pub use dirs::{
     PlatformFontFiles, SavedFontDirs, app_font_dir, save_user_font_dirs, set_app_font_dir, set_platform_font_files, set_platform_font_files_complete,
-    set_user_font_dirs, set_user_font_dirs_confined, system_font_dirs, take_back_user_font_dirs, user_font_dirs,
+    set_saved_font_list_dir, set_user_font_dirs, set_user_font_dirs_confined, system_font_dirs, take_back_user_font_dirs, user_font_dirs,
 };
 #[cfg(test)]
 pub(crate) use dirs::{sfnt_of, uses_font_service};
@@ -650,17 +650,14 @@ mod bundled_catalog_tests {
         assert!(!db.read_faces().is_empty(), "the first drawing lookup sees the bundled faces");
         let added = bundled_in_catalog(&db.catalog);
         assert!(added > 0, "the drawing lookup also registers the bundled faces for font pickers");
-        // The catalog reads each bundled face from the bytes in the binary, not from a copy.
-        let embedded: Vec<*const u8> = super::face::BUNDLED.iter().map(|b| b.as_ptr()).collect();
+        // The catalog reads each bundled face from the file's one copy in memory, not from a copy of its own.
+        let craft = crate::craft_fonts::document_fonts().into_iter().map(crate::craft_fonts::font_of);
+        let files = super::face::BUNDLED.iter().copied().chain(craft);
+        let embedded: Vec<*const u8> = files.map(|font| font.bytes().expect("the font unpacks").as_ptr()).collect();
         for face in db.catalog.faces().iter().filter(|f| f.source == craft::font_catalog::Source::Bundled) {
             let data = db.catalog.face_data(face).expect("a bundled face's bytes");
             let ptr = data.bytes().as_ptr();
-            assert!(
-                embedded.contains(&ptr) || crate::craft_fonts::document_fonts().iter().any(|f| f.bytes.as_ptr() == ptr),
-                "{} {} is read from a copy of its font file",
-                face.family,
-                face.style
-            );
+            assert!(embedded.contains(&ptr), "{} {} is read from a copy of its font file", face.family, face.style);
         }
         // A lookup that only the catalog answers finds a bundled face.
         assert_eq!(db.by_postscript_name("SourceSans3-Bold"), Some(("Source Sans 3".to_string(), "Bold".to_string())));

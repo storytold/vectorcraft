@@ -111,11 +111,11 @@ impl Session {
         r.map(|v| with_settled_warnings(v, &settled))
     }
 
-    /// `spec`'s `enabled` with a temporary selection, leaving the editing state alone.
-    fn enabled_with_selection(&mut self, spec: &CommandSpec, selection: Selection) -> std::result::Result<(), String> {
-        let Some(d) = self.active_mut() else { return (spec.enabled)(self) };
+    /// A command's `enabled` with a temporary selection, leaving the editing state alone.
+    fn enabled_with_selection(&mut self, enabled: cmd::Enabled, selection: Selection) -> std::result::Result<(), String> {
+        let Some(d) = self.active_mut() else { return enabled(self) };
         let old = std::mem::replace(&mut d.selection, selection);
-        let r = (spec.enabled)(self);
+        let r = enabled(self);
         if let Some(d) = self.active_mut() {
             d.selection = old;
         }
@@ -444,8 +444,8 @@ impl Session {
     }
 
     /// Is command `id` available with `params`, which name the objects `given`? `selects_first` tells that it
-    /// selects those objects before it runs. Clear, Cut, Copy, Change Case and a graph's commands need only a document
-    /// when their params name what they act on.
+    /// selects those objects before it runs. Clear, Cut, Copy, Change Case and the commands of a graph or a
+    /// Mockup need only a document when their params name what they act on.
     fn enabled_for_params(
         &mut self,
         spec: &CommandSpec,
@@ -459,22 +459,30 @@ impl Session {
             "edit.clear" => params.get("ids").is_some() || has("points") || has("meshPoints"),
             "edit.copy" | "edit.cut" => params.get("selectedArtboards").is_some(),
             "type.changeCase" => given.is_none() && has("selectedText"),
-            "graph.setData" | "graph.setType" | "graph.column" | "graph.marker" => has("id"),
+            "graph.setData" | "graph.setType" | "graph.column" | "graph.marker" | "object.mockup.release" => has("id"),
+            "object.mockup.make" => has("photo"),
+            "object.mockup.replaceArtwork" => has("id") || (has("ids") && cmd::mockup::selected_mockup(self).is_some()),
             _ => false,
         };
         if names_its_target {
             return cmd::has_doc(self);
         }
         if selects_first {
-            return self.enabled_with_selection(spec, self.selection_for_given_ids(given.as_deref()));
+            return self.enabled_with_selection(spec.enabled, self.selection_for_given_ids(given.as_deref()));
         }
+        // These two take an empty `ids` as no objects, never as the selection.
+        let none_named = || params.get("ids").and_then(Value::as_array).is_some_and(Vec::is_empty);
+        let given = given.or_else(|| (matches!(id, "type.insert" | "type.pathOptions") && none_named()).then(Vec::new));
         match given {
             // A path of a compound path given in `ids` is the object itself; selected, it stands for
             // the compound path.
             Some(objects) if id == "object.textWrap.release" => cmd::textwrap::can_release(self, &objects),
             // Objects given as `ids` (or `id`) stand in for the selection: the command is enabled
-            // as it is with them selected (#1575).
-            Some(objects) => self.enabled_with_selection(spec, Selection { objects, ..Selection::default() }),
+            // as it is with them selected (#1575). Insert then leaves the Type tool's caret alone.
+            Some(objects) => {
+                let enabled: cmd::Enabled = if id == "type.insert" { cmd::typemenu::has_selected_text } else { spec.enabled };
+                self.enabled_with_selection(enabled, Selection { objects, ..Selection::default() })
+            }
             None => (spec.enabled)(self),
         }
     }
@@ -1200,7 +1208,9 @@ impl Session {
                         }
                         continue;
                     }
-                    if (!v.is_null() && !matches!(k.as_str(), "defaultsOnly" | "editing" | "commands" | "with")) || !note.contains_key(k) {
+                    if (!v.is_null() && !matches!(k.as_str(), "defaultsOnly" | "editing" | "commands" | "with" | "meshPoints"))
+                        || !note.contains_key(k)
+                    {
                         note.insert(k.clone(), v.clone());
                     }
                 }

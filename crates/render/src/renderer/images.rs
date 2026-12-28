@@ -325,7 +325,7 @@ impl Renderer {
             }
             ctx.reset_paint_transform();
             // A dimmed layer's images: white over them, so they show at that opacity on paper.
-            if let Some(dim) = self.dim_images.filter(|d| *d < 1.0 && !outline) {
+            if let Some(dim) = self.image_fade().filter(|_| !outline) {
                 ctx.set_paint(f.ink.fixed([255, 255, 255, ((1.0 - dim) * 255.0).round() as u8]));
                 match area {
                     Some((bp, rule)) => {
@@ -1150,7 +1150,7 @@ fn reduced_opaque(doc: &Document, im: &vectorcraft_doc::ImageObject, embedded: b
         let pm = match crate::paint::decode_reduced_tinted(&blob.bytes, tint) {
             Ok(pm) => pm,
             Err(why) => {
-                crate::paint::note_undecoded(&key.content, why);
+                crate::paint::note_undecoded(&key, why);
                 return None;
             }
         };

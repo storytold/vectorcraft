@@ -1,7 +1,7 @@
 //! SVG `<text>` import fidelity: placement in the tree, type on a path, per-character positions,
 //! paints and the style cascade.
 
-use craft_geom::{Point, Rect};
+use craft_geom::{Affine, Point, Rect};
 use vectorcraft_color::{GradientKind, Paint};
 use vectorcraft_doc::{CharStyle, Document, GlyphForm, Justify, Node, NodeKind, TextKind, TextObject};
 use vectorcraft_svg::{import, import_with_report};
@@ -1105,15 +1105,180 @@ fn per_character_positions_rotation_and_shifts() {
     let d = open(r#"<text x="10 30 60" y="50" rotate="15 -30" dy="0 -4" font-size="12">abcd</text>"#);
     let t = only_text(&d);
     assert_eq!(t.plain_text(), "abcd");
-    let o = glyph_origins(t);
-    assert!(close(o[0].x, 10.0, 0.02) && close(o[1].x, 30.0, 0.02) && close(o[2].x, 60.0, 0.02), "{o:?}");
-    // `d` follows `c` at its natural advance.
-    assert!(o[3].x > 60.0 && o[3].x < 70.0, "{o:?}");
+    let origins = |t: &TextObject| layout(FontDb::global(), t).glyphs.iter().map(|g| t.xf * (g.xf * Point::ZERO)).collect::<Vec<_>>();
+    let flat = open(r#"<text x="10 30 60" y="50" dy="0 -4" font-size="12">abcd</text>"#);
+    let (o, expected) = (origins(t), origins(only_text(&flat)));
+    assert_eq!(o.len(), expected.len());
+    assert!(o.iter().zip(expected).all(|(a, b)| a.distance(b) < 0.01), "{o:?}");
+    assert!(close(o[0].x, 10.0, 0.01) && close(o[1].x, 30.0, 0.01) && close(o[2].x, 60.0, 0.01), "{o:?}");
+    assert!(o.iter().zip([50.0, 46.0, 46.0, 46.0]).all(|(p, y)| close(p.y, y, 0.01)), "{o:?}");
     let chars: Vec<CharStyle> = t.runs.iter().flat_map(|r| r.text.chars().map(|_| r.style.clone())).collect();
     let rot: Vec<f64> = chars.iter().map(|s| s.rotation).collect();
     assert_eq!(rot, [-15.0, 30.0, 30.0, 30.0], "the last rotate value repeats");
-    let shift: Vec<f64> = chars.iter().map(|s| s.baseline_shift).collect();
-    assert_eq!(shift, [0.0, 4.0, 4.0, 4.0], "dy accumulates as baseline shift");
+}
+
+#[test]
+fn rotated_pair_keeps_the_fonts_turned_placement_offset() {
+    use vectorcraft_text::test_fonts::{PAIR_KERNING_FAMILY, pair_kerning_font};
+    let db = FontDb::global();
+    db.add_font(pair_kerning_font().unwrap());
+    let load = |rotate: &str| open(&format!(r#"<text x="10" y="50" font-family="{PAIR_KERNING_FAMILY}" font-size="100" {rotate}>AV</text>"#));
+    let flat_doc = load("");
+    let turned_doc = load(r#"rotate="90""#);
+    let flat = only_text(&flat_doc);
+    let turned = only_text(&turned_doc);
+    let reference = layout(db, flat);
+    let actual = layout(db, turned);
+    assert_eq!((reference.glyphs.len(), actual.glyphs.len()), (2, 2));
+    let v = &reference.glyphs[1];
+    assert!((v.xf * Point::ZERO).distance(v.xf * v.pivot) > 1.0, "the fixture must offset V");
+    for (a, b) in reference.glyphs.iter().zip(&actual.glyphs) {
+        assert_eq!((a.byte, a.gid), (b.byte, b.gid));
+        let pen = a.xf * a.pivot;
+        let offset = a.xf * Point::ZERO - pen;
+        let rotated = Affine::rotate(std::f64::consts::FRAC_PI_2) * Point::new(offset.x, offset.y);
+        let expected = flat.xf * (pen + rotated.to_vec2());
+        let drawn = turned.xf * (b.xf * Point::ZERO);
+        assert!(drawn.distance(expected) < 0.01, "{drawn:?} vs {expected:?}");
+    }
+}
+
+#[test]
+fn different_rotations_split_a_ligature_at_its_placed_characters() {
+    use vectorcraft_text::test_fonts::{CATEGORIES_FAMILY, categories_font};
+    let db = FontDb::global();
+    db.add_font(categories_font().unwrap());
+    let d = open(&format!(r#"<text x="10 40" y="50" rotate="0 90" font-family="{CATEGORIES_FAMILY}" font-size="24">fi</text>"#));
+    let t = only_text(&d);
+    let lay = layout(db, t);
+    assert_eq!(lay.glyphs.iter().map(|g| (g.byte, g.len)).collect::<Vec<_>>(), [(0, 1), (1, 1)]);
+    for (g, x) in lay.glyphs.iter().zip([10.0, 40.0]) {
+        let drawn = t.xf * (g.xf * Point::ZERO);
+        let expected = Point::new(x, 50.0);
+        assert!(drawn.distance(expected) < 0.01, "{drawn:?} vs {expected:?}");
+    }
+}
+
+/// The second line starts with a character turned upside down whose `dy` puts it above the first
+/// line's baseline.
+#[test]
+fn a_line_that_starts_with_a_raised_turned_character_stays_a_line() {
+    let d = open(
+        r#"<text font-size="12"><tspan x="10" y="50">ab</tspan><tspan x="10" y="58" dy="-10" rotate="-180">c</tspan><tspan x="30" y="58">d</tspan></text>"#,
+    );
+    let t = only_text(&d);
+    assert_eq!(t.plain_text(), "ab\ncd");
+    let lay = layout(FontDb::global(), t);
+    let pens: Vec<_> = lay.glyphs.iter().filter(|g| g.byte > 2).map(|g| t.xf * (g.xf * g.pivot)).collect();
+    assert_eq!(pens.len(), 2);
+    assert!(pens[0].distance(Point::new(10.0, 48.0)) < 0.02 && pens[1].distance(Point::new(30.0, 58.0)) < 0.02, "{pens:?}");
+    // A turned character's baseline shift is in its `dy` too, at the start of a line or in it.
+    for (first, second) in [(-9.0, 0.0), (0.0, 12.0)] {
+        let d = open(&format!(
+            r#"<text font-size="12"><tspan x="10" y="50" dy="{first}" rotate="-30">H</tspan><tspan x="20" y="50" dy="{second}" rotate="-30">E</tspan><tspan x="30" y="50">LLO</tspan></text>"#
+        ));
+        let t = only_text(&d);
+        assert_eq!(t.plain_text(), "HELLO");
+        let lay = layout(FontDb::global(), t);
+        let pens: Vec<_> = lay.glyphs.iter().take(3).map(|g| t.xf * (g.xf * g.pivot)).collect();
+        for (pen, at) in pens.iter().zip([(10.0, 50.0 + first), (20.0, 50.0 + second), (30.0, 50.0)]) {
+            assert!(pen.distance(Point::new(at.0, at.1)) < 0.02, "{pens:?}");
+        }
+    }
+    // A `dy` moves the line of a character back at the text's start or without a y.
+    for (y, dy) in [(r#"y="20""#, 40), ("", 20)] {
+        let d = open(&format!(
+            r#"<text y="20" font-size="16" rotate="30"><tspan x="0" y="20" dy="20">ab</tspan><tspan x="0" {y} dy="{dy}">cd</tspan></text>"#
+        ));
+        let t = only_text(&d);
+        assert_eq!(t.plain_text(), "ab\ncd");
+        let lay = layout(FontDb::global(), t);
+        let c = lay.glyphs.iter().find(|g| g.byte == 3).unwrap();
+        assert!((t.xf * (c.xf * c.pivot)).distance(Point::new(0.0, 60.0)) < 0.02);
+    }
+}
+
+#[test]
+fn rotated_rtl_text_keeps_its_drawn_pens() {
+    let pens = |turns: &str| {
+        let d = open(&format!(r#"<text x="120" y="50" direction="rtl" font-size="18" {turns}>אבג</text>"#));
+        let t = only_text(&d);
+        let lay = layout(FontDb::global(), t);
+        assert_eq!(lay.glyphs.len(), 3);
+        assert!(lay.glyphs.iter().all(|g| g.rtl));
+        lay.glyphs.iter().map(|g| t.xf * (g.xf * g.pivot)).collect::<Vec<_>>()
+    };
+    let flat = pens("");
+    let turned = pens(r#"rotate="30 90 -20""#);
+    assert!(flat.iter().zip(&turned).all(|(a, b)| a.distance(*b) < 0.01), "{flat:?} vs {turned:?}");
+}
+
+/// A soft hyphen takes no spacing: the letters beside it stay in place when the text turns.
+#[test]
+fn rotated_text_with_a_soft_hyphen_keeps_its_drawn_pens() {
+    let pens = |turns: &str| {
+        let d = open(&format!(r#"<text x="10" y="50" font-size="18" {turns}>co&#xad;operate</text>"#));
+        let t = only_text(&d);
+        assert_eq!(t.plain_text(), "co\u{ad}operate");
+        let lay = layout(FontDb::global(), t);
+        lay.glyphs.iter().filter(|g| g.byte != 2).map(|g| t.xf * (g.xf * g.pivot)).collect::<Vec<_>>()
+    };
+    let flat = pens("");
+    let turned = pens(r#"rotate="180""#);
+    assert_eq!((flat.len(), turned.len()), (9, 9));
+    assert!(flat.iter().zip(&turned).all(|(a, b)| a.distance(*b) < 0.01), "{flat:?} vs {turned:?}");
+}
+
+#[test]
+fn rotated_text_on_a_straight_path_keeps_its_drawn_pens() {
+    let pens = |turns: &str| {
+        let (d, warnings) = import_with_report(&svg(&format!(
+            r##"<defs><path id="p" d="M 12 40 H 260"/></defs><text font-size="18" {turns}><textPath href="#p" startOffset="25">AVB</textPath></text>"##
+        )))
+        .unwrap();
+        assert!(!warnings.iter().any(|w| w.contains("rotated text on this textPath")), "{warnings:?}");
+        let t = only_text(&d);
+        assert!(matches!(t.kind, TextKind::OnPath { .. }));
+        layout(FontDb::global(), t).glyphs.iter().map(|g| t.xf * (g.xf * g.pivot)).collect::<Vec<_>>()
+    };
+    let flat = pens("");
+    let turned = pens(r#"rotate="30 90 -20""#);
+    assert_eq!((flat.len(), turned.len()), (3, 3));
+    assert!(flat.iter().zip(&turned).all(|(a, b)| a.distance(*b) < 0.01), "{flat:?} vs {turned:?}");
+}
+
+#[test]
+fn rotated_text_on_a_curved_path_warns_once() {
+    let (doc, warnings) = import_with_report(&svg(
+        r##"<defs><path id="p" d="M 12 40 Q 130 5 260 40"/></defs><text id="curved" font-size="18" rotate="30 90 -20"><textPath href="#p">AVB</textPath></text>"##,
+    ))
+    .unwrap();
+    let t = only_text(&doc);
+    assert!(matches!(t.kind, TextKind::OnPath { .. }));
+    assert_eq!(t.runs.iter().map(|r| r.style.rotation).collect::<Vec<_>>(), [-30.0, -90.0, 20.0]);
+    let warnings: Vec<_> = warnings.iter().filter(|w| w.contains("rotated text on this textPath")).collect();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("curved"), "{warnings:?}");
+}
+
+#[test]
+fn equal_rotations_keep_a_ligature_and_its_drawn_pen() {
+    use vectorcraft_text::test_fonts::{CATEGORIES_FAMILY, categories_font};
+    let db = FontDb::global();
+    db.add_font(categories_font().unwrap());
+    let laid = |turns: &str| {
+        let d = open(&format!(r#"<text x="10" y="50" font-family="{CATEGORIES_FAMILY}" font-size="24" {turns}>fiH</text>"#));
+        let t = only_text(&d);
+        let lay = layout(db, t);
+        assert_eq!(lay.glyphs.iter().map(|g| (g.byte, g.len)).collect::<Vec<_>>(), [(0, 2), (2, 1)]);
+        lay.glyphs.iter().map(|g| (g.gid, t.xf * (g.xf * g.pivot))).collect::<Vec<_>>()
+    };
+    let flat = laid("");
+    let turned = laid(r#"rotate="90 90 0""#);
+    for ((a_id, a), (b_id, b)) in flat.into_iter().zip(turned) {
+        assert_eq!(a_id, b_id);
+        assert!(a.distance(b) < 0.01, "{a:?} vs {b:?}");
+    }
 }
 
 #[test]

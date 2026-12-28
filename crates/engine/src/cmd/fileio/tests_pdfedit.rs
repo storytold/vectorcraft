@@ -356,7 +356,15 @@ fn embed_profiles_reaches_the_editing_copy_for_other_apps() {
             s.execute("document.save", &p).unwrap();
             let bytes = std::fs::read(&path).unwrap();
             assert_eq!(editing_copy_profile(&bytes), want, "{mode} {options}");
-            assert_eq!(outline(&editing_copy(&bytes)), before, "{mode} {options}");
+            let copy = editing_copy(&bytes);
+            assert_eq!(outline(&copy), before, "{mode} {options}");
+            // The copy opens tagged with the profile it holds. One without a CMYK profile takes the
+            // PDF part's.
+            if mode == "rgb" {
+                assert_eq!(copy.color_profiles.rgb.as_deref(), want.map(|_| name), "{options}");
+            } else if want.is_some() {
+                assert_eq!(copy.color_profiles.cmyk.as_deref(), Some(name), "{options}");
+            }
         }
         let exported = s.execute("document.export", &json!({"format": "ai"})).unwrap();
         assert_eq!(editing_copy_profile(&b64(&exported)), size, "{mode}: on by default");
@@ -400,7 +408,8 @@ fn an_ai_file_opens_from_its_vectorcraft_document_when_the_editing_copy_differs(
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
     let id = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 40, "height": 30})).unwrap()["id"].as_u64().unwrap();
-    s.execute("effect.apply", &json!({"effect": "blur.gaussian", "ids": [id]})).unwrap();
+    // The copy has no setting for a blur in linear light.
+    s.execute("effect.apply", &json!({"effect": "blur.gaussian", "params": {"linear": true}, "ids": [id]})).unwrap();
     let r = s.execute("document.export", &json!({"format": "ai"})).unwrap();
     assert!(r["warnings"].to_string().contains("live effects"), "{r}");
     let bytes = b64(&r);
@@ -522,7 +531,12 @@ fn transparency_clipping_and_opacity_masks_come_back_from_the_editing_copy() {
     let mut arts = vec![];
     before.walk(|n| arts.extend(n.extras().mask.as_ref().map(|m| matches!(m.art.kind, vectorcraft_doc::NodeKind::Path { .. }))));
     assert_eq!(arts, [true]);
-    let want = see_through_outline(&before);
+    // The editing copy keeps each clipping path first, as files do (opening it puts it on top).
+    let want = {
+        let mut first = before.clone();
+        first.put_clipping_paths(vectorcraft_doc::ClippingPathAt::First);
+        see_through_outline(&first)
+    };
     for opts in [json!({"format": "ai"}), json!({"format": "ai", "compress": false}), json!({"format": "ai", "pdfCompatible": true})] {
         let bytes = b64(&s.execute("document.export", &opts).unwrap());
         assert_eq!(see_through_outline(&editing_copy(&bytes)), want, "{opts}");

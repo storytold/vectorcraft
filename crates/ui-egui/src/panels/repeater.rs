@@ -27,9 +27,9 @@ use craft::behavior::IconId;
 use craft::keymap::CommandRef;
 use craft::ui::buttons::{Button, IconButton, ToggleButton};
 use craft::ui::choice::Checkbox;
-use craft::ui::contract::{Bind, Bracket, Entry, Props, Show as _, ShowContainer as _, TooltipSpec};
+use craft::ui::contract::{Bind, Bracket, Entry, Props as _, Show as _, ShowContainer as _, TooltipSpec};
 use craft::ui::display::{Divider, Shade, Text};
-use craft::ui::form::{Field, FieldGroup};
+use craft::ui::form::FieldGroup;
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::menu::PanelRow;
 use craft::ui::pickers::Select;
@@ -39,29 +39,17 @@ use craft::ui::text::{NumberField, link_toggle};
 use egui::Ui;
 use serde_json::{Value, json};
 use vectorcraft_doc::repeater::{MIN_FIXED_SEGMENT_GAP, applied_turn};
+#[cfg(test)]
+pub(crate) use vectorcraft_ui_dialogs::panels::repeater::SHOWN_FLIP_ICONS;
+pub(crate) use vectorcraft_ui_dialogs::panels::repeater::{FLIPS, RESIZE_COUNT, dimmed_for, hex_grids, layout_option};
+use vectorcraft_ui_dialogs::panels::repeater::{row, row_unless};
 
-use super::attributes::side_name;
 use super::selection_len;
 use super::transform::{nearer_quarter_turn, turned_flip_icons};
 use crate::VectorcraftApp;
 use crate::canvas::rulers::general_lengths;
 
 pub const ID: &str = "repeater";
-
-/// The Grid layout's flips: (options key, label, whether it flips alternate grid rows rather than
-/// columns, whether the flip is horizontal rather than vertical along the grid's axes). Each button's
-/// icon and description follow the grid's Angle ([`flip_look`]).
-pub(crate) const FLIPS: [(&str, &str, bool, bool); 4] = [
-    ("flipRowsHorizontal", "Flip Alternate Rows Horizontally", true, true),
-    ("flipRowsVertical", "Flip Alternate Rows Vertically", true, false),
-    ("flipColumnsHorizontal", "Flip Alternate Columns Horizontally", false, true),
-    ("flipColumnsVertical", "Flip Alternate Columns Vertically", false, false),
-];
-
-/// The Hex Grid choices: (`hexGrid` value, name).
-pub(crate) fn hex_grids() -> [(&'static str, &'static str); 4] {
-    [("none", tl!("None")), ("auto", tl!("Automatic")), ("hexByRow", tl!("Hex by Row")), ("hexByColumn", tl!("Hex by Column"))]
-}
 
 /// The icon of a flip that mirrors every other grid row or column running across the page, left to right.
 const FLIP_ROWS_LEFT_RIGHT_ICON: &str = "dc-flip-rows-left-right";
@@ -85,9 +73,6 @@ const FLIP_TONE_NOTE: &str = tl_later!("Rotate by Tone then turns each copy by a
 /// The sentence that a flip button's description adds while Distorted is on.
 const FLIP_DISTORTED_NOTE: &str =
     tl_later!("Distorted then applies any visible object-level geometry effects of the boundary to the copies as a group.");
-
-/// The Grid option that makes a resize change the number of copies.
-pub(crate) const RESIZE_COUNT: &str = tl_later!("Resize Changes Copy Count");
 
 /// What [`RESIZE_COUNT`] does.
 const RESIZE_COUNT_NOTE: &str = tl_later!(
@@ -147,12 +132,6 @@ fn flip_look(rows: bool, horizontal: bool, angle: f64, staggered: bool) -> (&'st
 #[cfg(test)]
 thread_local! { static SELECTED_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 
-#[cfg(test)]
-thread_local! {
-    /// The (options key, icon) of each flip button the panel showed.
-    static SHOWN_FLIP_ICONS: std::cell::RefCell<Vec<(&'static str, &'static str)>> = const { std::cell::RefCell::new(Vec::new()) };
-}
-
 /// The key [`selected`] keeps its result for: document uid, revision, full selection and the preference
 /// `repeaterResizeChangesCount`, which a Repeater without a Resize Changes Copy Count option of its own shows.
 pub(crate) type InfoKey = (u64, u64, vectorcraft_doc::Selection, bool);
@@ -188,26 +167,6 @@ pub(crate) fn any_selected(app: &mut VectorcraftApp) -> bool {
 fn command(app: &mut VectorcraftApp, id: &str, params: Value) {
     if let Err(e) = app.run(id, params) {
         app.status(e);
-    }
-}
-
-/// A labeled row: `label` (a catalog string with its colon) names the row and its control.
-fn row(ui: &mut Ui, label: &str, body: impl FnMut(&mut Ui, &str)) {
-    row_unless(ui, label, None, body);
-}
-
-/// A [`row`] whose label is dimmed while `off` gives a reason. The body dims its control with [`dimmed_for`].
-fn row_unless(ui: &mut Ui, label: &str, off: Option<&'static str>, mut body: impl FnMut(&mut Ui, &str)) {
-    let name = side_name(label);
-    Field::new(name.clone()).enabled(off.is_none()).show(ui, |ui, _| body(ui, &name));
-}
-
-/// `control`, named `name`, as it is with no reason in `off`. With one, the control is dimmed and takes no edits, and
-/// its tooltip and accessible description give the reason.
-pub(crate) fn dimmed_for<P: Props>(control: P, name: &str, off: Option<&'static str>) -> P {
-    match off {
-        Some(reason) => control.enabled(false).description(reason).tooltip(TooltipSpec::new(name.to_owned()).disabled_text(reason)),
-        None => control,
     }
 }
 
@@ -553,54 +512,6 @@ fn show_recursion_options(ui: &mut Ui, info: &Value, lengths: LengthUnits, edits
     });
     let out = Checkbox::new(Bind::given(options["sampleColors"] == true)).label(tl!("Sample Colors")).id_salt("sampleColors").show(ui);
     edits.extend(out.events.committed().map(|on| json!({ "recursionOptions": { "sampleColors": on } })));
-}
-
-pub(crate) fn layout_option(ui: &mut Ui, layout: &str, path: &Value, has_template: bool, template: Option<u64>) -> Option<Value> {
-    let layouts = [
-        ("grid", tl!("Grid")),
-        ("alongPath", tl!("Along Path")),
-        ("offsetPath", tl!("Offset Path")),
-        ("zigZag", tl!("ZigZag")),
-        ("waves", tl!("Waves")),
-        ("concentric", tl!("Concentric")),
-        ("spiral", tl!("Spiral")),
-        ("offsetSpiral", tl!("Offset Spiral")),
-        ("polygonalSpiral", tl!("Polygonal Spiral")),
-        ("swirlingLines", tl!("Swirling Lines")),
-        ("sunflower", tl!("Sunflower")),
-        ("random", tl!("Random")),
-        ("dispersed", tl!("Dispersed")),
-        ("halton", tl!("Halton")),
-        ("hammersley", tl!("Hammersley")),
-        ("scattered", tl!("Scattered")),
-        ("shapes", tl!("Shapes")),
-        ("template", tl!("Template")),
-        ("recursion", tl!("Recursion Tiles")),
-    ]
-    .map(|(id, name)| Entry::new(id.to_owned(), name));
-    let mut choice = None;
-    row(ui, tl!("Geometry:"), |ui, name| {
-        let pick = Select::new(name.to_owned(), Bind::given(layout.to_owned()), &layouts).show(ui);
-        if let Some(next) = pick.events.committed() {
-            // ZigZag and Waves with automatic segments read the path gap as the fixed segment
-            // gap, so switching to them raises a gap below the minimum in the same edit.
-            let automatic = path["fixedSegments"].as_u64().unwrap_or(0) == 0;
-            let low = automatic && path["fixedSegmentGap"] == true && path["gap"].as_f64().is_none_or(|gap| gap < MIN_FIXED_SEGMENT_GAP);
-            choice = Some(
-                if next == "template"
-                    && !has_template
-                    && let Some(id) = template
-                {
-                    json!({ "geometry": next, "templateId": id })
-                } else if low && matches!(next.as_str(), "zigZag" | "waves") {
-                    json!({ "geometry": next, "pathOptions": { "gap": MIN_FIXED_SEGMENT_GAP } })
-                } else {
-                    json!({ "geometry": next })
-                },
-            );
-        }
-    });
-    choice
 }
 
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {

@@ -45,6 +45,7 @@ mod build;
 pub(super) mod compare;
 pub(super) mod layers;
 mod mask_type;
+mod page_on_layers;
 mod page_pictures;
 mod plan;
 mod slots;
@@ -67,17 +68,21 @@ use compare::{
 pub use layers::{
     AiLayers, ai_alone, ai_alone_decoded, ai_alone_decoded_with_fonts, ai_alone_on_page, ai_alone_on_page_decoded, ai_alone_with, ai_layers_alone,
     ai_layers_alone_decoded, ai_layers_alone_decoded_with_fonts, ai_named_artboard, ai_opened_artboard, ai_opened_artboard_decoded,
-    decode_ai_private, layered_ai, layered_ai_from, layered_ai_with_mismatch,
+    decode_ai_private, layered_ai, layered_ai_from, layered_ai_with_mismatch, put_back_on_layers,
 };
-pub(super) use layers::{layered, program_alone};
+#[cfg(test)]
+pub(crate) use layers::{EPS_LEFT_EMPTY, FROM_PDF_PART, HOLD_EPS_ART, HOLD_PAGE_ART};
+pub(super) use layers::{layered, on_header_artboard, program_alone};
 #[cfg(test)]
 pub(crate) use page_pictures::PICTURE_PIXELS;
 pub use page_pictures::{is_page_picture, page_picture_key};
 #[cfg(test)]
 use slots::join_pieces;
 #[cfg(test)]
-pub(crate) use slots::{LAYERS_UNREAD, SYMBOLS_LEFT_OUT, with_mask_copies};
+pub(crate) use slots::{LAYERS_UNREAD, SHOWN_ART_LEFT_OUT, SYMBOLS_LEFT_OUT, with_mask_copies};
 pub use slots::{MAX_TEXT, is_loss};
+#[cfg(test)]
+pub(crate) use symbols_left_out::SYMBOL_TYPE_UNREAD;
 
 #[cfg(test)]
 mod tests {

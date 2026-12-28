@@ -11,6 +11,15 @@ fn write_field<S: serde::ser::SerializeStruct, T: Serialize + ?Sized>(st: &mut S
     if skip { st.skip_field(name) } else { st.serialize_field(name, v) }
 }
 
+impl Node {
+    /// The node that `v` holds. Outside this crate, use this instead of `serde_json::from_value`,
+    /// which compiles the reader of every object kind again in each crate that calls it.
+    #[inline(never)]
+    pub fn from_value(v: serde_json::Value) -> Result<Node, serde_json::Error> {
+        serde_json::from_value(v)
+    }
+}
+
 /// How a [`Node`] is written: the flat field list of the file format, in its order, borrowed from
 /// the node and its extras (nothing is copied). The node reads back through `NodeWire`.
 impl Serialize for Node {
@@ -50,6 +59,7 @@ impl Serialize for Node {
             is_default(&self.bbox_angle),
             e.perspective.is_none(),
             e.dimension.is_none(),
+            e.mockup.is_none(),
             e.connector.is_none(),
             e.port_frame.is_none(),
             e.port_segment_delta.is_none(),
@@ -128,6 +138,7 @@ impl Serialize for Node {
         field!("bbox_angle", &self.bbox_angle);
         field!("perspective", &e.perspective);
         field!("dimension", &e.dimension);
+        field!("mockup", &e.mockup);
         field!("connector", &e.connector);
         field!("port_frame", &e.port_frame);
         field!("port_segment_delta", &e.port_segment_delta);
@@ -296,6 +307,8 @@ pub(super) struct NodeWire {
     perspective: Option<Box<crate::PerspectiveAttachment>>,
     #[serde(default)]
     dimension: Option<Box<crate::dimension::Dimension>>,
+    #[serde(default, deserialize_with = "crate::mockup::from_file")]
+    mockup: Option<Box<crate::mockup::MockupSpec>>,
     #[serde(default)]
     connector: Option<crate::connector::Connector>,
     #[serde(default)]
@@ -593,6 +606,7 @@ impl From<NodeWire> for Node {
             operand_instance: false,
             outlined_text_stroke: false,
             shape_source: None,
+            woven: vec![],
             hidden_text_strokes: false,
             converted_type: false,
             repeater_copies: false,
@@ -614,6 +628,7 @@ impl From<NodeWire> for Node {
             slice: w.slice,
             perspective: w.perspective,
             dimension: w.dimension,
+            mockup: w.mockup,
             connector: w.connector,
             port_frame: w.port_frame,
             port_segment_delta: w.port_segment_delta,
@@ -677,6 +692,7 @@ impl From<NodeWire> for Node {
             extras: Extras((extras != NO_EXTRAS).then(|| Box::new(extras))),
         };
         node.drop_marks_of_other_kinds();
+        crate::mockup::drop_unusable(&mut node);
         node
     }
 }

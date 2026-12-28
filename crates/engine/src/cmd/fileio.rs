@@ -23,6 +23,7 @@
 //! - `hpgl`: HP-GL export options and plots.
 //! - `importer`: files that importer plug-ins open (`document.open {importer}`, and extensions no
 //!   built-in format reads).
+//! - `in_order`: BMP, Targa, PCX and Pixar files, read a part at a time.
 //! - `mesh3d`: 3D assets as OBJ, glTF, USDA and USDZ mesh files (`assets.export3D`).
 //!
 //! `vectorcraft-import` decodes the files that need no session: images, PSD layers, `.pcraft`,
@@ -33,6 +34,7 @@
 
 mod action_batch;
 mod batch;
+mod bundles;
 mod cmx;
 mod crop;
 pub mod dxf;
@@ -51,6 +53,7 @@ mod imagepolicy;
 pub use imagepolicy::ImagePolicies;
 pub(crate) use imagepolicy::{keep_policy_note, rgb_icc, set_shown_profile, unusable_profile_note};
 pub(crate) mod importer;
+mod in_order;
 mod legacy_ai;
 mod load;
 mod losses;
@@ -69,10 +72,12 @@ pub mod pdf;
 mod pdfimport;
 pub mod progress;
 mod psdinfo;
+mod reader;
 mod save;
 mod screens;
 mod svg;
 mod text;
+mod tiffread;
 pub use vectorcraft_zip as zip;
 
 use serde_json::{Value, json};
@@ -94,13 +99,19 @@ pub(crate) use batch::{
 };
 pub use dxf::{UNSUPPORTED, Unsupported, unsupported, write_hint};
 pub use encode::{
-    ARTBOARD_PARAMS, ArtboardPick, Encoded, Note, NoteKind, encode, encode_all, encode_with_notes, encode_with_warnings, export_art_bounds,
-    note_texts, output_art_bounds,
+    ARTBOARD_PARAMS, ArtboardPick, Encoded, Note, NoteKind, encode, encode_all, encode_all_with_base, encode_with_notes, encode_with_warnings,
+    export_art_bounds, note_texts, output_art_bounds, writes_native,
 };
-pub(crate) use encode::{anti_alias, background, folder_of, with_single_artboard};
+pub(crate) use encode::{anti_alias, background, encode_with_notes_and_base, encode_with_warnings_and_base, folder_of, with_single_artboard};
 pub(crate) use export::{EXPORT_PARAMS, HiddenArtwork, ObjectCrops, OutputCrops, shows_blend_left_out};
-pub use export::{expand_export_presets, export_doc, export_source, for_format, selection_doc, selection_page_params, unused_option_notes};
-pub(crate) use export::{include_artboard_fill, keep_clip_outline, rasterize_band_fallback_over, uncut_strokes_warning_over};
+pub use export::{
+    NativeSelection, encode_native_into, expand_export_presets, export_doc, export_source, for_format, selection_doc, selection_page_params,
+    unused_option_notes, write_native_with,
+};
+pub(crate) use export::{
+    contour_warnings_over, flattened_contour_warnings_over, include_artboard_fill, keep_clip_outline, rasterize_band_fallback_over,
+    uncut_strokes_warning_over,
+};
 pub(crate) use load::clear_resolved_preview_notices;
 pub(crate) use load::decode_native_file;
 use load::err;
@@ -109,17 +120,20 @@ use load::is_loss_of;
 pub(crate) use load::is_placeholder;
 pub(crate) use load::is_raster_image;
 pub(crate) use load::load_library_document;
+pub(crate) use load::load_shared_with;
+pub(crate) use load::load_source;
 pub(crate) use load::open_stored;
 pub(crate) use load::page_or_editing_data;
 pub(crate) use load::samples_png;
 pub(crate) use load::source;
 pub(crate) use load::wait_for_native_type_fonts;
-pub(crate) use load::{InkColors, kept_bytes, lost_images, with_ink_colors};
 pub use load::{
-    KEPT_LINKS, Loaded, OLD_INK_COLORS, RasterImage, ReadFile, TemplatePrefs, detect, file_name, gives_import_options, load, load_with, open_bytes,
-    open_bytes_with, open_read, open_template, raster_image, read_for_open, read_for_open_asking, read_for_template, read_shared_for_open,
-    read_shared_for_template, share_file, texture_image,
+    FileBytes, KEPT_LINKS, Loaded, OLD_INK_COLORS, RasterImage, ReadFile, ReadFrom, TemplatePrefs, check_opens_placeholder,
+    check_opens_without_pdf_part, detect, file_name, gives_import_options, load, load_with, open_bytes, open_bytes_with, open_read, open_template,
+    raster_image, read_file_for_open, read_for_open, read_for_open_asking, read_for_template, read_input_for_open, read_input_for_template,
+    read_open_file_for_open, read_shared_for_open, read_shared_for_template, read_stamped_for_open, share_file, texture_image, trimmed,
 };
+pub(crate) use load::{InkColors, kept_bytes, lost_images, with_ink_colors};
 pub(crate) use load::{KnownFiles, check_files_not_lossy_overwrite, check_not_lossy_overwrite, same_file};
 pub(crate) use load::{PSD_KEEP_SPOTS, PSD_MERGED_AFTER_SPOT_DAMAGE, psd_comp_spot_note, psd_composite, psd_composite_before_layers, psd_spot_image};
 pub use load::{losses_summary, lossy_source, overwrite_losses, source_overwrite_losses};
@@ -137,7 +151,7 @@ pub(crate) use native::preview_png;
 pub(crate) use native::small_preview_png;
 pub use native::with_compression_pref;
 pub(crate) use pdfimport::opened_page_document;
-pub use pdfimport::{LoadOptions, carries_copy, page_document, pages_can_link};
+pub use pdfimport::{LoadOptions, any_page_holds_art, carries_copy, page_document, pages_can_link, pages_hold_art, shared_page_document};
 pub(crate) use psdcomps::chosen as psd_chosen_comp;
 pub use psdcomps::{CompChoice as PsdCompChoice, LayerComp as PsdLayerComp, comps as psd_layer_comps};
 pub(crate) use psdlayers::import_active as psd_layers;
@@ -145,6 +159,8 @@ pub use psdlayers::{LAYER_WARNINGS as PSD_LAYER_WARNINGS, MERGED_WARNING as PSD_
 pub(crate) use psdread::SpotError;
 pub(crate) use psdread::uses_cmyk_context as psd_uses_cmyk_context;
 pub(crate) use psdslices::over as psd_slices;
+pub(crate) use reader::read_library_file;
+pub use reader::{FileInput, OpenFile, Read, ReadImage, ReadSource, Reader, Reading, file_opens_in_parts, imports_in_parts, opens_in_parts};
 pub(crate) use save::job_for;
 pub(crate) use save::save as save_document;
 pub use save::{
@@ -168,6 +184,7 @@ pub use screens::{
 pub(crate) use svg::{
     art_page_bounds as svg_art_page_bounds, lost_artboards_warning as svg_lost_artboards_warning, preserves_editing as svg_preserves_editing,
 };
+pub use vectorcraft_import::psdsource::PsdSource;
 
 /// Does a save in `format` (a format id) with options `p` write a legacy version 7 `.ai` file,
 /// which holds the artboards its own options pick? An unknown version counts as one.
@@ -209,16 +226,18 @@ pub use access::{
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests_readonly;
-#[cfg(all(test, not(target_arch = "wasm32")))]
-pub(crate) use access::WRITES_LEAVE;
 #[cfg(any(unix, windows))]
 pub(crate) use access::naming_refused;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) use access::{FOLDERS_SILENT, WRITES_LEAVE};
 pub(crate) use access::{
-    Left, UNNAMED, WriteFailed, absolute_path, create_dir, document_path, file_created, file_stamp, hash_file, naming_as, naming_in_error,
-    read_document_file, read_file, read_file_head, shown_link, shown_path, source_stamp, write_file, write_file_leaving, write_new_file,
+    Left, UNNAMED, WriteFailed, absolute_path, create_dir, document_path, file_created, file_stamp, folder_flushed, hash_file, naming_as,
+    naming_in_error, read_document_file, read_file, read_file_head, shown_link, shown_path, source_stamp, write_file, write_file_leaving,
+    write_new_file,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use access::{Placed, copy_new, file_metadata, hash_file_from_metadata, hash_read_allowed};
+pub(crate) use access::{can_read, file_sha256, same_contents};
 #[cfg(all(test, windows))]
 pub(crate) use access::{document_path_on, document_path_with};
 #[cfg(test)]
@@ -249,7 +268,7 @@ pub use formats::{
     place_dialog_filters, place_exts, place_filters, places_with_importer, plugin_formats, read_extensions, readable_format,
     readable_format_for_name, reads_as_dwg, titled_for_export, writable_format,
 };
-pub(crate) use formats::{is_own_title, reads};
+pub(crate) use formats::{DOC_FILE, DOCX_FILE, RTF_FILE, TEXT_FILE, described, is_own_title, reads};
 
 #[cfg(test)]
 mod tests;
@@ -257,6 +276,9 @@ mod tests;
 mod tests_artboard_fill;
 #[cfg(test)]
 mod tests_brushpage;
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+mod tests_bundles;
 #[cfg(test)]
 mod tests_cdr;
 #[cfg(test)]
@@ -276,6 +298,9 @@ mod tests_svgedit;
 
 #[cfg(test)]
 mod tests_raster;
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+mod tests_reader;
 
 #[cfg(test)]
 mod tests_exportas;

@@ -392,7 +392,7 @@ fn view_pick(ui: &mut Ui, current: TraceView) -> Option<TraceView> {
 /// Show the selected Image Trace objects with `view` (no new trace).
 fn set_view(app: &mut VectorcraftApp, view: TraceView) {
     if let Err(e) = app.run("imageTrace.setView", json!({ "view": view.id() })) {
-        app.ui.status = e;
+        app.status(e);
     }
 }
 
@@ -474,8 +474,21 @@ fn cancel_disabled_ignore_sampler(app: &mut VectorcraftApp, params: &Value) {
     }
 }
 
-/// Also runs when the panel is closed: document changes and tool changes end the pick. Whether it ended it.
+/// Ends the pick when a paint or freeform point pick was armed since. The next click is that pick's, so it is not stale.
+fn end_replaced_sampler(app: &mut VectorcraftApp) -> bool {
+    let replaced = app.ui.trace_ignore_sampler.is_some() && crate::dialogs::brush_art_options::art_pick_armed(app);
+    if replaced {
+        cancel_ignore_sampler(app, false);
+    }
+    replaced
+}
+
+/// Also runs when the panel is closed: document changes and tool changes end the pick. Whether it ended it and left the
+/// click of this frame stale.
 pub(crate) fn refresh_ignore_sampler(app: &mut VectorcraftApp) -> bool {
+    if end_replaced_sampler(app) {
+        return false;
+    }
     let Some(s) = app.ui.trace_ignore_sampler.as_ref() else { return false };
     if !sampler_valid(app, s) {
         cancel_ignore_sampler(app, true);
@@ -489,6 +502,9 @@ pub(crate) fn refresh_ignore_sampler(app: &mut VectorcraftApp) -> bool {
 
 /// A stale sampler's click must not become a paint/selection click in the restored tool.
 pub(crate) fn discard_stale_ignore_click(app: &mut VectorcraftApp) -> bool {
+    if end_replaced_sampler(app) {
+        return false;
+    }
     let Some(s) = app.ui.trace_ignore_sampler.as_ref() else { return false };
     if sampler_valid(app, s) && sampler_tool_active(app, s) {
         return false;
@@ -622,7 +638,7 @@ pub(crate) fn open_settings(app: &mut VectorcraftApp) {
     if app.ui.open_panel.as_deref() != Some("imageTrace")
         && let Err(e) = app.run("window.panel.activate", json!({ "panel": "imageTrace" }))
     {
-        app.ui.status = e;
+        app.status(e);
         return;
     }
     app.ui.image_trace_advanced = true;
@@ -730,7 +746,7 @@ fn trace(app: &mut VectorcraftApp, st: &mut TraceUi) {
         // Traced off the UI thread: the result comes to [`traced`].
         Ok(r) if r["background"] == true => {}
         Ok(_) => adopt(st, &target(app)),
-        Err(e) => app.ui.status = e,
+        Err(e) => app.status(e),
     }
 }
 

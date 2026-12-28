@@ -199,7 +199,7 @@ fn lengths_of(id: &str) -> Lengths {
     }
 }
 
-const WARP_DOC: &str = "{bend: % (-100..100, 50; with a bend or a distortion, placed gradients move and scale from the object's bounds to its warped bounds, and images bend as 10 × 10 cells of two triangles unless the pieces would make the art pass 2,000,000 objects or the image's frame keeps its shape past the anchor budget), horizontal: % distortion (0), vertical: % distortion (0), orientation: \"horizontal\"|\"vertical\", version: 0|1 (the map: 1 bends each style as one Bézier patch over the bounds, which new and imported warps get; 0, or none, is VectorCraft's earlier map, which warps saved without a version keep)}";
+const WARP_DOC: &str = "{bend: % (-100..100, 50; with a bend or a distortion, placed gradients move and scale from the object's bounds to its warped bounds, and images bend as 10 × 10 cells of two triangles unless the pieces would make the art pass 2,000,000 objects or the image's frame keeps its shape past the anchor budget), horizontal: % distortion (0), vertical: % distortion (0), orientation: \"horizontal\"|\"vertical\", version: 0|1 (the map: 1 bends each style as one Bézier patch over the bounds, which new and imported warps get; 0, or none, is VectorCraft's earlier map, which warps saved without a version keep), strokeBounds: bool (false; true: the bounds of a path or compound path take in its strokes, as in stroked paths whose warp .ai import reads that way)}";
 
 const DT: &[&str] = &["Effect", "Distort & Transform"];
 
@@ -312,21 +312,21 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "convertToShape.rectangle",
             "Rectangle…",
             SHAPE,
-            "{relative: bool (true), extraW: pt (18), extraH: pt (18), width: pt (absolute, 100), height: pt (absolute, 100)}",
+            "{relative: bool (true), extraW: pt (18), extraH: pt (18), width: pt (absolute, 100), height: pt (absolute, 100), onArt?: bool (as an effect of a path: the shape is sized from the area its fills and strokes cover and painted by the topmost of them alone; a stroke with a brush counts at its weight; a new effect of a path has it on, and an effect saved without it has it off)}",
             json!({"relative": true, "extraW": 18.0, "extraH": 18.0, "width": 100.0, "height": 100.0}),
         ),
         g(
             "convertToShape.roundedRectangle",
             "Rounded Rectangle…",
             SHAPE,
-            "{relative: bool (true), extraW: pt (18), extraH: pt (18), width, height (absolute), radius: pt (9)}",
+            "{relative: bool (true), extraW: pt (18), extraH: pt (18), width: pt (absolute, 100), height: pt (absolute, 100), radius: pt (9), onArt?: bool (as for Rectangle)}",
             json!({"relative": true, "extraW": 18.0, "extraH": 18.0, "width": 100.0, "height": 100.0, "radius": 9.0}),
         ),
         g(
             "convertToShape.ellipse",
             "Ellipse…",
             SHAPE,
-            "{relative: bool (true), extraW: pt (18), extraH: pt (18), width, height (absolute)}",
+            "{relative: bool (true), extraW: pt (18), extraH: pt (18), width: pt (absolute, 100), height: pt (absolute, 100), onArt?: bool (as for Rectangle)}",
             json!({"relative": true, "extraW": 18.0, "extraH": 18.0, "width": 100.0, "height": 100.0}),
         ),
         g(
@@ -368,7 +368,7 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "distort.twist",
             "Twist…",
             DT,
-            "{angle: deg (-3600..3600, 10)} Outer-circle anchors stay fixed; their handles follow the inward tangent.",
+            "{angle: deg (-3600..3600, 10), strokeBounds: bool (false; true: the bounds of a path or compound path, whose center and size the twist takes, take in its strokes)} Outer-circle anchors stay fixed; their handles follow the inward tangent.",
             json!({"angle": 10.0}),
         ),
         g(
@@ -396,7 +396,7 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "path.outlineStroke",
             "Outline Stroke",
             PATH,
-            "{width?: pt (defaults to the stroke's weight)} the outline of the stroke the effect is on (on a fill or the object: the top stroke), with its caps, joins, dashes, alignment, width profile and arrowheads",
+            "{width?: pt (defaults to the stroke's weight), onArt?: bool (as an effect of a path: its fills stay and each stroke becomes its outline, filled with the stroke's paint; a stroke with a brush or with a gradient along or across it stays as it is; a new effect of a path has it on, and an effect saved without it has it off)} the outline of the stroke the effect is on (on a fill or the object: the top stroke), with its caps, joins, dashes, alignment, width profile and arrowheads",
             json!({}),
         ),
         g("stylize.roundCorners", "Round Corners…", STYLIZE, "{radius: pt (10)}", json!({"radius": 10.0})),
@@ -405,7 +405,7 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "stylize.scribble",
             "Scribble…",
             STYLIZE,
-            "{angle: deg (30; stored above -180 and up to 180: 270 becomes -90, -180 becomes 180), overlap: pt (0; Path Overlap: a positive value extends each line beyond the path, a negative one ends it inside), overlapVariation: pt (0..100, 0.5; how far each line's ends move along it), strokeWidth: pt (3), curviness: % (5), curvinessVariation: % (0..100, 0; how far each turn's curviness moves from curviness), spacing: pt (5), spacingVariation: pt (0..100, 0.5; how far each line's ends move across it), variation: pt (the earlier form, read as overlapVariation and spacingVariation unless those are given), seed: int (0)} (simplified: a single hatching scribble outlined to a filled shape)",
+            "{angle: deg (30; stored above -180 and up to 180: 270 becomes -90, -180 becomes 180), overlap: pt (0; Path Overlap: a positive value extends each line beyond the path, a negative one ends it inside), overlapVariation: pt (0..100, 0.5; how far each line's ends move along it), strokeWidth: pt (3), curviness: % (5), curvinessVariation: % (0..100, 0; how far each turn's curviness moves from curviness), spacing: pt (5), spacingVariation: pt (0..100, 0.5; how far each line's ends move across it), variation: pt (the earlier form, read as overlapVariation and spacingVariation unless those are given), seed: int (0), onArt?: bool (as an effect of a path: each fill and the area of each stroke is scribbled in its own paint, and the lines have no stroke; a stroke with a brush or with a gradient along or across it stays as it is; a new effect of a path has it on, and an effect saved without it has it off)} (simplified: a single hatching scribble outlined to a filled shape)",
             json!({"angle": 30.0, "overlap": 0.0, "overlapVariation": 0.5, "strokeWidth": 3.0, "curviness": 5.0, "curvinessVariation": 0.0, "spacing": 5.0, "spacingVariation": 0.5, "seed": 0}),
         ),
         r(
@@ -429,7 +429,13 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "{mode: blend mode (\"screen\"; one of Drop Shadow's modes), opacity: % (75), blur: pt (5), color: \"#rrggbb\" (\"#ffff00\")}",
             json!({"mode": "screen", "opacity": 75.0, "blur": 5.0, "color": "#ffff00"}),
         ),
-        r("stylize.feather", "Feather…", STYLIZE, "{radius: pt (5)}", json!({"radius": 5.0})),
+        r(
+            "stylize.feather",
+            "Feather…",
+            STYLIZE,
+            "{radius: pt (5), wide?: bool (false; keeps art with an outline sharp and fades its corners and narrow parts more than straight sides, as the Feather of an opened .ai file does; art without an outline blurs either way)}",
+            json!({"radius": 5.0}),
+        ),
         r(
             "blur.gaussian",
             "Gaussian Blur…",
@@ -448,7 +454,7 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "artistic.cutout",
             "Cutout…",
             ARTISTIC,
-            "{levels: 2..8 (4; steps per colour channel: more levels, more flat colours), edgeSimplicity: 0..10 (4; simpler, smoother edges), edgeFidelity: 1..3 (2; keeps more of the edges' detail)} redraws the object as flat pieces of coloured paper, each piece painted in the average colour that falls into it, keeping its coverage. Original visual approximation; chosen VectorCraft defaults.",
+            "{levels: 2..8 (4; how many steps of tone the object is cut into), edgeSimplicity: 0..10 (4; simpler outlines, and small pieces join their neighbors), edgeFidelity: 1..3 (2; outlines closer to the art)} redraws the object as flat, straight-sided pieces of colored paper, one for each area of one tone (the mean of red, green and blue) in the average color of that area, keeping its coverage. Original visual approximation; chosen VectorCraft defaults.",
             json!({"levels": 4.0, "edgeSimplicity": 4.0, "edgeFidelity": 2.0}),
         ),
         r(
@@ -562,14 +568,14 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "blur.radial",
             "Radial Blur…",
             BLUR,
-            "{amount: 1..100 (10; spin: an arc of `amount`°, zoom: the content scaled by up to about ±amount/2 %), method: \"spin\"|\"zoom\" (\"spin\"), quality: \"draft\"|\"good\"|\"best\" (\"good\"; 16, 64 or 256 samples), centerX: 0..1 (0.5; the Blur Center across the object's bounds, 0 their left edge), centerY: 0..1 (0.5; the Blur Center down the object's bounds, 0 their top edge)} blurs around the Blur Center, which moves and scales with the object. A centerX or centerY outside 0..1 is refused",
+            "{amount: 1..100 (10; spin: an arc of `amount`°, zoom: the content scaled by up to about ±amount/2 %), method: \"spin\"|\"zoom\" (\"spin\"), quality: \"draft\"|\"good\"|\"best\" (\"good\"; 4, 16 or 32 samples a pixel, the fewer the grainier), centerX: 0..1 (0.5; the Blur Center across the object's bounds, 0 their left edge), centerY: 0..1 (0.5; the Blur Center down the object's bounds, 0 their top edge)} blurs around the Blur Center, which moves and scales with the object. A centerX or centerY outside 0..1 is refused",
             json!({"amount": 10.0, "method": "spin", "quality": "good", "centerX": 0.5, "centerY": 0.5}),
         ),
         r(
             "blur.smart",
             "Smart Blur…",
             BLUR,
-            "{radius: pt 0.1..100 (3), threshold: levels 0.1..100 (25; only colours closer than this blur together, so edges stay sharp), quality: \"low\"|\"medium\"|\"high\" (\"medium\"; 5, 7 or 9 samples across), blurMode: \"normal\"|\"edgeOnly\"|\"overlayEdge\" (\"normal\"; edgeOnly: the edges in white on black, overlayEdge: the edges in white over the blur)}. A pixel is on an edge when one of the pixels the search reads within the radius (all of them for a small radius, a grid of samples for a wide one) or one of its four nearest pixels differs from it by more than the threshold in a channel and its channels (alpha included) add up to at least that pixel's, so a step gives a line about as wide as the radius, and at least one pixel wide, on the side with the larger sum; the white and the black keep each pixel's coverage",
+            "{radius: pt 0.1..100 (3), threshold: levels 0.1..100 (25; only colors within this limit blur together, the closer the more; above 25, the blur limit grows more slowly at 5 times the square root of the threshold, or 50 levels at 100), quality: \"low\"|\"medium\"|\"high\" (\"medium\"; the object is blurred 2, 3 or 4 times over), blurMode: \"normal\"|\"edgeOnly\"|\"overlayEdge\" (\"normal\"; edgeOnly: the edges in white on black, overlayEdge: the edges in white over the blur)}. A pixel is on an edge when one of the pixels the search reads within the radius (all of them for a small radius, a grid of samples for a wide one) or one of its four nearest pixels differs from it by more than the full threshold in a channel and its channels (alpha included) add up to at least that pixel's, so a step gives a line about as wide as the radius, and at least one pixel wide, on the side with the larger sum; the white and the black keep each pixel's coverage",
             json!({"radius": 3.0, "threshold": 25.0, "quality": "medium", "blurMode": "normal"}),
         ),
         r(
@@ -590,21 +596,21 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "brushStrokes.crosshatch",
             "Crosshatch…",
             BRUSH_STROKES,
-            "{strokeLength: pt 3..50 (9), sharpness: 0..20 (6), strength: 1..3 (1; passes of hatching, each stronger), _textureBasis?: [a, b, c, d] (stored texture frame; four finite coefficients with a finite inverse)} redraws the object in strokes along both diagonals at once: its detail turns into hatching, flat color stays flat and the object keeps its shape. A later Transform effect carries both directions when it moves the art once",
+            "{strokeLength: pt 3..50 (9), sharpness: 0..20 (6), strength: 1..3 (1; passes of hatching, each stronger), _textureBasis?: [a, b, c, d] (stored texture frame; four finite coefficients with a finite inverse)} redraws the object in strokes along both diagonals at once: its detail turns into hatching, lines thinner than the strokes are long can go, flat color stays flat and the object keeps its shape. A later Transform effect carries both directions when it moves the art once",
             json!({"strokeLength": 9.0, "sharpness": 6.0, "strength": 1.0}),
         ),
         r(
             "brushStrokes.darkStrokes",
             "Dark Strokes…",
             BRUSH_STROKES,
-            "{balance: 0..10 (5; the higher, the more of the object counts as dark), blackIntensity: 0..10 (6; the darkest 5% of the object per step turn black), whiteIntensity: 0..10 (2; the lightest 5% per step turn as light as their hue allows)} paints the dark areas in short strokes and the light areas in long ones, and stretches the tones to black and white. A flat fill turns as a whole, and one lighter than mid gray darkens without turning fully black. At 0 an intensity leaves its end of the tones alone, and an object of a single tone keeps its color",
+            "{balance: 0..10 (5; the higher, the more of the object counts as dark), blackIntensity: 0..10 (6; the darkest 5% of the object's bounds per step turn black), whiteIntensity: 0..10 (2; the lightest 5% per step turn as light as their hue allows)} paints the dark areas in short strokes that thicken their dark lines and the light areas in long ones, and stretches the tones to black and white. What the object leaves clear of its bounds counts as white. A flat fill turns as a whole, a light one too when the share reaches into it, and white stays white. At 0 an intensity leaves its end of the tones alone, and an object of a single tone keeps its color",
             json!({"balance": 5.0, "blackIntensity": 6.0, "whiteIntensity": 2.0}),
         ),
         r(
             "brushStrokes.inkOutlines",
             "Ink Outlines…",
             BRUSH_STROKES,
-            "{strokeLength: pt 1..50 (4), darkIntensity: 0..50 (20; the darkest percent of the object that turn black), lightIntensity: 0..50 (10; the lightest percent that turn as light as their hue allows)} redraws the object in pen and ink: fine strokes over its detail, and its strong edges, where the brightest channel changes, as a black line with a finer one beside it. A flat fill turns as a whole, and one lighter than mid gray darkens without turning fully black. At 0 an intensity leaves its end of the tones alone, and an object of a single tone keeps its color",
+            "{strokeLength: pt 1..50 (4), darkIntensity: 0..50 (20; the darkest percent of the object's bounds that turn black), lightIntensity: 0..50 (10; the lightest percent that turn as light as their hue allows)} redraws the object in pen and ink: its strong edges, where the brightest channel changes, as a black line on each side, the one on white only along soft edges, and its dark detail as fine gray lines. What the object leaves clear of its bounds counts as white. A flat fill turns as a whole, a light one too when the share reaches into it, and white stays white. At 0 an intensity leaves its end of the tones alone, and an object of a single tone keeps its color",
             json!({"strokeLength": 4.0, "darkIntensity": 20.0, "lightIntensity": 10.0}),
         ),
         r(
@@ -625,7 +631,7 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "brushStrokes.sumiE",
             "Sumi-e…",
             BRUSH_STROKES,
-            "{strokeWidth: pt 3..15 (10; wider outlines), strokePressure: 0..15 (2; wider and darker outlines), contrast: 0..40 (16; more of the object turns black, and more as light as its hue allows)} paints the object in the Japanese style, as if with a wet brush full of black ink on rice paper: soft diagonal strokes and black outlines on the dark side of its edges, where the brightest channel changes, the colors keeping their hue and the object its shape. Lines thinner than the strokes are long can go. At contrast 0 the tones stay as they are, and an object of a single tone keeps its color",
+            "{strokeWidth: pt 3..15 (10; wider outlines), strokePressure: 0..15 (2; wider and darker outlines), contrast: 0..40 (16; more of the object turns black, and more as light as its hue allows)} paints the object in the Japanese style, as if with a wet brush full of black ink on rice paper: soft diagonal strokes and black outlines on the dark side of its edges, where the brightest channel changes, the colors running a little into each other and the object keeping its shape. What the object leaves clear of its bounds counts as white. Lines thinner than the strokes are long can go. At contrast 0 no share of the object turns black or lighter, and an object of a single tone keeps its color",
             json!({"strokeWidth": 10.0, "strokePressure": 2.0, "contrast": 16.0}),
         ),
         r(
@@ -674,7 +680,7 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "sketch.charcoal",
             "Charcoal…",
             SKETCH,
-            "{thickness: 1..7 (1; how broad and dense the charcoal along the edges is), detail: 0..5 (5; the larger, the finer the features it follows), lightDarkBalance: 0..100 (50; the larger, the lighter the tones that take charcoal)} redraws the object in black charcoal on white paper: dark areas with detail in them smeared along both diagonals, and thin lines along edges in light areas. Flat areas stay white inside. Coverage is kept. Original visual approximation; chosen VectorCraft defaults.",
+            "{thickness: 1..7 (1; above 1, dark flat areas get an outline inside their edges with lighter art, which widens with it), detail: 0..5 (5; the larger, the finer the features it follows), lightDarkBalance: 0..100 (50; the larger, the lighter the tones that take charcoal)} redraws the object in black charcoal on white paper: dark areas full of detail are hatched along both diagonals with thin lines around the strokes, and an edge that rises to the right gets a line. What is left of flat areas and light ones stays white. Coverage is kept. Original visual approximation; chosen VectorCraft defaults.",
             json!({"thickness": 1.0, "detail": 5.0, "lightDarkBalance": 50.0}),
         ),
         r(
@@ -710,7 +716,7 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "sketch.halftonePattern",
             "Halftone Pattern…",
             SKETCH,
-            "{size: 1..12 (1; the screen's dots, rings or lines lie 4 x size + 2 points apart), contrast: 0..50 (5; hardens the tones and the screen, 50 draws pure black and white), patternType: \"circle\"|\"dot\"|\"line\" (\"dot\"; rings round the object's center, dots in staggered rows, horizontal lines), _textureBasis?: [a, b, c, d] (stored texture frame; four finite coefficients with a finite inverse)} redraws the object in grays under a soft halftone screen, its darkest tone black and its lightest white, keeping its coverage. A later Transform effect carries the screen when it moves the art once.Original visual approximation from the public Sketch effects reference; chosen VectorCraft ranges and defaults.",
+            "{size: 1..12 (1; the screen's dots, rings or lines lie 4 x size + 2 points apart), contrast: 0..50 (5; hardens the tones and the screen, 50 draws pure black and white), patternType: \"circle\"|\"dot\"|\"line\" (\"dot\"; rings round the object's center, dots in staggered rows, horizontal lines), _textureBasis?: [a, b, c, d] (stored texture frame; four finite coefficients with a finite inverse)} redraws the object in grays under a soft halftone screen, its darkest tones black and its lightest white (what it leaves open within its bounds counts as white; an object of nearly even tones keeps them), keeping its coverage. A later Transform effect carries the screen when it moves the art once.Original visual approximation from the public Sketch effects reference; chosen VectorCraft ranges and defaults.",
             json!({"size": 1.0, "contrast": 5.0, "patternType": "dot"}),
         ),
         r(
@@ -738,14 +744,14 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "sketch.reticulation",
             "Reticulation…",
             SKETCH,
-            "{density: 0..50 (12; the larger, the more of the midtones turn light), foregroundLevel: 0..50 (40; darkens the shadows), backgroundLevel: 0..50 (5; lightens the highlights)} redraws the object in the clumped gray grain of wrinkled film: the shadows clump into dark areas and the highlights are light with a sparse grain, keeping its coverage. Original visual approximation; chosen VectorCraft defaults.",
+            "{density: 0..50 (12; the larger, the more of the midtones turn light), foregroundLevel: 0..50 (40; darkens the shadows), backgroundLevel: 0..50 (5; lightens the highlights)} redraws the object in the gray grain of wrinkled film: the shadows are dark clumps between darker cracks and the highlights are light with a sparse grain, keeping its coverage. At the default levels an object of nearly even dark or middle tones stays dark all over. Original visual approximation; chosen VectorCraft defaults.",
             json!({"density": 12.0, "foregroundLevel": 40.0, "backgroundLevel": 5.0}),
         ),
         r(
             "sketch.stamp",
             "Stamp…",
             SKETCH,
-            "{lightDarkBalance: 0..50 (25; the larger, the more of the object prints black), smoothness: 1..50 (5; rounds the shapes)} simplifies the object to solid black and white, as a rubber stamp would print it. Coverage is kept. Original visual approximation; chosen VectorCraft defaults.",
+            "{lightDarkBalance: 0..50 (25; the larger, the more of the object prints black), smoothness: 1..50 (5; rounds the shapes)} simplifies the object to solid black and white, as a rubber stamp would print it: the darkest areas print whole, and lighter ones where they are darker than their surroundings, so a large even area beside lighter art prints as an outline. Coverage is kept. Original visual approximation; chosen VectorCraft defaults.",
             json!({"lightDarkBalance": 25.0, "smoothness": 5.0}),
         ),
         r(
@@ -759,7 +765,7 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "sketch.waterPaper",
             "Water Paper…",
             SKETCH,
-            "{fiberLength: pt 3..50 (15; how far the colors flow along the paper's fibers), brightness: 0..100 (60; 50 leaves the colors' brightness), contrast: 0..100 (80; 50 leaves the colors' contrast)} paints the object's colors on damp fibrous paper: they blend into each other, and the dark ones creep along horizontal and vertical fibers into lighter ones, keeping its coverage. Original visual approximation; chosen VectorCraft ranges and defaults.",
+            "{fiberLength: pt 3..50 (15; how far the colors flow along the paper's fibers), brightness: 0..100 (60; 50 leaves the colors' brightness), contrast: 0..100 (80; 50 leaves the colors' contrast)} paints the object's colors on damp paper woven from horizontal and vertical fibers: they blend into each other, farther along the fibers than across them, and dark ones creep into lighter ones, farthest along two rows of fibers in four, which leaves a regular grid of threads. What the object leaves open within its bounds flows in as white, and its coverage is kept. Original visual approximation; chosen VectorCraft ranges and defaults.",
             json!({"fiberLength": 15.0, "brightness": 60.0, "contrast": 80.0}),
         ),
         r(
@@ -780,7 +786,7 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "pixelate.crystallize",
             "Crystallize…",
             PIXELATE,
-            "{cellSize: pt 3..300 (10)} redraws the object as polygon crystals of solid colour around random points about cellSize apart",
+            "{cellSize: pt 3..300 (10)} redraws the object as polygon crystals of solid color around random points about 0.7 cellSize apart. The object keeps its outline",
             json!({"cellSize": 10.0}),
         ),
         r(
@@ -829,7 +835,7 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "texture.stainedGlass",
             "Stained Glass…",
             TEXTURE,
-            "{cellSize: pt 2..50 (10), borderThickness: 1..20 (4; the lead between the panes, half a point wide per step, in the foreground colour: black), lightIntensity: 0..10 (3; a light behind the object's centre, fading out towards its corners)} redraws the object as single-coloured panes around random points about cellSize apart",
+            "{cellSize: pt 2..50 (10), borderThickness: 1..20 (4; the lead between the panes and along the object's bounds, 0.8 pt wide per step up to 0.7 of the distance between panes, in the foreground color: black), lightIntensity: 0..10 (3; a light behind the object's center, fading out towards its sides)} redraws the object as single-colored panes 2 cellSize + 2 pt apart. The object keeps its outline",
             json!({"cellSize": 10.0, "borderThickness": 4.0, "lightIntensity": 3.0}),
         ),
         r(
@@ -850,7 +856,7 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "video.ntscColors",
             "NTSC Colors",
             VIDEO,
-            "{} makes colours a television signal can't carry (luma plus chroma past 110 % of white, or luma minus chroma below −20 %) less saturated, keeping their brightness",
+            "{} darkens colors too saturated for a television signal, keeping their hue, until the signal can carry them: pure red turns to 181 of 255 and pure green to 210",
             json!({}),
         ),
     ];

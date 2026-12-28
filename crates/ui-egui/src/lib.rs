@@ -62,7 +62,12 @@ pub mod dock;
 mod edit_toolbar;
 mod edits;
 pub mod export_progress;
-mod fields;
+mod field_grid;
+mod fields {
+    pub use vectorcraft_ui_dialogs::fields::*;
+
+    mod pastes;
+}
 mod file_asks;
 pub mod find_font;
 /// Downloads into the Craft apps' shared font store (desktop: the web has no store).
@@ -91,16 +96,26 @@ pub mod session_fonts;
 #[doc(hidden)]
 pub use original_editor::Choice as OriginalEditorChoice;
 mod page_glyphs;
-mod paint_preview;
+mod paint_preview {
+    #[cfg(test)]
+    pub(crate) use vectorcraft_ui_dialogs::paint_preview::testing::*;
+    pub use vectorcraft_ui_dialogs::paint_preview::*;
+
+    #[cfg(test)]
+    mod tests;
+}
 pub mod palette;
 mod panel_docking;
 mod panel_drag;
 pub mod panels;
 pub mod place;
 pub mod placing;
+mod plugin_icons;
 pub mod plugin_runs;
 pub mod prefs_dialog;
-mod preset_keys;
+mod preset_keys {
+    pub use vectorcraft_ui_dialogs::preset_keys::*;
+}
 pub mod print;
 pub mod recovery;
 pub mod render_worker;
@@ -116,7 +131,12 @@ pub mod shortcuts;
 pub mod state;
 pub mod stylus;
 pub mod sysclip;
-mod tab_picks;
+mod tab_picks {
+    pub use vectorcraft_ui_dialogs::tab_picks::*;
+
+    #[cfg(test)]
+    mod tests;
+}
 pub mod theme;
 pub mod thumb_worker;
 pub mod toolbar;
@@ -186,7 +206,9 @@ pub use caches::{CacheKey, CanvasCache, LivePaintGapsCache, MetricGuidesCache, P
 pub use canvas::InvertTriangles;
 #[cfg(test)]
 pub(crate) use services::browsable_url;
-pub use services::{DownloadFn, ExistsFn, Inbox, ReadFn, SaveStreamFn, SaveWriteFn, ScreenDensity, ScreenPpi, Services, WriteFn};
+pub use services::{
+    DownloadFn, DragOutFn, ExistsFn, Inbox, OpenedFile, ReadFn, SaveStreamFn, SaveWriteFn, ScreenDensity, ScreenPpi, Services, WriteFn,
+};
 pub use ui_fonts::{configure_ui_fonts, ui_fonts};
 
 pub struct VectorcraftApp {
@@ -382,7 +404,7 @@ pub struct VectorcraftApp {
     /// The menu bar's model and the command states the frame publishes.
     pub(crate) menus: menus::model::Menus,
     /// The Keyboard Shortcuts dialog, while it is open.
-    pub(crate) shortcuts_dialog: Option<shortcut_editor::ShortcutsDialogState>,
+    pub(crate) shortcuts_dialog: Option<Box<shortcut_editor::ShortcutsDialogState>>,
     /// The bindings the active shortcut set changes, as the key stage takes them: rebuilt from
     /// [`UiState::shortcut_sets`] when the set changes.
     pub(crate) shortcut_overrides: Arc<craft::keymap::Overrides>,

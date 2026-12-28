@@ -624,6 +624,7 @@ impl Document {
                 continue;
             }
             self.retain_guides(sel, |g| g.id != Some(id));
+            sel.direction_handles = false;
             sel.objects.push(path);
             paths.push(path);
         }
@@ -891,6 +892,9 @@ impl Document {
     pub fn reid(&mut self, node: &Node) -> Node {
         let mut n = node.clone();
         self.set_fresh_id(&mut n);
+        if node.is_clipping_path() && self.node(node.id) == Some(node) {
+            self.clipping_copies.push(n.id);
+        }
         // A copy of a symbol set keeps the Symbol Set Density recorded for its source, when the source
         // is this document's node with that id; a node from another document may share the id of an
         // unrelated set here.
@@ -919,6 +923,11 @@ impl Document {
         if let Some(e) = n.extras_if_any() {
             e.connector = None;
         }
+        // Text copied without the path it follows follows none. With its group, the copy of the group
+        // points it at the copy of the path.
+        if let NodeKind::Text(t) = &mut n.kind {
+            t.fitted = None;
+        }
         // A copy of a threaded frame is in no thread, so its first paragraph starts in it and its
         // layout caches are dropped. A caller that keeps the copy as an object fills them again.
         if let NodeKind::Text(t) = &mut n.kind
@@ -943,6 +952,7 @@ impl Document {
         if let Some(ch) = n.children_mut() {
             let old = std::mem::take(ch);
             *ch = old.iter().map(|c| Arc::new(self.reid(c))).collect();
+            crate::fitted_text::relink(&old, ch);
             if on_path {
                 renamed.extend(old.iter().zip(ch.iter()).map(|(o, c)| (o.id, c.id)));
             }

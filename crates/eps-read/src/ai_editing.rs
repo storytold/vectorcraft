@@ -8,6 +8,10 @@ pub const COMPACT_UNLINKED_MASK: &str = "VectorCraftCompactUnlinkedMask";
 /// mask is the layer's.
 pub const LAYER_MASK_KEY: &str = "VectorCraftLayerMask";
 
+/// Private Boolean key in the dictionary right after a layer's name (`Ln`): on a template layer
+/// with Dim Images enabled, fade all of its art instead of only its images.
+pub const LAYER_DIM_ALL_ART_KEY: &str = "VectorCraftLayerDimAllArt";
+
 /// Private string key in the dictionary of a group that is a sublayer in the group of a masked layer's
 /// art: the settings that only layers have, as JSON (`[color, template, print, preview, dim images]`).
 pub const SUBLAYER_KEY: &str = "VectorCraftSublayer";
@@ -34,6 +38,43 @@ pub const PATTERN_RASTER_CANVAS: &str = "%VectorCraftPatternRasterSpace: CanvasO
 /// template layers have the template flag. Data VectorCraft wrote without it can have them as dimmed
 /// layers that don't print.
 pub const TEMPLATE_LAYERS_FLAGGED: &str = "%VectorCraftTemplateLayers: Flagged";
+
+/// Private integer key, 1, beside the ICC profile of the `/Document` dictionary: the samples of all
+/// the RGB images are numbers in that profile. VectorCraft's data with a profile and without this
+/// key can have images in sRGB.
+pub const IMAGES_IN_PROFILE: &str = "VectorCraftImagesInProfile";
+
+/// The header comment (after its first `%`) that marks data whose right-to-left paragraphs have the
+/// left and right of a justified paragraph's last line as each other's, as Illustrator writes them.
+/// Data VectorCraft wrote without it has them the other way round.
+pub const LAST_LINES_BY_DIRECTION: &str = "%VectorCraftLastLines: Direction";
+
+/// Is the editing data `data` VectorCraft's without [`LAST_LINES_BY_DIRECTION`] in its header?
+pub(crate) fn last_lines_by_page(data: &[u8]) -> bool {
+    let mut own = false;
+    for line in data.split(|b| matches!(b, b'\r' | b'\n')).map(<[u8]>::trim_ascii).filter(|line| !line.is_empty()) {
+        let Some(comment) = line.strip_prefix(b"%").filter(|c| *c != b"%EndComments") else { break };
+        if comment == LAST_LINES_BY_DIRECTION.as_bytes() {
+            return false;
+        }
+        if let Some(creator) = comment.strip_prefix(b"%Creator:") {
+            own = own_creator(creator.trim_ascii());
+        }
+    }
+    own
+}
+
+/// The header comment (after the `%` the reader's lexer takes off) that marks VectorCraft's data
+/// whose Scribble effects have their `Angle` counterclockwise, as Illustrator writes it. Data
+/// VectorCraft wrote without it has the angle clockwise.
+pub const SCRIBBLE_ANGLES: &str = "%VectorCraftScribbleAngles: Counterclockwise";
+
+/// The angle, in degrees, of a Scribble's lines counted the other way round: the files count it
+/// counterclockwise and the effect clockwise. Half a turn is 180 both ways, the end of the effect's
+/// range that it keeps.
+pub fn scribble_angle(angle: f64) -> f64 {
+    if angle.abs() == 180.0 { 180.0 } else { 0.0 - angle }
+}
 
 /// The entry in an ink image's dictionary that marks it opaque ([`Node::colorize_opaque`]): 1, or 2
 /// when its white pixels are clear on the canvas ([`Node::colorize_clear_on_screen`]).

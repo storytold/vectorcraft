@@ -70,6 +70,34 @@ const RISING: (isize, isize) = (1, -1);
 const FALLING: (isize, isize) = (1, 1);
 
 #[test]
+fn smear_prefilter_softens_gradually_as_samples_get_farther_apart() {
+    let sigma = brushstrokes::smear_prefilter_sigma;
+    for gap in [0.0, 0.5, 1.0] {
+        assert_eq!(sigma(gap), 0.0);
+    }
+    let near = sigma(1.0001);
+    assert!(near > 0.0 && near < 0.01);
+    let (medium, wide) = (sigma(2.0), sigma(100.0));
+    assert!(near < medium && medium < wide);
+    assert!((wide - 50.0).abs() < 0.01);
+}
+
+#[test]
+fn smeared_colors_change_gradually_through_a_one_pixel_sample_gap() {
+    let (w, h) = (40, 9);
+    let src = image(w, h, |_, y| gray(if y == h / 2 { 255 } else { 0 }));
+    let place = pixelate::Place::new(&space(w, h), w, h).unwrap();
+    let center = place.at(w / 2, h / 2);
+    let dir = StrokeDirection::Horizontal.along();
+    // A horizontal stroke along the white row has 16 samples and zero shift.
+    let color = |gap: f64| brushstrokes::Smear::new(&src, w, h, &place, 15.0 * gap).stroke(0, center, dir, 0.0);
+    let (below, above) = (color(0.999), color(1.001));
+    for (a, b) in below.into_iter().zip(above) {
+        assert!((a - b).abs() < 0.01, "{below:?} and {above:?}");
+    }
+}
+
+#[test]
 fn flat_color_stays_flat_up_to_the_edge() {
     let (w, h) = (40, 32);
     let src = image(w, h, |_, _| [120, 90, 60, 255]);
@@ -264,43 +292,189 @@ fn a_view_zoomed_out_looks_no_farther_than_the_reach_and_its_pixels() {
     }
 }
 
-/// A light fill with a few dark lines stays light though more of it than the lines is to turn
-/// black, and a dark fill with a few light lines stays dark.
+/// A light fill turns black with the dark block on it when the block is smaller than the share of
+/// the picture that is to turn black. White paper stays white.
 #[test]
-fn a_fill_keeps_to_its_half_of_the_tones() {
+fn a_share_larger_than_the_dark_part_turns_a_light_fill_black_but_not_white() {
     let (w, h) = (60, 40);
-    let framed = |line: u8, fill: u8| image(w, h, move |x, y| gray(if (3..w - 3).contains(&x) && (3..h - 3).contains(&y) { fill } else { line }));
-    let (light, dark) = (framed(50, 200), framed(220, 60));
+    let block = |fill: u8| image(w, h, move |x, y| gray(if (20..40).contains(&x) && (14..26).contains(&y) { 50 } else { fill }));
     for id in ["darkStrokes", "inkOutlines", "sumiE"] {
-        let middle = |src: &[[u8; 4]]| run(id, json!({}), src, w)[20 * w + 30][0];
-        assert!(middle(&light) >= 200, "{id}: {}", middle(&light));
-        assert!(middle(&dark) <= 60, "{id}: {}", middle(&dark));
+        for (fill, after) in [(200, 0), (255, 255)] {
+            let d = run(id, json!({"contrast": 40}), &block(fill), w);
+            assert_eq!((d[4 * w + 4], d[20 * w + 30]), (gray(after), gray(0)), "{id} on a fill of {fill}");
+        }
     }
 }
 
-/// The shares are of the object, whatever room its outline leaves clear around it.
+/// What an object leaves clear of its bounds counts as white in the shares, and clear pixels
+/// beyond its bounds take no part in them.
 #[test]
-fn clear_pixels_take_no_share_of_the_tones() {
-    let (src, w) = ramp_picture();
-    let mut roomy = vec![[0; 4]; src.len() * 2];
-    roomy.extend_from_slice(&src);
-    roomy.extend(vec![[0; 4]; src.len() * 2]);
+fn the_clear_part_of_the_bounds_takes_a_share_of_the_tones() {
+    let w = 60;
+    // 24 points wide, the first 10 of them dark, `above` rows down in the raster.
+    let object = |above: usize| {
+        image(w, 40 + 2 * above, move |x, y| match x {
+            _ if !(above..above + 40).contains(&y) => [0; 4],
+            0..10 => gray(120),
+            10..24 => gray(200),
+            _ => [0; 4],
+        })
+    };
+    let light = |id: &str, above: usize, bounds: f64| {
+        let space = PixelSpace {
+            center: Point::new(0.5 * bounds, above as f64 + 20.0),
+            size: craft_geom::Vec2::new(bounds, 40.0),
+            ..space(w, 40 + 2 * above)
+        };
+        let d = run_in(id, json!({"darkIntensity": 30, "contrast": 40}), &object(above), w, &space);
+        d[(above + 20) * w + 18]
+    };
     for id in ["darkStrokes", "inkOutlines", "sumiE"] {
-        let (alone, d) = (run(id, json!({}), &src, w), run(id, json!({}), &roomy, w));
-        let black = |px: &[[u8; 4]]| px.iter().filter(|p| **p == gray(0)).count();
-        assert!(black(&alone) > src.len() / 20, "{id}: {}", black(&alone));
-        assert_eq!(black(&d), black(&alone), "{id}");
+        assert_eq!(light(id, 0, 24.0), gray(255), "{id} in its own bounds");
+        assert_eq!(light(id, 0, 60.0), gray(0), "{id} in wider bounds");
+        assert_eq!(light(id, 20, 24.0), gray(255), "{id} in its own bounds in a larger raster");
+        assert_eq!(light(id, 20, 60.0), gray(0), "{id} in wider bounds in a larger raster");
     }
 }
 
-/// A line thinner than the strokes are long stays in the hatching.
+/// A clear column leaves brush strokes unchanged on a grid turned 45 degrees.
 #[test]
-fn crosshatch_keeps_thin_lines() {
+fn a_clear_column_keeps_rotated_brush_strokes_the_same() {
+    let (w, h) = (40, 40);
+    let to_doc = Affine::rotate(std::f64::consts::FRAC_PI_4);
+    let space = PixelSpace { to_doc, center: to_doc * Point::new(20.0, 20.0), size: craft_geom::Vec2::new(23.4, 23.4), ..space(w, h) };
+    let padded_space = PixelSpace { to_doc: to_doc * Affine::translate((-1.0, 0.0)), ..space };
+    let src = image(w, h, |x, y| if (7..33).contains(&x) && (13..27).contains(&y) { gray(if x < 20 { 120 } else { 200 }) } else { [0; 4] });
+    let padded = image(w + 1, h, |x, y| if x == 0 { [0; 4] } else { src[y * w + x - 1] });
+    let params = json!({"blackIntensity": 0, "whiteIntensity": 8, "darkIntensity": 0, "lightIntensity": 40, "contrast": 40});
+    for id in ["darkStrokes", "inkOutlines", "sumiE"] {
+        let out = run_in(id, params.clone(), &src, w, &space);
+        let padded_out = run_in(id, params.clone(), &padded, w + 1, &padded_space);
+        for (row, padded_row) in out.chunks_exact(w).zip(padded_out.chunks_exact(w + 1)) {
+            assert_eq!(row, &padded_row[1..], "{id}");
+        }
+    }
+}
+
+/// Art that fills bounds of a fractional size leaves nothing clear, so its lightest tone still turns
+/// white. With its middle row clear, that third of the bounds is all of a 20% share. A quarter turn
+/// changes neither.
+#[test]
+fn a_partly_covered_last_row_counts_as_any_other() {
+    let (w, h) = (100, 3);
+    let upright = PixelSpace { center: Point::new(50.0, 1.2), size: craft_geom::Vec2::new(100.0, 2.4), ..space(w, h) };
+    let to_doc = Affine::rotate(std::f64::consts::FRAC_PI_2);
+    let turned = PixelSpace { to_doc, center: to_doc * upright.center, size: craft_geom::Vec2::new(2.4, 100.0), ..upright };
+    let light = |space: &PixelSpace, middle: bool, white: u8| {
+        let src = image(w, h, |x, y| {
+            let tone = gray(if x < 50 { 120 } else { 200 });
+            match y {
+                1 if !middle => [0; 4],
+                2 => tone.map(|v| (u32::from(v) * 102 / 255) as u8),
+                _ => tone,
+            }
+        });
+        run_in("darkStrokes", json!({"blackIntensity": 0, "whiteIntensity": white}), &src, w, space)[80]
+    };
+    for (space, name) in [(&upright, "upright"), (&turned, "turned")] {
+        assert_eq!(light(space, true, 2), gray(255), "{name}, full");
+        assert_eq!(light(space, false, 4), gray(200), "{name}, with a clear row");
+    }
+}
+
+/// On a grid turned 45 degrees the clear part of a thin strip is what its cells leave clear, however
+/// far the number of cells in the strip is from its area.
+#[test]
+fn a_turned_strip_counts_its_own_cells() {
+    let w = 46;
+    let to_doc = Affine::rotate(std::f64::consts::FRAC_PI_4);
+    // A strip 60 points long around `center`, painted up to `end` along it: dark in the first half
+    // of the paint and light in the second. The result `at` a pixel.
+    let strip = |center: Point, thick: f64, end: f64, white: u8, at: (usize, usize)| {
+        let center = to_doc * center;
+        let space = PixelSpace { to_doc, center, size: craft_geom::Vec2::new(60.0, thick), ..space(w, w) };
+        let src = image(w, w, |x, y| {
+            let q = to_doc * Point::new(x as f64 + 0.5, y as f64 + 0.5) - center;
+            if q.x.abs() > 30.0 || q.x > end || q.y.abs() > 0.5 * thick + 0.3 {
+                return [0; 4];
+            }
+            gray(if q.x < 0.5 * (end - 30.0) { 120 } else { 200 })
+        });
+        assert_eq!(src[at.1 * w + at.0], gray(200));
+        run_in("darkStrokes", json!({"blackIntensity": 0, "whiteIntensity": white}), &src, w, &space)[at.1 * w + at.0]
+    };
+    // One line of cell centers in the strip, all painted, where the area says two.
+    assert_eq!(strip(Point::new(22.5, 22.5), 1.4, 30.0, 2, (36, 8)), gray(255), "full");
+    // Two lines, painted halfway, where the area says one.
+    assert_eq!(strip(Point::new(22.5, 23.0), 0.75, 0.0, 4, (19, 26)), gray(200), "half clear");
+}
+
+/// Ink Outlines draws the second line on the light side of an edge in a saturated color too, which
+/// is no white paper.
+#[test]
+fn ink_outlines_draw_both_lines_in_a_bright_color() {
+    let (w, h) = (48, 32);
+    let src = image(w, h, |x, _| if x < 24 { [90, 0, 0, 255] } else { [255, 0, 0, 255] });
+    let d = run("inkOutlines", json!({"darkIntensity": 0, "lightIntensity": 0}), &src, w);
+    let row: Vec<u8> = (0..w).map(|x| d[16 * w + x][0]).collect();
+    assert!(row[23] < 20 && row[24] > 200 && row[25] < 40, "{:?}", &row[20..28]);
+}
+
+/// A line thinner than the strokes are long goes; one as thick as half of them stays.
+#[test]
+fn crosshatch_drops_thin_lines() {
+    let (w, h) = (48, 32);
+    let line = |rows: std::ops::Range<usize>| image(w, h, move |_, y| gray(if rows.contains(&y) { 20 } else { 230 }));
+    let darkest = |rows| {
+        let d = run("crosshatch", json!({}), &line(rows), w);
+        (8..h - 8).map(|y| d[y * w + 24][0]).min()
+    };
+    assert_eq!(darkest(16..17), Some(230), "one point thick");
+    assert_eq!(darkest(14..18), Some(0), "four points thick");
+}
+
+/// Dark Strokes thickens a thin dark line on a light ground.
+#[test]
+fn dark_strokes_thicken_a_thin_line() {
     let (w, h) = (48, 32);
     let src = image(w, h, |_, y| gray(if y == 16 { 20 } else { 230 }));
-    let d = run("crosshatch", json!({}), &src, w);
-    let darkest = (0..h).map(|y| d[y * w + 24][0]).min();
-    assert!(darkest.is_some_and(|v| v < 200), "{darkest:?}");
+    let d = run("darkStrokes", json!({"blackIntensity": 0, "whiteIntensity": 0}), &src, w);
+    let [far, above, on, below] = [12, 15, 16, 17].map(|y| d[y * w + 24][0]);
+    assert_eq!(far, 230);
+    assert!(above < 200 && on < 200 && below < 200, "{above}, {on}, {below}");
+}
+
+/// On white paper Ink Outlines draws its second line along a soft edge only.
+#[test]
+fn ink_outlines_draw_the_line_on_paper_along_soft_edges() {
+    let (w, h) = (48, 32);
+    let darkest = |soft: bool| {
+        let src = image(w, h, |x, _| {
+            gray(match x {
+                0..22 => 60,
+                22 | 23 if !soft => 60,
+                22 | 23 => 120,
+                24 if soft => 190,
+                25 if soft => 235,
+                _ => 255,
+            })
+        });
+        let d = run("inkOutlines", json!({"darkIntensity": 0, "lightIntensity": 0}), &src, w);
+        (26..40).map(|x| d[16 * w + x][0]).min()
+    };
+    assert_eq!(darkest(false), Some(255), "a hard edge");
+    assert_eq!(darkest(true), Some(0), "a soft edge");
+}
+
+/// Sumi-e's colors run into each other near an edge and stay as they are away from it.
+#[test]
+fn sumi_e_colors_run_into_each_other() {
+    let (w, h) = (60, 30);
+    let (red, blue) = ([200, 40, 40, 255], [40, 40, 200, 255]);
+    let d = run("sumiE", json!({"contrast": 0}), &image(w, h, |x, _| if x < 30 { red } else { blue }), w);
+    let at = |x: usize| d[15 * w + x];
+    assert_eq!((at(10), at(50)), (red, blue));
+    assert!(at(28)[2] > 80 && at(31)[0] > 80, "{:?}, {:?}", at(28), at(31));
 }
 
 /// Stretching the tones of a colored object darkens and lightens each color without graying it.

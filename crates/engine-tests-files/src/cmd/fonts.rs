@@ -93,6 +93,27 @@ mod open_tests {
         }
     }
 
+    /// An accent typed as a combining mark is not missing in a font that has the composed letter.
+    #[test]
+    fn missing_glyphs_leave_out_the_marks_of_composed_letters() {
+        const FAMILY: &str = "Composed Inventory Test";
+        let outline = craft_geom::Shape::to_path(&Rect::new(50.0, 0.0, 450.0, 700.0), 0.1);
+        let glyphs = ['e', 'é'].map(|ch| vectorcraft_text::FileGlyph { ch, outline: outline.clone(), advance: 500.0 });
+        let info = vectorcraft_text::FileFontInfo { family: FAMILY.into(), style: "Regular".into(), ..Default::default() };
+        vectorcraft_text::FontDb::global().add_font(vectorcraft_text::build_file_font(&info, &glyphs).unwrap());
+        for (text, red, missing) in [("e\u{301}é", false, 0), ("e\u{302}", false, 1), ("e\u{301}", true, 1)] {
+            let mut s = Session::new();
+            s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+            let made = s.execute("text.create", &json!({"x": 10, "y": 20, "text": text, "font": FAMILY})).unwrap();
+            if red {
+                s.execute("text.setRangeStyle", &json!({"id": made["id"], "start": 1, "end": 3, "fill": "#ff0000"})).unwrap();
+            }
+            let fonts = s.execute("text.fonts", &json!({})).unwrap();
+            let row = fonts.as_array().unwrap().iter().find(|f| f["family"] == FAMILY).unwrap();
+            assert_eq!(row["missingGlyphs"], missing, "{text:?}: {row}");
+        }
+    }
+
     #[test]
     fn export_warns_when_a_style_is_drawn_in_another_style() {
         let mut s = Session::new();
@@ -169,6 +190,9 @@ mod tests {
     /// trimmed; clearing it takes the folder out again.
     #[test]
     fn the_additional_fonts_folder_joins_the_font_scan() {
+        if !crate::tests::in_own_process("cmd::fonts::tests::the_additional_fonts_folder_joins_the_font_scan") {
+            return;
+        }
         let mut s = Session::new();
         let dir = std::env::temp_dir().join("vectorcraft-fonts-folder-pref");
         s.execute("prefs.set", &json!({"key": "fontsFolder", "value": format!("  {}  ", dir.display())})).unwrap();

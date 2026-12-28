@@ -6,7 +6,7 @@ use craft::ui::contract::Bind;
 use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDialog, Param, ParamDialog, ParamKind};
 use craft::ui::runtime::env::Label;
 use serde_json::Value;
-use vectorcraft_doc::NodeId;
+pub(crate) use vectorcraft_ui_dialogs::text_export::SelectionSource;
 
 use super::export_host::{self, After, Export, Open, options};
 use super::form;
@@ -31,22 +31,6 @@ fn params(can_select: bool) -> Vec<Param> {
         Param::new("lineEndings", tl!("Line Endings:"), ParamKind::choice(options(&LINE_ENDINGS, &LINE_ENDING_LABELS), None)),
         selection_only,
     ]
-}
-
-/// The drawing and selected objects a Selection Only export started with.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct SelectionSource {
-    drawing: (u64, u64),
-    objects: Vec<NodeId>,
-}
-
-impl SelectionSource {
-    fn of(app: &VectorcraftApp) -> Option<Self> {
-        let state = app.session.active()?;
-        let mut objects = state.selection.objects.clone();
-        objects.sort_unstable();
-        Some(Self { drawing: (state.uid, state.reverts), objects })
-    }
 }
 
 /// Open the options for exporting the document's text to `path`; `selection` when Export Selection opened them.

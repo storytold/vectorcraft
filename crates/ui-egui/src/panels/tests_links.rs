@@ -16,6 +16,31 @@ use crate::tests::panel_harness::Panel;
 
 include!("../tests/support/panels/tests_links.rs");
 
+#[test]
+fn edit_original_checks_each_objects_relative_link_path() {
+    use vectorcraft_doc::{LinkInfo, NodeId, NodeKind};
+
+    let dir = Folder::new("edit-original-relative-paths");
+    let (mut app, first, _) = app(&dir);
+    std::fs::create_dir_all(dir.0.join("a")).unwrap();
+    let path = dir.file("a/x.png", &png(30, 20));
+    let second = app.run("file.place", json!({"path": path, "at": [50, 50], "link": true})).unwrap()["ids"][0].as_u64().unwrap();
+    let st = app.session.doc_mut().unwrap();
+    st.path = Some(dir.0.join("drawing.vectorcraft").to_string_lossy().into_owned());
+    let doc = std::sync::Arc::make_mut(&mut st.doc);
+    for (id, relative) in [(first, "a/x.png"), (second, "b/x.png")] {
+        let NodeKind::Image(image) = &mut doc.node_mut(NodeId(id)).unwrap().kind else { panic!("not an image") };
+        let mut link = LinkInfo::new(r"\\192.0.2.1\share\x.png");
+        link.relative = Some(relative.into());
+        image.link = Some(link);
+    }
+
+    app.run("select.set", json!({"ids": [first]})).unwrap();
+    crate::addons::select::link_status::refresh(&mut app, 1.0);
+    assert!(crate::place::can_edit_original(&app, first));
+    assert!(!crate::place::can_edit_original(&app, second));
+}
+
 /// How many nodes of the panel are named `label`.
 fn count(h: &Rig, label: &str) -> usize {
     h.query_all_by_label(label).count()
@@ -427,7 +452,7 @@ fn edit_original_opens_raster_images_in_photocraft_without_system_defaults() {
     app.run("links.editOriginal", json!({"id": linked})).unwrap();
     installed.set(true);
     // A file that isn't a raster image goes to the system's app.
-    crate::io::open_original(&mut app, "/Art/plan.emf").unwrap();
+    crate::io::open_original(&mut app, "links.editOriginal", "/Art/plan.emf").unwrap();
     assert_eq!(*opened.borrow(), [(false, path.clone()), (true, path.clone()), (false, path), (false, "/Art/plan.emf".to_string())]);
     // PhotoCraft failing to open it is said, not hidden behind the system's app.
     app.services.open_in_photocraft = Some(Box::new(|_: &str| Err("PhotoCraft didn't start".to_string())));

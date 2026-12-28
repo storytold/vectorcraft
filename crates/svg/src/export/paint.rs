@@ -8,6 +8,7 @@ use super::{
 };
 use std::borrow::Cow;
 use vectorcraft_doc::cmyk::TooLarge;
+use vectorcraft_doc::contour_corners::region_box;
 use vectorcraft_doc::image_quad::max_stretch;
 use vectorcraft_doc::pattern::{MAX_TILE_DEPTH, NESTED_WARNING};
 use vectorcraft_doc::symbol_overrides::dynamic_art;
@@ -307,7 +308,7 @@ impl Writer<'_> {
             if u64::from(width)
                 .checked_mul(u64::from(height))
                 .and_then(|pixels| pixels.checked_mul(4))
-                .is_none_or(|bytes| bytes > vectorcraft_doc::MAX_RASTER_ALLOC)
+                .is_none_or(|bytes| bytes > vectorcraft_doc::max_raster_alloc())
             {
                 self.warn(UNDECODED);
                 return;
@@ -1046,7 +1047,7 @@ impl Writer<'_> {
                     && let Ok(region) = craft_pathops::try_normalize(&outline, rule)
                 {
                     if let Some(shape) = region.bounds().filter(|s| s.width() > 0.0 && s.height() > 0.0) {
-                        self.clear_contour_bounds(contour.bounds(shape));
+                        self.clear_contour_bounds(region_box(contour, shape, &region));
                     }
                 } else {
                     self.clear_contour_path(&outline, rule);
@@ -1145,6 +1146,9 @@ impl Writer<'_> {
         .ok()
         .and_then(|img| craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).ok())?;
         self.warn("contour gradients are exported as raster images");
+        if raster.is_reduced {
+            self.warn(vectorcraft_effects::contour::ContourRaster::REDUCED_WARNING);
+        }
         self.note_gradient_paint(g);
         let href = self.made_href(&ImageBlob::new("image/png", png));
         let [x, y, w, h, tr] = self.image_rect(raster.bounds);
@@ -1381,7 +1385,28 @@ impl Writer<'_> {
                         flood(color, *opacity)
                     )
                 }
-                RasterFx::Feather { radius } => format!(
+                // The wide fade: a rise from the outline, from a blur that is half there, times the blurred
+                // silhouette over the part of its range that the canvas uses. The silhouette is solid
+                // (alpha × 255 makes any alpha full), so translucent art fades as opaque art does.
+                RasterFx::Feather { radius, wide: true } => {
+                    use vectorcraft_effects::pixel::{WIDE_FEATHER_BLUR, WIDE_FEATHER_CLEAR, WIDE_FEATHER_RANGE};
+                    let levels = |sigma: f64, slope: f64, intercept: f64, name: &str| {
+                        format!(
+                            "<feGaussianBlur in=\"solid\" stdDeviation=\"{}\"/><feComponentTransfer result=\"{name}\"><feFuncA type=\"linear\" slope=\"{}\" intercept=\"{}\"/></feComponentTransfer>",
+                            sd(2.0 * sigma),
+                            fmt_num(slope, 4),
+                            fmt_num(intercept, 4)
+                        )
+                    };
+                    let edge = levels(0.4 * radius, 2.0, -1.0, "edge");
+                    let soft = levels(WIDE_FEATHER_BLUR * radius, 1.0 / WIDE_FEATHER_RANGE, -WIDE_FEATHER_CLEAR / WIDE_FEATHER_RANGE, "soft");
+                    let solid =
+                        "<feComponentTransfer in=\"SourceAlpha\" result=\"solid\"><feFuncA type=\"linear\" slope=\"255\"/></feComponentTransfer>";
+                    format!(
+                        "{solid}{edge}{soft}<feComposite in=\"SourceGraphic\" in2=\"edge\" operator=\"in\"/><feComposite in2=\"soft\" operator=\"in\"/>"
+                    )
+                }
+                RasterFx::Feather { radius, .. } => format!(
                     "<feGaussianBlur in=\"SourceAlpha\" stdDeviation=\"{}\" result=\"soft\"/><feComposite in=\"SourceGraphic\" in2=\"soft\" operator=\"in\" result=\"f\"/><feComposite in=\"f\" in2=\"SourceAlpha\" operator=\"in\"/>",
                     sd(*radius)
                 ),
@@ -1457,7 +1482,7 @@ impl Writer<'_> {
     fn open_filter(&mut self, n: &Node, fid: &str, fade: Option<Props>, mixes: &str) {
         let mut attrs = String::new();
         if let Some(props) = fade {
-            if self.opts.editor_markers && !self.anonymous && !self.suppress_identity {
+            if self.opts.editor_markers && !self.identity_hidden(n) {
                 attrs = format!(" {}=\"{}\"", crate::source::OPACITY_KEY, n.id.0);
             }
             attrs.push_str(&self.attrs(&props));

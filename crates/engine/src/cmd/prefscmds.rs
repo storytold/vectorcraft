@@ -242,6 +242,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("alignPushTogether", "General", "Options", "Show Push Together Buttons", bool),
     p!("displayPrintSize", "General", "Options", "Display Print Size at 100% Zoom", bool),
     p!("doubleClickToIsolate", "General", "Options", "Double-Click to Isolate", bool),
+    p!("showClippedArtInIsolation", "General", "Options", "Show Clipped Art in Isolation Mode", bool),
     p!("ungroupKeepsClippingMasks", "General", "Options", "Ungroup Keeps Clipping Masks", bool),
     p!("transformPatternTiles", "General", "Options", "Transform Pattern Tiles", bool),
     p!("scaleCorners", "General", "Options", "Scale Corners", bool),
@@ -354,6 +355,13 @@ pub const PREF_SPECS: &[PrefSpec] = &[
         bool
     ),
     p!(
+        "hideAnchorsWithSelectionAndShapeTools",
+        "Selection & Anchor Display",
+        "Anchor Points, Handle, and Bounding Box Display",
+        "Hide Anchor Points with the Selection and Shape Tools",
+        bool
+    ),
+    p!(
         "hideCornerWidgetAbove",
         "Selection & Anchor Display",
         "Anchor Points, Handle, and Bounding Box Display",
@@ -392,6 +400,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("unitsType", "Units", "", "Type", choice(TYPE_UNITS)),
     p!("unitsAsianType", "Units", "", "East Asian Type", choice(EAST_ASIAN_UNITS)),
     p!("numbersWithoutUnitsArePoints", "Units", "", "Numbers Without Units Are Points", bool),
+    p!("transformUnitSteps", "Units", "", "Smaller Steps for X, Y, W and H in Large Units", bool),
     p!("dimensionOptionsPerDocument", "Units", "", "Keep Dimension Tool Options with Each Document", bool),
     p!("identifyObjectsBy", "Units", "", "Identify Objects By", choice(&[("objectName", "Object Name"), ("xmlId", "XML ID")])),
     // Guides & Grid
@@ -580,6 +589,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("compactTabs", "User Interface", "", "Compact Tabs", bool),
     p!("regularWidthTabTitles", "User Interface", "", "Regular-Width Tab Titles", bool),
     p!("menuToggleCheckmarks", "User Interface", "Menus", "Use Checkmarks for Menu Toggles", bool),
+    p!("windowPanelsInOneList", "User Interface", "Menus", "Show All Panels in One List", bool),
     p!("systemTitleBar", "User Interface", "", "System Title Bar", bool),
     p!("appTitleBar", "User Interface", "", "VectorCraft Title Bar on Every Desktop", bool),
     p!("uiScaling", "User Interface", "UI Scaling", "Scale", num(0.75, 2.0, "×")),

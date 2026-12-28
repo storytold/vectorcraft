@@ -17,6 +17,9 @@ pub enum MarqueeMode {
 pub struct PaintDefaults {
     pub fill: Paint,
     pub stroke: Paint,
+    /// The shape that the swatches chosen as `fill` and `stroke` give their gradients, and whether
+    /// they are pattern swatches ([`PaintDefaults::swatch_place`]).
+    pub places: super::SwatchPlaces,
     pub stroke_width: f64,
     /// The appearance new art takes (stroke options, more fills and strokes, effects), its top
     /// fill and stroke repainted with `fill`, `stroke` and `stroke_width`; `None`: one plain fill
@@ -223,12 +226,31 @@ pub fn box_handle_side(theme_side: f64, anchor_size: u32) -> f64 {
     (theme_side + anchor_size_delta(anchor_size)).max(MIN_BOX_HANDLE_SIDE)
 }
 
+/// Evenly spaced ruler ticks, in document coordinates.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RulerTicks {
+    /// The point both rulers count from.
+    pub zero: Point,
+    /// The distance between neighboring ticks along x and along y.
+    pub spacing: Vec2,
+}
+
+impl RulerTicks {
+    /// `v` (an x with `along_x`, else a y) on the nearest tick; `v` itself where the spacing is unusable.
+    pub fn snap(&self, along_x: bool, v: f64) -> f64 {
+        let (zero, spacing) = if along_x { (self.zero.x, self.spacing.x) } else { (self.zero.y, self.spacing.y) };
+        if spacing.is_finite() && spacing > 0.0 { zero + ((v - zero) / spacing).round() * spacing } else { v }
+    }
+}
+
 /// Read-only context a tool sees.
 pub struct ToolContext<'a> {
     pub doc: &'a Document,
     /// The rulers' zero point with the view's active artboard (see
     /// [`Document::ruler_origin_for`]): where ruler ticks and measured positions count from.
     pub ruler_origin: Point,
+    /// The ticks the rulers show when they do not count `unit` from `ruler_origin` (video rulers).
+    pub ruler_ticks: Option<RulerTicks>,
     /// Which open document `doc` is (its process-unique id) and its revision, which moves with
     /// every change of the document or the selection: what a tool keeps between pointer events
     /// for the document as it is (the snap targets of hovering) is keyed on it.
@@ -437,7 +459,8 @@ pub struct ToolContext<'a> {
     /// guide pulls the pointer while View → Snap to Point is on.
     pub snap_tolerance: f64,
     /// Selection & Anchor Display → Show handles when multiple anchors are selected: off, Direct
-    /// Selection shows and drags handles only while a single anchor is selected.
+    /// Selection shows and drags the handles of selected segments, and an anchor's only while no
+    /// other point is selected.
     pub handles_multiple: bool,
     /// Selection & Anchor Display → Cmd/Ctrl-Drag Scales Both Handles in Proportion (off by
     /// default): on, a Direct Selection Cmd/Ctrl-drag of a direction handle scales both of its

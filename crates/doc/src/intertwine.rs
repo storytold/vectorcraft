@@ -14,13 +14,15 @@
 
 use std::borrow::Cow;
 use std::cell::Cell;
+use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::Arc;
 
 use craft_geom::hit::fill_contains;
-use craft_geom::{FillRule, PathData, Point};
+use craft_geom::{Anchor, FillRule, PathData, Point};
 
 use crate::random_transform::BlendRoom;
-use crate::{Node, NodeId, NodeKind};
+use crate::{Appearance, AppearanceItem, Node, NodeId, NodeKind, RepeatKind};
 
 thread_local! {
     /// Are the copies of raised members marked ([`MarkRaised`])?
@@ -31,8 +33,9 @@ thread_local! {
 
 /// Until it is dropped, Intertwine groups on this thread expand with their copies of raised members
 /// marked ([`crate::NodeExtras::raised_copy`]). A compound shape and a live Pathfinder effect take the
-/// members in their stacking order and leave the marked copies out, as the areas that clip them are no
-/// shapes of the art. Effects still measure the copies, and art that is drawn after all keeps them.
+/// members and leave the marked copies out, as the areas that clip them are no shapes of the art. The
+/// effect takes from them where each member is raised ([`raised_runs`]). Effects still measure the
+/// copies, and art that is drawn after all keeps them.
 pub struct MarkRaised(bool);
 
 impl MarkRaised {
@@ -104,9 +107,449 @@ pub fn without_raised_copies(n: &Node) -> Cow<'_, Node> {
     Cow::Owned(n)
 }
 
+/// Marked copies of raised objects beside each other, and the objects below them that they pass over.
+pub struct RaisedRun {
+    /// The places of the objects among the children, from the rearmost one raised here up to the first
+    /// copy. Copies of an earlier run can be among them.
+    pub members: Range<usize>,
+    /// The place of each copy and that of the member it is drawn from, back to front.
+    pub copies: Vec<(usize, usize)>,
+}
+
+/// The most steps that the calls of [`raised_runs`] with one count take to compare copies with members.
+/// Each object looked at is a step, and so are each anchor and each part of a paint, effect or text.
+const MAX_COMPARED: usize = 1 << 22;
+
+/// The index of the raised art among the children of `copy`, a marked copy of a raised member
+/// ([`crate::NodeExtras::raised_copy`]): beside its clipping path, the area where the member is raised,
+/// which is on top of the art in a document and below it in art just made.
+pub fn raised_art_index(copy: &Node) -> Option<usize> {
+    let area = copy.clipping_path_index();
+    (0..copy.children()?.len()).find(|i| Some(*i) != area)
+}
+
+/// The shown copies of raised members ([`crate::NodeExtras::raised_copy`]) among `children`, back to
+/// front, each with the member below it that draws alike ([`Comparison::draws_alike`]): one with the same
+/// effects too when there is one. A copy without such a member is left out: a member can be changed apart
+/// from its copy once a document holds both, and an effect can shape the two differently by their ids.
+/// The steps taken are added to `compared`. Past [`MAX_COMPARED`], or when a copy without a member could
+/// belong to a blend that was too large to compare, it becomes [`usize::MAX`], and neither this call nor a
+/// later one with it gives any copies.
+pub fn raised_runs(children: &[Arc<Node>], compared: &Cell<usize>) -> Vec<RaisedRun> {
+    let mut runs: Vec<RaisedRun> = vec![];
+    let mut comparison = Comparison::new(compared);
+    let (mut at, mut next) = (0, 0);
+    for chunk in children.chunk_by(|a, b| a.extras().raised_copy == b.extras().raised_copy) {
+        let start = at;
+        at += chunk.len();
+        if !chunk.first().is_some_and(|c| c.extras().raised_copy) {
+            next = start;
+            continue;
+        }
+        let mut copies = vec![];
+        for (k, copy) in chunk.iter().enumerate().filter(|(_, c)| c.visible) {
+            let Some(art) = raised_art_index(copy).and_then(|i| copy.children()?.get(i)) else { continue };
+            // The copies of one tier are in the order of their members, so the search goes on from the
+            // last one found, and then from there to the back.
+            let places = (next..start).chain((0..next).rev());
+            (comparison.steps_differ, comparison.uncompared) = (false, false);
+            // The steps of a blend and those in its copy can differ: by rounding when both are scaled, and
+            // in number when there was no room for all of them in the copy. Then its keys tell. Once a
+            // blend could not be compared, a looser match could be another member than that blend.
+            let passes = [(true, false), (true, true), (false, false), (false, true)];
+            let found = passes.into_iter().find_map(|(effects, only_keys)| {
+                comparison.only_keys = only_keys;
+                let skipped = comparison.uncompared || (only_keys && !comparison.steps_differ);
+                if skipped { None } else { comparison.nearest(children, places.clone(), art, effects) }
+            });
+            if let Some(member) = found {
+                copies.push((start + k, member));
+                next = member + 1;
+            } else if comparison.uncompared {
+                // The copy can be that blend's. Without it the others would be raised and that blend not.
+                compared.set(usize::MAX);
+                return vec![];
+            }
+        }
+        let Some(mut first) = copies.iter().map(|&(_, member)| member).min() else { continue };
+        // The copies here also pass over those of the runs before that raise some of the same members.
+        for below in runs.iter().rev() {
+            if !comparison.takes(1) || first >= below.members.end {
+                break;
+            }
+            first = first.min(below.members.start);
+        }
+        // Some members would be raised and others not if only a part of the copies were found.
+        if !comparison.takes(start - first) {
+            return vec![];
+        }
+        runs.push(RaisedRun { members: first..start, copies });
+    }
+    if comparison.takes(0) { runs } else { vec![] }
+}
+
+/// The work of [`raised_runs`] on the children of one object, counted before it is done.
+struct Comparison<'a> {
+    /// The steps taken so far, over [`MAX_COMPARED`] once some were refused.
+    compared: &'a Cell<usize>,
+    /// The members and the objects in them with the values that they take from their random Transform
+    /// effects ([`crate::random_transform::settled`]), where that changes them.
+    settled: HashMap<*const Node, Option<Arc<Node>>>,
+    /// The steps to compare each object without its members ([`comparison_steps`]).
+    weights: HashMap<*const Node, usize>,
+    /// The groups of keys and steps that blends draw as, for the copies that hold such a group. `None`
+    /// where the count of steps or the limit on generated objects refuses one. Kept while the other fields hold places in them.
+    grouped: HashMap<*const Node, Option<Arc<Node>>>,
+    /// Was a blend refused since this was cleared though the group in the copy has the same objects at
+    /// both ends?
+    steps_differ: bool,
+    /// Was a blend left uncompared since this was cleared, for want of its group ([`Self::grouped`])?
+    uncompared: bool,
+    /// Are the steps of a blend left out, and only its keys compared?
+    only_keys: bool,
+    /// Are the objects compared now in the source of a repeat? Copies keep Random there
+    /// ([`crate::random_transform::settle_deep`]).
+    in_source: bool,
+}
+
+impl<'a> Comparison<'a> {
+    fn new(compared: &'a Cell<usize>) -> Self {
+        Self {
+            compared,
+            settled: HashMap::new(),
+            weights: HashMap::new(),
+            grouped: HashMap::new(),
+            steps_differ: false,
+            uncompared: false,
+            only_keys: false,
+            in_source: false,
+        }
+    }
+}
+
+impl Comparison<'_> {
+    /// Count `steps` more. `false` when they do not fit, and from then on.
+    fn takes(&self, steps: usize) -> bool {
+        let total = self.compared.get().saturating_add(steps);
+        let fits = total <= MAX_COMPARED;
+        self.compared.set(if fits { total } else { usize::MAX });
+        fits
+    }
+
+    /// The first of `places` in `children` with a member that draws like `art`, and has its effects if
+    /// `effects` says so.
+    fn nearest(&mut self, children: &[Arc<Node>], places: impl Iterator<Item = usize>, art: &Node, effects: bool) -> Option<usize> {
+        for i in places {
+            if !self.takes(1) {
+                return None;
+            }
+            if children.get(i).is_some_and(|m| !m.extras().raised_copy && self.draws_alike(m, art, effects)) {
+                return Some(i);
+            }
+            // The copy can be that of the blend here as well as that of a member with other effects.
+            if self.uncompared && !effects {
+                return None;
+            }
+        }
+        None
+    }
+
+    /// Do `a`, a member, and `b`, the art of a copy, hold the same shapes with the same paint, opacity,
+    /// blend mode and isolated blending, and with the same effects if `effects` says so? Their ids, names
+    /// and opacity masks are not compared: a copy holds other ids, and the values that the member takes from
+    /// its random Transform effects.
+    fn draws_alike(&mut self, a: &Node, b: &Node, effects: bool) -> bool {
+        if !self.takes(1) {
+            return false;
+        }
+        if std::ptr::eq(a, b) {
+            return true;
+        }
+        if (a.visible, a.opacity, a.blend, a.isolate) != (b.visible, b.opacity, b.blend, b.isolate)
+            || a.appearance.items.len() != b.appearance.items.len()
+        {
+            return false;
+        }
+        // The points first: they tell most paths apart at the first anchor.
+        if let (NodeKind::Path { path, .. }, NodeKind::Path { path: p, .. }) = (&a.kind, &b.kind)
+            && !self.near(path, p)
+        {
+            return false;
+        }
+        let steps = self.weight(a).saturating_add(self.weight(b));
+        if !self.takes(steps) {
+            return false;
+        }
+        let settled = if self.in_source { None } else { self.settled(a) };
+        let a = settled.as_deref().unwrap_or(a);
+        if !looks_alike(&a.appearance, &b.appearance, effects) {
+            return false;
+        }
+        let around = self.in_source;
+        self.in_source |= matches!(a.kind, NodeKind::Repeat(_));
+        let alike = self.holds_alike(a, b, effects);
+        self.in_source = around;
+        alike
+    }
+
+    /// The part of [`Self::draws_alike`] for the kinds of `a` and `b` and the objects in them.
+    fn holds_alike(&mut self, a: &Node, b: &Node, effects: bool) -> bool {
+        match (&a.kind, &b.kind) {
+            // [`Self::draws_alike`] has compared their points.
+            (NodeKind::Path { rule, clipping, guide, .. }, NodeKind::Path { rule: r, clipping: c, guide: g, .. }) => {
+                (rule, clipping, guide) == (r, c, g)
+            }
+            // A blend whose keys take random values is copied as the group of its keys and steps.
+            (NodeKind::Blend { children: keys, spec }, NodeKind::Group { children: art, clip: false }) => {
+                // The group holds the keys where the blend draws them, which a spine can move and turn.
+                let placed = spec.spine.is_some() || spec.orientation == crate::live::BlendOrientation::AlignToPath;
+                if keys.len() > art.len() {
+                    return false;
+                }
+                let ends = if placed { self.same_ends_elsewhere(keys, art) } else { self.same_ends(keys, art, effects) };
+                if !ends {
+                    return false;
+                }
+                // The keys at the ends alone do not tell this blend from another one.
+                let Some(group) = self.grouped(a) else {
+                    self.uncompared = true;
+                    return false;
+                };
+                let made = group.children().map_or(&[][..], Vec::as_slice);
+                if placed && !self.same_ends(made, art, effects) {
+                    return false;
+                }
+                if self.only_keys {
+                    // The steps have no ids, and the keys keep theirs.
+                    let mut rest = art.iter();
+                    return made.iter().filter(|m| m.id != NodeId(0)).all(|key| rest.any(|c| self.draws_alike(key, c, effects)));
+                }
+                let same = made.len() == art.len() && made.iter().zip(art).all(|(m, c)| self.draws_alike(m, c, effects));
+                self.steps_differ |= !same;
+                same
+            }
+            (x, y) => match (a.children(), b.children()) {
+                (Some(j), Some(k)) => {
+                    let areas = matches!(x, NodeKind::Intertwine { .. });
+                    // Only a compound shape combines its shown members by their modes. The area starts with
+                    // the rearmost one, whose mode does not count.
+                    let combines = a.is_compound_shape();
+                    let mut started = false;
+                    a.clips() == b.clips()
+                        && combines == b.is_compound_shape()
+                        && a.extras().clip_intersect == b.extras().clip_intersect
+                        && j.len() == k.len()
+                        && same_options(x, y, effects)
+                        && j.iter().zip(k).all(|(j, k)| {
+                            let mode_counts = combines && j.visible && std::mem::replace(&mut started, true);
+                            (!mode_counts || j.extras().shape_mode == k.extras().shape_mode)
+                                && (!areas || self.raised_alike(j, k))
+                                && self.draws_alike(j, k, effects)
+                        })
+                }
+                (None, None) => x == y && a.projection() == b.projection() && placed_alike(a, b),
+                _ => false,
+            },
+        }
+    }
+
+    /// Are the first of `keys` and of `art` alike, and the last of both?
+    fn same_ends(&mut self, keys: &[Arc<Node>], art: &[Arc<Node>], effects: bool) -> bool {
+        let ends = [(keys.first(), art.first()), (keys.last(), art.last())];
+        ends.into_iter().all(|(key, end)| key.zip(end).is_some_and(|(k, e)| self.draws_alike(k, e, effects)))
+    }
+
+    /// Could the first of `keys` draw like the first of `art` once it is moved and turned, and the last of
+    /// `keys` like the last of `art`? This looks at what neither changes: the opacity, the blend mode, the
+    /// number of fills and strokes, that a path is one, and the distances between its anchors. A live shape
+    /// can get other anchors, as its corners are cut again ([`crate::LiveShape::transform`]).
+    fn same_ends_elsewhere(&self, keys: &[Arc<Node>], art: &[Arc<Node>]) -> bool {
+        let ends = [(keys.first(), art.first()), (keys.last(), art.last())];
+        ends.into_iter().all(|(key, end)| {
+            key.zip(end).is_some_and(|(k, e)| {
+                (k.visible, k.opacity, k.blend, k.isolate) == (e.visible, e.opacity, e.blend, e.isolate)
+                    && k.appearance.items.len() == e.appearance.items.len()
+                    && match (&k.kind, &e.kind) {
+                        (NodeKind::Path { path, live: None, .. }, NodeKind::Path { path: p, .. }) => self.same_distances(path, p),
+                        (key, end) => matches!(key, NodeKind::Path { .. }) == matches!(end, NodeKind::Path { .. }),
+                    }
+            })
+        })
+    }
+
+    /// Are the anchors of each subpath of `a` as far from its first one as those of `b` are, but for rounding?
+    /// Both ends of a distance can be off by as much as [`Self::near`] takes.
+    fn same_distances(&self, a: &PathData, b: &PathData) -> bool {
+        a.subpaths.len() == b.subpaths.len()
+            && a.subpaths.iter().zip(&b.subpaths).all(|(a, b)| {
+                let far = |of: &craft_geom::SubPath, i: usize| of.anchors[0].p.distance(of.anchors[i].p);
+                self.takes(1)
+                    && a.closed == b.closed
+                    && a.anchors.len() == b.anchors.len()
+                    && (0..a.anchors.len()).all(|i| self.takes(1) && (far(a, i) - far(b, i)).abs() <= 3e-6)
+            })
+    }
+
+    /// The group that `blend` draws as ([`crate::live::blend_as_group_to_compare`]).
+    fn grouped(&mut self, blend: &Node) -> Option<Arc<Node>> {
+        let key = std::ptr::from_ref(blend);
+        if let Some(group) = self.grouped.get(&key) {
+            return group.clone();
+        }
+        // Each step is about as large as the objects of the keys are.
+        let size = |key: &Node| {
+            let (mut objects, mut anchors) = (0usize, 0usize);
+            key.walk(&mut |c| {
+                objects += 1;
+                anchors = anchors.saturating_add(c.own_anchors());
+            });
+            1 + anchors.div_ceil(objects.max(1))
+        };
+        let each = blend.children().into_iter().flatten().map(|key| size(key)).max().unwrap_or(1);
+        // Half of what is left stays for the comparisons.
+        let takes = |objects: usize| {
+            let steps = objects.saturating_mul(each);
+            steps <= MAX_COMPARED.saturating_sub(self.compared.get()) / 2 && self.takes(steps)
+        };
+        let group = crate::live::blend_as_group_to_compare(blend, &takes).map(Arc::new);
+        self.grouped.insert(key, group.clone());
+        group
+    }
+
+    /// Are `a` and `b`, members of two Intertwine groups, raised in the same areas?
+    fn raised_alike(&mut self, a: &Node, b: &Node) -> bool {
+        if !self.takes(a.extras().intertwine_tiers.len().saturating_add(b.extras().intertwine_tiers.len())) {
+            return false;
+        }
+        let (mut x, mut y) = (tier_areas(a), tier_areas(b));
+        loop {
+            match (x.next(), y.next()) {
+                (None, None) => return true,
+                (Some((tier, area)), Some((t, p))) if tier == t && self.near(area, p) => {}
+                _ => return false,
+            }
+        }
+    }
+
+    /// Are the anchors of `a` and `b` in the same places, but for rounding?
+    fn near(&self, a: &PathData, b: &PathData) -> bool {
+        let points = |a: &Anchor| [a.p, a.h_in, a.h_out];
+        let close = |a: &Anchor, b: &Anchor| points(a).iter().zip(points(b)).all(|(p, q)| p.distance(q) <= 1e-6);
+        a.subpaths.len() == b.subpaths.len()
+            && a.subpaths.iter().zip(&b.subpaths).all(|(a, b)| {
+                self.takes(1)
+                    && a.closed == b.closed
+                    && a.anchors.len() == b.anchors.len()
+                    && a.anchors.iter().zip(&b.anchors).all(|(a, b)| self.takes(1) && close(a, b))
+            })
+    }
+
+    /// `n` with the values that it takes from its random Transform effects, when that changes it.
+    fn settled(&mut self, n: &Node) -> Option<Arc<Node>> {
+        self.settled.entry(std::ptr::from_ref(n)).or_insert_with(|| crate::random_transform::settled(n).map(Arc::new)).clone()
+    }
+
+    fn weight(&mut self, n: &Node) -> usize {
+        *self.weights.entry(std::ptr::from_ref(n)).or_insert_with(|| comparison_steps(n))
+    }
+}
+
+/// The steps to compare the kind and the paint of `n` with those of another object: one for each part of
+/// variable length, and one for each block of the strings of its effects, which can hold whole images. Its
+/// members are left out, and so are the anchors of a path, which [`Comparison::near`] counts.
+fn comparison_steps(n: &Node) -> usize {
+    const BLOCK: usize = 64;
+    let anchors = n.path_data().map_or(0, |p| p.subpaths.len().saturating_add(p.anchor_count()));
+    let look = &n.appearance;
+    let effects = look.effects.iter().chain(look.items.iter().flat_map(|i| i.effects()));
+    let strings = effects.map(|e| string_bytes(&e.params)).fold(0, usize::saturating_add);
+    let paint = crate::blend::appearance_weight(look).saturating_sub(strings).saturating_add(strings / BLOCK);
+    let placed = if is_placed(n) { crate::blend::extras_weight(n.extras()) } else { 0 };
+    crate::blend::kind_weight(&n.kind).saturating_sub(anchors).saturating_add(paint).saturating_add(placed)
+}
+
+/// Is `n` a symbol instance or an image, which can draw what it places in other colors
+/// ([`placed_alike`])?
+fn is_placed(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::SymbolInstance { .. } | NodeKind::Image(_))
+}
+
+/// Do `a` and `b`, two objects that are the same but for their other settings, draw what they place
+/// alike: a symbol instance with the same changes to the objects of its art, stroke scale and Repeater
+/// color, and an image with the same color given to it and the same colors hidden?
+fn placed_alike(a: &Node, b: &Node) -> bool {
+    let (x, y) = (a.extras(), b.extras());
+    !is_placed(a)
+        || (x.symbol_overrides == y.symbol_overrides
+            && a.art_stroke_scale() == b.art_stroke_scale()
+            && x.repeater_color == y.repeater_color
+            && x.colorize == y.colorize
+            && (x.colorize_overprint, x.colorize_opaque) == (y.colorize_overprint, y.colorize_opaque)
+            && x.color_mask == y.color_mask)
+}
+
+/// The bytes of the strings in `v`, without the names of its fields.
+fn string_bytes(v: &serde_json::Value) -> usize {
+    match v {
+        serde_json::Value::Array(a) => a.iter().map(string_bytes).fold(0, usize::saturating_add),
+        serde_json::Value::Object(m) => m.values().map(string_bytes).fold(0, usize::saturating_add),
+        serde_json::Value::String(s) => s.len(),
+        _ => 0,
+    }
+}
+
+/// Do two objects of kinds `a` and `b`, which hold members, draw members that are the same alike? The
+/// stored matches of a blend are left out, as they name its keys by their ids and are worked out from
+/// them when they are missing. The effects on the boundary of a Repeater count if `effects` says so.
+fn same_options(a: &NodeKind, b: &NodeKind, effects: bool) -> bool {
+    match (a, b) {
+        (NodeKind::Compound { rule, .. }, NodeKind::Compound { rule: r, .. }) => rule == r,
+        (NodeKind::Blend { spec: a, .. }, NodeKind::Blend { spec: b, .. }) => {
+            (a.spacing, a.orientation, a.ease, a.color_shift) == (b.spacing, b.orientation, b.ease, b.color_shift)
+                && (&a.spine, &a.key_anchors, &a.starts) == (&b.spine, &b.key_anchors, &b.starts)
+                && (a.no_spine, a.rings, a.stroke_edges) == (b.no_spine, b.rings, b.stroke_edges)
+        }
+        (NodeKind::Envelope { kind, fidelity, options, frame, .. }, NodeKind::Envelope { kind: k, fidelity: f, options: o, frame: r, .. }) => {
+            kind == k && fidelity == f && options == o && frame == r
+        }
+        (NodeKind::Repeat(a), NodeKind::Repeat(b)) => {
+            let plain = |kind: &RepeatKind| {
+                let mut kind = kind.clone();
+                if let RepeatKind::Repeater(grid) = &mut kind
+                    && let Some(distortion) = grid.boundary_distortion.as_deref_mut()
+                {
+                    distortion.effects.clear();
+                }
+                kind
+            };
+            a.kind == b.kind || (!effects && plain(&a.kind) == plain(&b.kind))
+        }
+        (a, b) => std::mem::discriminant(a) == std::mem::discriminant(b),
+    }
+}
+
+/// Do `a` and `b` hold the same fills and strokes, as many of them below the contents, and the same
+/// effects if `effects` says so?
+fn looks_alike(a: &Appearance, b: &Appearance, effects: bool) -> bool {
+    (!effects || a.effects == b.effects)
+        && a.items.len() == b.items.len()
+        && a.contents_at() == b.contents_at()
+        && a.items.iter().zip(&b.items).all(|(x, y)| x == y || (!effects && paints_alike(x, y)))
+}
+
+/// Are `a` and `b` the same fill or stroke but for their effects?
+fn paints_alike(a: &AppearanceItem, b: &AppearanceItem) -> bool {
+    let plain = |item: &AppearanceItem| {
+        let mut item = item.clone();
+        item.effects_mut().clear();
+        item
+    };
+    plain(a) == plain(b)
+}
+
 /// Make evaluated art `n` art of a document. The copies of raised members keep their marks
 /// ([`crate::NodeExtras::raised_copy`]) in an object that `takes_shapes` says takes its members as
-/// shapes, which leaves them out each time it is evaluated, as it does the copies of a live Intertwine.
+/// shapes, which adds no shapes for them each time it is evaluated, as for the copies of a live Intertwine.
 /// They keep them everywhere in `n` while [`MarkRaised`] asks for marks, since `n` is then made for such
 /// an object around it. Other objects only draw the copies, which lose their marks and are clip groups
 /// like others in a document. Opacity masks are settled as art of their own. While [`KeepRaised`] is
@@ -631,6 +1074,430 @@ mod tests {
         };
         assert_eq!(copied(&out[2]).as_ref(), kids[1].path_data());
         assert_eq!(copied(&out[3]).as_ref(), kids[0].path_data());
+    }
+
+    /// The marked copies are found among the members they are drawn from, also beside other objects and
+    /// after a rename, a new id and a rounding error. A copy that is hidden, or whose member has other
+    /// paint or points since, belongs to none of them.
+    #[test]
+    fn copies_are_matched_to_the_members_they_draw() {
+        let raised = |n: Arc<Node>| {
+            let mut n = Arc::unwrap_or_clone(n);
+            n.extras_mut().intertwine = Some(Box::new(shapes::rectangle(Rect::new(5.0, 0.0, 10.0, 10.0))));
+            Arc::new(n)
+        };
+        let art = {
+            let _marks = MarkRaised::enter();
+            expand(&[square(1, 0.0), raised(square(2, 5.0)), raised(square(3, 8.0))])
+        };
+        assert_eq!(art.len(), 5, "three members and two copies");
+        let mut list: Vec<Arc<Node>> = [vec![(*square(9, 40.0)).clone()], art].concat().into_iter().map(Arc::new).collect();
+        list.push(square(10, 50.0));
+        let runs = |list: &[Arc<Node>]| raised_runs(list, &Cell::new(0)).into_iter().map(|r| (r.members, r.copies)).collect::<Vec<_>>();
+        let all = [(2..4, vec![(4, 2), (5, 3)])];
+        assert_eq!(runs(&list), all);
+        // The same once a document holds the copies, with the areas on top.
+        let mut held = list.clone();
+        held.iter_mut().for_each(|n| Arc::make_mut(n).put_clipping_paths(crate::ClippingPathAt::Top));
+        assert_eq!((raised_art_index(&list[4]), raised_art_index(&held[4])), (Some(1), Some(0)));
+        assert_eq!(runs(&held), all);
+        let changed = |change: &dyn Fn(&mut Node)| {
+            let mut list = list.clone();
+            change(Arc::make_mut(&mut list[2]));
+            runs(&list)
+        };
+        assert_eq!(changed(&|n| (n.id, n.name) = (NodeId(77), Some("Renamed".into()))), all);
+        assert_eq!(changed(&|n| n.path_data_mut().unwrap().subpaths[0].anchors[0].p.x += 1e-9), all);
+        let one = [(3..4, vec![(5, 3)])];
+        assert_eq!(changed(&|n| n.path_data_mut().unwrap().subpaths[0].anchors[0].p.x += 1.0), one);
+        assert_eq!(changed(&|n| n.opacity = 0.5), one);
+        assert_eq!(changed(&|n| n.appearance.items.push(AppearanceItem::Fill(crate::FillLayer::new(crate::color::Paint::None)))), one);
+        // An object moved between the copies is below the second one only.
+        let mut between = list.clone();
+        between.insert(5, square(11, 60.0));
+        assert_eq!(runs(&between), [(2..4, vec![(4, 2)]), (2..6, vec![(6, 3)])]);
+        Arc::make_mut(&mut list[4]).visible = false;
+        assert_eq!(runs(&list), one);
+    }
+
+    /// Of two members with the same path and paint, a copy belongs to the one that has its effects too,
+    /// whose random move it holds as a fixed one. The copy of a blend of keys that move at random, a
+    /// group, belongs to the blend.
+    #[test]
+    fn a_copy_belongs_to_the_member_with_its_effects() {
+        let found = |members: &[Arc<Node>]| copies_among(&marked_art(members), &Cell::new(0));
+        let plain = || square(1, 0.0);
+        assert_eq!(found(&[plain(), raise(Node::clone(&moved(&square(2, 0.0)))), square(3, 5.0)]), [(3, 1)]);
+        assert_eq!(found(&[moved(&square(1, 0.0)), raise(Node::clone(&square(2, 0.0))), square(3, 5.0)]), [(3, 1)]);
+        let spec = crate::live::BlendSpec { spacing: crate::live::BlendSpacing::Steps(1), ..Default::default() };
+        let keys = vec![moved(&square(1, 0.0)), moved(&square(2, 40.0))];
+        let blend = Node::new(NodeId(4), NodeKind::Blend { children: keys, spec: Box::new(spec) });
+        assert_eq!(found(&[plain(), raise(blend), square(3, 5.0)]), [(3, 1)]);
+        // The values are worked out once for all copies that a member is compared with.
+        let used = Cell::new(0);
+        let mut comparison = Comparison::new(&used);
+        let member = moved(&square(2, 0.0));
+        let first = comparison.settled(&member).unwrap();
+        assert!(Arc::ptr_eq(&first, &comparison.settled(&member).unwrap()));
+    }
+
+    /// A Repeater in the source of a repeat keeps Random in a copy, for the effects on its boundary too.
+    /// The copy belongs to the repeat, whose own Repeater takes the values by its id.
+    #[test]
+    fn a_copy_belongs_to_the_repeat_with_a_random_boundary_in_it() {
+        let mut inner = crate::RepeatSpec::repeater(vec![square(1, 0.0)], square(2, 0.0));
+        let RepeatKind::Repeater(grid) = &mut inner.kind else { panic!("a Repeater") };
+        let effects = moved(&square(3, 0.0)).appearance.effects.clone();
+        grid.boundary_distortion = Some(Box::new(crate::repeater::BoundaryDistortion { outline: None, effects }));
+        let inner = Arc::new(Node::new(NodeId(4), NodeKind::Repeat(inner)));
+        let outer = crate::RepeatSpec::repeater(vec![inner], square(5, 0.0));
+        let art = marked_art(&[raise(Node::new(NodeId(6), NodeKind::Repeat(outer))), square(7, 5.0)]);
+        assert_eq!(copies_among(&art, &Cell::new(0)), [(2, 0)]);
+    }
+
+    /// Of two repeats that differ only in the random move of the path they repeat, a copy belongs to the one
+    /// with its settings, which both of them keep as they are.
+    #[test]
+    fn a_copy_belongs_to_the_repeat_with_its_random_source() {
+        let repeat = |id: u64, by: f64| {
+            let mut source = Node::clone(&moved(&square(id + 1, 0.0)));
+            source.appearance.effects[0].params["moveH"] = by.into();
+            Node::new(NodeId(id), NodeKind::Repeat(crate::RepeatSpec::repeater(vec![Arc::new(source)], square(id + 2, 0.0))))
+        };
+        let art = marked_art(&[Arc::new(repeat(10, 10.0)), raise(repeat(20, 30.0)), square(3, 5.0)]);
+        assert_eq!(copies_among(&art, &Cell::new(0)), [(3, 1)]);
+    }
+
+    /// The copy of a blend whose spine turns its last key belongs to that blend, and not to one below it
+    /// that keeps the direction of its keys. A last key whose round corners are cut again as it is turned,
+    /// because a file stored a scale with it, belongs to that blend too.
+    #[test]
+    fn a_copy_belongs_to_the_blend_whose_spine_turns_its_keys() {
+        use crate::live::{BlendOrientation, BlendSpacing, BlendSpec};
+        let round = crate::LiveShape::Rectangle {
+            w: 10.0,
+            h: 10.0,
+            radii: [3.0; 4],
+            kinds: Default::default(),
+            radii_relative: false,
+            xf: craft_geom::Affine::new([2.0, 0.0, 0.0, 1.0, 40.0, 0.0]),
+        };
+        let blend = |id: u64, orientation: BlendOrientation, live: bool| {
+            let bent = [Point::new(5.0, 5.0), Point::new(25.0, -35.0), Point::new(45.0, 5.0)];
+            let spine = PathData::single(craft_geom::SubPath::polyline(&bent, false));
+            let spec = BlendSpec { spacing: BlendSpacing::Steps(1), orientation, spine: Some(spine), key_anchors: vec![0, 2], ..Default::default() };
+            let mut last = Node::clone(&square(id + 2, 40.0));
+            if live {
+                last = Node::path(last.id, round.to_path(), crate::Appearance::default());
+                if let NodeKind::Path { live, .. } = &mut last.kind {
+                    *live = Some(Box::new(round.clone()));
+                }
+            }
+            let keys = vec![moved(&square(id + 1, 0.0)), Arc::new(last)];
+            Node::new(NodeId(id), NodeKind::Blend { children: keys, spec: Box::new(spec) })
+        };
+        for live in [false, true] {
+            let turned = raise(blend(20, BlendOrientation::AlignToPath, live));
+            let members = [Arc::new(blend(10, BlendOrientation::AlignToPage, live)), turned, square(3, 5.0)];
+            let art = marked_art(&members);
+            let last = |n: &Node| n.children().unwrap().last().unwrap().path_data().unwrap().subpaths[0].clone();
+            let (key, copied) = (last(&members[1]), last(&art[3].children().unwrap()[1]));
+            assert!(copied.anchors[0].p.distance(key.anchors[0].p) > 1.0, "the copy holds the turned key");
+            let width = |of: &craft_geom::SubPath| of.anchors[0].p.distance(of.anchors[1].p);
+            assert_eq!((width(&copied) - width(&key)).abs() > 0.1, live, "the corners are cut again");
+            assert_eq!(copies_among(&art, &Cell::new(0)), [(3, 1)], "live shape: {live}");
+        }
+    }
+
+    /// A member whose effect holds an image as text has room for its copy.
+    #[test]
+    fn a_copy_belongs_to_a_member_whose_effect_holds_an_image() {
+        let mut glass = Node::clone(&square(1, 0.0));
+        let params = serde_json::json!({"textureImage": "A".repeat(MAX_COMPARED)});
+        glass.appearance.effects = vec![crate::Effect { id: "distort.glass".into(), params, visible: true }];
+        let used = Cell::new(0);
+        assert_eq!(copies_among(&marked_art(&[raise(glass), square(2, 5.0)]), &used), [(2, 0)]);
+        assert!(used.get() > MAX_COMPARED / 64, "{} steps count the text", used.get());
+    }
+
+    /// The expansion of `members` with their copies marked.
+    fn marked_art(members: &[Arc<Node>]) -> Vec<Arc<Node>> {
+        let _marks = MarkRaised::enter();
+        expand(members).into_iter().map(Arc::new).collect()
+    }
+
+    /// The copies that [`raised_runs`] finds in `art`, each with its member.
+    fn copies_among(art: &[Arc<Node>], compared: &Cell<usize>) -> Vec<(usize, usize)> {
+        raised_runs(art, compared).into_iter().flat_map(|r| r.copies).collect()
+    }
+
+    /// The copy of a live object belongs to no member once the options of that object, or the areas raised
+    /// inside it, are changed apart from the copy.
+    #[test]
+    fn a_copy_belongs_to_no_member_with_other_options() {
+        use crate::live::{BlendSpacing, BlendSpec, EnvelopeKind, WARP_NET};
+        type Change = fn(&mut Node);
+        let warp = EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: WARP_NET };
+        let envelope = NodeKind::Envelope {
+            content: vec![square(1, 0.0)],
+            kind: Box::new(warp),
+            fidelity: 50.0,
+            editing: false,
+            options: Default::default(),
+            frame: Box::new(craft_geom::Affine::IDENTITY),
+        };
+        let spec = BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() };
+        let blend = NodeKind::Blend { children: vec![square(1, 0.0), square(2, 40.0)], spec: Box::new(spec) };
+        let nested = NodeKind::Intertwine { children: vec![raise(Node::clone(&square(1, 0.0))), square(2, 5.0)] };
+        let cases: [(&str, NodeKind, Change); 3] = [
+            ("an envelope", envelope, |n| {
+                if let NodeKind::Envelope { kind, .. } = &mut n.kind
+                    && let EnvelopeKind::Warp { bend, .. } = &mut **kind
+                {
+                    *bend = 30.0;
+                }
+            }),
+            ("a blend", blend, |n| {
+                if let NodeKind::Blend { spec, .. } = &mut n.kind {
+                    spec.spacing = BlendSpacing::Steps(2);
+                }
+            }),
+            ("an Intertwine", nested, |n| {
+                let area = shapes::rectangle(Rect::new(0.0, 0.0, 90.0, 80.0));
+                Arc::make_mut(&mut n.children_mut().unwrap()[0]).extras_mut().intertwine = Some(Box::new(area));
+            }),
+        ];
+        for (what, kind, change) in cases {
+            let mut art = marked_art(&[raise(Node::new(NodeId(9), kind)), square(3, 5.0)]);
+            assert_eq!(copies_among(&art, &Cell::new(0)), [(2, 0)], "{what}");
+            change(Arc::make_mut(&mut art[0]));
+            assert!(copies_among(&art, &Cell::new(0)).is_empty(), "{what}, changed");
+        }
+    }
+
+    /// A blend of three squares, `steps` steps between each two. The middle one is at `middle` and moves at
+    /// random, so a raised copy is the group of the keys and steps.
+    fn blend(id: u64, middle: f64, steps: u32) -> Node {
+        let spec = crate::live::BlendSpec { spacing: crate::live::BlendSpacing::Steps(steps), ..Default::default() };
+        let keys = vec![square(id + 1, 0.0), moved(&square(id + 2, middle)), square(id + 3, 40.0)];
+        Node::new(NodeId(id), NodeKind::Blend { children: keys, spec: Box::new(spec) })
+    }
+
+    /// `n` with a Transform effect that moves it by a fixed distance.
+    fn shifted(mut n: Node) -> Node {
+        n.appearance.effects.push(crate::Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 7}), visible: true });
+        n
+    }
+
+    /// A blend with a key that moves at random is copied as the group of its keys and steps. The copy
+    /// belongs to the blend that draws all of them, and not to one below it that has only the same first
+    /// and last key. Values of the steps that differ by rounding do not matter.
+    #[test]
+    fn a_copy_belongs_to_the_blend_with_all_its_keys_and_steps() {
+        for (what, below) in [("another key", blend(10, 15.0, 2)), ("another number of steps", blend(10, 20.0, 1))] {
+            let mut art = marked_art(&[Arc::new(below), raise(blend(20, 20.0, 2)), square(3, 5.0)]);
+            let drawn = art[3].children().unwrap()[1].children().map_or(0, Vec::len);
+            assert_eq!(drawn, 7, "three keys and two steps between each two of them");
+            assert_eq!(copies_among(&art, &Cell::new(0)), [(3, 1)], "{what} below");
+            // Its member is gone. The keys tell where the steps do not.
+            art.remove(1);
+            let alone: &[(usize, usize)] = if what == "another key" { &[] } else { &[(2, 0)] };
+            assert_eq!(copies_among(&art, &Cell::new(0)), alone, "{what} alone");
+        }
+        let mut art = marked_art(&[raise(blend(20, 20.0, 2)), square(3, 5.0)]);
+        let group = Arc::make_mut(&mut Arc::make_mut(&mut art[2]).children_mut().unwrap()[1]);
+        Arc::make_mut(&mut group.children_mut().unwrap()[1]).opacity -= f32::EPSILON;
+        assert_eq!(copies_among(&art, &Cell::new(0)), [(2, 0)], "a step whose opacity is rounded");
+        let group = Arc::make_mut(&mut Arc::make_mut(&mut art[2]).children_mut().unwrap()[1]);
+        group.children_mut().unwrap().remove(1);
+        assert_eq!(copies_among(&art, &Cell::new(0)), [(2, 0)], "a copy without room for a step");
+    }
+
+    /// With too few steps left to compare all of a blend, its copy belongs to no member, and never to a
+    /// blend below it with the same first and last key. The count then tells that copies were refused.
+    #[test]
+    fn a_copy_of_a_blend_too_large_to_compare_belongs_to_no_other_blend() {
+        for (what, below) in [("another key", blend(10, 15.0, 2)), ("fewer steps", blend(10, 20.0, 1)), ("more steps", blend(10, 20.0, 9))] {
+            let art = marked_art(&[Arc::new(below), raise(blend(20, 20.0, 2)), square(3, 5.0)]);
+            for left in 0..2000 {
+                let compared = Cell::new(MAX_COMPARED - left);
+                let found = copies_among(&art, &compared);
+                let expected: &[(usize, usize)] = if compared.get() == usize::MAX { &[] } else { &[(3, 1)] };
+                assert_eq!(found, expected, "{what} below, {left} steps left");
+            }
+            assert_eq!(copies_among(&art, &Cell::new(MAX_COMPARED)), [], "{what} below, no steps left");
+            assert_eq!(copies_among(&art, &Cell::new(MAX_COMPARED - 100_000)), [(3, 1)], "{what} below, enough steps left");
+        }
+    }
+
+    /// The copy of a blend that is too large to compare refuses the copies of the other members too, so
+    /// that none of them is raised over that blend. It is not taken for the copy of a blend or a group that
+    /// differs from it in an effect alone.
+    #[test]
+    fn a_blend_too_large_to_compare_refuses_the_copies_of_all_members() {
+        // The random part of no move is none, so blends with other ids draw the same.
+        let unmoved = |mut n: Node| {
+            Arc::make_mut(&mut n.children_mut().unwrap()[1]).appearance.effects[0].params["moveH"] = serde_json::json!(0);
+            n
+        };
+        let beside_a_square = marked_art(&[raise(blend(10, 20.0, 1000)), raise(Node::clone(&square(20, 3.0))), square(30, 5.0)]);
+        let beside_a_blend = marked_art(&[raise(shifted(unmoved(blend(10, 20.0, 2)))), raise(unmoved(blend(20, 20.0, 2))), square(30, 5.0)]);
+        assert!(matches!(beside_a_blend[4].children().unwrap()[1].kind, NodeKind::Group { .. }), "the copy holds the keys and steps");
+        // The blend has another effect than its copy, and so has a group of the same objects above it.
+        let mut beside_a_group = marked_art(&[raise(blend(10, 20.0, 2)), square(30, 5.0)]);
+        let group = shifted(Node::clone(&beside_a_group[2].children().unwrap()[1]));
+        let changed = shifted(Node::clone(&beside_a_group[0]));
+        beside_a_group.splice(..1, [Arc::new(changed), Arc::new(group)]);
+        let both = [(3, 0), (4, 1)];
+        let cases = [
+            ("a square", &beside_a_square, &both[..]),
+            ("a blend with an effect", &beside_a_blend, &both[..]),
+            ("a group", &beside_a_group, &both[..1]),
+        ];
+        for (what, art, all) in cases {
+            assert_eq!(copies_among(art, &Cell::new(0)), all, "beside {what}");
+            for left in 0..2000 {
+                let compared = Cell::new(MAX_COMPARED - left);
+                let found = copies_among(art, &compared);
+                let expected = if compared.get() == usize::MAX { &all[..0] } else { all };
+                assert_eq!(found, expected, "beside {what}, {left} steps left");
+            }
+        }
+        let compared = Cell::new(MAX_COMPARED - 2000);
+        assert_eq!(copies_among(&beside_a_square, &compared), []);
+        assert_eq!(compared.get(), usize::MAX, "the caller is told");
+    }
+
+    /// A blend along a path that is too large to compare does not keep the copy of a group from its member,
+    /// which has other effects by now, when the ends of the group have another size or opacity than those of
+    /// the blend, or are groups where those are paths or the other way around. The blend's own effects do not
+    /// matter. With the same ends in another place the copy could be that of the blend.
+    #[test]
+    fn a_blend_too_large_to_compare_leaves_a_group_its_copy() {
+        let end = |id: u64, x: f64, (width, opacity, grouped): (f64, f32, bool)| {
+            let mut n = Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + width, 10.0)), crate::Appearance::default());
+            n.opacity = opacity;
+            Arc::new(if grouped { Node::group(NodeId(id + 10), vec![Arc::new(n)]) } else { n })
+        };
+        let plain = (10.0, 1.0, false);
+        for (what, key, member, refused) in [
+            ("size", plain, (20.0, 1.0, false), false),
+            ("opacity", plain, (10.0, 0.5, false), false),
+            ("kind", plain, (10.0, 1.0, true), false),
+            ("kind of key", (10.0, 1.0, true), plain, false),
+            ("place", plain, plain, true),
+        ] {
+            let mut large = shifted(blend(50, 20.0, 1000));
+            if let NodeKind::Blend { children, spec } = &mut large.kind {
+                spec.orientation = crate::live::BlendOrientation::AlignToPath;
+                *children = vec![end(51, 0.0, key), end(52, 40.0, key)];
+            }
+            let group = Node::group(NodeId(20), vec![end(21, 3.0, member), end(22, 60.0, member)]);
+            let mut art = marked_art(&[Arc::new(large), raise(group), square(30, 5.0)]);
+            art[1] = Arc::new(shifted(Node::clone(&art[1])));
+            assert_eq!(copies_among(&art, &Cell::new(0)), [(3, 1)], "another {what}, enough steps left");
+            let compared = Cell::new(MAX_COMPARED - 2000);
+            let expected: &[(usize, usize)] = if refused { &[] } else { &[(3, 1)] };
+            assert_eq!(copies_among(&art, &compared), expected, "another {what}");
+            assert_eq!(compared.get() == usize::MAX, refused, "another {what}");
+        }
+    }
+
+    /// The copy of a symbol instance belongs to the member with its own changes to the symbol's art, and
+    /// not to a plain instance below it. The copy of a group belongs to the one with as many fills below
+    /// its contents.
+    #[test]
+    fn a_copy_belongs_to_the_member_with_its_settings() {
+        use vectorcraft_color::{Color, Paint};
+        type Change = fn(&mut Node);
+        let blue = || Paint::solid(Color::rgb(0.0, 0.0, 1.0));
+        let instance = |id: u64| Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: "S".into(), xf: craft_geom::Affine::IDENTITY });
+        let filled = |id: u64| {
+            let mut n = Node::group(NodeId(id), vec![square(id + 1, 0.0)]);
+            n.appearance.items = vec![AppearanceItem::Fill(crate::FillLayer::new(blue()))];
+            n
+        };
+        let recolor: Change = |n| {
+            let fill = Some(Paint::solid(Color::rgb(1.0, 0.0, 0.0)));
+            n.extras_mut().symbol_overrides = vec![crate::SymbolOverride { fill, ..Default::default() }];
+        };
+        let multiplied = |id: u64| {
+            let mut child = Node::clone(&square(id + 1, 0.0));
+            child.blend = vectorcraft_color::BlendMode::Multiply;
+            Node::group(NodeId(id), vec![Arc::new(child)])
+        };
+        let cases: [(&str, [Node; 2], Change); 6] = [
+            ("isolated blending", [multiplied(10), multiplied(20)], |n| n.isolate = true),
+            ("a perspective", [instance(10), instance(20)], |n| {
+                let projection = Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.01, 0.0, 1.0]);
+                n.extras_mut().perspective = Some(Box::new(crate::PerspectiveAttachment { projection, ..Default::default() }));
+            }),
+            ("a recolored object", [instance(10), instance(20)], recolor),
+            ("a stroke scale", [instance(10), instance(20)], |n| n.extras_mut().art_stroke_scale = Some(2.0)),
+            ("a Repeater color", [instance(10), instance(20)], |n| {
+                n.extras_mut().repeater_color = Some(Box::new(Paint::solid(Color::rgb(1.0, 0.0, 0.0))));
+            }),
+            ("a fill below the contents", [filled(10), filled(20)], |n| n.appearance.set_contents_at(1)),
+        ];
+        for (what, [below, mut member], change) in cases {
+            change(&mut member);
+            let art = marked_art(&[Arc::new(below), raise(member), square(3, 5.0)]);
+            assert_eq!(copies_among(&art, &Cell::new(0)), [(3, 1)], "{what}");
+        }
+    }
+
+    /// The copy of a compound shape belongs to the member that combines the same paths by the same modes,
+    /// and not to one below it with another area. The mode of its rearmost member does not count, nor do the
+    /// modes of the members of a plain group.
+    #[test]
+    fn a_copy_belongs_to_the_compound_shape_with_its_modes() {
+        use crate::ShapeMode::{self, Add, Subtract};
+        let shape = |id: u64, compound: bool, mode: ShapeMode| {
+            let mut front = Node::clone(&square(id + 1, 5.0));
+            front.extras_mut().shape_mode = mode;
+            let mut n = Node::group(NodeId(id), vec![square(id + 2, 0.0), Arc::new(front)]);
+            n.extras_mut().compound_shape = compound;
+            n
+        };
+        for (what, below) in [("a union", shape(10, true, Add)), ("a plain group", shape(10, false, Subtract))] {
+            let art = marked_art(&[Arc::new(below), raise(shape(20, true, Subtract)), square(3, 5.0)]);
+            assert_eq!(copies_among(&art, &Cell::new(0)), [(3, 1)], "{what} below the subtraction");
+        }
+        for (what, compound, changed) in [("the rearmost member", true, 0), ("a member of a plain group", false, 1)] {
+            let mut art = marked_art(&[raise(shape(20, compound, Subtract)), square(3, 5.0)]);
+            let member = &mut Arc::make_mut(&mut art[0]).children_mut().unwrap()[changed];
+            Arc::make_mut(member).extras_mut().shape_mode = ShapeMode::Intersect;
+            assert_eq!(copies_among(&art, &Cell::new(0)), [(2, 0)], "{what} in another mode");
+        }
+    }
+
+    /// Members that differ only in their last anchor are told apart by every anchor before it, and each of
+    /// those counts. Past the limit no copy is found, also in the lists looked at next with that count.
+    #[test]
+    fn comparing_copies_with_large_members_counts_their_anchors() {
+        const MEMBERS: usize = 100;
+        const ANCHORS: usize = 100;
+        let member = |id: usize| {
+            let last = Point::new(0.0, 10.0 + id as f64);
+            let points = (1..ANCHORS).map(|i| Point::new(i as f64, 0.0)).chain([last]);
+            let path = PathData { subpaths: vec![craft_geom::SubPath { anchors: points.map(Anchor::corner).collect(), closed: true }] };
+            Node::path(NodeId(id as u64 + 1), path, crate::Appearance::default())
+        };
+        let art = |copies: usize| {
+            let mut members: Vec<Node> = (0..MEMBERS).map(member).collect();
+            members[0].extras_mut().intertwine_tiers = vec![shapes::rectangle(Rect::new(0.0, 0.0, 90.0, 90.0)); copies];
+            marked_art(&members.into_iter().map(Arc::new).collect::<Vec<_>>())
+        };
+        // The first copy finds the rearmost member at once. The others look at all the members above it first.
+        let least = |copies: usize| (copies - 1) * (MEMBERS - 1) * ANCHORS;
+        let used = Cell::new(0);
+        assert_eq!(copies_among(&art(10), &used), (0..10).map(|k| (MEMBERS + k, 0)).collect::<Vec<_>>());
+        assert!((least(10)..2 * least(10)).contains(&used.get()), "{} steps, at least {}", used.get(), least(10));
+        assert!(least(500) > MAX_COMPARED && 500 * MEMBERS < MAX_COMPARED / 4);
+        assert!(copies_among(&art(500), &used).is_empty());
+        let small = marked_art(&[raise(Node::clone(&square(1, 0.0))), square(2, 5.0)]);
+        assert!(copies_among(&small, &used).is_empty(), "nothing is left of the count");
+        assert_eq!(copies_among(&small, &Cell::new(0)), [(2, 0)]);
     }
 
     #[test]

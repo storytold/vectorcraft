@@ -218,6 +218,8 @@ pub(super) fn panel(app: &VectorcraftApp, ctx: &Context, id: &str) -> u64 {
                 }),
                 panels::layers::by_xml_id(app),
                 vectorcraft_render::effects::stroke::trim_key(),
+                // The Opacity control shows and sets the opacity of picked gradient mesh points.
+                panels::layers::opacity_points(app),
             ),
         ),
         "docInfo" => generation(ctx, id, (ui.doc_info.selection_only, ui.doc_info.category.clone())),
@@ -390,7 +392,7 @@ pub(crate) fn transform(app: &VectorcraftApp) -> impl PartialEq + Send + Sync + 
         app.ui.screen_mode,
         panels::part_hidden(app, "xf-hide-options"),
         prefs.use_registration_point_for_symbol,
-        prefs.constrain_proportions,
+        (prefs.constrain_proportions, prefs.transform_unit_steps),
         prefs.transform_panel_patterns.clone(),
         prefs.transform_pattern_tiles,
         (prefs.scale_corners, prefs.scale_strokes, prefs.show_on_shape_creation),

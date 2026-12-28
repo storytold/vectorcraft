@@ -25,6 +25,8 @@ log = { workspace = true }
 # from one; the index and the check build on every target. Natively it brings its store and HTTP
 # client too, already in every app through vectorcraft-engine.
 craft-font-store = { workspace = true }
+# The characters of a font whose only character table is a Mac Roman one.
+craft-font-cmap = { workspace = true }
 thiserror = { workspace = true }
 # Font subsets for embedding (SVG @font-face); MIT OR Apache-2.0, already used by the PDF writer
 # (which turns on `variable-fonts` too: named instances of variable fonts are instanced).
@@ -52,8 +54,9 @@ vello_cpu = { workspace = true }
 # glyphs it drew) and a small variable font for tests (`test_fonts`; no font file is committed).
 # MIT OR Apache-2.0, already in the build through subsetter.
 write-fonts = "0.48"
-# The craft-fonts face types of the tables `build.rs` writes (`CRAFT_FONTS`, and `SERVED_FONTS` on the web).
-craft-fonts-build = { workspace = true }
+# The face types of the tables `build.rs` writes (`PACKED_FONTS`, and `SERVED_FONTS` on the web), and unpacking the
+# faces it stores deflated.
+craft-fonts-build = { workspace = true, features = ["packed"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 # Memory-maps the files of the font folder installed beside the program (`font_folder.rs`) through
@@ -65,8 +68,8 @@ fontique = { version = "0.11.1", default-features = false, features = ["std"] }
 rustix = { workspace = true, features = ["std", "fs"] }
 
 [build-dependencies]
-# Embeds the craft-fonts faces (`Embed::write`) and, for the web, writes the served ones (`Embed::serve`).
-craft-fonts-build = { workspace = true }
+# Embeds the craft-fonts faces deflated (`Embed::pack`) and, for the web, writes the served ones (`Embed::serve`).
+craft-fonts-build = { workspace = true, features = ["packed"] }
 # Cut the web's face for the language names from the Chinese one (`build/language_names.rs`). Both
 # MIT OR Apache-2.0 and already in Cargo.lock (the engine's outlines, and the subsets above).
 subsetter = { version = "0.2", default-features = false }

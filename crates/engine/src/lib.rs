@@ -9,7 +9,7 @@
 
 use vectorcraft_font::{
     components as font_components, design as font_design, feature_io as font_feature_io, formats as font_formats, kerning as font_kerning,
-    metadata as font_metadata, opentype as font_opentype, spacing as font_spacing,
+    metadata as font_metadata, opentype as font_opentype, spacing as font_spacing, vertical as font_vertical,
 };
 
 pub mod cmd;
@@ -58,7 +58,8 @@ pub use cmd::gradient::{GradientEditPaints, GradientSelections, StopOwner};
 pub use cmd::graph::{GraphTypeSubject, calculated_axes as graph_calculated_axes, graph_type_subject, has_graph_selection};
 pub use cmd::params::{check_keys, check_params};
 pub use cmd::pathops::{
-    HAIRLINE_SLIVER_WIDTH, HAIRLINE_SLIVER_WIDTH_RANGE, LOBE_FALLBACK_WARNING, TRIM_PARAM_COMMANDS, auto_simplify_level, can_outline_stroke,
+    HAIRLINE_SLIVER_WIDTH, HAIRLINE_SLIVER_WIDTH_RANGE, LOBE_FALLBACK_WARNING, TRIM_PARAM_COMMANDS, auto_simplify_level, auto_smooth_level,
+    can_outline_stroke,
 };
 pub use cmd::rasterfx::{export_pdf, flatten_raster_effects, flatten_raster_effects_for_print};
 pub use cmd::select::{path_fingerprint, storable_selection, stored_path_params, stored_path_step};
@@ -680,9 +681,13 @@ pub struct Session {
     /// an interaction opened since ([`Session::tool_drag_ended`]).
     pub(crate) tool_drag: Option<u64>,
     /// The tool closed its drag while the press goes on, so a drag the same press starts over does not
-    /// join an interaction opened since. Cleared when that drag opens its own interaction and when the
-    /// press ends.
+    /// join an interaction opened since. Also set when the drag ends in a caller's interaction it joined, which
+    /// stays open ([`Session::leave_joined_interaction`]). Cleared when that drag opens its own interaction and when
+    /// the press ends.
     pub(crate) ended_gesture: bool,
+    /// The documents the press under way found, while it names points or segments by number and has not begun its drag
+    /// ([`Session::drop_renumbered_press`]).
+    pub(crate) pressed_art_in: Option<tooling::PressDocuments>,
     /// The press under way, from its press to its release, also after a move that shows the button
     /// was let go elsewhere ([`Self::pointer_held`] is false from there on).
     pub(crate) press_drag: Option<tooling::PressDrag>,
@@ -769,10 +774,13 @@ pub(crate) fn adding_fonts() -> std::sync::MutexGuard<'static, ()> {
 /// Whether the tests that run every command with `{}` run command `id`. `plugin.clearCache` is
 /// left out: without an id it empties the cache of every plug-in installed in the process, which
 /// includes the caches that the plug-in storage tests check while they run.
-/// `tests/plugin_clear_cache.rs` runs it with `{}` in a test binary of its own.
+/// `tests/plugin_clear_cache.rs` runs it with `{}` in a test binary of its own. So is
+/// `text.rescanFonts`: a document of any session in the process gets a new revision when its type is
+/// next measured after it, and the tests that run beside it compare revisions. Tests of its own run
+/// it with `{}`, each in a process of its own.
 #[cfg(test)]
 pub(crate) fn runs_with_empty_params(id: &str) -> bool {
-    id != "plugin.clearCache"
+    !["plugin.clearCache", "text.rescanFonts"].contains(&id)
 }
 
 #[cfg(test)]
@@ -809,6 +817,7 @@ pub(crate) use interaction::{HeldInteraction, PreviewCopies};
 pub use interaction::{Interaction, LastTransform, UndoGroup, UndoScope};
 pub use prefs::{
     CONVERT_TO_ARTBOARDS_OFFSET_RANGE, ConfinedFolder, DrawMode, KEY_HOLD_DELAY, KEY_HOLD_DELAY_RANGE, PluginBudget, Prefs, ScriptPreference,
+    UnreadPreference,
 };
 pub use sanity::TOO_DEEP;
 pub(crate) use sanity::{deselect_hidden, is_guide_path};

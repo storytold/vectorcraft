@@ -14,7 +14,6 @@
 //! the image's size is capped before its pixels are allocated.
 
 use std::borrow::Cow;
-use std::io::Read;
 
 use craft_geom::{Anchor, AnchorKind, PathData, Point, SubPath};
 use vectorcraft_color::{
@@ -23,6 +22,8 @@ use vectorcraft_color::{
 };
 use vectorcraft_doc::cmyk::{MAX_ICC, TooLarge, copied, icc_color_space, reserved, valid_icc, zeroed};
 use vectorcraft_doc::separated::{InkPlate, MAX_NAME, Separated};
+
+use super::psdsource::{Part, PsdSource, Scan};
 
 /// Why the profile of an RGB or a CMYK image can't be used.
 pub const NOT_RGB: &str = "it is damaged or isn't a profile of RGB colors";
@@ -62,9 +63,9 @@ pub fn is_psd(bytes: &[u8]) -> bool {
 pub const MULTICHANNEL_NOTE: &str =
     "the spot channels of this Multichannel file came in printed together as one RGB image, without plates of their own";
 
-/// Is the PSD or PSB file `bytes` in Multichannel mode?
-pub(super) fn is_multichannel(bytes: &[u8]) -> bool {
-    is_psd(bytes) && bytes.get(24..26) == Some(&[0, 7])
+/// Is a PSD or PSB file in Multichannel mode?
+pub(super) fn is_multichannel(file: &PsdSource<'_>) -> bool {
+    file.header().is_ok_and(|h| h.mode == Mode::Multichannel)
 }
 
 /// Is `bytes` a PSB, Photoshop's large document format?
@@ -126,7 +127,7 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// The fixed-size header and the sections before the image data.
+/// The fixed-size header and the sections after it.
 pub(super) struct Header<'a> {
     pub(super) psb: bool,
     channels: usize,
@@ -135,17 +136,21 @@ pub(super) struct Header<'a> {
     pub(super) depth: u16,
     pub(super) mode: Mode,
     /// Colour mode data: an indexed image's palette (256 reds, then greens, then blues).
-    palette: &'a [u8],
+    palette: Cow<'a, [u8]>,
     /// The image resources.
-    pub(super) resources: &'a [u8],
-    /// The layer and mask information.
-    pub(super) layers: &'a [u8],
+    pub(super) resources: Cow<'a, [u8]>,
+    /// The merged image: its compression method, then its channels.
+    merged: Part<'a>,
+    /// What the layer and mask information gives about the layers.
+    blocks: LayerBlocks<'a>,
 }
 
-pub(super) fn header<'a>(r: &mut Reader<'a>) -> Result<Header<'a>, String> {
-    if !is_psd(r.b) {
+/// The header of `file`, which starts with `head`.
+pub(super) fn header<'a>(head: &[u8], file: &Part<'a>) -> Result<Header<'a>, String> {
+    if !is_psd(head) {
         return Err("not a PSD file".into());
     }
+    let mut r = file.scan();
     r.take(4)?;
     let psb = r.u16()? == 2;
     r.take(6)?;
@@ -185,22 +190,76 @@ pub(super) fn header<'a>(r: &mut Reader<'a>) -> Result<Header<'a>, String> {
     let resources = r.section(false)?;
     let layers = r.section(psb)?;
     // Multichannel mode has no layers and no transparency: the merged image is all of the document.
-    let layers = if mode == Mode::Multichannel { &[] } else { layers };
-    let h = Header { psb, channels, width, height, depth, mode, palette, resources, layers };
+    let layers = if mode == Mode::Multichannel { layers.sub(0, 0)? } else { layers };
+    let palette = palette.sub(0, palette.len().min(PALETTE))?;
+    let (palette, resources) = (palette.bytes()?, held_resources(&resources)?);
+    let blocks = LayerBlocks::read(&layers, psb);
+    let h = Header { psb, channels, width, height, depth, mode, palette, resources, merged: r.rest(), blocks };
     if channels > MAX_CHANNELS && !merged_alpha(&h) {
         return Err(DAMAGED.into());
     }
     Ok(h)
 }
 
+/// The bytes of a palette of 256 colors.
+const PALETTE: u64 = 768;
+
+/// The ids of the image resources that are read, besides the paths (2000 to 2999).
+const READ_RESOURCES: [u16; 10] = [1005, 1006, 1007, 1039, 1045, 1050, CHANNEL_IDS, 1065, ALTERNATE_SPOT_COLORS, 1077];
+
+/// The most bytes of a block that are held whether it is read or not.
+const HELD_BLOCK: u64 = 64 << 10;
+
+/// The image resources `all`. Of more than 1 MiB on disk, the blocks of over [`HELD_BLOCK`] that are
+/// never read, such as metadata, stay there: they are held as blocks without data.
+fn held_resources<'a>(all: &Part<'a>) -> Result<Cow<'a, [u8]>, String> {
+    if !all.is_on_disk() || all.len() <= 1 << 20 {
+        return all.bytes();
+    }
+    let mut held = Vec::new();
+    let mut r = all.scan();
+    while r.rest().len() > 0 {
+        let from = r.rest();
+        let Ok((id, head, data)) = resource_place(&mut r) else {
+            // A block that is cut short is the last one, and stays cut short.
+            from.sub(0, from.len().min(HELD_BLOCK))?.append_to(&mut held)?;
+            break;
+        };
+        if data > HELD_BLOCK && !READ_RESOURCES.contains(&id) && !(2000..=2999).contains(&id) {
+            // The head ends with the length of the data.
+            from.sub(0, head - 4)?.append_to(&mut held)?;
+            held.try_reserve(4).map_err(|_| TooLarge::MESSAGE)?;
+            held.extend_from_slice(&[0; 4]);
+        } else {
+            from.sub(0, from.len() - r.rest().len())?.append_to(&mut held)?;
+        }
+    }
+    Ok(Cow::Owned(held))
+}
+
+/// Moves `r` past the image resource block it starts with, as [`block`] reads it → its id, the length
+/// of what is before its data and that of its data.
+fn resource_place(r: &mut Scan<'_>) -> Result<(u16, u64, u64), String> {
+    let all = r.rest().len();
+    r.take(4)?;
+    let id = r.u16()?;
+    let name = u64::from(r.u8()?);
+    r.skip(name + (name + 1) % 2);
+    let data = u64::from(r.u32()?);
+    let head = all - r.rest().len();
+    r.part(data)?;
+    r.skip(data % 2);
+    Ok((id, head, data))
+}
+
 /// The size of a Photoshop document, from its header.
-pub(super) fn size(bytes: &[u8]) -> Option<(u32, u32)> {
-    header(&mut Reader::new(bytes)).ok().map(|h| (h.width, h.height))
+pub(super) fn size<'a>(file: impl Into<PsdSource<'a>>) -> Option<(u32, u32)> {
+    file.into().header().ok().map(|h| (h.width, h.height))
 }
 
 /// Whether a Photoshop document's merged image is black-and-white or gray, or has a palette of grays.
-pub(super) fn is_gray(bytes: &[u8]) -> bool {
-    header(&mut Reader::new(bytes)).is_ok_and(|h| match h.mode {
+pub(super) fn is_gray<'a>(file: impl Into<PsdSource<'a>>) -> bool {
+    file.into().header().is_ok_and(|h| match h.mode {
         Mode::Bitmap | Mode::Gray => true,
         Mode::Indexed => h.palette.get(..768).is_some_and(|p| p[..256] == p[256..512] && p[256..512] == p[512..]),
         Mode::Rgb | Mode::Cmyk | Mode::Lab | Mode::Multichannel => false,
@@ -209,17 +268,17 @@ pub(super) fn is_gray(bytes: &[u8]) -> bool {
 
 /// Whether a Photoshop document stores its merged image as 8- or 16-bit RGB samples or in a palette
 /// of RGB colors, with no ICC profile that can be used for them ([`samples_profile`]).
-pub fn untagged_rgb(bytes: &[u8]) -> bool {
+pub fn untagged_rgb<'a>(file: impl Into<PsdSource<'a>>) -> bool {
     let untagged = |h: &Header<'_>| !matches!(samples_profile(h), Ok(Some(_)));
-    header(&mut Reader::new(bytes)).is_ok_and(|h| matches!(h.mode, Mode::Rgb | Mode::Indexed) && h.depth != 32 && untagged(&h))
+    file.into().header().is_ok_and(|h| matches!(h.mode, Mode::Rgb | Mode::Indexed) && h.depth != 32 && untagged(h))
 }
 
 /// The resolution a Photoshop document declares (pixels per inch, across and down), from its
 /// ResolutionInfo resource (1005).
-pub fn resolution(bytes: &[u8]) -> Option<(f64, f64)> {
-    let mut r = Reader::new(bytes);
-    let h = header(&mut r).ok()?;
-    let (_, _, data) = resources(h.resources, false).find(|(id, _, _)| *id == 0x03ed)?;
+pub fn resolution<'a>(file: impl Into<PsdSource<'a>>) -> Option<(f64, f64)> {
+    let file = file.into();
+    let h = file.header().ok()?;
+    let (_, _, data) = resources(&h.resources, false).find(|(id, _, _)| *id == 0x03ed)?;
     let mut d = Reader::new(data);
     // Fixed 16.16 values, each with its unit (1: per inch, 2: per centimetre) and the unit the
     // size is shown in.
@@ -332,7 +391,10 @@ pub(super) fn tiff_layer_transparency(
     let canvas_bytes = (u64::from(width) * u64::from(height)).saturating_mul(7);
     let resources_bytes = image_resources.map_or(0, |blocks| blocks.len() as u64);
     let used = canvas_bytes.saturating_add(resources_bytes).saturating_add((layers.len() as u64).saturating_mul(32));
-    if layers.len() > 16 << 20 || used > allowance || image_resources.is_some_and(|blocks| tiff_named_clip(blocks) != Some(false)) {
+    if layers.len() > vectorcraft_doc::tiff_parts::MAX_LAYER_DATA
+        || used > allowance
+        || image_resources.is_some_and(|blocks| tiff_named_clip(blocks) != Some(false))
+    {
         return None;
     }
     let (source, _) = ImageSourceData::from_bytes(layers).ok()?;
@@ -389,14 +451,14 @@ pub(super) fn tiff_layer_transparency(
 /// has no anchors or more records than [`craft_geom::path::MAX_READ_ANCHORS`]. Saved paths
 /// use the even-odd rule. A path whose initial fill record says the fill starts with all pixels
 /// begins with a subpath around the whole image, so its subpaths cut holes in it.
-pub fn clipping_path(bytes: &[u8]) -> Option<PathData> {
-    let mut r = Reader::new(bytes);
-    let h = header(&mut r).ok()?;
-    let (_, _, named) = resources(h.resources, true).find(|(id, _, _)| *id == CLIPPING_PATH_NAME)?;
+pub fn clipping_path<'a>(file: impl Into<PsdSource<'a>>) -> Option<PathData> {
+    let file = file.into();
+    let h = file.header().ok()?;
+    let (_, _, named) = resources(&h.resources, true).find(|(id, _, _)| *id == CLIPPING_PATH_NAME)?;
     // A Pascal string, then the flatness and a fill rule, which the specification says is ignored.
     let len = usize::from(*named.first()?);
     let name = named.get(1..1 + len)?;
-    let (_, _, data) = resources(h.resources, true).find(|(id, n, _)| SAVED_PATHS.contains(id) && *n == name)?;
+    let (_, _, data) = resources(&h.resources, true).find(|(id, n, _)| SAVED_PATHS.contains(id) && *n == name)?;
     // A path of more records than a document may hold anchors is left out before it is built.
     if data.len() / PATH_RECORD > craft_geom::path::MAX_READ_ANCHORS {
         return None;
@@ -463,40 +525,84 @@ fn merged_alpha(h: &Header<'_>) -> bool {
         return false;
     }
     let source = layer_source(h);
-    let mut blocks = global_blocks(h.layers, h.psb);
-    if source.as_ref().is_some_and(|s| s.transparent)
-        || blocks.any(|(key, _)| craft_psd::TaggedBlock::new(key, vec![]).is_merged_transparency_marker())
-    {
+    if source.as_ref().is_some_and(|s| s.transparent) || h.blocks.merged_transparency {
         return true;
     }
-    source.is_some_and(|s| s.in_block && layer_count(s.info) != 0) && {
+    source.is_some_and(|s| s.in_block && s.info.count != 0) && {
         let names = alpha_channel_names(h);
         names.len() == extra && names.first().is_some_and(|name| name == "Transparency")
     }
 }
 
-/// The layer count at the start of a layer info, as stored: negative when the merged image has
-/// transparency. 0 when the layer info is too short to hold one.
-fn layer_count(info: &[u8]) -> i16 {
-    info.first_chunk().map_or(0, |&count| i16::from_be_bytes(count))
+/// A layer info: the layer count, the layer records and their channels.
+#[derive(Clone)]
+struct LayerInfo<'a> {
+    data: Part<'a>,
+    /// The layer count, as stored: negative when the merged image has transparency. 0 when the layer
+    /// info is too short to hold one.
+    count: i16,
 }
 
-/// Does this layer info hold layers? One of just a count says only whether the merged image has
+impl<'a> LayerInfo<'a> {
+    fn new(data: Part<'a>) -> Self {
+        Self { count: data.split_u16().map_or(0, |(count, _)| count as i16), data }
+    }
+
+    /// Does it hold layers? One of just a count says only whether the merged image has transparency.
+    fn holds_layers(&self) -> bool {
+        self.data.len() > 2 && self.count != 0
+    }
+}
+
+/// Where the layer and mask information may keep the layers: the layer info it starts with, the first
+/// of each kind in the tagged blocks at its end, and whether those say the merged image has
 /// transparency.
-fn holds_layers(info: &[u8]) -> bool {
-    info.len() > 2 && layer_count(info) != 0
+#[derive(Default)]
+struct LayerBlocks<'a> {
+    /// The layer info at the start; `None` when it is cut short.
+    section: Option<LayerInfo<'a>>,
+    lr16: Option<LayerInfo<'a>>,
+    lr32: Option<LayerInfo<'a>>,
+    layr: Option<LayerInfo<'a>>,
+    /// The first of `Lr16` and `Lr32`.
+    deep: Option<LayerInfo<'a>>,
+    /// One of them is a merged transparency tag.
+    merged_transparency: bool,
+}
+
+impl<'a> LayerBlocks<'a> {
+    /// Those of the layer and mask information `layers`.
+    fn read(layers: &Part<'a>, psb: bool) -> Self {
+        let mut found = Self { section: layers.scan().section(psb).ok().map(LayerInfo::new), ..Self::default() };
+        for (key, data) in global_blocks(layers, psb) {
+            found.merged_transparency |= craft_psd::TaggedBlock::new(key, vec![]).is_merged_transparency_marker();
+            let kept = match &key {
+                b"Lr16" => &mut found.lr16,
+                b"Lr32" => &mut found.lr32,
+                b"Layr" => &mut found.layr,
+                _ => continue,
+            };
+            if kept.is_none() {
+                let info = kept.insert(LayerInfo::new(data)).clone();
+                if &key != b"Layr" {
+                    found.deep.get_or_insert(info);
+                }
+            }
+        }
+        found
+    }
 }
 
 /// The layer info in use ([`layer_source`]).
 struct LayerSource<'a> {
-    info: &'a [u8],
+    info: LayerInfo<'a>,
     /// It is in a tagged block.
     in_block: bool,
     /// Its count is negative, or that of one before it in the order, which holds just the count.
     transparent: bool,
 }
 
-/// The layer info in use. It is the first of these that [`holds_layers`]:
+/// The layer info in use. It is the first of these that [`LayerInfo::holds_layers`]:
 ///
 /// 1. the first `Lr16` block of a 16-bit document or `Lr32` block of a 32-bit one,
 /// 2. the first part of the layer and mask information,
@@ -507,19 +613,21 @@ struct LayerSource<'a> {
 /// others whose count isn't 0. A block with damaged records is still the one in use, as `craft_psd`
 /// reads it: the layer info beside it may hold stand-in layers of another depth.
 fn layer_source<'a>(h: &Header<'a>) -> Option<LayerSource<'a>> {
-    let section = Reader::new(h.layers).section(h.psb).ok()?;
-    let first = |wanted: fn(&[u8; 4]) -> bool| global_blocks(h.layers, h.psb).find_map(|(key, data)| wanted(&key).then_some((data, true)));
+    /// The place of the section's own layer info in the order.
+    const SECTION: usize = 1;
+    let section = h.blocks.section.as_ref()?;
+    let blocks = &h.blocks;
     let of_depth = match h.depth {
-        16 => first(|key| key == b"Lr16"),
-        32 => first(|key| key == b"Lr32"),
+        16 => blocks.lr16.as_ref(),
+        32 => blocks.lr32.as_ref(),
         _ => None,
     };
-    let sources = [of_depth, Some((section, false)), first(|key| key == b"Layr"), first(|key| matches!(key, b"Lr16" | b"Lr32"))];
-    let first = |wanted: fn(&[u8]) -> bool| sources.iter().position(|source| source.is_some_and(|(info, _)| wanted(info)));
-    let at = first(holds_layers).or(of_depth.map(|_| 0)).or_else(|| first(|info| layer_count(info) != 0))?;
-    let (info, in_block) = sources.get(at).copied().flatten()?;
-    let transparent = sources.iter().take(at + 1).flatten().any(|(info, _)| layer_count(info) < 0);
-    Some(LayerSource { info, in_block, transparent })
+    let sources = [of_depth, Some(section), blocks.layr.as_ref(), blocks.deep.as_ref()];
+    let first = |wanted: fn(&LayerInfo<'_>) -> bool| sources.iter().position(|source| source.is_some_and(wanted));
+    let at = first(|info| info.holds_layers()).or(of_depth.map(|_| 0)).or_else(|| first(|info| info.count != 0))?;
+    let info = sources.get(at).copied().flatten()?.clone();
+    let transparent = sources.iter().take(at + 1).flatten().any(|info| info.count < 0);
+    Some(LayerSource { info, in_block: at != SECTION, transparent })
 }
 
 /// The names the image resources give the channels after the color ones, as `craft_psd` reads them.
@@ -528,7 +636,7 @@ fn alpha_channel_names(h: &Header<'_>) -> Vec<String> {
     // Far more than the names of every channel take: a longer resource gives no names.
     const MAX_NAMES: usize = 1 << 16;
     // The Unicode names, or the Pascal strings of a file without them.
-    let names = [1045, 1006].into_iter().find_map(|id| Some((id, resource(h.resources, id).ok()??)));
+    let names = [1045, 1006].into_iter().find_map(|id| Some((id, resource(&h.resources, id).ok()??)));
     let names = names.filter(|(_, data)| data.len() <= MAX_NAMES).map(|(id, data)| ImageResource::new(id, data.to_vec()));
     // Only the resources matter to the names.
     PsdFile {
@@ -553,13 +661,13 @@ pub(super) fn long_key(key: &[u8; 4]) -> bool {
 
 /// The tagged blocks at the end of the layer and mask information, after the layer info and the
 /// global layer mask info: each one's key and data, up to the first that can't be read.
-fn global_blocks(layers: &[u8], psb: bool) -> impl Iterator<Item = ([u8; 4], &[u8])> {
-    let mut r = Reader::new(layers);
+fn global_blocks<'a>(layers: &Part<'a>, psb: bool) -> impl Iterator<Item = ([u8; 4], Part<'a>)> + use<'a> {
+    let mut r = layers.scan();
     let found = r.section(psb).and_then(|_| r.section(false)).is_ok();
     let signed = |at: &[u8]| matches!(at.first_chunk(), Some(b"8BIM" | b"8B64"));
     std::iter::from_fn(move || {
         // Signature, key, length (8 bytes for some blocks of a PSB), data.
-        if !found || !signed(r.rest()) {
+        if !found || !signed(r.peek(4).ok()?) {
             return None;
         }
         r.take(4).ok()?;
@@ -567,16 +675,17 @@ fn global_blocks(layers: &[u8], psb: bool) -> impl Iterator<Item = ([u8; 4], &[u
         let data = r.section(psb && long_key(&key)).ok()?;
         // The data is padded to 4 bytes, but some writers pad it to 2 or not at all (as `craft_psd`
         // reads it): the next block starts at the first signature within 3 bytes.
-        let pad = (0..=3usize).find(|&pad| r.rest().get(pad..).is_some_and(signed));
-        r.at += pad.unwrap_or((4 - data.len() % 4) % 4);
+        let next = r.peek(7).unwrap_or_default();
+        let pad = (0..=3u64).zip(0..).find(|&(_, pad)| next.get(pad..).is_some_and(signed)).map(|(pad, _)| pad);
+        r.skip(pad.unwrap_or((4 - data.len() % 4) % 4));
         Some((key, data))
     })
 }
 
 /// The layer info that holds the document's layers ([`layer_source`]): the layer count, the layer
 /// records and their channels. `None` when the file has no layers.
-pub(super) fn layer_info<'a>(h: &Header<'a>) -> Option<&'a [u8]> {
-    layer_source(h).map(|source| source.info).filter(|info| holds_layers(info))
+pub(super) fn layer_info<'a>(h: &Header<'a>) -> Option<Part<'a>> {
+    layer_source(h).map(|source| source.info).filter(LayerInfo::holds_layers).map(|info| info.data)
 }
 
 /// The most bytes one channel row may take (a PSB at 32 bits).
@@ -615,51 +724,55 @@ pub(super) fn unpack_bits(mut src: &[u8], dst: &mut [u8]) {
     }
 }
 
-/// The first `channels` channels of the image data (after its compression method), each as
-/// `height` rows of `row` bytes, one after the other. An error when there isn't enough memory for
-/// them.
-fn channel_data(data: &[u8], h: &Header<'_>, channels: usize, row: usize, strict: bool) -> Result<Vec<u8>, String> {
+/// The first `channels` channels of the merged image, each as `height` rows of `row` bytes, one after
+/// the other. An error when there isn't enough memory for them.
+fn channel_data(h: &Header<'_>, channels: usize, row: usize, strict: bool) -> Result<Vec<u8>, String> {
     let (rows, all) = (h.height as usize, h.channels);
-    let mut r = Reader::new(data);
-    let method = r.u16()?;
+    let (method, data) = h.merged.split_u16()?;
+    let mut r = data.scan_samples();
     let wanted = channels * rows * row;
     match method {
-        0 => copied(r.take(wanted)?).map_err(|e| e.to_string()),
+        0 => r.part(wanted as u64)?.samples(),
         1 => {
             // Every row's byte count (4 bytes each in a PSB), channel by channel: those of the
             // channels read, then the others'.
             let size = if h.psb { 4 } else { 2 };
-            let counts = r.take(channels * rows * size)?;
-            r.take((all - channels) * rows * size)?;
-            let counts = counts.chunks_exact(size).map(|c| c.iter().fold(0usize, |n, &b| n << 8 | usize::from(b)));
+            let counts = r.part((channels * rows * size) as u64)?.bytes()?;
+            r.part(((all - channels) * rows * size) as u64)?;
             let mut out = zeroed(wanted).map_err(|e| e.to_string())?;
-            for (dst, n) in out.chunks_exact_mut(row).zip(counts) {
-                let src = r.take(n)?;
-                if strict {
-                    craft_psd::compression::packbits::decode_to_slice(src, dst).map_err(|e| e.to_string())?;
-                } else {
-                    unpack_bits(src, dst);
-                }
-            }
+            unpack_rows(&mut r, &counts, size, out.chunks_exact_mut(row), strict)?;
             Ok(out)
         }
-        2 | 3 => inflate(r.rest(), wanted, method == 3, h.depth, row),
+        2 | 3 => inflate(&data, wanted, method == 3, h.depth, row),
         m => Err(format!("the PSD file's image data uses an unknown compression ({m})")),
     }
 }
 
+/// Undo PackBits: the next bytes of `r` into the rows `out`, as many for each row as its count of
+/// `size` bytes in `counts` says. With `strict`, a row whose data doesn't fill it is an error.
+fn unpack_rows<'o>(r: &mut Scan<'_>, counts: &[u8], size: usize, out: impl Iterator<Item = &'o mut [u8]>, strict: bool) -> Result<(), String> {
+    for (dst, n) in out.zip(counts.chunks_exact(size)) {
+        let src = r.take(n.iter().fold(0usize, |n, &b| n << 8 | usize::from(b)))?;
+        if strict {
+            craft_psd::compression::packbits::decode_to_slice(src, dst).map_err(|e| e.to_string())?;
+        } else {
+            unpack_bits(src, dst);
+        }
+    }
+    Ok(())
+}
+
 /// Verify PackBits color rows before accepting a merged image in place of readable layers.
 /// Other compression modes already reject missing color bytes in the regular merged read.
-pub(super) fn check_merged_packbits(bytes: &[u8], max_alloc: u64) -> Result<(), String> {
-    let mut r = Reader::new(bytes);
-    let h = header(&mut r)?;
-    if r.rest().starts_with(&1u16.to_be_bytes()) {
-        let channels = h.mode.colors() + usize::from(h.channels > h.mode.colors() && merged_alpha(&h));
+pub(super) fn check_merged_packbits(file: &PsdSource<'_>, max_alloc: u64) -> Result<(), String> {
+    let h = file.header()?;
+    if h.merged.split_u16().is_ok_and(|(method, _)| method == 1) {
+        let channels = h.mode.colors() + usize::from(h.channels > h.mode.colors() && merged_alpha(h));
         let row = row_bytes(h.width as usize, h.depth);
         if (channels as u64 * row as u64).saturating_mul(u64::from(h.height)) > max_alloc {
             return Err("the merged PSD color data is too large to read".into());
         }
-        channel_data(r.rest(), &h, channels, row, true)?;
+        channel_data(h, channels, row, true)?;
     }
     Ok(())
 }
@@ -668,13 +781,11 @@ pub(super) fn check_merged_packbits(bytes: &[u8], max_alloc: u64) -> Result<(), 
 /// difference from the sample before it. In 32-bit data a row stores the first bytes of its samples,
 /// then their second bytes, and so on, and the differences run byte by byte along the whole row (as
 /// psd-tools, MIT, reads it: <https://github.com/psd-tools/psd-tools>, `compression/__init__.py`).
-fn inflate(src: &[u8], wanted: usize, predicted: bool, depth: u16, row: usize) -> Result<Vec<u8>, String> {
+fn inflate(src: &Part<'_>, wanted: usize, predicted: bool, depth: u16, row: usize) -> Result<Vec<u8>, String> {
     // Keep each decoded plane within the byte count admitted by the caller's memory budget.
     // Growing a Vec while reading can retain substantially more capacity than that count.
     let mut out = zeroed(wanted).map_err(|e| e.to_string())?;
-    flate2::read::ZlibDecoder::new(src).read_exact(&mut out).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::UnexpectedEof { TRUNCATED.into() } else { format!("the PSD file's image data can't be read: {e}") }
-    })?;
+    src.inflate_into(&mut out)?;
     if predicted && row > 0 {
         match depth {
             8 => out.chunks_exact_mut(row).for_each(|r| (1..r.len()).for_each(|i| r[i] = r[i].wrapping_add(r[i - 1]))),
@@ -710,23 +821,20 @@ fn inflate(src: &[u8], wanted: usize, predicted: bool, depth: u16, row: usize) -
 
 /// One channel of a layer: its compression method, then `rows` rows of `row` bytes (PackBits rows
 /// after their byte counts, 4 bytes each in a PSB).
-pub(super) fn layer_channel(data: &[u8], rows: usize, row: usize, psb: bool, depth: u16) -> Result<Vec<u8>, String> {
-    let mut r = Reader::new(data);
-    let method = r.u16()?;
+pub(super) fn layer_channel(data: &Part<'_>, rows: usize, row: usize, psb: bool, depth: u16) -> Result<Vec<u8>, String> {
+    let (method, data) = data.split_u16()?;
+    let mut r = data.scan_samples();
     let wanted = rows.checked_mul(row).ok_or(TRUNCATED)?;
     match method {
-        0 => copied(r.take(wanted)?).map_err(|e| e.to_string()),
+        0 => r.part(wanted as u64)?.samples(),
         1 => {
             let size = if psb { 4 } else { 2 };
-            let counts = r.take(rows.checked_mul(size).ok_or(TRUNCATED)?)?;
+            let counts = r.part(rows.checked_mul(size).ok_or(TRUNCATED)? as u64)?.bytes()?;
             let mut out = zeroed(wanted).map_err(|e| e.to_string())?;
-            for (dst, n) in out.chunks_exact_mut(row.max(1)).zip(counts.chunks_exact(size)) {
-                let n = n.iter().fold(0usize, |n, &b| n << 8 | usize::from(b));
-                unpack_bits(r.take(n)?, dst);
-            }
+            unpack_rows(&mut r, &counts, size, out.chunks_exact_mut(row.max(1)), false)?;
             Ok(out)
         }
-        2 | 3 => inflate(r.rest(), wanted, method == 3, depth, row),
+        2 | 3 => inflate(&data, wanted, method == 3, depth, row),
         m => Err(format!("the PSD file's layer data uses an unknown compression ({m})")),
     }
 }
@@ -823,7 +931,7 @@ fn inks(h: &Header<'_>, cmyk: &impl Fn([f32; 4]) -> [f32; 3]) -> Vec<Ink> {
     use craft_psd::channel_resources::{alternate_spot_colors, display_info};
     /// The channel kind of a spot ink; the others are saved selections.
     const SPOT: u8 = 2;
-    let find = |id| resource(h.resources, id).ok().flatten();
+    let find = |id| resource(&h.resources, id).ok().flatten();
     let [versioned, older] = DISPLAY_INFO.map(find);
     let records: Vec<_> = match (versioned, older) {
         // Some writers pad the records after the version as the older form does.
@@ -908,10 +1016,10 @@ pub(super) const DAMAGED_INK_PROFILE: &str =
 
 /// The ICC profile (image resource 1039) a document embeds, whatever it holds: `None` without one,
 /// and no bytes for one whose block is cut short.
-fn embedded_icc<'a>(h: &Header<'a>) -> Option<&'a [u8]> {
-    match resources(h.resources, false).find(|(id, _, _)| *id == 1039) {
+fn embedded_icc<'a>(h: &'a Header<'_>) -> Option<&'a [u8]> {
+    match resources(&h.resources, false).find(|(id, _, _)| *id == 1039) {
         Some((_, _, data)) => Some(data).filter(|data| !data.is_empty()),
-        None => resource(h.resources, 1039).is_err().then_some(&[]),
+        None => resource(&h.resources, 1039).is_err().then_some(&[]),
     }
 }
 
@@ -938,7 +1046,7 @@ pub(super) struct InkProfile<'a> {
 /// The embedded CMYK profile, if any. A well-formed profile stays with the inks when the color
 /// engine refuses it for its size or its kind. One with damaged contents, such as a tag table that
 /// lists a tag twice, is dropped ([`IccProfile::check_contents`]).
-pub(super) fn cmyk_profile<'a>(h: &Header<'a>) -> Result<Option<InkProfile<'a>>, String> {
+pub(super) fn cmyk_profile<'a>(h: &'a Header<'_>) -> Result<Option<InkProfile<'a>>, String> {
     if h.mode != Mode::Cmyk {
         return Ok(None);
     }
@@ -996,7 +1104,7 @@ pub(super) type Tagged<'a> = (Cow<'a, [u8]>, IccProfile);
 /// a document without a profile, one of other colors than gray and RGB, and a 32-bit one that is
 /// gray or whose profile has sRGB's primaries. The error is the warning for a profile that can't be
 /// used ([`usable_profile`]), whose document's samples use sRGB too.
-pub(super) fn samples_profile<'a>(h: &Header<'a>) -> Result<Option<Tagged<'a>>, String> {
+pub(super) fn samples_profile<'a>(h: &'a Header<'_>) -> Result<Option<Tagged<'a>>, String> {
     let (space, colors, not) = match h.mode {
         Mode::Gray if h.depth != 32 => (*b"GRAY", "gray", NOT_GRAY),
         Mode::Rgb | Mode::Indexed => (*b"RGB ", "RGB", NOT_RGB),
@@ -1064,10 +1172,10 @@ pub(super) struct TaggedImage {
 /// [`decode`] with CMYK converted by [`ink_converter`], and the profile the document's pixels are
 /// in ([`samples_profile`]). Pixels in a gray profile come back as gray, with alpha when some are
 /// see-through, others as RGBA.
-pub(super) fn decode_tagged(bytes: &[u8], max_alloc: u64) -> Result<TaggedImage, String> {
-    let h = header(&mut Reader::new(bytes))?;
-    let img = decode(bytes, max_alloc, ink_converter(&h))?;
-    match samples_profile(&h) {
+pub(super) fn decode_tagged(file: &PsdSource<'_>, max_alloc: u64) -> Result<TaggedImage, String> {
+    let h = file.header()?;
+    let img = decode(file, max_alloc, ink_converter(h))?;
+    match samples_profile(h) {
         Ok(Some((icc, profile))) => {
             let img = if profile.kind == ProfileKind::Gray {
                 let opaque = img.pixels().all(|p| p.0[3] == 255);
@@ -1078,7 +1186,7 @@ pub(super) fn decode_tagged(bytes: &[u8], max_alloc: u64) -> Result<TaggedImage,
             };
             Ok(TaggedImage { img, icc: Some(icc.into_owned()), note: None })
         }
-        Ok(None) => Ok(TaggedImage { img: img.into(), icc: None, note: ink_profile_note(cmyk_profile(&h), true) }),
+        Ok(None) => Ok(TaggedImage { img: img.into(), icc: None, note: ink_profile_note(cmyk_profile(h), true) }),
         Err(note) => Ok(TaggedImage { img: img.into(), icc: None, note: Some(note) }),
     }
 }
@@ -1089,28 +1197,34 @@ pub(super) struct InkImage {
     pub(super) note: Option<String>,
 }
 
+/// Whether [`decode_cmyk`] gives the inks of a PSD or PSB, when they fit in memory: its merged image
+/// is CMYK without transparency.
+pub(super) fn opaque_cmyk(file: &PsdSource<'_>) -> bool {
+    file.header().is_ok_and(|h| h.mode == Mode::Cmyk && !merged_alpha(h))
+}
+
 /// An opaque CMYK composite as its original 8- or 16-bit ink samples. Other modes,
-/// composites with transparency, and images beyond the native CMYK pixel or allocation limit return `None`.
-pub(super) fn decode_cmyk(bytes: &[u8], max_alloc: u64) -> Result<Option<InkImage>, String> {
+/// composites with transparency, and images whose inks take more than
+/// [`vectorcraft_doc::max_raster_alloc`] or that need more than `max_alloc` bytes return `None`.
+pub(super) fn decode_cmyk(file: &PsdSource<'_>, max_alloc: u64) -> Result<Option<InkImage>, String> {
     use craft_image_codecs::{ChannelLayout, Image, SampleType};
-    let mut r = Reader::new(bytes);
-    let h = header(&mut r)?;
-    if h.mode != Mode::Cmyk || merged_alpha(&h) {
+    let h = file.header()?;
+    if h.mode != Mode::Cmyk || merged_alpha(h) {
         return Ok(None);
     }
     let pixels = u64::from(h.width) * u64::from(h.height);
-    if pixels > vectorcraft_doc::cmyk::MAX_CMYK_PIXELS {
-        return Ok(None);
-    }
     let sample_bytes = usize::from(h.depth / 8);
     let samples = pixels * 4 * sample_bytes as u64;
-    let profile = cmyk_profile(&h);
+    if samples > vectorcraft_doc::max_raster_alloc() {
+        return Ok(None);
+    }
+    let profile = cmyk_profile(h);
     let icc = profile.as_ref().ok().and_then(|profile| profile.as_ref()).map(|profile| profile.bytes);
     if samples.saturating_mul(2).saturating_add(icc.map_or(0, |p| p.len() as u64)) > max_alloc {
         return Ok(None);
     }
     let count = pixels as usize;
-    let data = channel_data(r.rest(), &h, 4, row_bytes(h.width as usize, h.depth), false)?;
+    let data = channel_data(h, 4, row_bytes(h.width as usize, h.depth), false)?;
     let mut out = reserved(samples as usize).map_err(|e| e.to_string())?;
     for i in 0..count {
         for channel in 0..4 {
@@ -1144,7 +1258,7 @@ fn spot_channels(h: &Header<'_>) -> Result<Vec<(usize, String, Color)>, String> 
     if extras == 0 {
         return Ok(vec![]);
     }
-    let (data, versioned) = if let Some(display) = resource(h.resources, 1077)? {
+    let (data, versioned) = if let Some(display) = resource(&h.resources, 1077)? {
         let body = display.strip_prefix(&1u32.to_be_bytes()).ok_or(UNKNOWN_DISPLAY_INFO)?;
         // Some writers include the legacy padding in the versioned records.
         let documented_counts = [extras, extras.saturating_sub(usize::from(merged_alpha(h)))];
@@ -1153,7 +1267,7 @@ fn spot_channels(h: &Header<'_>) -> Result<Vec<(usize, String, Color)>, String> 
         } else {
             (display, true)
         }
-    } else if let Some(display) = resource(h.resources, 1007)? {
+    } else if let Some(display) = resource(&h.resources, 1007)? {
         (display, false)
     } else {
         return Ok(vec![]);
@@ -1173,9 +1287,9 @@ fn spot_channels(h: &Header<'_>) -> Result<Vec<(usize, String, Color)>, String> 
     } else {
         return Err("the PSD spot channel metadata does not match the merged image".into());
     };
-    let unicode = resource(h.resources, 1045)?;
+    let unicode = resource(&h.resources, 1045)?;
     let mut unicode_names = craft_psd::unicode_names::records(unicode.unwrap_or_default());
-    let legacy = if unicode.is_none() { resource(h.resources, 1006)? } else { None };
+    let legacy = if unicode.is_none() { resource(&h.resources, 1006)? } else { None };
     let mut legacy_names = Reader::new(legacy.unwrap_or_default());
     let mut result = vec![];
     for (i, DisplayInfo { space, components: values, kind, .. }) in records.enumerate() {
@@ -1245,14 +1359,14 @@ pub(super) struct SpotImage<'a> {
     pub profile_note: Option<&'static str>,
 }
 
-pub(super) fn has_spots(bytes: &[u8]) -> Result<bool, String> {
-    let mut reader = Reader::new(bytes);
-    Ok(!spot_channels(&header(&mut reader)?)?.is_empty())
+pub(super) fn has_spots(file: &PsdSource<'_>) -> Result<bool, String> {
+    Ok(!spot_channels(file.header()?)?.is_empty())
 }
 
-pub fn uses_cmyk_context(bytes: &[u8]) -> bool {
-    let mut reader = Reader::new(bytes);
-    header(&mut reader).is_ok_and(|h| h.mode == Mode::Cmyk)
+/// Returns whether the header identifies a CMYK document, or false if the header is unreadable.
+/// For a file on disk, the caller asks [`PsdSource::check`] for read errors.
+pub fn uses_cmyk_context<'a>(file: impl Into<PsdSource<'a>>) -> bool {
+    file.into().header().is_ok_and(|h| h.mode == Mode::Cmyk)
 }
 
 #[derive(Debug)]
@@ -1280,28 +1394,27 @@ impl SpotError {
 
 /// The process and spot plates of an 8-bit opaque RGB, grayscale or CMYK PSD or PSB. Keep spot
 /// amounts independently of the RGB preview and display solidity. CMYK samples keep their values.
-pub(super) fn decode_spots<'a>(bytes: &'a [u8], max_alloc: u64, cms: &cms::Cms) -> Result<Option<SpotImage<'a>>, SpotError> {
-    let mut r = Reader::new(bytes);
-    let h = header(&mut r).map_err(SpotError::Unavailable)?;
+pub(super) fn decode_spots<'a>(file: &'a PsdSource<'_>, max_alloc: u64, cms: &cms::Cms) -> Result<Option<SpotImage<'a>>, SpotError> {
+    let h = file.header().map_err(SpotError::Unavailable)?;
     // Multichannel has no process base. Its inks use the separate composite reader.
     if h.mode == Mode::Multichannel {
         return Ok(None);
     }
-    let spots = spot_channels(&h).map_err(SpotError::Unavailable)?;
+    let spots = spot_channels(h).map_err(SpotError::Unavailable)?;
     let Some((last, _, _)) = spots.last() else {
         return Ok(None);
     };
-    if h.depth != 8 || !matches!(h.mode, Mode::Rgb | Mode::Gray | Mode::Cmyk) || merged_alpha(&h) {
+    if h.depth != 8 || !matches!(h.mode, Mode::Rgb | Mode::Gray | Mode::Cmyk) || merged_alpha(h) {
         return Err(SpotError::Unavailable("these PSD spot channels require an opaque 8-bit RGB, CMYK or grayscale image".into()));
     }
     let read = last + 1;
     let pixels = u64::from(h.width) * u64::from(h.height);
     let plates = spots.len() + PROCESS_PLATES.len();
-    let icc = cmyk_profile(&h).ok().flatten().map(|profile| profile.bytes);
+    let icc = cmyk_profile(h).ok().flatten().map(|profile| profile.bytes);
     if !Separated::fits(h.width, h.height, plates) || pixels * (read + plates + 5) as u64 + icc.map_or(0, |p| p.len() as u64) > max_alloc {
         return Err(SpotError::Unavailable("the PSD spot plates exceed the image size limit".into()));
     }
-    let raw = channel_data(r.rest(), &h, read, h.width as usize, true).map_err(SpotError::Damaged)?;
+    let raw = channel_data(h, read, h.width as usize, true).map_err(SpotError::Damaged)?;
     let mut planes = raw.chunks_exact(pixels as usize);
     let intent = cms::Intent::RelativeColorimetric;
     let same_profile = icc.is_some_and(|profile| cms.has_cmyk_icc(profile));
@@ -1309,12 +1422,12 @@ pub(super) fn decode_spots<'a>(bytes: &'a [u8], max_alloc: u64, cms: &cms::Cms) 
     let usable = same_profile || embedded.is_some();
     // With an unusable source profile, interpret both the unchanged base ink numbers and the
     // spot equivalents in the document's CMYK space, as for an untagged file.
-    let rgb_profile = if h.mode == Mode::Rgb { samples_profile(&h).ok().flatten().map(|(_, profile)| profile) } else { None };
+    let rgb_profile = if h.mode == Mode::Rgb { samples_profile(h).ok().flatten().map(|(_, profile)| profile) } else { None };
     let profile_note = match h.mode {
-        Mode::Cmyk if !usable && !matches!(resource(h.resources, 1039), Ok(None)) => {
+        Mode::Cmyk if !usable && !matches!(resource(&h.resources, 1039), Ok(None)) => {
             Some("the PSD's embedded CMYK profile could not be used: its inks are interpreted in the document's CMYK space")
         }
-        Mode::Rgb if rgb_profile.is_none() && !matches!(resource(h.resources, 1039), Ok(None)) => {
+        Mode::Rgb if rgb_profile.is_none() && !matches!(resource(&h.resources, 1039), Ok(None)) => {
             Some("the PSD's embedded RGB profile could not be used: its colors are interpreted as sRGB")
         }
         _ => None,
@@ -1400,12 +1513,12 @@ pub(super) fn decode_spots<'a>(bytes: &'a [u8], max_alloc: u64, cms: &cms::Cms) 
 /// A Photoshop document's merged image as straight RGBA. For Multichannel, its [`inks`] print
 /// over white to produce an opaque image. CMYK converts through `cmyk` (ink amounts 0..1 → sRGB).
 /// Fails before allocating the image if it would need more than `max_alloc` bytes.
-pub fn decode(bytes: &[u8], max_alloc: u64, cmyk: impl Fn([f32; 4]) -> [f32; 3]) -> Result<image::RgbaImage, String> {
-    let mut r = Reader::new(bytes);
-    let h = header(&mut r)?;
+pub fn decode<'a>(file: impl Into<PsdSource<'a>>, max_alloc: u64, cmyk: impl Fn([f32; 4]) -> [f32; 3]) -> Result<image::RgbaImage, String> {
+    let file = file.into();
+    let h = file.header()?;
     let colors = h.mode.colors();
-    let alpha = merged_alpha(&h);
-    let inks = (h.mode == Mode::Multichannel).then(|| inks(&h, &cmyk));
+    let alpha = merged_alpha(h);
+    let inks = (h.mode == Mode::Multichannel).then(|| inks(h, &cmyk));
     // Of a Multichannel document, the channels up to its last ink.
     let channels = inks.as_ref().and_then(|inks| inks.last()).map_or(colors + usize::from(alpha), |ink| ink.channel + 1);
     let (w, rows) = (h.width as usize, h.height as usize);
@@ -1416,7 +1529,7 @@ pub fn decode(bytes: &[u8], max_alloc: u64, cmyk: impl Fn([f32; 4]) -> [f32; 3])
     if need > max_alloc {
         return Err(too_large());
     }
-    let data = channel_data(r.rest(), &h, channels, row, false)?;
+    let data = channel_data(h, channels, row, false)?;
     let rgba = zeroed(w * rows * 4).map_err(|_| too_large())?;
     let mut out = image::RgbaImage::from_raw(h.width, h.height, rgba).ok_or_else(too_large)?;
     let linear = h.depth == 32;
@@ -1426,7 +1539,7 @@ pub fn decode(bytes: &[u8], max_alloc: u64, cmyk: impl Fn([f32; 4]) -> [f32; 3])
             let v = |c: usize| planes.get(c).map_or(0.0, |p| sample(p, x, h.depth, false));
             let rgb = match &inks {
                 Some(inks) => print(inks, v),
-                None => to_rgb(&h, v, &cmyk),
+                None => to_rgb(h, v, &cmyk),
             };
             let a = if alpha { v(colors) } else { 1.0 };
             // The merged image is stored on white: take the white back out, of 32-bit samples while

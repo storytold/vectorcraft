@@ -14,6 +14,9 @@ use vectorcraft_engine::{LayersReveal, Session};
 
 use super::tests::{listed_ids, nested, rows_of, two_rects, undo_len};
 use super::*;
+use std::sync::Arc;
+use vectorcraft_doc::NodeKind;
+use vectorcraft_ui_dialogs::panels::layers::controls::new_layer_unlisted;
 
 include!("../../tests/support/panels/layers/tests_reveal.rs");
 
@@ -129,6 +132,23 @@ fn menu_command(app: &VectorcraftApp, command: &str) -> CommandRef {
         _ => None,
     });
     row.expect("the panel menu has the command")
+}
+
+/// Show Opacity is checked while it is on and is kept with the UI state.
+#[test]
+fn show_opacity_is_checked_and_kept_with_the_ui_state() {
+    let (mut app, _, _) = two_rects();
+    app.run("ui.layers.showOpacity", json!({"on": true})).unwrap();
+    let row = menu_command(&app, "ui.layers.showOpacity");
+    assert_eq!(row.params, json!({"on": false}));
+    assert_eq!(menu_states(&app).get(&row).unwrap().is_checked(), Some(true));
+
+    let mut saved = serde_json::to_value(&app.ui).unwrap();
+    let back: crate::UiState = serde_json::from_value(saved.clone()).unwrap();
+    assert!(back.layers_panel.show_opacity);
+    assert_eq!(saved["layers_panel"].as_object_mut().unwrap().remove("showOpacity"), Some(json!(true)));
+    let old: crate::UiState = serde_json::from_value(saved).unwrap();
+    assert!(!old.layers_panel.show_opacity, "options saved without it");
 }
 
 /// Presses the footer's Locate: runs the command its pick gives.

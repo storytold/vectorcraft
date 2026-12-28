@@ -19,6 +19,7 @@ use craft_geom::{Rect, Size};
 use egui::Ui;
 use serde_json::json;
 use vectorcraft_doc::CanvasKind;
+pub(crate) use vectorcraft_ui_dialogs::canvas::canvas_id;
 
 use crate::VectorcraftApp;
 use crate::doc_windows::{self, Win};
@@ -32,6 +33,7 @@ mod context_menu;
 pub(crate) mod context_widget;
 pub(crate) mod contour_bar;
 mod cursor;
+pub(crate) mod drag_out;
 mod drops;
 mod fill;
 pub(crate) mod font_comparison;
@@ -121,11 +123,6 @@ const ARROWS: NudgeMods = {
     }
     arrows
 };
-
-/// The id `Canvas::new("Document")` gets for a body of `win`.
-pub(crate) fn canvas_id(win: Win) -> egui::Id {
-    egui::Id::unique("Document").with(win)
-}
 
 /// Paint the current window's document canvas, or the Home screen, or an empty window.
 pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
@@ -225,6 +222,10 @@ fn show_document_body(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kind: Bod
     // A measuring run applies no view request: the view, its request and its fit wait for the pass
     // that shows the canvas.
     let measuring = craft::ui::runtime::measure::active(ui.ctx());
+    if kind == BodyKind::Live && !measuring {
+        // Before the tool takes this pass's drag: a drag the system takes over ends the tool's press in this pass.
+        drag_out::follow(app, ui.ctx());
+    }
     // Presentation Mode shows the active artboard on the whole screen: it fits again when the screen changes.
     let refits = |v: &crate::state::View| !v.fitted || (presenting && v.rect != area);
     // The view command this pass runs, made for the display the window is on (Display Print Size at 100% Zoom).

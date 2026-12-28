@@ -13,7 +13,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use vectorcraft_doc::{CharStyle, Document, FILE_FONT_MIME, FileFont, FileFonts, ImageBlob, Node, NodeKind, TextObject};
-use vectorcraft_text::{FileFontInfo, FileGlyph, FontDb, FontFace, MAX_FILE_GLYPHS, build_file_font, cased_chars, shaped_texts};
+use vectorcraft_text::embed::stricter_fs_type;
+use vectorcraft_text::{
+    FileFontInfo, FileGlyph, FontDb, FontFace, MAX_FILE_GLYPHS, build_file_font, can_write_file_glyph, cased_chars, shaped_texts,
+};
 
 /// The characters a subset needs to cover: for All Caps and Small Caps type, the capitals it is drawn in.
 /// Layout can take missing whitespace from a fallback face.
@@ -42,6 +45,9 @@ struct Gathered {
     glyphs: Vec<FileGlyph>,
     /// Each character's glyph, by its index in `glyphs`.
     chars: HashMap<char, usize>,
+    /// Whether the font built from it has glyphs of a program: one that can't be written stays in `glyphs`, for
+    /// [`FileFontGlyphs::fits`], and isn't in the font.
+    writes: bool,
 }
 
 #[cfg(test)]
@@ -51,15 +57,37 @@ thread_local! {
 }
 
 impl FileFontGlyphs {
-    /// The font of `family` and `style` (made with `info` the first time): its index.
+    /// The font of `family` and `style` (made with `info` the first time): its index. Before it
+    /// takes the glyphs of a font program, [`Self::restrict`] applies that program's license.
     pub fn font(&mut self, family: &str, style: &str, info: impl FnOnce() -> FileFontInfo) -> usize {
         if let Some(&i) = self.index.get(&(family.to_string(), style.to_string())) {
             return i;
         }
         let i = self.fonts.len();
-        self.fonts.push(Gathered { family: family.to_string(), style: style.to_string(), info: info(), glyphs: vec![], chars: HashMap::new() });
+        self.fonts.push(Gathered {
+            family: family.to_string(),
+            style: style.to_string(),
+            info: info(),
+            glyphs: vec![],
+            chars: HashMap::new(),
+            writes: false,
+        });
         self.index.insert((family.to_string(), style.to_string()), i);
         i
+    }
+
+    /// Font `font` also draws `glyphs` of a font program with license flags `fs_type` (OS/2 `fsType`):
+    /// it takes the stricter of those and its own, so that no glyph of a restricted program is
+    /// kept under another program's permissive flags. A font without glyphs that can be written takes
+    /// `fs_type`: it draws no type of the program it was made for. When none of `glyphs` can be written
+    /// ([`can_write_file_glyph`]), the font has nothing of the program and keeps its flags.
+    pub fn restrict(&mut self, font: usize, fs_type: Option<u16>, glyphs: &[FileGlyph]) {
+        if let Some(f) = self.fonts.get_mut(font)
+            && glyphs.iter().any(|g| can_write_file_glyph(&g.outline))
+        {
+            f.info.fs_type = if f.writes { stricter_fs_type(f.info.fs_type, fs_type) } else { fs_type };
+            f.writes = true;
+        }
     }
 
     /// Can `glyphs` all be drawn in font `font`: no character among them has a glyph there, or
@@ -111,8 +139,9 @@ impl FileFontGlyphs {
     }
 
     /// The fonts built from the glyphs gathered, stored in `images` under their content keys:
-    /// family and style → the font's key.
-    pub fn keep(self, images: &mut BTreeMap<String, ImageBlob>) -> HashMap<(String, String), String> {
+    /// family and style → the font's key. Each font has a PostScript name of its own.
+    pub fn keep(mut self, images: &mut BTreeMap<String, ImageBlob>) -> HashMap<(String, String), String> {
+        vectorcraft_text::separate_file_font_names(self.fonts.iter_mut().map(|f| &mut f.info));
         let mut kept = HashMap::new();
         for f in self.fonts {
             let Some(bytes) = build_file_font(&f.info, &f.glyphs) else { continue };
@@ -605,6 +634,31 @@ mod tests {
         assert!(page.taken(&TextObject::point(kurbo::Point::ORIGIN, "f", style.clone()), false).is_empty());
         assert!(page.taken(&TextObject::point(kurbo::Point::ORIGIN, "a c", style.clone()), false).is_empty());
         assert_eq!(page.taken(&TextObject::point(kurbo::Point::ORIGIN, "fi", style), false).len(), 1);
+    }
+
+    /// A glyph too far out to be written isn't in the kept font, so the license of its program doesn't
+    /// restrict the font, whether it is shown before or after the glyphs the font has. With a glyph
+    /// that is written beside it, it does.
+    #[test]
+    fn a_glyph_that_is_not_written_does_not_restrict_the_font() {
+        let far = |ch| FileGlyph { ch, outline: kurbo::Rect::new(0.0, 0.0, 16_000.0, 500.0).to_path(0.1), advance: 600.0 };
+        let (editable, restricted) = (Some(0x0008), Some(0x0002));
+        for (programs, want) in [
+            ([(vec![glyph('H')], editable), (vec![far('I')], restricted)], editable),
+            ([(vec![far('I')], restricted), (vec![glyph('H')], editable)], editable),
+            ([(vec![glyph('H')], editable), (vec![far('I'), glyph('J')], restricted)], restricted),
+        ] {
+            let mut g = FileFontGlyphs::default();
+            let first = programs[0].1;
+            let f = g.font("F", "Regular", || FileFontInfo { fs_type: first, ..Default::default() });
+            for (glyphs, fs_type) in programs {
+                g.restrict(f, fs_type, &glyphs);
+                for glyph in glyphs {
+                    assert!(g.add(f, glyph));
+                }
+            }
+            assert_eq!(g.fonts[f].info.fs_type, want, "first with {first:?}");
+        }
     }
 
     /// A font full of glyphs takes no new character, so a string that needs one doesn't fit (it

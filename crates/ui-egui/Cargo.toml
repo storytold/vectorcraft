@@ -20,11 +20,13 @@ bundled-fonts = ["vectorcraft-engine/bundled-fonts"]
 interface-fonts = []
 # The harness of the interface's tests (`src/testing.rs`), for the `vectorcraft-ui-egui-tests` crates.
 # Only dev-dependencies turn it on (enforced by `cargo xtask layers`), so no shipped app has it.
-testing = ["craft/ui-testing", "vectorcraft-text/test-fonts", "vectorcraft-plugins/test-steady"]
+testing = ["craft/ui-testing", "vectorcraft-text/test-fonts", "vectorcraft-plugins/test-steady", "vectorcraft-ui-dialogs/testing"]
 
 [dependencies]
 craft = { workspace = true, features = [
     "ui",
+    # The framework's stack uses egui's own default faces, which egui's `default_fonts` below embeds already.
+    "ui-egui_fonts",
     "artcraft-ui",
     "automation",
     "cms",
@@ -41,6 +43,7 @@ craft = { workspace = true, features = [
     "pdf",
     "platform",
     "platform-clipboard",
+    "platform-drag-out",
     "print",
     "quit",
     "settings",
@@ -165,11 +168,16 @@ vectorcraft-tools = { workspace = true, features = ["testing"] }
 # A variable font built in code (no font file is committed).
 vectorcraft-text = { workspace = true, features = ["test-fonts"] }
 vectorcraft-plugins = { workspace = true, features = ["test-steady"] }
+# The counters and readers of the dialogs that moved there.
+vectorcraft-ui-dialogs = { workspace = true, features = ["testing"] }
 wat = { workspace = true }
 # Compresses bad catalogs for the i18n unpacking tests.
 brotli = { version = "9", default-features = false, features = ["std"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+# The stand-in window of the tests that drag art into another app. MIT OR Apache-2.0 OR Zlib, already in the build
+# through craft-platform.
+raw-window-handle = "0.6"
 toml = "1"
 
 [build-dependencies]

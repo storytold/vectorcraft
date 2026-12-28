@@ -551,12 +551,12 @@ pub fn import_with_report(bytes: &[u8], opts: &ImportOptions) -> Result<ImportRe
 /// [`import_with_report`] of `opened`, the PDF `bytes` already read and checked
 /// ([`crate::open_pdf`] with `opts`' password), so the file isn't read again.
 pub fn import_opened(bytes: &[u8], opened: &crate::Opened, opts: &ImportOptions) -> Result<ImportReport, PdfError> {
-    import_on_deep_stack(|| read_opened(bytes, opts, &crate::pages::open_options(), &opened.pdf))
+    import_on_deep_stack(|| read_opened(bytes, opts, &crate::pages::open_options(bytes.len()), &opened.pdf))
 }
 
 /// [`import_with_report`] on the thread that asks.
 pub(crate) fn read(bytes: &[u8], opts: &ImportOptions) -> Result<ImportReport, PdfError> {
-    read_with_reader_options(bytes, opts, &crate::pages::open_options())
+    read_with_reader_options(bytes, opts, &crate::pages::open_options(bytes.len()))
 }
 
 #[cfg(test)]
@@ -829,7 +829,11 @@ fn read_pages(
     b.line_outlines = opts.line_outlines;
     b.intent_cmyk = crate::import_image::output_intent_cmyk(pdf);
     b.written_here = crate::file_info::written_here(original);
-    b.colors.uncalibrated_rgb = opts.uncalibrated_rgb && picked.iter().filter_map(|&n| pages.get(n)).any(crate::pages::has_private_data);
+    let any_picked = |has: fn(&craft::pdf::syntax::page::Page<'_>) -> bool| picked.iter().filter_map(|&n| pages.get(n)).any(has);
+    b.colors.uncalibrated_rgb = opts.uncalibrated_rgb && any_picked(crate::pages::has_private_data);
+    // The page's art can come in beside art of the editing data, in the profile that has.
+    let in_profile = opts.placed || any_picked(crate::pages::has_editing_data);
+    b.colors.rgb_apart = in_profile;
     let cache = InterpreterCache::new();
     let mut x = 0.0;
     // Where the next page's art may begin (a `.ai` page's art reaches past its artboard).
@@ -950,7 +954,7 @@ fn read_pages(
         }
         let children: Vec<Arc<Node>> = parts.iter().flat_map(|(_, v)| v.iter().cloned()).collect();
         only_text &= ai && is_only_text(&children);
-        art_boxes |= crate::pages::states_art(page);
+        art_boxes |= only_text && crate::pages::states_art(page);
         let mut right = ab.x1;
         if opts.crop == CropTo::Bounding
             && let Some(art) = shown_bounds(&children, &b.outlined_lines)
@@ -1054,6 +1058,7 @@ fn read_pages(
     for (k, blob) in b.images.drain() {
         doc.images.insert(k, blob);
     }
+    let srgb_but = b.colors.srgb_but(|| if in_profile { crate::import_profile::rgb_profile(original) } else { None });
     take_colors(original, opts, &mut doc, &mut b);
     warn_mixed_inks(&mut b);
     // Before anything walks the tree by recursion (`fix_next_id` does): nested clips can be deeper
@@ -1082,9 +1087,24 @@ fn read_pages(
         picked_pages.all(|page| std::mem::discriminant(&page.rotation()) == rotation && f64::from(page.user_unit()) == user_unit)
     });
     let graphic_style_trim_transform = same_axes.then_some(first_trim_transform);
+    let apart = srgb_but.as_ref().filter(|numbers| numbers.any_moved()).map(|numbers| {
+        let apart = Box::new(doc.clone());
+        doc.art_roots_mut().for_each(|n| numbers.move_back(Arc::make_mut(n)));
+        apart
+    });
     let native = crate::editing::editing_in(pdf);
     steps.report(picked.len())?;
-    Ok(Reading::Done(Box::new(ImportReport { document: doc, warnings, native, only_text, bounding_source, graphic_style_trim_transform, user_unit })))
+    Ok(Reading::Done(Box::new(ImportReport {
+        document: doc,
+        warnings,
+        native,
+        only_text,
+        bounding_source,
+        graphic_style_trim_transform,
+        user_unit,
+        srgb_but,
+        apart,
+    })))
 }
 
 /// The page a PDF-compatible `.ai` paints under its layers is the editor's page, not art: an opaque
@@ -1465,7 +1485,7 @@ mod tests {
         let bytes = pdf_with_catalog(&[page], &["<< /Type /OCG /Name (Hidden) >>"], &catalog, None);
         let opened = crate::open_pdf(&bytes, None).unwrap();
         let opts = ImportOptions::default();
-        let reader = crate::pages::open_options();
+        let reader = crate::pages::open_options(bytes.len());
         let read = || {
             let mut ocgs = Ocgs::read(&opened.pdf);
             assert!(ocgs.skips_any());

@@ -513,10 +513,24 @@ impl Warper<'_> {
         Self { hooks, ..*self }
     }
 
+    /// The hook that bakes the appearance of painted art before it bends: [`Hooks::type_appearance`],
+    /// which leaves strokes as strokes, in an envelope that keeps the weight of its strokes
+    /// ([`EnvelopeOptions::keep_stroke_weight`]), else [`Hooks::appearance`]. The art of a pattern's
+    /// tile, whose strokes scale with the tile, has the latter.
+    fn bake_appearance(&self) -> Outliner<'_> {
+        let keeps = self.keeps_strokes() && !self.hooks.clipping;
+        if keeps { self.hooks.type_appearance.or(self.hooks.appearance) } else { self.hooks.appearance }
+    }
+
+    /// Do strokes keep their weight in the art that this bends? Those of a pattern's tile don't.
+    fn keeps_strokes(&self) -> bool {
+        self.options.keep_stroke_weight && matches!(self.tiles, Tiles::None | Tiles::Around)
+    }
+
     /// Does the clipping path of clip group `n` draw a stroke or pattern fill that bends with the
     /// art? In a clipping path, `n` gives only its region and paints nothing.
     fn clip_paint_bends(&self, n: &Node) -> bool {
-        let strokes = self.options.distort_appearance && self.hooks.appearance.is_some();
+        let strokes = self.options.distort_appearance && !self.keeps_strokes() && self.hooks.appearance.is_some();
         let patterns = self.options.patterns() && self.hooks.pattern.is_some();
         if !(strokes || patterns) || self.hooks.clipping || !n.clips() {
             return false;
@@ -898,7 +912,7 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
     // strokes, frame and inline art are kept apart from the region first. A clip group in a
     // clipping path gives only its region, which the separate art would widen.
     if !w.hooks.clipping
-        && n.clipping_path().is_some_and(|clip| clip.visible && matches!(clip.kind, NodeKind::Text(_)))
+        && n.clipping_path().is_some_and(|clip| clip.visible && clip.clips_as_type())
         && let Some(separated) = w.hooks.separate_clip.and_then(|h| h(n))
     {
         return w.map_separated(n, &separated);
@@ -921,7 +935,7 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
         && (!baked || last.is_some())
         && w.tiles != Tiles::Bend
         && let Some(d) = &deeper
-        && let Some(bake) = w.hooks.appearance
+        && let Some(bake) = w.bake_appearance()
     {
         // The hook draws the art of a group on the plane when it makes a solid of it. The other art it
         // makes of a group is flat and marked as the group is. What it makes of a path is on the plane,
@@ -1190,7 +1204,7 @@ fn warp_image(n: &Node, im: &ImageObject, w: &Warper) -> Node {
         g.kind = NodeKind::Group { children: vec![], clip: false };
         return g;
     }
-    let look = (!w.options.anti_alias, w.options.preserve_shape == PreserveShape::Transparency);
+    let look = (n.extras().pixelated || !w.options.anti_alias, w.options.preserve_shape == PreserveShape::Transparency);
     warp_image_pieces(n, im, w.f, (k, shown), look, None, w.hooks.reserve)
 }
 
@@ -2071,6 +2085,21 @@ pub(crate) fn blend_as_group(n: &Node, charge: &dyn Fn(usize) -> bool) -> Option
     g.bbox_angle = n.bbox_angle;
     g.take_effects_as_group(n);
     Some(g)
+}
+
+/// [`blend_as_group`] for a group that is only compared with other art. The limits of an evaluation
+/// running on this thread neither refuse the group nor are charged for it, as in
+/// [`expanded_for_measuring`]. `None` when `charge` or the limit on generated objects refuses it.
+pub(crate) fn blend_as_group_to_compare(n: &Node, charge: &dyn Fn(usize) -> bool) -> Option<Node> {
+    let (left, refusals, left_out) = (GENERATED_LEFT.replace(None), GENERATION_REFUSALS.get(), LEFT_OUT.get());
+    let repeaters = RestoreRepeaterWork(REPEATER_WORK.replace(None));
+    let placement = PlacementBudget::replace(None);
+    let group = super::without_copy_room(|| blend_as_group(n, charge));
+    drop((repeaters, placement));
+    GENERATED_LEFT.set(left);
+    LEFT_OUT.set(left_out);
+    let refused = GENERATION_REFUSALS.replace(refusals) != refusals;
+    group.filter(|_| !refused)
 }
 
 /// Recursively replace every live object in `n` by plain geometry (for exporters).

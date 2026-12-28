@@ -7,11 +7,13 @@
 
 use serde_json::Value;
 use vectorcraft_doc::Document;
-use vectorcraft_metafile::Kind;
+use vectorcraft_metafile::{Kind, Picture, ReadError};
 
 use super::super::rasterfx::{LostImages, flatten_raster_effects_in_rgb};
 use super::super::{Result, bad};
+use super::reader::{Read, Reading, Source};
 use super::{ArtboardPick, Encoded, FormatOption};
+use crate::EngineError;
 
 const C: &str = "document.export";
 
@@ -53,13 +55,13 @@ pub(super) fn encode_flattening(
 
     // Keep the writer's own region and clipping rules, and carry any raster fallback with
     // the pixels it produced.
-    let mut band = None;
+    let mut prepared = vec![];
     let mut lost = LostImages::default();
     let uncut_before = vectorcraft_render::addons::halftone::uncut_strokes();
     let write = || {
-        // Raster effects are prepared for the whole document; the band warning covers the art
-        // over the chosen artboards.
-        let ((flat, missed), warning) = super::export::with_band_warning_over(
+        // Raster effects are prepared for the whole document; the warnings cover the art over the
+        // chosen artboards.
+        let ((flat, missed), warnings) = super::export::with_band_warning_over(
             doc,
             doc,
             &rects,
@@ -68,7 +70,7 @@ pub(super) fn encode_flattening(
             |_| None,
             |d| flatten_raster_effects_in_rgb(d).0,
         );
-        (band, lost) = (warning, missed);
+        (prepared, lost) = (warnings, missed);
         vectorcraft_metafile::export_regions(flat.as_ref().unwrap_or(doc), &rects, kind)
     };
     let outs = if trims_inner_lobes() { with_raster_lobe_fallbacks(write) } else { write() }.map_err(|e| bad(C, e))?;
@@ -97,25 +99,41 @@ pub(super) fn encode_flattening(
     } else {
         enc.warnings.extend(crate::cmd::fonts::export_overflow_warning(doc, &doc.layers, Some(&regions)));
     }
-    enc.warnings.extend(band.map(str::to_owned));
+    enc.add_warnings(prepared);
     enc.areas = Some(regions);
     Ok(enc)
 }
 
-/// A metafile's document and the import's warnings.
-pub(super) fn import(bytes: &[u8]) -> Result<(Document, Vec<String>)> {
-    let i = vectorcraft_metafile::import(bytes).map_err(super::err)?;
-    Ok((i.document, i.warnings))
+/// Reads an EMF or WMF file record by record.
+pub(super) fn read(file: Source<'_>, _: &Reading<'_>) -> Result<Read> {
+    let i = vectorcraft_metafile::import_from(file).map_err(failed)?;
+    Ok(Read::of(i.document, i.warnings))
+}
+
+/// Reads a QuickDraw picture opcode by opcode.
+pub(super) fn read_pict(file: Source<'_>, _: &Reading<'_>) -> Result<Read> {
+    vectorcraft_metafile::import_pict_from(file).map(picture).map_err(failed)
+}
+
+/// Reads a binary CGM's first picture element by element.
+pub(super) fn read_cgm(file: Source<'_>, _: &Reading<'_>) -> Result<Read> {
+    vectorcraft_metafile::import_cgm_from(file).map(picture).map_err(failed)
+}
+
+fn picture(p: Picture) -> Read {
+    Read::of(p.document, p.warnings)
+}
+
+/// The error of an import: a canceled or failed read of the file stays one.
+fn failed(e: ReadError) -> EngineError {
+    match e {
+        ReadError::Source(e) => e.into(),
+        ReadError::Metafile(e) => super::err(e),
+    }
 }
 
 /// A QuickDraw picture's document and the import's warnings.
 pub(super) fn import_pict(bytes: &[u8]) -> Result<(Document, Vec<String>)> {
     let p = vectorcraft_metafile::import_pict(bytes).map_err(super::err)?;
-    Ok((p.document, p.warnings))
-}
-
-/// A binary CGM's first picture as a document, and the import's warnings.
-pub(super) fn import_cgm(bytes: &[u8]) -> Result<(Document, Vec<String>)> {
-    let p = vectorcraft_metafile::import_cgm(bytes).map_err(super::err)?;
     Ok((p.document, p.warnings))
 }

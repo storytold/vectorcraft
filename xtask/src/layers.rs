@@ -304,26 +304,31 @@ pub fn from_metadata(meta: &Value) -> Result<Vec<Crate>, String> {
 /// tests have the harness without the feature.
 pub const HARNESS: (&str, &str) = ("vectorcraft-ui-egui", "testing");
 
-/// What turns the [`HARNESS`] feature on in `cargo metadata --no-deps` output, other than
-/// dev-dependencies, whose features no shipped app is built with.
+/// Reports production paths to either UI harness in `cargo metadata --no-deps` output.
 pub fn harness_in_a_product(meta: &Value) -> Result<Vec<String>, String> {
-    let (krate, feature) = HARNESS;
+    let (app, feature) = HARNESS;
+    let dialogs = "vectorcraft-ui-dialogs";
+    let harness_crates = [app, dialogs];
     let texts = |v: &Value| -> Vec<String> { v.as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect() };
     let mut out = Vec::new();
     for p in meta["packages"].as_array().ok_or("metadata: no packages array")? {
         let name = p["name"].as_str().ok_or("package without name")?;
-        for d in p["dependencies"].as_array().into_iter().flatten().filter(|d| d["name"] == krate) {
+        for d in p["dependencies"].as_array().into_iter().flatten() {
+            let Some(krate) = d["name"].as_str().filter(|name| harness_crates.contains(name)) else { continue };
             if d["kind"] != "dev" && texts(&d["features"]).iter().any(|f| f == feature) {
                 out.push(format!("{name}: only a dev-dependency may turn on the feature `{feature}` of {krate}, which is for tests"));
             }
             let dep = d["rename"].as_str().unwrap_or(krate);
             for (own, list) in p["features"].as_object().into_iter().flatten() {
+                if name == app && own == feature && krate == dialogs {
+                    continue;
+                }
                 if texts(list).iter().any(|f| *f == format!("{dep}/{feature}") || *f == format!("{dep}?/{feature}")) {
                     out.push(format!("{name}: its feature `{own}` turns on the feature `{feature}` of {krate}, which is for tests"));
                 }
             }
         }
-        if name == krate {
+        if harness_crates.contains(&name) {
             for (own, list) in p["features"].as_object().into_iter().flatten() {
                 if texts(list).iter().any(|f| f == feature) {
                     out.push(format!("{name}: its feature `{own}` turns on its feature `{feature}`, which is for tests"));
@@ -437,22 +442,37 @@ mod tests {
             let meta = format!(r#"{{"packages":[{{"name":"{name}","dependencies":[{dep}],"features":{features}}}]}}"#);
             harness_in_a_product(&serde_json::from_str(&meta).unwrap()).unwrap()
         };
-        let dep = |kind: &str, features: &str| format!(r#"{{"name":"vectorcraft-ui-egui","kind":{kind},"rename":null,"features":[{features}]}}"#);
-        assert_eq!(found("vectorcraft-ui-egui-tests-panels", &dep(r#""dev""#, r#""testing""#), "{}"), [""; 0]);
-        assert_eq!(found("vectorcraft", &dep("null", r#""bundled-fonts""#), r#"{"default":["vectorcraft-ui-egui/bundled-fonts"]}"#), [""; 0]);
-        assert_eq!(found("vectorcraft", &dep(r#""dev""#, r#""testing""#), "{}"), [""; 0], "an app's own tests");
-        let shown = "vectorcraft: only a dev-dependency may turn on the feature `testing` of vectorcraft-ui-egui, which is for tests";
-        assert_eq!(found("vectorcraft", &dep("null", r#""testing""#), "{}"), [shown]);
-        assert_eq!(found("vectorcraft", &dep(r#""build""#, r#""testing""#), "{}"), [shown], "a build dependency");
-        assert_eq!(found("vectorcraft-ui-egui-tests-panels", &dep("null", r#""testing""#), "{}").len(), 1, "a normal dependency");
-        for list in [r#""vectorcraft-ui-egui/testing""#, r#""vectorcraft-ui-egui?/testing""#] {
-            let shown = "vectorcraft-web: its feature `full` turns on the feature `testing` of vectorcraft-ui-egui, which is for tests";
-            assert_eq!(found("vectorcraft-web", &dep("null", ""), &format!(r#"{{"full":[{list}]}}"#)), [shown], "{list}");
+        for krate in ["vectorcraft-ui-egui", "vectorcraft-ui-dialogs"] {
+            let dep = |kind: &str, features: &str| format!(r#"{{"name":"{krate}","kind":{kind},"rename":null,"features":[{features}]}}"#);
+            assert_eq!(found("vectorcraft-ui-egui-tests-panels", &dep(r#""dev""#, r#""testing""#), "{}"), [""; 0]);
+            assert_eq!(found("vectorcraft", &dep("null", r#""bundled-fonts""#), &format!(r#"{{"default":["{krate}/bundled-fonts"]}}"#)), [""; 0]);
+            assert_eq!(found("vectorcraft", &dep(r#""dev""#, r#""testing""#), "{}"), [""; 0], "an app's own tests");
+            let shown = format!("vectorcraft: only a dev-dependency may turn on the feature `testing` of {krate}, which is for tests");
+            for kind in ["null", r#""build""#] {
+                assert_eq!(found("vectorcraft", &dep(kind, r#""testing""#), "{}"), [shown.as_str()], "{kind}");
+            }
+            assert_eq!(found("vectorcraft-ui-egui-tests-panels", &dep("null", r#""testing""#), "{}").len(), 1, "a normal dependency");
+            for suffix in ["/testing", "?/testing"] {
+                let shown = format!("vectorcraft-web: its feature `full` turns on the feature `testing` of {krate}, which is for tests");
+                let features = format!(r#"{{"full":["{krate}{suffix}"]}}"#);
+                assert_eq!(found("vectorcraft-web", &dep("null", ""), &features), [shown], "{features}");
+            }
+            let renamed = format!(r#"{{"name":"{krate}","kind":null,"rename":"ui","features":[]}}"#);
+            assert_eq!(found("vectorcraft-web", &renamed, r#"{"full":["ui/testing"]}"#).len(), 1, "the dependency under another name");
+            let own = found(krate, "", r#"{"default":["interface-fonts","testing"],"testing":[]}"#);
+            assert_eq!(own, [format!("{krate}: its feature `default` turns on its feature `testing`, which is for tests")]);
         }
-        let renamed = r#"{"name":"vectorcraft-ui-egui","kind":null,"rename":"ui","features":[]}"#;
-        assert_eq!(found("vectorcraft-web", renamed, r#"{"full":["ui/testing"]}"#).len(), 1, "the dependency under another name");
-        let own = found("vectorcraft-ui-egui", "", r#"{"default":["interface-fonts","testing"],"testing":["craft/ui-testing"]}"#);
-        assert_eq!(own, ["vectorcraft-ui-egui: its feature `default` turns on its feature `testing`, which is for tests"]);
+
+        let dialogs = r#"{"name":"vectorcraft-ui-dialogs","kind":null,"rename":null,"features":[]}"#;
+        assert!(found("vectorcraft-ui-egui", dialogs, r#"{"testing":["vectorcraft-ui-dialogs/testing"]}"#).is_empty());
+        assert_eq!(
+            found("vectorcraft-ui-egui", dialogs, r#"{"default":["vectorcraft-ui-dialogs/testing"]}"#),
+            ["vectorcraft-ui-egui: its feature `default` turns on the feature `testing` of vectorcraft-ui-dialogs, which is for tests"],
+        );
+        assert_eq!(
+            found("vectorcraft-web", dialogs, r#"{"testing":["vectorcraft-ui-dialogs/testing"]}"#),
+            ["vectorcraft-web: its feature `testing` turns on the feature `testing` of vectorcraft-ui-dialogs, which is for tests"],
+        );
     }
 
     #[test]

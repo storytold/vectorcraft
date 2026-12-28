@@ -96,27 +96,26 @@ fn icc_for(icc: Option<Vec<u8>>, space: ImageColorspace) -> Option<Arc<Vec<u8>>>
 }
 
 /// The reader of image `bytes`, in the format they are in. A TIFF's reads the image the file is
-/// shown as ([`vectorcraft_doc::cmyk::shown_image`]).
+/// shown as ([`vectorcraft_doc::cmyk::image_reader`]).
 fn image_reader(bytes: &[u8]) -> image::ImageResult<ImageReader<Patched<'_>>> {
     let insufficient = || image::ImageError::Limits(image::error::LimitError::from_kind(image::error::LimitErrorKind::InsufficientMemory));
-    let shown = vectorcraft_doc::cmyk::shown_image(bytes).ok_or_else(insufficient)?;
-    Ok(ImageReader::new(shown).with_guessed_format()?)
+    vectorcraft_doc::cmyk::image_reader(bytes).ok_or_else(insufficient)
 }
 
 /// The ICC profile image `bytes` carries: a TIFF's tag 34675 (read by the TIFF decoder itself, up
 /// to 16 MiB), another format's as its decoder reads it. `None` without one.
 pub(crate) fn source_icc(bytes: &[u8]) -> Option<Vec<u8>> {
-    let reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format().ok()?;
+    let format = vectorcraft_doc::cmyk::image_format(bytes);
     #[cfg(test)]
-    if reader.format() != Some(ImageFormat::Png) {
+    if format != Some(ImageFormat::Png) {
         TEST_RECODE_CONSTRUCTS.with(|count| count.set(count.get() + 1));
     }
-    if reader.format() == Some(ImageFormat::Tiff) {
+    if format == Some(ImageFormat::Tiff) {
         #[cfg(test)]
         TEST_RECODE_PROFILE_READS.with(|count| count.set(count.get() + 1));
         return vectorcraft_doc::cmyk::tiff_icc_profile(bytes);
     }
-    let mut decoder = reader.into_decoder().ok()?;
+    let mut decoder = ImageReader::with_format(Cursor::new(bytes), format?).into_decoder().ok()?;
     decoder.icc_profile().ok().flatten().filter(|icc| !icc.is_empty())
 }
 
@@ -204,7 +203,7 @@ pub(crate) fn decoded_image_or_refusal(
 ) -> Result<Image, Option<(u32, u32)>> {
     let header = recode_header(bytes).ok_or(None)?;
     let refused = Some(header.dims);
-    let budget = ImageBudget::new();
+    let budget = ImageBudget::new(bytes);
     let (raster, codec) = header.reserve_decode(bytes, &budget).ok_or(refused)?;
     let decoded_bytes = raster.bytes;
     let codec_bytes = codec.bytes;
@@ -261,10 +260,17 @@ pub(crate) fn lossless(
 /// many ([`fit_size`]).
 pub(crate) const MAX_EMBED_PIXELS: u64 = 1 << 27;
 
-/// The memory budget of one image [`recode`] decodes (bytes): what Open and Place decode an image
-/// within ([`vectorcraft_doc::MAX_RASTER_ALLOC`]). The decoded pixels, their conversions, the
-/// resampler's output and scratch and the samples written are all held within it at once.
-const MAX_RECODE_BYTES: u64 = vectorcraft_doc::MAX_RASTER_ALLOC;
+/// The memory budget of image `bytes` that [`recode`] decodes: what Open and Place decode it within
+/// ([`vectorcraft_doc::raster_allowance`]), or its test value on this thread when that is less. The
+/// decoded pixels, their conversions, the resampler's output and scratch and the samples written
+/// are all held within it at once.
+fn max_recode_bytes(bytes: &[u8]) -> u64 {
+    #[cfg(test)]
+    let most = TEST_RECODE_BYTES.get();
+    #[cfg(not(test))]
+    let most = u64::MAX;
+    vectorcraft_doc::raster_allowance(bytes).min(most)
+}
 
 #[cfg(test)]
 thread_local! {
@@ -272,10 +278,10 @@ thread_local! {
     pub(crate) static TEST_MAX_EMBED_PIXELS: Cell<u64> = const { Cell::new(MAX_EMBED_PIXELS) };
     /// [`max_color_bytes`] on this thread, lowered by tests that need an image past it.
     pub(crate) static TEST_MAX_COLOR_BYTES: Cell<u64> = const { Cell::new(vectorcraft_doc::MAX_RASTER_ALLOC) };
-    /// The memory budget left on this thread ([`MAX_RECODE_BYTES`]), lowered by tests. Each
+    /// The memory budget left on this thread ([`max_recode_bytes`]), lowered by tests. Each
     /// [`ImageBudget`] starts from it and writes its balance back, so a reservation that is not
     /// released shows in the next image's budget.
-    pub(crate) static TEST_RECODE_BYTES: Cell<u64> = const { Cell::new(MAX_RECODE_BYTES) };
+    pub(crate) static TEST_RECODE_BYTES: Cell<u64> = const { Cell::new(vectorcraft_doc::MAX_RASTER_ALLOC) };
     /// TIFF profile payload extractions on this thread.
     pub(crate) static TEST_RECODE_PROFILE_READS: Cell<u64> = const { Cell::new(0) };
     /// Decoder constructions after the budget admits an image.
@@ -330,7 +336,7 @@ pub(crate) fn raster_bytes((w, h): (u32, u32), bytes_per_pixel: u64) -> Option<u
     (u64::from(w) * u64::from(h)).checked_mul(bytes_per_pixel)
 }
 
-/// The memory budget of one image [`recode`] decodes: [`MAX_RECODE_BYTES`], from which each
+/// The memory budget of one image [`recode`] decodes: [`max_recode_bytes`], from which each
 /// allocation it covers is reserved before it is made.
 struct ImageBudget {
     /// The bytes not reserved.
@@ -338,13 +344,9 @@ struct ImageBudget {
 }
 
 impl ImageBudget {
-    /// A budget of [`MAX_RECODE_BYTES`] (its test value on this thread in tests).
-    fn new() -> Self {
-        #[cfg(test)]
-        let bytes = TEST_RECODE_BYTES.get();
-        #[cfg(not(test))]
-        let bytes = MAX_RECODE_BYTES;
-        Self { remaining: Cell::new(bytes) }
+    /// The budget of image `bytes` ([`max_recode_bytes`]).
+    fn new(bytes: &[u8]) -> Self {
+        Self { remaining: Cell::new(max_recode_bytes(bytes)) }
     }
 
     /// `bytes` reserved until the reservation is dropped; `None`, with nothing reserved, when
@@ -558,7 +560,7 @@ pub(crate) struct Recoded {
     /// Set when there wasn't enough memory for the inks of a CMYK image that is then left out
     /// ([`Self::unconverted`]) or written in RGB; not for a JPEG kept as it is, in its inks.
     pub no_memory: bool,
-    /// The source size (pixels) when the memory budget ([`MAX_RECODE_BYTES`]) or a decoder's
+    /// The source size (pixels) when the memory budget ([`max_recode_bytes`]) or a decoder's
     /// allocation limit refused the image, or its compressed JPEG data ran out of room.
     pub budget_refused: Option<(u32, u32)>,
     /// The source size (pixels) when it is more than are written ([`MAX_EMBED_PIXELS`]).
@@ -627,14 +629,15 @@ impl<'a> CmykTag<'a> {
 }
 
 /// JPEG `bytes` as they are embedded: without their `ICC_PROFILE` segments with `remove`
-/// ([`vectorcraft_doc::cmyk::jpeg_without_icc`]). `None` when those can't be taken out.
-pub(crate) fn jpeg_data(bytes: &[u8], remove: bool) -> Option<Vec<u8>> {
+/// ([`vectorcraft_doc::cmyk::jpeg_without_icc`]), otherwise `bytes` itself, shared. `None` when the
+/// segments can't be taken out.
+pub(crate) fn jpeg_data(bytes: &Arc<Vec<u8>>, remove: bool) -> Option<Arc<Vec<u8>>> {
     if remove && jpeg_has_icc(bytes) {
         // The shared rewriter only strips header metadata. Use decoded pixels if an ICC
         // segment between scans remains.
-        vectorcraft_doc::cmyk::jpeg_without_icc(bytes).filter(|data| !jpeg_has_icc(data))
+        vectorcraft_doc::cmyk::jpeg_without_icc(bytes).filter(|data| !jpeg_has_icc(data)).map(Arc::new)
     } else {
-        Some(bytes.to_vec())
+        Some(bytes.clone())
     }
 }
 
@@ -801,7 +804,7 @@ pub(crate) fn is_see_through(blob: &ImageBlob, sixteen_bit: bool) -> bool {
         if !color.has_alpha() {
             return false;
         }
-        let budget = ImageBudget::new();
+        let budget = ImageBudget::new(&blob.bytes);
         let Some((raster, codec)) = header.reserve_decode(&blob.bytes, &budget) else { return false };
         let codec_alloc = budget.remaining.get() + codec.bytes;
         let Ok(img) = reread_recode(&blob.bytes, raster.bytes, codec.bytes, codec_alloc) else { return false };
@@ -951,14 +954,14 @@ fn profile_peak(input: Raster, mono: bool, deep: bool) -> Option<(u64, Raster)> 
     Some((converting.max(classified), output))
 }
 
-/// `keep` for image `bytes` whose decoder can't be made within [`MAX_RECODE_BYTES`]: refused by
+/// `keep` for image `bytes` whose decoder can't be made within its budget: refused by
 /// the budget ([`Recoded::budget_refused`]) when the size its header declares is beyond it,
 /// [`Recoded::oversize`] when that size is beyond [`MAX_EMBED_PIXELS`].
 fn unreadable_header(bytes: &[u8], keep: Recoded) -> Recoded {
     let layout = craft_image_codecs::detect(bytes).and_then(|format| vectorcraft_doc::decode::decoded_layout(bytes, format));
     let Some((w, h, bpp)) = layout else { return keep };
     let dims = (w, h);
-    if raster_bytes(dims, bpp).is_none_or(|n| n > MAX_RECODE_BYTES) {
+    if raster_bytes(dims, bpp).is_none_or(|n| n > vectorcraft_doc::raster_allowance(bytes)) {
         return Recoded { budget_refused: Some(dims), ..keep };
     }
     let oversize = (u64::from(w) * u64::from(h) > max_embed_pixels()).then_some(dims);
@@ -1227,7 +1230,7 @@ fn recode_icc(bytes: &[u8], codec_bytes: u64, budget: &ImageBudget) -> image::Im
 /// for a WebP or GIF profile longer than [`MAX_ICC`], which [`valid_icc`] refuses (a TIFF's is
 /// at most [`MAX_ICC`] bytes, and a JPEG's segments can't hold more).
 fn profile_extraction_bytes(bytes: &[u8]) -> Option<u64> {
-    match image::guess_format(bytes).ok()? {
+    match vectorcraft_doc::cmyk::image_format(bytes)? {
         // The assembled profile starts at 1000 bytes and doubles, with the old allocation live.
         ImageFormat::Jpeg => {
             let len = jpeg_segments(bytes).filter(is_icc_segment).map(|(_, data)| data.len() as u64).sum::<u64>();
@@ -1313,7 +1316,7 @@ fn recode_header(bytes: &[u8]) -> Option<RecodeHeader> {
 /// ([`ToSrgb::grey`]). `interpolate` lets viewers smooth it. An image of more pixels than are
 /// written ([`MAX_EMBED_PIXELS`]) is never kept as it is ([`Recoded::oversize`]): it is scaled
 /// down to fit ([`fit_size`], [`fitted`]) before the settings apply. Decoding, classification,
-/// profile conversion, and the selected encoding path each fit one memory budget ([`MAX_RECODE_BYTES`]); otherwise
+/// profile conversion, and the selected encoding path each fit one memory budget ([`max_recode_bytes`]); otherwise
 /// the image is [`Recoded::budget_refused`]. An image that can't be decoded is kept as it is, with a
 /// warning when its pixels were to be converted to sRGB. When `convert` was to convert its
 /// colors, it is [`Recoded::unconverted`] if its header can't be read (it may be in color) or it
@@ -1321,7 +1324,7 @@ fn recode_header(bytes: &[u8]) -> Option<RecodeHeader> {
 /// oversized image's profile parses but its transform fails, the fitted source samples are
 /// written without that profile, with a conversion warning.
 pub(crate) fn recode(
-    bytes: &[u8],
+    bytes: &Arc<Vec<u8>>,
     size: (f64, f64),
     c: &CompressionSettings,
     interpolate: bool,
@@ -1358,7 +1361,7 @@ pub(crate) fn recode(
     {
         return Recoded { warning: color_rule.instead, ..keep };
     }
-    let budget = ImageBudget::new();
+    let budget = ImageBudget::new(bytes);
     let input = Raster {
         dims: source_dims,
         bpp: u64::from(original.bytes_per_pixel()),

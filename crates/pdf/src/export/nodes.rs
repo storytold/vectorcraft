@@ -1,14 +1,15 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::sync::Arc;
 
 use craft_geom::Vec2;
 use krilla::geom::Transform;
 use vectorcraft_doc::image_quad::max_stretch;
-use vectorcraft_doc::{MaskId, OpacityMask};
+use vectorcraft_doc::{MaskId, NodeId, OpacityMask};
 use vectorcraft_effects::{TILES_TOO_DETAILED, TILES_TOO_DETAILED_OFF_PLATE, TileWriter, TypeStrokes};
 
-use crate::tags::{Around, Tagging};
+use crate::tags::{Around, Tag, Tagging};
 
 use super::clip::ArtClip;
 use super::exporter::{
@@ -127,6 +128,22 @@ struct Measured {
     members: Vec<Measured>,
 }
 
+/// How many segments of clipping paths the box of one layer is checked against. Past it, art counts as
+/// if no clipping path hid it, which can only make the box larger.
+const MAX_CLIP_SEGMENTS: usize = 1 << 20;
+
+/// What the walk for the box of a layer's art ([`Exporter::drawn_box`]) knows.
+struct LayerArt {
+    /// Whether the boxes hold all the art.
+    certain: bool,
+    /// The clipping paths in the layer around the object, outermost first.
+    clips: Vec<ArtClip>,
+    /// The space of the layer → the space of the page.
+    to_page: Affine,
+    /// What is left of [`MAX_CLIP_SEGMENTS`].
+    segments_left: usize,
+}
+
 /// What a knockout element shows and where it paints if its box is exact.
 struct KnockoutArea {
     clear: bool,
@@ -198,7 +215,7 @@ struct ClipPaints {
     /// The opacity masks that the parts share.
     shared: SharedMasks,
     /// The tagging override of the strokes.
-    stroke_tagging: Option<Tagging>,
+    stroke_tagging: Option<StrokeTags>,
 }
 
 /// The fill of a clipping path while it is drawn, with the artwork it clips or before it.
@@ -206,12 +223,45 @@ struct ClipFill<'a> {
     node: &'a Node,
     /// What is around what the clipping path paints ([`crate::tags::PageLinks::open`]).
     own: Around,
-    /// Whether the clipping path is type.
-    text: bool,
+    /// The clipping path.
+    clip: &'a Node,
+    /// Whether the clipping path paints strokes over the artwork.
+    stroked: bool,
     /// The opacity masks that the parts of the clipping path share.
     shared: &'a mut SharedMasks,
     /// How the strokes of the clipping path are tagged, once its fill is drawn.
-    stroke_tagging: Option<Tagging>,
+    stroke_tagging: Option<StrokeTags>,
+}
+
+/// How the type in the strokes that a clipping path paints is tagged, after its fills.
+enum StrokeTags {
+    /// As other passes of type that the fills tagged.
+    Reuse(Tagging),
+    /// As in the fills, without the characters in this range of the inline graphic.
+    SkipNested(Range<usize>),
+}
+
+/// The frame positions in a clipping path that paints as a group of type.
+fn clip_frame_order(clip: &Node) -> HashMap<NodeId, usize> {
+    let mut order = HashMap::new();
+    clip.walk(&mut |frame| {
+        if matches!(frame.kind, NodeKind::Text(_)) {
+            let index = order.len();
+            order.entry(frame.id).or_insert(index);
+        }
+    });
+    order
+}
+
+/// Put the inline clipping frames in reading order in the slots where the two passes record them.
+fn order_inline_frames(clip: &Node, filled: &mut [(NodeId, String)], stroked: &mut [(NodeId, String)]) {
+    let order = clip_frame_order(clip);
+    let mut slots: Vec<_> = filled.iter_mut().chain(stroked).filter(|(id, _)| order.contains_key(id)).collect();
+    let mut frames: Vec<_> = slots.iter_mut().map(|slot| (slot.0, std::mem::take(&mut slot.1))).collect();
+    frames.sort_by_key(|(id, _)| order.get(id));
+    for (slot, frame) in slots.into_iter().zip(frames) {
+        *slot = frame;
+    }
 }
 
 /// The drawing of an opacity mask.
@@ -249,8 +299,76 @@ fn on_page(m: &Measured, page: Rect) -> bool {
 }
 
 /// Whether `b` is a box with an area.
-fn has_area(b: Rect) -> bool {
+pub(super) fn has_area(b: Rect) -> bool {
     b.x0 < b.x1 && b.y0 < b.y1
+}
+
+/// How far the `f32` numbers of a file can move art between `v0` and `v1` that it writes in a space placed
+/// at `scale`; 0 where that is less than 0.01. The control points of a cubic segment lie at most 5 times
+/// as far from the origin as the segment does.
+fn rounding(v0: f64, v1: f64, scale: f64) -> f64 {
+    let off = any_rounding(v0, v1) * scale;
+    if off >= 0.01 { off } else { 0.0 }
+}
+
+/// [`rounding`] in a space placed as it is, however small.
+fn any_rounding(v0: f64, v1: f64) -> f64 {
+    5.0 * v0.abs().max(v1.abs()) * f64::from(f32::EPSILON) / 2.0
+}
+
+/// `b` grown by how far the numbers of a file can move the art in it ([`rounding`]).
+pub(super) fn rounded_out(b: Rect) -> Rect {
+    b.inflate(rounding(b.x0, b.x1, 1.0), rounding(b.y0, b.y1, 1.0))
+}
+
+/// The farthest the numbers of a file can move art in the box `b`, across or down ([`any_rounding`]).
+pub(super) fn moved_by_rounding(b: Rect) -> f64 {
+    any_rounding(b.x0, b.x1).max(any_rounding(b.y0, b.y1))
+}
+
+/// `shown`, the box of art that is written in the box `own` and placed by `placed`, grown by how far the
+/// numbers of a file can move it ([`rounding`]).
+pub(super) fn placed_out(own: Rect, placed: Affine, shown: Rect) -> Rect {
+    let [a, b, c, d, ..] = placed.as_coeffs();
+    let scale = (a * a + b * b + c * c + d * d).sqrt();
+    let off = rounding(own.x0, own.x1, scale).max(rounding(own.y0, own.y1, scale));
+    shown.inflate(off, off)
+}
+
+/// Whether `n` holds a placed document, and the names of the symbols that it shows.
+fn placed_art(n: &Node) -> (bool, HashSet<&str>) {
+    let (mut placed, mut symbols) = (false, HashSet::new());
+    n.walk(&mut |c| match &c.kind {
+        NodeKind::PlacedDocument(_) => placed = true,
+        NodeKind::SymbolInstance { symbol, .. } => {
+            symbols.insert(symbol.as_str());
+        }
+        NodeKind::Text(t) => symbols.extend(t.runs.iter().filter_map(|r| r.inline.as_ref()).map(|art| art.symbol.as_str())),
+        _ => {}
+    });
+    (placed, symbols)
+}
+
+/// The names of the symbols of `doc` whose art holds a placed document, itself or in the symbols it shows.
+fn symbols_placing(doc: &Document) -> HashSet<&str> {
+    let mut shown_in: HashMap<&str, Vec<&str>> = HashMap::new();
+    let mut left = vec![];
+    for symbol in &doc.symbols {
+        let (placed, shown) = placed_art(&symbol.art);
+        if placed {
+            left.push(symbol.name.as_str());
+        }
+        for name in shown {
+            shown_in.entry(name).or_default().push(&symbol.name);
+        }
+    }
+    let mut placing = HashSet::new();
+    while let Some(name) = left.pop() {
+        if placing.insert(name) {
+            left.extend(shown_in.get(name).into_iter().flatten());
+        }
+    }
+    placing
 }
 
 /// The points of patch (`r`, `c`) of valid mesh `m` in the order a Type 6 shading lists them: down
@@ -1067,6 +1185,8 @@ impl Exporter<'_> {
             s.push_mask(krilla::mask::Mask::new(alpha, krilla::mask::MaskType::Alpha));
             match element.mask {
                 None => cover(s, page, element.level, 1.0),
+                // It draws nothing, and its mask isn't written either ([`Self::ends_symbol`]).
+                Some(_) if self.in_own_symbol(element.node) => cover(s, page, 0, 1.0),
                 Some(m) => {
                     cover(s, page, 0, 1.0);
                     let area = element.measured.bounds.filter(|_| !self.brushed(element.node));
@@ -1179,26 +1299,44 @@ impl Exporter<'_> {
             let mask_art = self.image_left_out.is_some();
             if !mask_art || rects_overlap(area, page) {
                 let narrow = mask_art && !rest.iter().any(|n| self.brushed(n));
+                let paper = self.paper;
+                let within = paper.intersect(rounded_out(area));
+                if has_area(within) {
+                    self.paper = within;
+                }
                 let page = if narrow { page.intersect(area) } else { page };
                 if let Some(fill) = &fill {
-                    let text = matches!(clip.kind, NodeKind::Text(_));
-                    let mut fill = ClipFill { node: fill, own, text, shared: &mut shared, stroke_tagging: None };
+                    let mut fill = ClipFill { node: fill, own, clip, stroked: stroke.is_some(), shared: &mut shared, stroke_tagging: None };
                     self.knockout_children(s, &rest, page, false, Some(&mut fill));
                     stroke_tagging = fill.stroke_tagging;
                 } else {
                     self.children(s, &rest, page);
                 }
+                self.paper = paper;
             }
             self.art_clips.pop();
             s.pop();
         }
         if let Some(stroke) = stroke {
-            if let Some(stroke_tagging) = stroke_tagging {
-                let tagging = std::mem::replace(&mut self.tagging, stroke_tagging);
-                self.clip_part(s, (&stroke, own), page, &mut shared);
-                self.tagging = tagging;
-            } else {
-                self.clip_part(s, (&stroke, own), page, &mut shared);
+            match stroke_tagging {
+                Some(StrokeTags::Reuse(tagging)) => {
+                    let tagging = std::mem::replace(&mut self.tagging, tagging);
+                    self.clip_part(s, (&stroke, own), page, &mut shared);
+                    self.tagging = tagging;
+                }
+                Some(StrokeTags::SkipNested(filled)) => {
+                    let Tagging::Inside(shown) = &mut self.tagging else { return };
+                    let before = shown.skip_nested.len();
+                    let stroke_start = shown.nested.len();
+                    shown.skip_nested.extend(shown.nested[filled.clone()].iter().map(|(id, _)| *id));
+                    self.clip_part(s, (&stroke, own), page, &mut shared);
+                    if let Tagging::Inside(shown) = &mut self.tagging {
+                        shown.skip_nested.truncate(before);
+                        let (earlier, stroked) = shown.nested.split_at_mut(stroke_start);
+                        order_inline_frames(clip, &mut earlier[filled], stroked);
+                    }
+                }
+                None => self.clip_part(s, (&stroke, own), page, &mut shared),
             }
         }
     }
@@ -1213,21 +1351,30 @@ impl Exporter<'_> {
         std::mem::swap(&mut self.shared_masks, shared);
     }
 
-    /// Draw `fill`, whose box is `measured` when the caller has it.
+    /// Draw `fill`, whose box is `measured` when the caller has it, and set how the type in the strokes
+    /// of its clipping path is tagged after it.
     fn clip_fill(&mut self, s: &mut Surface, fill: &mut ClipFill, page: Rect, measured: Option<&Measured>) {
+        let clips_as_type = fill.clip.clips_as_type();
         let nested = |tagging: &Tagging| if let Tagging::Inside(shown) = tagging { shown.nested.len() } else { 0 };
         let before = (self.tags.len(), nested(&self.tagging));
         std::mem::swap(&mut self.shared_masks, fill.shared);
         let outside = self.linked.enter(fill.own);
+        let grouped = clips_as_type && matches!(fill.clip.kind, NodeKind::Group { .. });
+        let reserved = (grouped && fill.stroked && matches!(self.tagging, Tagging::On)).then(|| self.reserve_tags(fill.clip));
+        if let Some(tags) = &reserved {
+            self.tagging = Tagging::Reserved(tags.clone());
+        }
         self.measured_node(s, fill.node, page, false, measured);
         self.linked.enter(outside);
         std::mem::swap(&mut self.shared_masks, fill.shared);
-        if fill.text {
-            if nested(&self.tagging) > before.1 {
-                fill.stroke_tagging = Some(Tagging::Off);
-            } else if self.tags.len() > before.0 {
-                fill.stroke_tagging = u32::try_from(before.0).ok().map(Tagging::Again);
-            }
+        let after = nested(&self.tagging);
+        if let Some(tags) = reserved {
+            self.tagging = Tagging::On;
+            fill.stroke_tagging = Some(StrokeTags::Reuse(Tagging::AgainFrom(tags)));
+        } else if clips_as_type && after > before.1 {
+            fill.stroke_tagging = Some(StrokeTags::SkipNested(before.1..after));
+        } else if clips_as_type && self.tags.len() > before.0 {
+            fill.stroke_tagging = u32::try_from(before.0).ok().map(Tagging::Again).map(StrokeTags::Reuse);
         }
     }
 
@@ -1279,8 +1426,7 @@ impl Exporter<'_> {
         }
         let mut stroke_tagging = None;
         if let Some(fill) = &fill {
-            let text = matches!(clip.kind, NodeKind::Text(_));
-            let mut fill = ClipFill { node: fill, own, text, shared: &mut shared, stroke_tagging: None };
+            let mut fill = ClipFill { node: fill, own, clip, stroked: stroke.is_some(), shared: &mut shared, stroke_tagging: None };
             self.clip_fill(s, &mut fill, page, None);
             stroke_tagging = fill.stroke_tagging;
         }
@@ -1353,6 +1499,30 @@ impl Exporter<'_> {
         self.layers && (written(n) || matches!(&n.kind, NodeKind::Group { children, clip: true } if children.iter().any(|c| written(c))))
     }
 
+    /// Reserve a tag for each type object in `clip`, in their reading order, before a pass marks any
+    /// of them, and count each to the link it is in. A tag that no pass uses gets no element.
+    fn reserve_tags(&mut self, clip: &Node) -> Arc<HashMap<NodeId, u32>> {
+        fn reserve(ex: &mut Exporter, n: &Node, places: &mut HashMap<NodeId, u32>) {
+            if matches!(n.kind, NodeKind::Text(_))
+                && !places.contains_key(&n.id)
+                && let Ok(index) = u32::try_from(ex.tags.len())
+            {
+                places.insert(n.id, index);
+                ex.linked.add_text(index);
+                ex.tags.push(Tag { node: n.id, actual: None });
+            }
+            for c in n.children().into_iter().flatten() {
+                let outside = ex.open_link(c);
+                reserve(ex, c, places);
+                ex.linked.enter(outside);
+            }
+        }
+
+        let mut places = HashMap::new();
+        reserve(self, clip, &mut places);
+        Arc::new(places)
+    }
+
     /// [`Self::node`] with the box of `n` in `measured`, when its parent measured it.
     fn measured_node(&mut self, s: &mut Surface, n: &Node, page: Rect, force: bool, measured: Option<&Measured>) {
         if self.layers
@@ -1361,7 +1531,7 @@ impl Exporter<'_> {
             && (printable || self.non_printing)
             && let Some(&i) = self.layer_index.get(&address(n))
         {
-            self.pdf_layer(s, n, i, page);
+            self.pdf_layer(s, n, i, page, measured);
             return;
         }
         if !force && !n.visible {
@@ -1388,6 +1558,9 @@ impl Exporter<'_> {
         // group it can still knock out what is below it.
         if !self.knockout && !self.unseen_art && self.shows_nothing(n) {
             self.with_unseen(true, |ex| ex.measured_node(s, n, page, force, measured));
+            return;
+        }
+        if self.ends_symbol(n) {
             return;
         }
         self.warn_raster(&n.appearance.effects, || format!("{} objects", n.kind_label().to_lowercase()));
@@ -1439,9 +1612,7 @@ impl Exporter<'_> {
                 self.clip_children(s, children, page);
             }
             NodeKind::SymbolInstance { symbol, xf } => {
-                if let Some(art) = self.symbol_art(n, symbol, *xf) {
-                    self.node(s, &art, page, true);
-                }
+                self.symbol_instance(s, n, (symbol, *xf), page);
             }
             NodeKind::Compound { children, .. } => {
                 self.position_art_links(children);
@@ -1526,11 +1697,127 @@ impl Exporter<'_> {
     /// Draw layer `n` as PDF layer `i`: hidden layers and sublayers are written too (their group
     /// is off).
     #[inline(never)]
-    fn pdf_layer(&mut self, s: &mut Surface, n: &Node, i: usize, page: Rect) {
+    fn pdf_layer(&mut self, s: &mut Surface, n: &Node, i: usize, page: Rect, measured: Option<&Measured>) {
         let enclosing = std::mem::replace(&mut self.in_layer, address(n));
-        let paper = self.paper;
-        crate::forms::layer_form(s, i, paper, |s| self.node(s, n, page, true));
+        let own = measured.is_none().then(|| self.measure(n));
+        let measured = measured.or(own.as_ref());
+        let area = self.layer_area(s, n, measured);
+        crate::forms::layer_form(s, i, area, |s| self.measured_node(s, n, page, true, measured));
         self.in_layer = enclosing;
+    }
+
+    /// The area the layer paints within the page and open clips. Uses the full available area
+    /// when the layer paints nothing there or its bounds are uncertain.
+    fn layer_area(&self, s: &Surface, n: &Node, measured: Option<&Measured>) -> Rect {
+        let to_page = crate::surface::affine(s.page_transform());
+        let mut art = LayerArt { certain: true, clips: vec![], to_page, segments_left: MAX_CLIP_SEGMENTS };
+        let drawn = measured.and_then(|m| self.drawn_box(n, m, self.paper, &mut art));
+        drawn.filter(|_| art.certain).unwrap_or(self.paper)
+    }
+
+    /// Whether one of the clipping paths around the box `b` hides all of it: those around the layer
+    /// ([`Exporter::art_clips`]) and those in it. The numbers of the file can move the art in `b` by
+    /// `moved`. `false` when that takes too long to tell.
+    fn clipped_away(&self, b: Rect, moved: f64, art: &mut LayerArt) -> bool {
+        self.art_clips.iter().chain(&art.clips).any(|clip| {
+            let Some(left) = art.segments_left.checked_sub(clip.outline().elements().len()) else { return false };
+            art.segments_left = left;
+            !clip.may_show(b, moved, art.to_page)
+        })
+    }
+
+    /// The box of what `n` paints within `within` and the clipping paths of `art`. Hidden PDF layers
+    /// count too. Clears [`LayerArt::certain`] if the bounds may miss painted art.
+    fn drawn_box(&self, n: &Node, measured: &Measured, within: Rect, art: &mut LayerArt) -> Option<Rect> {
+        if n.opacity <= 0.0 {
+            return None;
+        }
+        let written = self.written();
+        let bounds = match &n.kind {
+            NodeKind::Layer { clip: false, .. } | NodeKind::Group { clip: false, .. } => {
+                let members = n.editing_children().iter().zip(&measured.members).filter(|(c, _)| written.writes(c));
+                // Its own fills and strokes go round members that paint nothing too.
+                if n.appearance.items.iter().any(|i| self.item_shows(i)) {
+                    art.certain &= !self.brushed(n) && !self.places_document(n);
+                    let reach = self.shown_outset(&n.appearance);
+                    members.map(|(_, m)| m.bounds).fold(None, craft_geom::union_opt).map(|b| b.inflate(reach, reach))
+                } else {
+                    return members.map(|(c, m)| self.drawn_box(c, m, within, art)).fold(None, craft_geom::union_opt);
+                }
+            }
+            NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } => {
+                art.certain &= !self.brushed(n);
+                let whole = measured.bounds?;
+                let (clip, clipped) = vectorcraft_doc::split_clipping_path(children)?;
+                let paint = clip.clip_paint();
+                let shows = |part: &Node| {
+                    self.draws_something(part)
+                        && match &part.kind {
+                            NodeKind::Text(t) => self.painted_type_box(part, t, Some(whole)).is_some(),
+                            _ => true,
+                        }
+                };
+                let painted = [&paint.background, &paint.fill, &paint.stroke].into_iter().flatten().any(shows);
+                if painted || !whole.is_finite() || n.appearance.items.iter().any(|i| self.item_shows(i)) {
+                    Some(whole)
+                } else {
+                    let within = within.intersect(rounded_out(whole));
+                    // Without an outline there is no clipping path to check the members by.
+                    let outline = vectorcraft_effects::clip_outline(clip).map(|outline| ArtClip::new(Arc::new(outline), art.to_page));
+                    let around = art.clips.len();
+                    art.clips.extend(outline);
+                    let certain = std::mem::replace(&mut art.certain, true);
+                    let members = clipped.filter(|c| written.writes(c)).map(|c| self.drawn_box(c, &self.measure(c), within, art));
+                    let drawn = members.fold(None, craft_geom::union_opt);
+                    art.clips.truncate(around);
+                    let inside = std::mem::replace(&mut art.certain, certain);
+                    return if inside { drawn } else { Some(within).filter(|b| has_area(*b)) };
+                }
+            }
+            NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::RulerGuide { .. } if !self.draws_something(n) => None,
+            NodeKind::Text(t) => {
+                art.certain &= !self.brushed(n) && !self.places_document(n);
+                let past = measured.bounds.is_some_and(|b| b.is_finite() && !has_area(rounded_out(b).intersect(within)));
+                if past || !art.certain {
+                    return None;
+                }
+                self.type_box(n, t, measured.bounds)
+            }
+            _ => {
+                art.certain &= !self.brushed(n) && !self.places_document(n);
+                self.shown_box(n, measured.bounds)
+            }
+        }?;
+        if !bounds.is_finite() {
+            art.certain = false;
+            return None;
+        }
+        // Art is rounded where it is written, which can be far past the page.
+        let moved = moved_by_rounding(bounds);
+        let bounds = rounded_out(bounds).intersect(within);
+        (has_area(bounds) && !self.clipped_away(bounds, moved, art)).then_some(bounds)
+    }
+
+    /// `measured`, the box of `n`, or a smaller one for a path or compound path with fills or strokes that
+    /// show nothing ([`Self::item_shows`]): the box without them. Effects of the whole object can take
+    /// their settings from any of its strokes, so with one the box stays.
+    pub(super) fn shown_box(&self, n: &Node, measured: Option<Rect>) -> Option<Rect> {
+        let path = matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
+        // One without a paint takes no room in the box as it is.
+        let clear = |i: &AppearanceItem| i.visible() && !i.paint().is_none() && !self.item_shows(i);
+        if !path || !n.appearance.effects.is_empty() || !n.appearance.items.iter().any(clear) {
+            return measured;
+        }
+        let mut shown = n.clone();
+        shown.appearance.items.retain(|i| self.item_shows(i));
+        self.painted_box(&shown)
+    }
+
+    /// Whether `n` draws a placed document, whose art can paint past its frame, itself or in the symbols
+    /// it shows.
+    fn places_document(&self, n: &Node) -> bool {
+        let (placed, symbols) = placed_art(n);
+        placed || symbols.iter().any(|name| self.symbols_placing.get_or_init(|| symbols_placing(self.doc)).contains(name))
     }
 
     /// Open opacity mask `m` over what is drawn next, which paints in the box `area` (anywhere on `page`
@@ -1620,6 +1907,36 @@ impl Exporter<'_> {
                 }
             }
         }
+    }
+
+    /// Whether `n` is an instance of a symbol whose art is being drawn.
+    fn in_own_symbol(&self, n: &Node) -> bool {
+        let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return false };
+        self.symbols.symbol(symbol).is_some_and(|sym| self.open_symbols.contains(&address(&sym.art)))
+    }
+
+    /// Whether `n` is an instance of a symbol whose art is being drawn ([`Self::in_own_symbol`]).
+    /// The canvas and PDF export both draw nothing for the instance.
+    /// Only PDF export skips its opacity mask too.
+    /// Warns unless drawing [unseen art](Self::unseen_art).
+    #[inline(never)]
+    fn ends_symbol(&mut self, n: &Node) -> bool {
+        let ends = self.in_own_symbol(n);
+        if ends && !self.unseen_art {
+            self.warn(vectorcraft_doc::depth::symbols_note());
+        }
+        ends
+    }
+
+    /// Draw the art of instance `n` of the symbol named `symbol`, placed by `xf`, with the symbol in
+    /// [`Exporter::open_symbols`] ([`Self::ends_symbol`]).
+    #[inline(never)]
+    fn symbol_instance(&mut self, s: &mut Surface, n: &Node, (symbol, xf): (&str, Affine), page: Rect) {
+        let Some(drawn) = self.symbols.symbol(symbol).map(|sym| address(&sym.art)) else { return };
+        let Some(art) = self.symbol_art(n, symbol, xf) else { return };
+        self.open_symbols.push(drawn);
+        self.node(s, &art, page, true);
+        self.open_symbols.pop();
     }
 
     /// The art to draw for instance `n` of `symbol`, placed by `xf`. `None` for a missing symbol,
@@ -1717,7 +2034,8 @@ impl Exporter<'_> {
             if let Some(children) = g.children() {
                 // Only a blend object gets here with this set, and the caller sets it back.
                 self.knockout &= g.knockout == vectorcraft_doc::Knockout::On && !self.knockout_adds_nothing(children);
-                self.children(s, children, page);
+                // A clipped Repeater becomes the clip group of its boundary and copies.
+                if g.clips() { self.clip_children(s, children, page) } else { self.children(s, children, page) }
             }
             self.mesh_plates = outer_plates;
             if let Some(outer) = outer {
@@ -2369,9 +2687,12 @@ impl Exporter<'_> {
     #[inline(never)]
     pub(super) fn tile_instances(&mut self, s: &mut Surface, def: &vectorcraft_doc::PatternDef, at: Affine, area: Rect, shown: Option<&[Rect]>) {
         let runs = super::paint::tile_art(def, &self.symbols);
-        let (mounted_origin, placement, share) = (self.mounted_origin, self.tile_placement, self.drawn_share);
-        self.drawn_share *= def.drawn_share((self.on_page(s) * at).determinant().abs().sqrt() * share);
+        let (mounted_origin, placement, drawn) = (self.mounted_origin, self.tile_placement, self.drawn_space);
+        self.drawn_space = def.drawn_space(self.on_page(s) * at, drawn);
         self.pattern_depth += 1;
+        // Fills in and outside a symbol's art can share a written tile, so it holds the same art for
+        // both. A symbol that shows itself through a pattern ends at the pattern's nesting limit.
+        let open_symbols = std::mem::take(&mut self.open_symbols);
         // An object drawn already placed has its symbols cut at their size in the pattern. The art of
         // cut instances counts toward the symbol objects, as `symbol_art` counts it. Past the limit
         // the instances stay, and `symbol_art` leaves out those that don't fit.
@@ -2440,8 +2761,9 @@ impl Exporter<'_> {
                 }
             }
         }
+        self.open_symbols = open_symbols;
         self.pattern_depth -= 1;
-        (self.mounted_origin, self.tile_placement, self.drawn_share) = (mounted_origin, placement, share);
+        (self.mounted_origin, self.tile_placement, self.drawn_space) = (mounted_origin, placement, drawn);
     }
 
     /// The box round the `shown` parts that object `n` of a tile, placed by `placed`, reaches, in the
@@ -4332,6 +4654,40 @@ mod tests {
         assert!(exporter.warnings.iter().any(|w| w == KNOCKOUT_SHAPES), "{:?}", exporter.warnings);
         let pixels = vectorcraft_testkit::raster::render_artboard(&crate::import(&pdf.finish().unwrap()).unwrap());
         (pixels, MASKS_DRAWN.get())
+    }
+
+    #[test]
+    fn a_box_grows_by_the_rounding_of_the_space_its_art_is_written_in() {
+        let own = Rect::new(16_384.0, 0.0, 16_384.000_9, 1.0);
+        let enlarged = Affine::new([4096.0, 0.0, 0.0, 1.0, -4096.0 * 16_384.0, 0.0]);
+        let shown = enlarged.transform_rect_bbox(own);
+        // The file holds 16384 for the right edge.
+        let moved = shown.x1 - (enlarged * craft_geom::Point::new(f64::from(own.x1 as f32), 0.0)).x;
+        assert!(moved > 3.0 && placed_out(own, enlarged, shown).x1 >= shown.x1 + moved, "{moved}");
+        assert_eq!(placed_out(own, Affine::IDENTITY, own), own);
+        let near = Rect::new(-1000.0, 0.0, 1000.0, 10.0);
+        assert_eq!(rounded_out(near), near);
+    }
+
+    #[test]
+    fn symbols_that_hold_each_other_end_the_search_for_placed_documents() {
+        let mut d = Document::new(10.0, 10.0);
+        let instance = |name: &str| Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: name.into(), xf: Affine::IDENTITY });
+        let placed = vectorcraft_doc::PlacedDocument {
+            link: vectorcraft_doc::LinkInfo::new("/art/placed.vectorcraft"),
+            key: "placed-1".into(),
+            bounding: true,
+            page_box: vectorcraft_doc::placed_document::PageBox::Crop,
+            width: 4.0,
+            height: 2.0,
+            xf: Affine::IDENTITY,
+            placement: Default::default(),
+        };
+        let first = Node::group(NodeId(0), vec![instance("Second").into(), Node::new(NodeId(0), NodeKind::PlacedDocument(Box::new(placed))).into()]);
+        for (name, art) in [("First", first), ("Second", instance("First")), ("Loop", instance("Loop"))] {
+            d.symbols.push(Symbol { dynamic: false, name: name.into(), art: Arc::new(art) });
+        }
+        assert_eq!(symbols_placing(&d), HashSet::from(["First", "Second"]));
     }
 
     /// An instance of a dynamic symbol whose art holds an instance of the same symbol with the same

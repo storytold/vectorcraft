@@ -252,28 +252,30 @@ fn app_bar_in(chrome: craft::host::target::WindowChrome) -> Shown {
     bar
 }
 
-/// The ArtCraft mark shows in every window frame, directly left of Home and right of the app icon where the bar draws
-/// one, and stays inside the bar at UI scales 1 and 2.
+/// The app icon, the ArtCraft mark and Home start the bar in that order in every window frame, on one line, and stay
+/// inside the bar at UI scales 1 and 2 and in a narrow window.
 #[test]
-fn the_artcraft_mark_sits_left_of_home_in_every_window_frame() {
+fn the_app_icon_and_the_artcraft_mark_sit_left_of_home_in_every_window_frame() {
     use craft::host::target::WindowChrome;
-    for (chrome, has_icon) in [(WindowChrome::Integrated, true), (WindowChrome::Native, false)] {
+    for chrome in [WindowChrome::Integrated, WindowChrome::Native, WindowChrome::Inset] {
         let mut bar = app_bar_in(chrome);
-        for scale in [1.0_f32, 2.0] {
+        for (scale, width) in [(1.0_f32, 1600.0_f32), (2.0, 1600.0), (2.0, 800.0)] {
+            let case = format!("{chrome:?} at scale {scale}, {width} wide");
             bar.app().session.prefs.ui_scaling = f64::from(scale);
             bar.fixture.ctx().set_zoom_factor(scale);
-            bar.fixture.window(egui::vec2(1600.0, 1000.0) / scale);
+            bar.fixture.window(egui::vec2(width, 1000.0) / scale);
             bar.settle();
-            let rect = |name: &str| bar.app_bar_control(name).map(|control| control.rect);
-            let mark = rect("About VectorCraft").unwrap_or_else(|| panic!("the mark shows in {:?}", bar.names()));
-            let home = rect("Home").expect("Home shows");
+            let rect = |name: &str| bar.app_bar_control(name).unwrap_or_else(|| panic!("{case}: {name} is missing from {:?}", bar.names())).rect;
+            let (icon, mark, home) = (rect("VectorCraft"), rect("About VectorCraft"), rect("Home"));
             let window = bar.fixture.ctx().content_rect();
             let title = craft::ui::runtime::env::Env::of_root(bar.fixture.ctx()).tokens.size.bar.title;
-            assert!(mark.top() >= window.top() && mark.bottom() <= window.top() + title, "{mark:?} is outside the {title} pt bar");
-            assert!(mark.right() <= home.left(), "the mark {mark:?} is left of Home {home:?}");
-            let icon = rect("VectorCraft");
-            assert_eq!(icon.is_some(), has_icon, "the app icon in {chrome:?}");
-            assert!(icon.is_none_or(|icon| icon.right() <= mark.left()), "the app icon {icon:?} is left of the mark {mark:?}");
+            let strip = egui::Rect::from_min_size(window.min, egui::vec2(window.width(), title));
+            for (name, rect) in [("the app icon", icon), ("the mark", mark), ("Home", home)] {
+                assert!(strip.contains_rect(rect), "{case}: {name} at {rect:?} is outside the {title} pt bar");
+                assert!((rect.center().y - mark.center().y).abs() <= 1.0, "{case}: {name} at {rect:?} is not level with the mark {mark:?}");
+            }
+            assert!(icon.right() <= mark.left(), "{case}: the app icon {icon:?} is not left of the mark {mark:?}");
+            assert!(mark.right() <= home.left(), "{case}: the mark {mark:?} is not left of Home {home:?}");
         }
     }
 }
@@ -542,7 +544,8 @@ fn the_status_bar_rotation_picker_requires_a_document_view() {
 }
 
 /// While background work runs the status bar shows it where the message was, with the count of the jobs after the
-/// first, and the message of the work's result takes the same place when it ends. Screen readers find the progress.
+/// first, and the message of the work's result takes the same place when it ends. Screen readers find the progress. A
+/// command refused meanwhile shows why after the progress.
 #[test]
 fn background_activity_keeps_the_status_message_origin() {
     let mut bar = status_readout_app();
@@ -574,7 +577,14 @@ fn background_activity_keeps_the_status_message_origin() {
     let message = status_text(&several, "Saving test.vectorcraft");
     assert!(message.text.ends_with("(+1)"), "{message:?}");
     assert_eq!(message.at.x, before);
+    assert!(!several.iter().any(|t| t.text.starts_with("Exporting")), "the count stands for the second job's line: {several:?}");
     assert!(!bar.fixture.by_role(Role::PROGRESS_INDICATOR).is_empty(), "the busy progress stays accessible: {:?}", bar.names());
+    let refused = bar.app().run("layer.delete", json!({"ids": [999_999]})).unwrap_err();
+    assert_eq!(bar.app().ui.status, refused);
+    let both = status_readout_frame(&mut bar);
+    let progress = status_text(&both, "Saving test.vectorcraft");
+    assert_eq!(progress.at.x, before, "the progress stays where it was");
+    assert!(status_text(&both, "invalid parameters").at.x > progress.at.x, "the refusal shows after it: {both:?}");
     tx.send(()).unwrap();
     crate::background::wait_all(&mut bar.app());
     let after = status_readout_frame(&mut bar);
@@ -1115,7 +1125,7 @@ fn direct_selection_bar() -> (Shown, serde_json::Value) {
 fn the_point_options_menu_sets_each_preference() {
     let (mut bar, _) = direct_selection_bar();
     let rows = [
-        ("Show Handles When Multiple Anchors Are Selected", "showHandlesMultipleAnchors", false),
+        ("Show Handles When Multiple Anchors Are Selected", "showHandlesMultipleAnchors", true),
         ("Delete Removes Anchor Points and Keeps Paths Joined", "deleteKeepsPathsJoined", true),
         ("Double-Click Adds Anchor Points", "doubleClickAddsAnchorPoints", true),
         ("Keep Handle Angles When Reshaping Segments", "reshapeKeepsHandleAngles", true),
@@ -1141,10 +1151,10 @@ fn the_point_options_menu_sets_each_preference() {
 #[test]
 fn the_point_options_menu_follows_the_preferences() {
     let (mut bar, _) = direct_selection_bar();
-    bar.app().run("prefs.set", json!({"values": {"showHandlesMultipleAnchors": false, "reshapeKeepsHandleAngles": true}})).unwrap();
+    bar.app().run("prefs.set", json!({"values": {"showHandlesMultipleAnchors": true, "reshapeKeepsHandleAngles": true}})).unwrap();
     bar.settle().click("Point Options").settle();
     for (label, on) in [
-        ("Show Handles When Multiple Anchors Are Selected", false),
+        ("Show Handles When Multiple Anchors Are Selected", true),
         ("Double-Click Adds Anchor Points", false),
         ("Keep Handle Angles When Reshaping Segments", true),
     ] {
@@ -5008,7 +5018,11 @@ fn regular_width_tab_titles_widens_the_document_tabs() {
     let mut bar = Shown::new(app, egui::vec2(1600.0, 200.0), tabs_with_views);
     let fonts = |faces: &[EmbeddedFace]| {
         let semibold = Family::named(SEMIBOLD).weight(600);
-        UiFonts::new(&I18nScripts).craft_faces(&vectorcraft_text::INTERFACE_FACES).craft_faces(faces).family(semibold)
+        UiFonts::new(&I18nScripts)
+            .craft_faces(&vectorcraft_text::INTERFACE_FACES)
+            .packed_faces(vectorcraft_text::craft_fonts::packed_interface_faces())
+            .craft_faces(faces)
+            .family(semibold)
     };
     fonts(&[TAB]).install(bar.fixture.ctx());
     let read = |bar: &mut Shown| -> Vec<f32> {

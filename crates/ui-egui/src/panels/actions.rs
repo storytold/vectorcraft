@@ -20,12 +20,12 @@ use crate::{UiState, VectorcraftApp};
 
 pub(crate) mod edits;
 pub(crate) mod files;
-mod keys;
+use vectorcraft_ui_dialogs::panels::actions::keys;
 pub(crate) mod menu;
 pub(crate) mod model;
 pub(crate) mod playback;
 pub(crate) use model::prefs;
-mod recorded;
+use vectorcraft_ui_dialogs::panels::actions::recorded;
 mod recording;
 mod step_dialogs;
 #[cfg(test)]
@@ -67,7 +67,7 @@ pub use playback::{
     deserialize_playback, play, play_action, play_at, playback_drawn, playback_held, playback_options, playback_shown, tick_playback,
     waiting_at_stop,
 };
-pub(crate) use playback::{KnownCommands, add_script_actions, has_stop, is_ui_step, shown_text, step_place, stop_params, unknown_commands};
+pub(crate) use playback::{KnownCommands, add_script_actions, shown_text, step_place, stop_params, unknown_commands};
 pub use recording::{START_RECORDING, STOP_RECORDING, record, stop};
 pub(crate) use recording::{
     WriteSnapshot, WrittenStep, WrittenSteps, after_journaled_edit, after_recorded_command, before_recorded_command, recording_id, recording_start,
@@ -106,6 +106,8 @@ struct ActionHost {
     pending: Vec<ActionStep>,
     playing: bool,
     with_dialog: DialogSteps,
+    /// Whether the Window menu lists all panels in one list, which the menu path of a step follows.
+    panels_in_one_list: bool,
 }
 
 impl ActionHost {
@@ -116,7 +118,8 @@ impl ActionHost {
             .and_then(|_| recording::recording_start(app))
             .map(|start| model::steps_from(app.session.journal_for_action(start)))
             .unwrap_or_default();
-        Self { recording, pending, playing: app.ui.action_playing.is_some(), with_dialog }
+        let panels_in_one_list = app.session.prefs.window_panels_in_one_list;
+        Self { recording, pending, playing: app.ui.action_playing.is_some(), with_dialog, panels_in_one_list }
     }
 }
 
@@ -129,7 +132,7 @@ impl ActionsHost for ActionHost {
             SELECT_OBJECT_STEP => crate::i18n::fmt(tl!("Select Object: {note}"), &[("note", first_line("note"))]),
             id => vectorcraft_engine::find_command(id)
                 .map(|c| crate::i18n::t_id(id, c.label).to_string())
-                .or_else(|| crate::menus::app_step_label(crate::i18n::current(), id, &step.params))
+                .or_else(|| crate::menus::app_step_label(crate::i18n::current(), self.panels_in_one_list, id, &step.params))
                 .unwrap_or_else(|| id.to_string()),
         }
     }

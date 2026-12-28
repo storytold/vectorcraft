@@ -7,31 +7,79 @@ pub use vectorcraft_ui_dialogs::{
 };
 pub(crate) use vectorcraft_ui_dialogs::{simplify_slider, smooth_slider, tool_options};
 
-pub mod action_batch;
-pub mod action_insert_menu_item;
-pub mod action_new;
-pub mod action_playback;
-pub mod action_select_object;
-pub mod action_set_options;
+pub mod action_batch {
+    #[cfg(test)]
+    pub(crate) use vectorcraft_ui_dialogs::action_batch::testing::*;
+    pub use vectorcraft_ui_dialogs::action_batch::*;
+
+    #[cfg(test)]
+    mod tests;
+}
+pub mod action_insert_menu_item {
+    #[cfg(test)]
+    pub(crate) use vectorcraft_ui_dialogs::action_insert_menu_item::testing::*;
+    pub use vectorcraft_ui_dialogs::action_insert_menu_item::*;
+
+    #[cfg(test)]
+    mod tests;
+}
+pub mod action_new {
+    pub use vectorcraft_ui_dialogs::action_new::*;
+
+    #[cfg(test)]
+    mod tests;
+}
+pub use vectorcraft_ui_dialogs::action_playback;
+pub use vectorcraft_ui_dialogs::action_select_object;
+pub use vectorcraft_ui_dialogs::action_set_options;
 pub(crate) mod action_step;
-pub mod action_stop;
-pub mod action_studio_limit;
-pub(crate) mod actions;
+pub use vectorcraft_ui_dialogs::action_stop;
+pub use vectorcraft_ui_dialogs::action_studio_limit;
+pub(crate) use vectorcraft_ui_dialogs::actions;
 pub(crate) mod artboard_guide_label;
 pub mod artboard_options;
 pub mod attributes_panel_options;
 pub(crate) mod batch;
 pub mod blend_options;
 pub(crate) mod brush_art_options;
-pub mod brush_delete;
+pub mod brush_delete {
+    pub use vectorcraft_ui_dialogs::brush_delete::*;
+
+    #[cfg(test)]
+    pub(super) mod tests;
+}
 pub mod brush_options;
-pub mod brush_replace_art;
+pub mod brush_replace_art {
+    pub use vectorcraft_ui_dialogs::brush_replace_art::*;
+
+    #[cfg(test)]
+    mod tests;
+}
 pub mod bullets_numbering;
 mod centerline_preview;
-pub mod char_style_options;
+pub mod char_style_options {
+    #[cfg(test)]
+    pub(crate) use vectorcraft_ui_dialogs::char_style_options::testing::*;
+    pub use vectorcraft_ui_dialogs::char_style_options::*;
+
+    #[cfg(test)]
+    mod tests;
+}
 pub mod check_spelling;
-pub mod color_balance;
-mod color_context;
+pub mod color_balance {
+    #[cfg(test)]
+    pub(crate) use vectorcraft_ui_dialogs::color_balance::testing::*;
+    pub use vectorcraft_ui_dialogs::color_balance::*;
+
+    #[cfg(test)]
+    mod tests;
+}
+mod color_context {
+    pub use vectorcraft_ui_dialogs::color_context::*;
+
+    #[cfg(test)]
+    mod tests;
+}
 pub mod color_group_options;
 pub mod color_guide_options;
 pub(crate) mod color_picker;
@@ -39,7 +87,14 @@ pub(crate) mod command;
 pub(crate) mod compare_fonts;
 pub mod composite_fonts;
 pub mod confirm;
-pub mod corners;
+pub mod corners {
+    #[cfg(test)]
+    pub(crate) use vectorcraft_ui_dialogs::corners::testing::*;
+    pub use vectorcraft_ui_dialogs::corners::*;
+
+    #[cfg(test)]
+    mod tests;
+}
 pub mod curvature_circle_options {
     pub use vectorcraft_ui_dialogs::curvature_circle_options::*;
 
@@ -50,7 +105,14 @@ pub mod custom_dictionary;
 pub mod cut;
 pub mod dimension;
 pub(crate) mod document_setup;
-mod duotone;
+mod duotone {
+    #[cfg(test)]
+    pub(crate) use vectorcraft_ui_dialogs::duotone::testing::*;
+    pub use vectorcraft_ui_dialogs::duotone::*;
+
+    #[cfg(test)]
+    mod tests;
+}
 pub mod dxf_import;
 pub mod dxf_options;
 pub mod edit_selection {
@@ -66,33 +128,84 @@ pub mod edit_views {
     mod tests;
 }
 pub(crate) mod effect;
-pub(crate) mod effect_adjust;
+pub(crate) mod effect_adjust {
+    #[cfg(test)]
+    pub(crate) use vectorcraft_ui_dialogs::effect_adjust::testing::*;
+    pub use vectorcraft_ui_dialogs::effect_adjust::*;
+
+    #[cfg(test)]
+    mod tests;
+}
 pub mod effect_gallery;
-pub(crate) mod effect_params;
-pub(crate) mod effect_rows;
+pub(crate) mod effect_params {
+    #[cfg(test)]
+    pub(crate) use vectorcraft_ui_dialogs::effect_params::testing::*;
+    pub use vectorcraft_ui_dialogs::effect_params::*;
+}
+pub(crate) mod effect_rows {
+    #[cfg(test)]
+    pub(crate) use vectorcraft_ui_dialogs::effect_rows::testing::*;
+    pub use vectorcraft_ui_dialogs::effect_rows::*;
+
+    #[cfg(test)]
+    mod tests;
+}
 pub mod envelope;
 pub mod eps_options;
 pub mod expand;
 pub(crate) mod export_as;
-pub(crate) mod export_for_screens;
+pub(crate) use vectorcraft_ui_dialogs::export_for_screens;
 pub(crate) mod export_host;
-pub mod eyedropper;
+pub mod eyedropper {
+    #[cfg(test)]
+    pub(crate) use vectorcraft_ui_dialogs::eyedropper::testing::*;
+    pub use vectorcraft_ui_dialogs::eyedropper::*;
+
+    #[cfg(test)]
+    mod tests;
+}
 pub mod failed_plugins;
 pub mod file_info;
 pub mod find_links;
 pub mod find_replace;
-pub mod flare_options;
-pub mod flatten;
-pub mod flattener_presets;
+pub mod flare_options {
+    pub use vectorcraft_ui_dialogs::flare_options::*;
+
+    #[cfg(test)]
+    mod tests;
+}
+pub mod flatten {
+    #[cfg(test)]
+    pub(crate) use vectorcraft_ui_dialogs::flatten::testing::*;
+    pub use vectorcraft_ui_dialogs::flatten::*;
+
+    #[cfg(test)]
+    mod tests;
+}
+pub mod flattener_presets {
+    #[cfg(test)]
+    pub(crate) use vectorcraft_ui_dialogs::flattener_presets::testing::*;
+    pub use vectorcraft_ui_dialogs::flattener_presets::*;
+
+    #[cfg(test)]
+    mod tests;
+}
 pub(crate) mod form {
     pub use vectorcraft_ui_dialogs::form::*;
 
     #[cfg(test)]
     mod plugin_field_tests;
 }
-pub(crate) mod free_distort;
+pub(crate) mod free_distort {
+    #[cfg(test)]
+    pub(crate) use vectorcraft_ui_dialogs::free_distort::testing::*;
+    pub use vectorcraft_ui_dialogs::free_distort::*;
+
+    #[cfg(test)]
+    mod tests;
+}
 pub mod freehand;
-pub(crate) mod glyph_snap_options;
+pub(crate) use vectorcraft_ui_dialogs::glyph_snap_options;
 pub(crate) mod gradient_stop;
 pub mod graph_data;
 pub mod graph_design;
@@ -103,7 +216,14 @@ pub mod graphic_style_options {
     #[cfg(test)]
     mod tests;
 }
-pub mod halftone;
+pub mod halftone {
+    #[cfg(test)]
+    pub(crate) use vectorcraft_ui_dialogs::halftone::testing::*;
+    pub use vectorcraft_ui_dialogs::halftone::*;
+
+    #[cfg(test)]
+    mod tests;
+}
 mod halftone_pictures;
 pub(crate) mod host;
 pub mod hpgl_options;
@@ -116,12 +236,33 @@ pub mod indexed_color {
     #[cfg(test)]
     mod tests;
 }
-pub mod javascript_files;
+pub mod javascript_files {
+    #[cfg(test)]
+    pub(crate) use vectorcraft_ui_dialogs::javascript_files::testing::*;
+    pub use vectorcraft_ui_dialogs::javascript_files::*;
+
+    #[cfg(test)]
+    mod tests;
+}
 pub mod justification;
 pub mod kinsoku_sets;
-pub mod layer_options;
-pub mod layers_panel_options;
-pub mod liquify;
+pub mod layer_options {
+    #[cfg(test)]
+    pub(crate) use vectorcraft_ui_dialogs::layer_options::testing::*;
+    pub use vectorcraft_ui_dialogs::layer_options::*;
+
+    #[cfg(test)]
+    mod tests;
+}
+pub mod layers_panel_options {
+    #[cfg(test)]
+    pub(crate) use vectorcraft_ui_dialogs::layers_panel_options::testing::*;
+    pub use vectorcraft_ui_dialogs::layers_panel_options::*;
+
+    #[cfg(test)]
+    mod tests;
+}
+pub use vectorcraft_ui_dialogs::liquify;
 pub mod live_paint_gaps {
     pub use vectorcraft_ui_dialogs::live_paint_gaps::*;
 
@@ -130,14 +271,22 @@ pub mod live_paint_gaps {
 }
 pub mod missing_fonts;
 pub mod missing_links;
+pub mod mojikumi_sets;
 pub mod navigator_panel_options;
 pub mod new_brush;
-pub mod new_color_group;
+pub use vectorcraft_ui_dialogs::new_color_group;
 mod new_document;
 pub mod new_swatch;
 pub mod new_text_style;
 pub(crate) mod object_dialogs;
-pub mod object_mosaic;
+pub mod object_mosaic {
+    #[cfg(test)]
+    pub(crate) use vectorcraft_ui_dialogs::object_mosaic::testing::*;
+    pub use vectorcraft_ui_dialogs::object_mosaic::*;
+
+    #[cfg(test)]
+    mod tests;
+}
 pub mod objects_on_path_options;
 pub mod office_export;
 pub(crate) mod option_form {
@@ -149,45 +298,110 @@ pub(crate) mod option_form {
 pub mod package;
 pub mod para_style_options;
 pub(crate) mod path_ops;
-pub mod pdf_presets;
-pub mod perspective_grid;
-pub mod perspective_options;
-pub mod perspective_plane;
-pub mod perspective_presets;
-pub mod pixel_snap_options;
-pub mod place;
+pub mod pdf_presets {
+    #[cfg(test)]
+    pub(crate) use vectorcraft_ui_dialogs::pdf_presets::testing::*;
+    pub use vectorcraft_ui_dialogs::pdf_presets::*;
+
+    #[cfg(test)]
+    mod tests;
+}
+pub use vectorcraft_ui_dialogs::perspective_grid;
+pub mod perspective_options {
+    pub use vectorcraft_ui_dialogs::perspective_options::*;
+
+    #[cfg(test)]
+    mod tests;
+}
+pub mod perspective_plane {
+    #[cfg(test)]
+    pub(crate) use vectorcraft_ui_dialogs::perspective_plane::testing::*;
+    pub use vectorcraft_ui_dialogs::perspective_plane::*;
+
+    #[cfg(test)]
+    mod tests;
+}
+pub mod perspective_presets {
+    #[cfg(test)]
+    pub(crate) use vectorcraft_ui_dialogs::perspective_presets::testing::*;
+    pub use vectorcraft_ui_dialogs::perspective_presets::*;
+
+    #[cfg(test)]
+    mod tests;
+}
+pub use vectorcraft_ui_dialogs::pixel_snap_options;
+pub use vectorcraft_ui_dialogs::place;
 pub mod placement_options;
 pub mod plugin;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod plugin_archive;
 pub(crate) mod plugin_files;
 mod png_options;
-pub(crate) mod preset_manager;
+pub(crate) mod preset_manager {
+    pub use vectorcraft_ui_dialogs::preset_manager::*;
+
+    #[cfg(test)]
+    mod tests;
+}
 pub(crate) mod preview {
     pub use vectorcraft_ui_dialogs::preview::*;
 
     #[cfg(test)]
     mod tests;
 }
-pub(crate) mod preview_folders;
+pub(crate) use vectorcraft_ui_dialogs::preview_folders;
 pub mod print;
 pub mod print_presets;
 pub mod profile_mismatch;
 pub mod proof_setup;
 pub mod psd_import;
-mod psd_options;
-pub mod raster_effects;
+use vectorcraft_ui_dialogs::psd_options;
+pub mod raster_effects {
+    #[cfg(test)]
+    pub(crate) use vectorcraft_ui_dialogs::raster_effects::testing::*;
+    pub use vectorcraft_ui_dialogs::raster_effects::*;
+
+    #[cfg(test)]
+    mod tests;
+}
 pub mod rearrange_artboards;
 pub mod recolor;
 pub mod recolor_preset;
 pub mod relink;
-pub mod rename_artboards;
-pub mod repeater_style;
-pub(crate) mod revolve;
-pub(crate) mod revolve_gizmo;
-pub(crate) mod revolve_lights;
+pub mod rename_artboards {
+    pub use vectorcraft_ui_dialogs::rename_artboards::*;
+
+    #[cfg(test)]
+    mod tests;
+}
+pub mod repeater_style {
+    #[cfg(test)]
+    pub(crate) use vectorcraft_ui_dialogs::repeater_style::testing::*;
+    pub use vectorcraft_ui_dialogs::repeater_style::*;
+
+    #[cfg(test)]
+    mod tests;
+}
+pub(crate) mod revolve {
+    #[cfg(test)]
+    pub(crate) use vectorcraft_ui_dialogs::revolve::testing::*;
+    pub use vectorcraft_ui_dialogs::revolve::*;
+
+    #[cfg(test)]
+    mod tests;
+}
+pub(crate) mod revolve_gizmo {
+    #[cfg(test)]
+    pub(crate) use vectorcraft_ui_dialogs::revolve_gizmo::testing::*;
+    pub use vectorcraft_ui_dialogs::revolve_gizmo::*;
+
+    #[cfg(test)]
+    mod tests;
+}
 pub mod safe_mode;
-pub mod saturate;
+pub mod saturate {
+    pub use vectorcraft_ui_dialogs::saturate::*;
+}
 pub mod save_for_web;
 #[cfg(test)]
 mod save_library {
@@ -201,11 +415,17 @@ pub(crate) mod saved_names {
     #[cfg(test)]
     mod tests;
 }
-mod screen_extended;
-pub(crate) mod screen_formats;
+pub(crate) mod screen_formats {
+    #[cfg(test)]
+    pub(crate) use vectorcraft_ui_dialogs::screen_formats::testing::*;
+    pub use vectorcraft_ui_dialogs::screen_formats::*;
+
+    #[cfg(test)]
+    mod tests;
+}
 pub mod script_check;
 pub mod script_run;
-pub mod script_window;
+pub use vectorcraft_ui_dialogs::script_window;
 pub mod select_by_path_options {
     pub use vectorcraft_ui_dialogs::select_by_path_options::*;
 
@@ -220,6 +440,8 @@ pub mod shape_builder_options {
 }
 pub(crate) mod shapes;
 mod shared;
+pub(crate) mod shared_hooks;
+mod shared_impls;
 pub mod shortcut_import;
 pub mod slices {
     pub use vectorcraft_ui_dialogs::slices::*;
@@ -233,11 +455,20 @@ pub mod smart_punctuation {
     #[cfg(test)]
     mod tests;
 }
-pub mod spot_colors;
-pub mod step_repeat;
+pub use vectorcraft_ui_dialogs::spot_colors;
+pub mod step_repeat {
+    #[cfg(test)]
+    pub(crate) use vectorcraft_ui_dialogs::step_repeat::testing::*;
+    pub use vectorcraft_ui_dialogs::step_repeat::*;
+
+    #[cfg(test)]
+    mod tests;
+}
 pub mod svg_filter;
 pub(crate) mod svg_options;
-pub mod swatch_conflict;
+pub mod swatch_conflict {
+    pub use vectorcraft_ui_dialogs::swatch_conflict::*;
+}
 pub mod swatch_options;
 pub mod symbol_options;
 pub mod symbolism_options {
@@ -251,9 +482,23 @@ mod text_export;
 pub mod text_import;
 mod text_range_picker;
 pub(crate) mod three_d;
-pub(crate) mod three_d_classic;
-pub(crate) mod three_d_materials;
-mod tiff_bmp_tga;
+pub(crate) mod three_d_classic {
+    #[cfg(test)]
+    pub(crate) use vectorcraft_ui_dialogs::three_d_classic::testing::*;
+    pub use vectorcraft_ui_dialogs::three_d_classic::*;
+
+    #[cfg(test)]
+    mod tests;
+}
+pub(crate) mod three_d_materials {
+    #[cfg(test)]
+    pub(crate) use vectorcraft_ui_dialogs::three_d_materials::testing::*;
+    pub use vectorcraft_ui_dialogs::three_d_materials::*;
+
+    #[cfg(test)]
+    mod tests;
+}
+use vectorcraft_ui_dialogs::tiff_bmp_tga;
 pub mod tile_edge_color {
     pub use vectorcraft_ui_dialogs::tile_edge_color::*;
 
@@ -262,10 +507,34 @@ pub mod tile_edge_color {
 }
 mod tools;
 pub mod tracing_presets;
-pub(crate) mod track_cube;
-pub(crate) mod transform;
-pub mod transform_each;
-pub mod variables;
+#[cfg(test)]
+mod track_cube {
+    use vectorcraft_ui_dialogs::track_cube::testing::*;
+
+    mod precision_tests;
+}
+pub(crate) mod transform {
+    pub use vectorcraft_ui_dialogs::transform::*;
+
+    #[cfg(test)]
+    mod tests;
+}
+pub mod transform_each {
+    #[cfg(test)]
+    pub(crate) use vectorcraft_ui_dialogs::transform_each::testing::*;
+    pub use vectorcraft_ui_dialogs::transform_each::*;
+
+    #[cfg(test)]
+    mod tests;
+}
+pub mod variables {
+    #[cfg(test)]
+    pub(crate) use vectorcraft_ui_dialogs::variables::testing::*;
+    pub use vectorcraft_ui_dialogs::variables::*;
+
+    #[cfg(test)]
+    mod tests;
+}
 pub(crate) mod variation {
     pub use vectorcraft_ui_dialogs::variation::*;
 
@@ -273,7 +542,7 @@ pub(crate) mod variation {
     mod tests;
 }
 pub mod warichu;
-mod warp_effect;
+use vectorcraft_ui_dialogs::warp_effect;
 pub mod width_point;
 pub mod workspace_options;
 
@@ -314,6 +583,8 @@ mod tests_export;
 mod tests_export_selection;
 #[cfg(test)]
 mod tests_import_pdf;
+#[cfg(test)]
+mod tests_moved_path;
 #[cfg(test)]
 mod tests_package;
 #[cfg(test)]

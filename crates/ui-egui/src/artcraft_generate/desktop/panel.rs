@@ -35,7 +35,7 @@ pub(in crate::artcraft_generate) fn show(app: &mut VectorcraftApp, ui: &mut Ui) 
         return off(app, ui);
     }
     // In the accessibility tree the dock leaves out the `Ui` it gives, so the panel's controls stand in one of their own
-    // ([`super::hides`]).
+    // ([`super::hidden_in`]).
     ui.scope(|ui| show_account(app, ui));
 }
 
@@ -362,7 +362,7 @@ fn act_for_person(app: &mut VectorcraftApp, ctx: &Context, action: GenerateActio
         GenerateAction::PlaceAndTrace(id) => start_placing(app, ctx, &id, true),
         GenerateAction::ShowInFolder(id) => {
             let Some(file) = file_of(app, &id) else { return };
-            let shown = crate::io::export::reveal_path(app, &file.to_string_lossy());
+            let shown = crate::io::reveal_path(app, "Show in Folder", &file.to_string_lossy());
             say_error(app, shown);
         }
         GenerateAction::OpenFolder => open_folder(app),
@@ -446,7 +446,7 @@ fn open_folder(app: &mut VectorcraftApp) {
     let newest = app.artcraft_generate.open.as_ref().and_then(|open| open.list.jobs.iter().find_map(ready));
     match place::folder(newest.as_deref(), &folders.pictures) {
         Some(folder) => {
-            let opened = crate::io::export::open_in_app(app, &folder.to_string_lossy());
+            let opened = crate::io::open_in_app(app, "Open Folder", &folder.to_string_lossy());
             say_error(app, opened);
         }
         None => app.status(tl!("There is no folder of pictures yet. It is made with the first picture.")),

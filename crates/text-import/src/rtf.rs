@@ -66,15 +66,18 @@
 //! refused.
 
 use std::collections::HashMap;
+use std::io::{BufReader, Read as _};
 use std::ops::Range;
 use std::rc::Rc;
 
 use craft_codepage::{MAC_ROMAN_CODE_PAGE, SYMBOL_CODE_PAGE, charset_code_page, is_text_code_page};
 use craft_rtf::TextDecoder;
+use vectorcraft_doc::source::{Source, SourceError};
 use vectorcraft_doc::text::ParaList;
 use vectorcraft_doc::{CharPosition, CharStyle, Justify, ParaDirection, ParaStyle, ScriptMetrics, TextRun};
 
 use super::docx::{marker_stop, settle};
+use super::files::small;
 use super::stories::{NOTE_NAMES, note_number, story_end};
 use super::text::{self, Story};
 use super::{Format, Paint, RTF_EXTS, Result, bad};
@@ -85,9 +88,18 @@ mod merged;
 
 use headers::Headers;
 
-/// RTF files as `file.place` reports them (not a format `document.open` reads).
-pub const FORMAT: Format =
-    Format { id: "rtf", label: "RTF", extensions: RTF_EXTS, mime: "application/rtf", read: true, write: false, raster: false, options: &[] };
+/// RTF files supported by `file.place` and `document.open`.
+pub const FORMAT: Format = Format {
+    id: "rtf",
+    label: "RTF",
+    extensions: RTF_EXTS,
+    mime: "application/rtf",
+    read: true,
+    write: false,
+    raster: false,
+    options: &[],
+    reader: (),
+};
 
 /// The deepest group nesting read; deeper groups share the formatting of the deepest one read.
 const MAX_GROUPS: usize = 512;
@@ -100,10 +112,45 @@ const MAX_PARAGRAPHS: usize = 100_000;
 /// The most runs of one character formatting placed type takes from one RTF file.
 const MAX_RUNS: usize = 100_000;
 
-/// Does `bytes` hold an RTF file (`{\rtf` after any white space)?
-pub fn is_rtf(bytes: &[u8]) -> bool {
-    let start = bytes.iter().position(|b| !b.is_ascii_whitespace()).unwrap_or(bytes.len());
-    bytes.get(start..).is_some_and(|b| b.starts_with(b"{\\rtf"))
+/// What an RTF file starts with, after any white space.
+const START: &[u8] = b"{\\rtf";
+
+/// Can a file that starts with `head` be an RTF file: does `{\rtf` follow any white space, or as much
+/// of it as fits in `head`?
+pub fn may_be_rtf(head: &[u8]) -> bool {
+    let start = head.trim_ascii_start();
+    start.starts_with(START) || START.starts_with(start)
+}
+
+/// Does `{\rtf` follow any leading white space within the first [`text::MAX_TEXT`] bytes?
+pub fn is_rtf(file: Source<'_>) -> std::result::Result<bool, SourceError> {
+    let head = file.head();
+    let head = head.get(..text::MAX_TEXT).unwrap_or(head);
+    let start = head.trim_ascii_start();
+    if start.len() >= START.len() || head.len() == text::MAX_TEXT || head.len() as u64 == file.len() {
+        return Ok(start.starts_with(START));
+    }
+    // The white space goes on past the first bytes of a file on disk.
+    let mut first = Vec::with_capacity(START.len());
+    let at = head.len() - start.len();
+    let reader = file.reader(at as u64).take((text::MAX_TEXT - at) as u64);
+    for byte in BufReader::new(reader).bytes() {
+        let byte = byte?;
+        if first.is_empty() && byte.is_ascii_whitespace() {
+            continue;
+        }
+        first.push(byte);
+        if first.len() == START.len() {
+            break;
+        }
+    }
+    Ok(first == START)
+}
+
+/// All the bytes of the RTF file `file`. A file that is too large to place as type is an error, and
+/// isn't read.
+pub fn bytes<'a>(file: Source<'a>, cmd: &str) -> Result<&'a [u8]> {
+    small(file, "RTF", cmd)
 }
 
 /// Does the RTF file `bytes` close every group it opens? A control symbol's escaped brace (`\{`,
@@ -150,13 +197,10 @@ fn group_end(bytes: &[u8], at: usize, mut depth: usize) -> Option<usize> {
 /// footers, with their character and paragraph formatting and their lists, and a warning for each
 /// kind of content that is left out or placed in another way than the document shows it.
 pub fn import(bytes: &[u8], cmd: &str) -> Result<(Story, Vec<String>)> {
-    if bytes.len() > text::MAX_TEXT {
-        return Err(bad(cmd, format!("the RTF file is too large to place as type (at most {} MB)", text::MAX_TEXT >> 20)));
-    }
-    if !is_rtf(bytes) {
+    let bytes = small(Source::Borrowed(bytes), "RTF", cmd)?.trim_ascii_start();
+    if !bytes.starts_with(START) {
         return Err(bad(cmd, "not an RTF file: it doesn't start with {\\rtf"));
     }
-    let bytes = bytes.trim_ascii_start();
     let mut r = Reader { cells: merged::covered_cells(bytes, Reader::default), ..Reader::default() };
     r.read(bytes);
     r.finish(bytes, cmd)

@@ -589,8 +589,9 @@ const KEPT_SOURCES: usize = 4096;
 const MAX_APART_WORK: u64 = 1 << 16;
 
 /// The work [`Document::symbol_boxes_for`] gives its boxes, in the units of [`MAX_SYMBOL_NODES`].
-/// An evaluation makes such boxes several times for each object it reshapes.
-const MAX_ART_WORK: u64 = 1 << 18;
+/// An evaluation makes such boxes several times for each object it reshapes, and each of them can spend
+/// all of it: art that nests turned instances 30 deep reshapes thousands of objects.
+const MAX_ART_WORK: u64 = 1 << 16;
 
 type PlacedResources = ((u64, bool), Option<Arc<Document>>);
 
@@ -2494,8 +2495,11 @@ impl<'a> SymbolBoxes<'a> {
         if self.slice_map(symbol, *xf).is_some() {
             return None;
         }
-        // The instance's own fills and strokes can paint farther than the symbol's.
-        for part in crate::symbol_overrides::changed_parts(self.symbol_art(symbol)?, &inst.extras().symbol_overrides) {
+        // The instance's own fills and strokes can paint farther than the symbol's. Its tints,
+        // opacities and blend modes can't, and the reach of the art holds the strokes they are on.
+        let art = self.symbol_art(symbol)?;
+        let painted = inst.extras().symbol_overrides.iter().filter(|o| o.paints());
+        for part in painted.flat_map(|o| crate::symbol_overrides::changed_parts(art, std::slice::from_ref(o))) {
             reach += part.appearance.outset();
             if matches!(part.kind, NodeKind::Text(_)) {
                 bounds = craft_geom::union_opt(Some(bounds), part.visual(Some(self)))?;
@@ -6644,9 +6648,40 @@ mod tests {
         use vectorcraft_color::{ContourDirection, ContourGradient, Gradient, GradientKind, GradientPaint, GradientStop};
         let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
         Paint::Gradient(Box::new(GradientPaint {
-            contour: Some(ContourGradient { distance, direction: ContourDirection::Outward }),
+            contour: Some(ContourGradient { distance, direction: ContourDirection::Outward, ..Default::default() }),
             ..GradientPaint::new(Gradient::new(GradientKind::Contour, stops))
         }))
+    }
+
+    #[test]
+    fn contour_overrides_with_equal_outsets_keep_separate_visual_bounds() {
+        let mut d = Document::new(200.0, 200.0);
+        let square = Rect::new(0.0, 0.0, 50.0, 50.0);
+        let art = rect(&mut d, square, 0.0);
+        symbol(&mut d, "Square", vec![art]);
+        d.symbols[0].dynamic = true;
+
+        let mut painted = |fill| {
+            let mut n = instance(&mut d, "Square", Affine::IDENTITY);
+            n.extras_mut().symbol_overrides = vec![crate::SymbolOverride { fill: Some(fill), ..Default::default() }];
+            n
+        };
+        let sharp_distance = 10.0;
+        let round_distance = sharp_distance * 4f64.hypot(1.0);
+        let mut sharp_fill = contour(sharp_distance);
+        let Paint::Gradient(gradient) = &mut sharp_fill else { panic!("expected a contour") };
+        gradient.contour.as_mut().unwrap().corners = vectorcraft_color::ContourCorners::Sharp;
+        let sharp = (painted(sharp_fill), sharp_distance);
+        let round = (painted(contour(round_distance)), round_distance);
+
+        for order in [[&sharp, &round], [&round, &sharp]] {
+            let boxes = d.symbol_boxes();
+            for (node, distance) in order {
+                let bounds = node.visual_bounds_with(&boxes).unwrap();
+                let expected = square.inflate(*distance, *distance);
+                assert!(near(bounds, expected), "{bounds:?}, expected {expected:?}");
+            }
+        }
     }
 
     #[test]

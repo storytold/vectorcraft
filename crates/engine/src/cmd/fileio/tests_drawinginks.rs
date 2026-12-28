@@ -188,6 +188,47 @@ fn a_drawing_whose_inks_became_rgb_opens_in_the_cmyk_space_in_force() {
     }
 }
 
+/// An SVG or SVGZ read from disk whose inks became RGB is decoded again for another working CMYK space
+/// from the bytes it had, also when the file is gone by then.
+#[test]
+fn an_svg_read_from_disk_is_decoded_again_without_its_file() {
+    let dir = vectorcraft_testkit::TempDir::new("svg-inks-on-disk");
+    for (name, bytes) in [("picture.svg", svg(true)), ("picture.svgz", vectorcraft_svg::compress_bytes(&svg(true)))] {
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        let file = OpenFile::open(&path).unwrap();
+        let open = || read_input_for_open(name, file.into(), ReadFrom::default(), &json!({}), false, false, false);
+        let mut read = cms::with_active(under(cms::GENERIC_CMYK), open).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert!(!colors(read.document()).contains(&SHOWN), "{name}");
+        cms::with_active(under(cms::DEVICE_CMYK), || read.finish_read()).unwrap();
+        assert_eq!(colors(read.document()), BTreeSet::from([SHOWN]), "{name}");
+    }
+}
+
+/// A CDR drawing left on disk goes through the color settings that one in memory goes through, and is
+/// decoded again when they change before it opens.
+#[test]
+fn a_drawing_on_disk_whose_inks_became_rgb_opens_in_the_cmyk_space_in_force() {
+    let dir = vectorcraft_testkit::TempDir::new("drawing-inks-on-disk");
+    let path = dir.join("picture.cdr");
+    std::fs::write(&path, cdr(true)).unwrap();
+    let name = path.to_string_lossy();
+    let read = || {
+        let file = OpenFile::open(&path).unwrap();
+        assert!(file_opens_in_parts(&name, &file, &json!({})).unwrap());
+        load::read_input_for_open(&name, file.into(), load::ReadFrom::default(), &json!({}), false, false, false).unwrap()
+    };
+    let mut read_before = cms::with_active(under(cms::GENERIC_CMYK), read);
+    let first = colors(read_before.document());
+    assert!(first.len() == 1 && !first.contains(&SHOWN), "{first:?}");
+    cms::with_active(under(cms::DEVICE_CMYK), || {
+        assert!(read_before.read_left());
+        read_before.finish_read().unwrap();
+    });
+    assert_eq!(colors(read_before.document()), BTreeSet::from([SHOWN]));
+}
+
 /// A drawing whose bitmaps keep their inks is decoded once, whatever the working CMYK space becomes
 /// before it opens.
 #[test]
@@ -222,9 +263,10 @@ fn only_a_drawing_read_into_the_front_document_takes_its_cmyk_profile() {
         assert_eq!(colors(read(name, &file, uncalibrated_in_front()).document()), alone, "{name}");
         let placed = cms::with_active(uncalibrated_in_front(), || {
             // A Word file is read as text, which `load_with` doesn't take.
-            match crate::cmd::place::text_document(name, &file, &json!({})).unwrap() {
-                Some((doc, ..)) => doc,
-                None => load::load_with(name, &file, &LoadOptions::default()).unwrap().doc,
+            let options = LoadOptions::default();
+            match crate::cmd::place::text_document(name, reader::Source::Borrowed(&file), &json!({}), &options).unwrap() {
+                Some((read, _)) => read.doc,
+                None => load::load_with(name, &file, &options).unwrap().doc,
             }
         });
         assert_eq!(colors(&placed), BTreeSet::from([SHOWN]), "{name}");

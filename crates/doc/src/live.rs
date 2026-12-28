@@ -48,7 +48,7 @@ mod envelope;
 pub(crate) use envelope::{envelope_bounds_with, envelope_content_geometry, envelope_drawn_bounds, geometric_with_drawn_envelopes};
 mod copies;
 pub use copies::{
-    CopiesMade, EffectCopies, copies_fit, copies_left_out, drawn_anchors, dropping_unused_copies, gradient_lines, own_anchors, paint_lines,
+    CopiesMade, CopyRoom, EffectCopies, copies_fit, copies_left_out, drawn_anchors, dropping_unused_copies, gradient_lines, own_anchors, paint_lines,
     path_gradient_boxes, replaces_instance, type_size, unpainted_lines, with_copy_room, with_copy_room_of, without_copies, without_copy_room,
 };
 pub(crate) use copies::{copy_room_limited, take_copy};
@@ -59,7 +59,7 @@ mod warp;
 
 pub use blend_spec::{
     BlendDefaults, BlendEase, BlendEaseType, BlendFold, BlendMatch, BlendOrientation, BlendPairMatches, BlendSpacing, BlendSpec, BlendSpineMode,
-    BlendSplit,
+    BlendSplit, SpineNumbering,
 };
 #[cfg(test)]
 use blend_spec::{blend_color_shift, blend_ramp};
@@ -81,8 +81,8 @@ pub use expand::{
 };
 pub use expand::{PlacementCharges, RepeaterCharges, RepeatersInMask, shows_hidden_members, with_distorted_repeater_work};
 pub(crate) use expand::{
-    TileWork, blend_as_group, budget_running, expanded_for_measuring, expanded_with_placed_frames, max_char_reach, max_outset, max_outset_enveloped,
-    max_outset_turned, placement_counts_anchors, placement_left, placement_size, warp_image_pieces,
+    TileWork, blend_as_group, blend_as_group_to_compare, budget_running, expanded_for_measuring, expanded_with_placed_frames, max_char_reach,
+    max_outset, max_outset_enveloped, max_outset_turned, placement_counts_anchors, placement_left, placement_size, warp_image_pieces,
 };
 pub(crate) use expand::{blend_step_room, max_outset_reshaped};
 pub use expand::{charge_generated_only, fits_generation, fits_placement_work};
@@ -98,7 +98,7 @@ pub use outline::{
 };
 pub use warp::{
     MAX_PIECES as MAX_WARP_PIECES, WARP_NET, WarpNet, WarpStyle, fit_piece, map_handles_within, map_nonlinear, map_nonlinear_within,
-    map_smooth_within, pieces, uses_net, warp_point, warp_version,
+    map_smooth_within, nonlinear_anchors, pieces, uses_net, warp_point, warp_version,
 };
 
 #[cfg(test)]

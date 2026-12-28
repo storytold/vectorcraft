@@ -6,6 +6,7 @@
 
 use serde::Serialize;
 use serde_json::{Value, json};
+pub(crate) use vectorcraft_ui_dialogs::menus::{c, cp, named};
 
 use vectorcraft_engine::cmd::fileio::SaveMode;
 
@@ -14,8 +15,6 @@ use crate::io;
 use crate::panels::character::Face;
 use crate::state::next_zoom;
 use crate::theme::Brightness;
-
-use craft::keymap::CommandRef;
 
 pub(crate) use craft::menu::Node;
 pub(crate) use craft::menu::Node::Separator as Sep;
@@ -33,17 +32,6 @@ pub(crate) fn unbound(id: &str) -> bool {
     id == TODO || id == PLACEHOLDER
 }
 
-/// An item that runs command `id` with `params`, labelled `label` (the English source label for
-/// tree rows, the shown name for rows that list names).
-pub(crate) fn named(label: impl Into<String>, id: &str, params: Value) -> Node {
-    Node::Item(craft::menu::Item::new(CommandRef::with_params(id, params), label))
-}
-pub(crate) fn c(label: &'static str, id: &'static str) -> Node {
-    named(label, id, Value::Null)
-}
-pub(crate) fn cp(label: &'static str, id: &'static str, params: Value) -> Node {
-    named(label, id, params)
-}
 /// An item not implemented yet; the model disables it and gives it its tooltip.
 pub(crate) fn todo(label: &'static str) -> Node {
     named(label, TODO, json!({ "label": label }))
@@ -81,6 +69,7 @@ mod submenus;
 pub(crate) mod tool_switches;
 mod tree;
 mod ui_commands;
+mod window_menu;
 
 pub use context::context_items;
 pub(crate) use context::shown_labels;
@@ -110,6 +99,7 @@ pub(crate) use state::{
     shown_document, shown_state_with, toggle_on, why_off,
 };
 pub(crate) use submenus::PATH_EFFECTS;
+pub(crate) use tree::menu_tree_with_panels;
 pub use tree::{Listed, menu_tree, menu_tree_named};
 pub use ui_commands::UI_COMMANDS;
 

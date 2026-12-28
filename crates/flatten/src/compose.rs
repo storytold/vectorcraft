@@ -336,11 +336,16 @@ fn gradient_paths(n: &Node, grid: effects::PixelGrid) -> Vec<(PathData, FillRule
     // Symbol instances are placed as art already.
     let effects = has_effects(n).then(|| container_carry(&super::Document::new(0.0, 0.0).symbol_boxes(), n, grid)).flatten();
     let (from, grid) = effects.unwrap_or((0.0, grid));
-    let mut paths: Vec<_> = children.iter().skip(usize::from(n.clips())).flat_map(|c| gradient_paths(c, grid)).collect();
-    if n.clips() {
-        let Some(first) = children.first() else { return vec![] };
-        let Some((clip, rule)) = effects::clip_outline(first) else { return vec![] };
-        let paint = first.clip_paint();
+    let (mask, members) = if n.clips() {
+        let Some((mask, members)) = vectorcraft_doc::split_clipping_path(children) else { return vec![] };
+        (Some(mask), members)
+    } else {
+        (None, children.iter().chain(&[]))
+    };
+    let mut paths: Vec<_> = members.flat_map(|c| gradient_paths(c, grid)).collect();
+    if let Some(mask) = mask {
+        let Some((clip, rule)) = effects::clip_outline(mask) else { return vec![] };
+        let paint = mask.clip_paint();
         // The clipping path's fill paints behind the children inside the clip. Its stroke
         // paints over them outside the clip too; an enclosing clip still constrains both.
         if let Some(fill) = paint.fill {
@@ -900,11 +905,10 @@ impl Builder<'_> {
         // The compositor models the clipping outline, but not its fill behind the children
         // or its unclipped stroke above them. Render painted clips as a whole so both paints
         // keep their ordering, effects and transparency. Unpainted clips still fit gradients.
-        let painted_clip = n.clips()
-            && n.children().and_then(|ch| ch.first()).is_some_and(|first| {
-                let paint = first.clip_paint();
-                paint.fill.is_some() || paint.stroke.is_some()
-            });
+        let painted_clip = n.clipping_path().is_some_and(|mask| {
+            let paint = mask.clip_paint();
+            paint.fill.is_some() || paint.stroke.is_some()
+        });
         // An outward contour contributes past the original path used by the vector arrangement.
         let body = if masked(n) || has_effects(n) || painted_clip || has_outward_contour(n) {
             let shape = self.bounds_shape(n, Kind::Other)?;
@@ -916,7 +920,7 @@ impl Builder<'_> {
             match &n.kind {
                 NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
                     let (clip, rest) = if n.clips() {
-                        let (first, rest) = children.split_first()?;
+                        let (first, rest) = vectorcraft_doc::split_clipping_path(children)?;
                         // Nothing to clip by hides the clipped art.
                         let (bp, rule) = effects::clip_outline(first)?;
                         let clip = self.shape(PathData::from_bezpath(&bp), rule, Kind::Vector)?;
@@ -925,11 +929,11 @@ impl Builder<'_> {
                         self.in_wrap = self.in_wrap.or((self.counts_wraps && wraps_clip_region(first)).then_some(clip));
                         (Some(clip), rest)
                     } else {
-                        (None, &children[..])
+                        (None, children.iter().chain(&[]))
                     };
                     let outer = self.clip;
                     self.clip = clip.or(outer);
-                    let children = rest.iter().filter_map(|c| self.elem(c)).collect();
+                    let children = rest.filter_map(|c| self.elem(c)).collect();
                     self.clip = outer;
                     Body::Group { clip, children }
                 }
@@ -1306,18 +1310,21 @@ fn clear_inside(n: &Node) -> Option<bool> {
 /// other art. `around` is whether `n` is in a knockout group. Only the order of the members counts,
 /// not where they lie.
 fn erases_inside(n: &Node, around: bool) -> bool {
-    let Some(children) = n.children().filter(|_| !matches!(n.kind, NodeKind::Compound { .. })) else { return false };
-    let (clip, members) = children.split_at(usize::from(n.clips()).min(children.len()));
+    if n.children().is_none() || matches!(n.kind, NodeKind::Compound { .. }) {
+        return false;
+    }
+    let clip = n.clipping_path();
+    let members: Vec<Arc<Node>> = super::analysis::members_beside_clip(n).cloned().collect();
     if !n.knockout.resolve(around) {
         return members.iter().any(|c| c.visible && c.opacity > 0.0 && erases_inside(c, false));
     }
     // The paint of the container, and copies of the members that a Repeat, a blend or an envelope makes,
     // can lie under each member.
     let copies = !matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
-    let painted = copies || n.appearance.paints_members() || clip.iter().any(|c| c.clip_paint().fill.is_some());
+    let painted = copies || n.appearance.paints_members() || clip.is_some_and(|c| c.clip_paint().fill.is_some());
     let mut art_below = painted;
     let mut below = PieceBackdrop { other_art: painted, image: None };
-    Node::knockout_elements(members).into_iter().any(|c| {
+    Node::knockout_elements(&members).into_iter().any(|c| {
         let piece = warp_piece_key(c);
         let gives_gaps = c.opacity <= 0.0 || (piece.is_none() && masked(c));
         let erases = below.erased_by(piece) || (gives_gaps && art_below);
@@ -2894,6 +2901,16 @@ mod tests {
         assert!((warned.x0 + 10.0 + 7.5 * std::f64::consts::SQRT_2).abs() < 1e-3, "{warned:?}");
         // Glass without distortion takes no colors from elsewhere.
         assert_eq!(grown(vec![], vec![effect("distort.glass", serde_json::json!({"distortion": 0}))], coarse), 0.0);
+        // Unsharp Mask changes the colors beside the gradient: as far as three radii, a pixel at least.
+        let unsharp = |radius: f64| effect("sharpen.unsharpMask", serde_json::json!({"radius": radius}));
+        assert_eq!(grown(vec![], vec![unsharp(0.5)], coarse), 30.0);
+        assert_eq!(grown(vec![], vec![unsharp(4.0)], coarse), 120.0);
+        // The tones of the gradient bend Craquelure's cracks and light its surface 11.9 pt away, and the
+        // two steps narrower than a pixel read 1 and 0.6 pt more.
+        assert_eq!(grown(vec![], vec![effect("texture.craquelure", serde_json::json!({"crackSpacing": 5}))], coarse), 135.0);
+        assert_eq!(grown(vec![], vec![effect("texture.craquelure", serde_json::json!({"crackDepth": 0}))], coarse), 0.0, "without depth");
+        // Feather fades the gradient without taking its colors elsewhere.
+        assert_eq!(grown(vec![], vec![effect("stylize.feather", serde_json::json!({"radius": 0.5}))], coarse), 0.0);
     }
 
     #[test]

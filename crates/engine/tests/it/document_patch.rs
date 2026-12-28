@@ -982,6 +982,32 @@ fn containers_hold_only_what_they_can() {
     assert_eq!(children(&s, compound).len(), 3);
 }
 
+/// An order that takes a path out of a compound path leaves the path's own appearance, which the
+/// patch does not name. Replaced in the same patch with the compound path's appearance, the path has
+/// that one. Undo puts it back in the compound path.
+#[test]
+fn a_path_an_order_takes_out_of_a_compound_path_has_the_appearance_the_patch_gives() {
+    let (mut s, layer, [a, b, c]) = three_rectangles();
+    s.execute("select.set", &json!({"ids": [a, b]})).unwrap();
+    let compound = id(&s.execute("object.compoundPath.make", &json!({})).unwrap());
+    let drawn = node(&mut s, compound)["appearance"].clone();
+    let member = node(&mut s, b);
+    assert_ne!(member["appearance"], drawn, "the compound path holds the paint");
+    let mut painted = member.clone();
+    painted["appearance"].clone_from(&drawn);
+    let before = document(&mut s);
+    let order = json!([{"parent": layer, "children": [compound, c, b]}]);
+    let cases = [(json!({ "order": order }), &member["appearance"]), (json!({"order": order, "replace": [painted]}), &drawn)];
+    for (params, expected) in cases {
+        patch(&mut s, &params).unwrap();
+        assert_eq!(children(&s, layer), [compound, c, b]);
+        assert_eq!(children(&s, compound), [a]);
+        assert_eq!(&node(&mut s, b)["appearance"], expected);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(document(&mut s), before);
+    }
+}
+
 /// A patch made from an older copy of the document is refused once the user changed it, unless
 /// it names what changed since (`keep`), and always after a revert: it would undo their changes.
 #[test]
@@ -1569,6 +1595,328 @@ fn keep_puts_an_insert_into_a_changed_list_on_top() {
     let copy_of_a = node(&mut s, a);
     let result = patch(&mut s, &json!({"insert": [{"parent": layer, "index": 0, "node": copy_of_a}], "keep": keep})).unwrap();
     assert_eq!(children(&s, layer).last().copied(), result["ids"][0].as_u64());
+}
+
+/// The id of the member that clips `group`.
+fn clipping_path(s: &Session, group: u64) -> Option<u64> {
+    s.active().unwrap().doc.node(NodeId(group)).unwrap().clipping_path().map(|n| n.id.0)
+}
+
+/// A clip group of the first rectangle and a clipping path that JSON holds no mark for: a compound
+/// path or type. Gives the layer, the group, the art and the clipping path.
+fn clipped_by(kind: &str) -> (Session, u64, [u64; 3]) {
+    let (mut s, layer, [a, b, c]) = three_rectangles();
+    let mask = if kind == "compound path" {
+        s.execute("select.set", &json!({"ids": [b, c]})).unwrap();
+        id(&s.execute("object.compoundPath.make", &json!({})).unwrap())
+    } else {
+        id(&s.execute("text.create", &json!({"x": 10, "y": 40, "text": "Clip"})).unwrap())
+    };
+    s.execute("select.set", &json!({"ids": [a, mask]})).unwrap();
+    let group = id(&s.execute("object.clippingMask.make", &json!({})).unwrap());
+    (s, layer, [group, a, mask])
+}
+
+/// The full JSON of a clip lists its clipping path first, so a reader finds a compound path or type
+/// that clips, and it comes back from a patch as the clipping path on top of the art.
+#[test]
+fn a_clip_keeps_its_clipping_path_through_its_json() {
+    for kind in ["compound path", "type"] {
+        let (mut s, layer, [group, art, mask]) = clipped_by(kind);
+        assert_eq!(children(&s, group), [art, mask], "{kind}");
+        let json = node(&mut s, group);
+        let read: vectorcraft_doc::Node = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(read.children().unwrap().iter().map(|n| n.id.0).collect::<Vec<_>>(), [mask, art], "{kind}");
+        assert_eq!(read.clipping_path().map(|n| n.id.0), Some(mask), "{kind}");
+
+        let mut renamed = json.clone();
+        renamed["name"] = json!("Window");
+        patch(&mut s, &json!({"replace": [renamed]})).unwrap();
+        assert_eq!((children(&s, group), clipping_path(&s, group)), (vec![art, mask], Some(mask)), "{kind}");
+
+        let mut renamed = node(&mut s, mask);
+        renamed["name"] = json!("Mask");
+        patch(&mut s, &json!({"replace": [renamed]})).unwrap();
+        assert_eq!((children(&s, group), clipping_path(&s, group)), (vec![art, mask], Some(mask)), "{kind}: the mask alone");
+
+        let copy = patch(&mut s, &json!({"insert": [{"parent": layer, "node": json}]})).unwrap()["ids"][0].as_u64().unwrap();
+        let copied = children(&s, copy);
+        assert_eq!((copied.len(), clipping_path(&s, copy)), (2, copied.last().copied()), "{kind}: on top in a new clip");
+    }
+}
+
+/// A clip sent back as it was read changes nothing, wherever its clipping path is among its members.
+#[test]
+fn an_unchanged_clip_records_nothing() {
+    for kind in ["compound path", "type"] {
+        for below in [false, true] {
+            let (mut s, _, [group, art, mask]) = clipped_by(kind);
+            if below {
+                s.execute("select.set", &json!({"ids": [mask]})).unwrap();
+                s.execute("object.arrange.sendToBack", &json!({})).unwrap();
+            }
+            let members = if below { [mask, art] } else { [art, mask] };
+            assert_eq!(children(&s, group), members, "{kind}");
+            let same = json!({"replace": [node(&mut s, group), node(&mut s, mask)]});
+            assert!(patch(&mut s, &same).unwrap().get("step").is_none(), "{kind}, below the art: {below}");
+            assert_eq!(children(&s, group), members, "{kind}");
+        }
+    }
+}
+
+/// A clip sent with another of its objects first clips by that one, and the old clipping path stays
+/// as art.
+#[test]
+fn a_clip_sent_with_another_object_first_clips_by_it() {
+    for kind in ["compound path", "type", "path"] {
+        let (mut s, group, [a, mask, first]) = if kind == "path" {
+            let (mut s, _, [a, b, c]) = three_rectangles();
+            let group = id(&s.execute("object.clippingMask.make", &json!({"ids": [a, b, c]})).unwrap());
+            (s, group, [a, c, b])
+        } else {
+            let (s, _, [group, a, mask]) = clipped_by(kind);
+            (s, group, [a, mask, a])
+        };
+        // Type's clip is sent in its layer.
+        let layer = s.active().unwrap().doc.parent_of(NodeId(group)).unwrap().0;
+        let mut json = node(&mut s, if kind == "type" { layer } else { group });
+        let clip = if kind == "type" {
+            json["kind"]["children"].as_array_mut().unwrap().iter_mut().find(|n| n["id"] == json!(group)).unwrap()
+        } else {
+            &mut json
+        };
+        let list = clip["kind"]["children"].as_array_mut().unwrap();
+        assert_eq!(list[0]["id"], json!(mask), "{kind}");
+        if kind == "path" {
+            list[0]["kind"]["clipping"] = json!(false);
+        }
+        let at = list.iter().position(|n| n["id"] == json!(first)).unwrap();
+        let chosen = list.remove(at);
+        list.insert(0, chosen);
+        patch(&mut s, &json!({"replace": [json]})).unwrap();
+        assert_eq!(clipping_path(&s, group), Some(first), "{kind}");
+        let expected = if kind == "path" { vec![mask, a, first] } else { vec![mask, first] };
+        assert_eq!(children(&s, group), expected, "{kind}: on top");
+        assert!(!s.active().unwrap().doc.node(NodeId(mask)).unwrap().is_clipping_path(), "{kind}");
+    }
+    // Without the old clipping path too.
+    let (mut s, _, [group, a, mask]) = clipped_by("compound path");
+    let mut json = node(&mut s, group);
+    json["kind"]["children"].as_array_mut().unwrap().remove(0);
+    patch(&mut s, &json!({"replace": [json]})).unwrap();
+    assert_eq!((children(&s, group), clipping_path(&s, group)), (vec![a], Some(a)));
+    assert!(s.active().unwrap().doc.node(NodeId(mask)).is_none());
+}
+
+/// A clip sent with the clipping path of a clip inside it as its own, and that clip with another:
+/// each clips by the one it was sent with.
+#[test]
+fn a_clip_takes_the_clipping_path_of_a_clip_inside_it() {
+    let (mut s, _, [a, b, c]) = three_rectangles();
+    let outer_mask = id(&s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 60, "height": 20})).unwrap());
+    let inner = id(&s.execute("object.clippingMask.make", &json!({"ids": [a, b, c]})).unwrap());
+    let outer = id(&s.execute("object.clippingMask.make", &json!({"ids": [inner, outer_mask]})).unwrap());
+    assert_eq!((clipping_path(&s, inner), clipping_path(&s, outer)), (Some(c), Some(outer_mask)));
+
+    // The full JSON lists each clipping path first.
+    let mut json = node(&mut s, outer);
+    let list = json["kind"]["children"].as_array_mut().unwrap();
+    assert_eq!((&list[0]["id"], &list[1]["id"]), (&json!(outer_mask), &json!(inner)));
+    let members = list[1]["kind"]["children"].as_array_mut().unwrap();
+    assert_eq!(members.iter().map(|n| n["id"].as_u64().unwrap()).collect::<Vec<_>>(), [c, a, b]);
+    let taken = members.remove(0);
+    members.swap(0, 1);
+    list[0] = taken;
+    patch(&mut s, &json!({"replace": [json]})).unwrap();
+    assert_eq!((children(&s, outer), clipping_path(&s, outer)), (vec![inner, c], Some(c)));
+    assert_eq!((children(&s, inner), clipping_path(&s, inner)), (vec![a, b], Some(b)));
+}
+
+/// A clip group sent back as a plain group no longer has a clipping path: the path that was one, still
+/// marked in the JSON, is a plain path.
+#[test]
+fn a_clip_sent_back_as_a_plain_group_leaves_no_clipping_path() {
+    let (mut s, _, [a, b, _]) = three_rectangles();
+    let group = id(&s.execute("object.clippingMask.make", &json!({"ids": [a, b]})).unwrap());
+    let mut plain = node(&mut s, group);
+    assert_eq!(plain["kind"]["clip"], json!(true));
+    plain["kind"]["clip"] = json!(false);
+    patch(&mut s, &json!({"replace": [plain]})).unwrap();
+    let doc = &s.active().unwrap().doc;
+    assert!(!doc.node(NodeId(group)).unwrap().clips());
+    assert!(!doc.node(NodeId(b)).unwrap().is_clipping_path());
+}
+
+/// An override in a dynamic instance of a symbol that holds a clip names the same object in
+/// `document.node` as in `document.json`, whose clips list their clipping paths first, and goes on
+/// naming it when the instance comes back from a patch.
+#[test]
+fn an_override_of_an_object_in_a_clip_comes_back_from_its_json() {
+    let (mut s, layer, [a, b, c]) = three_rectangles();
+    let group = id(&s.execute("object.clippingMask.make", &json!({"ids": [a, b, c]})).unwrap());
+    let instance = id(&s.execute("symbol.new", &json!({"name": "Box", "ids": [group], "type": "dynamic"})).unwrap());
+    let path = |s: &Session, id: u64| s.active().unwrap().doc.node(NodeId(id)).unwrap().extras().symbol_overrides[0].path.clone();
+    // The second object of the clip, over the first and under the clipping path.
+    let clip_is_root = s.active().unwrap().doc.symbol("Box").unwrap().art.clips();
+    let (picked, listed) = if clip_is_root { (vec![1], vec![2]) } else { (vec![0, 1], vec![0, 2]) };
+    s.execute("symbol.instance.selectPart", &json!({"id": instance, "path": picked})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#00ff00"})).unwrap();
+    assert_eq!(path(&s, instance), picked);
+
+    let json = node(&mut s, instance);
+    let read: vectorcraft_doc::Node = serde_json::from_value(json.clone()).unwrap();
+    assert_eq!(read.extras().symbol_overrides[0].path, listed);
+    let whole: vectorcraft_doc::Document = serde_json::from_value(document(&mut s)).unwrap();
+    assert_eq!(whole.node(NodeId(instance)).unwrap().extras().symbol_overrides[0].path, listed);
+
+    assert!(patch(&mut s, &json!({"replace": [json]})).unwrap().get("step").is_none(), "nothing changed");
+    let mut renamed = json.clone();
+    renamed["name"] = json!("Box 1");
+    patch(&mut s, &json!({"replace": [renamed]})).unwrap();
+    assert_eq!(path(&s, instance), picked);
+    let copy = patch(&mut s, &json!({"insert": [{"parent": layer, "node": json}]})).unwrap()["ids"][0].as_u64().unwrap();
+    assert_eq!(path(&s, copy), picked);
+
+    // Sent with new art for the symbol in which the clip is a plain group, the paths count from that
+    // art: once for a pattern's instance and once for one the patch leaves alone.
+    let mut art = document(&mut s)["symbols"][0]["art"].clone();
+    let clip = if clip_is_root { &mut art } else { &mut art["kind"]["children"][0] };
+    clip["kind"]["clip"] = json!(false);
+    patch(&mut s, &json!({"symbols": [{"name": "Box", "art": art}], "patterns": [{"name": "Tiles", "art": [json]}]})).unwrap();
+    assert_eq!(path(&s, instance), listed, "the first object of the old clip's JSON is its clipping path");
+    let tile = &s.active().unwrap().doc.patterns.iter().find(|p| p.name == "Tiles").unwrap().art[0];
+    assert_eq!(tile.extras().symbol_overrides[0].path, listed);
+}
+
+/// A container sent back without its children records nothing when its opacity mask is a dynamic
+/// instance whose override names an object in a clip, which the JSON names by its place in a file.
+#[test]
+fn an_unchanged_container_masked_by_an_instance_records_nothing() {
+    let (mut s, _, [a, b, c]) = three_rectangles();
+    let clip = id(&s.execute("object.clippingMask.make", &json!({"ids": [b, c]})).unwrap());
+    let instance = id(&s.execute("symbol.new", &json!({"name": "Box", "ids": [clip], "type": "dynamic"})).unwrap());
+    // The object under the clipping path.
+    let clip_is_root = s.active().unwrap().doc.symbol("Box").unwrap().art.clips();
+    let at = |member: u32| if clip_is_root { vec![member] } else { vec![0, member] };
+    s.execute("symbol.instance.selectPart", &json!({"id": instance, "path": at(0)})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#00ff00"})).unwrap();
+
+    let d = id(&s.execute("shape.rectangle", &json!({"x": 130, "y": 10, "width": 30, "height": 30})).unwrap());
+    s.execute("select.set", &json!({"ids": [a, d]})).unwrap();
+    let group = id(&s.execute("object.group", &json!({})).unwrap());
+    s.execute("select.set", &json!({"ids": [instance]})).unwrap();
+    s.execute("object.arrange.bringToFront", &json!({})).unwrap();
+    let group = id(&s.execute("transparency.makeOpacityMask", &json!({"ids": [group, instance]})).unwrap());
+
+    let path = |n: &vectorcraft_doc::Node| n.extras().mask.as_ref().unwrap().art.extras().symbol_overrides[0].path.clone();
+    let mut same = node(&mut s, group);
+    let read: vectorcraft_doc::Node = serde_json::from_value(same.clone()).unwrap();
+    assert_eq!((path(s.active().unwrap().doc.node(NodeId(group)).unwrap()), path(&read)), (at(0), at(1)));
+    same["kind"].as_object_mut().unwrap().remove("children");
+    assert!(patch(&mut s, &json!({"replace": [same]})).unwrap().get("step").is_none(), "nothing changed");
+}
+
+/// A locked clip whose clipping path is under its art can be sent back and unlocked, its clipping
+/// path staying where it is, and is still refused with other changes.
+#[test]
+fn a_locked_clip_with_its_clipping_path_under_the_art_unlocks() {
+    let (mut s, layer, [group, art, mask]) = clipped_by("compound path");
+    s.execute("select.set", &json!({"ids": [mask]})).unwrap();
+    s.execute("object.arrange.sendToBack", &json!({})).unwrap();
+    s.execute("object.setProps", &json!({"ids": [group], "locked": true})).unwrap();
+    let mut json = node(&mut s, group);
+    assert_eq!(children(&s, group), [mask, art]);
+    // Sent back as it was read, with another object added.
+    let added = node(&mut s, art);
+    patch(&mut s, &json!({"replace": [json], "insert": [{"parent": layer, "node": added}]})).unwrap();
+    assert_eq!(children(&s, layer).len(), 2, "the clip and the added object");
+    assert_eq!(children(&s, group), [mask, art]);
+    json["locked"] = json!(false);
+    let mut faded = json.clone();
+    faded["opacity"] = json!(0.5);
+    assert!(patch(&mut s, &json!({"replace": [faded]})).is_err());
+    patch(&mut s, &json!({"replace": [json]})).unwrap();
+    assert!(!s.active().unwrap().doc.node(NodeId(group)).unwrap().locked);
+    assert_eq!(clipping_path(&s, group), Some(mask));
+    assert_eq!(children(&s, group), [mask, art]);
+}
+
+/// An `order` entry that moves the clipping path of a locked clip among its members is refused, and
+/// one that lists them as they are is not. With `editLocked` it moves.
+#[test]
+fn an_order_does_not_move_the_clipping_path_of_a_locked_clip() {
+    let (mut s, _, [group, _, mask]) = clipped_by("compound path");
+    s.execute("object.setProps", &json!({"ids": [group], "locked": true})).unwrap();
+    let members =
+        |s: &Session| -> Vec<u64> { s.active().unwrap().doc.node(NodeId(group)).unwrap().children().unwrap().iter().map(|c| c.id.0).collect() };
+    let before = members(&s);
+    assert_eq!(before.last(), Some(&mask), "on top");
+    let mut moved = before.clone();
+    moved.rotate_right(1);
+    let order = |children: &[u64]| json!([{"parent": group, "children": children}]);
+    let error = patch(&mut s, &json!({"order": order(&moved)})).unwrap_err().to_string();
+    assert!(error.contains("is locked"), "{error}");
+    assert_eq!(members(&s), before);
+    patch(&mut s, &json!({"order": order(&before)})).unwrap();
+    assert_eq!(members(&s), before);
+    patch(&mut s, &json!({"order": order(&moved), "editLocked": true})).unwrap();
+    assert_eq!(members(&s), moved);
+    assert_eq!(clipping_path(&s, group), Some(mask));
+}
+
+/// Symbol art sent back as it was read moves its clipping path on top. The overrides of a locked
+/// instance follow, which is no change to the locked instance; another change to it is refused.
+#[test]
+fn a_locked_instance_follows_the_clipping_path_in_its_symbols_art() {
+    let (mut s, _, [a, b, c]) = three_rectangles();
+    let group = id(&s.execute("object.clippingMask.make", &json!({"ids": [a, b, c]})).unwrap());
+    // The clipping path between the art: [a, c, b], and [c, a, b] in the JSON.
+    s.execute("select.set", &json!({"ids": [c]})).unwrap();
+    s.execute("object.arrange.sendBackward", &json!({})).unwrap();
+    assert_eq!((children(&s, group), clipping_path(&s, group)), (vec![a, c, b], Some(c)));
+    let instance = id(&s.execute("symbol.new", &json!({"name": "Box", "ids": [group], "type": "dynamic"})).unwrap());
+    let path = |s: &Session| s.active().unwrap().doc.node(NodeId(instance)).unwrap().extras().symbol_overrides[0].path.clone();
+    let clip_is_root = s.active().unwrap().doc.symbol("Box").unwrap().art.clips();
+    let at = |member: u32| if clip_is_root { vec![member] } else { vec![0, member] };
+    s.execute("symbol.instance.selectPart", &json!({"id": instance, "path": at(2)})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#00ff00"})).unwrap();
+    assert_eq!(path(&s), at(2));
+    s.execute("object.setProps", &json!({"ids": [instance], "locked": true})).unwrap();
+
+    let art = document(&mut s)["symbols"][0]["art"].clone();
+    let sent = json!([{"name": "Box", "art": art}]);
+    let mut faded = node(&mut s, instance);
+    faded["opacity"] = json!(0.5);
+    let error = patch(&mut s, &json!({"symbols": sent, "replace": [faded]})).unwrap_err();
+    assert!(error.to_string().contains("is locked"), "{error}");
+    patch(&mut s, &json!({"symbols": sent})).unwrap();
+    assert_eq!(path(&s), at(1), "the same object, now under the clipping path");
+}
+
+/// A blend sent with an explicit start keeps starting from the same anchor when the patch also puts
+/// the members of that key in another order.
+#[test]
+fn a_replaced_blends_start_follows_the_member_an_order_moves() {
+    let (mut s, _, [art, mask, other]) = three_rectangles();
+    let key = id(&s.execute("object.clippingMask.make", &json!({"ids": [art, mask]})).unwrap());
+    let blend = id(&s.execute("object.blend.make", &json!({"ids": [key, other], "steps": 1})).unwrap());
+    // Sends the blend starting from the second of the four anchors of `member`, and `order` for its key.
+    // Gives the start it has then.
+    let mut start_from = |member: u64, order: [u64; 2]| {
+        let mut sent = node(&mut s, blend);
+        let members = sent["kind"]["children"][0]["kind"]["children"].as_array().unwrap();
+        let place = members.iter().position(|m| m["id"] == json!(member)).unwrap();
+        sent["kind"]["spec"]["starts"] = json!([place * 4 + 1, null]);
+        patch(&mut s, &json!({"replace": [sent], "order": [{"parent": key, "children": order}]})).unwrap();
+        assert_eq!(children(&s, key), order);
+        let doc = &s.active().unwrap().doc;
+        let vectorcraft_doc::NodeKind::Blend { spec, .. } = &doc.node(NodeId(blend)).unwrap().kind else { panic!("a blend") };
+        spec.starts[0]
+    };
+    assert_eq!(start_from(art, [mask, art]), Some(5), "after the four anchors of the clipping path");
+    assert_eq!(start_from(art, [art, mask]), Some(1), "back at the bottom");
+    // The start has the number it had, for another member.
+    assert_eq!(start_from(mask, [mask, art]), Some(1), "the clipping path's own");
 }
 
 /// An empty thread list names no frame: a patch of only that changes nothing and records no step.

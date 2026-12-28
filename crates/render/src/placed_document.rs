@@ -49,6 +49,7 @@ use vectorcraft_doc::placed_document::{MAX_DEPTH, MAX_PLACED_READS, RESOURCE_PRE
 use vectorcraft_doc::{Document, ImageBlob, Node, NodeKind, PlacedDocument, SymbolBoxes};
 use vello_cpu::{Pixmap, RenderContext, kurbo, peniko};
 
+use crate::contour::ContourCounts;
 use crate::effects::any_placed_document;
 use crate::effects::stroke::{trim_key, trims_inner_lobes, with_trim_inner_lobes};
 use crate::ink::Ink;
@@ -68,14 +69,16 @@ const MIN_STEP: f64 = 1.0 / 64.0;
 /// A bitmap's identity: the file shown (its key), the zoom step's bits, and how its images are
 /// drawn: whether images whose pixels can't be decoded are marked
 /// ([`crate::RenderOptions::mark_undecoded_images`]), whether images are smoothed
-/// ([`crate::RenderOptions::smooth_images`]) and whether black-and-white colorized images keep
-/// hard pixels ([`crate::RenderOptions::hard_image_masks`]), plus the color settings and profile generation and
-/// the stroke trimming setting in effect.
+/// ([`crate::RenderOptions::smooth_images`]), whether black-and-white colorized images keep
+/// hard pixels ([`crate::RenderOptions::hard_image_masks`]) and whether pure CMYK black shows as
+/// RGB black ([`crate::RenderOptions::rich_black`]), plus the color settings and profile generation
+/// and the stroke trimming setting in effect.
 type BitmapKey = (String, u64, Images, u64, bool);
 
 /// How a bitmap's images are drawn: (marked when undecoded, smoothed
-/// ([`crate::RenderOptions::image_smoothing`]), image masks kept hard).
-type Images = (bool, (bool, bool), bool);
+/// ([`crate::RenderOptions::image_smoothing`]), image masks kept hard), and whether the art's pure
+/// CMYK black shows as RGB black.
+type Images = (bool, (bool, bool), bool, bool);
 
 /// What a bitmap's art was drawn with from outside its file: the plug-in revision
 /// ([`crate::effects::plugin_revision`]) when the file draws a plug-in effect, and the fonts and
@@ -105,6 +108,8 @@ struct Inputs {
     no_inks: bool,
     /// Drawn from art that holds objects that can place images ([`ReadDocument::holds_image_places`]).
     image_places: bool,
+    /// The contour gradients in the pixels that were not drawn at their resolution.
+    contours: ContourCounts,
 }
 
 impl Inputs {
@@ -291,8 +296,8 @@ pub(crate) fn mark_unkept(key: &str, step: f64) {
     for mark in [false, true] {
         for (smooth, hard) in [(false, false), (false, true), (true, false), (true, true)] {
             let colors = crate::color_settings_key(&vectorcraft_color::cms::active());
-            for shrunk in [false, true] {
-                lock(&UNKEPT).insert((key.to_string(), step.to_bits(), (mark, (smooth, shrunk), hard), colors, trims_inner_lobes()));
+            for (shrunk, rich) in [(false, false), (false, true), (true, false), (true, true)] {
+                lock(&UNKEPT).insert((key.to_string(), step.to_bits(), (mark, (smooth, shrunk), hard, rich), colors, trims_inner_lobes()));
             }
         }
     }
@@ -307,7 +312,7 @@ pub(crate) fn mark_draft_sensitive(key: &str) {
 /// `object`'s file (`blob`) as a bitmap of `step` device pixels per point, made here and now.
 #[cfg(test)]
 pub(crate) fn bitmap(object: &PlacedDocument, blob: &ImageBlob, step: f64, mark_undecoded_images: bool) -> Option<Pixmap> {
-    make(&mut Renderer::new(), object, blob, step, (mark_undecoded_images, (true, false), true)).map(|(pm, _)| pm)
+    make(&mut Renderer::new(), object, blob, step, (mark_undecoded_images, (true, false), true, false)).map(|(pm, _)| pm)
 }
 
 /// The zoom step for `scale` device pixels per point: the power of two at or above it.
@@ -328,8 +333,8 @@ impl Bitmaps {
     /// The nearest zoom step for the same file, image options and color context. Prefer the
     /// requested trimming setting. An exact preview yields only if there is a cross-setting render,
     /// and never to one that lacks an image for want of memory for its inks. The bitmap with its zoom
-    /// step and whether it lacks such an image.
-    fn nearest(&mut self, key: &BitmapKey, has_exact_preview: bool) -> Option<(Arc<Pixmap>, f64, bool)> {
+    /// step and inputs, which tell whether it lacks such an image and count its contour gradients.
+    fn nearest(&mut self, key: &BitmapKey, has_exact_preview: bool) -> Option<(Arc<Pixmap>, f64, Inputs)> {
         let (name, step, images, colors, trim) = key;
         let step = f64::from_bits(*step);
         let candidates = self.map.iter().filter(|((k, _, m, c, t), b)| {
@@ -347,22 +352,21 @@ impl Bitmaps {
         let b = self.map.get_mut(&selected)?;
         self.clock += 1;
         b.used = self.clock;
-        Some((b.pm.clone(), b.step, b.inputs.no_inks))
+        Some((b.pm.clone(), b.step, b.inputs))
     }
 
-    /// The bitmap to display, whether to read its file again, and whether the bitmap lacks an image
-    /// for want of memory for its inks. Keep the exact read result current in the cache even when an
-    /// older render supplies the pixels.
-    fn for_display(&mut self, key: &BitmapKey) -> Option<(Arc<Pixmap>, bool, bool)> {
+    /// The bitmap to display, whether to read its file again, and the displayed bitmap's inputs. Keep
+    /// the exact read result current in the cache even when an older render supplies the pixels.
+    fn for_display(&mut self, key: &BitmapKey) -> Option<(Arc<Pixmap>, bool, Inputs)> {
         let (exact, inputs) = self.get(key)?;
-        let (pm, no_inks) = if inputs.unread
-            && let Some((rendered, _, no_inks)) = self.nearest(key, true)
+        let (pm, drawn) = if inputs.unread
+            && let Some((rendered, _, drawn)) = self.nearest(key, true)
         {
-            (rendered, no_inks)
+            (rendered, drawn)
         } else {
-            (exact, inputs.no_inks)
+            (exact, inputs)
         };
-        Some((pm, !inputs.current(), no_inks))
+        Some((pm, !inputs.current(), drawn))
     }
 
     /// Keep bitmap `k`, drawn from its file, when the file can't be read to make it again: it
@@ -853,14 +857,15 @@ pub(crate) fn enter_layer(n: &Node) -> Option<InMode> {
 /// display-color pixels through `view`, matching exact placement in a display frame, with the
 /// placed documents inside it one level deeper.
 pub fn render_inside(r: &mut Renderer, doc: &vectorcraft_doc::Document, art: &Arc<Node>, w: u16, h: u16, view: Affine) -> Option<crate::Rendered> {
-    render_inside_marked(r, doc, art, w, h, view, (false, (true, false), true))
+    render_inside_marked(r, doc, art, w, h, view, (false, (true, false), true, false))
 }
 
 /// [`render_inside`], drawing images whose pixels can't be decoded as crossed boxes when
 /// `mark_undecoded_images` is set ([`crate::RenderOptions::mark_undecoded_images`]), and images
 /// smoothed as `smooth_images` and `smooth_shrunk_images` say ([`crate::RenderOptions::image_smoothing`]), and
 /// black-and-white colorized images drawn magnified kept hard when `hard_image_masks` is set
-/// ([`crate::RenderOptions::hard_image_masks`]).
+/// ([`crate::RenderOptions::hard_image_masks`]), and pure CMYK black shown as RGB black when
+/// `rich_black` is set ([`crate::RenderOptions::rich_black`]).
 fn render_inside_marked(
     r: &mut Renderer,
     doc: &vectorcraft_doc::Document,
@@ -868,14 +873,15 @@ fn render_inside_marked(
     w: u16,
     h: u16,
     view: Affine,
-    (mark_undecoded_images, (smooth_images, smooth_shrunk_images), hard_image_masks): Images,
+    (mark_undecoded_images, (smooth_images, smooth_shrunk_images), hard_image_masks, rich_black): Images,
 ) -> Option<crate::Rendered> {
     let _inside = Inside::enter();
     let _reads = doc.use_prepared_placed_reads();
     // The file's own composite fonts, and none of a document drawn on this thread meanwhile.
     let _lent = vectorcraft_text::FontDb::global().lend_document_composite_fonts(&doc.composite_fonts);
     read_reshaped_files(&doc.symbol_boxes(), art);
-    let opts = crate::RenderOptions { mark_undecoded_images, smooth_images, smooth_shrunk_images, hard_image_masks, ..Default::default() };
+    let opts =
+        crate::RenderOptions { mark_undecoded_images, smooth_images, smooth_shrunk_images, hard_image_masks, rich_black, ..Default::default() };
     // Cached placements are used only in display frames. Keep the source document's mode for
     // effects, and use the display ink inherited by an exact placement in that frame.
     r.render_placed_node(doc, art, w, h, view, &opts)
@@ -903,14 +909,18 @@ fn make(r: &mut Renderer, object: &PlacedDocument, blob: &ImageBlob, step: f64, 
     let (sx, sy) = (w as f64 / f.width(), h as f64 / f.height());
     let view = Affine::scale_non_uniform(sx, sy) * Affine::translate((-f.x0, -f.y0));
     let failed = crate::decode_failures();
+    // The renderer's own counts: this thread's also count each tile and raster made for the art, so
+    // they would depend on which of those were kept from before.
+    let before = r.stats.contours();
     let img = render_inside_marked(r, &e.doc, &e.art, w, h, view, images)?;
     let no_inks = crate::DecodeFailures::since(failed).no_memory_for_inks();
+    let contours = r.stats.contours_since(before);
     #[cfg(test)]
     if let Some(f) = AFTER_DRAW.take() {
         f();
     }
     let data = img.pixels.as_chunks::<4>().0.iter().map(|&[r, g, b, a]| vello_cpu::color::PremulRgba8 { r, g, b, a }).collect();
-    let inputs = Inputs { plugins, fonts, trim, stand_ins, unread: false, no_inks, image_places: e.holds_image_places() };
+    let inputs = Inputs { plugins, fonts, trim, stand_ins, unread: false, no_inks, image_places: e.holds_image_places(), contours };
     Some((Pixmap::from_parts(data, w, h), inputs))
 }
 
@@ -1104,7 +1114,7 @@ fn run_here(job: Job) {
 #[cfg(test)]
 pub(crate) fn make_here(object: &PlacedDocument, blob: ImageBlob, step: f64, scope: Scoped) {
     let cms = vectorcraft_color::cms::active();
-    let key = (object.key.clone(), step.to_bits(), (false, (true, false), true), crate::color_settings_key(&cms), trims_inner_lobes());
+    let key = (object.key.clone(), step.to_bits(), (false, (true, false), true, false), crate::color_settings_key(&cms), trims_inner_lobes());
     lock(&PENDING).insert(key.clone());
     run_here(Job { key, object: object.clone(), blob, step, keep: 0, scope: Some(scope), cms });
 }
@@ -1329,7 +1339,7 @@ struct FileReads {
 
 /// The [`PENDING`] entry of the read of `p`'s file: no bitmap has a zoom step of 0.
 fn read_key(p: &PlacedDocument) -> BitmapKey {
-    (p.key.clone(), 0, (false, (false, false), false), 0, false)
+    (p.key.clone(), 0, (false, (false, false), false, false), 0, false)
 }
 
 /// `p`'s file as read already, but not its saved preview.
@@ -1680,7 +1690,7 @@ pub(crate) fn progressive_bitmaps(f: &Frame) -> bool {
     f.brush_plate.is_none()
         && f.opts.progressive_placed
         && !f.opts.coverage_opacity
-        && f.ink == Ink::Display
+        && matches!(f.ink, Ink::Display | Ink::RichBlack)
         && !f.opts.outline
         && f.opts.proof.is_none()
         && !f.opts.overprint_preview
@@ -1716,7 +1726,7 @@ fn read_at_hand(f: &Frame, p: &PlacedDocument) -> Option<Arc<ReadDocument>> {
 /// The key of the bitmap that `f` shows `p` from in the working spaces of `cms`, and its zoom step.
 fn bitmap_key(f: &Frame, p: &PlacedDocument, cms: &vectorcraft_color::cms::Cms) -> Option<(BitmapKey, f64)> {
     let step = step(mean_scale(f.view * p.xf))?;
-    let images = (f.opts.mark_undecoded_images, f.opts.image_smoothing(), f.opts.hard_image_masks);
+    let images = (f.opts.mark_undecoded_images, f.opts.image_smoothing(), f.opts.hard_image_masks, f.ink == Ink::RichBlack);
     Some(((p.key.clone(), step.to_bits(), images, crate::color_settings_key(cms), trims_inner_lobes()), step))
 }
 
@@ -2110,28 +2120,28 @@ impl Renderer {
             // The clock when this frame first drew a placed document's bitmap.
             let keep = *self.placed_frame.get_or_insert(b.clock);
             let found = b.for_display(&key);
-            let nearest = if found.is_none() { b.nearest(&key, false) } else { None };
+            let nearest = if found.is_none() { b.nearest(&key, false).map(|(pm, _, drawn)| (pm, drawn)) } else { None };
             (found, nearest, keep)
         };
-        // Each bitmap with whether it lacks an image for want of memory for its inks.
-        let nearest = nearest.map(|(pm, _, no_inks)| (pm, no_inks));
+        // Each bitmap with its inputs: whether it lacks an image for want of memory for its inks, and
+        // its contour gradients that were not drawn at their resolution.
         // A bitmap drawn with older inputs is made again and shown until the new one is ready.
         let (found, stale) = match found {
-            Some((pm, stale, no_inks)) => (Some((pm, no_inks)), stale),
+            Some((pm, stale, drawn)) => (Some((pm, drawn)), stale),
             None => (None, false),
         };
         let shown = match found {
             Some(shown) if !stale => Some(shown),
             // It can't be made: the one made before, another step's, or the placeholder. Another
             // step's doesn't count as lacking an image: drawing again wouldn't make it either.
-            _ if lock(&FAILED).contains(&key) => found.or(nearest.map(|(pm, _)| (pm, false))),
+            _ if lock(&FAILED).contains(&key) => found.or(nearest.map(|(pm, drawn)| (pm, Inputs { no_inks: false, ..drawn }))),
             _ => {
                 schedule(Job { key: key.clone(), object: p.clone(), blob, step, keep, scope: Some(capture_scope()), cms });
                 // Made here and now (no threads), or meanwhile the one made before or another step's,
                 // or one made now that is already out of date.
                 let mut b = lock(&BITMAPS);
                 let (made, stale) = match b.for_display(&key) {
-                    Some((pm, stale, no_inks)) => (Some((pm, no_inks)), stale),
+                    Some((pm, stale, drawn)) => (Some((pm, drawn)), stale),
                     None => (None, false),
                 };
                 if stale { found.or(nearest).or(made) } else { made.or(found).or(nearest) }
@@ -2145,7 +2155,7 @@ impl Renderer {
         }
         let rect = Rect::new(0.0, 0.0, p.width, p.height);
         match shown {
-            Some((pm, no_inks)) => {
+            Some((pm, Inputs { no_inks, contours, .. })) => {
                 // A raster kept with a bitmap that lacks an image for want of memory for its inks,
                 // another step's too, is drawn again, as one that lacks the image itself is.
                 if no_inks {
@@ -2157,6 +2167,7 @@ impl Renderer {
                 let smooth = f.opts.smooths_image(m * Affine::scale_non_uniform(sx, sy));
                 let quality = if smooth { peniko::ImageQuality::Medium } else { peniko::ImageQuality::Low };
                 let sampler = peniko::ImageSampler { quality, ..Default::default() };
+                self.stats.add_contours(contours);
                 ctx.set_paint(vello_cpu::Image { image: vello_cpu::ImageSource::Pixmap(pm), sampler });
                 ctx.set_transform(m);
                 ctx.set_paint_transform(Affine::scale_non_uniform(sx, sy));
@@ -2204,7 +2215,7 @@ mod tests {
         let mut b = Bitmaps::default();
         // 400 bytes each: a budget of 1,000 bytes and at most 2,000.
         let limits = (1000, 2000);
-        let key = |name: &str| (name.to_string(), 1f64.to_bits(), (false, (true, false), true), 0, false);
+        let key = |name: &str| (name.to_string(), 1f64.to_bits(), (false, (true, false), true, false), 0, false);
         let pm = || (Pixmap::new(10, 10), Inputs::default());
         for name in ["a", "b", "c"] {
             assert!(b.insert(key(name), pm(), 1.0, 0, limits));
@@ -2232,39 +2243,39 @@ mod tests {
         let mut b = Bitmaps::default();
         let limits = (BUDGET, MAX_BYTES);
         assert!(b.insert(
-            ("a".into(), 1f64.to_bits(), (false, (true, false), true), 0, false),
+            ("a".into(), 1f64.to_bits(), (false, (true, false), true, false), 0, false),
             (Pixmap::new(10, 10), Inputs::default()),
             1.0,
             0,
             limits
         ));
         assert!(b.insert(
-            ("a".into(), 4f64.to_bits(), (true, (true, false), true), 0, false),
+            ("a".into(), 4f64.to_bits(), (true, (true, false), true, false), 0, false),
             (Pixmap::new(40, 40), Inputs::default()),
             4.0,
             0,
             limits
         ));
-        let other = ("a".into(), 4f64.to_bits(), (false, (true, false), true), 1, false);
+        let other = ("a".into(), 4f64.to_bits(), (false, (true, false), true, false), 1, false);
         assert!(b.insert(other.clone(), (Pixmap::new(40, 40), Inputs::default()), 4.0, 0, limits));
         let own = b.get(&other).unwrap().0;
         let mut nearest = |name: &str, images, colors| b.nearest(&(name.into(), 2f64.to_bits(), images, colors, false), false);
-        assert_eq!(nearest("a", (false, (true, false), true), 0).map(|n| n.1), Some(1.0));
-        assert_eq!(nearest("a", (true, (true, false), true), 0).map(|n| n.1), Some(4.0));
-        assert!(nearest("b", (false, (true, false), true), 0).is_none());
-        assert!(nearest("a", (false, (false, false), true), 0).is_none(), "smoothed bitmaps don't stand in for hard-edged ones");
-        assert!(Arc::ptr_eq(&own, &nearest("a", (false, (true, false), true), 1).unwrap().0), "the matching context supplies the stand-in");
-        assert!(nearest("a", (false, (true, false), true), 2).is_none(), "another color context cannot supply a stand-in");
+        assert_eq!(nearest("a", (false, (true, false), true, false), 0).map(|n| n.1), Some(1.0));
+        assert_eq!(nearest("a", (true, (true, false), true, false), 0).map(|n| n.1), Some(4.0));
+        assert!(nearest("b", (false, (true, false), true, false), 0).is_none());
+        assert!(nearest("a", (false, (false, false), true, false), 0).is_none(), "smoothed bitmaps don't stand in for hard-edged ones");
+        assert!(Arc::ptr_eq(&own, &nearest("a", (false, (true, false), true, false), 1).unwrap().0), "the matching context supplies the stand-in");
+        assert!(nearest("a", (false, (true, false), true, false), 2).is_none(), "another color context cannot supply a stand-in");
     }
 
     #[test]
     fn displayed_stand_ins_survive_insertions_in_the_same_frame() {
         for exact_preview in [false, true] {
             let mut b = Bitmaps::default();
-            let key = |name: &str, zoom: f64, trim| (name.to_string(), zoom.to_bits(), (false, (true, false), true), 0, trim);
+            let key = |name: &str, zoom: f64, trim| (name.to_string(), zoom.to_bits(), (false, (true, false), true, false), 0, trim);
             let current = key("linked", 1.0, true);
             let other = key("linked", 2.0, !exact_preview);
-            let inputs = Inputs { trim: Some(trim_key()), ..Inputs::default() };
+            let inputs = Inputs { trim: Some(trim_key()), contours: ContourCounts::FALLBACK, ..Inputs::default() };
             let limits = (800, 1600);
             assert!(b.insert(other.clone(), (Pixmap::new(10, 10), inputs), 2.0, 0, limits));
             if exact_preview {
@@ -2276,15 +2287,20 @@ mod tests {
             }
             let frame = b.clock;
             let render = b.map[&other].pm.clone();
-            let displayed = if exact_preview { b.for_display(&current).map(|d| d.0) } else { b.nearest(&current, false).map(|n| n.0) };
-            assert!(Arc::ptr_eq(&displayed.unwrap(), &render));
+            let displayed = if exact_preview { b.for_display(&current) } else { b.nearest(&current, false).map(|(pm, _, drawn)| (pm, false, drawn)) };
+            let (pm, _, Inputs { contours, .. }) = displayed.unwrap();
+            assert!(Arc::ptr_eq(&pm, &render));
             assert!(b.insert(key("new", 1.0, true), (Pixmap::new(10, 10), inputs), 1.0, frame, limits));
             assert!(b.map.get(&other).is_some_and(|b| Arc::ptr_eq(&b.pm, &render)), "the displayed render survives eviction");
             if exact_preview {
                 assert!(b.map.get(&current).is_some_and(|b| b.inputs.unread), "the completed read attempt survives eviction");
-                let (shown, stale, _) = b.for_display(&current).unwrap();
+                let (shown, stale, drawn) = b.for_display(&current).unwrap();
                 assert!(!stale && Arc::ptr_eq(&shown, &render), "the next frame can use the same render without another read");
+                assert_eq!(drawn.contours, inputs.contours);
             }
+            assert!(b.insert(other.clone(), (Pixmap::new(10, 10), Inputs::default()), 2.0, frame, limits));
+            assert!(!Arc::ptr_eq(&b.map[&other].pm, &pm));
+            assert_eq!(contours, inputs.contours, "the displayed bitmap keeps its counts after replacement");
         }
     }
 
@@ -2293,7 +2309,7 @@ mod tests {
     fn an_unread_file_keeps_its_render_across_a_trim_change() {
         let mut b = Bitmaps::default();
         let limits = (BUDGET, MAX_BYTES);
-        let key = |step: f64, trim| ("a".into(), step.to_bits(), (false, (true, false), true), 0, trim);
+        let key = |step: f64, trim| ("a".into(), step.to_bits(), (false, (true, false), true, false), 0, trim);
         let current = key(1.0, true);
         let old = Inputs { trim: Some(with_trim_inner_lobes(false, trim_key)), ..Inputs::default() };
         assert!(b.insert(key(1.0, false), (Pixmap::new(10, 10), old), 1.0, 0, limits));
@@ -2310,20 +2326,21 @@ mod tests {
         assert!(b.insert(current.clone(), (Pixmap::new(10, 10), unread), 1.0, 0, limits));
         assert!(b.insert(key(2.0, true), (Pixmap::new(20, 20), unread), 2.0, 0, limits));
         assert!(Arc::ptr_eq(&other, &b.for_display(&current).unwrap().0));
-        let preview_only = ("preview".into(), 1f64.to_bits(), (false, (true, false), true), 0, true);
+        let preview_only = ("preview".into(), 1f64.to_bits(), (false, (true, false), true, false), 0, true);
         assert!(b.insert(preview_only.clone(), (Pixmap::new(10, 10), unread), 1.0, 0, limits));
         let preview = b.get(&preview_only).unwrap().0;
         assert!(Arc::ptr_eq(&preview, &b.for_display(&preview_only).unwrap().0));
 
         with_trim_inner_lobes(true, || {
-            let fresh = Inputs { trim: Some(trim_key()), ..Inputs::default() };
+            let fresh = Inputs { trim: Some(trim_key()), contours: ContourCounts::FALLBACK, ..Inputs::default() };
             assert!(b.insert(key(4.0, true), (Pixmap::new(40, 40), fresh), 4.0, 0, limits));
             let matching = b.get(&key(4.0, true)).unwrap().0;
             assert!(Arc::ptr_eq(&matching, &b.for_display(&current).unwrap().0));
 
             assert!(b.insert(current.clone(), (Pixmap::new(10, 10), fresh), 1.0, 0, limits));
-            let (shown, stale, _) = b.for_display(&current).unwrap();
+            let (shown, stale, drawn) = b.for_display(&current).unwrap();
             assert!(!stale);
+            assert_eq!(drawn.contours, fresh.contours);
             assert!(Arc::ptr_eq(&shown, &b.get(&current).unwrap().0));
             assert!(!Arc::ptr_eq(&shown, &matching));
         });
@@ -2335,14 +2352,14 @@ mod tests {
     fn an_unread_file_shows_its_preview_rather_than_a_bitmap_without_an_image() {
         let mut b = Bitmaps::default();
         let limits = (BUDGET, MAX_BYTES);
-        let key = |step: f64| ("a".into(), step.to_bits(), (false, (true, false), true), 0, false);
+        let key = |step: f64| ("a".into(), step.to_bits(), (false, (true, false), true, false), 0, false);
         let lacking = Inputs { trim: Some(trim_key()), no_inks: true, ..Inputs::default() };
         assert!(b.insert(key(1.0), (Pixmap::new(10, 10), lacking), 1.0, 0, limits));
         let unread = Inputs { unread: true, ..Inputs::default() };
         assert!(b.insert(key(2.0), (Pixmap::new(20, 20), unread), 2.0, 0, limits));
-        let (shown, stale, no_inks) = b.for_display(&key(2.0)).unwrap();
-        assert_eq!((shown.width(), stale, no_inks), (20, false, false), "the preview, not the other step's bitmap");
-        assert!(b.for_display(&key(1.0)).unwrap().2, "that one lacks an image");
+        let (shown, stale, drawn) = b.for_display(&key(2.0)).unwrap();
+        assert_eq!((shown.width(), stale, drawn.no_inks), (20, false, false), "the preview, not the other step's bitmap");
+        assert!(b.for_display(&key(1.0)).unwrap().2.no_inks, "that one lacks an image");
         let stand_ins = vectorcraft_doc::placed_document::stand_ins_revision();
         let now = (crate::effects::plugin_revision(), vectorcraft_text::shared_layout_inputs(), trim_key(), stand_ins);
         assert!(b.keep_drawn(&key(1.0), now, true).is_none(), "the preview replaces it");
@@ -2368,7 +2385,7 @@ mod tests {
     fn an_unread_file_keeps_its_bitmap_but_a_preview_used_on_purpose_replaces_it() {
         let mut b = Bitmaps::default();
         let limits = (BUDGET, MAX_BYTES);
-        let k: BitmapKey = ("a".into(), 1f64.to_bits(), (false, (true, false), true), 0, false);
+        let k: BitmapKey = ("a".into(), 1f64.to_bits(), (false, (true, false), true, false), 0, false);
         assert!(b.keep_drawn(&k, (7, 9, 3, 5), true).is_none(), "there is no bitmap to keep");
         let then = 8;
         let out_of_date = Inputs { fonts: Some(then), trim: Some(2), stand_ins: Some(4), ..Inputs::default() };

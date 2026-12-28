@@ -181,7 +181,7 @@ fn part_change(part: &Node, st: &ArtStyle, arrowheads: &HashMap<String, Option<A
     if part.appearance.effects != look.effects || (scaled && (effects(&look) || effects(&part.appearance))) {
         return None;
     }
-    // The style's appearance is without its overprint and knockout shape.
+    // Symbol overrides cannot change overprint or the knockout shape.
     if st.knockout_shape != part.knockout_shape || st.overprint || part.appearance.items.iter().any(AppearanceItem::overprint) {
         return None;
     }
@@ -213,6 +213,7 @@ fn part_change(part: &Node, st: &ArtStyle, arrowheads: &HashMap<String, Option<A
         stroke: (stroke != old_stroke).then_some(stroke),
         opacity: (opacity != part.opacity).then_some(opacity),
         blend: (blend != part.blend).then_some(blend),
+        ..Default::default()
     };
     // The part's paint alone, with the change on it, has to be the style's.
     let mut alone = Node::group(part.id, vec![]);

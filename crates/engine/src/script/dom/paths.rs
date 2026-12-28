@@ -79,6 +79,7 @@ use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{GraphicStyle, LineCap, LineJoin};
 use vectorcraft_js::{Data, HostClass, HostError, HostItem, HostMember, MemberInfo, Realm, RunError, host_ref};
+use vectorcraft_tools::SwatchPlace;
 use vectorcraft_tools::params::gradient_params;
 
 use super::{
@@ -88,6 +89,7 @@ use super::{
 };
 use crate::cmd::appearance_owner;
 use crate::cmd::create::refuses_art;
+use crate::cmd::gradient::{new_art_paint_on, new_stroke_bounds};
 use crate::{DocState, Document, NodeId, NodeKind};
 
 pub(super) mod text_path;
@@ -776,8 +778,7 @@ fn items_remove_all(h: &super::Host, a: &[Data]) -> Answer {
                         line.push(n);
                         kids = n.children().map_or(&[][..], Vec::as_slice);
                     }
-                    // A clipping path is its group's first child, found by place, not by id.
-                    let clip = (1..line.len()).find(|&k| line[k - 1].clips() && at[k] == 0);
+                    let clip = (1..line.len()).find(|&k| line[k - 1].clipping_path_index() == Some(at[k]));
                     if let Some(k) = clip {
                         #[cfg(test)]
                         REMOVE_ALL_VISITS.with(|v| v.set(v.get() + 1));
@@ -803,8 +804,7 @@ fn items_remove_all(h: &super::Host, a: &[Data]) -> Answer {
         // Type is laid out only inside a mask that loses a path; no other outline decides a refusal.
         let mut in_mask = std::collections::HashSet::new();
         for n in &nodes {
-            if n.clips()
-                && let Some(mask) = n.children().and_then(|k| k.first())
+            if let Some(mask) = n.clipping_path()
                 && affected.contains(&mask.id)
             {
                 let mut stack = vec![mask];
@@ -841,9 +841,8 @@ fn items_remove_all(h: &super::Host, a: &[Data]) -> Answer {
                     }
                     _ => false,
                 };
-            // A clipping group's outline is its first member's alone.
             let inner =
-                if n.clips() { kids.first().is_some_and(|k| geometry.contains(&k.id)) } else { kids.iter().any(|k| geometry.contains(&k.id)) };
+                if n.clips() { n.clipping_path().is_some_and(|k| geometry.contains(&k.id)) } else { kids.iter().any(|k| geometry.contains(&k.id)) };
             if n.visible && ((shape && !going.contains(&n.id)) || inner) {
                 geometry.insert(n.id);
             }
@@ -856,10 +855,10 @@ fn items_remove_all(h: &super::Host, a: &[Data]) -> Answer {
                 vectorcraft_render::effects::reshaped_clip_outline(m).is_some_and(|o| !o.is_some_and(|(bp, rule)| fills(&bp, rule)))
             };
             if n.clips()
-                && let Some(mask) = kids.first()
+                && let Some((mask, mut clipped)) = vectorcraft_doc::split_clipping_path(kids)
                 && affected.contains(&mask.id)
                 && (!geometry.contains(&mask.id) || (reshaped_empty(&without(mask, &going, &affected)) && !reshaped_empty(mask)))
-                && kids.iter().skip(1).any(|k| !going.contains(&k.id) && !matches!(k.kind, NodeKind::RulerGuide { .. }))
+                && clipped.any(|k| !going.contains(&k.id) && !matches!(k.kind, NodeKind::RulerGuide { .. }))
                 && masks.len() < 20
             {
                 masks.push(mask.id.0);
@@ -1516,7 +1515,10 @@ fn set_paint(h: &super::Host, item: Item, fill: bool, color: Option<Color>) -> s
 /// compound shape whose paint it shows, as new art takes it; or a pattern where new art places it.
 /// A fill or stroke of none gives black. A pattern the document does not have throws an error.
 fn new_art_params(h: &super::Host, item: Item, fill: bool) -> std::result::Result<Value, HostError> {
-    let mut ap = h.session.borrow().new_art();
+    let (mut ap, shaped) = {
+        let s = h.session.borrow();
+        (s.new_art(), matches!(s.paint.swatch_place(fill), Some(SwatchPlace::Gradient { .. })).then(|| s.paint.shown(fill)))
+    };
     let top = |ap: &vectorcraft_doc::Appearance| if fill { ap.fill_paint() } else { ap.stroke_paint() };
     let what = if fill { "filled" } else { "stroked" };
     let paint = top(&ap);
@@ -1531,6 +1533,15 @@ fn new_art_params(h: &super::Host, item: Item, fill: bool) -> std::result::Resul
             })
         }
         Paint::Solid { color, .. } => Ok(json!({"color": colors::param(color), "keepModel": true})),
+        // The current gradient, chosen as a swatch, fits the box of the fill or stroke it is given to.
+        Paint::Gradient(_) if shaped.as_ref() == Some(&paint) => {
+            let bounds = read_path(h, item, |st, n, _| {
+                let owner = appearance_owner(&st.doc, n);
+                if fill { owner.geometric_bounds() } else { new_stroke_bounds(owner, &paint) }
+            })?;
+            let Paint::Gradient(g) = new_art_paint_on(&paint, bounds) else { return Ok(json!({"none": true})) };
+            Ok(json!({"gradient": gradient_params(&g), "keepModel": true}))
+        }
         Paint::Gradient(g) => {
             let mut g = g.clone();
             if g.geom.is_some() || g.freeform.is_some() {

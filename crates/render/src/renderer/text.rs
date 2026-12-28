@@ -6,7 +6,9 @@ use super::{
 use super::{AntiAlias, Pixmap, single_threaded_context};
 use crate::paint;
 use crate::text_geom::{GlyphPlacement, RunItems};
+use crate::thin::Outline;
 use crate::{MAX_RASTER_SIDE, TypeAntiAlias, TypeEdgeEntry};
+use std::borrow::Cow;
 use vectorcraft_doc::overprint::{DiscardWhite, is_white};
 use vectorcraft_doc::symbol_overrides::shared_art_in_images;
 
@@ -400,10 +402,9 @@ impl Renderer {
                 overprint(ctx, overprint_fill && !probed);
                 let mut draw = |r: &mut Self, ctx: &mut RenderContext, f: &Frame| {
                     ctx.set_transform(f.view * t.xf);
-                    ctx.set_fill_rule(peniko::Fill::NonZero);
                     if paint::set_fill_paint(ctx, fill, g.bounds, f, r) {
                         r.fold_alpha(ctx, f.ink, fill);
-                        ctx.fill_path(path);
+                        r.fill_shown(ctx, f, Cow::Borrowed(path), Outline::Fill(FillRule::NonZero));
                     }
                 };
                 if probed {
@@ -541,7 +542,7 @@ impl Renderer {
         let linear = fx::linear_key(output);
         let shift = output.translation();
         let settings = (t.anti_alias, threshold, f.opts.anti_alias, f.opts.precise, self.alpha.to_bits());
-        let inputs = own.then(|| self.raster_inputs(f, n, fx::Reads::of(n)));
+        let inputs = own.then(|| self.on_own_pixels(|r| r.raster_inputs(f, n, fx::Reads::of(n))));
         let whole = |v: f64| (v - v.round()).abs() < 1e-6;
         let kept = inputs.as_ref().and_then(|inputs| {
             let e = self.type_edges.get(&key, self.stamp)?;
@@ -556,17 +557,18 @@ impl Renderer {
                 }
                 e.nesting.note();
                 fx::add_rasterize_band_fallbacks(e.rasterize_band_fallbacks);
-                (e.image.clone(), ox, oy, e.contour_fallbacks, e.band_pixels.clone())
+                (e.image.clone(), ox, oy, e.contours, e.band_pixels.clone())
             })
         });
         let (image, ox, oy) = match kept {
-            Some((image, x, y, fallbacks, band_pixels)) => {
-                self.stats.contour_fallbacks += fallbacks;
+            Some((image, x, y, contours, band_pixels)) => {
+                self.stats.add_contours(contours);
                 self.replay_band_pixels(&band_pixels);
                 (image, x, y)
             }
             None => {
-                let before = self.stats.contour_fallbacks;
+                let before = self.stats.contours();
+                let sized = (self.stats.drafted, self.stats.view_sized);
                 let (band_fallbacks, work_fallbacks) = (fx::rasterize_band_fallbacks(), fx::band_work_fallbacks());
                 let (((pm, lobe_fallback), nesting), band_pixels) = self.record_band_pixels(|r| {
                     crate::pattern::with_nesting(|| {
@@ -575,10 +577,13 @@ impl Renderer {
                 });
                 self.stats.type_edges += 1;
                 let image = Arc::new(pm);
-                // Type whose pattern tiles depend on the frame's remaining band work is not kept.
-                if let Some(inputs) = inputs.filter(|_| fx::band_work_fallbacks() == work_fallbacks) {
+                // Type whose pattern tiles depend on the frame's remaining band work is not kept, nor is
+                // type drawn with a draft of its contour gradient or with cells that depend on the
+                // frame's size.
+                let same_size = (self.stats.drafted, self.stats.view_sized) == sized;
+                if let Some(inputs) = inputs.filter(|_| fx::band_work_fallbacks() == work_fallbacks && same_size) {
                     let bytes = usize::from(w) * usize::from(h) * 4 + lru::node_bytes(n);
-                    let contour_fallbacks = self.stats.contour_fallbacks - before;
+                    let contours = self.stats.contours_since(before);
                     let e = TypeEdgeEntry {
                         node: n.clone(),
                         linear,
@@ -589,7 +594,7 @@ impl Renderer {
                         lobe_fallback,
                         nesting,
                         image: image.clone(),
-                        contour_fallbacks,
+                        contours,
                         rasterize_band_fallbacks: fx::rasterize_band_fallbacks().wrapping_sub(band_fallbacks),
                         band_pixels,
                     };
@@ -634,7 +639,7 @@ impl Renderer {
         let draw = |r: &mut Self, frame: &Frame, n: &Node, t: &TextObject| {
             let mut off = single_threaded_context(w, h);
             off.set_aliasing_threshold(threshold);
-            r.inside_layer(|r| r.draw_text_geom(&mut off, frame, n, t, g, kept));
+            r.on_own_pixels(|r| r.inside_layer(|r| r.draw_text_geom(&mut off, frame, n, t, g, kept)));
             off.flush();
             let mut pm = Pixmap::new(w, h);
             off.render_with(&mut pm, &mut r.resources, r.raster);
@@ -684,9 +689,9 @@ impl Renderer {
             // The coverage leaves out the opacity folded in from the object the type is drawn in
             // (a translucent brushed path), which the pixels already take.
             let folded = std::mem::replace(&mut r.alpha, 1.0);
-            let fallbacks = r.stats.contour_fallbacks;
+            let contours = r.stats.contours();
             let covered = draw(r, frame, &inked, &ink);
-            r.stats.contour_fallbacks = fallbacks;
+            r.stats.restore_contours(contours);
             r.alpha = folded;
             for (p, c) in pm.data_mut().iter_mut().zip(covered.data()) {
                 *p = edge_pixel(*p, c.a, t.anti_alias);
@@ -749,8 +754,7 @@ impl Renderer {
                         {
                             r.draw_contour(ctx, f, g, all, FillRule::NonZero, true);
                         } else if paint::set_fill_paint(ctx, &fl.paint, tb, f, r) {
-                            ctx.set_fill_rule(peniko::Fill::NonZero);
-                            ctx.fill_path(all);
+                            r.fill_shown(ctx, f, Cow::Borrowed(all), Outline::Fill(FillRule::NonZero));
                         }
                     });
                 }

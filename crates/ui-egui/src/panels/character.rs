@@ -1411,7 +1411,7 @@ pub(crate) fn copy_or_cut_text(app: &mut VectorcraftApp, cut: bool) -> Result<bo
         return Ok(false);
     };
     let range = text_story(app).is_none().then_some(a..b);
-    let Some(clip) = Clipboard::of_type_in(doc, st.uid, id, range) else { return Ok(false) };
+    let Some(clip) = Clipboard::of_type_in(doc, Some(st), id, range) else { return Ok(false) };
     if cut {
         let before = Arc::clone(doc);
         text_key_result(app, ToolKey::Delete, Mods::default())?;
@@ -1834,11 +1834,11 @@ fn unit_scale(unit: DocUnit) -> f64 {
 pub(crate) fn face_axes(app: &VectorcraftApp) -> Option<(Vec<FontAxis>, Vec<NamedInstance>)> {
     let s = char_style(app)?;
     let face = vectorcraft_text::FontDb::global().face_version(&s.font_family, &s.font_style, s.font_version.as_deref())?;
-    let axes = craft::font_manager::axes::read_axes(face.file_data(), face.face_index());
+    let axes = craft::font_manager::axes::read_axes(face.metadata_data(), face.face_index());
     if axes.iter().all(|a| a.hidden) {
         return None;
     }
-    Some((axes, craft::font_manager::axes::read_named_instances(face.file_data(), face.face_index())))
+    Some((axes, craft::font_manager::axes::read_named_instances(face.metadata_data(), face.face_index())))
 }
 
 /// A variation axis's tag and value.

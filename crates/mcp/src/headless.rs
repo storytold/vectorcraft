@@ -6,6 +6,7 @@ use std::sync::Arc;
 use craft::platform::open::same_file;
 use serde_json::{Value, json};
 use vectorcraft_engine::cmd::fileio::{SaveMode, gives_import_options, saves_library_graphic};
+use vectorcraft_engine::cmd::links::LinkBase;
 use vectorcraft_engine::cmd::rasterfx::{checking_type_edges, png_export_render_options, with_png_export_warnings};
 use vectorcraft_engine::file_access::{self, AutomationRoots};
 use vectorcraft_engine::{Session, UiRequest, ViewInfo};
@@ -33,7 +34,8 @@ impl Default for Headless {
 
 /// Desktop UI commands that the app refuses for every control and MCP request, because each one
 /// opens another app (`refuse_automation` in `vectorcraft-ui-egui`). `--connect` does not run them.
-const KEYBOARD_ONLY: &[&str] = &["attributes.openUrl", "file.export.svg.browser", "file.saveForWeb.browser", "file.showPackage"];
+const KEYBOARD_ONLY: &[&str] =
+    &["attributes.openUrl", "file.export.svg.browser", "file.reveal", "file.saveForWeb.browser", "file.showPackage", "links.reveal"];
 
 /// Commands the desktop app adds on top of the engine; the headless backend implements them too so
 /// `run_command` behaves the same in both modes.
@@ -409,10 +411,12 @@ impl Headless {
         opts.trace_views = trace_views;
         // Linked images and placed documents are drawn from their files, the artboard's background
         // color behind the art, and no symbol or opacity mask editing layer, as in a PNG export.
+        let base = LinkBase::of(st);
         let renderer = &mut self.renderer;
         let edges = self.session.prefs.warn_type_over_artboard_edge;
-        let (img, warnings) =
-            checking_type_edges(edges, || with_png_export_warnings(&doc, idx, |full| renderer.render_region_with(full, r, scale, &opts)));
+        let (img, warnings) = checking_type_edges(edges, || {
+            with_png_export_warnings(&doc, base, idx, Some(&opts), |full| renderer.render_region_with(full, r, scale, &opts))
+        });
         // A cancelled render stops drawing: the picture is not whole and is not written.
         vectorcraft_engine::cancel::check().map_err(|e| e.to_string())?;
         let png = img.to_png()?;

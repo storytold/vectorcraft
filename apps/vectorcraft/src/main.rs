@@ -53,6 +53,8 @@ mod mac_apple_events;
 #[cfg(all(target_os = "macos", feature = "wgpu"))]
 mod mac_color_space;
 #[cfg(target_os = "macos")]
+mod mac_drag;
+#[cfg(target_os = "macos")]
 mod mac_fonts;
 #[cfg(all(target_os = "macos", feature = "wgpu"))]
 mod mac_frame;
@@ -234,6 +236,19 @@ fn set_taskbar_icon(w: &winit::window::Window) {
     if let Ok(i) = winit::window::Icon::from_rgba(icon.rgba, icon.width, icon.height) {
         w.set_taskbar_icon(Some(i));
     }
+}
+
+/// Tells that the app started again on the OpenGL renderer `gl`, and names it for Help › About.
+#[cfg(all(target_os = "macos", feature = "wgpu"))]
+fn tell_opengl_start(app: &mut VectorcraftApp, gl: &eframe::glow::Context) {
+    use eframe::glow::HasContext as _;
+    let version = gl.version();
+    let summary = format!("OpenGL {}.{} ({})", version.major, version.minor, version.vendor_info.trim());
+    log::info!("rendering with {summary}");
+    app.status(format!(
+        "Metal found no graphics processor that could show the window, so VectorCraft started again with {summary}. Showing it through Metal needs a graphics processor that supports Metal"
+    ));
+    app.graphics_adapter = Some(summary);
 }
 
 /// "name (backend, kind)" of the adapter the window renders with, for Help › About and bug reports.
@@ -785,6 +800,7 @@ fn main() -> std::process::ExitCode {
     let Some(arguments) = prepare_launch() else { return std::process::ExitCode::SUCCESS };
     // DWG drawings open through that copy, so a damaged file can't end this process.
     vectorcraft_engine::dwg::use_own_worker();
+    vectorcraft_render::follow_installed_memory();
     let nightly = launch_profile::current().is_nightly();
     #[cfg(windows)]
     finish_pending_update(nightly);
@@ -837,6 +853,7 @@ fn main() -> std::process::ExitCode {
     mac_fonts::install();
     // VectorCraft's own Fonts folder, which text.addFontFiles copies fonts into.
     prefs_dir::install_fonts();
+    prefs_dir::install_saved_font_list("app");
     // Language packs: installs and index fetches run on their own threads, so the window keeps
     // working while a pack downloads.
     prefs_dir::use_language_packs();
@@ -1264,15 +1281,8 @@ fn main() -> std::process::ExitCode {
                 // the OpenGL renderer (#11042).
                 #[cfg(all(target_os = "macos", feature = "wgpu"))]
                 if let Some(gl) = &cc.gl {
-                    use eframe::glow::HasContext as _;
-                    let version = gl.version();
-                    let summary = format!("OpenGL {}.{} ({})", version.major, version.minor, version.vendor_info.trim());
-                    log::info!("rendering with {summary}");
                     created.created(&cc.egui_ctx);
-                    app.status(format!(
-                        "Metal found no graphics processor that could show the window, so VectorCraft started again with {summary}. Showing it through Metal needs a graphics processor that supports Metal"
-                    ));
-                    app.graphics_adapter = Some(summary);
+                    tell_opengl_start(&mut app, gl);
                 }
                 // The hang report and Help › Copy Troubleshooting Info (`hang_watch`).
                 // The surface settings the options asked for; the driver resolves the present mode.

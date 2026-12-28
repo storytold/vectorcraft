@@ -1,6 +1,8 @@
 use std::collections::HashSet;
 use std::sync::OnceLock;
 
+use vectorcraft_doc::{Node, NodeKind, TraceView};
+
 use super::geometry::region_pixels;
 use super::{Arc, NodeId, Rect, encode, proof};
 
@@ -196,17 +198,23 @@ pub struct RenderOptions {
     /// of the page with the layers' image, which isn't marked; it turns this off to sample both
     /// representations consistently.
     pub hard_image_masks: bool,
-    /// Screen view in isolation mode: the isolated group or layer. Everything around it draws
-    /// dimmed ([`ISOLATION_DIM`]).
+    /// Screen view in isolation mode: the isolated group, layer or single object. Everything around
+    /// it draws dimmed ([`ISOLATION_DIM`]), except while an opacity mask is edited.
     pub isolated: Option<NodeId>,
+    /// Screen view with [`Self::isolated`]: the art that clipping paths hide of the isolated object
+    /// draws dimmed ([`ISOLATION_DIM`]) over the page.
+    pub clipped_art_in_isolation: bool,
+    /// Outline the clipping paths when [`Self::clipped_art_in_isolation`] shows the art they hide.
+    pub clipped_art_outlines: bool,
     /// Composite in floating point (exports): translucent art over opaque art comes out exactly
     /// opaque, where 8-bit compositing leaves alpha 254 on some anti-aliased edges (#787). Off,
     /// the faster 8-bit pipeline (the canvas).
     pub precise: bool,
     /// Exports: Art Optimized edges are supersampled ([`supersample_factor`]): the art is drawn
     /// with hard edges at several times the size and averaged down, so shapes that meet edge to
-    /// edge leave no seam of the background between them (#983). Off, edges are smoothed shape by
-    /// shape (the canvas).
+    /// edge leave no seam of the background between them (#983). Paths and strokes thinner than a
+    /// pixel of the larger drawing are drawn a pixel thick there, so none is lost. Off, edges are
+    /// smoothed shape by shape (the canvas).
     pub supersample: bool,
     /// With [`Self::supersample`]: the art is drawn as finely as its images need, as a frame drawn
     /// by ink planes is, also when this one isn't. Parts of one picture that are drawn apart and
@@ -298,6 +306,35 @@ impl RenderOptions {
         self.smooth_images || (self.smooth_shrunk_images && !crate::images::magnified(m))
     }
 
+    /// The Image Trace view this render uses for a group.
+    pub(crate) fn trace_view(&self, n: &Node) -> TraceView {
+        if !self.trace_views || self.outline || !matches!(n.kind, NodeKind::Group { clip: false, .. }) {
+            return TraceView::Result;
+        }
+        match &self.trace_source {
+            Some(ids) if n.extras().trace.is_some() && ids.contains(&n.id) => TraceView::Source,
+            _ => n.trace_view(),
+        }
+    }
+
+    /// The source image the trace view draws, including a hidden source.
+    pub fn trace_view_source<'a>(&self, n: &'a Node) -> Option<&'a Arc<Node>> {
+        let view = self.trace_view(n);
+        if !view.shows_source() {
+            return None;
+        }
+        let source = n.children()?.first()?;
+        let NodeKind::Image(im) = &source.kind else { return None };
+        if view == TraceView::Split {
+            let at = f64::from(im.width) * n.trace_split();
+            let det = im.xf.determinant();
+            if at <= 0.0 || im.height == 0 || !det.is_finite() || det.abs() < 1e-12 {
+                return None;
+            }
+        }
+        Some(source)
+    }
+
     /// Whether Rasterize bands are planned as for a coverage draw.
     pub(crate) fn plans_coverage(&self) -> bool {
         self.coverage_opacity || self.coverage_bands
@@ -382,6 +419,8 @@ impl Default for RenderOptions {
             smooth_shrunk_images: false,
             hard_image_masks: true,
             isolated: None,
+            clipped_art_in_isolation: false,
+            clipped_art_outlines: false,
             precise: false,
             supersample: false,
             fine_images: false,

@@ -211,16 +211,22 @@ impl<'a> Drawing<'a> {
 
     /// The entity records of `layout`.
     pub fn layout_records(&self, layout: &LayoutDef) -> Vec<EntityRecord<'a>> {
-        let block = |name: &str| self.blocks.get(name).map(|b| b.records.clone()).unwrap_or_default();
-        // The active paper layout keeps its art in the ENTITIES section, flagged paper space.
-        let (block_name, paper) = match &layout.block {
-            None => (MODEL_BLOCK, false),
-            Some(b) if b == PAPER_BLOCK => (PAPER_BLOCK, true),
-            Some(b) => return block(b),
-        };
-        let mut out: Vec<EntityRecord<'a>> = self.entities.iter().filter(|e| e.paper_space() == paper).cloned().collect();
-        out.extend(block(block_name));
+        let (paper, block) = self.layout_art(layout);
+        let mut out = paper.map(|paper| records_in(&self.entities, paper)).unwrap_or_default();
+        out.extend(block);
         out
+    }
+
+    /// Where the art of `layout` is: whether the records of the ENTITIES section it draws are those in
+    /// paper space ([`records_in`]; `None`: it draws none), and the records of its block, drawn after them.
+    pub fn layout_art(&self, layout: &LayoutDef) -> (Option<bool>, Vec<EntityRecord<'a>>) {
+        // The active paper layout keeps its art in the ENTITIES section, flagged paper space.
+        let (block, paper) = match layout.block.as_deref() {
+            None => (MODEL_BLOCK, Some(false)),
+            Some(PAPER_BLOCK) => (PAPER_BLOCK, Some(true)),
+            Some(block) => (block, None),
+        };
+        (paper, self.blocks.get(block).map(|b| b.records.clone()).unwrap_or_default())
     }
 
     /// The layer named `name` (any case).
@@ -386,6 +392,17 @@ impl std::hash::Hash for LayoutKey {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         self.0.hash(state);
     }
+}
+
+/// The records of `entities` in paper space, or in model space.
+pub(super) fn records_in<'a>(entities: &[EntityRecord<'a>], paper: bool) -> Vec<EntityRecord<'a>> {
+    entities.iter().filter(|e| e.paper_space() == paper).cloned().collect()
+}
+
+/// Whether `doc` has a paper layout. One without layout objects has one when an entity is in paper
+/// space.
+pub(super) fn has_paper_layout(doc: &model::Document<'_>) -> bool {
+    layouts(doc, &doc.block_names()).len() > 1
 }
 
 /// Model space, then each paper layout (its LAYOUT object, in tab order); a file without layout

@@ -5,6 +5,7 @@ use vectorcraft_ui_egui::testing::steps::AppSteps;
 use craft::ui::testing::focus::AccessActionKind;
 use craft::ui::testing::{Fixture, Target};
 use egui::{Key, Modifiers, Pos2, pos2, vec2};
+use vectorcraft_color::ContourCorners;
 use vectorcraft_doc::NodeId;
 use vectorcraft_engine::Session;
 
@@ -24,6 +25,24 @@ fn contour_controls_appear_only_after_opt_in_and_edit_the_art() {
     let paint = current(&rig.app()).unwrap().contour().unwrap();
     assert_eq!(paint.direction, ContourDirection::Outward);
     assert!(rig.number("Distance").is_some());
+}
+
+/// An outward contour offers round and sharp corners, and an inward one, which has the same corners
+/// either way, neither. The choice is kept while the ramp runs inward.
+#[test]
+fn only_an_outward_contour_offers_its_corners() {
+    let mut rig = Rig::new(app(json!({"gradient": {"kind": "contour"}})));
+    assert!(rig.fixture.by_label("Sharp Corners").is_none());
+    rig.click("Outward");
+    let on = |rig: &Rig, label: &str| rig.fixture.tree().toggled_of(rig.target(label).node);
+    assert_eq!((on(&rig, "Round Corners"), on(&rig, "Sharp Corners")), (Some(Mixed::Same(true)), Some(Mixed::Same(false))));
+    rig.click("Sharp Corners");
+    let corners = |rig: &Rig| current(&rig.app()).unwrap().contour().unwrap().corners;
+    assert_eq!(corners(&rig), ContourCorners::Sharp);
+    assert_eq!(on(&rig, "Sharp Corners"), Some(Mixed::Same(true)));
+    rig.click("Inward");
+    assert!(rig.fixture.by_label("Sharp Corners").is_none());
+    assert_eq!(corners(&rig), ContourCorners::Sharp);
 }
 
 /// With Show Contour Gradient Type off, art that already has a contour gradient still shows its
@@ -2468,6 +2487,19 @@ fn the_aspect_field_is_dimmed_for_the_default_gradient() {
     assert!(!rig.disabled("Aspect Ratio"), "a radial gradient on the selected rectangle");
 }
 
+/// A gradient swatch chosen as the fill for new art shows the aspect that new art takes, which the
+/// field does not edit there.
+#[test]
+fn the_aspect_field_shows_the_aspect_of_the_current_swatch() {
+    let mut app = app(json!({"color": "#20965f"}));
+    app.run("swatch.new", json!({"name": "Glow", "gradient": {"kind": "radial", "aspect": 50}})).unwrap();
+    app.run("select.set", json!({"ids": []})).unwrap();
+    app.run("paint.setFill", json!({"swatch": "Glow"})).unwrap();
+    let rig = Rig::new(app);
+    assert_eq!(rig.number("Aspect Ratio"), Some(50.0));
+    assert!(rig.disabled("Aspect Ratio"));
+}
+
 /// Cmd/Ctrl-click on the Gradient Fill box gives an unpainted stroke (no paint, no weight) the
 /// White, Black gradient with the 1 pt weight, so the gradient shows.
 #[test]
@@ -2597,24 +2629,15 @@ fn the_gradient_panel_stays_inside_its_dock_column() {
 fn the_gradient_rows_wrap_in_a_narrow_panel() {
     /// How far Freeform Gradient reaches past the panel's right edge at the narrowest width.
     const TYPE_OVERFLOW: f32 = 2.0;
-    let names = [
-        "Linear Gradient",
-        "Radial Gradient",
-        "Conic Gradient",
-        "Diamond Gradient",
-        "Edit Gradient",
-        "Method",
-        "Midpoints",
-        "Spread",
-        "Repeats",
-        "Opacity",
-        "Location",
-        "Delete Stop",
-    ];
+    let names = ["Linear Gradient", "Radial Gradient", "Conic Gradient", "Diamond Gradient", "Edit Gradient", "Repeats", "Delete Stop"];
+    // These controls have the translation of their caption, "Étendue" in French.
+    let captions = ["Method:", "Midpoints:", "Spread:", "Opacity:", "Location:"];
     for lang in ["en", "fr"] {
-        let asked: Vec<&str> = names.iter().copied().chain(["Freeform Gradient"]).collect();
+        let asked: Vec<&str> = names.iter().chain(&captions).copied().chain(["Freeform Gradient"]).collect();
         let panel = shown(lang, Place::Floating(crate::panel_docking::PANEL_MIN_WIDTH), select_a_stop, &asked);
         let past = panel.past_named(&names);
+        assert!(past.is_empty(), "past the panel in {lang}: {past:?}");
+        let past = panel.past(panel.captioned(&captions));
         assert!(past.is_empty(), "past the panel in {lang}: {past:?}");
         for freeform in panel.rects("Freeform Gradient") {
             let inside = freeform.left() >= panel.body.left() - 0.5 && freeform.right() <= panel.body.right() + TYPE_OVERFLOW + 0.5;
@@ -2623,20 +2646,18 @@ fn the_gradient_rows_wrap_in_a_narrow_panel() {
     }
 }
 
-/// In a wide panel the rows stay on one line each, and the thumbnail stays level with the top of the type buttons.
+/// In a wide panel the rows stay on one line each, and the thumbnail stays level with the top of the type buttons. A
+/// name stands for the captioned field, as high as its caption and control together, and for the control in it: their
+/// middles differ when the caption is above the control.
 #[test]
 fn the_gradient_rows_stay_on_one_line_in_a_wide_panel() {
-    let rows: [&[&str]; 4] = [
-        &["Method:", "Method"],
-        &["Midpoints:", "Midpoints"],
-        &["Spread:", "Spread", "Repeats"],
-        &["Opacity:", "Opacity", "Location:", "Location", "Delete Stop"],
-    ];
+    let rows: [&[&str]; 4] = [&["Method"], &["Midpoints"], &["Spread", "Repeats"], &["Opacity", "Location", "Delete Stop"]];
     let names: Vec<&'static str> = rows.iter().flat_map(|row| row.iter().copied()).chain(["Gradient Fill", "Linear Gradient"]).collect();
     let panel = shown("en", Place::Floating(400.0), select_a_stop, &names);
     for row in rows {
         let middles = panel.middles(row);
         assert!(middles.len() >= 2, "{row:?}: {middles:?}");
+        assert!(middles.len() > row.len(), "{row:?}: {middles:?}");
         assert!(middles.windows(2).all(|m| (m[0] - m[1]).abs() < 1.0), "{row:?} is not on one line: {middles:?}");
     }
     let (thumb, linear) = (panel.rects("Gradient Fill")[0], panel.rects("Linear Gradient")[0]);

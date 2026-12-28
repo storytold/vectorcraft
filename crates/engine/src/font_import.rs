@@ -13,6 +13,7 @@ mod source;
 #[cfg(all(target_arch = "wasm32", not(feature = "material-archives")))]
 #[path = "font_import/source_unavailable.rs"]
 mod source;
+mod vertical;
 mod woff2;
 
 use face::{NO_FACE, STANDALONE};
@@ -36,7 +37,7 @@ const COVERAGE_CMD: &str = "document.fontFileCoverage";
 const NAMED: &str = "Choose glyphs by name only from a UFO font source.";
 /// What an import of a TrueType or OpenType face leaves out.
 const FACE_LIMITATIONS: &str =
-    "The drawing contains selected outlines and horizontal metrics. Import omits layout rules, color layers and variable axes.";
+    "The drawing contains selected outlines with their horizontal and vertical metrics. Import omits layout rules, color layers and variable axes.";
 
 /// A font file or folder that was read for an outline import. Browsing uses the contents that were read once. An import
 /// reads a font with a path there again, and any other font uses the same bytes.
@@ -441,7 +442,6 @@ impl GlyphSheet {
     }
 
     /// Places an outline in font units on the artboard at `rect`, moved `shift` units sideways.
-    #[cfg(any(not(target_arch = "wasm32"), feature = "material-archives"))]
     fn font_to_artboard(&self, rect: Rect, shift: f64) -> Affine {
         Affine::new([1., 0., 0., -1., rect.x0 + shift, rect.y0 + f64::from(self.baseline)])
     }
@@ -603,13 +603,24 @@ fn assemble(fonts: &[(usize, &Font<'_>, Selection)], order: &[usize]) -> Result<
     // The TrueType bearings of a drawing are for a drawing with TrueType outlines only.
     let true_type = parts.iter().all(|(_, part)| matches!(part, Part::Face(part) if part.true_type));
     let mut features = Features { true_type_bearings: Some(true_type), components: rules, ..Features::default() };
+    let mut vertical = vertical::Import::default();
+    let vertical_lines = parts.iter().find_map(|(number, part)| {
+        let lines = match part {
+            Part::Face(part) => part.vertical_lines,
+            Part::Source(part) => part.vertical_lines(),
+        };
+        Some((*number, lines?))
+    });
     for number in order {
         let Some((_, part)) = parts.iter_mut().find(|(other, _)| other == number) else { continue };
         let placed = match part {
-            Part::Face(part) => part.place(&mut sheet, true_type, &mut features.glyph_metrics),
-            Part::Source(part) => part.place(&mut sheet, &mut features.glyph_metrics),
+            Part::Face(part) => part.place(&mut sheet, true_type, &mut features.glyph_metrics, &mut vertical),
+            Part::Source(part) => part.place(&mut sheet, &mut features.glyph_metrics, &mut vertical),
         };
         placed.map_err(|error| (Some(*number), error))?;
+    }
+    if let Some((number, (line_gap, space))) = vertical_lines {
+        vertical.set_lines(line_gap, space).map_err(|error| (Some(number), error))?;
     }
     let mut pairs = String::new();
     for (number, part) in &parts {
@@ -621,6 +632,18 @@ fn assemble(fonts: &[(usize, &Font<'_>, Selection)], order: &[usize]) -> Result<
         first.describe(&mut features, baseline);
     }
     let mut doc = sheet.doc;
+    let composed = if vertical.has_composed_glyphs() {
+        let margin = crate::font_export::default_margin();
+        let mut letters = crate::font_export::collect_with_metrics(&doc, "", baseline, false, margin, &features, "otf").map_err(all)?;
+        features.apply(&mut letters).map_err(all)?;
+        Some(letters)
+    } else {
+        None
+    };
+    features.vertical_writing = vertical.settings(baseline, composed.as_ref()).map_err(|(ch, error)| {
+        let font = fonts.iter().find(|(_, _, selection)| selection.characters.contains(ch)).map(|(number, _, _)| *number);
+        (font, error)
+    })?;
     let mut settings = json!({"family": family, "baseline": baseline});
     if parts.iter().any(|(_, part)| matches!(part, Part::Source(_))) {
         let letters = crate::font_export::validated_draft_letters(&doc, "", baseline, false, &features).map_err(all)?;
@@ -636,10 +659,15 @@ fn assemble(fonts: &[(usize, &Font<'_>, Selection)], order: &[usize]) -> Result<
 fn limitations<'a>(fonts: impl Iterator<Item = &'a Font<'a>>) -> String {
     let (faces, sources): (Vec<_>, Vec<_>) = fonts.partition(|font| matches!(font, Font::Face(_)));
     match (faces.is_empty(), sources.is_empty()) {
-        (false, false) => format!("{FACE_LIMITATIONS} {}", source::LIMITATIONS),
+        (false, false) => mixed_import_warning(),
         (true, _) => source::LIMITATIONS.into(),
         (false, true) => FACE_LIMITATIONS.into(),
     }
+}
+
+/// The warning of an import that takes glyphs from both font files and UFO sources.
+pub fn mixed_import_warning() -> String {
+    format!("{FACE_LIMITATIONS} {}", source::LIMITATIONS)
 }
 
 pub(crate) fn command(session: &mut crate::Session, params: &Value) -> crate::Result<Value> {
@@ -778,7 +806,7 @@ fn read_input(command: &str, fields: &Map<String, Value>) -> crate::Result<Vec<u
 mod tests {
     use super::face::Outline;
     use super::*;
-    use crate::font_export::{GlyphMetrics, Letters, collect, export};
+    use crate::font_export::{GlyphMetrics, Letters, LocalizedField, LocalizedName, collect, export};
     use skrifa::{
         FontRef, GlyphId, MetadataProvider,
         instance::{LocationRef, Size},
@@ -970,6 +998,45 @@ mod tests {
         assert!(font.picture(0, &FontGlyph::Character('A')).is_some());
         assert!(font.picture(0, &FontGlyph::Character(' ')).is_none());
         assert!(font.picture(0, &FontGlyph::Named("A".into())).is_none());
+        Ok(())
+    }
+
+    /// A German name comes before the US English one in a font file, and an Esperanto one needs a table with language tags.
+    #[test]
+    fn an_import_takes_the_us_english_family_of_a_font_with_localized_names() -> Result<(), String> {
+        for language in ["de-DE", "eo"] {
+            let mut letters = Letters::from([('A', (Rect::new(30., 0., 220., 500.).to_path(0.1), 300))]);
+            let mut features = Features::default();
+            let name = LocalizedName { language: language.into(), field: LocalizedField::Family, text: "Afiso".into() };
+            assert!(features.metadata.set_localized_name(name)?);
+            features.apply(&mut letters)?;
+            for format in ["ttf", "otf", "woff", "woff2"] {
+                let font = export(&letters, "Poster", "", format)?;
+                assert_eq!(import(&font, "A")?.unknown[KEY]["family"], "Poster", "{format} {language}");
+                let decoded = face::decoded(&font)?;
+                let decoded = FontRef::new(decoded.as_deref().unwrap_or(&font)).map_err(|error| error.to_string())?;
+                let localized = decoded.localized_strings(skrifa::string::StringId::FAMILY_NAME).find(|name| name.language() == Some(language));
+                assert_eq!(localized.map(|name| name.to_string()).as_deref(), Some("Afiso"), "{format} {language}");
+            }
+        }
+        Ok(())
+    }
+
+    /// Half of a surrogate pair stands in the US English family name, so the readable German one is taken.
+    #[test]
+    fn an_import_passes_over_a_damaged_family_name() -> Result<(), String> {
+        let mut letters = Letters::from([('A', (Rect::new(30., 0., 220., 500.).to_path(0.1), 300))]);
+        let mut features = Features::default();
+        let name = LocalizedName { language: "de-DE".into(), field: LocalizedField::Family, text: "Plakat".into() };
+        assert!(features.metadata.set_localized_name(name)?);
+        features.apply(&mut letters)?;
+        let mut font = export(&letters, "Poster", "", "ttf")?;
+        assert_eq!(import(&font, "A")?.unknown[KEY]["family"], "Poster");
+        let family: Vec<u8> = "Poster".encode_utf16().flat_map(u16::to_be_bytes).collect();
+        while let Some(at) = font.windows(family.len()).position(|bytes| bytes == family) {
+            font[at..at + 2].copy_from_slice(&[0xd8, 0]);
+        }
+        assert_eq!(import(&font, "A")?.unknown[KEY]["family"], "Plakat");
         Ok(())
     }
 

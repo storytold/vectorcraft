@@ -37,6 +37,8 @@ pub struct Journal {
     bytes: usize,
     /// Keep every entry from this number on ([`Journal::hold`]).
     held: Option<usize>,
+    /// Keep entries and take-back info on a provisional push ([`Journal::defer_trim`]).
+    trim_deferred: bool,
     /// How many times kept entries were changed, dropped or renumbered ([`Journal::rewrites`]).
     rewrites: u64,
 }
@@ -104,8 +106,18 @@ impl Journal {
         self.live.push(None);
         self.sizes.push(size);
         self.bytes += size;
-        self.trim();
-        self.trim_live();
+        if !self.trim_deferred {
+            self.trim();
+            self.trim_live();
+        }
+    }
+    /// Defer trimming entries and take-back info on push, or resume and trim both now.
+    pub(crate) fn defer_trim(&mut self, defer: bool) {
+        self.trim_deferred = defer;
+        if !defer {
+            self.trim();
+            self.trim_live();
+        }
     }
     /// Attach Action Studio take-back info to entry number `i`, if kept.
     pub(crate) fn set_live(&mut self, i: usize, rec: Option<LiveTakeBack>) {
@@ -134,7 +146,7 @@ impl Journal {
         self.bytes = self.sizes.iter().sum();
         self.dropped = self.dropped.min(len);
     }
-    /// Go back to `before`, this journal as it was earlier, with the number its entries are held from then.
+    /// Go back to `before`, including its hold and whether trimming was deferred.
     pub(crate) fn put_back(&mut self, before: Journal) {
         let rewrites = self.rewrites + 1;
         *self = Journal { rewrites, ..before };

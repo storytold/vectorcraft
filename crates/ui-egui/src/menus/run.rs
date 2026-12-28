@@ -2,6 +2,7 @@ use craft::behavior::dock::Action;
 use craft::ui::canvas::{ViewCommands, ViewRequest};
 use craft::ui::contract::{Politeness, announce};
 use craft::ui::runtime::frame::{ChromeToggle, request_chrome_toggle};
+pub(crate) use vectorcraft_ui_dialogs::menus::run::opt_bool;
 
 use super::invoke::open_menu_dialog;
 use super::model::home_key;
@@ -75,15 +76,6 @@ pub(crate) fn only_params(p: &Value, keys: &[&str]) -> Result<(), String> {
             None => Ok(()),
         },
         got => Err(format!("the params must be an object, not {got}")),
-    }
-}
-
-/// An optional `{key?: bool}` param: none when it is omitted or null (the commands then toggle).
-pub(crate) fn opt_bool(p: &Value, key: &str) -> Result<Option<bool>, String> {
-    match p.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Bool(b)) => Ok(Some(*b)),
-        Some(_) => Err(format!("`{key}` must be true or false")),
     }
 }
 
@@ -700,11 +692,17 @@ fn run_ui_part5(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
             Value::Null
         }),
         "window.control" => flag(&mut app.ui.control_bar),
+        "window.statusBar" => flag(&mut app.ui.status_bar),
         "window.helpBar" => flag(&mut app.ui.help_bar),
         "window.documentBar" => {
             let on = !crate::workspaces::document_bar_on(&app.ui);
             app.ui.document_bar = Some(on);
             Ok(json!(on))
+        }
+        // The preference itself (User Interface › Menus › Show All Panels in One List), as view.preciseCursors does.
+        super::window_menu::ONE_LIST => {
+            let on = !app.session.prefs.window_panels_in_one_list;
+            only_params(p, &[]).and_then(|()| crate::prefs_dialog::save_switch(app, "windowPanelsInOneList", on)).map(|()| json!(on))
         }
         // The Control bar's panel menu and gripper: the edge of the window the bar docks to, or
         // floating over the window at the position it last floated at.
@@ -974,6 +972,7 @@ fn run_ui_part6(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
         crate::touch::TOGGLE_MODE => crate::touch::toggle_mode(app),
         crate::addons::pathtools::corner::COMMAND => crate::addons::pathtools::corner::open(app),
         crate::addons::pathtools::shared_edge::COMMAND => crate::addons::pathtools::shared_edge::open(app),
+        crate::addons::pathtools::parallel_offset::TOOL_COMMAND => crate::addons::pathtools::parallel_offset::open(app),
         crate::addons::arrange::ZOOM => crate::addons::arrange::zoom(app),
         crate::addons::select::link_status::COMMAND => crate::addons::select::link_status::run(app, p),
         crate::addons::document::SAVE_COPY => crate::addons::document::save_copy(app, p),
@@ -1209,10 +1208,7 @@ fn run_ui_part9(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
             crate::dialogs::flattener_presets::open(app, s("selected").as_deref());
             Ok(Value::Null)
         }
-        "ui.tracingPresetsDialog" => {
-            crate::dialogs::tracing_presets::open(app, s("selected").as_deref());
-            Ok(Value::Null)
-        }
+        "ui.tracingPresetsDialog" => crate::dialogs::tracing_presets::open(app, p.get("selected")).map(|()| Value::Null),
         "ui.flattenerPreview" => crate::panels::flattener_preview::command(app, p),
         "ui.foldPreview" => crate::addons::packaging::preview::command(app, p),
         "ui.copyScriptConsole" => crate::panels::script_console::copy(app, p),

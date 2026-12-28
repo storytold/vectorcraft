@@ -20,6 +20,7 @@ swatch-scans = []
 # `vectorcraft_doc::visual_boxes_measured` for other crates' tests (dev-dependencies only).
 visual-box-count = []
 # `vectorcraft_doc::cmyk::with_image_room` for other crates' tests (dev-dependencies only).
+# It also gives `with_max_raster_alloc`.
 image-room = []
 
 [dependencies]
@@ -36,6 +37,8 @@ tiff = { workspace = true }
 bytemuck = { version = "1", default-features = false, features = ["extern_crate_alloc"] }
 # 1-bit TIFFs compressed with CCITT Group 3 (Compression 2 and 3).
 craft-stream-codecs = { workspace = true }
+# How the artwork of a mockup shifts over the relief of its photo (`mockup`).
+craft-texture = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 # The hash of a generated art object's art, which its file holds (`generated`).
@@ -51,6 +54,8 @@ flate2 = { workspace = true }
 zune-jpeg = { workspace = true }
 jpeg-encoder = { workspace = true }
 proptest = { workspace = true }
+# The files `source`'s tests read. Already in Cargo.lock (vectorcraft-format), so this adds no new crate.
+tempfile = "3"
 # The counters vectorcraft-ui-egui's tests turn on, also when this crate is tested without
 # vectorcraft-ui-egui (`cargo xtask ci shard`).
 vectorcraft-doc = { path = ".", features = ["swatch-scans", "visual-box-count"] }

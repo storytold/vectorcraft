@@ -84,6 +84,9 @@ fn recovered_carried_fonts_bind_after_their_resources_are_restored() {
 
 #[test]
 fn a_recovered_document_uses_fonts_beside_its_original_file() {
+    if !super::in_own_process("tests::recovery::a_recovered_document_uses_fonts_beside_its_original_file") {
+        return;
+    }
     let dir = vectorcraft_testkit::TempDir::new("recovered-beside-font");
     let folder = dir.join("Fonts");
     std::fs::create_dir(&folder).unwrap();
@@ -99,6 +102,7 @@ fn a_recovered_document_uses_fonts_beside_its_original_file() {
     drop(s);
 
     let mut s = relaunch(&store);
+    crate::tests::stop_font_search_clock();
     s.execute("prefs.set", &json!({"key": "loadDocumentFonts", "value": true})).unwrap();
     let reply = s.execute("file.recovery.restore", &json!({})).unwrap();
     assert!(reply["restored"][0]["warnings"].to_string().contains("Broken.ttf"), "{reply}");
@@ -519,9 +523,10 @@ fn a_document_of_a_file_replaced_as_it_opened_does_not_stand_for_it() {
     let stamp = SourceFile::stamp_of(&name);
     let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
     std::fs::File::options().write(true).open(&path).unwrap().set_modified(later).unwrap();
-    let file = cmd::fileio::read_for_open(&name, &read, Some(name.clone()), &json!(null), false, false).unwrap();
+    let from = cmd::fileio::ReadFrom { path: Some(name.clone()), stamp };
+    let file = cmd::fileio::read_stamped_for_open(&name, (&read).into(), from, &json!(null), false, false, false).unwrap();
     let mut s = Session::new();
-    cmd::fileio::open_read(&mut s, file.read_when(stamp)).unwrap();
+    cmd::fileio::open_read(&mut s, file).unwrap();
     assert_eq!(s.index_of_file(|file| file == name, true), None);
     std::fs::remove_file(&path).unwrap();
 }

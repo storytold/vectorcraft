@@ -6718,7 +6718,8 @@ fn saving_a_document_refreshes_its_placed_copy_in_a_stored_brush() {
 }
 
 /// A placed document kept only in a stored brush's art, whose file is gone and of which the
-/// document holds only the preview, is output as its preview with the warning that says so.
+/// document holds only the preview, is output as its preview where the brush draws, with the warning
+/// that says so.
 #[test]
 fn a_placed_document_in_a_stored_brush_without_its_file_is_output_as_its_preview() {
     let dir = Folder::new("placed-brush-preview");
@@ -6735,8 +6736,13 @@ fn a_placed_document_in_a_stored_brush_without_its_file_is_output_as_its_preview
     let r = open(&mut s, &doc_path);
     assert_eq!(r["missingLinks"].as_array().map(Vec::len), Some(1), "{r}");
     s.execute("edit.clear", &json!({"ids": [id.0]})).unwrap();
+    const PREVIEW: &str = "1 placed document output as its preview";
     let svg = s.execute("document.serialize", &json!({"format": "svg"})).unwrap();
-    assert!(svg["warnings"].to_string().contains("1 placed document output as its preview"), "{svg}");
+    assert!(!svg["warnings"].to_string().contains(PREVIEW), "nothing draws the brush: {svg}");
+    let line = s.execute("path.create", &json!({"d": "M100 300 L500 300"})).unwrap()["id"].clone();
+    s.execute("brush.apply", &json!({"ids": [line], "name": "Logos"})).unwrap();
+    let svg = s.execute("document.serialize", &json!({"format": "svg"})).unwrap();
+    assert!(svg["warnings"].to_string().contains(PREVIEW), "{svg}");
 }
 
 #[test]
@@ -7696,6 +7702,8 @@ fn flattening_a_clipping_layer_keeps_its_hidden_objects_and_guides() {
             let holders = d.ancestry(id).unwrap();
             assert!(holders.iter().any(|a| d.node(*a).unwrap().clips()), "a path made into a guide stays clipped");
         }
+        let kept = d.node(d.parent_of(hidden[2]).unwrap()).unwrap();
+        assert_eq!(kept.clipping_path_index(), Some(kept.children().unwrap().len() - 1), "the clipping path lies on top");
         for (x, y) in [(200, 95), (200, 150), (20, 20)] {
             assert!(near(picture_at(&before, x, y), picture_at(&after, x, y)), "at {x}, {y}");
         }
@@ -8372,6 +8380,40 @@ fn flattening_a_nested_clipping_layer_keeps_its_art_out_of_the_sublayer_above() 
         assert_eq!(objects_in(d, id), 1, "each sublayer keeps flat art of its own");
     }
     assert_eq!(d.parent_of(below_id), Some(lower), "the art below keeps its layer");
+}
+
+/// A clipping layer in another one is flattened with it when both clipping paths, on top of what they
+/// clip, paint something see-through.
+#[test]
+fn flattening_a_clipping_layer_takes_in_the_clipping_layer_below_its_clipping_path() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = session();
+    let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let see_through_clip = |d: &mut Document, rect| {
+        let red = Paint::solid(Color::rgb8(RED[0], RED[1], RED[2]));
+        let mut clip = Node::path(d.alloc_id(), shapes::rectangle(rect), Appearance::basic(Paint::None, red, 20.0));
+        clip.appearance.stroke_mut().unwrap().opacity = 0.5;
+        clip.set_clipping_path(true);
+        Arc::new(clip)
+    };
+    let art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 400.0, 300.0)), look(BLUE));
+    let mut inner = Node::layer(d.alloc_id(), "Inner", vectorcraft_doc::LayerColor::Preset(1));
+    *inner.children_mut().unwrap() = vec![Arc::new(art), see_through_clip(d, Rect::new(150.0, 130.0, 250.0, 170.0))];
+    inner.set_clips(true);
+    let outer_clip = see_through_clip(d, Rect::new(100.0, 100.0, 300.0, 200.0));
+    let l = Arc::make_mut(&mut d.layers[0]);
+    let layer = l.id;
+    *l.children_mut().unwrap() = vec![Arc::new(inner), outer_clip];
+    l.set_clips(true);
+    let preview = s.execute("flattener.preview", &json!({"ids": [layer.0]})).unwrap();
+    assert_eq!(preview["counts"]["transparentObjects"], 1, "the inner layer counts with the outer one: {preview}");
+    let before = picture(&s);
+    s.execute("object.flattenTransparency", &json!({"ids": [layer.0]})).unwrap();
+    let after = picture(&s);
+    for (x, y) in [(200, 95), (200, 125), (200, 150), (20, 20)] {
+        assert!(near(picture_at(&before, x, y), picture_at(&after, x, y)), "at {x}, {y}");
+    }
+    assert!(!s.doc().unwrap().doc.node(layer).unwrap().clips(), "the outer clipping layer was flattened");
 }
 
 /// Hidden sublayers, template and non-printing ones too, do not keep a clipping layer from being

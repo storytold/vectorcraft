@@ -307,6 +307,7 @@ pub(super) struct LayerAttrs {
     pub(super) printable: bool,
     pub(super) template: bool,
     pub(super) dim: Option<u8>,
+    pub(super) dim_all_art: bool,
     pub(super) color: Option<LayerColor>,
     /// The layer's name (`Ln`) was read and nothing else started since: a dictionary that comes
     /// next is the layer's.
@@ -320,7 +321,8 @@ pub(super) enum Kind {
     Layer(Box<LayerAttrs>),
     Group,
     /// Wraparound text (`*w` … `*W`, version 7 specification §15.4.2): a group whose objects other
-    /// than its type are wrap objects.
+    /// than its type are wrap objects. Type masks move out of a visible group and stay inside a
+    /// hidden one ([`Reader::end_wraparound`]).
     Wrap,
     Compound,
     Clip,
@@ -352,8 +354,12 @@ pub(super) struct AddedParts {
     pub(super) set: bool,
     /// Does any have an opacity mask without the container's?
     pub(super) own_mask: bool,
+    /// Are they the frames of one linked text object used as a mask?
+    pub(super) one_story: bool,
     /// Is the container's opacity mask kept for them ([`Reader::parts_take_mask`])?
     pub(super) masked: bool,
+    /// Are they clipping paths alone, with no fills read apart? The last path then takes the container's opacity mask.
+    pub(super) only_paths: bool,
 }
 
 #[derive(Debug)]
@@ -364,6 +370,8 @@ pub(super) struct Frame {
     pub(super) hidden: bool,
     /// [`Reader::after_object`] when it opened.
     pub(super) after: bool,
+    /// [`Reader::after_unread_object`] when it opened.
+    pub(super) after_unread_object: bool,
     /// [`Reader::plugin_ended`] when it opened.
     pub(super) plugin_ended: Option<(NodeId, PluginEnded)>,
     /// [`Reader::group_ended`] when it opened.
@@ -388,8 +396,12 @@ pub(super) struct Frame {
     pub(super) base: usize,
     /// Where what it holds starts in the data.
     pub(super) start: usize,
+    /// Whether a child with an incomplete opacity mask was removed.
+    pub(super) mask_owner_left_out: bool,
     /// The clipping paths' indexes among the children.
     pub(super) clips: Vec<usize>,
+    /// Its wrap objects, those of wraparound text that ended in it included ([`Reader::end_wraparound`]).
+    pub(super) wraps: WrapPlaces,
     /// The objects that the last container in it added to this one.
     pub(super) parts: Option<AddedParts>,
     /// A compound member group explicitly declares its subpaths' winding with `D`.
@@ -430,14 +442,99 @@ pub(super) enum PluginEnded {
     Blend { own_art_out: bool },
 }
 
+/// The places, among a container's objects, of those that are or hold wrap objects. One that leaves the container takes its
+/// place along, so type after it no longer counts as after a wrap object.
+#[derive(Debug, Default)]
+pub(super) struct WrapPlaces {
+    /// Lowest first, each once.
+    places: Vec<usize>,
+    /// Is there one whose place isn't known? It stays, whatever leaves.
+    unplaced: bool,
+}
+
+impl WrapPlaces {
+    /// Does the container hold wrap objects?
+    pub(super) fn any(&self) -> bool {
+        self.unplaced || !self.places.is_empty()
+    }
+
+    /// Does it hold any below place `at`?
+    pub(super) fn any_below(&self, at: usize) -> bool {
+        self.unplaced || self.places.first().is_some_and(|&p| p < at)
+    }
+
+    /// The object at place `at`, the last one or the next one added, is or holds a wrap object.
+    pub(super) fn note(&mut self, at: usize) {
+        self.unplace(at.saturating_add(1));
+        if self.places.last() != Some(&at) {
+            self.places.push(at);
+        }
+    }
+
+    /// The objects from place `from` on take other places: theirs aren't known.
+    pub(super) fn unplace(&mut self, from: usize) {
+        let kept = self.places.len();
+        self.forget_from(from);
+        self.unplaced |= self.places.len() < kept;
+    }
+
+    /// The objects from place `from` on hold no wrap objects of the container.
+    pub(super) fn forget_from(&mut self, from: usize) {
+        self.places.truncate(self.places.partition_point(|&p| p < from));
+    }
+
+    /// The object at place `at` no longer is or holds a wrap object there. Whether it did.
+    pub(super) fn forget(&mut self, at: usize) -> bool {
+        self.places.binary_search(&at).map(|i| self.places.remove(i)).is_ok()
+    }
+
+    /// `count` objects that hold no wrap objects go in at place `at`, and those from there on move up.
+    pub(super) fn insert(&mut self, at: usize, count: usize) {
+        let from = self.places.partition_point(|&p| p < at);
+        for p in self.places.iter_mut().skip(from) {
+            *p += count;
+        }
+    }
+
+    /// The objects at places `start` to `end` leave, `end` included, and those after them move down.
+    pub(super) fn remove(&mut self, start: usize, end: usize) {
+        let first = self.places.partition_point(|&p| p < start);
+        let after = self.places.partition_point(|&p| p <= end);
+        self.places.drain(first..after);
+        for p in self.places.iter_mut().skip(first) {
+            *p -= end - start + 1;
+        }
+    }
+
+    /// Objects at `removed`, in ascending order, leave and those after them move down.
+    pub(super) fn remove_many(&mut self, removed: &[usize]) {
+        let Some(&start) = removed.first() else { return };
+        let first = self.places.partition_point(|&p| p < start);
+        let mut kept = first;
+        let mut shift = 0;
+        for i in first..self.places.len() {
+            let place = self.places[i];
+            while removed.get(shift).is_some_and(|&at| at < place) {
+                shift += 1;
+            }
+            if removed.get(shift) != Some(&place) {
+                self.places[kept] = place - shift;
+                kept += 1;
+            }
+        }
+        self.places.truncate(kept);
+    }
+}
+
 /// What VectorCraft's own entries in a group's dictionary say that it stands for.
 #[derive(Clone, Debug)]
 pub(super) enum LayerMark {
     /// All the art of a layer, whose opacity mask the group has ([`crate::ai_editing::LAYER_MASK_KEY`]).
     Art,
     /// A sublayer in such a group ([`crate::ai_editing::SUBLAYER_KEY`]): its color, whether it is a
-    /// template, prints and shows in Preview, and the percentage its images are dimmed to.
-    Sublayer((LayerColor, bool, bool, bool, Option<u8>)),
+    /// template, prints and shows in Preview, the percentage its images are dimmed to, and whether
+    /// Dim All Art is enabled for a template layer.
+    Sublayer((LayerColor, bool, bool, bool, Option<u8>, bool)),
 }
 
 /// The marks of the objects that hold something unread, in reading order, each object marked once,
@@ -509,6 +606,11 @@ impl UnreadMarks {
                 self.within.remove(&n.id);
             });
         }
+    }
+
+    /// What the marked objects hold that isn't read, in reading order.
+    pub(super) fn kinds(&self) -> impl Iterator<Item = &String> {
+        self.marks.iter().flat_map(|(_, kinds)| kinds)
     }
 
     /// The marks, in reading order.
@@ -648,6 +750,9 @@ pub(super) struct PatternHead {
 /// What a reader of a symbol's definition has read of the symbol besides its art.
 #[derive(Debug, Default)]
 pub(super) struct SymbolHead {
+    /// Its art is written in art space (y up), as `%AI10_BeginSymbol` starts it, not in the
+    /// symbol's own space ([`super::Reader::space`]).
+    pub(super) art_space: bool,
     /// `AI13PatternRegistrationType` in the dictionary after the art.
     pub(super) registration: Option<f64>,
     /// Its export type is Graphic ([`crate::symbol_guides`]).
@@ -751,6 +856,10 @@ pub(super) struct Place {
     /// The file's bytes, when the data includes them between `%%BeginDocument:` and
     /// `%%EndDocument` (at most [`MAX_PLACED_DOCUMENT`]).
     pub(super) document: Option<Vec<u8>>,
+    /// The data names the file for its page to include (`%%IncludeFile:`).
+    pub(super) named: bool,
+    /// It is a raster file (`%%FileType: 1`), whose matrix takes its rows from a space with y down.
+    pub(super) raster: bool,
     /// Its `` ` `` was read.
     pub(super) ticked: bool,
     /// It began on a `%_` line, in a hidden object or on a layer that doesn't show.
@@ -776,6 +885,8 @@ pub(super) struct PlacedTail {
     pub(super) id: NodeId,
     /// Its image's key in the document's images.
     pub(super) key: String,
+    /// The key before the page suffix, when the stored key already has one.
+    pub(super) preview_key: Option<String>,
     /// The size of its box.
     pub(super) size: (f64, f64),
     /// Its image's blob was stored for it, not shared with an earlier image.
@@ -910,6 +1021,11 @@ pub const STYLES_UNREAD: &str = "the graphic styles its style list names couldn'
 /// The note for type whose art style isn't taken as its appearance when its drawn look is copies of
 /// the type, which the import doesn't keep: the type comes in with its characters' own paint alone.
 pub(crate) const TYPE_STYLE_UNREAD: &str = "type whose appearance couldn't be kept came in with only its characters' own fill and stroke: its other fills, strokes and effects were left out";
+
+/// The note for an object with no drawn look in the file whose style isn't read whole: it comes in without
+/// the effects that aren't read, or without the style where more of it isn't.
+pub(crate) const APPEARANCE_LEFT_OUT: &str =
+    "effects, fills or strokes that VectorCraft can't read and the file has no drawing of were left out of their objects";
 
 /// The note for an instance of a dynamic symbol with a change of its own that isn't read
 /// ([`super::dynamic`]).

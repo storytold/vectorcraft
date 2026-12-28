@@ -58,6 +58,7 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, BezPath, FillRule, Line, ParamCurve, PathData, PathEl, PathSeg, Point, Rect, Shape, Vec2, union_opt};
 use vectorcraft_doc::appearance::FillLayer;
+use vectorcraft_doc::contour_corners::painted_box;
 use vectorcraft_doc::hit::{drawn_document, outermost, placed_within};
 use vectorcraft_doc::{
     Appearance, AppearanceItem, BlendOrientation, Document, Effect, Node, NodeId, NodeKind, OrientedBox, RepeatKind, Scaling, Selection, StrokeLayer,
@@ -985,21 +986,6 @@ impl RasterBounds {
         (!self.empty).then_some(self.frame)
     }
 
-    /// Both boxes together, or the painted one when only one paints. The grid box is kept only
-    /// when both have one.
-    fn union(self, other: Self) -> Self {
-        match (self.empty, other.empty) {
-            (false, true) => self,
-            (true, false) => other,
-            _ => Self {
-                frame: self.frame.union(other.frame),
-                page: self.page.zip(other.page).map(|(a, b)| a.union(b)),
-                extent: self.extent.zip(other.extent).map(|(a, b)| a.union(b)),
-                empty: self.empty,
-            },
-        }
-    }
-
     /// These boxes grown by what `fx` paints past them. A Rasterize makes its image on the document's
     /// grid at `ppi`: on white over the whole [`Self::extent`], else over the paint. With Create
     /// Clipping Mask it paints only inside `clip`. Empty paint stays empty through an effect that
@@ -1048,35 +1034,20 @@ impl RasterBounds {
     }
 }
 
-/// The paint of one raster stack. Rasterize can clip the incoming paint to the original outline.
+/// The paint of one raster stack: each effect spreads what the effects before it paint. Rasterize can
+/// clip that to the original outline, or to the image of an earlier Rasterize on white without a
+/// clipping mask.
 fn spread_stack(fx: &[RasterFx], r: RasterBounds, clip: Option<RasterBounds>, a: Affine, ppi: f64) -> RasterBounds {
-    spread_stack_and_clip(fx, r, clip, a, ppi).0
-}
-
-/// [`spread_stack`], and the outline a later Create Clipping Mask clips to: after a Rasterize on
-/// white without one, its image.
-fn spread_stack_and_clip(fx: &[RasterFx], r: RasterBounds, clip: Option<RasterBounds>, a: Affine, ppi: f64) -> (RasterBounds, Option<RasterBounds>) {
-    let fx = &*drawn_rasterize(fx);
-    let changes_content =
-        |fx: &RasterFx| matches!(fx, RasterFx::Feather { .. } | RasterFx::GaussianBlur { .. } | RasterFx::Pixel(_) | RasterFx::Rasterize(_));
-    if let Some(at) = fx.iter().rposition(|fx| matches!(fx, RasterFx::Rasterize(_))) {
-        let paints_around = fx.get(at + 1..).is_some_and(|rest| rest.iter().any(|fx| !changes_content(fx)));
-        let split = if paints_around { Some(at + 1) } else { (at > 0).then_some(at) };
-        if let Some((before, after)) = split.and_then(|split| Some((fx.get(..split)?, fx.get(split..)?))) {
-            let (inner, clip) = spread_stack_and_clip(before, r, clip, a, ppi);
-            return spread_stack_and_clip(after, inner, clip, a, ppi);
+    let spread = |(s, clip): (RasterBounds, Option<RasterBounds>), fx: &RasterFx| {
+        if fx.is_below() && !reaches(fx) {
+            // It paints nothing, and still gives the next ones more room.
+            return (RasterBounds { extent: s.grown_extent(fx, ppi), ..s }, clip);
         }
-    }
-    let below = fx.iter().filter(|fx| fx.is_below() && reaches(fx));
-    let (content, later_clip) = fx.iter().filter(|fx| changes_content(fx)).fold((r, clip), |(s, clip), fx| {
         let next = s.spread(fx, clip, a, ppi);
         let image_clips = matches!(fx, RasterFx::Rasterize(z) if z.white && !z.clipping_mask);
         (next, if image_clips { Some(next) } else { clip })
-    });
-    let drawn = below.fold(None, |s, fx| Some(s.unwrap_or(r).spread(fx, clip, a, ppi))).map_or(content, |b| b.union(content));
-    // Each effect in turn gives the next ones more room, whichever of them it paints around.
-    let extent = fx.iter().fold(r, |s, fx| RasterBounds { extent: s.grown_extent(fx, ppi), ..s }).extent;
-    (RasterBounds { extent, ..drawn }, later_clip)
+    };
+    drawn_rasterize(fx).iter().fold((r, clip), spread).0
 }
 
 /// `r`, a box in the frame `a` maps document coordinates to, grown by the document distance `d`.
@@ -2390,7 +2361,8 @@ impl<'s, 'd> Drawn<'s, 'd> {
         if rows {
             let reach = if self.symbols.has_effects(symbol) { farthest_side(extent, b) } else { 0.0 };
             let grown = extent.inflate(reach, reach);
-            let rows = n.appearance.items.iter().filter(|i| paints(i)).map(|i| item_raster(n, i));
+            // The renderer counts each row with a paint, whatever the weight of a stroke.
+            let rows = n.appearance.items.iter().filter(|i| i.visible() && !i.paint().is_none()).map(|i| item_raster(n, i));
             return Some(rows.map(|fx| self.grown_extent(grown, &fx)).fold(grown, |acc, r| acc.union(r)));
         }
         let reach = farthest_side(extent, b);
@@ -2580,12 +2552,12 @@ impl<'s, 'd> Drawn<'s, 'd> {
         // The path counts too when each of its fills and strokes has a geometry effect of its own.
         let own = g.bounds().map(|b| plain.stroked_bounds(b, || g.to_bezpath()));
         let b = n.appearance.items.iter().filter(|i| reshaped(i)).fold(own, |b, i| {
-            let reach = match i {
-                AppearanceItem::Stroke(s) => s.reach(),
-                AppearanceItem::Fill(f) => f.paint.contour_outset(),
-            };
             let row = apply_geometry_with(i.effects(), &g, g.bounds().unwrap_or_default(), &ctx.item(i));
-            union_opt(b, row.bounds().map(|r| r.inflate(reach, reach)))
+            let painted = row.bounds().map(|r| match i {
+                AppearanceItem::Stroke(s) => r.inflate(s.reach(), s.reach()),
+                AppearanceItem::Fill(f) => f.paint.contour().map_or(r, |contour| painted_box(contour, r, || row.to_bezpath())),
+            });
+            union_opt(b, painted)
         })?;
         // The raster effects follow only the Transform effects that ran.
         let mut owner = n.appearance.effects.clone();
@@ -3428,7 +3400,7 @@ fn trimmed_path_art(n: &Node) -> Option<Node> {
     if pieces.is_empty() {
         return None;
     }
-    if plain.appearance.items.iter().any(paints) {
+    if plain.appearance.items.iter().any(draws) {
         pieces.push(Arc::new(plain));
     }
     Some(Node::group(n.id, pieces))
@@ -3507,7 +3479,7 @@ fn with_raised_ids(n: &Node, left: &mut usize) -> Option<Node> {
 fn reshapes(n: &Node) -> bool {
     match &n.kind {
         NodeKind::Group { .. } | NodeKind::Layer { .. } => {
-            has_pathfinder(n) || !geometry_effects(n).is_empty() || n.appearance.items.iter().any(|i| paints(i) && has_geometry(i.effects()))
+            has_pathfinder(n) || !geometry_effects(n).is_empty() || n.appearance.items.iter().any(|i| draws(i) && has_geometry(i.effects()))
         }
         NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } => {
             has_geometry(&n.appearance.effects) || n.appearance.items.iter().any(|i| draws(i) && has_geometry(i.effects()))

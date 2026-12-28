@@ -16,10 +16,9 @@ use craft::artcraft_account::{Account as Person, CancelToken, Error, ErrorKind, 
 use craft::artcraft_ui::{
     Account, Balance, Draft, FailedBecause, PermissionShown, Price, QuitDialog, Reach, RecordTrouble, SendDialog, SignedIn, Term, Thumbnail,
 };
-use craft::automation::access::Target;
 use craft::ui::contract::{Politeness, announce};
 use craft::ui::dialog::DialogId;
-use craft::ui::runtime::windows::WindowHost;
+use craft::ui::runtime::egui::access::{AccessTree, NodeKey, name};
 use egui::accesskit::{Node, NodeId, Role};
 use egui::{ColorImage, Context, Rect};
 use serde_json::{Value, json};
@@ -1448,7 +1447,7 @@ fn tell_done(app: &mut VectorcraftApp, ctx: &Context, before: &Known, job: &Job)
     let was_made = |state: &JobState| matches!(state, JobState::Ready { .. } | JobState::FileMissing { .. });
     let not_private = || {
         say(
-            tl!("Your picture is ready, but ArtCraft could not make it private. Window > Generate Image tells more."),
+            tl!("Your picture is ready, but ArtCraft could not make it private. The Generate Image panel tells more."),
             tl!("Your picture is ready, but ArtCraft could not make it private. Turn on ArtCraft in Preferences to try again."),
         )
     };
@@ -1469,7 +1468,7 @@ fn tell_done(app: &mut VectorcraftApp, ctx: &Context, before: &Known, job: &Job)
                 runtime.front = Front::Failed(convert::why_failed(*why), Some(job.price));
             }
             let text = say(
-                tl!("ArtCraft did not make the picture. Window > Generate Image tells more."),
+                tl!("ArtCraft did not make the picture. The Generate Image panel tells more."),
                 tl!("ArtCraft did not make the picture. Turn on ArtCraft in Preferences to see more."),
             );
             tell_when_hidden(app, ctx, text);
@@ -1491,7 +1490,7 @@ fn tell_done(app: &mut VectorcraftApp, ctx: &Context, before: &Known, job: &Job)
 
 fn tell_not_saved(app: &mut VectorcraftApp, ctx: &Context) -> bool {
     let text = if host(app).is_some() {
-        tl!("Your picture is not saved on this computer yet. Window > Generate Image tells more.")
+        tl!("Your picture is not saved on this computer yet. The Generate Image panel tells more.")
     } else {
         tl!("Your picture is not saved on this computer yet. Turn on ArtCraft in Preferences to try again.")
     };
@@ -1501,7 +1500,7 @@ fn tell_not_saved(app: &mut VectorcraftApp, ctx: &Context) -> bool {
 /// Tells of a picture without an answer when the panel is hidden, and whether it did.
 fn tell_unsure(app: &mut VectorcraftApp, ctx: &Context) -> bool {
     let text = if host(app).is_some() {
-        tl!("ArtCraft did not answer about your picture. Window > Generate Image asks about it.")
+        tl!("ArtCraft did not answer about your picture. The Generate Image panel asks about it.")
     } else {
         tl!("ArtCraft did not answer about your picture. Turn on ArtCraft in Preferences to find it.")
     };
@@ -1894,53 +1893,47 @@ fn close_panel(app: &mut VectorcraftApp) {
     }
 }
 
-/// Whether the control that `ui.find` found for `params` and describes as `found` belongs to the panel, whose controls hold
-/// descriptions, or to a menu one of them opened, or is a tooltip over the panel or with a description in it. A dialog or
-/// another panel that lies over the panel is found.
-pub(crate) fn hides(app: &VectorcraftApp, ctx: &Context, params: &Value, found: &Value) -> bool {
-    let Some(drawn) = &app.artcraft_generate.drawn else { return false };
-    let Some(tree) = WindowHost::of(ctx).access_tree(egui::ViewportId::ROOT) else { return false };
-    let (nodes, body) = (&tree.update().nodes, drawn.body.accesskit_id());
+/// Tells whether `ui.find` leaves out a control of the window's access tree `tree`: it belongs to the panel, whose controls
+/// hold descriptions, or to a menu one of them opened, or is a tooltip over the panel or with a description in it. A dialog
+/// or another panel that lies over the panel is found. `None` when the tree does not hold the panel.
+pub(crate) fn hidden_in<'a>(app: &'a VectorcraftApp, tree: &'a AccessTree) -> Option<impl Fn(NodeKey) -> bool + 'a> {
+    let drawn = app.artcraft_generate.drawn.as_ref()?;
+    let body = drawn.body.accesskit_id();
+    let nodes: BTreeMap<NodeId, &Node> = tree.update().nodes.iter().map(|(id, node)| (*id, node)).collect();
     // The tree is of the last pass, so it still has a panel that was closed since.
-    if !nodes.iter().any(|(id, _)| *id == body) {
-        return false;
+    if !nodes.contains_key(&body) {
+        return None;
     }
-    let Ok(control) = Target::from_params(params).and_then(|target| target.find(&tree)) else { return false };
+    let mut parents = BTreeMap::new();
     // An open menu stands beside the panel in the tree. A combo box names its list, and the menu of a button has its name.
-    let above = |id: NodeId| {
-        let opens = |node: &Node| node.is_expanded() == Some(true) && node.controls().contains(&id);
-        nodes.iter().find(|(_, node)| opens(node)).map(|(opener, _)| *opener).or_else(|| access_parent(nodes, id))
-    };
-    let mut in_tooltip = false;
-    for id in std::iter::successors(Some(NodeId(control.raw())), |id| above(*id)).take(DEEPEST) {
-        if id == body {
-            return true;
+    let mut openers = BTreeMap::new();
+    for (id, node) in &nodes {
+        parents.extend(node.children().iter().map(|child| (*child, *id)));
+        if node.is_expanded() == Some(true) {
+            openers.extend(node.controls().iter().map(|menu| (*menu, *id)));
         }
-        if let Some((_, node)) = nodes.iter().find(|(node_id, _)| *node_id == id) {
-            if node.role() == Role::Menu && node.label().is_some_and(|label| panel_has_button(nodes, body, label)) {
+    }
+    let in_panel = |id: NodeId| std::iter::successors(parents.get(&id), |id| parents.get(*id)).take(DEEPEST).any(|id| *id == body);
+    let own_buttons = nodes.iter().filter(|(id, node)| node.role() == Role::Button && in_panel(**id));
+    let buttons: BTreeSet<&str> = own_buttons.filter_map(|(_, node)| node.label()).collect();
+    Some(move |control: NodeKey| {
+        let above = |id: &NodeId| openers.get(id).or_else(|| parents.get(id)).copied();
+        let mut in_tooltip = false;
+        for id in std::iter::successors(Some(NodeId(control.raw())), above).take(DEEPEST) {
+            if id == body {
                 return true;
             }
-            in_tooltip |= node.role() == Role::Tooltip;
+            if let Some(node) = nodes.get(&id) {
+                if node.role() == Role::Menu && node.label().is_some_and(|label| buttons.contains(label)) {
+                    return true;
+                }
+                in_tooltip |= node.role() == Role::Tooltip;
+            }
         }
-    }
-    let side = |at: usize| found["rect"][at].as_f64().map(|side| side as f32);
-    let center = || Some(egui::pos2(side(0)? + side(2)? * 0.5, side(1)? + side(3)? * 0.5));
-    let lies_over = || center().is_some_and(|center| drawn.place.contains(center));
-    let mut jobs = app.artcraft_generate.open.iter().flat_map(|open| &open.list.jobs);
-    in_tooltip && (lies_over() || jobs.any(|job| found["name"] == job.description.as_str()))
-}
-
-/// The node that holds `id` in an access tree of `nodes`.
-fn access_parent(nodes: &[(NodeId, Node)], id: NodeId) -> Option<NodeId> {
-    nodes.iter().find(|(_, node)| node.children().contains(&id)).map(|(parent, _)| *parent)
-}
-
-/// Whether a button named `label` stands in `body`.
-fn panel_has_button(nodes: &[(NodeId, Node)], body: NodeId, label: &str) -> bool {
-    nodes
-        .iter()
-        .filter(|(_, node)| node.role() == Role::Button && node.label() == Some(label))
-        .any(|(id, _)| std::iter::successors(access_parent(nodes, *id), |id| access_parent(nodes, *id)).take(DEEPEST).any(|id| id == body))
+        let lies_over = || tree.bounds_of(control).is_some_and(|rect| drawn.place.contains(rect.center()));
+        let mut jobs = app.artcraft_generate.open.iter().flat_map(|open| &open.list.jobs);
+        in_tooltip && (lies_over() || jobs.any(|job| name(tree, control) == Some(job.description.as_str())))
+    })
 }
 
 /// The credits of the signed-in account, as they were last read.
