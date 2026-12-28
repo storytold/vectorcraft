@@ -1305,6 +1305,21 @@ fn expanded_fills_and_strokes_take_their_objects_from_a_placement_limit() {
     copied.appearance.fill_mut().unwrap().effects = vec![fx("distort.transform", json!({"moveH": 30, "copies": 9}))];
     let stroke = StrokeLayer { brush: Some("brush".into()), ..StrokeLayer::new(Paint::solid(Color::BLACK), 1.0) };
     brushed.appearance.items = vec![AppearanceItem::Stroke(stroke)];
+
+    let mut d = doc_with(brushed.clone());
+    let mut called = false;
+    let mut brush = |_: &mut Document, _: &PathData, _: FillRule, _: &StrokeLayer| {
+        called = true;
+        None
+    };
+    let mut left = 0;
+    let made = vectorcraft_doc::live::with_placement_work(&mut left, || {
+        assert!(expand_leaf(&mut d, &brushed, &mut brush).is_none());
+        ((), 0)
+    });
+    assert!(made.is_none());
+    assert!(!called);
+
     let square = brushed.clone();
     // A compound path of ten squares, and a brush that paints a group of two.
     for (n, objects) in [(copied, 11), (brushed, 3)] {

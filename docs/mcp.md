@@ -15399,9 +15399,12 @@ because of the raster limit. If stroke complexity also leaves objects unexpanded
 warnings. When nothing expands, the command fails with the stroke message if both reasons apply, or with
 the raster limit message if only that limit applies. A legacy `.ai` save also warns about objects left because
 of the raster limit.
-The effects of one Expand Appearance make at most 4,000,000 objects in all, the subpaths of the compound paths they make
-included. An object whose effects would go past that stays as it is, as one with a geometry effect that can't be applied in
-full does, with the same warning or error. `object.expand` keeps to this limit too when it expands effects.
+The effects of one Expand Appearance make at most 4,000,000 objects in all. Copies and the paths they become count,
+including the subpaths of compound paths. Brush art, Vector Bevel facets, Vector Halftone dots, 3D faces, Crop Marks,
+and the art of a recolored symbol instance also count. Images of raster effects and the groups around them have the
+separate limits above and do not count toward this limit. An object whose effects would go past that stays as it is,
+as one with a geometry effect that can't be applied in full does, with the same warning or error.
+`object.expand` keeps to this limit too when it expands effects.
 The result is `{ids}`; when an image in the art can't be decoded, the images made from
 raster effects do not show it, and the result also carries the `warning` that Flatten Transparency gives.
 Expand Appearance and exports also warn when white strokes stay in the Vector Halftone dots because they could not be cut apart

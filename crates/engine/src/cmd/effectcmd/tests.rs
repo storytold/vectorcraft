@@ -383,17 +383,17 @@ fn a_clip_group_stays_inside_an_expansion_past_the_limit() {
     assert!(out.is_empty(), "nothing expands: {out:?}");
 }
 
-/// Bevel facets, crop marks, and 3D faces count toward the object limit. The second square stays
-/// as it is when its art does not fit.
+/// Bevel facets, halftone dots, crop marks, and 3D faces count toward the object limit.
+/// The second square stays as it is when its art does not fit.
 #[test]
-fn facets_marks_and_faces_past_the_objects_left_leave_the_object() {
-    let expand = |effect: &str, objects_left: usize| {
+fn facets_dots_marks_and_faces_past_the_objects_left_leave_the_object() {
+    let expand = |effect: &str, params: &serde_json::Value, objects_left: usize| {
         let mut d = vectorcraft_doc::Document::new(500.0, 100.0);
         let layer = d.default_layer().unwrap();
         let squares = [0, 1].map(|at| {
             let mut n = copying_square(&mut d);
             n.appearance.fill_mut().unwrap().effects.clear();
-            n.appearance.effects = vec![effects::new_effect(effect, &json!({})).unwrap()];
+            n.appearance.effects = vec![effects::new_effect(effect, params).unwrap()];
             d.insert(Some(layer), at, n.clone()).unwrap();
             n
         });
@@ -402,15 +402,58 @@ fn facets_marks_and_faces_past_the_objects_left_leave_the_object() {
             super::expand_node(&mut d, n.id, &[], &mut vec![], &mut budget);
         }
         let stays = squares.map(|n| d.node(n.id) == Some(&n));
-        (objects_left - budget.objects_left, budget.effects_left, stays)
+        (objects_left - budget.objects_left, budget.effects_left, budget.left, stays)
     };
-    for effect in [effects::VECTOR_BEVEL, "cropMarks", "threeD.extrude"] {
-        let (both, left, stays) = expand(effect, 10_000);
+    for (effect, params) in [
+        (effects::VECTOR_BEVEL, json!({})),
+        // Inverting the white fill gives dots on each CMYK screen.
+        ("addon.color.halftone", json!({"mode": "cmyk", "invert": true, "clip": false, "frequency": 72})),
+        ("cropMarks", json!({})),
+        ("threeD.extrude", json!({})),
+    ] {
+        let (both, effects_left, raster_left, stays) = expand(effect, &params, 10_000);
         assert!(both > 2, "{effect}: the art is counted: {both}");
-        assert_eq!((left, stays), (0, [false, false]), "{effect}");
-        let (_, left, stays) = expand(effect, both - 1);
-        assert_eq!((left, stays), (1, [false, true]), "{effect}");
+        assert_eq!((effects_left, raster_left, stays), (0, 0, [false, false]), "{effect}");
+        let (_, effects_left, raster_left, stays) = expand(effect, &params, both - 1);
+        assert_eq!((effects_left, raster_left, stays), (1, 0, [false, true]), "{effect}");
     }
+}
+
+/// A recolored symbol instance stays linked when its art exceeds the object limit.
+#[test]
+fn a_color_adjusted_instance_past_the_objects_left_stays_an_instance() {
+    use std::sync::Arc;
+
+    use craft_geom::{Affine, Rect, shapes};
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Document, Node, Symbol};
+
+    let mut d = Document::new(100.0, 100.0);
+    let squares = [0.0, 20.0, 40.0].map(|x| {
+        let shape = shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0));
+        let appearance = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
+        Arc::new(Node::path(d.alloc_id(), shape, appearance))
+    });
+    let art = Arc::new(Node::group(d.alloc_id(), Vec::from(squares)));
+    d.symbols.push(Symbol { name: "Squares".into(), art, dynamic: false });
+    let id = d.alloc_id();
+    let mut instance = Node::new(id, NodeKind::SymbolInstance { symbol: "Squares".into(), xf: Affine::IDENTITY });
+    instance.appearance.effects.push(effects::new_effect("adjust.hueSaturation", &json!({"hue": 120})).unwrap());
+    let layer = d.default_layer().unwrap();
+    d.insert(Some(layer), 0, instance.clone()).unwrap();
+
+    let mut short = super::RasterBudget { objects_left: 1, ..super::RasterBudget::new() };
+    super::expand_node(&mut d, id, &[], &mut vec![], &mut short);
+    assert_eq!(d.node(id), Some(&instance));
+    assert!(d.images.is_empty());
+    assert_eq!((short.effects_left, short.left), (1, 0));
+
+    let mut enough = super::RasterBudget { objects_left: 1_000, ..super::RasterBudget::new() };
+    super::expand_node(&mut d, id, &[], &mut vec![], &mut enough);
+    let expanded = d.node(id).unwrap();
+    assert!(matches!(expanded.kind, NodeKind::Group { .. }));
+    assert!(expanded.appearance.effects.is_empty());
+    assert_eq!((enough.effects_left, enough.left), (0, 0));
 }
 
 #[test]
