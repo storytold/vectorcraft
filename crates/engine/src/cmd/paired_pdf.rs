@@ -8,7 +8,7 @@ use std::sync::Arc;
 use craft_geom::{Rect, union_opt};
 use serde_json::{Value, json};
 use unicode_normalization::UnicodeNormalization;
-use vectorcraft_doc::{AppearanceItem, Document, Node, NodeId, NodeKind, SymbolBoxes, coverage};
+use vectorcraft_doc::{Appearance, AppearanceItem, Document, Node, NodeId, NodeKind, SymbolBoxes, coverage};
 use vectorcraft_render::effects::preview;
 
 use super::addons::{Role, RoleTable};
@@ -125,23 +125,35 @@ struct OutputObject<'a> {
     painters: Vec<&'a Node>,
 }
 
-/// The boxes of the regions that clipping paths clip to, by the path's id: `None` for one that hides
-/// everything.
-type ClipBoxes = HashMap<NodeId, Option<Rect>>;
+/// The boxes of the regions that clipping paths clip to, by the path: `None` for one that hides
+/// everything. The copies that an effect makes of a path share its id, not its place.
+type ClipBoxes = HashMap<*const Node, Option<Rect>>;
 
 /// The box of the region `mask` clips to, with its live effects.
 fn clip_box(mask: &Node, known: &mut ClipBoxes) -> Option<Rect> {
-    *known.entry(mask.id).or_insert_with(|| preview::clip_region_box(mask))
+    *known.entry(std::ptr::from_ref(mask)).or_insert_with(|| preview::clip_region_box(mask))
 }
 
-/// `n` without its own fills and strokes that draw nothing, so that they don't add to its bounds.
-fn with_drawn_paint(n: &Node) -> Cow<'_, Node> {
-    if n.appearance.items.iter().all(item_draws) {
-        return Cow::Borrowed(n);
+/// `look` without the fills and strokes that draw nothing, so that they don't add to the bounds.
+fn drawn_paint(look: &Appearance) -> Cow<'_, Appearance> {
+    if look.items.iter().all(item_draws) {
+        return Cow::Borrowed(look);
     }
-    let mut drawn = n.clone();
-    drawn.appearance.items.retain(item_draws);
+    let mut drawn = look.clone();
+    drawn.items.retain(item_draws);
     Cow::Owned(drawn)
+}
+
+/// `n` with its [`drawn_paint`].
+fn with_drawn_paint(n: &Node) -> Cow<'_, Node> {
+    match drawn_paint(&n.appearance) {
+        Cow::Borrowed(_) => Cow::Borrowed(n),
+        Cow::Owned(look) => {
+            let mut drawn = n.clone();
+            drawn.appearance = look.into();
+            Cow::Owned(drawn)
+        }
+    }
 }
 
 impl OutputObject<'_> {
@@ -153,20 +165,20 @@ impl OutputObject<'_> {
         let draws = self.contents(roles).draws() || (is_live(self.node) && self.node.appearance.items.iter().any(item_draws));
         let mut drawn = if draws { preview::visual_bounds(symbols, &node) } else { None };
         for painter in &self.painters {
-            let paint = with_drawn_paint(painter);
+            let paint = drawn_paint(&painter.appearance);
             let along = match &self.node.kind {
                 _ if self.clipping => {
-                    let reach = paint.appearance.outset();
+                    let reach = paint.outset();
                     clip_box(self.node, clips).map(|b| b.inflate(reach, reach))
                 }
                 // A group's paint draws nothing along these.
                 NodeKind::Image(_) | NodeKind::SymbolInstance { .. } => None,
                 NodeKind::Path { .. } | NodeKind::Compound { .. } => {
                     let mut painted = self.node.clone();
-                    painted.appearance.items.clone_from(&paint.appearance.items);
+                    painted.appearance.items.clone_from(&paint.items);
                     preview::visual_bounds(symbols, &painted)
                 }
-                _ => union_opt(node.geometric_bounds(), node.painted_by_container(&paint.appearance, Some(symbols))),
+                _ => union_opt(node.geometric_bounds(), node.painted_by_container(&paint, Some(symbols))),
             };
             drawn = union_opt(drawn, along);
         }
@@ -254,8 +266,49 @@ fn output_objects(layer: &Node) -> Vec<OutputObject<'_>> {
     collect_output(layer, false)
 }
 
+/// Removes the sublayers of `n` that are hidden, templates or do not print, which the files leave out.
+fn drop_unprinted_sublayers(n: &mut Node) {
+    let Some(children) = n.children_mut() else { return };
+    children.retain(|c| !c.is_layer() || (c.visible && sublayer_prints(c)));
+    for c in children.iter_mut().filter(|c| matches!(c.kind, NodeKind::Layer { .. } | NodeKind::Group { .. })) {
+        drop_unprinted_sublayers(Arc::make_mut(c));
+    }
+}
+
+/// `n` with each group and layer that has geometry effects, at any depth, replaced by the art that those
+/// make of its members, so that the members and the clipping paths are where output draws them. `None`
+/// when nothing in `n` has one. A group or layer stays when its art is past four times the limit on
+/// generated objects, as [`vectorcraft_render::bounds_within_limit`] has it.
+fn with_container_effects(d: &Document, n: &Node) -> Option<Node> {
+    use vectorcraft_doc::live::{max_generated, with_inner_placement_work};
+    use vectorcraft_render::effects::{evaluate_container, has_geometry, measuring_effects};
+
+    if !matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. }) {
+        return None;
+    }
+    if has_geometry(&n.appearance.effects) {
+        let mut shown = n.clone();
+        shown.visible = true;
+        drop_unprinted_sublayers(&mut shown);
+        let mut left = max_generated().saturating_mul(4);
+        return with_inner_placement_work(&mut left, || (measuring_effects(|| evaluate_container(Some(d), &shown)), 0))?.0;
+    }
+    let clip = n.clipping_path_index();
+    let mut out = None;
+    for (i, c) in n.children().into_iter().flatten().enumerate().filter(|(i, c)| clip != Some(*i) && c.visible) {
+        let Some(art) = with_container_effects(d, c) else { continue };
+        let members = out.get_or_insert_with(|| n.clone()).children_mut();
+        if let Some(member) = members.and_then(|members| members.get_mut(i)) {
+            *member = Arc::new(art);
+        }
+    }
+    out
+}
+
 /// Whether `layer` of `d` draws anything on an artboard.
 fn has_output(d: &Document, layer: &Node, roles: &RoleTable) -> bool {
+    let moved = with_container_effects(d, layer);
+    let layer = moved.as_ref().unwrap_or(layer);
     let on_page = |b: Rect| d.artboards.iter().any(|a| b.x0 <= a.rect.x1 && b.x1 >= a.rect.x0 && b.y0 <= a.rect.y1 && b.y1 >= a.rect.y0);
     let (symbols, mut clips) = (d.symbol_boxes(), ClipBoxes::new());
     output_objects(layer).iter().any(|object| object.drawn_box(&symbols, roles, &mut clips).is_some_and(on_page))
@@ -286,8 +339,9 @@ fn collect_output(root: &Node, expand_live: bool) -> Vec<OutputObject<'_>> {
             }
         } else if matches!(node.kind, NodeKind::Layer { .. } | NodeKind::Group { .. }) || (expand_live && is_live(node)) {
             let clip = node.clipping_path();
-            // The members are measured without the effects of the groups around them. Those can move them
-            // into a clipping path further out, or what this one shows onto an artboard, so then no
+            // A group that still has geometry effects here makes too much art to measure
+            // ([`with_container_effects`]), so its members are measured without them. The effects can move
+            // them into a clipping path further out, or what this one shows onto an artboard, so then no
             // clipping path counts.
             let moved = vectorcraft_render::effects::has_geometry(&node.appearance.effects);
             let (around, mut painters) = (if moved { vec![] } else { object.clips }, object.painters);
@@ -553,7 +607,7 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
 mod tests {
     use super::*;
     use vectorcraft_color::{Color, Paint};
-    use vectorcraft_doc::{Appearance, FillLayer};
+    use vectorcraft_doc::FillLayer;
     use vectorcraft_testkit::TempDir;
 
     /// A layer named `name` with one rectangle at `x` that carries `role`; its id.
@@ -944,6 +998,41 @@ mod tests {
             let dir = TempDir::new("paired-clipped-lines");
             let (_, _, cut) = pair(&mut s, &dir, json!({"cut": knife}));
             assert!(shows(&cut, at), "{moved:?}");
+        }
+    }
+
+    /// Lines count where the effects on them and then those of the group or layer around them put them.
+    #[test]
+    fn lines_count_where_the_effects_around_them_put_them() {
+        for (on_layer, line_by, around_by, output) in
+            [(false, 2000, -2000, true), (true, 2000, -2000, true), (false, 0, 2000, false), (true, 0, 2000, false)]
+        {
+            let mut s = artwork();
+            let knife = add_lines(&mut s, "Knife", "cut", 320.0).as_u64().unwrap();
+            let line = first_on(&s, knife);
+            let around = if on_layer {
+                NodeId(knife)
+            } else {
+                s.execute("select.set", &json!({"ids": [line.0]})).unwrap();
+                s.execute("object.group", &json!({})).unwrap();
+                first_on(&s, knife)
+            };
+            s.edit("Move by effects", |d, _| {
+                for (id, by) in [(line, line_by), (around, around_by)] {
+                    let effect = vectorcraft_render::effects::new_effect("distort.transform", &json!({"moveH": by})).unwrap();
+                    d.node_mut(id).unwrap().appearance.effects.push(effect);
+                }
+                Ok(())
+            })
+            .unwrap();
+            let case = format!("on the layer: {on_layer}, by {line_by} and {around_by}");
+            if output {
+                let dir = TempDir::new("paired-effects-around");
+                let (_, _, cut) = pair(&mut s, &dir, json!({"cut": knife}));
+                assert!(shows(&cut, 320.0), "{case}");
+            } else {
+                assert!(refused(&mut s, json!({"cut": knife})).contains("must each hold visible objects"), "{case}");
+            }
         }
     }
 
