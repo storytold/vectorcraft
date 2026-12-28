@@ -367,7 +367,8 @@ fn an_export_preset_sets_the_shared_settings() {
     run(&mut s, "document.exportPresets.save", json!({"name": "Pack", "settings": pack}));
     run(&mut s, "assets.settings.set", json!({"exportPreset": "Pack"}));
     let settings = run(&mut s, "document.exportSettings", json!({}))["settings"].clone();
-    assert!(settings.get("preset").is_none() && settings.get("prefix").is_none(), "{settings}");
+    assert!(settings.get("preset").is_none(), "{settings}");
+    assert_eq!(settings["prefix"], "", "the preset has no prefix");
     assert_eq!(settings["formats"], pack["formats"]);
     assert_eq!(settings["subfolders"], true);
     assert_eq!(settings["settings"], json!({"png": {"background": "white", "antiAlias": "type"}, "jpg": {"quality": 30}}));
@@ -649,4 +650,17 @@ fn settings_saved_without_their_pdf_passwords_refuse_to_export_until_given_again
     assert!(encrypted(&r), "given again: protected");
     let r = run(&mut s, "assets.export", row(json!({})));
     assert!(!encrypted(&r), "left out on purpose: unprotected");
+}
+
+/// PDF settings saved without their passwords don't stop an export without a PDF, and still stop one with a PDF.
+#[test]
+fn pdf_settings_without_their_passwords_only_stop_pdf_exports() {
+    let mut s = session();
+    let a = rect(&mut s, 10.0, 10.0, 20.0, 20.0);
+    run(&mut s, "assets.add", json!({"ids": [a]}));
+    let pdf = json!({"security": {"openPassword": "open sesame"}});
+    run(&mut s, "assets.settings.set", json!({"settings": {"pdf": pdf}, "formats": [{"format": "svg"}]}));
+    assert_eq!(files(&run(&mut s, "assets.export", json!({}))).len(), 1);
+    let err = s.execute("assets.export", &json!({"formats": [{"format": "svg"}, {"format": "pdf"}]})).unwrap_err().to_string();
+    assert!(err.contains("without their passwords"), "{err}");
 }

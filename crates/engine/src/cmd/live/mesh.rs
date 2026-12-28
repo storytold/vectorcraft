@@ -1803,7 +1803,7 @@ fn saved_size(d: &Document) -> (usize, usize) {
 pub(crate) fn mesh_budget(d: &Document) -> MeshBudget {
     let (objects, anchors) = saved_size(d);
     MeshBudget {
-        objects: live::MAX_GENERATED.min(vectorcraft_doc::node::MAX_READ_NODES.saturating_sub(objects)),
+        objects: live::max_generated().min(vectorcraft_doc::node::MAX_READ_NODES.saturating_sub(objects)),
         anchors: craft_geom::path::MAX_READ_ANCHORS.saturating_sub(anchors),
     }
 }

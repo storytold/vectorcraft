@@ -25,6 +25,7 @@ use super::encode::{HELD_BYTES, add_note, check_jxl_size, clamped_ppi, full_art_
 use super::export::{CropKind, OutputCrops, crop_by, export_crop, export_reads, selected_artwork, without_artboards};
 use super::export_names::{check_reply, check_zip};
 use super::naming::{self, NameParts};
+use super::screens_last::first_folders;
 use super::{
     ARTBOARD_PARAMS, ArtboardPick, Format, LossySource, Note, ReplaceCheck, artboard_file_names_keeping_dots, check_files_not_lossy_overwrite,
     create_dir, distinct_names_by, lossy_source, merge, note_texts, replaced, replaces_reply, unique_file_names_keeping_dots, with_black_output,
@@ -1393,10 +1394,8 @@ pub(crate) fn with_export_preset(s: &Session, cmd: &str, settings: &mut Map<Stri
             }
         }
     }
-    match preset.get("prefix") {
-        Some(prefix) => _ = settings.insert("prefix".into(), prefix.clone()),
-        None => _ = settings.remove("prefix"),
-    }
+    // No prefix is an empty one, so that the prefix of the last Export for Screens is not shown in its place.
+    settings.insert("prefix".into(), preset.get("prefix").filter(|v| !v.is_null()).cloned().unwrap_or_else(|| json!("")));
     // Its `folders` (Export for Screens shows it; empty is none, as an export reads it), else its
     // `subfolders` (a folder per row or none). Create Sub-folders is on for a folder per row, as
     // the dialog sets it.
@@ -1483,7 +1482,6 @@ fn board_document(item: &Item, grown: bool) -> Document {
 /// preset or the remembered settings were laid under it) that the files the rows write don't read
 /// ([`unused_option_notes`]).
 pub(crate) fn export(s: &mut Session, p: &Value, asked: &Value) -> Result<Value> {
-    check_passwords(p)?;
     switch_or(asked, "acknowledgeLoss", false, C)?;
     if asked.get("openLocation").is_some_and(|v| !v.is_boolean() && !v.is_null()) {
         return Err(bad(C, "`openLocation` is true or false"));
@@ -1491,6 +1489,7 @@ pub(crate) fn export(s: &mut Session, p: &Value, asked: &Value) -> Result<Value>
     let unused = unused_option_notes(asked, p);
     let o = ScreenParams::of(p)?;
     let rows = rows_of(s, p, o.preset.as_deref())?;
+    check_written_passwords(p, &rows)?;
     o.one_source()?;
     // `<filename>`: the document's file, as Save names it, or its title before it is saved.
     let st = s.doc()?;
@@ -1789,6 +1788,7 @@ pub struct ScreenExportSettings {
     reverts: u64,
     order: u64,
     settings: Map<String, Value>,
+    first_folders: [(String, Value); 2],
     /// `settings` go over what the document remembers by then, and do not replace it.
     over: bool,
 }
@@ -1800,14 +1800,15 @@ impl ScreenExportSettings {
         settings.remove("assets");
         settings.remove("acknowledgeLoss");
         remove_passwords(&mut settings);
+        let first_folders = first_folders(&s.prefs);
         let st = s.active_mut()?;
         st.exports_started += 1;
-        Some(Self { uid: st.uid, reverts: st.reverts, order: st.exports_started, settings, over: false })
+        Some(Self { uid: st.uid, reverts: st.reverts, order: st.exports_started, settings, first_folders, over: false })
     }
 
     /// `folder` and Open Location after Export alone, for an export of 3D assets without pictures: the active document keeps
-    /// its other settings, as they are when the files are written. Create Sub-folders stays on in a document without
-    /// settings, as it is there by default.
+    /// its other settings, as they are when the files are written. A document without settings gets Create Sub-folders as
+    /// the last export left it when this export was prepared, or on by default.
     pub fn with_folder(s: &mut Session, folder: &str, open_location: bool) -> Option<Self> {
         let changed = Self::prepare(s, &json!({ "folder": folder, "openLocation": open_location }))?;
         Some(Self { over: true, ..changed })
@@ -1826,8 +1827,7 @@ impl ScreenExportSettings {
         if self.over {
             let mut settings = st.doc.export_settings.clone();
             if settings.is_empty() {
-                settings.insert("subfolders".into(), json!(true));
-                settings.insert("folders".into(), json!("rows"));
+                settings.extend(self.first_folders);
             }
             settings.append(&mut self.settings);
             self.settings = settings;
@@ -2326,13 +2326,13 @@ const PASSWORD_KEYS: [&str; 2] = ["openPassword", "permissionsPassword"];
 
 /// Left where [`remove_passwords`] took a password out: an export of these settings is refused
 /// until a password is given again ([`check_passwords`]), rather than written unprotected.
-const PASSWORD_REQUIRED: &str = "passwordRequired";
+pub(super) const PASSWORD_REQUIRED: &str = "passwordRequired";
 
 /// `settings` without the PDF passwords anywhere in them: settings kept in the document (which
 /// native saves write) or in the preferences hold the export's choices, never its secrets, as
 /// the PDF settings themselves are saved without them. Where one was given, [`PASSWORD_REQUIRED`]
 /// says so.
-fn remove_passwords(settings: &mut Map<String, Value>) {
+pub(super) fn remove_passwords(settings: &mut Map<String, Value>) {
     let mut removed = false;
     for key in PASSWORD_KEYS {
         removed |= settings.remove(key).is_some_and(|v| v.as_str().is_none_or(|p| !p.is_empty()));
@@ -2343,6 +2343,14 @@ fn remove_passwords(settings: &mut Map<String, Value>) {
     for v in settings.values_mut() {
         remove_passwords_in(v);
     }
+}
+
+/// [`check_passwords`] on the params `p` of an export that writes `rows`. The `settings` of a format
+/// no row writes are not checked: PDF settings kept from another export don't stop one of pictures.
+fn check_written_passwords(p: &Value, rows: &[Row]) -> Result<()> {
+    let given = p.as_object().into_iter().flatten();
+    given.filter(|(key, _)| *key != "settings").try_for_each(|(_, v)| check_passwords(v))?;
+    rows.iter().filter_map(|row| p.get("settings")?.get(row.format.id)).try_for_each(check_passwords)
 }
 
 /// Refuse export params `v` that hold settings whose PDF passwords were left out

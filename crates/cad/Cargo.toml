@@ -40,6 +40,8 @@ web-clock = ["dep:web-time"]
 
 [dev-dependencies]
 serde_json = { workspace = true }
+# The tests set how much memory and disk are free (`source::with_free`).
+vectorcraft-doc = { workspace = true, features = ["image-room"] }
 # The tests lay type out in the bundled fonts (the workspace leaves turning them on to the engine)
 # and in fonts built in code (`vectorcraft_text::test_fonts`).
 vectorcraft-text = { workspace = true, features = ["bundled-fonts", "test-fonts"] }

@@ -51,6 +51,18 @@ fn place_and_id(n: &Node) -> Option<(usize, crate::NodeId)> {
 }
 
 impl Document {
+    /// Whether joining path `taken` on to path `kept`, which removes `taken`, takes the clipping path away
+    /// from a clip, or takes a path out of the compound path or group that is one. Two paths in the same
+    /// clipping path can be joined.
+    pub fn join_takes_clipping_path(&self, kept: crate::NodeId, taken: crate::NodeId) -> bool {
+        let around = self.ancestry(kept).unwrap_or_default();
+        let held = self.ancestry(taken).unwrap_or_default();
+        held.iter().zip(held.iter().skip(1)).any(|(up, id)| {
+            let clips = || self.node(*up).zip(self.node(*id)).is_some_and(|(up, n)| up.clips_by(n));
+            !around.contains(id) && clips()
+        })
+    }
+
     /// Before `replacement` takes the place of the objects `roots`, give it their clip's clipping path
     /// role when that path is all they are, recording in [`Self::clipping_replacements`] that it
     /// replaces that path. One made of the clipping path and other art is art, as a group of them is,
@@ -533,6 +545,46 @@ mod tests {
         let first = again.clone();
         again.tidy_clipping_marks();
         assert_eq!(serde_json::to_value(&again).unwrap(), serde_json::to_value(&first).unwrap());
+    }
+
+    /// A join takes a clipping path away when it removes the path itself or a path in a clipping group, but not
+    /// when both paths are in that group or the clipping path is the one kept. The marks that an imported
+    /// compound clipping path has on its members do not count.
+    #[test]
+    fn a_join_that_takes_a_clipping_path_is_found() {
+        let mut d = Document::new(100.0, 100.0);
+        let layer = d.layers[0].id;
+        let mut mask = Node::group(NodeId(102), vec![rect(103), rect(104)]);
+        mask.set_clipping_path(true);
+        let by_group = Node::new(NodeId(101), NodeKind::Group { children: vec![rect(105), Arc::new(mask)], clip: true });
+        let by_path = Node::new(NodeId(106), NodeKind::Group { children: vec![rect(107), marked(108)], clip: true });
+        let members = vec![marked(111), marked(112)];
+        let mut compound = Node::new(NodeId(110), NodeKind::Compound { children: members, rule: craft_geom::FillRule::NonZero });
+        compound.set_clipping_path(true);
+        let by_compound = Node::new(NodeId(109), NodeKind::Group { children: vec![rect(113), Arc::new(compound)], clip: true });
+        for n in [(*rect(100)).clone(), by_group, by_path, by_compound] {
+            d.insert(Some(layer), 0, n).unwrap();
+        }
+        let takes = |kept: u64, taken: u64| d.join_takes_clipping_path(NodeId(kept), NodeId(taken));
+        assert!(takes(100, 111) && !takes(111, 112));
+        assert!(takes(100, 108) && takes(107, 108) && takes(100, 103) && takes(105, 104));
+        assert!(!takes(108, 100) && !takes(103, 104) && !takes(103, 100) && !takes(100, 107) && !takes(108, 108));
+    }
+
+    /// The first child of a clipping layer without marks is its clipping path, so a join leaves it there. The
+    /// other art in the layer can be joined, and so can the first child once the layer does not clip.
+    #[test]
+    fn a_join_that_takes_an_unmarked_clipping_path_of_a_layer_is_found() {
+        let mut d = Document::new(100.0, 100.0);
+        let layer = d.layers[0].id;
+        for (i, id) in [100, 101, 102].into_iter().enumerate() {
+            d.insert(Some(layer), i, (*rect(id)).clone()).unwrap();
+        }
+        for clips in [true, false] {
+            d.node_mut(layer).unwrap().set_clips(clips);
+            assert_eq!(d.join_takes_clipping_path(NodeId(101), NodeId(100)), clips);
+            assert!(!d.join_takes_clipping_path(NodeId(101), NodeId(102)), "clips: {clips}");
+        }
     }
 
     /// An imported compound clipping path has marks on its members. They stay, and the marks in the

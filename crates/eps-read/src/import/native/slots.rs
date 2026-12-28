@@ -1,6 +1,6 @@
 use super::build::MADE;
 use super::{AppearanceItem, Arc, BTreeSet, BlendMode, Document, Node, NodeId, NodeKind, PathData, Point, Rect, ai, slot_of};
-use crate::import::graphics::{LINE_OUTLINE, STROKED_FILL};
+use crate::import::graphics::{self, LINE_OUTLINE, STROKED_FILL};
 use std::collections::HashMap;
 use vectorcraft_doc::text::{FileFont, FileFonts, MAX_FILE_FONTS};
 
@@ -61,7 +61,7 @@ pub fn is_loss(note: &str) -> bool {
         || note.ends_with(crate::import::text::OTHER_OUTLINES)
         || note.ends_with(crate::import::text::NEAR_CMAP)
         || note.ends_with(crate::import::text::UNMAPPED_CMAP)
-        || [ART_LEFT_OUT, SHOWN_ART_LEFT_OUT, LAYERS_UNREAD, DREW_DIFFERENTLY, crate::import::graphics::TOO_MUCH, crate::import::graphics::FAR_AWAY]
+        || [ART_LEFT_OUT, SHOWN_ART_LEFT_OUT, LAYERS_UNREAD, DREW_DIFFERENTLY, graphics::TOO_MUCH, graphics::NO_MEMORY_FOR_ART, graphics::FAR_AWAY]
             .iter()
             .any(|n| note.starts_with(n))
 }

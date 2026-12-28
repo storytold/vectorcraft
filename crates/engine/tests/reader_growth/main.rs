@@ -7,7 +7,8 @@
 //! A time says nothing in a test run beside others, so the test here compares only what doesn't
 //! depend on the machine: the bytes each reader allocates for a file and for one four times as
 //! large, once it has read all of both. The memory a native export to a file holds is checked here
-//! too, where bytes are counted.
+//! too, where bytes are counted, and so are the objects and memory that every writer takes for art that
+//! multiplies (`writers.rs`).
 // Integration tests: unwrapping and panicking on failure is fine here, unlike in shipped code (AGENTS.md › Robustness).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -19,6 +20,7 @@ mod files;
 mod pictures;
 #[path = "../../../affinity/tests/support/text_fixture.rs"]
 mod text_fixture;
+mod writers;
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;

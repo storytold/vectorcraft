@@ -28,7 +28,7 @@ craft-objects = []
 vectorcraft-engine = { workspace = true, features = ["default"] }
 vectorcraft-addons = { workspace = true, features = ["test-access"] }
 vectorcraft-affinity = { workspace = true, features = ["synth"] }
-vectorcraft-doc = { workspace = true, features = ["symbol-read-count", "locked-artboard-count", "image-room", "swatch-scans"] }
+vectorcraft-doc = { workspace = true, features = ["symbol-read-count", "locked-artboard-count", "image-room", "swatch-scans", "generated-limit"] }
 vectorcraft-engine-art = { workspace = true, features = ["test-counts"] }
 vectorcraft-eps = { workspace = true, features = ["work-count"] }
 vectorcraft-flatten = { workspace = true, features = ["test-access"] }
@@ -50,7 +50,7 @@ vectorcraft-engine-test-support = { workspace = true }
 vectorcraft-brush = { workspace = true }
 vectorcraft-cad = { workspace = true }
 vectorcraft-color = { workspace = true }
-vectorcraft-format = { workspace = true }
+vectorcraft-format = { workspace = true, features = ["test-access"] }
 vectorcraft-metafile = { workspace = true }
 vectorcraft-render = { workspace = true }
 vectorcraft-svg = { workspace = true }

@@ -1,7 +1,7 @@
 use super::definitions::{INSPECT_KEYS, SAVE_FILE_OPTIONS, tool_definitions};
 use super::handlers::{
-    Args, absolute_path, add_text, answer_dialog, apply_paint, draw_path, draw_shape, exec, image_result, max_side, need_ui, req_str, screenshot,
-    select_ids, transform,
+    Args, absolute_path, add_text, answer_dialog, apply_paint, draw_path, draw_shape, exec, image_result, max_side, need_ui, opt_path, req_str,
+    screenshot, select_ids, transform,
 };
 use super::{ARTBOARD_PARAMS, Backend, Map, ToolResult, Value, json, writable_format};
 use vectorcraft_doc::resample::{Resample, fitted};
@@ -191,7 +191,7 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Args) -> Result<ToolResult, Str
             j(b.call("app.open", p)?)
         }
         "save_file" => {
-            let mut p = json!({"path": a.get("path").and_then(Value::as_str).map(|p| absolute_path(b, p)).transpose()?});
+            let mut p = json!({"path": opt_path(b, a)?});
             for k in SAVE_FILE_OPTIONS {
                 if let Some(v) = a.get(k).filter(|v| !v.is_null()) {
                     p[k] = v.clone();

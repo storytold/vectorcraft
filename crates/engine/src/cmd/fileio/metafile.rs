@@ -138,8 +138,12 @@ fn failed(e: ReadError) -> EngineError {
     }
 }
 
-/// A QuickDraw picture's document and the import's warnings.
-pub(super) fn import_pict(bytes: &[u8]) -> Result<(Document, Vec<String>)> {
-    let p = vectorcraft_metafile::import_pict(bytes).map_err(super::err)?;
-    Ok((p.document, p.warnings))
+/// The QuickDraw picture `bytes`, `None` when they aren't one that can be read. An error when the memory
+/// runs out or the read is canceled.
+pub(super) fn pict_in(bytes: &[u8]) -> Result<Option<Read>> {
+    match vectorcraft_metafile::import_pict_from(Source::Borrowed(bytes)) {
+        Ok(p) => Ok(Some(picture(p))),
+        Err(ReadError::Metafile(_)) => Ok(None),
+        Err(ReadError::Source(e)) => Err(e.into()),
+    }
 }

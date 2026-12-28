@@ -334,6 +334,58 @@ pub(crate) fn check_exclusive_keys(id: &str, params: &Value) -> Result<()> {
     Ok(())
 }
 
+/// The type command `id`, described by `doc`, reads its top-level param `key` as when `key` says
+/// which file to use: a list under `paths` and `files`, and a string under every other key that
+/// names a file or a folder ([`super::key_location`]) and under `dataBase64`, the bytes given in
+/// place of a file, with its text (`data`, `csv`, `svg` or `xml`) and `name` beside it. `None` for
+/// any other key.
+fn file_value_type(id: &str, doc: &'static str, key: &str) -> Option<&'static str> {
+    let text = match key {
+        "dataBase64" => true,
+        "data" | "csv" | "svg" | "xml" | "name" => takes_key(doc, "dataBase64"),
+        _ => {
+            super::key_location(key)?;
+            // A key that names part of the document in this command is the command's to read.
+            super::ParamsPlace::of(id).member(key, None).1?;
+            !matches!(key, "paths" | "files")
+        }
+    };
+    text.then_some("a string").or((key == "paths" || key == "files").then_some("a list"))
+}
+
+/// Checks top-level file parameter types for command `id` using `doc` ([`file_value_type`]).
+/// Reports the first value of the wrong type. Commands handle explicit nulls, and plug-in
+/// manifests define parameter types for `plugin.run` and the plug-in's own commands.
+pub fn check_file_values(id: &str, doc: &'static str, params: &Value) -> Result<()> {
+    check_file_values_of(id, doc, params, |_| true)
+}
+
+/// [`check_file_values`] for a saved step that is played: a key `doc` doesn't name is one the
+/// command no longer reads, and passes.
+pub fn check_saved_file_values(id: &str, doc: &'static str, params: &Value) -> Result<()> {
+    check_file_values_of(id, doc, params, |key| takes_key(doc, key))
+}
+
+/// [`check_file_values`] for the keys `checked` picks.
+fn check_file_values_of(id: &str, doc: &'static str, params: &Value, checked: impl Fn(&str) -> bool) -> Result<()> {
+    let Value::Object(given) = params else { return Ok(()) };
+    if id == "plugin.run" || super::plugin::is_command_id(id) {
+        return Ok(());
+    }
+    for (key, v) in given.iter().filter(|(key, _)| checked(key)) {
+        let wrong = match file_value_type(id, doc, key) {
+            _ if v.is_null() => None,
+            Some("a list") if v.is_array() => None,
+            Some("a string") if v.is_string() => None,
+            what => what,
+        };
+        if let Some(what) = wrong {
+            return Err(bad(id, format!("`{key}` must be {what}")));
+        }
+    }
+    Ok(())
+}
+
 /// The parameter error of command `id` for `key`, which isn't one of `keys`: with the nearest of
 /// them, or all of them.
 pub(crate) fn unknown(id: &str, key: &str, keys: &[&str]) -> crate::EngineError {
@@ -1124,7 +1176,7 @@ fn check_export_options(id: &str, params: &Value) -> Result<()> {
     check_option_keys(id, "", given, &keys, why_not, &trees)
 }
 
-/// [`check_object`], [`check_keys`], [`check_exclusive_keys`] and [`check_member_keys`] for an engine command, the steps of a `command.batch` or an
+/// [`check_object`], [`check_keys`], [`check_file_values`], [`check_exclusive_keys`] and [`check_member_keys`] for an engine command, the steps of a `command.batch` or an
 /// `action.batch` included, [`check_effect_params`] for the effect `effect.apply` adds and
 /// [`check_export_options`] for an export. A command the engine doesn't have passes: running it reports that.
 /// A batch step with a plug-in command's id gets [`check_object`] even so: an earlier step may install its plug-in.
@@ -1159,9 +1211,10 @@ fn check_params_in(id: &str, params: &Value, in_batch: bool) -> Result<()> {
         super::switch_or(params, "selectShapesOnly", false, id)?;
     }
     if UNCHECKED.contains(&id) {
-        return Ok(());
+        return check_file_values(id, spec.params, params);
     }
     check_keys(id, spec.params, params)?;
+    check_file_values(id, spec.params, params)?;
     check_exclusive_keys(id, params)?;
     check_member_keys(id, params)?;
     if in_batch {

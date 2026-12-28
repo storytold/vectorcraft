@@ -129,7 +129,7 @@ impl FlattenReport {
             groups_live: false,
             first_new_id: doc.peek_next_id(),
             svg_previews: None,
-            repeaters_left: vectorcraft_doc::live::MAX_GENERATED,
+            repeaters_left: vectorcraft_doc::live::max_generated(),
             keeps_live: false,
             blends_lost: Default::default(),
         }

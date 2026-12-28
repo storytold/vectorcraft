@@ -10,13 +10,44 @@ use craft_geom::{Affine, Rect};
 use vectorcraft_color::swatch::Swatch;
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::separated::PlateFile;
+use vectorcraft_doc::source::{Source, free_memory, need_memory};
 use vectorcraft_doc::{Document, ImageBlob, Node, NodeKind};
+use vectorcraft_eps::{EpsFile, ReadError};
 
 use super::super::fileio::{self, RasterImage};
 use super::super::{EngineError, Result};
 
-/// The largest plate file read (bytes).
-pub(in crate::cmd) const MAX_PLATE_FILE: u64 = 1 << 30;
+/// The largest plate file read (bytes) without a look at the free memory ([`plate_limit`]).
+const MAX_PLATE_FILE: u64 = 1 << 30;
+
+#[cfg(not(test))]
+const fn max_plate_file() -> u64 {
+    MAX_PLATE_FILE
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`MAX_PLATE_FILE`] on this thread, for a test to lower.
+    pub(crate) static TEST_MAX_PLATE_FILE: std::cell::Cell<u64> = const { std::cell::Cell::new(MAX_PLATE_FILE) };
+}
+
+#[cfg(test)]
+fn max_plate_file() -> u64 {
+    TEST_MAX_PLATE_FILE.get()
+}
+
+/// The most bytes read of the plate file `name` of `size` bytes: [`MAX_PLATE_FILE`], or `size` when that is
+/// more and there is memory for it. The error says why it is not read.
+fn plate_limit(name: &str, size: u64) -> std::result::Result<u64, String> {
+    let most = max_plate_file();
+    if size <= most {
+        return Ok(most);
+    }
+    if cfg!(target_family = "wasm") || free_memory().is_none() {
+        return Err(format!("`{name}` is larger than {} MB", most >> 20));
+    }
+    need_memory(size).map(|()| size).map_err(|_| format!("there is not enough memory to read `{name}`"))
+}
 
 /// What refuses to open or embed a DCS file.
 pub(crate) const LINK_ONLY: &str = "DCS files can only be placed linked: use File › Place with Link on";
@@ -37,6 +68,19 @@ pub(crate) struct DcsArt {
 /// Is `bytes` a DCS file (an EPS file naming its plates)?
 pub(crate) fn is_dcs(bytes: &[u8]) -> bool {
     vectorcraft_eps::dcs::read(bytes).is_some()
+}
+
+/// [`is_dcs`] of `file`: of a file on disk, its headers are read. An error when they can't be.
+pub(super) fn file_is_dcs(file: Source<'_>) -> Result<bool> {
+    let Source::File(_) = file else { return Ok(is_dcs(file.head())) };
+    if !vectorcraft_pdf::is_postscript(file.head()) {
+        return Ok(false);
+    }
+    match EpsFile::open(file) {
+        Ok(eps) => Ok(eps.is_dcs()?),
+        Err(ReadError::Source(e)) => Err(e.into()),
+        Err(ReadError::File(_)) => Ok(false),
+    }
 }
 
 /// The most bytes read from the start of a file to look at its DCS header.
@@ -142,11 +186,10 @@ fn plate_file(main: Option<&str>, name: &str, files: &mut Vec<PlateFile>) -> std
     super::super::links::watch_output_file(&path);
     match fileio::file_stamp(&path) {
         None => Err(format!("`{base}` is not in the DCS file's folder")),
-        Some((size, _)) if size > MAX_PLATE_FILE => Err(format!("`{base}` is larger than {} MB", MAX_PLATE_FILE >> 20)),
         Some((size, modified)) => {
-            let limit = MAX_PLATE_FILE as usize;
-            let bytes = fileio::with_read_limit(limit, || fileio::read_file(&path))
-                .inspect_err(|_| super::super::links::watch_output_read_failure(&path, MAX_PLATE_FILE))
+            let limit = plate_limit(&base, size).inspect_err(|_| super::super::links::watch_output_without_memory(&path))?;
+            let bytes = fileio::with_read_limit(usize::try_from(limit).unwrap_or(usize::MAX), || fileio::read_file(&path))
+                .inspect_err(|_| super::super::links::watch_output_read_failure(&path, limit))
                 .map_err(|e| e.to_string())?;
             if bytes.len() as u64 != size || fileio::file_stamp(&path) != Some((size, modified)) {
                 return Err(format!("{base} changed while reading its plate"));
@@ -192,10 +235,7 @@ pub(crate) fn compare_plate_files_with(
         if size != f.size || modified.unwrap_or(0) != f.modified {
             return PlateComparison::Changed;
         }
-        if compare_content
-            && size <= MAX_PLATE_FILE
-            && let Some(hash) = f.hash.as_deref()
-        {
+        if compare_content && let Some(hash) = f.hash.as_deref() {
             let matches = if let Some(cache) = fingerprints.as_deref_mut() {
                 let key = (path, size, modified);
                 if let Some(seen) = cache.get(&key) {

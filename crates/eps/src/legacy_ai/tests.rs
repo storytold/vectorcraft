@@ -2999,6 +2999,7 @@ fn vertical_roman_and_tate_chu_yoko_are_written_and_read_back() {
     for file in [&before, &no_creator] {
         let read = texts(&crate::import(file.as_bytes()).unwrap().document);
         assert_eq!((flags(&read[0].1).as_slice(), read[0].1.vertical, read[1].1.vertical), (&marks[..], false, false));
+        assert_eq!(flags(&read[1].1), [(s("D"), false, false)], "the text after the marked one");
     }
 
     // Type with neither mark has neither operator.

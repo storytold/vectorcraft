@@ -1755,7 +1755,12 @@ mod tests {
             s.journal.push(("select.all".into(), json!({})));
         }
         let at = s.journal.len() - Journal::MIN_ENTRIES;
-        let live = LiveTakeBack { doc_uid: 0, reverts: 0, recorded: vectorcraft_doc::RecordedEntry { id: None, evicted: Vec::new() } };
+        let live = LiveTakeBack {
+            doc_uid: 0,
+            reverts: 0,
+            recorded: vectorcraft_doc::RecordedEntry { id: None, evicted: Vec::new() },
+            previous_stroke: None,
+        };
         s.journal.set_live(at, Some(live.clone()));
         let before = (s.journal.first_kept(), s.journal.len(), s.journal.held());
         let (reply, selection) = s.prepare_native_selection(&json!({"format": "vectorcraft"})).unwrap();

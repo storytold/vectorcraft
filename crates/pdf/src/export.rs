@@ -40,6 +40,7 @@ mod links;
 mod long_stroke;
 mod nodes;
 pub(super) mod paint;
+mod parts;
 mod text;
 mod tile_inks;
 mod transparency;
