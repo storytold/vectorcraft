@@ -11,7 +11,8 @@ use serde_json::{Value, json};
 use vectorcraft_cad::{ImportOptions, XrefFile, Xrefs};
 use vectorcraft_doc::{Document, Unit};
 
-use super::super::{CommandSpec, Result, Session, always, bad, cmd};
+use super::super::{CommandSpec, Result, Session, always, bad, cmd, str_param};
+use super::reader::{Read, Reading, Source};
 use super::{document_path, err, file_stamp, read_file_head, source};
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -110,12 +111,20 @@ pub fn options(cmd: &str, p: Option<&Value>) -> Result<ImportOptions> {
     })
 }
 
+/// Reads a DXF or DWG drawing (or DWG template) in parts. A DWG drawing is read as the DXF craft-dwg
+/// converts it to. External references are found from the drawing's folder (when it has a path).
+pub(super) fn read(file: Source<'_>, reading: &Reading<'_>) -> Result<Read> {
+    let opts = reading.options;
+    let (doc, warnings) = import(file, &opts.dxf, opts.path.as_deref(), opts.xrefs.as_ref())?;
+    Ok(Read::of(doc, warnings))
+}
+
 /// Import a DXF or DWG drawing, the one at `path` when it has one → the document and import notes.
 /// Its external references draw the drawings found by [`read_xref`]. When given, `xrefs` keeps the
 /// first import's files and identities for references that fall back to their first read.
-pub(super) fn import(bytes: &[u8], o: &ImportOptions, path: Option<&str>, xrefs: Option<&KeptXrefs>) -> Result<(Document, Vec<String>)> {
+fn import(file: Source<'_>, o: &ImportOptions, path: Option<&str>, xrefs: Option<&KeptXrefs>) -> Result<(Document, Vec<String>)> {
     let r = match xrefs {
-        None => import_drawing(bytes, o, path),
+        None => import_drawing_from(file, o, path),
         Some(kept) => {
             let path = path.map(super::absolute_path);
             let xrefs = Xrefs {
@@ -129,11 +138,13 @@ pub(super) fn import(bytes: &[u8], o: &ImportOptions, path: Option<&str>, xrefs:
                 identity: &|reference| kept.identity(reference, path.as_deref()),
             };
             kept.0.lock().unwrap_or_else(PoisonError::into_inner).start_import();
-            let result = vectorcraft_cad::import_with(bytes, o, &xrefs);
+            let result = vectorcraft_cad::import_from(file, o, &xrefs);
             kept.0.lock().unwrap_or_else(PoisonError::into_inner).complete = true;
             result
         }
     };
+    // A canceled read ends with an error of its own words.
+    vectorcraft_doc::cancel::check()?;
     let r = r.map_err(err)?;
     Ok((r.document, r.warnings))
 }
@@ -302,8 +313,13 @@ impl KeptXrefs {
 /// the working folder is made absolute), its external references read by [`read_xref`] and
 /// [`read_given_xref`].
 pub fn import_drawing(bytes: &[u8], o: &ImportOptions, path: Option<&str>) -> std::result::Result<vectorcraft_cad::Imported, String> {
+    import_drawing_from(Source::Borrowed(bytes), o, path)
+}
+
+/// [`import_drawing`] of the drawing in `file`, which can be on disk.
+fn import_drawing_from(file: Source<'_>, o: &ImportOptions, path: Option<&str>) -> std::result::Result<vectorcraft_cad::Imported, String> {
     let path = path.map(super::absolute_path);
-    vectorcraft_cad::import_with(bytes, o, &Xrefs { path: path.as_deref(), read: &read_xref, given: &read_given_xref, identity: &file_identity })
+    vectorcraft_cad::import_from(file, o, &Xrefs { path: path.as_deref(), read: &read_xref, given: &read_given_xref, identity: &file_identity })
 }
 
 /// The most bytes of DXF the referenced DWG conversions a preview keeps may hold together
@@ -497,8 +513,19 @@ pub(crate) fn missing_image_notes(missing: &[Value]) -> Vec<String> {
 const INFO: &str = "document.dxfInfo";
 
 fn dxf_info(_: &mut Session, p: &Value) -> Result<Value> {
-    let src = source(p, INFO)?;
-    let i = vectorcraft_cad::info(&src.bytes).map_err(err)?;
+    let path = str_param(p, "path");
+    let on_disk = path.map(super::access::open_document_file).transpose()?.flatten();
+    let info = match &on_disk {
+        Some(file) => {
+            let file = Source::File(file);
+            let info = vectorcraft_cad::info_of(file);
+            file.finish()?;
+            info
+        }
+        None => vectorcraft_cad::info(&source(p, INFO)?.bytes),
+    };
+    vectorcraft_doc::cancel::check()?;
+    let i = info.map_err(err)?;
     // As many references are looked for as an import looks for; the rest are listed unchecked.
     let mut lookups = 0usize;
     let xrefs: Vec<Value> = i
@@ -512,7 +539,7 @@ fn dxf_info(_: &mut Session, p: &Value) -> Result<Value> {
                 return json!({"name": x.name, "path": x.path, "found": null, "checked": false});
             }
             lookups += 1;
-            json!({"name": x.name, "path": x.path, "found": find_xref(&x.path, src.path), "checked": true})
+            json!({"name": x.name, "path": x.path, "found": find_xref(&x.path, path), "checked": true})
         })
         .collect();
     Ok(json!({

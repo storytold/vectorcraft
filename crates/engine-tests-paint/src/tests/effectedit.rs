@@ -71,6 +71,255 @@ fn effects_move_and_copy_between_the_object_and_its_items() {
     assert!(s.execute("effect.move", &json!({"from": 0, "fromItem": 1, "to": 0, "toItem": 7})).is_err());
 }
 
+/// The `onArt` of effect `index` of the object (`None`) or of item `i`, when it has one.
+fn on_art(s: &Session, id: NodeId, item: Option<usize>, index: usize) -> Option<bool> {
+    node(s, id).appearance.effects_at(item).unwrap()[index].params.get("onArt").map(|on| on.as_bool().unwrap())
+}
+
+/// A group of one rectangle, selected.
+fn grouped_rect(s: &mut Session) -> NodeId {
+    let member = run(s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20}))["id"].clone();
+    NodeId(run(s, "object.group", json!({"ids": [member]}))["id"].as_u64().unwrap())
+}
+
+/// A new Outline Stroke, Convert to Shape or Scribble on a whole path works on what its fill and
+/// stroke draw; `onArt: false` applies it to the path. On a fill or stroke, and on a group in the same
+/// step, the option is left out.
+#[test]
+fn new_effects_on_a_whole_path_work_on_what_it_draws() {
+    for (command, effect) in
+        [("effect.apply", "path.outlineStroke"), ("appearance.addEffect", "stylize.scribble"), ("effect.apply", "convertToShape.ellipse")]
+    {
+        let (mut s, path) = session_with_rect();
+        let group = grouped_rect(&mut s);
+        let steps = s.doc().unwrap().history.undo.len();
+        run(&mut s, command, json!({"ids": [path.0, group.0], "item": null, "effect": effect}));
+        assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1);
+        assert_eq!((on_art(&s, path, None, 0), on_art(&s, group, None, 0)), (Some(true), None), "{effect}");
+        assert!(vectorcraft_render::effects::has_painted_effects(&node(&s, path)), "{effect}");
+
+        run(&mut s, command, json!({"ids": [path.0], "item": 1, "effect": effect}));
+        assert_eq!(on_art(&s, path, Some(1), 0), None, "{effect} on the stroke");
+        run(&mut s, command, json!({"ids": [path.0], "item": null, "effect": effect, "params": {"onArt": false}}));
+        assert_eq!(on_art(&s, path, None, 1), Some(false), "{effect} with the option off");
+    }
+}
+
+/// A new effect of a compound path has `onArt` on, and one of a compound clipping path is applied
+/// without it.
+#[test]
+fn a_new_effect_of_a_compound_clipping_path_has_no_on_art() {
+    let (mut s, path) = session_with_rect();
+    let other = run(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20}))["id"].clone();
+    run(&mut s, "select.set", json!({"ids": [path.0, other]}));
+    let compound = NodeId(run(&mut s, "object.compoundPath.make", json!({}))["id"].as_u64().unwrap());
+    let given = json!({"ids": [compound.0], "item": null, "effect": "path.outlineStroke"});
+    run(&mut s, "effect.apply", given.clone());
+    std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(compound).unwrap().set_clipping_path(true);
+    run(&mut s, "effect.apply", given.clone());
+    assert_eq!((on_art(&s, compound, None, 0), on_art(&s, compound, None, 1)), (Some(true), None));
+
+    // `onArt: true` given for it is refused, and nothing changes.
+    let before = (s.doc().unwrap().doc.clone(), s.doc().unwrap().history.undo.len());
+    let mut explicit = given;
+    explicit["params"] = json!({"onArt": true});
+    for (command, p) in
+        [("effect.apply", explicit), ("effect.setParams", json!({"ids": [compound.0], "item": null, "index": 1, "params": {"onArt": true}}))]
+    {
+        let err = s.execute(command, &p).unwrap_err().to_string();
+        assert!(err.contains("`onArt` requires"), "{command}: {err}");
+        assert_eq!((s.doc().unwrap().doc.clone(), s.doc().unwrap().history.undo.len()), before, "{command}");
+    }
+}
+
+/// `defaultOnArt: false` leaves the option out on a path, and an `onArt` in `params` is taken over it. The
+/// journal keeps the `defaultOnArt` used, for a step of a batch too, so playing it gives the same effect.
+#[test]
+fn default_on_art_applies_when_params_leave_the_option_out() {
+    for (given, applied, recorded) in [
+        (json!({}), Some(true), Some(json!(true))),
+        (json!({"defaultOnArt": false}), None, Some(json!(false))),
+        (json!({"defaultOnArt": false, "params": {"onArt": true}}), Some(true), Some(json!(false))),
+        (json!({"defaultOnArt": true, "params": {"onArt": false}}), Some(false), Some(json!(true))),
+        (json!({"params": {"onArt": true}}), Some(true), None),
+    ] {
+        let mut p = json!({"item": null, "effect": "path.outlineStroke"});
+        p.as_object_mut().unwrap().extend(given.as_object().unwrap().clone());
+        for batch in [false, true] {
+            let (mut s, path) = session_with_rect();
+            if batch {
+                run(&mut s, "command.batch", json!({"commands": [{"command": "effect.apply", "params": p}]}));
+            } else {
+                run(&mut s, "effect.apply", p.clone());
+            }
+            assert_eq!(on_art(&s, path, None, 0), applied, "{p}, batch {batch}");
+            let (command, entry) = s.journal.last().unwrap().clone();
+            let step = if batch { &entry["commands"][0]["params"] } else { &entry };
+            assert_eq!(step.get("defaultOnArt").cloned(), recorded, "{p}, batch {batch}");
+
+            run(&mut s, "edit.undo", json!({}));
+            s.replay(&command, &entry).unwrap();
+            assert_eq!(on_art(&s, path, None, 0), applied, "{p} played, batch {batch}");
+        }
+    }
+}
+
+/// An effect plug-in's own parameter named `onArt` stays when its effect moves to a fill.
+#[test]
+fn a_plugin_effects_own_on_art_moves_with_it() {
+    let (mut s, path) = session_with_rect();
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let effect = vectorcraft_doc::Effect { id: "plugin.test.lines".into(), params: json!({"onArt": true}), visible: true };
+    doc.node_mut(path).unwrap().appearance.effects.push(effect);
+    run(&mut s, "effect.move", json!({"ids": [path.0], "from": 0, "fromItem": null, "to": 0, "toItem": 0}));
+    assert_eq!((fx(&s, path, None), on_art(&s, path, Some(0), 0)), (vec![], Some(true)));
+}
+
+/// An Outline Stroke saved without `onArt` opens without it, draws on the path, and stays so when its
+/// options are edited.
+#[test]
+fn an_effect_saved_without_on_art_stays_on_the_path() {
+    let (mut s, path) = session_with_rect();
+    run(&mut s, "effect.apply", json!({"ids": [path.0], "item": null, "effect": "path.outlineStroke"}));
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    doc.node_mut(path).unwrap().appearance.effects[0].params = json!({});
+    *doc = vectorcraft_format::load(&vectorcraft_format::save(doc, false)).unwrap();
+    assert_eq!(on_art(&s, path, None, 0), None);
+    assert!(!vectorcraft_render::effects::has_painted_effects(&node(&s, path)));
+
+    run(&mut s, "effect.setParams", json!({"ids": [path.0], "item": null, "index": 0, "params": {"width": 6}}));
+    assert_eq!(node(&s, path).appearance.effects[0].params, json!({"width": 6}));
+}
+
+/// A new Scribble's journal entry records `defaultOnArt`, so playing it gives the same effects, a
+/// group's without the option included. A step saved without it plays on the path, as when it was
+/// recorded, and one that gives `onArt: true` is refused for a group, as it is live.
+#[test]
+fn a_played_step_has_on_art_on_only_when_it_records_it() {
+    let (mut s, path) = session_with_rect();
+    let group = grouped_rect(&mut s);
+    let given = json!({"ids": [path.0, group.0], "item": null, "effect": "stylize.scribble"});
+    run(&mut s, "effect.apply", given.clone());
+    let applied = [node(&s, path).appearance.effects.clone(), node(&s, group).appearance.effects.clone()];
+    let (command, recorded) = s.journal.last().unwrap().clone();
+    assert_eq!((command.as_str(), &recorded["defaultOnArt"]), ("effect.apply", &json!(true)));
+
+    run(&mut s, "edit.undo", json!({}));
+    s.replay(&command, &recorded).unwrap();
+    assert_eq!([node(&s, path).appearance.effects.clone(), node(&s, group).appearance.effects.clone()], applied);
+
+    run(&mut s, "edit.undo", json!({}));
+    s.replay("effect.apply", &given).unwrap();
+    assert_eq!((fx(&s, path, None), on_art(&s, path, None, 0)), (vec!["stylize.scribble".to_string()], None));
+
+    let mut explicit = given;
+    explicit["params"] = json!({"onArt": true});
+    assert!(s.replay("effect.apply", &explicit).is_err());
+
+    // The default doesn't take the place of a value that is no switch, which draws as off.
+    run(&mut s, "edit.undo", json!({}));
+    let malformed = json!({"ids": [path.0], "item": null, "effect": "stylize.scribble", "params": {"onArt": null}, "defaultOnArt": true});
+    s.replay("effect.apply", &malformed).unwrap();
+    assert_eq!(node(&s, path).appearance.effects[0].params["onArt"], Value::Null);
+}
+
+#[test]
+fn new_effect_steps_fill_only_missing_on_art_defaults() {
+    use vectorcraft_engine::cmd::set_new_effect_step_defaults;
+
+    for (command, mut params, expected) in [
+        ("appearance.addEffect", json!({"effect": "stylize.scribble"}), json!(true)),
+        ("effect.apply", json!({"id": "convertToShape.ellipse", "params": {}}), json!(true)),
+        ("effect.apply", json!({"effect": "path.outlineStroke", "defaultOnArt": false}), json!(false)),
+    ] {
+        set_new_effect_step_defaults(command, &mut params);
+        assert_eq!(params["defaultOnArt"], expected);
+    }
+
+    for (command, mut params) in [
+        ("effect.apply", json!({"effect": "path.outlineStroke", "params": {"onArt": false}})),
+        ("effect.apply", json!({"effect": "blur.gaussian"})),
+        ("effect.setParams", json!({"effect": "path.outlineStroke"})),
+    ] {
+        let original = params.clone();
+        set_new_effect_step_defaults(command, &mut params);
+        assert_eq!(params, original);
+    }
+}
+
+#[test]
+fn a_batch_checks_default_on_art_before_running_its_first_step() {
+    let (mut s, _) = session_with_rect();
+    for command in ["effect.apply", "appearance.addEffect"] {
+        // Step 1 would fail on the rectangle's empty effect stack.
+        let batch = json!({"commands": [
+            {"command": "effect.remove", "params": {"index": 0}},
+            {"command": command, "params": {"effect": "path.outlineStroke", "defaultOnArt": "true"}}
+        ]});
+        let err = s.execute("command.batch", &batch).unwrap_err().to_string();
+        assert!(err.contains(command) && err.contains("`defaultOnArt` must be true or false"), "{err}");
+    }
+}
+
+/// An effect with `onArt` on that moves or is copied to a fill or stroke loses the option there, and
+/// moving it back leaves it off. The original of a copy keeps it.
+#[test]
+fn an_on_art_effect_moved_to_a_fill_or_stroke_loses_the_option() {
+    let (mut s, path) = session_with_rect();
+    run(&mut s, "effect.apply", json!({"ids": [path.0], "item": null, "effect": "stylize.scribble"}));
+    let to = |from: Option<usize>, item: Option<usize>, copy: bool| json!({"ids": [path.0], "from": 0, "fromItem": from, "to": 0, "toItem": item, "copy": copy});
+    run(&mut s, "effect.move", to(None, Some(0), true));
+    assert_eq!((on_art(&s, path, None, 0), on_art(&s, path, Some(0), 0)), (Some(true), None));
+
+    run(&mut s, "effect.move", to(None, Some(1), false));
+    assert!(fx(&s, path, None).is_empty());
+    assert_eq!(on_art(&s, path, Some(1), 0), None);
+    run(&mut s, "effect.move", to(Some(1), None, false));
+    assert_eq!((fx(&s, path, None), on_art(&s, path, None, 0)), (vec!["stylize.scribble".to_string()], None));
+
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(on_art(&s, path, None, 0), Some(true));
+}
+
+/// A group from a document whose effect has `onArt` on keeps it when its effects are reordered.
+#[test]
+fn reordering_effects_keeps_on_art() {
+    let (mut s, _) = session_with_rect();
+    let group = grouped_rect(&mut s);
+    for effect in ["stylize.scribble", "distort.twist"] {
+        run(&mut s, "effect.apply", json!({"ids": [group.0], "item": null, "effect": effect}));
+    }
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    doc.node_mut(group).unwrap().appearance.effects[0].params["onArt"] = json!(true);
+    run(&mut s, "effect.move", json!({"ids": [group.0], "from": 0, "fromItem": null, "to": 1}));
+    assert_eq!((fx(&s, group, None), on_art(&s, group, None, 1)), (vec!["distort.twist".to_string(), "stylize.scribble".to_string()], Some(true)));
+}
+
+/// A Scribble added to a path and a group at once, on what the path draws and on the group's outlines,
+/// is one row of the two: an aligned edit reorders, changes and removes it in both.
+#[test]
+fn an_effect_added_to_a_path_and_a_group_is_edited_in_both() {
+    let (mut s, path) = session_with_rect();
+    let group = grouped_rect(&mut s);
+    let ids = json!([path.0, group.0]);
+    for effect in ["stylize.scribble", "distort.twist"] {
+        run(&mut s, "effect.apply", json!({"ids": ids, "item": null, "effect": effect}));
+    }
+    run(&mut s, "effect.move", json!({"ids": ids, "from": 0, "fromItem": null, "to": 1, "aligned": true}));
+    for id in [path, group] {
+        assert_eq!(fx(&s, id, None), ["distort.twist", "stylize.scribble"]);
+    }
+    run(&mut s, "effect.setParams", json!({"ids": ids, "item": null, "index": 1, "params": {"spacing": 7}, "aligned": true}));
+    for (id, on) in [(path, Some(true)), (group, None)] {
+        assert_eq!((node(&s, id).appearance.effects[1].params["spacing"].as_f64(), on_art(&s, id, None, 1)), (Some(7.0), on));
+    }
+    run(&mut s, "effect.remove", json!({"ids": ids, "item": null, "index": 1, "aligned": true}));
+    for id in [path, group] {
+        assert_eq!(fx(&s, id, None), ["distort.twist"]);
+    }
+}
+
 #[test]
 fn invalid_effect_move_flags_leave_the_effects_alone() {
     let (mut s, id) = session_with_rect();

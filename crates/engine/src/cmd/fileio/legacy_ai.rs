@@ -627,9 +627,10 @@ fn put_back_templates(d: &mut Document, held: &Document, templates: &[NodeId], h
         let clips = into.clips();
         let children = into.children().map_or(&[][..], Vec::as_slice);
         // A rasterized container can occupy its place inside a clipping group.
-        let rest = up
-            .get(at + 1)
-            .and_then(|c| children.iter().position(|m| m.id == *c || (m.clips() && m.children().is_some_and(|ch| ch.len() == 2 && ch[1].id == *c))));
+        let rest = up.get(at + 1).and_then(|c| {
+            let holds = |m: &Node| m.children().is_some_and(|ch| ch.len() == 2) && m.children_over_clipping_path().nth(1).is_some_and(|n| n.id == *c);
+            children.iter().position(|m| m.id == *c || (m.clips() && holds(m)))
+        });
         // Expanding a clipping path that paints a stroke leaves the clipped art in one clipping group
         // below that stroke.
         let clipped = || {
@@ -651,8 +652,11 @@ fn put_back_templates(d: &mut Document, held: &Document, templates: &[NodeId], h
             let Some(n) = held.node(*container) else { return true };
             // The stroke of the clipping path that is above the clipping group is not in that group.
             let apart = i == at && clipped.is_some();
-            let stroke = || n.children().filter(|_| n.clips() && !apart).and_then(|ch| ch.first()).and_then(|c| c.clip_paint().stroke);
-            let mut members = n.children().into_iter().flatten().skip_while(|c| c.id != *inside).skip(1);
+            let clip = n.clipping_path();
+            let stroke = || clip.filter(|_| !apart).and_then(|c| c.clip_paint().stroke);
+            // The clipping path paints its fill under the art, wherever it is among the members.
+            let above = n.children().into_iter().flatten().skip_while(|c| c.id != *inside).skip(1);
+            let mut members = above.filter(|c| clip.is_none_or(|clip| clip.id != c.id));
             !(n.appearance.split_contents().1.iter().any(draws) && holds_shape(n))
                 && stroke().is_none_or(|s| adds_nothing(&s, false, false))
                 && members.all(|c| adds_nothing(c, false, shows_hidden))
@@ -660,7 +664,8 @@ fn put_back_templates(d: &mut Document, held: &Document, templates: &[NodeId], h
         let mut index = match (rest.or(clipped), on_top) {
             (Some(i), on_top) => i + usize::from(on_top),
             (None, true) => Node::guide_run_start(children),
-            (None, false) => usize::from(clips),
+            // Over a clipping path that lies at the bottom.
+            (None, false) => usize::from(into.clipping_path_index() == Some(0)),
         };
         while children.get(index).is_some_and(|c| put.contains(&c.id)) {
             index += 1;
@@ -742,7 +747,7 @@ fn holds_shape(n: &Node) -> bool {
 /// Whether `n` is a hidden object or holds one, leaving out template layers, clipping paths and the
 /// images made of containers (`made`), which hold no hidden art of their own.
 fn holds_hidden(n: &Node, made: &dyn Fn(&Node) -> bool) -> bool {
-    let mut members = n.children().into_iter().flatten().skip(usize::from(n.clips()));
+    let mut members = n.children_over_clipping_path().skip(usize::from(n.clips()));
     !n.is_template() && ((!n.visible && !made(n)) || members.any(|c| holds_hidden(c, made)))
 }
 
@@ -767,7 +772,7 @@ fn new_clips(d: &Document, held: &Document, up: &[NodeId], now: &[NodeId]) -> Op
             continue;
         }
         let parent = *container?;
-        let clip = held.node(parent).filter(|n| n.clips())?.children()?.first()?;
+        let clip = held.node(parent)?.clipping_path()?;
         let group = d.node(*id)?;
         let plain = matches!(group.kind, NodeKind::Group { clip: true, .. })
             && group.visible
@@ -781,7 +786,7 @@ fn new_clips(d: &Document, held: &Document, up: &[NodeId], now: &[NodeId]) -> Op
         }
         // Compared as paths, as the new group holds its region.
         let before = vectorcraft_render::effects::clip_region_path(clip).and_then(|c| vectorcraft_render::effects::clip_outline(&c));
-        let after = group.children()?.first().and_then(|c| vectorcraft_render::effects::clip_outline(c));
+        let after = group.clipping_path().and_then(|c| vectorcraft_render::effects::clip_outline(c));
         found.push(NewClip { group: *id, container: parent, changed: before.is_none() || before != after });
     }
     was.next().is_none().then_some(found)
@@ -790,7 +795,7 @@ fn new_clips(d: &Document, held: &Document, up: &[NodeId], now: &[NodeId]) -> Op
 /// Wraps a template in the original clipping region of `container`, if it clips.
 fn original_template_clip(d: &mut Document, held: &Document, container: NodeId, mut art: Node) -> Node {
     if let Some(n) = held.node(container).filter(|n| n.clips()) {
-        let region = n.children().and_then(|ch| ch.first()).and_then(|c| vectorcraft_render::effects::clip_outline(c));
+        let region = n.clipping_path().and_then(|c| vectorcraft_render::effects::clip_outline(c));
         if let Some((outline, rule)) = region.filter(|(outline, _)| !outline.elements().is_empty()) {
             let visible = art.visible;
             art = super::super::rasterfx::clip_group(d, PathData::from_bezpath(&outline), rule, art);
@@ -805,8 +810,8 @@ fn original_template_clip(d: &mut Document, held: &Document, container: NodeId, 
 
 /// Whether the container's clipping region changes when its appearance expands.
 fn clip_changed(d: &Document, held: &Document, id: NodeId) -> bool {
-    let before = held.node(id).filter(|n| n.clips()).and_then(Node::children).and_then(|ch| ch.first());
-    let after = d.node(id).and_then(Node::children).and_then(|ch| ch.first());
+    let before = held.node(id).and_then(Node::clipping_path);
+    let after = d.node(id).and_then(Node::clipping_path);
     match (before, after) {
         (Some(before), Some(after)) => {
             !Arc::ptr_eq(before, after) && vectorcraft_render::effects::clip_outline(before) != vectorcraft_render::effects::clip_outline(after)
@@ -818,8 +823,9 @@ fn clip_changed(d: &Document, held: &Document, id: NodeId) -> bool {
 /// Releases a clipping region, painting its background, fill and stroke once around the clipped runs.
 fn separate_changed_clip(d: &mut Document, id: NodeId, places: &HashSet<NodeId>) {
     let Some(mut container) = d.node(id).cloned() else { return };
+    let Some(clip_at) = container.clipping_path_index() else { return };
     let Some(children) = container.children_mut() else { return };
-    let clip = children.remove(0);
+    let clip = children.remove(clip_at);
     // An empty region hides the art it clips.
     let region = vectorcraft_render::effects::clip_region_path(&clip).filter(|p| p.path_data().is_some_and(|p| !p.is_empty()));
     let paint = clip.clip_paint();
@@ -850,9 +856,12 @@ fn separate_changed_clip(d: &mut Document, id: NodeId, places: &HashSet<NodeId>)
 
 /// Clips consecutive members together, keeping templates, their containers and ruler guides in place.
 fn clip_around_templates(d: &mut Document, container: &mut Node, clip: Option<&Node>, places: &HashSet<NodeId>) {
-    let start = usize::from(container.clips());
+    let clip_at = container.clipping_path_index();
     let Some(children) = container.children_mut() else { return };
-    let mut members = children.split_off(start.min(children.len())).into_iter().peekable();
+    let mut members = std::mem::take(children);
+    // A clipping path of its own goes under the runs, where a file has it.
+    children.extend(clip_at.filter(|at| *at < members.len()).map(|at| members.remove(at)));
+    let mut members = members.into_iter().peekable();
     let boundary = |n: &Node| places.contains(&n.id) || n.is_ruler_guide();
     while let Some(mut member) = members.next() {
         let place = boundary(&member);
@@ -1055,15 +1064,26 @@ fn flattened(src: &Document, at: usize, id: NodeId) -> Result<Option<Flat>> {
 }
 
 /// `n` without the nodes after the `last`th in paint order (`i` counts them, as
-/// [`Document::walk`] does); `None` when `n` itself comes after it.
+/// [`Document::walk`] does); `None` when `n` itself comes after it. A clip group or clipping layer
+/// keeps its clipping path wherever it is among its members (on top, as Make Clipping Mask leaves
+/// it): it clips what is kept, and its fill is painted under it.
 fn up_to(n: &Node, last: usize, i: &mut usize) -> Option<Node> {
     if *i > last {
         return None;
     }
     *i += 1;
     let mut n = n.clone();
+    let clip = n.clipping_path_index();
     if let Some(ch) = n.children_mut() {
-        let kept: Vec<Arc<Node>> = ch.iter().filter_map(|c| up_to(c, last, i)).map(Arc::new).collect();
+        let kept: Vec<Arc<Node>> = ch
+            .iter()
+            .enumerate()
+            .filter_map(|(k, c)| match up_to(c, last, i) {
+                Some(c) => Some(Arc::new(c)),
+                None if Some(k) == clip => Some(c.clone()),
+                None => None,
+            })
+            .collect();
         *ch = kept;
     }
     Some(n)

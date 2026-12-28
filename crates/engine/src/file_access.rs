@@ -9,13 +9,13 @@ pub use vectorcraft_engine_base::file_access::{
     Access, AutomationRoots, ScopeHandle, check_read, check_write, confine, confine_process, current, unconfined, written_elsewhere,
 };
 pub(crate) use vectorcraft_engine_base::file_access::{
-    LinkedFiles, ScriptGate, app_folder_read, check_write_unrecorded, finish_recording_writes, in_script_command, is_device_name, resolve,
-    start_recording_writes, with_script_gate, with_write_guard,
+    LinkedFiles, ScriptGate, app_folder_read, check_write_unguarded, check_write_unrecorded, finish_recording_writes, in_script_command,
+    is_device_name, resolve, start_recording_writes, with_script_gate, with_write_guard,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use vectorcraft_engine_base::file_access::{
-    WriteGuard, WriteRecord, check_write_unguarded, forget_overwritten, is_writing_again, note_contents, note_written, same_folder, same_path,
-    with_write_record, with_written_contents, writes_checked, writing_again, wrote_contents,
+    WriteGuard, WriteRecord, forget_overwritten, is_writing_again, note_contents, note_written, same_folder, same_path, with_write_record,
+    with_written_contents, writes_checked, writing_again, wrote_contents,
 };
 #[cfg(any(unix, windows))]
 pub(crate) use vectorcraft_engine_base::file_access::{check_read_real, check_read_unnamed};

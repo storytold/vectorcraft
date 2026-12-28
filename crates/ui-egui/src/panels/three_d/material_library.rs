@@ -8,14 +8,15 @@ use craft::ui::buttons::Button;
 use craft::ui::contract::{ActivateOn, Bind, Entry, Props as _, SelectMode, Show as _, ShowCollection as _, ShowContainer as _, Trigger, clicked};
 use craft::ui::display::{Shade, Text};
 use craft::ui::layout_components::Row;
-use craft::ui::list::ThumbAspect;
+use craft::ui::list::{ThumbAspect, ThumbPoints, ThumbSize};
 use craft::ui::menu::Menu;
 use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, Param, ParamKind, ParamRows};
 use craft::ui::primitives::textures::{
     LoadFailure, LoadedPicture, Priority, Revision, ThumbPaint, ThumbRender, ThumbRequest, ThumbSource, ThumbnailOptions, Thumbnails,
 };
+use craft::ui::runtime::env::Env;
 use craft::ui::text::TextField;
-use craft::ui::tile_grid::{Tile, TileGrid};
+use craft::ui::tile_grid::{ColumnRule, Tile, TileGrid};
 use craft::ui::value_drag::SliderScale;
 use egui::{Color32, Ui};
 use serde_json::{Value, json};
@@ -23,6 +24,12 @@ use vectorcraft_doc::{MaterialMapRole as Role, MaterialPreset, SurfaceMaterial};
 
 use crate::VectorcraftApp;
 use crate::file_asks::{self, Owner};
+
+/// The size that sets how many material tiles stand beside each other: one and a half times the theme's large thumbnail.
+/// The tiles that fit at this size share the panel's width.
+pub(super) fn tile_size(ui: &Ui) -> ThumbSize {
+    ThumbSize::Custom(ThumbPoints::new((Env::of(ui).tokens.size.thumb.lg * 1.5).round() as u16))
+}
 
 #[derive(Default)]
 pub(super) struct Model {
@@ -342,6 +349,7 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         .with_text(|(_, preset)| Cow::Borrowed(preset.name.as_str()));
     let mut selection = app.three_d.library.selected.clone().map_or_else(Selection::default, Selection::single);
     let grid = TileGrid::new(tl!("Materials")).select(SelectMode::Single).activate(ActivateOn::Click).max_rows(3);
+    let grid = grid.column_rule(ColumnRule::FillRow).thumb_size(tile_size(ui));
     let _ = grid.selection(Bind::bound(&mut selection)).show_items(ui, &source, &mut |key, _| {
         let Some((_, preset)) = presets.iter().find(|(builtin, preset)| *builtin == key.0 && preset.name == key.1) else {
             return Tile::new(key.1.clone());

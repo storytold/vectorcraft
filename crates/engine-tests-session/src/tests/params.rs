@@ -1,6 +1,6 @@
 //! The params descriptions name the keys their commands accept (#1442).
 
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::cmd::params::{UNCHECKED, check_effect_params, check_keys, check_params, doc_keys};
 use crate::{EngineError, Session, command_specs, find_command};
@@ -821,6 +821,7 @@ fn effect_commands_refuse_an_undefaulted_parameter_of_the_wrong_type() {
     for (id, params, why) in [
         ("effect.apply", apply("path.outlineStroke", json!({"width": "10 pt"})), "`width` must be a number"),
         ("appearance.addEffect", apply("blur.gaussian", json!({"linear": 1})), "`linear` must be true or false"),
+        ("effect.apply", apply("convertToShape.ellipse", json!({"onArt": 1})), "`onArt` must be true or false"),
         ("effect.apply", apply("threeD.revolve", json!({"perspective": "50"})), "`perspective` must be a number"),
     ] {
         let e = s.execute(id, &params).unwrap_err().to_string();
@@ -845,6 +846,97 @@ fn effect_commands_refuse_an_undefaulted_parameter_of_the_wrong_type() {
     s.replay("effect.setParams", &json!({"index": 0, "params": {"retired": "x", "width": "10 pt"}})).unwrap();
     let st = s.doc().unwrap();
     assert_eq!(st.doc.layers[0].children().unwrap()[0].appearance.effects[0].params["width"], json!("10 pt"));
+}
+
+#[test]
+fn on_art_effects_require_a_whole_path() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({})).unwrap();
+    let path = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 50, "height": 40})).unwrap()["id"].as_u64().unwrap();
+    let group = s.execute("object.group", &json!({"ids": [path]})).unwrap()["id"].as_u64().unwrap();
+    let state = |s: &Session| {
+        let st = s.doc().unwrap();
+        (st.history.undo.len(), st.doc.clone())
+    };
+    let why = "`onArt` requires an effect on a whole path or compound path";
+    for (id, item) in [(group, Value::Null), (path, json!(0))] {
+        let before = state(&s);
+        let on = json!({"onArt": true});
+        let apply = |params: Value| json!({"id": id, "item": item, "effect": "stylize.scribble", "params": params});
+        let e = s.execute("effect.apply", &apply(on.clone())).unwrap_err().to_string();
+        assert!(e.contains(why), "{e}");
+        assert_eq!(state(&s), before);
+
+        s.execute("effect.apply", &apply(json!({}))).unwrap();
+        let applied = state(&s);
+        let e = s.execute("effect.setParams", &json!({"id": id, "item": item, "index": 0, "params": on})).unwrap_err().to_string();
+        assert!(e.contains(why), "{e}");
+        assert_eq!(state(&s), applied);
+    }
+}
+
+#[test]
+fn on_art_effects_refuse_guides_and_clipping_paths() {
+    use vectorcraft_doc::{NodeId, NodeKind};
+
+    for (is_guide, is_clip) in [(true, false), (false, true)] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({})).unwrap();
+        let id = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 50, "height": 40})).unwrap()["id"].as_u64().unwrap();
+        s.edit("Set path flags", |d, _| {
+            let NodeKind::Path { guide, clipping, .. } = &mut d.node_mut(NodeId(id)).unwrap().kind else { panic!("a path") };
+            *guide = is_guide;
+            *clipping = is_clip;
+            Ok(())
+        })
+        .unwrap();
+        let apply = |params| json!({"id": id, "item": null, "effect": "stylize.scribble", "params": params});
+        let on = json!({"onArt": true});
+        let why = "`onArt` requires an effect on a whole path or compound path";
+        let e = s.execute("effect.apply", &apply(on.clone())).unwrap_err().to_string();
+        assert!(e.contains(why), "{e}");
+
+        s.execute("effect.apply", &apply(json!({}))).unwrap();
+        let e = s.execute("effect.setParams", &json!({"id": id, "item": null, "index": 0, "params": on})).unwrap_err().to_string();
+        assert!(e.contains(why), "{e}");
+    }
+}
+
+/// A compound path takes `onArt`, and not while it is a clipping path: one marked apart from its
+/// kind, or the first member of a clip group without a mark, as a file keeps it.
+#[test]
+fn on_art_effects_refuse_a_compound_clipping_path() {
+    use vectorcraft_doc::{NodeId, NodeKind};
+
+    for marked in [true, false] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({})).unwrap();
+        let [a, b] = [10, 100].map(|x| {
+            let rect = json!({"x": x, "y": 10, "width": 50, "height": 40});
+            s.execute("shape.rectangle", &rect).unwrap()["id"].as_u64().unwrap()
+        });
+        s.execute("select.set", &json!({"ids": [a, b]})).unwrap();
+        let id = s.execute("object.compoundPath.make", &json!({})).unwrap()["id"].as_u64().unwrap();
+        let art = s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 90, "height": 20})).unwrap()["id"].as_u64().unwrap();
+        let group = s.execute("object.group", &json!({"ids": [id, art]})).unwrap()["id"].as_u64().unwrap();
+        let apply = json!({"id": id, "item": null, "effect": "stylize.scribble", "params": {"onArt": true}});
+        let set = json!({"id": id, "item": null, "index": 0, "params": {"onArt": true}});
+        s.execute("effect.apply", &apply).unwrap();
+        s.edit("Clip the group", |d, _| {
+            d.node_mut(NodeId(id)).unwrap().set_clipping_path(marked);
+            let NodeKind::Group { clip, .. } = &mut d.node_mut(NodeId(group)).unwrap().kind else { panic!("a group") };
+            *clip = true;
+            Ok(())
+        })
+        .unwrap();
+        let before = s.doc().unwrap().doc.clone();
+        assert_eq!(before.node(NodeId(group)).unwrap().clipping_path().map(|path| path.id), Some(NodeId(id)));
+        for (command, params) in [("effect.apply", apply), ("effect.setParams", set)] {
+            let e = s.execute(command, &params).unwrap_err().to_string();
+            assert!(e.contains("`onArt` requires an effect on a whole path or compound path"), "{command}: {e}");
+            assert_eq!(s.doc().unwrap().doc, before, "{command}");
+        }
+    }
 }
 
 /// The Transform effect (`distort.transform`) is held to its params description: `effect.apply`

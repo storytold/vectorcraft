@@ -27,7 +27,18 @@ pub(super) fn whole_character_widths(glyphs: &mut [SGlyph], unit: f64) {
         // The cluster's last glyph carries the manual kerning and the Insert Aki in its advance.
         let (adv, shift) = cluster.last().map_or((0.0, 0.0), |g| (g.adv - g.aki, g.kern_shift - g.aki_shift));
         let rounded_shift = Some(whole(adv) - whole(adv - shift)).filter(|s| s.is_finite()).unwrap_or(shift);
+        // Recenter the rotated cluster and account for each rounded pen position.
+        let extra = |g: &SGlyph| whole(g.adv - g.aki) - (g.adv - g.aki);
+        let center = if cluster.first().is_some_and(|g| g.turn.is_some()) { cluster.iter().map(extra).sum::<f64>() * 0.5 } else { 0.0 };
+        let mut moved = 0.0;
         for g in cluster {
+            if let Some(mut t) = g.turn {
+                let delta = extra(g);
+                t.cell += center - moved;
+                t.width += delta;
+                g.turn = Some(t);
+                moved += delta;
+            }
             // The space before the character and the space after it are each rounded.
             let aki_shift = points(g.aki_shift);
             let aki = if g.aki == 0.0 { 0.0 } else { aki_shift + points(g.aki - g.aki_shift) };
@@ -337,6 +348,18 @@ pub(super) fn glyph_em(g: &SGlyph) -> f64 {
 /// largest characters only when its run's size is, and moves with the text of its run (its art
 /// stays centred on that text's cap height).
 pub(super) fn align_shift(g: &SGlyph, a: vectorcraft_doc::CharAlign, line_em: f64, vertical: bool) -> f64 {
+    em_shift(g, align_share(g, a, vertical), line_em)
+}
+
+/// How far up a glyph `g` that moves `share` ([`align_share`]) of the difference goes on a line whose
+/// largest em is `line_em`.
+pub(super) fn em_shift(g: &SGlyph, share: f64, line_em: f64) -> f64 {
+    if share == 0.0 { 0.0 } else { share * (line_em - glyph_em(g)).max(0.0) }
+}
+
+/// The part of the difference between the line's largest em and its own that Character Alignment `a`
+/// moves glyph `g` up by ([`align_shift`]).
+pub(super) fn align_share(g: &SGlyph, a: vectorcraft_doc::CharAlign, vertical: bool) -> f64 {
     use vectorcraft_doc::CharAlign;
     let icf = || g.face.icf_margins();
     let k = match a {
@@ -347,7 +370,7 @@ pub(super) fn align_shift(g: &SGlyph, a: vectorcraft_doc::CharAlign, line_em: f6
         CharAlign::IcfTop => 0.5 - if vertical { icf().right } else { icf().top },
         CharAlign::IcfBottom => -0.5 + if vertical { icf().left } else { icf().bottom },
     };
-    (g.face.ideographic_centre() + k) * (line_em - glyph_em(g)).max(0.0)
+    g.face.ideographic_centre() + k
 }
 
 /// The length an upright glyph takes down the column before tracking and justification: its

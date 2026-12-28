@@ -305,7 +305,7 @@ fn save_dialog_writes_user_libraries_that_the_window_menu_lists() {
     let user_items = |app: &VectorcraftApp| -> Vec<(String, String)> {
         crate::menus::menu_entries(app)
             .into_iter()
-            .filter(|e| e.path == ["Window", "Swatch Libraries", "User Defined"])
+            .filter(|e| e.path == ["Window", "Artwork Libraries", "Swatch Libraries", "User Defined"])
             .map(|e| (e.label, e.command.unwrap_or_default()))
             .collect()
     };

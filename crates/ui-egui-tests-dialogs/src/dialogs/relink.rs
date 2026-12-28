@@ -352,6 +352,29 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[test]
+    fn different_files_found_from_one_stored_path_get_separate_rows() {
+        let (mut app, dir) = setup("found-per-relative", &[]);
+        let [a, b] = ["a/x.png", "b/x.png"].map(|relative| {
+            let path = dir.join(relative);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, png([200, 0, 0])).unwrap();
+            let id = place(&mut app, &path);
+            let doc = std::sync::Arc::make_mut(&mut app.session.active_mut().unwrap().doc);
+            let Some(vectorcraft_doc::NodeKind::Image(im)) = doc.node_mut(vectorcraft_doc::NodeId(id)).map(|n| &mut n.kind) else {
+                panic!("expected a linked image");
+            };
+            let link = im.link.as_mut().unwrap();
+            link.path = r"\\192.0.2.1\share\x.png".into();
+            link.relative = Some(relative.into());
+            id
+        });
+        app.session.active_mut().unwrap().path = Some(dir.join("doc.vectorcraft").to_string_lossy().into_owned());
+        app.run("ui.relinkDialog", json!({"ids": [a, b]})).unwrap();
+        assert_eq!(fields(&app)["links"], json!([{"name": "x.png", "ids": [a]}, {"name": "x.png", "ids": [b]}]));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// Objects showing different content of one file share its row, so Each Link Separately asks
     /// for that file once.
     #[test]

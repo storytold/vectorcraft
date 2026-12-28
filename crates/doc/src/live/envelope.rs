@@ -105,6 +105,11 @@ pub struct EnvelopeOptions {
     /// have none. Leaving Edit Contents measures them again when the strokes reach differently.
     #[serde(skip_serializing_if = "crate::skip::is_default")]
     pub bounds_margin: [f32; 4],
+    /// With Distort Appearance, the strokes of paths paint along the distorted paths at their own
+    /// weight, as type's do, and geometry effects still bend. The `.ai` reader sets it for an
+    /// envelope whose file draws its strokes so. New envelopes have it off.
+    #[serde(skip_serializing_if = "crate::skip::is_default")]
+    pub keep_stroke_weight: bool,
 }
 
 impl Default for EnvelopeOptions {
@@ -116,6 +121,7 @@ impl Default for EnvelopeOptions {
             distort_linear_gradients: false,
             distort_pattern_fills: false,
             bounds_margin: [0.0; 4],
+            keep_stroke_weight: false,
         }
     }
 }
@@ -129,6 +135,7 @@ impl EnvelopeOptions {
         distort_linear_gradients: false,
         distort_pattern_fills: false,
         bounds_margin: [0.0; 4],
+        keep_stroke_weight: false,
     };
     /// Do gradients bend with the art?
     pub fn gradients(&self) -> bool {
@@ -380,8 +387,8 @@ fn type_ink(n: &Arc<Node>, t: &crate::TextObject, m: Affine, projection: Option<
 fn find_type(n: &Node, typed: &mut std::collections::HashSet<usize>) -> bool {
     let holds = match &n.kind {
         NodeKind::Text(_) => true,
-        NodeKind::Layer { children, clip, .. } | NodeKind::Group { children, clip } => {
-            let by_shapes = children.first().filter(|c| *clip && !c.clips_by_overlap() && !c.extras().clip_pieces);
+        NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } => {
+            let by_shapes = n.clipping_path().filter(|c| !c.clips_by_overlap() && !c.extras().clip_pieces);
             let in_part = by_shapes.is_some_and(|c| c.holds_clip_in_part());
             children.iter().fold(in_part, |holds, c| find_type(c, typed) | holds)
         }

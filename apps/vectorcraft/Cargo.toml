@@ -51,6 +51,9 @@ craft = { workspace = true, features = [
     "platform-clipboard-system",
     "suite-account",
 ] }
+# The tokens that a second launch and the running app greet each other with (src/single_instance.rs).
+# MIT OR Apache-2.0, already in Cargo.lock.
+getrandom = "0.4"
 # The system's Pictures folder, for generated pictures (src/host_services.rs). MIT OR Apache-2.0, already in
 # Cargo.lock.
 dirs = "7"

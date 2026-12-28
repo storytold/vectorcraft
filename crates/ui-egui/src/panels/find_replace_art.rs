@@ -1236,7 +1236,29 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         }
     });
 
-    if do_highlight {
+    apply_actions(
+        app,
+        PanelAction { doc_uid, doc_revision, active_artboard, matches_nothing, highlight: do_highlight, select: do_select, replace: do_replace },
+        matched_ids,
+    );
+
+    if let Some((tone, msg)) = app.ui.find_replace_art_panel.status.clone() {
+        Notice::new(tone, msg).layout(NoticeLayout::Inline).announce(Politeness::Polite).show(ui);
+    }
+}
+
+struct PanelAction {
+    doc_uid: u64,
+    doc_revision: u64,
+    active_artboard: usize,
+    matches_nothing: bool,
+    highlight: bool,
+    select: bool,
+    replace: bool,
+}
+
+fn apply_actions(app: &mut VectorcraftApp, act: PanelAction, matched_ids: Vec<u64>) {
+    if act.highlight {
         let panel = &mut app.ui.find_replace_art_panel;
         if panel.highlight_active {
             panel.highlight_active = false;
@@ -1247,8 +1269,8 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         } else {
             let n = matched_ids.len();
             panel.highlight_active = true;
-            panel.highlighted_doc = Some(doc_uid);
-            panel.highlighted_revision = doc_revision;
+            panel.highlighted_doc = Some(act.doc_uid);
+            panel.highlighted_revision = act.doc_revision;
             panel.highlighted_ids = matched_ids;
             let msg = if n > HIGHLIGHT_LIMIT {
                 format!("Highlighted first {HIGHLIGHT_LIMIT} of {n} object(s).")
@@ -1259,11 +1281,11 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         }
     }
 
-    if do_select {
-        if matches_nothing {
+    if act.select {
+        if act.matches_nothing {
             app.ui.find_replace_art_panel.status = Some((Tone::Neutral, tl!("Selected 0 object(s).").to_string()));
         } else {
-            let mut params = app.ui.find_replace_art_panel.filter_params(active_artboard);
+            let mut params = app.ui.find_replace_art_panel.filter_params(act.active_artboard);
             if let Some(m) = params.as_object_mut() {
                 m.insert("mode".into(), json!("replace"));
             }
@@ -1279,8 +1301,8 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         }
     }
 
-    if do_replace {
-        let params = app.ui.find_replace_art_panel.replace_params(active_artboard);
+    if act.replace {
+        let params = app.ui.find_replace_art_panel.replace_params(act.active_artboard);
         match app.run("art.replace", params) {
             Ok(v) => {
                 let changed = v["changed"].as_u64().unwrap_or(0);
@@ -1297,10 +1319,6 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                 app.ui.find_replace_art_panel.status = Some((Tone::Bad, err));
             }
         }
-    }
-
-    if let Some((tone, msg)) = app.ui.find_replace_art_panel.status.clone() {
-        Notice::new(tone, msg).layout(NoticeLayout::Inline).announce(Politeness::Polite).show(ui);
     }
 }
 

@@ -15,6 +15,8 @@ use craft::automation::{ControlRequest, Reply};
 use super::picks::{answer_dialog, open_dialogs};
 use crate::{Services, VectorcraftApp};
 
+mod path_roots;
+
 include!("../../../ui-egui/src/tests/support/tests/automation.rs");
 
 /// The fields of the top dialog in a `ui.inspect` result's `dialogs` (the top one last).
@@ -1413,4 +1415,50 @@ fn automation_cannot_hand_files_or_urls_to_other_apps() {
     assert_eq!(urls(&mut app), ["https://example.com/a"]);
     assert_eq!(opened.borrow().len(), 1);
     let _ = std::fs::remove_dir_all(base);
+}
+
+/// Each UI command that shows a file in the file manager or opens it in its app hands over the file the app found, never
+/// the stored path of a link that is not followed, and only for a person: a control request hands over nothing.
+#[test]
+fn commands_show_and_open_the_file_found_and_only_for_a_person() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let dir = vectorcraft_testkit::TempDir::new("handed-files");
+    let found = dir.join("linked.png");
+    image::RgbaImage::from_pixel(4, 4, image::Rgba([0, 0, 0, 255])).save(&found).unwrap();
+    let package = dir.join("package");
+    std::fs::create_dir(&package).unwrap();
+    let handed: Rc<RefCell<Vec<(&str, PathBuf)>>> = Rc::default();
+    let service = |name: &'static str| {
+        let handed = handed.clone();
+        Some(Box::new(move |path: &str| {
+            handed.borrow_mut().push((name, path.into()));
+            Ok(())
+        }) as Box<dyn FnMut(&str) -> Result<(), String>>)
+    };
+    let services = Services { reveal: service("reveal"), open_file: service("open"), ..Default::default() };
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), services).with_control(rx));
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    let image = app.run("file.place", json!({"path": s(found.clone())})).unwrap()["ids"][0].as_u64().unwrap();
+    let document = dir.join("doc.vectorcraft");
+    let state = app.session.doc_mut().unwrap();
+    state.path = Some(s(document.clone()));
+    let node = std::sync::Arc::make_mut(&mut state.doc).node_mut(vectorcraft_doc::NodeId(image)).unwrap();
+    let vectorcraft_doc::NodeKind::Image(placed) = &mut node.kind else { panic!("not an image") };
+    placed.link = Some(vectorcraft_doc::LinkInfo::new(r"\\192.0.2.1\share\linked.png"));
+
+    for (command, params, service, path) in [
+        ("file.reveal", json!({}), "reveal", document),
+        ("links.reveal", json!({"id": image}), "reveal", found.clone()),
+        ("links.editOriginal", json!({"id": image}), "open", found),
+        ("file.showPackage", json!({"folder": s(package.clone())}), "open", package),
+    ] {
+        let refused = request(&mut app, &tx, "engine.execute", json!({"command": command, "params": params}));
+        assert!(refused["error"].as_str().is_some_and(|e| e.contains("only the person at the keyboard")), "{command}: {refused}");
+        assert!(handed.borrow().is_empty(), "{command}: a control request opens nothing");
+        app.run(command, params).unwrap();
+        assert_eq!(handed.take(), [(service, path)], "{command}");
+    }
 }

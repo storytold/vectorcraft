@@ -212,6 +212,22 @@ fn only_3d_assets_turn_the_picture_settings_off() {
     assert_eq!(opened, [field_folder, json!(false), json!(true)]);
 }
 
+/// With More Options on, Folders, Preset and Start at are off while 3D assets alone are checked.
+#[test]
+fn only_3d_assets_turn_the_extended_picture_settings_off() {
+    use craft::ui::contract::Role;
+    let (mut app, _, [solid, flat]) = solid_and_flat(false, "usda");
+    app.run("prefs.set", json!({"key": "exportForScreensExtended", "value": true})).unwrap();
+    let mut panel = assets_tab_panel(app);
+    for (assets, on) in [(json!([solid, flat]), true), (json!([solid]), false), (json!([flat]), true)] {
+        set(&mut panel.app(), "assets", assets.clone());
+        panel.frame();
+        for (name, role) in [("Folders:", Role::COMBO_BOX), ("Preset:", Role::COMBO_BOX), ("Start at:", Role::SPIN_BUTTON)] {
+            assert_eq!(panel.enabled_role(name, role), on, "{name} with {assets} checked");
+        }
+    }
+}
+
 /// The web downloads the mesh file and the picture, each as itself.
 #[test]
 fn the_web_downloads_meshes_and_pictures() {

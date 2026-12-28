@@ -57,20 +57,25 @@ use std::sync::Arc;
 use vectorcraft_ui_dialogs::script_run::close_question;
 pub(crate) use vectorcraft_ui_dialogs::script_run::{CloseQuestion, forget, with_host};
 
+use craft::behavior::ColumnWidth;
 use craft::color_ui::ui::ColorPickerDialog;
 use craft::host::{PickRequest, Picked};
 use craft::keymap::Key;
+use craft::text::segment::{Options, emergency_breaks, line_breaks};
 use craft::theme::variant::Tone;
 use craft::ui::buttons::Button;
-use craft::ui::contract::{Bind, Outcome as _, Props as _, Scroll, Show as _, ShowContainer as _};
+use craft::ui::contract::{Bind, Gap, Outcome as _, Props as _, Scroll, Show as _, ShowContainer as _};
 use craft::ui::dialog::{
     DialogHost, DialogId, DialogResult, DialogStack, FieldRefusal, HeldOk, Prompt, PromptAnswer, PromptChoice, StackDialog, StandardPrompt, dialog_id,
 };
 use craft::ui::display::Text;
-use craft::ui::layout_components::Stack;
+use craft::ui::layout::CellAlign;
+use craft::ui::layout_components::{Grid, Stack};
+use craft::ui::runtime::env::Env;
 use craft::ui::runtime::keys;
 use craft::ui::runtime::windows::WindowHost;
 use craft::ui::sections::{DialogRole, FooterButton};
+use craft::ui::style::{Span, StyleCx, TypeRole};
 use craft::ui::text::TextField;
 use egui::Ui;
 use serde_json::{Value, json};
@@ -466,7 +471,15 @@ impl StackDialog for ScriptFiles {
             if Button::new(tl!("Choose…")).show(ui).response().clicked() {
                 *choose = true;
             }
-            let rows = |ui: &mut Ui| paths.iter().for_each(|path| drop(Text::new(shown_text(path, false)).show(ui)));
+            let rows = |ui: &mut Ui| {
+                let width = ui.available_width();
+                let env = Env::of(ui);
+                let ctx = ui.ctx().clone();
+                let style = StyleCx::of_env(&ctx, &env);
+                for path in paths {
+                    name_text(path, width, &style).show(ui);
+                }
+            };
             if paths.len() > 1 {
                 Stack::new()
                     .label(tl!("Picked files"))
@@ -1091,6 +1104,70 @@ pub(crate) struct PrintAnswer {
     pub(crate) print: bool,
 }
 
+/// The most width of the print question's list, in control heights.
+const PRINT_LIST: f32 = 22.0;
+
+/// The width of the print question's Pages column, in control heights.
+const PAGES_COLUMN: f32 = 2.5;
+
+/// Document and Printer share the space left by the Pages column and the two gaps.
+fn print_columns(ui: &Ui) -> [f32; 3] {
+    let control = Env::of(ui).tokens.size.control.md;
+    let room = ui.available_width().min(PRINT_LIST * control);
+    let gaps = 2.0 * Gap::Row.points(ui);
+    let cells = (room - gaps).max(0.0);
+    let pages = (PAGES_COLUMN * control).min(cells / 3.0);
+    let name = (cells - pages) / 2.0;
+    [name, name, pages]
+}
+
+/// Text fitted to `width` with the original name exposed to assistive technology.
+fn name_text(name: &str, width: f32, style: &StyleCx<'_>) -> Text {
+    let name = shown_text(name, false);
+    let wrapped = wrap_name(&name, width, |word| style.text_width(TypeRole::Body, word));
+    if wrapped == name { Text::new(name) } else { Text::styled(vec![Span::new(wrapped)]).label(name) }
+}
+
+/// Explicit breaks inside overlong words make Text measure all the lines it will paint. A line ends at its last
+/// line-break opportunity, and between two grapheme clusters where it has none.
+fn wrap_name(name: &str, width: f32, measure: impl Fn(&str) -> f32) -> String {
+    let mut wrapped = String::with_capacity(name.len());
+    for part in name.split_inclusive(char::is_whitespace) {
+        let word = part.trim_end_matches(char::is_whitespace);
+        let mut start = 0;
+        if !word.is_empty() && measure(word) > width {
+            let mut breaks = emergency_breaks(word, 0..word.len());
+            breaks.push(word.len());
+            let mut ends = breaks.as_slice();
+            let lines = line_breaks(word, &Options::default());
+            while !ends.is_empty() {
+                let fits = |&end: &usize| measure(&word[start..end]) <= width;
+                // Doubling the probe bounds the search without measuring distant prefixes on short lines.
+                let mut probe = 1;
+                while probe < ends.len() && fits(&ends[probe - 1]) {
+                    probe *= 2;
+                }
+                let lower = probe / 2;
+                let count = (lower + ends[lower..probe.min(ends.len())].partition_point(fits)).max(1);
+                let mut end = ends[count - 1];
+                if count < ends.len()
+                    && let Some(before) = lines[..lines.partition_point(|line| line.offset <= end)].last().filter(|line| line.offset > start)
+                {
+                    end = before.offset;
+                }
+                ends = &ends[ends.partition_point(|&at| at <= end)..];
+                if !ends.is_empty() {
+                    wrapped.push_str(&word[start..end]);
+                    wrapped.push('\n');
+                    start = end;
+                }
+            }
+        }
+        wrapped.push_str(&part[start..]);
+    }
+    wrapped
+}
+
 /// The question before the jobs a script prepared for a printer are sent. It lists the jobs as they
 /// were when it opened, so no field of the dialog changes what the person reads.
 pub(crate) struct ScriptPrint {
@@ -1141,16 +1218,18 @@ impl StackDialog for ScriptPrint {
                 .answers(buttons)
                 .extras(move |ui| {
                     egui::ScrollArea::vertical().id_salt("script-print-jobs").max_height(200.0).show(ui, |ui| {
-                        egui::Grid::new("script-print-jobs").num_columns(3).spacing([16.0, 4.0]).show(ui, |ui| {
+                        let widths = print_columns(ui);
+                        Grid::of_columns(widths.map(ColumnWidth::Fixed).to_vec()).gap(Gap::Row).cells(CellAlign::Top).show(ui, |ui, _| {
+                            let env = Env::of(ui);
+                            let ctx = ui.ctx().clone();
+                            let style = StyleCx::of_env(&ctx, &env);
                             for head in [tl!("Document"), tl!("Printer"), tl!("Pages")] {
                                 Text::new(head).show(ui);
                             }
-                            ui.end_row();
                             for job in jobs {
-                                Text::new(shown_text(&job.document, false)).show(ui);
-                                Text::new(shown_text(&job.printer, false)).show(ui);
+                                name_text(&job.document, widths[0], &style).show(ui);
+                                name_text(&job.printer, widths[1], &style).show(ui);
                                 Text::new(job.pages.to_string()).show(ui);
-                                ui.end_row();
                             }
                         });
                     });
@@ -1235,6 +1314,32 @@ mod tests {
             profiles: (None, None),
             picker_document: None,
         }
+    }
+
+    #[test]
+    fn only_overlong_words_break_and_clusters_stay_whole() {
+        for (name, width, wrapped) in [
+            ("Autumn_cover.vcraft", 19.0, "Autumn_cover.vcraft"),
+            ("Autumn cover", 6.0, "Autumn cover"),
+            ("المطبوعات", 9.0, "المطبوعات"),
+            ("Short abcdefghij end", 5.0, "Short abcde\nfghij end"),
+            ("abe\u{301}cd", 3.0, "ab\ne\u{301}c\nd"),
+            ("a\u{0915}\u{094D}\u{0937}b", 3.0, "a\n\u{0915}\u{094D}\u{0937}\nb"),
+            ("e\u{301}x", 1.0, "e\u{301}\nx"),
+            ("日本語。印刷", 3.0, "日本\n語。印\n刷"),
+            ("", 3.0, ""),
+        ] {
+            assert_eq!(wrap_name(name, width, |word| word.chars().count() as f32), wrapped, "{name}");
+        }
+
+        let invisible = "\u{200b}".repeat(4096);
+        let measurements = std::cell::Cell::new(0);
+        let wrapped = wrap_name(&format!("a{invisible}b"), 1.0, |word| {
+            measurements.set(measurements.get() + 1);
+            word.chars().filter(|&ch| ch != '\u{200b}').count() as f32
+        });
+        assert_eq!(wrapped, format!("a{invisible}\nb"));
+        assert!(measurements.get() < 64, "{} width measurements", measurements.get());
     }
 
     /// A refused batch leaves each of the script dialogs without an answer.

@@ -531,9 +531,9 @@ fn container_fields_changed(a: &Node, b: &Node) -> bool {
     }
     match (kind, &b.kind) {
         (
-            NodeKind::Layer { color, template, printable, children: _, clip, preview, dim_images },
-            NodeKind::Layer { color: c, template: t, printable: p, children: _, clip: cl, preview: pr, dim_images: d },
-        ) => (color, template, printable, clip, preview, dim_images) != (c, t, p, cl, pr, d),
+            NodeKind::Layer { color, template, printable, children: _, clip, preview, dim_images, dim_all_art },
+            NodeKind::Layer { color: c, template: t, printable: p, children: _, clip: cl, preview: pr, dim_images: d, dim_all_art: da },
+        ) => (color, template, printable, clip, preview, dim_images, dim_all_art) != (c, t, p, cl, pr, d, da),
         (NodeKind::Group { children: _, clip: a }, NodeKind::Group { children: _, clip: b }) => a != b,
         (NodeKind::Compound { children: _, rule: a }, NodeKind::Compound { children: _, rule: b }) => a != b,
         (NodeKind::Blend { children: _, spec: a }, NodeKind::Blend { children: _, spec: b }) => a != b,

@@ -17,7 +17,7 @@ use skrifa::MetadataProvider;
 use skrifa::instance::Size;
 use vectorcraft_doc::color::Color;
 use vectorcraft_doc::text::{INLINE_CHAR, MAX_AKI, MAX_TSUME};
-use vectorcraft_doc::{CharStyle, Digits, InlineArt, TextRun};
+use vectorcraft_doc::{CharStyle, Digits, InlineArt, OpticalSpacing, SourceSpacing, TextRun};
 
 use crate::features::{OtFeatures, ligatures_suppressed_by};
 use crate::fontdb::{FontDb, FontFace};
@@ -45,14 +45,15 @@ pub(crate) struct SGlyph {
     /// to the cluster's rounded advance. Left to right and in vertical type: the space before a
     /// line's first character ([`CharStyle::kerning_before`]), which moves it along the line the
     /// same way. Insert Aki ([`aki`]) adds the space before the cluster in reading order: left to
-    /// right and in vertical type the Aki Left, right to left the Aki Right. 0 otherwise.
+    /// right and in vertical type the Aki Left, right to left the Aki Right. A turned cluster also
+    /// moves by the font's pair kerning with the character before it. 0 otherwise.
     pub kern_shift: f64,
     /// The Insert Aki `kern_shift` holds, in points, on every glyph of its cluster.
     pub aki_shift: f64,
     /// The Insert Aki Left and Right `adv` holds, in points: on the last glyph of its cluster, 0
     /// on the others. Justification does not stretch or narrow it.
     pub aki: f64,
-    /// The space Tsume ([`tighten`]) took before the cluster's ink, in points, on every glyph of
+    /// The space Tsume took before the cluster's ink, in points, on every glyph of
     /// its cluster: `dx` is that much smaller.
     pub tsume_shift: f64,
     /// The space Tsume took out of `adv`, in points: on the last glyph of its cluster, 0 on the
@@ -69,8 +70,14 @@ pub(crate) struct SGlyph {
     pub spacing: f64,
     /// Baseline shift in points (positive = up).
     pub bshift: f64,
-    /// Character rotation in degrees (counter-clockwise).
+    /// Counterclockwise rotation in degrees.
     pub rotation: f64,
+    /// Character Rotation turns the character about the middle of a cell of its own.
+    pub turns_in_cell: bool,
+    /// Placement within a turned horizontal cluster.
+    pub turn: Option<Turn>,
+    /// The prospective center of an unturned cluster from this glyph's pen, in points, y down.
+    pub flat_turn_center: Option<kurbo::Point>,
     pub ascent: f64,
     pub descent: f64,
     pub leading: f64,
@@ -188,6 +195,12 @@ pub(crate) struct InlineBox {
     pub art: Option<kurbo::Rect>,
     /// Art -> glyph space.
     pub xf: kurbo::Affine,
+    /// How far the box, raised by its run's Baseline Shift, goes above and below the baseline (0
+    /// where it doesn't decide where a line goes).
+    pub reach: (f64, f64),
+    /// How far Character Alignment raises the box for each point the line's largest em is larger
+    /// than its own (0 where `reach` is, and until layout sets it).
+    pub align: f64,
 }
 
 /// A glyph's place in a tate-chu-yoko block: the block takes one em of the column, its glyphs side
@@ -229,7 +242,56 @@ pub(crate) struct Wari {
     pub em: f64,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Turn {
+    /// Horizontal distance from this glyph's pen to the center of the turned cell.
+    pub cell: f64,
+    /// Horizontal distance from this glyph's original pen to the cluster center.
+    pub own: f64,
+    /// Height of the rotation center above the baseline.
+    pub up: f64,
+    /// How far the font's pair kerning with the character before the cluster lifts it.
+    pub rise: f64,
+    /// This glyph's share of the turned cell, before spacing.
+    pub width: f64,
+    /// The part of the turned cell, from 0 to 1, that the cluster's own width covers. Its size
+    /// covers the rest.
+    pub along: f64,
+    /// A glyph without an advance of its own, such as a mark: it turns and scales with its base.
+    pub follows: bool,
+}
+
+impl Turn {
+    /// Scale the cluster `k` times across before it turns: the part of the cell that its size
+    /// covers stays.
+    pub fn scale(&mut self, k: f64) {
+        let cell = self.along * k + (1.0 - self.along);
+        self.cell *= cell;
+        self.width *= cell;
+        self.own *= k;
+        if cell > 0.0 {
+            self.along *= k / cell;
+        }
+    }
+}
+
 impl SGlyph {
+    /// Scale the glyph `k` times across, before its Character Rotation, with its horizontal placement
+    /// and its advance. Insert Aki keeps its width.
+    pub(crate) fn scale_across(&mut self, k: f64) {
+        let aki = if self.aki.is_finite() { self.aki } else { 0.0 };
+        let spacing = self.adv - aki - self.turn.map_or(0.0, |t| t.width);
+        self.sx *= k;
+        self.dx *= k;
+        self.flat_turn_center = self.flat_turn_center.map(|center| kurbo::Point::new(center.x * k, center.y));
+        if let Some(t) = &mut self.turn {
+            t.scale(k);
+        }
+        self.adv = spacing * k + self.turn.map_or(0.0, |t| t.width) + aki;
+        self.kern_shift = (self.kern_shift - self.aki_shift) * k + self.aki_shift;
+        self.lead *= k;
+    }
+
     /// A space between words. Not a space inside a warichu block, which is set with its block and
     /// takes no part in justifying or breaking its line.
     pub fn is_space(&self) -> bool {
@@ -331,6 +393,23 @@ pub(crate) fn hyphen_glyph(g: &SGlyph) -> SGlyph {
     }
     h.tracking = 0.0;
     h.spacing = 0.0;
+    // Among turned letters the hyphen turns in a cell of its own, as they do.
+    let (width, height) = (h.adv, h.sy * h.face.upem);
+    let (sin, cos) = g.rotation.to_radians().sin_cos();
+    let cell = (width * cos).abs() + (height * sin).abs();
+    h.turn = (g.turns_in_cell && g.rotation != 0.0 && width > 0.0 && cell.is_finite()).then(|| Turn {
+        cell: cell * 0.5,
+        own: width * 0.5,
+        up: h.face.cap_height() * h.sy * 0.5,
+        rise: 0.0,
+        width: cell,
+        along: (width * cos).abs() / cell,
+        follows: false,
+    });
+    if h.turn.is_some() {
+        h.adv = cell;
+    }
+    h.flat_turn_center = None;
     h.dx = 0.0;
     h.dy = 0.0;
     h.kern_shift = 0.0;
@@ -691,7 +770,8 @@ pub(crate) fn is_hangul(c: char) -> bool {
     c.script() == Script::Hangul
 }
 
-pub(crate) fn is_cjk(c: char) -> bool {
+/// Is `c` an East Asian character: an ideograph, kana, Hangul, or their punctuation and width forms?
+pub fn is_cjk(c: char) -> bool {
     matches!(c as u32, 0x2E80..=0x9FFF | 0xAC00..=0xD7AF | 0xF900..=0xFAFF | 0xFF00..=0xFFEF | 0x20000..=0x2FFFF)
 }
 
@@ -770,11 +850,11 @@ pub(crate) fn shape_range(
     levels: &[Level],
     out: &mut Vec<SGlyph>,
 ) {
-    shape_runs(db, text, range, runs, inlines, &[], feats, levels, out);
+    shape_runs(db, text, range, runs, inlines, &[], feats, None, levels, out);
 }
 
 /// [`shape_range`] with `faces`, parallel to `runs`, holding the face of each run
-/// ([`run_face`]).
+/// ([`run_face`]), and the spacing `source` the text's file set it with, while it is in use.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn shape_runs(
     db: &FontDb,
@@ -784,6 +864,7 @@ pub(crate) fn shape_runs(
     inlines: &[Option<&InlineArt>],
     faces: &RunFaces,
     feats: &OtFeatures,
+    source: Option<&SourceSpacing>,
     levels: &[Level],
     out: &mut Vec<SGlyph>,
 ) {
@@ -896,7 +977,7 @@ pub(crate) fn shape_runs(
         o.sort_by_key(|g| g.byte);
     }
     if !feats.vertical {
-        optical_pairs(db, text, out.get_mut(output_start..).unwrap_or_default(), runs);
+        optical_pairs(db, text, out.get_mut(output_start..).unwrap_or_default(), runs, faces, source.and_then(|s| s.optical.as_ref()));
     }
 }
 
@@ -1182,12 +1263,48 @@ fn optical_spaces(c: char) -> bool {
         && !matches!(c, '-' | '\u{2010}'..='\u{2015}' | '\u{2E3A}' | '\u{2E3B}' | '\u{FE58}' | '\u{FE63}' | '\u{FF0D}')
 }
 
+fn source_optical_face(db: &FontDb, faces: &RunFaces, run: usize, st: &CharStyle) -> Option<u32> {
+    let face = run_face(db, faces, run, st)?;
+    let id = face.id();
+    if st.file_font_id == Some(id) {
+        return Some(id);
+    }
+    if st.font_version.as_deref().is_some_and(|version| version != face.version) {
+        return None;
+    }
+    let own = match &st.font_postscript {
+        Some(name) => face.postscript_names().iter().any(|alias| alias.eq_ignore_ascii_case(name)),
+        None => db.resolve(&st.font_family, &st.font_style).is_some_and(|(_, m)| m == crate::FontMatch::Exact),
+    };
+    own.then_some(id)
+}
+
 /// Move each Optical pair part of the way toward the face's own stem spacing (see
 /// [`reference_gap`] and [`profile_correction`]), measured at 24 overlapping vertical slices. The
 /// mean avoids a single narrow tip deciding the entire pair, and the depth limit caps how much an
 /// open side counts as space. Missing ink gives zero correction.
-fn optical_pairs(db: &FontDb, text: &str, glyphs: &mut [SGlyph], runs: &[(Range<usize>, &CharStyle)]) {
+///
+/// Left-to-right pairs drawn in their own fonts take the space the text's file has after the first
+/// character (`source`) in place of a measured one. In a substitute font that space fits other
+/// shapes, so the pair is measured. `faces` holds the runs' faces, as in [`shape_runs`].
+fn optical_pairs(
+    db: &FontDb,
+    text: &str,
+    glyphs: &mut [SGlyph],
+    runs: &[(Range<usize>, &CharStyle)],
+    faces: &RunFaces,
+    source: Option<&OpticalSpacing>,
+) {
     let mut cache = HashMap::new();
+    // The face of each run met so far, when its font is here.
+    let mut own_faces: HashMap<usize, Option<u32>> = HashMap::new();
+    let mut in_own_font = |glyph: &SGlyph| {
+        let own = own_faces.entry(glyph.run).or_insert_with(|| {
+            let (_, st) = runs.get(glyph.run)?;
+            source_optical_face(db, faces, glyph.run, st)
+        });
+        *own == Some(glyph.face.id())
+    };
     let mut corrections: HashMap<([u64; 15], OpticalCase), Option<f64>> = HashMap::new();
     let mut references: HashMap<(u32, OpticalCase), Option<f64>> = HashMap::new();
     // The Insert Aki and Tsume a cluster's last glyph holds do not make a mark its base.
@@ -1210,6 +1327,24 @@ fn optical_pairs(db: &FontDb, text: &str, glyphs: &mut [SGlyph], runs: &[(Range<
             continue;
         }
         if owner.kerning.is_some() {
+            continue;
+        }
+        // A ligature has the space after the last of its characters.
+        let retained_advance = source
+            .filter(|_| !a.level.is_rtl())
+            .and_then(|source| {
+                let (last, _) = text.get(a.byte..b.byte)?.char_indices().next_back()?;
+                source.after(a.byte + last)
+            })
+            .map(|space| a.adv + space / 1000.0 * a.spacing_em)
+            .filter(|adv| adv.is_finite());
+        if let Some(advance) = retained_advance
+            && in_own_font(a)
+            && in_own_font(b)
+        {
+            if let Some(glyph) = glyphs.get_mut(i) {
+                glyph.adv = advance;
+            }
             continue;
         }
         let mut start = i;
@@ -1325,7 +1460,7 @@ fn source_run_at(runs: &[(Range<usize>, &CharStyle)], span: &Range<usize>, byte:
 /// own character ranges during shaping, so feature-only differences do not split a cluster.
 /// Horizontal type does not read Standard Vertical Roman Alignment or the tate-chu-yoko offsets.
 /// The space before a line's first character ([`space_before`]), Insert Aki ([`aki`]) and Tsume
-/// ([`tighten`]) come from the cluster's first character, so they do not split a ligature or a
+/// ([`cluster_trim`]) come from the cluster's first character, so they do not split a ligature or a
 /// letter from its marks either. Warichu Settings count only on characters marked Warichu ([`warichu_alike`]).
 fn drawn_alike(a: &CharStyle, b: &CharStyle, vertical: bool) -> bool {
     // Exhaustive, like `shapes_alike`: compare borrowed fields without copying feature lists.
@@ -1472,7 +1607,7 @@ pub(crate) fn warichu_alike(a: &CharStyle, b: &CharStyle) -> bool {
 /// character style's name, leading, baseline shift, rotation, Character Alignment, Character
 /// Direction (text is shaped apart where its bidi level changes), Kashidas, the kerning (each glyph takes its
 /// run's, see [`shape_segment`]), the space before a line's first character ([`space_before`]),
-/// Insert Aki ([`aki`]), Tsume ([`tighten`]), the Adjust Diacritic Positions (each mark glyph takes
+/// Insert Aki ([`aki`]), Tsume ([`cluster_trim`]), the Adjust Diacritic Positions (each mark glyph takes
 /// its run's), the OpenType features, the East Asian glyph form and the tracking (each run's features,
 /// and the standard ligatures its tracking drops ([`ligatures_suppressed_by`]), apply to its own
 /// characters, as features over a range of the one buffer).
@@ -1769,7 +1904,8 @@ fn nominal_glyphs(face: &FontFace, text: &str, start: usize, digits: Digits, upp
         if !drawn_chars(&drawn, Digits::Default).all(has)
             && let Some(composed) = crate::coverage::composed(&drawn, has)
         {
-            glyphs.extend(composed.into_iter().map(|c| glyph(c, at)));
+            // A format character would show as a glyph of the letter, so it is left out.
+            glyphs.extend(composed.into_iter().filter(|&c| !crate::justify::is_format_control(c)).map(|c| glyph(c, at)));
             continue;
         }
         for (i, c) in cluster.char_indices() {
@@ -1835,6 +1971,7 @@ fn inline_glyph(
     let (ascent, descent, cap, xh) = (face.ascent * km * vs, face.descent * km * vs, face.cap_height * km * vs, face.x_height * km * vs);
     let h = art.safe_scale() * size;
     let mid = cap * 0.5 + art.safe_shift();
+    let bshift = if st.baseline_shift.is_finite() { st.baseline_shift } else { 0.0 };
     let art_bounds = art.bounds.filter(|b| b.height() > 1e-9 && b.width().is_finite() && b.height().is_finite());
     let (xf, width, drawn) = match art_bounds {
         Some(b) if h > 0.0 => {
@@ -1873,8 +2010,11 @@ fn inline_glyph(
         sy: if km.is_finite() { km * vs } else { 0.0 },
         spacing_em,
         spacing: if adv.is_finite() { adv - width } else { 0.0 },
-        bshift: if st.baseline_shift.is_finite() { st.baseline_shift } else { 0.0 },
+        bshift,
         rotation: 0.0,
+        turns_in_cell: false,
+        turn: None,
+        flat_turn_center: None,
         ascent: ascent.max(mid + h * 0.5),
         descent: descent.max(h * 0.5 - mid),
         leading: st.effective_leading(),
@@ -1889,7 +2029,7 @@ fn inline_glyph(
         // U+FFFC is a bidi neutral (ON): its level, resolved from its neighbours, places it in
         // RTL text like any other glyph once the line is reordered.
         level,
-        inline: Some(InlineBox { art: drawn, xf }),
+        inline: Some(InlineBox { art: drawn, xf, reach: (h * 0.5 + mid + bshift, h * 0.5 - mid - bshift), align: 0.0 }),
         word_end: false,
         keeps_word: false,
         keeps_next: false,
@@ -1931,9 +2071,8 @@ struct Shaped {
     /// from their letters and the character-level pass matches ([`crate::harakat`]); empty
     /// otherwise (glyphs keep their shaping-cluster start).
     chars: Vec<u32>,
-    /// Each glyph's x advance without the font's pair kerning, the width Tsume measures, when
-    /// horizontal type with Tsume sets the same glyphs without it; empty otherwise.
-    unkerned: Vec<i32>,
+    /// Advance and offsets without pair kerning, for Tsume and rotated cells.
+    unkerned: Vec<(i32, i32, i32)>,
 }
 
 /// The features that turn the whole-text features `base` into `own` over the clusters `range`, put
@@ -2010,12 +2149,17 @@ fn run_language(last: &mut Option<(usize, crate::hyphen::Language)>, run: usize,
     }
 }
 
+/// The most pieces ending in turned characters that are shaped as one buffer. Longer text is shaped
+/// apart after a turned character, where no pair kerning applies.
+const MAX_TURNED_PIECES: usize = 64;
+
 /// Shape `seg` and append its glyphs to `out`. Each glyph takes the tracking, kerning, baseline
 /// shift, rotation and leading of its own source run. The font's kerning pairs apply after the
 /// characters with automatic kerning: the manual value replaces the font's pair after its
 /// character, and a character before it with automatic kerning keeps the font's pair with it
 /// (except before a character that All Caps or Small Caps sets as several letters, such as ß as
-/// SS). A cluster that would take in characters of runs with different drawing attributes (a
+/// SS). Character Rotation turns off the font's pair after a character in horizontal type in the
+/// same way. A cluster that would take in characters of runs with different drawing attributes (a
 /// ligature, a base with its marks) is not formed, except for paint-only harakat differences.
 fn shape_segment(text: &str, context: &Range<usize>, seg: &Segment, feats: &OtFeatures, out: &mut Vec<SGlyph>) {
     let Segment { db, range, runs, source_runs, st, face, small, level } = seg;
@@ -2068,6 +2212,8 @@ fn shape_segment(text: &str, context: &Range<usize>, seg: &Segment, feats: &OtFe
             shape_segment(text, context, &Segment { range: start..end, ..seg.clone() }, feats, out);
         }
     };
+    let uses_turn_cell = |s: &CharStyle| !feats.vertical && !feats.pen_rotation && !s.warichu;
+    let turns = |s: &CharStyle| s.rotation != 0.0 && uses_turn_cell(s);
     let manual = |byte: usize| run_at(byte).1.kerning.is_some();
     let mixed_kerning = boundaries().any(|b| manual(b) != manual(range.start));
     let optical = |byte: usize| run_at(byte).1.optical_kerning;
@@ -2075,7 +2221,13 @@ fn shape_segment(text: &str, context: &Range<usize>, seg: &Segment, feats: &OtFe
     if !mode_boundaries.is_empty() {
         return shape_apart(mode_boundaries, out);
     }
-    let manual_ends: Vec<usize> = boundaries().filter(|&b| manual(b - 1) && !manual(b)).collect();
+    let turned = |byte: usize| turns(run_at(byte).1);
+    let turn_ends = || boundaries().filter(|&b| turned(b - 1) && !turned(b));
+    let mut manual_ends: Vec<usize> = boundaries().filter(|&b| manual(b - 1) && !manual(b)).collect();
+    // The shaper reads the whole buffer for each kerning range of `shape_pairs`.
+    manual_ends.extend(turn_ends().skip(MAX_TURNED_PIECES - 1).step_by(MAX_TURNED_PIECES));
+    manual_ends.sort_unstable();
+    manual_ends.dedup();
     if !manual_ends.is_empty() {
         return shape_apart(manual_ends, out);
     }
@@ -2126,8 +2278,8 @@ fn shape_segment(text: &str, context: &Range<usize>, seg: &Segment, feats: &OtFe
         }
         ranged
     };
-    // Tsume on any of the segment's characters.
-    let tsume_here = runs.get(source_runs.clone()).unwrap_or_default().iter().any(|(_, s)| s.tsume > 0.0);
+    let needs_own_widths = runs.get(source_runs.clone()).unwrap_or_default().iter().any(|(_, s)| s.tsume > 0.0 || turns(s));
+    let has_turn_cells = runs.get(source_runs.clone()).unwrap_or_default().iter().any(|(_, s)| uses_turn_cell(s));
     // Shape the segment as if all of it were in `st`, with the features `more` on top.
     let shape_in = |st: &CharStyle, more: &[Feature]| {
         // A BCP 47 tag is short ASCII; anything else (a file may hold anything) is shaped without one.
@@ -2138,8 +2290,9 @@ fn shape_segment(text: &str, context: &Range<usize>, seg: &Segment, feats: &OtFe
             .and_then(|l| l.parse::<harfrust::Language>().ok());
         let mut shaped = Shaped::default();
         let Shaped { raw, proportional, vpal, chars, unkerned } = &mut shaped;
-        let hb_shaped = face.hb().filter(|_| !unshaped).map(|hb| {
-            let shaper = face.shaper.shaper(&hb).instance(face.instance.as_ref()).build();
+        let shaping = (!unshaped).then(|| face.hb().zip(face.shaping())).flatten();
+        let hb_shaped = shaping.map(|(hb, shaping)| {
+            let shaper = shaping.shaper.shaper(&hb).instance(shaping.instance.as_ref()).build();
             // The baseline and character-level pass use exactly the same resolved features.
             // Alternate positioning passes still resolve their own features, with `more` last.
             let with_more = |variant: &dyn Fn(&CharStyle) -> Vec<Feature>| {
@@ -2201,14 +2354,14 @@ fn shape_segment(text: &str, context: &Range<usize>, seg: &Segment, feats: &OtFe
                     *proportional = full.iter().zip(raw).map(|(a, b)| a.2 != b.2).collect();
                 }
             }
-            if tsume_here {
-                // Tsume measures each glyph on its own width: the same glyphs set without the
-                // font's pair kerning (`kern` and `apkn`) give it.
+            let features_on = along_features.iter().any(|f| f.value != 0);
+            if needs_own_widths || (has_turn_cells && centers_need_own_widths(face, raw, features_on)) {
+                // Shape without pair kerning to get the glyphs' own advances and offsets.
                 let mut bare = along_features.clone();
                 bare.extend([b"kern", b"apkn"].map(|t| feature_over(Tag::new(t), 0, &range)));
                 let bare = shape(&bare, along);
                 if same_glyphs(&bare) {
-                    *unkerned = bare.iter().map(|g| g.2).collect();
+                    *unkerned = bare.iter().map(|g| (g.2, g.4, g.5)).collect();
                 }
             }
             if feats.proportional_vertical(st) {
@@ -2244,6 +2397,45 @@ fn shape_segment(text: &str, context: &Range<usize>, seg: &Segment, feats: &OtFe
         }
         shaped
     };
+    // `shape_in` without the font's pairs after turned characters. A pair needs its feature on both of
+    // its characters, so the text is taken in pieces that end where turned characters do, each with
+    // the pairs up to its first turned character. Two neighbors would pair with each other: every
+    // second piece has its pairs in a shaping of its own, and what kerning moves is added up.
+    let shape_pairs = |st: &CharStyle, more: &[Feature]| {
+        let ends: Vec<usize> = turn_ends().chain([range.end]).collect();
+        let starts = || std::iter::once(range.start).chain(boundaries());
+        let mut pieces = Vec::with_capacity(ends.len());
+        let mut turns_at = starts().filter(|&b| turned(b)).peekable();
+        let mut start = range.start;
+        for &end in &ends {
+            // The first turned character keeps its pair with the one before it in the piece, if any.
+            let first = turns_at.peek().copied().filter(|&b| b < end);
+            while turns_at.next_if(|&b| b < end).is_some() {}
+            let off = first.map_or(end, |b| if b == start { b } else { b + first_char(b).len_utf8() });
+            pieces.push((start, off.min(end), end));
+            start = end;
+        }
+        let with_pairs_of = |parity: usize| {
+            let mut features = more.to_vec();
+            for (i, &(start, off, end)) in pieces.iter().enumerate() {
+                let range = if i % 2 == parity { off..end } else { start..end };
+                features.extend(pair_kerning_off(&range));
+            }
+            shape_in(st, &features)
+        };
+        let mut shaped = with_pairs_of(0);
+        if pieces.len() > 1 {
+            let other = with_pairs_of(1);
+            if shaped.unkerned.len() == shaped.raw.len() && other.raw.len() == shaped.raw.len() {
+                for ((g, o), &(advance, dx, dy)) in shaped.raw.iter_mut().zip(&other.raw).zip(&shaped.unkerned) {
+                    g.2 += o.2 - advance;
+                    g.3 += o.3 - dx;
+                    g.4 += o.4 - dy;
+                }
+            }
+        }
+        shaped
+    };
     let first_optical = if optical(range.start) { Some(range.start) } else { boundaries().find(|&b| optical(b)) };
     let Shaped { raw, proportional, vpal, chars, unkerned } = if let Some(first) = first_optical.filter(|_| !feats.vertical) {
         // The pair entering Optical keeps the left character's font kerning. Subsequent
@@ -2268,7 +2460,7 @@ fn shape_segment(text: &str, context: &Range<usize>, seg: &Segment, feats: &OtFe
             }
         });
         let more = pair_kerning_off(&(optical_off.min(manual_off)..range.end));
-        shape_in(&CharStyle { kerning: None, ..run_at(range.start).1.clone() }, &more)
+        shape_pairs(&CharStyle { kerning: None, ..run_at(range.start).1.clone() }, &more)
     } else if mixed_kerning {
         // A font's kerning pair applies after a character with automatic kerning and not after one
         // with manual kerning. The segment is shaped apart where manual kerning ends, so each piece
@@ -2284,11 +2476,11 @@ fn shape_segment(text: &str, context: &Range<usize>, seg: &Segment, feats: &OtFe
             return shape_apart(vec![first], out);
         }
         let off = text.get(first..range.end).and_then(|s| s.chars().next()).map_or(range.end, |c| first + c.len_utf8());
-        shape_in(&CharStyle { kerning: None, ..(*st).clone() }, &pair_kerning_off(&(off..range.end)))
+        shape_pairs(&CharStyle { kerning: None, ..(*st).clone() }, &pair_kerning_off(&(off..range.end)))
     } else {
         // The span's first run may lie outside the segment (a span split by font, case, script
         // or direction): the kerning mode is that of the segment's own runs.
-        shape_in(run_at(range.start).1, &[])
+        shape_pairs(run_at(range.start).1, &[])
     };
     let mut cluster_starts: Vec<usize> = raw.iter().map(|r| r.1 as usize).collect();
     cluster_starts.sort_unstable();
@@ -2358,6 +2550,7 @@ fn shape_segment(text: &str, context: &Range<usize>, seg: &Segment, feats: &OtFe
         return shape_apart(chosen_apart, out);
     }
     let mut hyphen_run = None;
+    let (mut first, mut start) = (out.len(), 0);
     for (gi, &(gid, cl, xa, xo, yo)) in raw.iter().enumerate() {
         let cl = cl as usize;
         let (run, gst) = run_at(cl);
@@ -2383,7 +2576,7 @@ fn shape_segment(text: &str, context: &Range<usize>, seg: &Segment, feats: &OtFe
         let mut adv = xa as f64 * k * hs;
         // The glyph's own width, without the font's pair kerning and before the tracking, manual
         // kerning and Insert Aki after it: what Tsume measures.
-        let mut own = unkerned.get(gi).map_or(adv, |&u| f64::from(u) * k * hs);
+        let mut own = unkerned.get(gi).map_or(adv, |&(u, ..)| f64::from(u) * k * hs);
         // The chosen glyph takes its own advance.
         let chosen = chosen_at(gi);
         let gid = match chosen {
@@ -2445,6 +2638,9 @@ fn shape_segment(text: &str, context: &Range<usize>, seg: &Segment, feats: &OtFe
             spacing,
             bshift: gst.baseline_shift + pos_shift,
             rotation: gst.rotation,
+            turns_in_cell: uses_turn_cell(gst),
+            turn: None,
+            flat_turn_center: None,
             ascent,
             descent,
             leading: gst.effective_leading(),
@@ -2469,44 +2665,139 @@ fn shape_segment(text: &str, context: &Range<usize>, seg: &Segment, feats: &OtFe
             hyphen: None,
             hyphen_stroked: false,
         });
-        // Tsume takes its share of the blank space beside the cluster's ink once the cluster is
-        // complete, along the line. In vertical type a glyph that stands upright is measured down
-        // the column instead, once its cell is known ([`crate::layout`]).
-        if last_in_cluster && !invisible && gst.tsume > 0.0 {
-            let first = out.iter().rposition(|g| g.byte != cl).map_or(0, |i| i + 1);
-            tighten(db, out.get_mut(first..).unwrap_or_default(), own, gst.tsume);
+        if last_in_cluster {
+            let glyphs = &mut out[first..];
+            let turn_cell = uses_turn_cell(gst)
+                && !invisible
+                && !ch.is_control()
+                && !crate::justify::is_format_control(ch)
+                && unicode_general_category::get_general_category(ch) != unicode_general_category::GeneralCategory::Format;
+            let bare = |i: usize, g: &SGlyph| {
+                let at = start + i;
+                let (_, _, xa, xo, yo) = raw[at];
+                let (a, x, y) = unkerned.get(at).copied().unwrap_or((xa, xo, yo));
+                let advance = if i == gi - start { own } else { f64::from(a) * k * hs };
+                (advance, g.dx + (f64::from(x) - f64::from(xo)) * k * hs, g.dy - (f64::from(y) - f64::from(yo)) * k * vs)
+            };
+            let known = !unkerned.is_empty();
+            if !(turn_cell && turn_cluster(db, glyphs, bare, known, gst.tsume, size * vs)) && !invisible && gst.tsume > 0.0 {
+                let last = gi - start;
+                let (left, right) = cluster_trim(db, glyphs, |i, g| (if i == last { own } else { g.adv }, g.dx), gst.tsume);
+                for g in glyphs.iter_mut() {
+                    g.dx -= left;
+                    g.tsume_shift = left;
+                }
+                if let Some(g) = glyphs.last_mut() {
+                    g.adv -= left + right;
+                    g.tsume = left + right;
+                }
+            }
+            first = out.len();
+            start = gi + 1;
         }
     }
 }
 
-/// Tsume ([`CharStyle::tsume`]) on one cluster: `glyphs` are its glyphs in the order they are
-/// drawn along the line, the last one with `own` as its width before the tracking, kerning and
-/// Insert Aki its advance holds. `tsume` percent of the blank space between the cluster's own width
-/// and its ink, on each side, comes out of the cluster's advance, and its glyphs are drawn the
-/// left side's share earlier ([`SGlyph::tsume`] and [`SGlyph::tsume_shift`] hold both, for Optical
-/// kerning to measure the pair without them). A cluster without ink, such as a space, or with a
-/// width that is not positive, keeps its place and width. The ink is what the glyph paints
-/// ([`painted_box`]): its color art or bitmap when it has one, else its outline.
-fn tighten(db: &FontDb, glyphs: &mut [SGlyph], own: f64, tsume: f64) {
-    let Some(last) = glyphs.len().checked_sub(1) else { return };
+/// Do the turning centers of the unturned glyphs in `raw` (glyph ID, cluster, advance and offsets)
+/// need their widths without the font's pair kerning? They do for a glyph with a width that the font
+/// moves from its pen, and for one whose width is not the font's own when it shares its cluster or
+/// when features that can change widths are on (`features_on`). Any other change of a width is pair
+/// kerning, which the font's own width leaves out.
+fn centers_need_own_widths(face: &FontFace, raw: &[(u32, u32, i32, i32, i32)], features_on: bool) -> bool {
+    raw.chunk_by(|a, b| a.1 == b.1).any(|cluster| {
+        let compares = features_on || cluster.len() > 1;
+        cluster.iter().any(|&(gid, _, advance, dx, dy)| {
+            advance != 0 && (dx != 0 || dy != 0 || (compares && (face.advance(gid) - f64::from(advance)).abs() >= 1.0))
+        })
+    })
+}
+
+/// Set the cluster center and project the cell when the cluster turns. `metrics` gives each glyph's
+/// advance and offsets without the font's pair kerning when they are `known`, else as shaped. The
+/// pair kerning with the character before a turned cluster moves its cell, and what it adds to the
+/// advance follows the cell.
+fn turn_cluster(
+    db: &FontDb,
+    glyphs: &mut [SGlyph],
+    metrics: impl Fn(usize, &SGlyph) -> (f64, f64, f64),
+    known: bool,
+    tsume: f64,
+    height: f64,
+) -> bool {
+    let Some(first) = glyphs.first() else { return false };
+    let (_, own_dx, own_dy) = metrics(0, first);
+    let (pair_shift, pair_drop) = (first.dx - own_dx, first.dy - own_dy);
+    let (sin, cos) = first.rotation.to_radians().sin_cos();
+    let up = first.face.cap_height() * first.sy * 0.5;
+    let (left, right) = cluster_trim(
+        db,
+        glyphs,
+        |i, g| {
+            let (advance, dx, _) = metrics(i, g);
+            (advance, dx)
+        },
+        tsume,
+    );
+    let width = match &*glyphs {
+        // The advance of an unturned glyph may hold the font's pair kerning.
+        [g] if g.rotation == 0.0 && !known => g.face.advance(g.gid) * g.sx,
+        _ => glyphs.iter().enumerate().map(|(i, g)| metrics(i, g).0).sum::<f64>(),
+    } - left
+        - right;
+    let cell = (width * cos).abs() + (height * sin).abs();
+    if !(width > 0.0 && cell.is_finite()) {
+        return false;
+    }
+    if first.rotation == 0.0 {
+        let mut pen = 0.0;
+        for g in glyphs {
+            g.flat_turn_center = Some(kurbo::Point::new(pair_shift + width * 0.5 - pen, pair_drop - up));
+            pen += g.adv;
+        }
+        return false;
+    }
+    // Several letters in one cluster, such as ß as SS, also have a pair between them: it is left out.
+    let one_letter = glyphs.iter().enumerate().filter(|&(i, g)| metrics(i, g).0 != 0.0).count() == 1;
+    let pair_advance = if one_letter { glyphs.iter().enumerate().map(|(i, g)| g.adv - g.spacing - metrics(i, g).0).sum::<f64>() } else { 0.0 };
+    let along = (width * cos).abs() / cell;
+    let (mut pen, mut placed) = (0.0, 0.0);
+    let last = glyphs.len() - 1;
+    for (i, g) in glyphs.iter_mut().enumerate() {
+        let (own, dx, dy) = metrics(i, g);
+        let (trim, kerned) = if i == last { (left + right, pair_advance) } else { (0.0, 0.0) };
+        let advance = own - trim;
+        let share = (advance / width) * cell;
+        g.turn = Some(Turn { cell: cell * 0.5 - placed, own: width * 0.5 - pen, up, rise: -pair_drop, width: share, along, follows: own == 0.0 });
+        g.dx = dx - left;
+        g.dy = dy;
+        g.kern_shift += pair_shift;
+        g.adv = share + g.spacing + kerned;
+        pen += advance;
+        placed += share;
+    }
+    true
+}
+
+/// What Tsume ([`CharStyle::tsume`], `tsume` percent) takes off the left and right of one cluster:
+/// its share of the blank space between the cluster's own width and its ink on each side. `glyphs`
+/// are in the order they are drawn along the line, and `metrics` gives each one's own advance and
+/// x offset. The ink is what a glyph paints ([`painted_box`]). Zero for a cluster without ink or
+/// with a width that is not positive.
+fn cluster_trim(db: &FontDb, glyphs: &[SGlyph], metrics: impl Fn(usize, &SGlyph) -> (f64, f64), tsume: f64) -> (f64, f64) {
+    if tsume <= 0.0 {
+        return (0.0, 0.0);
+    }
     let (mut pen, mut ink): (f64, Option<(f64, f64)>) = (0.0, None);
     for (i, g) in glyphs.iter().enumerate() {
+        let (advance, dx) = metrics(i, g);
         if let Some(b) = painted_box(db, g) {
-            let (a, b) = (pen + g.dx + b.x0 * g.sx, pen + g.dx + b.x1 * g.sx);
+            let (a, b) = (pen + dx + b.x0 * g.sx, pen + dx + b.x1 * g.sx);
             let (lo, hi) = (a.min(b), a.max(b));
             ink = Some(ink.map_or((lo, hi), |(l, h)| (l.min(lo), h.max(hi))));
         }
-        pen += if i == last { own } else { g.adv };
+        pen += advance;
     }
-    let Some((left, right)) = ink.and_then(|ink| tsume_shares(ink, pen, tsume)) else { return };
-    for g in glyphs.iter_mut() {
-        g.dx -= left;
-        g.tsume_shift = left;
-    }
-    if let Some(g) = glyphs.get_mut(last) {
-        g.adv -= left + right;
-        g.tsume = left + right;
-    }
+    ink.and_then(|ink| tsume_shares(ink, pen, tsume)).unwrap_or_default()
 }
 
 /// What Tsume `tsume` (percent) takes off before and after ink running from `lo` to `hi` along a

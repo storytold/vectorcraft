@@ -286,6 +286,42 @@ fn dynamic_text_is_saved_only_when_on() {
     assert!(serde_json::from_value::<TextObject>(saved).unwrap().dynamic_text);
 }
 
+/// Area type made in a new frame has its lines measured by their cap height, and saves that; type
+/// saved without it reads as off and stays so when its frame changes.
+#[test]
+fn cap_height_lines_are_on_in_a_new_frame_and_off_in_older_type() {
+    let frame = |w: f64| craft_geom::shapes::ellipse(Rect::new(0.0, 0.0, w, 50.0));
+    let mut t = TextObject::point(Point::ZERO, "Hi", CharStyle::default());
+    assert!(serde_json::to_value(&t).unwrap().get("capHeightLines").is_none());
+    t.set_new_frame(frame(100.0));
+    let mut saved = serde_json::to_value(&t).unwrap();
+    assert_eq!(saved["capHeightLines"], true);
+    assert!(serde_json::from_value::<TextObject>(saved.clone()).unwrap().cap_height_lines);
+    saved.as_object_mut().unwrap().remove("capHeightLines");
+    let mut old = serde_json::from_value::<TextObject>(saved).unwrap();
+    assert!(old.reframe(frame(80.0)).is_some());
+    assert!(!old.cap_height_lines);
+}
+
+/// A frame is an upright box when its outline runs along the box's sides, drawn with lines or with
+/// straight curves. A curve or a closing line across the box makes it a shaped frame, even with all
+/// its points at the box's corners.
+#[test]
+fn a_curve_between_a_boxs_corners_makes_a_shaped_frame() {
+    let frames = [
+        ("M0,0 L100,0 L100,100 L0,100 Z", false),
+        ("M0,0 C0,0 100,0 100,0 C100,0 100,100 100,100 L0,100 Z", false),
+        ("M0,0 C0,0 100,0 100,100 L0,100 Z", true),
+        ("M0,0 Q100,0 100,100 L0,100 Z", true),
+        ("M0,0 L100,0 L100,100 L0,100 L100,100 Z", true),
+    ];
+    for (outline, shaped) in frames {
+        let mut t = TextObject::point(Point::ZERO, "Hi", CharStyle::default());
+        t.set_new_frame(craft_geom::PathData::from_bezpath(&kurbo::BezPath::from_svg(outline).unwrap()));
+        assert_eq!(t.in_shaped_frame(), shaped, "{outline}");
+    }
+}
+
 /// Character Direction is saved only when set, and styles written before it existed read as
 /// Default.
 #[test]

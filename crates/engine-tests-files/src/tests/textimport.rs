@@ -3001,6 +3001,57 @@ fn open_makes_a_new_document_of_an_rtf_or_word_file() {
     assert_eq!(opened_text(&s).0, "Old memo");
 }
 
+/// Text, RTF and Word files on disk open as from memory, each through the reader of its format,
+/// which reads only the parts of a Word document that are placed.
+#[test]
+fn text_files_on_disk_open_as_from_memory() {
+    use vectorcraft_doc::cancel::{CancelToken, ProgressSink, scope};
+    use vectorcraft_doc::source::READ_STEP;
+
+    const UNUSED: usize = 1 << 20;
+    let main = format!(r#"<w:document xmlns:w="{W_NS}"><w:body><w:p><w:r><w:t>Minutes</w:t></w:r></w:p></w:body></w:document>"#);
+    let docx = vectorcraft_zip::store(&[("word/embeddings/unused.bin", vec![7; UNUSED]), ("word/document.xml", main.into_bytes())]).unwrap();
+    let doc = Word97 { pieces: vec![("Old memo\r", true)], ..Word97::default() }.build();
+    let files = [
+        ("notes.txt", "txt", b"one\r\ntwo".to_vec()),
+        ("letter.rtf", "rtf", LETTER_RTF.as_bytes().to_vec()),
+        ("minutes.docx", "docx", docx),
+        ("memo.doc", "doc", doc),
+        ("renamed.doc", "rtf", LETTER_RTF.as_bytes().to_vec()),
+    ];
+    let dir = vectorcraft_testkit::TempDir::new("open-text");
+    for (name, format, bytes) in files {
+        let path = dir.join(name);
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(cmd::fileio::opens_in_parts(name, &bytes, &Value::Null), "{name}");
+        let mut memory = Session::new();
+        open_text(&mut memory, name, &bytes, json!({})).unwrap();
+        let reports = std::rc::Rc::new(std::cell::RefCell::new(vec![]));
+        let reported = std::rc::Rc::clone(&reports);
+        let sink: ProgressSink = std::rc::Rc::new(move |done, _, what| {
+            if what == READ_STEP {
+                reported.borrow_mut().push(done);
+            }
+        });
+        let mut disk = Session::new();
+        let r = scope(&CancelToken::new(), Some(sink), || disk.execute("document.open", &json!({"path": path.to_string_lossy()}))).unwrap();
+        assert_eq!(r["format"], format, "{name}");
+        assert_eq!(opened_text(&disk), opened_text(&memory), "{name}");
+        // The last report says that the read is at its end, whatever was left out.
+        let reports = reports.take();
+        let Some((end, parts)) = reports.split_last() else { panic!("{name}: no part was read") };
+        assert_eq!(*end, bytes.len() as u64, "{name}");
+        let read = parts.iter().copied().max().unwrap_or(0);
+        assert!(read < UNUSED as u64 / 2, "{name}: {read} bytes were read");
+    }
+
+    // The options of a text file apply to one on disk too.
+    let mut s = Session::new();
+    let path = dir.join("notes.txt").to_string_lossy().into_owned();
+    s.execute("document.open", &json!({"path": path, "text": {"removeLineReturns": true}})).unwrap();
+    assert_eq!(opened_text(&s).0, "one two");
+}
+
 /// A file without text, bad Text Import Options and a damaged file open nothing.
 #[test]
 fn text_files_that_cant_be_read_open_no_document() {

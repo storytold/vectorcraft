@@ -444,8 +444,8 @@ impl Session {
     }
 
     /// Is command `id` available with `params`, which name the objects `given`? `selects_first` tells that it
-    /// selects those objects before it runs. Clear, Cut, Copy, Change Case and a graph's commands need only a document
-    /// when their params name what they act on.
+    /// selects those objects before it runs. Clear, Cut, Copy, Change Case and the commands of a graph or a
+    /// Mockup need only a document when their params name what they act on.
     fn enabled_for_params(
         &mut self,
         spec: &CommandSpec,
@@ -459,7 +459,9 @@ impl Session {
             "edit.clear" => params.get("ids").is_some() || has("points") || has("meshPoints"),
             "edit.copy" | "edit.cut" => params.get("selectedArtboards").is_some(),
             "type.changeCase" => given.is_none() && has("selectedText"),
-            "graph.setData" | "graph.setType" | "graph.column" | "graph.marker" => has("id"),
+            "graph.setData" | "graph.setType" | "graph.column" | "graph.marker" | "object.mockup.release" => has("id"),
+            "object.mockup.make" => has("photo"),
+            "object.mockup.replaceArtwork" => has("id") || (has("ids") && cmd::mockup::selected_mockup(self).is_some()),
             _ => false,
         };
         if names_its_target {

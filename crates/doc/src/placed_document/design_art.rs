@@ -135,9 +135,10 @@ fn placements_as_symbols(n: &mut Arc<Node>, was: &Arc<Node>, d: &mut Document, n
         return;
     }
     let old = was.children().into_iter().flatten();
+    let clip_at = was.clipping_path_index();
     for (i, (c, w)) in n.children_mut().into_iter().flatten().zip(old).enumerate() {
         // Of a clipping group, only its clipping path gives a shape.
-        let clips = if was.clips() { i == 0 } else { clips };
+        let clips = clip_at.map_or(clips, |at| at == i);
         placements_as_symbols(c, w, d, names, name, clips);
     }
 }
