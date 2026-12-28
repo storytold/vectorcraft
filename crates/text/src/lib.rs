@@ -26,6 +26,7 @@ mod fitted;
 #[cfg(not(target_arch = "wasm32"))]
 mod font_folder;
 mod fontdb;
+mod glyph_needs;
 mod harakat;
 pub mod hyphen;
 mod justify;
@@ -73,6 +74,7 @@ pub use fontdb::{
     set_saved_font_list_dir, set_user_font_dirs, set_user_font_dirs_confined, style_weight, system_font_dirs, take_back_user_font_dirs,
     user_font_dirs, with_deep_stack,
 };
+pub use glyph_needs::GlyphNeeds;
 pub use hyphen::{
     hyphenation_exceptions, save_hyphenation_exceptions, set_hyphenation_exceptions, set_hyphenation_exceptions_by, take_back_hyphenation_exceptions,
 };
