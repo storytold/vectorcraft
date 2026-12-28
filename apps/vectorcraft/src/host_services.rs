@@ -926,7 +926,12 @@ pub(crate) fn services(window: Parent) -> Services {
     let print = printing::SystemPrint::new(&window);
     #[cfg(unix)]
     let clipboard_offer = Some(clipboard::offer_capture(window.clone()));
+    #[cfg(target_os = "macos")]
+    let drag_window = window.clone();
     Services {
+        // Art dragged out of the app's windows, with the formats Copy offers.
+        #[cfg(target_os = "macos")]
+        drag_out: Some(super::mac_drag::source(drag_window)),
         // Every format Copy offers and Paste reads. Its calls are marked for the hang report (`hang_watch`).
         clipboard: Some(Box::new(vectorcraft_ui_egui::hang_beacon::Marked(clipboard::system_clipboard(window)))),
         #[cfg(windows)]
