@@ -676,6 +676,7 @@ impl<'p> Builder<'p> {
         let objects = 1 + usize::from(n.extras().mask.is_some());
         let Some(left) = self.objects_left.checked_sub(objects) else {
             self.lines.remove(&n.id);
+            self.pages.round_strokes.remove(&n.id);
             self.warn(TOO_MANY_OBJECTS);
             return;
         };
