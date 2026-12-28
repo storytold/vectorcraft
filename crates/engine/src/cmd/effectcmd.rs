@@ -2241,9 +2241,11 @@ impl RasterBudget {
     }
 
     /// `evaluate`, taking the objects that its effects make from [`Self::objects_left`]. `None` once
-    /// they are more than that. An evaluation inside another one takes from the same objects.
+    /// they are more than that, or once effects would make more copies in paths on the way than
+    /// [`with_placement_work_limiting_copies`](vectorcraft_doc::live::with_placement_work_limiting_copies)
+    /// allows. An evaluation inside another one takes from the same objects.
     fn within_object_limit<T>(&mut self, evaluate: impl FnOnce(&mut Self) -> T) -> Option<T> {
-        use vectorcraft_doc::live::{reserve_placement_work, with_placement_work};
+        use vectorcraft_doc::live::{reserve_placement_work, with_placement_work_limiting_copies};
 
         if self.counting_objects {
             let art = evaluate(self);
@@ -2253,7 +2255,7 @@ impl RasterBudget {
         }
         self.counting_objects = true;
         let mut left = self.objects_left;
-        let made = with_placement_work(&mut left, || (evaluate(self), 0));
+        let made = with_placement_work_limiting_copies(&mut left, || (evaluate(self), 0));
         (self.objects_left, self.counting_objects) = (left, false);
         self.objects_refused |= made.is_none();
         made.map(|(art, _)| art)
