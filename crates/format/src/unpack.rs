@@ -253,8 +253,13 @@ impl<'a> Unpacked<'a> {
                 }
                 // To the end, so the stream's checksum is verified as before. A capped file's data
                 // must end within its cap from its start: one byte more is over the budget.
-                s.left = if capped { max_blobs.checked_sub(s.pos).ok_or(FormatError::TooBig)? } else { max_blobs };
-                s.skip(if capped { s.left.saturating_add(1) } else { max_blobs })?;
+                let remaining = if capped { max_blobs.checked_sub(s.pos).ok_or(FormatError::TooBig)? } else { max_blobs };
+                // A single final drain cannot restart. Let it read the remaining compressed
+                // input, including the footer when exactly zero output bytes remain.
+                s.left = remaining.saturating_add(1).max(file.len() as u64);
+                if s.skip(remaining.saturating_add(1))? > remaining {
+                    return Err(FormatError::TooBig);
+                }
             }
         }
         Ok(out)
@@ -419,6 +424,18 @@ mod tests {
         // entries larger than the cap together, or data that goes on past the cap after the
         // entries, are refused.
         let capped = |cap: u64| Unpacked::within_capped(&file, 64, MAX_UNPACKED, cap).unwrap();
+        let mut body = b"{}".to_vec();
+        body.extend(crate::BLOB_MAGIC);
+        body.extend([7u8; 128]);
+        let replayed = gzip(&body);
+        let read = |file: &[u8]| Unpacked::within_capped(file, 64, MAX_UNPACKED, 128).and_then(|u| u.entries(&[[1, 2], [2, 1], [127, 1]]));
+        assert!(read(&replayed).is_ok());
+        body.push(7);
+        assert!(matches!(read(&gzip(&body)), Err(FormatError::TooBig)));
+        let mut damaged = replayed;
+        let trailer = damaged.len() - 8;
+        damaged[trailer] ^= 1;
+        assert!(matches!(read(&damaged), Err(FormatError::NotVectorcraft(_))));
         assert_eq!(capped(4096).entries(&[[0, 16]]).unwrap(), vec![Some(Arc::new(tail[..16].to_vec()))]);
         assert!(matches!(capped(4095).entries(&[[0, 16]]), Err(FormatError::TooBig)));
         assert!(matches!(capped(4095).entries(&[[4095, 1]]), Err(FormatError::TooBig)));
