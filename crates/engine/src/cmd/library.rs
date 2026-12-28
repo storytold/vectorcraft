@@ -28,6 +28,7 @@ mod layers;
 mod linked;
 mod text;
 
+pub use linked::LinkedGraphic;
 pub use text::TEXT_ITEM_LOSSES;
 
 use std::collections::{HashMap, HashSet};
@@ -541,8 +542,9 @@ impl Libraries {
 
     /// Delete library `id` and its file, with the links to that file in the library folder: they
     /// would bring the library back, or lead nowhere. The links go first: after an error the library is
-    /// still there, to be deleted again. The link that a file of another library here has become stays.
-    fn delete(&mut self, id: &str) -> Result<()> {
+    /// still there, to be deleted again. The link that a file of another library here has become stays
+    /// → the warnings of [`Libraries::discard_linked`].
+    fn delete(&mut self, id: &str) -> Result<Vec<String>> {
         self.refresh_links(id);
         if let Some(path) = self.path(id) {
             for link in links_to(&path).into_iter().filter(|link| self.get(&stem_of(link)).is_none()) {
@@ -552,12 +554,12 @@ impl Libraries {
         }
         let linked = self.get(id).map(|lib| lib.linked_files(None)).unwrap_or_default();
         self.libs.retain(|(i, _)| i != id);
-        self.discard_linked(linked);
+        let warnings = self.discard_linked(linked);
         self.changed();
         if self.current.as_deref() == Some(id) {
             self.current = None;
         }
-        Ok(())
+        Ok(warnings)
     }
 }
 
@@ -1294,7 +1296,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Delete Library",
             [],
             None,
-            "{library?} delete a library (default: the current one) and its file; not undoable → null",
+            "{library?} delete a library (default: the current one) and its file; not undoable → null, or {warnings: [text]} when the files of graphics placed linked could not be deleted with it, whose links then still show the art",
             always,
             delete
         ),
@@ -1312,7 +1314,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Use Library Item",
             [],
             None,
-            "{library?, kind, item: name (graphic: id or name), center?: [x, y] (graphic, and text that isn't put inline; default: the first artboard's centre), place?: linked (graphic) | copy|withoutStyles|inline (text; default: copy), id?: type object, start?: byte, end?: byte, clear?: [id…] (text put inline; default: the type the Type tool edits, over its selection or at its caret, or with another `id` the end of its text; one of `start` and `end` alone is a caret; `clear` as in text.editRange), selectedText?: {id, start, end, clear?} (text put inline: the journal records the Type tool's selection here, for a replay), to?: fill|stroke (colors, gradients, patterns; default: the kind's), defaultsOnly?: bool (colors, gradients, patterns: paint only the defaults, as with paint.setFill's; the journal records it for an item used while the Live Paint Bucket is the active tool), recorded?: the item as it was when used (recorded in the journal so a replay matches)} graphic: place a copy centred on `center`, its resources pasted along (in a document in CMYK mode its RGB colors become CMYK, as edit.paste brings them), selected, one undo step; its area type keeps its lines: an object that would wrap type of another of the layers its art came from is placed without its text wrap options (objects in it keep theirs unless they would change its lines too), and `warning` tells when one keeps them because it wraps type of its own layer or holds area type; with `place: \"linked\"` the graphic is placed as a placed document linked to a file of its own, kept in the library folder, one undo step: a save of the graphic (library.editGraphic) writes the file again, and the link then updates as Preferences > File Handling > Update Links says; the link follows the graphic when it is renamed or moved to another library, and is missing once the graphic or its library is deleted; an error without a library folder (the web app, sessions without a window) and where the automation roots don't let the file be read; text: copy places it centered on `center` as a graphic, with its formatting and styles; withoutStyles places its text there with the default character and paragraph attributes and no styles; inline puts its text, with its formatting, into a type object in place of the range, the caret after it, one undo step (typing in progress is a step of its own); colors and gradients: paint the selection (and the defaults) as paint.setFill/paint.setStroke, a gradient fitting each object; a spot color links to the document's spot swatch of its ink's name, added when the document has none of that colour (a name taken by another colour gets a number), one undo step; patterns: add the pattern and its swatch to the document under the item's name (a name the document gives another pattern or swatch, or that a pattern or swatch the item's art uses has, gets a number; the same pattern is reused, whatever name the document gives it, or, when its art links to the document's own color of a name, under the item's name, the pattern's name in the item or a numbered copy of one; a global or spot color its art links to whose name the document gives another color comes in numbered, or as the document's numbered copy of the same color, and the pattern links to it) and paint the selection (and the defaults) with it, one undo step; charStyle/paraStyle: add the style to the document (a name taken by different attributes gets a number; a character style's color linked to a swatch that isn't a global or spot swatch of the document keeps the color it shows, unlinked; the patterns its characters are painted with come along, a pattern whose name the document gives another one under a number) and apply it to the selected text, one undo step; colorTheme: refused (library.addToSwatches adds one) → {kind, ids?, linked?: true (a graphic placed linked), style?, id?, caret?, warning?: as symbol.addFromLibrary (a graphic: its type can flow another way), warnings?: [as symbol.addFromLibrary's warning, for a graphic, as separate strings]} (id and caret: the type object and the byte in it where the caret goes, after the text put inline; in threaded text that can be another frame, and between two frames it is the one the text was put into)",
+            "{library?, kind, item: name (graphic: id or name), center?: [x, y] (graphic, and text that isn't put inline; default: the first artboard's centre), place?: copy|linked (graphic; default: copy) | copy|withoutStyles|inline (text; default: copy), id?: type object, start?: byte, end?: byte, clear?: [id…] (text put inline; default: the type the Type tool edits, over its selection or at its caret, or with another `id` the end of its text; one of `start` and `end` alone is a caret; `clear` as in text.editRange), selectedText?: {id, start, end, clear?} (text put inline: the journal records the Type tool's selection here, for a replay), to?: fill|stroke (colors, gradients, patterns; default: the kind's), defaultsOnly?: bool (colors, gradients, patterns: paint only the defaults, as with paint.setFill's; the journal records it for an item used while the Live Paint Bucket is the active tool), recorded?: the item as it was when used (recorded in the journal so a replay matches)} graphic: place a copy centred on `center`, its resources pasted along (in a document in CMYK mode its RGB colors become CMYK, as edit.paste brings them), selected, one undo step; its area type keeps its lines: an object that would wrap type of another of the layers its art came from is placed without its text wrap options (objects in it keep theirs unless they would change its lines too), and `warning` tells when one keeps them because it wraps type of its own layer or holds area type; with `place: \"linked\"` the graphic is placed as a placed document linked to a file of its own, kept in the library folder, one undo step: a save of the graphic (library.editGraphic) writes the file again, and the link then updates as Preferences > File Handling > Update Links says; the link follows the graphic when it is renamed or moved to another library, and is missing once the graphic or its library is deleted; an error without a library folder (the web app, sessions without a window), when the library's file is gone and where the automation roots don't let the file be read; text: copy places it centered on `center` as a graphic, with its formatting and styles; withoutStyles places its text there with the default character and paragraph attributes and no styles; inline puts its text, with its formatting, into a type object in place of the range, the caret after it, one undo step (typing in progress is a step of its own); colors and gradients: paint the selection (and the defaults) as paint.setFill/paint.setStroke, a gradient fitting each object; a spot color links to the document's spot swatch of its ink's name, added when the document has none of that colour (a name taken by another colour gets a number), one undo step; patterns: add the pattern and its swatch to the document under the item's name (a name the document gives another pattern or swatch, or that a pattern or swatch the item's art uses has, gets a number; the same pattern is reused, whatever name the document gives it, or, when its art links to the document's own color of a name, under the item's name, the pattern's name in the item or a numbered copy of one; a global or spot color its art links to whose name the document gives another color comes in numbered, or as the document's numbered copy of the same color, and the pattern links to it) and paint the selection (and the defaults) with it, one undo step; charStyle/paraStyle: add the style to the document (a name taken by different attributes gets a number; a character style's color linked to a swatch that isn't a global or spot swatch of the document keeps the color it shows, unlinked; the patterns its characters are painted with come along, a pattern whose name the document gives another one under a number) and apply it to the selected text, one undo step; colorTheme: refused (library.addToSwatches adds one) → {kind, ids?, linked?: true (a graphic placed linked), style?, id?, caret?, warning?: as symbol.addFromLibrary (a graphic: its type can flow another way), warnings?: [as symbol.addFromLibrary's warning, for a graphic, as separate strings]} (id and caret: the type object and the byte in it where the caret goes, after the text put inline; in threaded text that can be another frame, and between two frames it is the one the text was put into)",
             has_doc,
             use_item
         ),
@@ -1339,7 +1341,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Delete Library Item",
             [],
             None,
-            "{library?, kind, item: name (graphic: id or name) | items: [{kind, item}] (in place of `kind` and `item`)} delete an item, or several (out of their groups too) → null",
+            "{library?, kind, item: name (graphic: id or name) | items: [{kind, item}] (in place of `kind` and `item`)} delete an item, or several (out of their groups too) → null, or {warnings: [text]} when the file of a graphic placed linked could not be deleted with it, whose links then still show the art",
             always,
             remove_item
         ),
@@ -1548,9 +1550,14 @@ fn rename(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     let id = library_id(s, p, "library.delete")?;
-    s.libraries.delete(&id)?;
+    let warnings = s.libraries.delete(&id)?;
     end_edits(s, &id, None);
-    ok()
+    deleted(&warnings)
+}
+
+/// The reply of a command that deleted a library or items of one: null, or `{warnings}`.
+fn deleted(warnings: &[String]) -> Result<Value> {
+    if warnings.is_empty() { ok() } else { Ok(json!({ "warnings": warnings })) }
 }
 
 /// `base`, or `base 2`, `base 3`… the first that `taken` doesn't hold, with `base` cut so that the
@@ -2220,8 +2227,14 @@ fn graphic_to_place(mut doc: Document) -> (Clipboard, bool) {
 fn use_item(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "library.use";
     super::switch_or(p, "defaultsOnly", false, C)?;
-    if p.get("place").and_then(Value::as_str) == Some("linked") {
-        return linked::use_linked(s, p);
+    match (Kind::of(p, C)?, p.get("place").and_then(Value::as_str)) {
+        (Kind::Graphic, _) => match super::text_param(p, "place", C)? {
+            Some("linked") => return linked::use_linked(s, p),
+            None | Some("copy") => {}
+            Some(_) => return Err(bad(C, "`place` must be copy or linked")),
+        },
+        (_, Some("linked")) => return Err(bad(C, "only a graphic can be placed linked")),
+        _ => {}
     }
     // A replay (the journal) carries what the item was, so it doesn't depend on the library.
     let recorded = p.get("recorded").cloned();
@@ -2550,11 +2563,11 @@ fn remove_item(s: &mut Session, p: &Value) -> Result<Value> {
         lib.remove_items(&refs);
         Ok((refs, linked))
     })?;
-    s.libraries.discard_linked(linked);
+    let warnings = s.libraries.discard_linked(linked);
     for r in &removed {
         end_edits(s, &id, Some(r));
     }
-    ok()
+    deleted(&warnings)
 }
 
 fn copy_items(s: &mut Session, p: &Value) -> Result<Value> {
