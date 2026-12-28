@@ -6172,6 +6172,42 @@ mod tests {
         Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::basic(fill, Paint::None, 0.0)))
     }
 
+    #[test]
+    fn derived_paint_unlocks_with_its_retained_group() {
+        use super::super::containers::TypePaint;
+        use crate::import::ai::read::types::GState;
+
+        let mut reader = Reader::new(&[]);
+        let inherited = GState { locked: true, lock_origin: Some(1), ..GState::default() };
+        let own = GState { lock_origin: Some(2), ..inherited.clone() };
+        let kind = square(2, Paint::None).kind.clone();
+        let fill = Paint::solid(vectorcraft_color::Color::BLACK);
+        let painted = |reader: &mut Reader<'_>, gs: &GState| {
+            let mut node = reader.new_node(kind.clone(), gs);
+            node.appearance = Appearance::basic(fill.clone(), Paint::None, 0.0).into();
+            node
+        };
+        let mut clipping_path = painted(&mut reader, &inherited);
+        clipping_path.set_clipping_path(true);
+        let detached = reader.fill_apart(&mut clipping_path).unwrap().expect("the detached fill");
+
+        let text = vectorcraft_doc::TextObject::point(kurbo::Point::ORIGIN, "A", Default::default());
+        let mut text = reader.new_node(NodeKind::Text(Box::new(text)), &inherited);
+        text.appearance = Appearance::basic(fill.clone(), Paint::None, 0.0).into();
+        let mut paint = TypePaint::default();
+        reader.take_type_paint(Some(&mut text), None, &mut paint, &inherited, false).unwrap();
+        let [text_paint] = paint.under.as_slice() else { panic!("{paint:?}") };
+        assert!(detached.locked && text_paint.locked);
+
+        let independent = painted(&mut reader, &own);
+        let children = vec![Arc::new(detached), Arc::new(text_paint.clone()), Arc::new(independent)];
+        let mut group = reader.new_node(NodeKind::Group { children, clip: false }, &inherited);
+        remove_inherited_look_locks(&mut group, &reader.lock_origins);
+
+        assert!(group.locked);
+        assert_eq!(group.children().unwrap().iter().map(|c| c.locked).collect::<Vec<_>>(), [false, false, true]);
+    }
+
     /// Refused outline-dependent effects leave the path and drawing budgets for later comparisons.
     #[test]
     fn refused_brush_effects_leave_checks_for_later_paths() {
