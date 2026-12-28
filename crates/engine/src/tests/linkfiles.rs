@@ -10,7 +10,7 @@ use serde_json::json;
 
 use crate::Session;
 use crate::cmd::findfiles::{self, Limits, Rules, Visitor};
-use crate::cmd::linkfiles::{self, LinkSearch, Sought};
+use crate::cmd::linkfiles::{self, LinkFiles, LinkSearch, Sought};
 use crate::tests_links::{RED, png};
 
 include!("support/linkfiles.rs");
@@ -36,7 +36,8 @@ fn stop_ends_only_the_search_it_names() {
     let (tx, rx) = mpsc::channel();
     let search = findfiles::start(root.clone(), s.search_rules.clone(), Limits::default(), 1, 2, Arc::new(Blocked(Mutex::new(rx)))).unwrap();
     let links = vec![Sought { name: "a.png".into(), path: "/gone/a.png".into(), ids: vec![], size: None, hash: None }];
-    s.link_search = Some(LinkSearch { id: 7, folder: root.to_string_lossy().into_owned(), doc: None, links, sizes: Arc::default(), search });
+    let files = Arc::new(LinkFiles::new(links, Arc::default()));
+    s.link_search = Some(LinkSearch { id: 7, folder: root.to_string_lossy().into_owned(), doc: None, files, search });
     let until = Instant::now() + WAIT;
     while s.execute("links.findFiles", &json!({})).unwrap()["searched"]["read"] != 1 && Instant::now() < until {
         std::thread::sleep(Duration::from_millis(2));

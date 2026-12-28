@@ -351,19 +351,20 @@ fn accept(app: &mut VectorcraftApp, fields: &Map<String, Value>) -> Result<(), S
         // Options the tool would refuse leave the dialog open, before the flare is accepted.
         vectorcraft_tools::option_check::check_values(vectorcraft_tools::create("flare").as_ref(), &values)?;
     }
-    match app.object_dialogs_flare_mut().as_mut().and_then(|open| open.preview.take()) {
-        // Accept the preview once; option persistence follows successful artwork creation.
-        Some(preview) => {
-            if let Err(e) = preview.commit(app, &cmd, params) {
-                if let Some(open) = app.object_dialogs_flare_mut().as_mut() {
-                    open.preview = Some(LivePreview::default());
-                }
-                return Err(e);
-            }
+    let preview = app.object_dialogs_flare_mut().as_mut().and_then(|open| open.preview.take());
+    let previewed = preview.is_some();
+    let outer = app.session_mut().set_drawn_by_hand(true);
+    // Accept the preview once; option persistence follows successful artwork creation.
+    let drawn = match preview {
+        Some(preview) => preview.commit(app, &cmd, params),
+        None => app.run(&cmd, params),
+    };
+    app.session_mut().set_drawn_by_hand(outer);
+    if let Err(e) = drawn {
+        if previewed && let Some(open) = app.object_dialogs_flare_mut().as_mut() {
+            open.preview = Some(LivePreview::default());
         }
-        None => {
-            app.run(&cmd, params)?;
-        }
+        return Err(e);
     }
     if editing { Ok(()) } else { tool_options::set_options(app, "flare", values) }
 }

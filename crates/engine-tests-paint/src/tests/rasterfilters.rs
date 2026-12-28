@@ -383,6 +383,9 @@ fn glass_refuses_a_texture_that_is_not_an_image() {
     let not_stored = "textureImage: give {path} or {name, dataBase64}";
     let refused = [
         (json!({"name": "a.png", "dataBase64": junk}), "not an image VectorCraft reads"),
+        (json!({"path": 5, "dataBase64": junk}), "`path` must be a string"),
+        (json!({"name": 5, "dataBase64": junk}), "`name` must be a string"),
+        (json!({"path": "C:/no/such/texture.png", "dataBase64": 5}), "`dataBase64` must be a string"),
         (json!("bm90IGEgdGV4dHVyZQ=="), not_stored),
         (json!(5), not_stored),
         (json!({"path": "C:/no/such/texture.png"}), "texture.png"),

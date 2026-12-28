@@ -316,6 +316,7 @@ group = "Pen"
 shown_when = [
     "The Pen or the Quick Pen while drawing, over the first anchor of the path (a click closes it).",
     "The Curvature tool over its first point (three points or more), or near the other end of the current open path.",
+    "The Line Segment, Arc or Three-Point Arc tool with Join to Open Path Ends on, over the other end of the path it continues: ending there closes the path.",
 ]
 hotspot = "The nib's tip."
 look = "The Pen nib with a ring badge (closing the loop)."
@@ -327,6 +328,7 @@ shown_when = [
     "The Pen (not drawing) over an end of an open path (a click continues it).",
     "The Curvature tool over an open end.",
     "The Quick Pen (not drawing) over an end of an open path (a click continues it, a drag on a selected path's end moves it).",
+    "The Line Segment, Arc, Three-Point Arc or Paintbrush tool with Join to Open Path Ends on, before a press over an end of an open path: what is drawn from there continues the path.",
 ]
 hotspot = "The nib's tip."
 look = "The Pen nib with a slash badge."
@@ -334,7 +336,10 @@ look = "The Pen nib with a slash badge."
 [[cursor]]
 id = "PenJoin"
 group = "Pen"
-shown_when = ["The Pen or the Quick Pen while drawing, over an end of another open path (a click joins the two)."]
+shown_when = [
+    "The Pen or the Quick Pen while drawing, over an end of another open path (a click joins the two).",
+    "The Line Segment, Arc, Three-Point Arc or Paintbrush tool with Join to Open Path Ends on, while drawing over an end of another open path: ending there joins that path.",
+]
 hotspot = "The nib's tip."
 look = "The Pen nib with a badge showing a line running into an end point."
 
@@ -742,7 +747,7 @@ group = "Drawing and editing tools"
 shown_when = [
     "The Pencil tool with Alt pressed after the drag starts, when Alt key toggles to Smooth Tool is off: releasing the mouse button with Alt still held closes the path. A drag started with Shift or Alt held draws an open straight line and does not show this cursor.",
     "The Pencil tool while a freehand stroke is drawn back to within Close Paths When Ends Are Within of its start: releasing the mouse button there closes the path.",
-    "The Pencil tool while a stroke continuing a selected open path, freehand or a straight line, is drawn to within Close Paths When Ends Are Within of that path's other end: releasing the mouse button there closes the path.",
+    "The Pencil tool while a stroke continuing a selected open path, freehand or a straight line, is drawn to within Close Paths When Ends Are Within of that path's other end, or onto that end with Join to Open Path Ends on: releasing the mouse button there closes the path.",
 ]
 hotspot = "The lead tip."
 look = "The Pencil cursor with a ring badge (closing the loop), like PenClose."
@@ -762,6 +767,7 @@ group = "Drawing and editing tools"
 shown_when = [
     "The Pencil tool over an end of a selected open path, within Edit Selected Paths, before a press, except with Alt held when Alt key toggles to Smooth Tool is on: the press continues the path from that end, freehand, or with a straight line when Shift or Alt is held.",
     "The Pencil tool while a stroke continuing a selected path ends within Edit Selected Paths of an open end of another path selected at the press: releasing the mouse button connects the two.",
+    "The Pencil tool with Join to Open Path Ends on, over an end of any open path before a press (the stroke continues it) or while a stroke ends there (the stroke joins it).",
 ]
 hotspot = "The lead tip."
 look = "The Pencil cursor with a short badge line rising to the right, where PencilClose has its ring (the stroke carries on from the path)."
@@ -779,6 +785,7 @@ group = "Drawing and editing tools"
 shown_when = [
     "The Paintbrush tool with Alt held while drawing, or before a press when no path is selected that the Smooth tool can act on (with one selected, Smooth shows): releasing the mouse button with Alt still held closes the path.",
     "The Paintbrush tool while a stroke is drawn back to within Close Paths When Ends Are Within of its start: releasing the mouse button there closes the path.",
+    "The Paintbrush tool with Join to Open Path Ends on, while a stroke that continues a path ends on that path's other end: releasing the mouse button there closes the path.",
 ]
 hotspot = "The bristle tip."
 look = "The Paintbrush cursor with a ring badge (closing the loop), like PenClose."

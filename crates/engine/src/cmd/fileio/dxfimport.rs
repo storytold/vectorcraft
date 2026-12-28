@@ -8,12 +8,12 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use serde::Deserialize;
 use serde_json::{Value, json};
-use vectorcraft_cad::{ImportOptions, XrefFile, Xrefs};
+use vectorcraft_cad::{ImportOptions, XrefData, XrefFile, Xrefs};
 use vectorcraft_doc::{Document, Unit};
 
 use super::super::{CommandSpec, Result, Session, always, bad, cmd, str_param};
 use super::reader::{Read, Reading, Source};
-use super::{document_path, err, file_stamp, read_file_head, source};
+use super::{document_path, err, file_stamp, source};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![cmd!(
@@ -21,7 +21,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "DXF Info",
         [],
         None,
-        "{path} or {name?, dataBase64} what a DXF or DWG drawing holds → {version (2018, R12…; a DWG's is that of the DXF it converts to), units (its drawing unit: Millimeters, Inches, Unitless…), layouts: [\"Model\", paper layouts…], layers: [name…], xrefs: [{name, path (as stored), found (the file found at its stored path as document.open looks for it, or null; the file is not read and xrefPaths is not applied, so an import can still leave it out), checked (false past the first 256 references with a stored path: found is null because the file was not looked for, not because it is missing)}] (its external references and overlays), unit, scale (the default ratio: 1 unit = scale drawing units, the drawing at 1:1)}",
+        "{path} or {name?, dataBase64} what a DXF or DWG drawing holds → {version (2018, R12…; a DWG's is that of the DXF it converts to), units (its drawing unit: Millimeters, Inches, Unitless…), layouts: [\"Model\", paper layouts…], layers: [name…], xrefs: [{name, path (as stored), found (the file found at its stored path as document.open looks for it, or null; the file is not read and xrefPaths is not applied, so an import can still leave it out), checked (false past the first 256 references with a stored path in the web app or where the free memory isn't known: found is null because the file was not looked for, not because it is missing)}] (its external references and overlays), unit, scale (the default ratio: 1 unit = scale drawing units, the drawing at 1:1)}",
         always,
         dxf_info
     )]
@@ -153,14 +153,19 @@ fn import(file: Source<'_>, o: &ImportOptions, path: Option<&str>, xrefs: Option
 /// again ([`super::LoadOptions::xrefs`]). A later read draws a reference from here when its file is gone,
 /// can't be read, is too large or isn't a drawing by then. Cycle detection uses the first file identity
 /// when a reference uses kept bytes or the current identity lookup fails. Kept self-references follow
-/// the drawing's current identity. One read finds at most 64 files and 256 MB.
+/// the drawing's current identity. It keeps files of at most [`vectorcraft_cad::MAX_XREF_BYTES`] together:
+/// a later read finds the others on disk only.
 #[derive(Clone, Debug, Default)]
 pub struct KeptXrefs(Arc<Mutex<XrefFiles>>);
 
 #[derive(Debug, Default)]
 struct XrefFiles {
     /// The path and the bytes of each file.
-    found: HashMap<XrefKey, (String, Vec<u8>)>,
+    found: HashMap<XrefKey, (String, Arc<Vec<u8>>)>,
+    /// Kept snapshots by resolved path.
+    snapshots: HashMap<String, Vec<Arc<Vec<u8>>>>,
+    /// How many bytes `found` keeps.
+    kept: u64,
     /// File identities by path, including those of the drawing itself and references skipped as cycles.
     identities: HashMap<String, String>,
     /// Paths whose latest read returns the kept bytes.
@@ -180,19 +185,52 @@ struct XrefFiles {
 }
 
 impl XrefFiles {
+    /// Whether `more` bytes fit in [`vectorcraft_cad::MAX_XREF_BYTES`] with those kept.
+    fn has_room(&self, more: u64) -> bool {
+        self.kept.saturating_add(more) <= vectorcraft_cad::MAX_XREF_BYTES
+    }
+
+    /// Keeps the file at `path`, which holds `bytes`, for `key`.
+    fn hold(&mut self, key: XrefKey, path: String, bytes: Arc<Vec<u8>>) {
+        self.kept = self.kept.saturating_add(bytes.len() as u64);
+        self.snapshots.entry(path.clone()).or_default().push(bytes.clone());
+        self.found.insert(key, (path, bytes));
+    }
+
     /// Another import of the drawing looks its files up again.
     fn start_import(&mut self) {
         self.current_identities.clear();
         self.earlier_identities.clear();
     }
 
-    /// A later import read `bytes` from the file at `path`.
-    fn note_read_again(&mut self, path: &str, bytes: &[u8]) {
-        if self.found.values().any(|(first_path, first)| first_path == path && first == bytes) {
+    /// A later import found `file` at `path`.
+    fn note_read_again(&mut self, path: &str, file: Source<'_>) {
+        if self.snapshots.get(path).is_some_and(|first| first.iter().any(|bytes| holds(file, bytes))) {
             self.unchanged_paths.insert(path.to_owned());
         } else {
             self.unchanged_paths.remove(path);
         }
+    }
+}
+
+/// How much of a file on disk is compared or hashed at a time.
+pub(super) const COMPARE_STEP: usize = 1 << 20;
+
+/// Whether `file` holds exactly `bytes`; false when it can't be read.
+pub(super) fn holds(file: Source<'_>, bytes: &[u8]) -> bool {
+    // Each chunk of a file is as long as the step, but the last one.
+    file.len() == bytes.len() as u64
+        && file.chunks(COMPARE_STEP).zip(bytes.chunks(COMPARE_STEP)).all(|(chunk, own)| chunk.is_ok_and(|chunk| *chunk == *own))
+}
+
+/// All the bytes of `file`, shared where they are in memory; `None` when they can't be read.
+fn whole(file: &XrefData) -> Option<Arc<Vec<u8>>> {
+    match file {
+        XrefData::Memory(bytes) => Some(bytes.clone()),
+        XrefData::Disk(file) => match Source::File(file).whole() {
+            Ok(Source::Shared(bytes)) => Some(bytes.clone()),
+            _ => None,
+        },
     }
 }
 
@@ -269,35 +307,37 @@ impl KeptXrefs {
     /// was found at another path because the kept file is gone, returns the kept file if it is a drawing of
     /// at most `max` bytes, with its own path, which its references are found from. Records which paths use
     /// kept bytes.
-    fn keep(&self, key: XrefKey, max: u64, file: XrefFile) -> XrefFile {
+    fn keep(&self, key: XrefKey, max: u64, mut file: XrefFile) -> XrefFile {
         let first_path = self.0.lock().unwrap_or_else(PoisonError::into_inner).found.get(&key).map(|(path, _)| path.clone());
         let elsewhere = first_path
             .filter(|first| matches!(&file, XrefFile::Read { path, .. } if path != first))
             .is_some_and(|first| existing_file_identity(&first).is_none());
         let mut files = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let drawing = |bytes: &[u8]| vectorcraft_cad::info(bytes).is_ok();
+        let drawing = |file: Source<'_>| vectorcraft_cad::info_of(file).is_ok();
         if let Some((first_path, first)) = files.found.get(&key) {
-            let same = matches!(&file, XrefFile::Read { bytes, .. } if bytes == first);
-            if (elsewhere || !matches!(&file, XrefFile::Read { bytes, .. } if same || drawing(bytes)))
+            let same = matches!(&file, XrefFile::Read { file, .. } if holds(file.source(), first));
+            if (elsewhere || !matches!(&file, XrefFile::Read { file, .. } if same || drawing(file.source())))
                 && first.len() as u64 <= max
-                && drawing(first)
-                && let Some(bytes) = super::kept_bytes(first)
+                && drawing(Source::Shared(first))
             {
-                let path = first_path.clone();
+                let (path, bytes) = (first_path.clone(), first.clone());
                 files.kept_paths.insert(path.clone());
                 files.used |= !same;
-                return XrefFile::Read { path, bytes };
+                return XrefFile::Read { path, file: XrefData::Memory(bytes) };
             }
         } else if !files.complete
-            && let XrefFile::Read { path, bytes } = &file
-            && let Some(bytes) = super::kept_bytes(bytes)
+            && let XrefFile::Read { path, file: found } = &mut file
+            && files.has_room(found.source().len())
+            && let Some(bytes) = whole(found)
         {
-            files.found.insert(key, (path.clone(), bytes));
+            // The import reads what is kept.
+            *found = XrefData::Memory(bytes.clone());
+            files.hold(key, path.clone(), bytes);
         }
-        if let XrefFile::Read { path, bytes } = &file {
+        if let XrefFile::Read { path, file } = &file {
             files.kept_paths.remove(path);
             if files.complete {
-                files.note_read_again(path, bytes);
+                files.note_read_again(path, file.source());
             }
         }
         file
@@ -332,27 +372,31 @@ pub const MAX_HELD_BYTES: usize = 512 << 20;
 /// references.
 pub type PreviewDrawing = (vectorcraft_cad::Imported, Vec<vectorcraft_cad::dwg::Held>, Option<String>);
 
-/// Import a preview, keeping referenced DWG conversions for the dialog's later reads, up to
-/// [`MAX_HELD_BYTES`] of DXF: Open or Place converts the others again.
-pub fn import_drawing_held(bytes: &[u8], o: &ImportOptions, path: Option<&str>) -> std::result::Result<PreviewDrawing, String> {
-    import_drawing_held_within(bytes, o, path, MAX_HELD_BYTES)
+/// Import the drawing in `file`, which can be on disk, for a preview, keeping referenced DWG conversions for
+/// the dialog's later reads, up to [`MAX_HELD_BYTES`] of DXF: Open or Place converts the others again.
+pub fn import_drawing_held(file: Source<'_>, o: &ImportOptions, path: Option<&str>) -> std::result::Result<PreviewDrawing, String> {
+    import_drawing_held_within(file, o, path, MAX_HELD_BYTES)
 }
 
 /// [`import_drawing_held`], keeping conversions of at most `budget` bytes of DXF together.
 pub(super) fn import_drawing_held_within(
-    bytes: &[u8],
+    file: Source<'_>,
     o: &ImportOptions,
     path: Option<&str>,
     budget: usize,
 ) -> std::result::Result<PreviewDrawing, String> {
     let held = std::cell::RefCell::new(HeldConversions::default());
     let keep = |file: XrefFile| {
-        if let XrefFile::Read { bytes, .. } = &file
-            && vectorcraft_cad::dwg::is_dwg(bytes)
+        if let XrefFile::Read { file, .. } = &file
+            && vectorcraft_cad::dwg::is_dwg(file.source().head())
         {
-            held.borrow_mut().found(bytes);
-            if let Ok(conversion) = vectorcraft_cad::dwg::hold(bytes) {
-                held.borrow_mut().add(bytes, conversion, budget);
+            let source = file.source();
+            let key = vectorcraft_cad::dwg::check_input_size(source).ok().and_then(|()| bytes_key(source));
+            held.borrow_mut().found(key);
+            if let Some(key) = key
+                && let Ok(conversion) = vectorcraft_cad::dwg::hold_from(source)
+            {
+                held.borrow_mut().add(key, conversion, budget);
             }
         }
         file
@@ -364,7 +408,9 @@ pub(super) fn import_drawing_held_within(
         given: &|path, max| keep(read_given_xref(path, max)),
         identity: &file_identity,
     };
-    let (imported, refused) = vectorcraft_cad::import_or_fitted(bytes, o, &xrefs)?;
+    let read = vectorcraft_cad::import_or_fitted(file, o, &xrefs);
+    file.finish().map_err(|e| e.to_string())?;
+    let (imported, refused) = read?;
     Ok((imported, held.into_inner().kept, refused))
 }
 
@@ -375,37 +421,41 @@ pub(super) struct HeldConversions {
     pub kept: Vec<vectorcraft_cad::dwg::Held>,
     /// How many bytes of DXF `kept` holds.
     charged: usize,
-    /// The hash and length of the DWG bytes of each of `kept`.
-    kept_keys: Vec<(u64, usize)>,
-    /// The last conversion past the budget, by a hash and the length of its DWG bytes. The import
+    /// The keys of the DWG drawings of `kept`.
+    kept_keys: Vec<BytesKey>,
+    /// The last conversion past the budget, by the key of its DWG drawing. The import
     /// reads each drawing right after it is found, so this is held only until another DWG drawing
     /// is found ([`HeldConversions::found`]).
-    pub reading: Option<((u64, usize), vectorcraft_cad::dwg::Held)>,
+    pub reading: Option<(BytesKey, vectorcraft_cad::dwg::Held)>,
 }
 
-/// A hash and the length of `bytes`.
-fn bytes_key(bytes: &[u8]) -> (u64, usize) {
-    use std::hash::{Hash, Hasher};
+/// A hash and the length of a file's bytes.
+pub(super) type BytesKey = (u64, u64);
+
+/// The [`BytesKey`] of `file`; `None` when it can't be read.
+pub(super) fn bytes_key(file: Source<'_>) -> Option<BytesKey> {
+    use std::hash::Hasher;
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    bytes.hash(&mut h);
-    (h.finish(), bytes.len())
+    for chunk in file.chunks(COMPARE_STEP) {
+        h.write(&chunk.ok()?);
+    }
+    Some((h.finish(), file.len()))
 }
 
 impl HeldConversions {
-    /// The import found a DWG drawing of `bytes`: the last conversion past the budget is let go
+    /// The import found the DWG drawing of `found`: the last conversion past the budget is let go
     /// before another drawing is converted, and kept for the same drawing or one `kept` holds,
     /// which needs no conversion.
-    pub fn found(&mut self, bytes: &[u8]) {
+    pub fn found(&mut self, found: Option<BytesKey>) {
         let Some((key, _)) = &self.reading else { return };
-        let found = bytes_key(bytes);
-        if *key != found && !self.kept_keys.contains(&found) {
+        if !found.is_some_and(|found| *key == found || self.kept_keys.contains(&found)) {
             self.reading = None;
         }
     }
 
-    /// Hold `conversion` of `bytes`: in `kept` while `budget` bytes of DXF allow it, else until
-    /// another drawing is found.
-    pub fn add(&mut self, bytes: &[u8], conversion: vectorcraft_cad::dwg::Held, budget: usize) {
+    /// Hold `conversion` of the drawing of `key`: in `kept` while `budget` bytes of DXF allow it, else
+    /// until another drawing is found.
+    pub fn add(&mut self, key: BytesKey, conversion: vectorcraft_cad::dwg::Held, budget: usize) {
         // A drawing referenced again shares the conversion already kept: it is charged once.
         if self.kept.iter().any(|h| h.same(&conversion)) {
             return;
@@ -414,9 +464,9 @@ impl HeldConversions {
         if total <= budget {
             self.charged = total;
             self.kept.push(conversion);
-            self.kept_keys.push(bytes_key(bytes));
+            self.kept_keys.push(key);
         } else {
-            self.reading = Some((bytes_key(bytes), conversion));
+            self.reading = Some((key, conversion));
         }
     }
 }
@@ -486,17 +536,17 @@ pub fn read_given_xref(path: &str, max: u64) -> XrefFile {
     read_found(path.to_string(), size, max)
 }
 
-/// The file at `path`, `size` bytes, when it holds at most `max` bytes.
+/// The file at `path`, `size` bytes, when it holds at most `max` bytes, opened to be read in parts.
 fn read_found(path: String, size: u64, max: u64) -> XrefFile {
     if size > max {
         return XrefFile::TooLarge { path };
     }
-    // The file can grow after it is measured: at most one byte past `max` is read.
-    let limit = usize::try_from(max).unwrap_or(usize::MAX).saturating_add(1);
-    match read_file_head(&path, limit) {
-        Ok(bytes) if bytes.len() as u64 > max => XrefFile::TooLarge { path },
-        Ok(bytes) => XrefFile::Read { path, bytes },
-        Err(_) => XrefFile::NotFound,
+    match super::access::open_xref(&path) {
+        // The file can grow after it is measured.
+        Ok(Some(file)) if file.len() > max => XrefFile::TooLarge { path },
+        Ok(Some(file)) => XrefFile::Read { path, file: XrefData::Disk(Arc::new(file)) },
+        Ok(None) => XrefFile::NotFound,
+        Err(why) => XrefFile::Unreadable { path, why: why.to_string() },
     }
 }
 
@@ -527,6 +577,7 @@ fn dxf_info(_: &mut Session, p: &Value) -> Result<Value> {
     vectorcraft_doc::cancel::check()?;
     let i = info.map_err(err)?;
     // As many references are looked for as an import looks for; the rest are listed unchecked.
+    let most = vectorcraft_cad::xref_lookups();
     let mut lookups = 0usize;
     let xrefs: Vec<Value> = i
         .xrefs
@@ -535,13 +586,14 @@ fn dxf_info(_: &mut Session, p: &Value) -> Result<Value> {
             if x.path.is_empty() {
                 return json!({"name": x.name, "path": x.path, "found": null, "checked": true});
             }
-            if lookups >= vectorcraft_cad::MAX_XREF_LOOKUPS {
+            if lookups >= most || vectorcraft_doc::cancel::is_cancelled() {
                 return json!({"name": x.name, "path": x.path, "found": null, "checked": false});
             }
             lookups += 1;
             json!({"name": x.name, "path": x.path, "found": find_xref(&x.path, path), "checked": true})
         })
         .collect();
+    vectorcraft_doc::cancel::check()?;
     Ok(json!({
         "version": i.version,
         "units": i.units,
@@ -551,4 +603,18 @@ fn dxf_info(_: &mut Session, p: &Value) -> Result<Value> {
         "unit": i.unit.label(),
         "scale": i.scale,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_references_kept_for_a_later_read_stay_within_their_allowance() {
+        let max = vectorcraft_cad::MAX_XREF_BYTES;
+        let mut files = XrefFiles::default();
+        assert_eq!([max, max + 1].map(|n| files.has_room(n)), [true, false]);
+        files.hold(XrefKey::Given("plan.dxf".into()), "plan.dxf".into(), Arc::new(vec![0; 10]));
+        assert_eq!([max - 10, max - 9].map(|n| files.has_room(n)), [true, false]);
+    }
 }

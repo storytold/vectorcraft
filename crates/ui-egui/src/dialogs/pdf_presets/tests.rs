@@ -76,7 +76,7 @@ fn confirm_editor(app: &mut VectorcraftApp) -> bool {
 #[test]
 fn new_edit_and_delete_go_through_the_preset_editor() {
     let mut app = app();
-    open(&mut app, Some("Press Quality"));
+    open(&mut app, Some("Press Quality")).unwrap();
     assert_eq!(manager_fields(&mut app)["selected"], "Press Quality");
     // New… opens the editor on a copy of the selected preset; its OK saves it and comes back.
     press(&mut app, ManagerAction::New);
@@ -102,7 +102,7 @@ fn new_edit_and_delete_go_through_the_preset_editor() {
     assert!(editor_open(&app), "stays open on a taken name");
     // Built-in presets can't be edited; Delete selects the preset above.
     assert!(open_preset(&mut app, &json!({"name": "Press Quality"})).is_err());
-    open(&mut app, Some("Press"));
+    open(&mut app, Some("Press")).unwrap();
     press(&mut app, ManagerAction::Delete);
     assert!(app.session.prefs.pdf_presets.is_empty());
     assert_eq!(manager_fields(&mut app)["selected"], "PDF/X-4:2010");
@@ -119,11 +119,11 @@ fn a_late_preset_import_keeps_the_reopened_managers_selection() {
     let exported = app.run("pdf.preset.export", json!({"names": ["Mine"]})).unwrap();
     let bytes = exported["data"].as_str().unwrap().as_bytes();
 
-    open(&mut app, Some("PDF/X-4:2010"));
+    open(&mut app, Some("PDF/X-4:2010")).unwrap();
     press(&mut app, ManagerAction::Import);
     assert_eq!(picker.requests().len(), 1, "Import requested a file");
     host(&app, |h| h.cancel_by_id(&ctx(&app), dialog_id(KEY)));
-    open(&mut app, Some("Press Quality"));
+    open(&mut app, Some("Press Quality")).unwrap();
     let ctx = ctx(&app);
     picker.answer_contents(&[("mine.vcpdfpresets", bytes)]);
     crate::tests_picks::poll(&mut app, &ctx);
@@ -147,7 +147,7 @@ fn import_and_export_go_through_files() {
     let picker = crate::tests_picks::scripted(&mut app);
     app.services.write = Some(Box::new(|p: &str, b: &[u8]| std::fs::write(p, b).map_err(|e| e.to_string())));
     app.run("pdf.preset.save", json!({"name": "Mine", "thumbnails": true})).unwrap();
-    open(&mut app, Some("Mine"));
+    open(&mut app, Some("Mine")).unwrap();
     press(&mut app, ManagerAction::Export);
     // The save panel suggests the preset's name.
     let suggested = picker.requests().last().and_then(|r| r.file_name.clone()).unwrap();

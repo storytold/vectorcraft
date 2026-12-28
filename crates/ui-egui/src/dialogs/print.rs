@@ -56,6 +56,7 @@ use vectorcraft_render::effects::stroke::{trim_key, with_trim_inner_lobes};
 
 use super::form;
 use crate::file_asks::{self, Owner};
+use crate::menus::opt_text;
 use crate::panels::separations::intent_label;
 use crate::print::{Paper, Papers, PrinterOption};
 use crate::{VectorcraftApp, graphics};
@@ -569,14 +570,14 @@ fn last_paper(kept: &Map<String, Value>) -> PrintSettings {
 /// Open the preset editor on the saved preset `name`, or on a new preset starting from `preset`
 /// (default: [Default]).
 pub fn open_preset(app: &mut VectorcraftApp, params: &Value) -> Result<Value, String> {
-    let s = |k: &str| params.get(k).and_then(Value::as_str);
-    let (base, name, editing) = match s("name") {
+    let preset = opt_text(params, "preset")?.unwrap_or(DEFAULT_PRESET);
+    let (base, name, editing) = match opt_text(params, "name")? {
         Some(name) => {
             let p = app.session.prefs.print_presets.iter().find(|p| p.name.eq_ignore_ascii_case(name.trim()));
             let p = p.ok_or_else(|| format!("no saved print preset named `{name}` ({DEFAULT_PRESET} is protected: start a new one from it)"))?;
             (p.name.clone(), p.name.clone(), p.name.clone())
         }
-        None => (s("preset").unwrap_or(DEFAULT_PRESET).to_string(), app.session.new_print_preset_name(), String::new()),
+        None => (preset.to_string(), app.session.new_print_preset_name(), String::new()),
     };
     let set = app.session.print_preset_settings(&base).ok_or_else(|| format!("no print preset named `{base}`"))?;
     start(app, PrintMode::PresetEditor, None, fields_of(&set)?, base, (editing, name))
@@ -1790,8 +1791,7 @@ fn save_preset(app: &mut VectorcraftApp, open: &Open, name: &str, settings: Valu
         json!({ "name": open.editing, "newName": name, "settings": settings })
     };
     let r = app.run("print.presets.save", p)?;
-    super::print_presets::open(app, r["name"].as_str());
-    Ok(())
+    super::print_presets::open(app, r["name"].as_str())
 }
 
 /// A `[x0, y0, x1, y1]` array as a rectangle.

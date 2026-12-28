@@ -104,7 +104,8 @@ pub enum Cursor {
     AnchorPoint,
     /// The Curvature tool: the pen nib with a curve badge.
     Curvature,
-    /// While drawing, over an end of another open path (a click joins the two).
+    /// While drawing, over an end of another open path (a click joins the two). Also the line and arc
+    /// tools and the Paintbrush with Join to Open Path Ends on, where ending there joins the path.
     PenJoin,
     /// Over the last anchor of the path being drawn: a click retracts its outgoing handle.
     PenConvert,
@@ -177,7 +178,8 @@ pub enum Cursor {
     /// The Pencil tool before a press over an end of a selected open path: the stroke, freehand or a
     /// straight line, continues the path from that end. Also while a continuing stroke ends near an
     /// open end of another path selected at the press, where releasing the mouse button connects the
-    /// two. The pencil with a short line rising to the right.
+    /// two. With Join to Open Path Ends on, over an end of any open path. The pencil with a short line
+    /// rising to the right.
     PencilContinue,
     /// The Paintbrush tool.
     Paintbrush,

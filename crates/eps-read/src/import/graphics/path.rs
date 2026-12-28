@@ -2,11 +2,11 @@ use super::paint::{Ends, Part, ends_key, part_of, polygon, shading_extent};
 use super::state::{GState, ccw_turn, turn};
 use super::{
     Affine, Appearance, AppearanceItem, Arc, BezPath, Clip, Dash, FillLayer, FillRule, HAIRLINE, Interp, Key, LineJoin, MAX_GSAVE, MAX_NEST,
-    MAX_OUTLINED, MAX_PATH, MEAN_WEIGHTS, Node, NodeId, Obj, Op, OpacityMask, Paint, PathData, PathEl, Point, PsError, Rect, Res, Shape, StrokeLayer,
-    Unsure, Vec2, deep_clips, ps_err,
+    MAX_PATH, Node, NodeId, Obj, Op, OpacityMask, Paint, PathData, PathEl, Point, PsError, Rect, Res, Shape, StrokeLayer, Unsure, Vec2, deep_clips,
+    ps_err,
 };
 use vectorcraft_doc::miter_limit_in_range;
-use vectorcraft_doc::stroke_geometry::stretched::FileLine;
+use vectorcraft_doc::stroke_geometry::stretched::{FileLine, MEAN_WEIGHTS};
 
 /// Work a point of the area a shading paints costs against the operation budget, to find it or to
 /// keep a clip of it.
@@ -358,30 +358,23 @@ impl Interp<'_> {
         let (weight, dashes) = match line.one_weight(&bp) {
             Some(scales) => scales,
             None => {
-                if self.out.outlined < MAX_OUTLINED
-                    && let Some(outline) = self.outline_within_limits(&bp)?
-                {
-                    let points = outline.elements().len();
-                    self.out.outlined = self.out.outlined.saturating_add(points);
-                    if points == 0 {
+                if let Some(outline) = self.outline_for_stroke(&bp)? {
+                    if outline.elements().is_empty() {
                         // The line paints nothing: it lies in a gap of its dashes, or has no length.
                         return Ok(());
                     }
-                    if points < MAX_PATH {
-                        let Some(clips) = self.painted_clips(outline.bounding_box())? else { return Ok(()) };
-                        let mut mean = self.stroke_layer(self.scale(), self.scale())?;
-                        mean.keep_in_range();
-                        // The outline and the stroke kept with it each have a copy of the paint.
-                        let bytes = super::paint_bytes(&mean.paint);
-                        self.spend_bytes(bytes)?;
-                        self.keep(bytes.saturating_mul(2))?;
-                        if !self.out.line_outline(bp, mean, outline, &clips) {
-                            self.unalloc(bytes.saturating_mul(2));
-                        }
-                        return Ok(());
+                    let Some(clips) = self.painted_clips(outline.bounding_box())? else { return Ok(()) };
+                    let mut mean = self.stroke_layer(self.scale(), self.scale())?;
+                    mean.keep_in_range();
+                    // The outline and the stroke kept with it each have a copy of the paint.
+                    let bytes = super::paint_bytes(&mean.paint);
+                    self.spend_bytes(bytes)?;
+                    self.keep(bytes.saturating_mul(2))?;
+                    if !self.out.line_outline(bp, mean, outline, &clips) {
+                        self.unalloc(bytes.saturating_mul(2));
                     }
+                    return Ok(());
                 }
-                self.out.warn(MEAN_WEIGHTS);
                 (self.scale(), self.scale())
             }
         };
@@ -411,10 +404,26 @@ impl Interp<'_> {
         Ok(self.outline_of_line(bp, false)?.unwrap_or_default())
     }
 
-    /// [`Self::stroke_outline`], or `None` for a line whose dashes are too many to cut, or whose
-    /// curves are too many or too far away for an outline of bounded size.
-    fn outline_within_limits(&mut self, bp: &BezPath) -> Res<Option<BezPath>> {
-        self.outline_of_line(bp, true)
+    /// Makes an outline for a stretched stroke, or warns why the stroke needs the mean weight.
+    fn outline_for_stroke(&mut self, bp: &BezPath) -> Res<Option<BezPath>> {
+        if let Err(note) = self.out.outlines_fit(0) {
+            self.out.warn(note);
+            return Ok(None);
+        }
+        if let Some(outline) = self.outline_of_line(bp, true)? {
+            let points = outline.elements().len();
+            let fits = self.out.outlines_fit(points);
+            self.out.outlined = self.out.outlined.saturating_add(points);
+            if let Err(note) = fits {
+                self.out.warn(note);
+                return Ok(None);
+            }
+            if points < MAX_PATH {
+                return Ok(Some(outline));
+            }
+        }
+        self.out.warn(MEAN_WEIGHTS);
+        Ok(None)
     }
 
     fn outline_of_line(&mut self, bp: &BezPath, within_limits: bool) -> Res<Option<BezPath>> {
