@@ -1170,7 +1170,7 @@ fn apply_transform(n: &mut Node, spec: &ReplaceSpec) {
     if let Some(bounds) = n.geometric_bounds() {
         let c = bounds.center();
         let v = Vec2::new(c.x, c.y);
-        let xf = Affine::translate(v) * Affine::rotate(rot.to_radians()) * Affine::scale_non_uniform(sx, sy) * Affine::translate(-v);
+        let xf = Affine::translate(v) * craft_geom::rotate_deg(rot) * Affine::scale_non_uniform(sx, sy) * Affine::translate(-v);
         n.transform(xf, Scaling::default());
     }
 }
@@ -1648,7 +1648,7 @@ mod tests {
         s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
         let rect = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 30, "height": 30})).unwrap()["id"].as_u64().unwrap();
         s.execute("paint.setFill", &json!({"ids": [rect], "color": "#ff0000"})).unwrap();
-        let text = s.execute("text.add", &json!({"x": 80, "y": 40, "text": "Hi"})).unwrap()["id"].as_u64().unwrap();
+        let text = s.execute("text.create", &json!({"x": 80, "y": 40, "text": "Hi"})).unwrap()["id"].as_u64().unwrap();
         s.execute("paint.setFill", &json!({"ids": [text], "color": "#ff0000"})).unwrap();
 
         let res = s
