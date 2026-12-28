@@ -28,9 +28,9 @@ use super::name_scopes::binders;
 use super::reach::param_spans;
 use super::shared_process::type_head;
 use super::{
-    CI_TARGETS, CfgSpan, File, Hit, PLATFORM_TARGETS, Rule, Target, angle_end, blank, cfg_expr_value, cfg_key_value, cfg_spans_of,
-    cfg_value_in_build, closure_params_end, contains, enclosing_block, inline_module_name, is_ident, matching, norm, norm_words, pattern_binds,
-    pattern_places, shadow_binding, skip_turbofish, skip_ws, statement_end, stringify_args, use_leaves, words,
+    CfgSpan, File, Hit, Rule, Target, angle_end, blank, build_targets, cfg_expr_value, cfg_key_value, cfg_spans_of, cfg_value_in_build,
+    closure_params_end, contains, enclosing_block, inline_module_name, is_ident, matching, norm, norm_words, pattern_binds, pattern_places,
+    shadow_binding, skip_turbofish, skip_ws, statement_end, stringify_args, use_leaves, words,
 };
 
 const SPAWN: &str = "std::thread::spawn";
@@ -116,9 +116,6 @@ struct System {
 
 /// Linux, FreeBSD, macOS, Windows with Windows 7, and the web.
 fn systems() -> Vec<System> {
-    const LINUX_AARCH64: Target = Target { os: "linux", family: "unix", arch: "aarch64" };
-    const WEB: Target = Target { os: "unknown", family: "wasm", arch: "wasm32" };
-    let targets = CI_TARGETS.iter().chain(PLATFORM_TARGETS.iter().map(|(_, target)| target)).chain([&LINUX_AARCH64, &WEB]);
     let of = |target: &Target| {
         let kinds: &[(&'static str, &'static str)] = match target.os {
             "linux" => &[("unknown", "gnu"), ("unknown", "musl")],
@@ -128,7 +125,7 @@ fn systems() -> Vec<System> {
         };
         kinds.iter().map(|&(vendor, env)| System { target: *target, vendor, env }).collect::<Vec<_>>()
     };
-    targets.flat_map(of).collect()
+    build_targets().flat_map(of).collect()
 }
 
 /// The code `m` in each build for the [`systems`], with spaces for what the `cfgs` leave out there.
@@ -172,15 +169,13 @@ fn open_settings<'a>(pred: &'a str, system: &System) -> Vec<(&'a str, String)> {
 }
 
 /// The value of `atom` of a `cfg` predicate in a build for `system` that ships, which has no feature for
-/// tests; `None` when the system does not tell it. The shared evaluator assumes 64-bit targets, and the
-/// web build uses 32-bit pointers.
+/// tests; `None` when the system does not tell it.
 fn atom_in_build(atom: &str, system: &System) -> Option<bool> {
     if is_test_atom(atom) {
         return Some(false);
     }
     let (key, value) = cfg_key_value(atom);
     match key {
-        "target_pointer_width" if system.target.arch == "wasm32" => Some(value == "32"),
         "target_vendor" => Some(value == system.vendor),
         "target_env" => Some(value == system.env),
         "target_endian" => Some(value == "little"),

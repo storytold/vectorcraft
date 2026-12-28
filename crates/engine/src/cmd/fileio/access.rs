@@ -978,16 +978,20 @@ pub(crate) enum Placed {
     Kept(std::path::PathBuf),
 }
 
-/// Put a copy of the file `from` into the folder `dir`, never replacing a file there. It tries
-/// `Name.ext`, then `Name 2.ext` up to `Name 99.ext`, and stops at the first name that is free,
-/// where `create` makes the copy, or that is a file holding the same contents (`same`, given that
-/// file and its metadata), which is kept. When `create` fails with `AlreadyExists` (the name was
-/// taken meanwhile), it tries the next name. `None` when no name is free or holds the same
-/// contents; a name whose metadata can't be read counts as taken.
+/// Copies the file `from` into `dir` without replacing an existing file. It tries `Name.ext`,
+/// then `Name 2.ext` through `Name 99.ext`. When `may_look` allows a lookup, it keeps a file
+/// that `same` recognizes by its path and metadata. A metadata error other than `NotFound`
+/// counts as a taken name. It calls `create` when the lookup finds no entry or `may_look` is
+/// false. On `AlreadyExists` it tries the next name, and it returns any other creation error.
+/// It returns `None` when it runs out of names.
+///
+/// Because it can be called without a lookup, `create` must check that the path may be written
+/// and fail with `AlreadyExists` when an entry is already there.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn copy_new(
     from: &std::path::Path,
     dir: &std::path::Path,
+    may_look: impl Fn(&std::path::Path) -> bool,
     create: impl Fn(&std::path::Path) -> std::io::Result<()>,
     same: impl Fn(&std::path::Path, &std::fs::Metadata) -> bool,
 ) -> std::io::Result<Option<Placed>> {
@@ -996,15 +1000,17 @@ pub(crate) fn copy_new(
     let ext = from.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
     for n in 1..=MAX_COPY_NUMBER {
         let to = if n == 1 { dir.join(name) } else { dir.join(format!("{} {n}{ext}", stem.to_string_lossy())) };
-        match std::fs::symlink_metadata(&to) {
-            Err(e) if e.kind() == ErrorKind::NotFound => match create(&to) {
-                Ok(()) => return Ok(Some(Placed::Copied(to))),
-                // Taken meanwhile: the next name.
-                Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
-                Err(e) => return Err(e),
-            },
-            Ok(m) if m.is_file() && same(&to, &m) => return Ok(Some(Placed::Kept(to))),
-            _ => {}
+        if may_look(&to) {
+            match std::fs::symlink_metadata(&to) {
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Ok(m) if m.is_file() && same(&to, &m) => return Ok(Some(Placed::Kept(to))),
+                _ => continue,
+            }
+        }
+        match create(&to) {
+            Ok(()) => return Ok(Some(Placed::Copied(to))),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
         }
     }
     Ok(None)

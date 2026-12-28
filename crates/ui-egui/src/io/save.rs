@@ -832,8 +832,8 @@ type Wrote = (FileStamp, Option<[u8; 32]>);
 #[cfg(not(target_arch = "wasm32"))]
 fn holds(path: &Path, digest: [u8; 32]) -> bool {
     let read = || {
-        let before = std::fs::metadata(path).ok().filter(std::fs::Metadata::is_file)?;
         vectorcraft_engine::file_access::check_read(&path.to_string_lossy()).ok()?;
+        let before = std::fs::metadata(path).ok().filter(std::fs::Metadata::is_file)?;
         let mut file = std::fs::File::open(path).ok()?;
         if FileStamp::of(&file.metadata().ok()?) != FileStamp::of(&before) {
             return None;

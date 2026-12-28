@@ -281,6 +281,9 @@
 //! Each run also checks the file formats and the code that opens files as a whole, whatever changed: which
 //! of them read a user's file whole ([`whole_file`]).
 //!
+//! Every run also compares the files that the engine, the text crate and the interface read and write
+//! directly with a list, whichever lines a change has ([`direct_files`]).
+//!
 //! Test code is a test file (`tests.rs`, `tests_*.rs`, `*_tests.rs`, a file in a `tests` or
 //! `benches` folder, `crates/testkit`), an item under `#[cfg(test)]` or `#[cfg(all(test, …))]`,
 //! or a test function.
@@ -324,6 +327,7 @@ mod counted_rows;
 mod deep_stack;
 mod default_brush;
 mod default_swatch;
+mod direct_files;
 mod document_date;
 mod double_borrow;
 mod dropped_frame;
@@ -1054,7 +1058,7 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
         let hits: Vec<Hit> = parallel::map(&sources, |(p, s)| lint_file(p, s, &ctx)).into_iter().flatten().collect();
         print!("{}", report(&hits, sources.len()));
         let repo = crate::repo_files(root)?;
-        for checked in [unseeded_random::check(root, &repo), whole_file::check(root, &repo)] {
+        for checked in [unseeded_random::check(root, &repo), whole_file::check(root, &repo), direct_files::check(root, &repo)] {
             if let Err(problems) = checked {
                 println!("{problems}");
             }
@@ -1067,6 +1071,7 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     let repo = crate::repo_files(root)?;
     unseeded_random::check(root, &repo)?;
     whole_file::check(root, &repo)?;
+    direct_files::check(root, &repo)?;
     let shared = shared_method::check(root, &files);
     let base = resolve_base(root, opts.base)?;
     let found = hits_since(root, &base, &files, ci_env)?;
@@ -15549,6 +15554,14 @@ const CI_TARGETS: &[Target] = &[Target { os: "linux", family: "unix", arch: "x86
 /// The printing workflow runs the desktop app's tests on Windows.
 const WINDOWS_TARGET: Target = Target { os: "windows", family: "windows", arch: "x86_64" };
 
+/// Every target the apps are built for: the ones CI tests on, the other desktop ones, Linux on ARM and
+/// the web.
+fn build_targets() -> impl Iterator<Item = &'static Target> {
+    const LINUX_AARCH64: Target = Target { os: "linux", family: "unix", arch: "aarch64" };
+    const WEB: Target = Target { os: "unknown", family: "wasm", arch: "wasm32" };
+    CI_TARGETS.iter().chain(PLATFORM_TARGETS.iter().map(|(_, target)| target)).chain([&LINUX_AARCH64, &WEB])
+}
+
 /// Desktop targets that CI does not test on, by name. A test that builds on one of them tests code
 /// or behavior of that platform.
 const PLATFORM_TARGETS: &[(&str, Target)] = &[
@@ -15701,7 +15714,7 @@ fn target_cfg_value(p: &str, t: &Target) -> Option<bool> {
         "target_os" => Some(t.os == value),
         "target_family" => Some(t.family == value),
         "target_arch" => Some(t.arch == value),
-        "target_pointer_width" => Some(value == "64"),
+        "target_pointer_width" => Some(value == if t.arch == "wasm32" { "32" } else { "64" }),
         _ => None,
     }
 }

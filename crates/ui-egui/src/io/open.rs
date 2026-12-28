@@ -1049,8 +1049,10 @@ pub(crate) fn read_for_open(app: &VectorcraftApp, path: &str, limit: usize) -> R
 }
 
 /// Brings the tab open from the file at `path`, asked for with `document.open`'s params `p`, to the front
-/// as File › Open does; false when no tab is ([`document_index_for_path`]).
+/// as File › Open does; false when no tab is ([`document_index_for_path`]). A path that may not be read is
+/// an error, whether or not a tab is open from it.
 pub(crate) fn show_open(app: &mut VectorcraftApp, path: &str, p: &Value) -> Result<bool, String> {
+    vectorcraft_engine::file_access::check_read(path)?;
     let canonical = std::fs::canonicalize(path).ok();
     if document_index_for_path(app, path, canonical.as_deref(), p).is_none() {
         return Ok(false);
@@ -1325,6 +1327,26 @@ fn a_confined_open_checks_the_file_that_was_opened() {
         }
         assert_eq!(read().unwrap(), opens.as_bytes(), "a person's read is not checked");
     }
+}
+
+/// Looking for the tab of a file outside the read root is refused, as reading the file is.
+#[cfg(any(unix, windows))]
+#[test]
+fn a_confined_look_for_an_open_tab_checks_the_path() {
+    use vectorcraft_engine::file_access::{AutomationRoots, check_read, confine};
+    let dir = vectorcraft_testkit::TempDir::new("open-tab-checks");
+    for folder in ["in", "outside"] {
+        std::fs::create_dir_all(dir.join(folder)).unwrap();
+        std::fs::write(dir.join(folder).join("a.pdf"), folder).unwrap();
+    }
+    let roots = AutomationRoots::new(&[&dir.join("in")], &[]).unwrap();
+    let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default()));
+    let inside = dir.join("in").join("a.pdf").to_string_lossy().into_owned();
+    let outside = dir.join("outside").join("a.pdf").to_string_lossy().into_owned();
+    let refusal = confine(roots.as_ref(), || check_read(&outside)).unwrap_err();
+    assert_eq!(confine(roots.as_ref(), || show_open(&mut app, &outside, &Value::Null)), Err(refusal));
+    assert_eq!(confine(roots.as_ref(), || show_open(&mut app, &inside, &Value::Null)), Ok(false));
+    assert_eq!(show_open(&mut app, &outside, &Value::Null), Ok(false), "a person's look is not checked");
 }
 
 #[test]
