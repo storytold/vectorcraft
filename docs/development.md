@@ -774,13 +774,15 @@ The rule follows the imports of the file and takes a scope from the closure of `
 | Direct call | Use instead |
 |---|---|
 | `app.ui.status = …` in the interface | `app.status(…)`, which counts the message and clears the previous message's command warnings, print details, and reveal error |
+| `d.layers = …` in the engine's code for files and the clipboard | `cut_to_layers(doc, layers)`, which copies a document with other layers and leaves out the resources and records that the objects on them do not use. A file of one artboard keeps the resources of the whole document, so `keep_art_on` is in `keeps` |
+| `alone(doc, ids)` and `all_crops(doc, ids)` of `fileio/export.rs`, which make copies for measuring | `cut_out(doc, ids, bounds, name)`, which makes the document of a file with some of the objects |
 | `craft_doc::pcraft_layer_rgba`, `craft_doc::pcraft_layer_rgba_with_cancel` | `craft_doc::PcraftLayers`, which opens the file once for all its layers |
 | `Text::new(caption).show(ui)` right before the control with the same caption | `Field::new(caption)` around the control, in a `FieldGroup` with the fields beside it, or in a `Grid` for fields side by side |
 | `egui::Grid`, `ui.columns(…)`, `ui.columns_const(…)` | `craft::ui::layout_components::Grid`, which puts its cells one under another where they do not fit beside each other |
 
 The two layout rows cover all shipped code in `crates/ui-egui/src/` and `crates/ui-dialogs/src/`.
 
-To add a method, add a row with the calls that go around it, the folders the row applies to, the method and the reason. A call is written as `a::b::name` for a function or a constant, `.name()` for a method of any type, `.name(_, _)` for such a call with two arguments, `Type::new(caption) before its control` for a caption, or `a.b =` for an assignment to a field. `.a.b =`, with a dot at the start, leaves out a local named `a`. List each path that a function has, because the rule does not follow a name that another file exports again.
+To add a method, add a row with the calls that go around it, the folders the row applies to, the method and the reason. A call is written as `a::b::name` for a function or a constant, `.name()` for a method of any type, `.name(_, _)` for such a call with two arguments, `Type::new(caption) before its control` for a caption, or `a.b =` for an assignment to a field. `.a.b =`, with a dot at the start, leaves out a local named `a`, and `.b =` takes that field of any value. List each path that a function has, because the rule does not follow a name that another file exports again.
 
 The rule scans the whole repository and the normal run fails on every hit, including hits on unchanged lines. `--all` lists the hits and does not fail on them. A `// test-lint: allow` comment does not exempt a hit. A function that has to keep the direct call goes into `keeps` of the row with the reason. An entry in `keeps` is reported if its function no longer has the call.
 
@@ -790,7 +792,7 @@ A caption counts when the next statement that uses the same `ui` gives the same 
 
 The rule checks shipped code by default. A row with `tests: true` includes test code and looks up names with the imports of all builds together.
 
-A method row matches the name on every type. A field assignment row does not find changes through a method, such as `app.ui.status.push_str(…)`, or fields assigned in a destructuring pattern, such as `(app.ui.status, other) = pair`.
+A method row matches the name on every type, and so does a field assignment row: `.layers =` reports a field `layers` of another type too. A field assignment row does not find changes through a method, such as `app.ui.status.push_str(…)`, through a reference, such as `std::mem::replace(&mut d.layers, …)`, or fields assigned in a destructuring pattern, such as `(app.ui.status, other) = pair`.
 
 ### Clicks that fail without a message
 

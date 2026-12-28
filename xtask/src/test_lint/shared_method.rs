@@ -47,7 +47,7 @@ struct Row {
     /// - `.name()`: a call of a method of that name, whatever its type is;
     /// - `.name(_, _)`: such a call with as many arguments as there are `_`;
     /// - `a.b =`: an assignment to that field, also one such as `+=`. With a dot at the start, `.a.b =`, the
-    ///   `a` is a field too, and no local of that name;
+    ///   `a` is a field too, and no local of that name. `.b =` is an assignment to that field of any value;
     /// - `Type::new(caption) before its control`: a caption that a widget of that name draws right before the
     ///   control with the same caption ([`captions`]).
     calls: &'static [&'static str],
@@ -118,6 +118,113 @@ const ROWS: &[Row] = &[
                 function: "ok",
                 why: "it can repeat the warning of a live edit, which the next edit clears while no other message is counted",
             },
+        ],
+        older: &[],
+    },
+    Row {
+        calls: &[".layers ="],
+        within: &["crates/engine/src/cmd/clipboard", "crates/engine/src/cmd/fileio"],
+        tests: false,
+        instead: "`cut_to_layers(doc, layers)` of crates/engine/src/cmd/clipboard/resources/cut_out.rs",
+        reason: "a copy of a document with other layers still has the symbols, swatches, styles and records that only the objects left out use, and a file or the clipboard gets them",
+        keeps: &[
+            Keep { file: "crates/engine/src/cmd/clipboard/resources/cut_out.rs", function: "cut_to_layers", why: "it is the shared method" },
+            Keep {
+                file: "crates/engine/src/cmd/clipboard.rs",
+                function: "linked_document",
+                why: "it fills a new document with what the clipboard holds",
+            },
+            Keep {
+                file: "crates/engine/src/cmd/clipboard/objects/read.rs",
+                function: "read",
+                why: "it fills a new document with the objects it reads",
+            },
+            Keep {
+                file: "crates/engine/src/cmd/clipboard/objects/write.rs",
+                function: "expanded",
+                why: "Object > Expand runs in the copy, and the clipboard gets the objects with the resources they use",
+            },
+            Keep { file: "crates/engine/src/cmd/fileio/encode.rs", function: "bounds_without", why: "the copy is measured and not written" },
+            Keep {
+                file: "crates/engine/src/cmd/fileio/export.rs",
+                function: "without_unused_resources",
+                why: "the copy is searched for the names of symbols and patterns",
+            },
+            Keep { file: "crates/engine/src/cmd/fileio/export.rs", function: "writes_band_fallback", why: "the copy is searched for images" },
+            Keep {
+                file: "crates/engine/src/cmd/fileio/export.rs",
+                function: "art_over_regions",
+                why: "the SVG writer writes only the resources that the art of the copy uses, and the editing copy in the file is of the document",
+            },
+            Keep {
+                file: "crates/engine/src/cmd/fileio/export.rs",
+                function: "selection_doc",
+                why: "the document is cut out already, and a text file has its objects on one layer",
+            },
+            Keep {
+                file: "crates/engine/src/cmd/fileio/export.rs",
+                function: "alone",
+                why: "the copy is measured and not written, which the next row checks",
+            },
+            Keep {
+                file: "crates/engine/src/cmd/fileio/export.rs",
+                function: "all_crops",
+                why: "the copy is searched for placed files and not written, which the next row checks",
+            },
+            Keep { file: "crates/engine/src/cmd/fileio/importer.rs", function: "build", why: "it fills a new document with the objects it reads" },
+            Keep { file: "crates/engine/src/cmd/fileio/legacy_ai.rs", function: "flattened", why: "the copy is drawn into an image" },
+            Keep {
+                file: "crates/engine/src/cmd/fileio/legacy_ai/symbols.rs",
+                function: "place",
+                why: "it changes the objects on the layers and puts the layers back",
+            },
+            Keep {
+                file: "crates/engine/src/cmd/fileio/load.rs",
+                function: "reflow_edited_threads",
+                why: "the layers hold the same objects with their type set again",
+            },
+            Keep {
+                file: "crates/engine/src/cmd/fileio/outlines.rs",
+                function: "document",
+                why: "it changes the objects on the layers and puts the layers back",
+            },
+            Keep { file: "crates/engine/src/cmd/fileio/outlines.rs", function: "layers", why: "it puts back the layers from before an outline" },
+            Keep {
+                file: "crates/engine/src/cmd/fileio/pdf.rs",
+                function: "pdf_art",
+                why: "the copy is drawn and searched for warnings, and is not written",
+            },
+            Keep {
+                file: "crates/engine/src/cmd/fileio/save.rs",
+                function: "keep_art_on",
+                why: "the file of one artboard of a document keeps the resources of the document",
+            },
+            Keep {
+                file: "crates/engine/src/cmd/fileio/svg.rs",
+                function: "art_written_as",
+                why: "the copy gets the resources that the written art uses, to look for warnings",
+            },
+            Keep {
+                file: "crates/engine/src/cmd/fileio/svg.rs",
+                function: "padding_sources_report_outline",
+                why: "the copy is searched for warnings",
+            },
+        ],
+        older: &[],
+    },
+    Row {
+        calls: &["vectorcraft_engine::cmd::fileio::export::alone", "vectorcraft_engine::cmd::fileio::export::all_crops"],
+        within: &["crates/engine/src/"],
+        tests: false,
+        instead: "`cut_out(doc, ids, bounds, name)` of the same file",
+        reason: "the copy is for measuring and has every resource of the document, which a file of some objects must not have",
+        keeps: &[
+            Keep { file: "crates/engine/src/cmd/fileio/export.rs", function: "crop_by", why: "it measures the copy" },
+            Keep { file: "crates/engine/src/cmd/fileio/export.rs", function: "crop_as", why: "it measures the copy" },
+            Keep { file: "crates/engine/src/cmd/fileio/export.rs", function: "with_boxes", why: "it measures the copy" },
+            Keep { file: "crates/engine/src/cmd/fileio/export.rs", function: "of", why: "it finds the placed files that the copy shows" },
+            Keep { file: "crates/engine/src/cmd/fileio/export.rs", function: "own", why: "it finds the placed files that the copy shows" },
+            Keep { file: "crates/engine/src/cmd/fileio/export.rs", function: "measure", why: "it reads the placed files that the copy shows" },
         ],
         older: &[],
     },
@@ -776,7 +883,7 @@ mod tests {
 
     #[test]
     fn malformed_call_forms_are_rejected() {
-        for valid in ["a::b::name", ".guess()", ".guess(_)", ".guess(_, _)", "a.b =", ".a.b =", "Text::new(caption) before its control"] {
+        for valid in ["a::b::name", ".guess()", ".guess(_)", ".guess(_, _)", "a.b =", ".a.b =", ".b =", "Text::new(caption) before its control"] {
             assert!(has_call_form(valid), "{valid}");
         }
         for invalid in ["", ".guess", ".guess(_,_)", ".guess(a)", "a.b", "a::", "a::2b", ".()", "a.b=", "..a.b =", "a. =", "Text::new(caption)"] {
@@ -863,6 +970,26 @@ mod tests {
         assert_eq!(lines("crates/doc/src/read.rs", src), [3, 3, 3]);
         assert_eq!(lines("crates/doc/src/pixels.rs", "const MAX: usize = 1;\nfn f(n: usize) -> bool {\n    n > MAX\n}\n"), [3]);
         assert_eq!(lines("crates/svg/src/read.rs", src), [0; 0], "another crate has a module of that name");
+    }
+
+    /// A file of some objects is written from a copy that leaves out the resources of the others.
+    #[test]
+    fn a_document_cut_to_other_layers_goes_through_the_shared_method() {
+        const FILE: &str = "crates/engine/src/cmd/fileio/export.rs";
+        let told = |path: &str, src: &str| -> Vec<(usize, &str)> {
+            let found = direct_calls(super::ROWS, path, src, &[]);
+            found.iter().filter(|direct| !direct.is_kept(super::ROWS)).map(|direct| (direct.line, direct.call)).collect()
+        };
+        let own = "fn export_source(doc: &Document) -> Document {\n    let mut d = doc.clone();\n    d.layers = enclosed(doc);\n    d\n}\n";
+        assert_eq!(told(FILE, own), [(3, ".layers =")]);
+        assert_eq!(told("crates/engine/src/cmd/clipboard.rs", own), [(3, ".layers =")]);
+        assert_eq!(told("crates/engine/src/cmd/retype.rs", own), [(0, ""); 0], "the row is for files and the clipboard");
+        let measured = "fn alone(doc: &Document) -> Document {\n    let mut d = doc.clone();\n    d.layers = enclosed(doc);\n    d\n}\nfn crop_by(doc: &Document) -> Rect {\n    bounds(&alone(doc))\n}\nfn cut_out(doc: &Document) -> Document {\n    with_single_artboard(alone(doc))\n}\n";
+        assert_eq!(told(FILE, measured), [(10, "vectorcraft_engine::cmd::fileio::export::alone")], "a file gets the copy for measuring");
+        let crops = "fn all_crops(doc: &Document) -> Document {\n    doc.clone()\n}\nfn cut_out(doc: &Document) -> Document {\n    with_single_artboard(all_crops(doc))\n}\n";
+        assert_eq!(told(FILE, crops), [(5, "vectorcraft_engine::cmd::fileio::export::all_crops")]);
+        let shared = "fn cut_out(doc: &Document) -> Document {\n    with_single_artboard(cut_to_layers(doc, enclosed(doc)))\n}\n";
+        assert_eq!(told(FILE, shared), [(0, ""); 0]);
     }
 
     #[test]

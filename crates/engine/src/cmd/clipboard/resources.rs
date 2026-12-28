@@ -51,7 +51,7 @@ use crate::session::{each_text_where, remeasure_tree};
 
 mod cut_out;
 
-pub(in crate::cmd) use cut_out::with_used_resources;
+pub(in crate::cmd) use cut_out::cut_to_layers;
 
 /// A resource kind objects refer to (graphic styles by id, the others by name).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
