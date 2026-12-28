@@ -62,9 +62,10 @@ Maintained by the `craft-app-team` maintainers in [`storytold`](https://github.c
 
 **VectorCraft** (`storytold/vectorcraft`) is an open-source vector illustration and design application written in pure Rust.
 
+- In the default VectorCraft keymap, `F6` opens the Color panel. It does not cycle through regions.
 - **Published application builds:** macOS, Windows, Linux, FreeBSD, and Web (WebAssembly)
 - **Command-line and automation interface:** `vectorcraft-cli` provides headless terminal and automation access for scripted workflows without the graphical interface
 - **Report an accessibility barrier:** [Open an issue in `storytold/vectorcraft`](https://github.com/storytold/vectorcraft/issues/new)
 - **Tracked accessibility issues:** [Open issues labelled `accessibility` in `storytold/vectorcraft`](https://github.com/storytold/vectorcraft/issues?q=is%3Aissue+state%3Aopen+label%3Aaccessibility)
-- **Pull requests awaiting assistive-technology verification:** [Pull requests labelled `needs screen reader test` in `storytold/vectorcraft`](https://github.com/storytold/vectorcraft/pulls?q=is%3Apr+label%3A%22needs+screen+reader+test%22)
+- **Pull requests awaiting assistive-technology verification:** [Pull requests labelled `needs screen reader test` in `storytold/vectorcraft`](https://github.com/storytold/vectorcraft/pulls?q=is%3Apr+state%3Aopen+label%3A%22needs+screen+reader+test%22)
 - **Contributor and agent rules for this repository:** [`AGENTS.md`](AGENTS.md)
