@@ -82,22 +82,16 @@ fn rebuild_in(nodes: &mut Vec<Arc<Node>>, lines: &HashMap<NodeId, LineFacts>, pa
         while let Some(n) = rest.next_if(|n| pages.page(n.id) == page) {
             art.push(n);
         }
-        rebuild_page(&mut art, lines, &pages.clips, outlined, knockout);
+        rebuild_page(&mut art, lines, pages, outlined, knockout);
         nodes.append(&mut art);
     }
 }
 
 /// [`rebuild_in`] for `nodes` of one page, their groups rebuilt.
-fn rebuild_page(
-    nodes: &mut Vec<Arc<Node>>,
-    lines: &HashMap<NodeId, LineFacts>,
-    page_clips: &HashSet<NodeId>,
-    outlined: &OutlinedLines,
-    knockout: bool,
-) {
+fn rebuild_page(nodes: &mut Vec<Arc<Node>>, lines: &HashMap<NodeId, LineFacts>, pages: &PageArt, outlined: &OutlinedLines, knockout: bool) {
     // Near the page's edge type can lie within the page while its stroke or its next line reaches
     // past it, or each has a clip of its own: they are matched without their clips.
-    let mut clips = PageClips::lift(nodes, page_clips);
+    let mut clips = PageClips::lift(nodes, &pages.clips);
     join_strokes(nodes, lines, outlined, knockout, &mut clips);
     // The lines that paint nothing were kept for the type to find. Without bounds they reach past
     // no page, so none has a clip.
@@ -109,7 +103,8 @@ fn rebuild_page(
     }
     for node in nodes.iter_mut() {
         if let NodeKind::Text(text) = &node.kind
-            && let Some(stroke) = lines.get(&node.id).and_then(|facts| round_stroke(text, node.opacity, facts))
+            && pages.round_strokes.contains_key(&node.id)
+            && let Some(stroke) = lines.get(&node.id).and_then(|facts| round_stroke(text, facts))
             && !has_color_glyphs(text)
         {
             let node = Arc::make_mut(node);
@@ -242,15 +237,9 @@ fn join_strokes(nodes: &mut Vec<Arc<Node>>, lines: &HashMap<NodeId, LineFacts>, 
 const OPAQUE: f32 = 0.999;
 
 /// The uniform character stroke of an opaque skewed line whose pen is round in the PDF.
-pub(crate) fn round_stroke(text: &TextObject, opacity: f32, facts: &LineFacts) -> Option<StrokeLayer> {
+pub(crate) fn round_stroke(text: &TextObject, facts: &LineFacts) -> Option<StrokeLayer> {
     let [a, b, c, d, ..] = text.xf.as_coeffs();
-    if opacity < OPAQUE
-        || facts.over.is_some()
-        || facts.leaning_pen
-        || !matches!(text.kind, TextKind::Point)
-        || text.vertical
-        || (a * c + b * d).abs() <= 1e-3
-    {
+    if facts.over.is_some() || facts.leaning_pen || !matches!(text.kind, TextKind::Point) || text.vertical || (a * c + b * d).abs() <= 1e-3 {
         return None;
     }
     let [run] = text.runs.as_slice() else { return None };
@@ -262,10 +251,14 @@ pub(crate) fn round_stroke(text: &TextObject, opacity: f32, facts: &LineFacts) -
 /// The page's art bounds include round text strokes that line reconstruction has yet to move
 /// to the appearance stack. Each enclosing clipping group still limits that extra ink.
 pub(crate) fn page_art_bounds(node: &Node, round_strokes: &HashMap<NodeId, Rect>) -> Option<Rect> {
-    let mut bounds = node.visual_bounds();
+    craft_geom::union_opt(node.visual_bounds(), pending_round_bounds(node, round_strokes))
+}
+
+pub(crate) fn pending_round_bounds(node: &Node, round_strokes: &HashMap<NodeId, Rect>) -> Option<Rect> {
     if round_strokes.is_empty() {
-        return bounds;
+        return None;
     }
+    let mut bounds = None;
     let mut work = vec![(node, None::<Rect>)];
     while let Some((node, within)) = work.pop() {
         if !node.visible {
