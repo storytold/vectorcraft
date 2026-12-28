@@ -1,3 +1,6 @@
+use std::borrow::Cow;
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use vectorcraft_doc::placed_document::BrushOwners;
@@ -41,6 +44,78 @@ pub fn painted_extent_with(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
         shown.to_mut().visible = true;
     }
     brush_fx::without_points(|| craft_geom::union_opt(effect_bounds(symbols, &shown), fx::brush_art_bounds(symbols, &shown)))
+}
+
+enum PathBrushBounds {
+    Cull(Option<Rect>),
+    Drawn(Option<Rect>),
+}
+
+/// Check whether the brush art of paths would meet an area if shown. The callback takes a node,
+/// its clipping role, an area, and whether an exact result is required. For a clipping path, only
+/// its painted parts count. Each node and role shares its bounds across areas and passes.
+pub fn with_path_brush_hits<R>(symbols: &SymbolBoxes, f: impl FnOnce(&dyn Fn(&Node, bool, Rect, bool) -> bool) -> R) -> R {
+    let _brush_owners = BrushOwners::name();
+    let brushes = vectorcraft_brush::BrushLookup::default();
+    let cache = RefCell::new(HashMap::new());
+    f(&|n, as_clip, area, exact| {
+        let meets = |b: Rect| b.x0 <= area.x1 && area.x0 <= b.x1 && b.y0 <= area.y1 && area.y0 <= b.y1;
+        let mut kept = cache.borrow_mut();
+        let bounds = kept.entry((n.id, as_clip)).or_insert_with(|| {
+            let path = matches!(n.kind, NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. });
+            let mask = as_clip && (matches!(n.kind, NodeKind::Text(_)) || n.extras().clip_pieces);
+            if (path || mask) && brush_fx::holds_brushed(symbols, n) {
+                PathBrushBounds::Cull(fx::object_brush_cull_bounds(symbols, &brushes, &shown_for_brush(n, as_clip), as_clip))
+            } else {
+                PathBrushBounds::Drawn(None)
+            }
+        });
+        match *bounds {
+            PathBrushBounds::Drawn(b) => return b.is_some_and(meets),
+            PathBrushBounds::Cull(Some(b)) => {
+                let hit = meets(b);
+                if !hit || !exact {
+                    return hit;
+                }
+            }
+            PathBrushBounds::Cull(None) => {}
+        }
+        let drawn = fx::object_brush_bounds(symbols, &brushes, &shown_for_brush(n, as_clip), as_clip);
+        *bounds = PathBrushBounds::Drawn(drawn);
+        drawn.is_some_and(meets)
+    })
+}
+
+/// `n` as if it were shown. A clipping path made of pieces ([`vectorcraft_doc::NodeExtras::clip_pieces`])
+/// paints as one path, so its hidden pieces are shown too.
+fn shown_for_brush(n: &Node, as_clip: bool) -> Cow<'_, Node> {
+    if as_clip && n.extras().clip_pieces {
+        return shown_pieces(n);
+    }
+    let mut shown = Cow::Borrowed(n);
+    // The clip paint split itself checks visibility when extracting a text background.
+    if !n.visible {
+        shown.to_mut().visible = true;
+    }
+    shown
+}
+
+/// `n` and the pieces in it, at every depth of its plain groups, as if they were shown. Only hidden
+/// pieces and the groups that hold them are copied.
+fn shown_pieces(n: &Node) -> Cow<'_, Node> {
+    let mut shown = Cow::Borrowed(n);
+    if !n.visible {
+        shown.to_mut().visible = true;
+    }
+    let NodeKind::Group { children, clip: false } = &n.kind else { return shown };
+    for (i, piece) in children.iter().enumerate() {
+        if let Cow::Owned(piece) = shown_pieces(piece)
+            && let Some(slot) = shown.to_mut().children_mut().and_then(|pieces| pieces.get_mut(i))
+        {
+            *slot = Arc::new(piece);
+        }
+    }
+    shown
 }
 
 /// [`painted_bounds`] of `n` without the room it leaves for brush art past the brushed strokes of

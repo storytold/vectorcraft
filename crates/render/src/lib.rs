@@ -722,6 +722,7 @@ mod thin;
 mod threads;
 mod view_items;
 
+pub use bounds::with_path_brush_hits;
 pub use bounds::{
     drawn_bounds, drawn_bounds_with, drawn_bounds_with_brush_art, drawn_bounds_with_brush_art_each, drawn_outline, drawn_outlines, effect_bounds,
     effect_bounds_without_brush_art, effect_source_bounds, export_bounds, export_bounds_each, export_bounds_without_brush_art_each, output_bounds,
