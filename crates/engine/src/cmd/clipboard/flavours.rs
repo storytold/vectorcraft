@@ -1221,15 +1221,16 @@ fn drop_center_marks(nodes: &mut Vec<Arc<Node>>) {
             path.anchor_count() != 1 || shows_a_point(path.subpaths.iter().any(|s| s.closed), &node.appearance)
         }
         NodeKind::Group { .. } | NodeKind::Layer { .. } if node.appearance.items.is_empty() && node.appearance.effects.is_empty() => {
-            let clips = node.clips();
+            let clip_at = node.clipping_path_index();
             let Some(children) = Arc::make_mut(node).children_mut().filter(|c| !c.is_empty()) else { return true };
-            // The first object of a clip group is its clipping path, whatever it is.
-            let clipping = clips.then(|| children.remove(0));
+            // The clipping path of a clip group stays, whatever it is, below or on top of the art left.
+            let clipping = clip_at.map(|at| children.remove(at));
             let clipped = !children.is_empty();
             drop_center_marks(children);
             let emptied = clipped && children.is_empty();
             let clip_shows = clipping.as_ref().is_some_and(|c| !matches!(c.kind, NodeKind::Path { .. }) || c.appearance.paints_members());
-            children.splice(0..0, clipping);
+            let at = if clip_at == Some(0) { 0 } else { children.len() };
+            children.splice(at..at, clipping);
             !emptied || clip_shows
         }
         _ => true,

@@ -12,6 +12,7 @@
 //! first retry has 8,000 cells over the view, or 2,000 in a frame of an interaction, and for one with
 //! fewer edges more. An edge that is a path is still the one for a cell for each pixel.
 
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::rc::Rc;
@@ -28,6 +29,7 @@ use vello_cpu::{Image, ImageSource, Pixmap, RenderContext};
 use crate::ink::Ink;
 use crate::lru::{self, FrameCache};
 use crate::renderer::view_cut_tolerance;
+use crate::thin::Outline;
 use crate::{FillRule, Frame, FrameStats, Renderer, guard};
 
 /// Most cells of a picture. Past it, cells grow beyond a pixel and are mixed bilinearly.
@@ -371,7 +373,8 @@ impl FrameStats {
 impl Renderer {
     pub(crate) fn draw_contour(&mut self, ctx: &mut RenderContext, f: &Frame, g: &GradientPaint, path: &BezPath, rule: FillRule, fill: bool) {
         let sampling = Sampling { even_odd: rule == FillRule::EvenOdd, fill, hard_edges: f.opts.anti_alias == crate::AntiAlias::None, ink: f.ink };
-        if draw(ctx, f, g, path, sampling, &mut self.stats) {
+        let widens = self.widens(f);
+        if draw(ctx, f, g, path, (sampling, widens), &mut self.stats) {
             self.stats.add_contours(ContourCounts::FALLBACK);
         }
     }
@@ -380,7 +383,15 @@ impl Renderer {
 /// Draw a contour in frame `f`, returning true when it painted its first stop as a fallback. A
 /// draft (including one that falls back when sampling exceeds its work limit), a picture whose cells
 /// depend on the frame's size, and a reduction to fit the cell or work limit are counted in `stats`.
-fn draw(ctx: &mut RenderContext, f: &Frame, g: &GradientPaint, path: &BezPath, mut sampling: Sampling, stats: &mut FrameStats) -> bool {
+/// `widens`: its thin shapes are drawn a pixel thick ([`Renderer::widens`]).
+fn draw(
+    ctx: &mut RenderContext,
+    f: &Frame,
+    g: &GradientPaint,
+    path: &BezPath,
+    (mut sampling, widens): (Sampling, bool),
+    stats: &mut FrameStats,
+) -> bool {
     let Some(contour) = g.contour() else { return false };
     if path.elements().is_empty() || g.has_only_transparent_stops() {
         return false;
@@ -397,8 +408,15 @@ fn draw(ctx: &mut RenderContext, f: &Frame, g: &GradientPaint, path: &BezPath, m
         sampling.ink = sampling.ink.base();
     }
     let g = adjusted.as_ref().unwrap_or(g);
+    let widened_in = widens.then_some(view);
+    // The path that shows, and its fill rule.
+    let edge = || shown(widened_in, path, if sampling.even_odd { FillRule::EvenOdd } else { FillRule::NonZero });
+    let first_stop = |ctx: &mut RenderContext| {
+        let (path, rule) = edge();
+        fallback(ctx, g, &path, sampling.ink, rule == FillRule::EvenOdd)
+    };
     if !contour.valid() || !ContourField::can_sample(path) || !crate::node_checks::device_bounds(screen) {
-        return fallback(ctx, g, path, sampling.ink, sampling.even_odd);
+        return first_stop(ctx);
     }
     // The cells start at the paint's own corner: a shape that only moved keeps its picture, and its
     // noise moves with it.
@@ -430,14 +448,14 @@ fn draw(ctx: &mut RenderContext, f: &Frame, g: &GradientPaint, path: &BezPath, m
             Ok(Some(art)) => break art,
             Ok(None) => return false,
             Err(NoPicture::TooMuchWork { fewer }) => fewer.min(count(grid.cells) / 4),
-            Err(NoPicture::Failed) => return fallback(ctx, g, path, sampling.ink, sampling.even_odd),
+            Err(NoPicture::Failed) => return first_stop(ctx),
         };
         let Some(coarser) = (fewer >= LEAST_CELLS).then(|| grid_of(fewer)).flatten() else {
             if draft {
                 stats.drafted += 1;
                 stats.moved += 1;
             }
-            return fallback(ctx, g, path, sampling.ink, sampling.even_odd);
+            return first_stop(ctx);
         };
         (grid, limit, drafted) = (coarser, Some(fewer), draft);
         work /= 2;
@@ -465,16 +483,26 @@ fn draw(ctx: &mut RenderContext, f: &Frame, g: &GradientPaint, path: &BezPath, m
     ctx.set_paint_transform(place * grid.to_cells.inverse() * Affine::translate((art.cells.x0 as f64, art.cells.y0 as f64)));
     if let Some(edge) = &art.outer_edge {
         ctx.set_fill_rule(Fill::NonZero);
-        fill_near(ctx, &(place * edge.as_ref()));
+        fill_near(ctx, &shown(widened_in, &(place * edge.as_ref()), FillRule::NonZero).0);
     } else if art.field.is_outward() {
         ctx.set_fill_rule(Fill::NonZero);
         fill_near(ctx, &bounds.to_path(0.0));
     } else {
-        ctx.set_fill_rule(if sampling.even_odd { Fill::EvenOdd } else { Fill::NonZero });
-        fill_near(ctx, path);
+        let (path, rule) = edge();
+        ctx.set_fill_rule(if rule == FillRule::EvenOdd { Fill::EvenOdd } else { Fill::NonZero });
+        fill_near(ctx, &path);
     }
     ctx.reset_paint_transform();
     false
+}
+
+/// `path` with its thin shapes drawn a pixel thick under the transform `view`, if there is one, and the
+/// rule that fills it.
+fn shown(view: Option<Affine>, path: &BezPath, rule: FillRule) -> (Cow<'_, BezPath>, FillRule) {
+    match view {
+        Some(view) => crate::thin::shown(view, Cow::Borrowed(path), Outline::Fill(rule)),
+        None => (Cow::Borrowed(path), rule),
+    }
 }
 
 /// Fill `path` in the space that `ctx` draws in, with the paint and the fill rule it has. A path

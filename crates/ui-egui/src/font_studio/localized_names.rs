@@ -10,7 +10,7 @@ pub(super) struct State {
     language: String,
     field: LocalizedField,
     text: String,
-    set_error: Option<String>,
+    pub(super) set_error: Option<String>,
 }
 
 fn field_label(field: LocalizedField) -> &'static str {
@@ -81,8 +81,8 @@ fn name_fields(ui: &mut egui::Ui, studio: &mut Studio, lang: crate::i18n::Lang) 
             (changed, text)
         }
         Err(error) => {
-            state.set_error = Some(error.clone());
-            studio.fail(error);
+            studio.fail(error.clone());
+            studio.localized_names.set_error = Some(error);
             (false, text)
         }
     }
@@ -99,7 +99,7 @@ fn name_list(ui: &mut egui::Ui, studio: &mut Studio, text: egui::Id, lang: crate
     control_list(ui, "localized-names", 170., |ui, view| {
         for (index, name) in names.iter().enumerate() {
             // The buttons stand in one column at the end of the rows.
-            let row = Grid::new(&import_fonts::LINE).fill_width().id_salt((name.language.as_str(), name.field.name_id()));
+            let row = Grid::new(&LINE).fill_width().id_salt((name.language.as_str(), name.field.name_id()));
             row.show(ui, |ui, _| {
                 let label = name_label(name, lang);
                 Text::new(format!("{label}: {}", name.text)).show(ui);
@@ -209,6 +209,14 @@ mod tests {
         panel.app().ui.font_studio.as_mut().unwrap().error = unrelated.into();
         set(&mut panel, "fr-FR", "Affiche");
         assert_eq!(studio(&panel).error, unrelated);
+
+        // The same error of another action stays.
+        set(&mut panel, "not a language", "Plakat");
+        let error = studio(&panel).error;
+        assert!(error.ends_with("\nnot a language"), "{error}");
+        panel.app().ui.font_studio.as_mut().unwrap().fail(error.clone());
+        set(&mut panel, "fr-FR", "Affiche");
+        assert_eq!(studio(&panel).error, error);
     }
 
     #[test]

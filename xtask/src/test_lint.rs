@@ -274,12 +274,18 @@
 //! `dropped-refusal` also reads code that ships: a click in the desktop app that drops the error of the
 //! command it runs, so nothing tells the user why no dialog opens ([`dropped_refusal`]).
 //!
+//! `random-source` also reads code that ships: a key, a salt, a token or a hash made from the time or the
+//! process id, and a read of the system's random numbers whose error is dropped ([`random_source`]).
+//!
 //! One rule reads all the code at every run, and fails on every hit:
 //! - `shared-method`: code that does by itself what a shared method does, from a table of the methods, the
 //!   calls that go around each one and the functions that keep such a call ([`shared_method`]).
 //!
 //! Each run also checks the file formats and the code that opens files as a whole, whatever changed: which
 //! of them read a user's file whole ([`whole_file`]).
+//!
+//! Every run also compares the files that the engine, the text crate and the interface read and write
+//! directly with a list, whichever lines a change has ([`direct_files`]).
 //!
 //! Test code is a test file (`tests.rs`, `tests_*.rs`, `*_tests.rs`, a file in a `tests` or
 //! `benches` folder, `crates/testkit`), an item under `#[cfg(test)]` or `#[cfg(all(test, …))]`,
@@ -324,6 +330,7 @@ mod counted_rows;
 mod deep_stack;
 mod default_brush;
 mod default_swatch;
+mod direct_files;
 mod document_date;
 mod double_borrow;
 mod dropped_frame;
@@ -340,6 +347,7 @@ mod flow;
 mod font_scan;
 mod font_skip;
 mod font_version;
+mod hand_caption;
 mod held_wait;
 pub mod icons;
 mod inexact_turn;
@@ -358,6 +366,7 @@ mod parallel;
 mod path_word;
 mod plugin_time;
 mod private_guides;
+mod random_source;
 mod reach;
 mod refused_boolean;
 mod render_origin;
@@ -511,6 +520,7 @@ pub enum Rule {
     CopiedFile,
     ThreadSpawn,
     DroppedRefusal,
+    RandomSource,
 }
 
 impl Rule {
@@ -595,6 +605,7 @@ impl Rule {
         Rule::CopiedFile,
         Rule::ThreadSpawn,
         Rule::DroppedRefusal,
+        Rule::RandomSource,
     ];
 
     pub fn id(self) -> &'static str {
@@ -679,6 +690,7 @@ impl Rule {
             Rule::CopiedFile => "copied-file",
             Rule::ThreadSpawn => "thread-spawn",
             Rule::DroppedRefusal => "dropped-refusal",
+            Rule::RandomSource => "random-source",
         }
     }
 
@@ -878,6 +890,9 @@ impl Rule {
             Rule::DroppedRefusal => {
                 "run the command with `crate::panels::run_or_report(app, id, params)`, or show the error with `if let Err(e) = … { app.status(e); }`: otherwise the click does nothing and nothing says why"
             }
+            Rule::RandomSource => {
+                "take the value from `getrandom::fill` or `getrandom::u64`, and give the caller the error when the system has no random numbers"
+            }
         }
     }
 
@@ -977,10 +992,10 @@ fn route_gate_changed(
 /// Whether `hit` is a slow loop, a copied file or a thread start, which also counts on an unchanged line
 /// when the lint did not report it at the base: only test builds had the code, in a module file or in an
 /// inline module, an allow comment left it out, a parameter that is copied had another type, or an
-/// import gave the name of the start to other code. The same holds for the hits of `refused-boolean`,
-/// which reads the code that ships too.
+/// import gave the name of the start to other code. The same holds for the hits of `refused-boolean` and
+/// `random-source`, which read the code that ships too.
 fn counts_unchanged(hit: &Hit) -> bool {
-    matches!(hit.rule, Rule::NameScanInLoop | Rule::PairedSearch | Rule::RefusedBoolean | Rule::CopiedFile | Rule::ThreadSpawn)
+    matches!(hit.rule, Rule::NameScanInLoop | Rule::PairedSearch | Rule::RefusedBoolean | Rule::CopiedFile | Rule::ThreadSpawn | Rule::RandomSource)
 }
 
 /// The place of a hit at the base.
@@ -1053,7 +1068,7 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
         let hits: Vec<Hit> = parallel::map(&sources, |(p, s)| lint_file(p, s, &ctx)).into_iter().flatten().collect();
         print!("{}", report(&hits, sources.len()));
         let repo = crate::repo_files(root)?;
-        for checked in [unseeded_random::check(root, &repo), whole_file::check(root, &repo)] {
+        for checked in [unseeded_random::check(root, &repo), whole_file::check(root, &repo), direct_files::check(root, &repo)] {
             if let Err(problems) = checked {
                 println!("{problems}");
             }
@@ -1066,6 +1081,7 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     let repo = crate::repo_files(root)?;
     unseeded_random::check(root, &repo)?;
     whole_file::check(root, &repo)?;
+    direct_files::check(root, &repo)?;
     let shared = shared_method::check(root, &files);
     let base = resolve_base(root, opts.base)?;
     let found = hits_since(root, &base, &files, ci_env)?;
@@ -3662,6 +3678,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(copied_file::hits(&file, inherited_cfgs));
     hits.extend(thread_spawn::hits(&file, inherited_cfgs));
     hits.extend(dropped_refusal::hits(&file, inherited_cfgs));
+    hits.extend(random_source::hits(&file, inherited_cfgs));
     hits.retain(|h| {
         let first = if h.rule == Rule::AllUnguarded { h.line } else { h.first };
         !is_allowed(&allows, h.rule, first, h.line)
@@ -5455,10 +5472,14 @@ fn closure_body_start(b: &[u8], end: usize, to: usize) -> usize {
     if !b[body..to.max(body)].starts_with(b"->") {
         return body;
     }
-    // Brackets in the return type (`-> [u8; { 1 }]`) hold no body.
+    // Brackets in the return type (`-> [u8; { 1 }]`, `-> Row<{ 1 }>`) hold no body.
     let mut i = body + 2;
     while i < to && b[i] != b'{' {
-        i = if matches!(b[i], b'(' | b'[') { matching(b, i).map_or(to, |close| close + 1) } else { i + 1 };
+        i = match b[i] {
+            b'(' | b'[' => matching(b, i).map_or(to, |close| close + 1),
+            b'<' => angle_end(b, i),
+            _ => i + 1,
+        };
     }
     i.min(to)
 }
@@ -12551,38 +12572,43 @@ fn generic_span(m: &[u8], from: usize, to: usize) -> Option<(usize, usize)> {
 }
 
 /// Whether the generic parameter list declares the type parameter `name`.
-fn declares_generic(m: &[u8], (open, close): (usize, usize), name: &[u8]) -> bool {
+fn declares_generic(m: &[u8], list: (usize, usize), name: &[u8]) -> bool {
+    generic_place(m, list, name, false).is_some()
+}
+
+/// Where the generic parameter list declares the parameter `name`: a type, or a `constant`.
+fn generic_place(m: &[u8], (open, close): (usize, usize), name: &[u8], constant: bool) -> Option<usize> {
+    let code = &m[..close];
+    // Where the name at `at` starts, after its `r#`, and where it ends.
+    let named = |at: usize| name_at(code, at + if code[at..].starts_with(b"r#") { 2 } else { 0 });
     let (mut at, mut depth, mut first) = (open + 1, 0usize, true);
     while at < close {
         let c = m[at];
         if depth == 0 && first && is_ident(c) {
-            let start = at + if m[at..close].starts_with(b"r#") { 2 } else { 0 };
-            let (_, end) = name_at(&m[..close], start);
-            if &m[at..end] != b"const" && &m[start..end] == name {
-                return true;
+            let (mut start, mut end) = named(at);
+            let is_const = &m[at..end] == b"const";
+            if is_const {
+                (start, end) = named(skip_ws(code, end));
+            }
+            if is_const == constant && &m[start..end] == name {
+                return Some(start);
             }
             first = false;
             at = end;
             continue;
         }
         match c {
-            b'#' if first && depth == 0 && m.get(at + 1) == Some(&b'[') => {
-                let Some(end) = matching(&m[..close], at + 1) else { return false };
-                at = end;
-            }
+            b'#' if first && depth == 0 && m.get(at + 1) == Some(&b'[') => at = matching(code, at + 1)?,
             b'<' => depth += 1,
             b'>' if m[at - 1] != b'-' => depth = depth.saturating_sub(1),
-            b'(' | b'[' | b'{' => {
-                let Some(end) = matching(&m[..close], at) else { return false };
-                at = end;
-            }
+            b'(' | b'[' | b'{' => at = matching(code, at)?,
             b',' if depth == 0 => first = true,
             c if !c.is_ascii_whitespace() => first = false,
             _ => {}
         }
         at += 1;
     }
-    false
+    None
 }
 
 /// The type a value expression builds when the whole expression is `Fake`, `Fake { … }` or
@@ -13027,11 +13053,20 @@ fn turbofish_head(before: &[u8]) -> &[u8] {
         return before;
     }
     let mut depth = 0usize;
-    for i in (0..before.len()).rev() {
-        match before[i] {
-            b'>' => depth += 1,
-            b'<' if depth == 1 => return before[..i].trim_ascii_end().strip_suffix(b"::").map_or(before, <[u8]>::trim_ascii_end),
+    let mut i = before.len();
+    while let Some(at) = i.checked_sub(1) {
+        i = at;
+        match before[at] {
+            // The arrow of `run::<fn() -> u8>` closes nothing.
+            b'>' if !before[..at].ends_with(b"-") => depth += 1,
+            b'<' if depth == 1 => return before[..at].trim_ascii_end().strip_suffix(b"::").map_or(before, <[u8]>::trim_ascii_end),
             b'<' => depth = depth.saturating_sub(1),
+            // The operators in a const block (`{ 1 << 2 }`) are no angle brackets.
+            b')' | b']' | b'}' => match enclosing_open(before, at) {
+                Some(open) => i = open,
+                None => return before,
+            },
+            b'(' | b'[' | b'{' => return before,
             _ => {}
         }
     }
@@ -15539,6 +15574,14 @@ const CI_TARGETS: &[Target] = &[Target { os: "linux", family: "unix", arch: "x86
 /// The printing workflow runs the desktop app's tests on Windows.
 const WINDOWS_TARGET: Target = Target { os: "windows", family: "windows", arch: "x86_64" };
 
+/// Every target the apps are built for: the ones CI tests on, the other desktop ones, Linux on ARM and
+/// the web.
+fn build_targets() -> impl Iterator<Item = &'static Target> {
+    const LINUX_AARCH64: Target = Target { os: "linux", family: "unix", arch: "aarch64" };
+    const WEB: Target = Target { os: "unknown", family: "wasm", arch: "wasm32" };
+    CI_TARGETS.iter().chain(PLATFORM_TARGETS.iter().map(|(_, target)| target)).chain([&LINUX_AARCH64, &WEB])
+}
+
 /// Desktop targets that CI does not test on, by name. A test that builds on one of them tests code
 /// or behavior of that platform.
 const PLATFORM_TARGETS: &[(&str, Target)] = &[
@@ -15691,7 +15734,7 @@ fn target_cfg_value(p: &str, t: &Target) -> Option<bool> {
         "target_os" => Some(t.os == value),
         "target_family" => Some(t.family == value),
         "target_arch" => Some(t.arch == value),
-        "target_pointer_width" => Some(value == "64"),
+        "target_pointer_width" => Some(value == if t.arch == "wasm32" { "32" } else { "64" }),
         _ => None,
     }
 }

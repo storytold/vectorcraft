@@ -62,8 +62,8 @@ fn find_moved<'a>(n: &'a Arc<Node>, found: &mut HashMap<NodeId, Option<(&'a Node
             let moved = only_moved(n).map(|by| (&**n, by));
             found.entry(n.id).and_modify(|e| *e = None).or_insert(moved);
         }
-        NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } if n.extras().graph.is_none() && !bakes_members(n) => {
-            children.iter().skip(usize::from(n.clips())).for_each(|c| find_moved(c, found));
+        NodeKind::Layer { .. } | NodeKind::Group { .. } if n.extras().graph.is_none() && !bakes_members(n) => {
+            n.children_over_clipping_path().skip(usize::from(n.clips())).for_each(|c| find_moved(c, found));
         }
         _ => {}
     }

@@ -81,13 +81,13 @@ fn scheme(s: &Session, p: &Value) -> Result<Scheme> {
 
 /// Whether the object `id` is left as it is: it, or a layer or group holding it, is hidden or
 /// locked, or it is the clipping path of the group or layer holding it.
-fn left_alone(d: &Document, id: NodeId) -> bool {
+fn left_alone(d: &Document, id: NodeId, clips: &mut vectorcraft_doc::ClippingPathCache) -> bool {
     let Some(line) = d.ancestry(id) else { return true };
     let nodes: Vec<&Node> = line.iter().filter_map(|id| d.node(*id)).collect();
     if nodes.len() != line.len() || nodes.iter().any(|n| !n.visible || n.locked) {
         return true;
     }
-    matches!(nodes.as_slice(), [.., parent, n] if parent.clips() && parent.children().and_then(|c| c.first()).is_some_and(|c| c.id == n.id))
+    matches!(nodes.as_slice(), [.., parent, n] if clips.get(d, parent.id) == Some(n.id))
 }
 
 /// The graph series groups among the ancestors of `targets`, each checked once.
@@ -122,6 +122,7 @@ pub(super) fn run(s: &mut Session, p: &Value) -> Result<Value> {
         let locks = before.locked_artboards();
         // A nested member stands for the outermost compound path or live compound shape after each ancestor is checked.
         let mut resolved = vec![];
+        let mut clips = vectorcraft_doc::ClippingPathCache::default();
         for id in &ids {
             let Some(chain) = before.ancestry(*id) else { continue };
             let mut target = None;
@@ -133,7 +134,7 @@ pub(super) fn run(s: &mut Session, p: &Value) -> Result<Value> {
                     blocked = true;
                     break;
                 };
-                if !n.visible || n.locked || parent.is_some_and(|p| p.clips() && p.children().and_then(|c| c.first()).is_some_and(|c| c.id == n.id)) {
+                if !n.visible || n.locked || parent.and_then(|p| clips.get(before, p.id)) == Some(n.id) {
                     blocked = true;
                     break;
                 }
@@ -158,7 +159,7 @@ pub(super) fn run(s: &mut Session, p: &Value) -> Result<Value> {
         let mut targets = vec![];
         for id in &roots {
             let id = *id;
-            if left_alone(before, id) || locks.holds_id(id) {
+            if left_alone(before, id, &mut clips) || locks.holds_id(id) {
                 continue;
             }
             let Some(n) = before.node(id) else { continue };

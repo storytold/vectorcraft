@@ -7,10 +7,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use craft::behavior::{Buttons, CancelReason};
+use craft::keymap::Key;
 use craft::platform::clipboard::{ClipCopy, CopyPart};
 use craft::platform::drag_out::{DragEnd, DragError, DragOut};
 use craft::ui::runtime::windows::WindowHost;
-use craft::ui::runtime::{drag, pointer};
+use craft::ui::runtime::{drag, keys, pointer};
 use egui::{Context, Pos2, ViewportId};
 
 use super::VectorcraftApp;
@@ -43,8 +44,8 @@ struct Running {
     making: Arc<AtomicBool>,
     /// What the formats made so far note.
     notes: Arc<Mutex<CopyNotes>>,
-    /// The status bar's message in the last pass before the drag ended, with
-    /// [`crate::state::UiState::status_sets`] then: the notes replace no later message.
+    /// The status bar's message when the drag started, with [`crate::state::UiState::status_sets`] then: the notes
+    /// replace no later message.
     status: Option<(String, u64)>,
 }
 
@@ -73,7 +74,7 @@ pub(super) fn follow(app: &mut VectorcraftApp, ctx: &Context) {
     }
     let free = app.canvas.drag_out.running.as_ref().is_none_or(|running| running.ended().is_some());
     let art = drag::active::<CarriedArt>(ctx)
-        .filter(|_| free && app.services.drag_out.is_some() && app.canvas.drag_out.by_hand && !app.canvas.moves_patterns)
+        .filter(|_| free && app.services.drag_out.is_some() && app.canvas.drag_out.by_hand && !moves_patterns_now(app, ctx))
         .filter(|_| pointer::held_in_any_window(ctx).contains(Buttons::PRIMARY) && outside(app, ctx));
     let Some(art) = art else {
         app.canvas.drag_out.outside_since = None;
@@ -89,6 +90,13 @@ pub(super) fn follow(app: &mut VectorcraftApp, ctx: &Context) {
     app.canvas.drag_out.outside_since = None;
     app.canvas.drag_out.by_hand = false;
     start(app, ctx, &art);
+}
+
+/// Whether the running move shifts only the patterns of its art, for what runs before the canvas in a pass: as the
+/// canvas last noted ([`crate::caches::CanvasCache::moves_patterns`]), or from a Backquote that went down since.
+pub(crate) fn moves_patterns_now(app: &VectorcraftApp, ctx: &Context) -> bool {
+    let held = || keys::held_in(ctx, app.canvas.drag_out.window).contains(&Key::Backtick);
+    app.canvas.moves_patterns || (app.session.tool_id() == "selection" && held())
 }
 
 /// Whether the pointer is known to be outside every window of the app. The main window's middle that shows the
@@ -216,15 +224,13 @@ fn make_on_worker(work: Vec<MakeAhead>, running: &Running, done: impl FnOnce() +
 }
 
 /// Takes the end of the system's drag; after a drop, the status bar shows the notes of its formats once they are made,
-/// unless it was set since. The notes of a drop are left out when the next drag starts before they are complete.
+/// unless it was set since the drag started. The notes of a drop are left out when the next drag starts before they are
+/// complete.
 fn finish(app: &mut VectorcraftApp) {
     let Some(running) = &mut app.canvas.drag_out.running else { return };
     let shown = (app.ui.status.clone(), app.ui.status_sets);
-    let Some(how) = running.ended() else {
-        running.status = Some(shown);
-        return;
-    };
     let kept = running.status.get_or_insert_with(|| shown.clone()) != &shown;
+    let Some(how) = running.ended() else { return };
     if how != DragEnd::Canceled && running.making.load(Ordering::Acquire) {
         return;
     }
@@ -346,16 +352,26 @@ mod tests {
     }
 
     /// The notes of a drag's formats show after a drop, once the last format is made, and not after a canceled drag or
-    /// over a message set since the drop.
+    /// over a message set since the drag started, before the drop or after it.
     #[test]
     fn the_notes_of_a_dropped_drag_show_in_the_status_bar() {
-        for (how, later, shown) in [(DragEnd::Dropped, false, true), (DragEnd::Dropped, true, false), (DragEnd::Canceled, false, false)] {
+        let none = (false, false);
+        for (how, (during, later), shown) in [
+            (DragEnd::Dropped, none, true),
+            (DragEnd::Dropped, (true, false), false),
+            (DragEnd::Dropped, (false, true), false),
+            (DragEnd::Canceled, none, false),
+        ] {
             let mut app = VectorcraftApp::new(Session::new(), Default::default());
             let (notes, making) = (Arc::new(Mutex::new(CopyNotes::default())), Arc::new(AtomicBool::new(true)));
             let running = Running { making: Arc::clone(&making), notes: Arc::clone(&notes), ..Running::default() };
             let end = Arc::clone(&running.end);
             app.canvas.drag_out.running = Some(running);
             finish(&mut app);
+            if during {
+                app.status("Exported");
+                finish(&mut app);
+            }
             *end.lock().unwrap() = Some(how);
             // Another part of the app can set the status before the canvas sees the end.
             if later {

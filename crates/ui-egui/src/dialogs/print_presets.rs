@@ -1,5 +1,5 @@
 //! Edit → Print Presets: every preset in a list ([Default], protected, then the saved ones) with
-//! how the selected one differs from [Default] beside it; New… (a preset starting from the
+//! how the selected one differs from [Default] beside it, or under it where the window is too narrow; New… (a preset starting from the
 //! selected one), Edit… (saved presets), Delete, Import… and Export… (the selected preset) under
 //! the list. New… and Edit… open the preset editor (the Print dialog in its editor mode), whose OK
 //! comes back here. The manager is the shared presets manager (`preset_manager`); this module is

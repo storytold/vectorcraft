@@ -560,9 +560,13 @@ fn body(ui: &mut Ui, feed: &Feed, tab: &mut Tab, panel: &mut ColorPanelState, fi
             *view_size = Some((if color && *tab == Tab::Color { hide_options } else { sized_for }, size));
         }
         Row::new().show(ui, |ui, _| {
-            filed.fields.opacity = percent_field(ui, tl!("Opacity").to_owned(), feed.opacity).or(filed.fields.opacity);
-            let (label, amount) = if feed.point { (tl!("Spread"), &mut filed.fields.spread) } else { (tl!("Location"), &mut filed.fields.location) };
-            *amount = percent_field(ui, label.to_owned(), feed.amount).or(*amount);
+            use crate::panels::gradient::named;
+
+            // The names of the Gradient panel's fields.
+            filed.fields.opacity = percent_field(ui, named(tl!("Opacity:")).to_owned(), feed.opacity).or(filed.fields.opacity);
+            let (label, amount) =
+                if feed.point { (tl!("Spread:"), &mut filed.fields.spread) } else { (tl!("Location:"), &mut filed.fields.location) };
+            *amount = percent_field(ui, named(label).to_owned(), feed.amount).or(*amount);
         });
     });
     outside
@@ -1545,6 +1549,25 @@ mod tests {
             panel.frame();
         }
         assert!(panel.rect("Gradient stop").height() < expanded.height(), "a Color click also applies pending Hide Options");
+    }
+
+    /// In German the popover names a stop's Location as the Gradient panel does: "Ort", not "Speicherort", the place
+    /// a file is saved.
+    #[test]
+    fn the_location_field_has_the_name_the_gradient_panel_gives_it() {
+        use crate::i18n::LangExt as _;
+
+        crate::i18n::set_current(crate::i18n::Lang::from_code("de").unwrap());
+        let mut panel = crate::tests::panel_harness::Panel::new(app(), |app, ui| {
+            app.dialogs().unwrap().with(|host| host.run(ui));
+            host::pump(app, ui.ctx());
+        });
+        open_popover(&mut panel.app());
+        panel.frame();
+        panel.frame();
+        let shown = [panel.shows("Ort"), panel.shows("Speicherort")];
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        assert_eq!(shown, [true, false]);
     }
 
     /// Empty and short lists need no scrolling; an overflowing list keeps both fields in the window and lets its

@@ -110,11 +110,220 @@ fn roughen_puts_each_choice_on_one_line() {
     assert!(all(&shown, "Corner").into_iter().any(|corner| beside(smooth, corner)), "Smooth, then Corner on its line");
 }
 
+/// The raster settings put White and Transparent on the line of their Background caption.
+#[test]
+fn raster_backgrounds_stand_on_the_line_of_their_caption() {
+    for (command, params) in [("effect.dialog", json!({"effect": "rasterize"})), ("document.rasterEffectsSettings", json!({}))] {
+        let shown = texts(command, params);
+        assert!(beside(one(&shown, "Background"), one(&shown, "White")), "{command}: Background, then White");
+        assert!(beside(one(&shown, "White"), one(&shown, "Transparent")), "{command}: White, then Transparent on its line");
+    }
+}
+
 /// The Corners dialog's Relative and Absolute stand on one line.
 #[test]
 fn corners_puts_relative_and_absolute_on_one_line() {
     let shown = texts("ui.corners", json!({}));
     assert!(beside(one(&shown, "Relative"), one(&shown, "Absolute")), "Relative, then Absolute on its line");
+}
+
+/// The texts painted with the menu row `label` of `command` clicked in a window `width` points wide.
+fn texts_at(width: f32, label: &str, command: &str, params: &Value) -> Vec<(String, Rect)> {
+    let mut h = window_in(egui::vec2(width, 900.0));
+    let (id, params) = crate::menus::click_target(label, command, params);
+    crate::menus::invoke(h.state_mut(), &id, params);
+    for _ in 0..6 {
+        step(&mut h);
+    }
+    drawn(&h)
+}
+
+/// Whether some painted `right` stands on the line of a painted `left`, to its right.
+fn on_one_line(texts: &[(String, Rect)], left: &str, right: &str) -> bool {
+    all(texts, left).into_iter().any(|a| all(texts, right).into_iter().any(|b| beside(a, b)))
+}
+
+/// Two short rows that belong together share a line in a wide window, and stand one under the other, the first above,
+/// where the dialog has no room for both. A dialog of each source of rows: a command's parameters, an effect's, a
+/// written list, a form's values.
+#[test]
+fn rows_that_belong_together_share_a_line_with_room_for_both() {
+    let mesh = json!({"rows": 4, "cols": 4, "appearance": "flat", "highlight": 100});
+    for (label, command, params, left, right) in [
+        ("Create Gradient Mesh…", "object.mesh.create", mesh, "Rows", "Columns"),
+        ("Ellipse…", "effect.dialog", json!({"effect": "convertToShape.ellipse"}), "Extra W", "Extra H"),
+        ("Transform Each…", "object.transformEach", json!({}), "Transform Objects", "Transform Patterns"),
+        ("Rectangular Grid Tool Options", "tool.options", json!({"tool": "rectangularGrid"}), "Width", "Height"),
+        ("Dimension Tool Options", "tool.options", json!({"tool": "dimension"}), "Line Weight", "Line Type"),
+        ("Adjust Color Balance…", "ui.colorBalanceDialog", json!({}), "Fill", "Stroke"),
+    ] {
+        assert!(on_one_line(&texts_at(1200.0, label, command, &params), left, right), "{command}: `{right}` after `{left}` in a wide window");
+        let narrow = texts_at(420.0, label, command, &params);
+        assert!(!on_one_line(&narrow, left, right), "{command}: `{left}` and `{right}` on a line each in a narrow window");
+        let (upper, lower) = (all(&narrow, left), all(&narrow, right));
+        assert!(upper.iter().any(|a| lower.iter().any(|b| a.bottom() <= b.top())), "{command}: `{left}` above `{right}`");
+    }
+}
+
+/// The window with `command`'s dialog open over a selected column graph, `width` points wide.
+fn over_a_graph(width: f32, command: &str) -> Window {
+    let mut h = window_in(egui::vec2(width, 900.0));
+    h.state_mut().run("graph.create", json!({"type": "column", "x": 0, "y": 0, "width": 200, "height": 150, "csv": ",a,b\nQ1,1,2\nQ2,3,4"})).unwrap();
+    crate::menus::invoke(h.state_mut(), command, json!({}));
+    for _ in 0..6 {
+        step(&mut h);
+    }
+    h
+}
+
+/// Adjust Colors shows its channels under their heading, from the edge where the heading starts, so the heading takes
+/// no width from the sliders in a narrow window.
+#[test]
+fn adjust_colors_shows_its_channels_under_their_heading() {
+    let shown = texts_at(420.0, "Adjust Color Balance…", "ui.colorBalanceDialog", &json!({}));
+    let (heading, red) = (one(&shown, "Channels"), one(&shown, "Red"));
+    assert!(heading.bottom() <= red.top(), "Red under Channels: {heading:?}, {red:?}");
+    assert!((heading.left() - red.left()).abs() < 2.0, "Red starts where Channels does: {heading:?}, {red:?}");
+}
+
+/// The text fields of File Info end at one edge, and so do the fields of its Copyright box.
+#[test]
+fn file_info_fields_end_in_one_line() {
+    let mut h = window();
+    crate::menus::invoke(h.state_mut(), "ui.fileInfoDialog", json!({}));
+    for _ in 0..6 {
+        step(&mut h);
+    }
+    let end = |label: &str| h.get_by_label(label).rect().right();
+    for (first, others) in [
+        ("Document Title:", ["Author:", "Author Title:", "Description:", "Keywords:"].as_slice()),
+        ("Copyright Info URL:", ["Copyright Status:", "Copyright Notice:"].as_slice()),
+    ] {
+        for label in others {
+            assert!((end(label) - end(first)).abs() < 1.0, "`{label}` ends at {}, `{first}` at {}", end(label), end(first));
+        }
+    }
+}
+
+/// The captions in a box of Dimension Tool Options end in one column, and each color well has one.
+#[test]
+fn dimension_options_caption_their_colors_in_the_label_column() {
+    let shown = texts_at(1200.0, "Dimension Tool Options", "tool.options", &json!({"tool": "dimension"}));
+    // A caption of a box and a later one in the same column, each with its place among the captions that read the same.
+    for (upper, lower) in [(("Line Weight", 0), ("Color", 0)), (("Line Weight", 1), ("Color", 1)), (("Font Style", 0), ("Color", 2))] {
+        let at = |(label, nth): (&str, usize)| all(&shown, label)[nth];
+        assert!((at(upper).right() - at(lower).right()).abs() < 2.0, "{lower:?} ends at {:?}, {upper:?} at {:?}", at(lower), at(upper));
+    }
+}
+
+/// Graph Design keeps the whole labels of its buttons in a narrow window, and Graph Data keeps every control in it.
+#[test]
+fn graph_dialogs_keep_their_controls_in_a_narrow_window() {
+    const WIDTH: f32 = 420.0;
+    for (command, labels) in [
+        ("graph.design", ["New Design", "Rename", "Delete Design", "Paste Design", "Select Unused"].as_slice()),
+        ("graph.setData", ["Import Data…", "Transpose", "Switch x/y", "Revert", "Column Width"].as_slice()),
+    ] {
+        let h = over_a_graph(WIDTH, command);
+        let shapes = crate::tests_labels::painted_shapes(&h.output().shapes);
+        for label in labels {
+            let (text, at, clip) = shapes
+                .iter()
+                .find_map(|(shape, transform, clip)| match shape {
+                    egui::Shape::Text(t) if t.galley.text().trim().trim_end_matches(':') == *label => {
+                        Some((t, *transform * t.visual_bounding_rect(), *clip))
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("{command}: `{label}` is drawn"));
+            assert!(!text.galley.elided && clip.expand(1.0).contains_rect(at), "{command}: `{label}` is whole: {at:?} in {clip:?}");
+        }
+    }
+}
+
+/// In a narrow window Graph Data moves Column Width under Number of Decimals, and each caption keeps its number field on
+/// its line.
+#[test]
+fn graph_data_keeps_number_fields_beside_their_captions() {
+    for width in [420.0, 340.0, 280.0, 220.0] {
+        let h = over_a_graph(width, "graph.setData");
+        let shown = drawn(&h);
+        for label in ["Number of Decimals", "Column Width"] {
+            let caption = one(&shown, label);
+            let field = h.get_by_role_and_label(egui::accesskit::Role::SpinButton, label).rect();
+            assert!(beside(caption, field), "Graph Data at {width} points: `{label}` and its number field share a line: {caption:?}, {field:?}");
+        }
+        let (decimals, column_width) = (one(&shown, "Number of Decimals"), one(&shown, "Column Width"));
+        assert!(column_width.top() > decimals.bottom(), "Graph Data at {width} points: Column Width under Number of Decimals");
+    }
+}
+
+/// The captions of Graph Column's options end in one column.
+#[test]
+fn graph_column_options_share_a_label_column() {
+    let shown = drawn(&over_a_graph(1200.0, "graph.column"));
+    let column = one(&shown, "Each Design Represents").right();
+    for label in ["Column Type", "For Fractions"] {
+        assert!((one(&shown, label).right() - column).abs() < 2.0, "`{label}` ends at {column}");
+    }
+}
+
+/// A 3D effect's dialog shows a slider on the line of its caption, on the Lighting page's light settings too.
+#[test]
+fn the_3d_dialogs_show_sliders_beside_their_captions() {
+    let mut h = window();
+    crate::menus::invoke(h.state_mut(), "effect.dialog", json!({"effect": "threeD.extrude"}));
+    for _ in 0..6 {
+        step(&mut h);
+    }
+    let beside_caption = |h: &Window, label: &str| {
+        let caption = one(&drawn(h), label);
+        h.query_all_by_role(egui::accesskit::Role::Slider).any(|slider| beside(caption, slider.rect()))
+    };
+    assert!(beside_caption(&h, "Depth"), "Depth's slider on its line");
+    h.get_by_label("Lighting").click();
+    for _ in 0..6 {
+        step(&mut h);
+    }
+    assert!(beside_caption(&h, "Intensity"), "Intensity's slider on its line");
+}
+
+/// The three Convert to Shape effects ask for the width before the height, on one line, in absolute sizes too.
+#[test]
+fn convert_to_shape_asks_for_the_width_first() {
+    for effect in ["convertToShape.rectangle", "convertToShape.roundedRectangle", "convertToShape.ellipse"] {
+        let mut h = window();
+        // The dialog opens on the values of the effect the object has.
+        h.state_mut().run("effect.apply", json!({"effect": effect, "params": {"relative": false}})).unwrap();
+        crate::menus::invoke(h.state_mut(), "effect.dialog", json!({"effect": effect, "index": 0}));
+        for _ in 0..6 {
+            step(&mut h);
+        }
+        assert!(on_one_line(&drawn(&h), "Width", "Height"), "{effect}: Width, then Height on its line");
+    }
+}
+
+/// Create Screen Print Marks shows two opposite positions on each line, and each line starts where the others start.
+#[test]
+fn print_marks_show_opposite_positions_on_one_line() {
+    let shown = texts_at(1200.0, "Create Screen Print Marks…", "addon.color.screenMarks", &json!({}));
+    for (left, right) in
+        [("Top Left", "Top Right"), ("Bottom Left", "Bottom Right"), ("Top Center", "Bottom Center"), ("Left Center", "Right Center")]
+    {
+        assert!(beside(one(&shown, left), one(&shown, right)), "`{left}`, then `{right}` on its line");
+        assert!((one(&shown, left).left() - one(&shown, "Top Left").left()).abs() < 2.0, "`{left}` starts under Top Left");
+    }
+}
+
+/// A line of two check boxes starts in the column of the check boxes that have a line of their own.
+#[test]
+fn a_line_of_check_boxes_starts_in_their_column() {
+    let ink = json!({"remove": false, "percentage": 100, "fill": true, "stroke": true});
+    let shown = texts_at(1200.0, "Overprint Black…", "edit.colors.overprintBlack", &ink);
+    let alone = one(&shown, "Remove");
+    let pair = all(&shown, "Fill").into_iter().find(|fill| all(&shown, "Stroke").into_iter().any(|stroke| beside(*fill, stroke)));
+    let fill = pair.expect("Fill, then Stroke on its line");
+    assert!((fill.left() - alone.left()).abs() < 2.0, "Fill starts under Remove: {fill:?}, {alone:?}");
 }
 
 /// Drop Shadow's color row stands under the Color choice, before Darkness, and the Darkness row under Darkness.

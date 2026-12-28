@@ -1,6 +1,6 @@
 //! The preset managers (PDF Presets, Print Presets, Transparency Flattener Presets) on one dialog body: a
 //! list of presets with New, Edit, Delete, Import and Export under it, and the selected preset's details
-//! beside it. The body only draws and queues what the user did as [`ManagerEvent`]s; [`pump`] carries them
+//! beside it, or under it where the window is too narrow for both. The body only draws and queues what the user did as [`ManagerEvent`]s; [`pump`] carries them
 //! out through each manager's [`Source`], so a rule (a name check, the preset above a deleted one) lives in
 //! the manager's own module.
 //!
@@ -10,15 +10,18 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use craft::behavior::{DisplayOrder, ItemSource, Selection};
+use craft::behavior::{ColumnWidth, DisplayOrder, ItemSource, Selection};
 use craft::host::PickRequest;
 use craft::theme::variant::Tone;
 use craft::ui::buttons::Button;
-use craft::ui::contract::{Bind, Props as _, SelectMode, Show as _, ShowCollection as _, ShowContainer as _};
+use craft::ui::contract::{
+    Bind, FieldLabelRole, FieldLayout, Props as _, SelectMode, Show as _, ShowCollection as _, ShowContainer as _, SideLabel, WrapWidth,
+};
 use craft::ui::dialog::{Dialog, DialogId, DialogResult, DialogStack, FieldRefusal, StackDialog, dialog_id};
 use craft::ui::display::{Shade, Text};
 use craft::ui::form::Field;
-use craft::ui::layout_components::{Row, Stack};
+use craft::ui::layout::CellAlign;
+use craft::ui::layout_components::{Grid, Row, Stack};
 use craft::ui::list::{List, ListRow};
 use craft::ui::notices::Notice;
 use craft::ui::patterns::form_dialogs::{DialogFields, Param, ParamRows, set_param_field};
@@ -32,6 +35,9 @@ use serde_json::Value;
 use super::{flattener_presets, pdf_presets, print_presets};
 use crate::VectorcraftApp;
 use crate::file_asks::{self, Owner};
+
+/// The columns of a preset manager: the list with its buttons, and the selected preset's details.
+pub(crate) const MANAGER_COLUMNS: [ColumnWidth; 2] = [ColumnWidth::Content; 2];
 
 /// The most presets the list shows before it scrolls (about ten rows).
 const LIST_ROWS: u16 = 10;
@@ -305,7 +311,6 @@ impl StackDialog for PresetManager {
         let built_in = find(rows, selected).is_none_or(|row| row.built_in);
         let shown = Dialog::new(title)
             .buttons([FooterButton::new(tl!("Close").to_string(), DialogRole::Accept)])
-            .collection_body()
             .show(ui, |ui, _| draw(ui, source, rows, selected, built_in, (detail.as_mut_slice(), name)));
         // The body can run twice in a pass (measure, then paint); `inner` is the last run's value.
         events.extend(shown.inner.unwrap_or_default());
@@ -384,7 +389,8 @@ impl DisplayOrder<usize> for Names<'_> {
 
 impl ItemSource<usize> for Names<'_> {}
 
-/// One pass of the body: the list and its buttons, and beside them the details. Returns what the user did.
+/// One pass of the body: the list and its buttons, and the details beside them, or under them where the window is
+/// too narrow for both. Returns what the user did.
 fn draw(
     ui: &mut egui::Ui,
     source: &Source,
@@ -394,11 +400,12 @@ fn draw(
     (detail, name): (&mut [Detail], &mut Option<String>),
 ) -> Vec<ManagerEvent> {
     let mut events = Vec::new();
-    Row::new().show(ui, |ui, _| {
+    Grid::new(&MANAGER_COLUMNS).cells(CellAlign::Top).show(ui, |ui, _| {
         Stack::new().show(ui, |ui, _| {
-            Text::new(tl!("Presets:").to_string()).shade(Shade::Muted).show(ui);
-            list(ui, rows, selected, &mut events);
-            Row::new().show(ui, |ui, _| {
+            // The list keeps its own name, "Presets".
+            let side = SideLabel::new().role(FieldLabelRole::Describes);
+            Field::new(tl!("Presets:").to_string()).layout(FieldLayout::Above).side(side).show(ui, |ui, _| list(ui, rows, selected, &mut events));
+            Row::new().wrap(true).wrap_width(WrapWidth::Room).show(ui, |ui, _| {
                 for &action in source.actions {
                     let (label, tip) = action.words(source.editor);
                     let mut button = Button::new(label).enabled(!(built_in && action.changes()));

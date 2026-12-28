@@ -479,6 +479,15 @@ impl Renderer {
         pm
     }
 
+    /// Run `draw`, which draws on pixels of its own rather than those of a supersampled frame: a hairline is
+    /// one of them wide, and thin shapes stay as they are ([`Self::widens`]).
+    pub(crate) fn on_own_pixels<T>(&mut self, draw: impl FnOnce(&mut Self) -> T) -> T {
+        let hairline = std::mem::replace(&mut self.hairline, 1.0);
+        let result = draw(self);
+        self.hairline = hairline;
+        result
+    }
+
     /// Run `draw` inside layers (or into another context) it opens itself: groups drawn there can't
     /// copy their backdrop, and see none.
     pub(crate) fn inside_layer<T>(&mut self, draw: impl FnOnce(&mut Self) -> T) -> T {

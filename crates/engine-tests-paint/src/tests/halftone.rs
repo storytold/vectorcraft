@@ -1,7 +1,8 @@
 //! Object → Vector Halftone.
 
 use serde_json::json;
-use vectorcraft_doc::{AppearanceItem, Node};
+use vectorcraft_color::{ContourDirection, ContourGradient, Gradient, GradientKind, GradientPaint, Paint};
+use vectorcraft_doc::{AppearanceItem, FillLayer, Node, StrokeLayer};
 
 use crate::tests_adjust::{fill_hex, node, red_rect, session};
 use crate::tests_menucmds::{place_undecodable_png, warns_undecoded};
@@ -39,6 +40,109 @@ fn halftone_turns_a_stroked_line_into_dots_in_its_stroke() {
     assert!(r["dots"].as_u64().is_some_and(|dots| dots > 0), "{r}");
     let b = node(&s, NodeId(r["id"].as_u64().unwrap())).geometric_bounds().unwrap();
     assert!((b.height() - 12.0).abs() < 0.5 && (b.width() - 60.0).abs() < 0.5, "{b:?}");
+}
+
+/// An outward contour gradient paints around the square and the type that have it: the dots go as far
+/// as the paint does, and Clip to Art does not remove them.
+#[test]
+fn halftone_keeps_the_dots_of_an_outward_gradient() {
+    let type_at = json!({"x": 40, "y": 60, "text": "Hi", "size": 40});
+    for (create, params) in [("shape.rectangle", json!({"x": 40, "y": 40, "width": 40, "height": 40})), ("text.create", type_at)] {
+        let mut s = session();
+        let id = NodeId(s.execute(create, &params).unwrap()["id"].as_u64().unwrap());
+        s.execute("paint.setFill", &json!({"gradient": {"kind": "contour", "contour": {"direction": "outward", "distance": 12}}})).unwrap();
+        let own = node(&s, id).geometric_bounds().unwrap();
+        let r = s.execute("object.vectorHalftone", &json!({"frequency": 24})).unwrap();
+        assert!(r["dots"].as_u64().is_some_and(|dots| dots > 0), "{create}: {r}");
+        let b = node(&s, NodeId(r["id"].as_u64().unwrap())).geometric_bounds().unwrap();
+        assert!(b.x0 < own.x0 - 6.0 && b.x1 > own.x1 + 6.0, "{create}: {b:?} around {own:?}");
+        let most = own.inflate(12.5, 12.5);
+        assert!(b.x0 >= most.x0 && b.y0 >= most.y0 && b.x1 <= most.x1 && b.y1 <= most.y1, "{create}: {b:?} around {own:?}");
+    }
+}
+
+/// Letters keep the dots around them when their type has a graphic between them.
+#[test]
+fn halftone_keeps_the_dots_around_type_with_an_inline_graphic() {
+    let mut s = session();
+    red_rect(&mut s);
+    s.execute("symbol.new", &json!({"name": "Mark"})).unwrap();
+    let id = s.execute("text.create", &json!({"x": 100, "y": 60, "text": "HH", "size": 40})).unwrap()["id"].as_u64().unwrap();
+    s.execute("paint.setFill", &json!({"gradient": {"kind": "contour", "contour": {"direction": "outward", "distance": 12}}})).unwrap();
+    s.execute("text.insertInline", &json!({"id": id, "at": 1, "symbol": "Mark"})).unwrap();
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    // The type's own effect moves the letters and what they paint.
+    s.execute("effect.apply", &json!({"effect": "distort.transform", "params": {"moveV": 90}})).unwrap();
+    let own = node(&s, NodeId(id)).geometric_bounds().unwrap();
+    let r = s.execute("object.vectorHalftone", &json!({"frequency": 24})).unwrap();
+    let b = node(&s, NodeId(r["id"].as_u64().unwrap())).geometric_bounds().unwrap();
+    assert!(b.x0 < own.x0 - 6.0 && b.x1 > own.x1 + 6.0 && b.y1 > own.y1 + 80.0, "{b:?} around {own:?}");
+}
+
+/// A graphic in moved type keeps the dots around it when no letter has such a gradient.
+#[test]
+fn halftone_keeps_the_dots_around_a_moved_inline_graphic() {
+    let mut s = session();
+    red_rect(&mut s);
+    s.execute("paint.setFill", &json!({"gradient": {"kind": "contour", "contour": {"direction": "outward", "distance": 12}}})).unwrap();
+    s.execute("symbol.new", &json!({"name": "Mark"})).unwrap();
+    let id = s.execute("text.create", &json!({"x": 100, "y": 60, "text": "HH", "size": 40})).unwrap()["id"].as_u64().unwrap();
+    s.execute("text.insertInline", &json!({"id": id, "at": 2, "symbol": "Mark"})).unwrap();
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    s.execute("effect.apply", &json!({"effect": "distort.transform", "params": {"moveV": 150}})).unwrap();
+    let r = s.execute("object.vectorHalftone", &json!({"frequency": 24})).unwrap();
+    let b = node(&s, NodeId(r["id"].as_u64().unwrap())).geometric_bounds().unwrap();
+    // The moved baseline is at 210, where the letters and the graphic end.
+    assert!(b.y0 > 150.0 && b.y1 > 214.0, "{b:?}");
+}
+
+/// The gradient of scaled type is scaled with it, and its dots reach as far.
+#[test]
+fn halftone_keeps_the_dots_of_scaled_type_with_an_outward_gradient() {
+    let mut s = session();
+    let id = NodeId(s.execute("text.create", &json!({"x": 40, "y": 60, "text": "H", "size": 20})).unwrap()["id"].as_u64().unwrap());
+    s.execute("paint.setFill", &json!({"gradient": {"kind": "contour", "contour": {"direction": "outward", "distance": 10}}})).unwrap();
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let NodeKind::Text(t) = &mut doc.node_mut(id).unwrap().kind else { panic!("type") };
+    t.xf *= craft_geom::Affine::scale(3.0);
+    let own = node(&s, id).geometric_bounds().unwrap();
+    let r = s.execute("object.vectorHalftone", &json!({"frequency": 24})).unwrap();
+    let b = node(&s, NodeId(r["id"].as_u64().unwrap())).geometric_bounds().unwrap();
+    assert!(b.x0 < own.x0 - 20.0 && b.x1 > own.x1 + 20.0, "{b:?} around {own:?}");
+}
+
+#[test]
+fn halftone_samples_outward_gradients_where_geometry_effects_move_them() {
+    for case in ["type fill row", "type stroke row", "path fill row", "path stroke row", "path object", "group member paint", "group own paint"] {
+        let mut s = session();
+        let id = if case.starts_with("type") {
+            NodeId(s.execute("text.create", &json!({"x": 40, "y": 60, "text": "H", "size": 40})).unwrap()["id"].as_u64().unwrap())
+        } else {
+            red_rect(&mut s)
+        };
+        let target = if case.starts_with("group") { NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap()) } else { id };
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let n = doc.node_mut(if case == "group own paint" { target } else { id }).unwrap();
+        let contour = ContourGradient { distance: 12.0, direction: ContourDirection::Outward, ..Default::default() };
+        let paint = Paint::Gradient(Box::new(GradientPaint {
+            contour: Some(contour),
+            ..GradientPaint::new(Gradient { kind: GradientKind::Contour, ..Default::default() })
+        }));
+        if let NodeKind::Text(t) = &mut n.kind {
+            t.runs[0].style.fill = Paint::None;
+        }
+        n.appearance.items = vec![if case.contains("stroke") {
+            AppearanceItem::Stroke(StrokeLayer::new(paint, 4.0))
+        } else {
+            AppearanceItem::Fill(FillLayer::new(paint))
+        }];
+        let item = if case.ends_with("row") { json!(0) } else { serde_json::Value::Null };
+        s.execute("effect.apply", &json!({"ids": [target.0], "effect": "distort.transform", "item": item, "params": {"moveH": 150}})).unwrap();
+        let own = node(&s, target).geometric_bounds().unwrap();
+        let r = s.execute("object.vectorHalftone", &json!({"frequency": 24})).unwrap_or_else(|err| panic!("{case}: {err}"));
+        let b = node(&s, NodeId(r["id"].as_u64().unwrap())).geometric_bounds().unwrap();
+        assert!(b.x1 > own.x1 + 150.0, "{case}: {b:?} around {own:?}");
+    }
 }
 
 #[test]

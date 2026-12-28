@@ -859,8 +859,8 @@ fn validate_live_clip_plane_outlines(d: &Document, live: NodeId) -> Result<()> {
 fn region_texts(n: &Node, out: &mut Vec<NodeId>) {
     match &n.kind {
         NodeKind::Text(_) => out.push(n.id),
-        NodeKind::Group { children, clip: true } => {
-            if let Some(c) = children.first() {
+        NodeKind::Group { clip: true, .. } => {
+            if let Some(c) = n.clipping_path() {
                 region_texts(c, out);
             }
         }
@@ -1384,6 +1384,8 @@ fn outline_in_one_step(s: &mut Session, roots: Vec<NodeId>, texts: Vec<NodeId>) 
             if let Some(parts) = parts {
                 let mut runs = if preserve_runs { vectorcraft_render::effects::clipping_text_outline(&n) } else { None };
                 clip_unpainted(d, &n, parts.id, reshaped, on_plane)?;
+                // Type in a clip built without marks has none for its region to take.
+                d.node_mut(parts.id).ok_or(EngineError::NoNode(tid))?.set_clipping_path(true);
                 // Type goes on clipping with its wrap options, which its outlines take below.
                 let clips_as_type = d.node(parts.id).is_some_and(|n| matches!(n.kind, NodeKind::Text(_)));
                 note_dropped(parts.wrap_dropped && !clips_as_type);

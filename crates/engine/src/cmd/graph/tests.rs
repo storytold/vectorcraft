@@ -937,7 +937,7 @@ fn a_swatch_library_file_is_read_no_further_than_the_size_limit() {
     std::fs::write(&path, [b'a'; 9]).unwrap();
     let mut s = Session::new();
     let p = json!({"path": path});
-    let parsed = |_: &[u8], _: &str| Err(crate::EngineError::Other("parsed".into()));
+    let parsed = |_: vectorcraft_doc::source::Source<'_>, _: &str| Err(crate::EngineError::Other("parsed".into()));
     // A file that grew past the limit after the size check is refused when it is read.
     let e = s.swatch_libraries.load_within(&p, "swatch.library.load", Some(8), parsed).unwrap_err().to_string();
     assert!(e.contains("larger than"), "{e}");

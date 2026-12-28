@@ -4,12 +4,16 @@
 //! [`fix_alpha`] gives the decoded image the transparency the file stores. The file is untrusted:
 //! every read is checked.
 
+use vectorcraft_doc::source::{Source, SourceError};
+
+use super::window::Window;
+
 /// Does `bytes` start with a Targa header? The fields must hold values the specification defines:
 /// a color map type of 0 or 1; an image type of 1, 2, 3, 9, 10 or 11 (color-mapped, true-color or
 /// black-and-white, raw or run-length encoded), with a color map for the color-mapped types; a
 /// color map entry size of 15, 16, 24 or 32 bits when there is a map; a width and a height; a pixel
 /// depth of 8, 15, 16, 24 or 32 bits; and bits 6 and 7 of the image descriptor clear.
-pub(super) fn is_targa(bytes: &[u8]) -> bool {
+pub fn is_targa(bytes: &[u8]) -> bool {
     let [_, map_type, image_type, _, _, _, _, entry_bits, _, _, _, _, w0, w1, h0, h1, depth, descriptor, ..] = *bytes else {
         return false;
     };
@@ -37,7 +41,7 @@ pub(super) fn size(bytes: &[u8]) -> Option<(u32, u32)> {
     Some((le(12)?, le(14)?))
 }
 
-/// Give `img`, decoded from Targa file `bytes`, the transparency the file stores. Bits 0 to 3 of
+/// Give `img`, decoded from Targa file `file`, the transparency the file stores. Bits 0 to 3 of
 /// the image descriptor give the number of attribute bits per pixel, and the extension area's
 /// Attributes Type, when the file has one, says what they hold:
 /// - with no attribute bits, or attribute data the Attributes Type calls undefined (1 or 2), the
@@ -49,15 +53,15 @@ pub(super) fn size(bytes: &[u8]) -> Option<(u32, u32)> {
 ///   are divided by it.
 ///
 /// An Attributes Type of 0 ("no alpha") with attribute bits in the descriptor counts as alpha.
-pub(super) fn fix_alpha(bytes: &[u8], img: &mut image::RgbaImage) {
-    let Some(bits) = bytes.get(17).map(|d| d & 0x0f) else { return };
-    let kind = attributes_type(bytes);
+pub(super) fn fix_alpha(file: Source<'_>, img: &mut image::RgbaImage) -> Result<(), SourceError> {
+    let Some(bits) = file.head().get(17).map(|d| d & 0x0f) else { return Ok(()) };
+    let kind = attributes_type(file)?;
     if bits == 0 || matches!(kind, Some(1 | 2)) {
         img.pixels_mut().for_each(|p| p.0[3] = 255);
-        return;
+        return Ok(());
     }
     if bits == 1 {
-        one_bit_alpha(bytes, img);
+        one_bit_alpha(file, img)?;
     }
     if kind == Some(4) {
         for p in img.pixels_mut() {
@@ -70,22 +74,28 @@ pub(super) fn fix_alpha(bytes: &[u8], img: &mut image::RgbaImage) {
             }
         }
     }
+    Ok(())
 }
+
+/// The bytes of a Targa 2.0 file's extension area and of the footer that ends the file.
+const AREA: u16 = 495;
+const FOOTER: u64 = 26;
 
 /// The Attributes Type of a Targa 2.0 file's extension area: `None` without the footer's
 /// `TRUEVISION-XFILE.` signature, an extension area, or one of the 495 bytes the specification
 /// gives it.
-fn attributes_type(bytes: &[u8]) -> Option<u8> {
-    let footer = bytes.len().checked_sub(26)?;
-    if bytes.get(footer + 8..)? != b"TRUEVISION-XFILE.\0" {
-        return None;
+fn attributes_type(file: Source<'_>) -> Result<Option<u8>, SourceError> {
+    let Some(footer) = file.len().checked_sub(FOOTER) else { return Ok(None) };
+    let Some(end) = file.read_at(footer, FOOTER)? else { return Ok(None) };
+    let Some((&[a, b, c, d, ..], b"TRUEVISION-XFILE.\0")) = end.split_first_chunk::<8>() else { return Ok(None) };
+    let at = u64::from(u32::from_le_bytes([a, b, c, d]));
+    // The area follows the header and ends before the footer; its first field is its size and its last
+    // one the Attributes Type.
+    if at < 18 || at + u64::from(AREA) > footer {
+        return Ok(None);
     }
-    let at = usize::try_from(u32::from_le_bytes(bytes.get(footer..footer + 4)?.try_into().ok()?)).ok()?;
-    // The area follows the header and ends before the footer; its first field is its size.
-    if at < 18 || at.checked_add(495)? > footer || u16::from_le_bytes([*bytes.get(at)?, *bytes.get(at + 1)?]) != 495 {
-        return None;
-    }
-    bytes.get(at + 494).copied()
+    let area = file.read_at(at, u64::from(AREA))?;
+    Ok(area.filter(|area| area.starts_with(&AREA.to_le_bytes())).and_then(|area| area.last().copied()))
 }
 
 /// The attribute bit of each pixel of a Targa image with one attribute bit per pixel, as `img`'s
@@ -93,9 +103,9 @@ fn attributes_type(bytes: &[u8]) -> Option<u8> {
 /// 16-bit index names, raw or run-length encoded. Rows and columns are stored in the order the
 /// image descriptor's bits 5 (top to bottom) and 4 (right to left) give. Other images, and pixels
 /// the data doesn't reach, keep the alpha they have.
-fn one_bit_alpha(bytes: &[u8], img: &mut image::RgbaImage) {
-    let [id_len, map_type, image_type, o0, o1, m0, m1, entry_bits, _, _, _, _, w0, w1, h0, h1, depth, descriptor, ..] = *bytes else {
-        return;
+fn one_bit_alpha(file: Source<'_>, img: &mut image::RgbaImage) -> Result<(), SourceError> {
+    let [id_len, map_type, image_type, o0, o1, m0, m1, entry_bits, _, _, _, _, w0, w1, h0, h1, depth, descriptor, ..] = *file.head() else {
+        return Ok(());
     };
     let (w, h) = (u32::from(u16::from_le_bytes([w0, w1])), u32::from(u16::from_le_bytes([h0, h1])));
     let mapped = matches!(image_type, 1 | 9);
@@ -103,30 +113,32 @@ fn one_bit_alpha(bytes: &[u8], img: &mut image::RgbaImage) {
     let size = match image_type {
         2 | 10 if depth == 16 => 2,
         1 | 9 if map_type == 1 && entry_bits == 16 && matches!(depth, 8 | 16) => usize::from(depth / 8),
-        _ => return,
+        _ => return Ok(()),
     };
     if img.dimensions() != (w, h) {
-        return;
+        return Ok(());
     }
     let (first, entries) = (u16::from_le_bytes([o0, o1]), u16::from_le_bytes([m0, m1]));
-    let map_at = 18 + usize::from(id_len);
-    let map_len = if map_type == 1 { usize::from(entries) * usize::from(entry_bits).div_ceil(8) } else { 0 };
+    let map_at = 18 + u64::from(id_len);
+    let map_len = if map_type == 1 { u64::from(entries) * u64::from(entry_bits.div_ceil(8)) } else { 0 };
+    let map = if mapped { file.read_at(map_at, map_len)?.unwrap_or_default() } else { vec![] };
+    let mut bytes = Window::new(file);
     // The attribute bit is the top bit of the little-endian pixel or color map entry.
-    let attribute = |at: usize| -> Option<bool> {
-        let px = bytes.get(at..at.checked_add(size)?)?;
+    let of_pixel = |px: &[u8]| -> Option<bool> {
         let high = if mapped {
             let index = match *px {
                 [i] => u16::from(i),
                 [lo, hi] => u16::from_le_bytes([lo, hi]),
                 _ => return None,
             };
-            let entry = index.checked_sub(first).filter(|e| *e < entries)?;
-            *bytes.get(map_at + usize::from(entry) * 2 + 1)?
+            let entry = index.checked_sub(first)?;
+            *map.get(usize::from(entry) * 2 + 1)?
         } else {
             *px.get(1)?
         };
         Some(high & 0x80 != 0)
     };
+    let attribute = |bytes: &mut Window<'_>, at: u64| Ok::<_, SourceError>(bytes.get(at, size)?.and_then(of_pixel));
     let (top_down, right_to_left) = (descriptor & 0x20 != 0, descriptor & 0x10 != 0);
     let total = u64::from(w) * u64::from(h);
     let mut set = |i: u64, opaque: bool| {
@@ -138,29 +150,25 @@ fn one_bit_alpha(bytes: &[u8], img: &mut image::RgbaImage) {
     let mut at = map_at + map_len;
     let mut i = 0;
     while i < total {
-        if image_type < 9 {
-            let Some(opaque) = attribute(at) else { return };
-            set(i, opaque);
-            (i, at) = (i + 1, at + size);
-            continue;
-        }
-        let Some(&packet) = bytes.get(at) else { return };
-        let count = u64::from(packet & 0x7f) + 1;
-        at += 1;
-        if packet & 0x80 != 0 {
-            // A run packet repeats one pixel.
-            let Some(opaque) = attribute(at) else { return };
-            at += size;
-            for _ in 0..count.min(total - i) {
+        // Raw image data is one row of pixels after the other, as in a raw packet.
+        let (count, repeats) = if image_type < 9 {
+            (total, false)
+        } else {
+            let Some(packet) = bytes.byte(at)? else { return Ok(()) };
+            at += 1;
+            (u64::from(packet & 0x7f) + 1, packet & 0x80 != 0)
+        };
+        let count = count.min(total - i);
+        // A run packet repeats one pixel.
+        let (pixels, times) = if repeats { (1, count) } else { (count, 1) };
+        for _ in 0..pixels {
+            let Some(opaque) = attribute(&mut bytes, at)? else { return Ok(()) };
+            at += size as u64;
+            for _ in 0..times {
                 set(i, opaque);
                 i += 1;
             }
-        } else {
-            for _ in 0..count.min(total - i) {
-                let Some(opaque) = attribute(at) else { return };
-                set(i, opaque);
-                (i, at) = (i + 1, at + size);
-            }
         }
     }
+    Ok(())
 }
