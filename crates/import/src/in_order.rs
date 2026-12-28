@@ -82,6 +82,7 @@ fn pixels<'a, D: ImageDecoder>(
         let fits = (u64::from(w) * u64::from(h)).saturating_mul(per_pixel.max(4)) <= allowance;
         if fits { Ok(()) } else { Err(err(too_large_to_draw(w, h, per_pixel, allowance))) }
     };
+    vectorcraft_doc::decode::note_decode();
     let decoder = match open(BufReader::with_capacity(BUFFER, Seekable::new(file))) {
         Ok(decoder) => decoder,
         Err(e) => {
