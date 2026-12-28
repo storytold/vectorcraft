@@ -1093,15 +1093,18 @@ fn package_reads_a_file_that_two_stored_paths_lead_to_once() {
 fn package_reads_fonts_from_the_held_bytes_of_an_unreadable_pdf() {
     use crate::cmd::fileio::with_read_limit;
     let dir = Folder::new("package-fonts-unreadable");
-    write_typed_pdf(&dir, "a/x.pdf", &[Some("SourceSans3-Regular")]);
     let mut s = session();
-    place_by_relative(&mut s, &dir, "a/x.pdf", 1);
+    // The document holds two versions of the one file.
+    for font in ["SourceSans3-Regular", "SourceSans3-Semibold"] {
+        write_typed_pdf(&dir, "a/x.pdf", &[Some(font)]);
+        place_by_relative(&mut s, &dir, "a/x.pdf", 1);
+    }
     s.doc_mut().unwrap().path = Some(dir.file("doc.vectorcraft"));
     let pdf_len = std::fs::read(dir.file("a/x.pdf")).unwrap().len();
     let params = json!({"copyLinks": false, "copyFonts": true, "report": false});
     let (r, reads) = reads_of("x.pdf", || with_read_limit(pdf_len - 1, || s.execute("file.package", &params).unwrap()));
     assert_eq!(reads, 1);
-    assert_eq!((&r["links"], &r["fonts"], &r["skippedFonts"]), (&json!(0), &json!(1), &json!([])), "{r}");
+    assert_eq!((&r["links"], &r["fonts"], &r["skippedFonts"]), (&json!(0), &json!(2), &json!([])), "{r}");
 }
 
 /// The fonts of placed pages are read from the file each object finds, with and without its copy.

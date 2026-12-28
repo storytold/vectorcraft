@@ -1074,7 +1074,8 @@ pub(crate) struct LinkedFile {
 pub(crate) enum LinkedBytes {
     /// In the file at [`LinkedFile::found_path`], which has not been read.
     Unread,
-    /// The original image, PDF, or EPS file bytes held by the document, or `None` if it has no original bytes.
+    /// The bytes the document holds of the file, of any linked format, or `None` when it holds none or
+    /// only a preview.
     Held(Option<Arc<Vec<u8>>>),
 }
 

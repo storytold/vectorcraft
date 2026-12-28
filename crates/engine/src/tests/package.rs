@@ -24,7 +24,16 @@ fn package_copies_the_files_a_linked_eps_files_native_document_places_beside_it(
     let placed = run(&mut s, "file.place", json!({"path": src}));
     assert_eq!(placed["linked"], true, "{placed}");
     save(&mut s, &dir.file("poster.vectorcraft"));
-    let r = run(&mut s, "file.package", json!({"folder": dir.file("out")}));
+    // The EPS file takes a copy of the limit while its links are collected.
+    let limited = |s: &mut Session, max| {
+        cmd::package::COPIES_ALLOWED.set(Some(max));
+        let r = s.execute("file.package", &json!({"folder": dir.file("out")}));
+        cmd::package::COPIES_ALLOWED.set(None);
+        r
+    };
+    assert!(limited(&mut s, 1).unwrap_err().to_string().contains("package dependencies in smaller parts"));
+    assert!(!dir.0.join("out").exists());
+    let r = limited(&mut s, 2).unwrap();
     assert_eq!((r["links"].as_u64(), r["missingLinks"].clone(), r["warnings"].clone()), (Some(2), json!([]), json!([])), "{r}");
     let root = dir.0.join("out/poster Folder");
     assert_eq!(std::fs::read(root.join("Links/photo.png")).unwrap(), png(600, 300, RED));
