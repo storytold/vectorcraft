@@ -11136,7 +11136,8 @@ already walks Image Trace. Short agent entry points:
   the header has a tab and no comma, and semicolons do when the header has a semicolon and no comma or tab and one of the
   ten rows after it has a semicolon too, or there are no data rows. Commas also take precedence over the semicolon
   guess, and over a first line such as `sep=;` (not `sep=` and a tab), when every line reads as one comma-separated cell and the first one names an existing variable under the
-  usual prefix rules. This keeps older one-column exports such as `Product;Variant` intact in their document.
+  usual prefix rules. A line with a straight quote inside an unquoted cell, such as `Anna;"15"`, rules this out, as an export
+  puts such a cell in quotes. This keeps older one-column exports such as `Product;Variant` intact in their document.
   Commas separate the cells in any other file. Characters inside quoted cells don't count. A quote that never closes is an error.
   A decimal comma in a semicolon-separated file stays in its cell
   (`1,5`). `dataset.export` writes commas, and quotes a header that holds a semicolon or starts with `sep=`. These rules

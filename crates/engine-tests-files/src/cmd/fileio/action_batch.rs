@@ -2439,7 +2439,8 @@ mod tests {
     #[test]
     fn batch_artboard_export_keeps_existing_output() {
         vectorcraft_cad::dwg::allow_in_process();
-        for (command, ext, joiner) in [("document.export", "png", "-"), ("document.exportEps", "eps", "_"), ("document.exportDxf", "dwg", "-")] {
+        let drawing = if vectorcraft_cad::dwg::DECODES { "dwg" } else { "dxf" };
+        for (command, ext, joiner) in [("document.export", "png", "-"), ("document.exportEps", "eps", "_"), ("document.exportDxf", drawing, "-")] {
             let dest = vectorcraft_testkit::TempDir::new("choice-existing-artboard-export");
             let file = |stem, board| format!("{stem}{joiner}Artboard-{board}.{ext}");
             let existing = dest.join(file("Alpha", 1));
