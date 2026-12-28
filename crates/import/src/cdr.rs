@@ -12,12 +12,13 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use craft_cdr::model::{self as cd, LayerKind};
-use craft_cdr::{Limits, Warning};
+use craft_cdr::{Limits, ReadAt, ReadError, Warning};
 use kurbo::{Affine, Rect};
+use vectorcraft_doc::source::{OpenFile, Source, SourceError};
 use vectorcraft_doc::{Artboard, ColorMode, Document, Guide, LayerColor, Node, NodeKind};
 
 use super::load::err;
-use crate::Result;
+use crate::{EngineError, Result};
 
 mod arrows;
 mod bitmaps;
@@ -150,9 +151,54 @@ pub fn is_cdr(bytes: &[u8]) -> bool {
     craft_cdr::is_cdr(bytes)
 }
 
-/// The drawing of a `.cdr` or `.cdt` file, with its warnings.
+/// [`is_cdr`] for a file on disk. Of a zipped drawing it reads the directory at the end and the headers
+/// of its members.
+pub fn is_cdr_file(file: &OpenFile) -> std::result::Result<bool, SourceError> {
+    Ok(craft_cdr::is_cdr_from(&InParts(Source::File(file)))?)
+}
+
+/// A file that `craft-cdr` reads in ranges.
+struct InParts<'a>(Source<'a>);
+
+impl ReadAt for InParts<'_> {
+    fn len(&self) -> u64 {
+        self.0.len()
+    }
+
+    fn read_at(&self, offset: u64, out: &mut [u8]) -> std::io::Result<()> {
+        std::io::Read::read_exact(&mut self.0.reader(offset), out)
+    }
+}
+
+/// What `whole` reads from the bytes of a file in memory, or `parts` from one on disk, within the limits
+/// for its size. An error of the file itself is that of its [`Source`]; `refused` tells what is wrong
+/// with a drawing that can't be read.
+fn read_drawing(
+    file: Source<'_>,
+    whole: fn(&[u8], Limits) -> std::result::Result<cd::Drawing, craft_cdr::Error>,
+    parts: fn(&dyn ReadAt, Limits) -> std::result::Result<cd::Drawing, ReadError>,
+    refused: fn(craft_cdr::Error) -> EngineError,
+) -> Result<cd::Drawing> {
+    let limits = limits_for_len(usize::try_from(file.len()).unwrap_or(usize::MAX));
+    match file {
+        Source::File(_) => parts(&InParts(file), limits).map_err(|e| match e {
+            ReadError::Source(e) => SourceError::from(e).into(),
+            ReadError::File(why) => refused(why),
+        }),
+        Source::Borrowed(_) | Source::Shared(_) => whole(file.head(), limits).map_err(refused),
+    }
+}
+
+/// [`import_from`] of a file in memory.
 pub fn import(bytes: &[u8]) -> Result<(Document, Vec<String>)> {
-    let d = craft_cdr::read(bytes, limits_for_len(bytes.len())).map_err(|e| match e {
+    import_from(Source::Borrowed(bytes))
+}
+
+/// The drawing of a `.cdr` or `.cdt` file, with its warnings. Of a file on disk, only the parts that the
+/// drawing needs are read, or all of one of version 1 or 2. The caller runs [`Source::finish`] after it,
+/// also after an error.
+pub fn import_from(file: Source<'_>) -> Result<(Document, Vec<String>)> {
+    let d = read_drawing(file, craft_cdr::read, craft_cdr::read_from, |e| match e {
         craft_cdr::Error::Version(v) => {
             let version = v / 100;
             err(format!("CDR {version} drawings can't be opened: VectorCraft reads versions 1 to 27"))
@@ -171,10 +217,17 @@ pub fn is_cmx(bytes: &[u8]) -> bool {
     craft_cdr::is_cmx(bytes)
 }
 
-/// A `.cmx` file with 32-bit coordinates: its pages, layers, groups and curves with uniform fills
-/// and outlines, mapped as a `.cdr` drawing's are.
+/// [`import_cmx_from`] of a file in memory.
 pub fn import_cmx(bytes: &[u8]) -> Result<(Document, Vec<String>)> {
-    let d = craft_cdr::read_cmx(bytes, limits_for_len(bytes.len())).map_err(|why| err(format!("this CMX file can't be read ({why})")))?;
+    import_cmx_from(Source::Borrowed(bytes))
+}
+
+/// A `.cmx` file with 32-bit coordinates: its pages, layers, groups and curves with uniform fills
+/// and outlines, mapped as a `.cdr` drawing's are. Of a file on disk, only the parts that the drawing
+/// needs are read. The caller runs [`Source::finish`] after it, also after an error.
+pub fn import_cmx_from(file: Source<'_>) -> Result<(Document, Vec<String>)> {
+    let refused = |why: craft_cdr::Error| err(format!("this CMX file can't be read ({why})"));
+    let d = read_drawing(file, craft_cdr::read_cmx, craft_cdr::read_cmx_from, refused)?;
     let (doc, warnings, _) = build(&d, cmx_note, CMX_PAGES_CUT, CMX_BITMAPS_CUT, Some(CMX_ARROWHEADS_FLATTEN));
     Ok((doc, warnings))
 }

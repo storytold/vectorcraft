@@ -150,8 +150,7 @@ fn detect_with(name: &str, bytes: &[u8], drawing: fn(&[u8]) -> bool) -> Option<&
         return format("pcraft");
     }
     if super::cdr::is_cdr(bytes) {
-        // A template keeps its meaning from the extension.
-        return by_name.filter(|f| f.id == "cdt").or_else(|| format("cdr"));
+        return cdr_format(name);
     }
     if super::cdr::is_cmx(bytes) {
         return format("cmx");
@@ -1631,8 +1630,8 @@ pub(super) fn read_freehand(file: FileSource<'_>, _: &Reading<'_>) -> Result<rea
 }
 
 /// What `read`, the reader of `format`, makes of `file`, with the format when it is another one. The
-/// inks of a raster image file go through `raster_inks`, and those of a FreeHand drawing through
-/// [`Reading::through`]. The readers of the other formats note the inks they turn into RGB.
+/// inks of a raster image file go through `raster_inks`, and those of a FreeHand, `.cdr` or `.cdt`
+/// drawing through [`Reading::through`]. The readers of the other formats note the inks they turn into RGB.
 fn read_source(
     format: &Format,
     read: reader::ReadSource,
@@ -1642,7 +1641,7 @@ fn read_source(
 ) -> Result<(Option<&'static Format>, reader::Read)> {
     let mut noted = None;
     let through = match format.id {
-        "freehand" => reading.through,
+        "freehand" | "cdr" | "cdt" => reading.through,
         _ if format.raster => Some(raster_inks),
         _ => return Ok((None, read(file, reading)?)),
     };
@@ -1685,13 +1684,49 @@ fn readable<'a>(name: &str, file: FileSource<'a>, opts: &LoadOptions) -> Result<
 /// The format of the file `name`, and the file as that format's reader takes it: in memory, unless the
 /// reader takes the parts it needs of one on disk. `None` for a file VectorCraft doesn't read.
 fn recognized<'a>(name: &str, file: FileSource<'a>) -> Result<(Option<&'static Format>, FileSource<'a>)> {
-    if matches!(file, FileSource::File(_))
-        && let Some(format) = read_in_parts(name, file.head())
-    {
-        return Ok((Some(format), file));
+    if let FileSource::File(open) = file {
+        let format = match read_in_parts(name, open.head()) {
+            Some(format) => Some(format),
+            None => cdr_past_head(name, open)?,
+        };
+        if format.is_some() {
+            return Ok((format, file));
+        }
     }
     let file = file.whole()?;
     Ok((detect(name, file.head()), file))
+}
+
+/// The format of the `.cdr` drawing or `.cdt` template `name`, for one that its first bytes don't tell:
+/// a zipped drawing, whose directory is at the end of the file, and one of version 1 or 2, whose header
+/// gives offsets into the whole file. `None` for any other file and for one that can't be read here,
+/// which a read of the whole file reports.
+pub(super) fn cdr_past_head(name: &str, file: &reader::OpenFile) -> Result<Option<&'static Format>> {
+    if !file.head().starts_with(b"PK\x03\x04") && !file.head().starts_with(b"WL") {
+        return Ok(None);
+    }
+    match super::cdr::is_cdr_file(file) {
+        Ok(true) => Ok(cdr_format(name).filter(|format| format.reader.takes_parts())),
+        Ok(false) | Err(SourceError::Memory | SourceError::Io(_)) => Ok(None),
+        Err(e @ (SourceError::Cancelled | SourceError::Changed)) => Err(e.into()),
+    }
+}
+
+/// Reads a `.cdr` drawing or a `.cdt` template: of a file on disk, the parts that the drawing needs.
+pub(super) fn read_cdr(file: FileSource<'_>, _: &Reading<'_>) -> Result<reader::Read> {
+    let (doc, warnings) = super::cdr::import_from(file)?;
+    Ok(reader::Read::of(doc, warnings))
+}
+
+/// Reads a `.cmx` file: of one on disk, the parts that its pages need.
+pub(super) fn read_cmx(file: FileSource<'_>, _: &Reading<'_>) -> Result<reader::Read> {
+    let (doc, warnings) = super::cdr::import_cmx_from(file)?;
+    Ok(reader::Read::of(doc, warnings))
+}
+
+/// The format of the drawing `name`: a template keeps its meaning from the extension.
+fn cdr_format(name: &str) -> Option<&'static Format> {
+    super::formats::recognized_format(&super::extension(name)).filter(|f| f.id == "cdt").or_else(|| format("cdr"))
 }
 
 /// The format of the file `name`, which starts with `head`, when its reader takes parts of the file and
@@ -2137,14 +2172,6 @@ fn load_through(
             let i = importing_drawing(&mut inks, through, || super::affinity::import(&title, bytes))?;
             preview_only = i.preview_only;
             (i.doc, i.warnings, false)
-        }
-        "cdr" | "cdt" => {
-            let (doc, warnings) = importing_drawing(&mut inks, through, || super::cdr::import(bytes))?;
-            (doc, warnings, false)
-        }
-        "cmx" => {
-            let (doc, warnings) = super::cdr::import_cmx(bytes)?;
-            (doc, warnings, false)
         }
         // A `.pcraft` document opens as its full-size image, its layers combined, or its preview
         // with a note that says so.

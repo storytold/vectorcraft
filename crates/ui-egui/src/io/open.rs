@@ -1136,7 +1136,16 @@ fn read_document(app: &VectorcraftApp, path: &str, limit: usize, mode: Option<ve
 
 /// The template at `path`, left on disk when its reader takes it in parts ([`probe`]).
 fn template_in_parts(app: &VectorcraftApp, path: &str) -> Result<Option<OpenFile>, String> {
-    probe(app, path, |file| opens_as_content(path, file.head()).is_none() && fileio::opens_in_parts(path, file.head(), &Value::Null))
+    probe(app, path, |file| document_in_parts(path, file, &Value::Null))
+}
+
+/// Whether a built-in reader takes the document `file`, opened at `path`, in parts with `document.open`'s
+/// params `p`. Only a zip's contents tell whether it is a material.
+fn document_in_parts(path: &str, file: &OpenFile, p: &Value) -> Result<bool, String> {
+    if opens_as(path).is_some() && fileio::extension(path) != "zip" {
+        return Ok(false);
+    }
+    fileio::file_opens_in_parts(path, file, p).map_err(|e| e.to_string())
 }
 
 /// The file at `path` to open with `document.open`'s params `p`, left on disk when a built-in reader
@@ -1147,22 +1156,24 @@ fn open_in_parts(app: &VectorcraftApp, path: &str, p: &Value, ask_options: bool)
     let named = p.get("importer").is_some_and(|importer| !importer.is_null());
     probe(app, path, |file| {
         let head = file.head();
-        (named || opens_as_content(path, head).is_none())
-            && !(ask_options && dialogs::text_import::asks(app, path, head, p))
-            && (fileio::imports_in_parts(path, head, file.len(), p) || fileio::opens_in_parts(path, head, p))
+        if ask_options && dialogs::text_import::asks(app, path, head, p) {
+            return Ok(false);
+        }
+        let imports = (named || opens_as_content(path, head).is_none()) && fileio::imports_in_parts(path, head, file.len(), p);
+        Ok(imports || document_in_parts(path, file, p)?)
     })
 }
 
 /// The file at `path` on disk when `takes` says that a reader takes it in parts. Changes and cancellation stop the open.
 /// Other probe failures fall back to the whole-file read, which reports its own errors.
-fn probe(app: &VectorcraftApp, path: &str, takes: impl FnOnce(&OpenFile) -> bool) -> Result<Option<OpenFile>, String> {
+fn probe(app: &VectorcraftApp, path: &str, takes: impl FnOnce(&OpenFile) -> Result<bool, String>) -> Result<Option<OpenFile>, String> {
     let Some(open) = &app.services.open_source else { return Ok(None) };
     let file = match open(path) {
         Ok(file) => file,
         Err(e @ (SourceError::Changed | SourceError::Cancelled)) => return Err(e.to_string()),
         Err(_) => return Ok(None),
     };
-    Ok(if takes(&file) { Some(file) } else { None })
+    Ok(if takes(&file)? { Some(file) } else { None })
 }
 
 /// Open the file at `path` (see [`open_bytes`]) → `document.open`'s result, or null.
@@ -1443,6 +1454,25 @@ fn a_native_file_is_left_on_disk_for_its_reader() {
     assert_eq!(whole.take(), [text]);
     assert!(app.any_dialog_open());
     assert_eq!(app.session.documents().len(), open);
+}
+
+/// A zipped drawing named `.zip` is left on disk; a material, which has that extension too, is not.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_zip_file_on_disk_is_a_drawing_or_a_material_by_its_members() {
+    let folder = vectorcraft_testkit::TempDir::new("zip-in-parts");
+    let services = crate::Services { open_source: Some(Box::new(|path| OpenFile::open(Path::new(path)))), ..Default::default() };
+    let app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), services));
+    for (member, on_disk) in [("content/riffData.cdr", true), ("material.mtlx", false)] {
+        // The directory comes after the first bytes that a file on disk gives.
+        let mut zip = craft_zip::Writer::new();
+        zip.add("preview.png", &vec![7; 200 << 10], craft_zip::Compression::Stored).unwrap();
+        zip.add(member, b"member", craft_zip::Compression::Stored).unwrap();
+        let path = folder.join("art.zip");
+        std::fs::write(&path, zip.finish().unwrap()).unwrap();
+        let found = open_in_parts(&app, &path.to_string_lossy(), &Value::Null, false).unwrap();
+        assert_eq!(found.is_some(), on_disk, "{member}");
+    }
 }
 
 #[test]

@@ -206,6 +206,29 @@ fn an_svg_read_from_disk_is_decoded_again_without_its_file() {
     }
 }
 
+/// A CDR drawing left on disk goes through the color settings that one in memory goes through, and is
+/// decoded again when they change before it opens.
+#[test]
+fn a_drawing_on_disk_whose_inks_became_rgb_opens_in_the_cmyk_space_in_force() {
+    let dir = vectorcraft_testkit::TempDir::new("drawing-inks-on-disk");
+    let path = dir.join("picture.cdr");
+    std::fs::write(&path, cdr(true)).unwrap();
+    let name = path.to_string_lossy();
+    let read = || {
+        let file = OpenFile::open(&path).unwrap();
+        assert!(file_opens_in_parts(&name, &file, &json!({})).unwrap());
+        load::read_input_for_open(&name, file.into(), load::ReadFrom::default(), &json!({}), false, false, false).unwrap()
+    };
+    let mut read_before = cms::with_active(under(cms::GENERIC_CMYK), read);
+    let first = colors(read_before.document());
+    assert!(first.len() == 1 && !first.contains(&SHOWN), "{first:?}");
+    cms::with_active(under(cms::DEVICE_CMYK), || {
+        assert!(read_before.read_left());
+        read_before.finish_read().unwrap();
+    });
+    assert_eq!(colors(read_before.document()), BTreeSet::from([SHOWN]));
+}
+
 /// A drawing whose bitmaps keep their inks is decoded once, whatever the working CMYK space becomes
 /// before it opens.
 #[test]
