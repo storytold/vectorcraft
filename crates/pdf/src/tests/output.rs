@@ -1732,19 +1732,19 @@ fn neutral_rgb_images_stay_rgb_beside_device_cmyk_colors() {
     let grays = [Color::gray(1.0), Color::gray(0.0)];
     let rgb = [Color::BLACK, Color::WHITE];
     for (kind, perceptual) in [(GradientKind::Contour, false), (GradientKind::Linear, true), (GradientKind::Freeform, false)] {
-        for (stops, gray) in [(grays, true), (rgb, false)] {
+        for (stops, gray, dither) in [(grays, true, false), (grays, true, true), (rgb, false, false), (rgb, false, true)] {
             let mut d = ramp(ColorMode::Rgb, stops[0], stops[1]);
             let id = d.layers[0].children().unwrap()[0].id;
             {
                 let n = d.node_mut(id).unwrap();
                 let Paint::Gradient(g) = n.appearance.items[0].paint_mut() else { panic!("a gradient") };
-                g.gradient.kind = kind;
+                (g.gradient.kind, g.gradient.dither) = (kind, dither);
                 if perceptual {
                     g.gradient.method = GradientMethod::Perceptual;
                 }
             }
             let r = standard_pdf(&d, json!({"standard": "pdfX4"}));
-            assert_eq!(all_gray(&r), gray, "{kind:?}, {stops:?}");
+            assert_eq!(all_gray(&r), gray, "{kind:?}, {stops:?}, dither: {dither}");
         }
     }
     // 200 x 200 pixels at 10 points a side are over the resolution the images are resampled from.

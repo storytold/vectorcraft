@@ -2238,7 +2238,11 @@ impl Exporter<'_> {
             None
         };
         let pixels = if self.convert { self.out.pixels() } else { None };
-        let keeps_rgb = self.out.keeps_neutral_rgb() && !only_grays(&g.gradient);
+        let grays = only_grays(&g.gradient);
+        if grays && self.grays_are_ink() {
+            share_noise(&mut raster.rgba);
+        }
+        let keeps_rgb = self.out.keeps_neutral_rgb() && !grays;
         let image = crate::images::from_rgba_in(raster.rgba, raster.width.into(), raster.height.into(), self.interpolate, pixels, keeps_rgb)?;
         let size = Size::from_wh(bounds.width() as f32, bounds.height() as f32)?;
         if clip.is_some() {
@@ -2428,13 +2432,9 @@ impl Exporter<'_> {
                     Some((field, _)) => field.display_grid(area, cols, rows).flat_map(|(c, a)| [q(c[0]), q(c[1]), q(c[2]), q(a)]).collect(),
                     None => shown.pixels(bounds, area, cols, rows, fill, &|c| c.to_rgb()).flatten().collect(),
                 };
-                // Dither's noise differs in each channel, which would make an image of grays that are written as
-                // black ink an RGB one: it gets the noise of one.
                 let grays = field.as_ref().map_or_else(|| only_grays(&shown.gradient), |(field, _)| field.model() == Some(Model::Gray));
                 if !freeform && grays && self.grays_are_ink() {
-                    for px in rgba.as_chunks_mut::<4>().0 {
-                        (px[1], px[2]) = (px[0], px[0]);
-                    }
+                    share_noise(&mut rgba);
                 }
                 let pixels = if self.convert { self.out.pixels() } else { None };
                 crate::images::from_rgba_in(rgba, cols.into(), rows.into(), self.interpolate, pixels, self.out.keeps_neutral_rgb() && !grays)
@@ -2493,6 +2493,14 @@ impl Exporter<'_> {
             }
         }
         g
+    }
+}
+
+/// Gives every channel of `rgba`, the pixels of a gradient between grays, the dither noise of the first. The
+/// noise differs in each, which would make an image of grays that are written as black ink an RGB one.
+fn share_noise(rgba: &mut [u8]) {
+    for px in rgba.as_chunks_mut::<4>().0 {
+        (px[1], px[2]) = (px[0], px[0]);
     }
 }
 
