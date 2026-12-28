@@ -6,7 +6,7 @@
 
 use craft_geom::{BezPath, Point};
 use serde_json::{Value, json};
-use vectorcraft_doc::{NodeId, NodeKind, Selection};
+use vectorcraft_doc::{NodeId, Selection};
 
 use crate::direct::Masks;
 use crate::pen;
@@ -18,14 +18,6 @@ pub(crate) const OPTION: &str = "join";
 /// How near (document units) two points count as the same place, as `shape.line`'s `join` finds
 /// the path end at a point.
 const SAME: f64 = 1e-6;
-
-/// Returns whether joining `end` to `start` would remove a clipping path or one of its members.
-pub(crate) fn clips(cx: &ToolContext, start: NodeId, end: NodeId) -> bool {
-    let clipping = |id| cx.doc.node(id).is_some_and(|n| n.is_clipping_path());
-    let compound = |id| cx.doc.parent_of(id).filter(|p| matches!(cx.doc.node(*p).map(|n| &n.kind), Some(NodeKind::Compound { .. })));
-    let holder = compound(end);
-    start != end && (clipping(end) || (holder != compound(start) && holder.is_some_and(clipping)))
-}
 
 /// An end of an open subpath: the path, the subpath, whether the end is its first anchor, and
 /// where it is.

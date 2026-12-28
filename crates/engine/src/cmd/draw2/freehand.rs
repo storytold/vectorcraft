@@ -530,6 +530,32 @@ fn open_subpath(path: &PathData, v: &Value, what: &str) -> Result<Option<usize>>
     }
 }
 
+/// The path that the `connect` value `cn` of a stroke continuing path `id` names, its open subpath, that
+/// subpath starting at the end the stroke ends on, and whether that is its end. A clipping path is
+/// refused ([`Document::join_takes_clipping_path`]).
+fn connected(d: &Document, id: NodeId, cn: &Value) -> Result<(NodeId, usize, SubPath, bool)> {
+    const C: &str = "path.freehand";
+    let other = object_param(cn, "id", C)?.ok_or_else(|| bad(C, "connect needs id"))?;
+    if other == id {
+        return Err(bad(C, "connect needs a path other than the one extended"));
+    }
+    let (opd, _) = path_of(d, other)?;
+    let osi = open_subpath(&opd, cn, "connect")?.ok_or_else(|| bad(C, "connect path has no open end"))?;
+    let mut y = opd.subpaths[osi].clone();
+    let at_end = match str_param(cn, "end") {
+        Some("start") => false,
+        Some("end") => true,
+        _ => return Err(bad(C, "connect end must be \"start\" or \"end\"")),
+    };
+    if d.join_takes_clipping_path(id, other) {
+        return Err(bad(C, "connect names a clipping path, which is not joined on to another path"));
+    }
+    if at_end {
+        y.reverse();
+    }
+    Ok((other, osi, y, at_end))
+}
+
 /// Whether `ap` has a stroke a brush can paint: a stroke whose paint is not None.
 fn can_brush(ap: &Appearance) -> bool {
     ap.stroke().is_some_and(|st| !st.paint.is_none())
@@ -656,24 +682,7 @@ pub(crate) fn freehand_brushed(s: &mut Session, p: &Value, brush_name: Option<&s
         // subpath, that subpath starting at the end the stroke ends on, it ends at its end).
         // It is checked before a stroke of one point returns, so a bad `connect` is refused there too.
         let connect = match p.get("connect").filter(|v| !v.is_null()) {
-            Some(cn) => {
-                let other = object_param(cn, "id", C)?.ok_or_else(|| bad(C, "connect needs id"))?;
-                if other == id {
-                    return Err(bad(C, "connect needs a path other than the one extended"));
-                }
-                let (opd, _) = path_of(&s.doc()?.doc, other)?;
-                let osi = open_subpath(&opd, cn, "connect")?.ok_or_else(|| bad(C, "connect path has no open end"))?;
-                let mut y = opd.subpaths[osi].clone();
-                let at_end = match str_param(cn, "end") {
-                    Some("start") => false,
-                    Some("end") => true,
-                    _ => return Err(bad(C, "connect end must be \"start\" or \"end\"")),
-                };
-                if at_end {
-                    y.reverse();
-                }
-                Some((other, osi, y, at_end))
-            }
+            Some(cn) => Some(connected(&s.doc()?.doc, id, cn)?),
             None => None,
         };
         if pts.len() < 2 {

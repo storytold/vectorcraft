@@ -1779,12 +1779,12 @@ impl GestureTool {
     }
 
     /// The open end of another path selected at the press that a continuing Pencil stroke ending
-    /// at `end` connects to. With `join` on, keeps clipping paths and their members in place.
+    /// at `end` connects to. A clipping path and its members are passed over, as connecting removes them.
     fn connects_at(&self, cx: &ToolContext, end: Point) -> Option<(NodeId, bool, Point)> {
         let (start, _) = self.extend?;
         let before = ToolContext { doc: cx.interaction_doc.unwrap_or(cx.doc), ..*cx };
         let cx = if self.join.on() { &before } else { cx };
-        let ids = self.connect_to.iter().copied().filter(|&id| !self.join.on() || !join_ends::clips(cx, start, id));
+        let ids = self.connect_to.iter().copied().filter(|&id| !cx.doc.join_takes_clipping_path(start, id));
         self.find_end(cx, end, ids).filter(|&(_, _, to)| self.keeps_stroke_direction(end, to))
     }
 

@@ -341,9 +341,9 @@ fn a_constrained_pencil_stroke_rejects_off_angle_fallback_ends() {
     }
 }
 
-/// With `join` on, the Pencil leaves selected clipping paths and their compound members in place.
+/// The Pencil leaves selected clipping paths and their compound members in place, with `join` on and off.
 #[test]
-fn a_pencil_stroke_does_not_connect_to_a_selected_mask_with_join_on() {
+fn a_pencil_stroke_does_not_connect_to_a_selected_mask() {
     for compound in [false, true] {
         let (mut d, [a, b]) = two_paths();
         let layer = d.layers[0].id;
@@ -364,8 +364,8 @@ fn a_pencil_stroke_does_not_connect_to_a_selected_mask_with_join_on() {
         for join in [true, false] {
             let (v, cursor) = drag(tool("pencil", join).as_mut(), &cx, &[(200.0, 100.0), (250.0, 130.0), (300.0, 100.0)], Mods::default());
             assert_eq!(v["extend"]["id"], json!(a.0));
-            assert_eq!(v.get("connect").is_some(), !join, "compound {compound}: {v}");
-            assert_eq!(cursor, if join { Cursor::Pencil } else { Cursor::PencilContinue }, "compound {compound}");
+            assert_eq!(v.get("connect"), None, "compound {compound}, join {join}: {v}");
+            assert_eq!(cursor, Cursor::Pencil, "compound {compound}, join {join}");
         }
     }
 }

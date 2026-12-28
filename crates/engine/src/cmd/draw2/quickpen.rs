@@ -6,8 +6,7 @@ use vectorcraft_tools::quickpen::{self as qp, Piece, Stroke};
 
 use super::common::{path_kind, path_mut, point_entry, usize_opt, within_input_bound};
 use super::{
-    Color, Document, Node, NodeId, NodeKind, Paint, PathData, Result, Session, SubPath, Value, add_look, bad, json, number_or, object_param,
-    switch_or,
+    Color, Document, NodeId, NodeKind, Paint, PathData, Result, Session, SubPath, Value, add_look, bad, json, number_or, object_param, switch_or,
 };
 use crate::cmd::f64_req;
 use crate::cmd::path::{JoinKind, compound_or_self, join_pair, join_step};
@@ -73,9 +72,7 @@ fn connect(d: &Document, p: &Value, from: (NodeId, usize)) -> Result<Option<Open
         return Err(bad(C, "the path to connect is a guide"));
     }
     // The join removes the other path, and a group without its clipping path would clip to other art.
-    let compound = |id| d.parent_of(id).filter(|up| d.node(*up).is_some_and(|n| matches!(n.kind, NodeKind::Compound { .. })));
-    let whole = compound(id).filter(|up| compound(from.0) != Some(*up));
-    if id != from.0 && [Some(id), whole].into_iter().flatten().any(|id| d.node(id).is_some_and(Node::is_clipping_path)) {
+    if d.join_takes_clipping_path(from.0, id) {
         return Err(bad(C, "the path to connect is a clipping path"));
     }
     if !d.is_editable(id) {

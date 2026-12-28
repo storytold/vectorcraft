@@ -29,7 +29,6 @@ use vectorcraft_doc::canvas::coord_limit;
 use vectorcraft_doc::{NodeId, NodeKind};
 
 use crate::guides::{DrawSnap, Leave};
-use crate::join_ends::clips;
 use crate::select::past_mark;
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 
@@ -212,7 +211,7 @@ impl ThreePointArcTool {
 
     /// Whether the second end can join the path at the first end.
     fn can_join_end(&self, cx: &ToolContext, end: OpenEnd) -> bool {
-        self.open[0].filter(|first| Some(first.at) == self.start).is_none_or(|first| !clips(cx, first.of.0, end.of.0))
+        self.open[0].filter(|first| Some(first.at) == self.start).is_none_or(|first| !cx.doc.join_takes_clipping_path(first.of.0, end.of.0))
     }
 
     /// The end `which` (0 the first, 1 the second) placed at `p`: the open path end under it is
