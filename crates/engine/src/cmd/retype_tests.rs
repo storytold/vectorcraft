@@ -934,6 +934,8 @@ fn light_ink_takes_the_mean_color_of_its_solid_pixels() {
         _ => [240, 230, 200, 255],
     });
     assert_eq!(color(&mixed, &letter), Color::rgb8(240, 230, 200));
+    let midtone = vectorcraft_trace::Raster::from_fn(10, 10, |x, y| if (x, y) == (5, 5) { [255; 4] } else { [255, 165, 0, 255] });
+    assert_eq!(color(&midtone, &letter), Color::rgb8(255, 166, 3));
     let edges = vectorcraft_trace::Raster::from_fn(10, 10, |_, _| [150, 150, 150, 255]);
     assert_eq!(color(&edges, &letter), Color::rgb8(150, 150, 150));
     assert_eq!(color(&edges, &[]), Color::rgb8(255, 255, 255));

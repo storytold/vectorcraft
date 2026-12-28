@@ -26122,10 +26122,10 @@ letters no loaded font matches are then looked for in the installed fonts that a
 fonts). Families named in `fonts` can be loaded on demand and used for image letters.
 
 The image stays. The matched letters become point type just above it, one object per matched run of a row, filled
-with the mean color of the retained letters' solid ink (the colorize color of a colorized image, unless the image shows a linked file's preview that
-is not grayscale, which draws without it; light lettering takes the tint of that color for its darkness, which is white
-for white letters), with the image's opacity and blend mode. The image leaves the selection
-when any of its text became type.
+with the mean color of the retained letters' ink. When solid pixels make up at least half the sampled ink, the mean uses those pixels alone.
+In a colorized image, dark lettering uses the colorize color and light lettering uses its tint for the letter's darkness, which is white
+for white letters. A linked color preview uses its own colors. The type takes the image's opacity and blend mode.
+The image leaves the selection when any of its text became type.
 
 Letters that touch trace as one shape. When that shape is no glyph itself, it is cut from top to bottom at the narrow
 places of its ink and read as letters. Every piece between two cuts must be a glyph within `tolerance`, all of one font,
