@@ -9334,7 +9334,9 @@ the document's (global rulers) or that artboard's (artboard rulers, kept relativ
 undoable. Show Video Rulers shows the rulers and has them count the active artboard in video pixels from its top-left
 corner, whatever the ruler origin: a pixel is as many points wide as the artboard's `videoRulerPixelAspectRatio`
 (`artboard.setProps`) and one point tall, so a 720 × 480 pt artboard at 0.9 reads 800 × 480. Hide Video Rulers puts the
-rulers back in the General unit from the ruler origin; they stay shown. It returns whether video rulers show.
+rulers back in the General unit from the ruler origin; they stay shown. While video rulers are on, a horizontal or
+vertical ruler guide dragged with Shift in the window, new or moved, lands on the ticks they show. It returns whether
+video rulers show.
 
 ## Clipping masks
 
