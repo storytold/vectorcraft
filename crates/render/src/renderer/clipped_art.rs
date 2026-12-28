@@ -76,6 +76,10 @@ impl Renderer {
     /// Draw the art of `found` outside `regions`, those of its clipping paths, through its opacity
     /// masks.
     fn draw_outside(&mut self, ctx: &mut RenderContext, f: &Frame, found: &ClippedArt, regions: &[Region]) {
+        let dim = f.opts.isolation_dim.clamp(0.0, 1.0);
+        if dim <= 0.0 {
+            return;
+        }
         let bounds = self.bounds_of_all(f, &found.art);
         let Some((r, sub)) = group::area(ctx, f, bounds) else { return };
         let mut coverage = self.outside_coverage(&sub, r, regions);
@@ -88,12 +92,7 @@ impl Renderer {
                 *c = ((u16::from(*c) * u16::from(v) + 127) / 255) as u8;
             }
         }
-        let comp = Composite {
-            opacity: f.opts.isolation_dim.clamp(0.0, 1.0) * found.opacity,
-            mask: Some(group::Mask::Scale(coverage)),
-            bounds,
-            ..Default::default()
-        };
+        let comp = Composite { opacity: dim * found.opacity, mask: Some(group::Mask::Scale(coverage)), bounds, ..Default::default() };
         self.draw_blended(ctx, f, found, &found.blends, comp);
     }
 
