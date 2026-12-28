@@ -386,11 +386,68 @@ pub(super) fn outlines(traced: Vec<tr::TracedPath>) -> Vec<BezPath> {
 /// The letters the ink `parts` make, in the pixels they were traced from: rows from the top,
 /// each from the left. Only the parts whose box `keep` takes count, and `truncated` is set when
 /// those past [`MAX_PARTS`] were left out.
-fn letters_of(parts: Vec<BezPath>, keep: impl Fn(Rect) -> bool, truncated: &mut bool) -> Result<Vec<BezPath>> {
-    let parts = parts.into_iter().filter(|p| keep(p.bounding_box())).collect();
+pub(super) fn letters_of(parts: Vec<BezPath>, keep: impl Fn(Rect) -> bool, truncated: &mut bool) -> Result<Vec<BezPath>> {
+    let mut parts: Vec<_> = parts.into_iter().filter(|p| keep(p.bounding_box())).collect();
+    if let Some(frame) = around_rows(&parts)? {
+        parts.remove(frame);
+    }
     let (parts, cut) = kept_parts(parts, MAX_PARTS)?;
     *truncated |= cut;
     Ok(reading_order(without_specks(grouped(parts))))
+}
+
+/// The largest ink part is a frame when its single rectangular opening contains two separated
+/// rows of smaller parts. An isolated letter with a counter still goes to the matcher.
+fn around_rows(parts: &[BezPath]) -> Result<Option<usize>> {
+    let mut frame = None;
+    let mut area = 0.0;
+    for (index, part) in parts.iter().enumerate() {
+        if index % 256 == 0 {
+            vectorcraft_doc::cancel::check()?;
+        }
+        let bounds = part.bounding_box();
+        if bounds.area() > area {
+            frame = Some((index, bounds));
+            area = bounds.area();
+        }
+    }
+    let Some((frame, outer)) = frame else { return Ok(None) };
+    let mut contours = parts[frame].subpaths();
+    let (Some(a), Some(b)) = (contours.next(), contours.next()) else { return Ok(None) };
+    if contours.next().is_some() {
+        return Ok(None);
+    }
+    let (outer_area, hole) = if a.area().abs() >= b.area().abs() { (a.area().abs(), b) } else { (b.area().abs(), a) };
+    let opening = hole.bounding_box();
+    if !usable_box(opening) || outer_area < 0.9 * outer.area() || hole.area().abs() < 0.9 * opening.area() {
+        return Ok(None);
+    }
+    let inside = |b: Rect| b.x0 > opening.x0 && b.y0 > opening.y0 && b.x1 < opening.x1 && b.y1 < opening.y1;
+    let mut top_row_bottom = f64::INFINITY;
+    let mut lower_row_top = f64::NEG_INFINITY;
+    // Check at most a trace's worth of outline elements. Without enough evidence the frame remains available for matching.
+    let mut left = MAX_ANCHORS;
+    let work = hole.len().saturating_mul(4);
+    for (index, part) in parts.iter().enumerate().filter(|(index, _)| *index != frame) {
+        if index % 256 == 0 {
+            vectorcraft_doc::cancel::check()?;
+        }
+        let b = part.bounding_box();
+        if b.height() < 6.0 || b.height() * 2.0 >= opening.height() || !inside(b) {
+            continue;
+        }
+        let Some(remaining) = left.checked_sub(work) else { break };
+        left = remaining;
+        let corners = [(b.x0, b.y0), (b.x1, b.y0), (b.x0, b.y1), (b.x1, b.y1)];
+        if corners.into_iter().all(|(x, y)| hole.winding(kurbo::Point::new(x, y)) != 0) {
+            top_row_bottom = top_row_bottom.min(b.y1);
+            lower_row_top = lower_row_top.max(b.y0);
+            if top_row_bottom < lower_row_top {
+                return Ok(Some(frame));
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// The letters of image `img` (object `n` of `d`) whose middle lies in `area` (document space), as
