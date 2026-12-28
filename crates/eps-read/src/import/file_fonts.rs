@@ -111,8 +111,9 @@ impl FileFontGlyphs {
     }
 
     /// The fonts built from the glyphs gathered, stored in `images` under their content keys:
-    /// family and style → the font's key.
-    pub fn keep(self, images: &mut BTreeMap<String, ImageBlob>) -> HashMap<(String, String), String> {
+    /// family and style → the font's key. Each font has a PostScript name of its own.
+    pub fn keep(mut self, images: &mut BTreeMap<String, ImageBlob>) -> HashMap<(String, String), String> {
+        vectorcraft_text::separate_file_font_names(self.fonts.iter_mut().map(|f| &mut f.info));
         let mut kept = HashMap::new();
         for f in self.fonts {
             let Some(bytes) = build_file_font(&f.info, &f.glyphs) else { continue };

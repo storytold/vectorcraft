@@ -3,7 +3,8 @@
 //! Every file format names its reader in the `reader` field of its row in [`FORMATS`]. A new format
 //! takes the shared source, `Reader::Source`. `Reader::WholeFile` is for the formats of [`WHOLE`], which
 //! were there before the source was. The list only gets shorter: [`check`] fails for a format that is not
-//! on it, and for one on it that no longer reads its file whole.
+//! on it, and for one on it that no longer reads its file whole. It also fails for a row that takes its
+//! reader from another one (`Format { id: "…", ..TEXT_FILE }`).
 //!
 //! The code that opens and places files takes them from the source too. [`READS`] counts the calls of
 //! `fs::read` and `read_to_end` that this code has, and [`check`] fails when a file has another number of
@@ -14,6 +15,7 @@
 
 use std::path::Path;
 
+use super::thread_spawn::ends_with_word;
 use super::{File, MAX_FILE, cfg_requires_test, cfgs_at, in_regions, is_scanned, matching, read_small, skip_turbofish, skip_ws, words};
 
 /// What a problem asks for.
@@ -104,6 +106,16 @@ fn problems(texts: &[(&str, String)], whole: &[&str], reads: &[(&str, usize)]) -
             }
         }
     }
+    for (path, text) in texts.iter().filter(|(path, text)| *path != READER && text.contains("Format")) {
+        let file = File::new(path, text);
+        let rows = if *path == FORMATS { rows(&file) } else { written(&file).collect() };
+        let inherited: Vec<_> = rows.iter().filter(|row| !row.names_reader).filter_map(|row| Some((row.from, row.id?))).collect();
+        for at in shipped(&file, inherited.iter().map(|&(from, _)| from).collect()) {
+            let id = inherited.iter().find(|(from, _)| *from == at).map_or("", |(_, id)| id);
+            let line = file.lines.of(at);
+            problems.push(format!("{path}:{line}: the row of the format `{id}` does not name its reader (`Reader::Source(…)`): {ADVICE}"));
+        }
+    }
     for id in whole.iter().filter(|id| !used.iter().any(|used| used == *id)) {
         problems.push(format!("{FORMATS}: no row for `{id}` names `{VARIANT}`: take `{id}` off `WHOLE` in xtask/src/test_lint/whole_file.rs"));
     }
@@ -141,26 +153,72 @@ struct Row<'a> {
     to: usize,
     /// `None` when it is not a text in the row.
     id: Option<&'a str>,
+    /// Whether the row says how its files are read, rather than another row that it takes fields from.
+    names_reader: bool,
 }
 
-fn rows<'a>(file: &File<'a>) -> Vec<Row<'a>> {
+/// The rows of the formats in [`FORMATS`].
+fn rows<'a>(file: &'a File<'a>) -> Vec<Row<'a>> {
     let m = &file.m;
-    let row = |from: usize, open: usize, id: Option<usize>| Some(Row { from, to: matching(m, open)?, id: id.and_then(|at| text_at(file, at)) });
-    let written = words(m, b"Format", 0, m.len()).into_iter().filter_map(|at| {
-        let open = skip_ws(m, at + "Format".len());
-        if m.get(open) != Some(&b'{') {
+    let called = words(m, b"reader", 0, m.len()).into_iter().filter_map(|from| {
+        let open = skip_ws(m, from + "reader".len());
+        if m.get(open) != Some(&b'(') {
             return None;
         }
-        let name = skip_ws(m, open + 1);
-        let colon = skip_ws(m, name + "id".len());
-        let id = (m[name..].starts_with(b"id") && m.get(colon) == Some(&b':')).then(|| skip_ws(m, colon + 1));
-        row(at, open, id)
+        let to = matching(m, open)?;
+        Some(Row { from, to, id: text_at(file, skip_ws(m, open + 1)), names_reader: names_variant(m, open, to) })
     });
-    let called = words(m, b"reader", 0, m.len()).into_iter().filter_map(|at| {
-        let open = at + "reader".len();
-        if m.get(open) == Some(&b'(') { row(at, open, Some(skip_ws(m, open + 1))) } else { None }
-    });
-    written.chain(called).collect()
+    written(file).chain(called).collect()
+}
+
+/// The rows written as `Format { … }`.
+fn written<'a>(file: &'a File<'a>) -> impl Iterator<Item = Row<'a>> {
+    let m = &file.m;
+    words(m, b"Format", 0, m.len()).into_iter().filter_map(move |from| {
+        let open = skip_ws(m, from + "Format".len());
+        // The body of a function that gives a format follows its name too.
+        if m.get(open) != Some(&b'{') || m[..from].trim_ascii_end().ends_with(b"->") {
+            return None;
+        }
+        let to = matching(m, open)?;
+        let id = field(m, open, to, b"id").and_then(|at| text_at(file, at));
+        // A format described for a crate that reads no files has `reader: ()`.
+        let none = field(m, open, to, b"reader").is_some_and(|at| m[at..].starts_with(b"("));
+        Some(Row { from, to, id, names_reader: none || names_variant(m, open, to) })
+    })
+}
+
+/// Whether the code from `from` to `to` names a variant of `Reader`.
+fn names_variant(m: &[u8], from: usize, to: usize) -> bool {
+    words(m, b"Reader", from, to).into_iter().any(|at| m[skip_ws(m, at + "Reader".len())..].starts_with(b"::"))
+}
+
+/// Where the value of the field `name` starts in the literal between the braces `open` and `close`. `None`
+/// when the literal has no such field, or has its name alone.
+fn field(m: &[u8], open: usize, close: usize, name: &[u8]) -> Option<usize> {
+    let mut at = skip_ws(m, open + 1);
+    let mut starts = true;
+    while at < close {
+        if starts && m[at..].starts_with(name) {
+            let colon = skip_ws(m, at + name.len());
+            if m.get(colon) == Some(&b':') && m.get(colon + 1) != Some(&b':') {
+                return Some(skip_ws(m, colon + 1));
+            }
+        }
+        starts = match m[at] {
+            b',' => true,
+            // An attribute stands before the name of its field.
+            b'#' => starts,
+            b'(' | b'[' | b'{' => {
+                let attribute = m[..at].trim_ascii_end().ends_with(b"#");
+                at = matching(m, at)?;
+                starts && attribute
+            }
+            _ => false,
+        };
+        at = skip_ws(m, at + 1);
+    }
+    None
 }
 
 /// The text literal that starts at `at`.
@@ -175,8 +233,9 @@ fn calls(file: &File) -> Vec<usize> {
     let m = &file.m;
     let called = |at: usize| m.get(skip_ws(m, skip_turbofish(m, skip_ws(m, at)))) == Some(&b'(');
     // Comments are blank here, so only white space can stand between the parts of a path.
-    let of_fs = |at: usize| m[..at].trim_ascii_end().strip_suffix(b"::").is_some_and(|path| path.trim_ascii_end().ends_with(b"fs"));
-    let whole = words(m, b"read_to_end", 0, m.len()).into_iter().filter(|at| called(at + "read_to_end".len()));
+    let of_fs = |at: usize| m[..at].trim_ascii_end().strip_suffix(b"::").is_some_and(|path| ends_with_word(path.trim_ascii_end(), "fs"));
+    let declared = |at: usize| ends_with_word(m[..at].trim_ascii_end(), "fn");
+    let whole = words(m, b"read_to_end", 0, m.len()).into_iter().filter(|&at| called(at + "read_to_end".len()) && !declared(at));
     let read = words(m, b"read", 0, m.len()).into_iter().filter(|&at| called(at + "read".len()) && of_fs(at));
     let mut lines: Vec<usize> = shipped(file, whole.chain(read).collect()).map(|at| file.lines.of(at)).collect();
     lines.sort_unstable();
@@ -230,6 +289,39 @@ pub static FORMATS: &[Format] = &[
     }
 
     #[test]
+    fn a_row_is_read_whatever_the_order_of_its_fields() {
+        let rows = "\
+static A: Format = Format { options: &[Opt { id: \"inner\" }], reader: Reader::WholeFile, #[doc(hidden)] id: \"svg\" };
+static B: Format = reader
+    (\"psb\", Reader::WholeFile);
+";
+        assert_eq!(in_formats(rows, &["psb", "svg"]), [""; 0]);
+    }
+
+    #[test]
+    fn a_row_names_its_reader() {
+        let told = |path: &str, line: usize, id: &str| {
+            format!("{path}:{line}: the row of the format `{id}` does not name its reader (`Reader::Source(…)`): {ADVICE}")
+        };
+        let rows = "\
+static A: Format = Format { id: \"markdown\", ..TEXT_FILE };
+static B: Format = Format { id: \"log\", reader: TEXT_FILE.reader, ..TEXT_FILE };
+static C: Format = Format { id: \"own\", ..text::FORMAT.with_reader(Reader::Source(read)) };
+const fn reader(id: &'static str, reader: Reader) -> Format {
+    Format { id, reader, ..TEXT_FILE }
+}
+#[cfg(test)]
+mod tests {
+    const T: Format = Format { id: \"test\", ..TEXT_FILE };
+}
+";
+        assert_eq!(in_formats(rows, &[]), [told(FORMATS, 1, "markdown"), told(FORMATS, 2, "log")]);
+        let elsewhere = "crates/engine/src/cmd/new.rs";
+        let src = "pub const NEW: Format = Format { id: \"new\", ..TEXT_FILE };\npub const FORMAT: Format = Format { id: \"txt\", reader: () };\nfn named(f: &Format) -> Format {\n    Format { label: \"old\", ..*f }\n}\n";
+        assert_eq!(problems(&[(elsewhere, src.to_owned())], &[], &[]), [told(elsewhere, 1, "new")]);
+    }
+
+    #[test]
     fn a_format_that_takes_the_shared_source_leaves_the_list() {
         let left = format!("{FORMATS}: no row for `own` names `WholeFile`: take `own` off `WHOLE` in xtask/src/test_lint/whole_file.rs");
         assert_eq!(in_formats(ROWS, &["doc", "own", "psb", "svg"]), [left]);
@@ -269,7 +361,10 @@ pub static FORMATS: &[Format] = &[
             let src = format!("fn f(p: &Path) {{\n    {call};\n}}\n");
             assert_eq!(calls(&File::new(path, &src)).len(), 1, "{call}");
         }
-        assert_eq!(calls(&File::new(path, "fn f() {\n    fs::read;\n    buffer::read(p);\n    fs::read_dir(p);\n}\n")), [0; 0]);
+        assert_eq!(calls(&File::new(path, "fn f() {\n    fs::read;\n    buffer::read(p);\n    fs::read_dir(p);\n    memfs::read(p);\n}\n")), [0; 0]);
+        let declares =
+            "impl Read for Part {\n    fn read_to_end(&mut self, out: &mut Vec<u8>) -> Result<usize> {\n        self.0.read_to_end(out)\n    }\n}\n";
+        assert_eq!(calls(&File::new(path, declares)), [3], "a declaration is not a call");
         let other = [("crates/engine/src/cmd/export.rs", src.to_owned())];
         assert_eq!(problems(&other, &[], &[]), [""; 0], "code that opens no file");
     }

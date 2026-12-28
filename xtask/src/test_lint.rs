@@ -271,6 +271,9 @@
 //! - `thread-spawn`: a thread started with `std::thread::spawn` or `Scope::spawn`, which panic when the
 //!   system can start no more threads ([`thread_spawn`]).
 //!
+//! `dropped-refusal` also reads code that ships: a click in the desktop app that drops the error of the
+//! command it runs, so nothing tells the user why no dialog opens ([`dropped_refusal`]).
+//!
 //! Each run also checks the file formats and the code that opens files as a whole, whatever changed: which
 //! of them read a user's file whole ([`whole_file`]).
 //!
@@ -321,6 +324,7 @@ mod document_date;
 mod double_borrow;
 mod dropped_frame;
 mod dropped_parse;
+mod dropped_refusal;
 mod effect_params;
 mod empty_maximum;
 mod exact_rounding;
@@ -501,6 +505,7 @@ pub enum Rule {
     UnseededRandom,
     CopiedFile,
     ThreadSpawn,
+    DroppedRefusal,
 }
 
 impl Rule {
@@ -584,6 +589,7 @@ impl Rule {
         Rule::UnseededRandom,
         Rule::CopiedFile,
         Rule::ThreadSpawn,
+        Rule::DroppedRefusal,
     ];
 
     pub fn id(self) -> &'static str {
@@ -667,6 +673,7 @@ impl Rule {
             Rule::UnseededRandom => "unseeded-random",
             Rule::CopiedFile => "copied-file",
             Rule::ThreadSpawn => "thread-spawn",
+            Rule::DroppedRefusal => "dropped-refusal",
         }
     }
 
@@ -862,6 +869,9 @@ impl Rule {
             }
             Rule::ThreadSpawn => {
                 "start the thread with `std::thread::Builder::new().spawn(…)`, or `.spawn_scoped(scope, …)` in a scope, and handle the error: do the work on this thread, or report that it cannot be done"
+            }
+            Rule::DroppedRefusal => {
+                "run the command with `crate::panels::run_or_report(app, id, params)`, or show the error with `if let Err(e) = … { app.status(e); }`: otherwise the click does nothing and nothing says why"
             }
         }
     }
@@ -3639,6 +3649,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(unseeded_random::hits(&file, inherited_cfgs));
     hits.extend(copied_file::hits(&file, inherited_cfgs));
     hits.extend(thread_spawn::hits(&file, inherited_cfgs));
+    hits.extend(dropped_refusal::hits(&file, inherited_cfgs));
     hits.retain(|h| {
         let first = if h.rule == Rule::AllUnguarded { h.line } else { h.first };
         !is_allowed(&allows, h.rule, first, h.line)

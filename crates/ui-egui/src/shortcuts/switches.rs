@@ -227,6 +227,8 @@ pub(crate) struct HeldSwitches {
     list: Vec<HeldSwitch>,
     /// A key's press or release hid the guides, which leave the selection once no gesture runs.
     guides_hidden: bool,
+    /// A command ends holds: [`after_command`] says the state it leaves them in.
+    quiet: bool,
 }
 
 /// Runs the press, repeat or release of a key with a While Held shortcut, and says whether `fired` was one.
@@ -333,11 +335,42 @@ pub(crate) fn end(app: &mut VectorcraftApp) {
 }
 
 /// Before command `id` runs with `params`: a command that writes or replaces settings, or saves them somewhere, finds
-/// their own values, and one that sets an inverted setting sets it for good.
-pub(crate) fn before_command(app: &mut VectorcraftApp, id: &str, params: &Value) {
+/// their own values, and one that sets an inverted setting sets it for good. Returns the holds this ended, for
+/// [`after_command`].
+pub(crate) fn before_command(app: &mut VectorcraftApp, id: &str, params: &Value) -> Vec<String> {
     if app.held_switches.list.is_empty() {
+        return Vec::new();
+    }
+    settle(app);
+    let mut ended: Vec<String> = app.held_switches.list.iter().filter(|held| !held.over).map(|held| held.command.clone()).collect();
+    app.held_switches.quiet = true;
+    end_for(app, id, params);
+    app.held_switches.quiet = false;
+    ended.retain(|command| app.held_switches.list.iter().any(|held| held.over && held.command == *command));
+    ended
+}
+
+/// After a command for which [`before_command`] ended the holds `ended`. When it was `refused`, each of their settings
+/// that still has its own value is inverted again while its key is down, as if nothing had happened. The state of every
+/// other one is announced.
+pub(crate) fn after_command(app: &mut VectorcraftApp, ended: &[String], refused: bool) {
+    if ended.is_empty() {
         return;
     }
+    let mut list = std::mem::take(&mut app.held_switches.list);
+    for held in list.iter_mut().filter(|held| held.over && ended.contains(&held.command)) {
+        let now = read(app, held.setting);
+        if refused && now == Some(held.own) && write(app, held.setting, !held.own).is_ok() {
+            held.over = false;
+        } else if let Some(on) = now {
+            say_state(app, held.label, on);
+        }
+    }
+    app.held_switches.list = list;
+}
+
+/// Ends the holds of the settings that command `id` with `params` reads or writes.
+fn end_for(app: &mut VectorcraftApp, id: &str, params: &Value) {
     match id {
         "prefs.set" => {
             let given = |key: &str| {
@@ -362,7 +395,7 @@ pub(crate) fn before_command(app: &mut VectorcraftApp, id: &str, params: &Value)
         "command.batch" | "action.batch" => {
             for step in params.get("commands").and_then(Value::as_array).into_iter().flatten() {
                 if let Some(id) = step.get("command").and_then(Value::as_str) {
-                    before_command(app, id, step.get("params").unwrap_or(&Value::Null));
+                    end_for(app, id, step.get("params").unwrap_or(&Value::Null));
                 }
             }
         }
@@ -420,7 +453,7 @@ fn settle(app: &mut VectorcraftApp) {
 fn put_back(app: &mut VectorcraftApp, held: &HeldSwitch) {
     if let Err(e) = write(app, held.setting, held.own) {
         app.status(e);
-    } else {
+    } else if !app.held_switches.quiet {
         say_state(app, held.label, held.own);
     }
     if let Some(ctx) = &app.ui_ctx {

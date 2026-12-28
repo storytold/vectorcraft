@@ -344,6 +344,15 @@ pub fn page_document(bytes: &[u8], page: usize, o: &LoadOptions) -> Result<(Docu
     vectorcraft_pdf::import_with_report(bytes, &page_options(page, o)).map(|r| (r.document, r.warnings)).map_err(import_error)
 }
 
+/// [`page_document`] of a file the caller shares, read without a copy of the whole file.
+pub fn shared_page_document(bytes: &Arc<Vec<u8>>, page: usize, o: &LoadOptions) -> Result<(Document, Vec<String>)> {
+    vectorcraft_doc::cancel::check()?;
+    let opened = vectorcraft_pdf::open_shared_pdf(bytes, o.password.as_deref());
+    vectorcraft_doc::cancel::check()?;
+    let opened = opened.map_err(import_error)?;
+    opened_page_document(bytes, &opened, page, o)
+}
+
 /// [`page_document`] of `opened`, the PDF `bytes` already read.
 pub(crate) fn opened_page_document(bytes: &[u8], opened: &vectorcraft_pdf::Opened, page: usize, o: &LoadOptions) -> Result<(Document, Vec<String>)> {
     let _fonts = super::load::own_fonts_only();
@@ -368,6 +377,30 @@ fn page_options(page: usize, o: &LoadOptions) -> ImportOptions {
 /// and `textAs` are checked apart ([`linked_pages`]).
 pub fn pages_can_link(name: &str, bytes: &[u8]) -> bool {
     bytes.len() <= document::MAX_FILE && document::is_pdf(name, bytes)
+}
+
+/// Whether each of the `pages` (0-based; `None`: every page) of the PDF `bytes`, read as `opened`, holds
+/// art of its own: `document.open`'s `linkPages` refuses the notice that a `.ai` or `.ait` saved without PDF
+/// compatibility shows instead ([`linked_pages`]). A page that may be that notice is imported to tell.
+pub fn pages_hold_art(bytes: &[u8], opened: &vectorcraft_pdf::Opened, pages: Option<&[usize]>) -> bool {
+    let holds_art = |page: usize| page_holds_art(bytes, opened, page);
+    super::load::editing_only_attachment(opened).is_none()
+        && match pages {
+            Some(pages) => pages.iter().copied().all(holds_art),
+            None => (0..opened.page_count()).all(holds_art),
+        }
+}
+
+/// Whether a page of the PDF `bytes`, read as `opened`, holds art of its own ([`pages_hold_art`]).
+pub fn any_page_holds_art(bytes: &[u8], opened: &vectorcraft_pdf::Opened) -> bool {
+    // The boxes of every page are looked at before any page is imported.
+    super::load::editing_only_attachment(opened).is_none()
+        && (!opened.may_be_placeholder(None) || (0..opened.page_count()).any(|page| page_holds_art(bytes, opened, page)))
+}
+
+/// Whether page `page` (0-based) shows art, as far as its boxes tell or else its import.
+fn page_holds_art(bytes: &[u8], opened: &vectorcraft_pdf::Opened, page: usize) -> bool {
+    !opened.may_be_placeholder(Some(&[page])) || opened_page_document(bytes, opened, page, &LoadOptions::default()).is_ok()
 }
 
 /// `document.open` with `linkPages`: the pages `o` picks of the PDF (or PDF-compatible `.ai` or
@@ -403,7 +436,7 @@ pub(super) fn linked_pages(name: &str, input: FileBytes<'_>, path: Option<&str>,
     // The file is read once: every page is read from it, and every page's object keeps the same one
     // copy of it.
     vectorcraft_doc::cancel::check()?;
-    let shared = input.kept().ok_or_else(|| err(format!("can't open `{file}`: there isn't enough memory for the file")))?;
+    let shared = input.kept().ok_or_else(|| super::load::no_memory_for(name))?;
     let opened = vectorcraft_pdf::open_shared_pdf(&shared, None);
     vectorcraft_doc::cancel::check()?;
     let opened = opened.map_err(import_error)?;

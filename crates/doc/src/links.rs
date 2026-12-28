@@ -257,7 +257,7 @@ impl ImageBlob {
         self
     }
 
-    /// This blob after its pixels are decoded once, within [`crate::MAX_RASTER_ALLOC`], to check
+    /// This blob after its pixels are decoded once, within [`crate::drawn_allowance`], to check
     /// that they can be read; with `proxy`, it also gets the preview [`Self::with_proxy`] makes,
     /// made from that decode. `None` when the pixels can't be read, as with a file cut short that
     /// has a header but not all its pixels, or one the decoder refuses as a decompression bomb.
@@ -277,7 +277,7 @@ impl ImageBlob {
     /// [`Self::checked_with_pixels`]; the pixels are converted only when `pixels` asks for them or a
     /// preview is made from them.
     fn checked(mut self, proxy: bool, pixels: bool) -> Option<(Self, Option<image::DynamicImage>)> {
-        let (img, icc) = match crate::decode::decode_within(&self.bytes, crate::MAX_RASTER_ALLOC) {
+        let (img, icc) = match crate::decode::decode_within(&self.bytes, crate::drawn_allowance(&self.bytes)) {
             Ok(Some(decoded)) => decoded,
             Ok(None) => return Some((self, None)),
             Err(_) => return None,
@@ -344,7 +344,7 @@ fn proxy_png(bytes: &[u8]) -> Option<Vec<u8>> {
     // The proxy decodes within the project's raster cap, counted as the file's samples and as
     // RGBA like every other decode path (#3597, #1717): the header alone decides whether the
     // pixels could ever fit, and the decoder gets the same budget.
-    let (img, icc) = crate::decode::decode_within(bytes, crate::MAX_RASTER_ALLOC).ok()??;
+    let (img, icc) = crate::decode::decode_within(bytes, crate::raster_allowance(bytes)).ok()??;
     proxy_of(&crate::source_icc::in_srgb(img, icc.as_deref()))
 }
 

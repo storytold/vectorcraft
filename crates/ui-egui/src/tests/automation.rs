@@ -97,6 +97,42 @@ fn the_steps_of_an_action_stay_inside_the_roots_after_the_request() {
     let _ = std::fs::remove_dir_all(base);
 }
 
+/// A request's OK that unlocks a PDF being placed succeeds, and the next request reaches the pages the dialog then shows.
+/// A `path` outside the read root is refused as it is set, and the dialog stays locked.
+#[test]
+fn a_confirm_that_unlocks_a_placed_pdf_leaves_its_pages_to_the_next_request() {
+    use vectorcraft_testkit::pdf::{PdfPage, pdf};
+    let (mut app, tx, base) = confined("unlock-pdf");
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    let pages = [PdfPage::new(100.0, 100.0, "0 g 0 0 10 10 re f"), PdfPage::new(200.0, 100.0, "0 g 0 0 30 30 re f")];
+    let [read, other, outside] = ["in/read.pdf", "in/other.pdf", "outside/c.pdf"].map(|name| s(base.join(name)));
+    for (path, password) in [(&read, "first"), (&other, "second"), (&outside, "second")] {
+        std::fs::write(path, pdf(&pages, Some(password))).unwrap();
+    }
+    crate::place::run_for_user(&mut app, &json!({"path": read})).unwrap();
+    let before = objects(&app);
+    let name = |app: &mut VectorcraftApp, path: &str| {
+        let fields = json!([{"field": "path", "value": path}, {"field": "password", "value": "second"}]);
+        request(app, &tx, "ui.dialog.set", json!({ "fields": fields }))
+    };
+    let r = name(&mut app, &outside);
+    assert!(r["error"].as_str().is_some_and(|e| e.contains("outside the read root")), "{r}");
+    let fields = dialog_fields(&app).unwrap();
+    assert_eq!((&fields["__locked"], &fields["path"]), (&json!(true), &json!(read)));
+
+    let r = name(&mut app, &other);
+    assert_eq!(r["ok"], true, "{r}");
+    let r = request(&mut app, &tx, "ui.dialog.confirm", json!({}));
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(objects(&app), before, "the dialog asks for the page first");
+    let r = request(&mut app, &tx, "ui.dialog.set", json!({"field": "page", "value": 2}));
+    assert_eq!(r["result"]["fields"]["page"], 2, "{r}");
+    let r = request(&mut app, &tx, "ui.dialog.confirm", json!({}));
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(objects(&app), before + 1);
+    let _ = std::fs::remove_dir_all(base);
+}
+
 /// A confirm's reply held on a dialog's OK, sent once the app answers it, shows a path outside the read root that the
 /// request sent by its file name only, as a reply sent at once does.
 #[test]
@@ -115,6 +151,27 @@ fn a_held_confirm_hides_the_paths_outside_the_read_root() {
     assert!(!r.to_string().contains(&s(base.join("outside"))), "{r}");
     assert!(r["error"].as_str().is_some_and(|e| e.contains("b.svg")), "{r}");
     assert!(app.held_confirms.is_empty(), "no confirm waits");
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// A request can't name a file outside the read root in Import PDF, which a person's OK would then open.
+#[test]
+fn a_request_names_no_pdf_outside_the_read_root_to_open() {
+    use vectorcraft_testkit::pdf::{PdfPage, pdf};
+    let (mut app, tx, base) = confined("import-pdf-path");
+    let pages = pdf(&[PdfPage::new(100.0, 100.0, ""), PdfPage::new(200.0, 100.0, "")], None);
+    let [read, other, outside] = ["in/read.pdf", "in/other.pdf", "outside/c.pdf"].map(|name| s(base.join(name)));
+    for path in [&read, &other, &outside] {
+        std::fs::write(path, &pages).unwrap();
+    }
+    crate::io::open_path(&mut app, &read).unwrap();
+    let name = |path: &str| json!({"field": "path", "value": path});
+    let r = request(&mut app, &tx, "ui.dialog.set", name(&outside));
+    assert!(r["error"].as_str().is_some_and(|e| e.contains("outside the read root")), "{r}");
+    assert_eq!(dialog_fields(&app).unwrap()["path"], json!(read));
+    let r = request(&mut app, &tx, "ui.dialog.set", name(&other));
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(dialog_fields(&app).unwrap()["path"], json!(other));
     let _ = std::fs::remove_dir_all(base);
 }
 

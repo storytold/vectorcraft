@@ -44,7 +44,7 @@ use vectorcraft_engine::cmd::clipboard::{ArtResources, art_resources};
 use super::color::printable_paint;
 use super::library_panel::{self, LibraryKind};
 use super::memo::Memo;
-use super::{active_paint, apply_click, color_json, proxy_cmd};
+use super::{active_paint, color_json, proxy_cmd};
 use crate::VectorcraftApp;
 use crate::panel_drag::PanelDrag;
 
@@ -615,24 +615,33 @@ fn swatch_params(d: &Document, name: &str) -> Value {
 
 /// Apply a clicked swatch to the active proxy (`alt`: the inactive one). An Alt-click on a color swatch with a gradient
 /// stop selected recolors the stop as dropping the swatch on it does, and with a freeform gradient point selected it
-/// recolors the point. A color swatch also becomes the Color Guide's base color, linked to the spot color it is or is a
-/// tint of.
+/// recolors the point. A color swatch that was applied also becomes the Color Guide's base color, linked to the spot
+/// color it is or is a tint of. An error goes to the status line.
 fn apply(app: &mut VectorcraftApp, name: &str, alt: bool) {
     let Some(d) = app.session.active().map(|st| &st.doc) else { return };
     let mut params = swatch_params(d, name);
     let color = if name == REGISTRATION { Paint::registration().color() } else { d.swatch(name).and_then(|s| s.paint.color()) };
     let link = d.swatch_link(name);
-    if let Some(c) = color {
-        super::color_guide::choose_linked_base(app, c, link);
-    }
-    if alt
-        && let Some(c) = color
-        && super::gradient::recolor_selected(app, c, &params)
-    {
-        return;
-    }
-    params["focus"] = json!(!alt);
-    app.run(proxy_cmd(app, alt), params).ok();
+    let recolored = match color {
+        Some(c) if alt => super::gradient::recolor_selected(app, c, &params),
+        _ => Ok(false),
+    };
+    let applied = match recolored {
+        Ok(false) => {
+            params["focus"] = json!(!alt);
+            app.run(proxy_cmd(app, alt), params).map(drop)
+        }
+        Ok(true) => Ok(()),
+        Err(e) => Err(e),
+    };
+    super::color_guide::choose_applied_base(app, applied, color, link);
+}
+
+/// Apply Recent Colors color `c` to the active proxy (`alt`: the inactive one). Once applied it also becomes the Color
+/// Guide's base color. An error goes to the status line.
+fn apply_recent(app: &mut VectorcraftApp, c: Color, alt: bool) {
+    let applied = app.run(proxy_cmd(app, alt), json!({"color": color_json(&c), "focus": !alt}));
+    super::color_guide::choose_applied_base(app, applied.map(drop), Some(c), None);
 }
 
 /// The swatches a row of the grid holds in a Fill/Stroke chip popover, which takes its width from its content.
@@ -803,11 +812,8 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui, columns: u16) {
     if let Some(out) = paired {
         super::run_proxy(app, &out);
     }
-    // A recent colour paints the active proxy (Alt: the inactive one), as a swatch does, and becomes the Color Guide's
-    // base color.
     if let Some(c) = recent {
-        super::color_guide::choose_base(app, c);
-        apply_click(app, ui, json!({"color": color_json(&c)}));
+        apply_recent(app, c, super::alt_held(ui));
     }
     // The rows being dragged from the list are checked on every pass, so the footer's drop finds
     // the ones replaced since the drag started.
@@ -983,7 +989,7 @@ fn activate(app: &mut VectorcraftApp, key: &SwatchKey) {
         SwatchKey::Group(g) => actions::edit_group(app, g),
         // PLAN: the sheet sends a pattern swatch to `object.pattern.edit`; production opens Swatch Options for it.
         SwatchKey::Swatch(n) => {
-            app.run("ui.swatchOptions", json!({"name": n})).ok();
+            super::run_or_report(app, "ui.swatchOptions", json!({"name": n}));
         }
         _ => {}
     }
@@ -1047,7 +1053,7 @@ fn menu_command(app: &mut VectorcraftApp, key: &SwatchKey, command: &str) {
     }
     match (key, command) {
         (SwatchKey::Swatch(name), "options") => {
-            app.run("ui.swatchOptions", json!({"name": name})).ok();
+            super::run_or_report(app, "ui.swatchOptions", json!({"name": name}));
         }
         (SwatchKey::Swatch(name), "duplicate") => {
             app.run("swatch.duplicate", json!({"name": name})).ok();
@@ -1055,7 +1061,7 @@ fn menu_command(app: &mut VectorcraftApp, key: &SwatchKey, command: &str) {
         (SwatchKey::Swatch(name), "delete") => actions::delete(app, vec![name.clone()], false),
         (SwatchKey::Group(group), "editGroup") => actions::edit_group(app, group),
         (SwatchKey::Group(group), "groupOptions") => {
-            app.run("ui.colorGroupOptions", json!({"group": group})).ok();
+            super::run_or_report(app, "ui.colorGroupOptions", json!({"group": group}));
         }
         (SwatchKey::Group(group), "addToLibrary") => actions::add_to_library(app, group),
         (SwatchKey::Group(group), "ungroup") => {
@@ -1473,12 +1479,12 @@ fn on_footer(app: &mut VectorcraftApp, ui: &mut Ui, footer: Footer, out: FooterO
         Some(DELETE) if !del.is_empty() => actions::delete(app, del, out.mods.alt),
         Some(NEW) => actions::new_swatch(app, &sel, out.mods),
         Some(NEW_GROUP) => {
-            app.run("ui.newColorGroup", json!({"swatches": del})).ok();
+            super::run_or_report(app, "ui.newColorGroup", json!({"swatches": del}));
         }
         Some(EDIT) => match (group, opts) {
             (Some(g), _) => actions::edit_group(app, &g),
             (None, Some(n)) => {
-                app.run("ui.swatchOptions", json!({"name": n})).ok();
+                super::run_or_report(app, "ui.swatchOptions", json!({"name": n}));
             }
             _ => {}
         },
