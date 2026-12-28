@@ -22,7 +22,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use super::{
-    CI_TARGETS, File, MAX_FILE, PLATFORM_TARGETS, cfg_requires_test, cfg_value_in_build, cfgs_at, in_regions, is_scanned, item_at, matching, name_at,
+    File, MAX_FILE, Target, build_targets, cfg_requires_test, cfg_value_in_build, cfgs_at, in_regions, is_scanned, item_at, matching, name_at,
     parallel, read_small, skip_turbofish, skip_ws, words,
 };
 
@@ -275,32 +275,34 @@ fn unchecked(file: &File) -> BTreeMap<String, Vec<usize>> {
         let function = functions.iter().filter(|&&(_, _, open, close)| open < at && at < close).min_by_key(|&&(_, _, open, close)| close - open);
         function.map_or((&b""[..], 0), |&(name, _, open, _)| (name, open))
     };
-    let checks: Vec<(usize, bool)> = CHECKS.iter().flat_map(|&(name, writes)| called(m, name).map(move |(at, _)| (at, writes))).collect();
-    // The check must cover every build with the call and allow the kind of access the call makes.
-    let covers = |&(check, for_writing): &(usize, bool), at: usize, body: usize| {
+    // Each check: where it is, where its arguments end, and whether it is for writing. What an argument
+    // asks the file system comes before the check.
+    let checks: Vec<(usize, usize, bool)> =
+        CHECKS.iter().flat_map(|&(name, writes)| called(m, name).filter_map(move |(at, open)| Some((at, matching(m, open)?, writes)))).collect();
+    // The checks before the call must cover every build that has it, and allow the kind of access it makes.
+    let covered = |at: usize, body: usize| {
         let (from, to) = name_at(m, at);
         let writes = WRITES.iter().any(|name| name.as_bytes() == &m[from..to]);
         let cfgs = cfgs_at(&file.cfgs, at);
-        check < at
-            && around(check).1 == body
-            && (for_writing || !writes)
-            && cfgs_at(&file.cfgs, check).iter().all(|(pred, _, _)| {
-                if cfgs.iter().any(|cfg| cfg.0 == *pred) {
-                    return true;
-                }
-                let mut targets = CI_TARGETS
-                    .iter()
-                    .chain(PLATFORM_TARGETS.iter().map(|(_, target)| target))
-                    .filter(|target| cfgs.iter().all(|(call, _, _)| cfg_value_in_build(call, target, false) != Some(false)));
-                let holds = |target| cfg_value_in_build(pred, target, false) == Some(true);
-                targets.next().is_some_and(|first| holds(first) && targets.all(holds))
-            })
+        let earlier: Vec<_> = checks
+            .iter()
+            .filter(|&&(check, end, for_writing)| end < at && around(check).1 == body && (for_writing || !writes))
+            .map(|&(check, _, _)| cfgs_at(&file.cfgs, check))
+            .collect();
+        let checked_in = |target: Option<&Target>| {
+            let holds = |pred: &str| target.is_some_and(|target| cfg_value_in_build(pred, target, false) == Some(true));
+            earlier.iter().any(|check| check.iter().all(|(pred, _, _)| cfgs.iter().any(|cfg| cfg.0 == *pred) || holds(pred)))
+        };
+        let builds_call = |target: &&Target| cfgs.iter().all(|(call, _, _)| cfg_value_in_build(call, target, false) != Some(false));
+        let mut targets = build_targets().filter(builds_call).peekable();
+        // A call that none of the targets builds needs a check without a `cfg` or with the same ones.
+        if targets.peek().is_none() { checked_in(None) } else { targets.all(|target| checked_in(Some(target))) }
     };
     let own: Vec<(usize, usize)> = called(m, "unconfined").filter_map(|(_, open)| Some((open, matching(m, open)?))).collect();
     let mut found = BTreeMap::<String, Vec<usize>>::new();
     for at in calls(m).into_iter().filter(|&at| ships(file, at)) {
         let (name, open) = around(at);
-        if !in_regions(&own, at) && !checks.iter().any(|check| covers(check, at, open)) {
+        if !in_regions(&own, at) && !covered(at, open) {
             found.entry(String::from_utf8_lossy(name).into_owned()).or_default().push(file.lines.of(at));
         }
     }
@@ -342,7 +344,10 @@ fn member(m: &[u8], from: usize) -> Option<(usize, usize)> {
 
 /// The places where a function or a method is called by `name`, each with the opening parenthesis.
 fn called<'a>(m: &'a [u8], name: &'a str) -> impl Iterator<Item = (usize, usize)> + 'a {
-    let is_call = |at: usize| !words(m, b"fn", at.saturating_sub(4), at).iter().any(|&f| skip_ws(m, f + 2) == at);
+    let is_call = |at: usize| {
+        let end = m[..at].trim_ascii_end().len();
+        words(m, b"fn", end.saturating_sub("fn".len()), end).is_empty()
+    };
     words(m, name.as_bytes(), 0, m.len()).into_iter().filter(move |&at| is_call(at)).filter_map(move |at| Some((at, opens_call(m, at + name.len())?)))
 }
 
@@ -419,10 +424,15 @@ mod tests {
         assert_eq!(in_function("check_read(p)?;\nfs::read(p);"), 0);
         assert_eq!(in_function("super::may_write(p)?;\nlet make = || fs::write(p, b);"), 0);
         assert_eq!(in_function("fs::metadata(p);\ncheck_read(p)?;\nfs::read(p);"), 1);
+        assert_eq!(in_function("check_read(&fs::canonicalize(p)?)?;\nfs::read(p);"), 1, "an argument runs before the check");
+        assert_eq!(in_function("check_read(p).and_then(|()| fs::read(p));"), 0);
         let split =
             "fn f(p: &Path) {\n    check_read(p)?;\n    fn g(p: &Path) {\n        fs::read(p);\n    }\n}\nfn h(p: &Path) {\n    fs::read(p);\n}\n";
         assert_eq!(found(split), [("g".to_owned(), vec![4]), ("h".to_owned(), vec![8])]);
         assert_eq!(found("fn check_read(p: &Path) {\n    fs::read(p);\n}\n"), [("check_read".to_owned(), vec![2])], "a definition is no check");
+        for space in [" ", "   ", "\n", " /* the name */ "] {
+            assert_eq!(in_function(&format!("fn{space}check_read(_: &Path) {{}}\nfs::read(p);")), 1, "a definition inside, after {space:?}");
+        }
         let inner = "fn f(p: &Path) {\n    fn g(p: &Path) {\n        check_read(p);\n    }\n    fs::read(p);\n}\n";
         assert_eq!(found(inner), [("f".to_owned(), vec![5])], "the check of another function");
         assert_eq!(in_function("#[cfg(test)]\ncheck_read(p)?;\nfs::read(p);"), 1, "a check that only tests build");
@@ -446,6 +456,23 @@ mod tests {
         assert_eq!(unchecked(unix, macos), 0);
         assert_eq!(unchecked(macos, unix), 1);
         assert_eq!(unchecked(unix, wasm), 1);
+        let desktop = r#"#[cfg(not(target_arch = "wasm32"))]"#;
+        assert_eq!(unchecked(desktop, ""), 1, "the web build has the call without the check");
+        assert_eq!(unchecked(desktop, unix), 0);
+        assert_eq!(unchecked(desktop, r#"#[cfg(target_pointer_width = "64")]"#), 0, "the web build has 32-bit pointers");
+        assert_eq!(unchecked(desktop, r#"#[cfg(target_pointer_width = "32")]"#), 1);
+        let linux = r#"#[cfg(target_os = "linux")]"#;
+        assert_eq!(unchecked(r#"#[cfg(target_arch = "x86_64")]"#, linux), 1, "Linux on ARM has the call without the check");
+        assert_eq!(unchecked(linux, linux), 0);
+        assert_eq!(unchecked(wasm, wasm), 0);
+        assert_eq!(unchecked("", wasm), 0);
+        let haiku = r#"#[cfg(target_os = "haiku")]"#;
+        assert_eq!(unchecked(unix, haiku), 1, "no target has the call");
+        assert_eq!(unchecked(haiku, haiku), 0);
+        // A check for each build, and one that leaves a build out.
+        let both = |other| in_function(&format!("{unix}\ncheck_read(p)?;\n{other}\nmay_read(p)?;\nfs::read(p);"));
+        assert_eq!(both("#[cfg(not(unix))]"), 0);
+        assert_eq!(both("#[cfg(windows)]"), 1, "the web build has neither check");
     }
 
     #[test]

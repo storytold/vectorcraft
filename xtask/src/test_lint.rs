@@ -15544,8 +15544,13 @@ const CI_TARGETS: &[Target] = &[Target { os: "linux", family: "unix", arch: "x86
 /// The printing workflow runs the desktop app's tests on Windows.
 const WINDOWS_TARGET: Target = Target { os: "windows", family: "windows", arch: "x86_64" };
 
-/// The web app.
-const WEB_TARGET: Target = Target { os: "unknown", family: "wasm", arch: "wasm32" };
+/// Every target the apps are built for: the ones CI tests on, the other desktop ones, Linux on ARM and
+/// the web.
+fn build_targets() -> impl Iterator<Item = &'static Target> {
+    const LINUX_AARCH64: Target = Target { os: "linux", family: "unix", arch: "aarch64" };
+    const WEB: Target = Target { os: "unknown", family: "wasm", arch: "wasm32" };
+    CI_TARGETS.iter().chain(PLATFORM_TARGETS.iter().map(|(_, target)| target)).chain([&LINUX_AARCH64, &WEB])
+}
 
 /// Desktop targets that CI does not test on, by name. A test that builds on one of them tests code
 /// or behavior of that platform.
@@ -15699,7 +15704,7 @@ fn target_cfg_value(p: &str, t: &Target) -> Option<bool> {
         "target_os" => Some(t.os == value),
         "target_family" => Some(t.family == value),
         "target_arch" => Some(t.arch == value),
-        "target_pointer_width" => Some(value == "64"),
+        "target_pointer_width" => Some(value == if t.arch == "wasm32" { "32" } else { "64" }),
         _ => None,
     }
 }

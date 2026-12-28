@@ -4574,9 +4574,13 @@ fn copy_into_folder(from: &str, bytes: &[u8], dir: &Path) -> Result<(String, boo
     let same = |to: &Path, m: &std::fs::Metadata| {
         m.len() == bytes.len() as u64 && crate::file_access::check_read(&to.to_string_lossy()).is_ok() && std::fs::read(to).is_ok_and(|b| b == bytes)
     };
+    // A name is looked up when it or the folder may be written or read. Reading is enough: the same file
+    // there is used, which writes nothing.
     let may_look = |to: &Path| {
-        crate::file_access::check_write_unguarded(&dir.to_string_lossy()).is_ok()
-            || crate::file_access::check_write_unguarded(&to.to_string_lossy()).is_ok()
+        [dir, to]
+            .into_iter()
+            .map(Path::to_string_lossy)
+            .any(|path| crate::file_access::check_write_unguarded(&path).is_ok() || crate::file_access::check_read(&path).is_ok())
     };
     match fileio::copy_new(source, dir, may_look, create, same) {
         Ok(Some(fileio::Placed::Copied(to))) => Ok((to.to_string_lossy().into_owned(), true)),
