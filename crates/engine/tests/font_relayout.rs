@@ -242,6 +242,36 @@ fn leaving_symbol_editing_keeps_the_symbol_measured() {
     }
 }
 
+/// Opacity mask editing entered from a saved document and left with no edit, though the fonts changed
+/// meanwhile: the document is still saved and the mask's type is measured in the fonts now. Measuring
+/// counts as a save of the document it changes, so leaving is a step here.
+#[test]
+fn leaving_mask_editing_after_the_fonts_changed_leaves_the_document_saved() {
+    let _serial = serial();
+    const FAMILY: &str = "Relayout Mask Sans";
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+    let object = id_of(&s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 200, "height": 100})).unwrap());
+    let label = point_type(&mut s, 40.0, FAMILY);
+    s.execute("select.set", &json!({"ids": [object, label]})).unwrap();
+    s.execute("transparency.makeOpacityMask", &json!({})).unwrap();
+    s.doc_mut().unwrap().mark_saved();
+    s.execute("transparency.editOpacityMask", &json!({})).unwrap();
+    install(&mut s, FAMILY);
+    s.execute("transparency.stopEditingOpacityMask", &json!({})).unwrap();
+    let st = s.doc().unwrap();
+    assert!(st.doc.mask_edit.is_none());
+    let mut texts = vec![];
+    st.doc.node(NodeId(object)).and_then(|n| n.extras().mask.as_ref()).unwrap().art.walk(&mut |n| {
+        if let NodeKind::Text(t) = &n.kind {
+            texts.push((**t).clone());
+        }
+    });
+    assert_eq!(texts.len(), 1);
+    assert!(measured_now(&texts[0]));
+    assert!(!st.is_dirty(), "still saved");
+}
+
 /// A thread's story flows through its frames by the widths of the face that arrived: as it flows
 /// in a document whose font was there from the start.
 #[test]

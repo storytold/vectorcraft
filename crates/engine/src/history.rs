@@ -45,8 +45,8 @@ pub struct HistoryEntry {
     next_bytes: usize,
     /// Which document the figures were taken against (its address): the next state.
     next: usize,
-    /// Whether the next state was in symbol editing, even if its document has since changed.
-    next_symbol_editing: bool,
+    /// Whether the next state was in symbol or opacity mask editing, even if its document has since changed.
+    next_editing_mode: bool,
     /// The original serial of this step, preserved across Undo, Redo, and recosting.
     origin: u64,
     /// The template and name `label` was made from ([`Session::edit_named`]).
@@ -242,7 +242,7 @@ impl Clone for HistoryEntry {
             bytes: self.bytes,
             next_bytes: self.next_bytes,
             next: self.next,
-            next_symbol_editing: self.next_symbol_editing,
+            next_editing_mode: self.next_editing_mode,
             origin: self.origin,
             named: self.named.clone(),
             effect: self.effect,
@@ -600,7 +600,7 @@ impl HistoryEntry {
             bytes,
             next_bytes,
             next: std::ptr::from_ref(next) as usize,
-            next_symbol_editing: next.symbol_edit.is_some(),
+            next_editing_mode: in_editing_mode(next),
             origin: serial,
             named: None,
             effect: None,
@@ -680,7 +680,7 @@ impl HistoryEntry {
             bytes: costs.next_bytes,
             next_bytes: costs.bytes,
             next: Arc::as_ptr(now) as usize,
-            next_symbol_editing: now.symbol_edit.is_some(),
+            next_editing_mode: in_editing_mode(now),
             origin: costs.origin,
             named: None,
             effect: None,
@@ -795,12 +795,18 @@ impl<'a> Holds<'a> {
     }
 }
 
+/// Whether symbol or opacity mask editing is on in `d`: the modes whose entering step leaving without
+/// a change takes back ([`crate::cmd::symboledit::Return`]).
+pub(crate) fn in_editing_mode(d: &Document) -> bool {
+    d.symbol_edit.is_some() || d.mask_edit.is_some()
+}
+
 impl crate::cmd::symboledit::Return {
     /// Whether `e` is the step that saved this return, in either direction, while one of its states
-    /// is still in symbol editing. An edit merged into the step that leaves symbol editing again
-    /// makes it a step that no longer enters the mode.
+    /// is still in symbol or opacity mask editing. An edit merged into the step that leaves the mode
+    /// again makes it a step that no longer enters the mode.
     pub(crate) fn entered_by(&self, e: &HistoryEntry) -> bool {
-        self.entry == Some(e.origin) && (e.next_symbol_editing || e.doc.symbol_edit.is_some())
+        self.entry == Some(e.origin) && (e.next_editing_mode || in_editing_mode(&e.doc))
     }
 }
 
@@ -853,7 +859,8 @@ pub struct History {
     pub(crate) held: bool,
     /// The redo steps a new step cleared while held ([`History::clear_redo`]).
     pub(crate) set_aside: Option<Vec<HistoryEntry>>,
-    /// The history to restore when leaving symbol editing without a change.
+    /// The history to restore when leaving symbol or opacity mask editing without a change. One of
+    /// the two is on at a time.
     pub(crate) symbol_edit_return: crate::cmd::symboledit::Return,
     /// Applied identity edits from trimmed working undo steps, oldest first. Only script
     /// histories keep this prefix for consolidation; ordinary histories drop unreachable edits.
@@ -1499,7 +1506,7 @@ impl History {
             e.bytes = before.saturating_add(e.metadata_bytes);
             e.next_bytes = after.saturating_add(e.metadata_bytes);
             e.next = std::ptr::from_ref(now) as usize;
-            e.next_symbol_editing = now.symbol_edit.is_some();
+            e.next_editing_mode = in_editing_mode(now);
             e.serial = next_serial();
             e.unrecorded = Arc::new(crate::cmd::Unrecorded::of(now));
         }

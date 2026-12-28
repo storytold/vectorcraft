@@ -2198,7 +2198,9 @@ impl Session {
             // The working copy starts with no undo steps (`World::working`), so any step it holds now
             // was recorded in the run.
             let recorded = !st.history.undo.is_empty();
-            let changed = !st.same_content(&b.doc) && (recorded || !cmd::distortcmds::only_grid_view_changed(&st.doc, &b.doc));
+            // A run that only entered or left opacity mask editing changed nothing to save, but is a step.
+            let same = st.same_content(&b.doc) && st.doc.mask_edit == b.doc.mask_edit;
+            let changed = !same && (recorded || !cmd::distortcmds::only_grid_view_changed(&st.doc, &b.doc));
             let mut swatch_edits = st.history.take_swatch_prefix();
             swatch_edits.extend(st.history.undo.iter_mut().flat_map(|e| std::mem::take(&mut e.swatch_edits)));
             // Only retained edits count: a row edit the script undid must not restore a row.

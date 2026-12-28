@@ -698,7 +698,9 @@ fn exports_while_editing_leave_the_editing_layer_out() {
     let mut s = session();
     editing_mask(&mut s);
     let svg = |s: &mut Session| s.execute("document.serialize", &json!({"format": "svg"})).unwrap()["text"].as_str().unwrap().to_string();
-    let pdf = |s: &mut Session| data(&s.execute("document.export", &json!({"format": "pdf"})).unwrap());
+    // The drawing alone: a PDF that preserves editing also carries the native document, whose ids
+    // entering changed.
+    let pdf = |s: &mut Session| data(&s.execute("document.export", &json!({"format": "pdf", "preserveEditing": false})).unwrap());
     let png = |s: &mut Session| data(&s.execute("document.export", &json!({"format": "png"})).unwrap());
     let (svg_editing, pdf_editing, png_editing) = (svg(&mut s), pdf(&mut s), png(&mut s));
     assert!(!svg_editing.contains("Opacity Mask Editing") && !svg_editing.contains("Opacity_Mask_Editing"));
@@ -738,4 +740,235 @@ fn mask_flags_refuse_live_null_and_keep_saved_defaults() {
         });
         assert!(if other == "clip" { mask.clip } else { mask.invert });
     }
+}
+
+/// A saved document whose object (the id returned) has an opacity mask, with nothing being edited.
+fn saved_with_a_mask() -> (Session, NodeId) {
+    let mut s = session();
+    let obj = editing_mask(&mut s);
+    leave(&mut s);
+    s.doc_mut().unwrap().mark_saved();
+    (s, obj)
+}
+
+fn enter(s: &mut Session, obj: NodeId) {
+    s.execute("transparency.editOpacityMask", &json!({"id": obj.0})).unwrap();
+}
+
+fn leave(s: &mut Session) {
+    s.execute("transparency.stopEditingOpacityMask", &json!({})).unwrap();
+}
+
+fn draw(s: &mut Session) -> Value {
+    s.execute("shape.ellipse", &json!({"x": 20, "y": 20, "width": 40, "height": 40})).unwrap()
+}
+
+fn dirty(s: &Session) -> bool {
+    s.doc().unwrap().is_dirty()
+}
+
+fn steps(s: &Session) -> (usize, usize) {
+    let h = &s.doc().unwrap().history;
+    (h.undo.len(), h.redo.len())
+}
+
+/// Entering and leaving mask editing changes nothing to save: a saved document stays saved, and
+/// leaving without a change takes the entering step back. Art drawn meanwhile makes the document
+/// modified, also after leaving, and Undo back to the entering state makes it saved again.
+#[test]
+fn a_saved_document_stays_saved_while_a_mask_is_only_looked_at() {
+    let (mut s, obj) = saved_with_a_mask();
+    let (saved, before) = (s.doc().unwrap().doc.clone(), steps(&s));
+    enter(&mut s, obj);
+    assert!(!dirty(&s), "entering");
+    leave(&mut s);
+    assert!(!dirty(&s) && std::sync::Arc::ptr_eq(&saved, &s.doc().unwrap().doc), "leaving goes back to the document as it was");
+    assert_eq!(steps(&s), before, "no step for either");
+    enter(&mut s, obj);
+    draw(&mut s);
+    assert!(dirty(&s), "art drawn in the mask is an edit to save");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(!dirty(&s), "and undone it is not");
+    s.execute("edit.redo", &json!({})).unwrap();
+    leave(&mut s);
+    assert!(dirty(&s), "leaving keeps the document modified");
+    // Saved while editing, leaving keeps it saved, and so does going back over entering and leaving.
+    enter(&mut s, obj);
+    s.doc_mut().unwrap().mark_saved();
+    leave(&mut s);
+    assert!(!dirty(&s) && doc(&s).mask_edit.is_none(), "saved while editing");
+    // The last of the three is leaving the first time, after the art was drawn.
+    for _ in 0..3 {
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert!(!dirty(&s), "entering and leaving undone");
+    }
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(dirty(&s), "the art drawn undone");
+}
+
+/// Undo after entering and leaving takes back the edit before them, and the redo steps that
+/// entering cleared come back on leaving.
+#[test]
+fn entering_and_leaving_mask_editing_keep_the_redo_steps() {
+    let (mut s, obj) = saved_with_a_mask();
+    draw(&mut s);
+    s.execute("edit.undo", &json!({})).unwrap();
+    let before = steps(&s);
+    assert!(before.1 > 0 && !dirty(&s));
+    enter(&mut s, obj);
+    leave(&mut s);
+    assert_eq!(steps(&s), before);
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert!(dirty(&s), "the ellipse is back");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(!dirty(&s), "and gone again");
+    // Entered again through Redo, leaving gives back the steps that the first entry cleared.
+    s.execute("edit.redo", &json!({})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    enter(&mut s, obj);
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert!(doc(&s).mask_edit.is_some());
+    leave(&mut s);
+    assert_eq!(steps(&s), before);
+}
+
+/// Typing in progress when mask editing is entered or left is an edit to save of its own.
+#[test]
+fn typing_in_progress_around_mask_editing_is_an_edit_to_save() {
+    for leaving in [false, true] {
+        let (mut s, obj) = saved_with_a_mask();
+        if leaving {
+            enter(&mut s, obj);
+        }
+        s.begin_interaction("Typing").unwrap();
+        let typed = json!({"x": 220, "y": 220, "width": 40, "height": 40});
+        s.doc_mut().unwrap().interaction.as_mut().unwrap().preview = Some(("shape.rectangle".into(), typed.clone()));
+        s.preview("shape.rectangle", &typed).unwrap();
+        if leaving {
+            leave(&mut s)
+        } else {
+            enter(&mut s, obj)
+        }
+        assert!(dirty(&s), "leaving: {leaving}");
+        if !leaving {
+            leave(&mut s);
+            assert!(dirty(&s), "still there after leaving");
+        }
+    }
+}
+
+/// An edit joined to the entering step (in an undo group) stays when mask editing is left, and a
+/// batch that edits a mask is one step.
+#[test]
+fn edits_grouped_with_entering_mask_editing_are_kept() {
+    let (mut s, obj) = saved_with_a_mask();
+    let opacity = json!({"ids": [obj.0], "opacity": 40});
+    s.execute("edit.undoGroup.begin", &json!({})).unwrap();
+    enter(&mut s, obj);
+    s.execute("transparency.set", &opacity).unwrap();
+    leave(&mut s);
+    s.execute("edit.undoGroup.end", &json!({})).unwrap();
+    assert!(doc(&s).node(obj).unwrap().opacity < 1.0 && dirty(&s));
+
+    let (mut s, obj) = saved_with_a_mask();
+    let before = steps(&s);
+    let commands = json!([
+        {"command": "transparency.editOpacityMask", "params": {"id": obj.0}},
+        {"command": "shape.ellipse", "params": {"x": 20, "y": 20, "width": 40, "height": 40}},
+        {"command": "transparency.stopEditingOpacityMask", "params": {}},
+        {"command": "transparency.set", "params": opacity},
+    ]);
+    s.execute("command.batch", &json!({"commands": commands})).unwrap();
+    assert_eq!(steps(&s).0, before.0 + 1);
+    assert!(dirty(&s));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(!dirty(&s) && doc(&s).mask_edit.is_none());
+}
+
+/// What a command writes on the editing layer after its edit (an add-on shape's own data) goes into
+/// the mask on leaving, which is a change to save, also right after a save.
+#[test]
+fn leaving_mask_editing_that_writes_the_mask_is_an_edit_to_save() {
+    let (mut s, obj) = saved_with_a_mask();
+    enter(&mut s, obj);
+    let star = s.execute("addon.shapes.star", &json!({"cx": 60, "cy": 60, "radius1": 30, "rounded": 2})).unwrap();
+    let drawn = doc(&s).node(NodeId(star["id"].as_u64().unwrap())).unwrap().clone();
+    s.doc_mut().unwrap().mark_saved();
+    let stored = mask(&s, obj).unwrap().art.clone();
+    leave(&mut s);
+    let art = &mask(&s, obj).unwrap().art;
+    assert!(art.children().unwrap().iter().any(|p| **p == drawn), "the star as drawn, with its own data");
+    assert_eq!(dirty(&s), *art != stored);
+}
+
+/// Undo of a save made while editing, then entering again, gives the editing layer the id of the one
+/// saved: leaving without a change still takes the entering step back.
+#[test]
+fn a_mask_editing_layer_saved_before_undo_is_not_the_one_left() {
+    let (mut s, obj) = saved_with_a_mask();
+    enter(&mut s, obj);
+    let layer = doc(&s).mask_edit;
+    s.doc_mut().unwrap().mark_saved();
+    s.execute("edit.undo", &json!({})).unwrap();
+    let before = steps(&s);
+    enter(&mut s, obj);
+    assert_eq!(doc(&s).mask_edit, layer);
+    leave(&mut s);
+    assert_eq!(steps(&s), before);
+    assert!(!dirty(&s));
+}
+
+#[test]
+fn undoing_a_new_mask_edit_after_undoing_exit_returns_to_saved_art() {
+    let (mut s, obj) = saved_with_a_mask();
+    enter(&mut s, obj);
+    draw(&mut s);
+    s.execute("edit.undo", &json!({})).unwrap();
+    leave(&mut s);
+    assert!(!dirty(&s));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(!dirty(&s) && doc(&s).mask_edit.is_some());
+    draw(&mut s);
+    leave(&mut s);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(dirty(&s));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(!dirty(&s), "the original mask is still saved after the previous exit left redo");
+}
+
+/// Leaving mask editing again after Undo brought it back gives the saved art again, though the
+/// document saved after the first exit is still held.
+#[test]
+fn leaving_a_mask_again_after_undoing_the_saved_exit_stays_saved() {
+    for edited_between in [false, true] {
+        let (mut s, obj) = saved_with_a_mask();
+        enter(&mut s, obj);
+        draw(&mut s);
+        leave(&mut s);
+        s.doc_mut().unwrap().mark_saved();
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert!(!dirty(&s) && doc(&s).mask_edit.is_some());
+        if edited_between {
+            draw(&mut s);
+            assert!(dirty(&s));
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert!(!dirty(&s));
+        }
+        leave(&mut s);
+        assert!(!dirty(&s), "edited between: {edited_between}");
+    }
+}
+
+/// A script that only enters mask editing is one undo step, though nothing is to be saved.
+#[test]
+fn a_script_that_enters_mask_editing_is_one_step() {
+    let (mut s, obj) = saved_with_a_mask();
+    let before = steps(&s);
+    let source = format!("vc.run('transparency.editOpacityMask', {{id: {}}});", obj.0);
+    s.execute("script.run", &json!({"source": source, "name": "t.js"})).unwrap();
+    assert!(doc(&s).mask_edit.is_some() && !dirty(&s));
+    assert_eq!(steps(&s).0, before.0 + 1);
+    leave(&mut s);
+    assert_eq!(steps(&s), before, "leaving takes the script's step back");
 }

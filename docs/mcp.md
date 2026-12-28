@@ -9779,8 +9779,10 @@ Transparency and opacity-mask commands take `ids` (or `id`), so they need no sel
 the Transparency panel's values, with `null` where the objects differ. Making a mask from one object gives it an
 empty mask and enters mask editing: art drawn then becomes the mask, and the mask commands act on the masked object
 until `transparency.stopEditingOpacityMask`. While a mask is edited, `object.exitIsolation` (Esc, the isolation bar's
-back arrow, Exit Isolation Mode) leaves mask editing the same way, in one undo step. Saves and exports never include
-the editing layer. With gradient mesh points picked, `opacity` goes to those points (see Picking several mesh points).
+back arrow, Exit Isolation Mode) leaves mask editing the same way. Looking at a mask without editing or saving it
+restores the previous Undo and Redo steps, even if a save started before entering finishes during the visit.
+Leaving after editing or saving the mask takes one undo step. Saves and exports omit the editing layer.
+With gradient mesh points picked, `opacity` goes to those points (see Picking several mesh points).
 `transparency.set` with `target: "contents"` changes the objects inside the given or selected groups, layers and blends,
 `isolate`, `knockout` and `knockoutShape` included, and the groups, layers and blends keep their own values. While a mask
 is edited, a call without `ids` or `id` changes the masked object itself, or the objects inside it with
