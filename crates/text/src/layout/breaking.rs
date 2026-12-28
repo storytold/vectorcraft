@@ -92,10 +92,25 @@ impl Metrics {
         let art = g.inline.map_or((0.0, 0.0), |i| i.reach);
         Self { asc: g.ascent, desc: g.descent, lead: g.leading, cap: g.cap, xh: g.xh, top: (g.face.ideographic_centre() + 0.5) * em, art }
     }
+    /// [`Self::of`], an inline graphic where Character Alignment moves it on a line whose largest em
+    /// is `line_em`.
+    pub(super) fn beside(g: &SGlyph, line_em: f64) -> Self {
+        let m = Self::of(g);
+        let up = g.inline.map_or(0.0, |graphic| super::vertical::em_shift(g, graphic.align, line_em));
+        Self { art: (m.art.0 + up, m.art.1 - up), ..m }
+    }
+    /// The metrics of a line of glyphs `g`, its inline graphics where Character Alignment moves them
+    /// on that line.
     pub(super) fn max(g: &[SGlyph]) -> Option<Self> {
-        let mut it = g.iter();
-        let first = Self::of(it.next()?);
-        Some(it.fold(first, |m, g| m.union(Self::of(g))))
+        Self::max_beside(g, largest_em(g))
+    }
+    /// [`Self::max`] of the part `g` of a line whose largest em is `line_em`.
+    pub(super) fn max_beside(g: &[SGlyph], line_em: f64) -> Option<Self> {
+        g.iter().map(|g| Self::beside(g, line_em)).reduce(Self::union)
+    }
+    /// Whether the line has an inline graphic whose reach counts.
+    pub(super) fn has_art(self) -> bool {
+        self.art != (0.0, 0.0)
     }
     /// The larger of each of the metrics of `self` and `o`: those of a line holding both.
     pub(super) fn union(self, o: Self) -> Self {
@@ -126,6 +141,11 @@ impl Metrics {
         };
         v.max(min)
     }
+}
+
+/// The largest em of the glyphs `g` (0 without any).
+pub(super) fn largest_em(g: &[SGlyph]) -> f64 {
+    g.iter().map(super::vertical::glyph_em).fold(0.0, f64::max)
 }
 
 /// What a line band was placed below: the baseline of the line above it and the em box top that
@@ -259,7 +279,7 @@ impl Pen<'_> {
             };
             let caps = self.cap_lines && !constant && no_wrap;
             let (up, down) = if caps { est.cap_reach() } else { (est.asc, est.desc) };
-            let check_art = caps && est.art != (0.0, 0.0);
+            let check_art = caps && est.has_art();
             let desc = if check_art { est.desc.max(est.art.1) } else { est.desc };
             let span = |b: f64| {
                 // The span clamps the band to the frame, so check the graphic's top first.
