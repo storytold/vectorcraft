@@ -1524,8 +1524,8 @@ impl GradientGeom {
 
     /// The shorter turn from gradient angle `from` to `to`, with angles in counterclockwise degrees.
     /// Within a thousandth of a degree of a half turn, it takes the way whose halfway direction
-    /// points upward, or rightward when both halfway directions are level, even if that way is
-    /// slightly longer.
+    /// points upward, or rightward when both halfway directions are level (a sine of at most 1e-4),
+    /// even if that way is slightly longer.
     pub fn shorter_turn(from: f64, to: f64) -> f64 {
         const HALF_TURN: f64 = 180.0 - 1e-3;
         let turn = (to - from + 180.0).rem_euclid(360.0) - 180.0;

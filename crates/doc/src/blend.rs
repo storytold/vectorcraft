@@ -6710,9 +6710,10 @@ fn moved_copy_residual(a: &Node, b: &Node, ca: Point, cb: Point) -> Option<f64> 
     matching_copy_points(a, b, &mut moved).then_some(largest)
 }
 
-/// Visit corresponding points in order until the structure, visibility, or a point fails to match.
+/// Visit corresponding points in order until the structure, a point, or what a clipping path clips to
+/// (visible members, guides, and whether its members intersect) fails to match.
 fn matching_copy_points(a: &Node, b: &Node, moved: &mut impl FnMut(Point, Point) -> bool) -> bool {
-    if a.visible != b.visible {
+    if a.visible != b.visible || a.is_guide() != b.is_guide() || a.extras().clip_intersect != b.extras().clip_intersect {
         return false;
     }
     let mut members_match = |x: &[Arc<Node>], y: &[Arc<Node>]| {
@@ -8436,7 +8437,7 @@ pub fn blend_steps_settled(keys: &[Arc<Node>], spec: &BlendSpec, length: f64, co
                 let settled = |len: f64| count(len - length) == count(len + length);
                 let edges = edges_apart(a, b);
                 match length_along(i, spec, rail.as_ref()) {
-                    Some(along) if along > length => settled(along),
+                    Some(along) if along > length + 1e-9 => settled(along),
                     // The change can decide whether the spine or the edges count.
                     Some(along) => settled(along) && settled(edges) && count(along) == count(edges),
                     None => settled(edges),
@@ -15269,6 +15270,12 @@ mod tests {
         };
         let (a, b) = (clip_key(true), clip_key(false));
         assert!(moved_copy_residual(&a, &b, center_of(&a), center_of(&b)).is_none());
+        // Nor are a group and one whose members clip to where they intersect.
+        let union = Node::group(NodeId(6), square_and_diamond_keys().map(Arc::new).to_vec());
+        let mut crossed = union.clone();
+        crossed.extras_mut().clip_intersect = true;
+        assert!(moved_copy_residual(&union, &union, Point::ZERO, Point::ZERO).is_some());
+        assert!(moved_copy_residual(&union, &crossed, Point::ZERO, Point::ZERO).is_none());
         let spec = BlendSpec { spacing: BlendSpacing::Distance(10.0), ..Default::default() };
         let keys = [Arc::new(a.clone()), Arc::new(b.clone())];
         let turned = [a, b].map(|mut key| {

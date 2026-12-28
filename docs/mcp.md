@@ -30104,8 +30104,8 @@ measures between corresponding edges of the keys' bounds without strokes. The ed
 larger gap between the left or right edges and the larger gap between the top or bottom edges. Keys of different
 sizes around one center can make steps too. If either key has no bounds, is a symbol instance, or contains one,
 the distance between the keys' centers counts in place of the edges.
-The count is the measured length divided by `distance`, rounded, less one, from 0 to 1000. A `distance` below 0.01 pt
-counts as 0.01 pt.
+The count is the measured length divided by `distance`, rounded, less one, from 0 to 1000 for each pair of keys, before
+the limit on the steps of a whole blend. A positive `distance` below 0.01 pt counts as 0.01 pt.
 A fill with a color or gradient against a key with no fill keeps its paint at
 every step. A stroke with a color or gradient on the front key against a back key's stroke with no paint is drawn at
 every step with its own style, its weight growing from 0 at the back key; a back key's stroke with a color or
