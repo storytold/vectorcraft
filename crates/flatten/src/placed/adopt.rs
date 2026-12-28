@@ -412,19 +412,23 @@ fn same_symbol(dst: &Document, ours: &Symbol, theirs: &Symbol) -> bool {
     *name == theirs.name && *dynamic == theirs.dynamic && same_art(dst, std::slice::from_ref(art), std::slice::from_ref(&theirs.art))
 }
 
-/// The variant has to rebuild the fitted art without changing its appearance. Structural validity
-/// alone does not check paints and effects on the parts that were not replaced.
-fn variant_rebuilds_art(doc: &Document, variants: &VariantLookup, art: &Arc<Node>, variant: &SymbolVariant) -> bool {
+/// The variant has to rebuild the fitted art and retain its symbol options. Structural validity
+/// alone does not check paints and effects on the parts that were not replaced, or a natural size
+/// that placement fitted for 9-slice scaling.
+fn variant_rebuilds_symbol(doc: &Document, variants: &VariantLookup, symbol: &Symbol, variant: &SymbolVariant) -> bool {
     let Some(base) = variants.symbol(doc, &variant.of) else { return false };
-    if !variants.holds(doc, art, variant) {
+    if base.dynamic != symbol.dynamic
+        || SymbolOptions::of(doc, &base.name) != SymbolOptions::of(doc, &symbol.name)
+        || !variants.holds(doc, &symbol.art, variant)
+    {
         return false;
     }
     let rebuilt = variants.art_with_swaps(doc, &base.art, &variant.swaps);
-    canon_linked(doc, std::slice::from_ref(art)) == canon_linked(doc, std::slice::from_ref(&rebuilt))
+    canon_linked(doc, std::slice::from_ref(&symbol.art)) == canon_linked(doc, std::slice::from_ref(&rebuilt))
 }
 
 fn adopted_variant(doc: &Document, variants: &VariantLookup, symbol: &Symbol) -> Option<Arc<SymbolVariant>> {
-    variants.variant(doc, &symbol.name).filter(|v| variant_rebuilds_art(doc, variants, &symbol.art, v))
+    variants.variant(doc, &symbol.name).filter(|v| variant_rebuilds_symbol(doc, variants, symbol, v))
 }
 
 /// Do pattern `ours` of `dst` and pattern `theirs` to place draw the same, with their connectors
@@ -1695,7 +1699,7 @@ pub(super) fn adopt_beside(dst: &mut Document, src: &Document, nodes: &mut [Node
     for (old, new) in new_symbols {
         if let Some(variant) = used.variants.get(old).and_then(|v| remap_variant(v, &symbols))
             && let Some(symbol) = destination_variants.symbol(dst, new)
-            && variant_rebuilds_art(dst, &destination_variants, &symbol.art, &variant)
+            && variant_rebuilds_symbol(dst, &destination_variants, symbol, &variant)
         {
             destination_variants.set(dst, new, Some(&variant));
         }
@@ -3213,6 +3217,15 @@ mod naming_tests {
             assert!(target.symbol_variant("Card changed").is_none());
             assert_eq!(target.symbols.len(), 7, "repeated placement shares the original adopted definitions");
         }
+
+        // A fitting pass can change the natural size without changing the symbol's stored art.
+        let mut fitted = SymbolOptions::of(&source, "Card changed");
+        fitted.size = Some((8.0, 5.0));
+        fitted.give(&mut source, "Card changed");
+        let mut target = Document::new(20.0, 20.0);
+        adopt(&mut target, &source, &mut [instance("Card changed")], "file.place").unwrap();
+        assert_eq!(SymbolOptions::of(&target, "Card changed"), fitted);
+        assert!(target.symbol_variant("Card changed").is_none(), "the base cannot restore this natural size");
     }
 
     #[test]
