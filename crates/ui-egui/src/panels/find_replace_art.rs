@@ -417,15 +417,11 @@ impl ConditionRow {
                     map.insert("blendSteps".into(), json!(steps.round() as u32));
                 }
             }
-            ConditionKind::Name => {
-                if !self.text.trim().is_empty() {
-                    map.insert("name".into(), json!(self.text.trim()));
-                }
+            ConditionKind::Name if !self.text.trim().is_empty() => {
+                map.insert("name".into(), json!(self.text.trim()));
             }
-            ConditionKind::Note => {
-                if !self.text.trim().is_empty() {
-                    map.insert("note".into(), json!(self.text.trim()));
-                }
+            ConditionKind::Note if !self.text.trim().is_empty() => {
+                map.insert("note".into(), json!(self.text.trim()));
             }
             _ => {}
         }
