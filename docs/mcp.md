@@ -23484,7 +23484,8 @@ PostScript separations (`output.mode: "separations"`) make the plate of each ink
 so see-through spot art stays on the plate of its ink. A preset with `preserveOverprints: false` drops the overprints of
 the art, that of brushes included; `output.overprintBlack` still makes solid black overprint.
 
-PostScript separations apply brush overprint to symbol paints and colorized images in brush stamps. They warn when
+With Preserve Overprints, EPS export and composite PostScript printing apply a brush stroke's overprint to the
+paints and colorized images in its brush art. PostScript separations warn when
 the symbol expansion limit leaves artwork out of an overprinting stamp. Print separations preserve source pixels
 for colorized brush tips and brush opacity masks when the same image also prints as artwork.
 
