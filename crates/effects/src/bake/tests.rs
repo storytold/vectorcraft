@@ -6185,7 +6185,7 @@ fn the_repeats_in_a_kept_spot_blend_keep_the_places_of_their_copies() {
             let alone = doc_with(repeat());
             let canvas = centers(&alone, &bake_document(&alone).unwrap().layers[0]);
             if what == "grid" && !moved {
-                assert_eq!(canvas.iter().map(|(x, _)| *x).collect::<HashSet<_>>(), HashSet::from([10, 35, 60]));
+                assert_eq!(canvas.iter().map(|(x, _)| *x).collect::<Vec<_>>(), [10, 35, 60].repeat(3));
             }
             let mut d = Document::new(400.0, 400.0);
             d.swatches.push(vectorcraft_color::Swatch { name: "Ink A".into(), paint: Paint::solid(black), global: true, spot: true });
