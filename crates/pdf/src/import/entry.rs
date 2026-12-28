@@ -551,12 +551,12 @@ pub fn import_with_report(bytes: &[u8], opts: &ImportOptions) -> Result<ImportRe
 /// [`import_with_report`] of `opened`, the PDF `bytes` already read and checked
 /// ([`crate::open_pdf`] with `opts`' password), so the file isn't read again.
 pub fn import_opened(bytes: &[u8], opened: &crate::Opened, opts: &ImportOptions) -> Result<ImportReport, PdfError> {
-    import_on_deep_stack(|| read_opened(bytes, opts, &crate::pages::open_options(), &opened.pdf))
+    import_on_deep_stack(|| read_opened(bytes, opts, &crate::pages::open_options(bytes.len()), &opened.pdf))
 }
 
 /// [`import_with_report`] on the thread that asks.
 pub(crate) fn read(bytes: &[u8], opts: &ImportOptions) -> Result<ImportReport, PdfError> {
-    read_with_reader_options(bytes, opts, &crate::pages::open_options())
+    read_with_reader_options(bytes, opts, &crate::pages::open_options(bytes.len()))
 }
 
 #[cfg(test)]
@@ -1465,7 +1465,7 @@ mod tests {
         let bytes = pdf_with_catalog(&[page], &["<< /Type /OCG /Name (Hidden) >>"], &catalog, None);
         let opened = crate::open_pdf(&bytes, None).unwrap();
         let opts = ImportOptions::default();
-        let reader = crate::pages::open_options();
+        let reader = crate::pages::open_options(bytes.len());
         let read = || {
             let mut ocgs = Ocgs::read(&opened.pdf);
             assert!(ocgs.skips_any());

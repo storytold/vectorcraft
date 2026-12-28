@@ -19,6 +19,7 @@ use super::slots::{
 };
 use super::symbols_left_out::{LeftOut, Look, PaintsSet, Waiting, box_slots, shown_symbols, with_users};
 use super::{Affine, Arc, Document, Node, NodeId, NodeKind, PathData, Rect, Story, ai};
+use crate::import::ate::area_length_fits;
 
 /// How deep instances inside symbols' art are followed to find where their type draws.
 const MAX_NESTING: usize = 16;
@@ -191,6 +192,53 @@ fn to_symbol(template: (f64, f64)) -> Affine {
     Affine::new([1.0, 0.0, 0.0, -1.0, c - template.0, c + template.1])
 }
 
+/// Where the type of the symbols is read and goes.
+#[derive(Clone, Copy)]
+pub(super) struct SymbolSpace<'a> {
+    /// The text objects' own frames, in the symbols' space as the file writes them.
+    pub(super) frames: &'a Frames,
+    /// The center of the file's template box.
+    pub(super) template: Option<(f64, f64)>,
+    /// How many times its size in the file the symbols' art is ([`ai::Structure::symbol_scale`]).
+    pub(super) scale: f64,
+}
+
+impl SymbolSpace<'_> {
+    /// The art space of the text document, with the center `template` of its template box → the
+    /// symbols' space at their scale.
+    fn placed(&self, template: (f64, f64)) -> Affine {
+        Affine::scale(self.scale) * to_symbol(template)
+    }
+
+    /// Gives each of `infos`, the slots of a symbol's art, the frame or path of its text object, at the
+    /// symbols' scale.
+    fn take_frames(&self, infos: &mut [SlotInfo]) {
+        for info in infos {
+            info.in_symbol = true;
+            let own = self.frames.get(&info.id).and_then(Option::as_ref);
+            info.art_path = own.map(|p| PathData::from_bezpath(&(Affine::scale(self.scale) * p.clone())));
+        }
+    }
+}
+
+/// Do the type's dimensions, spacing and bounds fit the document's ranges? The lengths clamped when
+/// the type is made are compared before that ([`Story::clamped_lengths_fit`](crate::import::ate::Story::clamped_lengths_fit)).
+fn within_ranges(node: &Node) -> bool {
+    let NodeKind::Text(t) = &node.kind else { return true };
+    let runs = t.runs.iter().all(|run| {
+        let mut kept = run.style.clone();
+        kept.keep_dimensions_in_range();
+        (kept.size, kept.leading, kept.baseline_shift) == (run.style.size, run.style.leading, run.style.baseline_shift)
+    });
+    let paras = std::iter::once(&t.para).chain(&t.paras).all(|para| {
+        let mut kept = para.clone();
+        kept.keep_spacing_in_range();
+        kept == *para
+    });
+    let reach = |r: Rect| [r.x0, r.y0, r.x1, r.y1].iter().all(|v| v.abs() <= vectorcraft_doc::MAX_COORD);
+    runs && paras && area_length_fits(t.area.first_baseline_min) && node.geometric_bounds().is_none_or(reach)
+}
+
 /// Does the art of any of `doc`'s symbols hold a text slot?
 fn symbols_hold_type(doc: &Document) -> bool {
     doc.symbols.iter().any(|s| holds_slot(&s.art, 0))
@@ -232,40 +280,45 @@ pub(super) fn symbol_objects(doc: &Document) -> HashMap<NodeId, &Node> {
 
 /// What each text slot in `art` (a symbol's) takes: the type the text document `texts` makes of
 /// its story in the symbol's space, an empty frame for a blank story in an area frame or on a path,
-/// and nothing for a blank story of point type. `frames` has the text objects' own frames, in the
-/// symbol's space as the file writes them, and `bind` sets type in the fonts the file's PDF part
+/// and nothing for a blank story of point type. The type is made at the art's scale (`space`), as
+/// the layers' type is at theirs, and `bind` sets it in the fonts the file's PDF part
 /// carries for it. The slots come with what they take. Each slot's story size
 /// ([`StoryReads::size`]) and frame's path elements count against `budget` before any story is
 /// decoded and any frame path or type is made. `None` when the text document doesn't make one of
-/// the stories, or when a story flows through more than one frame, and an error when the slots would
-/// take more than `budget`.
+/// the stories, when a story flows through more than one frame, or when the scale takes type out of
+/// the ranges a document has ([`within_ranges`]), and an error when the slots would take more than
+/// `budget`.
 fn symbol_content(
     art: &Arc<Node>,
     read: &mut StoryReads<'_>,
-    frames: &Frames,
-    template: (f64, f64),
+    space: SymbolSpace<'_>,
     budget: &mut usize,
     bind: &mut dyn FnMut(&mut TextObject) -> bool,
 ) -> Result<Option<SlotContent>, &'static str> {
+    let Some(template) = space.template else { return Ok(None) };
     let mut infos: Vec<SlotInfo> = vec![];
     collect_slots(std::slice::from_ref(art), true, &mut infos);
     let whole = infos.iter().all(|i| i.look.is_none() && i.frame == 0 && read.size(i).is_some_and(|(frames, _)| frames == 1));
     if !whole {
         return Ok(None);
     }
-    charge(&infos, read, frames, budget)?;
+    charge(&infos, read, space.frames, budget)?;
     let stories = read.stories(&infos);
     if stories.iter().any(Option::is_none) {
         return Ok(None);
     }
-    take_frames(&mut infos, frames);
-    let to = to_symbol(template);
+    let (to, scaled) = (space.placed(template), space.scale != 1.0);
+    if scaled && infos.iter().zip(stories.iter().flatten()).any(|(info, story)| !story.clamped_lengths_fit(info.frame, to)) {
+        return Ok(None);
+    }
+    space.take_frames(&mut infos);
     let made = make_slots(&infos, &stories, Some(template), to, &mut read.notes, bind);
     let mut content = Vec::with_capacity(infos.len());
     for ((info, story), made) in infos.iter().zip(&stories).zip(made) {
         let Some(story) = story else { return Ok(None) };
         let made = made.or_else(|| story.is_blank().then(|| blank_frame(info, story, template, to, &mut read.notes)).flatten());
         match made {
+            Some((node, _)) if scaled && !within_ranges(&node) => return Ok(None),
             Some((node, region)) => content.push(Content::Made(node, region, true)),
             None if story.blank_point(info.frame) => content.push(Content::Empty),
             None => return Ok(None),
@@ -281,14 +334,6 @@ fn charge(infos: &[SlotInfo], read: &mut StoryReads<'_>, frames: &Frames, budget
     let length = infos.iter().map(elements).fold(read.size_of_all(infos), usize::saturating_add);
     *budget = budget.checked_sub(length).ok_or(SYMBOL_TYPE_TOO_LONG)?;
     Ok(())
-}
-
-/// Gives each of `infos`, the slots of a symbol's art, the frame or path of its text object that `frames` has.
-fn take_frames(infos: &mut [SlotInfo], frames: &Frames) {
-    for info in infos {
-        info.in_symbol = true;
-        info.art_path = frames.get(&info.id).and_then(Option::as_ref).map(PathData::from_bezpath);
-    }
 }
 
 /// The regions of the type in `content` (a symbol's, [`symbol_content`], with its slots `infos`) in
@@ -325,10 +370,6 @@ struct Plan {
     charged: HashSet<String>,
 }
 
-/// Where the type of symbols is read: the text objects' own frames, and the center of the file's
-/// template box.
-type Placed<'a> = (&'a Frames, Option<(f64, f64)>);
-
 /// What the text slots of each of `symbols` take ([`symbol_content`]), each symbol by itself, with one
 /// `budget` for all. Those named in `outlined` aren't looked at: their type is to come in as outlines. A
 /// symbol whose stories aren't decoded takes nothing here ([`leave_out`] counts the ones it measures). An
@@ -336,19 +377,19 @@ type Placed<'a> = (&'a Frames, Option<(f64, f64)>);
 fn plan_symbol_type(
     symbols: &[Symbol],
     read: &mut StoryReads<'_>,
-    (frames, template): Placed<'_>,
+    space: SymbolSpace<'_>,
     outlined: &BTreeSet<String>,
     budget: &mut usize,
     bind: &mut dyn FnMut(&mut TextObject) -> bool,
 ) -> Result<Plan, &'static str> {
     let mut plan = Plan::default();
     for (at, symbol) in symbols.iter().enumerate().filter(|(_, s)| holds_slot(&s.art, 0)) {
-        let Some(template) = template.filter(|_| !outlined.contains(&symbol.name)) else {
+        if outlined.contains(&symbol.name) {
             plan.unmade.insert(symbol.name.clone());
             continue;
-        };
+        }
         let (left, others) = (*budget, std::mem::take(&mut read.notes));
-        let taken = symbol_content(&symbol.art, read, frames, template, budget, bind)?;
+        let taken = symbol_content(&symbol.art, read, space, budget, bind)?;
         let notes = std::mem::replace(&mut read.notes, others);
         if *budget != left {
             plan.charged.insert(symbol.name.clone());
@@ -368,11 +409,11 @@ fn plan_symbol_type(
 pub(super) fn symbol_type_made(
     doc: &Document,
     read: &mut StoryReads<'_>,
-    placed: Placed<'_>,
+    space: SymbolSpace<'_>,
     waiting: &Waiting<'_>,
 ) -> Option<(usize, Vec<(u32, usize)>)> {
     let mut budget = MAX_TEXT;
-    let plan = plan_symbol_type(&doc.symbols, read, placed, &BTreeSet::new(), &mut budget, &mut |_| false).ok()?;
+    let plan = plan_symbol_type(&doc.symbols, read, space, &BTreeSet::new(), &mut budget, &mut |_| false).ok()?;
     let left = with_users(doc, plan.unmade);
     let frames = if left.is_empty() { vec![] } else { LeftOut::alone(doc, &left, waiting)? };
     Some((MAX_TEXT - budget, frames))
@@ -385,7 +426,7 @@ pub(super) fn symbol_type_made(
 fn slot_boxes(
     mut infos: Vec<SlotInfo>,
     read: &mut StoryReads<'_>,
-    (frames, template): Placed<'_>,
+    space: SymbolSpace<'_>,
     charged: bool,
     budget: &mut usize,
     bind: &mut dyn FnMut(&mut TextObject) -> bool,
@@ -393,13 +434,13 @@ fn slot_boxes(
     if infos.is_empty() {
         return Ok(Some(HashMap::new()));
     }
-    let Some(template) = template.filter(|_| infos.iter().all(|i| i.look.is_none() && read.size(i).is_some())) else { return Ok(None) };
+    let Some(template) = space.template.filter(|_| infos.iter().all(|i| i.look.is_none() && read.size(i).is_some())) else { return Ok(None) };
     if !charged {
-        charge(&infos, read, frames, budget)?;
+        charge(&infos, read, space.frames, budget)?;
     }
     let stories = read.stories(&infos);
-    take_frames(&mut infos, frames);
-    let to = to_symbol(template);
+    space.take_frames(&mut infos);
+    let to = space.placed(template);
     let made = make_slots(&infos, &stories, Some(template), to, &mut TypeNotes::default(), bind);
     let mut boxes = HashMap::with_capacity(infos.len());
     for ((info, story), made) in infos.iter().zip(&stories).zip(made) {
@@ -554,7 +595,7 @@ fn leave_out(
         let mut ids = HashSet::new();
         shown_slot_ids(&symbol.art, &Look::default(), &mut ids);
         infos.retain(|i| ids.contains(&i.id));
-        match slot_boxes(infos, read, source.placed, charged.contains(&symbol.name), budget, &mut |t| fonts.bind(t, images))? {
+        match slot_boxes(infos, read, source.space, charged.contains(&symbol.name), budget, &mut |t| fonts.bind(t, images))? {
             Some(boxes) => box_slots(&mut symbol.art, &boxes),
             None => _ = unmeasured.insert(symbol.name.clone()),
         }
@@ -659,8 +700,7 @@ pub(super) struct SymbolType {
 
 /// What [`take_symbol_type`] fills symbols' type from.
 pub(super) struct SymbolSource<'a> {
-    /// The text objects' own frames, and the center of the file's template box.
-    pub(super) placed: Placed<'a>,
+    pub(super) space: SymbolSpace<'a>,
     /// The names the text objects' groups take ([`ai::Structure::slot_names`]).
     pub(super) names: &'a HashMap<NodeId, String>,
     /// Does type that shows come in as outlines, which only the page has?
@@ -689,9 +729,9 @@ pub(super) fn take_symbol_type(
     }
     let place = !shown.is_empty() || !hidden.is_empty();
     let mut budget = MAX_TEXT;
-    let outlined = if source.outlined { showing_type(doc, &source.waiting, read, source.placed.0) } else { BTreeSet::new() };
+    let outlined = if source.outlined { showing_type(doc, &source.waiting, read, source.space.frames) } else { BTreeSet::new() };
     let Plan { made: mut planned, unmade, charged } =
-        plan_symbol_type(&doc.symbols, read, source.placed, &outlined, &mut budget, &mut |t| fonts.bind(t, &mut doc.images))?;
+        plan_symbol_type(&doc.symbols, read, source.space, &outlined, &mut budget, &mut |t| fonts.bind(t, &mut doc.images))?;
     let left = with_users(doc, unmade);
     planned.retain(|p| doc.symbols.get(p.at).is_some_and(|s| !left.contains(&s.name)));
     planned.iter().for_each(|p| read.notes.merge(&p.notes));
@@ -1375,6 +1415,39 @@ mod tests {
             let instances = InstanceType { left_hidden, ..InstanceType::default() };
             assert_eq!(instances.check_hidden(&infos, &[made], &hidden).err(), refused.then_some(SYMBOL_TYPE_SHARED_PAGE), "{left_hidden}");
             assert_eq!(instances.check_hidden(&infos, &[None], &[]), Ok(()), "no hidden type on the page");
+        }
+    }
+
+    /// Type past a document's largest size, leading, baseline shift, indent, paragraph spacing, tab stop
+    /// or first baseline minimum isn't within the ranges.
+    #[test]
+    fn type_with_one_length_past_its_limit_is_out_of_the_ranges() {
+        use vectorcraft_doc::{MAX_COORD, TabAlign, TabStop};
+        type Change = fn(&mut TextObject);
+        let within = |change: Change| {
+            let mut t = TextObject::point(craft_geom::Point::ORIGIN, "Sale", Default::default());
+            t.paras = vec![t.para.clone()];
+            change(&mut t);
+            within_ranges(&Node::new(NodeId(1), NodeKind::Text(Box::new(t))))
+        };
+        let tab = |position: f64| TabStop { position, align: TabAlign::Left, leader: String::new(), align_on: '.' };
+        assert!(within(|_| {}));
+        let past: [(&str, Change); 7] = [
+            ("size", |t| t.runs[0].style.size = 2.0 * MAX_COORD),
+            ("leading", |t| t.runs[0].style.leading = Some(2.0 * MAX_COORD)),
+            ("baseline shift", |t| t.runs[0].style.baseline_shift = -2.0 * MAX_COORD),
+            ("indent", |t| t.para.left_indent = 2.0 * MAX_COORD),
+            ("space before", |t| t.para.space_before = 2.0 * MAX_COORD),
+            ("space after", |t| t.paras[0].space_after = 2.0 * MAX_COORD),
+            ("first baseline", |t| t.area.first_baseline_min = 10_001.0),
+        ];
+        for (what, change) in past {
+            assert!(!within(change), "{what}");
+        }
+        for (position, fits) in [(TabStop::MAX_POSITION, true), (TabStop::MAX_POSITION + 1.0, false)] {
+            let mut t = TextObject::point(craft_geom::Point::ORIGIN, "Sale", Default::default());
+            t.para.tabs = vec![tab(position)];
+            assert_eq!(within_ranges(&Node::new(NodeId(1), NodeKind::Text(Box::new(t)))), fits, "tab stop {position}");
         }
     }
 

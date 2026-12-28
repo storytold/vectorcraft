@@ -622,8 +622,7 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
 - **Missing, type core:** automatic hyphenation without an installed Language pack with patterns in some languages (Catalan, Swedish, Norwegian,
   Czech, Croatian and Serbian among them); CPAL palette variables, some bitmap glyph types and color
   glyphs in ruby; the split caret on paths and at warichu boundaries, and the composer choice and diacritic positions in `.ai`, EPS and PDF files.
-- **Missing, advanced type:** the Mojikumi Settings dialog (custom Mojikumi sets are defined through commands and
-  chosen in the Paragraph panel's menu) and import and export of `.mjk` files; and
+- **Missing, advanced type:** import and export of `.mjk` files; and
   the rest of Retype recognition. Retype (#4934) lists the exactly matching
   fonts, installed fonts not yet loaded included, near matches from loaded fonts, and fonts for readable lettering in
   a placed image; `type.retype` takes near matches within a tolerance and words outlined as one compound path, in
