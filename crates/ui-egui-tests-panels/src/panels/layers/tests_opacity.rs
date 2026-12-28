@@ -122,16 +122,50 @@ fn a_slider_drag_is_one_undo_step() {
     assert_eq!(undo_len(&panel.app()), steps + 1);
 }
 
-/// A locked row alone dims the control. Beside an unlocked one it keeps its value.
+/// A locked or hidden row alone dims the control. Beside an editable one it keeps its value.
 #[test]
-fn locked_rows_keep_their_opacity() {
-    let (mut panel, rows) = opacity_rig([false, true, false]);
-    highlight(&mut panel, "B", &[]);
-    assert!(!panel.enabled_role("Opacity", Role::SLIDER));
-    highlight(&mut panel, "B", &["A"]);
-    assert!(panel.enabled_role("Opacity", Role::SLIDER));
-    panel.type_into("Opacity", "20");
-    assert_eq!(percents(&panel, rows), [100, 100, 20]);
+fn locked_and_hidden_rows_keep_their_opacity() {
+    for locked in [true, false] {
+        let (mut panel, rows) = opacity_rig([false, locked, false]);
+        if !locked {
+            panel.app().session.execute("layer.setProps", &json!({"ids": [rows[1].0], "visible": false})).unwrap();
+        }
+        highlight(&mut panel, "B", &[]);
+        assert_eq!(rows_of(&panel.app()), vec![rows[1]]);
+        assert!(!panel.enabled_role("Opacity", Role::SLIDER), "locked={locked}");
+        highlight(&mut panel, "B", &["A"]);
+        let highlighted = rows_of(&panel.app());
+        assert!(highlighted.len() == 2 && rows[1..].iter().all(|id| highlighted.contains(id)), "locked={locked}");
+        assert!(panel.enabled_role("Opacity", Role::SLIDER), "locked={locked}");
+        panel.type_into("Opacity", "20");
+        assert_eq!(percents(&panel, rows), [100, 100, 20], "locked={locked}");
+    }
+}
+
+/// With Show Opacity on, Search All keeps typing and Backspace in the filter.
+#[test]
+fn search_keeps_the_keys_with_show_opacity_on() {
+    let (mut panel, [_, b, a]) = opacity_rig([false; 3]);
+    name_row(&mut panel.app(), b, "Birch");
+    name_row(&mut panel.app(), a, "Bishop");
+    highlight(&mut panel, "Birch", &["Bishop"]);
+    let highlighted = rows_of(&panel.app());
+    assert!(highlighted.len() == 2 && highlighted.contains(&b) && highlighted.contains(&a));
+    let before = panel.app().session.active().unwrap().doc.clone();
+
+    let check = |panel: &Panel, text: &str, bishop_listed: bool| {
+        let app = panel.app();
+        assert_eq!(app.ui.layers_ui.filter.name, text);
+        assert_eq!(rows_of(&app), highlighted);
+        assert!(app.session.active().unwrap().doc == before);
+        assert!(panel.shows_role("Birch", Role::TREE_ITEM));
+        assert_eq!(panel.shows_role("Bishop", Role::TREE_ITEM), bishop_listed);
+    };
+    panel.click_role("Search layers", Role::TEXT_INPUT);
+    panel.type_text("Bir");
+    check(&panel, "Bir", false);
+    panel.key(egui::Key::Backspace, Modifiers::NONE);
+    check(&panel, "Bi", true);
 }
 
 /// With no row highlighted the control sets the selected or targeted art, and with none of it the current layer.
@@ -297,4 +331,26 @@ fn picked_points_of_a_highlighted_mesh_take_the_opacity() {
     }
     let whole = panel.app().session.active().unwrap().doc.node(mesh).unwrap().opacity;
     assert_eq!(whole, 1.0, "the mesh keeps its own opacity");
+}
+
+/// With a mesh and a rectangle highlighted, the control sets both objects and leaves the picked points alone.
+#[test]
+fn a_highlighted_rectangle_and_mesh_take_whole_object_opacity() {
+    let (mut app, base, [mesh, other]) = two_rects();
+    app.run("select.set", json!({"ids": [mesh.0]})).unwrap();
+    app.run("object.mesh.create", json!({"rows": 2, "cols": 2})).unwrap();
+    app.run("object.mesh.setPointColor", json!({"id": mesh.0, "index": 1, "opacity": 0.3})).unwrap();
+    app.session.select_tool("eyedropper", vectorcraft_engine::ViewInfo::default()).unwrap();
+    app.run("layer.highlight", json!({"ids": [mesh.0, other.0]})).unwrap();
+    app.session.set_tool_option("meshPoints", &json!([{"id": mesh.0, "index": 0}, {"id": mesh.0, "index": 1}]));
+    assert_eq!(app.session.mesh_points_picked_on(&[mesh]), Some(vec![(mesh, vec![0, 1])]));
+    app.run("ui.layers.showOpacity", json!({"on": true})).unwrap();
+    let mut panel = Panel::new(app, show);
+    assert_eq!(field(&panel), "100%");
+    panel.type_into("Opacity", "40");
+    assert_eq!(percents(&panel, [base, mesh, other]), [100, 40, 40]);
+    let app = panel.app();
+    let node = app.session.active().unwrap().doc.node(mesh).unwrap();
+    let vectorcraft_doc::NodeKind::Mesh(grid) = &node.kind else { panic!("expected a gradient mesh") };
+    assert_eq!([grid.points[0].opacity, grid.points[1].opacity], [1.0, 0.3]);
 }

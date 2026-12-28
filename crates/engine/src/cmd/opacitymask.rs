@@ -561,8 +561,9 @@ impl Session {
     }
 
     /// Reports the objects the ids name, as `transparency.info` with those `ids` does, including art a graph draws
-    /// from a design, which `transparency.set` leaves out. Gradient meshes with points picked give the opacity of the
-    /// points. The opacity is `None` when no id names an object.
+    /// from a design, which `transparency.set` leaves out. An id of a compound's member gives the compound.
+    /// Gradient meshes with points picked give the opacity of the points. The opacity is `None` when no id names an
+    /// object. With no document open, returns default values.
     pub fn transparency_info_of(&self, ids: &[NodeId]) -> TransparencyInfo {
         let ids: Vec<u64> = ids.iter().map(|id| id.0).collect();
         named_info(self, &json!({ "ids": ids })).unwrap_or_default()

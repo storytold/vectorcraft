@@ -543,6 +543,12 @@ fn info_reports_mixed_values_as_null() {
 }
 
 #[test]
+fn named_transparency_info_defaults_without_a_document() {
+    let s = Session::new();
+    assert_eq!(s.transparency_info_of(&[NodeId(1)]), vectorcraft_engine::cmd::TransparencyInfo::default());
+}
+
+#[test]
 fn exports_while_editing_leave_the_editing_layer_out() {
     let mut s = session();
     editing_mask(&mut s);

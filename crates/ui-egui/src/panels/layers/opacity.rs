@@ -2,7 +2,8 @@
 //!
 //! It uses `transparency.set` with the `ids` from [`controls::opacity_targets`] or the engine's mask editing target.
 //! A drag shows each value on the canvas and its release is one undo step. Objects
-//! with different opacities leave the slider and the field blank, and locked or hidden rows alone dim them.
+//! with different opacities show a dash in the field and leave the slider without a value, with its thumb at the start.
+//! Locked or hidden rows alone dim both controls.
 
 use craft::behavior::{EditEvents, Mixed};
 use craft::layers::ui::filter::{FilterBy, LayerFilter, LayerFilterBar};
