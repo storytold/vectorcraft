@@ -655,8 +655,8 @@ impl StackDialog for ImportPdfDialog {
     }
 }
 
-/// The pages form: the preview and page navigation on the left, the choices on the right, or under them where the
-/// window is too narrow for both.
+/// The pages form: the preview and page navigation, and the choices beside them, or under them where the window is too
+/// narrow for both.
 fn pages_body(ui: &mut egui::Ui, s: &mut State, preview: Option<&(Revision, Arc<egui::ColorImage>)>, token: u64, refusal: Option<&Label>) {
     let count = s.page_count;
     let current = s.page();

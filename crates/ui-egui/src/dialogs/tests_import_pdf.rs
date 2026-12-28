@@ -125,9 +125,9 @@ fn the_choices_go_under_the_preview_in_a_narrow_window() {
         }
         panel
     };
-    let is_whole = |panel: &Panel| {
-        let whole = panel.rect_role(last, Role::CHECK_BOX);
-        panel.seen_rect_role(last, Role::CHECK_BOX).is_some_and(|seen| (seen.size() - whole.size()).length() < 1.0)
+    let is_whole = |panel: &Panel, name: &str, role: Role| {
+        let whole = panel.rect_role(name, role);
+        panel.seen_rect_role(name, role).is_some_and(|seen| (seen.size() - whole.size()).length() < 1.0)
     };
     for (width, beside) in [(1200.0, true), (420.0, false)] {
         let panel = pages(egui::vec2(width, 1200.0));
@@ -135,14 +135,16 @@ fn the_choices_go_under_the_preview_in_a_narrow_window() {
         let crop = panel.rect_role("Crop To", Role::COMBO_BOX);
         assert_eq!(crop.left() >= turn.right(), beside, "a window {width} wide: {turn:?} {crop:?}");
         assert_eq!(crop.top() >= turn.bottom(), !beside, "a window {width} wide: {turn:?} {crop:?}");
-        assert!(is_whole(&panel), "a window {width} wide");
+        for (name, role) in [("Crop To", Role::COMBO_BOX), ("Text", Role::COMBO_BOX), (last, Role::CHECK_BOX)] {
+            assert!(is_whole(&panel, name, role), "{name} in a window {width} wide");
+        }
     }
 
     let mut panel = pages(egui::vec2(420.0, 360.0));
-    assert!(!is_whole(&panel), "the check box is below the short window");
+    assert!(!is_whole(&panel, last, Role::CHECK_BOX), "the check box is below the short window");
     panel.reveal(last);
     panel.frame();
-    assert!(is_whole(&panel), "the dialog scrolls to the check box");
+    assert!(is_whole(&panel, last, Role::CHECK_BOX), "the dialog scrolls to the check box");
 }
 
 #[test]
