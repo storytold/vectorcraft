@@ -63,15 +63,17 @@ fn compatible_jpx_brand_alone_keeps_checker_pixels() {
 
 #[test]
 fn codestream_component_count_bounds_decode_planes() {
-    assert_eq!(super::jp2read::decode(RAW, 1000).unwrap().0.pixels().map(|p| p.0).collect::<Vec<_>>(), COLORS);
+    // Enough for the decoder's records of 3 components (83,448 bytes), not of 20 (over 500,000).
+    const ALLOWANCE: u64 = 200_000;
+    assert_eq!(super::jp2read::decode(RAW, ALLOWANCE).unwrap().0.pixels().map(|p| p.0).collect::<Vec<_>>(), COLORS);
     let mut many = RAW.to_vec();
     let component = many[42..45].to_vec();
     many.splice(42..42, component.repeat(17));
     many[4..6].copy_from_slice(&98u16.to_be_bytes()); // 38 + 3 * 20
     many[40..42].copy_from_slice(&20u16.to_be_bytes());
-    assert!(super::jp2read::decode(&many, 1000).unwrap_err().contains("too large to draw"));
+    assert!(super::jp2read::decode(&many, ALLOWANCE).unwrap_err().contains("too large to draw"));
     many[0..4].copy_from_slice(&[0, 0, 0, 0]);
-    assert!(super::jp2read::decode(&many, 1000).unwrap_err().contains("can't be read"));
+    assert!(super::jp2read::decode(&many, ALLOWANCE).unwrap_err().contains("can't be read"));
 }
 
 fn with_header_boxes(extra: &[Vec<u8>]) -> Vec<u8> {
@@ -130,8 +132,18 @@ fn palette_needs_one_mapping_per_column() {
     // Each component through its own column gives the same pixels.
     let mapped = with_header_boxes(&[pclr.clone(), cmap(&[[0, 0, 1, 0], [0, 1, 1, 1], [0, 2, 0, 0]])]);
     assert_eq!(pixels(&mapped), COLORS);
-    // 256 rows of three 8-byte values and a 24-byte list each (12,288 bytes) pass a 12,000-byte allowance.
-    assert!(super::jp2read::decode(&mapped, 12_000).unwrap_err().contains("too large to draw"));
+    // 1,024 rows of three 8-byte values and a 24-byte list each (49,152 bytes) pass a 40,000-byte allowance and
+    // 256 rows do not. With no decomposition levels the decoder's own records (17,064 bytes) fit in it.
+    let too_large = |mut file: Vec<u8>| {
+        let cod = file.windows(2).position(|w| w == [0xff, 0x52]).unwrap();
+        file[cod + 9] = 0;
+        super::jp2read::decode(&file, 40_000).is_err_and(|e| e.contains("too large to draw"))
+    };
+    let mut long = vec![4, 0, 3, 7, 7, 7];
+    long.extend([0; 3 * 1024]);
+    let columns = cmap(&[[0, 0, 1, 0], [0, 1, 1, 1], [0, 2, 1, 2]]);
+    assert!(too_large(with_header_boxes(&[boxed(b"pclr", &long), columns.clone()])));
+    assert!(!too_large(with_header_boxes(&[pclr.clone(), columns])));
     for extra in [
         vec![pclr.clone(), cmap(&[[0, 0, 1, 0], [0, 1, 1, 1], [0, 2, 1, 2], [0, 0, 1, 0]])],
         vec![pclr.clone(), cmap(&[[0, 0, 1, 0], [0, 1, 1, 1], [0, 9, 1, 2]])],
