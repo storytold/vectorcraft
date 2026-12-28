@@ -589,7 +589,13 @@ fn settle_location_restore(app: &mut VectorcraftApp) -> bool {
 /// Settles lost and restored Location selections for this panel pass and announces each change.
 fn announce_location_changes(app: &mut VectorcraftApp, ui: &Ui) {
     settle_location_restore(app);
-    if end_lost_location_scrub(app) {
+    let lost = end_lost_location_scrub(app);
+    if craft::ui::runtime::measure::active(ui.ctx()) {
+        // A run that only measures the panel announces nothing: the run that draws it finds what changed.
+        app.ui.gradient_panel.location_lost |= lost;
+        return;
+    }
+    if lost {
         announce(ui.ctx(), tl!("The stop was changed by another edit. No stop is selected."), Politeness::Polite);
     } else if std::mem::take(&mut app.ui.gradient_panel.location_restored) {
         announce(ui.ctx(), tl!("Another edit was canceled. The stop is selected again."), Politeness::Polite);
