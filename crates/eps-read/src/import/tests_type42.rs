@@ -151,21 +151,20 @@ fn boxed_in_plain42(ch: char, width: f64, fs_type: u16, y: u32) -> String {
 /// take, which is drawn as outlines, or that shows only spaces leaves the flags as they were.
 #[test]
 fn two_type42_programs_of_one_font_keep_the_stricter_license() {
-    use vectorcraft_text::embed::Embedding;
-
-    let (editable, restricted, whole) = (0x0008, 0x0002, 0x0100);
+    let (editable, print_only, restricted, whole) = (0x0008, 0x0004, 0x0002, 0x0100);
     for (first, second, shown, outlined, want) in [
-        (('H', 400.0, editable), ('I', 300.0, restricted), "HI", 0, Embedding::Forbidden),
-        (('H', 400.0, restricted), ('I', 300.0, editable), "HI", 0, Embedding::Forbidden),
-        (('H', 400.0, editable), ('I', 300.0, whole), "HI", 0, Embedding::Whole),
-        (('H', 400.0, editable), ('I', 300.0, editable), "HI", 0, Embedding::Subset),
+        (('H', 400.0, editable), ('I', 300.0, restricted), "HI", 0, restricted),
+        (('H', 400.0, restricted), ('I', 300.0, editable), "HI", 0, restricted),
+        (('H', 400.0, editable), ('I', 300.0, print_only), "HI", 0, print_only),
+        (('H', 400.0, editable), ('I', 300.0, whole), "HI", 0, editable | whole),
+        (('H', 400.0, editable), ('I', 300.0, editable), "HI", 0, editable),
         // The glyph the kept font has already.
-        (('H', 400.0, editable), ('H', 400.0, restricted), "HH", 0, Embedding::Forbidden),
+        (('H', 400.0, editable), ('H', 400.0, restricted), "HH", 0, restricted),
         // Another glyph for its character.
-        (('H', 400.0, editable), ('H', 300.0, restricted), "H", 1, Embedding::Subset),
+        (('H', 400.0, editable), ('H', 300.0, restricted), "H", 1, editable),
         // Nothing but a space, after the type and before it.
-        (('H', 400.0, editable), (' ', 300.0, restricted), "H", 0, Embedding::Subset),
-        ((' ', 300.0, restricted), ('H', 400.0, editable), "H", 0, Embedding::Subset),
+        (('H', 400.0, editable), (' ', 300.0, restricted), "H", 0, editable),
+        ((' ', 300.0, restricted), ('H', 400.0, editable), "H", 0, editable),
     ] {
         let program = |(ch, width, fs_type), y| boxed_in_plain42(ch, width, fs_type, y);
         let r = read(&(program(first, 10) + &program(second, 55)));
@@ -177,7 +176,7 @@ fn two_type42_programs_of_one_font_keep_the_stricter_license() {
             texts.iter().flat_map(|t| &t.file_fonts.as_ref().unwrap().fonts).map(|f| f.key.as_str()).collect();
         let [key] = keys.into_iter().collect::<Vec<_>>()[..] else { panic!("{shown}: one font is kept for both programs") };
         let face = vectorcraft_text::FontDb::global().keep_file_font(&r.document.images[key]).unwrap();
-        assert_eq!(face.embedding(), want, "{shown}");
+        assert_eq!(face.fs_type(), want, "{first:?} {second:?}");
     }
 }
 

@@ -635,7 +635,9 @@ mod tests {
 
     /// The file's font's licence flags travel with the font built from its glyphs, so an export
     /// treats it as the file's font was treated (#4568): a restricted licence keeps its outlines
-    /// out of an SVG's `@font-face`, a missing one reads as print and preview, which may embed.
+    /// out of an SVG's `@font-face`, a missing one reads as print and preview, which may embed. One
+    /// that allows only the whole font keeps them out too, as the font built has just some of its
+    /// glyphs. The same bytes loaded as a font of their own may be embedded whole.
     #[test]
     fn a_file_fonts_licence_flags_carry_over_to_the_font_built_from_it() {
         use crate::embed::Embedding;
@@ -644,13 +646,19 @@ mod tests {
             (Some(2), Embedding::Forbidden),
             (Some(0x0200), Embedding::Forbidden),
             (Some(4), Embedding::Subset),
-            (Some(0x0108), Embedding::Whole),
+            (Some(0x0108), Embedding::Forbidden),
             (None, Embedding::Subset),
         ] {
             let bytes = build_file_font(&FileFontInfo { fs_type, ..info() }, &from).unwrap();
             let db = FontDb::with_font_dirs(vec![]);
-            let face = db.keep_file_font(&vectorcraft_doc::ImageBlob::new(vectorcraft_doc::FILE_FONT_MIME, bytes)).unwrap();
+            let face = db.keep_file_font(&vectorcraft_doc::ImageBlob::new(vectorcraft_doc::FILE_FONT_MIME, bytes.clone())).unwrap();
             assert_eq!(face.embedding(), want, "fsType {fs_type:?}");
+            assert_eq!(face.embed(&['H']).is_some(), want == Embedding::Subset, "fsType {fs_type:?}");
+            assert_eq!(face.fs_type(), fs_type.unwrap_or(4));
+
+            assert_eq!(db.add_font(bytes), 1);
+            let loaded = db.face("Kept Serif", "Regular").unwrap();
+            assert_eq!(loaded.embedding(), Embedding::from_fs_type(face.fs_type()), "fsType {fs_type:?}");
         }
     }
 
