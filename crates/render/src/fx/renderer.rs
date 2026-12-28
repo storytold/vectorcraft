@@ -20,8 +20,8 @@ use super::predicates::{draws_type_rows, evaluates_live, is_container, rasterize
 use super::raster::{
     BandRasterRequest, DRAG_PIXEL_BUDGET, MAX_RASTERIZE, PIXEL_BUDGET, ViewCrop, add_rasterize_band_fallbacks, band_work_fallbacks, content_changing,
     doc_raster_ppi, draws_from_whole_color, draws_in_bands, effect_paint, effect_rgb, grid_start, hard_edged, image_grid, image_size, linear_key,
-    margin_view, note_band_work_fallback, pan_margin, rasterize_band_fallbacks, reads_whole_color, shade_filter, shadow_filter, silhouette,
-    split_window, tile_raster_side, tile_scale, transparent_bitmap,
+    margin_view, note_band_work_fallback, pan_margin, rasterize_band_fallbacks, reads_whole_color, shade_filter, shadow_filter, shows_pixels,
+    silhouette, split_window, tile_raster_side, tile_scale, transparent_bitmap,
 };
 use super::work::{MAX_REPEAT_LEVELS, ShortShadow};
 use super::{
@@ -1448,6 +1448,7 @@ impl Renderer {
                     self.repeat_charge = charge;
                 }
                 self.keep_letters_grid(a, (f.view, f.opts.anti_alias), seen.get());
+                self.keep_member_grids(a, seen.get().map_or(f.view, |(view, _)| view));
                 ctx.set_transform(Affine::IDENTITY);
             }
             _ => self.draw_snapped_fx_art(ctx, (made_in, f), a, art),
@@ -2175,7 +2176,11 @@ impl Renderer {
                 // and the others draw the one it keeps.
                 let size = (f64::from(ctx.width()), f64::from(ctx.height()));
                 let (size, budget) = margin_view(self.tile_side, size, crop_budget(f.opts.dragging));
-                let taken_from = |visible: Rect| split_window(visible, reach, after, line, f.own_px(), size, budget);
+                // Room for an effect that shows none of these pixels could take the image over the budget
+                // and draw it at a lower resolution.
+                let from_outline = !(content.loose && image.is_none() || paints_image(content.node));
+                let reading: Vec<RasterFx> = after.iter().filter(|fx| shows_pixels(fx, from_outline)).cloned().collect();
+                let taken_from = |visible: Rect| split_window(visible, reach, &reading, line, f.own_px(), size, budget);
                 let window = taken_from(f.visible);
                 let frame = last_over.then_some((f.view, f.px, f.coarser));
                 // A tile at the picture's edge can be smaller than the others.

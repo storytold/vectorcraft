@@ -816,7 +816,7 @@ fn apply_parts(app: &mut VectorcraftApp, node: Option<&Node>, acts: Vec<Act>) {
                 }
             }
             Act::Dialog(item, k, effect) => {
-                app.run("effect.dialog", aligned(app, json!({"effect": effect, "index": k, "item": item}))).ok();
+                super::run_or_report(app, "effect.dialog", aligned(app, json!({"effect": effect, "index": k, "item": item})));
             }
         }
     }
@@ -1659,7 +1659,7 @@ fn edit_effect(app: &mut VectorcraftApp, n: &Node, key: RowKey) {
     let Some(id) = n.appearance.effects_at(item).and_then(|fx| fx.get(k)).map(|e| e.id.clone()) else { return };
     select_row(app, key.sel());
     if has_options(&id) {
-        app.run("effect.dialog", aligned(app, json!({"effect": id, "index": k, "item": item}))).ok();
+        super::run_or_report(app, "effect.dialog", aligned(app, json!({"effect": id, "index": k, "item": item})));
     } else {
         let open = &mut app.ui.appearance_panel.open;
         if !open.remove(&key) {
@@ -2334,7 +2334,7 @@ pub(crate) fn fx_menu(app: &mut VectorcraftApp, ui: &mut Ui) {
         Menu::submenu_row(ui, tl!(&g).replace('&', "&&"), |ui, _| {
             for (id, label) in &items {
                 if MenuItem::new(format!("{}…", label.replace('&', "&&"))).show(ui).ran {
-                    app.run("effect.dialog", json!({ "effect": id })).ok();
+                    super::run_or_report(app, "effect.dialog", json!({ "effect": id }));
                 }
             }
         });

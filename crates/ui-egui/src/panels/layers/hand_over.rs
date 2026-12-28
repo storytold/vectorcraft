@@ -203,7 +203,7 @@ pub(crate) fn keys(app: &mut VectorcraftApp, ctx: &Context) {
         match chord.key {
             Key::Enter => {
                 if let RowId::Node(id) = handed.row {
-                    app.run("ui.layerOptions", json!({"ids": [id.0]})).ok();
+                    crate::panels::run_or_report(app, "ui.layerOptions", json!({"ids": [id.0]}));
                 }
             }
             Key::F2 => {

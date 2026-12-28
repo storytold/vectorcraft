@@ -1190,7 +1190,7 @@ fn warp_image(n: &Node, im: &ImageObject, w: &Warper) -> Node {
         g.kind = NodeKind::Group { children: vec![], clip: false };
         return g;
     }
-    let look = (!w.options.anti_alias, w.options.preserve_shape == PreserveShape::Transparency);
+    let look = (n.extras().pixelated || !w.options.anti_alias, w.options.preserve_shape == PreserveShape::Transparency);
     warp_image_pieces(n, im, w.f, (k, shown), look, None, w.hooks.reserve)
 }
 

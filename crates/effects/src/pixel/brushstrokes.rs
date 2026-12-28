@@ -78,8 +78,8 @@ pub(super) const TONE_SOFTNESS: f64 = 1.0;
 /// between pixels add to a filter's reach.
 pub(super) const MARGIN: f64 = 1.0;
 
-/// How far (document units) strokes `len` long reach: half their length, their random shift, the
-/// softening between their samples and the pixels a sample is taken between.
+/// How far (document units) strokes `len` long reach: half their length, their random shift,
+/// three times the upper bound on the prefilter sigma, and a margin for interpolation.
 pub(super) fn stroke_reach(len: f64) -> f64 {
     let len = if len.is_finite() { len.max(0.0) } else { 0.0 };
     (0.5 + JITTER + 1.5 / (MAX_SAMPLES - 1) as f64) * len + MARGIN
@@ -154,8 +154,14 @@ pub(super) fn spray_reach(radius: f64) -> f64 {
     along.hypot(across) + CELL
 }
 
-/// The object's colours averaged along strokes `len` long: [`MAX_SAMPLES`] at most, the object
-/// softened first when they lie more than a pixel apart.
+/// Returns the prefilter's standard deviation in pixels for samples `gap` pixels apart.
+/// It is zero through one pixel and approaches half the gap as the gap grows.
+pub(super) fn smear_prefilter_sigma(gap: f64) -> f64 {
+    if gap > 1.0 { 0.5 * (gap - 1.0).sqrt() * (gap + 1.0).sqrt() } else { 0.0 }
+}
+
+/// The object's colors averaged along strokes `len` long using up to [`MAX_SAMPLES`] samples.
+/// The prefilter starts at zero when samples are one pixel apart and grows with their spacing.
 pub(super) struct Smear<'a> {
     /// Premultiplied colours (0..1).
     src: Vec<[f32; 4]>,
@@ -174,7 +180,7 @@ impl<'a> Smear<'a> {
         let gap = if n > 1 { span / (n - 1) as f64 } else { 0.0 };
         let src = if gap > 1.0 {
             let mut wide = to16(px);
-            gaussian(&mut wide, w, 0.5 * gap);
+            gaussian(&mut wide, w, smear_prefilter_sigma(gap));
             wide.iter().map(|p| p.map(|v| f32::from(v) / 65535.0)).collect()
         } else {
             // Match to16 followed by normalization, without the intermediate raster.
