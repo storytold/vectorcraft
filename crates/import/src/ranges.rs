@@ -28,6 +28,9 @@ impl<'a> Ranges<'a> {
 
     fn fill(&self, offset: u64, out: &mut [u8]) -> Result<(), SourceError> {
         cancel::check()?;
+        if offset.checked_add(out.len() as u64).is_none_or(|end| end > self.source.len()) {
+            return Err(SourceError::Io(io::ErrorKind::UnexpectedEof.into()));
+        }
         Ok(self.source.reader(offset).read_exact(out)?)
     }
 }
@@ -39,9 +42,13 @@ impl ByteSource for Ranges<'_> {
 
     fn read_at(&self, offset: u64, out: &mut [u8]) -> io::Result<()> {
         self.fill(offset, out).map_err(|e| {
+            let kind = match &e {
+                SourceError::Io(error) => error.kind(),
+                _ => io::ErrorKind::Other,
+            };
             let message = e.to_string();
             self.failed.lock().unwrap_or_else(PoisonError::into_inner).get_or_insert(e);
-            io::Error::other(message)
+            io::Error::new(kind, message)
         })
     }
 }
@@ -60,8 +67,11 @@ mod tests {
         assert_eq!(&out, b"cde");
         ranges.check().unwrap();
 
-        ranges.read_at(4, &mut out).unwrap_err();
-        assert!(matches!(ranges.check(), Err(SourceError::Io(e)) if e.kind() == io::ErrorKind::UnexpectedEof));
+        for (offset, out) in [(4, out.as_mut_slice()), (7, &mut [][..])] {
+            let error = ranges.read_at(offset, out).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+            assert!(matches!(ranges.check(), Err(SourceError::Io(e)) if e.kind() == io::ErrorKind::UnexpectedEof));
+        }
 
         let token = CancelToken::new();
         token.cancel();

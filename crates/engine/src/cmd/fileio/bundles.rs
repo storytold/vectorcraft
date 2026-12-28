@@ -16,11 +16,12 @@ pub(super) fn read_affinity(file: Source<'_>, reading: &Reading<'_>) -> Result<R
     Ok(Read { inks, preview_only: read.preview_only, ..Read::of(read.doc, read.warnings) })
 }
 
-/// Reads a `.pcraft` document as its full-size image, its layers combined, or its preview with a note
-/// that says so.
+/// Reads a `.pcraft` document as its full-size image, combined layers, or preview.
+/// Adds a warning when the selected preview and canvas differ in size.
 pub(super) fn read_pcraft(file: Source<'_>, reading: &Reading<'_>) -> Result<Read> {
     let (mut img, untagged_rgb) = pcraftread::image_of(file)?;
-    // The image of an RGB document that names a profile is not asked about.
+    // A profile named in the manifest suppresses the missing-profile prompt.
+    // An embedded image profile can still trigger a mismatch prompt.
     reading.stores_rgb.set(Some(untagged_rgb));
     reading.icc_left_out.set(img.icc_left_out);
     img.blob = crate::cmd::links::readable_and_kept(img.blob, true, false)?;

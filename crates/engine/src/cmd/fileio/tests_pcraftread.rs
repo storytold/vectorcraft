@@ -230,34 +230,57 @@ fn a_bundle_with_a_second_end_record_in_its_comment_is_combined() {
     assert_eq!(pixels.width(), 300);
 }
 
-/// The full-size image of a bundle on disk opens with only the parts that it uses read, and File ›
-/// Open is told that the RGB document names no profile.
+/// A bundle on disk opens as its full-size image, its combined layers or its preview without being
+/// read whole, and File › Open is told that an RGB document names no profile.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn a_bundle_on_disk_opens_without_being_read_whole() {
     use super::imagepolicy::ImageProfile;
     use super::reader::{OpenFile, Source};
-    let mut b = Bundle::new(vec![plain([255, 0, 0, 255], 1.0)]);
-    b.full = Some(Some(png(300, 200, [0, 200, 0, 255])));
-    // The preview is larger than what is read of a file to find its format.
-    b.preview = Some(Some(vec![7; 1 << 20]));
-    for (icc, missing) in [("null", true), (r#""profile.icc""#, false)] {
-        b.icc = icc;
-        let bytes = b.bytes();
-        let dir = vectorcraft_testkit::TempDir::new("pcraft-parts");
-        let path = dir.join("art.pcraft");
-        std::fs::write(&path, &bytes).unwrap();
-        let name = path.to_string_lossy();
+    let dir = vectorcraft_testkit::TempDir::new("pcraft-parts");
+    let path = dir.join("art.pcraft");
+    let layers = vec![plain([255, 0, 0, 255], 1.0)];
+    let mut full = Bundle::new(layers.clone());
+    full.full = Some(Some(png(300, 200, [0, 200, 0, 255])));
+    // The preview is larger than what is read of a file to find its format, and it is no image.
+    full.preview = Some(Some(vec![7; 1 << 20]));
+    let mut tagged = Bundle::new(layers.clone());
+    tagged.full = full.full.clone();
+    tagged.icc = r#""profile.icc""#;
+    let combined = Bundle::new(layers);
+    let preview = Bundle::new(vec![layer(true, "Multiply", 1.0, &raster(&rgba8([255, 0, 0, 255])), "")]);
+    for (bundle, pixel, width, warned, missing) in [
+        (full, [0, 200, 0, 255], 300, false, true),
+        (tagged, [0, 200, 0, 255], 300, false, false),
+        (combined, [255, 0, 0, 255], 300, false, true),
+        (preview, [9, 9, 9, 255], 30, true, true),
+    ] {
+        std::fs::write(&path, bundle.bytes()).unwrap();
         let file = OpenFile::open(&path).unwrap();
-        let options = super::pdfimport::LoadOptions::default();
-        let read = super::load::load_source_with(&name, Source::File(&file), &options).unwrap();
-        assert!(!file.is_held_whole(), "{icc}");
-        let whole = super::load::load_with(&name, &bytes, &options).unwrap();
-        assert_eq!(serde_json::to_value(&read.doc).unwrap(), serde_json::to_value(&whole.doc).unwrap(), "{icc}");
-        assert_eq!((&read.warnings, read.preview_only), (&whole.warnings, false), "{icc}");
-        assert_eq!(read.doc.images.len(), 1, "{icc}");
-        assert_eq!(matches!(read.image_profile, Some(ImageProfile::Missing(vectorcraft_doc::ColorMode::Rgb))), missing, "{icc}");
+        let read = super::load::load_source_with("art.pcraft", Source::File(&file), &LoadOptions::default()).unwrap();
+        let blob = read.doc.images.values().next().unwrap();
+        let pixels = image::load_from_memory(&blob.bytes).unwrap().to_rgba8();
+        let missing_profile = matches!(read.image_profile, Some(ImageProfile::Missing(vectorcraft_doc::ColorMode::Rgb)));
+        assert_eq!(
+            (!file.is_held_whole(), pixels.get_pixel(5, 5).0, pixels.width(), !read.warnings.is_empty(), missing_profile),
+            (true, pixel, width, warned, missing)
+        );
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn reading_a_bundle_with_a_truncated_source_reports_the_change() {
+    use super::reader::{OpenFile, Source};
+    use vectorcraft_doc::source::SourceError;
+
+    let dir = vectorcraft_testkit::TempDir::new("pcraft-truncated");
+    let path = dir.join("art.pcraft");
+    std::fs::write(&path, Bundle::new(vec![plain([255, 0, 0, 255], 1.0)]).bytes()).unwrap();
+    let file = OpenFile::open(&path).unwrap();
+    std::fs::File::options().write(true).open(&path).unwrap().set_len(0).unwrap();
+    let read = super::pcraftread::image_of(Source::File(&file));
+    assert_eq!(read.err().unwrap().to_string(), SourceError::Changed.to_string());
 }
 
 /// A bundle on disk that can't be opened says why, and one whose read is canceled is a cancel.
