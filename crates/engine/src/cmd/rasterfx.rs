@@ -1160,18 +1160,22 @@ fn places(map: Affine) -> bool {
     det.is_finite() && det.abs() > 1e-12
 }
 
-/// The blending mode of the one fill or stroke that path or compound path `n` paints, which the image
-/// of that fill or stroke takes: rendered alone, over nothing, it can't blend with the art below. `None`
-/// for a mode of Normal, for an object that blends or isolates itself or has raster effects around its
-/// fills and strokes, and with shadows and outer glows, which have modes of their own.
+/// The blend mode that an image of a path or compound path inherits from its single painted fill or
+/// stroke. The object must use Normal blending without isolation or object-level raster effects.
+/// A fill or stroke in Normal returns `None`, as does one with a shadow or outer glow that draws
+/// beside its pixels. A later pixel-changing effect on the same fill or stroke absorbs that shadow
+/// or glow into the image.
 pub(crate) fn row_blend(n: &Node) -> Option<BlendMode> {
     let alone = matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
         && n.blend == BlendMode::Normal
         && !n.isolate
-        && effects::raster_effects(&n.appearance.effects).is_empty()
-        && !raster_fx(n).iter().any(RasterFx::is_below);
+        && effects::raster_effects(&n.appearance.effects).is_empty();
     let mut painted = n.appearance.items.iter().filter(|i| effects::paints(i));
     let item = painted.next().filter(|_| alone && painted.next().is_none())?;
+    let fx = effects::raster_effects(item.effects());
+    if effects::beside_pixels(&fx).iter().any(RasterFx::is_below) {
+        return None;
+    }
     Some(item.blend()).filter(|blend| *blend != BlendMode::Normal)
 }
 
@@ -1352,12 +1356,14 @@ pub(crate) fn loses_blend(n: &Node) -> bool {
 }
 
 /// [`loses_blend`] for an image of `n` that takes the blend mode of its one fill or stroke
-/// ([`row_blend`]): that mode is not lost, and what other effects paint with modes of their own is.
+/// ([`row_blend`]). The image keeps that mode. Shadows and glows drawn beside the pixels can lose
+/// their separate blending.
 pub(crate) fn image_loses_blend(n: &Node) -> bool {
     if row_blend(n).is_none() {
         return loses_blend(n);
     }
-    effects::pixels_blend(n) != BlendMode::Normal || mixes_blends(n) || loses_inner_glow(n)
+    let beside = |i: &AppearanceItem| effects::beside_pixels(&effects::raster_effects(i.effects())).iter().any(effects::paints_with_mode);
+    effects::pixels_blend(n) != BlendMode::Normal || n.appearance.items.iter().filter(|i| effects::paints(i)).any(beside) || loses_inner_glow(n)
 }
 
 /// Does shadow or outer glow `fx` paint with a blend mode?
@@ -1370,7 +1376,7 @@ fn loses_row_or_shadow_blend(n: &Node) -> bool {
     if effects::pixels_blend(n) != BlendMode::Normal {
         return true;
     }
-    let shadows = |effects: &[Effect]| effects::raster_effects(effects).iter().any(blends_below);
+    let shadows = |effects: &[Effect]| effects::beside_pixels(&effects::raster_effects(effects)).iter().any(blends_below);
     let row_blends = |i: &AppearanceItem| effects::paints(i) && (i.blend() != BlendMode::Normal || shadows(i.effects()));
     let rows = || row_blends_reach_backdrop(n) && n.appearance.items.iter().any(row_blends);
     !n.isolate && (shadows(&n.appearance.effects) || rows())
@@ -1383,20 +1389,23 @@ fn loses_inner_glow(n: &Node) -> bool {
 /// Does an Inner Glow with a blend mode, of `n` or of a fill or stroke of it, blend with the art under
 /// what it paints on, through translucent paint?
 fn inner_glow_blends(n: &Node) -> bool {
-    let blends = |fx: &RasterFx| matches!(fx, RasterFx::InnerGlow { mode, opacity, .. } if *mode != BlendMode::Normal && *opacity > 0.0);
+    let mode_glow = |fx: &RasterFx| matches!(fx, RasterFx::InnerGlow { mode, opacity, .. } if *mode != BlendMode::Normal && *opacity > 0.0);
+    let blends = |fx: &[RasterFx]| effects::beside_pixels(fx).iter().any(mode_glow);
     let see_through = |paint: &Paint| matches!(paint, Paint::Pattern { .. }) || effects::opaque_paint(paint).1.is_some();
     let translucent = |i: &AppearanceItem| i.opacity() < 1.0 || see_through(i.paint());
     // A positive blur or Feather radius leaves the fill or stroke translucent along its edges.
     let soft_edges =
         |fx: &[RasterFx]| fx.iter().any(|fx| matches!(fx, RasterFx::GaussianBlur { radius, .. } | RasterFx::Feather { radius } if *radius > 0.0));
-    if matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Text(_))
-        && effects::raster_effects(&n.appearance.effects).iter().any(blends)
-    {
-        // An opaque fill with hard edges covers all that the glow paints on, and a stroke does not.
-        let covers_glow = |i: &AppearanceItem| i.is_fill() && !translucent(i) && !soft_edges(&effects::raster_effects(i.effects()));
+    let own = effects::raster_effects(&n.appearance.effects);
+    if matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Text(_)) && blends(&own) {
+        let soft = effects::inner_glow_over_soft_paint(&own);
+        // An opaque fill with hard edges covers all that the glow paints on, unless an effect of the
+        // object changed them, and a stroke does not.
+        let covers_glow = |i: &AppearanceItem| !soft && i.is_fill() && !translucent(i) && !soft_edges(&effects::raster_effects(i.effects()));
         let mut rows = n.appearance.items.iter().filter(|i| effects::paints(i)).peekable();
         // Type without fills and strokes of its own has those of its characters.
-        let characters = matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| !r.style.fill.is_none() && see_through(&r.style.fill)));
+        let shows = |fill: &Paint| !fill.is_none() && (soft || see_through(fill));
+        let characters = matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| shows(&r.style.fill)));
         if (characters || rows.peek().is_some()) && !rows.any(covers_glow) {
             return true;
         }
@@ -1404,7 +1413,7 @@ fn inner_glow_blends(n: &Node) -> bool {
     draws_rows_directly(n)
         && n.appearance.items.iter().any(|i| {
             let fx = effects::raster_effects(i.effects());
-            effects::paints(i) && fx.iter().any(blends) && (translucent(i) || soft_edges(&fx))
+            effects::paints(i) && blends(&fx) && (translucent(i) || effects::inner_glow_over_soft_paint(&fx))
         })
 }
 
@@ -1462,16 +1471,17 @@ pub(crate) fn splits_for_blends(n: &Node) -> bool {
         }
 }
 
-/// Does one image hold a fill or stroke of `n` with a shadow or glow of its own, where the canvas
-/// blends one of the two with the art under them: the fill or stroke by its blend mode, or its shadow
-/// or outer glow? The image has one blend mode for both. Effects that paint only below have an image
-/// of their own.
+/// An image of a fill or stroke of `n` has one blend mode for the paint and its effects.
+/// The canvas can blend the paint separately even when a pixel effect takes an earlier shadow or
+/// glow into its pixels. Only shadows and glows after the last pixel effect blend with the backdrop
+/// on their own. Effects that paint only below have an image of their own.
 fn mixes_blends(n: &Node) -> bool {
     n.appearance.items.iter().filter(|i| effects::paints(i)).any(|i| {
         let mut fx = effects::raster_effects(i.effects());
         fx.retain(|fx| fx.mode().is_none() || effects::paints_with_mode(fx));
         let blended = i.blend() != BlendMode::Normal;
-        !fx.iter().all(RasterFx::is_below) && fx.iter().any(|fx| blends_below(fx) || (blended && fx.mode().is_some()))
+        !fx.iter().all(RasterFx::is_below)
+            && (effects::beside_pixels(&fx).iter().any(blends_below) || (blended && fx.iter().any(|fx| fx.mode().is_some())))
     })
 }
 
@@ -2503,6 +2513,43 @@ mod tests {
     use crate::Session;
 
     include!("../tests/support/cmd/rasterfx/tests.rs");
+
+    /// A fill can have its own blend mode when a blur takes its shadow into its pixels.
+    #[test]
+    fn a_blurred_shadow_mixes_blends_with_a_multiply_fill() {
+        use craft_geom::{Rect, shapes};
+        use vectorcraft_color::BlendMode;
+        use vectorcraft_doc::{Appearance, Effect, Node, NodeId};
+
+        let mut n = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+        let fill = n.appearance.fill_mut().unwrap();
+        fill.effects = vec![
+            Effect { id: "stylize.dropShadow".into(), params: json!({"mode": "multiply", "opacity": 75}), visible: true },
+            Effect { id: "blur.gaussian".into(), params: json!({"radius": 2}), visible: true },
+        ];
+        fill.blend = BlendMode::Multiply;
+        assert!(super::mixes_blends(&n));
+        n.appearance.fill_mut().unwrap().blend = BlendMode::Normal;
+        assert!(!super::mixes_blends(&n));
+    }
+
+    #[test]
+    fn a_multiply_fill_passes_its_blend_to_an_image_when_its_shadow_is_blurred() {
+        use craft_geom::{Rect, shapes};
+        use vectorcraft_color::BlendMode;
+        use vectorcraft_doc::{Appearance, Effect, Node, NodeId};
+
+        let mut n = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+        let fill = n.appearance.fill_mut().unwrap();
+        fill.blend = BlendMode::Multiply;
+        fill.effects = vec![
+            Effect { id: "stylize.dropShadow".into(), params: json!({"mode": "normal", "opacity": 75}), visible: true },
+            Effect { id: "blur.gaussian".into(), params: json!({"radius": 2}), visible: true },
+        ];
+        assert_eq!(super::row_blend(&n), Some(BlendMode::Multiply));
+        n.appearance.fill_mut().unwrap().effects.reverse();
+        assert_eq!(super::row_blend(&n), None);
+    }
 
     /// An export says that Repeaters are not distorted when baking took placed files into other art as
     /// the files have them, which no writer sees. One such warning is enough.
