@@ -33,6 +33,8 @@
 //! - Document settings: Document Raster Effects Settings from the `/Document` dictionary's
 //!   `AI Auto Rasterize`; the author from the header's `%%For`; swatches for the custom colors of
 //!   `%%CMYKCustomColor` and `%%RGBCustomColor` that the document has none of.
+//! - Color profile: the ICC profile the `/Document` dictionary holds for the document's color mode,
+//!   read by [`profile`].
 //! - Variables: the variable library, XML nodes of the `/Document` dictionary: its variables, data
 //!   sets, active data set and lock, without bindings; a note gives how many entries were left out
 //!   ([`VariableRead`]).
@@ -186,6 +188,7 @@ mod on_path;
 mod ops;
 mod perspective;
 mod placed_pdf;
+mod profile;
 mod raster;
 mod trace;
 mod types;
@@ -963,6 +966,8 @@ struct Reader<'a> {
     perspective: perspective::Perspective,
     /// The Asset Export collection of the `/Document` dictionary and the ids of the objects.
     assets: assets::Assets,
+    /// The ICC profile of the `/Document` dictionary.
+    profile: profile::ProfileRead<'a>,
     gradients: HashMap<String, Gradient>,
     /// The names the gradients and patterns get in the document, by their names in the file.
     global_names: ShownNames,
@@ -1617,6 +1622,7 @@ impl<'a> Reader<'a> {
             placeholder_images: vec![],
             perspective: perspective::Perspective::default(),
             assets: assets::Assets::default(),
+            profile: profile::ProfileRead::default(),
             gradients: HashMap::new(),
             global_names: ShownNames::default(),
             gradient_def: None,
