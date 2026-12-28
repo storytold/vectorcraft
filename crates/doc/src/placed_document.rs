@@ -1328,9 +1328,10 @@ impl Document {
         self.editable_read = None;
     }
 
-    /// Whether this document keeps other parsed files or their expanded artwork alive.
-    pub fn retains_placed_art(&self) -> bool {
-        !self.prepared_placed.is_empty()
+    /// Whether this document keeps art outside what `retained_bytes` counts for a placed proof.
+    pub fn retains_unmeasured_proof_art(&self) -> bool {
+        !self.kept_inline_sizes.is_empty()
+            || !self.prepared_placed.is_empty()
             || !self.placed_reads.files.is_empty()
             || !self.placed_reads.baked.is_empty()
             || !self.placed_reads.named.is_empty()

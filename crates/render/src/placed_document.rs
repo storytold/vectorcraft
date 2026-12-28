@@ -2087,7 +2087,7 @@ impl Renderer {
     fn composite_placed_proof(&mut self, read: &Arc<ReadDocument>, opts: &RenderOptions) -> Option<Arc<Document>> {
         let key = Arc::as_ptr(read) as usize;
         let weak = Arc::downgrade(read);
-        if let Some(kept) = self.oversized_placed_composite_proof.as_ref().filter(|kept| Weak::ptr_eq(&kept.read, &weak)) {
+        if let Some(kept) = self.frame_placed_composite_proof.as_ref().filter(|kept| Weak::ptr_eq(&kept.read, &weak)) {
             return kept.doc.clone();
         }
         if let Some(kept) = self.placed_composite_proof.get_if(&key, self.stamp, |kept| Weak::ptr_eq(&kept.read, &weak)) {
@@ -2104,9 +2104,8 @@ impl Renderer {
         // A weak reference keeps the read's allocation, even after its contents have been dropped.
         let overhead = size_of::<ReadDocument>() + size_of::<CompositeProof>() + size_of::<usize>();
         let bytes = doc.as_ref().map_or(Some(overhead), |doc| {
-            // The document size estimate does not follow prepared or mounted reads. Retain a
-            // proof that carries them only for this frame, as with any proof above the budget.
-            if doc.retains_placed_art() {
+            // The estimate cannot follow every document kept by the proof.
+            if doc.retains_unmeasured_proof_art() {
                 return None;
             }
             let mut empty = Document::new(1.0, 1.0);
@@ -2121,12 +2120,13 @@ impl Renderer {
                     .fold(overhead.saturating_add(doc.retained_bytes(&empty)), usize::saturating_add),
             )
         });
-        let kept = CompositeProof { read: weak, doc: doc.clone() };
-        if let Some(bytes) = bytes.filter(|&bytes| bytes <= crate::lru::PLACED_COMPOSITE_PROOF_BUDGET) {
-            self.placed_composite_proof.insert(key, kept, bytes, self.stamp);
-        } else {
-            self.oversized_placed_composite_proof = Some(kept);
+        if let Some(bytes) = bytes.filter(|&bytes| bytes <= crate::lru::PLACED_COMPOSITE_PROOF_BUDGET)
+            && self.placed_composite_proof.insert(key, CompositeProof { read: weak.clone(), doc: doc.clone() }, bytes, self.stamp)
+        {
+            return doc;
         }
+        // Keep at most one proof outside the byte budget, even when this frame fills the cache.
+        self.frame_placed_composite_proof = Some(CompositeProof { read: weak, doc: doc.clone() });
         doc
     }
 
