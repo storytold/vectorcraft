@@ -86,25 +86,57 @@ fn seg_dist(p: Point, a: Point, b: Point) -> f64 {
 /// pixels), and short enough that the pieces of one segment stay within a few million.
 const MAX_SEGMENT: f64 = 1.0e6;
 
+/// Clip unusually long comparison edges to the measured square before subdividing them.
+fn clip_to_image(a: Point, b: Point, size: f64) -> Option<(Point, Point)> {
+    let (mut lo, mut hi) = (0.0f64, 1.0f64);
+    for (start, end) in [(a.x, b.x), (a.y, b.y)] {
+        if start == end {
+            if !(0.0..=size).contains(&start) {
+                return None;
+            }
+            continue;
+        }
+        let (t, u) = (-start / (end - start), (size - start) / (end - start));
+        lo = lo.max(t.min(u));
+        hi = hi.min(t.max(u));
+    }
+    (lo < hi).then(|| (a.lerp(b, lo), a.lerp(b, hi)))
+}
+
+#[test]
+fn a_long_edge_is_measured_across_the_image() {
+    let mut path = BezPath::new();
+    path.move_to((-500001.0, 128.0));
+    path.line_to((500001.0, 128.0));
+    let outline = Outline::new([&path], 256, false);
+    assert!(outline.dist(Point::new(128.0, 128.0)) < 1e-6);
+    assert!(outline.segs.len() < 1100);
+}
+
 impl Outline {
-    /// The outlines of `paths`, cut into pieces at most half a pixel long. With `inside`, pieces
+    /// The outlines of `paths`, cut into pieces at most half a pixel long. With `skip_frame`, pieces
     /// within a pixel of the edge of an image that size are left out (the background's frame).
-    pub fn new<'a>(paths: impl IntoIterator<Item = &'a BezPath>, inside: Option<f64>) -> Self {
+    pub fn new<'a>(paths: impl IntoIterator<Item = &'a BezPath>, size: u32, skip_frame: bool) -> Self {
         let mut out = Self { segs: vec![], grid: HashMap::new() };
         for path in paths {
             for line in polylines(path, 0.02) {
                 for i in 0..line.len() {
                     let (a, b) = (line[i], line[(i + 1) % line.len()]);
-                    // A segment of a comparison file that is not finite, or that starts and ends far
-                    // outside the measured image, adds nothing to measure and is not subdivided.
-                    if !(a.is_finite() && b.is_finite()) || a.distance(b) > MAX_SEGMENT {
+                    if !(a.is_finite() && b.is_finite()) {
                         continue;
                     }
+                    let (a, b) = if a.distance(b) > MAX_SEGMENT {
+                        let Some(clipped) = clip_to_image(a, b, f64::from(size)) else { continue };
+                        clipped
+                    } else {
+                        (a, b)
+                    };
                     let n = (a.distance(b) / 0.5).ceil().max(1.0) as usize;
                     for k in 0..n {
                         let (p, q) = (a.lerp(b, k as f64 / n as f64), a.lerp(b, (k + 1) as f64 / n as f64));
                         let m = p.midpoint(q);
-                        if inside.is_some_and(|s| m.x < 1.0 || m.y < 1.0 || m.x > s - 1.0 || m.y > s - 1.0) || p == q {
+                        let s = f64::from(size);
+                        if (skip_frame && (m.x < 1.0 || m.y < 1.0 || m.x > s - 1.0 || m.y > s - 1.0)) || p == q {
                             continue;
                         }
                         out.grid.entry(cell(m)).or_default().push(out.segs.len() as u32);
@@ -292,13 +324,15 @@ pub fn measure(input: &Input, variant: Variant, size: u32, src: &Raster, params:
     let mut false_shapes = if params.shapes { 0.0 } else { nan };
     if !matches!(input.class, Class::Tone | Class::Ramp) {
         let truth_shapes = input.scaled(size);
-        let truth = Outline::new(truth_shapes.iter().map(|(p, _)| p), None);
-        let traced = Outline::new(shapes.iter().map(|(p, _)| p), Some(f64::from(size)));
+        let truth = Outline::new(truth_shapes.iter().map(|(p, _)| p), size, false);
+        let traced = Outline::new(shapes.iter().map(|(p, _)| p), size, true);
         (geo_mean, geo_max) = traced.distance_to(&truth);
         // Shapes that are not the art's: a path made a shape that strays more than 0.6 px from it.
-        false_shapes =
-            res.paths.iter().filter(|tp| tp.shape.is_some() && Outline::new([&tp.path.to_bezpath()], None).distance_to(&truth).1 > 0.6).count()
-                as f64;
+        false_shapes = res
+            .paths
+            .iter()
+            .filter(|tp| tp.shape.is_some() && Outline::new([&tp.path.to_bezpath()], size, false).distance_to(&truth).1 > 0.6)
+            .count() as f64;
         miss_max = truth.distance_to(&traced).1;
 
         let true_corners = input.scaled_corners(size);
@@ -362,7 +396,7 @@ pub fn measure(input: &Input, variant: Variant, size: u32, src: &Raster, params:
     if !truth.is_empty() && !stroked.is_empty() {
         let (mut off, mut samples, mut width) = (0.0, 0.0, 0.0);
         for tp in &stroked {
-            let line = Outline::new([&tp.path.to_bezpath()], None);
+            let line = Outline::new([&tp.path.to_bezpath()], size, false);
             let Some(middle) = line.segs.get(line.segs.len() / 2).map(|s| s.0.midpoint(s.1)) else { continue };
             let Some((a, b, w)) = truth.iter().copied().min_by(|p, q| seg_dist(middle, p.0, p.1).total_cmp(&seg_dist(middle, q.0, q.1))) else {
                 continue;
@@ -386,9 +420,10 @@ pub fn measure(input: &Input, variant: Variant, size: u32, src: &Raster, params:
     let plain = input.scaled_plain(size);
     let mut shapes_found = nan;
     if !plain.is_empty() {
-        let made: Vec<Outline> = res.paths.iter().filter(|tp| tp.shape.is_some()).map(|tp| Outline::new([&tp.path.to_bezpath()], None)).collect();
+        let made: Vec<Outline> =
+            res.paths.iter().filter(|tp| tp.shape.is_some()).map(|tp| Outline::new([&tp.path.to_bezpath()], size, false)).collect();
         let found = plain.iter().filter(|p| {
-            let truth = Outline::new([*p], None);
+            let truth = Outline::new([*p], size, false);
             made.iter().any(|m| m.distance_to(&truth).1 <= 0.6 && truth.distance_to(m).1 <= 0.6)
         });
         shapes_found = 100.0 * found.count() as f64 / plain.len() as f64;

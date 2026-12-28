@@ -286,33 +286,13 @@ impl Layers<'_> {
     /// Whether the pixels inside `l` (a loop along pixel edges) all have one label.
     fn one_colour_within(&self, l: &Loop) -> bool {
         let mut first = None;
-        let (y0, y1) = l.pts.iter().fold((i32::MAX, i32::MIN), |m, p| (m.0.min(p.1), m.1.max(p.1)));
-        // The loop's upright edges that pass each row of pixels, filed under the rows they pass in
-        // one walk round the loop: a row is not searched for its edges among all of the loop's.
-        let mut rows: Vec<Vec<i32>> = vec![Vec::new(); usize::try_from(y1.saturating_sub(y0)).unwrap_or(0)];
-        for (a, b) in l.pts.iter().zip(l.pts.iter().cycle().skip(1)).filter(|(a, b)| a.0 == b.0) {
-            for y in a.1.min(b.1)..a.1.max(b.1) {
-                if let Some(row) = usize::try_from(y - y0).ok().and_then(|k| rows.get_mut(k)) {
-                    row.push(a.0);
-                }
-            }
+        if l.pts.iter().any(|&(x, y)| x < 0 || y < 0 || x as usize > self.w || y as usize > self.h) {
+            return false;
         }
-        for (y, mut xs) in (y0..y1).zip(rows) {
-            // Left to right: the pixels between the first and the second are inside, and so on.
-            xs.sort_unstable();
-            for pair in xs.as_chunks::<2>().0 {
-                for x in pair[0]..pair[1] {
-                    let label = usize::try_from(y)
-                        .ok()
-                        .zip(usize::try_from(x).ok())
-                        .and_then(|(y, x)| self.q.labels.get(y * self.w + x).copied().filter(|_| x < self.w));
-                    if label.is_none() || *first.get_or_insert(label) != label {
-                        return false;
-                    }
-                }
-            }
-        }
-        first.is_some()
+        pixels_inside([l], |x, y| {
+            let Some(&label) = self.q.labels.get(y * self.w + x) else { return false };
+            *first.get_or_insert(label) == label
+        }) && first.is_some()
     }
 
     /// Shapes, Abutting: the shape the outline `sp` (fitted from the loop `l`, `hard` as that
@@ -704,7 +684,7 @@ impl Layers<'_> {
     }
 
     /// Overlapping with Fills (and without Create Strokes): the stacked layers of `layers` (`(rank, palette entry)`,
-    /// bottom up), with each shape filled whole. `largest` is the largest of the layers' boxes, in pixels.
+    /// bottom up), with each shape filled whole. `largest` is the area of the box enclosing all the colors, in pixels.
     ///
     /// A layer's shape covers the colors above it in its area, so a part of other colors that it encloses is a hole in
     /// it, and every layer whose shape encloses that part would otherwise have its own copy of the same outline.
