@@ -1000,9 +1000,9 @@ fn rect(v: &Value) -> Option<Rect> {
 /// whose settings can't be used is an error, where a file's opens as a plain group. The JSON holds
 /// each clip's clipping path first, as `document.node` gives it; it goes back on top, marked.
 fn parse_node(json: Value, key: &str) -> Result<Node> {
-    let (node, unusable) = vectorcraft_doc::mockup::counting_unusable(|| Node::from_value(json));
+    let (node, lost) = vectorcraft_doc::lost::counting(|| Node::from_value(json));
     let mut node = node.map_err(|e| bad(CMD, format!("{key}: {e}")))?;
-    if unusable > 0 {
+    if lost.mockups > 0 {
         return Err(bad(CMD, format!("{key}: the settings of a Mockup can't be used")));
     }
     node.keep_values_in_range();

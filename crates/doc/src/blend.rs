@@ -13325,12 +13325,19 @@ mod tests {
         assert_eq!(spec.matches.len(), 2);
         let mut json = serde_json::to_value(&spec).unwrap();
         json["matches"][1]["contours"][0]["start"] = serde_json::json!("x");
-        let read = serde_json::from_value::<BlendSpec>(json).unwrap();
-        assert_eq!(read.matches, spec.matches[..1]);
+        // Each blend that loses matches is counted.
+        let read = |json| {
+            let (read, lost) = crate::lost::counting(|| serde_json::from_value::<BlendSpec>(json).unwrap());
+            (read.matches, lost.blends)
+        };
+        assert_eq!(read(json), (spec.matches[..1].to_vec(), 1));
 
         let mut json = serde_json::to_value(&spec).unwrap();
+        assert_eq!(read(json.clone()), (spec.matches, 0));
         json["matches"] = serde_json::json!({});
-        assert!(serde_json::from_value::<BlendSpec>(json).unwrap().matches.is_empty());
+        assert_eq!(read(json.clone()), (vec![], 1));
+        json["matches"] = serde_json::Value::Null;
+        assert_eq!(read(json), (vec![], 0));
     }
 
     #[test]

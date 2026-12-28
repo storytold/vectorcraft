@@ -633,11 +633,12 @@ egui keeps the nodes of an accessibility tree in a hash map and lists them in th
 
 ### Values, messages and frames a test loses
 
-The lint also fails on a hit of these three rules:
+The lint also fails on a hit of these four rules:
 
 - `dropped-parse`: a test collects parsed values with `filter_map(|t| t.parse().ok())` or `flat_map(|t| t.parse())`. A value that the code wrote wrong, such as `12pt`, is then not in the list, and the assertions about the rest pass. Leave out what is no value by what it is, then `unwrap` each parse: `d.split(' ').filter(|t| !t.is_empty()).map(|t| t.parse::<f64>().unwrap())`. The rule also reads `from_str`, `from_str_radix`, a `.parse().ok()?` inside the closure, and a function or closure of the file that is passed by name. It does not report `find_map`, or a parse with a value to use instead (`.ok().unwrap_or(0)`).
 - `message-borrow`: the message of an `assert_eq!` or `assert_ne!` borrows or locks a value that a compared operand still holds, as in `assert_eq!(lefts(&panel.app()), [10.0], "{}", panel.app().ui.status)`. When the values differ, the test panics with `RefCell already mutably borrowed` instead of its message, and with a `Mutex` it hangs. Bind the compared value to a local first, or let a helper take the panel and borrow the app itself. `assert!` drops the values of its condition before it writes the message, so it is not reported.
 - `dropped-frame`: `let _ = ctx.run_ui(…)` or `drop(ctx.run_ui(…))` throws away the output of an egui frame. egui panics when it drops texture changes that nobody applied, so the test fails as soon as the frame draws a new letter or image. End the call with `.textures_delta.clear()` or `.drop_without_applying_deltas()`.
+- `idle-frame`: a test draws the app with `tick` or `app_frame` and expects a `repaint_delay` of `Duration::MAX`, so no more frames. The app scans the system's fonts in the background and asks for a frame when the scan ends, so the test fails when that happens during the frame. Call `vectorcraft_text::FontDb::global().wait_for_installed()` before the first frame. The rule follows the functions of the same file. A wait inside an `if` still counts. It does not report a comparison that ends a loop, or a test that calls a function of another file with `settle` or `steady` in its name.
 
 ### Two borrows of one cell
 
@@ -788,6 +789,19 @@ To build for `wasm32-unknown-unknown`, a program must select a `getrandom` sourc
 The rule follows the locals of one function, also into the text of `format!("{now}")`. A parameter of a closure, a loop or a match arm hides a local of its name. A default is allowed for an `Option`, as in `getrandom::u64().map(Some).unwrap_or_default()`, because it gives no other value. The rule does not follow the time into another function or a field, does not read `Instant::now()`, and does not find an error that a `match` or an `if` drops. When the value may repeat, write `// test-lint: allow random-source <reason>` on the line above it.
 
 `shared-method` below reports `RandomState::new()` and `RandomState::default()`.
+
+### Paths written with `/`
+
+`path-slash` reads the code that ships. It reports `replace('\\', "/")` on the text of a path from `to_string_lossy`, `to_str` or `display`, in one expression or through one local. Only Windows writes `\` between the names of a path. On other systems it is a character of a file's name, and the changed text names another file. Replace it only where `cfg!(windows)`, as `with_slashes` in `crates/ui-dialogs/src/io/export.rs` does. The rule does not follow a path that a function gets as text.
+
+### Settings of a file that cannot be used
+
+A document opens without a value that this version cannot read, and a warning says what is missing. `vectorcraft_doc::lost` counts such values, and `vectorcraft_format::load_file` gives the warnings in `depth_notes`.
+
+- `lost-setting` reports a `.ok()` in a function of `crates/doc` whose parameters name a `Deserializer`, unless the function calls `lost::count`. Add a field to `Lost` for a new kind of value.
+- `dropped-notes` reports `vectorcraft_format::load(…)` in the commands of `crates/engine`, which gives the document without the notes. Use `load_file` and give its `depth_notes` on. The rule does not check what becomes of the notes.
+
+When nothing the user can see is lost, or another command warned already, write `// test-lint: allow <rule> <reason>` on the line above.
 
 ### Methods that code has to go through
 

@@ -178,6 +178,9 @@ struct Extra<L> {
     /// The hash of the bytes parsed from a User Defined file.
     file_hash: Option<[u8; 32]>,
     lib: Arc<L>,
+    /// What a User Defined file lost while it was read, for the commands that use its art. The reply
+    /// of the command that loaded another library had them.
+    notes: Vec<String>,
 }
 
 /// A kind of library that lives in files ([`Libraries`]).
@@ -185,15 +188,15 @@ pub trait LibraryFile: Sized {
     /// The extensions of its files (lower case).
     const EXTS: &'static [&'static str];
     /// Read the bytes of a library file whose name without the extension is `stem` (an unnamed
-    /// library's name).
-    fn read(bytes: &[u8], stem: &str) -> std::result::Result<Self, String>;
+    /// library's name), with notes about what of the file could not be used.
+    fn read(bytes: &[u8], stem: &str) -> std::result::Result<(Self, Vec<String>), String>;
     fn name(&self) -> &str;
 }
 
 impl LibraryFile for SwatchLibrary {
     const EXTS: &'static [&'static str] = LIBRARY_EXTS;
-    fn read(bytes: &[u8], stem: &str) -> std::result::Result<Self, String> {
-        palette_io::read_bytes(bytes, stem)
+    fn read(bytes: &[u8], stem: &str) -> std::result::Result<(Self, Vec<String>), String> {
+        palette_io::read_bytes(bytes, stem).map(|lib| (lib, vec![]))
     }
     fn name(&self) -> &str {
         &self.name
@@ -263,7 +266,7 @@ impl<L: LibraryFile> Libraries<L> {
     /// file is left remembered until it is back.
     pub fn rescan(&mut self) {
         let user_files = self.extra.extract_if(.., |entry| entry.info.category == "user");
-        let mut previous: HashMap<_, _> = user_files.filter_map(|entry| Some((entry.path?, (entry.file_hash?, entry.lib)))).collect();
+        let mut previous: HashMap<_, _> = user_files.filter_map(|entry| Some((entry.path?, (entry.file_hash?, entry.lib, entry.notes)))).collect();
         let Some(dir) = self.user_dir.clone() else { return };
         for path in library_files(&dir, L::EXTS) {
             let file = file_name(&path);
@@ -271,7 +274,7 @@ impl<L: LibraryFile> Libraries<L> {
             // A file with a parsed library is held whole only when its bytes are no longer the same.
             let read = || {
                 crate::file_access::unconfined(|| {
-                    let same = known.as_ref().map(|(hash, _)| *hash).filter(|hash| fileio::file_sha256(&path) == Some(*hash));
+                    let same = known.as_ref().map(|(hash, ..)| *hash).filter(|hash| fileio::file_sha256(&path) == Some(*hash));
                     if let Some(hash) = same {
                         return Some((hash, vec![]));
                     }
@@ -286,17 +289,23 @@ impl<L: LibraryFile> Libraries<L> {
             if self.saved_as.get(&id).is_some_and(|saved| saved.hash != hash) {
                 self.saved_as.remove(&id);
             }
-            let lib = match known {
-                Some((old_hash, lib)) if old_hash == hash => lib,
+            let (lib, notes) = match known {
+                Some((old_hash, lib, notes)) if old_hash == hash => (lib, notes),
                 _ => {
                     let parsed = || L::read(&bytes, stem(&file)).ok();
-                    let Some(lib) = crate::guard::catch_panic(parsed).ok().flatten() else { continue };
-                    Arc::new(lib)
+                    let Some((lib, notes)) = crate::guard::catch_panic(parsed).ok().flatten() else { continue };
+                    (Arc::new(lib), notes)
                 }
             };
             let info = LibraryInfo { id: format!("user/{file}"), name: library_tab_name(&file, lib.name()), category: "user" };
-            self.extra.push(Extra { info, path: Some(path), file_hash: Some(hash), lib });
+            self.extra.push(Extra { info, path: Some(path), file_hash: Some(hash), lib, notes });
         }
+    }
+
+    /// What the file of User Defined library `id` lost while it was read. The reply of the command
+    /// that adds art of the library warns with it.
+    pub(super) fn notes(&self, id: &str) -> &[String] {
+        self.extra.iter().find(|e| e.info.id == id).map_or(&[], |e| &e.notes)
     }
 
     /// The User Defined and loaded libraries, in menu order.
@@ -373,7 +382,7 @@ impl<L: LibraryFile> Libraries<L> {
             let fallback = |other: &str| library_file_name(other, ext).to_lowercase() != file.to_lowercase();
             // A format with no title reads its name from the file name, so a file a device name could
             // have made has no known owner until it is saved here.
-            let untitled = L::read(bytes, "\0").is_ok_and(|lib| lib.name() == "\0");
+            let untitled = L::read(bytes, "\0").is_ok_and(|(lib, _)| lib.name() == "\0");
             let owner = |e: &Extra<L>| match self.saved_as.get(&e.info.id.to_lowercase()) {
                 Some(saved) => Some(saved.name.clone()),
                 None if untitled && device_file_name(e.lib.name()) => None,
@@ -490,7 +499,7 @@ impl<L: LibraryFile> Libraries<L> {
         let info = LibraryInfo { id: format!("loaded/{}", path.unwrap_or(file)), name: library_tab_name(file, lib.name()), category: "loaded" };
         let lib = Arc::new(lib);
         self.extra.retain(|x| x.info.id != info.id);
-        self.extra.push(Extra { info: info.clone(), path: path.map(str::to_string), file_hash: None, lib: lib.clone() });
+        self.extra.push(Extra { info: info.clone(), path: path.map(str::to_string), file_hash: None, lib: lib.clone(), notes: vec![] });
         Ok((info, lib))
     }
 

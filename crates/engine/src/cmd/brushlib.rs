@@ -17,6 +17,7 @@ use vectorcraft_brush::{
     Variation,
 };
 use vectorcraft_color::{Color, Paint};
+use vectorcraft_doc::lost::counting;
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, FillLayer, ImageBlob, ImageObject, Node, NodeId, NodeKind, PatternDef, Symbol};
 
 use super::brushsym::{apply_brush, brush_stroke, brush_targets, roots};
@@ -73,7 +74,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Other Library…",
             ["Window", "Brush Libraries"],
             None,
-            "{path? | data?: file text | dataBase64?, name?: file name (default: the path's)} load the brushes of any document VectorCraft opens (see document.formats; one without brushes of its own has the default ones), a saved brush library included, for the library panel (Window → Brush Libraries lists it until the app quits; a file of the user library folder, or a file with the same bytes as one there, opens as that User Defined library) → {library: id, name, count, warnings: [the document's import notes, those of what was left out first; path finds the files an SVG, DXF or DWG links to]}",
+            "{path? | data?: file text | dataBase64?, name?: file name (default: the path's)} load the brushes of any document VectorCraft opens (see document.formats; one without brushes of its own has the default ones), a saved brush library included, for the library panel (Window → Brush Libraries lists it until the app quits; a file of the user library folder, or a file with the same bytes as one there, opens as that User Defined library) → {library: id, name, count, warnings: [import notes for the document and brush art, those of what was left out first; path finds the files an SVG, DXF or DWG links to]}",
             always,
             load
         ),
@@ -109,7 +110,21 @@ impl BrushLibrary {
     /// Document `src`'s brushes `names` (empty: all of them, in panel order) as a library named
     /// `name`: the brushes and every resource their art uses.
     pub fn from_document(src: &Document, names: &[String], name: String) -> std::result::Result<Self, String> {
-        let all = brush::library(src);
+        Self::from_brushes(src, names, name, brush::library(src))
+    }
+
+    /// Read all the brushes and add any new loss notes to the document's notes.
+    fn read_document(src: &Document, name: String, notes: &mut Vec<String>) -> std::result::Result<Self, String> {
+        let (all, lost) = counting(|| brush::library(src));
+        for note in lost.notes() {
+            if !notes.contains(&note) {
+                notes.push(note);
+            }
+        }
+        Self::from_brushes(src, &[], name, all)
+    }
+
+    fn from_brushes(src: &Document, names: &[String], name: String, all: Vec<Brush>) -> std::result::Result<Self, String> {
         // Names looked up in sets: scanning the lists for each brush made a library of N brushes
         // cost N² comparisons.
         let have: HashSet<&str> = all.iter().map(|b| b.name.as_str()).collect();
@@ -137,9 +152,10 @@ impl BrushLibrary {
 
 impl LibraryFile for BrushLibrary {
     const EXTS: &'static [&'static str] = &[BRUSHES_EXT];
-    fn read(bytes: &[u8], stem: &str) -> std::result::Result<Self, String> {
-        let doc = vectorcraft_format::load(bytes).map_err(|e| e.to_string())?;
-        BrushLibrary::from_document(&doc, &[], stem.to_string())
+    fn read(bytes: &[u8], stem: &str) -> std::result::Result<(Self, Vec<String>), String> {
+        let mut file = vectorcraft_format::load_file(bytes).map_err(|e| e.to_string())?;
+        let lib = Self::read_document(&file.doc, stem.to_string(), &mut file.depth_notes)?;
+        Ok((lib, file.depth_notes))
     }
     fn name(&self) -> &str {
         &self.name
@@ -1391,6 +1407,9 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     let (added, existing): (Vec<&String>, Vec<&String>) = doc_names.iter().partition(|n| !before.contains(*n));
     let applied: Vec<u64> = paths.iter().map(|id| id.0).collect();
     let mut out = json!({"library": shown_library_id(s, &info.id), "names": doc_names, "added": added, "existing": existing, "applied": applied});
+    if imported.added > 0 {
+        Imported::warn(s.brush_libraries.notes(&info.id), &mut out);
+    }
     Imported::warn(&imported.warnings, &mut out);
     Ok(out)
 }
@@ -1417,8 +1436,9 @@ fn load(s: &mut Session, p: &Value) -> Result<Value> {
         if loaded.preview_only {
             return Err(bad(C, "only this Affinity file's embedded preview could be read; use File › Open to see it with its warning"));
         }
+        let lib = BrushLibrary::read_document(&loaded.doc, stem(file).to_string(), &mut loaded.warnings).map_err(|e| bad(C, e))?;
         warnings = loaded.take_library_notes();
-        BrushLibrary::from_document(&loaded.doc, &[], stem(file).to_string()).map_err(|e| bad(C, e))
+        Ok(lib)
     })?;
     Ok(json!({"library": shown_library_id(s, &info.id), "name": info.name, "count": lib.len(), "warnings": warnings}))
 }

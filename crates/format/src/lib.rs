@@ -64,6 +64,7 @@ use craft_vectorcraft_format::{Contents, Head, Image, ReadError, Tail};
 use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserializer, Serialize};
 use vectorcraft_brush::stored_art::StoredArt;
+use vectorcraft_doc::lost::Lost;
 use vectorcraft_doc::source::{Source, SourceError};
 use vectorcraft_doc::{Document, ImageBlob};
 
@@ -649,8 +650,8 @@ pub struct NativeFile {
     pub doc: Document,
     /// What was done to bring the document within the nesting caps
     /// ([`Document::limit_depth_noting`]: a file saved before them, or a damaged one) and within
-    /// the canvas ([`Document::drop_beyond_canvas`]: a damaged or hand-made file), and the Mockups
-    /// whose settings could not be used ([`vectorcraft_doc::mockup::unusable_note`]).
+    /// the canvas ([`Document::drop_beyond_canvas`]: a damaged or hand-made file), and the settings
+    /// that objects lost because they could not be used ([`vectorcraft_doc::lost::Lost::notes`]).
     pub depth_notes: Vec<String>,
     pub info: FileInfo,
     /// ICC files by profile name (saved with Embed ICC Profiles; undecodable ones are left out).
@@ -720,20 +721,20 @@ fn load_unpacked(file: unpack::Unpacked<'_>, max_nodes: usize, max_values: usize
     // The JSON reader stops at 128 levels (a document's objects use three each), the paths read
     // at `MAX_READ_ANCHORS` anchors together, the document at `MAX_READ_NODES` objects, and the
     // fields read before an object's type at `MAX_BUFFERED_VALUES` values. The preview and the
-    // PDF are skipped without being kept. `lost_mockups` is set to how many Mockups this read left
-    // as plain art.
-    fn within_budgets<T>(max_nodes: usize, max_values: usize, lost_mockups: &mut usize, read: impl FnOnce() -> T) -> T {
+    // PDF are skipped without being kept. `lost` is set to the settings that objects lost in this
+    // read.
+    fn within_budgets<T>(max_nodes: usize, max_values: usize, lost: &mut Lost, read: impl FnOnce() -> T) -> T {
         #[cfg(test)]
         DOCUMENT_READS.with(|n| n.set(n.get() + 1));
-        let (out, lost) = vectorcraft_doc::mockup::counting_unusable(|| {
+        let (out, lost_now) = vectorcraft_doc::lost::counting(|| {
             vectorcraft_doc::geom::path::with_anchor_budget(vectorcraft_doc::geom::path::MAX_READ_ANCHORS, || {
                 vectorcraft_doc::node::with_node_budget(max_nodes, || vectorcraft_doc::node::with_buffered_value_budget(max_values, read))
             })
         });
-        *lost_mockups = lost;
+        *lost = lost_now;
         out
     }
-    let mut lost_mockups = 0;
+    let mut lost = Lost::default();
     let read_error = |e| match e {
         ReadError::Json(e) => {
             let why = if e.to_string().contains("recursion limit") { format!("its objects are nested too deep ({e})") } else { e.to_string() };
@@ -743,7 +744,7 @@ fn load_unpacked(file: unpack::Unpacked<'_>, max_nodes: usize, max_values: usize
         e => FormatError::NotVectorcraft(e.to_string()),
     };
     // The document and the saved PDF preference come from one pass over the JSON.
-    let first = within_budgets(max_nodes, max_values, &mut lost_mockups, || Contents::<Document>::read_with_pdf_preference(file.json()));
+    let first = within_budgets(max_nodes, max_values, &mut lost, || Contents::<Document>::read_with_pdf_preference(file.json()));
     let (mut f, pdf_compatible) = match first {
         Ok(read) => read,
         // That pass refuses a `pdfCompatible` that is not a boolean, and any other data error.
@@ -751,7 +752,7 @@ fn load_unpacked(file: unpack::Unpacked<'_>, max_nodes: usize, max_values: usize
         // its JSON scanned for the preference a second time, so such a file opens as before. Any
         // other error, such as a document past a budget, is returned without a second read.
         Err(ReadError::Json(e)) if e.is_data() && refused_preference_at(file.json(), &e) => {
-            let f = within_budgets(max_nodes, max_values, &mut lost_mockups, || Contents::<Document>::read(file.json())).map_err(read_error)?;
+            let f = within_budgets(max_nodes, max_values, &mut lost, || Contents::<Document>::read(file.json())).map_err(read_error)?;
             let (preference, present) = pdf_members(file.json()).map_err(|e| FormatError::NotVectorcraft(e.to_string()))?;
             let pdf_compatible = preference.unwrap_or(present);
             (f, pdf_compatible)
@@ -839,7 +840,7 @@ fn load_unpacked(file: unpack::Unpacked<'_>, max_nodes: usize, max_values: usize
         )));
     }
     depth_notes.extend(beyond.note());
-    depth_notes.extend(vectorcraft_doc::mockup::unusable_note(lost_mockups));
+    depth_notes.extend(lost.notes());
     // The saved ruler guides become nodes on their layers (after the guides beyond the canvas are
     // dropped, and after `fix_next_id`: new ids start above the file's).
     doc.guides_into_nodes();
@@ -1824,7 +1825,7 @@ mod tests {
         DOCUMENT_READS.with(|n| n.set(0));
         let loaded = load_file(&bytes).unwrap();
         assert_eq!(DOCUMENT_READS.with(|n| n.get()), 2);
-        assert_eq!(loaded.depth_notes, [vectorcraft_doc::mockup::unusable_note(2).unwrap()]);
+        assert_eq!(loaded.depth_notes, Lost { mockups: 2, ..Lost::default() }.notes());
     }
 
     /// A document past a read budget is refused after one read, also in a file whose preference

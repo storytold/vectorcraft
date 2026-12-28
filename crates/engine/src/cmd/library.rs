@@ -1893,6 +1893,7 @@ fn edit_item(s: &mut Session, p: &Value, kind: ItemKind, cmd: &str) -> Result<Va
             let unreadable =
                 |e: String| bad(cmd, if text { format!("the text can't be read: {e}") } else { format!("the graphic can't be read: {e}") });
             let bytes = vectorcraft_format::base64_decode(data).ok_or_else(damaged)?;
+            // test-lint: allow dropped-notes the item is only checked, and the reply has the warnings of opening it
             if text && !text::is_text_item(&vectorcraft_format::load(&bytes).map_err(|e| unreadable(e.to_string()))?) {
                 return Err(damaged());
             }
@@ -2410,6 +2411,7 @@ fn same_pattern(old: &LibraryPattern, new: &LibraryPattern, doc: &vectorcraft_do
     let likely = size(old).zip(size(new)).is_none_or(|(old, new)| old == new);
     likely
         && vectorcraft_format::base64_decode(&old.data)
+            // test-lint: allow dropped-notes the two patterns are only compared
             .and_then(|bytes| vectorcraft_format::load(&bytes).ok())
             .is_some_and(|stored| super::patternlib::holds_pattern_as(doc, &stored, &old.pattern, &new.pattern))
 }
@@ -2424,7 +2426,8 @@ fn use_pattern(s: &mut Session, data: &Value, stroke: bool, only: bool) -> Resul
     const C: &str = "library.use";
     let damaged = || bad(C, "the library item is damaged");
     let bytes = data.get("data").and_then(Value::as_str).and_then(vectorcraft_format::base64_decode).ok_or_else(damaged)?;
-    let mut doc = vectorcraft_format::load(&bytes).map_err(|_| damaged())?;
+    let vectorcraft_format::NativeFile { mut doc, depth_notes: mut read_warnings, .. } =
+        vectorcraft_format::load_file(&bytes).map_err(|_| damaged())?;
     let mut name = data.get("pattern").and_then(Value::as_str).filter(|n| doc.pattern(n).is_some()).ok_or_else(damaged)?.to_string();
     // Only what paints with the pattern is brought along.
     let painted = |doc: &vectorcraft_doc::Document, name: &str| {
@@ -2499,7 +2502,8 @@ fn use_pattern(s: &mut Session, data: &Value, stroke: bool, only: bool) -> Resul
         super::paint::apply_paint(s, &super::paint::with_defaults_only(json!({ "swatch": target }), only), paint.clone(), !stroke)?;
         Ok(warnings)
     })?;
-    Ok((target, warnings))
+    read_warnings.extend(warnings);
+    Ok((target, read_warnings))
 }
 
 /// Run `f`'s commands as one undo step, or as part of the step of an undo group open in the active
@@ -2720,13 +2724,13 @@ fn recorded_style(t: &LibraryStyle) -> Value {
 /// the active document: colors as [`unlink_missing_swatches`] does, and patterns as
 /// [`import_patterns`](super::clipboard::resources::import_patterns) does (the same pattern there is
 /// used, any other comes in under a free name with what its art uses) → that document with the
-/// patterns it lacked, or `None` when it lacked none, and the import warnings.
+/// patterns it lacked, or `None` when it lacked none, and the warnings of the read and the import.
 fn relink_style(s: &mut Session, item: &Value, attrs: &mut Map<String, Value>, cmd: &str) -> Result<(Option<Document>, Vec<String>)> {
     let Some(data) = str_param(item, "data").filter(|d| !d.is_empty()) else {
         unlink_missing_swatches(&s.doc()?.doc, attrs);
         return Ok((None, vec![]));
     };
-    let src = style_patterns(data).ok_or_else(|| bad(cmd, "the library item is damaged"))?;
+    let (src, mut warnings) = style_patterns(data).ok_or_else(|| bad(cmd, "the library item is damaged"))?;
     // The typing `s.edit` would settle first is settled now, so the document [`add_patterns`]
     // installs has it.
     if !s.previewing && super::typing_in_progress(s) {
@@ -2734,16 +2738,17 @@ fn relink_style(s: &mut Session, item: &Value, attrs: &mut Map<String, Value>, c
     }
     let doc = &s.doc()?.doc;
     let mut with: vectorcraft_doc::Document = (**doc).clone();
-    let warnings = super::clipboard::resources::import_patterns(&src, &mut with, attrs)?;
+    warnings.extend(super::clipboard::resources::import_patterns(&src, &mut with, attrs)?);
     // After the import: a link to a swatch the patterns bring stays, now and when the style is used
     // again.
     unlink_missing_swatches(&with, attrs);
     Ok(((with != **doc).then_some(with), warnings))
 }
 
-/// The document [`LibraryStyle::data`] holds.
-fn style_patterns(data: &str) -> Option<vectorcraft_doc::Document> {
-    vectorcraft_format::base64_decode(data).and_then(|bytes| vectorcraft_format::load(&bytes).ok())
+/// The document [`LibraryStyle::data`] holds, and the warnings of reading it.
+fn style_patterns(data: &str) -> Option<(vectorcraft_doc::Document, Vec<String>)> {
+    let file = vectorcraft_format::base64_decode(data).and_then(|bytes| vectorcraft_format::load_file(&bytes).ok())?;
+    Some((file.doc, file.depth_notes))
 }
 
 /// Whether the patterns that style attributes `attrs` paint with are the same in the
@@ -2752,7 +2757,7 @@ fn same_style_patterns(attrs: &Map<String, Value>, old: &str, new: &str) -> bool
     if old == new {
         return true;
     }
-    let (Some(old), Some(new)) = (style_patterns(old), style_patterns(new)) else { return false };
+    let (Some((old, _)), Some((new, _))) = (style_patterns(old), style_patterns(new)) else { return false };
     let mut painted = ["fill", "stroke"].iter().filter_map(|k| super::textstyles::attr_pattern(attrs, k));
     painted.all(|n| super::patternlib::holds_pattern_as(&new, &old, &n, &n))
 }

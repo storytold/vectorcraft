@@ -70,6 +70,7 @@ pub mod links;
 pub mod live;
 pub use action_studio::{ActionStudio, LiveEntry, LiveGroup, LiveNode, Lock, RecordedEntry};
 pub mod live_paint;
+pub mod lost;
 pub mod marks;
 mod mem;
 pub use mem::{appearance_heap_bytes, paint_heap_bytes};
