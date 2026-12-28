@@ -274,6 +274,8 @@ impl Renderer {
             placed_inks: None,
             proof_plates: None,
             placed_proof_art: HashMap::new(),
+            placed_composite_proof: FrameCache::new(lru::PLACED_COMPOSITE_PROOF_BUDGET, 0),
+            oversized_placed_composite_proof: None,
             mounted_proof_art: None,
             mounted_proof_source_art: None,
             hairline: 1.0,
@@ -420,7 +422,8 @@ impl Renderer {
         }
         let source = on_heap(|| proof::source_colors(doc, opts, &mut self.proof_source_art));
         let unseparated = (*source).as_ref().map(|_| doc.symbol_boxes().quick().with_brush_check(vectorcraft_brush::is_brush));
-        let bitmap_source = (*source).as_deref().map(|doc| doc.symbol_boxes().quick().with_brush_check(vectorcraft_brush::is_brush));
+        let bitmap_source =
+            (*source).as_deref().map(|doc| doc.symbol_boxes().quick().with_darkened_files(true).with_brush_check(vectorcraft_brush::is_brush));
         let prepared = on_heap(|| proof::prepare(doc, opts, &mut self.proof_art));
         let doc: &Document = &prepared;
         self.measure_reaches_in(&[doc]);
@@ -443,7 +446,7 @@ impl Renderer {
             None if opts.rich_black => (Ink::RichBlack, None),
             None => (Ink::Display, None),
         };
-        let symbols = doc.symbol_boxes().quick().with_darkened_files(proof::separates(opts)).with_brush_check(vectorcraft_brush::is_brush);
+        let symbols = doc.symbol_boxes().quick().with_darkened_files(proof::overprints(opts)).with_brush_check(vectorcraft_brush::is_brush);
         let display = matches!(output, FrameOutput::Display | FrameOutput::Sample(_));
         let plates = proof::plate_lut_kept(opts, doc, self.proof_plates.as_ref());
         self.proof_plates.clone_from(&plates);
@@ -711,6 +714,7 @@ impl Renderer {
     /// Start a frame: cache entries used from now on are marked with its stamp.
     pub(crate) fn begin_frame(&mut self) {
         self.stamp += 1;
+        self.oversized_placed_composite_proof = None;
         self.measuring = false;
         self.inline_depth = 0;
         self.open_symbols.clear();
@@ -811,6 +815,7 @@ impl Renderer {
     fn sweep_frames(&mut self, g: u64, first: u64) {
         let recent = |stamp: u64| g.saturating_sub(stamp) <= 3;
         self.kept_tiles.clear();
+        self.oversized_placed_composite_proof = None;
         self.placed_proof_art.retain(|_, entry| entry.stamp >= first);
         self.sweep_node_geometry(g);
         if self.strokes.len() > 1024 {
@@ -853,6 +858,7 @@ impl Renderer {
         // Only the 3D art still kept (in `fx_arts`) keeps its bounds.
         self.let_go_of_measured();
         self.placed_arts.sweep(g);
+        self.placed_composite_proof.sweep(g);
         self.brushes.sweep(g);
         self.live.sweep(g);
     }
@@ -1265,7 +1271,7 @@ impl Renderer {
         let px = 1.0 / view.determinant().abs().sqrt().max(1e-12);
         let mut ctx = single_threaded_context(w, h);
         ctx.set_aliasing_threshold(opts.anti_alias.threshold());
-        let symbols = doc.symbol_boxes().quick().with_darkened_files(proof::separates(opts)).with_brush_check(vectorcraft_brush::is_brush);
+        let symbols = doc.symbol_boxes().quick().with_darkened_files(proof::overprints(opts)).with_brush_check(vectorcraft_brush::is_brush);
         let output = Affine::scale(1.0 / f64::from(cell.max(1))) * view;
         let hidden_inputs = Frame::hidden_inputs(opts);
         let frame = Frame {

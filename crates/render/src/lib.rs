@@ -620,6 +620,10 @@ pub struct Renderer {
     proof_plates: Option<Arc<proof::PlateLut>>,
     /// Plate-prepared art and its last use, kept for the placed documents the frame shows.
     placed_proof_art: HashMap<String, placed_document::PlacedProof>,
+    /// Composite proof documents keyed by the exact placed-file read.
+    placed_composite_proof: FrameCache<usize, placed_document::CompositeProof>,
+    /// The most recent exact-read composite proof above the cache's byte budget, kept during the frame.
+    oversized_placed_composite_proof: Option<placed_document::CompositeProof>,
     /// [`Self::proof_art`] for the symbols and patterns of placed files that effects and live
     /// objects draw with ([`Self::with_placed_resources`]).
     mounted_proof_art: Option<proof::Prepared>,
