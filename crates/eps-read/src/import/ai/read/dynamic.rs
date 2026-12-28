@@ -213,6 +213,7 @@ fn part_change(part: &Node, st: &ArtStyle, arrowheads: &HashMap<String, Option<A
         stroke: (stroke != old_stroke).then_some(stroke),
         opacity: (opacity != part.opacity).then_some(opacity),
         blend: (blend != part.blend).then_some(blend),
+        ..Default::default()
     };
     // The part's paint alone, with the change on it, has to be the style's.
     let mut alone = Node::group(part.id, vec![]);

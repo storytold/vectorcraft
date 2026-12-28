@@ -1053,10 +1053,10 @@ fn document_buttons(app: &mut VectorcraftApp, ui: &mut Ui) {
     group(ui, rank::DETAIL, |ui| setup |= Button::new(tl!("Document Setup")).show(ui).clicked());
     ranked(ui, rank::GROUP, |ui| preferences |= Button::new(tl!("Preferences")).show(ui).clicked());
     if setup {
-        app.run("file.documentSetup", json!({})).ok();
+        crate::panels::run_or_report(app, "file.documentSetup", json!({}));
     }
     if preferences {
-        app.run("edit.preferences", json!({})).ok();
+        crate::panels::run_or_report(app, "edit.preferences", json!({}));
     }
 }
 

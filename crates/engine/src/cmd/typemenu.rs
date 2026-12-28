@@ -57,7 +57,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Convert To Point Type",
             ["Type"],
             None,
-            "{ids?|id?} area type → point type; soft line wraps become line breaks, a frame of threaded text leaves its thread with the text it holds, and Dynamic Text (Block) is turned off, keeping the sizes it set → {ids}",
+            "{ids?|id?} area type → point type; soft line wraps become line breaks, also the one before text that does not fit, a frame of threaded text leaves its thread with the text it holds, and Dynamic Text (Block) is turned off, keeping the sizes it set → {ids}",
             |s| has_selected_text_kind(s, |kinds| kinds.area, "select area type"),
             to_point
         ),
@@ -238,7 +238,7 @@ pub(super) fn has_selected_text_kind(s: &Session, takes: fn(TextKinds) -> bool, 
 const NO_TEXT_SELECTED: &str = "no text objects selected";
 
 /// A selected object or one of its descendants is type of any kind.
-pub(super) fn has_selected_text(s: &Session) -> std::result::Result<(), String> {
+pub(crate) fn has_selected_text(s: &Session) -> std::result::Result<(), String> {
     has_selected_text_kind(s, |kinds| kinds != TextKinds::default(), NO_TEXT_SELECTED)
 }
 
@@ -1347,6 +1347,18 @@ fn locate(runs: &[TextRun], byte: usize) -> Option<(usize, usize)> {
     None
 }
 
+/// Where the text `plain` that does not fit its frame starts when `lay` wraps the line before it: past
+/// the spaces that end that line. `None` when all the text fits, no line does, or a paragraph return or a
+/// forced line break ends the last line.
+fn overflow_wrap(lay: &vectorcraft_text::TextLayout, plain: &str) -> Option<usize> {
+    let last = lay.lines.last().filter(|l| lay.overflow && l.end > 0)?;
+    let (held, left) = plain.split_at_checked(last.end)?;
+    let hard = ['\n', '\u{2028}'];
+    // The spaces after a break indent the next line.
+    let left = if held.ends_with(hard) { "" } else { left.trim_start_matches(' ') };
+    (!left.is_empty() && !left.starts_with(hard)).then(|| plain.len() - left.len())
+}
+
 fn to_point(s: &mut Session, p: &Value) -> Result<Value> {
     let ids = texts(s, p, "type.convertToPointType")?;
     // With no area type among the objects, the document and its undo history stay as they are.
@@ -1370,6 +1382,8 @@ fn to_point(s: &mut Session, p: &Value) -> Result<Value> {
             // A line after a paragraph return or a forced line break (U+2028) already starts there.
             let hard = |b: usize| plain.get(..b).is_some_and(|s| s.ends_with(['\n', '\u{2028}']));
             let mut breaks: Vec<usize> = lay.lines.iter().skip(1).map(|l| l.start).filter(|&b| b > 0 && !hard(b)).collect();
+            // The first line that the frame has no room for is not among the lines.
+            breaks.extend(overflow_wrap(&lay, &plain));
             breaks.sort_unstable();
             breaks.dedup();
             for b in breaks.into_iter().rev() {

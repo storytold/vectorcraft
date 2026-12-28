@@ -245,7 +245,8 @@ impl Writer {
             }
             if fits {
                 let shown = (sheet.view * place).inverse().transform_rect_bbox(paper);
-                ex.paper = if [shown.x0, shown.y0, shown.x1, shown.y1].iter().all(|v| v.is_finite()) { shown.union(r) } else { r };
+                let finite = [shown.x0, shown.y0, shown.x1, shown.y1].iter().all(|v| v.is_finite());
+                ex.paper = if finite && !sheet.clip { shown.union(r) } else { r };
                 ex.page_xf = Affine::scale(sheet.unit) * sheet.view * place;
                 ex.children(&mut s, &doc.layers, r);
             }

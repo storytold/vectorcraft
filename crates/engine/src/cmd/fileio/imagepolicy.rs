@@ -28,7 +28,7 @@ use vectorcraft_color::cms::{self, Cms, CmykLut, ColorSettings, IccProfile, Inte
 use vectorcraft_doc::cmyk::{jpeg_with_icc, jpeg_without_icc, tiff_is_rgb, untagged_cmyk_tiff, valid_icc};
 use vectorcraft_doc::{ColorMode, Document, ImageBlob, Node, NodeKind};
 
-use super::load::{CLIP_KEYWORD, MAX_PNG_CLIP, MAX_RASTER_ALLOC, RasterImage, as_png, image_clip, png_with_clip, stored};
+use super::load::{CLIP_KEYWORD, MAX_PNG_CLIP, RasterImage, as_png, image_clip, png_with_clip, stored};
 use super::psdread::{NOT_CMYK, NOT_RGB};
 use super::{pcraftread, pcxread, psdread, pxrread, tgaread};
 use crate::cancel;
@@ -822,7 +822,7 @@ fn bmp_is_gray(file: &[u8]) -> Option<bool> {
 
 /// The RGB pixels of `blob`, as its file stores them.
 fn rgb_pixels(blob: &ImageBlob) -> std::result::Result<DynamicImage, &'static str> {
-    match vectorcraft_doc::decode::decode_within(&blob.bytes, MAX_RASTER_ALLOC) {
+    match vectorcraft_doc::decode::decode_within(&blob.bytes, vectorcraft_doc::raster_allowance(&blob.bytes)) {
         Ok(Some((pixels, _))) if pixels.color().has_color() => Ok(pixels),
         _ => Err(NOT_REWRITTEN),
     }

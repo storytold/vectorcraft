@@ -9,7 +9,7 @@ use std::sync::Arc;
 use craft_geom::path::measured_segments;
 use craft_geom::{Anchor, AnchorKind, PathData, Point, SubPath, Vec2};
 use serde_json::{Value, json};
-use vectorcraft_doc::{Appearance, Document, Node, NodeId};
+use vectorcraft_doc::{Appearance, Document, Node, NodeId, Selection};
 
 use crate::*;
 
@@ -231,6 +231,52 @@ fn a_linked_handle_makes_the_anchor_smooth() {
         json!({"id": id.0, "anchor": 7, "which": "out", "x": 0, "y": -1e9, "link": true}),
     ] {
         assert!(s.execute("path.setHandle", &bad).is_err(), "{bad}");
+    }
+    assert!(s.doc().unwrap().doc == before, "a refused request changed the document");
+    assert_eq!(undo_steps(&s), undo);
+}
+
+/// `at` moves the anchor and both its handles before `path.setHandle` with `link` and
+/// `path.convertAnchor` shape them. The linked request repeated records no undo step, and an `at` that
+/// is not a point near the canvas is refused.
+#[test]
+fn an_anchor_moves_to_at_before_its_handles_are_shaped() {
+    let (mut s, id) = long_path(100);
+    let p = anchor(&s, id, 5).p;
+    let path = Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(id).unwrap().path_data_mut().unwrap();
+    path.subpaths[0].anchors[5] = Anchor { p, h_in: p + Vec2::new(-6.0, 8.0), h_out: p + Vec2::new(3.0, 0.0), kind: AnchorKind::Corner };
+    let near = |a: Point, b: Point| a.distance(b) < 1e-9;
+    let at = Point::new(12.3, 134.7);
+    let out = at + Vec2::new(4.0, 3.0);
+    let link = json!({"id": id.0, "anchor": 5, "which": "out", "x": out.x, "y": out.y, "link": true, "at": [at.x, at.y]});
+    s.execute("path.setHandle", &link).unwrap();
+    let a = anchor(&s, id, 5);
+    assert_eq!((a.p, a.h_out, a.kind), (at, out, AnchorKind::Smooth));
+    assert!(near(a.h_in, at + Vec2::new(-8.0, -6.0)), "the other handle keeps its length of 10: {a:?}");
+    assert_eq!(undo_steps(&s), 1);
+    s.execute("path.setHandle", &link).unwrap();
+    assert_eq!((anchor(&s, id, 5), undo_steps(&s)), (a, 1), "the same request changes nothing");
+    let mut null_at = link.clone();
+    null_at["at"] = Value::Null;
+    s.execute("path.setHandle", &null_at).unwrap();
+    assert_eq!((anchor(&s, id, 5), undo_steps(&s)), (a, 1), "null at acts like omission");
+
+    // Converted: mirrored handles round the new place, or none.
+    let at = Point::new(20.0, 150.0);
+    let convert = |to: &str| json!({"id": id.0, "anchor": 5, "to": to, "x": 30, "y": 155, "at": [at.x, at.y]});
+    s.execute("path.convertAnchor", &convert("smooth")).unwrap();
+    assert_eq!(anchor(&s, id, 5), Anchor::smooth(at, Point::new(30.0, 155.0)));
+    s.execute("path.convertAnchor", &convert("corner")).unwrap();
+    assert_eq!(anchor(&s, id, 5), Anchor::corner(at));
+
+    let (before, undo) = (s.doc().unwrap().doc.clone(), undo_steps(&s));
+    // The path is not selected, so only the commands can refuse a point past the canvas.
+    s.doc_mut().unwrap().selection = Selection::default();
+    for bad in [json!("20, 150"), json!([20]), json!([20, "150"]), json!([20, 1e9]), json!([20, 5e6])] {
+        for (command, mut params) in [("path.setHandle", link.clone()), ("path.convertAnchor", convert("smooth"))] {
+            params["at"] = bad.clone();
+            assert!(s.execute(command, &params).is_err(), "{command} {params}");
+        }
     }
     assert!(s.doc().unwrap().doc == before, "a refused request changed the document");
     assert_eq!(undo_steps(&s), undo);

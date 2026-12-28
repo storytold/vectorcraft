@@ -502,6 +502,9 @@ fn direction_handles(s: &mut Session, _: &Value) -> Result<Value> {
     }
     let total: usize = items.iter().map(|x| x.1.len()).sum();
     s.select(|_, sel| select_anchors(sel, items))?;
+    // `select` takes out locked guides and art on a locked artboard, which clears the mark.
+    let sel = &mut s.doc_mut()?.selection;
+    sel.direction_handles = !sel.anchors.is_empty();
     Ok(json!({ "anchors": total }))
 }
 

@@ -197,7 +197,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
 /// objects.
 pub fn open_trap(app: &mut VectorcraftApp) {
     let params = vectorcraft_effects::trap::command_defaults();
-    let _ = app.run("ui.paramDialog", json!({"command": "object.pathfinder.trap", "label": "Trap", "params": params}));
+    super::run_or_report(app, "ui.paramDialog", json!({"command": "object.pathfinder.trap","label": "Trap", "params": params}));
 }
 
 /// The rows of the panel menu; each is a command, which supplies its label, enabled state and action.

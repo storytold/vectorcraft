@@ -4,11 +4,13 @@
 //! The source checks for cancellation, reports progress, and detects changes to files on disk.
 //! Library load commands read the whole file before decoding it.
 
+use std::sync::Arc;
+
 use vectorcraft_doc::Document;
 pub use vectorcraft_doc::source::{OpenFile, Source};
 
 use super::super::Result;
-use super::{LoadOptions, load, share_file};
+use super::{LoadOptions, load, trimmed};
 
 /// Reads a file from the shared source.
 /// The dispatcher calls [`Source::finish`] after the reader returns, even if the read failed.
@@ -74,13 +76,19 @@ pub struct Native {
 #[derive(Debug)]
 pub enum FileInput {
     /// The whole file in memory.
-    Bytes(Vec<u8>),
+    Bytes(Arc<Vec<u8>>),
     /// An open file on disk that can be read in parts.
     File(OpenFile),
 }
 
 impl From<Vec<u8>> for FileInput {
     fn from(bytes: Vec<u8>) -> Self {
+        Self::Bytes(Arc::new(bytes))
+    }
+}
+
+impl From<Arc<Vec<u8>>> for FileInput {
+    fn from(bytes: Arc<Vec<u8>>) -> Self {
         Self::Bytes(bytes)
     }
 }
@@ -100,10 +108,10 @@ impl FileInput {
         }
     }
 
-    /// Runs `read` on the file, bytes in memory shared with what keeps them ([`share_file`]).
+    /// Runs `read` on the file, bytes in memory shared with what keeps them ([`trimmed`]).
     pub(super) fn read<T>(self, read: impl FnOnce(Source<'_>) -> T) -> T {
         match self {
-            Self::Bytes(bytes) => read(Source::Shared(&share_file(bytes))),
+            Self::Bytes(bytes) => read(Source::Shared(&trimmed(bytes))),
             Self::File(file) => read(Source::File(&file)),
         }
     }

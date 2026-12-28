@@ -238,7 +238,7 @@ pub(crate) fn decoded_size(bytes: usize) -> String {
 /// predictors before interpretation ([`hostile`], [`crate::streams`]), retaining its stricter
 /// refusal policy alongside the shared backend's bounded decoding and construction.
 pub(crate) fn open(bytes: &[u8], password: Option<&str>) -> Result<Pdf, PdfError> {
-    open_with_options(bytes, password, &open_options())
+    open_with_options(bytes, password, &open_options(bytes.len()))
 }
 
 /// A file to read as a PDF. The reader keeps the whole file for as long as the PDF is in use.
@@ -278,7 +278,7 @@ pub fn open_pdf(bytes: &[u8], password: Option<&str>) -> Result<Opened, PdfError
 /// [`open_pdf`] of a file the caller shares: the reader holds `bytes` itself, where [`open_pdf`] makes
 /// a copy of the whole file for it.
 pub fn open_shared_pdf(bytes: &Arc<Vec<u8>>, password: Option<&str>) -> Result<Opened, PdfError> {
-    vectorcraft_doc::depth::with_deep_stack(|| open_input(Input::Shared(bytes), password, &open_options())).map(|pdf| Opened { pdf })
+    vectorcraft_doc::depth::with_deep_stack(|| open_input(Input::Shared(bytes), password, &open_options(bytes.len()))).map(|pdf| Opened { pdf })
 }
 
 impl Opened {
@@ -369,6 +369,18 @@ impl Opened {
         self.pdf.pages().iter().any(|p| states_art(p))
     }
 
+    /// Can an import of the `pages` (0-based; `None`: every page) fail with [`PdfError::PlaceholderOnly`]?
+    /// Each of them then carries the `.ai` form of the editing data and states no box for its art. The
+    /// import also fails only when they hold nothing but text, which this doesn't read.
+    pub fn may_be_placeholder(&self, pages: Option<&[usize]>) -> bool {
+        let all = self.pdf.pages();
+        let notice = |page: &Page<'_>| has_private_data(page) && !states_art(page);
+        match pages {
+            Some(pages) => pages.iter().filter_map(|&n| all.get(n)).all(notice),
+            None => all.iter().all(notice),
+        }
+    }
+
     /// How many pages the PDF has, as [`info`] lists them.
     pub fn page_count(&self) -> usize {
         self.pdf.pages().len()
@@ -435,10 +447,10 @@ pub struct TrimPages {
 }
 
 /// The shared reader's options: files of any size are accepted. Ordinary stream decoding uses the shared reader's immutable per-document limits, and its input
-/// copy is fallible. One image may decode to the bytes and pixels of
-/// [`crate::streams::image_limits`] for this build, past the shared reader's defaults.
-pub(crate) fn open_options() -> craft::pdf::OpenOptions {
-    let (bytes, pixels) = crate::streams::image_limits(crate::streams::LARGE_IMAGES);
+/// copy is fallible. One image of a file of `len` bytes may decode to the bytes and pixels of
+/// [`crate::streams::image_limits_for`], past the shared reader's defaults.
+pub(crate) fn open_options(len: usize) -> craft::pdf::OpenOptions {
+    let (bytes, pixels) = crate::streams::image_limits_for(len);
     let decode_limits = craft::pdf::syntax::DecodeLimits::default().with_max_decoded_image(bytes).with_max_image_pixels(pixels);
     craft::pdf::OpenOptions { max_input_bytes: usize::MAX, decode_limits }
 }
@@ -664,7 +676,7 @@ pub fn illustrator_data_without_pdf_part(bytes: &[u8], password: Option<&str>) -
 /// when the file can't be opened or has no private data, `Err` (for a note, such as "it is larger
 /// than 256 MB") when it has private data that can't be read.
 pub fn read_illustrator_data_without_pdf_part(bytes: &[u8], password: Option<&str>) -> Result<Option<IllustratorData>, String> {
-    let Ok(pdf) = open_structural_with_options(bytes, password, &open_options()) else { return Ok(None) };
+    let Ok(pdf) = open_structural_with_options(bytes, password, &open_options(bytes.len())) else { return Ok(None) };
     let Some(data) = read_private_data(&pdf)? else { return Ok(None) };
     Ok(with_first_page(&pdf, data))
 }
@@ -678,7 +690,26 @@ pub fn read_illustrator_data_without_pdf_part_with<T>(
     password: Option<&str>,
     read: impl FnOnce(&mut dyn std::io::Read) -> T,
 ) -> Result<Option<IllustratorData<T>>, String> {
-    let Ok(pdf) = open_structural_with_options(bytes, password, &open_options()) else { return Ok(None) };
+    illustrator_data_of_input(Input::Borrowed(bytes), password, read)
+}
+
+/// [`read_illustrator_data_without_pdf_part_with`] of a file the caller shares: the reader holds
+/// `bytes` itself, without a copy of the whole file, until the private data is read.
+pub fn read_shared_illustrator_data_without_pdf_part_with<T>(
+    bytes: &Arc<Vec<u8>>,
+    password: Option<&str>,
+    read: impl FnOnce(&mut dyn std::io::Read) -> T,
+) -> Result<Option<IllustratorData<T>>, String> {
+    illustrator_data_of_input(Input::Shared(bytes), password, read)
+}
+
+/// [`read_illustrator_data_without_pdf_part_with`] of `input`.
+fn illustrator_data_of_input<T>(
+    input: Input<'_>,
+    password: Option<&str>,
+    read: impl FnOnce(&mut dyn std::io::Read) -> T,
+) -> Result<Option<IllustratorData<T>>, String> {
+    let Ok(pdf) = open_structural_input(input, password, &open_options(input.bytes().len())) else { return Ok(None) };
     let Some(data) = streamed_private_data(&pdf, read)? else { return Ok(None) };
     Ok(with_first_page(&pdf, data))
 }
@@ -894,11 +925,11 @@ mod tests {
     fn reads_since_a_mark_leave_out_earlier_reads_at_the_same_address() {
         let bytes = b"not a pdf".to_vec();
         let start = super::read_mark();
-        let _ = super::open_structural_with_options(&bytes, None, &super::open_options());
+        let _ = super::open_structural_with_options(&bytes, None, &super::open_options(bytes.len()));
         let mark = super::read_mark();
         assert_eq!(super::reads_of_since(&bytes, start), 1, "the read from the start");
         assert_eq!(super::reads_of_since(&bytes, mark), 0, "the read before the mark");
-        let _ = super::open_structural_with_options(&bytes, None, &super::open_options());
+        let _ = super::open_structural_with_options(&bytes, None, &super::open_options(bytes.len()));
         assert_eq!(super::reads_of_since(&bytes, mark), 1, "the read after the mark");
     }
 }
