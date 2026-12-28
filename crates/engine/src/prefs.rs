@@ -169,6 +169,12 @@ pub struct Prefs {
     /// General › Show Clipped Art in Isolation Mode (off by default): on the canvas, the art that
     /// clipping paths hide of the isolated object shows dimmed, with the outlines of those paths.
     pub show_clipped_art_in_isolation: bool,
+    /// General › Enter Isolation Mode Isolates the Active Layer When Nothing Is Selected (off by
+    /// default): with this on, `object.isolate` with no `id` and no selection isolates the active
+    /// (current) layer instead of failing, but only when the document has more than one top-level
+    /// layer and no isolation mode is active. Off, it fails as before. An explicit `id` or a
+    /// selection always wins.
+    pub isolate_active_layer_when_nothing_selected: bool,
     /// General › Ungroup Keeps Clipping Masks (off by default): the default of `object.ungroup`'s
     /// `includeClipGroups` param, inverted. On, Ungroup leaves selected clip groups, and selected groups used as
     /// clipping paths, whole and selected;
@@ -1225,6 +1231,7 @@ impl Default for Prefs {
             display_print_size: true,
             double_click_to_isolate: true,
             show_clipped_art_in_isolation: false,
+            isolate_active_layer_when_nothing_selected: false,
             ungroup_keeps_clipping_masks: false,
             transform_pattern_tiles: false,
             scale_corners: false,
