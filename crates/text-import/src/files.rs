@@ -101,7 +101,7 @@ pub(super) fn compound_file<'a>(file: Source<'a>, failed: &Failed) -> craft_cfb:
             let reader = failed.keep(|| open.detached()).ok_or(craft_cfb::Error::NotCfb)?;
             CompoundFile::open_reader(Watched { reader, failed: failed.clone() }, limits)
         }
-        _ => CompoundFile::open_with(failed.keep(|| held(file)).ok_or(craft_cfb::Error::NotCfb)?.head(), limits),
+        _ => CompoundFile::open_with(failed.keep(|| file.whole()).ok_or(craft_cfb::Error::NotCfb)?.head(), limits),
     }
 }
 
@@ -195,6 +195,11 @@ mod tests {
         let (_dir, file) = on_disk(&other);
         assert_eq!(compound_file(Source::File(&file), &failed).unwrap().read_path("WordDocument").unwrap(), long);
         assert!(file.is_held_whole());
+        // It asks for no memory, also when it is longer than one chunk of text.
+        let mut other = compound(&[("WordDocument", &long), ("Data", &vec![7; MAX_TEXT + 1])]);
+        other[56..60].copy_from_slice(&2048u32.to_le_bytes());
+        let (_dir, file) = on_disk(&other);
+        with_free(Some(0), None, || assert!(doc::is_doc("memo.bin", Source::File(&file)).unwrap()));
 
         // A damaged file is not read again: the first of its sectors of the allocation table is past its end.
         let mut damaged = bytes;
@@ -282,8 +287,15 @@ mod tests {
         let set =
             |text: String| with_free(Some(SPARE_MEMORY + (1 << 20)), None, || text::Story::plain(text).check_memory()).map_err(|e| e.to_string());
         assert_eq!(set("a".repeat(MAX_TEXT)), Ok(()), "one chunk asks for no memory");
+        assert_eq!(set("€".repeat(MAX_TEXT)), Ok(()), "nor does one whose text takes three bytes a character");
         assert_eq!(set("a".repeat(MAX_TEXT + 1)), Err(SourceError::Memory.to_string()));
         assert_eq!(set("words\n".repeat(MAX_TEXT / 5)), Ok(()));
+        // The markers of a short RTF file can make its text longer than that of one chunk.
+        let one_chunk = |rtf: &[u8]| rtf::import(rtf, "test").unwrap().0.one_chunk;
+        assert!(one_chunk(br"{\rtf1 words}"));
+        with_free(Some(1 << 40), None, || assert!(!one_chunk(&[br"{\rtf1 ", &words[..], b"}"].concat())));
+        let marked = text::Story { one_chunk: true, ..text::Story::plain("a".repeat(MAX_TEXT + 1)) };
+        with_free(Some(0), None, || assert_eq!(marked.check_memory().map_err(|e| e.to_string()), Ok(())));
         // An RTF file of one paragraph in one formatting.
         let rtf = [br"{\rtf1 ", &words[..], b"}"].concat();
         let placed = |free: u64| with_free(Some(free), None, || rtf::import(&rtf, "test")).map(|(story, _)| story.plain_text().len());

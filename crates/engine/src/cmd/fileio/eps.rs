@@ -3,7 +3,8 @@
 //! preset, one file of the art's bounds or one per artboard (with a central file of the whole
 //! document when there are several and art shows), the preview rendered and the thumbnail made
 //! from it, and embeds the native document for reopening when serialization succeeds. On failure,
-//! export writes the artwork with a warning and the EPS cannot reopen as the original document. [`read`] reads EPS and PostScript files.
+//! export writes the artwork with a warning and the EPS cannot reopen as the original document, while
+//! Save is an error and writes nothing. [`read`] reads EPS and PostScript files.
 
 use std::borrow::Cow;
 

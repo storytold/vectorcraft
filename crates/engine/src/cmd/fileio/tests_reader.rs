@@ -1573,6 +1573,39 @@ fn a_large_drawing_is_placed_from_disk_as_from_memory() {
     assert_eq!(kept.read().err().map(|e| e.to_string()), Some(SourceError::Changed.to_string()));
 }
 
+/// A large drawing that is gone when the changed artboard has it laid out again comes in as it was first read,
+/// as a small one does.
+#[test]
+fn a_large_drawing_that_is_gone_is_laid_out_again_as_it_was_read() {
+    let mut large = super::tests_dxfimport::plan();
+    large.resize(MAX_HELD_DRAWING as usize + 1, b'\n');
+    let dir = TempDir::new("reader-large-drawing-gone");
+    let path = dir.join("plan.dxf");
+    let params = json!({"path": path.to_string_lossy(), "dxf": {"fit": true}});
+    let placed = |gone: bool, given: bool| {
+        std::fs::write(&path, &large).unwrap();
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+        let job = s.prepare_place(&params).unwrap();
+        // The import options give the file they read, and any other place opens it by its path.
+        let job = if given { job.with_file(std::sync::Arc::new(OpenFile::open(&path).unwrap())) } else { job };
+        let read = job.read().unwrap();
+        s.execute("artboard.setProps", &json!({"index": 0, "width": 1200, "height": 800})).unwrap();
+        if gone {
+            std::fs::remove_file(&path).unwrap();
+        }
+        let r = s.place_read(read).unwrap();
+        let notes = r["warnings"].as_array().map_or(0, |w| w.iter().filter(|w| *w == crate::cmd::place::KEPT_FILES).count());
+        (notes, serde_json::to_value(&s.doc().unwrap().doc.layers).unwrap())
+    };
+    let (none, there) = placed(false, false);
+    let (one, gone) = placed(true, false);
+    assert_eq!((none, one), (0, 1));
+    assert_eq!(gone, there);
+    // The file that was given is still the one that is open.
+    assert_eq!(placed(true, true), (0, there));
+}
+
 /// A plot and a metafile larger than Place holds stay on disk, and come in as from memory, a plot that is
 /// read again for the object it replaces and one whose first bytes are all prolog too.
 #[test]
@@ -1813,18 +1846,26 @@ fn a_large_plot_that_changes_while_it_is_placed_places_nothing() {
     assert_eq!(s.doc().unwrap().doc.node_count(), nodes);
 }
 
-/// A plot on disk that is gone when it has to be read again places nothing.
+/// A plot on disk that is gone when it has to be read again comes in as it was first read, with a note.
 #[test]
-fn a_large_plot_that_is_gone_when_it_is_read_again_is_an_error() {
+fn a_large_plot_that_is_gone_when_it_is_read_again_is_placed_as_it_was_read() {
     let (_dir, path) = plot_file(1 << 20);
-    let mut s = Session::new();
-    s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
-    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
-    let nodes = s.doc().unwrap().doc.node_count();
-    let read = s.prepare_place(&json!({"path": path, "replace": true})).unwrap().read().unwrap();
-    std::fs::remove_file(&path).unwrap();
-    assert_eq!(s.place_read(read).unwrap_err().to_string(), SourceError::Changed.to_string());
-    assert_eq!(s.doc().unwrap().doc.node_count(), nodes);
+    let placed = |gone: bool| {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+        s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+        let read = s.prepare_place(&json!({"path": path, "replace": true})).unwrap().read().unwrap();
+        if gone {
+            std::fs::remove_file(&path).unwrap();
+        }
+        let r = s.place_read(read).unwrap();
+        let notes = r["warnings"].as_array().map_or(0, |w| w.iter().filter(|w| *w == crate::cmd::place::KEPT_FILES).count());
+        (notes, serde_json::to_value(&s.doc().unwrap().doc.layers).unwrap())
+    };
+    let (none, there) = placed(false);
+    let (one, gone) = placed(true);
+    assert_eq!((none, one), (0, 1));
+    assert_eq!(gone, there);
 }
 
 #[test]
