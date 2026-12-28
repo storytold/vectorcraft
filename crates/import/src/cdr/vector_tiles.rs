@@ -107,8 +107,8 @@ impl Builder {
     }
 
     /// Adds the swatch whose `tile` shows `objects` placed by `to_tile`, with outline lengths
-    /// multiplied by `scale`. `None` when the art is empty or is past [`MAX_PATTERN_ART`], after
-    /// which no more swatches are made.
+    /// multiplied by `scale`. `None` when the art is empty, when its clipping group doesn't fit the
+    /// document, or when it is past [`MAX_PATTERN_ART`], after which no more swatches are made.
     fn vector_swatch(&mut self, objects: &[cd::Object], to_tile: Affine, tile: Rect, scale: f64) -> Option<MadeSwatch> {
         if self.pattern_art_left == 0 {
             return None;
@@ -119,13 +119,18 @@ impl Builder {
         };
         self.pattern_art_left = left;
         let before = [self.rgb, self.cmyk];
+        let room = self.room;
         let previous = std::mem::replace(&mut self.pattern_scale, scale);
         let art = self.objects(objects, to_tile);
         self.pattern_scale = previous;
         if art.is_empty() {
             return None;
         }
-        let art = self.clipped_to(tile, art);
+        let Some(art) = self.clipped_to(tile, art) else {
+            [self.rgb, self.cmyk] = before;
+            self.room = room;
+            return None;
+        };
         let name = self.names.take(&format!("Pattern {}", self.doc.patterns.len() + 1));
         let paint = Paint::Pattern { pattern: name.clone(), xf: Affine::IDENTITY };
         self.doc.swatches.push(Swatch { name: name.clone(), paint, global: false, spot: false });
@@ -134,17 +139,21 @@ impl Builder {
     }
 
     /// `art` in a clipping group the size of `tile` when it reaches past the tile, which the tiles
-    /// next to it would show otherwise.
-    fn clipped_to(&mut self, tile: Rect, art: Vec<Arc<Node>>) -> Vec<Arc<Node>> {
-        let room = tile.inflate(EDGE, EDGE);
-        if art.iter().filter_map(|n| n.visual_bounds()).all(|b| room.contains_rect(b)) {
-            return art;
+    /// next to it would show otherwise. `None`, with the limits warning, when the document has no room
+    /// for the group and its clipping path.
+    fn clipped_to(&mut self, tile: Rect, art: Vec<Arc<Node>>) -> Option<Vec<Arc<Node>>> {
+        let reach = tile.inflate(EDGE, EDGE);
+        if art.iter().filter_map(|n| n.visual_bounds()).all(|b| reach.contains_rect(b)) {
+            return Some(art);
         }
         let path = PathData::from_bezpath(&tile.to_path(0.1));
+        if !self.take_room(path.anchor_count(), 2) {
+            return None;
+        }
         let kind = NodeKind::Path { path, rule: FillRule::NonZero, live: None, clipping: true, guide: false };
         let mut children = vec![Arc::new(Node::new(self.doc.alloc_id(), kind))];
         children.extend(art);
-        vec![Arc::new(Node::new(self.doc.alloc_id(), NodeKind::Group { children, clip: true }))]
+        Some(vec![Arc::new(Node::new(self.doc.alloc_id(), NodeKind::Group { children, clip: true }))])
     }
 }
 
@@ -512,6 +521,25 @@ pub(super) mod tests {
                 assert_eq!(path.bounds(), Some(def.tile));
                 assert!(matches!(shape.kind, NodeKind::Path { clipping: false, .. }), "{:?}", shape.kind);
             }
+        }
+    }
+
+    /// A clipped swatch takes the room of its drawing, its clipping path and the group around them from
+    /// what a saved document may hold. One that doesn't fit is left out and takes none.
+    #[test]
+    fn swatches_past_what_a_saved_document_may_hold_are_left_out() {
+        use super::super::room::Room;
+        let t = showing(&tiles(), [0.0, 0.0, 18.0, 36.0]);
+        let mut b = Builder::new();
+        placed(&mut b, &t, Affine::FLIP_Y);
+        let taken = Room { anchors: Room::FULL.anchors - b.room.anchors, objects: Room::FULL.objects - b.room.objects };
+        assert_eq!(taken, Room { anchors: 8, objects: 3 });
+        for room in [Room { anchors: 7, ..taken }, Room { objects: 2, ..taken }] {
+            let mut b = Builder::new();
+            b.room = room;
+            assert!(b.vector_tile_fill(&t, Affine::FLIP_Y, AREA).is_none(), "{room:?}");
+            assert_eq!((b.room, b.notes.as_slice()), (room, [Warning::TooDeep, Warning::UnsupportedFills].as_slice()));
+            assert_eq!((b.doc.patterns.len(), b.rgb, b.cmyk), (0, 0, 0));
         }
     }
 

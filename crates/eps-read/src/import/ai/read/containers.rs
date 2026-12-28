@@ -6856,8 +6856,7 @@ mod tests {
         let mut nested = |of_compound: Option<Foreign>, of_path: Option<Foreign>| {
             let path = Node::path(reader.doc.alloc_id(), square.clone(), Default::default());
             let id = path.id;
-            let compound =
-                Node::new(reader.doc.alloc_id(), NodeKind::Compound { children: vec![Arc::new(path)], rule: FillRule::NonZero });
+            let compound = Node::new(reader.doc.alloc_id(), NodeKind::Compound { children: vec![Arc::new(path)], rule: FillRule::NonZero });
             reader.foreign_groups.extend(of_compound.map(|art| (compound.id, art)));
             reader.foreign_groups.extend(of_path.map(|art| (id, art)));
             let (paths, _) = reader.without_nested_compounds(vec![compound], false, &mut NestedPathEffects::new());
