@@ -622,11 +622,12 @@ impl FilterRun {
             )));
         }
         let data = out.document_data;
+        // Preflight and reapplication after keeping typed text process the same output.
+        let textures = TextureBudget::new();
         // The output applied to `now`, with the checks that refuse it.
         let build = |now: &Document, objects: Vec<objects::OutObject>| -> Result<(Document, Vec<NodeId>)> {
             let mut d = now.clone();
             let before = (!may_write).then(|| d.layers.clone());
-            let textures = TextureBudget::new();
             let admit = |fx: &[Effect], n: &Node| admit_effects_with("plugin.run", fx, n, &textures);
             let ids = objects::apply_output(&mut d, &inputs, objects, parent, &admit).map_err(|e| textures.admission_error(e, err))?;
             if before.is_some_and(|b| b != d.layers) {
