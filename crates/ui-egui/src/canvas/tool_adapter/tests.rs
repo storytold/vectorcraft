@@ -24,12 +24,27 @@ fn a_pointer_event_carries_the_document_point_and_pressure() {
     let at = egui::pos2(250.0, 175.0);
     let pointer = ToolPointer::new(at, craft::behavior::PointerButton::Primary, 0.0).sample(PointerSample::new(0.5));
     for kind in [PointerKind::Down, PointerKind::Drag, PointerKind::Up, PointerKind::Move, PointerKind::DoubleClick, PointerKind::TripleClick] {
-        let ev = pointer_event(kind, &pointer, &cx);
+        let ev = pointer_event(kind, &pointer, &cx, false);
         assert_eq!(ev.kind, kind);
         assert_eq!(ev.pos, view.to_doc(at));
         assert_eq!(ev.pressure, 0.5);
         assert_eq!(ev.pen, None, "a mouse has no pose");
     }
+}
+
+/// The physical Control key is kept in `ctrl` even where the normalised modifiers report it as Cmd.
+#[test]
+fn a_pointer_event_keeps_the_physical_control_key() {
+    let view = view();
+    let cx = context(view);
+    let at = egui::pos2(250.0, 175.0);
+    // Off macOS egui reports Ctrl as Cmd: the normalised modifiers have `ctrl` false.
+    let cmd = craft::keymap::Mods { cmd: true, ..craft::keymap::Mods::NONE };
+    let pointer = ToolPointer::new(at, craft::behavior::PointerButton::Primary, 0.0).mods(cmd);
+    let ev = pointer_event(PointerKind::Drag, &pointer, &cx, true);
+    assert!(ev.mods.cmd && ev.mods.ctrl, "{:?}", ev.mods);
+    let ev = pointer_event(PointerKind::Drag, &pointer, &cx, false);
+    assert!(ev.mods.cmd && !ev.mods.ctrl, "{:?}", ev.mods);
 }
 
 /// A pick that consumed a press is not a click of the run: pick, then a single, then a double.

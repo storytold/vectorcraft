@@ -144,13 +144,17 @@ fn pen_pose(pointer: &ToolPointer, view: &CanvasView) -> Option<PenPose> {
 }
 
 /// The engine's event of `kind` for `pointer`: the document point under it, the modifiers (Space and Backquote from
-/// the keys held), the pressure and the pen's pose.
-pub(crate) fn pointer_event(kind: PointerKind, pointer: &ToolPointer, cx: &ToolContext<'_>) -> PointerEvent {
+/// the keys held, and `raw_ctrl` for the physical Control key), the pressure and the pen's pose.
+pub(crate) fn pointer_event(kind: PointerKind, pointer: &ToolPointer, cx: &ToolContext<'_>, raw_ctrl: bool) -> PointerEvent {
     let Some(space) = cx.space() else { return PointerEvent::new(kind, 0.0, 0.0) };
+    let mut mods = tool_mods(pointer.mods, cx.held(Key::Space));
+    // Off macOS egui reports Ctrl as Cmd, which the normalised modifiers fold into `cmd` and leave `ctrl` false:
+    // the tools read `ctrl` for the physical Control key, as [`held_tool_mods`] keeps it for key events.
+    mods.ctrl |= raw_ctrl;
     PointerEvent {
         kind,
         pos: space.view.to_doc(pointer.pos),
-        mods: tool_mods(pointer.mods, cx.held(Key::Space)),
+        mods,
         backquote: cx.held(Key::Backtick),
         pressure: pointer.sample.pressure,
         pen: pen_pose(pointer, &space.view),
@@ -303,9 +307,17 @@ impl<'a> SessionTool<'a> {
     fn at_release(&self, pointer: &ToolPointer, mut ev: PointerEvent) -> PointerEvent {
         let frame = craft::ui::runtime::pointer::frame(&self.ctx);
         if frame.release == Some(pointer.button) {
-            ev.mods = tool_mods(frame.pick_mods, ev.mods.space);
+            // Keep the physical Control flag the pointer event carries: off macOS the normalised `pick_mods` folds
+            // Ctrl into Cmd and leaves `ctrl` false.
+            ev.mods = Mods { ctrl: ev.mods.ctrl, ..tool_mods(frame.pick_mods, ev.mods.space) };
         }
         ev
+    }
+
+    /// Whether the physical Control key is down now: off macOS egui folds it into Cmd in the normalised modifiers,
+    /// so the tools' `ctrl` reads it from egui's own modifiers, as [`held_tool_mods`] does for keys.
+    fn raw_ctrl(&self) -> bool {
+        self.ctx.input(|i| i.modifiers.ctrl)
     }
 
     /// `ev` with Alt held where art this gesture carried off the canvas keeps the copy it has shown
@@ -326,7 +338,7 @@ impl<'a> SessionTool<'a> {
     }
 
     fn send(&self, kind: PointerKind, pointer: &ToolPointer, cx: &ToolContext<'_>) {
-        dispatch(&mut self.app(), &pointer_event(kind, pointer, cx), self.view);
+        dispatch(&mut self.app(), &pointer_event(kind, pointer, cx, self.raw_ctrl()), self.view);
     }
 
     /// Takes `key` for the tool when it claims it; whether it did.
@@ -488,7 +500,7 @@ fn engine_key(chord: Chord) -> Option<(EngineKey, bool)> {
 impl CanvasTool for SessionTool<'_> {
     fn each_pass(&mut self, cx: &mut ToolContext<'_>) {
         // The host supplies its latest pointer sample here, including the pen pose while the pen is still.
-        self.rehover = cx.pointer.filter(|_| cx.space().is_some()).map(|pointer| pointer_event(PointerKind::Move, &pointer, cx));
+        self.rehover = cx.pointer.filter(|_| cx.space().is_some()).map(|pointer| pointer_event(PointerKind::Move, &pointer, cx, self.raw_ctrl()));
     }
 
     fn press(&mut self, pointer: &ToolPointer, cx: &mut ToolContext<'_>) -> ToolAction {
@@ -502,7 +514,7 @@ impl CanvasTool for SessionTool<'_> {
         // Rearrange waiting for its click takes the press whole: the grid's top-left goes where it was pressed, and the
         // tool gets no press, drag or release.
         if crate::dialogs::rearrange_artboards::refresh_placement(&mut app) && !app.any_dialog_open() {
-            let at = pointer_event(PointerKind::Down, pointer, cx).pos;
+            let at = pointer_event(PointerKind::Down, pointer, cx, self.raw_ctrl()).pos;
             crate::dialogs::rearrange_artboards::place(&mut app, Some(at));
             return ToolAction::Done;
         }
@@ -532,7 +544,7 @@ impl CanvasTool for SessionTool<'_> {
         // A length being typed in the Path Length panel goes to the paths it was typed for. The canvas has not shown them at
         // that length yet, so the press still picks from the art it was aimed at.
         let shown = crate::panels::path_length::commit_draft(&mut app);
-        let mut ev = pointer_event(PointerKind::Down, pointer, cx);
+        let mut ev = pointer_event(PointerKind::Down, pointer, cx, self.raw_ctrl());
         // Brush Options' Key Color pick samples the click whatever is held: Cmd or Ctrl lends no selection tool.
         let key_pick = crate::dialogs::brush_art_options::key_color_pick_active(&app);
         if key_pick {
@@ -582,7 +594,7 @@ impl CanvasTool for SessionTool<'_> {
     fn drag(&mut self, pointer: &ToolPointer, cx: &mut ToolContext<'_>) {
         if self.app().ui.screen_mode == 3 {
             // A drag in Presentation Mode is no click.
-            self.app().canvas.last_drag = Some((pointer.pos, pointer_event(PointerKind::Drag, pointer, cx)));
+            self.app().canvas.last_drag = Some((pointer.pos, pointer_event(PointerKind::Drag, pointer, cx, self.raw_ctrl())));
             return;
         }
         // Art carried off the canvas waits where it last moved; back on the canvas the move goes on.
@@ -597,7 +609,7 @@ impl CanvasTool for SessionTool<'_> {
         let carried = super::drops::carry_out(&mut self.app(), cx, pointer, covered);
         if !carried {
             // The moves of the pass that releases the press came before its release, with the keys held then.
-            let ev = self.keeping_copy(self.at_release(pointer, pointer_event(PointerKind::Drag, pointer, cx)));
+            let ev = self.keeping_copy(self.at_release(pointer, pointer_event(PointerKind::Drag, pointer, cx, self.raw_ctrl())));
             self.send_sample(ev);
             self.app().canvas.last_drag = Some((pointer.pos, ev));
         }
@@ -616,7 +628,7 @@ impl CanvasTool for SessionTool<'_> {
         }
         drop(app);
         // The press ends where it went up, with the keys held at its release.
-        let up = self.keeping_copy(self.at_release(pointer, pointer_event(PointerKind::Up, pointer, cx)));
+        let up = self.keeping_copy(self.at_release(pointer, pointer_event(PointerKind::Up, pointer, cx, self.raw_ctrl())));
         let covered = self.covered(pointer);
         let screen_press = self.app().canvas.screen_press.take();
         if let Some(press) = screen_press {
@@ -676,7 +688,7 @@ impl CanvasTool for SessionTool<'_> {
             self.app().session.set_tool_option("editAtPress", &json!(true));
             for kind in [PointerKind::Down, PointerKind::Up] {
                 // Without Cmd, so the Type tool takes the click instead of lending a selection tool.
-                let mut ev = pointer_event(kind, pointer, cx);
+                let mut ev = pointer_event(kind, pointer, cx, self.raw_ctrl());
                 ev.mods.cmd = false;
                 dispatch(&mut self.app(), &ev, self.view);
             }
