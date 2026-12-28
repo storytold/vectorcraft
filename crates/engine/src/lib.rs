@@ -746,7 +746,7 @@ pub struct Session {
     pub search_threads: Option<usize>,
     /// Each open document's linked files' size and modification time when last seen (linked
     /// files changing while the document is open, [`link_watch`]).
-    pub link_stamps: std::collections::HashMap<(u64, String), link_watch::Stamp>,
+    pub link_stamps: std::collections::HashMap<(u64, cmd::links::WatchedPlace), link_watch::Seen>,
     /// The stamps being taken on a worker thread ([`Session::start_link_scan`]).
     pub link_scan: Option<link_watch::LinkScan>,
     /// Result of the last desktop DCS plate content check.
