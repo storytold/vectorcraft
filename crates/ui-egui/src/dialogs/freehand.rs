@@ -33,7 +33,7 @@ use craft::ui::patterns::form_dialogs::{CustomContext, DialogFields, FieldValue,
 use craft::ui::primitives::{ContentPainterCx, PaintShape};
 use craft::ui::runtime::env::UnitKind;
 use craft::ui::sections::{DialogRole, FooterButton};
-use craft::ui::text::NumberField;
+use craft::ui::text::{NumberField, NumberOutput};
 use craft::ui::value_drag::{Slider, SliderScale};
 use egui::{Response, Ui};
 use serde_json::{Map, Value, json};
@@ -141,9 +141,9 @@ fn fidelity_round(v: f64) -> f64 {
 
 /// The Fidelity field of tool `tool`, showing `v` to two decimals from the tool's lowest Fidelity to
 /// 100 and stepping by [`fidelity_step`], named by the label drawn just before it. Returns the field's
-/// edit events: the value typed or stepped to as a proposal, then its commit, or the cancel that
+/// output, including the value typed or stepped to as a proposal, then its commit, or the cancel that
 /// restores `v`. The Contextual Task Bar shows the Smooth tool's.
-pub(crate) fn fidelity_field(ui: &mut Ui, id: &str, v: f64, tool: &str) -> EditEvents<Option<f64>> {
+pub(crate) fn fidelity_field(ui: &mut Ui, id: &str, v: f64, tool: &str) -> NumberOutput {
     let min = vectorcraft_tools::draw2::min_fidelity(tool);
     NumberField::new(tl!("Fidelity"), Bind::given(Some(v)))
         .id_salt(id.to_owned())
@@ -152,8 +152,6 @@ pub(crate) fn fidelity_field(ui: &mut Ui, id: &str, v: f64, tool: &str) -> EditE
         .fixed_decimals(2)
         .stepper(|v, dir, scale| fidelity_step(v, f64::from(dir) * scale))
         .show(ui)
-        .edit
-        .events
 }
 
 /// The Fidelity row: a logarithmic slider from the tool's lowest Fidelity to [`FIDELITY_MAX`] with the field at its
@@ -186,6 +184,8 @@ fn fidelity_row(ui: &mut Ui, fields: &mut DialogFields, cx: &mut CustomContext, 
         }
         slid_events.extend(slid.events);
         let typed = fidelity_field(ui, "fidelity-field", v, tool);
+        cx.unparsed(typed.edit.unparsed);
+        let typed = typed.edit.events;
         if let Some(x) = typed.landed().and_then(|typed| typed.to_owned()) {
             set = Some(x);
         }
@@ -316,6 +316,7 @@ fn within_row(key: &'static str, check_label: &'static str, field_label: &'stati
                     .commit_decimals(0)
                     .id_salt("pixels")
                     .show(ui);
+                cx.unparsed(typed.edit.unparsed);
                 if enabled && let Some(Some(x)) = typed.edit.events.landed() {
                     let x = x.clamp(0.0, 100.0);
                     if x == 0.0 && checked_now {

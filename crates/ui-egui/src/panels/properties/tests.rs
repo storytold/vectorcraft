@@ -2301,10 +2301,16 @@ fn a_tool_highlight_picker_applies_only_to_the_option_it_opened_on() {
     use craft::ui::dialog::StackDialog as _;
 
     for (tool, enabled, key) in [("livePaintBucket", "highlight", "color"), ("shapeBuilder", "highlightStroke", "highlightColor")] {
-        for action in ["accept", "cancel", "disable", "replace"] {
+        for action in ["accept", "cancel", "disable", "replace", "switch tool", "switch document", "revert"] {
             let mut app = new_app();
             app.select_tool(tool);
             app.run("tool.setOption", json!({"key": enabled, "value": true})).unwrap();
+            let dir = (action == "revert").then(|| vectorcraft_testkit::TempDir::new("tool-highlight-revert"));
+            if let Some(dir) = &dir {
+                app.services.read = Some(Box::new(|path| std::fs::read(path).map_err(|e| e.to_string())));
+                app.services.write = Some(Box::new(|path, bytes| std::fs::write(path, bytes).map_err(|e| e.to_string())));
+                app.run("file.saveAs", json!({"path": dir.join("Art.vectorcraft")})).unwrap();
+            }
             let before = app.session.tool_options_of(tool)[key].clone();
             let mut panel = Panel::new(app, |app, ui| {
                 show(app, ui);
@@ -2330,6 +2336,25 @@ fn a_tool_highlight_picker_applies_only_to_the_option_it_opened_on() {
                     panel.app().run("tool.setOption", json!({"key": key, "value": "#abcdef"})).unwrap();
                     tool_option(&panel, tool, key)
                 }
+                "switch tool" => {
+                    panel.app().select_tool("selection");
+                    assert_eq!(panel.app().session.tool_id(), "selection");
+                    before
+                }
+                "switch document" => {
+                    let uid = panel.app().session.active().unwrap().uid;
+                    panel.app().run("file.new", json!({"width": 400, "height": 300})).unwrap();
+                    assert_ne!(panel.app().session.active().unwrap().uid, uid);
+                    assert_eq!(panel.app().session.tool_id(), tool);
+                    before
+                }
+                "revert" => {
+                    let reverts = panel.app().session.active().unwrap().reverts;
+                    panel.app().run("file.revert", json!({"confirmed": true})).unwrap();
+                    assert_eq!(panel.app().session.active().unwrap().reverts, reverts + 1);
+                    assert_eq!(panel.app().session.tool_id(), tool);
+                    before
+                }
                 _ => before,
             };
             if action == "cancel" {
@@ -2339,6 +2364,7 @@ fn a_tool_highlight_picker_applies_only_to_the_option_it_opened_on() {
             }
             panel.frame();
             assert_eq!(tool_option(&panel, tool, key), expected, "{tool}: {action}");
+            assert_eq!(tool_option(&panel, tool, enabled).as_bool(), Some(action != "disable"), "{tool}: {action}");
         }
     }
 }
@@ -2371,6 +2397,72 @@ fn a_custom_gap_length_is_saved_before_the_canvas_takes_the_press() {
         panel.app().run("tool.setOption", json!({"key": "gapDetection", "value": false})).unwrap();
         commit_tool_draft(&mut panel.app());
         assert_eq!(gap(&panel), Some(9.5), "{tool}: Gap Detection dims the field and drops the draft");
+    }
+}
+
+#[test]
+fn clamped_option_form_fields_report_the_range() {
+    use craft::ui::text::TextWords;
+    use vectorcraft_tools::builder::{LP_BUCKET_WIDTH_RANGE, LP_SELECT_WIDTH_RANGE, SHAPE_BUILDER_MAX_GAP};
+
+    let gap = (0.0, SHAPE_BUILDER_MAX_GAP);
+    for (tool, field, key, unit, (low, high)) in [
+        ("shapeBuilder", "Custom", "gapLength", UnitKind::Points, gap),
+        ("fillArea", "Custom", "gapLength", UnitKind::Points, gap),
+        ("livePaintBucket", "Width", "width", UnitKind::Pixels, LP_BUCKET_WIDTH_RANGE),
+        ("livePaintSelection", "Width", "width", UnitKind::Pixels, LP_SELECT_WIDTH_RANGE),
+    ] {
+        let mut panel = tool_panel(tool);
+        if key == "gapLength" {
+            panel.app().run("tool.setOption", json!({"values": {"gapDetection": true, "gapLength": 9.5}})).unwrap();
+        } else if tool == "livePaintBucket" {
+            panel.app().run("tool.setOption", json!({"key": "highlight", "value": true})).unwrap();
+        }
+        type_over(&mut panel, field, &(high + 10.0).to_string());
+        panel.key(Key::Enter, Modifiers::NONE);
+        let env = Env::of_root(panel.ctx());
+        let units = env.units();
+        let words = env.words::<TextWords>();
+        let symbol = units.symbol(unit);
+        let end = |value| words.range_end.fill(&[("n", &units.number(value, 0..=1)), ("unit", &symbol)]);
+        let expected = words.range_value.fill(&[("low", &end(low)), ("high", &end(high))]);
+        assert_eq!(tool_option(&panel, tool, key).as_f64(), Some(high), "{tool}");
+        assert_eq!(panel.app().ui.status, expected, "{tool}");
+    }
+}
+
+#[test]
+fn a_clamped_liquify_intensity_reports_the_range() {
+    use craft::ui::text::TextWords;
+
+    let mut panel = tool_panel("scallop");
+    type_over(&mut panel, "Intensity", "120");
+    panel.key(Key::Enter, Modifiers::NONE);
+    let env = Env::of_root(panel.ctx());
+    let percent = |value| env.units().text(UnitKind::Percent, value, 0..=0);
+    let expected = env.words::<TextWords>().range_integer.fill(&[("low", &percent(1.0)), ("high", &percent(100.0))]);
+    assert_eq!(tool_option(&panel, "scallop", "intensity").as_f64(), Some(1.0));
+    assert_eq!(panel.app().ui.status, expected);
+}
+
+#[test]
+fn an_invalid_suffix_withdraws_a_custom_rows_canvas_draft() {
+    for (tool, field, key) in
+        [("eraser", "Size Value", "size"), ("pencil", "Fidelity", "fidelity"), ("pencil", "Edit selected paths within", "editWithin")]
+    {
+        for suffix in ["", "abc"] {
+            let mut panel = tool_panel(tool);
+            let before = tool_option(&panel, tool, key);
+            assert_ne!(before.as_f64(), Some(50.0), "{field}");
+            type_over(&mut panel, field, "50");
+            if !suffix.is_empty() {
+                panel.type_text(suffix);
+            }
+            assert_eq!(tool_option(&panel, tool, key), before, "{field}: typing alone saves nothing");
+            commit_tool_draft(&mut panel.app());
+            let expected = if suffix.is_empty() { json!(50.0) } else { before };
+            assert_eq!(tool_option(&panel, tool, key).as_f64(), expected.as_f64(), "{field}: 50{suffix}");
+        }
     }
 }
 

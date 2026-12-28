@@ -16,7 +16,7 @@ use vectorcraft_tools::addons::{anchor_eraser, extend_path, measure_inspect, tan
 use vectorcraft_tools::distort::liquify::LiquifyKind;
 use vectorcraft_tools::settings::{LIQUIFY, SYMBOLISM};
 
-use super::tool_rows::{RowsOf, option_rows};
+use super::tool_rows::{RowsOf, option_rows, range_message};
 use crate::VectorcraftApp;
 use crate::dialogs::tool_options::ToolRows;
 
@@ -229,7 +229,7 @@ fn liquify_fields(app: &mut VectorcraftApp, ui: &mut Ui, tool: &'static str) {
         Field::new(name).show(ui, |ui, _| {
             let field =
                 NumberField::length(name, Bind::given(now), lengths).range(0.5..=10_000.0).scrub_by_label().edit_target(edit_target.fields_id());
-            let (out, text) = show_number(ui, field);
+            let (out, text) = show_number(ui, field, &mut edits.range_status);
             edits.edited(key, now, &out, text, |v| v);
         });
     }
@@ -247,7 +247,7 @@ fn liquify_fields(app: &mut VectorcraftApp, ui: &mut Ui, tool: &'static str) {
             // A value typed is also dropped when Use Pressure Pen dims the field, and when the saved fraction changes
             // without changing the whole percentage shown.
             .edit_target((target, pressure, opts["intensity"].as_f64().map(f64::to_bits)));
-        let (out, text) = show_number(ui, field);
+        let (out, text) = show_number(ui, field, &mut edits.range_status);
         edits.edited("intensity", intensity, &out, text, |v| v.round() / 100.0);
     });
     if kind == LiquifyKind::Twirl {
@@ -258,7 +258,7 @@ fn liquify_fields(app: &mut VectorcraftApp, ui: &mut Ui, tool: &'static str) {
                 .range(-180.0..=180.0)
                 .scrub_by_label()
                 .edit_target(target);
-            let (out, text) = show_number(ui, field);
+            let (out, text) = show_number(ui, field, &mut edits.range_status);
             edits.edited("rate", now, &out, text, |v| v);
         });
     }
@@ -266,7 +266,7 @@ fn liquify_fields(app: &mut VectorcraftApp, ui: &mut Ui, tool: &'static str) {
         let now = opts["complexity"].as_f64();
         Field::new(tl!("Complexity")).show(ui, |ui, _| {
             let field = NumberField::new(tl!("Complexity"), Bind::given(now)).range(0.0..=15.0).step(1.0).scrub_by_label().edit_target(target);
-            let (out, text) = show_number(ui, field);
+            let (out, text) = show_number(ui, field, &mut edits.range_status);
             edits.edited("complexity", now, &out, text, |v| v);
         });
     }
@@ -296,7 +296,7 @@ fn symbolism_fields(app: &mut VectorcraftApp, ui: &mut Ui, tool: &'static str) {
     Field::new(tl!("Diameter")).show(ui, |ui, _| {
         let field =
             NumberField::length(tl!("Diameter"), Bind::given(diameter), lengths).range(2.0..=2000.0).scrub_by_label().edit_target(target.fields_id());
-        let (out, text) = show_number(ui, field);
+        let (out, text) = show_number(ui, field, &mut edits.range_status);
         edits.edited("diameter", diameter, &out, text, |v| v);
     });
     symbolism_number(ui, &mut edits, "intensity", tl!("Intensity"), tool != "symbolSprayer");
@@ -314,7 +314,7 @@ fn symbolism_number(ui: &mut Ui, edits: &mut ToolEdits<'_>, key: &'static str, n
             .enabled(enabled)
             .scrub_by_label()
             .edit_target((edits.target.document_tool(), key));
-        let (out, text) = show_number(ui, field);
+        let (out, text) = show_number(ui, field, &mut edits.range_status);
         edits.edited(key, value, &out, text, |v| v);
     });
 }
@@ -339,12 +339,13 @@ struct ToolEdits<'a> {
     target: EditTarget,
     set: Map<String, Value>,
     draft: Option<ToolDraft>,
+    range_status: Option<String>,
 }
 
 impl<'a> ToolEdits<'a> {
     fn begin(app: &mut VectorcraftApp, opts: &'a Value, target: EditTarget) -> Self {
         let draft = take_number_draft(app, opts, &target);
-        Self { opts, target, set: Map::new(), draft }
+        Self { opts, target, set: Map::new(), draft, range_status: None }
     }
 
     fn edited(&mut self, key: &'static str, shown: Option<f64>, out: &NumberOutput, text: Option<Option<bool>>, to_option: fn(f64) -> f64) {
@@ -361,6 +362,9 @@ impl<'a> ToolEdits<'a> {
 
     fn finish(self, app: &mut VectorcraftApp) {
         app.ui.properties_panel.tool_draft = self.draft.map(|draft| ToolDraft { shown: true, ..draft });
+        if let Some(message) = self.range_status {
+            app.status(message);
+        }
         if !self.set.is_empty() {
             set_options(app, self.target.tool, self.set);
         }
@@ -421,26 +425,37 @@ fn option_form_fields(app: &mut VectorcraftApp, ui: &mut Ui, tool: &'static str)
     let options = app.session.tool_options_of(tool);
     let mut draft = take_number_draft(app, &options, &target);
     let mut shown = false;
+    let mut range_status = None;
+    let status_sets = app.ui.status_sets;
     crate::dialogs::option_form::tool_properties(app, ui, tool, &mut |ui, key, field, current, enabled| {
         let before = options[key].as_f64();
         let field = field.edit_target((target.document_tool(), target.highlight, target.gap_detection, before.map(f64::to_bits)));
-        let (out, text) = show_number(ui, field);
+        let (out, text) = show_number(ui, field, &mut range_status);
         if enabled {
             shown = true;
             track_number_draft(&mut draft, target, key, before, Some(current), (&out, text), |value| value);
         }
         out.edit.events.committed().copied().flatten()
     });
+    if let Some(message) = range_status
+        && app.ui.status_sets == status_sets
+    {
+        app.status(message);
+    }
     app.ui.properties_panel.tool_draft = draft.filter(|_| shown).map(|draft| ToolDraft { shown: true, ..draft });
 }
 
-/// Reads the field's painted text. A focused field that paints no text counts as unknown while the input leaves
-/// its text alone. If input may have edited the unseen text, the field has no press-ready number.
-fn show_number(ui: &mut Ui, field: NumberField<'_>) -> (NumberOutput, Option<Option<bool>>) {
+/// Records a range message on commit and reads the field's painted text. A focused field that paints no text counts
+/// as unknown while the input leaves its text alone. If input may have edited the unseen text, the field has no
+/// press-ready number.
+fn show_number(ui: &mut Ui, field: NumberField<'_>, range_status: &mut Option<String>) -> (NumberOutput, Option<Option<bool>>) {
     let ctx = ui.ctx().clone();
     let layer = ui.layer_id();
     let start = painted_shapes(ui);
     let out = field.show(ui);
+    if let Some(alert) = &out.out_of_range {
+        *range_status = Some(range_message(alert, &Env::of(ui)));
+    }
     let text = out.caret.map(|_| {
         let decimal = Env::of(ui).format().separators().0;
         ctx.graphics(|graphics| {

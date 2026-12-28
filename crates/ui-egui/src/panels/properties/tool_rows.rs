@@ -134,7 +134,7 @@ pub(super) fn option_rows(app: &mut VectorcraftApp, ui: &mut Ui, tool: &'static 
 }
 
 /// Formats the range and units for a clamped entry using the dialog's range messages.
-fn range_message(alert: &RangeAlert, env: &Env) -> String {
+pub(super) fn range_message(alert: &RangeAlert, env: &Env) -> String {
     let words = env.words::<TextWords>();
     let units = env.units();
     let unit = alert.unit.as_ref().map(|unit| env.view().resolve(unit));
