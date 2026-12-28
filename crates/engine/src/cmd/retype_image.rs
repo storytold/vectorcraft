@@ -408,7 +408,7 @@ pub(super) fn letters_of(parts: Vec<BezPath>, keep: impl Fn(Rect) -> bool, trunc
 }
 
 /// The largest ink part is a frame when its single rectangular opening contains two separated
-/// rows of smaller parts. An isolated letter with a counter still goes to the matcher.
+/// rows of smaller parts, each with side-by-side parts. A counter with isolated marks stays in the matcher.
 fn around_rows(parts: &[BezPath]) -> Result<Option<usize>> {
     let mut frame = None;
     let mut area = 0.0;
@@ -434,8 +434,8 @@ fn around_rows(parts: &[BezPath]) -> Result<Option<usize>> {
         return Ok(None);
     }
     let inside = |b: Rect| b.x0 > opening.x0 && b.y0 > opening.y0 && b.x1 < opening.x1 && b.y1 < opening.y1;
-    let mut top_row_bottom = f64::INFINITY;
-    let mut lower_row_top = f64::NEG_INFINITY;
+    let min_height = (opening.height() * 0.06).clamp(1.0, 6.0);
+    let mut inside_parts = Vec::new();
     // Check at most a trace's worth of outline elements. Without enough evidence the frame remains available for matching.
     let mut left = MAX_ANCHORS;
     let work = hole.len().saturating_mul(4);
@@ -444,18 +444,28 @@ fn around_rows(parts: &[BezPath]) -> Result<Option<usize>> {
             vectorcraft_doc::cancel::check()?;
         }
         let b = part.bounding_box();
-        if b.height() < 6.0 || b.height() * 2.0 >= opening.height() || !inside(b) {
+        if b.height() < min_height || b.height() * 2.0 >= opening.height() || !inside(b) {
             continue;
         }
         let Some(remaining) = left.checked_sub(work) else { break };
         left = remaining;
         let corners = [(b.x0, b.y0), (b.x1, b.y0), (b.x0, b.y1), (b.x1, b.y1)];
         if corners.into_iter().all(|(x, y)| hole.winding(kurbo::Point::new(x, y)) != 0) {
-            top_row_bottom = top_row_bottom.min(b.y1);
-            lower_row_top = lower_row_top.max(b.y0);
-            if top_row_bottom < lower_row_top {
+            if inside_parts.len() == MAX_PARTS {
+                return Ok(None);
+            }
+            inside_parts.push((b, ()));
+        }
+    }
+    let mut top_row_bottom = f64::INFINITY;
+    for (bounds, row) in reading_rows(inside_parts) {
+        let left_edge = row.iter().map(|(b, ())| b.x1).fold(f64::INFINITY, f64::min);
+        let right_edge = row.iter().map(|(b, ())| b.x0).fold(f64::NEG_INFINITY, f64::max);
+        if left_edge < right_edge {
+            if top_row_bottom < bounds.y0 {
                 return Ok(Some(frame));
             }
+            top_row_bottom = top_row_bottom.min(bounds.y1);
         }
     }
     Ok(None)

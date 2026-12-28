@@ -1541,20 +1541,39 @@ fn image_parts_stacked_over_a_letter_join_it_and_rows_read_in_order() {
 fn retype_does_not_mix_rows_inside_an_image_frame() {
     use kurbo::{Rect, Shape};
 
-    let top_left = Rect::new(10.0, 10.0, 18.0, 22.0);
-    let top_right = Rect::new(30.0, 10.0, 38.0, 22.0);
-    let bottom_left = Rect::new(10.0, 35.0, 18.0, 47.0);
-    let bottom_right = Rect::new(30.0, 35.0, 38.0, 47.0);
+    let top_left = Rect::new(10.0, 10.0, 18.0, 15.0);
+    let top_right = Rect::new(30.0, 10.0, 38.0, 15.0);
+    let bottom_left = Rect::new(10.0, 35.0, 18.0, 40.0);
+    let bottom_right = Rect::new(30.0, 35.0, 38.0, 40.0);
     let mut frame = Rect::new(0.0, 0.0, 50.0, 58.0).to_path(0.1);
     frame.extend(Rect::new(3.0, 3.0, 47.0, 55.0).path_elements(0.1));
     let mut counter = top_right.to_path(0.1);
-    counter.extend(Rect::new(32.0, 12.0, 36.0, 20.0).path_elements(0.1));
+    counter.extend(Rect::new(32.0, 11.0, 36.0, 14.0).path_elements(0.1));
     let parts = vec![frame, bottom_left.to_path(0.1), counter, bottom_right.to_path(0.1), top_left.to_path(0.1)];
     let mut truncated = false;
     let letters = super::image::letters_of(parts, |_| true, &mut truncated).unwrap();
 
     assert_eq!(letters.iter().map(Shape::bounding_box).collect::<Vec<_>>(), [top_left, top_right, bottom_left, bottom_right]);
     assert_eq!(letters[1].subpaths().count(), 2, "the letter keeps its counter");
+    assert!(!truncated);
+}
+
+#[test]
+fn specks_inside_a_counter_do_not_hide_the_letter() {
+    use kurbo::{Rect, Shape};
+
+    let outer = Rect::new(0.0, 0.0, 40.0, 60.0);
+    let mut letter = outer.to_path(0.1);
+    letter.extend(Rect::new(5.0, 5.0, 35.0, 55.0).path_elements(0.1));
+    let mut truncated = false;
+    let letters = super::image::letters_of(
+        vec![letter, Rect::new(17.0, 15.0, 23.0, 21.0).to_path(0.1), Rect::new(17.0, 39.0, 23.0, 45.0).to_path(0.1)],
+        |_| true,
+        &mut truncated,
+    )
+    .unwrap();
+
+    assert!(letters.iter().any(|letter| letter.bounding_box() == outer && letter.subpaths().count() == 2));
     assert!(!truncated);
 }
 
