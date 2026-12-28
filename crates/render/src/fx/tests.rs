@@ -3622,7 +3622,7 @@ fn moved_rasters_name_the_image_there_was_no_room_to_decode_now() {
     let shadow = ("stylize.dropShadow", json!({"x": 4, "y": 3, "blur": 2}));
     let blur = ("blur.gaussian", json!({"radius": 2.0}));
     let _fonts = fonts_steady();
-    for effects in [vec![shadow.clone()], vec![blur.clone()], vec![shadow, blur]] {
+    for effects in [vec![shadow.clone()], vec![blur.clone()], vec![blur, shadow]] {
         let mut before = base.clone();
         before.node_mut(group_id).unwrap().appearance.effects =
             effects.iter().map(|(id, params)| Effect { id: (*id).into(), params: params.clone(), visible: true }).collect();
@@ -3640,9 +3640,12 @@ fn moved_rasters_name_the_image_there_was_no_room_to_decode_now() {
                 })
             })
         });
-        let (count, names) = (effects.len(), effects.iter().map(|(id, _)| *id).collect::<Vec<_>>());
+        let count = effects.len();
+        // A shadow after the blur falls from an image of the blurred content, made when it moves.
+        let making = if count == 1 { 1 } else { 3 };
+        let names = effects.iter().map(|(id, _)| *id).collect::<Vec<_>>();
         assert_eq!(frames[0], (0, true, false), "{names:?}: the first frame names its image");
-        assert_eq!(frames[1], (count, false, true), "{names:?}: the frame that moves the rasters names the new image only");
+        assert_eq!(frames[1], (making, false, true), "{names:?}: the frame that moves the rasters names the new image only");
         assert_eq!(frames[2], (count, false, true), "{names:?}: and so does the next frame");
     }
 }
@@ -6412,7 +6415,8 @@ fn a_plain_patch_does_not_build_unrelated_3d_art_to_cull_it() {
 
 #[test]
 fn a_drag_renders_raster_effects_within_the_drag_budget() {
-    let effects = vec![("stylize.dropShadow", json!({"x": 4, "y": 3, "blur": 7, "opacity": 80})), ("texture.texturizer", json!({}))];
+    // Listed after the filter, the shadow is a raster of its own beside the filtered content.
+    let effects = vec![("texture.texturizer", json!({})), ("stylize.dropShadow", json!({"x": 4, "y": 3, "blur": 7, "opacity": 80}))];
     let base = doc_with(Rect::new(20.0, 20.0, 80.0, 76.0), Color::rgb(0.9, 0.4, 0.1), effects);
     let id = base.layers[0].children().unwrap()[0].id;
     let mut d = base.clone();
@@ -6435,8 +6439,9 @@ fn a_drag_renders_raster_effects_within_the_drag_budget() {
     let _ = r.render(&base, 1600, 1000, view, &still);
     assert_eq!(r.stats.previewed, 0);
     let dragged = r.render(&d, 1600, 1000, view, &drag).pixels;
-    assert_eq!(r.stats.previewed, 2, "the shadow and the filtered content");
-    assert_eq!(r.stats.moved, 2, "counted as moved: the frame after the drag renders them again");
+    // The shadow falls from an image of the filtered content, whose filter runs once more for it.
+    assert_eq!(r.stats.previewed, 4, "the filtered content, the shadow, and its image of the content with the filter in it");
+    assert_eq!(r.stats.moved, 4, "counted as moved: the frame after the drag renders them again");
     assert!(r.pixel_fx.values().all(|e| e.moved) && r.shadows.values().all(|e| e.stamp < r.stamp), "only rasters marked moved kept");
     assert!(dragged != fresh, "at the drag's lower resolution");
     let after = r.render(&d, 1600, 1000, view, &still).pixels;

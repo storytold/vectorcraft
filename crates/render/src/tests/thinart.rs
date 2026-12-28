@@ -121,14 +121,16 @@ fn an_outside_stroke_and_an_inner_glow_follow_a_thin_fill() {
     }
 }
 
-/// Feather fades a thin fill and a thin stroke from the edges they are drawn with.
+/// Feather on a thin fill and on a thin stroke fades each from the edges it is drawn with. (On an object
+/// it fades from the outline of the path, and an open line has no area.)
 #[test]
 fn a_feathered_thin_line_shows() {
     let opts = RenderOptions { supersample_by: Some(2), ..smooth() };
     let sliver = shapes::rectangle(Rect::new(20.0, 49.9, 80.0, 50.1));
     let lines = [("fill", sliver, Appearance::basic(black(), Paint::None, 0.0)), ("stroke", across(), Appearance::basic(Paint::None, black(), 0.2))];
     for (what, path, mut look) in lines {
-        look.effects.push(Effect { id: "stylize.feather".into(), params: serde_json::json!({ "radius": 0.5 }), visible: true });
+        let feather = Effect { id: "stylize.feather".into(), params: serde_json::json!({ "radius": 0.5 }), visible: true };
+        look.items.iter_mut().for_each(|item| item.effects_mut().push(feather.clone()));
         let (least, most) = range(&exported(path, look, &opts));
         assert!(least > 0.0 && most < 1.0, "{what}: between {least} and {most} of a pixel in a column");
     }

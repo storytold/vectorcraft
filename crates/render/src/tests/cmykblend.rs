@@ -414,7 +414,8 @@ fn sketch_filters_on_copies_with_crop_marks_are_independent_of_visible_separatio
 }
 
 /// Separations Preview shows a Darkness shadow of filtered art on the visible plates: the shadow
-/// of black art holds no cyan, and the shadow of a group darkens the art a member's filter reads.
+/// of black art holds no cyan, one listed after a filter has the inks that the filter draws, and the
+/// shadow of a group darkens the art a member's filter reads.
 #[test]
 fn darkness_shadows_of_sketch_filtered_art_follow_visible_separations() {
     use vectorcraft_color::cms::ProofSetup;
@@ -431,9 +432,14 @@ fn darkness_shadows_of_sketch_filtered_art_follow_visible_separations() {
     };
     let relief = ("sketch.basRelief", serde_json::json!({}));
     let at = (55, 55);
-    let got = pixel(&filtered(ColorMode::Cmyk, &[(ART, BLACK_INK)], &[relief, shadow(0)]), at, &on_plate("Cyan"));
-    let want = pixel(&filtered(ColorMode::Cmyk, &[(ART, BLACK_INK)], &[shadow(0)]), at, &on_plate("Cyan"));
-    assert!(near(got, want, 8), "the cyan plate: {got:?}, expected {want:?}");
+    let art = |effects: &[_]| filtered(ColorMode::Cmyk, &[(ART, BLACK_INK)], effects);
+    assert_eq!(pixel(&art(&[shadow(0)]), at, &on_plate("Cyan")), [255; 4], "black art's shadow holds no cyan");
+    // The shadow falls 10 pt right of and below what the filter listed before it draws.
+    let (filter, cast) = (art(&[relief.clone()]), art(&[relief, shadow(0)]));
+    for plate in ["Cyan", "Black"] {
+        let (got, want) = (pixel(&cast, at, &on_plate(plate)), pixel(&filter, (45, 45), &on_plate(plate)));
+        assert!(near(got, want, 8), "the {plate} plate: {got:?}, expected {want:?}");
+    }
 
     let mut d = filtered(ColorMode::Cmyk, &[(ART, Color::cmyk(0.0, 0.0, 0.0, 0.2))], &[shadow(100)]);
     let layer = d.layers[0].id;

@@ -149,7 +149,8 @@ fn a_shadow_and_the_effects_beside_it_follow_the_listed_order_on_every_target() 
 #[test]
 fn a_shadow_after_an_inner_glow_keeps_its_own_color() {
     let drawn = render(&doc_with(with_effects(square(), vec![glow("stylize.innerGlow"), shadow()])));
-    let ([art, ..], [cast, ..]) = (drawn.pixel(15, 50), drawn.pixel(15 + SHIFT, 50));
+    // The first pixel inside the edge, where the glow is about 40% strong.
+    let ([art, ..], [cast, ..]) = (drawn.pixel(14, 50), drawn.pixel(14 + SHIFT, 50));
     assert!(art > 60, "the glow colors the art's edge: {art}");
     assert_eq!(cast, 0, "and not the shadow");
 }
