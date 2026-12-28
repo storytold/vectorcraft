@@ -35,6 +35,7 @@ use vectorcraft_pdf::{APP, ActiveProfiles, PdfSettings, check_tagged, default_pr
 
 use super::host::{HeldOptions, open_held_with};
 use crate::background::JobReply;
+use crate::menus::opt_text;
 use crate::{VectorcraftApp, file_asks, io};
 
 /// The `pending` reply of a save that waits for the Save PDF dialog.
@@ -151,9 +152,9 @@ pub(crate) fn open_for_save(app: &mut VectorcraftApp, params: &Value, mode: Save
 /// Open the preset editor on the saved preset `name`, or on a new preset starting from `preset`
 /// (default: the app default).
 pub fn open_preset(app: &mut VectorcraftApp, params: &Value) -> Result<Value, String> {
-    let s = |k: &str| params.get(k).and_then(Value::as_str);
+    let preset = opt_text(params, "preset")?;
     let mut draft = PresetDraft::default();
-    let (base, editing) = match s("name") {
+    let (base, editing) = match opt_text(params, "name")? {
         Some(name) => {
             let p = app.session.prefs.pdf_presets.iter().find(|p| p.name.eq_ignore_ascii_case(name.trim()));
             let p = p.ok_or_else(|| format!("no saved PDF preset named `{name}` (built-in presets are read-only: start a new one from them)"))?;
@@ -161,7 +162,7 @@ pub fn open_preset(app: &mut VectorcraftApp, params: &Value) -> Result<Value, St
             (p.name.clone(), p.name.clone())
         }
         None => {
-            let base = s("preset").map_or_else(|| default_preset_name(APP).to_string(), str::to_string);
+            let base = preset.map_or_else(|| default_preset_name(APP).to_string(), str::to_string);
             draft.name = app.session.new_pdf_preset_name();
             (base, String::new())
         }
@@ -792,7 +793,7 @@ fn save_preset(app: &mut VectorcraftApp, editing: &str, answer: &PdfExportAnswer
         p.insert("newName".into(), json!(draft.name));
     }
     let r = app.run("pdf.preset.save", Value::Object(p))?;
-    super::pdf_presets::open(app, r["name"].as_str());
+    super::pdf_presets::open(app, r["name"].as_str())?;
     Ok(r)
 }
 

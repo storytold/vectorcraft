@@ -2471,6 +2471,39 @@ fn an_empty_password_still_asks_for_the_password() {
     assert!(!is_open(&app));
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn place_large_pdf_without_dialog(pages: usize, show_import_options: bool) {
+    let dir = vectorcraft_testkit::TempDir::new("place-large-pdf");
+    let path = dir.join("art.pdf");
+    let pages = vec![PdfPage::new(100.0, 100.0, "0 g 0 0 10 10 re f"); pages];
+    // An unused stream before the cross-reference table brings the file up to the excerpt reader's minimum size.
+    let padding = " ".repeat(1 << 20);
+    let stream = format!("<< /Length {} >>\nstream\n{padding}\nendstream", padding.len());
+    let bytes = pdf_with(&pages, &[&stream], None);
+    assert!(bytes.len() as u64 > crate::placing::MAX_HELD);
+    std::fs::write(&path, bytes).unwrap();
+
+    let mut app = app();
+    app.services.read = Some(Box::new(|_| panic!("the dialog check reads only parts of the file")));
+    app.services.open_source = Some(Box::new(|p| fileio::OpenFile::open(std::path::Path::new(p))));
+    let p = json!({"path": path.to_string_lossy(), "link": false, "showImportOptions": show_import_options});
+    crate::place::run_for_user(&mut app, &p).unwrap();
+    assert!(!is_open(&app));
+    assert_eq!(app.session.doc().unwrap().selection.objects.len(), 1);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_large_single_page_pdf_places_without_import_options() {
+    place_large_pdf_without_dialog(1, true);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_large_unencrypted_pdf_places_without_a_password_dialog() {
+    place_large_pdf_without_dialog(2, false);
+}
+
 /// A page number the Page field refuses when Tab leaves it goes back to the page shown before the edit, and OK places
 /// that page.
 #[test]

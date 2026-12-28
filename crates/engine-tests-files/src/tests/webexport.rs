@@ -387,6 +387,64 @@ fn slices_give_one_image_each_and_a_page() {
     assert!(html.contains(">A&amp;B<br>C</div>"), "{html}");
 }
 
+/// `slices: user` saves the user and object slices without the auto slices. It is an error when none of them is in
+/// the image, and a document without slices is one image.
+#[test]
+fn user_slices_leave_out_the_auto_slices() {
+    let user = json!({"slices": "user"});
+    let names = |s: &mut Session| -> Vec<String> {
+        files(&run(s, "document.exportForWeb", json!({"slices": "user"}))).into_iter().map(|(name, _)| name).collect()
+    };
+    let mut s = session(300.0, 200.0);
+    let a = rect(&mut s, [20.0, 20.0, 100.0, 60.0], "#ff8800");
+    assert_eq!(names(&mut s), ["Untitled-1.gif"], "no slices");
+
+    run(&mut s, "object.slice.make", json!({"ids": [a]}));
+    run(&mut s, "object.slice.options", json!({"name": "logo"}));
+    let b = run(&mut s, "object.slice.create", json!({"x": 150, "y": 100, "width": 100, "height": 50}))["id"].as_u64().unwrap();
+    run(&mut s, "object.slice.select", json!({"slices": [b]}));
+    run(&mut s, "object.slice.options", json!({"name": "banner"}));
+    run(&mut s, "object.slice.select", json!({}));
+    assert_eq!(names(&mut s), ["images/logo.gif", "images/banner.gif"]);
+    assert_eq!(run(&mut s, "document.exportForWeb.preview", user.clone())["slices"], 2);
+
+    let mut s = session(300.0, 200.0);
+    rect(&mut s, [20.0, 20.0, 100.0, 60.0], "#ff8800");
+    run(&mut s, "object.slice.create", json!({"x": 400, "y": 20, "width": 50, "height": 50}));
+    let e = s.execute("document.exportForWeb", &user).unwrap_err().to_string();
+    assert!(e.contains("no user slice"), "{e}");
+}
+
+/// Exporting only a No Image slice requires an HTML page. All Slices saves the auto slices as images
+/// without a page when the No Image slice covers only part of the artboard.
+#[test]
+fn slices_without_an_image_need_a_page() {
+    let mut s = session(300.0, 200.0);
+    rect(&mut s, [20.0, 20.0, 100.0, 60.0], "#ff8800");
+    run(&mut s, "object.slice.create", json!({"x": 50, "y": 50, "width": 100, "height": 60}));
+    run(&mut s, "object.slice.options", json!({"kind": "noImage", "text": "Hi"}));
+
+    let e = s.execute("document.exportForWeb", &json!({"slices": "user"})).unwrap_err().to_string();
+    assert!(e.contains("none of the slices"), "{e}");
+    let layout = run(&mut s, "slice.list", json!({}));
+    let auto_count = layout["slices"].as_array().unwrap().iter().filter(|slice| slice["source"] == "auto").count();
+    assert!(auto_count > 0);
+    let images = files(&run(&mut s, "document.exportForWeb", json!({"slices": "all"})));
+    assert_eq!(images.len(), auto_count);
+
+    let mut s = session(300.0, 200.0);
+    rect(&mut s, [20.0, 20.0, 100.0, 60.0], "#ff8800");
+    run(&mut s, "object.slice.create", json!({"x": 0, "y": 0, "width": 300, "height": 200}));
+    run(&mut s, "object.slice.options", json!({"kind": "noImage", "text": "Hi"}));
+    for slices in ["all", "user", "selected"] {
+        let e = s.execute("document.exportForWeb", &json!({"slices": slices})).unwrap_err().to_string();
+        assert!(e.contains("none of the slices"), "{slices}: {e}");
+        assert_eq!(run(&mut s, "document.exportForWeb.preview", json!({"slices": slices}))["slices"], 0, "{slices}");
+        let page = files(&run(&mut s, "document.exportForWeb", json!({"slices": slices, "output": "html"})));
+        assert_eq!(page.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["Untitled-1.html"], "{slices}");
+    }
+}
+
 /// An image of the art's bounds holds the slice of an object in a template sublayer of a filled layer,
 /// blank, as the image leaves the object out.
 #[test]

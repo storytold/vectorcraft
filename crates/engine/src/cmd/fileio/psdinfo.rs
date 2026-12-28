@@ -31,7 +31,12 @@ fn tell(file: Source<'_>) -> Result<Value> {
     let i = i.map_err(err)?;
     let (comps, comps_error): (Vec<Value>, _) = match comps {
         Ok(comps) => (comps.into_iter().map(|c| json!({"id": c.id, "name": c.name, "comment": c.comment})).collect(), None),
-        Err(error) => (vec![], Some(error)),
+        Err(error) => {
+            if let Some(cancelled) = super::psd_comp_cancelled(&error) {
+                return Err(cancelled);
+            }
+            (vec![], Some(error))
+        }
     };
     let mut result = json!({
         "format": if i.psb { "psb" } else { "psd" },

@@ -60,6 +60,7 @@ use vectorcraft_engine::cmd::fileio::{self, FileBytes};
 use vectorcraft_engine::file_access::{ScopeHandle, check_read};
 use vectorcraft_pdf::{Choice, CropTo, PdfError, TextAs};
 
+use super::import_opens::Held;
 use crate::VectorcraftApp;
 use crate::background::{JobReply, WORKER_STOPPED};
 use crate::io;
@@ -73,7 +74,7 @@ const BESIDE: [ColumnWidth; 2] = [ColumnWidth::Content; 2];
 /// The longest side of the rendered page preview, in points; the picture shows it at its token size.
 const PREVIEW_PX: f64 = 200.0;
 
-/// The file an import dialog reads (Import PDF, DXF Import Options, PSD Import Options).
+/// The file an import dialog reads (Import PDF, PSD Import Options).
 #[derive(Debug, Default)]
 pub struct DialogFile {
     /// The file's bytes, shared with what reads them.
@@ -89,6 +90,11 @@ impl DialogFile {
     /// The file `bytes` read from `origin`, with a token of its own.
     pub(super) fn new(bytes: Arc<Vec<u8>>, origin: ReadOrigin) -> Arc<Self> {
         Arc::new(Self { bytes, token: next_token(), origin })
+    }
+
+    /// The file for the place that the dialog's OK starts.
+    pub(super) fn held(&self) -> Held {
+        Held::Bytes(Arc::clone(&self.bytes))
     }
 }
 
@@ -138,14 +144,14 @@ pub(super) fn other_place_params(p: &Value, taken: &[&str]) -> Value {
     Value::Object(rest.map(|(k, v)| (k.clone(), v.clone())).collect())
 }
 
-/// `place` naming the dialog's file again: its `path`, or its `name` and bytes.
-pub(super) fn with_file(place: &Value, path: Option<&str>, name: &str, file: &DialogFile) -> Value {
+/// `place` naming the dialog's file again: its `path`, or its `name` and `bytes`.
+pub(super) fn with_file(place: &Value, path: Option<&str>, name: &str, bytes: &[u8]) -> Value {
     let mut p = if place.is_object() { place.clone() } else { json!({}) };
     match path {
         Some(path) => p["path"] = json!(path),
         None => {
             p["name"] = json!(name);
-            p["dataBase64"] = json!(vectorcraft_format::base64_encode(&file.bytes));
+            p["dataBase64"] = json!(vectorcraft_format::base64_encode(bytes));
         }
     }
     p
@@ -923,10 +929,20 @@ fn is_pdf_place_extension(ext: &str) -> bool {
     matches!(ext, "pdf" | "ai" | "ait")
 }
 
+/// Returns the page count of an unencrypted PDF on disk when its page tree can be read.
+fn place_page_count(app: &VectorcraftApp, p: &Value) -> Option<usize> {
+    p.get("path").and_then(Value::as_str).filter(|path| is_pdf_place_extension(&fileio::extension(path)))?;
+    let (_, file, _) = crate::placing::on_disk_to_ask(app, p, |_, head| head.starts_with(b"%PDF-"))?;
+    let source = file.source();
+    let pages = vectorcraft_pdf::page_count(source).ok()?;
+    source.finish().ok()?;
+    pages
+}
+
 /// `file.place` with params `p` asks first (true) when they name a PDF (`.pdf`, `.ai`, `.ait`)
 /// with several pages or a password and no `page`.
 pub fn offer_place(app: &mut VectorcraftApp, p: &Value) -> bool {
-    if p.get("page").is_some() {
+    if p.get("page").is_some() || place_page_count(app, p) == Some(1) {
         return false;
     }
     let Some(PlaceSource { name, bytes, path, origin }) = place_source(app, p, is_pdf_place_extension) else { return false };
@@ -946,6 +962,9 @@ fn gives_password(p: &Value) -> bool {
 pub fn offer_place_password(app: &mut VectorcraftApp, p: &Value) -> bool {
     // A `page` that isn't a page number is left for `file.place` to refuse.
     if gives_password(p) || p.get("page").is_some_and(|v| v.as_u64().is_none_or(|n| n == 0)) {
+        return false;
+    }
+    if place_page_count(app, p).is_some() {
         return false;
     }
     let Some(PlaceSource { name, bytes, path, origin }) = place_source(app, p, is_pdf_place_extension) else { return false };
@@ -1175,7 +1194,7 @@ fn confirm(app: &mut VectorcraftApp, s: &State) -> Result<(), String> {
     // Another file that opens is told apart by [`check_other`].
     let mut keeps = keepable && s.pdf;
     let r = if let Some(place) = &s.place {
-        let mut p = with_file(place, s.path.as_deref(), &s.name, &s.file);
+        let mut p = with_file(place, s.path.as_deref(), &s.name, &s.file.bytes);
         // Asked only for the password: a `page` and `crop` given with the file stand.
         let [page_given, crop_given] = ["page", "crop"].map(|k| s.password_only && p.get(k).is_some());
         if !page_given {
@@ -1200,7 +1219,8 @@ fn confirm(app: &mut VectorcraftApp, s: &State) -> Result<(), String> {
             }
             p["textAsDefaultForAi"] = json!(true);
         }
-        crate::place::run_from_dialog(app, &p, s.path.as_deref().filter(|_| s.other_path().is_none()), &s.file)
+        let path = s.path.as_deref().filter(|_| s.other_path().is_none());
+        crate::place::run_from_dialog(app, &p, path, s.file.held(), &s.file.origin)
     } else {
         let other_path = s.other_path();
         let mut p = json!({});

@@ -746,10 +746,14 @@ fn thumbnail(args: &[String]) -> Result<(), String> {
     let mut h = Headless::new();
     h.call("app.open", json!({"path": input})).map_err(|e| format!("{input}: {e}"))?;
     let doc = &h.session.doc().map_err(|e| e.to_string())?.doc;
+    let left_out = vectorcraft_render::made_art_left_out();
+    let img = vectorcraft_render::encode::first_artboard(doc, size);
+    if vectorcraft_render::made_art_left_out() != left_out {
+        errln!("{input}: the thumbnail leaves out some of the art that blends and effects make");
+    }
     // A picture without a visible pixel is an error, and the file manager keeps the file's icon.
-    let img = vectorcraft_render::encode::first_artboard(doc, size)
-        .filter(|img| img.pixels.as_chunks::<4>().0.iter().any(|px| px[3] != 0))
-        .ok_or_else(|| format!("{input}: the document shows nothing"))?;
+    let img =
+        img.filter(|img| img.pixels.as_chunks::<4>().0.iter().any(|px| px[3] != 0)).ok_or_else(|| format!("{input}: the document shows nothing"))?;
     let png = img.to_png().map_err(|e| format!("{input}: {e}"))?;
     write_whole(Path::new(output), &png, |tmp, out| std::fs::rename(tmp, out), &mut std::io::stderr()).map_err(|e| format!("{output}: {e}"))
 }
@@ -772,7 +776,7 @@ fn limit_thumbnail_time(timer: std::thread::Builder) -> Result<(), String> {
 /// than `size` or without a visible pixel, or can't be read: `thumbnail` then opens the document.
 fn embedded_thumbnail(input: &str, size: u32) -> Option<Vec<u8>> {
     let ext = Path::new(input).extension().and_then(|e| e.to_str())?;
-    if !(vectorcraft_format::is_native_ext(ext) || ext.eq_ignore_ascii_case("vctemplate")) {
+    if !vectorcraft_format::is_native_or_template_ext(ext) {
         return None;
     }
     let bytes = vectorcraft_quicklook::read_file(Path::new(input), THUMBNAIL_MAX_FILE).ok()?;

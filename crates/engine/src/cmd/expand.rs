@@ -935,7 +935,7 @@ fn expand_steps(s: &mut Session, p: &Value, mut paint: Option<&mut PaintGroups<'
     end_dimension_links(s, &mut ended)?;
     let rev0 = s.doc()?.revision;
     // The objects that all the blends may still make.
-    let mut left = vectorcraft_doc::live::MAX_GENERATED;
+    let mut left = vectorcraft_doc::live::max_generated();
     // Placed documents, and the blends that hold them, first: their art (type, strokes, gradients)
     // expands below.
     let mut in_blends = HashSet::new();
