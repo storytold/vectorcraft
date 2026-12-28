@@ -65,16 +65,16 @@ pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
         return Err("select the images to relink, or pass ids".into());
     }
     let check = app.session.execute("links.check", &json!({ "ids": ids })).map_err(|e| e.to_string())?;
-    // One row per file: objects showing different content of one file (pages of a PDF) share it.
-    let mut by_path: Vec<(Value, Value, Vec<Value>)> = vec![];
+    // Objects that share a stored path and find the same file can share a row.
+    let mut by_file: Vec<(Value, Value, Value, Vec<Value>)> = vec![];
     for l in check["links"].as_array().into_iter().flatten() {
         let ids = l["ids"].as_array().cloned().unwrap_or_default();
-        match by_path.iter_mut().find(|(path, _, _)| *path == l["path"]) {
-            Some((_, _, all)) => all.extend(ids),
-            None => by_path.push((l["path"].clone(), l["name"].clone(), ids)),
+        match by_file.iter_mut().find(|(path, found, _, _)| *path == l["path"] && *found == l["found"]) {
+            Some((_, _, _, all)) => all.extend(ids),
+            None => by_file.push((l["path"].clone(), l["found"].clone(), l["name"].clone(), ids)),
         }
     }
-    let mut links: Vec<Value> = by_path.into_iter().map(|(_, name, ids)| json!({ "name": name, "ids": ids })).collect();
+    let mut links: Vec<Value> = by_file.into_iter().map(|(_, _, name, ids)| json!({ "name": name, "ids": ids })).collect();
     // Embedded images have no link: each gets a row of its own, named as the Links panel lists it.
     let linked: Vec<&Value> = links.iter().flat_map(|l| l["ids"].as_array().into_iter().flatten()).collect();
     let mut embedded: Vec<Value> = vec![];

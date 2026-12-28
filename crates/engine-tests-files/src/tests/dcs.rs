@@ -549,6 +549,46 @@ fn a_changed_plate_file_marks_the_link_modified() {
     assert_eq!(s.execute("links.list", &json!({})).unwrap()["links"][0]["status"], "modified", "a plate file that is gone");
 }
 
+/// The plates of two images that store one path and show one content are checked beside the file each
+/// finds by its own relative path.
+#[test]
+fn a_changed_plate_marks_only_the_image_that_finds_it() {
+    let dir = temp_dir("plate-per-relative");
+    let main = "%!PS-Adobe-2.0 EPSF-1.2\n%%BoundingBox: 0 0 20 10\n%%CyanPlate: pic.C\n%%EndComments\nshowpage\n";
+    let [a, b] = ["a", "b"].map(|folder| dir.join(folder));
+    for folder in [&a, &b] {
+        std::fs::create_dir_all(folder).unwrap();
+        write(folder, "pic.eps", main.as_bytes());
+        write(folder, "pic.C", plate_eps([0, 255, 255, 255]).as_bytes());
+    }
+    let time = std::fs::metadata(a.join("pic.C")).unwrap().modified().unwrap();
+    let keep_time = || std::fs::File::options().write(true).open(b.join("pic.C")).unwrap().set_modified(time).unwrap();
+    keep_time();
+    let mut s = session();
+    let ids = ["a/pic.eps", "b/pic.eps"].map(|relative| {
+        let r = s.execute("file.place", &json!({ "path": a.join("pic.eps").to_string_lossy() })).unwrap();
+        let id = image_of(&s, &r["ids"][0]).id;
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let Some(NodeKind::Image(im)) = doc.node_mut(id).map(|n| &mut n.kind) else { not_an_image() };
+        let link = im.link.as_mut().unwrap();
+        link.path = r"\\192.0.2.1\share\pic.eps".into();
+        link.relative = Some(relative.into());
+        id
+    });
+    s.doc_mut().unwrap().path = Some(dir.join("doc.vectorcraft").to_string_lossy().into_owned());
+    write(&b, "pic.C", plate_eps([255, 255, 255, 0]).as_bytes());
+    keep_time();
+    let status = |list: Value| {
+        ids.map(|id| list["links"].as_array().unwrap().iter().find(|row| row["id"] == id.0).unwrap()["status"].as_str().unwrap().to_string())
+    };
+    assert_eq!(status(s.links_view_list(&json!({})).unwrap()), ["ok", "ok"], "the plates have not been read");
+    s.start_link_scan();
+    s.wait_link_scan();
+    s.poll_link_scan().expect("the background scan completed").unwrap();
+    assert_eq!(status(s.links_view_list(&json!({})).unwrap()), ["ok", "modified"]);
+    assert_eq!(status(s.execute("links.list", &json!({})).unwrap()), ["ok", "modified"]);
+}
+
 #[test]
 fn a_plate_check_stays_pending_if_its_main_file_returns_after_the_scan() {
     let dir = temp_dir("plate-main-returns");
