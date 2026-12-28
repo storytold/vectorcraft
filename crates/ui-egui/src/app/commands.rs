@@ -900,6 +900,8 @@ impl VectorcraftApp {
         self.ui.profile_defaults_warning = Some((self.ui.status.clone(), self.ui.status_sets));
     }
 
+    /// Shows the error in the status bar unless an overwrite question is pending.
+    /// Records multiline font command errors separately for translation.
     pub(super) fn set_command_error(&mut self, id: &str, error: &str) {
         if fileio::asks_about_taken() {
             return;

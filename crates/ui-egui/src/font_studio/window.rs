@@ -192,6 +192,8 @@ fn assign_refusal(lang: crate::i18n::Lang, studio: &Studio, saved_sequence: &str
         let counts = [("artboards", picked.to_string()), ("characters", entered.to_string())];
         let counts = counts.each_ref().map(|(key, count)| (*key, count.as_str()));
         Some(crate::i18n::fmt(tr("Selected artboards: {artboards}. Characters entered: {characters}."), &counts))
+    } else if studio.unread.is_some() {
+        Some(tr("Save the settings before you assign characters.").to_owned())
     } else {
         None
     }
@@ -1676,6 +1678,9 @@ mod tests {
         assert_eq!(assign_refusal(lang, &mapped, "AB", 1), None);
         assert_eq!(reason(&studio("", "X"), "", 0), "Select artboards with the Artboard tool.");
         assert_eq!(reason(&studio("", "XY"), "", 1), "Selected artboards: 1. Characters entered: 2.");
+        let mut unread = studio("", "X");
+        unread.unread = Some("Unreadable settings".into());
+        assert_eq!(reason(&unread, "", 1), "Save the settings before you assign characters.");
     }
 
     /// Selecting art shows the Contextual Task Bar below Create Font in the window order, though the bar opens later.

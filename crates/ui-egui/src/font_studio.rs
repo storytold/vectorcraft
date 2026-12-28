@@ -1823,7 +1823,7 @@ fn coverage_ui(
             }
             let list = GlyphList { name: tr("Missing glyphs"), action: tr("Add glyph artboard"), glyphs: &missing, refusal };
             // Each list of characters keeps its own scroll position, and a new one starts at its first row.
-            add = ui.push_id(("missing-glyphs", &studio.coverage), |ui| list.show(ui, &mut studio.reveal)).inner;
+            add = ui.push_id(("missing-glyphs", required), |ui| list.show(ui, &mut studio.reveal)).inner;
             if add.is_some() && missing.len() == 1 {
                 // The list goes away once nothing is missing.
                 focus::request(ui.ctx(), FocusTarget::Id(coverage_input));
@@ -3678,7 +3678,7 @@ mod tests {
     /// A long list of glyphs scrolls in place of showing pages, and a click on a tile does its action.
     #[test]
     fn glyph_coverage_lists_scroll_and_take_clicks() -> Result<(), String> {
-        let (mut panel, action) = coverage_panel(app_with_artboards(&[]), Studio { coverage: ('B'..='z').collect(), ..Default::default() });
+        let (mut panel, action) = coverage_panel(app_with_artboards(&[]), Studio { sample: ('B'..='z').collect(), ..Default::default() });
         assert!(!panel.shows("Next page") && !panel.shows("Previous page"));
         let (first, last) = ("B  U+0042 Add glyph artboard", "z  U+007A Add glyph artboard");
         assert!(!panel.shows(last), "the list shows its first rows");
@@ -3693,13 +3693,22 @@ mod tests {
         panel.click("A  U+0041 Go to glyph artboard");
         assert_eq!(action.take(), (Some(0), None));
         assert!(!panel.shows(first), "the list stays where it was scrolled to");
-        if let Some(studio) = panel.app().ui.font_studio.as_mut() {
-            studio.coverage = ('B'..='y').collect();
-        }
+        panel.app().ui.font_studio.as_mut().ok_or("Font Studio is closed")?.sample = ('B'..='y').collect();
         panel.frame();
         panel.frame();
         assert!(panel.shows(first), "the list of other characters starts at its first row");
         Ok(())
+    }
+
+    #[test]
+    fn too_many_missing_glyphs_disable_only_the_bulk_button() {
+        let coverage = std::iter::once('B').chain(('\u{4e00}'..).take(MAX_ADDED_GLYPH_ARTBOARDS)).collect();
+        let (mut panel, action) = coverage_panel(app_with_artboards(&[]), Studio { coverage, ..Default::default() });
+        assert!(!panel.enabled("Add all missing artboards"));
+        let tile = "B  U+0042 Add glyph artboard";
+        assert!(panel.enabled_role(tile, craft::ui::contract::Role::LIST_ITEM));
+        panel.click(tile);
+        assert_eq!(action.take(), (None, Some('B')));
     }
 
     /// Saved settings that the window can read but a family collection cannot use can be saved again unchanged.
@@ -3782,6 +3791,7 @@ mod tests {
             // Only the sequence differs from the settings before it.
             serde_json::json!({"family": "Kept", "margin": "wide", "sequence": 5}),
             serde_json::json!(["Kept"]),
+            serde_json::json!({"family": "Kept", "features": []}),
         ];
         for value in cases {
             set(&panel, value);
@@ -4097,6 +4107,8 @@ mod tests {
         panel.frame();
         assert!(panel.focused(go_to_d), "Go to D lost focus when C entered the list before it");
         panel.key(egui::Key::Enter, egui::Modifiers::NONE);
+        assert_eq!(action.take(), (Some(d), None));
+        panel.key(egui::Key::Space, egui::Modifiers::NONE);
         assert_eq!(action.take(), (Some(d), None));
 
         // Adding the last missing character removes the list, so the focus goes to the characters.

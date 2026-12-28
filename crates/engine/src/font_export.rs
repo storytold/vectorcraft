@@ -169,7 +169,7 @@ pub(crate) fn assign_glyphs(session: &mut crate::Session, p: &Value) -> crate::R
     let requested_auto_space = p.get("autoSpace").map(|value| value.as_bool().ok_or_else(|| bad(CMD, "autoSpace must be a boolean."))).transpose()?;
     let doc = &session.doc()?.doc;
     let saved = doc.unknown.get(KEY);
-    let settings = saved.map(|saved| serde_json::from_value::<Settings>(saved.clone()).map_err(|error| bad(CMD, error.to_string()))).transpose()?;
+    let settings = saved.map(|saved| read_saved_settings::<Settings>(saved).map_err(|error| bad(CMD, error))).transpose()?;
     let sequence = settings.as_ref().map_or("", |settings| settings.sequence.as_str());
     let converting = !sequence.is_empty();
     if converting && !use_names {
@@ -1968,6 +1968,7 @@ pub(crate) fn parse_font_options<'a>(
     ignore_saved_null: bool,
     use_sample: bool,
 ) -> crate::Result<FontOptions<'a>> {
+    check_saved_option_shape(saved, cmd)?;
     let option = |key: &str| p.get(key).or_else(|| saved.and_then(|s| s.get(key)).filter(|v| !ignore_saved_null || !v.is_null()));
     let text = |key: &str| -> crate::Result<Option<&str>> {
         option(key).map(|v| v.as_str().ok_or_else(|| bad(cmd, format!("{key} must be text.")))).transpose()
@@ -2107,10 +2108,22 @@ pub(crate) fn check_saved_objects(saved: &Value) -> Result<(), &'static str> {
     Ok(())
 }
 
+fn unreadable_settings(cause: impl std::fmt::Display) -> String {
+    format!("{UNREADABLE_SETTINGS}\n{cause}")
+}
+
+/// Checks the shape of any saved options before a command uses or overrides them.
+pub(crate) fn check_saved_option_shape(saved: Option<&Value>, cmd: &str) -> crate::Result<()> {
+    if let Some(saved) = saved {
+        check_saved_objects(saved).map_err(|cause| bad(cmd, unreadable_settings(cause)))?;
+    }
+    Ok(())
+}
+
 /// Reads the font settings `saved` in a drawing. An error is [`UNREADABLE_SETTINGS`] with the cause on a second line.
 pub fn read_saved_settings<T: serde::de::DeserializeOwned>(saved: &Value) -> Result<T, String> {
-    let read = check_saved_objects(saved).map_err(str::to_owned).and_then(|()| T::deserialize(saved).map_err(|error| error.to_string()));
-    read.map_err(|error| format!("{UNREADABLE_SETTINGS}\n{error}"))
+    check_saved_objects(saved).map_err(unreadable_settings)?;
+    T::deserialize(saved).map_err(unreadable_settings)
 }
 
 /// Checks that `saved` has the font settings a collection needs. [`save_settings`] always writes such settings.
@@ -6982,6 +6995,36 @@ mod tests {
     }
     use craft_geom::{Point, Rect, Shape, shapes};
     use vectorcraft_doc::{Appearance, Node};
+
+    #[test]
+    fn font_exports_refuse_saved_lists_with_an_explicit_family() -> crate::Result<()> {
+        let mut doc = component_artboards(&[('A', Some(Rect::new(0., 0., 400., 600.)))])?;
+        doc.unknown.insert(KEY.into(), json!(["Draft"]));
+        let mut session = crate::Session::new();
+        session.add_document(doc, None);
+        let expected = format!("{UNREADABLE_SETTINGS}\nSpecify a font settings object.");
+        for (command, params) in
+            [("document.exportFont", json!({"family": "Draft", "format": "ttf"})), ("document.exportFontSpecimen", json!({"family": "Draft"}))]
+        {
+            let result = session.execute(command, &params);
+            assert!(matches!(&result, Err(crate::EngineError::BadParams { cmd, msg }) if cmd == command && msg == &expected), "{result:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn glyph_assignment_refuses_saved_lists() -> crate::Result<()> {
+        let mut doc = component_artboards(&[('A', Some(Rect::new(0., 0., 400., 600.)))])?;
+        let list = json!(["Draft", {}, false, 70, "", 800, "", "", "", {}]);
+        doc.unknown.insert(KEY.into(), list.clone());
+        let mut session = crate::Session::new();
+        session.add_document(doc, None);
+        let result = session.execute("document.assignFontGlyphs", &json!({"indices": [0], "characters": "B"}));
+        let expected = format!("{UNREADABLE_SETTINGS}\nSpecify a font settings object.");
+        assert!(matches!(&result, Err(crate::EngineError::BadParams { msg, .. }) if msg == &expected), "{result:?}");
+        assert_eq!(session.doc()?.doc.unknown.get(KEY), Some(&list));
+        Ok(())
+    }
 
     /// A list holds the settings by position. It is not read as settings, so saving the same values replaces it.
     #[test]

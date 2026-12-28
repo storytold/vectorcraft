@@ -696,12 +696,26 @@ fn source(letters: &Letters, family: &str, pairs: &str, format: &str, warnings: 
         }
         values.push_str("</dict>");
     }
-    // A group with one of these prefixes is a kerning class, and a pair of two glyphs comes before a pair of groups.
+    // A pair of two glyphs comes before a pair of groups.
+    let (class_pairs, groups) = ufo_kerning_classes(classes);
+    values.push_str(&class_pairs);
+    values.push_str("</dict>");
+    put("kerning.plist", plist(&values));
+    if !classes.is_empty() {
+        put("groups.plist", plist(&groups));
+    }
+    vectorcraft_zip::store(&files)
+}
+
+/// The entries of `classes` for the kerning of a UFO, and the dictionary of its groups. The prefix of a group makes it a
+/// kerning class.
+fn ufo_kerning_classes(classes: &crate::kerning::KerningClasses) -> (String, String) {
     let group = |side: u8, name: &str| format!("public.kern{side}.{}", vectorcraft_svg::xml_escape(name));
     let mut class_pairs = std::collections::BTreeMap::<&str, Vec<(&str, i16)>>::new();
     for pair in &classes.pairs {
         class_pairs.entry(pair.left.as_str()).or_default().push((pair.right.as_str(), pair.amount));
     }
+    let mut values = String::new();
     for (left, entries) in class_pairs {
         let _ = write!(values, "<key>{}</key><dict>", group(1, left));
         for (right, value) in entries {
@@ -709,23 +723,18 @@ fn source(letters: &Letters, family: &str, pairs: &str, format: &str, warnings: 
         }
         values.push_str("</dict>");
     }
-    values.push_str("</dict>");
-    put("kerning.plist", plist(&values));
-    if !classes.is_empty() {
-        let mut groups = String::from("<dict>");
-        for (side, classes) in [(1, &classes.left), (2, &classes.right)] {
-            for class in classes {
-                let _ = write!(groups, "<key>{}</key><array>", group(side, &class.name));
-                for ch in class.glyphs.iter().flat_map(|glyph| glyph.chars()) {
-                    let _ = write!(groups, "<string>{}</string>", glyph_name(ch));
-                }
-                groups.push_str("</array>");
+    let mut groups = String::from("<dict>");
+    for (side, classes) in [(1, &classes.left), (2, &classes.right)] {
+        for class in classes {
+            let _ = write!(groups, "<key>{}</key><array>", group(side, &class.name));
+            for ch in class.glyphs.iter().flat_map(|glyph| glyph.chars()) {
+                let _ = write!(groups, "<string>{}</string>", glyph_name(ch));
             }
+            groups.push_str("</array>");
         }
-        groups.push_str("</dict>");
-        put("groups.plist", plist(&groups));
     }
-    vectorcraft_zip::store(&files)
+    groups.push_str("</dict>");
+    (values, groups)
 }
 
 #[cfg(test)]
@@ -1287,6 +1296,21 @@ mod tests {
         assert_eq!(ufo_glyph_file(".A", &mut files), "_A_.glif");
         assert_eq!(ufo_glyph_file("_A", &mut files), "_A_000000000000001.glif");
         assert_eq!(ufo_glyph_file("_a_", &mut files), "_a_000000000000002.glif");
+    }
+
+    #[test]
+    fn ufoz_writes_vertical_metrics_for_a_named_glyph() -> Result<(), String> {
+        let mut letters = sample();
+        letters.named_glyphs.insert("a.alt".into(), (Rect::new(0., 0., 200., 100.).to_path(0.1), 600));
+        letters.plan.vertical_writing =
+            Some(crate::vertical::VerticalWriting { enabled: true, advance: 1200, origin: Some(900), ..Default::default() });
+        let ufoz = export(&letters, "Proof", "", "ufoz")?;
+        let files = vectorcraft_zip::Archive::open(&ufoz, 20).map_err(|error| format!("{error:?}"))?;
+        let bytes = files.read("Proof.ufo/glyphs/a.alt.glif", 65_536).map_err(|error| format!("{error:?}"))?.ok_or("Missing a.alt")?;
+        let glyph = String::from_utf8(bytes).map_err(|error| error.to_string())?;
+        assert!(glyph.contains(r#"<advance width="600" height="1200"/>"#), "{glyph}");
+        assert!(glyph.contains("<key>public.verticalOrigin</key><integer>900</integer>"), "{glyph}");
+        Ok(())
     }
 
     /// Each glyph without a character has a file of its own on a disk that ignores case, a place in the glyph order after the

@@ -939,8 +939,9 @@ specification. The collection holds every open drawing with the active drawing's
 name, in the order Regular, Italic, Bold and Bold Italic, and exports each drawing
 with its saved settings. Each drawing needs a different style. Faces share tables
 that are identical, such as matching outlines, and keep their own names and
-character maps. The collection can be at most 128 MiB. When a drawing cannot be
-exported, the error names its style.
+character maps. The collection can be at most 128 MiB. A collection error names
+the drawing by its style. If its saved settings are missing or unreadable, the
+error names the drawing by its title.
 
 A successful desktop collection export to a file is recorded as an Actions step while recording is active (#13452). Browser collection saves and downloads do not record a collection-export step.
 

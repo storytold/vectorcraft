@@ -151,6 +151,8 @@ fn refusals(dir: &Path) {
         let refused = error(&mut unread, REMOVE, &params);
         assert!(refused.contains(UNREADABLE_SETTINGS), "{refused}");
     }
+    let other_style = error(&mut unread, REMOVE, &json!({"family": "Kept Proof", "style": "bold"}));
+    assert!(other_style.contains("not installed"), "{other_style}");
     let other = error(&mut unread, REMOVE, &json!({"family": "Other Proof"}));
     assert!(other.contains("not installed"), "{other}");
     let doc = Arc::make_mut(&mut unread.doc_mut().unwrap().doc);
