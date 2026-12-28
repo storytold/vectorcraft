@@ -129,6 +129,9 @@ impl Builder {
             return None;
         }
         let n = &*self.overlaid(n);
+        if self.stopped() {
+            return None;
+        }
         // Register before descending so nested artboards keep their document order. Inside an
         // embedded document an artboard is just its content's frame.
         if let Kind::Artboard { rect, .. } = &n.kind
@@ -142,8 +145,17 @@ impl Builder {
         let child_level = matches!(n.kind, Kind::Layer) && layer_level;
         let embeds = n.class == vectorcraft_affinity::stream::Tag::of(b"EmbN");
         self.embedded += usize::from(embeds);
-        let children: Vec<Arc<Node>> = n.children.iter().filter_map(|c| self.node(c, to_doc, boards, child_level, depth + 1)).collect();
+        let mut children = Vec::new();
+        for c in &n.children {
+            children.extend(self.node(c, to_doc, boards, child_level, depth + 1));
+            if self.stopped() {
+                break;
+            }
+        }
         self.embedded -= usize::from(embeds);
+        if self.stopped() {
+            return None;
+        }
         let mut out = match &n.kind {
             Kind::Layer if layer_level => {
                 let mut l = (*self.layer_with(Some(if n.name.is_empty() { "Layer" } else { &n.name }), children)).clone();
@@ -233,6 +245,7 @@ impl Builder {
             }
             Kind::Image(img) => match self.image(img, to_doc) {
                 Some(kind) => self.base(n, kind),
+                None if self.stopped() => return None,
                 None if children.is_empty() => return None,
                 None => self.base(n, NodeKind::Group { children, clip: false }),
             },
@@ -241,6 +254,9 @@ impl Builder {
             Kind::Unsupported if children.is_empty() => return None,
             Kind::Unsupported => self.base(n, NodeKind::Group { children, clip: false }),
         };
+        if self.stopped() {
+            return None;
+        }
         if !matches!(n.kind, Kind::Shape { .. } | Kind::Text(_)) && n.effects.iter().any(|e| matches!(e, af::Effect::Outline { .. })) {
             self.warn("outline effects on groups, images and tables (left out)");
         }
@@ -250,6 +266,9 @@ impl Builder {
             if let Some(kind) = self.image(img, to_doc) {
                 let art = Node::new(self.doc.alloc_id(), kind);
                 out.extras_mut().mask = Some(Box::new(OpacityMask::new(art, true)));
+            }
+            if self.stopped() {
+                return None;
             }
         }
         if let Some(mask) = &n.mask {

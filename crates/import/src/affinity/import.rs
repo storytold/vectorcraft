@@ -1,7 +1,7 @@
 use vectorcraft_affinity::Limits;
 use vectorcraft_doc::source::Source;
 
-use super::portion::{CHUNK_BYTES, Portion};
+use super::portion::{CHUNK_BYTES, MemoryCheck, Portion};
 use super::{Builder, Document, Result, err, raster_doc};
 use crate::ranges::Ranges;
 
@@ -24,13 +24,19 @@ pub struct Imported {
 /// the layers, on overlays and on master pages hold for each 64 MB of the file, as far as the free memory
 /// goes. An error when the memory runs out.
 pub fn import(name: &str, file: Source<'_>) -> Result<Imported> {
-    import_in_chunks(name, file, Limits::default(), CHUNK_BYTES)
+    import_in_chunks(name, file, Limits::default(), CHUNK_BYTES, Portion::memory_check)
 }
 
 /// [`import`] with the reader's limits `one` for each `chunk_bytes` of the file.
-fn import_in_chunks(name: &str, file: Source<'_>, one: Limits, chunk_bytes: u64) -> Result<Imported> {
+fn import_in_chunks(
+    name: &str,
+    file: Source<'_>,
+    one: Limits,
+    chunk_bytes: u64,
+    memory_check: impl FnOnce(Portion) -> Option<MemoryCheck>,
+) -> Result<Imported> {
     let portion = Portion::of(file.len(), chunk_bytes);
-    let ranges = Ranges::checked(file, portion.memory_check());
+    let ranges = Ranges::checked(file, memory_check(portion));
     let read = vectorcraft_affinity::read_from(&ranges, portion.limits(one));
     ranges.check()?;
     match read {
@@ -93,6 +99,21 @@ mod tests {
         let shown = scope(&token, None, || preview("art.af", &Ranges::new(Source::Borrowed(&file)), "no document").map(|(_, w)| w));
         assert!(matches!(shown, Err(EngineError::Cancelled)), "{shown:?}");
     }
+
+    #[test]
+    fn low_memory_while_reading_is_an_error_even_with_a_preview() {
+        use vectorcraft_doc::source::{SPARE_MEMORY, SourceError, with_free};
+
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgba8(1, 1).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let file = vectorcraft_affinity::synth::container(&[], Some(png.get_ref()));
+        let source = Source::Borrowed(&file);
+        assert!(import("art.af", source).unwrap().preview_only);
+        let result = with_free(Some(SPARE_MEMORY - 1), None, || {
+            import_in_chunks("art.af", source, Limits::default(), CHUNK_BYTES, |_| Some(MemoryCheck::due()))
+        });
+        assert_eq!(result.err().unwrap().to_string(), SourceError::Memory.to_string());
+    }
 }
 
 #[cfg(all(test, not(target_family = "wasm")))]
@@ -129,7 +150,8 @@ mod chunk_tests {
     /// many images, and the warnings.
     fn in_halves(file: &[u8], one: Limits, free: u64) -> std::result::Result<(usize, Vec<String>), String> {
         let half = file.len().div_ceil(2) as u64;
-        let read = with_free(Some(free), None, || import_in_chunks("art.af", Source::Borrowed(file), one, half)).map_err(|e| e.to_string())?;
+        let read = with_free(Some(free), None, || import_in_chunks("art.af", Source::Borrowed(file), one, half, Portion::memory_check))
+            .map_err(|e| e.to_string())?;
         let images = read.doc.layers.iter().filter_map(|l| l.children()).flatten().filter(|n| matches!(n.kind, NodeKind::Image(_))).count();
         Ok((images, read.warnings))
     }
@@ -144,7 +166,9 @@ mod chunk_tests {
         assert!(warnings[0].contains("pixel layers beyond the pixels"), "{warnings:?}");
         assert_eq!(warnings[1], LITTLE_MEMORY);
         // A file of one chunk has the same limit with any amount of free memory.
-        let whole = with_free(Some(SPARE_MEMORY), None, || import_in_chunks("art.af", Source::Borrowed(&file), three, CHUNK_BYTES)).unwrap();
+        let whole =
+            with_free(Some(SPARE_MEMORY), None, || import_in_chunks("art.af", Source::Borrowed(&file), three, CHUNK_BYTES, Portion::memory_check))
+                .unwrap();
         assert_eq!(whole.warnings, warnings[..1]);
     }
 
@@ -158,7 +182,9 @@ mod chunk_tests {
             assert_eq!(in_halves(&file, one, ROOM), Ok((1, vec![])));
             let refused = in_halves(&file, one, SPARE_MEMORY);
             assert!(refused.as_ref().is_err_and(|e| e.contains("too large") && e.contains(LOWERED)), "{refused:?}");
-            let whole = import_in_chunks("art.af", Source::Borrowed(&file), one, CHUNK_BYTES).map(|i| i.preview_only).map_err(|e| e.to_string());
+            let whole = import_in_chunks("art.af", Source::Borrowed(&file), one, CHUNK_BYTES, Portion::memory_check)
+                .map(|i| i.preview_only)
+                .map_err(|e| e.to_string());
             assert!(whole.as_ref().is_err_and(|e| e.contains("too large") && !e.contains(LOWERED)), "{whole:?}");
         }
     }

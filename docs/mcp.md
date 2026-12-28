@@ -24807,25 +24807,26 @@ The image is the file's full-size composite when it has one. Without one, the la
 when the document is RGB at 8 or 16 bits and every visible layer is a raster layer that blends Normal, with no
 clipping, layer effects, vector mask, frame, advanced blending options or feathered layer mask; hidden layers are not
 read, and an RGB ICC profile the document names is kept. Otherwise the composite preview comes in at the canvas's
-size (at 1 ppi when that would take less), and when it has fewer pixels than the canvas the reply's `warnings` name both sizes and why the layers were not
-combined. A full-size composite or preview the file names but doesn't hold or can't be decoded is an error.
-The limits on the layers combined (64 at the largest canvas that is combined) and on the file's list of layers (256 MB
-and 1,048,576 values) hold for each 64 MB of the file, so a larger file gets them once for each 64 MB, up to 4,194,304
-values. A list of more than 256 MB that needs more memory than is free is refused with an error. In the web app the
-limits hold for the whole file. The limits on the canvas and on one image are the same for a file of any size.
+size (at 1 ppi when that would take less). When it has fewer pixels than the canvas, the reply's `warnings` name both
+sizes and why the layers were not combined. A full-size composite or preview the file names but doesn't hold or
+can't be decoded is an error. The limits on combining layers and on the file's list of layers (256 MB and 1,048,576
+values) hold for each 64 MB of the file. The work limit covers 64 plain layers at the largest canvas size that can
+be combined. A layer mask counts as another layer. The list can't exceed 2 GB or 4,194,304 values. A list of more
+than 256 MB that needs more memory than is free is refused with an error. In the web app the limits hold for the
+whole file. The limits on the canvas and on one image are the same for a file of any size.
+`file.place {path}` links the file like any image, and `links.update` and `links.relink` read it again the same way.
+Their `warnings`, and those of `links.replaceEmbedded`, say when only the preview was read. VectorCraft doesn't write
+`.pcraft` files.
 
 Affinity documents (`.af`, `.afdesign`, `.afphoto`, `.afpub`) open and place as editable art. These limits hold for each
-64 MB of the file, so a larger file gets them once for each 64 MB: 1 GB of unpacked data, 256 MB of it in one part of
-the file; 2 GB of layer pixels; the work of color and gradient overlays; and the objects and pixels copied from master
-pages. When the free memory has no room for 3 GB for each 64 MB of the file, the file gets the limits of as many parts
-as fit. When the document is then refused for its size, the reason given with its embedded preview, or in the error,
-names the free memory, and a document that opens without some of its art has a warning. An import that runs out of memory
-fails with an error. Where the free memory can't be
-read, and in the web app, the limits hold for the whole file. A file of any size has at most 500,000 layers, 16,777,216
-characters of text, 262,144 table cells and 16,777,216 decoded values.
-`file.place {path}` links the file like any image, and `links.update` and `links.relink` read it again the same way;
-their `warnings`, and those of `links.replaceEmbedded`, say when only the preview was read. VectorCraft doesn't write
-`.pcraft` files.
+64 MB of the file. Each part allows 1 GB of unpacked data, with up to 256 MB in one entry, and 2 GB of layer pixels.
+The work of color and gradient overlays and the objects and pixels copied from master pages also have limits per part.
+The importer keeps 512 MB free before counting how many parts fit at 3 GB each. A file gets the limits of at least
+one part. When the document is then refused for its size, the reason given with its embedded preview or in the error
+names the free memory. A document that opens without some of its art has a warning. A file that opens only as its
+embedded preview can't be placed. An import that runs out of memory fails with an error. Where free memory can't be
+read, and in the web app, the limits hold for the whole file. A file of any size has at most 500,000 layers,
+16,777,216 characters of text, 262,144 table cells and 16,777,216 decoded values.
 
 ```json
 {"name":"export","arguments":{"path":"/tmp/poster.psd","options":{"ppi":300,"maxEditability":true}}}

@@ -36,6 +36,9 @@ impl Builder {
     }
 
     pub(super) fn document(&mut self, d: &af::Document) -> Result<()> {
+        if self.stopped() {
+            return Ok(());
+        }
         self.cmyk_profile = d.cmyk_profile.clone();
         // Spreads (Publisher pages) sit side by side, 36 pt apart; a single spread keeps its origin.
         let mut layers = Vec::new();
@@ -47,15 +50,16 @@ impl Builder {
             let before = artboards.len();
             let mut loose: Vec<Arc<Node>> = Vec::new();
             for n in &spread.nodes {
+                let layer_level = matches!(n.kind, Kind::Layer | Kind::Artboard { .. });
+                let art = self.node(n, to_doc, &mut artboards, layer_level, 0);
+                if self.stopped() {
+                    return Ok(());
+                }
                 let top = match &n.kind {
-                    Kind::Layer => self.node(n, to_doc, &mut artboards, true, 0),
-                    Kind::Artboard { .. } => {
-                        self.node(n, to_doc, &mut artboards, true, 0).map(|art| self.layer_of(&n.name, art, n.visible, n.locked))
-                    }
+                    Kind::Layer => art,
+                    Kind::Artboard { .. } => art.map(|art| self.layer_of(&n.name, art, n.visible, n.locked)),
                     _ => {
-                        if let Some(art) = self.node(n, to_doc, &mut artboards, false, 0) {
-                            loose.push(art);
-                        }
+                        loose.extend(art);
                         continue;
                     }
                 };
@@ -68,6 +72,9 @@ impl Builder {
                 layers.push(self.layer_with(None, loose));
             }
             self.master_pages(d, spread, to_doc);
+            if self.stopped() {
+                return Ok(());
+            }
             // Without artboards, each page (or the spread) becomes one.
             if artboards.len() == before {
                 let rects = if spread.pages.is_empty() { vec![spread.bounds] } else { spread.pages.clone() };
@@ -124,12 +131,18 @@ impl Builder {
     /// The master pages `spread`'s pages show, placed on those pages (`to_doc` places the spread).
     /// Each master page shows only the objects on it, moved from its page to the one showing it.
     fn master_pages(&mut self, d: &af::Document, spread: &af::Spread, to_doc: Affine) {
+        if self.stopped() {
+            return;
+        }
         let instances = master_instances(&spread.nodes);
         if instances.is_empty() {
             return;
         }
         let owners = page_masters(&instances, spread.pages.len());
         for (pi, page) in spread.pages.iter().enumerate() {
+            if self.stopped() {
+                return;
+            }
             let Some(&Some((master, first, master_page))) = owners.get(pi) else { continue };
             let Some(m) = d.masters.get(master) else { continue };
             let index = master_page.saturating_add(pi.saturating_sub(first));
@@ -149,7 +162,9 @@ impl Builder {
             let mut boards = Vec::new();
             self.embedded += 1;
             let mut i = 0;
-            while let Some(p) = parts.get(i).copied() {
+            while !self.stopped()
+                && let Some(p) = parts.get(i).copied()
+            {
                 let Some(n) = m.nodes.get(p.node) else {
                     i += 1;
                     continue;
@@ -163,7 +178,9 @@ impl Builder {
                 }
                 // A layer of the master spread: just its objects on this page.
                 let mut kids: Vec<Arc<Node>> = Vec::new();
-                while let Some(q) = parts.get(i).copied().filter(|q| q.node == p.node) {
+                while !self.stopped()
+                    && let Some(q) = parts.get(i).copied().filter(|q| q.node == p.node)
+                {
                     if on_page(&q.bounds)
                         && let Some(c) = q.child.and_then(|c| n.children.get(c))
                     {
@@ -171,13 +188,16 @@ impl Builder {
                     }
                     i += 1;
                 }
-                if !kids.is_empty() {
+                if !self.stopped() && !kids.is_empty() {
                     let mut g = self.base(n, NodeKind::Group { children: kids, clip: false });
                     g.isolate = n.blend != Blend::PassThrough;
                     art.push(Arc::new(g));
                 }
             }
             self.embedded -= 1;
+            if self.stopped() {
+                return;
+            }
             if art.is_empty() {
                 continue;
             }

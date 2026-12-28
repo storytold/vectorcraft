@@ -24,16 +24,16 @@ const WORK_MEMORY: u64 = 64;
 const PIXEL_MEMORY: u64 = 8;
 
 /// What the reader calls the limits that grow with the chunks and that it refuses a document for.
-const REFUSED_FOR: [&str; 3] = ["archive entry too large", "document too large", "embedded image pixels"];
-/// Said of a document that is refused with fewer chunks' limits than its file has chunks. A single embedded
-/// image that is too large is refused with any amount of memory, and the reader gives the same error for it.
+const REFUSED_FOR: [&str; 2] = ["archive entry too large", "document too large"];
+/// Said when free memory lowered the limit that refused the document.
 pub(super) const LOWERED: &str = "the limits would be higher with more free memory";
 /// What the reader and the import say of parts that were left out for a limit that grows with the chunks.
-const LEFT_OUT: [&str; 6] = [
+const LEFT_OUT: [&str; 7] = [
     "pixel layers beyond the pixels one document may hold",
     "pixel layers too large to read (left out)",
     "embedded documents beyond the size limit (left out)",
-    "embedded documents that could not be read (Affinity file exceeds a safety limit",
+    "embedded documents that could not be read (Affinity file exceeds a safety limit: archive entry too large)",
+    "embedded documents that could not be read (Affinity file exceeds a safety limit: document too large)",
     "overlay effects beyond the work one import may take (left out)",
     super::document::MASTERS_CUT,
 ];
@@ -41,6 +41,7 @@ const LEFT_OUT: [&str; 6] = [
 /// The chunks that a file gets the import limits for.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct Portion {
+    /// The chunks whose limits the file gets after the free memory lowered them.
     pub(super) chunks: Chunks,
     /// The free memory has room for fewer chunks than the file has.
     short: bool,
@@ -95,6 +96,12 @@ pub(crate) struct MemoryCheck {
 }
 
 impl MemoryCheck {
+    /// A check that is due with the next byte.
+    #[cfg(test)]
+    pub(crate) fn due() -> Self {
+        Self { taken: AtomicU64::new(CHECK_BYTES - 1) }
+    }
+
     /// Counts `bytes` that are taken next, and fails when a check is due and the free memory has no room
     /// for `need` more bytes.
     pub(crate) fn take(&self, bytes: u64, need: u64) -> Result<(), SourceError> {
@@ -108,21 +115,33 @@ impl MemoryCheck {
 }
 
 impl Builder {
-    /// Whether mapping goes on to node `n`: not once the memory ran out or the import was canceled.
+    /// Whether the memory ran out or the import was canceled.
+    pub(super) fn stopped(&self) -> bool {
+        self.no_memory || vectorcraft_doc::cancel::is_cancelled()
+    }
+
+    /// Whether mapping goes on to node `n` after checking the memory it takes.
     pub(super) fn goes_on_to(&mut self, n: &af::Node) -> bool {
+        if self.stopped() {
+            return false;
+        }
         if self.memory.is_some() {
             let cells = if let Kind::Table(t) = &n.kind { t.cells.len() as u64 } else { 0 };
             let objects = OBJECT_MEMORY.saturating_mul(1 + cells);
-            self.take_memory(objects.saturating_add(own_cost(n).work.saturating_mul(WORK_MEMORY)), 0);
+            let bytes = objects.saturating_add(own_cost(n).work.saturating_mul(WORK_MEMORY));
+            self.take_memory(bytes, bytes);
         }
-        !self.no_memory && !vectorcraft_doc::cancel::is_cancelled()
+        !self.stopped()
     }
 
-    /// Whether there is memory for the copy of `n` and its children that its overlays are baked into. It is
-    /// not asked for when `n` has none.
+    /// Whether there is memory for the subtree copy that the overlays are baked into.
     pub(super) fn has_memory_for_overlays(&mut self, n: &af::Node) -> bool {
-        let overlaid = n.effects.iter().any(|e| matches!(e, af::Effect::ColorOverlay { .. } | af::Effect::GradientOverlay { .. }));
-        if overlaid && self.memory.is_some() {
+        if self.memory.is_some()
+            && n.effects
+                .iter()
+                .any(|e| matches!(e, af::Effect::ColorOverlay { opacity, .. } | af::Effect::GradientOverlay { opacity, .. } if *opacity > 0.0))
+            && overlay_copy_work(n, self.overlay_work, 0) <= self.overlay_work
+        {
             let cost = copy_cost(n, 0);
             let bytes = cost.pixels.saturating_mul(PIXEL_MEMORY).saturating_add(cost.work.saturating_mul(WORK_MEMORY));
             self.take_memory(bytes, bytes);
@@ -132,10 +151,20 @@ impl Builder {
 
     /// Whether there is memory to store `img`.
     pub(super) fn has_memory_for(&mut self, img: &af::Image) -> bool {
+        if self.stopped() {
+            return false;
+        }
+        if self.memory.is_none() {
+            return true;
+        }
+        let pixels = |w, h| (u64::from(w) * u64::from(h)).saturating_mul(PIXEL_MEMORY);
         let bytes = match &img.pixels {
-            // Kept as it is embedded, with one more copy while it is stored.
-            af::Pixels::Encoded(file) => (file.len() as u64).saturating_mul(2),
-            _ => u64::from(img.width).saturating_mul(u64::from(img.height)).saturating_mul(PIXEL_MEMORY),
+            af::Pixels::Encoded(file) if crate::load::keeps_without_pixels(file) => (file.len() as u64).saturating_mul(2),
+            af::Pixels::Encoded(file) => {
+                let (w, h) = vectorcraft_doc::header_size(file).unwrap_or((img.width, img.height));
+                pixels(w, h)
+            }
+            _ => pixels(img.width, img.height),
         };
         self.take_memory(bytes, bytes);
         !self.no_memory
@@ -152,6 +181,26 @@ impl Builder {
     }
 }
 
+/// The work that `overlay::apply` charges for copying the subtree, counted up to the first excess.
+fn overlay_copy_work(n: &af::Node, limit: u64, depth: usize) -> u64 {
+    if depth > 256 {
+        return 0;
+    }
+    let mut cost: u64 = match &n.kind {
+        Kind::Image(img) => (u64::from(img.width) * u64::from(img.height)).saturating_add(1),
+        Kind::Text(t) => (t.runs.len() as u64).saturating_add(1),
+        Kind::Table(t) => (t.cells.len() as u64).saturating_add(1),
+        _ => 1,
+    };
+    for child in &n.children {
+        if cost > limit {
+            break;
+        }
+        cost = cost.saturating_add(overlay_copy_work(child, limit - cost, depth + 1));
+    }
+    cost
+}
+
 #[cfg(all(test, not(target_family = "wasm")))]
 mod tests {
     use vectorcraft_doc::source::with_free;
@@ -159,6 +208,30 @@ mod tests {
     use super::*;
 
     const MIB: u64 = 1 << 20;
+
+    fn node(kind: Kind, effects: Vec<af::Effect>, children: Vec<af::Node>) -> af::Node {
+        af::Node {
+            class: vectorcraft_affinity::stream::Tag::of(b"GrpN"),
+            name: String::new(),
+            visible: true,
+            locked: false,
+            opacity: 1.0,
+            blend: af::Blend::Normal,
+            kind,
+            mask: None,
+            pixel_mask: None,
+            effects,
+            children,
+        }
+    }
+
+    fn raw_image(side: u32) -> af::Image {
+        af::Image { width: side, height: side, pixels: af::Pixels::Rgba8(Vec::new()), transform: af::Affine::IDENTITY }
+    }
+
+    fn two_chunks() -> Portion {
+        Portion { chunks: Chunks::of(2, 1), short: false }
+    }
 
     #[test]
     fn a_file_gets_the_limits_of_each_chunk_that_the_free_memory_has_room_for() {
@@ -190,46 +263,109 @@ mod tests {
     /// The copy that overlays are baked into takes the pixels of all that is under them.
     #[test]
     fn overlays_need_memory_for_the_pixels_under_them() {
-        let node = |kind, effects, children| af::Node {
-            class: vectorcraft_affinity::stream::Tag::of(b"GrpN"),
-            name: String::new(),
-            visible: true,
-            locked: false,
-            opacity: 1.0,
-            blend: af::Blend::Normal,
-            kind,
-            mask: None,
-            pixel_mask: None,
-            effects,
-            children,
-        };
-        let pixels = af::Image { width: 4096, height: 4096, pixels: af::Pixels::Rgba8(Vec::new()), transform: af::Affine::IDENTITY };
-        let group = |effects| node(Kind::Group, effects, vec![node(Kind::Image(pixels.clone()), vec![], vec![])]);
-        let overlay = af::Effect::ColorOverlay {
+        let group = |effects| node(Kind::Group, effects, vec![node(Kind::Image(raw_image(4096)), vec![], vec![])]);
+        let overlay = |opacity| af::Effect::ColorOverlay {
             color: vectorcraft_affinity::paint::Color::Rgb { r: 1.0, g: 0.0, b: 0.0, a: 1.0 },
-            opacity: 1.0,
+            opacity,
             blend: af::Blend::Normal,
         };
-        let mut b = Builder::in_portion(1.0, Portion { chunks: Chunks::of(2, 1), short: false });
+        let mut b = Builder::in_portion(1.0, two_chunks());
         with_free(Some(SPARE_MEMORY), None, || {
             assert!(b.has_memory_for_overlays(&group(vec![])), "nothing is copied");
-            assert!(!b.has_memory_for_overlays(&group(vec![overlay])));
+            assert!(b.has_memory_for_overlays(&group(vec![overlay(0.0)])), "a transparent overlay copies nothing");
+            let work = b.overlay_work;
+            b.overlay_work = 4096 * 4096 + 1;
+            assert!(b.has_memory_for_overlays(&group(vec![overlay(1.0)])), "the subtree costs more work than is left");
+            b.overlay_work = work;
+            assert!(!b.has_memory_for_overlays(&group(vec![overlay(1.0)])));
         });
     }
 
     #[test]
+    fn overlay_work_and_master_copies_grow_with_the_chunks() {
+        let one = Builder::in_portion(1.0, Portion::default());
+        let two = Builder::in_portion(1.0, two_chunks());
+        assert_eq!(two.overlay_work, 2 * one.overlay_work);
+        assert_eq!(two.copy_left.work, 2 * one.copy_left.work);
+        assert_eq!(two.copy_left.pixels, 2 * one.copy_left.pixels);
+    }
+
+    #[test]
+    fn only_embedded_images_read_as_pixels_need_room_for_pixels() {
+        use image::ImageFormat::{Bmp, Jpeg, Png};
+
+        for (format, turned) in [(Png, false), (Jpeg, false), (Jpeg, true), (Bmp, false)] {
+            let mut out = std::io::Cursor::new(Vec::new());
+            image::DynamicImage::new_rgb8(32, 64).write_to(&mut out, format).unwrap();
+            let mut file = out.into_inner();
+            if turned {
+                let exif = crate::tests::exif_block(6, (72, 72));
+                let len = u16::try_from(exif.len() + 8).unwrap().to_be_bytes();
+                let app1 = [&[0xff, 0xe1][..], &len, b"Exif\0\0", &exif].concat();
+                drop(file.splice(2..2, app1));
+            }
+            let copies = file.len() as u64 * 2;
+            assert!(copies < 32 * 64 * PIXEL_MEMORY);
+            let img = af::Image { width: 32, height: 64, pixels: af::Pixels::Encoded(file), transform: af::Affine::IDENTITY };
+            let mut b = Builder::in_portion(1.0, two_chunks());
+            b.memory = Some(MemoryCheck::due());
+            let fits = with_free(Some(SPARE_MEMORY + copies), None, || b.has_memory_for(&img));
+            assert_eq!(fits, !turned && format != Bmp, "{format:?}, turned: {turned}");
+        }
+    }
+
+    #[test]
     fn mapping_stops_when_the_memory_runs_out() {
-        let mut b = Builder::in_portion(1.0, Portion { chunks: Chunks::of(2, 1), short: false });
-        let img = |side| af::Image { width: side, height: side, pixels: af::Pixels::Rgba8(Vec::new()), transform: af::Affine::IDENTITY };
+        use super::super::Affine;
+
+        let mut b = Builder::in_portion(1.0, two_chunks());
+        let child = node(Kind::Image(raw_image(4096)), vec![], vec![]);
+        let shape = Kind::Shape { path: af::Path::default(), fills: vec![], strokes: vec![], even_odd: false };
+        let parent = node(shape, vec![], vec![child]);
         with_free(Some(SPARE_MEMORY), None, || {
-            assert!(b.has_memory_for(&img(16)));
-            let embedded = af::Image { pixels: af::Pixels::Encoded(vec![0; 100]), ..img(4096) };
-            assert!(b.has_memory_for(&embedded), "it is stored without its pixels");
             assert!(b.finish().is_ok());
-            assert!(!b.has_memory_for(&img(4096)));
-            assert!(!b.has_memory_for(&img(16)), "it stays stopped");
+            assert!(b.node(&parent, Affine::IDENTITY, &mut Vec::new(), false, 0).is_none(), "the parent isn't mapped");
+            assert!(!b.has_memory_for(&raw_image(16)), "it stays stopped");
         });
         let error = b.finish().unwrap_err().to_string();
         assert_eq!(error, SourceError::Memory.to_string());
+    }
+
+    #[test]
+    fn nodes_check_for_room_for_their_own_data() {
+        let mut b = Builder::in_portion(1.0, two_chunks());
+        b.memory = Some(MemoryCheck::due());
+        let n = node(Kind::Group, vec![], vec![]);
+        with_free(Some(SPARE_MEMORY), None, || assert!(!b.goes_on_to(&n)));
+    }
+
+    #[test]
+    fn canceling_mapping_leaves_later_nodes_and_master_pages_unmapped() {
+        use super::super::Affine;
+        use vectorcraft_doc::cancel::{CancelToken, scope};
+
+        let n = node(Kind::Group, vec![], vec![]);
+        let instance = node(Kind::MasterInstance { master: 0, page: 0, master_page: 0, count: 1 }, vec![], vec![]);
+        let bounds = af::Rect { x0: 0.0, y0: 0.0, x1: 10.0, y1: 10.0 };
+        let spread = |nodes| af::Spread { bounds, pages: vec![bounds], transparent: false, nodes };
+        let doc = af::Document {
+            dpi: 72.0,
+            spreads: vec![spread(vec![n.clone()]), spread(vec![instance])],
+            masters: vec![spread(vec![n.clone()])],
+            saved_by: None,
+            warnings: vec![],
+            cmyk_profile: None,
+        };
+        let mut b = Builder::in_portion(1.0, Portion::default());
+        let token = CancelToken::new();
+        scope(&token, None, || {
+            let map = |b: &mut Builder| b.node(&n, Affine::IDENTITY, &mut Vec::new(), false, 0);
+            assert!(map(&mut b).is_some());
+            token.cancel();
+            assert!(map(&mut b).is_none());
+            b.document(&doc).unwrap();
+            assert!(b.master_parts.is_empty());
+            assert!(matches!(b.finish(), Err(crate::EngineError::Cancelled)));
+        });
     }
 }

@@ -93,4 +93,13 @@ mod tests {
         ranges.read_at(4, &mut out).unwrap_err();
         assert!(matches!(ranges.check(), Err(SourceError::Cancelled)));
     }
+
+    #[test]
+    fn a_checked_read_keeps_the_memory_error() {
+        use vectorcraft_doc::source::{SPARE_MEMORY, with_free};
+
+        let ranges = Ranges::checked(Source::Borrowed(b"a"), Some(MemoryCheck::due()));
+        with_free(Some(SPARE_MEMORY - 1), None, || ranges.read_at(0, &mut [0])).unwrap_err();
+        assert!(matches!(ranges.check(), Err(SourceError::Memory)));
+    }
 }
