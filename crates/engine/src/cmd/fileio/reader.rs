@@ -24,7 +24,8 @@ pub enum Reader {
     /// From one buffer that holds the whole file. For the formats on the closed list of
     /// `cargo xtask test-lint`, which only gets shorter.
     WholeFile,
-    /// By the importer plug-in of the format, which is handed the whole file.
+    /// By the importer plug-in of the format, which is handed the whole file, or reads the parts it
+    /// needs when its manifest sets `readsParts` ([`super::importer::takes_parts`]).
     Plugin,
     /// Not at all: the format is only written.
     ExportOnly,
@@ -118,11 +119,32 @@ impl FileInput {
 }
 
 /// Whether the file `name`, which starts with `head`, opens with `document.open`'s params `p` through
-/// a reader that takes parts of it, so its caller can leave it on disk ([`FileInput::File`]). `false`
-/// for a file that import options, an importer plug-in or the text readers may take: those are handed
-/// the whole file.
+/// a built-in reader that takes parts of it, so its caller can leave it on disk
+/// ([`FileInput::File`]). `false` for a file that import options, an importer plug-in or the text
+/// readers may take: those are handed the whole file, except by an importer that
+/// [`imports_in_parts`].
 pub fn opens_in_parts(name: &str, head: &[u8], p: &serde_json::Value) -> bool {
     !load::gives_import_options(p) && !crate::cmd::place::opens_as_text(name, head) && load::read_in_parts(name, head).is_some()
+}
+
+/// Whether the file `name` of `len` bytes, which starts with `head`, opens with `document.open`'s
+/// params `p` through an importer plug-in whose manifest sets `readsParts`, so its caller can leave it
+/// on disk ([`FileInput::File`]). Without `importer` in `p`, a file of at most the importers' input
+/// limit is read whole, which tells whether a built-in format reads it. Templates open without
+/// importers.
+pub fn imports_in_parts(name: &str, head: &[u8], len: u64, p: &serde_json::Value) -> bool {
+    super::importer::takes_parts(name, head, len, p)
+}
+
+/// [`input`] for `document.open`, which also leaves the file on disk for an importer that reads parts
+/// of it ([`imports_in_parts`]).
+pub(super) fn input_to_open(path: &str, p: &serde_json::Value, whole: impl FnOnce() -> Result<Vec<u8>>) -> Result<FileInput> {
+    if super::importer::may_take_parts(path, p)
+        && let Some(file) = super::access::open_document_file(path)?.filter(|file| imports_in_parts(path, file.head(), file.len(), p))
+    {
+        return Ok(file.into());
+    }
+    input(path, p, whole)
 }
 
 /// The file at `path` for a read with `document.open`'s params `p`: on disk when its reader takes

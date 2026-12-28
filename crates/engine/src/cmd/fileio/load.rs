@@ -2944,10 +2944,7 @@ fn read_source_for_open(
     } else {
         match super::importer::pick(name, head, p)? {
             Some(_) if opts.layer_comp.is_some() => return Err(bad("document.open", LAYER_COMP_ONLY)),
-            Some(plugin) => {
-                let bytes = FileBytes::whole(input)?.bytes();
-                waiting().run(|| super::importer::load(name, bytes, path.as_deref(), &plugin, p))?
-            }
+            Some(plugin) => waiting().run(|| super::importer::load(name, input, path.as_deref(), &plugin, p))?,
             None => {
                 let kept = LoadOptions { color_mode: None, ..opts.clone() };
                 input = compacted_source(name, input, &mut compact)?;
@@ -3988,7 +3985,7 @@ pub(super) fn open(s: &mut Session, p: &Value) -> Result<Value> {
     let stamp = given_path.and_then(source_stamp);
     // A file only an importer plug-in reads is read up to the importer's input limit.
     let (name, input) = match given_path {
-        Some(path) => (path, reader::input(path, p, || super::importer::read_path(path, p))?),
+        Some(path) => (path, reader::input_to_open(path, p, || super::importer::read_path(path, p))?),
         None => {
             super::importer::check_data(p)?;
             let src = source(p, "document.open")?;

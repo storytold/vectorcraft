@@ -591,14 +591,14 @@ defaults):
 
 | Limit | Default | On violation |
 |---|---|---|
-| Host imports | none at API level 1; from level 2 on only the [host imports](#host-imports-api-level-2), and from level 8 on the one that reads [chosen files](#chosen-files-api-level-8): no WASI, file system, network, clock or randomness | module rejected at install, naming the import |
+| Host imports | none at API level 1; from level 2 on only the [host imports](#host-imports-api-level-2), and from level 8 on the one that reads [chosen files](#chosen-files-api-level-8), and from level 10 on the one that reads [the file being opened](#reading-a-file-in-parts-api-level-10): no WASI, file system, network, clock or randomness | module rejected at install, naming the import |
 | Module size | 32 MiB | rejected |
 | Linear memory | 512 MiB per instance (input and parameters: at most half) | `memory.grow` returns -1; oversized input or initial memory fails |
 | Output | 64 MiB of JSON | `Limit("output size")` |
 | Instructions (fuel) | 50 M per call + 4,000 per input byte for `vc_run`; an object filter with the [Large instruction budget](#instruction-budget-preference) 250 M + 4,000 per byte; a [heavy filter](#heavy-filters) 1 G + 4,000 per byte; an export or import 10 G + 4,000 per byte; a [heavy exporter](#heavy-exporters)'s export 100 G + 4,000 per byte; [storage calls](#settings-and-cache) and reads of [chosen files](#chosen-files-api-level-8) take one more for every 64 bytes they move | `Limit("instruction budget")` |
 | Wall clock | 60 s per filter run, 5 s per live-effect run, 300 s per heavy filter run, export or import (checked every 20 M instructions, after each [storage call](#settings-and-cache) and with each MiB read of a [chosen file](#chosen-files-api-level-8); the web build reads the page's `performance.now()`) | `Limit("time budget")` |
 | Chosen files | 32 files per run, 16 MiB per `vc_file_read` call, 64 MiB read per run (VectorCraft's own values) | more files can't be chosen; a read past a limit returns a negative code |
-| Import input | 128 MiB of the file (`vectorcraft_plugins::import::MAX_INPUT_BYTES`) | the file doesn't open; a larger file named by `path` is not read past that |
+| Import input | 128 MiB of the file (`vectorcraft_plugins::import::MAX_INPUT_BYTES`) ; none for a file on disk that the importer [reads in parts](#reading-a-file-in-parts-api-level-10), 16 MiB per `vc_import_read` call | the file doesn't open; a larger file named by `path` is not read past that |
 | Call depth | 1,024 frames | trap |
 | Module shape | wasmi's strict limits (≤ 10,000 functions, 1 memory, …) | rejected |
 
@@ -871,8 +871,8 @@ capability model proposed for PhotoCraft plug-ins
   information](#document-information)); `4`, which adds an importer's [`outputKinds`](#importer-output-kinds);
   `5`, which adds a live effect's [overlay](#output); `6`, which adds numeric panel sliders; `7`, which adds
   filter and command [input scopes](#input); `8`, which adds [tools](#tools) and [chosen files](#chosen-files-api-level-8);
-  and `9`, which adds [explicit deletion of typed filter inputs](#deleting-typed-filter-inputs). A higher level is
-  refused. `plugin.list` and `plugin.info` give it as `api`. `inputs` is not a permission: the objects it asks for are read under `doc.read`, which
+  `9`, which adds [explicit deletion of typed filter inputs](#deleting-typed-filter-inputs); and `10`, which adds an
+  importer's [`readsParts`](#reading-a-file-in-parts-api-level-10). A higher level is refused. `plugin.list` and `plugin.info` give it as `api`. `inputs` is not a permission: the objects it asks for are read under `doc.read`, which
   a filter that lists `inputs` must list in `permissions`, so installing it asks the user to grant them. `context` is
   not a permission either: it is read under `doc.read` in the same way, and the install prompt says that the plug-in
   reads the document's settings, artboards, layers and swatches. A level 2 effect that declares `paintOutput` needs no
@@ -1171,6 +1171,34 @@ answering, ends only once the system answers.
 - No plug-in can use the network. If a later API level adds network access, `files.read` together with it needs a
   security review of its own, since such a plug-in could send what it reads elsewhere.
 
+### Reading a file in parts (API level 10)
+
+An importer whose manifest gives `"api": 10` and `"readsParts": true` is handed no bytes of the file being opened:
+`vc_run` gets an empty input (`input_len` is 0), `_context.size` holds the file's size in bytes, and the importer reads
+the ranges it needs with a host import from module `env`:
+
+| Import | Signature | What it does |
+|---|---|---|
+| `vc_import_read` | `(offset: i64, out: i32, out_cap: i32) -> i32` | copies the bytes from `offset` on of the file being opened into the `out_cap` bytes at `out`; returns how many it copied: `out_cap`, or fewer when the file ends first, `0` from its end on |
+
+- The module imports `vc_import_read` exactly when its manifest sets `readsParts`; otherwise it is refused when it is
+  installed. The import needs `import.read`, which every importer has, and no other permission.
+- A call returns `-1` outside `vc_run` (from the start function or `vc_alloc`), `-2` for a buffer outside the module's
+  memory, `-3` for an `out_cap` over 16 MiB, and `-4` for a negative offset. Such a call reads nothing.
+- A file that can't be read any further, such as one that changed on disk since it was opened, ends the run, and no
+  document opens.
+- A read costs an instruction for each 64 bytes it copies. The time budget and Cancel are checked with each MiB. The run
+  gets instructions for the size of the file as any import does, counting at most 128 MiB of it.
+- In the desktop app, `document.open {"path", "importer"}` and Open With leave the file on disk, whatever its size, and
+  so do `document.open {"path"}` and File › Open for a file over 128 MiB. A smaller file is held in memory when no
+  importer is named, because all of it is searched for a built-in format first. The importer reads its ranges the same
+  way.
+- A file given as data (`dataBase64`), placed, or opened in the web app is held in memory, and the 128 MiB limit applies
+  to it. A script's `document.open` reads no file over 128 MiB.
+- For a file over 128 MiB without a named importer, the first 64 KiB are checked for a built-in format. A file needs a
+  named importer if it starts as a ZIP archive, has a possible FreeHand extension or first byte (`0x1C`), or starts
+  with `WL` and could be a legacy CDR drawing.
+
 ### Command calls
 
 A filter whose manifest lists the `commands` permission and names commands in `commandAllowlist` runs those commands
@@ -1368,6 +1396,9 @@ or the document's contents.
   refused when the plug-in is installed. It asks for no permission beyond `import.read`: the importer is given the file
   and its parameters alone, and the host places what it returns. Hosts from before the key ignore it, so there the
   importer opens its files and places none.
+- `readsParts` (importers at `api` 10 only): `true` for an importer that [reads its file in
+  parts](#reading-a-file-in-parts-api-level-10); `false`, the default, hands it the whole file. A value that isn't
+  `true` or `false`, or the key on another kind or below `api` 10, is refused when the plug-in is installed.
 - `commands` (filters and live effects; not heavy filters): up to 32 commands of the plug-in's own
   ([Commands](#commands)), each `{"id": "grow", "label": "Grow", "params"?: {…}, "menu"?: {…}}`. An `id` is 1–32
   characters from `a-z 0-9 _` that starts with a letter, and appears once. A `label` is 1–64 printable characters;
@@ -1517,6 +1548,7 @@ may write a newer one. Images of 8 KiB or more are listed in `images` with their
 data, which follows the JSON in a saved file; smaller ones keep their base64 `data`.
 
 An **importer** gets the bytes of the file being opened, as they are (not JSON), at most 128 MiB of them.
+An importer that sets `readsParts` gets no bytes and [reads the file in parts](#reading-a-file-in-parts-api-level-10).
 
 ```json
 {"objects": [
@@ -1787,7 +1819,8 @@ with no file written, so an exporter that can estimate its own work declines wit
 before it starts instead. `fuel` is exact; how much work fits in `timeMs` depends on the computer. Hosts from before
 `fuel` and `timeMs` leave them out. An import's `_context` is `{"mode": "import", "extension": "plt", "name": "Poster",
 "fuel": 10000480000, "timeMs": 300000}`: the extension of the file being opened, its name without the extension, and
-the instructions and time the run may use, an import's budget plus 4,000 for each byte of the file, as for an export. A
+the instructions and time the run may use, an import's budget plus 4,000 for each byte of the file, as for an export. An
+importer that sets `readsParts` is also given `size`, the size of the file in bytes. A
 place's `_context` is the same with `"mode": "place"`; the importer is given nothing of the document the file is placed
 in.
 

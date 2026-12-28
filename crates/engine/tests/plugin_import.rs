@@ -483,6 +483,101 @@ fn a_file_past_the_input_limit_is_refused() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The manifest of an importer `id` reading files of extension `ext` in parts.
+fn in_parts(id: &str, ext: &str) -> String {
+    format!(r#"{{"id":"{id}","name":"Test {id}","version":"1","kind":"importer","api":10,"extensions":["{ext}"],"readsParts":true}}"#)
+}
+
+/// A file at `path` holding `head`, then zeros up to `at`, where [`RECT`] is.
+fn sparse(path: &std::path::Path, head: &[u8], at: u64) {
+    use std::io::{Seek as _, SeekFrom, Write as _};
+    let mut file = std::fs::File::create(path).unwrap();
+    file.write_all(head).unwrap();
+    file.seek(SeekFrom::Start(at)).unwrap();
+    file.write_all(RECT.as_bytes()).unwrap();
+}
+
+/// An importer that reads its file in parts opens a file at a path past the input limit, by its
+/// extension or named. The limit applies to the same file given as data.
+#[test]
+fn a_file_read_in_parts_may_be_past_the_input_limit() {
+    let dir = tmp_dir("parts");
+    let mut s = Session::new();
+    let max = vectorcraft_plugins::import::MAX_INPUT_BYTES;
+    let at = max as u64 + 7;
+    let entry = install(&mut s, &tpl::returning_part(&in_parts("test.parts", "tsn"), "", at, RECT.len()));
+    assert_eq!((&entry["readsParts"], &entry["api"], &entry["permissions"]), (&json!(true), &json!(10), &json!(["import.read"])));
+    let listed = s.execute("plugin.info", &json!({"id": "test.parts"})).unwrap();
+    assert_eq!(listed["readsParts"], json!(true));
+    let path = dir.join("big.tsn");
+    sparse(&path, b"TSN", at);
+    for (count, extra) in [(1, json!({})), (2, json!({"importer": "plugin.test.parts"}))] {
+        let mut p = json!({"path": path_of(&path)});
+        p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        assert_eq!(s.execute("document.open", &p).unwrap()["format"], "plugin.test.parts");
+        assert_eq!((s.documents().len(), objects(&s), artboard(&s)), (count, 1, (10.0, 20.0, 110.0, 70.0)));
+    }
+    let e = open(&mut s, "big.tsn", &vec![0; max + 1], json!({})).unwrap_err();
+    assert!(e.to_string().contains("larger than"), "{e}");
+    assert_eq!(s.documents().len(), 2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A file that starts as a ZIP archive goes to such an importer from disk only when it is named: what
+/// an archive holds is known at its end. A short file, and one given as data, open either way.
+#[test]
+fn an_archive_is_read_in_parts_by_a_named_importer() {
+    let dir = tmp_dir("partszip");
+    let mut s = Session::new();
+    let max = vectorcraft_plugins::import::MAX_INPUT_BYTES as u64;
+    install(&mut s, &tpl::returning_part(&in_parts("test.partszip", "tsz"), "", max + 7, RECT.len()));
+    let path = dir.join("big.tsz");
+    sparse(&path, b"PK\x03\x04", max + 7);
+    let e = s.execute("document.open", &json!({"path": path_of(&path)})).unwrap_err();
+    assert!(e.to_string().contains("larger than"), "{e}");
+    s.execute("document.open", &json!({"path": path_of(&path), "importer": "plugin.test.partszip"})).unwrap();
+    assert_eq!(artboard(&s), (10.0, 20.0, 110.0, 70.0));
+
+    install(&mut s, &tpl::returning_part(&in_parts("test.partsshort", "tsy"), "", 4, RECT.len()));
+    let path = dir.join("small.tsy");
+    let bytes = [b"PK\x03\x04", RECT.as_bytes()].concat();
+    std::fs::write(&path, &bytes).unwrap();
+    s.execute("document.open", &json!({"path": path_of(&path)})).unwrap();
+    open(&mut s, "small.tsy", &bytes, json!({})).unwrap();
+    assert_eq!(s.documents().len(), 3);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Without a named importer, the start of a file may leave its format uncertain. ZIP archives,
+/// possible FreeHand drawings, and files starting with `WL` can need more data. Templates open
+/// without importers.
+#[test]
+fn a_file_that_may_be_built_in_is_read_in_parts_by_a_named_importer() {
+    let mut s = Session::new();
+    let manifest = in_parts("test.partsmaybe", "ft11").replace(r#"["ft11"]"#, r#"["ft11","tsm"]"#);
+    install(&mut s, &tpl::returning_part(&manifest, "", 0, RECT.len()));
+    let (unnamed, named) = (json!({}), json!({"importer": "plugin.test.partsmaybe"}));
+    let max = vectorcraft_plugins::import::MAX_INPUT_BYTES as u64;
+    for (name, head, len, left) in [
+        ("art.tsm", b"head", 4, true),
+        ("art.tsm", b"head", 5, false),
+        ("art.tsm", b"head", max, false),
+        ("art.tsm", b"head", max + 1, true),
+        ("art.tsm", b"PK\x03\x04", max + 1, false),
+        ("art.tsm", b"\x1C\0\0\0", max + 1, false),
+        ("art.tsm", b"WL\0\0", max + 1, false),
+        ("art.ft11", b"head", 4, true),
+        ("art.ft11", b"head", max + 1, false),
+    ] {
+        assert_eq!(fileio::imports_in_parts(name, head, len, &unnamed), left, "{name}, {head:?}, {len}");
+        assert!(fileio::imports_in_parts(name, head, len, &named), "{name}, {head:?}, {len}, named");
+        assert!(!fileio::opens_in_parts(name, head, &unnamed), "a template: {name}, {head:?}");
+    }
+    assert!(!fileio::imports_in_parts("art.ft11", b"AGD6 and more", 13, &unnamed), "a built-in reader takes it");
+    assert!(!fileio::imports_in_parts("art.tsm", b"head", 4, &json!({"linkPages": true})));
+    assert!(!fileio::imports_in_parts("art.other", b"head", 4, &named), "an extension it doesn't list");
+}
+
 /// A file past the importer's input limit whose start shows a built-in format opens as that format,
 /// whatever its extension; named, the importer's limit applies to it.
 #[test]

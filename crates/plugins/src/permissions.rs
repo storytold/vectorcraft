@@ -26,8 +26,12 @@ use crate::{Error, Kind, Result};
 /// ([`OVERLAY_API`]); level 6 adds numeric panel sliders ([`crate::panel::numeric_slider`]);
 /// level 7 adds a filter's input scope ([`SCOPE_API`]); level 8 adds tools ([`TOOL_API`]) and the
 /// files a person picks for a run ([`FILES_API`]); level 9 adds explicit deletion of typed filter
-/// inputs ([`DELETE_INPUTS_API`]).
-pub const API_LEVEL: u32 = 9;
+/// inputs ([`DELETE_INPUTS_API`]); level 10 adds an importer's `readsParts` ([`IMPORT_PARTS_API`]).
+pub const API_LEVEL: u32 = 10;
+
+/// The API level that adds an importer's `readsParts` and the host import that reads a range of the
+/// file being opened ([`crate::host::IMPORTS`]).
+pub const IMPORT_PARTS_API: u32 = 10;
 
 /// The API level that adds `file` parameters ([`crate::manifest::ParamSpec::File`]), the
 /// `files.read` permission they need and the host import that reads the files a person picked

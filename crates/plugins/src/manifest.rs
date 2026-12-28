@@ -7,8 +7,8 @@ use serde_json::{Map, Value, json};
 use crate::dialog::ParamUi;
 use crate::events::{EVENTS_API, Event};
 use crate::permissions::{
-    self, API_LEVEL, APPEARANCE_API, CONTEXT_API, DELETE_INPUTS_API, FILES_API, INPUTS_API, OUTPUT_KINDS_API, PROGRESS_API, Permission, SCOPE_API,
-    TOOL_API, WRITES_API,
+    self, API_LEVEL, APPEARANCE_API, CONTEXT_API, DELETE_INPUTS_API, FILES_API, IMPORT_PARTS_API, INPUTS_API, OUTPUT_KINDS_API, PROGRESS_API,
+    Permission, SCOPE_API, TOOL_API, WRITES_API,
 };
 use crate::picked::MAX_FILES;
 use crate::translations::Translations;
@@ -855,6 +855,11 @@ pub struct Manifest {
     /// importer sets it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub place: bool,
+    /// An importer at `api` 10 that is handed no bytes of its file and reads the ranges it needs with
+    /// `vc_import_read` ([`crate::host::IMPORTS`]): `true` when the manifest has `"readsParts": true`.
+    /// Only an importer sets it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reads_parts: bool,
     /// How much a run may compute: only a filter or an exporter may be [`Budget::Heavy`].
     #[serde(default, skip_serializing_if = "Budget::is_light")]
     pub budget: Budget,
@@ -946,6 +951,7 @@ impl Manifest {
             icon: None,
             cursor: None,
             place: false,
+            reads_parts: false,
             budget: Budget::Light,
             paint_output: false,
             appearance_output: false,
@@ -1063,6 +1069,7 @@ impl Manifest {
         if self.place && self.kind != Kind::Importer {
             return Err(Error::Manifest("`place` is only for an importer (`kind` \"importer\")".into()));
         }
+        self.validate_reads_parts()?;
         match (self.budget, self.kind) {
             (Budget::Light, _) | (Budget::Heavy, Kind::Filter | Kind::Exporter) => {}
             (Budget::Heavy, Kind::Effect) => {
@@ -1301,6 +1308,17 @@ impl Manifest {
         }
         if !self.permissions.as_ref().is_some_and(|names| names.iter().any(|name| name == Permission::DocRead.name())) {
             return Err(Error::Manifest("`inputScope` needs the permission `doc.read`".into()));
+        }
+        Ok(())
+    }
+
+    /// Only an importer at `api` [`IMPORT_PARTS_API`] or later sets `readsParts`.
+    fn validate_reads_parts(&self) -> Result<()> {
+        if self.reads_parts && self.kind != Kind::Importer {
+            return Err(Error::Manifest("`readsParts` is only for an importer (`kind` \"importer\")".into()));
+        }
+        if self.reads_parts && self.api < IMPORT_PARTS_API {
+            return Err(Error::Manifest(format!("`readsParts` needs plug-in API level {IMPORT_PARTS_API}: give `api` {IMPORT_PARTS_API}")));
         }
         Ok(())
     }
@@ -2160,6 +2178,28 @@ mod tests {
         }
     }
 
+    /// Only an importer at API level 10 sets `readsParts`, to a boolean, and it asks for no permission
+    /// beyond `import.read`; false, the default, isn't written back.
+    #[test]
+    fn only_an_importer_of_level_10_reads_its_file_in_parts() {
+        let parse = |rest: &str| Manifest::parse(format!(r#"{{"id":"a","name":"x",{rest}}}"#).as_bytes());
+        let m = parse(r#""kind":"importer","api":10,"extensions":["plt"],"readsParts":true"#).unwrap();
+        assert!(m.reads_parts);
+        assert_eq!(m.permissions(), [Permission::ImportRead]);
+        assert_eq!(serde_json::to_value(&m).unwrap()["readsParts"], json!(true));
+        let whole = parse(r#""kind":"importer","extensions":["plt"],"readsParts":false"#).unwrap();
+        assert!(!whole.reads_parts && serde_json::to_value(&whole).unwrap().get("readsParts").is_none());
+        for (bad, says) in [
+            (r#""kind":"importer","api":9,"extensions":["plt"],"readsParts":true"#, "`readsParts` needs plug-in API level 10"),
+            (r#""kind":"exporter","api":10,"extensions":["plt"],"readsParts":true"#, "`readsParts` is only for an importer"),
+            (r#""kind":"filter","api":10,"readsParts":true"#, "`readsParts` is only for an importer"),
+            (r#""kind":"importer","api":10,"extensions":["plt"],"readsParts":1"#, "invalid type"),
+        ] {
+            let e = parse(bad).unwrap_err().to_string();
+            assert!(e.contains(says), "{bad}: {e}");
+        }
+    }
+
     /// A filter or an exporter may ask for a heavy budget; a live effect runs while the document is
     /// drawn and an importer has an import's budget, so they can't. Light, the default, isn't
     /// written back.
@@ -2237,7 +2277,7 @@ mod tests {
             (r#"{"id":"a","name":"x","kind":"filter","api":1,"permissions":["progress"]}"#, "`progress` needs plug-in API level 2"),
             (r#"{"id":"a","name":"x","kind":"filter","permissions":["settings"]}"#, "`settings` needs plug-in API level 2"),
             (r#"{"id":"a","name":"x","kind":"filter","api":1,"permissions":["doc.read","cache"]}"#, "`cache` needs plug-in API level 2"),
-            (r#"{"id":"a","name":"x","kind":"filter","api":10}"#, "`api` is 10; this host implements plug-in API levels 1 to 9"),
+            (r#"{"id":"a","name":"x","kind":"filter","api":11}"#, "`api` is 11; this host implements plug-in API levels 1 to 10"),
             (r#"{"id":"a","name":"x","kind":"filter","api":0}"#, "`api` is 0"),
             (r#"{"id":"a","name":"x","kind":"filter","api":-1}"#, "manifest"),
         ] {

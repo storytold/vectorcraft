@@ -201,6 +201,50 @@ fn a_pick_places_with_the_importer_and_params_given() {
     app.run("plugin.remove", json!({"id": "test.ui.placepick"})).unwrap();
 }
 
+/// A file past the importers' input limit stays on disk for an importer that reads it in parts, with
+/// File › Open and Open With, at once and off the UI thread. An importer that is handed the whole file
+/// gets none that large, and no reader reads it whole.
+#[test]
+fn a_file_an_importer_reads_in_parts_stays_on_disk() {
+    use std::io::{Seek as _, SeekFrom, Write as _};
+    let dir = tmp_dir("parts");
+    let mut app = app();
+    app.services.read = Some(Box::new(|_| Err("the whole file was read".into())));
+    app.services.open_source = Some(Box::new(|path| vectorcraft_doc::source::OpenFile::open(std::path::Path::new(path))));
+    let at = vectorcraft_plugins::import::MAX_INPUT_BYTES as u64 + 7;
+    let manifest = r#"{"id":"test.ui.parts","name":"Parts","version":"1","kind":"importer","api":10,"extensions":["tuo"],"readsParts":true}"#;
+    install(&mut app, &tpl::returning_part(manifest, "", at, RECT.len()));
+    install(&mut app, &tpl::module(&tpl::importer("test.ui.partswhole", r#"["tuo"]"#, "{}"), tpl::ECHO, "", 1));
+    let sparse = |name: &str| {
+        let path = dir.join(name);
+        let mut file = std::fs::File::create(&path).unwrap();
+        file.seek(SeekFrom::Start(at)).unwrap();
+        file.write_all(RECT.as_bytes()).unwrap();
+        path.to_string_lossy().into_owned()
+    };
+    // Opening a file that is open already shows its tab.
+    let (path, other) = (sparse("big.tuo"), sparse("other.tuo"));
+
+    crate::io::open_path(&mut app, &path).unwrap();
+    assert_eq!(artboard(&app), (10.0, 20.0, 110.0, 70.0));
+    app.run("file.openWith", json!({"importer": "plugin.test.ui.parts", "path": path})).unwrap();
+    assert_eq!(app.session.documents().len(), 2);
+    crate::opening::tests::with_threads(|| {
+        assert_eq!(crate::io::open_file(&mut app, &other, true).unwrap()["background"], true);
+        crate::opening::tests::open_ready(&mut app);
+    });
+    assert_eq!(app.session.documents().len(), 3);
+    assert_eq!(artboard(&app), (10.0, 20.0, 110.0, 70.0));
+
+    let e = app.run("file.openWith", json!({"importer": "plugin.test.ui.partswhole", "path": path})).unwrap_err();
+    assert!(e.contains(&vectorcraft_plugins::import::too_large().to_string()), "{e}");
+    assert_eq!(app.session.documents().len(), 3);
+    for id in ["test.ui.parts", "test.ui.partswhole"] {
+        app.run("plugin.remove", json!({"id": id})).unwrap();
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Where only the start of a file can be read and the FreeHand limit is below the importers' (32-bit
 /// builds), here 8 bytes, a longer file of an importer's extension is read up to the importer's
 /// limit and refused past it, a FreeHand drawing is refused after the first read, and other files are read whole.

@@ -28496,7 +28496,9 @@ with `read: true`, and `openExtensions` holds the extensions File › Open opens
 "plugin.<id>", params?}` (and `open_file {path, importer?, params?}`) opens a file whose extension no built-in format reads, by its content or its
 extension, with the installed importer that lists the extension (the one whose id sorts first, when several do).
 `importer` names the importer to use, which must list the file's extension, also one a built-in format reads, such
-as `svg`. The importer is given at most 128 MiB of the file; its objects become a new document whose artboard is
+as `svg`. The importer is given at most 128 MiB of the file, except that an importer at plug-in API level 10 whose
+manifest sets `readsParts` (`readsParts: true` in `plugin.list`) reads the ranges it needs of a file at `path`, of any
+size; a script's `document.open` keeps its own limit of 128 MiB. The importer's objects become a new document whose artboard is
 their bounds, Save then asks for a name, and `warnings` holds the importer's warnings. An importer at plug-in API
 level 4 whose manifest lists `outputKinds` (in its `plugin.list` entry) may also return point type, embedded images,
 top-level layers and artboards, which replace the one around the art; output that fails a check, or an image or type
