@@ -1,6 +1,8 @@
 //! What an imported drawing may hold so that its saved document opens again.
 
 use craft_cdr::Warning;
+use vectorcraft_doc::Node;
+use vectorcraft_doc::appearance::{AppearanceItem, Arrowhead};
 use vectorcraft_doc::geom::path::MAX_READ_ANCHORS;
 use vectorcraft_doc::node::MAX_READ_NODES;
 
@@ -9,16 +11,33 @@ use super::shapes::Builder;
 /// How many anchors and objects the document may still get.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Room {
-    /// Anchors of paths, clipping paths, masks, guide paths, text frames, text paths, pattern art
-    /// and arrowheads.
+    /// Anchors of paths, clipping paths, masks, guide paths, text frames, text paths, pattern art,
+    /// arrowheads and the paths of blends.
     pub(super) anchors: usize,
-    /// Ruler guides, layer objects including text and bitmaps, masks, and pattern art. Layers are excluded.
+    /// Ruler guides, layer objects including text, bitmaps and blends, masks, and pattern art. Layers are excluded.
     pub(super) objects: usize,
 }
 
 impl Room {
     /// What a saved document is read with, less the objects that [`super::MAX_LAYERS`] layers take.
     pub(super) const FULL: Room = Room { anchors: MAX_READ_ANCHORS, objects: MAX_READ_NODES - super::MAX_LAYERS };
+
+    /// What a copy of `n` takes, with the objects in it, its opacity mask and its arrowheads.
+    pub(super) fn of(n: &Node) -> Room {
+        let heads = n.appearance.items.iter().flat_map(|item| match item {
+            AppearanceItem::Stroke(l) => [l.start_arrow.as_ref(), l.end_arrow.as_ref()],
+            AppearanceItem::Fill(_) => [None, None],
+        });
+        let head_anchors = heads.flatten().map(|head| if let Arrowhead::Custom(c) = head { c.path.anchor_count() } else { 0 });
+        let own = Room { anchors: head_anchors.fold(n.own_anchors(), usize::saturating_add), objects: 1 };
+        let mask = n.extras().mask.as_deref().map(|mask| Room::of(&mask.art));
+        n.children().into_iter().flatten().map(|c| Room::of(c)).chain(mask).fold(own, Room::and)
+    }
+
+    /// This room and `other` together.
+    fn and(self, other: Room) -> Room {
+        Room { anchors: self.anchors.saturating_add(other.anchors), objects: self.objects.saturating_add(other.objects) }
+    }
 }
 
 impl Builder {
@@ -34,16 +53,21 @@ impl Builder {
         self.room = Room { anchors, objects };
         true
     }
+
+    /// Gives back `room` that [`Self::take_room`] took for something the document does not get.
+    pub(super) fn give_back(&mut self, room: Room) {
+        self.room = self.room.and(room);
+    }
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::sync::Arc;
 
     use craft_cdr::model as cd;
     use vectorcraft_doc::geom::path::with_anchor_budget;
     use vectorcraft_doc::node::with_node_budget;
-    use vectorcraft_doc::{Document, Node, NodeKind};
+    use vectorcraft_doc::{Document, NodeKind};
 
     use super::*;
 
@@ -90,7 +114,7 @@ mod tests {
     }
 
     /// Whether `doc` reads back with at most `anchors` anchors and `objects` objects.
-    fn reads_within(doc: &Document, anchors: usize, objects: usize) -> bool {
+    pub(in super::super) fn reads_within(doc: &Document, anchors: usize, objects: usize) -> bool {
         let mut saved = doc.clone();
         saved.guides_to_saved();
         let json = serde_json::to_string(&saved).unwrap();
@@ -121,6 +145,23 @@ mod tests {
             assert!(!reads_within(&doc, anchors, objects - 1), "{what}: objects");
             assert!(!b.notes.contains(&Warning::TooDeep), "{what}");
         }
+    }
+
+    /// The room of a copy is what the object itself took, its opacity mask included.
+    #[test]
+    fn a_copy_takes_the_room_of_its_object() {
+        let group = cd::Object::Group { objects: vec![curve(5), arrow(), clipped(true)], flags: cd::Flags::default() };
+        let mut b = Builder::new();
+        let nodes = b.objects(&[group], kurbo::Affine::IDENTITY);
+        let [node] = nodes.as_slice() else { panic!("{nodes:?}") };
+        let room = Room::of(node);
+        assert_eq!(room, Room { anchors: 28, objects: 8 });
+        b.give_back(room);
+        assert_eq!(b.room, Room::FULL);
+
+        let mut masked = Node::clone(node);
+        masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(Node::clone(node), true)));
+        assert_eq!(Room::of(&masked), room.and(room));
     }
 
     /// The anchor counts of the paths in `nodes`, bottom to top.

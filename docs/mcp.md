@@ -1266,7 +1266,11 @@ Every tool call then goes to the open window, found through `agent-connection.js
 folder: no port or token goes into the client's configuration. The agent's files stay in the agent folders,
 `Documents/ArtCraft/Agents/VectorCraft` by default; the `agent_folders` tool names them. While VectorCraft is
 closed, plain `mcp` opens it and waits for it; `--when-closed headless` or `--when-closed error` changes that
-for one server. The tool can't open VectorCraft from inside a Flatpak, so open it yourself there. See
+for one server. In the release Flatpak the tool asks the host to run the same installed copy of VectorCraft,
+which needs the package's `--talk-name=org.freedesktop.Flatpak` and `--share=network` permissions. If the host
+can't start that copy, the call answers with an error; open VectorCraft yourself then. VectorCraft opened this
+way uses its default settings folder, so when the command has `--env=VECTORCRAFT_CONFIG_DIR=…`, first open
+VectorCraft with `flatpak run` and the same `--env`. See
 [Agents in the open window](#agents-in-the-open-window).
 
 ### Without a window
@@ -24907,7 +24911,35 @@ path are overset. Text that has
 several lines or a frame, is slanted or mirrored, or lies past the ends of its path opens straight, with a warning, and so does
 text whose paths together pass 262,144 subpaths and segments, a path counted for each text on it.
 
-Text of versions before 7, blends, drop shadows, extrusions, other objects the reader doesn't read yet, conical or square fountain fills, hue sweeps, radial fountain fills whose axes are not square, fountain fills before version 13 or on text or bitmaps, PostScript fills, fills inside a vector pattern that are not uniform, and pattern, bitmap and texture fills of text or
+A blend of version 9 and later opens as a live blend, as `object.blend.make` makes, with its step count. The objects
+it runs between are its key objects and stay editable, and the steps pair their outlines from the points where the
+drawing starts them. Hidden steps between hidden objects open as one hidden blend, and locked steps between locked
+objects lock the blend. A lock on the steps alone is dropped with a warning. A blend along a path follows a copy of that
+path, between the points nearest the centers of its objects. An object whose center is more than 0.5 points off the path
+bends the copy to that center, with a warning. If the path cannot be used, the blend stays live with its steps in a
+straight line and a warning. From version 23 the accelerations become the easing and the color shift whose middle
+step lies nearest the drawing's. The turns of the steps and their colors around the hue circle are not kept.
+A warning names these changes, and an object acceleration
+always eases the sizes with the places. When the blends between three or more objects have different step counts, paths,
+accelerations or flags, each run of equal ones opens as a blend of its own, with a warning; of the object two blends share, the
+upper one has a hidden copy. If the shared object cannot be copied, the steps above it are left out with a warning.
+The steps are also left out, with a warning, when they are hidden and one of their objects shows, when one of their
+objects is left out, or when the blend is nested deeper than the 32 levels a document holds. The objects stay in
+their place. Each live blend keeps its requested step count and draws fewer steps with a warning if it would exceed
+100,000 steps, including steps from blends nested in its key objects and generated steps.
+
+A live drop shadow of version 13 and later that has its object's own shape opens as the Drop Shadow effect of that object,
+with its offset, opacity, color, blend mode and blur. The file doesn't give the unit of the shadow's softness, so the
+importer takes it as tenths of a millimeter. When the effect is on the object itself, the object's opacity also applies
+to the shadow. The importer warns when it drops a shadow that falls away from its object, exceeds a 10,000 pt offset on
+either axis, or is softer than 1,000 pt. Each object keeps its first supported shadow and warns if others are dropped.
+The warning “Registration and spot colors in CDR drop shadows were converted to process colors” names ink conversions.
+A transparency of a shape that a gray picture grades opens as an editable opacity mask filled with that picture as a
+pattern swatch. For a caster with an opacity mask or a blend mode other than Normal, the effect goes on a neutral group.
+The child keeps its mask and blend mode, and the shadow keeps its own blend mode. Some blend steps nearer the key object
+with a shadow on it or inside it cast the shadow too, with a warning.
+
+Text of versions before 7, blends of versions before 9, drop shadows of versions before 13, extrusions, other objects the reader doesn't read yet, conical or square fountain fills, hue sweeps, radial fountain fills whose axes are not square, fountain fills before version 13 or on text or bitmaps, PostScript fills, fills inside a vector pattern that are not uniform, and pattern, bitmap and texture fills of text or
 without a picture the reader reads are left out. Tiles that the drawing shifts, mirrors or
 changes with their object open as plain tiles, and lenses, graded transparency of other kinds or versions or on text or bitmaps or a clipping container, other transparency and merge modes without a VectorCraft
 blend mode are not applied. The `warnings` of `document.open` name each of these kinds the drawing had, and say when
@@ -30519,8 +30551,10 @@ long and thin that, in its own proportions, a side is less than 0.1% of the surf
 - `object.mockup.release {id?}` gives the photo and the flat artwork back.
 - `object.mockup.info {id?}` answers the photo's and the envelope's ids and the settings.
 
-`id` names a Mockup or an object in it; without it the selected Mockup is used. The artwork itself is edited with
-`object.envelope.editContents` on the envelope, and follows the photo when the photo is moved, scaled, stretched or turned.
+`id` names a Mockup or an object in it; without it the selected Mockup is used. To edit the
+artwork itself, select the envelope with `select.set {ids: [artwork]}`, where `artwork` is the id that
+`object.mockup.make` and `object.mockup.info` answer, and then run `object.envelope.editContents {editing: true}`. The
+artwork follows the photo when the photo is moved, scaled, stretched or turned.
 When `object.cropImage` crops the photo, the artwork stays where it lies. A crop that would leave the surface more than
 the width or height of the cropped photo away from it is an error. A saved Mockup whose artwork has no place on its
 surface opens as a plain group with the artwork as it was drawn.

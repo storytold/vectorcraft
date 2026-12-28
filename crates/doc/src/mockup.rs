@@ -8,11 +8,12 @@
 //! turned, scaled or distorted. A crop changes what the shares refer to, so
 //! [`MockupSpec::cropped`] works them out again.
 
+use craft_geom::kurbo::Shape as _;
 use craft_geom::{Affine, Point, Rect, Vec2};
-use craft_texture::relief::SurfaceOffsets;
+use craft_texture::relief::{MAX_GRID_SIDE, SurfaceOffsets};
 use serde::{Deserialize, Serialize};
 
-use crate::live::{EnvelopeKind, EnvelopeOptions, GradientMesh, H_DOWN, H_LEFT, H_RIGHT, H_UP, envelope_bounds, envelope_grid, smooth_handles};
+use crate::live::{EnvelopeKind, GradientMesh, H_DOWN, H_LEFT, H_RIGHT, H_UP, envelope_grid, smooth_handles};
 use crate::{CanvasKind, Node, NodeKind};
 
 /// How far past the photo's edges a corner of the surface may lie, as a share of the photo.
@@ -183,11 +184,16 @@ pub struct MockupSpec {
     pub placement: Placement,
 }
 
+/// The most values that a surface in a file holds: the offsets of the largest grid of relief there
+/// is, and room for the settings beside them.
+const FILE_VALUES: usize = 2 * MAX_GRID_SIDE * MAX_GRID_SIDE + 100;
+
 /// The surface a file holds for a group, and `None` for one that cannot be used, so that the group
-/// opens as plain art.
+/// opens as plain art. One of more than [`FILE_VALUES`] values is not kept in memory to look at it.
 pub(crate) fn from_file<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Box<MockupSpec>>, D::Error> {
-    let value = serde_json::Value::deserialize(d)?;
-    Ok(serde_json::from_value::<MockupSpec>(value).ok().filter(|m| m.check().is_ok()).map(Box::new))
+    let value = crate::skip::value_of_at_most(d, FILE_VALUES)?;
+    let spec = value.and_then(|v| serde_json::from_value::<MockupSpec>(v).ok());
+    Ok(spec.filter(|m| m.check().is_ok()).map(Box::new))
 }
 
 /// Makes a mockup read from a file plain art when its surface gives no mesh on its photo, as one past
@@ -357,11 +363,16 @@ impl MockupSpec {
         Ok(EnvelopeKind::Mesh { rows: cells, cols: cells, points, handles })
     }
 
-    /// Build the envelope and check the same geometric bounds the file reader checks.
+    /// Build the envelope and check that its curved outline lies on the canvas.
     pub fn envelope_on_canvas(&self, image: &Node, canvas: CanvasKind) -> Result<EnvelopeKind, &'static str> {
         let mesh = self.envelope(image)?;
-        // Mesh bounds depend only on the mesh, including any curved edges.
-        if envelope_bounds(&[], &mesh, Affine::IDENTITY, EnvelopeOptions::NEW).is_some_and(|bounds| !canvas.contains_rect(bounds)) {
+        // A mesh without handles of its own still curves past its points, which are all that
+        // `envelope_bounds` measures of it.
+        let outline = match &mesh {
+            EnvelopeKind::Mesh { rows, cols, points, handles } => envelope_grid(*rows, *cols, points, handles).map(|grid| grid.outline()),
+            _ => None,
+        };
+        if outline.is_some_and(|outline| !canvas.contains_rect(outline.to_bezpath().bounding_box())) {
             return Err("the Mockup artwork reaches beyond the canvas");
         }
         Ok(mesh)
@@ -473,6 +484,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+    use crate::live::EnvelopeOptions;
     use crate::{ImageObject, NodeId};
 
     const CORNERS: [Point; 4] = [Point::new(0.2, 0.2), Point::new(0.8, 0.3), Point::new(0.75, 0.8), Point::new(0.25, 0.9)];
@@ -665,6 +677,25 @@ mod tests {
         assert!((across - down).abs() < 1e-6, "{across} × {down}");
     }
 
+    /// The lowest place of a bent edge lies between two points of the mesh, about 0.4 pt below them:
+    /// the edge has to fit the canvas there too.
+    #[test]
+    fn a_curve_past_the_points_of_the_mesh_has_to_fit_the_canvas() {
+        let canvas = CanvasKind::default();
+        let corners = [Point::new(0.0, 0.0), Point::new(1.0, 0.0), Point::new(1.0, 1.0), Point::new(0.0, 1.0)];
+        let placement = Placement { x: 0.5 + 1.0 / 32.0, ..Placement::FULL };
+        let spec = MockupSpec { corners, bend: [1.0, 0.0], placement, ..spec() };
+        let mut image = photo();
+        let EnvelopeKind::Mesh { points, handles, .. } = spec.envelope(&image).unwrap() else { panic!("a mesh") };
+        assert_eq!(handles, Vec::<[Vec2; 4]>::new());
+        let lowest = points.iter().map(|p| p.y).fold(f64::MIN, f64::max);
+        for (gap, fits) in [(1.0, true), (0.1, false)] {
+            let NodeKind::Image(im) = &mut image.kind else { panic!("an image") };
+            im.xf = Affine::translate((10.0, 20.0 + canvas.coord_limit() - lowest - gap));
+            assert_eq!(spec.envelope_on_canvas(&image, canvas).is_ok(), fits, "{gap}");
+        }
+    }
+
     /// A mesh with one point pulled past its neighbors folds over.
     #[test]
     fn a_folded_mesh_is_found() {
@@ -749,6 +780,35 @@ mod tests {
             bad["relief"]["offsets"] = offsets;
             assert!(serde_json::from_value::<MockupSpec>(bad).is_err());
         }
+    }
+
+    /// The largest grid of relief there is is read from a file, and a surface with more
+    /// values than that is left out without losing what follows it.
+    #[test]
+    fn a_surface_with_too_many_values_is_left_out_of_a_file() {
+        #[derive(Deserialize)]
+        struct File {
+            #[serde(deserialize_with = "from_file")]
+            mockup: Option<Box<MockupSpec>>,
+            next: u32,
+        }
+        let read = |mockup: &serde_json::Value| -> (Option<MockupSpec>, u32) {
+            let text = serde_json::json!({"mockup": mockup, "next": 7}).to_string();
+            let file: File = serde_json::from_str(&text).unwrap();
+            (file.mockup.map(|m| *m), file.next)
+        };
+        let offsets = SurfaceOffsets::new(MAX_GRID_SIDE, MAX_GRID_SIDE, vec![[0.25, -0.125]; MAX_GRID_SIDE * MAX_GRID_SIDE]).unwrap();
+        let spec = MockupSpec { relief: Some(Relief { offsets, strength: 40.0, uncropped: None }), ..spec() };
+        let mut json = serde_json::to_value(&spec).unwrap();
+        assert_eq!(read(&json), (Some(spec), 7));
+        // A relief of another kind is not taken for a surface without one.
+        let mut text = json.clone();
+        text["relief"] = "folds".into();
+        assert_eq!(read(&text), (None, 7));
+        // A setting this version does not know, too long to be one.
+        json["more"] = serde_json::json!(vec![0; FILE_VALUES]);
+        assert_eq!(read(&json), (None, 7));
+        assert_eq!(read(&serde_json::json!(vec![0; 2 * FILE_VALUES])), (None, 7));
     }
 
     #[test]
