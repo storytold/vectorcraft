@@ -18,6 +18,7 @@
 mod artistic;
 mod blur;
 mod brushstrokes;
+mod cutout;
 mod distort;
 mod drawn;
 mod edges;
@@ -119,8 +120,8 @@ pub enum PixelFx {
     /// with `width` (1..24), and its busy areas, hiding as much of the gray paper as `pressure`
     /// (0..15) says; `paper` (0..50) is the paper's brightness.
     ColoredPencil { width: f64, pressure: f64, paper: f64 },
-    /// Artistic › Cutout: flat pieces of colour in `levels` (2..8) steps per channel, their
-    /// edges as simple as `simplicity` (0..10) and as faithful as `fidelity` (1..3) say.
+    /// Artistic › Cutout: a flat piece for each area of one of `levels` (2..8) tones, with outlines
+    /// as simple as `simplicity` (0..10) and as faithful as `fidelity` (1..3) say.
     Cutout { levels: f64, simplicity: f64, fidelity: f64 },
     /// Artistic › Dry Brush: small flat dabs with crisp borders; `size` (1..10) is the brush width,
     /// `detail` (0..10) how much detail is kept, `texture` (1..3) how strong the dabs' colours are.
@@ -818,7 +819,7 @@ impl PixelFx {
             PixelFx::FilmGrain { .. } | PixelFx::Mezzotint { .. } => Some(0.0),
             PixelFx::DryBrush { size, detail, .. } => Some(artistic::dry_brush_reach(size, detail)),
             PixelFx::PaintDaubs { size, kind, .. } => Some(artistic::paint_daub_reach(size, kind)),
-            // Cutout's palette and the tones Fresco and Watercolor spread come from the whole object.
+            // Cutout's pieces and the tones Fresco and Watercolor spread come from the whole object.
             // The Sketch filters but Stamp measure where the object ends, and Plastic Wrap how far
             // from every edge a pixel lies.
             PixelFx::Cutout { .. }
@@ -894,7 +895,7 @@ impl PixelFx {
         let to_px = |len: f64| len / space.px.max(1e-9);
         match *self {
             PixelFx::ColoredPencil { width, pressure, paper } => drawn::colored_pencil(px, w, h, space, width, pressure, paper),
-            PixelFx::Cutout { levels, simplicity, fidelity } => artistic::cutout(px, w, h, space, levels, simplicity, fidelity),
+            PixelFx::Cutout { levels, simplicity, fidelity } => cutout::cutout(px, w, h, space, levels, simplicity, fidelity),
             PixelFx::DryBrush { size, detail, texture } => artistic::dry_brush(px, w, h, space, size, detail, texture),
             PixelFx::FilmGrain { grain, highlight, intensity } => artistic::film_grain(px, w, h, space, grain, highlight, intensity),
             PixelFx::Fresco { brush_size, brush_detail, texture } => artistic::fresco(px, w, h, space, brush_size, brush_detail, texture),

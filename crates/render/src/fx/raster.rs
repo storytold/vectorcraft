@@ -1007,9 +1007,10 @@ pub(super) fn reads_whole_color(fx: &RasterFx) -> bool {
 
 /// Whether `fx` draws the art again from its tones instead of adjusting its colors: the Sketch
 /// filters except Plaster and Water Paper, which keep the art's colors, Neon Glow, Colored Pencil,
-/// which draws on gray paper, and Glowing Edges and Smart Blur's Edge Only mode, which draw bright
-/// lines on black. On each ink plane alone they would take the ink the plane lacks for white and
-/// paint the finished picture once per plane.
+/// which draws on gray paper, Glowing Edges and Smart Blur's Edge Only mode, which draw bright
+/// lines on black, and Cutout, which cuts one set of shapes by tone. On each ink plane alone they
+/// would take the ink the plane lacks for white and paint the finished picture once per plane, and
+/// Cutout would cut other shapes on each.
 pub(super) fn redraws_tones(fx: &PixelFx) -> bool {
     matches!(
         fx,
@@ -1019,6 +1020,7 @@ pub(super) fn redraws_tones(fx: &PixelFx) -> bool {
             | PixelFx::Chrome { .. }
             | PixelFx::ColoredPencil { .. }
             | PixelFx::ConteCrayon { .. }
+            | PixelFx::Cutout { .. }
             | PixelFx::GraphicPen { .. }
             | PixelFx::HalftonePattern { .. }
             | PixelFx::NotePaper { .. }

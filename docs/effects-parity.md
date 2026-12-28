@@ -83,11 +83,19 @@ soft grain, black takes light speckles and white stays clean. The tonal curve an
 are interpretations, not verified proprietary behaviour. Saturated colour channels may clip. The parameter
 ranges and defaults are chosen for VectorCraft, not asserted as measured proprietary defaults.
 
-Cutout (`artistic.cutout`) follows the same two public references, with an original algorithm. It softens the
-object's colours (Edge Simplicity, less with Edge Fidelity), splits each colour channel into Number of Levels
-steps, and paints each resulting piece in the average colour that falls into it, so hues survive. It keeps
-coverage, works in document units at any Document Raster Effects resolution, and uses the generic effect dialog
-with live preview. Ranges and defaults are chosen for VectorCraft. Evidence: `crates/effects/src/pixel/artistic.rs`,
+Cutout (`artistic.cutout`) follows the same two public references, with the `craft-cutout` crate of craft-libs. It
+splits the object's tones (the mean of red, green and blue) into Number of Levels steps and makes each connected
+area of one step a flat piece in the average color of that area. Colors of one tone that touch share a piece,
+whatever their hue. Parts of the object that do not touch keep their own colors, except in art such as many rings
+in one another, which is traced in one. Pieces under an area that grows with Edge Simplicity (100 square points at
+the default) join a neighbor. The outlines are straight-sided, simpler with Edge Simplicity and closer to the art
+with Edge Fidelity. The object is traced on a copy with one pixel per point, or fewer for an object of more than
+about 2 million square points, and the pieces are filled at the raster's own size. Their edges are sharp, and the
+sizes are the same at any zoom and Document Raster Effects resolution. In a CMYK document the pieces are cut once
+from the screen colors and the result is separated, so all the plates hold the same shapes, and black ink alone can
+come out as a mix of inks. It keeps coverage and uses the generic effect dialog with live preview. Art below about
+6% opacity stays as it is.
+Ranges and defaults are chosen for VectorCraft. Evidence: `crates/effects/src/pixel/cutout.rs`,
 the `artistic_*` and `cutout_*` tests in `crates/effects/src/pixel/tests.rs`, and
 `artistic_settings_survive_a_save_and_open` in `crates/engine-tests-paint/src/tests/rasterfilters.rs`.
 
