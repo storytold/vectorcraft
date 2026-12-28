@@ -108,6 +108,36 @@ fn locks_limit_and_clear_hold_in_the_session() {
 }
 
 #[test]
+fn a_lock_is_set_on_several_items_at_once() {
+    let mut s = session_with_doc();
+    s.execute("shape.rectangle", &json!({ "x": 20, "y": 20, "width": 30, "height": 30 })).unwrap();
+    s.execute("paint.setFill", &json!({ "color": "#ff0000" })).unwrap();
+    let ids = [entry_id(&mut s, "shape.rectangle"), entry_id(&mut s, "paint.setFill")];
+    for bad in [
+        json!({ "items": [] }),
+        json!({ "items": 1 }),
+        json!({ "items": [ids[0], "x"] }),
+        json!({ "items": [ids[0], 999] }),
+        json!({ "id": ids[0], "items": ids }),
+    ] {
+        let mut p = bad.clone();
+        p["lock"] = json!("full");
+        assert!(s.execute("actionStudio.setLock", &p).is_err(), "{bad}");
+    }
+    for params in [json!({ "items": ids }), json!({ "items": ids, "lock": "unknown" })] {
+        let err = s.execute("actionStudio.setLock", &params).unwrap_err();
+        let EngineError::BadParams { cmd, msg } = err else { panic!("unexpected error for {params}: {err}") };
+        assert_eq!(cmd, "actionStudio.setLock");
+        assert_eq!(msg, "`lock` must be none, history or full");
+    }
+    let locks = |s: &mut Session| list(s)["nodes"].as_array().unwrap().iter().map(|n| n["lock"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    assert_eq!(locks(&mut s), ["none", "none"], "a refused call locks nothing");
+    let out = s.execute("actionStudio.setLock", &json!({ "items": ids, "lock": "full" })).unwrap();
+    assert_eq!(out, json!({ "items": ids, "lock": "full" }));
+    assert_eq!(locks(&mut s), ["full", "full"]);
+}
+
+#[test]
 fn grouping_collects_steps_in_order() {
     let mut s = session_with_doc();
     s.execute("shape.rectangle", &json!({ "x": 20, "y": 20, "width": 60, "height": 60 })).unwrap();
