@@ -21,7 +21,7 @@ use super::entity::{Alpha, Col, Converter, Geom, ImageItem, InsertItem, Item, Lw
 use super::hatch::{Grad, Second};
 use super::parts::{CANCELED, Parts};
 use super::reader::{self, Drawing, LayoutDef, block_name};
-use crate::{CAP_HEIGHT, MAX_NEST};
+use crate::{CAP_HEIGHT, MAX_NEST, cap_height};
 
 /// Points per millimetre.
 const PT_PER_MM: f64 = 72.0 / 25.4;
@@ -1966,16 +1966,18 @@ pub(super) fn family_of<'t>(t: &'t TextItem, styles: &'t HashMap<String, String>
 }
 
 /// The type `t` is set in, in the font `family`, at `s` points per drawing unit; its fill is the
-/// default.
+/// default. Its size is the one at which the capitals of the font it is drawn in are as high as
+/// the drawing asks ([`cap_height`]): the font the drawing names, or the one that stands in for it.
 fn char_style(t: &TextItem, family: Option<&str>, s: f64) -> CharStyle {
     let default = CharStyle::default();
-    CharStyle {
+    let mut style = CharStyle {
         font_family: family.map_or_else(|| default.font_family.clone(), str::to_string),
-        size: t.height / CAP_HEIGHT * s,
         h_scale: t.width * 100.0,
         leading: t.leading.map(|l| l * s),
         ..default
-    }
+    };
+    style.size = t.height / cap_height(&style) * s;
+    style
 }
 
 /// The length of `obj`'s longest line in its own space, laid out in its font.
@@ -1987,7 +1989,7 @@ fn longest_line(obj: &TextObject) -> f64 {
 /// The width in drawing units that `t`, set in the font `family`, comes in at; 0 for a height that
 /// is out of range.
 pub(super) fn text_width(t: &TextItem, family: Option<&str>) -> f64 {
-    // Measured at 10 pt, whatever the size of the drawing's units.
+    // Measured at about 10 pt, whatever the size of the drawing's units.
     let s = 10.0 * CAP_HEIGHT / t.height;
     if !(s > 0.0 && s.is_finite()) {
         return 0.0;

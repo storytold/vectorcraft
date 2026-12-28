@@ -50,8 +50,17 @@ pub use import::{
 
 /// How deep symbols, blocks and brush art may nest in one another (deeper art is left out).
 const MAX_NEST: u32 = 8;
-/// Cap height as a fraction of the type size: the height of CAD text is that of its capitals.
+/// Cap height as a fraction of the type size, for a font that gives none ([`cap_height`]).
 const CAP_HEIGHT: f64 = 0.7;
+
+/// The cap height of the font that type of style `st` is drawn in (the one that stands in for a
+/// font that is missing), as a fraction of its em: the height of CAD text is that of its capitals.
+/// [`CAP_HEIGHT`] when the font gives none or one that a font size can't measure
+/// ([`vectorcraft_text::FontFace::font_height`]), and when there is no font at all.
+fn cap_height(st: &vectorcraft_doc::CharStyle) -> f64 {
+    let face = vectorcraft_text::FontDb::global().style_face(st);
+    face.and_then(|f| f.font_height(vectorcraft_doc::FontHeightReference::CapHeight, false)).unwrap_or(CAP_HEIGHT)
+}
 
 /// The `$INSUNITS` codes of the units documents use (feet and inches write feet).
 const INSUNITS: [(u8, Unit); 7] =

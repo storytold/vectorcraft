@@ -16,7 +16,7 @@ use vectorcraft_effects::preview::encloses_area;
 use vectorcraft_effects::stroke;
 
 use crate::aci::nearest_aci;
-use crate::{CAP_HEIGHT, ColorDepth, DxfImage, DxfOptions, DxfOutput, MAX_NEST, Preserve, RasterFormat};
+use crate::{ColorDepth, DxfImage, DxfOptions, DxfOutput, MAX_NEST, Preserve, RasterFormat, cap_height};
 use craft_dxf::drawing::{Block, Codes, Drawing, EntityStyle, Handle, ImageDef, Layer, LineType, STANDARD_STYLE, fixed};
 
 /// Curves are flattened to within this distance (points) where DXF needs straight segments
@@ -1602,8 +1602,8 @@ impl<'a> Scene<'a> {
     }
 
     /// Type: glyph outlines ([`Self::outlines_type`]), else one text entity per run of each line,
-    /// whose height (group 40) is [`CAP_HEIGHT`] times the em size its run is drawn at
-    /// ([`vectorcraft_text::FontDb::font_heights_resolved`]).
+    /// whose height (group 40) is the cap height of its font ([`cap_height`]) at the em size its
+    /// run is drawn at ([`vectorcraft_text::FontDb::font_heights_resolved`]).
     fn text(&mut self, n: &Node, t: &TextObject) {
         if self.outlines_type(t) {
             if let Some(o) = vectorcraft_effects::outline_text_with_graphics(self.doc, n) {
@@ -1655,7 +1655,7 @@ impl<'a> Scene<'a> {
                 let style = self.style(rgb, 1.0, None, None);
                 let text_style = self.text_style(&cs.font_family);
                 // The height is that of the size the layout draws: Shrink Text to Fit scales the size by `layout.fit_scale`.
-                let height = cs.size * layout.fit_scale * cs.v_scale / 100.0 * CAP_HEIGHT * across;
+                let height = cs.size * layout.fit_scale * cs.v_scale / 100.0 * cap_height(cs) * across;
                 let width = if cs.v_scale > 0.0 { cs.h_scale / cs.v_scale } else { 1.0 };
                 let origin = run.iter().map(|g| g.origin).min_by(|p, q| p.x.total_cmp(&q.x)).unwrap_or(first.origin);
                 let p = self.pt(t.xf * origin);
