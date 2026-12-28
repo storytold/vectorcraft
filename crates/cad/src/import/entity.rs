@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 use craft_geom::{Affine, Point, Vec2};
 use kurbo::{BezPath, ParamCurve, ParamCurveDeriv, PathEl, PathSeg, Shape};
-use vectorcraft_doc::source::Chunks;
+use vectorcraft_doc::source::{Chunks, need_memory};
 use vectorcraft_doc::{Justify, cancel};
 
 use craft_dxf::acis;
@@ -15,6 +15,7 @@ use craft_dxf::model::{self, EntityRecord, Groups, HatchEdge, HatchPath};
 use super::build::MAX_ELEMENTS;
 use super::curve::{self, Vertex};
 use super::hatch::{self, Grad, NoPattern};
+use super::parts::CHUNK_MEMORY;
 use super::reader::{aci_paper, block_name, is_keyword_linetype, point};
 use super::refs::{AttributeDisplay, Constant, PointStyle, Refs};
 
@@ -275,8 +276,12 @@ pub(crate) struct Converter {
     /// Entity types left out, with how many.
     pub skipped: BTreeMap<String, usize>,
     pub warnings: Vec<String>,
-    /// How many chunks the drawing is read in: the limits of all its entities hold for one.
+    /// How many chunks the drawing is read in: the limits of all its entities hold for one. One chunk once
+    /// there wasn't the memory for more ([`Self::keep_to_one_chunk`]).
     pub(super) chunks: Chunks,
+    /// How many array copies, and dashes of pattern hatches, there was free memory for when it was last asked.
+    cells_room: i64,
+    pieces_room: usize,
     /// Array insert copies made so far, against [`MAX_TOTAL_CELLS`].
     cells: i64,
     /// The pattern budget shared by entity sections and blocks.
@@ -326,7 +331,7 @@ const MUCH_PATTERN_WORK: &str = "the drawing's pattern hatches take too much wor
 const MUCH_ISLAND_WORK: &str = "hatches with too many boundary points to sort into islands are filled as if every loop were a boundary";
 const MESH_VERTICES: &str = "polygon meshes and polyface mesh faces whose vertices are missing are left out";
 const BIG_ARRAY: &str = "array inserts are limited to 10,000 copies each";
-const MANY_ARRAYS: &str = "array inserts are limited to 2,000,000 copies in all for each 64 MB of the drawing";
+pub(super) const MANY_ARRAYS: &str = "array inserts are limited to 2,000,000 copies in all for each 64 MB of the drawing";
 const FAR_AWAY: &str = "entities with coordinates out of range are left out";
 const MANY_PART_ELEMENTS: &str = "points, leaders and multilines past 4,000,000 path points in all for each 64 MB of the drawing are left out";
 const TEXT_FILLS: &str = "fills behind multiline text are left out";
@@ -392,14 +397,14 @@ impl Converter {
 
     /// Convert block `name` with its own drawing's lookups, keeping shared limits and warnings.
     /// `prefix`: the name of the external reference its art's names get put before them. In a drawing of
-    /// more than one chunk, `keep_going` gets each batch of items and stops the conversion with `false`.
+    /// more than one chunk, `converted` gets each batch of items, and may keep the rest to one chunk.
     pub fn block_items(
         &mut self,
         name: &str,
         prefix: Option<&str>,
         records: &[EntityRecord<'_>],
         refs: Rc<Refs>,
-        mut keep_going: impl FnMut(&Self, &[Item]) -> bool,
+        mut converted: impl FnMut(&mut Self, &[Item]),
     ) -> Vec<Item> {
         let dimension = block_name(name).get(..2).is_some_and(|s| s.eq_ignore_ascii_case("*D"));
         let prefix = prefix.map_or_else(String::new, |p| format!("{p}|"));
@@ -416,9 +421,9 @@ impl Converter {
             let mut items = Vec::new();
             for records in records.chunks(super::build::HELD_BATCH) {
                 let batch = self.items(records);
-                let more = keep_going(self, &batch);
+                converted(self, &batch);
                 items.extend(batch);
-                if !more || cancel::is_cancelled() {
+                if cancel::is_cancelled() {
                     break;
                 }
             }
@@ -689,6 +694,40 @@ impl Converter {
         self.cells > MAX_TOTAL_CELLS as i64 || self.patterns.past_one_chunk(self.chunks)
     }
 
+    /// Keeps to the limits of one chunk from here on: there isn't the memory for more. What is past them is
+    /// left out with the warnings of a drawing of one chunk.
+    pub fn keep_to_one_chunk(&mut self) {
+        self.patterns.keep_to_one_chunk(self.chunks);
+        self.chunks = Chunks::default();
+    }
+
+    /// Keeps to one chunk when `more` array copies are past its limit and there isn't the memory for them.
+    fn keep_copies_within_memory(&mut self, more: i64) {
+        let copies = self.cells.saturating_add(more);
+        if self.chunks == Chunks::default() || copies <= self.cells_room.max(MAX_TOTAL_CELLS as i64) {
+            return;
+        }
+        if need_memory(CHUNK_MEMORY).is_err() {
+            self.keep_to_one_chunk();
+        } else {
+            self.cells_room = copies.saturating_add(MAX_TOTAL_CELLS as i64);
+        }
+    }
+
+    /// Keeps to one chunk when the dashes of another pattern hatch can go past its limit and there isn't the
+    /// memory for them.
+    fn keep_patterns_within_memory(&mut self) {
+        let pieces = self.patterns.pieces_made(self.chunks).saturating_add(hatch::MAX_PIECES);
+        if self.chunks == Chunks::default() || pieces <= self.pieces_room.max(hatch::MAX_TOTAL_PIECES) {
+            return;
+        }
+        if need_memory(CHUNK_MEMORY).is_err() {
+            self.keep_to_one_chunk();
+        } else {
+            self.pieces_room = pieces.saturating_add(hatch::MAX_TOTAL_PIECES);
+        }
+    }
+
     /// Insert `ins` on `layer`, with the attributes in `followers`.
     fn insert(&mut self, ins: &model::Insert, layer: &str, followers: &[model::Record<'_>], ocs: Affine) -> Option<Geom> {
         let block = Some(ins.block.trim()).filter(|b| !b.is_empty())?.to_uppercase();
@@ -705,6 +744,7 @@ impl Converter {
         } else {
             (cols, rows)
         };
+        self.keep_copies_within_memory(cols * rows);
         // Past the file-wide budget, each insert keeps only its first copy.
         let most = i64::try_from(self.chunks.count(MAX_TOTAL_CELLS)).unwrap_or(i64::MAX);
         let left = most.saturating_sub(self.cells).max(1);
@@ -916,6 +956,7 @@ impl Converter {
         } else {
             &h.pattern_lines
         };
+        self.keep_patterns_within_memory();
         match hatch::pattern(lines, &bp, &mut self.patterns) {
             Ok((lines, _)) if lines.elements().is_empty() => None,
             Ok((lines, dots)) => Some(Geom::Shaded { bp: transformed(lines, ocs), shade: Shade::Pattern { dots } }),

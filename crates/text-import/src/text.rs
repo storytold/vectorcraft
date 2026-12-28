@@ -270,6 +270,9 @@ pub struct Story {
     pub(crate) right_markers: Vec<(usize, vectorcraft_doc::TextRun)>,
     /// The pictures that the inline graphics in `runs` show.
     pub pictures: Pictures,
+    /// It is the text of an RTF file of one chunk, whose list markers and note numbers can make it longer than
+    /// [`MAX_TEXT`] characters. No memory is asked for then.
+    pub(crate) one_chunk: bool,
 }
 
 impl Story {
@@ -280,6 +283,7 @@ impl Story {
             paras: vec![],
             right_markers: vec![],
             pictures: Pictures::default(),
+            one_chunk: false,
         }
     }
 
@@ -289,13 +293,13 @@ impl Story {
     }
 
     /// An error when its longest paragraph needs more memory to be set than is free, which is checked for
-    /// a story of more than [`MAX_TEXT`] characters: a file of one chunk has no more, though its text can
-    /// take more bytes as UTF-8. Nothing is checked in the web app, where every file is one chunk and the free
-    /// memory isn't known.
+    /// a story of more than [`MAX_TEXT`] characters from a file of several chunks. The text of one chunk can
+    /// take more bytes than that as UTF-8. Nothing is checked in the web app, where every file is one chunk and
+    /// the free memory isn't known.
     pub fn check_memory(&self) -> Result<()> {
         /// The memory for a byte of a paragraph while its lines are set.
         const GLYPH: u64 = 512;
-        if cfg!(target_family = "wasm") || self.runs.iter().map(|run| run.text.chars().count()).sum::<usize>() <= MAX_TEXT {
+        if cfg!(target_family = "wasm") || self.one_chunk || self.runs.iter().map(|run| run.text.chars().count()).sum::<usize>() <= MAX_TEXT {
             return Ok(());
         }
         let (mut longest, mut len) = (0, 0);

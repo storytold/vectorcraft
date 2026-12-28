@@ -626,12 +626,12 @@ mod tests {
         assert!(covered(most + 1, &[]).is_empty());
     }
 
-    /// In a file of two chunks, more marks than one chunk has need free memory, as its paragraphs do. More
-    /// properties need it too, and without it the cells keep their text.
+    /// In a file of two chunks, more marks and more properties than one chunk has need free memory. Without it
+    /// the cells keep their text.
     #[cfg(not(target_family = "wasm"))]
     #[test]
     fn more_marks_and_properties_than_one_chunk_has_need_free_memory() {
-        use vectorcraft_doc::source::{SourceError, with_free};
+        use vectorcraft_doc::source::with_free;
 
         use crate::text::MAX_TEXT;
 
@@ -640,7 +640,7 @@ mod tests {
         };
         let marks = MAX_PARAGRAPHS - 3;
         assert_eq!(read(1 << 40, marks, &[]), Ok(vec![(marks + 2, marks + 3)]));
-        assert_eq!(read(0, marks, &[]), Err(SourceError::Memory.to_string()));
+        assert_eq!(read(0, marks, &[]), Ok(vec![]));
         // A sprmTDefTable without cells that fills 64 KB.
         let mut shared = vec![0u8; 1 << 16];
         shared[..4].copy_from_slice(&[0x08, 0xD6, 0xFD, 0xFF]);

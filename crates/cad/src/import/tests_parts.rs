@@ -8,6 +8,7 @@ use vectorcraft_doc::cancel::{CancelToken, ProgressSink, scope};
 
 use vectorcraft_doc::source::{SPARE_MEMORY, with_free};
 
+use super::entity::MANY_ARRAYS;
 use super::parts::{CHUNK_MEMORY, Size};
 use super::*;
 use crate::dwg::NO_MEMORY;
@@ -173,8 +174,9 @@ fn a_drawing_of_many_chunks_has_the_limits_of_one_for_each() {
     assert!(!cut(&many), "{:?}", many.warnings);
     let kept = |r: &Imported| r.document.layers.iter().map(|l| l.children().map_or(0, Vec::len)).sum::<usize>();
     assert_eq!((kept(&one) < 4, kept(&many)), (true, 4));
-    // Past the limits of one chunk, the free memory decides.
-    assert_eq!(read(50 << 10, 0).err().as_deref(), Some(NO_MEMORY));
+    // Without free memory for more, it opens as a drawing of one chunk does.
+    let short = read(50 << 10, 0).unwrap().0;
+    assert_eq!((kept(&short), &short.warnings), (kept(&one), &one.warnings));
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -194,24 +196,33 @@ fn blocks_and_layout_items_share_the_memory_budget() {
     for room in [NO_ROOM, Room::default()] {
         let read = |chunk_bytes, free| {
             let room = Room { chunk_bytes, ..room };
-            with_free(Some(free), None, || import_impl(Source::Borrowed(&bytes), &ImportOptions::default(), &Xrefs::none(), false, room))
+            let read = with_free(Some(free), None, || import_impl(Source::Borrowed(&bytes), &ImportOptions::default(), &Xrefs::none(), false, room));
+            let read = read.unwrap().0;
+            (read.document.node_count(), read.warnings)
         };
-        assert!(read(64 << 20, 0).is_ok());
-        assert!(read(40 << 10, CHUNK_MEMORY + SPARE_MEMORY).is_ok());
-        assert_eq!(read(40 << 10, CHUNK_MEMORY + SPARE_MEMORY - 1).err().as_deref(), Some(NO_MEMORY));
+        let cut = |warnings: &[String]| warnings.iter().any(|w| w.contains("64 MB of text"));
+        let one = read(64 << 20, 0);
+        assert!(cut(&one.1), "{:?}", one.1);
+        let (nodes, warnings) = read(40 << 10, CHUNK_MEMORY + SPARE_MEMORY);
+        assert_eq!((nodes > one.0, cut(&warnings)), (true, false), "{warnings:?}");
+        assert_eq!(read(40 << 10, CHUNK_MEMORY + SPARE_MEMORY - 1), one, "it opens as a drawing of one chunk does");
     }
 }
 
 /// The copies of array inserts past what one chunk may make need free memory too, whether the drawing's
-/// entities are held in memory or read in batches.
+/// entities are held in memory or read in batches. Without it the drawing opens, with those left out.
+#[cfg(not(target_family = "wasm"))]
 #[test]
 fn the_copies_of_array_inserts_past_one_chunk_need_free_memory() {
     let array = [(0, "INSERT"), (8, "0"), (2, "B"), (10, "0"), (20, "0"), (70, "100"), (71, "100"), (44, "1"), (45, "1")];
     let bytes = file(&[("ENTITIES", &array.repeat(201))]);
     for room in [Room::default(), NO_ROOM] {
         let room = Room { chunk_bytes: 1 << 10, ..room };
-        let read = with_free(Some(0), None, || import_impl(Source::Borrowed(&bytes), &ImportOptions::default(), &Xrefs::none(), false, room));
-        assert_eq!(read.err().as_deref(), Some(NO_MEMORY));
+        let limited = |free| {
+            let read = with_free(Some(free), None, || import_impl(Source::Borrowed(&bytes), &ImportOptions::default(), &Xrefs::none(), false, room));
+            read.unwrap().0.warnings.iter().any(|w| w == MANY_ARRAYS)
+        };
+        assert_eq!([limited(0), limited(CHUNK_MEMORY + SPARE_MEMORY)], [true, false]);
     }
 }
 
@@ -257,9 +268,11 @@ fn a_batched_paper_layout_block_checks_available_memory() {
     let parts = Parts::read(source, room, Want::Art).unwrap();
     assert!(parts.not_held().is_some());
     let options = ImportOptions { layout: Some("Layout1".into()), ..ImportOptions::default() };
-    let read = |free| with_free(Some(free), None, || import_impl(source, &options, &Xrefs::none(), false, room));
-    assert!(read(CHUNK_MEMORY + SPARE_MEMORY).is_ok());
-    assert_eq!(read(0).err().as_deref(), Some(NO_MEMORY));
+    let limited = |free| {
+        let read = with_free(Some(free), None, || import_impl(source, &options, &Xrefs::none(), false, room));
+        read.unwrap().0.warnings.iter().any(|w| w == MANY_ARRAYS)
+    };
+    assert_eq!([limited(0), limited(CHUNK_MEMORY + SPARE_MEMORY)], [true, false]);
 }
 
 #[test]

@@ -146,12 +146,16 @@ pub fn note_texts(notes: &[Note]) -> Vec<String> {
     of(NoteKind::Loss).chain(of(NoteKind::Setting)).collect()
 }
 
-/// Return the native editing bytes, or report why they were left out.
+/// How the warning starts that a file was written without its native editing data. The reason comes after it.
+pub(super) const EDITING_LEFT_OUT: &str = "Editing data was left out: ";
+
+/// Return the native editing bytes, or report why they were left out. Save is an error then
+/// ([`super::save`]).
 pub(super) fn editing_attachment(saved: std::result::Result<Vec<u8>, vectorcraft_format::FormatError>, warn: impl FnOnce(String)) -> Option<Vec<u8>> {
     match saved {
         Ok(bytes) => Some(bytes),
         Err(error) => {
-            warn(format!("Editing data was left out: {error}"));
+            warn(format!("{EDITING_LEFT_OUT}{error}"));
             None
         }
     }

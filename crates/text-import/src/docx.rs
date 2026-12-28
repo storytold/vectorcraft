@@ -80,7 +80,7 @@
 use std::collections::HashMap;
 
 use craft_xml::{Canonical, Doctype, El, Limits, Names, Options};
-use vectorcraft_doc::source::{Chunks, Source as FileSource, SourceError};
+use vectorcraft_doc::source::{Chunks, Source as FileSource, SourceError, need_memory};
 use vectorcraft_doc::text::{INLINE_CHAR, Kashida, ParaList};
 use vectorcraft_doc::{CharPosition, CharStyle, Justify, ParaDirection, ParaStyle, ScriptMetrics, TextRun};
 use vectorcraft_zip::{self as zip, Archive, ReadError};
@@ -177,7 +177,8 @@ const NAMESPACES: [(&str, &str); 13] = [
 ];
 
 /// Is `file`, named `name`, a Word document: a ZIP archive named `.docx`, or one that holds
-/// `word/document.xml`? An error when listing its files fails for lack of memory or a read error.
+/// `word/document.xml`? One with more files than one chunk may have isn't known as one by its files when there
+/// isn't the memory for their list: another format's reader may take it. An error when a read fails.
 pub fn is_docx(name: &str, file: FileSource<'_>) -> std::result::Result<bool, SourceError> {
     if !zip::is_zip(file.head()) {
         return Ok(false);
@@ -187,8 +188,10 @@ pub fn is_docx(name: &str, file: FileSource<'_>) -> std::result::Result<bool, So
     }
     let failed = Failed::default();
     let found = files::archive(file, MAX_FILES..=max_files(file), &failed).is_ok_and(|z| z.contains("word/document.xml"));
-    failed.check()?;
-    Ok(found)
+    match failed.check() {
+        Err(SourceError::Memory) => Ok(false),
+        read => read.map(|()| found),
+    }
 }
 
 /// The most files that the package `file` may hold.
@@ -344,7 +347,7 @@ fn part(zip: &Archive, name: &str, cmd: &str) -> Result<Option<String>> {
 fn tree_room(zip: &Archive, name: &str) -> Result<usize> {
     let (size, most) = (zip.size(name).unwrap_or_default(), limits::unpack(MAX_PART));
     if size > MAX_PART && size <= most {
-        limits::room((size as u64).saturating_mul(text::COPIES))?;
+        need_memory((size as u64).saturating_mul(text::COPIES))?;
     }
     Ok(size.min(most))
 }
@@ -401,6 +404,9 @@ struct Room {
     /// The bytes for all of them, and the ones left.
     most: usize,
     left: usize,
+    /// The bytes left of [`MAX_PART`] by the parts that fit in them, which are all there are once there isn't
+    /// the memory for more ([`Self::keep_to_one_chunk`]).
+    first: usize,
     /// The settings, or why they can't be read, once they have been asked for.
     settings: Option<std::result::Result<Settings, String>>,
 }
@@ -408,13 +414,28 @@ struct Room {
 impl Room {
     /// What the main part `main` leaves of `most` bytes.
     fn after(zip: &Archive, main: &str, most: usize) -> Self {
-        Self { most, left: most.saturating_sub(zip.size(main).unwrap_or_default()), settings: None }
+        let size = zip.size(main).unwrap_or_default();
+        Self { most, left: most.saturating_sub(size), first: most.min(MAX_PART).saturating_sub(size), settings: None }
+    }
+
+    /// Takes `size` bytes; false when they don't fit.
+    fn take(&mut self, size: usize) -> bool {
+        let Some(left) = self.left.checked_sub(size) else { return false };
+        self.left = left;
+        self.first = self.first.checked_sub(size).unwrap_or(self.first);
+        true
+    }
+
+    /// Keeps to what the parts of a package of one chunk may unpack to: there isn't the memory for more.
+    fn keep_to_one_chunk(&mut self) {
+        self.most = self.most.min(MAX_PART);
+        self.left = self.left.min(self.first);
     }
 
     /// Takes the bytes of the relationships of the part `source`; false when they don't fit.
     fn take_rels(&mut self, zip: &Archive, source: &str) -> bool {
         let size = zip.work(&rels_part(source).1).unwrap_or_default();
-        self.left.checked_sub(size).map(|left| self.left = left).is_some()
+        self.take(size)
     }
 
     /// The settings of the document whose main part is `main`, read the first time they are asked
@@ -450,22 +471,34 @@ impl Room {
 
     /// The XML of the part `name`, which holds `what` when its root is one of the WordprocessingML
     /// elements `roots`. It takes the bytes of the part and of its relationships. An error is why the
-    /// part can't be read.
+    /// part can't be read, which is that there isn't the memory for a part past the first chunk's bytes: the
+    /// document is placed without it, as without one that doesn't fit.
     fn read(&mut self, zip: &Archive, name: &str, roots: &[&str], what: &str, cmd: &str) -> std::result::Result<El, String> {
         // The name is kept as short as a font's.
         let shown = font_name(name);
         let Some(size) = zip.work(name) else { return Err(format!("its package has no `{shown}`")) };
         let size = size.saturating_add(zip.work(&rels_part(name).1).unwrap_or_default());
-        let Some(left) = self.left.checked_sub(size) else {
-            return Err(format!("with the parts before it, `{shown}` unpacks to more than {} MB", self.most >> 20));
-        };
-        self.left = left;
         // The parts read before it are kept.
-        if self.most - left > MAX_PART {
-            limits::room((size as u64).saturating_mul(TREE)).map_err(|e| e.to_string())?;
+        let after = self.left.checked_sub(size);
+        if after.is_some_and(|left| self.most - left > MAX_PART)
+            && let Err(e) = need_memory((size as u64).saturating_mul(TREE))
+        {
+            self.keep_to_one_chunk();
+            if size > self.left {
+                return Err(e.to_string());
+            }
         }
-        let xml = sized_part(zip, name, cmd).map_err(reason)?.unwrap_or_default();
-        let doc = parse(&xml, name, cmd).map_err(reason)?;
+        if !self.take(size) {
+            return Err(format!("with the parts before it, `{shown}` unpacks to more than {} MB", self.most >> 20));
+        }
+        let read = sized_part(zip, name, cmd).and_then(|xml| parse(&xml.unwrap_or_default(), name, cmd));
+        let doc = read.map_err(|e| {
+            let why = reason(e);
+            if why == SourceError::Memory.to_string() {
+                self.keep_to_one_chunk();
+            }
+            why
+        })?;
         if !local(&doc).is_some_and(|root| roots.contains(&root)) {
             return Err(format!("`{shown}` doesn't hold {what}"));
         }
@@ -476,10 +509,10 @@ impl Room {
 /// The XML of the part `name`. The elements of one of more than [`MAX_PART`] bytes need free memory.
 fn parse(xml: &str, name: &str, cmd: &str) -> Result<El> {
     let chunks = Chunks::of(xml.len() as u64, MAX_PART as u64);
-    // The web app has one chunk, which UTF-16 text can be longer than once it is UTF-8.
-    if chunks.count(1) > 1 {
+    // UTF-16 text can be longer than one chunk once it is UTF-8, also in the web app, which has only one.
+    if chunks.count(1) > 1 && limits::unpacked_size(name).unwrap_or(xml.len()) > MAX_PART {
         let count = |byte: u8| xml.bytes().filter(|b| *b == byte).count() as u64;
-        limits::room(count(b'<').saturating_mul(TAG).saturating_add(count(b'=').saturating_mul(ATTRIBUTE)))?;
+        need_memory(count(b'<').saturating_mul(TAG).saturating_add(count(b'=').saturating_mul(ATTRIBUTE)))?;
     }
     let opts = Options {
         names: Names::Canonical(&DOCX_NS),
@@ -1681,7 +1714,7 @@ impl<'a> Reader<'a> {
                 }
             })
             .collect();
-        Ok(Story { runs, paras, right_markers, pictures })
+        Ok(Story { runs, paras, right_markers, pictures, one_chunk: false })
     }
 }
 
@@ -1826,6 +1859,56 @@ mod tests {
         assert_eq!(placed(&elements, SPARE_MEMORY + 5 * MAX_PART as u64), Err(SourceError::Memory.to_string()));
     }
 
+    /// Text in UTF-16 of one chunk needs no memory, though it is longer than a chunk as UTF-8.
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn a_part_of_one_chunk_in_utf_16_needs_no_memory() {
+        let xml = format!(r#"<w:document xmlns:w="{}"><w:body><w:p/><!--{}--></w:body></w:document>"#, W[0], "\u{20AC}".repeat(MAX_PART / 2 - 1000));
+        let utf16: Vec<u8> = "\u{FEFF}".encode_utf16().chain(xml.encode_utf16()).flat_map(u16::to_le_bytes).collect();
+        assert!(utf16.len() <= MAX_PART && xml.len() > MAX_PART);
+        // Bytes that don't pack, which make the package longer than a chunk.
+        let noise: Vec<u8> = (0..80_000_u32).map(|i| (i.wrapping_mul(0x9E37_79B1).rotate_left(13).wrapping_mul(0x85EB_CA77) >> 24) as u8).collect();
+        let wide = zip::deflate(&[("word/document.xml", &utf16), ("noise.bin", &noise)], zip::FIXED_TIME, || false).unwrap();
+        assert_eq!(placed(&wide, 0), Ok(1));
+    }
+
+    /// Without the memory for a header or a numbering part of more than one chunk, the document opens with
+    /// that part left out and its warning. The other parts are read.
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn a_long_part_that_a_document_can_go_without_is_left_out_without_memory() {
+        const REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+        let blank = " ".repeat(MAX_PART);
+        let numbering = format!(r#"<w:numbering xmlns:w="{}">{blank}</w:numbering>"#, W[0]);
+        let header = |words: &str, blank: &str| format!(r#"<w:hdr xmlns:w="{}"><w:p><w:r><w:t>{words}</w:t></w:r></w:p>{blank}</w:hdr>"#, W[0]);
+        let (long, short) = (header("long", &blank), header("short", ""));
+        let rel = |id: &str, kind: &str, target: &str| format!(r#"<Relationship Id="{id}" Type="{REL}/{kind}" Target="{target}"/>"#);
+        let rels = [rel("n", "numbering", "numbering.xml"), rel("a", "header", "a.xml"), rel("b", "footer", "b.xml")].concat();
+        let rels = format!(r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{rels}</Relationships>"#);
+        let refer = |kind: &str, id: &str| format!(r#"<w:{kind}Reference xmlns:r="{REL}" w:type="default" r:id="{id}"/>"#);
+        let body = format!("<w:p><w:r><w:t>text</w:t></w:r></w:p><w:sectPr>{}{}</w:sectPr>", refer("header", "a"), refer("footer", "b"));
+        let noise: Vec<u8> = (0..160_000_u32).map(|i| (i.wrapping_mul(0x9E37_79B1).rotate_left(13).wrapping_mul(0x85EB_CA77) >> 24) as u8).collect();
+        let short = short.replace("hdr", "ftr");
+        let package = package(
+            &body,
+            &[
+                ("word/_rels/document.xml.rels", rels.as_bytes()),
+                ("word/numbering.xml", numbering.as_bytes()),
+                ("word/a.xml", long.as_bytes()),
+                ("word/b.xml", short.as_bytes()),
+                ("noise.bin", &noise),
+            ],
+        );
+        let read = |free: u64| {
+            let (story, warnings) = with_free(Some(free), None, || import(FileSource::Borrowed(&package), READERS, "test")).unwrap();
+            let text = story.plain_text();
+            let memory = SourceError::Memory.to_string();
+            (["text", "long", "short"].map(|words| text.contains(words)), warnings.iter().filter(|w| w.contains(&memory)).count())
+        };
+        assert_eq!(read(1 << 40), ([true, true, true], 0));
+        assert_eq!(read(0), ([true, false, true], 2), "the numbering and the header");
+    }
+
     #[cfg(not(target_family = "wasm"))]
     #[test]
     fn a_longer_package_may_hold_more_files() {
@@ -1850,7 +1933,7 @@ mod tests {
         for source in [FileSource::Borrowed(&bytes), FileSource::File(&file)] {
             with_free(Some(1 << 40), None, || assert!(is_docx("document.bin", source).unwrap()));
             with_free(Some(0), None, || {
-                assert!(matches!(is_docx("document.bin", source), Err(SourceError::Memory)));
+                assert!(!is_docx("document.bin", source).unwrap(), "another format's reader can take it");
                 let error = import(source, READERS, "test").err().unwrap();
                 assert_eq!(error.to_string(), SourceError::Memory.to_string());
             });

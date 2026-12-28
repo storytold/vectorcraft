@@ -966,8 +966,12 @@ fn options(c: &DxfChoices) -> Value {
 
 /// OK: open or place the drawing with the choices; an error keeps the dialog open.
 fn confirm(app: &mut VectorcraftApp, source: &Source, choices: &DxfChoices) -> Result<(), String> {
-    let shown = |d: &DxfImportDialog| (d.xref_held.clone(), d.shown_refusal().filter(|_| d.choices == *choices));
-    let (xref_held, preview_refusal) = app.dialogs().and_then(|windows| windows.with(|h| h.get::<DxfImportDialog>().map(shown))).unwrap_or_default();
+    let shown = |d: &DxfImportDialog| {
+        let refused = d.shown_refusal().filter(|_| d.choices == *choices);
+        (d.xref_held.clone(), refused, !d.xrefs.is_empty())
+    };
+    let (xref_held, preview_refusal, has_references) =
+        app.dialogs().and_then(|windows| windows.with(|h| h.get::<DxfImportDialog>().map(shown))).unwrap_or_default();
     let dxf = options(choices);
     let remembered = Value::Object(REMEMBERED.iter().map(|k| (k.to_string(), dxf[*k].clone())).collect());
     match &source.place {
@@ -1036,6 +1040,11 @@ fn confirm(app: &mut VectorcraftApp, source: &Source, choices: &DxfChoices) -> R
             let p = json!({ "dxf": dxf });
             match &source.file.file {
                 Held::Bytes(bytes) => io::open_document(app, &source.name, bytes, source.path.clone(), &p).map(|_| ()),
+                // The files of its external references can have changed since the preview refused the scale: it is
+                // read again here, where an error keeps the dialog open.
+                Held::OnDisk(file) if has_references && preview_refusal.is_some() => {
+                    io::open_document_on_disk(app, &source.name, file, &p).map(|_| ())
+                }
                 // Asked for off the UI thread, it is read there too, and the conversions last until it is.
                 Held::OnDisk(file) if source.converted.is_some() && crate::opening::available() => {
                     // A scale that the preview of these choices refused keeps the dialog open.
@@ -2117,6 +2126,43 @@ pub(super) mod tests {
             crate::opening::wait_read(&mut app);
             crate::opening::poll(&mut app);
             assert_eq!(app.session.documents().len(), 1);
+        });
+    }
+
+    /// An external reference that changed at the same path since the preview refused the scale is read again
+    /// when OK opens a large drawing.
+    #[cfg(not(any(target_arch = "wasm32", all(target_os = "freebsd", target_arch = "aarch64"))))]
+    #[test]
+    fn a_refused_scale_does_not_outlast_a_changed_reference() {
+        let (host_path, moved, _gone) = missing_reference("large-refused");
+        let mut large = std::fs::read(&host_path).unwrap();
+        large.resize(MAX_HELD as usize + 1, b'\n');
+        std::fs::write(&host_path, &large).unwrap();
+        let line = |end: &str| format!("  0\nSECTION\n  2\nENTITIES\n  0\nLINE\n  8\n0\n 10\n0\n 20\n0\n 11\n{end}\n 21\n5\n  0\nENDSEC\n  0\nEOF\n");
+        std::fs::write(&moved, line("10000000")).unwrap();
+        crate::opening::tests::with_threads(|| {
+            let mut app = host::app();
+            app.services.open_source = Some(Box::new(|p| OpenFile::open(std::path::Path::new(p))));
+            io::open_file(&mut app, &host_path, true).unwrap();
+            finish_conversions(&mut app);
+            let jobs = preview_jobs(&mut app);
+            let ctx = app.ui_ctx.clone().unwrap();
+            set(&app, "xrefPaths", json!({"Plan": moved}));
+            set(&app, "fit", json!(false));
+            pump(&mut app, &ctx);
+            let run = jobs.clone();
+            std::thread::spawn(move || run.run_all()).join().unwrap();
+            finish_preview(&app);
+            pump(&mut app, &ctx);
+            let refused = app.dialogs().unwrap().with(|h| h.get::<DxfImportDialog>().unwrap().shown_refusal());
+            let refused = refused.expect("the reference is too long for the canvas");
+            let error = host::confirm(&mut app, KIND).unwrap_err();
+            assert!(error.contains(&refused), "{error}");
+            assert!(host::is_open(&app, KIND) && app.opening.pending.is_empty(), "the options stay while it is unchanged");
+
+            std::fs::write(&moved, line("50")).unwrap();
+            assert_eq!(host::confirm(&mut app, KIND), Ok(()));
+            assert_eq!((app.session.documents().len(), app.opening.pending.len()), (1, 0));
         });
     }
 
