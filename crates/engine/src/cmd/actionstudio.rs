@@ -45,7 +45,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Pause Recording a Command Type",
             [],
             None,
-            "{id: an entry's id, paused?: bool (default true)} tick or untick the entry's field that pauses recording commands of its type: while any entry of a type is ticked, new commands of that type are not recorded. The history limit does not remove a ticked entry. Unticking applies the history limit, which can remove the entry. An unknown id is an error → {id, paused}",
+            "{id: an entry's id, paused?: bool (default true), sameType?: bool (default false)} tick or untick the entry's field that pauses recording commands of its type: while any entry of a type is ticked, new commands of that type are not recorded. With paused false, sameType true unticks every entry of the type at once, so its recording resumes. The history limit does not remove a ticked entry. Unticking applies the history limit, which can remove the entries. An unknown id is an error, and so is sameType true while paused is true → {id, paused}",
             has_doc,
             set_pause_type
         ),
@@ -225,7 +225,13 @@ fn set_pause_type(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "actionStudio.setPauseType";
     let id = u64_req(p, "id", C)?;
     let paused = switch_or(p, "paused", true, C)?;
-    if !live(s, C)?.set_pause_type(id, paused) {
+    let same_type = switch_or(p, "sameType", false, C)?;
+    if same_type && paused {
+        return Err(bad(C, "`sameType` resumes a command type: give `paused` false with it"));
+    }
+    let live = live(s, C)?;
+    let found = if same_type { live.resume_type(id) } else { live.set_pause_type(id, paused) };
+    if !found {
         return Err(bad(C, format!("no Action Studio entry {id}")));
     }
     Ok(json!({ "id": id, "paused": paused }))

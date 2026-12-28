@@ -1112,7 +1112,8 @@ built-in source comes before an added one that has the same font. The lookup mak
 is true for a font of a source the person added. `downloadAccess` is `on`, `notChosen` or `off`.
 It is empty only where there is no font store. `downloadState` is empty, `reading`, `downloading` or `stopping`.
 `downloadProgress` reports `{done, total}` in bytes while a download runs. `downloadErrors` lists the fonts the last
-download failed for as `[{family, style, error}]`. `downloadError` reports a refusal returned by the dialog's download
+download failed for as `[{family, style, error}]`. An error goes away when the font list offers its font from another
+file than the one that failed. `downloadError` reports a refusal returned by the dialog's download
 action or a font list read error. A confirm rejected before the dialog runs the action reports its reason in the
 command reply.
 
