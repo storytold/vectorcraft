@@ -40,8 +40,10 @@ struct Row {
     /// What goes around the method:
     /// - `a::b::name`: a function or a constant, called or passed on as a value;
     /// - `.name()`: a call of a method of that name, whatever its type is;
-    /// - `a.b =`: an assignment to that field, also one such as `+=`. With a dot at the start, `.a.b =`, the
-    ///   `a` is a field too, and no local of that name.
+    /// - `a.b`: any use of that field, and not a call of a method of that name;
+    /// - `a.b =`: an assignment to that field, also one such as `+=`.
+    ///
+    /// With a dot at the start, `.a.b` or `.a.b =`, the `a` is a field too, and no local of that name.
     calls: &'static [&'static str],
     /// The start of the paths of the files that the row applies to.
     within: &'static [&'static str],
@@ -106,6 +108,85 @@ const ROWS: &[Row] = &[
         instead: "`craft_doc::PcraftLayers`",
         reason: "the function opens the file and reads its list of layers again for each layer",
         keeps: &[],
+    },
+    Row {
+        calls: &[
+            "services.reveal",
+            "services.open_file",
+            "services.open_file_url",
+            "services.open_in_photocraft",
+            "services.open_in_application",
+            "craft::platform::open::reveal",
+            "craft::platform::open::open_file",
+            "craft::platform::open::open_with",
+            "craft::platform::open::open_external",
+            "craft::platform::open::open_url_with",
+            "std::process::Command::new",
+        ],
+        within: &["crates/ui-egui/src/", "crates/ui-dialogs/src/"],
+        tests: false,
+        instead: "`io::reveal_path`, `io::open_in_app` or `io::open_original`",
+        reason: "they refuse a control request, whose folders do not limit what another app does",
+        keeps: &[
+            Keep {
+                file: "crates/ui-egui/src/app/links.rs",
+                function: "open_pending_url",
+                why: "it opens the URL given to `open_url`, whose callers with a file are checked by the row of `io::file_url`",
+            },
+            Keep {
+                file: "crates/ui-egui/src/io/export.rs",
+                function: "can_reveal",
+                why: "it asks whether there is a file manager and opens nothing",
+            },
+            Keep {
+                file: "crates/ui-egui/src/io/export.rs",
+                function: "show_in_file_manager",
+                why: "`reveal_path` calls it after the check, and an export that a person asked for calls it when it ends",
+            },
+            Keep { file: "crates/ui-egui/src/io/export.rs", function: "open_in_app", why: "it is a shared method" },
+            Keep { file: "crates/ui-egui/src/io/export.rs", function: "open_original", why: "it is a shared method" },
+            Keep { file: "crates/ui-egui/src/original_editor.rs", function: "launch", why: "`open_original` calls it after the check" },
+            Keep {
+                file: "crates/ui-egui/src/prefs_dialog/model.rs",
+                function: "shown_here",
+                why: "it asks whether an app can be chosen for Edit Original and opens nothing",
+            },
+        ],
+    },
+    Row {
+        calls: &[
+            "vectorcraft_ui_egui::io::file_url",
+            "vectorcraft_ui_egui::io::export::file_url",
+            "vectorcraft_ui_dialogs::io::file_url",
+            "vectorcraft_ui_dialogs::io::export::file_url",
+        ],
+        within: &["crates/ui-egui/src/", "crates/ui-dialogs/src/"],
+        tests: false,
+        instead: "`io::save::view_written(app, reply)` in `ui-egui`, which a dialog's reply goes to",
+        reason: "it opens the written file only for a person, and once the file is there",
+        keeps: &[
+            Keep { file: "crates/ui-egui/src/io/save.rs", function: "view_written", why: "it is the shared method" },
+            Keep {
+                file: "crates/ui-egui/src/io/save.rs",
+                function: "view_file",
+                why: "the shared method calls it, and it opens nothing for automation",
+            },
+            Keep {
+                file: "crates/ui-egui/src/dialogs/save_for_web.rs",
+                function: "browser_preview",
+                why: "it refuses automation before it writes the page",
+            },
+            Keep {
+                file: "crates/ui-egui/src/dialogs/svg_options.rs",
+                function: "browser_preview",
+                why: "it refuses automation before it writes the file",
+            },
+            Keep {
+                file: "crates/ui-dialogs/src/javascript_files.rs",
+                function: "body",
+                why: "it fills the linked script's URL field from the picked path",
+            },
+        ],
     },
 ];
 
@@ -198,6 +279,7 @@ fn problems(rows: &[Row], found: &[Direct]) -> Vec<String> {
 enum Call {
     Path(Vec<&'static str>),
     Method(&'static str),
+    Field(Vec<&'static str>),
     Assigned(Vec<&'static str>),
 }
 
@@ -208,6 +290,7 @@ impl Call {
         }
         match text.strip_prefix('.').and_then(|name| name.strip_suffix("()")) {
             Some(name) => Call::Method(name),
+            None if text.contains('.') => Call::Field(text.split('.').collect()),
             None => Call::Path(text.split("::").collect()),
         }
     }
@@ -217,7 +300,7 @@ impl Call {
         match self {
             Call::Path(path) => path.last().copied().into_iter().collect(),
             Call::Method(name) => vec![name],
-            Call::Assigned(fields) => fields.iter().copied().filter(|field| !field.is_empty()).collect(),
+            Call::Field(fields) | Call::Assigned(fields) => fields.iter().copied().filter(|field| !field.is_empty()).collect(),
         }
     }
 
@@ -228,10 +311,8 @@ impl Call {
                 Names { m, functions, module: file_module(file.path), imports: imports(m), followed: RefCell::default() }.uses(target)
             }
             Call::Method(name) => words(m, name.as_bytes(), 0, m.len()).into_iter().filter(|&at| is_method_call(m, name, at)).collect(),
-            Call::Assigned(fields) => {
-                let Some(field) = fields.last() else { return vec![] };
-                words(m, field.as_bytes(), 0, m.len()).into_iter().filter(|&at| is_assigned(m, fields, at)).collect()
-            }
+            Call::Field(fields) => fields_that(m, fields, is_field),
+            Call::Assigned(fields) => fields_that(m, fields, is_assigned),
         };
         let Some(cfgs) = cfgs else { return uses(m) };
         let places: BTreeSet<usize> = builds(m, cfgs).flat_map(|code| uses(&code)).collect();
@@ -320,6 +401,18 @@ fn is_method_call(m: &[u8], name: &str, at: usize) -> bool {
     before_dot(m, at).is_some() && m.get(skip_turbofish(m, skip_ws(m, at + name.len()))) == Some(&b'(')
 }
 
+/// Where the last of `fields` is in the code and `is` says yes to it.
+fn fields_that(m: &[u8], fields: &[&str], is: fn(&[u8], &[&str], usize) -> bool) -> Vec<usize> {
+    let Some(field) = fields.last() else { return vec![] };
+    words(m, field.as_bytes(), 0, m.len()).into_iter().filter(|&at| is(m, fields, at)).collect()
+}
+
+/// Whether the last of `fields`, at `at`, is a field of the ones before it, and no method.
+fn is_field(m: &[u8], fields: &[&str], at: usize) -> bool {
+    let Some((last, owners)) = fields.split_last() else { return false };
+    m.get(skip_turbofish(m, skip_ws(m, at + last.len()))) != Some(&b'(') && is_of_owners(m, owners, at)
+}
+
 /// Whether the last of `fields`, at `at`, is assigned.
 fn is_assigned(m: &[u8], fields: &[&str], at: usize) -> bool {
     let Some((last, owners)) = fields.split_last() else { return false };
@@ -332,28 +425,32 @@ fn is_assigned(m: &[u8], fields: &[&str], at: usize) -> bool {
     let operator = m[next..].iter().take(2).take_while(|c| b"+-*/%&|^<>".contains(c)).count();
     let assigns =
         is_assignment(m, next) || (operator == 1 && !matches!(m[next], b'<' | b'>') || operator == 2) && m.get(next + operator) == Some(&b'=');
+    assigns && is_of_owners(m, owners, at)
+}
+
+/// Whether the field at `at` is reached through `owners`, each a field of the one before it.
+fn is_of_owners(m: &[u8], owners: &[&str], at: usize) -> bool {
     let mut own = at;
-    assigns
-        && owners.iter().rev().all(|owner| {
-            if owner.is_empty() {
-                return before_dot(m, own).is_some();
-            }
-            let Some(mut before) = before_dot(m, own).map(<[u8]>::trim_ascii_end) else { return false };
-            while before.ends_with(b")") {
-                let close = before.len() - 1;
-                let Some(open) = enclosing_open(before, close).filter(|&open| m[open] == b'(') else { return false };
-                let head = m[..open].trim_ascii_end();
-                if has_left(m, open) || head.ends_with(b"!") || ends_in_angles(m, head.len()) {
-                    return false;
-                }
-                before = m[..close].trim_ascii_end();
-            }
-            if !ends_with_word(before, owner) {
+    owners.iter().rev().all(|owner| {
+        if owner.is_empty() {
+            return before_dot(m, own).is_some();
+        }
+        let Some(mut before) = before_dot(m, own).map(<[u8]>::trim_ascii_end) else { return false };
+        while before.ends_with(b")") {
+            let close = before.len() - 1;
+            let Some(open) = enclosing_open(before, close).filter(|&open| m[open] == b'(') else { return false };
+            let head = m[..open].trim_ascii_end();
+            if has_left(m, open) || head.ends_with(b"!") || ends_in_angles(m, head.len()) {
                 return false;
             }
-            own = before.len() - owner.len();
-            true
-        })
+            before = m[..close].trim_ascii_end();
+        }
+        if !ends_with_word(before, owner) {
+            return false;
+        }
+        own = before.len() - owner.len();
+        true
+    })
 }
 
 /// The names that a file imports and the module that the file is.
@@ -580,7 +677,7 @@ mod tests {
             keeps: &[],
         },
         Row {
-            calls: &[".guess()", "r.limit ="],
+            calls: &[".guess()", "r.limit =", "host.show"],
             within: &["crates/doc/"],
             tests: true,
             instead: "`format`",
@@ -601,7 +698,9 @@ mod tests {
         match Call::of(text) {
             Call::Path(parts) => parts.into_iter().all(ident),
             Call::Method(name) => ident(name),
-            Call::Assigned(fields) => fields.strip_prefix(&[""]).unwrap_or(&fields).iter().all(|name| ident(name)),
+            // `.guess` names a field and no owner.
+            Call::Field(fields) if fields.len() == 2 && fields[0].is_empty() => false,
+            Call::Field(fields) | Call::Assigned(fields) => fields.strip_prefix(&[""]).unwrap_or(&fields).iter().all(|name| ident(name)),
         }
     }
 
@@ -616,10 +715,10 @@ mod tests {
 
     #[test]
     fn malformed_call_forms_are_rejected() {
-        for valid in ["a::b::name", ".guess()", "a.b =", ".a.b ="] {
+        for valid in ["a::b::name", ".guess()", "a.b", ".a.b", "a.b =", ".a.b ="] {
             assert!(has_call_form(valid), "{valid}");
         }
-        for invalid in ["", ".guess", "a.b", "a::", "a::2b", ".()", "a.b=", "..a.b =", "a. ="] {
+        for invalid in ["", ".guess", "a.", "a::", "a::2b", ".()", "a.b=", "..a.b", "..a.b =", "a. ="] {
             assert!(!has_call_form(invalid), "{invalid}");
         }
     }
@@ -714,6 +813,37 @@ mod tests {
         let reads = "fn f(app: &App) -> bool {\n    let status = &app.ui.status;\n    app.job.status = 1;\n    app.gui.status = 1;\n    // app.ui.status = 1;\n    app.ui.status == \"ui.status = \" || app.ui.status <= a\n}\n";
         assert_eq!(lines("crates/ui-egui/src/a.rs", reads), [0; 0]);
         assert_eq!(lines("crates/ui-dialogs/src/a.rs", src), [0; 0], "the row is for another crate");
+    }
+
+    #[test]
+    fn a_use_of_the_field_is_found() {
+        let src = "fn f(app: &mut App, host: &mut Host) {\n    app.host.show.as_mut().ok_or(e)?(path)?;\n    if let Some(show) = &mut host\n        .show {}\n    (app.host.show)(path);\n    let on = app.host.show.is_some();\n    app.host.show = None;\n}\n";
+        assert_eq!(lines("crates/doc/src/a.rs", src), [2, 4, 5, 6, 7]);
+        let other = "struct Host { show: u8 }\nfn f(app: &App, show: u8) {\n    app.show;\n    app.ghost.show;\n    app.host.show(path);\n    app.host.shows;\n    Host { show };\n    // app.host.show\n}\n";
+        assert_eq!(lines("crates/doc/src/a.rs", other), [0; 0]);
+        assert_eq!(lines("crates/svg/src/a.rs", src), [0; 0], "the row is for another crate");
+    }
+
+    #[test]
+    fn a_file_reaches_another_app_only_through_the_checked_functions() {
+        let found = |path: &str, src: &str| {
+            let hits = direct_calls(super::ROWS, path, src, &[]);
+            hits.iter().map(|hit| hit.call).collect::<Vec<_>>()
+        };
+        let panel = "crates/ui-egui/src/panels/links.rs";
+        let direct = "fn open_file(app: &mut App, info: &Value) -> Result<(), String> {\n    let path = text(info);\n    app.services.reveal.as_mut().ok_or(NONE)?(path)?;\n    app.services.open_file.as_mut().ok_or(NONE)?(path)\n}\n";
+        assert_eq!(found(panel, direct), ["services.reveal", "services.open_file"]);
+        let browser = "fn f(app: &mut App) {\n    if let Some(open) = app.services.open_file_url.as_mut() {\n        open(url);\n    }\n}\n";
+        assert_eq!(found(panel, browser), ["services.open_file_url"]);
+        assert_eq!(found(panel, "fn f(app: &mut App) {\n    crate::io::reveal_path(app, ID, path);\n}\n"), [""; 0]);
+        let started =
+            "use craft::platform::open;\nuse std::process::Command;\nfn f() {\n    open::open_with(app, path);\n    Command::new(app);\n}\n";
+        assert_eq!(found(panel, started), ["craft::platform::open::open_with", "std::process::Command::new"]);
+        let viewed = "use crate::io;\nfn f(app: &mut App) {\n    app.open_url(&io::file_url(path));\n}\n";
+        assert_eq!(found(panel, viewed), ["vectorcraft_ui_egui::io::file_url"]);
+        assert_eq!(found("crates/ui-dialogs/src/a.rs", viewed), ["vectorcraft_ui_dialogs::io::file_url"]);
+        let imported = "use vectorcraft_ui_dialogs::io::export::file_url;\nfn f(app: &mut App) {\n    app.open_url(&file_url(path));\n}\n";
+        assert_eq!(found(panel, imported), ["vectorcraft_ui_dialogs::io::export::file_url"]);
     }
 
     #[test]

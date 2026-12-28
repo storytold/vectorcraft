@@ -1569,7 +1569,7 @@ impl StackDialog for ExportForScreensDialog {
         if !SETTABLE.contains(&field) {
             return Err(FieldRefusal::Unknown.message(field));
         }
-        if field == "name" && !value.is_string() {
+        if (field == "name" && !value.is_string()) || (field == "openLocation" && !value.is_boolean()) {
             return Err(FieldRefusal::Rejects(&value).message(field));
         }
         if field == "counterStart" {
