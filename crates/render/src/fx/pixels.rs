@@ -1232,6 +1232,8 @@ impl Renderer {
             || (doc.placed_documents && hashed.shows_definitions())
             || (library.is_some() && self.brushes.has_placed_documents())
         {
+            // The same linked art can be drawn inside a mask with its original blends.
+            f.symbols.darkened_overprints().0.hash(&mut h);
             effects::plugin_revision().hash(&mut h);
             // A pattern tile that showed a placed file's saved preview is drawn again once the file is
             // read. Each draw of a tile makes its own rasters, so that it finds the files they show.

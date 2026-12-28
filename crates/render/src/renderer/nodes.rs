@@ -1130,6 +1130,10 @@ impl Renderer {
         // applies to colorized images, ordinary images and generated art inside the mask.
         let symbols = f.mask_source;
         let original = symbols.map(crate::SymbolBoxes::document);
+        // Linked art draws without Darken in masks, even when the preview flag stays on.
+        let (darkens_files, brush_plate) = f.symbols.darkened_overprints();
+        let mask_symbols = (symbols.is_none() && darkens_files)
+            .then(|| f.symbols.unmeasured().quick().with_brush_plate(brush_plate).with_brush_check(vectorcraft_brush::is_brush));
         let opts = RenderOptions {
             proof: if original.is_some() { None } else { f.opts.proof.clone().filter(|p| p.separations.is_none()) },
             overprint_preview: original.is_none() && f.opts.overprint_preview,
@@ -1143,7 +1147,7 @@ impl Renderer {
             ink: Ink::Display,
             plates: if preserving || separating || original.is_some() { None } else { f.plates },
             doc: original.unwrap_or(f.doc),
-            symbols: symbols.unwrap_or(f.symbols),
+            symbols: symbols.or(mask_symbols.as_ref()).unwrap_or(f.symbols),
             opts: &opts,
             unseparated: None,
             bitmap_source: None,

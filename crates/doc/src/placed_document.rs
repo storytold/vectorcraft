@@ -1323,6 +1323,21 @@ impl Document {
         self.editable_read = Some((Arc::new(doc), art));
     }
 
+    /// Drop the original art and resources kept for editable copies from this drawing-only document.
+    pub fn drop_editable_read(&mut self) {
+        self.editable_read = None;
+    }
+
+    /// Whether this document keeps art outside what `retained_bytes` counts for a placed proof.
+    pub fn retains_unmeasured_proof_art(&self) -> bool {
+        !self.kept_inline_sizes.is_empty()
+            || !self.prepared_placed.is_empty()
+            || !self.placed_reads.files.is_empty()
+            || !self.placed_reads.baked.is_empty()
+            || !self.placed_reads.named.is_empty()
+            || !self.placed_reads.brush_art.is_empty()
+    }
+
     /// This document of a placed file's read and the art it shows, `art`, as the file's own Don't
     /// Fill Open Paths draws them ([`Self::with_open_fills_hidden`]). When that takes fills away, the
     /// document keeps the art with them for editable copies ([`Self::keep_editable_read`]).
