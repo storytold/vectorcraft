@@ -130,7 +130,7 @@ mod tests {
         session.execute("select.set", &json!({"ids": ids})).unwrap();
         let group = NodeId(session.execute("object.clippingMask.make", &json!({})).unwrap()["id"].as_u64().unwrap());
         let before = session.doc().unwrap().doc.clone();
-        let clip = before.node(group).unwrap().children().unwrap()[0].id;
+        let clip = before.node(group).unwrap().clipping_path().unwrap().id;
         let err = session.execute("symbol.duplicateLinked", &json!({"ids": [clip.0]})).unwrap_err().to_string();
         assert!(err.contains("a clipping path can't become a linked symbol"), "{err}");
         assert!(Arc::ptr_eq(&before, &session.doc().unwrap().doc), "nothing changed");
@@ -215,7 +215,7 @@ mod tests {
             let group = NodeId(session.execute("object.clippingMask.make", &json!({})).unwrap()["id"].as_u64().unwrap());
             let before = session.doc().unwrap().doc.clone();
             let undo = session.doc().unwrap().history.undo.len();
-            let clip = before.node(group).unwrap().children().unwrap()[0].id;
+            let clip = before.node(group).unwrap().clipping_path().unwrap().id;
             let err = session.execute(command, &json!({"name": "Mark", "ids": [clip.0]})).unwrap_err().to_string();
             assert!(err.contains("a clipping path can't become a symbol instance"), "{command}: {err}");
             assert!(Arc::ptr_eq(&before, &session.doc().unwrap().doc), "{command}: nothing changed");

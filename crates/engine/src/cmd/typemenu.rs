@@ -939,18 +939,18 @@ pub(super) fn point_to_area(t: &mut TextObject) {
     }
     let framed = |top: f64| {
         let frame = lay.line_xf.transform_rect_bbox(Rect::new(b.x0, top, b.x1, b.y1.max(top + 1.0)));
-        TextKind::Area { frame: shapes::rectangle(frame) }
+        shapes::rectangle(frame)
     };
     let first = lay.lines.first();
     let top = first.map_or(b.y0, |l| l.baseline - l.first_baseline);
-    t.kind = framed(top);
+    t.set_new_frame(framed(top));
     // Area type moves its first line on to make room for its ruby, which point type does not: the
     // frame's top moves back by as much.
     if let Some(first) = first.filter(|_| !t.ruby.is_empty()) {
         let laid = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &TextObject { wrap: vec![], ..t.clone() });
         let moved = laid.lines.first().map(|l| (lay.line_xf.inverse() * laid.line_xf * craft_geom::Point::new(l.x0, l.baseline)).y - first.baseline);
         if let Some(moved) = moved.filter(|m| m.is_finite()) {
-            t.kind = framed(top - moved);
+            t.set_new_frame(framed(top - moved));
         }
     }
     refresh_bounds(t);
@@ -1273,7 +1273,7 @@ fn point_to_block(t: &TextObject, wrap: &[vectorcraft_doc::WrapShape]) -> Option
     let placed = |sl: f64, depth: f64| lay.line_xf.transform_rect_bbox(Rect::new(lo - sl, top, lo - sl + room, top + depth.max(1.0)));
     let block = |frame: Rect| {
         let mut out = t.clone();
-        out.kind = TextKind::Area { frame: shapes::rectangle(frame) };
+        out.set_new_frame(shapes::rectangle(frame));
         out.dynamic_text = true;
         refresh_bounds(&mut out);
         out

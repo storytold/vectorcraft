@@ -226,12 +226,31 @@ pub fn box_handle_side(theme_side: f64, anchor_size: u32) -> f64 {
     (theme_side + anchor_size_delta(anchor_size)).max(MIN_BOX_HANDLE_SIDE)
 }
 
+/// Evenly spaced ruler ticks, in document coordinates.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RulerTicks {
+    /// The point both rulers count from.
+    pub zero: Point,
+    /// The distance between neighboring ticks along x and along y.
+    pub spacing: Vec2,
+}
+
+impl RulerTicks {
+    /// `v` (an x with `along_x`, else a y) on the nearest tick; `v` itself where the spacing is unusable.
+    pub fn snap(&self, along_x: bool, v: f64) -> f64 {
+        let (zero, spacing) = if along_x { (self.zero.x, self.spacing.x) } else { (self.zero.y, self.spacing.y) };
+        if spacing.is_finite() && spacing > 0.0 { zero + ((v - zero) / spacing).round() * spacing } else { v }
+    }
+}
+
 /// Read-only context a tool sees.
 pub struct ToolContext<'a> {
     pub doc: &'a Document,
     /// The rulers' zero point with the view's active artboard (see
     /// [`Document::ruler_origin_for`]): where ruler ticks and measured positions count from.
     pub ruler_origin: Point,
+    /// The ticks the rulers show when they do not count `unit` from `ruler_origin` (video rulers).
+    pub ruler_ticks: Option<RulerTicks>,
     /// Which open document `doc` is (its process-unique id) and its revision, which moves with
     /// every change of the document or the selection: what a tool keeps between pointer events
     /// for the document as it is (the snap targets of hovering) is keyed on it.

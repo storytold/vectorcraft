@@ -8,8 +8,10 @@
 use std::collections::{HashMap, HashSet};
 
 use craft_dxf::Tag;
+use vectorcraft_doc::source::Source;
 
 use super::ImportOptions;
+use super::parts::{Parts, Room, Want};
 use super::reader::Drawing;
 use crate::MAX_NEST;
 
@@ -73,7 +75,8 @@ pub struct Xref {
 
 /// A referenced drawing read.
 pub(super) struct File {
-    pub tags: Vec<Tag>,
+    /// Its tags, as [`Parts::held`] has them.
+    pub tags: Vec<Vec<Tag>>,
     /// The drawing naming it: an index into the files, `None` for the imported drawing.
     pub parent: Option<usize>,
     /// Its block in the parent (upper case).
@@ -204,12 +207,12 @@ impl<'o, 'r> Loader<'o, 'r> {
                 self.warn(NESTED.into());
                 continue;
             }
-            let read = super::tags(&bytes).ok().and_then(|(tags, notes)| {
+            let read = Parts::read(Source::Borrowed(&bytes), Room::default(), Want::Whole).ok().and_then(|parts| {
                 let inner = {
-                    let d = Drawing::read(craft_dxf::model::Document::read(&tags));
+                    let d = Drawing::read(parts.document());
                     (d.sections > 0).then(|| named(&d))
                 };
-                inner.map(|inner| (tags, notes, inner))
+                inner.map(|inner| (parts.held, parts.notes, inner))
             });
             let Some((tags, notes, inner)) = read else {
                 self.warn(format!("the external reference `{full}` ({stored}) isn't a drawing that can be read: it is left out"));

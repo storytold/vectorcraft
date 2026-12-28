@@ -159,10 +159,14 @@ fn plate_file(main: Option<&str>, name: &str, files: &mut Vec<PlateFile>) -> std
     }
 }
 
-#[derive(PartialEq, Eq)]
+/// The result of checking external plate files.
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PlateComparison {
+    /// The file stamps and any hashes checked matched.
     Unchanged,
+    /// A plate path was invalid, a file stamp was missing, or a checked value differed.
     Changed,
+    /// A hash could not be read, and no change was found.
     CouldNotRead,
 }
 

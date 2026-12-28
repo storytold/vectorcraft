@@ -17,6 +17,7 @@ use super::scan::{enumerate_faces, enumerate_faces_with_status};
 #[cfg(test)]
 use super::traits::faces_published;
 use super::{Arc, AtomicU64, FontDb, HashMap, Mutex, Ordering, Path, PathBuf, RwLock, StringId};
+use crate::craft_fonts::{StaticFont, font_of};
 
 /// The next [`FontDb::id`].
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
@@ -27,8 +28,8 @@ static GLOBAL: std::sync::OnceLock<FontDb> = std::sync::OnceLock::new();
 /// The fonts a database starts with: the bundled fonts first, then explicitly supplied craft-fonts
 /// faces: Japanese (Mincho first), Arabic, Thai, then remaining faces in manifest order. Existing
 /// script fallback priorities stay ahead of the additional families users can now pick by name.
-fn bundled_fonts() -> impl Iterator<Item = &'static [u8]> {
-    let craft = crate::craft_fonts::document_fonts().into_iter().map(|f| f.bytes);
+fn bundled_fonts() -> impl Iterator<Item = StaticFont> {
+    let craft = crate::craft_fonts::document_fonts().into_iter().map(font_of);
     BUNDLED.iter().copied().chain(craft)
 }
 
@@ -153,8 +154,9 @@ impl FontDb {
     /// The installed fonts this database finds by name, shared with the framework's font menus and
     /// pickers. Its lookups wait for its first scan ([`FontDb::scan_in_background`]).
     ///
-    /// It holds the bundled fonts as [`Source::Bundled`] faces, read from the binary in place, so
-    /// font pickers list them.
+    /// It holds the bundled fonts as [`Source::Bundled`] faces, so font pickers list them. It reads
+    /// them from the binary or the font folder in place, or from the one copy a packed font is
+    /// unpacked to when its data is asked for.
     pub fn catalog(&self) -> &Arc<Catalog> {
         self.load_bundled();
         &self.catalog
@@ -165,7 +167,8 @@ impl FontDb {
         self.faces.read().unwrap_or_else(|e| e.into_inner())
     }
 
-    pub(super) fn write_faces(&self) -> std::sync::RwLockWriteGuard<'_, Vec<Arc<FontFace>>> {
+    /// The loaded faces to change, with the built-in ones already among them.
+    pub(crate) fn write_faces(&self) -> std::sync::RwLockWriteGuard<'_, Vec<Arc<FontFace>>> {
         self.load_bundled();
         self.faces.write().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -186,16 +189,17 @@ impl FontDb {
         });
     }
 
-    /// Loads document faces and registers the file in the catalog for font pickers.
+    /// Loads document faces and registers the file in the catalog for font pickers. A packed font is not
+    /// unpacked for either.
     pub(crate) fn load_bundled_file(
         &self,
-        data: &'static [u8],
+        font: StaticFont,
         faces: &mut Vec<Arc<FontFace>>,
         #[cfg(not(target_arch = "wasm32"))] folder: &crate::font_folder::Folder,
     ) {
-        let (styles, mut unreadable) = enumerate_faces_with_status(data);
+        let (styles, mut unreadable) = enumerate_faces_with_status(font.metadata());
         for (i, spec) in styles {
-            if let Some(f) = make_face(FontBytes::Static(data), i, spec, None) {
+            if let Some(f) = make_face(FontBytes::Static(font), i, spec, None) {
                 faces.push(Arc::new(f));
             } else {
                 unreadable = true;
@@ -203,11 +207,15 @@ impl FontDb {
         }
         #[cfg(not(target_arch = "wasm32"))]
         if unreadable {
-            folder.warn_unreadable(data);
+            folder.warn_unreadable(font.metadata());
         }
         #[cfg(target_arch = "wasm32")]
         let _ = unreadable;
-        if let Err(e) = self.catalog.add_static(data, Source::Bundled) {
+        let added = match font {
+            StaticFont::File(bytes) => self.catalog.add_static(bytes, Source::Bundled),
+            StaticFont::Packed(packed) => self.catalog.add_unpacked_later(packed.metadata(), move || packed.bytes().ok(), Source::Bundled),
+        };
+        if let Err(e) = added {
             log::warn!("a bundled font is not in the font catalog: {e}");
         }
     }

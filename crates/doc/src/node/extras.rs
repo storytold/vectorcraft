@@ -231,8 +231,9 @@ pub struct NodeExtras {
     /// not save it.
     pub woven: Vec<WovenPart>,
     /// The fills of clipping type ([`Node::clip_paint`]) whose characters' strokes have no paint and
-    /// only give an Outline Stroke effect their settings: its glyph outlines get a hidden stroke for
-    /// each character with a stroke weight above 0. Documents do not save this flag.
+    /// only give an Outline Stroke effect their settings, or a Warp or Twist with stroke bounds their
+    /// reach: its glyph outlines get a hidden stroke for each character with a stroke weight above 0.
+    /// Documents do not save this flag.
     pub hidden_text_strokes: bool,
     /// An image drawn without smoothing: each pixel of the picture takes the color of the image
     /// pixel nearest to it (an envelope's distorted image with Envelope Options › Anti-Alias off,
@@ -253,6 +254,8 @@ pub struct NodeExtras {
     /// Dimension object: the live measurement it draws; its ordinary group children hold its
     /// exportable appearance (Object › Dimensions, the Dimension tool).
     pub dimension: Option<Box<crate::dimension::Dimension>>,
+    /// Object › Mockup: the group is a photo and the artwork laid on this surface of it.
+    pub mockup: Option<Box<crate::mockup::MockupSpec>>,
     /// The path endpoints linked to ports on other objects, with the routing rule.
     pub connector: Option<crate::connector::Connector>,
     /// Local axes for generic path and compound ports, preserving shear and handedness across bounding-box resets.
@@ -484,6 +487,7 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     slice: None,
     perspective: None,
     dimension: None,
+    mockup: None,
     connector: None,
     port_frame: None,
     port_segment_delta: None,
@@ -675,40 +679,40 @@ impl Node {
         }
     }
 
-    /// The members of this group or compound path that take its text wrap options, and the others: type
-    /// wraps around the clipping path of a clip group, so only that takes them.
-    fn members_by_text_wrap(&self) -> (Vec<&Arc<Node>>, Vec<&Arc<Node>>) {
+    /// The members of this group or compound path, bottom first, each with whether it takes the text
+    /// wrap options of the group: type wraps around the clipping path of a clip group, so only that
+    /// takes them.
+    fn members_by_text_wrap(&self) -> impl Iterator<Item = (bool, &Arc<Node>)> {
         let clip = self.clipping_path_index();
-        let (mut taking, mut others) = (vec![], vec![]);
-        for (i, c) in self.children().into_iter().flatten().enumerate() {
-            if clip.is_none_or(|clip| clip == i) { &mut taking } else { &mut others }.push(c);
-        }
-        (taking, others)
+        self.children().into_iter().flatten().enumerate().map(move |(i, c)| (clip.is_none_or(|clip| clip == i), c))
     }
 
     /// The text wrap options this group or compound path gives its shown members when they take its
     /// place ([`Self::text_wrap_to_give`]). A clip group gives them to its clipping path, and has none to
     /// give when that is hidden.
     pub fn text_wrap_for_members(&self) -> Option<crate::TextWrap> {
-        let (taking, _) = self.members_by_text_wrap();
-        self.text_wrap_to_give(taking.iter().map(|n| &***n)).filter(|_| taking.iter().any(|n| n.visible))
+        let taking = || self.members_by_text_wrap().filter(|(takes, _)| *takes).map(|(_, n)| &**n);
+        self.text_wrap_to_give(taking()).filter(|_| taking().any(|n| n.visible))
     }
 
     /// The members of this group or compound path as they are when they take its place: the shown ones
     /// have its text wrap options, also in place of their own, so type goes on wrapping around them. In a
     /// clip group only the clipping path has the options, and the shown art it clipped has none. The
-    /// members are as they were when it has none to give ([`Self::text_wrap_for_members`]).
+    /// members are as they were when it has none to give ([`Self::text_wrap_for_members`]). They stay in
+    /// their stacking order.
     pub fn members_with_text_wrap(&self) -> Vec<Arc<Node>> {
-        let (taking, clipped) = self.members_by_text_wrap();
-        let Some(wrap) = self.text_wrap_for_members() else { return taking.into_iter().chain(clipped).cloned().collect() };
-        let taking = taking.iter().map(|n| Self::with_text_wrap(n, Some(wrap)));
-        let clipped = clipped.into_iter().cloned().map(|mut n| {
+        let Some(wrap) = self.text_wrap_for_members() else { return self.children().cloned().unwrap_or_default() };
+        let given = |(takes, n): (bool, &Arc<Node>)| {
+            if takes {
+                return Self::with_text_wrap(n, Some(wrap));
+            }
+            let mut n = Arc::clone(n);
             if n.shows_text_wrap() {
                 Arc::make_mut(&mut n).clear_shown_text_wrap();
             }
             n
-        });
-        taking.chain(clipped).collect()
+        };
+        self.members_by_text_wrap().map(given).collect()
     }
 
     /// Does type find text wrap options in this object: its own, or those of a shown object in a group?

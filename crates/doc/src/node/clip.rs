@@ -54,7 +54,7 @@ impl Node {
     /// art that a nested clip group clips does not.
     pub fn live_clip_source_has(&self, found: &dyn Fn(&Node) -> bool) -> bool {
         let members: &[std::sync::Arc<Node>] = match &self.kind {
-            NodeKind::Group { children, clip: true } => children.get(..1).unwrap_or_default(),
+            NodeKind::Group { clip: true, .. } => self.clipping_path().map_or(&[], std::slice::from_ref),
             _ => self.children().map_or(&[], Vec::as_slice),
         };
         members.iter().any(|c| found(c) || c.live_clip_source_has(found))
@@ -184,10 +184,10 @@ impl Node {
         if (self.clips() && !self.extras().raised_copy) || !matches!(self.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) {
             return None;
         }
-        // The first child of a clip group is the area where the member is raised.
-        let area = usize::from(self.clips());
+        // The clipping path of a clip group is the area where the member is raised.
+        let area = self.clipping_path_index();
         let mut out: Option<Node> = None;
-        for (i, c) in self.children().into_iter().flatten().enumerate().skip(area) {
+        for (i, c) in self.children().into_iter().flatten().enumerate().filter(|(i, _)| area != Some(*i)) {
             if let Some(framed) = c.with_framed_placed_art()
                 && let Some(slot) = out.get_or_insert_with(|| self.clone()).children_mut().and_then(|ch| ch.get_mut(i))
             {
@@ -225,16 +225,16 @@ impl Node {
             self.walk(&mut |n| placed |= matches!(n.kind, NodeKind::PlacedDocument(_)));
             return placed.then(|| expanded_with_placed_frames(self, text, region_only));
         }
-        let clips = self.clips();
+        let clip = self.clipping_path_index();
         // The art of a raised copy adds nothing to the region, but an operation compares it with its member.
         let copied = !region_only && self.extras().raised_copy;
-        let members = if clips && !copied { 1 } else { usize::MAX };
+        let only = clip.filter(|_| !copied);
         let source = self.extras().shaper.is_some();
-        // A clip group clips by its first child, shown or hidden.
-        let shapes = |i: usize, c: &Node| clips || (c.visible && !(source && i == 0));
+        // A clip group clips by its clipping path, shown or hidden.
+        let shapes = |i: usize, c: &Node| clip.is_some() || (c.visible && !(source && i == 0));
         let _marks = crate::intertwine::takes_shapes(self).then(crate::intertwine::MarkRaised::enter);
         let mut out: Option<Node> = None;
-        for (i, c) in self.children().into_iter().flatten().enumerate().take(members) {
+        for (i, c) in self.children().into_iter().flatten().enumerate().filter(|(i, _)| only.is_none_or(|clip| clip == *i)) {
             if region_only && !shapes(i, c) {
                 continue;
             }
@@ -419,7 +419,7 @@ impl Node {
     /// the SVG and PDF writers: its fills, painted behind the clipped art, and its strokes, painted
     /// over it (unclipped). Each part is this object keeping only those appearance items (type:
     /// also only its characters' fills or strokes). The fills keep the strokes as hidden strokes
-    /// when an Outline Stroke effect takes its settings from them. A type path is returned
+    /// when Outline Stroke, Warp, or Twist measures them. A type path is returned
     /// separately as background artwork, outside the glyph clip, when a fill or stroke of it paints or
     /// its Crop Marks draw around it. `None` where it paints nothing, as right after Make Clipping
     /// Mask. When a Transform effect of the object, or of a fill or stroke
@@ -549,18 +549,23 @@ impl Node {
     /// strokes and its type path. When a visible Outline Stroke effect of the object or of a fill
     /// takes its settings from the strokes, they stay as hidden strokes without effects, and the
     /// characters keep the weight of their strokes for it
-    /// ([`crate::NodeExtras::hidden_text_strokes`]). Type placed unevenly keeps neither: the
-    /// effect outlines a 1 pt stroke there, as it does for the region the type clips to.
+    /// ([`crate::NodeExtras::hidden_text_strokes`]). Warps and Twists of the object that use stroke
+    /// bounds keep the painted strokes and those weights for measurement in the same way. Type placed
+    /// unevenly keeps neither: Outline Stroke outlines a 1 pt stroke there, and stroke bounds take in
+    /// no strokes, as for the region the type clips to.
     pub fn only_fills(&self) -> Node {
         use crate::appearance::AppearanceItem;
         let outlines = |effects: &[crate::Effect]| effects.iter().any(|e| e.visible && e.id == "path.outlineStroke");
         let even = !matches!(&self.kind, NodeKind::Text(t) if !crate::text::is_similarity(t.xf));
         let of_object = even && outlines(&self.appearance.effects);
         let keep = of_object || even && self.appearance.items.iter().any(|i| i.is_fill() && outlines(i.effects()));
+        let measured = |e: &crate::Effect| (e.id == "distort.twist" || e.id.starts_with("warp.")) && e.params["strokeBounds"].as_bool() == Some(true);
+        let measures_strokes = even && self.appearance.effects.iter().any(|e| e.visible && measured(e));
         let mut n = self.clone();
         for i in (0..n.appearance.items.len()).rev() {
             let AppearanceItem::Stroke(s) = &mut n.appearance.items[i] else { continue };
-            if keep {
+            s.measure_in_clip_fill |= measures_strokes && s.visible && s.opacity > 0.0 && s.width > 0.0 && !s.paint.is_none();
+            if keep || s.measure_in_clip_fill {
                 s.visible = false;
                 s.plate_source = None;
                 s.effects.clear();
@@ -573,7 +578,7 @@ impl Node {
         let mut weights = false;
         if let NodeKind::Text(t) = &mut n.kind {
             t.type_path_paint = None;
-            weights = of_object && !kept && t.runs.iter().any(|r| r.style.has_stroke());
+            weights = (of_object || measures_strokes) && !kept && t.runs.iter().any(|r| r.style.has_stroke());
             for r in &mut t.runs {
                 if weights && !r.style.has_stroke() {
                     r.style.stroke_width = 0.0;

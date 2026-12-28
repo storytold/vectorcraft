@@ -1770,6 +1770,20 @@ fn a_restored_location_stop_is_announced() {
     assert!(!rig.app().ui.gradient_panel.location_restored, "drawing consumes the notification once");
 }
 
+/// A stop lost while the panel was closed is announced when the panel opens: its first pass measures the panel before
+/// it draws it, and the measuring run leaves the notification to the drawing one.
+#[test]
+fn a_stop_lost_with_the_panel_closed_is_announced_when_it_opens() {
+    let app = lost_in_a_joined_preview(four_stops(), 1, moved_and_recolored());
+    assert!(app.ui.gradient_panel.location_lost, "the loss waits for a panel pass");
+    let rig = Rig::new(app);
+    let message = tl!("The stop was changed by another edit. No stop is selected.");
+    let tree = rig.fixture.tree();
+    let said = |key| tree.role_of(key) == Some(craft::ui::contract::Role::STATUS) && tree.name_of(key) == Some(message);
+    assert!(tree.keys().into_iter().any(said), "the lost stop is announced");
+    assert!(!rig.app().ui.gradient_panel.location_lost, "drawing consumes the notification once");
+}
+
 /// Removing a Location gesture that joined another edit's preview keeps the original selection until that preview
 /// ends: canceling it keeps the original stop, and committing it selects the moved stop.
 #[test]
@@ -2796,6 +2810,131 @@ fn the_midpoints_menu_sets_the_curve() {
     assert_eq!(panel.value_role("Midpoints", Role::COMBO_BOX).as_deref(), Some("Smooth"));
     assert_eq!(fill(&panel.app()).gradient, Gradient { midpoints: MidpointCurve::Smooth, ..before });
     assert_eq!(panel.app().session.doc().unwrap().history.undo.len(), undo + 1);
+}
+
+/// The controls of the captioned settings start at one x.
+#[test]
+fn the_settings_line_up_after_their_captions() {
+    let rig = Rig::new(app(json!({"gradient": {}})));
+    let edges = ["Presets", "Method", "Midpoints", "Spread"].map(|name| rig.target(name).rect.left());
+    for edge in &edges[1..] {
+        assert!((edge - edges[0]).abs() <= 0.5, "{edges:?}");
+    }
+}
+
+/// The Opacity and Location fields of a stop are beside each other where they fit, and one under the other at one x in
+/// a narrow panel, with Delete Stop beside Location at both widths.
+#[test]
+fn the_stop_fields_stack_in_a_narrow_panel() {
+    let mut rig = rig_with_stop(&four_stops(), 1);
+    for (width, stacked) in [(420.0, false), (200.0, true)] {
+        rig.fixture.room(vec2(width, 1200.0)).settle();
+        let [opacity, location, delete] = ["Opacity", "Location", "Delete Stop"].map(|name| rig.target(name).rect);
+        assert_eq!(location.top() >= opacity.bottom(), stacked, "at {width}: {opacity:?} {location:?}");
+        assert_eq!((location.left() - opacity.left()).abs() <= 0.5, stacked, "at {width}: {opacity:?} {location:?}");
+        assert!(delete.left() >= location.right() && delete.y_range().contains(location.center().y), "at {width}: {location:?} {delete:?}");
+    }
+}
+
+/// The type buttons stay on one line in a narrow panel, where they go under the thumbnail.
+#[test]
+fn the_type_buttons_keep_one_line_in_a_narrow_panel() {
+    let mut rig = Rig::new(app(json!({"gradient": {}})));
+    rig.fixture.room(vec2(200.0, 1200.0)).settle();
+    let [thumbnail, first, last] = ["Gradient Fill", "Linear Gradient", "Freeform Gradient"].map(|name| rig.target(name).rect);
+    assert!((first.top() - last.top()).abs() <= 0.5, "{first:?} {last:?}");
+    assert!(first.top() >= thumbnail.bottom(), "{thumbnail:?} {first:?}");
+    assert!(last.right() <= 200.0 && (last.width() - first.width()).abs() <= 0.5, "{first:?} {last:?}");
+}
+
+/// The two percent fields of a freeform gradient's point have captions.
+#[test]
+fn the_point_fields_have_captions() {
+    let mut app = app(json!({"gradient": {}}));
+    app.run("paint.editGradient", json!({"kind": "freeform"})).unwrap();
+    app.run("paint.freeform.selectPoint", json!({"index": 0})).unwrap();
+    let rig = Rig::new(app);
+    for name in ["Opacity", "Spread"] {
+        let field = rig.target(name).rect;
+        let caption = rig.fixture.texts().iter().find(|run| run.text == name).unwrap_or_else(|| panic!("no caption `{name}`")).rect;
+        assert!(caption.right() <= field.left() && field.y_range().contains(caption.center().y), "{name}: {caption:?} {field:?}");
+    }
+}
+
+/// A caption's colon is not part of its control's name.
+#[test]
+fn a_control_is_named_by_its_caption_without_the_colon() {
+    for (caption, name) in [("Type:", "Type"), ("Type\u{a0}:", "Type"), ("类型：", "类型"), ("Direction", "Direction")] {
+        assert_eq!(named(caption), name);
+    }
+}
+
+/// The type buttons have the caption's translation, "Typ" in German, where the word "Type" alone is "Text".
+#[test]
+fn the_type_buttons_have_the_translation_of_their_caption() {
+    use crate::i18n::LangExt as _;
+    use crate::tests::panel_harness::Panel;
+
+    crate::i18n::set_current(crate::i18n::Lang::from_code("de").unwrap());
+    let shown = [show as fn(&mut VectorcraftApp, &mut Ui), type_row].map(|draw| {
+        let panel = Panel::new(app(json!({"gradient": {}})), draw);
+        [panel.shows("Typ"), panel.shows("Text")]
+    });
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    assert_eq!(shown, [[true, false]; 2]);
+}
+
+/// The Gradient section of Properties names its type buttons by their caption too, and its Draw buttons set the mode.
+#[test]
+fn the_properties_section_names_type_and_sets_draw() {
+    use crate::i18n::LangExt as _;
+    use crate::tests::panel_harness::Panel;
+
+    let mut app = app(json!({"gradient": {}}));
+    app.run("paint.editGradient", json!({"kind": "freeform"})).unwrap();
+    app.select_tool("gradient");
+    let mut panel = Panel::new(app, crate::panels::properties::show);
+    panel.click("Lines");
+    panel.frame();
+    assert_eq!(fill(&panel.app()).freeform.unwrap().mode, FreeformMode::Lines);
+    crate::i18n::set_current(crate::i18n::Lang::from_code("de").unwrap());
+    panel.frame();
+    let shown = panel.shows_role("Typ", craft::ui::contract::Role::RADIO_GROUP);
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    assert!(shown);
+}
+
+/// A contour gradient has Distance in place of Spread, and Corners only while it runs outward.
+#[test]
+fn a_contour_gradient_shows_its_own_settings() {
+    use crate::tests::panel_harness::Panel;
+
+    let mut app = app(json!({"gradient": {}}));
+    app.run("paint.editGradient", json!({"kind": "contour"})).unwrap();
+    app.run("paint.editGradient", json!({"contour": {"direction": "outward"}})).unwrap();
+    let mut panel = Panel::new(app, show);
+    assert!(panel.shows("Distance") && panel.shows("Round Corners") && !panel.shows("Spread"));
+    assert!(!panel.painted("Distance").is_empty(), "no Distance caption");
+    panel.type_into("Distance", "20 pt");
+    assert_eq!(fill(&panel.app()).contour().unwrap().distance, 20.0);
+    panel.click("Inward");
+    panel.frame();
+    assert_eq!(fill(&panel.app()).contour().unwrap().direction, ContourDirection::Inward);
+    assert!(panel.shows("Distance") && !panel.shows("Round Corners"));
+}
+
+/// With no point selected, the fields of a point are blank and dimmed, and so is Delete Point.
+#[test]
+fn the_point_fields_are_blank_without_a_point() {
+    let mut app = app(json!({"gradient": {}}));
+    app.run("paint.editGradient", json!({"kind": "freeform"})).unwrap();
+    app.run("paint.freeform.selectPoint", json!({"index": null})).unwrap();
+    let rig = Rig::new(app);
+    for name in ["Opacity", "Spread"] {
+        assert!(rig.disabled(name), "{name}");
+        assert_eq!(rig.number(name), None, "{name}");
+    }
+    assert!(rig.disabled("Delete Point"));
 }
 
 /// Method, Midpoints and Spread show no single setting while the selected gradients differ in it, and a pick of the one

@@ -34,6 +34,7 @@ use vectorcraft_engine::doc::Document;
 use super::cleanup::Positional;
 use crate::VectorcraftApp;
 use crate::edits::{EditPath, apply_edits};
+use crate::field_grid::controls_line;
 use crate::menus::{Sep, c, cp};
 use crate::panels::color::indicator_paint;
 use crate::panels::empty_state;
@@ -205,12 +206,15 @@ fn select_issue(app: &mut VectorcraftApp, checked: &Checked, n: usize) {
 /// clicking an issue, or Enter on it, selects its objects.
 fn show_check(app: &mut VectorcraftApp, ui: &mut Ui) {
     Divider::horizontal().show(ui);
-    if Button::new(tl!("Check").to_string()).show(ui).clicked() {
+    let (mut check, mut preview) = (false, false);
+    controls_line(ui, "fold-buttons", |ui| {
+        check |= Button::new(tl!("Check").to_string()).show(ui).clicked();
+        preview |= Button::new(tl!("Fold Preview").to_string()).show(ui).clicked();
+    });
+    if check {
         run_check(app, json!({}));
     }
-    if Button::new(tl!("Fold Preview").to_string()).show(ui).clicked()
-        && let Err(e) = app.run(PREVIEW, json!({}))
-    {
+    if preview && let Err(e) = app.run(PREVIEW, json!({})) {
         app.status(e);
     }
     let Some(checked) = last_check(app) else {

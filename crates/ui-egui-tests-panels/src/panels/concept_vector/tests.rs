@@ -19,7 +19,7 @@ fn the_panel_is_registered_with_a_bundled_icon_and_opens_from_window() {
     crate::icons::register();
     assert!(craft::ui::primitives::has_icon(&craft::behavior::IconId::new(row.2)), "{}", row.2);
     let mut app = app();
-    let item = menus::menu_entries(&app).into_iter().find(|e| e.path == ["Window"] && e.label == "Concept to Vector").expect("Window item");
+    let item = menus::menu_entries(&app).into_iter().find(|e| e.path == ["Window", "Images"] && e.label == "Concept to Vector").expect("Window item");
     let (id, p) = menus::click_target(&item.label, item.command.as_deref().unwrap(), &item.params);
     menus::invoke(&mut app, &id, p);
     assert!(crate::panel_docking::showing(&app.ui, ID));

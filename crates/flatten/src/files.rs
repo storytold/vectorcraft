@@ -277,8 +277,9 @@ impl Files {
         if let Some(mask) = n.extras().mask.as_deref() {
             count = count.saturating_add(self.files_with_art(d, &mask.art, false, known));
         }
+        let clip_at = n.clipping_path_index();
         for (i, c) in n.children().into_iter().flatten().enumerate() {
-            count = count.saturating_add(self.files_with_art(d, c, clipping || (i == 0 && n.clips()), known));
+            count = count.saturating_add(self.files_with_art(d, c, clipping || clip_at == Some(i), known));
         }
         count
     }
@@ -339,8 +340,9 @@ impl Files {
         h.live_strokes_with_text |= inner.live_strokes_with_text;
         h.unread = h.unread.saturating_add(inner.unread);
         let leaf = leaf && matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
+        let clip_at = n.clipping_path_index();
         for (i, c) in n.children().into_iter().flatten().enumerate() {
-            self.art(d, c, (leaf, clipping || (i == 0 && n.clips())), symbols, h);
+            self.art(d, c, (leaf, clipping || clip_at == Some(i)), symbols, h);
         }
     }
 

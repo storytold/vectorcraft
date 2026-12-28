@@ -237,6 +237,8 @@ pub fn tool_icon(name: &str) -> &'static str {
         "tool-rotate-view" => "dc-rotate-view",
         "tool-print-tiling" => "dc-print-tiling",
         "tool-zoom" => "zoom_in",
+        // The icon a plug-in's tool draws itself goes by the tool's id (`crate::plugin_icons`).
+        own if vectorcraft_tools::plugin_tool::plugin_id(own).is_some() => vectorcraft_plugins::registry::intern(own),
         // A name that is already an icon maps to itself, as the `'static` name of the set that has it.
         other => icon_names()
             .iter()
@@ -487,6 +489,7 @@ mod tests {
             "measureInspect",
             "parametricShape",
             "tangentCircle",
+            "parallelOffset",
         ];
         for id in tools {
             let name = tool_icon(vectorcraft_tools::tool_info(id).unwrap_or_else(|| panic!("{id} is a tool")).icon);
