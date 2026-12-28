@@ -48,5 +48,7 @@ wat = { workspace = true }
 vectorcraft-plugins = { path = ".", features = ["test-steady"] }
 
 [features]
-# `vectorcraft_plugins::steady` for other crates' tests (dev-dependencies only).
+# `vectorcraft_plugins::steady` for other crates' tests (dev-dependencies only). It also gives each
+# tool event and event handler whose time budget is above 0 at least a minute, and the loads of
+# plug-in files and live effects at least a minute too, so that a loaded machine doesn't end one early.
 test-steady = []

@@ -4,9 +4,6 @@
 //! original stays where it is. Running the command on an object that already carries an Offset
 //! Path effect (a Contour made earlier) changes that effect instead of nesting another one.
 
-#[cfg(test)]
-mod tests;
-
 use serde_json::{Value, json};
 use vectorcraft_doc::NodeKind;
 use vectorcraft_render::effects;

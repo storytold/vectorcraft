@@ -16,11 +16,13 @@ use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
 use super::super::super::colorcmds::{edit_if_changed, keeping_series_paint};
 #[cfg(test)]
 use super::super::super::graph::is_design_art;
-use super::super::super::graph::{is_series_group, paint_targets, series_drawn_designs};
+use super::super::super::graph::{is_series_group, series_drawn_designs};
 use super::super::super::menucmds::whole_or;
 use super::super::super::paint::swatch_solid;
 use super::super::super::{bad, checked_ids_or_selection, number_or, text_param};
 use crate::{Result, Session};
+
+use vectorcraft_addons::color::random_fill::{filled, series_roots};
 
 const C: &str = "addon.color.randomFill";
 /// The schemes the colors are picked from (`scheme`).
@@ -86,52 +88,6 @@ fn left_alone(d: &Document, id: NodeId) -> bool {
         return true;
     }
     matches!(nodes.as_slice(), [.., parent, n] if parent.clips() && parent.children().and_then(|c| c.first()).is_some_and(|c| c.id == n.id))
-}
-
-/// Add to `out` `n` when it is a filled path, compound path or live compound shape that is shown and unlocked, or the
-/// ones inside it when it is a group or a layer. A clipping path (the first object of a clipping
-/// group or clipped layer, a compound path included), a guide, type, images, symbol instances,
-/// blends and envelopes are left as they are.
-fn filled(n: &Node, out: &mut Vec<NodeId>) {
-    if !n.visible || n.locked {
-        return;
-    }
-    if n.is_compound_shape() {
-        if !n.appearance.fill_paint().is_none() {
-            out.push(n.id);
-        }
-        return;
-    }
-    match &n.kind {
-        NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
-            for c in children.iter().skip(usize::from(n.clips())) {
-                filled(c, out);
-            }
-        }
-        NodeKind::Path { clipping: false, guide: false, .. } | NodeKind::Compound { .. } if !n.appearance.fill_paint().is_none() => out.push(n.id),
-        _ => {}
-    }
-}
-
-/// `ids` with each graph series group replaced by the paths, compound paths and live compound shapes directly inside
-/// it. A compound path or live compound shape directly in a series group is kept, and the other ids go through
-/// [`paint_targets`], as for `paint.setFill`.
-fn series_roots(doc: &Document, ids: &[NodeId]) -> Vec<NodeId> {
-    let is_series = |id: NodeId| doc.node(id).is_some_and(|n| is_series_group(doc, n));
-    let compound = |n: &Node| matches!(n.kind, NodeKind::Compound { .. }) || n.is_compound_shape();
-    let ordinary: std::collections::HashSet<NodeId> = paint_targets(doc, ids).into_iter().collect();
-    let mut out = vec![];
-    for id in ids {
-        let Some(n) = doc.node(*id) else { continue };
-        if is_series(*id) {
-            out.extend(n.children().into_iter().flatten().filter(|m| matches!(m.kind, NodeKind::Path { .. }) || compound(m)).map(|m| m.id));
-        } else if (compound(n) && doc.parent_of(*id).is_some_and(is_series)) || ordinary.contains(id) {
-            out.push(*id);
-        }
-    }
-    let mut seen = std::collections::HashSet::new();
-    out.retain(|id| seen.insert(*id));
-    out
 }
 
 /// The graph series groups among the ancestors of `targets`, each checked once.

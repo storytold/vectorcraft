@@ -189,14 +189,14 @@ impl Exporter<'_> {
     fn held_parts(&self, n: &Node, parts: &mut Parts) {
         let blends = n.blend != BlendMode::Normal;
         parts.several |= blends;
-        parts.blends_inside |= blends || (!n.is_container() && !n.isolate && n.blends_through());
+        parts.blends_inside |= blends || (!n.is_container() && !n.isolate && n.blends_through_in(&self.symbols));
         let isolates = n.isolate && n.is_container() && !matches!(n.kind, NodeKind::Compound { .. });
         if isolates || n.opacity < 1.0 || n.extras().mask.as_deref().is_some_and(|m| !m.disabled) {
             // A group already: one painting operation, whatever it holds.
             parts.paint();
             // What a group that doesn't isolate holds meets the art below: that of an opacity mask
             // alone, and that of an opacity with blending inside ([`super::nodes`]'s `transparency`).
-            if !isolates && (n.opacity >= 1.0 || (!n.isolate && n.blends_through())) {
+            if !isolates && (n.opacity >= 1.0 || (!n.isolate && n.blends_through_in(&self.symbols))) {
                 parts.inside(|parts| self.object_parts(n, parts));
             }
             return;

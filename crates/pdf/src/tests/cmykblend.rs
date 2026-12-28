@@ -227,10 +227,12 @@ fn hidden_pdf_layers_count_for_the_cmyk_page_group() {
     }
 }
 
+/// A path or a symbol instance that isolates blending is written in a group of its own, so blending
+/// inside it does not reach the paper and the page's group is isolated.
 #[test]
-fn opaque_symbol_leaves_do_not_isolate_blending() {
-    for isolate_art in [false, true] {
-        for (grouped, in_symbol) in [(false, true), (true, true), (true, false)] {
+fn blending_kept_by_an_isolating_path_or_symbol_leaves_the_page_group_isolated() {
+    for (isolate_art, isolate_symbol) in [(false, false), (false, true), (true, false)] {
+        for (grouped, in_symbol) in [(false, false), (false, true), (true, true), (true, false)] {
             let mut d = magenta(ColorMode::Cmyk);
             let mut art = square(|n| {
                 n.isolate = isolate_art;
@@ -242,14 +244,16 @@ fn opaque_symbol_leaves_do_not_isolate_blending() {
             }
             if in_symbol {
                 art = symbol(&mut d, "Art", art);
-                art.isolate = !isolate_art;
+                art.isolate = isolate_symbol;
             }
             add(&mut d, art);
             let t = text(&d);
-            assert!(
-                t.contains("/CS/DeviceCMYK") && t.contains("/S/Alpha"),
-                "isolate art {isolate_art}, grouped {grouped}, in symbol {in_symbol}: non-isolated page group"
-            );
+            let kept = isolate_art || (isolate_symbol && in_symbol);
+            let case = format!("isolate art {isolate_art}, isolate symbol {isolate_symbol}, grouped {grouped}, in symbol {in_symbol}");
+            assert!(t.contains("/CS/DeviceCMYK"), "{case}: the page has no CMYK group");
+            assert_eq!(t.contains("/S/Alpha"), !kept, "{case}: non-isolated page group");
+            // The page's group and the object's.
+            assert_eq!(t.matches("/Itrue").count(), if kept { 2 } else { 0 }, "{case}: isolated groups");
         }
     }
 }
@@ -282,6 +286,40 @@ fn transparent_symbol_art_puts_a_cmyk_page_in_a_group() {
             assert!(t.contains("/CS/DeviceCMYK"), "{name}, nested {nested}: the page has no CMYK group");
             for key in ["/S/Transparency", "/CS/DeviceCMYK", "/Itrue", "/S/Alpha"] {
                 assert_eq!(t.matches(key).count(), plain.matches(key).count(), "{name}, nested {nested}: {key}");
+            }
+        }
+    }
+}
+
+/// A half-opaque instance, or a half-opaque group around one, isolates what blends in the symbol's
+/// art from the page no more than a half-opaque group around that art does.
+#[test]
+fn half_opaque_symbol_art_blends_with_a_cmyk_page() {
+    let art = |d: &mut Document, blend| {
+        let mut member = square(|n| n.blend = blend);
+        member.id = d.alloc_id();
+        Node::group(NodeId(0), vec![Arc::new(member)])
+    };
+    for blend in [BlendMode::Multiply, BlendMode::Normal] {
+        let mut plain = magenta(ColorMode::Cmyk);
+        let mut around = art(&mut plain, blend);
+        around.opacity = 0.5;
+        add(&mut plain, around);
+        let plain = text(&plain);
+        assert_eq!(plain.contains("/S/Alpha"), blend == BlendMode::Multiply, "{blend:?}: the art in a group");
+        for grouped in [false, true] {
+            let mut d = magenta(ColorMode::Cmyk);
+            let art = art(&mut d, blend);
+            let mut n = symbol(&mut d, "Art", art);
+            if grouped {
+                n.id = d.alloc_id();
+                n = Node::group(NodeId(0), vec![Arc::new(n)]);
+            }
+            n.opacity = 0.5;
+            add(&mut d, n);
+            let t = text(&d);
+            for key in ["/S/Transparency", "/CS/DeviceCMYK", "/Itrue", "/S/Alpha", "/BM/Multiply"] {
+                assert_eq!(t.matches(key).count(), plain.matches(key).count(), "{blend:?}, grouped {grouped}: {key}");
             }
         }
     }
@@ -509,15 +547,21 @@ fn unwritten_blending_keeps_a_translucent_group_open_to_symbol_blending() {
 }
 
 #[test]
-fn blending_of_symbol_art_kept_in_a_translucent_group_leaves_the_page_group_isolated() {
-    // The group at 50% opacity is written isolated, so the Multiply inside does not reach the paper.
-    let mut d = magenta(ColorMode::Cmyk);
-    let n = symbol(&mut d, "Art", square(|n| n.blend = BlendMode::Multiply));
-    let mut g = Node::group(NodeId(0), vec![Arc::new(n)]);
-    g.opacity = 0.5;
-    add(&mut d, g);
-    let t = text(&d);
-    assert!(t.contains("/CS/DeviceCMYK") && !t.contains("/S/Alpha"), "the page's group is not isolated: {t}");
+fn blending_of_symbol_art_in_a_translucent_group_reaches_the_paper_unless_the_group_isolates_it() {
+    for isolate in [false, true] {
+        let mut d = magenta(ColorMode::Cmyk);
+        let mut n = symbol(&mut d, "Art", square(|n| n.blend = BlendMode::Multiply));
+        n.id = d.alloc_id();
+        let mut g = Node::group(NodeId(0), vec![Arc::new(n)]);
+        (g.opacity, g.isolate) = (0.5, isolate);
+        add(&mut d, g);
+        let t = text(&d);
+        assert!(t.contains("/CS/DeviceCMYK"), "isolate {isolate}: {t}");
+        // The page's group and the group at 50% opacity are both isolated, or both are drawn through
+        // an alpha mask in groups without `/I`.
+        assert_eq!(t.contains("/Itrue"), isolate, "isolate {isolate}: {t}");
+        assert_eq!(t.contains("/S/Alpha"), !isolate, "isolate {isolate}: {t}");
+    }
 }
 
 /// The page at `artboard` of `d`, exported alone.
@@ -1312,13 +1356,24 @@ fn a_clipping_path_counts_for_the_cmyk_page_group_where_it_paints() {
         d
     };
     for (opacity, blend, group) in FILLS {
-        assert_eq!(page_group(&clipped(filled(opacity, blend)), 0), group, "painted, {blend:?} at {opacity}");
-        let unpainted = square(|n| {
+        let painted = clipped(filled(opacity, blend));
+        assert_eq!(page_group(&painted, 0), group, "painted, {blend:?} at {opacity}");
+        assert_eq!(page_group(&clip_on_top(&painted), 0), group, "painted, above the art, {blend:?} at {opacity}");
+        let unpainted = clipped(square(|n| {
             n.appearance = Appearance::basic(Paint::None, Paint::None, 0.0).into();
             (n.opacity, n.blend) = (opacity, blend);
-        });
-        assert_eq!(page_group(&clipped(unpainted), 0), "none", "unpainted, {blend:?} at {opacity}");
+        }));
+        assert_eq!(page_group(&unpainted, 0), "none", "unpainted, {blend:?} at {opacity}");
+        assert_eq!(page_group(&clip_on_top(&unpainted), 0), "none", "unpainted, above the art, {blend:?} at {opacity}");
     }
+}
+
+/// `d` with the clipping path of its clip group, the top object, above the art it clips.
+fn clip_on_top(d: &Document) -> Document {
+    let mut d = d.clone();
+    d.put_clipping_paths(vectorcraft_doc::ClippingPathAt::Top);
+    assert_eq!(d.layers[0].children().unwrap().last().unwrap().clipping_path_index(), Some(1));
+    d
 }
 
 #[test]
@@ -1335,6 +1390,7 @@ fn clipped_art_counts_for_the_cmyk_page_group_where_the_clipping_path_shows_it()
             add(&mut d, Node::new(NodeId(0), NodeKind::Group { children: children.into(), clip: true }));
             let expected = if counts { group } else { "none" };
             assert_eq!(page_group(&d, 0), expected, "clip to {right}, {blend:?} at {opacity}");
+            assert_eq!(page_group(&clip_on_top(&d), 0), expected, "clip above the art to {right}, {blend:?} at {opacity}");
         }
     }
 }

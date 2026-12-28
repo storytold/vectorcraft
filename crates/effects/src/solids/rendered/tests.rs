@@ -889,6 +889,43 @@ fn a_rendered_effect_on_a_stroke_draws_its_shadow_plane_behind_the_fill() {
     }
 }
 
+/// The art for painted bounds has as many objects as the drawn art, in the same box, when the drawing
+/// takes several images, so a limit on the objects gives both builds the same result.
+#[test]
+fn painted_bounds_count_the_objects_the_drawing_has() {
+    let doc = vectorcraft_doc::Document::new(400.0, 400.0);
+    for id in [crate::REVOLVE, super::super::EXTRUDE] {
+        for (on_stroke, background) in [(false, "transparent"), (false, "white"), (true, "transparent"), (true, "white")] {
+            let what = format!("{id}, on the stroke: {on_stroke}, {background}");
+            let mut n = Node::path(
+                NodeId(11),
+                square(100.0, 100.0, 100.0),
+                Appearance::basic(Paint::solid(Color::rgb(0.2, 0.5, 0.8)), Paint::solid(Color::BLACK), 4.0),
+            );
+            for item in &mut n.appearance.items {
+                match item {
+                    vectorcraft_doc::AppearanceItem::Fill(f) => f.opacity = 0.5,
+                    vectorcraft_doc::AppearanceItem::Stroke(s) => s.opacity = 0.5,
+                }
+            }
+            let render = json!({"mode": "rendered", "quality": "low", "background": background});
+            let fx = crate::new_effect(id, &json!({"shadow": true, "render": render})).unwrap();
+            if on_stroke {
+                n.appearance.items[1].effects_mut().push(fx);
+            } else {
+                n.appearance.effects.push(fx);
+            }
+            let art = three_d_art(Some(&doc), &n, super::super::Build::Draw).unwrap();
+            assert!(images(&art).len() > 1, "{what}: the shadow plane and the solid draw an image each");
+            let measured = crate::three_d_bounds_art_in(Some(&doc), &n).unwrap();
+            assert_eq!(images(&measured).len(), images(&art).len(), "{what}");
+            assert_eq!(measured.count_with_masks(), art.count_with_masks(), "{what}");
+            assert_eq!(measured.visual_bounds(), art.visual_bounds(), "{what}");
+            assert!(images(&measured).iter().all(|i| i.pixels.is_none()), "{what}: no pixels for measurement");
+        }
+    }
+}
+
 /// A member at 0% opacity, which draws nothing, does not widen the image of the members that draw.
 #[test]
 fn a_solid_at_zero_opacity_does_not_widen_the_image() {

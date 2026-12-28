@@ -307,7 +307,7 @@ fn function_at(m: &[u8], at: usize) -> Option<(usize, usize, usize)> {
 /// The parameter list of the function at `f`.
 fn parameters(m: &[u8], f: usize, open: usize) -> Vec<Span> {
     let Some(list) = (f..open).find(|&p| m[p] == b'(') else { return vec![] };
-    matching(m, list).map_or_else(Vec::new, |close| split_args(m, list + 1, close))
+    matching(m, list).map_or_else(Vec::new, |close| super::reach::param_spans(m, (list + 1, close)))
 }
 
 /// The value the name `text` is bound to at `at`.

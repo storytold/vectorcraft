@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use craft::keymap::CommandRef;
+use craft::ui::patterns::panels::CommandPalette;
 use craft::ui::runtime::commands::FireSource;
 use serde_json::json;
 use vectorcraft_engine::Session;
@@ -38,9 +39,10 @@ fn pick(app: &mut VectorcraftApp, built: &Built, id: &str) {
 }
 
 #[test]
-fn settings_are_no_results_until_the_preference_is_on() {
+fn only_start_arrow_is_a_result_until_settings_are_listed() {
     let built = built_for(&app_on(Session::new()));
-    assert!(!built.entries.iter().any(|e| is_setting(id_of(e))), "no setting is listed");
+    let settings: Vec<&str> = built.entries.iter().map(id_of).filter(|id| is_setting(id)).collect();
+    assert_eq!(settings, ["tool:width#Start Arrow"], "only the preference with no row in the Preferences window is listed");
     assert!(!built.entries.iter().any(|e| id_of(e) == "preferences:General"), "General is no result");
     assert!(built.entries.iter().any(|e| id_of(e) == "preferences:Units"), "the drawing pages stay listed");
 }
@@ -109,6 +111,101 @@ fn a_dialog_setting_opens_its_dialog() {
     assert!(open.iter().any(|dialog| dialog.key.as_deref() == Some("object.move")), "{}", app.ui.status);
 }
 
+/// The Repeater panel's Resize Changes Copy Count is found by its label and by the name of the preference that new
+/// Repeaters start with. Both results open the panel and not Preferences.
+#[test]
+fn the_repeaters_resize_option_opens_its_panel_by_either_name() {
+    for name in ["Resize Changes Copy Count", "Resize Repeater Grids by Changing the Copy Count"] {
+        let mut app = listing();
+        let built = built_for(&app);
+        let id = format!("panel:repeater#{name}");
+        assert!(ranked(&built, name).contains(&id), "{name}");
+        let in_preferences = built.entries.iter().map(id_of).find(|id| id.starts_with("preferences:") && id.ends_with(name));
+        assert_eq!(in_preferences, None);
+        assert!(!crate::panel_docking::showing(&app.ui, "repeater"));
+        pick(&mut app, &built, &id);
+        assert!(crate::panel_docking::showing(&app.ui, "repeater"), "{name}: {}", app.ui.status);
+        assert!(!crate::prefs_dialog::is_open(&app));
+    }
+}
+
+/// A preference whose control is on a panel or in a dialog is found by its own name, which opens that panel or dialog
+/// and not Preferences.
+#[test]
+fn a_preference_with_its_control_elsewhere_opens_that_panel_or_dialog() {
+    let mut app = listing();
+    let built = built_for(&app);
+    for (name, target) in [
+        ("Expand as Wireframes Traces Strokes as Single Lines", "panel:threeD"),
+        ("Open Swatch Color Groups as Folders", "panel:swatches"),
+        ("Export for Screens: Show Extended Options", "file.exportForScreens"),
+    ] {
+        let id = format!("{target}#{name}");
+        assert!(ranked(&built, name).contains(&id), "{name}");
+        let in_preferences = built.entries.iter().map(id_of).find(|id| id.starts_with("preferences:") && id.ends_with(name));
+        assert_eq!(in_preferences, None);
+        pick(&mut app, &built, &id);
+        match target.strip_prefix("panel:") {
+            Some(panel) => assert!(crate::panel_docking::showing(&app.ui, panel), "{name}: {}", app.ui.status),
+            None => assert!(app.any_dialog_open(), "{name}: {}", app.ui.status),
+        }
+    }
+    assert!(!crate::prefs_dialog::is_open(&app));
+}
+
+/// Trace Strokes as Single Lines does not show on every page of the 3D and Materials panel: a pick of it, by the name on
+/// the box or the preference's own, opens a page that does. The panel's own result keeps the page, and a pick refused
+/// in Presentation Mode does too.
+#[test]
+fn a_setting_on_some_pages_of_a_panel_opens_one_of_them() {
+    let mut app = listing();
+    app.run("effect.apply", json!({"effect": "threeD.extrude", "item": null, "params": {}})).unwrap();
+    let built = built_for(&app);
+    let ids = ["Trace Strokes as Single Lines", "Expand as Wireframes Traces Strokes as Single Lines"].map(|name| format!("panel:threeD#{name}"));
+    for id in &ids {
+        app.three_d.page = "lighting".into();
+        pick(&mut app, &built, "panel:threeD");
+        assert_eq!(app.three_d.page, "lighting", "{id}");
+        pick(&mut app, &built, id);
+        assert!(crate::panel_docking::showing(&app.ui, "threeD"), "{id}: {}", app.ui.status);
+        assert_eq!(app.three_d.page, "object", "{id}");
+    }
+    app.three_d.page = "lighting".into();
+    app.ui.screen_mode = 3;
+    pick(&mut app, &built, &ids[0]);
+    assert!(app.ui.status.contains("Presentation Mode"), "{}", app.ui.status);
+    assert_eq!(app.three_d.page, "lighting");
+    app.ui.screen_mode = 0;
+    pick(&mut app, &built, &ids[0]);
+    assert!(Panel::new(app, crate::panels::three_d::show).shows("Trace Strokes as Single Lines"));
+}
+
+/// A setting that opens a page of its panel is recorded as a pick of the panel, as the panel's other settings are.
+#[test]
+fn a_setting_on_one_page_is_a_recent_pick_of_its_panel() {
+    let mut window = Window::new();
+    window.app.run("prefs.set", json!({"key": "searchFindsSettings", "value": true})).unwrap();
+    let query = "Trace Strokes as Single Lines, in 3D and Materials";
+    let built = built_for(&window.app);
+    assert_eq!(ranked(&built, query).first().map(String::as_str), Some("panel:threeD#Trace Strokes as Single Lines"));
+    window.pick_typed(query, 0);
+    let panel = entry(&built.entries, "panel:threeD").command();
+    assert_eq!(window.app.ui.recent_commands, std::slice::from_ref(panel));
+    assert_eq!(window.app.ui.command_uses.count_of(&panel.key_text()), 1);
+    assert_eq!(window.app.three_d.page, "object");
+
+    // In a full list that holds the panel, the pick moves the panel to the front and drops nothing.
+    let recent = &mut window.app.ui.recent_commands;
+    for at in 0..100 {
+        CommandPalette::remember(recent, CommandRef::new(format!("test.earlier{at}")));
+    }
+    CommandPalette::remember(recent, panel.clone());
+    let moved = recent.clone();
+    recent.swap(0, 1);
+    window.pick_typed(query, 0);
+    assert_eq!(window.app.ui.recent_commands, moved);
+}
+
 /// The name of a setting in a tool's options finds the tool while settings have no results of their own.
 #[test]
 fn a_tools_option_finds_the_tool_with_settings_unlisted() {
@@ -147,6 +244,62 @@ fn a_tools_option_opens_the_tools_options() {
     crate::custom_toolbars::find_mut(&mut app.ui, "Checks").unwrap().slots = vec![vec!["measureInspect".into()]];
     let after = homes(&mut app);
     assert_eq!(after, [Some("Checks".to_string()), Some("Checks".to_string())]);
+}
+
+/// The Width tool's setting is a switch in the Control bar: its result selects the tool and shows the bar and its Tool
+/// Options group, whether the other settings are listed or not.
+#[test]
+fn the_width_tools_setting_leads_to_the_control_bar() {
+    let id = "tool:width#Start Arrow";
+    for listed in [false, true] {
+        let mut app = listing();
+        app.run("prefs.set", json!({"key": "searchFindsSettings", "value": listed})).unwrap();
+        app.ui.control_bar = false;
+        app.ui.control_bar_hidden_groups = ["toolOptions".to_string()].into();
+        let built = built_for(&app);
+        assert_eq!(label(&built, id), "Start Arrow, in Width Tool Options");
+        assert!(ranked(&built, "start arrow").iter().any(|found| found == id), "listed: {listed}");
+        let found = ranked(&built, "show a start arrow with the width tool");
+        assert!(found.iter().any(|found| found == id), "the preference's own name finds it, listed: {listed}: {found:?}");
+        assert!(ranked(&built, "showing start arrow").iter().any(|found| found == id), "another form of its word, listed: {listed}");
+        pick(&mut app, &built, id);
+        assert_eq!(app.session.tool_id(), "width", "{}", app.ui.status);
+        assert!(app.ui.control_bar, "listed: {listed}");
+        assert!(!app.ui.control_bar_hidden_groups.contains("toolOptions"), "listed: {listed}");
+    }
+}
+
+/// Where the Control bar can't show the Width tool's switch, a pick of its result says why, keeps the tool in use and is
+/// not counted.
+#[test]
+fn the_width_tools_setting_is_refused_where_the_bar_cannot_show_it() {
+    let mut presenting = listing();
+    presenting.ui.screen_mode = 3;
+    for (mut app, why) in [(app_on(Session::new()), "no document"), (presenting, "Presentation Mode")] {
+        let tool = app.session.tool_id().to_string();
+        let built = built_for(&app);
+        pick(&mut app, &built, "tool:width#Start Arrow");
+        assert!(app.ui.status.contains(why), "{}", app.ui.status);
+        assert_eq!(app.session.tool_id(), tool);
+        assert!(app.ui.command_uses.is_empty(), "{why}: a refused pick is not counted");
+    }
+}
+
+/// The settings in the Arc's, the Ellipse's and the Paintbrush's options open them.
+#[test]
+fn settings_in_the_drawing_tools_dialogs_lead_to_them() {
+    for (id, name, field) in [
+        ("tool:arc#Ease Arc Ends Toward the Chord", "Ease Arc Ends Toward the Chord, in Arc Segment Tool Options", "easeEnds"),
+        ("tool:ellipse#Keep Ellipses with Other Anchor Counts Live", "Keep Ellipses with Other Anchor Counts Live, in Ellipse Tool Options", "live"),
+        ("tool:paintbrush#Paintbrush Click Draws a Dot", "Paintbrush Click Draws a Dot, in Paintbrush Tool Options", "clickDrawsDot"),
+    ] {
+        let mut app = listing();
+        let built = built_for(&app);
+        assert_eq!(label(&built, id), name);
+        pick(&mut app, &built, id);
+        let dialog = crate::tests::picks::open_dialogs(&app).pop().expect("the tool's options opened");
+        assert_eq!(dialog.fields.unwrap()[field], json!(false));
+    }
 }
 
 /// A dialog whose menu item says only "Options…" is named by its heading, and the generic parameter dialog's settings
@@ -299,6 +452,24 @@ fn indic_and_extended_export_options_rebuild_the_kept_entries() {
     };
     assert_eq!(listed(false), [false, false, false, true]);
     assert_eq!(listed(true), [true, true, true, false]);
+}
+
+/// The kept results have AI Enlarge while Image Trace offers it.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn ai_enlarge_is_found_while_image_trace_offers_it() {
+    let mut app = listing();
+    crate::artcraft_account::stand_in::person(&mut app, true);
+    crate::ai_enlarge::tests::stand(&mut app, crate::ai_enlarge::tests::Does::Enlarges);
+    let ctx = crate::testing::ui_context();
+    let mut listed = |on| {
+        app.ui.artcraft.on = on;
+        let mut built = None;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| built = Some(kept_build(&mut app, ui)));
+        out.textures_delta.clear();
+        built.expect("the pass ran").by_id.contains_key("panel:imageTrace#AI Enlarge")
+    };
+    assert_eq!([false, true, false].map(&mut listed), [false, true, false]);
 }
 
 /// A host that saves by downloading has no folder to pick in Package or Export for Screens.

@@ -33,10 +33,11 @@
 //! * **The own fill and stroke of type** over characters without paint are the fill and stroke of
 //!   the `<text>` where that draws the same picture: one solid fill, one plain solid stroke or one
 //!   of each. A see-through one alone is the element's `opacity`. One plain solid opaque stroke
-//!   under characters with solid fills is the text's stroke too, with `paint-order="stroke"`. They
-//!   open as the characters' paint, but for a stroke under the fill, which opens as the object's
-//!   own. Other fills and strokes, those of type that a reader would set differently and all of
-//!   them in SVG Tiny 1.2 are written on the glyph outlines, beside the text without them.
+//!   over or under characters with solid fills is the text's stroke too, with
+//!   `paint-order="stroke"` under them. They open as the characters' paint, but for a stroke under
+//!   the fill, which opens as the object's own. Other fills and strokes, those of type that a
+//!   reader would set differently and all of them in SVG Tiny 1.2 are written on the glyph
+//!   outlines, beside the text without them.
 //! * Live geometry effects are written as their result and raster effects (shadows, glows, blurs)
 //!   as SVG filters.
 //! * **Freeform gradients**, which SVG can't express, fill or stroke objects as an `<image>` of
@@ -73,10 +74,12 @@
 //!   none).
 //! * `<mask>` imports as a luminance opacity mask; a mask we exported keeps its options and art
 //!   (its `data-vectorcraft-mask="noclip invert"` lists the options that differ from clipping and
-//!   not inverted). A mask's filter that only makes its art white (how cairo writes a group's opacity)
-//!   becomes white art. A group our export marked as a knockout group is one again, without the
-//!   groups that draw its elements through masks (`knockout` in the same attribute), unless another
-//!   app changed the file. Nested clip paths (`<clipPath clip-path>`) are clip groups in clip groups.
+//!   not inverted, and `isolated` when an isolated group keeps the art from blending with the
+//!   rectangle that stands for them). A mask's filter that only makes its art white (how cairo
+//!   writes a group's opacity) becomes white art. A group our export marked as a knockout group is
+//!   one again, without the groups that draw its elements through masks (`knockout` in the same
+//!   attribute), unless another app changed the file. Nested clip paths (`<clipPath clip-path>`) are
+//!   clip groups in clip groups.
 //! * Filters that are a Gaussian blur, a drop shadow (`feDropShadow` or the usual chains of offset,
 //!   blur, flood or colour matrix, composite and merge), a glow or a feather (as we export them)
 //!   become those live effects; other filters are ignored (reported as warnings).
@@ -129,7 +132,7 @@ pub mod source;
 
 const EXPLICIT_ID: &str = "data-vc-explicit-id";
 
-pub use css::{CssOptions, CssRule, CssSheet, CssUnits, css_rules, css_rules_with};
+pub use css::{CssOptions, CssRule, CssSheet, CssUnits, WITHOUT_PICTURE, css_rules, css_rules_with};
 pub use path_data::parse_svg_path;
 
 use serde::{Deserialize, Serialize};
@@ -499,7 +502,8 @@ pub enum SvgError {
     #[error("the SVG's styles expand to more than {0} MB")]
     StylesTooLarge(usize),
     /// Matching the style sheets' selectors against the elements the SVG expands to, `<use>`
-    /// copies and SVG images included, takes more tests than the reader allows.
+    /// copies and SVG images included, takes more tests than the reader allows. The rules that later
+    /// style sheets put in order again count as tests too.
     #[error("the SVG's style sheets take too long to match")]
     StylesTooComplex,
     /// The style sheets, or a `style` attribute, have more selectors, declarations and values than
@@ -696,10 +700,10 @@ pub fn svg_filters(svg: &str, room: usize, taken: impl Fn(&str) -> bool) -> Resu
     import::svg_filters(svg, room, taken)
 }
 
-pub use glyph::glyph_art;
+pub use glyph::{MAX_SVG_GLYPH_BYTES, glyph_art};
 pub use import::{
     DocumentType, MAX_DATA_URL_BYTES, MAX_ELEMENT_DEPTH, MAX_FOREIGN, MAX_FOREIGN_VALUE, MAX_NESTED_SVG_IMAGES, MAX_NESTED_SVG_READS,
-    MAX_NESTED_SVG_TEXT, MAX_NODES, document_type, max_elements, tag_len,
+    MAX_NESTED_SVG_TEXT, MAX_NODES, document_type, is_loss, max_elements, tag_len,
 };
 
 /// Import an SVG document reading the files it links to as `opts` says, also returning warnings.
@@ -777,19 +781,26 @@ pub struct LinkPlaceholder {
 pub type Found = std::collections::HashMap<String, vectorcraft_doc::NodeId>;
 
 /// Reads a linked file: its bytes and the link to it (absolute path, size, time and hash), or
-/// `None` when there is no readable file at the (absolute) path.
+/// `None` when there is no readable file at the (absolute) path. A file larger than the caller reads
+/// comes with no bytes and a link that has its size: it imports as a placeholder.
 pub type ReadFile<'a> = &'a (dyn Fn(&str) -> Option<(Vec<u8>, vectorcraft_doc::LinkInfo)> + Sync);
 
-/// How [`import_with`] reads the files an SVG's `<image>` elements link to.
+/// How [`import_with`] reads the files an SVG's `<image>` elements and filters link to, and the SVG files
+/// its `<use>` elements link to art in.
 ///
 /// A raster file stays linked ([`vectorcraft_doc::ImageObject::link`]); an SVG file imports as
-/// vector art. A file that can't be read imports as a placeholder that keeps the link (and a
-/// warning), so it can be relinked.
+/// vector art. An image file that can't be read imports as a placeholder that keeps the link (and a
+/// warning), so it can be relinked. A raster file that a filter's `<feImage>` links to is embedded
+/// in the filter. A `<use>` whose file can't be read is left out, with a warning.
 #[derive(Clone, Copy, Default)]
 pub struct ImportOptions<'a> {
     /// The folder relative links are found in: the SVG file's own (taken from the working
     /// directory when it isn't absolute). Without it they can't be read.
     pub folder: Option<&'a str>,
+    /// The SVG's own file, taken from the working directory when it isn't absolute. A `<use>` that links to
+    /// this path, however it is written, shows the SVG's own art. Without it, the first file in `folder` with
+    /// the SVG's text is taken for the SVG's own. The path is only compared: `read` still reads the file.
+    pub file: Option<&'a str>,
     /// Reads a linked file. Without it no file is read.
     pub read: Option<ReadFile<'a>>,
 }

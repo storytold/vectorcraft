@@ -1,5 +1,6 @@
 use craft::behavior::CanvasView;
 use craft_geom::Point;
+pub use vectorcraft_ui_dialogs::canvas::cursor::INKS_RETRY_SECS;
 
 use crate::CacheKey;
 

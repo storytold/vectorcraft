@@ -145,6 +145,7 @@ pub fn parse(bytes: &[u8]) -> std::result::Result<ProofSetup, String> {
         preserve_numbers: on("preserveNumbers")?,
         simulate_black: on("simulateBlack")?,
         separations: None,
+        every_plate: false,
     })
 }
 
@@ -232,7 +233,7 @@ pub(super) fn load(s: &mut Session, p: &Value) -> Result<Value> {
     v.setup = ProofSetup { separations: v.setup.separations.take(), ..setup };
     v.proof_colors = true;
     store_view(s, v.clone());
-    let mut r = view_json(&v);
+    let mut r = view_json(s, &v);
     r["path"] = json!(path);
     Ok(r)
 }

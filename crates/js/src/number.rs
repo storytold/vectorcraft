@@ -250,6 +250,7 @@ pub(crate) fn to_radix_string(x: f64, radix: u32) -> String {
     }
     let mut int_digits: Vec<u8> = Vec::new();
     // Digits below the double's precision are zeros.
+    #[allow(clippy::while_float, reason = "a finite number is halved, or divided by more, fewer than 1,024 times")]
     while (integer / r) >= 9_007_199_254_740_992.0 {
         integer /= r;
         int_digits.push(0);

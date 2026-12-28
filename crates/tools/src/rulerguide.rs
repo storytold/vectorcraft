@@ -17,7 +17,7 @@ use craft_geom::{Point, Rect, Vec2};
 use serde_json::json;
 use vectorcraft_doc::{Guide, NodeId};
 
-use crate::guides::{PIXEL_ALIGNED, PointSnap, ShownTargets, Targets};
+use crate::guides::{DrawSnap, PIXEL_ALIGNED, ShownTargets, Targets};
 use crate::{Action, Cursor, Overlay, PixelOp, PointerEvent, PointerKind, ToolContext};
 
 /// The ruler guide under `p`, by its index in `guide.list`: the nearest within the selection
@@ -286,35 +286,29 @@ impl NewGuide {
 }
 
 /// The rulers' origin dragged out of the box where they meet, with any tool: it snaps as a drawn
-/// point does ([`PointSnap::drawn`]), with Smart Guides onto the anchors, centres, edges and paths
+/// point does ([`DrawSnap`]), with Smart Guides onto the anchors, centres, edges and paths
 /// of the art and the artboards or into line with them, with Snap to Point onto the anchors and
-/// along the ruler guides, else onto whole pixels or the grid. The targets are gathered when the
-/// drag begins. It changes nothing: the origin is set where the button is released.
+/// along the ruler guides, else onto whole pixels or the grid. The targets are gathered on the
+/// first move, and again on a move after the document, the window or a snapping option changed.
+/// It changes nothing: the origin is set where the button is released.
+#[derive(Default)]
 pub struct OriginDrag {
-    snap: PointSnap,
-    /// The guides showing what the origin snapped to.
-    guides: Vec<Overlay>,
+    snap: DrawSnap,
 }
 
 impl OriginDrag {
-    pub fn new(cx: &ToolContext) -> Self {
-        Self { snap: PointSnap::drawn(cx), guides: vec![] }
-    }
-
     /// Where the origin goes with the pointer at `p` (none off the canvas).
     pub fn pointer(&mut self, cx: &ToolContext, p: Option<Point>) -> Option<Point> {
         let Some(p) = p else {
-            self.guides.clear();
+            self.snap.clear();
             return None;
         };
-        let (at, guides) = self.snap.snap(cx, p);
-        self.guides = guides;
-        Some(at)
+        Some(self.snap.hover(cx, p, &[], None))
     }
 
     /// The guides showing what the origin snapped to.
     pub fn overlays(&self) -> Vec<Overlay> {
-        self.guides.clone()
+        self.snap.guides().to_vec()
     }
 }
 
