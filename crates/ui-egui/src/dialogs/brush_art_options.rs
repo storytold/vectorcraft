@@ -5,7 +5,8 @@
 //!
 //! Fields (besides `__brush`, `__type` and `name`): `__def` (the brush definition, for the preview),
 //! `__colors` (the art's colours, most used first), `colorization` (`none` | `tints` |
-//! `tintsAndShades` | `hueShift`), `keyColor` (a color), `keyColorPick` (whether the Key Color
+//! `tintsAndShades` | `hueShift`), `keyColor` (a color object; a color set in another form the
+//! commands read, such as `#rrggbb`, is held as one), `keyColorPick` (whether the Key Color
 //! eyedropper samples), `tips` (whether Colorization Tips is open).
 //! Scatter: per value (`size`, `spacing`, `scatter` %, `rotation` °) `…Min`, `…Max` and `…Mode`
 //! (`fixed` | `random` | `pressure` | `tilt` | `bearing` | `rotation`), `rotationRelativeTo` (`page` |
@@ -53,6 +54,7 @@ use vectorcraft_brush::{ArtBrush, ArtScale, Brush, BrushKind, Colorization, Corn
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, Document, Node, NodeId, NodeKind, PatternDef};
 use vectorcraft_engine::DocState;
+use vectorcraft_engine::cmd::{color_is_finite, color_value};
 
 use super::brush_options::{clamped, controls_row, mode_key, set_choice, set_number, set_varied};
 use super::color_context::OwnerProfiles;
@@ -276,7 +278,32 @@ fn art_hash(art: &Value) -> u64 {
     h.finish()
 }
 
-/// The Key Color: the art's own color (JSON), from its swatches or the eyedropper, or RGB values set in the field.
+/// The fields of the Key Color row and of the preview its eyedropper samples: the color, and whether the eyedropper
+/// samples.
+pub(super) const KEY_COLOR_FIELDS: [&str; 2] = ["keyColor", "keyColorPick"];
+
+/// Sets field `key` of [`KEY_COLOR_FIELDS`] to `value` from outside its row: a color as the commands read one
+/// ([`given_key_color`]), held as a color object, or whether the eyedropper samples. Any other value is refused.
+pub(super) fn set_key_color(f: &mut DialogFields, key: &str, value: Value) -> Result<(), String> {
+    let read = match key {
+        "keyColor" => given_key_color(&value).map(|color| FieldValue::Json(json!(color))),
+        "keyColorPick" => value.as_bool().map(FieldValue::Bool),
+        _ => None,
+    };
+    f.set(key, read.ok_or_else(|| FieldRefusal::Rejects(&value).message(key))?);
+    Ok(())
+}
+
+/// The color `value` gives: a color object with a `model`, as a brush holds it, with its components unchanged, or another
+/// form that [`color_value`] reads. `None` for any other value.
+fn given_key_color(value: &Value) -> Option<Color> {
+    if value.get("model").is_some() {
+        return serde_json::from_value(value.clone()).ok().filter(color_is_finite);
+    }
+    color_value(value)
+}
+
+/// The Key Color: the art's own color (JSON), from its swatches or the eyedropper, or the color set in the field.
 fn key_color(f: &DialogFields) -> Color {
     match f.get("keyColor") {
         Some(FieldValue::Json(v)) => serde_json::from_value(v.clone()).unwrap_or(Color::BLACK),
@@ -923,7 +950,8 @@ fn colorization_rows(source: &ArtSource, profiles: &OwnerProfiles) -> Vec<Param>
         }
         shown
     })
-    .companions(["keyColor", "keyColorPick"])
+    .companions(KEY_COLOR_FIELDS)
+    .on_set(set_key_color)
     .enabled_when("colorization", "hueShift");
     vec![Param::section(tl!("Colorization")), method, key_color_row]
 }
@@ -1063,7 +1091,7 @@ pub(super) fn apply_key_color_sample(app: &mut VectorcraftApp, color: &Value) {
     let Some(id) = app.ui.brush_key_color_pick.as_ref().map(|pick| pick.dialog) else { return };
     let valid = key_color_owner_valid(app);
     end_key_color_pick(app, false);
-    let Some(c) = vectorcraft_engine::cmd::color_value(color).filter(|_| valid) else { return };
+    let Some(c) = color_value(color).filter(|_| valid) else { return };
     let Some(dialogs) = app.dialogs() else { return };
     dialogs.with(|host| {
         let Some(dialog) = host.get_mut_by_id::<HostedParamDialog>(id) else { return };
