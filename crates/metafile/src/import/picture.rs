@@ -9,8 +9,8 @@
 //! - A path filled with a pattern, hatched, texture or gradient brush is filled with a pattern
 //!   whose art is one image, the brush's tile, repeating from where the file starts it. Brushes
 //!   with the same tile at the same size share a pattern. A tile of one color is a solid fill, and
-//!   past [`MAX_PATTERNS`] patterns or [`MAX_TILE_PIXELS`] pixels of tiles in one file a brush
-//!   fills with the average color of its tile.
+//!   a brush fills with its tile's average color past [`MAX_PATTERNS`] patterns per file or
+//!   [`MAX_TILE_PIXELS`] tile pixels per chunk.
 //! - A bitmap becomes an image (its pixels as PNG) placed where the picture draws it, turned or
 //!   skewed with it.
 //! - Text becomes point type in the font the file names, underlined or struck through as the font

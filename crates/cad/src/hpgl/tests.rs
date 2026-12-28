@@ -676,13 +676,25 @@ fn a_longer_plot_may_hold_more_objects() {
     }
 }
 
-/// A plot whose shapes are made into objects while the work is canceled gives no art.
 #[test]
-fn a_canceled_plot_makes_no_objects() {
+fn a_canceled_plot_with_art_returns_an_error() {
+    let make_plot = || {
+        let mut lex = Lexer::new(b"IN;SP1;PD1016,0;PU;");
+        let mut plot = Plot::new(Chunks::default());
+        while let Some(op) = lex.op(false) {
+            plot.op(op, &mut lex);
+        }
+        let plot = plot.finish(lex.raster);
+        assert!(!plot.shapes.is_empty());
+        plot
+    };
+    let (mut for_objects, for_build) = (make_plot(), make_plot());
     let token = cancel::CancelToken::new();
     token.cancel();
-    let made = cancel::scope(&token, None, || objects(&mut Plot::new(Chunks::default()), Affine::IDENTITY));
+    let made = cancel::scope(&token, None, || objects(&mut for_objects, Affine::IDENTITY));
     assert!(matches!(made, Err(SourceError::Cancelled)), "{made:?}");
+    let built = cancel::scope(&token, None, || build(for_build, Keep::Canvas, true));
+    assert!(matches!(built, Err(SourceError::Cancelled)), "{built:?}");
 }
 
 /// A file read as HP-GL (picked by its extension) may start with any instruction the reader knows,

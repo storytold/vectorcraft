@@ -1525,6 +1525,20 @@ fn a_large_plot_that_is_gone_when_it_is_read_again_is_an_error() {
 }
 
 #[test]
+fn a_large_plot_that_changes_during_the_replacement_read_is_an_error() {
+    let (_dir, path) = plot_file(3 << 20);
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+    let nodes = s.doc().unwrap().doc.node_count();
+    let read = s.prepare_place(&json!({"path": path, "replace": true})).unwrap().read().unwrap();
+    let change = move || std::fs::File::options().write(true).open(&path).unwrap().set_len(1 << 20).unwrap();
+    let placed = scope(&CancelToken::new(), Some(at_first_read(change)), || s.place_read(read));
+    assert_eq!(placed.unwrap_err().to_string(), SourceError::Changed.to_string());
+    assert_eq!(s.doc().unwrap().doc.node_count(), nodes);
+}
+
+#[test]
 fn a_drawing_that_changes_or_is_canceled_while_it_opens_opens_no_document() {
     let (_dir, paths) = drawings();
     for path in &paths {

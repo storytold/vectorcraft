@@ -23376,7 +23376,8 @@ An import of an EMF, WMF, PICT or CGM file makes up to 1,048,576 objects for eac
 and fills with a tile's average color past the limit of pixels. In the web app these limits hold for the whole file. The
 readers of these formats also have limits on what one file may hold, and a warning says when a file reached one. A file
 that passes the limits of one 4 MB part and needs more memory than is free is refused with an error. `file.place` holds
-a file of up to 64 MB in memory and reads a larger one from disk in parts. These limits are VectorCraft's own.
+a file of up to 64 MB in memory and reads a larger one from disk in parts. It reads a PICT file whole if its first
+bytes look like a FreeHand drawing. These limits are VectorCraft's own.
 
 `document.open` and `file.place` read `.emf` and `.wmf` (placeable or not) into one artboard, the picture's frame, and
 one layer: paths with their fills and strokes (pens become strokes with caps, joins and dashes), clipping groups,

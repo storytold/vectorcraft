@@ -371,6 +371,7 @@ fn build(mut plot: Plot, keep: Keep, cap: bool) -> Result<Imported, SourceError>
     let mut art: Option<Rect> = None;
     let mut kept = nodes.len();
     for (i, &whole) in ends.iter().enumerate() {
+        cancel::check()?;
         let mut end = whole;
         let mut frame = frame_of(&nodes[start..end]);
         let mut at = place(frame, x, y, row_bottom, art);
@@ -441,6 +442,7 @@ fn build(mut plot: Plot, keep: Keep, cap: bool) -> Result<Imported, SourceError>
         *c = nodes.into_iter().take(kept).map(Arc::new).collect();
     }
     doc.layers = vec![Arc::new(layer)];
+    cancel::check()?;
     Ok(Imported { document: doc, warnings: plot.warnings, missing_xrefs: vec![], read_xrefs: vec![] })
 }
 
