@@ -62,6 +62,8 @@ pub(crate) use accessibility::SelectionDescription;
 pub(crate) use artboards::{shows_transparency_grid, transparency_grid_preview};
 pub use cursor::{HOVER_STILL_SECS, INKS_RETRY_SECS, STILL_SECS, ViewKey};
 pub use fill::Fill;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use home::RecentPreviews;
 use home::home;
 pub use panes::{Layout as TileLayout, Panes};
 pub(crate) use panes::{consolidate, pane, tile, tiled_area};
@@ -148,6 +150,8 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         home(app, ui, full);
         return;
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    pause_home_previews(app, ui);
     // A document opened straight through the session has no view yet.
     app.sync_views();
     let Some(win) = doc_windows::current(app).filter(|_| app.session.active().is_some()) else {
@@ -159,6 +163,16 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         return;
     };
     show_document(app, ui, win, BodyKind::Live);
+}
+
+/// Pause preview probes when the main window draws its document or empty area.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn pause_home_previews(app: &mut VectorcraftApp, ui: &Ui) {
+    if let Some(previews) = &mut app.home_previews
+        && ui.ctx().viewport_id() == egui::ViewportId::ROOT
+    {
+        previews.pause();
+    }
 }
 
 /// Releases the marks of the closed document, for a pass with no document open.

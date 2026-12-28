@@ -1814,10 +1814,11 @@ impl<'a> Scene<'a> {
             }
         }
         .map_err(|e| format!("an image could not be written: {e}"))?;
-        // A CMYK image's pixels depend on the profile too, so its file is named after what is
-        // written: drawings with different profiles in one folder don't replace each other's.
-        let name = if converted { format!("cmyk-{}", vectorcraft_doc::links::hash_bytes(&bytes)) } else { blob.content_key() };
-        Ok((DxfImage { name: format!("{name}.{}", self.o.raster.extension()), bytes }, size))
+        // Name the encoded bytes. An SVG can link the source image in the same folder, and two
+        // drawings can encode different pixels from the same source through different profiles.
+        let key = vectorcraft_doc::links::hash_bytes(&bytes);
+        let prefix = if converted { "cmyk-" } else { "" };
+        Ok((DxfImage { name: format!("{prefix}{key}.{}", self.o.raster.extension()), bytes }, size))
     }
 }
 

@@ -1037,7 +1037,7 @@ pub(crate) fn expand_blends(
 /// Don't Fill Open Paths changes none of them. The blends in `n` share one limit on the objects they
 /// make; one that would pass it stays a blend.
 pub(crate) fn with_baked_blends(d: &mut Document, n: &Node, around: bool, bakes: &dyn Fn(&Effect) -> bool, left: &HashSet<NodeId>) -> Option<Node> {
-    let mut room = live::MAX_GENERATED;
+    let mut room = live::max_generated();
     let scope = PaintScope::of(d, n.id);
     bake_blends(d, n, (around, scope), bakes, left, &mut room)
 }

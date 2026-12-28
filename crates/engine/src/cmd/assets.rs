@@ -16,9 +16,9 @@ use vectorcraft_render::effects::stroke::{trims_inner_lobes, with_trim_inner_lob
 use super::edit::{refuse_symbol_part, roots_of, selected_roots};
 use super::fileio::{
     DEFAULT_FORMAT_3D, FORMATS_3D, LibrarySurfaces, OutputCrops, SCREEN_SETTINGS_KEYS, TEXTURE_SIZE, TEXTURE_SIZES, Texture, TextureBudget,
-    TextureReads, check_files_not_lossy_overwrite, check_screen_settings, create_dir, export_screens, image_maps, lossy_source, may_match_larger,
-    mesh_file_names, mesh_files_in, replaced, replaces_reply, safe_file_name, screen_file_names_of, store_screen_settings, textures,
-    with_screen_export_preset,
+    TextureReads, check_files_not_lossy_overwrite, check_screen_settings, create_dir, export_screens, first_screen_folders, image_maps, lossy_source,
+    may_match_larger, mesh_file_names, mesh_files_in, replaced, replaces_reply, safe_file_name, screen_file_names_of, store_screen_settings,
+    textures, with_screen_export_preset,
 };
 use super::{CommandSpec, EngineError, Result, Session, bad, bool_or, checked_ids_param, cmd, has_doc, ok, str_param, switch_or, text_param};
 
@@ -792,10 +792,10 @@ fn settings_set(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let mut settings = s.doc()?.doc.export_settings.clone();
     let mut given = o.clone();
-    // Create Sub-folders is on for a document without settings (Export for Screens opens so), and
-    // Open Location after Export set on its own leaves it on.
+    // Open Location after Export set on its own in a document without settings leaves Create
+    // Sub-folders as Export for Screens opens on it: as the last export left it, else on.
     if settings.is_empty() && o.len() == 1 && o.get("openLocation").is_some_and(Value::is_boolean) {
-        given.insert("subfolders".into(), json!(true));
+        settings.extend(first_screen_folders(&s.prefs));
     }
     if let Some(name) = given.remove("exportPreset") {
         let name = name.as_str().ok_or_else(|| bad(C, "`exportPreset` is the name of a preset of document.exportPresets.list"))?;

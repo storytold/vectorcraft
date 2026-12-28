@@ -5,15 +5,23 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
+use vectorcraft_doc::Node;
+
 /// The bytes in use, the most in use at once, and all that were asked for in successful requests.
 static LIVE: AtomicUsize = AtomicUsize::new(0);
 static PEAK: AtomicUsize = AtomicUsize::new(0);
 static TOTAL: AtomicUsize = AtomicUsize::new(0);
+/// The blocks of [`OBJECT`] bytes asked for in successful requests.
+static OBJECTS: AtomicUsize = AtomicUsize::new(0);
+
+/// The size of the block that holds an object of a document: an `Arc` keeps its two counts before it.
+const OBJECT: usize = size_of::<(AtomicUsize, AtomicUsize, Node)>();
 
 /// The counts at the start of a read.
 pub struct Counts {
     live: usize,
     total: usize,
+    objects: usize,
 }
 
 impl Counts {
@@ -21,7 +29,13 @@ impl Counts {
     pub fn start() -> Self {
         let live = LIVE.load(Relaxed);
         PEAK.store(live, Relaxed);
-        Self { live, total: TOTAL.load(Relaxed) }
+        Self { live, total: TOTAL.load(Relaxed), objects: OBJECTS.load(Relaxed) }
+    }
+
+    /// About how many objects of documents were made since the start, copies included: the blocks of the
+    /// size of one. An object that a list holds is not among them, and another block of that size is.
+    pub fn objects(&self) -> usize {
+        OBJECTS.load(Relaxed) - self.objects
     }
 
     /// The most bytes in use at once since the start, less those in use then.
@@ -44,6 +58,7 @@ fn counted(p: *mut u8, old: usize, new: usize) -> *mut u8 {
         let live = LIVE.fetch_add(change, Relaxed).wrapping_add(change);
         PEAK.fetch_max(live, Relaxed);
         TOTAL.fetch_add(new, Relaxed);
+        OBJECTS.fetch_add(usize::from(new == OBJECT), Relaxed);
     }
     p
 }

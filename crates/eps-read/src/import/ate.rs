@@ -1871,14 +1871,20 @@ fn laid_out_lines(found: &[&Val], text: &str) -> Vec<(usize, bool)> {
     out
 }
 
-/// The ASCII85 data of the text document in the editing copy `data`, its `~>` included, and what follows it in its
-/// section. The first section with such data has the document: one with only text that was never updated
-/// (`/ArtLegacyText`) can come before it. A section ends at its end marker or where another one starts, and data
-/// with no `~>` in its section isn't read. Each part of `data` is searched once, however many sections it has.
+/// The start of a text document's section in an editing copy.
+const TEXT_SECTION: &[u8] = b"%AI11_BeginTextDocument";
+/// The end of a text document's section.
+const TEXT_SECTION_END: &[u8] = b"%AI11_EndTextDocument";
+
+/// The ASCII85 data of the text document in the editing copy `data`, its `~>` included, and all that follows it,
+/// past its section too ([`ruler_origin`] finds the end). The first section with such data has the document: one with
+/// only text that was never updated (`/ArtLegacyText`) can come before it. A section ends at its end marker or where
+/// another one starts, and data with no `~>` in its section isn't read. Each part of `data` is searched once, however
+/// many sections it has.
 fn packed_document(data: &[u8]) -> Option<(&[u8], &[u8])> {
     use super::lex::find;
-    const BEGIN: &[u8] = b"%AI11_BeginTextDocument";
-    const END: &[u8] = b"%AI11_EndTextDocument";
+    const BEGIN: &[u8] = TEXT_SECTION;
+    const END: &[u8] = TEXT_SECTION_END;
     const KEY: &[u8] = b"/ASCII85Decode";
     // A marker is a comment of its own: it starts its line, and its name ends there or at a `:` or a space.
     let marker = |hay: &[u8], marker: &[u8]| {
@@ -1893,8 +1899,10 @@ fn packed_document(data: &[u8]) -> Option<(&[u8], &[u8])> {
         let (section, later) = from.split_at_checked(marker(from, BEGIN).unwrap_or(from.len()))?;
         let section = section.get(..marker(section, END).unwrap_or(section.len()))?;
         if let Some(key) = find(section, KEY) {
-            let packed = section.get(key + KEY.len()..)?;
-            return packed.split_at_checked(super::lex::ascii85_end(packed)?.end);
+            let start = key + KEY.len();
+            let end = super::lex::ascii85_end(section.get(start..)?)?.end;
+            // A marker's name in a string after the data ends no section, which only reading the tokens tells.
+            return from.get(start..)?.split_at_checked(end);
         }
         rest = later;
     }
@@ -1917,8 +1925,17 @@ pub(super) fn box_center([x0, y0, x1, y1]: [f64; 4]) -> (f64, f64) {
     ((x0 + x1) / 2.0, (y0 + y1) / 2.0)
 }
 
+/// Is `comment`, a comment without its first `%`, a marker that ends a text document's section: its end, or the start
+/// of another?
+fn ends_text_section(comment: &[u8]) -> bool {
+    [TEXT_SECTION, TEXT_SECTION_END].into_iter().any(|marker| {
+        let after = marker.strip_prefix(b"%").and_then(|name| comment.strip_prefix(name));
+        after.is_some_and(|after| after.first().is_none_or(|b| *b == b':' || b.is_ascii_whitespace()))
+    })
+}
+
 /// The `x y /RulerOrigin` entry in the text document's own dictionary. Scan what follows its characters in `rest`
-/// up to the `;` that ends that dictionary, or to the end of `rest`, which stops with its section.
+/// up to the `;` that ends that dictionary, or to the comment that ends its section ([`ends_text_section`]).
 fn ruler_origin(rest: &[u8]) -> Option<(f64, f64)> {
     let mut lex = Lexer::new(rest);
     let mut depth = 0usize;
@@ -1948,6 +1965,7 @@ fn ruler_origin(rest: &[u8]) -> Option<(f64, f64)> {
                 entry.clear();
                 invalid = false;
             }
+            Tok::Comment(text) if !t.hidden && ends_text_section(text) => break,
             Tok::Comment(_) => {}
             tok if !invalid && entry.len() < 3 => entry.push(tok),
             _ => invalid = true,
@@ -3275,7 +3293,8 @@ impl Story {
         }
         let text = t.plain_text();
         let end = text.char_indices().nth(chars).map_or(text.len(), |(at, _)| at);
-        if vectorcraft_text::layout(db, t).lines.last().is_some_and(|l| l.end > end) {
+        // Counted with the paragraph break that ends the last line, which an empty paragraph is alone.
+        if vectorcraft_text::thread::shown_bytes(db, t) > end {
             if let TextKind::Area { frame } = first {
                 t.reframe(frame);
             }
@@ -5810,6 +5829,9 @@ mod tests {
             ("/AI11TextDocument", "% See %AI11_EndTextDocument\r/AI11TextDocument"),
             ("/AI11TextDocument", "% See %AI11_BeginTextDocument\r/AI11TextDocument"),
             ("7591", "(%AI11_EndTextDocument) /Name ,\r7591"),
+            // A string can hold the marker on a line of its own.
+            ("7591", "(\r%AI11_EndTextDocument\r) /Name ,\r7591"),
+            ("7591", "(\r%AI11_BeginTextDocument\r) /Name ,\r7591"),
         ] {
             let data = own.replacen(place, with, 1);
             assert_eq!(type_center(data.as_bytes(), template), Some((600.5, 59.75)), "{data}");
@@ -7422,6 +7444,21 @@ mod tests {
         s.laid_out.truncate(2);
         assert!(!s.fit_last_lines(&mut t));
         assert_eq!(t.kind, area(short).kind);
+        // The file's first frame ends with "two", on a second line. Here that is on the first line, and the
+        // second is the empty paragraph that the file has in the next frame.
+        let of = |height: f64| {
+            let mut t = area(height);
+            t.runs[0].text = "one two\n\nthree".into();
+            t
+        };
+        let tall = vectorcraft_text::layout(db, &of(400.0));
+        assert_eq!(tall.lines.len(), 3);
+        let second = &tall.lines[1];
+        let short = second.baseline - 20.0 + second.descent / 2.0;
+        let mut t = of(short);
+        s.laid_out = vec![(4, false), (8, false)];
+        assert!(!s.fit_last_lines(&mut t));
+        assert_eq!(t.kind, of(short).kind);
     }
 
     /// #2769: the file sets three lines in a frame that is more than a descent too short for them

@@ -8,6 +8,8 @@ use krilla::page::PageSettings;
 use krilla::text::{Font, GlyphId, KrillaGlyph, TextDirection};
 use kurbo::{Point, Rect, Shape};
 use vectorcraft_doc::{Document, FILE_FONT_MIME, TextObject};
+use vectorcraft_testkit::pdf::{PdfPage, first_extra, pdf_with};
+use vectorcraft_text::test_fonts::{with_fs_type, with_tables};
 use vectorcraft_text::{FontDb, FontMatch, MAX_LIGATURE_CHARS};
 
 use crate::tests::actual_text::{custom_pdf, stream};
@@ -831,6 +833,76 @@ fn a_restricted_font_the_file_carries_is_not_embedded_again() {
         texts(&back.document).iter().map(TextObject::plain_text).collect::<Vec<_>>()
     );
     assert!(!back.document.images.values().any(|b| b.mime == FILE_FONT_MIME), "no font in the saved file");
+}
+
+/// Two programs of one family and style share one kept font. It already holds the glyphs it can
+/// take from the second program, whose flags count when one of its lines stays live, even if that
+/// line is invisible. A glyph conflict, a mismatched ActualText, or translucent glyphs that show
+/// through each other can instead leave the line as outlines.
+#[test]
+fn a_program_drawn_as_outlines_leaves_the_kept_fonts_license_flags() {
+    let face = FontDb::global().face("Source Serif 4", "Regular").unwrap();
+    let [a, b, c] = ['a', 'b', 'c'].map(|ch| face.glyph_for(ch));
+    let same = format!("<{a:04X}{b:04X}> Tj");
+    let conflict = format!("<{a:04X}{c:04X}> Tj");
+    let actual = format!("/Span << /ActualText (ab) >> BDC {same} EMC");
+    let overlap = format!("[<{a:04X}> 380 <{a:04X}>] TJ");
+    for (case, first, second, line, live, want) in [
+        ("restricted", 8, 2, same.as_str(), Some("ab"), 2),
+        ("preview and print", 8, 4, &same, Some("ab"), 4),
+        ("conflict", 8, 2, &conflict, None, 8),
+        ("permissive conflict", 2, 8, &conflict, None, 2),
+        ("matching ActualText", 8, 2, &actual, Some("ab"), 2),
+        ("invisible conflict", 8, 2, &format!("3 Tr <{c:04X}> Tj"), Some("b"), 2),
+        ("invisible ActualText", 8, 2, &format!("3 Tr {actual}"), Some("ab"), 2),
+        ("overlap", 8, 2, &overlap, None, 8),
+    ] {
+        let paint = if line == overlap { "/G gs" } else { "" };
+        // The last line is always a mismatched ActualText in the second program. The second line starts
+        // past the end of the first, so that the two are not lines of one type object.
+        let content = format!(
+            "BT /F1 30 Tf 20 160 Td {same} ET q {paint} BT /F2 30 Tf 200 100 Td {line} ET Q \
+             BT /F2 30 Tf 20 40 Td /Span << /ActualText (c) >> BDC <{a:04X}> Tj EMC ET"
+        );
+        let n = first_extra(1);
+        let map = format!(
+            "/CIDInit /ProcSet findresource begin 12 dict begin begincmap /CMapType 2 def 1 begincodespacerange <0000> <FFFF> endcodespacerange \
+             3 beginbfchar <{a:04X}> <0061> <{b:04X}> <0062> <{c:04X}> <0062> endbfchar endcmap end end"
+        );
+        let mut objects = vec![String::from_utf8(stream("", map.as_bytes())).unwrap()];
+        for (i, fs_type) in [first, second].into_iter().enumerate() {
+            let font = n + 1 + 4 * i;
+            let name = ["AAAAAA+SourceSerif9-Regular", "BBBBBB+SourceSerif9-Regular"][i];
+            let program = with_tables(&with_fs_type(uninstalled_serif(), fs_type).unwrap(), &[]).unwrap();
+            let hex = program.iter().map(|b| format!("{b:02X}")).collect::<String>() + ">";
+            objects.extend([
+                format!("<< /Type /Font /Subtype /Type0 /BaseFont /{name} /Encoding /Identity-H /DescendantFonts [{} 0 R] /ToUnicode {n} 0 R >>", font + 1),
+                format!("<< /Type /Font /Subtype /CIDFontType2 /BaseFont /{name} /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor {} 0 R /CIDToGIDMap /Identity /DW 500 >>", font + 2),
+                format!("<< /Type /FontDescriptor /FontName /{name} /Flags 4 /FontBBox [-500 -300 1500 1000] /ItalicAngle 0 /Ascent 1000 /Descent -300 /CapHeight 700 /StemV 80 /FontFile2 {} 0 R >>", font + 3),
+                String::from_utf8(stream(&format!("/Length1 {} /Filter /ASCIIHexDecode", program.len()), hex.as_bytes())).unwrap(),
+            ]);
+        }
+        let page = PdfPage {
+            resources: format!("/Font << /F1 {} 0 R /F2 {} 0 R >> /ExtGState << /G << /ca 0.5 /TK false >> >>", n + 1, n + 5),
+            ..PdfPage::new(400.0, 200.0, &content)
+        };
+        let report = import(&pdf_with(&[page], &objects.iter().map(String::as_str).collect::<Vec<_>>(), None));
+        let d = report.document;
+        let t = texts(&d);
+        let expected: Vec<_> = std::iter::once("ab").chain(live).collect();
+        assert_eq!(t.iter().map(TextObject::plain_text).collect::<Vec<_>>(), expected, "{case}");
+        assert!(t.iter().all(|t| t.file_fonts.is_some()), "{case}: drawn in the kept font");
+        if line.starts_with("3 Tr") {
+            assert!(!t[1].runs.is_empty(), "{case}: the invisible line has text");
+            assert!(t[1].runs.iter().all(|r| r.style.fill.is_none() && !r.style.has_stroke()), "{case}: invisible type");
+        }
+        assert!(report.warnings.iter().any(|w| w == CONFLICTING_GLYPHS_NOTE), "{case}: {:?}", report.warnings);
+        assert_eq!(report.warnings.iter().any(|w| w == OVERLAPPING_GLYPHS_NOTE), line == overlap, "{case}: {:?}", report.warnings);
+
+        let kept: Vec<_> = d.images.values().filter(|blob| blob.mime == FILE_FONT_MIME).collect();
+        let [blob] = kept[..] else { panic!("{case}: one font is kept for both programs") };
+        assert_eq!(FontDb::global().keep_file_font(blob).unwrap().fs_type(), want, "{case}");
+    }
 }
 
 /// Two fonts a document keeps whose files gave them no PostScript name, or one outside ASCII, stay

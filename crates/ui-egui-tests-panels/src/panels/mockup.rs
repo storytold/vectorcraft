@@ -43,6 +43,29 @@ fn the_panel_makes_a_mockup_turns_its_artwork_and_releases_it() {
     assert!(panel.shows("Make Mockup"));
 }
 
+/// A Mockup is artwork for another photo, so Make Mockup is on for the two and lays one on the other.
+/// It is off for the Mockup alone.
+#[test]
+fn a_mockup_can_be_laid_on_another_photo() {
+    let mut app = photo_and_square();
+    let inner = app.run("object.mockup.make", json!({})).unwrap()["id"].clone();
+    let png = vectorcraft_format::base64_encode(&blue_png());
+    app.run("file.place", json!({"name": "street.png", "dataBase64": png, "link": false})).unwrap();
+    let street = app.session.active().unwrap().selection.objects[0];
+    app.run("select.set", json!({"ids": [inner]})).unwrap();
+    let mut panel = Panel::new(app, show);
+    assert!(!panel.enabled("Make Mockup"));
+    panel.app().run("select.set", json!({"ids": [inner, street.0]})).unwrap();
+    panel.frame();
+    assert!(panel.enabled("Make Mockup"));
+    panel.click("Make Mockup");
+    let made = info(&panel).unwrap();
+    assert_eq!(made["photo"], street.0);
+    let outer = NodeId(made["id"].as_u64().unwrap());
+    let inner = NodeId(inner.as_u64().unwrap());
+    assert!(panel.app().session.active().unwrap().doc.ancestry(inner).unwrap().contains(&outer));
+}
+
 /// A surface whose upper corners lie past the vanishing line of its distorted photo has no place on
 /// the page for them, so the corner fields take no input. The other settings still do.
 #[test]

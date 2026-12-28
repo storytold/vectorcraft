@@ -10,6 +10,7 @@
 //! - `pcxread`, `pxrread`, `tgaread`, `jp2read`, `jxlread`, `heifread`, `avifread`: one image format
 //!   each; `boxparts`: the parts of a JPEG XL, JPEG 2000, HEIF or AVIF file that its decoder needs.
 //! - `in_order`: BMP, Targa, PCX and Pixar files on disk, read a part at a time.
+//! - `large_tiff`: TIFF images past the memory one image may take, a group of strips or tiles at a time.
 //! - `ranges`: the shared source of a file, as the Affinity and `.pcraft` readers take it.
 //! - `ppi`: the resolution an image file declares; `pngtext`: a PNG's text.
 //! - `affinity`: Affinity documents; `freehand`: FreeHand drawings.
@@ -31,6 +32,7 @@ pub mod heifread;
 pub mod in_order;
 pub mod jp2read;
 pub mod jxlread;
+mod large_tiff;
 pub mod load;
 pub mod pcraftread;
 pub mod pcxread;
