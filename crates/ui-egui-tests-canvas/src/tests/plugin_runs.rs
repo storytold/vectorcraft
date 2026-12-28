@@ -4,7 +4,6 @@
 //! light filter that reports its progress runs there too.
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 use vectorcraft_ui_egui::testing::steps::AppSteps;
 
 use craft::host::{Host, ManualJobs};
@@ -101,6 +100,7 @@ fn the_progress_window_opens_by_the_app_clock() {
 #[test]
 fn a_heavy_filter_s_result_needs_the_document_as_it_was() {
     let mut app = app();
+    let jobs = hold_jobs(&mut app);
     let id = "test.ui.heavy.stale";
     install(&mut app, id, 1, "{}");
     // Without parameters it runs at once, in the background.
@@ -108,7 +108,7 @@ fn a_heavy_filter_s_result_needs_the_document_as_it_was() {
     // An edit made while it runs: its result no longer fits.
     app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 40, "height": 40})).unwrap();
     let doc = app.session.doc().unwrap().doc.clone();
-    wait(&mut app);
+    finish_held(&mut app, &jobs);
     assert_eq!(app.session.doc().unwrap().doc, doc, "nothing changed");
     assert_eq!(app.ui.status, format!("“Test {id}” finished, but the document or the plug-in changed meanwhile: run it again"));
 }

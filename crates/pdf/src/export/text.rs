@@ -798,7 +798,8 @@ impl Exporter<'_> {
             Embedding::Subset => {
                 // A named instance of a variable font is embedded instanced (its own outlines and
                 // widths, not the default instance's).
-                match write::font(face.file_data(), face.face_index(), Some(face.variations())) {
+                let source = face.subset_source().ok_or(write::WriteError::InvalidFont);
+                match source.and_then(|(data, index)| write::font(&data, index, Some(face.variations()))) {
                     Ok(font) => Some((font, face.units_per_em())),
                     Err(error) => {
                         self.warn(format!("the font “{name}” can't be embedded ({error}): its text is exported as outlines"));

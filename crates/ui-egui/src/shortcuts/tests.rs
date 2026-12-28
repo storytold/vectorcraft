@@ -551,6 +551,32 @@ fn selected_vertical_area_and_path_type_use_vertical_spacing_chords() {
     }
 }
 
+/// With Backtick held, which nudges pattern paint only, Alt with an arrow leaves the spacing of selected type alone
+/// and copies neither type nor other art.
+#[test]
+fn a_pattern_only_alt_arrow_keeps_the_spacing_of_type() {
+    let mut app = new_app();
+    let params = json!({"x": 20, "y": 50, "text": "One Two", "size": 20});
+    let id = app.session.execute("text.create", &params).unwrap()["id"].as_u64().unwrap();
+    app.select_tool("directSelection");
+    app.session.execute("select.set", &json!({"ids": [id]})).unwrap();
+    let rect = app.session.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap();
+    let before = ["leading", "tracking"].map(|field| last_style(&mut app, id, field));
+    let alt = craft::keymap::Mods { alt: true, ..Default::default() };
+    for selected in [rect, id] {
+        app.session.execute("select.set", &json!({"ids": [selected]})).unwrap();
+        let steps = undo_len(&app);
+        for direction in [DOWN, RIGHT] {
+            super::nudge(&mut app, direction, alt, true);
+        }
+        assert_eq!(app.session.active().unwrap().selection.objects, [NodeId(selected)], "no copy is selected");
+        assert_eq!(undo_len(&app), steps, "nothing has a pattern to move");
+    }
+    assert_eq!(["leading", "tracking"].map(|field| last_style(&mut app, id, field)), before);
+    super::nudge(&mut app, DOWN, alt, false);
+    assert_eq!(last_style(&mut app, id, "leading"), json!(26.0), "without Backtick the arrow steps the leading");
+}
+
 /// Alt+arrows step a selected type object instead of copying it; a rectangle with Alt is copied.
 #[test]
 fn alt_arrows_step_selected_type_object() {

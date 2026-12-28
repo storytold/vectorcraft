@@ -933,10 +933,13 @@ fn cmyk_layers_past_the_usual_limit_are_not_read_in_rgb() {
         f[start + 10..start + 18].copy_from_slice(&[20_000u32.to_be_bytes(), 30_000u32.to_be_bytes()].concat());
         f
     };
-    // 16-bit inks take 4.8 billion bytes, more than a TIFF holds, and the RGBA read 8.4 billion.
-    assert_eq!(read(&huge(16), 16 * GB), too_large);
+    // 16-bit inks take 4.8 billion bytes, which don't fit 8 GB with their TIFF, and the RGBA read 8.4
+    // billion.
+    assert_eq!(read(&huge(16), 8 * GB), too_large);
     // 8-bit inks take 2.4 billion bytes and fit: their one stored pixel is then too short.
     assert_eq!(read(&huge(8), 16 * GB).as_deref(), Some(super::psdread::TRUNCATED));
+    // The 16-bit inks and their BigTIFF also fit in 16 GB.
+    assert_eq!(read(&huge(16), 16 * GB).as_deref(), Some(super::psdread::TRUNCATED));
 
     // A solid color over the canvas: its inks and their TIFF don't fit 4 GB, and its RGBA takes 2.4
     // billion bytes.

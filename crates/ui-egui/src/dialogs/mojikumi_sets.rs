@@ -386,15 +386,20 @@ impl MojikumiDialog {
     /// Gives a set of `drafts` without `from` that has the name of a set of the document that name as its `from`, as the
     /// command reads it. A rename in the dialog then keeps the paragraphs that use it. The dialog must still have that set
     /// under its name, and no other one of `drafts` may replace it: otherwise the set is a new one, which
-    /// [`Self::free_name`] refuses.
+    /// [`Self::free_name`] refuses. A name that no set of the document has gives no `from`, also when a set of the dialog
+    /// was given that name as its `from`.
     fn name_sources(&self, drafts: &mut [Draft]) -> Result<(), String> {
         let is = |text: &str, name: &str| text.trim().to_lowercase() == name;
+        let opened: std::collections::HashSet<String> = self.opened.iter().map(|set| set.name.trim().to_lowercase()).collect();
         let replaces = |draft: &Draft, name: &str| draft.from.as_deref().is_some_and(|from| is(from, name));
         for i in 0..drafts.len() {
             if drafts[i].from.is_some() {
                 continue;
             }
             let name = drafts[i].set.name.trim().to_lowercase();
+            if !opened.contains(&name) {
+                continue;
+            }
             let kept = self.drafts.iter().find(|draft| is(&draft.set.name, &name) && replaces(draft, &name));
             match kept {
                 Some(kept) if !drafts.iter().any(|draft| replaces(draft, &name)) => drafts[i].from.clone_from(&kept.from),

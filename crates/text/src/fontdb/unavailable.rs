@@ -239,10 +239,11 @@ impl FontDb {
         let t = carried.as_ref().map_or(t, |(set, _)| set);
         let split = self.composite_split(t);
         let runs = split.as_ref().map_or(&t.runs, |(split, _)| &split.runs);
-        for (style, text) in crate::shape::shaped_texts(runs) {
+        for piece in crate::shape::shaped_pieces(runs).iter().filter(|piece| !piece.inline) {
             if lacking.len() >= MAX_NAMED {
                 return;
             }
+            let style = piece.st;
             if style.font_family.is_empty() || style.file_font_id.is_some() {
                 continue;
             }
@@ -251,7 +252,7 @@ impl FontDb {
                 let (face, found) = self.resolve(family, name)?;
                 (found != FontMatch::Missing).then(|| self.face_version(family, name, version.as_deref()).unwrap_or(face))
             });
-            if let Some(face) = drawn_in.take_if(|face| crate::shape::lacks_a_glyph(face, &text, style)) {
+            if let Some(face) = drawn_in.take_if(|face| crate::shape::lacks_a_glyph(face, piece)) {
                 let name = format!("{} {}", face.family, face.style);
                 if !lacking.contains(&name) {
                     lacking.push(name);
@@ -866,6 +867,9 @@ mod tests {
         }
         // A combining mark shows, though it has no width.
         assert_eq!(db.unavailable_fonts(&document(&[("Unavtest Few", "Regular", "A\u{301}")])).lacking, few);
+        // It is part of the letter in a font with the composed letter.
+        let composed = db_with_few("AÁ");
+        assert_eq!(composed.unavailable_fonts(&document(&[("Unavtest Few", "Regular", "A\u{301}")])).lacking, Vec::<String>::new());
         // Capitals stand for the letters All Caps and Small Caps set.
         let mut d = document(&[("Unavtest Few", "Regular", "ab")]);
         assert_eq!(db.unavailable_fonts(&d).lacking, few);

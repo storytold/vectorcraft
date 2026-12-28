@@ -120,9 +120,9 @@ pub(crate) struct Exporter<'a> {
     /// without the transform the pattern is painted under ([`Exporter::on_page`]). The identity
     /// outside of such cells.
     cell_space: craft_geom::Affine,
-    /// How large the canvas draws the image of the pattern tiles being drawn, as a share of their
-    /// size on the page ([`vectorcraft_doc::PatternDef::drawn_share`]). 1 outside of patterns.
-    drawn_share: f64,
+    /// The page → the space the canvas draws the image of the pattern tiles being drawn in
+    /// ([`vectorcraft_doc::PatternDef::drawn_space`]). The identity outside of patterns.
+    drawn_space: craft_geom::Affine,
     /// The parts of the page (or of the form or pattern cell being written) outside which what is drawn
     /// shows nothing: while opacity mask art is drawn, the box of the masked object, and while the cell
     /// of a tiling pattern is drawn in mask art, the parts of it that the fill shows. Empty where all of it
@@ -145,8 +145,8 @@ pub(crate) struct Exporter<'a> {
     page_xf: Affine,
     /// Whether the group being written is a knockout group (what its neutral children inherit).
     knockout: bool,
-    /// Spot colours written with a Lab alternate ([`crate::lab_spot`]): colorant name, Lab values.
-    lab_spots: Vec<(String, vectorcraft_color::cms::Lab)>,
+    /// Spot colours written with a Lab alternate ([`crate::lab_spot`]).
+    lab_spots: Vec<crate::lab_spot::LabSpot>,
     /// Spot colors written with an RGB alternate ([`crate::rgb_spot`]).
     rgb_spots: Vec<crate::rgb_spot::RgbSpot>,
     /// The names of the spot swatches whose own are past [`NameLimit::PDF`].
@@ -302,6 +302,9 @@ pub(crate) struct Exporter<'a> {
     /// Keys of the images left out because the writer couldn't decode them
     /// ([`leaving_out_undecodable`]).
     pub left_out: HashSet<String>,
+    /// The symbols whose art is being drawn for an instance, the outermost first, by the address of the
+    /// art ([`Self::ends_symbol`]). Empty at the start of a pattern tile.
+    open_symbols: Vec<usize>,
     /// Objects the symbol instances written held, together
     /// ([`vectorcraft_doc::MAX_SYMBOL_NODES`]).
     symbol_nodes: u64,
