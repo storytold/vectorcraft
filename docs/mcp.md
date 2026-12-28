@@ -30308,13 +30308,18 @@ picked together with path anchors or other objects move with them: a drag of a s
 picked point or a gradient mesh's line or patch whose points are all picked, or an arrow key, moves them all in one
 undo step (`path.moveAnchors` or `object.nudge` with `meshPoints`), and the other
 points of the meshes stay. An Alt-drag from any of them copies the selected objects whole and leaves the originals and
-their points in place (`object.transform` with `copy: true`), except that an Alt-press on a path with only some of its
-anchors selected selects that path alone, and the drag copies only it; an Alt-drag from a picked mesh point copies that
-path with the rest. Alt with an arrow key also copies the selected objects whole when no path anchors
+their points in place (`object.transform` with `copy: true`), except that an Alt-press without Shift on a path with only
+some of its anchors selected selects that path alone, and the drag copies only it (with Shift too, a press on its fill
+takes the path out of the selection); an Alt-drag from a picked mesh point copies that
+path with the rest. With path anchors selected, hold Alt at the press on the point to copy: Alt pressed later in the drag
+still moves the anchors and the points. Alt with an arrow key also copies the selected objects whole when no path anchors
 are selected (`object.nudge` with `copy: true` and without `meshPoints`). With path anchors selected, an arrow key
 moves the anchors and the points with or without Alt. A press without Shift on a point that is not picked picks it alone, and it then moves alone;
 with Shift the press adds it to the picked points, and a drag moves them all. Points picked only with clicks of another
-tool or with Shift-clicks move with selected anchors, and not with objects that are only selected whole. Points picked
+tool or with Shift-clicks move with selected anchors, and not with objects that are only selected whole. A Shift marquee,
+Shift-click or Shift loop that adds other art to the selection picks them together with it, and one that only takes away
+leaves them as they were. A Shift-click on another point of a mesh after a marquee keeps the points picked together with
+the selection, so the other selected objects that hold no picked point move too. Points picked
 together with the selection still move with it after a switch to another tool that keeps them picked and back. The active tool lists them in its options
 (`tool.setOption {}` returns them as `meshPoints: [{id, index}…]`). Switching between the Mesh tool, Direct Selection,
 Shared Points, the Lasso, the Polygonal Lasso and the Eyedropper keeps them picked, and so does a Cmd/Ctrl-click with the selection

@@ -501,8 +501,9 @@ fn something_to_deselect(selection: &vectorcraft_doc::Selection) -> bool {
 }
 
 /// An arrow nudge of the window or of a tool that left it. `direction` points the way of the arrow. In
-/// Presentation Mode Left and Right step the artboard and nothing moves; with only type selected, Alt steps the
-/// type's spacing; otherwise the selection moves (Shift ×10, Ctrl/Cmd ÷10, Alt copies, `patterns_only` moves pattern fills only).
+/// Presentation Mode Left and Right step the artboard and nothing moves; with only type selected, Alt without
+/// `patterns_only` steps the type's spacing; otherwise the selection moves (Shift ×10, Ctrl/Cmd ÷10, Alt copies,
+/// `patterns_only` moves pattern fills only and copies nothing).
 /// Mixed nudges with picked mesh points use the keyboard increment unless path anchors are selected.
 pub(crate) fn nudge(app: &mut VectorcraftApp, direction: egui::Vec2, mods: Mods, patterns_only: bool) {
     if app.ui.screen_mode == 3 {
@@ -512,6 +513,7 @@ pub(crate) fn nudge(app: &mut VectorcraftApp, direction: egui::Vec2, mods: Mods,
         return;
     }
     if mods.alt
+        && !patterns_only
         && let Some(vertical) = selected_type_is_vertical(app)
     {
         let key = match (direction.x, direction.y) {
@@ -527,7 +529,8 @@ pub(crate) fn nudge(app: &mut VectorcraftApp, direction: egui::Vec2, mods: Mods,
         return;
     }
     if app.session.active().is_some_and(|d| d.selection.has_objects_or_guides()) {
-        let mut params = json!({"dx": f64::from(direction.x), "dy": f64::from(direction.y), "big": mods.shift, "fine": mods.cmd, "copy": mods.alt});
+        let copy = mods.alt && !patterns_only;
+        let mut params = json!({"dx": f64::from(direction.x), "dy": f64::from(direction.y), "big": mods.shift, "fine": mods.cmd, "copy": copy});
         let anchors = app.session.active().is_some_and(|d| !d.selection.anchors.is_empty());
         let view = app.view_info();
         // Alt copies whole objects when there are no selected anchors.
