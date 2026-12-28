@@ -885,6 +885,37 @@ pub(crate) fn plain_paint(n: &Node) -> bool {
     n.appearance.items.iter().all(|i| matches!(i.paint(), Paint::None | Paint::Solid { .. }))
 }
 
+/// Whether the type path of `n` draws symbol art when the type draws: `n` is type whose path has a
+/// visible brushed stroke, or a visible fill or stroke with a pattern that `tile` says draws symbol
+/// art. Type in perspective draws no paint of its path.
+pub(crate) fn type_path_draws_symbols(n: &Node, mut tile: impl FnMut(&str) -> bool) -> bool {
+    let NodeKind::Text(t) = &n.kind else { return false };
+    if n.extras().perspective.is_some() {
+        return false;
+    }
+    let draws = |i: &crate::AppearanceItem| {
+        if !i.visible() || i.opacity() <= 0.0 {
+            return false;
+        }
+        if let crate::AppearanceItem::Stroke(s) = i {
+            if s.width <= 0.0 || s.paint.is_none() {
+                return false;
+            }
+            if s.brush.is_some() {
+                return true;
+            }
+        }
+        if let Paint::Pattern { pattern, .. } = i.paint() { tile(pattern) } else { false }
+    };
+    t.type_path_appearance().is_some_and(|a| a.items.iter().any(draws))
+}
+
+/// Whether opacity mask `mask` draws its art. An enabled mask draws its root whatever the stored
+/// visibility of the root.
+pub(crate) fn mask_draws(mask: &crate::OpacityMask) -> bool {
+    !(mask.disabled || mask.art.is_template() || mask.art.opacity <= 0.0)
+}
+
 /// Whether drawing `n` draws the art of a symbol: `n`, a member of it (the members and sources of
 /// live objects included) or the art of an opacity mask in it is a symbol instance, type with an
 /// inline graphic, a placed document (whose art may hold instances), an object with a visible
@@ -900,31 +931,15 @@ pub(crate) fn draws_symbol_art_with(n: &Node, mut tile: impl FnMut(&str) -> bool
             NodeKind::Text(t) => t.runs.iter().any(|r| r.inline.is_some()),
             _ => false,
         };
-        if draws {
+        let brushed = n.appearance.items.iter().any(|i| matches!(i, crate::AppearanceItem::Stroke(s) if s.visible && s.brush.is_some()));
+        if draws || brushed || (draws_here && type_path_draws_symbols(n, &mut tile)) {
             return true;
         }
         let runs = match &n.kind {
             NodeKind::Text(t) => t.runs.as_slice(),
             _ => &[],
         };
-        let type_path = match &n.kind {
-            NodeKind::Text(t) if draws_here && n.extras().perspective.is_none() => t.type_path_appearance(),
-            _ => None,
-        };
-        let items = n.appearance.items.iter().filter(|i| i.visible());
-        if items.clone().any(|i| matches!(i, crate::AppearanceItem::Stroke(s) if s.brush.is_some()))
-            || type_path.is_some_and(|a| a.painted_strokes().any(|s| s.opacity > 0.0 && s.width > 0.0 && s.brush.is_some()))
-        {
-            return true;
-        }
-        let frame_items = type_path.into_iter().flat_map(|a| &a.items).filter(|i| {
-            let has_width = match i {
-                crate::AppearanceItem::Fill(_) => true,
-                crate::AppearanceItem::Stroke(s) => s.width > 0.0,
-            };
-            i.visible() && i.opacity() > 0.0 && has_width
-        });
-        let items = items.chain(frame_items).map(|i| i.paint());
+        let items = n.appearance.items.iter().filter(|i| i.visible()).map(|i| i.paint());
         for p in items.chain(runs.iter().flat_map(|r| [&r.style.fill, &r.style.stroke])) {
             if let Paint::Pattern { pattern, .. } = p
                 && tile(pattern)
@@ -934,9 +949,7 @@ pub(crate) fn draws_symbol_art_with(n: &Node, mut tile: impl FnMut(&str) -> bool
         }
         stack.extend(n.children().into_iter().flatten().map(|c| (&**c, draws_here && !c.draws_nothing())));
         if let Some(mask) = &n.extras().mask {
-            // An enabled mask draws its root regardless of stored visibility.
-            let draws_mask = draws_here && !(mask.disabled || mask.art.is_template() || mask.art.opacity <= 0.0);
-            stack.push((&mask.art, draws_mask));
+            stack.push((&mask.art, draws_here && mask_draws(mask)));
         }
     }
     false
