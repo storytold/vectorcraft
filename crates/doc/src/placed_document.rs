@@ -184,11 +184,12 @@ impl PlacedDocument {
         let prefix = shown_prefix(doc, &self.key);
         let baked = baked.map(|b| b.art.as_ref());
         let brushes = brush_names(doc, &self.key, scoped_brushes);
-        let file = FileArt { placed: self, shown_by: n, read: &read, xf, around, baked, brushes, unsliced, prefix: &prefix };
+        let file =
+            FileArt { placed: self, shown_by: n, read: &read, xf, around, baked, brushes, unsliced, prefix: &prefix, live: place.is_some(), reserve };
         if reserve.is_some_and(|charge| !charge(file.source().count_with_masks())) {
             return None;
         }
-        let mut g = place.and_then(|place| place(&file)).unwrap_or_else(|| file.placed_art(place.is_some(), reserve));
+        let mut g = place.and_then(|place| place(&file)).unwrap_or_else(|| file.placed_art());
         g.id = n.id;
         Some(g)
     }
@@ -283,6 +284,9 @@ pub struct FileArt<'a> {
     unsliced: Option<&'a UnslicedCopies>,
     /// What the names of the file's resources start with in the document showing it.
     prefix: &'a str,
+    /// The art is being placed for live evaluation and can use `reserve` to generate copies.
+    live: bool,
+    reserve: Option<&'a dyn Fn(usize) -> bool>,
 }
 
 /// Gives the art a placed document shows, placed by [`FileArt::xf`]; `None` places the file's art
@@ -347,6 +351,13 @@ impl FileArt<'_> {
         let named = || self.read.named_art(self.prefix, self.brushes);
         let mut art = self.baked.cloned().unwrap_or_else(named);
         crate::symbol_overrides::count_images_around(&mut art, self.shown_by);
+        let [x, b, c, y, _, _] = self.xf.as_coeffs();
+        if self.live && b == 0.0 && c == 0.0 && x.is_finite() && y.is_finite() && x != 0.0 && y != 0.0 && (x < 0.0 || y < 0.0 || x != y) {
+            let mut left = crate::live::MAX_GENERATED;
+            if let Some(expanded) = expanded_placed_plain_grids(&art, self.reserve, &mut left) {
+                art = expanded;
+            }
+        }
         art
     }
 
@@ -366,16 +377,8 @@ impl FileArt<'_> {
     /// in the art of its symbols scale with it: the canvas draws the file's art, symbols and masks
     /// together, under the placement. Under a placement that scales, its symbols are shown without
     /// their 9-slice guides ([`Self::show_unsliced`]).
-    fn placed_art(&self, live_evaluation: bool, reserve: Option<&dyn Fn(usize) -> bool>) -> Node {
-        let mut art = self.art();
-        let [x, b, c, y, _, _] = self.xf.as_coeffs();
-        if live_evaluation && b == 0.0 && c == 0.0 && x.is_finite() && y.is_finite() && x != 0.0 && y != 0.0 && (x < 0.0 || y < 0.0 || x != y) {
-            let mut left = crate::live::MAX_GENERATED;
-            if let Some(expanded) = expanded_placed_plain_grids(&art, reserve, &mut left) {
-                art = expanded;
-            }
-        }
-        self.place(art)
+    fn placed_art(&self) -> Node {
+        self.place(self.art())
     }
 
     /// [`Self::placed_art`] with its connectors and dimensions unlinked from the objects of the file
@@ -4566,7 +4569,9 @@ pub(crate) mod tests {
         (*rows, *cols) = (2, 2);
         let mut clipped = Node::path(NodeId(43), craft_geom::shapes::rectangle(frame), Appearance::default());
         clipped.set_clipping_path(true);
-        let children = vec![Arc::new(clipped), Arc::new(Node::new(NodeId(42), NodeKind::Repeat(grid)))];
+        let mut sibling = Node::path(NodeId(44), craft_geom::shapes::rectangle(Rect::new(10.0, 60.0, 20.0, 70.0)), Appearance::default_art());
+        sibling.appearance.effects.push(crate::Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 8}), visible: true });
+        let children = vec![Arc::new(clipped), Arc::new(Node::new(NodeId(42), NodeKind::Repeat(grid))), Arc::new(sibling)];
         let mut art = Node::new(NodeId(40), NodeKind::Group { children, clip: true });
         art.knockout = crate::Knockout::On;
         let mut host = Document::new(420.0, 260.0);
@@ -4581,20 +4586,20 @@ pub(crate) mod tests {
             placed.art_in_budget(&n, Some(&host), None, hook).unwrap()
         };
         let fallback = |_: &FileArt<'_>| None;
+        let placed_by_hook = |file: &FileArt<'_>| Some(file.place(file.art()));
         for (xf, columns) in [
             (Affine::scale_non_uniform(2.0, 1.0), [50.0, 118.0]),
             (Affine::translate((160.0, 0.0)) * Affine::scale_non_uniform(-1.0, 1.0), [113.0, 79.0]),
         ] {
             placed.xf = xf;
-            let drawn = place(&placed, Some(&fallback));
-            assert_eq!(drawn.children().unwrap()[1].knockout, crate::Knockout::Off);
-            let mut origins = Vec::new();
-            drawn.walk(&mut |n| {
-                if !n.is_clipping_path() {
-                    origins.extend(n.path_data().and_then(|p| p.bounds()).map(|b| (b.x0, b.y0)));
-                }
-            });
-            assert_eq!(origins, [(columns[0], 25.0), (columns[1], 25.0), (columns[0], 42.0), (columns[1], 42.0)]);
+            for hook in [&fallback as FileArtHook, &placed_by_hook] {
+                let drawn = place(&placed, Some(hook));
+                let grid = &drawn.children().unwrap()[1];
+                assert_eq!(grid.knockout, crate::Knockout::Off);
+                let mut origins = Vec::new();
+                grid.walk(&mut |n| origins.extend(n.path_data().and_then(|p| p.bounds()).map(|b| (b.x0, b.y0))));
+                assert_eq!(origins, [(columns[0], 25.0), (columns[1], 25.0), (columns[0], 42.0), (columns[1], 42.0)]);
+            }
         }
         assert!(matches!(place(&placed, None).children().unwrap()[1].kind, NodeKind::Repeat(_)));
     }
