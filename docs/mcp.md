@@ -15128,11 +15128,14 @@ and `layerRows`, the rows highlighted in the panel.
   the panel's menu, off by default) shows or hides an Opacity slider and number field under the Search All field, and
   switches them without `on`. It answers `{on}`, and the choice is saved with the panel's options. The control runs
   `transparency.set` with the `ids` of the highlighted rows, so a layer or group gets the opacity as a whole. A drag or a
-  typed value is one undo step, and the value the objects already have adds none. With no row highlighted it sets the
-  object whose opacity mask is edited, else the targeted or selected art, else the current layer. Rows with different
-  opacities show a dash in the field. As for the panel's other commands, a row that the search or the filter leaves
-  out stays highlighted. Locked and hidden objects are left out, and the control is dimmed when nothing else is left
-  to set. The picked points of a highlighted gradient mesh take the opacity in place of the mesh.
+  typed value is one undo step, and the value the objects already have adds none. While an opacity mask is edited with
+  none of its art highlighted, it sets the masked object, also when the `<Opacity Mask>` row is highlighted. Otherwise,
+  with no row highlighted, it sets the targeted or selected art, else the current layer. With only a ruler guide
+  selected and no row highlighted, it is dimmed. Rows with different opacities show a dash in the field. As for the
+  panel's other commands, a row that the search or the filter leaves out stays highlighted. Locked and hidden objects
+  are left out, and the control is dimmed when nothing else is left to set. When every object it sets is a gradient
+  mesh with points picked, those points take the opacity in place of the meshes. With any other object among them, the
+  meshes take it as whole objects.
 
 These Layers panel commands refuse a string, a number or another value that is not true or false with
 `` `copy` must be true or false ``, naming the key, and leave the document, the selection, the highlighted rows and
