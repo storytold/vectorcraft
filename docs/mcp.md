@@ -15780,8 +15780,8 @@ colour is taken; documents store them as `{"model": "lab", …}`. `swatch.new {c
 their Lab values and PDF export writes their Separation spaces, and the DeviceN space of an image in one of them
 alone, with a Lab alternate, and in an RGB document so is the space of a gradient, mesh or image that mixes only such
 colors (in a CMYK document it stays CMYK, in which the canvas mixes them; a spot swatch named exactly `Cyan`,
-`Magenta`, `Yellow` or `Black` prints on that process plate, and its spaces keep a CMYK alternate); with `false` art
-linked to them
+`Magenta`, `Yellow` or `Black` prints on that process plate, and its spaces keep a CMYK alternate; a PDF/X-1a
+file holds no Lab, so all of these spaces have a CMYK alternate there); with `false` art linked to them
 takes their working-CMYK equivalents and PDF uses a DeviceCMYK alternate. Without `useLab` it answers the current
 setting.
 

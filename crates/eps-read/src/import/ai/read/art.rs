@@ -486,9 +486,7 @@ impl<'a> Reader<'a> {
         if let Some(parts) = self.placed_parts.as_mut() {
             parts.keep(brought);
         }
-        for n in &mut art {
-            self.reid(n);
-        }
+        self.reid_imported(&mut art);
         for (key, blob) in read.document.images {
             self.doc.images.entry(key).or_insert(blob);
         }
