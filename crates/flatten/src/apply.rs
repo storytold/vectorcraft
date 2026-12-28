@@ -3706,7 +3706,7 @@ pub fn expand_tiles_noting(doc: &Document, o: &FlattenOptions) -> Result<Option<
     let shown = d.layers.iter().filter(|l| draws(l) && !matches!(l.kind, NodeKind::Layer { template: true, .. }));
     let layers: Vec<NodeId> = shown.map(|l| l.id).collect();
     let (mut changed, mut tiles) = (0, HashSet::new());
-    let budget = vectorcraft_doc::live::MAX_GENERATED;
+    let budget = vectorcraft_doc::live::max_generated();
     for id in layers {
         changed += on_copy(|| crate::expand::expand_transparent_image_patterns_noting(&mut d, id, keys, &colorize, budget, &mut tiles))?;
     }

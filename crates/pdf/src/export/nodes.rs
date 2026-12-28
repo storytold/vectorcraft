@@ -426,7 +426,7 @@ pub(super) fn generation_limit() -> usize {
 
 #[cfg(not(test))]
 pub(super) fn generation_limit() -> usize {
-    vectorcraft_doc::live::MAX_GENERATED
+    vectorcraft_doc::live::max_generated()
 }
 
 impl<'a> Exporter<'a> {
