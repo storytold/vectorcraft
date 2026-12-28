@@ -262,7 +262,12 @@ fn ok(app: &mut VectorcraftApp, kind: Kind, ctx: &egui::Context, result: &ParamR
     if kind == Kind::Scale {
         params = with_scale_options(app, fields, params)?;
     }
-    app.run(cmd, params)?;
+    if let Err(e) = app.run(cmd, params) {
+        if e.contains(vectorcraft_engine::OFF_DRAWING_AREA_ERR) {
+            super::confirm::tell_over(app, result.id, &e, "");
+        }
+        return Err(e);
+    }
     if kind == Kind::Move {
         // Move's Transform Patterns stays as confirmed: it is the preference it starts from.
         let patterns = transform_patterns(app, fields);

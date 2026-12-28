@@ -406,12 +406,14 @@ pub fn isolation_bar(app: &mut VectorcraftApp, ui: &mut Ui, area: egui::Rect) {
         tl!("Exit Isolation Mode")
     };
     let mask_editing = st.doc.mask_edit.is_some();
+    let pattern_tile_isolated = st.doc.pattern_edit.as_ref().is_some_and(|e| e.layer == iso);
+    let hide_dim = mask_editing || pattern_tile_isolated;
     let entries: Vec<Entry<usize>> = crumbs.iter().enumerate().map(|(i, (_, _, name))| Entry::new(i, name.clone())).collect();
     let mut nav: Option<(&str, serde_json::Value)> = None;
     let mut pattern_cmd: Option<&str> = None;
     let dim_now = app.ui.isolation_dim_drag.unwrap_or(app.session.prefs.isolation_dim_opacity).clamp(0.0, 100.0);
     let mut dim_update: Option<(f64, bool)> = None;
-    let mut dim_dragging = false;
+    let mut dim_canceled = false;
     let mut dim_interacted = false;
     // A child of `ui` that allocates nothing in it, so the bar takes no layout space from the canvas.
     let mut bar_ui = ui.new_child(egui::UiBuilder::new().max_rect(area));
@@ -439,7 +441,7 @@ pub fn isolation_bar(app: &mut VectorcraftApp, ui: &mut Ui, area: egui::Rect) {
                 }
             });
             Row::new().wrap(false).align(RowAlign::Center).show(ui, |ui, _| {
-                if !mask_editing {
+                if !hide_dim {
                     let dim_row = Field::new(tl!("Dim others")).side(SideLabel::new()).show(ui, |ui, _| {
                         Row::new().wrap(false).align(RowAlign::Center).show(ui, |ui, _| {
                             let slid = Slider::new(Bind::given(dim_now), 0.0..=100.0)
@@ -451,15 +453,14 @@ pub fn isolation_bar(app: &mut VectorcraftApp, ui: &mut Ui, area: egui::Rect) {
                             if let Some(x) = slid.events.committed() {
                                 dim_update = Some((x.clamp(0.0, 100.0), true));
                                 dim_interacted = true;
-                            } else if let Some(x) = slid.events.value() {
-                                dim_update = Some((x.clamp(0.0, 100.0), false));
-                                dim_interacted = true;
                             } else if let Some(x) = slid.events.landed() {
                                 dim_update = Some((x.clamp(0.0, 100.0), true));
                                 dim_interacted = true;
-                            }
-                            if slid.response.dragged() {
-                                dim_dragging = true;
+                            } else if let Some(x) = slid.events.value() {
+                                dim_update = Some((x.clamp(0.0, 100.0), false));
+                                dim_interacted = true;
+                            } else if slid.events.iter().any(|e| matches!(e, craft::behavior::EditEvent::Cancel { .. })) {
+                                dim_canceled = true;
                             }
                             if slid.response.clicked() || slid.response.dragged() || slid.response.hovered() {
                                 dim_interacted = true;
@@ -495,7 +496,7 @@ pub fn isolation_bar(app: &mut VectorcraftApp, ui: &mut Ui, area: egui::Rect) {
             });
         });
     });
-    if mask_editing {
+    if hide_dim || dim_canceled {
         app.ui.isolation_dim_drag = None;
     } else if let Some((val, save)) = dim_update {
         if save {
@@ -505,8 +506,6 @@ pub fn isolation_bar(app: &mut VectorcraftApp, ui: &mut Ui, area: egui::Rect) {
         } else {
             app.ui.isolation_dim_drag = Some(val);
         }
-    } else if !dim_dragging {
-        app.ui.isolation_dim_drag = None;
     }
     // A click on the background leaves isolation mode altogether, symbol editing mode included.
     // While a pattern is edited it does nothing: Save a Copy, Done and Cancel end pattern editing.
@@ -650,5 +649,24 @@ mod tests {
         panel.frame();
         assert!(!panel.shows_role("Dim others", Role::SLIDER), "hidden during opacity mask editing");
         assert!(!panel.shows_role("Dim others", Role::SPIN_BUTTON), "hidden during opacity mask editing");
+    }
+
+    #[test]
+    fn dim_others_wheel_keeps_preview_between_frames_until_commit() {
+        let mut panel = Panel::new(isolated_app(), draw_bar);
+        panel.room(vec2(1200.0, 600.0));
+        panel.frame();
+
+        panel.click_role("Dim others", Role::SLIDER);
+        panel.app().prefs_changed = false;
+        let saved_before = panel.app().session.prefs.isolation_dim_opacity;
+
+        let slider = panel.rect_role("Dim others", Role::SLIDER);
+        panel.scroll_at(slider.center(), 40.0);
+        let preview = panel.app().ui.isolation_dim_drag;
+        assert!(preview.is_some(), "wheel turn opens drag preview instead of committing immediately");
+        panel.frame();
+        assert_eq!(panel.app().ui.isolation_dim_drag, preview, "idle frame must not clear pending wheel preview");
+        assert!((panel.app().session.prefs.isolation_dim_opacity - saved_before).abs() < 1e-6, "wheel preview stays out of prefs until commit");
     }
 }

@@ -9332,7 +9332,9 @@ the document's (global rulers) or that artboard's (artboard rulers, kept relativ
 undoable. Show Video Rulers shows the rulers and has them count the active artboard in video pixels from its top-left
 corner, whatever the ruler origin: a pixel is as many points wide as the artboard's `videoRulerPixelAspectRatio`
 (`artboard.setProps`) and one point tall, so a 720 × 480 pt artboard at 0.9 reads 800 × 480. Hide Video Rulers puts the
-rulers back in the General unit from the ruler origin; they stay shown. It returns whether video rulers show.
+rulers back in the General unit from the ruler origin; they stay shown. While video rulers are on, a horizontal or
+vertical ruler guide dragged with Shift in the window, new or moved, lands on the ticks they show. It returns whether
+video rulers show.
 
 ## Clipping masks
 
@@ -15242,7 +15244,9 @@ and `layerRows`, the rows highlighted in the panel.
   Preview All Layers when the others are in Outline already), `layer.lockOthers` / `layer.unlockAll` (Alt-clicking an eye or a lock
   runs Hide or Lock Others for the row's layer, or Show or Unlock All when the others already are; in isolation mode
   the panel's menu and row menu turn these pairs off, and the Alt-clicks change nothing), `layer.pasteRemembersLayers`,
-  `object.isolate {id?}` (a group, a layer or a single object, by default the first selected object; not type, not a
+  `object.isolate {id?}` (a group, a layer or a single object, by default the first selected object; with nothing
+  selected, the active layer when the isolateActiveLayerWhenNothingSelected preference is on, the document has more
+  than one layer and no isolation mode is active; not type, not a
   ruler guide, not a hidden or locked object or one in a hidden or locked group or layer, not a guide path while Lock Guides is on, and
   while a symbol is edited only the editing layer or art on it) / `object.exitIsolation {all?}`. With a sublayer
   isolated, `object.exitIsolation` isolates its parent layer and selects the sublayer, so repeated calls go up one
@@ -19075,6 +19079,12 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   without an extra dimming layer). In Preview mode, when `showClippedArtInIsolation` is on, the clipped-art overlay
   outside the clipping paths also follows this setting (Outline mode draws isolated clip-group members without clipping
   and does not apply the clipped-art overlay).
+- `isolateActiveLayerWhenNothingSelected` (General › Enter Isolation Mode Isolates the Active Layer When Nothing Is
+  Selected, off by default): on, `object.isolate` with no `id` and nothing selected isolates the active layer, when
+  the document has more than one top-level layer and no isolation mode is active; an explicit `id` or a selection
+  always wins, and a guide- or slice-only selection still counts as a selection. Off, the call fails when nothing is
+  selected, as before. Entering isolation mode on a layer through `object.isolate` shows a toast in the app:
+  `Layer [name] entered isolation mode.`
 - `ungroupKeepsClippingMasks` (General › Ungroup Keeps Clipping Masks, off by default): the default of the
   `includeClipGroups` param of `object.ungroup` (Object › Ungroup, Cmd/Ctrl+Shift+G), inverted. Ungroup acts only on the
   outermost selected objects: an object selected inside a selected group is not taken apart on its own. When Ungroup
