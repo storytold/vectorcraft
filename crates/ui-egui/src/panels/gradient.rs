@@ -1835,13 +1835,10 @@ fn host_fields(app: &mut VectorcraftApp, ui: &mut Ui, g: &Gradient, is_grad: boo
                 None => s.color.to_hex().to_uppercase(),
             };
             Text::new(caption).shade(Shade::Muted).show(ui);
-            let armed = app.session.tool_id() == "eyedropper";
+            let armed = app.session.tool_id() == "eyedropper" && app.session.tool_options()["stop"].is_string();
             let dropper = DropperButton::new(tl!("Eyedropper: click the art to sample the stop's colour"), Bind::given(armed)).show(ui);
             if dropper.request.is_some() {
-                if app.session.selected_stop() != Some(i) {
-                    select_stop(app, Some(i));
-                }
-                stop_eyedropper(app);
+                sample_stop(app, i);
             }
         });
     }
@@ -2429,18 +2426,37 @@ fn stops_editor(app: &mut VectorcraftApp, ui: &mut Ui, g: &GradientPaint, is_gra
 /// selected stop, then hands back to the current tool (or, while a pick is already armed, to the
 /// tool that armed it).
 pub(crate) fn stop_eyedropper(app: &mut VectorcraftApp) {
-    gradient_eyedropper(app, "stop");
+    arm_eyedropper(app, "stop", None);
 }
 
+/// Selects the displayed stop if needed before arming its eyedropper.
+pub(super) fn sample_stop(app: &mut VectorcraftApp, index: usize) {
+    let select = (app.session.selected_stop() != Some(index)).then(|| ("gradient.selectStop", json!({ "index": index })));
+    arm_eyedropper(app, "stop", select);
+}
+
+/// The freeform point's eyedropper: the Eyedropper tool samples the next colour clicked on the
+/// art into the selected point, then hands back to the current tool (or, while a pick is already
+/// armed, to the tool that armed it).
 pub(crate) fn point_eyedropper(app: &mut VectorcraftApp) {
-    gradient_eyedropper(app, "freeformPoint");
+    arm_eyedropper(app, "freeformPoint", None);
 }
 
-fn gradient_eyedropper(app: &mut VectorcraftApp, option: &str) {
+/// Runs the target selection command if given, then chooses the Eyedropper for one pick and sets its `option`
+/// to the tool to return to. If either step fails, the status line shows the error and no option is set.
+pub(super) fn arm_eyedropper(app: &mut VectorcraftApp, option: &str, select: Option<(&str, Value)>) {
+    if let Some((cmd, params)) = select
+        && let Err(error) = app.run(cmd, params)
+    {
+        app.status(error);
+        return;
+    }
     let tool = app.session.tool_id();
     let back = (tool == "eyedropper").then(|| app.session.tool_returns_to()).flatten().unwrap_or_else(|| tool.to_string());
-    app.select_tool("eyedropper");
-    app.session.set_tool_option(option, &json!(back));
+    match app.try_select_tool("eyedropper") {
+        Ok(()) => app.session.set_tool_option(option, &json!(back)),
+        Err(error) => app.status(error),
+    }
 }
 
 /// Open the stop popover for stop `i`, which it selects, under `opener`, the screen rect of the control that opened it.

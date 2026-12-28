@@ -4653,7 +4653,7 @@ fn effects_weight(effects: &[crate::Effect]) -> usize {
 }
 
 /// The appearance rows and their owned lists copied or interpolated for each member pair.
-fn appearance_weight(a: &Appearance) -> usize {
+pub(crate) fn appearance_weight(a: &Appearance) -> usize {
     a.items
         .iter()
         .map(|item| {
@@ -4685,7 +4685,7 @@ fn appearance_weight(a: &Appearance) -> usize {
 /// a live object such as a blend, an envelope or a repeat is never shared. Members that copy mask
 /// art are also excluded from sharing when masked. Mask art is counted by `weight`. Text wrap
 /// has fixed-size options, and mesh ink sources and mounted artwork are shared by Arc.
-fn extras_weight(e: &NodeExtras) -> usize {
+pub(crate) fn extras_weight(e: &NodeExtras) -> usize {
     let anchors = |p: &PathData| p.subpaths.iter().map(|s| s.anchors.len()).fold(p.subpaths.len(), usize::saturating_add);
     let overrides = e
         .symbol_overrides
@@ -4778,8 +4778,19 @@ fn link_weight(link: &crate::LinkInfo) -> usize {
 /// runs and bytes, including member and opacity mask art, text frames and wrap paths, blend spines
 /// and envelope geometry.
 fn weight(n: &Node) -> usize {
+    let mask = n.extras().mask.as_ref().map_or(0, |m| weight(&m.art));
+    let own = kind_weight(&n.kind)
+        .saturating_add(appearance_weight(&n.appearance))
+        .saturating_add(extras_weight(n.extras()))
+        .saturating_add(n.name.as_ref().map_or(0, String::len))
+        .saturating_add(1);
+    n.children().into_iter().flatten().map(|c| weight(c)).fold(own.saturating_add(mask), usize::saturating_add)
+}
+
+/// The variable-length data of an object of kind `kind`, without its members.
+pub(crate) fn kind_weight(kind: &NodeKind) -> usize {
     let anchors = |p: &PathData| p.subpaths.iter().map(|s| s.anchors.len()).fold(p.subpaths.len(), usize::saturating_add);
-    let own = match &n.kind {
+    match kind {
         NodeKind::Path { path, live, .. } => anchors(path).saturating_add(live.as_deref().map_or(0, |live| match live {
             LiveShape::Polygon { radii, kinds, .. } | LiveShape::Star { radii, kinds, .. } => radii.len().saturating_add(kinds.len()),
             LiveShape::Path { base, radii, kinds, .. } => anchors(base).saturating_add(radii.len()).saturating_add(kinds.len()),
@@ -4842,15 +4853,7 @@ fn weight(n: &Node) -> usize {
             crate::EnvelopeKind::Warp { style, .. } => style.len(),
         },
         _ => 0,
-    };
-    let mask = n.extras().mask.as_ref().map_or(0, |m| weight(&m.art));
-    let own = own
-        .saturating_add(mask)
-        .saturating_add(appearance_weight(&n.appearance))
-        .saturating_add(extras_weight(n.extras()))
-        .saturating_add(n.name.as_ref().map_or(0, String::len))
-        .saturating_add(1);
-    n.children().into_iter().flatten().map(|c| weight(c)).fold(own, usize::saturating_add)
+    }
 }
 
 /// The pairs a path makes with `n` when it stands in for a group ([`stands_in_for_group`]): one

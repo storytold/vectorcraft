@@ -1083,8 +1083,8 @@ impl PathShapes {
     /// [`Self::enter`] when `n` is a group or layer that takes the shapes of its members: one with a
     /// Pathfinder effect, a compound shape, or one with a fill or stroke of its own. In a compound shape
     /// or a group with a Pathfinder effect, the copies of the raised members of an Intertwine are
-    /// marked: they add no shapes to the operation, and are still drawn with the members where the
-    /// operation leaves them as they are.
+    /// marked: they add no shapes to the operation, only where members are raised, and are still drawn
+    /// with the members where the operation leaves them as they are.
     fn for_members_of(n: &Node) -> Option<(Self, Option<MarkRaised>)> {
         let pathfinder = crate::group::has_pathfinder(n);
         (pathfinder || crate::group::has_own_paint(n)).then(|| (Self::enter(), pathfinder.then(MarkRaised::enter)))
@@ -3656,6 +3656,11 @@ pub(crate) struct SymbolNodes {
     drawn_instances: bool,
     /// Is the art that the hook gives now for an envelope to map ([`Self::in_envelope`])?
     in_envelope: Cell<bool>,
+    /// The steps taken to compare raised copies with their members
+    /// ([`vectorcraft_doc::intertwine::raised_runs`]).
+    pub(crate) compared: Cell<usize>,
+    /// The objects and anchors of the art given to raised copies ([`Self::charge_copies`]).
+    copied: Cell<u64>,
     /// Is the art evaluated now for the paths in it alone ([`Self::for_leaves`])?
     for_leaves: Cell<bool>,
 }
@@ -3691,12 +3696,20 @@ impl SymbolNodes {
     }
 
     /// Run `f`, which evaluates art outside the region and the envelope that this count is used in now
-    /// with an outline hook of its own, on the same count.
+    /// with an outline hook of its own, on the same counts.
     fn apart<T>(&self, f: impl FnOnce(&Self) -> T) -> T {
-        let inner = Self { count: self.count.clone(), measured: self.measured.clone(), ..Self::default() };
+        let inner = Self {
+            count: self.count.clone(),
+            measured: self.measured.clone(),
+            compared: self.compared.clone(),
+            copied: self.copied.clone(),
+            ..Self::default()
+        };
         let out = f(&inner);
         self.count.set(inner.count.get());
         self.measured.set(inner.measured.get());
+        self.compared.set(inner.compared.get());
+        self.copied.set(inner.copied.get());
         out
     }
 
@@ -3782,6 +3795,23 @@ impl SymbolNodes {
         let fits = total <= SYMBOL_ART_MAX_NODES;
         self.count.set(if fits { total } else { u64::MAX });
         fits
+    }
+
+    /// Count `size` objects and anchors of art that raised copies are given, which later passes copy for
+    /// each of them: `false` once they would pass [`SYMBOL_ART_MAX_NODES`], and from then on. They have a
+    /// count of their own, so that the operation still runs without the raised areas past it.
+    pub(crate) fn charge_copies(&self, size: u64) -> bool {
+        let total = self.copied.get().saturating_add(size);
+        let fits = total <= SYMBOL_ART_MAX_NODES;
+        self.copied.set(if fits { total } else { u64::MAX });
+        fits
+    }
+
+    /// Has comparing raised copies with their members, or giving them art, passed its limit? Both counts
+    /// go on when the count of symbol art starts again or goes back ([`Self::restart_with`],
+    /// [`Self::restore`]), as they stand for work that has been done.
+    pub(crate) fn refused_copies(&self) -> bool {
+        self.compared.get() == usize::MAX || self.copied.get() == u64::MAX
     }
 
     /// Has some symbol art been left out for passing [`SYMBOL_ART_MAX_NODES`]?
@@ -14348,6 +14378,22 @@ mod inline_member_tests {
 #[cfg(test)]
 mod copy_measure_tests {
     use super::*;
+
+    /// Art evaluated apart goes on with the steps taken to compare raised copies and with the size of the
+    /// art given to them, and what it adds or refuses holds after it.
+    #[test]
+    fn art_evaluated_apart_shares_the_limits_on_raised_copies() {
+        let nodes = SymbolNodes::default();
+        nodes.compared.set(5);
+        assert!(nodes.charge_copies(SYMBOL_ART_MAX_NODES - 1));
+        nodes.apart(|inner| {
+            assert_eq!(inner.compared.replace(7), 5);
+            assert!(inner.charge_copies(1));
+        });
+        assert_eq!((nodes.compared.get(), nodes.copied.get(), nodes.refused_copies()), (7, SYMBOL_ART_MAX_NODES, false));
+        assert!(!nodes.apart(|inner| inner.charge_copies(1)));
+        assert!(nodes.refused_copies());
+    }
 
     /// The symbol art made to count the anchors of a blend's steps stays within one limit for all of
     /// them, and blends whose steps fit are drawn as they are without a limit on copies.

@@ -24,18 +24,19 @@
 //! effects (one combined shadow) apply to the composite and stay for the renderer and exporters.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::ops::Range;
 use std::sync::Arc;
 
 use craft_geom::{FillRule, PathData, Rect};
 use craft_pathops::{self as po, PathfinderOp};
 use serde_json::Value;
 use vectorcraft_doc::color::{BlendMode, Color, Paint};
-use vectorcraft_doc::intertwine::{MarkRaised, without_raised_copies};
+use vectorcraft_doc::intertwine::{MarkRaised, tier_areas, without_raised_copies};
 use vectorcraft_doc::live::{RepeaterCharges, generation_refusals, without_second_charge};
 use vectorcraft_doc::open_fills::{self, CLOSED_PARTS};
-use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, Node, NodeId, NodeKind, ShapeMode, StrokeLayer};
+use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, Node, NodeId, NodeKind, ShapeMode, StrokeLayer, WovenPart};
 use vectorcraft_three_d::{spend_geometry_work, spend_union_work};
 
 use crate::member_images::without_places;
@@ -281,7 +282,8 @@ fn leaves(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &S
 
 /// [`leaves`]. With `paint`, the operands of a Pathfinder effect: the fills and strokes of the groups
 /// and layers take part too ([`add_own_paint`]), and the clip groups and clipping layers as what they
-/// show when the operation takes them so ([`OwnPaint::for_op`]).
+/// show when the operation takes them so ([`OwnPaint::for_op`]). `paint` then also gets the areas where
+/// members of an Intertwine are raised over each other ([`OwnPaint::weave`]).
 fn operand_leaves(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &SymbolNodes, paint: Option<&OwnPaint>, out: &mut Vec<Node>) {
     let _operand = OperandArt::enter();
     let _shapes = crate::TypeOnOnePath::enter();
@@ -289,6 +291,68 @@ fn operand_leaves(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, n
     let around = n.extras().inside_symbols.as_deref().unwrap_or_default();
     let _marks = MarkRaised::enter();
     nodes.for_leaves(|| in_symbols(around, || leaves_inside(doc, n, hook, nodes, paint, out)));
+}
+
+/// The [`operand_leaves`] of each of `members`, objects of one group, layer or Intertwine, and how many
+/// each of them has. The marked copies of raised members among them, which add no shapes, give `paint` the
+/// areas where those members are raised.
+fn leaves_of_each(
+    doc: Option<&Document>,
+    members: &[Arc<Node>],
+    hook: Option<OutlineHook>,
+    nodes: &SymbolNodes,
+    paint: Option<&OwnPaint>,
+    out: &mut Vec<Node>,
+) -> Vec<usize> {
+    let first = out.len();
+    let mut counts = Vec::with_capacity(members.len());
+    for c in members {
+        let at = out.len();
+        operand_leaves(doc, c, hook, nodes, paint, out);
+        counts.push(out.len() - at);
+    }
+    raise_members(paint, members.iter(), &counts, nodes, &mut out[first..]);
+    counts
+}
+
+/// [`OwnPaint::raise_copies`] with `paint`, for `members` whose shapes in `out` are as many as `counts`
+/// says, one member after the other.
+fn raise_members<'a>(
+    paint: Option<&OwnPaint>,
+    members: impl Iterator<Item = &'a Arc<Node>>,
+    counts: &[usize],
+    nodes: &SymbolNodes,
+    out: &mut [Node],
+) {
+    if let Some(paint) = paint {
+        paint.raise_copies(members, &mut parts_of(out, counts), nodes);
+    }
+}
+
+/// `out` as slices of as many shapes as `counts` says, one after the other.
+fn parts_of<'a>(mut out: &'a mut [Node], counts: &[usize]) -> Vec<&'a mut [Node]> {
+    counts.iter().map(|&count| out.split_off_mut(..count).unwrap_or_default()).collect()
+}
+
+/// The leaves of the `children` of an Intertwine without geometry effects ([`reshaped_art`]): its members
+/// in their stacking order. The areas where it raises one over another change none of their shapes, only
+/// which is in front.
+fn intertwine_leaves(
+    doc: Option<&Document>,
+    children: &[Arc<Node>],
+    hook: Option<OutlineHook>,
+    nodes: &SymbolNodes,
+    paint: Option<&OwnPaint>,
+    out: &mut Vec<Node>,
+) {
+    let first = out.len();
+    let counts = leaves_of_each(doc, children, hook, nodes, paint, out);
+    let Some(paint) = paint else { return };
+    let shown = children.iter().enumerate().filter(|(_, c)| c.visible);
+    let mut areas: Vec<_> = shown.flat_map(|(i, c)| tier_areas(c).map(move |(tier, area)| (tier, i, area))).collect();
+    areas.sort_by_key(|(tier, i, _)| (*tier, *i));
+    let raised = areas.into_iter().map(|(_, part, area)| po::Raised { part, area: area.clone(), rule: FillRule::NonZero });
+    paint.weave(&mut parts_of(&mut out[first..], &counts), raised.collect());
 }
 
 /// Give the leaves of group or layer `n`, those of `out` from `first` on, the fills and strokes of `n`
@@ -363,9 +427,7 @@ fn leaves_inside(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, no
         // what it shows as a clip group is.
         NodeKind::Group { children, .. } if is_instance_art && !(n.clips() && paint.is_some_and(|p| p.shown)) => {
             let first = out.len();
-            for c in children {
-                operand_leaves(doc, c, hook, nodes, paint, out);
-            }
+            leaves_of_each(doc, children, hook, nodes, paint, out);
             stack_own_paint(doc, n, first, nodes, paint, out);
             for l in out.iter_mut().skip(first) {
                 within(l, n);
@@ -414,13 +476,16 @@ fn leaves_inside(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, no
                 // The parts of a painted clipping type beside its clip group are of the clipping path too.
                 let beside = shown.and_then(|p| Some((p, crate::reshape::painted_clip_inner(n)?.clipping_path()?.id)));
                 // The original shapes of a Shaper group are not drawn, so they take no part.
+                let mut counts = vec![];
                 for c in art_members(n) {
                     let at = out.len();
                     operand_leaves(doc, c, hook, nodes, paint, out);
                     if let Some((p, _)) = beside.filter(|(_, clip)| *clip == c.id) {
                         p.retain_from(at, out, |_, l| clipped::is_filled(l));
                     }
+                    counts.push(out.len() - at);
                 }
+                raise_members(paint, art_members(n), &counts, nodes, &mut out[first..]);
                 // The art of a path or compound shape in a group with an effect, which its own effects
                 // left no path in. An instance's art has the marks of the objects in it. In type's art it
                 // stays one of the type's shapes.
@@ -440,14 +505,10 @@ fn leaves_inside(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, no
                 }
             }
         },
-        // An Intertwine without geometry effects ([`reshaped_art`]) takes part as its members in their
-        // stacking order, drawn inside its opacity and blend mode. The areas where it raises one over
-        // another change none of their shapes.
+        // The members of an Intertwine are drawn inside its opacity and blend mode.
         NodeKind::Intertwine { children } => {
             let first = out.len();
-            for c in children {
-                operand_leaves(doc, c, hook, nodes, paint, out);
-            }
+            intertwine_leaves(doc, children, hook, nodes, paint, out);
             for l in out.iter_mut().skip(first) {
                 within(l, n);
             }
@@ -517,13 +578,32 @@ struct OwnPaint {
     order: Cell<Vec<usize>>,
     /// The largest place given so far.
     last: Cell<usize>,
+    /// The areas where members of an Intertwine are raised over each other, back to front, for each group
+    /// of members that pass over each other: one inside a member of another group comes before that group.
+    /// The leaves say which of these members they are part of ([`WovenPart::weave`]), so the leaves that
+    /// the operation adds, takes out or stacks in another order change nothing here.
+    raised: RefCell<Vec<Vec<po::Raised>>>,
+    /// Have the areas of some marked copies been left out of `raised` for a limit
+    /// ([`SymbolNodes::refused_copies`])?
+    unraised: Cell<bool>,
+    /// The segments of the areas of marked copies so far. Past [`PATHFINDER_MAX_SEGMENTS`] no operation
+    /// takes them.
+    area_segments: Cell<usize>,
+    /// Does the operation give the same whichever member is in front ([`paints_by_order`])?
+    unordered: bool,
 }
 
 impl OwnPaint {
     /// For the operands of `op`. The shape modes take the members of a clip group whole. The other
     /// operations keep the pieces of each member apart, and take what the clip group shows.
     fn for_op(op: PathfinderOp) -> Self {
-        OwnPaint { shown: !is_shape_mode(op), lines: op == PathfinderOp::Divide, crops: op == PathfinderOp::Crop, ..Default::default() }
+        OwnPaint {
+            shown: !is_shape_mode(op),
+            lines: op == PathfinderOp::Divide,
+            crops: op == PathfinderOp::Crop,
+            unordered: !paints_by_order(op),
+            ..Default::default()
+        }
     }
 
     /// The region of the clip group in front of `leaves`, those of one member with their places `order`
@@ -563,6 +643,82 @@ impl OwnPaint {
         }
         self.order.set(order);
     }
+
+    /// Mark the leaves of members that pass over each other, those of each member in one of `parts`, unless
+    /// nothing is `raised`. The part of a raised area is the index of its member in `parts`.
+    fn weave(&self, parts: &mut [&mut [Node]], raised: Vec<po::Raised>) {
+        if raised.is_empty() {
+            return;
+        }
+        let mut weaves = self.raised.borrow_mut();
+        let weave = weaves.len();
+        for (part, leaves) in parts.iter_mut().enumerate() {
+            for l in leaves.iter_mut() {
+                l.extras_mut().woven.push(WovenPart { weave, part, level: 0 });
+            }
+        }
+        weaves.push(raised);
+    }
+
+    /// Add the areas where the marked copies among `members` raise some of them, whose leaves are in
+    /// `parts`. The search for the member of each copy counts in `nodes`. Once `nodes` refuses some copies,
+    /// none of `members` is raised: without some of the copies, a member could be raised over one that is
+    /// raised higher. No more areas are made once those of the copies are more than an operation takes
+    /// ([`Self::area_segments`]), nor for one that [has no use](Self::unordered) for them.
+    fn raise_copies<'a>(&self, members: impl Iterator<Item = &'a Arc<Node>>, parts: &mut [&mut [Node]], nodes: &SymbolNodes) {
+        if self.unordered {
+            return;
+        }
+        let members: Vec<Arc<Node>> = members.cloned().collect();
+        if !members.iter().any(|c| c.visible && c.extras().raised_copy) {
+            return;
+        }
+        let runs = vectorcraft_doc::intertwine::raised_runs(&members, &nodes.compared);
+        if nodes.refused_copies() {
+            self.unraised.set(true);
+            return;
+        }
+        for run in runs {
+            let first = run.members.start;
+            let parts = parts.get_mut(run.members).unwrap_or_default();
+            // A member with no other one to pass over needs no areas.
+            if parts.iter().filter(|leaves| !leaves.is_empty()).count() < 2 {
+                continue;
+            }
+            let mut raised = vec![];
+            for (copy, member) in run.copies {
+                if self.area_segments.get() > PATHFINDER_MAX_SEGMENTS {
+                    return;
+                }
+                let area = members.get(copy).and_then(|c| clipped_area(c.clipping_path()?));
+                if let Some((area, rule)) = area {
+                    let segments = area.subpaths.iter().map(|sp| sp.segment_count()).sum::<usize>();
+                    self.area_segments.set(self.area_segments.get() + segments);
+                    raised.push(po::Raised { part: member - first, area, rule });
+                }
+            }
+            self.weave(parts, raised);
+        }
+    }
+
+    /// The areas where members are raised, for an operation that uses them. It is reported as incomplete
+    /// when some are missing, and gets none when those of the copies are too many ([`Self::area_segments`]).
+    fn take_raised(&self) -> Vec<Vec<po::Raised>> {
+        let too_many = self.area_segments.get() > PATHFINDER_MAX_SEGMENTS;
+        if self.unraised.get() || too_many {
+            crate::note_incomplete_effect();
+        }
+        if too_many { vec![] } else { self.raised.take() }
+    }
+}
+
+/// The area that `clip`, the clipping path of a marked copy, shows of it. An edit can have given that path
+/// effects, which reshape the area as on the canvas ([`crate::clip::clip_outline`]).
+fn clipped_area(clip: &Node) -> Option<(PathData, FillRule)> {
+    if clip.appearance.effects.is_empty() && clip.appearance.items.is_empty() {
+        return geometry(clip);
+    }
+    crate::clip::clip_outline(clip).map(|(path, rule)| (PathData::from_bezpath(&path), rule))
 }
 
 /// Is `op` one of the shape modes, which make one shape of each member and one result of them all?
@@ -760,7 +916,22 @@ fn add_own_paint(doc: Option<&Document>, n: &Node, members: Vec<(usize, Node)>, 
         }
     }
     stack.sort_by_key(|s| s.place);
+    split_levels(stack.iter_mut().map(|s| (s.place, &mut s.shape)));
     stack.into_iter().map(|s| (s.order, s.shape)).collect()
+}
+
+/// Note in `leaves`, each with its place in the stack of [`add_own_paint`], that the members of an
+/// Intertwine in the group pass over each other only among the leaves with the same place
+/// ([`WovenPart::level`]): one that nothing paints does not hide the fill of another where it is raised.
+fn split_levels<'a>(leaves: impl Iterator<Item = (Option<(bool, u8)>, &'a mut Node)>) {
+    let mut woven: Vec<_> = leaves.filter(|(_, l)| !l.extras().woven.is_empty()).collect();
+    let places: BTreeSet<_> = woven.iter().flat_map(|(place, l)| l.extras().woven.iter().map(|w| (*place, w.level))).collect();
+    let levels: HashMap<_, usize> = places.into_iter().zip(0..).collect();
+    for (place, l) in &mut woven {
+        for w in &mut l.extras_mut().woven {
+            w.level = levels.get(&(*place, w.level)).copied().unwrap_or_default();
+        }
+    }
 }
 
 /// `art`, the art given for `n`, marked as that of a symbol instance when `n` is one
@@ -891,7 +1062,8 @@ pub(crate) fn instance_on_plane(doc: Option<&Document>, n: &Node, hook: OutlineH
 /// after the ones of the group or instance around them. Each is drawn inside the art of the symbols
 /// that it names ([`vectorcraft_doc::NodeExtras::inside_symbols`]), and one without art draws nothing.
 /// A group or layer with geometry effects that holds one is reshaped by them first. Those in a
-/// clipping path stay: they add nothing to the region, which their art would widen.
+/// clipping path stay: they add nothing to the region, which their art would widen. The marked copies of
+/// raised members that hold such an instance take the art of their members ([`share_drawn_art`]).
 fn draw_left_instances(doc: Option<&Document>, n: &mut Node, hook: OutlineHook, nodes: &SymbolNodes) {
     fn holds_left(n: &Node) -> bool {
         let clip = n.clipping_path_index();
@@ -902,7 +1074,17 @@ fn draw_left_instances(doc: Option<&Document>, n: &mut Node, hook: OutlineHook, 
         return;
     }
     let clip = n.clipping_path_index();
-    for (_, c) in n.children_mut().into_iter().flatten().enumerate().filter(|(i, c)| Some(*i) != clip && c.visible) {
+    let members = n.children().map(Vec::as_slice).unwrap_or_default();
+    let is_left = |c: &Arc<Node>| !c.extras().raised_copy && (crate::reshape::has_instance_geometry(c) || holds_left(c));
+    let left: Vec<bool> = members.iter().enumerate().map(|(i, c)| Some(i) != clip && is_left(c)).collect();
+    let mut copies = vec![];
+    // Art without such an instance leaves the count of comparisons to `OwnPaint::raise_copies`.
+    if left.contains(&true) {
+        let runs = vectorcraft_doc::intertwine::raised_runs(members, &nodes.compared);
+        copies.extend(runs.into_iter().flat_map(|r| r.copies).filter(|&(_, member)| left.get(member) == Some(&true)));
+    }
+    let drawn = |(i, c): &(usize, &mut Arc<Node>)| Some(*i) != clip && c.visible && !c.extras().raised_copy;
+    for (_, c) in n.children_mut().into_iter().flatten().enumerate().filter(drawn) {
         if is_container(c)
             && !c.is_compound_shape()
             && !crate::reshape::geometry_effects(c).is_empty()
@@ -923,6 +1105,40 @@ fn draw_left_instances(doc: Option<&Document>, n: &mut Node, hook: OutlineHook, 
             draw_left_instances(doc, Arc::make_mut(c), hook, nodes);
         }
     }
+    share_drawn_art(n, &copies, nodes);
+}
+
+/// Give each of `copies`, the place of a marked copy among the members of `n` and that of its member, the
+/// art drawn for the member. That art counts once in `nodes` as symbol art, and for each copy in
+/// [`SymbolNodes::charge_copies`], as the transparency and the effects around it change every copy apart.
+/// When that has no room, these copies keep the art they have, and [`OwnPaint::raise_copies`] raises
+/// nothing.
+fn share_drawn_art(n: &mut Node, copies: &[(usize, usize)], nodes: &SymbolNodes) {
+    if copies.is_empty() {
+        return;
+    }
+    let Some(children) = n.children_mut() else { return };
+    let mut sizes = HashMap::new();
+    let mut size_of = |member: usize| *sizes.entry(member).or_insert_with(|| children.get(member).map_or(0, |m| objects_and_anchors(m)));
+    let size = copies.iter().fold(0u64, |total, &(_, member)| total.saturating_add(size_of(member)));
+    if !nodes.charge_copies(size) {
+        return;
+    }
+    for &(copy, member) in copies {
+        let Some(drawn) = children.get(member).cloned() else { continue };
+        if let Some(art) = children.get_mut(copy).and_then(|c| Arc::make_mut(c).children_mut()?.get_mut(1)) {
+            *art = drawn;
+        }
+    }
+}
+
+/// The objects and the path anchors that `n` holds, opacity masks included.
+fn objects_and_anchors(n: &Node) -> u64 {
+    let mut size = 0u64;
+    vectorcraft_doc::swatches::walk_with_masks(n, &mut |c| {
+        size = size.saturating_add(1).saturating_add(c.path_data().map_or(0, |p| p.anchor_count() as u64));
+    });
+    size
 }
 
 /// Does [`members_as_drawn`] leave symbol instance `n` with its own geometry effects for a mask: its
@@ -1272,8 +1488,13 @@ fn shaped_leaf(doc: Option<&Document>, l: Node, segments: &mut usize) -> Node {
     if *segments > PATHFINDER_MAX_SEGMENTS {
         return l;
     }
-    let l = shaped_by_paint(doc, l);
+    let woven = l.extras().woven.clone();
+    let mut l = shaped_by_paint(doc, l);
     *segments += segment_count(&l);
+    // The shape is of the same members, also when it is a path made anew.
+    if l.extras().woven != woven {
+        l.extras_mut().woven = woven;
+    }
     l
 }
 
@@ -1345,20 +1566,21 @@ pub(crate) fn transparency_onto_members(n: &mut Node) {
 pub fn shape_art(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>) -> Option<Node> {
     let _operand = OperandArt::enter();
     let _marks = MarkRaised::enter();
-    shape_art_in(doc, n, hook, &SymbolNodes::default())
+    let art = shape_art_in(doc, n, hook, &SymbolNodes::default())?;
+    Some(without_raised_copies(&art).into_owned())
 }
 
 /// [`shape_art`], with the symbol art given so far counted in `nodes`. The effects measure the marked
-/// copies of raised members as the canvas does; the art given is without them. For [`leaves`]
-/// ([`SymbolNodes::for_leaves`]), the groups inside the art keep their opacity and blend mode, which it
-/// puts on the paths in them.
+/// copies of raised members as the canvas does, and the art keeps those copies, which tell where a
+/// member is raised ([`OwnPaint::raise_copies`]). For [`leaves`] ([`SymbolNodes::for_leaves`]), the groups
+/// inside the art keep their opacity and blend mode, which it puts on the paths in them.
 fn shape_art_in(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &SymbolNodes) -> Option<Node> {
     let _paths = crate::reshape::PathShapes::enter();
     let _refused = RefusedScope::enter(doc);
     // Held until the instances left in the art are drawn.
     let total = art_total(n);
     // The crop marks that copies among the members carry take no part in the operation.
-    let mut art = without_raised_copies(&crate::without_carried_marks(&reshaped_art(doc, n, hook, nodes)?)).into_owned();
+    let mut art = crate::without_carried_marks(&reshaped_art(doc, n, hook, nodes)?).into_owned();
     // The instances left in the art of a placed document share a total too.
     let _total = total.or_else(PlacedTotal::enter);
     if let Some(h) = hook {
@@ -1643,7 +1865,7 @@ fn combined_members(
             members.push((shape_op(c.extras().shape_mode), all.len() - before));
         }
     }
-    if nodes.spent() || !within_budget(&all) || !spend_leaves(&all) {
+    if nodes.spent() || !within_budget(&all) || !spend_leaves(&all, &[]) {
         note_refused(n, PastBudget::Area, hook.is_some(), nodes, counted);
         if nodes.spent() || n.extras().shaper.is_some() {
             charges.take_back();
@@ -2265,6 +2487,86 @@ fn unite_front_shapes(leaves: &mut Vec<Node>, precision: f64) -> bool {
     has_area
 }
 
+/// Does `op` give each place the paint of what is in front there, or mix the paint of what lies there
+/// in its order? The others take each member as one shape, or give only outlines.
+fn paints_by_order(op: PathfinderOp) -> bool {
+    use PathfinderOp::{Crop, Divide, HardMix, Merge, SoftMix, Trim};
+    matches!(op, Divide | Trim | Merge | Crop | HardMix | SoftMix)
+}
+
+/// Does what `op` gives of `leaves` depend on which of them is in front in a place? Hard Mix mixes the same
+/// color in any order, and the shape in front gives only its transparency.
+fn depends_on_order<'a>(op: PathfinderOp, leaves: impl Iterator<Item = &'a Node>) -> bool {
+    if op != PathfinderOp::HardMix {
+        return paints_by_order(op);
+    }
+    let mut looks = leaves.map(|l| (l.opacity, l.blend));
+    let first = looks.next();
+    looks.any(|look| Some(look) != first)
+}
+
+/// `leaves` without the marks of the members they are part of ([`vectorcraft_doc::NodeExtras::woven`]),
+/// which mean nothing outside the operation that took them.
+fn unmarked(mut leaves: Vec<Node>) -> Vec<Node> {
+    for l in leaves.iter_mut().filter(|l| !l.extras().woven.is_empty()) {
+        l.extras_mut().woven.clear();
+    }
+    leaves
+}
+
+/// Where the areas `raised` ([`OwnPaint::raised`]) raise some of the shapes of `stack`, back to front, over
+/// others. Each shape is found by the members it is part of ([`vectorcraft_doc::NodeExtras::woven`]), not
+/// by its place, so `stack` can have other shapes between them and lack some. With `by_paint`, `stack` is in
+/// the order of [`add_own_paint`], and shapes that it stacks apart do not pass over each other.
+fn weaves_of<'a>(raised: &[Vec<po::Raised>], by_paint: bool, stack: impl Iterator<Item = &'a Node>) -> Vec<po::Weave> {
+    /// The shapes of a group of members that pass over each other: runs of the stack, and the member that
+    /// each run is of.
+    #[derive(Default)]
+    struct Runs {
+        members: Vec<usize>,
+        parts: Vec<Range<usize>>,
+    }
+    if raised.is_empty() {
+        return vec![];
+    }
+    let mut found: BTreeMap<(usize, usize), Runs> = BTreeMap::new();
+    for (i, l) in stack.enumerate() {
+        for w in &l.extras().woven {
+            let runs = found.entry((w.weave, if by_paint { w.level } else { 0 })).or_default();
+            match runs.parts.last_mut() {
+                Some(last) if last.end == i && runs.members.last() == Some(&w.part) => last.end = i + 1,
+                _ => {
+                    runs.members.push(w.part);
+                    runs.parts.push(i..i + 1);
+                }
+            }
+        }
+    }
+    let weave = |((weave, _), runs): ((usize, usize), Runs)| {
+        let mut runs_of: HashMap<usize, Vec<usize>> = HashMap::new();
+        for (run, member) in runs.members.into_iter().enumerate() {
+            runs_of.entry(member).or_default().push(run);
+        }
+        let areas = raised.get(weave)?.iter();
+        let raised: Vec<po::Raised> =
+            areas.flat_map(|r| runs_of.get(&r.part).into_iter().flatten().map(|&part| po::Raised { part, ..r.clone() })).collect();
+        (runs_of.len() > 1 && !raised.is_empty()).then_some(po::Weave { parts: runs.parts, raised })
+    };
+    found.into_iter().filter_map(weave).collect()
+}
+
+/// [`weaves_of`] the stack `shapes`, which `op` takes and whose keys index `sources`. None when nothing that
+/// `op` gives depends on which shape is in front ([`depends_on_order`]).
+fn weaves_of_shapes(op: PathfinderOp, raised: &[Vec<po::Raised>], by_paint: bool, shapes: &[po::Shape], sources: &[Node]) -> Vec<po::Weave> {
+    let taken: Vec<&Node> = shapes.iter().filter_map(|s| sources.get(s.key as usize)).collect();
+    if !depends_on_order(op, taken.iter().copied()) {
+        return vec![];
+    }
+    // Crop cuts the others to its last shape and gives nothing of that one, wherever it is raised.
+    let shown = taken.len() - usize::from(op == PathfinderOp::Crop && !taken.is_empty());
+    weaves_of(raised, by_paint, taken.into_iter().take(shown))
+}
+
 /// A shape that Merge joins with others: its bounds, its path to test points against and its source.
 struct Joined {
     bounds: Rect,
@@ -2361,10 +2663,39 @@ impl Counts {
 /// in x that keeps the active boxes in two Fenwick trees over their y extents, so the check costs
 /// O(n log n) however the boxes are laid out.
 pub fn within_budget<'a>(leaves: impl IntoIterator<Item = &'a Node>) -> bool {
+    woven_within_budget(leaves, &[])
+}
+
+/// The areas `raised` ([`OwnPaint::raised`]) when an operation takes them with `leaves`, and none of them
+/// when it takes only `leaves`: the shapes then keep their stacking order. `None` when `leaves` alone are
+/// past the budget, that of `nodes` or the steps left for 3D geometry.
+fn fitting_raised<'a>(
+    leaves: impl Iterator<Item = &'a Node> + Clone,
+    raised: Vec<Vec<po::Raised>>,
+    nodes: &SymbolNodes,
+) -> Option<Vec<Vec<po::Raised>>> {
+    if nodes.spent() {
+        return None;
+    }
+    let weaves = weaves_of(&raised, true, leaves.clone());
+    if woven_within_budget(leaves.clone(), &weaves) {
+        return spend_leaves(leaves, &weaves).then_some(raised);
+    }
+    if weaves.is_empty() || !within_budget(leaves.clone()) || !spend_leaves(leaves, &[]) {
+        return None;
+    }
+    crate::note_incomplete_effect();
+    Some(vec![])
+}
+
+/// [`within_budget`] of `leaves` with the areas where `weaves` raise some of them, which the operation
+/// sweeps with the shapes: each area counts as a shape.
+fn woven_within_budget<'a>(leaves: impl IntoIterator<Item = &'a Node>, weaves: &[po::Weave]) -> bool {
     let mut segments = 0usize;
     let mut boxes: Vec<Rect> = vec![];
-    for l in leaves {
-        let Some((path, _)) = geometry(l) else { continue };
+    let areas = weaves.iter().flat_map(|w| &w.raised).map(|r| std::borrow::Cow::Borrowed(&r.area));
+    let paths = leaves.into_iter().filter_map(|l| geometry(l).map(|(path, _)| std::borrow::Cow::Owned(path)));
+    for path in paths.chain(areas) {
         segments += path.subpaths.iter().map(|sp| sp.segment_count()).sum::<usize>();
         if segments > PATHFINDER_MAX_SEGMENTS {
             return false;
@@ -2406,12 +2737,13 @@ pub fn within_budget<'a>(leaves: impl IntoIterator<Item = &'a Node>) -> bool {
     true
 }
 
-/// Counts the steps of the booleans a Pathfinder operation makes of `leaves` before they are made
-/// ([`spend_union_work`]). `false` when they do not fit the steps left for 3D geometry, which only the
-/// check of a 3D effect limits.
-fn spend_leaves<'a>(leaves: impl IntoIterator<Item = &'a Node>) -> bool {
+/// Counts the steps of the booleans a Pathfinder operation makes of `leaves`, with the areas where `weaves`
+/// raise some of them, before they are made ([`spend_union_work`]). `false` when they do not fit the steps
+/// left for 3D geometry, which only the check of a 3D effect limits.
+fn spend_leaves<'a>(leaves: impl IntoIterator<Item = &'a Node>, weaves: &[po::Weave]) -> bool {
     let shapes: Vec<PathData> = leaves.into_iter().filter_map(geometry).map(|(path, _)| path).collect();
-    spend_union_work(&shapes.iter().collect::<Vec<_>>())
+    let areas = weaves.iter().flat_map(|w| &w.raised).map(|r| &r.area);
+    spend_union_work(&shapes.iter().chain(areas).collect::<Vec<_>>())
 }
 
 /// Are `leaves` within that budget wherever they are moved, turned or scaled, and with each segment cut
@@ -2591,9 +2923,9 @@ fn pathfinder_pieces(
             for c in group.children_over_clipping_path() {
                 operand_leaves(doc, c, hook, &nodes, Some(&paint), &mut lv);
             }
-            return Err(shaped_leaves(doc, lv, &mut 0));
+            return Err(unmarked(shaped_leaves(doc, lv, &mut 0)));
         }
-        Err(members.unwrap_or(shapes))
+        Err(unmarked(members.unwrap_or(shapes)))
     };
     // When the group has a visible fill of its own, that fill paints its members' geometry, a
     // compound shape's area included ([`evaluate_container`]), so Remove Unpainted Artwork keeps
@@ -2635,27 +2967,28 @@ fn pathfinder_pieces(
             // The live objects among the members stay live under the traps.
             let charges = RepeaterCharges::now();
             let paint = OwnPaint::default();
-            for c in &stack {
-                operand_leaves(doc, c, hook, nodes, Some(&paint), &mut lv);
-            }
+            leaves_of_each(doc, &stack, hook, nodes, Some(&paint), &mut lv);
             let lv = shaped_leaves(doc, lv, &mut 0);
             charges.take_back();
-            if nodes.spent() || !within_budget(&lv) || !spend_leaves(&lv) {
+            let Some(raised) = fitting_raised(lv.iter(), paint.take_raised(), nodes) else {
                 return past_budget(lv, members, nodes, taken_in);
-            }
+            };
             taken_in = true;
-            let (ids, srcs): (Vec<NodeId>, Vec<crate::trap::TrapSource>) = lv
+            let (from, srcs): (Vec<&Node>, Vec<crate::trap::TrapSource>) = lv
                 .iter()
                 .filter_map(|l| {
                     let (path, rule) = geometry(l)?;
-                    Some((l.id, crate::trap::TrapSource { path, rule, fill: crate::trap::top_fill(&l.appearance) }))
+                    Some((l, crate::trap::TrapSource { path, rule, fill: crate::trap::top_fill(&l.appearance) }))
                 })
                 .unzip();
-            let Some(made) = crate::trap::try_traps(&srcs, &crate::trap::TrapOptions::from_params(&e.params)) else {
+            let options = crate::trap::TrapOptions::from_params(&e.params);
+            let weaves = |taken: &[usize]| weaves_of(&raised, true, taken.iter().filter_map(|&i| from.get(i).copied()));
+            let Some(made) = crate::trap::try_woven_traps(&srcs, &weaves, &options) else {
                 crate::note_incomplete_effect();
                 continue;
             };
-            stack.extend(made.into_iter().map(|p| Arc::new(crate::trap::trap_node(ids.get(p.from).copied().unwrap_or(NodeId(0)), p))));
+            let id = |source: usize| from.get(source).map_or(NodeId(0), |l| l.id);
+            stack.extend(made.into_iter().map(|p| Arc::new(crate::trap::trap_node(id(p.from), p))));
             continue;
         }
         let Some(op) = op_of(&e.id) else { continue };
@@ -2682,10 +3015,15 @@ fn pathfinder_pieces(
                 (shaped_leaves(doc, lv, &mut segments), order)
             })
             .unzip();
-        let taken = || all.iter().flatten().chain(&crop_region);
-        if nodes.spent() || !within_budget(taken()) || !spend_leaves(taken()) {
+        let raised = if depends_on_order(op, all.iter().flatten().filter(|l| !has_no_points(l))) {
+            paint.raise_copies(stack.iter(), &mut all.iter_mut().map(Vec::as_mut_slice).collect::<Vec<_>>(), nodes);
+            paint.take_raised()
+        } else {
+            vec![]
+        };
+        let Some(raised) = fitting_raised(all.iter().flatten().chain(&crop_region), raised, nodes) else {
             return past_budget(all.into_iter().flatten().collect(), members, nodes, taken_in);
-        }
+        };
         taken_in = true;
         if several && members.is_none() {
             members = Some(all.iter().flatten().cloned().collect());
@@ -2780,17 +3118,18 @@ fn pathfinder_pieces(
         if shapes.is_empty() {
             return Ok(vec![]);
         }
+        let weaves = weaves_of_shapes(op, &raised, by_paint, &shapes, &sources);
         // Remove Redundant Points: each result loses the anchors that don't change its shape.
         let tidy = |path: PathData| if options.remove_redundant_points { po::remove_redundant_points(&path, options.precision) } else { path };
         stack = if op == PathfinderOp::SoftMix {
             let rate = mixing_rate(&e.params);
-            po::regions_with(&shapes, options.precision)
+            po::regions_woven(&shapes, &weaves, options.precision, po::WovenSplit::Order)
                 .into_iter()
                 .filter(|r| !r.path.is_empty())
                 .map(|r| Arc::new(soft_mix_face(tidy(r.path), &r.sources, rate, &shapes, &sources)))
                 .collect()
         } else if op == PathfinderOp::HardMix {
-            po::regions_with(&shapes, options.precision)
+            po::regions_woven(&shapes, &weaves, options.precision, po::WovenSplit::Front)
                 .into_iter()
                 .filter(|r| !r.path.is_empty())
                 .map(|r| Arc::new(hard_mix_face(tidy(r.path), &r.sources, &shapes, &sources)))
@@ -2807,7 +3146,7 @@ fn pathfinder_pieces(
             let fill_sources: Vec<Option<Node>> = sources.iter().map(style_of).collect();
             let fill_source = |k: u64| fill_sources[k as usize].as_ref().unwrap_or(&sources[k as usize]);
             let joined = if op == PathfinderOp::Merge { join_alike(&mut shapes, &sources) } else { HashMap::new() };
-            po::pathfinder_with(op, &shapes, options.precision)
+            po::pathfinder_woven(op, &shapes, &weaves, options.precision)
                 .into_iter()
                 .filter(|r| !r.path.is_empty() && !(unpainted && !has_visible_fill(fill_source(r.key))))
                 .map(|r| {
