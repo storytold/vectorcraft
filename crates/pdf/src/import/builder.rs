@@ -2858,18 +2858,16 @@ impl<'p> Builder<'p> {
                     facts.knockout_object = first.text.object.filter(|&object| glyphs.iter().all(|g| g.text.object == Some(object)));
                     facts.fill_stroke = glyphs.iter().all(|g| g.text.fill_stroke).then_some((first.text.operator, last.text.operator));
                 }
-                let round_stroke = if opacity >= 0.999
-                    && crate::import_lines::round_stroke(&t, &facts).is_some()
-                    && (t.runs.len() == 1 || round_strokes_clear_of_later_fills(&glyphs))
-                {
-                    glyphs
-                        .iter()
-                        .filter(|glyph| glyph.stroke.is_some() && !glyph.path.elements().is_empty())
-                        .map(|glyph| glyph.ink().bounds())
-                        .reduce(|a, b| a.union(b))
-                } else {
-                    None
-                };
+                let round_stroke =
+                    if opacity >= 0.999 && crate::import_lines::round_stroke(&t, &facts).is_some() && round_strokes_clear_of_later_fills(&glyphs) {
+                        glyphs
+                            .iter()
+                            .filter(|glyph| glyph.stroke.is_some() && !glyph.path.elements().is_empty())
+                            .map(|glyph| glyph.ink().bounds())
+                            .reduce(|a, b| a.union(b))
+                    } else {
+                        None
+                    };
                 self.push_line(t, opacity, facts, strokes, round_stroke);
                 if !over.is_empty() {
                     self.note_covering_outlines(&glyphs, &over);
@@ -4396,7 +4394,8 @@ fn unlike(glyphs: &[GlyphRun], own: Option<usize>, stroke: &GlyphRun) -> bool {
 /// Moving the character strokes above the fills is safe when no later text show paints over
 /// an earlier stroke. Keep the overlap work bounded on very long lines of type.
 fn round_strokes_clear_of_later_fills(glyphs: &[GlyphRun]) -> bool {
-    if glyphs.iter().all(|glyph| glyph.stroke.is_some()) {
+    let Some(first) = glyphs.first() else { return true };
+    if glyphs.iter().all(|glyph| glyph.text.operator == first.text.operator) || glyphs.iter().all(|glyph| glyph.stroke.is_some()) {
         return true;
     }
     if glyphs.len() > 256 {
