@@ -1,11 +1,12 @@
 //! Shaping: text runs -> positioned glyphs in points (before line breaking).
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
 
 use unicode_bidi::Level;
+use unicode_normalization::UnicodeNormalization;
 use unicode_script::{Script, UnicodeScript};
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -847,8 +848,11 @@ pub(crate) fn shape_runs(
         let Some(primary) = run_face(db, faces, source_runs.start, st) else { continue };
         let pmap = primary.character_map();
         // Split into segments by font coverage (and case, for Small Caps).
+        let own_runs = runs.get(source_runs.clone()).unwrap_or_default();
         let mut seg = Segment { db, range: a..a, runs, source_runs, st, face: primary.clone(), small: false, level: level_at(a) };
-        let mut cache: std::collections::HashMap<&str, Arc<FontFace>> = std::collections::HashMap::new();
+        // The faces of the clusters with a character the primary face lacks. A cluster in one run
+        // and the same cluster across runs can take different faces.
+        let mut cache: HashMap<(&str, bool), Arc<FontFace>> = HashMap::new();
         let mut boundary = craft::font_catalog::SegmentBoundary::new(primary.id(), level_at(a));
         // A grapheme cluster (a letter and its marks, an emoji sequence) is set in one face.
         for (i, cluster) in text[a..b].grapheme_indices(true) {
@@ -861,12 +865,10 @@ pub(crate) fn shape_runs(
             // All Caps and Small Caps need a face with the capitals, not with the letters as typed.
             let face = if cluster_chars(cluster, st).all(|c| in_face(pmap.as_ref(), c)) {
                 primary.clone()
-            } else if let Some(f) = cache.get(cluster) {
-                f.clone()
             } else {
-                let f = fallback_face(db, &primary, pmap.as_ref(), &cluster_chars(cluster, st).collect::<String>());
-                cache.insert(cluster, f.clone());
-                f
+                let whole = !starts_inside(own_runs, |(r, _)| r.start, &(i..i + cluster.len()));
+                let drawn = || cased_text(cluster, st.digits, st.all_caps || small_capital(cluster, st));
+                cache.entry((cluster, whole)).or_insert_with(|| cluster_face(db, &primary, pmap.as_ref(), &drawn(), whole)).clone()
             };
             // Synthesized Small Caps shape lowercase letters separately (as smaller capitals).
             let small = small_capital(cluster, st);
@@ -1599,22 +1601,71 @@ pub fn shaped_texts(runs: &[TextRun]) -> Vec<(&CharStyle, Cow<'_, str>)> {
 }
 
 /// A piece of [`shaped_texts`], or an inline graphic.
-struct Piece<'a> {
-    st: &'a CharStyle,
+pub(crate) struct Piece<'a> {
+    /// The style of the first run in this piece.
+    pub st: &'a CharStyle,
     text: Cow<'a, str>,
-    inline: bool,
+    /// Where each run after the first starts in `text`.
+    starts: Vec<usize>,
+    /// Whether this piece draws an inline graphic.
+    pub inline: bool,
 }
 
-fn shaped_pieces(runs: &[TextRun]) -> Vec<Piece<'_>> {
+/// `runs` in the pieces of [`shaped_texts`], inline graphics included.
+pub(crate) fn shaped_pieces(runs: &[TextRun]) -> Vec<Piece<'_>> {
     let mut pieces: Vec<Piece<'_>> = vec![];
     for r in runs.iter().filter(|r| !r.text.is_empty()) {
         let inline = r.inline.is_some();
         match pieces.last_mut() {
-            Some(last) if !last.inline && !inline && shapes_alike(last.st, &r.style) => last.text.to_mut().push_str(&r.text),
-            _ => pieces.push(Piece { st: &r.style, text: Cow::Borrowed(&r.text), inline }),
+            Some(last) if !last.inline && !inline && shapes_alike(last.st, &r.style) => {
+                last.starts.push(last.text.len());
+                last.text.to_mut().push_str(&r.text);
+            }
+            _ => pieces.push(Piece { st: &r.style, text: Cow::Borrowed(&r.text), starts: vec![], inline }),
         }
     }
     pieces
+}
+
+/// Does one of `runs`, in order, start inside the grapheme cluster at `cluster` and not at its
+/// start? `start` gives a run's first byte. The characters of such a cluster can be drawn apart, so
+/// a face needs a glyph for each of them.
+fn starts_inside<T>(runs: &[T], start: impl Fn(&T) -> usize, cluster: &Range<usize>) -> bool {
+    runs.get(runs.partition_point(|r| start(r) <= cluster.start)).is_some_and(|r| start(r) < cluster.end)
+}
+
+/// The characters of `text` drawn in style `st` ([`cased_chars`]) that `face` has no glyph for (all
+/// of them without a face). A letter and its marks need no glyphs of their own in a face that has
+/// the composed letter: `e` and U+0301 are drawn with the glyph of `é`.
+pub fn undrawn_chars(face: Option<&FontFace>, text: &str, st: &CharStyle) -> Vec<char> {
+    let Some(face) = face else { return cased_chars(text, st).collect() };
+    undrawn_in(face.character_map().as_ref(), text, &[], st).collect()
+}
+
+/// [`undrawn_chars`] of each of [`shaped_texts`] of `runs`, in the face that `face_of` gives for its
+/// style. A letter and a mark in two runs each need a glyph, also when they are in one text.
+pub fn undrawn_in_runs(runs: &[TextRun], face_of: impl Fn(&CharStyle) -> Option<Arc<FontFace>>) -> Vec<char> {
+    let mut undrawn = vec![];
+    for Piece { st, text, starts, .. } in shaped_pieces(runs).into_iter().filter(|p| !p.inline) {
+        match face_of(st) {
+            Some(face) => undrawn.extend(undrawn_in(face.character_map().as_ref(), &text, &starts, st)),
+            None => undrawn.extend(cased_chars(&text, st)),
+        }
+    }
+    undrawn
+}
+
+/// [`undrawn_chars`] of `text`, whose runs after the first start at `starts`, in the face with
+/// character map `map`.
+fn undrawn_in<'a>(map: Option<&'a CharacterMap<'_>>, text: &'a str, starts: &'a [usize], st: &'a CharStyle) -> impl Iterator<Item = char> {
+    let has = move |c| in_face(map, c);
+    text.grapheme_indices(true).flat_map(move |(at, cluster)| {
+        if cluster_chars(cluster, st).all(has) {
+            return vec![];
+        }
+        let whole = !starts_inside(starts, |s| *s, &(at..at + cluster.len()));
+        crate::coverage::undrawn(&cased_text(cluster, st.digits, st.all_caps || small_capital(cluster, st)), whole, has)
+    })
 }
 
 /// The grapheme clusters `runs` are shaped in, in order: how many characters each holds, and whether
@@ -1637,6 +1688,13 @@ fn cluster_chars<'a>(cluster: &'a str, st: &CharStyle) -> impl Iterator<Item = c
     })
 }
 
+/// `text` as the shaper reads it: in numeral system `digits`, and in capitals when `upper`. It keeps
+/// the joiners and variation selectors that [`cased_chars`] leaves out.
+pub fn cased_text(text: &str, digits: Digits, upper: bool) -> String {
+    let digits = text.chars().map(|c| digits.map(c));
+    if upper { digits.flat_map(char::to_uppercase).collect() } else { digits.collect() }
+}
+
 /// Does synthesized Small Caps draw grapheme cluster `cluster` as smaller capitals: does it start
 /// with a lowercase letter (All Caps draws every letter as a full-size capital)? A mark on its own
 /// is drawn as typed.
@@ -1650,28 +1708,80 @@ fn in_face(map: Option<&CharacterMap<'_>>, c: char) -> bool {
     map.is_none_or(|m| m.map(c).is_some())
 }
 
-/// Does shaping `text`, a piece of [`shaped_texts`], in style `st` with primary face `face` send a
-/// visible character to a fallback face, because `face` has no glyph for it? White space and
-/// format controls ([`crate::justify::is_format_control`]) show nothing, so they don't count; a
-/// combining mark does.
-pub(crate) fn lacks_a_glyph(face: &FontFace, text: &str, st: &CharStyle) -> bool {
+/// Does shaping `piece` with primary face `face` send a visible character to a fallback face, because
+/// `face` has no glyph for it ([`undrawn_chars`])? White space and format controls
+/// ([`crate::justify::is_format_control`]) show nothing, so they don't count; a combining mark does.
+pub(crate) fn lacks_a_glyph(face: &FontFace, piece: &Piece<'_>) -> bool {
     let map = face.character_map();
-    cased_chars(text, st).any(|c| !c.is_whitespace() && !crate::justify::is_format_control(c) && !in_face(map.as_ref(), c))
+    undrawn_in(map.as_ref(), &piece.text, &piece.starts, piece.st).any(|c| !c.is_whitespace() && !crate::justify::is_format_control(c))
 }
 
-/// The face of a grapheme cluster drawn as `drawn` ([`cluster_chars`]) that the primary face
-/// (charmap `pmap`) lacks a character of: the first fallback face with all of them, so that a
-/// letter's marks are shaped with it and attach to it (#4491); when there is none, the face its
-/// first character takes on its own.
-fn fallback_face(db: &FontDb, primary: &Arc<FontFace>, pmap: Option<&CharacterMap<'_>>, drawn: &str) -> Arc<FontFace> {
-    craft::font_catalog::cluster_face(
-        drawn,
-        primary,
-        |c| c,
-        |c| in_face(pmap, c),
-        |c| db.fallback_for_style(c, primary.id(), primary.weight, primary.italic),
-        |face, c| face.covers(c),
-    )
+/// The face of a grapheme cluster drawn as `drawn` ([`cased_text`]) that the primary face
+/// (character map `pmap`) lacks a character of. The primary face draws it when it has the letters
+/// composed with their marks ([`crate::coverage`]) and the cluster is `whole`, in one run. Otherwise
+/// it is the first fallback face that draws all of it, so that a letter's marks are shaped with it
+/// and attach to it (#4491); when there is none, the face its first character takes on its own.
+fn cluster_face(db: &FontDb, primary: &Arc<FontFace>, pmap: Option<&CharacterMap<'_>>, drawn: &str, whole: bool) -> Arc<FontFace> {
+    let draws = |has: &dyn Fn(char) -> bool| crate::coverage::undrawn(drawn, whole, has).is_empty();
+    if draws(&|c| in_face(pmap, c)) {
+        return primary.clone();
+    }
+    let fallback = |c| db.fallback_for_style(c, primary.id(), primary.weight, primary.italic);
+    let typed: Vec<char> = drawn_chars(drawn, Digits::Default).collect();
+    let mut wanted = typed.clone();
+    if whole && typed.len() > 1 {
+        // A face with the composed letter alone is found by that letter.
+        wanted.extend(typed.iter().copied().nfc());
+    }
+    // Each character and each face is tried once, so that a long run of marks takes linear time.
+    let (mut seen, mut tried) = (HashSet::new(), HashSet::new());
+    let mut faces = wanted.into_iter().filter(|c| seen.insert(*c)).filter_map(fallback).filter(|face| tried.insert(face.id()));
+    if let Some(face) = faces.find(|face| draws(&|c| face.covers(c))) {
+        return face;
+    }
+    let own = typed.first().copied().filter(|&c| !in_face(pmap, c)).and_then(fallback);
+    own.unwrap_or_else(|| primary.clone())
+}
+
+/// The glyphs of `text` without shaping: each character's own, in numeral system `digits` and in
+/// capitals when `upper`, with its advance (glyph id, cluster, x advance, x and y offset). A letter
+/// and its marks are drawn composed when only the composed letter has a glyph. `start` is the first
+/// byte of `text` in the whole text.
+fn nominal_glyphs(face: &FontFace, text: &str, start: usize, digits: Digits, upper: bool) -> Vec<(u32, u32, i32, i32, i32)> {
+    let Some(font) = face.skrifa() else { return vec![] };
+    let map = CharacterMap::new(&font);
+    let metrics = font.glyph_metrics(Size::unscaled(), face.location());
+    let has = |c| map.map(c).is_some();
+    let glyph = |c: char, at: usize| {
+        // Format characters (joiners, direction marks) have no glyph of their own in most
+        // fonts, and the shaper hides them: draw the space's glyph with no advance.
+        let (gid, advance) = if crate::justify::is_format_control(c) {
+            (map.map(' ').unwrap_or_default(), 0.0)
+        } else {
+            let gid = map.map(c).unwrap_or_default();
+            (gid, metrics.advance_width(gid).unwrap_or(face.upem as f32 * 0.5))
+        };
+        (gid.to_u32(), (start + at) as u32, advance.round() as i32, 0, 0)
+    };
+    let mut glyphs = vec![];
+    for (at, cluster) in text.grapheme_indices(true) {
+        let drawn = cased_text(cluster, digits, upper);
+        if !drawn_chars(&drawn, Digits::Default).all(has)
+            && let Some(composed) = crate::coverage::composed(&drawn, has)
+        {
+            glyphs.extend(composed.into_iter().map(|c| glyph(c, at)));
+            continue;
+        }
+        for (i, c) in cluster.char_indices() {
+            let c = digits.map(c);
+            if upper {
+                glyphs.extend(c.to_uppercase().map(|c| glyph(c, at + i)));
+            } else {
+                glyphs.push(glyph(c, at + i));
+            }
+        }
+    }
+    glyphs
 }
 
 /// The script `c` is shaped in: Japanese and Chinese text mixes Han, Hiragana, Katakana and
@@ -2130,26 +2240,7 @@ fn shape_segment(text: &str, context: &Range<usize>, seg: &Segment, feats: &OtFe
         if hb_shaped.is_none() {
             // Fallback: nominal glyphs and hmtx advances, no shaping (also a complex script under a
             // Standard composer).
-            if let Some(f) = face.skrifa() {
-                let cmap = CharacterMap::new(&f);
-                let gm = f.glyph_metrics(Size::unscaled(), face.location());
-                for (i, c) in text_seg.char_indices() {
-                    let cl = (range.start + i) as u32;
-                    let c = st.digits.map(c);
-                    let chars: Vec<char> = if upper { c.to_uppercase().collect() } else { vec![c] };
-                    for u in chars {
-                        // Format characters (joiners, direction marks) have no glyph of their own in most
-                        // fonts, and the shaper hides them: draw the space's glyph with no advance.
-                        let (g, adv) = if crate::justify::is_format_control(u) {
-                            (cmap.map(' ').unwrap_or_default(), 0.0)
-                        } else {
-                            let g = cmap.map(u).unwrap_or_default();
-                            (g, gm.advance_width(g).unwrap_or(face.upem as f32 * 0.5))
-                        };
-                        raw.push((g.to_u32(), cl, adv.round() as i32, 0, 0));
-                    }
-                }
-            }
+            raw.extend(nominal_glyphs(face, text_seg, range.start, st.digits, upper));
         }
         shaped
     };

@@ -12,6 +12,7 @@ mod by_run;
 mod char_list;
 mod colr;
 mod combos;
+mod composed_accents;
 mod composers;
 mod composite;
 mod devanagari;

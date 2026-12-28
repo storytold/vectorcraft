@@ -26756,6 +26756,7 @@ SVG, PDF, EPS and legacy `.ai` export draw it in the font's parts also when the 
 name, and the type keeps its style. `text.fonts` lists a composite font by its name; its `status` is the worst among the
 parts its characters are drawn in, and `missingGlyphs` counts the different characters drawn that their part's font lacks (in
 any font, All Caps type and the lowercase letters of Small Caps type count as the capitals they are drawn in).
+A letter and its marks in one run are left out when the font draws them with composed letters.
 `text.missingFonts`, File › Package and the warnings about fonts that aren't available name the part fonts that the
 characters are drawn in. `text.glyphAlternates` lists the alternates of a character from its part's font.
 
@@ -28817,6 +28818,7 @@ other `limit` with `` `limit` must be a whole number from 1 to 100000 ``.
 changing the document. It returns `{id, fonts: [{font, style?, bounds, missing}]}`. `bounds` is a box that holds all
 the frame named by `id` paints before its opacity mask, and can take in letters without paint (`null` only when
 nothing of it is drawn). `missing` lists characters the font has no glyph for, excluding whitespace and controls.
+A letter and its marks in one run are left out when the font draws them with composed letters.
 `id` defaults to the one selected object. With `style` every character takes that style; without it each character keeps
 its own style, or the closest one the family has. A run that already draws with the chosen face keeps its stored font
 name, its variation axes and its font version, unless its own family is missing or `style` replaces a style its family
