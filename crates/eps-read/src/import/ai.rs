@@ -92,6 +92,9 @@ pub use read::objects_read;
 pub use read::read;
 #[cfg(test)]
 pub(crate) use read::with_image_limits;
+pub(crate) use read::{
+    APPEARANCE_LEFT_OUT, INSTANCE_CHANGES_LEFT_OUT, NESTED_MASK_LEFT_OUT, PATHS_MASK_LEFT_OUT, TYPE_MASK_LEFT_OUT, TYPE_STYLE_UNREAD,
+};
 pub use read::{
     BLEND_BUDGET, MAX_ASSET_ARTS, MAX_ASSET_MEMBERS, MAX_ASSET_TAGGED, MAX_ASSETS, MAX_NODES as MAX_EDITING_OBJECTS, MAX_ON_PATH_IDS,
     MAX_ON_PATH_RECORDS, MAX_ON_PATH_TAGGED, MAX_PATTERNS, MAX_SYMBOLS, ON_PATH_NAME, ParsedStyle, designs_read_within, parse_art_style,
@@ -104,7 +107,6 @@ pub use read::{
     read_in, symbols, variables,
 };
 pub use read::{HYPHENATION_LANGUAGES, MAX_LEGACY_SIZE, MAX_LEGACY_STORY_TABS, MAX_LEGACY_TAB_POSITION, MAX_LEGACY_TABS};
-pub(crate) use read::{INSTANCE_CHANGES_LEFT_OUT, NESTED_MASK_LEFT_OUT, PATHS_MASK_LEFT_OUT, TYPE_MASK_LEFT_OUT, TYPE_STYLE_UNREAD};
 pub use read::{MAX_FILE_LOOK_PAIRS, measure_with_strokes};
 pub(crate) use read::{
     MAX_PLACED_ELSEWHERE, default_black, free_swatch_name, join_and, link_copies, linked_styles, listed_inks, program_artboard, read_locks,

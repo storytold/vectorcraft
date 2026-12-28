@@ -5,7 +5,9 @@ use super::legacy_object::{LEGACY_TEXT, is_legacy_text, name_legacy_slots};
 use super::ops::appearance_from_art_style;
 use super::placed_pdf::{PaintsUsed, PlacedInk, PlacedParts};
 use super::profile::IntoProfile;
-use super::types::{FLIP, GState, Kind, LayerMark, MAX_DEPTH, MAX_NODES, STYLES_UNREAD, TypeLeftPlain, default_black, settle_black};
+use super::types::{
+    APPEARANCE_LEFT_OUT, FLIP, GState, Kind, LayerMark, MAX_DEPTH, MAX_NODES, STYLES_UNREAD, TypeLeftPlain, default_black, settle_black,
+};
 use super::{
     Affine, Arc, Artboard, CANVAS_CENTRE, ColorMode, Document, FilePaints, Global, HashMap, Node, NodeId, NodeKind, Obj, OpacityMask, Paint, Point,
     Reader, Rect, Structure, Swatch, Tok, TypePaint, Unit, Unread, V, obj,
@@ -15,7 +17,9 @@ use crate::import::ai::type_paint::NewNames;
 use crate::import::ai::{EVEN_ALONG_CURVES_KEY, NameEncoding, StepRoom, for_copies};
 use vectorcraft_doc::graph::{MAX_GRAPH_CATEGORIES, MAX_GRAPH_CSV, MAX_GRAPH_SERIES, drop_blank_data, value_csv};
 use vectorcraft_doc::separated::MAX_NAME;
-use vectorcraft_doc::{DataSet, DataValue, GraphicStyle, Guide, ImageBlob, PatternDef, Symbol, TextWrap, Variable, VariableKind, Variables};
+use vectorcraft_doc::{
+    AppearanceItem, Arrowhead, DataSet, DataValue, GraphicStyle, Guide, ImageBlob, PatternDef, Symbol, TextWrap, Variable, VariableKind, Variables,
+};
 
 /// The note when a variable binding names a group whose type masks went out of it, all of them or all but the first.
 const SHARED_TYPE_BINDING: &str = "a variable bound to wraparound text doesn't change all the type used as a mask in it";
@@ -662,11 +666,11 @@ pub struct PaletteSwatches {
     pub patterns: Vec<PatternDef>,
     /// The image blobs the art of `patterns` shows, by key.
     pub images: std::collections::BTreeMap<String, ImageBlob>,
-    /// The note for the patterns left out because their tiles hold type.
-    pub note: Option<&'static str>,
+    /// The notes for omitted patterns or appearance left out of their tiles.
+    pub notes: Vec<String>,
 }
 
-/// The note for [`PaletteSwatches::note`].
+/// The note for patterns left out because their tiles hold type.
 pub(crate) const TYPED_TILES_LEFT_OUT: &str =
     "pattern swatches with type in their tiles are left out, as only a file whose layers are read gives them their type";
 
@@ -736,6 +740,15 @@ fn pattern_names_read<'a>(added: &'a [PatternDef], renamed: &'a std::collections
     let old = renamed.iter().filter(|(_, new)| shown.contains(new.as_str())).map(|(old, _)| old.as_str());
     paints.extend(old.chain(shown.iter().copied()).map(|name| (Some(Global::Pattern), name)));
     (names, paints)
+}
+
+/// The appearance loss note when one of the kept patterns has an incomplete tile.
+fn pattern_appearance_note(r: &Reader<'_>, kept: &[PatternDef], renamed: &std::collections::BTreeMap<String, String>) -> Option<&'static str> {
+    if kept.is_empty() || r.pattern_appearance_left_out.is_empty() {
+        return None;
+    }
+    let kept: std::collections::HashSet<&str> = kept.iter().map(|p| p.name.as_str()).collect();
+    r.pattern_appearance_left_out.iter().any(|name| kept.contains(renamed.get(name).unwrap_or(name).as_str())).then_some(APPEARANCE_LEFT_OUT)
 }
 
 /// Keep notes on the names in use: the objects' names `used`, the links `paints` with the names the file
@@ -868,8 +881,14 @@ pub fn palette(data: &[u8], patterns: &[PatternDef], mode: ColorMode, names: &mu
     if palette_names.shortened_gradient {
         names.note_shortened_paint();
     }
-    let note = r.typed_tile_left_out.then_some(TYPED_TILES_LEFT_OUT);
-    Some(PaletteSwatches { swatches, groups, patterns: added, images, note })
+    let notes = r
+        .typed_tile_left_out
+        .then_some(TYPED_TILES_LEFT_OUT)
+        .into_iter()
+        .chain(pattern_appearance_note(&r, &added, &renamed))
+        .map(str::to_owned)
+        .collect();
+    Some(PaletteSwatches { swatches, groups, patterns: added, images, notes })
 }
 
 /// The brushes of a `.ai` file's editing data, as [`brushes`] reads them.
@@ -880,7 +899,7 @@ pub struct Brushes {
     pub patterns: Vec<PatternDef>,
     /// The image blobs the art of `patterns` shows, by key.
     pub images: std::collections::BTreeMap<String, ImageBlob>,
-    /// The notes for the brushes left out and the Pattern brushes with settings that aren't read.
+    /// The notes about brushes, brush settings, and brush art appearance left out.
     pub notes: Vec<String>,
 }
 
@@ -893,7 +912,7 @@ pub fn brushes(data: &[u8], patterns: &[PatternDef], mode: ColorMode, names: &mu
     // Brush objects are plug-in objects: data without one isn't read again.
     memchr::memmem::find(data, b"BeginPluginObject")?;
     let mut r = read_definitions(data, mode, names.encoding, false, false);
-    let (mut lib, notes) = r.brush_library()?;
+    let (mut lib, mut notes) = r.brush_library()?;
     r.settle_definitions(&mut lib);
     let (defined, renamed) = beside(std::mem::take(&mut r.doc.patterns), patterns);
     if !renamed.is_empty() {
@@ -929,6 +948,9 @@ pub fn brushes(data: &[u8], patterns: &[PatternDef], mode: ColorMode, names: &mu
     used.extend(lib.iter().map(|b| b.name.as_str()).chain(objects));
     paints.extend(links);
     absorb_used(names, &mut r, &used, &paints, &[]);
+    if !notes.iter().any(|w| w == APPEARANCE_LEFT_OUT) {
+        notes.extend(pattern_appearance_note(&r, &added, &renamed).map(str::to_owned));
+    }
     Some(Brushes { brushes: lib, patterns: added, images, notes })
 }
 
@@ -943,6 +965,8 @@ pub struct GraphicStyles {
     /// [`Structure::symbols_own_size`].
     pub own_size: bool,
     pub warning: Option<String>,
+    /// The note when a recovered tile or arrowhead has incomplete appearance.
+    pub appearance_note: Option<&'static str>,
 }
 
 /// The graphic styles of the editing data `data`, for a file whose layers aren't read (a graphic
@@ -1049,7 +1073,25 @@ pub fn graphic_styles(
     paints.extend(styles.iter().flat_map(|s| s.appearance.items.iter().flat_map(|item| paint_links(item.paint()))));
     paints.extend(swatches.iter().map(|s| (None, s.name.as_str())));
     absorb_used(names, &mut r, &used, &paints, &[]);
-    GraphicStyles { styles, patterns: shown.patterns, images, swatches, canvas_scale: r.canvas_scale, own_size: r.symbols_own_size, warning }
+    let arrow_appearance_left_out = !r.symbol_appearance_left_out.is_empty()
+        && styles.iter().flat_map(|style| &style.appearance.items).any(|item| {
+            let AppearanceItem::Stroke(stroke) = item else { return false };
+            [&stroke.start_arrow, &stroke.end_arrow].into_iter().flatten().any(|arrow| {
+                matches!(arrow, Arrowhead::Custom(head)
+                    if r.symbol_names.get(&head.name).is_some_and(|name| r.symbol_appearance_left_out.contains(name)))
+            })
+        });
+    let appearance_note = arrow_appearance_left_out.then_some(APPEARANCE_LEFT_OUT).or_else(|| pattern_appearance_note(&r, &shown.patterns, &renamed));
+    GraphicStyles {
+        styles,
+        patterns: shown.patterns,
+        images,
+        swatches,
+        canvas_scale: r.canvas_scale,
+        own_size: r.symbols_own_size,
+        warning,
+        appearance_note,
+    }
 }
 
 /// Does the style-list section contain something other than white space?
@@ -1087,6 +1129,8 @@ pub struct Symbols {
     pub guides_warning: Option<String>,
     /// The warning when the placed PDFs in symbols have more spot inks than an import keeps.
     pub inks_warning: Option<String>,
+    /// The note when a kept symbol has incomplete appearance.
+    pub appearance_note: Option<&'static str>,
     /// The image blobs the symbols' art and the tiles of `patterns` show, by key.
     pub images: std::collections::BTreeMap<String, ImageBlob>,
     /// The patterns that the content of placed PDFs in the symbols paints with, named apart from
@@ -1215,7 +1259,8 @@ pub fn symbols(data: &[u8], visible: &Document, names: &mut obj::Names, scale: i
     paints.extend(swatches.iter().map(|s| (None, s.name.as_str())));
     absorb_used(names, &mut r, &used, &paints, &[]);
     let blends_drawn = steps_back || symbols.iter().any(|(s, _)| r.symbol_blends_drawn.contains(&s.name));
-    Some(Symbols { symbols, guides_warning, inks_warning, images, patterns, swatches, scale, blends_drawn })
+    let appearance_note = symbols.iter().any(|(s, _)| r.symbol_appearance_left_out.contains(&s.name)).then_some(APPEARANCE_LEFT_OUT);
+    Some(Symbols { symbols, guides_warning, inks_warning, appearance_note, images, patterns, swatches, scale, blends_drawn })
 }
 
 /// Gives the spot inks of placed PDFs (`placed`) their swatches in `doc`, each new name under the ink's
@@ -2276,13 +2321,22 @@ impl<'a> Reader<'a> {
         let (settings_unread, folds_unread) = brush::settings_unread(&drafts, &self.brushes_kept.taken, &self.brush_art);
         let (lib, left_out) = brush::finish_brushes(drafts, &self.brushes_kept.taken, &self.brush_art, self.brush_order.as_deref());
         let used: std::collections::HashSet<NodeId> = lib.iter().flat_map(|b| b.art()).map(|a| a.id).collect();
+        let mut appearance_left_out = false;
         for (name, art) in &self.brush_art {
             if used.contains(&art.id) {
                 self.drawn_looks += self.brush_art_looks.get(name).copied().unwrap_or(0);
+                appearance_left_out |= self.brush_art_appearance_left_out.contains(name);
             }
         }
         let left_out = left_out + self.brushes_unread;
         let mut notes = vec![];
+        if appearance_left_out {
+            if self.defs_only {
+                notes.push(APPEARANCE_LEFT_OUT.to_owned());
+            } else {
+                self.warn(APPEARANCE_LEFT_OUT);
+            }
+        }
         if left_out > 0 {
             notes.push(brush::left_out_note(left_out));
         }
@@ -2790,6 +2844,9 @@ impl<'a> Reader<'a> {
         let keys = parts.name_plates(&new_names.renamed, &swatch_names(&doc), &mut doc.images);
         self.follow_names(&new_names, &keys, &mut doc, brushes.as_mut().map(|(lib, _)| lib), &mut graph_labels.patterns);
         let untagged = self.put_in_profile(&mut doc, brushes.as_mut().map(|(lib, _)| lib), &mut graph_labels.patterns);
+        if !self.pattern_appearance_left_out.is_empty() {
+            self.warn(APPEARANCE_LEFT_OUT);
+        }
         let mut warnings = self.warnings;
         if let Some((lib, notes)) = brushes {
             vectorcraft_brush::store(&mut doc, &lib);
