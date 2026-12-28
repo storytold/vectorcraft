@@ -8,6 +8,8 @@ use std::collections::HashMap;
 use craft_geom::Point;
 use kurbo::ParamCurve;
 use vectorcraft_color::Paint;
+use vectorcraft_doc::cancel::{CancelToken, scope};
+use vectorcraft_doc::source::SourceError;
 #[cfg(not(target_family = "wasm"))]
 use vectorcraft_doc::source::with_free;
 use vectorcraft_doc::{Document, Node, NodeKind, Unit};
@@ -751,15 +753,78 @@ fn references_without_a_path_are_not_listed_again_without_end() {
 
 #[test]
 fn a_reference_too_large_or_unreadable_is_listed_to_be_located() {
-    let blocks: Vec<_> = [xref_block("Big", "big.dxf", "4"), xref_block("Junk", "junk.dxf", "4")].concat();
+    let blocks = [xref_block("Big", "big.dxf", "4"), xref_block("Changed", "changed.dxf", "4"), xref_block("Junk", "junk.dxf", "4")].concat();
+    let changed = SourceError::Changed.to_string();
     let read = |stored: &str, _: Option<&str>, _: u64| match stored {
         "big.dxf" => XrefFile::TooLarge { path: "/x/big.dxf".into() },
+        "changed.dxf" => XrefFile::Unreadable { path: "/x/changed.dxf".into(), why: changed.clone() },
         _ => XrefFile::in_memory(format!("/x/{stored}"), b"not a drawing".to_vec()),
     };
     let none = Xrefs::none();
     let r = import_with(&drawing(&[], &[], &blocks, &[]), &points(), &Xrefs { path: Some("/x/host.dxf"), read: &read, ..none }).unwrap();
     let listed: Vec<(&str, &str)> = r.missing_xrefs.iter().map(|x| (x.name.as_str(), x.path.as_str())).collect();
-    assert_eq!(listed, [("Big", "big.dxf"), ("Junk", "junk.dxf")]);
+    assert_eq!(listed, [("Big", "big.dxf"), ("Changed", "changed.dxf"), ("Junk", "junk.dxf")]);
+    assert!(r.warnings.iter().any(|w| w.contains("`Changed`") && w.contains(&changed)), "{:?}", r.warnings);
+}
+
+#[test]
+fn canceling_a_reference_lookup_skips_the_next_reference() {
+    let blocks = [xref_block("A", "a.dxf", "4"), xref_block("B", "b.dxf", "4")].concat();
+    let token = CancelToken::new();
+    let asked = RefCell::new(vec![]);
+    let read = |stored: &str, _: Option<&str>, _: u64| {
+        asked.borrow_mut().push(stored.to_owned());
+        token.cancel();
+        XrefFile::NotFound
+    };
+    let xrefs = Xrefs { read: &read, ..Xrefs::none() };
+    let result = scope(&token, None, || import_with(&drawing(&[], &[], &blocks, WALL), &points(), &xrefs));
+    assert_eq!(result.err().as_deref(), Some(parts::CANCELED));
+    assert_eq!(asked.into_inner(), ["a.dxf"]);
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn art_from_a_reference_read_in_batches_needs_free_memory() {
+    let long = "x".repeat(50 << 10);
+    let note = |y| [(0, "TEXT"), (8, "0"), (10, "0"), (20, y), (40, "5"), (1, long.as_str())];
+    let bytes = drawing(&[], &[], &[], &["0", "100"].map(note).concat());
+    let read = |stored: &str, _: Option<&str>, _: u64| XrefFile::in_memory(stored, bytes.clone());
+    let xrefs = Xrefs { read: &read, ..Xrefs::none() };
+    let host = host("4");
+    let room = Room { chunk_bytes: 50 << 10, ..super::tests_parts::NO_ROOM };
+    let options = ImportOptions::default();
+    let import = |free| with_free(Some(free), None, || import_impl(Source::Borrowed(&host), &options, &xrefs, false, room));
+    let full = import(parts::CHUNK_MEMORY + vectorcraft_doc::source::SPARE_MEMORY).unwrap().0;
+    assert!(names(&full.document).contains(&"Plan"));
+    assert_eq!(import(0).err().as_deref(), Some(crate::dwg::NO_MEMORY));
+}
+
+#[cfg(not(any(target_arch = "wasm32", all(target_os = "freebsd", target_arch = "aarch64"))))]
+#[test]
+fn a_nested_dwg_reference_read_in_batches_matches_the_whole_read() {
+    crate::dwg::allow_in_process();
+    let host = host("4");
+    let plan = drawing(&[], &[], &xref_block("Detail", "detail.dwg", "4"), &insert("Detail", "0", "0"));
+    let detail = drawing(&[(9, "$ACADVER"), (1, "AC1018")], &layer("Walls", "3"), &[], &WALL.repeat(3));
+    let detail = craft_dwg::dxf_to_dwg_as(&detail, "AC1018").unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("detail.dwg");
+    std::fs::write(&path, detail).unwrap();
+    let read = |stored: &str, _: Option<&str>, _: u64| match stored {
+        "plan.dxf" => XrefFile::in_memory(stored, plan.clone()),
+        "detail.dwg" => XrefFile::Read {
+            path: path.to_string_lossy().into_owned(),
+            file: XrefData::Disk(std::sync::Arc::new(vectorcraft_doc::source::OpenFile::open(&path).unwrap())),
+        },
+        _ => XrefFile::NotFound,
+    };
+    let xrefs = Xrefs { read: &read, ..Xrefs::none() };
+    let import = |room| import_impl(Source::Borrowed(&host), &points(), &xrefs, false, room).unwrap().0;
+    let whole = import(Room::default());
+    let batched = import(super::tests_parts::NO_ROOM);
+    assert!(names(&whole.document).contains(&"Plan|Detail"));
+    assert_eq!(serde_json::to_value(&batched.document).unwrap(), serde_json::to_value(&whole.document).unwrap());
 }
 
 #[test]

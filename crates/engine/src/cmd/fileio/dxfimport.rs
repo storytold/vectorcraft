@@ -162,6 +162,8 @@ pub struct KeptXrefs(Arc<Mutex<XrefFiles>>);
 struct XrefFiles {
     /// The path and the bytes of each file.
     found: HashMap<XrefKey, (String, Arc<Vec<u8>>)>,
+    /// Kept snapshots by resolved path.
+    snapshots: HashMap<String, Vec<Arc<Vec<u8>>>>,
     /// How many bytes `found` keeps.
     kept: u64,
     /// File identities by path, including those of the drawing itself and references skipped as cycles.
@@ -191,6 +193,7 @@ impl XrefFiles {
     /// Keeps the file at `path`, which holds `bytes`, for `key`.
     fn hold(&mut self, key: XrefKey, path: String, bytes: Arc<Vec<u8>>) {
         self.kept = self.kept.saturating_add(bytes.len() as u64);
+        self.snapshots.entry(path.clone()).or_default().push(bytes.clone());
         self.found.insert(key, (path, bytes));
     }
 
@@ -202,7 +205,7 @@ impl XrefFiles {
 
     /// A later import found `file` at `path`.
     fn note_read_again(&mut self, path: &str, file: Source<'_>) {
-        if self.found.values().any(|(first_path, first)| first_path == path && holds(file, first)) {
+        if self.snapshots.get(path).is_some_and(|first| first.iter().any(|bytes| holds(file, bytes))) {
             self.unchanged_paths.insert(path.to_owned());
         } else {
             self.unchanged_paths.remove(path);
@@ -540,9 +543,10 @@ fn read_found(path: String, size: u64, max: u64) -> XrefFile {
     }
     match super::access::open_xref(&path) {
         // The file can grow after it is measured.
-        Some(file) if file.len() > max => XrefFile::TooLarge { path },
-        Some(file) => XrefFile::Read { path, file: XrefData::Disk(Arc::new(file)) },
-        None => XrefFile::NotFound,
+        Ok(Some(file)) if file.len() > max => XrefFile::TooLarge { path },
+        Ok(Some(file)) => XrefFile::Read { path, file: XrefData::Disk(Arc::new(file)) },
+        Ok(None) => XrefFile::NotFound,
+        Err(why) => XrefFile::Unreadable { path, why: why.to_string() },
     }
 }
 

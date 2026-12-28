@@ -16,7 +16,7 @@ use super::*;
 use crate::dwg::NO_MEMORY;
 
 /// Every entity in a batch of its own, and none kept in memory.
-const NO_ROOM: Room = Room { batch_bytes: 1, batches: 0, tags: 1 << 20, bytes: 1 << 30, chunk_bytes: 64 << 20 };
+pub(super) const NO_ROOM: Room = Room { batch_bytes: 1, batches: 0, tags: 1 << 20, bytes: 1 << 30, chunk_bytes: 64 << 20 };
 
 /// What `bytes` comes in as with `o`, after checking that it comes in the same in batches.
 pub(super) fn alike(bytes: &[u8], o: &ImportOptions) -> Imported {

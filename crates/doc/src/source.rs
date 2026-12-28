@@ -133,15 +133,14 @@ impl OpenFile {
 
     /// [`Self::open`], and nothing is read of a file that is not of `version`, when one is given.
     fn open_as(path: &Path, expected: Option<Version>) -> Result<Self, SourceError> {
-        let not_a_file = || SourceError::Io(io::Error::new(io::ErrorKind::InvalidInput, "not a file"));
         // Asked first: opening a pipe waits for its other end.
         if !std::fs::metadata(path)?.is_file() {
-            return Err(not_a_file());
+            return Err(if expected.is_some() { SourceError::Changed } else { io::Error::new(io::ErrorKind::InvalidInput, "not a file").into() });
         }
         let file = File::open(path)?;
         let meta = file.metadata()?;
         if !meta.is_file() {
-            return Err(not_a_file());
+            return Err(SourceError::Changed);
         }
         let version = Version::of(&meta);
         if expected.is_some_and(|expected| expected != version) {
@@ -458,7 +457,7 @@ mod tests {
     #[test]
     fn a_file_changed_replaced_or_removed_while_it_is_read_is_an_error() {
         type Change = fn(&Path);
-        let changes: [(&str, Change); 4] = [
+        let changes: [(&str, Change); 5] = [
             ("cut short", |p| File::options().write(true).open(p).unwrap().set_len(HEAD as u64).unwrap()),
             ("longer", |p| File::options().write(true).open(p).unwrap().set_len(1 << 20).unwrap()),
             ("replaced", |p| {
@@ -467,6 +466,10 @@ mod tests {
                 std::fs::rename(&new, p).unwrap();
             }),
             ("removed", |p| std::fs::remove_file(p).unwrap()),
+            ("replaced with a directory", |p| {
+                std::fs::remove_file(p).unwrap();
+                std::fs::create_dir(p).unwrap();
+            }),
         ];
         for (what, change) in changes {
             let (_dir, path, _) = file_of(HEAD * 2);

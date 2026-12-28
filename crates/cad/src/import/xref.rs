@@ -74,6 +74,8 @@ pub enum XrefFile {
     NotFound,
     /// The file at `path` holds more bytes than the import may still read.
     TooLarge { path: String },
+    /// The file at `path` was found but could not be read for `why`.
+    Unreadable { path: String, why: String },
     /// The file and its path.
     Read { path: String, file: XrefData },
 }
@@ -119,25 +121,21 @@ pub struct Xref {
 
 /// A drawing read for the references that name it.
 pub(super) struct ReadDrawing {
+    /// The drawing's tags and any source needed to read its entities again.
     pub parts: Parts<'static>,
     /// Its own external references.
     refs: Vec<Named>,
 }
 
 impl ReadDrawing {
-    /// Reads the drawing in `file`, or tells why it can't be read, as it follows the reference in the warning.
+    /// Reads the drawing in `file`, or tells why it can't be read.
     fn read(file: XrefData, room: Room) -> Result<Self, String> {
-        let parts = Parts::read_owned(file, room).map_err(|why| match why.as_str() {
-            NO_MEMORY => format!(" {XREF_MEMORY}"),
-            NO_DISK => format!(": {NO_DISK}"),
-            _ if why == SourceError::Changed.to_string() => format!(": {why}"),
-            _ => format!(" {NOT_A_DRAWING}"),
-        })?;
+        let parts = Parts::read_owned(file, room)?;
         let refs = {
             let d = Drawing::read(parts.document());
             (d.sections > 0).then(|| named(&d))
         };
-        refs.map(|refs| Self { parts, refs }).ok_or_else(|| format!(" {NOT_A_DRAWING}"))
+        refs.map(|refs| Self { parts, refs }).ok_or_else(|| NOT_A_DRAWING.into())
     }
 }
 
@@ -378,8 +376,11 @@ impl<'o, 'r> Loader<'o, 'r> {
                     return;
                 }
                 Ok(None) => return,
-                Err(why) => why,
+                Err(why) if why == NO_MEMORY => format!(" {XREF_MEMORY}"),
+                Err(why) if why == NO_DISK || why == SourceError::Changed.to_string() => format!(": {why}"),
+                Err(_) => format!(" {NOT_A_DRAWING}"),
             },
+            XrefFile::Unreadable { why, .. } => format!(": {why}"),
             XrefFile::TooLarge { .. } if self.by_memory => format!(" {XREF_MEMORY}"),
             XrefFile::TooLarge { .. } => " is past the 256 MB allowance".into(),
             XrefFile::NotFound => " wasn't found".into(),
@@ -390,8 +391,7 @@ impl<'o, 'r> Loader<'o, 'r> {
     }
 
     /// The drawing in `file`, found at `path` for a reference of `of`, with its identity and whether its
-    /// references were followed before; `None` (with a warning) when it holds `of`. A file is read once
-    /// for all the references to it.
+    /// references were followed before. Returns `None` with a warning when it holds `of`.
     fn drawing(&mut self, path: &str, file: XrefData, of: Holder<'_>) -> Result<Option<(Rc<ReadDrawing>, String, bool)>, String> {
         // Every drawing found uses the allowance, including cycles and unreadable drawings.
         if of.repeated || !self.by_memory {
@@ -404,10 +404,12 @@ impl<'o, 'r> Loader<'o, 'r> {
             return Ok(None);
         }
         let known = self.drawings.get(&identity).cloned();
-        let repeated = of.repeated || known.is_some();
+        let repeated = of.repeated || known.as_ref().is_some_and(Result::is_ok);
         let read = known.unwrap_or_else(|| {
             let read = ReadDrawing::read(file, self.room).map(Rc::new);
-            self.drawings.insert(identity.clone(), read.clone());
+            if !matches!(&read, Err(why) if *why == SourceError::Changed.to_string()) {
+                self.drawings.insert(identity.clone(), read.clone());
+            }
             read
         });
         read.map(|drawing| Some((drawing, identity, repeated)))
@@ -474,6 +476,7 @@ fn unit_points(h: &super::reader::Header, inherited: Option<f64>) -> f64 {
 #[cfg(all(test, not(target_family = "wasm")))]
 mod tests {
     use super::*;
+    use std::cell::Cell;
     use vectorcraft_doc::source::with_free;
 
     /// Loads one reference after charging the given number of bytes to the fixed allowance.
@@ -544,6 +547,46 @@ mod tests {
         assert_eq!(made(Some(0), each * 3 - 1), Err(NO_MEMORY.to_string()));
         assert_eq!(made(Some(SPARE_MEMORY + CHUNK_MEMORY), 0), Ok(3));
         assert_eq!(made(None, 0), Ok(3));
+    }
+
+    #[test]
+    fn an_alias_retries_a_file_changed_during_its_first_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("plan.dxf");
+        let bytes = b"0\nSECTION\n2\nBLOCKS\n0\nBLOCK\n8\n0\n2\nChild\n70\n4\n10\n0\n20\n0\n3\nChild\n1\nchild.dxf\n0\nENDBLK\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n0\nENDSEC\n0\nEOF\n";
+        std::fs::write(&path, bytes).unwrap();
+        let first = Arc::new(OpenFile::open(&path).unwrap());
+        let read = |stored: &str, _: Option<&str>, _| {
+            let file = match stored {
+                "plan.dxf" => first.clone(),
+                "./plan.dxf" => Arc::new(OpenFile::open(&path).unwrap()),
+                _ => return XrefFile::NotFound,
+            };
+            XrefFile::Read { path: stored.into(), file: XrefData::Disk(file) }
+        };
+        let identity = |path: &str| path.trim_start_matches("./").to_owned();
+        let xrefs = Xrefs { read: &read, identity: &identity, ..Xrefs::none() };
+        let options = ImportOptions::default();
+        let changed = Cell::new(false);
+        let changed_path = path.clone();
+        let sink = Rc::new(move |_, _, step: &str| {
+            if step == vectorcraft_doc::source::READ_STEP && !changed.replace(true) {
+                std::fs::write(&changed_path, [bytes.as_slice(), b"\n"].concat()).unwrap();
+            }
+        });
+        let refs = [("A".into(), "A".into(), Some("plan.dxf".into()), false), ("B".into(), "B".into(), Some("./plan.dxf".into()), false)];
+        with_free(Some(u64::MAX), None, || {
+            let mut loader = Loader::new(&options, &xrefs, Room::default());
+            cancel::scope(&cancel::CancelToken::new(), Some(sink), || loader.load(&refs, Holder::default()));
+            assert_eq!(
+                loader.missing,
+                [Xref { name: "A".into(), path: "plan.dxf".into() }, Xref { name: "B|Child".into(), path: "child.dxf".into() }]
+            );
+            assert_eq!(loader.files.len(), 1);
+            assert_eq!(loader.files[0].name, "B");
+            assert_eq!(loader.lookups, 0);
+            assert!(loader.warnings.iter().any(|w| w.contains(&SourceError::Changed.to_string())), "{:?}", loader.warnings);
+        });
     }
 
     /// A referenced DWG that cannot write its temporary DXF reports the disk-space error.

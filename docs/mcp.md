@@ -22474,8 +22474,8 @@ unit to the host's, as a symbol named after the reference; its layers, linetypes
 `<reference>|<name>` (its linetypes, text styles and blocks replace copies the host saved), and its dashes keep its own `$LTSCALE`. Its layer `0` is not
 renamed: art on it takes the layer of the insert that places the reference. References nest up to
 8 deep, and the blocks of each referenced drawing nest up to 8 deep within it, as the imported drawing's do; a reference back to a drawing that holds it (by any path to that file), and an overlay inside a referenced
-drawing, are not followed. There is no limit on the number of referenced drawings or on their size while there is free memory: a file is read from
-disk in parts, once for all the references to it, and the entities of a large one are converted a batch at a time. With less than about 2.5 GiB free, the next
+drawing, are not followed. There is no limit on the number of referenced drawings while there is free memory. A DWG still has an 8 GiB size limit.
+Aliases share the first read of a file. The entities of a large drawing are read again in batches for each alias. With less than about 2.5 GiB free, the next
 file can have what remains of 256 MiB for all of them, or one eighth of the free memory after reserving 512 MiB where that is more. The references of a drawing that is referenced again
 are followed again, up to 64 drawings and 256 lookups for the imported drawing and for each referenced file read; the rest are left out with a warning.
 When free memory is unknown or in the web app, one import reads at most 64 referenced drawings of 256 MiB together and looks for at most 256 references at their stored paths, found or not. A path given in `xrefPaths` does not count toward the lookup limit. A referenced file that changes while its drawing is converted is an error. A reference that isn't found, is too large or can't be read is left out with a warning naming
