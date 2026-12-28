@@ -24,7 +24,7 @@ pub struct GlyphNeeds {
 impl GlyphNeeds {
     /// The needs of `runs`, for each of the pieces they are shaped in ([`crate::shaped_texts`]), with
     /// the style of the piece. Pieces in a style that `wanted` turns down are left out.
-    pub fn by_style<'a>(runs: &'a [TextRun], wanted: impl Fn(&CharStyle) -> bool) -> impl Iterator<Item = (&'a CharStyle, Self)> {
+    pub fn by_style(runs: &[TextRun], wanted: impl Fn(&CharStyle) -> bool) -> impl Iterator<Item = (&CharStyle, Self)> {
         shaped_pieces(runs).into_iter().filter(move |p| !p.inline && wanted(p.st)).map(|p| (p.st, Self::of(&p)))
     }
 
