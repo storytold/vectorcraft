@@ -1,5 +1,5 @@
 //! A drawing's bitmaps as embedded images: RGB and gray pixels as PNG, opaque CMYK pixels of at
-//! most [`vectorcraft_doc::cmyk::MAX_CMYK_PIXELS`] as a CMYK TIFF that keeps their inks and other
+//! most [`vectorcraft_doc::cmyk::max_cmyk_pixels`] as a CMYK TIFF that keeps their inks and other
 //! CMYK pixels as sRGB, Lab pixels as sRGB, and 1-bit pixels as a two-color PNG in the colors the
 //! object gives them, with clear pixels where it gives none.
 
@@ -134,12 +134,12 @@ fn inks_rgb8(cms: &Cms, inks: [f32; 4]) -> [u8; 3] {
 }
 
 /// Pixels `r` stored for embedding, 1-bit pixels in `colors`. Fails when the pixels as RGBA would
-/// pass [`vectorcraft_doc::MAX_RASTER_ALLOC`], the limit images are drawn within, or when
+/// pass [`vectorcraft_doc::max_raster_alloc`], the limit images are drawn within, or when
 /// their buffers don't match their size.
 fn raster(r: &Raster, colors: MonoColors) -> Result<RasterImage> {
     let (w, h) = (r.width, r.height);
     let count = u64::from(w) * u64::from(h);
-    if count == 0 || count.saturating_mul(4) > vectorcraft_doc::MAX_RASTER_ALLOC {
+    if count == 0 || count.saturating_mul(4) > vectorcraft_doc::max_raster_alloc() {
         return Err(err(format!("a bitmap of {w} × {h} pixels is too large to draw")));
     }
     let n = count as usize;
@@ -176,7 +176,7 @@ fn raster(r: &Raster, colors: MonoColors) -> Result<RasterImage> {
             samples(4, px.len())?;
             // Opaque inks are kept as they are; with transparency, or past the size kept as
             // inks, the pixels become sRGB in the active color settings, which are noted.
-            if alpha.is_none() && count <= vectorcraft_doc::cmyk::MAX_CMYK_PIXELS {
+            if alpha.is_none() && count <= vectorcraft_doc::cmyk::max_cmyk_pixels() {
                 let inks = vectorcraft_doc::cmyk::Inks::new(w, h, px.clone()).ok_or_else(bad)?;
                 let tiff = inks.into_cmyk_tiff(None, None).ok_or_else(|| err("the bitmap's inks couldn't be stored"))?;
                 return stored(Arc::unwrap_or_clone(tiff.bytes), "image/tiff", (w, h), None);
@@ -262,6 +262,18 @@ mod tests {
         let img = raster(&raster_of(Pixels::Lab(vec![255, 128, 128, 0, 128, 128]), None), [None, None]).unwrap();
         let px: Vec<[u8; 4]> = decoded(&img).pixels().map(|p| p.0).collect();
         assert_eq!(px, [[255, 255, 255, 255], [0, 0, 0, 255]]);
+    }
+
+    /// Pixels are read within the limit one image has now: two take 8 bytes as RGBA or as inks.
+    #[test]
+    fn pixels_are_read_within_the_current_limit() {
+        for pixels in [Pixels::Rgb(vec![0; 6]), Pixels::Cmyk(vec![0; 8])] {
+            let r = raster_of(pixels, None);
+            let read = |max: u64| vectorcraft_doc::with_max_raster_alloc(max, || raster(&r, [None, None])).map(|i| i.blob.mime);
+            let kind = if matches!(r.pixels, Pixels::Cmyk(_)) { "image/tiff" } else { "image/png" };
+            assert_eq!(read(8).unwrap(), kind);
+            assert_eq!(read(7).unwrap_err().to_string(), "a bitmap of 2 × 1 pixels is too large to draw");
+        }
     }
 
     /// Opaque CMYK pixels are stored compressed as a CMYK TIFF that keeps their inks.

@@ -812,7 +812,7 @@ fn encode_carrying_at(
     if opts.settings.preserve_editing {
         if opts.artboards.as_ref().is_none_or(|v| v.iter().copied().eq(0..doc.artboards.len())) {
             vectorcraft_doc::cancel::check()?;
-            opts.native = Some(native()?);
+            opts.native = Some(native()?.into());
             if let Some((data, lost)) = private(doc)? {
                 opts.private_data = Some(data);
                 notes.extend(lost.into_iter().map(Note::loss));

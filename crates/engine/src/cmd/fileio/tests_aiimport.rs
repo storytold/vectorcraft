@@ -363,7 +363,7 @@ fn a_placeholder_file_with_a_vectorcraft_document_gives_its_type_as_asked() {
         for (text_as, outlined) in [(vectorcraft_pdf::TextAs::Text, false), (vectorcraft_pdf::TextAs::Outlines, true)] {
             let opts = LoadOptions { text_as, password: password.map(String::from), ..Default::default() };
             let placeholder = load::err(vectorcraft_pdf::PdfError::PlaceholderOnly);
-            let (doc, _, whole) = page_or_editing_data(name, &bytes, None, &opts, 0, Err(placeholder)).unwrap();
+            let (doc, _, whole) = page_or_editing_data(name, (&bytes).into(), None, &opts, 0, Err(placeholder)).unwrap();
             assert!(whole, "{name}: the document, not a page");
             let (mut texts, mut paths) = (0, 0);
             doc.walk(|n| {
@@ -406,7 +406,7 @@ fn check_places_outlines_of(doc: Document, shown: &Document, frames: [NodeId; 2]
     let opts = LoadOptions { text_as: vectorcraft_pdf::TextAs::Outlines, ..Default::default() };
     let placeholder = load::err(vectorcraft_pdf::PdfError::PlaceholderOnly);
     for (page, read) in [("a page", Ok((Document::new(600.0, 300.0), vec![]))), ("a placeholder", Err(placeholder))] {
-        let (doc, _, whole) = page_or_editing_data("threaded.ai", &bytes, Some(&pdf), &opts, 0, read).unwrap();
+        let (doc, _, whole) = page_or_editing_data("threaded.ai", (&bytes).into(), Some(&pdf), &opts, 0, read).unwrap();
         assert!(whole, "{page}: the document, not a page");
         let got = outline_boxes(&doc);
         assert_eq!(got.len(), want.len(), "{page}: {got:?} {want:?}");
