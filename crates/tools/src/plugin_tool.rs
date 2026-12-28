@@ -879,6 +879,12 @@ mod tests {
         acts.iter().find_map(|a| if let Action::Status(s) = a { Some(s.clone()) } else { None }).unwrap_or_default()
     }
 
+    /// Fails with the error the tool shows when `acts` are those of a failed event.
+    #[track_caller]
+    fn works(acts: &[Action]) {
+        assert_eq!(status(acts), "");
+    }
+
     #[test]
     fn every_group_a_plugin_may_join_is_a_toolbar_group() {
         for g in plugin::GROUPS {
@@ -1367,34 +1373,34 @@ mod tests {
         let mut t = PluginTool::new("tools.events", Map::new());
         let (d, s, p) = (Document::new(100.0, 100.0), Selection::default(), Default::default());
         let cx = cx(&d, &s, &p);
-        t.pointer(&cx, &ev(PointerKind::Down, 5.0, 5.0));
+        works(&t.pointer(&cx, &ev(PointerKind::Down, 5.0, 5.0)));
         assert_eq!((&t.state.1["event"]["type"], &t.state.1["state"]), (&json!("down"), &Value::Null));
-        t.pointer(&cx, &ev(PointerKind::Drag, 5.0, 6.0));
+        works(&t.pointer(&cx, &ev(PointerKind::Drag, 5.0, 6.0)));
         assert_eq!(t.state.1["event"]["moved"], json!(false), "within the tolerance");
-        t.pointer(&cx, &ev(PointerKind::Drag, 5.0, 30.0));
+        works(&t.pointer(&cx, &ev(PointerKind::Drag, 5.0, 30.0)));
         let before = t.state.1.clone();
         assert_eq!(before["event"]["moved"], json!(true));
-        t.pointer(&cx, &ev(PointerKind::Drag, 5.0, 30.0));
+        works(&t.pointer(&cx, &ev(PointerKind::Drag, 5.0, 30.0)));
         assert_eq!(t.state.1, before, "the same event isn't sent twice");
         let shift = PointerEvent { mods: Mods { shift: true, ..Mods::default() }, ..ev(PointerKind::Drag, 5.0, 30.0) };
-        t.pointer(&cx, &shift);
+        works(&t.pointer(&cx, &shift));
         assert_eq!((&t.state.1["event"]["modifiers"]["shift"], &t.state.1["state"]), (&json!(true), &before));
         assert!(t.claims_key(&cx, ToolKey::Up) && t.claims_key(&cx, ToolKey::Escape) && !t.claims_key(&cx, ToolKey::Tab));
-        t.key(&cx, ToolKey::Up, Mods::default());
-        t.key(&cx, ToolKey::Left, Mods::default());
+        works(&t.key(&cx, ToolKey::Up, Mods::default()));
+        works(&t.key(&cx, ToolKey::Left, Mods::default()));
         assert_eq!((&t.state.1["event"]["type"], &t.state.1["event"]["steps"]), (&json!("key"), &json!([-1, 1])));
-        t.pointer(&cx, &ev(PointerKind::Up, 5.0, 30.0));
+        works(&t.pointer(&cx, &ev(PointerKind::Up, 5.0, 30.0)));
         assert_eq!(t.state.1["event"]["steps"], json!([-1, 1]), "the steps count from the press");
         assert!(!t.claims_key(&cx, ToolKey::Up), "the arrows nudge again");
-        t.pointer(&cx, &ev(PointerKind::DoubleClick, 5.0, 30.0));
+        works(&t.pointer(&cx, &ev(PointerKind::DoubleClick, 5.0, 30.0)));
         assert_eq!((&t.state.1["event"]["type"], &t.state.1["event"]["steps"]), (&json!("doubleClick"), &json!([0, 0])));
         assert!(!t.busy());
         let kept = t.state.1.clone();
         let cmd = PointerEvent { mods: Mods { cmd: true, ..Mods::default() }, ..ev(PointerKind::DoubleClick, 9.0, 9.0) };
         t.pointer(&cx, &cmd);
         assert_eq!(t.state.1, kept, "a double-click with Cmd is a selection tool's");
-        t.pointer(&cx, &ev(PointerKind::Down, 5.0, 5.0));
-        t.key(&cx, ToolKey::Escape, Mods::default());
+        works(&t.pointer(&cx, &ev(PointerKind::Down, 5.0, 5.0)));
+        works(&t.key(&cx, ToolKey::Escape, Mods::default()));
         assert_eq!(t.state.1, kept, "a canceled gesture is forgotten");
         t.history_moved();
         assert_eq!(t.state.1, Value::Null);
@@ -1415,10 +1421,10 @@ mod tests {
         let mut t = PluginTool::new("tools.picks", Map::new());
         let (p, whole) = (Default::default(), Selection { anchors: Default::default(), ..s.clone() });
         let picked = json!({"anchors": [[0, 2]], "segments": []});
-        t.pointer(&cx(&d, &s, &p), &ev(PointerKind::Down, 1.0, 1.0));
+        works(&t.pointer(&cx(&d, &s, &p), &ev(PointerKind::Down, 1.0, 1.0)));
         assert_eq!(t.state.1["objects"][0]["selected"], picked);
         // The selection the preview leaves is not the one the gesture began with.
-        t.pointer(&cx(&d, &whole, &p), &ev(PointerKind::Drag, 9.0, 9.0));
+        works(&t.pointer(&cx(&d, &whole, &p), &ev(PointerKind::Drag, 9.0, 9.0)));
         assert_eq!((&t.state.1["event"]["type"], &t.state.1["objects"][0]["selected"]), (&json!("drag"), &picked));
         let back = json!({"objects": [t.state.1["objects"][0]]}).to_string();
         assert_eq!(plugin::decode(back.as_bytes()).unwrap().ids, [id]);
@@ -1430,16 +1436,16 @@ mod tests {
         let mut t = answering("tools.cancel", json!({}), &[("down", &drawn), ("drag", &drawn), ("up", &drawn)]);
         let (d, s, p) = (Document::new(100.0, 100.0), Selection::default(), Default::default());
         let cx = cx(&d, &s, &p);
-        t.pointer(&cx, &ev(PointerKind::Down, 1.0, 1.0));
+        works(&t.pointer(&cx, &ev(PointerKind::Down, 1.0, 1.0)));
         assert_eq!(t.key(&cx, ToolKey::Escape, Mods::default()), [Action::Cancel]);
         assert!(t.pointer(&cx, &ev(PointerKind::Drag, 9.0, 9.0)).is_empty() && t.pointer(&cx, &ev(PointerKind::Up, 9.0, 9.0)).is_empty());
-        t.pointer(&cx, &ev(PointerKind::Down, 1.0, 1.0));
+        works(&t.pointer(&cx, &ev(PointerKind::Down, 1.0, 1.0)));
         assert_eq!(t.deactivate(&cx), [Action::Cancel]);
-        t.pointer(&cx, &ev(PointerKind::Down, 1.0, 1.0));
+        works(&t.pointer(&cx, &ev(PointerKind::Down, 1.0, 1.0)));
         t.history_moved();
         assert_eq!(t.pointer(&cx, &ev(PointerKind::Up, 9.0, 9.0)), [Action::Cancel]);
         // Another document.
-        t.pointer(&cx, &ev(PointerKind::Down, 1.0, 1.0));
+        works(&t.pointer(&cx, &ev(PointerKind::Down, 1.0, 1.0)));
         let mut other = cx;
         other.revision = (7, 0);
         assert_eq!(t.pointer(&other, &ev(PointerKind::Up, 9.0, 9.0)), [Action::Cancel]);
@@ -1500,11 +1506,11 @@ mod tests {
 
         let mut t = PluginTool::new("tools.replaced", Map::new());
         answering("tools.replaced", json!({}), &[("down", r#"{"state":{"old":1}}"#), ("up", "{}")]);
-        t.pointer(&cx, &ev(PointerKind::Down, 1.0, 1.0));
-        t.pointer(&cx, &ev(PointerKind::Up, 1.0, 1.0));
+        works(&t.pointer(&cx, &ev(PointerKind::Down, 1.0, 1.0)));
+        works(&t.pointer(&cx, &ev(PointerKind::Up, 1.0, 1.0)));
         assert_eq!(t.state.1, json!({"old": 1}));
         install(&module::tool_keeping_input(&manifest("tools.replaced", json!({}))));
-        t.pointer(&cx, &ev(PointerKind::Down, 1.0, 1.0));
+        works(&t.pointer(&cx, &ev(PointerKind::Down, 1.0, 1.0)));
         assert_eq!(t.state.1["state"], Value::Null, "{}", t.state.1);
     }
 
@@ -1573,15 +1579,15 @@ mod tests {
         let mut t = answering("tools.gone", json!({}), &answers);
         let (d, s, p) = (Document::new(100.0, 100.0), Selection::default(), Default::default());
         let cx = cx(&d, &s, &p);
-        t.pointer(&cx, &ev(PointerKind::Down, 1.0, 1.0));
+        works(&t.pointer(&cx, &ev(PointerKind::Down, 1.0, 1.0)));
         answering("tools.gone", json!({}), &answers);
         let replaced = t.pointer(&cx, &ev(PointerKind::Drag, 9.0, 9.0));
         assert!(names(&replaced) == ["cancel", "status"] && status(&replaced).contains("was replaced"), "{replaced:?}");
-        t.pointer(&cx, &ev(PointerKind::Down, 1.0, 1.0));
+        works(&t.pointer(&cx, &ev(PointerKind::Down, 1.0, 1.0)));
         answering("tools.gone", json!({}), &answers);
         let still = t.pointer(&cx, &ev(PointerKind::Drag, 1.0, 1.0));
         assert!(names(&still) == ["cancel", "status"] && status(&still).contains("was replaced"), "the pointer didn't move: {still:?}");
-        t.pointer(&cx, &ev(PointerKind::Down, 1.0, 1.0));
+        works(&t.pointer(&cx, &ev(PointerKind::Down, 1.0, 1.0)));
         registry::remove("tools.gone");
         let gone = t.pointer(&cx, &ev(PointerKind::Up, 9.0, 9.0));
         assert_eq!(names(&gone), ["cancel", "status"]);

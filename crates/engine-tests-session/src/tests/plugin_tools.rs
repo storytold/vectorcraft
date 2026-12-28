@@ -76,6 +76,13 @@ fn gesture(s: &mut Session) -> Vec<String> {
     said
 }
 
+/// Fails with the messages in `said`, those of an event or a gesture that has to work. A plug-in's
+/// error is only shown, so without this a test fails later, at the path the plug-in did not draw.
+#[track_caller]
+fn works(said: Vec<String>) {
+    assert!(said.is_empty(), "the tool said {said:?}");
+}
+
 fn steps(s: &Session) -> Vec<String> {
     s.doc().unwrap().history.undo.iter().map(|e| e.label.clone()).collect()
 }
@@ -119,12 +126,12 @@ fn a_gesture_is_one_undo_step_named_after_the_plugin() {
     let nothing = json!({});
     let (first, last) = (objects(&[triangle(10.0, 10.0)]), objects(&[triangle(20.0, 20.0), triangle(200.0, 200.0)]));
     choose(&mut s, "engine.tool.step", &[("down", &nothing), ("drag", &first), ("up", &last)]);
-    send(&mut s, PointerKind::Down, 100.0, 100.0);
+    works(send(&mut s, PointerKind::Down, 100.0, 100.0));
     assert!(paths(&s).is_empty());
-    send(&mut s, PointerKind::Drag, 150.0, 120.0);
+    works(send(&mut s, PointerKind::Drag, 150.0, 120.0));
     assert_eq!(paths(&s).len(), 1, "the drag previews what it returned");
     assert_eq!(steps(&s), before, "a preview is no step");
-    assert!(send(&mut s, PointerKind::Up, 150.0, 120.0).is_empty());
+    works(send(&mut s, PointerKind::Up, 150.0, 120.0));
     let drawn = paths(&s);
     assert_eq!(drawn.iter().map(bounds).collect::<Vec<_>>(), [Rect::new(20.0, 20.0, 50.0, 60.0), Rect::new(200.0, 200.0, 230.0, 240.0)]);
     assert_eq!(steps(&s), [before.as_slice(), &["Ray".to_string()]].concat());
@@ -200,14 +207,36 @@ fn the_new_objects_are_selected_unless_the_preference_says_not() {
     let old = square(&mut s);
     let drawn = objects(&[triangle(10.0, 10.0)]);
     choose(&mut s, "engine.tool.selects", &[("down", &json!({})), ("drag", &drawn), ("up", &drawn)]);
-    gesture(&mut s);
+    works(gesture(&mut s));
     let new = paths(&s).last().unwrap().id;
     assert_eq!(selected(&s), [new]);
     run(&mut s, "select.set", json!({"ids": [old.0]}));
     s.prefs.select_newly_drawn_objects = false;
-    gesture(&mut s);
+    works(gesture(&mut s));
     assert_eq!(paths(&s).len(), 3);
     assert_eq!(selected(&s), [old]);
+}
+
+/// A gesture longer than the app's 200 ms for each event still draws in a test build, as on a loaded
+/// machine. A release whose time runs out takes the preview back, and [`works`] fails with the plug-in's error.
+#[test]
+fn a_gesture_that_runs_out_of_time_shows_why() {
+    use vectorcraft_plugins::TIME_BUDGET;
+    use vectorcraft_plugins::steady::{EVENT_WALL_TIME_MS, with_time_passed};
+    let mut s = session();
+    let drawn = objects(&[triangle(10.0, 10.0)]);
+    choose(&mut s, "engine.tool.slow", &[("down", &json!({})), ("drag", &drawn), ("up", &drawn)]);
+    works(with_time_passed(EVENT_WALL_TIME_MS / 2, || gesture(&mut s)));
+    let (art, before) = (paths(&s), steps(&s));
+    assert_eq!(art.len(), 1);
+    works(send(&mut s, PointerKind::Down, 100.0, 100.0));
+    works(send(&mut s, PointerKind::Drag, 150.0, 120.0));
+    assert_eq!(paths(&s).len(), 2, "the preview");
+    let said = with_time_passed(EVENT_WALL_TIME_MS, || send(&mut s, PointerKind::Up, 150.0, 120.0));
+    assert!(said.len() == 1 && said[0].contains(TIME_BUDGET), "{said:?}");
+    assert!(paths(&s) == art && steps(&s) == before, "the preview is taken back");
+    let failed = vectorcraft_testkit::catch_quiet(|| works(said)).unwrap_err();
+    assert!(failed.contains(TIME_BUDGET), "{failed}");
 }
 
 /// Changing an object keeps what the plug-in left out of it, and a transform it computed shows in
@@ -222,13 +251,13 @@ fn a_gesture_changes_the_object_it_was_given() {
     let changed = objects(&[turned]);
     choose(&mut s, "engine.tool.changes", &[("down", &json!({})), ("drag", &changed), ("up", &changed)]);
     let before = steps(&s).len();
-    assert!(gesture(&mut s).is_empty());
+    works(gesture(&mut s));
     let now = s.doc().unwrap().doc.node(id).unwrap().clone();
     assert_eq!(bounds(&now), Rect::new(75.0, 75.0, 175.0, 175.0));
     assert_eq!(now.appearance, was.appearance, "its paint stays");
     assert_eq!((paths(&s).len(), steps(&s).len()), (1, before + 1));
     // The same objects again change nothing, so they make no step.
-    gesture(&mut s);
+    works(gesture(&mut s));
     assert_eq!(steps(&s).len(), before + 1);
     run(&mut s, "edit.undo", json!({}));
     assert_eq!(s.doc().unwrap().doc.node(id).unwrap(), &was);
@@ -249,8 +278,8 @@ fn escape_undo_and_a_tool_switch_keep_nothing() {
     ];
     for (how, end) in ends {
         s.select_tool("plugin.engine.tool.cancels", view).unwrap();
-        send(&mut s, PointerKind::Down, 100.0, 100.0);
-        send(&mut s, PointerKind::Drag, 150.0, 120.0);
+        works(send(&mut s, PointerKind::Down, 100.0, 100.0));
+        works(send(&mut s, PointerKind::Drag, 150.0, 120.0));
         assert_eq!(paths(&s).len(), 2, "{how}");
         end(&mut s, view);
         assert_eq!(paths(&s), art, "{how}");
@@ -269,13 +298,13 @@ fn an_outside_edit_ends_the_gesture_at_once() {
     let drawn = objects(&[triangle(10.0, 10.0)]);
     choose(&mut s, "engine.tool.outside", &[("down", &drawn), ("drag", &drawn), ("up", &drawn)]);
     let press = |s: &mut Session| {
-        send(s, PointerKind::Down, 100.0, 100.0);
-        send(s, PointerKind::Drag, 150.0, 120.0);
+        works(send(s, PointerKind::Down, 100.0, 100.0));
+        works(send(s, PointerKind::Drag, 150.0, 120.0));
         assert!(s.tool_busy() && s.in_interaction());
     };
     let release = |s: &mut Session| {
-        send(s, PointerKind::Drag, 160.0, 120.0);
-        send(s, PointerKind::Up, 160.0, 120.0);
+        works(send(s, PointerKind::Drag, 160.0, 120.0));
+        works(send(s, PointerKind::Up, 160.0, 120.0));
     };
     let moved = steps(&s);
     press(&mut s);
@@ -341,7 +370,10 @@ fn a_failure_on_any_event_takes_the_gesture_back_and_shows_why() {
             let (drag, up) = if on_release { (&drawn, bad) } else { (bad, &drawn) };
             choose(&mut s, "engine.tool.fails", &[("down", &drawn), ("drag", drag), ("up", up)]);
             let before = (s.doc().unwrap().doc.layers.clone(), steps(&s));
-            let said = gesture(&mut s);
+            works(send(&mut s, PointerKind::Down, 100.0, 100.0));
+            let mut said = send(&mut s, PointerKind::Drag, 150.0, 120.0);
+            assert_eq!(said.is_empty(), on_release, "{bad}: {said:?}");
+            said.extend(send(&mut s, PointerKind::Up, 150.0, 120.0));
             assert!(said.len() == 1 && said[0].contains(says), "{bad}: {said:?}");
             assert_eq!((s.doc().unwrap().doc.layers.clone(), steps(&s)), before, "{bad}");
         }
@@ -631,7 +663,7 @@ fn a_plugin_removed_or_replaced_mid_drag_ends_the_gesture() {
     let other = objects(&[triangle(70.0, 70.0)]);
     let texts = [("down", other.to_string()), ("drag", other.to_string()), ("up", other.to_string())].map(|(e, v)| (e, v));
     let texts: Vec<(&str, &str)> = texts.iter().map(|(e, v)| (*e, v.as_str())).collect();
-    send(&mut s, PointerKind::Down, 100.0, 100.0);
+    works(send(&mut s, PointerKind::Down, 100.0, 100.0));
     assert_eq!(paths(&s).len(), 1);
     install(&mut s, &module::tool(&manifest("engine.tool.gone", ALL), &texts), ALL);
     assert!(paths(&s).is_empty() && !s.tool_busy(), "the preview goes at once");
@@ -639,10 +671,10 @@ fn a_plugin_removed_or_replaced_mid_drag_ends_the_gesture() {
     assert!(said.is_empty(), "{said:?}");
     assert!(paths(&s).is_empty() && steps(&s) == before);
     // The new module draws from the next press on.
-    gesture(&mut s);
+    works(gesture(&mut s));
     assert_eq!(paths(&s).iter().map(bounds).collect::<Vec<_>>(), [Rect::new(70.0, 70.0, 100.0, 110.0)]);
     run(&mut s, "edit.undo", json!({}));
-    send(&mut s, PointerKind::Down, 100.0, 100.0);
+    works(send(&mut s, PointerKind::Down, 100.0, 100.0));
     run(&mut s, "plugin.remove", json!({"id": "engine.tool.gone"}));
     assert_eq!(s.tool_id(), "selection", "its tool is gone, so another one is active");
     send(&mut s, PointerKind::Up, 150.0, 120.0);
@@ -655,14 +687,14 @@ fn a_document_switched_mid_drag_keeps_both_documents_as_they_were() {
     run(&mut s, "file.new", json!({"width": 400, "height": 400}));
     let drawn = objects(&[triangle(10.0, 10.0)]);
     choose(&mut s, "engine.tool.documents", &[("down", &drawn), ("drag", &drawn), ("up", &drawn)]);
-    send(&mut s, PointerKind::Down, 100.0, 100.0);
+    works(send(&mut s, PointerKind::Down, 100.0, 100.0));
     run(&mut s, "document.activate", json!({"index": 0}));
     send(&mut s, PointerKind::Drag, 150.0, 120.0);
     send(&mut s, PointerKind::Up, 150.0, 120.0);
     assert!(paths(&s).is_empty() && steps(&s).is_empty());
     run(&mut s, "document.activate", json!({"index": 1}));
     assert!(paths(&s).is_empty() && steps(&s).is_empty());
-    gesture(&mut s);
+    works(gesture(&mut s));
     assert_eq!(paths(&s).len(), 1);
 }
 
@@ -675,11 +707,11 @@ fn new_objects_go_where_new_art_goes() {
     choose(&mut s, "engine.tool.places", &[("down", &json!({})), ("drag", &drawn), ("up", &drawn)]);
     run(&mut s, "select.none", json!({}));
     run(&mut s, "view.drawMode", json!({"mode": "behind"}));
-    gesture(&mut s);
+    works(gesture(&mut s));
     assert_eq!(paths(&s).iter().position(|n| n.id == first), Some(1), "behind the square");
     run(&mut s, "select.set", json!({"ids": [first.0]}));
     run(&mut s, "view.drawMode", json!({"mode": "inside"}));
-    gesture(&mut s);
+    works(gesture(&mut s));
     let d = &s.doc().unwrap().doc;
     let new = paths(&s).into_iter().map(|n| n.id).max_by_key(|id| id.0).unwrap();
     assert!(d.parent_of(new).is_some() && d.parent_of(new) == d.parent_of(first), "in the clip group of the square");
