@@ -3,6 +3,8 @@
 
 use serde_json::{Value, json};
 
+#[cfg(not(target_arch = "wasm32"))]
+use super::link_paths::reads_of;
 use crate::tests_links::{BLUE, Folder, RED, open, place, png, save, session, write};
 use crate::*;
 
@@ -42,6 +44,7 @@ fn package_copies_the_files_a_linked_eps_files_native_document_places_beside_it(
 
 /// With Copy Fonts off, Package reads no placed PDF page for its type: neither a page of a PDF it
 /// copies nor a page of one another document placed and it copied already.
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn package_reads_no_placed_pdf_page_without_copy_fonts() {
     use cmd::package::PAGES_READ;
@@ -61,11 +64,14 @@ fn package_reads_no_placed_pdf_page_without_copy_fonts() {
     run(&mut s, "file.place", json!({"path": path, "page": 1}));
     run(&mut s, "file.place", json!({"path": part_path}));
     save(&mut s, &dir.file("poster.vectorcraft"));
-    for (copy_links, copy_fonts, fonts, reads, out) in [(true, false, 0, 0, "links"), (false, false, 0, 0, "neither"), (true, true, 1, 2, "both")] {
+    // The PDF itself is read once, for its copy, though two documents place it.
+    let cases = [(true, false, 0, 0, 1, "links"), (false, false, 0, 0, 0, "neither"), (true, true, 1, 2, 1, "both")];
+    for (copy_links, copy_fonts, fonts, pages, files, out) in cases {
         let before = PAGES_READ.with(std::cell::Cell::get);
-        let r = run(&mut s, "file.package", json!({"folder": dir.file(out), "copyLinks": copy_links, "copyFonts": copy_fonts}));
+        let params = json!({"folder": dir.file(out), "copyLinks": copy_links, "copyFonts": copy_fonts});
+        let (r, files_read) = reads_of("flyer.pdf", || run(&mut s, "file.package", params));
         let read = PAGES_READ.with(std::cell::Cell::get) - before;
-        assert_eq!((r["fonts"].as_u64(), read), (Some(fonts), reads), "{out}: {r}");
+        assert_eq!((r["fonts"].as_u64(), read, files_read), (Some(fonts), pages, files), "{out}: {r}");
     }
 }
 

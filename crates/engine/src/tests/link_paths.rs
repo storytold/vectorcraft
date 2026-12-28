@@ -885,27 +885,162 @@ fn package_reports_only_the_object_whose_file_is_missing() {
     assert_eq!((link.path.as_str(), link.relative.as_deref()), (STALE, Some("../../a/x.png")));
 }
 
+/// Runs `f` → its result, and how many times it read a file whose path ends in `name`.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn reads_of<T>(name: &str, f: impl FnOnce() -> T) -> (T, usize) {
+    use crate::cmd::fileio::FILES_READ;
+    FILES_READ.with(|r| r.borrow_mut().clear());
+    let out = f();
+    (out, FILES_READ.with(std::cell::RefCell::take).iter().filter(|path| path.ends_with(name)).count())
+}
+
+/// A document over the limit of files a package copies is refused at the first file past the limit. The
+/// files after it are not read.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn package_reads_no_file_past_the_limit_of_copies() {
+    use crate::cmd::package::COPIES_ALLOWED;
+    let dir = Folder::new("package-limit");
+    let mut s = session();
+    for i in 0..5_u8 {
+        let path = dir.file(&format!("{i}/pic.png"));
+        write(&path, &png(8, 8, [i, 0, 0]));
+        place(&mut s, &path);
+    }
+    s.doc_mut().unwrap().path = Some(dir.file("doc.vectorcraft"));
+    let params = json!({"folder": dir.file("out"), "copyFonts": false, "report": false});
+    COPIES_ALLOWED.set(Some(2));
+    let (r, reads) = reads_of("pic.png", || s.execute("file.package", &params));
+    COPIES_ALLOWED.set(None);
+    assert!(r.unwrap_err().to_string().contains("package dependencies in smaller parts"));
+    assert_eq!((reads, dir.0.join("out").exists()), (3, false));
+    let (r, reads) = reads_of("pic.png", || s.execute("file.package", &params).unwrap());
+    assert_eq!((&r["links"], reads), (&json!(5), 5), "{r}");
+}
+
+/// A file that is there but can't be read is tried once for all the stored paths that lead to it, and
+/// takes no place within the limit of copies when the document holds only a preview of it.
+#[cfg(unix)]
+#[test]
+fn package_reports_an_unreadable_file_when_no_more_can_be_copied() {
+    use crate::cmd::package::COPIES_ALLOWED;
+    use std::os::unix::fs::PermissionsExt;
+    let dir = Folder::new("package-limit-unreadable");
+    let mut s = session();
+    write(&dir.file("ok/pic.png"), &png(8, 8, BLUE));
+    write(&dir.file("a/x.png"), &png(600, 300, RED));
+    // The readable file is the bottom object's, so it is copied first.
+    place(&mut s, &dir.file("ok/pic.png"));
+    for path in [STALE, r"\\192.0.2.1\other\x.png"] {
+        let id = place(&mut s, &dir.file("a/x.png"));
+        let link = image_link_mut(&mut s, id);
+        link.path = path.into();
+        link.relative = Some("a/x.png".into());
+    }
+    s.doc_mut().unwrap().path = Some(dir.file("doc.vectorcraft"));
+    for blob in std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).images.values_mut() {
+        blob.proxy = Some(blob.bytes.clone());
+    }
+    let unreadable = dir.file("a/x.png");
+    std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o000)).unwrap();
+    // Where permissions don't hold (root), there is no such file.
+    if std::fs::read(&unreadable).is_ok() {
+        return;
+    }
+    let params = json!({"folder": dir.file("out"), "copyFonts": false, "report": false});
+    for limit in [2, 1] {
+        COPIES_ALLOWED.set(Some(limit));
+        let (r, read) = reads_of("a/x.png", || s.execute("file.package", &params));
+        COPIES_ALLOWED.set(None);
+        let r = r.unwrap();
+        assert_eq!((&r["links"], &r["missingLinks"], read), (&json!(1), &json!(["x.png", "x.png"]), 1), "limit {limit}: {r}");
+    }
+}
+
+/// The copies of files with one name are numbered in the order of the objects that show them, also
+/// when a file between them stands between two versions held of one file that is missing or can't be read.
+#[test]
+fn package_numbers_held_versions_in_the_order_of_their_objects() {
+    let dir = Folder::new("package-held-order");
+    let (gone, other) = (dir.file("x.png"), dir.file("other/x.png"));
+    let green = [0, 255, 0];
+    write(&other, &png(600, 300, green));
+    let mut s = session();
+    write(&gone, &png(600, 300, RED));
+    place(&mut s, &gone);
+    place(&mut s, &other);
+    write(&gone, &png(600, 300, BLUE));
+    place(&mut s, &gone);
+    s.doc_mut().unwrap().path = Some(dir.file("doc.vectorcraft"));
+    let check = |s: &mut Session, case: &str| {
+        let (r, folder) = package(s, &dir);
+        assert_eq!((&r["links"], &r["missingLinks"]), (&json!(3), &json!([])), "{case}: {r}");
+        let copies = ["x.png", "x 2.png", "x 3.png"].map(|name| std::fs::read(folder.join("Links").join(name)).unwrap());
+        assert!(copies == [RED, green, BLUE].map(|color| png(600, 300, color)), "{case}: {r}");
+        std::fs::remove_dir_all(dir.0.join("out")).unwrap();
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&gone, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Where permissions don't hold (root), the file is read.
+        if std::fs::read(&gone).is_err() {
+            check(&mut s, "unreadable");
+        }
+    }
+    std::fs::remove_file(&gone).unwrap();
+    check(&mut s, "missing");
+}
+
+/// Writes a PDF of `page` pages with type in `font` on the last one to `dir/relative`.
+fn write_typed_pdf(dir: &Folder, relative: &str, page: u32, font: &str) {
+    let mut art = session();
+    for _ in 1..page {
+        art.execute("artboard.new", &json!({"x": 1000, "y": 0, "width": 400, "height": 300})).unwrap();
+    }
+    let x = if page == 1 { 10 } else { 1010 };
+    art.execute("text.create", &json!({"x": x, "y": 40, "text": "Page", "font": font})).unwrap();
+    let pdf = art.execute("document.serialize", &json!({"format": "pdf", "preserveEditing": false})).unwrap();
+    write(&dir.file(relative), &vectorcraft_format::base64_decode(pdf["dataBase64"].as_str().unwrap()).unwrap());
+}
+
+/// Places `page` of `dir/relative` with a stored path on another computer, so that only the relative
+/// path leads to the file.
+fn place_by_relative(s: &mut Session, dir: &Folder, relative: &str, page: u32) {
+    let placed = s.execute("file.place", &json!({"path": dir.file(relative), "page": page})).unwrap();
+    let id = NodeId(placed["ids"][0].as_u64().unwrap());
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let Some(NodeKind::PlacedDocument(p)) = doc.node_mut(id).map(|n| &mut n.kind) else { panic!("not a placed document") };
+    p.link.path = r"\\192.0.2.1\share\x.pdf".into();
+    p.link.relative = Some(relative.into());
+}
+
+/// A PDF that two stored paths lead to is read once for its copy and the fonts of its pages, and once
+/// for the fonts alone.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn package_reads_a_file_that_two_stored_paths_lead_to_once() {
+    let dir = Folder::new("package-fonts-one-read");
+    write_typed_pdf(&dir, "a/x.pdf", 1, "SourceSans3-Regular");
+    let mut s = session();
+    s.execute("file.place", &json!({"path": dir.file("a/x.pdf"), "page": 1})).unwrap();
+    place_by_relative(&mut s, &dir, "a/x.pdf", 1);
+    s.doc_mut().unwrap().path = Some(dir.file("doc.vectorcraft"));
+    for (copy_links, links) in [(true, 1), (false, 0)] {
+        let params = json!({"copyLinks": copy_links, "report": false});
+        let (r, reads) = reads_of("x.pdf", || s.execute("file.package", &params).unwrap());
+        assert_eq!((&r["links"], &r["fonts"], reads), (&json!(links), &json!(1), 1), "copyLinks {copy_links}: {r}");
+    }
+}
+
 /// The fonts of placed pages are read from the file each object finds, with and without its copy.
 #[test]
 fn package_reads_the_fonts_of_the_page_each_object_finds() {
     let dir = Folder::new("package-fonts-per-relative");
     let mut s = session();
     for (relative, page, font) in [("a/x.pdf", 1, "SourceSans3-Regular"), ("b/x.pdf", 2, "SourceSans3-Semibold")] {
-        // The type is on the last page.
-        let mut art = session();
-        for _ in 1..page {
-            art.execute("artboard.new", &json!({"x": 1000, "y": 0, "width": 400, "height": 300})).unwrap();
-        }
-        let x = if page == 1 { 10 } else { 1010 };
-        art.execute("text.create", &json!({"x": x, "y": 40, "text": "Page", "font": font})).unwrap();
-        let pdf = art.execute("document.serialize", &json!({"format": "pdf", "preserveEditing": false})).unwrap();
-        write(&dir.file(relative), &vectorcraft_format::base64_decode(pdf["dataBase64"].as_str().unwrap()).unwrap());
-        let placed = s.execute("file.place", &json!({"path": dir.file(relative), "page": page})).unwrap();
-        let id = NodeId(placed["ids"][0].as_u64().unwrap());
-        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
-        let Some(NodeKind::PlacedDocument(p)) = doc.node_mut(id).map(|n| &mut n.kind) else { panic!("not a placed document") };
-        p.link.path = r"\\192.0.2.1\share\x.pdf".into();
-        p.link.relative = Some(relative.into());
+        write_typed_pdf(&dir, relative, page, font);
+        place_by_relative(&mut s, &dir, relative, page);
     }
     s.doc_mut().unwrap().path = Some(dir.file("doc.vectorcraft"));
     // The document holds only previews, so the fonts come from the files.
