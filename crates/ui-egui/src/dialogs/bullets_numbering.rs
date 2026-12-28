@@ -29,12 +29,11 @@ use std::sync::{Arc, Weak};
 
 use craft::behavior::{EditEvent, EditEvents, Mixed, Selection, keyed};
 use craft::ui::choice::Checkbox;
-use craft::ui::contract::{Bind, Entry, Props as _, Sampler as _, SelectMode, Show as _, ShowCollection as _, ShowContainer as _};
+use craft::ui::contract::{Bind, Entry, FieldLayout, Props as _, Sampler as _, SelectMode, Show as _, ShowCollection as _, ShowContainer as _};
 use craft::ui::dialog::{Dialog, DialogId, DialogOutput, DialogResult, DialogStack, FieldRefusal, HeldAnswer, HeldOk, StackDialog, dialog_id};
-use craft::ui::display::Text;
 use craft::ui::form::{Field, FieldGroup};
 use craft::ui::layout_components::{Row, Stack};
-use craft::ui::list::ThumbAspect;
+use craft::ui::list::{ThumbAspect, ThumbPoints, ThumbSize};
 use craft::ui::pickers::Select;
 use craft::ui::primitives::{HAlign, IconSpec, TextRun};
 use craft::ui::runtime::env::{Env, Label, LengthUnits};
@@ -66,6 +65,8 @@ const CMD: &str = "text.setFormat";
 const TABS: [&str; 2] = ["bullets", "numbers"];
 /// The `listAlign` values, in the order Alignment lists them.
 const ALIGNS: [&str; 2] = ["left", "right"];
+/// The side of a preset tile, wide enough for the longest number style.
+const PRESET_SIDE: ThumbSize = ThumbSize::Custom(ThumbPoints::new(60));
 /// The indents `text.setFormat` keeps (points): a value typed outside them becomes the nearer end.
 const INDENTS: std::ops::RangeInclusive<f64> = -1296.0..=1296.0;
 
@@ -345,7 +346,6 @@ impl BulletsDialog {
             Some("bullet") => presets.iter().position(|(_, key, _)| shown == Some(*key)),
             _ => None,
         };
-        Text::new(tl!("Bullet Character:")).show(ui);
         let tiles: Vec<Preset> = presets
             .iter()
             .enumerate()
@@ -368,7 +368,6 @@ impl BulletsDialog {
             Some("number") => shown.and_then(|s| NumberStyle::ALL.iter().position(|&n| n == s)).map(|i| i + 1),
             _ => None,
         };
-        Text::new(tl!("Number Style:")).show(ui);
         // Screen readers name each style by its first three numbers, as the Numbered List presets do.
         let none = Preset { at: 0, name: tl!("None").to_owned(), face: Face::Glyph(BulletGlyph::of(None)) };
         let styles = NumberStyle::ALL.iter().enumerate().map(|(i, &style)| Preset {
@@ -431,23 +430,25 @@ impl BulletsDialog {
     }
 }
 
-/// A row of preset tiles named `label`, `current` selected, one tile of each of `presets`. Returns the tile the user
-/// picked this pass, never the one already selected.
+/// The caption `label` over a row of preset tiles that it names, `current` selected, one tile of each of `presets`.
+/// Returns the tile the user picked this pass, never the one already selected.
 fn preset_row(ui: &mut Ui, label: &'static str, presets: &[Preset], current: Option<usize>) -> Option<usize> {
     let mut selection = current.map_or_else(Selection::default, Selection::single);
     let source = keyed(presets, |p: &Preset| p.at);
-    let grid = TileGrid::new(label).select(SelectMode::Single).caption(CaptionPlace::None).natural_height(true);
-    let _ = grid.selection(Bind::bound(&mut selection)).show_items(ui, &source, &mut |at, _| {
-        let Some(preset) = presets.get(*at) else { return Tile::new(String::new()) };
-        let face = preset.face.clone();
-        Tile::new(preset.name.clone()).thumb(ThumbAspect::SQUARE, move |cx, rect| {
-            cx.with_draw(|draw| match &face {
-                Face::Glyph(glyph) => draw.icon(rect, &IconSpec::glyph(*glyph)),
-                Face::Text(text) => {
-                    let _ = draw.text(rect, &TextRun::new(text.as_str()).align(HAlign::Center));
-                }
+    Field::new(label).layout(FieldLayout::Above).show(ui, |ui, _| {
+        let grid = TileGrid::new(label).select(SelectMode::Single).caption(CaptionPlace::None).natural_height(true);
+        let _ = grid.thumb_size(PRESET_SIDE).selection(Bind::bound(&mut selection)).show_items(ui, &source, &mut |at, _| {
+            let Some(preset) = presets.get(*at) else { return Tile::new(String::new()) };
+            let face = preset.face.clone();
+            Tile::new(preset.name.clone()).thumb(ThumbAspect::SQUARE, move |cx, rect| {
+                cx.with_draw(|draw| match &face {
+                    Face::Glyph(glyph) => draw.icon(rect, &IconSpec::glyph(*glyph)),
+                    Face::Text(text) => {
+                        let _ = draw.text(rect, &TextRun::new(text.as_str()).align(HAlign::Center));
+                    }
+                })
             })
-        })
+        });
     });
     selection.lead.filter(|at| Some(*at) != current)
 }
@@ -903,6 +904,29 @@ mod tests {
         app.session.commit_interaction().unwrap();
         app.run("document.activate", json!({"index": 0})).unwrap();
         assert_eq!(first(&app, id), opening);
+    }
+
+    /// In a narrow window, None, Filled Dot and Dash share a row under the caption, and a click on the caption moves
+    /// the focus to the tiles.
+    #[test]
+    fn the_bullets_share_rows_under_a_caption_that_focuses_them() {
+        use crate::tests::panel_harness::Panel;
+
+        let mut panel = Panel::new(app().0, crate::tests::picks::dialogs);
+        panel.exact_window(egui::vec2(360.0, 1000.0));
+        panel.app().run("ui.bulletsAndNumbering", json!({})).unwrap();
+        panel.frame();
+        let caption = panel.painted("Bullet Character:")[0];
+        let none = panel.rect("None");
+        assert!(caption.bottom() <= none.top(), "{caption} {none}");
+        for name in ["Filled Dot", "Dash"] {
+            let tile = panel.rect(name);
+            assert!((tile.top() - none.top()).abs() < 1.0, "{name} at {tile}, None at {none}");
+        }
+
+        assert_eq!(panel.focus_name().as_deref(), Some("Level:"));
+        panel.click_at(caption.center());
+        assert_eq!(panel.focus_name().as_deref(), Some("None"));
     }
 
     #[test]
