@@ -2126,8 +2126,19 @@ mod tests {
     fn opening_the_panel_keeps_the_documents_playback() {
         let (mut app, group) = grouped_app();
         app.ui.action_playback.speed = PlaybackSpeed::Step;
-        let entries = entry_ids(&app, "shape.rectangle");
-        run(&mut app, PLAY_ENTRY, json!({ "id": group }));
+        let entries: Vec<u64> = app
+            .session
+            .active()
+            .unwrap()
+            .action_studio
+            .nodes
+            .iter()
+            .filter_map(|node| if let LiveNode::Group(g) = node { Some(&g.children) } else { None })
+            .flatten()
+            .map(|entry| entry.id)
+            .collect();
+        assert_eq!(entries.len(), 2);
+        app.run(PLAY_ENTRY, json!({ "id": group })).unwrap();
         let mut panel = Panel::new(app, show);
         assert_eq!(panel.app().ui.action_studio_ui.playing.as_ref().map(|playing| playing.entries.clone()), Some(entries));
         run(&mut panel.app(), "file.new", json!({ "width": 100, "height": 100 }));
