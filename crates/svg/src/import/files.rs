@@ -169,6 +169,8 @@ pub(in crate::import) struct Files {
     not_held: AtomicBool,
     /// Files that the `<feImage>`s of filters link to were left out.
     linked_from_filter: AtomicBool,
+    /// An image was left out as the linked SVG file showing it was past a limit when it was read ([`SKIPPED_LINKS`]).
+    skipped_links: AtomicBool,
     /// The bytes of the data URLs of files that the filters in use hold so far, each filter's its own.
     held_by_filters: AtomicUsize,
     /// The bytes of them that the effects of the objects made so far hold, each object's its own.
@@ -1148,11 +1150,14 @@ impl Files {
 
     /// Does the linked SVG file usvg is reading leave out `link` past the limits on reading its links?
     fn is_capped_link(&self, link: &Arc<str>) -> bool {
-        self.within.lock().is_ok_and(|w| {
-            w.last()
-                .and_then(Option::as_ref)
-                .is_some_and(|file| file.skipped_links.contains(link) || self.capped_links.contains(&(file.id.clone(), link.clone())))
-        })
+        self.within
+            .lock()
+            .is_ok_and(|w| w.last().and_then(Option::as_ref).is_some_and(|file| self.capped_links.contains(&(file.id.clone(), link.clone()))))
+    }
+
+    /// Is `link` one of the [`SvgFile::skipped_links`] of the linked SVG file usvg is reading?
+    fn is_skipped_link(&self, link: &Arc<str>) -> bool {
+        self.within.lock().is_ok_and(|w| w.last().and_then(Option::as_ref).is_some_and(|file| file.skipped_links.contains(link)))
     }
 
     /// The link of the image whose data usvg got as `kind`.
@@ -1227,6 +1232,9 @@ impl Files {
         }
         if self.linked_from_filter.load(Ordering::Relaxed) {
             notes.push(LINKED_FROM_FILTER.into());
+        }
+        if self.skipped_links.load(Ordering::Relaxed) {
+            notes.push(SKIPPED_LINKS.into());
         }
         notes.extend(self.outside_note());
         if let Ok(warnings) = self.changes.lock() {
@@ -1342,6 +1350,7 @@ impl Files {
                     None if is_data(&link) => leave_out(&self.unreadable, true),
                     // Blank links and `#id` references name no external file.
                     None if self.in_data_url() => leave_out(&self.not_held, circles::outside::is_outside(&link)),
+                    None if self.is_skipped_link(&link) => leave_out(&self.skipped_links, true),
                     // A warning for the limit covers each capped image href in this file.
                     None => leave_out(&self.linked_from_filter, !self.is_capped_link(&link) && self.is_from_filter(&link)),
                 }
@@ -1811,7 +1820,6 @@ impl Files {
         let inside = reuse.into_images(usage);
         self.depth.store(used + height, Ordering::Relaxed);
         let file_id = file.as_ref().map(|f| f.id.clone());
-        let skipped_links = file.as_ref().is_some_and(|file| !file.skipped_links.is_empty());
         let within = self.within.lock().ok().map(|mut w| w.push(file)).is_some();
         // usvg's `Tree::from_data_nested`, except that hrefs to files go to the resolver.
         let nested = usvg::Options {
@@ -1845,12 +1853,6 @@ impl Files {
             self.set_spent(budget::Cost { tests: after.tests, rule_tests: after.rule_tests, searched: after.searched, ..spent });
             return None;
         };
-        if skipped_links
-            && let Ok(mut warnings) = self.changes.lock()
-            && !warnings.iter().any(|w| w == SKIPPED_LINKS)
-        {
-            warnings.push(SKIPPED_LINKS.into());
-        }
         self.note_text(text);
         self.note_outside(&keyed, file_id, outside);
         if let Ok(mut all) = self.groups.lock() {
@@ -1879,10 +1881,7 @@ impl Files {
             Err(e) => {
                 let (result, tests) = budget::check_spending(edited, budget::Cost { elements: u64::MAX, bytes: u64::MAX, ..left }, usize::MAX);
                 self.set_spent(most(spent.add(tests), self.spent()));
-                match result {
-                    Err(past @ (SvgError::StylesTooComplex | SvgError::NoMemory)) => Err(past),
-                    _ => Err(e),
-                }
+                Err(if matches!(result, Err(SvgError::StylesTooComplex)) { SvgError::StylesTooComplex } else { e })
             }
         }
     }
@@ -2574,6 +2573,25 @@ mod tests {
             } else {
                 assert_eq!(notes, ["images were left out: they are too large for the available memory"]);
             }
+        }
+    }
+
+    /// A linked file that is no image, or that can't be unpacked, leaves the limits as they were.
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn a_rejected_linked_file_adds_no_chunks() {
+        let packed = crate::compress(&"no image ".repeat(20));
+        for bytes in [vec![b' '; 100], packed] {
+            let served = [("a.svg", bytes)];
+            let limits = chunks::with_chunks_of(10, 10, || {
+                chunks::reading("<svg/>", || {
+                    let (log, files) = read_links(&["a.svg"], &served, 0, 0);
+                    assert_eq!(log, ["a.svg"]);
+                    assert!(!matches!(files.sources.get("a.svg"), Some(Source::Svg(_))));
+                    (chunks::most(1), chunks::most_unpacked())
+                })
+            });
+            assert_eq!(limits, (1, crate::MAX_SVGZ));
         }
     }
 

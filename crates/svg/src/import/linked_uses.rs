@@ -849,6 +849,9 @@ impl<'o> Art<'o> {
         };
         if is_own || (self.own_path.is_none() && self.own.is_none() && is_alike()) {
             self.own = Some(self.files.len());
+            if let Some(credit) = credit {
+                credit.mark_counted();
+            }
         } else if let Some(credit) = credit {
             credit.keep();
         }
@@ -1309,13 +1312,19 @@ mod tests {
     fn a_link_to_the_imported_svg_without_a_known_path_counts_it_once() {
         let svg = format!(r##"<svg xmlns="{SVG_NS}"><defs><rect id="art" width="1" height="1"/></defs><use href="own.svg#art"/></svg>"##);
         let folder = std::env::temp_dir();
-        let read = |path: &str| Some((svg.as_bytes().to_vec(), LinkInfo::new(path)));
+        let own = std::sync::Mutex::new(String::new());
+        let read = |path: &str| {
+            *own.lock().unwrap() = path.to_string();
+            Some((svg.as_bytes().to_vec(), LinkInfo::new(path)))
+        };
         let opts = ImportOptions { folder: folder.to_str(), file: None, read: Some(&read) };
         chunks::with_chunks_of(svg.len() as u64, u64::MAX, || {
             chunks::reading(&svg, || {
                 let (joined, _) = joined(&svg, &opts).unwrap();
                 assert!(joined.contains(r##"href="#art""##));
                 assert_eq!(chunks::most(1), 1);
+                let own = identity(&own.lock().unwrap());
+                assert!(chunks::add_file(own, svg.as_bytes()).is_none(), "an image link to it adds nothing either");
             });
         });
     }

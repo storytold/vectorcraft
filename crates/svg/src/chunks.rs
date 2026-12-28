@@ -170,6 +170,11 @@ impl FileCredit {
     pub(crate) fn keep(mut self) {
         self.before = None;
     }
+
+    /// Takes the file's length back and leaves it counted: it is the imported SVG, whose length counts already.
+    pub(crate) fn mark_counted(mut self) {
+        CURRENT.set(self.before.take());
+    }
 }
 
 impl Drop for FileCredit {

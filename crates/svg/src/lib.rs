@@ -733,8 +733,8 @@ pub fn import_with(svg: &str, opts: &ImportOptions) -> Result<(Document, Vec<Str
 }
 
 /// [`import_with`], capping the objects the document may expand to at `max_nodes` for each chunk of the
-/// SVG: 64 MiB of its text, or as many elements as one chunk may expand to. In the web app the cap holds
-/// for the whole SVG.
+/// SVG: 64 MiB of its text, or as many elements as one chunk may expand to. The SVG files it links to, and
+/// the files those show, count with it. In the web app the cap holds for the whole SVG.
 pub fn import_within(svg: &str, opts: &ImportOptions, max_nodes: usize) -> Result<(Document, Vec<String>), SvgError> {
     // usvg converts the tree by recursion, in large stack frames: the nesting it is given is
     // capped (`import::depth`), and it gets room for that cap whatever thread asks.
