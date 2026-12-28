@@ -143,7 +143,8 @@ impl Builder {
             && overlay_copy_work(n, self.overlay_work, 0) <= self.overlay_work
         {
             let cost = copy_cost(n, 0);
-            let bytes = cost.pixels.saturating_mul(PIXEL_MEMORY).saturating_add(cost.work.saturating_mul(WORK_MEMORY));
+            let bytes =
+                cost.pixels.saturating_mul(PIXEL_MEMORY).saturating_add(cost.work.saturating_mul(WORK_MEMORY)).saturating_add(encoded_copy_bytes(n));
             self.take_memory(bytes, bytes);
         }
         !self.no_memory
@@ -162,7 +163,7 @@ impl Builder {
             af::Pixels::Encoded(file) if crate::load::keeps_without_pixels(file) => (file.len() as u64).saturating_mul(2),
             af::Pixels::Encoded(file) => {
                 let (w, h) = vectorcraft_doc::header_size(file).unwrap_or((img.width, img.height));
-                pixels(w, h)
+                pixels(w, h).saturating_add(file.len() as u64)
             }
             _ => pixels(img.width, img.height),
         };
@@ -179,6 +180,17 @@ impl Builder {
         vectorcraft_doc::cancel::check()?;
         if self.no_memory { Err(SourceError::Memory.into()) } else { Ok(()) }
     }
+}
+
+/// The encoded image and pixel mask bytes copied with the subtree.
+fn encoded_copy_bytes(n: &af::Node) -> u64 {
+    let len = |img: &af::Image| match &img.pixels {
+        af::Pixels::Encoded(file) => file.len() as u64,
+        _ => 0,
+    };
+    let image = if let Kind::Image(img) = &n.kind { len(img) } else { 0 };
+    let own = image.saturating_add(n.pixel_mask.as_ref().map_or(0, len));
+    n.children.iter().fold(own, |bytes, child| bytes.saturating_add(encoded_copy_bytes(child)))
 }
 
 /// The work that `overlay::apply` charges for copying the subtree, counted up to the first excess.
@@ -337,6 +349,44 @@ mod tests {
         b.memory = Some(MemoryCheck::due());
         let n = node(Kind::Group, vec![], vec![]);
         with_free(Some(SPARE_MEMORY), None, || assert!(!b.goes_on_to(&n)));
+    }
+
+    #[test]
+    fn a_node_is_left_unmapped_when_its_pixel_mask_does_not_fit() {
+        use super::super::Affine;
+
+        let mut b = Builder::in_portion(1.0, two_chunks());
+        b.memory = Some(MemoryCheck::due());
+        let mut n = node(Kind::Group, vec![], vec![]);
+        with_free(Some(SPARE_MEMORY + MIB), None, || {
+            assert!(b.node(&n, Affine::IDENTITY, &mut Vec::new(), false, 0).is_some());
+            n.pixel_mask = Some(raw_image(4096));
+            assert!(b.node(&n, Affine::IDENTITY, &mut Vec::new(), false, 0).is_none());
+        });
+        assert_eq!(b.finish().unwrap_err().to_string(), SourceError::Memory.to_string());
+    }
+
+    #[test]
+    fn a_master_page_is_left_unmapped_when_one_of_its_objects_does_not_fit() {
+        let instance = node(Kind::MasterInstance { master: 0, page: 0, master_page: 0, count: 1 }, vec![], vec![]);
+        let mut small = raw_image(1);
+        small.pixels = af::Pixels::Rgba8(vec![255; 4]);
+        let objects = vec![node(Kind::Image(small), vec![], vec![]), node(Kind::Image(raw_image(4096)), vec![], vec![])];
+        let bounds = af::Rect { x0: 0.0, y0: 0.0, x1: 4096.0, y1: 4096.0 };
+        let spread = |nodes| af::Spread { bounds, pages: vec![bounds], transparent: false, nodes };
+        let doc = af::Document {
+            dpi: 72.0,
+            spreads: vec![spread(vec![instance])],
+            masters: vec![spread(vec![node(Kind::Layer, vec![], objects)])],
+            saved_by: None,
+            warnings: vec![],
+            cmyk_profile: None,
+        };
+        let mut b = Builder::in_portion(1.0, two_chunks());
+        with_free(Some(SPARE_MEMORY + MIB), None, || b.document(&doc)).unwrap();
+        assert_eq!(b.doc.images.len(), 1);
+        assert!(b.masters.is_empty());
+        assert_eq!(b.finish().unwrap_err().to_string(), SourceError::Memory.to_string());
     }
 
     #[test]

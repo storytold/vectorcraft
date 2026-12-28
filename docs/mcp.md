@@ -24810,8 +24810,9 @@ read, and an RGB ICC profile the document names is kept. Otherwise the composite
 size (at 1 ppi when that would take less). When it has fewer pixels than the canvas, the reply's `warnings` name both
 sizes and why the layers were not combined. A full-size composite or preview the file names but doesn't hold or
 can't be decoded is an error. The limits on combining layers and on the file's list of layers (256 MB and 1,048,576
-values) hold for each 64 MB of the file. The work limit covers 64 plain layers at the largest canvas size that can
-be combined. A layer mask counts as another layer. The list can't exceed 2 GB or 4,194,304 values. A list of more
+values) hold for each 64 MB of the file. The work limit equals the pixel work of 64 plain layers at the largest
+canvas size that can be combined. Reading the file's lists and processing each enabled layer mask also count toward
+the limit. The list can't exceed 2 GB or 4,194,304 values. A list of more
 than 256 MB that needs more memory than is free is refused with an error. In the web app the limits hold for the
 whole file. The limits on the canvas and on one image are the same for a file of any size.
 `file.place {path}` links the file like any image, and `links.update` and `links.relink` read it again the same way.

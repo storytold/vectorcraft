@@ -370,6 +370,8 @@ impl Builder {
         lut
     }
 
+    /// Maps `img` into a document image. Returns `None` if it cannot be decoded or if mapping stopped
+    /// ([`Self::stopped`]).
     pub(super) fn image(&mut self, img: &af::Image, to_doc: Affine) -> Option<NodeKind> {
         if !self.has_memory_for(img) {
             return None;

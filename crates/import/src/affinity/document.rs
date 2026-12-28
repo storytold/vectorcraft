@@ -35,6 +35,8 @@ impl Builder {
         }
     }
 
+    /// Maps `d` into the builder's document. Returns `Ok(())` early if mapping stopped, so the caller
+    /// checks [`Self::finish`].
     pub(super) fn document(&mut self, d: &af::Document) -> Result<()> {
         if self.stopped() {
             return Ok(());

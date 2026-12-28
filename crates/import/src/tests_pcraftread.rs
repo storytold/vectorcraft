@@ -51,29 +51,35 @@ fn a_long_manifest_needs_free_memory() {
     use super::pcraftread::{image_in_chunks, limits};
     use vectorcraft_doc::source::{SPARE_MEMORY, Source, SourceError, with_free};
 
-    let file = Bundle::new(vec![plain([255, 0, 0, 255], 1.0)]).bytes();
+    let mut bundle = Bundle::new(vec![plain([255, 0, 0, 255], 1.0)]);
+    let file = bundle.bytes();
     let size = super::zip::entries(&file).unwrap().into_iter().find(|(name, _)| name == "manifest.json").unwrap().1.len() as u64;
     let mut one = limits();
     one.max_json = size.div_ceil(2);
-    let read = |one, free| {
-        with_free(Some(free), None, || image_in_chunks(Source::Borrowed(&file), (file.len() as u64).div_ceil(2), one, u64::MAX))
+    let read = |file: &[u8], one, free| {
+        with_free(Some(free), None, || image_in_chunks(Source::Borrowed(file), (file.len() as u64).div_ceil(2), one, u64::MAX))
             .map(|(img, _)| (img.width, img.note))
             .map_err(|e| e.to_string())
     };
     let room = SPARE_MEMORY + 4 * size;
-    assert_eq!(read(one, room - 1), Err(SourceError::Memory.to_string()));
-    let (width, note) = read(one, room).unwrap();
+    assert_eq!(read(&file, one, room - 1), Err(SourceError::Memory.to_string()));
+    let (width, note) = read(&file, one, room).unwrap();
     assert_eq!(width, 30);
-    assert!(note.unwrap().contains("isn't enough free memory to combine its layers"));
-    assert_eq!(read(one, room + 3 * (1 << 20)), Ok((300, None)));
+    let reason = "isn't enough free memory to combine its layers";
+    assert!(note.unwrap().contains(reason));
+    assert_eq!(read(&file, one, room + 3 * (1 << 20)), Ok((300, None)));
+
+    bundle.preview = None;
+    let error = read(&bundle.bytes(), one, room).unwrap_err();
+    assert!(error.contains(reason), "{error}");
 
     let mut too_small = one;
     too_small.max_entry = size - 1;
-    let error = read(too_small, 0).unwrap_err();
+    let error = read(&file, too_small, 0).unwrap_err();
     assert!(error.contains("limit exceeded") && error.contains("manifest.json"), "{error}");
     let mut short = one;
     short.max_json = size;
-    assert_eq!(read(short, 0), Ok((300, None)));
+    assert_eq!(read(&file, short, 0), Ok((300, None)));
 }
 
 /// Each layer may take the bytes of one read: layers that are larger together are combined, and one

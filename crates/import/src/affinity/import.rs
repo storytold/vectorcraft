@@ -129,7 +129,7 @@ mod chunk_tests {
 
     /// A document of `count` pixel layers of 16 × 16 white pixels, for which it stores no tiles, and the
     /// bytes its layers unpack to.
-    fn flat_layers(count: u32) -> (Vec<u8>, usize) {
+    fn flat_layers(count: u32, preview: Option<&[u8]>) -> (Vec<u8>, usize) {
         let layer = |i: u32| {
             let mut bitmap = vec![(tag(b"Frmt"), F::Enum(0, 0)), (tag(b"BmpW"), F::I32(16)), (tag(b"BmpH"), F::I32(16))];
             for c in b'1'..=b'4' {
@@ -143,7 +143,7 @@ mod chunk_tests {
         let children = F::Shared((0..count).map(layer).collect());
         let spread = F::Def(1, vec![tag(b"Sprd")], vec![(tag(b"SprB"), F::F64s(vec![0.0, 0.0, 100.0, 100.0])), (tag(b"Chld"), children)]);
         let doc = synth::stream(&[(tag(b"DocR"), F::Obj(tag(b"DocN"), vec![(tag(b"Chld"), F::Shared(vec![spread]))]))]);
-        (synth::container(&[("doc.dat", &doc, Method::Zlib)], None), doc.len())
+        (synth::container(&[("doc.dat", &doc, Method::Zlib)], preview), doc.len())
     }
 
     /// What `file` opens as with the limits `one` for each half of it and `free` bytes of free memory: how
@@ -158,7 +158,7 @@ mod chunk_tests {
 
     #[test]
     fn the_pixels_of_the_layers_are_limited_for_each_chunk() {
-        let (file, _) = flat_layers(5);
+        let (file, _) = flat_layers(5, None);
         let three = Limits { max_pixel_bytes: 3 * 256 * 4, ..Limits::default() };
         assert_eq!(in_halves(&file, three, ROOM), Ok((5, vec![])));
         let (images, warnings) = in_halves(&file, three, SPARE_MEMORY).unwrap();
@@ -175,7 +175,7 @@ mod chunk_tests {
     /// A document that is refused for its size names the free memory when that lowered its limits.
     #[test]
     fn the_unpacked_size_is_limited_for_each_chunk() {
-        let (file, unpacked) = flat_layers(1);
+        let (file, unpacked) = flat_layers(1, None);
         let entry = Limits { max_entry: unpacked - 1, ..Limits::default() };
         let total = Limits { max_total: unpacked - 1, ..Limits::default() };
         for one in [entry, total] {
@@ -187,5 +187,19 @@ mod chunk_tests {
                 .map_err(|e| e.to_string());
             assert!(whole.as_ref().is_err_and(|e| e.contains("too large") && !e.contains(LOWERED)), "{whole:?}");
         }
+    }
+
+    #[test]
+    fn the_preview_warning_names_the_lowered_size_limit() {
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgba8(1, 1).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let (file, unpacked) = flat_layers(1, Some(png.get_ref()));
+        let one = Limits { max_entry: unpacked - 1, ..Limits::default() };
+        let imported = with_free(Some(SPARE_MEMORY), None, || {
+            import_in_chunks("art.af", Source::Borrowed(&file), one, file.len().div_ceil(2) as u64, Portion::memory_check)
+        })
+        .unwrap();
+        assert!(imported.preview_only);
+        assert!(imported.warnings.iter().any(|w| w.contains("too large") && w.contains(LOWERED)), "{:?}", imported.warnings);
     }
 }
