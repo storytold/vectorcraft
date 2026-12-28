@@ -1,4 +1,5 @@
 use craft::platform::clipboard::ClipboardBackend;
+use craft::platform::drag_out::{DragError, DragOut};
 use craft::ui::runtime::pen::PenSource;
 
 use super::{Arc, Mutex, background, place, print};
@@ -71,6 +72,10 @@ pub type RevealFn = Box<dyn FnMut(&str) -> Result<(), String>>;
 /// Opens a file in a fixed app; `Ok(false)` when that app isn't installed.
 pub type OpenInFn = Box<dyn FnMut(&str) -> Result<bool, String>>;
 
+/// Hands a drag to the system, which takes it to another app from the window of the viewport the press was in. After
+/// `Ok`, the drag's end callback runs once, for a drop and for a cancel; until then no other drag leaves the app.
+pub type DragOutFn = Box<dyn FnMut(&egui::Context, egui::ViewportId, DragOut) -> Result<(), DragError>>;
+
 /// Platform services injected by the host app (desktop or web). File dialogs, URLs and the screen
 /// color picker are the framework host's.
 #[derive(Default)]
@@ -83,6 +88,9 @@ pub struct Services {
     /// Reads the first of the formats on the UI thread, without making an offer that
     /// `clipboard_read_later` captured look changed (Windows). Without it, `clipboard` reads them.
     pub clipboard_check: Option<crate::sysclip::CheckClipboard>,
+    /// Captures the clipboard's offer as a paste is given, so that the paste fails when another copy
+    /// replaces it before the worker has read it (macOS and Linux; `clipboard_read_later` does both on Windows).
+    pub clipboard_offer: Option<crate::sysclip::CaptureOffer>,
     /// The system clipboard's change counter, sampled around a paste of a picture beside its address,
     /// after a Copy that could not be written to notice a later copy of the same text, and after a
     /// `clipboard.import*` command to notice a later copy.
@@ -94,6 +102,8 @@ pub struct Services {
     /// unresponsive clipboard owner never stalls a frame. Without it Paste checks the clipboard in
     /// line, a few times a second.
     pub clipboard_probe: Option<Box<dyn FnOnce() -> Box<dyn ClipboardBackend> + Send>>,
+    /// Starts a drag into another app (macOS). Without it, art dragged out of the app's windows goes nowhere.
+    pub drag_out: Option<DragOutFn>,
     /// The pen the host reads itself (tablet APIs the window system doesn't route): the same
     /// handle the host installs for the framework's pointer feed ([`crate::stylus::share_pen`]).
     pub pen: Option<PenSource>,

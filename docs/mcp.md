@@ -961,6 +961,33 @@ Use absolute HTTP or HTTPS URLs without credentials for website fields.
 Percent-encode unsupported characters, such as literal brackets in query
 strings, and use two hexadecimal digits after each percent sign.
 
+These fields and the family and style names are in US English. To add names
+in other languages, open **Localized names** on the **Info** tab, enter a
+language tag such as `fr-FR`, choose a name, type its text, and click
+**Set localized name**. Setting the same name again in a language replaces
+it. The list below the fields edits and removes the names. Then use
+**Save Settings** to persist the names in the drawing.
+
+In `features.metadata`, `localizedNames` is a list of
+`{language, field, text}` objects. `field` is `family`, `style`,
+`fullName`, `copyright`, `trademark`, `manufacturer`, `designer`,
+`description`, `vendorUrl`, `designerUrl`, `license`, or `licenseUrl`. A
+font can have 256 localized names, with one text for each field in a
+language. All names of a font together can take about 60 KB as UTF-16 text.
+The size and URL rules above apply to the text. Only copyright,
+trademark, description, and license text can have several lines. A
+localized family or style does not change the full name, so add
+`fullName` as well when the font needs it.
+
+TTF, OTF, WOFF, and WOFF2 fonts store localized names in the `name` table
+under the Windows ID of the language, or under its tag when it has no ID.
+UFOZ stores them as `openTypeNameRecords`. It omits names in languages
+without a Windows ID, and `document.exportFont` reports that in `warnings`.
+Importing a UFO source reads the Unicode names of the Windows platform for
+the fields above and leaves out the other records. Importing a TTF, OTF, WOFF
+or WOFF2 font takes the family from its names and does not fill
+`localizedNames` or the other metadata.
+
 ### Glyph components and accent anchors
 
 Draw reusable shapes on mapped artboards. Leave the mapped artboard for a
@@ -1399,6 +1426,9 @@ the suite) keep the agent to the folders you give it:
   or a plug-in is not listed. While a person's Close All or Quit waits for a file to be written, a control request's
   `file.close` or `file.closeAll` counts as the person's, so what it closes is listed. A document that a person asks to
   close while a request's own close waits for a file is listed too.
+  A document that `library.editGraphic` or `library.editText` opened saves to its library item again. When the item was
+  deleted since the close, or another document has it open for editing or saved to it since, the reopened one no longer
+  does: it counts as one that was never saved, and the status bar and the reply's `warnings` say so.
   When the document's file is open in a tab already, that tab comes to the front and the reply is `document.activate`'s;
   the closed one stays on the list when its contents are still kept and it had unsaved changes or the file has changed.
   While the file is still being opened the reply is `null`. When the file has changed on disk since and the closed version
@@ -8953,14 +8983,22 @@ The rest of this section is VectorCraft's own rules:
   The file is read once for that check, and the text that read checked is the text that runs; its `#include` lines
   and `$.evalFile` read in the folder that read found. `script.run {path, installed: true}` runs a listed script the
   same way.
+- Each listed script has a row in Edit › Keyboard Shortcuts, under File › Scripts and its subfolders, and can be a
+  button of a toolbar made with New Toolbar. The menu item shows the script's shortcut. The shortcut and the button
+  name the script by its path below the `Scripts` folder, so they still apply when the settings folder moves and in an
+  exported shortcut set. A script whose file is renamed or removed keeps its row, its shortcut and its button; using
+  them runs nothing and shows `the script is no longer in the Scripts folder` in the status bar, and they run the
+  script again once a file with that path is back. Holding the shortcut's key down runs the script once. A script
+  whose saved id is longer than 256 bytes has no row and cannot be a button.
 - The web build has no Scripts folder, and neither has a run with `VECTORCRAFT_NO_PREFS` set.
 
 `script.listInstalled {}` returns the same listing: `{folder, scripts: [{path, label, folders}], truncated,
 unreadable}`, with the scripts in menu order and `folders` the labels of the subfolders a script is in. `folder` is
-`null` without a Scripts folder. `ui.runInstalledScript {path}` runs one of them by the `path` the listing gave, as
-its menu item does. Under `--automation-read-root`, `script.listInstalled` lists the folder only when the folder lies
-inside a read root, `ui.runInstalledScript` runs a script only when the script lies inside one, and `ui.menu.list`
-leaves out the listed scripts outside the read roots.
+`null` without a Scripts folder. `ui.runInstalledScript {path}` runs one of them by the `path` the listing gave, and
+`ui.runInstalledScript {script}` by its path below the folder with `/` between the folders (`Export/PNG.jsx`), which is
+what its menu item gives. Under `--automation-read-root`, `script.listInstalled` lists the folder only when the folder
+lies inside a read root, `ui.runInstalledScript` runs a script only when the script lies inside one, and
+`ui.menu.list`, `shortcuts.list` and `shortcuts.exportText` leave out the scripts outside the read roots.
 
 ```json
 {"name":"run_command","arguments":{"command":"script.listInstalled","params":{}}}
@@ -11789,7 +11827,8 @@ already walks Image Trace. Short agent entry points:
   that stroke as it does with nothing selected, and with New Art Has Basic Appearance off the selection's appearance
   does not replace them after a command. They are also the fill and stroke for new art, so another tool chosen
   afterwards keeps them until a command or a new selection changes them. All of this also holds while a Cmd/Ctrl-click
-  with the bucket uses the Selection tool, and while the Eyedropper samples into a stop of the bucket's gradient for
+  with the bucket uses the Selection tool, while the Eyedropper armed with `paint: "livePaintBucket"` samples into the
+  bucket's active color, and while the Eyedropper samples into a stop of the bucket's gradient for
   the Gradient panel's eyedropper (`tool.select {tool: "eyedropper"}`, then
   `tool.setOption {tool: "eyedropper", values: {stop: "livePaintBucket"}}`): the stop
   stays selected, and the click's `paint.sampleColor {color, stop}` recolors that stop of the bucket's gradient and
@@ -14900,8 +14939,17 @@ not sampled, also in a pattern's tiles: a click that samples a color takes the a
 on the path with the pattern still copies from the path. What a live effect such as a drop shadow draws outside its object, and brush art away from its stroke, are not sampled,
 also when the object is in a pattern's tile or a symbol's art: the click takes the art or paper under them. A click where
 no art shows samples no paper, and does nothing, on the transparency grid, outside every artboard, with Alt, while a pick
-is armed (`stop`, `freeformPoint` or `brushKeyColor`), while a pattern is edited, while View Opacity Mask shows a mask,
+is armed (`stop`, `freeformPoint`, `paint` or `brushKeyColor`), while a pattern is edited, while View Opacity Mask shows a mask,
 or for a fill while gradient mesh points are picked. An Alt-click or an armed pick on art works as usual.
+With the option `paint` set to the id of a tool (`tool.select {tool: "eyedropper"}`, then
+`tool.setOption {tool: "eyedropper", values: {paint: "selection"}}`), the next click on art samples only the color there
+into the active fill or stroke through `paint.sampleColor {color}`, also with Shift or Alt held, and switches to that
+tool. A Cmd/Ctrl-click still uses the selection tool and leaves the pick armed. Escape switches to the tool without
+sampling. `stop`, `freeformPoint` and `paint` disarm one another when armed, so the last one armed takes the click.
+A single call applies these options in the order `freeformPoint`, `paint`, `stop`.
+The eyedroppers of the Fill and Stroke chips' popover and of the Appearance panel's swatches set `paint`.
+While the Color Mixer view edits a gradient stop or a freeform point, the popover's eyedropper sets `stop` or
+`freeformPoint` instead.
 The Eyedropper converts gray and RGB pixels with a usable embedded ICC profile to sRGB before averaging them.
 Color sampling of solid path fills and strokes combines paint opacity with the artwork beneath,
 for both native and placed art. CMYK samples combine ink amounts. In preview, translucent fills use their generated
@@ -18189,6 +18237,11 @@ path and label, with its id when the row shows it, and the key runs what a click
 {id}`. A removed plug-in's row goes away and its key runs nothing; its shortcut stays saved and applies again when a
 plug-in with the same id is installed.
 
+Each script of the Scripts folder is its own row under File › Scripts and its subfolders, named as its menu item is
+and with no default shortcut. Its id is `ui.runInstalledScript`, a space and the script's path below the folder as
+JSON: `ui.runInstalledScript {"script":"Export/PNG.jsx"}`. A script that is no longer in the folder keeps its row
+while it has a shortcut (see [Script engines](#script-engines)).
+
 `shortcuts.exportText {path?, format?, pageSize?}` saves the current set's shortcut list as a UTF-8 text file, as
 Edit › Keyboard Shortcuts › Export Text… does with the dialog's set as edited so far. The file starts with a "Keyboard
 Shortcuts" line and a "Set:" line with the set's name, followed by a Tools section and a Menu Commands section. Each
@@ -20082,6 +20135,13 @@ With `numbersWithoutUnitsArePoints` on (the default), a bare `12` in a pica fiel
 `12` means 12 picas. Entries such as `2p6`, `1p`, and `12 mm` keep their explicit units. Fields in other units
 use their displayed unit for bare numbers. The Preferences dialog enables the option when a unit choice or
 workspace override uses picas.
+With `transformUnitSteps` on (Units › Smaller Steps for X, Y, W and H in Large Units, off by default), the step
+of X, Y, W and H is 0.1 in a document in Inches, Centimeters, Feet, Feet & Inches, Yards or Meters, and 1 in the other
+units. With it off, the step is 1 in every unit. The arrow keys, the wheel and a drag on the label use the step, and
+an arrow key or a wheel notch goes to the next multiple of it (3.04 cm to 3.1 cm). The preference applies to the
+Transform panel, the Properties panel, the Control bar, the Artboard tool's fields and Crop Image's box. The X and Y fields of selected
+ruler guides and the length fields in the Artboard Options dialog use the displayed unit's step with this preference
+on or off. They step by 0.1 in Inches, Centimeters, Feet, Feet & Inches, Yards and Meters, and by 1 in other units.
 Command params are in points either way. `identifyObjectsBy` (`objectName` by default, or `xmlId`) sets how Layers,
 Variables and Layer Options show and edit object names: Object Name keeps free text; XML ID shows AI-style XML ids
 (`My Rect #2` as `My_Rect__x23_2`) and `layer.setProps` / rename require a valid XML ID (letter, underscore or colon
@@ -22139,9 +22199,14 @@ FreeHand clipboard data is there too, and one
 row of cells leaves the picture; when the text is such a table and another app may have copied between the reads of the
 picture and the text, Paste reads both again and takes the table only when a PDF, EPS or EMF is still beside the same
 text). Otherwise Paste keeps the picture it read first, except after a copy that can't be decoded. Then Paste asks for the
-formats again and a worker reads the picture last: when the text was such a table, an SVG, FreeHand clipboard data or
-legacy paths from a later copy paste, and a
-PDF, EPS or EMF from one fails the paste, unless the same table text is still beside it, which pastes as the table.
+formats again and a worker reads the picture last: when the text was such a table, a
+PDF, EPS or EMF from a later copy fails the paste, unless the same table text is still beside it, which pastes as the
+table. On macOS and Linux a Paste in the app's window also fails when something else is copied before the worker has read
+the clipboard, unless the clipboard holds the same text as when the paste was given, or is empty.
+Copied files still paste. A paste into a value box that waits for a Copy or Cut reads the text on a worker once that
+is finished, and fails when something else is copied between then and the start of the read.
+Where the system can't tell that another copy was made, a value box takes the later text, and an SVG, FreeHand clipboard
+data or legacy paths from the later copy paste.
 FreeHand clipboard data, EPS or legacy paths that can't be read give way to the formats after them. After
 FreeHand clipboard data that can't be read, the legacy paths come before the EPS. An EPS that gives only its preview
 picture gives way to an EMF or legacy paths, and pastes when neither can be read. When another app copies something
@@ -22508,7 +22573,9 @@ Undo, Redo, a canceled edit that put back an earlier state, or a revert in the d
 images differ in is left out of the dialog's fields, and OK keeps each image's own value of it unless `ui.dialog.set`
 sets it.
 The UI commands `links.editOriginal` and
-`links.reveal` open the linked file in its app or show it in its folder (desktop). Edit Original is unavailable for missing links.
+`links.reveal` open the linked file in its app or show it in its folder (desktop). Both use the file where the
+Links panel found it, for example by name in the document's folder, and return its place as `path`; a stored path that
+is not followed is never opened. Edit Original is unavailable for missing links.
 Relink the file to make the action available. Edit Original runs only from the app's window,
 except for a placed document, which opens in a tab. With the preference `editOriginalSystemDefaults` (Preferences ›
 File Handling › Use System Defaults for Edit Original, on by default) off, Edit Original opens a raster image in the app
@@ -28642,8 +28709,10 @@ See [Panel controls](plugins.md#panels) for the bounds and typing policy. No new
 granted by the slider. A tool plug-in, whose manifest declares `api: 8`
 ([plug-ins](plugins.md#tools)), adds the tool its `plugin.list` entry names in `tool`, `plugin.<id>`, which
 `ui.tool.list` lists in its last group: `select_tool` chooses it, `tool.setOption {key: "params", value: {…}}` sets its
-parameters, keeping the ones not named, and `pointer_gesture` draws with it. What a gesture draws is one undo step
-named after the plug-in. A gesture whose plug-in fails leaves the document as it was, and the status bar says why
+parameters, keeping the ones not named, and `pointer_gesture` draws with it. A `move` event reaches a tool whose
+manifest declares `api: 10` and lists `ui.hover` ([hover events](plugins.md#hover-events-api-level-10)). At `api: 10` a gesture may also transform the whole selection,
+as `object.transform` does ([transforming the selection](plugins.md#transforming-the-selection-api-level-10)). What a
+gesture draws or transforms is one undo step named after the plug-in. A gesture whose plug-in fails leaves the document as it was, and the status bar says why
 (headless, a `status` in the reply's `requests` does). A failing plug-in of another kind
 returns an error and leaves the document as it was (an export writes
 no file, and an import opens no document). A filter or an exporter whose manifest asks for a heavy budget (`budget: "heavy"` in its
@@ -30807,7 +30876,8 @@ Tools:
   `bezier` or `arc`; E cycles it. Shift steps the length by the keyboard increment.
 - **Measure & Inspect tool** (`measureInspect`): a drag measures distance, angle and offsets, as the Measure tool does
   (`ui.inspect`'s `toolOptions` reports the last one); hovering a path reads it, as `addon.pathtools.inspect` does. Nothing goes into
-  the document. With Smart Guides on, both ends of either tool's drag land on the art's anchors, the midpoints of its
+  the document. `addon.pathtools.closestDistance` shows its gap as the tool's measurement.
+  With Smart Guides on, both ends of either tool's drag land on the art's anchors, the midpoints of its
   path segments, and the corners and side midpoints of turned images, placed files, text objects and symbol instances.
   They do not while Snap to Pixel applies to drawing (`view.snapToPixel.options`), or with Snap to Grid on and
   `preferSnapTargetsOverGrid` off.
@@ -30969,6 +31039,21 @@ Commands:
   length, the direction the path runs there and its radius of curvature (`null` where straight), and, within
   `tolerance` (3 pt) of an anchor, that anchor's angle (90 at a square's corner, 180 where the path runs straight on;
   `null` at an open end) and its handles' lengths and directions.
+- `addon.pathtools.closestDistance {ids?}` (Object › Plug-ins › Path Precision Tools › Measure Closest Distance)
+  measures the shortest gap between the outlines of two paths or compound paths (`ids`, or the selection), from the
+  one higher in the stacking order to the other. It chooses the Measure & Inspect tool, which shows the gap as its
+  measurement until the next press with the tool, and the desktop app's status bar gives its length and angle. A path
+  of a compound path selected on its own is measured as that path. Every subpath counts, a path of one anchor counts
+  as its point, and strokes and effects are left out. A path that a blend draws turned or moved is measured where the
+  canvas shows it. Outlines that cross, touch or come within 0.000001 pt of each other are 0 apart. In those cases,
+  `from` and `to` are the same point on the upper path. A path inside the other is measured to its outline. The two
+  paths do not change, and there is no undo step. It is an error when
+  there are not exactly two paths or compound paths, when one has no anchors, or when they have more than 10,000
+  segments together. If the search takes more than 1,000,000 steps or cannot split a curve further, it reports
+  "the paths are too intricate to measure". If a coordinate or distance is not finite, it reports
+  "a selected path reaches too far to measure".
+  → `{from: [x, y] (on the upper path), to: [x, y], distance, angle, dx, dy, ids: [upper, lower]}`, lengths in pt and
+  the angle in degrees counter-clockwise
 - The Anchor Inspector's edits act on the direct-selected anchors, or on every anchor of a path selected whole:
   `addon.pathtools.setAnchor {x?, y?, inLength?, inAngle?, outLength?, outAngle?}` (page coordinates; angles in
   degrees counter-clockwise; a length of 0 retracts), `addon.pathtools.smooth {ratio?}`, `addon.pathtools.corner
@@ -31131,7 +31216,7 @@ Commands:
   checking `points` against the paths would take more than 60,000,000 comparisons. These rules are VectorCraft's own.
   → `{ids, removed}`: the paths left of those trimmed, and the stretches removed.
 - `addon.pathtools.shape.create {center, kind?, width?, height?, rotation?, count?, a?, b?, radius?, sliceStart?,
-  sliceEnd?}` draws a parametric shape with the current paint, selected. `kind`: `rectangle`, `ellipse`, `polygon`
+  sliceEnd?, sliceOpen?}` draws a parametric shape with the current paint, selected. `kind`: `rectangle`, `ellipse`, `polygon`
   (default), `star`, `ring`, `arrow`, `cross`, `heart`, `gear` or `bubble` (a speech bubble). `width` and `height`
   are 0.01 to 16,384 pt (100); `rotation` is in degrees clockwise (0: upright, a polygon's first corner up); `count` is a polygon's sides, a star's
   points or a gear's teeth (3 to 1,000); `radius` rounds the corners (0 to 16,384 pt; no corner passes the middle of a
@@ -31143,9 +31228,12 @@ Commands:
   ellipse, polygon, star or ring as a slice: the angles are degrees clockwise from the shape's top, measured as if the
   shape were as high as it is wide (45° is a rectangle's top right corner), and the slice runs clockwise from the start
   to the end and back through the center; a ring's slice runs back along its hole. The same start and end leave the
-  whole shape, rounded corners are rounded before the cut, and the other kinds ignore both values. → `{id, shape}`.
+  whole shape, rounded corners are rounded before the cut, and the other kinds ignore both values. `sliceOpen: true`
+  (default false) leaves out the straight edges of a slice: the slice is an open path along the outline, and a ring's
+  slice is two open paths, one along its outside and one along its hole. A shape that is not cut as a slice keeps the
+  setting and is drawn whole. → `{id, shape}`.
 - `addon.pathtools.shape.set {id, …}` changes a parametric shape's numbers (the same keys; a new `kind` takes its own
-  defaults for the values not given) and redraws it in place. With `reference` (0 to 8 on the 9-point grid of the
+  defaults for the `count`, `a` and `b` not given, and keeps the rest, `sliceOpen` included) and redraws it in place. With `reference` (0 to 8 on the 9-point grid of the
   bounding box, measured using the box's stored angle, which may differ from the shape's rotation) and no `center`,
   that point of the box keeps its place; `basis: "page"` takes the point on the box square to the page instead
   (`"box"` is the default). With `center`, the shape moves to that center. With both omitted, its center
@@ -31159,7 +31247,7 @@ Commands:
   polygons with equal sides and corners (stretched along their own axes at most) parametric shapes with the same
   outline. → `{ids}` (those converted).
 - `addon.pathtools.shape.reverseSlice {ids?}` swaps `sliceStart` and `sliceEnd` of each selected parametric shape that
-  is cut as a slice, so it keeps the part the slice left out, as one undo step. Other objects are skipped; with no
+  is cut as a slice, so it keeps the part the slice left out, open or closed as it was, as one undo step. Other objects are skipped; with no
   sliced shape among them the command is refused. → `{ids}` (those reversed).
 - `addon.pathtools.shape.duplicateReverseSlice {ids?}` copies each selected parametric shape that is cut as a slice
   directly above itself and swaps the copy's `sliceStart` and `sliceEnd`, so the shape and its copy make up the whole
