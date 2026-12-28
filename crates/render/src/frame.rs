@@ -287,6 +287,8 @@ pub(crate) struct TypeEdgeEntry {
     /// The pattern tiles in these pixels.
     pub(crate) nesting: crate::pattern::Nesting,
     pub(crate) image: Arc<Pixmap>,
+    /// The made art that each reuse of these pixels counts again ([`Renderer::made_art`]).
+    pub(crate) made: u64,
     /// The contour gradients that each reuse of these pixels counts again.
     pub(crate) contours: crate::contour::ContourCounts,
     /// Export warnings that each reuse of these pixels reports.

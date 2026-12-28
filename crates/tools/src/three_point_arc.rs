@@ -26,6 +26,7 @@ use craft_geom::shapes::CircularArc;
 use craft_geom::{PathData, Point, SubPath, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::canvas::coord_limit;
+use vectorcraft_doc::hit::drawn_as_stored;
 use vectorcraft_doc::{NodeId, NodeKind};
 
 use crate::guides::{DrawSnap, Leave};
@@ -70,7 +71,8 @@ struct OpenEnd {
     of: (NodeId, usize),
 }
 
-/// The end of an open subpath of an editable path (not a guide) within reach of `p`.
+/// The end of an open subpath of an editable path (not a guide) within reach of `p`. A path that a
+/// blend draws elsewhere or turned is passed over, as `shape.threePointArc`'s `join` does.
 fn open_end(cx: &ToolContext, p: Point) -> Option<OpenEnd> {
     let tol = cx.tol(END_PX).max(cx.point_tol());
     let editable = cx.doc.editable();
@@ -98,7 +100,8 @@ fn open_end(cx: &ToolContext, p: Point) -> Option<OpenEnd> {
             };
             let Some(e) = near else { continue };
             let d = e.at.distance(p);
-            if d <= tol && best.is_none_or(|(_, bd, was)| d < bd || (d == bd && (chosen || !was))) {
+            let nearer = best.is_none_or(|(_, bd, was)| d < bd || (d == bd && (chosen || !was)));
+            if d <= tol && nearer && drawn_as_stored(cx.doc, n.id) {
                 best = Some((e, d, chosen));
             }
         }
@@ -209,9 +212,15 @@ impl ThreePointArcTool {
         self.snap.clear();
     }
 
+    /// The open path end the first end is on, as near as `shape.threePointArc` takes it. One placed beside
+    /// that end before `join` was turned on is not on it.
+    fn first_open(&self) -> Option<OpenEnd> {
+        self.open[0].filter(|first| self.start.is_some_and(|start| first.at.distance(start) < 1e-6))
+    }
+
     /// Whether the second end can join the path at the first end.
     fn can_join_end(&self, cx: &ToolContext, end: OpenEnd) -> bool {
-        self.open[0].filter(|first| Some(first.at) == self.start).is_none_or(|first| !cx.doc.join_takes_clipping_path(first.of.0, end.of.0))
+        self.first_open().is_none_or(|first| !cx.doc.join_takes_clipping_path(first.of.0, end.of.0))
     }
 
     /// The end `which` (0 the first, 1 the second) placed at `p`: the open path end under it is
@@ -312,7 +321,7 @@ impl ThreePointArcTool {
         if found.at.distance(start) <= cx.tol(REACH_PX) {
             return None;
         }
-        let closes = self.open[0].is_some_and(|first| first.of == found.of);
+        let closes = self.first_open().is_some_and(|first| first.of == found.of);
         // `shape.threePointArc` joins no clipping path on to the path the arc starts on.
         if !self.can_join_end(cx, found) {
             return None;

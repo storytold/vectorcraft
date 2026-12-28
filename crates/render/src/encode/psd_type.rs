@@ -21,6 +21,8 @@ pub(super) fn editable(n: &Node) -> Option<&TextObject> {
     let text = t.plain_text();
     let has_cjk = text.chars().any(cjk);
     let flat = |p: &ParaStyle| flat(p, has_cjk);
+    // The type layer leaves out a run without text.
+    let mut runs = t.runs.iter().filter(|r| !r.text.is_empty());
     let plain = matches!(t.kind, TextKind::Point)
         && !text.is_empty()
         && !t.system_layout
@@ -35,18 +37,19 @@ pub(super) fn editable(n: &Node) -> Option<&TextObject> {
         && n.appearance.effects.is_empty()
         && n.extras().mask.is_none()
         && !crate::fx::has_object_fx(n)
-        && t.runs
-            .iter()
-            .all(|r| r.inline.is_none() && matches!(r.style.fill, Paint::Solid { .. }) && matches!(r.style.stroke, Paint::None) && carried(&r.style))
         // A type layer's tracking is a whole number of thousandths of an em.
-        && t.runs.iter().all(|r| r.style.tracking.fract() == 0.0)
+        && runs.clone().all(|r| {
+            r.inline.is_none()
+                && matches!(r.style.fill, Paint::Solid { .. })
+                && matches!(r.style.stroke, Paint::None)
+                && carried(&r.style)
+                && r.style.tracking.fract() == 0.0
+        })
         // The type layer names one font per run: a character its font lacks (a capital, in All
         // Caps) would be drawn with another. Breaks, joiners and variation selectors draw no glyph
-        // of their own.
-        && t.runs.iter().all(|r| face(&r.style).is_some())
-        && vectorcraft_text::shaped_texts(&t.runs)
-            .iter()
-            .all(|(st, text)| face(st).is_some_and(|f| vectorcraft_text::cased_chars(text, st).all(|c| f.covers(c))));
+        // of their own, nor does a mark that its letter composes with into a letter the font has.
+        && runs.all(|r| face(&r.style).is_some())
+        && vectorcraft_text::undrawn_in_runs(&t.runs, face).is_empty();
     plain.then_some(&**t)
 }
 

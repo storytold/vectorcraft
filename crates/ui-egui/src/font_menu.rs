@@ -31,7 +31,8 @@ use craft::ui::runtime::pending::{Job, Pending};
 use craft::ui::style::DataColor;
 use egui::{Color32, Rect, Ui, vec2};
 use serde_json::json;
-use vectorcraft_text::{FontDb, FontFace};
+use vectorcraft_doc::{CharStyle, Digits};
+use vectorcraft_text::{FontDb, FontFace, drawn_chars};
 
 use crate::VectorcraftApp;
 use crate::caches::FontsKey;
@@ -530,10 +531,19 @@ pub(crate) fn covered_sample<'a>(row: &mut impl Remember, family: &str, style: &
     matches!(result, Pending::Ready(true)).then_some(text)
 }
 
+/// Does `text` show something other than white space, and does `face` draw all of it? The sample is
+/// painted in the face with a glyph for the first character of each grapheme cluster, so every
+/// character but a mark needs its own glyph, and so does a mark that starts the text. Another mark can
+/// be drawn with its composed letter.
 fn sample_covers(face: Option<&FontFace>, text: &str) -> bool {
     #[cfg(test)]
     SAMPLE_COVERAGE_CHECKS.with(|count| count.set(count.get() + 1));
-    face.is_some_and(|face| text.chars().filter(|c| !c.is_whitespace()).all(|c| face.covers(c)))
+    face.is_some_and(|face| {
+        drawn_chars(text, Digits::Default).any(|c| !c.is_whitespace())
+            && text.trim_start().chars().next().is_some_and(|c| face.covers(c))
+            && text.chars().all(|c| c.is_whitespace() || vectorcraft_text::is_mark(c) || face.covers(c))
+            && vectorcraft_text::undrawn_chars(Some(face), text, &CharStyle::default()).iter().all(|c| c.is_whitespace())
+    })
 }
 
 fn sample_face_bytes(face: &FontFace) -> FaceBytes {

@@ -1313,7 +1313,8 @@ impl Document {
                 + extras.clip_paint_bounds.as_ref().map_or(0, |bounds| bounds.paint.len());
             points += appearance_anchors(&node.appearance)
                 + extras.intertwine.as_deref().map_or(0, PathData::anchor_count)
-                + extras.intertwine_tiers.iter().map(PathData::anchor_count).sum::<usize>();
+                + extras.intertwine_tiers.iter().map(PathData::anchor_count).sum::<usize>()
+                + extras.shaper.iter().flat_map(|shaper| shaper.looks()).map(appearance_anchors).sum::<usize>();
             points += match &node.kind {
                 NodeKind::Path { path, live, .. } => {
                     let base = match live.as_deref() {
@@ -1496,6 +1497,37 @@ mod tests {
         let read = |limit| crate::node::with_node_budget(limit, || read_svg_source_ids(&mut serde_json::Deserializer::from_str(data)));
         assert_eq!(read(2).unwrap().len(), 1);
         assert!(read(1).is_err(), "duplicate metadata entries still count against the assignment limit");
+    }
+
+    /// Reading the saved form counts the anchors of a custom arrowhead on an edited Shaper edge or face.
+    #[test]
+    fn the_read_size_counts_the_arrowheads_of_shaper_edits() {
+        use crate::shaper::{EdgeEdit, FaceEdit, FaceSelector, ShaperSpec};
+        use crate::{AppearanceItem, Arrowhead, CustomArrowhead, StrokeLayer};
+        use vectorcraft_color::Paint;
+
+        let anchor = Point::new(0.5, 0.5);
+        let points = [Point::new(0.0, 0.0), Point::new(3.0, 2.0), Point::new(3.0, -1.0)];
+        let head = CustomArrowhead::new("Wedge".into(), craft_geom::PathData::single(craft_geom::SubPath::polyline(&points, true)));
+        let mut stroke = StrokeLayer::new(Paint::solid(vectorcraft_color::Color::BLACK), 1.0);
+        stroke.end_arrow = Some(Arrowhead::Custom(Arc::new(head)));
+        let mut look = crate::Appearance::default_art();
+        look.items = vec![AppearanceItem::Stroke(stroke)];
+        let edge = EdgeEdit { source: 0, sides: [vec![], vec![]], anchor, erase: false, paint: Some(look.clone()) };
+        let face = FaceEdit {
+            selector: FaceSelector { sources: vec![0], anchor },
+            erase: false,
+            erase_edges: false,
+            paint_source: None,
+            merge: None,
+            paint: Some(look),
+        };
+
+        let mut doc = Document::new(100., 100.);
+        let layer = doc.layers[0].id;
+        let plain = doc.native_read_size();
+        doc.node_mut(layer).unwrap().extras_mut().shaper = Some(Box::new(ShaperSpec { faces: vec![face], edges: vec![edge] }));
+        assert_eq!(doc.native_read_size(), (plain.0, plain.1 + 2 * points.len()));
     }
 
     #[test]

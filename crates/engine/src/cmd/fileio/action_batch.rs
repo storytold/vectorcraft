@@ -1810,7 +1810,7 @@ fn destination_writes_artboards(steps: &[Value], doc: &vectorcraft_doc::Document
     let mut switched = false;
     for step in steps {
         let id = step.get("command").and_then(Value::as_str).unwrap_or("");
-        switched |= super::batch::opens_or_activates(id) || matches!(id, "file.close" | "file.closeAll");
+        switched |= super::batch::can_switch_document(id);
         if in_format(step) && gives_options(step) {
             artboards = selects(&|k: &str| step_value(step, k).cloned()) || (switched && artboards);
         }

@@ -26,6 +26,7 @@ use craft_svg::write::SvgWriter;
 
 use crate::css::{self, Props, blend_css, css_string};
 
+mod glow;
 mod images;
 mod nodes;
 mod output;
@@ -701,6 +702,9 @@ struct ArtPlace {
     /// Outside tiles it is the identity, except in a symbol's definition, where it corrects the
     /// rounded page size to the rounded canvas size.
     drawn: Affine,
+    /// [`Self::drawn`] for the actual size on the page ([`Self::shown`]) instead of the rounded one: the
+    /// two together map the space to the canvas before any rounding for image sampling.
+    shown_drawn: Affine,
 }
 
 /// How the canvas and the page draw the art being written, which images of gradients are sampled for.

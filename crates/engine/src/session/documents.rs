@@ -230,6 +230,8 @@ impl Session {
             weight_given_back: None,
             explicit_undo_group: None,
             batch_stash: None,
+            action_art: None,
+            step_art: Vec::new(),
             rotate_pivot_rel: None,
             closed: Default::default(),
             batch_step_prefix: None,

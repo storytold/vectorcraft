@@ -40,6 +40,9 @@ pub mod documentfonts;
 mod draw2;
 mod edit;
 pub(crate) mod effectcmd;
+/// Expand Appearance's error when no object expands because a geometry effect could not be applied in full, for integration tests.
+#[doc(hidden)]
+pub use effectcmd::EFFECT_INCOMPLETE as APPEARANCE_INCOMPLETE;
 pub mod expand;
 pub(crate) mod fileinfo;
 pub mod fileio;

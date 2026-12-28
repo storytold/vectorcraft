@@ -26,6 +26,8 @@
 //! a Window menu step ([`crate::menus::plays_from_window_menu`]), whose params are an object, null or
 //! left out. An `object.repeater.make` step with non-null `createMode` uses version 13, also in excluded
 //! steps and recorded batches, since older builds would fill another object.
+//! The file holds a new Scribble's angle clockwise, as earlier builds play it, and says which way the
+//! angle of an effect edit turns ([`super::scribble`]).
 //! Load Actions… also reads the action sets another app saves as text (`.aia`, through
 //! `actionSet.read`): steps with no values by their labels, and the steps recorded with values that
 //! [`super::recorded`] describes.
@@ -36,7 +38,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::keys::FunctionKey;
-use super::model;
+use super::{model, scribble};
 use crate::VectorcraftApp;
 use crate::file_asks::{self, Owner}; // PLAN: assumed home of fl.A3 and fl.A6
 
@@ -154,6 +156,7 @@ pub(super) fn step_bytes(command: &str, params: &Value) -> usize {
         }
     }
     let mut count = Count::default();
+    let params = &*scribble::converted(command, params, scribble::Way::Save);
     if serde_json::to_writer_pretty(&mut count, &IncludedStep { command, params }).is_err() {
         return MAX_SET_FILE + 1;
     }
@@ -311,7 +314,7 @@ pub fn write_set(name: &str, actions: &[Action]) -> String {
                 .enumerate()
                 .map(|(i, s)| FileStep {
                     command: s.command.clone(),
-                    params: s.params.clone(),
+                    params: scribble::converted(&s.command, &s.params, scribble::Way::Save).into_owned(),
                     excluded: a.disabled.contains(&i),
                     dialog: a.dialogs.contains(&i),
                 })
@@ -367,7 +370,11 @@ pub fn read_set(text: &str, name: &str) -> Result<(String, Vec<Action>), String>
         .map(|a| {
             let disabled = a.steps.iter().enumerate().filter_map(|(i, step)| step.excluded.then_some(i)).collect();
             let dialogs = a.steps.iter().enumerate().filter_map(|(i, step)| step.dialog.then_some(i)).collect();
-            let steps = a.steps.into_iter().map(|s| ActionStep::new(s.command, s.params)).collect();
+            let step = |s: FileStep| {
+                let params = scribble::converted(&s.command, &s.params, scribble::Way::Read).into_owned();
+                ActionStep::new(s.command, params)
+            };
+            let steps = a.steps.into_iter().map(step).collect();
             let color = a.color.as_deref().map(ActionColor::from_name).unwrap_or_default();
             let mut action = Action { disabled, dialogs, color, ..Action::new(a.name, steps) };
             model::set_function_key(&mut action, a.key);

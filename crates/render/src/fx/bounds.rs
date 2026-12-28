@@ -1,5 +1,6 @@
 use super::brush_reach::{
-    PLACEMENTS, brush_art_bounds, brush_art_bounds_before_raster, images_around, made_brush_art_bounds, path_brush_bounds, stroke_outline,
+    PLACEMENTS, brush_art_bounds, brush_art_bounds_before_raster, brush_art_bounds_each, images_around, made_brush_art_bounds, path_brush_bounds,
+    stroke_outline,
 };
 use super::predicates::{as_layers_draw, has_fx, has_object_fx, has_own_effects, is_container, with_letters_room, without_own_effects};
 use super::raster::doc_raster_ppi;
@@ -654,6 +655,20 @@ pub(crate) fn brush_art_bounds_without(symbols: &SymbolBoxes, n: &Node, items: V
     measured_without(symbols, n, items, brush_art_bounds)
 }
 
+/// Test brush art independently for each visible member of a plain group. No other artwork is measured.
+pub(crate) fn brush_art_meets_without(symbols: &SymbolBoxes, n: &Node, items: ViewItems, meets_area: impl Fn(Rect) -> bool) -> bool {
+    fn meets(measure: &dyn Fn(&Node) -> Option<Rect>, n: &Node, meets_area: &impl Fn(Rect) -> bool) -> bool {
+        if !n.visible || n.opacity <= 0.0 || n.is_guide() || n.is_template() {
+            return false;
+        }
+        if let Some(mut members) = plain_paint_members(n) {
+            return members.any(|member| meets(measure, member, meets_area));
+        }
+        measure(n).is_some_and(meets_area)
+    }
+    measured_without(symbols, n, items, |symbols, n| brush_art_bounds_each(symbols, |measure| meets(measure, n, &meets_area)))
+}
+
 /// [`brush_art_bounds_before_raster`] of `n` without the view `items` in it.
 pub(super) fn brush_art_bounds_before_raster_without(symbols: &SymbolBoxes, n: &Node, items: ViewItems) -> Option<Rect> {
     measured_without(symbols, n, items, brush_art_bounds_before_raster)
@@ -677,17 +692,24 @@ fn paints_in(symbols: &SymbolBoxes, n: &Node, area: Rect) -> bool {
     if ViewItems::leave_out(n) {
         return false;
     }
-    match &n.kind {
-        NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } if !clips_art(n) && !has_object_fx(n) && !effects::has_pathfinder(n) => {
-            let source = usize::from(n.extras().shaper.is_some());
-            children.iter().skip(source).any(|c| c.visible && paints_in(symbols, c, area))
-        }
-        _ => {
-            painted_reach(symbols, n).is_some_and(meets)
-                || unspiked_bounds(symbols, &without_undrawn(n)).is_some_and(meets)
-                || brush_art_bounds(symbols, n).is_some_and(meets)
-        }
+    if let Some(mut members) = plain_paint_members(n) {
+        return members.any(|c| paints_in(symbols, c, area));
     }
+    painted_reach(symbols, n).is_some_and(meets)
+        || unspiked_bounds(symbols, &without_undrawn(n)).is_some_and(meets)
+        || brush_art_bounds(symbols, n).is_some_and(meets)
+}
+
+/// Visible members of a group or layer that paints without joining or changing their artwork.
+fn plain_paint_members(n: &Node) -> Option<impl Iterator<Item = &Node>> {
+    let children = match &n.kind {
+        NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } if !clips_art(n) && !has_object_fx(n) && !effects::has_pathfinder(n) => {
+            children
+        }
+        _ => return None,
+    };
+    let source = usize::from(n.extras().shaper.is_some());
+    Some(children.iter().skip(source).filter(|c| c.visible).map(Arc::as_ref))
 }
 
 /// `n` without what a group or layer in it does not draw: its hidden members, other than a clipping
@@ -1706,11 +1728,50 @@ pub(crate) fn export_clip_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect
 }
 
 /// Does [`export_cull_bounds`] measure `n` otherwise than [`effect_cull_bounds`]: does it draw type
-/// or a live object with brushed strokes, in it or in the art of a symbol it shows, or type in a
-/// placed document? Not when a 3D effect of its own draws a solid, which both measure.
+/// or live art whose painted bounds can be measured? Not when a 3D effect of its own draws a
+/// solid, which both measure.
 pub(crate) fn export_measures_paint(symbols: &SymbolBoxes, n: &Node) -> bool {
     let solid = crate::node_checks::measures_three_d(n) && (effects::has_solid(n) || !matches!(n.kind, NodeKind::Text(_)));
-    !solid && (draws_type(symbols, n) || draws_live_brushes(symbols, n))
+    !solid && (draws_type(symbols, n) || draws_live_brushes(symbols, n) || draws_plain_live_paths(symbols, n))
+}
+
+fn draws_plain_live_paths(symbols: &SymbolBoxes, n: &Node) -> bool {
+    use std::ops::ControlFlow;
+
+    n.try_walk(&mut |c| {
+        if plain_live_paths(c) || shown_symbol_art_holds(symbols, c, "plain live export paths", &plain_live_paths) {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    })
+    .is_break()
+}
+
+/// Grid repeats and warp envelopes made directly from paths with ordinary fills and strokes
+/// can be measured from their generated outlines without evaluating any nested live art.
+fn plain_live_paths(n: &Node) -> bool {
+    use vectorcraft_color::Paint;
+    use vectorcraft_doc::{EnvelopeKind, RepeatKind};
+
+    let source = match &n.kind {
+        NodeKind::Repeat(r) if matches!(r.kind, RepeatKind::Grid { .. }) => r.repeated(),
+        NodeKind::Envelope { kind, content, .. } if matches!(**kind, EnvelopeKind::Warp { .. }) => content,
+        _ => return false,
+    };
+    n.appearance.items.is_empty()
+        && !has_visible_effects(n)
+        && n.extras().mask.is_none()
+        && n.projection().is_none()
+        && source.iter().all(|c| {
+            matches!(c.kind, NodeKind::Path { guide: false, .. })
+                && !has_fx(c)
+                && !has_object_fx(c)
+                && !vectorcraft_brush::has_brush(c)
+                && c.extras().mask.is_none()
+                && c.projection().is_none()
+                && c.appearance.items.iter().all(|item| matches!(item.paint(), Paint::None | Paint::Solid { .. }))
+        })
 }
 
 /// Does `n` draw type, in it or in the art of the symbols its instances show? A placed document
@@ -2192,7 +2253,7 @@ fn measured_cull_bounds_in(
         NodeKind::SymbolInstance { symbol, xf }
             if painted_results
                 && symbols.symbol(symbol).is_some_and(|s| {
-                    (work.letters.get() && (draws_type(symbols, n) || draws_live_brushes(symbols, n)))
+                    (work.letters.get() && (draws_type(symbols, n) || draws_live_brushes(symbols, n) || draws_plain_live_paths(symbols, n)))
                         || crate::node_checks::holds_pathfinder(&s.art)
                         || crate::node_checks::holds_instance(&s.art)
                         || crate::node_checks::holds_placed_document(&s.art)
@@ -2352,6 +2413,17 @@ fn letters_bounds(symbols: &SymbolBoxes, n: &Node, after_reshape: bool, painted_
         }
         NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) if draws_type(symbols, n) => {
             let art = effects::expand_live_for_drawing(Some(doc), n);
+            (!art.is_empty()).then(|| art.iter().fold(None, add))
+        }
+        _ if plain_live_paths(n) => {
+            let mut left = LIVE_BRUSHES_LEFT.get()?;
+            let made = vectorcraft_doc::live::with_inner_placement_work(&mut left, || {
+                let art = effects::expand_live_for_drawing(Some(doc), n);
+                let used = art.iter().map(Node::count_with_masks).sum();
+                (art, used)
+            });
+            LIVE_BRUSHES_LEFT.set(Some(left));
+            let (art, _) = made?;
             (!art.is_empty()).then(|| art.iter().fold(None, add))
         }
         // The copies drawn over other members lie inside the members.
@@ -5206,6 +5278,37 @@ mod tests {
         *children = vec![shape(81, 0.0, clear), shape(82, 500.0, black)];
         (*clip, *preview) = (true, false);
         layer
+    }
+
+    #[test]
+    fn a_plain_live_export_ends_at_the_art_of_its_paths() {
+        let doc = Document::new(270.0, 180.0);
+        let symbols = doc.symbol_boxes();
+        let member = Node::path(
+            NodeId(1),
+            shapes::rectangle(Rect::new(60.0, 40.0, 90.0, 85.0)),
+            Appearance::basic(
+                vectorcraft_color::Paint::solid(vectorcraft_color::Color::WHITE),
+                vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK),
+                1.0,
+            ),
+        );
+        let mut warp = live_holders(&member)[0].1.clone();
+        let NodeKind::Envelope { kind, .. } = &mut warp.kind else { panic!("an envelope") };
+        let vectorcraft_doc::EnvelopeKind::Warp { bend, version, .. } = kind.as_mut() else { panic!("a warp") };
+        (*bend, *version) = (35.0, 1);
+        let grid = Node::new(NodeId(2), NodeKind::Repeat(RepeatSpec::grid(vec![Arc::new(member)], 5.0, 7.0)));
+        for live in [grid, warp] {
+            let expanded = Node::group(NodeId(3), effects::expand_live_for_drawing(Some(&doc), &live).into_iter().map(Arc::new).collect());
+            let tight = crate::encode::drawn_bounds(&symbols, &expanded).unwrap();
+            assert_eq!(crate::encode::drawn_bounds(&symbols, &live), Some(tight), "{:?}", live.kind);
+            let group = Node::group(NodeId(4), vec![Arc::new(live)]);
+            assert_eq!(crate::export_bounds(&symbols, &group), Some(tight), "a selected group");
+            let mut shelved = doc.clone();
+            shelved.symbols.push(vectorcraft_doc::Symbol { name: "Live paths".into(), art: Arc::new(group), dynamic: false });
+            let instance = Node::new(NodeId(5), NodeKind::SymbolInstance { symbol: "Live paths".into(), xf: Affine::IDENTITY });
+            assert_eq!(crate::export_bounds(&shelved.symbol_boxes(), &instance), Some(tight), "an instance");
+        }
     }
 
     /// A nested symbol instance that two outer instances show, with strokes scaled by different amounts or

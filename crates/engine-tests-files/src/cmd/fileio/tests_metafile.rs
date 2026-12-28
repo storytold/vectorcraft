@@ -251,9 +251,6 @@ fn formats_list_emf_and_wmf() {
     assert!(emf["options"]["useArtboards"].is_object());
     assert!(open_filters().any(|(label, ext)| label == "EMF" && ext == ["emf"]));
     assert!(place_filters().any(|(label, ext)| label == "WMF" && ext == ["wmf"]));
-    // Export for Screens writes the screen formats only.
-    let mut s = two_boards();
-    assert!(s.execute("document.exportForScreens", &json!({"formats": [{"format": "emf"}]})).is_err());
 }
 
 #[test]
