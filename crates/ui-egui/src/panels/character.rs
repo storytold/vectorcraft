@@ -1411,7 +1411,7 @@ pub(crate) fn copy_or_cut_text(app: &mut VectorcraftApp, cut: bool) -> Result<bo
         return Ok(false);
     };
     let range = text_story(app).is_none().then_some(a..b);
-    let Some(clip) = Clipboard::of_type_in(doc, st.uid, id, range) else { return Ok(false) };
+    let Some(clip) = Clipboard::of_type_in(doc, Some(st), id, range) else { return Ok(false) };
     if cut {
         let before = Arc::clone(doc);
         text_key_result(app, ToolKey::Delete, Mods::default())?;

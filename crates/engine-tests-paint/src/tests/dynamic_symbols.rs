@@ -2028,6 +2028,38 @@ fn a_variant_that_only_type_draws_stays() {
     }
 }
 
+/// An unnamed instance of a symbol's variant has the symbol's name, so the group of that name around
+/// it is needless: the Template Repeater places the instance in its stead.
+#[test]
+fn a_needless_group_around_a_variants_instance_leaves_the_template_its_source() {
+    let mut s = session();
+    let (inst, other) = card(&mut s);
+    s.execute("symbol.replace", &json!({"name": "Star", "ids": [inst.0], "path": [0]})).unwrap();
+    s.execute("edit.clear", &json!({"ids": [other.0]})).unwrap();
+    let source = id(&s.execute("object.group", &json!({"ids": [inst.0]})).unwrap());
+    let (area, boundary) = (square(&mut s, 110.0), square(&mut s, 150.0));
+    let template = id(&s.execute("object.group", &json!({"ids": [area.0]})).unwrap());
+    s.edit("Name", |d, _| {
+        for n in [area, source] {
+            d.node_mut(n).ok_or(EngineError::NoNode(n))?.name = Some("Card".into());
+        }
+        d.node_mut(inst).ok_or(EngineError::NoNode(inst))?.name = None;
+        Ok(())
+    })
+    .unwrap();
+    let make = json!({"ids": [boundary.0, source.0, template.0], "boundary": boundary.0, "geometry": "template", "templateId": template.0});
+    let repeater = id(&s.execute("object.repeater.make", &make).unwrap());
+    let NodeKind::SymbolInstance { symbol, .. } = node(&s, inst).kind else { panic!("an instance") };
+    assert_ne!(symbol, "Card", "the instance draws a variant");
+    s.execute("select.set", &json!({"ids": [source.0]})).unwrap();
+    let fixed = s.execute("addon.cleanup.fix", &json!({"kinds": ["needlessGroups"], "scope": "selection"})).unwrap();
+    assert_eq!(fixed["total"], 1);
+    assert_eq!(s.doc().unwrap().doc.parent_of(inst), Some(repeater));
+    let (copies, left) = copies_and_source(&s, repeater);
+    assert_eq!(left.id, inst);
+    assert_ne!(copies, 0);
+}
+
 /// A Template Repeater pasted into its own document keeps the name its source has, so an unnamed
 /// source with a replaced nested symbol follows its dynamic symbol's name like the copied one.
 #[test]

@@ -16,7 +16,7 @@ use vectorcraft_text::{
 };
 
 use crate::cmd::{bad, fileio};
-use crate::font_export::{Features, KEY, Letters, Placed, ShapeData, export, proof_instance, shape_line};
+use crate::font_export::{Features, KEY, Letters, Placed, ShapeData, proof_font, proof_instance, shape_line};
 
 /// The command.
 pub const COMMAND: &str = "document.exportFontSpecimen";
@@ -575,6 +575,7 @@ fn axis_caption(tag: ttf_parser::Tag, value: f32, letters: &Letters) -> String {
         },
         b"wdth" => format!("Width {value}"),
         b"slnt" => format!("Slant {value}"),
+        b"opsz" => format!("Optical size {value}"),
         bytes => format!("{} {value}", String::from_utf8_lossy(bytes)),
     }
 }
@@ -588,10 +589,30 @@ fn at_axis(features: &Features, axes: &[ttf_parser::VariationAxis], tag: ttf_par
             b"wght" => variant.preview_weight = v.round() as u16,
             b"wdth" => variant.preview_width = v.round() as u8,
             b"slnt" => variant.preview_slant = v.round() as i8,
+            b"opsz" => variant.preview_optical_size = Some(v.round() as u16),
             _ => {}
         }
     }
     variant
+}
+
+/// The caption and the preview settings of each named instance at an optical size of its own.
+fn located_instances(letters: &Letters, features: &Features) -> Vec<(String, Features)> {
+    let instances = letters.plan.location_instances.iter();
+    instances
+        .map(|instance| {
+            let name = letters.plan.style.instance_name(&instance.name);
+            let label = format!("Weight {} · Optical size {} · {name}", instance.weight, instance.optical_size);
+            let variant = Features {
+                preview_weight: instance.weight,
+                preview_width: 100,
+                preview_slant: 0,
+                preview_optical_size: Some(instance.optical_size),
+                ..features.clone()
+            };
+            (label, variant)
+        })
+        .collect()
 }
 
 /// The glyph `ch` maps to in `face`, or its color layers in the preview palette, at the pen origin.
@@ -623,7 +644,7 @@ pub fn specimen_document(
     let sizes = sizes.unwrap_or(&DEFAULT_SIZES);
     check_sizes(sizes)?;
     let lines = sample_lines(sample, letters)?;
-    let bytes = export(letters, family, pairs, "ttf")?;
+    let bytes = proof_font(letters, family, pairs)?;
     let mut face = ttf_parser::Face::parse(&bytes, 0).map_err(|e| e.to_string())?;
     let hb = harfrust::FontRef::from_index(&bytes, 0).map_err(|e| e.to_string())?;
     let axes: Vec<_> = face.variation_axes().into_iter().collect();
@@ -640,6 +661,7 @@ pub fn specimen_document(
             comparisons.push((label, at_axis(features, &axes, axis.tag, value)));
         }
     }
+    comparisons.extend(located_instances(letters, features));
     cancel::check()?;
     let setter = Setter { hb: &hb, letters, data: ShapeData::new(&face, &hb, letters) };
     let family = family.trim();
