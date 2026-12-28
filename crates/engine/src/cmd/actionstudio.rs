@@ -3,10 +3,10 @@
 //! not an undo step, and is not saved with the document. These commands are not journaled: an
 //! action or a replay naming entries by id would name another document's list.
 
-use std::{collections::HashSet, sync::Arc};
+use std::collections::HashSet;
 
 use serde_json::{Value, json};
-use vectorcraft_doc::{LiveEntry, Lock, NodeId};
+use vectorcraft_doc::{Document, LiveEntry, Lock, NodeId, Selection};
 
 use super::{CommandSpec, Result, Session, bad, cmd, has_doc, switch_or, text_param, u64_req};
 
@@ -322,29 +322,58 @@ pub(crate) struct PendingStroke {
     pub(crate) entry: u64,
     /// The object the stroke drew or changed.
     pub(crate) art: NodeId,
-    /// The undo group that was open when the stroke was drawn.
-    pub(crate) group: Option<Arc<()>>,
 }
 
-impl PendingStroke {
-    /// Does this stroke share the document's open undo group?
-    pub(crate) fn in_open_group(&self, st: &crate::DocState) -> bool {
-        self.group.as_ref().zip(st.undo_group.as_ref()).is_some_and(|(id, group)| Arc::ptr_eq(id, &group.id))
+/// How a selection holds a stroke's art.
+enum StrokeSelection {
+    Alone,
+    WithOthers,
+    Unselected,
+}
+
+/// The selection of the newest recorded stroke before a command ran.
+pub(crate) struct StrokeSelectionSnapshot {
+    doc_uid: u64,
+    entry: u64,
+    selection: StrokeSelection,
+}
+
+impl StrokeSelectionSnapshot {
+    /// Capture how the starting selection includes the pending stroke, if it is the newest entry.
+    pub(crate) fn capture(st: &crate::DocState, doc: &Document, selection: &Selection) -> Option<Self> {
+        let stroke = st.pending_stroke.as_ref()?;
+        if st.action_studio.newest_entry_id() != Some(stroke.entry) {
+            return None;
+        }
+        let selection = if selection.objects == [stroke.art] {
+            StrokeSelection::Alone
+        } else if selection.contains_object(doc, stroke.art) {
+            StrokeSelection::WithOthers
+        } else {
+            StrokeSelection::Unselected
+        };
+        Some(Self { doc_uid: st.uid, entry: stroke.entry, selection })
     }
 
-    /// Did `command` with `params`, which just ran in `st`, have this stroke selected? `step` is the
-    /// undo step the command made, which holds the selection from before it. In the stroke's own
-    /// undo group the step holds the selection from before the stroke, so the selection now counts,
-    /// and so does a stroke that is gone. A Blob Brush stroke that merges only with the selection
-    /// needs this stroke selected alone: selecting it at playback would drop the other merge targets.
-    pub(crate) fn ran_on(&self, st: &crate::DocState, step: Option<&crate::HistoryEntry>, command: &str, params: &Value) -> bool {
-        let same_group = self.in_open_group(st);
-        let step = step.filter(|_| !same_group);
-        let (doc, selection) = step.map_or((&st.doc, &st.selection), |step| (&step.doc, step.selection.as_ref()));
-        if command == "path.blob" && params["mergeOnlySelection"] == true {
-            return selection.objects == [self.art];
-        }
-        selection.contains_object(doc, self.art) || (same_group && doc.node(self.art).is_none())
+    /// Return the stroke's entry if the command ran on it and it is still the newest entry.
+    pub(crate) fn entry_for(self, st: &crate::DocState, command: &str, params: &Value) -> Option<u64> {
+        let selected = match self.selection {
+            StrokeSelection::Alone => true,
+            StrokeSelection::WithOthers => !merges_only_with_selection(command, params),
+            StrokeSelection::Unselected => false,
+        };
+        (selected && self.doc_uid == st.uid && st.action_studio.newest_entry_id() == Some(self.entry)).then_some(self.entry)
+    }
+}
+
+/// Merging only with the selection needs the stroke picked alone so playback preserves the merge target.
+fn merges_only_with_selection(command: &str, params: &Value) -> bool {
+    match command {
+        "path.blob" => params["mergeOnlySelection"] == true,
+        "command.batch" => params["commands"].as_array().is_some_and(|steps| {
+            steps.iter().any(|step| step["command"].as_str().is_some_and(|command| merges_only_with_selection(command, &step["params"])))
+        }),
+        _ => false,
     }
 }
 
@@ -571,7 +600,9 @@ fn flattened_steps(s: &Session, steps: &[LiveEntry]) -> Vec<Value> {
         let mut params = entry.params.clone();
         if selects && let Some(fields) = params.as_object_mut() {
             fields.insert("keepSelected".into(), Value::Bool(true));
-            fields.remove("select");
+            if fields.get("select").and_then(Value::as_bool) == Some(false) {
+                fields.remove("select");
+            }
         }
         expand(s, json!({ "command": entry.command, "params": params }), &carry, &mut out);
     }

@@ -8,6 +8,7 @@ use super::{
     CommandSpec, DRAWS_SHAPE, DocState, EngineError, Interaction, JOURNALED_READS, NodeId, Result, SELECTS_GIVEN_IDS, Selection, Session,
     TAKES_GUIDE_IDS, Value, cmd, find_command, given_ids, guard, strip_replay_only, waits_for_tool_edit,
 };
+use crate::cmd::actionstudio::StrokeSelectionSnapshot;
 use crate::interaction::MeshPickSnapshot;
 use crate::journaled_file_query;
 
@@ -628,7 +629,7 @@ impl Session {
         // the group of the document it starts in when it ends there too.
         let (doc, mut journal, grouped) = (self.active().map(|d| d.uid), self.journal.len(), self.undo_group_docs());
         let open = (self.depth == 0).then(|| self.docs.iter().map(|d| d.uid).collect::<Vec<_>>());
-        let undo_head = self.active().map(crate::DocState::action_studio_undo_head);
+        let stroke_before = self.action_studio_stroke_selection();
         let r = if self.depth == 0 { self.run_guarded(id, run) } else { self.run_nested(run) };
         // Colors are drawn and converted through the profiles of the document in front now, also
         // after an undone or redone Assign Profile, a failed or panicked command's documents put
@@ -718,7 +719,7 @@ impl Session {
                 self.journal.push((id.to_string(), p.clone()));
                 // The Action Studio list records what the journal records, into the document
                 // the command leaves in front, bound to this exact journal entry slot.
-                let live = self.record_action_studio_after(id, &p, undo_head, cmd::actionstudio::stroke_art(id, &r));
+                let live = self.record_action_studio_after(id, &p, stroke_before, cmd::actionstudio::stroke_art(id, &r));
                 if let Some(slot) = self.journal.len().checked_sub(1) {
                     self.journal.set_live(slot, live);
                 }
@@ -892,15 +893,24 @@ impl Session {
     /// commands, which are not journaled anyway. Returns the take-back target bound to the
     /// journal slot.
     pub(crate) fn record_action_studio(&mut self, id: &str, params: &Value) -> Option<crate::journal::LiveTakeBack> {
-        self.record_action_studio_after(id, params, self.active().map(crate::DocState::action_studio_undo_head), None)
+        self.record_action_studio_after(id, params, self.action_studio_stroke_selection(), None)
     }
 
-    /// Record a command with its starting undo step and any art it drew.
+    /// Capture the newest stroke's selection before a top-level command runs.
+    fn action_studio_stroke_selection(&self) -> Option<StrokeSelectionSnapshot> {
+        if self.depth != 0 {
+            return None;
+        }
+        let st = self.active()?;
+        StrokeSelectionSnapshot::capture(st, &st.doc, &st.selection)
+    }
+
+    /// Record a command with its starting stroke selection and any art it drew.
     pub(crate) fn record_action_studio_after(
         &mut self,
         id: &str,
         params: &Value,
-        undo_head: Option<(u64, Option<u64>)>,
+        stroke_before: Option<StrokeSelectionSnapshot>,
         stroke_art: Option<NodeId>,
     ) -> Option<crate::journal::LiveTakeBack> {
         let is_xform = matches!(id, "object.rotate" | "object.scale" | "object.reflect" | "object.shear" | "object.transform" | "command.batch");
@@ -1017,14 +1027,18 @@ impl Session {
             }
             Some(prev_slot)
         });
+        let mut replaced_link = None;
         if let Some(prev_slot) = coalesce_slot
             && let Some(prev_tb) = self.journal.take_live(prev_slot)
             && let Some(st) = self.docs.iter_mut().find(|st| st.uid == prev_tb.doc_uid && st.reverts == prev_tb.reverts)
         {
+            replaced_link = prev_tb.recorded.id.and_then(|entry| st.action_studio.find_entry(entry)).and_then(|entry| entry.ran_on_stroke);
             prev_tb.undo(st);
         }
         let label = crate::cmd::find_command(rec_id).map(|spec| spec.label)?;
-        self.active_mut()?.record_live_entry(label, rec_id, recorded_params, undo_head, stroke_art.filter(|_| unselected))
+        let st = self.active_mut()?;
+        let ran_on_stroke = replaced_link.or_else(|| stroke_before.and_then(|snapshot| snapshot.entry_for(st, rec_id, &recorded_params)));
+        st.record_live_entry(label, rec_id, recorded_params, ran_on_stroke, stroke_art.filter(|_| unselected))
     }
 
     /// Whether `params` hold a non-empty PDF password anywhere in them (`openPassword`,

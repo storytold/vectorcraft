@@ -2552,7 +2552,7 @@ impl Session {
             preview.1.get("dx").and_then(Value::as_f64).unwrap_or(0.0),
             preview.1.get("dy").and_then(Value::as_f64).unwrap_or(0.0),
         );
-        let undo_head = st.action_studio_undo_head();
+        let stroke_before = cmd::actionstudio::StrokeSelectionSnapshot::capture(st, &it.doc, &it.selection);
         let stroke_art = it.preview_stroke_art;
         st.keep_interaction(it);
         // The drag drew an object on, or attached one to, the plane Automatic Plane Positioning
@@ -2607,7 +2607,7 @@ impl Session {
         // The Action Studio list records the committed edit too: the journal block in
         // `execute` was skipped while the preview's interaction was open.
         let outer = self.set_drawn_by_hand(self.drawn_by_hand | by_tool);
-        let live = self.record_action_studio_after(&entry.0, &entry.1, Some(undo_head), stroke_art);
+        let live = self.record_action_studio_after(&entry.0, &entry.1, stroke_before, stroke_art);
         self.set_drawn_by_hand(outer);
         if let Some(slot) = self.journal.len().checked_sub(1) {
             self.journal.set_live(slot, live);

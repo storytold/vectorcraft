@@ -1199,40 +1199,21 @@ impl DocState {
         if self.unsaved_changes.holds(&self.saved_doc, start) { self.saved_doc.clone() } else { start.clone() }
     }
 
-    /// The document and its newest undo step, to tell later whether a command made a step.
-    pub(crate) fn action_studio_undo_head(&self) -> (u64, Option<u64>) {
-        (self.uid, self.history.undo.last().map(HistoryEntry::serial))
-    }
-
-    /// Record `command` with `params` in the Action Studio list under `label`, with the stroke recorded
-    /// just before it when the command ran on that stroke. `undo_head` is
-    /// [`Self::action_studio_undo_head`] from before the command ran. `stroke_art` is what the command
-    /// drew when it is itself a hand-drawn stroke with Keep Selected off.
+    /// Record `command` with `params` in the Action Studio list under `label`. `ran_on_stroke` is the
+    /// entry of the stroke it ran on. `stroke_art` is the art this command drew or changed, when it is
+    /// itself a hand-drawn stroke with Keep Selected off.
     pub(crate) fn record_live_entry(
         &mut self,
         label: &str,
         command: &str,
         params: serde_json::Value,
-        undo_head: Option<(u64, Option<u64>)>,
+        ran_on_stroke: Option<u64>,
         stroke_art: Option<NodeId>,
     ) -> Option<crate::journal::LiveTakeBack> {
-        let new_step =
-            self.history.undo.last().filter(|step| undo_head.is_some_and(|(uid, serial)| uid == self.uid && serial != Some(step.serial())));
-        let ran_on_stroke = self
-            .pending_stroke
-            .as_ref()
-            .filter(|stroke| self.action_studio.newest_entry_id() == Some(stroke.entry))
-            .filter(|stroke| stroke.ran_on(self, new_step, command, &params))
-            .map(|stroke| stroke.entry);
         let recorded =
             Arc::make_mut(&mut self.action_studio).record_tracked_on_stroke(label.to_owned(), command.to_owned(), params, ran_on_stroke)?;
-        let previous_stroke = recorded.id.zip(stroke_art).and_then(|(entry, art)| {
-            self.pending_stroke.replace(crate::cmd::actionstudio::PendingStroke {
-                entry,
-                art,
-                group: self.undo_group.as_ref().map(|group| group.id.clone()),
-            })
-        });
+        let previous_stroke =
+            recorded.id.zip(stroke_art).and_then(|(entry, art)| self.pending_stroke.replace(cmd::actionstudio::PendingStroke { entry, art }));
         Some(crate::journal::LiveTakeBack { doc_uid: self.uid, reverts: self.reverts, recorded, previous_stroke })
     }
 
