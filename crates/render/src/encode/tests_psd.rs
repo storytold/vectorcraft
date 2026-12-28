@@ -919,5 +919,5 @@ fn the_parts_of_an_export_compare_the_symbol_table_once() {
     let compares = crate::SYMBOL_COMPARES.with(|n| n.get());
     assert!(!parse(&file).records.is_empty(), "the layers are written");
     // The merged image, then the first part; not one for each of the parts.
-    assert!(compares <= 3 && compares < 2 + layers + 1, "{compares} comparisons for {layers} layers");
+    assert_eq!(compares, 2, "{compares} comparisons for {layers} layers");
 }
