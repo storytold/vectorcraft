@@ -263,11 +263,18 @@ const ROWS: &[Row] = &[
         tests: false,
         instead: "`Field::new(caption)` around the control (`FieldLayout::Above` places the caption over it), in a `FieldGroup` with the fields beside it, or in a `Grid` for fields side by side",
         reason: "a caption that is placed by hand does not line up with the captions and controls of the other fields",
-        keeps: &[Keep {
-            file: "crates/ui-egui/src/panels/doc_info.rs",
-            function: "row",
-            why: "it is the shared row for a value to read, which stands at the end of the row or wraps under its label",
-        }],
+        keeps: &[
+            Keep {
+                file: "crates/ui-egui/src/panels/doc_info.rs",
+                function: "row",
+                why: "it is the shared row for a value to read, which stands at the end of the row or wraps under its label",
+            },
+            Keep {
+                file: "crates/ui-egui/src/panels/find_replace_art.rs",
+                function: "show_body",
+                why: "Object Type label uses Tone::Accent to stand out as the primary filter; SideLabel does not support Tone",
+            },
+        ],
         older: OLDER_CAPTIONS,
     },
     Row {

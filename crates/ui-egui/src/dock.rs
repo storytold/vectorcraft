@@ -109,6 +109,7 @@ fn body_of(app: &mut VectorcraftApp, ui: &mut Ui, id: &str) {
                 | "character"
                 | "color"
                 | "docInfo"
+                | crate::panels::find_replace_art::ID
                 | "magicWand"
                 | crate::panels::mockup::ID
                 | "openType"

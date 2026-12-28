@@ -90,6 +90,7 @@ pub static ICONS: &[(&str, &[u8])] = &[
     ("dc-fill-area", include_bytes!("../../../assets/icons/dc-fill-area.svg")),
     ("dc-fill-none", include_bytes!("../../../assets/icons/dc-fill-none.svg")),
     ("dc-filter", include_bytes!("../../../assets/icons/dc-filter.svg")),
+    ("dc-find-replace-art", include_bytes!("../../../assets/icons/dc-find-replace-art.svg")),
     ("dc-flare", include_bytes!("../../../assets/icons/dc-flare.svg")),
     ("dc-flip-columns-left-right", include_bytes!("../../../assets/icons/dc-flip-columns-left-right.svg")),
     ("dc-flip-columns-top-bottom", include_bytes!("../../../assets/icons/dc-flip-columns-top-bottom.svg")),
