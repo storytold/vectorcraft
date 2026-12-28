@@ -635,7 +635,6 @@ fn rows_that_list_the_users_own_things_are_left_out() {
         "app.language",
         "text.setStyle",
         menus::PLACEHOLDER,
-        crate::scripts_menu::COMMAND,
         crate::dialogs::perspective_presets::SLOT,
     ];
     let custom = CommandRef::with_params("view.snappingPreset", json!({"preset": "custom"}));

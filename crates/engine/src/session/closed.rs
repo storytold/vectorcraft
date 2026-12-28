@@ -35,6 +35,9 @@ pub struct ClosedDocument {
     file: Option<FileState>,
     /// The Close All that closed it, and its place from the front in that one's order.
     group: Option<(u64, i64)>,
+    /// How many saves to library items there had been when it closed ([`cmd::library::Libraries::saves`]);
+    /// `None` when it saved to no item itself.
+    item_saves: Option<u64>,
 }
 
 /// The size and modification time of a document's file.
@@ -258,21 +261,38 @@ impl Session {
             had_fonts,
             file: st.path.as_deref().filter(|_| !self.closed.changed.contains(&st.uid)).and_then(file_state),
             group: all.map(|all| (all.id, all.place(st.uid))),
+            item_saves: self.libraries.edited_in(&st).map(|_| self.libraries.saves()),
             state: Some(Box::new(st)),
         });
     }
 
+    /// Whether the closed document `uid` saved to a library item and can't any more once it reopens:
+    /// the item was deleted, or another document has it open for editing or saved to it since. A save
+    /// of this one would write over that document's art, so [`Session::reopen_closed`] ends its link.
+    pub fn closed_item_lost(&self, uid: u64) -> bool {
+        let Some(closed) = self.closed.docs.iter().find(|c| c.uid == uid) else { return false };
+        closed.state.as_ref().zip(closed.item_saves).is_some_and(|(st, saves)| self.libraries.lost(st, saves, &self.docs))
+    }
+
     /// Open the closed document `uid` again from what is kept of it: in its old tab place, current,
-    /// with its undo steps, and modified when it was. → its tab. `None` when `uid` is not on the
-    /// list, or when only its file is left to read ([`ClosedDocument::is_kept`]).
+    /// with its undo steps, and modified when it was. One that lost its library item
+    /// ([`Session::closed_item_lost`]) comes back as one that was never saved. → its tab.
+    /// `None` when `uid` is not on the list, or when only its file is left to read
+    /// ([`ClosedDocument::is_kept`]).
     pub fn reopen_closed(&mut self, uid: u64) -> Option<usize> {
         let kept = |s: &Session| s.closed.docs.iter().position(|c| c.uid == uid && c.is_kept());
         kept(self)?;
         self.reset_tool_for_doc_switch();
         // The step a pending edit just made may have left no memory for the closed document.
         let i = kept(self)?;
+        let item_lost = self.closed_item_lost(uid);
         let mut closed = self.closed.docs.remove(i);
         let mut st = *closed.state.take()?;
+        if item_lost {
+            self.libraries.end_edit(uid);
+            // What it holds may be saved nowhere else.
+            st.mark_unsaved();
+        }
         let at = self.closed_place(&closed);
         self.closed.came_back(&closed, uid);
         st.opened_as_tab = self.prefs.open_documents_as_tabs;
