@@ -75,20 +75,36 @@ fn a_damaged_entry_leaves_the_tables_of_a_readable_face_alone() {
     assert_eq!(glyphs(&db(&file), PAIR_KERNING_FAMILY, None), glyphs(&db(&font), PAIR_KERNING_FAMILY, None));
 }
 
-/// Two directories that share a part, of which one must be damaged, are both left alone.
+/// A damaged entry can lead to bytes that pass for the directory of a readable face and are part of
+/// another one's data. They are left alone.
 #[test]
-fn directories_that_overlap_are_left_alone() {
+fn a_directory_in_the_data_of_another_face_is_left_alone() {
     let font = pair_kerning_font().unwrap();
-    let tables = u16::from_be_bytes([font[4], font[5]]);
-    // The header of a directory 16 bytes ahead of the second face's, which runs on into that one.
-    let ahead = [&[0, 1, 0, 0][..], &(tables + 1).to_be_bytes(), &[0; 10]].concat();
-    let mut file = collection(&[[&font[..], &ahead].concat(), reversed(&font), font.clone()]);
-    let second = u32::from_be_bytes(file[16..20].try_into().unwrap());
-    // Where the third face's directory starts.
-    file[20..24].copy_from_slice(&(second - 16).to_be_bytes());
-    let damaged = skrifa::FontRef::from_index(&file, 2).unwrap();
-    assert!(damaged.table_data(skrifa::Tag::new(b"cmap")).is_some());
-    let mut copy = file.clone();
-    crate::table_order::sort(&mut copy, &file);
-    assert!(copy == file);
+    let len = 12 + 16 * usize::from(u16::from_be_bytes([font[4], font[5]]));
+    // Room between the first two faces for a directory, and for the table its last record names when
+    // that ends in the version number of the second face.
+    let whole = collection(&[[&font[..], &vec![0; len + 0x1_0000]].concat(), font.clone(), font.clone()]);
+    let entry = |i: usize| u32::from_be_bytes(whole[12 + 4 * i..16 + 4 * i].try_into().unwrap()) as usize;
+    let (first, second) = (entry(0), entry(1));
+    let hmtx = {
+        let face = skrifa::FontRef::from_index(&whole, 0).unwrap();
+        let records = face.table_directory.table_records();
+        records.iter().find(|record| record.tag() == skrifa::Tag::new(b"hmtx")).unwrap().offset() as usize
+    };
+    // The first face's tables out of order.
+    let directory = reversed(&whole[first..first + len]);
+    for (what, at) in [("a table", hmtx), ("a header", second + 4 - len), ("a directory", second - 16)] {
+        let mut file = whole.clone();
+        // What would lie past the start of the second face is that face's own.
+        let end = (at + len).min(second);
+        file[at..end].copy_from_slice(&directory[..end - at]);
+        // Where the third face's directory starts.
+        file[20..24].copy_from_slice(&(at as u32).to_be_bytes());
+        let damaged = skrifa::FontRef::from_index(&file, 2).unwrap();
+        assert!(damaged.table_data(skrifa::Tag::new(b"cmap")).is_some(), "{what}");
+        assert!(!crate::table_order::in_order(&damaged), "{what}");
+        let mut copy = file.clone();
+        crate::table_order::sort(&mut copy, &file);
+        assert!(copy == file, "{what}");
+    }
 }
