@@ -94,6 +94,8 @@ struct Measure<'a> {
     /// The brush art measured, by the object's address: each object is measured once for all the
     /// artboards.
     measured: RefCell<HashMap<*const Node, Option<Option<Rect>>>>,
+    /// The document holds a placed file.
+    has_placed: bool,
 }
 
 impl<'a> Measure<'a> {
@@ -105,6 +107,7 @@ impl<'a> Measure<'a> {
             brushes: Default::default(),
             left: Cell::new(MAX_BRUSH_ART),
             measured: Default::default(),
+            has_placed: doc.has_placed(),
         }
     }
 
@@ -121,6 +124,18 @@ impl<'a> Measure<'a> {
         self.left.set(self.left.get().saturating_sub(most - left));
         self.measured.borrow_mut().insert(n, art);
         art
+    }
+
+    /// The box of the brush art of `n` when `n` shows a placed file, itself, in an object in it or through a
+    /// symbol. The room that [`printed`] gives has none for the brushes of such a file. `None` without brush art
+    /// and where it can't be measured.
+    fn placed_brush_art(&self, n: &Node) -> Option<Rect> {
+        if !self.has_placed {
+            return None;
+        }
+        let mut shows = false;
+        n.walk(&mut |n| shows |= matches!(n.kind, NodeKind::PlacedDocument(_) | NodeKind::SymbolInstance { .. }));
+        shows.then(|| self.brush_art(n)).flatten().flatten()
     }
 
     /// The glyphs of unprojected text can draw past the box of its frame or path.
@@ -189,7 +204,11 @@ fn covers(measure: &Measure, n: &Node, r: Rect) -> bool {
     let hit = |b: Rect| overlaps(b, r);
     let mut any = false;
     printed(n, measure, &mut |n, b, room| {
-        any = any || hit(b) || (hit(room) && measure.brush_art(n).is_none_or(|art| art.is_some_and(hit))) || measure.glyphs(n).is_some_and(hit);
+        any = any
+            || hit(b)
+            || (hit(room) && measure.brush_art(n).is_none_or(|art| art.is_some_and(hit)))
+            || measure.placed_brush_art(n).is_some_and(hit)
+            || measure.glyphs(n).is_some_and(hit);
     });
     any
 }
@@ -348,6 +367,7 @@ fn art_bounds(doc: &Document) -> Option<Rect> {
         printed(l, &measure, &mut |n, b, room| {
             let brush = (room != b).then(|| measure.brush_art(n));
             let b = measure.glyphs(n).map_or(b, |ink| b.union(ink));
+            let b = measure.placed_brush_art(n).map_or(b, |art| b.union(art));
             let b = match brush {
                 Some(Some(Some(art))) => b.union(art),
                 Some(None) => b.union(room),

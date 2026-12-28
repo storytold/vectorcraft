@@ -1214,9 +1214,10 @@ fn a_step_confirmed_in_its_dialog_acts_on_the_new_art() {
         app.run(STEP_DIALOGS, json!({"set": 0, "action": 0, "step": step, "dialog": true})).unwrap();
     }
     play(&mut app, 0, 0).unwrap();
-    for _ in 0..2 {
-        confirm_dialog::<HostedParamDialog>(&mut app).unwrap();
-    }
+    confirm_dialog::<HostedParamDialog>(&mut app).unwrap();
+    // The dialog of the next step opens in the frame after the one that closes this step's.
+    assert_eq!(frame(&mut app, 0.0), None, "the playback waits at the next dialog");
+    confirm_dialog::<HostedParamDialog>(&mut app).unwrap();
     assert!(app.ui.action_playing.is_none(), "{}", app.ui.status);
     assert_eq!(lefts(&app), [before, vec![95.0]].concat());
 }
