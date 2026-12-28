@@ -34,8 +34,9 @@ use super::super::edit::selected_roots;
 use super::super::graph::{capture_series_object_opacity, series_groups_among};
 use super::super::menucmds::whole_or;
 use super::super::object::{
-    aligned_symbol_transforms, aligned_symbols, bounds_work_limit, choice, keep_aligned_in_with, keep_symbol_instances_aligned,
-    object_bounds_transform, object_bounds_transform_keeping, refit_drawn, scaling, snaps_after_edit, transform_node, transform_patterns,
+    aligned_symbol_transforms, aligned_symbols, bounds_work_limit, choice, ensure_stayed_on_drawing_area, keep_aligned_in_with,
+    keep_symbol_instances_aligned, object_bounds_transform, object_bounds_transform_keeping, on_drawing_area, refit_drawn, scaling, snaps_after_edit,
+    transform_node, transform_patterns,
 };
 use super::super::objects_on_path;
 use super::super::typecmd::refresh_bounds_of;
@@ -204,12 +205,14 @@ fn transform_each(s: &mut Session, label: &str, p: &Value, strokes: bool, corner
     let mut sc = scaling(s, &p);
     sc.patterns = transform_patterns(s, &p, &ids)?;
     s.edit_with_mesh_transforms(label, |d, _, record| {
+        let on_area_before = on_drawing_area(d, &ids);
         for (id, xf) in xfs {
             if let Some(n) = d.node_mut(*id) {
                 transform_node(n, *xf, sc, true);
                 record(*id, *xf, sc);
             }
         }
+        ensure_stayed_on_drawing_area(d, &on_area_before)?;
         Ok(())
     })
 }
@@ -345,6 +348,7 @@ fn offset(s: &mut Session, p: &Value) -> Result<Value> {
     let natural = aligned_symbol_transforms(&s.doc()?.doc);
     let mut placements = Vec::with_capacity(items.len());
     let ((), edited) = prepare_edit_if_changed(s, |before, d| {
+        let on_area_before = on_drawing_area(d, &ids);
         // Each one is moved (a pixel-aligned object snaps as it moves) and measured again, so the
         // next one starts from where the one before it ends up.
         let mut end: Option<f64> = None;
@@ -386,6 +390,7 @@ fn offset(s: &mut Session, p: &Value) -> Result<Value> {
                 end = Some(now.unwrap_or(finish + shift));
             }
         }
+        ensure_stayed_on_drawing_area(d, &on_area_before)?;
         Ok(((), changed))
     })?;
     if let Some(doc) = edited {
@@ -667,6 +672,7 @@ fn match_objects(s: &mut Session, p: &Value) -> Result<Value> {
     let doc = &s.doc()?.doc;
     let before = (!left.is_empty() || !checked.is_empty()).then(|| Arc::clone(doc));
     s.edit_with_mesh_transforms("Match Objects", |d, _, record| {
+        let on_area_before = on_drawing_area(d, &ids);
         for id in unchanged {
             record(id, Affine::IDENTITY, sc);
         }
@@ -700,6 +706,7 @@ fn match_objects(s: &mut Session, p: &Value) -> Result<Value> {
                 crate::cmd::intertwine::settle_members(d, &placed, &left, before.as_deref())
             })?;
         }
+        ensure_stayed_on_drawing_area(d, &on_area_before)?;
         if let Some(before) = before.as_deref().filter(|_| !checked.is_empty()) {
             // Measured on a snapped copy: the edit itself snaps once, after Global Edit.
             let mut snapped = d.clone();

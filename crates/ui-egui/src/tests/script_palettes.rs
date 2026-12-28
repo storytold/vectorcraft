@@ -972,6 +972,8 @@ fn a_confirm_from_a_palette_s_button_opens_and_answers_the_handler() {
 
 /// Runs the app's ticks until one asks for no later frame, at most five. → the last one's delay.
 fn settled_delay(app: &mut VectorcraftApp) -> std::time::Duration {
+    // The end of the first scan of the installed fonts asks for a frame.
+    vectorcraft_text::FontDb::global().wait_for_installed();
     let mut delay = std::time::Duration::ZERO;
     for _ in 0..5 {
         delay = frame_delay(app, |app, ctx| app.tick(ctx));

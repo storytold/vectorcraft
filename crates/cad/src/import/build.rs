@@ -529,6 +529,7 @@ impl<'d, 'a> Build<'d, 'a> {
         if let Some(a) = doc.artboards.first_mut() {
             a.rect = Rect::from_origin_size(Point::ZERO, size);
         }
+        doc.recenter_canvas();
         doc.fix_next_id();
         let mut warnings = conv.warnings;
         warnings.extend(notes);
@@ -2143,6 +2144,17 @@ mod tests {
             bp.line_to(b);
         }
         bp
+    }
+
+    /// A drawing 12,000 units wide, one point a unit, opens with its artboard on the drawing area.
+    #[test]
+    fn an_imported_drawing_centers_the_drawing_area_on_its_artboard() {
+        let dxf = b"  0\nSECTION\n  2\nENTITIES\n  0\nLINE\n  8\n0\n 10\n0\n 20\n0\n 11\n12000\n 21\n5000\n  0\nENDSEC\n  0\nEOF\n";
+        let o = ImportOptions { unit: Some(vectorcraft_doc::Unit::Points), ..ImportOptions::default() };
+        let doc = crate::import(dxf, &o).unwrap().document;
+        assert_eq!(doc.artboards.len(), 1);
+        assert_eq!(doc.canvas_center, Some(doc.artboards_center()));
+        assert!(doc.artboard_fits_drawing_area(doc.artboards[0].rect), "{:?}", doc.artboards[0].rect);
     }
 
     #[test]
