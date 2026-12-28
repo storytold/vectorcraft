@@ -341,6 +341,23 @@ fn gradients_give_css_gradients() {
     assert!(bg.starts_with("radial-gradient(circle ") && bg.contains(" at 50px 50px, #ffffff 0%, #000000 100%)"), "{bg}");
 }
 
+/// Two spot inks print over each other between their stops, which CSS follows with stops of its own.
+#[test]
+fn a_gradient_between_two_spot_inks_gives_stops_for_the_overprint() {
+    let mut d = doc();
+    let stops = [("Warm", 0.0, Color::rgb8(240, 90, 0)), ("Cool", 1.0, Color::rgb8(16, 32, 96))].map(|(name, at, color)| {
+        d.swatches.push(vectorcraft_color::Swatch { name: name.into(), paint: Paint::solid(color), global: true, spot: true });
+        GradientStop { swatch: Some(name.into()), ..GradientStop::new(at, color) }
+    });
+    let g = Gradient::new(GradientKind::Linear, stops.to_vec());
+    let paint = Paint::Gradient(Box::new(GradientPaint::new(g)));
+    let n = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 50.0)), Appearance::basic(paint, Paint::None, 0.0));
+    let id = add(&mut d, n);
+    let r = one(&d, id, &CssOptions::default());
+    let css = prop(&r, "background-image").unwrap();
+    assert!(css.matches("%").count() > 2, "{css}");
+}
+
 /// A conic gradient is a CSS conic gradient (CSS turns clockwise from straight up): from where
 /// the vector points, at the center. A mirrored one has its stops mirrored about the seam, and an
 /// elliptical one is written circular, with a warning.
