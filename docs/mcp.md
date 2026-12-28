@@ -24971,11 +24971,29 @@ The image is the file's full-size composite when it has one. Without one, the la
 when the document is RGB at 8 or 16 bits and every visible layer is a raster layer that blends Normal, with no
 clipping, layer effects, vector mask, frame, advanced blending options or feathered layer mask; hidden layers are not
 read, and an RGB ICC profile the document names is kept. Otherwise the composite preview comes in at the canvas's
-size (at 1 ppi when that would take less), and when it has fewer pixels than the canvas the reply's `warnings` name both sizes and why the layers were not
-combined. A full-size composite or preview the file names but doesn't hold or can't be decoded is an error.
-`file.place {path}` links the file like any image, and `links.update` and `links.relink` read it again the same way;
-their `warnings`, and those of `links.replaceEmbedded`, say when only the preview was read. VectorCraft doesn't write
+size (at 1 ppi when that would take less). When it has fewer pixels than the canvas, the reply's `warnings` name both
+sizes and why the layers were not combined. A full-size composite or preview the file names but doesn't hold or
+can't be decoded is an error. The limits on combining layers and on the file's list of layers (256 MB and 1,048,576
+values) hold for each 64 MB of the file. The work limit equals the pixel work of 64 plain layers at the largest
+canvas size that can be combined. Reading the file's lists and processing each enabled layer mask also count toward
+the limit. The list can't exceed 2 GB or 4,194,304 values. A list of more than 256 MB needs free memory of four
+times its size plus 512 MB. The import refuses it with an error if there is less free memory or if free memory
+can't be read. In the web app the limits hold for the whole file. The limits on the canvas and on one image are
+the same for a file of any size.
+`file.place {path}` links the file like any image, and `links.update` and `links.relink` read it again the same way.
+Their `warnings`, and those of `links.replaceEmbedded`, say when only the preview was read. VectorCraft doesn't write
 `.pcraft` files.
+
+Affinity documents (`.af`, `.afdesign`, `.afphoto`, `.afpub`) open and place as editable art. These limits hold for each
+64 MB of the file. Each part allows 1 GB of unpacked data, with up to 256 MB in one entry, and 2 GB of layer pixels.
+The work of color and gradient overlays and the objects and pixels copied from master pages also have limits per part.
+The importer keeps 512 MB free before counting how many parts fit at 3 GB each. A file gets the limits of at least
+one part. When the document is then refused for its size, the reason given with its embedded preview or in the error
+names the free memory. A document that opens without some of its art has a warning. A file that opens only as its
+embedded preview can't be placed. An import that runs out of memory fails with an error. Where free memory can't be
+read, and in the web app, the limits hold for the whole file. The whole file can contain at most 500,000 layers,
+16,777,216 characters of text and 262,144 table cells. Each document stream has a limit of 16,777,216 decoded values.
+An embedded document has its own stream and decoded-value limit.
 
 ```json
 {"name":"export","arguments":{"path":"/tmp/poster.psd","options":{"ppi":300,"maxEditability":true}}}
