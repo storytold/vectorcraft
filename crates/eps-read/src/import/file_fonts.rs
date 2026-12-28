@@ -460,11 +460,12 @@ fn can_draw_editable_text(face: &FontFace, name: &FontStyle, needs: &GlyphNeeds,
         return true;
     }
     let matches = |run: &vectorcraft_doc::TextRun| run.inline.is_none() && matching(run);
-    text.runs.chunk_by(|a, b| matches(a) == matches(b)).filter(|runs| runs.first().is_some_and(matches)).all(|runs| {
+    let runs: Vec<_> = text.runs.iter().filter(|run| !run.text.is_empty()).collect();
+    runs.chunk_by(|a, b| matches(a) == matches(b)).filter(|runs| runs.first().is_some_and(|run| matches(run))).all(|runs| {
         let mut probe = TextObject::point(kurbo::Point::ORIGIN, "", CharStyle::default());
         probe.para = text.para.clone();
         probe.vertical = text.vertical;
-        probe.runs = runs.to_vec();
+        probe.runs = runs.iter().copied().cloned().collect();
         for run in &mut probe.runs {
             run.style.file_font_id = Some(face.id());
             run.style.font_style = face.style.clone();
@@ -644,6 +645,8 @@ mod tests {
             if split {
                 glyphs.push(glyph('\u{301}'));
                 t.runs[0].text = "e".into();
+                let other = CharStyle { font_family: "Other Font".to_owned(), ..style.clone() };
+                t.runs.push(vectorcraft_doc::TextRun::new("", other));
                 t.runs.push(vectorcraft_doc::TextRun::new("\u{301}", style.clone()));
             }
             let bytes = build_merged_file_font(&info, &[], &glyphs, &ligatures).unwrap();

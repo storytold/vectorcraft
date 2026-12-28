@@ -501,9 +501,15 @@ fn catalog_menu_samples_do_not_load_document_families_while_painting() {
 fn a_sample_with_a_mark_needs_the_composed_letter_or_the_mark() {
     use vectorcraft_text::{FontDb, test_fonts::limited_font};
 
-    for (font, text, covered) in
-        [("café", "cafe\u{301}", false), ("cafeé", "cafe\u{301}", true), ("cafeé", "e\u{301} e", true), ("cafeé", "cafe\u{302}", false)]
-    {
+    for (font, text, covered) in [
+        ("café", "cafe\u{301}", false),
+        ("cafeé", "cafe\u{301}", true),
+        ("cafeé", "e\u{301} e", true),
+        ("cafeé", "cafe\u{302}", false),
+        // Nothing to see: a joiner, a variation selector.
+        ("cafeé", "\u{200D}", false),
+        ("cafeé", " \u{FE0F}", false),
+    ] {
         let db = FontDb::with_font_dirs(vec![]);
         assert_eq!(db.add_font(limited_font("Sample Accents Test", "SampleAccentsTest-Regular", font).expect("the test font builds")), 1);
         let face = db.face("Sample Accents Test", "Regular").expect("the test font is registered");

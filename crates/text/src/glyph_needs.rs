@@ -52,9 +52,9 @@ impl GlyphNeeds {
         self.split_clusters.extend(other.split_clusters);
     }
 
-    /// Does `face` have a glyph for each character, or for the letter that a letter and its marks
-    /// compose into ([`FontFace::undrawn_in_cluster`])? White space may be missing from it, also under a
-    /// mark.
+    /// Does `face` have the needed glyphs? A letter and its marks can share a composed glyph within
+    /// one run. Across runs, the letter and each mark need their own glyph. White space can come
+    /// from a fallback font, even under a mark.
     pub fn met_by(&self, face: &FontFace) -> bool {
         let map = face.character_map();
         let has = |c| map.as_ref().is_some_and(|m| m.map(c).is_some());
