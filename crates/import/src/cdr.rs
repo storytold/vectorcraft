@@ -163,6 +163,13 @@ const CMX_POINT_BYTES: usize = 9;
 /// The fewest bytes a curve or group takes in a `.cmx` file: a curve has a header of 4 bytes and at
 /// least two points, and a group takes more.
 const CMX_OBJECT_BYTES: usize = 4 + 2 * CMX_POINT_BYTES;
+/// The points of one coordinate unit, 0.1 µm, of the `.cmx` files that `craft_cdr::write_cmx` writes.
+const CMX_UNIT: f64 = 1e-7 / 0.0254 * 72.0;
+
+/// The length or coordinate `v` as it is read back from a written `.cmx` file: in whole units.
+fn as_written(v: f64) -> f64 {
+    (v / CMX_UNIT).round() * CMX_UNIT
+}
 
 /// Is `bytes` a `.cdr` drawing this importer reads?
 pub fn is_cdr(bytes: &[u8]) -> bool {
@@ -339,10 +346,14 @@ pub(crate) fn import_cmx_in_chunks(file: Source<'_>, chunk_bytes: u64) -> Result
 /// layer, and has all the art in the document's range. `d` holds only what the file will hold: no hidden
 /// layers, and only curves and groups of curves. This frees its art.
 pub fn cmx_pages_open_whole(mut d: cd::Drawing) -> bool {
+    // The rounded widths of many pages can add up to more than the document has room for.
+    for (w, h) in d.pages.iter_mut().filter_map(|p| p.size.as_mut()) {
+        (*w, *h) = (as_written(*w), as_written(*h));
+    }
     // The import of the pages without their art finds a page that has no place here.
     let placed = place_pages(&d).placed;
     let mut art = d.pages.iter().zip(&placed).flat_map(|(page, p)| page.layers.iter().map(move |l| (&l.objects, p.to_doc)));
-    if !art.all(|(objects, to_doc)| shapes::all_in_range(objects, to_doc)) {
+    if !art.all(|(objects, to_doc)| shapes::all_written_in_range(objects, to_doc)) {
         return false;
     }
     for l in d.pages.iter_mut().flat_map(|p| &mut p.layers) {

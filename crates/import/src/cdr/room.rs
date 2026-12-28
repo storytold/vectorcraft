@@ -269,21 +269,38 @@ pub(super) mod tests {
         }
     }
 
+    /// `pages` pages `width` wide, each with a line from `x` to `x` + 1 from its center, in a group or not.
+    fn pages_with_a_line(pages: usize, width: f64, x: f64, grouped: bool) -> cd::Drawing {
+        let matrix = cd::Matrix([1.0, 0.0, 0.0, 1.0, x, 0.0]);
+        let line = cd::Shape::new(cd::Geometry::Path(line_path(2)), matrix, None, Some(outline(false)));
+        let line = cd::Object::Shape(Box::new(line));
+        let object = if grouped { cd::Object::Group { objects: vec![line], flags: cd::Flags::default() } } else { line };
+        let mut d = drawing(vec![object], vec![]);
+        let layers = d.pages[0].layers.clone();
+        d.pages = vec![cd::Page { size: Some((width, 100.0)), layers }; pages];
+        d
+    }
+
+    /// Pages and art that fit only until the file rounds their sizes and coordinates to 0.1 µm do not open
+    /// whole.
+    #[test]
+    fn what_the_rounding_of_the_file_puts_past_the_range_does_not_open_whole() {
+        for (pages, width, x, whole) in [(30, 133_298.533332, 0.0, false), (25, 159_900.0, 81_584.997665, false), (25, 159_900.0, 81_584.0, true)] {
+            let d = pages_with_a_line(pages, width, x, false);
+            let bytes = craft_cdr::write_cmx(&d, craft_cdr::Limits::default()).unwrap().bytes;
+            let mut b = Builder::new();
+            b.document(&craft_cdr::read_cmx(&bytes, craft_cdr::Limits::default()).unwrap());
+            assert_eq!(b.notes.contains(&Warning::TooDeep), !whole, "the import of {pages} pages of {width} pt, a line at {x}");
+            assert_eq!(cmx_pages_open_whole(d), whole, "{pages} pages of {width} pt, a line at {x}");
+        }
+    }
+
     /// Art that the place of its page puts past the document's range does not open whole, in a group or
     /// not, though every page fits.
     #[test]
     fn art_past_the_range_does_not_open_whole() {
         // The center of the last page is at 3,920,006.5 pt.
-        let drawing_at = |x: f64, grouped: bool| {
-            let matrix = cd::Matrix([1.0, 0.0, 0.0, 1.0, x, 0.0]);
-            let line = cd::Shape::new(cd::Geometry::Path(line_path(2)), matrix, None, Some(outline(false)));
-            let line = cd::Object::Shape(Box::new(line));
-            let object = if grouped { cd::Object::Group { objects: vec![line], flags: cd::Flags::default() } } else { line };
-            let mut d = drawing(vec![object], vec![]);
-            let layers = d.pages[0].layers.clone();
-            d.pages = vec![cd::Page { size: Some((159_965.0, 100.0)), layers }; 25];
-            d
-        };
+        let drawing_at = |x, grouped| pages_with_a_line(25, 159_965.0, x, grouped);
         for (x, grouped, whole) in [(79_900.0, false, true), (79_900.0, true, true), (80_000.0, false, false), (80_000.0, true, false)] {
             let mut b = Builder::new();
             assert_eq!(b.document(&drawing_at(x, grouped)).artboards.len(), 25);
