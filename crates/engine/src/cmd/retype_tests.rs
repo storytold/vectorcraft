@@ -2125,7 +2125,7 @@ fn matched_image_letters_on_one_line_keep_distinct_colors_of_the_same_tone() {
     // A second row or a one-letter result still starts with the pooled color.
     for (letter, fill) in ["A", "V"].into_iter().zip(&fills) {
         let mut line = TextObject::point(kurbo::Point::ORIGIN, letter, style.clone());
-        super::apply_image_ink(&mut line, std::slice::from_ref(&fill));
+        super::apply_image_ink(&mut line, std::slice::from_ref(fill));
         assert_eq!(line.runs.len(), 1);
         assert_eq!(&line.runs[0].style.fill, fill.as_ref().expect("the letter's sampled fill"));
     }

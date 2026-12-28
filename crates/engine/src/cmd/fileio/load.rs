@@ -2712,7 +2712,7 @@ fn a_large_file_is_kept_to_decode_again_only_in_free_memory() {
     let dir = vectorcraft_testkit::TempDir::new("keep-large");
     let limit = vectorcraft_freehand::Limits::default().max_input as u64;
     let on_disk = |len: u64| {
-        let path = dir.join(&format!("{len}.fh11"));
+        let path = dir.join(format!("{len}.fh11"));
         std::fs::File::create(&path).unwrap().set_len(len).unwrap();
         OpenFile::open(&path).unwrap()
     };
