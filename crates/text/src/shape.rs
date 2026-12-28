@@ -1932,7 +1932,7 @@ fn nominal_glyphs(face: &FontFace, text: &str, start: usize, digits: Digits, upp
     for (at, cluster) in text.grapheme_indices(true) {
         let drawn = cased_text(cluster, digits, upper);
         if !drawn_chars(&drawn, Digits::Default).all(has)
-            && let Some(composed) = crate::coverage::composed(&drawn, ShaperRules::ANY_FONT, has)
+            && let Some(composed) = crate::coverage::composed(&drawn, ShaperRules::of(face, &drawn), has)
         {
             // A format character would show as a glyph of the letter, so it is left out.
             glyphs.extend(composed.into_iter().filter(|&c| !crate::justify::is_format_control(c)).map(|c| glyph(c, at)));

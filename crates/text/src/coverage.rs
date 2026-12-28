@@ -182,6 +182,8 @@ impl FontFace {
     /// The characters of `cluster`, a grapheme cluster in the numeral system and case it is drawn in
     /// ([`crate::cased_text`]), that the face has no glyph for: none when the cluster is `whole`, in
     /// one style, and the face draws its letters composed with their marks or taken apart.
+    /// Characters that show nothing are left out when the face has a space or they share a cluster
+    /// with a letter.
     pub fn undrawn_in_cluster(&self, cluster: &str, whole: bool) -> Vec<char> {
         let map = self.character_map();
         undrawn(cluster, whole, Some(self), |c| map.as_ref().is_some_and(|m| m.map(c).is_some()))

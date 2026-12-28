@@ -39,10 +39,10 @@ fn max_glyphs() -> usize {
     max
 }
 
-/// Can a kept font hold a glyph with this outline and advance? It holds a negative advance as 0, and
-/// the spacing of the line makes up for it.
+/// Can a kept font hold a glyph with this outline and advance? It holds a finite negative advance
+/// as 0, and the spacing of the line makes up for it.
 fn can_write(outline: &BezPath, advance: f64) -> bool {
-    vectorcraft_text::can_write_file_glyph(outline) && (advance < 0.0 || vectorcraft_text::can_write_file_advance(advance))
+    vectorcraft_text::can_write_file_glyph(outline) && advance.is_finite() && (advance < 0.0 || vectorcraft_text::can_write_file_advance(advance))
 }
 
 /// Glyphs that the kept fonts don't have yet, checked together before any of them is gathered
@@ -549,7 +549,13 @@ mod tests {
         let mut g = FileFontGlyphs::default();
         let font = g.font("F", "Regular", FileFontInfo::default);
         let program = FileProgram { font, fs_type: None };
-        for (text, ch, advance, fits) in [("ab", 'a', 32_767.0, true), ("cd", 'c', 32_768.0, false), ("ef", 'e', -100.0, true)] {
+        for (text, ch, advance, fits) in [
+            ("ab", 'a', 32_767.0, true),
+            ("cd", 'c', 32_768.0, false),
+            ("ef", 'e', -100.0, true),
+            ("gh", 'g', f64::NEG_INFINITY, false),
+            ("ij", 'i', f64::NAN, false),
+        ] {
             let glyph = FileGlyph { ch, outline: BezPath::new(), advance };
             assert_eq!(g.fits_with(Some(font), ("F", "Regular"), glyph, &mut NewGlyphs::default()), fits, "{advance}");
             assert_eq!(g.gather_or_match(program, text, &BezPath::new(), advance), fits, "{text} at {advance}");

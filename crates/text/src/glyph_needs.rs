@@ -112,7 +112,15 @@ fn joins_ligature_parts(face: &FontFace, components: &Range<u32>, (text, first):
         run.style.font_version = None;
         run.style.font_axes.clear();
     }
-    !crate::layout(FontDb::global(), &probe).glyphs.iter().any(|glyph| glyph.font_id == face.id() && components.contains(&glyph.gid))
+    let plain = probe.plain_text();
+    !crate::layout(FontDb::global(), &probe).glyphs.iter().any(|glyph| {
+        glyph.font_id == face.id()
+            && components.contains(&glyph.gid)
+            && !plain
+                .get(glyph.byte..)
+                .and_then(|tail| tail.chars().next())
+                .is_some_and(|c| crate::coverage::shows_nothing(c.encode_utf8(&mut [0; 4])))
+    })
 }
 
 /// The characters of `cluster` that need a glyph, without white space.
@@ -196,6 +204,24 @@ mod tests {
             assert!(all.met_by(&face), "the font maps both letters");
             assert_eq!(all.drawn_by(&face, name, &[&t]), drawn, "{composers:?}");
         }
+    }
+
+    #[test]
+    fn a_hidden_character_can_use_the_space_from_a_ligature() {
+        use crate::{FileFontInfo, FileGlyph, FileLigature, build_merged_file_font};
+        use kurbo::Shape;
+        use vectorcraft_doc::{FILE_FONT_MIME, ImageBlob};
+
+        let outline = kurbo::Rect::new(0.0, 0.0, 400.0, 500.0).to_path(0.1);
+        let name = ("Ligature Space", "Regular");
+        let info = FileFontInfo { family: name.0.into(), style: name.1.into(), ..Default::default() };
+        let glyphs = ['a', 'i', 'b'].map(|ch| FileGlyph { ch, outline: outline.clone(), advance: 600.0 });
+        let ligatures = ["fi", "a b"].map(|s| FileLigature { text: s.into(), outline: outline.clone(), advance: 850.0 });
+        let bytes = build_merged_file_font(&info, &[], &glyphs, &ligatures).unwrap();
+        let face = FontDb::global().keep_file_font(&ImageBlob::new(FILE_FONT_MIME, bytes)).unwrap();
+        let st = CharStyle { font_family: name.0.into(), font_style: name.1.into(), ..Default::default() };
+        let text = TextObject::point(kurbo::Point::ORIGIN, "fi\u{200B}a", st);
+        assert!(needs(&text.runs).drawn_by(&face, name, &[&text]));
     }
 
     /// An accent in a color of its own is drawn apart from its letter.
