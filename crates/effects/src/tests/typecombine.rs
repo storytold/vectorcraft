@@ -392,7 +392,7 @@ fn moving_gradient_filled_type_keeps_its_trap_strips() {
     let mut sources = vec![];
     outline_text(&plain).unwrap().walk(&mut |leaf| {
         if let Some((path, rule)) = crate::reshape::leaf_geometry(leaf) {
-            sources.push(TrapSource::of(path, rule, &leaf.appearance, None));
+            sources.push(TrapSource::of(path, rule, leaf, &leaf.appearance, None));
         }
     });
     let expected = traps(&sources, &TrapOptions::from_params(&params));

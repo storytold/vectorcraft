@@ -10,7 +10,7 @@ use craft_geom::{FillRule, PathData};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::{Document, Effect, Knockout, Node, NodeId, NodeKind};
 use vectorcraft_render::effects;
-use vectorcraft_render::effects::trap::{TrapFailure, TrapOptions, TrapPiece, TrapSource, can_trap, trap_appearance, try_traps_between};
+use vectorcraft_render::effects::trap::{TrapFailure, TrapOptions, TrapPiece, TrapSource, can_trap, see_through, trap_appearance, try_traps_between};
 
 use super::{
     Clip, EngineError, Result, UNITE_RUN_PRECISION, add_clip_paint, changes_members_look, clip_region, clipped, leaves, node_path,
@@ -24,6 +24,8 @@ struct Step {
     opacity: f64,
     /// Whether it [`changes_members_look`].
     look: bool,
+    /// Whether the art below shows through it ([`see_through`]).
+    clear: bool,
     /// Whether traps [`stay_outside`].
     closed: bool,
     /// Whether it is neither a group nor a layer (a blend, an envelope…): traps of the objects in it
@@ -44,6 +46,7 @@ impl Step {
             id: n.id,
             opacity: if group && !shape { f64::from(n.opacity) } else { 1.0 },
             look: group && changes_members_look(n),
+            clear: see_through(n),
             closed: group && stay_outside(n),
             fixed: !group,
             clip: n.children().filter(|_| n.clips()).and_then(|c| c.first()).cloned(),
@@ -71,7 +74,7 @@ fn stay_outside(n: &Node) -> bool {
 /// place of its gradients and patterns in its own). A gradient is fixed to its place on the whole
 /// shape, whose outline is `path`, so it stays there where a clipping path cuts the shape.
 fn trap_source(d: &Document, n: &Node, (path, rule): (&PathData, FillRule)) -> TrapSource {
-    let mut source = TrapSource::of(PathData::default(), rule, &style_of(n).appearance, Some(d));
+    let mut source = TrapSource::of(PathData::default(), rule, n, &style_of(n).appearance, Some(d));
     match (&n.kind, &mut source.fill) {
         (NodeKind::Text(t), Paint::Gradient(g)) => {
             g.pin(t.local_bounds());
@@ -285,6 +288,16 @@ impl TrapArt {
                     scope.sources.push(TrapSource { path, rule, ..source.clone() });
                     scope.shapes.push(i);
                 }
+            }
+        }
+        for scope in scopes.values_mut() {
+            // The groups that all of them and the traps between them are inside change those together.
+            let mut places = scope.shapes.iter().map(|i| self.place(*i));
+            let first = places.next().unwrap_or_default();
+            let common = places.fold(first.len(), |n, place| n.min(shared(first, place)));
+            let inside = self.open(first.get(..common).unwrap_or_default());
+            for (source, i) in scope.sources.iter_mut().zip(&scope.shapes) {
+                source.opaque &= !(inside..self.place(*i).len()).any(|at| self.step_at(self.place(*i), at).is_some_and(|s| s.clear));
             }
         }
         Ok(scopes.into_values().collect())

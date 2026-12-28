@@ -183,6 +183,43 @@ fn trap_effect_spreads_a_gradient_from_its_member() {
     assert_eq!(fill.paint, Paint::Gradient(Box::new(want)));
 }
 
+/// Beside a member that the art below shows through, for the opacity of its fill, of itself or of a group
+/// around it, or for an opacity mask, the strip has only the ink it adds: that member prints less than its
+/// color has.
+#[test]
+fn trap_effect_takes_no_ink_from_a_member_that_is_not_opaque() {
+    let (green, orange) = (Color::cmyk(0.5, 0.0, 1.0, 0.0), Color::cmyk(0.0, 1.0, 0.5, 0.2));
+    type Change = fn(&mut Node);
+    let around: Change = |n| *n = Node::group(NodeId(3), vec![Arc::new(n.clone())]);
+    let half: Change = |n| n.opacity = 0.5;
+    let masked: Change = |n| n.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new((*sq(9, 10.0, Color::WHITE)).clone(), true)));
+    let feathered: Change = |n| n.appearance.effects.push(effect("stylize.feather", serde_json::json!({})));
+    let faded: Change = |n| n.appearance.fill_mut().unwrap().opacity = 0.5;
+    let whole = [0.2, 1.0, 0.5, 0.2];
+    let added = [0.2, 0.0, 0.0, 0.0];
+    for (what, changes, want) in [
+        ("opaque", vec![], whole),
+        ("in a group", vec![around], whole),
+        ("a fill at 50%", vec![faded], added),
+        ("an object at 50%", vec![half], added),
+        ("in a group at 50%", vec![around, half], added),
+        ("masked", vec![masked], added),
+        ("in a masked group", vec![around, masked], added),
+        ("feathered", vec![feathered], added),
+        ("in a feathered group", vec![around, feathered], added),
+    ] {
+        let mut member = (*sq(2, 10.0, orange)).clone();
+        changes.into_iter().for_each(|change| change(&mut member));
+        let mut g = Node::group(NodeId(10), vec![sq(1, 0.0, green), Arc::new(member)]);
+        // The opacity of the group with the effect is that of its strips too.
+        g.opacity = 0.7;
+        g.appearance.effects.push(Effect { id: crate::trap::TRAP.into(), params: serde_json::json!({"thickness": 1.0}), visible: true });
+        let out = pathfinder_children(None, &g, None).unwrap();
+        assert_eq!(out.len(), 3, "{what}");
+        assert_eq!(out[2].appearance.fill_paint().color().unwrap().to_cmyk(), want, "{what}");
+    }
+}
+
 /// Trap takes each member's top fill that paints: a hidden fill or one at 0% on top is skipped, and a member
 /// whose only fill is hidden does not take part.
 #[test]

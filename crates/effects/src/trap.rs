@@ -63,8 +63,8 @@ use craft_pathops as po;
 use serde_json::{Value, json};
 use vectorcraft_doc::color::gradient::MAX_SPREAD_STOPS;
 use vectorcraft_doc::color::swatch::REGISTRATION;
-use vectorcraft_doc::color::{Color, GradientGeom, GradientKind, GradientMethod, GradientSpread, GradientStop, Paint};
-use vectorcraft_doc::{Appearance, AppearanceItem, Document, FillLayer, Node, NodeId};
+use vectorcraft_doc::color::{BlendMode, Color, GradientGeom, GradientKind, GradientMethod, GradientSpread, GradientStop, Paint};
+use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, FillLayer, Node, NodeId};
 use vectorcraft_three_d::spend_boolean_work;
 
 use crate::util::{flag, num};
@@ -163,16 +163,56 @@ pub struct TrapSource {
     pub overprint: bool,
     /// Whether the fill's swatch is a spot colour, an ink of its own.
     pub spot: bool,
+    /// Whether nothing below shows through the fill: not when it or the object around it has opacity, a
+    /// blend mode, an opacity mask or an effect on its pixels, and not for a gradient with transparent stops or a pattern.
+    pub opaque: bool,
+}
+
+/// Does the art below show through object `n` for its opacity, blend mode or opacity mask, or does an effect
+/// on its pixels give it other colors?
+pub fn see_through(n: &Node) -> bool {
+    n.opacity < 1.0 || n.blend != BlendMode::Normal || masked(n)
+}
+
+/// Has `n` an opacity mask, or an effect that changes the pixels it draws ([`changes_pixels`])?
+fn masked(n: &Node) -> bool {
+    n.extras().mask.as_ref().is_some_and(|m| !m.disabled) || changes_pixels(&n.appearance.effects)
+}
+
+/// Is one of `effects` a blur, a feather or another raster effect, but one that only draws around the art?
+fn changes_pixels(effects: &[Effect]) -> bool {
+    effects.iter().any(|e| e.visible && crate::is_raster(&e.id) && !matches!(&*e.id, "stylize.dropShadow" | "stylize.outerGlow"))
+}
+
+/// Adds the ids of what the groups with an opacity mask or such an effect in `art` hold to `out`.
+pub(crate) fn masked_members(art: &Node, out: &mut HashSet<NodeId>) {
+    let masked = masked(art);
+    for c in art.children().into_iter().flatten() {
+        if masked {
+            c.walk(&mut |n| {
+                out.insert(n.id);
+            });
+        } else {
+            masked_members(c, out);
+        }
+    }
 }
 
 impl TrapSource {
-    /// `path` with the fill of appearance `a` ([`top_fill`]) and the swatches of `doc`. Without a document,
-    /// any swatch counts as a spot colour.
-    pub fn of(path: PathData, rule: FillRule, a: &Appearance, doc: Option<&Document>) -> Self {
-        let fill = top_fill(a);
+    /// `path`, that of object `n`, with the fill of appearance `a` ([`top_fill`]) and the swatches of `doc`.
+    /// Without a document, any swatch counts as a spot colour.
+    pub fn of(path: PathData, rule: FillRule, n: &Node, a: &Appearance, doc: Option<&Document>) -> Self {
+        let (fill, top) = (top_fill(a), top_item(a));
+        let covers = match &fill {
+            Paint::Solid { .. } => true,
+            Paint::Gradient(g) => g.gradient.stops.iter().all(|s| s.opacity >= 1.0),
+            Paint::None | Paint::Pattern { .. } => false,
+        };
+        let opaque =
+            covers && !see_through(n) && top.is_some_and(|i| i.opacity() >= 1.0 && i.blend() == BlendMode::Normal && !changes_pixels(i.effects()));
         let spot = |name: &String| doc.is_none_or(|d| d.swatch(name).is_some_and(|s| s.spot));
         let spot = matches!(&fill, Paint::Solid { swatch: Some(name), .. } if spot(name));
-        TrapSource { path, rule, fill, overprint: top_item(a).is_some_and(AppearanceItem::overprint), spot }
+        TrapSource { path, rule, fill, overprint: top.is_some_and(AppearanceItem::overprint), spot, opaque }
     }
 }
 
@@ -547,7 +587,9 @@ impl<'a> Inks<'a> {
 }
 
 /// The paint of a trap that spreads source `from` into source `into`. When `into` has as much of one of its
-/// inks, it is the process color with the most of each ink that either has. `None` when it adds no ink.
+/// inks, it is the process color with the most of each ink that either has, or without those inks where the
+/// amounts of `into` are not known: they are less than its color has when the art below shows through it.
+/// `None` when it adds no ink.
 fn added_paint(from: &TrapSource, into: &TrapSource, o: &TrapOptions) -> Option<Paint> {
     let below = Inks::of(&into.fill, into.spot);
     if below.none() || Inks::of(&from.fill, from.spot).over(&below).none() {
@@ -566,19 +608,26 @@ fn added_paint(from: &TrapSource, into: &TrapSource, o: &TrapOptions) -> Option<
     }
     // A shared ink that is left out stays in a file with overprint mode 1. Others, such as PDF/A-2, replace
     // it by 0%, so the trap has it itself where its amount is known.
-    let known = exact(into.fill.color());
+    let known = into.opaque && exact(into.fill.color());
     let [c, m, y, k] = std::array::from_fn(|i| if known { whole.process[i].max(below.process[i]) } else { added.process[i] });
     Some(Paint::solid(Color::cmyk(c, m, y, k)))
 }
 
 /// `band`, a trap painted with `paint` that lies on source `into`, without what lies on sources below
-/// `into` that show through it and have more of an ink than the trap. `None` when the cuts take more steps
-/// than a check of a 3D effect has left.
-fn clear_of_inks_below(mut band: PathData, paint: &Paint, spot: bool, sources: &[TrapSource], into: usize) -> Option<PathData> {
-    let Some(over) = sources.get(into).filter(|s| s.overprint) else { return Some(band) };
-    let bounds = band.bounds();
-    let near = |s: &&TrapSource| s.path.bounds().zip(bounds).is_some_and(|(a, b)| a.overlaps(b));
-    let below: Vec<&TrapSource> = sources.iter().take(into).rev().filter(|s| !s.fill.is_none() && finite(&s.path)).filter(near).collect();
+/// `into` that show through it, for its overprint or because it is not opaque, and have more of an ink than
+/// the trap. `boxes` are the bounds of the sources that draw. `None` when the cuts take more steps than a
+/// check of a 3D effect has left.
+fn clear_of_inks_below(
+    mut band: PathData,
+    paint: &Paint,
+    spot: bool,
+    (sources, boxes): (&[TrapSource], &[Option<Rect>]),
+    into: usize,
+) -> Option<PathData> {
+    let Some(over) = sources.get(into).filter(|s| s.overprint || !s.opaque) else { return Some(band) };
+    let Some(bounds) = band.bounds() else { return Some(band) };
+    let near = |(s, b): (_, &Option<Rect>)| b.is_some_and(|b| b.overlaps(bounds)).then_some(s);
+    let below: Vec<&TrapSource> = sources.iter().zip(boxes).take(into).rev().filter_map(near).collect();
     let cut = |a: &PathData, b: &PathData, rule, op| spend_boolean_work([a, b]).then(|| po::boolean(a, FillRule::NonZero, b, rule, op));
     let (trap, own) = (Inks::of(paint, spot), Inks::of(&over.fill, over.spot));
     // How much of an ink another fill has: the process ink `Ok(i)`, or the spot ink of the trap.
@@ -588,8 +637,8 @@ fn clear_of_inks_below(mut band: PathData, paint: &Paint, spot: bool, sources: &
     };
     for ink in (0..4).map(Ok).chain(trap.spot.map(|(name, _)| Err(name))) {
         let most = amount(&trap, ink);
-        // An ink of `into` itself takes the place of the same one below it.
-        if most <= SAME_INK || amount(&own, ink) > SAME_INK {
+        // An ink of an opaque `into` itself takes the place of the same one below it.
+        if most <= SAME_INK || (over.opaque && amount(&own, ink) > SAME_INK) {
             continue;
         }
         // Where the ink of the art below still shows, from the top down.
@@ -605,8 +654,9 @@ fn clear_of_inks_below(mut band: PathData, paint: &Paint, spot: bool, sources: &
                 let hit = cut(&shows, &s.path, s.rule, po::BoolOp::Intersect)?;
                 band = cut(&band, &hit, FillRule::NonZero, po::BoolOp::Difference)?;
             }
-            // It hides the ink below it when it has some itself, and all of them when it doesn't overprint.
-            if !s.overprint || there > SAME_INK {
+            // An opaque fill hides the ink below it when it has some itself, and all inks when it doesn't
+            // overprint.
+            if s.opaque && (!s.overprint || there > SAME_INK) {
                 shows = cut(&shows, &s.path, s.rule, po::BoolOp::Difference)?;
             }
         }
@@ -804,6 +854,10 @@ fn woven_traps_between(
     let (w, r) = (w.clamp(po::TRAP_MIN_WIDTH, po::TRAP_MAX_WIDTH), r.clamp(po::TRAP_HEIGHT_WIDTH_RANGE.0, po::TRAP_HEIGHT_WIDTH_RANGE.1));
     let extent = rects.iter().flatten().flat_map(|b| [b.x0, b.y0, b.x1, b.y1]).fold(0.0_f64, |m, v| m.max(v.abs()));
     let hair = 1e-9 * (1.0 + extent + w * r.max(1.0));
+    // The whole outlines, for what lies below an object that shows it ([`clear_of_inks_below`]).
+    let shows_below = sources.iter().any(|s| s.overprint || !s.opaque);
+    let whole = |s: &TrapSource| s.path.bounds().filter(|_| shows_below && !s.fill.is_none() && finite(&s.path));
+    let boxes: Vec<Option<Rect>> = sources.iter().map(whole).collect();
     let mut out = vec![];
     let pairs = near_pairs(&rects, w + hair, w * r + hair).ok_or(TrapFailure::TooManyPairs)?;
     for (i, j) in pairs {
@@ -858,7 +912,9 @@ fn woven_traps_between(
         }
         let mut band = po::trap_band(&vis[from], FillRule::NonZero, &vis[into], FillRule::NonZero, o.thickness, o.height_width, o.precision);
         if let Some(paint) = &added {
-            let Some(clear) = clear_of_inks_below(band, paint, sources[from].spot, sources, into) else { return Err(TrapFailure::TooManyPairs) };
+            let Some(clear) = clear_of_inks_below(band, paint, sources[from].spot, (sources, &boxes), into) else {
+                return Err(TrapFailure::TooManyPairs);
+            };
             band = clear;
         }
         if o.remove_redundant {
@@ -899,7 +955,7 @@ mod tests {
     use super::*;
 
     fn src(r: Rect, c: Color) -> TrapSource {
-        TrapSource { path: rectangle(r), rule: FillRule::NonZero, fill: Paint::solid(c), overprint: false, spot: false }
+        TrapSource { path: rectangle(r), rule: FillRule::NonZero, fill: Paint::solid(c), overprint: false, spot: false, opaque: true }
     }
 
     fn yellow() -> Color {
@@ -1045,6 +1101,29 @@ mod tests {
         assert!(matches!(white, Some(Paint::Solid { swatch: Some(name), .. }) if name == "White"), "a white spot ink is an ink");
     }
 
+    /// Where the art below shows through an object, the trap leaves out the inks they share, as the amount
+    /// there is less than the object's color has, and it keeps clear of the ink below as on one that
+    /// overprints.
+    #[test]
+    fn a_trap_on_an_object_that_is_not_opaque_only_has_the_inks_it_adds() {
+        let green = src(Rect::ZERO, Color::cmyk(0.5, 0.0, 1.0, 0.0));
+        let orange = src(Rect::ZERO, Color::cmyk(0.0, 1.0, 0.5, 0.2));
+        let o = TrapOptions::default();
+        assert_eq!(trap_between(&green, &orange, &o), Some(Paint::solid(Color::cmyk(0.2, 1.0, 0.5, 0.2))));
+        let clear = |s: TrapSource| TrapSource { opaque: false, ..s };
+        assert_eq!(trap_between(&green, &clear(orange), &o), Some(Paint::solid(Color::cmyk(0.2, 0.0, 0.0, 0.0))));
+        let right = |c| clear(src(Rect::new(40.0, 0.0, 100.0, 40.0), c));
+        let cyan = Color::cmyk(1.0, 0.0, 0.0, 0.0);
+        let left = |w| src(Rect::new(0.0, 0.0, w, 40.0), yellow());
+        assert_eq!(traps(&[left(40.0), right(cyan)], &o).len(), 1);
+        assert!(traps(&[left(60.0), right(cyan)], &o).is_empty(), "the yellow shows through the cyan");
+        // Another one between them does not hide the yellow either.
+        let ground = src(Rect::new(40.0, 0.0, 100.0, 40.0), yellow());
+        assert!(traps(&[ground.clone(), right(blue()), left(40.0), right(cyan)], &o).is_empty());
+        let hidden = traps(&[ground, TrapSource { opaque: true, ..right(blue()) }, left(40.0), right(cyan)], &o);
+        assert_eq!(hidden.len(), 1);
+    }
+
     /// The inks below an object that overprints show in it, so its traps keep clear of the objects there
     /// that have more of an ink than the trap.
     #[test]
@@ -1156,6 +1235,7 @@ mod tests {
             fill: Paint::Gradient(Box::new(GradientPaint::new(g))),
             overprint: false,
             spot: false,
+            opaque: true,
         }
     }
 
@@ -1184,7 +1264,7 @@ mod tests {
 
     fn pattern(r: Rect, name: &str) -> TrapSource {
         let fill = Paint::Pattern { pattern: name.into(), xf: Affine::translate((3.0, 4.0)) };
-        TrapSource { path: rectangle(r), rule: FillRule::NonZero, fill, overprint: false, spot: false }
+        TrapSource { path: rectangle(r), rule: FillRule::NonZero, fill, overprint: false, spot: false, opaque: true }
     }
 
     #[test]

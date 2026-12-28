@@ -125,6 +125,36 @@ fn a_trap_that_adds_no_ink_is_not_made() {
     }
 }
 
+/// Beside an object or a group at 50%, the trap has only the ink it adds. In a group that holds both, it has
+/// the inks of the two.
+#[test]
+fn a_trap_takes_no_ink_from_an_object_that_is_not_opaque() {
+    let (green, orange) = (Color::Cmyk { c: 0.5, m: 0.0, y: 1.0, k: 0.0 }, Color::Cmyk { c: 0.0, m: 1.0, y: 0.5, k: 0.2 });
+    let (whole, added) = ([0.2, 1.0, 0.5, 0.2], [0.2, 0.0, 0.0, 0.0]);
+    for (what, grouped, want) in
+        [("opaque", None, whole), ("an object at 50%", Some(0), added), ("a group at 50%", Some(1), added), ("both in it", Some(2), whole)]
+    {
+        let (mut s, a, b) = abutting();
+        let mut half = b;
+        if let Some(n @ 1..) = grouped {
+            let ids: Vec<u64> = [b.0, a.0].into_iter().take(n).collect();
+            half = NodeId(s.execute("object.group", &json!({"ids": ids})).unwrap()["id"].as_u64().unwrap());
+        }
+        s.edit("colors", |d, _| {
+            d.node_mut(a).unwrap().appearance.set_fill(Paint::solid(green));
+            d.node_mut(b).unwrap().appearance.set_fill(Paint::solid(orange));
+            d.node_mut(half).unwrap().opacity = if grouped.is_some() { 0.5 } else { 1.0 };
+            Ok(())
+        })
+        .unwrap();
+        s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+        let r = s.execute("object.pathfinder.trap", &json!({"thickness": 2})).unwrap();
+        let t = traps(&s, &r);
+        assert_eq!(t.len(), 1, "{what}");
+        assert_eq!(t[0].appearance.fill_paint().color().unwrap().to_cmyk(), want, "{what}");
+    }
+}
+
 #[test]
 fn no_adjoining_edges_is_a_clear_error_that_changes_nothing() {
     let (mut s, a, b) = abutting();
