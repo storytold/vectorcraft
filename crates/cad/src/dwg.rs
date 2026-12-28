@@ -14,7 +14,7 @@ use std::ops::ControlFlow;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
-use craft_dwg::{StreamError, StreamLimits, StreamProgress};
+use craft_dwg::{LimitOptions, StreamError, StreamLimits, StreamProgress};
 use vectorcraft_doc::cancel;
 use vectorcraft_doc::source::Source;
 
@@ -321,7 +321,22 @@ pub fn hold(bytes: &[u8]) -> Result<Held, String> {
     hold_in(&KEPT, Source::Borrowed(bytes), convert)
 }
 
+/// The limits for writing a DWG: from 1 GiB of DXF to 8 GiB where the free memory holds it, with the
+/// memory this process holds, the open drawing included, counted as free, so that holding the drawing
+/// does not lower the limit. Where craft-dwg can't read the free memory (it reads it on Linux only)
+/// and [`craft_dwg::MEMORY_ENV`] doesn't give it, the DXF limit is 1 GiB. That variable, when set, is
+/// the whole figure. The worker needs memory of its own, so a DXF within the limit can still fail to
+/// convert. An error for a drawing over a DXF limit under 8 GiB says what was known of the memory.
+fn saving_limits() -> LimitOptions {
+    LimitOptions::for_saving()
+}
+
 fn convert(source: Source<'_>) -> Result<Converted, String> {
+    convert_within(source, StreamLimits::default())
+}
+
+/// The conversion of the DWG drawing in `source` within `limits`.
+fn convert_within(source: Source<'_>, limits: StreamLimits) -> Result<Converted, String> {
     if let Some(why) = unreadable(source.head()) {
         return Err(why);
     }
@@ -333,7 +348,7 @@ fn convert(source: Source<'_>) -> Result<Converted, String> {
         }
         if cancel::is_cancelled() { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
     };
-    let notes = craft_dwg::decode_to(Reader::new(source), StreamLimits::default(), &mut dxf, watch).map_err(|e| refusal(&e))?;
+    let notes = craft_dwg::decode_to(Reader::new(source), limits, &mut dxf, watch).map_err(|e| refusal(&e))?;
     Ok(Converted { dxf, notes: notes.iter().map(|n| worded(n)).collect() })
 }
 
@@ -358,12 +373,18 @@ pub fn writes(version: crate::DxfVersion) -> bool {
 ///
 /// # Errors
 ///
-/// When `version` is one a DWG can't be written as, or the conversion fails.
+/// When `version` is one a DWG can't be written as, `dxf` is larger than the free memory allows (1 GiB
+/// always is allowed, more than 8 GiB never), or the conversion fails.
 pub fn from_dxf(dxf: &[u8], version: crate::DxfVersion) -> Result<(Vec<u8>, craft_dwg::Unwritten), String> {
     if !writes(version) {
         return Err(format!("DWG version `{}` can't be written: use {}", version.id(), written_versions()));
     }
-    craft_dwg::encode_noted(dxf, version.acadver())
+    from_dxf_within(dxf, version, saving_limits())
+}
+
+/// The DWG file of `version` from `dxf`, converted within `limits`.
+fn from_dxf_within(dxf: &[u8], version: crate::DxfVersion, limits: LimitOptions) -> Result<(Vec<u8>, craft_dwg::Unwritten), String> {
+    craft_dwg::encode_kept_noted_options(dxf, version.acadver(), None, limits)
 }
 
 /// The versions a DWG can be written as, as the `version` param names them ("2000, 2004 … or 2018").
@@ -492,6 +513,30 @@ mod tests {
         let full = StreamError::Io(std::io::ErrorKind::OutOfMemory.into());
         assert_eq!(refusal(&full), NO_MEMORY);
         assert!(refusal(&StreamError::Io(std::io::Error::other("no space"))).ends_with("no space"));
+    }
+
+    /// A limit that follows the memory is one whose error names the memory; a fixed one says that the
+    /// file is probably damaged.
+    #[test]
+    fn saving_takes_a_limit_that_follows_the_free_memory() {
+        assert_ne!(saving_limits().memory(), craft_dwg::FreeMemory::Fixed);
+    }
+
+    #[cfg(not(any(target_arch = "wasm32", all(target_os = "freebsd", target_arch = "aarch64"))))]
+    #[test]
+    fn a_conversion_past_the_size_it_is_given_is_refused_both_ways() {
+        allow_in_process();
+        let dxf = b"  0\nSECTION\n  2\nHEADER\n  9\n$ACADVER\n  1\nAC1032\n  0\nENDSEC\n  0\nEOF\n";
+        let within = |max_dxf_bytes| LimitOptions::fixed(craft_dwg::Limits { max_dxf_bytes, ..craft_dwg::Limits::DEFAULT });
+        let (dwg, _) = from_dxf_within(dxf, crate::DxfVersion::R2018, within(dxf.len())).unwrap();
+        assert!(is_dwg(&dwg));
+        let e = from_dxf_within(dxf, crate::DxfVersion::R2018, within(dxf.len() - 1)).unwrap_err();
+        assert!(e.contains("larger than"), "{e}");
+        let opened = |max_dxf_bytes| convert_within(Source::Borrowed(&dwg), StreamLimits { max_dxf_bytes, ..StreamLimits::default() });
+        let size = dxf_of(&opened(1 << 20).unwrap()).len() as u64;
+        assert_eq!(dxf_of(&opened(size).unwrap()).len() as u64, size);
+        let e = opened(size - 1).unwrap_err();
+        assert!(e.contains("drawing data"), "{e}");
     }
 
     /// A worker whose time limit cannot start exits with code 1. One that was given no time limit starts no thread and

@@ -392,3 +392,16 @@ pub(super) fn document(held: &[Vec<Tag>]) -> Document<'_> {
     }
     whole
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_drawing_the_memory_does_not_hold_is_not_called_damaged() {
+        for bytes in [&b"0\nSECTION\n"[..], reader::BINARY_SENTINEL] {
+            let e = PartError::Dxf(DxfError::OutOfMemory { tags: 5 });
+            assert_eq!(Dxf::File(Source::Borrowed(bytes)).refusal(&e), NO_MEMORY);
+        }
+    }
+}
