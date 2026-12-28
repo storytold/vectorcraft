@@ -16,12 +16,12 @@ use super::super::unused_symbols::{ELSEWHERE, SHAPES, holding};
 use super::super::variables::content;
 use super::*;
 
-/// Most bytes of the elements copied for all `<use>` elements together (the file is untrusted). An
-/// element that would take the copies past it is shown as it is.
+/// Most bytes of the elements copied for all `<use>` elements together, for each chunk of the drawing being
+/// imported (the file is untrusted). An element that would take the copies past it is shown as it is.
 const MAX_COPIED: usize = 1 << 20;
 
 /// Most elements read to find whether a text in what a `<use>` shows differs there, for all `<use>`
-/// elements together.
+/// elements together, for each chunk of the drawing being imported.
 const MAX_READ: usize = 1 << 20;
 
 /// The warning about the elements no copy is made of because of a limit.
@@ -514,7 +514,7 @@ impl<'r, 'a, 'i> Uses<'r, 'a, 'i, '_, '_> {
         let q = qualifier(self.svg, root)?;
         let range = c.range();
         let around = c.parent_element()?;
-        if self.read > MAX_READ {
+        if self.read > chunks::count(MAX_READ) {
             self.warn_of_limit();
             return None;
         }
@@ -527,7 +527,7 @@ impl<'r, 'a, 'i> Uses<'r, 'a, 'i, '_, '_> {
             Some(SHEETS)
         } else if names.is_none() {
             Some(REBOUND)
-        } else if copied > MAX_COPIED {
+        } else if copied > chunks::count(MAX_COPIED) {
             Some(LIMIT)
         } else {
             None
@@ -591,7 +591,7 @@ impl<'r, 'a, 'i> Uses<'r, 'a, 'i, '_, '_> {
         let mut todo = vec![(c, Held::Shown)];
         while let Some((n, held)) = todo.pop() {
             self.read = self.read.saturating_add(1);
-            if self.read > MAX_READ {
+            if self.read > chunks::count(MAX_READ) {
                 self.warn_of_limit();
                 return None;
             }

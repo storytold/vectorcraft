@@ -37,8 +37,8 @@ use super::css::{Styles, XNode, parse_decls};
 use super::files::{self, MAX_NESTED_SVG_READS, MAX_NESTED_SVG_TEXT, identity, is_data, percent_decoded, target};
 use super::layers::INKSCAPE;
 use super::prepass::without_sheets;
-use super::{DEFAULT_FONT_SIZE, Edits, MADE_UP_ID, MAX_STYLES, SVG_NS, Source, Texts, foreign_object, roxmltree};
-use crate::{ImportOptions, SvgError, fnv1a, xml_escape};
+use super::{DEFAULT_FONT_SIZE, Edits, MADE_UP_ID, SVG_NS, Source, Texts, foreign_object, roxmltree, styles_room};
+use crate::{ImportOptions, SvgError, chunks, fnv1a, xml_escape};
 use loops::{Graph, MAX_LINKS, MAX_STEPS, Way};
 
 /// The most files on the shortest way of links from the imported SVG to an element, that element's own
@@ -709,7 +709,7 @@ impl<'o> Art<'o> {
             uses: HashMap::new(),
             circular: HashSet::new(),
             spent: Cost::default(),
-            room: MAX_STYLES,
+            room: styles_room(),
             stopped: false,
             before: Before::default(),
         }
@@ -720,8 +720,8 @@ impl<'o> Art<'o> {
         let left = Cost::limits().less(self.spent);
         let read = &self.before.read;
         self.stopped
-            || read.files >= MAX_NESTED_SVG_READS
-            || read.text > MAX_NESTED_SVG_TEXT
+            || read.files >= chunks::count(MAX_NESTED_SVG_READS)
+            || read.text > chunks::most(MAX_NESTED_SVG_TEXT)
             || [left.elements, left.bytes, left.tests, left.rule_tests].contains(&0)
     }
 
@@ -786,7 +786,9 @@ impl<'o> Art<'o> {
         let (bytes, _) = read(path)?;
         let size = if is_own { bytes.len().max(self.text.len()) } else { bytes.len() };
         self.before.read.text = self.before.read.text.saturating_add(size as u64);
-        if self.before.read.text > MAX_NESTED_SVG_TEXT || (!is_own && vectorcraft_doc::cmyk::image_format(&bytes).is_some()) {
+        // The file is in memory, and its text and elements are kept beside it.
+        let fits = chunks::fits(self.before.read.text, MAX_NESTED_SVG_TEXT, 2 * size as u64);
+        if fits.is_err() || (!is_own && vectorcraft_doc::cmyk::image_format(&bytes).is_some()) {
             return None;
         }
         let text = if is_own { Cow::Borrowed(self.text) } else { crate::text_within(&bytes, &self.before.read.unpacked).ok()? };
@@ -812,7 +814,7 @@ impl<'o> Art<'o> {
         let (file, made) = File::of(path, link, edited.as_ref().unwrap_or(&xml));
         let more = made.saturating_sub(size) as u64;
         self.before.read.text = self.before.read.text.saturating_add(more);
-        if self.before.read.text > MAX_NESTED_SVG_TEXT {
+        if self.before.read.text > chunks::most(MAX_NESTED_SVG_TEXT) {
             return None;
         }
         let new: Vec<String> = warnings.into_iter().filter(|w| !self.before.warnings.contains(w)).collect();
@@ -1065,7 +1067,7 @@ impl<'o> Art<'o> {
             Some(file) if file == place.0 => self.original(place, own).map(|n| n.id().get_usize()),
             _ => numbers.get(&place).copied(),
         };
-        let mut graph = Graph::new(count + written.len(), MAX_LINKS);
+        let mut graph = Graph::new(count + written.len(), chunks::count(MAX_LINKS));
         let starts: Vec<usize> = if includes_own {
             own.add_to(&mut graph);
             for OwnLink { from, to, .. } in &own.links {
@@ -1093,7 +1095,7 @@ impl<'o> Art<'o> {
                 }
             }
         }
-        let circular = graph.leading_back(&starts, MAX_STEPS)?;
+        let circular = graph.leading_back(&starts, chunks::count(MAX_STEPS))?;
         let (own_uses, copied): (HashSet<usize>, HashSet<usize>) = circular.into_iter().partition(|n| *n < count);
         Some((own_uses, copied.into_iter().filter_map(|n| written.get(n - count).copied()).collect()))
     }

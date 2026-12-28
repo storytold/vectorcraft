@@ -3,11 +3,12 @@
 
 use std::collections::HashSet;
 
-/// The most steps [`Graph::leading_back`] may take up from elements to those around them: VectorCraft's own
-/// limit.
+/// The most steps [`Graph::leading_back`] may take up from elements to those around them, for each chunk of the
+/// imported SVG: VectorCraft's own limit.
 pub(super) const MAX_STEPS: usize = 10_000_000;
 
-/// The most links a [`Graph`] may have, each of which takes about 100 bytes: VectorCraft's own limit.
+/// The most links a [`Graph`] may have for each chunk of the imported SVG, each of which takes about 100
+/// bytes: VectorCraft's own limit.
 pub(super) const MAX_LINKS: usize = 4_000_000;
 
 /// How an element leads to another.

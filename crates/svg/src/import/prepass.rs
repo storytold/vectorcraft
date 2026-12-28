@@ -8,7 +8,7 @@ use crate::export::KnockoutMark;
 use std::collections::hash_map::Entry;
 
 mod id_styles;
-pub(super) use id_styles::{MAX_STYLES, root_style};
+pub(super) use id_styles::{root_style, styles_room};
 
 /// What usvg would lose, found in the XML before it runs ([`prepass`]).
 #[derive(Default)]
@@ -696,7 +696,7 @@ impl<'a> Showing<'a> {
             important,
             unread_important: unread.contains(&true),
             inherited,
-            inherited_room: MAX_INHERITED,
+            inherited_room: crate::chunks::count(MAX_INHERITED),
             has_sheet,
             can_move_rules: None,
             drawing: None,
@@ -817,8 +817,8 @@ fn own_for_showing<'a>(css: &css::Styles, resolver: Option<&mut id_styles::Resol
 /// is drawn with.
 const INHERITED: &[&str] = &["clip-path", "filter", "mask", "opacity", "overflow"];
 
-/// The most bytes of values, XML-escaped, written for the [`INHERITED`] properties of all elements (the file is
-/// untrusted).
+/// The most bytes of values, XML-escaped, written for the [`INHERITED`] properties of all elements, for each
+/// chunk of the drawing being imported (the file is untrusted).
 const MAX_INHERITED: usize = 1 << 20;
 
 /// The declaration that shows an undisplayed element.

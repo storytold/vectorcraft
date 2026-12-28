@@ -122,6 +122,7 @@
 #![doc(test(attr(forbid(unsafe_code))))]
 
 use craft_svg::tree::usvg;
+mod chunks;
 mod css;
 mod entities;
 mod export;
@@ -512,6 +513,9 @@ pub enum SvgError {
     /// the reader keeps, a declaration counted for each selector of its rule.
     #[error("the SVG's styles have more than {0} parts (selectors, declarations and values)")]
     TooManyStyles(usize),
+    /// The SVG is within the limits for its length, and there isn't the memory to read it.
+    #[error("{}", vectorcraft_doc::source::SourceError::Memory)]
+    NoMemory,
 }
 
 /// Export a document as an SVG string (linked images are not returned: see [`export_full`]).
@@ -649,32 +653,41 @@ pub fn compress_bytes(svg: &[u8]) -> Vec<u8> {
     craft_svg::svgz::compress(svg)
 }
 
-/// Most bytes an SVGZ file may unpack to (a guard against decompression bombs).
+/// Most bytes an SVGZ file may unpack to for each [`chunks::PACKED`] bytes of it (a guard against
+/// decompression bombs). The SVGZ images of an SVG may unpack to this for each chunk of that SVG.
 pub(crate) const MAX_SVGZ: u64 = 512 << 20;
 
 /// SVG text from SVG or SVGZ bytes: UTF-8, UTF-16 (after a byte order mark) or, when the XML
 /// declaration says so, ISO 8859-1.
 pub fn text_of(bytes: &[u8]) -> Result<std::borrow::Cow<'_, str>, SvgError> {
-    text_within(bytes, &std::sync::atomic::AtomicU64::new(0))
+    text_in(bytes, read::room_of(bytes.len() as u64), |_| ())
 }
 
 /// [`text_of`], SVGZ bytes unpacking within what `unpacked`, the bytes SVGZ data unpacked to so
-/// far, leaves of [`MAX_SVGZ`]. What they unpack to is added to it, whether or not it decodes.
+/// far, leaves of [`MAX_SVGZ`] for each chunk of the SVG being imported. What they unpack to is added
+/// to it, whether or not it decodes.
 pub(crate) fn text_within<'a>(bytes: &'a [u8], unpacked: &std::sync::atomic::AtomicU64) -> Result<std::borrow::Cow<'a, str>, SvgError> {
     use std::sync::atomic::Ordering;
+    let room = chunks::Room::here(MAX_SVGZ).after(unpacked.load(Ordering::Relaxed));
+    text_in(bytes, room, |len| {
+        unpacked.fetch_add(len, Ordering::Relaxed);
+    })
+}
+
+/// [`text_of`], SVGZ bytes unpacking within `room`. `count` gets the number of bytes they unpack to.
+fn text_in(bytes: &[u8], room: chunks::Room, count: impl FnOnce(u64)) -> Result<std::borrow::Cow<'_, str>, SvgError> {
     if !is_svgz(bytes) {
         return craft_svg::svgz::decode(bytes).map_err(|_| not_utf8());
     }
-    let most = usize::try_from(MAX_SVGZ.saturating_sub(unpacked.load(Ordering::Relaxed))).unwrap_or(usize::MAX);
     // Without a check for a cancel: callers leave out a file that gives no text, as they do a damaged one.
-    match read::unpacked(vectorcraft_doc::source::Source::Borrowed(bytes), most, || Ok(())) {
+    match read::unpacked(vectorcraft_doc::source::Source::Borrowed(bytes), room, || Ok(())) {
         Ok(raw) => {
-            unpacked.fetch_add(raw.len() as u64, Ordering::Relaxed);
+            count(raw.len() as u64);
             read::owned_text(raw).map(std::borrow::Cow::Owned)
         }
         Err(ReadError::Svg(e)) => Err(e),
         // There isn't the memory for it: bytes in memory give no other error.
-        Err(ReadError::Source(e)) => Err(SvgError::Parse(e.to_string())),
+        Err(ReadError::Source(e)) => Err(SvgError::from_source(e)),
     }
 }
 
@@ -713,7 +726,9 @@ pub fn import_with(svg: &str, opts: &ImportOptions) -> Result<(Document, Vec<Str
     import_within(svg, opts, MAX_NODES)
 }
 
-/// [`import_with`], capping the objects the document may expand to at `max_nodes`.
+/// [`import_with`], capping the objects the document may expand to at `max_nodes` for each chunk of the
+/// SVG: 64 MiB of its text, or as many elements as one chunk may expand to. In the web app the cap holds
+/// for the whole SVG.
 pub fn import_within(svg: &str, opts: &ImportOptions, max_nodes: usize) -> Result<(Document, Vec<String>), SvgError> {
     // usvg converts the tree by recursion, in large stack frames: the nesting it is given is
     // capped (`import::depth`), and it gets room for that cap whatever thread asks.

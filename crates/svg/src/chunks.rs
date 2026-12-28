@@ -1,0 +1,334 @@
+//! The chunks an SVG is read in, which scale the import's limits.
+//!
+//! The limits on what a whole drawing may expand to (elements, objects, copied styles, selector tests,
+//! linked and embedded files) hold for each chunk of its text, so a longer drawing may expand to more, and
+//! a short one that expands to more than its length explains is still refused. A chunk is [`TEXT`] bytes of
+//! text, or as many elements as one chunk may expand to, whichever gives more chunks: a drawing is never
+//! refused for the number of elements written in it. What goes past one chunk's limit on something kept in
+//! memory also needs that memory to be free. In the web app a drawing is one chunk.
+//!
+//! The SVG images and linked files of a drawing are read in its chunks, not in chunks of their own.
+
+use std::cell::Cell;
+
+use vectorcraft_doc::source::{Chunks, SPARE_MEMORY, SourceError, free_memory, need_memory};
+
+use crate::SvgError;
+use crate::import::MAX_SVG_ELEMENTS;
+
+/// The most bytes of SVG text in one chunk.
+const TEXT: u64 = 64 << 20;
+
+/// The most bytes of an SVGZ file in one chunk, which may unpack to [`crate::MAX_SVGZ`].
+pub(crate) const PACKED: u64 = 4 << 20;
+
+/// The bytes a buffer may grow by between two looks at the free memory.
+const STEP: u64 = 4 << 20;
+
+thread_local! {
+    /// The chunks of the drawing that this thread imports; `None` while it imports none.
+    static CURRENT: Cell<Option<Chunks>> = const { Cell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
+    static AT_LEAST: Cell<u64> = const { Cell::new(1) };
+}
+
+/// What `f` gives when each SVG that this thread reads has at least `chunks` chunks.
+#[cfg(test)]
+pub(crate) fn with_at_least<T>(chunks: u64, f: impl FnOnce() -> T) -> T {
+    struct Outer(u64);
+    impl Drop for Outer {
+        fn drop(&mut self) {
+            AT_LEAST.set(self.0);
+        }
+    }
+    let _outer = Outer(AT_LEAST.replace(chunks));
+    f()
+}
+
+/// The chunks of an SVG with `bytes` of text that has `tags` start and end tags. The tags are no fewer than
+/// the elements and the runs of text between them, which usvg counts as elements.
+fn chunks_for(bytes: u64, tags: u64) -> Chunks {
+    let of_text = Chunks::of(bytes, TEXT).most(1);
+    let of_tags = Chunks::of(tags, MAX_SVG_ELEMENTS as u64).most(1);
+    let most = of_text.max(of_tags);
+    #[cfg(test)]
+    let most = most.max(AT_LEAST.get());
+    Chunks::of(most, 1)
+}
+
+/// The chunks of SVG text `svg`.
+fn of(svg: &str) -> Chunks {
+    chunks_for(svg.len() as u64, svg.bytes().filter(|b| *b == b'<').count() as u64)
+}
+
+/// About the most bytes that the XML tree of `svg` takes for each tag, with what is measured of it.
+const TAG_BYTES: u64 = 256;
+
+/// About the most bytes that the XML tree of `svg` takes for each attribute.
+const ATTRIBUTE_BYTES: u64 = 64;
+
+/// Fails when SVG text `svg` is longer than one chunk and there isn't the memory for its XML tree.
+pub(crate) fn need_tree(svg: &str) -> Result<(), SvgError> {
+    let count = |of: u8| svg.bytes().filter(|b| *b == of).count() as u64;
+    // Text this short is one chunk, whatever it holds.
+    if svg.len() <= MAX_SVG_ELEMENTS {
+        return Ok(());
+    }
+    let tags = count(b'<');
+    let parts = [Chunks::of(svg.len() as u64, TEXT), Chunks::of(tags, MAX_SVG_ELEMENTS as u64)];
+    if parts == [Chunks::default(); 2] {
+        return Ok(());
+    }
+    need_memory(tags * TAG_BYTES + count(b'=') * ATTRIBUTE_BYTES).map_err(SvgError::from_source)
+}
+
+/// What `f` gives when the limits hold for each chunk of `svg`, the drawing it imports.
+pub(crate) fn reading<T>(svg: &str, f: impl FnOnce() -> T) -> T {
+    struct Outer(Option<Chunks>);
+    impl Drop for Outer {
+        fn drop(&mut self) {
+            CURRENT.set(self.0);
+        }
+    }
+    let _outer = Outer(CURRENT.replace(Some(of(svg))));
+    f()
+}
+
+/// The chunks of the drawing being imported.
+fn current() -> Chunks {
+    CURRENT.get().unwrap_or_default()
+}
+
+/// The most of something that the drawing being imported may take, of which one chunk may take `limit`.
+pub(crate) fn most(limit: u64) -> u64 {
+    current().most(limit)
+}
+
+/// [`most`] for a count.
+pub(crate) fn count(limit: usize) -> usize {
+    current().count(limit)
+}
+
+/// Why something doesn't fit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Past {
+    /// It is past the limit of all the chunks.
+    Limit,
+    /// It is past the limit of one chunk, and there isn't the memory for it.
+    Memory,
+}
+
+/// The room for bytes kept in memory: one chunk's limit, and the limit of all the chunks while there is
+/// free memory.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Room {
+    most: u64,
+    /// The bytes that may be taken without a look at the free memory.
+    unasked: u64,
+    /// The bytes that may be taken before the free memory is looked at again.
+    allowed: u64,
+}
+
+impl Room {
+    /// The room in `chunks`, of which one may take `limit` bytes.
+    pub(crate) fn of(chunks: Chunks, limit: u64) -> Self {
+        Self { most: chunks.most(limit), unasked: limit, allowed: limit }
+    }
+
+    /// The room in the drawing being imported, of whose chunks one may take `limit` bytes.
+    pub(crate) fn here(limit: u64) -> Self {
+        Self::of(current(), limit)
+    }
+
+    /// The room left once `spent` bytes are taken.
+    pub(crate) fn after(self, spent: u64) -> Self {
+        let left = |bytes: u64| bytes.saturating_sub(spent);
+        Self { most: left(self.most), unasked: left(self.unasked), allowed: left(self.allowed) }
+    }
+
+    /// The most bytes that may be taken.
+    pub(crate) fn most(&self) -> u64 {
+        self.most
+    }
+
+    /// Whether `total` bytes fit, when the ones not taken yet need `more` bytes of memory.
+    pub(crate) fn take(&mut self, total: u64, more: u64) -> Result<(), Past> {
+        if total > self.most {
+            return Err(Past::Limit);
+        }
+        if total > self.allowed {
+            need_memory(more.saturating_add(STEP)).map_err(|_| Past::Memory)?;
+            self.allowed = total.saturating_add(STEP);
+        }
+        Ok(())
+    }
+
+    /// Adds `bytes` to `buffer` if they fit. A buffer that has to grow does so once the memory for the larger
+    /// one is known to be free.
+    pub(crate) fn add(&self, buffer: &mut Vec<u8>, bytes: &[u8]) -> Result<(), Past> {
+        let total = buffer.len().saturating_add(bytes.len());
+        if total as u64 > self.most {
+            return Err(Past::Limit);
+        }
+        if total > buffer.capacity() {
+            // Half as long again, but no longer than may be taken without asking while `total` isn't.
+            let most = if total as u64 <= self.unasked { self.unasked } else { self.most };
+            let longer_by = |spare: usize| total.saturating_add(spare).min(usize::try_from(most).unwrap_or(usize::MAX));
+            let mut larger = longer_by(total / 2);
+            if larger as u64 > self.unasked && need_memory(larger as u64).is_err() {
+                larger = longer_by((total / 2).min(STEP as usize));
+                need_memory(larger as u64).map_err(|_| Past::Memory)?;
+            }
+            buffer.reserve_exact(larger - buffer.len());
+        }
+        buffer.extend_from_slice(bytes);
+        Ok(())
+    }
+}
+
+/// Whether `total` bytes fit in the drawing being imported, of whose chunks one may take `limit`, when the
+/// last `more` of them aren't in memory yet.
+pub(crate) fn fits(total: u64, limit: u64, more: u64) -> Result<(), Past> {
+    Room::here(limit).take(total, more)
+}
+
+/// The most bytes that may be written while the drawing is imported, of which one chunk may take `limit`:
+/// [`most`], or what the free memory has room for where that is less and more than `limit`.
+pub(crate) fn writable(limit: u64) -> u64 {
+    writable_in(current(), limit)
+}
+
+/// [`most`] and [`writable`] for SVG text `svg`: in the drawing being imported, or in `svg` itself outside an
+/// import.
+pub(crate) fn written_for(svg: &str, limit: u64) -> (u64, u64) {
+    let chunks = CURRENT.get().unwrap_or_else(|| of(svg));
+    (chunks.most(limit), writable_in(chunks, limit))
+}
+
+/// [`writable`] in `chunks`.
+fn writable_in(chunks: Chunks, limit: u64) -> u64 {
+    let most = chunks.most(limit);
+    if most == limit { limit } else { free_memory().map_or(0, |free| free.saturating_sub(SPARE_MEMORY)).clamp(limit, most) }
+}
+
+/// Whether the free memory leaves less than [`most`] to write ([`writable`]).
+pub(crate) fn is_short(limit: u64) -> bool {
+    writable(limit) < most(limit)
+}
+
+/// Fails when a drawing of several chunks that takes about `bytes` of memory is `past` what one chunk may
+/// take and there isn't that much memory.
+pub(crate) fn need(past: bool, bytes: u64) -> Result<(), SvgError> {
+    if past && current() != Chunks::default() { need_memory(bytes).map_err(SvgError::from_source) } else { Ok(()) }
+}
+
+impl SvgError {
+    /// The error of an SVG whose bytes can't be read any further.
+    pub(crate) fn from_source(e: SourceError) -> Self {
+        match e {
+            SourceError::Memory => Self::NoMemory,
+            e => Self::Parse(e.to_string()),
+        }
+    }
+}
+
+#[cfg(test)]
+#[cfg(not(target_family = "wasm"))]
+mod tests {
+    use vectorcraft_doc::source::with_free;
+
+    use super::*;
+
+    #[test]
+    fn a_drawing_has_a_chunk_for_each_part_of_its_text_or_its_elements() {
+        let chunks = |bytes, tags| chunks_for(bytes, tags).most(1);
+        assert_eq!([chunks(0, 0), chunks(TEXT, MAX_SVG_ELEMENTS as u64)], [1, 1]);
+        assert_eq!([chunks(TEXT + 1, 0), chunks(0, MAX_SVG_ELEMENTS as u64 + 1)], [2, 2]);
+        assert_eq!(chunks(3 * TEXT, 5 * MAX_SVG_ELEMENTS as u64), 5, "the larger number of chunks counts");
+    }
+
+    #[test]
+    fn a_limit_scales_only_while_a_drawing_is_read() {
+        assert_eq!((most(10), count(10)), (10, 10));
+        with_at_least(3, || {
+            reading("<svg/>", || {
+                assert_eq!((most(10), count(10)), (30, 30));
+                with_at_least(1, || reading("<svg/>", || assert_eq!(most(10), 10, "a drawing read inside it has its own")));
+                assert_eq!(most(10), 30);
+            });
+        });
+        assert_eq!(most(10), 10);
+    }
+
+    #[test]
+    fn past_one_chunk_the_memory_has_to_be_free() {
+        let take = |free: Option<u64>, total: u64| with_free(free, None, || Room::of(Chunks::of(3, 1), 100).take(total, 50));
+        assert_eq!(take(Some(0), 100), Ok(()), "one chunk's limit needs no look at the memory");
+        let room = SPARE_MEMORY + STEP + 50;
+        assert_eq!(take(Some(room), 101), Ok(()));
+        assert_eq!(take(Some(room), 300), Ok(()));
+        assert_eq!(take(Some(room), 301), Err(Past::Limit));
+        assert_eq!(take(Some(room - 1), 101), Err(Past::Memory));
+        assert_eq!(take(None, 101), Err(Past::Memory), "memory that isn't known");
+        assert_eq!(Room::of(Chunks::of(3, 1), 100).after(150).most(), 150);
+    }
+
+    #[test]
+    fn a_buffer_grows_once_the_memory_for_it_is_free() {
+        // The length and capacity of a buffer of 80 bytes once `bytes` more are added.
+        let add = |free: u64, bytes: usize| {
+            let mut buffer = vec![0; 80];
+            with_free(Some(free), None, || Room::of(Chunks::of(3, 1), 100).add(&mut buffer, &vec![0; bytes]))
+                .map(|()| (buffer.len(), buffer.capacity() >= 150))
+                .map_err(|past| (past, buffer.len()))
+        };
+        assert_eq!(add(0, 20), Ok((100, false)), "one chunk's limit needs no look at the memory");
+        // 101 bytes go in a buffer of 151.
+        assert_eq!(add(SPARE_MEMORY + 151, 21), Ok((101, true)));
+        assert_eq!(add(SPARE_MEMORY + 150, 21), Err((Past::Memory, 80)));
+        assert_eq!(add(u64::MAX, 220), Ok((300, true)));
+        assert_eq!(add(u64::MAX, 221), Err((Past::Limit, 80)));
+        // Where half as long again doesn't fit, a long buffer grows by one step.
+        let long = 3 * STEP;
+        let grows = |free: u64| {
+            let mut buffer = vec![0; long as usize];
+            with_free(Some(SPARE_MEMORY + free), None, || Room::of(Chunks::of(3, 1), long).add(&mut buffer, &[0]))
+        };
+        assert_eq!(grows(long + 1 + STEP), Ok(()));
+        assert_eq!(grows(long + STEP), Err(Past::Memory));
+    }
+
+    #[test]
+    fn the_tree_of_a_longer_drawing_needs_its_memory() {
+        let needs = |free: u64, svg: &str| with_free(Some(SPARE_MEMORY + free), None, || need_tree(svg).is_ok());
+        let one = "<".repeat(MAX_SVG_ELEMENTS);
+        assert!(needs(0, &one), "one chunk");
+        let two = format!("{one}<=");
+        let tree = (MAX_SVG_ELEMENTS as u64 + 1) * TAG_BYTES + ATTRIBUTE_BYTES;
+        assert_eq!((needs(tree, &two), needs(tree - 1, &two)), (true, false));
+        // Longer than a chunk of text, with few tags.
+        let text = " ".repeat(TEXT as usize) + "<";
+        assert_eq!((needs(TAG_BYTES, &text), needs(TAG_BYTES - 1, &text)), (true, false));
+    }
+
+    #[test]
+    fn what_is_written_stays_within_the_free_memory_past_one_chunk() {
+        let written = |chunks, free| {
+            with_at_least(chunks, || reading("<svg/>", || with_free(Some(SPARE_MEMORY + free), None, || (writable(100), is_short(100)))))
+        };
+        assert_eq!(written(1, 0), (100, false));
+        assert_eq!([0, 250, 300, 1000].map(|free| written(3, free)), [(100, true), (250, true), (300, false), (300, false)]);
+    }
+
+    #[test]
+    fn a_drawing_of_one_chunk_needs_no_look_at_the_memory() {
+        let needs = |chunks, past| with_at_least(chunks, || reading("<svg/>", || with_free(Some(0), None, || need(past, 1))));
+        assert!(needs(1, true).is_ok() && needs(2, false).is_ok());
+        let err = needs(2, true).unwrap_err();
+        assert!(matches!(err, SvgError::NoMemory), "{err:?}");
+        assert_eq!(err.to_string(), SourceError::Memory.to_string());
+    }
+}

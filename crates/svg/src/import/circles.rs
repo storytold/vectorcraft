@@ -82,7 +82,7 @@ use usvg::roxmltree;
 use super::budget::{Cost, ELEMENT_BYTES, MAX_WALKED, Measure, Shows, XLINK_NS, is_part, link_of, rule_matches, shown_id, svg_name};
 use super::scan::Names;
 use super::{MAX_NODES, SVG_NS, XNode};
-use crate::MAX_ELEMENT_DEPTH;
+use crate::{MAX_ELEMENT_DEPTH, chunks};
 use curves::Curves;
 use searches::Held;
 use values::Reads;
@@ -1201,7 +1201,7 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
 
     /// Has the way along the `href`s so far few enough elements to go on?
     fn may_look(&self) -> bool {
-        self.looked.get() <= MAX_WALKED
+        self.looked.get() <= chunks::most(MAX_WALKED)
     }
 
     /// Notes one more element looked at along an `href`.

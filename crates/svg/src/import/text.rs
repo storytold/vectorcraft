@@ -53,7 +53,7 @@ use super::convert::made_up;
 use super::css::{self, Styles, XNode};
 use super::foreign_object::usvg_reads;
 use super::{DEFAULT_FONT_SIZE, Edits, PT_PER_IN, budget, circles, depth, href, links, vector_effect};
-use crate::xml_escape;
+use crate::{chunks, xml_escape};
 
 const SVG_NS: &str = "http://www.w3.org/2000/svg";
 
@@ -970,27 +970,33 @@ struct Instances {
     /// `None` where the text's own slot serves.
     memo: HashMap<(usize, usize), Option<usize>>,
     /// The nodes, text bytes and text path elements of the texts built so far, up to
-    /// [`MAX_INSTANCE_WORK`].
+    /// [`Instances::most`].
     work: usize,
 }
 
-/// The most [`Instances::work`] done for the texts of all `<use>` elements together (the file is
-/// untrusted). Past it, a `<use>` shows its text with the text's own properties.
+/// The most [`Instances::work`] done for the texts of all `<use>` elements together, for each chunk of the
+/// drawing being imported (the file is untrusted). Past it, a `<use>` shows its text with the text's own
+/// properties.
 const MAX_INSTANCE_WORK: usize = 1 << 20;
 
 impl Instances {
-    /// Whether `work` more fits in [`MAX_INSTANCE_WORK`]. Once some doesn't, nothing more does, and
+    /// The most [`Instances::work`] in the drawing being imported.
+    fn most() -> usize {
+        chunks::count(MAX_INSTANCE_WORK)
+    }
+
+    /// Whether `work` more fits in [`Instances::most`]. Once some doesn't, nothing more does, and
     /// `warnings` says what that leaves out.
     fn takes(&mut self, work: usize, warnings: &mut Vec<String>) -> bool {
-        let total = self.work.saturating_add(work);
-        if self.work < MAX_INSTANCE_WORK && total <= MAX_INSTANCE_WORK {
+        let (total, most) = (self.work.saturating_add(work), Self::most());
+        if self.work < most && total <= most {
             self.work = total;
             return true;
         }
-        self.work = MAX_INSTANCE_WORK;
+        self.work = most;
         let w = format!(
             "more than {} KiB of text and text paths shown through <use> elements: the rest show their text without the properties the <use> passes on",
-            MAX_INSTANCE_WORK >> 10
+            most >> 10
         );
         if !warnings.contains(&w) {
             warnings.push(w);
@@ -1037,7 +1043,7 @@ fn instance_slot(
         return slot.unwrap_or(shared);
     }
     let label = text_label(style_t);
-    let work = if inst.work < MAX_INSTANCE_WORK {
+    let work = if inst.work < Instances::most() {
         // Each build lays the text out along the path its `<textPath>` follows, so the path counts too.
         style_t
             .descendants()

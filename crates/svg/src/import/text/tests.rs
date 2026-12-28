@@ -11,6 +11,19 @@ fn prepared(body: &str) -> (usize, u64, Vec<String>) {
     (slots.texts.len(), TEXT_PATH_READS.get() - before, warnings)
 }
 
+/// The text built for `<use>` elements is limited for each chunk of the SVG.
+#[test]
+#[cfg(not(target_family = "wasm"))]
+fn more_text_is_built_for_uses_in_more_chunks() {
+    let takes = |chunks: u64, work: usize| {
+        let mut warnings = vec![];
+        let take = || Instances::default().takes(work, &mut warnings);
+        (chunks::with_at_least(chunks, || chunks::reading("<svg/>", take)), warnings.len())
+    };
+    assert_eq!((takes(1, MAX_INSTANCE_WORK), takes(1, MAX_INSTANCE_WORK + 1)), ((true, 0), (false, 1)));
+    assert_eq!((takes(2, 2 * MAX_INSTANCE_WORK), takes(2, 2 * MAX_INSTANCE_WORK + 1)), ((true, 0), (false, 1)));
+}
+
 /// A list of names full of hyphens is read a few times over, not once for each hyphen.
 #[test]
 fn names_full_of_hyphens_are_read_a_few_times() {
