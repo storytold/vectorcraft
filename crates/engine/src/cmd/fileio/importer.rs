@@ -277,12 +277,15 @@ pub(crate) fn place_in_parts(p: &Value, cmd: &str) -> Result<Option<OpenFile>> {
     if named(p, cmd)?.is_some() {
         return Ok(None);
     }
-    let Some(file) = super::reader::in_parts(path, &Value::Null)?.filter(|file| !opens_as_text(path, file.head())) else { return Ok(None) };
+    let Some(file) = super::access::open_document_file(path)?.filter(|file| !opens_as_text(path, file.head())) else { return Ok(None) };
+    let large = file.len() > MAX_HELD_DRAWING;
     // The name alone doesn't tell a native file from a zipped `.cdr` drawing, whose directory is at its end.
-    let takes = super::load::format_in_parts(path, &file)?.is_some_and(|format| match format.id {
-        id if stays_on_disk(id) => file.len() > MAX_HELD_DRAWING,
-        _ => copy && is_native(path, file.head()),
-    });
+    let takes = match super::load::read_in_parts(path, file.head()) {
+        Some(format) if stays_on_disk(format.id) => large,
+        Some(_) => copy && is_native(path, file.head()),
+        // An importer that places files of this extension has a size limit of its own.
+        None => large && !importer_reads(&extension(path), Mode::Place) && super::load::past_head(path, &file)?.is_some_and(|f| stays_on_disk(f.id)),
+    };
     Ok(takes.then_some(file))
 }
 

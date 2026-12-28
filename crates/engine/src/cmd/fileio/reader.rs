@@ -230,7 +230,8 @@ pub(super) fn input_to_open(path: &str, p: &serde_json::Value, whole: impl FnOnc
 /// [`opens_in_parts`] for `file`, which also finds a file that only bytes past the first ones tell: a
 /// zipped `.cdr` drawing by the directory at its end, and an HP-GL plot by the instructions after a long
 /// prolog. `false` for such a file when its first bytes and its name alone would pick an importer
-/// plug-in: it is read whole. The error of a file that changed, or whose read was canceled.
+/// plug-in, which is asked first ([`imports_in_parts`]). The error of a file that changed, or whose read
+/// was canceled.
 pub fn file_opens_in_parts(name: &str, file: &OpenFile, p: &serde_json::Value) -> Result<bool> {
     if opens_in_parts(name, file.head(), p) {
         return Ok(true);
@@ -259,7 +260,7 @@ pub(super) fn input(path: &str, p: &serde_json::Value, whole: impl FnOnce() -> R
 /// The file at `path` on disk, when a read with `document.open`'s params `p` takes parts of it
 /// ([`file_opens_in_parts`]). `None` also for one that can't be opened, which a read of the whole file
 /// reports.
-pub(super) fn in_parts(path: &str, p: &serde_json::Value) -> Result<Option<OpenFile>> {
+fn in_parts(path: &str, p: &serde_json::Value) -> Result<Option<OpenFile>> {
     match super::access::open_document_file(path)? {
         Some(file) if file_opens_in_parts(path, &file, p)? => Ok(Some(file)),
         _ => Ok(None),

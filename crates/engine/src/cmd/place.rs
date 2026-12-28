@@ -633,8 +633,11 @@ fn load_in_parts(p: &Value, cmd: &str, board: Option<Rect>, file: &fileio::OpenF
     #[cfg(not(target_arch = "wasm32"))]
     fileio::may_read(path)?;
     let name = fileio::file_name(path);
-    // A file that can't be read far enough to tell has the format that its first bytes and its name give.
-    let format = fileio::format_in_parts(path, file)?.or_else(|| fileio::detect(path, file.head()));
+    let format = match fileio::detect(path, file.head()) {
+        // Only the bytes after the first ones tell a plot with a long prolog that isn't named as one.
+        None => fileio::format_in_parts(path, file)?,
+        format => format,
+    };
     let format = format.ok_or_else(|| bad(cmd, format!("can't place `{name}`: not a format VectorCraft reads")))?;
     let page = page_param(p, cmd)?;
     let opts = place_options(p, cmd, board)?;

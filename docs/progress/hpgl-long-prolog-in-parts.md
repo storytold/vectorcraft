@@ -1,1 +1,1 @@
-HP-GL import: Open, Place and the library commands read a plot from disk in parts also when more than 64 KB of printer commands come before its first instruction. Headline numbers unchanged.
+HP-GL import: a plot with more than 64 KB of printer commands before its first instruction is read from disk in parts, like other plots: by Open and the library commands at any size, and by Place when the file is larger than 64 MB. Headline numbers unchanged.

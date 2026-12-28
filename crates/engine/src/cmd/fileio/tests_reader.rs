@@ -1083,15 +1083,22 @@ fn a_plot_that_starts_at_the_end_of_the_first_bytes_is_told_by_the_bytes_after_t
 }
 
 /// A plot whose format check is canceled, or whose file is cut short by then, is not taken for another file.
+/// A file whose first bytes show another format isn't checked, whatever its name says.
 #[test]
 fn a_plot_that_changes_or_is_canceled_during_its_format_check_is_an_error() {
     let dir = TempDir::new("reader-prolog-changed");
+    let token = CancelToken::new();
+    token.cancel();
+    let pdf = dir.join("art.plt");
+    std::fs::write(&pdf, [&b"%PDF-1.7\n"[..], &[b' '; HEAD]].concat()).unwrap();
+    let file = OpenFile::open(&pdf).unwrap();
+    let opens = scope(&token, None, || file_opens_in_parts(&pdf.to_string_lossy(), &file, &Value::Null));
+    assert!(matches!(opens, Ok(false)), "{opens:?}");
+
     let path = dir.join("part.prn");
     std::fs::write(&path, plot_prolog(HEAD) + "IN;SP1;PD1016,0;").unwrap();
     let name = path.to_string_lossy();
     let file = OpenFile::open(&path).unwrap();
-    let token = CancelToken::new();
-    token.cancel();
     let opens = scope(&token, None, || file_opens_in_parts(&name, &file, &Value::Null));
     assert!(matches!(opens, Err(EngineError::Cancelled)), "{opens:?}");
     std::fs::File::options().write(true).open(&path).unwrap().set_len(HEAD as u64).unwrap();
@@ -1538,6 +1545,26 @@ fn a_large_plot_or_metafile_is_placed_from_disk_as_from_memory() {
             assert_eq!(disk, memory, "{id}, replace {replace}");
         }
     }
+}
+
+/// A plot with a long prolog that no longer fits where the artboard moved is refused, not placed as it was
+/// first read.
+#[test]
+fn a_plot_with_a_long_prolog_that_does_not_fit_when_read_again_is_refused() {
+    let dir = TempDir::new("reader-prolog-again");
+    let path = dir.join("part.prn");
+    let write = |plot: &str| std::fs::write(&path, plot_prolog(HEAD) + plot).unwrap();
+    write("IN;SP1;PD1016,0;");
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+    let read = s.prepare_place(&json!({"path": path.to_string_lossy()})).unwrap().read().unwrap();
+    // About 708,661 pt square, which extends past the canvas at the moved artboard.
+    write("IN;SP1;PA0,0;PD10000000,10000000;PU;");
+    s.execute("artboard.setProps", &json!({"index": 0, "x": 3899850, "y": -100})).unwrap();
+    let nodes = s.doc().unwrap().doc.node_count();
+    let refused = s.place_read(read).unwrap_err().to_string();
+    assert!(refused.contains("no art to place"), "{refused}");
+    assert_eq!(s.doc().unwrap().doc.node_count(), nodes);
 }
 
 /// A plot that changes while Place reads it from disk places nothing.

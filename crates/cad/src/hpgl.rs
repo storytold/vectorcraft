@@ -99,9 +99,9 @@ pub fn is_named_hpgl(bytes: &[u8]) -> bool {
 }
 
 /// Does `file` start like an HP-GL file, as [`is_named_hpgl`] checks when `named` is set and as
-/// [`is_hpgl`] does otherwise? A file on disk is read only as far as the check goes, and what comes before
-/// its first instruction is the most that is held at a time beyond the steps it is read by. An error when
-/// it can't be read that far, or the work is canceled.
+/// [`is_hpgl`] does otherwise? A file on disk is read in steps, only as far as the check goes. What comes
+/// before its first instruction is held in memory as one part, and so is a comment. An error when the file
+/// can't be read that far, or the work is canceled.
 pub fn file_is_hpgl(file: Source<'_>, named: bool) -> Result<bool, SourceError> {
     starts_plot(Lexer::of(file), !named)
 }
