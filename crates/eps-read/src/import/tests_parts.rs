@@ -13,7 +13,7 @@ use super::lex::Lexer;
 use super::tests::{eps, fill, objects};
 use super::tests_images::{fax_data, picture};
 use super::tests_type1::{OWN, font};
-use super::{Dsc, Imported, NameEncoding, Program, import_file, import_names, run_within};
+use super::{Dsc, Imported, NOT_POSTSCRIPT, NameEncoding, Program, import_file, import_names, run_within};
 use crate::file::{EpsFile, ReadError};
 use crate::ps::{ascii85, deflate};
 use crate::{BEGIN_DATA, Raster};
@@ -132,7 +132,7 @@ fn a_file_on_disk_imports_as_it_does_from_memory() {
     let bitmap =
         "%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 100 100\n%%EndComments\n%%BeginPreview: 8 2 1 2\n% f0\n% 0f\n%%EndPreview\nfrobnicate\n";
     assert_eq!(agrees(bitmap.as_bytes(), true), Ok(true), "the bitmap in the program's comments");
-    assert!(agrees(b"%PDF-1.4", true).unwrap_err().contains("not a PostScript file"));
+    assert!(agrees(b"%PDF-1.4", true).unwrap_err().contains(NOT_POSTSCRIPT));
     assert!(agrees(&eps("frobnicate"), true).unwrap_err().contains("frobnicate"));
 }
 
