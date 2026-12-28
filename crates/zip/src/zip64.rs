@@ -96,7 +96,8 @@ fn extra_field(mut extra: &[u8]) -> Option<&[u8]> {
 
 /// The archive `zip`, as [`super::store`] or [`super::deflate`] writes it, with every size, offset
 /// and count in ZIP64 records. They count `before` more bytes in front of the archive than it has.
-/// `None` when `zip` isn't such an archive.
+/// `None` when the directory of `zip` isn't a list of file records up to a 22-byte end record, or an
+/// offset doesn't fit in 64 bits.
 #[cfg(any(test, feature = "test-access"))]
 pub fn with_zip64_records(zip: &[u8], before: u64) -> Option<Vec<u8>> {
     let end = zip.len().checked_sub(22)?;
@@ -105,11 +106,11 @@ pub fn with_zip64_records(zip: &[u8], before: u64) -> Option<Vec<u8>> {
     let (mut at, mut count) = (start, 0_u64);
     while at < end {
         let next = at + 46 + usize::from(u16_at(zip, at + 28)?);
-        let mut record = zip.get(at..next)?.to_vec();
+        let mut record = zip.get(at..next).filter(|record| next <= end && u32_at(record, 0) == Some(0x0201_4b50))?.to_vec();
         record.get_mut(30..32)?.copy_from_slice(&28_u16.to_le_bytes());
         let mut extra = [EXTRA_ID, 24].map(u16::to_le_bytes).concat();
         for (field, added) in [(24, 0), (20, 0), (42, before)] {
-            extra.extend((u64::from(u32_at(&record, field)?) + added).to_le_bytes());
+            extra.extend(u64::from(u32_at(&record, field)?).checked_add(added)?.to_le_bytes());
             record.get_mut(field..field + 4)?.fill(0xFF);
         }
         out.extend(record);
@@ -118,7 +119,7 @@ pub fn with_zip64_records(zip: &[u8], before: u64) -> Option<Vec<u8>> {
         count += 1;
     }
     let size = (out.len() - start) as u64;
-    let record_at = before + out.len() as u64;
+    let record_at = before.checked_add(out.len() as u64)?;
     out.extend(0x0606_4b50_u32.to_le_bytes());
     out.extend((END as u64 - 12).to_le_bytes());
     // Version 4.5 made it and is needed; this disk and the directory's disk.
@@ -208,6 +209,31 @@ mod tests {
             let mut zip = zip.clone();
             zip[offset..offset + 8].copy_from_slice(&wrong.to_le_bytes());
             assert_eq!(Archive::open(&zip, 1).err(), Some(ReadError::Damaged(String::new())), "{wrong}");
+        }
+    }
+
+    /// The end record's own values don't take the place of ZIP64 records that can't be read.
+    #[test]
+    fn zip64_records_that_cannot_be_read_are_damage() {
+        let mut zip = with_zip64_records(&store(&[("a", "first")]).unwrap(), 0).unwrap();
+        let end = zip.len();
+        let locator = end - 22 - LOCATOR;
+        // A maximum-length comment keeps the ZIP64 records outside the initial tail read.
+        zip[end - 2..].copy_from_slice(&u16::MAX.to_le_bytes());
+        zip.resize(end + usize::from(u16::MAX), 0);
+        let open = |unread: Option<std::ops::Range<usize>>| {
+            let part = |at: u64, len: usize| {
+                let at = at as usize;
+                if unread.as_ref().is_some_and(|r| at.max(r.start) < (at + len).min(r.end)) {
+                    return None;
+                }
+                zip.get(at..at + len).map(<[u8]>::to_vec)
+            };
+            Archive::open_parts(zip.len() as u64, part, 1).err()
+        };
+        assert_eq!(open(None), None);
+        for unread in [locator..locator + LOCATOR, locator - END..locator] {
+            assert_eq!(open(Some(unread.clone())), Some(ReadError::Damaged(String::new())), "{unread:?}");
         }
     }
 

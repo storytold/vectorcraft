@@ -307,7 +307,8 @@ impl<'a> Archive<'a> {
         self.directory
     }
 
-    /// The bytes by which the archive's files are larger packed than unpacked, added up.
+    /// The bytes by which the archive's files are larger packed than unpacked, added up to at most
+    /// [`u64::MAX`].
     pub fn padding(&self) -> u64 {
         self.entries.iter().fold(0, |padding, e| padding.saturating_add(e.packed.saturating_sub(e.size) as u64))
     }

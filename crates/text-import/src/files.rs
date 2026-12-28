@@ -158,12 +158,15 @@ mod tests {
     #[test]
     fn a_word_document_on_disk_is_read_in_parts() {
         let bytes = document("Minutes");
-        let (_dir, file) = on_disk(&bytes);
-        let source = Source::File(&file);
-        assert!(docx::is_docx("minutes.bin", source).unwrap(), "its list of files tells");
-        let (story, _) = docx::import(source, READERS, "test").unwrap();
-        assert_eq!(story.plain_text().trim(), "Minutes");
-        assert!(!file.is_held_whole());
+        let zip64 = vectorcraft_zip::with_zip64_records(&bytes, 0).unwrap();
+        for bytes in [bytes, zip64] {
+            let (_dir, file) = on_disk(&bytes);
+            let source = Source::File(&file);
+            assert!(docx::is_docx("minutes.bin", source).unwrap(), "its list of files tells");
+            let (story, _) = docx::import(source, READERS, "test").unwrap();
+            assert_eq!(story.plain_text().trim(), "Minutes");
+            assert!(!file.is_held_whole());
+        }
     }
 
     #[test]
