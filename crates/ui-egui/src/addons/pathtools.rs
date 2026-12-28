@@ -37,7 +37,7 @@ use vectorcraft_tools::addons::{anchor_eraser, extend_path, measure_inspect, par
 use crate::canvas::rulers::general_lengths;
 use crate::dialogs::host::open_held;
 use crate::edits::{EditPath, apply_event};
-use crate::field_grid::controls_line;
+use crate::field_grid::{NARROW_PANEL, controls_line};
 use crate::menus::{Sep, c, cp};
 use crate::panels::empty_state;
 use crate::{VectorcraftApp, fields};
@@ -61,8 +61,6 @@ pub const CENTERLINE: &str = "addon.pathtools.centerline";
 const CLOSE_MODES: [(&str, &str); 3] = [("handles", "Keep Handles"), ("straight", "Straight"), ("smooth", "Smooth")];
 /// The Anchor Inspector's anchor edits: X and Y, and each handle's length and angle, label and field side by side.
 const COLUMNS: [ColumnWidth; 4] = [ColumnWidth::Content, ColumnWidth::fill(1.0), ColumnWidth::Content, ColumnWidth::fill(1.0)];
-/// The width under which the Anchor Inspector shows one label and its field to a line.
-const NARROW: f32 = 220.0;
 /// The buttons that run an add-on command on the selection, as (label, command).
 const ACTIONS: [(&str, &str); 4] = [
     ("Make Smooth", "addon.pathtools.smooth"),
@@ -228,7 +226,7 @@ fn show_inspector(app: &mut VectorcraftApp, ui: &mut Ui) {
         field.id_salt(salt).enabled(enabled).show(ui).edit.events
     };
     // The grid takes the panel's width: sized by its content, it can widen the rows after it past the panel's edge.
-    let columns = if ui.available_width() < NARROW { 2 } else { 4 };
+    let columns = if ui.available_width() < NARROW_PANEL { 2 } else { 4 };
     let _ = Grid::new(&COLUMNS[..columns]).fill_width().show(ui, |ui, _| {
         for (label, key, v, o) in [("X", "x", anchor.map(|a| a.x), origin.x), ("Y", "y", anchor.map(|a| a.y), origin.y)] {
             Text::new(tl!(label)).show(ui);

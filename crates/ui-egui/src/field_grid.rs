@@ -23,14 +23,18 @@ pub(crate) const LINE: [ColumnWidth; 2] = [ColumnWidth::fill(1.), ColumnWidth::C
 /// The width under which the fields of a [`field_pair`] stand one under the other.
 const NARROW_PAIR: f32 = 350.;
 
+/// The width under which a panel whose fields need more than a number field's width shows one label and its field to a
+/// line.
+pub(crate) const NARROW_PANEL: f32 = 220.;
+
 /// The two fields that `fields` shows, beside each other, or one under the other where the dialog is too narrow for both.
 pub(crate) fn field_pair(ui: &mut egui::Ui, key: impl egui::AsIdSalt, fields: impl FnMut(&mut egui::Ui)) {
     let columns = if ui.available_width() < NARROW_PAIR { 1 } else { 2 };
     columns_of(ui, &FIELD_PAIR[..columns], key, fields);
 }
 
-/// The fields that `fields` shows, in two columns of one width from left to right, or one under the other where the panel
-/// is too narrow for the widest of them.
+/// The fields that `fields` shows, in two columns from left to right. The columns share the width equally where both have
+/// room for their widest field, and the fields stand one under the other where the two columns do not fit.
 pub(crate) fn halves(ui: &mut egui::Ui, key: impl egui::AsIdSalt, fields: impl FnMut(&mut egui::Ui)) {
     columns_of(ui, &FIELD_PAIR, key, fields);
 }

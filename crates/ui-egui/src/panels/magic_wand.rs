@@ -6,8 +6,8 @@ use craft::ui::choice::Checkbox;
 use craft::ui::contract::{Bind, Gap, Props as _, Show as _, ShowContainer as _, Sizing};
 use craft::ui::display::Divider;
 use craft::ui::form::Field;
-use craft::ui::layout::empty_cell;
-use craft::ui::layout_components::Grid;
+use craft::ui::layout::RowAlign;
+use craft::ui::layout_components::Row;
 use craft::ui::menu::PanelRow;
 use craft::ui::runtime::commands::{CommandRef, CommandState, CommandStates};
 use craft::ui::text::NumberField;
@@ -18,7 +18,6 @@ use vectorcraft_engine::cmd::wand::color_tolerance_max;
 use super::{part_hidden, set_part_hidden};
 use crate::VectorcraftApp;
 use crate::canvas::stroke_lengths;
-use crate::field_grid::LINE;
 
 const STROKE_KEY: &str = "wand-hide-stroke";
 const TRANSPARENCY_KEY: &str = "wand-hide-transparency";
@@ -45,28 +44,24 @@ struct Attribute<'a> {
     tolerance: Option<(&'a str, &'a dyn Fn() -> NumberField<'static>)>,
 }
 
-/// One line for each attribute: its check box and, at the end of the line, its tolerance, which is editable while the
-/// check box is on. Where the panel is too narrow for a line of the group, the group's tolerances stand under their check
-/// boxes.
-fn group(app: &mut VectorcraftApp, ui: &mut Ui, o: &Value, key: &str, attributes: &[Attribute<'_>]) {
-    Grid::new(&LINE).fill_width().gap(Gap::Tight).id_salt(key).show(ui, |ui, _| {
-        for &Attribute { label, flag, tolerance } in attributes {
-            let on = o[flag].as_bool().unwrap_or(false);
-            if let Some(now) = Checkbox::new(Bind::given(on)).label(label).id_salt(flag).show(ui).value().copied() {
-                app.run("magicWand.set", json!({ flag: now })).ok();
-            }
-            let Some((key, field)) = tolerance else {
-                empty_cell(ui);
-                continue;
-            };
-            let caption = tl!("Tolerance:");
-            Field::new(caption).sizing(Sizing::Content).id_salt(key).enabled(on).show(ui, |ui, _| {
-                let name = format!("{caption} {label}");
-                if let Some(n) = field().label(name).keeps_name(true).enabled(on).show(ui).value().copied().flatten() {
-                    app.run("magicWand.set", json!({ key: n })).ok();
-                }
-            });
+/// The line of an attribute: its check box and, at the end of the line, its tolerance, which is editable while the check
+/// box is on. Where the panel is too narrow for both, the tolerance stands under the check box.
+fn row(app: &mut VectorcraftApp, ui: &mut Ui, o: &Value, attribute: &Attribute<'_>) {
+    let &Attribute { label, flag, tolerance } = attribute;
+    let on = o[flag].as_bool().unwrap_or(false);
+    Row::new().fill_width().align(RowAlign::SpaceBetween).gap(Gap::Tight).wrap(true).show(ui, |ui, _| {
+        if let Some(now) = Checkbox::new(Bind::given(on)).label(label).id_salt(flag).show(ui).value().copied() {
+            app.run("magicWand.set", json!({ flag: now })).ok();
         }
+        let Some((key, field)) = tolerance else { return };
+        let caption = tl!("Tolerance:");
+        // A field that fills would take a line of its own.
+        Field::new(caption).sizing(Sizing::Content).id_salt(key).enabled(on).show(ui, |ui, _| {
+            let name = format!("{caption} {label}");
+            if let Some(n) = field().label(name).keeps_name(true).enabled(on).show(ui).value().copied().flatten() {
+                app.run("magicWand.set", json!({ key: n })).ok();
+            }
+        });
     });
 }
 
@@ -80,7 +75,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let cmax = color_max(app);
     let fill = || tolerance(&o, "fillTolerance").range(0.0..=cmax);
     let fill = Attribute { label: tl!("Fill Color"), flag: "fillColor", tolerance: Some(("fillTolerance", &fill)) };
-    group(app, ui, &o, "wand-fill", &[fill]);
+    row(app, ui, &o, &fill);
     if !part_hidden(app, STROKE_KEY) {
         Divider::horizontal().show(ui);
         let color = || tolerance(&o, "strokeTolerance").range(0.0..=cmax);
@@ -92,14 +87,18 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         };
         let color = Attribute { label: tl!("Stroke Color"), flag: "strokeColor", tolerance: Some(("strokeTolerance", &color)) };
         let weight = Attribute { label: tl!("Stroke Weight"), flag: "strokeWeight", tolerance: Some(("weightTolerance", &weight)) };
-        group(app, ui, &o, "wand-stroke", &[color, weight]);
+        for attribute in [color, weight] {
+            row(app, ui, &o, &attribute);
+        }
     }
     if !part_hidden(app, TRANSPARENCY_KEY) {
         Divider::horizontal().show(ui);
         let opacity = || tolerance(&o, "opacityTolerance").range(0.0..=100.0).unit("%");
         let opacity = Attribute { label: tl!("Opacity"), flag: "opacity", tolerance: Some(("opacityTolerance", &opacity)) };
         let mode = Attribute { label: tl!("Blending Mode"), flag: "blendingMode", tolerance: None };
-        group(app, ui, &o, "wand-transparency", &[opacity, mode]);
+        for attribute in [opacity, mode] {
+            row(app, ui, &o, &attribute);
+        }
     }
 }
 

@@ -25,8 +25,8 @@ use vectorcraft_doc::{MaterialMapRole as Role, MaterialPreset, SurfaceMaterial};
 use crate::VectorcraftApp;
 use crate::file_asks::{self, Owner};
 
-/// The least side of a material's picture: one and a half times the theme's large thumbnail. The tiles that fit beside
-/// each other at this size share the panel's width.
+/// The size that sets how many material tiles stand beside each other: one and a half times the theme's large thumbnail.
+/// The tiles that fit at this size share the panel's width.
 pub(super) fn tile_size(ui: &Ui) -> ThumbSize {
     ThumbSize::Custom(ThumbPoints::new((Env::of(ui).tokens.size.thumb.lg * 1.5).round() as u16))
 }

@@ -14,7 +14,7 @@ use std::sync::Arc;
 use craft::behavior::CanvasTransform;
 use craft::theme::variant::Tone;
 use craft::ui::buttons::Button;
-use craft::ui::contract::{Bind, Entry, LabelScheme, Politeness, Props as _, Show as _, ShowContainer as _, Sizing};
+use craft::ui::contract::{Bind, Entry, FieldLayout, LabelScheme, Politeness, Props as _, Show as _, ShowContainer as _, Sizing};
 use craft::ui::display::{Divider, Shade, Text};
 use craft::ui::form::{Field, FieldGroup};
 use craft::ui::layout_components::Row;
@@ -248,14 +248,16 @@ fn custom(app: &VectorcraftApp) -> bool {
     !app.session.flattener_presets().iter().any(|p| p.name == set.preset && p.options == set.options)
 }
 
-/// The Overprints and Preset fields, whose selects start and end at the same edges.
-fn flattening_fields(app: &VectorcraftApp, ui: &mut Ui, set: &mut Settings) {
+/// The Overprints and Preset fields, whose selects start and end at the same edges: beside their labels, or under them in
+/// a `compact` panel, where the names of the presets need the whole width.
+fn flattening_fields(app: &VectorcraftApp, ui: &mut Ui, set: &mut Settings, compact: bool) {
+    let layout = if compact { FieldLayout::Above } else { FieldLayout::Beside };
     FieldGroup::new(tl!("Flattener options")).labels(LabelScheme::Inspector).show(ui, |ui, _| {
-        Field::new(side_name(tl!("Overprints:"))).show(ui, |ui, _| {
+        Field::new(side_name(tl!("Overprints:"))).layout(layout).show(ui, |ui, _| {
             let entries = Overprints::ALL.map(|o| Entry::new(o, o.label()));
             Select::new(tl!("Overprints"), Bind::bound(&mut set.overprints), &entries).sizing(Sizing::FillWidth).show(ui);
         });
-        Field::new(side_name(tl!("Preset:"))).show(ui, |ui, _| {
+        Field::new(side_name(tl!("Preset:"))).layout(layout).show(ui, |ui, _| {
             let names = flatten::preset_names(app);
             let is_custom = custom(app);
             let current = if is_custom { String::new() } else { set.preset.clone() };
@@ -298,7 +300,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         let picker = if compact { picker.sizing(Sizing::FillWidth) } else { picker };
         picker.show(ui);
     });
-    flattening_fields(app, ui, &mut set);
+    flattening_fields(app, ui, &mut set, compact);
     if set.show_options {
         Divider::horizontal().show(ui);
         let params = flatten::option_params(&[], "");

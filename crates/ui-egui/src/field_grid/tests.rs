@@ -113,12 +113,14 @@ fn the_unit_converter_lists_its_units_in_two_columns() {
     let field = |panel: &Panel, name| panel.rect_role(name, Role::SPIN_BUTTON);
     let (points, picas, inches) = (field(&panel, tl!("Points")), field(&panel, tl!("Picas")), field(&panel, tl!("Inches")));
     assert!(beside(points, picas) && over(points, inches), "{points:?} {picas:?} {inches:?}");
-    panel.room(egui::vec2(PANEL_MIN_WIDTH, ROOM.y)).frame();
+    // The body of a panel at its least width.
+    let narrow = PANEL_MIN_WIDTH - 20.0;
+    panel.room(egui::vec2(narrow, ROOM.y)).frame();
     panel.frame();
-    for name in [tl!("Points"), tl!("Picas")] {
-        let copy = panel.rect(&format!("{} {name}", tl!("Copy")));
-        assert!(copy.right() <= PANEL_MIN_WIDTH, "the {name} copy button stays in the panel: {copy:?}");
-    }
+    let (points, picas) = (field(&panel, tl!("Points")), field(&panel, tl!("Picas")));
+    assert!(over(points, picas), "one column: {points:?} {picas:?}");
+    let copy = panel.rect(&format!("{} {}", tl!("Copy"), tl!("Points")));
+    assert!(beside(points, copy) && copy.right() <= narrow, "the copy button stays in the panel: {copy:?}");
 }
 
 #[test]

@@ -16,7 +16,7 @@ use craft::ui::choice::{Checkbox, Segmented};
 use craft::ui::contract::{Bind, Entry, FieldLayout, Props as _, Show as _, ShowContainer as _, Sizing};
 use craft::ui::display::{Divider, Shade, Text};
 use craft::ui::form::{Field, FieldGroup};
-use craft::ui::layout_components::{Grid, Row};
+use craft::ui::layout_components::Row;
 use craft::ui::menu::PanelRow;
 use craft::ui::pickers::{ComboBox, Select};
 use craft::ui::runtime::commands::{CommandState, CommandStates};
@@ -30,7 +30,6 @@ use vectorcraft_engine::cmd::{AttributesInfo, RECENT_URLS};
 
 use super::{part_hidden, selection_len, selection_target, set_part_hidden};
 use crate::VectorcraftApp;
-use crate::field_grid::LINE;
 
 /// The part store's key for the options (centre, direction, fill rule, image map, URL).
 const OPTIONS_KEY: &str = "attr-hide-options";
@@ -182,10 +181,11 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         FieldGroup::new(tl!("Options")).show(ui, |ui, _| {
             let name = side_name(tl!("Image Map:"));
             Field::new(name.clone()).show(ui, |ui, _| {
-                Grid::new(&LINE).fill_width().show(ui, |ui, _| {
+                Row::new().wrap(true).show(ui, |ui, _| {
                     // With nothing selected the menu shows None, as for an object without an image map.
                     let map = if has { info.image_map } else { Some(ImageMap::None) };
-                    let pick = Select::new(name.clone(), Bind::given(or_mixed(map)), &maps).sizing(Sizing::FillWidth).enabled(has).show(ui);
+                    // As wide as its names, so the button stands beside it.
+                    let pick = Select::new(name.clone(), Bind::given(or_mixed(map)), &maps).sizing(Sizing::Content).enabled(has).show(ui);
                     acts.extend(pick.events.committed().map(|m| ("attributes.set", json!({ "imageMap": m }))));
                     let browser = Button::new(tl!("Browser")).enabled(url.is_some()).tooltip(tl!("Open the URL in the web browser")).show(ui);
                     if browser.clicked() {
