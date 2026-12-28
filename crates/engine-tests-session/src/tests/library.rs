@@ -3916,12 +3916,13 @@ fn a_library_is_exported_to_a_file_and_imported_from_it() {
     assert_eq!(groups(&mut v), [("Logos".into(), refs(&[("graphic", &g)]))]);
 }
 
-/// A library file over 512 MB is refused from its size before it is opened: the file here cannot
-/// be opened at all, so only the size check gives this error.
+/// A library file over 512 MB that the free memory has no room for is refused from its size before it is
+/// opened: the file here cannot be opened at all, so only the size check gives this error.
 #[cfg(unix)]
 #[test]
-fn a_library_file_over_the_size_limit_is_refused_before_it_is_read() {
+fn a_library_file_without_the_memory_for_it_is_refused_before_it_is_read() {
     use std::os::unix::fs::PermissionsExt;
+    use vectorcraft_doc::source::{SPARE_MEMORY, SourceError, with_free};
     let dir = std::env::temp_dir().join(format!("vc-library-too-big-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -3931,10 +3932,11 @@ fn a_library_file_over_the_size_limit_is_refused_before_it_is_read() {
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
     // A process that may read any file (root) opens it: nothing to check.
     let opened = std::fs::File::open(&path).is_ok();
-    let r = (!opened).then(|| session().execute("library.import", &json!({"path": path.to_string_lossy()})));
+    let import = || session().execute("library.import", &json!({"path": path.to_string_lossy()}));
+    let r = (!opened).then(|| with_free(Some(SPARE_MEMORY), None, import));
     let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
     let _ = std::fs::remove_dir_all(&dir);
     let Some(r) = r else { return }; // root opened the file: the size check is not what refuses it
     let e = r.err().unwrap_or_else(|| panic!("the file was imported")).to_string();
-    assert!(e.contains("the file is larger than 512 MB"), "{e}");
+    assert!(e.contains(&SourceError::Memory.to_string()), "{e}");
 }

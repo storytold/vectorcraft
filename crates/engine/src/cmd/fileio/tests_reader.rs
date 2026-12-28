@@ -105,20 +105,32 @@ fn only_a_native_file_is_placed_from_disk_as_one() {
     }
 }
 
+/// A placed native file longer than one chunk is read when the free memory has room for it. Otherwise
+/// it is refused before it is read, and the error names what ran out.
 #[test]
-fn an_oversized_native_file_is_refused_without_being_read_whole() {
+fn a_native_file_longer_than_a_chunk_needs_the_free_memory_for_it() {
+    use crate::cmd::place::document::{MAX_FILE, file_room};
+    use vectorcraft_doc::source::{SPARE_MEMORY, with_free};
     let (_dir, path) = native_file("art.vectorcraft", 1 << 10);
-    let max = crate::cmd::place::document::MAX_FILE as u64;
+    let max = MAX_FILE as u64;
+    let room = |len, free| with_free(Some(free), None, || file_room(len));
+    assert_eq!(room(max, 0), MAX_FILE);
+    assert_eq!(room(max + 1, SPARE_MEMORY + max), MAX_FILE);
+    assert_eq!(room(max + 1, SPARE_MEMORY + max + 1), MAX_FILE + 1);
+
     std::fs::File::options().write(true).open(&path).unwrap().set_len(max + 1).unwrap();
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
     let nodes = s.doc().unwrap().doc.node_count();
 
-    FILES_READ.with(|r| r.borrow_mut().clear());
-    let error = s.execute("file.place", &json!({"path": path, "link": false})).unwrap_err().to_string();
-    assert!(error.contains("is over 256 MB"), "{error}");
-    assert_eq!(FILES_READ.with(|r| r.take()), [""; 0]);
-    assert_eq!(s.doc().unwrap().doc.node_count(), nodes);
+    for link in [false, true] {
+        FILES_READ.with(|r| r.borrow_mut().clear());
+        let place = || s.execute("file.place", &json!({"path": path, "link": link}));
+        let error = with_free(Some(SPARE_MEMORY + max), None, place).unwrap_err().to_string();
+        assert!(error.contains(&SourceError::Memory.to_string()), "link {link}: {error}");
+        assert_eq!(FILES_READ.with(|r| r.take()), [""; 0], "link {link}");
+        assert_eq!(s.doc().unwrap().doc.node_count(), nodes);
+    }
 }
 
 /// `p` with the keys of `more`.

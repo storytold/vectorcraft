@@ -3484,7 +3484,11 @@ are named too.
 
 Native files: `run_command document.save {compress: true}` writes a gzip-compressed `.vectorcraft` (the
 `useCompression` preference makes that the default for saves; compressed files open like any other, told apart by
-their content). `version: 2` or `1` writes a file older VectorCraft versions open (format name `drawcraft`, never
+their content). A compressed file may unpack to 1 GB of document, 1 GB an image and 4 GB of images for each 16 MB of
+it, and its document may hold 4,194,304 objects and 33,554,432 anchors for each 64 MB of its JSON. What a file holds past
+the first of each is read while the free memory has room for it, and the error says when it hasn't. The web app reads 256
+MB of document, 1 GB of images, 524,288 objects and 4,194,304 anchors from a file of any size. A placed native file, PDF, EPS or `.ai`
+file larger than 256 MB needs free memory of its size, and is refused in the web app. `version: 2` or `1` writes a file older VectorCraft versions open (format name `drawcraft`, never
 compressed). Native files and templates embed a PNG of the first artboard, at most 1024 px on its longer side, for
 file browsers and thumbnails; `preview: false` leaves it out and gives a smaller file. A save without `preview` uses the
 value the document was last saved with (a native file that holds a preview opens with it on), else the last native
@@ -13211,7 +13215,7 @@ spot or process swatches and keeps their color groups. A color book (such as a P
 CMYK or Lab colors named with the book's prefix and suffix ("PANTONE 185 C"), as spot colors unless the book marks
 them as process colors; `.acb` files are read, never written. A file in the user library folder, or a file with the
 same extension and bytes as one there, loads as that User Defined library (category `user`). A file larger than 256 MB
-is refused before it is read.
+is refused before it is read when the free memory has no room for it, and always in the web app.
 From a document, such as a `.ai` or `.eps` swatch library, it reads the colors, tints, gradients and pattern swatches
 in the document's order and color groups; `swatch.library.add` brings a pattern swatch's pattern, with its tile and
 art, into the document as a pattern swatch under the library swatch's name. The swatch goes into its color group when
@@ -13505,7 +13509,7 @@ without art is an error that leaves the graphic as it was. So is a graphic that 
 in the library's file since: the document stays open with its changes as one that was never saved, and the library shows
 what the file has. A save writes the whole library file, so it overwrites another program's change to only the graphic's group,
 place, size or thumbnail, or to another item; the size and the thumbnail are made again from the art. A library file that is
-there but can't be read (larger than 512 MB, damaged, no permission) is an error too: the file, the library and the document
+there but can't be read (larger than the free memory has room for, damaged, no permission) is an error too: the file, the library and the document
 stay as they are. A library whose file was deleted is written again. The graphic keeps the document's color mode. Layers come back
 as their contents, on one layer or, as `library.add` stores them, on several; a hidden or clipping layer, or one with
 opacity, a mask or an appearance of its own, comes back as an unlocked group, and template layers and ruler guides are left out. Hidden art, paths made into guides, template layers in
@@ -13718,7 +13722,7 @@ grabbed graphic or text item is placed.
 
 `library.export {library?, path?}` writes a library (its colours, color themes, gradients, patterns, styles, text items, graphics with their art
 and thumbnails, and its groups) as a `.vclibrary` file, the JSON the library folder keeps (without `path`: `{data}`, the file's text).
-A library file has at most 512 MB: a change after which the library's file would be larger is an error and is undone, and so is a new or imported library of that size.
+A library file larger than 512 MB needs free memory for its text and for the values in it, and the web app takes none larger. A change after which the library's file could not be read again is an error and is undone, and so is a new or imported library of that size.
 `library.import {path? | data? | dataBase64?, name?}` adds the library of such a file as a new library and makes it
 the current one; a name another library has gets a number (`Brand (2)`). Imported files are checked: at most 10,000
 items of each kind and 1,000 groups, names cut to 256 characters and made unique (the number a repeated one gets fits within the 256 characters, except for patterns and styles: it follows their whole name, which can then be longer), thumbnails kept only when they are small PNGs,
@@ -15704,8 +15708,8 @@ colored as in SVG export. If the mesh has no see-through points, and neither it 
 each piece extends under later pieces, except across a fold, to keep the background from showing at their shared edges. Area type that wrapped
 around the mesh's bounding box wraps around the group's pieces after expansion, as it does around any group. A mesh in a
 blend that stays live stays a mesh. Mesh expansion makes at most 4,000,000 objects, and
-no more objects and anchor points than keep the document within the limits for opening a document (4,194,304
-objects and 33,554,432 anchor points, or 524,288 and 4,194,304 in the web build), counting its objects, the anchor
+no more objects and anchor points than keep the document within 4,194,304
+objects and 33,554,432 anchor points (524,288 and 4,194,304 in the web build), counting its objects, the anchor
 points of its paths and the outlines area type wraps around. Past a limit, the whole Expand is an
 error that leaves the artwork unchanged. `stroke` (on)
 outlines strokes into filled paths, the stroked paths that baking effects leaves included (a group's own stroke among
@@ -21646,8 +21650,8 @@ and `links.relink {folder}`, the search of the document's folder and `links.find
 active document's missing links, or of the images and placed documents `ids` whatever their status, and returns at once
 with an `id` and the search's `state` (`searching` while it runs). It finds the files with each linked file's name, in
 any letter case, and lists them best first as `{path, size, match, caseDiffers?}`: `same` when the file has the size and
-hash saved with the link, `size` when it has the saved size and the link saved no hash (or the file is larger than 1 GiB,
-which a search doesn't hash), else `name`. Within each kind, a file whose name has the link's letter case comes first.
+hash saved with the link, `size` when it has the saved size and the link saved no hash (or the search ended while it
+compared the file), else `name`. Within each kind, a file whose name has the link's letter case comes first.
 Then each file's folder names are compared with the saved path's, from the innermost outward up to the first one that
 differs, and a file with more matching names comes first; files that still tie are listed by path. Before the
 comparison, the saved path's parent-folder steps (`..`, or the empty components of a classic Mac `::` run) are resolved,
@@ -22454,8 +22458,9 @@ with a warning. Points, leaders and multilines past 4,000,000 path points in all
 any path that would take all the art past 4,000,000 path points. These limits are VectorCraft's own. Those on a drawing's
 dashes, clipping steps, measured text, objects and path points in all hold for each 64 MB of its DXF, that of the
 drawings it references included, so a larger drawing gets them once for each 64 MB; in the web app they hold for the
-whole drawing. A drawing of more than 64 MB that needs more memory than is free is refused with an error. Native saves allow up to 4,194,304 objects and 33,554,432 anchors on desktop, and 524,288 objects and
-4,194,304 anchors in the web app. An import that exceeds either limit gives a warning. A native save above either limit returns an error. A block shows the text of
+whole drawing. A drawing of more than 64 MB that needs more memory than is free is refused with an error. In the web app a native
+file holds up to 524,288 objects and 4,194,304 anchors: an import that exceeds either limit gives a warning, and a native save above either
+limit returns an error. The desktop app has no such limit on a whole file. A block shows the text of
 its constant attributes, and an insert's attribute that repeats one shown there adds nothing. The drawing's `$ATTMODE` says which
 attributes show, in the drawings it references too: 0 none, 1 the ones that are not invisible, 2 all. An attribute of
 an insert or multileader is left out when its layer is off or frozen, unless the insert or multileader is on that layer
@@ -24883,8 +24888,8 @@ Text of versions before 7, blends, drop shadows, extrusions, other objects the r
 without a picture the reader reads are left out. Tiles that the drawing shifts, mirrors or
 changes with their object open as plain tiles, and lenses, graded transparency of other kinds or versions or on text or bitmaps or a clipping container, other transparency and merge modes without a VectorCraft
 blend mode are not applied. The `warnings` of `document.open` name each of these kinds the drawing had, and say when
-damaged parts or parts past the import limits were left out. A `.cdr`, `.cdt` or `.cmx` file opens with at most the
-4,194,304 objects and 33,554,432 anchor points that a saved document opens with (524,288 and 4,194,304 on the web).
+damaged parts or parts past the import limits were left out. A `.cdr`, `.cdt` or `.cmx` file opens with at most
+4,194,304 objects and 33,554,432 anchor points (524,288 and 4,194,304 on the web).
 Of those objects, 10,000 are reserved for layers. Drawings of versions after 27 are refused with a message, and so
 are packages that are encrypted, ZIP64 archives or split across files. VectorCraft doesn't write `.cdr` files. After a drawing opens with
 warnings, an export or Save As to its own path needs `acknowledgeLoss: true`.

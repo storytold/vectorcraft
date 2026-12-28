@@ -196,9 +196,12 @@ fn a_library_whose_folder_cannot_be_flushed_is_made() {
 }
 
 /// A library whose file could not be read again is not written: the change that makes it too large
-/// is undone, and the export is refused.
+/// for the free memory is undone, and the export is refused. With the memory for it, a library longer
+/// than one chunk is saved, exported, imported and read again.
 #[test]
 fn a_library_too_large_to_read_again_is_not_written() {
+    use vectorcraft_doc::source::{SPARE_MEMORY, SourceError, with_free};
+    let no_memory = SourceError::Memory.to_string();
     let dir = std::env::temp_dir().join(format!("vc-libraries-size-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let mut s = session();
@@ -209,9 +212,9 @@ fn a_library_too_large_to_read_again_is_not_written() {
     let before = std::fs::read(&file).unwrap();
     let max = &crate::cmd::library::MAX_FILE_IN_TEST;
     let usual = max.replace(before.len() as u64);
-    let refused = |s: &mut Session, id: &str, p: Value| s.execute(id, &p).unwrap_err().to_string();
+    let refused = |s: &mut Session, id: &str, p: Value| with_free(Some(SPARE_MEMORY), None, || s.execute(id, &p)).unwrap_err().to_string();
     let e = refused(&mut s, "library.add", json!({"kind": "fillColor", "color": "#00ff00", "name": "Green"}));
-    assert!(e.contains("larger than 512 MB"), "{e}");
+    assert!(e.contains(&no_memory), "{e}");
     assert_eq!(run(&mut s, "library.get", json!({}))["colors"].as_array().unwrap().len(), 1);
     assert_eq!(std::fs::read(&file).unwrap(), before);
     run(&mut s, "library.export", json!({}));
@@ -220,10 +223,29 @@ fn a_library_too_large_to_read_again_is_not_written() {
     run(&mut t, "library.create", json!({"name": "Full"}));
     run(&mut t, "library.add", json!({"kind": "fillColor", "color": "#ff0000", "name": "Red"}));
     let e = refused(&mut t, "library.add", json!({"kind": "fillColor", "color": "#00ff00", "name": "Green"}));
-    assert!(e.contains("larger than 512 MB"), "{e}");
+    assert!(e.contains(&no_memory), "{e}");
     max.set(before.len() as u64 - 1);
     let e = refused(&mut s, "library.export", json!({}));
-    assert!(e.contains("larger than 512 MB"), "{e}");
+    assert!(e.contains(&no_memory), "{e}");
+    let e = refused(&mut t, "library.import", json!({"path": file}));
+    assert!(e.contains(&no_memory), "{e}");
+    with_free(Some(SPARE_MEMORY + (1 << 20)), None, || {
+        for session in [&mut s, &mut t] {
+            run(session, "library.add", json!({"kind": "fillColor", "color": "#00ff00", "name": "Green"}));
+        }
+        run(&mut s, "library.export", json!({}));
+        assert_eq!(run(&mut t, "library.import", json!({"path": file}))["colors"], 2);
+        let mut again = session();
+        again.libraries.set_dir(Some(dir.to_string_lossy().to_string()));
+        assert_eq!(run(&mut again, "library.get", json!({}))["colors"].as_array().unwrap().len(), 2);
+        // A list of 10,000 numbers takes more memory than there is, though its text is 20 KB. The same
+        // text in a string does not.
+        let list = vec!["0"; 10_000].join(",");
+        let mut import = |more: String| t.execute("library.import", &json!({"data": format!(r#"{{"name": "\"Many", "more": {more}}}"#)}));
+        let e = import(format!("[{list}]")).unwrap_err().to_string();
+        assert!(e.contains(&no_memory), "{e}");
+        assert_eq!(import(format!(r#""{list}""#)).unwrap()["name"], "\"Many");
+    });
     max.set(usual);
     let _ = std::fs::remove_dir_all(&dir);
 }
