@@ -8,8 +8,8 @@ use super::member_looks::{MemberLooks, Moves, PutBack};
 #[cfg(test)]
 use super::types::MAX_NODES;
 use super::types::{
-    BLENDS, FLIP, Frame, GRAPH_UNENDED, IGNORED, Kind, MAX_DEPTH, MAX_TAG_TEXT, MAX_TAGS, ObjectState, Place, PluginEnded, SetFor, URL_TAG,
-    default_black, line_width,
+    BLENDS, FLIP, Frame, GRAPH_UNENDED, IGNORED, Kind, LockOrigins, MAX_DEPTH, MAX_TAG_TEXT, MAX_TAGS, ObjectState, Place, PluginEnded, SetFor,
+    URL_TAG, default_black, line_width,
 };
 use super::{
     Affine, Appearance, AppearanceItem, Arc, BlendMode, ColorMode, CustomArrowhead, Dash, FillLayer, FillRule, Global, Gradient, GradientDef,
@@ -464,7 +464,11 @@ impl<'a> Reader<'a> {
                 self.gs.hidden = Self::nums(&vals).last() == Some(&1.0);
                 self.says_hidden = true;
             }
-            "A" => self.gs.locked = Self::nums(&vals).last().is_some_and(|&v| v != 0.0),
+            "A" => {
+                self.gs.locked = Self::nums(&vals).last().is_some_and(|&v| v != 0.0);
+                self.lock_serial += 1;
+                self.gs.lock_origin = self.gs.locked.then_some(self.lock_serial);
+            }
             "XW" => self.state_marker(&vals, hidden, look_ended),
             // Gradients.
             "Bd" => self.gradient_def = GradientDef::begin(&vals, &mut self.names),
@@ -1517,7 +1521,11 @@ impl<'a> Reader<'a> {
             hide_copies(look, &object, &st.effects, &self.own_states, &self.joined_hidden);
         }
         show_look_members(look, &self.own_states, &self.joined_hidden);
+        if object.locked && look.locked {
+            remove_inherited_look_locks(look, &self.lock_origins);
+        }
         let name = super::trace::look_name(&object, &mut self.trace_name).or(look.name.take());
+        self.lock_origins.replace(look.id, &object);
         stand_for(look, &object);
         look.name = name;
         super::perspective::take_plane(look, &object);
@@ -1762,6 +1770,24 @@ pub(super) fn stand_for(look: &mut Node, object: &Node) {
     look.visible = object.visible;
     look.locked = object.locked;
     take_attributes(look, object);
+}
+
+/// A locked fallback group takes the original object's lock. Its members keep only the locks
+/// they acquired independently within the look.
+fn remove_inherited_look_locks(look: &mut Node, origins: &LockOrigins) {
+    let Some(origin) = origins.origin(look.id) else { return };
+    clear_child_locks(look, origins, origin);
+}
+
+fn clear_child_locks(parent: &mut Node, origins: &LockOrigins, origin: u64) {
+    for child in parent.children_mut().into_iter().flatten() {
+        if child.locked && origins.origin(child.id) != Some(origin) {
+            continue;
+        }
+        let child = Arc::make_mut(child);
+        child.locked = false;
+        clear_child_locks(child, origins, origin);
+    }
 }
 
 /// The note, Show Center, URL and data (object tags) of `object` stay with the `look` that stands
@@ -6163,6 +6189,42 @@ mod tests {
 
     fn square(id: u64, fill: Paint) -> Arc<Node> {
         Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::basic(fill, Paint::None, 0.0)))
+    }
+
+    #[test]
+    fn derived_paint_unlocks_with_its_retained_group() {
+        use super::super::containers::TypePaint;
+        use crate::import::ai::read::types::GState;
+
+        let mut reader = Reader::new(&[]);
+        let inherited = GState { locked: true, lock_origin: Some(1), ..GState::default() };
+        let own = GState { lock_origin: Some(2), ..inherited.clone() };
+        let kind = square(2, Paint::None).kind.clone();
+        let fill = Paint::solid(vectorcraft_color::Color::BLACK);
+        let painted = |reader: &mut Reader<'_>, gs: &GState| {
+            let mut node = reader.new_node(kind.clone(), gs);
+            node.appearance = Appearance::basic(fill.clone(), Paint::None, 0.0).into();
+            node
+        };
+        let mut clipping_path = painted(&mut reader, &inherited);
+        clipping_path.set_clipping_path(true);
+        let detached = reader.fill_apart(&mut clipping_path).unwrap().expect("the detached fill");
+
+        let text = vectorcraft_doc::TextObject::point(kurbo::Point::ORIGIN, "A", Default::default());
+        let mut text = reader.new_node(NodeKind::Text(Box::new(text)), &inherited);
+        text.appearance = Appearance::basic(fill.clone(), Paint::None, 0.0).into();
+        let mut paint = TypePaint::default();
+        reader.take_type_paint(Some(&mut text), None, &mut paint, &inherited, false).unwrap();
+        let [text_paint] = paint.under.as_slice() else { panic!("{paint:?}") };
+        assert!(detached.locked && text_paint.locked);
+
+        let independent = painted(&mut reader, &own);
+        let children = vec![Arc::new(detached), Arc::new(text_paint.clone()), Arc::new(independent)];
+        let mut group = reader.new_node(NodeKind::Group { children, clip: false }, &inherited);
+        remove_inherited_look_locks(&mut group, &reader.lock_origins);
+
+        assert!(group.locked);
+        assert_eq!(group.children().unwrap().iter().map(|c| c.locked).collect::<Vec<_>>(), [false, false, true]);
     }
 
     /// Refused outline-dependent effects leave the path and drawing budgets for later comparisons.
