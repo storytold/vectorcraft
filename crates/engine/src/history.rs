@@ -834,7 +834,7 @@ pub struct History {
     pub(crate) rewrites: u64,
     /// The highest [`HistoryEntry::origin`] of the undo steps let go while the document kept what
     /// they did (trimmed, or removed by Clear History); 0 with none.
-    kept_through: u64,
+    pub(crate) kept_through: u64,
     /// Between [`History::mark`] and [`History::release`] or [`History::put_back`].
     pub(crate) held: bool,
     /// The redo steps a new step cleared while held ([`History::clear_redo`]).

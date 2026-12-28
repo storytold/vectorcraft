@@ -133,6 +133,46 @@ fn undo_past_creation_leaves_a_selected_path_with_the_reused_id_alone() {
     assert_same(std::slice::from_ref(start), &curvature_spline(&[(Point::new(NEXT.0, NEXT.1), NEXT.2)], false));
 }
 
+/// The same after Undo with the button still held, and with the history cleared once the line is
+/// there and the pointer has moved.
+#[test]
+fn undo_before_the_release_and_clear_history_leave_the_new_path_alone() {
+    let mut s = drawing(&[]);
+    event(&mut s, PointerKind::Down, (CLICKS[0].0, CLICKS[0].1), Mods::default());
+    let original = s.doc().unwrap().selection.objects[0];
+    run(&mut s, "edit.undo");
+    let id = s.execute("path.create", &json!({"anchors": [{"x": 300, "y": 300}]})).unwrap()["id"].clone();
+    assert_eq!(id.as_u64(), Some(original.0), "the new path reused the id");
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    event(&mut s, PointerKind::Up, (CLICKS[0].0, CLICKS[0].1), Mods::default());
+    run(&mut s, "edit.clearHistory");
+    click(&mut s, &[NEXT]);
+    assert_eq!(subpaths(&s).iter().map(|sp| sp.anchors.len()).collect::<Vec<_>>(), [1, 1]);
+}
+
+/// A corner made by a double-click stays one after Undo, a move of the pointer and Redo.
+#[test]
+fn redo_of_a_double_click_brings_back_the_corner() {
+    let (x, y, _) = CLICKS[1];
+    let mut s = drawing(&CLICKS[..2]);
+    event(&mut s, PointerKind::DoubleClick, (x, y), Mods::default());
+    run(&mut s, "edit.undo");
+    event(&mut s, PointerKind::Move, (NEXT.0, NEXT.1), Mods::default());
+    run(&mut s, "edit.redo");
+    click(&mut s, &CLICKS[2..3]);
+    assert_drawn(&s, &[CLICKS[0], (x, y, true), CLICKS[2]], false);
+}
+
+/// A path reversed while it is drawn keeps its corners and its current point where they are.
+#[test]
+fn a_reversed_path_keeps_its_corner_and_current_point() {
+    let clicks = [CLICKS[0], (200.0, 210.0, true), CLICKS[2], (420.0, 240.0, false)];
+    let mut s = drawing(&clicks);
+    run(&mut s, "path.reverse");
+    s.tool_key(ToolKey::Backspace, Mods::default(), view()).unwrap();
+    assert_drawn(&s, &[clicks[2], clicks[1], clicks[0]], false);
+}
+
 /// Clear History keeps the path, and the next click adds a point to it, after Undo of that click too.
 #[test]
 fn drawing_goes_on_after_clear_history() {
@@ -332,6 +372,27 @@ fn undo_on_a_selected_path_goes_on_as_if_the_point_had_not_been_placed() {
         assert_eq!(want[0].anchors.len(), 5);
         assert_same(&subpaths(&undone), &want[0]);
     }
+}
+
+/// A corner placed at the right end and dragged stays a corner after Undo of an extension at the
+/// left end.
+#[test]
+fn undo_of_a_left_extension_keeps_a_dragged_right_corner() {
+    let place = |s: &mut Session| {
+        click(s, &[(430.0, 400.0, true)]);
+        event(s, PointerKind::Down, (430.0, 400.0), Mods::default());
+        event(s, PointerKind::Drag, (400.0, 360.0), Mods::default());
+        event(s, PointerKind::Up, (400.0, 360.0), Mods::default());
+    };
+    let mut direct = selected_path();
+    place(&mut direct);
+    click(&mut direct, &[NEXT]);
+    let mut undone = selected_path();
+    place(&mut undone);
+    click(&mut undone, &[(100.0, 500.0, true), (60.0, 400.0, false)]);
+    run(&mut undone, "edit.undo");
+    click(&mut undone, &[(400.0, 360.0, true), NEXT]);
+    assert_same(&subpaths(&undone), &subpaths(&direct)[0]);
 }
 
 /// Undo at the left end preserves how the right end curves when extended again.

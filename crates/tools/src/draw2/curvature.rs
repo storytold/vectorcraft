@@ -73,7 +73,7 @@ pub struct CurvatureTool {
 }
 
 /// The point budget for the saved shapes in [`CurvatureTool::drawn`]. Undo back past the shapes
-/// kept ends the drawing.
+/// kept can end the drawing.
 const MAX_DRAWN_POINTS: usize = 1_000_000;
 
 /// A shape the tool gave the path being drawn.
@@ -117,6 +117,17 @@ fn same_curve(a: &SubPath, b: &SubPath) -> bool {
     a.closed == b.closed
         && a.anchors.len() == b.anchors.len()
         && a.anchors.iter().zip(&b.anchors).all(|(a, b)| near(a.p, b.p) && near(a.h_in, b.h_in) && near(a.h_out, b.h_out))
+}
+
+/// The points of `sp` with the corner flags of `pts`, as many points, and which of them is the
+/// current one: each anchor takes those of the point at its place, or, unless all the anchors are at
+/// places of `pts`, those of the point with its number.
+fn carried(sp: &SubPath, pts: &[(Point, bool)], current: Option<usize>) -> (Vec<(Point, bool)>, Option<usize>) {
+    let at = |p: Point, i: usize| pts.get(i).is_some_and(|(q, _)| q.distance(p) <= 1e-6);
+    let place = |(i, a): (usize, &Anchor)| if at(a.p, i) { Some(i) } else { (0..pts.len()).find(|&j| at(a.p, j)) };
+    let from: Vec<usize> = sp.anchors.iter().enumerate().map(place).collect::<Option<_>>().unwrap_or_else(|| (0..pts.len()).collect());
+    let points = sp.anchors.iter().zip(&from).map(|(a, &i)| (a.p, pts.get(i).is_some_and(|p| p.1))).collect();
+    (points, current.and_then(|c| from.iter().position(|&i| i == c)))
 }
 
 /// What a press grabbed for a drag.
@@ -683,14 +694,14 @@ impl CurvatureTool {
     /// matching topology supplies the corner flags and current point, and the document supplies
     /// the positions. Other steps are matched by geometry.
     fn drawing_after_edit(&self, cx: &ToolContext, id: NodeId) -> Option<Drawing<'_>> {
-        if self.doc != Some(cx.revision.0) || self.created_step.zip(cx.step_undone).is_some_and(|(step, undone)| undone(step)) {
+        if self.doc != Some(cx.revision.0) || self.creation_undone(cx) {
             return None;
         }
         let sp = drawn::subpath(cx.doc, id, 0)?;
-        let on_canvas = |pts: &[(Point, bool)]| sp.anchors.iter().zip(pts).map(|(a, &(_, corner))| (a.p, corner)).collect::<Vec<_>>();
         // A transform can change the curve's handles, and different flags can draw the same curve.
         if let Some(d) = self.drawn.iter().rev().find(|d| d.step == Some(cx.undo_step) && d.closed == sp.closed && d.pts.len() == sp.anchors.len()) {
-            return Some(Drawing { id, pts: Cow::Owned(on_canvas(&d.pts)), closed: sp.closed, current: d.current });
+            let (pts, current) = carried(&sp, &d.pts, d.current);
+            return Some(Drawing { id, pts: Cow::Owned(pts), closed: sp.closed, current });
         }
         let is_path = |pts: &[(Point, bool)], closed: bool| {
             closed == sp.closed && pts.len() == sp.anchors.len() && same_curve(&curvature_spline(pts, closed), &sp)
@@ -702,14 +713,22 @@ impl CurvatureTool {
         if let Some(d) = self.drawn.iter().rev().find(|d| is_path(&d.pts, d.closed)) {
             return Some(d.drawing(id));
         }
-        // The same points elsewhere: the path was moved or turned.
+        // The same points elsewhere or in another order: the path was moved, turned or reversed.
         for d in self.drawn.iter().rev().filter(|d| d.pts.len() == sp.anchors.len()) {
-            let pts = on_canvas(&d.pts);
+            let (pts, current) = carried(&sp, &d.pts, d.current);
             if is_path(&pts, d.closed) {
-                return Some(Drawing { id, pts: Cow::Owned(pts), closed: d.closed, current: d.current });
+                return Some(Drawing { id, pts: Cow::Owned(pts), closed: d.closed, current });
             }
         }
-        (sp.anchors.len() == self.pts.len()).then(|| Drawing { id, pts: Cow::Owned(on_canvas(&self.pts)), closed: sp.closed, current: self.current })
+        (sp.anchors.len() == self.pts.len()).then(|| {
+            let (pts, current) = carried(&sp, &self.pts, self.current);
+            Drawing { id, pts: Cow::Owned(pts), closed: sp.closed, current }
+        })
+    }
+
+    /// Whether Undo took back the click that started the path being drawn.
+    fn creation_undone(&self, cx: &ToolContext) -> bool {
+        self.created_step.zip(cx.step_undone).is_some_and(|(step, undone)| undone(step))
     }
 
     /// The object being drawn ([`Self::drawing`]).
@@ -725,6 +744,11 @@ impl CurvatureTool {
             return;
         }
         if self.moved {
+            // Another object has the id of the path that Undo removed, so Redo cannot bring it back.
+            if self.creation_undone(cx) && self.id.is_some_and(|id| cx.doc.node(id).is_some()) {
+                self.reset();
+                return;
+            }
             let Some(Drawing { pts, closed, current, .. }) = self.drawing(cx) else { return };
             let pts = pts.into_owned();
             (self.pts, self.closed, self.current) = (pts, closed, current);
@@ -764,10 +788,12 @@ impl CurvatureTool {
         self.drawn.drain(..over);
     }
 
-    /// Gives the path being drawn the tool's points, as one undo step.
-    fn draw(&mut self, cx: &ToolContext) -> Action {
+    /// Gives the path being drawn the tool's points, as one undo step, and then notes the step
+    /// ([`Tool::notify`]).
+    fn draw(&mut self, cx: &ToolContext) -> Vec<Action> {
         self.remember(None);
-        Action::Exec("path.curvature".into(), self.params(cx))
+        let done = if self.id.is_some() { "drawn" } else { "created" };
+        vec![Action::Exec("path.curvature".into(), self.params(cx)), Action::Notify(done.into())]
     }
 
     /// Takes the points of the path being drawn, `id`, from where the canvas shows them when a blend
@@ -862,11 +888,12 @@ impl CurvatureTool {
 
     /// Notes that a click placed a point at `p` past end `e`, a corner with `corner`.
     fn note_placed(&mut self, e: &End, p: Point, corner: bool) {
-        // A drag or a nudge may have moved the end the path goes on from.
-        let moved = self.placed_end(e).filter(|pl| pl.p != e.p).map(|pl| Placed { p: e.p, ..pl });
+        // A drag or a nudge may have moved the last end placed, on either side.
+        let far = End { start: !e.start, p: e.other, other: e.p, ..*e };
+        let moved = [*e, far].map(|end| self.placed_end(&end).filter(|pl| pl.p != end.p).map(|pl| Placed { p: end.p, ..pl }));
         // Undo can bring back either end of this subpath with as many anchors as now or fewer.
         self.placed.retain(|pl| (pl.id, pl.si) == (e.id, e.si) && pl.anchors <= e.anchors);
-        self.placed.extend(moved);
+        self.placed.extend(moved.into_iter().flatten());
         self.placed.push(Placed { id: e.id, si: e.si, start: e.start, anchors: e.anchors + 1, corner, p });
     }
 
@@ -955,13 +982,13 @@ impl Tool for CurvatureTool {
                         let was_current = self.current.replace(i);
                         if ev.mods.alt {
                             self.pts[i].1 = !self.pts[i].1;
-                            return vec![self.draw(cx)];
+                            return self.draw(cx);
                         }
                         if i == 0 && !self.closed && self.pts.len() >= 3 {
                             // Closing finishes the path.
                             let reselect = self.finish_path(cx);
                             self.closed = true;
-                            return std::iter::once(self.draw(cx)).chain(reselect).collect();
+                            return self.draw(cx).into_iter().chain(reselect).collect();
                         }
                         // The point dragged and the curve through it move: the rest pull.
                         hold_targets(&mut self.snap, cx, id, 0, &[i]);
@@ -974,7 +1001,7 @@ impl Tool for CurvatureTool {
                         let p = self.snap.press(cx, p, &[id], from.as_ref());
                         self.pts.push((p, ev.mods.alt));
                         self.current = Some(self.pts.len() - 1);
-                        return vec![self.draw(cx)];
+                        return self.draw(cx);
                     }
                 }
                 if let Some(out) = self.press_selected(cx, ev) {
@@ -987,7 +1014,7 @@ impl Tool for CurvatureTool {
                 let p = self.snap.press(cx, p, &[], None);
                 self.pts.push((p, ev.mods.alt));
                 self.current = Some(0);
-                vec![self.draw(cx), Action::Notify("created".into())]
+                self.draw(cx)
             }
             PointerKind::Drag => {
                 let Some((grab, start, began)) = self.drag else { return vec![] };
@@ -1038,7 +1065,7 @@ impl Tool for CurvatureTool {
                 }
                 let Some(i) = self.drawing(cx).and_then(|d| d.hit_point(cx, p)) else { return vec![] };
                 self.pts[i].1 = !self.pts[i].1;
-                vec![self.draw(cx)]
+                self.draw(cx)
             }
             PointerKind::TripleClick => vec![],
         }
@@ -1046,6 +1073,9 @@ impl Tool for CurvatureTool {
     fn notify(&mut self, cx: &ToolContext, what: &str) {
         if what == "created" && cx.selection.objects.len() == 1 {
             self.id = Some(cx.selection.objects[0]);
+        }
+        if matches!(what, "created" | "drawn") {
+            self.follow_history(cx);
         }
     }
     /// An edit, Undo or Redo outside the tool can give the path being drawn other points: the tool
@@ -1102,7 +1132,7 @@ impl Tool for CurvatureTool {
                     self.closed = false;
                 }
                 self.current = None;
-                vec![self.draw(cx)]
+                self.draw(cx)
             }
             _ => vec![],
         }
