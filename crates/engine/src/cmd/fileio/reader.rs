@@ -97,12 +97,14 @@ pub struct Read {
     pub(crate) svg: Svg,
     /// What an EPS or PostScript file says about itself.
     pub eps: Option<Eps>,
+    /// The document only shows the file's embedded preview.
+    pub preview_only: bool,
 }
 
 impl Read {
     /// `doc` as read from its file, with `warnings`, and nothing else to say about the file.
     pub(crate) fn of(doc: Document, warnings: Vec<String>) -> Self {
-        Self { doc, warnings, native: None, restored: false, inks: None, svg: Svg::default(), eps: None }
+        Self { doc, warnings, native: None, restored: false, inks: None, svg: Svg::default(), eps: None, preview_only: false }
     }
 }
 

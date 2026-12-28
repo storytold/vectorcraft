@@ -39,7 +39,6 @@ vectorcraft-engine-base = { workspace = true }
 vectorcraft-freehand = { workspace = true }
 vectorcraft-render = { workspace = true }
 vectorcraft-text = { workspace = true }
-vectorcraft-zip = { workspace = true }
 flate2 = { workspace = true }
 image = { workspace = true }
 jxl-color = { workspace = true }

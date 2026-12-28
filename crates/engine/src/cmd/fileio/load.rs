@@ -1922,9 +1922,9 @@ fn loaded(
         // [`excerpted`] took. [`Reader::Image`] reads raster images from the source.
         (_, Some((other, read))) => {
             (icc_left_out, layers_unread) = (reading.icc_left_out.get(), reading.layers_unread.get());
-            let reader::Read { doc, warnings, native, restored, inks: noted, svg, eps } = *read;
+            let reader::Read { doc, warnings, native, restored, inks: noted, svg, eps, preview_only: only_preview } = *read;
             format = other.unwrap_or(format);
-            inks = noted;
+            (inks, preview_only) = (noted, only_preview);
             if let Some(native) = native {
                 (native_pdf_compatible, native_has_preview, converted) = (Some(native.pdf_compatible), native.has_preview, native.old);
             }
@@ -2190,20 +2190,6 @@ fn loaded(
                 read.0.opened_artboard = restored_artboard(&read.0, named_artboard, o);
             }
             read
-        }
-        ("affinity", None) => {
-            let i = importing_drawing(&mut inks, reading.through, || super::affinity::import(&title, bytes))?;
-            preview_only = i.preview_only;
-            (i.doc, i.warnings, false)
-        }
-        // A `.pcraft` document opens as its full-size image, its layers combined, or its preview
-        // with a note that says so.
-        ("pcraft", None) => {
-            let mut img = raster_image(bytes)?;
-            img.blob = crate::cmd::links::readable_and_kept(img.blob, true, false)?;
-            let note = img.note.take();
-            icc_left_out = img.icc_left_out;
-            (image_doc(&title, img)?, note.into_iter().collect(), false)
         }
         _ if format.raster => {
             let mut img = noting_inks(&mut inks, raster_inks, || image_of(format, source))?;

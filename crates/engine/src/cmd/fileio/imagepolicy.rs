@@ -31,7 +31,7 @@ use vectorcraft_doc::{ColorMode, Document, ImageBlob, Node, NodeKind};
 
 use super::load::{CLIP_KEYWORD, MAX_PNG_CLIP, RasterImage, as_png, image_clip, png_with_clip, stored};
 use super::psdread::{NOT_CMYK, NOT_RGB};
-use super::{pcraftread, pcxread, psdread, pxrread, tgaread};
+use super::{pcxread, psdread, pxrread, tgaread};
 use crate::cancel;
 use crate::cmd::Result;
 use crate::cmd::colormgmt::{CMYK_BPC_WARNING, ProfileChoice, ProfileQuestion};
@@ -113,7 +113,6 @@ impl ImageProfile {
             // An image without a profile from these readers may have been converted to sRGB from the
             // colors its file stores.
             "heif" | "avif" | "jpeg2000" | "jxl" => false,
-            "pcraft" => pcraftread::untagged_rgb(file),
             // Grays that are read as RGB, and a BMP's profile, which its reader leaves out.
             "bmp" => !bmp_names_profile(file) && !bmp_is_gray(file).unwrap_or(false),
             "pcx" => !pcxread::is_gray(source)?,
