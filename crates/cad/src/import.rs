@@ -48,7 +48,7 @@ use vectorcraft_doc::{Document, Unit, cancel};
 use parts::{Parts, Room, Want};
 
 pub use reader::BINARY_SENTINEL;
-pub use xref::{MAX_XREF_BYTES, MAX_XREF_FILES, MAX_XREF_LOOKUPS, MAX_XREF_NAME, Xref, XrefFile, Xrefs};
+pub use xref::{MAX_XREF_BYTES, MAX_XREF_FILES, MAX_XREF_LOOKUPS, MAX_XREF_NAME, Xref, XrefData, XrefFile, Xrefs, xref_lookups};
 
 use crate::{DxfVersion, INSUNITS, SCALE_RANGE};
 
@@ -296,18 +296,18 @@ fn import_impl(source: Source<'_>, o: &ImportOptions, x: &Xrefs<'_>, fit_on_refu
     if d.sections == 0 {
         return Err("not a DXF drawing".into());
     }
-    let mut loader = xref::Loader::new(o, x);
+    let mut loader = xref::Loader::new(o, x, room);
     // The progress is that of the drawing itself.
-    cancel::quiet(|| loader.load(xref::named(&d), None, x.path, "", 0));
+    cancel::quiet(|| loader.load(&xref::named(&d), xref::Holder::imported(x.path)));
     if cancel::is_cancelled() {
         return Err(parts::CANCELED.into());
     }
     let xref::Loader { files, missing, warnings: xref_notes, .. } = loader;
     let read_xrefs = files.iter().map(|f| (f.name.clone(), f.path.clone())).collect();
-    let drawings = files.iter().map(|f| reader::Drawing::read(parts::document(&f.tags))).collect();
+    let drawings = xref::drawings(&files, xref::UNCHECKED_MEMORY)?;
     xref::attach(&mut d, &files, drawings);
     notes.extend(xref_notes);
-    notes.extend(files.iter().flat_map(|f| f.notes.iter().cloned()));
+    notes.extend(files.iter().flat_map(|f| f.drawing.parts.notes.iter().cloned()));
     let layout = match &o.layout {
         None => d.layouts.first(),
         Some(name) => d.layout(name),
@@ -323,7 +323,7 @@ fn import_impl(source: Source<'_>, o: &ImportOptions, x: &Xrefs<'_>, fit_on_refu
         (u, s) => u.unwrap_or(unit).points() / s.unwrap_or(1.0),
     };
     // The drawings it references are read in chunks of their own.
-    let dxf_bytes = files.iter().fold(parts.dxf_bytes(), |n, f| n.saturating_add(f.dxf_bytes));
+    let dxf_bytes = files.iter().fold(parts.dxf_bytes(), |n, f| n.saturating_add(f.drawing.parts.dxf_bytes()));
     let built = build::Build::new(&d, o).in_chunks(parts.chunks(dxf_bytes)).run(layout, &parts, (natural, ratio), fit_on_refusal)?;
     let build::Built { mut document, mut warnings, refused } = built;
     // A drawing read in one pass has reported that pass only.

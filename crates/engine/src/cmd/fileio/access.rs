@@ -576,6 +576,20 @@ pub(super) fn open_document_file(_: &str) -> Result<Option<super::reader::OpenFi
     Ok(None)
 }
 
+/// The drawing at `path` that an external reference names, opened to be read in parts. `None` when it
+/// may not be read or can't be opened.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn open_xref(path: &str) -> Option<super::reader::OpenFile> {
+    may_read(path).ok()?;
+    super::reader::OpenFile::open(std::path::Path::new(path)).ok()
+}
+
+/// No file: the browser has no folder to find a drawing in.
+#[cfg(target_arch = "wasm32")]
+pub(super) fn open_xref(_: &str) -> Option<super::reader::OpenFile> {
+    None
+}
+
 /// Whether a streamed fingerprint fits the active command's read budget.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn hash_read_allowed(size: u64) -> bool {

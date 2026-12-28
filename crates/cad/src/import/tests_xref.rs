@@ -8,8 +8,12 @@ use std::collections::HashMap;
 use craft_geom::Point;
 use kurbo::ParamCurve;
 use vectorcraft_color::Paint;
+#[cfg(not(target_family = "wasm"))]
+use vectorcraft_doc::source::with_free;
 use vectorcraft_doc::{Document, Node, NodeKind, Unit};
 
+#[cfg(not(target_family = "wasm"))]
+use super::xref::TOO_MANY_REPEATS;
 use super::*;
 
 /// A DXF file: `header` variables, `tables`, `blocks` and `entities`, each `(code, value)` pairs.
@@ -75,7 +79,7 @@ impl Disk {
         };
         match self.files.get(path.as_str()) {
             Some(b) if b.len() as u64 > max => XrefFile::TooLarge { path: format!("/x/{path}") },
-            Some(b) => XrefFile::Read { path: format!("/x/{path}"), bytes: b.clone() },
+            Some(b) => XrefFile::in_memory(format!("/x/{path}"), b.clone()),
             None => XrefFile::NotFound,
         }
     }
@@ -684,12 +688,73 @@ fn references_past_the_lookup_limit_are_not_looked_for() {
     assert!(r.warnings.iter().any(|w| w.contains("past the first 256 looked for")), "{:?}", r.warnings);
 }
 
+/// Where the free memory is known, a drawing has no limit on the references it names, found or not.
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn a_drawing_may_name_any_number_of_references_while_there_is_memory() {
+    let named: Vec<String> = (0..MAX_XREF_LOOKUPS + 10).map(|i| format!("Ref{i:03}")).collect();
+    let blocks: Vec<_> = named.iter().flat_map(|name| xref_block(name, name, "4")).collect();
+    let bytes = plan();
+    // Every other one is there.
+    let read = |stored: &str, _: Option<&str>, _: u64| {
+        if stored.ends_with(['0', '2', '4', '6', '8']) { XrefFile::in_memory(stored, bytes.clone()) } else { XrefFile::NotFound }
+    };
+    let xrefs = Xrefs { read: &read, ..Xrefs::none() };
+    let host = drawing(&[], &[], &blocks, &[]);
+    let r = with_free(Some(u64::MAX), None, || import_with(&host, &points(), &xrefs)).unwrap();
+    assert_eq!((r.read_xrefs.len(), r.missing_xrefs.len()), (named.len() / 2, named.len() / 2));
+    let not_found = r.warnings.iter().filter(|w| w.contains("wasn't found")).count();
+    assert_eq!(not_found, named.len() / 2, "{:?}", r.warnings);
+    assert!(r.warnings.iter().all(|w| !w.contains("past")), "{:?}", r.warnings);
+}
+
+/// A few small drawings that name each other many times are not read without end.
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn references_that_multiply_stop_in_proportion_to_the_drawings_read() {
+    // Each of eight drawings names the next one five times: 5^8 references in all.
+    let names = ["A", "B", "C", "D", "E"];
+    let asked = std::cell::Cell::new(0usize);
+    let read = |stored: &str, _: Option<&str>, _: u64| {
+        asked.set(asked.get() + 1);
+        let next = (stored.parse::<u32>().unwrap() + 1).to_string();
+        let blocks: Vec<_> = names.iter().flat_map(|name| xref_block(name, &next, "4")).collect();
+        XrefFile::in_memory(stored, drawing(&[], &[], &blocks, WALL))
+    };
+    let xrefs = Xrefs { read: &read, ..Xrefs::none() };
+    let blocks: Vec<_> = names.iter().flat_map(|name| xref_block(name, "1", "4")).collect();
+    let host = drawing(&[], &[], &blocks, &[]);
+    let r = with_free(Some(u64::MAX), None, || import_with(&host, &points(), &xrefs)).unwrap();
+    // The drawings are the host and eight others. Those five that each first names come on top.
+    let most = MAX_XREF_FILES * 9 + names.len() * 8;
+    assert!((names.len() * 8..=most).contains(&asked.get()), "{}", asked.get());
+    assert!(r.warnings.iter().any(|w| w == TOO_MANY_REPEATS), "{:?}", r.warnings);
+}
+
+/// The references without a path of a drawing that is referenced many times are listed only up to the limit.
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn references_without_a_path_are_not_listed_again_without_end() {
+    let nameless: Vec<String> = (0..20).map(|i| format!("None{i}")).collect();
+    let inner: Vec<_> = nameless.iter().flat_map(|name| xref_block(name, "", "4")).collect();
+    let bytes = drawing(&[], &[], &inner, WALL);
+    let read = |stored: &str, _: Option<&str>, _: u64| XrefFile::in_memory(stored, bytes.clone());
+    let xrefs = Xrefs { read: &read, ..Xrefs::none() };
+    let aliases: Vec<String> = (0..100).map(|i| format!("Ref{i}")).collect();
+    let blocks: Vec<_> = aliases.iter().flat_map(|name| xref_block(name, "plan.dxf", "4")).collect();
+    let host = drawing(&[], &[], &blocks, &[]);
+    let r = with_free(Some(u64::MAX), None, || import_with(&host, &points(), &xrefs)).unwrap();
+    // Two drawings were read: the host and the one that all the names stand for.
+    assert_eq!(r.missing_xrefs.len(), nameless.len() + MAX_XREF_LOOKUPS * 2);
+    assert!(r.warnings.iter().any(|w| w == TOO_MANY_REPEATS), "{:?}", r.warnings);
+}
+
 #[test]
 fn a_reference_too_large_or_unreadable_is_listed_to_be_located() {
     let blocks: Vec<_> = [xref_block("Big", "big.dxf", "4"), xref_block("Junk", "junk.dxf", "4")].concat();
     let read = |stored: &str, _: Option<&str>, _: u64| match stored {
         "big.dxf" => XrefFile::TooLarge { path: "/x/big.dxf".into() },
-        _ => XrefFile::Read { path: format!("/x/{stored}"), bytes: b"not a drawing".to_vec() },
+        _ => XrefFile::in_memory(format!("/x/{stored}"), b"not a drawing".to_vec()),
     };
     let none = Xrefs::none();
     let r = import_with(&drawing(&[], &[], &blocks, &[]), &points(), &Xrefs { path: Some("/x/host.dxf"), read: &read, ..none }).unwrap();

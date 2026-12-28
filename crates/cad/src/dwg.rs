@@ -299,8 +299,8 @@ fn hold_in(kept: &Mutex<Kept>, source: Source<'_>, convert: impl FnOnce(Source<'
 
 static KEPT: LazyLock<Mutex<Kept>> = LazyLock::new(Mutex::default);
 
-/// Refuses a drawing whose size alone says that it can't be converted, before its bytes are read for its key.
-fn check_input_size(source: Source<'_>) -> Result<(), String> {
+/// Checks whether a DWG can be converted based on its size, without reading its bytes.
+pub fn check_input_size(source: Source<'_>) -> Result<(), String> {
     let len = source.len();
     if len > MAX_DWG_BYTES {
         return Err(TOO_LARGE.into());
