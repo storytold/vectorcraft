@@ -9458,12 +9458,12 @@ fn arch_and_base(s: &mut Session, base: &str) -> [NodeId; 2] {
 }
 
 /// #16022: one Join of two paths that meet at both ends gives one closed path, whichever way they
-/// run and however they are chosen, with one anchor at each meeting place, the curve kept and one
-/// undo step. Average & Join of the two gives the same outline.
+/// run and however they are chosen, with one anchor at each meeting place, the curves kept and one
+/// undo step. Average & Join to a corner gives the same anchors, without handles where they met.
 #[test]
 fn join_closes_two_paths_that_meet_at_both_ends() {
     let pt = Point::new;
-    for base in ["M0 100 L0 200 L100 200 L100 100", "M100 100 L100 200 L0 200 L0 100"] {
+    for base in ["M0 100 C-40 130 0 200 0 200 L100 200 L100 100", "M100 100 L100 200 L0 200 C0 200 -40 130 0 100"] {
         for way in ["selected", "ids", "subpaths", "all ends picked", "average"] {
             let mut s = session();
             let [a, b] = arch_and_base(&mut s, base);
@@ -9490,11 +9490,10 @@ fn join_closes_two_paths_that_meet_at_both_ends() {
                 [pt(0.0, 100.0), pt(100.0, 100.0), pt(100.0, 200.0), pt(0.0, 200.0)],
                 "{base} {way}"
             );
-            if way != "average" {
-                let [first, second] = [ring.anchors[0], ring.anchors[1]];
-                assert_eq!([first.h_in, first.h_out], [first.p, pt(0.0, 0.0)], "{base} {way}: a corner between the base and the curve");
-                assert_eq!([second.h_in, second.h_out], [pt(100.0, 0.0), second.p], "{base} {way}");
-            }
+            let [first, second] = [ring.anchors[0], ring.anchors[1]];
+            let handles =
+                if way == "average" { [first.p, first.p, second.p, second.p] } else { [pt(-40.0, 130.0), pt(0.0, 0.0), pt(100.0, 0.0), second.p] };
+            assert_eq!([first.h_in, first.h_out, second.h_in, second.h_out], handles, "{base} {way}");
             assert_eq!(s.doc().unwrap().selection.objects, [a]);
             assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1, "one undo step");
             s.execute("edit.undo", &json!({})).unwrap();
@@ -9520,16 +9519,27 @@ fn join_to_smooth_smooths_both_meeting_places() {
 #[test]
 fn join_leaves_ends_that_are_apart_or_not_named_open() {
     let meeting = "M0 100 L0 200 L100 200 L100 100";
-    for (base, way) in [("M0 100 L0 200 L100 200 L100.5 100", "selected"), (meeting, "ends"), (meeting, "picked"), (meeting, "average picked")] {
+    for (base, way) in [
+        ("M0 100 L0 200 L100 200 L100.5 100", "selected"),
+        (meeting, "ends"),
+        (meeting, "ids and ends"),
+        (meeting, "subpaths and ends"),
+        (meeting, "picked"),
+        (meeting, "three picked"),
+        (meeting, "average picked"),
+    ] {
         let mut s = session();
         let [a, b] = arch_and_base(&mut s, base);
         s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
         if way.ends_with("picked") {
-            s.execute("select.anchors", &json!({"id": a.0, "anchors": [[0, 1]], "mode": "set"})).unwrap();
+            let of_arch = if way == "three picked" { json!([[0, 0], [0, 1]]) } else { json!([[0, 1]]) };
+            s.execute("select.anchors", &json!({"id": a.0, "anchors": of_arch, "mode": "set"})).unwrap();
             s.execute("select.anchors", &json!({"id": b.0, "anchors": [[0, 3]], "mode": "add"})).unwrap();
         }
         let (command, params) = match way {
             "ends" => ("path.join", json!({"ends": ["last", "last"]})),
+            "ids and ends" => ("path.join", json!({"ids": [a.0, b.0], "ends": ["last", "last"]})),
+            "subpaths and ends" => ("path.join", json!({"ids": [a.0, b.0], "subpaths": [0, 0], "ends": ["last", "last"]})),
             "average picked" => ("path.averageJoin", json!({"to": "corner"})),
             _ => ("path.join", json!({})),
         };
@@ -9558,15 +9568,50 @@ fn join_closes_a_ring_of_three_pieces() {
 }
 
 /// Joining a later subpath of a path to an earlier one closes the joined subpath, which moved down
-/// by one, and not the subpath that was between them.
+/// by one, and not the subpath that was between them. With `ends` given it stays open.
 #[test]
 fn join_closes_the_joined_subpath_when_an_earlier_one_is_joined_into_it() {
-    let mut s = session();
     let d = "M0 0 L100 0 L100 50 M300 0 L310 0 L310 10 M0 0 L0 50 L100 50";
-    let p = NodeId(s.execute("path.create", &json!({"d": d})).unwrap()["id"].as_u64().unwrap());
-    s.execute("path.join", &json!({"ids": [p.0, p.0], "subpaths": [2, 0]})).unwrap();
+    for (ends, want) in [(None, (true, 4)), (Some(["last", "last"]), (false, 5))] {
+        let mut s = session();
+        let p = NodeId(s.execute("path.create", &json!({"d": d})).unwrap()["id"].as_u64().unwrap());
+        let mut params = json!({"ids": [p.0, p.0], "subpaths": [2, 0]});
+        if let Some(ends) = ends {
+            params["ends"] = json!(ends);
+        }
+        s.execute("path.join", &params).unwrap();
+        let subpaths: Vec<(bool, usize)> = path(&s, p).subpaths.iter().map(|sp| (sp.closed, sp.anchors.len())).collect();
+        assert_eq!(subpaths, [(false, 3), want], "{params}");
+    }
+}
+
+/// Two single points on one another become one point, which has no outline to close.
+#[test]
+fn join_of_two_points_leaves_one_open_point() {
+    let mut s = session();
+    let p = path_of_lines(&mut s, &[[Point::new(0.0, 0.0), Point::new(10.0, 0.0)], [Point::new(0.0, 0.0), Point::new(20.0, 0.0)]]);
+    s.edit("Keep the First Points", |d, _| {
+        for sp in &mut d.node_mut(p).unwrap().path_data_mut().unwrap().subpaths {
+            sp.anchors.truncate(1);
+        }
+        Ok(())
+    })
+    .unwrap();
+    s.execute("path.join", &json!({"ids": [p.0, p.0], "subpaths": [0, 1]})).unwrap();
     let subpaths: Vec<(bool, usize)> = path(&s, p).subpaths.iter().map(|sp| (sp.closed, sp.anchors.len())).collect();
-    assert_eq!(subpaths, [(false, 3), (true, 4)]);
+    assert_eq!(subpaths, [(false, 1)]);
+}
+
+/// A `to` that is not one of the two names is an error and leaves the paths as they were.
+#[test]
+fn join_refuses_a_to_that_is_not_corner_or_smooth() {
+    let mut s = session();
+    let [a, b] = arch_and_base(&mut s, "M0 100 L0 200 L100 200 L100 100");
+    let before = s.doc().unwrap().doc.clone();
+    for to in [json!("round"), json!(false), json!(1), json!(null)] {
+        assert!(s.execute("path.join", &json!({"ids": [a.0, b.0], "to": to})).is_err(), "{to}");
+        assert_eq!(s.doc().unwrap().doc, before, "{to}");
+    }
 }
 
 /// Review #7: an empty subpath is refused with an error, not an underflow.
