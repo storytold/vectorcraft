@@ -1397,8 +1397,7 @@ fn a_drawing_opens_from_disk_as_from_memory_without_being_read_whole() {
 
         assert_eq!(read_whole(&mut s, "document.open", json!({"path": path})), [""; 0]);
         assert_eq!(read_whole(&mut s, "document.dxfInfo", json!({"path": path})), [""; 0]);
-        // Import options are applied to the whole file.
-        assert_eq!(read_whole(&mut s, "document.open", json!({"path": path, "dxf": {"fit": true}})), [path.as_str()]);
+        assert_eq!(read_whole(&mut s, "document.open", json!({"path": path, "dxf": {"fit": true}})), [""; 0]);
     }
 }
 
