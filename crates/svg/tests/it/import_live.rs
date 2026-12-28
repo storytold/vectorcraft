@@ -932,6 +932,12 @@ fn a_feather_filter_that_blurs_otherwise_stays_a_filter() {
         let read: Vec<Effect> = art(&import(svg).unwrap()).iter().flat_map(|n| n.appearance.effects.clone()).collect();
         assert_eq!(read.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), [id], "{svg}");
     }
+    // A style sheet for filter steps rules out the filter effect. Import says that it leaves the filter out.
+    let styled = cut.replace("<defs>", "<style>feOffset { color: red }</style><defs>");
+    assert_ne!(styled, cut);
+    let (back, warnings) = import_with_report(&styled).unwrap();
+    assert!(art(&back).iter().all(|n| n.appearance.effects.is_empty()), "{styled}");
+    assert!(matches!(warnings.as_slice(), [w] if w.contains("drawn without it")), "{warnings:?}");
 }
 
 /// Blurs must fit the live radii, and each fade step of a Feather and its own blur must match their share.
@@ -1389,13 +1395,20 @@ fn exported_inner_glows_follow_the_shape_of_translucent_fill() {
     }
 }
 
+/// An Inner Glow filter as earlier versions wrote it, and as it is written after a blur. With a second
+/// clip, which fades the soft edges of the glow once more, it stays the SVG filter it is.
 #[test]
 fn an_older_exports_inner_glow_filter_reopens_live() {
-    let (d, warnings) = open(
-        r##"<defs><filter id="f" color-interpolation-filters="sRGB"><feComponentTransfer in="SourceAlpha"><feFuncA type="table" tableValues="1 0"/></feComponentTransfer><feGaussianBlur stdDeviation="3" result="glow"/><feFlood flood-color="#ffff00" flood-opacity="0.6"/><feComposite in2="glow" operator="in"/><feComposite in2="SourceAlpha" operator="in" result="paint"/><feMerge><feMergeNode in="SourceGraphic"/><feMergeNode in="paint"/></feMerge></filter></defs><rect x="50" y="30" width="60" height="60" fill="#08f" fill-opacity="0.4" filter="url(#f)"/>"##,
-    );
-    assert!(warnings.is_empty(), "{warnings:?}");
-    assert!(matches!(effects(&d).as_slice(), [e] if e.id == "stylize.innerGlow"));
+    let written = r##"<defs><filter id="f" color-interpolation-filters="sRGB"><feComponentTransfer in="SourceAlpha"><feFuncA type="table" tableValues="1 0"/></feComponentTransfer><feGaussianBlur stdDeviation="3" result="glow"/><feFlood flood-color="#ffff00" flood-opacity="0.6"/><feComposite in2="glow" operator="in"/><feComposite in2="SourceAlpha" operator="in" result="paint"/><feMerge><feMergeNode in="SourceGraphic"/><feMergeNode in="paint"/></feMerge></filter></defs><rect x="50" y="30" width="60" height="60" fill="#08f" fill-opacity="0.4" filter="url(#f)"/>"##;
+    let clip = r#"<feComposite in2="SourceAlpha" operator="in" result="paint"/>"#;
+    let twice = written.replace(clip, &format!(r#"<feComposite in2="SourceAlpha" operator="in"/>{clip}"#));
+    assert_ne!(twice, written);
+    for (body, id) in [(written, "stylize.innerGlow"), (&twice, "svg.filter")] {
+        let (d, warnings) = open(body);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let read: Vec<_> = art(&d).iter().flat_map(|n| n.appearance.effects.iter().map(|e| e.id.as_str())).collect();
+        assert_eq!(read, [id], "{body}");
+    }
 }
 
 #[test]
@@ -1602,6 +1615,8 @@ fn exported_inner_glows_reopen_and_follow_recoverable_silhouettes() {
         g.appearance.effects = vec![glow()];
         g
     };
+    let mut clear_shadow = shadow();
+    clear_shadow.params["opacity"] = json!(0.0);
     let hidden = Node { visible: false, ..square(0.1, vec![]) };
     let mut empty = Node::path(NodeId(100), craft_geom::PathData::default(), Appearance::default());
     empty.appearance = square(0.1, vec![]).appearance;
@@ -1627,6 +1642,7 @@ fn exported_inner_glows_reopen_and_follow_recoverable_silhouettes() {
         ("a glow after a blur", square(0.5, vec![blur(), glow()])),
         ("a blurred member", group(vec![square(0.5, vec![blur()])])),
         ("a glow after a shadow", square(0.5, vec![shadow(), glow()])),
+        ("a member with a shadow at zero opacity", group(vec![square(0.4, vec![clear_shadow])])),
         ("a hidden member", group(vec![square(0.4, vec![]), hidden])),
         ("a member without a path", group(vec![square(0.4, vec![]), empty])),
         ("a masked member", group(vec![masked])),
@@ -1670,7 +1686,7 @@ fn exported_inner_glows_reopen_and_follow_recoverable_silhouettes() {
                 assert!(pixel(72)[0] > pixel(72)[2], "{what}: the glow should tint the edge");
                 faint_edge = pixel(70)[2];
             }
-            "a hidden member" | "a member without a path" => {
+            "a member with a shadow at zero opacity" | "a hidden member" | "a member without a path" => {
                 assert!(pixel(70)[2].abs_diff(faint_edge) <= 2, "{what}: the edge coverage changed");
             }
             "a blurred member" => {

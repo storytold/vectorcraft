@@ -426,10 +426,10 @@ impl V {
         };
         Some(match (self, mask) {
             (V::Flood(color, opacity), V::Alpha(shape)) => V::Paint { shape, color, opacity, clipped: false },
-            // A different mask changes the paint unless it is transparent. A repeated normalized
-            // clip multiplies fractional coverage again; the live effect only clips once.
+            // A different mask changes the paint unless it is transparent. A repeated clip multiplies
+            // fractional coverage again unless it is solid; the live effect only clips once.
             (V::Paint { shape, color, opacity, clipped }, V::Alpha(s))
-                if s.plain() && (opacity == 0.0 || s.solid == shape.solid && s.normalized == shape.normalized && (!s.normalized || !clipped)) =>
+                if s.plain() && (opacity == 0.0 || s.solid == shape.solid && s.normalized == shape.normalized && (s.solid || !clipped)) =>
             {
                 V::Paint { shape, color, opacity, clipped: true }
             }
@@ -725,8 +725,7 @@ fn effects(filters: &[Arc<Filter>], ts: Affine, metadata: &HashMap<String, Filte
     // Keep filters whose blur the live effects would clamp to their largest radius.
     let radius = |sd: f64| {
         let r = blur(sd);
-        let max = vectorcraft_effects::GAUSSIAN_BLUR_MAX_RADIUS;
-        ((0.0..=max).contains(&r) || blurs == Blurs::Nearest && r > max).then_some(r)
+        (0.0..=vectorcraft_effects::GAUSSIAN_BLUR_MAX_RADIUS).contains(&r).then_some(r)
     };
     for f in filters {
         let recorded = metadata.get(f.id());
@@ -739,7 +738,7 @@ fn effects(filters: &[Arc<Filter>], ts: Affine, metadata: &HashMap<String, Filte
             V::Blurred(sd, true) => ("blur.gaussian", json!({ "radius": radius(sd)?, "linear": true })),
             V::Blurred(sd, false) => ("blur.gaussian", json!({ "radius": radius(sd)? })),
             // A step with a region of its own can cut the art, which a Feather doesn't.
-            V::Feathered(_) if blurs == Blurs::Exact && f.primitives().iter().any(|p| p.rect() != f.rect()) => return None,
+            V::Feathered(_) if f.primitives().iter().any(|p| p.rect() != f.rect()) => return None,
             V::Feathered(sd) => ("stylize.feather", json!({ "radius": radius(sd)? })),
             V::Stack(layers) => match layers.as_slice() {
                 [V::Paint { shape, color, opacity, clipped: false }, V::Graphic] if !shape.inverted && !shape.normalized => {
