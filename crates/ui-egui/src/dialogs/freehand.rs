@@ -60,7 +60,7 @@ const WITHIN_SLIDER_MAX: f64 = 20.0;
 pub const TOOLS: [&str; 5] = ["pencil", "paintbrush", "smooth", "blobBrush", "eraser"];
 
 /// The options the dialog edits, in the order it shows them (a tool has those it reports).
-const KEYS: [&str; 19] = [
+const KEYS: [&str; 20] = [
     "fidelity",
     "smoothness",
     "angle",
@@ -78,6 +78,7 @@ const KEYS: [&str; 19] = [
     "mergeOnlySelection",
     "closeWithin",
     "editWithin",
+    "join",
     "livePreview",
     "liveFit",
 ];
@@ -417,8 +418,9 @@ fn params(tool: &str, present: &[&str]) -> Vec<Param> {
         rows.push(Param::custom("tip", "", move |ui, fields, cx| tip_row(ui, fields, cx, least / 100.0)).full_width());
         rows.push(varied("size", tl!("Size:"), UnitKind::Points, 1));
     }
-    let has_options =
-        ["fill", "altSmooth", "keepSelected", "mergeOnlySelection", "editWithin", "closeWithin", "livePreview", "liveFit"].into_iter().any(has);
+    let has_options = ["fill", "altSmooth", "keepSelected", "mergeOnlySelection", "editWithin", "closeWithin", "join", "livePreview", "liveFit"]
+        .into_iter()
+        .any(has);
     if has_options {
         rows.push(Param::section(tl!("Options")));
     }
@@ -442,7 +444,7 @@ fn params(tool: &str, present: &[&str]) -> Vec<Param> {
     if has("closeWithin") {
         rows.push(within_row("closeWithin", tl!("Close paths when ends are within"), tl!("Close paths when ends are within"), 15.0));
     }
-    for (key, label) in [("livePreview", tl!("Live preview")), ("liveFit", tl!("Live curve fitting"))] {
+    for (key, label) in [("join", tl!("Join to Open Path Ends")), ("livePreview", tl!("Live preview")), ("liveFit", tl!("Live curve fitting"))] {
         if has(key) {
             rows.push(check(key, label));
         }

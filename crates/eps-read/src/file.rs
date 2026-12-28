@@ -9,7 +9,7 @@ use std::cell::OnceCell;
 use std::io::{self, BufRead, BufReader, Read};
 use std::ops::Range;
 
-use vectorcraft_doc::source::{Source, SourceError};
+use vectorcraft_doc::source::{Chunks, SPARE_MEMORY, Source, SourceError, free_memory, need_memory};
 
 use crate::{BEGIN_DATA, DOS_HEADER, DOS_MAGIC, END_DATA, NATIVE, dcs, ps};
 
@@ -23,8 +23,25 @@ const OVERLAP: usize = 64;
 /// The bytes first read to look for a preview bitmap.
 const HEADER_STEP: u64 = 256 << 10;
 
-/// Largest native document [`EpsFile::native`] inflates (bytes).
+/// Largest native document [`EpsFile::native`] inflates (bytes) for each chunk of the program
+/// ([`Chunks::of_art`]).
 const MAX_NATIVE: u64 = 1 << 30;
+
+#[cfg(not(test))]
+const fn max_native() -> u64 {
+    MAX_NATIVE
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`MAX_NATIVE`] on this thread, for a test to lower.
+    static TEST_MAX_NATIVE: std::cell::Cell<u64> = const { std::cell::Cell::new(MAX_NATIVE) };
+}
+
+#[cfg(test)]
+fn max_native() -> u64 {
+    TEST_MAX_NATIVE.get()
+}
 
 const PRIVATE_DATA: &[u8] = b"%AI9_PrivateDataBegin";
 const PRINTING_END: &[u8] = b"%AI9_PrintingDataEnd";
@@ -88,8 +105,17 @@ pub(crate) struct Marks {
 impl Marks {
     /// Notes the marks in `part`, which starts `at` bytes into the program and is its `last` one or not.
     fn look(&mut self, part: &[u8], at: u64, last: bool) {
-        let native = [BEGIN_DATA.as_bytes(), NATIVE.as_bytes()].concat();
-        self.native = self.native.or_else(|| memchr::memmem::find(part, &native).map(|i| at + i as u64));
+        self.native = self.native.or_else(|| {
+            // Blanks can come before the name, as [`DataLines::find`] reads the line: as many as leave the
+            // mark within what the next part starts with again.
+            const MAX_BLANKS: usize = OVERLAP - BEGIN_DATA.len() - NATIVE.len();
+            let names_native = |i: &usize| {
+                let name = part.get(i + BEGIN_DATA.len()..).unwrap_or_default();
+                let blanks = name.iter().take(MAX_BLANKS).take_while(|b| matches!(b, b' ' | b'\t' | b'\x0c')).count();
+                name.get(blanks..).is_some_and(|name| name.starts_with(NATIVE.as_bytes()))
+            };
+            memchr::memmem::find_iter(part, BEGIN_DATA.as_bytes()).find(names_native).map(|i| at + i as u64)
+        });
         self.layers = self.layers || memchr::memmem::find(part, LAYER).is_some();
         if self.bitmap.is_none() {
             // A line that starts `part` was in the part before it, except in the first.
@@ -166,6 +192,15 @@ impl<'a> EpsFile<'a> {
     /// The whole program.
     pub(crate) fn program(&self) -> Result<Cow<'a, [u8]>, SourceError> {
         self.bytes(&self.program)
+    }
+
+    /// Reads the program from disk to look for an editing copy.
+    pub(crate) fn editing_program(&self) -> Result<Cow<'a, [u8]>, SourceError> {
+        let len = self.program.end - self.program.start;
+        if free_memory().is_some_and(|free| free < len.saturating_add(SPARE_MEMORY)) {
+            return Err(SourceError::Memory);
+        }
+        self.program()
     }
 
     /// The program when it is in memory already.
@@ -284,14 +319,15 @@ impl<'a> EpsFile<'a> {
         Ok(self.marks()?.editable)
     }
 
-    /// The native document the program carries, decoded as it is read; `None` without one, or when it is
-    /// damaged.
+    /// Decodes the native document as it is read. Returns `None` if it is absent, damaged or larger than
+    /// [`MAX_NATIVE`] for each chunk of the native data's text. Returns [`SourceError::Memory`] when there
+    /// is no memory for data beyond one chunk's limit.
     pub fn native(&self) -> Result<Option<Vec<u8>>, SourceError> {
         let Some(at) = self.marks()?.native else { return Ok(None) };
         // The byte before the mark tells whether the mark starts a line.
         let from = self.program.start + at.saturating_sub(1);
         let text = BufReader::new(self.source.reader(from).take(self.program.end - from));
-        readable(inflated_section(text))
+        readable(inflated_section(text, Chunks::of_art(self.program.end - from)))
     }
 }
 
@@ -303,14 +339,28 @@ fn readable(read: io::Result<Option<Vec<u8>>>) -> Result<Option<Vec<u8>>, Source
     }
 }
 
-/// The native document in the first data section [`NATIVE`] of `text`.
-fn inflated_section(text: impl BufRead) -> io::Result<Option<Vec<u8>>> {
+/// The native document in the first data section [`NATIVE`] of `text`, a program of `chunks`.
+fn inflated_section(text: impl BufRead, chunks: Chunks) -> io::Result<Option<Vec<u8>>> {
     let Some(lines) = DataLines::find(text, NATIVE)? else { return Ok(None) };
-    let mut inflate = flate2::read::ZlibDecoder::new(craft_eps::ascii85::Decoder::new(lines, ps::MAX_ASCII85));
+    let mut inflate = flate2::read::ZlibDecoder::new(craft_eps::ascii85::Decoder::new(lines, chunks.count(ps::MAX_ASCII85)));
+    let (mut room, most) = (max_native(), chunks.most(max_native()));
     let mut out = Vec::new();
-    inflate.by_ref().take(MAX_NATIVE + 1).read_to_end(&mut out)?;
-    let intact = ended(inflate.into_inner())?;
-    Ok((intact && out.len() as u64 <= MAX_NATIVE).then_some(out))
+    loop {
+        inflate.by_ref().take(room.saturating_sub(out.len() as u64)).read_to_end(&mut out)?;
+        let mut more = [0];
+        if (out.len() as u64) < room || inflate.read(&mut more)? == 0 {
+            break;
+        }
+        if room >= most {
+            return Ok(None);
+        }
+        room = most.min(room.saturating_add(room / 2).max(room + 1));
+        need_memory(room).map_err(io::Error::other)?;
+        let extra = usize::try_from(room).unwrap_or(usize::MAX).saturating_sub(out.len());
+        out.try_reserve_exact(extra).map_err(|_| io::Error::other(SourceError::Memory))?;
+        out.extend(more);
+    }
+    Ok(ended(inflate.into_inner())?.then_some(out))
 }
 
 /// The bytes of the first data section `name` of the program `ps`, when it has one that decodes.

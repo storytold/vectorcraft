@@ -296,6 +296,7 @@ pub(crate) mod option_form {
     pub(super) mod tests;
 }
 pub mod package;
+pub mod paired_pdf;
 pub mod para_style_options;
 pub(crate) mod path_ops;
 pub mod pdf_presets {

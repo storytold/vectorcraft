@@ -890,6 +890,7 @@ pub(super) fn art_styles_in(data: &[u8], names: &mut Names, ppi: f64, writer: St
                         f.repeated |= f.kinds.insert(key, kind).is_some();
                     }
                 }
+                keep_open_matrix(op, &mut array, &mut operands);
                 fill_color = style_paint_op(&mut filters, &mut simple, &mut one_paint, op, &operands, names).unwrap_or(fill_color);
                 if op == "," || op == ";" || op.starts_with('X') || op.starts_with('B') || op.len() <= 2 {
                     operands.clear();
@@ -923,6 +924,15 @@ fn takes_number(items: &mut Vec<V>, tok: &Tok) -> bool {
         }
     }
     false
+}
+
+/// Ends the array that a pattern operator `op` finds still open, as its last operand. The operator's own
+/// [`V::Mark`] is in it ([`takes_number`]), so it is no matrix and the pattern isn't read
+/// ([`pattern_operands`]), rather than read as one that gives no matrix.
+fn keep_open_matrix(op: &str, array: &mut Option<Vec<V>>, operands: &mut Vec<V>) {
+    if matches!(op, "p" | "P") {
+        operands.extend(array.take().map(V::Arr));
+    }
 }
 
 /// Reads the freeform gradient whose `/SmoothShadingStyle` `lex` has just read ([`freeform::read`])
@@ -1625,11 +1635,13 @@ impl Settings<'_> {
         Some(super::read::blend_name(self.choice("blnd", 15)?))
     }
 
-    /// The color of the fill style written as `key`: a solid color, in Normal at full opacity.
+    /// The color of the fill style written as `key`: a solid color, in Normal at full opacity. A color
+    /// before a pattern isn't it, also when the pattern can't be read.
     fn color(&self, key: &str) -> Option<vectorcraft_color::Color> {
         let f = self.0;
         let normal = f.xy.is_none_or(|(mode, opacity)| mode == 0 && opacity >= 1.0);
-        (f.kinds.get(key) == Some(&Kind::Fill) && !f.gradient && f.pattern.is_none() && normal).then_some(())?;
+        let solid = !f.gradient && f.pattern.is_none() && f.fill_last == LastPaint::Color;
+        (f.kinds.get(key) == Some(&Kind::Fill) && solid && normal).then_some(())?;
         f.fill.as_ref()?.color()
     }
 

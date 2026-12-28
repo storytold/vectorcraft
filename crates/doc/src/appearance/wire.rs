@@ -148,18 +148,40 @@ impl Drop for Streaming {
 /// Keep Serde's original intermediate representation for fields that depend on it.
 /// For example, the buffered reader reads decimal opacity as f64 before narrowing to f32,
 /// and validates JSON values in unknown fields inside effects and other nested structures.
+/// A flattened struct owns its buffered values, as a tagged enum does. An untagged enum borrows them, and
+/// then refuses the empty object that a variant without a value may have.
 pub(super) fn read_buffered<'de, D: Deserializer<'de>, T: Deserialize<'de>>(deserializer: D) -> Result<T, D::Error> {
     if !STREAMING.get() {
         return T::deserialize(deserializer);
     }
     let _streaming = Streaming::set(false);
     #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum Buffered<T> {
-        Value(T),
+    struct Buffered<T> {
+        #[serde(flatten)]
+        only: Only<T>,
     }
-    let Buffered::Value(value) = Buffered::deserialize(deserializer)?;
-    Ok(value)
+    #[derive(Deserialize)]
+    struct Only<T> {
+        value: T,
+    }
+    let buffered = Buffered::deserialize(MapAccessDeserializer::new(OneValue(Some(deserializer))))?;
+    Ok(buffered.only.value)
+}
+
+/// A map of one entry, `value`, which the deserializer gives.
+struct OneValue<D>(Option<D>);
+
+impl<'de, D: Deserializer<'de>> MapAccess<'de> for OneValue<D> {
+    type Error = D::Error;
+
+    fn next_key_seed<K: DeserializeSeed<'de>>(&mut self, seed: K) -> Result<Option<K::Value>, D::Error> {
+        self.0.as_ref().map(|_| seed.deserialize(BorrowedStrDeserializer::new("value"))).transpose()
+    }
+
+    fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value, D::Error> {
+        let value = self.0.take().ok_or_else(|| de::Error::custom("the value was already read"))?;
+        seed.deserialize(value)
+    }
 }
 
 impl<'de, A: MapAccess<'de>> Deserializer<'de> for StreamedRow<A> {
@@ -265,6 +287,11 @@ mod tests {
             r#"{"kind":"fill","paint":{"type":"none"},"width":{"not":"a fill field"}}"#,
             r#"["fill",{"type":"none"}]"#,
             r#"["stroke",{"type":"none"},2]"#,
+            // A buffered variant without a value may have an empty object.
+            r#"{"kind":"fill","paint":{"type":"none"},"blend":{"Multiply":{}}}"#,
+            r#"{"kind":"stroke","paint":{"type":"none"},"width":2,"blend":{"Screen":{}},"gradient_mode":{"Along":{}}}"#,
+            r#"{"kind":"stroke","paint":{"type":"none"},"width":2,"cap":{"Round":{}},"join":{"Bevel":{}}}"#,
+            r#"{"kind":"stroke","paint":{"type":"none"},"width":2,"align":{"Inside":{}},"arrow_align":{"Tip":{}}}"#,
         ] {
             let old = buffered(json).unwrap();
             let new = serde_json::from_str::<AppearanceItem>(json).unwrap();

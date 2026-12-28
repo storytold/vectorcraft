@@ -223,7 +223,12 @@ fn saved_values(app: &vectorcraft_ui_dialogs::VectorcraftApp, kind: &str, tool_o
         "roundedRectangle" => json!({"width": 100.0, "height": 100.0, "radius": app.session().prefs.corner_radius}),
         "polygon" => json!({"radius": 50.0, "sides": kept("sides", Value::Null), "sizeByEdge": false, "edgeLength": 50.0}),
         "star" => json!({"radius1": 50.0, "radius2": 25.0, "points": kept("points", Value::Null), "sizeByEdge": false, "edgeLength": 50.0}),
-        "lineSegment" => json!({"length": size("length", 100.0), "angle": size("angle", 0.0), "fillLine": flag("fillLine", false)}),
+        "lineSegment" => json!({
+            "length": size("length", 100.0),
+            "angle": size("angle", 0.0),
+            "fillLine": flag("fillLine", false),
+            "join": flag("join", false),
+        }),
         "spiral" => json!({
             "radius": 50.0,
             "decay": kept("decay", json!(80.0)),
@@ -238,6 +243,7 @@ fn saved_values(app: &vectorcraft_ui_dialogs::VectorcraftApp, kind: &str, tool_o
             "baseAlong": kept("baseAlong", json!("x")),
             "slope": kept("slope", json!(50)),
             "fillArc": flag("fillArc", false),
+            "join": flag("join", false),
         }),
         // The grids: the tool's stored options (Default Size, Reference Point, divider counts and skews, switches).
         "rectangularGrid" | "polarGrid" => {
@@ -268,8 +274,14 @@ pub(crate) fn live_help() -> &'static str {
     )
 }
 
-/// The rows of the `kind` dialog over its start `values`. With `tool_options`, the Arc shows a preview and the Ellipse
-/// has no size.
+/// The Line Segment and Arc tools' switch for continuing and joining open paths. Only Tool Options have it: a click's
+/// dialog draws at the click, away from any path end.
+fn join_param() -> Param {
+    Param::new("join", tl!("Join to Open Path Ends"), ParamKind::bool(false))
+}
+
+/// The rows of the `kind` dialog over its start `values`. With `tool_options`, the Arc shows a preview, the Ellipse
+/// has no size, and the Arc and the Line Segment have [`join_param`].
 fn shape_params(kind: &str, values: &Map<String, Value>, lengths: LengthUnits, tool_options: bool) -> Vec<Param> {
     match kind {
         "rectangle" | "roundedRectangle" | "ellipse" => {
@@ -308,13 +320,16 @@ fn shape_params(kind: &str, values: &Map<String, Value>, lengths: LengthUnits, t
                 _ => Vec::new(),
             };
             params.extend(switches.into_iter().map(|(key, label, on)| Param::new(key, label, ParamKind::bool(on))));
+            if kind == "lineSegment" && tool_options {
+                params.push(join_param());
+            }
             params
         }
     }
 }
 
-/// The Arc's rows. In Tool Options the arc picture comes last.
-fn arc_params(lengths: LengthUnits, preview: bool) -> Vec<Param> {
+/// The Arc's rows. In Tool Options ([`join_param`]) the arc picture comes last.
+fn arc_params(lengths: LengthUnits, tool_options: bool) -> Vec<Param> {
     let contextual = |context: &str, text: &'static str| Label::from(crate::i18n::tr_ctx(crate::i18n::current(), context, text));
     let mut params = vec![
         reference_param("reference", ""),
@@ -341,7 +356,8 @@ fn arc_params(lengths: LengthUnits, preview: bool) -> Vec<Param> {
         Param::new("fillArc", tl!("Fill Arc"), ParamKind::bool(false)),
         Param::new("easeEnds", tl!("Ease Arc Ends Toward the Chord"), ParamKind::bool(false)).tooltip(ease_ends_help()),
     ];
-    if preview {
+    if tool_options {
+        params.push(join_param());
         params.push(Param::custom("preview", tl!("Preview"), |ui, fields, _| arc_picture(ui, fields)).full_width());
     }
     params
@@ -687,7 +703,12 @@ fn option_values(kind: &str, fields: &DialogFields) -> Option<Map<String, Value>
         "rectangularGrid" | "polarGrid" => Value::Object(grid_options(kind, fields)),
         _ => return None,
     };
-    object(options)
+    let mut options = object(options);
+    // Tool Options have the switch; a click's dialog leaves the tool's as it is.
+    if let (Some(options), Some(join)) = (options.as_mut(), fields.bool("join")) {
+        options.insert("join".into(), json!(join));
+    }
+    options
 }
 
 /// OK of the `kind` dialog, which opened on the options `opened` and has the switch `switch`: Tool Options set the
@@ -824,7 +845,10 @@ fn confirm(
     // General › Constrain Angle, turned about the click (a grid's reference point, the other shapes' anchor).
     let (id, params) = vectorcraft_engine::perspective_click(&app.session, id, &params, click.at)
         .unwrap_or_else(|| (id.to_owned(), vectorcraft_engine::constrain_click(&app.session, id, params, click.at)));
-    app.run(&id, params)?;
+    let outer = app.session.set_drawn_by_hand(true);
+    let drawn = app.run(&id, params);
+    app.session.set_drawn_by_hand(outer);
+    drawn?;
     if let Some(options) = options {
         set_options(app, kind, options)?;
     }

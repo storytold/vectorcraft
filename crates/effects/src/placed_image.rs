@@ -103,7 +103,7 @@ impl PlacedImage {
             return Some(path);
         }
         let objects = art.count_with_masks().saturating_mul(maps.len()).saturating_add(usize::from(maps.len() > 1));
-        if objects > limit.min(distort::MAX_COPY_OBJECTS) {
+        if objects > limit.min(distort::max_copy_objects()) {
             crate::note_incomplete_effect();
             return None;
         }

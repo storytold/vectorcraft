@@ -116,8 +116,12 @@ mod tests {
             app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
             let seed = app.session.doc().unwrap().selection.objects.clone();
             app.run("prefs.set", json!({"key": "selectNewlyDrawnObjects", "value": select_new})).unwrap();
+            app.run("actionStudio.setRecording", json!({"paused": false})).unwrap();
             crate::dialogs::open_tool_dialog(&mut app, "flare", json!({"x": 300, "y": 300}));
             press_ok(&mut app);
+            let list = app.run("actionStudio.list", json!({})).unwrap();
+            let entry = list["actionStudio"]["nodes"].as_array().unwrap().iter().find(|n| n["command"] == "shape.flare").unwrap();
+            assert_eq!(entry["params"].as_object().unwrap().get("select"), None, "Action Studio plays it selecting its art");
             let doc = &app.session.doc().unwrap().doc;
             let flare = doc.layers[0].children().unwrap().last().map(|n| n.id).unwrap();
             assert_eq!(doc.node(flare).and_then(|n| n.name.as_deref()), Some("Flare"));
