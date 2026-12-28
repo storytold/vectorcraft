@@ -110,11 +110,95 @@ fn roughen_puts_each_choice_on_one_line() {
     assert!(all(&shown, "Corner").into_iter().any(|corner| beside(smooth, corner)), "Smooth, then Corner on its line");
 }
 
+/// The raster settings put White and Transparent on the line of their Background caption.
+#[test]
+fn raster_backgrounds_stand_on_the_line_of_their_caption() {
+    for (command, params) in [("effect.dialog", json!({"effect": "rasterize"})), ("document.rasterEffectsSettings", json!({}))] {
+        let shown = texts(command, params);
+        assert!(beside(one(&shown, "Background"), one(&shown, "White")), "{command}: Background, then White");
+        assert!(beside(one(&shown, "White"), one(&shown, "Transparent")), "{command}: White, then Transparent on its line");
+    }
+}
+
 /// The Corners dialog's Relative and Absolute stand on one line.
 #[test]
 fn corners_puts_relative_and_absolute_on_one_line() {
     let shown = texts("ui.corners", json!({}));
     assert!(beside(one(&shown, "Relative"), one(&shown, "Absolute")), "Relative, then Absolute on its line");
+}
+
+/// The texts painted with the menu row `label` of `command` clicked in a window `width` points wide.
+fn texts_at(width: f32, label: &str, command: &str, params: &Value) -> Vec<(String, Rect)> {
+    let mut h = window_in(egui::vec2(width, 900.0));
+    let (id, params) = crate::menus::click_target(label, command, params);
+    crate::menus::invoke(h.state_mut(), &id, params);
+    for _ in 0..6 {
+        step(&mut h);
+    }
+    drawn(&h)
+}
+
+/// Whether some painted `right` stands on the line of a painted `left`, to its right.
+fn on_one_line(texts: &[(String, Rect)], left: &str, right: &str) -> bool {
+    all(texts, left).into_iter().any(|a| all(texts, right).into_iter().any(|b| beside(a, b)))
+}
+
+/// Two short rows that belong together share a line in a wide window, and stand one under the other, the first above,
+/// where the dialog has no room for both. A dialog of each source of rows: a command's parameters, an effect's, a
+/// written list, a form's values.
+#[test]
+fn rows_that_belong_together_share_a_line_with_room_for_both() {
+    let mesh = json!({"rows": 4, "cols": 4, "appearance": "flat", "highlight": 100});
+    for (label, command, params, left, right) in [
+        ("Create Gradient Mesh…", "object.mesh.create", mesh, "Rows", "Columns"),
+        ("Ellipse…", "effect.dialog", json!({"effect": "convertToShape.ellipse"}), "Extra W", "Extra H"),
+        ("Transform Each…", "object.transformEach", json!({}), "Transform Objects", "Transform Patterns"),
+        ("Rectangular Grid Tool Options", "tool.options", json!({"tool": "rectangularGrid"}), "Width", "Height"),
+    ] {
+        assert!(on_one_line(&texts_at(1200.0, label, command, &params), left, right), "{command}: `{right}` after `{left}` in a wide window");
+        let narrow = texts_at(420.0, label, command, &params);
+        assert!(!on_one_line(&narrow, left, right), "{command}: `{left}` and `{right}` on a line each in a narrow window");
+        let (upper, lower) = (all(&narrow, left), all(&narrow, right));
+        assert!(upper.iter().any(|a| lower.iter().any(|b| a.bottom() <= b.top())), "{command}: `{left}` above `{right}`");
+    }
+}
+
+/// The three Convert to Shape effects ask for the width before the height, on one line, in absolute sizes too.
+#[test]
+fn convert_to_shape_asks_for_the_width_first() {
+    for effect in ["convertToShape.rectangle", "convertToShape.roundedRectangle", "convertToShape.ellipse"] {
+        let mut h = window();
+        // The dialog opens on the values of the effect the object has.
+        h.state_mut().run("effect.apply", json!({"effect": effect, "params": {"relative": false}})).unwrap();
+        crate::menus::invoke(h.state_mut(), "effect.dialog", json!({"effect": effect, "index": 0}));
+        for _ in 0..6 {
+            step(&mut h);
+        }
+        assert!(on_one_line(&drawn(&h), "Width", "Height"), "{effect}: Width, then Height on its line");
+    }
+}
+
+/// Create Screen Print Marks shows two opposite positions on each line, and each line starts where the others start.
+#[test]
+fn print_marks_show_opposite_positions_on_one_line() {
+    let shown = texts_at(1200.0, "Create Screen Print Marks…", "addon.color.screenMarks", &json!({}));
+    for (left, right) in
+        [("Top Left", "Top Right"), ("Bottom Left", "Bottom Right"), ("Top Center", "Bottom Center"), ("Left Center", "Right Center")]
+    {
+        assert!(beside(one(&shown, left), one(&shown, right)), "`{left}`, then `{right}` on its line");
+        assert!((one(&shown, left).left() - one(&shown, "Top Left").left()).abs() < 2.0, "`{left}` starts under Top Left");
+    }
+}
+
+/// A line of two check boxes starts in the column of the check boxes that have a line of their own.
+#[test]
+fn a_line_of_check_boxes_starts_in_their_column() {
+    let ink = json!({"remove": false, "percentage": 100, "fill": true, "stroke": true});
+    let shown = texts_at(1200.0, "Overprint Black…", "edit.colors.overprintBlack", &ink);
+    let alone = one(&shown, "Remove");
+    let pair = all(&shown, "Fill").into_iter().find(|fill| all(&shown, "Stroke").into_iter().any(|stroke| beside(*fill, stroke)));
+    let fill = pair.expect("Fill, then Stroke on its line");
+    assert!((fill.left() - alone.left()).abs() < 2.0, "Fill starts under Remove: {fill:?}, {alone:?}");
 }
 
 /// Drop Shadow's color row stands under the Color choice, before Darkness, and the Darkness row under Darkness.
