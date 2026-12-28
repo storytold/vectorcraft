@@ -4,8 +4,8 @@
 use serde_json::{Value, json};
 use vectorcraft_tools::{PointerEvent, PointerKind};
 
-use crate::cmd::lengths_measured;
 use crate::cmd::select::OBJECTS_WALKS;
+use crate::cmd::{lengths_measured, path_metrics_measured};
 use crate::*;
 
 include!("support/pathlength.rs");
@@ -52,6 +52,68 @@ fn the_length_is_measured_once_for_each_document_and_selection() {
     assert_eq!(lengths_measured() - before, 3, "a picked segment alone is a new selection");
     assert_eq!(s.selection_path_length(), refused);
     assert_eq!(lengths_measured() - before, 3, "the refusal is kept");
+}
+
+/// The metrics of the selected paths are what `document.info` gives for them, and they are measured once for a document
+/// version and selection.
+#[test]
+fn the_path_metrics_match_document_info_and_are_measured_once() {
+    let mut s = session();
+    assert_eq!(Session::new().selection_path_metrics(), None);
+    let (a, b) = (rect(&mut s, 0.0, 0.0, 10.0, 10.0), rect(&mut s, 2.0, 2.0, 6.0, 6.0));
+    let line = id_of(&s.execute("shape.line", &json!({"x1": 0, "y1": 50, "x2": 30, "y2": 50})).unwrap());
+    let other = rect(&mut s, 50.0, 0.0, 5.0, 5.0);
+    select(&mut s, &[a, b]);
+    let ring = id_of(&s.execute("object.compoundPath.make", &json!({})).unwrap());
+    select(&mut s, &[other, line]);
+    let group = id_of(&s.execute("object.group", &json!({})).unwrap());
+    // (the selection, its paths, their length, their area): a member selected with its group or compound path counts once.
+    for (ids, paths, length, area) in [
+        (vec![], 0, 0.0, 0.0),
+        (vec![line], 1, 30.0, 0.0),
+        (vec![ring, a], 3, 64.0, 64.0),
+        (vec![a], 1, 40.0, 100.0),
+        (vec![ring, group, other], 5, 114.0, 89.0),
+    ] {
+        select(&mut s, &ids);
+        let (before, _) = path_metrics_measured();
+        let got = s.selection_path_metrics().unwrap();
+        assert_eq!(s.selection_path_metrics(), Some(got));
+        assert_eq!(path_metrics_measured().0 - before, 1, "{ids:?}");
+        assert_eq!((got.paths, got.unmeasured), (paths, 0), "{ids:?}");
+        assert!((got.length - length).abs() < 1e-6 && (got.area - area).abs() < 1e-6, "{ids:?}: {got:?}");
+        let info = s.execute("document.info", &json!({"selectionOnly": true})).unwrap();
+        assert_eq!((info["pathLength"].as_f64(), info["pathArea"].as_f64()), (Some(got.length), Some(got.area)), "{ids:?}");
+    }
+    select(&mut s, &[other]);
+    assert_eq!(s.selection_path_metrics().map(|m| m.area), Some(25.0));
+    s.execute("object.scale", &json!({"sx": 200, "sy": 200})).unwrap();
+    let scaled = s.selection_path_metrics().unwrap();
+    assert!((scaled.area - 100.0).abs() < 1e-6, "an edit is measured again: {scaled:?}");
+}
+
+/// After an edit, only the areas of the shapes it changed are measured again: none for a move, and one when one of
+/// several selected paths changes.
+#[test]
+fn an_edit_measures_only_the_areas_it_changes() {
+    let mut s = session();
+    let (a, b) = (rect(&mut s, 10.0, 10.0, 10.0, 10.0), rect(&mut s, 40.0, 10.0, 20.0, 20.0));
+    select(&mut s, &[a, b]);
+    // (the command, its params, the areas measured after it, the total area)
+    for (command, params, measured, area) in [
+        ("object.move", json!({"dx": 33.3, "dy": -7.1}), 0, 500.0),
+        ("object.scale", json!({"ids": [b.0], "sx": 200, "sy": 100}), 1, 900.0),
+        ("object.scale", json!({"sx": 50, "sy": 50}), 2, 225.0),
+    ] {
+        s.selection_path_metrics().unwrap();
+        s.execute(command, &params).unwrap();
+        // `ids` selects the objects it names.
+        select(&mut s, &[a, b]);
+        let (_, before) = path_metrics_measured();
+        let got = s.selection_path_metrics().unwrap();
+        assert_eq!(path_metrics_measured().1 - before, measured, "{command} {params}");
+        assert!((got.area - area).abs() < 1e-6, "{command} {params}: {got:?}");
+    }
 }
 
 /// Putting the shown picks back takes one selection change and the same walks over the selected objects for 2 paths and

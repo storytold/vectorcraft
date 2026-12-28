@@ -381,6 +381,38 @@ mod tests {
         assert!((area(&mut s) - 125.0).abs() < 1e-6);
     }
 
+    /// A closed path whose area cannot be measured is counted in `pathAreaUnmeasured` and in a row of its own, and the
+    /// area of the other paths stays.
+    #[test]
+    fn info_counts_the_paths_whose_area_is_not_measured() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 100, "height": 100, "units": "Points"})).unwrap();
+        let measured = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap();
+        let refused = s.execute("shape.rectangle", &json!({"x": 30, "y": 30, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap();
+        // Coordinates this large leave the area no precision.
+        let far = 1e14;
+        let corners = [(0.0, 0.0), (far, 0.0), (far, far)].map(|(x, y)| craft_geom::Point::new(x, y));
+        let outline = craft_geom::PathData::single(craft_geom::SubPath::polyline(&corners, true));
+        let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let NodeKind::Path { path, .. } = &mut d.node_mut(NodeId(refused)).unwrap().kind else { panic!("not a path") };
+        *path = outline;
+        // (the selection, the area, the paths left out, the labels of the rows about the area)
+        for (ids, area, unmeasured, labels) in [
+            (json!([measured]), 100.0, 0, json!(["Path Area"])),
+            (json!([refused]), 0.0, 1, json!(["Path Areas Not Measured"])),
+            (json!([measured, refused]), 100.0, 1, json!(["Path Area", "Path Areas Not Measured"])),
+        ] {
+            s.execute("select.set", &json!({"ids": ids})).unwrap();
+            let info = s.execute("document.info", &json!({"selectionOnly": true, "category": "objects"})).unwrap();
+            assert!((info["pathArea"].as_f64().unwrap() - area).abs() < 1e-6, "{ids}: {}", info["pathArea"]);
+            assert_eq!(info["pathAreaUnmeasured"], json!(unmeasured), "{ids}");
+            let rows = info["sections"][0]["rows"].as_array().unwrap();
+            let shown: Vec<&Value> = rows.iter().map(|r| &r[0]).filter(|l| l.as_str().is_some_and(|l| l.starts_with("Path Area"))).collect();
+            assert_eq!(json!(shown), labels, "{ids}");
+            assert_eq!(s.selection_path_metrics().unwrap().unmeasured, unmeasured, "{ids}");
+        }
+    }
+
     /// Document Info › Brushes lists the brushes the art's strokes use, each once with its type, and
     /// leaves out the Brushes panel's brushes no art uses (`panelBrushNames` lists those). With
     /// Selection Only it lists the brushes the selected objects' strokes use.
