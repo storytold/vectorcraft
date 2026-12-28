@@ -4288,7 +4288,7 @@ pub(super) fn read_psd(source: FileSource<'_>, reading: &Reading<'_>) -> Result<
     if reading.options.import_slices
         && let Some(canvas) = doc.artboards.first().map(|a| a.rect)
     {
-        let (slices, notes) = super::psd_slices(&file, canvas);
+        let (slices, notes) = super::psd_slices(&file, canvas)?;
         for (rect, options) in slices {
             crate::cmd::slices::add_slice(&mut doc, rect, options);
         }
@@ -4303,7 +4303,8 @@ pub(super) fn read_psd(source: FileSource<'_>, reading: &Reading<'_>) -> Result<
 /// file doesn't list is an error.
 fn layered_doc(name: &str, file: &PsdSource<'_>, reading: &Reading<'_>) -> Result<(Document, Vec<String>)> {
     let opts = reading.options;
-    let comp = super::psdcomps::chosen(file, opts.layer_comp.as_ref()).map_err(|e| bad("document.open", e))?;
+    let comp = super::psd_chosen_comp(file, opts.layer_comp.as_ref())
+        .map_err(|e| super::psd_comp_cancelled(&e).unwrap_or_else(|| bad("document.open", e)))?;
     let mut notes = Vec::new();
     let mut merged_error = None;
     if comp.is_none() {
