@@ -2470,7 +2470,9 @@ fn finish_raster_ids(out: &mut Document, n: &mut Node, masks: &mut HashMap<MaskI
         if let Some((_, finished)) = masks.get(&id) {
             mask.art = finished.clone();
         } else {
-            let source = (Arc::strong_count(&mask.art) > 1 && masks.len() < 256).then(|| Arc::downgrade(&mask.art));
+            // The result already belongs to the output graph. The map only keeps it reachable
+            // by the original mask address until every reference has been assigned.
+            let source = (Arc::strong_count(&mask.art) > 1).then(|| Arc::downgrade(&mask.art));
             finish_raster_ids(out, Arc::make_mut(&mut mask.art), masks, false);
             if let Some(source) = source {
                 masks.insert(id, (source, mask.art.clone()));
@@ -2519,6 +2521,43 @@ pub(super) fn export_pdf_noting(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn finishing_clipping_parts_keeps_nested_masks_shared() {
+        use std::sync::Arc;
+        use vectorcraft_doc::{Document, Node, NodeId, OpacityMask};
+
+        let make_pair = |id, mask: Arc<Node>| {
+            let masked = |id| {
+                let mut node = Node::group(NodeId(id), vec![]);
+                node.extras_mut().mask = Some(Box::new(OpacityMask { art: mask.clone(), clip: true, invert: false, disabled: false, linked: true }));
+                Arc::new(node)
+            };
+            Node::group(NodeId(id), vec![masked(id + 1), masked(id + 2)])
+        };
+        let inner = Arc::new(make_pair(20, Arc::new(Node::group(NodeId(30), vec![]))));
+        let mut parts: Vec<_> = (0..257)
+            .map(|i| {
+                let id = 100 + i * 4;
+                Arc::new(make_pair(id, Arc::new(Node::group(NodeId(id + 3), vec![]))))
+            })
+            .collect();
+        parts.push(Arc::new(make_pair(10, inner)));
+        let mut layer = Node::group(NodeId(1), parts);
+        let mut doc = Document::new(100.0, 100.0);
+        super::finish_raster_ids(&mut doc, &mut layer, &mut Default::default(), false);
+
+        fn shared_children(node: &Node) -> &Arc<Node> {
+            let [a, b] = node.children().expect("two painted parts").as_slice() else { panic!("fixture must have two parts") };
+            let a = &a.extras().mask.as_ref().unwrap().art;
+            let b = &b.extras().mask.as_ref().unwrap().art;
+            assert!(Arc::ptr_eq(a, b));
+            a
+        }
+        let last_pair = layer.children().unwrap().last().unwrap();
+        let inner = shared_children(last_pair);
+        assert_eq!(shared_children(inner).id, NodeId(30));
+    }
+
     use serde_json::json;
     use vectorcraft_doc::NodeKind;
 

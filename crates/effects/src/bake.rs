@@ -3781,9 +3781,20 @@ fn fresh_ids_in(
 /// Does `n`, or anything in it or in the masks in it, carry the mark of the art of an object's own
 /// effects ([`vectorcraft_doc::NodeExtras::drawn_object`])?
 fn holds_drawn_object(n: &Node) -> bool {
-    let mut any = false;
-    vectorcraft_doc::swatches::walk_with_masks(n, &mut |c| any |= c.extras().drawn_object);
-    any
+    let mut pending = vec![n];
+    let mut seen = HashSet::new();
+    while let Some(node) = pending.pop() {
+        if node.extras().drawn_object {
+            return true;
+        }
+        if let Some(mask) = &node.extras().mask
+            && seen.insert(Arc::as_ptr(&mask.art))
+        {
+            pending.push(&mask.art);
+        }
+        pending.extend(node.children().into_iter().flatten().map(Arc::as_ref));
+    }
+    false
 }
 
 /// Give the pieces of each object in mask art `n` that its own effects drew
