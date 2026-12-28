@@ -1206,6 +1206,17 @@ fn an_exported_svg_drop_shadow_is_svg_1_1_and_draws_as_the_canvas_does() {
 }
 
 #[test]
+fn a_group_filter_paints_at_full_opacity_over_its_translucent_child() {
+    let source = svg(r##"<defs><filter id="f"><feFlood flood-color="#0040ff"/></filter></defs>
+        <g filter="url(#f)"><rect x="40" y="20" width="60" height="50" opacity="0.5"/></g>"##);
+    let (doc, warnings) = import_with_report(&source).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let actual = render_artboard(&doc).over_white(65, 45);
+    let expected = resvg_render(&source, 200, 120).over_white(65, 45);
+    assert!(actual.iter().zip(expected).all(|(a, b)| a.abs_diff(b) < 8), "{actual:?} != {expected:?}");
+}
+
+#[test]
 fn symbols_and_effects_export_import_export_is_stable() {
     // A doc with a symbol instance carrying a shadow: export → import → export is stable.
     let mut d = Document::new(200.0, 120.0);

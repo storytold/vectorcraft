@@ -729,13 +729,13 @@ impl Importer {
                 return None;
             }
             // An id-less wrapper around a single object (usvg adds these for opacity/transform on
-            // shapes): fold its opacity, blend and effects into the object (unless the object
-            // blends or masks before the effects, or the wrapper limits what it blends with). A text
+            // shapes): fold its opacity, blend and effects into the object unless the object fades,
+            // blends or masks before the effects, or the wrapper limits what it blends with. A text
             // takes its own mask too.
             if (is_text || id.is_empty() && mask.is_none() && !self.stays_a_group(g, children.iter().any(|c| !c.visible)))
                 && children.len() == 1
                 && (g.blend_mode() == usvg::BlendMode::Normal && !limits || children[0].blend == BlendMode::Normal)
-                && (effects.is_empty() || children[0].blend == BlendMode::Normal && children[0].extras().mask.is_none())
+                && (effects.is_empty() || children[0].opacity == 1.0 && children[0].blend == BlendMode::Normal && children[0].extras().mask.is_none())
                 && let Some(only) = children.pop()
             {
                 let mut c = Arc::unwrap_or_clone(only);
