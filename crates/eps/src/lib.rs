@@ -66,7 +66,7 @@ pub use print::{DataFormat, DeviceInk, PrintFonts, PrintJob, PrintPage, print, p
 /// The reader's function, without its module of the same name.
 pub use vectorcraft_eps_read::import::import;
 pub use vectorcraft_eps_read::{
-    AiLayers, DOS_HEADER, DOS_MAGIC, EpsFile,Imported, LINKED_PAGE_PICTURES, LINKED_PLACEHOLDERS, LINKED_PREVIEWS, NameEncoding, POSTSCRIPT_ERRORS,
+    AiLayers, DOS_HEADER, DOS_MAGIC, EpsFile, Imported, LINKED_PAGE_PICTURES, LINKED_PLACEHOLDERS, LINKED_PREVIEWS, NameEncoding, POSTSCRIPT_ERRORS,
     PageFonts, Raster, ReadError, STYLES_UNREAD, Sections, ai_alone, ai_alone_decoded, ai_alone_decoded_with_fonts, ai_alone_on_page,
     ai_alone_on_page_decoded, ai_alone_with, ai_layers_alone, ai_layers_alone_decoded, ai_layers_alone_decoded_with_fonts, ai_named_artboard,
     ai_opened_artboard, ai_opened_artboard_decoded, dcs, decode_ai_private, family_style, has_editable_eps_data, has_native, import_ai, import_file,
