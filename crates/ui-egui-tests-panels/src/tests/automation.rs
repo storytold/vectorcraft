@@ -15,6 +15,8 @@ use craft::automation::{ControlRequest, Reply};
 use super::picks::{answer_dialog, open_dialogs};
 use crate::{Services, VectorcraftApp};
 
+mod path_roots;
+
 include!("../../../ui-egui/src/tests/support/tests/automation.rs");
 
 /// The fields of the top dialog in a `ui.inspect` result's `dialogs` (the top one last).

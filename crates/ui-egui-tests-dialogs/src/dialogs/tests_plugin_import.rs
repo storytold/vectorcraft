@@ -4,9 +4,14 @@
 //! its own and removes them: plug-ins are process-wide, and an importer left installed would show
 //! in other tests' Open dialog.
 
+use std::sync::mpsc::Sender;
+
+use craft::automation::ControlRequest;
 use serde_json::json;
 use vectorcraft_engine::Session;
+use vectorcraft_engine::file_access::AutomationRoots;
 use vectorcraft_plugins::wat::{self as tpl, Given};
+use vectorcraft_ui_egui::testing::steps::AppSteps;
 
 use super::tests_export::{cancel, fields, frame, kind, set, try_confirm};
 use super::*;
@@ -19,6 +24,16 @@ include!("../../../ui-egui/src/tests/support/dialogs/tests_plugin_import.rs");
 /// The extensions of the filter named `name` in the last request `requests` holds.
 fn filter_exts(requests: &[craft::host::PickRequest], name: &str) -> Option<Vec<String>> {
     requests.last()?.filters.iter().find(|f| f.name == name).map(|f| f.extensions.clone())
+}
+
+/// Opens `path` with the test importer through the control channel.
+fn open_with(app: &mut VectorcraftApp, tx: &Sender<ControlRequest>, path: &str) -> serde_json::Value {
+    let ctx = app.ui_ctx().clone().unwrap();
+    let params = json!({"command": "file.openWith", "params": {"importer": "plugin.test.ui.svgreader", "path": path}});
+    let (req, reply) = ControlRequest::new("engine.execute", params);
+    tx.send(req).unwrap();
+    app.run_control(&ctx);
+    reply.try_recv().unwrap()
 }
 
 /// Open With lists an importer by name; it opens an `.svg` with the importer, where File › Open
@@ -51,6 +66,17 @@ fn open_with_lists_importers_and_opens_a_file_with_one() {
     let r = control(&mut app, json!({"path": svg, "importer": "plugin.test.ui.svgreader"}));
     assert_eq!(r["result"]["format"], "plugin.test.ui.svgreader", "{r}");
     assert_eq!(app.session.documents().len(), 3);
+
+    // With a read root, the importer opens a file in it and none beside it.
+    let root = dir.join("root");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::copy(&svg, root.join("a.svg")).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut confined = self::app().with_control(rx).with_automation_roots(AutomationRoots::new(&[&root], &[]).unwrap());
+    let r = open_with(&mut confined, &tx, &svg);
+    assert!(r["error"].as_str().is_some_and(|e| e.contains("outside the read root")), "{r}");
+    let r = open_with(&mut confined, &tx, &root.join("a.svg").to_string_lossy());
+    assert_eq!(r["result"]["format"], "plugin.test.ui.svgreader", "{r}");
 
     // An importer is not a filter: Object › Plug-ins' command says where it is.
     let e = app.run("plugin.dialog", json!({"id": "test.ui.svgreader"})).unwrap_err();
