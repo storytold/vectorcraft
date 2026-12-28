@@ -21748,8 +21748,8 @@ margin.
 {"name":"run_command","arguments":{"command":"file.place","params":{"path":"/tmp/notes.txt","text":{"removeLineReturns":true,"removeParagraphReturns":true}}}}
 ```
 
-A text, RTF or Word file, placed or opened with `document.open`, can be as long as the free memory allows. A `.docx`
-package that requires ZIP64 records, such as one over 4 GiB, is refused. The limits on text, paragraphs, runs of one
+A text, RTF or Word file, placed or opened with `document.open`, can be as long as the free memory allows. This
+includes a `.docx` package with ZIP64 records, such as one over 4 GiB or with more than 65,535 files. The limits on text, paragraphs, runs of one
 formatting, list markers and automatic numbers given below are for each 4 MiB of the file, begun or whole, and so are
 those of a `.doc` file's streams and records. For a `.docx` document, the text limits are for each 4 MiB of its XML
 parts unpacked, the file and picture limits are for each 4 MiB of the package, and the unpacked part sizes are for
