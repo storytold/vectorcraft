@@ -1321,7 +1321,9 @@ page's path with HTML output. Slice images go to the images folder beside that p
 Setting `path` first saves without a panel. In a Flatpak sandbox, when the save panel grants access to one file and the
 export needs to write other files, a folder panel follows if the platform provides one, and otherwise the app refuses
 the save and gives the reason. In the selected folder, the page or image uses the file name chosen in the save panel, and
-slice images keep their own names in the images folder. Canceling the folder panel writes nothing. On the web, it
+slice images go to the images folder (`outputSettings.imagesFolder`, `images` by default; when empty, the selected folder
+itself). They keep their own names there unless `outputSettings.fileName` gives a pattern, and `outputSettings.sliceName`
+gives one for slices without a name of their own. Canceling the folder panel writes nothing. On the web, it
 ignores `path` and downloads the files under the export's own names. After
 `ui.dialog.set {field: "choice", value: "done"}`, `ui.dialog.confirm` is Done: it remembers the settings and closes. `file.saveForWeb` with settings saves without the dialog. Saves from the
 dialog and `file.saveForWeb` with settings scale proportionally from `width`, or from `height` when `width` is absent.
