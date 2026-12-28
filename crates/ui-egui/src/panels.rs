@@ -70,6 +70,7 @@ pub mod transform;
 pub mod transparency;
 pub mod variables;
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
@@ -1480,13 +1481,19 @@ impl<'a> ProxyInputs<'a> {
 }
 
 /// The fill and the stroke that the Default Fill and Stroke glyph shows, the fill in front as in the wells: the solid
-/// colors, or None, of the current document's Default Graphic Style. With no document open or no such style in it, the
-/// glyph shows a white fill and a black stroke. A gradient or a pattern has no single color, so white stands for such a
-/// fill and black for such a stroke.
+/// colors, or None, of the current document's Default Graphic Style, or the white and black of its color mode in a
+/// document without that style. With no document open the glyph shows a white fill and a black stroke. A gradient or a
+/// pattern has no single color, so white stands for such a fill and black for such a stroke.
 fn profile_default_colors(app: &VectorcraftApp) -> [Option<Srgba>; 2] {
+    use vectorcraft_doc::appearance::Appearance;
+
     let (white, black) = (Some(Srgba::WHITE), Some(Srgba::BLACK));
-    let Some(style) = app.session.active().and_then(|st| st.doc.graphic_style(vectorcraft_doc::DEFAULT_GRAPHIC_STYLE)) else {
+    let Some(st) = app.session.active() else {
         return [white, black];
+    };
+    let appearance = match st.doc.graphic_style(vectorcraft_doc::DEFAULT_GRAPHIC_STYLE) {
+        Some(style) => Cow::Borrowed(&style.appearance),
+        None => Cow::Owned(Appearance::default_art_for_mode(st.doc.color_mode)),
     };
     let cmyk = crate::panels::color::cmyk_document(app);
     let color = |paint: Option<&Paint>, standard| match paint {
@@ -1494,7 +1501,7 @@ fn profile_default_colors(app: &VectorcraftApp) -> [Option<Srgba>; 2] {
         Some(Paint::Solid { color, .. }) => Some(srgba(&crate::panels::color::printable_color(cmyk, *color))),
         _ => standard,
     };
-    let (fill, stroke) = (style.appearance.fill(), style.appearance.stroke());
+    let (fill, stroke) = (appearance.fill(), appearance.stroke());
     [color(fill.map(|fill| &fill.paint), white), color(stroke.map(|stroke| &stroke.paint), black)]
 }
 
@@ -2314,11 +2321,25 @@ mod tests {
         app.run("graphicStyle.redefine", json!({"name": vectorcraft_doc::DEFAULT_GRAPHIC_STYLE})).unwrap();
         let green = Some(srgba(&Color::from_hex("#00ff00").unwrap()));
         assert_eq!(profile_default_colors(&app), [standard[0], green], "white stands for a gradient fill beside the style's stroke");
-        std::sync::Arc::make_mut(&mut app.session.active_mut().unwrap().doc).graphic_styles.clear();
-        assert_eq!(profile_default_colors(&app), standard, "a document without the style");
-        app.run("paint.default", json!({})).unwrap();
-        let (fill, stroke) = current_paints(&app);
-        assert_eq!([fill, stroke].map(|paint| paint.color().map(|color| srgba(&color))), standard, "a click sets what the glyph shows");
+        app.run("paint.setFill", json!({"color": "#00ff00"})).unwrap();
+        app.run("paint.setStroke", json!({"gradient": {"stops": stops}})).unwrap();
+        app.run("graphicStyle.redefine", json!({"name": vectorcraft_doc::DEFAULT_GRAPHIC_STYLE})).unwrap();
+        assert_eq!(profile_default_colors(&app), [green, standard[1]], "black stands for a gradient stroke beside the style's fill");
+    }
+
+    /// In a document without a Default Graphic Style the glyph shows the paints that Default Fill and Stroke sets there,
+    /// which are the white and black of the document's color mode.
+    #[test]
+    fn the_default_glyph_shows_what_a_click_sets_in_a_document_without_the_default_style() {
+        for mode in ["rgb", "cmyk"] {
+            let mut app = crate::VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+            app.run("file.new", json!({"width": 200, "height": 200, "colorMode": mode})).unwrap();
+            Arc::make_mut(&mut app.session.active_mut().unwrap().doc).graphic_styles.clear();
+            app.run("paint.default", json!({})).unwrap();
+            let (fill, stroke) = current_paints(&app);
+            let shown = |paint: &Paint| paint.color().map(|color| srgba(&color::printable_color(mode == "cmyk", color)));
+            assert_eq!(profile_default_colors(&app), [shown(&fill), shown(&stroke)], "{mode}");
+        }
     }
 
     /// The Default Fill and Stroke buttons of the Fill/Stroke proxy and of the Color panel draw the fill that a click
