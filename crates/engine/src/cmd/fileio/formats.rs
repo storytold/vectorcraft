@@ -593,7 +593,7 @@ pub const FORMATS: &[Format] = &[
         write: true,
         raster: false,
         options: eps::OPTIONS,
-        reader: Reader::WholeFile,
+        reader: Reader::Source(eps::read),
     },
     Format {
         id: "emf",
@@ -658,7 +658,7 @@ pub const FORMATS: &[Format] = &[
     // written.
     reader("psb", "PSB", &["psb"], "image/x-psb", true, Reader::Source(super::load::read_psd)),
     // PostScript programs, read as EPS files are; Print to PostScript writes them, exports don't.
-    reader("ps", "PostScript", &["ps"], "application/postscript", false, Reader::WholeFile),
+    reader("ps", "PostScript", &["ps"], "application/postscript", false, Reader::Source(eps::read)),
     // ZSoft PCX images, read by `pcxread` and stored as PNG; exports don't write them.
     reader("pcx", "PCX", &["pcx"], "image/x-pcx", true, Reader::Source(in_order::read)),
     // Pixar picture files, read by `pxrread` and stored as PNG; exports don't write them.

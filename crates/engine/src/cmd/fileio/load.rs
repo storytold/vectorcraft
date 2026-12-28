@@ -1690,9 +1690,16 @@ fn recognized<'a>(name: &str, file: FileSource<'a>) -> Result<(Option<&'static F
 /// the bytes tell the format. A name alone doesn't: the signature of a zipped drawing is at its end.
 /// It does for a Targa file, which has no signature, when the header is one of a Targa file.
 pub(super) fn read_in_parts(name: &str, head: &[u8]) -> Option<&'static Format> {
-    let named = detect(name, head).filter(|format| format.reader.takes_parts() && !may_be_jpeg_ls(name, head))?;
-    let told = detect("", head).map_or_else(|| named.id == "tga" && super::tgaread::is_targa(head), |format| format.reader.takes_parts());
+    let takes_parts = |format: &Format| reader_of(format, head).takes_parts();
+    let named = detect(name, head).filter(|format| takes_parts(format) && !may_be_jpeg_ls(name, head))?;
+    let told = detect("", head).map_or_else(|| named.id == "tga" && super::tgaread::is_targa(head), takes_parts);
     told.then_some(named)
+}
+
+/// The reader of a `format` file that starts with `head`: that of EPS files for PostScript, which a
+/// `.ai` or `.ait` file can be too, else the one that the format names.
+fn reader_of(format: &Format, head: &[u8]) -> Reader {
+    if vectorcraft_pdf::is_postscript(head) { Reader::Source(super::eps::read) } else { format.reader }
 }
 
 /// Whether the file `name`, which starts with `head`, could still turn out to be JPEG-LS, which only an
@@ -1760,6 +1767,7 @@ fn load_through(
     let mut converted = false;
     let mut preview_only = false;
     let mut eps_preview = false;
+    let mut native_editable_eps = false;
     let mut icc_left_out = false;
     let mut editing_data = false;
     let mut visual_mismatch = false;
@@ -1775,36 +1783,23 @@ fn load_through(
     let (mut doc, mut warnings, restored) = match format.id {
         // The formats after this one are read from `bytes`, the whole file ([`Reader::WholeFile`]),
         // except the raster images that [`Reader::Image`] reads.
-        _ if let Reader::Source(read) = format.reader => {
+        _ if let Reader::Source(read) = reader_of(format, bytes) => {
             let [left_out, unread] = [false; 2].map(std::cell::Cell::new);
             let reading = Reading { name, options: opts, through, icc_left_out: &left_out, stores_rgb: &stores_rgb, layers_unread: &unread };
             let result = read_source(format, read, source, &reading, &raster_inks);
             source.finish()?;
             (icc_left_out, layers_unread) = (left_out.get(), unread.get());
-            let (other, reader::Read { doc, warnings, native, restored, inks: noted, svg }) = result?;
+            let (other, reader::Read { doc, warnings, native, restored, inks: noted, svg, eps }) = result?;
             format = other.unwrap_or(format);
             inks = noted;
             if let Some(native) = native {
                 (native_pdf_compatible, native_has_preview, converted) = (Some(native.pdf_compatible), native.has_preview, native.old);
             }
             (svg_physical_size, svg_placeholders) = (svg.physical_size, svg.placeholders);
-            (doc, warnings, restored)
-        }
-        // EPS, .ps and PostScript .ai: the document our EPS files carry, else the PostScript read.
-        _ if matches!(format.id, "eps" | "ps") || vectorcraft_pdf::is_postscript(bytes) => {
-            // A DCS file's plates print from its file: it is only placed linked.
-            if crate::cmd::place::dcs::is_dcs(bytes) {
-                return Err(err(format!("can't open `{}`: {}", file_name(name), crate::cmd::place::dcs::LINK_ONLY)));
+            if let Some(eps) = eps {
+                (eps_preview, native_editable_eps) = (eps.preview, eps.editable && format.id == "eps");
             }
-            let editing = vectorcraft_eps::has_native(bytes).then_some((true, || vectorcraft_eps::native(bytes)));
-            // A `.ai` keeps the artboard its header gives; an EPS comes in on its page.
-            let import = if matches!(format.id, "ai" | "ait") { vectorcraft_eps::import_ai } else { vectorcraft_eps::import_names };
-            restore_or_import(editing, || {
-                let read = || import(bytes, opts.editing_data, opts.trust_editing_data, opts.legacy_names);
-                let r = importing_drawing(&mut inks, through, read).map_err(|e| err(format!("can't open `{}`: {e}", file_name(name))))?;
-                eps_preview = r.preview;
-                Ok((r.document, r.warnings))
-            })?
+            (doc, warnings, restored)
         }
         "pdf" | "ai" | "ait" => {
             // The file is read and checked once, for the document it carries, its pages, the
@@ -2146,7 +2141,6 @@ fn load_through(
     // Generated art that can't be drawn again keeps its art; opening runs no plug-in.
     warnings.extend(crate::cmd::plugin_generated::open_notes(&doc));
     warnings.extend(crate::cmd::compositefonts::installed_names_note(&doc));
-    let native_editable_eps = format.id == "eps" && restored && vectorcraft_eps::has_editable_eps_data(bytes);
     let image_profile = image_profile(&doc, format, source, stores_rgb.get())?;
     Ok(Loaded {
         visual_mismatch,

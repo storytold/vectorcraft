@@ -87,12 +87,14 @@ pub struct Read {
     pub(crate) inks: Option<InkSource>,
     /// What an SVG says about itself. The default for a file of another format.
     pub(crate) svg: Svg,
+    /// What an EPS or PostScript file says about itself.
+    pub eps: Option<Eps>,
 }
 
 impl Read {
     /// `doc` as read from its file, with `warnings`, and nothing else to say about the file.
     pub(super) fn of(doc: Document, warnings: Vec<String>) -> Self {
-        Self { doc, warnings, native: None, restored: false, inks: None, svg: Svg::default() }
+        Self { doc, warnings, native: None, restored: false, inks: None, svg: Svg::default(), eps: None }
     }
 }
 
@@ -103,6 +105,15 @@ pub(crate) struct Svg {
     pub(super) physical_size: bool,
     /// The placeholders for linked images that weren't read.
     pub(super) placeholders: Vec<vectorcraft_svg::LinkPlaceholder>,
+}
+
+/// What an EPS or PostScript file says about itself.
+#[derive(Clone, Copy, Debug)]
+pub struct Eps {
+    /// The document shows the file's preview: its PostScript couldn't be read.
+    pub preview: bool,
+    /// The file carries an editing copy for other apps. Set only when the native document was restored.
+    pub editable: bool,
 }
 
 /// What a native file says about itself.

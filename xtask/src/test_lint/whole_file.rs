@@ -36,8 +36,8 @@ const VARIANT: &str = "WholeFile";
 /// The formats that may be handed their whole file. Take a format off when its reader takes the shared
 /// source; add none.
 const WHOLE: &[&str] = &[
-    "affinity", "ai", "ait", "cdr", "cdt", "cgm", "cmx", "doc", "docx", "dwg", "dwt", "dxf", "emf", "eps", "hpgl", "pcraft", "pdf", "pict", "ps",
-    "rtf", "txt", "wmf",
+    "affinity", "ai", "ait", "cdr", "cdt", "cgm", "cmx", "doc", "docx", "dwg", "dwt", "dxf", "emf", "hpgl", "pcraft", "pdf", "pict", "rtf", "txt",
+    "wmf",
 ];
 
 /// The code that opens and places files: its files, and those whose paths start so.

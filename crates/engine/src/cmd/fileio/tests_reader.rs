@@ -474,6 +474,69 @@ fn a_picture_that_looks_like_a_freehand_drawing_opens_from_disk() {
     assert_eq!(serde_json::to_value(&opened.doc).unwrap(), serde_json::to_value(&memory.doc).unwrap());
 }
 
+/// Loads the file `name` that holds `bytes` from disk, where it stays, and from memory, and returns the
+/// first after a check that both give the same document and notes.
+fn loaded_in_parts(name: &str, bytes: &[u8]) -> Loaded {
+    let dir = TempDir::new("reader-parts");
+    let path = dir.join(name);
+    std::fs::write(&path, bytes).unwrap();
+    let name = path.to_string_lossy();
+    let file = OpenFile::open(&path).unwrap();
+    let read = load_source_with(&name, reader::Source::File(&file), &LoadOptions::default()).unwrap();
+    assert!(!file.is_held_whole(), "{name}");
+    let memory = load_with(&name, bytes, &LoadOptions::default()).unwrap();
+    assert_eq!(serde_json::to_value(&read.doc).unwrap(), serde_json::to_value(&memory.doc).unwrap(), "{name}");
+    assert_eq!((&read.warnings, read.restored, read.eps_preview), (&memory.warnings, memory.restored, memory.eps_preview), "{name}");
+    read
+}
+
+#[test]
+fn a_postscript_file_opens_from_disk_without_being_read_whole() {
+    let program = b"%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 100 100\n%%EndComments\n10 10 30 30 rectfill\nshowpage\n%%EOF\n";
+    for (name, id) in [("art.eps", "eps"), ("art.ps", "ps"), ("art.ai", "ai"), ("art.ait", "ait"), ("renamed.svg", "eps")] {
+        assert!(opens_in_parts(name, program, &Value::Null), "{name}");
+        let read = loaded_in_parts(name, program);
+        assert_eq!((read.format.id, read.restored), (id, false));
+        assert_eq!(read.doc.layers[0].children().unwrap().len(), 1, "{name}");
+    }
+}
+
+/// An EPS file we wrote opens as the document it carries, and keeps its editing copy when saved.
+#[test]
+fn our_eps_file_on_disk_opens_as_the_document_it_carries() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 180, "height": 120})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 80, "height": 60})).unwrap();
+    let dir = TempDir::new("reader-eps");
+    for editable in [false, true] {
+        let path = dir.join("art.eps").to_string_lossy().into_owned();
+        s.execute("document.export", &json!({"path": path, "format": "eps", "editableEps": editable})).unwrap();
+        let read = loaded_in_parts("art.eps", &std::fs::read(&path).unwrap());
+        assert!(read.restored && !read.eps_preview);
+        assert_eq!(read.native_editable_eps, editable);
+        assert_eq!(read.doc.node_count(), s.doc().unwrap().doc.node_count());
+        assert_eq!(read_whole(&mut Session::new(), "document.open", json!({"path": path})), [""; 0]);
+    }
+}
+
+/// A DCS file is only placed linked, and a file that isn't PostScript after its header says so.
+#[test]
+fn an_eps_file_on_disk_that_can_t_open_says_why() {
+    let dir = TempDir::new("reader-refused");
+    let plates = b"%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 9 9\n%%CyanPlate: art.C\n%%EndComments\n0 0 9 9 rectfill\n".to_vec();
+    let mut outside = vec![0xC5, 0xD0, 0xD3, 0xC6];
+    outside.extend([0xFF; 26]);
+    for (bytes, why) in [(plates, crate::cmd::place::dcs::LINK_ONLY), (outside, "the file's preview header points outside the file")] {
+        let path = dir.join("art.eps");
+        std::fs::write(&path, &bytes).unwrap();
+        let file = OpenFile::open(&path).unwrap();
+        for source in [reader::Source::File(&file), reader::Source::Borrowed(&bytes)] {
+            let refused = load_source_with("art.eps", source, &LoadOptions::default()).err().unwrap().to_string();
+            assert!(refused.contains("can't open `art.eps`") && refused.contains(why), "{refused}");
+        }
+    }
+}
+
 /// A file that changes or goes while it is read opens nothing, and says why.
 #[test]
 fn a_file_that_changes_while_it_opens_opens_no_document() {
