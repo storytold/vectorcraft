@@ -294,12 +294,27 @@ mod tests {
         }
     }
 
-    /// A move has its distance after its name, in the submenu and in Edit › Replay. Both follow the document's unit and
-    /// the arrow keys' step without a change of the list.
+    /// Both Edit menu labels show move distances. They follow the unit, nudge preferences, and number format
+    /// while recording is paused.
     #[test]
     fn a_move_shows_its_distance_in_the_documents_unit() {
+        use craft::host::{AppInfo, Host};
+        use craft::i18n::{Digits, I18n, Region};
+        use craft::ui::runtime::frame::{FrameInput, set_input};
+        use std::sync::Arc;
+
         let (app, ctx) = recording_app();
         let mut app = crate::testing::windowed_in(app, &ctx);
+        let (i18n, _) = I18n::from_owned([], &[]);
+        let i18n = Arc::new(i18n);
+        let host = Arc::new(Host::builder(AppInfo { id: "test", name: "Test", version: "0" }).i18n(Arc::clone(&i18n)).build());
+        let set_region = |tag: &str| {
+            i18n.set_region(&Region::from_tag(tag), Digits::Latin);
+            let root = crate::app::root_env(&Default::default(), 1.0, None);
+            set_input(&ctx, FrameInput::new(root).host(Arc::clone(&host)));
+            let _ = ctx.run_ui(egui::RawInput::default(), |_| {});
+        };
+        set_region("en-US");
         rectangle(&mut app, 10);
         run(&mut app, "object.move", json!({ "dx": 72, "dy": 0 }));
         run(&mut app, "object.nudge", json!({ "dx": 0, "dy": -1 }));
@@ -311,6 +326,12 @@ mod tests {
         run(&mut app, "document.setUnits", json!({ "units": "in" }));
         assert_eq!(listed(&mut app, &ctx), ["Rectangle", "Move X +1 in", "Nudge Y -0.5 in"]);
         assert_eq!(replay_row(&mut app, &ctx).0, "Replay Nudge Y -0.5 in");
+        run(&mut app, "prefs.set", json!({ "key": "constrainAngle", "value": 90 }));
+        assert_eq!(listed(&mut app, &ctx), ["Rectangle", "Move X +1 in", "Nudge X -0.5 in"]);
+        assert_eq!(replay_row(&mut app, &ctx).0, "Replay Nudge X -0.5 in");
+        set_region("de-DE");
+        assert_eq!(listed(&mut app, &ctx), ["Rectangle", "Move X +1 in", "Nudge X -0,5 in"]);
+        assert_eq!(replay_row(&mut app, &ctx).0, "Replay Nudge X -0,5 in");
     }
 
     /// A fill or stroke of none says which of the two it is, in the submenu and in Edit › Replay.

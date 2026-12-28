@@ -231,8 +231,7 @@ fn without_ellipsis(name: &str) -> &str {
 
 /// Whether `name` is one that the user gave an entry of `command`, and not the command's label.
 fn is_renamed(name: &str, command: &str) -> bool {
-    vectorcraft_engine::cmd::find_command(command)
-        .is_none_or(|spec| [spec.label, crate::i18n::t(spec.label)].iter().all(|label| without_ellipsis(label) != without_ellipsis(name)))
+    vectorcraft_engine::cmd::find_command(command).is_none_or(|spec| name != spec.label && name != crate::i18n::t(spec.label))
 }
 
 /// Every entry of the list, those inside groups included.
@@ -1885,13 +1884,19 @@ mod tests {
     }
 
     #[test]
-    fn transform_kinds_lead_and_the_command_follows_in_brackets() {
+    fn transform_kinds_lead_unless_the_entry_is_renamed() {
         let doc = Document::new(200.0, 200.0);
         let bare: Option<String> = None;
-        let row = |matrix: &[f64; 6]| entry_parts("Transform", "object.transform", &json!({ "matrix": matrix }), &doc, &bare, Lock::None, false);
-        let (name, detail) = row(&[1.0, 0.0, 0.5, 1.0, 0.0, 0.0]);
+        let parts =
+            |name: &str, matrix: &[f64; 6]| entry_parts(name, "object.transform", &json!({ "matrix": matrix }), &doc, &bare, Lock::None, false);
+        let row = |matrix: &[f64; 6]| parts("Transform", matrix);
+        let shear = [1.0, 0.0, 0.5, 1.0, 0.0, 0.0];
+        let (name, detail) = row(&shear);
         assert_eq!(name, "Shear", "an axis shear leads with its kind");
         assert!(detail.contains("Transform"), "the command follows in brackets: {detail}");
+        let (name, detail) = parts("Transform…", &shear);
+        assert_eq!(name, "Transform…");
+        assert_eq!(detail, "[Shear]");
         let (name, _) = row(&[-1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
         assert_eq!(name, "Reflect", "a mirrored scale is a reflection, not a scale");
         let (name, _) = row(&[0.0, 2.0, -2.0, 0.0, 0.0, 0.0]);

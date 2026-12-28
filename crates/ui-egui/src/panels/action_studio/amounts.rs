@@ -14,7 +14,8 @@ use crate::VectorcraftApp;
 use crate::canvas::rulers::unit_kind;
 
 /// The commands whose `dx` and `dy` are a distance on the page, in points with y down.
-const MOVES: [&str; 5] = ["object.move", "edit.duplicate", "path.moveAnchors", "path.moveHandles", "artboard.move"];
+const MOVES: [&str; 7] =
+    ["object.move", "edit.duplicate", "path.moveAnchors", "path.moveHandles", "artboard.move", "text.reshapeArea", "text.reshapePath"];
 
 /// The most decimals that an angle and a percentage show.
 const DECIMALS: usize = 2;
@@ -87,33 +88,40 @@ impl Change {
         (close(b, 0.0) || close(c, 0.0)).then_some(Change::Shear(None))
     }
 
-    /// The change that `command` makes with its recorded `params`, `None` for a command that is no transform and for
-    /// params that give no amount: a rotation to an angle, or a repeat of an earlier transform.
+    /// Returns the change that `command` makes with its recorded `params`, if they describe an amount.
     fn of(command: &str, params: &Value, prefs: &Prefs) -> Option<Change> {
-        let number = |key: &str| params.get(key).and_then(Value::as_f64);
+        let number = |key: &str, default: f64| match params.get(key) {
+            None | Some(Value::Null) => Some(default),
+            Some(value) => value.as_f64(),
+        };
         match command {
             "object.transform" => Change::of_matrix(params),
             // An entry does not say what it moved. This is the distance of art, which differs from that of ruler guides
             // while Constrain Angle is set.
             "object.nudge" => vectorcraft_engine::cmd::nudge_distance(prefs, params).ok().map(|(art, _)| Change::Move(art)),
-            "object.rotate" if params.get("absolute").and_then(Value::as_bool) != Some(true) => number("angle").map(Change::Rotate),
+            "object.rotate" if params.get("absolute").and_then(Value::as_bool) != Some(true) => number("angle", 0.0).map(Change::Rotate),
             "object.scale" => {
-                let across = number("sx")? / 100.0;
-                let factors = [across, number("sy").map_or(across, |sy| sy / 100.0)];
+                let sx = params.get("sx")?.as_f64()?;
+                let (sx, sy) = vectorcraft_engine::cmd::scale_factors(sx, number("sy", sx)?).ok()?;
+                let factors = [sx, sy];
                 let on_box = params.get("basis").and_then(Value::as_str) == Some("box");
                 Some(if on_box { Change::ScaleOnBox(factors) } else { Change::Scale(factors) })
             }
-            "object.reflect" => Some(Change::Reflect(Some(match params.get("axis") {
-                Some(Value::String(axis)) if axis == "horizontal" => 0.0,
-                Some(Value::Number(axis)) => line_angle(axis.as_f64()?),
-                _ => 90.0,
-            }))),
+            "object.reflect" => {
+                let axis = params.get("axis");
+                vectorcraft_engine::cmd::reflect_axis(axis).ok()?;
+                Some(Change::Reflect(Some(match axis {
+                    Some(Value::String(axis)) if axis == "horizontal" => 0.0,
+                    Some(Value::Number(axis)) => line_angle(axis.as_f64()?),
+                    _ => 90.0,
+                })))
+            }
             // The slant that is applied: 120° leans as -60° does.
             "object.shear" => {
-                let slant = vectorcraft_engine::cmd::shear_tangent(number("angle")?).ok()?;
+                let slant = vectorcraft_engine::cmd::shear_tangent(number("angle", 0.0)?).ok()?;
                 Some(Change::Shear(Some(slant.atan().to_degrees())))
             }
-            _ if MOVES.contains(&command) => Some(Change::Move(Vec2::new(number("dx").unwrap_or(0.0), number("dy").unwrap_or(0.0)))),
+            _ if MOVES.contains(&command) => Some(Change::Move(Vec2::new(number("dx", 0.0)?, number("dy", 0.0)?))),
             _ => None,
         }
     }
@@ -152,7 +160,8 @@ impl<'a> Amounts<'a> {
         Some(Amounts { units, unit: app.session.general_unit(), prefs: &app.session.prefs })
     }
 
-    /// How much `command` changes with `params`, `None` for a command without an amount and for a move by nothing.
+    /// Returns how much `command` changes with `params`.
+    /// Returns `None` for a command without an amount or a move that rounds to zero on both axes in the unit shown.
     pub(super) fn text(&self, command: &str, params: &Value) -> Option<String> {
         match Change::of(command, params, self.prefs)? {
             Change::Move(by) => {
@@ -237,7 +246,7 @@ mod tests {
         assert_eq!(moved(1e-7, -1e-7), None, "a move that rounds to 0 on both axes");
         let drag = json!({ "matrix": [1.0, 0.0, 0.0, 1.0, -10.0 * mm, 0.0], "copy": true });
         assert_eq!(text(&app, "object.transform", &drag).as_deref(), Some("X -10 mm"), "a drag that copies");
-        assert_eq!(text(&app, "path.moveAnchors", &json!({ "dx": mm, "dy": 0 })).as_deref(), Some("X +1 mm"));
+        assert_eq!(text(&app, "path.moveAnchors", &json!({ "dx": mm })).as_deref(), Some("X +1 mm"));
         assert_eq!(text(&app_in("pt"), "object.move", &json!({ "dx": 72, "dy": 0 })).as_deref(), Some("X +72 pt"));
     }
 
@@ -256,6 +265,8 @@ mod tests {
     #[test]
     fn a_command_and_the_matrix_it_applies_show_the_same_amount() {
         let app = app_in("pt");
+        assert_eq!(text(&app, "object.rotate", &json!({})).as_deref(), Some("0°"));
+        assert_eq!(text(&app, "object.shear", &json!({})).as_deref(), Some("0°"));
         let half = std::f64::consts::FRAC_1_SQRT_2;
         let slant = 20f64.to_radians().tan();
         for (command, params, matrix, shown) in [
@@ -294,6 +305,15 @@ mod tests {
     }
 
     #[test]
+    fn move_commands_show_both_axes() {
+        let app = app_in("pt");
+        let cases = MOVES.map(|command| (command, json!({ "dx": 3, "dy": -2 }), "X +3 pt, Y -2 pt"));
+        for (command, params, shown) in cases {
+            assert_eq!(text(&app, command, &params).as_deref(), Some(shown), "{command}");
+        }
+    }
+
+    #[test]
     fn params_without_an_amount_show_none() {
         let app = app_in("pt");
         for (command, params) in [
@@ -302,6 +322,16 @@ mod tests {
             ("object.transform", json!({ "matrix": [-2, 0, 0, 1, 0, 0] })),
             ("object.transform", json!({ "matrix": [2, 0, 1, 1, 0, 0] })),
             ("object.transform", json!({ "matrix": [1, 0, 0, 1, 72, null, 0] })),
+            ("object.move", json!({ "dx": "3", "dy": 2 })),
+            ("object.move", json!({ "dx": 3, "dy": "2" })),
+            ("object.nudge", json!({ "dx": "1", "dy": 1 })),
+            ("object.nudge", json!({ "dx": 1, "big": "true" })),
+            ("object.scale", json!({ "sx": 150, "sy": "80" })),
+            ("object.scale", json!({ "sx": 0 })),
+            ("object.scale", json!({ "sx": 150, "sy": 0 })),
+            ("object.rotate", json!({ "angle": "30" })),
+            ("object.shear", json!({ "angle": "30" })),
+            ("object.reflect", json!({ "axis": "diagonal" })),
             ("edit.duplicate", json!({})),
             ("shape.rectangle", json!({ "x": 20, "y": 20 })),
         ] {
