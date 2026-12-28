@@ -567,6 +567,9 @@ fn discard_batch(s: &mut Session, p: &Value) -> Result<Value> {
     });
     let (results, entry) = match r {
         Ok((results, preview, commands)) => {
+            if let Some(trail) = style_trail {
+                s.script_style_trail.discard_document(uid, trail);
+            }
             if let (Some(before), Some(st)) = (active.and_then(|i| start.get(i)), s.active_mut()) {
                 st.document_fonts.clone_from(&before.document_fonts);
                 st.looked_for_document_fonts.clone_from(&before.looked_for_document_fonts);
