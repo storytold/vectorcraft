@@ -764,15 +764,17 @@ The rule follows the imports of the file and takes a scope from the closure of `
 | Direct call | Use instead |
 |---|---|
 | `app.ui.status = …` in the interface | `app.status(…)`, which counts the message and clears the previous message's command warnings, print details, and reveal error |
+| `d.layers = …` in the engine's code for files and the clipboard | `cut_to_layers(doc, layers)`, which copies a document with other layers and leaves out the resources and records that the objects on them do not use |
+| `alone(doc, ids)` and `all_crops(doc, ids)` of `fileio/export.rs`, which make copies for measuring | `cut_out(doc, ids, bounds, name)`, which makes the document of a file with some of the objects |
 | `craft_doc::pcraft_layer_rgba`, `craft_doc::pcraft_layer_rgba_with_cancel` | `craft_doc::PcraftLayers`, which opens the file once for all its layers |
 
-To add a method, add a row with the calls that go around it, the folders the row applies to, the method and the reason. A call is written as `a::b::name` for a function or a constant, `.name()` for a method of any type, or `a.b =` for an assignment to a field. `.a.b =`, with a dot at the start, leaves out a local named `a`. List each path that a function has, because the rule does not follow a name that another file exports again.
+To add a method, add a row with the calls that go around it, the folders the row applies to, the method and the reason. A call is written as `a::b::name` for a function or a constant, `.name()` for a method of any type, or `a.b =` for an assignment to a field. `.a.b =`, with a dot at the start, leaves out a local named `a`, and `.b =` takes that field of any value. List each path that a function has, because the rule does not follow a name that another file exports again.
 
 The rule scans the whole repository and the normal run fails on every hit, including hits on unchanged lines. `--all` lists the hits and does not fail on them. A `// test-lint: allow` comment does not exempt a hit. A function that has to keep the direct call goes into `keeps` of the row with the reason. An entry in `keeps` is reported if its function no longer has the call.
 
 The rule checks shipped code by default. A row with `tests: true` includes test code and looks up names with the imports of all builds together.
 
-A method row matches the name on every type. A field assignment row does not find changes through a method, such as `app.ui.status.push_str(…)`, or fields assigned in a destructuring pattern, such as `(app.ui.status, other) = pair`.
+A method row matches the name on every type. A field assignment row does not find changes through a method, such as `app.ui.status.push_str(…)`, through a reference, such as `std::mem::replace(&mut d.layers, …)`, or fields assigned in a destructuring pattern, such as `(app.ui.status, other) = pair`.
 
 ### Clicks that fail without a message
 

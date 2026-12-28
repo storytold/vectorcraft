@@ -2,6 +2,7 @@
 
 use std::cell::OnceCell;
 use std::collections::{BTreeSet, HashSet};
+use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
 use vectorcraft_addons::packaging::roles::{ROLES_KEY, Role};
@@ -17,6 +18,14 @@ use vectorcraft_tools::distort::perspective;
 use super::super::super::textstyles::{NORMAL_CHAR, NORMAL_PARA};
 use super::{Brushes, Defs, Ref, Res, Source, Used, appearance_filter_names, node_filter_names};
 
+/// A copy of `doc` for a file or the clipboard, with `layers`, which hold some of its objects, in
+/// place of its own, and with only the resources those objects use ([`with_used_resources`]).
+pub(in crate::cmd) fn cut_to_layers(doc: &Document, layers: Vec<Arc<Node>>) -> Document {
+    let mut d = doc.clone();
+    d.layers = layers;
+    with_used_resources(d)
+}
+
 /// `d` with only the resources that the objects on its layers use, including paragraph sets and
 /// SVG filters. The saved selections, collected assets, variables and data sets
 /// keep what is about those objects. The saved views, the materials and Repeater styles in the
@@ -24,7 +33,7 @@ use super::{Brushes, Defs, Ref, Res, Source, Used, appearance_filter_names, node
 /// plug-ins and other apps are left out. The Default Graphic Style and the Normal text styles stay
 /// with the resources they use. The settings that decide how the objects are drawn stay too.
 /// A save leaves out the images that nothing in the document shows.
-pub(in crate::cmd) fn with_used_resources(mut d: Document) -> Document {
+fn with_used_resources(mut d: Document) -> Document {
     let held = drop_other_records(&mut d);
     let library = OnceCell::new();
     // An open path in brush art can use a fill that is hidden now.
@@ -274,7 +283,6 @@ impl NamedSets {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
-    use std::sync::Arc;
 
     use craft_geom::{Affine, PathData, Point, SubPath};
     use vectorcraft_color::{Color, SwatchGroup};
