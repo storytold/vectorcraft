@@ -530,6 +530,35 @@ fn a_move_of_patterns_alone_starts_no_drag_into_another_app() {
     }
 }
 
+/// Backquote that goes down in the very frame the system would take the art keeps the move in the app.
+#[test]
+fn backquote_in_the_frame_the_system_takes_the_art_keeps_the_move() {
+    if !WindowHost::of(&Harness::new().ctx()).viewports_available() {
+        // Wayland: the windows are inside the main window.
+        return;
+    }
+    let carried = || {
+        let (mut h, _) = windows_at(&[]);
+        let (system, _) = drag_source(&mut h);
+        carry(&mut h, ViewportId::ROOT, MAIN_SQUARE, DESKTOP);
+        (h, system)
+    };
+    let (mut h, system) = carried();
+    let taken = |_: &usize| {
+        h.frames(1);
+        system.started() == 1
+    };
+    let before = (0..12).find(taken).expect("the system takes the art");
+
+    let (mut h, system) = carried();
+    h.frames(before);
+    assert_eq!(system.started(), 0, "one frame early");
+    let key = Event::Key { key: egui::Key::Backtick, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+    h.events_in(ViewportId::ROOT, vec![key]);
+    assert_eq!(system.started(), 0, "the system takes nothing");
+    assert!(h.app.session.in_interaction(), "the move goes on");
+}
+
 #[test]
 fn a_move_of_patterns_alone_drops_no_art_in_another_documents_window() {
     if !WindowHost::of(&Harness::new().ctx()).viewports_available() {

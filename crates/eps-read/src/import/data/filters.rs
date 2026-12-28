@@ -1,6 +1,6 @@
 use super::ops::max_data;
 use super::{DictRef, ImageBlob, Key, Obj, PsError, Rc, RefCell, Res, find, hex_decode, jpeg_components, ps, ps_err};
-use craft_stream_codecs::CcittParams;
+use craft_stream_codecs::{CcittErrorKind, CcittParams};
 
 /// A file object: the program itself, or data a filter decoded.
 #[derive(Debug)]
@@ -33,6 +33,9 @@ pub(super) struct Cost {
     pub(super) made: usize,
     /// The other work, as the bytes that would take as long.
     pub(super) searched: usize,
+    /// Whether the data ended with its source, without an end of its own: it may be cut short there.
+    /// Data that also ends there without an error says so by the bytes it used.
+    pub(super) cut: bool,
 }
 
 /// The bytes `RunLengthDecode` makes of `raw`, and how many it read.
@@ -40,6 +43,8 @@ fn run_length(raw: &[u8], cost: &mut Cost) -> Res<(Vec<u8>, usize)> {
     let mut out = vec![];
     let used = run_length_into(raw, &mut out);
     cost.made = out.len();
+    // Its only error besides the limit is a run that goes on past `raw`.
+    cost.cut = matches!(used, Err(PsError::Ps(..)));
     Ok((out, used?))
 }
 
@@ -198,7 +203,8 @@ pub(super) fn decode_into(f: &Filter, raw: &[u8], sink: &mut dyn FnMut(&[u8]) ->
 /// that decodes to more than `most` bytes (what the caller's operation budget still pays for).
 /// With it, how many bytes were decoded on the way, for the caller to charge: measuring costs
 /// the work of decoding, so a program that measures the same data in a loop has to end.
-pub(super) fn encoded_len(f: &Filter, raw: &[u8], most: usize) -> (Option<usize>, usize) {
+/// The last result says whether a JPEG marker or the rest of a run could follow `raw`.
+pub(super) fn encoded_len(f: &Filter, raw: &[u8], most: usize) -> (Option<usize>, usize, bool) {
     let mut decoded = 0usize;
     let mut count = |bytes: &[u8]| -> Res {
         decoded = decoded.saturating_add(bytes.len());
@@ -214,17 +220,20 @@ pub(super) fn encoded_len(f: &Filter, raw: &[u8], most: usize) -> (Option<usize>
             let mut i = 0usize;
             while let Some(&n) = raw.get(i) {
                 i += match n {
-                    128 => return (Some(i + 1), 0),
+                    128 => return (Some(i + 1), 0, false),
                     0..=127 => 2 + usize::from(n),
                     _ => 2,
                 };
             }
-            Some(raw.len())
+            return (Some(raw.len()), 0, i > raw.len());
         }
-        "DCTDecode" => Some(find(raw, &[0xFF, 0xD9]).map_or(raw.len(), |e| e + 2)),
+        "DCTDecode" => {
+            let end = find(raw, &[0xFF, 0xD9]);
+            return (Some(end.map_or(raw.len(), |e| e + 2)), 0, end.is_none());
+        }
         _ => None,
     };
-    (used, decoded)
+    (used, decoded, false)
 }
 
 /// Most pixels a DCTDecode JPEG may have: twice the most an image is read with, so every image that
@@ -235,7 +244,9 @@ const MAX_DCT_PIXELS: u64 = 1 << 27;
 /// `raw` it took. A CMYK JPEG gives its samples as stored, for the image's Decode array to read
 /// (Adobe's CMYK JPEGs store them inverted, which a Decode array of `[1 0 1 0 1 0 1 0]` undoes).
 fn dct(raw: &[u8], cost: &mut Cost) -> Res<(Vec<u8>, usize, u8)> {
-    let end = find(raw, &[0xFF, 0xD9]).map_or(raw.len(), |e| e + 2);
+    let end = find(raw, &[0xFF, 0xD9]).map(|e| e + 2);
+    cost.cut = end.is_none();
+    let end = end.unwrap_or(raw.len());
     let jpeg = raw.get(..end).unwrap_or_default();
     // The header's size is checked before either decoder allocates for it (a progressive JPEG keeps
     // its coefficients besides its output).
@@ -277,6 +288,7 @@ fn fax(raw: &[u8], settings: CcittParams, cost: &mut Cost) -> Res<(Vec<u8>, usiz
         let found = rtc(raw);
         // The search reads bit by bit, to the end of the data when there is no RTC.
         cost.searched = found.map_or(raw.len(), |(_, end)| end).saturating_mul(8);
+        cost.cut = found.is_none();
         found
     } else {
         None
@@ -284,6 +296,7 @@ fn fax(raw: &[u8], settings: CcittParams, cost: &mut Cost) -> Res<(Vec<u8>, usiz
     let data = rtc.and_then(|(cut, _)| raw.get(..cut)).unwrap_or(raw);
     let out = craft_stream_codecs::decode_ccitt_raw(data, &params, rows).map_err(|_| PsError::Limit("decoded data is too large"))?;
     cost.made = out.data.len();
+    cost.cut |= rtc.is_none() && out.error == Some(CcittErrorKind::UnexpectedEof);
     // One bit can make a row, and a narrow row is one byte: each row counts as one operation.
     cost.searched = cost.searched.saturating_add((out.rows_decoded as usize).saturating_mul(64));
     if out.rows_decoded > most {
@@ -502,11 +515,13 @@ pub(super) fn decode(f: &Filter, raw: &[u8], cost: &mut Cost) -> Res<(Vec<u8>, u
     let (data, used) = match &*f.name {
         "ASCIIHexDecode" => {
             let end = raw.iter().position(|b| *b == b'>');
+            cost.cut = end.is_none();
             let body = raw.get(..end.unwrap_or(raw.len())).unwrap_or_default();
             (hex_decode(body).ok_or(PsError::Ps("ioerror", "ASCIIHexDecode".into()))?, end.map_or(raw.len(), |e| e + 1))
         }
         "ASCII85Decode" => {
             let end = ps::ascii85_end(raw);
+            cost.cut = end.is_none();
             let mut text = String::from_utf8_lossy(raw.get(..end.as_ref().map_or(raw.len(), |e| e.start)).unwrap_or_default()).into_owned();
             text.push_str("~>");
             (ps::ascii85_decode(&text).ok_or(PsError::Ps("ioerror", "ASCII85Decode".into()))?, end.map_or(raw.len(), |e| e.end))

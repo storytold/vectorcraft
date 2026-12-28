@@ -191,7 +191,7 @@ fn rows_key(app: &VectorcraftApp, input: Option<u64>) -> u64 {
     (prefs.font_preview, prefs.font_samples_on_white, prefs.font_names_in_english, crate::workspaces::current_name(&app.ui)).hash(&mut h);
     prefs.repeat_options_on_make.hash(&mut h);
     crate::application_frame::menu_key(app).hash(&mut h);
-    prefs.menu_toggle_checkmarks.hash(&mut h);
+    (prefs.menu_toggle_checkmarks, prefs.window_panels_in_one_list).hash(&mut h);
     // View › Smart Guides and View › Snapping: their checks, and the tooltip of a row that needs Smart Guides on.
     (super::smart_guides::states(prefs), super::smart_guides::angle_set(prefs), v.smart_guides).hash(&mut h);
     (v.edges, v.templates, v.corner_widgets, v.shape_widgets, v.text_threads, v.hidden_chars, v.gradient_annotator).hash(&mut h);

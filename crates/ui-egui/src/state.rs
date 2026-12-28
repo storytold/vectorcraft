@@ -401,6 +401,7 @@ pub const ICON_PANELS: &[(&str, &str, &str)] = &[
     (crate::panels::concept_vector::ID, "Concept to Vector", "sparkles"),
     (crate::artcraft_generate::ID, "Generate Image", "sparkles"),
     ("magicWand", "Magic Wand", "wand-sparkles"),
+    (crate::panels::mockup::ID, "Mockup", "image"),
     (crate::panels::flattener_preview::ID, "Flattener Preview", "eye"),
     ("attributes", "Attributes", "settings"),
     (crate::panels::svg_interactivity::ID, "SVG Interactivity", "spline-pointer"),
@@ -423,6 +424,7 @@ pub const ICON_PANELS: &[(&str, &str, &str)] = &[
     (crate::addons::packaging::preview::ID, "Fold Preview", "dc-cube"),
     (crate::addons::pathtools::ID, "Anchor Inspector", "dc-anchor-smooth"),
     (crate::addons::pathtools::shape::ID, "Parametric Shape", "dc-parametric-shape"),
+    (crate::addons::pathtools::parallel_offset::ID, "Parallel Offset", "dc-parallel-offset"),
     (crate::addons::pen::ID, "Smart Pen", "spline-pointer"),
     (crate::addons::units::ID, "Unit Converter", "ruler"),
 ];
@@ -1403,6 +1405,12 @@ pub struct UiState {
     /// The Parametric Shape panel's W or H gesture in progress. Not saved.
     #[serde(skip)]
     pub(crate) parametric_shape_resize: Option<crate::addons::pathtools::shape::Resize>,
+    /// Last egui pass in which the Parallel Offset panel was rendered (for Live Preview). Not saved.
+    #[serde(skip)]
+    pub(crate) parallel_offset_shown_pass: Option<u64>,
+    /// Cached Parallel Offset panel preview paths, recomputed only when doc/selection/options change.
+    #[serde(skip)]
+    pub(crate) parallel_offset_preview: Option<crate::addons::pathtools::parallel_offset::PreviewCache>,
     /// The length being typed in the Path Length panel. Not saved.
     #[serde(skip)]
     pub path_length_panel: crate::panels::path_length::PathLengthUi,
@@ -2067,6 +2075,8 @@ impl Default for UiState {
             properties_panel: Default::default(),
             transform_panel: Default::default(),
             parametric_shape_resize: None,
+            parallel_offset_shown_pass: None,
+            parallel_offset_preview: None,
             path_length_panel: Default::default(),
             hidden_parts: BTreeSet::new(),
             popup_views: Default::default(),

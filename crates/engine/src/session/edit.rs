@@ -162,9 +162,9 @@ fn refresh_rebuilt_art(before: &Document, doc: &mut Document) -> Result<(bool, b
     // A dimension on a generated face measures the geometry from this edit.
     let dimension_changed = cmd::dimension::refresh(before, doc)?;
     if shaper_changed {
-        cmd::refresh_positional_masks(before, doc);
+        cmd::refresh_clips(before, doc)?;
     }
-    let rebuilt = shaper_changed || dimension_changed;
+    let rebuilt = cmd::mockup::refresh(before, doc)? || shaper_changed || dimension_changed;
     let snapped = if rebuilt {
         let placed = cmd::objects_on_path::refresh(before, doc);
         cmd::keep_aligned_in(doc, &placed)
@@ -217,7 +217,7 @@ pub(crate) fn finish_snap_candidate(
     let held_ids = held_keys.map(|keys| keys.hold(current)).unwrap_or_default();
     #[cfg(test)]
     SNAP_CANDIDATE_REFRESHES.set(SNAP_CANDIDATE_REFRESHES.get() + 1);
-    cmd::refresh_positional_masks(before, current);
+    cmd::refresh_clips(before, current)?;
     cmd::refresh_pixel_aligned(before, current);
     let mut bound_art = Vec::new();
     refresh_path_attachments(before, before_sel, doc, selection, Some(&mut bound_art));
@@ -520,7 +520,8 @@ fn refresh_after_edit(
     inline_resolved: Option<&cmd::inline::Resolved>,
     placed_backdrops: &HashSet<NodeId>,
 ) -> Result<(Option<cmd::inline::Resolved>, bool, Option<&'static str>)> {
-    cmd::refresh_positional_masks(before, Arc::make_mut(doc));
+    // Clips keep their clipping paths, or stop clipping without them.
+    cmd::refresh_clips(before, Arc::make_mut(doc))?;
     // The variants of an edited symbol take its options before their instances go on the pixel grid,
     // and its art as snapped before anything measures them.
     let mut wrap = cmd::textwrap::WrapRefreshBudget::new();
@@ -996,6 +997,7 @@ impl Session {
         let _limit = vectorcraft_doc::canvas::CoordLimit::set(before.coord_limit());
         let doc = Arc::make_mut(&mut st.doc);
         doc.clear_checked_templates();
+        doc.clear_clipping_records();
         let edited = f(doc, &mut st.selection, &mut placed_backdrops);
         let edit = Edit {
             before: &before,
@@ -1048,6 +1050,10 @@ impl Session {
                 Ok(v)
             }
             Ok(v) => {
+                // The clips are settled: the next edit starts from none.
+                if st.doc.has_clipping_records() {
+                    Arc::make_mut(&mut st.doc).clear_clipping_records();
+                }
                 st.selection.prune(&st.doc);
                 // An edit that selects what it unlocks, shows or pastes leaves locked guides out,
                 // and one that selects the slices it makes leaves them out while they are locked

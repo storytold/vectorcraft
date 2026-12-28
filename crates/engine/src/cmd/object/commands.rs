@@ -150,7 +150,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Group",
             [],
             None,
-            "{parent?: layer or group id (default: the current layer; refused: a Shaper or Live Paint group, a compound shape, an Image Trace object, a dimension, a flare, an Objects on Path group and a plug-in's generated art, and a group inside one or inside a graph), index?: n (0 = bottom, or directly above the clipping path in a clipping layer or group; default: on top), compound?: bool (default false; true: an empty compound path instead of a group)} → {id}: an empty group or compound path in a shown, unlocked layer or group; an omitted key takes its default; null is refused for parent, index and compound; the selection stays as it is",
+            "{parent?: layer or group id (default: the current layer; refused: a Shaper or Live Paint group, a compound shape, an Image Trace object, a dimension, a flare, an Objects on Path group and a plug-in's generated art, and a group inside one or inside a graph), index?: n (0 = bottom; default: on top), compound?: bool (default false; true: an empty compound path instead of a group)} → {id}: an empty group or compound path in a shown, unlocked layer or group; an omitted key takes its default; null is refused for parent, index and compound; the selection stays as it is",
             has_doc,
             new_group
         ),
@@ -222,7 +222,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Make",
             ["Object", "Clipping Mask"],
             Some("Cmd+7"),
-            "{ids?: [id…] (selected first; default: the selection)} the topmost selected object (a path, compound path, text, or plain group of those; paths, compound paths and text lose their paint, and a group keeps its own appearance while its members lose their paint) clips the others: compound holes, even-odd fills and glyph outlines clip as drawn, and a group clips where all of its visible members overlap. Paint given to a path, compound path or text clipping path later (paint commands with its id) shows: its fill behind the clipped art, its stroke over it → {id} of the clip group",
+            "{ids?: [id…] (selected first; default: the selection)} the topmost selected object (a path, compound path, text, or plain group of those; paths, compound paths and text lose their paint, and a group keeps its own appearance while its members lose their paint) clips the others: compound holes, even-odd fills and glyph outlines clip as drawn, and a group clips where all of its visible members overlap. Paint given to a path, compound path or text clipping path later (paint commands with its id) shows: its fill behind the clipped art, its stroke over it. The clipping path stays on top of the clip group and goes on clipping wherever it is moved within it; deleting it or moving it out releases the clip → {id} of the clip group",
             can_make_clip,
             clip_make
         ),

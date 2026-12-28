@@ -66,8 +66,9 @@ pub fn specs() -> Vec<CommandSpec> {
         ),
         cmd!(query "document.json", "Document JSON", [], None, "{} → complete document model (with automation read roots, a linked or placed file outside them is named by its file name alone, without its relative path, size or date, in brush art too, and so are a data set's image value and a linked JavaScript file in svg_scripts outside them (a URL is kept); a relative path that leads outside them is left out; a stored brush entry that does not read as a brush is left out; a folder outside them is left out of export_settings)", has_doc, |s, _| {
             let st = s.doc()?;
-            let d = super::links::with_hidden_paths_named(&st.doc, super::links::LinkBase::of(st));
-            Ok(serde_json::to_value(&*d).unwrap_or(Value::Null))
+            let mut d = super::links::with_hidden_paths_named(&st.doc, super::links::LinkBase::of(st)).into_owned();
+            vectorcraft_format::put_clipping_paths(&mut d, vectorcraft_doc::ClippingPathAt::First);
+            Ok(serde_json::to_value(&d).unwrap_or(Value::Null))
         }),
         cmd!(
             "document.setUnits",
@@ -337,8 +338,17 @@ fn doc_node(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let doc = &s.doc()?.doc;
     let n = doc.node(id).ok_or(EngineError::NoNode(id))?;
-    opts.compound_member = doc.parent_of(id).and_then(|p| doc.node(p)).is_some_and(|p| matches!(p.kind, vectorcraft_doc::NodeKind::Compound { .. }));
-    if summary { Ok(inspect::node_summary_opts(n, opts, &doc.symbol_boxes())) } else { Ok(serde_json::to_value(n).unwrap_or(Value::Null)) }
+    let parent = doc.parent_of(id).and_then(|p| doc.node(p));
+    opts.compound_member = parent.is_some_and(|p| matches!(p.kind, vectorcraft_doc::NodeKind::Compound { .. }));
+    opts.clipping_path = parent.and_then(vectorcraft_doc::Node::clipping_path).is_some_and(|c| c.id == id);
+    if summary {
+        return Ok(inspect::node_summary_opts(n, opts, &doc.symbol_boxes()));
+    }
+    // The wire format encodes non-path clipping masks by child order.
+    let mut wire = n.clone();
+    doc.overrides_to_file_order(&mut wire);
+    wire.put_clipping_paths(vectorcraft_doc::ClippingPathAt::First);
+    Ok(serde_json::to_value(wire).unwrap_or(Value::Null))
 }
 
 /// Most node ids `document.inspect {ids}` takes.
@@ -363,7 +373,7 @@ fn doc_inspect(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// `depth` / `childLimit` for a summary read: absent (or null) means no limit.
 fn slice_opts(p: &Value, cmd: &str) -> Result<inspect::SummaryOpts> {
-    Ok(inspect::SummaryOpts { depth: opt_u64(p, cmd, "depth")?, child_limit: opt_u64(p, cmd, "childLimit")?, compound_member: false })
+    Ok(inspect::SummaryOpts { depth: opt_u64(p, cmd, "depth")?, child_limit: opt_u64(p, cmd, "childLimit")?, ..Default::default() })
 }
 
 /// An optional count: absent (or null) is `None`; a present value that is not a
@@ -2251,20 +2261,17 @@ fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, cho
                     Some(Some(Remembered::Make { parent, names })) => make_remembered(d, &mut made, &mut made_marks, marks, *parent, names)?,
                     _ => None,
                 };
-                // In a clip group or a clipping layer the bottom child is the clipping path: art pasted
-                // in back goes above it, not below it.
-                let floor = |d: &Document, par: Option<NodeId>| usize::from(par.and_then(|p| d.node(p)).is_some_and(Node::clips));
                 let (par, idx) = match (into, anchor, layer) {
                     // Inside the object Draw Inside draws into, on top of what is in it already.
-                    (Some(group), ..) => (Some(group), usize::MAX),
+                    (Some(group), ..) => (Some(group), super::create::draw_inside_index(d, group)),
                     // Next to the anchor, unless the object goes back to another layer.
                     (None, Some((par, i, _)), l) if l.is_none() || l == par => {
                         let k = placed.get(&par).copied().unwrap_or(0);
-                        (par, if front { i + 1 + k } else { i.max(floor(d, par)) + k })
+                        (par, if front { i + 1 + k } else { i + k })
                     }
                     (None, _, l) => {
                         let par = l.or(parent);
-                        (par, if back { floor(d, par) + placed.get(&par).copied().unwrap_or(0) } else { usize::MAX })
+                        (par, if back { placed.get(&par).copied().unwrap_or(0) } else { usize::MAX })
                     }
                 };
                 *placed.entry(par).or_default() += 1;
@@ -2653,8 +2660,7 @@ pub(crate) fn copy_above(d: &mut Document, roots: &[NodeId], change: impl FnMut(
 }
 
 /// [`copy_above`], with each copy directly below its original, in the same parent, when `below`
-/// is true. The clipping path of a clip group or a clipping layer stays the bottom child: its copy
-/// goes directly above it.
+/// is true.
 pub(crate) fn copy_beside(
     d: &mut Document,
     roots: &[NodeId],
@@ -2695,31 +2701,28 @@ fn copy_round(d: &mut Document, roots: &[NodeId], below: bool, change: &mut impl
     let paths = d.index_paths(roots.iter().copied());
     let mut found: Vec<_> = roots.iter().filter_map(|id| paths.get(id)).collect();
     found.sort_unstable();
-    // The bottom child of a parent that clips is its clipping path.
-    let clips_at = |d: &Document, up: &[usize], i: usize| i == 0 && !up.is_empty() && d.node_at(up).is_some_and(Node::clips);
     // The copies of the text frames, by original: a thread whose every frame is copied is copied too.
     let mut frames = HashMap::new();
     let out = if found.windows(2).all(|w| !w[1].starts_with(w[0])) {
-        let (mut copies, mut above) = (Vec::with_capacity(roots.len()), vec![]);
+        let mut copies = Vec::with_capacity(roots.len());
         let mut out = Vec::with_capacity(roots.len());
-        let sources: Vec<(NodeId, &Vec<usize>, Arc<Node>)> =
-            roots.iter().filter_map(|id| paths.get(id).and_then(|p| Some((*id, p, Arc::new(d.node_at(p)?.clone()))))).collect();
+        let sources: Vec<(NodeId, Arc<Node>)> = roots.iter().filter_map(|id| Some((*id, Arc::new(d.node_at(paths.get(id)?)?.clone())))).collect();
         // Copied together, so a connector stays bound to the objects copied with it.
-        let parts: Vec<Arc<Node>> = sources.iter().map(|(.., n)| Arc::clone(n)).collect();
+        let parts: Vec<Arc<Node>> = sources.iter().map(|(_, n)| Arc::clone(n)).collect();
         let made = d.reid_connector_parts(&parts);
-        for ((id, p, n), mut c) in sources.into_iter().zip(made) {
+        for ((id, n), mut c) in sources.into_iter().zip(made) {
             pasted_frame_ids(&n, &c, &mut frames);
             c.set_clipping_path(false);
             change(d, &n, &mut c);
             out.push(c.id);
-            let on_floor = below && p.split_last().is_some_and(|(i, up)| clips_at(d, up, *i));
-            if !below || on_floor { above.push((id, vec![c])) } else { copies.push((id, vec![c])) }
+            copies.push((id, vec![c]));
         }
         if !copies.is_empty() {
-            d.insert_below(copies)?;
-        }
-        if !above.is_empty() {
-            d.insert_beside(above, false)?;
+            if below {
+                d.insert_below(copies)?;
+            } else {
+                d.insert_beside(copies, false)?;
+            }
         }
         out
     } else {
@@ -2731,8 +2734,7 @@ fn copy_round(d: &mut Document, roots: &[NodeId], below: bool, change: &mut impl
             pasted_frame_ids(&n, &c, &mut frames);
             c.set_clipping_path(false);
             change(d, &n, &mut c);
-            let floor = usize::from(par.and_then(|p| d.node(p)).is_some_and(Node::clips));
-            out.push(d.insert(par, if below { idx.max(floor) } else { idx + 1 }, c)?);
+            out.push(d.insert(par, if below { idx } else { idx + 1 }, c)?);
         }
         out
     };

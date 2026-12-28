@@ -795,6 +795,9 @@ impl Folder {
 impl Loader for Folder {
     fn load(&mut self, path: &str, max: usize) -> Loaded {
         let file = self.dir.join(path);
+        if crate::file_access::check_read(&file.to_string_lossy()).is_err() {
+            return Loaded::Refused;
+        }
         // A link that leads out of the script's folder isn't followed.
         if let (Some(real), Ok(target)) = (&self.real, std::fs::canonicalize(&file))
             && !target.starts_with(real)
@@ -802,9 +805,6 @@ impl Loader for Folder {
             return Loaded::Refused;
         }
         let file = file.to_string_lossy();
-        if crate::file_access::check_read(&file).is_err() {
-            return Loaded::Refused;
-        }
         super::fileio::read_file_head(&file, max).map_or(Loaded::Missing, Loaded::Bytes)
     }
 }

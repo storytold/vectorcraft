@@ -1,0 +1,345 @@
+//! The text of an SVG or SVGZ file from the shared source ([`Source`]): read from disk in order, and
+//! unpacked as it is read, so a compressed file on disk is never held in memory.
+
+use std::borrow::Cow;
+use std::io::{self, BufRead, Read};
+
+use craft_svg::svgz;
+use flate2::bufread::GzDecoder;
+use vectorcraft_doc::cancel;
+use vectorcraft_doc::source::{Source, SourceError, SourceReader};
+
+use crate::{MAX_SVGZ, SvgError, is_svgz, not_utf8};
+
+/// Compressed bytes held at a time.
+const PART: usize = 64 << 10;
+
+/// Most bytes unpacked at a time.
+const STEP: usize = 4 << 20;
+
+/// Whether to go on unpacking.
+type Check = fn() -> Result<(), SourceError>;
+
+/// Why [`read_text`] gives no text.
+#[derive(Debug, thiserror::Error)]
+pub enum ReadError {
+    /// The file can't be read any further.
+    #[error(transparent)]
+    Source(#[from] SourceError),
+    /// Its bytes are not SVG text.
+    #[error(transparent)]
+    Svg(#[from] SvgError),
+}
+
+/// The text of the SVG or SVGZ `file`, as [`crate::text_of`] gives it. A file in memory that is UTF-8
+/// and not compressed lends its text.
+///
+/// This does not call [`Source::finish`]. The caller does that, even after an error, to find out if
+/// the file on disk changed.
+pub fn read_text(file: Source<'_>) -> Result<Cow<'_, str>, ReadError> {
+    text_up_to(file, usize::try_from(MAX_SVGZ).unwrap_or(usize::MAX))
+}
+
+/// [`read_text`], an SVGZ file unpacking to at most `most` bytes.
+fn text_up_to(file: Source<'_>, most: usize) -> Result<Cow<'_, str>, ReadError> {
+    if is_svgz(file.head()) {
+        return Ok(Cow::Owned(owned_text(unpacked(file, most, || cancel::check().map_err(SourceError::from))?)?));
+    }
+    match file {
+        Source::File(_) => {
+            let bytes = file.read_at(0, file.len())?.ok_or(SourceError::Changed)?;
+            Ok(Cow::Owned(owned_text(bytes)?))
+        }
+        memory => Ok(svgz::decode(memory.head()).map_err(|_| not_utf8())?),
+    }
+}
+
+/// The error of an SVGZ file that unpacks to more than `most` bytes.
+fn too_big(most: usize) -> SvgError {
+    SvgError::TooBig(format!("the SVGZ file unpacks to more than {} MB", most >> 20))
+}
+
+/// The text of the plain bytes of an SVG file. UTF-8 text stays in their buffer.
+pub(crate) fn owned_text(mut bytes: Vec<u8>) -> Result<String, SvgError> {
+    let len = match svgz::decode(&bytes).map_err(|_| not_utf8())? {
+        Cow::Owned(text) => return Ok(text),
+        Cow::Borrowed(text) => text.len(),
+    };
+    // What comes before the text is the byte order mark.
+    bytes.drain(..bytes.len() - len);
+    String::from_utf8(bytes).map_err(|_| not_utf8())
+}
+
+/// What the SVGZ `file` unpacks to, at most `most` bytes. It takes the files that [`svgz::inflate`]
+/// takes: gzip members one after another are one file, and bytes after the last one are left out.
+pub(crate) fn unpacked(file: Source<'_>, most: usize, check: Check) -> Result<Vec<u8>, ReadError> {
+    let mut rest = Packed { reader: file.reader(0), held: Vec::new(), at: 0 };
+    let mut out = Vec::new();
+    let mut first = true;
+    while rest.starts_member().map_err(SourceError::from)? {
+        let kept = out.len();
+        let mut member = GzDecoder::new(rest);
+        // A valid header identifies a member even if its body or trailer is damaged.
+        let recognized = member.header().is_some();
+        let read = unpack_member(&mut member, &mut out, most, check);
+        rest = member.into_inner();
+        match read {
+            // Bytes after the last member that only start like one.
+            Err(ReadError::Svg(SvgError::Parse(_))) if !first && !recognized => {
+                out.truncate(kept);
+                break;
+            }
+            read => read?,
+        }
+        first = false;
+    }
+    if is_svgz(&out) {
+        return Err(SvgError::Parse(svgz::Error::Nested(out.len()).to_string()).into());
+    }
+    // The text is held while the document is made.
+    out.shrink_to_fit();
+    Ok(out)
+}
+
+/// Adds what `member` unpacks to to `out`, which may get `most` bytes long, with a call of `check` before
+/// each [`STEP`].
+fn unpack_member(member: &mut GzDecoder<Packed<'_>>, out: &mut Vec<u8>, most: usize, check: Check) -> Result<(), ReadError> {
+    loop {
+        check()?;
+        // One byte more than there is room for tells a file that is too large.
+        let step = most.saturating_sub(out.len()).saturating_add(1).min(STEP);
+        let read = member.by_ref().take(step as u64).read_to_end(out);
+        if out.len() > most {
+            return Err(too_big(most).into());
+        }
+        if read.map_err(unpack_error)? == 0 {
+            return Ok(());
+        }
+    }
+}
+
+/// The error of a member: that of the source under it, or of its data.
+fn unpack_error(e: io::Error) -> ReadError {
+    match e.downcast::<SourceError>() {
+        Ok(e) => e.into(),
+        Err(e) if e.kind() == io::ErrorKind::OutOfMemory => SourceError::Memory.into(),
+        Err(e) => SvgError::Parse(format!("not a valid SVGZ file: {e}")).into(),
+    }
+}
+
+/// The compressed bytes of a file, in parts.
+struct Packed<'a> {
+    reader: SourceReader<'a>,
+    held: Vec<u8>,
+    /// The bytes of `held` already taken.
+    at: usize,
+}
+
+impl Packed<'_> {
+    /// The bytes held and not yet taken.
+    fn left(&self) -> &[u8] {
+        self.held.get(self.at..).unwrap_or_default()
+    }
+
+    /// Reads on until at least `least` bytes are held, or the file ends.
+    fn hold(&mut self, least: usize) -> io::Result<()> {
+        while self.left().len() < least {
+            self.held.drain(..self.at);
+            self.at = 0;
+            let have = self.held.len();
+            self.held.resize(PART.max(least), 0);
+            let read = self.reader.read(self.held.get_mut(have..).unwrap_or_default());
+            self.held.truncate(have + read.as_ref().map_or(0, |n| *n));
+            if read? == 0 {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether a gzip member may start here.
+    fn starts_member(&mut self) -> io::Result<bool> {
+        self.hold(2)?;
+        Ok(is_svgz(self.left()))
+    }
+}
+
+impl Read for Packed<'_> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let n = self.fill_buf()?.read(out)?;
+        self.consume(n);
+        Ok(n)
+    }
+}
+
+impl BufRead for Packed<'_> {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        self.hold(1)?;
+        Ok(self.left())
+    }
+
+    fn consume(&mut self, n: usize) {
+        self.at = self.at.saturating_add(n).min(self.held.len());
+    }
+}
+
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+mod tests {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use std::sync::Arc;
+
+    use vectorcraft_doc::cancel::{CancelToken, ProgressSink, scope};
+    use vectorcraft_doc::source::OpenFile;
+    use vectorcraft_testkit::TempDir;
+
+    use super::*;
+    use crate::{compress_bytes, text_of};
+
+    const SVG: &str = "<svg xmlns=\"http://www.w3.org/2000/svg\"><title>caf\u{e9} \u{1f600}</title></svg>";
+
+    /// Reads `bytes` as `read` does from a file on disk → its result, and whether the file was held whole.
+    fn on_disk<T>(bytes: &[u8], read: impl FnOnce(Source<'_>) -> T) -> (T, bool) {
+        let dir = TempDir::new("svg-read");
+        let path = dir.join("art");
+        std::fs::write(&path, bytes).unwrap();
+        let file = OpenFile::open(&path).unwrap();
+        let read = read(Source::File(&file));
+        (read, file.is_held_whole())
+    }
+
+    /// Text of `len` bytes or more that hardly compresses.
+    fn noise(len: usize) -> String {
+        let mut state = 1u64;
+        let mut out = String::from("<svg>");
+        while out.len() < len {
+            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            out.push_str(&format!("{:x}", state >> 16));
+        }
+        out + "</svg>"
+    }
+
+    /// The bytes that `text_of` takes and those it doesn't give the same from disk and from memory.
+    #[test]
+    fn a_file_gives_the_text_that_its_bytes_give() {
+        let utf16: Vec<u8> = [0xff, 0xfe].into_iter().chain(SVG.encode_utf16().flat_map(u16::to_le_bytes)).collect();
+        let marked = [&b"\xef\xbb\xbf"[..], SVG.as_bytes()].concat();
+        let (a, b) = SVG.split_at(20);
+        let two = [compress_bytes(a.as_bytes()), compress_bytes(b.as_bytes())].concat();
+        let packed = compress_bytes(SVG.as_bytes());
+        let mut wrong_sum = two.clone();
+        let sum = wrong_sum.len() - 8;
+        wrong_sum[sum] ^= 1;
+        let large = noise(3 * PART);
+        let files: [(&str, Vec<u8>, Option<&str>); _] = [
+            ("UTF-8", SVG.into(), Some(SVG)),
+            ("a byte order mark", marked.clone(), Some(SVG)),
+            ("UTF-16", utf16.clone(), Some(SVG)),
+            (
+                "ISO 8859-1",
+                b"<?xml version='1.0' encoding='latin1'?><svg>\xe9</svg>".into(),
+                Some("<?xml version='1.0' encoding='latin1'?><svg>é</svg>"),
+            ),
+            ("compressed", packed.clone(), Some(SVG)),
+            ("compressed, a byte order mark", compress_bytes(&marked), Some(SVG)),
+            ("compressed UTF-16", compress_bytes(&utf16), Some(SVG)),
+            ("compressed, in many parts", compress_bytes(large.as_bytes()), Some(large.as_str())),
+            ("two members", two.clone(), Some(SVG)),
+            ("bytes after the last member", [&packed[..], &[0x1f, 0x8b, 0xff, 0xff, 0xff]].concat(), Some(SVG)),
+            ("a malformed first header", b"\x1f\x8b\xff\xff\xff".into(), None),
+            ("a damaged second member", wrong_sum, None),
+            ("a member cut short", two[..two.len() - 4].into(), None),
+            ("compressed twice", compress_bytes(&packed), None),
+            ("another encoding", b"<svg>\xe9</svg>".into(), None),
+        ];
+        for (what, bytes, text) in files {
+            let memory = text_of(&bytes);
+            assert_eq!(memory.as_deref().ok(), text, "{what}");
+            assert_eq!(svgz::text(&bytes, usize::MAX).ok().as_deref(), text, "{what}, as the shared SVG crate reads it");
+            let told = memory.map(Cow::into_owned).map_err(|e| e.to_string());
+            let read = |file: Source<'_>| read_text(file).map(Cow::into_owned).map_err(|e| e.to_string());
+            let (disk, whole) = on_disk(&bytes, read);
+            assert_eq!(disk, told, "{what}, on disk");
+            assert!(!whole, "{what}: the whole file is held beside its text");
+            assert_eq!(read(Source::Shared(&Arc::new(bytes))), told, "{what}, in memory");
+        }
+    }
+
+    #[test]
+    fn plain_text_in_memory_is_lent() {
+        assert!(matches!(read_text(Source::Borrowed(SVG.as_bytes())), Ok(Cow::Borrowed(SVG))));
+    }
+
+    #[test]
+    fn a_member_that_starts_across_two_parts_is_found() {
+        let spaces = vec![b' '; PART - 10_000];
+        // Stored without compression, with a file name of `len` bytes that sets its size.
+        let member = |len: usize| {
+            let mut gz = flate2::GzBuilder::new().filename(vec![b'a'; len]).write(Vec::new(), flate2::Compression::none());
+            std::io::Write::write_all(&mut gz, &spaces).unwrap();
+            gz.finish().unwrap()
+        };
+        let first = member(PART - member(1).len());
+        assert_eq!(first.len(), PART - 1, "the next member's first byte is the last of the first part");
+        let file = [first, compress_bytes(b"<svg/>")].concat();
+        let text = on_disk(&file, |file| read_text(file).unwrap().into_owned()).0;
+        assert_eq!((text.len(), text.trim_start()), (spaces.len() + 6, "<svg/>"));
+    }
+
+    #[test]
+    fn a_file_that_unpacks_to_too_much_is_refused() {
+        let two = [compress_bytes(&[b' '; 600]), compress_bytes(&[b' '; 400])].concat();
+        let up_to = |most: usize| on_disk(&two, |file| text_up_to(file, most).map(|text| text.len())).0;
+        assert_eq!(up_to(1000).unwrap(), 1000);
+        assert!(matches!(up_to(999), Err(ReadError::Svg(SvgError::TooBig(_)))));
+        assert!(matches!(up_to(599), Err(ReadError::Svg(SvgError::TooBig(_)))));
+    }
+
+    #[test]
+    fn a_cancel_stops_unpacking_in_progress() {
+        thread_local! {
+            static CALLS: Cell<usize> = const { Cell::new(0) };
+        }
+
+        let packed = compress_bytes(&vec![b' '; 5 * STEP]);
+        let check: Check = || {
+            let calls = CALLS.get() + 1;
+            CALLS.set(calls);
+            if calls == 3 { Err(SourceError::Cancelled) } else { Ok(()) }
+        };
+        let read = unpacked(Source::Borrowed(&packed), 5 * STEP, check);
+        assert!(matches!(read, Err(ReadError::Source(SourceError::Cancelled))), "{read:?}");
+        assert_eq!(CALLS.get(), 3);
+    }
+
+    /// A cancel or a change of the file isn't taken for damaged data, wherever it comes.
+    #[test]
+    fn a_cancel_and_a_changed_file_end_the_read() {
+        let packed = compress_bytes(noise(6 << 20).as_bytes());
+        assert!(packed.len() > 2 << 20, "the file is read in several parts after the first report");
+        // The progress is first reported once all of this one is read, before most of it is unpacked.
+        let short = compress_bytes(&vec![b' '; 5 * STEP]);
+        assert!(short.len() < PART);
+        for bytes in [&packed, &short] {
+            let token = CancelToken::new();
+            let raised = token.clone();
+            let sink: ProgressSink = Rc::new(move |_, _, _| raised.cancel());
+            let (read, _) = on_disk(bytes, |file| scope(&token, Some(sink), || read_text(file).map(|text| text.len())));
+            assert!(matches!(read, Err(ReadError::Source(SourceError::Cancelled))), "{read:?}");
+        }
+
+        let dir = TempDir::new("svg-read-changed");
+        let path = dir.join("art.svgz");
+        std::fs::write(&path, &packed).unwrap();
+        let file = OpenFile::open(&path).unwrap();
+        let cut = Cell::new(false);
+        let sink: ProgressSink = Rc::new(move |_, _, _| {
+            if !cut.replace(true) {
+                std::fs::File::options().write(true).open(&path).unwrap().set_len(1 << 10).unwrap();
+            }
+        });
+        let read = scope(&CancelToken::new(), Some(sink), || read_text(Source::File(&file)).map(|text| text.len()));
+        assert!(matches!(read, Err(ReadError::Source(SourceError::Changed))), "{read:?}");
+    }
+}

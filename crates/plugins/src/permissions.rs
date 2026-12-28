@@ -26,9 +26,18 @@ use crate::{Error, Kind, Result};
 /// ([`OVERLAY_API`]); level 6 adds numeric panel sliders ([`crate::panel::numeric_slider`]);
 /// level 7 adds a filter's input scope ([`SCOPE_API`]); level 8 adds tools ([`TOOL_API`]) and the
 /// files a person picks for a run ([`FILES_API`]); level 9 adds explicit deletion of typed filter
-/// inputs ([`DELETE_INPUTS_API`]); level 10 adds a tool's hover events ([`HOVER_API`]) and its
-/// transforms of the whole selection ([`TRANSFORM_API`]).
+/// inputs ([`DELETE_INPUTS_API`]); level 10 adds a tool's hover events ([`HOVER_API`]), its
+/// transforms of the whole selection ([`TRANSFORM_API`]) and the icon it draws itself
+/// ([`TOOL_ICON_API`]), and an importer's `readsParts` ([`IMPORT_PARTS_API`]).
 pub const API_LEVEL: u32 = 10;
+
+/// The API level that adds a tool's `iconSvg` ([`crate::tool_icon`]). Earlier hosts ignore the key
+/// in a manifest whose `api` they implement, and show the tool's named icon.
+pub const TOOL_ICON_API: u32 = 10;
+
+/// The API level that adds an importer's `readsParts` and the host import that reads a range of the
+/// file being opened ([`crate::host::IMPORTS`]).
+pub const IMPORT_PARTS_API: u32 = 10;
 
 /// The API level that adds the `transform` a tool may return and the `selection` its events carry
 /// ([`crate::tool::Transform`], [`crate::tool::SelectedArt`]).

@@ -74,6 +74,7 @@ pub mod marks;
 mod mem;
 pub use mem::{appearance_heap_bytes, paint_heap_bytes};
 pub mod metadata;
+pub mod mockup;
 mod nearest;
 pub use nearest::NearestFinder;
 pub mod node;
@@ -134,6 +135,7 @@ pub use symbols::{ArtChange, BrushReach, EmptyInstances, SymbolBoxes, without_hi
 pub use symbols::{art_boxes_measured, symbols_read};
 pub mod text;
 mod tiff_page;
+pub mod tiff_parts;
 pub mod trace;
 pub mod twist;
 pub mod variables;
@@ -193,13 +195,14 @@ pub use style_libs::StyleLibrary;
 pub use text::FontHeightReference;
 pub use text::GlyphChoice;
 pub use text::GlyphForm;
+pub use text::OpticalSpacing;
 pub use text::PATH_LEAD_MAX;
 pub use text::WarichuAlign;
 pub use text::{
     AreaFit, AreaOptions, Burasagari, CharAlign, CharPosition, CharStyle, Composer, Digits, FILE_FONT_MIME, FileFont, FileFontFace, FileFonts,
     FirstBaseline, HyphenationOptions, InlineArt, JustificationOptions, Justify, Kinsoku, KinsokuShoriType, LeadingModel, Mojikumi, ParaDirection,
-    ParaStyle, PathAlign, PathEffect, PolytonicEnds, RubyAlign, RubyPosition, RubySpan, ScriptMetrics, SingleWordJustify, SourceLines, TabAlign,
-    TabStop, TextFlow, TextKind, TextObject, TextRun, TextStyleDef, TextWrap, TypeFragment, VerticalAlign, WrapShape,
+    ParaStyle, PathAlign, PathEffect, PolytonicEnds, RubyAlign, RubyPosition, RubySpan, ScriptMetrics, SingleWordJustify, SourceLines, SourceSpacing,
+    TabAlign, TabStop, TextFlow, TextKind, TextObject, TextRun, TextStyleDef, TextWrap, TypeFragment, VerticalAlign, WrapShape,
 };
 pub use text::{
     CharClass, CompositeClass, CompositeFont, CompositePart, CompositeParts, CustomCharSet, KinsokuSet, MojikumiClass, MojikumiSet, MojikumiSpacing,
@@ -648,6 +651,21 @@ pub struct Document {
     /// find its objects too. Empty otherwise; never saved.
     #[serde(skip)]
     pub mounted_art: Vec<(Arc<Node>, serde_json::Value)>,
+    /// During an edit, each clipping path a conversion replaced with the object that takes its
+    /// place, in the order they were replaced. The clips are settled by it at the end of the edit,
+    /// which empties it; never saved.
+    #[serde(skip)]
+    pub clipping_replacements: Vec<(NodeId, NodeId)>,
+    /// During an edit, the unchanged copies of clipping paths that [`Document::reid`] made. Such a copy
+    /// has the mark of its source, which makes it no replacement for the clipping path of the clip it
+    /// goes into. Emptied with [`Self::clipping_replacements`]; never saved.
+    #[serde(skip)]
+    pub clipping_copies: Vec<NodeId>,
+    /// During an edit, the blends whose explicit starts ([`crate::BlendSpec::starts`]) count the
+    /// anchors of their keys as the edit leaves them, so the end of the edit does not move them
+    /// along with reordered members. Emptied with [`Self::clipping_replacements`]; never saved.
+    #[serde(skip)]
+    pub numbered_starts: Vec<NodeId>,
     /// The links given to objects while the document is open: one linked by a command, a copy of a
     /// linked object ([`Document::set_fresh_id`]), or one whose file was read again since the document
     /// was read. Any other object has the link it holds. Undo brings back the links of the document it

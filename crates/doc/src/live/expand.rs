@@ -513,10 +513,24 @@ impl Warper<'_> {
         Self { hooks, ..*self }
     }
 
+    /// The hook that bakes the appearance of painted art before it bends: [`Hooks::type_appearance`],
+    /// which leaves strokes as strokes, in an envelope that keeps the weight of its strokes
+    /// ([`EnvelopeOptions::keep_stroke_weight`]), else [`Hooks::appearance`]. The art of a pattern's
+    /// tile, whose strokes scale with the tile, has the latter.
+    fn bake_appearance(&self) -> Outliner<'_> {
+        let keeps = self.keeps_strokes() && !self.hooks.clipping;
+        if keeps { self.hooks.type_appearance.or(self.hooks.appearance) } else { self.hooks.appearance }
+    }
+
+    /// Do strokes keep their weight in the art that this bends? Those of a pattern's tile don't.
+    fn keeps_strokes(&self) -> bool {
+        self.options.keep_stroke_weight && matches!(self.tiles, Tiles::None | Tiles::Around)
+    }
+
     /// Does the clipping path of clip group `n` draw a stroke or pattern fill that bends with the
     /// art? In a clipping path, `n` gives only its region and paints nothing.
     fn clip_paint_bends(&self, n: &Node) -> bool {
-        let strokes = self.options.distort_appearance && self.hooks.appearance.is_some();
+        let strokes = self.options.distort_appearance && !self.keeps_strokes() && self.hooks.appearance.is_some();
         let patterns = self.options.patterns() && self.hooks.pattern.is_some();
         if !(strokes || patterns) || self.hooks.clipping || !n.clips() {
             return false;
@@ -921,7 +935,7 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
         && (!baked || last.is_some())
         && w.tiles != Tiles::Bend
         && let Some(d) = &deeper
-        && let Some(bake) = w.hooks.appearance
+        && let Some(bake) = w.bake_appearance()
     {
         // The hook draws the art of a group on the plane when it makes a solid of it. The other art it
         // makes of a group is flat and marked as the group is. What it makes of a path is on the plane,

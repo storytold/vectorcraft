@@ -1185,6 +1185,8 @@ impl Exporter<'_> {
             s.push_mask(krilla::mask::Mask::new(alpha, krilla::mask::MaskType::Alpha));
             match element.mask {
                 None => cover(s, page, element.level, 1.0),
+                // It draws nothing, and its mask isn't written either ([`Self::ends_symbol`]).
+                Some(_) if self.in_own_symbol(element.node) => cover(s, page, 0, 1.0),
                 Some(m) => {
                     cover(s, page, 0, 1.0);
                     let area = element.measured.bounds.filter(|_| !self.brushed(element.node));
@@ -1908,13 +1910,18 @@ impl Exporter<'_> {
     }
 
     /// Whether `n` is an instance of a symbol whose art is being drawn.
+    fn in_own_symbol(&self, n: &Node) -> bool {
+        let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return false };
+        self.symbols.symbol(symbol).is_some_and(|sym| self.open_symbols.contains(&address(&sym.art)))
+    }
+
+    /// Whether `n` is an instance of a symbol whose art is being drawn ([`Self::in_own_symbol`]).
     /// The canvas and PDF export both draw nothing for the instance.
     /// Only PDF export skips its opacity mask too.
     /// Warns unless drawing [unseen art](Self::unseen_art).
     #[inline(never)]
     fn ends_symbol(&mut self, n: &Node) -> bool {
-        let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return false };
-        let ends = self.symbols.symbol(symbol).is_some_and(|sym| self.open_symbols.contains(&address(&sym.art)));
+        let ends = self.in_own_symbol(n);
         if ends && !self.unseen_art {
             self.warn(vectorcraft_doc::depth::symbols_note());
         }
@@ -2027,7 +2034,8 @@ impl Exporter<'_> {
             if let Some(children) = g.children() {
                 // Only a blend object gets here with this set, and the caller sets it back.
                 self.knockout &= g.knockout == vectorcraft_doc::Knockout::On && !self.knockout_adds_nothing(children);
-                self.children(s, children, page);
+                // A clipped Repeater becomes the clip group of its boundary and copies.
+                if g.clips() { self.clip_children(s, children, page) } else { self.children(s, children, page) }
             }
             self.mesh_plates = outer_plates;
             if let Some(outer) = outer {

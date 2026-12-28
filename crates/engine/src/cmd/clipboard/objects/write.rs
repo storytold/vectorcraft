@@ -186,8 +186,11 @@ impl<'a> Writer<'a> {
         let origin = self.clip.source_artboard.map_or(Point::ZERO, |r| r.origin());
         let to_page = Affine::translate(-origin.to_vec2());
         // Document ids are only unique within a process.
-        self.payload.source =
-            self.clip.source_doc.map(|uid| Source { document_uid: format!("{:016x}-{uid}", super::super::process_tag()), page_id: String::new() });
+        self.payload.source = self
+            .clip
+            .source_doc
+            .zip(super::super::process_tag())
+            .map(|(uid, tag)| Source { document_uid: format!("{tag:016x}-{uid}"), page_id: String::new() });
         self.payload.page = self.clip.source_artboard.map(|r| r.size());
         let mut roots = Vec::new();
         let mut bounds: Option<Rect> = None;
@@ -522,9 +525,16 @@ impl<'a> Writer<'a> {
 
     fn group(&mut self, children: &[Arc<Node>], clip: bool, isolate: bool, knockout: bool, mode: Mode, own: &mut Vec<&'static str>) -> Group {
         // A clip group whose clipping path draws nothing on the page clips nothing away.
-        let clip_path = children.first().filter(|c| clip && !matches!(c.kind, NodeKind::Path { guide: true, .. } | NodeKind::RulerGuide { .. }));
+        let split = vectorcraft_doc::split_clipping_path(children)
+            .filter(|(c, _)| clip && !matches!(c.kind, NodeKind::Path { guide: true, .. } | NodeKind::RulerGuide { .. }));
+        let clip_path = split.as_ref().map(|(c, _)| *c);
+        // The format keeps the clipping path first, under the art it clips.
+        let members: Vec<&Arc<Node>> = match split {
+            Some((path, clipped)) => std::iter::once(path).chain(clipped).collect(),
+            None => children.iter().collect(),
+        };
         let mut out = Vec::new();
-        for (i, c) in children.iter().enumerate() {
+        for (i, c) in members.into_iter().enumerate() {
             let mut lost = Vec::new();
             let around = self.clipping;
             if clip_path.is_some() {

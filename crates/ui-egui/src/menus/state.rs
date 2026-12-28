@@ -94,6 +94,7 @@ pub fn checked(app: &VectorcraftApp, id: &str, p: &Value) -> Option<bool> {
         "window.statusBar" => app.ui.status_bar,
         "window.helpBar" => app.ui.help_bar,
         "window.documentBar" => crate::workspaces::document_bar_on(&app.ui),
+        super::window_menu::ONE_LIST => app.session.prefs.window_panels_in_one_list,
         crate::application_frame::FRAME => app.ui.application_frame,
         // With the frame on, the bar is part of the window.
         crate::application_frame::BAR => app.ui.application_frame || app.ui.application_bar,
@@ -528,7 +529,7 @@ fn ui_enabled(app: &VectorcraftApp, id: &str, document_shown: impl FnOnce() -> b
             document_shown() && crate::panels::character::text_style(app).is_some()
         }
         id if let Some(v) = crate::panels::align::align_to_command(id) => document_shown() && crate::panels::align::can_choose(app, v),
-        "file.reveal" => app.services.reveal.is_some() && app.session.active().is_some_and(|d| d.path.is_some()),
+        "file.reveal" => crate::io::can_reveal(app) && app.session.active().is_some_and(|d| d.path.is_some()),
         // A package that waits for its document's save can be canceled before it runs.
         "file.cancelExport" if crate::io::save::followed(app) => true,
         "file.cancelExport" | "file.exportInBackground" => app.background.running(crate::background::Kind::Export),

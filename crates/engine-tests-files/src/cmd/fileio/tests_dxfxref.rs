@@ -5,6 +5,7 @@
 use std::path::PathBuf;
 
 use serde_json::{Value, json};
+use vectorcraft_engine::file_access::{AutomationRoots, confine};
 
 use super::*;
 
@@ -310,6 +311,35 @@ fn a_missing_reference_warns_and_a_given_path_reads_it() {
     assert!(symbols(&s).is_empty());
     let r = s.execute("document.open", &json!({"path": path, "dxf": {"xrefPaths": {"Plan": moved}}})).unwrap();
     assert_eq!(symbols(&s), ["Plan"], "{r}");
+}
+
+/// Under read roots, a reference whose given file is outside them is left out, with the warning a
+/// missing file gets, and one inside them is read.
+#[test]
+fn a_reference_outside_the_read_root_is_left_out() {
+    let dir = Folder::new("given-outside");
+    let outside = dir.write("moved.dxf", &plan());
+    let inside = dir.write("plans/moved.dxf", &plan());
+    let path = dir.write("plans/host.dxf", &host("plan.dxf"));
+    let roots = AutomationRoots::new(&[&PathBuf::from(dir.file("plans"))], &[]).unwrap();
+    let params = |given: &str| json!({"path": path, "dxf": {"xrefPaths": {"Plan": given}}});
+    let missing = |given: &str| format!("`Plan` ({given}) wasn't found");
+    let open = |given: &str| {
+        let mut s = Session::new();
+        let r = confine(roots.as_ref(), || s.execute("document.open", &params(given))).unwrap();
+        (symbols(&s), warnings(&r).iter().any(|w| w.contains(&missing(given))))
+    };
+    assert_eq!(open(&outside), (vec![], true));
+    assert_eq!(open(&inside), (vec!["Plan".to_string()], false));
+
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    let e = confine(roots.as_ref(), || s.execute("file.place", &params(&outside))).unwrap_err().to_string();
+    assert!(e.contains("has no art to place") && e.contains(&missing(&outside)), "{e}");
+    assert!(symbols(&s).is_empty());
+    let r = confine(roots.as_ref(), || s.execute("file.place", &params(&inside))).unwrap();
+    assert_eq!(symbols(&s), ["Plan"], "{r}");
+    assert!(warnings(&r).iter().all(|w| !w.contains(&missing(&inside))), "{r}");
 }
 
 #[test]
