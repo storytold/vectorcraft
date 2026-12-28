@@ -170,8 +170,8 @@ fn used_records(
         // Dropping the table can give a swatch that stays a role by its default name.
         ROLES_KEY => {
             let stays = |name: &str| used.has(Res::Swatch, name) || swatches.contains(name);
-            let mut named = value.as_object()?.values().filter_map(Value::as_str).chain(Role::ALL.into_iter().map(Role::name));
-            named.any(stays).then(|| value.clone())
+            let named = value.as_object()?.values().filter_map(Value::as_str).any(stays);
+            (named || Role::ALL.into_iter().map(Role::name).any(stays)).then(|| value.clone())
         }
         Document::SYMBOL_SET_DENSITY_KEY => entries(value, &|id, _| id.parse::<u64>().is_ok_and(|id| held.contains(&NodeId(id)))),
         perspective::DOC_KEY => Some(value.clone()),
