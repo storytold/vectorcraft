@@ -109,7 +109,7 @@ const FIRST: &[Feature] = &[
         id: "0.28.generateImage",
         name: tl_later!("Generate Image"),
         line: tl_later!(
-            "Describe a picture and place it in your drawing. It needs an ArtCraft sign-in, and each picture uses credits. The ArtCraft Library panel has the pictures of your account."
+            "Describe a picture and place it in your drawing. It needs an ArtCraft sign-in, and each picture uses credits. The ArtCraft Library panel shows the pictures in your account."
         ),
         pictures: pictures!("generate-image"),
         shows: Shows::Panel(crate::artcraft_generate::ID),
@@ -301,7 +301,7 @@ const TYPE_AND_COLOR: &[Feature] = &[
         id: "0.28.cleanerTrace",
         name: tl_later!("Cleaner Image Trace"),
         line: tl_later!(
-            "AI Enlarge makes a small picture larger before the trace, with an ArtCraft sign-in and no credits. Variable Width, a check box that starts off, keeps the widths of lines you trace as strokes."
+            "AI Enlarge makes a small picture larger before the trace, with an ArtCraft sign-in and no credits. Turn on Variable Width to keep the widths of lines you trace as strokes."
         ),
         pictures: pictures!("image-trace"),
         shows: Shows::Panel("imageTrace"),
@@ -311,7 +311,7 @@ const TYPE_AND_COLOR: &[Feature] = &[
     Feature {
         id: "0.28.cleanerTrace",
         name: tl_later!("Cleaner Image Trace"),
-        line: tl_later!("Variable Width, a check box that starts off in the Image Trace panel, keeps the widths of lines you trace as strokes."),
+        line: tl_later!("Turn on Variable Width in the Image Trace panel to keep the widths of lines you trace as strokes."),
         pictures: pictures!("image-trace"),
         shows: Shows::Panel("imageTrace"),
         when: When::NoAiEnlarge,
@@ -324,7 +324,7 @@ const EVERYDAY: &[Feature] = &[
         id: "0.28.getWorkBack",
         name: tl_later!("Get Your Work Back"),
         line: tl_later!(
-            "File › Reopen Closed Document brings back a document with its undo steps and unsaved changes. Bookmarks in the History panel keep states to go back to."
+            "File › Reopen Closed Document brings back a document with its undo steps and unsaved changes. Bookmark a state in the History panel to go back to it later."
         ),
         pictures: pictures!("reopen-closed"),
         shows: Shows::MenuRow(closed_docs::LAST),
