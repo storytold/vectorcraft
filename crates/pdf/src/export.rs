@@ -120,9 +120,9 @@ pub(crate) struct Exporter<'a> {
     /// without the transform the pattern is painted under ([`Exporter::on_page`]). The identity
     /// outside of such cells.
     cell_space: craft_geom::Affine,
-    /// How large the canvas draws the image of the pattern tiles being drawn, as a share of their
-    /// size on the page ([`vectorcraft_doc::PatternDef::drawn_share`]). 1 outside of patterns.
-    drawn_share: f64,
+    /// The page → the space the canvas draws the image of the pattern tiles being drawn in
+    /// ([`vectorcraft_doc::PatternDef::drawn_space`]). The identity outside of patterns.
+    drawn_space: craft_geom::Affine,
     /// The parts of the page (or of the form or pattern cell being written) outside which what is drawn
     /// shows nothing: while opacity mask art is drawn, the box of the masked object, and while the cell
     /// of a tiling pattern is drawn in mask art, the parts of it that the fill shows. Empty where all of it

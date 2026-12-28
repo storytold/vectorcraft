@@ -509,9 +509,9 @@ pub(crate) struct Scene<'a> {
     /// numbers, outlines, and the images and steps of a gradient are as fine as their size on the
     /// page asks for.
     placed: Affine,
-    /// How large the canvas draws the image of the pattern tiles being drawn, as a share of their
-    /// size on the page ([`PatternDef::drawn_share`]): 1 outside of tiles.
-    drawn_share: f64,
+    /// Maps the page to the space the canvas draws the image of the pattern tiles being drawn in
+    /// ([`PatternDef::drawn_space`]): the identity outside of tiles.
+    drawn_space: Affine,
     /// RGB and Lab colours are written as CMYK.
     cmyk: bool,
     cms: Arc<vectorcraft_color::cms::Cms>,
@@ -620,7 +620,7 @@ impl<'a> Scene<'a> {
             o,
             region: o.region,
             placed: Affine::IDENTITY,
-            drawn_share: 1.0,
+            drawn_space: Affine::IDENTITY,
             cmyk: o.cmyk || doc.color_mode == ColorMode::Cmyk,
             cms: vectorcraft_color::cms::active(),
             body: String::new(),
@@ -1534,8 +1534,8 @@ impl<'a> Scene<'a> {
     /// [`Self::tiles`] in the current overprint state, with their objects cut out of one another as
     /// `cuts` says.
     fn draw_tiles(&mut self, def: &PatternDef, paint_xf: Affine, offsets: &[Vec2], cuts: Option<&CutTiles>) {
-        let (region, placed, share) = (self.region, self.placed, self.drawn_share);
-        self.drawn_share *= def.drawn_share((placed * paint_xf).determinant().abs().sqrt() * share);
+        let (region, placed, drawn) = (self.region, self.placed, self.drawn_space);
+        self.drawn_space = def.drawn_space(placed * paint_xf, drawn);
         self.pattern_depth += 1;
         for (i, &o) in offsets.iter().enumerate() {
             if self.size() >= self.max_body {
@@ -1566,7 +1566,7 @@ impl<'a> Scene<'a> {
             }
         }
         self.pattern_depth -= 1;
-        (self.region, self.placed, self.drawn_share) = (region, placed, share);
+        (self.region, self.placed, self.drawn_space) = (region, placed, drawn);
     }
 
     /// Fill `area` with one paint for pattern `def`, whose tiles aren't written: it is nested too
@@ -3075,7 +3075,8 @@ impl<'a> Scene<'a> {
         let along = |len: f64| (len * k).ceil().clamp(1.0, MAX_FIELD_PX) as u16;
         let (cols, rows) = (along(width), along(height));
         let points = g.freeform_on(b);
-        let cells = points.page_grid(b, self.placed.determinant().abs().sqrt() * self.drawn_share, self.doc.color_mode == ColorMode::Cmyk);
+        let scale = (self.drawn_space * self.placed).determinant().abs().sqrt();
+        let cells = points.page_grid(b, scale, self.doc.color_mode == ColorMode::Cmyk);
         let field = points.model_field(spread_scale(b)).padded(b, cells);
         let q = |v: f32| (unit(v) * 255.0).round() as u8;
         let (w, h) = (u32::from(cols), u32::from(rows));
