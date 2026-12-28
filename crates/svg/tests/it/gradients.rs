@@ -270,6 +270,9 @@ fn stops_between_close_spot_inks_keep_places_of_their_own() {
     let svg = export(&d, &ExportOptions::default());
     let offsets: Vec<f64> = svg.split("<stop offset=\"").skip(1).map(|s| s.split('"').next().unwrap().parse().unwrap()).collect();
     assert!(offsets.len() > 3 && offsets.windows(2).all(|w| w[0] < w[1]), "{offsets:?}");
+    // The gradient's own stops keep their places and colors.
+    assert_eq!((offsets.first(), offsets.last()), (Some(&0.5), Some(&0.5001)));
+    assert!(svg.contains("offset=\"0.5\" stop-color=\"#f05a00\"") && svg.contains("offset=\"0.5001\" stop-color=\"#102060\""), "{svg}");
 }
 
 /// The canvas takes an opacity mask from the colors on screen, so two spot inks in its art mix in them
@@ -333,6 +336,32 @@ fn a_tile_or_symbol_in_a_mask_and_outside_it_has_the_colors_of_each() {
             }
             assert_as_on_canvas(&d, &format!("symbol {symbol}, mask first {mask_first}"));
         }
+    }
+}
+
+/// The tints of an ink defined in RGB go to white otherwise in mask art of a CMYK document than on the
+/// page, so a tile with them is written for each, whichever comes first.
+#[test]
+fn a_tile_with_the_tints_of_an_rgb_ink_serves_a_mask_or_the_page() {
+    let page = Rect::new(0.0, 0.0, 120.0, 80.0);
+    for mask_first in [false, true] {
+        let mut d = from_warm_ink(GradientKind::Linear, "Cool", ColorMode::Cmyk, 0.5);
+        let art = d.layers[0].children().unwrap()[0].clone();
+        d.remove(art.id).unwrap();
+        assert!(d.set_tint_source("Warm", Color::rgb8(240, 90, 0)));
+        let Paint::Gradient(mut g) = art.appearance.fill_paint() else { panic!("a gradient") };
+        g.gradient.stops[1] = GradientStop::new(1.0, Color::cmyk(0.0, 0.0, 0.0, 0.0));
+        assert!(d.source_stops(&mut g.gradient));
+        let tile = area(&mut d, page, Paint::Gradient(g));
+        d.patterns.push(PatternDef::new("Fade", vec![tile.into()]));
+        let plain = area(&mut d, page, pattern_paint("Fade"));
+        let mask = area(&mut d, page, pattern_paint("Fade"));
+        let masked = masked_by(&mut d, page, mask);
+        for n in if mask_first { [masked, plain] } else { [plain, masked] } {
+            d.insert(d.default_layer(), usize::MAX, n).unwrap();
+        }
+        let svg = export(&d, &ExportOptions::default());
+        assert_eq!(svg.matches("<pattern ").count(), 2, "mask first {mask_first}: {svg}");
     }
 }
 

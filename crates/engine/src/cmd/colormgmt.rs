@@ -827,12 +827,18 @@ fn convert_colors(
 }
 
 /// Give the gradient stops of `p` that are linked to one of `bases` the source of its tints
-/// ([`InkColor::stop_source`]) → whether one changed.
+/// ([`InkColor::stop_source`]) → whether one changed. A tint that had a source takes the converted ink's
+/// color at that tint, in a gradient swatch as in the art.
 fn source_stops(p: &mut Paint, bases: &BTreeMap<String, InkColor>) -> bool {
     let Paint::Gradient(g) = p else { return false };
     let mut changed = false;
     for stop in &mut g.gradient.stops {
         let Some(base) = stop.swatch.as_ref().and_then(|name| bases.get(name)) else { continue };
+        if stop.tints.is_some() && stop.tint < 1.0 {
+            let color = base.tinted(stop.tint);
+            changed |= stop.color != color;
+            stop.color = color;
+        }
         let source = base.stop_source(stop);
         changed |= stop.tints != source;
         stop.tints = source;

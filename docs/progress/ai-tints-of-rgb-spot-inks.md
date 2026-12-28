@@ -8,7 +8,7 @@ The editing data of a saved `.ai` file now holds the RGB values of an ink whose 
 
 The CMYK values that an `.ai` file writes beside a tint are the tint's own, not the ink's. They were read as the ink's and then scaled again, which made a flat tint far too light, and could give the swatch the tint's color.
 
-How this is known: in the files I could check, the CMYK values beside each flat tint are those of the RGB mix, and the preview images stored in the files show the RGB mix along gradients to white and between two inks.
+How this is known: in the files checked, the CMYK values beside each flat tint are those of the RGB mix, and the preview images stored in the files show the RGB mix along gradients to white and between two inks.
 
 Not yet: the tints of images colored with such an ink, those that Recolor Artwork makes, and those of a global process color defined in RGB are still scaled from the CMYK values. So are new tints of a swatch that comes from an `.ai` file opened as a library. A gradient from such an ink to a process color other than white mixes in CMYK as before. PDF and EPS files still give the ink a CMYK alternate color, so a viewer shows its tints scaled from that. The plates are right.
 

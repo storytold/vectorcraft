@@ -471,8 +471,9 @@ impl GradientStop {
     pub fn new(offset: f32, color: Color) -> Self {
         Self { offset, color, opacity: 1.0, midpoint: 0.5, swatch: None, tint: 1.0, plates: None, tints: None }
     }
-    /// The color at 100% that the tints of the linked spot ink are mixed from, for a stop that has
-    /// kept its color and link since it was given one ([`TintSource`]).
+    /// The color at 100% that the tints of the linked spot ink are mixed from, for a linked stop that
+    /// still has the color it was given one with ([`TintSource`]). A change of [`Self::swatch`] alone
+    /// keeps the source: [`Self::set_color`] takes it off.
     pub fn tint_source(&self) -> Option<Color> {
         self.tints.filter(|t| self.swatch.is_some() && t.shown == self.color && matches!(t.ink, Color::Rgb { .. })).map(|t| t.ink)
     }

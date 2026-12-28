@@ -108,13 +108,15 @@ impl Document {
         Some(InkColor { color, tints: source.map(|s| s.ink) })
     }
     /// Mix the tints of the spot swatch `name` from the RGB color `ink` for as long as the swatch keeps
-    /// the color it has now. Only a spot swatch with its own color and an RGB source qualifies.
-    pub fn set_tint_source(&mut self, name: &str, ink: Color) {
+    /// the color it has now. Only a spot swatch with its own color and an RGB source qualifies: returns
+    /// false and changes nothing for any other.
+    pub fn set_tint_source(&mut self, name: &str, ink: Color) -> bool {
         if !matches!(ink, Color::Rgb { .. }) {
-            return;
+            return false;
         }
-        let Some(shown) = self.swatch(name).filter(|w| w.spot).and_then(|w| self.own_color(w)) else { return };
+        let Some(shown) = self.swatch(name).filter(|w| w.spot).and_then(|w| self.own_color(w)) else { return false };
         self.tint_sources.insert(name.to_string(), TintSource { shown, ink });
+        true
     }
     /// Give each stop of `g` the source of its swatch's tints ([`InkColor::stop_source`]), or none where
     /// its color is not the swatch's at its tint. Returns whether a stop changed.
@@ -806,8 +808,10 @@ mod tests {
         let mut d = Document::new_with_mode(100.0, 100.0, crate::ColorMode::Cmyk);
         for (name, spot) in [("Harbor", true), ("House", false)] {
             d.swatches.push(Swatch { name: name.into(), paint: Paint::solid(cmyk), global: true, spot });
-            d.set_tint_source(name, rgb);
+            assert_eq!(d.set_tint_source(name, rgb), spot, "{name}");
         }
+        assert!(!d.set_tint_source("Missing", rgb));
+        assert!(!d.set_tint_source("Harbor", Color::lab(50.0, 20.0, 10.0)), "the RGB source stays");
         assert_eq!(d.tint_sources.keys().collect::<Vec<_>>(), ["Harbor"], "a process color takes none");
         assert_eq!(d.tint_paint("Harbor", 0.5).unwrap(), linked_at(rgb.tinted(0.5), "Harbor", 0.5));
         assert_eq!(d.tint_paint("Harbor", 1.0).unwrap(), linked(cmyk, "Harbor"), "the full ink stays in CMYK");

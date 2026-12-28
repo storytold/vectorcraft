@@ -46,9 +46,10 @@ fn brush_key_conversion_handles_styles_unmatched_and_unreadable_keys() {
     }
 }
 
-/// Character and paragraph style stops keep the source of their converted ink.
+/// The stops of character and paragraph styles and of gradient swatches keep the source of their
+/// converted ink, and their tints are mixed from it.
 #[test]
-fn style_gradient_stops_follow_the_converted_tint_source() {
+fn style_and_swatch_gradient_stops_follow_the_converted_tint_source() {
     use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop, Paint, Swatch};
     use vectorcraft_doc::{ColorMode, Document, TextStyleDef};
 
@@ -65,7 +66,9 @@ fn style_gradient_stops_follow_the_converted_tint_source() {
         ],
     );
     assert!(d.source_stops(&mut g));
-    let paint = serde_json::to_value(Paint::Gradient(Box::new(GradientPaint::new(g)))).unwrap();
+    let paint = Paint::Gradient(Box::new(GradientPaint::new(g)));
+    d.swatches.push(Swatch { name: "Ink Fade".into(), paint: paint.clone(), global: false, spot: false });
+    let paint = serde_json::to_value(paint).unwrap();
     let mut character = TextStyleDef::new("Ink Fill", Default::default());
     character.attrs.insert("fill".into(), paint.clone());
     d.char_styles.push(character);
@@ -74,8 +77,9 @@ fn style_gradient_stops_follow_the_converted_tint_source() {
     d.para_styles.push(paragraph);
 
     cmd::colormgmt::convert_art_and_style_colors(&mut d, &|c| if *c == old { new } else { *c }, &|_| converted, false);
-    for value in [&d.char_styles[0].attrs["fill"], &d.para_styles[0].char_attrs["stroke"]] {
-        let Paint::Gradient(g) = serde_json::from_value(value.clone()).unwrap() else { panic!("a gradient") };
+    let in_styles = [&d.char_styles[0].attrs["fill"], &d.para_styles[0].char_attrs["stroke"]].map(|v| serde_json::from_value(v.clone()).unwrap());
+    for paint in in_styles.into_iter().chain([d.swatch("Ink Fade").unwrap().paint.clone()]) {
+        let Paint::Gradient(g) = paint else { panic!("a gradient") };
         assert_eq!(g.gradient.stops[0].color, converted.tinted(0.5));
         assert_eq!(g.gradient.stops[1].color, new);
         assert!(g.gradient.stops.iter().all(|s| s.tint_source() == Some(converted)));
