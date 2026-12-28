@@ -25082,7 +25082,10 @@ path ends are written as plain dashes from the start of each path. The file hold
 corners open again with VectorCraft's default limit of 10. A spot color at a low tint opens again with its
 ink's color changed (at 0% as white), a spot swatch without a name opens as a process color, and one whose color is
 not known is written as black at its tint. The `warnings` name each of these losses the document had. A coordinate
-past the 32-bit range, and a file larger than the CMX import reads, are refused with a message.
+past the 32-bit range, and a file larger than the CMX import reads, are refused with a message. A drawing opens
+with at most 10,000 layers and 1,000 pages, which must fit side by side, 36 pt apart, in 4,000,000 pt, and in the web
+app with fewer objects and points than a file may hold. A file past one of these is still written, and the `warnings` say that parts of it
+are left out when it is opened again.
 
 ## Printing
 

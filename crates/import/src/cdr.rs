@@ -147,6 +147,11 @@ const MAX_GUIDES: usize = 100_000;
 const MAX_LAYERS: usize = 10_000;
 /// The most spot colors kept as swatches: VectorCraft's own limit. The others become process colors.
 const MAX_SPOTS: usize = 10_000;
+/// The bytes of one point of a curve in a `.cmx` file: two coordinates of 4 bytes and its type.
+const CMX_POINT_BYTES: usize = 9;
+/// The fewest bytes a curve or group takes in a `.cmx` file: a curve has a header of 4 bytes and at
+/// least two points, and a group takes more.
+const CMX_OBJECT_BYTES: usize = 4 + 2 * CMX_POINT_BYTES;
 
 /// Raise the bitmap limits when the file qualifies for a larger raster allowance.
 pub(super) fn limits_for_len(len: usize) -> Limits {
@@ -246,6 +251,40 @@ pub fn import_cmx_from(file: Source<'_>) -> Result<(Document, Vec<String>)> {
     let d = read_drawing(file, craft_cdr::read_cmx, craft_cdr::read_cmx_from, refused)?;
     let (doc, warnings, _) = build(&d, &[], &[], cmx_note, CMX_PAGES_CUT, CMX_BITMAPS_CUT, Some(CMX_ARROWHEADS_FLATTEN));
     Ok((doc, warnings))
+}
+
+/// Whether the import of the `.cmx` file that `craft_cdr::write_cmx` makes of `d` keeps every page and
+/// layer. This frees the art of `d`.
+pub fn cmx_pages_open_whole(mut d: cd::Drawing) -> bool {
+    for l in d.pages.iter_mut().flat_map(|p| &mut p.layers) {
+        l.objects = Vec::new();
+    }
+    let mut b = shapes::Builder::new();
+    b.document(&d);
+    !b.notes.contains(&Warning::TooDeep)
+}
+
+/// Whether [`import_cmx`] has room for every object and anchor of `bytes`, a `.cmx` file that
+/// `craft_cdr::write_cmx` wrote within the default [`Limits`].
+pub fn cmx_opens_whole(bytes: &[u8]) -> bool {
+    cmx_opens_within(bytes, room::Room::FULL.anchors, room::Room::FULL.objects)
+}
+
+/// [`cmx_opens_whole`] for a document that may hold `anchors` anchors and `objects` objects besides its
+/// layers. `bytes` is only read when it is long enough to hold more than that; when it is read and is not
+/// a valid `.cmx` file, this is false.
+pub fn cmx_opens_within(bytes: &[u8], anchors: usize, objects: usize) -> bool {
+    let limits = Limits::default();
+    // The file's length bounds its anchors and objects, so a small file is not read.
+    let most_anchors = limits.coordinates.min(bytes.len() / CMX_POINT_BYTES);
+    let most_objects = limits.objects.min(bytes.len() / CMX_OBJECT_BYTES);
+    if most_anchors <= anchors && most_objects <= objects {
+        return true;
+    }
+    craft_cdr::read_cmx(bytes, limits).is_ok_and(|d| {
+        let takes = room::Room::of_curves(d.pages.iter().flat_map(|p| &p.layers).flat_map(|l| &l.objects));
+        takes.anchors <= anchors && takes.objects <= objects
+    })
 }
 
 /// Maps a `.cdr` file within the given limits and returns the document and the mapping's own notes.
