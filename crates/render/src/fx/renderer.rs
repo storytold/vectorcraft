@@ -1280,6 +1280,12 @@ impl Renderer {
                 }
                 None if three_d => self.separate_group_three_d(f, symbols, a, &art),
                 None if draws_from_whole_color(&a.appearance.effects) => crate::proof::generated_colors(f.doc, f.opts, &art),
+                None if matches!(a.kind, NodeKind::PlacedDocument(_)) => {
+                    // Geometry expands a placed read in the file's original inks. Its spot
+                    // swatches are available in the mounted document, as they were during expansion.
+                    let mounted = symbols.placed_resources();
+                    crate::proof::generated_colors(mounted.as_deref().unwrap_or(f.doc), f.opts, &art)
+                }
                 None => crate::proof::generated_black(f.doc, proof, &art),
             });
             if !Arc::ptr_eq(&made, &art) {
