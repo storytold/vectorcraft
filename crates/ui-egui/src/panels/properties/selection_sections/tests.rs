@@ -2,6 +2,7 @@ use super::super::document_sections::tests::show_directly;
 use super::*;
 use crate::i18n::LangExt as _;
 use crate::tests::panel_harness::Panel;
+use craft::behavior::Mixed;
 use craft::ui::contract::Role;
 use serde_json::{Value, json};
 use vectorcraft_tools::PointerKind;
@@ -272,6 +273,75 @@ fn the_pointer_over_an_align_button_runs_the_align_section_alone() {
     assert!(runs[Section::Align as usize] > 0, "the pointer runs the Align section: {runs:?}");
     assert_eq!(runs[Section::Transform as usize], 0, "no frame runs the Transform section");
     assert_eq!(runs.iter().sum::<u64>(), runs[Section::Align as usize], "no frame runs another section: {runs:?}");
+}
+
+/// The menu of More Align options sets how Align measures objects: each row shows whether its preference is on and turns
+/// it on. The rows are the Align panel's, with their names and preferences.
+#[test]
+fn more_align_options_sets_how_align_measures() {
+    let mut panel = one_rectangle();
+    let open = |panel: &mut Panel, submenu: bool| {
+        panel.click("More Align options");
+        if submenu {
+            panel.click_menu_item("Align to Glyph Bounds");
+        }
+        panel.frame();
+    };
+    let on = |panel: &Panel| {
+        let app = panel.app();
+        let prefs = &app.session.prefs;
+        [prefs.use_preview_bounds, prefs.align_optical_centers, prefs.align_glyph_bounds_point, prefs.align_glyph_bounds_area]
+    };
+    let mut expected = [false; 4];
+    assert_eq!(on(&panel), expected, "off by default");
+    let rows = [("Use Preview Bounds", false), ("Align by Optical Center", false), ("Point Text", true), ("Area Text", true)];
+    for (i, (row, submenu)) in rows.into_iter().enumerate() {
+        open(&mut panel, submenu);
+        assert_eq!(panel.toggled_role(row, Role::MENU_ITEM_CHECK_BOX), Some(Mixed::Same(false)), "{row} is off");
+        panel.click_menu_item(row);
+        expected[i] = true;
+        assert_eq!(on(&panel), expected, "{row} turns its preference on");
+        panel.frame();
+        open(&mut panel, submenu);
+        assert_eq!(panel.toggled_role(row, Role::MENU_ITEM_CHECK_BOX), Some(Mixed::Same(true)), "{row} is checked");
+        for _ in 0..=usize::from(submenu) {
+            panel.key(egui::Key::Escape, egui::Modifiers::NONE);
+        }
+        panel.frame();
+        assert!(!panel.shows("Use Preview Bounds"), "the menu closes");
+    }
+}
+
+/// Show Panel in the menu of More Align options shows the Align panel, which has the rest of the Align controls, and
+/// leaves it shown when its flyout is open or it already floats. A panel closed with its tab group comes back with it.
+#[test]
+fn more_align_options_shows_the_align_panel() {
+    let mut panel = one_rectangle();
+    panel.app().run("window.workspace", json!({"name": "Layout"})).unwrap();
+    panel.app().ui.open_panel = None;
+    panel.frame();
+    assert!(!crate::panel_docking::visible(&panel.app(), "align"), "its flyout is closed");
+    let show = |panel: &mut Panel| {
+        panel.click("More Align options");
+        panel.click_menu_item("Show Panel");
+        panel.frame();
+        let app = panel.app();
+        assert!(crate::panel_docking::visible(&app, "align"), "{}", app.ui.status);
+    };
+    for _ in 0..2 {
+        show(&mut panel);
+        assert_eq!(panel.app().ui.open_panel.as_deref(), Some("align"), "its flyout is open");
+    }
+    // Closed with its tab group, it comes back with the group's other tabs.
+    crate::panel_docking::hide_group(&mut panel.app(), "align").unwrap();
+    let group = panel.app().ui.docking_hidden_groups.last().cloned().unwrap();
+    assert!(group.len() > 1, "Align shares its group: {group:?}");
+    assert_eq!(group.iter().find(|id| crate::panel_docking::open(&panel.app().ui, id)), None, "the group is closed");
+    show(&mut panel);
+    assert_eq!(group.iter().find(|id| !crate::panel_docking::open(&panel.app().ui, id)), None, "the whole group is back");
+    panel.app().run("window.panel.float", json!({"panel": "align"})).unwrap();
+    panel.frame();
+    show(&mut panel);
 }
 
 /// A change made outside the sections shows in them: an opacity and a weight set by a command, undone and redone,

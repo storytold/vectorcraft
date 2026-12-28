@@ -35,7 +35,8 @@ use std::sync::Arc;
 use craft_geom::FillRule;
 use kurbo::{Affine, BezPath, Point, Rect, Shape as _, Vec2};
 use serde_json::{Value, json};
-use vectorcraft_doc::{Appearance, CharStyle, Document, Node, NodeId, NodeKind, TextObject};
+use vectorcraft_color::Paint;
+use vectorcraft_doc::{Appearance, CharStyle, Document, Node, NodeId, NodeKind, TextObject, TextRun};
 use vectorcraft_text::retype::{GlyphMatch, MAX_NEAR_KEYS, NEAR_SHAPE_WORK, NearKey, RetypeIndex, Script, near_key};
 use vectorcraft_text::{FontDb, TextLayout};
 
@@ -1197,6 +1198,38 @@ impl Made {
             blend: l.blend,
             image: l.image,
         }
+    }
+}
+
+/// Set distinct sampled fills on one already verified image text line. Spaces keep the preceding
+/// glyph's fill. Minor color differences from antialiasing or compression leave the pooled color.
+fn apply_image_ink(text: &mut TextObject, fills: &[Option<Paint>]) {
+    let [original] = text.runs.as_slice() else { return };
+    let same_ink = |a: &Paint, b: &Paint| {
+        a.color().zip(b.color()).map_or(a == b, |(a, b)| a.to_rgb().into_iter().zip(b.to_rgb()).all(|(a, b)| (a - b).abs() <= 6.0 / 255.0))
+    };
+    let Some(first) = fills.iter().flatten().next() else { return };
+    if fills.iter().flatten().all(|fill| same_ink(fill, &original.style.fill)) {
+        return;
+    }
+    let mut fills = fills.iter();
+    let mut runs: Vec<TextRun> = Vec::new();
+    let mut fill = first;
+    for ch in original.text.chars() {
+        if ch != ' ' {
+            let Some(next) = fills.next() else { return };
+            fill = next.as_ref().unwrap_or(&original.style.fill);
+        }
+        if let Some(last) = runs.last_mut().filter(|last| same_ink(&last.style.fill, fill)) {
+            last.text.push(ch);
+        } else {
+            let mut style = original.style.clone();
+            style.fill = fill.clone();
+            runs.push(TextRun::new(ch.to_string(), style));
+        }
+    }
+    if fills.next().is_none() && !runs.is_empty() {
+        text.runs = runs;
     }
 }
 
@@ -3172,7 +3205,11 @@ impl Matched {
         // Joining lines takes at most four tries' work per glyph (see [`Block::made`]), with room
         // for small blocks.
         let mut budget = lines.iter().map(|l| l.pieces.len()).fold(0usize, usize::saturating_add).saturating_mul(24).saturating_add(256);
-        let lines = blocks(lines, follows, system_layout, &mut budget);
+        let mut lines = blocks(lines, follows, system_layout, &mut budget);
+        for line in lines.iter_mut().filter(|line| line.image.is_some()) {
+            let fills: Vec<_> = line.pieces.iter().map(|id| at.get(id).and_then(|&i| pieces.get(i)?.sampled.as_ref()?.fill())).collect();
+            apply_image_ink(&mut line.t, &fills);
+        }
         Retyped { lines, unmatched, letters_unmatched: letters_unmatched.len(), not_read, truncated, installed }
     }
 }

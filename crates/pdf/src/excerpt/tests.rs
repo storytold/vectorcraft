@@ -221,6 +221,40 @@ fn a_missing_content_object_keeps_its_number_free() {
     assert_eq!(table.places.keys().next_back().copied(), Some(missing as u32 + 1));
 }
 
+/// An object that a revision frees stays out of the excerpt, until a later revision uses its number
+/// again (ISO 32000-2, 7.5.4).
+#[test]
+fn an_object_that_a_revision_frees_is_not_brought_back() {
+    let file = two_pages();
+    let previous = last_section(Source::Borrowed(&file)).unwrap();
+    let used = |file: &[u8]| Table::read(Source::Borrowed(file), MAX_ENTRIES).unwrap().places.into_keys().collect::<Vec<u32>>();
+    // The last number is that of the excerpt's own cross-reference stream.
+    let excerpt_uses = |file: &[u8]| {
+        let mut numbers = used(&excerpt_of(file, &[0]).unwrap());
+        numbers.pop();
+        numbers
+    };
+    let all = used(&file);
+    let without: Vec<u32> = all.iter().copied().filter(|number| *number != 4).collect();
+    assert_eq!((all.len(), excerpt_uses(&file)), (without.len() + 1, all.clone()));
+    for stream in [false, true] {
+        let mut freed = file.clone();
+        let xref = freed.len();
+        let trailer = format!("/Size 20 /Root 1 0 R /Prev {previous}");
+        if stream {
+            let dict = format!("<< /Type /XRef /Index [0 1 4 1] /W [1 0 0] /Length 2 {trailer} >>");
+            write!(freed, "19 0 obj\n{dict}\nstream\n\0\0\nendstream\nendobj\n").unwrap();
+        } else {
+            write!(freed, "xref\n0 1\n0000000004 65535 f \n4 1\n0000000000 00001 f \ntrailer\n<< {trailer} >>\n").unwrap();
+        }
+        write!(freed, "startxref\n{xref}\n%%EOF\n").unwrap();
+        assert_eq!(excerpt_uses(&freed), without, "in a stream: {stream}");
+
+        let again = updated(freed, &[(4, "<< /Length 6 >>\nstream\n/Im Do\nendstream".into())]);
+        assert_eq!(excerpt_uses(&again), all, "in a stream: {stream}");
+    }
+}
+
 /// The size of a classic section covers every object number listed in that section.
 #[test]
 fn a_classic_table_needs_a_valid_size() {

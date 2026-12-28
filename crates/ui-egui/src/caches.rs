@@ -152,7 +152,7 @@ pub struct CanvasCache {
     pub slices: Option<SliceCache>,
     /// The art the auto slices of [`Self::slices`] cover, brush art and effects included.
     pub slice_reach: Option<SliceReach>,
-    /// The print tiling's pages for the document revision, PPD file stamp and stroke trimming key (View → Show Print Tiling).
+    /// The print tiling's pages for the document revision, PPD file stamp and live art inputs (View → Show Print Tiling).
     pub print_tiling: Option<PrintTilingCache>,
     /// When the cached tiling last failed, for bounded retries of an unchanged PPD.
     pub print_tiling_failed: Option<crate::print::PpdInstant>,
@@ -619,8 +619,18 @@ pub struct SymbolInstances {
     pub shared: Option<Option<String>>,
 }
 
-/// [`CanvasCache::print_tiling`]: pages for (document uid, revision), the PPD file stamp and stroke trimming.
-pub type PrintTilingCache = (((u64, u64), Option<crate::print::PpdStamp>, u64), std::sync::Arc<Vec<vectorcraft_pdf::TilingPage>>);
+/// [`CanvasCache::print_tiling`]: pages and the inputs of the completed layout.
+pub type PrintTilingCache = (PrintTilingInputs, Arc<Vec<vectorcraft_pdf::TilingPage>>);
+
+/// Layout inputs and the last comparison of the document's held placed files.
+pub struct PrintTilingInputs {
+    /// The document uid and revision, PPD stamp, stroke trimming, plug-ins and font layout.
+    pub(crate) key: ((u64, u64), Option<crate::print::PpdStamp>, [u64; 3]),
+    /// The process-wide read revision at which the document's placed reads were last checked.
+    pub(crate) checked_reads: u64,
+    /// The document's full parsed files, including the files that they place.
+    pub(crate) placed_reads: Vec<u64>,
+}
 
 /// [`CanvasCache::shape_angle`]: the selected live shape's angle, for (document uid, revision, kind
 /// of shape).

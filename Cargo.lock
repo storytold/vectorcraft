@@ -10733,6 +10733,7 @@ dependencies = [
  "serde",
  "serde_json",
  "vectorcraft-brush",
+ "vectorcraft-cad",
  "vectorcraft-color",
  "vectorcraft-doc",
  "vectorcraft-effects",

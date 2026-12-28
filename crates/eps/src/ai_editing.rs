@@ -376,7 +376,7 @@ mod writer;
 mod zstd;
 pub(crate) use vectorcraft_eps_read::ai_editing::{
     COMPACT_UNLINKED_MASK, CREATOR_TEXT, IMAGES_IN_PROFILE, LAST_LINES_BY_DIRECTION, LAYER_DIM_ALL_ART_KEY, LAYER_MASK_KEY, PATTERN_RASTER_CANVAS,
-    SCRIBBLE_ANGLES, SUBLAYER_KEY, TEMPLATE_LAYERS_FLAGGED, scribble_angle,
+    SCRIBBLE_ANGLES, SUBLAYER_KEY, TEMPLATE_LAYERS_FLAGGED,
 };
 
 use program::Program;
@@ -552,6 +552,13 @@ struct Refused {
     names: HashSet<String>,
     past: HashSet<String>,
     times: usize,
+    pattern_links: Option<PatternLinkPlan>,
+}
+
+#[derive(Clone)]
+struct PatternLinkPlan {
+    ids: HashSet<u32>,
+    listed: Vec<usize>,
 }
 
 impl Refused {
@@ -560,7 +567,7 @@ impl Refused {
     /// ([`writer::Writer::patterned_panel_styles`]). Names already here change nothing, and the
     /// objects linked to the styles of those in [`Self::past`] stay without their links.
     fn again(&self, whole: bool, late: HashSet<String>, past: HashSet<String>) -> Option<Self> {
-        let mut again = Self { names: self.names.clone(), past: self.past.clone(), times: self.times + 1 };
+        let mut again = Self { names: self.names.clone(), past: self.past.clone(), times: self.times + 1, pattern_links: self.pattern_links.clone() };
         let (names, mut added) = if whole { (&mut again.names, late) } else { (&mut again.past, past) };
         added.retain(|name| !names.contains(name) && !self.past.contains(name));
         let any = !added.is_empty();
@@ -782,7 +789,7 @@ fn export_held_inner(
     (w.symbol_styled, w.pattern_styled) = (symbol_styled, pattern_styled);
     (w.unbaked_type, w.expanded_type) = (unbaked_type, expanded_type);
     w.distorted_patterns = writer::distorted_patterns(doc);
-    w.panel_styles(own_styles, &refused.names, &refused.past);
+    w.panel_styles(own_styles, &refused.names, &refused.past, refused.pattern_links.as_ref().map(|plan| &plan.ids));
     weigh_warps(&mut w, unstyled_warps);
     if keep_wraps {
         // The document before baking, which leaves the wrap objects that may be written as they are
@@ -850,9 +857,22 @@ fn export_held_inner(
         return retry((keep_wraps, designs_live, fewer, crowded.after(image_effects, fewer, objects)));
     }
     let whole = !w.art_left_out();
-    // The panel's styles with pattern fills: their patterns add definitions.
+    // Styles that use patterns wait until the art and swatches have their resources.
     let (late, past) = w.patterned_panel_styles();
-    if let Some(refused) = refused.again(whole, late, past) {
+    let whole = whole && refused.pattern_links.as_ref().is_none_or(|plan| w.keeps_pattern_links(&plan.listed));
+    let again = refused.again(whole, late, past).or_else(|| {
+        if !whole || refused.pattern_links.is_some() || refused.times >= MAX_LINK_RETRIES {
+            return None;
+        }
+        let (ids, listed) = w.plan_pattern_links()?;
+        Some(Refused {
+            names: refused.names.clone(),
+            past: refused.past.clone(),
+            times: refused.times + 1,
+            pattern_links: Some(PatternLinkPlan { ids, listed }),
+        })
+    });
+    if let Some(refused) = again {
         let held = (keep_wraps, designs_live, image_effects, crowded);
         let (mut out, again_whole) = export_held_inner(source, o, max_objects, held, eps_page, &refused)?;
         if again_whole {

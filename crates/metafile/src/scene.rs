@@ -6,6 +6,7 @@
 //! as one colour in both formats.
 
 use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::Arc;
 
 use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, Shape};
@@ -1195,28 +1196,36 @@ fn painted_bounds(n: &Node) -> Option<Rect> {
 /// Write a pattern fill's tiles (`ops` from each start in `starts` to the next, the last to the
 /// end) with fewer shapes, when every tile drew the same plain fills: each tile's clip is left out
 /// where what it clips lies inside it already, then the n-th fill of every tile becomes one path.
-/// The tiles don't overlap ([`tiles_apart`]), so the picture is the same. → whether they merged.
+/// The tiles don't overlap ([`tiles_apart`]), so the picture is the same. The outline of each tile is
+/// dropped once it is in its merged path. → whether they merged; `ops` is unchanged when they did not.
 fn merge_tiles(ops: &mut Vec<Op>, starts: &[usize]) -> bool {
     let Some(&first) = starts.first() else { return false };
     let ends = starts.iter().skip(1).copied().chain([ops.len()]);
-    let mut tiles: Vec<Vec<(BezPath, FillRule, [u8; 3])>> = Vec::with_capacity(starts.len());
+    let mut tiles: Vec<Range<usize>> = Vec::with_capacity(starts.len());
     for (start, end) in starts.iter().copied().zip(ends) {
         let Some(fills) = ops.get(start..end).and_then(plain_fills) else { return false };
         // A tile off the page draws nothing.
         if !fills.is_empty() {
-            tiles.push(fills);
+            tiles.push(start + fills.start..start + fills.end);
         }
     }
+    let look = |at: usize| match ops.get(at) {
+        Some(Op::Fill { rule, rgb, .. }) => Some((*rule, *rgb)),
+        _ => None,
+    };
     let Some((shape, rest)) = tiles.split_first() else { return false };
-    let same = |t: &Vec<(BezPath, FillRule, [u8; 3])>| t.len() == shape.len() && t.iter().zip(shape).all(|(a, b)| (a.1, a.2) == (b.1, b.2));
-    if shape.is_empty() || !rest.iter().all(same) {
+    let same = |t: &Range<usize>| t.len() == shape.len() && t.clone().zip(shape.clone()).all(|(a, b)| look(a) == look(b));
+    if !rest.iter().all(same) {
         return false;
     }
-    let mut merged: Vec<Op> = shape.iter().map(|(_, rule, rgb)| Op::Fill { path: BezPath::new(), rule: *rule, rgb: *rgb, paint: None }).collect();
-    for tile in &tiles {
-        for (op, (path, _, _)) in merged.iter_mut().zip(tile) {
-            if let Op::Fill { path: all, .. } = op {
-                all.extend(path.elements().iter().copied());
+    let mut merged: Vec<Op> = Vec::with_capacity(shape.len());
+    for tile in tiles {
+        for (k, op) in ops.get_mut(tile).into_iter().flatten().enumerate() {
+            let Op::Fill { path, rule, rgb, .. } = op else { continue };
+            let path = std::mem::take(path);
+            match merged.get_mut(k) {
+                Some(Op::Fill { path: all, .. }) => all.extend(path),
+                _ => merged.push(Op::Fill { path, rule: *rule, rgb: *rgb, paint: None }),
             }
         }
     }
@@ -1225,26 +1234,18 @@ fn merge_tiles(ops: &mut Vec<Op>, starts: &[usize]) -> bool {
     true
 }
 
-/// A tile's ops as plain fills: fills, or fills inside one clip that lies around them all
-/// already (a tile clipped to its cell). `None` for anything else (strokes, images, clips that cut).
-fn plain_fills(ops: &[Op]) -> Option<Vec<(BezPath, FillRule, [u8; 3])>> {
-    let inner = match ops {
+/// Where the fills are in a tile's ops when it draws plain fills: fills alone, or fills inside one clip
+/// that lies around them all already (a tile clipped to its cell). `None` for anything else (strokes,
+/// images, clips that cut).
+fn plain_fills(ops: &[Op]) -> Option<Range<usize>> {
+    match ops {
         [Op::Clip { path, .. }, inner @ .., Op::Unclip] => {
             let hull = convex_polygon(path)?;
-            inner
-                .iter()
-                .all(|op| matches!(op, Op::Fill { path, .. } if path.elements().iter().all(|el| el_points(el).all(|p| inside(&hull, p)))))
-                .then_some(inner)?
+            let within = |op: &Op| matches!(op, Op::Fill { path, .. } if path.elements().iter().all(|el| el_points(el).all(|p| inside(&hull, p))));
+            inner.iter().all(within).then_some(1..1 + inner.len())
         }
-        all => all,
-    };
-    inner
-        .iter()
-        .map(|op| match op {
-            Op::Fill { path, rule, rgb, .. } => Some((path.clone(), *rule, *rgb)),
-            _ => None,
-        })
-        .collect()
+        all => all.iter().all(|op| matches!(op, Op::Fill { .. })).then_some(0..all.len()),
+    }
 }
 
 /// The points of a path element (a curve lies inside its control points' hull).
@@ -1375,6 +1376,41 @@ mod merge_tests {
         assert!(plain_fills(&[clip.clone(), past, Op::Unclip]).is_none());
         let within =
             Op::Fill { path: poly(&[(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)]), rule: FillRule::NonZero, rgb: [255, 0, 0], paint: None };
-        assert_eq!(plain_fills(&[clip, within, Op::Unclip]).map(|f| f.len()), Some(1));
+        assert_eq!(plain_fills(&[clip, within, Op::Unclip]), Some(1..2));
+    }
+
+    /// The outlines of tiles that merge move into the merged paths and are not copied. Tiles in other
+    /// colors keep theirs.
+    #[test]
+    fn tiles_merge_without_a_copy_of_their_outlines() {
+        let square = |x: f64| poly(&[(x, 0.0), (x + 10.0, 0.0), (x + 10.0, 10.0), (x, 10.0)]);
+        let fill = |x: f64, red: u8| Op::Fill { path: square(x), rule: FillRule::NonZero, rgb: [red, 0, 0], paint: None };
+        let clip = |x: f64| Op::Clip { path: square(x), rule: FillRule::NonZero };
+        let paths = |ops: &[Op]| -> Vec<BezPath> {
+            let path = |op: &Op| if let Op::Fill { path, .. } = op { Some(path.clone()) } else { None };
+            ops.iter().filter_map(path).collect()
+        };
+        // What is before the tiles stays, and a tile off the page draws nothing.
+        let mut ops = vec![clip(0.0), clip(0.0), fill(0.0, 1), fill(0.0, 2), Op::Unclip, clip(20.0), fill(20.0, 1), fill(20.0, 2), Op::Unclip];
+        assert!(merge_tiles(&mut ops, &[1, 5, 9]));
+        assert!(matches!(ops.as_slice(), [Op::Clip { .. }, Op::Fill { rgb: [1, 0, 0], .. }, Op::Fill { rgb: [2, 0, 0], .. }]));
+        let both: BezPath = square(0.0).into_iter().chain(square(20.0)).collect();
+        assert_eq!(paths(&ops), [both.clone(), both]);
+
+        let mut one = vec![fill(0.0, 1)];
+        let outline = |ops: &[Op]| if let [Op::Fill { path, .. }] = ops { Some(path.elements().as_ptr()) } else { None };
+        let before = outline(&one);
+        assert!(before.is_some() && merge_tiles(&mut one, &[0]));
+        assert_eq!(outline(&one), before, "the outline is the same memory");
+
+        // Another color, another fill rule and another number of fills.
+        let even_odd = Op::Fill { path: square(20.0), rule: FillRule::EvenOdd, rgb: [1, 0, 0], paint: None };
+        for second in [vec![fill(20.0, 2)], vec![even_odd], vec![fill(20.0, 1), fill(40.0, 1)]] {
+            let mut mixed = vec![fill(0.0, 1)];
+            mixed.extend(second);
+            let before = paths(&mixed);
+            assert!(!merge_tiles(&mut mixed, &[0, 1]));
+            assert_eq!(paths(&mixed), before);
+        }
     }
 }
