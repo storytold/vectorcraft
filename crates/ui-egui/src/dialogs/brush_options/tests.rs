@@ -1075,6 +1075,45 @@ fn the_rows_and_the_preview_show_in_full_in_a_wide_and_in_a_narrow_dialog() {
     }
 }
 
+/// Each value of a Calligraphic brush has its name before its number, in a wide and in a narrow window.
+#[test]
+fn the_calligraphic_values_have_their_names_before_them() {
+    use craft::ui::contract::Role;
+
+    for window in [1200.0, 420.0] {
+        let panel = dialog_in_window(app(), window, |app| open(app, "6 pt. Flat"));
+        for name in ["Angle:", "Roundness:", "Size:"] {
+            // The colon is a text of its own.
+            let runs = panel.painted_runs(name.trim_end_matches(':'));
+            let [(caption, clip, false)] = runs[..] else { panic!("{name} in a window {window} wide: {runs:?}") };
+            let number = uncut(&panel, name, Role::SPIN_BUTTON);
+            assert!(clip.contains_rect(caption), "{name}: {caption:?} in {clip:?}");
+            assert!(caption.right() <= number.left(), "{name}: {caption:?} and {number:?}");
+            assert!(number.y_range().contains(caption.center().y), "{name}: {caption:?} and {number:?}");
+        }
+    }
+}
+
+/// The help line under a Variation of 0 shows in full and does not widen the dialog, in a wide and in a narrow window.
+#[test]
+fn the_help_of_a_zero_variation_keeps_the_dialogs_width() {
+    let help = tl!("At a Variation of 0, the value does not change.");
+    for window in [1200.0, 420.0] {
+        let mut panel = dialog_in_window(app(), window, |app| open(app, "6 pt. Flat"));
+        assert_eq!(panel.painted(help), []);
+        let edge = right_edge(&panel);
+        set(&mut panel.app(), json!({"angleMode": "random"}));
+        for _ in 0..6 {
+            panel.advance(0.1);
+            panel.frame();
+        }
+        let runs = panel.painted_runs(help);
+        let [(shown, clip, false)] = runs[..] else { panic!("in a window {window} wide: {runs:?}") };
+        assert!(clip.contains_rect(shown), "in a window {window} wide: {shown:?} in {clip:?}");
+        assert!((right_edge(&panel) - edge).abs() < 1.0, "in a window {window} wide: {} and {edge}", right_edge(&panel));
+    }
+}
+
 /// The colors of a brush continue on the next line in a narrow window, with the eyedropper after them.
 #[test]
 fn many_key_colors_show_in_full_in_a_narrow_dialog() {

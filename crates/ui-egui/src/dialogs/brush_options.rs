@@ -28,7 +28,7 @@
 
 use std::sync::{Arc, Mutex, PoisonError};
 
-use craft::ui::contract::{Bind, Entry, Props as _, Show as _, ShowContainer as _, WrapWidth};
+use craft::ui::contract::{Bind, Entry, Props as _, Show as _, ShowContainer as _, Sizing, WrapWidth};
 use craft::ui::display::{Picture, PictureSize};
 use craft::ui::form::{Field, FieldDecimals, SliderField, SliderFieldLayout};
 use craft::ui::layout_components::{Row, Stack};
@@ -657,7 +657,7 @@ fn variation_row(key: &'static str, label: Label, suffix: &'static str, decimals
                 edits.push((mode_id.clone(), FieldValue::Text(picked.clone())));
             }
             let spread = clamped(d, &variation_id, (0.0, max));
-            let field = Field::new(tl!("Variation:")).id_salt("variation");
+            let field = Field::new(tl!("Variation:")).id_salt("variation").sizing(Sizing::Content);
             super::variation::zero_variation_help(field, mode != Variation::Fixed.id(), spread).show(ui, |ui, _| {
                 let typed = NumberField::new(tl!("Variation:"), Bind::given(Some(spread)))
                     .range(0.0..=max)
@@ -677,7 +677,6 @@ fn variation_row(key: &'static str, label: Label, suffix: &'static str, decimals
         shown.output
     })
     .companions(companions)
-    .full_width()
 }
 
 /// The drawing whose resources the stroke preview paints with, as it was when the dialog opened, in the profiles the
