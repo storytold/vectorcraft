@@ -204,6 +204,7 @@ use graph::Graph;
 pub(crate) use graph::{GraphLabels, settle_label_styles};
 #[cfg(test)]
 pub(crate) use legacy_object::{LEGACY_MASK_LEFT_OUT, LEGACY_TEXT_LEFT_OUT, legacy_data_lines};
+pub(crate) use legacy_text::NESTED_MASK_LEFT_OUT;
 #[cfg(test)]
 pub(crate) use on_path::on_path_measured;
 #[cfg(test)]
