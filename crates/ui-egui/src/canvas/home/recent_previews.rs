@@ -3,6 +3,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, TryLockError};
 use std::time::{Duration, Instant};
@@ -75,6 +76,7 @@ pub(crate) struct RecentPreviews {
     /// Cached thumbnails for this context's recent files.
     pub(super) thumbnails: Thumbnails<ThumbKey>,
     probes: JobQueue<PathBuf, Found>,
+    probes_pending: Cell<bool>,
     /// Held by the one probe that may read a preview. The other lane still reads stamps.
     turn: Arc<Mutex<()>>,
     probe_retry_at: Cell<Option<Instant>>,
@@ -101,7 +103,30 @@ impl RecentPreviews {
             }),
             QueueOptions { lanes: 2, name: "recent-previews", ..QueueOptions::default() },
         );
-        Self { ctx, thumbnails, probes, turn: Arc::default(), probe_retry_at: Cell::new(None), entries: RefCell::default() }
+        Self {
+            ctx,
+            thumbnails,
+            probes,
+            probes_pending: Cell::new(false),
+            turn: Arc::default(),
+            probe_retry_at: Cell::new(None),
+            entries: RefCell::default(),
+        }
+    }
+
+    /// Drop waiting probes and cancel running ones while Home is hidden. Keep ready previews and make dropped probes due again.
+    pub(in crate::canvas) fn pause(&mut self) {
+        if !self.probes_pending.get() || craft::ui::runtime::measure::active(&self.ctx) {
+            return;
+        }
+        self.probes_pending.set(false);
+        self.probe_retry_at.set(None);
+        let entries = self.entries.get_mut();
+        for path in self.probes.reprioritize(|_, _| None) {
+            if let Some(entry) = entries.get_mut(&path) {
+                entry.next_check.get_or_insert_with(Instant::now);
+            }
+        }
     }
 
     /// Take finished background probes and update the cache for `recent` without reading files on the calling thread.
@@ -149,8 +174,10 @@ impl RecentPreviews {
     }
 
     fn retry_waiting_probes(&self, now: Instant) {
+        let counts = self.probes.counts();
+        self.probes_pending.set(counts.queued != 0 || counts.running != 0);
         // A cancelled probe may finish without waking Home, even with work still waiting.
-        if self.probes.counts().queued == 0 {
+        if counts.queued == 0 {
             self.probe_retry_at.set(None);
             return;
         }
@@ -184,6 +211,7 @@ impl RecentPreviews {
                 entry.side = side;
                 let (path, stamp, shown_side) = (path.clone(), entry.shown.stamp, entry.shown.side());
                 let (scope, turn) = (ScopeHandle::capture(), Arc::clone(&self.turn));
+                self.probes_pending.set(true);
                 self.probes.submit(path.clone(), Priority::VISIBLE, move |cancel| {
                     scope.run(|| {
                         let current = |found: FileStamp| Some(found) == stamp && shown_side.is_none_or(|shown| shown == side);
@@ -199,6 +227,13 @@ impl RecentPreviews {
         }
         entry.shown.revision()
     }
+}
+
+fn open_checked(path: &Path) -> Result<File, QuickLookError> {
+    let file = open_regular(path)?;
+    let real = opened_path(&file, path).ok();
+    check_read_opened(real.as_deref()).map_err(QuickLookError::Read)?;
+    Ok(file)
 }
 
 /// Read a preview fitted to `side`. Keep the version shown if it is `current`, the probe is canceled,
@@ -229,16 +264,7 @@ fn read_version(
         if cancel.is_cancelled() {
             return Found::Keep;
         }
-        match open_regular(path) {
-            Ok(file) => {
-                let real = opened_path(&file, path).ok();
-                if check_read_opened(real.as_deref()).is_err() {
-                    return Found::New(Version::default());
-                }
-                thumbnail_from_opened(file, MAX_FILE, f64::from(side), f64::from(side), || cancel.is_cancelled())
-            }
-            Err(err) => Err(err),
-        }
+        open_checked(path).and_then(|file| thumbnail_from_opened(file, MAX_FILE, f64::from(side), f64::from(side), || cancel.is_cancelled()))
     };
     if cancel.is_cancelled() {
         return Found::Keep;

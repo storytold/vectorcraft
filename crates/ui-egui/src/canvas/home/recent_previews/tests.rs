@@ -80,6 +80,35 @@ fn measuring_home_leaves_preview_probes_for_the_real_pass() {
 }
 
 #[test]
+fn pausing_home_drops_queued_probes_and_keeps_ready_previews() {
+    let dir = TempDir::new("home-paused-recent-probes");
+    let ready = dir.join("ready.vectorcraft");
+    let waiting = dir.join("waiting.vectorcraft");
+    write_document(&ready, Some((RED, 2)));
+    write_document(&waiting, Some((RED, 2)));
+    let recent = [RecentFile::new(ready.clone(), "Ready"), RecentFile::new(waiting.clone(), "Waiting")];
+    let ready = ThumbKey::Recent(ready);
+    let waiting = ThumbKey::Recent(waiting);
+    let ctx = egui::Context::default();
+    let jobs = Arc::new(ManualJobs::new());
+    let mut source = RecentPreviews::with_jobs(&ctx, jobs.clone());
+
+    finish_probe(&mut source, &recent, &ready, &jobs, Instant::now());
+    let picture = shown(&source, &ready).unwrap();
+    source.revision_with(&waiting, SIDE, Instant::now(), FileStamp::at);
+    assert_eq!(source.probes.counts().queued, 1);
+
+    source.pause();
+    assert_eq!(source.probes.counts().queued, 0);
+    jobs.run_all();
+    assert_eq!(shown(&source, &ready), Some(picture.clone()));
+    assert!(shown(&source, &waiting).is_none());
+
+    finish_probe(&mut source, &recent, &waiting, &jobs, Instant::now());
+    assert_eq!(shown(&source, &waiting), Some(picture));
+}
+
+#[test]
 fn a_recent_native_file_uses_its_embedded_preview_and_keeps_the_icon_without_one() {
     let dir = TempDir::new("home-recent-preview");
     let [with, template, without, invalid, clear, other] =
@@ -203,13 +232,19 @@ fn paints_red(paint: &egui::FullOutput, row: egui::Rect) -> bool {
 /// The view the user picked for Home's recent files is saved, and preferences from before it was saved show the list.
 #[test]
 fn the_home_view_is_saved_and_older_preferences_show_the_list() {
-    let grid = crate::UiState { home_view: RecentView::Grid, ..Default::default() };
+    let grid = crate::UiState { home_view: RecentView::Grid, draw_mode: 1, ..Default::default() };
     let mut saved = serde_json::to_value(&grid).unwrap();
     let back: crate::UiState = serde_json::from_value(saved.clone()).unwrap();
     assert_eq!(back.home_view, RecentView::Grid);
     assert!(saved.as_object_mut().unwrap().remove("home_view").is_some());
-    let older: crate::UiState = serde_json::from_value(saved).unwrap();
+    let older: crate::UiState = serde_json::from_value(saved.clone()).unwrap();
     assert_eq!(older.home_view, RecentView::List);
+    for value in [serde_json::json!("unknown"), serde_json::json!(42)] {
+        saved["home_view"] = value;
+        let back: crate::UiState = serde_json::from_value(saved.clone()).unwrap();
+        assert_eq!(back.home_view, RecentView::List);
+        assert_eq!(back.draw_mode, grid.draw_mode);
+    }
 }
 
 fn row_images(paint: &egui::FullOutput, row: egui::Rect) -> impl Iterator<Item = Arc<egui::Mesh>> {
@@ -221,6 +256,23 @@ fn row_images(paint: &egui::FullOutput, row: egui::Rect) -> impl Iterator<Item =
         }
         _ => None,
     })
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn opening_a_recent_preview_checks_the_open_file_against_the_read_roots() {
+    use vectorcraft_engine::file_access::{AutomationRoots, confine};
+
+    let dir = TempDir::new("home-recent-open-checked");
+    let other = dir.join("other");
+    std::fs::create_dir(&other).unwrap();
+    let path = dir.join("art.vectorcraft");
+    write_document(&path, Some((RED, 2)));
+
+    let outside = AutomationRoots::new(&[other.as_path()], &[]).unwrap().unwrap();
+    let inside = AutomationRoots::new(&[path.parent().unwrap()], &[]).unwrap().unwrap();
+    assert!(confine(Some(&outside), || open_checked(&path)).is_err());
+    assert!(confine(Some(&inside), || open_checked(&path)).is_ok());
 }
 
 #[test]

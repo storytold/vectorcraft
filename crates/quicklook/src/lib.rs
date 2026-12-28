@@ -199,9 +199,10 @@ fn embedded_preview(bytes: &[u8]) -> Result<image::DynamicImage> {
     decode_png(&png, MAX_EMBEDDED_SIDE)
 }
 
-/// A scaled embedded thumbnail from a file that [`open_regular`] opened, reading its JSON and any preview blob
-/// without loading the remaining blob data. `max_file` may lower the crate's on-disk limit. The read ends with a
-/// read error when `stop` returns true, which is asked before each read.
+/// Read an embedded thumbnail from a file that [`open_regular`] opened, reading its JSON and any preview blob
+/// without loading the remaining blob data. The picture is scaled up or down to fit `max_w` by `max_h` pixels.
+/// Bounds below one pixel or non-finite bounds give [`QuickLookError::Empty`]. `max_file` may lower the crate's
+/// on-disk limit. The read ends with a read error when `stop` returns true, which is asked before each read.
 pub fn thumbnail_from_opened(file: File, max_file: u64, max_w: f64, max_h: f64, stop: impl Fn() -> bool) -> Result<Picture> {
     let max_file = max_file.min(MAX_FILE);
     let len = file.metadata().map_err(|err| QuickLookError::Read(err.to_string()))?.len();

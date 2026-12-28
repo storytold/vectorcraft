@@ -24,6 +24,12 @@ fn deserialize_float_rects<'de, D: serde::Deserializer<'de>>(deserializer: D) ->
     Ok(records.into_iter().filter_map(|(panel, record)| usable(record).map(|saved| (panel, saved))).collect())
 }
 
+/// Read the saved Home view, using the list for unknown values.
+fn deserialize_home_view<'de, D: serde::Deserializer<'de>>(d: D) -> Result<RecentView, D::Error> {
+    let v = Value::deserialize(d)?;
+    Ok(serde_json::from_value(v).unwrap_or(RecentView::List))
+}
+
 /// A one-shot Image Trace Ignore Color sampler, bound to the unchanged selected source.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TraceIgnoreSampler {
@@ -999,6 +1005,7 @@ pub struct UiState {
     /// Draw Normal / Behind / Inside.
     pub draw_mode: u8,
     /// The Home screen's recent files as cards or a list.
+    #[serde(deserialize_with = "deserialize_home_view")]
     pub home_view: RecentView,
     /// Recorded actions (Actions panel), persisted with the UI preferences under their old key.
     #[serde(rename = "action_sets", default = "crate::panels::actions::default_list", with = "crate::panels::actions::prefs")]
