@@ -918,8 +918,8 @@ where
     Bind::given(value.map_or(Mixed::Mixed, Mixed::Same))
 }
 
-/// The name of the control captioned `caption`: the caption without its colon, which its [`Field`] draws. The word
-/// alone can have another translation ("Type" is also the word for text).
+/// The name of the control captioned `caption`: the caption without its colon. Its [`Field`] draws one where the label
+/// scheme has it. The word alone can have another translation ("Type" is also the word for text).
 pub(crate) fn named(caption: &'static str) -> &'static str {
     caption.trim_end_matches([':', '：', ' ', '\u{a0}', '\u{202f}'])
 }

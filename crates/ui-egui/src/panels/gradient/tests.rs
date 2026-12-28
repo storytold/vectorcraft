@@ -2801,6 +2801,7 @@ fn a_contour_gradient_shows_its_own_settings() {
     app.run("paint.editGradient", json!({"contour": {"direction": "outward"}})).unwrap();
     let mut panel = Panel::new(app, show);
     assert!(panel.shows("Distance") && panel.shows("Round Corners") && !panel.shows("Spread"));
+    assert!(!panel.painted("Distance").is_empty(), "no Distance caption");
     panel.type_into("Distance", "20 pt");
     assert_eq!(fill(&panel.app()).contour().unwrap().distance, 20.0);
     panel.click("Inward");
