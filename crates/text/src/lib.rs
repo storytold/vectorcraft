@@ -16,6 +16,7 @@ mod by_run;
 mod colr;
 mod composer;
 mod context_alternates;
+mod coverage;
 pub mod craft_fonts;
 pub mod edit;
 pub mod embed;
@@ -58,7 +59,7 @@ pub use features::{
 };
 pub use file_font::{
     FILE_FONT_UPEM, FileFontInfo, FileGlyph, FileLigature, MAX_FILE_GLYPHS, MAX_LIGATURE_CHARS, MAX_MERGED_NAMES, build_file_font,
-    build_merged_file_font, can_write_file_glyph,
+    build_merged_file_font, can_write_file_glyph, separate_file_font_names,
 };
 pub use fitted::{FitAt, Side, fit_to_path, side_of};
 pub use fontdb::{
@@ -69,7 +70,8 @@ pub use fontdb::{
     PlatformFontFiles, RECENTLY_ADDED_WITHIN, RecentlyAdded, Refusal, SavedFontDirs, Settled, StylisticSet, Substitution, SubstitutionKind,
     TYPE1_FONTS_NOTE, UnavailableFonts, UnloadedFile, WantedFont, WantedFonts, app_font_dir, css_style_name, for_each_text, is_font_file,
     is_generic_family, is_suitcase, save_user_font_dirs, set_app_font_dir, set_platform_font_files, set_platform_font_files_complete,
-    set_user_font_dirs, set_user_font_dirs_confined, style_weight, system_font_dirs, take_back_user_font_dirs, user_font_dirs, with_deep_stack,
+    set_saved_font_list_dir, set_user_font_dirs, set_user_font_dirs_confined, style_weight, system_font_dirs, take_back_user_font_dirs,
+    user_font_dirs, with_deep_stack,
 };
 pub use hyphen::{
     hyphenation_exceptions, save_hyphenation_exceptions, set_hyphenation_exceptions, set_hyphenation_exceptions_by, take_back_hyphenation_exceptions,
@@ -86,8 +88,8 @@ pub use layout::{
     take_source_composer,
 };
 pub use shape::{
-    aki_space, cased_chars, drawn_chars, drawn_clusters, has_single_ligature_segment, inseparable, is_mark, kinsoku_set_from, line_breaks,
-    line_start_space, repeat_base, shaped_texts, spacing_scale, upright_spacing_scale,
+    aki_space, cased_chars, cased_text, drawn_chars, drawn_clusters, has_single_ligature_segment, inseparable, is_mark, kinsoku_set_from,
+    line_breaks, line_start_space, repeat_base, shaped_texts, spacing_scale, undrawn_chars, undrawn_in_runs, upright_spacing_scale,
 };
 pub use vectorcraft_doc::TextObject;
 

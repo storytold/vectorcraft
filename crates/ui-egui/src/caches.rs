@@ -161,6 +161,8 @@ pub struct CanvasCache {
     pub live_paint_gaps: Option<LivePaintGapsCache>,
     /// The guides View → Show Font Metric Guides draws. A frame that does not draw them drops them.
     pub metric_guides: Option<MetricGuidesCache>,
+    /// Why documents on screen show no font metric guides, one reason for each, the last one given at the end.
+    pub(crate) guide_errors: Vec<GuideError>,
     /// Type → Find Font's list of the document's fonts and whether the document misses one, for a
     /// version of the document's content and of the available fonts: the dialog reads them every
     /// frame.
@@ -262,9 +264,14 @@ pub struct CanvasCache {
     /// Art this gesture carried off the canvas has shown a copy, which Alt-Drag Keeps the Copy When Alt Is Released
     /// First keeps: its drop on another view of its document copies with Alt up too (`canvas::drops`).
     pub(crate) kept_copy: bool,
+    /// Backquote was held with the Selection tool at the running gesture's last drag or release, so its move shifts the
+    /// patterns and leaves the objects in place: it takes no art to another document or app (`canvas::drops`).
+    pub(crate) moves_patterns: bool,
     /// The uid of the document a tab rest showed while art carried off the canvas waits over it: only its canvas takes
     /// the art, so a target closed or left by other means carries nothing (`canvas::drops`).
     pub carry_target: Option<u64>,
+    /// The press that can take art out of the app's windows, and the system's drag of it (`canvas::drag_out`).
+    pub(crate) drag_out: canvas::drag_out::DragOutState,
     /// Where a library text held over the canvas goes into the type under it (`canvas::drops`).
     pub(crate) type_places: vectorcraft_tools::text::TypePlaces,
     /// The window with the pane that would take the art carried off the canvas, the main window's frame it was held
@@ -542,6 +549,18 @@ pub struct MetricGuidesCache {
     pub error: Option<String>,
 }
 
+/// One of [`CanvasCache::guide_errors`]: the message, which leaves the status bar with its document's guides.
+#[derive(Debug)]
+pub(crate) struct GuideError {
+    /// The document's uid.
+    pub(crate) doc: u64,
+    pub(crate) message: String,
+    /// [`crate::state::UiState::status_sets`] after the status bar last got this message from here.
+    pub(crate) sets: u64,
+    /// Whether a canvas of this pass asked for the document's guides and the message still holds.
+    pub(crate) current: bool,
+}
+
 /// [`CanvasCache::find_font`]: the document's fonts as `text.fonts` lists them, and whether
 /// [`vectorcraft_engine::cmd::fontfiles::missing_fonts`] finds any (`None` until it is asked).
 #[derive(Clone, Debug)]
@@ -688,6 +707,9 @@ pub struct CacheKey {
     pub smooth_images: bool,
     /// Isolation mode's group or layer ([`vectorcraft_render::RenderOptions::isolated`]).
     pub isolated: Option<u64>,
+    /// General › Show Clipped Art in Isolation Mode, while something is isolated
+    /// ([`vectorcraft_render::RenderOptions::clipped_art_in_isolation`]).
+    pub clipped_art: bool,
     /// Appearance of Black › On Screen › Display All Blacks as Rich Black
     /// ([`vectorcraft_render::RenderOptions::rich_black`]).
     pub rich_black: bool,

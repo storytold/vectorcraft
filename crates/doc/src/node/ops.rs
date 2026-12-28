@@ -193,10 +193,12 @@ impl Node {
     /// its letters. The outlines of the type are then the shapes the effect leaves, so the group of
     /// those outlines does not carry it ([`crate::Effect::goes_on_art`]).
     pub fn combines_letters(&self) -> bool {
-        matches!(self.kind, NodeKind::Text(_))
-            && self.appearance.effects.iter().any(|e| !e.goes_on_art())
-            && !self.is_clipping_path()
-            && !self.has_faces()
+        self.would_combine_letters() && !self.is_clipping_path()
+    }
+
+    /// [`Node::combines_letters`], whether or not this is a clipping path.
+    pub(crate) fn would_combine_letters(&self) -> bool {
+        matches!(self.kind, NodeKind::Text(_)) && self.appearance.effects.iter().any(|e| !e.goes_on_art()) && !self.has_faces()
     }
 
     /// Would a visible Pathfinder effect on this object combine the members of the group that takes its
@@ -1067,8 +1069,8 @@ impl Node {
     /// Moves what `a` moves in the node's extras: a dimension's measurement, a flare's center and
     /// end point, the place a generator's art is drawn again at, with what `sc` scales, the axes a
     /// graph's art is drawn along (also when the boxes keep their angles, as in a shear), the boxes
-    /// a path stands for between 9-slice guides and in a repeat, and the box and the art that its
-    /// gradients follow.
+    /// a path stands for between 9-slice guides and in a repeat, the box and the art that its
+    /// gradients follow, and the transform an open parametric slice keeps in its object data.
     fn transform_extras(&mut self, a: Affine, sc: &Scaling) {
         let Some(e) = self.extras_if_any() else { return };
         if let Some(graph) = &mut e.graph {
@@ -1082,6 +1084,9 @@ impl Node {
         }
         if let Some(generated) = &mut e.generated {
             generated.transform(a, sc);
+        }
+        if let Some(attrs) = &mut e.attrs {
+            crate::shape_data::transform(&mut attrs.data, a);
         }
         for b in [&mut e.slicing_box, &mut e.layout_box, &mut e.gradient_box].into_iter().flatten() {
             *b = a.transform_rect_bbox(*b);

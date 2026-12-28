@@ -4,6 +4,7 @@ use super::containers::drop_commented_copies;
 use super::legacy_object::{LEGACY_TEXT, is_legacy_text, name_legacy_slots};
 use super::ops::appearance_from_art_style;
 use super::placed_pdf::{PaintsUsed, PlacedInk, PlacedParts};
+use super::profile::IntoProfile;
 use super::types::{FLIP, GState, Kind, LayerMark, MAX_DEPTH, MAX_NODES, STYLES_UNREAD, TypeLeftPlain, default_black, settle_black};
 use super::{
     Affine, Arc, Artboard, CANVAS_CENTRE, ColorMode, Document, FilePaints, Global, HashMap, Node, NodeId, NodeKind, Obj, OpacityMask, Paint, Point,
@@ -158,7 +159,7 @@ fn pages_of(to_doc: Option<Affine>, artboards: &[AiArtboard], first: Option<Rect
 
 /// The number of entry `key` in `o` when it is written as one finite number of the type `ty`
 /// (`/Int`, `/Real`, `/Bool`; a whole number unless `/Real`), else `None`.
-fn typed(o: &Obj, key: &str, ty: &str) -> Option<f64> {
+pub(super) fn typed(o: &Obj, key: &str, ty: &str) -> Option<f64> {
     match o.get(key)? {
         [V::Num(v), V::Name(t)] if t == ty && v.is_finite() && (ty == "Real" || v.fract() == 0.0) => Some(*v),
         _ => None,
@@ -777,6 +778,7 @@ fn read_definitions(data: &[u8], mode: ColorMode, encoding: NameEncoding, large_
     let read = |mode: ColorMode, assumed: bool| {
         let mut r = Reader::boxed(data, encoding, &[], Some(mode));
         r.defs_only = true;
+        r.finishes = false;
         r.mode_assumed = assumed;
         r.large_canvas = large_canvas.then_some(1.0);
         if !for_symbols {
@@ -1799,11 +1801,12 @@ impl<'a> Reader<'a> {
 
     /// The `/Document` dictionary: the artboards and their display options, the active artboard
     /// (`CropAreaActive`, `/Int`: its index in the `ArtboardArray`, next to it), Document Raster
-    /// Effects Settings, Simulate Colored Paper and the transparency grid colors, its variable
-    /// library (the first one read), its Objects on Path records, its Asset Export collection and
-    /// its perspective grid. The artboards of a version 14 file, which has no `ArtboardArray`, are
-    /// its `CropAreaArray` ([`crop_area`]).
+    /// Effects Settings, Simulate Colored Paper and the transparency grid colors, its color profile
+    /// and variable library (the first ones read), its Objects on Path records, its Asset Export
+    /// collection and its perspective grid. The artboards of a version 14 file, which has no
+    /// `ArtboardArray`, are its `CropAreaArray` ([`crop_area`]).
     pub(super) fn document(&mut self, o: &Obj) {
+        self.profile.document(o, &self.lex);
         if !self.variables.present {
             self.variables = variable_library(o, &mut self.names);
         }
@@ -1953,6 +1956,8 @@ impl<'a> Reader<'a> {
             self.warn(crate::import::ai::blend::DRAWN);
         }
         self.step_copies = room.into_copies();
+        let foreign = for_copies(&self.step_copies, &self.foreign_groups);
+        self.foreign_groups.extend(foreign);
         for step in self.drawn_steps.objects_mut() {
             crate::import::place_instances_by(step, Affine::scale(1.0 / k));
         }
@@ -2410,8 +2415,41 @@ impl<'a> Reader<'a> {
         self.art_apart(brushes).for_each(|n| used.art(n));
         self.drawn_steps.objects().for_each(|n| used.art(n));
         let patterns = parts.take_patterns(&mut used, doc);
+        for p in &patterns {
+            let colors = parts.colors_of(&p.name);
+            self.foreign_tiles.extend(p.art.iter().map(|n| (n.id, colors.clone())));
+        }
         doc.patterns.extend(patterns);
         used
+    }
+
+    /// Tag `doc` with the profile in the data, and put its art into that profile ([`IntoProfile`]), with
+    /// the art of `brushes`, of the patterns of graph designs (`designs`) and the art kept beside the
+    /// layers (drawn looks and envelopes, blends' drawn steps). Returns a note when the profile isn't
+    /// used, or not for the images.
+    fn put_in_profile(
+        &mut self,
+        doc: &mut Document,
+        brushes: Option<&mut Vec<vectorcraft_brush::Brush>>,
+        designs: &mut [(String, PatternDef)],
+    ) -> Option<String> {
+        let untagged = self.profile.tag(doc);
+        // Without the entry that says they are in the profile, the samples of the images in data
+        // VectorCraft wrote may be sRGB numbers: those images stay untagged.
+        let images = if self.symbols_own_size && !self.profile.images { Default::default() } else { std::mem::take(&mut self.rgb_rasters) };
+        let (groups, tiles) = (std::mem::take(&mut self.foreign_groups), std::mem::take(&mut self.foreign_tiles));
+        let Some(into) = IntoProfile::new(doc, &images, &groups) else { return untagged };
+        let mut into = into.with_tiles(&tiles);
+        doc.art_roots_mut().for_each(|n| into.node(Arc::make_mut(n)));
+        if let Some(lib) = brushes {
+            into.brushes(lib, &self.brush_art);
+        }
+        self.art_apart(None).for_each(|n| into.node(n));
+        let steps = self.drawn_steps.objects_mut();
+        designs.iter_mut().flat_map(|(_, p)| &mut p.art).chain(steps).for_each(|n| into.node(Arc::make_mut(n)));
+        let note = into.note.map(str::to_string);
+        into.finish(doc);
+        untagged.or(note)
     }
 
     /// Links the colors of `doc`, of the art of `brushes`, of the patterns of graph designs (`designs`)
@@ -2526,9 +2564,9 @@ impl<'a> Reader<'a> {
         // Before the artboards are taken below: the pages are the artboards' and the art's box.
         let pages = self.pages_in_doc();
         self.check_symbols();
-        // A large canvas scale given after the first layer: the symbols' instances are already made.
-        if self.scales_symbol_type() {
-            return Err("its large canvas scale comes after symbols that hold type".to_string().into());
+        // A large canvas scale given after the first layer: the layers are made at another scale.
+        if self.scales_symbol_type_alone(to_doc) {
+            return Err("its large canvas scale comes after layers, and its symbols hold type".to_string().into());
         }
         if self.has_barred_symbol() {
             return Err("its large canvas scale comes after symbols with blends that become type or patterns".to_string().into());
@@ -2557,8 +2595,9 @@ impl<'a> Reader<'a> {
         }
         let mut doc = std::mem::replace(&mut self.doc, Document::new(1.0, 1.0));
         // A Large Canvas copy's symbols are at its art's scale too ([`Self::ensure_space`]), except
-        // in data VectorCraft wrote.
-        if let Some(s) = self.symbol_scale() {
+        // in data VectorCraft wrote. The importer makes the type in them at the same scale.
+        let symbol_scale = self.symbol_scale();
+        if let Some(s) = symbol_scale {
             self.scale_symbols(&mut doc, s);
             crate::symbol_guides::scale(&mut self.symbol_guides, s);
         }
@@ -2723,11 +2762,13 @@ impl<'a> Reader<'a> {
         // with such an ink. The plates of inks that aren't kept take no other color's name.
         let keys = parts.name_plates(&new_names.renamed, &swatch_names(&doc), &mut doc.images);
         self.follow_names(&new_names, &keys, &mut doc, brushes.as_mut().map(|(lib, _)| lib), &mut graph_labels.patterns);
+        let untagged = self.put_in_profile(&mut doc, brushes.as_mut().map(|(lib, _)| lib), &mut graph_labels.patterns);
         let mut warnings = self.warnings;
         if let Some((lib, notes)) = brushes {
             vectorcraft_brush::store(&mut doc, &lib);
             warnings.extend(notes);
         }
+        warnings.extend(untagged);
         self.drawn_looks += self.pattern_looks.values().sum::<usize>();
         if self.drawn_looks > 0 {
             warnings.push(format!(
@@ -2836,6 +2877,7 @@ impl<'a> Reader<'a> {
             page_widths: Default::default(),
             canvas_scale: self.canvas_scale,
             symbols_own_size: self.symbols_own_size,
+            symbol_scale: symbol_scale.unwrap_or(1.0),
             symbol_guides: self.symbol_guides,
             template_layers_flagged: self.template_layers_flagged,
             xml_ids: self.xml_ids,
@@ -3014,14 +3056,24 @@ pub(super) fn find_entry<'o>(o: &'o Obj, key: &str, depth: usize) -> Option<&'o 
 const MAX_HOLDER_DEPTH: usize = 8;
 
 /// The dictionary that [`find_entry`] finds the entry `key` in: `o` or one it holds.
-fn find_holder<'o>(o: &'o Obj, key: &str, depth: usize) -> Option<&'o Obj> {
+pub(super) fn find_holder<'o>(o: &'o Obj, key: &str, depth: usize) -> Option<&'o Obj> {
+    find_with(o, &|o| o.obj(key).is_some(), depth)
+}
+
+/// The first dictionary with an entry `key`, whatever its value is: `o` or one it holds.
+pub(super) fn find_keyed<'o>(o: &'o Obj, key: &str, depth: usize) -> Option<&'o Obj> {
+    find_with(o, &|o| o.get(key).is_some(), depth)
+}
+
+/// The first dictionary that `is` picks: `o` or one it holds.
+fn find_with<'o>(o: &'o Obj, is: &dyn Fn(&Obj) -> bool, depth: usize) -> Option<&'o Obj> {
     if depth > MAX_HOLDER_DEPTH {
         return None;
     }
-    if o.obj(key).is_some() {
+    if is(o) {
         return Some(o);
     }
-    o.entries.iter().flat_map(|(_, v)| v.iter()).filter_map(V::obj).find_map(|c| find_holder(c, key, depth + 1))
+    o.entries.iter().flat_map(|(_, v)| v.iter()).filter_map(V::obj).find_map(|c| find_with(c, is, depth + 1))
 }
 
 /// The first dictionary, `o` or one it holds, that has an entry of any of `keys`, whatever the

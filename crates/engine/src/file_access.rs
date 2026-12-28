@@ -1,6 +1,8 @@
 //! The folders automation may read and write, as [`vectorcraft_engine_base::file_access`] holds
 //! them, and which of a command's params name a file.
 
+use std::path::Path;
+
 #[cfg(unix)]
 pub(crate) use vectorcraft_engine_base::file_access::check_write_real;
 pub use vectorcraft_engine_base::file_access::{
@@ -20,6 +22,22 @@ pub(crate) use vectorcraft_engine_base::file_access::{check_read_real, check_rea
 
 #[cfg(test)]
 pub(crate) use vectorcraft_engine_base::file_access::{ScriptScope, script_probes, take_lookups};
+
+/// May the caller have what was read from the file whose real path was `real` when it was read? What
+/// is at the path it was read by now doesn't matter. A file whose real path isn't known (`None`) is
+/// refused wherever reads are checked. A refusal names the file by its file name.
+pub fn check_read_opened(real: Option<&Path>) -> Result<(), String> {
+    #[cfg(any(unix, windows))]
+    return match real {
+        Some(real) => check_read_real(real).map_err(|e| crate::cmd::fileio::naming_refused(crate::EngineError::Other(e), real).to_string()),
+        None => check_read_unnamed(),
+    };
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = real;
+        Ok(())
+    }
+}
 
 /// Does a command param named `key` hold a file or folder path in a command that gives it no other
 /// meaning ([`crate::cmd::key_location`]: `path`, `file`, `diffPath`, `destinationFolder` and the

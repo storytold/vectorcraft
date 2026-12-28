@@ -1190,7 +1190,7 @@ fn warp_image(n: &Node, im: &ImageObject, w: &Warper) -> Node {
         g.kind = NodeKind::Group { children: vec![], clip: false };
         return g;
     }
-    let look = (!w.options.anti_alias, w.options.preserve_shape == PreserveShape::Transparency);
+    let look = (n.extras().pixelated || !w.options.anti_alias, w.options.preserve_shape == PreserveShape::Transparency);
     warp_image_pieces(n, im, w.f, (k, shown), look, None, w.hooks.reserve)
 }
 
@@ -2071,6 +2071,21 @@ pub(crate) fn blend_as_group(n: &Node, charge: &dyn Fn(usize) -> bool) -> Option
     g.bbox_angle = n.bbox_angle;
     g.take_effects_as_group(n);
     Some(g)
+}
+
+/// [`blend_as_group`] for a group that is only compared with other art. The limits of an evaluation
+/// running on this thread neither refuse the group nor are charged for it, as in
+/// [`expanded_for_measuring`]. `None` when `charge` or the limit on generated objects refuses it.
+pub(crate) fn blend_as_group_to_compare(n: &Node, charge: &dyn Fn(usize) -> bool) -> Option<Node> {
+    let (left, refusals, left_out) = (GENERATED_LEFT.replace(None), GENERATION_REFUSALS.get(), LEFT_OUT.get());
+    let repeaters = RestoreRepeaterWork(REPEATER_WORK.replace(None));
+    let placement = PlacementBudget::replace(None);
+    let group = super::without_copy_room(|| blend_as_group(n, charge));
+    drop((repeaters, placement));
+    GENERATED_LEFT.set(left);
+    LEFT_OUT.set(left_out);
+    let refused = GENERATION_REFUSALS.replace(refusals) != refusals;
+    group.filter(|_| !refused)
 }
 
 /// Recursively replace every live object in `n` by plain geometry (for exporters).

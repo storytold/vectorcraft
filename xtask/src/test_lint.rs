@@ -271,6 +271,16 @@
 //! - `thread-spawn`: a thread started with `std::thread::spawn` or `Scope::spawn`, which panic when the
 //!   system can start no more threads ([`thread_spawn`]).
 //!
+//! `dropped-refusal` also reads code that ships: a click in the desktop app that drops the error of the
+//! command it runs, so nothing tells the user why no dialog opens ([`dropped_refusal`]).
+//!
+//! One rule reads all the code at every run, and fails on every hit:
+//! - `shared-method`: code that does by itself what a shared method does, from a table of the methods, the
+//!   calls that go around each one and the functions that keep such a call ([`shared_method`]).
+//!
+//! Each run also checks the file formats and the code that opens files as a whole, whatever changed: which
+//! of them read a user's file whole ([`whole_file`]).
+//!
 //! Every run also compares the files that the engine, the text crate and the interface read and write
 //! directly with a list, whichever lines a change has ([`direct_files`]).
 //!
@@ -322,6 +332,7 @@ mod document_date;
 mod double_borrow;
 mod dropped_frame;
 mod dropped_parse;
+mod dropped_refusal;
 mod effect_params;
 mod empty_maximum;
 mod exact_rounding;
@@ -357,6 +368,7 @@ mod render_origin;
 mod section_name;
 mod session_fonts;
 mod set_compare;
+mod shared_method;
 mod shared_process;
 mod shared_state;
 mod shared_test;
@@ -374,6 +386,7 @@ mod unpainted_stroke;
 mod unseeded_random;
 mod unseen_move;
 mod value_skip;
+mod whole_file;
 mod written_id;
 
 /// Test files that read Rust source on purpose: they audit the source tree.
@@ -501,6 +514,7 @@ pub enum Rule {
     UnseededRandom,
     CopiedFile,
     ThreadSpawn,
+    DroppedRefusal,
 }
 
 impl Rule {
@@ -584,6 +598,7 @@ impl Rule {
         Rule::UnseededRandom,
         Rule::CopiedFile,
         Rule::ThreadSpawn,
+        Rule::DroppedRefusal,
     ];
 
     pub fn id(self) -> &'static str {
@@ -667,6 +682,7 @@ impl Rule {
             Rule::UnseededRandom => "unseeded-random",
             Rule::CopiedFile => "copied-file",
             Rule::ThreadSpawn => "thread-spawn",
+            Rule::DroppedRefusal => "dropped-refusal",
         }
     }
 
@@ -863,6 +879,9 @@ impl Rule {
             Rule::ThreadSpawn => {
                 "start the thread with `std::thread::Builder::new().spawn(…)`, or `.spawn_scoped(scope, …)` in a scope, and handle the error: do the work on this thread, or report that it cannot be done"
             }
+            Rule::DroppedRefusal => {
+                "run the command with `crate::panels::run_or_report(app, id, params)`, or show the error with `if let Err(e) = … { app.status(e); }`: otherwise the click does nothing and nothing says why"
+            }
         }
     }
 
@@ -1038,19 +1057,27 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
         let hits: Vec<Hit> = parallel::map(&sources, |(p, s)| lint_file(p, s, &ctx)).into_iter().flatten().collect();
         print!("{}", report(&hits, sources.len()));
         let repo = crate::repo_files(root)?;
-        for checked in [unseeded_random::check(root, &repo), direct_files::check(root, &repo)] {
+        for checked in [unseeded_random::check(root, &repo), whole_file::check(root, &repo), direct_files::check(root, &repo)] {
             if let Err(problems) = checked {
                 println!("{problems}");
             }
+        }
+        if let Err(problems) = shared_method::check(root, &files) {
+            println!("{problems}");
         }
         return Ok(());
     }
     let repo = crate::repo_files(root)?;
     unseeded_random::check(root, &repo)?;
+    whole_file::check(root, &repo)?;
     direct_files::check(root, &repo)?;
+    let shared = shared_method::check(root, &files);
     let base = resolve_base(root, opts.base)?;
     let found = hits_since(root, &base, &files, ci_env)?;
-    finish(&found.counted, found.older, found.files, &base)
+    match (shared, finish(&found.counted, found.older, found.files, &base)) {
+        (Err(shared), Err(changed)) => Err(format!("{shared}\n{changed}")),
+        (shared, changed) => shared.and(changed),
+    }
 }
 
 /// What the lint finds in the changes since a base.
@@ -3639,6 +3666,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(unseeded_random::hits(&file, inherited_cfgs));
     hits.extend(copied_file::hits(&file, inherited_cfgs));
     hits.extend(thread_spawn::hits(&file, inherited_cfgs));
+    hits.extend(dropped_refusal::hits(&file, inherited_cfgs));
     hits.retain(|h| {
         let first = if h.rule == Rule::AllUnguarded { h.line } else { h.first };
         !is_allowed(&allows, h.rule, first, h.line)
@@ -15515,6 +15543,9 @@ const CI_TARGETS: &[Target] = &[Target { os: "linux", family: "unix", arch: "x86
 
 /// The printing workflow runs the desktop app's tests on Windows.
 const WINDOWS_TARGET: Target = Target { os: "windows", family: "windows", arch: "x86_64" };
+
+/// The web app.
+const WEB_TARGET: Target = Target { os: "unknown", family: "wasm", arch: "wasm32" };
 
 /// Desktop targets that CI does not test on, by name. A test that builds on one of them tests code
 /// or behavior of that platform.

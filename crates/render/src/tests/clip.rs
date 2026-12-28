@@ -2482,20 +2482,19 @@ fn artboard_bounds_keep_a_stroke_past_a_layers_zero_radius_feather() {
     assert!(bounds.is_some(), "the artboard has stroke bounds: {bounds:?}");
 }
 
-/// Smart Blur paints past a piece in Normal mode and keeps its edge in Edge Only mode.
+/// Smart Blur keeps a piece's edge in Normal and in Edge Only mode, and Gaussian Blur paints past it.
 #[test]
 fn artboard_bounds_follow_smart_blur_coverage() {
     let effect = |id: &str, params| vectorcraft_doc::Effect { id: id.into(), params, visible: true };
-    for (mode, paints) in [("edgeOnly", false), ("normal", true)] {
+    let smart = |mode: &str| effect("blur.smart", serde_json::json!({"radius": 5, "threshold": 100, "blurMode": mode}));
+    let gaussian = effect("blur.gaussian", serde_json::json!({"radius": 5}));
+    for (mode, blur, paints) in [("edgeOnly", smart("edgeOnly"), false), ("normal", smart("normal"), false), ("gaussian", gaussian, true)] {
         let mut d = clipping_layer_with("pathfinder.divide");
         let layer = Arc::make_mut(&mut d.layers[0]);
         layer.set_clips(false);
         let piece = Arc::make_mut(&mut layer.children_mut().unwrap()[2]);
         piece.appearance.fill_mut().unwrap().opacity = 0.25;
-        layer.appearance.effects.extend([
-            effect("distort.transform", serde_json::json!({"moveV": 200})),
-            effect("blur.smart", serde_json::json!({"radius": 5, "threshold": 100, "blurMode": mode})),
-        ]);
+        layer.appearance.effects.extend([effect("distort.transform", serde_json::json!({"moveV": 200})), blur]);
 
         let mut renderer = Renderer::new();
         let image = renderer.render(&d, 640, 300, Affine::IDENTITY, &RenderOptions::default());
@@ -2576,10 +2575,10 @@ fn artboard_bounds_measure_a_layer_as_one_box_only_for_an_svg_filter_that_draws(
     }
 }
 
-/// Crystallize paints up to one and a half cells past each piece of a layer that does not clip, also
-/// around each copy that carries it, and leaves the gap between the pieces empty.
+/// Crystallize paints each piece of a layer that does not clip to its edge, also in each copy that
+/// carries it, and leaves the area beside the pieces empty.
 #[test]
-fn artboard_bounds_hold_the_crystals_around_each_pathfinder_piece() {
+fn artboard_bounds_hold_the_crystals_of_each_pathfinder_piece() {
     let effect = |id: &str, params| vectorcraft_doc::Effect { id: id.into(), params, visible: true };
     let crystals = effect("pixelate.crystallize", serde_json::json!({"cellSize": 20}));
     let moved = |copies: u32| effect("distort.transform", serde_json::json!({"moveV": 200, "copies": copies}));
@@ -2590,11 +2589,11 @@ fn artboard_bounds_hold_the_crystals_around_each_pathfinder_piece() {
         layer.appearance.effects.extend(effects);
         let mut renderer = Renderer::new();
         let image = renderer.render(&d, 600, 300, Affine::IDENTITY, &RenderOptions::default());
-        assert!(drawn_pixels(&image, 101..125, 200..300) > 0, "{case}: crystals paint past the piece");
-        assert_eq!(drawn_pixels(&image, 300..350, 200..300), 0, "{case}: nothing paints in the gap");
-        let [beside, gap] = [Rect::new(101.0, 200.0, 125.0, 300.0), Rect::new(300.0, 200.0, 350.0, 300.0)].map(|r| renderer.art_bounds_on(&d, r));
-        assert!(beside.is_some(), "{case}: the crystals beside the piece are art");
-        assert!(gap.is_none(), "{case}: the gap has no art: {gap:?}");
+        for (x, paints) in [(75_u32, true), (101, false), (300, false)] {
+            assert_eq!(drawn_pixels(&image, x..x + 24, 200..300) > 0, paints, "{case}: whether crystals paint from x {x}");
+            let on = renderer.art_bounds_on(&d, Rect::new(f64::from(x), 200.0, f64::from(x + 24), 300.0));
+            assert_eq!(on.is_some(), paints, "{case}: art bounds from x {x}: {on:?}");
+        }
     }
 }
 

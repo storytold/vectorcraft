@@ -35,6 +35,11 @@ pub const PATTERN_RASTER_CANVAS: &str = "%VectorCraftPatternRasterSpace: CanvasO
 /// layers that don't print.
 pub const TEMPLATE_LAYERS_FLAGGED: &str = "%VectorCraftTemplateLayers: Flagged";
 
+/// Private integer key, 1, beside the ICC profile of the `/Document` dictionary: the samples of all
+/// the RGB images are numbers in that profile. VectorCraft's data with a profile and without this
+/// key can have images in sRGB.
+pub const IMAGES_IN_PROFILE: &str = "VectorCraftImagesInProfile";
+
 /// The entry in an ink image's dictionary that marks it opaque ([`Node::colorize_opaque`]): 1, or 2
 /// when its white pixels are clear on the canvas ([`Node::colorize_clear_on_screen`]).
 ///

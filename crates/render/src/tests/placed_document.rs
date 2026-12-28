@@ -68,6 +68,27 @@ fn brushed_page(file: &[u8]) -> (Document, Node, Rect) {
     (d, art, frame)
 }
 
+thread_local! {
+    /// The art of the tile of [`in_tile`], the same in every file read on this thread, so that a tile
+    /// kept for one file serves the next.
+    static TILE_ART: std::cell::OnceCell<Arc<Node>> = const { std::cell::OnceCell::new() };
+}
+
+/// `page`, or, with `tiled` set, a page filled with a pattern of `d` whose tile is the first such
+/// `page` on this thread.
+fn in_tile(d: &mut Document, page: Node, tiled: bool) -> Node {
+    if !tiled {
+        return page;
+    }
+    let tile = Rect::new(0.0, 0.0, 40.0, 20.0);
+    let art = TILE_ART.with(|art| art.get_or_init(|| Arc::new(page)).clone());
+    let mut def = vectorcraft_doc::pattern::PatternDef::new("Page", vec![art]);
+    def.tile = tile;
+    d.patterns.push(def);
+    let look = Appearance::basic(vectorcraft_doc::pattern::pattern_paint("Page"), Paint::None, 0.0);
+    Node::path(NodeId(2), shapes::rectangle(tile), look)
+}
+
 /// Every file reads as a 40×20 artboard filled blue; a file whose bytes start with `loop` also
 /// places itself (the same key) in its middle, one whose bytes start with `cut` also shows an
 /// image whose pixels can't be decoded over its left half, one whose bytes start with `pict` also
@@ -93,6 +114,8 @@ fn brushed_page(file: &[u8]) -> (Document, Node, Rect) {
 /// starting with `later-ink` reads as [`spot_page`] with the ink "Later Ink".
 /// A file starting with `blank-result` returns a moved Divide result with one painted piece.
 /// A file starting with `red-inks` also shows [`RED_INKS`] over its left half.
+/// A file starting with `contour` has a contour gradient in place of the blue, which `contour-tile`
+/// draws in the tile of a pattern ([`in_tile`]).
 /// A file starting with `brushed-wide` or `brushed-thin` reads as a white artboard with a black
 /// [`nib_line`] across its middle, along its bottom edge when the bytes end with `edge`, drawn with
 /// the file's own [`nib`] of 8 or 2 points. A `-symbol` suffix puts the line in a symbol of the file.
@@ -159,6 +182,7 @@ fn blue_page(p: &PlacedDocument, bytes: &[u8]) -> Option<(Document, Node, Rect)>
         let contour = Some(ContourGradient { distance: 10.0, ..Default::default() });
         let paint = GradientPaint { contour, ..GradientPaint::new(Gradient::new(GradientKind::Contour, stops)) };
         page.appearance = Appearance::basic(Paint::Gradient(Box::new(paint)), Paint::None, 0.0).into();
+        page = in_tile(&mut d, page, bytes.starts_with(b"contour-tile"));
     }
     for quality in ["low", "high"] {
         if bytes.starts_with(format!("extrude-{quality}").as_bytes()) {
@@ -367,7 +391,8 @@ const UNREADABLE: &[u8] = b"counted failures";
 /// [`blue_page`] once the gate opens, except on the thread that shut it. Every test here
 /// registers it: the first registration stays, so all of them must agree (open, it is
 /// `blue_page`).
-fn gated_blue_page(p: &PlacedDocument, bytes: &[u8]) -> Option<(Document, Node, Rect)> {
+fn gated_blue_page(p: &PlacedDocument, bytes: &std::sync::Arc<Vec<u8>>) -> Option<(Document, Node, Rect)> {
+    let bytes = bytes.as_slice();
     if p.key.starts_with("later-outer-") {
         LATER_READS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((p.key.clone(), std::thread::current().id()));
         LOADER_STARTED.notify_all();
@@ -499,6 +524,32 @@ fn a_placed_documents_bitmap_counts_its_contour_drawn_at_a_lower_resolution() {
     let mut r = Renderer::new();
     r.render(&doc_with("contour-whole", b"contour"), 100, 100, Affine::IDENTITY, &opts);
     assert_eq!(r.stats.contour_reduced, 0, "a gradient at the bitmap's resolution");
+}
+
+/// The bitmap of a placed document whose pattern tile holds a contour gradient drawn at a lower
+/// resolution counts it as often as the art drawn exactly does, whether or not the tile was kept
+/// from before.
+#[test]
+fn a_placed_documents_bitmap_counts_the_contour_in_a_pattern_tile_as_exact_art_does() {
+    let _serial = serial();
+    let keys = ["contour-tile-first", "contour-tile-again"];
+    let counted = |key: &str, progressive_placed: bool| {
+        let mut r = Renderer::new();
+        r.render(&doc_with(key, b"contour-tile"), 100, 100, Affine::IDENTITY, &RenderOptions { progressive_placed, ..Default::default() });
+        (r.stats.contour_reduced, r.stats.contour_fallbacks)
+    };
+    // The first bitmap is made before anything else on this thread draws the tile.
+    let (bitmaps, exact) = with_contour_work_limit(1 << 10, || {
+        let bitmaps = keys.map(|key| {
+            placed_document::make_here_for(key);
+            let drawn = crate::pattern::tiles_drawn();
+            (counted(key, true), crate::pattern::tiles_drawn() > drawn)
+        });
+        (bitmaps, counted(keys[0], false))
+    });
+    assert!(exact.0 > 0, "sampling the gradient takes too much work");
+    assert_eq!(bitmaps, [(exact, true), (exact, false)], "the bitmap that draws the tile, and one that uses the kept tile");
+    assert_eq!(keys.map(placed_document::scheduled), [1, 1], "each frame shows a bitmap");
 }
 
 /// A draft of a placed document known to change in drafts, whose file is no longer kept read,

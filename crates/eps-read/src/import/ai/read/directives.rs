@@ -5,6 +5,7 @@ use super::art::{MESH_LINKS_LIMIT, four, sane, two};
 use super::containers::{depth, drop_commented_copies};
 use super::ops::Dictionaries;
 use super::placed_pdf::PlacedParts;
+use super::profile::Foreign;
 use super::raster::{end_hex, push_hex};
 use super::types::{
     FLIP, Kind, MAX_DEPTH, MAX_LISTED, MAX_NODES, MAX_NOTE, MAX_PATTERNS, MAX_PLACED_FOLDER, MAX_STACK, MAX_SUBREADERS, MAX_SYMBOLS, PatternHead,
@@ -740,14 +741,7 @@ impl<'a> Reader<'a> {
         };
         let mut read: Vec<Arc<Node>> = frame.children.into_iter().map(Arc::new).collect();
         drop_commented_copies(&mut read, &sub.hidden_ids, &Default::default(), std::iter::empty());
-        let art: Vec<Arc<Node>> = read
-            .iter()
-            .map(|n| {
-                let mut kept = self.doc.reid(n);
-                self.reid_masks(&mut kept, 0);
-                Arc::new(kept)
-            })
-            .collect();
+        let art: Vec<Arc<Node>> = read.iter().map(|n| Arc::new(self.copy_from(n, &sub.foreign_groups))).collect();
         // The objects of the art linked to graphic styles, and what the import fills its text slots
         // with, by their ids in the document.
         let typed = !(sub.slot_names.is_empty() && sub.slot_frames.is_empty() && sub.painted_frames.is_empty() && sub.type_clips.is_empty());
@@ -787,6 +781,7 @@ impl<'a> Reader<'a> {
         self.pattern_looks.insert(def.name.clone(), sub.drawn_looks);
         self.doc.patterns.push(def);
         self.mesh_link_bytes = sub.mesh_link_bytes;
+        self.rgb_rasters.extend(sub.rgb_rasters);
         for (key, blob) in sub.doc.images {
             self.doc.images.entry(key).or_insert(blob);
         }
@@ -887,13 +882,12 @@ impl<'a> Reader<'a> {
         // patterns of placed PDFs are placed in the symbol's space as their art is.
         // Only the import of a file's layers fills the text slots of a symbol's type: a reader of the
         // definitions alone (a file read as its PDF part, a symbol library) leaves such a symbol out.
-        // Scaling symbols for a large canvas leaves their text slots unscaled, so those symbols
-        // are left out too. The import also leaves out symbols whose type clips its group or is
-        // in an opacity mask, where it doesn't fill the slots, and symbols with type that a look draws
-        // for no text object of its own (a group's look, say), whose story isn't known.
+        // The import also leaves out symbols whose type clips its group or is in an opacity mask,
+        // where it doesn't fill the slots, and symbols with type that a look draws for no text
+        // object of its own (a group's look, say), whose story isn't known.
         let whole = !head.left_out
             && !kids.iter().any(|n| holds_look_slot(n, 0))
-            && !((self.defs_only || self.symbol_scale().is_some()) && kids.iter().any(|n| holds_text_slot(n, 0)))
+            && !(self.defs_only && kids.iter().any(|n| holds_text_slot(n, 0)))
             && sub.type_clips.is_empty()
             && !kids.iter().any(|n| masks_with_text_slot(n, 0))
             && !sub.images_incomplete
@@ -932,8 +926,7 @@ impl<'a> Reader<'a> {
             None => art,
         };
         let read_art = art;
-        let mut art = self.doc.reid(&read_art);
-        self.reid_masks(&mut art, 0);
+        let art = self.copy_from(&read_art, &sub.foreign_groups);
         self.remap_symbol_ids(&read_art, &art, &mut sub, head.pattern_space);
         let named = self.unique_symbol_name(if name.is_empty() { "Symbol" } else { &name });
         if !head.parts.is_empty() {
@@ -955,6 +948,7 @@ impl<'a> Reader<'a> {
             self.symbol_blends_drawn.insert(named.clone());
         }
         self.symbol_names.entry(name).or_insert(named);
+        self.rgb_rasters.extend(sub.rgb_rasters);
         for (key, blob) in sub.doc.images {
             self.doc.images.entry(key).or_insert(blob);
         }
@@ -976,18 +970,16 @@ impl<'a> Reader<'a> {
         if self.symbols_own_size { 1.0 } else { self.canvas_scale }
     }
 
-    /// Takes out the symbols read whose art holds type that a large canvas scale leaves unscaled, or a
-    /// blend that becomes steps a symbol's art can't have at the scale the file declares
-    /// ([`Self::define_symbol`]), when the file gives that scale after their definitions. Their art's
-    /// boxes are kept, as of the other symbols left out.
-    pub(super) fn leave_out_scaled(&mut self) {
-        let typed = self.scales_symbol_type();
-        if !typed && self.barred_steps.is_empty() {
+    /// Takes out the symbols read whose art holds a blend that becomes steps a symbol's art can't have at
+    /// the scale the file declares ([`Self::define_symbol`]), when the file gives that scale after their
+    /// definitions. Their art's boxes are kept, as of the other symbols left out.
+    pub(super) fn leave_out_barred(&mut self) {
+        if self.barred_steps.is_empty() {
             return;
         }
         let boxes = self.doc.symbol_boxes();
         let left: HashMap<String, Option<Rect>> = (self.doc.symbols.iter())
-            .filter(|s| (typed && holds_text_slot(&s.art, 0)) || self.becomes_barred(&s.art))
+            .filter(|s| self.becomes_barred(&s.art))
             .map(|s| (s.name.clone(), s.art.visual_bounds_with(&boxes).filter(|b| sane(*b) && b.area() > 0.0)))
             .collect();
         drop(boxes);
@@ -1016,9 +1008,11 @@ impl<'a> Reader<'a> {
         self.doc.symbols.iter().any(|s| self.becomes_barred(&s.art))
     }
 
-    /// Does a symbol read hold type while the symbols' art is to be scaled ([`Self::symbol_scale`])?
-    pub(super) fn scales_symbol_type(&self) -> bool {
-        self.symbol_scale().is_some() && self.doc.symbols.iter().any(|s| holds_text_slot(&s.art, 0))
+    /// Does a symbol read hold type while the symbols' art is to be drawn at a scale
+    /// ([`Self::symbol_scale`]) that `to_doc`, art space → the document, doesn't have?
+    pub(super) fn scales_symbol_type_alone(&self, to_doc: Affine) -> bool {
+        let [layers, ..] = to_doc.as_coeffs();
+        self.symbol_scale().is_some_and(|s| s != layers) && self.doc.symbols.iter().any(|s| holds_text_slot(&s.art, 0))
     }
 
     /// Keeps a symbol's text slot names and frames, the frames' paint, its type that lost its look, the
@@ -1057,8 +1051,7 @@ impl<'a> Reader<'a> {
                 let copies = steps
                     .iter()
                     .map(|step| {
-                        let mut copy = self.doc.reid(step);
-                        self.reid_masks(&mut copy, 0);
+                        let copy = self.copy_from(step, &sub.foreign_groups);
                         pair_ids(step, &copy, &mut ids, 0);
                         Arc::new(copy)
                     })
@@ -1124,6 +1117,31 @@ impl<'a> Reader<'a> {
         for c in n.children_mut().into_iter().flatten() {
             self.reid_masks(Arc::make_mut(c), depth + 1);
         }
+    }
+
+    /// A copy of `read`, art of this document, with ids of its own, those of the art of its opacity masks
+    /// included ([`Self::copy_from`]).
+    pub(super) fn copy_of(&mut self, read: &Node) -> Node {
+        let foreign = std::mem::take(&mut self.foreign_groups);
+        let copy = self.copy_from(read, &foreign);
+        let copied = std::mem::replace(&mut self.foreign_groups, foreign);
+        self.foreign_groups.extend(copied);
+        copy
+    }
+
+    /// A copy of `read`, art of the reader that has the groups of non-native art `foreign` by their ids,
+    /// with ids of this document, those of the art of its opacity masks included. The groups of
+    /// non-native art in it are known by those ids here too ([`Reader::foreign_groups`]).
+    fn copy_from(&mut self, read: &Node, foreign: &HashMap<NodeId, Foreign>) -> Node {
+        let mut copy = self.doc.reid(read);
+        self.reid_masks(&mut copy, 0);
+        if !foreign.is_empty() {
+            let mut ids = HashMap::new();
+            pair_ids(read, &copy, &mut ids, 0);
+            let groups = ids.into_iter().filter_map(|(id, copies)| Some((copies, foreign.get(&id)?)));
+            self.foreign_groups.extend(groups.flat_map(|(copies, art)| copies.into_iter().map(|id| (id, art.clone()))));
+        }
+        copy
     }
 
     /// The symbol list (`section`: what follows `%AI24_BeginSymbolList`): the symbols' names in the
@@ -1232,15 +1250,7 @@ impl<'a> Reader<'a> {
             && sub.frames.len() == 1
             && sub.doc.images.is_empty();
         let Some(frame) = sub.frames.pop().filter(|f| whole && !f.children.is_empty()) else { return };
-        let mut art: Vec<Arc<Node>> = frame
-            .children
-            .iter()
-            .map(|n| {
-                let mut kept = self.doc.reid(n);
-                self.reid_masks(&mut kept, 0);
-                Arc::new(kept)
-            })
-            .collect();
+        let mut art: Vec<Arc<Node>> = frame.children.iter().map(|n| Arc::new(self.copy_from(n, &sub.foreign_groups))).collect();
         let node = match art.len() {
             1 => art.pop().map(Arc::unwrap_or_clone),
             _ => Some(Node::group(self.doc.alloc_id(), art)),
@@ -1301,8 +1311,10 @@ impl<'a> Reader<'a> {
     /// placed PDFs in symbols, cutting type into horizontal blocks, the styles of its runs and the
     /// swatch names of gradient mesh points ([`Reader::take_back_budgets`] takes back what is left; only
     /// a kept definition commits its mesh link bytes), with the scale to compare the outlines at and the
-    /// patterns and spot inks kept from placed PDFs.
+    /// patterns and spot inks kept from placed PDFs. What it reads is finished with what this reader
+    /// reads.
     fn lend_budgets(&mut self, sub: &mut Reader<'_>) {
+        sub.finishes = self.finishes;
         sub.mesh_link_bytes = self.mesh_link_bytes;
         sub.type_state.totals = self.type_state.totals;
         sub.type_beside = self.type_beside;
@@ -1838,6 +1850,37 @@ mod tests {
             assert_eq!(kept, Some(items), "own space: {own_space}");
             assert_eq!(reader.warnings.len(), usize::from(!own_space), "{:?}", reader.warnings);
         }
+    }
+
+    /// A copy of a group of non-native art is known as one too, also in opacity mask art that two objects
+    /// share, whether the art is a definition's, whose ids are its own, or this document's.
+    #[test]
+    fn copies_of_non_native_art_are_known_by_their_new_ids() {
+        let shared = Arc::new(Node::group(NodeId(1), vec![]));
+        let masked = |id| {
+            let mut n = Node::group(NodeId(id), vec![]);
+            n.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(Node::clone(&shared), true)));
+            Arc::new(n)
+        };
+        let read = Node::group(NodeId(5), vec![Arc::new(Node::group(NodeId(2), vec![])), masked(3), masked(4)]);
+        let mut reader = Reader::new(b"");
+        let known = |reader: &Reader<'_>| {
+            let mut ids: Vec<NodeId> = reader.foreign_groups.keys().copied().collect();
+            ids.sort_unstable();
+            ids
+        };
+        let places = |n: &Node| {
+            let [own, first, second] = n.children().unwrap().as_slice() else { panic!("{n:?}") };
+            let mut ids = vec![own.id, first.extras().mask.as_ref().unwrap().art.id, second.extras().mask.as_ref().unwrap().art.id];
+            ids.sort_unstable();
+            ids
+        };
+        let copy = reader.copy_from(&read, &HashMap::from([1, 2].map(|id| (NodeId(id), Foreign::Members(None)))));
+        assert_eq!(known(&reader), places(&copy));
+        let again = reader.copy_of(&copy);
+        let mut both = [places(&copy), places(&again)].concat();
+        both.sort_unstable();
+        assert_eq!(known(&reader), both);
     }
 
     /// An object linked to a graphic style in opacity mask art that two objects of a symbol share stays

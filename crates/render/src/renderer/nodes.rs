@@ -728,7 +728,7 @@ impl Renderer {
 
     /// The region that the clipping path `a` of a clip group clips to in frame `f`: its type clips
     /// where the frame draws it.
-    fn frame_clip_of(&mut self, f: &Frame, a: &Arc<Node>) -> Option<Arc<(BezPath, FillRule)>> {
+    pub(super) fn frame_clip_of(&mut self, f: &Frame, a: &Arc<Node>) -> Option<Arc<(BezPath, FillRule)>> {
         self.clip_on_grid(f.doc, a, (f.opts.anti_alias == AntiAlias::Type).then_some((f.view, AntiAlias::Type)))
     }
 
@@ -828,6 +828,16 @@ impl Renderer {
                 self.letters_grids.insert(key, (Arc::downgrade(a), grid), bytes, self.stamp);
             }
             _ => self.letters_grids.remove(&key),
+        }
+    }
+
+    /// Marks those that [`Self::keep_letters_grid`] kept for the members of `n`, at any depth, as used in
+    /// this frame, while the unused ones are dropped. A frame that draws `n` from its kept raster, made
+    /// through `view`, doesn't draw the members, and nothing works out their grids again once they are
+    /// gone.
+    pub(crate) fn keep_member_grids(&mut self, n: &Node, view: Affine) {
+        if self.letters_grids.crowded() {
+            self.find_member_grids(n, view, &mut MemberGrids::default());
         }
     }
 
@@ -1090,8 +1100,10 @@ impl Renderer {
         self.masks_drawn += 1;
         let mut mctx = f.offscreen_context(w, h);
         // Mask art is a picture of its own: it takes no part in a knockout group around the object,
-        // shares no masks with it, and its luminance is that of its screen colours.
+        // shares no masks with it, and its luminance is that of its screen colours. Isolation mode
+        // doesn't dim it: it is no object around the isolated one.
         let shared_masks = std::mem::take(&mut self.shared_masks);
+        let settled = std::mem::replace(&mut self.isolation_settled, true);
         let outer = (
             std::mem::take(&mut self.knockout),
             std::mem::take(&mut self.nested),
@@ -1146,6 +1158,7 @@ impl Renderer {
         let pm = self.finish(&mut mctx, self.raster);
         (self.knockout, self.nested, self.backdrop, self.clip_paths, self.picture) = outer;
         self.shared_masks = shared_masks;
+        self.isolation_settled = settled;
         if incomplete {
             if matches!(self.rasterize_band, Some(crate::RasterizeBand::Drawing)) {
                 self.rasterize_band = Some(crate::RasterizeBand::Rejected);
@@ -1155,15 +1168,25 @@ impl Renderer {
         Some(pm.data().iter().map(|p| mask_value(p.r, p.g, p.b, p.a, m.clip, m.invert)).collect())
     }
 
-    /// Everything [`Self::draw_arc`] does after culling.
+    /// What [`Self::draw_arc`] does after culling and the object's opacity mask. The isolated object itself draws the art
+    /// made for it (brush art, or a repeat isolated to edit its source, #5054) as usual, as an
+    /// isolated group draws its members in [`Self::draw_layer_node`].
     fn draw_arc_body(&mut self, ctx: &mut RenderContext, f: &Frame, a: &Arc<Node>) {
+        let outer = self.isolation_settled;
+        self.isolation_settled = outer || f.opts.isolated == Some(a.id);
+        self.draw_arc_now(ctx, f, a);
+        self.isolation_settled = outer;
+    }
+
+    /// [`Self::draw_arc_body`] with isolation mode's dimming settled for the isolated object.
+    fn draw_arc_now(&mut self, ctx: &mut RenderContext, f: &Frame, a: &Arc<Node>) {
         effects::stroke::note_baked_lobe_fallback(a);
         // A layer with effects of its own draws them in the mode its Layer Options give it, as
         // `draw_node` draws any other layer.
         if let Some(mode) = self.layer_mode(f).inside(a) {
             let opts = RenderOptions { outline: mode.outline, ..f.opts.clone() };
             let _mode = mode.enter();
-            return self.draw_arc_body(ctx, &Frame { opts: &opts, ..*f }, a);
+            return self.draw_arc_now(ctx, &Frame { opts: &opts, ..*f }, a);
         }
         // Fast path for plain paths: cached geometry, opacity folded into the paint.
         // A blend mode on a single plain fill applies per draw (exact for one paint operation);
@@ -1212,14 +1235,7 @@ impl Renderer {
             return;
         }
         if vectorcraft_doc::live::is_drawn_live(a) || effects::has_pathfinder(a) {
-            // The isolated object itself (a repeat isolated to edit its source, #5054) draws its
-            // art as usual, as an isolated group does in `draw_layer_node`.
-            let settle = f.opts.isolated == Some(a.id) && f.doc.mask_edit.is_none();
-            let outer = self.isolation_settled;
-            self.isolation_settled = outer || settle;
-            self.draw_live(ctx, f, a);
-            self.isolation_settled = outer;
-            return;
+            return self.draw_live(ctx, f, a);
         }
         // Its live-effect geometry depends on the node alone, and for plug-in effects on the
         // plug-ins installed (`check_plugins`), so it can be kept across frames.

@@ -71,6 +71,13 @@ pub(super) fn changed_pixels(
     if opts.mask_view.is_some() {
         return None;
     }
+    // The art shown outside a clipping path reaches past the bounds of its clip group, which the
+    // changes are measured by.
+    if (!std::ptr::eq(std::sync::Arc::as_ptr(shown), doc) || shown_key.placed != key.placed)
+        && (opts.shows_clipped_art(shown) || opts.shows_clipped_art(doc))
+    {
+        return None;
+    }
     let (interacting, dragging) = if starting { (shown_key.interacting, shown_key.dragging) } else { (key.interacting, key.dragging) };
     let same_view = *shown_key == CacheKey { revision: shown_key.revision, placed: shown_key.placed, interacting, dragging, ..key.clone() };
     // A frame waiting to render whole (copied pixels, stacks left for later or an image without its
@@ -839,6 +846,25 @@ fn isolation_changed(
     None
 }
 
+/// After [`isolation_changed`] showed the kept frame again for `key`: when what changed since was
+/// drawn into it (`drawn`), say which contour gradients in it are not drawn at the view's resolution,
+/// as for a new frame ([`report_contours`]), where the frame shown before it had none (`before`, its
+/// [`crate::CanvasCache::contour_fallback`] and [`crate::CanvasCache::contour_reduced`]). Otherwise
+/// the frame shown before it is shown again until the whole frame is drawn.
+fn went_back(app: &mut VectorcraftApp, key: &CacheKey, drawn: bool, before: (bool, bool)) {
+    if drawn {
+        let kept = (app.canvas.contour_fallback, app.canvas.contour_reduced);
+        (app.canvas.contour_fallback, app.canvas.contour_reduced) = before;
+        report_contours(app, key, kept);
+        return;
+    }
+    let now = IsolationFrame::of(&app.canvas);
+    if let Some(was) = app.canvas.isolation_frame.take() {
+        was.show(&mut app.canvas);
+    }
+    app.canvas.isolation_frame = now;
+}
+
 /// The frame kept from before isolation mode last changed shares the texture of the frame shown
 /// ([`isolation_changed`]) until the new frame is drawn.
 fn texture_kept(canvas: &crate::CanvasCache) -> bool {
@@ -1288,6 +1314,7 @@ pub(super) fn cache_key(
         pixel,
         smooth_images,
         isolated: st.isolation.map(|id| id.0),
+        clipped_art: st.isolation.is_some() && app.session.prefs.show_clipped_art_in_isolation,
         // Appearance of Black › On Screen: Display All Blacks as Rich Black.
         rich_black: app.session.prefs.black_on_screen == "rich",
         // A tool's drag on the canvas, during an interaction (not a dialog's preview).
@@ -1500,6 +1527,11 @@ pub(super) fn show_worker_frame(app: &mut VectorcraftApp, ctx: &egui::Context, d
     {
         return;
     }
+    // The frame replaces the one the failure was about, also when the canvas has moved on from this frame's view. A
+    // deferred frame of the view that failed leaves it given up.
+    if app.ui.status == RENDER_FAILED && !app.canvas.worker.as_ref().is_some_and(crate::render_worker::Worker::gave_any_up) {
+        app.status("");
+    }
     report_contours(app, &done.key, (done.contour_fallback, done.contour_reduced));
     report_no_inks(app, ctx, done.key.doc, done.no_inks);
     upload(app, ctx, done.img, done.key.pixel.is_some());
@@ -1637,6 +1669,9 @@ pub(super) fn frame_options(
         smooth_shrunk_images: key.pixel.is_none(),
         // Isolation mode: the art around the isolated group or layer is dimmed (#833).
         isolated: key.isolated.map(vectorcraft_doc::NodeId),
+        // General › Show Clipped Art in Isolation Mode.
+        clipped_art_in_isolation: key.clipped_art,
+        clipped_art_outlines: key.clipped_art,
         // Images far smaller on screen than they are sample their mip levels (#1244).
         image_mips: true,
         // An image whose pixels can't be decoded shows as a crossed box, and the status message
@@ -1671,7 +1706,8 @@ pub(super) fn sample_color(app: &mut VectorcraftApp, ui: &Ui, view: &CanvasView,
     let (w, h) = frame_size(view.rect.size(), ppp);
     let smooth = smooth_images(&app.session.prefs, pixel.is_some());
     let key = cache_key(app, ui.ctx(), st, env.tokens.tokens(), view, (w, h, ppp), (pixel, smooth, [0; 3], 0));
-    let opts = frame_options(app, &key, st.shown_mask(), smooth);
+    let mut opts = frame_options(app, &key, st.shown_mask(), smooth);
+    opts.clipped_art_outlines = false;
     let (w, h, matrix) = frame_view(pixel, (w, h), view, ppp);
     let point = matrix * at;
     if !Rect::new(0.0, 0.0, f64::from(w), f64::from(h)).contains(point) {
@@ -1918,6 +1954,7 @@ fn draw_frame(app: &mut VectorcraftApp, ui: &Ui, frame: Frame) {
     let patch_start = monotonic_ms();
     // Going back to an isolation shows the frame kept from before it changed, when only a part of
     // it needs drawing again.
+    let contours_shown = (app.canvas.contour_fallback, app.canvas.contour_reduced);
     let back = if failing { None } else { isolation_changed(app, key, doc, &opts, view, (w, h)) };
     // Frames that would be slow on this thread (the last one took over 8 ms) go
     // to the worker. An interaction's frames stay on the worker once it drew the frame shown:
@@ -1958,13 +1995,8 @@ fn draw_frame(app: &mut VectorcraftApp, ui: &Ui, frame: Frame) {
         let cache = app.canvas.patch_renderer.get_or_insert_with(PatchCache::default);
         (cache.last_ms, cache.slow_frame) = (Some(render_ms(patch_start)), slow_frame);
     }
-    if back.is_some() && !drawn {
-        // The part could not be drawn: the frame that was shown stays until the whole frame is drawn.
-        let now = IsolationFrame::of(&app.canvas);
-        if let Some(was) = app.canvas.isolation_frame.take() {
-            was.show(&mut app.canvas);
-        }
-        app.canvas.isolation_frame = now;
+    if back.is_some() {
+        went_back(app, key, drawn, contours_shown);
     }
     let Frame { opts, .. } = part;
     let rendered_inline = match (&mut app.canvas.worker, heavy, drawn) {
@@ -2464,6 +2496,42 @@ mod tests {
                 fixture.finish(12.0);
                 assert_eq!(fixture.app.canvas.key.as_ref().map(|k| (k.zoom, k.cx)), Some((2.0, 200.0)));
                 assert!(fixture.picture.as_ref() != Some(&before), "the next view shows");
+                assert_eq!(fixture.app.ui.status, newer_message.unwrap_or(""));
+            }
+        });
+    }
+
+    /// After a failed view, the frame of the next view takes the failure from the status bar also when
+    /// the canvas has gone on to a third view by the time it is done.
+    #[test]
+    fn a_frame_of_a_view_left_behind_clears_the_render_failure() {
+        with_default_colors(|| {
+            for (newer_message, deferred) in [(None, false), (None, true), (Some("A newer message"), false)] {
+                let mut fixture = OverWorkerFrame::new(12.0);
+                fixture.app.status("");
+                fixture.look_at(2.0, Point::new(220.0, 150.0));
+                fixture.frame(12.0);
+                for _ in 0..2 {
+                    let job = fixture.jobs.try_recv().expect("the worker is asked for the view");
+                    fixture.completed.fail(job.key).unwrap();
+                    fixture.frame(12.0);
+                }
+                assert_eq!(fixture.app.ui.status, RENDER_FAILED);
+                if let Some(message) = newer_message {
+                    fixture.app.status(message);
+                }
+                fixture.look_at(2.0, Point::new(210.0, 150.0));
+                fixture.frame(12.0);
+                let job = fixture.jobs.try_recv().expect("the worker is asked for the next view");
+                let mut renderer = vectorcraft_render::Renderer::new();
+                renderer.threads = 0;
+                let done = crate::render_worker::render(&mut renderer, &mut None, job);
+                assert_eq!(fixture.app.ui.status, newer_message.unwrap_or(RENDER_FAILED), "nothing new shows yet");
+
+                fixture.look_at(2.0, Point::new(200.0, 150.0));
+                fixture.completed.send(crate::render_worker::Done { deferred, ..done }).unwrap();
+                fixture.frame(12.0);
+                assert_eq!(fixture.app.canvas.key.as_ref().map(|key| key.cx), Some(210.0), "the view left behind shows");
                 assert_eq!(fixture.app.ui.status, newer_message.unwrap_or(""));
             }
         });
