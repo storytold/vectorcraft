@@ -19,7 +19,8 @@ It has three ways to run:
 Logs go to stderr; stdout carries only protocol messages.
 
 Window menu paths on this page are those of the default layout. With Window › Show All Panels in One List on
-(`windowPanelsInOneList`), the panels, bars and libraries are in Window itself, and `ui.menu.list` gives the paths in use.
+(`windowPanelsInOneList`), the panels, bars and libraries are in Window itself, except the type panels other than Fonts
+and Retype, which stay in Window › Type. `ui.menu.list` gives the paths in use.
 
 ## Agents in the open window
 

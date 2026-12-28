@@ -1,6 +1,6 @@
 # UI and interaction parity
 
-Window menu paths on this page are those of the default layout. With Window › Show All Panels in One List on, the panels, bars and libraries are in Window itself ([where each one is](progress/window-menu-submenus.md)).
+Window menu paths on this page are those of the default layout. With Window › Show All Panels in One List on, the panels, bars and libraries are in Window itself, except the type panels other than Fonts and Retype, which stay in Window › Type ([where each one is](progress/window-menu-submenus.md)).
 
 A row marked done can describe a feature whose code is written but whose pull request is still open, so a build can lack it ([counting rule](target-app-parity.md#how-this-was-measured-2026-10-10)).
 
@@ -57,7 +57,7 @@ Group Selection keeps an already selected component selected during a drag; a co
 
 Creating a gradient from solid or empty paint uses the document's color model for its default stops, including drawing its vector with the Gradient tool. Explicit `keepModel: true` retains RGB defaults, and existing gradients keep their own colors. Scores and estimates are unchanged.
 
-Window → Help Bar toggles the bottom tool-help strip independently of the status bar. Its visibility is saved with workspaces and UI preferences; Presentation Mode hides both bars. Scores and estimates are unchanged.
+Window › Toolbars › Help Bar toggles the bottom tool-help strip independently of the status bar. Its visibility is saved with workspaces and UI preferences; Presentation Mode hides both bars. Scores and estimates are unchanged.
 
 **Feature evidence last updated:** 2026-11-21.
 
