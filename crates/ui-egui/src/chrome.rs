@@ -408,6 +408,7 @@ mod slot_tests {
     /// version, so the bar is drawn again.
     #[test]
     fn the_control_slot_reads_the_selection_options() {
+        let _steady = crate::testing::steady_inputs();
         let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
         app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
         app.select_tool("selection");
@@ -436,6 +437,7 @@ mod slot_tests {
     fn the_control_slot_reads_the_interface_language() {
         use crate::i18n::{Lang, LangExt as _, in_language};
 
+        let _steady = crate::testing::steady_inputs();
         let german = Lang::from_code("de").expect("German is bundled");
         for document in [false, true] {
             let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
