@@ -171,9 +171,10 @@ fn gives_caption(m: &[u8], src: &[u8], open: usize, ui: &str, caption: &str) -> 
     place_name(&m[first.0..first.1]).as_deref() == Some(ui) && rest.iter().any(is_caption)
 }
 
-/// Whether the code before a `::` ends with the name of a type that can be a control: `egui::Id` is none.
+/// Whether the code before a `::` ends with the name of a type that can be a control, with generic arguments
+/// (`List::<usize>`) or without: `egui::Id` is none.
 fn is_type(owner: Option<&[u8]>) -> bool {
-    let Some(owner) = owner.map(<[u8]>::trim_ascii_end) else { return false };
+    let Some(owner) = owner.map(|owner| turbofish_head(owner.trim_ascii_end())) else { return false };
     let len = owner.iter().rev().take_while(|&&c| is_ident(c)).count();
     let name = &owner[owner.len() - len..];
     name.first().is_some_and(u8::is_ascii_uppercase) && name != b"Id"
@@ -234,6 +235,8 @@ mod tests {
             "Text::new(caption).show(ui);\nnumber_field::<T>(ui, caption, value);",
             "Text::new(caption).show(ui);\nnumber_field::<{ 1 << 2 }>(ui, caption, value);",
             "Text::new(caption).show(ui);\nnumber_field::<{ N > 2 }, fn() -> u8>(ui, caption, value);",
+            "Text::new(word(\"Presets:\")).show(ui);\nlet _ = List::<usize>::new(word(\"Presets:\")).show(ui);",
+            "Text::new(caption).show(ui);\nui::Select::<Option<u8>, fn() -> u8>::new(caption, bind, &all).show(ui);",
             "craft::ui::Text::new(label.clone()).show(&mut *ui);\nif on { NumberField::length(&label, bind).show(ui); }",
             "Text::new(label).show(ui);\nlet before = *value;\nif before > 1 { log(before); }\nSlider::new(bind, 0..=1).label(label).show(ui);",
             "Text::new(Label::from(name.clone())).show(ui).response.id;\nsuper::select_row(ui, name, &all);",
@@ -285,6 +288,7 @@ mod tests {
             "let mut grid: ui::Grid<'_> = Grid::new(&WIDTHS);\ngrid.show(ui, |ui, _| {\nText::new(a).show(ui);\nTextField::new(a, bind).show(ui);\n});",
             "let shown = Text::new(path).show(ui);\ncopy_shown(ui, &shown, path);",
             "Text::new(title).show(ui);\nlet id = egui::Id::new(title).with(ui.id());",
+            "Text::new(title).show(ui);\nlet names = Vec::<Label>::from(title).show(ui);",
             "Text::new(message).show(ui);\nannounce(ui.ctx(), message, Politeness::Polite);",
             "Text::new(tl!(\"A B\")).show(ui);\nTextField::new(tl!(\"AB\"), bind).show(ui);",
             "Text::new(tl!(\"A / B\")).show(ui);\nTextField::new(tl!(\"A/B\"), bind).show(ui);",

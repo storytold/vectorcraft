@@ -1,6 +1,6 @@
 //! Edit → Transparency Flattener Presets: every preset in a list (built-in ones in brackets, read
-//! only) with the selected one's name and options beside it, edited in place on saved presets
-//! (`flattener.presets.save`); New (a copy of the selected preset), Delete, Import… and Export…
+//! only) with the selected one's name and options beside it, or under it where the window is too
+//! narrow, edited in place on saved presets (`flattener.presets.save`); New (a copy of the selected preset), Delete, Import… and Export…
 //! (the selected preset) under the list. Close keeps everything: each change is saved at once.
 //!
 //! Fields: `selected` (a preset's name), then the selected preset's `name` and option keys
