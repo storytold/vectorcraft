@@ -2253,7 +2253,8 @@ fn use_item(s: &mut Session, p: &Value) -> Result<Value> {
                 .and_then(Value::as_str)
                 .and_then(vectorcraft_format::base64_decode)
                 .ok_or_else(|| bad(C, "the graphic's data is damaged"))?;
-            let doc = vectorcraft_format::load(&bytes).map_err(|e| bad(C, format!("the graphic can't be read: {e}")))?;
+            let vectorcraft_format::NativeFile { doc, depth_notes: mut warnings, .. } =
+                vectorcraft_format::load_file(&bytes).map_err(|e| bad(C, format!("the graphic can't be read: {e}")))?;
             let (clip, flows_between_layers) = graphic_to_place(doc);
             if clip.is_empty() {
                 return Err(bad(C, "the graphic is empty"));
@@ -2262,8 +2263,9 @@ fn use_item(s: &mut Session, p: &Value) -> Result<Value> {
             let mut r = super::edit::place_clip(s, &clip, center)?;
             r["kind"] = json!("graphic");
             if flows_between_layers {
-                Imported::warn(&[layers::FLOWS_BETWEEN_LAYERS.to_string()], &mut r);
+                warnings.push(layers::FLOWS_BETWEEN_LAYERS.to_string());
             }
+            Imported::warn(&warnings, &mut r);
             Ok(r)
         }
         Kind::FillColor | Kind::StrokeColor => {

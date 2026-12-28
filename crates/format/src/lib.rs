@@ -1804,6 +1804,29 @@ mod tests {
         assert_eq!(DOCUMENT_READS.with(|n| n.get()), 2);
     }
 
+    #[test]
+    fn retrying_a_file_counts_each_unusable_mockup_once() {
+        let mut d = Document::new(100.0, 100.0);
+        d.add_layer(None);
+        let mut file: serde_json::Value = serde_json::from_slice(&save(&d, false)).unwrap();
+        file["document"]["layers"][0]["kind"]["children"] = serde_json::json!([
+            {"id": 90, "kind": {"type": "group", "children": []}, "mockup": {}},
+            {"id": 91, "kind": {"type": "group", "children": []}, "mockup": {}}
+        ]);
+        let mut bytes = serde_json::to_vec(&file).unwrap();
+        assert_eq!(bytes.pop(), Some(b'}'));
+        bytes.extend_from_slice(br#","pdfCompatible":"yes"}"#);
+        let Err(ReadError::Json(e)) = Contents::<Document>::read_with_pdf_preference(&bytes) else {
+            panic!("the first read must refuse the preference");
+        };
+        assert!(e.is_data() && refused_preference_at(&bytes, &e));
+
+        DOCUMENT_READS.with(|n| n.set(0));
+        let loaded = load_file(&bytes).unwrap();
+        assert_eq!(DOCUMENT_READS.with(|n| n.get()), 2);
+        assert_eq!(loaded.depth_notes, [vectorcraft_doc::mockup::unusable_note(2).unwrap()]);
+    }
+
     /// A document past a read budget is refused after one read, also in a file whose preference
     /// is not a boolean.
     #[test]

@@ -62,10 +62,10 @@ impl Placement {
 
     /// This placement for artwork of the proportions `art` (width over height) on a surface of
     /// `surface` (width over height). The greater of the width and the height, as shares of the
-    /// surface, stays the greater one's share, so artwork no larger than the surface stays so, and
-    /// artwork of the first proportions has its first size again after artwork of others. Artwork
-    /// so long and thin that a side leaves the sizes a mockup takes keeps its proportions, and
-    /// [`MockupSpec::check`] refuses it.
+    /// surface, stays the greater one's share, so artwork no larger than the surface stays so. If
+    /// the placement already fits the first artwork's proportions, returning to those proportions
+    /// restores its first size. Artwork that is too long and thin for a mockup keeps its
+    /// proportions, and [`MockupSpec::check`] refuses it.
     #[must_use]
     pub fn fitting(self, art: f64, surface: f64) -> Self {
         if [art, surface].iter().any(|v| !v.is_finite() || *v <= 0.0) {
@@ -81,7 +81,8 @@ impl Placement {
 /// The relief of the photographed surface, which the artwork follows.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Relief {
-    /// How far each place of the photo it was read from moves the artwork, on a grid over that photo.
+    /// How far the artwork moves, on a grid over the Mockup's photo as it was when the relief was
+    /// read. After a crop, `uncropped` maps the cropped photo to that grid.
     pub offsets: SurfaceOffsets,
     /// How far the artwork follows it, 0 to 100.
     pub strength: f64,

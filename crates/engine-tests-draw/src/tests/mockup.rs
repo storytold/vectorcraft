@@ -519,13 +519,25 @@ fn the_artwork_follows_the_folds_or_a_depth_picture() {
 }
 
 /// A linked picture whose file is missing shows a preview or a crossed-out tile, or nothing at all. No
-/// relief is read from it: the relief the Mockup has and the undo history stay.
+/// relief is read from it: the relief the Mockup has and the undo history stay. A linked picture with
+/// its own pixels beside the preview gives relief.
 #[test]
 fn a_linked_picture_without_its_file_gives_no_relief() {
     let (mut s, photo, _, id) = mockup();
     let depth = place(&mut s, "depth.png", (450.0, 0.0, 100.0), folds(100.0, 0.05));
-    s.execute("object.mockup.relief", &json!({"id": id.0, "source": "photo", "strength": 30})).unwrap();
     let tile = Arc::new(vectorcraft_doc::links::missing_placeholder().unwrap());
+    s.edit("Link Photo", |d, _| {
+        let NodeKind::Image(im) = &mut d.node_mut(photo).unwrap().kind else { panic!("{photo} is an image") };
+        im.link = Some(vectorcraft_doc::LinkInfo::new("/no/such/picture.png".into()));
+        let key = im.key.clone();
+        let blob = d.images.get_mut(&key).unwrap();
+        assert!(!Arc::ptr_eq(&blob.bytes, &tile));
+        blob.proxy = Some(Arc::clone(&tile));
+        Ok(())
+    })
+    .unwrap();
+    s.execute("object.mockup.relief", &json!({"id": id.0, "source": "photo", "strength": 30})).unwrap();
+    assert_eq!(info(&mut s, id)["strength"], 30.0);
     let mut preview = vectorcraft_doc::ImageBlob::png(vec![]);
     (preview.bytes, preview.proxy) = (Arc::clone(&tile), Some(tile));
     let unreadable = vectorcraft_doc::ImageBlob::png(vec![]);
