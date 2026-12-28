@@ -7,15 +7,26 @@ use std::io;
 const WINDOW: usize = 64 << 10;
 
 /// Gives the `len` bytes at an offset of an archive, or `None` when it can't.
-type ReadAt<'a> = dyn Fn(u64, usize) -> Option<Vec<u8>> + 'a;
+type ReadAt<'a> = dyn Fn(u64, usize) -> Option<Vec<u8>> + Send + Sync + 'a;
 
 /// An archive's bytes.
 pub(super) enum Input<'a> {
-    Memory(&'a [u8]),
-    Parts { len: usize, read: Box<ReadAt<'a>> },
+    /// An archive held in memory.
+    Memory(
+        /// The full archive bytes.
+        &'a [u8],
+    ),
+    /// An archive read on demand.
+    Parts {
+        /// The total size of the archive in bytes.
+        len: usize,
+        /// Reads a range of archive bytes.
+        read: Box<ReadAt<'a>>,
+    },
 }
 
 impl Input<'_> {
+    /// The total size of the archive in bytes.
     pub(super) fn len(&self) -> usize {
         match self {
             Self::Memory(bytes) => bytes.len(),
@@ -35,13 +46,16 @@ impl Input<'_> {
 
 /// Reads records that follow each other in an [`Input`] without a read of the archive for each.
 pub(super) struct Records<'z> {
+    /// The archive being read.
     input: &'z Input<'z>,
-    /// The bytes read last, and where they start.
+    /// The bytes read last.
     window: Cow<'z, [u8]>,
+    /// The archive offset of the first byte in the window.
     at: usize,
 }
 
 impl<'z> Records<'z> {
+    /// Starts reading records with an empty window.
     pub(super) fn new(input: &'z Input<'z>) -> Self {
         Self { input, window: Cow::Borrowed(&[]), at: 0 }
     }
@@ -59,10 +73,13 @@ impl<'z> Records<'z> {
     }
 }
 
-/// The bytes of an [`Input`] from `at` to `end`, in order.
+/// The bytes of an [`Input`] from `at` up to `end`, in order.
 pub(super) struct Packed<'z> {
+    /// The archive being read.
     pub(super) input: &'z Input<'z>,
+    /// The offset of the next byte to read.
     pub(super) at: usize,
+    /// The exclusive end offset.
     pub(super) end: usize,
 }
 

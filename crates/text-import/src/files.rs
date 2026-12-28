@@ -128,6 +128,16 @@ mod tests {
     }
 
     #[test]
+    fn a_read_failure_after_listing_a_word_document_is_kept() {
+        let (dir, file) = on_disk(&document("Minutes"));
+        let failed = Failed::default();
+        let archive = archive(Source::File(&file), 8, &failed).unwrap();
+        std::fs::OpenOptions::new().write(true).open(dir.path().join("file.bin")).unwrap().set_len(0).unwrap();
+        assert!(archive.read("word/document.xml", 1024).is_err());
+        assert!(matches!(failed.check(), Err(SourceError::Changed)));
+    }
+
+    #[test]
     fn a_compound_file_on_disk_gives_its_streams_in_parts() {
         let long: Vec<u8> = (0..100_000_u32).map(|i| (i % 251) as u8).collect();
         let bytes = compound(&[("WordDocument", &long), ("0Table", b"short"), ("Data", &vec![7; LEFT_OUT])]);

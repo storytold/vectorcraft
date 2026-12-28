@@ -1120,7 +1120,7 @@ fn read_document(app: &VectorcraftApp, path: &str, limit: usize, mode: Option<ve
 
 /// Probes a document for a reader that takes it in parts. Changes and cancellation stop the open.
 /// Other probe failures fall back to the whole-file read, which reports its own errors. A text file
-/// whose options are asked for first is read whole, for the preview of the dialog.
+/// whose options are asked for first is read whole because the dialog keeps its bytes until it is answered.
 fn open_in_parts(app: &VectorcraftApp, path: &str, p: &Value) -> Result<Option<OpenFile>, String> {
     let Some(open) = &app.services.open_source else { return Ok(None) };
     let file = match open(path) {

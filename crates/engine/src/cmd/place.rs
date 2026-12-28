@@ -418,7 +418,7 @@ pub(crate) fn text_document(name: &str, file: FileSource<'_>, p: &Value, opts: &
     }
     let Some(kind) = TextFile::of(name, file)? else { return Ok(None) };
     let format = kind.format();
-    let Reader::Source(read) = format.reader else { return Ok(None) };
+    let Reader::Source(read) = format.reader else { return Err(bad(OPEN, format!("the {} format has no reader", format.label))) };
     let options = LoadOptions { text: kind.options(p, OPEN)?, ..opts.clone() };
     Ok(Some((read(file, &Reading { name, options: &options })?, format)))
 }

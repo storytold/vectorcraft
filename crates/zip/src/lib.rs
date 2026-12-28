@@ -219,9 +219,10 @@ impl<'a> Archive<'a> {
 
     /// The archive of `len` bytes that `read` gives in parts, with at most `max_files` files: `read`
     /// is asked for the bytes at an offset, by their number, and gives `None` when it can't read them.
-    /// What it can't read counts as damaged, so a caller that wants the reason keeps it. Only the list
-    /// of files is read here, and [`Self::read`] reads the bytes of one file.
-    pub fn open_parts(len: u64, read: impl Fn(u64, usize) -> Option<Vec<u8>> + 'a, max_files: usize) -> Result<Self, ReadError> {
+    /// What it can't read counts as damaged, so a caller that wants the reason keeps it.
+    /// Opening reads the end of the archive (up to 64 KiB plus the fixed end record) and its list
+    /// of files. These reads can include bytes of files that weren't requested.
+    pub fn open_parts(len: u64, read: impl Fn(u64, usize) -> Option<Vec<u8>> + Send + Sync + 'a, max_files: usize) -> Result<Self, ReadError> {
         let len = usize::try_from(len).map_err(|_| ReadError::Damaged(String::new()))?;
         Self::list(Input::Parts { len, read: Box::new(read) }, max_files)
     }
@@ -410,6 +411,9 @@ pub fn entries(zip: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
 
 #[cfg(test)]
 mod limit_tests {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     use super::*;
 
     /// Names match in any ASCII case, and the first of two files with one name is read.
@@ -424,9 +428,12 @@ mod limit_tests {
         assert!(!archive.contains("a/ü.xml"));
     }
 
-    /// An archive read in parts gives what one in memory does, and reads no file that isn't asked for.
+    /// Reading in parts matches reading in memory and skips unrelated data outside the listing reads.
     #[test]
     fn an_archive_read_in_parts_reads_the_files_asked_for() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<Archive<'static>>();
+
         let text = "words ".repeat(20_000);
         let unread = vec![7; 1 << 20];
         // Enough files that their list is read in several parts.
@@ -436,9 +443,9 @@ mod limit_tests {
         let deflated = deflate(&files[..1], FIXED_TIME, || false).unwrap();
         assert!(deflated.len() < text.len());
         for (zip, count) in [(store(&files).unwrap(), files.len()), (deflated, 1)] {
-            let read = std::cell::RefCell::new(vec![]);
+            let read = Mutex::new(vec![]);
             let part = |at: u64, len: usize| {
-                read.borrow_mut().push(at as usize..at as usize + len);
+                read.lock().unwrap().push(at as usize..at as usize + len);
                 zip.get(at as usize..at as usize + len).map(<[u8]>::to_vec)
             };
             let parts = Archive::open_parts(zip.len() as u64, part, count).unwrap();
@@ -450,7 +457,8 @@ mod limit_tests {
             assert_eq!(parts.read(last, text.len()), memory.read(last, text.len()));
             if let Some(start) = zip.windows(64).position(|w| w == [7; 64]) {
                 assert!(count > 2, "only the stored archive has the file");
-                assert!(!read.borrow().iter().any(|r| r.start < start + unread.len() && start < r.end), "{:?}", read.borrow());
+                let ranges = read.lock().unwrap();
+                assert!(!ranges.iter().any(|r| r.start < start + unread.len() && start < r.end), "{ranges:?}");
             }
         }
     }
@@ -458,10 +466,12 @@ mod limit_tests {
     #[test]
     fn a_part_of_an_archive_that_cant_be_read_is_damage() {
         let zip = store(&[("a.txt", "first"), ("b.txt", "second")]).unwrap();
-        let failing = std::cell::Cell::new(false);
-        let part = |at: u64, len: usize| if failing.get() { None } else { zip.get(at as usize..at as usize + len).map(<[u8]>::to_vec) };
+        let failing = AtomicBool::new(false);
+        let part = |at: u64, len: usize| {
+            if failing.load(Ordering::Relaxed) { None } else { zip.get(at as usize..at as usize + len).map(<[u8]>::to_vec) }
+        };
         let archive = Archive::open_parts(zip.len() as u64, part, 8).unwrap();
-        failing.set(true);
+        failing.store(true, Ordering::Relaxed);
         assert_eq!(archive.read("b.txt", 8), Err(ReadError::Damaged("b.txt".into())));
         assert_eq!(Archive::open_parts(zip.len() as u64, part, 8).err(), Some(ReadError::Damaged(String::new())));
         assert_eq!(Archive::open_parts(zip.len() as u64 + 9, |_, _| Some(vec![]), 8).err(), Some(ReadError::Damaged(String::new())));
