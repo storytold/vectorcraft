@@ -198,6 +198,29 @@ fn embedded_preview(bytes: &[u8]) -> Result<image::DynamicImage> {
     decode_png(&png, MAX_EMBEDDED_SIDE)
 }
 
+/// A scaled embedded thumbnail from a regular file, reading its JSON and any preview blob
+/// without loading the remaining blob data. `max_file` may lower the crate's on-disk limit.
+pub fn thumbnail_from_file(path: &Path, max_file: u64, max_w: f64, max_h: f64) -> Result<Picture> {
+    let file = open_regular(path)?;
+    let max_file = max_file.min(MAX_FILE);
+    let len = file.metadata().map_err(|err| QuickLookError::Read(err.to_string()))?.len();
+    if len > max_file {
+        return Err(QuickLookError::TooLarge(len));
+    }
+    thumbnail_from_reader(file, max_file, max_w, max_h)
+}
+
+fn thumbnail_from_reader(reader: impl std::io::Read, max_file: u64, max_w: f64, max_h: f64) -> Result<Picture> {
+    let mut input = reader.take(max_file);
+    let png = vectorcraft_format::preview_from_reader(BufReader::new(&mut input), PREVIEW_CAPS);
+    let png = match png {
+        Err(FormatError::TooBig) => return Err(QuickLookError::ReadLimit),
+        Err(_) if input.limit() == 0 => return Err(QuickLookError::ReadLimit),
+        result => result?.ok_or(QuickLookError::NoPreview)?,
+    };
+    scaled(decode_png(&png, MAX_EMBEDDED_SIDE)?, max_w, max_h)
+}
+
 fn finder_png(path: &Path) -> Result<Vec<u8>> {
     let mut input = open_regular(path)?.take(FINDER_INPUT_LIMIT);
     let png = vectorcraft_format::preview_from_reader(BufReader::new(&mut input), FINDER_CAPS);
