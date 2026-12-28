@@ -174,21 +174,22 @@ pub fn save_preset_row(ui: &mut Ui, fields: &mut Map<String, Value>, focus: &mut
     }
     let mut typed = text(fields, "__savePreset").to_string();
     let (mut pick, mut cancel) = (None, false);
-    Row::new().show(ui, |ui, _| {
-        Text::new(tl!("Name:")).shade(Shade::Muted).show(ui);
-        let mut field = TextField::new(tl!("Name:"), Bind::bound(&mut typed)).id_salt("efs-save-preset");
-        if *focus {
-            field = field.request_focus(FocusRequest::Take);
-        }
-        let shown = field.show(ui);
-        if craft::ui::runtime::focus::has(ui.ctx(), shown.response.id) {
-            *focus = false;
-        }
-        let name = typed.trim();
-        if Button::new(tl!("Save")).enabled(!name.is_empty()).show(ui).clicked() {
-            pick = Some(PresetPick::Save(name.to_string()));
-        }
-        cancel |= Button::new(tl!("Cancel")).show(ui).clicked();
+    Field::new(tl!("Name:")).show(ui, |ui, _| {
+        Row::new().show(ui, |ui, _| {
+            let mut field = TextField::new(tl!("Name:"), Bind::bound(&mut typed)).id_salt("efs-save-preset");
+            if *focus {
+                field = field.request_focus(FocusRequest::Take);
+            }
+            let shown = field.show(ui);
+            if craft::ui::runtime::focus::has(ui.ctx(), shown.response.id) {
+                *focus = false;
+            }
+            let name = typed.trim();
+            if Button::new(tl!("Save")).enabled(!name.is_empty()).show(ui).clicked() {
+                pick = Some(PresetPick::Save(name.to_string()));
+            }
+            cancel |= Button::new(tl!("Cancel")).show(ui).clicked();
+        });
     });
     fields.insert("__savePreset".into(), json!(typed));
     if cancel {
@@ -611,15 +612,13 @@ pub(crate) fn settings(
     let mut picking = None;
     Stack::new().show(ui, |ui, _| {
         Text::new(tl!("Format Settings")).show(ui);
-        Row::new().show(ui, |ui, _| {
-            Text::new(tl!("Format:")).shade(Shade::Muted).show(ui);
+        Field::new(tl!("Format:")).show(ui, |ui, _| {
             if let Some(f) = Select::new(tl!("Format:"), Bind::given(id), &formats).id_salt("efs-settings-format").show(ui).events.committed() {
                 switch = Some(*f);
             }
         });
         if id == "pdf" {
-            Row::new().show(ui, |ui, _| {
-                Text::new(tl!("PDF Preset:")).shade(Shade::Muted).show(ui);
+            Field::new(tl!("PDF Preset:")).show(ui, |ui, _| {
                 let current = mine.get("preset").and_then(Value::as_str).unwrap_or_default().to_string();
                 if let Some(p) =
                     Select::new(tl!("PDF Preset:"), Bind::given(current), &pdf_presets).id_salt("efs-pdf-preset").show(ui).events.committed()
@@ -630,7 +629,7 @@ pub(crate) fn settings(
                 }
             });
         } else {
-            let rows = ParamRows::new(tl!("Format Settings"), &params, Bind::given(form::fields_of(&params, &mine)));
+            let rows = ParamRows::new(tl!("Format Settings"), &params, Bind::given(form::fields_of(&params, &mine))).joined(true);
             let shown = match drawn {
                 Some(drawn) => rows.drawn_colors(drawn),
                 None => rows,
