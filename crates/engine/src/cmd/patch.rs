@@ -1092,9 +1092,12 @@ fn settle_lists(doc: &mut Document, parents: HashSet<Option<NodeId>>) -> Result<
         let in_compound = node.is_some_and(|node| matches!(node.kind, NodeKind::Compound { .. }));
         if let Some(NodeKind::Repeat(repeat)) = node.map(|node| &node.kind)
             && let Some(boundary) = repeat.boundary()
-            && !super::repeater::boundary_kind(boundary)
+            && !vectorcraft_doc::repeater::can_bound(boundary)
         {
-            return Err(bad(CMD, format!("object {}: a Repeater's last object is its boundary, a path or compound path", boundary.id)));
+            return Err(bad(
+                CMD,
+                format!("object {}: a Repeater's last object is its boundary, a path, compound path, text object or image", boundary.id),
+            ));
         }
         let children = doc.children(parent).map(Vec::as_slice).unwrap_or_default();
         for child in children {

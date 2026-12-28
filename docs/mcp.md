@@ -11367,7 +11367,7 @@ already walks Image Trace. Short agent entry points:
   `stepIndex` from 0, and `batchStep` is the command's place in a `command.batch` step), and `unknownCount`, how many
   there are; the status bar names the first and the count, with control characters replaced and long names cut at 80
   characters. These are VectorCraft's own rules. An action set file (`.vcactions`) is JSON:
-  `{"format": "vcactions", "version": 1 to 12, "name", "actions": [{"name", "steps": [{"command", "params", "excluded"?, "dialog"?}], "automaticAlignTo"?}]}`, each step
+  `{"format": "vcactions", "version": 1 to 13, "name", "actions": [{"name", "steps": [{"command", "params", "excluded"?, "dialog"?}], "automaticAlignTo"?}]}`, each step
   a command id and its params as `command.batch` takes them, or a stop: the command `action.stop` with
   `{message, allowContinue}`. A Select Object step is the command `select.byNote` with `{note, caseSensitive,
   wholeWord}`, and a Select Path step is the command `select.storedPath` with `{id, fingerprint}`. A View or Window
@@ -11375,12 +11375,13 @@ already walks Image Trace. Short agent entry points:
   `window.panel`, `window.workspace` and the others `ui.action.insertMenuItem` takes) with the item's params.
   `excluded: true` preserves a step but omits it from playback;
   an absent or false flag includes the step. `dialog: true` shows the step's dialog when the action plays
-  (`ui.action.stepDialogs`). Files with an `object.*` step whose `repeaterExtentDefault` (without
+  (`ui.action.stepDialogs`). Files with an `object.repeater.make` step whose `createMode` is non-null use version 13,
+  so older builds refuse the file instead of filling another object. Other files with an `object.*` step whose `repeaterExtentDefault` (without
   `repeaterExtent`), `resizeChangesCount`, `resizeChangesCountDefault` or `data.geometry.resizeChangesCount` is non-null
   use version 12, so older builds refuse the file instead of ignoring the choice. Files with a Window menu step use
   version 12 too, and other files with a step whose `dialog` is true use version 11, so older builds refuse the file.
   Other files with an `object.repeater.make` step whose `data` is non-null use version 10. Other files with an `edit.clear` step that has `meshPoints`
-  use version 9. Versions 9, 10 and 12 count excluded steps and steps inside `command.batch` or `action.batch`.
+  use version 9. Versions 9, 10, 12 and 13 count excluded steps and steps inside `command.batch` or `action.batch`.
   Other files with an `edit.clear` step whose `points` is a nonempty array use version 8. That parameter removes outline anchors from
   top object envelopes. Other files with an action whose `automaticAlignTo` is true, or with an
   `object.align` step (excluded, or inside a `command.batch` or `action.batch` step, too) whose `to` is `"auto"`, use
@@ -11395,7 +11396,7 @@ already walks Image Trace. Short agent entry points:
   `effect.setParams` steps with an `angle` are saved with `scribbleAngle: "counterclockwise"`. An explicit
   `scribbleAngle: null` loads and saves as null and plays counterclockwise, so taking the null out of a file turns the
   angle the other way. A file with another `format` or a `version` other than
-  1 to 12, a stop whose message is not text or whose `allowContinue` is not true or false, a Select Object step whose params `ui.action.insertSelectObject` would refuse, a View menu step whose params are not an object, a Window menu step whose params are neither an object, null nor left out (null and left out play as `{}`), a file larger than 8 MiB, one with more than 1,000 actions and one with an action of more than 10,000 steps are
+  1 to 13, a stop whose message is not text or whose `allowContinue` is not true or false, a Select Object step whose params `ui.action.insertSelectObject` would refuse, a View menu step whose params are not an object, a Window menu step whose params are neither an object, null nor left out (null and left out play as `{}`), a file larger than 8 MiB, one with more than 1,000 actions and one with an action of more than 10,000 steps are
   refused, and no set is added. So is a file whose set `ui.actionSet.save` would write larger than 8 MiB (a file with
   less white space, a set name that gets a number, or an `.aia` set), with the error `the action set would be larger
   than 8 MiB`. The Actions panel menu's Save Actions… and Load Actions… run these; Load Actions… is
@@ -14468,17 +14469,27 @@ kind. With `nest` omitted or false, the command switches the selected repeat onl
 explicit `ids` creates a new repeat around those objects, including an existing repeat. The nested actions follow
 Open Repeat Options After Making a Repeat just like the ordinary menu actions.
 
-`object.repeater.make` makes a Repeater from two or more outermost objects (`ids`, else the selection).
-`boundary` names one of those objects, a path or compound path that the copies fill. When omitted, only the
-outermost objects given are candidates. The command chooses the path or compound path with the largest geometric
-bounds area, favoring the backmost object in a tie. Guide paths are never chosen as the default boundary.
+`object.repeater.make` makes a Repeater from two or more outermost objects (`ids`, else the selection), or from one
+or more with `createMode` `all`.
+`boundary` names one of those objects, a path, compound path, text object or image that the copies fill. Type is
+filled by its letters, without strokes or inline graphics, and the copies follow edits of the text, its fonts and the
+hyphenation exceptions. An
+image is filled by its frame. Create Outlines turns the type into one path of its letters, which keeps the copies and
+has the paint of the first character. In a clipping path it turns the whole Repeater into the region it clips to
+instead, without copies. `warning` reports omitted paint or parts, such as a painted frame or an
+object-level fill. If the type has visible geometry effects, expand them before creating outlines when the type is
+in perspective or the conversion would omit paint or parts. Release gives the type or image back. With Clipped Content
+on, Expand clips the copies by a path with the shape of the letters or of the frame; with it off, it gives whole copies.
+When `boundary` is omitted, only the outermost objects given are candidates, and `createMode` chooses. `largest` takes
+the path, compound path, text object or image with the largest geometric
+bounds area, favoring the backmost object in a tie. It passes over guide paths and text without a visible character.
 If `ids` names a group, its larger child path, and a smaller separate path, the separate path becomes the boundary.
-Text cannot be the boundary. Without `boundary`, the command checks a clipped Grid of 1 to 64 copies when the only
-shapes are type on a path and some type is larger than the chosen path. It returns an error if none of the letters'
-boxes overlap the path's bounding box. The check leaves out type with strokes, effects, inline graphics, perspective
-or paint on its path, a boundary with shape effects, the settings that read the backdrop (`scaling: "backdropContent"`,
-`rotateByTone: true` and `colorizer: "backdropContent"`), and a `sourceSelection` other than `together`. Name the
-path as `boundary` to make the Repeater anyway. Saved action and journal steps skip this check.
+`first` takes the first of `ids`, or the object that was selected first, and returns an error when it cannot be a
+boundary. `all` repeats every object given, and one is enough: the Repeater gets a new rectangle without paint as its
+boundary, as wide and high as three steps of the grid around the middle of the objects, and `clipped` starts off when the call has no
+starting settings. `all` with a `boundary` is an error. Without `createMode` the command uses the
+`repeaterCreateMode` preference and records the mode in the journal. A saved step or a call from a running filter
+plug-in without it fills the largest path or compound path.
 The Repeater keeps the shapes, then the boundary, as its source.
 The grid is centered on the boundary's bounds and turned by `angle` (degrees, clockwise). The copies keep the shapes'
 own angle, and the flips and the fit to a cell follow the grid's axes. Each cell is `extentW` by `extentH` points (default:
@@ -14550,7 +14561,7 @@ Both commands reject a param of the wrong type, an
 outside 0 to 1000, a `shiftX` or `shiftY` outside -1000 to 1000, or a `copyRotation` outside -360 to 360, and change nothing. Options that produce non-finite copy transforms or exceed 1,000,000 units of layout work, including rows, candidates, index node visits, segment box tests and sorting, are also refused; stored layouts over that work limit draw no copies. A scatter layout that runs out of work only after its first `count` candidates keeps the copies it placed, as described under the scatter layouts below. Boundary validation uses the same accounting for its witness probes and index queries and refuses geometry that exhausts its 1,000,000-work budget. Layouts whose cell indices cannot be represented exactly in floating-point coordinates are refused. `object.repeater.info` reports the
 selected Repeaters' options, boundary id, shape count and copy count. `object.repeater.tool` chooses the Repeater tool:
 with the shapes selected, a click on a
-path or compound path makes it the boundary of a new Repeater and goes back to the tool before (Esc or Enter goes back
+path, compound path, text object or image makes it the boundary of a new Repeater and goes back to the tool before (Esc or Enter goes back
 without one). `object.repeat.release` gives the shapes and the boundary back and selects them, or the group described
 below. With `selectShapesOnly: true` it selects only the shapes, inside that group too, and leaves the boundary
 unselected. Outside saved-step playback, the `repeaterReleaseSelectsShapes` preference sets the default for
@@ -14830,7 +14841,8 @@ steps and calls from a running filter plug-in use defaults. For other calls the 
 last settings and the defaults. Call options apply over any starting settings. A saved step reads a null `data` as omitted.
 The Repeater panel menu runs these commands on the Repeater the panel shows. Save Geometry Style… and Save Geometry
 Preset… ask for a name and save the geometry under it, Apply Geometry Style and Apply Geometry Preset list the saved
-names, and Copy Geometry and Paste Geometry copy and paste the geometry.
+names, and Copy Geometry and Paste Geometry copy and paste the geometry. Create Mode, with or without a Repeater
+shown, sets the `repeaterCreateMode` preference, and a check marks the current mode.
 After Undo, Redo or a canceled edit in the document the name dialog opened on, OK keeps the dialog open and asks to
 reopen it. While another document is active, OK closes the dialog without saving.
 
@@ -19628,6 +19640,11 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   boundary, so its copies and its own strokes and effects keep their size and more or fewer copies fit (see
   `object.repeater.make`). Off, the whole Repeater scales, copies included. A search in Preferences lists it with a button that applies the changes made in
   the window, closes it and opens the Repeater panel.
+- `repeaterCreateMode` (Repeater panel menu › Create Mode, `largest` by default): the `createMode` of
+  `object.repeater.make` when a call names neither it nor a `boundary`. `largest` is Create in Largest Object, `first`
+  is Create in First Selected and `all` is Create from All Selected. Saved steps and calls from a running filter
+  plug-in do not read it. A search in Preferences lists it with a button that applies the changes made in the window,
+  closes it and opens the Repeater panel.
 - `repeaterReleaseSelectsShapes` (General › Repeat › Select Only the Shapes When Releasing a Repeater, off by default):
   the default of the `selectShapesOnly` param of `object.repeat.release` (Object › Repeat › Release, and Release in the
   Repeater panel). On, Release selects each released Repeater's shapes and leaves its boundary unselected, also when the
