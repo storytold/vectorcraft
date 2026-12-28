@@ -466,6 +466,9 @@ pub struct ToolContext<'a> {
     /// default): on, a Direct Selection Cmd/Ctrl-drag of a direction handle scales both of its
     /// anchor's handles by one factor, each on its own line, instead of mirroring the opposite one.
     pub cmd_drag_scales_handles: bool,
+    /// Selection & Anchor Display → Arrow Keys Move Selected Handles (off by default): on, the
+    /// arrow keys nudge the direction handles picked with Direct Selection or Shared Points.
+    pub arrow_keys_move_handles: bool,
     /// Selection & Anchor Display → Alt-Drag Keeps the Copy When Alt Is Released First (off by
     /// default): on, a drag that has shown a copy goes on copying once Alt is let go
     /// ([`Self::drag_copies`]).
