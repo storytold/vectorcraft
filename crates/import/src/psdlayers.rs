@@ -26,7 +26,7 @@
 //! In an 8- or 16-bit CMYK file, a layer that comes in alone, stores its four ink channels and whose
 //! pixels are opaque keeps its ink amounts, at the file's depth, as a CMYK image carrying the file's
 //! CMYK ICC profile; so does a solid color fill drawn over the canvas in a CMYK color, at 8 bits.
-//! Layers with transparency, layers whose inks take more than [`vectorcraft_doc::max_ink_alloc`],
+//! Layers with transparency, layers whose inks take more than [`vectorcraft_doc::max_raster_alloc`],
 //! layers whose inks need more memory than allowed, and the images merges make come in as RGB,
 //! their inks converted through the CMYK profile the file embeds or, when it has no usable one,
 //! through the color settings.
@@ -1477,7 +1477,7 @@ enum Inks {
     /// The layer's ink amounts as a CMYK image, at its place on the canvas.
     Kept(i64, i64, Box<craft_image_codecs::Image>),
     /// A layer read as RGBA instead, with its transparency plane when it was decoded to see whether
-    /// it is opaque. The flag says the pixel or memory limit prevented keeping opaque inks.
+    /// it is opaque. The flag says the memory limit prevented keeping opaque inks.
     Rgb(Option<Vec<u8>>, bool),
 }
 
@@ -1816,7 +1816,7 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
     /// or 16 bits: a layer that stores its four inks and either no transparency or transparency that
     /// is opaque everywhere, at the file's depth, or a solid color fill drawn over the canvas in a
     /// CMYK color, at 8 bits. [`Inks::Rgb`] for any other layer, and for one whose inks take more than
-    /// [`vectorcraft_doc::max_ink_alloc`] or that needs more than the memory allowed:
+    /// [`vectorcraft_doc::max_raster_alloc`] or that needs more than the memory allowed:
     /// [`Self::image_with`] reads those as RGBA. An error once the import is canceled, before
     /// anything is decoded.
     fn inks(&self, i: usize) -> Result<Inks, String> {
@@ -1827,7 +1827,7 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
             return Ok(Inks::Rgb(None, false));
         }
         cancel::check().map_err(|e| e.to_string())?;
-        let too_many = |inks: u64| inks > vectorcraft_doc::max_ink_alloc();
+        let too_many = |inks: u64| inks > vectorcraft_doc::max_raster_alloc();
         // The inks with their copy of the profile, the TIFF made from them with another, and the
         // tag writer's temporary copy, held together.
         let encoded = |inks: u64| ink_tiff_bytes(inks, self.icc.map_or(0, |p| p.len() as u64));

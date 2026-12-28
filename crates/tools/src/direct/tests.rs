@@ -1504,6 +1504,92 @@ fn dragging_a_spine_point_moves_it() {
     assert!(t.overlays(&cx).iter().any(|o| matches!(o, Overlay::Anchor { filled: true, .. })), "the clicked point shows");
 }
 
+/// Shift keeps the handle of a spine point at 45° steps round where the point is in the document the previews run
+/// on, also when a command moved the blend after the press.
+#[test]
+fn a_mirrored_spine_handle_turns_round_the_point_a_command_moved() {
+    let (mut d, g) = blend_doc_with_three_spine_points();
+    let Some(NodeKind::Blend { spec, .. }) = d.node_mut(g).map(|n| &mut n.kind) else { panic!("blend") };
+    for a in &mut spec.spine.as_mut().unwrap().subpaths[0].anchors {
+        a.translate(Vec2::new(0.0, 50.0));
+    }
+    let (s, p) = (Selection::default(), paint());
+    let moved = ToolContext { interaction_doc: Some(&d), ..cx(&d, &s, &p) };
+    let at = Point::new(200.0, 365.0);
+    let ev = PointerEvent::new(PointerKind::Drag, at.x, at.y).with_mods(Mods { shift: true, ..Mods::default() });
+    let out = drag_spine_handle(&moved, &ev, (g, 1, true, Point::new(160.0, 310.0)), at, Some(Pairing::Mirror));
+    let [Action::Preview(_, params)] = &out[..] else { panic!("{out:?}") };
+    assert!((params["y"].as_f64().unwrap() - 360.0).abs() < 1e-6, "level with the moved point: {params}");
+}
+
+/// A Shift-press or a Shift marquee adds to the selection when it selects something that is not selected. Taking
+/// objects, anchors, segments or guides away adds nothing.
+#[test]
+fn shift_actions_that_only_take_away_select_no_more() {
+    let (mut d, a) = doc_with_rect();
+    let layer = d.layers[0].id;
+    let mut copy = d.node(a).cloned().unwrap();
+    copy.id = d.alloc_id();
+    let b = copy.id;
+    d.insert(Some(layer), 0, copy).unwrap();
+    let guide = d.add_ruler_guide(&vectorcraft_doc::Guide { layer: Some(layer), ..vectorcraft_doc::Guide::new(true, 5.0) });
+    let p = paint();
+    let none = Selection::default();
+    let mut whole = Selection::default();
+    whole.set([a]);
+    let mut both = Selection::default();
+    both.set([a, b]);
+    let mut part = whole.clone();
+    part.anchors.insert(a, BTreeSet::from([(0, 0), (0, 1)]));
+    let mut segment = part.clone();
+    segment.segments.insert(a, BTreeSet::from([(0, 0)]));
+    let guided = Selection { guides: vec![guide], ..Default::default() };
+    let anchors = |refs: Value, mode: &str| Action::Exec("select.anchorsMany".into(), json!({"items": [{"id": a.0, "anchors": refs}], "mode": mode}));
+    let object = || Action::Exec("select.toggle".into(), json!({"id": a.0}));
+    let anchor = |ai: usize| Action::Exec("select.anchors".into(), json!({"id": a.0, "anchors": [[0, ai]], "mode": "toggle"}));
+    let edge = |seg: usize| Action::Exec("select.segments".into(), json!({"id": a.0, "segments": [[0, seg]], "mode": "toggle"}));
+    let ruler = || Action::Exec("guide.select".into(), json!({"indexes": [0], "toggle": true}));
+    for (what, selection, action, more) in [
+        ("an object", &none, object(), true),
+        ("a selected object", &whole, object(), false),
+        ("a partly selected object", &part, object(), false),
+        ("anchors of a path", &none, anchors(json!([[0, 0]]), "toggle"), true),
+        ("anchors of a whole path", &whole, anchors(json!([[0, 0], [0, 1]]), "toggle"), false),
+        ("selected anchors", &part, anchors(json!([[0, 0]]), "toggle"), false),
+        ("a selected anchor and another", &part, anchors(json!([[0, 1], [0, 2]]), "toggle"), true),
+        ("the ends of a selected segment", &segment, anchors(json!([[0, 0]]), "toggle"), true),
+        ("anchors taken away", &segment, anchors(json!([[0, 0]]), "subtract"), false),
+        ("one anchor", &part, anchor(2), true),
+        ("one selected anchor", &part, anchor(0), false),
+        ("one anchor of the only path, selected whole", &whole, anchor(0), false),
+        ("one anchor of a whole path beside another, which leaves just that anchor", &both, anchor(0), true),
+        ("a segment", &segment, edge(2), true),
+        ("a selected segment", &segment, edge(0), false),
+        ("a segment of a whole path, which leaves just that segment", &whole, edge(0), true),
+        ("a guide", &none, ruler(), true),
+        ("a selected guide", &guided, ruler(), false),
+        ("nothing", &none, Action::Commit, false),
+    ] {
+        assert_eq!(selects_more(&cx(&d, selection, &p), &[action]), more, "{what}");
+    }
+    // An object inside a selected one joins the selection itself in mode add. In mode toggle one inside a group leaves
+    // it, and a key of a blend, which stays whole, joins it.
+    let (mut d, blend, key) = blend_doc();
+    let (group, member) = (d.alloc_id(), d.alloc_id());
+    let mut path = d.node(key).cloned().unwrap();
+    path.id = member;
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, vectorcraft_doc::Node::group(group, vec![std::sync::Arc::new(path)])).unwrap();
+    for (around, inside, mode, more) in
+        [(group, member, "add", true), (group, member, "toggle", false), (blend, key, "add", true), (blend, key, "toggle", true)]
+    {
+        let mut s = Selection::default();
+        s.set([around]);
+        let action = Action::Exec("select.anchorsMany".into(), json!({"items": [{"id": inside.0, "anchors": [[0, 0]]}], "mode": mode}));
+        assert_eq!(selects_more(&cx(&d, &s, &p), &[action]), more, "{inside:?} in {around:?}, {mode}");
+    }
+}
+
 /// #5285: Shift-click picks several points of a blend's spine, as of a path; dragging one of them
 /// moves them all (`with`), and Shift-click on a picked point takes it away again.
 #[test]

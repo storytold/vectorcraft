@@ -216,6 +216,71 @@ fn art_held_over_another_pane_shows_a_copy_and_drags_back_the_other_way() {
     assert_eq!(objects(&app, 0), 2);
 }
 
+/// Backquote held at the release over another document's pane shifts the pattern in the source document, also when the
+/// pointer carried the art there first; let go before the release, the art is copied as without it. Let go in the
+/// release's own frame, before any art was carried, it still shifts the pattern.
+#[test]
+fn a_pattern_move_released_in_another_documents_pane_stays_in_its_document() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Held {
+        FromTheCanvas,
+        FromThePane,
+        AtTheRelease,
+        UntilTheRelease,
+        UntilThePane,
+    }
+    for held in [Held::FromTheCanvas, Held::FromThePane, Held::AtTheRelease, Held::UntilTheRelease, Held::UntilThePane] {
+        let (mut app, ctx) = tiled_pair();
+        let square = app.session.active().unwrap().selection.objects[0];
+        let tile = app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap()["id"].clone();
+        app.run("object.pattern.make", json!({"ids": [tile], "name": "Dots", "width": 20, "height": 20})).unwrap();
+        app.run("object.pattern.done", json!({})).unwrap();
+        app.run("paint.setFill", json!({"ids": [square.0], "swatch": "Dots"})).unwrap();
+        app.run("select.set", json!({"ids": [square.0]})).unwrap();
+        app_frame(&mut app, &ctx, vec![]);
+        let node = |app: &VectorcraftApp| app.session.documents()[0].doc.node(square).unwrap().clone();
+        let pattern_x = |app: &VectorcraftApp| {
+            let vectorcraft_color::Paint::Pattern { xf, .. } = node(app).appearance.fill_paint() else { panic!("pattern fill expected") };
+            xf.as_coeffs()[4]
+        };
+        let (bounds, x) = (node(&app).geometric_bounds(), pattern_x(&app));
+        let undo = app.session.documents()[0].history.undo.len();
+        let target = app.session.documents()[1].doc.clone();
+        let key = |pressed| egui::Event::Key { key: egui::Key::Backtick, physical_key: None, pressed, repeat: false, modifiers: Default::default() };
+
+        grab(&mut app, &ctx, Point::new(100.0, 100.0));
+        if matches!(held, Held::FromTheCanvas | Held::UntilTheRelease | Held::UntilThePane) {
+            app_frame(&mut app, &ctx, vec![key(true)]);
+        }
+        let (over, _) = in_pane(&app, &ctx, (1, 1), Point::new(170.0, 120.0));
+        app_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(over)]);
+        app_frame(&mut app, &ctx, vec![]);
+        let (in_pane, at_release) = match held {
+            Held::FromTheCanvas => (None, None),
+            Held::FromThePane => (Some(key(true)), None),
+            Held::AtTheRelease => (None, Some(key(true))),
+            Held::UntilTheRelease => (None, Some(key(false))),
+            Held::UntilThePane => (Some(key(false)), None),
+        };
+        app_frame(&mut app, &ctx, in_pane.into_iter().collect());
+        app_frame(&mut app, &ctx, at_release.into_iter().chain([button(over, false)]).collect());
+        app_frame(&mut app, &ctx, vec![]);
+
+        assert_eq!(node(&app).geometric_bounds(), bounds, "{held:?}: the square stays where it was");
+        assert!(!app.session.in_interaction(), "{held:?}: the move ended");
+        if held == Held::UntilThePane {
+            assert_eq!(objects(&app, 1), 2, "{held:?}: the other document takes a copy");
+            assert_eq!(pattern_x(&app), x, "{held:?}: the source keeps its pattern in place");
+            assert_eq!(app.session.documents()[0].history.undo.len(), undo, "{held:?}");
+        } else {
+            assert_eq!(app.session.documents()[1].doc, target, "{held:?}: the other document takes nothing");
+            assert_eq!(app.session.active_index(), Some(0), "{held:?}: the source stays the current document");
+            assert!((pattern_x(&app) - x).abs() > 1.0, "{held:?}: the pattern shifts in the source");
+            assert_eq!(app.session.documents()[0].history.undo.len(), undo + 1, "{held:?}: one step to undo");
+        }
+    }
+}
+
 #[test]
 fn a_selection_drag_into_another_view_of_its_document_moves_the_art() {
     let (mut app, ctx) = tiled_pair();
@@ -367,6 +432,41 @@ fn a_copy_shown_over_another_view_is_kept_back_on_the_canvas_with_the_preference
     }
 }
 
+/// Where `out` shows the titles of the documents' tabs, from left to right.
+fn tab_titles(app: &VectorcraftApp, out: &egui::FullOutput) -> Vec<egui::Rect> {
+    // A tab's title starts with its document's name (an inactive tab shows the name alone).
+    let names: Vec<String> = app.session.documents().iter().map(|d| d.title()).collect();
+    let mut titles: Vec<_> = crate::tests_labels::text_shapes(out)
+        .into_iter()
+        .filter(|(t, _)| names.iter().any(|n| t.galley.text().starts_with(n.as_str())))
+        .map(|(t, transform)| transform * egui::Rect::from_min_size(t.pos, t.galley.size()))
+        .collect();
+    titles.sort_by(|a, b| a.left().total_cmp(&b.left()));
+    titles
+}
+
+/// Backquote pressed once art is carried over another document's tab keeps the source document current, where the
+/// move of the patterns goes on.
+#[test]
+fn a_pattern_move_over_a_tab_does_not_show_its_document() {
+    let (mut app, ctx) = tiled_pair();
+    timed_frame(&mut app, &ctx, Some(0.0), vec![]);
+    let out = timed_frame(&mut app, &ctx, Some(0.01), vec![]);
+    let tabs = tab_titles(&app, &out);
+    assert_eq!(tabs.len(), 2);
+    let p = app.canvas_view().unwrap().to_screen(Point::new(100.0, 100.0));
+    timed_frame(&mut app, &ctx, Some(0.05), vec![egui::Event::PointerMoved(p), button(p, true)]);
+    timed_frame(&mut app, &ctx, Some(0.1), vec![egui::Event::PointerMoved(p + vec2(20.0, 10.0))]);
+    timed_frame(&mut app, &ctx, Some(0.2), vec![egui::Event::PointerMoved(tabs[1].center())]);
+    let key = egui::Event::Key { key: egui::Key::Backtick, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
+    timed_frame(&mut app, &ctx, Some(0.25), vec![key]);
+    // Art alone would show the tab's document after this rest.
+    timed_frame(&mut app, &ctx, Some(0.3 + craft::ui::contract::tooltip::DELAY), vec![]);
+    timed_frame(&mut app, &ctx, Some(1.0), vec![]);
+    assert_eq!(app.session.active_index(), Some(0), "the source stays the current document");
+    assert!(app.session.in_interaction(), "the move of the patterns goes on");
+}
+
 #[test]
 fn art_carried_through_a_tab_drops_into_a_third_documents_pane() {
     let (mut app, ctx) = tiled_pair();
@@ -375,19 +475,9 @@ fn art_carried_through_a_tab_drops_into_a_third_documents_pane() {
     app.run("window.arrange.tile", json!({})).unwrap();
     let source = app.session.documents()[0].doc.clone();
     let third = app.session.documents()[2].doc.clone();
-    // A tab's title starts with its document's name (an inactive tab shows the name alone).
-    let names: Vec<String> = app.session.documents().iter().map(|d| d.title()).collect();
-    let titles = |out: egui::FullOutput| -> Vec<egui::Rect> {
-        let mut t: Vec<_> = crate::tests_labels::text_shapes(&out)
-            .into_iter()
-            .filter(|(t, _)| names.iter().any(|n| t.galley.text().starts_with(n.as_str())))
-            .map(|(t, transform)| transform * egui::Rect::from_min_size(t.pos, t.galley.size()))
-            .collect();
-        t.sort_by(|a, b| a.left().total_cmp(&b.left()));
-        t
-    };
     timed_frame(&mut app, &ctx, Some(0.0), vec![]);
-    let tabs = titles(timed_frame(&mut app, &ctx, Some(0.01), vec![]));
+    let out = timed_frame(&mut app, &ctx, Some(0.01), vec![]);
+    let tabs = tab_titles(&app, &out);
     assert_eq!(tabs.len(), 3);
     let p = app.canvas_view().unwrap().to_screen(Point::new(100.0, 100.0));
     timed_frame(&mut app, &ctx, Some(0.05), vec![egui::Event::PointerMoved(p), button(p, true)]);

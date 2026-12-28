@@ -1031,6 +1031,20 @@ impl AnchorTool {
         shaped
     }
 
+    /// Starts a move of an anchor or a spine point from where a command from outside the drag left it. Did one move it
+    /// since the last preview?
+    fn follow_moved_anchor(&mut self, cx: &ToolContext) -> bool {
+        let now = match self.state {
+            State::Move { id, si, ai, .. } => Self::began_anchor_pos(cx, id, si, ai),
+            State::SpineMove { id, ai, .. } => Self::spine_pos(cx, id, ai),
+            _ => None,
+        };
+        match (&mut self.state, now) {
+            (State::Move { from, began: true, .. } | State::SpineMove { from, began: true, .. }, Some(now)) => std::mem::replace(from, now) != now,
+            _ => false,
+        }
+    }
+
     fn anchor_drag(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
         let p = ev.pos;
         let mut out = vec![];
@@ -1076,6 +1090,7 @@ impl AnchorTool {
             out.extend(self.space_preview(cx));
             return out;
         }
+        self.follow_moved_anchor(cx);
         let preview = match self.state {
             State::Idle => return out,
             State::Convert { id, si, ai, .. } => {
@@ -1236,6 +1251,9 @@ impl Tool for AnchorTool {
             }
             ("anchorPoint", PointerKind::Drag) => self.anchor_drag(cx, ev),
             ("anchorPoint", PointerKind::Up) => {
+                // The last preview put the anchor where it was before a command moved it.
+                let outdated = cx.interaction_doc.is_some() && self.follow_moved_anchor(cx);
+                let last = if outdated { self.anchor_drag(cx, ev) } else { vec![] };
                 self.guides.clear();
                 self.measure = None;
                 self.space = SpaceMove::default();
@@ -1247,9 +1265,7 @@ impl Tool for AnchorTool {
                     | State::Handle { began: true, .. }
                     | State::SpineConvert { began: true, .. }
                     | State::SpineHandle { began: true, .. }
-                    | State::Reshape { began: true, .. } => {
-                        vec![Action::Commit]
-                    }
+                    | State::Reshape { began: true, .. } => last.into_iter().chain([Action::Commit]).collect(),
                     State::Convert { id, si, ai, began: false, .. } => {
                         let has_handles = cx
                             .doc
