@@ -15247,7 +15247,9 @@ and `layerRows`, the rows highlighted in the panel.
   Preview All Layers when the others are in Outline already), `layer.lockOthers` / `layer.unlockAll` (Alt-clicking an eye or a lock
   runs Hide or Lock Others for the row's layer, or Show or Unlock All when the others already are; in isolation mode
   the panel's menu and row menu turn these pairs off, and the Alt-clicks change nothing), `layer.pasteRemembersLayers`,
-  `object.isolate {id?}` (a group, a layer or a single object, by default the first selected object; not type, not a
+  `object.isolate {id?}` (a group, a layer or a single object, by default the first selected object; with nothing
+  selected, the active layer when the isolateActiveLayerWhenNothingSelected preference is on, the document has more
+  than one layer and no isolation mode is active; not type, not a
   ruler guide, not a hidden or locked object or one in a hidden or locked group or layer, not a guide path while Lock Guides is on, and
   while a symbol is edited only the editing layer or art on it) / `object.exitIsolation {all?}`. With a sublayer
   isolated, `object.exitIsolation` isolates its parent layer and selects the sublayer, so repeated calls go up one
@@ -19075,6 +19077,12 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   hidden. On or off, the selection tools click it there. Art in a live object, a compound shape or an Image Trace
   object, or in a group or layer with an effect other than a shadow, glow, feather or Gaussian blur, stays hidden. Outline
   mode, which hides none of the art, exports and print do not change.
+- `isolateActiveLayerWhenNothingSelected` (General › Enter Isolation Mode Isolates the Active Layer When Nothing Is
+  Selected, off by default): on, `object.isolate` with no `id` and nothing selected isolates the active layer, when
+  the document has more than one top-level layer and no isolation mode is active; an explicit `id` or a selection
+  always wins, and a guide- or slice-only selection still counts as a selection. Off, the call fails when nothing is
+  selected, as before. Entering isolation mode on a layer through `object.isolate` shows a toast in the app:
+  `Layer [name] entered isolation mode.`
 - `ungroupKeepsClippingMasks` (General › Ungroup Keeps Clipping Masks, off by default): the default of the
   `includeClipGroups` param of `object.ungroup` (Object › Ungroup, Cmd/Ctrl+Shift+G), inverted. Ungroup acts only on the
   outermost selected objects: an object selected inside a selected group is not taken apart on its own. When Ungroup
