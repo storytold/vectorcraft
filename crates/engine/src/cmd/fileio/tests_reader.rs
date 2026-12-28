@@ -141,7 +141,7 @@ fn a_metafile_opens_from_disk_in_parts_as_from_memory() {
     for (id, bytes) in metafiles() {
         assert!(bytes.len() > HEAD + (HEAD / 8), "{id}: {} bytes", bytes.len());
         // Its bytes tell the format, whatever the name says.
-        let path = dir.join(&format!("{id}.bin"));
+        let path = dir.join(format!("{id}.bin"));
         let mut objects = vec![];
         // The second file ends inside a record.
         for bytes in [&bytes[..], &bytes[..HEAD + 1001]] {
@@ -202,7 +202,7 @@ fn a_damaged_emf_opens_no_document() {
 fn a_metafile_that_changes_or_is_canceled_opens_no_document() {
     let dir = TempDir::new("reader-metafile-fails");
     for (id, bytes) in metafiles() {
-        let path = dir.join(&format!("art.{id}"));
+        let path = dir.join(format!("art.{id}"));
         std::fs::write(&path, &bytes).unwrap();
         let name = path.to_string_lossy().into_owned();
         let mut s = Session::new();
@@ -265,7 +265,7 @@ fn a_picture_that_may_belong_to_a_drawing_is_read_whole() {
     let dir = TempDir::new("reader-drawing");
     for (what, bytes) in [("wrapped", wrapped), ("inside", inside)] {
         assert!(vectorcraft_metafile::is_pict(&bytes[..HEAD]), "{what}");
-        let path = dir.join(&format!("{what}.pct"));
+        let path = dir.join(format!("{what}.pct"));
         std::fs::write(&path, &bytes).unwrap();
         let file = OpenFile::open(&path).unwrap();
         let read = load_source_with(&path.to_string_lossy(), reader::Source::File(&file), &LoadOptions::default()).unwrap();
