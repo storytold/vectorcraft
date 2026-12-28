@@ -694,7 +694,8 @@ impl Document {
 
     /// The names of the symbols' copies without 9-slice guides ([`Self::is_unsliced_copy`]) that no
     /// art of the document shows. A placed document counts as showing the copies of the symbols in
-    /// its file's art, and in that of the files placed there, whatever its scale.
+    /// its file's art, and in that of the files placed there, whatever its scale; with art given in
+    /// its place ([`Self::set_placed_art`]), those that art names.
     pub fn unshown_unsliced_copies(&self) -> BTreeSet<&str> {
         let copies = self.symbols.iter().filter(|s| self.is_unsliced_copy(&s.name));
         let mut unshown: BTreeMap<&str, &Arc<Node>> = copies.map(|s| (s.name.as_str(), &s.art)).collect();
@@ -719,7 +720,11 @@ impl Document {
                     if files.insert(p.key.clone())
                         && let Some(read) = p.art_read(Some(self)).0
                     {
-                        left.push((prefix(&p.key), read.linked.as_ref().unwrap_or(&read.art).clone()));
+                        // Art given in place of the file's has the names of this document.
+                        left.push(match read.replaced_art() {
+                            Some(art) => (String::new(), art.clone()),
+                            None => (prefix(&p.key), read.linked.as_ref().unwrap_or(&read.art).clone()),
+                        });
                     }
                 }
             });
@@ -5367,6 +5372,9 @@ pub(crate) mod tests {
         let member = Node::group(NodeId(71), vec![Arc::new(placed)]);
         Arc::make_mut(&mut placed_in.layers[0]).children_mut().unwrap().push(Arc::new(member));
         assert!(placed_in.unshown_unsliced_copies().is_empty(), "{:?}", placed_in.unshown_unsliced_copies());
+        // Art given in place of the file's shows what it names, not what the file's art did.
+        placed_in.set_placed_art(&scaled.key, Arc::new(instance(copies[0])));
+        assert_eq!(placed_in.unshown_unsliced_copies(), std::collections::BTreeSet::from([copies[1]]));
         // A file for older versions, which holds groups of the art, keeps the copies that art shows.
         let kept = |d: &Document| d.symbols.iter().filter(|s| host.is_unsliced_copy(&s.name)).map(|s| s.name.clone()).collect::<Vec<_>>();
         let older = |p: &PlacedDocument| {

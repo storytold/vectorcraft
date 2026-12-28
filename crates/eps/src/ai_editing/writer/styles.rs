@@ -3061,6 +3061,10 @@ impl Writer<'_> {
         let members = || n.children().into_iter().flatten();
         let cut = clips && members().next().is_none_or(|c| super::clip_path(c).is_none());
         let within = within || cut || self.writes_graph(n, designs);
+        // What baking made of an image is the image's look, whose members may have its id.
+        if self.styled.get(&n.id).is_some_and(|orig| matches!(orig.kind, NodeKind::Image(_))) {
+            return;
+        }
         members().enumerate().for_each(|(i, c)| self.drawn_without_style(c, within || (clips && i == 0), designs, out));
     }
 
@@ -3237,12 +3241,12 @@ impl Writer<'_> {
     }
 
     /// The envelopes that `n`, one of [`envelopes`], may be written with live at `place`: itself where
-    /// the reader opens it in the shape it has ([`Self::recorded`]), but for one of type in a symbol's
-    /// definition, or those of the art of the symbols that an instance written as its art
-    /// ([`Self::keeps_moved_definition`]) and type's inline graphics show.
+    /// the reader opens it in the shape it has ([`Self::recorded`]), but for one whose type is written as
+    /// its outlines ([`super::envelopes::outlines_type`]), or those of the art of the symbols that an
+    /// instance written as its art ([`Self::keeps_moved_definition`]) and type's inline graphics show.
     fn live_envelopes(&mut self, n: &Node, place: Place, held: &mut PlacedEnvelopes) -> usize {
         match &n.kind {
-            NodeKind::Envelope { .. } => usize::from(!(place.in_symbol && super::envelopes::of_type(n)) && self.recorded(n)),
+            NodeKind::Envelope { .. } => usize::from(!super::envelopes::outlines_type(n, place.in_symbol) && self.recorded(n)),
             NodeKind::SymbolInstance { symbol, xf } => {
                 let moved = place.moved && super::symbols::only_moves(*xf);
                 let count = self.symbol_envelopes(symbol, Place { moved, nest: place.nest + 1, ..place }, held);

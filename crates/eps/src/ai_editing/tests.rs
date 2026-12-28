@@ -19901,7 +19901,7 @@ fn a_thread_with_a_frame_no_style_holds_is_written_as_its_outlines() {
             other => panic!("type: {other:?}"),
         }
     }
-    let cases: [(&str, Change); 7] = [
+    let cases: [(&str, Change); _] = [
         ("an Art brush too thin to compare", |doc, ids| {
             vectorcraft_brush::store(doc, &brush_library());
             let items = vec![AppearanceItem::Stroke(brush_line("Ribbon", 0.02))];
@@ -32210,12 +32210,12 @@ fn a_warped_path_takes_the_last_check_before_a_symbol_in_its_mask_does() {
     let bent = with_effect(AppearanceItem::Fill(FillLayer::new(solid(SKY))), arc());
     let bent = painted(&mut doc, shapes::rectangle(Rect::new(40.0, 30.0, 110.0, 70.0)), vec![bent]);
     let mask = instance(&mut doc, "Pictured", Affine::IDENTITY);
-    put(&mut doc, named(with_mask(bent, mask), "Bent"));
+    put(&mut doc, named(with_mask(bent, mask), "Arched"));
     let (p, warnings) = private_data(&doc, &opts()).unwrap();
     assert!(warnings.iter().any(|w| w == writer::WARPED_IMAGES), "{warnings:?}");
     assert!(!warnings.iter().any(|w| w == writer::WARPED_PATHS), "{warnings:?}");
     let (back, notes) = crate::ai_alone(&p.data).unwrap();
-    let path = back.layers[0].children().unwrap().iter().find(|n| n.name.as_deref() == Some("Bent")).unwrap();
+    let path = back.layers[0].children().unwrap().iter().find(|n| n.name.as_deref() == Some("Arched")).unwrap();
     assert!(matches!(path.kind, NodeKind::Path { .. }) && warps_in(path) == 1, "{notes:?}");
 }
 
