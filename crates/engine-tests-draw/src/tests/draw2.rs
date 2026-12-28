@@ -9514,6 +9514,94 @@ fn join_to_smooth_smooths_both_meeting_places() {
     assert_eq!(ring.anchors.iter().map(|x| x.kind).collect::<Vec<_>>(), [smooth, smooth, corner, corner]);
 }
 
+/// Two paths of one segment that share both ends: both neighbors of each joined anchor are at the
+/// other one. Smooth takes the direction from the two curves, a third of the way to the other
+/// anchor long, whether the join or Convert Anchor Points asks for it.
+#[test]
+fn smooth_anchors_of_a_ring_of_two_curves_follow_the_curves() {
+    let pt = Point::new;
+    for way in ["join", "average", "convert"] {
+        let mut s = session();
+        let [a, b] = ["M0 0 C0 -50 90 -50 90 0", "M0 0 C0 50 90 50 90 0"].map(|d| s.execute("path.create", &json!({"d": d})).unwrap()["id"].clone());
+        if way == "join" {
+            s.execute("path.join", &json!({"ids": [a, b], "to": "smooth"})).unwrap();
+        } else if way == "average" {
+            s.execute("path.averageJoin", &json!({"ids": [a, b], "to": "smooth"})).unwrap();
+        } else {
+            s.execute("path.join", &json!({"ids": [a, b]})).unwrap();
+            s.execute("path.convertAnchors", &json!({"to": "smooth"})).unwrap();
+        }
+        let ring = &path(&s, NodeId(a.as_u64().unwrap())).subpaths[0];
+        assert!(ring.closed, "{way}");
+        assert_eq!(ring.anchors.len(), 2, "{way}");
+        for x in &ring.anchors {
+            assert_eq!(x.kind, craft_geom::AnchorKind::Smooth, "{way}: {x:?}");
+            // The upper curve is on one side of the anchor and the lower one on the other.
+            let ends = if x.h_in.y < x.h_out.y { [x.h_in, x.h_out] } else { [x.h_out, x.h_in] };
+            assert!(near(ends[0], x.p - pt(0.0, 30.0).to_vec2()) && near(ends[1], x.p + pt(0.0, 30.0).to_vec2()), "{way}: {x:?}");
+        }
+    }
+}
+
+/// Two lines on one another have opposite directions at each end, so smooth handles run across
+/// them: the closed path goes out on one side and comes back on the other. A single point has no
+/// direction and stays a corner.
+#[test]
+fn smooth_anchors_of_a_line_and_back_open_it_into_a_loop() {
+    for way in ["join", "convert"] {
+        let mut s = session();
+        let (a, b) = (line(&mut s, 0.0, 0.0, 90.0, 0.0), line(&mut s, 0.0, 0.0, 90.0, 0.0));
+        if way == "join" {
+            s.execute("path.join", &json!({"ids": [a.0, b.0], "to": "smooth"})).unwrap();
+        } else {
+            s.execute("path.join", &json!({"ids": [a.0, b.0]})).unwrap();
+            s.execute("path.convertAnchors", &json!({"to": "smooth"})).unwrap();
+        }
+        let ring = &path(&s, a).subpaths[0];
+        assert!(ring.closed, "{way}");
+        assert_eq!(ring.anchors.len(), 2, "{way}");
+        let side = ring.anchors[0].h_out.y;
+        assert!((side.abs() - 30.0).abs() < 1e-6, "{way}: {ring:?}");
+        for (x, out) in ring.anchors.iter().zip([side, -side]) {
+            assert_eq!(x.kind, craft_geom::AnchorKind::Smooth, "{way}: {x:?}");
+            assert!(near(x.h_out, Point::new(x.p.x, out)) && near(x.h_in, Point::new(x.p.x, -out)), "{way}: {x:?}");
+        }
+    }
+}
+
+/// A closed path's only anchor has no segment on either side, so Convert Anchor Points leaves it
+/// and its handle as they are.
+#[test]
+fn a_single_closed_anchor_has_no_direction_to_smooth() {
+    let mut s = session();
+    let dot = line(&mut s, 5.0, 5.0, 60.0, 5.0);
+    let only = craft_geom::Anchor { h_out: Point::new(5.0, 25.0), ..craft_geom::Anchor::corner(Point::new(5.0, 5.0)) };
+    s.edit("Keep One Point", |d, _| {
+        d.node_mut(dot).unwrap().path_data_mut().unwrap().subpaths[0] = craft_geom::SubPath::new(vec![only], true);
+        Ok(())
+    })
+    .unwrap();
+    s.execute("select.set", &json!({"ids": [dot.0]})).unwrap();
+    s.execute("path.convertAnchors", &json!({"to": "smooth"})).unwrap();
+    assert_eq!(path(&s, dot).subpaths[0].anchors.to_vec(), [only]);
+}
+
+/// Converting both anchors of a closed path of two anchors gives each the handles it gets when it
+/// is converted alone: the first one's new handles do not turn the second one's.
+#[test]
+fn converting_two_anchors_together_matches_converting_each_alone() {
+    let convert = |picked: serde_json::Value| {
+        let mut s = session();
+        let id = NodeId(s.execute("path.create", &json!({"d": "M0 0 C0 90 90 0 90 0 Z"})).unwrap()["id"].as_u64().unwrap());
+        s.execute("select.anchors", &json!({"id": id.0, "anchors": picked, "mode": "set"})).unwrap();
+        s.execute("path.convertAnchors", &json!({"to": "smooth"})).unwrap();
+        path(&s, id).subpaths[0].anchors.to_vec()
+    };
+    let (first, second, both) = (convert(json!([[0, 0]])), convert(json!([[0, 1]])), convert(json!([[0, 0], [0, 1]])));
+    assert_eq!(both, [first[0], second[1]]);
+    assert_eq!(both[1].kind, craft_geom::AnchorKind::Smooth);
+}
+
 /// The joined path stays open when its ends are apart, and when the ends to join were named: only
 /// those are joined then. A second Join closes it.
 #[test]
