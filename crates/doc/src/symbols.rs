@@ -3207,8 +3207,9 @@ impl<'a> SymbolBoxes<'a> {
         if repainted.is_some() {
             self.charge_group(art)?;
         }
+        let art = crate::symbol_overrides::root_shown(art);
         // Open paths can draw without their fills, so a fill that is held back keeps no path whole.
-        let mut art = self.doc.symbol_art_with_open_fills_hidden(name, art);
+        let mut art = self.doc.symbol_art_with_open_fills_hidden(name, &art);
         if let Some(inst) = repainted {
             repaint(art.to_mut(), inst);
         }
