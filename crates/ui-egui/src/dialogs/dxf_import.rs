@@ -15,8 +15,8 @@
 //! and remembers the fit, lineweight, centring and layer choices for the next one; errors keep
 //! the dialog open.
 
-use std::collections::HashSet;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use craft::host::{PickKind, PickRequest};
@@ -191,6 +191,27 @@ pub(crate) struct Converted {
 
 /// The drawing a preview imported, or why it can't be imported.
 type PreviewImport = Result<fileio::dxfimport::PreviewDrawing, String>;
+
+/// Wakes the dialog when a preview job finishes or is dropped.
+struct PreviewReply {
+    sender: Option<mpsc::Sender<PreviewImport>>,
+    ctx: egui::Context,
+}
+
+impl PreviewReply {
+    fn send(self, result: PreviewImport) {
+        if let Some(sender) = &self.sender {
+            let _ = sender.send(result);
+        }
+    }
+}
+
+impl Drop for PreviewReply {
+    fn drop(&mut self) {
+        drop(self.sender.take());
+        self.ctx.request_repaint();
+    }
+}
 
 /// The DXF Import Options dialog: the layout preview and what the drawing declares on the left, the
 /// choices on the right. OK files the choices for the app, which imports and answers; an error stays
@@ -387,11 +408,19 @@ impl DxfImportDialog {
         };
         let read =
             PreviewReads { files: imported.read_xrefs.clone(), checked: imported.checked_xrefs.iter().map(|name| name.to_uppercase()).collect() };
-        let mut rows: HashSet<String> = self.xrefs.iter().map(|row| row.name.clone()).collect();
+        let mut rows: HashMap<_, _> = self.xrefs.iter().enumerate().map(|(i, row)| (row.name.clone(), i)).collect();
         for x in &imported.missing_xrefs {
-            if rows.insert(x.name.clone()) {
-                let looked_for = x.path.is_empty() || (read.checked.contains(&x.name.to_uppercase()) && self.choices.located(&x.name).is_none());
-                self.xrefs.push(XrefRow { name: x.name.clone(), path: x.path.clone(), found: None, looked_for });
+            let index = *rows.entry(x.name.clone()).or_insert(self.xrefs.len());
+            let row = self.xrefs.get_mut(index);
+            if row.as_ref().is_some_and(|row| row.path == x.path) {
+                continue;
+            }
+            let looked_for = x.path.is_empty() || (read.checked.contains(&x.name.to_uppercase()) && self.choices.located(&x.name).is_none());
+            let updated = XrefRow { name: x.name.clone(), path: x.path.clone(), found: None, looked_for };
+            if let Some(row) = row {
+                *row = updated;
+            } else {
+                self.xrefs.push(updated);
             }
         }
         self.read = Some((self.reads_revision(), Arc::new(read)));
@@ -1145,7 +1174,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
     let Some((key, file, cmd, dxf, board, path, scope)) = wanted else { return };
     let import = move || import_preview(file.file.source(), cmd, &dxf, board, path.as_deref());
     if crate::opening::available() {
-        let (sender, pending) = std::sync::mpsc::channel();
+        let (sender, pending) = mpsc::channel();
         let token = CancelToken::new();
         let import = {
             let token = token.clone();
@@ -1156,15 +1185,14 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
                 dialog.pending_preview = Some((key, pending, CancelOnDrop(token)));
             }
         });
-        let wake = ctx.clone();
+        let reply = PreviewReply { sender: Some(sender), ctx: ctx.clone() };
         app.jobs().spawn(
             "vectorcraft-dxf-preview",
             Box::new(move || {
                 // A panic reads as it does when Open or Place reports one.
                 let failed = |msg| Err(vectorcraft_engine::EngineError::Internal { cmd: cmd.into(), msg }.to_string());
                 let imported = scope.run(|| vectorcraft_engine::guard::catch_panic(import)).unwrap_or_else(failed);
-                let _ = sender.send(imported);
-                wake.request_repaint();
+                reply.send(imported);
             }),
         );
         return;
@@ -1711,6 +1739,19 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn dropping_a_preview_reply_disconnects_and_requests_repaint() {
+        let ctx = egui::Context::default();
+        for _ in 0..3 {
+            ctx.run_ui(Default::default(), |_| {}).textures_delta.clear();
+        }
+        assert!(!ctx.has_requested_repaint());
+        let (sender, result) = mpsc::channel();
+        drop(PreviewReply { sender: Some(sender), ctx: ctx.clone() });
+        assert!(matches!(result.try_recv(), Err(mpsc::TryRecvError::Disconnected)));
+        assert!(ctx.has_requested_repaint());
+    }
+
+    #[test]
     fn a_preview_job_that_fails_or_ends_without_a_result_gives_a_reason() {
         crate::opening::tests::with_threads(|| {
             let mut app = host::app();
@@ -1777,10 +1818,13 @@ pub(super) mod tests {
         previewed(&mut app);
         // MAX_XREF_FILES caps reads when free memory is unknown.
         assert_eq!(checked(&app), (0..count).map(|i| i < 64).collect::<Vec<_>>());
-        // Where the free memory is known, it looks for all of them.
-        set(&app, "mergeLayers", json!(true));
-        vectorcraft_doc::source::with_free(Some(u64::MAX), None, || previewed(&mut app));
-        assert_eq!(checked(&app), vec![true; count]);
+        #[cfg(not(target_family = "wasm"))]
+        {
+            // Where the free memory is known, it looks for all of them.
+            set(&app, "mergeLayers", json!(true));
+            vectorcraft_doc::source::with_free(Some(u64::MAX), None, || previewed(&mut app));
+            assert_eq!(checked(&app), vec![true; count]);
+        }
     }
 
     #[test]
@@ -3025,6 +3069,30 @@ pub(super) mod tests {
                 });
             });
         }
+    }
+
+    #[test]
+    fn missing_references_refresh_only_rows_whose_stored_path_changed() {
+        let mut app = host::app();
+        io::open_bytes(&mut app, "host.dxf", &drawing(), None).unwrap();
+        app.dialogs().unwrap().with(|h| {
+            let dialog = h.get_mut::<DxfImportDialog>().unwrap();
+            let own = XrefRow { name: "Plan".into(), path: "plan.dxf".into(), found: Some("/plan.dxf".into()), looked_for: true };
+            let nested = XrefRow { name: "Plan|Doors".into(), path: "old.dxf".into(), found: Some("/old.dxf".into()), looked_for: true };
+            dialog.xrefs = vec![own.clone(), nested.clone()];
+            let imported = vectorcraft_cad::Imported {
+                document: vectorcraft_doc::Document::new(100.0, 100.0),
+                warnings: vec![],
+                missing_xrefs: vec![
+                    vectorcraft_cad::Xref { name: own.name.clone(), path: own.path.clone() },
+                    vectorcraft_cad::Xref { name: nested.name.clone(), path: "new.dxf".into() },
+                ],
+                read_xrefs: vec![],
+                checked_xrefs: vec![],
+            };
+            dialog.add_missing_xrefs(Some(&imported));
+            assert_eq!(dialog.xrefs, vec![own, XrefRow { path: "new.dxf".into(), found: None, looked_for: false, ..nested }]);
+        });
     }
 
     #[test]

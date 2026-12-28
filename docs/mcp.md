@@ -22499,9 +22499,10 @@ tells whether the last successful preview for the current layout and located fil
 result, `checked` comes from the dialog's own lookup. After a failed preview, a located file has `checked: false`.
 A reference that names no file and has no located file has `checked: true`. An unchecked reference shows its path
 once the preview finishes. `previewed` is true once the preview of the current choices ends, even if it fails.
-`previewError` gives the reason shown under the choices, or is `null` when there is none. The preview is empty on
-failure. When only the scale is refused, the preview shows the drawing fitted and gives the scale error. A reference
-nested more than 8 deep, or one whose full name (`Plan|Rooms`) is longer than 512 bytes, is left out with a warning
+`previewError` gives the preview's own reason, or is `null` when it has none. If OK fails, the dialog can show that
+error under the choices in place of the preview's reason. The preview is empty on failure. When only the scale
+is refused, the preview shows the drawing fitted and gives the scale error. A reference nested more than 8 deep,
+or one whose full name (`Plan|Rooms`) is longer than 512 bytes, is left out with a warning
 before its path is read. Neither Locate… nor `xrefPaths` brings it in, even when the dialog lists it. OK waits while a
 Locate… picker is open, and takes the drawing it gave. The dialog reads located files in the file access scope it was
 opened in, so a request confined to fewer files than that scope gets an error when it sets the dialog's `xrefPaths`.
