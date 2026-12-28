@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used)]
 
 use craft::behavior::{CanvasView, Mixed};
-use craft::ui::canvas::Canvas;
+use craft::ui::canvas::{Canvas, LABEL_STEP_MIN};
 use craft::ui::contract::ShowContainer;
 use craft::ui::runtime::env::Env;
 use craft::ui::testing::{Fixture, pointer};
@@ -82,6 +82,56 @@ fn video_rulers_count_the_artboard_in_pixels_of_its_aspect_ratio() {
     let (x, _, zero) = scales(&app);
     assert_eq!(zero, Point::new(10.0, 20.0));
     assert!((x.units.distance(110.0, zero.x) - 100.0).abs() < 1e-9, "points from the ruler origin");
+}
+
+/// A guide dragged out of either strip with Shift is made on a tick the strip draws with Video Rulers on, for an artboard
+/// away from the document's origin with pixels that are not square, and on the General unit's ticks from the ruler origin
+/// with them off.
+#[test]
+fn shift_drags_a_new_guide_onto_the_ticks_the_video_rulers_draw() {
+    for (video, zoom) in [(true, 1.0), (true, 2.6), (false, 2.6)] {
+        let mut app = app();
+        app.run("artboard.setProps", json!({"index": 0, "x": 37, "y": 53, "videoRulerPixelAspectRatio": 0.9})).unwrap();
+        app.run("document.setUnits", json!({"units": "Millimeters"})).unwrap();
+        app.run("document.setRulerOrigin", json!({"x": 10, "y": 20, "artboard": 0})).unwrap();
+        app.ui.view.video_rulers = video;
+        app.view_mut().unwrap().zoom = zoom * f64::from(app.ui_scaling());
+        let (x, y, zero) = scales(&app);
+        assert_eq!(zero, if video { Point::new(37.0, 53.0) } else { Point::new(10.0, 20.0) });
+        let app = Rc::new(RefCell::new(app));
+        let (shown_app, area) = (Rc::clone(&app), Rc::new(Cell::new(egui::Rect::NOTHING)));
+        let shown_area = Rc::clone(&area);
+        let canvas = move |rect: egui::Rect| CanvasView::new(rect, Point::new(150.0, 150.0), zoom);
+        let mut fixture = Fixture::new(move |ui| {
+            let mut app = shown_app.borrow_mut();
+            let rect = ui.available_rect_before_wrap();
+            shown_area.set(rect);
+            let shown =
+                Canvas::new("Document").view(canvas(rect)).rulers(x, y).with_rulers(Some(super::strips(zero, BodyKind::Live))).show(ui, |_, _| {});
+            if let Some(out) = shown.output.rulers {
+                apply(&mut app, ui, &out, false);
+            }
+        });
+        fixture.room(egui::vec2(500.0, 400.0)).settle();
+        fixture.hold(egui::Modifiers::SHIFT);
+        let rect = area.get();
+        let to = rect.min + egui::vec2(263.0, 217.0);
+        for from in [egui::pos2(rect.min.x + 4.0, to.y), egui::pos2(to.x, rect.min.y + 4.0)] {
+            fixture.drag_at(from, to - from);
+        }
+        let released = canvas(rect).to_doc(to);
+        let guides = app.borrow().session.active().unwrap().doc.ruler_guides();
+        assert_eq!(guides.iter().map(|g| g.vertical).collect::<Vec<_>>(), [true, false]);
+        for (guide, text, near, zero) in [(&guides[0], x, released.x, zero.x), (&guides[1], y, released.y, zero.y)] {
+            let tick = if video {
+                text.units.snap_to_tick(guide.pos, zero, zoom, LABEL_STEP_MIN)
+            } else {
+                zero + Unit::Millimeters.snap_to_ruler_tick(guide.pos - zero, zoom)
+            };
+            assert!((guide.pos - tick).abs() < 1e-6, "video {video} at {zoom}: {} is not on a tick, {tick} is", guide.pos);
+            assert!((guide.pos - near).abs() * zoom < f64::from(LABEL_STEP_MIN), "video {video} at {zoom}: {} by {near}", guide.pos);
+        }
+    }
 }
 
 /// A canvas at 100% that shows the artboard and 900 points to the right of it.
