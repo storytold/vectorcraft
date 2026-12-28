@@ -752,12 +752,14 @@ mod tests {
         let shown = cx(&d, &sel, &p);
         let hidden = guides_hidden(&shown);
         let locked = ToolContext { guides: false, ..cx(&d, &sel, &p) };
+        let ruler_only = ToolContext { guides: false, smart_guides: false, snap_to_point: false, allow_snapping: true, ..cx(&d, &sel, &p) };
         // As the session passes it with Allow Snapping off.
         let off = ToolContext { allow_snapping: false, smart_guides: false, snap_to_point: false, ..cx(&d, &sel, &p) };
         for (down, drag, edge) in [
             (&shown, &shown, 78.0),
             (&shown, &locked, 78.0),
             (&locked, &locked, 78.0),
+            (&ruler_only, &ruler_only, 78.0),
             (&shown, &hidden, 80.0),
             (&hidden, &hidden, 80.0),
             (&shown, &off, 80.0),
