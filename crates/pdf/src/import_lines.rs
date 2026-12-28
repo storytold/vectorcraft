@@ -265,10 +265,12 @@ pub(crate) fn round_stroke(text: &TextObject, facts: &LineFacts) -> Option<Strok
 /// The page's art bounds include round text strokes that line reconstruction has yet to move
 /// to the appearance stack. Each enclosing clipping group still limits that extra ink.
 pub(crate) fn page_art_bounds(node: &Node, round_strokes: &HashMap<NodeId, Rect>) -> Option<Rect> {
-    craft_geom::union_opt(node.visual_bounds(), pending_round_bounds(node, round_strokes))
+    let shown = node.visual_bounds();
+    craft_geom::union_opt(shown, pending_round_bounds(node, round_strokes, shown))
 }
 
-pub(crate) fn pending_round_bounds(node: &Node, round_strokes: &HashMap<NodeId, Rect>) -> Option<Rect> {
+/// Extra ink that can extend the already measured bounds in `shown`.
+pub(crate) fn pending_round_bounds(node: &Node, round_strokes: &HashMap<NodeId, Rect>, shown: Option<Rect>) -> Option<Rect> {
     if round_strokes.is_empty() {
         return None;
     }
@@ -286,6 +288,11 @@ pub(crate) fn pending_round_bounds(node: &Node, round_strokes: &HashMap<NodeId, 
         let inside = match clip {
             Some(clip) => {
                 let Some(ink) = clip.geometric_bounds().map(restricted).filter(|r| r.area() > 0.0) else { continue };
+                // Everything under this clip is already inside the measured box. A parent clip
+                // can decide whether it cuts the art without walking the enclosed subtree again.
+                if shown.is_some_and(|bounds| bounds.union(ink) == bounds) {
+                    continue;
+                }
                 Some(ink)
             }
             None => within,
