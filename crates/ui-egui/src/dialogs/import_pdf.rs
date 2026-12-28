@@ -656,7 +656,7 @@ impl ImportPdfDialog {
             .alt_resets(false)
             .extra_buttons(extra)
             .show(ui, |ui, _, s| {
-                pages_body(ui, s, preview.as_ref(), token, &reason);
+                pages_body(ui, s, preview.as_ref(), token, reason);
                 true
             });
         // A page picked in this frame has no reason yet.
