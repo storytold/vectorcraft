@@ -12,6 +12,7 @@ use craft_svg::tree::usvg;
 use kurbo::BezPath;
 use std::collections::HashSet;
 use vectorcraft_color::GradientSpread;
+use vectorcraft_doc::SymbolBoxes;
 
 /// How many clip paths deep (`<clipPath clip-path>`) an object's clip is read.
 const MAX_CLIP_NEST: usize = 16;
@@ -72,6 +73,40 @@ fn can_whiten(n: &Node) -> bool {
     kind && n.blend == BlendMode::Normal
         && n.appearance.effects.is_empty()
         && n.appearance.items.iter().all(|i| !matches!(i.paint(), Paint::Pattern { .. }))
+}
+
+/// Bounds for a filter or mask region check. When measuring a retained translucent branch,
+/// grow the children's paint before applying the reach of the effects on their parent.
+fn region_painted_bounds(n: &Node, symbols: &SymbolBoxes, glow_grow: f64, include_descendants: bool) -> Option<Rect> {
+    use vectorcraft_effects::RasterFx;
+    let bounds = if include_descendants && matches!(n.kind, NodeKind::Group { clip: false, .. }) {
+        let members = n.editing_children().iter().map(|c| (c.as_ref(), region_painted_bounds(c, symbols, glow_grow, true)));
+        n.visual_of_measured_members(members, Some(symbols))
+    } else {
+        n.visual_bounds_with(symbols)
+    }?;
+    // Descendants inside a clipping path are already bounded by it. The clip group can
+    // still carry its own effects when it is the input to a retained filter wrapper.
+    if !include_descendants && matches!(n.kind, NodeKind::Group { clip: true, .. }) {
+        return Some(bounds);
+    }
+    // As for export filter regions, an Outer Glow grows by a quarter of a raster pixel first.
+    let pad = |effect: &RasterFx, bounds| effect.outset(bounds) + if matches!(effect, RasterFx::OuterGlow { .. }) { glow_grow } else { 0.0 };
+    let effects = vectorcraft_effects::raster_effects(&n.appearance.effects);
+    if !include_descendants {
+        let reach = effects.iter().map(|effect| pad(effect, bounds)).sum();
+        return Some(bounds.inflate(reach, reach));
+    }
+    Some(effects.iter().fold(bounds, |painted, effect| match effect {
+        RasterFx::DropShadow { dx, dy, blur, .. } => {
+            let reach = 1.5 * blur;
+            painted.union((painted + Vec2::new(*dx, *dy)).inflate(reach, reach))
+        }
+        _ => {
+            let reach = pad(effect, painted);
+            painted.inflate(reach, reach)
+        }
+    }))
 }
 
 impl Importer {
@@ -366,15 +401,16 @@ impl Importer {
     }
 
     /// A marked group exposed by folding unnamed single-child wrappers, with the resulting blend
-    /// mode and whether the result is hidden: two non-normal blends keep their intervening group,
-    /// and so do two hidden groups ([`Self::stays_a_group`]).
-    fn exposed_sublayer<'g>(&self, g: &'g usvg::Group, names: &HashSet<&str>) -> Option<(&'g usvg::Group, usvg::BlendMode, bool)> {
+    /// mode, opacity and whether the result is hidden. These determine whether the next wrapper
+    /// can fold into it.
+    fn exposed_sublayer<'g>(&self, g: &'g usvg::Group, names: &HashSet<&str>) -> Option<(&'g usvg::Group, usvg::BlendMode, f32, bool)> {
         let is_hidden = self.hidden.contains(g.id());
-        if self.filter_wrappers.contains(&(g as *const usvg::Group as usize)) {
+        let at = g as *const usvg::Group as usize;
+        if self.filter_wrappers.contains(&at) {
             return None;
         }
         if self.sublayers.contains(g.id()) {
-            return Some((g, g.blend_mode(), is_hidden));
+            return Some((g, g.blend_mode(), g.opacity().get(), is_hidden));
         }
         if !(g.id().is_empty() || made_up(g.id())) || self.clip(g).is_some() || g.mask().is_some() || self.text_slot(g).is_some() {
             return None;
@@ -386,14 +422,16 @@ impl Importer {
         if children.next().is_some() {
             return None;
         }
-        let (layer, child_blend, holds_hidden) = self.exposed_sublayer(child, names)?;
+        let (layer, child_blend, child_opacity, holds_hidden) = self.exposed_sublayer(child, names)?;
         if self.stays_a_group(g, holds_hidden)
             || child_blend != usvg::BlendMode::Normal && (g.blend_mode() != usvg::BlendMode::Normal || self.is_set_to_isolate(g) || self.isolates(g))
             || !g.filters().is_empty() && (child_blend != usvg::BlendMode::Normal || layer.mask().is_some())
+            || child_opacity != 1.0 && self.imported_filters.contains(&at)
         {
             return None;
         }
-        Some((layer, if g.blend_mode() == usvg::BlendMode::Normal { child_blend } else { g.blend_mode() }, is_hidden || holds_hidden))
+        let blend = if g.blend_mode() == usvg::BlendMode::Normal { child_blend } else { g.blend_mode() };
+        Some((layer, blend, child_opacity * g.opacity().get(), is_hidden || holds_hidden))
     }
 
     /// Empty groups disappear unless reserved or still needed by a guide. Clipping
@@ -429,9 +467,8 @@ impl Importer {
         }
     }
 
-    /// Observe filter wrappers through conversion before reserving empty destinations. Empty
-    /// groups have no painted bounds, so retaining them cannot introduce a region clip. Use the
-    /// same conversion and bounds checks as the final pass, including effects and transforms.
+    /// Observe imported filters and the wrappers they keep before reserving empty destinations.
+    /// Use the same conversion and bounds checks as the final pass, including effects and transforms.
     pub(super) fn discover_filter_wrappers(
         &mut self,
         art: &[usvg::Node],
@@ -465,7 +502,7 @@ impl Importer {
                 drop(self.node(c, base));
             }
         }
-        // Only the observed wrappers survive this pass. Restore allocation, assets and naming
+        // Only the filter observations survive this pass. Restore allocation, assets and naming
         // so the real import charges each object once and retains its original finding order.
         self.doc = doc;
         self.warnings.truncate(warnings);
@@ -711,6 +748,11 @@ impl Importer {
             _ => (false, None),
         };
         let effects = if white { vec![] } else { self.filter_effects(g, ts, &label) };
+        // An empty candidate disappears in this pass. Record the filter before that so guide
+        // discovery can tell whether the wrapper would fold if the child were reserved.
+        if self.discovering && id.is_empty() && !is_text && !effects.is_empty() {
+            self.imported_filters.insert(g as *const usvg::Group as usize);
+        }
         let mut children = match text.or(ready) {
             Some(c) => c,
             None => self.children(g, ts),
@@ -842,7 +884,7 @@ impl Importer {
             1 => Arc::unwrap_or_clone(children.pop()?),
             _ => self.named("", NodeKind::Group { children, clip: false })?,
         };
-        Some((true, vec![Arc::new(self.region_clipped(art, f.rect(), ts)?)]))
+        Some((true, vec![Arc::new(self.region_clipped(art, f.rect(), ts, false)?)]))
     }
 
     /// The children of `g` as the art of a symbol or a pattern: art outside the mask may show it
@@ -868,7 +910,12 @@ impl Importer {
         }
         let id = n.id;
         for f in g.filters() {
-            n = self.region_clipped(n, f.rect(), ts)?;
+            // A translucent child stays separate from the outer effects. Its nested effects
+            // can extend past the visual box used to decide whether that outer clip is redundant.
+            let include_descendants = !n.appearance.effects.is_empty()
+                && matches!(&n.kind, NodeKind::Group { children, clip: false }
+                    if matches!(children.as_slice(), [c] if c.opacity != 1.0));
+            n = self.region_clipped(n, f.rect(), ts, include_descendants)?;
         }
         if n.id != id {
             self.filter_wrappers.insert(g as *const usvg::Group as usize);
@@ -878,35 +925,24 @@ impl Importer {
 
     /// `n` in a clip group cut to `region` (a filter's or mask's, in the user space `ts` maps to
     /// the document), unless all it paints (its visual bounds, grown by the reach of its effects)
-    /// lies inside the region. `None` only past the object limit.
-    fn region_clipped(&mut self, n: Node, region: usvg::NonZeroRect, ts: Affine) -> Option<Node> {
+    /// lies inside the region. `include_descendants` accounts for nested filter reach in a retained
+    /// translucent child. `None` only past the object limit.
+    fn region_clipped(&mut self, n: Node, region: usvg::NonZeroRect, ts: Affine, include_descendants: bool) -> Option<Node> {
         let r = Rect::new(region.left() as f64, region.top() as f64, region.right() as f64, region.bottom() as f64);
         let det = ts.determinant();
-        let Some(bounds) = n.visual_bounds_with(&self.doc.symbol_boxes()) else { return Some(n) };
         if !det.is_finite() || det.abs() < 1e-12 {
             return Some(n);
         }
-        // A clip group paints inside its clipping path; anything else as far as its effects reach
-        // (as export sizes the filter regions it writes: an Outer Glow grows by a quarter of a
-        // raster pixel first).
-        let reach = if matches!(n.kind, NodeKind::Group { clip: true, .. }) {
-            0.0
-        } else {
-            let grow = 18.0 / self.doc.raster_ppi();
-            vectorcraft_effects::raster_effects(&n.appearance.effects)
-                .iter()
-                .map(|f| f.outset(bounds) + if matches!(f, vectorcraft_effects::RasterFx::OuterGlow { .. }) { grow } else { 0.0 })
-                .sum()
-        };
-        let painted = bounds.inflate(reach, reach);
         let to_user = ts.inverse();
         let eps = 1e-6 * (1.0 + r.width().max(r.height()));
-        let inside =
+        let inside = |painted: Rect| {
             [(painted.x0, painted.y0), (painted.x1, painted.y0), (painted.x1, painted.y1), (painted.x0, painted.y1)].into_iter().all(|(x, y)| {
                 let p = to_user * Point::new(x, y);
                 p.x >= r.x0 - eps && p.x <= r.x1 + eps && p.y >= r.y0 - eps && p.y <= r.y1 + eps
-            });
-        if inside {
+            })
+        };
+        let glow_grow = 18.0 / self.doc.raster_ppi();
+        if region_painted_bounds(&n, &self.doc.symbol_boxes(), glow_grow, include_descendants).is_none_or(inside) {
             return Some(n);
         }
         let path = shapes::rectangle(r).transformed(ts);
@@ -965,7 +1001,7 @@ impl Importer {
         };
         // SVG 1.1 §14.4 (https://www.w3.org/TR/SVG11/masking.html#MaskElement): the mask's art
         // counts only inside its region.
-        let art = self.region_clipped(art, m.rect(), user)?;
+        let art = self.region_clipped(art, m.rect(), user, false)?;
         let mut mask = vectorcraft_doc::OpacityMask::new(art, clip);
         mask.invert = invert;
         Some(Box::new(mask))
@@ -1528,6 +1564,7 @@ mod tests {
             sublayer_groups: HashSet::new(),
             guide_layers: HashSet::new(),
             filter_wrappers: HashSet::new(),
+            imported_filters: HashSet::new(),
             knockouts: HashMap::new(),
             ellipses: HashSet::new(),
             mixing: HashSet::new(),

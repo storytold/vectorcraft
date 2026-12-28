@@ -1217,6 +1217,37 @@ fn a_group_filter_paints_at_full_opacity_over_its_translucent_child() {
 }
 
 #[test]
+fn an_outer_filter_region_clips_effects_inside_its_translucent_child() {
+    let body = r##"<defs>
+        <filter id="inner" filterUnits="userSpaceOnUse" x="-100" y="-100" width="400" height="320">
+          <feDropShadow dx="50" dy="0" stdDeviation="2" flood-color="blue"/>
+        </filter>
+        <filter id="outer" filterUnits="userSpaceOnUse" OUTER_REGION>
+          <feGaussianBlur stdDeviation="1"/>
+        </filter>
+        </defs>
+        <g filter="url(#outer)"><g id="Faded" opacity="0.5">
+          <rect x="40" y="40" width="20" height="20" filter="url(#inner)"/>
+        </g></g>"##;
+    let (doc, warnings) = open(&body.replace("OUTER_REGION", r#"x="10" y="0" width="90" height="120""#));
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let image = render_artboard(&doc);
+    let [r, g, b] = image.over_white(95, 50);
+    assert!(r < 220 && g < 220 && b > 240, "shadow inside the region: {r}, {g}, {b}");
+    assert_eq!(image.over_white(105, 50), [255, 255, 255], "shadow outside the region");
+
+    // The region has room for the rightward shadow, with less room to the left.
+    let (doc, warnings) = open(&body.replace("OUTER_REGION", r#"x="20" y="0" width="110" height="120""#));
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let id = art(&doc)[0].id;
+    assert_eq!(
+        doc.bounds_of(&[id], false),
+        Some(Rect::new(40.0, 40.0, 60.0, 60.0)),
+        "a region that contains the paint leaves tight selection bounds"
+    );
+}
+
+#[test]
 fn symbols_and_effects_export_import_export_is_stable() {
     // A doc with a symbol instance carrying a shadow: export → import → export is stable.
     let mut d = Document::new(200.0, 120.0);

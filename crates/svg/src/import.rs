@@ -395,6 +395,7 @@ fn import_after(
         sublayer_groups: HashSet::new(),
         guide_layers: HashSet::new(),
         filter_wrappers: HashSet::new(),
+        imported_filters: HashSet::new(),
         knockouts: found.knockouts,
         ellipses: found.ellipses,
         mixing: found.mixing,
@@ -671,6 +672,8 @@ struct Importer {
     guide_layers: HashSet<String>,
     /// Groups whose imported filter prevents the inner art from becoming a direct child, by address in the usvg tree.
     filter_wrappers: HashSet<usize>,
+    /// Groups whose filters produced effects during guide discovery, by address in the usvg tree.
+    imported_filters: HashSet<usize>,
     /// The marks on the `<g>` elements of knockout groups, by the id of the element or of the mask
     /// that stands for the mark ([`prepass`]).
     knockouts: HashMap<String, KnockoutMark>,
