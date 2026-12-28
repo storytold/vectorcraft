@@ -178,7 +178,18 @@ fn resample_stops(g: &Gradient, offsets: &[f32]) -> Gradient {
                     GradientStop { opacity: s.opacity, swatch: s.swatch.clone(), tint: s.tint, plates: s.plates, ..GradientStop::new(o, s.color) }
                 }
                 None => {
-                    let (color, opacity) = g.sample_keep_model(o);
+                    // Two stops of one color keep it as it is, as in [`Gradient::expanded_stops`]: a mix through
+                    // OKLab rounds its numbers, and a plate without ink would no longer be exactly blank.
+                    let keep = |a: &Color, b: &Color, v| {
+                        if a == b {
+                            *a
+                        } else if g.method.is_classic() {
+                            a.lerp_keep_model(b, v)
+                        } else {
+                            g.method.mix(a, b, v)
+                        }
+                    };
+                    let (color, opacity) = g.sample_with(o, keep);
                     let (swatch, tint, plates) = link_at(g, o);
                     GradientStop { opacity, swatch, tint, plates, ..GradientStop::new(o, color) }
                 }
@@ -300,8 +311,10 @@ fn freeform_like(of: &GradientPaint, on: Rect, free: &GradientPaint, from: Rect)
     out.swatch = None;
     let mut points = out.freeform.take()?;
     let places: Vec<Point> = points.points.iter().map(|p| p.at).collect();
+    // Stops of one color give it to the points as it is ([`resample_stops`]).
+    let flat = of.gradient.stops.first().map(|s| s.color).filter(|c| of.gradient.stops.iter().all(|s| s.color == *c));
     for (p, (color, opacity)) in points.points.iter_mut().zip(of.colors_at(on, &places)?) {
-        (p.color, p.opacity) = (color, opacity);
+        (p.color, p.opacity) = (flat.unwrap_or(color), opacity);
     }
     out.set_freeform(points);
     Some(out)

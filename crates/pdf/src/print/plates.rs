@@ -3908,6 +3908,58 @@ mod mask_tests {
         }
     }
 
+    /// A cleared gradient with other stops than the other key's, or of another kind, stays exactly 0% of the
+    /// ink: where the other key is blank too, a PostScript plate leaves out only a stretch without any ink.
+    #[test]
+    fn blank_stretches_of_overprinting_blend_steps_stay_exactly_blank() {
+        use craft_geom::{Rect, shapes};
+        use vectorcraft_color::{Gradient, GradientMethod, GradientPaint};
+        use vectorcraft_doc::blend::blend_expand;
+        use vectorcraft_doc::{Appearance, BlendSpacing, BlendSpec, NodeId};
+
+        let (cyan, magenta) = (Color::cmyk(1.0, 0.0, 0.0, 0.0), Color::cmyk(0.0, 1.0, 0.0, 0.0));
+        let blank = Color::cmyk(0.0, 0.0, 0.0, 0.0);
+        let gradient = |kind, stops| Gradient::new(kind, stops);
+        let two = vec![GradientStop::new(0.0, cyan), GradientStop::new(1.0, cyan.tinted(0.5))];
+        // Blank up to the middle.
+        let half = vec![GradientStop::new(0.0, blank), GradientStop::new(0.5, blank), GradientStop::new(1.0, magenta)];
+        for method in [GradientMethod::Classic, GradientMethod::Perceptual] {
+            for kind in [GradientKind::Linear, GradientKind::Freeform] {
+                let mut d = Document::new(200.0, 200.0);
+                let mut cleared = gradient(GradientKind::Linear, two.clone());
+                cleared.method = method;
+                let other = gradient(kind, half.clone());
+                let children = [(cleared, 0.0), (other, 50.0)].map(|(g, x)| {
+                    let mut a = Appearance::basic(Paint::Gradient(Box::new(GradientPaint::new(g))), Paint::None, 0.0);
+                    a.fill_mut().unwrap().overprint = true;
+                    Arc::new(Node::path(d.alloc_id(), shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0)), a))
+                });
+                let spec = BlendSpec { spacing: BlendSpacing::Steps(3), no_spine: true, ..Default::default() };
+                let id = d.alloc_id();
+                d.insert(d.default_layer(), 0, Node::new(id, NodeKind::Blend { children: children.into(), spec: Box::new(spec) })).unwrap();
+                let set = process_plate("Magenta");
+                let plate = Separator::new(&d, &set, true).plate("Magenta");
+                let NodeKind::Blend { children, spec } = &plate.node(id).unwrap().kind else { panic!("live blend keys") };
+                let steps = blend_expand(children, spec);
+                let mut seen = 0;
+                for (i, step) in steps.iter().enumerate().skip(1).take(3) {
+                    let case = format!("{method:?} against {kind:?}, step {i}");
+                    let Some(Paint::Gradient(g)) = step.appearance.fill().map(|f| &f.paint) else { continue };
+                    if kind == GradientKind::Linear {
+                        assert!(g.gradient.stops.iter().any(|s| s.color != Color::gray(0.0)), "{case}: {:?}", g.gradient.stops);
+                        let blank = g.gradient.stops.iter().filter(|s| s.offset <= 0.5);
+                        assert!(blank.clone().count() >= 2 && blank.clone().all(|s| s.color == Color::gray(0.0)), "{case}: {:?}", g.gradient.stops);
+                    }
+                    for p in g.freeform.iter().flat_map(|f| &f.points) {
+                        assert!(matches!(p.color, Color::Gray { .. }), "{case}: {:?}", p.color);
+                    }
+                    seen += 1;
+                }
+                assert_eq!(seen, 3, "{method:?} against {kind:?}");
+            }
+        }
+    }
+
     #[test]
     fn mounted_pdf_keeps_tiny_paths_at_large_source_offsets() {
         use craft_geom::{Affine, Rect, shapes};
