@@ -75,6 +75,12 @@ fn can_whiten(n: &Node) -> bool {
         && n.appearance.items.iter().all(|i| !matches!(i.paint(), Paint::Pattern { .. }))
 }
 
+/// Does a filter use a distinct translucent child anywhere inside this unclipped branch?
+fn has_retained_filter(n: &Node) -> bool {
+    let NodeKind::Group { children, clip: false } = &n.kind else { return false };
+    (!n.appearance.effects.is_empty() && matches!(children.as_slice(), [c] if c.opacity != 1.0)) || children.iter().any(|c| has_retained_filter(c))
+}
+
 /// Bounds for a filter or mask region check. When measuring a retained translucent branch,
 /// grow the children's paint before applying the reach of the effects on their parent.
 fn region_painted_bounds(n: &Node, symbols: &SymbolBoxes, glow_grow: f64, include_descendants: bool) -> Option<Rect> {
@@ -884,7 +890,7 @@ impl Importer {
             1 => Arc::unwrap_or_clone(children.pop()?),
             _ => self.named("", NodeKind::Group { children, clip: false })?,
         };
-        Some((true, vec![Arc::new(self.region_clipped(art, f.rect(), ts, false)?)]))
+        Some((true, vec![Arc::new(self.region_clipped(art, f.rect(), ts)?)]))
     }
 
     /// The children of `g` as the art of a symbol or a pattern: art outside the mask may show it
@@ -910,12 +916,7 @@ impl Importer {
         }
         let id = n.id;
         for f in g.filters() {
-            // A translucent child stays separate from the outer effects. Its nested effects
-            // can extend past the visual box used to decide whether that outer clip is redundant.
-            let include_descendants = !n.appearance.effects.is_empty()
-                && matches!(&n.kind, NodeKind::Group { children, clip: false }
-                    if matches!(children.as_slice(), [c] if c.opacity != 1.0));
-            n = self.region_clipped(n, f.rect(), ts, include_descendants)?;
+            n = self.region_clipped(n, f.rect(), ts)?;
         }
         if n.id != id {
             self.filter_wrappers.insert(g as *const usvg::Group as usize);
@@ -925,9 +926,8 @@ impl Importer {
 
     /// `n` in a clip group cut to `region` (a filter's or mask's, in the user space `ts` maps to
     /// the document), unless all it paints (its visual bounds, grown by the reach of its effects)
-    /// lies inside the region. `include_descendants` accounts for nested filter reach in a retained
-    /// translucent child. `None` only past the object limit.
-    fn region_clipped(&mut self, n: Node, region: usvg::NonZeroRect, ts: Affine, include_descendants: bool) -> Option<Node> {
+    /// lies inside the region. `None` only past the object limit.
+    fn region_clipped(&mut self, n: Node, region: usvg::NonZeroRect, ts: Affine) -> Option<Node> {
         let r = Rect::new(region.left() as f64, region.top() as f64, region.right() as f64, region.bottom() as f64);
         let det = ts.determinant();
         if !det.is_finite() || det.abs() < 1e-12 {
@@ -942,7 +942,9 @@ impl Importer {
             })
         };
         let glow_grow = 18.0 / self.doc.raster_ppi();
-        if region_painted_bounds(&n, &self.doc.symbol_boxes(), glow_grow, include_descendants).is_none_or(inside) {
+        // A separate translucent child's own effects can paint outside the region even
+        // if its visual box and the parent's reach fit.
+        if region_painted_bounds(&n, &self.doc.symbol_boxes(), glow_grow, has_retained_filter(&n)).is_none_or(inside) {
             return Some(n);
         }
         let path = shapes::rectangle(r).transformed(ts);
@@ -1001,7 +1003,7 @@ impl Importer {
         };
         // SVG 1.1 §14.4 (https://www.w3.org/TR/SVG11/masking.html#MaskElement): the mask's art
         // counts only inside its region.
-        let art = self.region_clipped(art, m.rect(), user, false)?;
+        let art = self.region_clipped(art, m.rect(), user)?;
         let mut mask = vectorcraft_doc::OpacityMask::new(art, clip);
         mask.invert = invert;
         Some(Box::new(mask))

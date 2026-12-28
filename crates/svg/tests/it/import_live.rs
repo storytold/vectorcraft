@@ -1248,6 +1248,30 @@ fn an_outer_filter_region_clips_effects_inside_its_translucent_child() {
 }
 
 #[test]
+fn an_opacity_mask_region_clips_a_retained_childs_shadow() {
+    let (doc, warnings) = open(
+        r##"<defs>
+        <filter id="inner" filterUnits="userSpaceOnUse" x="0" y="0" width="200" height="120">
+          <feDropShadow dx="50" dy="0" stdDeviation="2"/>
+        </filter>
+        <filter id="outer" filterUnits="userSpaceOnUse" x="0" y="0" width="200" height="120">
+          <feGaussianBlur stdDeviation="1"/>
+        </filter>
+        <mask id="m" mask-type="alpha" maskUnits="userSpaceOnUse" x="0" y="0" width="100" height="120">
+          <rect x="5" y="5" width="10" height="10"/>
+          <g filter="url(#outer)"><g id="Faded" opacity="0.5">
+            <rect x="40" y="40" width="20" height="20" filter="url(#inner)"/>
+          </g></g>
+        </mask></defs>
+        <rect width="200" height="120" mask="url(#m)"/>"##,
+    );
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let image = render_artboard(&doc);
+    assert!(image.over_white(95, 50)[0] < 230, "the shadow shows inside the mask region");
+    assert_eq!(image.over_white(105, 50), [255, 255, 255], "the mask region cuts the shadow");
+}
+
+#[test]
 fn symbols_and_effects_export_import_export_is_stable() {
     // A doc with a symbol instance carrying a shadow: export → import → export is stable.
     let mut d = Document::new(200.0, 120.0);
