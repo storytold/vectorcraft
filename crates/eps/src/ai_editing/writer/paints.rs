@@ -1392,7 +1392,7 @@ impl Writer<'_> {
             }
             Paint::Pattern { pattern, xf } if self.define_pattern(pattern).is_ok() => {
                 let flip = tile_flip(self.patterns.tile(pattern).map_or(0.0, |t| t.height()));
-                let mut placed = flip * *xf * flip;
+                let mut placed = keep_flat(*xf, flip * *xf * flip);
                 if !written_inverts(placed) {
                     self.warn(SWATCH_PLACEMENT);
                     placed = Affine::IDENTITY;
