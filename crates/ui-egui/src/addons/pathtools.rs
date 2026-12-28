@@ -20,7 +20,7 @@ pub mod tangents;
 use craft::behavior::{ColumnWidth, EditEvents};
 use craft::menu::Node;
 use craft::ui::buttons::Button;
-use craft::ui::contract::{Bind, Props as _, Scroll, Show as _, ShowContainer as _, Sizing, clicked};
+use craft::ui::contract::{Bind, FieldLayout, Props as _, Scroll, Show as _, ShowContainer as _, clicked};
 use craft::ui::display::{Divider, Text};
 use craft::ui::form::Field;
 use craft::ui::layout_components::{Grid, Row, Stack};
@@ -37,6 +37,7 @@ use vectorcraft_tools::addons::{anchor_eraser, extend_path, measure_inspect, par
 use crate::canvas::rulers::general_lengths;
 use crate::dialogs::host::open_held;
 use crate::edits::{EditPath, apply_event};
+use crate::field_grid::{NARROW_PANEL, controls_line};
 use crate::menus::{Sep, c, cp};
 use crate::panels::empty_state;
 use crate::{VectorcraftApp, fields};
@@ -200,6 +201,12 @@ pub(super) fn row<R>(ui: &mut Ui, label: &'static str, salt: &'static str, mut f
     Field::new(tl!(label)).id_salt(salt).show(ui, |ui, _| field(ui)).inner.flatten()
 }
 
+/// A place of a [`halves`](crate::field_grid::halves) grid: the label above the control that `field` draws. → what the
+/// control edited this pass.
+pub(super) fn place<R>(ui: &mut Ui, label: &'static str, salt: &'static str, mut field: impl FnMut(&mut Ui) -> Option<R>) -> Option<R> {
+    Field::new(tl!(label)).layout(FieldLayout::Above).id_salt(salt).show(ui, |ui, _| field(ui)).inner.flatten()
+}
+
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     if app.session.active().is_none() {
         empty_state(ui, "dc-anchor-smooth", tl!("No document"), tl!("Open a document to edit its anchor points."));
@@ -233,7 +240,8 @@ fn show_inspector(app: &mut VectorcraftApp, ui: &mut Ui) {
         field.id_salt(salt).enabled(enabled).show(ui).edit.events
     };
     // The grid takes the panel's width: sized by its content, it can widen the rows after it past the panel's edge.
-    let _ = Grid::new(&COLUMNS).fill_width().show(ui, |ui, _| {
+    let columns = if ui.available_width() < NARROW_PANEL { 2 } else { 4 };
+    let _ = Grid::new(&COLUMNS[..columns]).fill_width().show(ui, |ui, _| {
         for (label, key, v, o) in [("X", "x", anchor.map(|a| a.x), origin.x), ("Y", "y", anchor.map(|a| a.y), origin.y)] {
             Text::new(tl!(label)).show(ui);
             edits.push(length(ui, key, NumberField::length(tl!(label), Bind::given(v), lengths), &|v| json!({ key: v + o })));
@@ -253,11 +261,13 @@ fn show_inspector(app: &mut VectorcraftApp, ui: &mut Ui) {
         }
     });
     Divider::horizontal().show(ui);
-    for (label, id) in ACTIONS {
-        if clicked(&Button::new(tl!(label)).sizing(Sizing::FillWidth).enabled(selected).show(ui)) {
-            action = Some((id, json!({})));
+    controls_line(ui, "anchor-actions", |ui| {
+        for (label, id) in ACTIONS {
+            if clicked(&Button::new(tl!(label)).enabled(selected).show(ui)) {
+                action = Some((id, json!({})));
+            }
         }
-    }
+    });
     let _ = Row::new().fill_width().show(ui, |ui, _| {
         if clicked(&Button::new(tl!("Add Points")).enabled(selected).show(ui)) {
             action = Some(("addon.pathtools.addPoints", json!({ "count": f64::from(points) })));
