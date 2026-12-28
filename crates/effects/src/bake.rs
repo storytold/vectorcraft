@@ -4445,22 +4445,25 @@ pub fn bake_container_appearance(doc: Option<&Document>, n: &Node, visible_only:
         return Some(root);
     }
 
-    let container = matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
-    if !container || is_undistorted_group(n) || crate::has_solid(n) || crate::has_revolve(n) || !reserve_placement_work(|| 0) {
-        return None;
-    }
-    let reshaped = !crate::reshape::geometry_effects(n).is_empty();
-    if (!reshaped && !has_pathfinder(n) && !has_own_paint(n)) || is_plain_compound_shape(n) {
+    if !bakes_container(n) || !reserve_placement_work(|| 0) {
         return None;
     }
     // The geometry effects of `n` reshape its live members, which are then no live objects that the
     // envelope could bend with what they bend and draw themselves.
+    let reshaped = !crate::reshape::geometry_effects(n).is_empty();
     let members = if reshaped { crate::reshape::container_members_as_art(doc, n, visible_only) } else { None };
     let mut art = evaluate_container(doc, members.as_ref().unwrap_or(n)).filter(|_| reserve_placement_work(|| 0))?;
     if members.is_some() {
         crate::reshape::unmark_symbol_art(&mut art);
     }
     Some(art)
+}
+
+/// Is `n` a group or layer that [`bake_container_appearance`] makes art of?
+pub(crate) fn bakes_container(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. })
+        && !(is_undistorted_group(n) || crate::has_solid(n) || crate::has_revolve(n) || is_plain_compound_shape(n))
+        && (!crate::reshape::geometry_effects(n).is_empty() || has_pathfinder(n) || has_own_paint(n))
 }
 
 /// Is `n` a compound shape without effects of its own that paints solid fills only? An envelope bends

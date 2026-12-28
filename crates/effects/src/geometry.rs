@@ -160,6 +160,27 @@ impl Budget {
     pub(crate) fn plus(self, cost: Self) -> Self {
         Self { anchors: self.anchors.saturating_add(cost.anchors), lines: self.lines.saturating_add(cost.lines) }
     }
+
+    /// This cost `times` over.
+    pub(crate) fn times(self, times: usize) -> Self {
+        Self { anchors: self.anchors.saturating_mul(times), lines: self.lines.saturating_mul(times) }
+    }
+
+    /// Spend `cost` when it fits; nothing is spent when it doesn't (`false`).
+    pub(crate) fn take(&mut self, cost: Self) -> bool {
+        let fits = self.fits(cost);
+        if fits {
+            *self = self.minus(cost);
+        }
+        fits
+    }
+
+    /// Spend `cost`, or all that is left when it is more (`false`).
+    fn spend(&mut self, cost: Self) -> bool {
+        let fits = self.fits(cost);
+        *self = self.minus(cost);
+        fits
+    }
 }
 
 /// Evaluate the visible geometry effects of `effects` on `path`, in order. `bounds` is the
@@ -453,7 +474,7 @@ pub(crate) fn apply_geometry_carrying_within(
     carry: Option<&mut Carry>,
 ) -> PathData {
     // Without overlays to show, the chain runs its plug-ins and always comes to its end.
-    chain(effects, path, bounds, ctx, budget, (carry, None)).unwrap_or_else(|| path.clone())
+    chain(effects, path, bounds, ctx, budget, (carry, None, None)).unwrap_or_else(|| path.clone())
 }
 
 /// [`apply_geometry_bez_carrying`], also gathering what its live-effect plug-ins show besides
@@ -469,7 +490,7 @@ pub fn apply_geometry_bez_showing(
     (overlays, steps): (&mut Vec<Arc<Overlay>>, &mut Steps),
 ) -> Option<(BezPath, Carry)> {
     let mut carry = Carry::default();
-    let out = chain(effects, &PathData::from_bezpath(path), bounds, ctx, Budget::EFFECTS, (Some(&mut carry), Some((overlays, steps))))?;
+    let out = chain(effects, &PathData::from_bezpath(path), bounds, ctx, Budget::EFFECTS, (Some(&mut carry), Some((overlays, steps)), None))?;
     Some((out.to_bezpath(), carry))
 }
 
@@ -673,18 +694,17 @@ fn stroke_step(id: &str, p: &Value, b: Rect, seed: u64) -> f64 {
 /// Where [`chain`] gathers what live-effect plug-ins show, and keeps what the other effects make.
 pub(crate) type Showing<'a> = (&'a mut Vec<Arc<Overlay>>, &'a mut Steps);
 
+/// What [`chain`] fills in besides the path: where its effects carry the object's points, what its
+/// plug-ins show, and what is left to work out effects with.
+pub(crate) type ChainOut<'a, 'b> = (Option<&'a mut Carry>, Option<Showing<'b>>, Option<&'a mut Budget>);
+
 /// [`apply_geometry_carrying_within`]. Given `showing`, it gathers what its live-effect plug-ins
 /// show besides geometry into its overlays and takes their results from their cache alone
 /// ([`vectorcraft_plugins::effect::cached`]): `None` when one isn't there. The other effects' results
-/// then come from its [`Steps`] when they ran on the same input before.
-pub(crate) fn chain(
-    effects: &[Effect],
-    path: &PathData,
-    bounds: Rect,
-    ctx: &GeomContext,
-    budget: Budget,
-    out: (Option<&mut Carry>, Option<Showing<'_>>),
-) -> Option<PathData> {
+/// then come from its [`Steps`] when they ran on the same input before. Given `work`, it takes what
+/// `path` and each effect's result cost from it: `None` once one doesn't fit, before that effect is
+/// worked out where [`expected`] tells.
+pub(crate) fn chain(effects: &[Effect], path: &PathData, bounds: Rect, ctx: &GeomContext, budget: Budget, out: ChainOut<'_, '_>) -> Option<PathData> {
     let (whole, part) = run(effects, path, bounds, ctx, budget, None, out)?;
     Some(part.map_or(whole, |p| p.path))
 }
@@ -700,7 +720,7 @@ pub(crate) fn apply_geometry_measured_within(
     budget: Budget,
     carry: &mut Carry,
 ) -> (PathData, Option<(PathData, Option<Places>)>) {
-    match run(effects, path, bounds, ctx, budget, None, (Some(carry), None)) {
+    match run(effects, path, bounds, ctx, budget, None, (Some(carry), None, None)) {
         Some((whole, Some(part))) => {
             let places = part.at.map(|at| Places { at, count: whole.subpaths.len() });
             (part.path, Some((whole, places)))
@@ -1039,7 +1059,7 @@ fn row_part(e: &Effect, path: &PathData, ctx: &GeomContext, budget: Budget, show
     let mut shown = vec![];
     let showing = showing.map(|steps| (&mut shown, steps));
     // The object's path was charged for the copies these effects make.
-    let again = || run(&n.appearance.effects, &path, bounds, &object, budget, Some(start), (None, showing));
+    let again = || run(&n.appearance.effects, &path, bounds, &object, budget, Some(start), (None, showing, None));
     let (_, part) = vectorcraft_doc::live::without_second_charge(vectorcraft_doc::live::generation_refusals(), again)?;
     Some(part.unwrap_or_default())
 }
@@ -1157,11 +1177,14 @@ fn run(
     ctx: &GeomContext,
     budget: Budget,
     mut part: Option<Part>,
-    (mut carry, mut showing): (Option<&mut Carry>, Option<Showing<'_>>),
+    (mut carry, mut showing, mut work): ChainOut<'_, '_>,
 ) -> Option<(PathData, Option<Part>)> {
     let again = part.is_some();
     let visible_fx: Vec<&Effect> = effects.iter().filter(|e| e.visible && is_geometry(&e.id)).collect();
     let fx = optimize_geometry_effects(&visible_fx, offsets_first(ctx));
+    if !fx.is_empty() && work.as_deref_mut().is_some_and(|left| !left.take(Budget::of(path))) {
+        return None;
+    }
     // What the object's own Transform effects do to the raster effects of the fill or stroke.
     let owner = ctx.item.and(ctx.appearance).and_then(|a| ctx.ran.or_else(|| crate::raster::contents_step(&a.effects, ctx.seed)));
     // `budget` raised to what `path` costs, measured once, and only for a path that has geometry
@@ -1211,6 +1234,9 @@ fn run(
         distort::pin_reference(&e.id, &mut p, ctx.seed, |back| cur.transformed(back).bounds());
         let b = stroked_box(&e.id, &p, &cur, b, ctx, strokes);
         let limit = *limit.get_or_insert_with(|| budget.at_least(Budget::of(path)));
+        if work.as_deref().is_some_and(|left| !left.fits(expected(&e.id, &p, &cur, b, ctx.seed, limit))) {
+            return None;
+        }
         // Whether this effect makes copies that an Offset Path takes.
         let copied = ((offset_later || last_offset.is_some_and(|offset| at < offset)) && e.id == "distort.transform")
             .then(|| distort::transform_map(b, &p, ctx.seed))
@@ -1224,6 +1250,10 @@ fn run(
             None => link.apply(&cur, &mut showing)?.map(|next| (next, None)),
             Some(part) => link.apply_part(&cur, part, &mut showing)?.map(|(next, part)| (next, Some(part))),
         };
+        // A result past the limit is left out, and took as much work as one that reaches it.
+        if work.as_deref_mut().is_some_and(|left| !left.spend(next.as_ref().map_or(limit, |(next, _)| Budget::of(next)))) {
+            return None;
+        }
         if let Some((next, made)) = next {
             if let Some(c) = carry.as_deref_mut() {
                 c.push(Carry::of(&e.id, &p, b, cur.bounds(), next.bounds(), ctx.seed));
@@ -1243,6 +1273,27 @@ fn run(
         }
     }
     Some((cur, part))
+}
+
+/// What geometry effect `id` with params `p` is expected to make of `path`, whose reference box is
+/// `b`, within `limit`: its anchors and lines, counted without making them. Distort & Transform and
+/// Warp effects have the anchors they place counted, and Convert to Shape a rectangle's; the others
+/// count as leaving `path` its own number, and can make more. Copies count the lines `path` is drawn
+/// with for each; any other result one line between each two anchors, which can be drawn with more.
+fn expected(id: &str, p: &Value, path: &PathData, b: Rect, seed: u64, limit: Budget) -> Budget {
+    let anchors = if id.starts_with("convertToShape.") {
+        4
+    } else if id.starts_with("warp.") {
+        util::nonlinear_anchors(path, warp::piece(b))
+    } else {
+        distort::counted_anchors(id, p, path, b, seed, limit.anchors).unwrap_or_else(|| path.anchor_count())
+    };
+    let lines = if id == "distort.transform" {
+        util::line_estimate(path).saturating_mul(distort::transform_map(b, p, seed).1.saturating_add(1))
+    } else {
+        anchors.saturating_sub(path.subpaths.len())
+    };
+    Budget { anchors: anchors.min(limit.anchors), lines: lines.min(limit.lines) }
 }
 
 /// Convenience wrapper on kurbo paths.

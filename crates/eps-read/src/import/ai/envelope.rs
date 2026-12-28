@@ -41,6 +41,7 @@ use vectorcraft_doc::{
     Appearance, AppearanceItem, Arrowhead, Document, Effect, ImageBlob, Knockout, LayerColor, LineCap, Node, NodeId, NodeKind, OpacityMask,
     PatternDef, StrokeAlign, StrokeLayer, SymbolBoxes,
 };
+use vectorcraft_effects::EffectWork;
 
 use super::image_look::without_raster_effects;
 use super::masked_type::{Around, InMask, compared_in_masks, fits, objects_in_masks, replace_in_masks, with_looks_in};
@@ -88,6 +89,19 @@ pub(crate) const MAX_PAGE_COMPARISONS: usize = 4 * (MAX_CHECKED + MAX_DASH_CHECK
 /// one import draws to check against their drawn looks (apart from [`MAX_CHECKED`]); more keep
 /// their drawn looks.
 pub const MAX_DASH_CHECKS: usize = 256;
+/// The most that geometry effects make in one reading of a file's editing data to compare objects with
+/// their drawn looks, all its comparisons together ([`EffectWork::work_out`]): VectorCraft's own limit,
+/// 16 times what they may make of one path. An object that needs more than is left keeps its drawn
+/// look. Data read again, for its color mode say, starts with all of it, as with [`MAX_CHECKED`]: what
+/// an earlier reading spent doesn't keep an object from opening live. Each drawing of an object counts,
+/// and so does measuring what an envelope of type paints ([`painted_of`]). Measuring an object's bounds
+/// before its first drawing doesn't, nor where a moved grid belongs ([`moved_onto`]). Outlines compared
+/// without drawing them have a limit of their own (`read::ops`' `OutlineWork`), and so have the effects
+/// under a brush ([`super::brush::ChecksLeft`]).
+const OPEN_WORK: EffectWork = EffectWork::new(32_000_000, 128_000_000);
+/// The most they make for the same comparisons in one save: a quarter of [`OPEN_WORK`], as opening
+/// can compare an object more than once (with the look of an envelope it is in, too).
+const SAVE_WORK: EffectWork = EffectWork::new(8_000_000, 32_000_000);
 /// The most objects with a Transform that makes copies, of the object or of one of its fills or strokes,
 /// that one reading of a file's editing data draws to check against their drawn looks (apart from
 /// [`MAX_CHECKED`] and [`MAX_DASH_CHECKS`]); more keep their drawn looks.
@@ -216,7 +230,7 @@ fn shown_paints<'a>(n: &'a Node, paints: &mut Vec<&'a Paint>) {
 /// outline that a fill or stroke paints, the entries of a stroke's dash pattern as often as it
 /// repeats along that outline, and the anchors of its arrowheads on every subpath. A stroke with a
 /// width profile or inside or outside the path counts [`OUTLINED_STROKE`] times, and one with a brush
-/// for more than any import draws: [`Shared`] has no brushes to compare it with. A compound path's
+/// for more than any import draws: it is compared without the brushes of [`Shared`]. A compound path's
 /// subpaths are painted by its own appearance, and a group's members by theirs and by the group's own
 /// fills and strokes. Every object counts for at least 1. A dash pattern is counted as `list` gives it.
 fn painted_parts(n: &Node, appearance: &Appearance, list: fn(&vectorcraft_doc::Dash) -> &[f64]) -> usize {
@@ -293,10 +307,39 @@ thread_local! {
     /// How many objects [`MAX_DASH_CHECKS`] counts have been drawn on this thread to check them
     /// against their looks.
     pub static DASH_CHECKS_MADE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// [`OPEN_WORK`] for the imports made on this thread.
+    pub static OPEN_WORK_LIMIT: std::cell::Cell<EffectWork> = const { std::cell::Cell::new(OPEN_WORK) };
+    /// [`SAVE_WORK`] for the saves made on this thread.
+    pub static SAVE_WORK_LIMIT: std::cell::Cell<EffectWork> = const { std::cell::Cell::new(SAVE_WORK) };
     /// The raster effects resolution of the latest drawn-look comparison on this thread.
     #[cfg(test)]
     pub(super) static LAST_COMPARISON_PPI: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) };
 }
+
+/// [`OPEN_WORK`], what a new import has left.
+fn open_work() -> EffectWork {
+    #[cfg(any(test, feature = "work-count"))]
+    {
+        OPEN_WORK_LIMIT.get()
+    }
+    #[cfg(not(any(test, feature = "work-count")))]
+    {
+        OPEN_WORK
+    }
+}
+
+/// [`SAVE_WORK`], what a new save has left.
+pub fn save_work() -> EffectWork {
+    #[cfg(any(test, feature = "work-count"))]
+    {
+        SAVE_WORK_LIMIT.get()
+    }
+    #[cfg(not(any(test, feature = "work-count")))]
+    {
+        SAVE_WORK
+    }
+}
+
 /// The most rows or columns of a mesh read (Make with Mesh's own limit).
 const MAX_GRID: u32 = 50;
 /// How far, in points over width and height together, a saved size may lie from the contents'
@@ -567,15 +610,20 @@ struct Painted {
     margin: [f32; 4],
 }
 
-/// [`Painted`] for envelope `kind` with Distort Appearance; `None` without it, and where
-/// [`painted_margin`] gives none.
-fn painted_of(kind: &NodeKind) -> Option<Painted> {
-    let NodeKind::Envelope { content, options, .. } = kind else { return None };
+/// [`Painted`] for envelope `kind` with Distort Appearance; `None` without it and where
+/// [`painted_margin`] gives none. [`TypeKept::Budget`] where the geometry effects of its contents
+/// need more than `work` has left: then nothing is measured.
+fn painted_of(kind: &NodeKind, work: &mut EffectWork) -> Result<Option<Painted>, TypeKept> {
+    let NodeKind::Envelope { content, options, .. } = kind else { return Ok(None) };
     if !options.distort_appearance {
-        return None;
+        return Ok(None);
     }
-    let (_, plain) = envelope_content_boxes(content, Affine::IDENTITY)?;
-    Some(Painted { plain, margin: painted_margin(painted_box(content)?, plain)? })
+    for c in content {
+        work.work_out(c).ok_or(TypeKept::Budget)?;
+    }
+    let Some((_, plain)) = envelope_content_boxes(content, Affine::IDENTITY) else { return Ok(None) };
+    let margin = painted_box(content).and_then(|painted| painted_margin(painted, plain));
+    Ok(margin.map(|margin| Painted { plain, margin }))
 }
 
 /// Envelope `kind` mapping from what its contents paint (`painted`, [`painted_of`]), for an
@@ -1056,19 +1104,20 @@ pub fn aligns_dashes(appearance: &Appearance) -> bool {
 /// geometry effects leave them, with its strokes as the file has them? This is the comparison
 /// [`WarpedType::settle_dashed`] makes when that file is opened, without the effects that a drawn look
 /// is written without. `None`, comparing nothing, where the reader would compare nothing either
-/// ([`dashed_stroke`], before `look` is made) and leave the look, and without a look.
-pub fn dashed_type_opens_live(doc: &Document, text: &Node, look: impl FnOnce() -> Option<Node>) -> Option<bool> {
+/// ([`dashed_stroke`], before `look` is made) and leave the look, and without a look. What geometry
+/// effects make for it is taken from `work`; with less left than that, the type doesn't open so.
+pub fn dashed_type_opens_live(doc: &Document, text: &Node, look: impl FnOnce() -> Option<Node>, work: &mut EffectWork) -> Option<bool> {
     // Weighed without the mask, as the reader weighs it.
     let live = bare(text);
     let stroke = dashed_stroke(&live, &live.appearance)?;
-    Some(opens_as_look(doc, &live, look()?, Some(&stroke)))
+    Some(opens_as_look(doc, &live, look()?, Some(&stroke), work))
 }
 
 /// [`dashed_type_opens_live`] for a path or compound path `object`, which is compared with its look
 /// when the file's reader comes to it, however fine its dashes are and on however many strokes. One
 /// whose Transform makes copies is compared by [`copied_alike`].
-pub fn dashed_path_opens_live(doc: &Document, object: &Node, look: Node) -> bool {
-    opens_as_look(doc, &bare(object), look, None)
+pub fn dashed_path_opens_live(doc: &Document, object: &Node, look: Node, work: &mut EffectWork) -> bool {
+    opens_as_look(doc, &bare(object), look, None, work)
 }
 
 /// `n` shown, opaque, in the Normal mode and without its opacity mask, which a file has on the object
@@ -1084,17 +1133,21 @@ fn bare(n: &Node) -> Node {
 
 /// Does `live`, an object of `doc` that is [`bare`], draw as `drawn`, the look a file has for it,
 /// without the effects of the look ([`warped_alike`] with `weighed`, or [`copied_alike`] for an object
-/// other than type whose Transform makes copies)?
-fn opens_as_look(doc: &Document, live: &Node, mut drawn: Node, weighed: Option<&WeighedStroke>) -> bool {
+/// other than type whose Transform makes copies)? What geometry effects make for it is taken from
+/// `work`.
+fn opens_as_look(doc: &Document, live: &Node, mut drawn: Node, weighed: Option<&WeighedStroke>, work: &mut EffectWork) -> bool {
     strip_effects(&mut drawn);
     let drawn = bare(&drawn);
     let shared = Shared { patterns: &doc.patterns, images: &doc.images, brushes: &[], ppi: doc.raster_effects_ppi };
     // No object has this id: it only holds the object on a layer.
     let layer = NodeId(u64::MAX);
-    match copies(&live.appearance) {
-        made if made > 0 && !matches!(live.kind, NodeKind::Text(_)) => copied_alike(live, &drawn, made, weighed, layer, &shared),
-        _ => warped_alike(live, &drawn, weighed, layer, &shared, &[], &mut Spent::default()),
-    }
+    let mut spent = Spent::with_work(*work);
+    let alike = match copies(&live.appearance) {
+        made if made > 0 && !matches!(live.kind, NodeKind::Text(_)) => copied_alike(live, &drawn, made, weighed, layer, &shared, &mut spent),
+        _ => warped_alike(live, &drawn, weighed, layer, &shared, &[], &mut spent),
+    };
+    *work = spent.work;
+    alike
 }
 
 /// Take the effects off `n`, off its fills and strokes and off what is in it.
@@ -1164,16 +1217,16 @@ fn differing(live: &Document, drawn: &Document, region: Rect, scale: f64, levels
 }
 
 /// The shares of a page, of pixels that differ at all and of those whose neighbors all differ too,
-/// that type under a Warp always has beside live envelopes and images with a Warp or Transforms: a
-/// quarter of what the page check allows, however much the others, compared first, spent of their half
-/// ([`Spent`]). The page check itself leaves the box of such type's look out
-/// ([`super::Structure::restyled`]).
+/// that type under a Warp always has beside live envelopes, images with a Warp or Transforms and
+/// compared paths ([`bends_path`]): a quarter of what the page check allows, however much the others,
+/// compared first, spent of their half ([`Spent`]). The page check itself leaves the box of such type's
+/// look out ([`super::Structure::restyled`]).
 const TYPE_SHARES: (f64, f64) = (MAX_DIFFERENCE / 4.0, MAX_SOLID_DIFFERENCE / 4.0);
 
-/// The shares of a page that the paths and compound paths under a Warp always have together, as
-/// [`TYPE_SHARES`] are the type's: an eighth of what the page check allows. A save can't tell how much
-/// of the page the objects before a path spent, so it counts on no more than this beside them
-/// ([`WarpedTypeSave::new`]).
+/// The shares of a page that the compared paths and compound paths ([`bends_path`]) always have
+/// together, as [`TYPE_SHARES`] are the type's: an eighth of what the page check allows. A save can't
+/// tell how much of the page the objects before a path spent, so it counts on no more than this beside
+/// them ([`WarpedTypeSave::new`]).
 const PATH_SHARES: (f64, f64) = (MAX_DIFFERENCE / 8.0, MAX_SOLID_DIFFERENCE / 8.0);
 
 /// The differences from their drawn art that the live envelopes, the warped type and, in opacity masks,
@@ -1181,9 +1234,9 @@ const PATH_SHARES: (f64, f64) = (MAX_DIFFERENCE / 8.0, MAX_SOLID_DIFFERENCE / 8.
 /// ([`WarpedType::masked`]) of one import may add up to on each page the art may be
 /// compared with, as shares of that page drawn as the page check draws it: half of what that check
 /// allows ([`MAX_DIFFERENCE`], [`MAX_SOLID_DIFFERENCE`]), or up to seven eighths where the shares kept
-/// for warped type and warped paths are taken ([`TYPE_SHARES`], [`PATH_SHARES`]), so they never make the
+/// for warped type and compared paths are taken ([`TYPE_SHARES`], [`PATH_SHARES`]), so they never make the
 /// file open from its PDF part instead. Each page has its own share.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub(crate) struct Spent {
     /// Each page with the shares of it spent so far: of pixels that differ at all, and of those
     /// whose neighbors all differ too.
@@ -1192,9 +1245,76 @@ pub(crate) struct Spent {
     pub(super) paths: Vec<(Rect, f64, f64)>,
     /// How many comparisons with pages have been made ([`MAX_PAGE_COMPARISONS`]).
     pub(super) compared: usize,
+    /// What geometry effects may still make for the comparisons ([`OPEN_WORK`]).
+    pub(super) work: EffectWork,
+    /// Was the last comparison not made, or not finished, as the effects of what was compared need
+    /// more than was left?
+    pub(super) refused: bool,
+}
+
+impl Default for Spent {
+    fn default() -> Self {
+        Self { pages: vec![], paths: vec![], compared: 0, work: open_work(), refused: false }
+    }
 }
 
 impl Spent {
+    /// Nothing spent of the pages, with `work` left for geometry effects.
+    pub(super) fn with_work(work: EffectWork) -> Self {
+        Self { work, ..Self::default() }
+    }
+
+    /// What the geometry effects of `live` and `drawn`, and of the tiles of `patterns` that they paint
+    /// with, take, spent for one drawing of them, before they are compared; or the comparison's answer
+    /// where nothing needs to be drawn: `true` when neither paints ([`paints`]), `false` when the
+    /// effects need more than is left.
+    fn begin(&mut self, live: &Node, drawn: &Node, patterns: &[PatternDef]) -> Result<EffectWork, bool> {
+        self.refused = false;
+        // Neither has any paint (type with no fill and no stroke, its drawn art the outlines unpainted):
+        // both draw nothing, so they draw alike and add nothing to what the page check sees. Their
+        // shapes aren't compared. Art that paints, however faintly, is compared.
+        if !paints(live, 0) && !paints(drawn, 0) {
+            return Err(true);
+        }
+        // A drawn look can hold objects read live before it, with effects of their own.
+        let mut one = |n: &Node| Some(self.work.work_out(n)?.plus(self.tiles(n, patterns)?));
+        let cost = one(live).and_then(|cost| one(drawn).map(|more| cost.plus(more)));
+        self.refused = cost.is_none();
+        cost.ok_or(false)
+    }
+
+    /// What the geometry effects in the tiles that `n` paints with take, once for each pattern, of
+    /// those in the tiles' own art too; spent as [`EffectWork::work_out`] spends it.
+    fn tiles(&mut self, n: &Node, patterns: &[PatternDef]) -> Option<EffectWork> {
+        let mut cost = EffectWork::new(0, 0);
+        let (mut names, mut drawn) = (vec![], BTreeSet::new());
+        pattern_names(n, &mut names);
+        while let Some(name) = names.pop() {
+            let Some(tile) = patterns.iter().find(|p| p.name == name) else { continue };
+            if !drawn.insert(name) {
+                continue;
+            }
+            for art in &tile.art {
+                cost = cost.plus(self.work.work_out(art)?);
+                pattern_names(art, &mut names);
+            }
+        }
+        Some(cost)
+    }
+
+    /// Spend what the geometry effects of `a` and `b` take, as [`Self::begin`] does, for one drawing of
+    /// both: `false` when it is more than is left.
+    fn pays(&mut self, a: &Node, b: &Node, patterns: &[PatternDef]) -> bool {
+        !matches!(self.begin(a, b, patterns), Err(false))
+    }
+
+    /// Spend `cost`, what [`Self::begin`] gave, for one more drawing: `false` when it is more than is
+    /// left.
+    fn again(&mut self, cost: EffectWork) -> bool {
+        self.refused = !self.work.take(cost);
+        !self.refused
+    }
+
     /// The shares of `page` spent so far.
     pub(super) fn on(&self, page: Rect) -> (f64, f64) {
         self.pages.iter().find(|(p, ..)| *p == page).map_or((0.0, 0.0), |&(_, any, solid)| (any, solid))
@@ -1222,7 +1342,7 @@ impl Spent {
         // `compare` changes the shares of the pages it compares, or adds pages after the others.
         let before = beside.pages.clone();
         let alike = compare(&mut beside);
-        self.compared = beside.compared;
+        (self.compared, self.work, self.refused) = (beside.compared, beside.work, beside.refused);
         if alike {
             for (i, &(page, any, solid)) in beside.pages.iter().enumerate() {
                 let was = before.get(i).map_or((0.0, 0.0), |&(_, any, solid)| (any, solid));
@@ -1245,6 +1365,15 @@ impl Spent {
             (*any, *solid) = (any.min(MAX_DIFFERENCE / 2.0 - TYPE_SHARES.0), solid.min(MAX_SOLID_DIFFERENCE / 2.0 - TYPE_SHARES.1));
         }
     }
+}
+
+/// Add the names of the patterns that `n`, what it holds and its opacity masks paint with to `names`.
+fn pattern_names(n: &Node, names: &mut Vec<String>) {
+    vectorcraft_doc::swatches::visit_node_paints(n, &mut |paint| {
+        if let vectorcraft_color::Paint::Pattern { pattern, .. } = paint {
+            names.push(pattern.clone());
+        }
+    });
 }
 
 /// The comparisons a save makes of paths and type under a Warp with their drawn looks: the ones the
@@ -1272,6 +1401,9 @@ pub struct WarpedTypeSave {
     /// How many comparisons with pages were made, for type and paths written live or not
     /// ([`MAX_PAGE_COMPARISONS`]).
     compared: usize,
+    /// What geometry effects may still make for the comparisons, of what is written live or not
+    /// ([`SAVE_WORK`]).
+    pub work: EffectWork,
     /// The document's brushes.
     brushes: Brushes,
 }
@@ -1284,9 +1416,9 @@ pub struct PathShares(Option<Spent>);
 impl WarpedTypeSave {
     /// The comparisons of a file with the pages `boxes`, two of them within half a point of each other
     /// one page, and an envelope or image with a Warp or Transforms for each of `others`: the box it
-    /// draws in, or `None` for one that may be on any page. `paths` are the boxes of the paths with a
-    /// Warp. For each of both, a check and a comparison with every page it is on are kept from the
-    /// type. Type on a page with any of those has [`TYPE_SHARES`] of it, as in
+    /// draws in, or `None` for one that may be on any page. `paths` are the boxes of the paths compared
+    /// ([`bends_path`]). For each of both, a check and a comparison with every page it is on are kept
+    /// from the type. Type on a page with any of those has [`TYPE_SHARES`] of it, as in
     /// [`WarpedType::settle_with`]. The paths have half of what the comparisons may differ by on a
     /// page, or [`PATH_SHARES`] of one that one of `others` is on, whatever those differ by, and the
     /// comparisons `others` leave.
@@ -1317,7 +1449,24 @@ impl WarpedTypeSave {
             }
         }
         spent.keep_type_shares();
-        Self { pages, spent, paths: own, tried: None, tried_path: None, left: MAX_CHECKED, room, compared: 0, brushes: Brushes::default() }
+        Self {
+            pages,
+            spent,
+            paths: own,
+            tried: None,
+            tried_path: None,
+            left: MAX_CHECKED,
+            room,
+            compared: 0,
+            work: save_work(),
+            brushes: Brushes::default(),
+        }
+    }
+
+    /// How many more objects of type may be written live.
+    #[cfg(any(test, feature = "work-count"))]
+    pub fn room(&self) -> usize {
+        self.room
     }
 
     /// The object of type last compared was written live.
@@ -1344,10 +1493,10 @@ impl WarpedTypeSave {
         }
     }
 
-    /// Does `path`, a path or compound path of `doc` under a Warp, draw as `look`, the art that baking
-    /// left of it? They are compared as [`Self::opens_live`] compares type, and a look that paints
-    /// nothing isn't the path's, as on opening. What the comparison spends counts once the path is
-    /// [`Self::path_written`].
+    /// Does `path`, a path or compound path of `doc` that the reader compares ([`bends_path`]), draw as
+    /// `look`, the art that baking left of it? They are compared as [`Self::opens_live`] compares type,
+    /// and a look that paints nothing isn't the path's, as on opening. What the comparison spends counts
+    /// once the path is [`Self::path_written`].
     pub fn path_opens_live(&mut self, doc: &Document, path: &Node, look: &Node, shown: bool) -> bool {
         self.tried_path = None;
         if self.left == 0 {
@@ -1362,8 +1511,8 @@ impl WarpedTypeSave {
     /// without the effects that a drawn look is written without: `Some(None)` when they draw unlike.
     /// Both are compared shown and opaque, without the opacity mask, which the file writes on the
     /// object, and with the pages only when `shown`. `None` for a look that paints nothing, which is
-    /// not compared. The comparisons made count against [`MAX_PAGE_COMPARISONS`] of their own, written
-    /// live or not.
+    /// not compared. The comparisons made count against [`MAX_PAGE_COMPARISONS`] of their own, and what
+    /// geometry effects make for them against [`SAVE_WORK`], written live or not.
     fn alike(&mut self, doc: &Document, live: &Node, look: &Node, shown: bool, mut spent: Spent) -> Option<Option<Spent>> {
         let brushes = self.brushes.on(doc, live);
         let (mut live, mut drawn) = (live.clone(), look.clone());
@@ -1387,8 +1536,9 @@ impl WarpedTypeSave {
         let on: &[Rect] = if shown { &self.pages } else { &[] };
         let kept = spent.compared;
         let before = kept.max(self.compared);
-        spent.compared = before;
+        (spent.compared, spent.work) = (before, self.work);
         let alike = warped_alike(&live, &drawn, None, NodeId(u64::MAX), &shared, on, &mut spent);
+        self.work = spent.work;
         let made = spent.compared.saturating_sub(before);
         self.compared = self.compared.saturating_add(made);
         spent.compared = kept.saturating_add(made);
@@ -1501,7 +1651,8 @@ pub(crate) enum TypeKept {
     Type,
     /// Its parts don't make a live envelope, or its drawn art is gone.
     Read,
-    /// The import has no check left.
+    /// The import has no check left, or its geometry effects need more than the import has left for
+    /// them ([`OPEN_WORK`]).
     Budget,
     /// Its live envelope doesn't draw as its drawn art.
     Differs,
@@ -1768,10 +1919,17 @@ impl WarpedType {
             }
             let kind = match way {
                 Way::As(kind) => kind,
-                Way::Painted(base) => match painted.get_or_insert_with(|| painted_of(&base)).as_ref().and_then(|p| as_painted(&base, p)) {
-                    Some(kind) => kind,
-                    None => continue,
-                },
+                Way::Painted(base) => {
+                    let measured = match painted {
+                        Some(measured) => measured,
+                        None => painted_of(&base, &mut self.spent.work)?,
+                    };
+                    painted = Some(measured);
+                    match measured.and_then(|p| as_painted(&base, &p)) {
+                        Some(kind) => kind,
+                        None => continue,
+                    }
+                }
             };
             self.checks -= 1;
             i += 1;
@@ -1786,6 +1944,9 @@ impl WarpedType {
                     break;
                 }
                 Err(near) => nearest.keep(near, &envelope.kind),
+            }
+            if self.spent.refused {
+                return Err(TypeKept::Budget);
             }
             if !again && let Some(kind) = moved_onto(&live_one, &plain) {
                 moved.push(Way::As(kind));
@@ -1803,6 +1964,9 @@ impl WarpedType {
             let mut live_one = envelope.clone();
             bare(&mut live_one);
             alike = drawn_alike(&live_one, &plain, layer, &shared, &pages, &mut self.spent, any).is_ok().then_some(envelope);
+            if self.spent.refused {
+                return Err(TypeKept::Budget);
+            }
         }
         let envelope = alike.ok_or(TypeKept::Differs)?;
         if doc.node(drawn).is_none() {
@@ -1990,7 +2154,7 @@ impl WarpedType {
         };
         if let Some((brushes, room)) = art {
             let named = |name: &str| brushes.iter().find(|b| b.name == name);
-            return super::brushed_type::draws_as_look(doc, &named, &live, &live.appearance, &drawn, layer, room);
+            return super::brushed_type::draws_as_look(doc, &named, &live, &live.appearance, &drawn, layer, (room, &mut self.spent.work));
         }
         let shared = Shared { patterns: &doc.patterns, images: &doc.images, brushes: &[], ppi: doc.raster_effects_ppi };
         warped_alike(&live, &drawn, stroke.as_ref(), layer, &shared, if counts { &self.pages } else { &[] }, &mut self.spent)
@@ -2707,7 +2871,7 @@ pub fn warps(appearance: &Appearance) -> bool {
 
 /// Does `appearance`, on a path or compound path, have a Warp that shows on the object, or an effect that
 /// shows and reshapes one of its fills or strokes that paint: is the path checked against its drawn look?
-pub(super) fn bends_path(appearance: &Appearance) -> bool {
+pub fn bends_path(appearance: &Appearance) -> bool {
     warps(appearance) || shown_rows(appearance).any(|i| vectorcraft_effects::has_geometry(i.effects()))
 }
 
@@ -2718,7 +2882,8 @@ pub(super) fn bends_path(appearance: &Appearance) -> bool {
 /// added to `spent` when they do on every one). Both are drawn on `layer`, a layer id no other node
 /// has. `most` is the share of the inked pixels that may differ at all: [`MAX_ANY`], or what an
 /// earlier call gave as its error, which it does where only that share is over `most` and no more than
-/// [`fitted_any`] allows.
+/// [`fitted_any`] allows. What the geometry effects of both make is taken from what `spent` has left
+/// for them, once for each time they are drawn, and with less left than that they don't draw alike.
 pub(super) fn drawn_alike(
     live: &Node,
     drawn: &Node,
@@ -2728,7 +2893,14 @@ pub(super) fn drawn_alike(
     spent: &mut Spent,
     most: f64,
 ) -> Result<(), Option<f64>> {
-    compared_within(live, drawn, &Measure { reach: live.visual_bounds(), moved: None, weighed: None, most }, layer, shared, pages, spent)
+    match spent.begin(live, drawn, shared.patterns) {
+        Ok(cost) => {
+            let measure = Measure { reach: live.visual_bounds(), cost, moved: None, weighed: None, most };
+            compared_within(live, drawn, &measure, layer, shared, pages, spent)
+        }
+        Err(true) => Ok(()),
+        Err(false) => Err(None),
+    }
 }
 
 /// The way to draw an envelope that came nearest its drawn art among those that didn't draw alike,
@@ -2764,7 +2936,26 @@ pub(super) fn warped_alike(
     pages: &[Rect],
     spent: &mut Spent,
 ) -> bool {
-    alike_within(live, drawn, (effects_reach(live, layer, shared), None), weighed, layer, shared, pages, spent)
+    match spent.begin(live, drawn, shared.patterns) {
+        Ok(cost) => alike_within(live, drawn, (effects_reach(live, layer, shared), cost, None), weighed, layer, shared, pages, spent),
+        Err(alike) => alike,
+    }
+}
+
+/// [`warped_alike`] on no page, with `live` measured as `reach`.
+pub(super) fn alike_over(
+    live: &Node,
+    drawn: &Node,
+    reach: Option<Rect>,
+    weighed: Option<&WeighedStroke>,
+    layer: NodeId,
+    shared: &Shared<'_>,
+    spent: &mut Spent,
+) -> bool {
+    match spent.begin(live, drawn, shared.patterns) {
+        Ok(cost) => alike_within(live, drawn, (reach, cost, None), weighed, layer, shared, &[], spent),
+        Err(alike) => alike,
+    }
 }
 
 /// All that `live` draws, effects included.
@@ -2778,16 +2969,29 @@ fn effects_reach(live: &Node, layer: NodeId, shared: &Shared<'_>) -> Option<Rect
 /// that differ are at most half of one object's even share of the inked ones, of what the original
 /// inks and of what the last copy adds. Where the last copy adds nothing that shows (it is too small,
 /// or under the others), a look without it can't be told apart, so they don't draw alike. An object
-/// that paints nothing draws as a look that paints nothing.
-pub(super) fn copied_alike(live: &Node, drawn: &Node, copies: usize, weighed: Option<&WeighedStroke>, layer: NodeId, shared: &Shared<'_>) -> bool {
+/// that paints nothing draws as a look that paints nothing. What geometry effects make for every
+/// drawing of them is taken from what `spent` has left, and with less left than that they don't draw
+/// alike.
+pub(super) fn copied_alike(
+    live: &Node,
+    drawn: &Node,
+    copies: usize,
+    weighed: Option<&WeighedStroke>,
+    layer: NodeId,
+    shared: &Shared<'_>,
+    spent: &mut Spent,
+) -> bool {
     let original = without_transforms(live);
     if !paints(&original, 0) && !paints(drawn, 0) {
         return true;
     }
-    if !warped_alike(live, drawn, weighed, layer, shared, &[], &mut Spent::default()) {
+    if !warped_alike(live, drawn, weighed, layer, shared, &[], spent) {
         return false;
     }
     let Some(fewer) = with_one_copy_fewer(live) else { return false };
+    if ![(live, drawn), (live, &fewer), (&original, &original)].into_iter().all(|(a, b)| spent.pays(a, b, shared.patterns)) {
+        return false;
+    }
     let Some(region) = compared_region(effects_reach(live, layer, shared), drawn) else { return false };
     let [live, drawn, fewer, original] = [live, drawn, &fewer, &original].map(|n| alone(n, layer, shared));
     let differing = |a: &Document, b: &Document| differing(a, b, region, compare_scale(region), None);
@@ -2803,22 +3007,29 @@ pub(super) fn copied_alike(live: &Node, drawn: &Node, copies: usize, weighed: Op
 /// compares the object with its drawn look ([`copied_alike`], which else keeps the look)? An object
 /// that paints nothing has no copy that must. It is drawn with its dash patterns as they are written,
 /// as the import draws it and as [`CopyChecks::after_written`] counts it, and what a hidden object
-/// holds shows as the import shows it ([`super::read::show_look_members`]).
-pub fn last_copy_shows(object: &Node, doc: &Document) -> bool {
+/// holds shows as the import shows it ([`super::read::show_look_members`]). What geometry effects make
+/// to draw it is taken from `work`: `None` with less left than that.
+pub fn last_copy_shows(object: &Node, doc: &Document, work: &mut EffectWork) -> Option<bool> {
     let mut live = object.clone();
     write_dashes(&mut live);
     super::read::show_look_members(&mut live, &HashMap::new(), &std::collections::HashSet::new());
     (live.visible, live.opacity, live.blend) = (true, 1.0, BlendMode::Normal);
     if !paints(&without_transforms(&live), 0) {
-        return true;
+        return Some(true);
     }
     let shared = Shared { patterns: &doc.patterns, images: &doc.images, brushes: &[], ppi: doc.raster_effects_ppi };
     // No object has this id: it only holds the object on a layer.
     let layer = NodeId(u64::MAX);
-    let Some(fewer) = with_one_copy_fewer(&live) else { return false };
-    let Some(region) = compared_region(effects_reach(&live, layer, &shared), &live) else { return false };
+    let Some(fewer) = with_one_copy_fewer(&live) else { return Some(false) };
+    let mut spent = Spent::with_work(*work);
+    let fits = spent.pays(&live, &fewer, shared.patterns);
+    *work = spent.work;
+    if !fits {
+        return None;
+    }
+    let Some(region) = compared_region(effects_reach(&live, layer, &shared), &live) else { return Some(false) };
     let [live, fewer] = [&live, &fewer].map(|n| alone(n, layer, &shared));
-    differing(&live, &fewer, region, compare_scale(region), None).is_some_and(|(added, ..)| added > 0)
+    Some(differing(&live, &fewer, region, compare_scale(region), None).is_some_and(|(added, ..)| added > 0))
 }
 
 /// Give the strokes of `n`, and of everything in it, their dash patterns as they are written
@@ -2896,15 +3107,32 @@ pub(super) type Made<'a> = (usize, &'a mut dyn FnMut(usize) -> Option<Node>);
 /// effect: the pixels that may differ are counted against the one that inks the least
 /// ([`least_part`]), so a fault in one small object isn't missed. A gradient a little out of place
 /// differs by less than [`warped_alike`] sees, so a whole patch differs here from [`MOVED_LEVELS`]
-/// on. A variable-width stroke (`weighed`) is weighed as [`warped_alike`] weighs it.
-pub(super) fn moved_alike(live: &Node, drawn: &Node, members: Made<'_>, weighed: Option<&WeighedStroke>, layer: NodeId, shared: &Shared<'_>) -> bool {
+/// on. A variable-width stroke (`weighed`) is weighed as [`warped_alike`] weighs it. What geometry
+/// effects make is taken from what `spent` has left for them, as [`warped_alike`] takes it.
+pub(super) fn moved_alike(
+    live: &Node,
+    drawn: &Node,
+    members: Made<'_>,
+    weighed: Option<&WeighedStroke>,
+    layer: NodeId,
+    shared: &Shared<'_>,
+    spent: &mut Spent,
+) -> bool {
+    let cost = match spent.begin(live, drawn, shared.patterns) {
+        Ok(cost) => cost,
+        Err(alike) => return alike,
+    };
+    // Finding the least part draws the whole object, and each member by itself: together about as much.
+    if members.0 > 0 && !(spent.again(cost) && spent.again(cost)) {
+        return false;
+    }
     let Some(part) = least_part(live, members, layer, shared) else { return false };
     // All that either draws: the look can hold objects with effects of their own.
     let reach = vectorcraft_render::effect_bounds(&alone(live, layer, shared).symbol_boxes(), live);
     // A variable-width stroke is weighed where it is without the effect.
     let reach = craft_geom::union_opt(reach, weighed.and_then(|w| w.with.visual_bounds()));
     let reach = craft_geom::union_opt(reach, effects_reach(drawn, layer, shared));
-    alike_within(live, drawn, (reach, Some(part)), weighed, layer, shared, &[], &mut Spent::default())
+    alike_within(live, drawn, (reach, cost, Some(part)), weighed, layer, shared, &[], spent)
 }
 
 /// The share of the pixels `whole` inks that the one of `members` inking the least does, at most 1,
@@ -2950,30 +3178,32 @@ fn on_page(region: Rect, page: Rect) -> Option<(Rect, f64)> {
     (on.width() * scale >= 1.0 && on.height() * scale >= 1.0).then_some((on, scale))
 }
 
-/// [`drawn_alike`], with `live` measured as `reach`. For a `moved` object ([`moved_alike`]), a whole
-/// patch differs from [`MOVED_LEVELS`] on, and the pixels that may differ are counted against that
-/// share (at most 1) of those inked, which must be [`MIN_INKED`] or more when it is less than 1. With
-/// a stroke to weigh them by (`weighed`), the pixels where that stroke shows take the place of those
-/// inked.
+/// [`drawn_alike`], with `live` measured as `reach`, and `cost` what the geometry effects of both take
+/// each time they are drawn, taken once already ([`Spent::begin`]). For a `moved` object
+/// ([`moved_alike`]), a whole patch differs from [`MOVED_LEVELS`] on, and the pixels that may differ are
+/// counted against that share (at most 1) of those inked, which must be [`MIN_INKED`] or more when it is
+/// less than 1. With a stroke to weigh them by (`weighed`), the pixels where that stroke shows take the
+/// place of those inked.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn alike_within(
+fn alike_within(
     live: &Node,
     drawn: &Node,
-    (reach, moved): (Option<Rect>, Option<f64>),
+    (reach, cost, moved): (Option<Rect>, EffectWork, Option<f64>),
     weighed: Option<&WeighedStroke>,
     layer: NodeId,
     shared: &Shared<'_>,
     pages: &[Rect],
     spent: &mut Spent,
 ) -> bool {
-    compared_within(live, drawn, &Measure { reach, moved, weighed, most: MAX_ANY }, layer, shared, pages, spent).is_ok()
+    compared_within(live, drawn, &Measure { reach, cost, moved, weighed, most: MAX_ANY }, layer, shared, pages, spent).is_ok()
 }
 
 /// How [`compared_within`] measures an object: over the box `reach` with its drawn art, as a `moved`
-/// one or `weighed` by a stroke where given ([`alike_within`]), with at most the share `most` of the
-/// pixels differing at all.
+/// one or `weighed` by a stroke where given, each drawing for `cost` ([`alike_within`]), with at most
+/// the share `most` of the pixels differing at all.
 struct Measure<'a> {
     reach: Option<Rect>,
+    cost: EffectWork,
     moved: Option<f64>,
     weighed: Option<&'a WeighedStroke>,
     most: f64,
@@ -2983,18 +3213,12 @@ struct Measure<'a> {
 fn compared_within(
     live: &Node,
     drawn: &Node,
-    &Measure { reach, moved, weighed, most }: &Measure<'_>,
+    &Measure { reach, cost, moved, weighed, most }: &Measure<'_>,
     layer: NodeId,
     shared: &Shared<'_>,
     pages: &[Rect],
     spent: &mut Spent,
 ) -> Result<(), Option<f64>> {
-    // Neither has any paint (type with no fill and no stroke, its drawn art the outlines unpainted):
-    // both draw nothing, so they draw alike and add nothing to what the page check sees. Their
-    // shapes aren't compared. Art that paints, however faintly, is compared as before.
-    if !paints(live, 0) && !paints(drawn, 0) {
-        return Ok(());
-    }
     let region = compared_region(reach, drawn).ok_or(None)?;
     let scale = compare_scale(region);
     if weighed.is_some_and(|w| !w.shows_at(scale)) {
@@ -3004,6 +3228,10 @@ fn compared_within(
     #[cfg(test)]
     LAST_COMPARISON_PPI.set(Some(x.raster_effects_ppi));
     let (any, solid, inked) = differing(&x, &y, region, scale, moved.map(|_| MOVED_LEVELS)).ok_or(None)?;
+    // Weighing a stroke draws the object twice more.
+    if weighed.is_some() && !(spent.again(cost) && spent.again(cost)) {
+        return Err(None);
+    }
     let inked = weighed.map_or(inked, |w| w.shown(layer, shared, region, scale));
     if inked == 0 {
         return Err(None);
@@ -3027,34 +3255,36 @@ fn compared_within(
     if share(any) > most {
         return Err(Some(share(any)).filter(|any| *any <= fitted_any(region)));
     }
-    if within_share(&x, &y, region, pages, spent, false) { Ok(()) } else { Err(None) }
+    if within_share(&x, &y, (region, cost), pages, spent, false) { Ok(()) } else { Err(None) }
 }
 
 /// Do `live`, an object of a mask that shows, and `drawn`, its drawn look, differ within what `spent`
 /// leaves of each of `pages` they are on ([`within_share`])? They were compared more closely when they
 /// were read. Both are drawn on `layer`, as [`drawn_alike`] draws them. What an object that `stays`
-/// differs by is spent whatever is left.
+/// differs by is spent whatever is left. Measuring where they draw takes as much of what `spent` has
+/// left for geometry effects as drawing them once.
 fn alike_on_pages(live: &Node, drawn: &Node, layer: NodeId, shared: &Shared<'_>, pages: &[Rect], spent: &mut Spent, stays: bool) -> bool {
-    if !paints(live, 0) && !paints(drawn, 0) {
-        return true;
-    }
+    let cost = match spent.begin(live, drawn, shared.patterns) {
+        Ok(cost) => cost,
+        Err(alike) => return alike,
+    };
     let Some(region) = compared_region(effects_reach(live, layer, shared), drawn) else { return false };
     let (x, y) = (alone(live, layer, shared), alone(drawn, layer, shared));
     #[cfg(test)]
     LAST_COMPARISON_PPI.set(Some(x.raster_effects_ppi));
-    within_share(&x, &y, region, pages, spent, stays)
+    within_share(&x, &y, (region, cost), pages, spent, stays)
 }
 
 /// Do `x` and `y`, which draw in `region`, differ on each of `pages` they are on within what `spent`
-/// leaves of its share? What they differ by is added to `spent` when they do on every one. An object that
-/// `stays` counts as within the share, which can then be overspent, and so does one that doesn't differ on
-/// the page.
-fn within_share(x: &Document, y: &Document, region: Rect, pages: &[Rect], spent: &mut Spent, stays: bool) -> bool {
+/// leaves of its share? Each page takes `cost`, what the geometry effects of both make for one drawing.
+/// What they differ by is added to `spent` when they do on every one. An object that `stays` counts as
+/// within the share, which can then be overspent, and so does one that doesn't differ on the page.
+fn within_share(x: &Document, y: &Document, (region, cost): (Rect, EffectWork), pages: &[Rect], spent: &mut Spent, stays: bool) -> bool {
     let mut added = vec![];
     for &page in pages {
         // Only what is on the page counts.
         let Some((there, scale)) = on_page(region, page) else { continue };
-        if spent.compared >= MAX_PAGE_COMPARISONS {
+        if spent.compared >= MAX_PAGE_COMPARISONS || !spent.again(cost) {
             return false;
         }
         spent.compared += 1;
@@ -3413,7 +3643,7 @@ mod tests {
             n.appearance.effects = vec![Effect { id: "distort.transform".into(), params, visible: true }];
             n
         };
-        let alike = |live: &Node, look: &Node, copies: usize| copied_alike(live, look, copies, None, NodeId(999), &shared);
+        let alike = |live: &Node, look: &Node, copies: usize| copied_alike(live, look, copies, None, NodeId(999), &shared, &mut Spent::default());
         for params in [serde_json::json!({"scaleH": 50.0, "scaleV": 50.0, "moveH": 50.0}), serde_json::json!({"moveH": 1.0})] {
             let live = with(3, &params);
             assert!(alike(&live, &live, 3), "{params}");
@@ -3538,6 +3768,63 @@ mod tests {
         assert_eq!(compared(1.0, 0.25, 0.0), Err(Some((true, true))));
         assert_eq!(compared(4.0, 0.25, 0.0), Err(None));
         assert_eq!(compared(1.0, 0.0, 2.0), Err(None));
+    }
+
+    /// What a Transform's copies make is taken from what is left for effects each time an object is
+    /// drawn to compare its copies, on opening and on saving, and with an anchor less left than that
+    /// they aren't compared.
+    #[test]
+    fn copies_compared_take_from_the_budget() {
+        let shared = Shared { patterns: &[], images: &BTreeMap::new(), brushes: &[], ppi: 72.0 };
+        let mut live = square_node(1, Some(1.0));
+        let params = serde_json::json!({"scaleH": 50.0, "scaleV": 50.0, "moveH": 50.0, "copies": 3});
+        live.appearance.effects = vec![Effect { id: "distort.transform".into(), params, visible: true }];
+        // The square's 4 anchors and four times as many, or three times with a copy fewer.
+        let (all, fewer) = (4 + 16, 4 + 12);
+        let opened = |anchors: usize| {
+            let mut spent = Spent::with_work(EffectWork::new(anchors, 1_000_000));
+            let alike = copied_alike(&live, &live, 3, None, NodeId(999), &shared, &mut spent);
+            (alike, spent.work.anchors())
+        };
+        // Drawn twice beside itself, once beside the object with a copy fewer, and alone without copies.
+        assert_eq!(opened(5 * all + fewer), (true, 0));
+        assert!(!opened(5 * all + fewer - 1).0);
+        let doc = Document::new(200.0, 100.0);
+        let saved = |anchors: usize| {
+            let mut work = EffectWork::new(anchors, 1_000_000);
+            let shows = last_copy_shows(&live, &doc, &mut work);
+            (shows, work.anchors())
+        };
+        assert_eq!(saved(all + fewer), (Some(true), 0));
+        assert_eq!(saved(all + fewer - 1).0, None);
+    }
+
+    /// The effects in the tiles that the objects compared paint with are taken from what is left for
+    /// effects, those in the tiles of a tile's own patterns too, each pattern once for each object.
+    #[test]
+    fn the_effects_in_pattern_tiles_count() {
+        let copied = |id, copies: usize| {
+            let mut n = square_node(id, Some(1.0));
+            let params = serde_json::json!({"moveH": 5.0, "copies": copies});
+            n.appearance.effects.push(Effect { id: "distort.transform".into(), params, visible: true });
+            n
+        };
+        let tiled = |mut n: Node, name: &str| {
+            *n.appearance.items[0].paint_mut() = Paint::Pattern { pattern: name.into(), xf: Default::default() };
+            Arc::new(n)
+        };
+        let outer = PatternDef::new("Outer", vec![tiled(copied(10, 2), "Inner"), tiled(square_node(11, Some(1.0)), "Inner")]);
+        let patterns = [outer, PatternDef::new("Inner", vec![Arc::new(copied(12, 1))])];
+        let (live, drawn) = (tiled(square_node(1, Some(1.0)), "Outer"), square_node(2, Some(1.0)));
+        // The square's 4 anchors and three times as many, then the inner one's 4 and twice as many.
+        let all = EffectWork::new((4 + 12) + (4 + 8), 1000);
+        let mut spent = Spent::with_work(all);
+        assert_eq!(spent.begin(&live, &drawn, &patterns).map(EffectWork::anchors), Ok(28));
+        assert_eq!((spent.work.anchors(), spent.refused), (0, false));
+        let mut short = Spent::with_work(EffectWork::new(27, 1000));
+        assert_eq!(short.begin(&live, &drawn, &patterns), Err(false));
+        assert!(short.refused);
+        assert_eq!(Spent::with_work(all).begin(&live, &drawn, &[]).map(EffectWork::anchors), Ok(0), "no such patterns");
     }
 
     /// A path that a save writes live beside an envelope, whatever the envelope differs by, opens live
@@ -4509,10 +4796,57 @@ mod tests {
     fn painted_candidate(content: Vec<Arc<Node>>) -> Option<[f32; 4]> {
         vectorcraft_text::register_envelope_ink();
         let kind = envelope_of(content);
-        match as_painted(&kind, &painted_of(&kind)?) {
+        let mut work = OPEN_WORK;
+        match as_painted(&kind, &painted_of(&kind, &mut work).unwrap()?) {
             Some(NodeKind::Envelope { options, .. }) => Some(options.bounds_margin),
             _ => None,
         }
+    }
+
+    /// An envelope of type with Distort Appearance, checked as it is and not drawn as its drawn art,
+    /// is next checked mapped from what its type paints. Where its effects leave too little to measure
+    /// that, it keeps its drawn art because the import has too little left. With enough left, it keeps
+    /// it because it draws apart from it.
+    #[test]
+    fn an_envelope_of_type_whose_paint_is_not_measured_stops_at_the_budget() {
+        vectorcraft_text::register_envelope_ink();
+        let mut text = type_node(900, CharStyle::default());
+        let copies = serde_json::json!({"moveH": 5.0, "copies": 2});
+        text.appearance.effects.push(Effect { id: "distort.transform".into(), params: copies, visible: true });
+        // It has no strokes to map from, so what its type paints is its second way.
+        assert_eq!(stroked_margin(vec![Arc::new(text.clone())]), None);
+        let entries = [("AIDeformStyle", 1.0), ("AIDeformOptionsKey", 1.0), ("DeformStyle", 1.0), ("DeformValue", 0.3)];
+        let entries = entries.map(|(key, value)| (Some(key.to_string()), vec![super::super::obj::V::Num(value)])).to_vec();
+        let obj = Obj { entries, ..Default::default() };
+        let cost = |n: &Node| EffectWork::new(1_000_000, 1_000_000).work_out(n).unwrap().anchors();
+        // What one drawing of the envelope takes, and measuring its type.
+        let kind = live(&obj, Some(Node::group(NodeId(901), vec![])), vec![text.clone()], 1.0).unwrap();
+        let (drawing, measuring) = (cost(&Node::new(NodeId(902), kind)), cost(&text));
+        // The type's effects draw on it before it is bent, so both take the same.
+        assert!(measuring > 0);
+        assert_eq!(drawing, measuring);
+        let settled = |anchors: usize| {
+            let mut doc = Document::new(100.0, 100.0);
+            let (layer, drawn, slot_id) = (doc.layers[0].id, doc.alloc_id(), doc.alloc_id());
+            let mut art = square_node(1, Some(1.0));
+            art.id = drawn;
+            doc.insert(Some(layer), 0, art).unwrap();
+            let mut slot = Node::group(slot_id, vec![]);
+            slot.name = Some("\u{0}text0:0".into());
+            let envelope =
+                TypedEnvelope { obj: obj.clone(), before: Some(Node::group(doc.alloc_id(), vec![])), inner: vec![slot], drawn, scale: 1.0 };
+            let spent = Spent::with_work(EffectWork::new(anchors, 1_000_000));
+            let mut warped = WarpedType { envelopes: vec![envelope], checks: 8, spent, ..Default::default() };
+            let settled = warped.settle_envelopes(&mut doc, |_, _| Some((NodeId(900), text.clone())));
+            assert!(doc.node(drawn).is_some(), "{anchors}: the drawn art stays");
+            (settled.live, settled.kept, warped.checks, warped.spent.work.anchors())
+        };
+        // One drawing, then an anchor less than measuring takes: the second way isn't checked.
+        let (live, kept, checks, left) = settled(drawing + measuring - 1);
+        assert_eq!((live, kept, checks), (0, vec![TypeKept::Budget], 7));
+        assert!(left < measuring, "{left}: the drawing is spent, and what measuring took before it stopped");
+        let (live, kept, ..) = settled(1_000_000);
+        assert_eq!((live, kept), (0, vec![TypeKept::Differs]));
     }
 
     /// The box contents with geometric box `plain` map from with bounds margin `m`.

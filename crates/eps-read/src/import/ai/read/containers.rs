@@ -4184,9 +4184,10 @@ impl<'a> Reader<'a> {
         if drawn.extras().mask.as_ref().is_some_and(|m| holds_text_slot(&m.art, 0) || masks_with_text_slot(&m.art, 0)) {
             (shown.extras_mut().mask, plain.extras_mut().mask) = (None, None);
         }
-        // Each way to draw it takes a check, until one draws alike: as its data gives it, with the
-        // strokes of its paths at their own weight, then both on the grid the file saves for a warp,
-        // which a warp that was scaled may need, since its data keeps its contents at another size.
+        // Each way to draw it takes a check, until one draws alike or its effects need more than is left
+        // for them: as its data gives it, with the strokes of its paths at their own weight, then both on
+        // the grid the file saves for a warp, which a warp that was scaled may need, since its data keeps
+        // its contents at another size.
         let mut ways = std::collections::VecDeque::new();
         for kind in std::iter::once(kind).chain(on_grid) {
             let unbent = crate::import::ai::envelope::unbent_strokes(&kind);
@@ -4203,6 +4204,10 @@ impl<'a> Reader<'a> {
             let most = crate::import::ai::envelope::MAX_ANY;
             match crate::import::ai::envelope::drawn_alike(&shown, &plain, layer, &shared, pages, &mut self.envelope_spent, most) {
                 Ok(()) => alike = true,
+                Err(_) if self.envelope_spent.refused => {
+                    nearest = Default::default();
+                    break;
+                }
                 Err(near) => {
                     nearest.keep(near, &shown.kind);
                     // In Edit Contents, a grid that draws the contents elsewhere than the drawn art

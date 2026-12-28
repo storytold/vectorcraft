@@ -147,8 +147,8 @@ impl Reader<'_> {
     }
 
     /// Does `n` draw as `look`, with its variable-width stroke, if it has one, wide enough to tell when `widths`?
-    /// Takes the checks that an object with its appearance takes ([`take_checks`]), and doesn't when they aren't
-    /// left.
+    /// Takes the checks that an object with its appearance takes ([`take_checks`]), and what geometry effects make
+    /// for the comparison, and doesn't when they aren't left.
     fn painted_as_look(&mut self, n: &Node, look: &Node, widths: bool) -> bool {
         let varied = varied_stroke(n, &n.appearance);
         let shows_widths = |i: &AppearanceItem| matches!(i, AppearanceItem::Stroke(s) if s.visible && !s.paint.is_none() && s.profile.is_some());
@@ -164,7 +164,10 @@ impl Reader<'_> {
         let shared = Shared { patterns: &self.doc.patterns, images: &self.doc.images, brushes: &[], ppi: self.styles_ppi };
         // Its copies on `%_` lines are out of the look already.
         let (ids, states) = ((&self.hidden_ids, &self.kept_type), (&self.own_states, &self.joined_hidden));
-        look_alike(n, &n.appearance, look, varied.as_ref(), ids, states, true, layer, &shared, &[], &mut Spent::default())
+        let mut spent = Spent::with_work(self.envelope_spent.work);
+        let alike = look_alike(n, &n.appearance, look, varied.as_ref(), ids, states, true, layer, &shared, &[], &mut spent);
+        self.envelope_spent.work = spent.work;
+        alike
     }
 }
 

@@ -76,6 +76,7 @@ mod util;
 pub mod vector_bevel;
 mod warp;
 mod warp_pieces;
+mod work;
 
 #[cfg(test)]
 mod tests;
@@ -214,6 +215,7 @@ pub use warp_pieces::{
     Sides, collapsed_warp_piece, page_warp_piece, spread_warp_piece, warp_piece_images, warp_pieces_edge_over, warp_pieces_outline,
     widened_warp_piece,
 };
+pub use work::EffectWork;
 
 mod catalog;
 mod geometry;

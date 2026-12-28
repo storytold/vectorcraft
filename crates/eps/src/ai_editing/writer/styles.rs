@@ -36,7 +36,7 @@ use super::paints::{
 };
 use super::{ImageEffects, ImageRoom, MAX_NEST, Writer, Xy, blend_code, clip_path, compound_path, hide, texts};
 use crate::ai_ops;
-use crate::import::MAX_PATH_WARPS;
+use crate::import::{ImageLook, MAX_PATH_WARPS};
 use crate::ps;
 
 pub(in crate::ai_editing) const PANEL_STYLES: &str = "graphic styles with fills, strokes or effects the editing data can't hold as a graphic style (gradient and pattern strokes and gradients with a position of their own among them), with a name another style has, with names over 1,024 bytes, or past 4,096 styles, are left out of the editing data for other apps";
@@ -45,10 +45,12 @@ pub(in crate::ai_editing) const DEFINITION_STYLES: &str = "on a large canvas, ob
 pub(in crate::ai_editing) const FOLDED_STYLES: &str = "objects in the opacity masks of patterns written as one repeat of their tiles are written without an art style in the editing data for other apps: a plain fill and stroke stay editable, but live effects and stacks of fills and strokes no longer stay together as one editable style";
 pub(in crate::ai_editing) const PANEL_EMPTY: &str =
     "a Graphic Styles panel with no style written opens from the editing data with a new document's styles";
-pub(in crate::ai_editing) const WARPED_PATHS: &str = "paths and compound paths with a Warp on the object or on a fill or stroke are written as their drawn look, without their Warp, in the editing data for other apps when the Warp is one an earlier version of VectorCraft made or moves a gradient, when they have patterns, a gradient on a stroke or more than one, a gradient that repeats, reflects, is a freeform or contour gradient or has no stops or more than 256, brushes, arrowheads, dashes aligned to corners, an effect other than a Warp on a fill or stroke, or shadows, glows, feathers, blurs or Distort & Transform effects on the object, when they define a knockout shape or are clipping paths, when they are in a graph, blend, envelope, repeat, intertwine object or compound shape, in the art of a symbol or pattern, in an opacity mask of a symbol's art or a pattern's tile that is written as a copy of its art, in art cut to a clipping object that isn't a path, or in a group or layer whose own fills, strokes or effects change its objects, when they have more than 32 Warps or draw unlike their drawn look, and past the first 256 envelopes, images with a Warp or a Transform, paths with a Warp and objects of type with a Warp or 2,048 comparisons with artboards";
+pub(in crate::ai_editing) const WARPED_PATHS: &str = "paths and compound paths with a Warp on the object, or a Warp or another geometry effect on a fill or stroke, are written as their drawn look, without these effects, in the editing data for other apps when a Warp is one an earlier version of VectorCraft made, when one of these effects moves a gradient, when a fill or stroke has Roughen, Tweak, a Transform with copies or Random, a Free Distort whose corners don't make a parallelogram, a Scribble whose seed isn't 0, a Convert to Shape ellipse sized from the object, an Outline Stroke with a width of its own, an effect of a plug-in or add-on or an effect that isn't a geometry effect, when they have patterns, a gradient on a stroke or more than one, a gradient that repeats, reflects, is a freeform or contour gradient or has no stops or more than 256, brushes, arrowheads, dashes aligned to corners, or shadows, glows, feathers, blurs or Distort & Transform effects on the object, when they define a knockout shape or are clipping paths, when they are in a graph, blend, envelope, repeat, intertwine object or compound shape, in the art of a symbol or pattern, in an opacity mask of a symbol's art or a pattern's tile that is written as a copy of its art, in art cut to a clipping object that isn't a path, or in a group or layer whose own fills, strokes or effects change its objects, when they have more than 32 Warps on the object and effects on their fills and strokes in all or draw unlike their drawn look, and past the first 256 envelopes, images with a Warp or a Transform, paths with a Warp or an effect on a fill or stroke and objects of type with a Warp or 2,048 comparisons with artboards, or once the effects compared have made 8 million points or 32 million lines";
+pub(in crate::ai_editing) const OUTLINE_WORK: &str = "paths, compound paths and groups with Zig Zag or Pucker & Bloat are written as their drawn look, without their live effects, in the editing data for other apps when they have more than 100,000 segments, or once the effects compared with drawn looks have made 8 million points or 32 million lines";
+pub(in crate::ai_editing) const COPY_WORK: &str = "objects other than type and images with a Transform that makes copies are written as their drawn look, without their live effects, in the editing data for other apps once the effects compared with drawn looks have made 8 million points or 32 million lines";
 pub(in crate::ai_editing) const PANEL_DISTORTS: &str = "graphic styles with a Free Distort that bends the whole outline open from the editing data with one that moves each anchor and handle by itself, so they can draw another outline";
 pub(in crate::ai_editing) const TYPE_DISTORTS: &str = "type with a Free Distort that bends the whole outline opens from the editing data with one that moves each anchor and handle by itself, so it can draw another outline";
-pub(in crate::ai_editing) const WARPED_IMAGES: &str = "images with a Warp or a Transform past the 256 checks that envelopes, such images, paths with a Warp and objects of type with a Warp share, and images with a Warp that take more than 32 of them (one for each copy under each Warp and Transform), are written as their drawn look, without that Warp or Transform, in the editing data for other apps";
+pub(in crate::ai_editing) const WARPED_IMAGES: &str = "images with a Warp or a Transform past the 256 checks that envelopes, such images, paths with a Warp or an effect on a fill or stroke and objects of type with a Warp share, images with a Warp that take more than 32 of them (one for each copy under each Warp and Transform), and images left once the effects compared with drawn looks have made 8 million points or 32 million lines, are written as their drawn look, without that Warp or Transform, in the editing data for other apps";
 pub(in crate::ai_editing) const STYLE_LINKS: &str = "links to graphic styles are left out of the editing data for other apps on type written as its outlines, images, knockout shapes, objects in the symbols and patterns of a large canvas whose graphic style has stroke weights or effect sizes, and other objects that aren't written with their graphic style";
 
 /// The objects of a symbol instance written with an art style: its drawn look's group, the instance
@@ -100,10 +102,10 @@ pub(in crate::ai_editing) fn style_links(doc: &Document) -> usize {
 /// The objects of `doc`'s layers and of their opacity masks' art that may be written with an art
 /// style ([`Writer::styled_object`]), by id (a mask's art root shown, as [`Writer::mask`] writes
 /// it): paths and compound paths with points and groups, with live effects, linked to a graphic
-/// style or (paths and compound paths) with a paint stack ([`paint_stack`]), a Warp on a fill or
-/// stroke, a brush on a stroke or a stroke with dashes aligned to corners ([`dashed_path`]), images
-/// with one Warp ([`warped_image`]) or with other effects ([`live_effects_image`]), symbol instances
-/// with live effects or linked to a graphic style, gradient meshes, blends without type or an opacity
+/// style or (paths and compound paths) with a paint stack ([`paint_stack`]), an effect that changes
+/// geometry on a fill or stroke ([`bent_row`]), a brush on a stroke or a stroke with dashes aligned to
+/// corners ([`dashed_path`]), images with one Warp ([`warped_image`]) or with other effects
+/// ([`live_effects_image`]), symbol instances with live effects or linked to a graphic style, gradient meshes, blends without type or an opacity
 /// mask and envelopes, with such effects or such a link, nothing baking changes and no fills or strokes
 /// of their own, and type with fills, strokes or live effects of its own or linked to a graphic style
 /// ([`Writer::with_style`] tells which of these are), without Opacity & Mask Define Knockout Shape (the
@@ -162,11 +164,11 @@ pub(super) fn is_type(n: &Node) -> bool {
     matches!(n.kind, NodeKind::Text(_))
 }
 
-/// Does object `n`, other than type, have live effects, a paint stack ([`paint_stack`]) or a Warp on a
-/// fill or stroke, which only an art style keeps? A brushed stroke written as its brush's art has a
-/// warning of its own ([`super::STROKES`]).
+/// Does object `n`, other than type, have live effects, a paint stack ([`paint_stack`]) or an effect
+/// that changes geometry on a fill or stroke ([`bent_row`]), which only an art style keeps? A brushed
+/// stroke written as its brush's art has a warning of its own ([`super::STROKES`]).
 fn loses_look(n: &Node) -> bool {
-    !is_type(n) && (!n.appearance.effects.is_empty() || paint_stack(n) || warped_row(n))
+    !is_type(n) && (!n.appearance.effects.is_empty() || paint_stack(n) || bent_row(n))
 }
 
 /// The objects of `nodes` that may be written with an art style ([`styled_objects`]): those of
@@ -369,9 +371,9 @@ fn links_in_envelopes(n: &Node, linked: &mut HashSet<u32>) {
     n.children().into_iter().flatten().for_each(|m| links_in_envelopes(m, linked));
 }
 
-/// Do the layers or symbols of `doc` hold a path or compound path with a Warp that no art style is
-/// looked for ([`unstyled_warp`])? `layers` and `symbols` are what [`styled_objects`] and
-/// [`styled_definitions`] find in them.
+/// Do the layers or symbols of `doc` hold a path or compound path with a Warp, or an effect on a fill
+/// or stroke, that no art style is looked for ([`unstyled_warp`])? `layers` and `symbols` are what
+/// [`styled_objects`] and [`styled_definitions`] find in them.
 pub(in crate::ai_editing) fn unstyled_warps(doc: &Document, layers: &StyledMap, symbols: &BTreeMap<String, StyledMap>) -> bool {
     doc.layers.iter().any(|l| unstyled_warp(l, Some(layers), false)) || doc.symbols.iter().any(|s| unstyled_warp(&s.art, symbols.get(&s.name), false))
 }
@@ -572,18 +574,19 @@ pub(in crate::ai_editing) fn baked_copies_lose_warp(
     (layers || symbols, patterns.map(|p| p.name.clone()).collect())
 }
 
-/// The names of the patterns of `doc` whose tile art holds a path or compound path with a Warp that no
-/// art style is looked for ([`unstyled_warp`]). `patterns` is what [`styled_definitions`] finds in them.
+/// The names of the patterns of `doc` whose tile art holds a path or compound path with a Warp, or an
+/// effect on a fill or stroke, that no art style is looked for ([`unstyled_warp`]). `patterns` is what
+/// [`styled_definitions`] finds in them.
 pub(in crate::ai_editing) fn warped_patterns(doc: &Document, patterns: &BTreeMap<String, StyledMap>) -> HashSet<String> {
     let warped = |p: &&PatternDef| p.art.iter().any(|a| unstyled_warp(a, patterns.get(&p.name), false));
     doc.patterns.iter().filter(warped).map(|p| p.name.clone()).collect()
 }
 
-/// Is there in `n` a path or compound path with a Warp ([`loses_warp`]) that [`Writer::with_style`]
-/// never sees? Such a path is not in `styled`, the objects that may have an art style: it defines a
-/// knockout shape, or is in the art of a symbol or pattern, in a blend, or in a group whose effects
-/// change its members. Or it is a clipping object, or in one (`clips`: `n` is, outside its opacity
-/// masks).
+/// Is there in `n` a path or compound path with a Warp or an effect on a fill or stroke
+/// ([`loses_warp`]) that [`Writer::with_style`] never sees? Such a path is not in `styled`, the
+/// objects that may have an art style: it defines a knockout shape, or is in the art of a symbol or
+/// pattern, in a blend, or in a group whose effects change its members. Or it is a clipping object,
+/// or in one (`clips`: `n` is, outside its opacity masks).
 fn unstyled_warp(n: &Node, styled: Option<&StyledMap>, clips: bool) -> bool {
     if n.extras().mask.as_ref().is_some_and(|m| unstyled_warp(&m.art, styled, false)) {
         return true;
@@ -749,7 +752,7 @@ pub(super) fn candidate(n: &Node, wrapping: bool) -> bool {
     let stack = paint_stack(n) && !(wrapping && one_path());
     // Area type is outlined around an object that shows such a stroke, with an art style or not.
     let dashed = dashed_path(n) && (!wrapping || super::visible_items(n).into_iter().any(corner_dashed));
-    let effects = !n.appearance.effects.is_empty() || warped_row(n);
+    let effects = !n.appearance.effects.is_empty() || bent_row(n);
     let styled = effects || n.extras().graphic_style.is_some() || brushed || stack || dashed || painted_type(n);
     if !styled || n.knockout_shape {
         return false;
@@ -864,20 +867,24 @@ fn warped_image(n: &Node) -> bool {
         && n.appearance.items.iter().all(|i| i.paint().is_none() && i.effects().is_empty())
 }
 
-/// Has path or compound path `n` a Warp, shown or hidden, on a fill or stroke that paints?
-fn warped_row(n: &Node) -> bool {
+/// Has path or compound path `n` an effect that changes geometry, shown or hidden, on a fill or stroke
+/// that paints? The effects Don't Fill Open Paths draws a fill with
+/// ([`vectorcraft_doc::open_fills::is_part_effect`]) don't count: no one added them.
+fn bent_row(n: &Node) -> bool {
+    let bends = |e: &Effect| vectorcraft_effects::is_geometry(&e.id) && !vectorcraft_doc::open_fills::is_part_effect(&e.id);
     matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
-        && n.appearance.items.iter().filter(|i| !i.paint().is_none()).flat_map(AppearanceItem::effects).any(is_warp)
+        && n.appearance.items.iter().filter(|i| !i.paint().is_none()).flat_map(AppearanceItem::effects).any(bends)
 }
 
 fn is_warp(e: &Effect) -> bool {
     e.id.starts_with("warp.")
 }
 
-/// Is `n` a path or compound path with points, other than a guide, that has a Warp, shown or hidden,
-/// on the object or on a fill or stroke that paints: one whose drawn look alone loses the Warp?
+/// Is `n` a path or compound path with points, other than a guide, that has a Warp on the object or an
+/// effect that changes geometry on a fill or stroke that paints ([`bent_row`]), shown or hidden: one
+/// whose drawn look alone loses the effect?
 pub(super) fn loses_warp(n: &Node) -> bool {
-    let warped = warped_row(n) || n.appearance.effects.iter().any(is_warp);
+    let warped = bent_row(n) || n.appearance.effects.iter().any(is_warp);
     warped
         && match &n.kind {
             NodeKind::Path { path, guide: false, .. } => has_points(path),
@@ -887,25 +894,35 @@ pub(super) fn loses_warp(n: &Node) -> bool {
 }
 
 /// Does a path or compound path among `styled`, the objects of a definition that may have an art
-/// style, lose a Warp ([`loses_warp`]) in a copy of the definition's art, which has no art styles?
+/// style, lose an effect ([`loses_warp`]) in a copy of the definition's art, which has no art styles?
 pub(super) fn copy_loses_warp(styled: Option<&StyledMap>) -> bool {
     styled.is_some_and(|objects| objects.values().any(|n| loses_warp(n)))
 }
 
-/// Has path or compound path `n` a Warp that shows, on the object or on a fill or stroke that paints:
-/// one the reader compares with its drawn look, with one of its checks?
+/// Has path or compound path `n` a Warp that shows on the object, or an effect that shows on a fill or
+/// stroke that paints: one the reader compares with its drawn look, with one of its checks?
 fn compared_path(n: &Node) -> bool {
-    matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) && crate::import::warps(&n.appearance)
+    matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) && crate::import::bends_path(&n.appearance)
 }
 
-/// Is `n` a path or compound path with a Warp whose appearance the reader reads with its Warps live
-/// ([`crate::import::read_parsed_style`]'s `path_warp`) where it draws as its drawn look: a Warp on
-/// the object or on fills or strokes that paint, [`MAX_PATH_WARPS`] of them at most, drawn with the
-/// map the reader gives every Warp; no other effect on a fill or stroke; solid colors but for one
-/// gradient fill at most, shown, neither repeated nor reflected, and one the data holds as a gradient
-/// ([`writable_gradient`]: not a freeform or contour one); no brushes, dashes aligned to corners and
-/// path ends, or arrowheads; and on the object no effect the drawn look is written without (shadows,
-/// glows, feathers and blurs) and no Distort & Transform effect?
+/// Has `n`, which isn't type, a Zig Zag or Pucker & Bloat that shows on the object: one whose outline
+/// the reader compares with the drawn look's? (Of the other objects it compares that aren't under a
+/// Warp, those with dashes aligned to corners or one centered width array are never written with a
+/// style, and [`Writer::copies_after`] counts those whose Transform makes copies.)
+fn outline_compared(n: &Node) -> bool {
+    !matches!(n.kind, NodeKind::Text(_))
+        && n.appearance.effects.iter().any(|e| e.visible && matches!(e.id.as_str(), "distort.zigZag" | "distort.puckerBloat"))
+}
+
+/// Is `n` a path or compound path whose appearance the reader reads with its Warps and the effects on
+/// its fills and strokes live ([`crate::import::read_parsed_style`]'s `path_warp`) where it draws as
+/// its drawn look: a Warp on the object or effects on fills or strokes that paint, [`MAX_PATH_WARPS`]
+/// of them at most, those on fills and strokes of the kinds the reader takes there
+/// ([`crate::import::path_row_takes`]), and each Warp drawn with the map the reader gives every Warp;
+/// solid colors but for one gradient fill at most, shown, neither repeated nor reflected, and one the
+/// data holds as a gradient ([`writable_gradient`]: not a freeform or contour one); no brushes, dashes
+/// aligned to corners and path ends, or arrowheads; and on the object no effect the drawn look is
+/// written without (shadows, glows, feathers and blurs) and no Distort & Transform effect?
 fn warped_path(n: &Node) -> bool {
     let ap = &n.appearance;
     let rows = || ap.items.iter().filter(|i| !i.paint().is_none());
@@ -924,11 +941,12 @@ fn warped_path(n: &Node) -> bool {
                 && !s.dash.as_ref().is_some_and(|d| d.align_corners && d.is_dashed())
         }
     };
-    let warps = || ap.effects.iter().chain(rows().flat_map(AppearanceItem::effects)).filter(|e| is_warp(e)).count();
+    let counted = || ap.effects.iter().filter(|e| is_warp(e)).count() + rows().map(|i| i.effects().len()).sum::<usize>();
+    let taken = |e: &Effect| crate::import::path_row_takes(&e.id, &vectorcraft_effects::merged_params(&e.id, &e.params));
     matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
-        && (1..=MAX_PATH_WARPS).contains(&warps())
+        && (1..=MAX_PATH_WARPS).contains(&counted())
         && rows().next().is_some()
-        && rows().all(|i| held(i) && i.effects().iter().all(is_warp))
+        && rows().all(|i| held(i) && i.effects().iter().all(taken))
         && rows().filter(|i| matches!(i.paint(), Paint::Gradient(_))).count() <= 1
         && ap.effects.iter().chain(rows().flat_map(AppearanceItem::effects)).all(same_map)
         && !ap
@@ -938,8 +956,8 @@ fn warped_path(n: &Node) -> bool {
 }
 
 /// Does the drawn look `look` of path or compound path `orig` have the gradient of `orig`'s fill, when
-/// it has one, where `orig` places it before its Warps? The reader takes the gradient's place from the
-/// look and warps it from there, so one that a Warp moved would be moved twice.
+/// it has one, where `orig` places it before its effects? The reader takes the gradient's place from
+/// the look and moves it with the effects from there, so one that an effect moved would be moved twice.
 fn gradient_stays(look: &Node, orig: &Node) -> bool {
     fn placed(n: &Node, out: &mut Vec<GradientPaint>) {
         if super::visible_items(n).iter().any(|i| matches!(i.paint(), Paint::Gradient(_))) {
@@ -958,6 +976,27 @@ fn gradient_stays(look: &Node, orig: &Node) -> bool {
     placed(look, &mut drawn);
     let same = |g: &GradientPaint| matches!((&g.geom, &own.geom), (Some(a), Some(b)) if same_place(a, b));
     !drawn.is_empty() && drawn.iter().all(same)
+}
+
+/// The paths and compound paths among `objects` that take a check of the reader's ([`compared_path`],
+/// [`warped_path`]). `art` is the art they are in as baking left it: a path whose gradient an effect
+/// moves there is written as its drawn look ([`Writer::path_reads`]) and takes none.
+fn weighed_paths<'a>(objects: &'a StyledMap, art: &[Arc<Node>]) -> Vec<&'a Arc<Node>> {
+    let mut paths: HashMap<NodeId, &Arc<Node>> = objects.iter().filter(|(_, n)| compared_path(n) && warped_path(n)).map(|(id, n)| (*id, n)).collect();
+    let graded = |n: &Node| super::visible_items(n).iter().any(|i| matches!(i.paint(), Paint::Gradient(_)));
+    // The objects whose look isn't found yet. The pieces that baking makes of a path follow the group
+    // that holds them, and have its id.
+    let mut unseen: HashMap<NodeId, &Arc<Node>> = paths.iter().filter(|(_, n)| graded(n)).map(|(id, n)| (*id, *n)).collect();
+    if !unseen.is_empty() {
+        for a in art {
+            vectorcraft_doc::swatches::walk_with_masks(a, &mut |look| {
+                if unseen.remove(&look.id).is_some_and(|n| !gradient_stays(look, n)) {
+                    paths.remove(&look.id);
+                }
+            });
+        }
+    }
+    paths.into_values().collect()
 }
 
 /// Is `n` an image, embedded or linked, with or without an opacity mask, whose appearance is Drop
@@ -1062,18 +1101,39 @@ fn art_size(n: &Node, depth: usize) -> Option<(usize, usize)> {
 
 /// Does the reader find that `orig`, a [`shaped_image`] with style text `text`, draws as its drawn
 /// look, `n` as baking left it, in the data of `doc` ([`crate::import::image_draws_as`])? `parsed`
-/// holds the texts already parsed. A comparison that finds it doesn't takes its checks ([`checks_of`])
-/// from `checks_left`; an image that can't be compared, or whose blur draws in another order
-/// ([`crate::import::blurs_follow`]), takes none, as in the reader.
-fn draws_as_look(doc: &Document, n: &Node, orig: &Node, text: &str, parsed: &mut Parsed, checks_left: &mut usize) -> bool {
+/// holds the texts already parsed. What geometry effects make for the comparison is taken from `work`. A
+/// comparison that finds it doesn't, or that needs more than `work` has left, takes its checks
+/// ([`checks_of`]) from `checks_left`; an image that can't be compared, or whose blur draws in another
+/// order ([`crate::import::blurs_follow`]), takes none, as in the reader.
+fn draws_as_look(
+    doc: &Document,
+    n: &Node,
+    orig: &Node,
+    text: &str,
+    parsed: &mut Parsed,
+    checks_left: &mut usize,
+    work: &mut vectorcraft_effects::EffectWork,
+) -> ImageLook {
     let ppi = parsed.ppi;
     let read = parsed.get(text).and_then(|st| crate::import::read_parsed_style(st, &[], false, None));
-    let read = read.filter(|read| crate::import::blurs_follow(orig, &read.appearance));
-    let alike = read.and_then(|read| crate::import::image_draws_as(orig, &read.appearance, n, &doc.patterns, &doc.images, ppi));
-    if alike == Some(false) {
+    let Some(read) = read.filter(|read| crate::import::blurs_follow(orig, &read.appearance)) else { return ImageLook::NotCompared };
+    let look = crate::import::image_draws_as(orig, &read.appearance, n, &doc.patterns, &doc.images, ppi, work);
+    if matches!(look, ImageLook::Unlike | ImageLook::NoWork) {
         *checks_left = checks_left.saturating_sub(checks_of(orig));
     }
-    alike == Some(true)
+    look
+}
+
+/// What geometry effects may still make for this file's comparisons with drawn looks: what `save`, the
+/// comparisons of paths and type under a Warp, holds once they are set up, `before` until then.
+fn work_in<'a>(
+    save: &'a mut Option<crate::import::WarpedTypeSave>,
+    before: &'a mut vectorcraft_effects::EffectWork,
+) -> &'a mut vectorcraft_effects::EffectWork {
+    match save {
+        Some(save) => &mut save.work,
+        None => before,
+    }
 }
 
 pub(in crate::ai_editing) const EARLIER_WARPS: &str = "images with a Warp that keeps its earlier shape (`version` 0) are written as their drawn look, without their Warp, in the editing data for other apps";
@@ -1179,7 +1239,7 @@ pub(super) fn corner_dashed(i: &AppearanceItem) -> bool {
 }
 
 /// Has `n`, one of the [`styled_objects`], an art style only for its fills and strokes
-/// ([`paint_stack`], [`dashed_path`]) and the Warps on them ([`warped_path`]): without live effects on
+/// ([`paint_stack`], [`dashed_path`]) and the effects on them ([`warped_path`]): without live effects on
 /// the object, a graphic style or a brush?
 fn only_stacked(n: &Node) -> bool {
     n.appearance.effects.is_empty() && n.extras().graphic_style.is_none() && !brushed(n)
@@ -2447,8 +2507,43 @@ impl Writer<'_> {
     /// An image with Transforms, or with a Warp and other effects or an opacity mask, has one only where
     /// it draws as its drawn look `n` ([`draws_as_look`]); a comparison that finds it doesn't takes its
     /// checks from those left, so a save makes no more of them than the reader. On a large canvas,
-    /// [`drawn_on_large_canvas`] tells which objects have none.
+    /// [`drawn_on_large_canvas`] tells which objects have none. `None` too, with a warning, for an object
+    /// whose geometry effects need more than is left for the comparisons ([`Self::outline_fits`],
+    /// [`ImageLook::NoWork`]).
     fn found_style(&mut self, n: &Node, orig: &Node) -> Option<FoundStyle> {
+        if !outline_compared(orig) {
+            return self.style_read(n, orig);
+        }
+        let mark = self.definitions_mark();
+        let style = self.style_read(n, orig)?;
+        if self.outline_fits(orig) {
+            return Some(style);
+        }
+        self.definitions_rollback(mark);
+        self.warn(OUTLINE_WORK);
+        None
+    }
+
+    /// Do the geometry effects of `orig` fit in what is left for this file's comparisons with drawn
+    /// looks ([`crate::import::save_work`])? What they make is taken from it, once for each object. An
+    /// object too large for the reader to compare ([`crate::import::outlines_countable`]) doesn't, and
+    /// takes nothing.
+    fn outline_fits(&mut self, orig: &Node) -> bool {
+        if let Some(fits) = self.outlines_fit.get(&orig.id) {
+            return *fits;
+        }
+        let fits = crate::import::outlines_countable(orig) && self.work_left().work_out(orig).is_some();
+        self.outlines_fit.insert(orig.id, fits);
+        fits
+    }
+
+    /// What geometry effects may still make for this file's comparisons with drawn looks.
+    fn work_left(&mut self) -> &mut vectorcraft_effects::EffectWork {
+        work_in(&mut self.warped_type, &mut self.effect_work)
+    }
+
+    /// [`Self::found_style`], whatever is left for comparing outlines.
+    fn style_read(&mut self, n: &Node, orig: &Node) -> Option<FoundStyle> {
         if self.canvas_scale != 1.0 && drawn_on_large_canvas(orig) {
             return None;
         }
@@ -2470,11 +2565,14 @@ impl Writer<'_> {
         }
         let doc = self.doc;
         let compared = shaped_image(orig) && !std::ptr::eq(n, orig);
-        if let Some(name) = self.linked_style(n, orig, compared) {
+        // What the last comparison of the image with its drawn look found.
+        let mut found = ImageLook::Alike;
+        if let Some(name) = self.linked_style(n, orig, compared, &mut found) {
             return Some(FoundStyle::Panel(name));
         }
-        // The comparison with its graphic style left too few checks for another.
-        if compared && self.checks_left < checks_of(orig) {
+        // The comparison with its graphic style left too few checks for another, or needs more than is
+        // left for the effects.
+        if compared && (self.checks_left < checks_of(orig) || found == ImageLook::NoWork) {
             self.drawn_warps += 1;
             self.warn(WARPED_IMAGES);
             return None;
@@ -2506,21 +2604,30 @@ impl Writer<'_> {
             .filter(|t| object_reads(doc, orig, t, &mut self.styles.parsed, patterns.as_ref(), Some((n, &mut self.stroke_bound_pairs))))
             .filter(|t| !brushed || (self.shades_as_drawn(orig) && self.brushed_style_reads(t, parts, orig)));
         let checks = self.checks_left;
-        let text = text.filter(|t| !compared || draws_as_look(doc, n, orig, t, &mut self.styles.parsed, &mut self.checks_left));
-        let Some(text) = text else {
+        found = ImageLook::Alike;
+        if let Some(t) = text.as_ref().filter(|_| compared) {
+            let work = work_in(&mut self.warped_type, &mut self.effect_work);
+            found = draws_as_look(doc, n, orig, t, &mut self.styles.parsed, &mut self.checks_left, work);
+        }
+        let Some(text) = text.filter(|_| found == ImageLook::Alike) else {
             // The check that the comparison took stays taken.
             let taken = checks - self.checks_left;
             self.definitions_rollback(mark);
             self.checks_left = self.checks_left.saturating_sub(taken);
+            if found == ImageLook::NoWork {
+                self.drawn_warps += 1;
+                self.warn(WARPED_IMAGES);
+            }
             return None;
         };
         Some(FoundStyle::Own(text))
     }
 
     /// The name of the graphic style that object `orig` (`n` before baking) is linked to, when it is
-    /// written with it ([`Self::found_style`]): an image `compared` with its drawn look too. A style
-    /// that still waits ([`Self::panel_styles`]) is noted as one the object would have named.
-    fn linked_style(&mut self, n: &Node, orig: &Node, compared: bool) -> Option<String> {
+    /// written with it ([`Self::found_style`]): an image `compared` with its drawn look too, which sets
+    /// `found` to what that comparison finds. A style that still waits ([`Self::panel_styles`]) is noted
+    /// as one the object would have named.
+    fn linked_style(&mut self, n: &Node, orig: &Node, compared: bool, found: &mut ImageLook) -> Option<String> {
         let id = orig.extras().graphic_style?;
         let doc = self.doc;
         let g = doc.graphic_style_by_id(id).filter(|_| self.styles.panel.contains_key(&id) || self.styles.held.contains_key(&id))?;
@@ -2531,9 +2638,14 @@ impl Writer<'_> {
             self.styles.wanted.insert(id);
             return None;
         };
-        let reads = object_reads(doc, orig, text, &mut self.styles.parsed, None, Some((n, &mut self.stroke_bound_pairs)))
-            && (!compared || draws_as_look(doc, n, orig, text, &mut self.styles.parsed, &mut self.checks_left));
-        reads.then(|| name.clone())
+        if !object_reads(doc, orig, text, &mut self.styles.parsed, None, Some((n, &mut self.stroke_bound_pairs))) {
+            return None;
+        }
+        if compared {
+            let work = work_in(&mut self.warped_type, &mut self.effect_work);
+            *found = draws_as_look(doc, n, orig, text, &mut self.styles.parsed, &mut self.checks_left, work);
+        }
+        (!compared || *found == ImageLook::Alike).then(|| name.clone())
     }
 
     /// Does the reader read `orig` with the style of `appearance`, placed on `on`
@@ -2957,7 +3069,7 @@ impl Writer<'_> {
     /// Does the reader give type `orig` its Art brushes, which it does where the type draws as its
     /// drawn look ([`crate::import::draws_as_look`]): `n`, the type as baking left it, or its outlines?
     /// The same comparison is made here, within what the reader has for one file
-    /// ([`Writer::art_left`]). The look can take the type's place in the document
+    /// ([`Writer::art_left`], [`Writer::work_left`]). The look can take the type's place in the document
     /// ([`crate::import::replaceable`]). Type drawn for the comparison keeps its share of those limits
     /// though it is then written as its outlines: they bound the drawing done here too. True for type
     /// without a stroke that shows with an Art brush, which isn't compared.
@@ -2985,8 +3097,11 @@ impl Writer<'_> {
             return true;
         }
         let mut room = self.art_left.1;
+        let mut work = *self.work_left();
         let named = |name: &str| self.live_brush(name).map(|b| &b.read);
-        let alike = crate::import::draws_as_look(self.doc, &named, &plain, &orig.appearance, &look, NodeId(u64::MAX), &mut room);
+        let left = (&mut room, &mut work);
+        let alike = crate::import::draws_as_look(self.doc, &named, &plain, &orig.appearance, &look, NodeId(u64::MAX), left);
+        *self.work_left() = work;
         // Type refused before any of its brush art is made (art too thin to compare) takes no check.
         if room < self.art_left.1 {
             self.art_left = (self.art_left.0 - strokes.len(), room);
@@ -3030,11 +3145,11 @@ impl Writer<'_> {
         live
     }
 
-    /// Does the reader keep path or compound path `orig` live under its Warps ([`warped_path`]): is its
-    /// gradient where the reader takes it from, and does `orig` draw as `n`, the art baking left of it?
-    /// The reader makes that comparison once for each object as it reads the layers, within what it has
-    /// for one file ([`crate::import::WarpedTypeSave`], [`Writer::checks_left`]); a Warp that doesn't
-    /// show isn't compared.
+    /// Does the reader keep path or compound path `orig` live with its Warps and the effects on its fills
+    /// and strokes ([`warped_path`]): is its gradient where the reader takes it from, and does `orig`
+    /// draw as `n`, the art baking left of it? The reader makes that comparison once for each object as it
+    /// reads the layers, within what it has for one file ([`crate::import::WarpedTypeSave`],
+    /// [`Writer::checks_left`]); a path none of whose Warps and effects show isn't compared.
     fn path_reads(&mut self, n: &Node, orig: &Node) -> bool {
         if !warped_path(orig) || !self.rows_written(orig) || !gradient_stays(n, orig) {
             return false;
@@ -3064,7 +3179,7 @@ impl Writer<'_> {
         })
     }
 
-    /// Find what the comparisons of the file's paths with a Warp may use ([`Self::warped_type_save`])
+    /// Find what the comparisons of the file's paths ([`compared_path`]) may use ([`Self::warped_type_save`])
     /// before anything is written: the art of a symbol or a pattern is written with its own objects in
     /// place of the layers'.
     pub(in crate::ai_editing) fn weigh_warped_paths(&mut self) {
@@ -3074,7 +3189,7 @@ impl Writer<'_> {
         }
     }
 
-    /// Add to `out` the objects in `n`, art of the layers, whose paths are written without an art style
+    /// Add to `out` the objects in `n`, art of the layers, whose paths and images are written without an art style
     /// ([`Self::with_style`]): those of a graph written as a graph, clipping objects and those in art cut
     /// to a clipping object that isn't a path. `within`: `n` is in such art. A path that baking made a
     /// group keeps its id. Art of opacity masks is not looked at. `designs`: what the graphs may still
@@ -3086,13 +3201,19 @@ impl Writer<'_> {
         let clip_at = n.clipping_path_index();
         let cut = n.clips() && n.clipping_path().is_none_or(|c| super::clip_path(c).is_none());
         let within = within || cut || self.writes_graph(n, designs);
+        // What baking made of an image is the image's look, whose members may have its id.
+        if self.styled.get(&n.id).is_some_and(|orig| matches!(orig.kind, NodeKind::Image(_))) {
+            return;
+        }
         let members = n.children().into_iter().flatten().enumerate();
         members.for_each(|(i, c)| self.drawn_without_style(c, within || clip_at == Some(i), designs, out));
     }
 
     /// The comparisons of paths and type under a Warp for this file: with its artboards and the box of
     /// its art, or an EPS's page, beside its envelopes and images with a Warp or Transforms, which the
-    /// reader compares with them too. Envelopes in opacity masks, pattern tiles, art cut to a clipping
+    /// reader compares with them too, but for hidden images and those whose Transforms make copies: those
+    /// take their checks and are compared with no page. An image in a graph written as a graph or in art
+    /// cut to a clipping object takes none. Envelopes in opacity masks, pattern tiles, art cut to a clipping
     /// object and other envelopes' contents are not among them, nor are those the reader opens in another shape, those
     /// of threaded type or type with text wrap options, or those of any type in a symbol's definition:
     /// they are written as their art ([`super::ENVELOPES`]).
@@ -3103,17 +3224,37 @@ impl Writer<'_> {
         let drawn = || doc.layers.iter().filter(|l| l.visible).filter_map(|l| l.visual_bounds_with(&symbols)).reduce(|a, b| a.union(b));
         let art = self.eps_page.or_else(drawn);
         let reach = |n: &Node| craft_geom::union_opt(n.visual_bounds_with(&symbols), vectorcraft_render::effect_bounds(&symbols, n));
-        let images: Vec<Arc<Node>> = self.styled.values().filter(|n| checked_image(n)).cloned().collect();
+        // An object on the layers that is in a graph written as a graph or in art cut to a clipping object
+        // takes no check.
+        let mut drawn_alone = HashSet::new();
+        // The objects outside opacity masks. One in a mask or hidden takes a check, but the reader
+        // compares it with no page: its box is on none.
+        let mut outside = HashSet::new();
+        if self.styled.values().any(|n| compared_path(n) && warped_path(n) || checked_image(n)) {
+            let mut designs = crate::ai_graph::Designs::new(doc);
+            doc.layers.iter().for_each(|l| {
+                self.drawn_without_style(l, false, &mut designs, &mut drawn_alone);
+                l.walk(&mut |n| {
+                    outside.insert(n.id);
+                });
+            });
+        }
+        let images: Vec<Arc<Node>> = self.styled.values().filter(|n| checked_image(n) && !drawn_alone.contains(&n.id)).cloned().collect();
         // An image's checks after its first are kept from the type too, on no page: the reader compares
         // it once with each page it is on.
         let no_page = Some(Rect::new(f64::INFINITY, f64::INFINITY, f64::INFINITY, f64::INFINITY));
         let more = |images: &[Arc<Node>]| images.iter().map(|n| checks_of(n).saturating_sub(1)).sum::<usize>();
         let images = self.compared_images(images);
-        let mut others: Vec<Option<Rect>> = images.iter().map(|n| reach(n)).collect();
+        let place = |n: &Arc<Node>| if n.visible && outside.contains(&n.id) { reach(n) } else { no_page };
+        // One whose Transforms make copies is compared by itself, with no page.
+        let copied = |n: &Node| crate::import::transform_copies(&n.appearance) > 0;
+        let mut others: Vec<Option<Rect>> = images.iter().map(|n| if copied(n) { no_page } else { place(n) }).collect();
         others.extend(std::iter::repeat_n(no_page, more(&images)));
         // Those of the symbols' art, and of its and the patterns' opacity masks, wherever they show.
         let mut held = HashMap::new();
-        for s in &doc.symbols {
+        // A placed document's symbol copy that nothing shows has no definition ([`Self::symbols`]).
+        let unshown = doc.unshown_unsliced_copies();
+        for s in doc.symbols.iter().filter(|s| !unshown.contains(s.name.as_str())) {
             let defined = self.symbol_envelopes(&s.name, Place { moved: true, in_symbol: true, nest: 1 }, &mut held);
             others.extend(std::iter::repeat_n(None, defined.min(limit.saturating_sub(others.len()))));
         }
@@ -3133,33 +3274,22 @@ impl Writer<'_> {
         // art styles, its opacity masks' too.
         let as_tile = |name: &str| self.tile_form(name).is_some_and(|(form, _)| form == TileForm::Tile);
         let kept = self.pattern_styled.iter().filter(|(name, objects)| !objects.is_empty() && as_tile(name));
-        let definitions = self.symbol_styled.values().chain(kept.map(|(_, objects)| objects)).flat_map(HashMap::values);
-        // A path whose gradient a Warp moves, or with a fill or stroke that no style holds, is written as
+        let defined = self.symbol_styled.iter().filter(|(name, _)| !unshown.contains(name.as_str()));
+        // A path whose gradient an effect moves, or with a fill or stroke that no style holds, is written as
         // its drawn look and takes no check.
-        let paths = |n: &&Arc<Node>| {
-            compared_path(n)
-                && warped_path(n)
-                && self.rows_written(n)
-                && (!super::visible_items(n).iter().any(|i| matches!(i.paint(), Paint::Gradient(_)))
-                    || vectorcraft_effects::bake_type_appearance(None, n).is_none_or(|look| gradient_stays(&look, n)))
-        };
-        // On the layers, nor does one of a graph written as a graph or in art cut to a clipping object.
-        let mut drawn_alone = HashSet::new();
-        // The objects outside opacity masks. One in a mask or hidden takes a check, but the reader
-        // compares it with no page: its box is on none.
-        let mut outside = HashSet::new();
-        if self.styled.values().any(|n| compared_path(n)) {
-            let mut designs = crate::ai_graph::Designs::new(doc);
-            doc.layers.iter().for_each(|l| {
-                self.drawn_without_style(l, false, &mut designs, &mut drawn_alone);
-                l.walk(&mut |n| {
-                    outside.insert(n.id);
-                });
-            });
+        let on_layers = weighed_paths(&self.styled, &doc.layers).into_iter().filter(|n| !drawn_alone.contains(&n.id));
+        let mut warped: Vec<Option<Rect>> = on_layers.filter(|n| self.rows_written(n)).map(place).collect();
+        let in_definition = |objects: &StyledMap, art: &[Arc<Node>]| weighed_paths(objects, art).into_iter().filter(|n| self.rows_written(n)).count();
+        for (name, objects) in defined.clone() {
+            let art = doc.symbol(name).map(|s| crate::symbol_guides::definition_art(doc, s));
+            let art = art.as_ref().map(|art| std::slice::from_ref(&**art)).unwrap_or_default();
+            warped.extend(std::iter::repeat_n(no_page, in_definition(objects, art)));
         }
-        let place = |n: &Arc<Node>| if n.visible && outside.contains(&n.id) { reach(n) } else { no_page };
-        let mut warped: Vec<Option<Rect>> = self.styled.values().filter(|n| !drawn_alone.contains(&n.id)).filter(paths).map(place).collect();
-        warped.extend(definitions.clone().filter(paths).map(|_| no_page));
+        for (name, objects) in kept.clone() {
+            let art = doc.pattern(name).map(|p| p.art.as_slice()).unwrap_or_default();
+            warped.extend(std::iter::repeat_n(no_page, in_definition(objects, art)));
+        }
+        let definitions = defined.chain(kept).flat_map(|(_, objects)| objects.values());
         // Once the others take all of the checks, no image is read: more of them only change what paths
         // under a Warp are compared with.
         if others.len() < limit || !warped.is_empty() {
@@ -3170,7 +3300,9 @@ impl Writer<'_> {
             self.in_symbol = in_symbol;
             others.extend(images.iter().map(|_| None).chain(std::iter::repeat_n(no_page, more(&images))));
         }
-        crate::import::WarpedTypeSave::new(doc.artboards.iter().map(|a| a.rect).chain(art), &others, &warped)
+        let mut save = crate::import::WarpedTypeSave::new(doc.artboards.iter().map(|a| a.rect).chain(art), &others, &warped);
+        save.work = self.effect_work;
+        save
     }
 
     /// Those of `images` that the reader compares ([`Self::image_compared`]). Once they take all of its
@@ -3189,9 +3321,13 @@ impl Writer<'_> {
 
     /// Can the pixels of `n`, a [`checked_image`], be written with its Warp or Transforms, so that the
     /// reader compares it ([`Self::check_left`])? What the limits on objects and image data leave out
-    /// depends on the order things are written in: such an image keeps its check. Warns of nothing.
+    /// depends on the order things are written in: such an image keeps its check. One with too many
+    /// Transforms to compare ([`crate::import::stores_too_many`]) takes none. Warns of nothing.
     fn image_compared(&mut self, n: &Node) -> bool {
         let NodeKind::Image(im) = &n.kind else { return false };
+        if crate::import::stores_too_many(&n.appearance) {
+            return false;
+        }
         let shown = self.doc.shown_image(n, im);
         if !shaped_image(n) {
             return self.image_readable(&shown);
@@ -3251,12 +3387,12 @@ impl Writer<'_> {
     }
 
     /// The envelopes that `n`, one of [`envelopes`], may be written with live at `place`: itself where
-    /// the reader opens it in the shape it has ([`Self::recorded`]), but for one of type in a symbol's
-    /// definition, or those of the art of the symbols that an instance written as its art
-    /// ([`Self::keeps_moved_definition`]) and type's inline graphics show.
+    /// the reader opens it in the shape it has ([`Self::recorded`]), but for one whose type is written as
+    /// its outlines ([`super::envelopes::outlines_type`]), or those of the art of the symbols that an
+    /// instance written as its art ([`Self::keeps_moved_definition`]) and type's inline graphics show.
     fn live_envelopes(&mut self, n: &Node, place: Place, held: &mut PlacedEnvelopes) -> usize {
         match &n.kind {
-            NodeKind::Envelope { .. } => usize::from(!(place.in_symbol && super::envelopes::of_type(n)) && self.recorded(n)),
+            NodeKind::Envelope { .. } => usize::from(!super::envelopes::outlines_type(n, place.in_symbol) && self.recorded(n)),
             NodeKind::SymbolInstance { symbol, xf } => {
                 let moved = place.moved && super::symbols::only_moves(*xf);
                 let count = self.symbol_envelopes(symbol, Place { moved, nest: place.nest + 1, ..place }, held);
@@ -3297,7 +3433,8 @@ impl Writer<'_> {
             NodeKind::Text(_) => vectorcraft_effects::outline_text(n).map(|n| strokes_as_written(&n)),
             _ => Some(strokes_as_written(n)),
         };
-        let Some(alike) = crate::import::dashed_type_opens_live(self.doc, &live, look) else { return false };
+        let doc = self.doc;
+        let Some(alike) = crate::import::dashed_type_opens_live(doc, &live, look, self.work_left()) else { return false };
         self.dash_compares_left -= 1;
         alike
     }
@@ -3335,7 +3472,8 @@ impl Writer<'_> {
         let mark = self.definitions_mark();
         let name = self.object_style(n, orig)?;
         self.dash_compares_left -= 1;
-        if crate::import::dashed_path_opens_live(self.doc, &live, strokes_as_written(n)) {
+        let doc = self.doc;
+        if crate::import::dashed_path_opens_live(doc, &live, strokes_as_written(n), self.work_left()) {
             return Some(name);
         }
         self.copy_draws = draws;
@@ -3400,10 +3538,11 @@ impl Writer<'_> {
     /// `orig`, which isn't type (the reader checks none of type's copies) and has a style the reader
     /// reads, is written with it. `None` when its copies don't fit, or the reader would keep its
     /// drawn look because its last copy doesn't show ([`crate::import::last_copy_shows`]; so too once
-    /// drawing objects to see that has taken [`Self::copy_draws`]): it is written as its drawn look,
-    /// and its link to a graphic style counts as left out ([`STYLE_LINKS`]). An image takes none of
-    /// them: the reader counts it with the envelopes ([`Self::shape_check_left`]), and its copies are
-    /// compared with its drawn look before ([`draws_as_look`]).
+    /// drawing objects to see that has taken [`Self::copy_draws`], or [`Self::work_left`], which warns):
+    /// it is written as its drawn look, and its link to a graphic style counts as left out
+    /// ([`STYLE_LINKS`]). An image takes none of them: the reader counts it with the envelopes
+    /// ([`Self::shape_check_left`]), and its copies are compared with its drawn look before
+    /// ([`draws_as_look`]).
     fn copies_after(&mut self, orig: &Node) -> Option<crate::import::CopyChecks> {
         if matches!(orig.kind, NodeKind::Image(_)) || crate::import::transform_copies(&orig.appearance) == 0 {
             return Some(self.copies_left);
@@ -3419,7 +3558,12 @@ impl Writer<'_> {
         }
         let left = self.copies_left.after_written(&drawn)?;
         self.copy_draws = self.copy_draws.after_written(&drawn)?;
-        crate::import::last_copy_shows(&drawn, self.doc).then_some(left)
+        let doc = self.doc;
+        let Some(shows) = crate::import::last_copy_shows(&drawn, doc, self.work_left()) else {
+            self.warn(COPY_WORK);
+            return None;
+        };
+        shows.then_some(left)
     }
 
     /// Writes object `n` (as baking left it; `orig` before baking) with an art style, when there is
@@ -3446,8 +3590,9 @@ impl Writer<'_> {
     /// envelope only when it is written live ([`Self::with_live_style`]). [`Self::group_held`] tells where
     /// a group has a style for what it holds. Other objects of a graph
     /// written as a graph have no style either, outside its opacity masks' art. A path or compound path
-    /// with a Warp has one only where the reader keeps it live ([`Self::path_reads`]) with a check that
-    /// those symbols leave, and warns when it is written without.
+    /// with a Warp, or an effect on a fill or stroke ([`loses_warp`]), has one only where the reader keeps
+    /// it live ([`Self::path_reads`]) with a check, taken before those symbols take theirs, and warns when
+    /// it is written without.
     pub(super) fn with_style(&mut self, n: &Node, orig: &Node) -> bool {
         let NodeKind::Text(t) = &orig.kind else { return self.with_object_style(n, orig) };
         // In a group that is written again without its style, the type is looked at again.
@@ -3577,15 +3722,21 @@ impl Writer<'_> {
             return false;
         };
         let told = self.warnings.get(warned..).unwrap_or_default().to_vec();
+        // A path's check is taken before the symbols and the objects with a Warp in its opacity mask take
+        // theirs. With none left it takes none, and gives none back.
+        let check = usize::from(compared_path(orig)).min(self.checks_left);
+        self.checks_left -= check;
+        let shares = self.warped_type.as_mut().filter(|_| check > 0).map(crate::import::WarpedTypeSave::path_written);
         let defined = self.definition_objects;
         self.define_masks_of(orig);
         // Without its style, a group whose symbols took room may still fit, as an instance may.
         let alone = instance || (matches!(orig.kind, NodeKind::Group { .. }) && self.definition_objects != defined);
-        // An image with Transforms or a path with a Warp, checked before them, needs what they left.
-        let unchecked = (shaped_image(orig) && self.checks_left < checks_of(orig)) || (compared_path(orig) && self.checks_left == 0);
+        // An image with Transforms, checked before them, needs what they left.
+        let unchecked = (shaped_image(orig) && self.checks_left < checks_of(orig)) || (compared_path(orig) && check == 0);
         // So does an object with dashes aligned to corners.
         let undashed = aligned && self.dash_checks_left == 0;
         let Some(copies_left) = self.copies_after(orig).filter(|_| !unchecked && !undashed) else {
+            self.path_check_back(check, shares);
             self.style_taken_back(mark, &told);
             self.instance_texts_unused(charges);
             if instance {
@@ -3600,20 +3751,13 @@ impl Writer<'_> {
             }
             return false;
         };
-        // A path's check is taken before the objects with a Warp in its opacity mask take theirs.
-        let check = usize::from(compared_path(orig));
-        self.checks_left = self.checks_left.saturating_sub(check);
-        let shares = self.warped_type.as_mut().filter(|_| check > 0).map(crate::import::WarpedTypeSave::path_written);
-        // Taken first too: the object's opacity mask, written with it, may hold objects that take more.
+        // Taken first: the object's opacity mask, written with it, may hold objects that take more.
         self.dash_checks_left -= usize::from(aligned);
         let start = self.charges();
         let mut styling = self.styled_object(n, orig, &name, None, copies_left, None);
         if styling != Styling::Written {
-            self.checks_left += check;
+            self.path_check_back(check, shares);
             self.dash_checks_left += usize::from(aligned);
-            if let (Some(save), Some(shares)) = (self.warped_type.as_mut(), shares) {
-                save.path_taken_back(shares);
-            }
             self.style_taken_back(mark, &told);
             self.instance_texts_unused(charges);
         }
@@ -4096,9 +4240,19 @@ impl Writer<'_> {
         StyleMark { charges: self.charges(), gradients: self.gradient_mark(), definitions: self.definition_objects }
     }
 
+    /// A path isn't written with its style: the `check` it took and its `shares` of the comparisons with
+    /// drawn looks go back.
+    fn path_check_back(&mut self, check: usize, shares: Option<crate::import::PathShares>) {
+        self.checks_left += check;
+        if let Some((save, shares)) = self.warped_type.as_mut().zip(shares) {
+            save.path_taken_back(shares);
+        }
+    }
+
     /// An object isn't written with the style found since `mark`: the comparisons for its own brush,
-    /// its gradient definitions and its warnings, `told`, go too. The gradients and warnings stay when a
-    /// definition has been written since, which may use them.
+    /// its gradient definitions and its warnings, `told`, go too. Both stay when a definition has been
+    /// written since: it stays in the file, may use the gradients and may be what the warnings are
+    /// about, as in [`Self::hold_gradients`].
     fn style_taken_back(&mut self, mark: StyleMark, told: &[String]) {
         self.compare_back(mark.charges);
         if self.definition_objects == mark.definitions {
@@ -4147,17 +4301,23 @@ impl Writer<'_> {
     /// room, or leave none for its look, the frame is written without its fills, strokes and effects
     /// ([`Self::bare_frame`]). False when the frame
     /// has no style: its thread is written as its outlines, or it has nothing to draw but its
-    /// characters and [`Self::text`] writes it. A Free Distort warns as in [`Self::with_style`].
+    /// characters and [`Self::text`] writes it, without a style for effects that are all hidden where its
+    /// look doesn't fit. A Free Distort warns as in [`Self::with_style`].
     fn styled_frame(&mut self, n: &Node, orig: &Node, t: &TextObject, thread: &[NodeId]) -> bool {
         // As for the objects of [`Self::with_style`].
         self.define_mask_symbols(orig);
-        let own = 1 + texts::stub_objects(t);
+        let stub = texts::stub_objects(t);
+        // A frame that shows only its characters is written without its style where only its text
+        // object fits.
+        let bare = texts::plain(orig) && !painted_type(orig);
+        let look = !bare || self.has_room(1 + stub);
+        let own = stub + usize::from(look);
         if !self.take_objects(own) {
             return true;
         }
         let first = self.texts.thread_held(thread).is_none();
         let (before, definitions) = (self.texts.written(), self.typed_definitions);
-        let given_up = first && self.texts.times_cut(thread) >= MAX_TRIES;
+        let given_up = first && !bare && self.texts.times_cut(thread) >= MAX_TRIES;
         let placed = if given_up { None } else { self.placed_in_thread(thread, orig.id) };
         // [`Self::styled_object`] and [`Self::text`] count them again.
         self.objects -= own;
@@ -4176,7 +4336,7 @@ impl Writer<'_> {
         if lost {
             self.warn(texts::TYPE_ATTRIBUTES);
         }
-        let Some(style) = self.styles.frames.remove(&orig.id) else { return false };
+        let Some(style) = self.styles.frames.remove(&orig.id).filter(|_| look) else { return false };
         let (patterns, mark, warned) = (self.definitions_mark(), self.style_mark(), self.warnings.len());
         let name = match style {
             FrameStyle::Found { name, gradients, warnings } => {
@@ -4210,6 +4370,9 @@ impl Writer<'_> {
             return true;
         }
         if styling == Styling::Cut {
+            if bare {
+                return false;
+            }
             // Nothing is written in its place.
             self.leave_out(false);
         }
@@ -5270,8 +5433,9 @@ fn filled_even_odd(n: &Node) -> bool {
 /// Can the appearance of `n` be written as a style of its own: fills and strokes that paint without
 /// effects of their own, and no Warp, Distort & Transform or Blur effect? Those are written only in
 /// the Graphic Styles panel's styles, apart from those on images ([`warped_image`],
-/// [`live_effects_image`]), Warps on a path or compound path ([`warped_path`]), Gaussian Blur on a path
-/// or compound path, and Zig Zag or Pucker & Bloat with a brushed stroke.
+/// [`live_effects_image`]), Warps and the effects of fills and strokes on a path or compound path
+/// ([`warped_path`]), Gaussian Blur on a path or compound path, and Zig Zag or Pucker & Bloat with a
+/// brushed stroke.
 /// Pucker & Bloat requires the whole object to move with its outline ([`crate::import::reshapes_whole`]).
 /// Gaussian Blur on a path or compound path uses the file's radius setting, which has no linear-light
 /// option. [`object_reads`] checks that the style preserves the effect's settings, and
@@ -5343,8 +5507,8 @@ fn in_document_colors<'a>(doc: &Document, ap: &'a Appearance) -> Cow<'a, Appeara
 }
 
 /// Does the reader read object `n` written with style text `text` as it is: a path or compound
-/// path with a style it reads on any object, a paint stack ([`paint_stack`]) or Warps
-/// ([`warped_path`]), or a group, symbol instance, gradient mesh, blend or envelope with no fills or strokes of its own and no Zig Zag (which the reader compares with the drawn look
+/// path with a style it reads on any object, a paint stack ([`paint_stack`]) or Warps and effects on
+/// fills and strokes ([`warped_path`]), or a group, symbol instance, gradient mesh, blend or envelope with no fills or strokes of its own and no Zig Zag (which the reader compares with the drawn look
 /// of a path or compound path), with effects that move the outline only where the reader reads them
 /// ([`crate::import::parsed_moves_with`]), and Pucker & Bloat and Pathfinder effects only on a group
 /// that doesn't clip, or an image with a style of one Warp ([`warped_image`]),
@@ -5378,7 +5542,7 @@ fn object_reads(
     let tiles = patterns.map(|p| (&p.tiles, p.space));
     let Some(mut read) = crate::import::read_parsed_style(st, &own, matches!(n.kind, NodeKind::Text(_)), tiles) else { return false };
     if matches!(n.kind, NodeKind::Text(_)) {
-        return !read.pathfinder && !read.unplaced_gradient_stroke && type_reads(doc, n, read.appearance, patterns);
+        return read.plain && !read.pathfinder && !read.unplaced_gradient_stroke && type_reads(doc, n, read.appearance, patterns);
     }
     let group = matches!(n.kind, NodeKind::Group { .. });
     let instance = matches!(n.kind, NodeKind::SymbolInstance { .. });
@@ -5793,6 +5957,72 @@ mod tests {
         format!("{:?}", crate::import::parse_art_style(known_style("x", text).as_bytes(), "x", 72.0))
     }
 
+    /// Art taken back out gives back the reader's checks its live objects took, however the art was
+    /// written, but not those of the live objects in a definition it wrote first, which stays.
+    #[test]
+    fn art_taken_back_out_gives_back_its_checks() {
+        // GUARDS: a rejected opacity mask kept the checks of the paths in it, so later type with a Warp
+        // was written as its outlines.
+        let doc = vectorcraft_doc::Document::new(200.0, 100.0);
+        let mut w = Writer::new(&doc, craft_geom::Affine::IDENTITY, (0.0, 0.0));
+        let full = w.checks_left;
+        let art = w.charges();
+        w.checks_left -= 1;
+        let definition = w.charges();
+        w.checks_left -= 1;
+        w.keep_since(definition);
+        w.checks_left -= 1;
+        w.give_back(art, "");
+        assert_eq!(w.checks_left, full - 1, "the definition's check stays taken");
+        let next = w.charges();
+        w.checks_left -= 2;
+        w.give_back(next, "");
+        assert_eq!(w.checks_left, full - 1, "nothing of the later art stays taken");
+    }
+
+    /// A group too large for the reader to compare with its drawn look doesn't fit, and takes nothing
+    /// from what the objects after it may use. A small one takes what its effect makes.
+    #[test]
+    fn a_group_too_large_to_compare_leaves_the_limit_to_other_objects() {
+        let doc = Document::new(200.0, 100.0);
+        let mut w = Writer::new(&doc, Affine::IDENTITY, (0.0, 0.0));
+        let group = |id: u64, count: usize| {
+            let square = craft_geom::shapes::rectangle(Rect::new(10.0, 10.0, 50.0, 40.0));
+            let black = Paint::solid(vectorcraft_color::Color::BLACK);
+            let square = Arc::new(Node::path(NodeId(1), square, Appearance::basic(black, Paint::None, 0.0)));
+            let mut group = Node::group(NodeId(id), vec![square; count]);
+            group.appearance.effects.push(Effect { id: "distort.puckerBloat".into(), params: serde_json::json!({"amount": 20.0}), visible: true });
+            group
+        };
+        let full = w.work_left().anchors();
+        // Each square is an object of four segments.
+        assert!(!w.outline_fits(&group(2, crate::import::MAX_OUTLINE_LINES / 5 + 1)));
+        assert_eq!(w.work_left().anchors(), full, "the large group takes nothing");
+        assert!(w.outline_fits(&group(3, 2)));
+        assert!(w.work_left().anchors() < full, "the small one takes what its effect makes");
+    }
+
+    /// A definition taken back out gives back what the copies of a Transform in it took of the
+    /// reader's checks.
+    #[test]
+    fn a_definition_taken_back_out_gives_back_its_copy_checks() {
+        let doc = Document::new(200.0, 100.0);
+        let mut w = Writer::new(&doc, Affine::IDENTITY, (0.0, 0.0));
+        let effect = Effect { id: "distort.transform".into(), params: serde_json::json!({"copies": 2, "moveH": 10.0}), visible: true };
+        let black = Paint::solid(vectorcraft_color::Color::BLACK);
+        let appearance = Appearance { effects: vec![effect], ..Appearance::basic(black, Paint::None, 0.0) };
+        let square = craft_geom::shapes::rectangle(Rect::new(10.0, 10.0, 50.0, 40.0));
+        let copied = Node::path(NodeId(1), square, appearance);
+        let full = w.copies_left;
+        let mark = w.definitions_mark();
+        let definition = w.charges();
+        w.copies_left = w.copies_left.after_written(&copied).expect("its copies fit");
+        w.keep_since(definition);
+        assert_ne!(w.copies_left, full, "the definition takes a check");
+        w.definitions_rollback(mark);
+        assert_eq!(w.copies_left, full, "and gives it back");
+    }
+
     /// Type is compared with its strokes as the file holds them: their widths, miter limits and dashes to
     /// four decimals.
     #[test]
@@ -5897,6 +6127,18 @@ mod tests {
             assert_eq!(w.checks_left, after, "{left} left, at {x}");
             assert_eq!(w.warnings.iter().any(|s| s == WARPED_IMAGES), left == 0, "{left} left, at {x}: {:?}", w.warnings);
         }
+        // With no room left for what its Transform makes it has no style, with a warning, and the
+        // comparison refused takes a check.
+        let mut w = Writer::new(&doc, kurbo::Affine::IDENTITY, (0.0, 0.0));
+        (w.checks_left, w.effect_work) = (2, vectorcraft_effects::EffectWork::new(0, 0));
+        assert!(w.object_style(&at(70.0), &orig).is_none());
+        assert_eq!(w.checks_left, 1);
+        assert!(w.warnings.iter().any(|s| s == WARPED_IMAGES), "{:?}", w.warnings);
+        // What the comparison makes is taken from what the file has left.
+        let before = vectorcraft_effects::EffectWork::new(100_000, 400_000);
+        w.effect_work = before;
+        assert!(w.object_style(&at(70.0), &orig).is_some());
+        assert!(w.effect_work.anchors() < before.anchors(), "{:?}", w.effect_work);
         // The Transforms would store 20,100 glows: there is no comparison, and no check is taken.
         let glow = vectorcraft_effects::new_effect("stylize.outerGlow", &serde_json::json!({"radius": 3.0})).unwrap();
         let moved = vectorcraft_effects::new_effect("distort.transform", &serde_json::json!({"moveH": 1.0})).unwrap();
@@ -5906,6 +6148,17 @@ mod tests {
         w.checks_left = 1;
         assert!(w.object_style(&at(220.0), &orig).is_none());
         assert_eq!(w.checks_left, 1);
+        // Nor is a check kept from type with a Warp for such an image, on the layers or in a symbol. One
+        // is for each image with fewer Transforms.
+        let all = crate::import::ENVELOPE_CHECKS;
+        for (kept, transforms) in [(0, 200), (2, 3)] {
+            orig.appearance.effects.truncate(1 + transforms);
+            let image = HashMap::from([(orig.id, Arc::new(orig.clone()))]);
+            let mut w = Writer::new(&doc, kurbo::Affine::IDENTITY, (0.0, 0.0));
+            w.symbol_styled.insert("Held".into(), image.clone());
+            w.styled = image;
+            assert_eq!(w.warped_type_save().room(), all - kept, "{transforms} Transforms");
+        }
     }
 
     #[test]

@@ -1360,8 +1360,8 @@ impl Reader<'_> {
 /// [`super::CopyChecks`], [`super::super::brush::ChecksLeft`],
 /// [`super::super::brush::MAX_LOOK_COMPARISONS`], [`super::member_looks::MAX_WORK`],
 /// [`super::member_looks::MAX_PAINT_WORK`],
-/// [`super::containers::MAX_TYPE_CUT_WORK`]), which are the layers' reader's. It reads no placed PDF
-/// in a symbol.
+/// [`super::containers::MAX_TYPE_CUT_WORK`]), which are the layers' reader's, and works out no geometry
+/// effect for one. It reads no placed PDF in a symbol.
 fn reader_aside(data: &[u8]) -> Reader<'_> {
     let mut r = Reader::new(data);
     r.make_no_checks();

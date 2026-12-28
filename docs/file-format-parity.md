@@ -278,8 +278,8 @@ private editing data. VectorCraft:
   link, opacity mask, color and transparency: its drawn look is the image without them. So does one with
   Transform effects, copies included, and Warps, one or several in any order, alone or with those: its drawn look is the
   moved images or the bent pieces without them, and both saving and opening keep the effects only where the image draws
-  with them as that look, with the last copy showing, within 256 checks for one file: an envelope, a path or a type object with
-  a Warp and an image with Transforms alone take one, and an image with a Warp takes one for each image drawn under each Warp and Transform (one
+  with them as that look, with the last copy showing, within 256 checks for one file: an envelope, a path with a Warp or an
+  effect on a fill or stroke, a type object with a Warp and an image with Transforms alone take one, and an image with a Warp takes one for each image drawn under each Warp and Transform (one
   in all for a single Warp), 32 at most. The image's opacity mask is neither bent nor moved. A random Transform is applied
   to the drawn art. A Gaussian Blur may be listed before Transforms that scale the width and the height by the same
   percentage or have Transform Objects off. Gaussian Blur, shadows, glows, and Feather are kept in their listed order.
@@ -492,8 +492,9 @@ private editing data. VectorCraft:
   or more than six lengths, beside a brushed stroke, shadow, glow, feather or Warp, in version 14 data, past 256 objects
   with such dashes, paths among them, or after 512 of them were compared with their outlines,
   Warps saved without the map version that new Warps have, Warps beside effects the drawn look is written without (shadows, glows, feathers and
-  blurs) or beside a Calligraphic brush that varies at random, Warps the reader would open as their drawn look (type drawn unlike it, past the 256 envelopes, images with a Warp or a Transform, paths and
-  type objects with a Warp it compares, or past 2,048 comparisons with artboards), gradients on strokes in version 14 and 15 data, and gradients that are freeform or
+  blurs) or beside a Calligraphic brush that varies at random, Warps the reader would open as their drawn look (type drawn unlike it, past the 256 envelopes, images with a Warp or a Transform,
+  type objects with a Warp and paths with a Warp or an effect on a fill or stroke it compares, past 2,048 comparisons with artboards, or past the 8,000,000 anchors
+  or 32,000,000 lines that the effects may make for these comparisons in a save), gradients on strokes in version 14 and 15 data, and gradients that are freeform or
   contour gradients, have no stops, more than 256 stops or no length, repeat, reflect, run along or across a stroke, paint
   a stroke and another fill or stroke or a stroke beside a Warp, lie at more than one place, are moved by an effect or are hidden and placed by hand
   among them) or that has attributes the text document leaves out (lists and a painted
@@ -527,8 +528,12 @@ private editing data. VectorCraft:
   effects of their own, filled by the non-zero or the even-odd rule and with no Warp, Distort & Transform or Blur effect on the object. A
   stack with a gradient fill also needs an outline that the object's effects don't leave empty, and room in the file's
   4,000,000 objects for its drawn look, its outline and its opacity mask. A path or
-  compound path with Warps on its fills and strokes, on the object or both, 32 at most, keeps them in an art style too, with
-  solid colors and one gradient fill that no Warp moves, where it draws as its drawn look. A path or compound
+  compound path with Warps on the object, or with Warps and other geometry effects on its fills and strokes, 32 in all at most,
+  keeps them in an art style too, with solid colors and one gradient fill that no effect moves, where it draws as its drawn
+  look. The geometry effects are Offset Path, Outline Object, Outline Stroke at the stroke's width, Round Corners,
+  Scribble with seed 0, Convert to Shape but an ellipse sized from the object, Pucker & Bloat, Twist, Zig Zag,
+  Transform without copies or Random and Free Distort to a parallelogram; a path with another form
+  of one of these, or with Roughen or Tweak, on a fill or stroke is written as its drawn look, with a warning. A path or compound
   path keeps a stroke of dashes aligned to corners and path ends (`BSDashAdj`), alone or in such a stack, with its
   variable-width profile, in an art style of the same kind. VectorCraft opens it with that stroke only where it draws
   as its drawn look, for up to 256 paths and type objects in all in a file; the save makes the same comparison and
@@ -634,7 +639,8 @@ private editing data. VectorCraft:
   object doesn't come in as one text object. A path or compound path with Warps on the object, or with Warps
   or other effects that reshape its fills and strokes, is compared the same way, within the same limit: it opens with
   them live, or as the saved art. The effects are Offset Path, Outline Object, Outline Stroke, Round Corners, Scribble,
-  Pucker & Bloat, Twist, Zig Zag, Transform and Free Distort to a parallelogram, 32 in all with the Warps. Where a
+  Convert to Shape (no ellipse sized from the object), Pucker & Bloat, Twist, Zig Zag, Transform and Free Distort to a
+  parallelogram, 32 in all with the Warps. Where a
   fill's or stroke's Transform makes copies, it has only Offset Path and Transforms, and the saved art must hold every
   copy. With a pattern, a brush, a gradient on a stroke, a freeform gradient or a centered variable width on any fill or
   stroke, the path opens as the saved art. Warped type
@@ -786,7 +792,7 @@ private editing data. VectorCraft:
   Other graphs (pie graphs
   with percentages or pies on one center, graphs with a part moved, restacked, locked, given a paragraph style or painted
   otherwise, or with a design turned in the legend, a series whose marks differ in caps, joins, miter limit, dashes or
-  overprint, records of later versions) come in
+  overprint or have an effect, records of later versions) come in
   as plain groups, paths and type, with a note. Saving a graph to
   `.ai`, in either form, writes these records around its art when the reader above reads them back as the same graph,
   so the file opens again with its data and settings; any other graph is written as its art, with a warning. The records

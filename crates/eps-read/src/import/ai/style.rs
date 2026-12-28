@@ -222,7 +222,8 @@ pub fn pathfinder_removes_unpainted(id: &str) -> bool {
 pub(super) struct ArtStyle {
     /// Full ink definitions supplied by its paint operators.
     pub named: Vec<paint::Named>,
-    /// The style reads as [`Self::items`] and [`Self::effects`].
+    /// The style reads as [`Self::items`] and [`Self::effects`]: false for one with Convert to Shape on
+    /// a fill or stroke, which only paths and compound paths read ([`Self::path_warp`]).
     pub plain: bool,
     /// It is one fill and one stroke at most, none of them [`Self::uneven`], in solid colours or, for the fill, the object's own gradient, with
     /// no transparency or effects of their own, and only Drop Shadow, Inner Glow, Outer Glow,
@@ -254,7 +255,8 @@ pub(super) struct ArtStyle {
     /// effects [`row_takes`] names; the object has only Warps and the effects any object takes that
     /// don't move the outline, a blur only where it draws in the file's order ([`blur_in_order`]). It is
     /// what a path or compound path is read with when these effects draw as its drawn look and each
-    /// gradient is placed as that look has it (`read::ops`' `styled`).
+    /// gradient is placed as that look has it (`read::ops`' `styled`). With Convert to Shape on a fill or
+    /// stroke it is not [`Self::plain`], and no other object is read with it.
     pub path_warp: bool,
     /// It is one or several Warps and Transforms (with copies too), in any order, on the whole object,
     /// alone or with [`RASTER_EFFECTS`] in an order VectorCraft draws a blur in ([`blur_in_order`]), over
@@ -2351,6 +2353,9 @@ fn art_stroke(f: &Filter) -> Option<StyleItem> {
 struct Builder<'a> {
     filters: &'a [Filter],
     plain: bool,
+    /// A fill or stroke has Convert to Shape, which only a path or compound path is read with
+    /// ([`path_row_takes`]).
+    shaped: bool,
 }
 
 impl Builder<'_> {
@@ -2423,10 +2428,14 @@ impl Builder<'_> {
                         (look.blend, look.opacity) = (super::read::blend_mode(mode), opacity);
                     }
                 }
-                // Convert to Shape on one fill or stroke isn't read yet: what it draws there is
-                // the drawn look's. A fill's or stroke's own Pathfinder effect isn't read either.
+                // A fill's or stroke's own Pathfinder effect isn't read: what it draws there is the
+                // drawn look's. So is what Convert to Shape draws there on anything but a path or
+                // compound path.
                 _ => match effect(c, under) {
-                    Some(e) if !e.id.starts_with("convertToShape.") && !is_pathfinder(&e.id) => look.effects.push(e),
+                    Some(e) if !is_pathfinder(&e.id) => {
+                        self.shaped |= e.id.starts_with("convertToShape.");
+                        look.effects.push(e);
+                    }
                     _ => self.plain = false,
                 },
             }
@@ -2497,14 +2506,23 @@ fn any_object_takes(e: &Effect) -> bool {
 }
 
 /// Is effect `id` with parameters `params`, on one fill or stroke, one a path or compound path is read
-/// with beside any other such effect ([`ArtStyle::path_warp`])? A Warp, Round Corners, Offset Path,
-/// Outline Object, Outline Stroke, Pucker & Bloat, Twist and Zig Zag are, but no Outline Stroke with a
-/// width of its own, which the file doesn't hold. So are Scribble at seed 0 (the file holds no seed),
-/// Transform without copies or Random, and Free Distort when its corners make a parallelogram. The
-/// object still has to draw as its drawn look (`read::ops`' `styled`).
-fn path_row_takes(id: &str, params: &serde_json::Value) -> bool {
+/// with beside any other such effect ([`ArtStyle::path_warp`])? A Warp, Round Corners, Convert to
+/// Shape, Offset Path, Outline Object, Outline Stroke, Pucker & Bloat, Twist and Zig Zag are, but no
+/// Ellipse sized from the object ([`shape_effect`]) and no Outline Stroke with a width of its own,
+/// which the file doesn't hold. So are Scribble at seed 0 (the file holds no seed), Transform without
+/// copies or Random, and Free Distort when its corners make a parallelogram. The object still has to
+/// draw as its drawn look (`read::ops`' `styled`).
+pub fn path_row_takes(id: &str, params: &serde_json::Value) -> bool {
     match id {
-        "stylize.roundCorners" | "path.offsetPath" | "path.outlineObject" | "distort.puckerBloat" | "distort.twist" | "distort.zigZag" => true,
+        "stylize.roundCorners"
+        | "convertToShape.rectangle"
+        | "convertToShape.roundedRectangle"
+        | "path.offsetPath"
+        | "path.outlineObject"
+        | "distort.puckerBloat"
+        | "distort.twist"
+        | "distort.zigZag" => true,
+        "convertToShape.ellipse" => params["relative"].as_bool() == Some(false),
         "path.outlineStroke" => params["width"].is_null(),
         "stylize.scribble" => params["seed"].as_f64().unwrap_or(0.0) == 0.0,
         "distort.transform" => params["copies"].as_f64() == Some(0.0) && params["random"].as_bool() != Some(true),
@@ -2634,7 +2652,7 @@ fn style_of(filters: &[Filter], own: bool, leave_out: bool) -> (ArtStyle, bool) 
         ..ArtStyle::default()
     };
     let Some(root) = filters.iter().position(|f| f.parent.is_none()) else { return (st, false) };
-    let mut b = Builder { filters, plain: true };
+    let mut b = Builder { filters, plain: true, shaped: false };
     let chained = filters[root].compound && filters[root].name == CHAIN;
     let top = if filters[root].compound { b.children(root) } else { vec![root] };
     let mut past_stack = false;
@@ -2686,7 +2704,7 @@ fn style_of(filters: &[Filter], own: bool, leave_out: bool) -> (ArtStyle, bool) 
     if st.default_inner_glow && st.items.iter().any(|i| matches!(i, StyleItem::Stroke { paint, .. } if !paint.is_none())) {
         b.plain = false;
     }
-    st.plain = b.plain;
+    st.plain = b.plain && !b.shaped;
     let bas_relief = bas_relief_read(filters);
     let count = |stroke: bool| st.items.iter().filter(|i| matches!(i, StyleItem::Stroke { .. }) == stroke).count();
     // What a blur's pixels measure in a document at another scale than 1 isn't known. A blur that is
@@ -2732,7 +2750,7 @@ fn style_of(filters: &[Filter], own: bool, leave_out: bool) -> (ArtStyle, bool) 
         && st.looks.iter().all(|l| l.effects.is_empty());
     let warp = |e: &&Effect| e.id.starts_with("warp.");
     let counted = st.effects.iter().filter(warp).count() + st.looks.iter().map(|l| l.effects.len()).sum::<usize>();
-    st.path_warp = st.plain
+    st.path_warp = b.plain
         && blur_as_drawn
         && (1..=MAX_PATH_WARPS).contains(&counted)
         && !st.centered

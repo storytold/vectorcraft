@@ -15,9 +15,10 @@ use super::{
     obj, paint,
 };
 use crate::ai_ops::keep_read_flat;
-use crate::import::ai::envelope::{Shared, WeighedStroke, aligns_dashes, show_members};
+use crate::import::ai::envelope::{Shared, Spent, WeighedStroke, aligns_dashes, show_members};
 use craft_geom::{PathData, Vec2};
 use vectorcraft_doc::{ArrowAlign, Arrowhead, Effect};
+use vectorcraft_effects::EffectWork;
 
 #[cfg(test)]
 thread_local! {
@@ -1201,7 +1202,7 @@ impl<'a> Reader<'a> {
             if let Some(ap) = appearance.as_mut().filter(|_| !self.in_brush_art && self.move_checks > 0) {
                 measure_with_strokes(object, ap, look, if hidden { &none } else { &self.hidden_ids }, &mut self.look_pairs);
             }
-            let checks = (&mut self.move_checks, &mut self.copy_checks);
+            let checks = (&mut self.move_checks, &mut self.copy_checks, &mut self.envelope_spent.work);
             appearance = appearance
                 .filter(|ap| !self.in_brush_art && moved_as_look(object, ap, (look, hidden), centered, (ids, states), (layer, &shared), checks));
             if appearance.is_none() {
@@ -1220,7 +1221,7 @@ impl<'a> Reader<'a> {
             put_back.as_ref().is_none_or(|p| {
                 !unread_around
                     && take_checks(object, ap, false, &mut self.dash_checks, &mut self.copy_checks)
-                    && put_back_alike(p, ap, look, ids, states, hidden, (self.doc.alloc_id(), self.styles_ppi))
+                    && put_back_alike(p, ap, look, ids, states, hidden, (self.doc.alloc_id(), self.styles_ppi, &mut self.envelope_spent.work))
             })
         });
         // So is a group whose own fills and strokes paint what is checked ([`Outline::Checked`]), such
@@ -1241,8 +1242,9 @@ impl<'a> Reader<'a> {
             }
             let layer = self.doc.alloc_id();
             let shared = Shared { patterns: &self.doc.patterns, images: &self.doc.images, brushes: &[], ppi: self.styles_ppi };
-            let looks = &mut self.member_looks;
-            let mut alike = |group: &Node| looks.can_compare(group, look) && painted_alike(group, ap, look, ids, states, hidden, layer, &shared);
+            let (looks, work) = (&mut self.member_looks, &mut self.envelope_spent.work);
+            let mut alike =
+                |group: &Node| looks.can_compare(group, look) && painted_alike(group, ap, look, ids, states, hidden, (layer, &shared), work);
             let mut drawn = group.clone();
             alike(&group) && (!draw_envelopes(&mut drawn, &self.envelopes_drawn) || alike(&drawn))
         });
@@ -1255,9 +1257,9 @@ impl<'a> Reader<'a> {
         // mask, so an image whose own alpha channel became one keeps its look with them. A path or
         // compound path with a Warp that shows, or with an effect that shows and reshapes a fill or stroke,
         // is compared the same way, with all its effects and without its opacity mask, and takes one check
-        // however many of them it has, and one of [`crate::import::ai::CopyChecks`] when a Transform of a
-        // fill or stroke makes copies, all of which the look has to hold ([`holds_row_copies`]). Dashes
-        // aligned to corners on it take no check of their own.
+        // however many of them it has, one of those for dashes too when it shows aligned dashes, and one of
+        // [`crate::import::ai::CopyChecks`] when a Transform of a fill or stroke makes copies, all of which
+        // the look has to hold ([`holds_row_copies`]).
         // A stroke with dashes aligned to corners and path ends, whose fitting is VectorCraft's own, is
         // compared with its drawn look too, within checks of its own
         // ([`crate::import::ai::MAX_DASH_CHECKS`]) and without weighing the page: outside opacity
@@ -1292,11 +1294,15 @@ impl<'a> Reader<'a> {
                     measure_with_strokes(object, &mut ap, look, if hidden { &none } else { &self.hidden_ids }, &mut self.look_pairs);
                 }
                 let compared = compared_art(object, &ap, look, self.alpha_masked.contains(&object.id));
-                let compared = compared.filter(|(_, needed)| self.envelope_checks >= *needed);
+                let fitted = shows_aligned_dashes(&ap);
+                let compared = compared.filter(|(_, needed)| self.envelope_checks >= *needed && (!fitted || self.dash_checks > 0));
                 let compared = compared.filter(|_| !crate::import::ai::envelope::copies_rows(&ap) || self.copy_checks.take(object, &ap));
                 let compared = compared.filter(|_| holds_row_copies(object, &ap, (look, hidden), (ids, states)));
                 let alike = compared.is_some_and(|(bare, needed)| {
                     self.envelope_checks -= needed;
+                    if fitted {
+                        take_dash_check(&mut self.dash_checks);
+                    }
                     let layer = self.doc.alloc_id();
                     let shared = Shared { patterns: &self.doc.patterns, images: &self.doc.images, brushes: &[], ppi: self.styles_ppi };
                     let shown = !hidden && !in_mask && object.visible && look.visible;
@@ -1314,15 +1320,18 @@ impl<'a> Reader<'a> {
                 let alike = checked && {
                     let layer = self.doc.alloc_id();
                     let shared = Shared { patterns: &self.doc.patterns, images: &self.doc.images, brushes: &[], ppi: self.styles_ppi };
-                    let mut spent = crate::import::ai::envelope::Spent::default();
-                    look_alike(object, &ap, look, varied.as_ref(), ids, states, hidden, layer, &shared, &[], &mut spent)
+                    let mut spent = Spent::with_work(self.envelope_spent.work);
+                    let alike = look_alike(object, &ap, look, varied.as_ref(), ids, states, hidden, layer, &shared, &[], &mut spent);
+                    self.envelope_spent.work = spent.work;
+                    alike
                 };
                 alike.then_some(ap)
             }
             Some(ap) if brushes_apart(object, &ap, |name| paints.brush(name), &self.brushes_kept.art) => {
                 let layer = self.doc.alloc_id();
                 let shared = Shared { patterns: &self.doc.patterns, images: &self.doc.images, brushes: &[], ppi: self.styles_ppi };
-                let alike = brushed_as_look((object, look, hidden), &ap, &paints, (ids, states), (layer, &shared), &mut self.brush_checks);
+                let left = (&mut self.brush_checks, &mut self.envelope_spent.work);
+                let alike = brushed_as_look((object, look, hidden), &ap, &paints, (ids, states), (layer, &shared), left);
                 alike.then_some(ap)
             }
             other => other,
@@ -2248,7 +2257,7 @@ fn item_shows(item: &AppearanceItem) -> bool {
 /// however short they are: past its ends, a ramp paints everything on either side of it.
 fn same_place(a: &vectorcraft_color::gradient::GradientPaint, b: &vectorcraft_color::gradient::GradientPaint) -> bool {
     let radial = a.gradient.kind != vectorcraft_color::gradient::GradientKind::Linear;
-    let (Some(a), Some(b)) = (a.geom, b.geom) else { return a.geom.is_none() && b.geom.is_none() };
+    let (Some(a), Some(b)) = (a.geom, b.geom) else { return a.geom.is_none() && b.geom.is_none() && a.angle == b.angle };
     let within = 1e-2 + 1e-4 * a.length().max(b.length());
     let near = |p: craft_geom::Point, q: craft_geom::Point| (p - q).hypot() <= within;
     let focal = match (a.focal, b.focal) {
@@ -2732,7 +2741,7 @@ fn paints_gradient(st: &crate::import::ai::style::ArtStyle) -> bool {
 /// `plain` (both from [`to_compare`])? Checking it spends one of `checks` for the object and one for
 /// each of its [`moved_members`]. With too few left, or with art the comparison can't draw
 /// ([`drawn_whole`]), it doesn't. The differences of an object with a centered width array are weighed
-/// against its stroke `varied`.
+/// against its stroke `varied`. What geometry effects make is taken from what `spent` has left.
 fn moved_alike(
     live: &Node,
     plain: &Node,
@@ -2740,6 +2749,7 @@ fn moved_alike(
     layer: NodeId,
     shared: &crate::import::ai::envelope::Shared<'_>,
     checks: &mut usize,
+    spent: &mut Spent,
 ) -> bool {
     // Spent first: looking through the art a comparison can't draw takes time too.
     let Some(left) = checks.checked_sub(1) else { return false };
@@ -2751,7 +2761,7 @@ fn moved_alike(
     let mut members = Members::of(live, left);
     let Some(left) = checks.checked_sub(members.len()) else { return false };
     *checks = left;
-    crate::import::ai::envelope::moved_alike(live, plain, (members.len(), &mut |i| members.alone(i)), varied, layer, shared)
+    crate::import::ai::envelope::moved_alike(live, plain, (members.len(), &mut |i| members.alone(i)), varied, layer, shared, spent)
 }
 
 /// The objects read from `%_` lines, and the type among them that is kept.
@@ -2764,8 +2774,8 @@ type LookStates<'a> = (&'a HashMap<NodeId, bool>, &'a HashSet<NodeId>);
 /// `look`, its drawn look, as [`look_alike`] takes both (the look `hidden` when it is on `%_` lines
 /// itself, `ids` and `states` as there), on a layer id no other node has? It takes `moves`
 /// ([`moved_alike`]), and with a Transform that makes copies, which also have to be seen in the look,
-/// one of `copies`. `centered`: does it have a stroke with one centered width array, which the
-/// differences are weighed against?
+/// one of `copies`. What geometry effects make for it is taken from `work`. `centered`: does it have a
+/// stroke with one centered width array, which the differences are weighed against?
 fn moved_as_look(
     object: &Node,
     appearance: &Appearance,
@@ -2773,7 +2783,7 @@ fn moved_as_look(
     centered: bool,
     (ids, states): (LookIds<'_>, LookStates<'_>),
     (layer, shared): (NodeId, &crate::import::ai::envelope::Shared<'_>),
-    (moves, copies): (&mut usize, &mut crate::import::ai::CopyChecks),
+    (moves, copies, work): (&mut usize, &mut crate::import::ai::CopyChecks, &mut EffectWork),
 ) -> bool {
     let varied = centered.then(|| varied_stroke(object, appearance)).flatten();
     let copied = makes_copies(object, appearance);
@@ -2781,9 +2791,11 @@ fn moved_as_look(
         return false;
     }
     let (live, plain) = to_compare(object, appearance, look, ids, states, hidden);
-    let mut spent = crate::import::ai::envelope::Spent::default();
-    moved_alike(&live, &plain, varied.as_ref(), layer, shared, moves)
-        && (!copied || look_alike(object, appearance, look, varied.as_ref(), ids, states, hidden, layer, shared, &[], &mut spent))
+    let mut spent = Spent::with_work(*work);
+    let alike = moved_alike(&live, &plain, varied.as_ref(), layer, shared, moves, &mut spent)
+        && (!copied || look_alike(object, appearance, look, varied.as_ref(), ids, states, hidden, layer, shared, &[], &mut spent));
+    *work = spent.work;
+    alike
 }
 
 /// Is `object` a path or compound path to which `appearance` gives a Warp that shows, or an effect that
@@ -2967,8 +2979,8 @@ fn image_shapes(object: &Node, st: &crate::import::ai::style::ArtStyle) -> bool 
     matches!(object.kind, NodeKind::Image(_)) && st.image_shape
 }
 
-/// Does `object` with `appearance` (an image's Warp or Transforms, a path's Warps, a stroke with dashes aligned to
-/// corners or one centered width array, a Transform that makes copies, the effects of a group with
+/// Does `object` with `appearance` (an image's Warp or Transforms, a path's Warps or the effects on its
+/// fills and strokes, a stroke with dashes aligned to corners or one centered width array, a Transform that makes copies, the effects of a group with
 /// drawn looks put back in it, the fills and strokes of a group with a live blend, a live envelope or
 /// an opacity mask in it, or the shadows, glows, feathers and blurs around the pieces a brush draws,
 /// [`crate::import::ai::brush::as_drawn`]) draw as `look`, its drawn look, compared over all that it
@@ -2999,7 +3011,7 @@ pub(super) fn look_alike(
     let (mut live, plain) = to_compare(object, appearance, look, ids, states, hidden);
     let mut alike = |live: &Node, varied: Option<&WeighedStroke>| match crate::import::ai::transform_copies(appearance) {
         0 => crate::import::ai::envelope::warped_alike(live, &plain, varied, layer, shared, pages, spent),
-        copies => crate::import::ai::envelope::copied_alike(live, &plain, copies, varied, layer, shared),
+        copies => crate::import::ai::envelope::copied_alike(live, &plain, copies, varied, layer, shared, spent),
     };
     if alike(&live, varied) {
         return true;
@@ -3078,11 +3090,16 @@ pub(super) fn take_checks(
         return false;
     }
     if stroked {
-        *dash_checks -= 1;
-        #[cfg(any(test, feature = "work-count"))]
-        crate::import::ai::DASH_CHECKS_MADE.set(crate::import::ai::DASH_CHECKS_MADE.get() + 1);
+        take_dash_check(dash_checks);
     }
     true
+}
+
+/// Take one of the `dash_checks` left.
+fn take_dash_check(dash_checks: &mut usize) {
+    *dash_checks = dash_checks.saturating_sub(1);
+    #[cfg(any(test, feature = "work-count"))]
+    crate::import::ai::DASH_CHECKS_MADE.set(crate::import::ai::DASH_CHECKS_MADE.get() + 1);
 }
 
 /// Group `object` with the drawn looks of members read live back in their places, when style `st`
@@ -3124,7 +3141,8 @@ fn moves_of(st: &crate::import::ai::style::ArtStyle) -> Moves {
 }
 
 /// [`look_alike`] for a group with drawn looks put back in it, which paints with solid colors only.
-/// A hidden one is compared with every object in it shown, as its drawn look is.
+/// A hidden one is compared with every object in it shown, as its drawn look is. What geometry effects
+/// make for the comparison is taken from `work`.
 fn put_back_alike(
     put_back: &PutBack,
     appearance: &Appearance,
@@ -3132,10 +3150,10 @@ fn put_back_alike(
     copies: (&HashSet<NodeId>, &HashSet<NodeId>),
     states: (&HashMap<NodeId, bool>, &HashSet<NodeId>),
     hidden: bool,
-    (layer, ppi): (NodeId, f64),
+    (layer, ppi, work): (NodeId, f64, &mut EffectWork),
 ) -> bool {
     let shared = Shared { patterns: &[], images: &Default::default(), brushes: &[], ppi };
-    let mut spent = crate::import::ai::envelope::Spent::default();
+    let mut spent = Spent::with_work(*work);
     let weighed = put_back.weighed(appearance, !look.visible);
     let (mut group, mut look) = (put_back.group.clone(), look.clone());
     if !look.visible {
@@ -3147,7 +3165,16 @@ fn put_back_alike(
         hide_copies(&mut look, &group, &appearance.effects, states.0, states.1);
         show_members(&mut group);
     }
-    look_alike(&group, appearance, &look, weighed.as_ref(), copies, states, hidden, layer, &shared, &[], &mut spent)
+    let alike = look_alike(&group, appearance, &look, weighed.as_ref(), copies, states, hidden, layer, &shared, &[], &mut spent);
+    *work = spent.work;
+    alike
+}
+
+/// Does `appearance` show a stroke with dashes aligned to corners and path ends? Dashes that are hidden
+/// or fully transparent show nothing to compare.
+fn shows_aligned_dashes(appearance: &Appearance) -> bool {
+    let fitted = |s: &StrokeLayer| !s.paint.is_none() && s.dash.as_ref().is_some_and(|d| d.align_corners && d.is_dashed());
+    appearance.items.iter().any(|i| i.visible() && i.opacity() > 0.0 && matches!(i, AppearanceItem::Stroke(s) if fitted(s)))
 }
 
 /// Does `appearance`, on `object`, stroke with a brush at settings of the stroke's own, at a width that
@@ -3173,14 +3200,16 @@ fn draws_image(n: &Node, drawn: &dyn Fn(&Node) -> bool) -> bool {
 /// Does `object` with `appearance`, whose stroke has a brush that is checked ([`brushes_apart`]), draw as
 /// `look`, its drawn look, with the pieces the brush draws ([`drawn_with_brushes`]), on a layer id no
 /// other node has? The look is `hidden` when it is on `%_` lines itself, with `ids` and `states` as
-/// [`look_alike`] takes them.
+/// [`look_alike`] takes them. What the effects make of the outline that the brush draws along, and what
+/// the brush draws, are taken from `left`; what other geometry effects make for the comparison, those in
+/// pattern tiles and in the look, is taken from `work`.
 fn brushed_as_look(
     (object, look, hidden): (&Node, &Node, bool),
     appearance: &Appearance,
     paints: &StylePaints<'_>,
     (ids, states): (LookIds<'_>, LookStates<'_>),
     (layer, shared): (NodeId, &Shared<'_>),
-    left: &mut super::super::brush::ChecksLeft,
+    (left, work): (&mut super::super::brush::ChecksLeft, &mut EffectWork),
 ) -> bool {
     // The look is compared opaque, so its own opacity hides none of its images.
     let imaged = left.paths > 0
@@ -3208,8 +3237,10 @@ fn brushed_as_look(
     }
     let weighed = live.weighed();
     let group = &live.group;
-    let mut spent = crate::import::ai::envelope::Spent::default();
-    look_alike(group, &group.appearance, &look, weighed.as_ref(), ids, states, hidden, layer, shared, &[], &mut spent)
+    let mut spent = Spent::with_work(*work);
+    let alike = look_alike(group, &group.appearance, &look, weighed.as_ref(), ids, states, hidden, layer, shared, &[], &mut spent);
+    *work = spent.work;
+    alike
 }
 
 /// `object` as it draws with `appearance` ([`crate::import::ai::brush::as_drawn`], which takes `brush`
@@ -3312,7 +3343,8 @@ fn draw_envelopes(n: &mut Node, drawn: &[(NodeId, Node)]) -> bool {
 
 /// [`look_alike`] for `group` ([`group_as_shown`]) with its own fills and strokes in `appearance`. The
 /// differences are weighed against the pixels where those show, so a group keeps its drawn look when
-/// they paint nothing that can be seen.
+/// they paint nothing that can be seen. What geometry effects make for the comparison is taken from
+/// `work`.
 #[allow(clippy::too_many_arguments)]
 fn painted_alike(
     group: &Node,
@@ -3321,8 +3353,8 @@ fn painted_alike(
     copies: (&HashSet<NodeId>, &HashSet<NodeId>),
     states: (&HashMap<NodeId, bool>, &HashSet<NodeId>),
     hidden: bool,
-    layer: NodeId,
-    shared: &crate::import::ai::envelope::Shared<'_>,
+    (layer, shared): (NodeId, &Shared<'_>),
+    work: &mut EffectWork,
 ) -> bool {
     // The group with its own paint at `share` of its opacity, and the effects that reshape it.
     let painted = |share: f32| {
@@ -3342,8 +3374,10 @@ fn painted_alike(
     // An outline has no width to be told apart in the comparison.
     let paints = appearance.items.iter().any(|i| i.visible() && !i.paint().is_none());
     let weighed = paints.then(|| WeighedStroke { with: painted(0.5), without: painted(0.0), least: f64::INFINITY });
-    let mut spent = crate::import::ai::envelope::Spent::default();
-    look_alike(group, appearance, look, weighed.as_ref(), copies, states, hidden, layer, shared, &[], &mut spent)
+    let mut spent = Spent::with_work(*work);
+    let alike = look_alike(group, appearance, look, weighed.as_ref(), copies, states, hidden, layer, shared, &[], &mut spent);
+    *work = spent.work;
+    alike
 }
 
 /// Does [`look_alike`] show all that `n` draws, but for type with no opacity mask, which draws on
@@ -3915,7 +3949,9 @@ fn unmatched_stroke(
 }
 
 /// Is style `st` one that is read on an object like `object` ([`styled`])? `slot`: does the object stand
-/// for type? `stacked`: has it several fills or strokes that are read? `image_shape`: is it an image with
+/// for type? `stacked`: is it a path whose several fills and strokes, Warp or effects on fills and
+/// strokes are read, which no other object may read ([`crate::import::ai::style::ArtStyle::plain`])?
+/// `image_shape`: is it an image with
 /// effects that move its outline ([`image_shapes`])?
 fn takes_style(object: &Node, st: &crate::import::ai::style::ArtStyle, slot: bool, stacked: bool, image_shape: bool) -> bool {
     let bare = st.items.is_empty();
@@ -3932,7 +3968,7 @@ fn takes_style(object: &Node, st: &crate::import::ai::style::ArtStyle, slot: boo
     let glows_on_strokes = st.default_inner_glow
         && (matches!(object.kind, NodeKind::SymbolInstance { .. })
             || matches!(object.kind, NodeKind::Group { .. }) && object.drawn_children().any(|c| member_has_stroke(c, 1)));
-    st.plain && !stains && !unread && !on_members && !joins && !moves && !unplaced && !glows_on_strokes
+    (st.plain || stacked) && !stains && !unread && !on_members && !joins && !moves && !unplaced && !glows_on_strokes
 }
 
 /// Is the art of this object unknown until symbols or text are resolved?
@@ -4031,8 +4067,9 @@ fn styled(
     use crate::import::ai::style::StyleItem;
     // A text object's slot (an empty group standing for it) takes the style as the type will.
     let slot = slot_of(object.name.as_deref()).is_some();
-    // Several fills and strokes, a shadow, glow, feather or blur on one of them, or a Warp, on a path or a
-    // compound path. The caller checks one with a Warp that shows against its drawn look ([`look_alike`]).
+    // Several fills and strokes, a Warp or an effect on a fill or stroke, on a path or a compound path.
+    // The caller checks one whose Warp shows, or an effect that reshapes a fill or stroke, against its
+    // drawn look ([`look_alike`]).
     let stacked = !slot && !st.simple && (st.stacked || st.path_warp) && matches!(object.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
     // Warps and Transforms on an image, checked against its drawn look by the caller ([`look_alike`]).
     let image_shape = image_shapes(object, st);
@@ -4513,7 +4550,23 @@ const MAX_OUTLINE_PAIRS: usize = 4_000_000;
 
 /// Most flattened segments [`draws_look_outline`] makes for one object, over its own outlines (a
 /// group's members' included) and all its look's.
-const MAX_OUTLINE_LINES: usize = 100_000;
+pub const MAX_OUTLINE_LINES: usize = 100_000;
+
+/// Can the outlines of `object` keep within [`MAX_OUTLINE_LINES`]? Each path segment flattens to one
+/// line or more, so an object with more of them keeps its drawn look here, and so does one with groups
+/// nested too deeply. A save asks before it runs the object's effects.
+pub fn outlines_countable(object: &Node) -> bool {
+    /// Take `n`, the objects in it and their paths' segments from `left`: `false` once that runs
+    /// out, or for groups nested too deeply.
+    fn counted(n: &Node, left: &mut usize, depth: usize) -> bool {
+        let size = n.path_data().map_or(0, |p| p.subpaths.iter().map(|s| s.segment_count()).sum()).saturating_add(1);
+        let Some(rest) = left.checked_sub(size) else { return false };
+        *left = rest;
+        depth < MAX_DEPTH && n.children().into_iter().flatten().all(|c| counted(c, left, depth + 1))
+    }
+    let mut size_left = MAX_OUTLINE_LINES;
+    counted(object, &mut size_left, 0)
+}
 
 /// Most segments and objects counted and flattened segments made for all the objects of one import,
 /// definitions included ([`OutlineWork::lines`]): 16 objects' worth. An object that needs more than
@@ -5500,6 +5553,10 @@ fn named_gradient(name: &str, angle: f64, gradients: &HashMap<String, Gradient>)
 pub struct StyleRead {
     /// The style's appearance: its gradients are the object's own.
     pub appearance: Appearance,
+    /// Type and the Graphic Styles panel read it
+    /// ([`crate::import::ai::style::ArtStyle::plain`]). One that isn't is a path's or compound
+    /// path's alone ([`Self::path_warp`]).
+    pub plain: bool,
     /// An object other than type is read with it ([`crate::import::ai::style::ArtStyle::simple`]).
     pub simple: bool,
     /// A path or compound path can read this stack with its paints placed.
@@ -5590,6 +5647,9 @@ pub fn read_parsed_style(
 ) -> Option<StyleRead> {
     use crate::import::ai::style::StyleItem;
     let mut st = parsed.style.clone();
+    let plain = st.plain;
+    // `appearance_from_art_style` reads plain styles alone, and a path reads one that isn't.
+    st.plain |= st.path_warp;
     // Type's gradients of one name are one gradient at one place, which its writer checks.
     let several = !on_type && st.items.iter().filter(|i| matches!(i, StyleItem::Gradient { .. })).count() > 1;
     let mut names = HashSet::new();
@@ -5641,6 +5701,7 @@ pub fn read_parsed_style(
     }
     Some(StyleRead {
         appearance,
+        plain,
         simple: st.simple,
         stacked: st.stacked,
         image_shape: st.image_shape,
@@ -7592,7 +7653,8 @@ mod tests {
     /// A Free Distort that makes a group smaller leaves its strokes as wide, so a filled member takes
     /// a smaller share of what the group draws with the effect than without it. A patch on that
     /// member that is too large for its share with the effect, but not for the other, is a
-    /// difference. Alone, the member is drawn where it is among the others.
+    /// difference. Alone, the member is drawn where it is among the others. Each drawing made to find
+    /// that takes what the effects make from what is left.
     #[test]
     fn a_member_is_weighed_as_the_effect_draws_it() {
         use craft_geom::{Point, SubPath};
@@ -7618,10 +7680,23 @@ mod tests {
         let shared = crate::import::ai::envelope::Shared { patterns: &[], images: &std::collections::BTreeMap::new(), brushes: &[], ppi: 72.0 };
         let alike = |look: &Node| {
             let look = vectorcraft_effects::evaluate_container(None, look).expect("the group's look");
-            moved_alike(&live, &look, None, NodeId(999), &shared, &mut 2)
+            moved_alike(&live, &look, None, NodeId(999), &shared, &mut 2, &mut Spent::default())
         };
         assert!(alike(&live));
         assert!(!alike(&group(Some(rect(3, Rect::new(280.0, 20.0, 295.0, 35.0), solid(1.0, 0.0, 0.0))))));
+        // What its effects make counts for each of three drawings: with the look, and twice more to find
+        // the member that inks the least. With an anchor less left than that, it doesn't draw alike.
+        let look = vectorcraft_effects::evaluate_container(None, &live).expect("the group's look");
+        let mut plenty = EffectWork::new(1_000_000, 1_000_000);
+        let one = [&live, &look].map(|n| plenty.work_out(n).unwrap().anchors()).iter().sum::<usize>();
+        assert!(one > 0);
+        let left = |anchors: usize| {
+            let mut spent = Spent::with_work(EffectWork::new(anchors, 1_000_000));
+            let alike = moved_alike(&live, &look, None, NodeId(999), &shared, &mut 2, &mut spent);
+            (alike, spent.refused, spent.work.anchors())
+        };
+        assert_eq!(left(3 * one), (true, false, 0));
+        assert_eq!(left(3 * one - 1), (false, true, one - 1));
 
         let mut members = Members::of(&live, 1);
         assert_eq!(members.len(), 1);
