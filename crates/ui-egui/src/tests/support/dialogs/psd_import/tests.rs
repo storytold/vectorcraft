@@ -19,7 +19,7 @@ pub(in crate::dialogs) fn layered() -> Vec<u8> {
 
 /// `psd` with a slices resource (1050, version 6) holding one user slice over its top-left
 /// 10 × 10 px, named "cell".
-fn sliced(psd: &[u8]) -> Vec<u8> {
+pub(in crate::dialogs) fn sliced(psd: &[u8]) -> Vec<u8> {
     let ustr = |s: &str| -> Vec<u8> {
         let units: Vec<u16> = s.encode_utf16().collect();
         let mut b = (units.len() as u32).to_be_bytes().to_vec();

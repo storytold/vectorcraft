@@ -1028,6 +1028,7 @@ fn give_stroke(a: &StrokeLayer, b: &StrokeLayer, m: &StrokeLayer, n: &mut Stroke
         source_inks: _,
         plate_source: _,
         brush_placement: _,
+        measure_in_clip_fill: _,
         darkened: _,
         paint,
         width,
@@ -1751,9 +1752,9 @@ fn same_holder(a: &Node, b: &Node) -> bool {
     let Node { id, name, visible, locked, opacity, blend, isolate, knockout, knockout_shape, appearance, kind, bbox_angle, extras } = a;
     let kinds = match (kind, &b.kind) {
         (
-            NodeKind::Layer { color, template, printable, children: _, clip, preview, dim_images },
-            NodeKind::Layer { color: c, template: t, printable: p, children: _, clip: cl, preview: pv, dim_images: di },
-        ) => color == c && template == t && printable == p && clip == cl && preview == pv && dim_images == di,
+            NodeKind::Layer { color, template, printable, children: _, clip, preview, dim_images, dim_all_art },
+            NodeKind::Layer { color: c, template: t, printable: p, children: _, clip: cl, preview: pv, dim_images: di, dim_all_art: da },
+        ) => color == c && template == t && printable == p && clip == cl && preview == pv && dim_images == di && dim_all_art == da,
         (NodeKind::Group { children: _, clip }, NodeKind::Group { children: _, clip: c }) => clip == c,
         _ => false,
     };

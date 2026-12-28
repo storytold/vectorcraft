@@ -170,7 +170,7 @@ pub(super) fn read(file: Source<'_>, reading: &Reading<'_>) -> Result<Read> {
         has_preview: info.has_preview,
         old: info.is_old() || super::extension(reading.name) == vectorcraft_format::LEGACY_EXTENSION,
     };
-    Ok(Read { doc, warnings, native: Some(native) })
+    Ok(Read { native: Some(native), ..Read::of(doc, warnings) })
 }
 
 /// The options in `p` for saving `doc`, checked, with the profiles to embed (the preview and PDF

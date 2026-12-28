@@ -220,7 +220,8 @@ pub fn doc_tabs(app: &mut VectorcraftApp, ui: &mut Ui) {
                 ui.data_mut(|d| d.insert_temp(pressed, w));
             }
             // The move of its patterns alone goes on in the document it began in.
-            DocumentTabsEvent::Selected(_) | DocumentTabsEvent::Picked(_) if carrying && app.canvas.moves_patterns => {}
+            DocumentTabsEvent::Selected(_) | DocumentTabsEvent::Picked(_)
+                if carrying && crate::canvas::drag_out::moves_patterns_now(app, ui.ctx()) => {}
             DocumentTabsEvent::Selected(w) | DocumentTabsEvent::Picked(w) => {
                 doc_windows::show_window(app, w);
                 if carrying {
@@ -526,5 +527,61 @@ fn leave_isolation(app: &mut VectorcraftApp) {
         if before.0.is_none() || before.3 || app.run("object.exitIsolation", json!({})).is_err() || state(app) == Some(before) {
             return;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers, vec2};
+
+    use super::*;
+    use crate::tests::panel_harness::Panel;
+
+    fn isolated_app() -> VectorcraftApp {
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.run("file.new", json!({ "width": 300, "height": 200 })).unwrap();
+        let rect_id = app.run("shape.rectangle", json!({ "x": 20, "y": 20, "width": 60, "height": 40 })).unwrap()["id"].as_u64().unwrap();
+        let group_id = app.run("object.group", json!({ "ids": [rect_id] })).unwrap()["id"].as_u64().unwrap();
+        app.run("object.isolate", json!({ "id": group_id })).unwrap();
+        assert!(app.session.active().unwrap().isolation.is_some());
+        app.prefs_changed = false;
+        app
+    }
+
+    fn draw_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
+        let area = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1200.0, 600.0));
+        isolation_bar(app, ui, area);
+    }
+
+    #[test]
+    fn dim_others_control_saves_preference_and_stays_in_isolation_mode() {
+        let mut panel = Panel::new(isolated_app(), draw_bar);
+        panel.room(vec2(1200.0, 600.0));
+        panel.frame();
+
+        assert!(panel.shows_role("Dim others", Role::SLIDER));
+        assert!(panel.shows_role("Dim others", Role::SPIN_BUTTON));
+
+        // Clicking the slider stays in isolation mode and updates the preference.
+        let slider = panel.rect_role("Dim others", Role::SLIDER);
+        panel.click_at(egui::pos2(slider.left() + slider.width() * 0.2, slider.center().y));
+        {
+            let app = panel.app();
+            assert!(app.session.active().unwrap().isolation.is_some(), "clicking the slider stays in isolation mode");
+            assert!(app.session.prefs.isolation_dim_opacity < 45.0, "slider click updates isolationDimOpacity");
+        }
+
+        // Clicking and editing the percentage field stays in isolation mode and saves the preference.
+        panel.app().prefs_changed = false;
+        panel.click_role("Dim others", Role::SPIN_BUTTON);
+        assert!(panel.app().session.active().unwrap().isolation.is_some(), "clicking the field stays in isolation mode");
+        panel.key(Key::A, Modifiers::COMMAND);
+        panel.type_text("25");
+        panel.key(Key::Enter, Modifiers::NONE);
+        let app = panel.app();
+        assert!(app.session.active().unwrap().isolation.is_some(), "committing the field stays in isolation mode");
+        assert!((app.session.prefs.isolation_dim_opacity - 25.0).abs() < 1e-6, "got {}", app.session.prefs.isolation_dim_opacity);
+        assert!(app.prefs_changed, "committing the field marks prefs_changed");
     }
 }

@@ -138,8 +138,7 @@ fn run_action(app: &mut VectorcraftApp, action: StartAction) {
             app.ui.recent_keys.retain(|recent, _| std::path::Path::new(recent) != path);
         }
         StartAction::RevealRecent(path) => {
-            // PLAN: `io::export` is a private module of `io`; `reveal_path` needs a re-export from io.rs (unowned).
-            if let Err(e) = crate::io::export::reveal_path(app, &path.to_string_lossy()) {
+            if let Err(e) = crate::io::reveal_path(app, "Show in Folder", &path.to_string_lossy()) {
                 app.status(e);
             }
         }

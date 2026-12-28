@@ -1,7 +1,8 @@
 //! JPEG XL images: alpha, the color conversion, the output profile and the boxes read.
 
-use super::jxlread::{ToSrgb, oriented_resolution, output_profile, pixel_boxes, to_rgba};
+use super::jxlread::{ToSrgb, decode, oriented_resolution, output_profile, pixel_ranges, to_rgba};
 use super::load::RasterImage;
+use vectorcraft_doc::source::Source;
 use zune_core::bit_depth::BitDepth;
 use zune_core::colorspace::ColorSpace;
 use zune_core::options::EncoderOptions;
@@ -9,10 +10,88 @@ use zune_core::options::EncoderOptions;
 include!("../../engine/src/tests/support/cmd/fileio/tests_jxlread.rs");
 
 #[test]
-fn container_copy_stays_within_the_input_allowance() {
+fn the_boxes_read_of_a_container_stay_within_the_input_allowance() {
     let f = container(&[0; 128]);
-    assert!(pixel_boxes(&f, 64).unwrap_err().contains("too large"));
-    assert_eq!(pixel_boxes(&f, f.len() as u64).unwrap().unwrap(), f);
+    let len = f.len() as u64;
+    let ranges = |f: &[u8], max| {
+        let ranges = pixel_ranges(Source::Borrowed(f), max).map_err(|e| e.to_string())?;
+        Ok::<_, String>(ranges.into_iter().map(|range| (range.start, range.end)).collect::<Vec<_>>())
+    };
+    assert!(ranges(&f, 64).unwrap_err().contains("too large"));
+    assert_eq!(ranges(&f, len).unwrap(), [(0, len)]);
+    // A box of other data between two of them is neither read nor counted.
+    let text = [&1008u32.to_be_bytes()[..], b"xml ", &[b' '; 1000]].concat();
+    let between = [&f[..32], &text, &f[32..], &text].concat();
+    assert_eq!(ranges(&between, len).unwrap(), [(0, 32), (1040, 1008 + len)]);
+    // A box cut short goes on to the end of the file.
+    assert_eq!(ranges(&f[..f.len() - 20], len).unwrap(), [(0, len - 20)]);
+    assert_eq!(ranges(&f[32 + 8..], 1).unwrap(), [(0, 128)], "a bare codestream");
+}
+
+#[test]
+fn a_container_with_too_many_separate_pixel_ranges_is_refused() {
+    let mut file = container(&[]);
+    let first_end = file.len() as u64;
+    let separate = b"\0\0\0\x08xml \0\0\0\x0djxlp\0\0\0\0x";
+    let limit = 1 << 16;
+    file.extend(separate.repeat(limit - 1));
+    let separate_ranges = (0..limit as u64 - 1).map(|i| first_end + i * 21).map(|at| at + 8..at + 21);
+    let expected: Vec<_> = std::iter::once(0..first_end).chain(separate_ranges).collect();
+    assert_eq!(pixel_ranges(Source::Borrowed(&file), file.len() as u64).unwrap(), expected);
+    file.extend(separate);
+    let error = pixel_ranges(Source::Borrowed(&file), file.len() as u64).unwrap_err();
+    assert!(error.to_string().contains("too large"), "{error}");
+}
+
+#[test]
+fn two_partial_codestream_boxes_decode_as_the_bare_codestream() {
+    let bare = rgba8();
+    let (first, last) = bare.split_at(bare.len() / 2);
+    let mut file = container(&[]);
+    file.truncate(32);
+    for (index, part) in [(0u32, first), (0x8000_0001, last)] {
+        if index != 0 {
+            file.extend(b"\0\0\0\x0bxml abc");
+        }
+        append_partial_codestream(&mut file, index, part);
+    }
+    assert_eq!(decode(&file, 1 << 20).unwrap(), decode(&bare, 1 << 20).unwrap());
+}
+
+fn append_partial_codestream(file: &mut Vec<u8>, index: u32, part: &[u8]) {
+    file.extend((12 + part.len() as u32).to_be_bytes());
+    file.extend(b"jxlp");
+    file.extend(index.to_be_bytes());
+    file.extend(part);
+}
+
+/// The decoder is given the file piece by piece, and data after the first frame isn't read.
+#[test]
+fn an_image_reads_the_same_with_other_data_round_its_codestream() {
+    let bare = jxl(3, 2, ColorSpace::RGBA, BitDepth::Eight, RGBA.as_flattened());
+    let want = decode(&bare, 1 << 20).unwrap();
+    assert_eq!(want.0.pixels().map(|p| p.0).collect::<Vec<_>>(), RGBA);
+    let boxed = container(&bare);
+    let text = [&20_008u32.to_be_bytes()[..], b"xml ", &[b' '; 20_000]].concat();
+    for file in [[&bare[..], &[0; 20_000]].concat(), [&boxed[..32], &text, &boxed[32..], &text].concat()] {
+        assert_eq!(decode(&file, 1 << 20).unwrap(), want);
+    }
+}
+
+#[test]
+fn a_partial_codestream_header_can_cross_the_first_read_boundary() {
+    let noise: Vec<u8> = (0..200 * 200 * 4u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8 | (u8::from(i % 4 == 3) * 255)).collect();
+    let bare = jxl(200, 200, ColorSpace::RGBA, BitDepth::Eight, &noise);
+    let want = decode(&bare, 1 << 24).unwrap();
+    assert_eq!(want.0.as_raw(), &noise);
+
+    let mut file = container(&[]);
+    file.truncate(32);
+    let (first, last) = bare.split_at(4093 - file.len() - 12);
+    append_partial_codestream(&mut file, 0, first);
+    assert_eq!(file.len(), 4093);
+    append_partial_codestream(&mut file, 0x8000_0001, last);
+    assert_eq!(decode(&file, 1 << 24).unwrap(), want);
 }
 
 #[test]

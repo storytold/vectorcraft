@@ -22,9 +22,8 @@ use craft::theme::variant::Tone;
 use craft::ui::buttons::Button;
 use craft::ui::contract::{Bind, Entry, Politeness, Props as _, Show as _, ShowContainer as _};
 use craft::ui::dialog::{Dialog, DialogId, DialogResult, DialogStack, FieldRefusal, HeldAnswer, HeldOk, StackDialog, dialog_id};
-use craft::ui::display::Text;
 use craft::ui::form::{Field, FieldGroup};
-use craft::ui::layout_components::{Row, Stack};
+use craft::ui::layout_components::Row;
 use craft::ui::notices::{Notice, NoticeLayout};
 use craft::ui::patterns::presets::{
     NameCheck, NamedPresetEvent, NamedPresetOutput, NamedPresetRow, PickerField, PresetError, PresetEvent, PresetPicker, PresetRow, PresetSource,
@@ -421,8 +420,7 @@ impl KinsokuDialog {
             let list: Vec<_> = listed_sets(&self.sets).collect();
             (bases(&list), list.is_empty())
         };
-        Row::new().show(ui, |ui, _| {
-            Text::new(tl!("Based on:")).show(ui);
+        Field::new(tl!("Based on:")).show(ui, |ui, _| {
             if let Some(base) = Select::new(tl!("Based on:"), Bind::given(self.base.clone()), &entries).show(ui).events.committed().cloned() {
                 self.base = base;
                 self.edited();
@@ -433,7 +431,7 @@ impl KinsokuDialog {
             return;
         }
         let before = self.cats.clone();
-        FieldGroup::new(tl!("Categories")).show(ui, |ui, _| {
+        FieldGroup::new(tl!("Categories")).joined(true).show(ui, |ui, _| {
             for ((_, label), text) in categories().into_iter().zip(self.cats.iter_mut()) {
                 Field::new(label).show(ui, |ui, _| {
                     TextField::new(label, Bind::bound(text)).lines(2).show(ui);
@@ -446,13 +444,14 @@ impl KinsokuDialog {
         }
         let targets: Vec<Entry<String>> = categories().into_iter().take(3).map(|(key, label)| Entry::new(key.to_owned(), label.to_owned())).collect();
         let mut add = false;
-        Row::new().show(ui, |ui, _| {
-            Text::new(tl!("Unicode")).show(ui);
-            TextField::new(tl!("Unicode"), Bind::bound(&mut self.code)).show(ui);
-            if let Some(into) = Select::new(tl!("Add to"), Bind::given(self.into.clone()), &targets).show(ui).events.committed().cloned() {
-                self.into = into;
-            }
-            add = Button::new(tl!("Add")).enabled(code_char(&self.code).is_some()).show(ui).clicked();
+        Field::new(tl!("Unicode")).show(ui, |ui, _| {
+            Row::new().show(ui, |ui, _| {
+                TextField::new(tl!("Unicode"), Bind::bound(&mut self.code)).show(ui);
+                if let Some(into) = Select::new(tl!("Add to"), Bind::given(self.into.clone()), &targets).show(ui).events.committed().cloned() {
+                    self.into = into;
+                }
+                add = Button::new(tl!("Add")).enabled(code_char(&self.code).is_some()).show(ui).clicked();
+            });
         });
         if add {
             self.problem = self.add_code().err();
@@ -485,7 +484,7 @@ impl StackDialog for KinsokuDialog {
                 FooterButton::new(tl!("Cancel"), DialogRole::Cancel),
             ])
             .show(ui, |ui, _| {
-                Stack::new().show(ui, |ui, _| self.body(ui));
+                FieldGroup::new(tl!("Kinsoku Shori Settings")).show(ui, |ui, _| self.body(ui));
             });
         if shown.output.picked == Some(0) {
             self.file_ok();

@@ -63,7 +63,7 @@ pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
     let ok = |app: &mut VectorcraftApp, result: &ParamResult| {
         let f = &result.fields;
         let flag = |key: &str| f.bool(key).unwrap_or_default();
-        let other_size = app.layers_panel().other_size;
+        let PanelOptions { other_size, show_opacity, .. } = *app.layers_panel();
         *app.layers_panel_mut() = PanelOptions {
             layers_only: flag("layersOnly"),
             locate_selected: flag("locateSelected"),
@@ -72,6 +72,8 @@ pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
             thumb_layers: flag("thumbLayers"),
             thumb_groups: flag("thumbGroups"),
             thumb_objects: flag("thumbObjects"),
+            // The panel's menu turns it on and off.
+            show_opacity,
         };
         Ok(())
     };

@@ -1216,6 +1216,13 @@ impl Renderer {
             return;
         }
         if fx::has_object_fx(a) {
+            if let NodeKind::Layer { template: true, dim_images: Some(p), dim_all_art: true, .. } = &a.kind
+                && f.opts.dim_templates
+                && !f.opts.skip_templates
+            {
+                let p = *p;
+                return self.with_template_dim(ctx, f, a, p, &mut |r, c, fr| r.draw_object_fx(c, fr, a, true));
+            }
             return self.draw_object_fx(ctx, f, a, true);
         }
         if let NodeKind::Text(t) = &a.kind
@@ -1262,10 +1269,11 @@ impl Renderer {
         } else if !n.is_container() {
             return;
         }
-        // Layer Options on screen: a layer whose Preview is off draws in outline, and Dim Images
-        // fades its images, a template's too (exports and thumbnails, which leave templates out,
-        // ignore both).
-        if let NodeKind::Layer { dim_images, .. } = &n.kind
+        // Layer Options on screen: a layer whose Preview is off draws in outline; Dim Images
+        // fades the images of a layer, and with Dim All Art enabled on a template layer it fades
+        // all of that layer's art (#11321). Exports and thumbnails, which leave templates out,
+        // ignore both.
+        if let NodeKind::Layer { dim_images, dim_all_art, .. } = &n.kind
             && f.opts.dim_templates
             && !f.opts.skip_templates
         {
@@ -1277,6 +1285,9 @@ impl Renderer {
                 return self.draw_node(ctx, &Frame { opts: &opts, ..*f }, n, force);
             }
             if let Some(p) = *dim_images {
+                if n.is_template() && *dim_all_art {
+                    return self.with_template_dim(ctx, f, n, p, &mut |r, c, fr| r.draw_layer_node(c, fr, n));
+                }
                 let outer = self.dim_images;
                 let dim = f32::from(p).clamp(0.0, 100.0) / 100.0;
                 self.dim_images = Some(outer.map_or(dim, |o| o.min(dim)));
@@ -1304,6 +1315,36 @@ impl Renderer {
             return;
         }
         self.draw_layer_node(ctx, f, n);
+    }
+
+    /// Runs `draw` inside a template layer's Dim All Art group, fading vectors, type, layer
+    /// effects, and images together to the smallest enclosing percentage.
+    fn with_template_dim(&mut self, ctx: &mut RenderContext, f: &Frame, n: &Node, p: u8, draw: &mut group::Content) {
+        let dim = f32::from(p).clamp(0.0, 100.0) / 100.0;
+        let outer = self.template_dim;
+        let base = outer.unwrap_or(1.0);
+        let eff = base.min(dim);
+        self.template_dim = Some(eff);
+        if base > 0.0 && eff >= base {
+            draw(self, ctx, f);
+        } else {
+            let blends = self.blends_through(f.symbols, n) || self.object_composite(f, n).1 != vectorcraft_color::BlendMode::Normal;
+            let comp = Composite { opacity: if base > 0.0 { eff / base } else { 0.0 }, blends, ..Default::default() };
+            self.group(ctx, f, comp, draw);
+        }
+        self.template_dim = outer;
+    }
+
+    /// The white fade still to apply to images inside the current Layer Options, after any
+    /// enclosing template group's opacity has already dimmed the whole layer.
+    pub(crate) fn image_fade(&self) -> Option<f32> {
+        let img = self.dim_images?;
+        let fade = match self.template_dim {
+            Some(tpl) if img < tpl && tpl > 0.0 => img / tpl,
+            Some(_) => 1.0,
+            None => img,
+        };
+        (fade < 1.0).then_some(fade)
     }
 
     /// [`Self::draw_node`] after culling and Layer Options.

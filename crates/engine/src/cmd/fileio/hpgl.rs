@@ -1,17 +1,28 @@
 //! HP-GL for every path that writes plot files (`vectorcraft_cad::hpgl`): `document.export {format:
 //! hpgl}` and Export As (one plot of an artboard, or one per artboard with Use Artboards), with the
-//! options parsed from the params.
+//! options parsed from the params. Also the reader that opens them.
 
 use craft_geom::Rect;
 use serde_json::Value;
 use vectorcraft_cad::hpgl::write::{DEFAULT_TOLERANCE, MAX_PENS, TOLERANCE_RANGE};
-use vectorcraft_cad::hpgl::{HpglOptions, Origin, Version};
+use vectorcraft_cad::hpgl::{HpglOptions, Origin, ReadError, Version};
 use vectorcraft_doc::Document;
 
 use super::super::{Result, bad, number_or, switch_or, text_param};
+use super::reader::{Read, Reading, Source};
 use super::{ArtboardPick, Encoded, FormatOption};
+use crate::EngineError;
 
 const C: &str = "document.export";
+
+/// Reads a plot file in order, one on disk through a window that moves along with it.
+pub(super) fn read(file: Source<'_>, _: &Reading<'_>) -> Result<Read> {
+    let i = vectorcraft_cad::hpgl::import_file(file).map_err(|e| match e {
+        ReadError::Source(e) => e.into(),
+        ReadError::Plot(why) => EngineError::Other(why),
+    })?;
+    Ok(Read::of(i.document, i.warnings))
+}
 
 /// The options `document.formats` lists for HP-GL.
 pub(super) const OPTIONS: &[FormatOption] = &[

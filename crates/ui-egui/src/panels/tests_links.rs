@@ -452,7 +452,7 @@ fn edit_original_opens_raster_images_in_photocraft_without_system_defaults() {
     app.run("links.editOriginal", json!({"id": linked})).unwrap();
     installed.set(true);
     // A file that isn't a raster image goes to the system's app.
-    crate::io::open_original(&mut app, "/Art/plan.emf").unwrap();
+    crate::io::open_original(&mut app, "links.editOriginal", "/Art/plan.emf").unwrap();
     assert_eq!(*opened.borrow(), [(false, path.clone()), (true, path.clone()), (false, path), (false, "/Art/plan.emf".to_string())]);
     // PhotoCraft failing to open it is said, not hidden behind the system's app.
     app.services.open_in_photocraft = Some(Box::new(|_: &str| Err("PhotoCraft didn't start".to_string())));

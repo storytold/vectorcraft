@@ -446,25 +446,28 @@ fn tab_titles(app: &VectorcraftApp, out: &egui::FullOutput) -> Vec<egui::Rect> {
 }
 
 /// Backquote pressed once art is carried over another document's tab keeps the source document current, where the
-/// move of the patterns goes on.
+/// move of the patterns goes on, also when it goes down in the frame that would show the tab's document.
 #[test]
 fn a_pattern_move_over_a_tab_does_not_show_its_document() {
-    let (mut app, ctx) = tiled_pair();
-    timed_frame(&mut app, &ctx, Some(0.0), vec![]);
-    let out = timed_frame(&mut app, &ctx, Some(0.01), vec![]);
-    let tabs = tab_titles(&app, &out);
-    assert_eq!(tabs.len(), 2);
-    let p = app.canvas_view().unwrap().to_screen(Point::new(100.0, 100.0));
-    timed_frame(&mut app, &ctx, Some(0.05), vec![egui::Event::PointerMoved(p), button(p, true)]);
-    timed_frame(&mut app, &ctx, Some(0.1), vec![egui::Event::PointerMoved(p + vec2(20.0, 10.0))]);
-    timed_frame(&mut app, &ctx, Some(0.2), vec![egui::Event::PointerMoved(tabs[1].center())]);
-    let key = egui::Event::Key { key: egui::Key::Backtick, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
-    timed_frame(&mut app, &ctx, Some(0.25), vec![key]);
-    // Art alone would show the tab's document after this rest.
-    timed_frame(&mut app, &ctx, Some(0.3 + craft::ui::contract::tooltip::DELAY), vec![]);
-    timed_frame(&mut app, &ctx, Some(1.0), vec![]);
-    assert_eq!(app.session.active_index(), Some(0), "the source stays the current document");
-    assert!(app.session.in_interaction(), "the move of the patterns goes on");
+    for in_the_last_frame in [false, true] {
+        let (mut app, ctx) = tiled_pair();
+        timed_frame(&mut app, &ctx, Some(0.0), vec![]);
+        let out = timed_frame(&mut app, &ctx, Some(0.01), vec![]);
+        let tabs = tab_titles(&app, &out);
+        assert_eq!(tabs.len(), 2);
+        let p = app.canvas_view().unwrap().to_screen(Point::new(100.0, 100.0));
+        timed_frame(&mut app, &ctx, Some(0.05), vec![egui::Event::PointerMoved(p), button(p, true)]);
+        timed_frame(&mut app, &ctx, Some(0.1), vec![egui::Event::PointerMoved(p + vec2(20.0, 10.0))]);
+        timed_frame(&mut app, &ctx, Some(0.2), vec![egui::Event::PointerMoved(tabs[1].center())]);
+        let key = egui::Event::Key { key: egui::Key::Backtick, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
+        let (early, late) = if in_the_last_frame { (vec![], vec![key]) } else { (vec![key], vec![]) };
+        timed_frame(&mut app, &ctx, Some(0.25), early);
+        // Art alone would show the tab's document after this rest.
+        timed_frame(&mut app, &ctx, Some(0.3 + craft::ui::contract::tooltip::DELAY), late);
+        timed_frame(&mut app, &ctx, Some(1.0), vec![]);
+        assert_eq!(app.session.active_index(), Some(0), "the source stays the current document: {in_the_last_frame}");
+        assert!(app.session.in_interaction(), "the move of the patterns goes on: {in_the_last_frame}");
+    }
 }
 
 #[test]

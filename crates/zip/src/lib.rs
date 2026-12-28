@@ -11,6 +11,10 @@ use std::io::{Read as _, Write as _};
 
 use flate2::Crc;
 
+mod input;
+
+use input::{Input, Packed, Records};
+
 /// The DOS date of every entry: 1980-01-01, the earliest a ZIP date can say (no clock on the web,
 /// and a fixed date keeps archives of the same files identical).
 const DOS_DATE: u16 = (1 << 5) | 1;
@@ -178,6 +182,14 @@ pub enum ReadError {
     Damaged(String),
 }
 
+fn u16_at(bytes: &[u8], at: usize) -> Option<u16> {
+    bytes.get(at..)?.first_chunk().copied().map(u16::from_le_bytes)
+}
+
+fn u32_at(bytes: &[u8], at: usize) -> Option<u32> {
+    bytes.get(at..)?.first_chunk().copied().map(u32::from_le_bytes)
+}
+
 /// One file of an archive, as its central directory record describes it.
 struct Entry {
     name: String,
@@ -191,7 +203,7 @@ struct Entry {
 
 /// A ZIP archive's files, listed from its central directory.
 pub struct Archive<'a> {
-    zip: &'a [u8],
+    zip: Input<'a>,
     entries: Vec<Entry>,
     /// The number in `entries` of the first file of each name, in ASCII lowercase.
     names: HashMap<String, usize>,
@@ -202,44 +214,64 @@ pub struct Archive<'a> {
 impl<'a> Archive<'a> {
     /// The archive `zip`, with at most `max_files` files.
     pub fn open(zip: &'a [u8], max_files: usize) -> Result<Self, ReadError> {
+        Self::list(Input::Memory(zip), max_files)
+    }
+
+    /// The archive of `len` bytes that `read` gives in parts, with at most `max_files` files: `read`
+    /// is asked for the bytes at an offset, by their number, and gives `None` when it can't read them.
+    /// What it can't read counts as damaged, so a caller that wants the reason keeps it.
+    /// Opening reads the end of the archive (up to 64 KiB plus the fixed end record) and its list
+    /// of files. These reads can include bytes of files that weren't requested.
+    pub fn open_parts(len: u64, read: impl Fn(u64, usize) -> Option<Vec<u8>> + Send + Sync + 'a, max_files: usize) -> Result<Self, ReadError> {
+        let len = usize::try_from(len).map_err(|_| ReadError::Damaged(String::new()))?;
+        Self::list(Input::Parts { len, read: Box::new(read) }, max_files)
+    }
+
+    fn list(zip: Input<'a>, max_files: usize) -> Result<Self, ReadError> {
         let damaged = || ReadError::Damaged(String::new());
-        let u16_at = |at: usize| at.checked_add(2).and_then(|end| zip.get(at..end)).and_then(|b| b.try_into().ok()).map(u16::from_le_bytes);
-        let u32_at = |at: usize| at.checked_add(4).and_then(|end| zip.get(at..end)).and_then(|b| b.try_into().ok()).map(u32::from_le_bytes);
         // The end record is 22 bytes followed by a comment of at most 65535 bytes: the signature
         // whose comment ends the archive, else the last signature (the archive has bytes after it).
         let last = zip.len().checked_sub(22).ok_or(ReadError::NotZip)?;
-        let candidates = || (last.saturating_sub(0xFFFF)..=last).rev().filter(|&at| u32_at(at) == Some(0x0605_4b50));
-        let end =
-            candidates().find(|&at| u16_at(at + 20).map(usize::from) == Some(last - at)).or_else(|| candidates().next()).ok_or(ReadError::NotZip)?;
-        let count = u16_at(end + 10).ok_or_else(damaged)?;
-        let start = u32_at(end + 16).ok_or_else(damaged)?;
-        if count == 0xFFFF || start == 0xFFFF_FFFF || u32_at(end + 12) == Some(0xFFFF_FFFF) {
+        let tail_at = last.saturating_sub(0xFFFF);
+        let tail = zip.get(tail_at, zip.len() - tail_at).ok_or_else(damaged)?;
+        let last = last - tail_at;
+        let candidates = || (0..=last).rev().filter(|&at| u32_at(&tail, at) == Some(0x0605_4b50));
+        let end = candidates()
+            .find(|&at| u16_at(&tail, at + 20).map(usize::from) == Some(last - at))
+            .or_else(|| candidates().next())
+            .ok_or(ReadError::NotZip)?;
+        let count = u16_at(&tail, end + 10).ok_or_else(damaged)?;
+        let start = u32_at(&tail, end + 16).ok_or_else(damaged)?;
+        let directory_size = u32_at(&tail, end + 12);
+        if count == 0xFFFF || start == 0xFFFF_FFFF || directory_size == Some(0xFFFF_FFFF) {
             return Err(ReadError::Zip64);
         }
+        let end = tail_at + end;
+        drop(tail);
         let count = usize::from(count);
         if count > max_files {
             return Err(ReadError::TooManyFiles);
         }
         let mut at = start as usize;
         let mut entries = Vec::with_capacity(count);
+        let mut records = Records::new(&zip);
         for _ in 0..count {
-            if u32_at(at) != Some(0x0201_4b50) {
-                return Err(damaged());
-            }
-            let short = |off: usize| at.checked_add(off).and_then(u16_at).ok_or_else(damaged);
-            let long = |off: usize| at.checked_add(off).and_then(u32_at).ok_or_else(damaged);
+            let record = records.get(at, 46).filter(|record| u32_at(record, 0) == Some(0x0201_4b50)).ok_or_else(damaged)?;
+            let short = |off: usize| u16_at(record, off).ok_or_else(damaged);
+            let long = |off: usize| u32_at(record, off).ok_or_else(damaged);
             let (name_len, extra, comment) = (usize::from(short(28)?), usize::from(short(30)?), usize::from(short(32)?));
-            let name_at = at.checked_add(46).ok_or_else(damaged)?;
-            let name = name_at.checked_add(name_len).and_then(|end| zip.get(name_at..end)).ok_or_else(damaged)?;
-            entries.push(Entry {
-                name: String::from_utf8_lossy(name).into_owned(),
+            let mut entry = Entry {
+                name: String::new(),
                 flags: short(8)?,
                 method: short(10)?,
                 crc: long(16)?,
                 packed: long(20)? as usize,
                 size: long(24)? as usize,
                 local: long(42)? as usize,
-            });
+            };
+            let name_at = at.checked_add(46).ok_or_else(damaged)?;
+            entry.name = String::from_utf8_lossy(records.get(name_at, name_len).ok_or_else(damaged)?).into_owned();
+            entries.push(entry);
             at = name_at.checked_add(name_len + extra + comment).ok_or_else(damaged)?;
         }
         let mut names = HashMap::with_capacity(count);
@@ -247,7 +279,7 @@ impl<'a> Archive<'a> {
             names.entry(e.name.to_ascii_lowercase()).or_insert(i);
         }
         let start = start as usize;
-        let joined = u32_at(end + 12).and_then(|size| start.checked_add(size as usize)) == Some(end);
+        let joined = directory_size.and_then(|size| start.checked_add(size as usize)) == Some(end);
         Ok(Self { zip, entries, names, directory: joined.then_some(at - start) })
     }
 
@@ -301,20 +333,20 @@ impl<'a> Archive<'a> {
             return Err(ReadError::TooLarge(e.name.clone()));
         }
         // The local header: its signature, then its name and extra field lengths at 26 and 28.
-        let header = e.local.checked_add(30).and_then(|end| self.zip.get(e.local..end)).ok_or_else(damaged)?;
-        let (Some(sig), Some(name_len), Some(extra)) = (header.get(..4), header.get(26..28), header.get(28..30)) else { return Err(damaged()) };
-        if sig != 0x0403_4b50u32.to_le_bytes() {
+        let header = self.zip.get(e.local, 30).ok_or_else(damaged)?;
+        if u32_at(&header, 0) != Some(0x0403_4b50) {
             return Err(damaged());
         }
-        let len = |b: &[u8]| b.try_into().map(|b| usize::from(u16::from_le_bytes(b))).map_err(|_| damaged());
-        let start = e.local + 30 + len(name_len)? + len(extra)?;
-        let data = start.checked_add(e.packed).and_then(|end| self.zip.get(start..end)).ok_or_else(damaged)?;
+        let len = |at: usize| u16_at(&header, at).map(usize::from).ok_or_else(damaged);
+        let start = e.local.checked_add(30 + len(26)? + len(28)?).ok_or_else(damaged)?;
+        let end = start.checked_add(e.packed).filter(|end| *end <= self.zip.len()).ok_or_else(damaged)?;
         let bytes = match e.method {
             0 if e.packed != e.size => return Err(damaged()),
-            0 => data.to_vec(),
+            0 => self.zip.get(start, e.packed).ok_or_else(damaged)?.into_owned(),
             8 => {
                 let mut out = Vec::with_capacity(e.size);
-                flate2::read::DeflateDecoder::new(data).take((max as u64).saturating_add(1)).read_to_end(&mut out).map_err(|_| damaged())?;
+                let packed = Packed { input: &self.zip, at: start, end };
+                flate2::read::DeflateDecoder::new(packed).take((max as u64).saturating_add(1)).read_to_end(&mut out).map_err(|_| damaged())?;
                 if out.len() > max {
                     return Err(ReadError::TooLarge(e.name.clone()));
                 }
@@ -379,6 +411,9 @@ pub fn entries(zip: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
 
 #[cfg(test)]
 mod limit_tests {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     use super::*;
 
     /// Names match in any ASCII case, and the first of two files with one name is read.
@@ -391,6 +426,85 @@ mod limit_tests {
         }
         assert_eq!(archive.size("A/Ü.XML"), Some(5));
         assert!(!archive.contains("a/ü.xml"));
+    }
+
+    /// Reading in parts matches reading in memory and skips unrelated data outside the listing reads.
+    #[test]
+    fn an_archive_read_in_parts_reads_the_files_asked_for() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<Archive<'static>>();
+
+        let text = "words ".repeat(20_000);
+        let unread = vec![7; 1 << 20];
+        // Enough files that their list is read in several parts.
+        let many: Vec<_> = (0..2_000).map(|i| (format!("a folder with a long name/file {i}.txt"), i.to_string().into_bytes())).collect();
+        let mut files = vec![("text.txt".to_string(), text.clone().into_bytes()), ("unread.bin".to_string(), unread.clone())];
+        files.extend(many);
+        let deflated = deflate(&files[..1], FIXED_TIME, || false).unwrap();
+        assert!(deflated.len() < text.len());
+        for (zip, count) in [(store(&files).unwrap(), files.len()), (deflated, 1)] {
+            let read = Mutex::new(vec![]);
+            let part = |at: u64, len: usize| {
+                read.lock().unwrap().push(at as usize..at as usize + len);
+                zip.get(at as usize..at as usize + len).map(<[u8]>::to_vec)
+            };
+            let parts = Archive::open_parts(zip.len() as u64, part, count).unwrap();
+            let memory = Archive::open(&zip, count).unwrap();
+            assert_eq!(parts.directory_size(), memory.directory_size());
+            assert_eq!(parts.read("TEXT.txt", text.len()).unwrap().as_deref(), Some(text.as_bytes()));
+            assert_eq!(parts.read("text.txt", 9), Err(ReadError::TooLarge("text.txt".into())));
+            let last = files[count - 1].0.as_str();
+            assert_eq!(parts.read(last, text.len()), memory.read(last, text.len()));
+            if let Some(start) = zip.windows(64).position(|w| w == [7; 64]) {
+                assert!(count > 2, "only the stored archive has the file");
+                let ranges = read.lock().unwrap();
+                assert!(!ranges.iter().any(|r| r.start < start + unread.len() && start < r.end), "{ranges:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_part_of_an_archive_that_cant_be_read_is_damage() {
+        let zip = store(&[("a.txt", "first"), ("b.txt", "second")]).unwrap();
+        let failing = AtomicBool::new(false);
+        let part = |at: u64, len: usize| {
+            if failing.load(Ordering::Relaxed) { None } else { zip.get(at as usize..at as usize + len).map(<[u8]>::to_vec) }
+        };
+        let archive = Archive::open_parts(zip.len() as u64, part, 8).unwrap();
+        failing.store(true, Ordering::Relaxed);
+        assert_eq!(archive.read("b.txt", 8), Err(ReadError::Damaged("b.txt".into())));
+        assert_eq!(Archive::open_parts(zip.len() as u64, part, 8).err(), Some(ReadError::Damaged(String::new())));
+        assert_eq!(Archive::open_parts(zip.len() as u64 + 9, |_, _| Some(vec![]), 8).err(), Some(ReadError::Damaged(String::new())));
+    }
+
+    #[test]
+    fn an_unreadable_directory_is_damage() {
+        let zip = store(&[("a.txt", "first")]).unwrap();
+        let directory = u32_at(&zip, zip.len() - 6).unwrap() as usize;
+        let part = |at: u64, len: usize| {
+            let at = at as usize;
+            if at == directory { None } else { zip.get(at..at + len).map(<[u8]>::to_vec) }
+        };
+        assert_eq!(Archive::open_parts(zip.len() as u64, part, 8).err(), Some(ReadError::Damaged(String::new())));
+    }
+
+    #[test]
+    fn unreadable_file_data_is_damage() {
+        let name = "a.txt";
+        let bytes = [b'a'; 128];
+        let files = [(name, bytes)];
+        for (zip, method) in [(store(&files).unwrap(), 0), (deflate(&files, FIXED_TIME, || false).unwrap(), 8)] {
+            let failing = AtomicBool::new(false);
+            let data_at = 30 + name.len();
+            let part = |at: u64, len: usize| {
+                let at = at as usize;
+                if failing.load(Ordering::Relaxed) && at + len > data_at { None } else { zip.get(at..at + len).map(<[u8]>::to_vec) }
+            };
+            let archive = Archive::open_parts(zip.len() as u64, part, 8).unwrap();
+            assert_eq!(archive.entry(name).unwrap().method, method);
+            failing.store(true, Ordering::Relaxed);
+            assert_eq!(archive.read(name, bytes.len()), Err(ReadError::Damaged(name.into())), "method {method}");
+        }
     }
 
     /// The directory's size is the one the archive's end record gives, 10 bytes from its end.

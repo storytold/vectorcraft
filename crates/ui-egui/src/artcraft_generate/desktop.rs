@@ -1447,7 +1447,7 @@ fn tell_done(app: &mut VectorcraftApp, ctx: &Context, before: &Known, job: &Job)
     let was_made = |state: &JobState| matches!(state, JobState::Ready { .. } | JobState::FileMissing { .. });
     let not_private = || {
         say(
-            tl!("Your picture is ready, but ArtCraft could not make it private. Window > Generate Image tells more."),
+            tl!("Your picture is ready, but ArtCraft could not make it private. The Generate Image panel tells more."),
             tl!("Your picture is ready, but ArtCraft could not make it private. Turn on ArtCraft in Preferences to try again."),
         )
     };
@@ -1468,7 +1468,7 @@ fn tell_done(app: &mut VectorcraftApp, ctx: &Context, before: &Known, job: &Job)
                 runtime.front = Front::Failed(convert::why_failed(*why), Some(job.price));
             }
             let text = say(
-                tl!("ArtCraft did not make the picture. Window > Generate Image tells more."),
+                tl!("ArtCraft did not make the picture. The Generate Image panel tells more."),
                 tl!("ArtCraft did not make the picture. Turn on ArtCraft in Preferences to see more."),
             );
             tell_when_hidden(app, ctx, text);
@@ -1490,7 +1490,7 @@ fn tell_done(app: &mut VectorcraftApp, ctx: &Context, before: &Known, job: &Job)
 
 fn tell_not_saved(app: &mut VectorcraftApp, ctx: &Context) -> bool {
     let text = if host(app).is_some() {
-        tl!("Your picture is not saved on this computer yet. Window > Generate Image tells more.")
+        tl!("Your picture is not saved on this computer yet. The Generate Image panel tells more.")
     } else {
         tl!("Your picture is not saved on this computer yet. Turn on ArtCraft in Preferences to try again.")
     };
@@ -1500,7 +1500,7 @@ fn tell_not_saved(app: &mut VectorcraftApp, ctx: &Context) -> bool {
 /// Tells of a picture without an answer when the panel is hidden, and whether it did.
 fn tell_unsure(app: &mut VectorcraftApp, ctx: &Context) -> bool {
     let text = if host(app).is_some() {
-        tl!("ArtCraft did not answer about your picture. Window > Generate Image asks about it.")
+        tl!("ArtCraft did not answer about your picture. The Generate Image panel asks about it.")
     } else {
         tl!("ArtCraft did not answer about your picture. Turn on ArtCraft in Preferences to find it.")
     };

@@ -535,6 +535,10 @@ pub struct Prefs {
     pub regular_width_tab_titles: bool,
     /// Use fixed labels with checkmarks for menu rows that toggle a state.
     pub menu_toggle_checkmarks: bool,
+    /// User Interface › Menus › Show All Panels in One List. Moves items from Color Tools, Object Tools, Images,
+    /// Output, Web and Scripting, and Artwork Libraries to the top level of Window, along with the bars in Toolbars
+    /// and Fonts and Retype in Type. Off by default.
+    pub window_panels_in_one_list: bool,
     pub ui_scaling: f64,
     pub scale_cursor_with_ui: bool,
     /// Opacity percentage (`0.0..=100.0`) for non-isolated artwork in isolation mode (default `50.0`).
@@ -960,8 +964,9 @@ pub const CONVERT_TO_ARTBOARDS_OFFSET_RANGE: (f64, f64) = (-1296.0, 1296.0);
 pub const TOOL_SETTINGS_VERSION: u32 = 1;
 
 /// The version of the defaults these preferences are saved with ([`Prefs::defaults_version`]).
-/// Version 1 turns Display Bitmaps as Anti-aliased Images off.
-pub const DEFAULTS_VERSION: u32 = 1;
+/// Version 1 turns Display Bitmaps as Anti-aliased Images off. Version 2 sets both rows of
+/// Appearance of Black to rich black.
+pub const DEFAULTS_VERSION: u32 = 2;
 
 fn is_zero(v: &u32) -> bool {
     *v == 0
@@ -987,7 +992,7 @@ impl Prefs {
     /// A version ([`Self::tool_settings_version`], [`Self::defaults_version`]) that can't be read
     /// is the current one, so no saved value is updated as if it were older.
     pub fn from_saved(saved: &serde_json::Map<String, Value>) -> (Self, Vec<UnreadPreference>) {
-        if let Ok(prefs) = serde_json::from_value(Value::Object(saved.clone())) {
+        if let Some(prefs) = Self::read_whole(saved.clone()) {
             return (prefs, vec![]);
         }
         let mut unread = vec![];
@@ -1010,9 +1015,34 @@ impl Prefs {
         (serde_json::from_value(Value::Object(read)).unwrap_or_default(), unread)
     }
 
-    /// Whether the preference `key` can hold `value`.
+    /// The preferences saved as `saved`, if each can hold its value. A group of options does not hold a
+    /// list of its fields in order, nor a choice an object of one key, though both deserialize: they are
+    /// saved as another kind of value. The entries of a list or a map are checked the same way.
+    fn read_whole(saved: serde_json::Map<String, Value>) -> Option<Self> {
+        let other_kind =
+            |saved: &Value, written: &Value| matches!((saved, written), (Value::Array(_), Value::Object(_)) | (Value::Object(_), Value::String(_)));
+        let nested: Vec<(String, Value)> =
+            saved.iter().filter(|(_, v)| v.is_array() || v.is_object()).map(|(key, v)| (key.clone(), v.clone())).collect();
+        let prefs: Self = serde_json::from_value(Value::Object(saved)).ok()?;
+        if nested.is_empty() {
+            return Some(prefs);
+        }
+        let written = prefs.to_json();
+        let holds = |(key, value): &(String, Value)| {
+            let Some(own) = written.get(key) else { return true };
+            let entries_hold = match (value, own) {
+                (Value::Array(saved), Value::Array(own)) => !saved.iter().zip(own).any(|(s, o)| other_kind(s, o)),
+                (Value::Object(saved), Value::Object(own)) => !saved.iter().any(|(k, s)| own.get(k).is_some_and(|o| other_kind(s, o))),
+                _ => true,
+            };
+            entries_hold && !other_kind(value, own)
+        };
+        nested.iter().all(holds).then_some(prefs)
+    }
+
+    /// Whether the preference `key` can hold `value` ([`Self::read_whole`]).
     fn can_read(key: &str, value: Value) -> bool {
-        serde_json::from_value::<Self>(Value::Object(serde_json::Map::from_iter([(key.to_string(), value)]))).is_ok()
+        Self::read_whole(serde_json::Map::from_iter([(key.to_string(), value)])).is_some()
     }
 
     /// The entries of `saved` that the preference `key` can hold, and the names of the others
@@ -1020,8 +1050,7 @@ impl Prefs {
     /// `key` holds or if the remaining entries still can't be read. An empty container of the
     /// kind `key` holds returns `Some`.
     fn readable_entries(key: &str, saved: &Value) -> Option<(Value, Vec<String>)> {
-        // An options group would also take a list, as its fields in order, and a choice would take an
-        // object of one key: neither holds such entries.
+        // Only an options group or a map can be an empty object, and neither holds a list's entries.
         let takes_object = Self::can_read(key, serde_json::json!({}));
         let mut left_out = vec![];
         let kept = match saved {
@@ -1092,11 +1121,16 @@ impl Prefs {
 
     /// Update preferences saved with an earlier version's defaults to [`DEFAULTS_VERSION`], once.
     /// Every preference is saved with its value, changed or not, so before version 1 a saved
-    /// `smoothBitmaps` was the old default unless it was off: it becomes off. A version newer than
-    /// this one is kept.
+    /// `smoothBitmaps` was the old default unless it was off: it becomes off. Before version 2 a
+    /// saved `blackOnScreen` or `blackOutput` was the old default, `accurate`, unless it was
+    /// `rich`: both become `rich`. A version newer than this one is kept.
     pub fn migrate_defaults(&mut self) {
         if self.defaults_version < 1 {
             self.smooth_bitmaps = false;
+        }
+        if self.defaults_version < 2 {
+            self.black_on_screen = "rich".into();
+            self.black_output = "rich".into();
         }
         self.defaults_version = self.defaults_version.max(DEFAULTS_VERSION);
     }
@@ -1350,6 +1384,7 @@ impl Default for Prefs {
             compact_tabs: false,
             regular_width_tab_titles: false,
             menu_toggle_checkmarks: false,
+            window_panels_in_one_list: false,
             ui_scaling: 1.0,
             scale_cursor_with_ui: false,
             isolation_dim_opacity: 50.0,
@@ -1392,8 +1427,8 @@ impl Default for Prefs {
             copy_aicb: false,
             aicb_mode: s("preserveAppearance"),
             paste_text_formatting: s("keep"),
-            black_on_screen: s("accurate"),
-            black_output: s("accurate"),
+            black_on_screen: s("rich"),
+            black_output: s("rich"),
             touch_workspace: true,
             touch_gestures: true,
             override_char_color: true,

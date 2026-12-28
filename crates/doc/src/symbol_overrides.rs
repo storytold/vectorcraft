@@ -407,7 +407,8 @@ fn widened_by<'a>(art: &Node, path: &'a [u32]) -> Option<&'a [u32]> {
     let (ancestors, target) = visible_path(art, path)?;
     for (at, n) in ancestors.into_iter().enumerate() {
         if n.clips() {
-            return (path[at] == 0 && visible_member(n, 0)?.strokes_past_clip()).then_some(&path[..=at]);
+            let clip = u32::try_from(n.clipping_path_index()?).ok()?;
+            return (path[at] == clip && visible_member(n, clip)?.strokes_past_clip()).then_some(&path[..=at]);
         }
     }
     (!target.clips()).then_some(path)
@@ -1207,6 +1208,23 @@ mod tests {
     use crate::NodeId;
     use craft_geom::{Rect, shapes};
     use vectorcraft_color::{Gradient, GradientPaint};
+
+    /// An override of a clip group's clipping path widens what the art shows by the path's stroke,
+    /// wherever the path lies; one of the art it clips does not.
+    #[test]
+    fn an_override_of_a_clipping_path_widens_the_art_wherever_it_lies() {
+        let square = |id: u64, paint: Paint| {
+            Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::basic(Paint::None, paint, 4.0)))
+        };
+        let mut mask = Node::clone(&square(2, Paint::solid(vectorcraft_color::Color::BLACK)));
+        mask.set_clipping_path(true);
+        let (mask, art) = (Arc::new(mask), square(3, Paint::None));
+        for (children, clip) in [(vec![mask.clone(), art.clone()], 0), (vec![art, mask], 1)] {
+            let group = Node::new(NodeId(1), NodeKind::Group { children, clip: true });
+            assert_eq!(widened_by(&group, &[clip]), Some(&[clip][..]));
+            assert_eq!(widened_by(&group, &[1 - clip]), None, "the clipped art");
+        }
+    }
 
     /// The art of a symbol instance takes its effects without its visible Pathfinder effects, and
     /// the art of any other object takes all of them.

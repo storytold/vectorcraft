@@ -26,14 +26,15 @@ use kurbo::{ParamCurveArclen, PathSeg};
 use vectorcraft_color::{Color, GradientPaint, Paint};
 use vectorcraft_doc::text::MAX_AKI;
 use vectorcraft_doc::{
-    AreaOptions, Burasagari, CharPosition, CharStyle, ColorMode, DocSetup, Document, FirstBaseline, HyphenationOptions, JustificationOptions,
-    Justify, Kinsoku, KinsokuShoriType, LineCap, LineJoin, Mojikumi, Node, NodeId, NodeKind, ParaDirection, ParaStyle, PathAlign, PathEffect,
-    ScriptMetrics, TabAlign, TabStop, TextKind, TextObject, TextRun, VerticalAlign,
+    AreaOptions, Burasagari, CharPosition, CharStyle, ColorMode, Composer, DocSetup, Document, FirstBaseline, HyphenationOptions,
+    JustificationOptions, Justify, Kinsoku, KinsokuShoriType, LineCap, LineJoin, Mojikumi, Node, NodeId, NodeKind, ParaDirection, ParaStyle,
+    PathAlign, PathEffect, ScriptMetrics, SingleWordJustify, TabAlign, TabStop, TextKind, TextObject, TextRun, VerticalAlign,
 };
 
 use super::paints::writable_gradient;
 use crate::ai_ops::{self, block_spaced};
 use crate::gradient_key::gradient_key;
+use crate::import::OpenType;
 use crate::ps;
 
 mod char_sheets;
@@ -47,7 +48,7 @@ use para_sheets::ParaSheets;
 use sheets::{Sheets, StyleScales, same};
 
 /// What the text document holds of type, and what it leaves out.
-pub(in crate::ai_editing) const TYPE_ATTRIBUTES: &str = "attributes of type other than its font, size, leading, tracking, baseline shift, character rotation, kerning, language, horizontal and vertical scale, solid, pattern or gradient fill and its overprint, solid, pattern or gradient stroke and its weight, cap, join, miter limit and overprint, capitals, small capitals at the document's size, superscript and subscript at the document's proportions, Tate-chu-yoko, Standard Vertical Roman Alignment, Insert Aki, paragraph alignment, indents, space before and after, hyphenation, justification spacing and auto leading, tab stops, right-to-left direction, Kinsoku set, Kinsoku Shori Type, Burasagari and Bunri-Kinshi, built-in Mojikumi set, character and paragraph styles, type on a path's effect, alignment and its spacing where the path bends one way, and values of these past the limits of the editing data (for example too many tab stops in a paragraph or in the document, too many runs of kerning in a story, the kerning, language, hyphenation, justification, tab stops and Mojikumi set of type in a document too large to hold them, underline, kerning before a line's first character, languages the editing data has no number for, OpenType features, swatch links of its colors other than to spot colors, global process colors and Registration, tab leaders, decimal tabs aligned on a character other than a period, single word justification, lists, optical margin alignment, area type's inset spacing, vertical alignment and flow, a minimum first baseline with the Ascent first baseline, the fill and stroke of a type path, type on a path's spacing other than above 0 at Baseline or below 0 at Ascender alignment, with an effect other than Rainbow, in vertical type, where the path is straight or bends both ways, or on a large canvas where a whole number would move it by more than a quarter of a point, and an end bracket at the very end of an open path) are left out of the editing data for other apps";
+pub(in crate::ai_editing) const TYPE_ATTRIBUTES: &str = "attributes of type other than its font, size, leading, tracking, baseline shift, character rotation, kerning, language, horizontal and vertical scale, solid, pattern or gradient fill and its overprint, solid, pattern or gradient stroke and its weight, cap, join, miter limit and overprint, capitals, small capitals at the document's size, superscript and subscript at the document's proportions, Tate-chu-yoko, Standard Vertical Roman Alignment, Insert Aki, underline, strikethrough, ligatures, contextual and stylistic alternates, swashes, titling alternates, ordinals, fractions and figure styles, paragraph alignment, indents, space before and after, hyphenation, justification spacing and auto leading, Single Word Justification, tab stops with their leaders (the first eight characters, without control characters) and decimal characters, right-to-left direction, Kinsoku set, Kinsoku Shori Type, Burasagari and Bunri-Kinshi, Kurikaeshi Moji Shori, Roman Hanging Punctuation, the Single-line or Every-line Composer, built-in Mojikumi set, character and paragraph styles, area type's inset spacing, type on a path's effect, alignment and its spacing where the path bends one way, and values of these past the limits of the editing data (for example too many tab stops in a paragraph or in the document, too many runs of kerning in a story, the kerning, language, hyphenation, justification, tab stops and Mojikumi set of type in a document too large to hold them, kerning before a line's first character, languages the editing data has no number for, other OpenType features, swatch links of its colors other than to spot colors, global process colors and Registration, lists, optical margin alignment, area type's vertical alignment and flow, a minimum first baseline with the Ascent first baseline, the fill and stroke of a type path, type on a path's spacing other than above 0 at Baseline or below 0 at Ascender alignment, with an effect other than Rainbow, in vertical type, where the path is straight or bends both ways, or on a large canvas where a whole number would move it by more than a quarter of a point, and an end bracket at the very end of an open path) are left out of the editing data for other apps";
 
 /// The version of the text document's form (`/98 << /0 n >>`), as the newest files users sent have it.
 const STREAM_VERSION: u32 = 14;
@@ -127,20 +128,7 @@ impl V {
             V::Fine(r) => decimals(*r, 10, out),
             V::Small(r) => decimals(*r, 8, out),
             V::Bool(b) => out.extend_from_slice(if *b { b"true" } else { b"false" }),
-            V::Str(s) => {
-                out.push(b'(');
-                let mut bytes = vec![0xfe, 0xff];
-                for u in s.encode_utf16() {
-                    bytes.extend_from_slice(&u.to_be_bytes());
-                }
-                for b in bytes {
-                    if matches!(b, b'(' | b')' | b'\\') {
-                        out.push(b'\\');
-                    }
-                    out.push(b);
-                }
-                out.push(b')');
-            }
+            V::Str(s) => ps::push_utf16_string(out, s),
             V::Name(n) => {
                 out.push(b'/');
                 out.extend_from_slice(n.as_bytes());
@@ -324,7 +312,7 @@ fn needs_place(p: &Paint) -> bool {
 /// is `xf` into the document's.
 fn place(p: &mut Paint, xf: Affine) {
     match p {
-        Paint::Pattern { xf: own, .. } => *own = xf * *own,
+        Paint::Pattern { xf: own, .. } => *own = ai_ops::keep_flat(*own, xf * *own),
         Paint::Gradient(g) => g.transform(xf),
         _ => {}
     }
@@ -556,7 +544,7 @@ fn story_options(story: &mut V, block: bool, [chars, paras]: [&Sheets; 2], f: &m
     }
     // The hyphenation options, tab stops, Mojikumi set and justification options of a paragraph,
     // and the language of a run.
-    let para: [&[u32]; 4] = [&[10, 11, 12, 13, 14, 15], &[30], &[MOJIKUMI], if block { &[] } else { &[7, 17, 18, 19] }];
+    let para: [&[u32]; 4] = [&[10, 11, 12, 13, 14, 15], &[30], &[MOJIKUMI], if block { &[] } else { &[7, 17, 18, 19, SINGLE_WORD] }];
     let char: [&[u32]; 1] = [&[38]];
     let (para_unset, char_unset) = (para_sheets::unset(&[]), char_sheets::unset(&[]));
     // The paragraphs the next runs are in, the last first: the characters left of each and the place
@@ -975,6 +963,16 @@ fn brackets(kind: &TextKind, segments: &[[f64; 8]]) -> [f64; 2] {
     [s, e]
 }
 
+/// The inset of area type with the options `o` in the units of the text document, `scale` document
+/// points each: 0 for none. `None` for one the reader's `AreaFrame` would read as another, there or
+/// in the document's points, of which the canvas has `canvas_scale` to one of its own
+/// ([`TextDoc::canvas_scale`]).
+fn held_inset(o: &AreaOptions, scale: f64, canvas_scale: f64) -> Option<f64> {
+    let inset = o.inset / scale;
+    let read = 0.0..=crate::import::MAX_AREA_LENGTH;
+    (read.contains(&inset) && read.contains(&(inset * canvas_scale))).then_some(inset)
+}
+
 /// The number that spaces type on a path `t` as it is spaced (its `path_spacing`), at `scale`
 /// (document points to a unit of the text document), as the reader's `Story::space_on_path` reads
 /// it: a whole number, as files keep it, so the spacing may move by up to a quarter of a point of the
@@ -1113,6 +1111,18 @@ fn eight_decimals(v: f64) -> f64 {
     (v * 1e8).round() / 1e8
 }
 
+/// Has `text` characters that automatic kerning sets on their proportional widths?
+fn has_east_asian(text: &str) -> bool {
+    text.chars().any(vectorcraft_text::is_cjk)
+}
+
+/// Does key 11 of a run of `text` in style `st` hold its Proportional Metrics? Only automatic
+/// kerning by the font's own pairs sets East Asian characters on their proportional widths, and
+/// other characters have none to keep.
+fn holds_proportional_metrics(st: &CharStyle, text: &str) -> bool {
+    st.proportional_metrics && !st.optical_kerning && st.kerning != Some(0.0) && has_east_asian(text)
+}
+
 /// The manual kerning of characters in style `st` that key 8 of their story's text holds, as the
 /// reader's `manual_kerning` reads it, in thousandths of an em. `None` for automatic kerning, for a
 /// value the reader doesn't read, and for a 0 without optical kerning, which key 11 of the run holds
@@ -1165,9 +1175,8 @@ fn held_hyphenation(h: &HyphenationOptions, scale: f64) -> HyphenationOptions {
     }
 }
 
-/// Justification options `j` as the reader's `para_style` reads keys 7 and 17 to 19 back: percent
-/// to four decimals, in the ranges of the options, an Auto Leading of 0 as the default and no Single
-/// Word Justification.
+/// Justification options `j` as the reader's `para_style` reads keys 7 and 17 to 20 back: percent
+/// to four decimals, in the ranges of the options, and an Auto Leading of 0 as the default.
 fn held_justification(j: &JustificationOptions) -> JustificationOptions {
     let d = JustificationOptions::default();
     let percent = |v: f64| crate::import::justification_percent(v / 100.0);
@@ -1176,7 +1185,7 @@ fn held_justification(j: &JustificationOptions) -> JustificationOptions {
         letter_spacing: j.letter_spacing.map(percent),
         glyph_scaling: j.glyph_scaling.map(percent),
         auto_leading: Some(percent(j.auto_leading)).filter(|v| *v > 0.0).unwrap_or(d.auto_leading),
-        ..d
+        single_word: j.single_word,
     };
     held.keep_in_range();
     held
@@ -1187,13 +1196,13 @@ fn held_justification(j: &JustificationOptions) -> JustificationOptions {
 fn justification_held(j: &JustificationOptions) -> bool {
     let held = held_justification(j);
     let percents = |j: &JustificationOptions| [j.word_spacing, j.letter_spacing, j.glyph_scaling, [j.auto_leading; 3]].concat();
-    held.single_word == j.single_word && percents(&held).iter().zip(percents(j)).all(|(a, b)| (a - b).abs() <= 1e-4)
+    percents(&held).iter().zip(percents(j)).all(|(a, b)| (a - b).abs() <= 1e-4)
 }
 
 /// Tab stops `tabs` as the reader's `Texts::para` reads key 30 back, at `scale` (document points to a
 /// unit of the text document): those at a position it reads, sorted, one at a place (by their
-/// positions as written, which the reader compares), without leaders, decimal stops aligned on a
-/// period, at most [`crate::import::MAX_TABS`].
+/// positions as written, which the reader compares), with the leaders it reads
+/// ([`crate::import::held_leader`]), at most [`crate::import::MAX_TABS`].
 fn held_tabs(tabs: &[TabStop], scale: f64) -> Vec<TabStop> {
     #[cfg(test)]
     TAB_LISTS.set(TAB_LISTS.get() + 1);
@@ -1201,12 +1210,12 @@ fn held_tabs(tabs: &[TabStop], scale: f64) -> Vec<TabStop> {
     let mut held: Vec<TabStop> = tabs
         .iter()
         .filter(|t| (0.0..=crate::import::MAX_TAB_POSITION).contains(&written(t)))
-        // A stop of another alignment doesn't use its character.
         .map(|t| TabStop {
             position: t.position,
             align: t.align,
-            leader: String::new(),
-            align_on: if t.align == TabAlign::Decimal { '.' } else { t.align_on },
+            leader: crate::import::held_leader(&t.leader),
+            // The reader takes a control character as a period.
+            align_on: if t.align_on.is_control() { '.' } else { t.align_on },
         })
         .collect();
     held.sort_by(|a, b| a.position.total_cmp(&b.position));
@@ -1215,10 +1224,29 @@ fn held_tabs(tabs: &[TabStop], scale: f64) -> Vec<TabStop> {
     held
 }
 
-/// Justification options `j` ([`held_justification`]) as the text document's keys 7 and 17 to 19.
-fn justification_entries(j: &JustificationOptions) -> [(u32, V); 4] {
+/// The key of Single Word Justification.
+const SINGLE_WORD: u32 = 20;
+
+/// Justification options `j` ([`held_justification`]) as the text document's keys 7 and 17 to 20.
+/// `rtl`: they are a right-to-left paragraph's, whose left and right alignments of a single word are
+/// each other's.
+fn justification_entries(j: &JustificationOptions, rtl: bool) -> [(u32, V); 5] {
     let spacing = |s: [f64; 3]| V::List(s.iter().map(|v| real(v / 100.0)).collect());
-    [(7, real(j.auto_leading / 100.0)), (17, spacing(j.word_spacing)), (18, spacing(j.letter_spacing)), (19, spacing(j.glyph_scaling))]
+    let single_word = match j.single_word {
+        SingleWordJustify::AlignLeft if rtl => 1,
+        SingleWordJustify::AlignRight if rtl => 0,
+        SingleWordJustify::AlignLeft => 0,
+        SingleWordJustify::AlignRight => 1,
+        SingleWordJustify::AlignCenter => 2,
+        SingleWordJustify::FullJustify => 6,
+    };
+    [
+        (7, real(j.auto_leading / 100.0)),
+        (17, spacing(j.word_spacing)),
+        (18, spacing(j.letter_spacing)),
+        (19, spacing(j.glyph_scaling)),
+        (SINGLE_WORD, V::Int(single_word)),
+    ]
 }
 
 /// Hyphenation options `h` ([`held_hyphenation`]) at `scale` as the text document's keys 10 to 15.
@@ -1233,8 +1261,9 @@ fn hyphenation_entries(h: &HyphenationOptions, scale: f64) -> [(u32, V); 6] {
     ]
 }
 
-/// Tab stops `tabs` ([`held_tabs`]) at `scale` as the text document's key 30, each its position and
-/// alignment. An empty list is no stops of the paragraph's own.
+/// Tab stops `tabs` ([`held_tabs`]) at `scale` as the text document's key 30, each its position,
+/// alignment, leader and the character a decimal stop aligns on, the last two where they aren't none
+/// and a period. An empty list is no stops of the paragraph's own.
 fn tab_entry(tabs: &[TabStop], scale: f64) -> (u32, V) {
     let stop = |t: &TabStop| {
         let align = match t.align {
@@ -1243,7 +1272,14 @@ fn tab_entry(tabs: &[TabStop], scale: f64) -> (u32, V) {
             TabAlign::Right => 2,
             TabAlign::Decimal => 3,
         };
-        dict(vec![(0, real(t.position / scale)), (1, V::Int(align))])
+        let mut d = vec![(0, real(t.position / scale)), (1, V::Int(align))];
+        if !t.leader.is_empty() {
+            d.push((2, V::Str(t.leader.clone())));
+        }
+        if t.align_on != '.' {
+            d.push((3, V::Str(t.align_on.to_string())));
+        }
+        dict(d)
     };
     (30, dict(vec![(0, V::List(tabs.iter().map(stop).collect()))]))
 }
@@ -1293,6 +1329,10 @@ fn held_para(p: &ParaStyle, hangul: bool, style_name: Option<String>, scale: f64
         kinsoku_type: p.kinsoku_type,
         burasagari: p.burasagari,
         bunri_kinshi: p.bunri_kinshi,
+        roman_hanging: p.roman_hanging,
+        kurikaeshi_moji_shori: p.kurikaeshi_moji_shori,
+        // Whether it breaks one line at a time is held, not the Standard or Balanced form.
+        composer: if p.composer.is_single_line() { Composer::SingleLine } else { Composer::EveryLine },
         // The text document has no Korean Line Break Anywhere: it reads back off, which
         // changes only the lines of a paragraph with Hangul in it.
         korean_line_break_anywhere: p.korean_line_break_anywhere && !hangul,
@@ -1344,6 +1384,9 @@ fn held_char(s: &CharStyle, [fill, stroke]: [Paint; 2], style_name: Option<Strin
         language: s.language.clone().filter(|l| crate::import::dictionary_language_code(l).is_some()),
         aki_left: held_aki(s.aki_left),
         aki_right: held_aki(s.aki_right),
+        underline: s.underline,
+        strikethrough: s.strikethrough,
+        features: crate::import::held_features(&s.features),
         ..CharStyle::default()
     }
 }
@@ -1384,9 +1427,9 @@ fn loses(
         Paint::Solid { color, .. } if !linked(p) => Paint::solid(*color),
         other => other.clone(),
     };
-    let mut run_lost = |s: &CharStyle| {
+    let run_lost = |r: &TextRun| {
         // What draws nothing isn't lost.
-        let s = drawn(s.clone());
+        let s = drawn(r.style.clone());
         let style_name = s.style_name.clone().filter(|name| char_styles.holds(name));
         // A Lab color is written as RGB, unless an art style holds it with its link.
         let lab = |p: &Paint| matches!(p, Paint::Solid { color: Color::Lab { .. }, .. }) && !linked(p);
@@ -1394,6 +1437,7 @@ fn loses(
             // Key 11 holds a kerning of 0 without optical kerning, key 8 of the story the others.
             kerning: s.kerning.filter(|k| *k == 0.0 || held_kerning(&s).is_some()),
             optical_kerning: s.optical_kerning,
+            proportional_metrics: holds_proportional_metrics(&s, &r.text),
             overprint_fill: s.overprint_fill,
             // Not part of the look, so losing it isn't reported.
             new_type: s.new_type,
@@ -1420,7 +1464,7 @@ fn loses(
     };
     let area = AreaOptions::default();
     let text = t.plain_text();
-    t.runs.iter().any(|r| run_lost(&r.style))
+    t.runs.iter().any(run_lost)
         || kerning_past_reader(&t.runs)
         || stored_paras(t).iter().any(para_lost)
         || text.split('\n').enumerate().any(text_lost)
@@ -1429,7 +1473,7 @@ fn loses(
         || !t.fractional_widths
         || t.type_path_appearance().is_some()
         || (matches!(t.kind, TextKind::Area { .. })
-            && (t.area.inset != area.inset
+            && (held_inset(&t.area, scale, canvas_scale).is_none()
                 || t.area.vertical_align != VerticalAlign::default()
                 || t.area.flow != area.flow
                 || t.area.fit != area.fit
@@ -1441,6 +1485,12 @@ fn loses(
                 // The writer writes type that starts before its open path starting at the
                 // path's start.
                 || t.kind.starts_before_path()))
+}
+
+/// The OpenType settings `o` as the text document's keys 18 to 30, all of them.
+fn open_type_entries(o: OpenType) -> Vec<(u32, V)> {
+    let (figure_key, figures) = o.figures();
+    o.switches().map(|(key, on)| (key, V::Bool(on))).chain([(figure_key, V::Int(figures))]).collect()
 }
 
 /// Key 35 of a run in style `st`, as the reader's `Texts::style` reads it: 3 for Tate-chu-yoko, 1
@@ -2061,10 +2111,10 @@ impl TextDoc {
         i as i64
     }
 
-    /// The character attributes of a run in style `st` (its patterns placed in the document,
-    /// [`placed_run`]), at `scale` (document points to a unit of the text document), as the
-    /// reader's `Texts::style` reads them.
-    fn char_features(&mut self, st: &CharStyle, scale: f64) -> V {
+    /// The character attributes of a run in style `st` (its patterns placed in the
+    /// document, [`placed_run`]), at `scale` (document points to a unit of the text document), as the
+    /// reader's `Texts::style` reads them. `east_asian` says whether the run contains East Asian text.
+    fn char_features(&mut self, st: &CharStyle, east_asian: bool, scale: f64) -> V {
         let font = self.font(st);
         let num = |v: f64, d: f64| if v.is_finite() { v } else { d };
         // Sizes to eight decimals: the reader reads a size of 0 as none.
@@ -2086,12 +2136,14 @@ impl TextDoc {
         if turn != 0.0 {
             d.push((10, real(turn)));
         }
-        // The automatic kerning, as the reader reads key 11: 0 none, 2 optical. No key is the
-        // font's own, except where the run's style sets one ([`char_sheets::unset`]). Manual kerning is
-        // in key 8 of the story's text ([`kern_runs`]).
+        // The automatic kerning, as the reader reads key 11: 0 none, 2 optical, 3 the font's own with
+        // East Asian characters on their full widths. No key is the font's own with those characters
+        // on their proportional widths, except where the run's style sets one
+        // ([`char_sheets::unset`]). Manual kerning is in key 8 of the story's text ([`kern_runs`]).
         match st.kerning {
             _ if st.optical_kerning => d.push((11, V::Int(2))),
             Some(0.0) => d.push((11, V::Int(0))),
+            _ if !st.proportional_metrics && east_asian => d.push((11, V::Int(3))),
             _ => {}
         }
         let caps = if st.all_caps {
@@ -2109,6 +2161,16 @@ impl TextDoc {
             CharPosition::Subscript(_) => 2,
         };
         d.push((13, V::Int(position)));
+        // Strikethrough and Underline, and the OpenType settings that aren't at their defaults. No
+        // key is off or the default, except where the run's style sets one ([`char_sheets::unset`]).
+        for (key, on) in [(15, st.strikethrough), (16, st.underline)] {
+            if on {
+                d.push((key, V::Int(1)));
+            }
+        }
+        let default = open_type_entries(OpenType::default());
+        let own = open_type_entries(OpenType::of_tags(&st.features));
+        d.extend(own.into_iter().zip(&default).filter(|((_, own), (_, default))| !same(own, default)).map(|(own, _)| own));
         d.push((35, V::Int(baseline_direction(st))));
         // The dictionary language, as the reader's `dictionary_language` numbers them. No key is
         // type without a language of its own, except where the run's style sets one
@@ -2167,6 +2229,8 @@ impl TextDoc {
             Justify::Left => 0,
             Justify::Right => 1,
             Justify::Center => 2,
+            Justify::JustifyLeft if rtl => 4,
+            Justify::JustifyRight if rtl => 3,
             Justify::JustifyLeft => 3,
             Justify::JustifyRight => 4,
             Justify::JustifyCenter => 5,
@@ -2182,12 +2246,12 @@ impl TextDoc {
             (5, len(p.space_after)),
         ];
         // The justification options as shares (1.0 is 100%): Auto Leading, then Word Spacing, Letter
-        // Spacing and Glyph Scaling, each `[min, desired, max]`. No keys are the defaults, except
-        // where the paragraph's style sets others ([`para_sheets::unset`]), and so are no hyphenation
-        // options and no tab stops.
+        // Spacing and Glyph Scaling, each `[min, desired, max]`, and Single Word Justification. No keys
+        // are the defaults, except where the paragraph's style sets others ([`para_sheets::unset`]),
+        // and so are no hyphenation options and no tab stops.
         let j = held_justification(&p.justification);
         if j != JustificationOptions::default() {
-            d.extend(justification_entries(&j));
+            d.extend(justification_entries(&j, rtl));
         }
         // The hyphenation options, for a paragraph with any of its own.
         let h = held_hyphenation(&p.hyphenation, scale);
@@ -2196,7 +2260,11 @@ impl TextDoc {
         }
         d.extend([
             (9, V::Bool(p.hyphenate)),
+            (21, V::Bool(p.roman_hanging)),
             (23, V::Bool(p.bunri_kinshi)),
+            (26, V::Bool(p.kurikaeshi_moji_shori)),
+            // The Every-line Composer, and the Balanced ones with it.
+            (29, V::Bool(!p.composer.is_single_line())),
             (
                 24,
                 V::Int(match p.burasagari {
@@ -2285,8 +2353,9 @@ impl TextDoc {
                 piece.push('\r');
             }
             text.push_str(&piece);
+            let east_asian = has_east_asian(&r.text);
             for (i, (n, sheet)) in self.paragraph_stretches(t, &piece, &mut para).into_iter().enumerate() {
-                let features = self.char_features(&r.style, scale);
+                let features = self.char_features(&r.style, east_asian, scale);
                 let run = self.char_sheets.run(r.style.style_name.as_deref(), features, sheet);
                 match char_runs.last_mut() {
                     // One run where it keeps the same attributes in both paragraphs.
@@ -2301,7 +2370,7 @@ impl TextDoc {
             text.push('\r');
             let style = t.runs.first().map(|r| r.style.clone()).unwrap_or_default();
             self.lost |= held_kerning(&style).is_some();
-            let features = self.char_features(&style, scale);
+            let features = self.char_features(&style, false, scale);
             let sheet = self.para_sheets.place(t.para_at(0));
             char_runs.push((self.char_sheets.run(style.style_name.as_deref(), features, sheet), 1));
         }
@@ -2404,6 +2473,8 @@ impl TextDoc {
                 let o = &t.area;
                 data.extend([(3, V::Int(o.rows.max(1) as i64)), (4, V::Int(o.columns.max(1) as i64))]);
                 data.extend([(7, real(o.row_gutter.unwrap_or(o.gutter) / scale)), (8, real(o.gutter / scale))]);
+                // Files leave out an inset of 0.
+                data.extend(held_inset(o, scale, self.canvas_scale).filter(|v| *v > 0.0).map(|v| (9, real(v))));
                 let kind = match o.first_baseline {
                     FirstBaseline::Ascent => None,
                     FirstBaseline::Fixed => Some(0),
@@ -3388,7 +3459,16 @@ mod tests {
             };
             let ((full, whole_story), (least, bare_story)) = (alone(&frames), alone(&bare));
             assert!(least < full, "{label}: {least} {full}");
-            let keys = [(" /8 <<", true), (" /38 ", true), (" /13 2", true), (" /17 [", true), (" /28 ", true), (" /30 ", true), (" /11 0", false)];
+            let keys = [
+                (" /8 <<", true),
+                (" /38 ", true),
+                (" /13 2", true),
+                (" /17 [", true),
+                (" /20 6", true),
+                (" /28 ", true),
+                (" /30 ", true),
+                (" /11 0", false),
+            ];
             for (key, held) in keys {
                 assert!(whole_story.contains(key), "{label}: {key} {whole_story}");
                 assert_eq!(bare_story.contains(key), !held, "{label}: {key} {bare_story}");

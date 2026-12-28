@@ -293,7 +293,7 @@ pub const PREF_PLACEMENT: &[Page] = &[
                     "hidePropertiesSnapOptions",
                 ],
             ),
-            section("Menus", &["menuToggleCheckmarks"]),
+            section("Menus", &["menuToggleCheckmarks", "windowPanelsInOneList"]),
             section("Document Tabs", &["openDocumentsAsTabs", "largeTabs", "compactTabs", "regularWidthTabTitles"]),
             section("Window", &["systemTitleBar", "appTitleBar", "linuxDisplayServer"]),
             section("UI Scaling", &["uiScaling", "scaleCursorWithUi"]),

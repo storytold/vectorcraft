@@ -146,6 +146,19 @@ fn a_mix_of_lab_spot_inks_multiplies_their_light() {
         let written = color([1.0 - s.offset, s.offset]);
         assert!(near(written, s.color), "at {}: {written:?} is not {:?}", s.offset, s.color);
     }
+    // From no tint of coral to all of it, then to sage: the tints of the one ink show in the same colors too.
+    let mut tints = g.gradient.clone();
+    let mut none = tints.stops[0].clone();
+    (none.tint, none.color) = (0.0, CORAL.tinted(0.0));
+    tints.stops[0].offset = 0.5;
+    tints.stops.insert(0, none);
+    let shown = vectorcraft_doc::inks::shown_gradient(&d, &tints).expect("two inks printed over each other");
+    assert!(shown.stops.len() > 3 && shown.stops.iter().any(|s| s.offset > 0.0 && s.offset < 0.5), "{:?}", shown.stops);
+    for s in &shown.stops {
+        let (coral, sage) = if s.offset <= 0.5 { (s.offset * 2.0, 0.0) } else { (2.0 - s.offset * 2.0, s.offset * 2.0 - 1.0) };
+        let written = color([coral, sage]);
+        assert!(near(written, s.color), "at {}: {written:?} is not {:?}", s.offset, s.color);
+    }
 }
 
 /// A document can hold an ink past Lab's range of a and b, which `/Range` clips only once the tint

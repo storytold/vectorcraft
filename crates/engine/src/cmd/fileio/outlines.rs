@@ -594,9 +594,10 @@ impl Regions {
 /// [`clips_by`] gives that object as its `live`, found without a lookup by id. `clips` tells that `nodes`
 /// are the members of a clip group or clipping layer, and `part` that they are in a clipping path.
 fn clipping_lives(nodes: &[Arc<Node>], clips: bool, part: bool, out: &mut Vec<Vec<NodeId>>) {
+    let clip_at = if clips { vectorcraft_doc::clipping_path_in(nodes) } else { None };
     for (i, n) in nodes.iter().enumerate() {
         // A clip group clips by its clipping path alone, also in another clipping path.
-        let part = if clips { i == 0 } else { part };
+        let part = clip_at.map_or(part, |at| at == i);
         if part && is_live(n) {
             let mut types = vec![];
             n.walk(&mut |c| types.extend(is_type(c).then_some(c.id)));
@@ -672,7 +673,7 @@ impl Wraps {
     fn shape(&mut self, n: &Node, first: usize) {
         match &n.kind {
             NodeKind::Group { children, clip: false } => children.iter().for_each(|c| self.shape(c, first)),
-            NodeKind::Group { children, clip: true } => children.first().into_iter().for_each(|c| self.shape(c, first)),
+            NodeKind::Group { clip: true, .. } => n.clipping_path().into_iter().for_each(|c| self.shape(c, first)),
             _ => {
                 let below = first..self.flows.len();
                 n.walk(&mut |c| {
@@ -713,7 +714,7 @@ fn holds(doc: &Document, holder: NodeId, id: NodeId) -> bool {
 /// Whether type `id` of `doc` is in a clipping path that paints as its type does, and paints there, shown
 /// or hidden. What it paints then becomes outlines of its own beside the region. Type in a clip group or
 /// layer within the clipping path gives only its shape, unless that object has fills or strokes of its
-/// own for which the clipping path paints it whole, with the type in it ([`Node::clip_paint`]).
+/// own for which the clipping path paints it whole, with the type in it that paints ([`paints_in`]).
 fn paints_beside_region(doc: &Document, id: NodeId) -> bool {
     let Clips::Part { holder, live: None } = clips_by(doc, id) else { return false };
     if !painted_clipping_piece(doc, id) || !doc.node(id).is_some_and(Node::paints_as_clip) {
@@ -727,11 +728,30 @@ fn paints_beside_region(doc: &Document, id: NodeId) -> bool {
         return false;
     }
     let Some(paint) = doc.node(holder).and_then(Node::clipping_path).map(|clip| clip.clip_paint()) else { return false };
-    let mut painted = false;
-    for piece in paint.fill.iter().chain(&paint.stroke) {
-        piece.walk(&mut |n| painted |= n.id == id);
+    let mut searched = HashSet::new();
+    paint.fill.iter().chain(&paint.stroke).any(|piece| paints_in(piece, id, &mut searched))
+}
+
+/// Whether `n`, art that is drawn, draws object `id` as `n` or in it. Of the clipping path of a clip
+/// group or layer it draws only what that paints ([`Node::clip_paint`]): the rest gives only a region.
+/// The fills and the strokes of a clipping path hold the same clip groups and layers, so each is searched
+/// once: `searched` names those without `id`.
+pub(super) fn paints_in(n: &Node, id: NodeId, searched: &mut HashSet<NodeId>) -> bool {
+    if n.id == id {
+        return true;
     }
-    painted
+    let clip = n.clipping_path_index();
+    if clip.is_some() && !searched.insert(n.id) {
+        return false;
+    }
+    n.children().into_iter().flatten().enumerate().any(|(i, c)| {
+        if Some(i) == clip {
+            let paint = c.clip_paint();
+            paint.fill.iter().chain(&paint.stroke).any(|piece| paints_in(piece, id, searched))
+        } else {
+            paints_in(c, id, searched)
+        }
+    })
 }
 
 /// Add the type of `n` and the objects in it to `out`, opacity masks left out. `around` tells what

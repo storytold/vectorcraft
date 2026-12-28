@@ -98,7 +98,7 @@ fn the_window_menu_opens_the_panel_and_no_workspace_shows_it_first() {
     let mut app = app(store(&folder), Arc::new(InlineJobs));
     assert!(!crate::panel_docking::open(&app.ui, FONTS_ID));
     let entries = crate::menus::menu_entries(&app);
-    let item = entries.iter().find(|entry| entry.path == ["Window"] && entry.label == "Fonts").expect("Window > Fonts");
+    let item = entries.iter().find(|entry| entry.path == ["Window", "Type"] && entry.label == "Fonts").expect("Window > Type > Fonts");
     let (id, params) = crate::menus::click_target(&item.label, item.command.as_deref().unwrap(), &item.params);
     crate::menus::invoke(&mut app, &id, params);
     assert!(crate::panel_docking::showing(&app.ui, FONTS_ID));
