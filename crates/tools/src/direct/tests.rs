@@ -1543,7 +1543,7 @@ fn shift_actions_that_only_take_away_select_no_more() {
     part.anchors.insert(a, BTreeSet::from([(0, 0), (0, 1)]));
     let mut segment = part.clone();
     segment.segments.insert(a, BTreeSet::from([(0, 0)]));
-    let guided = Selection { guides: vec![guide], ..Selection::default() };
+    let guided = Selection { guides: vec![guide], ..Default::default() };
     let anchors = |refs: Value, mode: &str| Action::Exec("select.anchorsMany".into(), json!({"items": [{"id": a.0, "anchors": refs}], "mode": mode}));
     let object = || Action::Exec("select.toggle".into(), json!({"id": a.0}));
     let anchor = |ai: usize| Action::Exec("select.anchors".into(), json!({"id": a.0, "anchors": [[0, ai]], "mode": "toggle"}));
