@@ -88,14 +88,13 @@ fn has_unnamed_template_source<'b>(n: &Node, base: &dyn Fn(&str) -> Option<&'b s
         || n.children().into_iter().flatten().any(|c| has_unnamed_template_source(c, base))
 }
 
-/// The symbols that the instances in `n` (its opacity masks included) show. An inline graphic of type
-/// is no instance: a symbol may show itself inline, as an empty slot ([`Document::inline_art_bounds`]).
-fn placed_symbols(n: &Node) -> Vec<&str> {
+/// The symbols referenced by instances and, when requested, inline graphics, including in opacity masks.
+pub fn art_symbol_references(n: &Node, inline_graphics: bool) -> Vec<&str> {
     let mut out = vec![];
-    crate::swatches::walk_with_masks(n, &mut |c| {
-        if let NodeKind::SymbolInstance { symbol, .. } = &c.kind {
-            out.push(symbol.as_str());
-        }
+    crate::swatches::walk_with_masks(n, &mut |c| match &c.kind {
+        NodeKind::SymbolInstance { symbol, .. } => out.push(symbol.as_str()),
+        NodeKind::Text(t) if inline_graphics => out.extend(t.runs.iter().filter_map(|r| r.inline.as_ref()).map(|i| i.symbol.as_str())),
+        _ => {}
     });
     out
 }
@@ -191,7 +190,7 @@ impl VariantLookup {
             if name == of || self.base(doc, name) == Some(of) {
                 return true;
             }
-            todo.extend(self.symbol(doc, name).into_iter().flat_map(|s| placed_symbols(&s.art)));
+            todo.extend(self.symbol(doc, name).into_iter().flat_map(|s| art_symbol_references(&s.art, false)));
         }
         false
     }
@@ -315,7 +314,7 @@ impl Document {
     /// art of the symbols it holds instances of? An instance of a variant of `name` counts as one of
     /// `name`.
     pub fn art_holds_symbol(&self, n: &Node, name: &str) -> bool {
-        VariantLookup::default().symbols_hold(self, placed_symbols(n), name)
+        VariantLookup::default().symbols_hold(self, art_symbol_references(n, false), name)
     }
 
     /// Is one of the symbols `names` symbol `of` (or a variant of it), or does its art hold an instance

@@ -10,8 +10,9 @@ pub enum Owner {
     /// The active document when asked, made active before the continuation runs. Closing or
     /// reverting it retires the request.
     Document,
-    /// As [`Owner::Document`] while the file dialog is open, for a file whose bytes were made before it opened:
-    /// what a replace question allows after that goes on whatever is open.
+    /// The active document when asked, for a file whose bytes were made before the file dialog opened. The dialog's
+    /// answer makes that document active, and goes on without it once it was closed or reverted. What a replace
+    /// question allows after that goes on whatever is open.
     MadeFile,
     /// Acts on no document (an app preference, a library, a shortcut set): it goes on whatever is open.
     Free,

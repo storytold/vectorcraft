@@ -588,6 +588,35 @@ fn mojikumi_menu_tells_a_custom_set_from_the_preset_of_its_name() {
     }
 }
 
+#[test]
+fn last_mojikumi_menu_entry_opens_settings_without_formatting() {
+    use crate::dialogs::mojikumi_sets::COMMAND;
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+
+    let (mut app, id) = editing_text("「あ」。");
+    app.run(COMMAND, json!({"sets": [{"name": "Editorial", "base": "betaGumi"}]})).unwrap();
+    app.run("text.setFormat", json!({"id": id, "mojikumi": "none"})).unwrap();
+    app.session.prefs.show_east_asian_options = true;
+    app.ui.paragraph_hide_options = false;
+    let state = app.session.active().unwrap();
+    let (before, undo) = (state.doc.clone(), state.history.undo.len());
+    let mut panel = Panel::new(app, show);
+    panel.room(egui::vec2(400.0, 1000.0));
+    panel.click_role("Mojikumi Set", Role::COMBO_BOX);
+    for _ in 0..=mojikumi_sets().len() {
+        panel.key(egui::Key::ArrowDown, egui::Modifiers::NONE);
+    }
+    panel.key(egui::Key::Enter, egui::Modifiers::NONE);
+
+    let app = panel.app();
+    let opened = app.dialogs().unwrap().with(|host| host.open_dialogs()).pop().unwrap();
+    assert_eq!(opened.key.as_deref(), Some(COMMAND));
+    let state = app.session.active().unwrap();
+    assert_eq!(state.doc, before);
+    assert_eq!(state.history.undo.len(), undo);
+}
+
 /// Kinsoku Shori Type: the menu's item sets the type of the paragraphs the Type tool's selection
 /// touches in one undo step, and none is checked while the selected paragraphs differ.
 #[test]

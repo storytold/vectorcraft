@@ -161,7 +161,9 @@ impl Node {
     /// This object, a clipping path or art in one, with each placed document in it as a clip group of
     /// its art, clipped to its frame, so it clips by the frames and still holds the art. The placed
     /// document's effects are on it and on its frame, as they reshape both. Clip groups and live
-    /// objects in this object stay as they are. `None` when nothing changes.
+    /// objects in this object stay as they are, but for the marked copy of a raised member
+    /// ([`crate::NodeExtras::raised_copy`]), whose art changes as the member does. `None` when nothing
+    /// changes.
     pub(crate) fn with_framed_placed_art(&self) -> Option<Node> {
         if let NodeKind::PlacedDocument(p) = &self.kind {
             let effects = self.appearance.effects.clone();
@@ -179,11 +181,13 @@ impl Node {
             }
             return Some(framed);
         }
-        if self.clips() || !matches!(self.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) {
+        if (self.clips() && !self.extras().raised_copy) || !matches!(self.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) {
             return None;
         }
+        // The first child of a clip group is the area where the member is raised.
+        let area = usize::from(self.clips());
         let mut out: Option<Node> = None;
-        for (i, c) in self.children().into_iter().flatten().enumerate() {
+        for (i, c) in self.children().into_iter().flatten().enumerate().skip(area) {
             if let Some(framed) = c.with_framed_placed_art()
                 && let Some(slot) = out.get_or_insert_with(|| self.clone()).children_mut().and_then(|ch| ch.get_mut(i))
             {
@@ -197,9 +201,11 @@ impl Node {
     /// region ([`Self::clip_shapes`]) as the path of its frame ([`Self::placed_frame`]), for code
     /// that evaluates the object without knowing that it clips. A live object that holds a placed
     /// document becomes the group of the art it clips by, with its effects; an envelope's type is
-    /// outlined by `text`. The placed documents in hidden members and in the source art of a Shaper
-    /// group add nothing and become their frames last, with what is left of the budget that live art
-    /// shares ([`MAX_GENERATED`]). `None` when nothing changes.
+    /// outlined by `text`. The placed documents in hidden members, in the source art of a Shaper
+    /// group and in the marked copies of raised members ([`crate::NodeExtras::raised_copy`]) add nothing
+    /// and become their frames last, with what is left of the budget that live art shares
+    /// ([`MAX_GENERATED`]). A copy then still draws what its member draws
+    /// ([`crate::intertwine::raised_runs`]). `None` when nothing changes.
     pub fn with_placed_frames(&self, text: Outliner) -> Option<Node> {
         let region = self.placed_frames_pass(text, true);
         // One budget for all of these, however many copies the live art has made of them.
@@ -220,7 +226,9 @@ impl Node {
             return placed.then(|| expanded_with_placed_frames(self, text, region_only));
         }
         let clips = self.clips();
-        let members = if clips { 1 } else { usize::MAX };
+        // The art of a raised copy adds nothing to the region, but an operation compares it with its member.
+        let copied = !region_only && self.extras().raised_copy;
+        let members = if clips && !copied { 1 } else { usize::MAX };
         let source = self.extras().shaper.is_some();
         // A clip group clips by its first child, shown or hidden.
         let shapes = |i: usize, c: &Node| clips || (c.visible && !(source && i == 0));
@@ -465,8 +473,9 @@ impl Node {
                 if n.extras().wrap.is_some() {
                     n.extras_mut().wrap = None;
                 }
-                // Type clips by all its letters, so its paint is not combined either.
-                if n.combines_letters() {
+                // Type clips by all its letters, so its paint is not combined either, also once it is art
+                // of its own without the mark of a clipping path.
+                if n.would_combine_letters() {
                     n.appearance.effects = n.appearance.effects_on_art();
                 }
                 n

@@ -83,7 +83,7 @@ impl Owner {
             Owner::Tools => Some(tl!("Tools").to_string()),
             Owner::Toolbar(id) => toolbar(*id),
             Owner::Strip(parent, first) => match tool_info(first) {
-                Some(tool) => Some(crate::i18n::fmt(tl!("{tool} Group"), &[("tool", tl!(tool.label))])),
+                Some(tool) => Some(crate::i18n::fmt(tl!("{tool} Group"), &[("tool", &crate::i18n::tool_name(crate::i18n::current(), tool))])),
                 None => parent.name(toolbar),
             },
         }
@@ -237,9 +237,10 @@ pub const BASIC: &[(&str, &[&[&str]])] = &[
 
 /// A tool's name with the key that picks it in the window of `ctx`, as its button's tip shows it.
 pub(crate) fn tip(ctx: &egui::Context, t: &ToolInfo) -> String {
+    let name = crate::i18n::tool_name(crate::i18n::current(), t);
     match commands::chord(ctx, &CommandRef::new(format!("tool:{}", t.id))) {
-        Some(chord) => format!("{} ({})", tl!(t.label), chord.display(crate::keymap::platform())),
-        None => tl!(t.label).to_string(),
+        Some(chord) => format!("{name} ({})", chord.display(crate::keymap::platform())),
+        None => name.into_owned(),
     }
 }
 
@@ -1436,14 +1437,14 @@ fn crop_options(app: &mut VectorcraftApp, ui: &mut Ui) {
     let state = BoxState::new([Point::new(r.x0, r.y0), Point::new(r.x1, r.y0), Point::new(r.x1, r.y1), Point::new(r.x0, r.y1)], pivot);
     let mut groups = TransformGroups::NONE;
     (groups.reference, groups.position, groups.size) = (true, true, true);
-    let out = TransformFields::new(tl!("Crop Box"), Bind::given(TransformRow::new(state, 0.0)), r, Bind::given(linked))
+    let fields = TransformFields::new(tl!("Crop Box"), Bind::given(TransformRow::new(state, 0.0)), r, Bind::given(linked))
         .rulers(rulers)
         .size_unit(SizeUnit::length(rulers.x, rulers.y))
         .length_decimals(crate::canvas::rulers::length_decimals)
         .reference_look(ReferencePointLook::Squares)
         .groups(groups)
-        .bar()
-        .show(ui);
+        .bar();
+    let out = crate::panels::transform::with_length_steps(app, fields).show(ui);
     if let Some(on) = out.linked {
         edits.push(("linked", json!(on)));
     }

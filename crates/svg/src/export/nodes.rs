@@ -4128,7 +4128,7 @@ fn knockout_import(w: &Writer, n: &Node, min_extent: f64) -> (bool, bool) {
                 !b.bytes.is_empty()
                     && !(shown.link.is_some() && w.opts.images == crate::ImageMode::Link)
                     && matches!(b.mime.as_str(), "image/png" | "image/jpeg" | "image/jpg" | "image/gif" | "image/webp" | "image/tiff")
-                    && image::guess_format(&b.bytes).is_ok()
+                    && vectorcraft_doc::cmyk::image_format(&b.bytes).is_some()
             });
             (no_effects && !n.is_distorted_image() && n.extras().colorize.is_none() && raster, false)
         }
@@ -5226,7 +5226,7 @@ mod stroke_placement_tests {
         use std::sync::Arc;
         use vectorcraft_doc::{Appearance, CharStyle, ImageBlob, InlineArt, LinkInfo, PlacedDocument, Symbol, TextObject, TextRun};
 
-        fn load(_: &PlacedDocument, bytes: &[u8]) -> Option<(Document, Node, Rect)> {
+        fn load(_: &PlacedDocument, bytes: &Arc<Vec<u8>>) -> Option<(Document, Node, Rect)> {
             let mut doc = Document::new(300.0, 300.0);
             let arc = BezPath::from_svg(std::str::from_utf8(bytes).ok()?).ok()?;
             let ap = Appearance::basic(Paint::None, Paint::solid(vectorcraft_color::Color::BLACK), 150.0);

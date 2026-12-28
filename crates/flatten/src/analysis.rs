@@ -644,7 +644,6 @@ impl Scratch {
             if generation_refusals() != before {
                 return None;
             }
-            effects::settle_raised_copies(&mut art);
             if sc.in_placed {
                 let place = |art: &mut Node| {
                     if moved {
@@ -1171,6 +1170,8 @@ impl Scratch {
                     carried.appearance.effects = distortion;
                     effects::take_live_effects(&self.doc, &mut carried, n, self.clipping || n.is_clipping_path());
                 }
+                // As in [`instance_group`].
+                effects::settle_raised_copies(&mut carried);
                 Some(carried)
             }
             NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } => {
@@ -1418,6 +1419,9 @@ impl Scratch {
         // Tile art can contain symbols and brushed strokes too. Classify and expand the art
         // they actually paint, with this file's brushes and composite fonts still in effect.
         if prepare {
+            // Every placement of the file paints with these tiles, so their type does not follow what
+            // takes the paths of the groups around this one.
+            let _shapes = effects::TypeOnOnePath::separate();
             // Resource tiles have their own coordinates and transparency context.
             let preserve_strokes = std::mem::replace(&mut self.preserve_strokes, false);
             let faces = std::mem::take(&mut self.faces);
@@ -1669,9 +1673,11 @@ pub fn instance_group(d: &Document, n: &Node) -> Option<Node> {
 fn instance_group_with_wrap(d: &Document, n: &Node) -> Option<(Node, bool)> {
     let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return None };
     let art = d.symbols.iter().find(|s| &s.name == symbol).map(|s| vectorcraft_render::instance_art(&s.art, n));
-    art.and_then(|a| effects::outline_art(Some(d), n, Some(&a))).map(|mut g| {
+    art.and_then(|a| effects::outline_art(Some(d), n, Some(&a))).map(|g| {
+        let (mut g, wrap_dropped) = carry_with_wrap(d, n, g, false);
+        // The effects of `n` count: under a hidden Pathfinder effect the copies stay marked.
         effects::settle_raised_copies(&mut g);
-        carry_with_wrap(d, n, g, false)
+        (g, wrap_dropped)
     })
 }
 
@@ -3357,8 +3363,25 @@ pub(super) fn effects_grid(fx: &[effects::RasterFx], bounds: Rect, grid: effects
 /// How far each of the effects `fx` on art over `bounds`, drawn on `grid`, carries what it runs on
 /// ([`effects::RasterFx::carries_on`]).
 pub(super) fn effects_carry(fx: &[effects::RasterFx], bounds: Rect, grid: effects::PixelGrid) -> Vec<f64> {
+    each_effect(fx, bounds, grid, effects::RasterFx::carries_on)
+}
+
+/// How far each of the effects `fx` on art over `bounds`, drawn on `grid`, reads around what it
+/// paints ([`effects::RasterFx::reads_on`]).
+fn effects_reads(fx: &[effects::RasterFx], bounds: Rect, grid: effects::PixelGrid) -> Vec<f64> {
+    each_effect(fx, bounds, grid, effects::RasterFx::reads_on)
+}
+
+/// `far` of each of the effects `fx` on art over `bounds`, drawn on `grid`: with what the ones
+/// before it paint, and the pixels it runs on.
+fn each_effect(
+    fx: &[effects::RasterFx],
+    bounds: Rect,
+    grid: effects::PixelGrid,
+    far: impl Fn(&effects::RasterFx, Rect, effects::PixelGrid) -> f64,
+) -> Vec<f64> {
     let grid = effects_pixels(fx, bounds, grid);
-    fx.iter().enumerate().map(|(i, one)| one.carries_on(effects_spread(&fx[..i], bounds), grid.before(&fx[i + 1..]))).collect()
+    fx.iter().enumerate().map(|(i, one)| far(one, effects_spread(&fx[..i], bounds), grid.before(&fx[i + 1..]))).collect()
 }
 
 /// How far the raster effects of the group or layer `n`, drawn on `grid`, and those of its fills and
@@ -3392,11 +3415,14 @@ pub(super) fn effects_source(n: &Node, shown: Rect, (bounds, whole): (Rect, Rect
     let own = effects_grid(&effects::raster_effects_of(&n.appearance.effects, n.id.0), whole, grid);
     let before = |shown: Rect, fx: &[Effect], bounds: Rect, grid: effects::PixelGrid| {
         let fx = effects::raster_effects_of(fx, n.id.0);
-        let carries = effects_carry(&fx, bounds, grid);
-        fx.iter().zip(carries).rev().fold(shown, |shown, (fx, carries)| {
+        let reads = effects_reads(&fx, bounds, grid);
+        fx.iter().zip(reads).rev().fold(shown, |shown, (fx, reads)| {
             shown.union(match fx {
-                effects::RasterFx::DropShadow { dx, dy, blur, .. } => (shown - craft_geom::Vec2::new(*dx, *dy)).inflate(1.5 * blur, 1.5 * blur),
-                _ => shown.inflate(carries, carries),
+                effects::RasterFx::DropShadow { dx, dy, .. } => {
+                    let reach = reads - dx.abs().max(dy.abs());
+                    (shown - craft_geom::Vec2::new(*dx, *dy)).inflate(reach, reach)
+                }
+                _ => shown.inflate(reads, reads),
             })
         })
     };
@@ -4091,6 +4117,60 @@ mod tests {
         assert!((source.x0 + far).abs() < 1e-9 && (source.y1 - 10.0 - far).abs() < 1e-9, "{source:?}");
     }
 
+    #[test]
+    fn the_source_of_a_narrow_shadow_reaches_the_adjacent_pixel() {
+        let page = Rect::new(0.0, 0.0, 10.0, 10.0);
+        let mut n = Node::group(vectorcraft_doc::NodeId(1), vec![]);
+        let grid = effects::PixelGrid { px: 3.0, line: 1.0 };
+        let shifted = page - craft_geom::Vec2::new(8.0, -12.0);
+        for (blur, reach) in [(0.5, grid.px), (4.0, 6.0)] {
+            n.appearance.effects =
+                vec![Effect { id: "stylize.dropShadow".into(), params: serde_json::json!({"x": 8, "y": -12, "blur": blur}), visible: true }];
+            let source = effects_source(&n, page, (page, page), grid);
+            assert_eq!(source, page.union(shifted.inflate(reach, reach)));
+        }
+    }
+
+    /// Feather, Unsharp Mask and Mosaic Tiles paint nothing past the art, but read what lies around
+    /// it: the adjacent pixel at least.
+    #[test]
+    fn the_source_of_an_effect_that_only_reads_around_the_art_holds_what_it_reads() {
+        let page = Rect::new(0.0, 0.0, 10.0, 10.0);
+        let mut n = Node::group(vectorcraft_doc::NodeId(1), vec![]);
+        for (id, radius, px, reach) in [
+            ("stylize.feather", 0.5, 1.0, 1.0),
+            ("stylize.feather", 4.0, 1.0, 6.0),
+            ("sharpen.unsharpMask", 0.5, 1.0, 1.5),
+            ("sharpen.unsharpMask", 0.5, 4.0, 4.0),
+            // Mosaic Tiles has no radius: its light reaches 3 pt.
+            ("texture.mosaicTiles", 0.0, 1.0, 3.0),
+            ("texture.mosaicTiles", 0.0, 4.0, 4.0),
+        ] {
+            let grid = effects::PixelGrid { px, line: 1.0 };
+            n.appearance.effects = vec![Effect { id: id.into(), params: serde_json::json!({"radius": radius}), visible: true }];
+            let source = effects_source(&n, page, (page, page), grid);
+            assert_eq!(source, page.inflate(reach, reach), "{id} with radius {radius} on {px} pt pixels");
+            // Only Unsharp Mask takes colors from there.
+            let carries = effects_carry(&effects::raster_effects(&n.appearance.effects), page, grid);
+            assert_eq!(carries, [if id == "sharpen.unsharpMask" { reach } else { 0.0 }], "{id} with radius {radius} on {px} pt pixels");
+        }
+        // Inner Glow blurs the outline around the art, unless it is at zero opacity. Outer Glow also grows it by
+        // a quarter of a grid pixel, which reads the whole pixels that this reaches into.
+        for (id, opacity, blur, px, reach) in [
+            ("stylize.innerGlow", 75, 4.0, 1.0, 6.0),
+            ("stylize.innerGlow", 75, 0.5, 3.0, 3.0),
+            ("stylize.innerGlow", 0, 4.0, 1.0, 0.0),
+            ("stylize.outerGlow", 75, 4.0, 1.0, 7.0),
+            ("stylize.outerGlow", 75, 4.0, 0.125, 6.25),
+            ("stylize.outerGlow", 75, 0.5, 3.0, 6.0),
+        ] {
+            let params = serde_json::json!({"blur": blur, "opacity": opacity});
+            n.appearance.effects = vec![Effect { id: id.into(), params, visible: true }];
+            let source = effects_source(&n, page, (page, page), effects::PixelGrid { px, line: 1.0 });
+            assert_eq!(source, page.inflate(reach, reach), "{id} at {opacity}% with blur {blur} on {px} pt pixels");
+        }
+    }
+
     /// The renderer filters what a member's blurs and a fill's paint past the object too, so the
     /// object's own effects run on the larger pixels of that raster.
     #[test]
@@ -4491,6 +4571,42 @@ mod tests {
         let made = instance_group(&d, &n).unwrap();
         assert_eq!(made.appearance.effects, [hidden]);
         assert_eq!(combining(&made), plain, "only the symbol's own group combines its members");
+    }
+
+    /// The art of a symbol keeps the marks on the copies of raised members. The group that stands for an
+    /// instance of it, or for a repeat of such art, keeps them under a hidden Pathfinder effect, which can
+    /// be shown again, and loses them without one.
+    #[test]
+    fn the_art_under_a_hidden_pathfinder_effect_keeps_the_marks_of_raised_copies() {
+        use serde_json::json;
+        use vectorcraft_doc::{RepeatSpec, Symbol};
+
+        let mut d = Document::new(200.0, 200.0);
+        let member = black_square(&mut d, Rect::new(50.0, 50.0, 70.0, 70.0));
+        let area = black_square(&mut d, Rect::new(60.0, 50.0, 80.0, 70.0));
+        let mut copy = Node::group(d.alloc_id(), vec![Arc::new(area), Arc::new(member.clone())]);
+        copy.set_clips(true);
+        copy.extras_mut().raised_copy = true;
+        let art = vec![Arc::new(member), Arc::new(copy)];
+        let symbol = Node::group(d.alloc_id(), art.clone());
+        d.symbols.push(Symbol { name: "Raised".into(), dynamic: false, art: Arc::new(symbol) });
+        let instance = instance(&mut d, "Raised");
+        let repeat = Node::new(d.alloc_id(), NodeKind::Repeat(RepeatSpec::grid(art, 5.0, 5.0)));
+        let marks = |n: &Node| {
+            let mut found = 0;
+            n.walk(&mut |c| found += usize::from(c.extras().raised_copy));
+            found
+        };
+        let hidden = |n: &Node| {
+            let mut n = n.clone();
+            n.appearance.effects = vec![Effect { id: "pathfinder.divide".into(), params: json!({}), visible: false }];
+            n
+        };
+        assert_eq!(marks(&instance_group(&d, &hidden(&instance)).unwrap()), 1, "an instance with a hidden effect");
+        assert_eq!(marks(&instance_group(&d, &instance).unwrap()), 0, "a plain instance");
+        let mut sc = Scratch::new(d, Default::default());
+        assert!(marks(&sc.plain(&hidden(&repeat))) > 0, "a repeat with a hidden effect");
+        assert_eq!(marks(&sc.plain(&repeat)), 0, "a plain repeat");
     }
 
     fn drawn_paths(n: &Node) -> Vec<craft_geom::PathData> {

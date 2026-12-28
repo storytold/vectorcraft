@@ -198,7 +198,7 @@ pub(crate) fn clip_for_bake(clip: &Node) -> Option<Node> {
         }
         region.or(applied)
     };
-    if distorted && can_charge_repeaters() { charged_to_repeaters(bake).ok().flatten() } else { bake() }
+    if distorted && can_charge_repeaters() { charged_to_repeaters(clip.id, |_| Ok(bake())).ok().flatten() } else { bake() }
 }
 
 /// `n`, the clipping path of a clip group, with the live geometry effects of everything it clips by

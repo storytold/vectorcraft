@@ -85,9 +85,18 @@ mod merged;
 
 use headers::Headers;
 
-/// RTF files as `file.place` reports them (not a format `document.open` reads).
-pub const FORMAT: Format =
-    Format { id: "rtf", label: "RTF", extensions: RTF_EXTS, mime: "application/rtf", read: true, write: false, raster: false, options: &[] };
+/// RTF files supported by `file.place` and `document.open`.
+pub const FORMAT: Format = Format {
+    id: "rtf",
+    label: "RTF",
+    extensions: RTF_EXTS,
+    mime: "application/rtf",
+    read: true,
+    write: false,
+    raster: false,
+    options: &[],
+    reader: (),
+};
 
 /// The deepest group nesting read; deeper groups share the formatting of the deepest one read.
 const MAX_GROUPS: usize = 512;

@@ -1151,6 +1151,12 @@ impl Interp<'_> {
             self.unalloc(held);
             return Ok(Some(false));
         }
+        // Spaces alone only move the point ([`Self::show_codes`]): no type is drawn in their font.
+        if file.iter().all(|g| g.ch.is_whitespace()) {
+            self.unalloc(held);
+            return Ok(None);
+        }
+        self.out.file_glyphs.restrict(font, fs_type);
         for g in file {
             let bytes = std::mem::size_of_val(g.outline.elements());
             if !self.out.file_glyphs.add(font, g) {
