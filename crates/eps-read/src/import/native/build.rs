@@ -8173,7 +8173,9 @@ mod candidate_tests {
 
         // A changed background is the replacement target when the page draws both squares.
         let mut changed_page = black_page(&[squares[0], squares[1], drawn[0], drawn[1]]);
-        let n = filled_rect(&mut changed_page, background, vectorcraft_color::Color::rgb(0.9, 0.9, 0.9));
+        // A gray that the comparison tells from the bare page too: it takes 0.9 for white, which
+        // looks as if the page left the background out.
+        let n = filled_rect(&mut changed_page, background, vectorcraft_color::Color::rgb(0.75, 0.75, 0.75));
         changed_page.insert(Some(changed_page.layers[0].id), 0, n).unwrap();
         let frame = Frame { says_hidden: false, ..frame_of(&changed_page, false) };
         let mut view = PageView::new(&frame);

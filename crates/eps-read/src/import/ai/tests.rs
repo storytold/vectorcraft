@@ -9467,7 +9467,16 @@ fn legacy_type_keeps_kumi_blocks_and_upright_roman_characters() {
     let digits = vertical("", "12");
     assert!(!digits.runs[0].style.tate_chu_yoko);
     assert_eq!(legacy_origins(&digits), legacy_origins(&vertical("1 Ty", "12")));
-    assert_ne!(legacy_origins(&vertical("", "AB")), legacy_origins(&vertical("1 Ty", "AB")));
+    // Letters without a block stand one below the other, and those of a block side by side.
+    let drawn = |t: &vectorcraft_doc::TextObject| -> Vec<(f64, f64)> {
+        let laid = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+        laid.glyphs.iter().map(|g| g.xf.translation()).map(|at| (at.x, at.y)).collect()
+    };
+    let (apart, block) = (drawn(&vertical("", "AB")), drawn(&vertical("1 Ty", "AB")));
+    let ([a, b], [c, d]) = (apart.as_slice(), block.as_slice()) else { panic!("{apart:?} {block:?}") };
+    let steps = [b.0 - a.0, b.1 - a.1, d.0 - c.0, d.1 - c.1].map(|step| step.abs() > 3.0);
+    assert_eq!(steps.iter().filter(|far| **far).count(), 2, "{apart:?} {block:?}");
+    assert_eq!((steps[0], steps[1]), (steps[3], steps[2]), "{apart:?} {block:?}");
 }
 
 /// Vertical type as version 8 to 10 files hold it: a text object for each character, `1 Tv` between

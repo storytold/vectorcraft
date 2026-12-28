@@ -400,21 +400,23 @@ fn a_legacy_ai_keeps_its_artboard_and_the_art_outside_it() {
     assert_eq!(boards, [kurbo::Size::new(310.0, 20.0)], "{:?}", eps.warnings);
 }
 
-/// Such a file whose page lacks an object of its layers comes in as its page, opened as a `.ai` or as an
-/// EPS, with the page's art on those layers where the page has it: the layers' own artboard is another
-/// one than the page.
+/// Such a file whose page lacks most of the objects of its layers comes in as its page, opened as a
+/// `.ai` or as an EPS, with the page's art on those layers where the page has it: the layers' own
+/// artboard is another one than the page. With only one missing, the layers are kept with a note.
 #[test]
 fn a_legacy_file_that_comes_in_as_its_page_has_its_art_on_its_layers() {
     // The prolog's `F` paints nothing.
     let extra = "%AI5_BeginLayer\n1 1 1 1 0 0 0 79 128 255 Lb\n(Extra) Ln\n0 A\n0 0 0 1 k\n\
+        100 10 m\n120 10 L\n120 30 L\n100 30 L\nF\n150 10 m\n170 10 L\n170 30 L\n150 30 L\nF\n\
         200 10 m\n220 10 L\n220 30 L\n200 30 L\nF\nLB\n%AI5_EndLayer--\n%%PageTrailer";
     let file = LEGACY_AI_ART_OFF_ITS_ARTBOARD.replace("/Lb {", "/F {newpath} def /Lb {").replace("%%PageTrailer", extra);
-    for r in [open_ai(file.as_bytes()), import(file.as_bytes()).unwrap()] {
+    // Opened as a `.ai` it keeps its header's artboard; an EPS's page is its art's box.
+    for (r, corner) in [(open_ai(file.as_bytes()), (10.0, 170.0)), (import(file.as_bytes()).unwrap(), (0.0, 0.0))] {
         assert!(r.warnings.iter().any(|w| w.starts_with(LAYERS_UNREAD) && w.ends_with(HOLD_EPS_ART)), "{:?}", r.warnings);
         let [art, empty] = r.document.layers.as_slice() else { panic!("two layers: {:?}", r.warnings) };
         assert_eq!((art.name.as_deref(), empty.name.as_deref()), (Some("Art"), Some("Extra")));
         let boxes: Vec<_> = art.children().unwrap().iter().map(|n| n.geometric_bounds().unwrap()).collect();
-        assert_eq!(boxes, [Rect::new(0.0, 0.0, 20.0, 20.0), Rect::new(290.0, 0.0, 310.0, 20.0)]);
+        assert_eq!(boxes, [Rect::new(0.0, 0.0, 20.0, 20.0), Rect::new(290.0, 0.0, 310.0, 20.0)].map(|b| b + kurbo::Vec2::from(corner)));
         assert!(empty.children().unwrap().is_empty());
     }
 }

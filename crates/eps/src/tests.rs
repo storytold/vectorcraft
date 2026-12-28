@@ -286,6 +286,8 @@ fn editable_area_roundtrip(board: Rect, page: Rect, origin: Point) {
     let mut d = doc_with(|d| {
         let mut text = TextObject::point(Point::ZERO, "Editable area", CharStyle::default());
         text.kind = TextKind::Area { frame: PathData::single(SubPath::polyline(&points, true)) };
+        // New area type measures its lines so in a frame of another shape than a rectangle, as the file does.
+        text.cap_height_lines = true;
         vec![Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)))]
     });
     d.artboards[0].rect = board;

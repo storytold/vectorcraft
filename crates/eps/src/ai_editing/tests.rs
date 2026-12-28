@@ -23058,9 +23058,9 @@ fn a_group_with_an_effect_over_other_members_loses_it_with_the_warning() {
         }),
         // GUARDS: the group kept its effect and the image was written moved, its Transform gone.
         ("an image with a random Transform", |d| warped_photo(d, vec![fx("distort.transform", serde_json::json!({"moveH": 20.0, "random": true}))])),
-        ("an image with a blur and a shadow", |d| {
+        ("an image with a blur in linear light", |d| {
             let photo = image_node(d, ImageBlob::png(rgb_png()), (3, 2), Affine::scale(10.0), None);
-            with_effects(photo, &[fx("blur.gaussian", serde_json::json!({"radius": 2.0})), drop_shadow()])
+            with_effects(photo, &[fx("blur.gaussian", serde_json::json!({"radius": 2.0, "linear": true}))])
         }),
         ("a path whose fill has an effect", |d| {
             let mut n = square(d, Rect::new(10.0, 10.0, 40.0, 40.0), LEAF);
@@ -30047,7 +30047,8 @@ fn images_keep_their_transforms_and_the_effects_beside_them() {
     let moved = || fx("distort.transform", json!({"moveH": 30.0, "moveV": -4.5, "rotate": 30.0, "scaleH": 50.0, "scaleV": 75.0}));
     let mirrored = || fx("distort.transform", json!({"moveH": 40.0, "reflectX": true, "reference": 0}));
     let copied = || fx("distort.transform", json!({"moveH": 25.0, "copies": 2, "scaleH": 80.0}));
-    let feather = || fx("stylize.feather", json!({"radius": 3.5}));
+    // The file holds a Feather's radius alone, and what is read back has the wide fade.
+    let feather = || fx("stylize.feather", json!({"radius": 3.5, "wide": true}));
     let blur = || fx("blur.gaussian", json!({"radius": 2.5}));
     let halved = || fx("distort.transform", json!({"moveH": 30.0, "rotate": 30.0, "scaleH": 50.0, "scaleV": 50.0, "reflectY": true}));
     let stepped = || fx("distort.transform", json!({"moveH": 25.0, "copies": 2, "scaleH": 80.0, "scaleV": 80.0}));

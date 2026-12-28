@@ -3569,7 +3569,7 @@ fn a_large_canvas_symbol_with_type_past_the_ranges_leaves_out_its_hidden_instanc
 /// In an EPS, an instance that shows a large canvas symbol whose type isn't made, because it is past
 /// the ranges, comes in as the page's art, on its own and in a group. A hidden one is left out with a
 /// note. When the text document doesn't have the type's story, nothing says where the type draws, so
-/// the whole page comes in instead of the layers' art. Without a page the file isn't read when one shows.
+/// the page's art comes in on the layers instead of theirs. Without a page the file isn't read when one shows.
 #[test]
 fn instances_of_a_large_canvas_symbol_with_unmade_type_come_in_as_the_pages_art() {
     // 10 art units for the page's 100 points. Tag's square is 4 units across, so the instance about
@@ -3595,12 +3595,17 @@ fn instances_of_a_large_canvas_symbol_with_unmade_type_come_in_as_the_pages_art(
             let e = crate::ai_alone(&private(&art)).err().unwrap_or_default();
             assert!(e.contains(SYMBOL_TYPE_UNREAD), "{what}: {e}");
             if !placed {
-                assert_eq!(names(d), ["Back", "Sign", "Spare", "Layer 1"], "{what}: {:?}", r.warnings);
-                assert_eq!([0, 1, 2].map(|i| kinds(&d.layers[i])), [const { Vec::<&str>::new() }; 3], "{what}: {:?}", r.warnings);
-                let b = d.layers[3].visual_bounds().unwrap();
-                // Both squares of the page, y down.
-                assert!([b.x0 - 10.0, b.y0 - 30.0, b.x1 - 70.0, b.y1 - 90.0].map(f64::abs).into_iter().fold(0.0, f64::max) < 1e-3, "{what}: {b:?}");
-                assert!(r.warnings.iter().any(|w| w.contains("it comes in as its page")), "{what}: {:?}", r.warnings);
+                // The page's art is on the layers that draw it, and the hidden one comes in empty.
+                assert_eq!(names(d), ["Back", "Sign", "Spare"], "{what}: {:?}", r.warnings);
+                assert_eq!([0, 1, 2].map(|i| d.layers[i].children().unwrap().len()), [1, 1, 0], "{what}: {:?}", r.warnings);
+                // Each square of the page, y down.
+                for (i, want) in [(0, [10.0, 86.0, 14.0, 90.0]), (1, [30.0, 30.0, 70.0, 70.0])] {
+                    let b = d.layers[i].visual_bounds().unwrap();
+                    let off = [b.x0, b.y0, b.x1, b.y1].iter().zip(want).map(|(got, want)| (got - want).abs()).fold(0.0, f64::max);
+                    assert!(off < 1e-3, "{what}, layer {i}: {b:?}");
+                }
+                let note = format!("{HOLD_EPS_ART}{EPS_LEFT_EMPTY}");
+                assert!(r.warnings.iter().any(|w| w.starts_with(LAYERS_UNREAD) && w.ends_with(&note)), "{what}: {:?}", r.warnings);
                 continue;
             }
             assert_eq!(names(d), ["Back", "Sign", "Spare"], "{what}: {:?}", r.warnings);
