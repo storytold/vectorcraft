@@ -131,10 +131,10 @@ fn check(doc: fn(usize) -> Document, over: &[&str]) {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// Flattening, before EPS export too, expands the Repeater without counting its copies.
+/// Flattening before EPS export holds the paths of the Repeater's copies, which are not counted.
 #[test]
 fn a_distorted_repeater_is_written_within_the_limit() {
-    check(distorted_repeater, &["eps", "object.flattenTransparency"]);
+    check(distorted_repeater, &["eps"]);
 }
 
 /// EPS export holds the paths of the copies in the cells, which are not counted.

@@ -27,6 +27,25 @@ pub fn painted_bounds_with(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
     brush_fx::cull_bounds(symbols, n)
 }
 
+/// What `measure` gives of `n` for an export, which writes art whose effects make more than
+/// [`vectorcraft_doc::live::max_generated`] objects without those effects. When measuring them takes more
+/// than four times that, as the export's own limit allows, `n` is measured without them
+/// ([`Node::visual_bounds_with`]). Art whose effects make no copies has no limit here.
+pub fn bounds_within_limit(symbols: &SymbolBoxes, n: &Node, measure: impl FnOnce(&SymbolBoxes, &Node) -> Option<Rect>) -> Option<Rect> {
+    bounds_within(symbols, n, vectorcraft_doc::live::max_generated().saturating_mul(4), measure)
+}
+
+/// [`bounds_within_limit`] with room for `work` objects and subpaths.
+fn bounds_within(symbols: &SymbolBoxes, n: &Node, mut work: usize, measure: impl FnOnce(&SymbolBoxes, &Node) -> Option<Rect>) -> Option<Rect> {
+    if !crate::effects::holds_copying_effects(n) {
+        return measure(symbols, n);
+    }
+    // A measure that is cut short must not stay in `symbols`.
+    let own = symbols.unmeasured();
+    let measured = vectorcraft_doc::live::with_inner_placement_work(&mut work, || (crate::effects::measuring_effects(|| measure(&own, n)), 0));
+    measured.map_or_else(|| n.visual_bounds_with(symbols), |(bounds, _)| bounds)
+}
+
 /// The bounds an image or a picture of all that `n` paints is sized by: [`painted_bounds`], or for art
 /// with brushed strokes its [`effect_bounds`] and the brush art drawn, without the room for the points
 /// it can run to at corners. `n` itself counts as visible.
@@ -576,4 +595,30 @@ pub fn drawn_outlines<'a>(doc: &Document, nodes: impl IntoIterator<Item = &'a No
         fx::drawn_outlines(doc, &symbols, n, &mut left, &mut out)?;
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+    use vectorcraft_doc::{Appearance, Effect, NodeId};
+
+    use super::*;
+
+    /// A group whose Transform effect makes 9 copies of its square, each 10 pt further right. Past the
+    /// room for them it is measured without the effect, and the boxes of its symbols keep nothing of it.
+    #[test]
+    fn a_measure_past_the_limit_leaves_the_effects_out() {
+        let d = Document::new(200.0, 200.0);
+        let square = Node::path(NodeId(1), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+        let mut group = Node::group(NodeId(2), vec![Arc::new(square)]);
+        let plain = group.clone();
+        group.appearance.effects = vec![Effect { id: "distort.transform".into(), params: json!({"moveH": 10, "copies": 9}), visible: true }];
+        let symbols = d.symbol_boxes();
+        let whole = drawn_bounds_with(&symbols, &group).unwrap();
+        let without = plain.visual_bounds_with(&symbols).unwrap();
+        assert!(whole.width() > without.width() + 80.0, "{whole:?} {without:?}");
+        assert_eq!(bounds_within(&symbols, &group, 1000, drawn_bounds_with), Some(whole));
+        assert_eq!(bounds_within(&symbols, &group, 5, drawn_bounds_with), Some(without));
+        assert_eq!(bounds_within(&symbols, &plain, 0, drawn_bounds_with), drawn_bounds_with(&symbols, &plain), "no copies, no limit");
+    }
 }
