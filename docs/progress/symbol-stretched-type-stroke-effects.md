@@ -1,0 +1,1 @@
+When the canvas outlines unevenly stretched type in a symbol, the instance's fill effects follow the character fills and its stroke effects follow the character strokes. This applies with row effects alone and when the instance also has a geometry effect of its own.
