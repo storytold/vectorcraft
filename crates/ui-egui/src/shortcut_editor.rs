@@ -1558,7 +1558,7 @@ pub(crate) fn open(app: &mut VectorcraftApp) {
     let (min, max) = vectorcraft_engine::KEY_HOLD_DELAY_RANGE;
     let prefs = &app.session.prefs;
     let hold = HoldSetting::new(prefs.hold_shortcuts, prefs.key_hold_delay(), min..=max);
-    app.shortcuts_dialog = Some(ShortcutsDialogState {
+    app.shortcuts_dialog = Some(Box::new(ShortcutsDialogState {
         state: DialogState::new(),
         keymap: None,
         window: None,
@@ -1566,7 +1566,7 @@ pub(crate) fn open(app: &mut VectorcraftApp) {
         pending_review: None,
         pending_import: None,
         reviewed: None,
-    });
+    }));
 }
 
 fn is_tool(def: &CommandDef) -> bool {
@@ -1673,7 +1673,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
         current.keymap = Some(fresh);
         current.window = Some(window);
     }
-    let ShortcutsDialogState { state, keymap: Some(keymap), hold, pending_review, pending_import, reviewed, .. } = &mut current else {
+    let ShortcutsDialogState { state, keymap: Some(keymap), hold, pending_review, pending_import, reviewed, .. } = &mut *current else {
         // The window's keymap comes with its first frame: the dialog shows from the next.
         app.shortcuts_dialog = Some(current);
         return;

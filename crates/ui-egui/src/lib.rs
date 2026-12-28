@@ -402,7 +402,7 @@ pub struct VectorcraftApp {
     /// The menu bar's model and the command states the frame publishes.
     pub(crate) menus: menus::model::Menus,
     /// The Keyboard Shortcuts dialog, while it is open.
-    pub(crate) shortcuts_dialog: Option<shortcut_editor::ShortcutsDialogState>,
+    pub(crate) shortcuts_dialog: Option<Box<shortcut_editor::ShortcutsDialogState>>,
     /// The bindings the active shortcut set changes, as the key stage takes them: rebuilt from
     /// [`UiState::shortcut_sets`] when the set changes.
     pub(crate) shortcut_overrides: Arc<craft::keymap::Overrides>,
