@@ -203,6 +203,29 @@ pub(crate) const ROW_KEYS: [&str; 7] = ["format", "scale", "ppi", "width", "heig
 /// The writable formats a format row can't name.
 pub(crate) const UNWRITTEN_FORMATS: [&str; 9] = ["template", "txt", "dxf", "emf", "wmf", "hpgl", "cmx", "dwg", "pict"];
 
+/// Whether a format row can write a file with the extension `ext`, in lower case.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn writes_extension(ext: &str) -> bool {
+    super::format(ext).is_some_and(|f| f.write && !UNWRITTEN_FORMATS.contains(&f.id) && f.extensions.first() == Some(&ext))
+}
+
+/// The extensions of the files an export with params `p` writes besides a ZIP.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn row_extensions(s: &Session, p: &Value) -> Result<Vec<&'static str>> {
+    let rows = rows_of(s, p, ScreenParams::of(p)?.preset.as_deref())?;
+    Ok(rows.iter().filter_map(|row| row.format.extensions.first().copied()).collect())
+}
+
+/// The number of names beneath the export folder, including the file itself.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn folder_depth(p: &Value) -> Result<usize> {
+    Ok(match Folders::of(&ScreenParams::of(p)?)? {
+        Folders::None => 1,
+        Folders::Rows | Folders::Format | Folders::Item => 2,
+        Folders::ItemFormat => 3,
+    })
+}
+
 /// One format row: what to write, at which size, with which suffix, into which sub-folder.
 struct Row {
     format: &'static Format,

@@ -1,7 +1,8 @@
 //! `cut.exportPdfs` writes two PDFs of the same artboards from one document revision: the artwork to
 //! print and the lines to cut, both with the same registration marks.
 use std::borrow::Cow;
-use std::path::Path;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde_json::{Value, json};
@@ -73,7 +74,7 @@ pub fn candidates(d: &Document) -> Candidates {
         }
         let mut contents = Contents::default();
         for object in output_objects(layer) {
-            contents.add(object.contents(&roles));
+            contents.add(object.contents(d, &roles));
         }
         if contents.role == Some(Role::Cut) {
             found.cut.push(id);
@@ -132,13 +133,13 @@ impl OutputObject<'_> {
         Contents { role, artwork: role.is_none() && (self.clipping || draws_artwork(self.node)) }
     }
 
-    /// What the object draws: for a live object ([`is_live`]), what its members draw.
-    fn contents(&self, roles: &RoleTable) -> Contents {
+    /// What the object of `d` draws: for a live object ([`is_live`]), what its members draw.
+    fn contents(&self, d: &Document, roles: &RoleTable) -> Contents {
         if self.clipping || !is_live(self.node) {
             return self.leaf_contents(roles);
         }
         let mut contents = Contents::default();
-        for member in collect_output(self.node, true) {
+        for member in collect_output(self.node, Some(d)) {
             contents.add(member.leaf_contents(roles));
             if contents.role == Some(Role::Cut) && contents.artwork {
                 break;
@@ -153,11 +154,25 @@ fn is_live(n: &Node) -> bool {
     matches!(n.kind, NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) | NodeKind::Intertwine { .. })
 }
 
+/// Whether `n` of `d` is a live object ([`is_live`]) that draws lines with a role and nothing else.
+pub(super) fn is_live_of_lines(d: &Document, n: &Node, roles: &RoleTable) -> bool {
+    if !is_live(n) {
+        return false;
+    }
+    let contents = OutputObject { node: n, clipping: false }.contents(d, roles);
+    contents.role.is_some() && !contents.artwork
+}
+
 /// Whether `n` paints anything. Only paths and compound paths can be without paint.
 fn draws_artwork(n: &Node) -> bool {
     if !matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
         return true;
     }
+    draws_appearance(n)
+}
+
+/// Whether the appearance of `n` itself paints anything: a fill, a stroke, or an effect such as Crop Marks.
+fn draws_appearance(n: &Node) -> bool {
     n.appearance.has_crop_marks()
         || n.appearance.effects.iter().any(|effect| effect.paints_without_input())
         || n.appearance.items.iter().any(item_draws)
@@ -192,7 +207,7 @@ fn sublayer_prints(n: &Node) -> bool {
 /// The objects that `layer` puts on a page once it is visible and prints, those of its sublayers and
 /// groups included. A group keeps its bounds when its members are hidden, so its members are listed.
 fn output_objects(layer: &Node) -> Vec<OutputObject<'_>> {
-    collect_output(layer, false)
+    collect_output(layer, None)
 }
 
 /// Whether `layer` of `d` draws anything on an artboard.
@@ -201,21 +216,27 @@ fn has_output(d: &Document, layer: &Node, roles: &RoleTable) -> bool {
         n.geometric_bounds()
             .is_some_and(|b| d.artboards.iter().any(|a| b.x0 <= a.rect.x1 && b.x1 >= a.rect.x0 && b.y0 <= a.rect.y1 && b.y1 >= a.rect.y0))
     };
-    output_objects(layer).iter().any(|object| on_page(object.node) && object.contents(roles).draws())
+    output_objects(layer).iter().any(|object| on_page(object.node) && object.contents(d, roles).draws())
 }
 
-/// The members of `n` that output draws. A blend draws its hidden members too.
-fn drawn_members(n: &Node) -> Vec<&Arc<Node>> {
+/// The members of `n` that output draws. A blend draws its hidden members too. `doc` names the symbols
+/// a Template Repeater places by name.
+fn drawn_members<'a>(n: &'a Node, doc: Option<&Document>) -> Vec<&'a Arc<Node>> {
     match &n.kind {
         NodeKind::Blend { children, .. } => children.iter().collect(),
-        NodeKind::Repeat(spec) => spec.repeated().iter().filter(|c| c.visible && sublayer_prints(c)).collect(),
+        NodeKind::Repeat(spec) => {
+            let art = spec.drawn_art(doc);
+            let drawn: HashSet<_> = art.iter().map(Arc::as_ptr).collect();
+            spec.repeated().iter().filter(|c| drawn.contains(&Arc::as_ptr(c)) && c.visible && sublayer_prints(c)).collect()
+        }
         _ => n.drawn_children().filter(|c| sublayer_prints(c)).collect(),
     }
 }
 
-/// The objects that `root` draws, a clipping path when it has paint of its own. With `expand_live`,
-/// the members of live objects ([`is_live`]) are listed in their place.
-fn collect_output(root: &Node, expand_live: bool) -> Vec<OutputObject<'_>> {
+/// The objects that `root` draws, a clipping path when it has paint of its own. With `live`, the
+/// document of `root`, the members of live objects ([`is_live`]) are listed in their place, after the
+/// object itself when it has paint of its own.
+fn collect_output<'a>(root: &'a Node, live: Option<&Document>) -> Vec<OutputObject<'a>> {
     let mut out = vec![];
     let mut stack = vec![OutputObject { node: root, clipping: root.is_clipping_path() }];
     while let Some(object) = stack.pop() {
@@ -227,10 +248,13 @@ fn collect_output(root: &Node, expand_live: bool) -> Vec<OutputObject<'_>> {
             if draws_clip_paint(node) {
                 out.push(object);
             }
-        } else if matches!(node.kind, NodeKind::Layer { .. } | NodeKind::Group { .. }) || (expand_live && is_live(node)) {
+        } else if matches!(node.kind, NodeKind::Layer { .. } | NodeKind::Group { .. }) || (live.is_some() && is_live(node)) {
+            if live.is_some() && draws_appearance(node) {
+                out.push(object);
+            }
             let clip = node.clipping_path();
             stack.extend(
-                drawn_members(node)
+                drawn_members(node, live)
                     .into_iter()
                     .map(|c| OutputObject { node: c, clipping: c.is_clipping_path() || clip.is_some_and(|mask| Arc::ptr_eq(mask, c)) }),
             );
@@ -315,7 +339,7 @@ impl Picked {
         // A PDF with layers keeps the ones that do not show or print, so those sublayers are taken out.
         let sublayers: Vec<NodeId> = d.layers.iter().flat_map(|l| unprinted_sublayers(l)).collect();
         let roles = RoleTable::of(source);
-        let lines = omitted_lines(artwork().map(Arc::as_ref), &roles)?;
+        let lines = omitted_lines(source, artwork().map(Arc::as_ref), &roles)?;
         d.remove_many(&sublayers)?;
         for id in lines {
             if let Some(line) = d.node_mut(id) {
@@ -372,13 +396,13 @@ impl Picked {
     }
 }
 
-/// The objects of the layers `artwork` that draw lines with a role, which the print file leaves out. An
-/// error when one of them is made from artwork too.
-fn omitted_lines<'a>(artwork: impl Iterator<Item = &'a Node>, roles: &RoleTable) -> Result<Vec<NodeId>> {
+/// The objects of the layers `artwork` of `d` that draw lines with a role, which the print file leaves
+/// out. An error when one of them is made from artwork too.
+fn omitted_lines<'a>(d: &Document, artwork: impl Iterator<Item = &'a Node>, roles: &RoleTable) -> Result<Vec<NodeId>> {
     let mut lines = vec![];
     for layer in artwork {
         for object in output_objects(layer) {
-            let contents = object.contents(roles);
+            let contents = object.contents(d, roles);
             if contents.role.is_none() {
                 continue;
             }
@@ -396,8 +420,8 @@ fn omitted_lines<'a>(artwork: impl Iterator<Item = &'a Node>, roles: &RoleTable)
     Ok(lines)
 }
 
-/// The paths of the print file and the cut file `p` names, neither of which exists.
-fn paths(p: &Value) -> Result<(String, String)> {
+/// The files `p` names: the print file, then the cut file. This reads only the params.
+pub(super) fn files(p: &Value) -> Result<[PathBuf; 2]> {
     let folder = text_param(p, "folder", CMD)?.filter(|s| !s.trim().is_empty()).ok_or_else(|| bad(CMD, "missing `folder`"))?;
     let folder = Path::new(folder);
     if !folder.is_absolute() {
@@ -419,12 +443,19 @@ fn paths(p: &Value) -> Result<(String, String)> {
     if normalized(print) == normalized(cut) {
         return Err(bad(CMD, "`printSuffix` and `cutSuffix` must differ after case and Unicode normalization"));
     }
-    let path = |suffix: &str| -> Result<String> {
+    let file = |suffix: &str| -> Result<PathBuf> {
         let file = format!("{name}{suffix}.pdf");
         if file.chars().any(char::is_control) || fileio::safe_file_name(&file) != file {
             return Err(bad(CMD, format!("{file:?} can't be a file name on every system: leave out / \\ : * ? \" < > | and device names")));
         }
-        let target = folder.join(file);
+        Ok(folder.join(file))
+    };
+    Ok([file(print)?, file(cut)?])
+}
+
+/// The paths of the print file and the cut file `p` names, neither of which exists.
+fn paths(p: &Value) -> Result<(String, String)> {
+    let path = |target: &Path| -> Result<String> {
         let path = target.to_str().ok_or_else(|| bad(CMD, "`folder` must be Unicode text"))?;
         // The web app writes no files ([`export`]).
         #[cfg(not(target_arch = "wasm32"))]
@@ -438,7 +469,8 @@ fn paths(p: &Value) -> Result<(String, String)> {
         }
         Ok(path.to_string())
     };
-    Ok((path(print)?, path(cut)?))
+    let [print, cut] = files(p)?;
+    Ok((path(&print)?, path(&cut)?))
 }
 
 fn export(s: &mut Session, p: &Value) -> Result<Value> {
@@ -853,6 +885,39 @@ mod tests {
         let dir = TempDir::new("paired-blend");
         let (_, print, _) = pair(&mut s, &dir, json!({}));
         assert!(shows(&print, 120.0) && !shows(&print, 420.0));
+    }
+
+    /// A Template Repeater does not draw a source that shares no name with an area, so a role on that
+    /// source does not mix lines with the artwork the Repeater draws.
+    #[test]
+    fn an_undrawn_template_source_with_a_role_does_not_stop_the_export() {
+        let mut s = artwork();
+        let mut rect = |x: f64, name: &str| {
+            let id = s.execute("shape.rectangle", &json!({"x": x, "y": 200, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+            s.edit("Name", |d, _| {
+                d.node_mut(NodeId(id)).unwrap().name = Some(name.into());
+                Ok(())
+            })
+            .unwrap();
+            id
+        };
+        let [boundary, tile, unused, area] =
+            [(420.0, "Boundary"), (460.0, "Tile"), (500.0, "Unused"), (540.0, "Tile")].map(|(x, name)| rect(x, name));
+        s.execute("addon.packaging.setRole", &json!({"ids": [unused], "role": "cut"})).unwrap();
+        let template = s.execute("object.group", &json!({"ids": [area]})).unwrap()["id"].as_u64().unwrap();
+        let params = json!({
+            "ids": [boundary, tile, unused, template], "boundary": boundary, "geometry": "template", "templateId": template, "clipped": false,
+        });
+        let repeater = s.execute("object.repeater.make", &params).unwrap()["id"].as_u64().unwrap();
+        let d = &s.doc().unwrap().doc;
+        let NodeKind::Repeat(spec) = &d.node(NodeId(repeater)).unwrap().kind else { panic!("a Repeater") };
+        let ids = |art: &[Arc<Node>]| art.iter().map(|n| n.id.0).collect::<Vec<_>>();
+        assert!(ids(spec.repeated()).contains(&unused) && !ids(&spec.drawn_art(Some(d))).contains(&unused));
+        assert!(!candidates(d).has_lines(d.layers[0].id.0));
+        add_lines(&mut s, "Knife", "cut", 320.0);
+        let dir = TempDir::new("paired-template");
+        let (reply, ..) = pair(&mut s, &dir, json!({}));
+        assert_eq!(reply["warnings"], json!([]), "{reply}");
     }
 
     #[test]

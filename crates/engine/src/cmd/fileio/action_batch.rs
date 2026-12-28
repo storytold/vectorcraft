@@ -13,6 +13,7 @@
 use std::{
     borrow::Cow,
     collections::HashSet,
+    ops::RangeInclusive,
     path::{Path, PathBuf},
 };
 
@@ -184,14 +185,17 @@ impl<'a> ErrorLog<'a> {
 
     /// Makes the file, replacing one there, before the batch plays `steps` on `sources` or on the
     /// open document. A log that cannot be written, or that is one of `sources`, the file of an open
-    /// document or an existing file a step names, stops the batch before it changes anything.
-    fn create(&self, s: &Session, sources: &[String], steps: &[Value]) -> Result<()> {
+    /// document or an existing file a step names or a folder export can write ([`exports_write`]), stops
+    /// the batch before it changes anything.
+    /// A folder export that `redirected` names writes into a folder the batch makes, not into its own.
+    fn create(&self, s: &Session, sources: &[String], steps: &[Value], redirected: impl Fn(&Value) -> bool) -> Result<()> {
         let path = Path::new(&self.path);
         let open = s.documents().iter().flat_map(|doc| [doc.path.as_deref(), doc.links_from.as_deref()]).flatten();
         if open.chain(sources.iter().map(String::as_str)).any(|file| same_file(path, Path::new(file))) {
             return Err(bad("action.batch", "`errorLogPath` names a source file or the file of an open document"));
         }
-        if step_paths(steps).iter().any(|file| same_file(path, Path::new(&super::absolute_path(file)))) {
+        let named = step_paths(steps).iter().any(|file| same_file(path, Path::new(&super::absolute_path(file))));
+        if named || exports_write(s, steps.iter().filter(|step| !redirected(step)), path) {
             return Err(bad("action.batch", "`errorLogPath` names a file a step of the action uses"));
         }
         // A file that may be written but not read could not be checked, so not finished, later. One
@@ -368,6 +372,80 @@ fn step_paths(steps: &[Value]) -> Vec<&str> {
         }
     }
     paths
+}
+
+/// The folder exports ([`exports_folder`]) among `steps` and the steps inside them, each with its params.
+#[cfg(not(target_arch = "wasm32"))]
+fn folder_exports<'a>(steps: impl Iterator<Item = &'a Value>) -> Vec<(&'a str, &'a Value)> {
+    let mut exports = Vec::new();
+    let mut stack: Vec<_> = steps.map(|step| (step, ParamsPlace::top(None))).collect();
+    while let Some((value, place)) = stack.pop() {
+        if place.holds_names() {
+            continue;
+        }
+        match value {
+            Value::Array(items) => {
+                if let [Value::String(id), params @ Value::Object(_)] = items.as_slice() {
+                    exports.push((id.as_str(), params));
+                }
+                let step = ParamsPlace::step(items);
+                stack.extend(items.iter().enumerate().map(|(i, item)| (item, place.item(i, step))));
+            }
+            Value::Object(fields) => {
+                let id = fields.get("command").or_else(|| fields.get("id")).and_then(Value::as_str);
+                exports.extend(id.zip(fields.get("params")));
+                let carried = ParamsPlace::carried(fields);
+                stack.extend(fields.iter().map(|(key, field)| (field, place.member(key, carried).0)));
+            }
+            _ => {}
+        }
+    }
+    exports.retain(|(id, _)| exports_folder(id));
+    exports
+}
+
+/// Whether a folder export among `steps` can write the existing file `file` in the folder its params or
+/// its export preset give. Paired PDFs are known by name. The other exports name their files after the
+/// art of each source, so a file counts there when it has an extension the export writes and is where it
+/// puts its files.
+#[cfg(not(target_arch = "wasm32"))]
+fn exports_write<'a>(s: &Session, steps: impl Iterator<Item = &'a Value>, file: &Path) -> bool {
+    use super::{mesh3d::EXTENSIONS_3D, screens};
+    use crate::cmd::{findfiles::real_path, paired_pdf};
+
+    if !file.is_file() {
+        return false;
+    }
+    let names: Vec<PathBuf> = std::iter::once(file.to_path_buf()).chain(real_path(file).ok()).collect();
+    // A ZIP is written into the folder itself, and the files in it are not written.
+    let writes = |params: &Value, depths: RangeInclusive<usize>, format: &dyn Fn(&str) -> bool| {
+        let zip = params["zip"] == true;
+        let depths = if zip { 1..=1 } else { depths };
+        names.iter().any(|name| {
+            let ext = name.extension().map(|ext| ext.to_string_lossy().to_lowercase()).unwrap_or_default();
+            (if zip { ext == "zip" } else { format(&ext) }) && is_in_folder(name, params, &depths)
+        })
+    };
+    folder_exports(steps).into_iter().any(|(id, params)| match id {
+        paired_pdf::CMD => paired_pdf::files(params).is_ok_and(|files| files.iter().any(|f| same_file(file, f))),
+        "assets.export3D" => writes(params, 1..=1, &|ext| EXTENSIONS_3D.contains(&ext)),
+        // Each source adds the settings it remembers, so any format and any folder layout counts.
+        "assets.export" => writes(params, 1..=3, &screens::writes_extension),
+        _ => screens::with_preset(s, params).is_ok_and(|params| {
+            let (Ok(rows), Ok(depth)) = (screens::row_extensions(s, &params), screens::folder_depth(&params)) else { return false };
+            writes(&params, depth..=depth, &|ext| rows.contains(&ext))
+        }),
+    })
+}
+
+/// Whether a suffix of `file` with a name count in `depths` opens that file in the `folder` of `params`
+/// too, also through a link to it or to a subfolder.
+#[cfg(not(target_arch = "wasm32"))]
+fn is_in_folder(file: &Path, params: &Value, depths: &RangeInclusive<usize>) -> bool {
+    let Some(folder) = params["folder"].as_str().filter(|folder| !folder.is_empty()) else { return false };
+    let folder = PathBuf::from(super::absolute_path(folder));
+    let above = file.ancestors().skip(1).take(*depths.end()).skip(*depths.start() - 1);
+    above.filter_map(|above| file.strip_prefix(above).ok()).any(|below| same_file(file, &folder.join(below)))
 }
 
 /// `text` with its line breaks written as spaces, so it takes one line of a log.
@@ -878,7 +956,7 @@ fn play_folder(
         return Err(bad(cmd, "no readable files in the folder"));
     }
     if let Some(log) = log {
-        log.create(s, &files, run.steps)?;
+        log.create(s, &files, run.steps, |step| redirects(run, step))?;
     }
     // Each file's name without its extension, through [`source_stem`] (`a..svg` gives `a`, the
     // folder Windows makes for `a.`, and `a\b.svg` keeps `a\b` where `\` is not a separator), with
@@ -984,7 +1062,7 @@ fn batch_datasets(s: &mut Session, cmd: &str, run: &Run<'_>, log: Option<&ErrorL
     }
     // Made before the names are picked, so no data set's file takes the log's name.
     if let Some(log) = log {
-        log.create(s, &[], run.steps)?;
+        log.create(s, &[], run.steps, |step| redirects(run, step))?;
     }
     let doc_stem = st.path.as_deref().and_then(|p| std::path::Path::new(p).file_stem().and_then(|s| s.to_str())).unwrap_or("Untitled").to_string();
     let saved = remembered_options(st, "vectorcraft");
@@ -2598,6 +2676,90 @@ mod tests {
         assert_eq!(paths, ["/x/a.dxf", "/x/doors.dxf", "/x/plan.dxf"]);
     }
 
+    /// A log is not written over a file that a folder export writes, which its params do not name.
+    #[test]
+    fn the_error_log_does_not_replace_a_file_a_folder_export_writes() {
+        let out = vectorcraft_testkit::TempDir::new("log-folder-export");
+        let folder = out.to_string_lossy();
+        std::fs::create_dir_all(out.join("2x/png")).unwrap();
+        std::fs::create_dir(out.join("png")).unwrap();
+        let mut s = with_data_sets(&["Alpha"]);
+        let preset = json!({"name": "Icons", "settings": {"formats": [{"format": "png"}], "folder": folder}});
+        s.execute("document.exportPresets.save", &preset).unwrap();
+        let pdfs = json!({"command": "cut.exportPdfs", "params": {"folder": folder, "name": "Panel.pdf", "cutSuffix": "-knife"}});
+        let nested = json!({"command": "script.run", "params": {"actions": [{"steps": [pdfs]}]}});
+        let recorded = json!({"command": "script.run", "params": {"actions": [{"steps": [["cut.exportPdfs", pdfs["params"]]]}]}});
+        let screens = json!({"command": "document.exportForScreens", "params": {"folder": folder}});
+        let sorted = |layout| json!({"command": "document.exportForScreens", "params": {"folder": folder, "folders": layout}});
+        let (rows, by_format, by_item, by_both) = (sorted("rows"), sorted("format"), sorted("item"), sorted("itemFormat"));
+        let zipped = json!({"command": "document.exportForScreens", "params": {"folder": folder, "folders": "itemFormat", "zip": true}});
+        let saved = json!({"command": "document.exportForScreens", "params": {"exportPreset": "Icons"}});
+        let assets = json!({"command": "assets.export", "params": {"folder": folder}});
+        let meshes = json!({"command": "assets.export3D", "params": {"folder": folder}});
+        let cases: &[(&Value, &str, bool)] = &[
+            (&pdfs, "Panel_print.pdf", true),
+            (&pdfs, "Panel-knife.pdf", true),
+            (&pdfs, "Panel_cut.pdf", false),
+            (&nested, "Panel_print.pdf", true),
+            (&recorded, "Panel_print.pdf", true),
+            (&rows, "2x/Logo.png", true),
+            (&rows, "Logo.png", false),
+            (&rows, "2x/png/Logo.png", false),
+            (&screens, "Logo.png", true),
+            (&screens, "2x/Logo.png", false),
+            (&by_format, "png/Logo.png", true),
+            (&by_item, "2x/Logo.png", true),
+            (&by_both, "2x/png/Logo.png", true),
+            (&by_both, "2x/Logo.png", false),
+            (&screens, "Logo.txt", false),
+            (&screens, "Logo.zip", false),
+            (&zipped, "Logo.zip", true),
+            (&zipped, "Logo.png", false),
+            (&saved, "Logo.png", true),
+            (&screens, "Logo.svg", false),
+            (&zipped, "2x/Logo.zip", false),
+            (&assets, "Logo.svg", true),
+            (&assets, "2x/png/Logo.svg", true),
+            (&assets, "Logo.txt", false),
+            (&meshes, "Box.mtl", true),
+            (&meshes, "2x/Box.mtl", false),
+        ];
+        for &(step, name, written) in cases {
+            let file = out.join(name);
+            assert!(!exports_write(&s, std::iter::once(step), &file), "{name} is not there yet: {step}");
+            std::fs::write(&file, "kept").unwrap();
+            assert_eq!(exports_write(&s, std::iter::once(step), &file), written, "{name}: {step}");
+            std::fs::remove_file(&file).unwrap();
+        }
+        // The export writes through a subfolder that is a link, and a link to a file it writes is that file.
+        #[cfg(unix)]
+        {
+            let elsewhere = vectorcraft_testkit::TempDir::new("log-linked-folder");
+            std::os::unix::fs::symlink(elsewhere.as_path(), out.join("3x")).unwrap();
+            let (inside, alias) = (out.join("3x/Logo.png"), elsewhere.join("errors.txt"));
+            std::fs::write(&inside, "kept").unwrap();
+            std::fs::write(out.join("Logo.png"), "kept").unwrap();
+            std::os::unix::fs::symlink(out.join("Logo.png"), &alias).unwrap();
+            for (step, file) in [(&rows, inside), (&screens, alias)] {
+                assert!(exports_write(&s, std::iter::once(step), &file), "{}", file.display());
+            }
+        }
+        let print = out.join("Panel_print.pdf");
+        std::fs::write(&print, "kept").unwrap();
+        let mut p = failing_batch(Path::new("unused"), &print, true);
+        p["source"] = json!("datasets");
+        p["commands"] = json!([pdfs]);
+        let e = s.execute("action.batch", &p).unwrap_err().to_string();
+        assert!(e.contains("names a file a step of the action uses"), "{e}");
+        assert_eq!(std::fs::read(&print).unwrap(), b"kept");
+        // Override Export gives the step a folder of its own, so the batch plays; the step then fails,
+        // as this document has no cut lines, and the log says so.
+        let dest = vectorcraft_testkit::TempDir::new("log-folder-export-out");
+        p["destinationFolder"] = json!(dest.to_string_lossy());
+        let reply = s.execute("action.batch", &p).unwrap();
+        assert_eq!((&reply["failed"], &reply["errorLogPath"]), (&json!(1), &json!(print.to_string_lossy())), "{reply}");
+    }
+
     /// Canceling the batch keeps the failures before it: the log is written to its end.
     #[test]
     fn a_canceled_batch_still_writes_its_log() {
@@ -2681,7 +2843,7 @@ mod tests {
     /// The log of a batch labeled `Center`, made in a new folder `tag`.
     fn open_log(tag: &str) -> ErrorLog<'static> {
         let log = ErrorLog::new(tmp(tag).join("errors.txt").to_string_lossy().into_owned(), "Center");
-        log.create(&Session::new(), &[], &[]).unwrap();
+        log.create(&Session::new(), &[], &[], |_| false).unwrap();
         log
     }
 
@@ -2736,7 +2898,7 @@ mod tests {
         log.finish(&Session::new(), &mut result);
         let e = result.unwrap()["errorLogError"].as_str().unwrap().to_string();
         assert!(e.starts_with(&log.path) && !e.contains("while the batch ran"), "{e}");
-        assert!(log.create(&Session::new(), &[], &[]).is_err());
+        assert!(log.create(&Session::new(), &[], &[], |_| false).is_err());
         mode(0o600);
         assert_eq!(std::fs::read_to_string(&log.path).unwrap(), "BATCH: CENTER\n");
     }
