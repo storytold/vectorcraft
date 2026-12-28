@@ -345,7 +345,8 @@ fn desired_glyph_scaling_applies_before_a_character_turns() {
     }
     let l = layout(db(), &turned(area("VV", 500.0, Justify::JustifyAll, options([100.0, 120.0, 150.0])), 90.0));
     assert_eq!(l.glyphs.len(), 2);
-    assert!((l.glyphs[0].scale - 1.25).abs() < 1e-6 && (l.glyphs[1].scale - 1.25).abs() < 1e-6, "{} {}", l.glyphs[0].scale, l.glyphs[1].scale);
+    // Desired's 120% times the 125% that the line adds to reach the 150% of Maximum.
+    assert!((l.glyphs[0].scale - 1.5).abs() < 1e-6 && (l.glyphs[1].scale - 1.5).abs() < 1e-6, "{} {}", l.glyphs[0].scale, l.glyphs[1].scale);
 }
 
 /// Desired Letter Spacing on a ragged line, and the letter spacing range of a justified one, go

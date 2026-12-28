@@ -1188,7 +1188,8 @@ fn a_round_frame_keeps_the_files_lines_from_its_top() {
     }
     let text = "nnn ".repeat(ends.last().unwrap() / 4);
     let mut t = area(&text, style(12.0), Rect::new(0.0, 0.0, 200.0, 200.0), Justify::Left);
-    t.kind = TextKind::Area { frame: PathData::from_bezpath(&kurbo::Circle::new((RADIUS, RADIUS), RADIUS).to_path(0.01)) };
+    // With an anchor at its top, which is exactly at 0.
+    t.kind = TextKind::Area { frame: craft_geom::shapes::ellipse(craft_geom::Rect::new(0.0, 0.0, 2.0 * RADIUS, 2.0 * RADIUS)) };
     t.para.hyphenate = false;
     (t.area.first_baseline, t.area.first_baseline_min) = (FirstBaseline::Fixed, 8.6);
     let composed = line_ends(&t);
@@ -1217,7 +1218,7 @@ fn new_type_in_a_round_frame_starts_at_its_top() {
     let made = |round: bool, vertical: bool, caps: bool| {
         let mut t = area(&"nnn ".repeat(60), style(12.0), Rect::new(0.0, 0.0, 200.0, 200.0), Justify::Left);
         if round {
-            t.kind = TextKind::Area { frame: PathData::from_bezpath(&kurbo::Circle::new((100.0, 100.0), 100.0).to_path(0.01)) };
+            t.kind = TextKind::Area { frame: craft_geom::shapes::ellipse(craft_geom::Rect::new(0.0, 0.0, 200.0, 200.0)) };
         }
         (t.para.hyphenate, t.para.composer) = (false, Composer::SingleLine);
         (t.area.first_baseline, t.area.first_baseline_min) = (FirstBaseline::Fixed, FIRST);
