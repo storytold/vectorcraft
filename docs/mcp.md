@@ -16232,6 +16232,13 @@ on top of each other, and an open path becomes one path per piece. Each cut leav
 so `path.moveAnchors {dx, dy}` (or a Direct Selection drag) pulls the path apart there; `path.join {}` (Connect
 Selected End Points) joins the ends again. The Control Bar, Properties, and Contextual Task Bar enable Join and
 Connect when Object › Path › Join is available. `path.join {ids: [a, b], ends: ["last", "first"]}` joins the ends asked for.
+With `ids`, as with a selection, Join takes every open subpath of each path: `path.join {ids: [a]}` joins the open subpaths of
+one path to one another, the nearest ends first, and closes the path when it has a single open subpath. A single join can
+include up to 20,000 open subpaths. `ends` needs exactly two subpaths to join: the two that `subpaths` names, or the only
+two open ones. `subpaths: [i, j]` joins only those two, both of one path or one of each of two paths, and `path.join {ids: [a], subpaths: [i, i]}` closes one subpath.
+Every path in `ids` must have an open subpath, while Join with a selection skips closed paths.
+A compound path named with other IDs must have exactly one open member path, and with two IDs, `subpaths` requires
+the IDs of the paths themselves.
 A joined path of three or more anchors whose own two ends lie on one another (less than 0.000001 pt apart) is closed in the
 same undo step, with one anchor there: two paths that meet at both ends become one closed path. It stays open when `ends` is
 given, or, without `ids`, when ends of both are direct-selected, unless all four are.
