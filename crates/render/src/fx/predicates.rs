@@ -1,6 +1,7 @@
 use super::bounds::{drawn_bounds, outlined_for_rows};
 use super::brush_reach::brush_art_bounds_before_raster;
 use super::{Affine, AppearanceItem, Effect, Frame, Node, NodeKind, Rect, SymbolBoxes, Vec2, effects};
+use crate::view_items::ViewItems;
 
 fn visible(effects: &[Effect]) -> bool {
     effects.iter().any(|e| e.visible)
@@ -119,7 +120,7 @@ pub(super) fn as_layers_draw(n: &Node) -> std::borrow::Cow<'_, Node> {
 }
 
 /// Is `n` a group or layer that draws its members as they are, with no effects of its own but raster
-/// effects painted around them, such as a drop shadow? One with a fill or stroke that paints, or with
+/// effects painted around them, such as a drop shadow? One with a fill or stroke that draws, or with
 /// a geometry, Pathfinder or 3D effect, draws the art that [`effects::evaluate_container`] makes of
 /// its members.
 fn paints_around_members(n: &Node) -> bool {
@@ -128,7 +129,7 @@ fn paints_around_members(n: &Node) -> bool {
         && !effects::has_pathfinder(n)
         && !effects::has_geometry(&n.appearance.effects)
         && !has_non_container_art_fx(n)
-        && !n.appearance.items.iter().any(effects::paints)
+        && !n.appearance.items.iter().any(effects::draws)
 }
 
 /// Does this node need the effects path (a path or compound path with visible effects)?
@@ -231,7 +232,7 @@ pub(super) fn is_container(n: &Node) -> bool {
 /// their evaluated outlines ([`effects::evaluate_container`]).
 pub(super) fn evaluates_live(n: &Node) -> bool {
     use vectorcraft_doc::live::{is_live, subtree_has_live};
-    let to_members = effects::has_geometry(&n.appearance.effects) || n.appearance.items.iter().any(effects::paints);
+    let to_members = effects::has_geometry(&n.appearance.effects) || n.appearance.items.iter().any(effects::draws);
     is_live(n) || (is_container(n) && to_members && !effects::has_pathfinder(n) && subtree_has_live(n))
 }
 
@@ -265,10 +266,23 @@ pub(super) fn reads_outside(n: &Node) -> bool {
 /// [`drawn_bounds`] and the brush art of the objects in it. The image is as large as this box, so
 /// symbol instances are measured as they place their art ([`SymbolBoxes::unmeasured`]). The boxes a
 /// frame culls with ([`SymbolBoxes::quick`]) only estimate a scaled or turned instance, with room for
-/// the miter limit around the strokes in its art.
+/// the miter limit around the strokes in its art. The image has room for the letters it draws on whole
+/// pixels ([`effects::with_letters_room`]).
 pub(super) fn rasterize_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
     let drawn = drawn_bounds(&symbols.unmeasured(), n);
-    craft_geom::union_opt(drawn, brush_art_bounds_before_raster(symbols, n))
+    let b = craft_geom::union_opt(drawn, brush_art_bounds_before_raster(symbols, n))?;
+    Some(effects::with_letters_room(symbols, n, b, &ViewItems::leave_out))
+}
+
+/// `b`, the [`drawn_bounds`] of `n`, with the room that the image of its Rasterize effect has for the
+/// letters it draws on whole pixels, as [`rasterize_bounds`] gives it. `b` itself when they need none.
+pub(super) fn with_letters_room(symbols: &SymbolBoxes, n: &Node, b: Rect) -> Rect {
+    if !effects::fits_letters(n) {
+        return b;
+    }
+    let image = brush_art_bounds_before_raster(symbols, n).map_or(b, |brushed| b.union(brushed));
+    let grown = effects::with_letters_room(symbols, n, image, &ViewItems::leave_out);
+    if grown == image { b } else { grown }
 }
 
 /// `f` with the content moved by (`dx`, `dy`) document units (a shadow's offset), as an exact

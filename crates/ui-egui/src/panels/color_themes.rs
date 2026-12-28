@@ -51,7 +51,7 @@ const TRACK_STOPS: usize = 7;
 
 /// The tabs, by their index in `ThemesUi::tab`.
 const CREATE: usize = 0;
-const MY_THEMES: usize = 1;
+pub(super) const MY_THEMES: usize = 1;
 
 /// The panel menu's and footers' commands.
 const SAVE: &str = "ui.colorThemes.save";
@@ -415,8 +415,13 @@ pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
     for id in [SAVE, ADD_TO_SWATCHES, EDIT, DELETE] {
         states.set(CommandRef::new(id), CommandState::new().enabled(enabled(app, id)));
     }
-    super::name_rows(states, [(CommandRef::new(SAVE), "Save Theme"), (CommandRef::new(ADD_TO_SWATCHES), "Add to Swatches")]);
-    states.set(CommandRef::new(SHOW_FIND), CommandState::new().checked(app.ui.color_themes_panel.show_find));
+    // The menu has the row on My Themes only.
+    if app.ui.color_themes_panel.tab == MY_THEMES {
+        states.set(CommandRef::new(SHOW_FIND), CommandState::new().checked(app.ui.color_themes_panel.show_find));
+    }
+    let names =
+        [(SAVE, "Save Theme"), (ADD_TO_SWATCHES, "Add to Swatches"), (EDIT, "Edit Theme"), (DELETE, "Delete Theme"), (SHOW_FIND, "Show Find Field")];
+    super::name_rows(states, names.map(|(id, label)| (CommandRef::new(id), label)));
 }
 
 /// Run panel command `id`; `None` when it is not this panel's. A command that is off does nothing.

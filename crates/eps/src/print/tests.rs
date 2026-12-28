@@ -41,6 +41,36 @@ fn text(out: &EpsOutput) -> String {
     String::from_utf8(out.bytes.clone()).unwrap()
 }
 
+/// Printed at a tenth of its size, a warped image's pieces still reach half a point past their
+/// triangles on the paper.
+#[test]
+fn a_warped_images_pieces_overlap_as_far_on_a_sheet_printed_smaller() {
+    use vectorcraft_doc::{ImageBlob, ImageObject};
+    let mut d = Document::new(1000.0, 1000.0);
+    let mut png = vec![];
+    image::RgbImage::from_pixel(80, 80, image::Rgb([0, 0, 0])).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    d.images.insert("pic".into(), ImageBlob::png(png));
+    let xf = Affine::translate((100.0, 100.0)) * Affine::scale(10.0);
+    let im = ImageObject { key: "pic".into(), width: 80, height: 80, xf, link: None, placement: Default::default(), pixels: None };
+    let photo = Node::new(d.alloc_id(), NodeKind::Image(Box::new(im.clone())));
+    let warped = vectorcraft_doc::live::mesh_warp_image(&photo, &im, &|p| p, 16, false, false);
+    d.insert(d.default_layer(), 0, warped).unwrap();
+    let sheet = PrintPage { place: Affine::scale(0.1), ..page(&d, None) };
+    let out = print(&[sheet], &[0], &PrintJob::default()).unwrap();
+    // The cells are 5 pt on the paper: a piece inside the image is 6 pt wide with its overlap.
+    let mut wide = 0;
+    crate::import(&out.bytes).unwrap().document.walk(|n| {
+        if let NodeKind::Group { children, clip: true } = &n.kind
+            && let Some(b) = children.first().and_then(|c| c.geometric_bounds())
+            && b.width() > 5.9
+            && b.width() < 6.3
+        {
+            wide += 1;
+        }
+    });
+    assert_eq!(wide, 2 * 14 * 16, "the pieces that are not at the image's left and right edges");
+}
+
 #[test]
 fn postscript_print_resolves_brushes_in_their_own_document() {
     use std::sync::Arc;
@@ -598,6 +628,121 @@ fn composite_jobs_show_the_rgb_colors_of_spot_gradients() {
         assert_eq!(out.warnings.iter().any(|w| w.contains("without the spot ink") && w.contains("composite print jobs")), !keeps, "{what}");
         assert!(!out.warnings.iter().any(|w| w.contains("written in CMYK")), "{what}");
     }
+}
+
+/// A linear gradient across the page from 100% of a spot swatch named Cyan to `last`.
+fn from_cyan_swatch(last: GradientStop) -> Paint {
+    let first = GradientStop { swatch: Some("Cyan".into()), ..GradientStop::new(0.0, Color::rgb(1.0, 0.5, 0.0)) };
+    let mut g = GradientPaint::new(Gradient::new(GradientKind::Linear, vec![first, last]));
+    g.geom = Some(GradientGeom { start: Point::new(30.0, 50.0), end: Point::new(170.0, 50.0), aspect: 1.0, focal: None });
+    Paint::Gradient(Box::new(g))
+}
+
+/// Make the document's swatch named Cyan an orange spot swatch.
+fn name_a_spot_cyan(d: &mut Document) {
+    d.swatches.retain(|s| s.name != "Cyan");
+    d.swatches.push(Swatch { name: "Cyan".into(), paint: Paint::solid(Color::rgb(1.0, 0.5, 0.0)), global: true, spot: true });
+}
+
+/// A composite job shows a gradient that mixes a spot ink named Cyan with another color in the
+/// colors of its stops, with a warning.
+#[test]
+fn composite_jobs_show_the_colors_of_a_spot_ink_named_for_a_process_plate() {
+    let mut d = Document::new(200.0, 100.0);
+    name_a_spot_cyan(&mut d);
+    let blue = Color::rgb(0.2, 0.4, 0.8);
+    d.swatches.push(Swatch { name: "Job Ink".into(), paint: Paint::solid(blue), global: true, spot: true });
+    let last = GradientStop { swatch: Some("Job Ink".into()), ..GradientStop::new(1.0, blue) };
+    let look = Appearance::basic(from_cyan_swatch(last), Paint::None, 0.0);
+    let n = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(20.0, 20.0, 180.0, 80.0)), look);
+    d.insert(Some(d.layers[0].id), 0, n).unwrap();
+    let out = print(&[page(&d, None)], &[0], &PrintJob::default()).unwrap();
+    let ps = text(&out);
+    assert!(!ps.contains("/DeviceN") && !ps.contains("/Separation"), "{ps}");
+    assert!(ps.contains("/ColorSpace /DeviceRGB") && ps.contains("/C0 [1 0.5 0] /C1 [0.2 0.4 0.8]"), "{ps}");
+    let warned = out.warnings.iter().filter(|w| *w == crate::scene::SPOT_GRADIENTS_RGB).count();
+    assert_eq!(warned, 1, "{:?}", out.warnings);
+}
+
+/// A zero-coverage stop linked to a spot swatch named Cyan adds no ink to a composite gradient.
+#[test]
+fn composite_jobs_keep_spot_ink_beside_a_zero_coverage_cyan_stop() {
+    for tint in [0.0, f32::INFINITY] {
+        let mut d = Document::new(200.0, 100.0);
+        name_a_spot_cyan(&mut d);
+        let gold = Color::cmyk(0.0, 0.2, 0.8, 0.1);
+        d.swatches.push(Swatch { name: "Gold Ink".into(), paint: Paint::solid(gold), global: true, spot: true });
+        let ink = GradientStop { swatch: Some("Gold Ink".into()), ..GradientStop::new(0.0, gold) };
+        let cyan = GradientStop { swatch: Some("Cyan".into()), tint, plates: Some([0.0; 4]), ..GradientStop::new(0.5, Color::rgb(1.0, 1.0, 1.0)) };
+        let magenta = GradientStop::new(1.0, Color::cmyk(0.0, 1.0, 0.0, 0.0));
+        let g = Gradient::new(GradientKind::Linear, vec![ink, cyan, magenta]);
+        let look = Appearance::basic(Paint::Gradient(Box::new(GradientPaint::new(g))), Paint::None, 0.0);
+        let n = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(20.0, 20.0, 180.0, 80.0)), look);
+        d.insert(Some(d.layers[0].id), 0, n).unwrap();
+        let out = print(&[page(&d, None)], &[0], &PrintJob::default()).unwrap();
+        let ps = text(&out);
+        assert!(ps.contains("/DeviceN [/Magenta (Gold Ink) cvn ]"), "tint {tint}: {ps}");
+        assert!(!out.warnings.iter().any(|w| w.contains("spot")), "tint {tint}: {:?}", out.warnings);
+    }
+}
+
+/// Beside an RGB color alone, that stop leaves the gradient in the RGB colors its stops store.
+#[test]
+fn composite_jobs_keep_stored_colors_beside_a_zero_coverage_cyan_stop() {
+    let mut d = Document::new(200.0, 100.0);
+    name_a_spot_cyan(&mut d);
+    let cyan = GradientStop { swatch: Some("Cyan".into()), tint: 0.0, plates: Some([0.0; 4]), ..GradientStop::new(0.0, Color::rgb(1.0, 1.0, 1.0)) };
+    let g = Gradient::new(GradientKind::Linear, vec![cyan, GradientStop::new(1.0, Color::rgb(0.2, 0.7, 0.4))]);
+    let look = Appearance::basic(Paint::Gradient(Box::new(GradientPaint::new(g))), Paint::None, 0.0);
+    let n = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(20.0, 20.0, 180.0, 80.0)), look);
+    d.insert(Some(d.layers[0].id), 0, n).unwrap();
+    let out = print(&[page(&d, None)], &[0], &PrintJob { level: Level::Three, ..PrintJob::default() }).unwrap();
+    let ps = text(&out);
+    assert!(ps.contains("/ColorSpace /DeviceRGB") && ps.contains("/C0 [1 1 1] /C1 [0.2 0.7 0.4]"), "{ps}");
+    assert!(!out.warnings.iter().any(|w| w.contains("spot")), "{:?}", out.warnings);
+}
+
+/// On a page that the output device separates, a spot ink named Cyan is the process ink in a
+/// gradient with another spot ink, which keeps its plate. Overprinting, each ink is drawn alone.
+#[test]
+fn a_spot_ink_named_for_a_process_plate_joins_that_plate_on_an_in_rip_page() {
+    let ink = GradientStop { swatch: Some("Ink".into()), ..GradientStop::new(1.0, Color::cmyk(0.0, 0.0, 0.0, 1.0)) };
+    let rect = shapes::rectangle(Rect::new(20.0, 10.0, 180.0, 90.0));
+    let plain = Node::path(NodeId(0), rect, Appearance::basic(from_cyan_swatch(ink.clone()), Paint::None, 0.0));
+    let mut d = over(None, &[plain]);
+    name_a_spot_cyan(&mut d);
+    let out = in_rip(&d, serde_json::json!({}), Level::Three);
+    let ps = text(&out);
+    assert!(ps.contains("/VCdn0 [/DeviceN [/Cyan (Ink) cvn ] /DeviceCMYK") && ps.contains("/C0 [1 0] /C1 [0 1]"), "{ps}");
+    assert!(ps.contains("/SeparationColorNames [(Ink) cvn]\n"), "the swatch has no plate of its own: {ps}");
+    assert!(!out.warnings.iter().any(|w| w.contains("spot")), "{:?}", out.warnings);
+
+    let mut d = over_cyan(from_cyan_swatch(ink));
+    name_a_spot_cyan(&mut d);
+    let ps = text(&in_rip(&d, serde_json::json!({}), Level::Three));
+    let art = overprinted(&ps);
+    assert!(ps.contains("/VCdn1 [/Separation /Cyan "), "{ps}");
+    assert_eq!(art.matches("shfill").count(), 2, "{art}");
+    assert!(art.contains("VCdn1") && art.contains("VCsp0") && !art.contains("VCdn0"), "{art}");
+}
+
+/// On such a page, a stop without ink linked to the swatch named Cyan is written with no ink beside
+/// a Registration stop, whatever color it stores.
+#[test]
+fn registration_keeps_all_process_plates_beside_a_zero_coverage_cyan_stop() {
+    let registration = GradientStop { swatch: Some(vectorcraft_color::swatch::REGISTRATION.into()), ..GradientStop::new(0.0, Color::BLACK) };
+    let stored = Color::cmyk(1.0, 0.0, 0.0, 0.0);
+    let cyan = GradientStop { swatch: Some("Cyan".into()), tint: 0.0, plates: Some([0.0; 4]), ..GradientStop::new(1.0, stored) };
+    let mut g = GradientPaint::new(Gradient::new(GradientKind::Linear, vec![registration, cyan]));
+    g.geom = Some(GradientGeom { start: Point::new(30.0, 50.0), end: Point::new(170.0, 50.0), aspect: 1.0, focal: None });
+    let mut d = Document::new(200.0, 100.0);
+    d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+    name_a_spot_cyan(&mut d);
+    let rect = shapes::rectangle(Rect::new(20.0, 10.0, 180.0, 90.0));
+    let art = Node::path(d.alloc_id(), rect, Appearance::basic(Paint::Gradient(Box::new(g)), Paint::None, 0.0));
+    d.insert(Some(d.layers[0].id), 0, art).unwrap();
+    let ps = text(&in_rip(&d, serde_json::json!({}), Level::Three));
+    assert!(ps.contains("/ColorSpace /DeviceCMYK") && ps.contains("/C0 [1 1 1 1] /C1 [0 0 0 0]"), "{ps}");
 }
 
 /// A 200 × 100 pt CMYK document with spot swatch `Ink` (100% K): a rectangle over the whole page
@@ -1237,7 +1382,10 @@ fn in_rip(d: &Document, output: serde_json::Value, level: Level) -> EpsOutput {
     for (key, value) in output.as_object().unwrap() {
         settings["output"][key] = value.clone();
     }
-    let settings = serde_json::from_value(settings).unwrap();
+    planned_postscript(d, serde_json::from_value(settings).unwrap(), level)
+}
+
+fn planned_postscript(d: &Document, settings: vectorcraft_pdf::PrintSettings, level: Level) -> EpsOutput {
     let plan = vectorcraft_pdf::plan(d, &vectorcraft_pdf::PrintOptions { settings, postscript: true, ..Default::default() }).unwrap();
     let ink =
         |i: &vectorcraft_pdf::PrintInk| DeviceInk { name: i.name.clone(), spot: i.spot, print: i.print, frequency: i.frequency, angle: i.angle };
@@ -1249,6 +1397,20 @@ fn in_rip(d: &Document, output: serde_json::Value, level: Level) -> EpsOutput {
     };
     let job = PrintJob { level, device_inks: plan.device_inks.iter().map(ink).collect(), ..PrintJob::default() };
     print(&[sheet], &[0], &job).unwrap()
+}
+
+#[test]
+fn a_printed_mesh_with_a_geometry_effect_warns_about_lost_registration_in_rip_only() {
+    use crate::tests::{REGISTRATION_MESH_WARNING, mesh_doc};
+
+    let cyan = Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0));
+    let d = mesh_doc(&Paint::registration(), &cyan, true, true);
+    let separated = in_rip(&d, serde_json::json!({}), Level::Three);
+    let composite = planned_postscript(&d, Default::default(), Level::Three);
+    for (out, expected) in [(separated, 1), (composite, 0)] {
+        assert!(text(&out).contains("\nf\n"), "the mesh is drawn");
+        assert_eq!(out.warnings.iter().filter(|w| w.contains(REGISTRATION_MESH_WARNING)).count(), expected, "{:?}", out.warnings);
+    }
 }
 
 /// What `ps` writes between its only `true op` and the `false op` after it.
@@ -1298,6 +1460,24 @@ fn a_spot_ink_named_all_has_a_name_of_its_own_in_an_in_rip_request() {
     assert!(ps.contains("/SeparationColorNames [(All Spot) cvn]") && ps.contains("\n(All Spot) cvn << /HalftoneType 1"), "{ps}");
 }
 
+/// The screen of an ink whose name takes 200 characters goes on in a second line.
+#[test]
+fn an_in_rip_page_with_a_long_ink_name_is_in_lines_of_255_characters() {
+    let name = "é".repeat(25);
+    let black = Color::cmyk(0.0, 0.0, 0.0, 1.0);
+    let mut d = over(Some(Paint::Solid { color: black, swatch: Some(name.clone()), tint: 1.0 }), &[]);
+    d.swatches.clear();
+    d.swatches.push(Swatch { name, paint: Paint::solid(black), global: true, spot: true });
+    let ps = text(&in_rip(&d, serde_json::json!({}), Level::Three));
+    let long: Vec<&str> = ps.lines().filter(|l| l.len() > 255).collect();
+    assert_eq!(long, Vec::<&str>::new());
+    let escaped = r"\303\251".repeat(25);
+    let one_line = ps.replace('\n', " ");
+    for part in ["<< /HalftoneType 1 /Frequency ", "/DeviceCMYK {"] {
+        assert!(one_line.contains(&format!("({escaped}) cvn {part}")), "{part}: {ps}");
+    }
+}
+
 /// Spot inks whose names share their first 127 bytes have the same shortened names in an in-RIP
 /// page's request, halftone dictionary, art and header.
 #[test]
@@ -1339,11 +1519,86 @@ fn the_art_and_marks_of_a_sheet_list_their_shortened_ink_names_together() {
     d.swatches.extend(long.iter().map(|name| Swatch { name: name.clone(), paint: paint.clone(), global: true, spot: true }));
     let bars = Node::group(NodeId(9999), long.iter().map(|name| filled(name).into()).collect());
     let out = print(&[page(&d, Some(&bars))], &[0], &PrintJob::default()).unwrap();
-    let shortened: Vec<&String> = out.warnings.iter().filter(|w| w.contains("127 bytes")).collect();
+    let shortened: Vec<&String> = out.warnings.iter().filter(|w| w.contains("127 bytes") || w.contains("more spot inks")).collect();
     assert_eq!(shortened.len(), 21, "20 inks and a count: {shortened:?}");
     let of = |name: &String| shortened.iter().filter(|w| w.contains(&format!("`{}`", &name[..127]))).count();
     assert_eq!(long.iter().map(of).collect::<Vec<_>>(), [vec![1; 19], vec![0, 1]].concat(), "the art's ink first, then the marks'");
     assert!(shortened[20].starts_with("1 more spot inks"), "{shortened:?}");
+}
+
+/// The warnings list 20 inks of a whole print job and count the others, not those of each page.
+#[test]
+fn shortened_inks_of_all_pages_are_counted_together() {
+    let gold = Color::cmyk(0.0, 0.2, 0.8, 0.1);
+    let names: Vec<String> = (10..32).map(|i| format!("{i}{}", "v".repeat(126))).collect();
+    let fill = |name: &String| {
+        let ink = Paint::Solid { color: gold, swatch: Some(name.clone()), tint: 1.0 };
+        Node::path(NodeId(0), shapes::rectangle(Rect::new(10.0, 10.0, 50.0, 50.0)), Appearance::basic(ink, Paint::None, 0.0))
+    };
+    // Each page has the first 20 inks and one of the last two.
+    let docs = [&names[20], &names[21]].map(|last| {
+        let art: Vec<Node> = names[..20].iter().chain([last]).map(fill).collect();
+        let mut d = over(None, &art);
+        d.swatches.extend(names.iter().map(|n| Swatch { name: n.clone(), paint: Paint::solid(gold), global: true, spot: true }));
+        d
+    });
+    let sheets = docs.each_ref().map(|d| page(d, None));
+    let out = print(&sheets, &[0, 1], &PrintJob::default()).unwrap();
+    assert_eq!(out.warnings.iter().filter(|w| w.contains("PostScript's 127 bytes")).count(), 20, "{:?}", out.warnings);
+    let more: Vec<&String> = out.warnings.iter().filter(|w| w.contains("more spot inks")).collect();
+    assert_eq!(more, ["2 more spot inks have names too long for PostScript, which are shortened"]);
+}
+
+/// A plate's comment names its ink as it is while that is a 7-bit line of up to 255 characters, and
+/// as a string cut to such a line otherwise.
+#[test]
+fn a_plate_color_comment_is_a_7_bit_line_of_255_characters() {
+    let e = r"\303\251";
+    for (name, written) in [
+        ("Gold (matte)".to_string(), "Gold (matte)".to_string()),
+        ("Two\r\nlines".to_string(), r"(Two\015\012lines)".to_string()),
+        ("v".repeat(241), "v".repeat(241)),
+        ("v".repeat(242), format!("({})", "v".repeat(239))),
+        ("(Gold)".to_string(), r"(\(Gold\))".to_string()),
+        ("é".to_string(), format!("({e})")),
+        ("é".repeat(100), format!("({})", e.repeat(29))),
+    ] {
+        let d = doc();
+        let sheet = PrintPage { ink: Some((name.as_str(), 60.0, 45.0)), ..page(&d, None) };
+        let ps = text(&print(&[sheet], &[0], &PrintJob::default()).unwrap());
+        let line = ps.lines().find(|l| l.starts_with("%%PlateColor: ")).unwrap();
+        assert_eq!(line, format!("%%PlateColor: {written}"));
+        assert!(line.len() <= 255, "{line}");
+    }
+    // Inks whose names are shortened to the same string are told apart.
+    let d = doc();
+    let accents = "é".repeat(30);
+    let names = [format!("{accents}A"), format!("{accents}B")];
+    let sheets = names.each_ref().map(|name| PrintPage { ink: Some((name.as_str(), 60.0, 45.0)), ..page(&d, None) });
+    let out = print(&sheets, &[0, 1], &PrintJob::default()).unwrap();
+    let ps = text(&out);
+    let lines: Vec<&str> = ps.lines().filter_map(|l| l.strip_prefix("%%PlateColor: ")).collect();
+    assert_eq!(lines, [format!("({})", e.repeat(29)), format!("({} 2)", e.repeat(28))]);
+    let comments = "PostScript's plate comments";
+    let warning = |end: &str, short: &str| {
+        format!("the spot ink name ending in `{end}` is longer than a line of {comments} holds and is shortened to `{short}`")
+    };
+    let end = "é".repeat(11);
+    let expected = [warning(&format!("{end}A"), &"é".repeat(29)), warning(&format!("{end}B"), &format!("{} 2", "é".repeat(28)))];
+    let plate_warnings: Vec<_> = out.warnings.iter().filter(|w| w.contains(comments)).cloned().collect();
+    assert_eq!(plate_warnings, expected);
+    assert_eq!(print(&sheets, &[0, 1, 0, 1], &PrintJob::default()).unwrap().warnings, out.warnings);
+    // So is one shortened to the name of an ink that is written as it is.
+    let names = ["v".repeat(242), "v".repeat(239)];
+    let sheets = names.each_ref().map(|name| PrintPage { ink: Some((name.as_str(), 60.0, 45.0)), ..page(&d, None) });
+    let out = print(&sheets, &[0, 1], &PrintJob::default()).unwrap();
+    let ps = text(&out);
+    let lines: Vec<&str> = ps.lines().filter_map(|l| l.strip_prefix("%%PlateColor: ")).collect();
+    assert_eq!(lines, [format!("({} 2)", "v".repeat(227)), names[1].clone()]);
+    let plate_warnings: Vec<_> = out.warnings.iter().filter(|w| w.contains(comments)).cloned().collect();
+    assert_eq!(plate_warnings, [warning(&"v".repeat(24), &format!("{} 2", "v".repeat(227)))]);
+    let out = print(&sheets, &[1], &PrintJob::default()).unwrap();
+    assert!(out.warnings.iter().all(|w| !w.contains(comments)), "{:?}", out.warnings);
 }
 
 #[test]
@@ -1601,7 +1856,8 @@ fn image_samples(out: &EpsOutput) -> (String, Vec<u8>) {
 #[test]
 fn the_process_colors_of_image_plates_print_over_one_another() {
     let plate = |name: &str| InkPlate { name: name.into(), cmyk: [0.0, 0.0, 0.0, 1.0], data: vec![128, 128] };
-    let composite = |d: &Document| text(&print(&[page(d, None)], &[0], &PrintJob::default()).unwrap());
+    // Without the line ends that keep a long definition within 255 characters a line.
+    let composite = |d: &Document| text(&print(&[page(d, None)], &[0], &PrintJob::default()).unwrap()).replace('\n', " ");
     let ps = composite(&placed_dcs(vec![plate("Black"), plate("Ink")], &[]));
     assert!(ps.contains("/VCdn0 [/DeviceN [/Cyan /Magenta /Yellow /Black (Ink) cvn ] /DeviceCMYK {5 array astore"), "{ps}");
     assert!(ps.contains(" 1 4 index 3 get 1 mul 1 exch sub mul 4 index 4 get 1 mul 1 exch sub mul 1 exch sub 5 -1 roll pop}]"), "{ps}");
@@ -1620,7 +1876,10 @@ fn a_composite_page_warns_of_image_plates_in_process_colors() {
     let plate = |name: String| InkPlate { name, cmyk: [0.0, 0.0, 0.0, 1.0], data: vec![0, 255] };
     let written = |d: &Document, level| {
         let out = print(&[page(d, None)], &[0], &PrintJob { level, ..PrintJob::default() }).unwrap();
-        let kept = text(&out).lines().find(|line| line.contains("[/DeviceN [")).map_or(0, |line| line.matches(") cvn").count());
+        // The names of a space go on over several lines when they are past 255 characters.
+        let text = text(&out);
+        let names = text.split_once("[/DeviceN [").and_then(|(_, rest)| rest.split_once(']')).map_or("", |(names, _)| names);
+        let kept = names.split_whitespace().filter(|word| *word == "cvn").count();
         (kept, out.warnings.iter().any(|w| w.contains("spot plates of images print in process colors")))
     };
     for (count, blank, kept) in [(28, false, 28), (29, false, 0), (29, true, 28)] {

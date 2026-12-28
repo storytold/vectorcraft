@@ -12,7 +12,7 @@ use super::tests_export::{cancel, fields, frame, kind, set, try_confirm};
 use super::*;
 use crate::Services;
 use crate::VectorcraftApp;
-use crate::tests::picks::{poll, scripted, scripted_browser};
+use crate::tests::picks::{poll, scripted};
 
 include!("../tests/support/dialogs/tests_plugin_import.rs");
 
@@ -81,48 +81,6 @@ fn open_with_asks_for_an_importer_s_parameters_and_passes_them_on() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// On the web, whose picker answers a file's name and bytes, Open With opens the picked file with
-/// the importer chosen, also an `.svg` the built-in reader reads; an importer with parameters asks
-/// for them first and opens the bytes with the values set, and a file past the importer's input
-/// limit is refused before the importer runs.
-#[test]
-fn open_with_in_the_browser_opens_the_picked_bytes_with_the_importer() {
-    let mut app = app();
-    install(&mut app, &tpl::returning(&tpl::importer("test.ui.websvg", r#"["svg"]"#, "{}"), RECT));
-    let params = r#"{"density":{"type":"number","min":0,"max":10,"default":4}}"#;
-    install(&mut app, &tpl::when_given(&tpl::importer("test.ui.webparams", r#"["twp"]"#, params), Given::Params, r#""density":7.0"#, RECT));
-    let picker = scripted_browser(&mut app);
-    let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="50" height="40"><rect width="10" height="10"/></svg>"#;
-
-    app.run("file.openWith", json!({"importer": "plugin.test.ui.websvg"})).unwrap();
-    picker.answer_contents(&[("a.svg", svg)]);
-    poll(&mut app, &crate::testing::ui_context());
-    assert_eq!(app.session.documents().len(), 1, "{}", app.ui.status);
-    assert_eq!(artboard(&app), (10.0, 20.0, 110.0, 70.0), "the importer, not the built-in SVG reader");
-
-    app.run("file.openWith", json!({"importer": "plugin.test.ui.webparams"})).unwrap();
-    picker.answer_contents(&[("a.twp", b"not json")]);
-    poll(&mut app, &crate::testing::ui_context());
-    assert_eq!(kind(&app).as_deref(), Some(plugin::IMPORT_KIND));
-    assert_eq!(app.session.documents().len(), 1, "nothing opened before Open");
-    frame(&mut app);
-    set(&mut app, "density", json!(7));
-    try_confirm(&mut app).unwrap();
-    assert!(kind(&app).is_none());
-    assert_eq!(app.session.documents().len(), 2, "{}", app.ui.status);
-    assert_eq!(artboard(&app), (10.0, 20.0, 110.0, 70.0), "the importer, given density 7");
-
-    let big = vec![b' '; vectorcraft_plugins::import::MAX_INPUT_BYTES + 1];
-    app.run("file.openWith", json!({"importer": "plugin.test.ui.websvg"})).unwrap();
-    picker.answer_contents(&[("big.svg", &big)]);
-    poll(&mut app, &crate::testing::ui_context());
-    assert_eq!(app.session.documents().len(), 2);
-    assert!(app.ui.status.contains("big.svg"), "{}", app.ui.status);
-
-    app.run("plugin.remove", json!({"id": "test.ui.websvg"})).unwrap();
-    app.run("plugin.remove", json!({"id": "test.ui.webparams"})).unwrap();
-}
-
 /// File › Open's dialog lists an importer's files; the open dialogs whose files only the built-in
 /// readers read (New from Template, Load Styles, the library panels' Other Library…) don't.
 #[test]
@@ -172,84 +130,6 @@ fn export_as_lists_exporters_and_not_importers() {
     assert_eq!(fields(&app)["format"], "png");
     app.run("plugin.remove", json!({"id": "test.ui.readonly"})).unwrap();
     app.run("plugin.remove", json!({"id": "test.ui.writes"})).unwrap();
-}
-
-/// A text file or DXF drawing placed with the importer `importer` names goes to that importer,
-/// without the text or DXF import options File › Place asks for those formats.
-#[test]
-fn a_named_placing_importer_skips_built_in_import_options() {
-    let mut app = app();
-    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
-    let manifest = tpl::importer("test.ui.namedplace", r#"["txt","dxf"]"#, "{}").replace(r#""kind":"importer""#, r#""kind":"importer","place":true"#);
-    install(&mut app, &tpl::returning(&manifest, RECT));
-    for name in ["Notes.txt", "Plan.dxf"] {
-        let steps = app.session.active().unwrap().history.undo.len();
-        let p = json!({"name": name, "dataBase64": vectorcraft_format::base64_encode(b"0\nSECTION\n"), "importer": "plugin.test.ui.namedplace"});
-        let r = app.run("file.place", p).unwrap();
-        assert!(kind(&app).is_none(), "{name}: no import options dialog");
-        assert_eq!(r["format"], "plugin.test.ui.namedplace", "{name}: {r}");
-        assert_eq!(app.session.active().unwrap().history.undo.len(), steps + 1, "{name}");
-    }
-    app.run("plugin.remove", json!({"id": "test.ui.namedplace"})).unwrap();
-}
-
-/// `file.place` with `paths`, `importer` and `params` opens the Place dialog, and its OK places the
-/// files with that importer and those parameters: one file at once, several through the place
-/// cursor. The files are SVG files by their extension, which the built-in reader can't read.
-#[test]
-fn the_place_dialog_places_paths_with_the_importer_and_params_given() {
-    let dir = tmp_dir("placepaths");
-    let mut app = app();
-    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
-    let params = r#"{"density":{"type":"number","min":0,"max":10,"default":4}}"#;
-    let manifest = tpl::importer("test.ui.placepaths", r#"["svg"]"#, params).replace(r#""kind":"importer""#, r#""kind":"importer","place":true"#);
-    install(&mut app, &tpl::when_given(&manifest, Given::Params, r#""density":7.0"#, RECT));
-    let paths: Vec<String> = ["a.svg", "b.svg"]
-        .iter()
-        .map(|n| {
-            let p = dir.join(n);
-            std::fs::write(&p, b"?").unwrap();
-            p.to_string_lossy().into_owned()
-        })
-        .collect();
-    let given =
-        |paths: &[String]| json!({"paths": paths, "importer": "plugin.test.ui.placepaths", "params": {"density": 7}, "showImportOptions": false});
-
-    app.run("file.place", given(&paths[..1])).unwrap();
-    assert_eq!(kind(&app).as_deref(), Some(crate::dialogs::place::KIND));
-    let steps = app.session.active().unwrap().history.undo.len();
-    try_confirm(&mut app).unwrap();
-    assert_eq!(placed_group(&app).as_deref(), Some("a.svg"), "{}", app.ui.status);
-    assert_eq!(app.session.active().unwrap().history.undo.len(), steps + 1);
-
-    app.run("file.place", given(&paths)).unwrap();
-    try_confirm(&mut app).unwrap();
-    assert_eq!(app.session.tool_options()["count"], 2, "{}", app.ui.status);
-
-    app.run("plugin.remove", json!({"id": "test.ui.placepaths"})).unwrap();
-}
-
-/// A PDF file placed with an importer plug-in named is not read to tell whether Link would place it
-/// as a document: the Place dialog counts it as a file the importer embeds. The file here doesn't
-/// exist, which counts as a document when its start is read.
-#[test]
-fn the_place_dialog_does_not_read_a_file_a_named_importer_places() {
-    let dir = tmp_dir("placenamedpdf");
-    let mut app = app();
-    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
-    let manifest = tpl::importer("test.ui.placepdf", r#"["pdf"]"#, "{}").replace(r#""kind":"importer""#, r#""kind":"importer","place":true"#);
-    install(&mut app, &tpl::returning(&manifest, RECT));
-    let path = dir.join("missing.pdf").to_string_lossy().into_owned();
-    let counted = |app: &mut VectorcraftApp, p: serde_json::Value| {
-        app.run("file.place", p).unwrap();
-        assert_eq!(kind(app).as_deref(), Some(crate::dialogs::place::KIND));
-        let f = fields(app);
-        cancel(app);
-        (f["__documents"].clone(), f["__others"].clone())
-    };
-    assert_eq!(counted(&mut app, json!({"paths": [path]})), (json!(true), json!(false)));
-    assert_eq!(counted(&mut app, json!({"paths": [path], "importer": "plugin.test.ui.placepdf"})), (json!(false), json!(true)));
-    app.run("plugin.remove", json!({"id": "test.ui.placepdf"})).unwrap();
 }
 
 /// `file.place` with `importer` and `params` and no file asks for the files, and the Place dialog's
@@ -319,14 +199,6 @@ fn a_pick_places_with_the_importer_and_params_given() {
     assert_eq!(placed_group(&app).as_deref(), Some("d.svg"), "{}", app.ui.status);
 
     app.run("plugin.remove", json!({"id": "test.ui.placepick"})).unwrap();
-}
-
-/// The name of the one selected object when it is a group: what an importer places.
-fn placed_group(app: &VectorcraftApp) -> Option<String> {
-    let st = app.session.active()?;
-    let [id] = st.selection.objects[..] else { return None };
-    let n = st.doc.node(id)?;
-    matches!(n.kind, vectorcraft_doc::NodeKind::Group { .. }).then(|| n.name.clone()).flatten()
 }
 
 /// Where only the start of a file can be read and the FreeHand limit is below the importers' (32-bit

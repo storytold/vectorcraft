@@ -11,8 +11,8 @@ use vectorcraft_color::{Color, Gradient, GradientPaint, Paint};
 use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions};
 use vectorcraft_doc::swatches::walk_with_masks;
 use vectorcraft_doc::{
-    Appearance, CharStyle, Document, Effect, GraphDesign, InlineArt, Node, NodeKind, OpacityMask, PatternDef, PerspectiveAttachment, RepeatSpec,
-    Symbol, SymbolNineSlice, SymbolOverride, TextKind, TextObject, TextRun, TextWrap,
+    Appearance, AppearanceItem, CharStyle, Document, Effect, GraphDesign, InlineArt, LayerColor, Node, NodeKind, OpacityMask, PatternDef,
+    PerspectiveAttachment, RepeatSpec, StrokeLayer, Symbol, SymbolNineSlice, SymbolOverride, TextKind, TextObject, TextRun, TextWrap,
 };
 use vectorcraft_render::effects::{CROP_MARKS, EXTRUDE};
 use vectorcraft_render::{Rendered, Renderer};
@@ -217,6 +217,90 @@ fn stroked_type_in_a_scaled_symbol_stays_type() {
         assert_eq!(count(&out, is_type), left, "at {scale}");
         assert_eq!(warnings, notes, "at {scale}");
         same_look("stroked", &page(&d), &page(&out)).unwrap();
+    }
+}
+
+/// Type with a character stroke in a clipping path that paints as its type does stays type in a symbol
+/// shown at another size and in an envelope, as such type outside a clipping path does. It becomes
+/// outlines in a symbol shown at its own size, and where the clipping path paints nothing.
+#[test]
+fn stroked_type_that_paints_in_a_clipping_path_stays_type_where_its_stroke_would_change() {
+    for (what, scale, bends, paints, left) in
+        [("own size", 1.0, false, true, 0), ("scaled, no paint", 3.0, false, false, 0), ("scaled", 3.0, false, true, 1), ("bent", 1.0, true, true, 1)]
+    {
+        let mut d = Document::new(200.0, 200.0);
+        let word = stroked(label(&mut d, "Hi", (4.0, 40.0), Color::BLACK));
+        let mut clip = group(&mut d, vec![word]);
+        clip.extras_mut().clip_pieces = paints;
+        clip.set_clipping_path(true);
+        let block = square(&mut d, Rect::new(0.0, 0.0, 60.0, 60.0), Color::BLACK);
+        let mut art = group(&mut d, vec![clip, block]);
+        art.set_clips(true);
+        if bends {
+            art = bent(&mut d, art);
+        }
+        let d = with_word(d, art, Affine::translate((10.0, 10.0)) * Affine::scale(scale));
+
+        let (out, warnings) = outlined(&d);
+        assert_eq!(count(&out, is_type), left, "{what}");
+        assert_eq!(warnings, if left == 0 { vec![] } else { vec![HELD] }, "{what}");
+        same_look(what, &page(&d), &page(&out)).unwrap();
+    }
+}
+
+/// Stroked type that clips a clip group within a painted clipping path, or is in a layer there, paints
+/// nothing, so it becomes outlines in a scaled symbol. Type in a plain group there, or in a clip group or
+/// layer with a stroke of its own that the clipping path paints, paints and stays type, as the stroked type
+/// beside it does. A stroke of no weight there does not paint beside type that has only a fill.
+#[test]
+fn stroked_type_that_only_clips_within_a_painted_clipping_path_becomes_outlines() {
+    for (what, own_stroke, beside_stroked, left) in [
+        ("clip group", None, true, [1, 0]),
+        ("layer", None, true, [1, 0]),
+        ("plain group", None, true, [1, 1]),
+        ("clip group", Some(1.0), true, [1, 1]),
+        ("layer", Some(1.0), true, [1, 1]),
+        ("clip group", Some(0.0), false, [0, 0]),
+        ("layer", Some(0.0), false, [0, 0]),
+    ] {
+        let mut d = Document::new(200.0, 200.0);
+        let mut painting = label(&mut d, "H", (4.0, 40.0), Color::BLACK);
+        if beside_stroked {
+            painting = stroked(painting);
+        }
+        let mut inner = stroked(label(&mut d, "I", (40.0, 40.0), Color::BLACK));
+        let (painting_id, inner_id) = (painting.id, inner.id);
+        let mut within = match what {
+            "clip group" => {
+                inner.set_clipping_path(true);
+                let window = square(&mut d, Rect::new(36.0, 0.0, 60.0, 60.0), Color::BLACK);
+                let mut within = group(&mut d, vec![inner, window]);
+                within.set_clips(true);
+                within
+            }
+            "layer" => {
+                let mut within = Node::layer(d.alloc_id(), "Within", LayerColor::Preset(0));
+                within.children_mut().unwrap().push(Arc::new(inner));
+                within
+            }
+            _ => group(&mut d, vec![inner]),
+        };
+        if let Some(width) = own_stroke {
+            let stroke = StrokeLayer::new(Paint::solid(Color::BLACK), width);
+            within.appearance = Appearance { items: vec![AppearanceItem::Stroke(stroke)], ..Appearance::default() }.into();
+        }
+        let mut clip = group(&mut d, vec![painting, within]);
+        clip.extras_mut().clip_pieces = true;
+        clip.set_clipping_path(true);
+        let block = square(&mut d, Rect::new(0.0, 0.0, 60.0, 60.0), Color::BLACK);
+        let mut art = group(&mut d, vec![clip, block]);
+        art.set_clips(true);
+        let d = with_word(d, art, Affine::translate((10.0, 10.0)) * Affine::scale(3.0));
+
+        let (out, warnings) = outlined(&d);
+        let stayed = [painting_id, inner_id].map(|id| count(&out, |n| is_type(n) && n.id == id));
+        assert_eq!(stayed, left, "{what}, own stroke: {own_stroke:?}");
+        assert_eq!(warnings, if left == [0, 0] { vec![] } else { vec![HELD] }, "{what}, own stroke: {own_stroke:?}");
     }
 }
 
@@ -577,6 +661,28 @@ fn only_type_that_shapes_a_text_wrap_above_the_area_type_stays_type() {
             assert_eq!(count(&out, is_type), 1 + usize::from(word_stays), "{what}");
             assert_eq!(warnings, [HELD], "{what}");
         }
+    }
+}
+
+/// In a group with a text wrap of its own, a word with a text wrap stays type when the area type below it
+/// in the group does, and becomes outlines when it is below that type.
+#[test]
+fn type_with_a_text_wrap_in_a_wrapped_group_stays_type_above_area_type_that_does() {
+    for above in [true, false] {
+        let mut d = Document::new(200.0, 200.0);
+        let mut objects = wrapped_card(&mut d, true, true);
+        let word = objects[2].id;
+        if !above {
+            objects.swap(1, 2);
+        }
+        let mut art = group(&mut d, objects);
+        art.extras_mut().wrap = Some(TextWrap::default());
+        add(&mut d, art);
+
+        let (out, warnings) = outlined(&d);
+        assert_eq!(count(&out, |n| n.id == word && is_type(n)), usize::from(above), "above: {above}");
+        assert_eq!(count(&out, is_area_type), 1, "above: {above}");
+        assert_eq!(warnings, [HELD], "above: {above}");
     }
 }
 

@@ -236,7 +236,7 @@ pub(crate) fn check_images_in(cmd: &str, format: &str, d: &vectorcraft_doc::Docu
     // The SVG draws the objects with effects it has no filters for as images of them, as the
     // encoder and the clipboard prepare them.
     let drawing_names = || {
-        let flat = crate::cmd::rasterfx::flatten_pixel_effects_for(d, !tiny);
+        let (flat, ..) = crate::cmd::rasterfx::flatten_pixel_effects_for(d, !tiny);
         let d = flat.as_ref().unwrap_or(d);
         names(d) && super::svg::drawn(d, p).is_none_or(|files| files.iter().any(|f| names(f)))
     };
@@ -551,6 +551,31 @@ pub(super) fn read_file_with(path: &str, document: bool, mode: Option<Mode>) -> 
     }
 }
 
+/// The document file at `path`, opened to be read in parts. `None` when it may not be read, can't be
+/// opened or is past the command's read limit. [`read_document_file`] reports those errors.
+/// Cancellation or a change detected during the read returns an error directly.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn open_document_file(path: &str) -> Result<Option<super::reader::OpenFile>> {
+    use vectorcraft_doc::source::{OpenFile, SourceError};
+
+    // Asked before the first bytes are read, and again of the file that was opened.
+    let allowed = may_read(path).is_ok() && std::fs::metadata(path).is_ok_and(|meta| hash_read_allowed(meta.len()));
+    if !allowed {
+        return Ok(None);
+    }
+    match OpenFile::open(std::path::Path::new(path)) {
+        Ok(file) => Ok(Some(file).filter(|file| hash_read_allowed(file.len()))),
+        Err(e @ (SourceError::Cancelled | SourceError::Changed)) => Err(e.into()),
+        Err(_) => Ok(None),
+    }
+}
+
+/// No file: the browser hands the bytes of a file over.
+#[cfg(target_arch = "wasm32")]
+pub(super) fn open_document_file(_: &str) -> Result<Option<super::reader::OpenFile>> {
+    Ok(None)
+}
+
 /// Whether a streamed fingerprint fits the active command's read budget.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn hash_read_allowed(size: u64) -> bool {
@@ -688,17 +713,32 @@ thread_local! {
     /// What the next writes of [`write_file_leaving`] on this thread fail with, one entry a write.
     /// `None` writes as usual.
     pub(crate) static WRITES_LEAVE: std::cell::RefCell<std::collections::VecDeque<Option<Left>>> = const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+    /// The folders of files written on this thread don't answer [`folder_flushed`].
+    pub(crate) static FOLDERS_SILENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Flushes the folder of the file just written at `path`. A write is not held up by a folder that
+/// does not answer in time ([`vectorcraft_format::sync_parent`]); here that is an error.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn folder_flushed(path: &str) -> Result<()> {
+    let flushed = vectorcraft_format::parent_flushed(std::path::Path::new(path)).map_err(|e| write_error(path, e))?;
+    #[cfg(test)]
+    let flushed = flushed && !FOLDERS_SILENT.get();
+    if !flushed {
+        return Err(EngineError::Other(format!("{path}: The file was written. Its folder could not be flushed: it did not answer in time")));
+    }
+    Ok(())
 }
 
 /// Commit an engine export with replacement checks. A name taken during encoding is returned
 /// to the caller for confirmation; an approved existing destination may be replaced, unless it has
-/// come to lead to the file of `lossy` (a [`super::lossy_source`] and the command) since the command
+/// come to lead to a file in `lossy` (a [`super::lossy_source`] and the command) since the command
 /// checked its files.
 pub(crate) fn write_export_file(
     path: &str,
     bytes: &[u8],
     check: Option<&super::ReplaceCheck>,
-    lossy: Option<(&(String, Vec<String>), &str)>,
+    lossy: Option<(&super::LossySource, &str)>,
 ) -> Result<bool> {
     let write_file = |path: &str, bytes: &[u8]| {
         if let Some((source, cmd)) = lossy {
@@ -741,15 +781,16 @@ pub(crate) fn write_export_file(
 /// ([`vectorcraft_format::write_atomic_checked`]): a folder on the path that is replaced after the
 /// check does not redirect the write. A file put in place is given to the thread's write record
 /// ([`crate::file_access::with_write_record`]). A name noted as free ([`super::expect_new`]) is only
-/// created: a file there by now is kept, and the write after that refusal replaces it.
+/// created: a file there by now is kept, and the write after that refusal replaces it, unless the
+/// caller asks about the file first ([`super::asking_if_taken`]).
 #[cfg(not(target_arch = "wasm32"))]
 fn write_checked(path: &str, fill: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>) -> std::io::Result<()> {
     if super::expects_new(path) {
         return create_checked(path, fill).map_err(|e| {
-            if e.kind() != std::io::ErrorKind::AlreadyExists {
+            if !vectorcraft_format::name_taken(&e) {
                 return e;
             }
-            super::settle_new(path);
+            super::new_names::refuse_taken(path);
             std::io::Error::new(e.kind(), super::new_names::NAME_TAKEN)
         });
     }
@@ -1029,7 +1070,9 @@ pub(crate) fn source_stamp(path: &str) -> Option<crate::SourceStamp> {
         Ok(after) => (false, after),
         Err(e) => (true, e.duration()),
     });
-    Some(crate::SourceStamp { size: m.len(), modified })
+    // As [`file_stamp`] gives it, which links keep.
+    let ms = modified.and_then(|(before, since)| (!before).then_some(since.as_millis() as u64));
+    Some(crate::SourceStamp { size: m.len(), modified, link_time: crate::cmd::links::settled(ms) })
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -1236,6 +1279,11 @@ pub(crate) fn write_file(path: &str, _: &[u8]) -> Result<()> {
 #[cfg(target_arch = "wasm32")]
 pub(crate) fn write_file_leaving(path: &str, _: &[u8]) -> std::result::Result<(), WriteFailed> {
     Err(no_fs(path).into())
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn folder_flushed(path: &str) -> Result<()> {
+    Err(no_fs(path))
 }
 
 #[cfg(target_arch = "wasm32")]

@@ -1,6 +1,6 @@
 //! Path Precision Tools in the interface: its submenu (Object › Plug-ins › Path Precision Tools),
 //! which selects its tools, opens its panels and runs Split / Add Points at Crossings, Set Corners… ([`set_corners`]), Divide into
-//! Dashes ([`dashes`]), Expand Dashes into Paths, Convert to Parametric Shape, Tangent Circle… ([`tangent_circle`]), Common Tangents… (the tangent lines, or circles connected along them, [`tangents`]), Add Bounding Rectangle…, Add Bounding Circle… and Add Inscribed Circle; the Anchor Inspector panel (the selected
+//! Dashes ([`dashes`]), Expand Dashes into Paths, Convert to Parametric Shape, Tangent Circle… ([`tangent_circle`]), Common Tangents… (the tangent lines, or circles connected along them, [`tangents`]), Add Bounding Rectangle…, Add Bounding Circle…, Add Inscribed Circle and Measure Closest Distance; the Anchor Inspector panel (the selected
 //! anchor's position and handles as numbers, the add-on's anchor edits, the Corner Tool's values,
 //! [`corner`], and the Shared Edge Merge Tool's, [`shared_edge`]); the Parametric Shape panel
 //! ([`shape`]); its tools' options dialog (a double-click on the tool); and the Tangent Circle Tool's radius dialog
@@ -55,6 +55,9 @@ pub const BOUNDING_RECTANGLE: &str = "addon.pathtools.boundingRectangle";
 pub const BOUNDING_CIRCLE: &str = "addon.pathtools.boundingCircle";
 /// Add Inscribed Circle's command, whose menu item runs it with no dialog.
 pub const INSCRIBED_CIRCLE: &str = "addon.pathtools.inscribedCircle";
+/// Measure Closest Distance's command, whose menu item runs it with no dialog: the Measure & Inspect
+/// tool shows the gap between the two selected paths.
+pub const CLOSEST_DISTANCE: &str = "addon.pathtools.closestDistance";
 pub const CENTERLINE: &str = "addon.pathtools.centerline";
 /// The close modes, as `addon.pathtools.close` names them, and their labels.
 const CLOSE_MODES: [(&str, &str); 3] = [("handles", "Keep Handles"), ("straight", "Straight"), ("smooth", "Smooth")];
@@ -106,20 +109,6 @@ pub(crate) struct Readout {
     pub anchor: Option<AnchorReadout>,
 }
 
-/// The parameters of the add-on's Path Effects that pick one of some values, as (label, value).
-pub(crate) fn effect_choices(effect: &str, key: &str) -> Option<&'static [(&'static str, &'static str)]> {
-    use vectorcraft_effects::addons::path as fx;
-    match (effect, key) {
-        (fx::ADD_ANCHORS, "target") => Some(&[("All", "all"), ("Curved", "curved"), ("Straight", "straight")]),
-        (fx::ADD_ANCHORS, "spacing") => Some(&[("By Count", "count"), ("By Distance", "distance")]),
-        (fx::EXTEND, "startShape" | "endShape") => Some(&[("Straight", "straight"), ("Arc", "arc")]),
-        (fx::CLOSE, "mode") => Some(&[("Straight", "straight"), ("Smooth", "smooth")]),
-        (fx::RETRACT, "handles") => Some(&[("All", "all"), ("Shorter Than Length", "shorter")]),
-        (fx::SPLIT, "anchors") => Some(&[("Corner", "corner"), ("Smooth", "smooth"), ("Both", "both")]),
-        _ => None,
-    }
-}
-
 /// Object › Plug-ins › Path Precision Tools.
 pub fn menu() -> Vec<Node> {
     let tool = |label, id: &str| cp(label, "tool.select", json!({ "tool": id }));
@@ -148,8 +137,19 @@ pub fn menu() -> Vec<Node> {
         cp("Add Bounding Rectangle…", BOUNDING_RECTANGLE, json!({ "offset": 0, "each": false })),
         cp("Add Bounding Circle…", BOUNDING_CIRCLE, json!({ "offset": 0, "each": false })),
         cp("Add Inscribed Circle", INSCRIBED_CIRCLE, json!({})),
+        cp("Measure Closest Distance", CLOSEST_DISTANCE, json!({})),
         cp("Centerline…", CENTERLINE, json!({ "tolerance": 0.5, "minimumBranchLength": 1.0, "keepOriginal": false, "variableWidth": false })),
     ]
+}
+
+/// Clears held tool shortcuts and shows the gap's length and angle in the status bar, which screen
+/// readers read. The length is in the document's units.
+pub(crate) fn report_closest_distance(app: &mut VectorcraftApp, reply: &Value) {
+    app.held_tool.clear();
+    if let (Some(distance), Some(angle)) = (reply["distance"].as_f64(), reply["angle"].as_f64()) {
+        let distance = app.session.general_unit().readout(distance);
+        app.status(format!("Closest distance: {distance}, angle: {angle:.1}°"));
+    }
 }
 
 /// The first direct-selected anchor (path, subpath, anchor) and how many are selected.

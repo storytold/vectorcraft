@@ -11,24 +11,6 @@ use super::*;
 
 include!("../../tests/support/dialogs/tracing_presets/tests.rs");
 
-/// An app with a window, and the context of it.
-fn windowed(services: crate::Services) -> (VectorcraftApp, egui::Context) {
-    let mut app = VectorcraftApp::new(Session::new(), services);
-    let ctx = crate::testing::ui_context();
-    app.adopt_context(&ctx);
-    (app, ctx)
-}
-
-/// A frame of the dialogs and their pump; a second one shows what the first opened.
-fn pass(app: &mut VectorcraftApp, ctx: &egui::Context) {
-    let dialogs = app.dialogs().expect("a window");
-    for _ in 0..2 {
-        ctx.run_ui(egui::RawInput::default(), |ui| dialogs.with(|host| host.run(ui))).textures_delta.clear();
-        // The dialog layer's pump: the module's, then the held OKs it answers.
-        crate::dialogs::host::pump(app, ctx);
-    }
-}
-
 /// Press a manager button, as its click files it.
 fn press(app: &mut VectorcraftApp, ctx: &egui::Context, act: Action) {
     assert!(with_manager(app, |m| m.action = Some(act)).is_some(), "the manager is open");
@@ -70,26 +52,6 @@ fn finish(app: &mut VectorcraftApp, ctx: &egui::Context, ok: bool) {
 /// The texts the dialogs paint, once they have faded in (each frame is a quarter second on).
 fn frame_texts(app: &VectorcraftApp, ctx: &egui::Context) -> Vec<String> {
     frame_runs(app, ctx).into_iter().map(|(text, _, _)| text).collect()
-}
-
-/// The texts the dialogs paint with where each is drawn and its font, once they have faded in.
-fn frame_runs(app: &VectorcraftApp, ctx: &egui::Context) -> Vec<(String, egui::Rect, Option<egui::FontId>)> {
-    let dialogs = app.dialogs().expect("a window");
-    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 1200.0));
-    let mut texts = vec![];
-    for k in 0..4 {
-        let raw = egui::RawInput { screen_rect: Some(screen), time: Some(f64::from(k) * 0.25), ..Default::default() };
-        let mut out = ctx.run_ui(raw, |ui| dialogs.with(|host| host.run(ui)));
-        out.textures_delta.clear();
-        texts = crate::tests_labels::text_shapes(&out)
-            .into_iter()
-            .map(|(t, transform)| {
-                let font = t.galley.job.sections.first().map(|section| section.format.font_id.clone());
-                (t.galley.text().to_string(), transform * t.galley.rect.translate(t.pos.to_vec2()), font)
-            })
-            .collect();
-    }
-    texts
 }
 
 /// The tracing settings of the preset `name` as `imageTrace.presets` lists them.
@@ -145,22 +107,6 @@ fn new_and_edit_save_through_the_editor_and_cancel_saves_nothing() {
     // New… from a saved preset starts from its settings.
     press(&mut app, &ctx, Action::New);
     assert_eq!((field(&app, "name"), field(&app, "params")), (json!("Tracing Preset 1"), edited));
-}
-
-#[test]
-fn the_selected_preset_shows_beside_the_list_under_a_strong_name() {
-    let (mut app, ctx) = windowed(Default::default());
-    app.run("ui.tracingPresetsDialog", json!({})).unwrap();
-    pass(&mut app, &ctx);
-    let runs = frame_runs(&app, &ctx);
-    let rect = |names: &[&str]| runs.iter().find(|r| names.contains(&r.0.as_str())).map(|r| r.1);
-    let (Some(export), Some(mode)) = (rect(&["Export…"]), rect(&["Mode", "Mode:"])) else { panic!("Export… and Mode: {runs:?}") };
-    // The settings column starts right of the list's buttons and level with the list, not under it.
-    assert!(mode.left() >= export.right() && mode.top() < export.top(), "Mode {mode:?}, Export… {export:?}");
-    // The selected preset's name over its settings is set apart from its row in the list.
-    let names: Vec<_> = runs.iter().filter(|r| r.0 == "[Default]").collect();
-    assert_eq!(names.len(), 2, "{runs:?}");
-    assert_ne!(names[0].2, names[1].2, "the list row and the name: {names:?}");
 }
 
 #[test]

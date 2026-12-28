@@ -16,11 +16,13 @@ mod by_run;
 mod colr;
 mod composer;
 mod context_alternates;
+mod coverage;
 pub mod craft_fonts;
 pub mod edit;
 pub mod embed;
 mod features;
 mod file_font;
+mod fitted;
 #[cfg(not(target_arch = "wasm32"))]
 mod font_folder;
 mod fontdb;
@@ -57,19 +59,23 @@ pub use features::{
 };
 pub use file_font::{
     FILE_FONT_UPEM, FileFontInfo, FileGlyph, FileLigature, MAX_FILE_GLYPHS, MAX_LIGATURE_CHARS, MAX_MERGED_NAMES, build_file_font,
-    build_merged_file_font, can_write_file_glyph,
+    build_merged_file_font, can_write_file_glyph, separate_file_font_names,
 };
+pub use fitted::{FitAt, Side, fit_to_path, side_of};
 pub use fontdb::{
     CARRIED_FONTS_NOTE, CARRIED_STYLES_NOTE, CompositeCoverage, CssFace, CssFaceGap, DecorationMetrics, DocumentFont, DocumentFontFile,
     FALLBACK_FAMILY, FaceRequest, FontClass, FontDb, FontFace, FontLikeness, FontMatch, FontTraits, FontWait, FontWaitGuard, GENERIC_FAMILIES,
     GlyphAlternate, GlyphCategory, GlyphCategoryKind, GlyphOrigin, HostIndexError, IcfMargins, InstalledFace, JoiningPosition, LACKING_GLYPHS_NOTE,
     LentCompositeFonts, LookedAt, MAX_FILE_FACES, MISSING_FONTS_NOTE, MISSING_STYLES_NOTE, OTHER_FACES_NOTE, OpenedFont, OutlineFormat,
-    PlatformFontFiles, RECENTLY_ADDED_WITHIN, RecentlyAdded, Refusal, Settled, StylisticSet, Substitution, SubstitutionKind, TYPE1_FONTS_NOTE,
-    UnavailableFonts, UnloadedFile, WantedFont, WantedFonts, app_font_dir, css_style_name, for_each_text, is_font_file, is_generic_family,
-    is_suitcase, set_app_font_dir, set_platform_font_files, set_platform_font_files_complete, set_user_font_dirs, set_user_font_dirs_confined,
-    style_weight, system_font_dirs, user_font_dirs, with_deep_stack,
+    PlatformFontFiles, RECENTLY_ADDED_WITHIN, RecentlyAdded, Refusal, SavedFontDirs, Settled, StylisticSet, Substitution, SubstitutionKind,
+    TYPE1_FONTS_NOTE, UnavailableFonts, UnloadedFile, WantedFont, WantedFonts, app_font_dir, css_style_name, for_each_text, is_font_file,
+    is_generic_family, is_suitcase, save_user_font_dirs, set_app_font_dir, set_platform_font_files, set_platform_font_files_complete,
+    set_saved_font_list_dir, set_user_font_dirs, set_user_font_dirs_confined, style_weight, system_font_dirs, take_back_user_font_dirs,
+    user_font_dirs, with_deep_stack,
 };
-pub use hyphen::{hyphenation_exceptions, set_hyphenation_exceptions};
+pub use hyphen::{
+    hyphenation_exceptions, save_hyphenation_exceptions, set_hyphenation_exceptions, set_hyphenation_exceptions_by, take_back_hyphenation_exceptions,
+};
 pub use justify::is_format_control;
 pub use layout::{envelope_ink, layout_inputs, register_envelope_ink, shared_layout_inputs};
 use std::sync::Arc;
@@ -82,8 +88,8 @@ pub use layout::{
     take_source_composer,
 };
 pub use shape::{
-    aki_space, cased_chars, drawn_chars, drawn_clusters, has_single_ligature_segment, inseparable, is_mark, kinsoku_set_from, line_breaks,
-    line_start_space, repeat_base, shaped_texts, spacing_scale, upright_spacing_scale,
+    aki_space, cased_chars, cased_text, drawn_chars, drawn_clusters, has_single_ligature_segment, inseparable, is_mark, kinsoku_set_from,
+    line_breaks, line_start_space, repeat_base, shaped_texts, spacing_scale, undrawn_chars, undrawn_in_runs, upright_spacing_scale,
 };
 pub use vectorcraft_doc::TextObject;
 
@@ -531,12 +537,26 @@ fn outline_ink(g: &PositionedGlyph) -> Option<Rect> {
 /// The boxes in text space of what glyph `g` draws: its outline, its image and its color art, those
 /// it has.
 fn glyph_ink(g: &PositionedGlyph) -> impl Iterator<Item = Rect> {
+    outline_ink(g).into_iter().chain(glyph_art_ink(g))
+}
+
+/// The boxes in text space of the image and the color art of glyph `g`, those it has.
+pub fn glyph_art_ink(g: &PositionedGlyph) -> impl Iterator<Item = Rect> {
     let image = g.placed_image().map(|(image, xf)| xf.transform_rect_bbox(image.rect()));
     let colour = g.colour.as_ref().and_then(|c| c.geometric_bounds()).map(|b| g.xf.transform_rect_bbox(b));
-    [outline_ink(g), image, colour].into_iter().flatten()
+    [image, colour].into_iter().flatten()
 }
 
 impl TextLayout {
+    /// Whether a line ending at byte `end` of the plain text breaks a word there with a hyphen
+    /// that layout draws: it is not in the text, so its glyph covers no bytes.
+    pub fn hyphenated_at(&self, end: usize) -> bool {
+        self.lines.iter().any(|l| {
+            l.end == end
+                && l.start < end
+                && self.glyphs.get(l.glyph_start..l.glyph_end).is_some_and(|gs| gs.iter().any(|g| g.len == 0 && g.byte == end))
+        })
+    }
     /// The list marker that glyph `i` of [`Self::glyphs`] belongs to, if any.
     pub fn marker_of(&self, i: usize) -> Option<&ListMarker> {
         let at = self.markers.partition_point(|m| m.glyphs.end <= i);
@@ -582,6 +602,11 @@ impl TextLayout {
         let mut bounds: Option<Rect> = None;
         self.for_each_ink(|_, ink| bounds = Some(bounds.map_or(ink, |bounds| bounds.union(ink))));
         bounds
+    }
+    /// The ink of each of the lines' own glyphs in text space, without ruby and inline graphics: what
+    /// a format that writes type as text draws of it. [`Self::ink_bounds`] is one box round it all.
+    pub fn glyph_inks(&self) -> impl Iterator<Item = Rect> {
+        self.glyphs.iter().flat_map(glyph_ink)
     }
     /// The ink that [`Self::ink_bounds`] measures as smaller boxes in text space, between which the
     /// canvas is blank: one for the glyphs of each line, or on a path one for each two glyphs that
@@ -660,18 +685,20 @@ impl TextLayout {
     /// Snap type to the pixel grid (type-optimized anti-aliasing): move each glyph so its pen
     /// position on the baseline lands on a whole device pixel, given `to_device` (text space →
     /// device pixels). Whole baselines and glyph starts keep small type crisp and evenly spaced.
+    /// Round each coordinate to the nearest integer, with half pixels rounding toward positive
+    /// infinity on both sides of zero.
     /// Only text that is neither rotated nor skewed nor on a path is snapped; returns whether
     /// the layout changed.
     pub fn snap_to_pixels(&mut self, to_device: Affine) -> bool {
-        let [a, b, c, d, _, _] = to_device.as_coeffs();
-        if self.on_path || self.vertical || b.abs() > 1e-9 || c.abs() > 1e-9 || a.abs() < 1e-12 || d.abs() < 1e-12 {
+        if self.on_path || self.vertical || !keeps_rows(to_device) {
             return false;
         }
+        let [a, _, _, d, _, _] = to_device.as_coeffs();
         let mut moved = false;
         let mut shifts = vec![];
         for (gi, g) in self.glyphs.iter_mut().enumerate().filter(|(_, g)| g.angle == 0.0) {
             let p = to_device * g.origin;
-            let shift = Vec2::new((p.x.round() - p.x) / a, (p.y.round() - p.y) / d);
+            let shift = Vec2::new(((p.x + 0.5).floor() - p.x) / a, ((p.y + 0.5).floor() - p.y) / d);
             if shift == Vec2::ZERO {
                 continue;
             }
@@ -692,6 +719,18 @@ impl TextLayout {
         }
         moved
     }
+}
+
+/// Can [`TextLayout::snap_to_pixels`] move the glyphs of `t`, given `to_device`? Not on a path, in
+/// vertical type, or in type that `to_device` turns or skews.
+pub fn snaps_to_pixels(t: &TextObject, to_device: Affine) -> bool {
+    !t.vertical && !matches!(t.kind, vectorcraft_doc::TextKind::OnPath { .. }) && keeps_rows(to_device)
+}
+
+/// Does `xf` map rows to rows and columns to columns, without a turn or skew?
+fn keeps_rows(xf: Affine) -> bool {
+    let [a, b, c, d, _, _] = xf.as_coeffs();
+    b.abs() <= 1e-9 && c.abs() <= 1e-9 && a.abs() >= 1e-12 && d.abs() >= 1e-12
 }
 
 fn dir(angle: f64) -> Vec2 {

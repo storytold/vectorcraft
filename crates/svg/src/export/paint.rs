@@ -1,4 +1,4 @@
-use super::nodes::{MASK, UNDECODED, doc_path, paints_nothing, preserves_stroke_width};
+use super::nodes::{MASK, UNDECODED, doc_path, holds_warp_pieces, keeps_page_axes, paints_nothing, preserves_stroke_width};
 use super::output::sanitize_id;
 use super::text::extra_decimals;
 use super::{
@@ -8,6 +8,7 @@ use super::{
 };
 use std::borrow::Cow;
 use vectorcraft_doc::cmyk::TooLarge;
+use vectorcraft_doc::contour_corners::region_box;
 use vectorcraft_doc::image_quad::max_stretch;
 use vectorcraft_doc::pattern::{MAX_TILE_DEPTH, NESTED_WARNING};
 use vectorcraft_doc::symbol_overrides::dynamic_art;
@@ -202,6 +203,17 @@ impl SourceInkLists {
     }
 }
 
+/// What a pattern def is written for ([`Writer::pattern_placement`]).
+struct PatternPlacement {
+    key: String,
+    /// The tile holds a bent image to write for the page.
+    bent: bool,
+    /// The def is for a size or turn of its own.
+    placed: bool,
+    /// The decimal places for a `bent` tile.
+    decimals: u8,
+}
+
 impl Writer<'_> {
     /// Note `color` (linked to `swatch`, when it is) as written to the file in sRGB: a CMYK or Lab
     /// color, or any color of a spot swatch (counted once by name, whatever its tint), goes into
@@ -296,7 +308,7 @@ impl Writer<'_> {
             if u64::from(width)
                 .checked_mul(u64::from(height))
                 .and_then(|pixels| pixels.checked_mul(4))
-                .is_none_or(|bytes| bytes > vectorcraft_doc::MAX_RASTER_ALLOC)
+                .is_none_or(|bytes| bytes > vectorcraft_doc::max_raster_alloc())
             {
                 self.warn(UNDECODED);
                 return;
@@ -329,7 +341,7 @@ impl Writer<'_> {
                 self.warn(UNDECODED);
                 return;
             };
-            let href = self.blob_href(&ImageBlob::png(png));
+            let href = self.made_href(&ImageBlob::png(png));
             let image = self.image_tag(href, &im.width.to_string(), &im.height.to_string());
             if im.pixels.is_none() {
                 self.colorized.insert(key, (image.clone(), bilevel));
@@ -481,7 +493,7 @@ impl Writer<'_> {
         // Tiny's clips outside strokes are as fine as the patterns around this one enlarge them: a def
         // written for a smaller size is too coarse, unless no more can be written.
         let stretch = if self.tiny() { self.around_stretch } else { 1.0 };
-        let key = format!("{name}|{}|{:?}", self.decimals, m.as_coeffs());
+        let PatternPlacement { key, bent, placed, decimals: tile_decimals } = self.pattern_placement(name, def, m);
         let nest = self.pattern_nest;
         let serving = || self.patterns.get(&key).into_iter().flatten().filter(|(_, nesting, _)| nesting.serves(nest));
         let finest = serving().max_by(|(.., a), (.., b)| a.total_cmp(b));
@@ -504,6 +516,7 @@ impl Writer<'_> {
         if self.tiny() {
             self.warn("SVG Tiny 1.2 has no patterns: viewers limited to it leave out pattern fills and strokes");
         }
+        self.placed_patterns += u32::from(placed);
         let id = self.fresh_id("pattern");
         let reach = std::mem::replace(&mut self.pattern_reach, nest + 1);
         let (pw, ph) = def.period();
@@ -516,6 +529,12 @@ impl Writer<'_> {
         self.around_stretch *= max_stretch(m);
         let saved_group_xf = std::mem::replace(&mut self.group_xf, Affine::IDENTITY);
         let clips = self.fine_clips;
+        let saved_outer_xf = self.outer_xf;
+        self.outer_xf = saved_outer_xf * m;
+        let saved_decimals = self.decimals;
+        if bent {
+            self.decimals = tile_decimals;
+        }
         let enclosing_filter = std::mem::take(&mut self.filter_context);
         let masks = std::mem::take(&mut self.masks);
         // The region of a mask that a clipping path's parts share doesn't cover the tile's art.
@@ -527,6 +546,7 @@ impl Writer<'_> {
         self.pattern_nest += 1;
         // The tile is its own picture: no knockout mask is around its art.
         let saved_levels = std::mem::take(&mut self.knockout_levels);
+        let links = std::mem::take(&mut self.links);
         self.shared_art(&id, true, |w| {
             let offsets = def.offsets_covering(Rect::new(0.0, 0.0, pw, ph));
             // Another object or copy in the tile can be below the art.
@@ -538,6 +558,7 @@ impl Writer<'_> {
                 }
             }
         });
+        self.links = links;
         self.knockout_levels = saved_levels;
         self.pattern_nest -= 1;
         let nesting = PatternNesting { at: nest, levels: self.pattern_reach - nest };
@@ -556,6 +577,7 @@ impl Writer<'_> {
         self.stroke_space = saved_stroke_space;
         self.around_stretch = around;
         self.group_xf = saved_group_xf;
+        self.outer_xf = saved_outer_xf;
         self.depth = saved_depth;
         let head = format!(
             "<pattern id=\"{id}\" patternUnits=\"userSpaceOnUse\" width=\"{}\" height=\"{}\" patternTransform=\"{}\">",
@@ -563,10 +585,36 @@ impl Writer<'_> {
             self.num(ph),
             self.matrix(m)
         );
+        self.decimals = saved_decimals;
         self.def(1, &head);
         self.defs.push_str(&content);
         self.def(1, "</pattern>");
         Some(id)
+    }
+
+    /// What a def for pattern `name` with transform `m` is written for. The pieces of a bent image
+    /// are written for their size and turn on the page, which the transforms around this user space
+    /// change too. Past the limit, such tiles share the def.
+    fn pattern_placement(&mut self, name: &str, def: &PatternDef, m: Affine) -> PatternPlacement {
+        const MAX_PLACED_PATTERNS: u32 = 256;
+        let mut key = format!("{name}|{}|{:?}", self.decimals, m.as_coeffs());
+        let (own_axes, decimals) = (!keeps_page_axes(self.outer_xf), self.placed_decimals(self.outer_xf * m));
+        let bent = !self.opts.editor_markers && (own_axes || decimals > self.decimals) && {
+            let (doc, lookup) = (self.doc, &self.symbol_lookup);
+            let pieces = || holds_warp_pieces(doc, &|name: &str| lookup.symbol(name), def.art.iter().map(|a| &**a).collect());
+            *self.warp_patterns.entry(name.to_string()).or_insert_with(pieces)
+        };
+        let placed = bent && own_axes;
+        if placed {
+            let [a, b, c, d, ..] = self.outer_xf.as_coeffs();
+            let own = format!("{key}|{:?}", [a, b, c, d]);
+            if self.placed_patterns < MAX_PLACED_PATTERNS || self.patterns.contains_key(&own) {
+                key = own;
+            } else {
+                self.warn("some pattern tiles that hold bent images share one tile at another size or turn, so faint lines can show in them");
+            }
+        }
+        PatternPlacement { key, bent, placed, decimals }
     }
 
     /// The id of a `<linearGradient>`/`<radialGradient>` def for `g` resolved against `bounds`.
@@ -834,6 +882,18 @@ impl Writer<'_> {
         name
     }
 
+    /// The `href` of `b`, an image made for the art (a gradient drawn as pixels for one placement, a
+    /// colorized image, a bitmap glyph). A new file written next to the SVG for it counts toward the
+    /// limit on copied symbol art; a `data:` URI counts when it is drawn ([`Self::image_tag`]).
+    pub(super) fn made_href(&mut self, b: &ImageBlob) -> String {
+        let files = self.linked.len();
+        let href = self.blob_href(b);
+        if self.linked.len() > files {
+            self.images.made += b.bytes.len();
+        }
+        href
+    }
+
     /// A gradient `g` painted over `bounds` (the space [`Self::xf`] maps into user space) that is
     /// drawn as pixels ([`GradientPaint::draws_as_pixels`]) when it paints a fill (`fill`) or a
     /// stroke: an `<image>` over its painted box and over `area` (a stroke's outline, whose miters,
@@ -921,7 +981,7 @@ impl Writer<'_> {
             } else {
                 "linear and radial gradients drawn as pixels are written as images clipped to their shapes"
             });
-            Some(self.blob_href(&ImageBlob::new("image/png", png)))
+            Some(self.made_href(&ImageBlob::new("image/png", png)))
         };
         // Written as an image or as wedges: the gradient's colors reach the file in sRGB.
         self.note_gradient_paint(g);
@@ -987,7 +1047,7 @@ impl Writer<'_> {
                     && let Ok(region) = craft_pathops::try_normalize(&outline, rule)
                 {
                     if let Some(shape) = region.bounds().filter(|s| s.width() > 0.0 && s.height() > 0.0) {
-                        self.clear_contour_bounds(contour.bounds(shape));
+                        self.clear_contour_bounds(region_box(contour, shape, &region));
                     }
                 } else {
                     self.clear_contour_path(&outline, rule);
@@ -1086,8 +1146,11 @@ impl Writer<'_> {
         .ok()
         .and_then(|img| craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).ok())?;
         self.warn("contour gradients are exported as raster images");
+        if raster.is_reduced {
+            self.warn(vectorcraft_effects::contour::ContourRaster::REDUCED_WARNING);
+        }
         self.note_gradient_paint(g);
-        let href = self.blob_href(&ImageBlob::new("image/png", png));
+        let href = self.made_href(&ImageBlob::new("image/png", png));
         let [x, y, w, h, tr] = self.image_rect(raster.bounds);
         let ImageTag { name, size, aspect, href } = self.image_tag(href, &w, &h);
         let attrs = self.attrs(props);
@@ -1114,7 +1177,7 @@ impl Writer<'_> {
         // user space that is scaled or turned ([`turned_filter_space`]) is the group's own: the
         // object is written as it is in a group inside the filter that maps it back
         // ([`Self::open_filters`]), so its strokes keep their widths.
-        let xf = self.xf;
+        let (xf, outer_xf, decimals) = (self.xf, self.outer_xf, self.decimals);
         let live = live_svg_filter(&n.appearance.effects);
         let turned = self.turned_filter_space(live.as_ref());
         let origin = live.filter(|_| turned.is_none()).map(|f| Affine::translate(f.origin()));
@@ -1123,6 +1186,12 @@ impl Writer<'_> {
             self.line(&format!("<g transform=\"{}\">", self.matrix(xf * o)));
             self.depth += 1;
             self.xf = o.inverse();
+            self.outer_xf = outer_xf * xf * o;
+            let finer = self.placed_decimals(self.outer_xf);
+            let lookup = &self.symbol_lookup;
+            if finer > decimals && !self.opts.editor_markers && holds_warp_pieces(self.doc, &|name: &str| lookup.symbol(name), vec![n]) {
+                self.decimals = finer;
+            }
         }
         if let Some(space) = turned {
             self.line(&format!("<g transform=\"{}\">", exact_matrix(space)));
@@ -1149,7 +1218,7 @@ impl Writer<'_> {
         }
         self.close_filters(opened);
         if moved || turned.is_some() {
-            self.xf = xf;
+            (self.xf, self.outer_xf, self.decimals) = (xf, outer_xf, decimals);
             self.depth -= 1;
             self.line("</g>");
         }
@@ -1254,7 +1323,7 @@ impl Writer<'_> {
                 if self.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk
                     || !vectorcraft_color::cms::active().rgb_is_srgb()
                     || !uniform
-                    || !matches!(n.kind, vectorcraft_doc::NodeKind::Path { .. } | vectorcraft_doc::NodeKind::Compound { .. })
+                    || !matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
                 {
                     self.warn("Some Darkness shadows require rendered images to preserve source colors, profiles and gradients");
                 }
@@ -1392,7 +1461,7 @@ impl Writer<'_> {
     fn open_filter(&mut self, n: &Node, fid: &str, fade: Option<Props>, mixes: &str) {
         let mut attrs = String::new();
         if let Some(props) = fade {
-            if self.opts.editor_markers && !self.anonymous && !self.suppress_identity {
+            if self.opts.editor_markers && !self.identity_hidden(n) {
                 attrs = format!(" {}=\"{}\"", crate::source::OPACITY_KEY, n.id.0);
             }
             attrs.push_str(&self.attrs(&props));

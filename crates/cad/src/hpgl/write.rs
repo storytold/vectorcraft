@@ -41,7 +41,7 @@ use kurbo::{PathEl, Shape as _};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::coverage::draws_color;
 use vectorcraft_doc::node::ClipPaint;
-use vectorcraft_doc::{AppearanceItem, Document, Node, NodeKind, StrokeLayer, SymbolBoxes, TextObject};
+use vectorcraft_doc::{AppearanceItem, Document, Node, NodeId, NodeKind, StrokeLayer, SymbolBoxes, TextObject};
 
 use crate::MAX_NEST;
 use clip::Region;
@@ -233,6 +233,8 @@ pub fn export_regions(doc: &Document, opts: &HpglOptions, regions: &[Rect]) -> R
         return Err("the pen table holds more than 255 pens".into());
     }
     let tolerance = opts.tolerance;
+    // The pen draws along each path once, for its fill and its stroke together.
+    let _shapes = vectorcraft_effects::TypeOnOnePath::enter();
     let drawn = doc.with_open_fills_hidden();
     let doc: &Document = &drawn;
     // Layers the plot leaves out go first: baking can wrap one in art that would be drawn (its
@@ -864,12 +866,12 @@ impl<'a> Walk<'a> {
             }
         };
         let brush = match &n.kind {
-            NodeKind::Layer { .. } | NodeKind::Group { .. } => vectorcraft_brush::reach(n),
+            NodeKind::Layer { .. } | NodeKind::Group { .. } => vectorcraft_brush::reach(&self.symbols, n),
             // The room the renderer leaves for the brush art in a symbol.
             NodeKind::SymbolInstance { symbol, xf } => {
-                self.symbols.instance_brush_room(n, symbol, *xf, Default::default).max(vectorcraft_brush::reach(n))
+                vectorcraft_brush::instance_reach(&self.symbols, n, symbol, *xf, Default::default()).max(vectorcraft_brush::reach(&self.symbols, n))
             }
-            _ => vectorcraft_brush::reach_within(n),
+            _ => vectorcraft_brush::reach_within(&self.symbols, n),
         };
         let b = b.inflate(brush, brush);
         let past = if own { self.effects_reach(n, b, true) } else { 0.0 };
@@ -1219,21 +1221,22 @@ impl<'a> Walk<'a> {
             self.node(background, false);
         }
         // A stroke at 0% opacity isn't drawn, so the clipping path is drawn in its fill.
-        let type_stroke =
-            |s: &Node| matches!(&s.kind, NodeKind::Text(t) if t.runs.iter().any(|r| r.style.has_stroke() && draws_color(&r.style.stroke)));
         // The strokes of a clipping path whose stroke effects were applied are a group of pieces,
         // which effects around it may have put in groups of their own.
         let (doc, brushes) = (self.doc, &self.brushes);
         paint.stroke = paint.stroke.filter(|s| top_stroke(doc, brushes, s).is_some() || type_stroke(s) || strokes_in_pieces(doc, brushes, s));
+        let clips_as_type = clip_path.clips_as_type();
+        let grouped_type = clips_as_type && matches!(clip_path.kind, NodeKind::Group { .. });
+        let stroked_members = if clips_as_type && paint.stroke.is_some() { stroked_clip_members(doc, brushes, clip_path) } else { HashSet::new() };
         let outline = vectorcraft_effects::clip_outline(clip_path);
         let mut spread_asked = false;
-        if let Some(fill) = &paint.fill {
+        if let Some(fill) = &mut paint.fill {
             // The canvas clips the fill, with its effects, to the clipping path as well.
             let clip = outline.as_ref().map(|(bp, _)| (self.spreads.len(), bp.bounding_box()));
             let outer = std::mem::replace(&mut self.fill_clip, clip);
-            if paint.stroke.is_none() {
+            if paint.stroke.is_none() || (grouped_type && retain_type_pass(fill, &stroked_members, false)) {
                 self.node(fill, false);
-            } else if !self.spreads.is_empty() && !matches!(clip_path.kind, NodeKind::Text(_)) && clip_path.visible && clip_path.opacity > 0.0 {
+            } else if !self.spreads.is_empty() && !clips_as_type && clip_path.visible && clip_path.opacity > 0.0 {
                 // The stroke alone, or the path whole, is drawn below.
                 self.spread_warning(fill, true);
                 spread_asked = true;
@@ -1262,16 +1265,15 @@ impl<'a> Walk<'a> {
         // without a stroke are drawn too. Pieces of a clipping path whose fill and stroke effects
         // were applied are drawn in its stroke pieces alone, closed where its fill paints.
         if let Some(stroke) = &paint.stroke {
-            if clip_path.extras().clip_pieces {
+            if clips_as_type {
+                let mut above = (**clip_path).clone();
+                if retain_type_pass(&mut above, &stroked_members, true) {
+                    self.node(&above, false);
+                }
+            } else if clip_path.extras().clip_pieces {
                 let closing = std::mem::replace(&mut self.closing, paint.fill.as_ref().is_some_and(fills_in_pieces));
                 self.node(stroke, false);
                 self.closing = closing;
-            } else if matches!(clip_path.kind, NodeKind::Text(_)) {
-                let mut foreground = (**clip_path).clone();
-                if let NodeKind::Text(t) = &mut foreground.kind {
-                    t.type_path_paint = None;
-                }
-                self.node(&foreground, false);
             } else {
                 if spread_asked {
                     self.spread_warning(stroke, true);
@@ -1695,6 +1697,42 @@ fn top_stroke<'n>(doc: &Document, brushes: &vectorcraft_brush::BrushLookup, n: &
         }
         _ => None,
     })
+}
+
+/// Whether `n` is type with a character stroke that paints, or a group that holds some, with it and the
+/// groups around it shown and not fully transparent.
+fn type_stroke(n: &Node) -> bool {
+    match &n.kind {
+        NodeKind::Text(t) => t.runs.iter().any(|r| r.style.has_stroke() && draws_color(&r.style.stroke)),
+        NodeKind::Group { children, clip: false } => children.iter().any(|c| c.visible && c.opacity > 0.0 && type_stroke(c)),
+        _ => false,
+    }
+}
+
+/// The clipping members whose strokes determine their plotting pass.
+fn stroked_clip_members(doc: &Document, brushes: &vectorcraft_brush::BrushLookup, n: &Node) -> HashSet<NodeId> {
+    let mut stroked = HashSet::new();
+    n.walk(&mut |member| {
+        if top_stroke(doc, brushes, member).is_some() || (matches!(member.kind, NodeKind::Text(_)) && type_stroke(member)) {
+            stroked.insert(member.id);
+        }
+    });
+    stroked
+}
+
+/// Keep fill-only members below the clipped art and stroked members above it, with type frames drawn separately.
+fn retain_type_pass(n: &mut Node, stroked_members: &HashSet<NodeId>, above: bool) -> bool {
+    match &mut n.kind {
+        NodeKind::Text(t) => {
+            t.type_path_paint = None;
+            stroked_members.contains(&n.id) == above
+        }
+        NodeKind::Group { children, clip: false } => {
+            children.retain_mut(|c| retain_type_pass(Arc::make_mut(c), stroked_members, above));
+            !children.is_empty()
+        }
+        _ => stroked_members.contains(&n.id) == above,
+    }
 }
 
 /// Whether a member of `n`, at any depth of its groups, has a stroke that paints ([`top_stroke`]),

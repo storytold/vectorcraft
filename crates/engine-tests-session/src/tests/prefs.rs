@@ -1,7 +1,7 @@
 //! Preferences: `prefs.get` / `prefs.set` / `prefs.reset` / `prefs.list`.
 
 use serde_json::{Value, json};
-use vectorcraft_doc::NodeKind;
+use vectorcraft_doc::{NodeId, NodeKind};
 use vectorcraft_tools::{PointerEvent, PointerKind};
 
 use crate::cmd::prefscmds::{PREF_CATEGORIES, PREF_GROUPS, PREF_SPECS, PREFS_FORMAT, validate};
@@ -20,6 +20,100 @@ fn keep_drawing_tool_during_selection_hold_defaults_off_and_round_trips() {
     assert_eq!(saved.to_json()[key], json!(true));
     s.execute("prefs.reset", &json!({"category": "Selection & Anchor Display"})).unwrap();
     assert_eq!(s.execute("prefs.get", &json!({"key": key})).unwrap(), json!(false));
+}
+
+/// Hide Anchor Points with the Selection and Shape Tools is on in new preferences and in saved preferences from before
+/// it, and stays off once it is turned off and saved.
+#[test]
+fn hiding_anchors_with_the_selection_and_shape_tools_defaults_on_and_round_trips() {
+    let key = "hideAnchorsWithSelectionAndShapeTools";
+    let mut older = Prefs::default().to_json();
+    assert_eq!(older.as_object_mut().unwrap().remove(key), Some(json!(true)));
+    let older: Prefs = serde_json::from_value(older).unwrap();
+    assert!(older.hide_anchors_with_selection_and_shape_tools);
+
+    let mut s = Session::new();
+    set_pref(&mut s, key, json!(false));
+    let saved: Prefs = serde_json::from_value(s.prefs.to_json()).unwrap();
+    assert!(!saved.hide_anchors_with_selection_and_shape_tools);
+    s.execute("prefs.reset", &json!({"category": "Selection & Anchor Display"})).unwrap();
+    assert!(s.prefs.hide_anchors_with_selection_and_shape_tools);
+}
+
+/// Saved preferences whose value has the wrong type are named and get their defaults. The other preferences are read,
+/// and a key this version does not have is not named.
+#[test]
+fn saved_preferences_of_the_wrong_type_are_named_and_the_others_are_read() {
+    let saved = json!({"keyboardIncrement": 7, "lockGuidesByDefault": true, "notAPreference": 1});
+    let mut expected = Prefs::from_saved(saved.as_object().unwrap());
+    assert_eq!((expected.0.keyboard_increment, expected.0.lock_guides_by_default), (7.0, true));
+    assert_eq!(expected.1, []);
+
+    let bad = [
+        ("snappingTolerance", json!("wide")),
+        ("constrainAngle", json!([45.0])),
+        ("showSliceNumbers", json!(null)),
+        ("hyphenationLanguage", json!(5)),
+        ("printPresets", json!({"name": "Proof"})),
+        ("toolSettings", json!([{"pen": {}}])),
+        ("pathfinder", json!([0.5, "yes"])),
+        ("transparencyGridSize", json!({"large": null, "small": null})),
+    ];
+    let mut damaged = saved;
+    for (key, value) in bad {
+        damaged[key] = value;
+        expected.1.push(UnreadPreference { key: key.into(), entries: vec![] });
+    }
+    let (prefs, mut unread) = Prefs::from_saved(damaged.as_object().unwrap());
+    unread.sort_unstable();
+    expected.1.sort_unstable();
+    assert_eq!((prefs, unread), expected);
+}
+
+/// A saved list, map or group of options with entries that can't be read keeps the others in their order, and the
+/// entries left out are named: by their name or key, and by their place in a list when they have no name.
+#[test]
+fn the_entries_of_a_saved_list_that_can_be_read_are_kept_and_the_others_are_named() {
+    let saved = json!({
+        "printPresets": [{"name": "Proof"}, {"name": "Broken", "settings": 5}, "Lost", {"name": ""}, {"name": 3}, {"name": "", "settings": 5}],
+        "colorThemes": [{"name": "No colors"}],
+        "toolSettings": {"pen": {"rubberBand": false}, "pencil": "smooth"},
+        "scriptPreferences": {"count": {"integer": 4}, "size": {"length": 2}},
+        "pathfinder": {"precision": 0.5, "removeUnpainted": "yes"},
+    });
+    let (prefs, mut unread) = Prefs::from_saved(saved.as_object().unwrap());
+    assert_eq!(prefs.print_presets.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Proof", ""]);
+    assert_eq!(prefs.color_themes, []);
+    assert_eq!(json!(prefs.tool_settings), json!({"pen": {"rubberBand": false}}));
+    assert_eq!(json!(prefs.script_preferences), json!({"count": {"integer": 4}}));
+    assert_eq!(prefs.pathfinder, PathfinderOptions { precision: 0.5, ..Default::default() });
+
+    unread.sort_unstable();
+    let unread: Vec<(&str, Vec<&str>)> = unread.iter().map(|u| (u.key.as_str(), u.entries.iter().map(String::as_str).collect())).collect();
+    let expected = [
+        ("colorThemes", vec!["No colors"]),
+        ("pathfinder", vec!["removeUnpainted"]),
+        ("printPresets", vec!["Broken", "#3", "#5", "#6"]),
+        ("scriptPreferences", vec!["size"]),
+        ("toolSettings", vec!["pencil"]),
+    ];
+    assert_eq!(unread, expected);
+}
+
+/// A saved version that can't be read does not make the settings saved with it older ones: they stay as saved.
+#[test]
+fn a_saved_version_that_cannot_be_read_updates_no_setting() {
+    let saved = json!({
+        "smoothBitmaps": true, "defaultsVersion": "1",
+        "toolSettings": {"shapeBuilder": {"pickColorFrom": "artwork"}}, "toolSettingsVersion": "1"
+    });
+    let (mut prefs, mut unread) = Prefs::from_saved(saved.as_object().unwrap());
+    unread.sort_unstable();
+    assert_eq!(unread.iter().map(|u| u.key.as_str()).collect::<Vec<_>>(), ["defaultsVersion", "toolSettingsVersion"]);
+    prefs.migrate_defaults();
+    prefs.migrate_tool_settings();
+    assert!(prefs.smooth_bitmaps);
+    assert_eq!(prefs.tool_settings["shapeBuilder"]["pickColorFrom"], "artwork");
 }
 
 /// The Convert to Artboards Offset is 0 in new and older saved preferences, takes a length on either side of 0 and is
@@ -125,7 +219,8 @@ fn every_spec_matches_a_prefs_field_and_back() {
         // Defaults validate against their own spec.
         assert!(validate(sp.key, &obj[sp.key]).is_ok(), "default of `{}` fails validation", sp.key);
     }
-    for k in obj.keys() {
+    // `defaultsVersion` says which defaults the file was saved with; it is not a preference to set.
+    for k in obj.keys().filter(|k| *k != "defaultsVersion") {
         assert!(PREF_SPECS.iter().any(|s| s.key == k) || PREF_GROUPS.contains(&k.as_str()), "Prefs field `{k}` has no spec");
     }
     for c in PREF_CATEGORIES {
@@ -412,6 +507,29 @@ fn lock_guides_by_default_is_off_and_older_preferences_leave_guides_unlocked() {
     assert!(!s.guides_locked());
     assert!(s.execute("prefs.set", &json!({"key": "lockGuidesByDefault", "value": "yes"})).is_err());
     assert!(!s.guides_locked() && !s.prefs.lock_guides_by_default);
+}
+
+/// Show Handles When Multiple Anchors Are Selected is off by default and in preferences saved without it; preferences
+/// saved with it on keep it on, so every handle of a selected path takes a press in that session.
+#[test]
+fn a_saved_show_handles_when_multiple_anchors_are_selected_stays_on() {
+    // Whether a Direct Selection drag of the first anchor's handle moves it, with the whole path selected.
+    let drags = |saved: serde_json::Value| {
+        let mut s = Session::new();
+        s.apply_prefs(serde_json::from_value(saved).unwrap());
+        s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+        let anchors = json!([{"x": 100, "y": 300, "out": [100, 200]}, {"x": 300, "y": 300, "in": [300, 200]}]);
+        let id = NodeId(s.execute("path.create", &json!({"anchors": anchors})).unwrap()["id"].as_u64().unwrap());
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        let view = ViewInfo { smart_guides: false, ..Default::default() };
+        s.select_tool("directSelection", view).unwrap();
+        for (kind, x) in [(PointerKind::Down, 100.0), (PointerKind::Drag, 140.0), (PointerKind::Up, 140.0)] {
+            s.pointer(&PointerEvent::new(kind, x, 200.0), view).unwrap();
+        }
+        s.doc().unwrap().doc.node(id).unwrap().path_data().unwrap().subpaths[0].anchors[0].h_out.x > 120.0
+    };
+    assert!(!drags(json!({"keyboardIncrement": 4})), "off by default");
+    assert!(drags(json!({"keyboardIncrement": 4, "showHandlesMultipleAnchors": true})), "a saved on stays on");
 }
 
 /// On Copy: PDF is on by default and in preferences saved without it; preferences saved with it
@@ -710,7 +828,7 @@ fn plugin_instruction_budget_defaults_to_normal_and_validates() {
     let other_values = [json!("unlimited"), json!(5), json!(null), json!(["large"]), json!({"large": true}), json!("LARGE")];
     let saved_files = other_values.map(|v| json!({"keyboardIncrement": 4, "pluginInstructionBudget": v}));
     for saved in std::iter::once(json!({"keyboardIncrement": 4})).chain(saved_files) {
-        let read: Prefs = serde_json::from_value(saved.clone()).unwrap();
+        let (read, _) = Prefs::from_saved(saved.as_object().unwrap());
         assert_eq!((read.plugin_instruction_budget, read.keyboard_increment), (PluginBudget::Normal, 4.0), "{saved}");
     }
     let l = s.execute("prefs.list", &json!({})).unwrap();
@@ -767,7 +885,7 @@ fn explorer_app_icon_defaults_off_and_takes_only_a_boolean() {
     let back: Prefs = serde_json::from_value(s.prefs.to_json()).unwrap();
     assert!(back.explorer_app_icon);
     for saved in [json!({"keyboardIncrement": 4.0}), json!({"keyboardIncrement": 4.0, "explorerAppIcon": "yes"})] {
-        let read: Prefs = serde_json::from_value(saved.clone()).unwrap();
+        let (read, _) = Prefs::from_saved(saved.as_object().unwrap());
         assert_eq!((read.explorer_app_icon, read.keyboard_increment), (false, 4.0), "{saved}");
     }
     s.execute("prefs.reset", &json!({"category": "File Handling"})).unwrap();
@@ -1439,6 +1557,51 @@ fn a_failed_batch_puts_back_the_size_reference_and_its_snap() {
         s.execute("command.batch", &failing("select.clearSizeReference")).unwrap_err();
         assert_eq!(resized_to_62(&mut s, target), 60.0, "discard: {discard}");
     }
+}
+
+/// A failed batch puts Lock Guides back only when its steps changed Lock Guides by Default: a `view.guides.lock`
+/// step leaves the lock as it set it.
+#[test]
+fn a_failed_batch_keeps_a_guide_lock_no_preference_set() {
+    let mut s = new_doc();
+    let before = s.prefs.keyboard_increment;
+    let fails = json!({"command": "select.set", "params": {"ids": [999_999]}});
+    let lock = json!({"command": "view.guides.lock", "params": {"locked": true}});
+    let steps = json!([lock, {"command": "prefs.set", "params": {"key": "keyboardIncrement", "value": 7}}, fails]);
+    s.execute("command.batch", &json!({ "commands": steps })).unwrap_err();
+    assert!(s.guides_locked());
+    assert_eq!(s.prefs.keyboard_increment, before);
+}
+
+/// The lock a `view.guides.lock` step set stays when the batch fails, also when steps before and after it changed Lock
+/// Guides by Default and with it the lock.
+#[test]
+fn a_failed_batch_keeps_the_guide_lock_set_between_changes_of_the_preference() {
+    for by_view in [true, false] {
+        let mut s = new_doc();
+        s.execute("view.guides.lock", &json!({"locked": !by_view})).unwrap();
+        let steps = json!([
+            {"command": "prefs.set", "params": {"key": "lockGuidesByDefault", "value": true}},
+            {"command": "view.guides.lock", "params": {"locked": by_view}},
+            {"command": "prefs.set", "params": {"key": "lockGuidesByDefault", "value": false}},
+            {"command": "select.set", "params": {"ids": [999_999]}},
+        ]);
+        s.execute("command.batch", &json!({ "commands": steps })).unwrap_err();
+        assert_eq!(s.guides_locked(), by_view);
+        assert!(!s.prefs.lock_guides_by_default);
+    }
+}
+
+/// Steps that change Lock Guides by Default and change it back unlock the guides. When the batch then fails, they
+/// are locked again, as View › Guides › Lock Guides left them.
+#[test]
+fn a_failed_batch_locks_the_guides_again_when_the_preference_ends_as_it_was() {
+    let mut s = new_doc();
+    s.execute("view.guides.lock", &json!({"locked": true})).unwrap();
+    let set = |on: bool| json!({"command": "prefs.set", "params": {"key": "lockGuidesByDefault", "value": on}});
+    let fails = json!({"command": "select.set", "params": {"ids": [999_999]}});
+    s.execute("command.batch", &json!({"commands": [set(true), set(false), fails]})).unwrap_err();
+    assert!(s.guides_locked());
 }
 
 /// Snap to Slices: a moved object lines up with a user slice's edge only while the preference and
@@ -3654,6 +3817,71 @@ fn hyphenation_exceptions_preference_reaches_the_hyphenator() {
     assert!(vectorcraft_text::hyphenation_exceptions().is_empty());
 }
 
+/// A failed batch takes back the hyphenation exceptions and the Additional Fonts Folder its step set also where type is
+/// laid out, not only in the preferences.
+#[test]
+fn a_failed_batch_puts_back_the_hyphenation_and_the_fonts_folder() {
+    // Both are the whole process's: other tests lay out type through them.
+    if !crate::tests::in_own_process("tests::prefs::a_failed_batch_puts_back_the_hyphenation_and_the_fonts_folder") {
+        return;
+    }
+    let fonts = crate::tests_links::Folder::new("batch-fonts-folder");
+    let mut s = new_doc();
+    set_pref(&mut s, "hyphenationExceptions", json!("hap-pen"));
+    let dirs = vectorcraft_text::user_font_dirs();
+    let values = json!({"hyphenationExceptions": "ty-pog", "fontsFolder": fonts.0.display().to_string()});
+    let steps = json!([{"command": "prefs.set", "params": {"values": values}}, {"command": "select.set", "params": {"ids": [999_999]}}]);
+    s.execute("command.batch", &json!({ "commands": steps })).unwrap_err();
+    assert_eq!(vectorcraft_text::hyphenation_exceptions(), "hap-pen");
+    assert_eq!(vectorcraft_text::user_font_dirs(), dirs);
+}
+
+/// The hyphenation exceptions and the Additional Fonts Folder that a failed batch puts back are the process's from
+/// before it, which another session set, not this session's own older ones, also when its steps leave its preferences as
+/// they were.
+#[test]
+fn a_failed_batch_puts_back_the_hyphenation_and_the_fonts_folder_of_another_session() {
+    // Both are the whole process's: other tests lay out type through them.
+    if !crate::tests::in_own_process("tests::prefs::a_failed_batch_puts_back_the_hyphenation_and_the_fonts_folder_of_another_session") {
+        return;
+    }
+    let (theirs, own) = (crate::tests_links::Folder::new("batch-fonts-theirs"), crate::tests_links::Folder::new("batch-fonts-own"));
+    let values = |exceptions: &str, folder: &str| json!({"values": {"hyphenationExceptions": exceptions, "fontsFolder": folder}});
+    let (mut s, mut other) = (new_doc(), new_doc());
+    other.execute("prefs.set", &values("hap-pen", &theirs.0.display().to_string())).unwrap();
+    let set = json!({"command": "prefs.set", "params": values("ty-pog", &own.0.display().to_string())});
+    let clear = json!({"command": "prefs.set", "params": values("", "")});
+    let fails = json!({"command": "select.set", "params": {"ids": [999_999]}});
+    for steps in [json!([set, fails]), json!([set, clear, fails])] {
+        s.execute("command.batch", &json!({ "commands": steps })).unwrap_err();
+        assert_eq!((s.prefs.hyphenation_exceptions.as_str(), s.prefs.fonts_folder.as_str()), ("", ""), "{steps}");
+        assert_eq!(vectorcraft_text::hyphenation_exceptions(), "hap-pen", "{steps}");
+        assert_eq!(vectorcraft_text::user_font_dirs(), std::slice::from_ref(&theirs.0), "{steps}");
+    }
+}
+
+/// A failed batch leaves the render thread count that another session set, whether its steps changed no
+/// preference that is applied, applied another one, which publishes this session's own count, or set the count.
+#[test]
+fn a_failed_batch_leaves_the_render_threads_of_another_session() {
+    // The count is the whole process's.
+    if !crate::tests::in_own_process("tests::prefs::a_failed_batch_leaves_the_render_threads_of_another_session") {
+        return;
+    }
+    let (mut s, mut other) = (new_doc(), new_doc());
+    set_pref(&mut other, "renderThreads", json!(0));
+    let fails = json!({"command": "select.set", "params": {"ids": [999_999]}});
+    for step in [
+        json!({"command": "imageTrace.presets.save", "params": {"name": "A"}}),
+        json!({"command": "prefs.set", "params": {"key": "keyboardIncrement", "value": 7}}),
+        json!({"command": "prefs.set", "params": {"key": "renderThreads", "value": 2}}),
+    ] {
+        s.execute("command.batch", &json!({"commands": [step, fails]})).unwrap_err();
+        assert_eq!(s.prefs.render_threads, -1, "{step}");
+        assert_eq!(vectorcraft_render::default_threads_override(), Some(0), "{step}");
+    }
+}
+
 /// #1274: View › Snap to Point lands the anchor a selection is grabbed by (a press within a few
 /// pixels of it) on another object's anchor, with Smart Guides on or off, not the pressed spot
 /// beside it.
@@ -3915,6 +4143,7 @@ fn the_document_fonts_preference_reaches_the_open_options() {
     let mut s = Session::new();
     let loads = |s: &Session, p: &Value| LoadOptions::from_params("x", &s.prefs.with_open_import_choices(p)).unwrap().load_document_fonts;
     assert!(!loads(&s, &json!({})), "off by default");
+    // test-lint: allow shared-state the test opens no document, so it loads no font
     s.execute("prefs.set", &json!({"key": "loadDocumentFonts", "value": true})).unwrap();
     assert!(loads(&s, &json!({"page": 2})) && loads(&s, &Value::Null));
     assert!(!loads(&s, &json!({"loadDocumentFonts": false})), "the call's own choice wins");

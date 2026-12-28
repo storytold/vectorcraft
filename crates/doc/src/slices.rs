@@ -125,6 +125,14 @@ pub struct SliceOptions {
     pub v_align: CellVAlign,
 }
 
+impl Node {
+    /// The options of the object's slice for art that takes its place. `None` for an HTML Text slice,
+    /// which writes the characters of the type object it is on.
+    pub fn slice_for_art(&self) -> Option<Box<SliceOptions>> {
+        self.extras().slice.as_ref().filter(|slice| slice.kind != SliceKind::HtmlText).cloned()
+    }
+}
+
 /// A user slice: a rectangle drawn with the Slice tool or made by an Object → Slice command.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Slice {

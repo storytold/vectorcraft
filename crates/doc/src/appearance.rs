@@ -2,9 +2,10 @@
 //! effects, plus object-level effects.
 
 use serde::{Deserialize, Serialize};
-use vectorcraft_color::{BlendMode, Color, Paint};
+use vectorcraft_color::{BlendMode, Color, ContourGradient, Paint};
 
 mod layers;
+mod mesh_inks;
 mod profile;
 mod stroke_style;
 
@@ -12,8 +13,16 @@ pub(crate) use layers::read_miter_limit;
 pub use layers::{
     Effect, FillLayer, StrokeGradientMode, StrokeLayer, miter_limit_in_range, normalize_profile_start, stroke_paint_bounds, stroke_width_in_range,
 };
+pub use mesh_inks::{MeshCorner, MeshInks, with_mesh_inks};
+pub(crate) use mesh_inks::{kept_corners, kept_links};
 pub use profile::{AngleProfile, PressureProfile, ProfilePreset, SavedProfile, StepClusters, WidthProfile};
 pub use stroke_style::{ArrowAlign, Arrowhead, CustomArrowhead, Dash, LineCap, LineJoin, StrokeAlign};
+
+/// The Rasterize effect ID.
+pub const RASTERIZE: &str = "rasterize";
+
+/// The renderer draws at most this many Rasterize effects in a stack, counting from the end.
+pub const MAX_RASTERIZE: usize = 16;
 
 /// Source inks of a transient generated paint, retained only for export diagnostics.
 pub type PaintSources = Option<std::sync::Arc<Vec<(Color, Option<String>)>>>;
@@ -92,6 +101,26 @@ impl AppearanceItem {
             AppearanceItem::Stroke(s) => &mut s.effects,
         }
     }
+    /// Whether this visible fill or stroke with a paint has effects of its own that can create pixels
+    /// without painted input ([`Effect::paints_without_input`]). A fill or a stroke with weight
+    /// provides an area for clipping ([`effects_paint_without_input`]). An SVG filter must have a
+    /// primitive that can create pixels. This check treats Transform Objects on as placing the image.
+    /// The effect evaluator validates the filter XML and checks the actual movement and copies.
+    pub fn paints_without_input(&self) -> bool {
+        let weightless = matches!(self, AppearanceItem::Stroke(s) if s.width <= 0.0);
+        if !self.visible() || self.paint().is_none() {
+            return false;
+        }
+        let places = self.can_place_image();
+        effects_paint_without_input(self.effects(), !weightless, may_create_pixels, |e| places && moves_objects(e))
+    }
+    /// Whether a Transform effect of this fill or stroke can place the image of a Rasterize effect
+    /// before it. It cannot on a stroke with a visible Feather, Inner Glow or Rasterize with Create
+    /// Clipping Mask, which cut to the outline of what the stroke paints.
+    pub fn can_place_image(&self) -> bool {
+        let cuts = |e: &Effect| e.clips_to_outline() || (e.visible && matches!(e.id.as_str(), "stylize.feather" | "stylize.innerGlow"));
+        self.is_fill() || !self.effects().iter().any(cuts)
+    }
     /// Whether this fill or stroke overprints.
     pub fn overprint(&self) -> bool {
         match self {
@@ -105,6 +134,69 @@ impl AppearanceItem {
             AppearanceItem::Stroke(s) => &mut s.overprint,
         }
     }
+}
+
+/// [`effects_paint_without_input`] as the document reads the effects, without evaluating them: an
+/// SVG filter by its tags ([`may_create_pixels`]), and a Transform effect with Transform Objects on
+/// as one that places the image.
+pub(crate) fn effects_leave_pixels(effects: &[Effect], area: bool) -> bool {
+    effects_paint_without_input(effects, area, may_create_pixels, moves_objects)
+}
+
+/// Whether Transform effect `e` has Transform Objects on.
+fn moves_objects(e: &Effect) -> bool {
+    crate::random_transform::flag(&e.params, "objects", true)
+}
+
+/// The elements of an SVG filter that only work on what they read: clear input stays clear.
+pub const INPUT_PRIMITIVES: &[&str] =
+    &["feBlend", "feDisplacementMap", "feDropShadow", "feGaussianBlur", "feMerge", "feMergeNode", "feMorphology", "feOffset", "feTile"];
+
+/// Whether `effect`, when it is an SVG filter, has a filter tag and a primitive that can create pixels
+/// without painted input: any but [`INPUT_PRIMITIVES`]. The tags are scanned, and the XML is not
+/// validated.
+fn may_create_pixels(effect: &Effect) -> bool {
+    if effect.id != Appearance::SVG_FILTER {
+        return true;
+    }
+    let Some(xml) = effect.params.get("xml").and_then(serde_json::Value::as_str).filter(|xml| xml.len() <= crate::SvgFilter::MAX_XML) else {
+        return false;
+    };
+    let tags = || {
+        let names = xml.split('<').skip(1).filter_map(|tag| tag.split(|c: char| c.is_ascii_whitespace() || matches!(c, '/' | '>')).next());
+        names.filter(|name| !name.starts_with(['!', '?'])).map(|name| name.split_once(':').map_or(name, |(_, local)| local))
+    };
+    tags().any(|tag| tag == "filter") && tags().any(|tag| tag.starts_with("fe") && !INPUT_PRIMITIVES.contains(&tag))
+}
+
+/// Whether the visible ones of `effects`, applied in their order to art without pixels, leave pixels
+/// ([`Effect::paints_without_input`]). `area` says whether the outline of the art has an area, as
+/// that of a stroke of no weight has not: a Rasterize with Create Clipping Mask clips to that
+/// outline, which leaves nothing where it has no area, unless an earlier Rasterize on white drew an
+/// image for it to clip to. Each stage counts only its last [`MAX_RASTERIZE`] visible Rasterize
+/// effects. A visible Transform effect that `places` accepts places the image of the effects before
+/// it and starts a new stage. If any Rasterize clips art without an area, all effects share one
+/// stage. An effect that paints without input and that `reads` refuses draws nothing.
+pub fn effects_paint_without_input(effects: &[Effect], area: bool, reads: impl Fn(&Effect) -> bool, places: impl Fn(&Effect) -> bool) -> bool {
+    let can_place = area || !effects.iter().any(Effect::clips_to_outline);
+    let (mut drawn, mut image) = (false, area);
+    for stage in effects.split(|e| can_place && e.visible && e.id == "distort.transform" && places(e)) {
+        let visible = stage.iter().filter(|e| e.visible);
+        let mut left_out = visible.clone().filter(|e| e.id == "rasterize").count().saturating_sub(MAX_RASTERIZE);
+        for e in visible {
+            if e.id == "rasterize" && left_out > 0 {
+                left_out -= 1;
+                continue;
+            }
+            if e.clips_to_outline() && !image {
+                drawn = false;
+            } else if e.paints_without_input() && reads(e) {
+                drawn = true;
+                image |= e.id == "rasterize";
+            }
+        }
+    }
+    drawn
 }
 
 /// Appearance attributes. `items` is in paint order: `items[0]` is painted first (the bottom of the
@@ -343,10 +435,11 @@ impl Appearance {
         self.painted_strokes().any(|s| s.width > 0.0 && s.opacity > 0.0)
     }
     /// Returns whether a container uses this appearance to paint its members' shapes: a fill
-    /// ([`Self::has_drawn_fill`]) or a stroke ([`Self::has_drawn_stroke`]) draws. A fill or stroke
-    /// at 0% opacity paints nothing.
+    /// ([`Self::has_drawn_fill`]) or a stroke ([`Self::has_drawn_stroke`]) draws, or the effects of
+    /// one do without its paint ([`AppearanceItem::paints_without_input`]), as a Rasterize on white
+    /// does on a stroke of no weight. A fill or stroke at 0% opacity paints nothing by itself.
     pub fn paints_members(&self) -> bool {
-        self.has_drawn_fill() || self.has_drawn_stroke()
+        self.has_drawn_fill() || self.has_drawn_stroke() || self.items.iter().any(AppearanceItem::paints_without_input)
     }
     /// Largest distance the painted area can extend beyond any geometry (see
     /// [`StrokeLayer::reach`]); paths measure their own with [`Self::stroked_bounds`].
@@ -355,13 +448,14 @@ impl Appearance {
     }
     /// How far a visible contour fill grows past the path's own bounds.
     pub(crate) fn fill_outset(&self) -> f64 {
-        self.items
-            .iter()
-            .filter_map(|it| match it {
-                AppearanceItem::Fill(f) if f.visible && f.opacity > 0.0 => Some(f.paint.contour_outset()),
-                _ => None,
-            })
-            .fold(0.0, f64::max)
+        self.contour_fills().map(ContourGradient::outset).fold(0.0, f64::max)
+    }
+    /// The contour gradients of the fills that draw.
+    pub(crate) fn contour_fills(&self) -> impl Iterator<Item = ContourGradient> {
+        self.items.iter().filter_map(|it| match it {
+            AppearanceItem::Fill(f) if f.visible && f.opacity > 0.0 => f.paint.contour(),
+            _ => None,
+        })
     }
     /// Scale stroke weights, dash lengths and dash offsets (Scale Strokes & Effects).
     pub fn scale_strokes(&mut self, s: f64) {
@@ -396,6 +490,12 @@ impl Appearance {
     /// Does any effect (the object's or a fill's or stroke's) hold an SVG filter?
     pub fn has_svg_filter(&self) -> bool {
         self.effects.iter().chain(self.items.iter().flat_map(|i| i.effects().iter())).any(|e| e.id == Self::SVG_FILTER)
+    }
+
+    /// Does the object have a visible Crop Marks effect, which draws its marks around the object
+    /// even when no fill or stroke paints?
+    pub fn has_crop_marks(&self) -> bool {
+        self.effects.iter().any(|e| e.visible && e.id == crate::marks::CROP_MARKS)
     }
 
     /// Move the `origin` of every SVG filter effect (where its user space starts in the document)
@@ -473,6 +573,24 @@ impl Appearance {
             snap_gradient(g, o);
         }
         a == *other
+    }
+    /// Is this appearance, a graphic style's, the one of `object`, as [`Self::approx_eq`] compares
+    /// them? A gradient of the object that is fitted to its bounds may also name a swatch where the
+    /// style's names none.
+    pub fn is_style_of(&self, object: &Appearance) -> bool {
+        if self.approx_eq(object) {
+            return true;
+        }
+        let mut style = self.clone();
+        for (from, on) in style.items.iter_mut().zip(&object.items) {
+            if let (Paint::Gradient(from), Paint::Gradient(on)) = (from.paint_mut(), on.paint())
+                && from.swatch.is_none()
+                && !on.is_placed()
+            {
+                from.swatch.clone_from(&on.swatch);
+            }
+        }
+        style.approx_eq(object)
     }
     /// Does a fill or stroke carry a gradient whose placement `placed` is (some: placed in document
     /// space; none: fitted to the bounds on each render)?

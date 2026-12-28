@@ -36,7 +36,7 @@ fn an_svg_link_to_an_avif_file_becomes_a_placeholder() {
     use vectorcraft_doc::{LinkInfo, NodeKind};
     let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40"><image href="turned.avif" width="16" height="32"/></svg>"#;
     let read = |path: &str| path.ends_with("turned.avif").then(|| (ROTATED.to_vec(), LinkInfo::new(path)));
-    let options = vectorcraft_svg::ImportOptions { folder: Some("art"), read: Some(&read) };
+    let options = vectorcraft_svg::ImportOptions { folder: Some("art"), file: None, read: Some(&read) };
     let (doc, warnings) = vectorcraft_svg::import_with(svg, &options).unwrap();
     assert!(warnings.iter().any(|w| w.contains("turned.avif") && w.contains("placeholder")), "{warnings:?}");
     let mut keys = vec![];

@@ -40,7 +40,8 @@ fn comparison_bounds_include_brushed_object_stroke() {
     let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
     let letters = text_in_font(doc, id, &font, false).unwrap().bounds.unwrap();
     let paint = Paint::solid(vectorcraft_color::Color::BLACK);
-    crate::cmd::brushsym::apply_brush(doc, &[id], "Charcoal", &paint);
+    let stroke = crate::cmd::newart::NewArt::plain(Appearance::basic(Paint::None, paint, 1.0));
+    crate::cmd::brushsym::apply_brush(doc, &[id], "Charcoal", &stroke);
 
     let shown = text_in_font(doc, id, &font, false).unwrap();
     let bounds = shown.bounds.unwrap();
@@ -104,6 +105,24 @@ fn keeping_the_current_face_preserves_its_settings_without_undo() {
     assert_eq!(kept.runs[0].style.font_family, different.font);
     assert!(kept.runs[0].style.font_axes.is_empty());
     assert_eq!(steps(&s), undo + 1);
+}
+
+/// Auto Size fits the compared copy past a standard canvas's limit too, as keeping the font does.
+#[test]
+fn a_comparison_far_out_on_an_infinite_canvas_fits_auto_size() {
+    let mut s = session();
+    s.execute("document.setup", &json!({"canvas": "infinite"})).unwrap();
+    let area = json!({"x": 0, "y": 0, "text": "Some words on a few lines of type.", "font": "Source Sans 3", "area": {"width": 60, "height": 40}});
+    let id = NodeId(new_id(&s.execute("text.create", &area).unwrap()));
+    s.execute("text.areaOptions", &json!({"ids": [id.0], "fit": "autoHeight"})).unwrap();
+    s.execute("object.move", &json!({"ids": [id.0], "dx": 0, "dy": 5e6})).unwrap();
+    let font = FontChoice { font: "JetBrains Mono".into(), style: None };
+    let shown = text_in_font(&s.doc().unwrap().doc, id, &font, false).unwrap();
+    let NodeKind::Text(shown) = &shown.node.kind else { panic!("not text") };
+    let before = text(&s, id.0);
+    s.execute("text.keepFont", &font.keep_params(id)).unwrap();
+    assert_ne!(before.area_frame(), text(&s, id.0).area_frame());
+    assert_eq!(shown.area_frame(), text(&s, id.0).area_frame());
 }
 
 #[test]
@@ -396,6 +415,72 @@ fn missing_characters_are_listed_with_protection_on_or_off() {
     let shown = text_in_font(doc, id, &short, false).unwrap();
     assert_eq!(shown.missing, ['b']);
     assert!(shown.bounds.is_none());
+}
+
+/// A font with é and no combining accent draws a decomposed é, so protection leaves the accent in it
+/// and the comparison does not list the accent as missing.
+#[test]
+fn a_decomposed_accent_is_not_missing_from_a_font_with_the_composed_letter() {
+    const MARKS: &str = "Compare Fonts Marks 28577";
+    const COMPOSED: &str = "Compare Fonts Composed 28577";
+    const PLAIN: &str = "Compare Fonts Plain 28577";
+    add_font(MARKS, &['e', '\u{301}']);
+    add_font(COMPOSED, &['e', 'é']);
+    add_font(PLAIN, &['e']);
+    let style = |family: &str| CharStyle { font_family: family.into(), ..Default::default() };
+    let set = |family: &str| TextObject::point(Point::ZERO, "e\u{301}", style(family));
+    // Each font the text was in, the font it changes to, and the bytes that keep the old font.
+    for (old, new, expected) in [(MARKS, COMPOSED, vec![]), (MARKS, PLAIN, vec![(0, 3)]), (COMPOSED, PLAIN, vec![(0, 3)]), (PLAIN, COMPOSED, vec![])]
+    {
+        let (before, mut after) = (set(old), set(new));
+        assert_eq!(super::super::textedit::protect_missing_glyphs(&before, &mut after), expected, "{old} to {new}");
+    }
+    let mark_in = |t: &mut TextObject, family: &str| vectorcraft_text::edit::style_range(&mut t.runs, 1, 3, |st| st.font_family = family.into());
+    // A letter and an accent in two fonts join in the new one.
+    let (mut before, mut after) = (set(PLAIN), set(COMPOSED));
+    mark_in(&mut before, MARKS);
+    assert_eq!(super::super::textedit::protect_missing_glyphs(&before, &mut after), []);
+    // An accent changed on its own to a font without it joins its letter again.
+    let (before, mut after) = (set(COMPOSED), set(COMPOSED));
+    mark_in(&mut after, PLAIN);
+    assert_eq!(super::super::textedit::protect_missing_glyphs(&before, &mut after), [(1, 3)]);
+    assert_eq!(after.runs, before.runs);
+    let db = FontDb::global();
+    for (family, expected) in [(COMPOSED, vec![]), (PLAIN, vec!['\u{301}'])] {
+        let mut missing = vec![];
+        add_missing_in_text(db, &set(family), &mut missing, &mut HashSet::new());
+        assert_eq!(missing, expected, "{family}");
+    }
+}
+
+#[test]
+fn keeping_a_font_that_draws_a_composed_letter_reports_a_change() {
+    const OLD: &str = "Keep Font Accent Old";
+    const NEW: &str = "Keep Font Accent New";
+    add_font(OLD, &['e', '\u{301}', 'x']);
+    add_font(NEW, &['é']);
+    let mut s = session();
+    let id = new_id(&s.execute("text.create", &json!({"x": 10, "y": 20, "text": "e\u{301}x", "font": OLD})).unwrap());
+    s.prefs.missing_glyph_protection = true;
+    let r = s.execute("text.keepFont", &json!({"id": id, "font": NEW})).unwrap();
+    assert_eq!(r["fontChanged"], true);
+    assert_eq!(faces(&s, id), [face(NEW, "Regular"), face(OLD, "Regular")]);
+}
+
+/// A letter and its accent in two fonts become one run in the font kept, which draws them composed.
+#[test]
+fn keeping_a_font_joins_a_letter_and_an_accent_from_two_fonts() {
+    const MARKS: &str = "Join Accent Marks";
+    const COMPOSED: &str = "Join Accent Composed";
+    add_font(MARKS, &['e', '\u{301}']);
+    add_font(COMPOSED, &['e', 'é']);
+    let mut s = session();
+    let id = new_id(&s.execute("text.create", &json!({"x": 10, "y": 20, "text": "e\u{301}", "font": COMPOSED})).unwrap());
+    s.execute("text.setRangeStyle", &json!({"id": id, "start": 1, "end": 3, "font": MARKS})).unwrap();
+    assert_eq!(faces(&s, id), [face(COMPOSED, "Regular"), face(MARKS, "Regular")]);
+    s.prefs.missing_glyph_protection = true;
+    s.execute("text.keepFont", &json!({"id": id, "font": COMPOSED})).unwrap();
+    assert_eq!(faces(&s, id), [face(COMPOSED, "Regular")]);
 }
 
 #[test]

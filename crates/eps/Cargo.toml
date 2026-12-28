@@ -39,6 +39,8 @@ serde_json = { workspace = true }
 [dev-dependencies]
 craft-eps = { workspace = true }
 craft-image-codecs = { workspace = true }
+# Images read with little memory.
+vectorcraft-doc = { workspace = true, features = ["image-room"] }
 vectorcraft-testkit = { workspace = true }
 vectorcraft-text = { workspace = true, features = ["test-fonts", "bundled-fonts"] }
 # The counters vectorcraft-engine's tests turn on, also when this crate is tested without

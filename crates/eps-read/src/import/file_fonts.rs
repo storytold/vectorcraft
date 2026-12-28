@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use vectorcraft_doc::{CharStyle, Document, FILE_FONT_MIME, FileFont, FileFonts, ImageBlob, Node, NodeKind, TextObject};
+use vectorcraft_text::embed::stricter_fs_type;
 use vectorcraft_text::{FileFontInfo, FileGlyph, FontDb, FontFace, MAX_FILE_GLYPHS, build_file_font, cased_chars, shaped_texts};
 
 /// The characters a subset needs to cover: for All Caps and Small Caps type, the capitals it is drawn in.
@@ -51,7 +52,8 @@ thread_local! {
 }
 
 impl FileFontGlyphs {
-    /// The font of `family` and `style` (made with `info` the first time): its index.
+    /// The font of `family` and `style` (made with `info` the first time): its index. Before it
+    /// takes the glyphs of a font program, [`Self::restrict`] applies that program's license.
     pub fn font(&mut self, family: &str, style: &str, info: impl FnOnce() -> FileFontInfo) -> usize {
         if let Some(&i) = self.index.get(&(family.to_string(), style.to_string())) {
             return i;
@@ -60,6 +62,16 @@ impl FileFontGlyphs {
         self.fonts.push(Gathered { family: family.to_string(), style: style.to_string(), info: info(), glyphs: vec![], chars: HashMap::new() });
         self.index.insert((family.to_string(), style.to_string()), i);
         i
+    }
+
+    /// Font `font` also draws type of a font program with license flags `fs_type` (OS/2 `fsType`):
+    /// it takes the stricter of those and its own, so that no glyph of a restricted program is
+    /// kept under another program's permissive flags. A font without glyphs takes `fs_type`: it
+    /// draws no type of the program it was made for.
+    pub fn restrict(&mut self, font: usize, fs_type: Option<u16>) {
+        if let Some(f) = self.fonts.get_mut(font) {
+            f.info.fs_type = if f.glyphs.is_empty() { fs_type } else { stricter_fs_type(f.info.fs_type, fs_type) };
+        }
     }
 
     /// Can `glyphs` all be drawn in font `font`: no character among them has a glyph there, or
@@ -111,8 +123,9 @@ impl FileFontGlyphs {
     }
 
     /// The fonts built from the glyphs gathered, stored in `images` under their content keys:
-    /// family and style → the font's key.
-    pub fn keep(self, images: &mut BTreeMap<String, ImageBlob>) -> HashMap<(String, String), String> {
+    /// family and style → the font's key. Each font has a PostScript name of its own.
+    pub fn keep(mut self, images: &mut BTreeMap<String, ImageBlob>) -> HashMap<(String, String), String> {
+        vectorcraft_text::separate_file_font_names(self.fonts.iter_mut().map(|f| &mut f.info));
         let mut kept = HashMap::new();
         for f in self.fonts {
             let Some(bytes) = build_file_font(&f.info, &f.glyphs) else { continue };

@@ -46,6 +46,7 @@ pub use para_style::{
     Mojikumi, ParaDirection, ParaStyle, SingleWordJustify,
 };
 pub use runs::PATH_LEAD_MAX;
+pub(crate) use runs::reverse_from_end;
 pub use runs::{INLINE_CHAR, INLINE_MAX_SCALE, InlineArt, RubyAlign, RubyPosition, RubySpan, TextKind, TextRun, TextStyleDef, TypeAntiAlias};
 pub use source_lines::SourceLines;
 pub use style_layers::{NORMAL_CHAR, NORMAL_PARA, TypeChanges, TypeStyles, UNSTYLED, font_change, keep_file_font, same_attr, same_attrs};
@@ -55,9 +56,9 @@ pub use tabs_lists::{
 };
 pub(crate) use wrap::outline_units_together;
 pub use wrap::{
-    MAX_TAKEN_WRAP, MAX_WRAP_WORK, changed_wrap_copy_units, clipping_wrap_members, has_area_type_below, resolve_symbol_wrap, resolve_wrap,
-    resolve_wrap_bounded, same_wrap_inputs, symbol_wrap_copy_units, symbol_wrap_sources, wrap_copy_units, wrap_members, wrap_outline,
-    wrap_outline_units, wrap_source_objects, wrap_sources, wrap_work,
+    MAX_TAKEN_WRAP, MAX_WRAP_WORK, changed_wrap_copy_units, clipping_wrap_members, has_area_type_below, resolve_symbol_wrap,
+    resolve_symbol_wrap_with_context, resolve_wrap, resolve_wrap_bounded, same_wrap_inputs, symbol_wrap_copy_units, symbol_wrap_sources,
+    wrap_copy_units, wrap_ids_with_area_type_below, wrap_members, wrap_outline, wrap_outline_units, wrap_source_objects, wrap_sources, wrap_work,
 };
 
 /// Whether the first and the last paragraph of a frame of threaded text are in polytonic Greek
@@ -197,6 +198,12 @@ pub struct TextObject {
     /// <https://help.adobe.com/archive/en_US/illustrator/cs3/illustrator_cs3_help.pdf#page=312>
     #[serde(default, rename = "typePath", skip_serializing_if = "Option::is_none")]
     pub type_path_paint: Option<Box<Appearance>>,
+    /// Type › Fit Text to Path (type on a path only): the object whose path the type path runs
+    /// along, and how far from it ([`crate::fitted_text`]). The engine puts the type path back along
+    /// it after each edit, and clears this when that object leaves the type's group. `None` for
+    /// other type, and saved only when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fitted: Option<Box<crate::fitted_text::FittedPath>>,
     /// Cached layout bounds in text space, filled in by the layout engine (not serialized).
     #[serde(skip)]
     pub cached_bounds: Option<Rect>,

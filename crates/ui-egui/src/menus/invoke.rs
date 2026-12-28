@@ -1,5 +1,6 @@
 use super::state::{SUBJECT_COMMANDS, has_subject, waits_for_ime};
 use super::{Value, VectorcraftApp, json};
+use crate::panels::run_or_report;
 
 /// What a menu click runs: items whose label ends with "…" and that carry default params open a
 /// generic parameter dialog (fields = the defaults) instead of running immediately. A script of the
@@ -59,6 +60,10 @@ pub(super) fn open_menu_dialog(app: &mut VectorcraftApp, id: &str) -> Option<Res
         crate::dialogs::rearrange_artboards::CMD => crate::dialogs::rearrange_artboards::open(app),
         crate::dialogs::rename_artboards::CMD => crate::dialogs::rename_artboards::open(app),
         crate::dialogs::smart_punctuation::COMMAND => crate::dialogs::smart_punctuation::open(app),
+        // These three open on the document's own fonts or sets, to edit before OK sets them.
+        crate::dialogs::composite_fonts::COMMAND => crate::dialogs::composite_fonts::open(app),
+        crate::dialogs::kinsoku_sets::COMMAND => crate::dialogs::kinsoku_sets::open(app),
+        crate::dialogs::mojikumi_sets::COMMAND => crate::dialogs::mojikumi_sets::open(app),
         // Set Fold Angle… opens on the angle the selected fold lines fold at, and says why while it can change none.
         crate::addons::packaging::SET_FOLD_ANGLE => crate::addons::packaging::open_dialog(app),
         // Create Font shows the progress of the run and its result.
@@ -333,8 +338,8 @@ pub(crate) type SnappingOptionsOpener = fn(&mut VectorcraftApp) -> Result<(), St
 /// Returns the function that opens the snapping options dialog for `id`.
 pub(crate) fn snapping_options_opener(id: &str) -> Option<SnappingOptionsOpener> {
     match id {
-        "view.snapToPixel.options" => Some(crate::dialogs::pixel_snap_options::open),
-        "view.snapToGlyph.options" => Some(crate::dialogs::glyph_snap_options::open),
+        "view.snapToPixel.options" => Some(|app| crate::dialogs::pixel_snap_options::open(app)),
+        "view.snapToGlyph.options" => Some(|app| crate::dialogs::glyph_snap_options::open(app)),
         _ => None,
     }
 }
@@ -351,7 +356,7 @@ fn open_guide_angles(app: &mut VectorcraftApp, id: &str, p: &Value) -> bool {
     // same way.
     if id == super::smart_guides::ANGLES && p.as_object().is_none_or(|o| o.is_empty()) {
         let set = super::smart_guides::ANGLE_SETS[super::smart_guides::angle_set(&app.session.prefs)].0;
-        let _ = app.run("ui.paramDialog", json!({"command": id, "label": super::smart_guides::ANGLES_LABEL, "params": {"angles": set}}));
+        run_or_report(app, "ui.paramDialog", json!({"command": id, "label": super::smart_guides::ANGLES_LABEL, "params": {"angles": set}}));
         return true;
     }
     false
@@ -406,7 +411,7 @@ fn open_view_dialog(app: &mut VectorcraftApp, id: &str, p: &Value) -> bool {
                         o.insert("__rowGutterLinked".into(), g);
                     }
                 }
-                let _ = app.run("ui.paramDialog", json!({"command": id, "label": label, "params": fields}));
+                run_or_report(app, "ui.paramDialog", json!({"command": id, "label": label, "params": fields}));
             }
             Err(e) => app.status(e.to_string()),
         }
@@ -434,21 +439,7 @@ fn open_view_dialog(app: &mut VectorcraftApp, id: &str, p: &Value) -> bool {
     // New View…: a name dialog, starting from the first free "View N".
     if id == "view.saved.new" && p.as_object().is_none_or(|o| o.is_empty()) {
         let name = app.session.active().map(|d| vectorcraft_engine::doc::SavedView::default_name(&d.doc.views)).unwrap_or_default();
-        let _ = app.run("ui.paramDialog", json!({"command": id, "label": "New View", "params": {"name": name}}));
-        return true;
-    }
-    // Composite Fonts…: the document's composite fonts, to edit before OK sets them.
-    if id == crate::dialogs::composite_fonts::COMMAND && p.as_object().is_none_or(|o| o.is_empty()) {
-        if let Err(e) = crate::dialogs::composite_fonts::open(app) {
-            app.status(e);
-        }
-        return true;
-    }
-    // Kinsoku Shori Settings…: the document's custom Kinsoku sets, to edit before OK sets them.
-    if id == crate::dialogs::kinsoku_sets::COMMAND && p.as_object().is_none_or(|o| o.is_empty()) {
-        if let Err(e) = crate::dialogs::kinsoku_sets::open(app) {
-            app.status(e);
-        }
+        run_or_report(app, "ui.paramDialog", json!({"command": id, "label": "New View","params": {"name": name}}));
         return true;
     }
     // Edit Custom Dictionary…: the custom dictionary's words in a list, to add, delete or change.
@@ -489,7 +480,7 @@ fn open_view_dialog(app: &mut VectorcraftApp, id: &str, p: &Value) -> bool {
     if id == "view.rotate" && p.as_object().is_none_or(|o| o.is_empty()) {
         match app.view_mut().map(|v| v.rotation) {
             Some(angle) => {
-                let _ = app.run("ui.paramDialog", json!({"command": id, "label": "Rotate View", "params": {"angle": angle}}));
+                run_or_report(app, "ui.paramDialog", json!({"command": id, "label": "Rotate View","params": {"angle": angle}}));
             }
             None => app.status("no document"),
         }
@@ -499,7 +490,7 @@ fn open_view_dialog(app: &mut VectorcraftApp, id: &str, p: &Value) -> bool {
     // directly reports the preset in use.
     if id == super::snapping_presets::COMMAND && p.as_object().is_none_or(|o| o.is_empty()) {
         let preset = super::snapping_presets::current(&app.ui.view);
-        let _ = app.run("ui.paramDialog", json!({"command": id, "label": "Snapping Preset", "params": {"preset": preset}}));
+        run_or_report(app, "ui.paramDialog", json!({"command": id, "label": "Snapping Preset","params": {"preset": preset}}));
         return true;
     }
     // Playback Options with no options opens its dialog, as the Actions panel's menu does. The command run directly
@@ -586,7 +577,7 @@ fn open_object_dialog(app: &mut VectorcraftApp, id: &str, p: &Value) -> bool {
     // Save Selection…: a name dialog, starting from the first free "Selection N".
     if id == "select.save" && p.as_object().is_none_or(|o| o.is_empty()) {
         let name = app.session.active().map(|d| vectorcraft_engine::doc::SavedSelection::default_name(&d.doc.saved_selections)).unwrap_or_default();
-        let _ = app.run("ui.paramDialog", json!({"command": id, "label": "Save Selection", "params": {"name": name}}));
+        run_or_report(app, "ui.paramDialog", json!({"command": id, "label": "Save Selection","params": {"name": name}}));
         return true;
     }
     // Edit Selection…: the saved selections in a list, to rename or delete.
@@ -609,7 +600,7 @@ fn open_object_dialog(app: &mut VectorcraftApp, id: &str, p: &Value) -> bool {
         match app.session.execute("document.rasterEffectsSettings", &json!({})) {
             Ok(v) => {
                 let params = json!({"ppi": v["resolution"], "colorModel": v["colorModel"], "background": v["background"], "antiAlias": if v["antiAlias"] == true { "art" } else { "none" }, "clippingMask": v["clippingMask"], "addAround": v["addAround"]});
-                let _ = app.run("ui.paramDialog", json!({"command": id, "label": "Rasterize", "params": params}));
+                run_or_report(app, "ui.paramDialog", json!({"command": id, "label": "Rasterize","params": params}));
             }
             Err(e) => app.status(e.to_string()),
         }
@@ -619,7 +610,7 @@ fn open_object_dialog(app: &mut VectorcraftApp, id: &str, p: &Value) -> bool {
     if id == "object.textWrap.options" && p.as_object().is_none_or(|o| o.is_empty()) {
         match app.session.execute(id, &json!({})) {
             Ok(fields) => {
-                let _ = app.run("ui.paramDialog", json!({"command": id, "label": "Text Wrap Options", "params": fields}));
+                run_or_report(app, "ui.paramDialog", json!({"command": id, "label": "Text Wrap Options","params": fields}));
             }
             Err(e) => app.status(e.to_string()),
         }
@@ -675,69 +666,6 @@ mod tests {
         invoke(&mut app, "object.repeat.options", json!({}));
 
         assert!(app.ui.status.contains("no window"), "{}", app.ui.status);
-    }
-
-    /// When Repeat Options cannot open after a successful make, the repeat stays and the status bar reports the error.
-    #[test]
-    fn repeat_make_keeps_the_repeat_when_options_have_no_window() {
-        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
-        app.run("file.new", json!({})).unwrap();
-        app.run("prefs.set", json!({"key": "repeatOptionsOnMake", "value": true})).unwrap();
-        let rect = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
-        app.run("select.set", json!({"ids": [rect["id"]]})).unwrap();
-
-        crate::menus::invoke(&mut app, "object.repeat.grid", json!({}));
-
-        let targets = vectorcraft_engine::cmd::selected_repeats(&app.session);
-        assert_eq!(targets.len(), 1);
-        let node = app.session.active().unwrap().doc.node(targets[0]).unwrap();
-        assert!(matches!(&node.kind, vectorcraft_doc::NodeKind::Repeat(spec) if matches!(&spec.kind, vectorcraft_doc::RepeatKind::Grid { .. })));
-        assert!(app.ui.status.contains("no window"), "{}", app.ui.status);
-        assert!(app.command_dialog.label().is_none());
-    }
-
-    /// Repeat commands with params make the repeat without opening options, even with the preference on.
-    #[test]
-    fn repeat_make_with_params_skips_options() {
-        for (command, field, value, params) in [
-            ("object.repeat.grid", "cols", json!(4), json!({"cols": 4})),
-            ("object.repeat.radial", "instances", json!(5), json!({"instances": 5})),
-            ("object.repeat.mirror", "angle", json!(30.0), json!({"angle": 30})),
-        ] {
-            let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default()));
-            app.run("file.new", json!({})).unwrap();
-            app.run("prefs.set", json!({"key": "repeatOptionsOnMake", "value": true})).unwrap();
-            let rect = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
-            app.run("select.set", json!({"ids": [rect["id"]]})).unwrap();
-
-            crate::menus::invoke(&mut app, command, params);
-
-            assert!(app.command_dialog.label().is_none(), "{command}");
-            let (targets, fields) = crate::panels::pattern_options::repeat_fields(&app).unwrap();
-            assert_eq!(targets.len(), 1);
-            assert_eq!(fields[field], value, "{command}");
-        }
-    }
-
-    #[test]
-    fn nest_repeat_menu_wraps_the_existing_repeat_and_opens_options() {
-        let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default()));
-        app.run("file.new", json!({})).unwrap();
-        let rect = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
-        app.run("select.set", json!({"ids": [rect["id"]]})).unwrap();
-        let nest = json!({"nest": true});
-        assert_eq!(crate::menus::shown_state(&app, "object.repeat.grid", &nest).map(|s| s.0), Some(false));
-        let radial = app.run("object.repeat.radial", json!({"instances": 3})).unwrap();
-        assert_eq!(crate::menus::shown_state(&app, "object.repeat.grid", &nest).map(|s| s.0), Some(true));
-        app.run("prefs.set", json!({"key": "repeatOptionsOnMake", "value": true})).unwrap();
-        crate::menus::invoke(&mut app, "object.repeat.grid", nest);
-        assert_eq!(app.command_dialog.label(), Some("Repeat Options"));
-        let targets = vectorcraft_engine::cmd::selected_repeats(&app.session);
-        assert_eq!(targets.len(), 1);
-        let node = app.session.active().unwrap().doc.node(targets[0]).unwrap();
-        let vectorcraft_doc::NodeKind::Repeat(spec) = &node.kind else { panic!("the outer repeat is live") };
-        assert!(matches!(spec.kind, vectorcraft_doc::RepeatKind::Grid { .. }));
-        assert_eq!(spec.source[0].id.0, radial["id"].as_u64().unwrap());
     }
 
     #[test]

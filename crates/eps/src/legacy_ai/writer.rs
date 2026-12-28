@@ -12,12 +12,13 @@ use super::{
 };
 use super::{
     CONIC, CONIC_WEDGES, DEEP_ART, DEEP_DISTORTED, DIAMOND, GRAPHS, HUE_STOPS, IMAGE_INK, MIDPOINTS, MIXES_PAST_LIMIT, OMITTED_SYMBOL,
-    PERCEPTUAL_STOPS, SERIES_PAINT, SPREAD, SPREAD_CAPPED, STOP_MIXES, TYPE_STROKES,
+    PERCEPTUAL_STOPS, SERIES_PAINT, SERIES_PATTERNS, SPREAD, SPREAD_CAPPED, STOP_MIXES, TYPE_STROKES,
 };
 use crate::gradient_key::gradient_key;
 use crate::gradient_midpoints::{rounds_midpoints, written_midpoints};
-use crate::scene::{PATTERN_TILES, colorized_coverage};
+use crate::scene::{PATTERN_TILES, colorized_coverage, joined_page_pieces};
 use vectorcraft_doc::PatternDef;
+use vectorcraft_doc::open_fills::fills_only_closed;
 use vectorcraft_effects::{DashPen, TILES_TOO_DETAILED, TileWork, TileWriter, TypePieces, TypeStrokes, type_as_outlines};
 
 #[cfg(test)]
@@ -41,6 +42,11 @@ fn same_gradient(a: &Gradient, b: &Gradient) -> bool {
     #[cfg(test)]
     GRADIENT_COMPARISONS.with(|c| c.set(c.get() + 1));
     a == b
+}
+
+/// Whether `n` is a symbol instance, a live object or a distorted image, which is written as its art.
+fn written_as_art(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::SymbolInstance { .. }) || vectorcraft_doc::live::is_live(n) || n.is_distorted_image()
 }
 
 /// Whether `n` has opacity, a blending mode or an enabled opacity mask of its own.
@@ -130,7 +136,7 @@ pub(super) struct Writer<'a> {
     /// The lock state the last `A` set.
     locked: bool,
     /// Symbols and live objects being written inside one another.
-    nest: u32,
+    pub(super) nest: u32,
     /// Pattern tiles being written inside one another ([`Self::tiles`]).
     pattern_depth: u32,
     /// What to do with hidden objects.
@@ -174,9 +180,12 @@ pub(super) struct Writer<'a> {
     in_graph: bool,
     /// The document's graph designs, and the definitions of those graphs use, by name.
     designs: crate::ai_graph::Designs<'a>,
-    /// Whether graphs drawn with graph designs keep their records; off, they are written as their art.
+    /// Whether graphs drawn with graph designs or series patterns keep their records; off, they are written as their art.
     pub(super) designs_live: bool,
+    /// The pattern definitions of the setup, by name: those designs and the patterns of [`Self::series_patterns`].
     pub(super) design_definitions: std::collections::BTreeMap<String, String>,
+    /// The pattern paints of the graph being written with its records, whose patterns [`Self::design_definitions`] has.
+    series_patterns: Vec<Paint>,
     /// The names of [`Self::gradients`].
     gradient_names: Numbered,
     /// The names spot colors are written with ([`Self::spot`]).
@@ -192,6 +201,10 @@ pub(super) struct Writer<'a> {
     pub(super) tile_work: TileWork,
     /// The gradients whose stops mix a spot ink with process inks, in process colors.
     mixed_ink_ramps: ai_ops::MixedInkRamps,
+    /// The brushes that strokes draw with, those of placed files included, once one asks for them.
+    brushes: vectorcraft_brush::BrushLookup,
+    /// How many more objects and path points of brush art the file may hold.
+    pub(super) brush_room: usize,
 }
 
 impl<'a> Writer<'a> {
@@ -229,6 +242,7 @@ impl<'a> Writer<'a> {
             designs: crate::ai_graph::Designs::new(doc),
             designs_live: true,
             design_definitions: std::collections::BTreeMap::new(),
+            series_patterns: vec![],
             gradient_names: Numbered::default(),
             spot_written: Numbered::default(),
             spot_set: std::collections::HashSet::new(),
@@ -236,6 +250,8 @@ impl<'a> Writer<'a> {
             gradient_index: std::collections::HashMap::new(),
             tile_work: TileWork::default(),
             mixed_ink_ramps: ai_ops::MixedInkRamps::default(),
+            brushes: vectorcraft_brush::BrushLookup::default(),
+            brush_room: vectorcraft_doc::pattern::MAX_TILE_WORK,
         }
     }
 
@@ -396,7 +412,7 @@ impl<'a> Writer<'a> {
         if clip {
             self.clip_group(children, locked);
         } else {
-            for c in children {
+            for c in joined_page_pieces(children).iter() {
                 self.node(c, locked);
             }
         }
@@ -575,7 +591,7 @@ impl<'a> Writer<'a> {
         }
     }
 
-    /// The records of graph `n`, with the definitions of the graph designs it uses made
+    /// The records of graph `n`, with the definitions of the graph designs and series patterns it uses made
     /// ([`crate::ai_graph::definition`]). `None` when it is written as its art.
     fn graph_records(&mut self, n: &Node) -> Option<crate::ai_graph::Records> {
         // These files don't say that the document is in CMYK.
@@ -596,37 +612,47 @@ impl<'a> Writer<'a> {
         });
         records.paint_series(|p, stroke| {
             let body = std::mem::take(&mut self.body);
-            self.color(p, stroke);
+            self.series_color(p, stroke);
             std::mem::replace(&mut self.body, body)
         });
-        let Some(made) = self.design_texts(&records.designs) else {
+        let Some(made) = self.design_texts(&records) else {
             self.designs.give_back(&records);
             return None;
         };
         self.design_definitions.extend(made);
+        if !records.patterns.is_empty() {
+            self.warn(SERIES_PATTERNS);
+        }
         if records.paint_left_out {
             self.warn(SERIES_PAINT);
+        }
+        if records.gradient_anchoring_changes {
+            self.warn(crate::ai_graph::SERIES_GRADIENT_ANCHORING);
         }
         Some(records)
     }
 
-    /// The definitions of the graph designs `names` that have none yet, each with its name; `None` when
-    /// one can't be made or would be past the count the reader reads, or designs are off
+    /// The definitions of the graph designs and series patterns of `records` that have none yet, by name;
+    /// `None` when one can't be made or would be past the count the reader reads, or they are off
     /// ([`Self::designs_live`]).
-    fn design_texts(&mut self, names: &[String]) -> Option<Vec<(String, String)>> {
-        (names.is_empty() || self.designs_live).then_some(())?;
-        let mut made = vec![];
-        for name in names {
-            if self.design_definitions.contains_key(name) {
+    fn design_texts(&mut self, records: &crate::ai_graph::Records) -> Option<std::collections::BTreeMap<String, String>> {
+        let patterns = records.patterns.iter().filter_map(|p| match p {
+            Paint::Pattern { pattern, .. } => Some((pattern, true)),
+            _ => None,
+        });
+        let mut made = std::collections::BTreeMap::new();
+        for (name, pattern) in records.designs.iter().map(|name| (name, false)).chain(patterns) {
+            self.designs_live.then_some(())?;
+            if self.design_definitions.contains_key(name) || made.contains_key(name) {
                 continue;
             }
-            let art = self.designs.art(name)?;
+            let art = if pattern { self.designs.pattern(name) } else { self.designs.art(name) }?;
             let text = crate::ai_graph::definition(name, &art, false, |p, stroke| {
                 let body = std::mem::take(&mut self.body);
                 self.color(p, stroke);
                 std::mem::replace(&mut self.body, body)
             })?;
-            made.push((name.clone(), text));
+            made.insert(name.clone(), text);
             // The reader reads no pattern definition past its limit.
             (self.design_definitions.len() + made.len() <= crate::import::MAX_PATTERNS).then_some(())?;
         }
@@ -640,6 +666,7 @@ impl<'a> Writer<'a> {
         self.body.push_str(&records.head);
         self.line("u");
         self.in_graph = true;
+        self.series_patterns.clone_from(&records.patterns);
         for c in children {
             self.node(c, locked);
             if let Some(tag) = records.tags.get(&c.id) {
@@ -647,6 +674,7 @@ impl<'a> Writer<'a> {
             }
         }
         self.in_graph = false;
+        self.series_patterns.clear();
         self.lock(locked);
         self.line("U");
         self.line(crate::ai_graph::END);
@@ -725,11 +753,14 @@ impl<'a> Writer<'a> {
                 self.warn(TRANSPARENCY);
             }
         }
+        if items.iter().any(|i| fills_only_closed(i)) {
+            return self.shape_in_parts(path, rule, &items);
+        }
         match items.as_slice() {
             [] => self.path_object(path, rule, None, None),
-            [AppearanceItem::Fill(f)] if direct_fill(&f.paint) => self.path_object(path, rule, Some(f), None),
+            [AppearanceItem::Fill(f)] if self.direct_fill(&f.paint) => self.path_object(path, rule, Some(f), None),
             [AppearanceItem::Stroke(s)] if self.direct_stroke(s) => self.path_object(path, rule, None, Some(s)),
-            [AppearanceItem::Fill(f), AppearanceItem::Stroke(s)] if direct_fill(&f.paint) && self.direct_stroke(s) => {
+            [AppearanceItem::Fill(f), AppearanceItem::Stroke(s)] if self.direct_fill(&f.paint) && self.direct_stroke(s) => {
                 self.path_object(path, rule, Some(f), Some(s))
             }
             [one] => self.item(path, rule, one),
@@ -743,10 +774,40 @@ impl<'a> Writer<'a> {
         }
     }
 
-    /// Can stroke `s` be written as the stroke of a path object ([`direct_stroke`]) here? Not in a
-    /// tile that is stretched or slanted, which no line of one width draws.
+    /// Can `p` paint a path object's fill ([`direct_fill`]) here: also a pattern of the graph being written?
+    fn direct_fill(&self, p: &Paint) -> bool {
+        direct_fill(p) || self.series_patterns.contains(p)
+    }
+
+    /// The fills and strokes `items` of a path with open and closed subpaths, each as an object of its
+    /// own: a fill that paints only the closed ones ([`fills_only_closed`]) on those alone. The open
+    /// ones are a path that nothing paints where no other fill or stroke has them.
+    fn shape_in_parts(&mut self, path: &PathData, rule: FillRule, items: &[&AppearanceItem]) {
+        let (closed, open): (Vec<SubPath>, Vec<SubPath>) = path.subpaths.iter().cloned().partition(|sp| sp.closed);
+        let closed = PathData::new(closed);
+        self.line("u");
+        if !open.is_empty() && items.iter().all(|i| fills_only_closed(i)) {
+            self.path_object(&PathData::new(open), rule, None, None);
+        }
+        for i in items {
+            // A fill can hold the subpaths it paints, as the effects of the object made them.
+            let held = match i {
+                AppearanceItem::Fill(f) => f.part.as_ref().map(|p| &p.path),
+                AppearanceItem::Stroke(_) => None,
+            };
+            let painted = if fills_only_closed(i) { held.unwrap_or(&closed) } else { path };
+            if !painted.is_empty() {
+                self.item(painted, rule, i);
+            }
+        }
+        self.line("U");
+    }
+
+    /// Can stroke `s` be written as the stroke of a path object ([`direct_stroke`]) here: also in a pattern of the
+    /// graph being written? Not in a tile that is stretched or slanted, which no line of one width draws.
     fn direct_stroke(&self, s: &StrokeLayer) -> bool {
-        direct_stroke(s) && stroke::placed_width_scale(self.to_art).is_some()
+        let patterned = || ai_ops::plain_stroke(s) && self.series_patterns.contains(&s.paint);
+        (direct_stroke(s) || patterned()) && stroke::placed_width_scale(self.to_art).is_some()
     }
 
     /// The type path's own fill and stroke as text object `t`'s ([`type_path_inline`]) here:
@@ -755,11 +816,90 @@ impl<'a> Writer<'a> {
         type_path_inline(t).filter(|(_, s)| s.is_none_or(|s| self.direct_stroke(s)))
     }
 
-    /// One fill or stroke of a path as an object of its own.
+    /// Stroke `s` of `path` as a group of the art its brush draws. False, with nothing written, when
+    /// its library has no such brush, inside too many symbols and live objects for all of the art, and when
+    /// the art has more than the file has room for ([`Self::brush_room`]). The symbols and live objects in it
+    /// count as the art they are written as.
+    fn brush_art(&mut self, path: &PathData, s: &StrokeLayer) -> bool {
+        if self.brush_room == 0 || s.brush.is_none() || self.nest >= MAX_NEST {
+            return false;
+        }
+        let Some((brush, s)) = self.brushes.resolved_stroke(self.doc, s) else { return false };
+        // The budget includes one extra unit so the writer detects when the art exceeds the limit.
+        let mut left = self.brush_room.saturating_add(1);
+        let mut pieces = vectorcraft_brush::stroke_pieces_within(self.doc, &brush, &path.to_bezpath(), &s, &mut left);
+        // Brushes with their own art count pieces as they generate them.
+        if !brush.has_art() {
+            for piece in &pieces {
+                piece.walk(&mut |n| {
+                    let points: usize = n.path_data().map_or(0, |path| path.subpaths.iter().map(|sub| sub.anchors.len()).sum());
+                    left = left.saturating_sub(points.saturating_add(1));
+                });
+            }
+        }
+        if left == 0 {
+            return false;
+        }
+        if s.overprint && s.blend == BlendMode::Normal {
+            pieces.iter_mut().for_each(vectorcraft_brush::mark_brush_overprints);
+        }
+        let pieces: Vec<Arc<Node>> = pieces.into_iter().map(Arc::new).collect();
+        let Some(room) = self.room_after_expanding(&pieces, left - 1) else { return false };
+        self.brush_room = room;
+        self.nest += 1;
+        self.group(&pieces, false, self.locked);
+        self.nest -= 1;
+        true
+    }
+
+    /// What [`Self::brush_room`] is once a stroke's `pieces` are written, with `left` after the pieces as
+    /// they are: less where they hold symbols or live objects, which are written as their art. `None` when
+    /// that art has more than there is room for, or when some of it would be left out for being too deep.
+    fn room_after_expanding(&self, pieces: &[Arc<Node>], left: usize) -> Option<usize> {
+        let mut expands = false;
+        pieces.iter().for_each(|piece| piece.walk(&mut |n| expands |= written_as_art(n)));
+        if !expands {
+            return Some(left);
+        }
+        let mut seen = std::collections::HashSet::new();
+        if !pieces.iter().all(|piece| self.nests_whole(piece, (self.nest + 1, false), &mut seen)) {
+            return None;
+        }
+        // One tile of the pieces has the size of their art.
+        let def = PatternDef::new("Brush art", pieces.to_vec());
+        let mut work = TileWork::with_limit(self.brush_room);
+        self.reserve_tiles(&mut work, &def, self.to_art, 1).then(|| work.left().min(left))
+    }
+
+    /// Whether all of the art that [`Self::node`] writes of `n`, inside `nest` symbols and live objects, is
+    /// within [`MAX_NEST`]. In a live object (`live`), the live objects are written with it, no deeper.
+    /// `seen` holds the symbols looked at, by name, each with how deep its art is.
+    fn nests_whole<'d>(&'d self, n: &'d Node, (nest, live): (u32, bool), seen: &mut std::collections::HashSet<(&'d str, u32)>) -> bool {
+        if n.opacity.is_nan() || n.opacity <= 0.0 {
+            return true;
+        }
+        let instance = if let NodeKind::SymbolInstance { symbol, .. } = &n.kind { Some(symbol) } else { None };
+        let expands = instance.is_some() || (!live && written_as_art(n));
+        if expands && nest >= MAX_NEST {
+            return false;
+        }
+        let inside = nest + u32::from(expands);
+        if let Some(symbol) = instance {
+            let Some(sym) = self.doc.symbols.iter().find(|s| &s.name == symbol) else { return true };
+            // Art seen at this depth already was within the limit, or the search would have ended.
+            return !seen.insert((sym.name.as_str(), inside)) || self.nests_whole(&sym.art, (inside, false), seen);
+        }
+        let hidden = self.in_hidden || !matches!(self.hidden, HiddenObjects::Omit);
+        n.children().into_iter().flatten().filter(|c| hidden || c.visible).all(|c| self.nests_whole(c, (inside, live || expands), seen))
+    }
+
+    /// One fill or stroke of a path as an object of its own, a brushed stroke as its brush's art
+    /// ([`Self::brush_art`]).
     fn item(&mut self, path: &PathData, rule: FillRule, item: &AppearanceItem) {
         match item {
             AppearanceItem::Fill(f) => self.fill_object(path, rule, f),
             AppearanceItem::Stroke(s) if self.direct_stroke(s) => self.path_object(path, rule, None, Some(s)),
+            AppearanceItem::Stroke(s) if self.brush_art(path, s) => {}
             AppearanceItem::Stroke(s) => {
                 self.warn(STROKES);
                 let outline = stroke::outline_region_placed(path, rule, s, self.to_art);
@@ -773,7 +913,7 @@ impl<'a> Writer<'a> {
     /// found fills the path gray, and one that needs more tiles than a fill places, or whose tiles the
     /// file has no room for ([`Self::tiles_fit`]), fills it with one paint of its art.
     fn fill_object(&mut self, path: &PathData, rule: FillRule, f: &FillLayer) {
-        if direct_fill(&f.paint) {
+        if self.direct_fill(&f.paint) {
             return self.path_object(path, rule, Some(f), None);
         }
         if let Paint::Gradient(g) = &f.paint
@@ -817,8 +957,7 @@ impl<'a> Writer<'a> {
             (!self.tiles_fit(def, *xf, offsets.len())).then_some(TILES_TOO_DETAILED)
         };
         if let Some(warning) = flat {
-            let brushes = vectorcraft_brush::BrushLookup::default();
-            let found = def.stand_in_paint(false, &|st| brushes.stroke(doc, st).is_some());
+            let found = def.stand_in_paint(false, &|st| self.brushes.stroke(doc, st).is_some());
             let vectorcraft_doc::StandIn { paint, overprint, blend, opacity } =
                 found.unwrap_or_else(|| vectorcraft_doc::StandIn::plain(Paint::solid(Color::gray(0.5))));
             if !paint.is_none() {
@@ -849,13 +988,21 @@ impl<'a> Writer<'a> {
     }
 
     /// Whether the file has room for `count` tiles of `def`, placed by `paint_xf`
-    /// ([`TileWork::reserve_typed`]). A brushed stroke is written as its outline, so it has no pieces
-    /// to count, and so is every stroke in a tile that is stretched or slanted
-    /// ([`Self::direct_stroke`]) and one whose dashes a file can't list ([`ai_ops::dash_fits`]). So is
-    /// type that a text object can't hold ([`Self::text`]), with its characters' strokes made for the
-    /// size they are drawn at ([`Self::run_art`]).
+    /// ([`TileWork::reserve_typed`]). A brushed stroke counts as its pieces ([`Self::brush_art`]).
+    /// Every other stroke in a tile that is stretched or slanted ([`Self::direct_stroke`]) is written as
+    /// its outline, and so is one whose dashes a file can't list ([`ai_ops::dash_fits`]). So is type
+    /// that a text object can't hold ([`Self::text`]), with its characters' strokes made for the size
+    /// they are drawn at ([`Self::run_art`]).
     fn tiles_fit(&mut self, def: &PatternDef, paint_xf: Affine, count: usize) -> bool {
-        let placed = self.to_art * paint_xf;
+        let mut work = std::mem::take(&mut self.tile_work);
+        let fits = self.reserve_tiles(&mut work, def, self.to_art * paint_xf, count);
+        self.tile_work = work;
+        fits
+    }
+
+    /// Whether `work` has room for `count` tiles of `def` drawn under `placed` ([`Self::tiles_fit`]), which
+    /// are then taken off it.
+    fn reserve_tiles(&self, work: &mut TileWork, def: &PatternDef, placed: Affine, count: usize) -> bool {
         let writer = TileWriter {
             guides: true,
             stroke_outlines: stroke::placed_width_scale(placed).is_none(),
@@ -869,7 +1016,12 @@ impl<'a> Writer<'a> {
         }
         .drawn_under(placed);
         let doc = self.doc;
-        self.tile_work.reserve_typed(doc, def, count, writer, &mut |_, _, _| None, &mut |n, t| {
+        let brushes = &self.brushes;
+        let mut brush_art = |path: Option<&BezPath>, st: &StrokeLayer, left: &mut usize| {
+            let ((brush, st), path) = (brushes.resolved_stroke(doc, st)?, path?);
+            Some(vectorcraft_brush::stroke_pieces_within(doc, &brush, path, &st, left))
+        };
+        work.reserve_typed(doc, def, count, writer, &mut brush_art, &mut |n, t| {
             if writable(doc, t) { n.type_path_shape().map(TypePieces::from) } else { type_as_outlines(n, t, writer.type_strokes) }
         })
     }
@@ -959,8 +1111,9 @@ impl<'a> Writer<'a> {
         self.line("Q");
     }
 
-    /// A path object painted with `fill` (a colour or a linear or radial gradient) and `stroke`
-    /// (a plain line of a colour) over it; several subpaths make a compound path.
+    /// A path object painted with `fill` (a colour, a linear or radial gradient or a pattern of the
+    /// graph being written) and `stroke` (a plain line of a colour or such a pattern) over it; several
+    /// subpaths make a compound path.
     fn path_object(&mut self, path: &PathData, rule: FillRule, fill: Option<&FillLayer>, stroke: Option<&StrokeLayer>) {
         let subpaths: Vec<&SubPath> = path.subpaths.iter().filter(|sp| !sp.anchors.is_empty()).collect();
         if subpaths.is_empty() {
@@ -976,11 +1129,11 @@ impl<'a> Writer<'a> {
                 Paint::Gradient(g) => g.gradient.stops.first().map_or(Paint::None, |s| Paint::solid(s.color)),
                 p => p.clone(),
             };
-            self.color(&paint, false);
+            self.series_color(&paint, false);
             self.line(if f.overprint { "1 O" } else { "0 O" });
         }
         if let Some(s) = stroke {
-            self.color(&s.paint, true);
+            self.series_color(&s.paint, true);
             self.line(if s.overprint { "1 R" } else { "0 R" });
             self.placed_line_style(s);
         }
@@ -1070,6 +1223,21 @@ impl<'a> Writer<'a> {
             Color::Rgb { r, g, b } => Ink::Rgb(self.cms.to_cmyk(&ai_ops::as_written(*color), intent).map(unit), [r, g, b].map(unit)),
             Color::Lab { .. } => Ink::Rgb(self.cms.to_cmyk(color, intent).map(unit), ai_ops::rgb_values(*color)),
         }
+    }
+
+    /// Set the fill (or with `stroke`, the stroke) to `p`: a solid paint ([`Self::color`]), or a pattern the file
+    /// defines ([`ai_ops::pattern_paint`]) after a color of it, which a PostScript device paints with.
+    fn series_color(&mut self, p: &Paint, stroke: bool) {
+        let doc = self.doc;
+        let defined = match p {
+            Paint::Pattern { pattern, xf } => doc.pattern(pattern).map(|def| (pattern, *xf, def)),
+            _ => None,
+        };
+        let Some((name, xf, def)) = defined else { return self.color(p, stroke) };
+        let stand_in = def.stand_in_paint(false, &|_| false).map(|found| found.paint);
+        self.color(&stand_in.filter(|p| matches!(p, Paint::Solid { .. })).unwrap_or(Paint::solid(Color::gray(0.5))), stroke);
+        let placed = self.to_art * crate::ai_graph::pattern_placement(def, xf);
+        self.body.push_str(&ai_ops::pattern_paint(name, placed, stroke));
     }
 
     /// Set the fill (or with `stroke`, the stroke) colour to solid paint `p`.
@@ -1645,9 +1813,10 @@ impl<'a> Writer<'a> {
         let ruby = vectorcraft_text::ByRun::new(&layout.ruby, t.runs.len(), |g| g.run);
         let bars = vectorcraft_text::ByRun::new(&bars, t.runs.len(), |(run, _)| *run);
         for (i, run) in t.runs.iter().enumerate() {
-            let mut bp = BezPath::new();
+            let stroked = run.style.has_stroke();
+            let mut outlined = vectorcraft_effects::TypePaths::default();
             for (_, g) in glyphs.of(i) {
-                bp.extend(g.outline.iter());
+                outlined.push(&g.outline, stroked);
                 // Colour bitmap glyphs (emoji): their images, which the run's paint doesn't paint.
                 if let Some((image, to_text)) = g.placed_image() {
                     self.image(Some(&image.blob), false, image.width, image.height, t.xf * to_text, None);
@@ -1659,16 +1828,21 @@ impl<'a> Writer<'a> {
             }
             // Ruby (furigana) glyphs in their base text's run's paint, and the run's underline and
             // strikethrough bars, as the canvas draws them.
-            for (_, g) in ruby.of(i) {
-                bp.extend(g.outline.iter());
+            for outline in ruby.of(i).map(|(_, g)| &g.outline).chain(bars.of(i).map(|(_, (_, bar))| bar)) {
+                outlined.push(outline, stroked);
             }
-            for (_, (_, bar)) in bars.of(i) {
-                bp.extend(bar.iter());
-            }
-            if bp.elements().is_empty() {
+            if outlined.is_empty() {
                 continue;
             }
-            self.run_art(PathData::from_bezpath(&bp), &run.style, layout.bounds, t.xf);
+            // One path holds the run's fill and stroke, unless the fill covers another area on it.
+            if run.style.fill.is_none() || outlined.fills_alike() {
+                self.run_art(PathData::from_bezpath(outlined.stroke()), &run.style, layout.bounds, t.xf);
+            } else {
+                let fill = CharStyle { stroke: Paint::None, ..run.style.clone() };
+                self.run_art(PathData::from_bezpath(outlined.fill()), &fill, layout.bounds, t.xf);
+                let stroke = CharStyle { fill: Paint::None, ..run.style.clone() };
+                self.run_art(PathData::from_bezpath(outlined.stroke()), &stroke, layout.bounds, t.xf);
+            }
         }
         self.line("U");
     }

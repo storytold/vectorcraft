@@ -9,6 +9,7 @@ use vectorcraft_color::{Color, cms};
 
 use crate::ImageBlob;
 use crate::cmyk::{Inks, TooLarge, extra_samples_tiff_inks};
+use crate::raster_limit::raster_allowance;
 
 /// The ink bytes of `c` when it is a CMYK color, each amount 0 to 1 rounded to 0 to 255; `None`
 /// for other colors.
@@ -34,11 +35,6 @@ fn all_ink_bytes(inputs: impl Iterator<Item = Color>) -> Option<Vec<u8>> {
     }
     Some(bytes)
 }
-
-/// The most memory the decoded RGBA pixels of one image may take: the allowance the importers
-/// and the renderer decode within (a 60 in sheet at 300 ppi is ~475 MB). The web app has 4 GB to
-/// address and aborts when an allocation fails, so it keeps the decoder's own 512 MB.
-pub const MAX_RASTER_ALLOC: u64 = if cfg!(target_arch = "wasm32") { 512 << 20 } else { 2 << 30 };
 
 /// A box of an image to sample, in 0 to 1 units of its width and height (`None`: all of it), the
 /// pixels to sample from it at most, and the pixel centres to take ([`ImageBlob::sample_pixels`]).
@@ -145,10 +141,11 @@ impl ImageBlob {
         })
     }
 
-    /// Whether the header gives a decoded size past [`MAX_RASTER_ALLOC`], without reading the pixels.
+    /// Whether the header gives a decoded size past [`crate::drawn_allowance`], without reading the pixels.
     pub fn exceeds_decode_limit(&self) -> bool {
-        craft_image_codecs::detect(&self.bytes)
-            .is_some_and(|format| crate::decode::exceeds_decode_limit(&self.bytes, format, MAX_RASTER_ALLOC).is_ok_and(|over| over))
+        craft_image_codecs::detect(&self.bytes).is_some_and(|format| {
+            crate::decode::exceeds_decode_limit(&self.bytes, format, crate::drawn_allowance(&self.bytes)).is_ok_and(|over| over)
+        })
     }
 
     /// A key derived from the bytes (FNV-1a), the same for identical images.
@@ -162,7 +159,7 @@ impl ImageBlob {
     /// embeds ([`srgb_rgba_within`]), since the new image carries no profile. `None` when the image
     /// can't be decoded or no pixel changed.
     pub fn map_rgb(&self, mut f: impl FnMut([u8; 3]) -> [u8; 3]) -> Option<ImageBlob> {
-        let mut img = srgb_rgba_within(&self.bytes, MAX_RASTER_ALLOC)?;
+        let mut img = srgb_rgba_within(&self.bytes, raster_allowance(&self.bytes))?;
         let mut memo: HashMap<[u8; 3], [u8; 3]> = HashMap::new();
         let mut changed = false;
         for px in img.pixels_mut().filter(|p| p.0[3] > 0) {
@@ -256,7 +253,7 @@ impl ImageBlob {
         // The new image carries no profile, so the colors are read as they are drawn. `f` gets
         // each one in the working RGB space, where `Color::Rgb` values live. `None`: `f` gave the
         // color back as it got it, and the pixel keeps its bytes.
-        let img = srgb_within(&self.bytes, MAX_RASTER_ALLOC)?;
+        let img = srgb_within(&self.bytes, raster_allowance(&self.bytes))?;
         // An image that is only converted is opaque at the depth its file holds, where a 16-bit
         // alpha just below the largest counts. A new 8-bit RGB copy would lose such an alpha too,
         // so it doesn't keep a recolored image from its inks.
@@ -353,14 +350,14 @@ impl ImageBlob {
     /// image's width and height from the top left; clipped to the image; `None`: the whole image),
     /// as straight RGBA. Only pixels whose centres the pick's function takes (in the same 0 to 1
     /// units) are given, and the function is called once for each pixel sampled. The image is
-    /// decoded once for all the picks. `None` when it can't be decoded within [`MAX_RASTER_ALLOC`].
+    /// decoded once for all the picks. `None` when it can't be decoded within [`raster_allowance`].
     pub fn sample_pixels(&self, picks: &[PixelPick<'_>]) -> Option<Vec<Vec<[u8; 4]>>> {
         self.sample_pixels_with_profile(picks).map(|(pixels, _, _)| pixels)
     }
 
     /// Sample raw RGBA8 pixels and return their source profile and model from the same decode.
     pub fn sample_pixels_with_profile(&self, picks: &[PixelPick<'_>]) -> Option<ProfiledSamples<Vec<Vec<[u8; 4]>>>> {
-        let (image, profile) = crate::decode::decode_within(&self.bytes, MAX_RASTER_ALLOC).ok()??;
+        let (image, profile) = crate::decode::decode_within(&self.bytes, raster_allowance(&self.bytes)).ok()??;
         let model = if image.color().has_color() { ProfileKind::Rgb } else { ProfileKind::Gray };
         let img = image.into_rgba8();
         let (w, h) = img.dimensions();
@@ -463,8 +460,7 @@ impl ImageBlob {
             return gray(false, false);
         }
         use image::{ExtendedColorType as E, ImageDecoder as _};
-        let reader = image::ImageReader::new(crate::cmyk::shown_image(&self.bytes)?).with_guessed_format().ok()?;
-        match reader.into_decoder().ok()?.original_color_type() {
+        match crate::cmyk::image_reader(&self.bytes)?.into_decoder().ok()?.original_color_type() {
             E::L1 => gray(true, false),
             E::La1 => gray(true, true),
             E::L2 | E::L4 | E::L8 | E::L16 => gray(false, false),
@@ -476,9 +472,9 @@ impl ImageBlob {
     /// How much of a colorize paint each pixel shows, row by row from the top: how dark the pixel
     /// is (255 less its Rec. 709 luma) scaled by its alpha, so white and transparent pixels are 0.
     /// Returns the width, the height and one byte a pixel; `None` when the image can't be decoded
-    /// within [`MAX_RASTER_ALLOC`].
+    /// within [`raster_allowance`].
     pub fn coverage(&self) -> Option<(u32, u32, Vec<u8>)> {
-        let img = rgba_within(&self.bytes, MAX_RASTER_ALLOC)?;
+        let img = rgba_within(&self.bytes, raster_allowance(&self.bytes))?;
         let (w, h) = img.dimensions();
         let cover = img
             .pixels()
@@ -495,9 +491,9 @@ impl ImageBlob {
     /// ([`crate::NodeExtras::colorize_opaque`]): how dark each pixel is (255 less its Rec. 709
     /// luma), and its alpha, row by row from the top. Returns the width, the height, the darkness
     /// and the alpha, one byte a pixel each; the alpha is `None` when every pixel is opaque. `None`
-    /// when the image can't be decoded within [`MAX_RASTER_ALLOC`].
+    /// when the image can't be decoded within [`raster_allowance`].
     pub fn darkness_and_alpha(&self) -> Option<DarknessAndAlpha> {
-        let img = rgba_within(&self.bytes, MAX_RASTER_ALLOC)?;
+        let img = rgba_within(&self.bytes, raster_allowance(&self.bytes))?;
         let (w, h) = img.dimensions();
         let dark = img
             .pixels()
@@ -513,9 +509,9 @@ impl ImageBlob {
 
     /// The pixels as straight RGBA in sRGB, converted from the gray or RGB profile the file embeds
     /// ([`srgb_rgba_within`]), row by row from the top, with the width and the height; `None` when
-    /// the image can't be decoded within [`MAX_RASTER_ALLOC`].
+    /// the image can't be decoded within [`raster_allowance`].
     pub fn rgba(&self) -> Option<(u32, u32, Vec<u8>)> {
-        let img = srgb_rgba_within(&self.bytes, MAX_RASTER_ALLOC)?;
+        let img = srgb_rgba_within(&self.bytes, raster_allowance(&self.bytes))?;
         let (w, h) = img.dimensions();
         Some((w, h, img.into_raw()))
     }
@@ -523,7 +519,7 @@ impl ImageBlob {
     /// The width and height in pixels the image's file says it has; `None` for data that isn't an
     /// image the decoder reads. Reads only its header.
     pub fn pixel_size(&self) -> Option<(u32, u32)> {
-        image::ImageReader::new(crate::cmyk::shown_image(&self.bytes)?).with_guessed_format().ok()?.into_dimensions().ok()
+        crate::cmyk::image_reader(&self.bytes)?.into_dimensions().ok()
     }
 
     /// Whether the image's file is a PNG that stores palette indices (an indexed-color image).
@@ -608,7 +604,7 @@ impl ImageBlob {
         if rows == 0 || cols == 0 {
             return None;
         }
-        let (image, profile) = crate::decode::decode_within(&self.bytes, MAX_RASTER_ALLOC).ok()??;
+        let (image, profile) = crate::decode::decode_within(&self.bytes, raster_allowance(&self.bytes)).ok()??;
         let model = match image.color() {
             image::ColorType::L8 | image::ColorType::La8 | image::ColorType::L16 | image::ColorType::La16 => ProfileKind::Gray,
             _ => ProfileKind::Rgb,
@@ -616,10 +612,16 @@ impl ImageBlob {
         Some((profiled_grid(image, rows, cols)?, profile, model))
     }
 
+    /// Whether any pixel of the image is less than fully opaque. `None` when the image can't be
+    /// decoded. The last image decoded is kept, as for [`Self::sample`].
+    pub fn known_transparency(&self) -> Option<bool> {
+        self.decoded(false).map(|img| img.pixels().any(|p| p.0[3] < 255))
+    }
+
     /// Whether any pixel of the image is less than fully opaque. `false` when the image can't be
     /// decoded. The last image decoded is kept, as for [`Self::sample`].
     pub fn has_transparency(&self) -> bool {
-        self.decoded(false).is_some_and(|img| img.pixels().any(|p| p.0[3] < 255))
+        self.known_transparency().unwrap_or(false)
     }
 
     /// Whether any pixel of the image is partly transparent, neither fully opaque nor fully clear.
@@ -632,7 +634,7 @@ impl ImageBlob {
     /// Whether every pixel of the image is fully opaque at the depth its file holds, where
     /// [`Self::has_transparency`] rounds alpha to 8 bits. `false` when the image can't be decoded.
     pub fn is_opaque(&self) -> bool {
-        matches!(crate::decode::decode_within(&self.bytes, MAX_RASTER_ALLOC), Ok(Some((img, _))) if crate::resample::opaque(&img))
+        matches!(crate::decode::decode_within(&self.bytes, raster_allowance(&self.bytes)), Ok(Some((img, _))) if crate::resample::opaque(&img))
     }
 
     /// The alpha of each pixel, row by row from the top: the width, the height and one byte a
@@ -657,7 +659,7 @@ impl ImageBlob {
         LAST.with_borrow_mut(|last| match last {
             Some((k, img)) if *k == key => Some(img.clone()),
             _ => {
-                let (img, profile) = crate::decode::decode_within(&self.bytes, MAX_RASTER_ALLOC).ok()??;
+                let (img, profile) = crate::decode::decode_within(&self.bytes, raster_allowance(&self.bytes)).ok()??;
                 let model = if img.color().has_color() { ProfileKind::Rgb } else { ProfileKind::Gray };
                 let img = if srgb { crate::source_icc::in_srgb(img, profile.as_deref()) } else { img };
                 // Only raw samples need the ICC in the cache. Keep its existing validation bound.
@@ -858,6 +860,7 @@ fn sample_pixels(img: &image::RgbaImage, x: f64, y: f64, size: u32) -> Option<[u
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::raster_limit::{MAX_RASTER_ALLOC, with_max_raster_alloc};
 
     fn blob(px: &[[u8; 4]], w: u32, h: u32) -> ImageBlob {
         let img = image::RgbaImage::from_raw(w, h, px.concat()).unwrap();
@@ -993,6 +996,15 @@ mod tests {
         }
         out.extend(0u32.to_le_bytes());
         out
+    }
+
+    /// An image's pixels are read within the limit the app has now: 4 × 2 pixels are 32 bytes as RGBA.
+    #[test]
+    fn an_image_is_read_within_the_current_limit() {
+        let b = blob(&[[9, 8, 7, 255]; 8], 4, 2);
+        let read = |max: u64| with_max_raster_alloc(max, || (b.exceeds_decode_limit(), b.rgba().is_some(), b.coverage().is_some(), b.is_opaque()));
+        assert_eq!(read(31), (true, false, false, false));
+        assert_eq!(read(32), (false, true, true, true));
     }
 
     /// A TIFF's sides go up to 2^32 - 1 pixels: a size whose RGBA bytes don't fit in 64 bits is

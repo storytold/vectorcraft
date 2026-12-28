@@ -12,6 +12,7 @@ use kurbo::PathEl;
 use vectorcraft_color::{GradientPaint, Paint};
 use vectorcraft_doc::coverage::gradient_has_positive_opacity;
 use vectorcraft_doc::{AppearanceItem, Dash, Document, ImageObject, Node, NodeKind, StrokeLayer, SymbolBoxes, TextKind, TextObject, Unit};
+use vectorcraft_effects::preview::encloses_area;
 use vectorcraft_effects::stroke;
 
 use crate::aci::nearest_aci;
@@ -520,10 +521,12 @@ fn overlaps(a: Rect, b: Rect) -> bool {
     a.x0 <= b.x1 && b.x0 <= a.x1 && a.y0 <= b.y1 && b.y0 <= a.y1
 }
 
-/// Does the `outline` a clipping path clips to ([`vectorcraft_effects::clip_outline`]) reach
-/// `region`? Making it here reports no stroke lobes, as nothing is written from it.
-fn clip_reaches(region: Rect, outline: impl FnOnce() -> Option<(BezPath, FillRule)>) -> bool {
-    stroke::without_lobe_fallback(outline).is_some_and(|(path, _)| !path.elements().is_empty() && overlaps(path.bounding_box(), region))
+/// Does a clipping path with this `outline` ([`vectorcraft_effects::clip_outline`]) show the art it
+/// clips, in `region` when one is given? Without an outline that encloses an area it clips to
+/// nothing. Making the outline here reports no stroke lobes, as nothing is written from it.
+fn clip_shows(region: Option<Rect>, outline: impl FnOnce() -> Option<(BezPath, FillRule)>) -> bool {
+    let shows = |path: &BezPath, rule| region.is_none_or(|r| overlaps(path.bounding_box(), r)) && encloses_area(path, rule);
+    stroke::without_lobe_fallback(outline).is_some_and(|(path, rule)| shows(&path, rule))
 }
 
 /// The layer flags art inherits from the layers around it.
@@ -598,7 +601,7 @@ impl<'a> Scene<'a> {
         Self {
             doc,
             symbols: doc.symbol_boxes().quick(),
-            brushed_symbols: doc.symbol_boxes().quick().with_brush_art(),
+            brushed_symbols: doc.symbol_boxes().quick().with_brush_art(vectorcraft_brush::instance_reach),
             o,
             to_dxf: Affine::new([k, 0.0, 0.0, -k, -r.x0 * k, r.y1 * k]),
             k,
@@ -722,12 +725,14 @@ impl<'a> Scene<'a> {
             return;
         }
         // Whether the visual box of `n` is off the region, so only what paints past it is written.
+        // A layer without a clipping path is not measured, as its members are tested one by one.
         let mut off = false;
-        if self.o.crop && !layer {
+        if self.o.crop && !matches!(n.kind, NodeKind::Layer { clip: false, .. }) {
             match n.visual_bounds_with(&self.symbols) {
                 Some(b) if !overlaps(b, self.o.region) => {
                     off = true;
-                    if !self.type_reaches_region(n, b) && !self.brush_art_reaches_region(n) {
+                    // A layer off the region is still a DXF layer.
+                    if !layer && !self.type_reaches_region(n, b) && !self.brush_art_reaches_region(n) {
                         self.count_cropped(n);
                         return;
                     }
@@ -747,16 +752,13 @@ impl<'a> Scene<'a> {
         let raster = self.raster;
         self.raster = raster || vectorcraft_effects::has_raster_effects(n);
         match &n.kind {
-            NodeKind::Layer { children, printable, clip, .. } => {
-                let outer = (self.layer.clone(), self.flags);
-                self.flags =
-                    LayerFlags { off: self.flags.off || !n.visible, locked: self.flags.locked || n.locked, plot: self.flags.plot && *printable };
-                self.layer = self.add_layer(n);
-                self.children(children, *clip, off);
+            NodeKind::Layer { children, clip, .. } => {
+                let outer = self.open_layer(n);
+                self.children(children, *clip);
                 (self.layer, self.flags) = outer;
             }
-            NodeKind::Group { children, clip } if self.o.group_blocks => self.group_block(n, children, *clip, off),
-            NodeKind::Group { children, clip } => self.children(children, *clip, off),
+            NodeKind::Group { children, clip } if self.o.group_blocks => self.group_block(n, children, *clip),
+            NodeKind::Group { children, clip } => self.children(children, *clip),
             NodeKind::Path { path, rule, guide, .. } => {
                 if !*guide {
                     self.shape(n, &path.to_bezpath(), *rule, off);
@@ -880,14 +882,21 @@ impl<'a> Scene<'a> {
 
     /// Can the type in `n`, whose visual box `b` is off the region, paint past that box onto the
     /// region ([`vectorcraft_effects::type_reach_within`])? The pieces of outlined type are tested
-    /// again one by one. Type written as text entities counts its glyphs alone, as a text entity
-    /// has no stroke.
+    /// again one by one. Type written as text entities counts its glyphs alone: a text entity has no
+    /// stroke, and the ruby and the inline graphics in the type are not written.
     fn type_reaches_region(&self, n: &Node, b: Rect) -> bool {
         if let NodeKind::Text(t) = &n.kind
             && !self.outlines_type(t)
         {
-            let glyphs = t.cached_bounds.unwrap_or_else(|| vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).bounds);
-            return (glyphs.width() > 0.0 || glyphs.height() > 0.0) && overlaps(t.xf.transform_rect_bbox(glyphs), self.o.region);
+            let on_region = |glyphs: Rect| overlaps(t.xf.transform_rect_bbox(glyphs), self.o.region);
+            // The layout's box holds the glyphs, so type whose known box is off the region is not
+            // laid out.
+            if t.cached_bounds.is_some_and(|b| !on_region(b)) {
+                return false;
+            }
+            let db = vectorcraft_text::FontDb::global();
+            // One by one: the region can lie between two glyphs.
+            return vectorcraft_text::layout(db, &db.font_heights_resolved(t)).glyph_inks().any(on_region);
         }
         let reach = vectorcraft_effects::type_reach_within(&self.symbols, n);
         reach > 0.0 && overlaps(b.inflate(reach, reach), self.o.region)
@@ -901,7 +910,7 @@ impl<'a> Scene<'a> {
         if self.o.preserve != Preserve::Appearance {
             return false;
         }
-        let reach = vectorcraft_brush::reach_within(n) + vectorcraft_effects::type_reach_within(&self.brushed_symbols, n);
+        let reach = vectorcraft_brush::reach_within(&self.brushed_symbols, n) + vectorcraft_effects::type_reach_within(&self.brushed_symbols, n);
         n.visual_bounds_with(&self.brushed_symbols).is_some_and(|b| overlaps(b.inflate(reach, reach), self.o.region))
     }
 
@@ -912,9 +921,10 @@ impl<'a> Scene<'a> {
     }
 
     /// A container's children; a clipping container's clipping path paints its fills below the
-    /// others and its strokes over them. If the group's visual box is off the region (`off`), its
-    /// fills and clipped art are written only if the clipping outline reaches the region.
-    fn children(&mut self, children: &[std::sync::Arc<Node>], clip: bool, off: bool) {
+    /// others and its strokes over them. The fills and the clipped art are written only if the
+    /// outline of the clipping path encloses an area, on the region when the drawing is cropped to
+    /// it. Otherwise the container's sublayers are written as empty DXF layers.
+    fn children(&mut self, children: &[std::sync::Arc<Node>], clip: bool) {
         let Some((clip_path, rest)) = clip.then(|| vectorcraft_doc::split_clipping_path(children)).flatten() else {
             children.iter().for_each(|c| self.node(c, false));
             return;
@@ -923,32 +933,64 @@ impl<'a> Scene<'a> {
         if let Some(background) = &paint.background {
             self.node(background, false);
         }
-        let mut clipped_art = false;
-        if !off || clip_reaches(self.o.region, || vectorcraft_effects::clip_outline(clip_path)) {
+        if clip_shows(self.o.crop.then_some(self.o.region), || vectorcraft_effects::clip_outline(clip_path)) {
             if let Some(f) = &paint.fill {
                 self.node(f, false);
             }
             let before = self.points;
             rest.for_each(|c| self.node(c, false));
-            clipped_art = self.points > before;
+            // Clipped art off the region is left out, not written whole.
+            if self.points > before {
+                self.warn(CLIPPING);
+            }
+        } else {
+            self.empty_layers(rest);
         }
         if let Some(s) = &paint.stroke {
             self.node(s, false);
         }
-        // Clipped art that is left out is not written whole, whatever the outline itself paints.
-        if clipped_art {
-            self.warn(CLIPPING);
+    }
+
+    /// The layers among `nodes`, their sublayers and the layers in their groups, as DXF layers
+    /// without their art. As in [`Self::node`], a group that is hidden, left out or off the region
+    /// gives none.
+    fn empty_layers<'n>(&mut self, nodes: impl Iterator<Item = &'n std::sync::Arc<Node>>) {
+        for n in nodes.filter(|n| !n.is_template()) {
+            let (NodeKind::Layer { children, clip, .. } | NodeKind::Group { children, clip }) = &n.kind else { continue };
+            let layer = n.is_layer();
+            if !layer && (!n.visible || self.left_out(n.opacity) || self.off_region(n)) {
+                continue;
+            }
+            let outer = layer.then(|| self.open_layer(n));
+            let opacity = self.opacity;
+            self.opacity *= n.opacity.clamp(0.0, 1.0);
+            // A layer that clips the others is no DXF layer.
+            match clip.then(|| vectorcraft_doc::split_clipping_path(children)).flatten() {
+                Some((_, rest)) => self.empty_layers(rest),
+                None => self.empty_layers(children.iter()),
+            }
+            self.opacity = opacity;
+            if let Some(outer) = outer {
+                (self.layer, self.flags) = outer;
+            }
         }
+    }
+
+    /// Is everything `n` paints off the region that the drawing is cropped to?
+    fn off_region(&self, n: &Node) -> bool {
+        self.o.crop
+            && n.visual_bounds_with(&self.symbols)
+                .is_some_and(|b| !overlaps(b, self.o.region) && !self.type_reaches_region(n, b) && !self.brush_art_reaches_region(n))
     }
 
     /// Group `n` as a block of its children's entities and an INSERT that places it on the current
     /// layer ([`DxfOptions::group_blocks`]). The block's base point is the drawing's origin, so its
     /// entities keep their coordinates. A group that writes no entity writes no block.
-    fn group_block(&mut self, n: &Node, children: &[std::sync::Arc<Node>], clip: bool, off: bool) {
+    fn group_block(&mut self, n: &Node, children: &[std::sync::Arc<Node>], clip: bool) {
         let (record, begin, end, insert) = (self.handle(), self.handle(), self.handle(), self.handle());
         let outer = std::mem::replace(&mut self.e, Codes::new(self.o.version.into()));
         let owner = std::mem::replace(&mut self.owner, record);
-        self.children(children, clip, off);
+        self.children(children, clip);
         let entities = std::mem::replace(&mut self.e, outer).into_string();
         self.owner = owner;
         if entities.is_empty() {
@@ -982,6 +1024,16 @@ impl<'a> Scene<'a> {
                 self.warn(RASTER_FX);
             }
         }
+    }
+
+    /// Make the DXF layer of document layer `n` the current one. Returns the layer that was current,
+    /// with its flags.
+    fn open_layer(&mut self, n: &Node) -> (String, LayerFlags) {
+        let outer = self.flags;
+        let printable = matches!(n.kind, NodeKind::Layer { printable: true, .. });
+        self.flags = LayerFlags { off: outer.off || !n.visible, locked: outer.locked || n.locked, plot: outer.plot && printable };
+        let layer = self.add_layer(n);
+        (std::mem::replace(&mut self.layer, layer), outer)
     }
 
     /// A DXF layer for document layer `n`, with a name no other layer has.
@@ -1116,10 +1168,12 @@ impl<'a> Scene<'a> {
             return;
         }
         // An open path that Document Setup leaves unfilled, with no stroke: the drawing keeps it as
-        // plain lines, which stay open.
+        // plain lines, which stay open. Off the region they are left out.
         if n.appearance.keeps_outline() {
-            let style = self.style([0; 3], 1.0, None, None);
-            self.lines(bp, &style, 0.0, None);
+            if !off {
+                let style = self.style([0; 3], 1.0, None, None);
+                self.lines(bp, &style, 0.0, None);
+            }
             return;
         }
         for item in &n.appearance.items {
@@ -1809,7 +1863,7 @@ fn testing_a_clip_against_the_region_reports_no_lobes() {
     let region = Rect::new(0.0, 0.0, 100.0, 100.0);
     for (x, reaches) in [(50.0, true), (150.0, false)] {
         let (reached, reported) = stroke::with_lobe_fallback(|| {
-            clip_reaches(region, || {
+            clip_shows(Some(region), || {
                 stroke::note_lobe_fallback();
                 Some((Rect::new(x, 10.0, x + 40.0, 40.0).to_path(0.1), FillRule::NonZero))
             })

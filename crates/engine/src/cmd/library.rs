@@ -23,6 +23,7 @@
 //! A text item is kept as a native document of one type object with the resources it uses, and a
 //! thumbnail. It is placed as it was added, without its formatting, or into type.
 
+mod layers;
 mod text;
 
 pub use text::TEXT_ITEM_LOSSES;
@@ -36,6 +37,7 @@ use vectorcraft_color::swatch::{REGISTRATION, registration};
 use vectorcraft_color::{Color, GradientPaint, Paint, Swatch, SwatchGroup};
 use vectorcraft_doc::{Appearance, CanvasKind, ColorMode, Document, Node, NodeId, NodeKind, TextStyleDef};
 
+use super::clipboard::resources::Imported;
 use super::fileio::{Left, WriteFailed};
 use super::textstyles::StyleAttrs;
 use super::{CommandSpec, EngineError, Result, Session, always, bad, cmd, color_value, has_doc, ids_param, index_opt, ok, point_param, str_param};
@@ -265,10 +267,11 @@ pub struct Libraries {
     /// See [`Self::changes`].
     changes: u64,
     /// The items `library.editGraphic` and `library.editText` opened, by their documents'
-    /// [`DocState::uid`]; `None` once the item is deleted. Kept here because a `command.batch` that
+    /// [`DocState::uid`]; `None` once the item is deleted, or once the document came back from the list
+    /// of closed ones without the item ([`Self::lost`]). Kept here because a `command.batch` that
     /// fails puts its documents back, but not the libraries: an item deleted in it, whose key a new
-    /// one may take, stays deleted here. A closed document keeps its entry, since that batch may open
-    /// it again.
+    /// one may take, stays deleted here. A closed document keeps its entry, since that batch or File ›
+    /// Reopen Closed Document may open it again.
     edits: HashMap<u64, Option<EditedItem>>,
     /// How many times `document.save` has changed an item.
     saves: u64,
@@ -359,8 +362,8 @@ impl Libraries {
     }
 
     /// The item `library.editGraphic` or `library.editText` opened `st` from, which a save of `st`
-    /// changes. `None` for any other document, once `st` has a file of its own, and once the item is
-    /// deleted.
+    /// changes. `None` for any other document, once `st` has a file of its own, once the item is
+    /// deleted, and once `st` reopened without the item ([`Self::lost`]).
     pub(crate) fn edited_in(&self, st: &DocState) -> Option<&EditedItem> {
         self.edits.get(&st.uid)?.as_ref().filter(|at| st.path.is_none() && self.stored(at).is_some())
     }
@@ -382,18 +385,38 @@ impl Libraries {
         self.edited_in(st).is_some_and(|at| self.saved_at.get(at).is_none_or(|n| *n <= saves))
     }
 
+    /// Whether `st`, which saved to its item when it closed after `saves` saves ([`Self::saves`]), has
+    /// lost that item since: it was deleted, it was saved from another document, or one of the
+    /// documents `open` has it open for editing.
+    pub(crate) fn lost(&self, st: &DocState, saves: u64, open: &[DocState]) -> bool {
+        !self.holds_art_of(st, saves) || open.iter().any(|d| self.edited_in(d) == self.edited_in(st))
+    }
+
+    /// Document `uid` saves to no item from now on.
+    pub(crate) fn end_edit(&mut self, uid: u64) {
+        if let Some(link) = self.edits.get_mut(&uid) {
+            *link = None;
+        }
+    }
+
     /// Item `from` of library `library`, keyed by its name, is called `name` now: the document open
     /// to edit it saves to it under that name.
     fn follow_rename(&mut self, library: &str, from: &ItemRef, name: &str) {
-        for at in self.edits.values_mut().flatten().filter(|at| at.library == library && at.item == *from) {
-            at.item.item = name.to_string();
-        }
         let old = EditedItem { library: library.to_string(), item: from.clone() };
         let new = EditedItem { library: library.to_string(), item: ItemRef { kind: from.kind, item: name.to_string() } };
-        match self.saved_at.remove(&old) {
-            Some(n) => self.saved_at.insert(new, n),
-            None => self.saved_at.remove(&new),
-        };
+        self.follow_item(&old, new);
+    }
+
+    /// Graphic or text item `was` is `now` from here on: a save of a document opened from it changes
+    /// it there. The saves of an earlier item of that key don't count.
+    fn follow_item(&mut self, was: &EditedItem, now: EditedItem) {
+        for link in self.edits.values_mut().flatten().filter(|at| *at == was) {
+            link.clone_from(&now);
+        }
+        self.saved_at.remove(&now);
+        if let Some(saves) = self.saved_at.remove(was) {
+            self.saved_at.insert(now, saves);
+        }
     }
 
     /// Library `key` by id, else by name (ignoring case).
@@ -474,6 +497,12 @@ impl Libraries {
             }
             Err(e) => Err(e),
         }
+    }
+
+    /// An error unless the folder of the file of library `id`, which was just saved, is known to be
+    /// flushed. [`Libraries::save`] doesn't wait for a folder that is slow to answer.
+    fn flushed(&self, id: &str) -> Result<()> {
+        self.path(id).map_or(Ok(()), |path| super::fileio::folder_flushed(&path))
     }
 
     /// Change library `id` with `f` and save it; when `f` fails, or the save does, the change is
@@ -1262,7 +1291,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add to Library",
             [],
             None,
-            "{library?: id or name (default: the current library, made when there is none), kind: graphic|text|fillColor|strokeColor|fillGradient|strokeGradient|fillPattern|strokePattern|charStyle|paraStyle|colorTheme, ids?: objects (default: the selection), name?: string (trimmed; an item's name is cut to 256 characters, and one that another item of its kind has gets a number: use the `name` in the reply), colorGroup?: name (colorTheme, required: the document's color group to add), color?: colour (a colour to add, instead of the selection's; #rrggbbaa and #rgba are refused), swatch?: a gradient or pattern swatch of the document (fillGradient…strokePattern: added instead of the selection's paint; with `color`, the swatch it is: the item takes its name, and a spot swatch is kept as a spot colour), tint?: 0..100 (with `color` and a spot `swatch`: its %), group?: name, before?: item | after?: item (an item of the same kind)} add an item from the selection: graphic: a copy of the objects, stacked as in the document whatever the order of `ids` (an object inside a group that is listed too stays in the group), with every resource they use; text: one type object of `ids` or the selection (several frames: all of one threaded text, whose whole text it takes in its first frame's shape), or without `ids` the characters the Type tool has selected, as point type (at a caret, or with all its characters selected: the whole object, in its own shape), with its character and paragraph attributes and styles and the resources its characters use, named after its object, else after its first line that shows something (its first 32 characters), else \"Text\"; effects and an appearance of the object itself (its opacity, blend mode, opacity mask, isolated blending and knockout settings, added fills and strokes, a type path's paint), its perspective, flow around wrap objects, text wrap, slice options and attributes (URL, note, image map, SVG events and the like) are not kept, and `warning` names those it had: add it as a graphic to keep them (the flow needs the wrap objects it flows around too; a wrap object from another top-level layer, or a clipping path without the clip group or layer it clips, can change it); type without characters is refused; fillColor/strokeColor: the first selected object's solid fill/stroke colour (else the default fill/stroke), a colour linked to a spot swatch kept as a spot colour (the swatch's name, its colour and the tint), named after its swatch, else by its values (hex for RGB, else \"C=10 M=20 Y=30 K=0\", \"Gray K=40\" or \"L=52 a=70 b=-30\"); fillGradient/strokeGradient: the first selected object's fill/stroke gradient (else the default's), without its placement or swatch links, named after its swatch, else \"Gradient\"; fillPattern/strokePattern: the first selected object's fill/stroke pattern (else the default's) with the resources its art uses, named after it; charStyle/paraStyle: the selected text's character/paragraph attributes (the Type tool's range, else the first selected text object), with the patterns its characters are painted with and the resources their art uses; colorTheme: the colors of color group `colorGroup`, named after it, each with its swatch's name and its own color model, a spot swatch and a tint of one kept as a spot color, a tint of Registration with `spot` \"[Registration]\" (a group with no color or more than 5 is refused). A new item goes into `group` (default: none) and, with `before` or `after`, just before or after that item in the order its kind is shown in, as dropping it among the Libraries panel's items does; an item the library already has (same kind and contents) isn't added again, nor moved → {library, kind, name, id?: graphic id, existing: bool, group?: name or null (a new item's), warning?: text (what a text item does not keep of its object)}",
+            "{library?: id or name (default: the current library, made when there is none), kind: graphic|text|fillColor|strokeColor|fillGradient|strokeGradient|fillPattern|strokePattern|charStyle|paraStyle|colorTheme, ids?: objects (default: the selection), name?: string (trimmed; an item's name is cut to 256 characters, and one that another item of its kind has gets a number: use the `name` in the reply), colorGroup?: name (colorTheme, required: the document's color group to add), color?: colour (a colour to add, instead of the selection's; #rrggbbaa and #rgba are refused), swatch?: a gradient or pattern swatch of the document (fillGradient…strokePattern: added instead of the selection's paint; with `color`, the swatch it is: the item takes its name, and a spot swatch is kept as a spot colour), tint?: 0..100 (with `color` and a spot `swatch`: its %), group?: name, before?: item | after?: item (an item of the same kind)} add an item from the selection: graphic: a copy of the objects, stacked as in the document whatever the order of `ids` (an object inside a group that is listed too stays in the group), with every resource they use; text: one type object of `ids` or the selection (several frames: all of one threaded text, whose whole text it takes in its first frame's shape), or without `ids` the characters the Type tool has selected, as point type (at a caret, or with all its characters selected: the whole object, in its own shape), with its character and paragraph attributes and styles and the resources its characters use, named after its object, else after its first line that shows something (its first 32 characters), else \"Text\"; effects and an appearance of the object itself (its opacity, blend mode, opacity mask, isolated blending and knockout settings, added fills and strokes, a type path's paint), its perspective, flow around wrap objects, text wrap, slice options and attributes (URL, note, image map, SVG events and the like) are not kept, and `warning` names those it had: add it as a graphic to keep them (the flow needs the wrap objects it flows around too; a wrap object from another top-level layer can change it when it keeps its text wrap options as the graphic is placed, and so can a clipping path without the clip group or layer it clips); type without characters is refused; fillColor/strokeColor: the first selected object's solid fill/stroke colour (else the default fill/stroke), a colour linked to a spot swatch kept as a spot colour (the swatch's name, its colour and the tint), named after its swatch, else by its values (hex for RGB, else \"C=10 M=20 Y=30 K=0\", \"Gray K=40\" or \"L=52 a=70 b=-30\"); fillGradient/strokeGradient: the first selected object's fill/stroke gradient (else the default's), without its placement or swatch links, named after its swatch, else \"Gradient\"; fillPattern/strokePattern: the first selected object's fill/stroke pattern (else the default's) with the resources its art uses, named after it; charStyle/paraStyle: the selected text's character/paragraph attributes (the Type tool's range, else the first selected text object), with the patterns its characters are painted with and the resources their art uses; colorTheme: the colors of color group `colorGroup`, named after it, each with its swatch's name and its own color model, a spot swatch and a tint of one kept as a spot color, a tint of Registration with `spot` \"[Registration]\" (a group with no color or more than 5 is refused). A new item goes into `group` (default: none) and, with `before` or `after`, just before or after that item in the order its kind is shown in, as dropping it among the Libraries panel's items does; an item the library already has (same kind and contents) isn't added again, nor moved → {library, kind, name, id?: graphic id, existing: bool, group?: name or null (a new item's), warning?: text (what a text item does not keep of its object)}",
             has_doc,
             add
         ),
@@ -1271,7 +1300,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Use Library Item",
             [],
             None,
-            "{library?, kind, item: name (graphic: id or name), center?: [x, y] (graphic, and text that isn't put inline; default: the first artboard's centre), place?: copy|withoutStyles|inline (text; default: copy), id?: type object, start?: byte, end?: byte, clear?: [id…] (text put inline; default: the type the Type tool edits, over its selection or at its caret, or with another `id` the end of its text; one of `start` and `end` alone is a caret; `clear` as in text.editRange), selectedText?: {id, start, end, clear?} (text put inline: the journal records the Type tool's selection here, for a replay), to?: fill|stroke (colors, gradients, patterns; default: the kind's), defaultsOnly?: bool (colors, gradients, patterns: paint only the defaults, as with paint.setFill's; the journal records it for an item used while the Live Paint Bucket is the active tool), recorded?: the item as it was when used (recorded in the journal so a replay matches)} graphic: place a copy centred on `center`, its resources pasted along (in a document in CMYK mode its RGB colors become CMYK, as edit.paste brings them), selected, one undo step; text: copy places it centered on `center` as a graphic, with its formatting and styles; withoutStyles places its text there with the default character and paragraph attributes and no styles; inline puts its text, with its formatting, into a type object in place of the range, the caret after it, one undo step (typing in progress is a step of its own); colors and gradients: paint the selection (and the defaults) as paint.setFill/paint.setStroke, a gradient fitting each object; a spot color links to the document's spot swatch of its ink's name, added when the document has none of that colour (a name taken by another colour gets a number), one undo step; patterns: add the pattern and its swatch to the document under the item's name (a name the document gives another pattern or swatch, or that a pattern or swatch the item's art uses has, gets a number; the same pattern is reused, whatever name the document gives it, or, when its art links to the document's own color of a name, under the item's name, the pattern's name in the item or a numbered copy of one; a global or spot color its art links to whose name the document gives another color comes in numbered, or as the document's numbered copy of the same color, and the pattern links to it) and paint the selection (and the defaults) with it, one undo step; charStyle/paraStyle: add the style to the document (a name taken by different attributes gets a number; a character style's color linked to a swatch that isn't a global or spot swatch of the document keeps the color it shows, unlinked; the patterns its characters are painted with come along, a pattern whose name the document gives another one under a number) and apply it to the selected text, one undo step; colorTheme: refused (library.addToSwatches adds one) → {kind, ids?, style?, id?, caret?} (id and caret: the type object and the byte in it where the caret goes, after the text put inline; in threaded text that can be another frame, and between two frames it is the one the text was put into)",
+            "{library?, kind, item: name (graphic: id or name), center?: [x, y] (graphic, and text that isn't put inline; default: the first artboard's centre), place?: copy|withoutStyles|inline (text; default: copy), id?: type object, start?: byte, end?: byte, clear?: [id…] (text put inline; default: the type the Type tool edits, over its selection or at its caret, or with another `id` the end of its text; one of `start` and `end` alone is a caret; `clear` as in text.editRange), selectedText?: {id, start, end, clear?} (text put inline: the journal records the Type tool's selection here, for a replay), to?: fill|stroke (colors, gradients, patterns; default: the kind's), defaultsOnly?: bool (colors, gradients, patterns: paint only the defaults, as with paint.setFill's; the journal records it for an item used while the Live Paint Bucket is the active tool), recorded?: the item as it was when used (recorded in the journal so a replay matches)} graphic: place a copy centred on `center`, its resources pasted along (in a document in CMYK mode its RGB colors become CMYK, as edit.paste brings them), selected, one undo step; its area type keeps its lines: an object that would wrap type of another of the layers its art came from is placed without its text wrap options (objects in it keep theirs unless they would change its lines too), and `warning` tells when one keeps them because it wraps type of its own layer or holds area type; text: copy places it centered on `center` as a graphic, with its formatting and styles; withoutStyles places its text there with the default character and paragraph attributes and no styles; inline puts its text, with its formatting, into a type object in place of the range, the caret after it, one undo step (typing in progress is a step of its own); colors and gradients: paint the selection (and the defaults) as paint.setFill/paint.setStroke, a gradient fitting each object; a spot color links to the document's spot swatch of its ink's name, added when the document has none of that colour (a name taken by another colour gets a number), one undo step; patterns: add the pattern and its swatch to the document under the item's name (a name the document gives another pattern or swatch, or that a pattern or swatch the item's art uses has, gets a number; the same pattern is reused, whatever name the document gives it, or, when its art links to the document's own color of a name, under the item's name, the pattern's name in the item or a numbered copy of one; a global or spot color its art links to whose name the document gives another color comes in numbered, or as the document's numbered copy of the same color, and the pattern links to it) and paint the selection (and the defaults) with it, one undo step; charStyle/paraStyle: add the style to the document (a name taken by different attributes gets a number; a character style's color linked to a swatch that isn't a global or spot swatch of the document keeps the color it shows, unlinked; the patterns its characters are painted with come along, a pattern whose name the document gives another one under a number) and apply it to the selected text, one undo step; colorTheme: refused (library.addToSwatches adds one) → {kind, ids?, style?, id?, caret?, warning?: as symbol.addFromLibrary (a graphic: its type can flow another way), warnings?: [as symbol.addFromLibrary's warning, for a graphic, as separate strings]} (id and caret: the type object and the byte in it where the caret goes, after the text put inline; in threaded text that can be another frame, and between two frames it is the one the text was put into)",
             has_doc,
             use_item
         ),
@@ -1307,7 +1336,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Copy Library Items",
             [],
             None,
-            "{library?: id or name (default: the current library), items: [{kind, item: name (graphic: id or name)}], to: id or name of another library} copy items to another library, after its items of their kinds and in none of its groups; the originals stay; an item `to` has already (same kind, name and contents) is not added again; a name another item of its kind has there gets a number (`Blue 2`), and an item `to` has under such a numbered name with the same contents is not added again either, unless another of `items` is that one; all are copied or, on an error, none; not undoable → {library, to: its id, items: [{kind, item: name in `to` (graphic: id), name, existing: bool}]}",
+            "{library?: id or name (default: the current library), items: [{kind, item: name (graphic: id or name)}], to: id or name of another library (one kept in the same file is an error)} copy items to another library, after its items of their kinds and in none of its groups; the originals stay; an item `to` has already (same kind, name and contents) is not added again; a name another item of its kind has there gets a number (`Blue 2`), and an item `to` has under such a numbered name with the same contents is not added again either, unless another of `items` is that one; all are copied or, on an error, none; not undoable → {library, to: its id, items: [{kind, item: name in `to` (graphic: id), name, existing: bool}]}",
             always,
             copy_items
         ),
@@ -1316,7 +1345,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move Library Items",
             [],
             None,
-            "{library?: id or name (default: the current library), items: [{kind, item: name (graphic: id or name)}], to: id or name of another library} move items to another library: they are added there as library.copyItems adds them, then removed from the library they were in and from its groups; all are moved or, on an error, none (both libraries keep them when the file of the first is left damaged or the file of `to` can't be written again); not undoable → {library, to: its id, items: [{kind, item: name in `to` (graphic: id), name, existing: bool}]}",
+            "{library?: id or name (default: the current library), items: [{kind, item: name (graphic: id or name)}], to: id or name of another library (one kept in the same file is an error)} move items to another library: they are added there as library.copyItems adds them, then, once its file is known to be flushed, removed from the library they were in and from its groups; a document open to edit one of them keeps saving to it, or has no file from then on when `to` had the item already; all are moved or, on an error, none (both libraries keep them when the file of the first is left damaged or the file of `to` can't be written again); not undoable → {library, to: its id, items: [{kind, item: name in `to` (graphic: id), name, existing: bool}]}",
             always,
             move_items
         ),
@@ -1334,7 +1363,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add to Character Styles",
             [],
             None,
-            "{library?, item: a character style's name, recorded?: the style as it was when added (recorded in the journal so a replay matches)} add a library character style to the document's character styles without applying it (no text needs to be selected): a document style of that name with the same attributes is reused, a name taken by different attributes gets a number; a color linked to a swatch that isn't a global or spot swatch of the document keeps the color it shows, unlinked; its patterns come along as library.use brings them; a new style is one undo step, a reused one none unless it gets back a pattern the document lost → {style: its name in the document, existing: bool}",
+            "{library?, item: a character style's name, recorded?: the style as it was when added (recorded in the journal so a replay matches)} add a library character style to the document's character styles without applying it (no text needs to be selected): a document style of that name with the same attributes is reused, a name taken by different attributes gets a number; a color linked to a swatch that isn't a global or spot swatch of the document keeps the color it shows, unlinked; its patterns come along as library.use brings them; a new style is one undo step, a reused one none unless it gets back a pattern the document lost → {style: its name in the document, existing: bool, warning?: as symbol.addFromLibrary}",
             has_doc,
             add_to_char_styles
         ),
@@ -1787,13 +1816,14 @@ fn graphic_of(s: &Session, p: &Value, cmd: &str) -> Result<LibraryGraphic> {
         _ => String::new(),
     };
     let name = if name.trim().is_empty() || name.starts_with('<') { "Graphic".to_string() } else { name };
-    stored_graphic(&Clipboard::copy(st, &roots, false), st.doc.color_mode, name, "the selection draws nothing", cmd)
+    let from: Vec<NodeId> = roots.iter().filter_map(|id| st.doc.ancestry(*id)?.first().copied()).collect();
+    stored_graphic(&Clipboard::copy(st, &roots, false), &from, st.doc.color_mode, name, "the selection draws nothing", cmd)
 }
 
-/// The art of `clip`, from a document in `mode`, as a library graphic called `name` (its id set by
-/// the caller), with its document, size and thumbnail ([`stored_art`]).
-fn stored_graphic(clip: &Clipboard, mode: ColorMode, name: String, nothing: &str, cmd: &str) -> Result<LibraryGraphic> {
-    let StoredArt { bounds, data, thumbnail } = stored_art(clip, mode, nothing, cmd)?;
+/// The art of `clip`, from the top-level layers `from` of a document in `mode`, as a library graphic
+/// called `name` (its id set by the caller), with its document, size and thumbnail ([`stored_art`]).
+fn stored_graphic(clip: &Clipboard, from: &[NodeId], mode: ColorMode, name: String, nothing: &str, cmd: &str) -> Result<LibraryGraphic> {
+    let StoredArt { bounds, data, thumbnail } = stored_art(clip, from, mode, nothing, cmd)?;
     Ok(LibraryGraphic { id: String::new(), name, width: bounds.width(), height: bounds.height(), data, thumbnail })
 }
 
@@ -1808,10 +1838,12 @@ struct StoredArt {
 
 /// The art of `clip`, from a document in `mode`, as a library keeps it. Hidden art, guides, template
 /// layers in a symbol's art and instances of symbols that draw nothing are kept without adding to
-/// the size. Art that draws nothing is the error `nothing`.
-fn stored_art(clip: &Clipboard, mode: ColorMode, nothing: &str, cmd: &str) -> Result<StoredArt> {
+/// the size. Art that draws nothing is the error `nothing`. `from` is the top-level layer of each
+/// object, for [`layers::keep_layers_apart`].
+fn stored_art(clip: &Clipboard, from: &[NodeId], mode: ColorMode, nothing: &str, cmd: &str) -> Result<StoredArt> {
     let bounds = clip.shown_bounds().ok_or_else(|| bad(cmd, nothing))?;
     let mut doc = clip.document_in(mode);
+    layers::keep_layers_apart(&mut doc, from);
     // The artboard stops at the edge of the canvas the art needs: a stroke, an effect or the margin
     // may reach past it.
     let limit = doc.canvas.coord_limit();
@@ -1934,7 +1966,8 @@ fn edited_graphic(doc: &Document, name: String, warnings: &mut Vec<String>, cmd:
     }
     document_notes(doc, "graphic", warnings);
     let nothing = "the graphic has no art: draw or show something before saving it";
-    stored_graphic(&Clipboard::from_layers(doc), doc.color_mode, name, nothing, cmd)
+    let (clip, from) = Clipboard::from_layers(doc);
+    stored_graphic(&clip, &from, doc.color_mode, name, nothing, cmd)
 }
 
 /// What an `item` (graphic, text item) does not keep of the settings and data of the document `doc`
@@ -1970,14 +2003,17 @@ fn layer_notes(layer: &Node, notes: &mut Vec<String>) {
 }
 
 /// Whether a document without a file of its own is open to edit `item`, whether or not the library
-/// still has the item.
+/// still has the item. In a running batch, one that a step closed or saved to a file counts too: an
+/// error puts it back ([`crate::interaction::BatchStash::item_docs`]).
 fn open_to_edit(s: &Session, item: &EditedItem) -> bool {
-    s.docs.iter().any(|st| st.path.is_none() && s.libraries.edits.get(&st.uid).and_then(Option::as_ref) == Some(item))
+    let edits_it = |uid: &u64| s.libraries.edits.get(uid).and_then(Option::as_ref) == Some(item);
+    s.docs.iter().any(|st| st.path.is_none() && edits_it(&st.uid)) || s.batch_stash.iter().flat_map(|stash| &stash.item_docs).any(edits_it)
 }
 
 /// Documents open to edit item `item` of library `library` (`None`: any of its items), which was
-/// deleted, moved to another library, or changed by another program, are documents without a file
-/// from now on. Their art or text may be the only copy, so they count as not saved.
+/// deleted, joined to one another library had already, or changed by another program, are documents
+/// without a file from now on. No item is saved from them any more, and their art or text may be the
+/// only copy, so they count as not saved.
 fn end_edits(s: &mut Session, library: &str, item: Option<&ItemRef>) {
     for (uid, link) in &mut s.libraries.edits {
         if link.take_if(|at| at.library == library && item.is_none_or(|r| at.item == *r)).is_some()
@@ -2150,6 +2186,20 @@ fn theme_not_used() -> EngineError {
     bad("library.use", "a color theme paints nothing: add it to the Swatches panel with library.addToSwatches")
 }
 
+/// The art of `doc`, the document of a graphic, to place, with its type measured for the center it is
+/// placed on, and whether type can flow around a wrap object of another of its layers
+/// ([`layers::put_on_one_layer`]).
+fn graphic_to_place(mut doc: Document) -> (Clipboard, bool) {
+    let mut rewrapped_designs = Default::default();
+    let mut read_warnings = text::measure_all(&mut doc, Some(&mut rewrapped_designs));
+    let flows_between_layers = layers::put_on_one_layer(&mut doc);
+    if flows_between_layers {
+        let again = text::measure_all(&mut doc, Some(&mut rewrapped_designs));
+        read_warnings.extend(again.into_iter().filter(|warning| !read_warnings.contains(warning)).collect::<Vec<_>>());
+    }
+    (Clipboard { rewrapped_designs, read_warnings, ..Clipboard::from_document(&doc) }, flows_between_layers)
+}
+
 fn use_item(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "library.use";
     super::switch_or(p, "defaultsOnly", false, C)?;
@@ -2203,16 +2253,17 @@ fn use_item(s: &mut Session, p: &Value) -> Result<Value> {
                 .and_then(Value::as_str)
                 .and_then(vectorcraft_format::base64_decode)
                 .ok_or_else(|| bad(C, "the graphic's data is damaged"))?;
-            let mut doc = vectorcraft_format::load(&bytes).map_err(|e| bad(C, format!("the graphic can't be read: {e}")))?;
-            // Its type is measured for the center it is placed on.
-            text::measure_all(&mut doc);
-            let clip = Clipboard::from_document(&doc);
+            let doc = vectorcraft_format::load(&bytes).map_err(|e| bad(C, format!("the graphic can't be read: {e}")))?;
+            let (clip, flows_between_layers) = graphic_to_place(doc);
             if clip.is_empty() {
                 return Err(bad(C, "the graphic is empty"));
             }
             let center = place_center(s, p)?;
             let mut r = super::edit::place_clip(s, &clip, center)?;
             r["kind"] = json!("graphic");
+            if flows_between_layers {
+                Imported::warn(&[layers::FLOWS_BETWEEN_LAYERS.to_string()], &mut r);
+            }
             Ok(r)
         }
         Kind::FillColor | Kind::StrokeColor => {
@@ -2247,15 +2298,17 @@ fn use_item(s: &mut Session, p: &Value) -> Result<Value> {
         Kind::FillPattern | Kind::StrokePattern => {
             let stroke = to_stroke(p, kind)?;
             let only = super::paint::defaults_only(s, p, C, stroke)?;
-            let pattern = use_pattern(s, &data, stroke, only)?;
-            Ok(json!({ "kind": if stroke { "strokePattern" } else { "fillPattern" }, "pattern": pattern }))
+            let (pattern, warnings) = use_pattern(s, &data, stroke, only)?;
+            let mut out = json!({ "kind": if stroke { "strokePattern" } else { "fillPattern" }, "pattern": pattern });
+            Imported::warn(&warnings, &mut out);
+            Ok(out)
         }
         Kind::CharStyle | Kind::ParaStyle => {
             let para = kind == Kind::ParaStyle;
             let name = data.get("name").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty()).unwrap_or("Style").to_string();
             let map = |key: &str| data.get(key).and_then(Value::as_object).cloned().unwrap_or_default();
             let mut item = StyleAttrs { attrs: map("attrs"), chars: if para { map("charAttrs") } else { Map::new() } };
-            let added = relink_style(s, &data, if para { &mut item.chars } else { &mut item.attrs }, C)?;
+            let (added, warnings) = relink_style(s, &data, if para { &mut item.chars } else { &mut item.attrs }, C)?;
             let doc = added.as_ref().unwrap_or(&s.doc()?.doc);
             // Compared in the form the document stores them in.
             let item = super::textstyles::stored_style_attrs(doc, para, &item).unwrap_or(item);
@@ -2276,7 +2329,9 @@ fn use_item(s: &mut Session, p: &Value) -> Result<Value> {
                 }
                 s.execute(&format!("{prefix}.apply"), &json!({ "name": style }))
             })?;
-            Ok(json!({ "kind": if para { "paraStyle" } else { "charStyle" }, "style": style }))
+            let mut out = json!({ "kind": if para { "paraStyle" } else { "charStyle" }, "style": style });
+            Imported::warn(&warnings, &mut out);
+            Ok(out)
         }
         Kind::Text => text::use_text(s, p, &data),
     }
@@ -2363,7 +2418,7 @@ fn same_pattern(old: &LibraryPattern, new: &LibraryPattern, doc: &vectorcraft_do
 /// the item brings has, gets a number), and paint the selection's fill (`stroke`: stroke) and the
 /// default with it (with `only`, only the default), one undo step → the pattern's name in the
 /// document.
-fn use_pattern(s: &mut Session, data: &Value, stroke: bool, only: bool) -> Result<String> {
+fn use_pattern(s: &mut Session, data: &Value, stroke: bool, only: bool) -> Result<(String, Vec<String>)> {
     const C: &str = "library.use";
     let damaged = || bad(C, "the library item is damaged");
     let bytes = data.get("data").and_then(Value::as_str).and_then(vectorcraft_format::base64_decode).ok_or_else(damaged)?;
@@ -2424,22 +2479,25 @@ fn use_pattern(s: &mut Session, data: &Value, stroke: bool, only: bool) -> Resul
         |d: &vectorcraft_doc::Document| d.swatches_iter().any(|w| matches!(&w.paint, Paint::Pattern { pattern, .. } if *pattern == target));
     let added = imported.added > 0 || !has_swatch(&probe);
     drop(probe);
-    in_one_step(s, |s| {
-        if added {
+    let warnings = in_one_step(s, |s| {
+        let warnings = if added {
             s.edit("Add to Swatches", |d, _| {
-                clip.import_into(d, &choices, false)?;
+                let imported = clip.import_into(d, &choices, false)?;
                 if !has_swatch(d) {
                     let swatch = d.free_swatch_name(&target);
                     d.swatches.push(vectorcraft_color::Swatch { name: swatch, paint: paint.clone(), global: false, spot: false });
                 }
-                Ok(())
-            })?;
-        }
+                Ok(imported.warnings)
+            })?
+        } else {
+            imported.warnings
+        };
         // The pattern itself, not a swatch of its name (a color swatch can share it); `swatch` keeps
         // the placement of a pattern the targets already have, as picking its swatch does.
-        super::paint::apply_paint(s, &super::paint::with_defaults_only(json!({ "swatch": target }), only), paint.clone(), !stroke)
+        super::paint::apply_paint(s, &super::paint::with_defaults_only(json!({ "swatch": target }), only), paint.clone(), !stroke)?;
+        Ok(warnings)
     })?;
-    Ok(target)
+    Ok((target, warnings))
 }
 
 /// Run `f`'s commands as one undo step, or as part of the step of an undo group open in the active
@@ -2488,7 +2546,8 @@ fn move_items(s: &mut Session, p: &Value) -> Result<Value> {
 /// Copy the `items` of the library `p` names to its library `to`, and take them out of the first
 /// one when `leave`. All of them go, or on an error none do, except that `to` keeps them when the
 /// file they were in was left damaged or the file of `to` can't be written again. A document open to
-/// edit an item that leaves is a document without a file from then on, as after a delete.
+/// edit an item that leaves saves to it in `to` from then on. Where `to` had the item already, it is a
+/// document without a file, as after a delete.
 fn to_library(s: &mut Session, p: &Value, cmd: &str, leave: bool) -> Result<Value> {
     let from = library_id(s, p, cmd)?;
     let key = key_param(p, "to", cmd)?.ok_or_else(|| bad(cmd, "missing `to` (a library's id or name)"))?;
@@ -2507,13 +2566,15 @@ fn to_library(s: &mut Session, p: &Value, cmd: &str, leave: bool) -> Result<Valu
     let lib = s.libraries.get(&from).ok_or_else(|| bad(cmd, format!("no library `{from}`")))?;
     let refs = lib.item_refs(&wanted, cmd)?;
     let items = lib.picked(&refs);
+    let picked: Vec<ItemRef> = items.items().map(|(kind, key, _)| ItemRef { kind, item: key.to_string() }).collect();
     // The file is written also when `to` has every item already: another program may have changed it.
     let (got, unflushed) = s.libraries.change_noting(&to, |lib| lib.receive(items, cmd)).map_err(|e| e.error)?;
     if leave {
-        let left = match unflushed {
+        let flushed = unflushed.map_or_else(|| s.libraries.flushed(&to), Err);
+        let left = match flushed {
             // A power cut could still lose the items in `to`: they don't leave the other library.
-            Some(error) => Err(EngineError::Other(format!("the items were not moved: {error}")).into()),
-            None => s.libraries.change_noting(&from, |lib| {
+            Err(error) => Err(EngineError::Other(format!("the items were not moved: {error}")).into()),
+            Ok(()) => s.libraries.change_noting(&from, |lib| {
                 lib.remove_items(&refs);
                 Ok(())
             }),
@@ -2538,8 +2599,16 @@ fn to_library(s: &mut Session, p: &Value, cmd: &str, leave: bool) -> Result<Valu
                 _ => error,
             });
         }
-        for r in &refs {
-            end_edits(s, &from, Some(r));
+        // `got` has the items in the order they were picked.
+        for (item, now) in picked.into_iter().zip(&got).filter(|(r, _)| matches!(r.kind, ItemKind::Graphic | ItemKind::Text)) {
+            // Where `to` had the item already, another document may be open for it, and one document
+            // edits an item: that of the moved item is a document without a file from now on.
+            if now.existing {
+                end_edits(s, &from, Some(&item));
+            } else {
+                let there = EditedItem { library: to.clone(), item: now.r.clone() };
+                s.libraries.follow_item(&EditedItem { library: from.clone(), item }, there);
+            }
         }
     }
     let items: Vec<Value> = got.iter().map(|x| json!({ "kind": x.r.kind, "item": x.r.item, "name": x.name, "existing": x.existing })).collect();
@@ -2608,28 +2677,29 @@ fn add_to_char_styles(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let name = data.get("name").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty()).unwrap_or("Style").to_string();
     let mut attrs = data.get("attrs").and_then(Value::as_object).cloned().ok_or_else(|| bad(C, "the library item is damaged"))?;
-    let added = relink_style(s, &data, &mut attrs, C)?;
+    let (added, warnings) = relink_style(s, &data, &mut attrs, C)?;
     let doc = added.as_ref().unwrap_or(&s.doc()?.doc);
     // Compared in the form the document stores them in.
     let item = StyleAttrs { attrs, chars: Map::new() };
     let StyleAttrs { attrs, .. } = super::textstyles::stored_style_attrs(doc, false, &item).unwrap_or(item);
     // The document's style of that name when it is the same; else a new one, which isn't applied.
     let same = super::textstyles::style_attrs(doc, false, &name).is_some_and(|a| super::textstyles::same_style(false, &a, &attrs));
-    if same && added.is_none() {
-        return Ok(json!({ "style": name, "existing": true }));
-    }
     let style = if same { name } else { free_style_name(doc, false, &name) };
-    in_one_step(s, |s| {
-        // The document's own style of that name gets back a pattern the document no longer holds.
-        if let Some(added) = added {
-            add_patterns(s, added)?;
-        }
-        if !same {
-            s.execute("charStyle.new", &json!({ "name": style, "attrs": attrs }))?;
-        }
-        Ok(())
-    })?;
-    Ok(json!({ "style": style, "existing": same }))
+    if !same || added.is_some() {
+        in_one_step(s, |s| {
+            // The document's own style of that name gets back a pattern the document no longer holds.
+            if let Some(added) = added {
+                add_patterns(s, added)?;
+            }
+            if !same {
+                s.execute("charStyle.new", &json!({ "name": style, "attrs": attrs }))?;
+            }
+            Ok(())
+        })?;
+    }
+    let mut out = json!({ "style": style, "existing": same });
+    Imported::warn(&warnings, &mut out);
+    Ok(out)
 }
 
 /// Library style `t` as the journal records it: `{name, attrs, charAttrs?, data?}`.
@@ -2648,11 +2718,11 @@ fn recorded_style(t: &LibraryStyle) -> Value {
 /// the active document: colors as [`unlink_missing_swatches`] does, and patterns as
 /// [`import_patterns`](super::clipboard::resources::import_patterns) does (the same pattern there is
 /// used, any other comes in under a free name with what its art uses) → that document with the
-/// patterns it lacked, or `None` when it lacked none.
-fn relink_style(s: &mut Session, item: &Value, attrs: &mut Map<String, Value>, cmd: &str) -> Result<Option<vectorcraft_doc::Document>> {
+/// patterns it lacked, or `None` when it lacked none, and the import warnings.
+fn relink_style(s: &mut Session, item: &Value, attrs: &mut Map<String, Value>, cmd: &str) -> Result<(Option<Document>, Vec<String>)> {
     let Some(data) = str_param(item, "data").filter(|d| !d.is_empty()) else {
         unlink_missing_swatches(&s.doc()?.doc, attrs);
-        return Ok(None);
+        return Ok((None, vec![]));
     };
     let src = style_patterns(data).ok_or_else(|| bad(cmd, "the library item is damaged"))?;
     // The typing `s.edit` would settle first is settled now, so the document [`add_patterns`]
@@ -2662,11 +2732,11 @@ fn relink_style(s: &mut Session, item: &Value, attrs: &mut Map<String, Value>, c
     }
     let doc = &s.doc()?.doc;
     let mut with: vectorcraft_doc::Document = (**doc).clone();
-    super::clipboard::resources::import_patterns(&src, &mut with, attrs)?;
+    let warnings = super::clipboard::resources::import_patterns(&src, &mut with, attrs)?;
     // After the import: a link to a swatch the patterns bring stays, now and when the style is used
     // again.
     unlink_missing_swatches(&with, attrs);
-    Ok((with != **doc).then_some(with))
+    Ok(((with != **doc).then_some(with), warnings))
 }
 
 /// The document [`LibraryStyle::data`] holds.

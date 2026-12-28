@@ -1,16 +1,22 @@
-use std::collections::BTreeSet;
+use std::borrow::Cow;
+use std::collections::{BTreeSet, HashSet};
 
 use craft_geom::SubPath;
-use vectorcraft_doc::Knockout;
 use vectorcraft_doc::handles::{handle_factor, scale_handles, scaled_by};
 use vectorcraft_doc::live::{BlendPairMatches, BlendSpineMode};
+use vectorcraft_doc::open_fills::{joins_members, settle_blend_art};
+use vectorcraft_doc::{Effect, Knockout};
 use vectorcraft_render::effects::{builds_solid, settle_object_pieces, take_group_effects};
 
+use super::super::expand::{
+    PaintScope, before_steps, discard_own_paint, drop_unused_paint, paints_around_effects, paints_effects_under, refuse_painted,
+};
 use super::super::flatten::in_clipping_path;
 use super::super::intertwine::marks_around;
+use super::super::path::SegmentBend;
 use super::common::{
-    DEFAULT_DISTANCE, DEFAULT_STEPS, ease_param, fix_ids, ids_json, is_blend, orientation_param, percent_param, roots_param, selected_of,
-    spacing_param, starts_param, wrap,
+    DEFAULT_DISTANCE, DEFAULT_STEPS, ease_param, fix_ids, ids_json, is_blend, orientation_param, percent_param, selected_of, spacing_param,
+    starts_param, whole_roots_param, wrap,
 };
 use super::mesh::index_param;
 use super::{
@@ -88,12 +94,12 @@ fn spine_mode_param(p: &Value, cmd: &str, key: &str, current: BlendSpineMode) ->
 
 pub(super) fn blend_make(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.blend.make";
-    let roots = roots_param(s, p)?;
+    let roots = whole_roots_param(s, p, C)?;
     if roots.len() < 2 {
         return Err(bad(C, "select at least two objects"));
     }
-    let starts = starts_param(p, &roots)?;
     let doc = &s.doc()?.doc;
+    let starts = starts_param(doc, p, &roots)?;
     // A start names one of the object's anchors, counted through its paths and subpaths.
     if let Some((id, i)) = starts.iter().find(|(id, i)| doc.node(*id).is_some_and(|n| *i as usize >= vectorcraft_doc::blend::start_anchor_count(n))) {
         return Err(bad(C, format!("start {i} is past the last anchor of object {}", id.0)));
@@ -146,6 +152,7 @@ pub(super) fn blend_make(s: &mut Session, p: &Value) -> Result<Value> {
             if let NodeKind::Blend { children: old, spec: old_spec } = &n.kind {
                 extend_spine(&mut spec, old, old_spec, &children);
             }
+            spec.renumber_spine();
             spec.matches = vectorcraft_doc::blend::blend_matches(&children, &spec);
             n.id = id;
             n.kind = NodeKind::Blend { children, spec: Box::new(spec) };
@@ -250,7 +257,8 @@ fn pinned_segment(mut seg: usize, mut t: f64, splits: &[(usize, f64, bool)]) -> 
 /// The blend `id` (default: the first selected), its spine pinned to its keys (see
 /// [`vectorcraft_doc::blend::pin_spine_for_edit`]) and given to `f` with the key anchors, the keys,
 /// the splits that pinned it and the outline displayed before them; the result is stored as the
-/// blend's spine, one undo step.
+/// blend's spine, one undo step. An edit that takes the blend past the canvas is refused, whether or
+/// not the blend is selected.
 fn edit_spine<T>(
     s: &mut Session,
     p: &Value,
@@ -263,16 +271,26 @@ fn edit_spine<T>(
         None => *selected_of(s, is_blend).first().ok_or_else(|| bad(cmd, "select a blend or give `id`"))?,
     };
     let c = cmd.to_string();
-    s.edit(label, move |d, _| {
-        let Some(NodeKind::Blend { children, spec }) = d.node_mut(id).map(|n| &mut n.kind) else { return Err(bad(&c, "not a blend")) };
-        let vectorcraft_doc::blend::EditableSpine { mut path, mut anchors, splits, displayed } =
-            vectorcraft_doc::blend::pin_spine_for_edit(children, spec).ok_or_else(|| bad(&c, "the blend has no spine"))?;
-        let sp = path.subpaths.first_mut().ok_or_else(|| bad(&c, "the blend has no spine"))?;
-        let out = f(sp, &mut anchors, children, &splits, &displayed)?;
-        spec.key_anchors = anchors.iter().map(|a| u32::try_from(*a).unwrap_or(u32::MAX)).collect();
-        spec.spine = Some(path);
-        Ok(out)
-    })
+    // Every edit measures the selected objects already.
+    let selected = s.doc()?.selection.contains(id);
+    s.edit_with_unselected_geometry(
+        label,
+        move |d, _| {
+            let Some(NodeKind::Blend { children, spec }) = d.node_mut(id).map(|n| &mut n.kind) else { return Err(bad(&c, "not a blend")) };
+            let vectorcraft_doc::blend::EditableSpine { mut path, mut anchors, splits, displayed } =
+                vectorcraft_doc::blend::pin_spine_for_edit(children, spec).ok_or_else(|| bad(&c, "the blend has no spine"))?;
+            let sp = path.subpaths.first_mut().ok_or_else(|| bad(&c, "the blend has no spine"))?;
+            let count = sp.anchors.len();
+            let out = f(sp, &mut anchors, children, &splits, &displayed)?;
+            if sp.anchors.len() != count {
+                spec.renumber_spine();
+            }
+            spec.key_anchors = anchors.iter().map(|a| u32::try_from(*a).unwrap_or(u32::MAX)).collect();
+            spec.spine = Some(path);
+            Ok(out)
+        },
+        |_| (!selected).then_some(id),
+    )
 }
 
 /// A point parameter that must be finite.
@@ -292,10 +310,7 @@ fn spine_points_param(p: &Value, cmd: &str) -> Result<Vec<usize>> {
     list.iter().map(|i| i.as_u64().and_then(|i| usize::try_from(i).ok()).ok_or_else(wrong)).collect()
 }
 
-/// Whether `edit`, given the blend's spine and its point `index` as they are displayed, would leave
-/// that point as it is (false when the blend or the point is not there or `edit` gives None, for the
-/// edit to report it). Pinning the spine can shorten the point's handles, so the pinned point does
-/// not tell.
+/// Check whether the edit leaves the displayed point as it is. Let the edit report missing points.
 fn spine_point_unchanged(s: &Session, p: &Value, cmd: &str, index: usize, edit: impl Fn(&SubPath, Anchor) -> Option<Anchor>) -> Result<bool> {
     let id = match crate::cmd::object_param(p, "id", cmd)? {
         Some(id) => Some(id),
@@ -303,12 +318,35 @@ fn spine_point_unchanged(s: &Session, p: &Value, cmd: &str, index: usize, edit: 
     };
     let d = &s.doc()?.doc;
     let Some(NodeKind::Blend { children, spec }) = id.and_then(|id| d.node(id)).map(|n| &n.kind) else { return Ok(false) };
-    let Some(spine) = vectorcraft_doc::blend::pin_spine_for_edit(children, spec) else { return Ok(false) };
-    Ok(spine.displayed.anchors.get(index).is_some_and(|a| edit(&spine.displayed, *a) == Some(*a)))
+    let Some((path, _)) = live::blend_spine(children, spec) else { return Ok(false) };
+    let Some(spine) = path.subpaths.first() else { return Ok(false) };
+    Ok(spine.anchors.get(index).is_some_and(|a| edit(spine, *a) == Some(*a)))
+}
+
+const MOVE_SPINE_ANCHOR: &str = "object.blend.spine.moveAnchor";
+
+fn check_spine_handle_flags(handle: Option<bool>, independent: bool, symmetric: bool, link: bool) -> Result<()> {
+    const C: &str = MOVE_SPINE_ANCHOR;
+    if symmetric && independent {
+        return Err(bad(C, "`independent` and `symmetric` cannot both be true"));
+    }
+    if symmetric && handle.is_none() {
+        return Err(bad(C, "`symmetric` places a handle: give `handle`"));
+    }
+    if link && symmetric {
+        return Err(bad(C, "`link` and `symmetric` cannot both be true"));
+    }
+    if link && independent {
+        return Err(bad(C, "`link` and `independent` cannot both be true"));
+    }
+    if link && handle.is_none() {
+        return Err(bad(C, "`link` places a handle: give `handle`"));
+    }
+    Ok(())
 }
 
 pub(super) fn spine_move_anchor(s: &mut Session, p: &Value) -> Result<Value> {
-    const C: &str = "object.blend.spine.moveAnchor";
+    const C: &str = MOVE_SPINE_ANCHOR;
     let index = index_param(p, "anchor", C)?;
     let q = finite_point(p, C)?;
     let handle = match str_param(p, "handle") {
@@ -325,30 +363,23 @@ pub(super) fn spine_move_anchor(s: &mut Session, p: &Value) -> Result<Value> {
     if handle.is_some() && p.get("with").is_some_and(|v| !v.is_null()) {
         return Err(bad(C, "`with` moves points, not a handle"));
     }
-    if symmetric && independent {
-        return Err(bad(C, "`independent` and `symmetric` cannot both be true"));
-    }
-    if symmetric && handle.is_none() {
-        return Err(bad(C, "`symmetric` places a handle: give `handle`"));
-    }
-    if link && symmetric {
-        return Err(bad(C, "`link` and `symmetric` cannot both be true"));
-    }
-    if link && independent {
-        return Err(bad(C, "`link` and `independent` cannot both be true"));
-    }
-    if link && handle.is_none() {
-        return Err(bad(C, "`link` places a handle: give `handle`"));
-    }
+    check_spine_handle_flags(handle, independent, symmetric, link)?;
     let proportional = crate::cmd::path::is_proportional(p, q, C)?;
     if proportional && handle.is_none() {
         return Err(bad(C, "`proportional` places a handle: give `handle`"));
+    }
+    let at = crate::cmd::path::anchor_at_param(p, C)?;
+    if at.is_some() && handle.is_none() {
+        return Err(bad(C, "`at` moves the point of a handle: give `handle`"));
     }
     if (link || proportional)
         && let Some(out) = handle
     {
         // A spine point whose linked or scaled handles would be as they are records no undo step.
         let unchanged = spine_point_unchanged(s, p, C, index, |sp, mut a| {
+            if at.is_some_and(|to| to != a.p) {
+                return None;
+            }
             if proportional {
                 return scale_handles(a, out, q);
             }
@@ -359,18 +390,30 @@ pub(super) fn spine_move_anchor(s: &mut Session, p: &Value) -> Result<Value> {
             return ok();
         }
     }
+    // Points moved to where they are leave the spine as it is, without points of its own for the keys.
+    let stays = handle.is_none()
+        && spine_point_unchanged(s, p, C, index, |sp, mut a| {
+            a.translate(q - a.p);
+            with.iter().all(|&i| i < sp.anchors.len()).then_some(a)
+        })?;
+    if stays {
+        return ok();
+    }
     edit_spine(s, p, C, "Reshape Spine", |sp, anchors, keys, splits, displayed| {
-        let shown = *displayed.anchors.get(index).ok_or_else(|| bad(C, "no such spine point"))?;
+        let mut shown = *displayed.anchors.get(index).ok_or_else(|| bad(C, "no such spine point"))?;
         if with.iter().any(|&i| i >= displayed.anchors.len()) {
             return Err(bad(C, "no such spine point"));
         }
         let pull_out = handle.is_some_and(|out| displayed.has_segment(index, !out));
-        // Pinning a closed spine opens it at its first point and puts a copy of that point at the
-        // end, whose incoming handle shapes the closing segment.
-        let copied = index == 0 && displayed.closed && !sp.closed;
+        let copied = has_copy(index, sp, displayed);
+        let picked: BTreeSet<usize> = with.iter().copied().chain([index]).collect();
         let index = vectorcraft_doc::blend::pinned_anchor(index, splits);
         // At an open end of the spine the handle moves as it would without `symmetric`.
         let symmetric = symmetric && pull_out;
+        if let Some(to) = at {
+            crate::cmd::path::place_anchor(&mut shown, to);
+            place_spine_point(sp, anchors, keys, index, to).ok_or_else(|| bad(C, "no such spine point"))?;
+        }
         let a = sp.anchors.get_mut(index).ok_or_else(|| bad(C, "no such spine point"))?;
         if let Some(out) = handle {
             if proportional {
@@ -388,11 +431,10 @@ pub(super) fn spine_move_anchor(s: &mut Session, p: &Value) -> Result<Value> {
                 if out { a.h_in = opposite } else { a.h_out = opposite }
             }
             let edited = *a;
-            if let Some(end) = sp.anchors.last_mut().filter(|_| copied) {
-                *end = edited;
+            if copied {
+                shape_copy(sp, edited, at.is_some() && !out);
             }
-            // The other handle can go much farther than the point given, and a blend that is not
-            // selected is not checked after the edit.
+            // The other handle can go much farther than the point given.
             if proportional && !PathData::single(sp.clone()).bounds().is_none_or(crate::sanity::rect_in_range) {
                 return Err(crate::cmd::path::out_of_range(C));
             }
@@ -400,19 +442,53 @@ pub(super) fn spine_move_anchor(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let delta = q - a.p;
         // The other points selected with it (#5285) move as far.
-        let moved: BTreeSet<usize> = with.iter().map(|&i| vectorcraft_doc::blend::pinned_anchor(i, splits)).chain([index]).collect();
+        let moved = vectorcraft_doc::blend::pinned_anchors(&picked, splits, displayed, sp.anchors.len());
         for &i in &moved {
             sp.anchors.get_mut(i).ok_or_else(|| bad(C, "no such spine point"))?.translate(delta);
         }
-        // The key objects on the points move with them.
-        for (k, _) in anchors.iter().enumerate().filter(|(_, a)| moved.contains(*a)) {
-            if let Some(key) = keys.get_mut(k) {
-                Arc::make_mut(key).transform(Affine::translate(delta), false);
-            }
-        }
+        move_keys_on(anchors, keys, &moved, delta);
         Ok(())
     })?;
     ok()
+}
+
+/// Whether the displayed spine point `index` has a copy at the end of the pinned spine `sp`:
+/// pinning a closed spine opens it at its first point and puts a copy of that point at the end,
+/// whose incoming handle shapes the closing segment.
+fn has_copy(index: usize, sp: &SubPath, displayed: &SubPath) -> bool {
+    index == 0 && displayed.closed && !sp.closed
+}
+
+/// Move the key objects on the spine points `moved` by `delta`. `anchors` holds each key's point.
+fn move_keys_on(anchors: &[usize], keys: &mut [Arc<Node>], moved: &BTreeSet<usize>, delta: Vec2) {
+    for (key, _) in keys.iter_mut().zip(anchors).filter(|(_, a)| moved.contains(*a)) {
+        Arc::make_mut(key).transform(Affine::translate(delta), false);
+    }
+}
+
+/// Put point `index` of the pinned spine `sp` at `to`, with its handles and the key objects on it,
+/// before its handles are shaped. As in a move of the point alone, its copy at the end ([`has_copy`])
+/// stays where it is. None when there is no such point.
+fn place_spine_point(sp: &mut SubPath, anchors: &[usize], keys: &mut [Arc<Node>], index: usize, to: Point) -> Option<()> {
+    let a = sp.anchors.get_mut(index)?;
+    let delta = to - a.p;
+    if delta != Vec2::ZERO {
+        crate::cmd::path::place_anchor(a, to);
+        move_keys_on(anchors, keys, &BTreeSet::from([index]), delta);
+    }
+    Some(())
+}
+
+/// Copy the handle offsets to the end. Keep a dragged incoming handle at its absolute position.
+fn shape_copy(sp: &mut SubPath, edited: Anchor, keep_in_position: bool) {
+    if let Some(end) = sp.anchors.last_mut() {
+        let at = end.p;
+        *end = edited;
+        crate::cmd::path::place_anchor(end, at);
+        if keep_in_position {
+            end.h_in = if edited.has_in() { edited.h_in } else { at };
+        }
+    }
 }
 
 pub(super) fn spine_convert_anchor(s: &mut Session, p: &Value) -> Result<Value> {
@@ -428,22 +504,50 @@ pub(super) fn spine_convert_anchor(s: &mut Session, p: &Value) -> Result<Value> 
         (Some(_), Some(_)) => Some(finite_point(p, C)?),
         _ => return Err(bad(C, "x and y must be given together")),
     };
-    edit_spine(s, p, C, "Convert Anchor Point", |sp, _, _, splits, displayed| {
+    let at = crate::cmd::path::anchor_at_param(p, C)?;
+    edit_spine(s, p, C, "Convert Anchor Point", |sp, anchors, keys, splits, displayed| {
         if index >= displayed.anchors.len() {
             return Err(bad(C, "no such spine point"));
         }
+        let copied = has_copy(index, sp, displayed);
         let index = vectorcraft_doc::blend::pinned_anchor(index, splits);
+        if let Some(to) = at {
+            place_spine_point(sp, anchors, keys, index, to).ok_or_else(|| bad(C, "no such spine point"))?;
+        }
         if smooth && target.is_none() {
             if index >= sp.anchors.len() {
                 return Err(bad(C, "no such spine point"));
             }
-            vectorcraft_tools::draw2::curvature_smooth(sp, index);
+            if !copied {
+                vectorcraft_tools::draw2::curvature_smooth(sp, index);
+                return Ok(());
+            }
+            // The point still curves between its neighbors on both sides, the last one across the seam.
+            let mut ring = sp.clone();
+            ring.anchors.pop();
+            ring.closed = true;
+            if vectorcraft_tools::draw2::curvature_smooth(&mut ring, index)
+                && let (Some(edited), Some(start)) = (ring.anchors.get(index).copied(), sp.anchors.get_mut(index))
+            {
+                *start = edited;
+                shape_copy(sp, edited, false);
+            } else {
+                // A fold has no direction, as with only one other point. Each end curves into its own segment
+                // when the point beside it has a handle.
+                vectorcraft_tools::draw2::curvature_smooth(sp, index);
+                let end = sp.anchors.len() - 1;
+                vectorcraft_tools::draw2::curvature_smooth(sp, end);
+            }
             return Ok(());
         }
         let a = sp.anchors.get_mut(index).ok_or_else(|| bad(C, "no such spine point"))?;
         match target {
             Some(q) if smooth && q.distance(a.p) > 1e-9 => *a = Anchor::smooth(a.p, q),
             _ => a.retract(),
+        }
+        let edited = *a;
+        if copied {
+            shape_copy(sp, edited, false);
         }
         Ok(())
     })?;
@@ -458,8 +562,7 @@ pub(super) fn spine_reshape_segment(s: &mut Session, p: &Value) -> Result<Value>
     if !(t.is_finite() && dv.x.is_finite() && dv.y.is_finite() && dv.hypot() < 1e9) {
         return Err(bad(C, "t, dx and dy must be finite"));
     }
-    let perpendicular = switch_or(p, "perpendicular", false, C)?;
-    let keep_angles = crate::cmd::path::keeps_handle_angles(s, p, C)?;
+    let bend = SegmentBend::from_params(s, p, C)?;
     edit_spine(s, p, C, "Reshape Spine", |sp, _, _, splits, displayed| {
         if seg >= displayed.segment_count() {
             return Err(bad(C, "no such spine segment"));
@@ -469,19 +572,12 @@ pub(super) fn spine_reshape_segment(s: &mut Session, p: &Value) -> Result<Value>
         // its handles. Bound that fraction as well as the cubic parameter near a pin.
         let t = if !divided {
             t
-        } else if !perpendicular && sp.segment_is_line(seg) {
+        } else if bend != SegmentBend::Perpendicular && sp.segment_is_line(seg) {
             line_parameter(line_fraction(t).clamp(0.01, 0.99))
         } else {
             t.clamp(0.01, 0.99)
         };
-        let bent = if perpendicular {
-            sp.bend_segment_perpendicular(seg, t, dv)
-        } else if keep_angles {
-            sp.bend_segment_keeping_angles(seg, t, dv)
-        } else {
-            sp.bend_segment(seg, t, dv)
-        };
-        if bent { Ok(()) } else { Err(bad(C, "no such spine segment")) }
+        if bend.apply(sp, seg, t, dv) { Ok(()) } else { Err(bad(C, "no such spine segment")) }
     })?;
     ok()
 }
@@ -827,27 +923,49 @@ pub(super) fn blend_expand(s: &mut Session, _: &Value) -> Result<Value> {
     Ok(ids_json(&ids))
 }
 
-/// Replace blend `id` by a group of its keys and steps in place, keeping everything about the
-/// blend itself: id, name, visibility, lock, transparency (isolation included), opacity mask and
-/// appearance, without the visible Pathfinder effects, which would combine its steps, unless its 3D
-/// effect builds faces from them ([`settle_object_pieces`]). The knockout is kept too, unless a
-/// visible 3D effect builds a solid ([`blend_group`]).
+/// Replace blend `id` by a group of its keys and steps in place, keeping its id, name, visibility, lock,
+/// transparency (isolation included), opacity mask and effects. The visible Pathfinder effects, which would
+/// combine its steps, stay only where its 3D effect builds faces from them ([`settle_object_pieces`]). Its
+/// own fills and strokes stay only where the faces of a 3D effect follow them ([`drop_unused_paint`]). The
+/// knockout is kept unless a visible 3D effect builds a solid ([`blend_group`]).
 fn expand_blend(d: &mut Document, id: NodeId) -> Result<()> {
-    let Some(n) = d.node(id).filter(|n| is_blend(n)) else { return Ok(()) };
+    if !d.node(id).is_some_and(is_blend) {
+        return Ok(());
+    }
+    let (n, kept) = drawn_blend(d, id).ok_or(EngineError::NoNode(id))?;
     let _marks = marks_around(d, id);
-    let mut g = blend_group(n);
+    let mut g = blend_group(d, &n);
+    if let Some(kept) = &kept {
+        settle_blend_art(&mut g, Some(&blend_group(d, kept)));
+    }
     fix_ids(d, &mut g);
     settle_object_pieces(d, &mut g, in_clipping_path(d, id));
     *d.node_mut(id).ok_or(EngineError::NoNode(id))? = g;
     Ok(())
 }
 
+/// Blend `id` as it is drawn, and as the document has it when that is another one: Don't Fill Open
+/// Paths takes fills from its keys, and a step has the colors that are drawn.
+fn drawn_blend(d: &Document, id: NodeId) -> Option<(Node, Option<Node>)> {
+    let kept = d.node(id)?;
+    // A Pathfinder effect around the blend fills its open paths.
+    if !d.hides_open_fill_of(id) {
+        return Some((kept.clone(), None));
+    }
+    Some(match d.with_open_fills_hidden_in(kept) {
+        Cow::Borrowed(_) => (kept.clone(), None),
+        Cow::Owned(drawn) => (drawn, Some(kept.clone())),
+    })
+}
+
 /// Blend `n` as a group of its keys and steps with its effects, for the caller to settle
-/// ([`Node::take_effects_as_group`]). With a visible 3D effect the group's Knockout Group is Off, so
-/// its solids draw as the blend's do ([`builds_solid`]).
-fn blend_group(n: &Node) -> Node {
+/// ([`Node::take_effects_as_group`]), and without the fills and strokes of its own that it does not draw
+/// and a group would ([`drop_unused_paint`]). With a visible 3D effect the group's Knockout Group is Off,
+/// so its solids draw as the blend's do ([`builds_solid`]).
+fn blend_group(d: &Document, n: &Node) -> Node {
     let children = vectorcraft_render::expand_live(n).into_iter().map(Arc::new).collect();
     let mut g = n.clone();
+    drop_unused_paint(d, &mut g);
     g.kind = NodeKind::Group { children, clip: false };
     g.take_effects_as_group(n);
     if builds_solid(n) {
@@ -861,9 +979,20 @@ pub(crate) const TOO_MANY_BLEND_OBJECTS: &str = "Expand: the blends would make t
 
 /// Object › Expand evaluates each outer blend first, then the blends in the art it makes.
 /// Only the outer blends that `pick` holds for are expanded, and their ids, which their groups keep, are returned.
+/// The paint of the keys is available for interpolation.
+/// Those in `kept` stay blends. In the art of the others, a group's own paint becomes art where it would
+/// lose the effects of a live object in it, and what has to stay live does ([`before_steps`]).
+/// Without `kept`, both are errors: when a blend's effects can read its own paint, and when a group's own paint
+/// would lose the effects of what a blend in it holds ([`paints_around_effects`]).
 /// All of them share the generation budget `left`, which the objects they make are taken from. Building the solids
 /// of their 3D effects, to settle their groups ([`settle_object_pieces`]), takes nothing from it.
-pub(crate) fn expand_blends(d: &mut Document, roots: &[NodeId], left: &mut usize, pick: impl Fn(&Node) -> bool) -> Result<Vec<NodeId>> {
+pub(crate) fn expand_blends(
+    d: &mut Document,
+    roots: &[NodeId],
+    left: &mut usize,
+    kept: Option<&HashSet<NodeId>>,
+    pick: impl Fn(&Node) -> bool,
+) -> Result<Vec<NodeId>> {
     fn blend_roots(n: &Node, out: &mut Vec<NodeId>) {
         if is_blend(n) {
             out.push(n.id);
@@ -878,12 +1007,17 @@ pub(crate) fn expand_blends(d: &mut Document, roots: &[NodeId], left: &mut usize
     for n in roots.iter().filter_map(|id| d.node(*id)) {
         blend_roots(n, &mut blends);
     }
-    blends.retain(|id| d.node(*id).is_some_and(&pick));
+    blends.retain(|id| !kept.is_some_and(|kept| kept.contains(id)) && d.node(*id).is_some_and(&pick));
+    refuse_painted(kept.is_none() && !blends.is_empty() && paints_effects_under(d, roots))?;
     live::with_generation_budget(*left, || {
         for &id in &blends {
-            let mut n = d.node(id).ok_or(EngineError::NoNode(id))?.clone();
+            let (mut n, mut stored) = drawn_blend(d, id).ok_or(EngineError::NoNode(id))?;
             let _marks = marks_around(d, id);
-            expand_blend_tree(&mut n, left)?;
+            let scope = PaintScope::of(d, id);
+            expand_blend_tree(d, &mut n, left, (kept, stored.as_mut()), scope)?;
+            if let Some(stored) = &stored {
+                settle_blend_art(&mut n, Some(stored));
+            }
             fix_ids(d, &mut n);
             settle_object_pieces(d, &mut n, in_clipping_path(d, id));
             *d.node_mut(id).ok_or(EngineError::NoNode(id))? = n;
@@ -892,18 +1026,98 @@ pub(crate) fn expand_blends(d: &mut Document, roots: &[NodeId], left: &mut usize
     })
 }
 
-fn expand_blend_tree(n: &mut Node, left: &mut usize) -> Result<()> {
+/// `n`, an object of `d` or art of one of its symbols, with each blend that Expand Appearance bakes an
+/// effect into (`bakes`: one of its own, or `around` it) as the group of what it draws, whose open paths
+/// keep fills. A blend that `left` lists stays one, unless an effect around it is baked. `None` when
+/// Don't Fill Open Paths changes none of them. The blends in `n` share one limit on the objects they
+/// make; one that would pass it stays a blend.
+pub(crate) fn with_baked_blends(d: &mut Document, n: &Node, around: bool, bakes: &dyn Fn(&Effect) -> bool, left: &HashSet<NodeId>) -> Option<Node> {
+    let mut room = live::MAX_GENERATED;
+    let scope = PaintScope::of(d, n.id);
+    bake_blends(d, n, (around, scope), bakes, left, &mut room)
+}
+
+/// [`with_baked_blends`], whose objects are taken from `room`. `scope`: what the groups around `n` do
+/// to it.
+fn bake_blends(
+    d: &mut Document,
+    n: &Node,
+    (around, scope): (bool, PaintScope),
+    bakes: &dyn Fn(&Effect) -> bool,
+    left: &HashSet<NodeId>,
+    room: &mut usize,
+) -> Option<Node> {
+    if joins_members(n) || (!around && left.contains(&n.id)) {
+        return None;
+    }
+    let baked = around || n.appearance.effects.iter().any(bakes);
     if is_blend(n) {
-        *n = blend_group(n);
+        let Cow::Owned(mut drawn) = d.with_open_fills_hidden_in(n) else { return None };
+        if !baked {
+            return None;
+        }
+        let mut stored = n.clone();
+        // No blend in it has to stay one.
+        let kept = HashSet::new();
+        live::with_generation_budget(*room, || expand_blend_tree(d, &mut drawn, room, (Some(&kept), Some(&mut stored)), scope)).ok()?;
+        settle_blend_art(&mut drawn, Some(&stored));
+        fix_ids(d, &mut drawn);
+        return Some(drawn);
+    }
+    let members = n.children()?.iter().enumerate();
+    let made: Vec<Option<Node>> = members.map(|(i, c)| bake_blends(d, c, (baked, scope.child(n, i)), bakes, left, room)).collect();
+    if made.iter().all(Option::is_none) {
+        return None;
+    }
+    let mut out = n.clone();
+    for (c, new) in out.children_mut().into_iter().flatten().zip(made) {
+        if let Some(new) = new {
+            *c = Arc::new(new);
+        }
+    }
+    Some(out)
+}
+
+/// Replace `n` and the blends in it, but those in `kept`, by groups of their steps, whose objects are
+/// taken from `left`. `stored`: the same art with the fills the document has, expanded in step with
+/// `n`. `scope`: what the groups around `n` do to it.
+fn expand_blend_tree(
+    d: &mut Document,
+    n: &mut Node,
+    left: &mut usize,
+    (mut kept, mut stored): (Option<&HashSet<NodeId>>, Option<&mut Node>),
+    scope: PaintScope,
+) -> Result<()> {
+    let in_steps;
+    if is_blend(n) {
+        if kept.is_none() {
+            discard_own_paint(n)?;
+        }
+        *n = blend_group(d, n);
+        // The live objects in the steps become groups too, some before a group around them can paint.
+        refuse_painted(kept.is_none() && paints_around_effects(n, false))?;
+        if kept.is_some() {
+            in_steps = before_steps(d, n, scope);
+            kept = Some(&in_steps);
+        }
         let made = n.count_with_masks();
         if !live::charge_generated(made) {
             return Err(EngineError::Other(TOO_MANY_BLEND_OBJECTS.into()));
         }
         *left = left.saturating_sub(made);
+        if let Some(stored) = stored.as_deref_mut() {
+            *stored = blend_group(d, stored);
+        }
     }
     let _marks = vectorcraft_render::effects::holds_pathfinder(n).then(vectorcraft_doc::intertwine::MarkRaised::enter);
-    for child in n.children_mut().into_iter().flatten() {
-        expand_blend_tree(Arc::make_mut(child), left)?;
+    let (first, rest) = (scope.child(n, 0), scope.child(n, 1));
+    let Some(children) = n.children_mut() else { return Ok(()) };
+    let mut stored = stored.and_then(Node::children_mut).filter(|s| s.len() == children.len());
+    for (i, child) in children.iter_mut().enumerate() {
+        if !kept.is_some_and(|kept| kept.contains(&child.id)) {
+            let stored = stored.as_mut().and_then(|s| s.get_mut(i)).map(Arc::make_mut);
+            expand_blend_tree(d, Arc::make_mut(child), left, (kept, stored), if i == 0 { first } else { rest })?;
+        }
     }
     Ok(())
 }
@@ -948,6 +1162,8 @@ fn reverse_spine(spec: &mut BlendSpec) {
             *a = n.saturating_sub(1).saturating_sub(*a);
         }
     }
+    // The straight lines between the keys are reversed with the order of the keys.
+    spec.renumber_spine();
 }
 
 const REPLACE_SPINE_SELECTION: &str = "Replace Spine: select a blend and a path";
@@ -989,6 +1205,7 @@ pub(super) fn blend_replace_spine(s: &mut Session, _: &Value) -> Result<Value> {
             spec.no_spine = false;
             spec.spine = Some(spine);
             spec.key_anchors.clear();
+            spec.renumber_spine();
             keys_to_spine(children, spec);
         }
         sel.set([b]);
@@ -1027,6 +1244,7 @@ pub(super) fn blend_reverse_spine(s: &mut Session, _: &Value) -> Result<Value> {
                 Arc::make_mut(k).transform(Affine::translate(centers[n - 1 - i] - centers[i]), false);
             }
         }
+        spec.renumber_spine();
     })
 }
 

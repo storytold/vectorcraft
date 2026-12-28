@@ -2,6 +2,7 @@ use craft::behavior::dock::Action;
 use craft::ui::canvas::{ViewCommands, ViewRequest};
 use craft::ui::contract::{Politeness, announce};
 use craft::ui::runtime::frame::{ChromeToggle, request_chrome_toggle};
+pub(crate) use vectorcraft_ui_dialogs::menus::run::opt_bool;
 
 use super::invoke::open_menu_dialog;
 use super::model::home_key;
@@ -75,15 +76,6 @@ pub(crate) fn only_params(p: &Value, keys: &[&str]) -> Result<(), String> {
             None => Ok(()),
         },
         got => Err(format!("the params must be an object, not {got}")),
-    }
-}
-
-/// An optional `{key?: bool}` param: none when it is omitted or null (the commands then toggle).
-pub(crate) fn opt_bool(p: &Value, key: &str) -> Result<Option<bool>, String> {
-    match p.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Bool(b)) => Ok(Some(*b)),
-        Some(_) => Err(format!("`{key}` must be true or false")),
     }
 }
 
@@ -169,10 +161,12 @@ pub fn run_ui_command(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<R
         };
         return Some(app.run("prefs.set", json!({"key": "interfaceLanguage", "value": value})).map(|_| json!(value)));
     }
-    if let Some(r) = crate::panels::character::intercept_text_command(app, id) {
+    if let Some(r) = crate::panels::character::intercept_text_paste(app, id, p).or_else(|| crate::panels::character::intercept_text_command(app, id))
+    {
         return Some(r);
     }
     if let Some(r) = crate::shortcut_editor::run_command(app, id, p)
+        .or_else(|| crate::shortcuts::switches::run_command(app, id, p))
         .or_else(|| crate::workspaces::run_command(app, id, p))
         .or_else(|| crate::edit_toolbar::command(app, id, p))
         .or_else(|| crate::custom_toolbars::command(app, id, p))
@@ -200,18 +194,22 @@ pub fn run_ui_command(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<R
 /// Why Show/Hide Guides and Show/Hide Grid refuse to run while Trim View is on.
 pub(crate) const TRIM_VIEW_HIDES: &str = "Trim View hides the guides and the grid; turn it off first";
 
-/// Drops the selection when it holds ruler guides or guide paths that no longer draw (Hide Guides,
-/// Trim View): their selection overlay would otherwise reveal the geometry just hidden.
-fn deselect_hidden_guides(app: &mut VectorcraftApp) {
-    let hidden_selection = !app.ui.view.guides_shown()
+/// Whether the selection holds ruler guides or guide paths that do not draw (Hide Guides, Trim View).
+pub(crate) fn hidden_guides_selected(app: &VectorcraftApp) -> bool {
+    !app.ui.view.guides_shown()
         && app.session.active().is_some_and(|d| {
             !d.selection.guides.is_empty()
                 || d.selection
                     .objects
                     .iter()
                     .any(|id| matches!(d.doc.node(*id).map(|n| &n.kind), Some(vectorcraft_doc::NodeKind::Path { guide: true, .. })))
-        });
-    if hidden_selection {
+        })
+}
+
+/// Drops the selection when it holds guides that no longer draw ([`hidden_guides_selected`]): their selection overlay
+/// would otherwise reveal the geometry just hidden.
+fn deselect_hidden_guides(app: &mut VectorcraftApp) {
+    if hidden_guides_selected(app) {
         // Deselecting a document that is open cannot fail.
         let _ = app.run("select.none", json!({}));
     }
@@ -461,6 +459,8 @@ fn run_ui_part3(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
             let on = !app.session.prefs.bounding_box_stays_square;
             only_params(p, &[]).and_then(|()| crate::prefs_dialog::save_switch(app, "boundingBoxStaysSquare", on)).map(|()| json!(on))
         }
+        id if let Some(option) = super::selection_options::option(id) => super::selection_options::run(app, option, p),
+        id if let Some(option) = super::new_type_options::option(id) => super::new_type_options::run(app, option, p),
         // The preference itself (File Handling › Save Changes to File Automatically), as
         // view.preciseCursors does. The web saves by downloading and makes no automatic saves.
         "file.saveToFileAutomatically" => {
@@ -512,6 +512,10 @@ fn run_ui_part4(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
         "view.livePaintGaps" => flag(&mut app.ui.view.live_paint_gaps),
         "view.curvatureComb" if !(p.is_null() || p.as_object().is_some_and(|m| m.is_empty())) => Err("view.curvatureComb takes no parameters".into()),
         "view.curvatureComb" => flag(&mut app.ui.view.curvature_comb),
+        "view.fontMetricGuides" if !(p.is_null() || p.as_object().is_some_and(|m| m.is_empty())) => {
+            Err("view.fontMetricGuides takes no parameters".into())
+        }
+        "view.fontMetricGuides" => flag(&mut app.ui.view.font_metric_guides),
         "effect.last" => match app.last_effect.clone() {
             Some((e, params)) => crate::dialogs::effect::open_last(app, &e, params),
             None => Err("no effect applied yet".into()),
@@ -608,6 +612,7 @@ fn run_ui_part5(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
         "view.nextArtboard" => go_to_artboard(app, &json!({ "index": "next" })),
         "view.lastArtboard" => go_to_artboard(app, &json!({ "index": "last" })),
         "view.presentation" => {
+            crate::panel_docking::note_who_shows_panels(app, false);
             app.ui.screen_mode = if app.ui.screen_mode == 3 { 0 } else { 3 };
             Ok(json!(app.ui.screen_mode))
         }
@@ -616,6 +621,8 @@ fn run_ui_part5(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
                 Ok(mode) => mode,
                 Err(e) => return Some(Err(e)),
             };
+            // Panels that Tab hid show again in another mode too.
+            crate::panel_docking::note_who_shows_panels(app, false);
             app.ui.screen_mode = match mode {
                 Some(m) => m.min(3) as u8,
                 // F cycles the three screen modes. Without a mode, the command also goes from
@@ -685,6 +692,7 @@ fn run_ui_part5(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
             Value::Null
         }),
         "window.control" => flag(&mut app.ui.control_bar),
+        "window.statusBar" => flag(&mut app.ui.status_bar),
         "window.helpBar" => flag(&mut app.ui.help_bar),
         "window.documentBar" => {
             let on = !crate::workspaces::document_bar_on(&app.ui);
@@ -894,6 +902,7 @@ fn run_ui_part6(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
             // hid; the window's shell applies it in its next pass.
             Some(ctx) => {
                 let hidden = crate::panel_docking::tab_hidden(app);
+                crate::panel_docking::note_who_shows_panels(app, false);
                 request_chrome_toggle(&ctx, egui::ViewportId::ROOT, if hidden { ChromeToggle::ShowPanels } else { ChromeToggle::Panels });
                 crate::panel_docking::note_tab(app);
                 crate::panel_docking::invalidate_visibility(app);
@@ -905,6 +914,7 @@ fn run_ui_part6(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
             // Shift+Tab: hide or show the panels, leaving the toolbars and the Control bar.
             Some(ctx) => {
                 let hidden = craft::ui::shell::chrome_state(&ctx, egui::ViewportId::ROOT).panels_hidden;
+                crate::panel_docking::note_who_shows_panels(app, false);
                 request_chrome_toggle(&ctx, egui::ViewportId::ROOT, if hidden { ChromeToggle::ShowPanels } else { ChromeToggle::PanelsKeepTools });
                 crate::panel_docking::invalidate_visibility(app);
                 if !hidden {

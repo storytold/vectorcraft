@@ -939,6 +939,10 @@ fn apply_transform_moving_guides(
                 let frame = frame_for(id);
                 let by = stored_transform_in(frame, xf);
                 if !(objects && areas && resize_type_area(n, by, sc.patterns.then_some(xf))) {
+                    // A frame out of reach is refused: transforming the object would scale its type.
+                    if objects && areas && super::bounds::area_text(n).is_some() {
+                        return Err(bad("object.transform", "an area type frame would reach past the canvas"));
+                    }
                     snapped |= transform_node_in_frame(n, by, xf, frame, sc, objects);
                     if before_extent.is_some() {
                         extent_targets.push(*id);
@@ -1271,18 +1275,33 @@ pub(super) fn nudge(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let objects = transforms_objects(p);
     let with = p.get("with").is_some_and(|v| !v.is_null());
-    if objects && !s.doc()?.selection.anchors.is_empty() {
+    let mesh_points = crate::cmd::given(p, "meshPoints").is_some();
+    let anchors = !s.doc()?.selection.anchors.is_empty();
+    if mesh_points && !objects {
+        return Err(bad("object.nudge", "`meshPoints` moves art, and `objects` is false"));
+    }
+    if mesh_points && bool_or(p, "typeAreas", false) {
+        return Err(bad("object.nudge", "`meshPoints` and `typeAreas: true` cannot be used together"));
+    }
+    if mesh_points && !anchors && bool_or(p, "copy", false) {
+        return Err(bad("object.nudge", "`copy` copies whole objects: leave `meshPoints` out"));
+    }
+    if with && !(objects && anchors) {
+        return Err(bad("object.nudge", "`with` moves with direct-selected anchors, and none move"));
+    }
+    if objects && (anchors || mesh_points) {
         // When the anchors move by 0, the document and its undo history stay as they are. The anchors
-        // `with` lists are checked all the same.
-        if dx == 0.0 && dy == 0.0 && !with {
+        // `with` lists and the points `meshPoints` lists are checked all the same.
+        if dx == 0.0 && dy == 0.0 && !with && !mesh_points {
             return ok();
         }
-        let mut q = crate::cmd::passed_on(p, &["patterns", "interpolate", "with"]);
-        (q["dx"], q["dy"], q["drawn"]) = (json!(dx), json!(dy), json!(true));
+        let mut q = crate::cmd::passed_on(p, &["patterns", "interpolate", "with", "meshPoints", "drawn"]);
+        (q["dx"], q["dy"]) = (json!(dx), json!(dy));
+        // Selected anchors always move by the step on the canvas.
+        if anchors {
+            q["drawn"] = json!(true);
+        }
         return crate::cmd::path::nudge_anchors(s, &q, Vec2::new(gx, gy));
-    }
-    if with {
-        return Err(bad("object.nudge", "`with` moves with direct-selected anchors, and none move"));
     }
     if objects && s.doc()?.selection.is_empty() {
         let copy = bool_or(p, "copy", false);
@@ -1492,7 +1511,7 @@ const SHEAR_AXIS_MAX: f64 = 359.0;
 /// Each is repeated by running it again (its transform is per object, about each one's bounds).
 pub(super) fn transform_again(s: &mut Session, p: &Value) -> Result<Value> {
     check_switches(p, &TRANSFORM_SWITCHES, "object.transformAgain")?;
-    check_switches(p, &["interpolate", "onePlane"], "object.transformAgain")?;
+    check_switches(p, &["interpolate", "onePlane", "skipPastHorizon"], "object.transformAgain")?;
     if let Some(again) = s.doc()?.last_perspective.clone() {
         return crate::cmd::distortcmds::transform_again(s, &again, p);
     }

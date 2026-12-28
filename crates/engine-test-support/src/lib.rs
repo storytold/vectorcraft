@@ -45,8 +45,11 @@ pub fn adding_fonts() -> std::sync::MutexGuard<'static, ()> {
 /// left out: without an id it empties the cache of every plug-in installed in the process, which
 /// includes the caches that the plug-in storage tests check while they run.
 /// `tests/plugin_clear_cache.rs` in vectorcraft-engine runs it with `{}` in a test binary of its own.
+/// So is `text.rescanFonts`: a document of any session in the process gets a new revision when its
+/// type is next measured after it, and the tests that run beside it compare revisions. Tests of its
+/// own run it with `{}`, each in a process of its own.
 pub fn runs_with_empty_params(id: &str) -> bool {
-    id != "plugin.clearCache"
+    !["plugin.clearCache", "text.rescanFonts"].contains(&id)
 }
 
 /// The active document's selected ruler guides, by their `guide.list` indexes.
@@ -59,6 +62,13 @@ pub fn selected_guides(s: &Session) -> Vec<usize> {
 pub fn key_guide(s: &Session) -> Option<usize> {
     let st = s.doc().unwrap();
     st.selection.key_guide.and_then(|k| vectorcraft_engine::cmd::guide_indexes(&st.doc, &[k]).first().copied())
+}
+
+/// Stop the clock of this thread's searches for the fonts next to a document, so a busy machine
+/// doesn't cut them short.
+pub fn stop_font_search_clock() {
+    use vectorcraft_engine::cmd::documentfonts::{SearchClock, set_search_clock};
+    set_search_clock(SearchClock::Fixed(std::time::Duration::ZERO));
 }
 
 /// A call to `cmd` with `p` that must fail with "`key` must be true or false".

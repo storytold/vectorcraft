@@ -2,7 +2,7 @@
 
 use craft_svg::tree::usvg;
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -49,6 +49,7 @@ use importer::SymbolMade;
 pub(super) use layers::DEFAULT_FONT_SIZE;
 pub(crate) use layers::SUBLAYER;
 use layers::{RootUnits, apply_settings, inkscape_pages, promote_sublayers, root_layer_name, root_title, saved_settings};
+pub use note_kind::is_loss;
 pub(super) use prepass::Edits;
 use prepass::{Extras, Label, MAX_STYLES, labels, prepass};
 pub use prepass::{MAX_FOREIGN, MAX_FOREIGN_VALUE};
@@ -63,8 +64,10 @@ mod files;
 mod foreign_object;
 mod fx;
 mod linear_rgb;
+mod linked_uses;
 mod links;
 mod nesting;
+mod note_kind;
 mod scan;
 mod server_transform;
 mod symbol_units;
@@ -107,14 +110,16 @@ struct Source<'t> {
 
 impl<'t> Source<'t> {
     /// `svg` as it is written. One nested too deep is refused before the XML reader, which recurses,
-    /// and one past [`budget`]'s limits before any style cascade.
-    fn of(svg: &'t str) -> Result<Self, SvgError> {
+    /// and one past [`budget`]'s limits before any style cascade. The selector tests made for one refused
+    /// are added to `refused`.
+    fn of(svg: &'t str, refused: &mut budget::Cost) -> Result<Self, SvgError> {
         let scan = depth::prescan(svg);
         if scan.too_deep {
             return Err(SvgError::TooDeep(depth::MAX_ELEMENT_DEPTH));
         }
         let xml = parse(svg)?;
-        let spent = budget::check(&xml, budget::Cost::limits(), depth::MAX_ELEMENT_DEPTH)?;
+        let (result, tests) = budget::check_spending(&xml, budget::Cost::limits(), depth::MAX_ELEMENT_DEPTH);
+        let spent = result.inspect_err(|_| *refused = refused.add(tests))?;
         Ok(Source { svg, scan, xml, spent, warnings: vec![], unread: colors::Unread::default(), written: None })
     }
 
@@ -122,11 +127,16 @@ impl<'t> Source<'t> {
     /// worked out ([`variables`]), its text in `texts` when it changes. The colors come first: a
     /// declaration that can't be read doesn't count, so one before it with a `var()` does.
     fn read(svg: &'t str, texts: &'t mut Texts) -> Result<Self, SvgError> {
+        Source::read_spending(svg, texts, &mut budget::Cost::default())
+    }
+
+    /// [`Source::read`], with the selector tests made for the texts refused added to `refused`.
+    fn read_spending(svg: &'t str, texts: &'t mut Texts, refused: &mut budget::Cost) -> Result<Self, SvgError> {
         let Texts { colored, resolved } = texts;
-        let mut source = Source::of(svg)?;
+        let mut source = Source::of(svg, refused)?;
         let (text, has_unread) = colors::readable(svg, &source.xml);
         *colored = text;
-        match colored.as_deref().map(Source::of) {
+        match colored.as_deref().map(|text| Source::of(text, refused)) {
             Some(Ok(mut readable)) => {
                 if has_unread {
                     readable.unread.find(&source.xml, &readable.xml);
@@ -143,7 +153,7 @@ impl<'t> Source<'t> {
         let mut room = MAX_STYLES;
         *resolved = variables::resolve(source.svg, &source.scan.markers, &source.xml, &mut room);
         let Some(variables::Resolved { svg, warnings, unread, .. }) = resolved else { return Ok(source) };
-        Ok(match Source::of(svg) {
+        Ok(match Source::of(svg, refused) {
             Ok(resolved) => {
                 source.unread.extend(unread);
                 source.warnings.append(warnings);
@@ -229,8 +239,27 @@ fn height_as_read(src: &str, differs: bool, height: usize, most: usize) -> Resul
 }
 
 /// [`import`], also finding the object made of each element whose id `wanted` lists (the first
-/// object named after it), by element id, and the placeholders of the linked images not read.
+/// object named after it), by element id, and the placeholders of the linked images not read. The
+/// art of other files comes in with it when the SVG can be imported with it ([`linked_uses`]).
 pub(crate) fn import_finding(
+    svg: &str,
+    opts: &ImportOptions,
+    max_nodes: usize,
+    wanted: &HashSet<String>,
+    sizing: ImportSizing,
+) -> Result<Imported, SvgError> {
+    if let Some((joined, before)) = linked_uses::joined(svg, opts)
+        && let Ok(imported) = import_after(before, &joined, opts, max_nodes, wanted, sizing)
+    {
+        return Ok(imported);
+    }
+    import_after(linked_uses::Before::default(), svg, opts, max_nodes, wanted, sizing)
+}
+
+/// [`import_finding`] of SVG text `svg`, whose links to art in other files aren't read: `before` is what
+/// reading those found.
+fn import_after(
+    before: linked_uses::Before,
     svg: &str,
     opts: &ImportOptions,
     max_nodes: usize,
@@ -244,7 +273,10 @@ pub(crate) fn import_finding(
     // which keeps the declarations of each element it reads; measured again below on the text usvg
     // reads when that differs.
     let mut texts = Texts::default();
-    let Source { svg, scan, xml, spent, mut warnings, unread, written } = Source::read(svg, &mut texts)?;
+    let Source { svg, scan, xml, spent, mut warnings, mut unread, written } = Source::read(svg, &mut texts)?;
+    let found_before: Vec<String> = before.warnings.into_iter().filter(|w| !warnings.contains(w)).collect();
+    warnings.extend(found_before);
+    unread.extend(&before.unread);
     let Some(height) = depth::height(&xml, depth::MAX_ELEMENT_DEPTH) else {
         return Err(too_deep());
     };
@@ -253,10 +285,10 @@ pub(crate) fn import_finding(
     let original = written.as_ref().unwrap_or(&xml);
     let intact = crate::export::knockouts_intact(original) && !original.descendants().any(styled);
     let moves = budget::moves(original);
-    let (svg, found) = prepass(svg, &scan.markers, &xml, opts, intact)?;
+    let (svg, found) = prepass(svg, &scan.markers, &xml, opts, before.read, intact, depth::MAX_ELEMENT_DEPTH - height)?;
     // In the XML as written: the prepass's edits show the undisplayed objects, and HTML may be painted
     // with a custom property.
-    let foreign = foreign_object::note(written.as_ref().unwrap_or(&xml));
+    let foreign = foreign_object::note(written.as_ref().unwrap_or(&xml)).or(before.foreign);
     let rewritten = matches!(svg, Cow::Owned(_));
     // The prepass's edits are in the text: the XML is read again only when it made any.
     let xml = match &svg {
@@ -307,6 +339,7 @@ pub(crate) fn import_finding(
     let once = circles::Usage::ONCE;
     let spent = spent.add(reuse.cost(spent.elements, once)).conversions_within(vectorcraft_render::installed_memory())?;
     let files = found.files;
+    files.note_outside(read.input_text(), None, reuse.outside);
     files.spent_by_svg(spent, reuse.into_images(once));
     let height = height_as_read(&src, rewritten | (src != svg), height, depth::MAX_ELEMENT_DEPTH)?;
     let tree = {
@@ -345,11 +378,13 @@ pub(crate) fn import_finding(
         symbols: HashMap::new(),
         symbol_names: HashMap::new(),
         symbol_suffixes: HashMap::new(),
+        pattern_names: HashSet::new(),
         pattern_suffixes: HashMap::new(),
         blends: fx::blends(&xml, &scan.markers),
         filter_sources: fx::sources(&xml, &scan.markers, |h| files.data_href(h)),
         files,
         image_keys: HashMap::new(),
+        hidden_images: BTreeMap::new(),
         non_scaling: found.non_scaling,
         non_scaling_lost: found.non_scaling_lost,
         uneven: uneven_stroke::Uneven::default(),
@@ -371,17 +406,14 @@ pub(crate) fn import_finding(
         max_nodes,
         error: None,
         nested_svg_images: 0,
+        checked: 0,
+        discovering: false,
         in_mask: false,
         wanted: wanted.clone(),
         found: HashMap::new(),
     };
     im.doc.svg_scripts = found.scripts;
-    if im.files.nested_text() {
-        im.warn("text inside an SVG image isn't imported".into());
-    }
-    for note in im.files.left_out().into_iter().chain(im.files.unread_colors(unread)) {
-        im.warn(note);
-    }
+    im.note_files(unread);
 
     // usvg wraps everything in an id-less group carrying the viewBox transform when needed.
     let mut top = tree.root();
@@ -409,8 +441,10 @@ pub(crate) fn import_finding(
     // The root's `background-color` is no art of a layer: it gets a layer of its own, the lowest.
     let shared_images = found.shared_images;
     let is_layer = |im: &Importer, c: &usvg::Node| matches!(c, usvg::Node::Group(g) if !g.id().is_empty() && !made_up(g.id()) && !im.links.contains_key(g.id()) && !im.uses.contains_key(g.id()) && !shared_images.contains(g.id()) && only_clips(g) && im.text_slot(g).is_none());
-    let is_text = |im: &Importer, c: &usvg::Node| matches!(c, usvg::Node::Group(g) if im.text_slot(g).is_some());
-    let layer_mode = |im: &Importer, art: &[usvg::Node]| art.iter().any(|c| is_layer(im, c)) && art.iter().all(|c| is_layer(im, c) || is_text(im, c));
+    // Joins a layer too: a hidden nested `<svg>` or `<switch>`.
+    let hidden_wraps = found.hidden_wraps;
+    let joins = |im: &Importer, c: &usvg::Node| matches!(c, usvg::Node::Group(g) if im.text_slot(g).is_some() || hidden_wraps.contains(g.id()));
+    let layer_mode = |im: &Importer, art: &[usvg::Node]| art.iter().any(|c| is_layer(im, c)) && art.iter().all(|c| is_layer(im, c) || joins(im, c));
     let (background, art) = layers::root_background(&xml, top)?;
     let page = base;
     // The layers may sit in more wrappers (a transform on all the art, a `<switch>`'s group).
@@ -515,6 +549,7 @@ pub(crate) fn import_finding(
         }
         None
     };
+    im.check_hidden_images();
     if let Some(err) = im.error {
         return Err(err);
     }
@@ -546,7 +581,10 @@ pub(crate) fn import_finding(
         });
         im.found.retain(|_, id| retained.contains(id));
     }
+    im.warnings.extend(files::embedded_note(&fx::files_in(&im.doc, &im.filter_sources)));
     let placeholders = placeholders(&im.doc, std::mem::take(&mut im.files.placeholders));
+    // Every import test checks this for the warnings it gets.
+    debug_assert!(im.warnings.iter().all(|w| note_kind::loses(w).is_some()), "a warning without a row in note_kind.rs: {:?}", im.warnings);
     Ok(Imported { document: im.doc, warnings: im.warnings, found: im.found, placeholders })
 }
 
@@ -593,6 +631,8 @@ struct Importer {
     symbols: HashMap<String, SymbolMade>,
     /// The names of the symbols made so far, each with its index in the document's symbols.
     symbol_names: HashMap<String, usize>,
+    /// The names of the patterns made so far.
+    pattern_names: HashSet<String>,
     /// Where the suffixes of each symbol and pattern name base go on from (`unique_name`).
     symbol_suffixes: HashMap<String, usize>,
     pattern_suffixes: HashMap<String, usize>,
@@ -605,6 +645,10 @@ struct Importer {
     /// The image key of each raster image usvg got, by the address of its bytes, with the bytes
     /// held so that the address isn't given to other bytes during the import.
     image_keys: HashMap<usize, (Arc<Vec<u8>>, String)>,
+    /// The raster images with `visibility="hidden"` and those that filters kept as effects hold, by image
+    /// key, with their pixel sizes. They are not imported as images, but their pixels are checked
+    /// ([`Importer::check_hidden_images`]).
+    hidden_images: BTreeMap<String, (ImageBlob, (u32, u32))>,
     /// Ids of the shapes whose strokes don't scale ([`vector_effect`]).
     non_scaling: HashSet<String>,
     /// Ids of the shapes that ask for a non-scaling stroke and can't always keep it, with an empty
@@ -651,6 +695,11 @@ struct Importer {
     error: Option<SvgError>,
     /// How many nested SVG images were converted so far.
     nested_svg_images: usize,
+    /// The bytes the images whose pixels were read to check them take as RGBA, all together
+    /// ([`Importer::with_pixels_checked`]).
+    checked: u64,
+    /// Whether the art is only gone through to find filter clips ([`Importer::discover_filter_clips`]).
+    discovering: bool,
     /// Whether the art being converted is a mask's.
     in_mask: bool,
     /// The element ids whose objects [`import_finding`] looks for.

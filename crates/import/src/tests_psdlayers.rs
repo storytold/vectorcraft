@@ -684,6 +684,15 @@ fn kept_inks_count_their_profile_against_the_allowance() {
     assert!(e.as_deref().is_some_and(|e| e.contains("take more memory to read than allowed")), "{e:?}");
 }
 
+/// The layers of a file are read within the limit one image has now.
+#[test]
+fn layers_are_read_within_the_current_limit() {
+    let f = file(64, 64, &[layer("Art", [0, 0, 64, 64], [10, 20, 30, 255])], 8, false, false);
+    let read = |max: u64| vectorcraft_doc::with_max_raster_alloc(max, || psdlayers::import_active(&f, false, None)).map(|d| d.is_some());
+    assert_eq!(read(1 << 20), Ok(true));
+    assert_eq!(read(1 << 10), Err("a layer of the PSD file is too large to read".into()));
+}
+
 /// Inks are kept only when they, the TIFF made from them and three copies of the profile fit the
 /// allowance for one image together: beside the profiles and the TIFF's headroom, 8 bytes for a
 /// 1 × 1 layer and 16 for a fill over a 2 × 1 canvas. Past that, each comes in as RGB.
@@ -903,6 +912,43 @@ fn cmyk_memory_fallback_without_a_transparency_channel() {
         assert_eq!(cmyk_blob(&doc, &doc.layers[0].children().unwrap()[0]).is_cmyk(), kept);
         assert_eq!(warnings.is_empty(), kept, "{warnings:?}");
     }
+}
+
+/// Opaque CMYK layers whose inks don't fit are read in RGB within 2 GiB at most, also where one
+/// image may take more; inks that fit get the larger allowance. The layers declare 30,000 × 20,000
+/// pixels and store one, so nothing of that size is made.
+#[test]
+fn cmyk_layers_past_the_usual_limit_are_not_read_in_rgb() {
+    const GB: u64 = 1 << 30;
+    let cms = |c: [f32; 4]| [c[0], c[1], c[2]];
+    let read = |f: &[u8], max: u64| vectorcraft_doc::with_max_raster_alloc(16 * GB, || psdlayers::import(f, false, max, cms)).err();
+    let too_large = Some("a layer of the PSD file is too large to read".to_string());
+    let layers = [L { inks: Some([191, 127, 63, 223]), ..layer("Ink", [0, 0, 1, 1], [0, 0, 0, 255]) }];
+    let huge = |depth: u16| {
+        let info = layer_info(&layers, depth, false, false);
+        let mut f = cmyk_file(1, 1, &layers, depth, &[]);
+        let start = f.windows(info.len()).position(|b| b == info).unwrap();
+        hide_channel(&mut f, &info, 0);
+        // After the layer count: top, left, bottom and right.
+        f[start + 10..start + 18].copy_from_slice(&[20_000u32.to_be_bytes(), 30_000u32.to_be_bytes()].concat());
+        f
+    };
+    // 16-bit inks take 4.8 billion bytes, which don't fit 8 GB with their TIFF, and the RGBA read 8.4
+    // billion.
+    assert_eq!(read(&huge(16), 8 * GB), too_large);
+    // 8-bit inks take 2.4 billion bytes and fit: their one stored pixel is then too short.
+    assert_eq!(read(&huge(8), 16 * GB).as_deref(), Some(super::psdread::TRUNCATED));
+    // The 16-bit inks and their BigTIFF also fit in 16 GB.
+    assert_eq!(read(&huge(16), 16 * GB).as_deref(), Some(super::psdread::TRUNCATED));
+
+    // A solid color over the canvas: its inks and their TIFF don't fit 4 GB, and its RGBA takes 2.4
+    // billion bytes.
+    let mut fill = layer("Fill", [0; 4], [0; 4]);
+    fill.blocks.push((*b"SoCo", descriptor(&[(b"Cyn ", 0.0), (b"Mgnt", 100.0), (b"Ylw ", 60.0), (b"Blck", 20.0)])));
+    let mut f = cmyk_file(1, 1, &[fill], 8, &[]);
+    // The header's height and width.
+    f[14..22].copy_from_slice(&[20_000u32.to_be_bytes(), 30_000u32.to_be_bytes()].concat());
+    assert_eq!(read(&f, 4 * GB), too_large);
 }
 
 /// A missing ink channel takes the RGB path without a memory warning, even under a small allowance.

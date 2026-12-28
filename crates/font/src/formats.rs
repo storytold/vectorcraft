@@ -16,6 +16,9 @@ impl Letters {
         match format {
             "svg" | "ufoz" if self.plan.anchors.positions_marks() => Err("Use a binary font format to preserve mark positioning.".into()),
             "svg" if self.plan.font_metrics.line_gap != 0 => Err("Set line gap to zero or choose a font format that stores line gap.".into()),
+            "svg" if self.plan.vertical_writing.as_ref().is_some_and(|vertical| vertical.line_gap != 0) => {
+                Err("Set vertical line gap to zero or choose a font format that stores it.".into())
+            }
             "svg" | "ufoz" if !self.plan.is_empty() => Err("Use a binary font format to preserve OpenType features.".into()),
             _ => Ok(()),
         }
@@ -31,16 +34,28 @@ pub fn export(letters: &Letters, family: &str, pairs: &str, format: &str) -> Res
     Ok(bytes)
 }
 
-/// The font file in `format`, with a warning for each metric that the format cannot hold and that was left out. A font
-/// feature that the format would lose is an error.
-pub fn export_with_warnings(letters: &Letters, family: &str, pairs: &str, format: &str) -> Result<(Vec<u8>, Vec<&'static str>), String> {
+/// The font that a proof or a preview is drawn from: the TTF file without the SVG glyphs, which proofs do not read.
+pub fn proof_font(letters: &Letters, family: &str, pairs: &str) -> Result<Vec<u8>, String> {
+    check_glyphs(letters, "ttf")?;
+    crate::design::compile_proof(letters, family.trim(), pairs)
+}
+
+/// Checks that `format` keeps the features of this font and that every character has a filled glyph.
+fn check_glyphs(letters: &Letters, format: &str) -> Result<(), String> {
     letters.check_format(format)?;
-    let family = family.trim();
     for (&ch, (path, _)) in letters.iter() {
         if !path.is_finite() || (path.area() == 0. && !crate::design::has_fill(path).map_err(|error| format!("{error}\n{ch}"))?) {
             return Err(crate::design::empty_glyph(ch));
         }
     }
+    Ok(())
+}
+
+/// The font file in `format`, with a warning for the metrics and the localized names that the format cannot hold and
+/// that were left out. A font feature that the format would lose is an error.
+pub fn export_with_warnings(letters: &Letters, family: &str, pairs: &str, format: &str) -> Result<(Vec<u8>, Vec<&'static str>), String> {
+    check_glyphs(letters, format)?;
+    let family = family.trim();
     let mut warnings = Vec::new();
     let bytes = match format {
         "ttf" => compile(letters, family, pairs),
@@ -430,14 +445,40 @@ fn ufo_windows_extents(letters: &Letters, ascent: i16, descent: i16) -> (f64, f6
     })
 }
 
+/// The localized names as `openTypeNameRecords` of a UFO, which has a number for each language and no language tags.
+fn ufo_name_records(metadata: &crate::metadata::FontMetadata, warnings: &mut Vec<&'static str>) -> String {
+    let mut records = String::new();
+    let mut left_out = false;
+    for name in &metadata.localized_names {
+        let Some(language) = name.windows_language_id() else {
+            left_out = true;
+            continue;
+        };
+        let encoding = if crate::metadata::is_supplementary(&name.text) { 10 } else { 1 };
+        let id = name.field.name_id();
+        let text = vectorcraft_svg::xml_escape(&name.text).replace('\r', "&#13;");
+        let _ = write!(
+            records,
+            "<dict><key>nameID</key><integer>{id}</integer><key>platformID</key><integer>3</integer><key>encodingID</key><integer>{encoding}</integer><key>languageID</key><integer>{language}</integer><key>string</key><string>{text}</string></dict>"
+        );
+    }
+    if left_out {
+        warnings.push("UFOZ omits localized names in languages without a Windows language ID.");
+    }
+    if records.is_empty() { records } else { format!("<key>openTypeNameRecords</key><array>{records}</array>") }
+}
+
 fn source(letters: &Letters, family: &str, pairs: &str, format: &str, warnings: &mut Vec<&'static str>) -> Result<Vec<u8>, String> {
     let metrics = letters.plan.font_metrics;
     let (ascent, descent) = metrics.vertical(letters.baseline);
     let space = metrics.space_advance;
     let mut kern = std::collections::BTreeMap::<char, Vec<(char, i16)>>::new();
+    let mut individual = std::collections::BTreeSet::new();
     for (a, b, n) in crate::design::parse_pairs(pairs)? {
         kern.entry(a).or_default().push((b, n));
+        individual.insert((a, b));
     }
+    let classes = &letters.plan.kerning_classes;
     let slug = family.replace(' ', "");
     let style = letters.plan.style.label();
     let angle = letters.plan.italic_angle;
@@ -445,7 +486,18 @@ fn source(letters: &Letters, family: &str, pairs: &str, format: &str, warnings: 
     let style_map = style.to_ascii_lowercase();
     let metadata = &letters.plan.metadata;
     let (major, minor) = metadata.version_parts()?;
+    // The vertical advance and origin of a character, when the font has vertical metrics.
+    let vertical = |ch: char, width: u16, path: Option<&BezPath>| -> Result<Option<(u16, i16)>, String> {
+        let Some(settings) = &letters.plan.vertical_writing else { return Ok(None) };
+        let top = path.map_or(Ok(None), |path| settings.own_top(ch, path))?;
+        settings.place(letters.baseline, crate::vertical::Measured { character: Some(ch), width, bounds: None, top }).map(Some)
+    };
     if format == "svg" {
+        let vertical = |ch: char, width: u16, path: Option<&BezPath>| -> Result<String, String> {
+            Ok(vertical(ch, width, path)?.map_or_else(String::new, |(advance, origin)| {
+                format!(r#" vert-origin-x="{}" vert-origin-y="{origin}" vert-adv-y="{advance}""#, f64::from(width) / 2.)
+            }))
+        };
         let descent = -descent;
         let mut heights = String::new();
         for (name, height) in [("cap-height", metrics.cap_height), ("x-height", metrics.x_height)] {
@@ -462,20 +514,32 @@ fn source(letters: &Letters, family: &str, pairs: &str, format: &str, warnings: 
             format!("<metadata id=\"font-metadata\">{}</metadata>", vectorcraft_svg::xml_escape(&json))
         };
         let mut svg = format!(
-            r#"<svg xmlns="http://www.w3.org/2000/svg">{metadata}<defs><font id="font-{slug}-{}" horiz-adv-x="600"><font-face font-family="{family}" font-weight="{}" font-style="{}" slope="{angle}" units-per-em="1000" ascent="{ascent}" descent="{descent}"{heights}/><missing-glyph/><glyph unicode=" " glyph-name="space" horiz-adv-x="{space}"/>"#,
+            r#"<svg xmlns="http://www.w3.org/2000/svg">{metadata}<defs><font id="font-{slug}-{}" horiz-adv-x="600"><font-face font-family="{family}" font-weight="{}" font-style="{}" slope="{angle}" units-per-em="1000" ascent="{ascent}" descent="{descent}"{heights}/><missing-glyph/><glyph unicode=" " glyph-name="space" horiz-adv-x="{space}"{}/>"#,
             style.replace(' ', ""),
             if letters.plan.style.bold() { "bold" } else { "normal" },
             if letters.plan.style.italic() { "italic" } else { "normal" },
+            vertical(' ', space, None)?,
         );
         for (&ch, (path, width)) in letters.iter() {
             let path = position_outline(path, letters.plan.bearing_offset(ch))?;
-            let _ =
-                write!(svg, r#"<glyph unicode="&#x{:X};" glyph-name="{}" horiz-adv-x="{width}" d="{}"/>"#, ch as u32, glyph_name(ch), path.to_svg());
+            let _ = write!(
+                svg,
+                r#"<glyph unicode="&#x{:X};" glyph-name="{}" horiz-adv-x="{width}"{} d="{}"/>"#,
+                ch as u32,
+                glyph_name(ch),
+                vertical(ch, *width, Some(&path))?,
+                path.to_svg()
+            );
         }
         for (left, entries) in kern {
             for (right, value) in entries {
                 let _ = write!(svg, r#"<hkern g1="{}" g2="{}" k="{}"/>"#, glyph_name(left), glyph_name(right), -i32::from(value));
             }
+        }
+        // SVG names no order for elements that share a pair, so a class pair leaves the individual pairs out.
+        let names = |glyphs: Vec<char>| glyphs.into_iter().map(glyph_name).collect::<Vec<_>>().join(",");
+        for (left, right, value) in classes.pairs_without(&individual)? {
+            let _ = write!(svg, r#"<hkern g1="{}" g2="{}" k="{}"/>"#, names(left), names(right), -i32::from(value));
         }
         svg.push_str("</font></defs></svg>");
         return Ok(svg.into_bytes());
@@ -514,27 +578,46 @@ fn source(letters: &Letters, family: &str, pairs: &str, format: &str, warnings: 
             let _ = write!(vertical_info, "<key>{key}</key><integer>{value}</integer>");
         }
     }
+    if let Some(settings) = &letters.plan.vertical_writing {
+        for (key, value) in [
+            ("openTypeVheaVertTypoAscender", crate::vertical::ASCENDER),
+            ("openTypeVheaVertTypoDescender", -crate::vertical::ASCENDER),
+            ("openTypeVheaVertTypoLineGap", settings.line_gap),
+        ] {
+            let _ = write!(vertical_info, "<key>{key}</key><integer>{value}</integer>");
+        }
+    }
+    // A glyph's vertical advance is an attribute of its advance element, and its origin is in its own property list.
+    let vertical = |ch: char, width: u16, path: Option<&BezPath>| -> Result<(String, String), String> {
+        Ok(vertical(ch, width, path)?.map_or_else(Default::default, |(advance, origin)| {
+            let origin = format!("<lib><dict><key>public.verticalOrigin</key><integer>{origin}</integer></dict></lib>");
+            (format!(r#" height="{advance}""#), origin)
+        }))
+    };
     let mut properties = format!("<key>versionMajor</key><integer>{major}</integer><key>versionMinor</key><integer>{minor}</integer>");
     for (_, key, value) in metadata.fields().filter(|(_, _, value)| !value.is_empty()) {
         let value = vectorcraft_svg::xml_escape(value).replace('\r', "&#13;");
         let _ = write!(properties, "<key>{key}</key><string>{value}</string>");
     }
+    properties.push_str(&ufo_name_records(metadata, warnings));
     put(
         "fontinfo.plist",
         plist(&format!(
             "<dict><key>familyName</key><string>{family}</string><key>styleName</key><string>{style}</string><key>styleMapFamilyName</key><string>{family}</string><key>styleMapStyleName</key><string>{style_map}</string><key>openTypeOS2WeightClass</key><integer>{weight}</integer><key>italicAngle</key><integer>{angle}</integer><key>unitsPerEm</key><integer>1000</integer><key>ascender</key><integer>{ascent}</integer><key>descender</key><integer>{descent}</integer>{vertical_info}{properties}</dict>"
         )),
     );
-    put("glyphs/space.glif", format!(r#"<glyph name="space" format="2"><advance width="{space}"/><unicode hex="0020"/></glyph>"#));
+    let (height, origin) = vertical(' ', space, None)?;
+    put("glyphs/space.glif", format!(r#"<glyph name="space" format="2"><advance width="{space}"{height}/><unicode hex="0020"/>{origin}</glyph>"#));
     let mut contents = String::from("<dict><key>space</key><string>space.glif</string>");
     for (&ch, (path, width)) in letters.iter() {
         let path = position_outline(path, letters.plan.bearing_offset(ch))?;
         let name = glyph_name(ch);
         let _ = write!(contents, "<key>{name}</key><string>{name}.glif</string>");
+        let (height, origin) = vertical(ch, *width, Some(&path))?;
         put(
             &format!("glyphs/{name}.glif"),
             format!(
-                r#"<glyph name="{name}" format="2"><advance width="{width}"/><unicode hex="{:04X}"/><outline>{}</outline></glyph>"#,
+                r#"<glyph name="{name}" format="2"><advance width="{width}"{height}/><unicode hex="{:04X}"/><outline>{}</outline>{origin}</glyph>"#,
                 ch as u32,
                 glif(&path)
             ),
@@ -550,8 +633,35 @@ fn source(letters: &Letters, family: &str, pairs: &str, format: &str, warnings: 
         }
         values.push_str("</dict>");
     }
+    // A group with one of these prefixes is a kerning class, and a pair of two glyphs comes before a pair of groups.
+    let group = |side: u8, name: &str| format!("public.kern{side}.{}", vectorcraft_svg::xml_escape(name));
+    let mut class_pairs = std::collections::BTreeMap::<&str, Vec<(&str, i16)>>::new();
+    for pair in &classes.pairs {
+        class_pairs.entry(pair.left.as_str()).or_default().push((pair.right.as_str(), pair.amount));
+    }
+    for (left, entries) in class_pairs {
+        let _ = write!(values, "<key>{}</key><dict>", group(1, left));
+        for (right, value) in entries {
+            let _ = write!(values, "<key>{}</key><integer>{value}</integer>", group(2, right));
+        }
+        values.push_str("</dict>");
+    }
     values.push_str("</dict>");
     put("kerning.plist", plist(&values));
+    if !classes.is_empty() {
+        let mut groups = String::from("<dict>");
+        for (side, classes) in [(1, &classes.left), (2, &classes.right)] {
+            for class in classes {
+                let _ = write!(groups, "<key>{}</key><array>", group(side, &class.name));
+                for ch in class.glyphs.iter().flat_map(|glyph| glyph.chars()) {
+                    let _ = write!(groups, "<string>{}</string>", glyph_name(ch));
+                }
+                groups.push_str("</array>");
+            }
+        }
+        groups.push_str("</dict>");
+        put("groups.plist", plist(&groups));
+    }
     vectorcraft_zip::store(&files)
 }
 
@@ -613,6 +723,63 @@ mod tests {
         assert!(FontMetadata { vendor_url: "https://example.com/<license>".into(), ..Default::default() }.validate().is_err());
         assert!(FontMetadata { vendor_url: "https://256.256.256.256/".into(), ..Default::default() }.validate().is_err());
         assert!(FontMetadata { designer_url: "https://example.com:8443/@designer".into(), ..Default::default() }.validate().is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn localized_names_are_written_beside_the_us_english_names() -> Result<(), String> {
+        use crate::{
+            metadata::{FontMetadata, LocalizedField, LocalizedName},
+            opentype::Features,
+        };
+        use skrifa::{FontRef, MetadataProvider as _, raw::TableProvider as _, string::StringId};
+        let names = [
+            ("de-DE", LocalizedField::Family, "Plakat"),
+            ("ja-JP", LocalizedField::Family, "𠮷書体"),
+            ("fr-FR", LocalizedField::License, "Sous <licence>"),
+            ("eo", LocalizedField::Style, "Regula"),
+        ];
+        let localized_names = names.map(|(language, field, text)| LocalizedName { language: language.into(), field, text: text.into() }).to_vec();
+        let mut letters = sample();
+        Features { metadata: FontMetadata { localized_names, ..Default::default() }, ..Default::default() }.apply(&mut letters)?;
+        for format in ["ttf", "otf"] {
+            let bytes = export(&letters, "Proof", "", format)?;
+            let font = FontRef::new(&bytes).map_err(|error| error.to_string())?;
+            for (language, field, text) in names {
+                let id = StringId::new(field.name_id());
+                let written = font.localized_strings(id).find(|name| name.language() == Some(language)).map(|name| name.to_string());
+                assert_eq!(written.as_deref(), Some(text), "{format} {language}");
+            }
+            let family = font.localized_strings(StringId::new(LocalizedField::Family.name_id())).english_or_first();
+            assert_eq!(family.map(|name| name.to_string()).as_deref(), Some("Proof"), "{format}");
+            let cmap = font.cmap().map_err(|error| error.to_string())?;
+            assert!(
+                cmap.encoding_records().iter().any(|record| (record.platform_id() as u16, record.encoding_id()) == (3, 10)),
+                "a name outside of the basic plane needs a full Unicode mapping"
+            );
+        }
+
+        let svg = String::from_utf8(export(&letters, "Proof", "", "svg")?).map_err(|error| error.to_string())?;
+        assert!(svg.contains("localizedNames") && svg.contains("Sous &lt;licence&gt;"));
+
+        let (ufoz, warnings) = export_with_warnings(&letters, "Proof", "", "ufoz")?;
+        assert_eq!(warnings, ["UFOZ omits localized names in languages without a Windows language ID."]);
+        let files = vectorcraft_zip::Archive::open(&ufoz, 20).map_err(|error| format!("{error:?}"))?;
+        let info = files.read("Proof.ufo/fontinfo.plist", 8192).map_err(|error| format!("{error:?}"))?.ok_or("Missing font information")?;
+        let info = String::from_utf8(info).map_err(|error| error.to_string())?;
+        for record in [
+            "<key>nameID</key><integer>1</integer><key>platformID</key><integer>3</integer><key>encodingID</key><integer>10</integer><key>languageID</key><integer>1041</integer>",
+            "<key>languageID</key><integer>1036</integer><key>string</key><string>Sous &lt;licence&gt;</string>",
+        ] {
+            assert!(info.contains(record), "{info}");
+        }
+        // The style name of the font itself is Regular.
+        assert!(!info.contains("<string>Regula</string>"), "{info}");
+
+        let only = LocalizedName { language: "eo".into(), field: LocalizedField::Style, text: "Regula".into() };
+        let mut warned = Vec::new();
+        let records = ufo_name_records(&FontMetadata { localized_names: vec![only], ..Default::default() }, &mut warned);
+        assert_eq!((records.as_str(), warned), ("", warnings), "a source without a name that it can hold has no list");
         Ok(())
     }
 
@@ -781,6 +948,106 @@ mod tests {
             assert!(export(&sample(), "Proof", "A  -20", format).is_err(), "{format}");
         }
     }
+    /// A, Á, V and W with one class of each side at -80, on which no feature or axis is set.
+    fn classed() -> Result<Letters, String> {
+        use crate::{kerning::PairAdjustment, opentype::Features};
+        let mut letters = sample();
+        let glyph = letters[&'A'].clone();
+        letters.glyphs.extend("ÁVW".chars().map(|ch| (ch, glyph.clone())));
+        let mut features = Features::default();
+        features.kerning_classes.add_class(true, "A & Á", "AÁ")?;
+        features.kerning_classes.add_class(false, "V", "VW")?;
+        features.kerning_classes.pairs.push(PairAdjustment { left: "A & Á".into(), right: "V".into(), amount: -80 });
+        features.apply(&mut letters)?;
+        Ok(letters)
+    }
+
+    /// How much the kerning of the font `bytes` changes the advance of the first glyph of `text`.
+    fn kerned(bytes: &[u8], text: &str) -> Result<i32, String> {
+        let font = harfrust::FontRef::from_index(bytes, 0).map_err(|error| error.to_string())?;
+        let data = harfrust::ShaperData::new(&font);
+        let mut buffer = harfrust::UnicodeBuffer::new();
+        buffer.push_str(text);
+        buffer.guess_segment_properties();
+        let shaped = data.shaper(&font).build().shape(buffer, harfrust::ShapeOptions::new());
+        Ok(shaped.glyph_positions().first().ok_or("No glyph was shaped.")?.x_advance - 600)
+    }
+
+    #[test]
+    fn compiled_fonts_kern_classes_and_let_an_individual_pair_replace_them() -> Result<(), String> {
+        use ttf_parser::gpos::{PairAdjustment, PositioningSubtable};
+
+        let letters = classed()?;
+        for format in ["ttf", "otf"] {
+            let bytes = export(&letters, "Proof", "", format)?;
+            for (text, amount) in [("AV", -80), ("ÁW", -80), ("VA", 0), ("AA", 0)] {
+                assert_eq!(kerned(&bytes, text)?, amount, "{format} {text}");
+            }
+            let bytes = export(&letters, "Proof", "AV 0", format)?;
+            let face = ttf_parser::Face::parse(&bytes, 0).map_err(|error| error.to_string())?;
+            let gpos = face.tables().gpos.ok_or("Missing GPOS table.")?;
+            assert_eq!(gpos.lookups.len(), 1, "{format}");
+            let subtables = gpos.lookups.get(0).ok_or("Missing GPOS lookup.")?.subtables;
+            assert_eq!(subtables.len(), 2, "{format}");
+            assert!(matches!(subtables.get(0), Some(PositioningSubtable::Pair(PairAdjustment::Format1 { .. }))), "{format}");
+            assert!(matches!(subtables.get(1), Some(PositioningSubtable::Pair(PairAdjustment::Format2 { .. }))), "{format}");
+
+            // The pairs of A do not take the class adjustment from the other glyphs after A.
+            let bytes = export(&letters, "Proof", "AV 0, ÁV -20, VA 15", format)?;
+            for (text, amount) in [("AV", 0), ("ÁV", -20), ("AW", -80), ("ÁW", -80), ("VA", 15)] {
+                assert_eq!(kerned(&bytes, text)?, amount, "{format} {text} with pairs");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn source_fonts_keep_kerning_classes_and_their_exceptions() -> Result<(), String> {
+        let letters = classed()?;
+        let svg = String::from_utf8(export(&letters, "Proof", "AV 0, ÁV -20", "svg")?).map_err(|error| error.to_string())?;
+        for kern in [
+            r#"<hkern g1="uni0041" g2="uni0056" k="0"/>"#,
+            r#"<hkern g1="uni00C1" g2="uni0056" k="20"/>"#,
+            r#"<hkern g1="uni0041,uni00C1" g2="uni0057" k="80"/>"#,
+        ] {
+            assert!(svg.contains(kern), "{kern} in {svg}");
+        }
+        assert_eq!(svg.matches("<hkern ").count(), 3);
+
+        let data = export(&letters, "Proof", "AV 0", "ufoz")?;
+        let files = vectorcraft_zip::entries(&data)?;
+        let read = |name: &str| {
+            let file = files.iter().find(|(file, _)| file == name).ok_or_else(|| format!("Missing {name}"))?;
+            String::from_utf8(file.1.clone()).map_err(|error| error.to_string())
+        };
+        let groups = read("Proof.ufo/groups.plist")?;
+        assert!(groups.contains("<key>public.kern1.A &amp; Á</key><array><string>uni0041</string><string>uni00C1</string></array>"), "{groups}");
+        assert!(groups.contains("<key>public.kern2.V</key><array><string>uni0056</string><string>uni0057</string></array>"), "{groups}");
+        let kerning = read("Proof.ufo/kerning.plist")?;
+        assert!(kerning.contains("<key>uni0041</key><dict><key>uni0056</key><integer>0</integer></dict>"), "{kerning}");
+        assert!(kerning.contains("<key>public.kern1.A &amp; Á</key><dict><key>public.kern2.V</key><integer>-80</integer></dict>"), "{kerning}");
+        Ok(())
+    }
+
+    #[test]
+    fn every_format_refuses_classes_with_unmapped_characters_and_positioned_marks() -> Result<(), String> {
+        let mut letters = classed()?;
+        letters.glyphs.remove(&'W');
+        for format in ["ttf", "otf", "woff2", "svg", "ufoz"] {
+            assert!(export(&letters, "Proof", "", format).is_err_and(|error| error.ends_with("\nW")), "{format}");
+        }
+        let mut letters = sample();
+        letters.glyphs.insert('\u{301}', letters[&'A'].clone());
+        let mut features =
+            crate::opentype::Features { base_anchors: "A=top:300:700".into(), mark_anchors: "\u{301}=top:300:0".into(), ..Default::default() };
+        features.apply(&mut letters)?;
+        assert!(export(&letters, "Proof", "", "ttf").is_ok());
+        features.kerning_classes.add_class(true, "Mark", "\u{301}")?;
+        features.apply(&mut letters)?;
+        assert!(export(&letters, "Proof", "", "ttf").is_err_and(|error| error.contains("mark positioning")));
+        Ok(())
+    }
+
     #[test]
     fn sparse_character_map_returns_an_error() {
         let mut letters = sample();

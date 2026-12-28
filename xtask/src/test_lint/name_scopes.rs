@@ -6,8 +6,8 @@
 
 use super::memo::Recent;
 use super::{
-    arm_end, block_arm_end, enclosing_open, is_ident, let_body, let_pattern_end, loop_body, matching, pattern_binds, skip_turbofish, skip_ws,
-    split_args, statement_end, words,
+    arm_end, block_arm_end, enclosing_open, is_ident, let_body, let_pattern_end, loop_body, matching, pattern_binds, pattern_places, skip_turbofish,
+    skip_ws, split_args, statement_end, words,
 };
 use std::cell::OnceCell;
 use std::collections::HashMap;
@@ -77,6 +77,14 @@ impl Binders {
             b.at + 3 <= pos && b.scope.0 < pos && pos < b.scope.1 && pattern_binds(&self.body, name, b.pattern.0, b.pattern.1) && active(b.at)
         };
         self.lets.get_or_init(|| lets(&self.body)).iter().rev().find(binds).map(|b| b.at)
+    }
+
+    /// Whether the `name` at `at` is one that the pattern of a `let` binds there.
+    pub(super) fn let_declares(&self, name: &[u8], at: usize) -> bool {
+        self.lets.get_or_init(|| lets(&self.body)).iter().any(|b| {
+            let (from, to) = b.pattern;
+            from <= at && at < to && pattern_places(&self.body, name, from, to).contains(&at)
+        })
     }
 
     /// The innermost `for` whose pattern binds `name` at `before`, the pattern itself included.

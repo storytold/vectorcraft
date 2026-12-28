@@ -113,7 +113,7 @@ fn flag(d: &DialogFields, key: &str) -> bool {
 }
 
 /// The JSON value a private marker or an edited definition is kept as in field `key`.
-fn json<'a>(d: &'a DialogFields, key: &str) -> Option<&'a Value> {
+pub(crate) fn json<'a>(d: &'a DialogFields, key: &str) -> Option<&'a Value> {
     match d.get(key)? {
         FieldValue::Json(value) => Some(value),
         _ => None,
@@ -153,7 +153,7 @@ pub fn open(app: &mut VectorcraftApp, name: Option<&str>) -> Result<Value, Strin
         None => target(app).ok_or("no brush selected")?,
     };
     let def = app.run("brush.get", json!({ "name": name }))?;
-    let b: Brush = serde_json::from_value(def.clone()).map_err(|e| e.to_string())?;
+    let b = Brush::from_value(def.clone()).map_err(|e| e.to_string())?;
     let mut f = fields(&b, def)?;
     f.insert("__brush".into(), json!(b.name));
     if let Some(st) = app.session.active() {
@@ -421,7 +421,7 @@ pub(super) fn open_new(app: &mut VectorcraftApp, ty: &str, ids: Option<Value>) -
         }
         def[key] = art;
     }
-    let mut b: Brush = serde_json::from_value(def).map_err(|e| e.to_string())?;
+    let mut b = Brush::from_value(def).map_err(|e| e.to_string())?;
     b.sanitize();
     let def = serde_json::to_value(&b).map_err(|e| e.to_string())?;
     let mut f = fields(&b, def)?;
@@ -844,27 +844,3 @@ fn confirm(app: &mut VectorcraftApp, d: &DialogFields) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests;
-
-#[cfg(test)]
-mod document_tests {
-    use super::*;
-    use crate::dialogs::tests_export;
-
-    #[test]
-    fn brush_options_does_not_rename_the_other_drawings_brush() {
-        let (mut app, _) = tests_export::app(1);
-        open(&mut app, Some("Diamonds")).unwrap();
-        tests_export::set(&mut app, "name", json!("Source diamonds"));
-        app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
-        let previous = app.run("brush.get", json!({"name": "Diamonds"})).unwrap();
-        let undo = app.session.active().unwrap().history.undo.len();
-        let error = tests_export::try_confirm(&mut app).expect_err("Brush Options must refuse the other drawing");
-        assert!(error.contains("original drawing"), "{error}");
-        assert_eq!(app.run("brush.get", json!({"name": "Diamonds"})).unwrap(), previous);
-        assert_eq!(app.session.active().unwrap().history.undo.len(), undo);
-        assert_eq!(tests_export::fields(&app)["name"], "Source diamonds");
-        app.run("document.activate", json!({"index": 0})).unwrap();
-        tests_export::try_confirm(&mut app).unwrap();
-        assert_eq!(app.run("brush.get", json!({"name": "Source diamonds"})).unwrap()["name"], "Source diamonds");
-    }
-}

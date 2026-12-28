@@ -61,66 +61,6 @@ fn measure_type_by_glyph_bounds_is_checked_and_resizes_the_box() {
     assert_eq!(app.selection_box().unwrap().rect, em);
 }
 
-/// With Keep Bounding Box Square to the Page on, the box is the bounds on the page as soon as the preference
-/// changes, and the Rotate field still shows the angle the object keeps: 0 turns the object upright about the
-/// panel's reference point on that box.
-#[test]
-fn the_rotate_field_shows_the_kept_angle_of_a_box_kept_square() {
-    let mut app = new_app();
-    app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 100, "height": 50})).unwrap();
-    app.run("object.rotate", json!({"angle": 30})).unwrap();
-    let revision = app.session.active().unwrap().revision;
-    let turned = app.selection_box().unwrap();
-    assert!((turned.angle - 30.0).abs() < 1e-9, "{turned:?}");
-    set_pref(&mut app, "boundingBoxStaysSquare", true);
-    let (square, page) = (app.selection_box().unwrap(), app.selection_page_box().unwrap());
-    assert!(square.angle == 0.0 && (square.rect.width() - page.rect.width()).abs() < 1e-6, "{square:?}");
-    set_pref(&mut app, "boundingBoxStaysSquare", false);
-    assert_eq!(app.selection_box(), Some(turned));
-    set_pref(&mut app, "boundingBoxStaysSquare", true);
-    assert_eq!(app.session.active().unwrap().revision, revision);
-
-    app.ui.transform_panel.reference_point = 0;
-    let mut p = panel(app);
-    assert_eq!(degrees(&p, "Rotate"), Some(30.0));
-    p.type_into("Rotate", "0");
-    p.frame();
-    assert_eq!(degrees(&p, "Rotate"), Some(0.0));
-    // The rectangle is 100 × 50 again, turned about the top-left corner of the box it had on the page.
-    let about = square.rect.origin();
-    let center = about + (craft_geom::Affine::rotate(30f64.to_radians()) * (Point::new(150.0, 125.0) - about).to_point()).to_vec2();
-    let now = p.app().selection_page_box().unwrap().rect;
-    assert!((now.width() - 100.0).abs() < 1e-6 && (now.height() - 50.0).abs() < 1e-6, "{now:?}");
-    assert!(now.center().distance(center) < 1e-6, "{now:?}, not about {center:?}");
-}
-
-/// Object › Transform › Rotate Bounding Box… asks for an angle and turns the box, not the art, in
-/// one undo step: the panel then shows the box's angle.
-#[test]
-fn rotate_bounding_box_menu_item_turns_the_box_by_the_dialog_angle() {
-    let mut app = new_app();
-    app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 100, "height": 50})).unwrap();
-    // The menu item as a click runs it: its params ask for the angle in a dialog.
-    let entry = crate::menus::menu_entries(&app)
-        .into_iter()
-        .find(|e| e.path == ["Object", "Transform"] && e.label == "Rotate Bounding Box…")
-        .expect("menu item");
-    let (id, p) = crate::menus::click_target(&entry.label, entry.command.as_deref().unwrap(), &entry.params);
-    app.adopt_context(&crate::testing::ui_context());
-    crate::menus::invoke(&mut app, &id, p);
-    set_dialog_field(&mut app, "angle", json!(90));
-    let bounds = |app: &VectorcraftApp| {
-        let st = app.session.doc().unwrap();
-        st.doc.bounds_of(&st.selection.objects, false)
-    };
-    let art = bounds(&app);
-    let undo = app.session.doc().unwrap().history.undo.len();
-    confirm_dialog(&mut app);
-    assert_eq!(app.session.doc().unwrap().history.undo.len(), undo + 1);
-    assert_eq!(bounds(&app), art, "the art stays where it is");
-    assert_eq!(degrees(&panel(app), "Rotate"), Some(90.0));
-}
-
 /// With the Corner Tool active and its Use Last Corner Radius on, a radius or kind set on a live
 /// rectangle, linked or per corner, on a live polygon or in the Corners pop-up becomes the tool's.
 /// An edit canceled with Escape does not.
@@ -1668,6 +1608,26 @@ fn align_to_pixel_grid_state_is_measured_once_per_revision() {
     });
 }
 
+/// The command of each option check box reverses its preference, and its state follows. Scale Corners has no row in the
+/// panel's menu.
+#[test]
+fn the_option_check_boxes_have_commands_that_reverse_them() {
+    let mut app = new_app();
+    for id in [SCALE_CORNERS, SCALE_STROKES] {
+        for _ in 0..2 {
+            let before = checked(&app, id).unwrap_or_else(|| panic!("{id} has a check"));
+            let prefs = (app.session.prefs.scale_corners, app.session.prefs.scale_strokes);
+            assert_eq!(before, if id == SCALE_CORNERS { prefs.0 } else { prefs.1 }, "{id}");
+            app.run(id, json!({})).unwrap();
+            let after = (app.session.prefs.scale_corners, app.session.prefs.scale_strokes);
+            assert_eq!(after, if id == SCALE_CORNERS { (!prefs.0, prefs.1) } else { (prefs.0, !prefs.1) }, "{id}");
+            assert_eq!(checked(&app, id), Some(!before), "{id}");
+        }
+    }
+    let listed = |id: &str| menu_rows(&app).iter().any(|row| matches!(row, PanelRow::Command(command) if *command == CommandRef::new(id)));
+    assert!(listed(SCALE_STROKES) && !listed(SCALE_CORNERS));
+}
+
 /// Align New Objects to Pixel Grid shows and toggles the active document's setting, follows a
 /// switch to another document, and is unavailable with no document open.
 #[test]
@@ -1695,99 +1655,6 @@ fn align_new_objects_menu_item_toggles_the_active_document() {
     app.session.set_active(1);
     app.run(ID, json!({})).unwrap();
     assert_eq!((on(&app, 0), on(&app, 1)), (true, false));
-}
-
-/// An app with a document and the Transform panel closed.
-fn app_without_transform_panel() -> VectorcraftApp {
-    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
-    app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
-    if crate::panel_docking::visible(&app, "transform") {
-        app.run("window.panel.close", json!({"panel": "transform"})).unwrap();
-    }
-    assert!(!crate::panel_docking::visible(&app, "transform"));
-    app.session.take_shape_drawn();
-    app
-}
-
-/// With Show on Shape Creation on, a shape drawn by a command or with OK in a shape tool's dialog
-/// shows the closed Transform panel; with it off, after a canceled dialog, for other edits, for
-/// saved steps and in Presentation Mode the panel stays closed.
-#[test]
-fn show_on_shape_creation_shows_the_transform_panel_after_a_shape() {
-    let ctx = crate::testing::ui_context();
-    let visible = |app: &VectorcraftApp| crate::panel_docking::visible(app, "transform");
-    let rect = json!({"x": 10, "y": 10, "width": 40, "height": 30});
-
-    let mut app = app_without_transform_panel();
-    app.run("shape.rectangle", rect.clone()).unwrap();
-    show_on_shape_creation(&mut app, &ctx);
-    assert!(!visible(&app), "off: the panel stays closed");
-
-    let mut app = app_without_transform_panel();
-    // A selected rectangle to move, drawn while the preference is off.
-    let id = app.run("shape.rectangle", rect.clone()).unwrap()["id"].as_u64().unwrap();
-    app.session.take_shape_drawn();
-    set_pref(&mut app, "showOnShapeCreation", true);
-    let x0 = |app: &VectorcraftApp| app.session.active().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap().geometric_bounds().unwrap().x0;
-    let before = x0(&app);
-    app.run("object.move", json!({"dx": 5, "dy": 0})).unwrap();
-    assert_eq!(x0(&app), before + 5.0, "the move moved the rectangle");
-    show_on_shape_creation(&mut app, &ctx);
-    assert!(!visible(&app), "an edit that draws no shape");
-    app.replay("shape.rectangle", rect.clone()).unwrap();
-    show_on_shape_creation(&mut app, &ctx);
-    assert!(!visible(&app), "saved steps");
-    // A dialog that is canceled draws nothing; OK draws the shape. The dialogs open in the window.
-    app.adopt_context(&ctx);
-    app.run("tool.select", json!({"tool": "ellipse"})).unwrap();
-    crate::dialogs::open_tool_dialog(&mut app, "ellipse", json!({"x": 10.0, "y": 10.0}));
-    cancel_dialog(&mut app);
-    show_on_shape_creation(&mut app, &ctx);
-    assert!(!visible(&app), "a canceled dialog");
-    crate::dialogs::open_tool_dialog(&mut app, "ellipse", json!({"x": 10.0, "y": 10.0}));
-    confirm_dialog(&mut app);
-    show_on_shape_creation(&mut app, &ctx);
-    assert!(visible(&app), "OK in the Ellipse dialog");
-    // Shown already: another shape leaves it showing.
-    app.run("shape.polygon", json!({"cx": 100, "cy": 100, "radius": 30})).unwrap();
-    show_on_shape_creation(&mut app, &ctx);
-    assert!(visible(&app), "a shape with the panel showing");
-
-    // Presentation Mode keeps the panels hidden, also once it ends.
-    let mut app = app_without_transform_panel();
-    set_pref(&mut app, "showOnShapeCreation", true);
-    app.ui.screen_mode = 3;
-    app.run("shape.star", json!({"cx": 100, "cy": 100, "radius1": 30, "radius2": 15, "points": 5})).unwrap();
-    show_on_shape_creation(&mut app, &ctx);
-    app.ui.screen_mode = 0;
-    show_on_shape_creation(&mut app, &ctx);
-    assert!(!visible(&app), "Presentation Mode");
-
-    // A floating Transform panel in front stays showing (Window › Transform would close it).
-    let mut app = app_without_transform_panel();
-    set_pref(&mut app, "showOnShapeCreation", true);
-    app.run("window.panel.float", json!({"panel": "transform"})).unwrap();
-    assert!(visible(&app));
-    app.run("shape.line", json!({"x1": 0, "y1": 0, "x2": 50, "y2": 50})).unwrap();
-    show_on_shape_creation(&mut app, &ctx);
-    assert!(visible(&app), "a floating panel");
-}
-
-/// The app's frame shows the Transform panel after a shape is drawn, with Show on Shape Creation
-/// on, and leaves it closed with it off.
-#[test]
-fn a_frame_after_a_shape_shows_the_transform_panel() {
-    let ctx = crate::testing::ui_context();
-    let rect = json!({"x": 10, "y": 10, "width": 40, "height": 30});
-    for on in [false, true] {
-        let mut app = app_without_transform_panel();
-        set_pref(&mut app, "showOnShapeCreation", on);
-        crate::tests::synthetic::key_frame(&mut app, &ctx, vec![]);
-        assert!(!crate::panel_docking::visible(&app, "transform"));
-        app.run("shape.rectangle", rect.clone()).unwrap();
-        crate::tests::synthetic::key_frame(&mut app, &ctx, vec![]);
-        assert_eq!(crate::panel_docking::visible(&app, "transform"), on, "on: {on}");
-    }
 }
 
 /// The selected live polygon's side count.
@@ -2051,6 +1918,41 @@ fn length_fields_show_the_document_units_decimals() {
     app.run("tool.select", json!({"tool": "artboard"})).unwrap();
     let p = panel(app);
     assert_eq!(p.value("Width"), Some("105.8333 mm".to_owned()), "the Artboard tool's fields");
+}
+
+/// With Smaller Steps for X, Y, W and H in Large Units on, the Up arrow moves the fields by 0.1 cm and by 1 mm in the
+/// panel, the Control bar and the Artboard tool's fields. With it off, the default, both units step by 1. The rulers are
+/// the document's: on its own ruler an artboard keeps its X wherever it moves.
+#[test]
+fn the_length_fields_step_by_their_units_own_step_with_the_preference_on() {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+    let stepped = |p: &mut Panel, name: &str| {
+        p.type_into(name, "5");
+        p.click_role(name, Role::SPIN_BUTTON);
+        p.key(Key::ArrowUp, Modifiers::NONE);
+        p.numeric_role(name, Role::SPIN_BUTTON).and_then(|n| n.value).unwrap()
+    };
+    assert!(!new_app().session.prefs.transform_unit_steps, "off by default");
+    type Draw = fn(&mut VectorcraftApp, &mut Ui);
+    let fields: [(&str, &str, Draw); _] =
+        [("the panel", "selection", show), ("the Control bar", "selection", bar), ("the Artboard tool's fields", "artboard", show)];
+    for (place, tool, draw) in fields {
+        for (on, units, step) in [(false, "Centimeters", 1.0), (true, "Centimeters", 0.1), (true, "Millimeters", 1.0)] {
+            let mut app = new_app();
+            app.run("document.setUnits", json!({"units": units})).unwrap();
+            app.run("view.globalRulers", json!({"global": true})).unwrap();
+            app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 100, "height": 50})).unwrap();
+            app.run("tool.select", json!({"tool": tool})).unwrap();
+            set_pref(&mut app, "transformUnitSteps", on);
+            let mut p = Panel::new(app, draw);
+            p.room(egui::vec2(1600.0, 900.0));
+            for name in ["X position", "Width"] {
+                let value = stepped(&mut p, name);
+                assert!((value - 5.0 - step).abs() < 1e-6, "{place}, {name} in {units}, preference {on}: {value}");
+            }
+        }
+    }
 }
 
 /// #11696: in a document measured in pixels, a W or H typed with a fraction of a pixel sizes a rectangle exactly, in the

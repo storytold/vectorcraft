@@ -4,10 +4,13 @@
 
 use std::sync::Arc;
 
-use craft_geom::{Affine, Point, Rect, shapes};
+use craft_geom::{Affine, FillRule, Point, Rect, shapes};
 use serde_json::json;
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::{Appearance, CharStyle, Document, Effect, ImageBlob, ImageObject, LiveShape, Node, NodeKind, Symbol, TextKind, TextObject};
+use vectorcraft_doc::{
+    Appearance, AppearanceItem, CharStyle, Document, Effect, ImageBlob, ImageObject, Knockout, LiveShape, Node, NodeKind, Symbol, TextKind,
+    TextObject,
+};
 use vectorcraft_render::{Rendered, Renderer, effects};
 
 use crate::*;
@@ -315,6 +318,257 @@ fn a_groups_fill_below_its_members_keeps_its_shadow_in_pdf() {
     assert_written("a group's fill below its members", &d);
 }
 
+fn effect(id: &str, params: serde_json::Value) -> Effect {
+    Effect { id: id.into(), params, visible: true }
+}
+
+fn offset_path() -> Effect {
+    effect("path.offsetPath", json!({"offset": 10.0}))
+}
+
+/// A red rectangle, 40 by 20 pt around (80, 70), whose Rasterize image a Transform effect turns by 90°.
+fn turned_image(d: &mut Document) -> Node {
+    let n = rect(d, Rect::new(60.0, 60.0, 100.0, 80.0), Color::rgb(1.0, 0.0, 0.0));
+    let raster = effect(effects::RASTERIZE, json!({"useDocumentResolution": false, "resolution": 288, "background": "transparent"}));
+    with(with(n, raster), effect("distort.transform", json!({"rotate": 90})))
+}
+
+/// Where the images in the layers of `d` are.
+fn image_places(d: &Document) -> Vec<Affine> {
+    let mut places = vec![];
+    d.walk(|n| {
+        if let NodeKind::Image(im) = &n.kind {
+            places.push(im.xf);
+        }
+    });
+    places
+}
+
+/// The art that PDF and SVG get of `d`, and the PDF read back, look like the canvas, with nothing left
+/// out, and its objects have ids of their own. Returns the art for PDF.
+fn assert_exports_match_canvas(what: &str, d: &Document) -> Document {
+    let canvas = render(d);
+    let pdf = crate::flatten_raster_effects(d).unwrap();
+    let svg = crate::cmd::rasterfx::flatten_pixel_effects(d).unwrap();
+    let written = crate::cmd::rasterfx::export_pdf_with_report(d, &Default::default()).unwrap();
+    assert!(written.warnings.is_empty(), "{what}: {:?}", written.warnings);
+    let back = vectorcraft_pdf::import(&written.bytes).unwrap();
+    for (format, art) in [("PDF art", &pdf), ("SVG art", &svg), ("PDF read back", &back)] {
+        let diff = mean_diff(&canvas, &render(art));
+        assert!(diff < 0.004, "{what}, {format}: {:.2}% off", diff * 100.0);
+    }
+    for art in [&pdf, &svg] {
+        let mut seen = std::collections::HashSet::new();
+        art.walk(|n| assert!(seen.insert(n.id), "{what}: two objects have the id {}", n.id));
+    }
+    pdf
+}
+
+/// The geometry effects of a group or layer reshape the path that a member's image is made of in the
+/// exports too, and the member's Transform effect then turns the image.
+#[test]
+fn a_groups_effects_reshape_the_image_of_a_member_in_the_exports() {
+    let transform = |params| effect("distort.transform", params);
+    let grouped = |fx: Vec<Effect>| {
+        let mut d = Document::new(200.0, 200.0);
+        let member = turned_image(&mut d);
+        let mut g = Node::group(d.alloc_id(), vec![Arc::new(member)]);
+        g.appearance.effects = fx;
+        (d, g)
+    };
+    let mut cases = vec![];
+
+    let (mut d, g) = grouped(vec![offset_path()]);
+    add(&mut d, g);
+    cases.push(("a group", d));
+
+    let (mut d, g) = grouped(vec![offset_path(), transform(json!({"moveH": 65, "copies": 1}))]);
+    add(&mut d, g);
+    cases.push(("a copied group", d));
+
+    let (mut d, inner) = grouped(vec![offset_path()]);
+    let mut outer = Node::group(d.alloc_id(), vec![Arc::new(inner)]);
+    outer.appearance.effects = vec![transform(json!({"moveV": 20}))];
+    add(&mut d, outer);
+    cases.push(("a nested group", d));
+
+    let (mut d, mut g) = grouped(vec![offset_path()]);
+    let clip = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 85.0)), Appearance::default());
+    g.children_mut().unwrap().insert(0, Arc::new(clip));
+    g.set_clips(true);
+    add(&mut d, g);
+    cases.push(("a clip group", d));
+
+    let mut d = Document::new(200.0, 200.0);
+    let member = turned_image(&mut d);
+    add(&mut d, member);
+    Arc::make_mut(&mut d.layers[0]).appearance.effects.push(offset_path());
+    cases.push(("a layer", d));
+
+    for (what, d) in cases {
+        let canvas = render(&d);
+        // Beside the turned rectangle, 70 to 90 pt across, inside the 10 pt that Offset Path adds.
+        assert_eq!(canvas.pixel(65, 75)[..3], [255, 0, 0], "{what}: the canvas");
+        let flat = assert_exports_match_canvas(what, &d);
+        let places = image_places(&flat);
+        assert!(!places.is_empty(), "{what}: an image");
+        for xf in places {
+            let [a, b, ..] = xf.as_coeffs();
+            assert!(a.abs() < 1e-6 && b.abs() > 0.01, "{what}: the image is turned: {xf:?}");
+        }
+    }
+}
+
+/// A group's own stroke goes around the shape that the image of a member is made of in the exports too.
+#[test]
+fn a_groups_own_stroke_paints_the_shape_of_a_members_image_in_the_exports() {
+    let mut d = Document::new(200.0, 200.0);
+    let member = turned_image(&mut d);
+    let mut g = Node::group(d.alloc_id(), vec![Arc::new(member)]);
+    g.appearance = Appearance::basic(Paint::None, Paint::solid(Color::rgb(0.0, 0.0, 1.0)), 16.0).into();
+    add(&mut d, g);
+    let flat = assert_exports_match_canvas("a stroke", &d);
+    assert_eq!(render(&flat).pixel(65, 70)[..3], [0, 0, 255], "the outer half of the stroke");
+    assert_eq!(image_places(&flat).len(), 1);
+}
+
+/// A Pathfinder effect of a group combines the shape that the image of a member is made of, as its
+/// Transform effect turns it, with the other members in the exports too.
+#[test]
+fn a_groups_pathfinder_effect_combines_the_shape_of_a_members_image_in_the_exports() {
+    let mut d = Document::new(200.0, 200.0);
+    let member = turned_image(&mut d);
+    let plain = rect(&mut d, Rect::new(85.0, 60.0, 120.0, 80.0), Color::rgb(1.0, 0.0, 0.0));
+    let mut g = Node::group(d.alloc_id(), vec![Arc::new(member), Arc::new(plain)]);
+    g.appearance.effects = vec![effect("pathfinder.add", json!({}))];
+    add(&mut d, g);
+    // In the turned rectangle, beside the other one.
+    assert_eq!(render(&d).pixel(75, 55)[..3], [255, 0, 0], "the canvas");
+    let flat = assert_exports_match_canvas("a Pathfinder effect", &d);
+    assert_eq!(render(&flat).pixel(75, 55)[..3], [255, 0, 0], "the shape of the member");
+}
+
+/// A member without a Rasterize effect stays a path beside the image of another member, and type that
+/// the group's effects only move stays type.
+#[test]
+fn members_without_an_image_stay_vector_beside_one_in_the_exports() {
+    let green = Color::rgb(0.0, 0.6, 0.0);
+    let mut d = Document::new(200.0, 200.0);
+    let member = turned_image(&mut d);
+    let plain = rect(&mut d, Rect::new(130.0, 60.0, 150.0, 80.0), green);
+    let mut g = Node::group(d.alloc_id(), vec![Arc::new(member), Arc::new(plain)]);
+    g.appearance.effects = vec![offset_path()];
+    add(&mut d, g);
+    let flat = assert_exports_match_canvas("a path", &d);
+    assert_eq!(image_places(&flat).len(), 1);
+    let mut widths = vec![];
+    flat.walk(|n| {
+        if n.appearance.has_drawn_fill() || n.appearance.has_drawn_stroke() {
+            widths.extend(n.path_data().and_then(|p| p.bounds()).map(|b| b.width().round()));
+        }
+    });
+    assert_eq!(widths, [40.0], "the path with its offset");
+
+    let mut d = Document::new(200.0, 200.0);
+    let member = turned_image(&mut d);
+    let style = CharStyle { size: 40.0, fill: Paint::solid(green), ..Default::default() };
+    let text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(TextObject::point(Point::new(20.0, 160.0), "Ab", style))));
+    let mut g = Node::group(d.alloc_id(), vec![Arc::new(member), Arc::new(text)]);
+    g.appearance.effects = vec![effect("distort.transform", json!({"moveH": 15}))];
+    add(&mut d, g);
+    let flat = assert_exports_match_canvas("type", &d);
+    let mut type_objects = 0;
+    flat.walk(|n| type_objects += usize::from(matches!(n.kind, NodeKind::Text(_))));
+    assert_eq!((type_objects, image_places(&flat).len()), (1, 1));
+}
+
+/// A group without effects, fills or strokes of its own leaves the image of a member as it is outside
+/// the group.
+#[test]
+fn a_plain_group_leaves_the_image_of_a_member_in_the_exports() {
+    let flat = |in_group: bool| {
+        let mut d = Document::new(200.0, 200.0);
+        let member = turned_image(&mut d);
+        let n = if in_group { Node::group(d.alloc_id(), vec![Arc::new(member)]) } else { member };
+        add(&mut d, n);
+        assert_exports_match_canvas("a plain group", &d)
+    };
+    let places = image_places(&flat(true));
+    assert_eq!(places.len(), 1);
+    assert_eq!(places, image_places(&flat(false)));
+}
+
+/// How many images the layers of `d` place.
+fn image_keys(d: &Document) -> usize {
+    let mut keys = std::collections::HashSet::new();
+    d.walk(|n| {
+        if let NodeKind::Image(im) = &n.kind {
+            keys.insert(im.key.clone());
+        }
+    });
+    keys.len()
+}
+
+/// The copies that a member's Transform effect moves share one image when the group's effects give them
+/// the same shape.
+#[test]
+fn copies_of_a_members_image_with_one_shape_share_it_in_the_exports() {
+    let mut d = Document::new(200.0, 200.0);
+    let mut member = turned_image(&mut d);
+    member.appearance.effects[1] = effect("distort.transform", json!({"moveV": 50, "copies": 2}));
+    let mut group = Node::group(d.alloc_id(), vec![Arc::new(member)]);
+    group.appearance.effects = vec![offset_path()];
+    add(&mut d, group);
+
+    let flat = assert_exports_match_canvas("a copied member", &d);
+    assert_eq!(image_places(&flat).len(), 3);
+    // The two moved copies share one. The original, which no Transform effect moves, has its own.
+    assert_eq!(image_keys(&flat), 2);
+}
+
+/// The copies of a group of many members share the image of each member.
+#[test]
+fn copies_of_a_group_share_the_images_of_its_members_in_the_exports() {
+    let mut d = Document::new(200.0, 200.0);
+    let mut members = vec![];
+    for i in 0..9 {
+        let mut member = turned_image(&mut d);
+        member.transform(Affine::translate((f64::from(i) * 5.0, 0.0)), false);
+        members.push(Arc::new(member));
+    }
+    let mut group = Node::group(d.alloc_id(), members);
+    group.appearance.effects = vec![offset_path(), effect("distort.transform", json!({"moveV": 50, "copies": 1}))];
+    add(&mut d, group);
+
+    let flat = assert_exports_match_canvas("a copied group", &d);
+    assert_eq!(image_places(&flat).len(), 18);
+    assert_eq!(image_keys(&flat), 9);
+}
+
+/// A group in a symbol keeps its effects, fills and members in the art for PDF and SVG: each instance
+/// applies the effects at its own size, and its overrides name the members by their place.
+#[test]
+fn a_symbols_group_with_a_members_image_stays_live_in_the_exports() {
+    let mut d = Document::new(200.0, 200.0);
+    let member = turned_image(&mut d);
+    let plain = rect(&mut d, Rect::new(130.0, 60.0, 150.0, 80.0), Color::rgb(0.0, 0.6, 0.0));
+    let mut g = Node::group(d.alloc_id(), vec![Arc::new(member), Arc::new(plain.clone())]);
+    g.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
+    g.appearance.set_contents_at(1);
+    g.appearance.effects = vec![offset_path()];
+    let appearance = g.appearance.clone();
+    d.symbols.push(Symbol { dynamic: true, name: "Mark".into(), art: Arc::new(g) });
+    let inst = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: Affine::IDENTITY });
+    add(&mut d, inst);
+    for flat in [crate::flatten_raster_effects(&d).unwrap(), crate::cmd::rasterfx::flatten_pixel_effects(&d).unwrap()] {
+        let art = &flat.symbols[0].art;
+        assert_eq!(art.appearance, appearance);
+        let [image, path] = art.children().unwrap().as_slice() else { panic!("the two members") };
+        assert!(matches!(image.kind, NodeKind::Image(_)), "{image:?}");
+        assert_eq!(path.kind, plain.kind);
+    }
+}
+
 /// Checks that PDF export writes the shadow on a fill of type's own, below and above its characters
 /// and over a painted frame, and that the characters over the fill stay type.
 #[test]
@@ -344,6 +598,88 @@ fn a_shadow_on_types_own_fill_is_written_to_pdf() {
     }
 }
 
+/// Checks that PDF export writes the white background that a Rasterize paints on a stroke of no weight,
+/// one of type's own and one of its frame, also when the type is a clipping path. A dark rectangle lies
+/// behind the type.
+#[test]
+fn a_white_rasterize_on_a_stroke_of_no_weight_of_type_is_written_to_pdf() {
+    for (on_frame, clips) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut d = Document::new(200.0, 200.0);
+        let dark = rect(&mut d, Rect::new(0.0, 0.0, 200.0, 200.0), Color::rgb(0.1, 0.1, 0.3));
+        add(&mut d, dark);
+        let mut row = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 0.0);
+        let white = Effect { id: effects::RASTERIZE.into(), params: json!({"background": "white"}), visible: true };
+        row.stroke_mut().unwrap().effects.push(white);
+        let style = CharStyle { size: 120.0, fill: Paint::solid(Color::rgb(0.8, 0.1, 0.1)), ..Default::default() };
+        let mut text = TextObject::point(Point::ZERO, "H", style);
+        text.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(20.0, 20.0, 180.0, 180.0)) };
+        text.type_path_paint = on_frame.then(|| Box::new(row.clone()));
+        let mut n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)));
+        if !on_frame {
+            n.appearance = row.into();
+        }
+        if clips {
+            n.set_clipping_path(true);
+            let blue = rect(&mut d, Rect::new(0.0, 0.0, 200.0, 200.0), Color::rgb(0.0, 0.0, 1.0));
+            n = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(n), Arc::new(blue)], clip: true });
+        }
+        add(&mut d, n);
+
+        let what = format!("on the frame {on_frame}, clipping {clips}");
+        let white = |img: &Rendered| img.pixels.as_chunks::<4>().0.iter().filter(|p| p[..3].iter().all(|v| *v > 240)).count();
+        let canvas = render(&d);
+        let pdf = crate::cmd::rasterfx::export_pdf(&d, &Default::default()).unwrap();
+        let written = render(&vectorcraft_pdf::import(&pdf).unwrap());
+        assert!(white(&canvas) > 1000, "{what}: the background is drawn: {} pixels", white(&canvas));
+        assert!(white(&written) > 1000, "{what}: the background is written: {} pixels", white(&written));
+        assert!(mean_diff(&canvas, &written) < 0.02, "{what}");
+    }
+}
+
+/// Checks that PDF export writes the white background that a Rasterize paints on a stroke of no weight
+/// of a group, of a layer and of an instance of a symbol whose art has a stroke of no weight.
+#[test]
+fn a_white_rasterize_on_a_stroke_of_no_weight_of_a_container_is_written_to_pdf() {
+    let weightless = || Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 0.0);
+    for holder in ["group", "layer", "symbol instance"] {
+        let mut d = Document::new(200.0, 200.0);
+        let mut row = weightless();
+        row.stroke_mut().unwrap().effects.push(Effect { id: effects::RASTERIZE.into(), params: json!({"background": "white"}), visible: true });
+        let mut member = rect(&mut d, Rect::new(50.0, 50.0, 150.0, 150.0), Color::rgb(0.8, 0.1, 0.1));
+        let n = match holder {
+            "group" => {
+                let mut g = Node::group(d.alloc_id(), vec![Arc::new(member)]);
+                g.appearance = row.into();
+                g
+            }
+            "layer" => {
+                Arc::make_mut(&mut d.layers[0]).appearance = row.into();
+                member
+            }
+            _ => {
+                member.appearance.items.extend(weightless().items);
+                d.symbols.push(Symbol { dynamic: false, name: "S".into(), art: Arc::new(member) });
+                let mut n = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "S".into(), xf: Affine::IDENTITY });
+                n.appearance = row.into();
+                n
+            }
+        };
+        add(&mut d, n);
+
+        let red = |img: &Rendered| img.pixels.as_chunks::<4>().0.iter().filter(|p| p[0] > 150 && p[1] < 60 && p[2] < 60).count();
+        // On transparency, a file without the image has no white pixels.
+        let clear = |d: &Document| Renderer::new().render_region(d, Rect::new(0.0, 0.0, 200.0, 200.0), 1.0, false);
+        let white = |img: &Rendered| img.pixels.as_chunks::<4>().0.iter().filter(|p| p.iter().all(|v| *v > 240)).count();
+        let pdf = vectorcraft_pdf::import(&crate::cmd::rasterfx::export_pdf(&d, &Default::default()).unwrap()).unwrap();
+        for (what, d) in [("the canvas", &d), ("the file", &pdf)] {
+            let img = clear(d);
+            assert_eq!(red(&img), 0, "{holder}, {what}: the white image covers the art");
+            assert!(white(&img) > 9000, "{holder}, {what}: {} opaque white pixels", white(&img));
+        }
+        assert!(mean_diff(&render(&d), &render(&pdf)) < 0.02, "{holder}");
+    }
+}
+
 fn type_over_blue_frame(d: &mut Document, frame_effects: Vec<Effect>) -> Node {
     let style = CharStyle { size: 120.0, fill: Paint::None, ..Default::default() };
     let mut text = TextObject::point(Point::ZERO, "H", style);
@@ -359,8 +695,13 @@ fn assert_pdf_blends_with_blue_frame(d: &Document, what: &str) {
     let imported = render(&vectorcraft_pdf::import(&pdf).unwrap());
     let canvas = render(d);
     // Red multiplied over the blue frame is dark in both channels. The unblended paints are bright in one.
-    let at =
-        (20..180).flat_map(|y| (20..180).map(move |x| (y * 200 + x) * 4)).min_by_key(|&at| canvas.pixels[at].max(canvas.pixels[at + 2])).unwrap();
+    // A pixel whose neighbors are as dark: an image's own pixels lie elsewhere at a sharp edge.
+    let darkness = |x: usize, y: usize| {
+        let around = (y - 1..=y + 1).flat_map(|y| (x - 1..=x + 1).map(move |x| (y * 200 + x) * 4));
+        around.map(|at| canvas.pixels[at].max(canvas.pixels[at + 2])).max()
+    };
+    let (x, y) = (20..180).flat_map(|y| (20..180).map(move |x| (x, y))).min_by_key(|&(x, y)| darkness(x, y)).unwrap();
+    let at = (y * 200 + x) * 4;
     let expected = &canvas.pixels[at..at + 3];
     let actual = &imported.pixels[at..at + 3];
     assert!(expected[0] < 16 && expected[2] < 128, "{what}, the effect darkens the blue frame: {expected:?}");
@@ -437,9 +778,378 @@ fn pdf_keeps_a_type_strokes_multiply_shadow_blended_with_its_frame() {
     assert_pdf_blends_with_blue_frame(&d, "Multiply shadow on a Normal stroke");
 }
 
+/// A fill with a Multiply shadow and a blur is one image, which holds the frame that the shadow
+/// blends with.
+#[test]
+fn pdf_keeps_a_blurred_type_fills_multiply_shadow_blended_with_its_frame() {
+    let offset = Effect { id: "path.offsetPath".into(), params: json!({"offset": 5}), visible: true };
+    let rasterize = Effect { id: effects::RASTERIZE.into(), params: json!({"useDocumentResolution": false, "resolution": 72}), visible: true };
+    let translate = Effect { id: "distort.transform".into(), params: json!({"moveH": 5}), visible: true };
+    for (what, frame_effects) in [
+        ("plain frame", vec![]),
+        ("blurred frame", vec![blur()]),
+        ("offset frame", vec![offset]),
+        ("rasterized and moved frame", vec![rasterize, translate]),
+    ] {
+        let mut d = Document::new(200.0, 200.0);
+        let mut t = type_over_blue_frame(&mut d, frame_effects);
+        t.appearance = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0).into();
+        t.appearance.set_contents_at(1);
+        let params = json!({"mode": "multiply", "color": "#ff0000", "x": 30, "y": 8, "blur": 0, "opacity": 100});
+        t.appearance.fill_mut().unwrap().effects = vec![Effect { params, ..shadow() }, blur()];
+        add(&mut d, t);
+
+        assert_pdf_blends_with_blue_frame(&d, what);
+    }
+}
+
+/// A Multiply fill under a Normal Inner Glow of the object blends with the art behind on the canvas,
+/// and the export says that the image does not.
+#[test]
+fn pdf_warns_of_a_blended_fill_under_the_objects_inner_glow() {
+    for blend in [vectorcraft_color::BlendMode::Multiply, vectorcraft_color::BlendMode::Normal] {
+        let (mut d, mut n) = over_blue_square(false);
+        n.appearance.fill_mut().unwrap().blend = blend;
+        let params = json!({"mode": "normal", "color": "#888888", "blur": 4, "opacity": 75});
+        n.appearance.effects.push(Effect { id: "stylize.innerGlow".into(), params, visible: true });
+        add(&mut d, n);
+        let r = crate::cmd::rasterfx::export_pdf_with_report(&d, &Default::default()).unwrap();
+        let lost = usize::from(blend != vectorcraft_color::BlendMode::Normal);
+        assert_eq!(r.warnings, vec![crate::cmd::rasterfx::BLENDS_LOST; lost], "{blend:?}");
+    }
+}
+
+/// A blue square, and over it type "H" without paint on its characters or a path.
+fn over_blue_square(on_type: bool) -> (Document, Node) {
+    let mut d = Document::new(200.0, 200.0);
+    let square = rect(&mut d, Rect::new(5.0, 5.0, 195.0, 195.0), Color::rgb(0.0, 0.0, 1.0));
+    add(&mut d, square);
+    let n = if on_type {
+        let style = CharStyle { size: 120.0, fill: Paint::None, ..Default::default() };
+        Node::new(d.alloc_id(), NodeKind::Text(Box::new(TextObject::point(Point::new(40.0, 140.0), "H", style))))
+    } else {
+        rect(&mut d, Rect::new(50.0, 50.0, 110.0, 130.0), Color::BLACK)
+    };
+    (d, n)
+}
+
+/// A fill or stroke with a raster effect, of type or of a path, blends with the art behind the
+/// object in PDF: with its own blend mode when the effect changes it, and with that of its shadow.
+#[test]
+fn pdf_blends_a_fill_with_a_raster_effect_with_the_art_behind_the_object() {
+    let red = || Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+    let shadow = || Effect {
+        id: "stylize.dropShadow".into(),
+        params: json!({"mode": "multiply", "color": "#ff0000", "x": 30, "y": 8, "blur": 0, "opacity": 100}),
+        visible: true,
+    };
+    for on_type in [true, false] {
+        let (mut d, mut n) = over_blue_square(on_type);
+        n.appearance = Appearance::basic(red(), Paint::None, 0.0).into();
+        let fill = n.appearance.fill_mut().unwrap();
+        fill.blend = vectorcraft_color::BlendMode::Multiply;
+        fill.effects.push(blur());
+        add(&mut d, n);
+        assert_pdf_blends_with_blue_frame(&d, &format!("type {on_type}, blurred Multiply fill"));
+
+        let (mut d, mut n) = over_blue_square(on_type);
+        n.appearance = Appearance::basic(red(), red(), 6.0).into();
+        n.appearance.fill_mut().unwrap().effects.push(blur());
+        n.appearance.stroke_mut().unwrap().effects.push(shadow());
+        add(&mut d, n);
+        assert_pdf_blends_with_blue_frame(&d, &format!("type {on_type}, Multiply shadow of the stroke"));
+
+        let (mut d, mut n) = over_blue_square(on_type);
+        n.appearance = Appearance::basic(red(), Paint::None, 0.0).into();
+        n.appearance.fill_mut().unwrap().effects.push(blur());
+        n.appearance.effects.push(shadow());
+        add(&mut d, n);
+        assert_pdf_blends_with_blue_frame(&d, &format!("type {on_type}, Multiply shadow of the object"));
+    }
+}
+
+/// The image of a Multiply fill's Rasterize effect, moved by a Transform effect of the fill or of the
+/// object, blends with the art behind the object in PDF. One image can't also hold a shadow that keeps
+/// its own mode, and the export says so.
+#[test]
+fn pdf_blends_a_moved_rasterize_image_with_the_art_behind_the_object() {
+    let rasterize = || Effect { id: effects::RASTERIZE.into(), params: json!({"useDocumentResolution": false, "resolution": 72}), visible: true };
+    let moved = || Effect { id: "distort.transform".into(), params: json!({"moveH": 5}), visible: true };
+    let params = json!({"mode": "normal", "color": "#0000ff", "x": 30, "y": 8, "blur": 0, "opacity": 100});
+    let shadow = || Effect { params: params.clone(), ..shadow() };
+    let zero_blur = Effect { params: json!({"radius": 0}), ..blur() };
+    for (on_fill, own, lost) in [
+        (vec![rasterize(), moved()], vec![], 0),
+        (vec![rasterize()], vec![moved()], 0),
+        (vec![rasterize(), moved(), shadow()], vec![], 0),
+        (vec![rasterize(), shadow(), moved()], vec![], 1),
+        (vec![rasterize(), shadow(), moved(), blur()], vec![], 0),
+        (vec![rasterize(), moved()], vec![zero_blur], 1),
+    ] {
+        let what = format!("{on_fill:?}, {own:?}");
+        let (mut d, mut n) = over_blue_square(false);
+        n.appearance = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0).into();
+        n.appearance.effects = own;
+        let fill = n.appearance.fill_mut().unwrap();
+        fill.blend = vectorcraft_color::BlendMode::Multiply;
+        fill.effects = on_fill;
+        add(&mut d, n);
+        let r = crate::cmd::rasterfx::export_pdf_with_report(&d, &Default::default()).unwrap();
+        assert_eq!(r.warnings, vec![crate::cmd::rasterfx::BLENDS_LOST; lost], "{what}");
+        // Red multiplies with blue to black inside the image. The image that loses the mode stays red.
+        let black = |drawn: Rendered| drawn.pixel(80, 90)[..3].iter().all(|v| *v < 16);
+        assert!(black(render(&d)), "{what}: the canvas");
+        assert_eq!(black(render(&vectorcraft_pdf::import(&r.bytes).unwrap())), lost == 0, "{what}: the PDF");
+    }
+}
+
+/// The opacity of a fill does not fade the white that its Rasterize effect paints under it.
+#[test]
+fn pdf_keeps_the_white_of_a_translucent_rasterized_fill_opaque() {
+    let (mut d, mut n) = over_blue_square(false);
+    n.appearance = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0).into();
+    let fill = n.appearance.fill_mut().unwrap();
+    (fill.opacity, fill.blend) = (0.5, vectorcraft_color::BlendMode::Multiply);
+    let params = json!({"background": "white", "useDocumentResolution": false, "resolution": 72});
+    fill.effects.push(Effect { id: effects::RASTERIZE.into(), params, visible: true });
+    add(&mut d, n);
+    let pdf = crate::cmd::rasterfx::export_pdf(&d, &Default::default()).unwrap();
+    // Half red on white is pink, and pink multiplies with blue to half blue.
+    for (what, drawn) in [("canvas", render(&d)), ("PDF", render(&vectorcraft_pdf::import(&pdf).unwrap()))] {
+        let pixel = drawn.pixel(80, 90);
+        assert!(pixel[0] < 16 && pixel[1] < 16 && (112..=144).contains(&pixel[2]), "{what}: {pixel:?}");
+    }
+}
+
+/// The characters, and the plain stroke next to them, stay type between the images of the fills
+/// that blend with the art behind. Without a blend mode, one image holds all the type.
+#[test]
+fn the_characters_stay_type_beside_a_blended_blurred_fill() {
+    for blend in [vectorcraft_color::BlendMode::Multiply, vectorcraft_color::BlendMode::Normal] {
+        let (mut d, mut n) = over_blue_square(true);
+        let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
+        t.runs[0].style.fill = Paint::solid(Color::rgb(1.0, 1.0, 1.0));
+        let plain = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::solid(Color::rgb(0.0, 1.0, 0.0)), 2.0);
+        let (mut lower, stroke) = (plain.items[0].clone(), plain.items[1].clone());
+        let AppearanceItem::Fill(fill) = &mut lower else { panic!("the fill comes first") };
+        fill.blend = blend;
+        fill.effects.push(blur());
+        let upper = lower.clone();
+        n.appearance.items = vec![lower, stroke, upper];
+        n.appearance.set_contents_at(2);
+        add(&mut d, n);
+
+        let flat = crate::flatten_raster_effects(&d).unwrap();
+        let mut art = vec![];
+        flat.layers[0].walk(&mut |n| match &n.kind {
+            NodeKind::Text(_) => art.push(("type", n.blend, n.appearance.items.len(), n.appearance.contents_at())),
+            NodeKind::Image(_) => art.push(("image", n.blend, 0, 0)),
+            _ => {}
+        });
+        let want = if blend == vectorcraft_color::BlendMode::Multiply {
+            vec![("image", blend, 0, 0), ("type", vectorcraft_color::BlendMode::Normal, 1, 1), ("image", blend, 0, 0)]
+        } else {
+            vec![("image", blend, 0, 0)]
+        };
+        assert_eq!(art, want, "{blend:?}");
+    }
+}
+
+#[test]
+fn over_budget_type_rows_stay_in_one_image_and_warn_about_blends() {
+    use crate::cmd::rasterfx::{BLENDS_LOST, export_pdf_with_report, rows_over_budget, split_at};
+
+    let (mut d, mut n) = over_blue_square(true);
+    n.appearance = Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0).into();
+    let fill = n.appearance.fill_mut().unwrap();
+    fill.blend = vectorcraft_color::BlendMode::Multiply;
+    fill.effects.push(blur());
+    let id = n.id;
+    assert_eq!(split_at(&d, &n), 0);
+    add(&mut d, n);
+
+    vectorcraft_doc::live::with_copy_room(1, || {
+        let n = d.node(id).unwrap();
+        assert_eq!(split_at(&d, n), n.appearance.items.len());
+        let flat = crate::flatten_raster_effects(&d).unwrap();
+        assert!(matches!(flat.node(id).unwrap().kind, NodeKind::Image(_)));
+        let pdf = export_pdf_with_report(&d, &Default::default()).unwrap();
+        assert_eq!(pdf.warnings, [BLENDS_LOST]);
+    });
+
+    // The image holds the painted frame that the fill blends with.
+    let n = d.node_mut(id).unwrap();
+    let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
+    t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(20.0, 20.0, 180.0, 180.0)) };
+    t.type_path_paint = Some(Box::new(Appearance::basic(Paint::solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None, 0.0)));
+    vectorcraft_doc::live::with_copy_room(1, || {
+        let flat = crate::flatten_raster_effects(&d).unwrap();
+        assert!(matches!(flat.node(id).unwrap().kind, NodeKind::Image(_)));
+    });
+
+    // A moved Rasterize image on the frame triggers staging and still shares the type's image.
+    let NodeKind::Text(t) = &mut d.node_mut(id).unwrap().kind else { panic!("type") };
+    t.type_path_paint.as_mut().unwrap().effects = vec![
+        Effect { id: effects::RASTERIZE.into(), params: json!({"useDocumentResolution": false, "resolution": 72}), visible: true },
+        Effect { id: "distort.transform".into(), params: json!({"moveH": 5}), visible: true },
+    ];
+    vectorcraft_doc::live::with_copy_room(1, || {
+        assert!(rows_over_budget(&d, d.node(id).unwrap()));
+        let flat = crate::flatten_raster_effects(&d).unwrap();
+        assert!(matches!(flat.node(id).unwrap().kind, NodeKind::Image(_)));
+        let pdf = export_pdf_with_report(&d, &Default::default()).unwrap();
+        assert_eq!(pdf.warnings, [BLENDS_LOST]);
+    });
+}
+
+#[test]
+fn pdf_warns_of_inner_glow_blends_on_translucent_fills_and_strokes() {
+    use crate::cmd::rasterfx::{BLENDS_LOST, export_pdf_with_report, splits_for_blends};
+    use vectorcraft_color::{Gradient, GradientPaint};
+
+    for on_fill in [true, false] {
+        for (opacity, stop_opacity, mode) in [(1.0, 1.0, "multiply"), (0.5, 1.0, "multiply"), (1.0, 0.5, "multiply"), (0.5, 1.0, "normal")] {
+            let (mut d, mut n) = over_blue_square(false);
+            let mut gradient = Gradient::default();
+            gradient.stops[0].opacity = stop_opacity;
+            let paint = Paint::Gradient(Box::new(GradientPaint::new(gradient)));
+            let (fill, stroke) = if on_fill { (paint, Paint::None) } else { (Paint::None, paint) };
+            n.appearance = Appearance::basic(fill, stroke, 6.0).into();
+            let inner =
+                Effect { id: "stylize.innerGlow".into(), params: json!({"mode": mode, "color": "#888888", "blur": 4, "opacity": 75}), visible: true };
+            if on_fill {
+                n.appearance.fill_mut().unwrap().opacity = opacity;
+            } else {
+                n.appearance.stroke_mut().unwrap().opacity = opacity;
+            }
+            let translucent = opacity < 1.0 || stop_opacity < 1.0;
+            for (on_object, isolate, opaque_fill) in [(false, false, false), (true, false, false), (true, true, false), (true, false, true)] {
+                let mut art = n.clone();
+                art.isolate = isolate;
+                if on_object {
+                    art.appearance.effects.push(inner.clone());
+                } else if on_fill {
+                    art.appearance.fill_mut().unwrap().effects.push(inner.clone());
+                } else {
+                    art.appearance.stroke_mut().unwrap().effects.push(inner.clone());
+                }
+                let mut two_rows = art.clone();
+                two_rows.appearance.items.push(Appearance::default_art().items[0].clone());
+                assert!(!splits_for_blends(&two_rows));
+                add(&mut d, if opaque_fill { two_rows } else { art });
+
+                let pdf = export_pdf_with_report(&d, &Default::default()).unwrap();
+                // The object's glow also paints inside a stroke, where there is no paint.
+                let shows_behind = translucent || (on_object && !on_fill);
+                assert_eq!(
+                    pdf.warnings.iter().any(|w| w == BLENDS_LOST),
+                    mode == "multiply" && shows_behind && !isolate && !opaque_fill,
+                    "fill {on_fill}, opacity {opacity}, stop {stop_opacity}, mode {mode}, object {on_object}, isolate {isolate}, opaque {opaque_fill}"
+                );
+                d.remove(n.id).unwrap();
+            }
+        }
+    }
+}
+
+/// Feather and Gaussian Blur with positive radii make the edges of an opaque fill translucent, and
+/// type without fills of its own shows what is behind translucent characters. A Multiply Inner Glow
+/// blends with the art behind in both cases.
+#[test]
+fn pdf_warns_of_inner_glow_blends_over_soft_edges_and_translucent_characters() {
+    use crate::cmd::rasterfx::{BLENDS_LOST, export_pdf_with_report};
+    use vectorcraft_color::{Gradient, GradientPaint};
+
+    let inner =
+        Effect { id: "stylize.innerGlow".into(), params: json!({"mode": "multiply", "color": "#888888", "blur": 4, "opacity": 75}), visible: true };
+    let warns = |d: &Document| export_pdf_with_report(d, &Default::default()).unwrap().warnings.iter().any(|w| w == BLENDS_LOST);
+    for effect in ["stylize.feather", "blur.gaussian"] {
+        for radius in [0, 4] {
+            for on_object in [false, true] {
+                let (mut d, mut n) = over_blue_square(false);
+                n.appearance.fill_mut().unwrap().effects.push(Effect { id: effect.into(), params: json!({"radius": radius}), visible: true });
+                if on_object {
+                    n.appearance.effects.push(inner.clone());
+                } else {
+                    n.appearance.fill_mut().unwrap().effects.push(inner.clone());
+                }
+                add(&mut d, n);
+                assert_eq!(warns(&d), radius > 0, "{effect}, radius {radius}, object {on_object}");
+            }
+        }
+    }
+    for translucent in [true, false] {
+        let (mut d, mut n) = over_blue_square(true);
+        let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
+        let mut gradient = Gradient::default();
+        gradient.stops[0].opacity = if translucent { 0.5 } else { 1.0 };
+        t.runs[0].style.fill = Paint::Gradient(Box::new(GradientPaint::new(gradient)));
+        n.appearance.effects = vec![inner.clone()];
+        add(&mut d, n);
+        assert_eq!(warns(&d), translucent, "translucent characters: {translucent}");
+    }
+}
+
+#[test]
+fn a_blended_row_splits_only_without_an_inner_glow_that_shows() {
+    use crate::cmd::rasterfx::{BLENDS_LOST, export_pdf_with_report, splits_for_blends};
+    use vectorcraft_color::BlendMode;
+
+    for on_fill in [true, false] {
+        for (mode, opacity, splits) in [("screen", 75, false), ("multiply", 75, false), ("screen", 0, true)] {
+            let (mut d, mut n) = over_blue_square(false);
+            let white = Paint::solid(Color::WHITE);
+            let (fill, stroke) = if on_fill { (white, Paint::None) } else { (Paint::None, white) };
+            n.appearance = Appearance::basic(fill, stroke, 6.0).into();
+            let inner = Effect {
+                id: "stylize.innerGlow".into(),
+                params: json!({"mode": mode, "color": "#888888", "blur": 4, "opacity": opacity}),
+                visible: true,
+            };
+            if on_fill {
+                let row = n.appearance.fill_mut().unwrap();
+                row.blend = BlendMode::Multiply;
+                row.effects.push(inner);
+            } else {
+                let row = n.appearance.stroke_mut().unwrap();
+                row.blend = BlendMode::Multiply;
+                row.effects.push(inner);
+            }
+            assert_eq!(splits_for_blends(&n), splits, "fill {on_fill}, mode {mode}, opacity {opacity}");
+            add(&mut d, n);
+            let pdf = export_pdf_with_report(&d, &Default::default()).unwrap();
+            assert_eq!(pdf.warnings.iter().any(|w| w == BLENDS_LOST), !splits, "fill {on_fill}, mode {mode}, opacity {opacity}");
+        }
+    }
+}
+
+/// One image holds the blur and the Multiply shadow of a fill, or of an object, so the export says
+/// that the shadow does not blend with the art behind, once for all such objects.
+#[test]
+fn pdf_warns_once_of_blend_modes_an_image_loses() {
+    let shadow = Effect { params: json!({"mode": "multiply", "x": 6, "y": 6, "blur": 0, "opacity": 75}), ..shadow() };
+    for on_fill in [true, false] {
+        let mut d = Document::new(200.0, 200.0);
+        for x in [20.0, 110.0] {
+            let mut n = rect(&mut d, Rect::new(x, 40.0, x + 50.0, 90.0), Color::rgb(0.2, 0.4, 0.9));
+            let both = vec![shadow.clone(), blur()];
+            if on_fill {
+                n.appearance.fill_mut().unwrap().effects = both;
+            } else {
+                n.appearance.effects = both;
+            }
+            add(&mut d, n);
+        }
+        let r = crate::cmd::rasterfx::export_pdf_with_report(&d, &Default::default()).unwrap();
+        assert_eq!(r.warnings, [crate::cmd::rasterfx::BLENDS_LOST], "on the fill: {on_fill}");
+    }
+}
+
 #[test]
 fn pdf_keeps_the_glyph_clip_with_raster_effects_on_the_types_own_paint() {
-    for (stroke, layer) in [(false, false), (false, true), (true, false), (true, true)] {
+    for case in 0..8 {
+        let (stroke, layer, whole) = (case & 1 != 0, case & 2 != 0, case & 4 != 0);
+        let what = format!("stroke {stroke}, layer {layer}, on the type as a whole {whole}");
         let mut d = Document::new(200.0, 200.0);
         let text = TextObject::point(Point::new(35.0, 145.0), "H", CharStyle { size: 130.0, ..Default::default() });
         let mut clip = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)));
@@ -447,7 +1157,7 @@ fn pdf_keeps_the_glyph_clip_with_raster_effects_on_the_types_own_paint() {
         let (fill, line) = if stroke { (Paint::None, red) } else { (red, Paint::None) };
         clip.appearance = Appearance::basic(fill, line, if stroke { 4.0 } else { 0.0 }).into();
         let effect = if stroke { shadow() } else { blur() };
-        clip.appearance.effects_mut(Some(usize::from(stroke))).unwrap().push(effect);
+        clip.appearance.effects_mut((!whole).then_some(usize::from(stroke))).unwrap().push(effect);
         let region = effects::clip_region_path(&clip).unwrap();
         let blue = rect(&mut d, Rect::new(75.0, 0.0, 200.0, 200.0), Color::rgb(0.0, 0.0, 1.0));
         if layer {
@@ -468,9 +1178,305 @@ fn pdf_keeps_the_glyph_clip_with_raster_effects_on_the_types_own_paint() {
                 clips.push(effects::clip_outline(first));
             }
         });
-        assert_eq!(clips, vec![effects::clip_outline(&region)], "stroke {stroke}, layer {layer}");
+        assert_eq!(clips, vec![effects::clip_outline(&region)], "{what}");
         let pdf = crate::cmd::rasterfx::export_pdf(&d, &Default::default()).unwrap();
         let imported = vectorcraft_pdf::import(&pdf).unwrap();
-        assert!(mean_diff(&render(&d), &render(&imported)) < 0.02, "stroke {stroke}, layer {layer}");
+        assert!(mean_diff(&render(&d), &render(&imported)) < 0.02, "{what}");
     }
+}
+
+/// A 200 pt page filled with `color`.
+fn page(color: Color) -> Document {
+    let mut d = Document::new(200.0, 200.0);
+    let back = rect(&mut d, Rect::new(0.0, 0.0, 200.0, 200.0), color);
+    add(&mut d, back);
+    d
+}
+
+fn dark_page() -> Document {
+    page(Color::rgb(0.1, 0.1, 0.3))
+}
+
+/// The square from 40 to 160 pt with a black stroke of `width`, or without a `width` a red fill at 50%
+/// opacity, whose own effects are `fx`.
+fn painted_square(d: &mut Document, width: Option<f64>, fx: Vec<Effect>) -> Node {
+    let mut look = match width {
+        Some(width) => Appearance::basic(Paint::None, Paint::solid(Color::BLACK), width),
+        None => Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0),
+    };
+    look.fill_mut().unwrap().opacity = 0.5;
+    *look.effects_mut(Some(usize::from(width.is_some()))).unwrap() = fx;
+    Node::path(d.alloc_id(), shapes::rectangle(Rect::new(40.0, 40.0, 160.0, 160.0)), look)
+}
+
+/// A clip group with the clipping path `clip` and a blue rectangle.
+fn clipping_blue(d: &mut Document, clip: Node) -> Node {
+    let blue = rect(d, Rect::new(80.0, 80.0, 190.0, 190.0), Color::rgb(0.0, 0.0, 1.0));
+    Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(blue)], clip: true })
+}
+
+/// A Rasterize effect on white with 10 pt around the art.
+fn on_white() -> Effect {
+    Effect { id: effects::RASTERIZE.into(), params: json!({"background": "white", "addAround": 10.0}), visible: true }
+}
+
+/// What a clipping path paints with raster effects reads back from PDF as the canvas draws it, and the
+/// art stays clipped to the path, whether or not the path is marked as a clipping path.
+#[test]
+fn pdf_writes_the_raster_effects_of_a_clipping_paths_fill_and_strokes() {
+    for marked in [true, false] {
+        let cases = [
+            ("Drop Shadow on the fill", None, vec![shadow()]),
+            ("white Rasterize on a weighted stroke", Some(4.0), vec![on_white()]),
+            ("white Rasterize on a stroke of no weight", Some(0.0), vec![on_white()]),
+            // The bake makes a group of pieces of these clipping paths.
+            ("white Rasterize after Offset Path", Some(0.0), vec![effect("path.offsetPath", json!({"offset": -20})), on_white()]),
+            ("white Rasterize before a rotation", Some(0.0), vec![on_white(), effect("distort.transform", json!({"rotate": 30}))]),
+        ];
+        for (what, width, fx) in cases {
+            let mut d = if width.is_some() { dark_page() } else { page(Color::WHITE) };
+            let mut clip = painted_square(&mut d, width, fx);
+            clip.set_clipping_path(marked);
+            let group = clipping_blue(&mut d, clip);
+            add(&mut d, group);
+            assert_written(&format!("{what}, marked {marked}"), &d);
+        }
+    }
+}
+
+#[test]
+fn pdf_keeps_the_shadow_of_a_clipping_paths_fill_inside_a_knockout_group() {
+    let mut d = page(Color::WHITE);
+    let mut clip = painted_square(&mut d, None, vec![shadow()]);
+    clip.set_clipping_path(true);
+    let group = clipping_blue(&mut d, clip);
+    let mut around = Node::group(d.alloc_id(), vec![Arc::new(group)]);
+    around.knockout = Knockout::On;
+    add(&mut d, around);
+    assert_written("Drop Shadow on a clipping path's fill inside a knockout group", &d);
+}
+
+#[test]
+fn pdf_places_a_clipping_paths_rasterized_stroke_with_an_outline_stroke_on_its_fill() {
+    let mut d = dark_page();
+    let mut clip = painted_square(&mut d, Some(4.0), vec![on_white(), effect("distort.transform", json!({"rotate": 30}))]);
+    let fill = clip.appearance.fill_mut().unwrap();
+    fill.paint = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+    fill.effects.push(effect("path.outlineStroke", json!({})));
+    let group = clipping_blue(&mut d, clip);
+    add(&mut d, group);
+    assert_written("Outline Stroke on the fill and rotated white Rasterize on the stroke", &d);
+}
+
+/// The image of a clipping path's own Rasterize effect moves with the Transform effect after it, as on
+/// the canvas.
+#[test]
+fn pdf_places_the_rasterize_image_of_a_clipping_path_by_its_transform() {
+    for marked in [true, false] {
+        let mut d = dark_page();
+        let mut clip = painted_square(&mut d, Some(4.0), vec![]);
+        clip.appearance.effects = vec![on_white(), effect("distort.transform", json!({"rotate": 30}))];
+        clip.set_clipping_path(marked);
+        let group = clipping_blue(&mut d, clip);
+        add(&mut d, group);
+        assert_written(&format!("marked {marked}"), &d);
+    }
+}
+
+#[test]
+fn pdf_keeps_the_hole_of_a_compound_clipping_path_with_a_drop_shadow() {
+    for marked in [true, false] {
+        let mut d = page(Color::WHITE);
+        let square = painted_square(&mut d, None, vec![shadow()]);
+        let children = [Rect::new(40.0, 40.0, 160.0, 160.0), Rect::new(83.0, 83.0, 150.0, 150.0)]
+            .into_iter()
+            .map(|r| Arc::new(Node::path(d.alloc_id(), shapes::rectangle(r), Appearance::default())))
+            .collect();
+        let mut clip = Node::new(square.id, NodeKind::Compound { children, rule: FillRule::EvenOdd });
+        clip.appearance = square.appearance.clone();
+        clip.set_clipping_path(marked);
+        let group = clipping_blue(&mut d, clip);
+        add(&mut d, group);
+        assert_written(&format!("marked {marked}"), &d);
+        let pdf = crate::cmd::rasterfx::export_pdf(&d, &Default::default()).unwrap();
+        let written = render(&vectorcraft_pdf::import(&pdf).unwrap());
+        let (hole, ring) = (written.pixel(120, 120), written.pixel(155, 120));
+        assert!(hole[0] > 240 && hole[2] > 240, "the hole shows the page: {hole:?}");
+        assert!(ring[0] < 15 && ring[2] > 240, "the blue art shows beside the hole: {ring:?}");
+    }
+}
+
+/// In a knockout group, a clip group and its clipping path's stroke are one element: the translucent
+/// stroke blends over the clipped art instead of knocking it out.
+#[test]
+fn pdf_keeps_a_clip_group_with_a_painted_clipping_path_one_knockout_element() {
+    let mut d = page(Color::WHITE);
+    let mut clip = painted_square(&mut d, Some(24.0), vec![shadow()]);
+    clip.appearance.stroke_mut().unwrap().opacity = 0.5;
+    clip.set_clipping_path(true);
+    let group = clipping_blue(&mut d, clip);
+    let id = group.id;
+    let mut around = Node::group(d.alloc_id(), vec![Arc::new(group)]);
+    around.knockout = Knockout::On;
+
+    // The same art in a symbol.
+    let mut in_symbol = page(Color::WHITE);
+    in_symbol.raise_next_id(d.peek_next_id());
+    in_symbol.symbols.push(Symbol { dynamic: false, name: "Knockout".into(), art: Arc::new(around.clone()) });
+    let instance = Node::new(in_symbol.alloc_id(), NodeKind::SymbolInstance { symbol: "Knockout".into(), xf: Affine::IDENTITY });
+    add(&mut in_symbol, instance);
+    let flat = crate::flatten_raster_effects(&in_symbol).unwrap();
+    let apart = &flat.symbols[0].art.children().unwrap()[0];
+    assert_eq!((apart.clips(), apart.knockout), (false, Knockout::Off), "in a symbol");
+
+    let mut in_mask = page(Color::WHITE);
+    in_mask.raise_next_id(d.peek_next_id());
+    let mut masked = rect(&mut in_mask, Rect::new(40.0, 40.0, 200.0, 200.0), Color::BLACK);
+    let masked_id = masked.id;
+    masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(around.clone(), true)));
+    add(&mut in_mask, masked);
+    let flat = crate::flatten_raster_effects(&in_mask);
+    let apart = flat.as_ref().and_then(|d| d.node(masked_id)).and_then(|n| n.extras().mask.as_ref()).and_then(|m| m.art.children()?.first());
+    assert_eq!(apart.map(|n| (n.clips(), n.knockout)), Some((false, Knockout::Off)), "in an opacity mask");
+
+    add(&mut d, around);
+    let flat = crate::flatten_raster_effects(&d).unwrap();
+    let apart = flat.node(id).unwrap();
+    assert!(!apart.clips(), "the stroke is taken apart from the clip");
+    assert_eq!(apart.knockout, Knockout::Off);
+    assert_eq!(apart.children().unwrap()[0].knockout, Knockout::On);
+    let pdf = crate::cmd::rasterfx::export_pdf(&d, &Default::default()).unwrap();
+    let written = render(&vectorcraft_pdf::import(&pdf).unwrap()).pixel(154, 120);
+    assert!(i32::from(written[2]) - i32::from(written[0]) > 60, "the stroke shows the blue art under it: {written:?}");
+    assert!(mean_diff(&render(&d), &render(&vectorcraft_pdf::import(&pdf).unwrap())) < 0.02);
+}
+
+/// The fill and the stroke of a clipping path become objects of their own: the fill has the data and
+/// events of the path, and both have its link.
+#[test]
+fn raster_preparation_writes_a_clipping_paths_attributes_once() {
+    let mut d = page(Color::WHITE);
+    let mut clip = painted_square(&mut d, None, vec![blur()]);
+    *clip.appearance.stroke_mut().unwrap() = vectorcraft_doc::StrokeLayer::new(Paint::solid(Color::BLACK), 4.0);
+    clip.edit_attrs(|a| {
+        a.url = "https://example.com/".into();
+        a.data = vec![("part".into(), "frame".into())];
+    });
+    clip.set_clipping_path(true);
+    let group = clipping_blue(&mut d, clip);
+    add(&mut d, group);
+    let flat = crate::flatten_raster_effects(&d).unwrap();
+    let (mut data, mut links) = (0, 0);
+    flat.layers[0].walk(&mut |n| {
+        if let Some(attrs) = &n.extras().attrs {
+            data += usize::from(!attrs.data.is_empty());
+            links += usize::from(!attrs.url.is_empty());
+        }
+    });
+    assert_eq!((data, links), (1, 2));
+}
+
+/// A Pathfinder effect does not run on a clip group, nor on the group its clipping path's paint and
+/// its art become for the file.
+#[test]
+fn pdf_leaves_out_the_pathfinder_effect_of_a_clip_group_with_a_painted_clipping_path() {
+    let mut d = dark_page();
+    let mut clip = painted_square(&mut d, Some(0.0), vec![on_white()]);
+    clip.set_clipping_path(true);
+    let mut group = clipping_blue(&mut d, clip);
+    group.appearance.effects.push(effect("pathfinder.intersect", json!({})));
+    let id = group.id;
+    add(&mut d, group);
+    assert_written("Pathfinder on the clip group", &d);
+    let flat = crate::flatten_raster_effects(&d).unwrap();
+    let apart = flat.node(id).unwrap();
+    assert!(!apart.clips() && apart.appearance.effects.is_empty(), "{:?}", apart.appearance.effects);
+}
+
+/// The result of a Pathfinder effect on a clipping layer, whose clipping path takes part in it, reads
+/// back from PDF as the canvas draws it.
+#[test]
+fn pdf_matches_the_canvas_for_a_clipping_layer_with_a_pathfinder_effect() {
+    let mut d = dark_page();
+    let mut clip = painted_square(&mut d, Some(0.0), vec![on_white()]);
+    clip.set_clipping_path(true);
+    let blue = rect(&mut d, Rect::new(80.0, 80.0, 190.0, 190.0), Color::rgb(0.0, 0.0, 1.0));
+    let mut layer = Node::layer(d.alloc_id(), "Clipping", vectorcraft_doc::LayerColor::Preset(0));
+    *layer.children_mut().unwrap() = vec![Arc::new(clip), Arc::new(blue)];
+    layer.set_clips(true);
+    layer.appearance.effects.push(effect("pathfinder.intersect", json!({})));
+    d.layers.push(Arc::new(layer));
+    let pdf = crate::cmd::rasterfx::export_pdf(&d, &Default::default()).unwrap();
+    assert!(mean_diff(&render(&d), &render(&vectorcraft_pdf::import(&pdf).unwrap())) < 0.02);
+}
+
+#[test]
+fn pdf_writes_sublayers_when_rasterizing_a_clipping_layers_stroke() {
+    let mut d = Document::new(200.0, 200.0);
+    let mut clip = painted_square(&mut d, Some(4.0), vec![on_white()]);
+    clip.set_clipping_path(true);
+    let mut layer = Node::layer(d.alloc_id(), "Clipping", vectorcraft_doc::LayerColor::Preset(0));
+    let mut children = vec![Arc::new(clip)];
+    for (name, visible, x) in [("Visible sublayer", true, 60.0), ("Hidden sublayer", false, 100.0)] {
+        let mut sub = Node::layer(d.alloc_id(), name, vectorcraft_doc::LayerColor::Preset(0));
+        sub.visible = visible;
+        let art = rect(&mut d, Rect::new(x, 60.0, x + 20.0, 80.0), Color::BLACK);
+        sub.children_mut().unwrap().push(Arc::new(art));
+        children.push(Arc::new(sub));
+    }
+    *layer.children_mut().unwrap() = children;
+    layer.set_clips(true);
+    d.layers = vec![Arc::new(layer)];
+
+    let mut opts = vectorcraft_pdf::PdfOptions::default();
+    opts.settings.create_layers = true;
+    let pdf = crate::cmd::rasterfx::export_pdf(&d, &opts).unwrap();
+    let back = vectorcraft_pdf::import(&pdf).unwrap();
+    let layer = back.layers.iter().find(|n| n.name.as_deref() == Some("Clipping")).unwrap();
+    let sublayers: Vec<_> = layer
+        .children()
+        .unwrap()
+        .iter()
+        .filter(|n| matches!(n.kind, NodeKind::Layer { .. }))
+        .map(|n| (n.name.as_deref(), n.visible, !n.children().unwrap().is_empty()))
+        .collect();
+    assert_eq!(sublayers, [(Some("Visible sublayer"), true, true), (Some("Hidden sublayer"), false, true)]);
+}
+
+/// An object that only gives a clip group its region, such as a nested clip group, paints nothing, so
+/// raster effects in it make no image, whose frame would become the region.
+#[test]
+fn raster_preparation_keeps_a_group_that_clips_as_it_is() {
+    for nested in [true, false] {
+        let mut d = dark_page();
+        let square = painted_square(&mut d, Some(0.0), vec![on_white()]);
+        let region = if nested { clipping_blue(&mut d, square) } else { Node::group(d.alloc_id(), vec![Arc::new(square)]) };
+        let outline = effects::clip_outline(&region);
+        assert!(outline.is_some());
+        let mut group = clipping_blue(&mut d, region);
+        Arc::make_mut(&mut group.children_mut().unwrap()[1]).appearance.effects.push(blur());
+        let id = group.id;
+        add(&mut d, group);
+        let flat = crate::flatten_raster_effects(&d).unwrap();
+        let members = flat.node(id).unwrap().children().unwrap();
+        assert!(matches!(members[1].kind, NodeKind::Image(_) | NodeKind::Group { .. }), "nested {nested}: the blurred art is an image");
+        assert_eq!(effects::clip_outline(&members[0]), outline, "nested {nested}");
+        members[0].walk(&mut |n| assert!(!matches!(n.kind, NodeKind::Image(_)), "nested {nested}: no image in the region"));
+        let pdf = crate::cmd::rasterfx::export_pdf(&d, &Default::default()).unwrap();
+        assert!(mean_diff(&render(&d), &render(&vectorcraft_pdf::import(&pdf).unwrap())) < 0.02, "nested {nested}");
+    }
+}
+
+#[test]
+fn raster_preparation_keeps_a_clip_group_without_raster_effects_as_it_is() {
+    let mut d = page(Color::WHITE);
+    let mut clip = painted_square(&mut d, Some(4.0), vec![]);
+    clip.set_clipping_path(true);
+    let group = clipping_blue(&mut d, clip);
+    let (id, before) = (group.id, group.clone());
+    add(&mut d, group);
+    let shadowed = rect(&mut d, Rect::new(5.0, 5.0, 25.0, 25.0), Color::BLACK);
+    add(&mut d, with(shadowed, shadow()));
+    let flat = crate::flatten_raster_effects(&d).unwrap();
+    assert_eq!(*flat.node(id).unwrap(), before);
 }

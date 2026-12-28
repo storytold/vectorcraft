@@ -161,8 +161,7 @@ impl PortFrame {
 }
 
 fn path_port_frame(node: &Node, symbols: &SymbolBoxes) -> Option<(PortGeometry, Affine)> {
-    let box_frame = || crate::orient::OrientedBox { angle: node.bbox_angle, rect: Rect::ZERO }.to_doc();
-    let xf = node.extras().port_frame.unwrap_or_else(box_frame);
+    let xf = node.extras().port_frame.unwrap_or_else(|| node.box_port_frame());
     if !xf.is_finite() {
         return None;
     }

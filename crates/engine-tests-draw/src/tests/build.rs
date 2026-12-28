@@ -2136,7 +2136,7 @@ fn shape_builder_closes_open_paths_by_the_fill_rows_that_draw() {
         assert_eq!((r["regions"].as_array().unwrap().len(), r["lines"].as_array().unwrap().len()), (0, 1), "{what}, option off: {r}");
         let n = node(&s, p);
         for on in [true, false] {
-            let inputs = vectorcraft_tools::builder::merge_inputs(&[&n], on);
+            let inputs = vectorcraft_tools::builder::merge_inputs(&s.doc().unwrap().doc, &[&n], on);
             assert_eq!(inputs.iter().map(|i| i.fill_closes).collect::<Vec<_>>(), vec![closes && on], "{what}, option {on}");
         }
         let merged = s.execute("shapeBuilder.merge", &json!({"points": [[75, 25]]}));
@@ -7624,15 +7624,40 @@ fn collecting_a_live_paint_path_in_a_new_layer_makes_the_faces_again() {
     assert_eq!(faces(&node(&s, g)).len(), 1, "one path bounds one face");
 }
 
-/// Collect in New Layer refuses a Live Paint path when the path left has no size or only lone
-/// anchors, as the group has nothing to make its faces and edges from. The Layers panel does not
-/// offer it there.
+/// Merge Selected makes a Live Paint group's faces again when one of its paths goes into a layer, and
+/// refuses the group that holds those paths, as a row drag does.
+#[test]
+fn merging_a_live_paint_path_into_a_layer_makes_the_faces_again() {
+    use vectorcraft_tools::builder::{faces, sources};
+    let mut s = session();
+    let g = live(&mut s);
+    let layer = s.doc().unwrap().doc.parent_of(g).unwrap();
+    let held = sources(&node(&s, g)).unwrap().clone();
+    let paths: Vec<NodeId> = held.children().unwrap().iter().map(|c| c.id).collect();
+    assert_eq!(faces(&node(&s, g)).len(), 3);
+    let before = s.doc().unwrap().doc.clone();
+    assert!(!crate::cmd::rows_taken(&s.doc().unwrap().doc, &[held.id, layer]).merge);
+    assert!(s.execute("layer.merge", &json!({"ids": [held.id.0, layer.0]})).is_err());
+    assert_eq!(s.doc().unwrap().doc, before);
+
+    assert!(crate::cmd::rows_taken(&s.doc().unwrap().doc, &[paths[1], layer]).merge);
+    s.execute("layer.merge", &json!({"ids": [paths[1].0, layer.0]})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.parent_of(paths[1]), Some(layer));
+    assert_eq!(faces(&node(&s, g)).len(), 1, "one path bounds one face");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(faces(&node(&s, g)).len(), 3);
+}
+
+/// Collect in New Layer and Merge Selected refuse a Live Paint path when the path left has no size or
+/// only lone anchors, as the group has nothing to make its faces and edges from. The Layers panel does
+/// not offer them there.
 #[test]
 fn collect_in_new_layer_is_not_offered_when_live_paint_keeps_only_a_point() {
     use craft_geom::{Anchor, SubPath};
     use vectorcraft_tools::builder::sources;
     let mut s = session();
     let g = live(&mut s);
+    let layer = s.doc().unwrap().doc.parent_of(g).unwrap();
     let paths: Vec<NodeId> = sources(&node(&s, g)).unwrap().children().unwrap().iter().map(|c| c.id).collect();
     assert!(crate::cmd::can_collect_in_new(s.doc().unwrap(), &[paths[1]]));
     let sizeless = vec![SubPath::polyline(&[Point::ZERO, Point::ZERO], false)];
@@ -7643,6 +7668,8 @@ fn collect_in_new_layer_is_not_offered_when_live_paint_keeps_only_a_point() {
         let before = s.doc().unwrap().doc.clone();
         assert!(!crate::cmd::can_collect_in_new(s.doc().unwrap(), &[paths[1]]));
         assert!(s.execute("layer.collectInNew", &json!({"ids": [paths[1].0]})).is_err());
+        assert!(!crate::cmd::rows_taken(&s.doc().unwrap().doc, &[paths[1], layer]).merge);
+        assert!(s.execute("layer.merge", &json!({"ids": [paths[1].0, layer.0]})).is_err());
         assert_eq!(s.doc().unwrap().doc, before);
     }
 }
@@ -7818,15 +7845,13 @@ fn layers_drag_of_an_empty_live_paint_group_into_another_joins_it() {
     assert!(s.doc().unwrap().doc.node(h).is_some());
 }
 
-/// Give Live Paint group `g` a lock, hidden state, appearance, knockout, opacity mask and
+/// Give Live Paint group `g` an isolated blending state, appearance, knockout, opacity mask and
 /// graphic style link, and return it as it then is.
 fn dress_live_group(s: &mut Session, g: NodeId) -> Node {
     use vectorcraft_doc::{Knockout, OpacityMask};
     let mask = Node::path(NodeId(0), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 50.0)), Default::default());
     s.edit("t", |d, _| {
         let n = d.node_mut(g).unwrap();
-        n.locked = true;
-        n.visible = false;
         n.isolate = true;
         n.knockout = Knockout::On;
         n.appearance.set_stroke(Paint::solid(Color::rgb(0.0, 0.5, 0.0)));
@@ -7841,7 +7866,7 @@ fn dress_live_group(s: &mut Session, g: NodeId) -> Node {
 
 /// Asserts that `after` is `before` with other children and Gap Options.
 fn same_group_but_children(before: &Node, after: &Node) {
-    assert_eq!((after.locked, after.visible, after.isolate), (true, false, true));
+    assert_eq!((after.locked, after.visible, after.isolate), (false, true, true));
     assert_eq!(after.appearance, before.appearance, "the group's own appearance");
     assert_eq!(after.extras().mask, before.extras().mask, "the opacity mask");
     assert_eq!(after.extras().graphic_style, Some(7), "the graphic style link");
@@ -7851,12 +7876,26 @@ fn same_group_but_children(before: &Node, after: &Node) {
     assert_eq!(after, &want);
 }
 
+/// Merge keeps the group's own properties. A locked or hidden group named in `ids` is refused, and
+/// nothing changes.
 #[test]
-fn live_paint_merge_keeps_the_groups_lock_visibility_mask_and_graphic_style() {
+fn live_paint_merge_keeps_the_groups_mask_and_graphic_style_and_refuses_a_locked_group() {
     let mut s = session();
     let g = live(&mut s);
     let before = dress_live_group(&mut s, g);
     let c = rect(&mut s, 120.0, 20.0, 100.0, 20.0);
+    let state = |s: &mut Session, locked: bool, visible: bool| {
+        let n = Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(g).unwrap();
+        (n.locked, n.visible) = (locked, visible);
+    };
+    for (locked, visible) in [(true, true), (false, false)] {
+        state(&mut s, locked, visible);
+        let kept = s.doc().unwrap().doc.clone();
+        let e = s.execute("livePaint.merge", &json!({"ids": [g.0, c.0]})).unwrap_err().to_string();
+        assert!(e.ends_with(&format!("object {} is hidden or locked, or on a locked artboard", g.0)), "{e}");
+        assert_eq!(s.doc().unwrap().doc, kept);
+    }
+    state(&mut s, false, true);
     let r = s.execute("livePaint.merge", &json!({"ids": [g.0, c.0]})).unwrap();
     assert_eq!(NodeId(r["id"].as_u64().unwrap()), g);
     let after = node(&s, g);
@@ -10536,6 +10575,23 @@ fn image_trace_saved_presets_count_their_changes() {
     let first = s.trace_preset_changes_since(seen).next().map(|c| (c.name.clone(), c.renamed_from.clone()));
     assert_eq!(first, Some(("D".to_string(), Some("C".to_string()))));
     assert_eq!(s.trace_preset_changes_since(seen).count(), 41);
+}
+
+/// A failed batch puts back the saved presets its steps changed: they have a new revision, so a panel reads them again,
+/// and the rename that was taken back is not recorded, so a panel does not follow it.
+#[test]
+fn image_trace_a_failed_batch_records_no_preset_change() {
+    let mut s = session();
+    s.execute("imageTrace.presets.save", &json!({"name": "A"})).unwrap();
+    let (presets, seen) = (s.prefs.trace_presets.clone(), s.trace_presets_revision());
+    let steps = json!([
+        {"command": "imageTrace.presets.save", "params": {"name": "A", "newName": "B"}},
+        {"command": "select.set", "params": {"ids": [999_999]}},
+    ]);
+    s.execute("command.batch", &json!({ "commands": steps })).unwrap_err();
+    assert_eq!(s.prefs.trace_presets, presets);
+    assert!(s.trace_presets_revision() > seen);
+    assert_eq!(s.trace_preset_changes_since(seen).count(), 0);
 }
 
 /// Built-in presets stay as they are, and a saved preset's settings are checked as imageTrace.make

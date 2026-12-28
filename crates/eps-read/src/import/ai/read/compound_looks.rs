@@ -10,9 +10,9 @@
 
 use vectorcraft_doc::StrokeAlign;
 
-use super::ops::{aligns_dashes, look_alike, path_rule, take_checks, varied_stroke};
+use super::ops::{look_alike, path_rule, take_checks, varied_stroke};
 use super::{Appearance, AppearanceItem, Arc, BlendMode, Node, NodeId, NodeKind, Paint, Reader, Rect, StrokeLayer};
-use crate::import::ai::envelope::{Shared, Spent, take_place};
+use crate::import::ai::envelope::{Shared, Spent, aligns_dashes, take_place};
 use crate::import::ai::transform_copies;
 
 /// The drawn look of a part of a compound path on the layers, kept until that compound path ends.
@@ -154,7 +154,7 @@ impl Reader<'_> {
             return false;
         }
         let layer = self.doc.alloc_id();
-        let shared = Shared { patterns: &self.doc.patterns, images: &self.doc.images };
+        let shared = Shared { patterns: &self.doc.patterns, images: &self.doc.images, brushes: &[], ppi: self.styles_ppi };
         // Its copies on `%_` lines are out of the look already.
         let (ids, states) = ((&self.hidden_ids, &self.kept_type), (&self.own_states, &self.joined_hidden));
         look_alike(n, &n.appearance, look, varied.as_ref(), ids, states, true, layer, &shared, &[], &mut Spent::default())

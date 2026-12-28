@@ -5,7 +5,16 @@ use std::sync::Arc;
 use craft_geom::{Affine, FillRule, PathData};
 use vectorcraft_color::cms;
 use vectorcraft_color::{Color, GradientKind, GradientPaint, GradientStop, Paint};
-use vectorcraft_doc::{Appearance, ColorMode, Document, Node, NodeKind, Scaling, StrokeLayer, TextObject};
+use vectorcraft_doc::{Appearance, CharPosition, ColorMode, DocSetup, Document, Node, NodeKind, Scaling, StrokeLayer, TextObject};
+
+/// A superscript or subscript in `setup`'s proportions.
+pub fn position_in(setup: &DocSetup, p: CharPosition) -> CharPosition {
+    match p {
+        CharPosition::Normal => CharPosition::Normal,
+        CharPosition::Superscript(_) => CharPosition::Superscript(setup.superscript),
+        CharPosition::Subscript(_) => CharPosition::Subscript(setup.subscript),
+    }
+}
 
 /// The shipped black for this color mode: process black in a print document.
 pub fn default_black(mode: ColorMode) -> Color {

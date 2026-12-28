@@ -6,13 +6,14 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, FillRule, PathData, Point, Rect, SubPath, shapes};
 use serde_json::json;
-use vectorcraft_color::{BlendMode, Color, Gradient, GradientPaint, Paint};
+use vectorcraft_color::{BlendMode, Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::pattern::pattern_paint;
 use vectorcraft_doc::{
     Appearance, AppearanceItem, CharStyle, ColorMode, Dash, Document, Effect, FillLayer, ImageBlob, ImageObject, Knockout, Node, NodeId, NodeKind,
     OpacityMask, PatternDef, StrokeAlign, StrokeLayer, TextObject,
 };
 
+use super::tagged::{link_tree, type_at};
 use crate::*;
 
 /// The outline of one path that a renderer of 2^22 pixels along a path draws whole at 2400 dpi.
@@ -194,6 +195,20 @@ fn an_opaque_image_in_two_clipping_paths_is_drawn_part_by_part_in_both() {
         assert!(of_path(1) >= rows * 1200.0, "{pitch}: {outlines:?}");
         assert!(of_path(2) >= 1200.0 * 600.0 / pitch, "{pitch}: {outlines:?}");
     }
+}
+
+#[test]
+fn a_link_on_an_inner_clipping_path_is_read_where_the_parts_are_drawn() {
+    let mut d = squares(300, 255, |_, _| {});
+    in_bars(&mut d, 100.0, |clip, _| clip.edit_attrs(|a| a.url = "https://example.com/clip".into()));
+    let layer = d.default_layer();
+    for (index, y, text) in [(0, 100.0, "Below"), (2, 140.0, "Above")] {
+        let mut n = type_at(y, text);
+        n.id = d.alloc_id();
+        d.insert(layer, index, n).unwrap();
+    }
+    let tree = [r#"P["Below"]"#, "P[Link (https://example.com/clip)[https://example.com/clip]]", r#"P["Above"]"#];
+    assert_eq!(link_tree(&d, json!({"compatibility": "1.7"})), tree);
 }
 
 /// Two paths are divided together: an inner one that needs too many parts for the page is in few enough
@@ -541,6 +556,48 @@ fn a_long_fill_that_shows_through_is_painted_once_through_a_mask() {
     assert_eq!(outlines.fills.len(), outlines.clips.len() + 1, "the parts of the mask and the paint: {outlines:?}");
 }
 
+/// The mask of a long clipping path is on a group, which an object with a blend mode blends as a whole: a
+/// gradient overprints the art below it in the group. In a short path each paint blends by itself.
+#[test]
+fn a_gradient_overprints_in_the_mask_of_a_long_path_of_a_screen_object() {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter, store};
+    let [cyan, magenta] = [[1.0, 0.0], [0.0, 1.0]].map(|[c, m]| Color::Cmyk { c, m, y: 0.0, k: 0.0 });
+    let ramp = Gradient::new(GradientKind::Linear, vec![GradientStop::new(0.0, cyan), GradientStop::new(1.0, magenta)]);
+    let art = |side: f64| {
+        let square = |look| Arc::new(Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, side, side)), look));
+        let over = fill(Paint::Gradient(Box::new(GradientPaint::new(ramp.clone()))), |f| f.overprint = true);
+        vec![square(fill(Paint::solid(Color::Cmyk { c: 0.0, m: 0.0, y: 1.0, k: 0.0 }), |_| {})), square(over)]
+    };
+    for (n, long) in [(120, true), (2, false)] {
+        let kind = NodeKind::Path { path: grid(n), rule: FillRule::NonZero, live: None, clipping: true, guide: false };
+        let mut children = vec![Arc::new(Node::new(NodeId(0), kind))];
+        children.extend(art(600.0));
+        let group = Node::new(NodeId(0), NodeKind::Group { children, clip: true });
+        // Long enough for one copy of the art: the first is half its width from the start.
+        let line = shapes::line(Point::new(0.0, 300.0), Point::new(600.0, 300.0));
+        let mut brushed = painted(line, stroke(1.0, |st| st.brush = Some("Art".into())));
+        store(&mut brushed, &[Brush { name: "Art".into(), kind: BrushKind::Scatter(Scatter { art: group, ..Default::default() }) }]);
+
+        // A placement past the PDF number limits, a whole number of tiles away, writes the tiles one by one.
+        let far = Paint::Pattern { pattern: "Two".into(), xf: Affine::translate((2e9, 0.0)) };
+        let mut tiled = painted(grid(n), fill(far, |_| {}));
+        let tile = Rect::new(0.0, 0.0, 100.0, 100.0);
+        tiled.patterns.push(PatternDef { tile, ..PatternDef::new("Two", art(100.0)) });
+
+        for (case, mut d) in [("brush art", brushed), ("tiles", tiled)] {
+            d.color_mode = ColorMode::Cmyk;
+            let id = d.layers[0].children().unwrap()[0].id;
+            d.node_mut(id).unwrap().blend = BlendMode::Screen;
+            // The group of a page that blends with the paper has a mask of its own.
+            d.page_isolate = true;
+            let pdf = pdf(&d);
+            assert_eq!(is_masked(&pdf), long, "{case}, {n}");
+            assert_eq!(pdf.contains("[/DeviceN[/Cyan/Magenta]/DeviceCMYK"), long, "{case}, {n}");
+            assert!(pdf.contains("/ShadingType 2"), "{case}, {n}");
+        }
+    }
+}
+
 /// A soft mask leaves an element of a PDF knockout group its whole shape, so what the mask hides would
 /// be knocked out: a fill that shows through is written whole there.
 #[test]
@@ -556,6 +613,110 @@ fn a_long_fill_that_shows_through_in_a_knockout_group_stays_whole() {
     assert!(pdf.replace(' ', "").contains("/Ktrue"), "a PDF knockout group");
     let outlines = outlines(&pdf);
     assert_eq!(outlines.too_long(), 1, "{outlines:?}");
+}
+
+/// The long fill of a clipping path that a translucent object in its knockout clip group knocks out is
+/// drawn in parts: in the PDF knockout group when it is opaque, else through soft masks and in no PDF
+/// knockout group.
+#[test]
+fn a_long_clipping_path_fill_that_is_knocked_out_is_drawn_in_parts() {
+    let cases = [
+        ("a color", fill(Paint::solid(Color::BLACK), |_| {}), true),
+        ("a gradient", fill(gradient(1.0), |_| {}), true),
+        ("opacity", fill(Paint::solid(Color::BLACK), |f| f.opacity = 0.5), false),
+        ("a see-through gradient", fill(gradient(0.5), |_| {}), false),
+    ];
+    for (name, appearance, knockout) in cases {
+        let mut d = squares(300, 255, |clip, _| clip.appearance = appearance.into());
+        let group = d.layers[0].children().unwrap()[0].id;
+        let member = Arc::new(Node { opacity: 0.5, ..tile() });
+        let group = d.node_mut(group).unwrap();
+        group.knockout = Knockout::On;
+        group.children_mut().unwrap()[1] = member;
+        let pdf = pdf(&d);
+        assert_eq!(pdf.replace(' ', "").contains("/Ktrue"), knockout, "{name}");
+        let outlines = outlines(&pdf);
+        assert_eq!(outlines.too_long(), 0, "{name}: {outlines:?}");
+    }
+}
+
+/// An object with a brushed stroke, which no soft mask of a knockout group can hold, leaves the long
+/// opaque fill of the clipping path in the PDF knockout group, without a warning.
+#[test]
+fn a_long_opaque_clipping_path_fill_is_knocked_out_beside_a_brushed_stroke() {
+    let mut d = squares(300, 255, |clip, _| clip.appearance = fill(Paint::solid(Color::BLACK), |_| {}).into());
+    let mut brushed = tile();
+    brushed.id = d.alloc_id();
+    brushed.transform(Affine::translate((300.0, 300.0)), false);
+    let mut st = StrokeLayer::new(Paint::solid(Color::BLACK), 1.0);
+    st.brush = Some("3 pt. Round".into());
+    brushed.appearance.items.push(AppearanceItem::Stroke(st));
+    let faded = Node { id: d.alloc_id(), opacity: 0.5, ..tile() };
+    let group = d.layers[0].children().unwrap()[0].id;
+    let group = d.node_mut(group).unwrap();
+    group.knockout = Knockout::On;
+    let children = group.children_mut().unwrap();
+    children.truncate(1);
+    children.extend([Arc::new(faded), Arc::new(brushed)]);
+    let settings = serde_json::from_value(json!({"compatibility": "1.7", "compression": {"compressText": false}})).unwrap();
+    let report = export_with_report(&d, &PdfOptions { settings, created: Some(0), ..Default::default() }).unwrap();
+    assert!(!report.warnings.iter().any(|w| w.contains("knockout")), "{:?}", report.warnings);
+    let pdf = String::from_utf8_lossy(&report.bytes);
+    assert_eq!(pdf.replace(' ', "").matches("/Ktrue").count(), 1);
+    let outlines = outlines(&pdf);
+    assert_eq!(outlines.too_long(), 0, "{outlines:?}");
+}
+
+/// Puts the only object of `d`, changed by `change`, in a knockout clip group whose filled clipping path
+/// is a square as large as the document.
+fn in_filled_knockout_clip(d: &mut Document, change: impl FnOnce(&mut Node)) {
+    let layer = d.layers[0].id;
+    let member = d.layers[0].children().unwrap()[0].id;
+    let mut member = Node::clone(&d.remove(member).unwrap());
+    change(&mut member);
+    let mut clip = tile();
+    clip.id = d.alloc_id();
+    clip.transform(Affine::scale(30.0), false);
+    clip.set_clipping_path(true);
+    let mut group = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(member)], clip: true });
+    group.knockout = Knockout::On;
+    d.insert(Some(layer), 0, group).unwrap();
+}
+
+/// A long clipping path in a member needs a mask of its parts, and so does one that a stroke inside its
+/// path is drawn in. Such a member is drawn through soft masks.
+#[test]
+fn a_long_clip_that_knocks_out_a_clipping_path_fill_is_drawn_in_parts() {
+    let mut clipped = squares(300, 255, |_, _| {});
+    in_filled_knockout_clip(&mut clipped, |n| {
+        n.opacity = 0.5;
+        n.children_mut().unwrap()[1] = Arc::new(tile());
+    });
+    let mut inside = painted(grid(300), stroke(0.1, |st| st.align = StrokeAlign::Inside));
+    in_filled_knockout_clip(&mut inside, |n| n.opacity = 0.5);
+    for (name, d) in [("a clip group", clipped), ("a stroke inside", inside)] {
+        let pdf = pdf(&d);
+        assert!(!pdf.replace(' ', "").contains("/Ktrue"), "{name}: soft masks");
+        let clips = clip_outlines(&pdf);
+        assert!(!clips.is_empty() && !clips.iter().any(|l| *l > LONGEST), "{name}: {clips:?}");
+    }
+}
+
+/// So is a long stroke that blends in such a group: its path is short enough for one part, and the
+/// outline around its dashes is not.
+#[test]
+fn a_long_stroke_that_knocks_out_a_clipping_path_fill_is_drawn_in_pieces() {
+    let down = |i: u32| [0.0, 600.0].map(|y| Point::new(f64::from(i) * 12.0, y));
+    let line = PathData::single(SubPath::polyline(&(0..50).flat_map(down).collect::<Vec<_>>(), false));
+    let multiplied = |st: &mut StrokeLayer| {
+        st.blend = BlendMode::Multiply;
+        st.dash = Some(Dash { pattern: vec![1.0, 1.0], offset: 0.0, align_corners: false });
+    };
+    let mut d = painted(line, stroke(1.0, multiplied));
+    in_filled_knockout_clip(&mut d, |_| {});
+    let pdf = pdf(&d);
+    assert!(!pdf.replace(' ', "").contains("/Ktrue"), "soft masks");
+    assert!(outlines(&pdf).strokes.len() > 1, "{:?}", outlines(&pdf));
 }
 
 /// 400 lines down the document, joined into one when `joined`.

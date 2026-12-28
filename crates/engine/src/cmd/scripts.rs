@@ -8,6 +8,8 @@
 use serde_json::{Value, json};
 use vectorcraft_scriptcheck::{Limits, Loaded, Loader, Report};
 
+/// The scripts `script.run` takes as a file, by their extensions.
+pub use vectorcraft_script::{RUN_EXTS, runs};
 /// The ids a reply can hold, for the windows that show it.
 pub use vectorcraft_scriptcheck::{IncludeStatus, Need, OUTSIDE, PROBLEMS};
 
@@ -23,14 +25,6 @@ pub fn check_bytes_params(name: &str, bytes: &[u8]) -> Value {
     let max = Limits::default().file_bytes.saturating_add(1);
     let bytes = &bytes[..bytes.len().min(max)];
     json!({"name": name, "dataBase64": vectorcraft_format::base64_encode(bytes)})
-}
-
-/// The extensions of the scripts `script.run` takes as a file, in any case.
-pub const RUN_EXTS: &[&str] = &["js", "mjs", "jsx"];
-
-/// Does `path` name a file `script.run` takes?
-pub fn runs(path: &str) -> bool {
-    std::path::Path::new(path).extension().and_then(|e| e.to_str()).is_some_and(|e| RUN_EXTS.iter().any(|x| e.eq_ignore_ascii_case(x)))
 }
 
 pub fn specs() -> Vec<CommandSpec> {

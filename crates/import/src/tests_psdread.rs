@@ -35,6 +35,18 @@ fn cmyk_psd_native_budget_keeps_the_rgba_fallback_available() {
     assert!(decode(&bytes, 1, naive).is_err());
 }
 
+/// The inks of a CMYK PSD are read within the limit one image has now: two 16-bit pixels of four
+/// inks take 32 bytes, their planes and the samples put together. Within less they are read in RGB.
+#[test]
+fn a_cmyk_psd_keeps_its_inks_within_the_current_limit() {
+    let file = psd(1, 4, (2, 1), 16, 4, &[], &[], &[], &raw(&[&[0xff; 4], &[0xff; 4], &[0xff; 4], &[0; 4]]));
+    let inks = |max: u64| vectorcraft_doc::with_max_raster_alloc(max, || raster_image(&file)).unwrap().blob.is_cmyk();
+    assert!(inks(32));
+    assert!(!inks(31));
+    assert!(super::psdread::opaque_cmyk(&file));
+    assert!(!super::psdread::opaque_cmyk(&psd(1, 1, (2, 1), 8, 1, &[], &[], &[], &raw(&[&[10, 200]]))));
+}
+
 /// PSD files and their layers are refused as too large when there isn't enough memory for their
 /// samples, however they are compressed, or for the RGBA pixels made of them. A CMYK one isn't
 /// read as RGB, without its inks.

@@ -1,15 +1,20 @@
 use std::cell::Cell;
+use std::collections::VecDeque;
 
+use craft::pdf::syntax::object::ObjectIdentifier;
 use vectorcraft_doc::cancel;
 use vectorcraft_doc::stroke_geometry::stretched::STROKED_FILL;
 use vectorcraft_text::with_deep_stack;
 
 use super::cid::drawn_paths;
+use super::layer_clips::clip_layers;
+use super::reshaped::KeptFonts;
 use super::state::{Builder, OutlinedLines, touches};
+use super::turns::{GroupArt, Turns, paint_turns};
 use super::{
     Affine, Arc, Artboard, AtomicBool, BlendMode, ColorMode, Colors, Context, CropTo, Document, FillRule, HashMap, HashSet, ImportOptions,
     ImportReport, InterpreterCache, InterpreterSettings, InterpreterWarning, LayerColor, MAX_NESTING, Mutex, Node, NodeKind, Ocgs, Ordering, Paint,
-    PdfError, Rect, Shape, Swatch, all_on, contains, reopen_changes_visibility, scan_page, white_cover,
+    PdfError, Rect, Scan, Shape, Swatch, all_on, contains, reopen_changes_visibility, scan_page, white_cover,
 };
 use crate::import_text::keep_file_fonts;
 
@@ -18,6 +23,13 @@ pub(super) const WHITE_KEY: u128 = 0x7717_e000_a1fa;
 
 /// Mixed into an image's cache key when a DeviceCMYK image there takes the output intent's profile.
 pub(super) const INTENT_KEY: u128 = 0x1e7e_0c3c_0b5a;
+
+/// Mixed into the cache key of an image's decoded samples when they leave out its soft mask, which is then
+/// the opacity mask of the image.
+pub(super) const SOFT_MASK_KEY: u128 = 0x50f7_3a5c_00a9;
+
+/// Mixed into an image's cache key for the grayscale image of its alpha.
+pub(super) const ALPHA_KEY: u128 = 0x5_3a5c;
 
 /// The name of the paths text imports as.
 pub(super) const TEXT_OUTLINES: &str = "<Text Outlines>";
@@ -38,8 +50,8 @@ pub(super) const MAX_NESTED: u32 = 8;
 /// A tiling pattern read this many times with the same art is taken to always draw it.
 pub(super) const PATTERN_REUSE: u32 = 16;
 
-/// The most objects one import makes (paths, images, lines of type, and the copies of mask art
-/// each masked object takes): half of what a saved document may hold to open again
+/// The most objects one import makes (paths, images and their opacity masks, lines of type, and the
+/// copies of mask art each masked object takes): half of what a saved document may hold to open again
 /// ([`vectorcraft_doc::node::MAX_READ_NODES`]: 4M, 512K in the web build), leaving room for the
 /// groups, clips and layers around them. A page of a million paths still comes in whole, as an
 /// SVG or CAD drawing of two million objects does. What it stops is a small file drawing one form
@@ -50,11 +62,25 @@ pub(super) const PATTERN_REUSE: u32 = 16;
 const MAX_OBJECTS: usize = vectorcraft_doc::node::MAX_READ_NODES / 2;
 
 /// Warning: the import reached [`MAX_OBJECTS`].
-pub(super) const TOO_MANY_OBJECTS: &str = "the file draws more objects than can be imported: the rest were left out";
+pub(crate) const TOO_MANY_OBJECTS: &str = "the file draws more objects than can be imported: the rest were left out";
 
 /// Warning: [`MAX_OBJECTS`] left no room for the clip group of a clip larger than the artboard.
-pub(super) const CLIPS_LEFT_OUT: &str =
+pub(crate) const CLIPS_LEFT_OUT: &str =
     "the file draws more objects than can be imported: art cut by a clipping path larger than its artboard opened unclipped";
+
+/// Warning: a group that can't be split by layer holds art on a layer that doesn't print and other
+/// art.
+pub(crate) const WITHHELD_ART_PRINTS: &str =
+    "some art on a layer that doesn't print is in one group with other art, so the whole group went to that art's layer, which prints";
+
+/// Warning: a group that can't be split by layer holds art of a hidden layer and other art.
+pub(crate) const HIDDEN_ART_MOVED: &str =
+    "some art of a hidden layer is in one group with other art, so it went to that art's layer as a hidden object";
+
+/// Warning: no room was left for a copy of a clipping path on the art of each layer it cuts
+/// ([`Builder::pop_clip`]).
+pub(super) const LAYERS_CLIPPED_TOGETHER: &str = "the file cuts the art of several layers with too many clipping paths, or too long ones, \
+     to clip the art of each layer alone: some of it opened on another layer, and some art of hidden layers opened unclipped";
 
 /// Warning: [`MAX_KEPT_LENGTH`] parted see-through glyphs that text knockout keeps one element.
 pub(super) const GLYPHS_PARTED: &str =
@@ -65,16 +91,43 @@ pub(super) const GLYPHS_PARTED: &str =
 pub(super) const STROKES_KNOCK_OUT: &str = "some see-through text that is filled and stroked has text knockout turned off: \
      where only the stroke of a letter reaches another letter, the two do not show through each other as in the file";
 
-/// Warning: where glyphs in text with replacement text overlap, their see-through strokes are over the fills
-/// of all of them, and strokes on the same type object do not show through each other ([`super::builder`]).
-pub(super) const SPAN_STROKES_OVER_FILLS: &str = "some text with replacement text has see-through strokes: \
+/// Warning: strokes that the replacement text of their glyphs can't show ([`super::builder`]) are over
+/// later letters that cover them in the file.
+pub(super) const SPAN_OUTLINES_OVER_LETTERS: &str = "some text with replacement text has strokes that the text can't show: \
+     they come in as outlines over all of it, also over later letters that cover them in the file";
+
+/// Warning: a see-through glyph of text with replacement text is over one of its text object at the same
+/// place, which it replaces in the file, and the two could not go in one knockout group
+/// ([`super::builder`]).
+pub(crate) const SPAN_LETTERS_SHOW_BELOW: &str = "some see-through letters of text with replacement text are drawn over letters at the same place: \
+     they show the letters below them, which they replace in the file";
+
+/// Warning: where glyphs in text with replacement text overlap, their strokes at another opacity than the
+/// fills are over the fills of all of them, and strokes show through each other between type objects only
+/// ([`super::builder`]).
+pub(super) const SPAN_STROKES_OVER_FILLS: &str = "some text with replacement text has strokes at another opacity than its fills: \
      where its letters overlap, the strokes are over the fills of all of them, \
-     and strokes on the same type object do not show through each other";
+     and they show through each other only where they are on different type objects";
 
 /// Warning: the objects of a see-through group over other art of its knockout group became elements of
 /// that group.
 pub(super) const GROUP_TAKEN_APART: &str = "a see-through group that hides the art below it in a knockout group was taken apart: \
      its objects hide each other where they overlap";
+
+/// Warning: a group with an opacity, a blend mode or a soft mask of its own, whose see-through objects,
+/// or the fill and stroke of one, overlap, is over other art of its knockout group.
+pub(crate) const GROUP_SHOWS_BELOW: &str = "a group in a knockout group holds see-through art that overlaps: \
+     the art below the group, which it should hide, may show through it";
+
+/// Warning: an object or a group with a soft mask stays inside a form with a transparency of its own, over
+/// other art of their knockout group.
+pub(crate) const MASKS_SHOW_BELOW: &str = "art with a soft mask stays in a form with reduced opacity, a soft mask, a blend mode or isolation \
+     of its own in a knockout group, and can't take it from the form: the art below, which it should hide, may show through it";
+
+/// Warning: [`MAX_OBJECTS`] left no room for the group of an element of a knockout group that a color key,
+/// an explicit mask or an image mask bounds.
+pub(crate) const MASK_HIDES_BELOW: &str = "the file draws more objects than can be imported: \
+     in a knockout group, the art under the clear parts of some images and image masks is hidden";
 
 /// Warning: the limits of an import left no room for a copy of a soft mask on each of two objects that
 /// overlap.
@@ -119,9 +172,20 @@ pub(super) fn max_kept_length() -> usize {
 }
 
 /// The step name an import of more than one page reports through
-/// [`vectorcraft_doc::cancel::progress`]: `(pages read, pages picked)`, before the visibility scan,
-/// before each remaining page, and after the last page.
+/// [`vectorcraft_doc::cancel::progress`]: `(pages read, pages picked)`. When the pages are read a
+/// second time, these steps end one page short and [`PAGE_AGAIN_STEP`] goes on from there.
 pub const PAGE_STEP: &str = "pdf page";
+
+/// The step name of the second reading of the pages, which a file with type in its own fonts may
+/// need. With `i` of `n` pages read again it reports `n * (n - 1) + i` of `n * n`: both the count and
+/// its share of the total go on from the last [`PAGE_STEP`]. [`pages_read_again`] gives the pages.
+pub const PAGE_AGAIN_STEP: &str = "pdf page, second reading";
+
+/// `(pages read again, pages picked)` for the counts of a [`PAGE_AGAIN_STEP`].
+pub fn pages_read_again(done: u64, total: u64) -> (u64, u64) {
+    let pages = total.isqrt();
+    (done.saturating_sub(pages.saturating_mul(pages.saturating_sub(1))).min(pages), pages)
+}
 
 thread_local! {
     static IMPORTING: Cell<bool> = const { Cell::new(false) };
@@ -164,21 +228,38 @@ fn import_on_deep_stack(read: impl Fn() -> Result<ImportReport, PdfError> + Sync
 /// Opening a PDF's pages as links takes the same steps.
 pub fn page_step(done: usize, total: usize) -> Result<(), PdfError> {
     let importing = Importing::enter();
-    report_page(done, if importing.0 { 0 } else { total })
+    PageSteps { pages: if importing.0 { 0 } else { total }, again: false }.report(done)
 }
 
-fn report_page(done: usize, total: usize) -> Result<(), PdfError> {
-    cancel::check().map_err(|_| PdfError::Cancelled)?;
-    if total > 1 {
-        cancel::progress(done as u64, total as u64, PAGE_STEP);
+/// The steps that one reading of `pages` pages reports, the second one when `again`.
+#[derive(Clone, Copy)]
+struct PageSteps {
+    pages: usize,
+    again: bool,
+}
+
+impl PageSteps {
+    /// Reports `read` pages read, when there is more than one page.
+    fn report(self, read: usize) -> Result<(), PdfError> {
         cancel::check().map_err(|_| PdfError::Cancelled)?;
+        if self.pages > 1 {
+            let (read, pages) = (read as u64, self.pages as u64);
+            if self.again {
+                let first = pages.saturating_mul(pages - 1);
+                cancel::progress(first.saturating_add(read), pages.saturating_mul(pages), PAGE_AGAIN_STEP);
+            } else {
+                cancel::progress(read, pages, PAGE_STEP);
+            }
+            cancel::check().map_err(|_| PdfError::Cancelled)?;
+        }
+        Ok(())
     }
-    Ok(())
-}
 
-fn report_page_start(done: usize, total: usize) -> Result<(), PdfError> {
-    // The visibility check already reports zero, but the first page still checks cancellation.
-    if done == 0 { cancel::check().map_err(|_| PdfError::Cancelled) } else { report_page(done, total) }
+    /// Reports the `read` pages before the one that starts.
+    fn start_page(self, read: usize) -> Result<(), PdfError> {
+        // Each reading reports zero before its first page, which still checks cancellation.
+        if read == 0 { cancel::check().map_err(|_| PdfError::Cancelled) } else { self.report(read) }
+    }
 }
 
 /// Stands for the group of art whose group couldn't be told (see [`Builder::unsure`]): it goes
@@ -191,7 +272,7 @@ pub fn import(bytes: &[u8]) -> Result<Document, PdfError> {
 }
 
 /// A layer of the imported document, in paint order.
-enum Slot {
+pub(super) enum Slot {
     /// A page's art outside optional content groups.
     Page(Box<Node>),
     /// An optional content group (index into [`Ocgs::list`]).
@@ -199,8 +280,8 @@ enum Slot {
 }
 
 /// What each group's layer holds, in paint order: its sublayers (their groups) and, where its
-/// own group is listed, its art.
-type Nesting = HashMap<usize, Vec<usize>>;
+/// own group is listed, the next run of its art.
+pub(super) type Nesting = HashMap<usize, Vec<usize>>;
 
 /// Group `g` paints (its first art): note where its art goes in its layer, and where that layer
 /// goes when it is new: in its parent's layer (placed the same way) or, for a top-level group, in
@@ -225,6 +306,59 @@ fn place_group(g: usize, ocgs: &Ocgs, slots: &mut Vec<Slot>, nesting: &mut Nesti
     slots.push(Slot::Group(child));
 }
 
+/// `slots`, stacked as `order` (top-level groups) says, with a layer for each group of `order` that no art
+/// was drawn in, right below the next group of `order` that has one: the layers with art keep their places among the
+/// pages' own. The groups that art was moved out of ([`Ocgs::left_out`]) get one in the same way, a
+/// sublayer at the top of the layer of the group it is listed under. A group that has a layer already,
+/// its own or a copy ([`Ocgs::group_of_layer`]), gets no empty one.
+fn with_empty_groups(slots: Vec<Slot>, order: &[usize], ocgs: &Ocgs, nesting: &mut Nesting) -> Vec<Slot> {
+    // The first layer of each group: its own comes before the copies.
+    let mut layers = HashMap::new();
+    let placed: Vec<usize> = (0..ocgs.list.len()).filter(|g| nesting.contains_key(g)).collect();
+    for &g in &placed {
+        layers.entry(ocgs.group_of_layer(g)).or_insert(g);
+    }
+    for &ancestor in placed.iter().flat_map(|&g| ocgs.left_out(g)) {
+        if layers.contains_key(&ancestor) {
+            continue;
+        }
+        layers.insert(ancestor, ancestor);
+        nesting.insert(ancestor, vec![]);
+        // The group round it is a layer above the same art, so it has a layer by now. A top-level
+        // ancestor is in `order` ([`marked_groups`]).
+        let round = ocgs.list.get(ancestor).and_then(|o| o.parent).and_then(|p| layers.get(&p));
+        if let Some(&layer) = round {
+            nesting.entry(layer).or_default().push(ancestor);
+        }
+    }
+    let mut has_layer: HashSet<usize> = layers.into_keys().collect();
+    let with_art: HashSet<usize> = slots.iter().filter_map(|s| if let Slot::Group(g) = s { Some(*g) } else { None }).collect();
+    let mut below: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut empty = vec![];
+    for &g in order {
+        if with_art.contains(&g) {
+            below.insert(g, std::mem::take(&mut empty));
+        } else if nesting.contains_key(&g) {
+            empty.push(g);
+        } else {
+            // A copy has the print state of the content it was marked in: an empty layer is the group's own.
+            let own = top_group(ocgs.group_of_layer(g), ocgs);
+            if has_layer.insert(own) {
+                empty.push(own);
+            }
+        }
+    }
+    let mut all = Vec::with_capacity(slots.len());
+    for slot in slots {
+        if let Slot::Group(g) = &slot {
+            all.extend(below.remove(g).into_iter().flatten().map(Slot::Group));
+        }
+        all.push(slot);
+    }
+    all.extend(empty.into_iter().map(Slot::Group));
+    all
+}
+
 /// The top-level group that group `g` is listed under (`g` itself when it isn't a sublayer).
 fn top_group(g: usize, ocgs: &Ocgs) -> usize {
     let mut top = g;
@@ -235,6 +369,34 @@ fn top_group(g: usize, ocgs: &Ocgs) -> usize {
         }
     }
     top
+}
+
+/// Order top-level groups by their first page mark. Place an unmarked ancestor's top group just
+/// before the top group of the layer that skipped it.
+fn marked_groups(scan: &Scan<'_>, ocgs: &Ocgs) -> Vec<usize> {
+    let mut layers = HashSet::new();
+    let mut tops = HashSet::new();
+    let mut marked = Vec::new();
+    let mut before = HashMap::<usize, Vec<usize>>::new();
+    for g in scan.tags.iter().filter_map(|&(_, g)| g).filter(|&g| layers.insert(g)) {
+        let top = top_group(g, ocgs);
+        if tops.insert(top) {
+            marked.push(top);
+        }
+        for &ancestor in ocgs.left_out(g) {
+            before.entry(top).or_default().push(top_group(ancestor, ocgs));
+        }
+    }
+    let mut order = Vec::new();
+    for top in marked {
+        for ancestor in before.remove(&top).into_iter().flatten() {
+            if tops.insert(ancestor) {
+                order.push(ancestor);
+            }
+        }
+        order.push(top);
+    }
+    order
 }
 
 /// Merge the top-level groups a page marks (`page`, in the order it first marks each, its empty
@@ -252,29 +414,34 @@ fn merge_order(order: &mut Vec<usize>, known: &mut HashSet<usize>, page: &[usize
     }
 }
 
-/// The layer of group `g`, in `color`: its art and sublayers. `None` for a group that isn't read.
+/// The layer of group `g`, in `color`: its art and sublayers, cut by its clipping path in `clips` when
+/// it has one there. `None` for a group that isn't read.
 fn group_layer(
     b: &mut Builder<'_>,
     g: usize,
     ocgs: &Ocgs,
     nesting: &Nesting,
-    art: &mut HashMap<usize, Vec<Arc<Node>>>,
+    art: &mut GroupArt,
+    clips: &mut HashMap<usize, Node>,
     color: LayerColor,
 ) -> Option<Node> {
     let ocg = ocgs.list.get(g)?;
     let mut l = Node::layer(b.id(), &ocg.name, color);
     (l.visible, l.locked) = (ocg.on, ocg.locked);
-    let mut children = vec![];
+    let clipping_path = clips.remove(&g);
+    let clips_art = clipping_path.is_some();
+    let mut children: Vec<Arc<Node>> = clipping_path.into_iter().map(Arc::new).collect();
     for &c in nesting.get(&g).into_iter().flatten() {
         if c == g {
-            children.extend(art.remove(&g).unwrap_or_default());
-        } else if let Some(sub) = group_layer(b, c, ocgs, nesting, art, color) {
+            children.extend(art.get_mut(&g).and_then(VecDeque::pop_front).unwrap_or_default());
+        } else if let Some(sub) = group_layer(b, c, ocgs, nesting, art, clips, color) {
             children.push(Arc::new(sub));
         }
     }
-    if let NodeKind::Layer { children: c, printable, .. } = &mut l.kind {
+    if let NodeKind::Layer { children: c, printable, clip, .. } = &mut l.kind {
         *c = children;
         *printable = ocg.print;
+        *clip = clips_art;
     }
     Some(l)
 }
@@ -384,12 +551,12 @@ pub fn import_with_report(bytes: &[u8], opts: &ImportOptions) -> Result<ImportRe
 /// [`import_with_report`] of `opened`, the PDF `bytes` already read and checked
 /// ([`crate::open_pdf`] with `opts`' password), so the file isn't read again.
 pub fn import_opened(bytes: &[u8], opened: &crate::Opened, opts: &ImportOptions) -> Result<ImportReport, PdfError> {
-    import_on_deep_stack(|| read_opened(bytes, opts, &crate::pages::open_options(), &opened.pdf))
+    import_on_deep_stack(|| read_opened(bytes, opts, &crate::pages::open_options(bytes.len()), &opened.pdf))
 }
 
 /// [`import_with_report`] on the thread that asks.
 pub(crate) fn read(bytes: &[u8], opts: &ImportOptions) -> Result<ImportReport, PdfError> {
-    read_with_reader_options(bytes, opts, &crate::pages::open_options())
+    read_with_reader_options(bytes, opts, &crate::pages::open_options(bytes.len()))
 }
 
 #[cfg(test)]
@@ -405,6 +572,15 @@ fn read_with_reader_options(bytes: &[u8], opts: &ImportOptions, reader: &craft::
 /// How many times each buffer's pages have been imported, by its address (tests).
 #[cfg(any(test, feature = "read-count"))]
 static IMPORTS: std::sync::Mutex<std::collections::BTreeMap<usize, usize>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Adds an import of the pages of `bytes` (tests).
+#[cfg(any(test, feature = "read-count"))]
+fn note_import(bytes: &[u8]) {
+    if let Ok(mut imports) = IMPORTS.lock() {
+        let n = imports.entry(bytes.as_ptr() as usize).or_default();
+        *n = n.saturating_add(1);
+    }
+}
 
 /// How many times the pages of `bytes`, at its address, have been imported on any thread (tests).
 #[cfg(any(test, feature = "read-count"))]
@@ -438,6 +614,12 @@ pub fn function_evaluations_of(bytes: &[u8]) -> usize {
 #[cfg(any(test, feature = "read-count"))]
 pub fn form_content_of(bytes: &[u8]) -> usize {
     WORK.lock().ok().and_then(|w| w.get(&(bytes.as_ptr() as usize)).map(|w| w.1)).unwrap_or(0)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The pages [`reopen_with_groups_on`] walked on this thread.
+    pub(crate) static VISIBILITY_READS: Cell<usize> = const { Cell::new(0) };
 }
 
 /// The notes on colors that mix several inks, in solid paint or at or between gradient stops.
@@ -518,16 +700,116 @@ fn read_opened(
     reader: &craft::pdf::OpenOptions,
     original: &craft::pdf::syntax::Pdf,
 ) -> Result<ImportReport, PdfError> {
-    #[cfg(any(test, feature = "read-count"))]
-    if let Ok(mut imports) = IMPORTS.lock() {
-        let n = imports.entry(bytes.as_ptr() as usize).or_default();
-        *n = n.saturating_add(1);
+    let mut groups = None;
+    let mut reading = read_pages(bytes, opts, reader, original, &mut groups, None)?;
+    loop {
+        reading = match reading {
+            Reading::Done(report) => return Ok(*report),
+            Reading::Again { fonts, line_pairs_left } => read_pages(bytes, opts, reader, original, &mut groups, Some((*fonts, line_pairs_left)))?,
+        };
     }
+}
+
+/// The layer information the first reading supplies to the second.
+struct LayerGroups {
+    /// The art of a group goes to its own layer.
+    route: bool,
+    /// See [`Builder::unsure`].
+    unsure: bool,
+    /// What [`reopen_with_groups_on`] gives: the copy with every group on, whether there is one and
+    /// the notes for the report.
+    turned_on: Option<craft::pdf::syntax::Pdf>,
+    all_on: bool,
+    notes: Vec<String>,
+    /// Groups the visibility walk adds, in list order.
+    added_ids: Vec<ObjectIdentifier>,
+}
+
+impl LayerGroups {
+    fn read(
+        bytes: &[u8],
+        opts: &ImportOptions,
+        reader: &craft::pdf::OpenOptions,
+        original: &craft::pdf::syntax::Pdf,
+        picked: &[usize],
+    ) -> Result<(Self, Ocgs), PdfError> {
+        let mut ocgs = Ocgs::read(original);
+        let route = opts.layers && !ocgs.list.is_empty();
+        let catalog_len = ocgs.list.len();
+        let (turned_on, all_on, notes) = reopen_with_groups_on(bytes, opts, reader, original, picked, &mut ocgs, route)?;
+        let added_ids = ocgs.added_ids(catalog_len);
+        // The art of a group that is off (drawn as `all_on` turned it on) or doesn't print mustn't
+        // show or print on its page's layer.
+        let unsure = route && ocgs.list.iter().any(|g| (all_on && !g.on) || !g.print);
+        Ok((Self { route, unsure, turned_on, all_on, notes, added_ids }, ocgs))
+    }
+
+    /// Restores the groups for a second reading.
+    fn retry(self, original: &craft::pdf::syntax::Pdf) -> (Self, Ocgs) {
+        let mut ocgs = Ocgs::read(original);
+        ocgs.note_ids(original, &self.added_ids);
+        (self, ocgs)
+    }
+}
+
+/// What a reading of a PDF's pages gives ([`read_pages`]).
+enum Reading {
+    Done(Box<ImportReport>),
+    /// Type that came in as outlines draws as the file does in these fonts, which only every page
+    /// together gives: the pages are to be read again with them.
+    Again {
+        fonts: Box<KeptFonts>,
+        line_pairs_left: usize,
+    },
+}
+
+/// Gives `doc` the color mode, the profile, the swatches and the patterns of the art that `b` read
+/// from `original`, imported with `opts`.
+fn take_colors(original: &craft::pdf::syntax::Pdf, opts: &ImportOptions, doc: &mut Document, b: &mut Builder<'_>) {
+    // A file painted mostly in CMYK opens as a CMYK document (with CMYK default swatches).
+    if b.colors.cmyk_document() {
+        make_cmyk(doc, opts);
+    }
+    // CMYK colors painted in `ICCBased` spaces of one profile: the document takes that profile.
+    if b.colors.icc_cmyk {
+        crate::import_profile::adopt_cmyk(original, || true, doc, &mut b.warnings);
+    }
+    doc.swatches.extend(b.colors.swatches());
+    // Tiling patterns are pattern swatches.
+    for p in b.patterns.drain(..) {
+        doc.swatches.push(Swatch {
+            name: p.name.clone(),
+            paint: Paint::Pattern { pattern: p.name.clone(), xf: Affine::IDENTITY },
+            global: false,
+            spot: false,
+        });
+        doc.patterns.push(p);
+    }
+}
+
+/// One reading of the pages of [`read_opened`]. A retry uses the layer groups the first reading left
+/// in `kept_groups`, the kept fonts and the remaining stroke-overlap budget, and always gives
+/// [`Reading::Done`] on success.
+fn read_pages(
+    bytes: &[u8],
+    opts: &ImportOptions,
+    reader: &craft::pdf::OpenOptions,
+    original: &craft::pdf::syntax::Pdf,
+    kept_groups: &mut Option<LayerGroups>,
+    retry: Option<(KeptFonts, usize)>,
+) -> Result<Reading, PdfError> {
+    #[cfg(any(test, feature = "read-count"))]
+    note_import(bytes);
     let picked = crate::pages::picked(opts, original.pages().len())?;
-    let mut ocgs = Ocgs::read(original);
-    let route = opts.layers && !ocgs.list.is_empty();
-    let (turned_on, all_on, notes) = reopen_with_groups_on(bytes, opts, reader, original, &picked, &mut ocgs, route)?;
-    let pdf = turned_on.as_ref().unwrap_or(original);
+    let steps = PageSteps { pages: picked.len(), again: retry.is_some() };
+    steps.report(0)?;
+    let (groups, mut ocgs) = match kept_groups.take() {
+        Some(groups) => groups.retry(original),
+        None => LayerGroups::read(bytes, opts, reader, original, &picked)?,
+    };
+    let groups = kept_groups.insert(groups);
+    let (route, all_on) = (groups.route, groups.all_on);
+    let pdf = groups.turned_on.as_ref().unwrap_or(original);
     let pages = pdf.pages();
 
     let sink: Arc<Mutex<Vec<String>>> = Arc::default();
@@ -538,15 +820,20 @@ fn read_opened(
     let mut doc = blank_document(opts);
     let taken: Vec<String> = doc.swatches_iter().map(|s| s.name.clone()).chain(doc.swatch_groups.iter().map(|g| g.name.clone())).collect();
     let mut b = Builder::new(doc.peek_next_id(), Colors::new(original, taken), opts.text_as, route).with_embedded_fonts(opts.embedded_fonts);
+    let (fonts, line_pairs_left) = retry.unzip();
+    b.carried.fonts = fonts;
+    b.line_pairs_left = line_pairs_left.unwrap_or(b.line_pairs_left);
     b.strokes_in_range = opts.strokes_in_range;
-    // The art of a group that is off (drawn as `all_on` turned it on) or doesn't print mustn't
-    // show or print on its page's layer.
-    b.unsure = route && ocgs.list.iter().any(|g| (all_on && !g.on) || !g.print);
-    b.warnings = notes;
+    b.unsure = groups.unsure;
+    b.warnings.clone_from(&groups.notes);
     b.line_outlines = opts.line_outlines;
     b.intent_cmyk = crate::import_image::output_intent_cmyk(pdf);
     b.written_here = crate::file_info::written_here(original);
-    b.colors.uncalibrated_rgb = opts.uncalibrated_rgb && picked.iter().filter_map(|&n| pages.get(n)).any(crate::pages::has_private_data);
+    let any_picked = |has: fn(&craft::pdf::syntax::page::Page<'_>) -> bool| picked.iter().filter_map(|&n| pages.get(n)).any(has);
+    b.colors.uncalibrated_rgb = opts.uncalibrated_rgb && any_picked(crate::pages::has_private_data);
+    // The page's art can come in beside art of the editing data, in the profile that has.
+    let in_profile = opts.placed || any_picked(crate::pages::has_editing_data);
+    b.colors.rgb_apart = in_profile;
     let cache = InterpreterCache::new();
     let mut x = 0.0;
     // Where the next page's art may begin (a `.ai` page's art reaches past its artboard).
@@ -557,6 +844,7 @@ fn read_opened(
     let mut slots: Vec<Slot> = vec![];
     let mut group_art: HashMap<usize, Vec<Arc<Node>>> = HashMap::new();
     let mut nesting = Nesting::new();
+    let mut turns = Turns::default();
     let mut bounding_source = None;
     let mut first_trim_transform = Affine::IDENTITY;
     // The top-level groups in the order the pages mark them, bottom first.
@@ -573,7 +861,7 @@ fn read_opened(
     b.shared_pages = picked.len() > 1;
     b.fits_art = opts.crop == CropTo::Bounding;
     for (i, &number) in picked.iter().enumerate() {
-        report_page_start(i, picked.len())?;
+        steps.start_page(i)?;
         let Some(page) = pages.get(number) else { continue };
         // The chosen box sits at (x, 0); the page draws round it.
         let (init, frame) = crate::pages::frame(page, opts.crop);
@@ -610,8 +898,7 @@ fn read_opened(
             scan.inks.clear();
         }
         if route {
-            let mut seen = HashSet::new();
-            let marked: Vec<usize> = scan.tags.iter().filter_map(|(_, g)| g.map(|g| top_group(g, &ocgs))).filter(|g| seen.insert(*g)).collect();
+            let marked = marked_groups(&scan, &ocgs);
             merge_order(&mut order, &mut known, &marked);
         }
         scan.bind_type3_image_glyphs(pdf.xref(), &cache, &settings);
@@ -641,6 +928,7 @@ fn read_opened(
             }
             parts.retain(|(_, art)| !b.only_unpainted_lines(art));
         }
+        let page_turns = paint_turns(&b.drawn, &parts);
         // Viewers show a page through its crop box, so art reaching past it (a mock-up backdrop
         // around the page, say) never showed. A clip to the page box that the file states is
         // dropped as redundant (by hayro and by `push_clip_path`), so restore the box here:
@@ -698,15 +986,19 @@ fn read_opened(
             if let NodeKind::Layer { children: c, printable, .. } = &mut layer.kind {
                 (*c, *printable) = (art, shown);
             }
-            Slot::Page(Box::new(layer))
+            layer
         };
         if parts.is_empty() {
-            slots.push(page_layer(&mut b, vec![], true));
+            slots.push(Slot::Page(Box::new(page_layer(&mut b, vec![], true))));
         }
+        let mut page_layers = vec![];
         for (key, art) in parts {
             match key {
-                None => slots.push(page_layer(&mut b, art, true)),
-                Some(UNSORTED) => slots.push(page_layer(&mut b, art, false)),
+                None | Some(UNSORTED) => {
+                    let layer = page_layer(&mut b, art, key.is_none());
+                    page_layers.push((key, layer.id));
+                    slots.push(Slot::Page(Box::new(layer)));
+                }
                 Some(g) => {
                     let into = group_art.entry(g).or_insert_with(|| {
                         place_group(g, &ocgs, &mut slots, &mut nesting);
@@ -716,28 +1008,43 @@ fn read_opened(
                 }
             }
         }
+        turns.add_page(i, page_turns, &page_layers);
     }
-    report_page(picked.len(), picked.len())?;
+    #[cfg(test)]
+    if let Some(token) = tests::CANCEL_PAGE_READ.take() {
+        token.cancel();
+    }
+    cancel::check().map_err(|_| PdfError::Cancelled)?;
     if only_text && !art_boxes {
         return Err(PdfError::PlaceholderOnly);
     }
-    // A group the pages mark but draw nothing in is an empty layer, as the editor had it.
-    for &g in &order {
-        if !nesting.contains_key(&g) {
-            slots.push(Slot::Group(g));
-        }
-    }
     // The groups' layers stack as the pages mark them (the art outside them stays where it was
-    // drawn): a group that first paints on a later page doesn't go on top of the others.
+    // drawn): a group that first paints on a later page doesn't go on top of the others. Art that
+    // overlaps keeps the order the pages paint it in, where some order of the layers does that.
     stack_groups(&mut slots, &order);
+    let mut group_art = turns.restack(&mut b, &ocgs, &mut slots, &mut nesting, group_art);
+    // A group the pages mark but draw nothing in is an empty layer, as the editor had it.
+    let slots = with_empty_groups(slots, &order, &ocgs, &mut nesting);
     // The fonts the file carries for families that aren't available, kept with the document: the
     // type set in them is drawn in them and spaced from the file's own widths.
-    let kept = std::mem::take(&mut b.file_glyphs).keep(&mut b.images);
+    let kept = b.keep_fonts();
+    #[cfg(test)]
+    if let Some(token) = tests::CANCEL_FONT_READ.take() {
+        token.cancel();
+    }
+    cancel::check().map_err(|_| PdfError::Cancelled)?;
+    let kept = match kept {
+        Ok(kept) => kept,
+        Err(fonts) => return Ok(Reading::Again { fonts, line_pairs_left: b.line_pairs_left }),
+    };
+    #[cfg(test)]
+    tests::ASSEMBLES_PAGES.set(true);
+    let mut clips = clip_layers(&mut group_art, &std::mem::take(&mut b.shared_clips), &ocgs);
     for (n, slot) in slots.into_iter().enumerate() {
         let mut layer = match slot {
             Slot::Page(l) => *l,
             // Sublayers take their top-level layer's colour.
-            Slot::Group(g) => match group_layer(&mut b, g, &ocgs, &nesting, &mut group_art, LayerColor::Preset((n % 27) as u8)) {
+            Slot::Group(g) => match group_layer(&mut b, g, &ocgs, &nesting, &mut group_art, &mut clips, LayerColor::Preset((n % 27) as u8)) {
                 Some(l) => l,
                 None => continue,
             },
@@ -751,26 +1058,8 @@ fn read_opened(
     for (k, blob) in b.images.drain() {
         doc.images.insert(k, blob);
     }
-    // A file painted mostly in CMYK opens as a CMYK document (with CMYK default swatches).
-    if b.colors.cmyk_document() {
-        make_cmyk(&mut doc, opts);
-    }
-    // CMYK colours painted in `ICCBased` spaces of one profile: the document takes that profile.
-    let icc_cmyk = b.colors.icc_cmyk;
-    if icc_cmyk {
-        crate::import_profile::adopt_cmyk(original, || true, &mut doc, &mut b.warnings);
-    }
-    doc.swatches.extend(b.colors.swatches());
-    // Tiling patterns are pattern swatches.
-    for p in b.patterns.drain(..) {
-        doc.swatches.push(Swatch {
-            name: p.name.clone(),
-            paint: Paint::Pattern { pattern: p.name.clone(), xf: Affine::IDENTITY },
-            global: false,
-            spot: false,
-        });
-        doc.patterns.push(p);
-    }
+    let srgb_but = b.colors.srgb_but(|| if in_profile { crate::import_profile::rgb_profile(original) } else { None });
+    take_colors(original, opts, &mut doc, &mut b);
     warn_mixed_inks(&mut b);
     // Before anything walks the tree by recursion (`fix_next_id` does): nested clips can be deeper
     // than the stack goes.
@@ -798,15 +1087,24 @@ fn read_opened(
         picked_pages.all(|page| std::mem::discriminant(&page.rotation()) == rotation && f64::from(page.user_unit()) == user_unit)
     });
     let graphic_style_trim_transform = same_axes.then_some(first_trim_transform);
-    Ok(ImportReport {
+    let apart = srgb_but.as_ref().filter(|numbers| numbers.any_moved()).map(|numbers| {
+        let apart = Box::new(doc.clone());
+        doc.art_roots_mut().for_each(|n| numbers.move_back(Arc::make_mut(n)));
+        apart
+    });
+    let native = crate::editing::editing_in(pdf);
+    steps.report(picked.len())?;
+    Ok(Reading::Done(Box::new(ImportReport {
         document: doc,
         warnings,
-        native: crate::editing::editing_in(pdf),
+        native,
         only_text,
         bounding_source,
         graphic_style_trim_transform,
         user_unit,
-    })
+        srgb_but,
+        apart,
+    })))
 }
 
 /// The page a PDF-compatible `.ai` paints under its layers is the editor's page, not art: an opaque
@@ -879,7 +1177,7 @@ fn reopen_with_groups_on(
     ocgs: &mut Ocgs,
     route: bool,
 ) -> Result<(Option<craft::pdf::syntax::Pdf>, bool, Vec<String>), PdfError> {
-    report_page(0, picked.len())?;
+    cancel::check().map_err(|_| PdfError::Cancelled)?;
     // An update can recover hidden layers when every visibility change can be routed to
     // a document layer. Keep the original configuration when reopening would change other art.
     let hide = route && ocgs.skips_any();
@@ -888,7 +1186,9 @@ fn reopen_with_groups_on(
         for page in picked.iter().filter_map(|&n| original.pages().get(n)) {
             // This walk of the pages reports no steps of its own; Cancel stops it between pages.
             cancel::check().map_err(|_| PdfError::Cancelled)?;
-            let read = reopen_changes_visibility(page, ocgs, opts.crop, original.decode_limits().max_decoded_stream());
+            let read = reopen_changes_visibility(page, ocgs, original.decode_limits().max_decoded_stream());
+            #[cfg(test)]
+            VISIBILITY_READS.set(VISIBILITY_READS.get() + 1);
             #[cfg(test)]
             if let Some(token) = tests::CANCEL_VISIBILITY_READ.take() {
                 token.cancel();
@@ -1052,6 +1352,11 @@ mod tests {
     thread_local! {
         // Raises the token before the visibility read returns its result to the importer.
         pub(super) static CANCEL_VISIBILITY_READ: Cell<Option<cancel::CancelToken>> = const { Cell::new(None) };
+        // Raises the token after the pages are read, before their layers and text are assembled.
+        pub(super) static CANCEL_PAGE_READ: Cell<Option<cancel::CancelToken>> = const { Cell::new(None) };
+        // Raises the token as the font comparison returns its result to the importer.
+        pub(super) static CANCEL_FONT_READ: Cell<Option<cancel::CancelToken>> = const { Cell::new(None) };
+        pub(super) static ASSEMBLES_PAGES: Cell<bool> = const { Cell::new(false) };
     }
 
     /// Mask art that several objects use is moved once with them, the art of a mask in it too, and is still
@@ -1112,11 +1417,40 @@ mod tests {
         let result = cancel::scope(&token, None, || {
             import_on_deep_stack(|| {
                 let report = read(&bytes, &ImportOptions::default()).unwrap();
+                assert!(ASSEMBLES_PAGES.get());
                 token.cancel();
                 Ok(report)
             })
         });
         assert!(matches!(result, Err(PdfError::Cancelled)));
+
+        let token = cancel::CancelToken::new();
+        ASSEMBLES_PAGES.set(false);
+        CANCEL_PAGE_READ.set(Some(token.clone()));
+        let result = cancel::scope(&token, None, || read(&bytes, &ImportOptions::default()));
+        assert!(matches!(result, Err(PdfError::Cancelled)));
+        assert!(!ASSEMBLES_PAGES.get(), "cancellation stops before layers and text are assembled");
+    }
+
+    #[test]
+    fn cancellation_at_the_end_of_font_comparison_stops_assembly() {
+        let bytes = pdf(&[PdfPage::new(200.0, 100.0, "0 0 1 rg 10 10 20 20 re f")], None);
+        let token = cancel::CancelToken::new();
+        ASSEMBLES_PAGES.set(false);
+        CANCEL_FONT_READ.set(Some(token.clone()));
+        let result = cancel::scope(&token, None, || read(&bytes, &ImportOptions::default()));
+        assert!(matches!(result, Err(PdfError::Cancelled)));
+        assert!(!ASSEMBLES_PAGES.get(), "cancellation stops before layers and text are assembled");
+    }
+
+    #[test]
+    fn a_second_read_requires_at_least_half_the_stroke_overlap_budget() {
+        let opened = crate::open_pdf(&pdf(&[PdfPage::new(100.0, 100.0, "")], None), None).unwrap();
+        let mut b = Builder::new(1, Colors::new(&opened.pdf, vec![]), crate::TextAs::default(), false);
+        b.line_pairs_left = crate::import_reach::MAX_LINE_PAIRS.div_ceil(2);
+        assert!(b.can_read_again());
+        b.line_pairs_left -= 1;
+        assert!(!b.can_read_again());
     }
 
     /// Type is measured on the import's own thread in the composite fonts lent where the import
@@ -1151,7 +1485,7 @@ mod tests {
         let bytes = pdf_with_catalog(&[page], &["<< /Type /OCG /Name (Hidden) >>"], &catalog, None);
         let opened = crate::open_pdf(&bytes, None).unwrap();
         let opts = ImportOptions::default();
-        let reader = crate::pages::open_options();
+        let reader = crate::pages::open_options(bytes.len());
         let read = || {
             let mut ocgs = Ocgs::read(&opened.pdf);
             assert!(ocgs.skips_any());

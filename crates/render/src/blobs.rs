@@ -37,10 +37,35 @@ pub(crate) fn blob_key_with(blob: &vectorcraft_doc::ImageBlob, embedded: bool) -
     (key, lut.map(|l| l.0), id.size)
 }
 
+/// Whether the inks of a `w`×`h` CMYK image and the pixels shown from them may be held at once: a
+/// pixmap holds its sides, and both buffers fit together. [`paint::Undecoded::Unreadable`] when
+/// the image is over those limits, [`paint::Undecoded::NoRoom`] when only the images paints hold
+/// now leave no room for it.
+pub(crate) fn inks_fit(w: u32, h: u32) -> Result<(), paint::Undecoded> {
+    if w.max(h) > u32::from(u16::MAX) {
+        return Err(paint::Undecoded::Unreadable);
+    }
+    paint::within_allowance(w, h, 2)
+}
+
+/// Whether the inks of `blob` can be read beside the images paints hold. Reading those of a deeper
+/// TIFF, or of one with alpha, can hold more than the `buffers` of four bytes a pixel already counted
+/// (the two [`inks_fit`] counts, or the inks alone when they are read again); the others always pass.
+/// Inks past the limit for one image never fit.
+pub(crate) fn deep_inks_fit(blob: &vectorcraft_doc::ImageBlob, buffers: u64) -> bool {
+    if blob.inks_past_limit() {
+        return false;
+    }
+    let counted = |(w, h): (u32, u32)| (u64::from(w) * u64::from(h)).saturating_mul(4 * buffers);
+    let held = blob.inks_memory().filter(|held| blob.header_size().is_some_and(|size| *held > counted(size)));
+    held.is_none_or(paint::fits_beside_pinned)
+}
+
 /// The decoded pixels of `blob` (a CMYK image's inks shown through the working CMYK profile, again
 /// when the colour settings change), from the shared store, and their key there. An image whose
 /// pixels can't be decoded is noted in the store and not decoded again; each request for it counts
-/// a failure in [`decode_failures`].
+/// a failure in [`decode_failures`]. An image there is no room for now is counted too, and nothing
+/// is kept for it.
 pub(crate) fn blob_pixmap(blob: &vectorcraft_doc::ImageBlob, touch: bool) -> Option<(images::ImageKey, Arc<Pixmap>)> {
     blob_pixmap_with(blob, false, touch, 0)
 }
@@ -62,22 +87,28 @@ pub(crate) fn blob_pixmap_with(
             }
             // Decoded outside the lock: other renderers carry on meanwhile. The inks and the pixels
             // shown from them are admitted together, as other images are, before either is made:
-            // without room, or with a side too long for a pixmap, the image is read as other images
-            // are (which reduces it).
-            let long = u32::from(u16::MAX);
-            let room = || blob.header_size().is_some_and(|(w, h)| w <= long && h <= long && paint::within_allowance(w, h.saturating_mul(2)));
+            // past the allowance of one image, or with a side too long for a pixmap, the image is
+            // read as other images are. See `paint::reduced_size` for which images are reduced.
             let lut = key.source.as_ref().map(|s| s.table()).or(lut);
-            // Without the memory for the inks it isn't drawn: its RGB would show other colors.
-            let shown = match lut.filter(|_| room()) {
-                Some(lut) => ink::cmyk_pixmap(blob, &lut, threads).inspect_err(|_| paint::refuse_inks(&key.content)).ok()?,
-                None => None,
+            // Without room or memory for the inks it isn't drawn: its RGB would show other colors,
+            // and would be kept under this key once there is room.
+            let sized = lut.and_then(|lut| Some((lut, blob.header_size()?)));
+            let shown = match sized.map(|(lut, (w, h))| (lut, inks_fit(w, h))) {
+                None | Some((_, Err(paint::Undecoded::Unreadable))) => None,
+                Some((lut, Ok(()))) if deep_inks_fit(blob, 2) => {
+                    ink::cmyk_pixmap(blob, &lut, threads).inspect_err(|_| paint::refuse_inks(&key.content)).ok()?
+                }
+                Some(_) => {
+                    paint::refuse_inks_for_room(&key);
+                    return None;
+                }
             };
             let pm = match shown {
                 Some(pm) => pm,
                 None => match paint::decode_pixmap_or_why(&blob.bytes) {
                     Ok(pm) => pm,
                     Err(why) => {
-                        paint::note_undecoded(&key.content, why);
+                        paint::note_undecoded(&key, why);
                         return None;
                     }
                 },
@@ -125,12 +156,13 @@ pub(crate) fn image_mip(key: images::ImageKey, pm: Arc<Pixmap>, m: Affine) -> (i
 
 /// Can image node `n` (`im`) clipped by `region` be painted straight into the region: visible,
 /// with no transparency, effects or paint of its own, and the region inside the image's frame
-/// (within a pixel), so no paint past the image's edge shows?
-pub(crate) fn plain_image(n: &Node, im: &vectorcraft_doc::ImageObject, region: &BezPath) -> bool {
+/// (within a pixel), so no paint past the image's edge shows? Without a `region`, whether the image
+/// can be painted into one that something else keeps from showing past the frame.
+pub(crate) fn plain_image(n: &Node, im: &vectorcraft_doc::ImageObject, region: Option<&BezPath>) -> bool {
     if !(n.visible && n.has_default_transparency() && n.appearance.items.is_empty() && n.appearance.effects.is_empty()) {
         return false;
     }
-    inside_frame(im, region, 1.0)
+    region.is_none_or(|r| inside_frame(im, r, 1.0))
 }
 
 /// Is `region` inside image `im`'s frame (within `slack` pixels)?
@@ -139,15 +171,17 @@ fn inside_frame(im: &vectorcraft_doc::ImageObject, region: &BezPath, slack: f64)
     if !(det.abs() > 1e-12 && det.is_finite()) {
         return false;
     }
-    let b = im.xf.inverse().transform_rect_bbox(region.bounding_box());
+    // The bounds in the image's own pixels: those on the page hold more than a sheared image's region.
+    let b = (im.xf.inverse() * region).bounding_box();
     b.x0 >= -slack && b.y0 >= -slack && b.x1 <= im.width as f64 + slack && b.y1 <= im.height as f64 + slack
 }
 
 /// Can image node `n` (`im`), whose opacity mask is one plain white path with Clip on (see
 /// [`white_shape_mask`]) shaped like `region`, be painted straight into the region: the mask shows
 /// the image fully inside the shape and hides it outside, as a clipping path does. The region must
-/// lie inside the image's frame, since outside the frame the mask shows nothing.
-pub(crate) fn shape_masked_image(n: &Node, im: &vectorcraft_doc::ImageObject, region: &BezPath) -> bool {
+/// lie inside the image's frame, since outside the frame the mask shows nothing. Without a `region`
+/// the same as [`plain_image`].
+pub(crate) fn shape_masked_image(n: &Node, im: &vectorcraft_doc::ImageObject, region: Option<&BezPath>) -> bool {
     n.visible
         && n.opacity >= 1.0
         && n.blend == vectorcraft_color::BlendMode::Normal
@@ -156,7 +190,7 @@ pub(crate) fn shape_masked_image(n: &Node, im: &vectorcraft_doc::ImageObject, re
         && !n.knockout_shape
         && n.appearance.items.is_empty()
         && n.appearance.effects.is_empty()
-        && inside_frame(im, region, 1e-6)
+        && region.is_none_or(|r| inside_frame(im, r, 1e-6))
 }
 
 /// Is opacity mask `m` one path filled with opaque white and nothing else, with Clip on and

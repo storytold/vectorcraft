@@ -361,7 +361,7 @@ fn a_reference_point_after_a_distance_at_its_limit_keeps_the_box_of_the_file() {
     for a in turned_placements(false) {
         for reference in 0..9 {
             let turn = json!({"rotate": 30, "reference": reference});
-            let effects = [fx("blur.smart", json!({"radius": 100})), transform(turn.clone())];
+            let effects = [fx("blur.gaussian", json!({"radius": crate::GAUSSIAN_BLUR_MAX_RADIUS})), transform(turn.clone())];
             // The effect adds room in the file.
             if reference == 0 {
                 assert_ne!(draw(&effects, &file), draw(&[transform(turn)], &file));
@@ -522,6 +522,48 @@ fn a_move_map_from_a_file_is_limited() {
         let params = json!({"moveH": 1.0e300, "moveV": 1.0e300, "moveMap": map});
         assert_eq!(transform_affine(Rect::ZERO, &params, 0).translation().x, want, "{params}");
     }
+}
+
+/// Art that joins a document has the placed move of each Transform effect in its plain values, on
+/// fills, type paths and in opacity masks too. The effect does the same, unless Random takes its
+/// shares of the new values or the move is over the longest one. Other effects stay as they are.
+#[test]
+fn art_that_joins_a_document_has_plain_transform_effects() {
+    use vectorcraft_doc::color::Paint;
+    use vectorcraft_doc::text::{CharStyle, TextObject};
+    use vectorcraft_doc::{Appearance, Node, NodeId, NodeKind, OpacityMask};
+
+    let quarter = Affine::new([0.0, 2.0, -2.0, 0.0, 0.0, 0.0]);
+    let random = placed(json!({"moveH": 40, "moveV": 6, "scaleH": 150, "random": true}), quarter);
+    assert!(random.get("moveMap").is_some() && random["scaleSharesSwapped"] == json!(true), "{random}");
+    let limited = json!({"moveH": 3.0, "moveV": 4.0, "moveMap": [2.0, 0.0, 0.0, 1.0e8]});
+    let other = json!({"x": 5, "moveMap": [1.0, 0.0, 0.0, 1.0]});
+    let square = |id: u64, effect: Effect| {
+        let mut look = Appearance::basic(Paint::None, Paint::None, 1.0);
+        look.effects = vec![effect.clone()];
+        look.items[0].effects_mut().push(effect);
+        Node::path(NodeId(id), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look)
+    };
+    let mut text = TextObject::point(Point::ZERO, "a", CharStyle::default());
+    text.type_path_paint = Some(Box::new(Appearance::clone(&square(1, fx("distort.transform", random)).appearance)));
+    let mut masked = Node::new(NodeId(2), NodeKind::Text(Box::new(text)));
+    masked.extras_mut().mask = Some(Box::new(OpacityMask::new(square(3, fx("distort.transform", limited)), true)));
+    let mut art = Node::group(NodeId(4), vec![masked.into(), square(5, fx("stylize.dropShadow", other.clone())).into()]);
+    crate::plain_transforms(&mut art);
+
+    let effects = |look: &Appearance| [&look.effects[0], &look.items[0].effects()[0]].map(|e| e.params.clone());
+    let [masked, shadowed] = art.children().unwrap().as_slice() else { panic!("two members") };
+    let NodeKind::Text(t) = &masked.kind else { panic!("type") };
+    for e in effects(t.type_path_paint.as_deref().unwrap()) {
+        assert_eq!((e["moveH"].as_f64(), e["moveV"].as_f64()), (Some(-12.0), Some(80.0)), "{e}");
+        assert_eq!((e.get("moveMap"), e.get("scaleSharesSwapped"), &e["random"]), (None, None, &json!(true)), "{e}");
+    }
+    for e in effects(&masked.extras().mask.as_ref().unwrap().art.appearance) {
+        assert!(e.get("moveMap").is_none(), "{e}");
+        let (h, v) = (e["moveH"].as_f64().unwrap(), e["moveV"].as_f64().unwrap());
+        assert!((h - 0.15).abs() < 1e-9 && (v - 1.0e7).abs() < 1e-3, "the longest move in the same direction: {e}");
+    }
+    assert_eq!(effects(&shadowed.appearance), [other.clone(), other]);
 }
 
 /// A drop shadow before Transform effects draws where the placement takes it, whether those

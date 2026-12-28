@@ -39,6 +39,9 @@ pub struct Listed {
     pub svg_filters: Vec<String>,
     /// Type › Recent Fonts: the font names in slot order. While the list is empty, a disabled "No Recent Fonts" row shows.
     pub recent_fonts: Vec<String>,
+    /// Whether Window leaves out Generate Image: the window has no ArtCraft account page, or Use ArtCraft in This App is
+    /// off.
+    pub hide_generate_image: bool,
 }
 
 impl Listed {
@@ -51,6 +54,7 @@ impl Listed {
             toolbars: app.ui.custom_toolbars.iter().map(|b| b.name.clone()).collect(),
             svg_filters: app.session.active().map(|st| crate::dialogs::svg_filter::own_names(&st.doc.svg_filters)).unwrap_or_default(),
             recent_fonts: app.recent_fonts().to_vec(),
+            hide_generate_image: !crate::artcraft_generate::listed(app),
         }
     }
 }
@@ -539,6 +543,8 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                         ])
                         .collect(),
                 ),
+                c("Fit Text to Path", "type.fitTextToPath"),
+                c("Break Path Text Apart", "type.breakPathText"),
                 c("Dynamic Text", "type.dynamicText"),
                 sub(
                     "Dynamic Text Presets",
@@ -565,6 +571,7 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                 c("Add Font Files…", "type.addSessionFonts").platforms(Platforms::WEB),
                 c("Composite Fonts…", crate::dialogs::composite_fonts::COMMAND),
                 c("Kinsoku Shori Settings…", crate::dialogs::kinsoku_sets::COMMAND),
+                c("Mojikumi Settings…", crate::dialogs::mojikumi_sets::COMMAND),
                 sub(
                     "Change Case",
                     crate::keymap::CHANGE_CASES.iter().map(|&(label, case)| cp(label, "type.changeCase", json!({ "case": case }))).collect(),
@@ -731,6 +738,7 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                 c("Hide Corner Widget", "view.cornerWidget"),
                 c("Show Live Paint Gaps", "view.livePaintGaps"),
                 c("Show Curvature Comb", "view.curvatureComb"),
+                c("Show Font Metric Guides", "view.fontMetricGuides"),
                 Sep,
                 sub(
                     "Guides",
@@ -816,6 +824,7 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
             window_items.extend([
                 c("Control", "window.control"),
                 c("Document Bar", "window.documentBar"),
+                c("Status Bar", "window.statusBar"),
                 c("Help Bar", "window.helpBar"),
                 c("Contextual Task Bar", "window.taskBar"),
                 c("Quick Pen Toolbar", "window.quickPenToolbar"),
@@ -889,6 +898,12 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
             // The web build has no font store to install into.
             #[cfg(not(target_arch = "wasm32"))]
             panels.push(panel("Fonts", crate::panels::FONTS_ID));
+            // The web build keeps no ArtCraft sign-in.
+            #[cfg(not(target_arch = "wasm32"))]
+            panels.push(panel("ArtCraft Library", crate::panels::ARTCRAFT_LIBRARY_ID));
+            if !listed.hide_generate_image {
+                panels.push(panel("Generate Image", crate::artcraft_generate::ID));
+            }
             sort_by_localized_label(&mut panels, lang);
             window_items.extend(panels);
             window_items.push(Sep);

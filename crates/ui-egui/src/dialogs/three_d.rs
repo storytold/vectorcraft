@@ -2,21 +2,23 @@
 //! runs the live preview, and refuses values the effect cannot draw. The rows are built by [`super::revolve`].
 
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, Weak};
+pub(crate) use vectorcraft_ui_dialogs::three_d::Data;
 
 use craft::ui::contract::Bind;
 use craft::ui::contract::overlay::{FloatPlace, OverlayFit, Place as OverlayPlace, ViewportShare, layer_room};
 use craft::ui::dialog::DialogId;
-use craft::ui::patterns::form_dialogs::{DialogFields, HostedParamDialog, ParamDialog, ParamLayout, ParamResult};
+use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDialog, ParamDialog, ParamLayout, ParamResult};
 use craft::ui::runtime::env::{Env, Label};
-use serde_json::{Map, Value};
-use vectorcraft_doc::{Document, Selection, Unit};
-use vectorcraft_effects::{MAP_ART, MAP_INVISIBLE, MAP_SHADE, MapSurface, is_classic_three_d};
+use serde_json::{Map, Value, json};
+use vectorcraft_doc::Selection;
+use vectorcraft_effects::{MAP_ART, MAP_INVISIBLE, MAP_RUNS, MAP_SHADE, MapSurface, SurfaceKind, is_classic_three_d};
 use vectorcraft_engine::EngineError;
 
 use super::form::{fields_of, json_of};
 use super::host::{HeldOptions, open_held_with};
 use super::preview::LivePreview;
-use super::revolve::{self, BevelChoice, Place};
+use super::revolve;
+use super::revolve::Place;
 use crate::VectorcraftApp;
 use crate::caches::MapSurfacesKey;
 use crate::i18n::{Lang, in_language};
@@ -55,31 +57,6 @@ struct PreviewOwner {
     command: Option<(String, Value)>,
 }
 
-/// The app facts the 3D dialog and panel read.
-#[derive(Clone)]
-pub(crate) struct Data {
-    /// The effect the rows are for.
-    pub effect: Option<String>,
-    /// The general unit lengths are shown in.
-    pub unit: Unit,
-    /// Numbers Without Units Are Points.
-    pub bare_points: bool,
-    /// The Bevel Shape entries.
-    pub bevels: Vec<BevelChoice>,
-    /// Whether a bevels file is open (Edit Bevels… needs it). PLAN: not in the contract's `Data`.
-    pub bevels_file: bool,
-    /// The active document, for the symbol pictures.
-    pub doc: Option<Arc<Document>>,
-    /// The opening document generation while it can still supply artwork to the Graphics drop target.
-    pub document: Option<(u64, u64)>,
-    /// The active document's version.
-    pub revision: u64,
-    /// Whether the active document has a selection.
-    pub selected: bool,
-    /// The numbered surfaces Map Art shows; set only while its page shows.
-    pub surfaces: Option<Arc<Vec<MapSurface>>>,
-}
-
 fn read(data: &RwLock<Data>) -> RwLockReadGuard<'_, Data> {
     data.read().unwrap_or_else(PoisonError::into_inner)
 }
@@ -98,6 +75,7 @@ pub(crate) fn data(app: &VectorcraftApp, effect: Option<&str>, params: &Map<Stri
         revision: st.map_or(0, |s| s.revision),
         selected: st.is_some_and(|s| !s.selection.objects.is_empty()),
         surfaces: None,
+        surface_error: None,
     }
 }
 
@@ -398,24 +376,37 @@ fn hint_for(effect: &str, previewing: bool, fields: &DialogFields) -> &'static s
 
 /// The surfaces Map Art numbers, kept in the canvas cache until the document, the object or a setting that shapes the
 /// solid changes (the maps themselves do not).
-fn surfaces(app: &mut VectorcraftApp, s: &Session, fields: &DialogFields, params: &Map<String, Value>) -> Option<Arc<Vec<MapSurface>>> {
+fn surfaces(
+    app: &mut VectorcraftApp,
+    s: &Session,
+    fields: &DialogFields,
+    request: &Value,
+    params: &Map<String, Value>,
+) -> Option<Result<Arc<Vec<MapSurface>>, String>> {
     if !vectorcraft_effects::takes_map_art(&s.effect) || fields.text("__page") != Some(MAP_ART_PAGE) {
         return None;
     }
     let st = app.session.active()?;
-    let object = *st.selection.objects.first()?;
+    let targets = app.session.effect_dialog_targets(request, s.index).ok()?;
+    let &(object, item, index) = targets.first()?;
+    let index = s.index.map(|_| index);
+    let whole_side = super::three_d_classic::whole_side(fields);
     let mut shaping = params.clone();
-    for key in [MAP_ART, MAP_SHADE, MAP_INVISIBLE] {
+    for key in [MAP_ART, MAP_RUNS, MAP_SHADE, MAP_INVISIBLE] {
         shaping.remove(key);
     }
-    let item = s.item.as_ref().and_then(Value::as_u64).and_then(|i| usize::try_from(i).ok());
+    if whole_side {
+        // Which surfaces Revolve (Classic) lists turns on whether it has maps around its whole side, not on what
+        // those maps are.
+        shaping.insert(MAP_ART.into(), json!([{"surface": 1, "symbol": "-"}]));
+    }
     let key = MapSurfacesKey {
         uid: st.uid,
         revision: st.revision,
         trim: vectorcraft_render::effects::stroke::trim_key(),
         object,
         item,
-        index: s.index,
+        index,
         effect: s.effect.clone(),
         params: Value::Object(shaping),
     };
@@ -426,11 +417,53 @@ fn surfaces(app: &mut VectorcraftApp, s: &Session, fields: &DialogFields, params
     }
     let node = st.doc.node(object)?;
     let listed = vectorcraft_render::effects::stroke::with_trim_inner_lobes(key.trim & 1 != 0, || {
-        vectorcraft_effects::map_surfaces_with(Some(&st.doc), node, (item, s.index), &s.effect, &key.params)
+        vectorcraft_effects::map_surfaces_with_checked(Some(&st.doc), node, (item, index), &s.effect, &key.params)
     })?;
-    let listed = Arc::new(listed);
+    let listed = listed.map(Arc::new);
     app.canvas.map_surfaces = Some((key, listed.clone()));
     Some(listed)
+}
+
+/// The dialog's `fields` once Map Art's Split has given each part of the profile its own surface: the maps move with it,
+/// and the page shows the surface the map is on. The reason, on the page, when the side cannot be split.
+fn split_side(app: &VectorcraftApp, s: &Session, mut fields: DialogFields) -> DialogFields {
+    use super::three_d_classic::{MAP_KEYS, MAP_SPLIT, MAP_SURFACE};
+
+    let (_, request, params) = s.request(&fields);
+    let targets = match app.session.effect_dialog_targets(&request, s.index) {
+        Ok(targets) => targets,
+        Err(why) => {
+            fields.set(MAP_SPLIT, why.to_string());
+            return fields;
+        }
+    };
+    let [(object, item, index)] = targets.as_slice() else {
+        fields.set(MAP_SPLIT, "Select one object to split its side");
+        return fields;
+    };
+    let trim = vectorcraft_render::effects::stroke::trim_key();
+    let node = app.session.active().and_then(|st| st.doc.node(*object).map(|n| (&st.doc, n)));
+    let Some((doc, node)) = node else { return fields };
+    let split = vectorcraft_render::effects::stroke::with_trim_inner_lobes(trim & 1 != 0, || {
+        vectorcraft_effects::split_side_map(Some(doc), node, (*item, s.index.map(|_| *index)), &Value::Object(params))
+    });
+    match split {
+        Ok(params) => {
+            let maps = vectorcraft_effects::surface_maps(&params);
+            let surface = maps.first().map_or(1, |m| m.surface);
+            if let Some(m) = maps.first() {
+                let [x, y, ..] = MAP_KEYS;
+                fields.set(x, m.x);
+                fields.set(y, m.y);
+            }
+            fields.set(MAP_ART, FieldValue::Json(params.get(MAP_ART).cloned().unwrap_or_else(|| json!([]))));
+            fields.set(MAP_RUNS, true);
+            fields.set(MAP_SURFACE, surface as f64);
+            fields.remove(MAP_SPLIT);
+        }
+        Err(why) => fields.set(MAP_SPLIT, why),
+    }
+    fields
 }
 
 /// Refresh drop eligibility before the dialog can receive a release in this frame.
@@ -466,11 +499,33 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
         app.three_d_dialog = Some(s);
         return;
     };
+    let fields = if current && fields.bool(super::three_d_classic::MAP_SPLIT) == Some(true) {
+        let split = split_side(app, &s, fields);
+        dialog_of(app, s.id, |d| {
+            for key in super::three_d_classic::SPLIT_KEYS {
+                match split.get(key) {
+                    Some(value) => d.set_field(key, value.clone()),
+                    None => d.clear_field(key),
+                }
+            }
+        });
+        split
+    } else {
+        fields
+    };
     let (cmd, p, params) = s.request(&fields);
     // Map Art keeps its read-only surface list current. While away, editable document data
     // such as symbol names and artwork drop ownership still belongs to the opening drawing.
     let mut fresh = if current { data(app, Some(&s.effect), &params) } else { read(&s.data).clone() };
-    fresh.surfaces = surfaces(app, &s, &fields, &params);
+    (fresh.surfaces, fresh.surface_error) = match surfaces(app, &s, &fields, &p, &params) {
+        Some(Ok(listed)) => (Some(listed), None),
+        Some(Err(why)) => (None, Some(why)),
+        None => (None, None),
+    };
+    let whole = fresh.surfaces.as_ref().is_some_and(|listed| listed.iter().any(|surface| surface.kind == SurfaceKind::Side));
+    if fields.bool(super::three_d_classic::MAP_WHOLE).unwrap_or(false) != whole {
+        dialog_of(app, s.id, |d| d.set_field(super::three_d_classic::MAP_WHOLE, FieldValue::from(whole)));
+    }
     *s.data.write().unwrap_or_else(PoisonError::into_inner) = fresh;
     if !current {
         s.tried = None;
@@ -542,61 +597,7 @@ mod unchanged_tests {
     use super::*;
     use serde_json::json;
 
-    fn existing_effect(effect: &str) -> ThreeD {
-        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
-        app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
-        app.run("shape.rectangle", json!({"x": 50, "y": 50, "width": 100, "height": 100})).unwrap();
-        app.run("effect.apply", json!({"effect": effect, "item": null, "params": {"rotationX": 12.345}})).unwrap();
-        let mut h = ThreeD::new(app);
-        h.settle();
-        h
-    }
-
-    #[test]
-    fn unchanged_three_d_dialog_approval_keeps_the_exact_document_and_history() {
-        for effect in [vectorcraft_effects::EXTRUDE, vectorcraft_effects::CLASSIC_EXTRUDE] {
-            for preview in [false, true] {
-                let mut h = existing_effect(effect);
-                let (document, undo, revision) = {
-                    let app = h.app();
-                    let st = app.session.active().unwrap();
-                    (st.doc.clone(), st.history.undo.len(), st.revision)
-                };
-                h.app().run("effect.dialog", json!({"effect": effect, "index": 0, "item": null})).unwrap();
-                h.settle();
-                h.set("preview", json!(preview));
-                h.ok();
-                let app = h.app();
-                let st = app.session.active().unwrap();
-                assert_eq!(st.history.undo.len(), undo, "unchanged approval adds no Undo (effect={effect}, preview={preview})");
-                assert_eq!(st.doc, document, "unchanged approval preserves the exact stored effect");
-                assert_eq!(st.revision, revision, "unchanged preview and approval do not change the revision");
-            }
-        }
-    }
-
-    #[test]
-    fn unchanged_three_d_dialog_preview_cancel_and_ok_record_no_action_steps() {
-        let effect = vectorcraft_effects::CLASSIC_EXTRUDE;
-        for preview in [false, true] {
-            for accept in [false, true] {
-                let mut h = existing_effect(effect);
-                let start = h.app().session.journal.len();
-                h.app().run("effect.dialog", json!({"effect": effect, "index": 0, "item": null})).unwrap();
-                h.settle();
-                h.set("preview", json!(preview));
-                if accept {
-                    h.ok();
-                } else {
-                    h.cancel();
-                }
-                assert!(
-                    h.app().session.journal_for_action(start).is_empty(),
-                    "unchanged dialog adds no recorded step (preview={preview}, accept={accept})"
-                );
-            }
-        }
-    }
+    include!("../tests/support/dialogs/three_d/unchanged_tests.rs");
 
     #[test]
     fn refused_three_d_preview_confirmation_retries_the_same_draft() {
@@ -662,44 +663,6 @@ mod unchanged_tests {
         assert_eq!(st.history.undo.len(), undo + 1);
         assert_eq!(app.session.journal_for_action(start).len(), 1);
     }
-
-    #[test]
-    fn three_d_dialog_changed_options_commit_once_or_cancel() {
-        for effect in [vectorcraft_effects::EXTRUDE, vectorcraft_effects::CLASSIC_EXTRUDE] {
-            for preview in [false, true] {
-                for accept in [false, true] {
-                    let mut h = existing_effect(effect);
-                    let (document, undo, start) = {
-                        let app = h.app();
-                        let st = app.session.active().unwrap();
-                        (st.doc.clone(), st.history.undo.len(), app.session.journal.len())
-                    };
-                    h.app().run("effect.dialog", json!({"effect": effect, "index": 0, "item": null})).unwrap();
-                    h.settle();
-                    h.set("preview", json!(preview));
-                    h.set("rotationX", json!(25.0));
-                    if accept {
-                        h.ok();
-                        {
-                            let app = h.app();
-                            let st = app.session.active().unwrap();
-                            assert_eq!(st.history.undo.len(), undo + 1, "a changed approval saves once");
-                            assert_ne!(st.doc, document);
-                            assert_eq!(app.session.journal_for_action(start).len(), 1, "only the committed change records an action step");
-                        }
-                        h.app().run("edit.undo", json!({})).unwrap();
-                    } else {
-                        h.cancel();
-                        assert!(h.app().session.journal_for_action(start).is_empty(), "cancel records no action step");
-                    }
-                    let app = h.app();
-                    let st = app.session.active().unwrap();
-                    assert_eq!(st.doc, document, "Cancel and Undo restore the exact effect");
-                    assert_eq!(st.history.undo.len(), undo);
-                }
-            }
-        }
-    }
 }
 
 #[cfg(test)]
@@ -711,36 +674,7 @@ mod drawing_tests {
 
     use super::*;
 
-    fn drawing() -> (VectorcraftApp, u64) {
-        let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default()));
-        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
-        let node = rectangle(&mut app, 10);
-        (app, node)
-    }
-
-    fn rectangle(app: &mut VectorcraftApp, x: u32) -> u64 {
-        app.run("shape.rectangle", json!({"x": x, "y": 10, "width": 40, "height": 40})).unwrap()["id"].as_u64().unwrap()
-    }
-
-    fn second_drawing(app: &mut VectorcraftApp) -> u64 {
-        app.run("file.new", json!({"width": 220, "height": 220})).unwrap();
-        rectangle(app, 80)
-    }
-
-    fn open_effect(app: &mut VectorcraftApp, preview: bool) {
-        app.run("effect.dialog", json!({"effect": EXTRUDE})).unwrap();
-        let ctx = app.ui_ctx.clone().unwrap();
-        with_fields(app, |dialog| dialog.set_json_field(&ctx, "preview", json!(preview))).unwrap().unwrap();
-    }
-
-    fn applied(app: &VectorcraftApp, node: u64) -> Vec<String> {
-        app.session.active().unwrap().doc.node(NodeId(node)).unwrap().appearance.effects.iter().map(|effect| effect.id.clone()).collect()
-    }
-
-    fn frame(app: &mut VectorcraftApp) {
-        let ctx = app.ui_ctx.clone().unwrap();
-        super::super::host::pump(app, &ctx);
-    }
+    include!("../tests/support/dialogs/three_d/drawing_tests.rs");
 
     fn hold_ok(app: &VectorcraftApp) {
         let ctx = app.ui_ctx.clone().unwrap();
@@ -803,23 +737,6 @@ mod drawing_tests {
         frame(&mut app);
         assert!(app.session.in_interaction(), "3D Cancel ended the other drawing's edit");
         assert!(app.session.active().unwrap().doc == before);
-    }
-
-    #[test]
-    fn three_d_ownership_preview_off_preserves_another_drawings_interaction() {
-        let (mut app, _) = drawing();
-        open_effect(&mut app, true);
-        frame(&mut app);
-        let other = second_drawing(&mut app);
-        app.session.begin_interaction("Other drawing's edit").unwrap();
-        app.session.preview("paint.setFill", &json!({"color": "#00aa00"})).unwrap();
-        let before = app.session.active().unwrap().doc.clone();
-        let ctx = app.ui_ctx.clone().unwrap();
-        with_fields(&mut app, |dialog| dialog.set_json_field(&ctx, "preview", json!(false))).unwrap().unwrap();
-        frame(&mut app);
-        assert!(app.session.in_interaction());
-        assert!(app.session.active().unwrap().doc == before);
-        assert!(applied(&app, other).is_empty());
     }
 
     #[test]
@@ -898,12 +815,7 @@ mod place_tests {
     use super::*;
     use serde_json::json;
 
-    /// The rect of the one dialog shown.
-    fn dialog_rect(h: &ThreeD) -> egui::Rect {
-        let dialogs = h.fixture.by_role(craft::ui::contract::Role::DIALOG);
-        assert_eq!(dialogs.len(), 1, "the 3D dialog is the one dialog shown");
-        dialogs[0].rect
-    }
+    include!("../tests/support/dialogs/three_d/place_tests.rs");
 
     /// The dialog opens a section's gap in from the window's end edge, where the 3D panel docks: the right edge, or
     /// the left one in a right-to-left interface.
@@ -933,29 +845,6 @@ mod place_tests {
         }
     }
 
-    fn localized_drawing() -> ThreeD {
-        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
-        app.session.prefs.interface_language = "de".to_owned();
-        app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
-        app.run("shape.rectangle", json!({"x": 50, "y": 50, "width": 100, "height": 100})).unwrap();
-        ThreeD::new(app)
-    }
-
-    fn open_localized_dialog(effect: &str, room: egui::Vec2) -> ThreeD {
-        let mut h = localized_drawing();
-        h.fixture.window(room);
-        h.settle();
-        h.open(json!({"effect": effect, "item": null}));
-        h
-    }
-
-    fn assert_footer_inside(h: &ThreeD, dialog: egui::Rect, effect: &str, page: &str) {
-        for label in ["OK", tl!("Cancel")] {
-            let rect = h.target(label).rect;
-            assert!(rect.is_positive() && dialog.contains_rect(rect), "{effect} {page}: {label} {rect:?} in {dialog:?}");
-        }
-    }
-
     /// Every localized 3D dialog page, including Map Art, fits the themed line width and leaves room for the
     /// canvas, with OK and Cancel visible below the rows.
     #[test]
@@ -976,68 +865,6 @@ mod place_tests {
                 assert_footer_inside(&h, dialog, effect, page);
             }
         }
-        crate::i18n::set_current(crate::i18n::Lang::EN);
-    }
-
-    #[test]
-    fn floating_3d_dialog_keeps_its_line_width_on_the_resize_frame() {
-        let effect = vectorcraft_effects::EXTRUDE;
-        let mut h = open_localized_dialog(effect, egui::vec2(1440.0, 900.0));
-        h.set("__page", json!("object"));
-        let initial_width = dialog_rect(&h).width();
-        let line = Env::of_root(h.fixture.ctx()).tokens.size.dialog.wrap;
-        // Check the resize frame before an extra pass can correct its layout.
-        h.fixture.ctx().options_mut(|o| o.max_passes = std::num::NonZeroUsize::MIN);
-        for width in [1920.0, 1440.0] {
-            h.fixture.room(egui::vec2(width, 900.0)).frame(Vec::new());
-            let dialog = dialog_rect(&h);
-            assert!(dialog.width() <= line + 0.5, "at {width} points the dialog {dialog:?} exceeds the {line}-point line");
-            assert!(dialog.width() + 0.5 >= initial_width, "at {width} points the dialog {dialog:?} is squeezed from {initial_width}");
-            assert_footer_inside(&h, dialog, effect, "object");
-        }
-        crate::i18n::set_current(crate::i18n::Lang::EN);
-    }
-
-    #[test]
-    fn floating_3d_dialog_keeps_its_line_width_before_canvas_layout() {
-        let effect = vectorcraft_effects::EXTRUDE;
-        let mut h = localized_drawing();
-        {
-            let mut app = h.app();
-            app.adopt_context(h.fixture.ctx());
-            assert!(app.canvas_view().is_none(), "the canvas has not laid out");
-            app.run("effect.dialog", json!({"effect": effect, "item": null})).unwrap();
-        }
-        h.settle();
-        h.set("__page", json!("object"));
-        let dialog = dialog_rect(&h);
-        let line = Env::of_root(h.fixture.ctx()).tokens.size.dialog.wrap;
-        assert!(dialog.width() <= line + 0.5, "the dialog {dialog:?} exceeds the {line}-point line");
-        assert_footer_inside(&h, dialog, effect, "object");
-        crate::i18n::set_current(crate::i18n::Lang::EN);
-    }
-
-    #[test]
-    fn floating_3d_dialog_keeps_its_width_cap_in_a_narrow_window() {
-        let effect = vectorcraft_effects::EXTRUDE;
-        let mut h = open_localized_dialog(effect, egui::vec2(500.0, 900.0));
-        h.set("__page", json!("object"));
-        let window = h.fixture.ctx().content_rect();
-        let dialog = dialog_rect(&h);
-        assert!(dialog.width() <= window.width() * 0.8 + 0.5, "the dialog {dialog:?} exceeds its width cap in {window:?}");
-        assert_footer_inside(&h, dialog, effect, "object");
-        crate::i18n::set_current(crate::i18n::Lang::EN);
-    }
-
-    #[test]
-    fn floating_3d_dialog_keeps_its_height_cap_in_a_short_window() {
-        let effect = vectorcraft_effects::EXTRUDE;
-        let mut h = open_localized_dialog(effect, egui::vec2(1440.0, 600.0));
-        h.set("__page", json!("object"));
-        let window = h.fixture.ctx().content_rect();
-        let dialog = dialog_rect(&h);
-        assert!(dialog.height() <= window.height() * 0.9 + 0.5, "the dialog {dialog:?} exceeds its height cap in {window:?}");
-        assert_footer_inside(&h, dialog, effect, "object");
         crate::i18n::set_current(crate::i18n::Lang::EN);
     }
 }

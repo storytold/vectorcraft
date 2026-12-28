@@ -11,6 +11,9 @@ pub mod addons;
 mod brush_fx;
 mod changed;
 mod contour;
+#[doc(hidden)]
+pub use contour::with_contour_work_limit;
+pub use contour::{contour_fallbacks, contour_reductions};
 mod dither;
 pub mod encode;
 mod freeform;
@@ -32,7 +35,7 @@ pub use fx::{
 };
 #[doc(hidden)]
 pub use paint::with_decode_room;
-pub use paint::{DecodeFailures, DrawMark, decode_failures, image_decodes, reduced_size};
+pub use paint::{DecodeFailures, DrawMark, allowance_for as image_allowance, decode_failures, image_decodes, reduced_size};
 mod pattern;
 pub mod placed_document;
 pub mod proof;
@@ -55,9 +58,9 @@ use lru::FrameCache;
 pub use brush_fx::instance_art;
 pub use changed::{Changed, DrawnAround, Moved, changed, moved_rigidly, placed_area, view_pixels};
 pub use effects::stroke::width_outline;
-pub use fx::{PluginEffectObjects, casts_alone, pinned_appearance_for_geometry_edit, plugin_overlays};
-pub use images::{IMAGE_CACHE_MAX, image_cache_bytes, installed_memory, newly_undecodable, set_image_cache_budget};
-pub use live::expand_live;
+pub use fx::{PluginEffectObjects, casts_alone, each_brushed_stroke, pinned_appearance_for_geometry_edit, plugin_overlays, solid_hides_brushes};
+pub use images::{IMAGE_CACHE_MAX, follow_installed_memory, image_cache_bytes, installed_memory, newly_undecodable, set_image_cache_budget};
+pub use live::{JoinedPieces, expand_live, joined_warp_pieces};
 pub use pattern::{render_pattern_swatch, render_pattern_swatch_words, strict_pattern_nesting_failures};
 pub use stacked::STACK_WORK_BUDGET;
 pub use vectorcraft_effects as effects;
@@ -92,10 +95,6 @@ type MeasuredArt = (Arc<Node>, Arc<Node>, Option<u64>, frame::FxArtWarnings);
 /// raster effects resolution (its bits) with a brush library (its key).
 type ThreeDArt = (std::sync::Weak<Node>, Option<((u64, u64), Option<Rect>)>);
 
-/// A layer whose evaluated art was measured ([`Renderer::pass_pieces`]), the bounds of the painted
-/// objects in that art, and the brush art the measure made.
-type PassPieces = (Arc<Node>, Arc<[Rect]>, fx::LiveBrushes);
-
 /// What pixels made from a document read from it ([`Renderer::doc_inputs`]), with the frame and the
 /// address of the document they were found for.
 type SeenInputs = ((u64, usize), Arc<fx::DocInputs>);
@@ -106,8 +105,8 @@ type RasterizeBounds = (std::sync::Weak<Node>, RasterizeKey, Option<Rect>);
 
 /// What the bounds that [`Renderer::rasterize_bounds`] keeps depend on.
 struct RasterizeKey {
-    /// The view items left out when the bounds are of the brush art alone.
-    items: Option<view_items::ViewItems>,
+    /// The view items left out, with the box of what is left without its brush art.
+    shown: Option<(view_items::ViewItems, Option<Rect>)>,
     mode: Option<placed_document::LayerMode>,
     /// The inputs of the object's raster.
     inputs: fx::Inputs,
@@ -120,7 +119,7 @@ struct RasterizeKey {
 impl PartialEq for RasterizeKey {
     fn eq(&self, other: &Self) -> bool {
         let outside = |k: &Self| k.found.as_ref().map(|f| f.0);
-        (self.items, self.mode, self.at) == (other.items, other.mode, other.at) && self.inputs == other.inputs && outside(self) == outside(other)
+        (self.shown, self.mode, self.at) == (other.shown, other.mode, other.at) && self.inputs == other.inputs && outside(self) == outside(other)
     }
 }
 
@@ -149,9 +148,14 @@ type FxStage = (Arc<Node>, Arc<Node>, Arc<[Affine]>, u64, bool);
 /// it was last used in ([`Renderer::sources_plain_in`]).
 type OutlineSources = (Arc<Node>, Option<Arc<Node>>, u64);
 
-/// A container, its [`Node::blends_through_in`], the frame that last asked
-/// ([`Renderer::sweep_blends`]) and, for one that shows symbols, what the answer was found from.
-type KeptBlend = (Arc<Node>, bool, u64, Option<Arc<fx::DocInputs>>);
+/// An object, its [`Node::blends_through_in`], the frame that last asked
+/// ([`Renderer::sweep_blends`]) and, for one that shows art by name, what the answer was found from:
+/// the document's symbols and images, its brushes ([`Document::unknown`]), the files read
+/// ([`vectorcraft_doc::placed_document::reads_revision`]) and the overprints that count
+/// ([`vectorcraft_doc::SymbolBoxes::darkened_overprints`]).
+type KeptBlend = (Arc<Node>, bool, u64, Option<NamedArtInputs>);
+type NamedArtInputs = (Arc<fx::DocInputs>, std::sync::Weak<BrushMap>, u64, (bool, bool));
+type BrushMap = vectorcraft_brush::serde_json::Map<String, vectorcraft_brush::serde_json::Value>;
 
 /// Sampling decisions for one cached content in [`Renderer::ink_pan_reuse`]: whether the CMY
 /// (index 0) and K (index 1) passes drew its kept raster resampled after a pan by part of a pixel
@@ -220,6 +224,13 @@ pub struct Renderer {
     text_fonts: u64,
     /// Clip regions per clipping path (see [`Self::clip_of`]).
     clips: FrameCache<usize, ClipEntry>,
+    /// Clip regions of art whose type is on whole pixels of a view, by the art and the bits of the
+    /// view's coefficients (see [`Self::drawn_clip_of`]).
+    snapped_clips: FrameCache<frame::ArtInView, SnappedClipEntry>,
+    /// The view and edge smoothing that the last raster of an object with raster effects drew its
+    /// type with, where they differ from those that the object is drawn with or a Rasterize effect of
+    /// the object made it (see [`Self::keep_letters_grid`]). The object is held weakly so its address cannot be reused.
+    letters_grids: FrameCache<frame::ArtInTypeGrid, (std::sync::Weak<Node>, (Affine, AntiAlias))>,
     /// Worker threads for the multithreaded rasterizer (0 = single-threaded).
     pub threads: u16,
     geom: PtrMap<usize, GeomEntry>,
@@ -269,13 +280,13 @@ pub struct Renderer {
     /// were last checked (see [`Self::check_trim_lobes`]).
     trim_key: u64,
     /// The key of the brush library ([`brush_fx::BrushCache::library_key`]) when `geom`'s bounds of
-    /// 3D art were measured with it (see [`Self::check_symbols`]): set by the first such measure
-    /// and kept, whether or not those bounds still are, until the library changes. `None` until
-    /// then, and nothing is checked.
+    /// brushed strokes and of 3D art were measured with it (see [`Self::check_symbols`]): set by the
+    /// first such measure and kept, whether or not those bounds still are, until the library
+    /// changes. `None` until then, and nothing is checked.
     brush_library: Option<u64>,
-    /// The placed documents' reads revision ([`vectorcraft_doc::placed_document::reads_revision`])
-    /// that `geom`'s bounds of objects holding a placed document were measured at (see
-    /// [`Self::check_symbols`]).
+    /// The number for what placed documents could show
+    /// ([`vectorcraft_doc::placed_document::reads_state`]) when `geom`'s bounds of objects holding
+    /// one were measured (see [`Self::check_symbols`]).
     placed_reads: u64,
     /// The font layout inputs ([`vectorcraft_text::layout_inputs`]) that `geom`'s bounds of objects
     /// holding type, placed documents or symbol instances were measured at (see [`Self::check_symbols`]).
@@ -330,8 +341,13 @@ pub struct Renderer {
     /// While the placements of a path's Rasterize image are drawn: what is made of the path once for
     /// all of them.
     fx_places: Option<std::rc::Rc<fx::StagePlaces>>,
-    /// The symbol instance already charged to the frame while its Rasterize stage is drawn.
+    /// The symbol instance already charged to the frame, while its Rasterize stage or the group its
+    /// image is placed in is drawn. `None` inside its symbol's art.
     fx_stage_instance: Option<NodeId>,
+    /// How many objects whose shadows, glows and own draw charge the symbols in them once are being
+    /// drawn, one in another or in the art of a symbol that another one shows: at most
+    /// `MAX_REPEAT_LEVELS`.
+    repeat_levels: usize,
     /// Per [`effects::placed_image_group`] that `fx_stages` keeps, keyed by `Arc` identity: what the
     /// raster effects on it paint around.
     fx_reach: PtrMap<usize, fx::PlacedReach>,
@@ -416,12 +432,16 @@ pub struct Renderer {
     /// (`encode::drawn_bounds`), by the object they were made from: kept for a pass over artboards,
     /// let go when a frame ends. Each is kept with the brush art its measure made.
     pub(crate) pass_bounds: PtrMap<usize, (Arc<Node>, Option<Rect>, fx::LiveBrushes)>,
-    /// The painted objects' bounds in a layer's evaluated Pathfinder and geometry art, by the
-    /// layer held in its document: kept for a pass over artboards, let go when a frame ends. Each is
-    /// kept with the brush art its measure made.
-    pub(crate) pass_pieces: PtrMap<usize, PassPieces>,
+    /// The painted boxes in a layer's evaluated Pathfinder and geometry art, grouped by piece.
+    /// The cache holds the source layer and its pieces for a pass over artboards until the frame ends.
+    /// Each is kept with the brush art its measure made. They hold the pieces' brush art, so all go
+    /// when placed files are read or let go, or the fonts or the plug-ins change.
+    pub(crate) pass_pieces: PtrMap<usize, frame::PiecesEntry>,
+    /// The brush art bounds of the objects measured for Fit to Artwork Bounds, by the object: kept
+    /// for a pass over artboards, with the same external-input invalidation as `pass_pieces`.
+    pub(crate) pass_brushes: encode::KeptBrushArt,
     /// Filtered retained Pathfinder result trees by source identity, kept for one measurement
-    /// pass, with the same external-input invalidation as `pass_pieces`.
+    /// pass, with the same external-input invalidation as `pass_bounds`.
     pub(crate) pass_result_art: PtrMap<usize, (Arc<Node>, Arc<Node>)>,
     /// The 3D effects' art among the art `fx_art` made, by its address, with the art (weakly: what
     /// keeps the art is `fx_arts` and `measured`) and its bounds once measured. An entry is added
@@ -506,6 +526,14 @@ pub struct Renderer {
     band_extra_symbol_nodes: u64,
     /// Image-stack work ([`Self::stack_budget`]) charged to repeated and discarded Rasterize bands in this frame.
     band_extra_stack_work: u64,
+    /// Objects of symbol art that shadows and glows draw again in this frame without charging
+    /// `symbol_nodes`, up to [`vectorcraft_doc::MAX_SYMBOL_NODES`]. A draw that starts below the limit
+    /// can pass it by the symbols it holds. Nested draws can each do so ([`Self::repeat_levels`]).
+    repeat_symbol_nodes: u64,
+    /// What the raster effects of the object being drawn charged the frame for the symbols in it.
+    repeat_charge: fx::RepeatCharge,
+    /// The content of raster effects is drawn to cast a shadow or glow around it, not as itself.
+    fx_casting: bool,
     /// Source pixels reserved for Rasterize band plans in this frame or ink pass, those of its
     /// shared draws included.
     band_pixels: fx::BandPixels,
@@ -551,6 +579,9 @@ pub struct Renderer {
     /// ([`vectorcraft_doc::Node::warp_piece_image`]): a copy of the whole image, which is not crossed
     /// in Outline mode ([`Self::cross_linked_image`]).
     in_warp_piece: bool,
+    /// Drawing the pieces of a mesh-warped image that run past its outer edge, inside a layer their
+    /// outline clips ([`Self::draw_warp_pieces`]): each one's image is painted past its frame too.
+    in_warp_run: bool,
     /// Inline graphics being drawn inside inline graphics (a symbol whose art holds text showing
     /// it): drawing stops at [`MAX_INLINE_DEPTH`].
     inline_depth: u32,
@@ -563,7 +594,7 @@ pub struct Renderer {
     /// [`RenderOptions::isolated`]'s layers and groups, from the top layer down to it, for the
     /// frame (`stamp`) and document they were found in.
     isolation: Option<(u64, usize, NodeId, Vec<NodeId>)>,
-    /// Drawing inside the isolated container or a dimmed object: nothing further dims.
+    /// Drawing inside the isolated object or a dimmed one, or drawing mask art: nothing further dims.
     isolation_settled: bool,
     /// In Outline view, the ids of the live type in the objects whose effects' art or evaluated
     /// art is being drawn ([`Self::draw_object_fx`], [`Self::draw_live_body`]): the glyph outlines
@@ -667,8 +698,8 @@ pub use bounds::{
 };
 pub use frame::FrameStats;
 use frame::{
-    ClipEntry, ClipPaintEntry, Frame, FxArtEntry, GeomEntry, PlacedEntry, PlacedKey, PtrHasher, PtrMap, SliceEntry, StrokeEntry, StrokeKey,
-    TypeEdgeEntry,
+    ClipEntry, ClipPaintEntry, Frame, FxArtEntry, GeomEntry, PlacedEntry, PlacedKey, PtrHasher, PtrMap, SliceEntry, SnappedClipEntry, StrokeEntry,
+    StrokeKey, TypeEdgeEntry,
 };
 #[cfg(test)]
 use frame::{OFFSCREEN_PIXELS, Slices};
@@ -689,6 +720,9 @@ pub(crate) use text_geom::is_opentype_alternate;
 #[cfg(test)]
 use text_geom::text_geom;
 pub(crate) use threads::single_threaded_context;
-pub use threads::{MAX_THREADS, automatic_default_threads, default_threads, set_default_threads, set_usable_cores, usable_threads};
+pub use threads::{
+    MAX_THREADS, automatic_default_threads, default_threads, default_threads_override, save_default_threads, set_default_threads,
+    set_default_threads_by, set_usable_cores, take_back_default_threads, usable_threads,
+};
 #[cfg(test)]
 mod tests;

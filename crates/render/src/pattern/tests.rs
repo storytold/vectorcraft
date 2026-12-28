@@ -1137,15 +1137,27 @@ fn tiles_smooth_their_images_when_the_frame_does() {
         ImageObject { key: "checker".into(), width: 2, height: 2, xf: Affine::scale(10.0), link: None, placement: Default::default(), pixels: None };
     d.patterns[0].art = vec![Arc::new(Node::new(NodeId(901), NodeKind::Image(Box::new(im))))];
     let mut r = Renderer::new();
-    let mut greys = |smooth_images: bool| {
-        let opts = RenderOptions { background: Some([255, 255, 255, 255]), smooth_images, ..Default::default() };
+    let mut greys = |smooth_images: bool, smooth_shrunk_images: bool| {
+        let opts = RenderOptions { background: Some([255, 255, 255, 255]), smooth_images, smooth_shrunk_images, ..Default::default() };
         let out = r.render(&d, 80, 80, Affine::scale(4.0), &opts);
         // Across the first tile, 80 pixels wide at this zoom.
         (2..78).filter(|x| (16..240).contains(&out.pixel(*x, 20)[0])).count()
     };
-    assert_eq!(greys(false), 0, "not smoothed: black, then white");
-    assert!(greys(true) >= 4, "smoothed: a ramp from black to white");
-    assert_eq!(greys(false), 0, "not smoothed again: the smoothed tile is not shown");
+    assert_eq!(greys(false, false), 0, "not smoothed: black, then white");
+    assert!(greys(true, false) >= 4, "smoothed: a ramp from black to white");
+    assert_eq!(greys(false, true), 0, "not smoothed when enlarged: the smoothed tile is not shown");
+}
+
+/// Art without images in a turned pattern is drawn on screen as it is with image smoothing on.
+#[test]
+fn a_turned_pattern_without_images_is_smooth_with_smooth_shrunk_images() {
+    let d = doc_with_pattern(TileType::Grid);
+    let draw = |smooth_images: bool, smooth_shrunk_images: bool| {
+        let opts = RenderOptions { background: Some([255, 255, 255, 255]), smooth_images, smooth_shrunk_images, ..Default::default() };
+        Renderer::new().render(&d, 80, 80, Affine::rotate(0.3) * Affine::scale(1.3), &opts).pixels
+    };
+    assert!(draw(false, true) == draw(true, false));
+    assert!(draw(false, false) != draw(true, false), "hard tile pixels differ in this view");
 }
 
 /// The template layers and guides in a pattern's tile, and in the tile of a pattern that fills its
@@ -1460,6 +1472,28 @@ fn doc_with_placed_checks(rect: Rect, xf: Affine) -> Document {
     d
 }
 
+/// A stretched tile is as sharp along each axis as its size there asks for: the red square ends
+/// between two pixels. Each placement gets a tile of its own.
+#[test]
+fn a_stretched_pattern_is_sharp_along_both_axes() {
+    let page = Rect::new(0.0, 0.0, 200.0, 200.0);
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), smooth_images: true, ..Default::default() };
+    let plain = doc_with_placed_checks(page, Affine::IDENTITY);
+    let id = plain.children(Some(plain.layers[0].id)).unwrap()[0].id;
+    for (across, down) in [(1, 1), (8, 1), (1, 8)] {
+        // The same pattern art in each document, so that a tile kept from the one before can serve.
+        let mut d = plain.clone();
+        let xf = Affine::scale_non_uniform(f64::from(across), f64::from(down));
+        let paint = Paint::Pattern { pattern: "Checks".into(), xf };
+        *d.node_mut(id).unwrap() = Node::path(id, shapes::rectangle(page), Appearance::basic(paint, Paint::None, 0.0));
+        let img = Renderer::new().render(&d, 200, 200, Affine::IDENTITY, &opts);
+        let (x, y) = (10 * across, 10 * down);
+        let case = format!("{across} by {down}");
+        assert!(is_red(img.pixel(x - 1, 5 * down)) && is_white(img.pixel(x, 5 * down)), "{case}, across");
+        assert!(is_red(img.pixel(5 * across, y - 1)) && is_white(img.pixel(5 * across, y)), "{case}, down");
+    }
+}
+
 /// A pattern squeezed to thousands of tiles a pixel in one direction, and stretched in the other,
 /// is the mean of its tile in the squeezed direction. Half of a row through the red square is red.
 #[test]
@@ -1477,6 +1511,39 @@ fn a_pattern_squeezed_far_below_a_pixel_is_drawn_as_its_mean_color() {
                 assert!(p[0] > 250 && (120..136).contains(&p[1]) && (120..136).contains(&p[2]), "{p:?}, {xf:?}, smooth {smooth_images}");
             }
         }
+    }
+}
+
+/// Two opaque halves that meet in a tile squeezed to a fraction of a pixel cover it: the page is an
+/// even mix of them, with nothing of the background.
+#[test]
+fn an_opaque_pattern_squeezed_far_below_a_pixel_stays_opaque() {
+    let mut d = doc_with_placed_checks(Rect::new(0.0, 0.0, 200.0, 200.0), Affine::scale_non_uniform(1e-5, 1e5));
+    let half = |id: u64, x: f64, color: Color| {
+        let look = Appearance::basic(Paint::solid(color), Paint::None, 0.0);
+        Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 20.0)), look))
+    };
+    d.patterns[0].art = vec![half(900, 0.0, Color::rgb(1.0, 0.0, 0.0)), half(901, 10.0, Color::rgb(0.0, 0.0, 1.0))];
+    let [r, g, b, _] = render(&d, 1.0).pixel(100, 100);
+    assert!((120..136).contains(&r) && g < 8 && (120..136).contains(&b), "red {r}, green {g}, blue {b}");
+}
+
+/// A quarter-pixel repeat of two opaque halves fills the page with their even mix.
+#[test]
+fn a_subpixel_pattern_with_a_long_period_blends_its_opaque_halves() {
+    let page = Rect::new(0.0, 0.0, 200.0, 200.0);
+    let mut d = doc_with_placed_checks(page, Affine::scale_non_uniform(0.25, 64.0));
+    let tile = Rect::new(0.0, 0.0, 1.0, 2048.0);
+    let stripe = |id, rect, color| {
+        let look = Appearance::basic(Paint::solid(color), Paint::None, 0.0);
+        Arc::new(Node::path(NodeId(id), shapes::rectangle(rect), look))
+    };
+    d.patterns[0].tile = tile;
+    // Draw blue over red to keep their shared edge opaque.
+    d.patterns[0].art = vec![stripe(900, tile, Color::rgb(1.0, 0.0, 0.0)), stripe(901, Rect::new(0.5, 0.0, 1.0, 2048.0), Color::rgb(0.0, 0.0, 1.0))];
+    let img = render(&d, 1.0);
+    for &[r, g, b, a] in img.pixels.as_chunks::<4>().0 {
+        assert!((120..136).contains(&r) && g < 8 && (120..136).contains(&b) && a == 255, "red {r}, green {g}, blue {b}, alpha {a}");
     }
 }
 
@@ -1986,4 +2053,27 @@ fn pattern_tiles_replay_contour_fallbacks_when_cached() {
         assert_eq!(renderer.stats.contour_fallbacks, fallbacks);
         assert!(first.pixels == second.pixels);
     }
+}
+
+/// Each draw of a kept tile counts the contour gradient that was drawn in it at a lower resolution.
+#[test]
+fn pattern_tiles_replay_reduced_contours_when_cached() {
+    use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop};
+
+    let mut doc = doc_with_pattern(TileType::Grid);
+    let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
+    let paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Contour, stops))));
+    let square = shapes::rectangle(Rect::new(1.0, 1.0, 19.0, 19.0));
+    doc.patterns[0].art = vec![Arc::new(Node::path(NodeId(901), square, Appearance::basic(paint, Paint::None, 0.0)))];
+    let mut renderer = Renderer::new();
+    // The tile is 200 pixels a side.
+    let mut draw = || {
+        renderer.render(&doc, 400, 400, Affine::scale(10.0), &Default::default());
+        assert_eq!(renderer.stats.contour_fallbacks, 0, "the gradient is drawn");
+        (renderer.stats.contour_reduced, DRAWN.with(std::cell::Cell::get))
+    };
+    let before = DRAWN.with(std::cell::Cell::get);
+    let (first, drawn) = crate::contour::with_contour_work_limit(1 << 13, &mut draw);
+    assert!(first > 0 && drawn > before, "the tile is rasterized, and its gradient takes too much work");
+    assert_eq!(draw(), (first, drawn), "the kept tile counts its gradient again");
 }

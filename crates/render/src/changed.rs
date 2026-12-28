@@ -110,6 +110,7 @@ impl crate::Renderer {
     /// drawn at the stroke's own weight in every view.
     pub fn changed_at(&mut self, old: &Document, new: &Document, opts: &crate::RenderOptions, px: f64) -> Changed {
         // What is measured here is held to be drawn with `opts`.
+        let _reads = crate::placed_document::CanvasReads::of(opts);
         self.draft_three_d(opts.three_d_draft);
         // Trim View clips each draw when blending reaches the page and clips one composited
         // layer otherwise. Changing modes can change unchanged art at an artboard edge.
@@ -119,7 +120,9 @@ impl crate::Renderer {
             self.measuring = true;
             let before = crate::proof::prepare(old, opts, &mut self.proof_art);
             let after = crate::proof::prepare(new, opts, &mut self.proof_art);
-            let (old_symbols, new_symbols) = (before.symbol_boxes(), after.symbol_boxes());
+            let separates = crate::proof::separates(opts);
+            let old_symbols = before.symbol_boxes().with_darkened_files(separates).with_brush_check(vectorcraft_brush::is_brush);
+            let new_symbols = after.symbol_boxes().with_darkened_files(separates).with_brush_check(vectorcraft_brush::is_brush);
             if self.children_blend(&old_symbols, &before.layers) != self.children_blend(&new_symbols, &after.layers) {
                 return Changed::Everything;
             }
@@ -147,6 +150,7 @@ impl crate::Renderer {
         self.measured_bytes = 0;
         self.pass_bounds.clear();
         self.pass_pieces.clear();
+        self.pass_brushes.clear();
         self.pass_result_art.clear();
         self.three_d_bounds.retain(|_, e| e.0.strong_count() > 0);
         self.three_d_kept = self.three_d_bounds.len();
@@ -176,9 +180,11 @@ fn changed_with(old: &Document, new: &Document, renderer: Option<&mut crate::Ren
 }
 
 /// The pixels of a `w`×`h` render through `view` that drawing `area` again covers, as x0, y0, x1,
-/// y1: its box in the view, grown by a pixel for the anti-aliased edges. None when it covers none.
+/// y1: its box in the view, grown by two pixels: for the anti-aliased edges, and for the pieces of a
+/// mesh-warped image, which are drawn up to 2^(1/4) pixels wider along both axes of the page
+/// (`Renderer::widened_piece`). None when it covers none.
 pub fn view_pixels(area: Rect, view: Affine, w: u32, h: u32) -> Option<[u32; 4]> {
-    let r = view.transform_rect_bbox(area).inflate(1.0, 1.0);
+    let r = view.transform_rect_bbox(area).inflate(2.0, 2.0);
     if ![r.x0, r.y0, r.x1, r.y1].iter().all(|c| c.is_finite()) {
         return None;
     }
@@ -307,6 +313,7 @@ impl crate::Renderer {
         self.check_plugins(doc);
         self.check_symbols(doc);
         // What is measured here is held to be drawn with `opts`.
+        let _reads = crate::placed_document::CanvasReads::of(opts);
         self.draft_three_d(opts.three_d_draft);
         self.measuring = true;
         let symbols = doc.symbol_boxes();
@@ -523,16 +530,24 @@ pub(crate) fn widened_box(n: &Node, px: f64) -> Option<Rect> {
     // Every subpath is drawn by whether the path ends closed: if so, a stroke aligned to one side is
     // drawn twice as wide and cut to that side, and if not, every subpath is stroked centered.
     let closed = crate::effects::stroke::is_closed(&path);
-    let painted = n.appearance.stroked_bounds_by(bounds, |st| {
+    let shaped = |st: &StrokeLayer| {
         let width = drawn_width(st, px, closed);
         let align = if closed && st.align == StrokeAlign::Inside { StrokeAlign::Inside } else { StrokeAlign::Center };
         // A stroke thinner than a pixel, whose curves are drawn as lines, has the miters of the curves
         // too ([`crate::stroke::outline`]).
         StrokeLayer { width, align, ..st.clone() }.bounds_on(&path, bounds)
-    });
-    // A stroke that does not need the path's shape is measured at its own weight, up to half an
-    // output pixel less than it draws.
-    Some(painted.inflate(px, px))
+    };
+    let painted = n.appearance.stroked_bounds_by(bounds, || path.clone(), shaped);
+    // Allow one pixel for stroke widening and the maximum sharp corner reach beyond the contour
+    // distance already included in `painted`.
+    let margin = px
+        + n.appearance
+            .painted_strokes()
+            .filter_map(|s| s.paint.contour())
+            .filter(|contour| contour.is_sharp())
+            .map(|contour| contour.outset() - contour.distance)
+            .fold(0.0, f64::max);
+    Some(painted.inflate(margin, margin))
 }
 
 /// `bounds`, the cull bounds of `n`, grown by what its paths and compound paths with curves
@@ -1176,11 +1191,12 @@ enum Side {
 }
 
 /// The members of a group or layer whose members draw each on their own: no clipping mask, no
-/// effects of its own and no Pathfinder effect.
+/// effects of its own, no Pathfinder effect and no pieces of a mesh-warped image, which draw past
+/// their own bounds ([`crate::Renderer::draw_warp_pieces`]).
 pub(crate) fn members(n: &Node) -> Option<&[Arc<Node>]> {
     match &n.kind {
         NodeKind::Layer { children, clip: false, .. } | NodeKind::Group { children, clip: false }
-            if !crate::fx::has_object_fx(n) && !crate::effects::has_pathfinder(n) =>
+            if !crate::fx::has_object_fx(n) && !crate::effects::has_pathfinder(n) && !children.iter().any(|c| c.extras().warp_piece) =>
         {
             Some(children)
         }

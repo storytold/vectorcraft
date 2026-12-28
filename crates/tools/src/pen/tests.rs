@@ -99,7 +99,7 @@ fn raw_other_endpoint_wins_before_snapped_active_last_endpoint() {
 
     assert_eq!(
         pen.pointer(&cx, &PointerEvent::new(PointerKind::Down, raw.x, raw.y)),
-        vec![Action::Exec("path.join".into(), json!({"ids": [id.0, other.0], "ends": ["last", "first"], "subpaths": [0, 0]}))]
+        vec![Action::Exec("path.join".into(), json!({"ids": [id.0, other.0], "ends": ["last", "first"], "subpaths": [0, 0], "drawing": true}))]
     );
     assert!(!pen.busy() && pen.active(&cx).is_none());
     assert!(pen.pointer(&cx, &PointerEvent::new(PointerKind::Up, raw.x, raw.y)).is_empty());
@@ -179,7 +179,7 @@ fn raw_other_endpoint_wins_before_snapped_active_first_endpoint() {
 
     assert_eq!(
         pen.pointer(&cx, &PointerEvent::new(PointerKind::Down, raw.x, raw.y)),
-        vec![Action::Exec("path.join".into(), json!({"ids": [id.0, other.0], "ends": ["last", "first"], "subpaths": [0, 0]}))]
+        vec![Action::Exec("path.join".into(), json!({"ids": [id.0, other.0], "ends": ["last", "first"], "subpaths": [0, 0], "drawing": true}))]
     );
     assert!(!pen.busy() && pen.active(&cx).is_none());
     assert!(pen.pointer(&cx, &PointerEvent::new(PointerKind::Up, raw.x, raw.y)).is_empty());
@@ -847,7 +847,7 @@ fn a_press_smart_guides_land_on_another_paths_end_continues_or_joins_it() {
 
     let press = |cx: &ToolContext| PenTool { drawing: true, ..PenTool::default() }.pointer(cx, &PointerEvent::new(PointerKind::Down, raw.x, raw.y));
     let c = cx(&d, &drawn, &p);
-    let join = json!({"ids": [id.0, other.0], "ends": ["last", "first"], "subpaths": [0, 0]});
+    let join = json!({"ids": [id.0, other.0], "ends": ["last", "first"], "subpaths": [0, 0], "drawing": true});
     assert_eq!(press(&c), vec![Action::Exec("path.join".into(), join)]);
     let next = json!({"id": id.0, "x": raw.x, "y": raw.y, "subpath": 0});
     assert_eq!(press(&off(c)), vec![Action::Begin("Pen".into()), Action::Preview("path.appendAnchor".into(), next)]);
@@ -1475,6 +1475,118 @@ fn a_drag_from_the_first_anchor_always_closes() {
     );
     assert_eq!(t.pointer(&c, &PointerEvent::new(PointerKind::Up, 170.0, 250.0)), vec![Action::Commit]);
     assert!(!t.busy() && t.active(&c).is_none(), "the path is done");
+}
+
+/// [`drawing`] with the path the only member of a compound path, which is selected in its place.
+fn drawing_in_compound(anchors: craft_geom::SubPath) -> (vectorcraft_doc::Document, NodeId, Selection) {
+    let (mut d, _) = doc_with_rect();
+    let l = d.layers[0].id;
+    let (id, whole) = (d.alloc_id(), d.alloc_id());
+    let member = Node::path(id, craft_geom::PathData::single(anchors), vectorcraft_doc::Appearance::default_art());
+    let mut compound = Node::new(whole, NodeKind::Compound { children: vec![std::sync::Arc::new(member)], rule: Default::default() });
+    compound.appearance = vectorcraft_doc::Appearance::default_art().into();
+    d.insert(Some(l), 1, compound).unwrap();
+    let mut s = Selection::default();
+    s.set([whole]);
+    (d, id, s)
+}
+
+/// The Pen and the Smart Pen, each drawing on from the end at `last` of the selected path.
+fn pens_drawing_from(last: Point, c: &ToolContext) -> [Box<dyn Tool>; 2] {
+    let mut smart = crate::addons::smart_pen::SmartPenTool::default();
+    for kind in [PointerKind::Down, PointerKind::Up] {
+        smart.pointer(c, &PointerEvent::new(kind, last.x, last.y));
+    }
+    [Box::new(PenTool { drawing: true, ..PenTool::default() }), Box::new(smart)]
+}
+
+fn handle_marks(tool: &dyn Tool, c: &ToolContext) -> Vec<Point> {
+    tool.overlays(c).into_iter().filter_map(|o| if let Overlay::Handle { p, .. } = o { Some(p) } else { None }).collect()
+}
+
+/// The canvas shows the handles of a path selected itself with the preference on, and never those of
+/// a path inside a selected compound path.
+#[test]
+fn pen_and_smart_pen_show_only_the_first_anchors_handles_during_a_closing_drag() {
+    let first = Point::new(100.0, 300.0);
+    let last = Point::new(200.0, 400.0);
+    let drag = Point::new(130.0, 260.0);
+    let incoming = first - (drag - first);
+    let mut subpath = craft_geom::SubPath::polyline(&[first, Point::new(200.0, 300.0), last], false);
+    subpath.anchors.get_mut(1).unwrap().h_out = Point::new(220.0, 320.0);
+    let p = paint();
+    for (in_compound, (d, id, s)) in [(false, drawing(subpath.clone())), (true, drawing_in_compound(subpath))] {
+        for mut tool in pens_drawing_from(last, &plain(&d, &s, &p)) {
+            let mut d = d.clone();
+            let c = plain(&d, &s, &p);
+            let down = tool.pointer(&c, &PointerEvent::new(PointerKind::Down, first.x, first.y));
+            assert!(down.iter().any(|a| matches!(a, Action::Preview(cmd, _) if cmd == "path.close" || cmd == "addon.pen.close")));
+            d.node_mut(id).unwrap().path_data_mut().unwrap().subpaths[0].closed = true;
+            let acts = tool.pointer(&plain(&d, &s, &p), &PointerEvent::new(PointerKind::Drag, drag.x, drag.y));
+            assert!(acts.iter().any(|a| matches!(a, Action::Preview(cmd, _) if cmd == "path.close")));
+            // Apply the closing preview before asking for overlays.
+            d.node_mut(id).unwrap().path_data_mut().unwrap().anchor_mut(0, 0).unwrap().h_in = incoming;
+            let c = ToolContext { handles_multiple: false, ..plain(&d, &s, &p) };
+            let color = d.layer_color(id);
+            let handles = |cx: &ToolContext| {
+                tool.overlays(cx).into_iter().filter(|o| matches!(o, Overlay::Handle { .. } | Overlay::Line { .. })).collect::<Vec<_>>()
+            };
+            let shaped = [Overlay::Line { a: first, b: incoming, color, dashed: false }, Overlay::Handle { p: incoming, color }];
+            assert_eq!(handles(&c), shaped, "{}, in a compound path: {in_compound}", tool.id());
+            let on = handles(&ToolContext { handles_multiple: true, ..plain(&d, &s, &p) });
+            assert_eq!(on, if in_compound { shaped.to_vec() } else { vec![] }, "{}, in a compound path: {in_compound}", tool.id());
+            tool.pointer(&c, &PointerEvent::new(PointerKind::Up, drag.x, drag.y));
+            assert!(handle_marks(&*tool, &c).is_empty());
+        }
+    }
+}
+
+/// An anchor added to a path inside a selected compound path shows its handles while a drag pulls
+/// them out. Until the document holds the new anchor, the anchor before it shows none.
+#[test]
+fn pen_and_smart_pen_show_the_handles_of_an_anchor_added_in_a_compound_path() {
+    let last = Point::new(200.0, 400.0);
+    let before = Anchor::smooth(last, Point::new(220.0, 420.0));
+    let (d, id, s) = drawing_in_compound(craft_geom::SubPath::new(vec![Anchor::corner(Point::new(100.0, 300.0)), before], false));
+    let p = paint();
+    let (at, end) = (Point::new(300.0, 300.0), Point::new(330.0, 280.0));
+    for mut tool in pens_drawing_from(last, &plain(&d, &s, &p)) {
+        let began = &d;
+        let mut d = d.clone();
+        tool.pointer(&plain(&d, &s, &p), &PointerEvent::new(PointerKind::Down, at.x, at.y));
+        let acts = tool.pointer(&plain(&d, &s, &p), &PointerEvent::new(PointerKind::Drag, end.x, end.y));
+        assert!(acts.iter().any(|a| matches!(a, Action::Preview(cmd, _) if cmd == "path.appendAnchor" || cmd == "addon.pen.append")));
+        let pending = ToolContext { handles_multiple: false, interaction_doc: Some(began), ..plain(&d, &s, &p) };
+        assert!(handle_marks(&*tool, &pending).is_empty(), "{}", tool.id());
+        // Apply the preview before asking for overlays.
+        let added = Anchor::smooth(at, end);
+        d.node_mut(id).unwrap().path_data_mut().unwrap().subpaths[0].anchors.push(added);
+        let c = ToolContext { handles_multiple: false, interaction_doc: Some(began), ..plain(&d, &s, &p) };
+        assert_eq!(handle_marks(&*tool, &c), [added.h_in, added.h_out], "{}", tool.id());
+    }
+}
+
+/// With the preference off, a handle pulled out of an anchor of a path selected whole shows: the
+/// last anchor's with the Pen, any anchor's with an Alt-drag of the Smart Pen.
+#[test]
+fn pen_and_smart_pen_show_a_handle_pulled_out_of_an_anchor() {
+    let last = Point::new(200.0, 400.0);
+    let (d, id, s) = drawing(craft_geom::SubPath::polyline(&[Point::new(100.0, 300.0), last], false));
+    let p = paint();
+    let end = Point::new(230.0, 380.0);
+    let smart = crate::addons::smart_pen::SmartPenTool::default();
+    let pen = PenTool { drawing: true, ..PenTool::default() };
+    for (mut tool, alt) in [(Box::new(pen) as Box<dyn Tool>, false), (Box::new(smart), true)] {
+        let mut d = d.clone();
+        let mods = Mods { alt, ..Mods::default() };
+        tool.pointer(&plain(&d, &s, &p), &PointerEvent::new(PointerKind::Down, last.x, last.y).with_mods(mods));
+        let acts = tool.pointer(&plain(&d, &s, &p), &PointerEvent::new(PointerKind::Drag, end.x, end.y).with_mods(mods));
+        assert!(acts.iter().any(|a| matches!(a, Action::Preview(cmd, _) if cmd == "path.setHandle")));
+        // Apply the preview before asking for overlays.
+        d.node_mut(id).unwrap().path_data_mut().unwrap().anchor_mut(0, 1).unwrap().h_out = end;
+        let c = ToolContext { handles_multiple: false, ..plain(&d, &s, &p) };
+        assert_eq!(handle_marks(&*tool, &c), [end], "{}", tool.id());
+    }
 }
 
 /// #6634: on a smooth first anchor the closing drag turns the outgoing handle in line with the

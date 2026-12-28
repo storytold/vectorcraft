@@ -92,7 +92,7 @@ fn refresh(app: &mut VectorcraftApp) {
             "tool" => {
                 let Some(tool) = vectorcraft_tools::tool_info(&hit.id) else { continue };
                 hit.english_label = tool.label.into();
-                hit.label = crate::i18n::tr(lang, &hit.english_label).into();
+                hit.label = crate::i18n::tool_name(lang, tool).into_owned();
                 hit.shortcut = tool_shortcut_in(&chord, &hit.id);
             }
             "command" => {
@@ -129,7 +129,7 @@ fn tool_hits(app: &VectorcraftApp) -> Vec<(HelpEntry, Hit)> {
     let chord = menus::command_shortcuts(app);
     vectorcraft_tools::catalog::tools()
         .map(|tool| {
-            let label: String = crate::i18n::tr(lang, tool.label).into();
+            let label = crate::i18n::tool_name(lang, tool).into_owned();
             let entry = HelpEntry::new(CommandRef::with_params("learn.locateTool", json!({"tool": tool.id})), label.clone())
                 .with_english(tool.label)
                 .with_ids([tool.id])

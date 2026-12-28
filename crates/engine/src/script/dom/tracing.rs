@@ -345,6 +345,9 @@ fn replace(h: &Host, item: Item, id: &str, params: &Value, key: &str) -> Result<
         }
         let new = result_id(&r, key).ok_or_else(|| HostError::Error(format!("{id} gave no object")))?;
         let remap = |i: NodeId| if i == item.id { new } else { i };
+        if item.id != new && before.contains(item.id) {
+            before.direction_handles = false;
+        }
         before.objects = before.objects.into_iter().map(remap).collect();
         let mut seen = HashSet::new();
         before.objects.retain(|i| seen.insert(*i));

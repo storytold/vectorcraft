@@ -17,11 +17,6 @@ fn manifest(id: &str) -> String {
 
 type Harness = egui_kittest::Harness<'static, VectorcraftApp>;
 
-/// The dialog of plug-in `id` in a window running whole app frames.
-fn harness(id: &str) -> Harness {
-    harness_of(id, &manifest(id))
-}
-
 /// The dialog of plug-in `id`, installed from `manifest`, in a window running whole app frames.
 fn harness_of(id: &str, manifest: &str) -> Harness {
     let mut h = installed_harness(manifest);
@@ -51,6 +46,14 @@ fn installed_harness(manifest: &str) -> Harness {
     );
     h.run_steps(2);
     h
+}
+
+/// Sets `key` of the open dialog as `ui.dialog.set` does, then draws two frames.
+fn set(h: &mut Harness, key: &str, value: Value) -> Result<(), String> {
+    let (ctx, id) = (h.ctx.clone(), top(h.state()).ok_or("no dialog is open")?);
+    let done = h.state().dialogs().ok_or("no dialog host")?.with(|host| host.set_json_field(&ctx, id, key, value));
+    h.run_steps(2);
+    done
 }
 
 fn remove(h: &mut Harness, id: &str) {
