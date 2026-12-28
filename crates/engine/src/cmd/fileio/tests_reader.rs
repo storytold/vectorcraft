@@ -91,13 +91,17 @@ fn a_native_file_placed_as_a_copy_is_not_read_whole() {
     assert_eq!(read_whole(&mut s, "file.place", json!({"path": path})), [path.as_str()]);
 }
 
-/// A native file with the name of a text file is placed as text, as its bytes are.
+/// A native file with the name of a text file is placed as text, and a zipped drawing with the name of a
+/// native file as that drawing, as their bytes are.
 #[test]
-fn a_native_file_named_as_text_is_not_placed_as_a_drawing() {
-    for name in ["art.txt", "art.vectorcraft"] {
-        let (_dir, path) = native_file(name, 1 << 10);
+fn only_a_native_file_is_placed_from_disk_as_one() {
+    let (_dir, text) = native_file("art.txt", 1 << 10);
+    let (_dir_2, native) = native_file("art.vectorcraft", 1 << 10);
+    let (_dir_3, drawing) = native_file("drawing.vectorcraft", 1 << 10);
+    std::fs::write(&drawing, zipped_drawing()).unwrap();
+    for (path, in_parts) in [(text, false), (native, true), (drawing, false)] {
         let file = super::importer::place_in_parts(&json!({"path": path, "link": false}), "file.place").unwrap();
-        assert_eq!(file.is_some(), name == "art.vectorcraft", "{name}");
+        assert_eq!(file.is_some(), in_parts, "{path}");
     }
 }
 
