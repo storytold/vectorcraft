@@ -238,6 +238,10 @@ fn a_file_an_importer_reads_in_parts_stays_on_disk() {
 
     let e = app.run("file.openWith", json!({"importer": "plugin.test.ui.partswhole", "path": path})).unwrap_err();
     assert!(e.contains(&vectorcraft_plugins::import::too_large().to_string()), "{e}");
+    // A file that changes while it is opened isn't read again.
+    app.services.open_source = Some(Box::new(|_| Err(vectorcraft_doc::source::SourceError::Changed)));
+    let e = app.run("file.openWith", json!({"importer": "plugin.test.ui.parts", "path": path})).unwrap_err();
+    assert!(e.contains(&vectorcraft_doc::source::SourceError::Changed.to_string()), "{e}");
     assert_eq!(app.session.documents().len(), 3);
     for id in ["test.ui.parts", "test.ui.partswhole"] {
         app.run("plugin.remove", json!({"id": id})).unwrap();

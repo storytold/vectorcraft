@@ -106,7 +106,7 @@ importers that set `place`: when no built-in format reads the file, the first su
 extension reads it, and `"importer": "plugin.<id>"` names one, which must set `place` and list the file's extension,
 also one a built-in format reads. `"params"?: {…}` holds its parameters, which take their defaults when left out. The
 importer is given at most 128 MiB of the file and `_context.mode` `"place"`, and returns its objects as it does for
-File › Open. The visible layers' objects are placed in the open document as one group named after the file,
+File › Open. An importer that sets `readsParts` reads its ranges from the same file, and the limit stays 128 MiB. The visible layers' objects are placed in the open document as one group named after the file,
 from the bottom layer to the top, in each layer's listed object order. Without layers, objects keep their returned
 order. The group uses the place, size or object `at`, `rect`, `replace` and `template` give, as one undo step;
 guides are left out, and the group's box is the bounds of what the
@@ -1822,7 +1822,8 @@ before it starts instead. `fuel` is exact; how much work fits in `timeMs` depend
 `fuel` and `timeMs` leave them out. An import's `_context` is `{"mode": "import", "extension": "plt", "name": "Poster",
 "fuel": 10000480000, "timeMs": 300000}`: the extension of the file being opened, its name without the extension, and
 the instructions and time the run may use, an import's budget plus 4,000 for each byte of the file, as for an export. An
-importer that sets `readsParts` is also given `size`, the size of the file in bytes. A
+importer that sets `readsParts` is also given `size`, the size of the file in bytes, and its instructions count at most
+128 MiB of the file. A
 place's `_context` is the same with `"mode": "place"`; the importer is given nothing of the document the file is placed
 in.
 

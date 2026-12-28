@@ -28508,7 +28508,8 @@ that reaches more than 4,000,000 pt from the origin, opens nothing (see docs/plu
 and `file.place.queue` take `importer?: "plugin.<id>"` (one that sets `place` and lists the file's extension) and
 `params?`, and without `importer` a file no built-in format reads goes to the first such importer by id that lists its
 extension. The importer is given at most 128 MiB of the file (a larger file is refused from its size, with `importer`
-before any of it is read or decoded, and without it after its first 64 KiB are read or decoded)
+before any of it is read or decoded, and without it after its first 64 KiB are read or decoded; an importer that sets
+`readsParts` reads ranges of the file under the same limit)
 and `_context.mode` `"place"`; its visible layers' objects, or all objects when it returns no layers, are placed
 as one group named after the file. Layers are placed from bottom to top, with objects in each layer's listed order.
 Without layers, objects keep their returned order. Guides are omitted. Placement records one undo step and embeds

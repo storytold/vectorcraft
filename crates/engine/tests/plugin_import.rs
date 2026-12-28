@@ -587,6 +587,30 @@ fn a_file_read_in_parts_may_be_past_the_input_limit() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A file whose built-in format shows only past its first bytes opens as that format though an importer
+/// that reads in parts lists its extension. A template is never handed to such an importer.
+#[test]
+fn an_importer_that_reads_in_parts_leaves_built_in_files_alone() {
+    let dir = tmp_dir("partsbuiltin");
+    let mut s = Session::new();
+    install(&mut s, &tpl::returning_part(&in_parts("test.partsbuiltin", "tsq"), "", 0, RECT.len()));
+    let line = b"@PJL COMMENT a job line of some length\r\n";
+    let lines = vectorcraft_doc::source::HEAD / line.len() + 1;
+    let plot = [&b"\x1b%-12345X"[..], &line.repeat(lines), b"\x1bE\x1b%0BIN;SP1;PD100,0;"].concat();
+    let path = dir.join("plot.tsq");
+    std::fs::write(&path, &plot).unwrap();
+    let r = s.execute("document.open", &json!({"path": path_of(&path)})).unwrap();
+    assert_eq!(r["format"], "hpgl");
+
+    let path = dir.join("art.tsq");
+    std::fs::write(&path, RECT).unwrap();
+    s.execute("file.newFromTemplate", &json!({"path": path_of(&path)})).unwrap_err();
+    assert_eq!(s.documents().len(), 1);
+    let r = s.execute("document.open", &json!({"path": path_of(&path)})).unwrap();
+    assert_eq!(r["format"], "plugin.test.partsbuiltin");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A file that starts as a ZIP archive goes to such an importer from disk only when it is named: what
 /// an archive holds is known at its end. A short file, and one given as data, open either way.
 #[test]
