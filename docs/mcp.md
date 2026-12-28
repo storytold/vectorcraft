@@ -29205,7 +29205,8 @@ includes the warning “The white strokes were halftoned with the art: they coul
 `warning` joins the warnings with `; `, and `warningDetails` lists them as separate strings.
 Geometry effects count when they show in the art or, with `clip`, when they shape the outline. The outline takes in
 art at 0% opacity. With clipping off, that art counts only where its shape still changes what shows, as in a knockout
-group or a clipping path. If an effect
+group or a clipping path. With `clip`, an outward contour gradient too complex for the outline counts as such an
+effect that can't be applied in full. If an effect
 that counts can't be applied in full for a reason listed under Expand Appearance, the command fails without changes
 with "Vector Halftone: a geometry effect could not be applied in full". With `keepOriginal`, the art keeps its effect,
 so the command makes the dots from what the canvas draws and the result includes the warning
