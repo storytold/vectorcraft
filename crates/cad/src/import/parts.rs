@@ -11,8 +11,9 @@ use craft_dxf::model::{Document, EntityRecord};
 use craft_dxf::parts::{Part, PartError, PartOptions, PartProgress, PartReader};
 use craft_dxf::{DxfError, Tag, Value};
 use vectorcraft_doc::cancel;
-use vectorcraft_doc::source::Source;
+use vectorcraft_doc::source::{Chunks, ClosedFile, Source, free_memory, need_memory};
 
+use super::xref::XrefData;
 use super::{Steps, reader};
 use crate::dwg::{Converted, NO_MEMORY};
 use crate::rendition::{ReadFrom, Reader};
@@ -39,21 +40,27 @@ pub(super) struct Room {
     pub tags: usize,
     /// The most bytes those group codes and their values take.
     pub bytes: u64,
+    /// How many bytes of its DXF make one chunk of a drawing, for the limits of what it makes
+    /// ([`Parts::chunks`]).
+    pub chunk_bytes: u64,
 }
 
 impl Default for Room {
+    /// Of the group codes, the web app holds at most this many. Elsewhere, past them the free memory
+    /// decides ([`Memory::check`]).
     fn default() -> Self {
-        Self { batch_bytes: 64 << 20, batches: 4, tags: craft_dxf::max_tags(), bytes: 6 << 30 }
+        Self { batch_bytes: 64 << 20, batches: 4, tags: craft_dxf::max_tags(), bytes: 6 << 30, chunk_bytes: 64 << 20 }
     }
 }
+
+/// About the most memory that a batch of a drawing takes with what is made of it (512 MiB).
+pub(super) const CHUNK_MEMORY: u64 = 512 << 20;
 
 /// What is read of a drawing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Want {
     /// Everything it draws; entities that don't fit in the [`Room`] are read again.
     Art,
-    /// Everything, in memory; a drawing that doesn't fit is an error.
-    Whole,
     /// Its layouts, layers and external references.
     Info,
 }
@@ -61,21 +68,32 @@ pub(super) enum Want {
 /// The DXF of a drawing: its file, or what its DWG file converts to.
 enum Dxf<'s> {
     File(Source<'s>),
+    /// A file in memory that the drawing shares.
+    Bytes(Arc<Vec<u8>>),
+    /// A file on disk that is opened for each read.
+    Closed(ClosedFile),
     Converted(Arc<Converted>),
+    /// The size of the DXF of a drawing that is all in memory, whose file is not read again.
+    Done(u64),
 }
 
 impl ReadFrom for &Dxf<'_> {
     fn size(&self) -> u64 {
         match self {
             Dxf::File(source) => source.size(),
+            Dxf::Bytes(bytes) => bytes.len() as u64,
+            Dxf::Closed(file) => file.len(),
             Dxf::Converted(converted) => (&converted.dxf).size(),
+            Dxf::Done(size) => *size,
         }
     }
 
     fn read_from(&self, at: u64, out: &mut [u8]) -> std::io::Result<usize> {
         match self {
             Dxf::File(source) => source.read_from(at, out),
+            Dxf::Bytes(bytes) => Source::Shared(bytes).read_from(at, out),
             Dxf::Converted(converted) => (&converted.dxf).read_from(at, out),
+            Dxf::Closed(_) | Dxf::Done(_) => Err(std::io::Error::other("the file is closed")),
         }
     }
 }
@@ -119,7 +137,12 @@ impl<'s> Dxf<'s> {
 
     /// Why it can't be read.
     fn refusal(&self, e: &PartError) -> String {
-        let binary = matches!(self, Self::File(source) if source.head().starts_with(reader::BINARY_SENTINEL));
+        let head = match self {
+            Self::File(source) => source.head(),
+            Self::Bytes(bytes) => bytes,
+            Self::Closed(_) | Self::Converted(_) | Self::Done(_) => &[],
+        };
+        let binary = head.starts_with(reader::BINARY_SENTINEL);
         match e {
             PartError::Canceled => CANCELED.into(),
             PartError::TooLarge { .. } | PartError::Dxf(DxfError::TooLarge { .. }) => TOO_LARGE.into(),
@@ -245,26 +268,56 @@ impl Memory {
         self.held.push(part);
     }
 
-    /// Holds a batch of entities. When there is no room for it, all of them are let go, unless they are
-    /// needed `whole`.
-    fn add_entities(&mut self, batch: Vec<Tag>, whole: bool) {
+    /// Holds a batch of entities. When there is no room for it, all of them are let go.
+    fn add_entities(&mut self, batch: Vec<Tag>) {
         if self.in_batches {
             return;
         }
         self.entities_size = self.entities_size.plus(Size::of(&batch));
         self.entities.push(batch);
         let fits = self.entities.len() <= self.room.batches && self.size.plus(self.entities_size).fits(self.room);
-        if !fits && !whole {
+        if !fits {
             self.in_batches = true;
             self.entities = vec![];
             self.entities_size = Size::default();
         }
     }
 
-    /// Fails when what is in memory, with `kept` when that takes the place of the entities, has no room.
+    /// Fails when what is in memory, with `kept` when that takes the place of the entities, has no room and
+    /// there is no free memory for another batch. Where the free memory isn't known, and in the web app, only the
+    /// room is allowed.
     fn check(&self, kept: &Kept) -> Result<(), String> {
         let with = if self.in_batches { kept.size } else { self.entities_size };
-        if self.size.plus(with).fits(self.room) { Ok(()) } else { Err(TOO_LARGE.into()) }
+        if self.size.plus(with).fits(self.room) {
+            return Ok(());
+        }
+        if cfg!(target_family = "wasm") || free_memory().is_none() {
+            return Err(TOO_LARGE.into());
+        }
+        need_memory(CHUNK_MEMORY).map_err(|_| NO_MEMORY.into())
+    }
+}
+
+impl Parts<'static> {
+    /// Reads all that the DXF or DWG drawing in `file` draws, and fails when the file changes meanwhile.
+    /// A file on disk is not kept open: [`Self::each_batch`] opens it again, and fails when it changed.
+    pub fn read_owned(file: XrefData, room: Room) -> Result<Self, String> {
+        let read = Parts::read(file.source(), room, Want::Art);
+        file.source().finish().map_err(|e| e.to_string())?;
+        let Parts { dxf, file_bytes, room, held, in_batches, notes } = read?;
+        let dxf = match (dxf, &file) {
+            (dxf, _) if !in_batches => Dxf::Done((&dxf).size()),
+            (Dxf::Converted(converted), _) => Dxf::Converted(converted),
+            (_, XrefData::Memory(bytes)) => Dxf::Bytes(bytes.clone()),
+            (_, XrefData::Disk(file)) => Dxf::Closed(file.to_reopen()),
+        };
+        Ok(Self { dxf, file_bytes, room, held, in_batches, notes })
+    }
+}
+
+impl std::fmt::Debug for Parts<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Parts").field("file_bytes", &self.file_bytes).field("in_batches", &self.in_batches).finish_non_exhaustive()
     }
 }
 
@@ -304,10 +357,8 @@ impl<'s> Parts<'s> {
                     paper = Some(kept.paper);
                 }
                 Part::Entities(batch) => {
-                    if want == Want::Art {
-                        kept.look(&Document::read(&batch).entities);
-                    }
-                    memory.add_entities(batch, want == Want::Whole);
+                    kept.look(&Document::read(&batch).entities);
+                    memory.add_entities(batch);
                 }
                 Part::Drawing(part) => {
                     ended = part.last().is_some_and(|tag| tag.code == 0 && tag.str_ref().is_some_and(|value| value.trim_end() == "EOF"));
@@ -347,16 +398,42 @@ impl<'s> Parts<'s> {
         self.in_batches.then_some(self)
     }
 
-    /// Hands every entity of the ENTITIES section to `draw`, a batch at a time, in file order.
-    pub fn each_batch(&self, draw: impl FnMut(&[EntityRecord<'_>])) -> Result<(), String> {
+    /// How much memory the tags held take.
+    pub fn held_bytes(&self) -> u64 {
+        self.held.iter().map(|tags| Size::of(tags).bytes).sum()
+    }
+
+    /// How many bytes of DXF the drawing has.
+    pub fn dxf_bytes(&self) -> u64 {
+        (&self.dxf).size()
+    }
+
+    /// The chunks of a drawing whose DXF, and that of the drawings it references, takes `dxf_bytes`.
+    pub fn chunks(&self, dxf_bytes: u64) -> Chunks {
+        Chunks::of(dxf_bytes, self.room.chunk_bytes)
+    }
+
+    /// Hands every entity of the ENTITIES section to `draw`, a batch at a time, in file order. An error of
+    /// `draw` ends the read.
+    pub fn each_batch(&self, draw: impl FnMut(&[EntityRecord<'_>]) -> Result<(), String>) -> Result<(), String> {
         self.batches(TEXTS, super::STEPS, draw)
     }
 
-    fn batches(&self, from: u64, to: u64, mut draw: impl FnMut(&[EntityRecord<'_>])) -> Result<(), String> {
-        let mut reader = self.dxf.open(self.room, Steps::new(self.file_bytes, from, to))?;
-        while let Some(part) = reader.next_part().map_err(|e| self.dxf.refusal(&e))? {
+    fn batches(&self, from: u64, to: u64, draw: impl FnMut(&[EntityRecord<'_>]) -> Result<(), String>) -> Result<(), String> {
+        let Dxf::Closed(file) = &self.dxf else { return self.batches_of(&self.dxf, from, to, draw) };
+        let file = file.open().map_err(|e| e.to_string())?;
+        let source = Source::File(&file);
+        let read = self.batches_of(&Dxf::File(source), from, to, draw);
+        source.finish().map_err(|e| e.to_string())?;
+        read
+    }
+
+    /// [`Self::batches`] of `dxf`, this drawing's DXF opened.
+    fn batches_of(&self, dxf: &Dxf<'_>, from: u64, to: u64, mut draw: impl FnMut(&[EntityRecord<'_>]) -> Result<(), String>) -> Result<(), String> {
+        let mut reader = dxf.open(self.room, Steps::new(self.file_bytes, from, to))?;
+        while let Some(part) = reader.next_part().map_err(|e| dxf.refusal(&e))? {
             if let Part::Entities(tags) = part {
-                draw(&Document::read(&tags).entities);
+                draw(&Document::read(&tags).entities)?;
             }
         }
         Ok(())
@@ -371,14 +448,10 @@ impl<'s> Parts<'s> {
         if kept.texts.is_empty() {
             return Ok(());
         }
-        let mut fits = Ok(());
         self.batches(READ, TEXTS, |entities| {
-            if fits.is_ok() {
-                kept.take_texts(entities);
-                fits = memory.check(kept);
-            }
-        })?;
-        fits
+            kept.take_texts(entities);
+            memory.check(kept)
+        })
     }
 }
 

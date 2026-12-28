@@ -1106,6 +1106,41 @@ fn pdf_warns_of_inner_glow_blends_over_soft_edges_and_translucent_characters() {
     }
 }
 
+/// The Multiply Inner Glow of a group or an image blends with the art behind it where a shadow listed
+/// before the glow painted past the art, unless the object isolates its blending.
+#[test]
+fn pdf_warns_of_the_inner_glow_of_a_group_or_an_image_over_its_shadow() {
+    use crate::cmd::rasterfx::{BLENDS_LOST, export_pdf_with_report};
+
+    let effect = |id: &str, params: serde_json::Value| Effect { id: id.into(), params, visible: true };
+    let inner = effect("stylize.innerGlow", json!({"mode": "multiply", "color": "#888888", "blur": 4, "opacity": 75}));
+    let shadow = effect("stylize.dropShadow", json!({"mode": "normal", "opacity": 50}));
+    let cases = [
+        (vec![shadow.clone(), inner.clone()], false, true),
+        (vec![shadow.clone(), inner.clone()], true, false),
+        (vec![inner.clone(), shadow], false, false),
+        (vec![inner], false, false),
+    ];
+    for on_image in [false, true] {
+        for (own, isolate, warned) in &cases {
+            let (mut d, square) = over_blue_square(false);
+            let mut n = if on_image {
+                d.images.insert("pic".into(), ImageBlob::new("image/png", png(40, 30)));
+                let xf = Affine::translate((40.0, 50.0)) * Affine::scale(2.5);
+                let image = ImageObject { key: "pic".into(), width: 40, height: 30, xf, link: None, placement: Default::default(), pixels: None };
+                Node::new(d.alloc_id(), NodeKind::Image(Box::new(image)))
+            } else {
+                Node::group(d.alloc_id(), vec![Arc::new(square)])
+            };
+            n.appearance.effects = own.clone();
+            n.isolate = *isolate;
+            add(&mut d, n);
+            let pdf = export_pdf_with_report(&d, &Default::default()).unwrap();
+            assert_eq!(pdf.warnings.iter().any(|w| w == BLENDS_LOST), *warned, "image {on_image}, isolated {isolate}: {own:?}");
+        }
+    }
+}
+
 #[test]
 fn a_blended_row_splits_only_without_an_inner_glow_that_shows() {
     use crate::cmd::rasterfx::{BLENDS_LOST, export_pdf_with_report, splits_for_blends};

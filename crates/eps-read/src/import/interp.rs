@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::{Rc, Weak};
 
 use craft_geom::Affine;
+use vectorcraft_doc::source::{Chunks, Room};
 
 use super::data::Stream;
 use super::graphics::{GState, Out};
@@ -112,8 +113,10 @@ pub(crate) const MAX_GSAVE: usize = 1000;
 const MAX_READONLY: usize = 1 << 16;
 /// Most memory (bytes) a program may ask for in all: strings, arrays, decoded data, images,
 /// saved paths. The strings, arrays and dictionaries a program holds at one time have a limit of
-/// their own, as large ([`max_live`]).
+/// their own, as large ([`max_live`]). Both are for each chunk of the program ([`Chunks::of_art`]).
 const MAX_MEMORY: usize = 1 << 30;
+/// The error of a program longer than one chunk that takes the memory there is.
+pub(super) const NO_MEMORY: PsError = PsError::Limit("there is not enough memory to read it");
 
 /// Whether `op` is a control operator: a level through one takes about 1 kB of stack, as a call does.
 fn is_control(op: Op) -> bool {
@@ -166,8 +169,12 @@ pub(crate) struct Interp<'a> {
     ops: u64,
     /// Most operations this program may run: [`MAX_OPS`] and [`OPS_PER_BYTE`] for each byte.
     max_ops: u64,
+    /// The chunks of the program ([`Chunks::of_art`]).
+    chunks: Chunks,
     /// Bytes asked for so far (see [`MAX_MEMORY`]).
     allocated: usize,
+    /// The memory for what is asked for, and for what is held, past one chunk's limit.
+    room: [Room; 2],
     /// The most bytes counted at one time since the innermost pattern's cell being drawn started.
     pub(super) peak: usize,
     /// The program is drawing something it can do without, which may take it to half of its memory
@@ -408,6 +415,8 @@ impl<'a> Interp<'a> {
             system.borrow_mut().insert(Key::name(name), Obj::Dict(d.clone()));
         }
         let max_ops = max_ops().saturating_add((lex.left() as u64).saturating_mul(OPS_PER_BYTE));
+        let chunks = Chunks::of_art(lex.left() as u64);
+        let out = out.in_chunks(chunks);
         Self {
             made,
             live_before,
@@ -431,7 +440,9 @@ impl<'a> Interp<'a> {
             stack_room: STACK_ROOM,
             ops: 0,
             max_ops,
+            chunks,
             allocated: 0,
+            room: [Room::new(MAX_MEMORY, 1), Room::new(max_live(), 1)],
             peak: 0,
             sparing: false,
             seed: 1,
@@ -710,6 +721,10 @@ impl<'a> Interp<'a> {
         if after > self.limits().0 {
             return Err(PsError::Limit("the program uses too much memory"));
         }
+        // What [`Self::on_spare`] may ask for is small, and is counted from the end of all there is.
+        if self.undo.is_none() {
+            self.room[0].check(after).map_err(|_| NO_MEMORY)?;
+        }
         self.allocated = after;
         self.peak = self.peak.max(after);
         Ok(())
@@ -771,6 +786,8 @@ impl<'a> Interp<'a> {
                 return Err(PsError::Limit("the program uses too much memory"));
             }
         }
+        let held = self.held();
+        self.room[1].check(held).map_err(|_| NO_MEMORY)?;
         self.spend(1)
     }
 
@@ -780,7 +797,13 @@ impl<'a> Interp<'a> {
     }
 
     fn holds_too_much(&self) -> bool {
-        self.held() > if self.sparing { max_live() / 2 } else { max_live() }
+        let most = self.chunks.count(max_live());
+        self.held() > if self.sparing { most / 2 } else { most }
+    }
+
+    /// The most memory (bytes) the program may ask for in all: [`MAX_MEMORY`] for each chunk of it.
+    fn max_memory(&self) -> usize {
+        self.chunks.count(MAX_MEMORY)
     }
 
     /// Charge for work on `n` bytes or objects in one operator: one operation per 256, as `search`
@@ -828,7 +851,8 @@ impl<'a> Interp<'a> {
     /// The most memory (bytes) and operations the program may use now: half of all it has while
     /// [`Self::sparing`].
     fn limits(&self) -> (usize, u64) {
-        if self.sparing { (MAX_MEMORY / 2, self.max_ops / 2) } else { (MAX_MEMORY, self.max_ops) }
+        let memory = self.max_memory();
+        if self.sparing { (memory / 2, self.max_ops / 2) } else { (memory, self.max_ops) }
     }
 
     /// The memory (bytes) and operations the program has used so far.
@@ -839,9 +863,9 @@ impl<'a> Interp<'a> {
     /// Would work the program can do without, which takes `cost` ([`Self::used`]), leave it half of
     /// what it may use?
     pub fn affords(&self, cost: (usize, u64)) -> bool {
-        self.allocated.saturating_add(cost.0) <= MAX_MEMORY / 2
+        self.allocated.saturating_add(cost.0) <= self.max_memory() / 2
             && self.ops.saturating_add(cost.1) <= self.max_ops / 2
-            && self.held() <= max_live() / 2
+            && self.held() <= self.chunks.count(max_live()) / 2
     }
 
     /// Count the half of the operations that work the program can do without may take as used, so it
@@ -874,7 +898,8 @@ impl<'a> Interp<'a> {
         let (depth, seed, fault) = (self.depth, self.seed, self.fault.clone());
         let ops = std::mem::replace(&mut self.ops, 0);
         let max_ops = std::mem::replace(&mut self.max_ops, spare.ops);
-        let allocated = std::mem::replace(&mut self.allocated, MAX_MEMORY.saturating_sub(spare.memory));
+        let spared = self.max_memory().saturating_sub(spare.memory);
+        let allocated = std::mem::replace(&mut self.allocated, spared);
         // `spare` is all this may take, also in a cell that may take half of the program's budget.
         let (sparing, peak) = (std::mem::replace(&mut self.sparing, false), self.peak);
         self.undo = Some(vec![]);
@@ -898,7 +923,7 @@ impl<'a> Interp<'a> {
             }
         }
         spare.ops = self.ops_left();
-        spare.memory = MAX_MEMORY.saturating_sub(self.allocated);
+        spare.memory = self.max_memory().saturating_sub(self.allocated);
         (self.ops, self.max_ops, self.allocated) = (ops, max_ops, allocated);
         (self.sparing, self.peak) = (sparing, peak);
         (self.depth, self.seed, self.fault) = (depth, seed, fault);
@@ -2300,4 +2325,32 @@ pub(crate) fn matrix_of(items: &[Obj]) -> Option<Affine> {
 /// A matrix as an array.
 pub(crate) fn matrix_obj(m: Affine) -> Obj {
     Obj::array(m.as_coeffs().iter().map(|v| Obj::Real(*v)).collect())
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod tests {
+    use super::*;
+    use craft_geom::Rect;
+    use vectorcraft_doc::Document;
+    use vectorcraft_doc::source::{SPARE_MEMORY, with_art_chunk, with_free};
+
+    /// The bytes charged by an operator need free memory past one chunk even when it holds no new objects.
+    #[test]
+    fn allocations_past_one_chunk_need_memory() {
+        for (free, expected) in [(SPARE_MEMORY, Err(NO_MEMORY)), (SPARE_MEMORY + MAX_MEMORY as u64, Ok(()))] {
+            with_free(Some(free), None, || {
+                with_art_chunk(1, || {
+                    let page = Rect::new(0.0, 0.0, 10.0, 10.0);
+                    let out = Out::new(Document::new(10.0, 10.0), Affine::IDENTITY, page);
+                    let mut it = Interp::new(b"  ", GState::default(), out);
+                    let held = it.held();
+                    assert_eq!(it.alloc(MAX_MEMORY), Ok(()));
+                    assert_eq!(it.alloc(1), expected);
+                    assert_eq!(it.allocated(), MAX_MEMORY + usize::from(expected.is_ok()));
+                    assert_eq!(it.held(), held);
+                    it.release();
+                });
+            });
+        }
+    }
 }
