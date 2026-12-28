@@ -116,7 +116,7 @@ pub(crate) fn set_number_region(app: &mut crate::VectorcraftApp, ctx: &egui::Con
     app.host = Arc::new(Host::builder(AppInfo { id: "test", name: "Test", version: "0" }).i18n(Arc::new(i18n)).lang(app.ui_language()).build());
     let root = crate::app::root_env(&app.session.prefs, 1.0, None);
     set_input(ctx, FrameInput::new(root).host(Arc::clone(&app.host)));
-    let _ = ctx.run_ui(egui::RawInput::default(), |_| {});
+    ctx.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
 }
 
 /// Opens the file at `path` as the desktop app's `open_reader` does, with the real path of the open file.
