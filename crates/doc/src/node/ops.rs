@@ -237,7 +237,16 @@ impl Node {
     pub fn layer(id: NodeId, name: &str, color: LayerColor) -> Self {
         let mut n = Self::new(
             id,
-            NodeKind::Layer { color, template: false, printable: true, children: vec![], clip: false, preview: true, dim_images: None },
+            NodeKind::Layer {
+                color,
+                template: false,
+                printable: true,
+                children: vec![],
+                clip: false,
+                preview: true,
+                dim_images: None,
+                dim_all_art: false,
+            },
         );
         n.name = Some(name.to_string());
         n

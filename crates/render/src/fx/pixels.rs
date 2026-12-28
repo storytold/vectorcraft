@@ -1184,9 +1184,31 @@ impl Renderer {
         if hashed.symbols {
             doc.symbols.hash(&mut h);
         }
+        if let Some(tpl) = self.template_dim {
+            let holds_dim_template = n
+                .try_walk(&mut |c| {
+                    if matches!(c.kind, vectorcraft_doc::NodeKind::Layer { template: true, dim_images: Some(_), dim_all_art: true, .. }) {
+                        std::ops::ControlFlow::Break(())
+                    } else {
+                        std::ops::ControlFlow::Continue(())
+                    }
+                })
+                .is_break();
+            if holds_dim_template {
+                tpl.to_bits().hash(&mut h);
+            }
+        }
         if hashed.images {
             let o = f.opts;
-            (doc.images, self.dim_images.map(f32::to_bits), o.image_smoothing(), o.trace_views, o.progressive_placed).hash(&mut h);
+            (
+                doc.images,
+                self.image_fade().map(f32::to_bits),
+                self.template_dim.map(f32::to_bits),
+                o.image_smoothing(),
+                o.trace_views,
+                o.progressive_placed,
+            )
+                .hash(&mut h);
             self.shows_outline_images(f).hash(&mut h);
             o.trace_source.as_deref().hash(&mut h);
             (o.mark_undecoded_images, o.hard_image_masks).hash(&mut h);
