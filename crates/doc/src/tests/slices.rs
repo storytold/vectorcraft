@@ -150,4 +150,9 @@ fn continued_spans_only_count_once_against_the_slice_limit() {
     let slices = auto_slices(Rect::new(0.0, 0.0, 1997.0, 20.0), &cuts);
     assert_eq!(slices.len(), 9990);
     assert_eq!(slices.iter().filter(|r| r.y1 == 20.0).count(), 999);
+    // The shortened last column starts another slice after all earlier spans continued.
+    cuts.push(Rect::new(1996.5, 19.0, 1997.0, 20.0));
+    let split = auto_slices(Rect::new(0.0, 0.0, 1997.0, 20.0), &cuts);
+    assert_eq!(split.len(), 9991);
+    assert!(split.contains(&Rect::new(1996.0, 19.0, 1996.5, 20.0)));
 }
