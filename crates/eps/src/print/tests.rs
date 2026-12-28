@@ -1452,6 +1452,27 @@ fn overprinted(ps: &str) -> &str {
     ps.split_once("true op\n").and_then(|(_, rest)| rest.split_once("false op\n")).unwrap().0
 }
 
+#[test]
+fn brush_art_inherits_overprint_in_eps_and_composite_postscript() {
+    let mut d = doc();
+    d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+    let line = shapes::line(Point::new(10.0, 40.0), Point::new(130.0, 40.0));
+    for overprint in [false, true] {
+        let mut look = Appearance::basic(Paint::None, Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.0)), 1.0);
+        let stroke = look.stroke_mut().unwrap();
+        stroke.brush = Some("3 pt. Round".into());
+        stroke.overprint = overprint;
+        let n = Node::path(d.alloc_id(), line.clone(), look);
+        d.insert(d.default_layer(), usize::MAX, n).unwrap();
+    }
+    let opts = EpsOptions { region: d.artboards[0].rect, ..Default::default() };
+    let eps = crate::export(&d, &opts, None, None).unwrap();
+    let composite = print(&[page(&d, None)], &[0], &PrintJob::default()).unwrap();
+    for out in [eps, composite] {
+        assert!(overprinted(&text(&out)).contains("\nf\n"), "the brush fill overprints");
+    }
+}
+
 /// Fill `fill` set to overprint, over a page of 100% cyan.
 fn over_cyan(fill: Paint) -> Document {
     let mut art = overprinting(fill, Paint::None);

@@ -1085,6 +1085,36 @@ fn function_average(sp: &ShadingPattern, budget: &FunctionBudget) -> Option<[f32
     Some(sum.map(|v| v / n))
 }
 
+/// Where a radial shading from circle `start` to circle `end` paints within `area`, as an even-odd
+/// path in the shading's own space, which can reach past `area`; `None` when no circle bounds it
+/// there. `extend`: whether it goes on before the start and past the end.
+pub fn radial_area(start: Circle, end: Circle, extend: [bool; 2], area: Rect) -> Option<BezPath> {
+    // Neither circle holds the other: they lie on a cone, which bounds the paint even when the
+    // shading extends at both ends.
+    let apart = (end.center - start.center).hypot();
+    let past_larger = if start.radius > end.radius { extend[0] } else { extend[1] };
+    let limit = if past_larger { WIDE_CONE_MAX } else { CONE_MAX };
+    let cone = (end.radius - start.radius).abs() < apart * limit;
+    if extend[0] && extend[1] && !cone {
+        return None;
+    }
+    let ((inner, extend_inner), (outer, extend_outer)) =
+        if start.radius > end.radius { ((end, extend[1]), (start, extend[0])) } else { ((start, extend[0]), (end, extend[1])) };
+    if cone {
+        let painted = cone_area((inner, extend_inner), (outer, extend_outer), area.inflate(1.0, 1.0));
+        // Extended at an end, it is convex: with every corner inside, it covers `area`.
+        let corners = [area.origin(), Point::new(area.x1, area.y0), Point::new(area.x1, area.y1), Point::new(area.x0, area.y1)];
+        let covers = (extend_inner || extend_outer) && corners.iter().all(|p| painted.winding(*p) != 0);
+        return (!covers).then_some(painted);
+    }
+    // Past the outer circle: it bounds the paint; inside the inner circle: it is a hole.
+    let mut out = if extend_outer { area.inflate(1.0, 1.0).to_path(0.1) } else { outer.to_path(0.1) };
+    if !extend_inner && inner.radius > 1e-9 {
+        out.extend(inner.to_path(0.1));
+    }
+    Some(out)
+}
+
 /// Where an axial or radial shading that doesn't paint everywhere paints, as a clip path in
 /// document space (even-odd) for art filling `bounds`; `None` when it extends at both ends (a
 /// radial one between circles neither of which holds the other keeps to their cone). A
@@ -1107,16 +1137,9 @@ pub(crate) fn extend_clip(sp: &ShadingPattern, bounds: Rect, over_background: bo
         return None;
     };
     let f = |i: usize| coords.get(i).copied().unwrap_or(0.0) as f64;
-    let start = Circle::new((f(0), f(1)), f(2).max(0.0));
-    let end = Circle::new((f(3), f(4)), f(5).max(0.0));
-    // Neither circle holds the other: they lie on a cone, which bounds the paint even when the
-    // shading extends at both ends. (A background colors the rest: art that leaves the background
-    // out isn't bounded then.)
-    let apart = (end.center - start.center).hypot();
-    let past_larger = if start.radius > end.radius { extend[0] } else { extend[1] };
-    let limit = if past_larger { WIDE_CONE_MAX } else { CONE_MAX };
-    let cone = !axial && (end.radius - start.radius).abs() < apart * limit;
-    if extend[0] && extend[1] && (!cone || (sp.shading.background.is_some() && !over_background)) {
+    // A background colors what a radial one extended at both ends leaves: art that leaves the
+    // background out isn't bounded then.
+    if extend[0] && extend[1] && (*axial || (sp.shading.background.is_some() && !over_background)) {
         return None;
     }
     let m = sp.matrix;
@@ -1152,21 +1175,8 @@ pub(crate) fn extend_clip(sp: &ShadingPattern, bounds: Rect, over_background: bo
         }
         return Some(out);
     }
-    let ((inner, extend_inner), (outer_circle, extend_outer)) =
-        if start.radius > end.radius { ((end, extend[1]), (start, extend[0])) } else { ((start, extend[0]), (end, extend[1])) };
-    if cone {
-        let area = cone_area((inner, extend_inner), (outer_circle, extend_outer), local.inflate(1.0, 1.0));
-        // Extended at an end, it is convex: with every corner inside, it covers `bounds`.
-        let corners = [local.origin(), Point::new(local.x1, local.y0), Point::new(local.x1, local.y1), Point::new(local.x0, local.y1)];
-        let covers = (extend_inner || extend_outer) && corners.iter().all(|p| area.winding(*p) != 0);
-        return (!covers).then(|| m * area);
-    }
-    // Past the outer circle: it bounds the paint; inside the inner circle: it is a hole.
-    let outer = if extend_outer { local.inflate(1.0, 1.0).to_path(0.1) } else { outer_circle.to_path(0.1) };
-    out.extend(m * outer);
-    if !extend_inner && inner.radius > 1e-9 {
-        out.extend(m * inner.to_path(0.1));
-    }
+    let (start, end) = (Circle::new((f(0), f(1)), f(2).max(0.0)), Circle::new((f(3), f(4)), f(5).max(0.0)));
+    out.extend(m * radial_area(start, end, *extend, local)?);
     Some(out)
 }
 

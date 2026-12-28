@@ -39,10 +39,23 @@ const LEFT_OUT: &str = "art the file can't hold was left out";
 const DASH_OFFSETS: &str = "dash offsets are left out: dashes start at the start of each path";
 const ALIGNED_DASHES: &str = "dashes aligned to corners and path ends are written as plain dashes";
 const MITER_LIMITS: &str = "miter limits are left out: mitered corners open again with a miter limit of 10";
+const OPENS_IN_PART: &str = "the file has more pages, layers, objects or points than VectorCraft can open here, or art too far from its first page, so parts of it are left out when it is opened again";
 
 /// Encode `doc` as CMX: one file with a page for the chosen artboard (default the first), or with
 /// `use_artboards` a page for each chosen artboard (default all), in the order they are chosen.
 pub(super) fn encode(doc: &Document, f: &super::Format, p: &Value, use_artboards: Option<bool>) -> Result<Encoded> {
+    encode_checked(doc, f, p, use_artboards, super::cdr::cmx_opens_whole)
+}
+
+/// [`encode`] with `opens_whole`, which says whether a document has room for the objects and anchors of a
+/// written file.
+fn encode_checked(
+    doc: &Document,
+    f: &super::Format,
+    p: &Value,
+    use_artboards: Option<bool>,
+    opens_whole: impl FnOnce(&[u8]) -> bool,
+) -> Result<Encoded> {
     let pick: ArtboardPick = super::encode::options(f, p)?;
     let n = doc.artboards.len();
     let boards = match use_artboards {
@@ -113,9 +126,13 @@ pub(super) fn encode(doc: &Document, f: &super::Format, p: &Value, use_artboards
         left_out: Default::default(),
         open_curves_filled: None,
     };
-    // The limits `document.open` reads `.cmx` files with, so the file opens whole again.
+    // The limits `document.open` reads the parts of `.cmx` files with. The document it makes of them may
+    // hold less, which `opens_whole` checks.
     let written = craft_cdr::write_cmx(&drawing, Limits::default()).map_err(|e| bad(C, e.to_string()))?;
+    // This frees the drawing's art before `opens_whole`, which may read the file.
+    let pages_whole = super::cdr::cmx_pages_open_whole(drawing);
     for (set, w) in [
+        (!(pages_whole && opens_whole(&written.bytes)), OPENS_IN_PART),
         (written.nonzero_fills, NONZERO),
         (written.split_paths, SPLIT),
         (written.cut_subpaths, CUT),
@@ -291,5 +308,74 @@ fn color(swatches: &[Swatch], rgb: [u8; 3], paint: Option<&Paint>) -> cd::Color 
         Color::Cmyk { c, m, y, k } => cd::Color::Cmyk([c, m, y, k]),
         Color::Gray { k } => cd::Color::Gray(k),
         Color::Lab { .. } => from_rgb(rgb),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::super::{Session, cdr, format};
+    use super::*;
+
+    /// The export of a document that opens with fewer objects or anchors than the file holds has a
+    /// warning, and the file is written whole.
+    #[test]
+    fn a_file_that_opens_only_in_part_is_named() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+        for x in [10, 60] {
+            s.execute("shape.rectangle", &json!({"x": x, "y": 20, "width": 40, "height": 30})).unwrap();
+        }
+        let doc = &s.doc().unwrap().doc;
+        let whole = encode(doc, format("cmx").unwrap(), &json!({}), None).unwrap();
+        assert!(!whole.warnings.iter().any(|w| w == OPENS_IN_PART), "{:?}", whole.warnings);
+        // Two rectangles of four anchors each.
+        for (anchors, objects, named) in [(8, 2, false), (7, 2, true), (8, 1, true)] {
+            let enc = encode_checked(doc, format("cmx").unwrap(), &json!({}), None, |b| cdr::cmx_opens_within(b, anchors, objects)).unwrap();
+            assert_eq!(enc.warnings.iter().any(|w| w == OPENS_IN_PART), named, "{anchors} anchors, {objects} objects: {:?}", enc.warnings);
+            assert!(enc.files == whole.files, "{anchors} anchors, {objects} objects");
+        }
+    }
+
+    /// The export of more pages than a drawing has room for side by side holds them all and has the
+    /// warning.
+    #[test]
+    fn pages_that_do_not_open_again_are_named() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+        s.execute("shape.rectangle", &json!({"x": 10, "y": 20, "width": 40, "height": 30})).unwrap();
+        let mut doc = Document::clone(&s.doc().unwrap().doc);
+        let mut board = doc.artboards[0].clone();
+        board.rect.x1 = board.rect.x0 + 150_000.0;
+        for (pages, named) in [(2, false), (30, true)] {
+            doc.artboards = vec![board.clone(); pages];
+            let enc = encode(&doc, format("cmx").unwrap(), &json!({}), Some(true)).unwrap();
+            assert_eq!(enc.warnings.iter().any(|w| w == OPENS_IN_PART), named, "{pages} pages: {:?}", enc.warnings);
+            let [(_, bytes)] = enc.files.as_slice() else { panic!("{} files", enc.files.len()) };
+            assert_eq!(craft_cdr::read_cmx(bytes, Limits::default()).unwrap().pages.len(), pages);
+            assert_eq!(cdr::import_cmx(bytes).unwrap().0.artboards.len() < pages, named, "{pages} pages");
+        }
+    }
+
+    /// The export of pages that all fit, with art that crosses the right edge of each, has the warning when
+    /// the art of the last page reaches past the document's range, and the import leaves only that out.
+    #[test]
+    fn art_past_the_range_of_the_document_is_named() {
+        for (x, named) in [(100, false), (159_960, true)] {
+            let mut s = Session::new();
+            s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+            s.execute("shape.rectangle", &json!({"x": x, "y": 20, "width": 100, "height": 30})).unwrap();
+            let mut doc = Document::clone(&s.doc().unwrap().doc);
+            let mut board = doc.artboards[0].clone();
+            board.rect.x1 = board.rect.x0 + 159_965.0;
+            doc.artboards = vec![board; 25];
+            let enc = encode(&doc, format("cmx").unwrap(), &json!({}), Some(true)).unwrap();
+            assert_eq!(enc.warnings.iter().any(|w| w == OPENS_IN_PART), named, "at {x}: {:?}", enc.warnings);
+            let [(_, bytes)] = enc.files.as_slice() else { panic!("{} files", enc.files.len()) };
+            let opened = cdr::import_cmx(bytes).unwrap().0;
+            let rectangles = if named { 24 } else { 25 };
+            assert_eq!((opened.artboards.len(), opened.native_read_size().1), (25, 4 * rectangles), "at {x}");
+        }
     }
 }

@@ -1,10 +1,13 @@
-use super::nodes::{MASK, UNDECODED, doc_path, holds_warp_pieces, keeps_page_axes, paints_nothing, preserves_stroke_width};
+use super::glow::{inner_glow_filter, written_opacity};
+use super::nodes::{
+    MASK, UNDECODED, doc_path, holds_warp_pieces, item_paints, keeps_page_axes, node_appearances, paints_nothing, preserves_stroke_width,
+};
 use super::output::sanitize_id;
 use super::text::extra_decimals;
 use super::{
-    Affine, BezPath, BlendMode, Color, FillLayer, FillRule, GradientKind, GradientPaint, HashMap, ImageBlob, ImageMode, ImageSizes, ImageTag,
-    LineCap, LineJoin, LinkedImage, Node, Paint, PathData, PatternNesting, Point, Props, Rect, StrokeAlign, StrokeLayer, StrokeSpace, Writer,
-    Written, WrittenPattern, WrittenShape, base64_encode, blend_css, css, fmt_num, stroke,
+    Affine, AppearanceItem, BezPath, BlendMode, Color, FillLayer, FillRule, GradientKind, GradientPaint, HashMap, ImageBlob, ImageMode, ImageSizes,
+    ImageTag, LineCap, LineJoin, LinkedImage, Node, Paint, PathData, PatternNesting, Point, Props, Rect, StrokeAlign, StrokeLayer, StrokeSpace,
+    Writer, Written, WrittenPattern, WrittenShape, base64_encode, blend_css, css, fmt_num, stroke,
 };
 use std::borrow::Cow;
 use vectorcraft_color::{Freeform, cms::Model};
@@ -499,8 +502,9 @@ impl Writer<'_> {
         // The canvas draws the tile as an image, which can be larger or smaller than the tile is on the
         // page: the images of gradients in the def follow that size.
         let placed_on_page = self.outer_xf * m;
-        let page = self.canvas_space.place.page * placed_on_page;
-        let drawn = def.drawn_space(page, self.canvas_space.place.drawn);
+        let place = self.canvas_space.place;
+        let page = place.page * placed_on_page;
+        let drawn = def.drawn_space(page, place.drawn);
         let sizes = ImageSizes::of(drawn * page, page);
         let in_mask = self.canvas_space.in_mask;
         let serving = || self.patterns.get(&key).into_iter().flatten().filter(|w| w.nesting.serves(nest) && w.in_mask.is_none_or(|m| m == in_mask));
@@ -549,7 +553,8 @@ impl Writer<'_> {
         let clips = self.fine_clips;
         let saved_outer_xf = self.outer_xf;
         self.outer_xf = placed_on_page;
-        let saved_drawn = std::mem::replace(&mut self.canvas_space.place.drawn, drawn);
+        self.canvas_space.place.drawn = drawn;
+        self.canvas_space.place.shown_drawn = def.drawn_space(place.shown * placed_on_page, place.shown_drawn);
         let images = self.canvas_space.images;
         let mask_images = self.canvas_space.mask_images;
         let saved_decimals = self.decimals;
@@ -601,7 +606,7 @@ impl Writer<'_> {
         self.around_stretch = around;
         self.group_xf = saved_group_xf;
         self.outer_xf = saved_outer_xf;
-        self.canvas_space.place.drawn = saved_drawn;
+        self.canvas_space.place = place;
         self.depth = saved_depth;
         let head = format!(
             "<pattern id=\"{id}\" patternUnits=\"userSpaceOnUse\" width=\"{}\" height=\"{}\" patternTransform=\"{}\">",
@@ -924,7 +929,8 @@ impl Writer<'_> {
     /// caps and arrowheads can reach past the box), clipped to `clip` (outlines in user space
     /// filled by `rule`), in a group with `props` and the `side` attribute. A freeform gradient's PNG
     /// uses a grid based on its drawn size ([`Self::canvas_placement`]), at least as fine as at the
-    /// gradient's own size. The canvas's sampling grid sets the colors that extend past the box
+    /// gradient's own size and at the size the art around it, such as enlarged type, gives it
+    /// ([`Self::drawn_axis_scales`]). The canvas's sampling grid sets the colors that extend past the box
     /// ([`freeform_pixels`]). A linear, radial, conic or diamond gradient is sampled at the
     /// document's raster effects resolution (at most [`MAX_GRADIENT_PX`] a side), with dither's
     /// noise on a fill and two spot inks side by side printed over each other
@@ -978,7 +984,8 @@ impl Writer<'_> {
                 let points = g.freeform_on(b);
                 let mask_dependent = self.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk && points.shared_model() == Some(Model::Lab);
                 let in_inks = mask_dependent && !self.canvas_space.in_mask;
-                let (rgba, cols, rows, covered) = freeform_pixels(&points, b, cover, self.canvas_placement(), in_inks);
+                let least = self.drawn_axis_scales();
+                let (rgba, cols, rows, covered) = freeform_pixels(&points, b, cover, self.canvas_placement(), least, in_inks);
                 cover = covered;
                 (rgba, cols, rows, mask_dependent)
             } else {
@@ -1266,7 +1273,7 @@ impl Writer<'_> {
         // stay on the object.
         let mut fade = Some(css::transparency(n).into_iter().filter(|(k, _)| matches!(*k, "opacity" | "mix-blend-mode")).collect());
         let mixes = self.wrapper_mixes(n);
-        let (opened, live_filter_written) = self.open_filters(n, &n.appearance.effects, &mut fade, mixes);
+        let (opened, live_filter_written) = self.open_filters(n, None, &mut fade, mixes);
         if fade.is_none() {
             inner.opacity = 1.0;
             inner.blend = BlendMode::Normal;
@@ -1295,13 +1302,14 @@ impl Writer<'_> {
         live.filter(|f| !f.moves_only() && !self.tiny()).map(|f| self.xf * f.to_doc())
     }
 
-    /// Open one `<g filter>` per visible raster effect of `effects` (an object's, or one fill or
-    /// stroke's) on `n`, outermost last effect. The outermost one takes `fade`, the opacity and
+    /// Open one `<g filter>` per visible raster effect of `n`, or of its fill or stroke `item`,
+    /// outermost last effect. The outermost one takes `fade`, the opacity and
     /// blend mode of `n` ([`Self::open_filter`]); it is left when no filter is written. Each has
     /// the attribute `mixes` ([`Self::wrapper_mixes`]). Returns how many groups to close and whether a live
     /// SVG filter was written.
-    pub(super) fn open_filters(&mut self, n: &Node, effects: &[vectorcraft_doc::Effect], fade: &mut Option<Props>, mixes: &str) -> (usize, bool) {
+    pub(super) fn open_filters(&mut self, n: &Node, item: Option<&AppearanceItem>, fade: &mut Option<Props>, mixes: &str) -> (usize, bool) {
         use vectorcraft_effects::RasterFx;
+        let effects = item.map_or(n.appearance.effects.as_slice(), |i| i.effects().as_slice());
         let fx = vectorcraft_effects::raster_effects_of(effects, n.id.0);
         if self.tiny() {
             if !fx.is_empty() {
@@ -1319,7 +1327,8 @@ impl Writer<'_> {
         let mut opened = 0;
         let mut live_filter_written = false;
         // An SVG filter that is the object's last effect is written as it is ([`Self::filtered`]).
-        let live = if std::ptr::eq(effects, n.appearance.effects.as_slice()) { live_svg_filter(effects) } else { None };
+        let whole = item.is_none();
+        let live = if whole { live_svg_filter(effects) } else { None };
         let turned = self.turned_filter_space(live.as_ref());
         for (k, f) in fx.iter().enumerate().rev() {
             if let RasterFx::Pixel(vectorcraft_effects::PixelFx::Svg(sf)) = f
@@ -1393,7 +1402,8 @@ impl Writer<'_> {
                 }
             }
             let fid = self.fresh_id("filter");
-            let region_attr = match region {
+            let around = blur_room(f);
+            let region_attr = match region.map(|r| r.inflate(around, around)) {
                 Some(r) => format!(
                     " filterUnits=\"userSpaceOnUse\" x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\"",
                     self.num(r.x0),
@@ -1403,13 +1413,17 @@ impl Writer<'_> {
                 ),
                 None => String::new(),
             };
-            let sd = |blur: f64| fmt_num((blur / 2.0).max(0.0), 3);
             if let RasterFx::DropShadow { color, darkness: None, .. } | RasterFx::OuterGlow { color, .. } | RasterFx::InnerGlow { color, .. } = f {
                 self.note_color(color, None);
             }
             let flood = |c: &vectorcraft_color::Color, o: f32| {
                 format!("<feFlood flood-color=\"{}\" flood-opacity=\"{}\"/>", c.to_hex(), fmt_num(o as f64, 3))
             };
+            let gain = match f {
+                RasterFx::InnerGlow { .. } => self.glow_gain(n, item, fx.get(..k).unwrap_or_default()).map(|gain| fmt_num(gain, 6)),
+                _ => None,
+            };
+            let gain_attr = gain.as_ref().map(|gain| format!(" {}=\"{gain}\"", crate::import::GLOW_GAIN)).unwrap_or_default();
             let body = match f {
                 // Subtract in sRGB before blur, preserving coverage and separate opacity.
                 RasterFx::DropShadow { opacity, dx, dy, blur, darkness: Some(darkness), .. } => format!(
@@ -1435,49 +1449,14 @@ impl Writer<'_> {
                     flood(color, *opacity)
                 ),
                 RasterFx::InnerGlow { opacity, blur, color, center, .. } => {
-                    // Edge: the blurred inverse silhouette; Center: the blurred silhouette; both clipped to the shape.
-                    let src = if *center {
-                        "<feGaussianBlur in=\"SourceAlpha\" stdDeviation=\"SD\" result=\"glow\"/>".replace("SD", &sd(*blur))
-                    } else {
-                        format!(
-                            "<feComponentTransfer in=\"SourceAlpha\"><feFuncA type=\"table\" tableValues=\"1 0\"/></feComponentTransfer><feGaussianBlur stdDeviation=\"{}\" result=\"glow\"/>",
-                            sd(*blur)
-                        )
-                    };
-                    format!(
-                        "{src}{}<feComposite in2=\"glow\" operator=\"in\"/><feComposite in2=\"SourceAlpha\" operator=\"in\" result=\"paint\"/><feMerge><feMergeNode in=\"SourceGraphic\"/><feMergeNode in=\"paint\"/></feMerge>",
-                        flood(color, *opacity)
-                    )
+                    inner_glow_filter(*blur, *center, &flood(color, *opacity), gain.as_deref())
                 }
-                // The wide fade: a rise from the outline, from a blur that is half there, times the blurred
-                // silhouette over the part of its range that the canvas uses. The silhouette is solid
-                // (alpha × 255 makes any alpha full), so translucent art fades as opaque art does.
-                RasterFx::Feather { radius, wide: true } => {
-                    use vectorcraft_effects::pixel::{WIDE_FEATHER_BLUR, WIDE_FEATHER_CLEAR, WIDE_FEATHER_RANGE};
-                    let levels = |sigma: f64, slope: f64, intercept: f64, name: &str| {
-                        format!(
-                            "<feGaussianBlur in=\"solid\" stdDeviation=\"{}\"/><feComponentTransfer result=\"{name}\"><feFuncA type=\"linear\" slope=\"{}\" intercept=\"{}\"/></feComponentTransfer>",
-                            sd(2.0 * sigma),
-                            fmt_num(slope, 4),
-                            fmt_num(intercept, 4)
-                        )
-                    };
-                    let edge = levels(0.4 * radius, 2.0, -1.0, "edge");
-                    let soft = levels(WIDE_FEATHER_BLUR * radius, 1.0 / WIDE_FEATHER_RANGE, -WIDE_FEATHER_CLEAR / WIDE_FEATHER_RANGE, "soft");
-                    let solid =
-                        "<feComponentTransfer in=\"SourceAlpha\" result=\"solid\"><feFuncA type=\"linear\" slope=\"255\"/></feComponentTransfer>";
-                    format!(
-                        "{solid}{edge}{soft}<feComposite in=\"SourceGraphic\" in2=\"edge\" operator=\"in\"/><feComposite in2=\"soft\" operator=\"in\"/>"
-                    )
+                RasterFx::Feather { radius, wide: true } => wide_feather_filter(*radius),
+                RasterFx::Feather { radius, .. } => {
+                    let painted = filters_paint_silhouette(fx.get(..k).unwrap_or_default());
+                    feather_filter(*radius, !painted && self.filter_input_holds(n, item, |f| blurs(f) || has_halo(f)))
                 }
-                RasterFx::Feather { radius, .. } => format!(
-                    "<feGaussianBlur in=\"SourceAlpha\" stdDeviation=\"{}\" result=\"soft\"/><feComposite in=\"SourceGraphic\" in2=\"soft\" operator=\"in\" result=\"f\"/><feComposite in=\"f\" in2=\"SourceAlpha\" operator=\"in\"/>",
-                    sd(*radius)
-                ),
-                RasterFx::GaussianBlur { radius, linear } => {
-                    let space = if *linear { " color-interpolation-filters=\"linearRGB\"" } else { "" };
-                    format!("<feGaussianBlur in=\"SourceGraphic\" stdDeviation=\"{}\"{space}/>", sd(*radius))
-                }
+                RasterFx::GaussianBlur { radius, linear } => blur_filter(*radius, *linear),
                 RasterFx::Pixel(_) | RasterFx::Rasterize(_) => continue,
             };
             // Filters composite normally: a shadow's or glow's other blend mode is recorded for import.
@@ -1489,7 +1468,7 @@ impl Writer<'_> {
                 }
                 _ => String::new(),
             };
-            self.def(1, &format!("<filter id=\"{fid}\"{region_attr}{mode} color-interpolation-filters=\"sRGB\">{body}</filter>"));
+            self.def(1, &format!("<filter id=\"{fid}\"{region_attr}{mode}{gain_attr} color-interpolation-filters=\"sRGB\">{body}</filter>"));
             self.open_filter(n, &fid, fade.take(), mixes);
             opened += 1;
         }
@@ -1561,6 +1540,78 @@ impl Writer<'_> {
             self.line("</g>");
         }
     }
+
+    /// Whether the artwork entering an object or item filter draws an effect matching `found`.
+    pub(super) fn filter_input_holds(&self, n: &Node, item: Option<&AppearanceItem>, found: fn(&vectorcraft_effects::RasterFx) -> bool) -> bool {
+        if let Some(i) = item {
+            return self.paint_holds_effect(n, i, found);
+        }
+        let mut art = n.clone();
+        art.opacity = 1.0; // The object's own opacity applies after its filter.
+        art.appearance.effects.clear();
+        self.holds_effect(&art, found, true)
+    }
+
+    /// Whether `n`, a drawn fill or stroke, or a member draws an effect matching `found`. The art of
+    /// brushes and patterns is looked at with `paints`.
+    fn holds_effect(&self, n: &Node, found: fn(&vectorcraft_effects::RasterFx) -> bool, paints: bool) -> bool {
+        let matches = |fx: &[vectorcraft_doc::Effect]| vectorcraft_effects::raster_effects(fx).iter().any(found);
+        self.holds_painted(&[n], |c| {
+            node_appearances(c).any(|ap| {
+                matches(&ap.effects)
+                    || ap
+                        .items
+                        .iter()
+                        .filter(|i| item_paints(i) && written_opacity(i.opacity()) > 0.0)
+                        .any(|i| matches(i.effects()) || paints && self.paint_holds_effect(c, i, found))
+            })
+        })
+    }
+
+    /// Whether the pattern or brush that the fill or stroke `i` of `n` paints with carries a matching effect.
+    fn paint_holds_effect(&self, n: &Node, i: &AppearanceItem, found: fn(&vectorcraft_effects::RasterFx) -> bool) -> bool {
+        let pattern = match i.paint() {
+            Paint::Pattern { pattern, .. } => self.doc.pattern(pattern),
+            _ => None,
+        };
+        pattern.is_some_and(|p| p.art.iter().any(|tile| self.holds_effect(tile, found, false))) || self.brush_holds_effect(n, i, found)
+    }
+
+    /// Whether the tiles drawn by a painted stroke carry a matching effect.
+    fn brush_holds_effect(&self, n: &Node, i: &AppearanceItem, found: fn(&vectorcraft_effects::RasterFx) -> bool) -> bool {
+        let AppearanceItem::Stroke(s) = i else { return false };
+        let Some(brush) = self.brushes.stroke(self.doc, s) else { return false };
+        self.brush_art_matches(n, s, &brush, |tile| self.holds_effect(tile, found, false))
+    }
+
+    /// Whether any drawn tile of this brush matches `found`.
+    pub(super) fn brush_art_matches(&self, n: &Node, s: &StrokeLayer, brush: &vectorcraft_brush::Brush, found: impl Fn(&Node) -> bool) -> bool {
+        // The brush chooses tiles before raster effects run.
+        let only_raster = |effects: &[vectorcraft_doc::Effect]| !effects.is_empty() && effects.iter().all(|e| vectorcraft_effects::is_raster(&e.id));
+        let mut art = Cow::Borrowed(n);
+        if only_raster(&n.appearance.effects) {
+            art.to_mut().appearance.effects.clear();
+        }
+        let mut stroke = Cow::Borrowed(s);
+        if only_raster(&s.effects) {
+            stroke.to_mut().effects.clear();
+        }
+        brush
+            .drawn_art(&art, &stroke, || match &n.kind {
+                NodeKind::Compound { children, .. } => {
+                    let paths: Vec<_> = super::nodes::visible_compound_paths(children).map(|(_, path)| path).collect();
+                    Some(doc_path(&paths))
+                }
+                _ => n.stroke_path(),
+            })
+            .into_iter()
+            .any(|(_, tile)| {
+                vectorcraft_brush::drawn_tile(self.doc, tile).is_some_and(|mut tile| {
+                    tile.visible = true;
+                    found(&tile)
+                })
+            })
+    }
 }
 
 /// Most defs that a symbol, or a pattern at one placement, gets for the sizes it is drawn at (for the
@@ -1579,19 +1630,18 @@ const MAX_FREEFORM_PX: f64 = 1024.0;
 /// Returns straight RGBA pixels for a freeform gradient on the painted box `b`, with their grid
 /// dimensions and bounds. Each PNG pixel comes from a cell of the grid sized for `b` as `placed`
 /// draws it at two device pixels per point, with at least as many cells along each axis as at the
-/// gradient's own size. Whole cells extend this grid to reach `cover`. If an axis would exceed
+/// gradient's own size and at `least` times its lengths along x and y. Whole cells extend this grid to
+/// reach `cover`. If an axis would exceed
 /// [`MAX_FREEFORM_PX`], that many larger pixels span `cover` along that axis.
 /// The canvas's grid sets the colors past the box. Those colors extend from the centers of its
 /// edge cells, whose size depends on the area `placed` gives `b`. When `in_inks` is true, the
 /// canvas can sample Lab points in larger cells ([`Freeform::page_grid`]).
-fn freeform_pixels(points: &Freeform, b: Rect, cover: Rect, placed: Affine, in_inks: bool) -> (Vec<u8>, u16, u16, Rect) {
+fn freeform_pixels(points: &Freeform, b: Rect, cover: Rect, placed: Affine, least: [f64; 2], in_inks: bool) -> (Vec<u8>, u16, u16, Rect) {
     use vectorcraft_color::freeform::{PAGE_PX, grid_size, spread_scale};
     let grid = |w: f64, h: f64| grid_size(Rect::new(0.0, 0.0, w, h), PAGE_PX * w.max(h));
-    let scales = axis_scales(placed);
-    // The drawn size has the most cells along its longer side only: the other keeps its own.
-    let own = grid(b.width(), b.height());
-    let drawn = grid(b.width() * scales[0].max(1.0), b.height() * scales[1].max(1.0));
-    let (cols, rows) = (own.0.max(drawn.0), own.1.max(drawn.1));
+    // An enlarged size has the most cells along its longer side only: the other keeps its own.
+    let sizes = [[1.0; 2], axis_scales(placed), least].map(|[x, y]| grid(b.width() * x.max(1.0), b.height() * y.max(1.0)));
+    let (cols, rows) = sizes.into_iter().fold((1, 1), |most, size| (size.0.max(most.0), size.1.max(most.1)));
     let (cell_w, cell_h) = (b.width() / f64::from(cols), b.height() / f64::from(rows));
     // The pixels along a side and where they start and end: `cells` of `cell` from `lo` to `hi`,
     // and those that reach `from` before and `to` after them. A whole number of cells stays that
@@ -1781,6 +1831,100 @@ fn outlined(symbols: &SymbolBoxes, n: &Node) -> Option<Node> {
         .flatten()
 }
 
+/// The `stdDeviation` of a blur of `blur` points.
+pub(super) fn sd(blur: f64) -> String {
+    fmt_num((blur / 2.0).max(0.0), 3)
+}
+
+/// The primitive of a Gaussian Blur.
+fn blur_filter(radius: f64, linear: bool) -> String {
+    let space = if linear { " color-interpolation-filters=\"linearRGB\"" } else { "" };
+    format!("<feGaussianBlur in=\"SourceGraphic\" stdDeviation=\"{}\"{space}/>", sd(radius))
+}
+
+/// Is `f` a Gaussian Blur that blurs? One of radius 0 changes nothing.
+fn blurs(f: &vectorcraft_effects::RasterFx) -> bool {
+    matches!(f, vectorcraft_effects::RasterFx::GaussianBlur { radius, .. } if *radius > 0.0)
+}
+
+/// Whether the effect adds a shadow or glow outside the source silhouette. One at zero opacity doesn't.
+pub(super) fn has_halo(f: &vectorcraft_effects::RasterFx) -> bool {
+    use vectorcraft_effects::RasterFx;
+    matches!(f, RasterFx::DropShadow { opacity, .. } | RasterFx::OuterGlow { opacity, .. } if *opacity > 0.0)
+}
+
+/// The primitives of a Feather with the wide fade: a rise from the outline, from a blur that is half
+/// there, times the blurred silhouette over the part of its range that the canvas uses. The silhouette
+/// is solid (alpha × 255 makes any alpha full), so translucent art fades as opaque art does.
+fn wide_feather_filter(radius: f64) -> String {
+    use vectorcraft_effects::pixel::{WIDE_FEATHER_BLUR, WIDE_FEATHER_CLEAR, WIDE_FEATHER_RANGE};
+    let levels = |sigma: f64, slope: f64, intercept: f64, name: &str| {
+        format!(
+            "<feGaussianBlur in=\"solid\" stdDeviation=\"{}\"/><feComponentTransfer result=\"{name}\"><feFuncA type=\"linear\" slope=\"{}\" intercept=\"{}\"/></feComponentTransfer>",
+            sd(2.0 * sigma),
+            fmt_num(slope, 4),
+            fmt_num(intercept, 4)
+        )
+    };
+    let edge = levels(0.4 * radius, 2.0, -1.0, "edge");
+    let soft = levels(WIDE_FEATHER_BLUR * radius, 1.0 / WIDE_FEATHER_RANGE, -WIDE_FEATHER_CLEAR / WIDE_FEATHER_RANGE, "soft");
+    let solid = "<feComponentTransfer in=\"SourceAlpha\" result=\"solid\"><feFuncA type=\"linear\" slope=\"255\"/></feComponentTransfer>";
+    format!("{solid}{edge}{soft}<feComposite in=\"SourceGraphic\" in2=\"edge\" operator=\"in\"/><feComposite in2=\"soft\" operator=\"in\"/>")
+}
+
+/// How far past the art the region of an Inner Glow's or a Feather's filter reaches, as far as its blur
+/// does. Neither paints there, but an Inner Glow from the edge blurs the area around the art inwards,
+/// and some renderers draw a blur that is cut at the region's edge differently inside the region too. A
+/// Feather with the wide fade has none: it opens as an SVG filter effect, whose reach is its region.
+fn blur_room(f: &vectorcraft_effects::RasterFx) -> f64 {
+    use vectorcraft_effects::RasterFx;
+    match f {
+        RasterFx::InnerGlow { blur, .. } | RasterFx::Feather { radius: blur, wide: false } => 1.5 * blur,
+        _ => 0.0,
+    }
+}
+
+/// Whether the filters written for `before`, the effects listed before another one, change the
+/// silhouette of the art: that effect then follows the pixels they paint, as on the canvas
+/// ([`vectorcraft_effects::paints_silhouette`]). The effects that SVG has no filter for are left out.
+pub(super) fn filters_paint_silhouette(before: &[vectorcraft_effects::RasterFx]) -> bool {
+    use vectorcraft_effects::RasterFx;
+    let written = |f: &&RasterFx| !matches!(f, RasterFx::Pixel(_) | RasterFx::Rasterize(_));
+    before.iter().filter(written).any(|f| vectorcraft_effects::paints_silhouette(false, std::slice::from_ref(f)))
+}
+
+/// The primitives of a Feather: the blurred object, faded out to nothing at its outline as the canvas
+/// does it ([`crate::import::FEATHER_STEPS`]). The fade follows a solid silhouette (alpha × 255 makes
+/// any alpha full), so faint art doesn't fade out whole. After effects that spread the art
+/// ([`filters_paint_silhouette`]) that is the silhouette of all they painted. For art that holds a
+/// blur or halo of its own, such as a blurred member (`soft`), the Feather uses the art's raw alpha
+/// for its fade and clip.
+fn feather_filter(radius: f64, soft: bool) -> String {
+    if soft {
+        return format!(
+            "<feGaussianBlur in=\"SourceAlpha\" stdDeviation=\"{}\" result=\"soft\"/><feComposite in=\"SourceGraphic\" in2=\"soft\" operator=\"in\" result=\"f\"/><feComposite in=\"f\" in2=\"SourceAlpha\" operator=\"in\"/>",
+            sd(radius)
+        );
+    }
+    let solid = "<feComponentTransfer in=\"SourceAlpha\" result=\"shape\"><feFuncA type=\"linear\" slope=\"255\"/></feComponentTransfer>";
+    let mut xml = solid.to_string();
+    let mut steps = String::new();
+    for (i, (share, shown)) in crate::import::FEATHER_STEPS.iter().enumerate() {
+        let table: Vec<String> = crate::import::feather_table(shown).map(|v| v.to_string()).collect();
+        xml.push_str(&format!(
+            "<feGaussianBlur in=\"shape\" stdDeviation=\"{}\"/><feComponentTransfer result=\"fade{i}\"><feFuncA type=\"table\" tableValues=\"{}\"/></feComponentTransfer>",
+            sd(radius * share),
+            table.join(" ")
+        ));
+        steps.push_str(&format!("<feMergeNode in=\"fade{i}\"/>"));
+    }
+    xml.push_str(&format!(
+        "<feMerge result=\"steps\">{steps}</feMerge><feComposite in=\"steps\" in2=\"shape\" operator=\"in\" result=\"fade\"/><feGaussianBlur in=\"SourceGraphic\" stdDeviation=\"{}\"/><feComposite in2=\"fade\" operator=\"in\"/>",
+        sd(radius)
+    ));
+    xml
+}
+
 /// Any visible raster effect (shadow, glow, blur, feather) in `effects`?
 pub(super) fn has_raster(effects: &[vectorcraft_doc::Effect]) -> bool {
     effects.iter().any(|e| e.visible && vectorcraft_effects::is_raster(&e.id))
@@ -1966,12 +2110,12 @@ mod freeform_pixel_tests {
         let g = GradientPaint::new(vectorcraft_color::Gradient { kind: GradientKind::Freeform, ..Default::default() });
         let b = Rect::new(0.0, 0.0, 100.0, 50.0);
         let points = g.freeform_on(b);
-        let (own, cols, rows, covered) = freeform_pixels(&points, b, b, Affine::IDENTITY, false);
+        let (own, cols, rows, covered) = freeform_pixels(&points, b, b, Affine::IDENTITY, [1.0; 2], false);
         assert_eq!((cols, rows, covered), (64, 32, b));
         assert_eq!((cols, rows), vectorcraft_color::freeform::grid_size(b, 200.0));
         // Twice as wide, to the right: each row is the box's row, then its last pixel repeated.
         let double = Rect::new(0.0, 0.0, 200.0, 50.0);
-        let (wide, wide_cols, wide_rows, covered) = freeform_pixels(&points, b, double, Affine::IDENTITY, false);
+        let (wide, wide_cols, wide_rows, covered) = freeform_pixels(&points, b, double, Affine::IDENTITY, [1.0; 2], false);
         assert_eq!((wide_cols, wide_rows, covered), (128, 32, double));
         let row = 64 * 4;
         assert_eq!((own.len(), wide.len()), (32 * row, 32 * row * 2));
@@ -1980,7 +2124,7 @@ mod freeform_pixel_tests {
             assert_eq!(inside, own);
             assert_eq!(past, own[row - 4..].repeat(64));
         }
-        let (_, capped, _, covered) = freeform_pixels(&points, b, Rect::new(0.0, 0.0, 1e6, 50.0), Affine::IDENTITY, false);
+        let (_, capped, _, covered) = freeform_pixels(&points, b, Rect::new(0.0, 0.0, 1e6, 50.0), Affine::IDENTITY, [1.0; 2], false);
         assert_eq!((f64::from(capped), covered), (MAX_FREEFORM_PX, Rect::new(0.0, 0.0, 1e6, 50.0)));
     }
 
@@ -1989,11 +2133,12 @@ mod freeform_pixel_tests {
     fn a_stretched_gradient_takes_the_cells_of_its_drawn_size() {
         let g = GradientPaint::new(vectorcraft_color::Gradient { kind: GradientKind::Freeform, ..Default::default() });
         let b = Rect::new(0.0, 0.0, 100.0, 1.0);
-        let cells = |b, [x, y]: [f64; 2]| {
-            let (_, cols, rows, covered) = freeform_pixels(&g.freeform_on(b), b, b, Affine::scale_non_uniform(x, y), false);
+        let cells_at_least = |b, [x, y]: [f64; 2], least| {
+            let (_, cols, rows, covered) = freeform_pixels(&g.freeform_on(b), b, b, Affine::scale_non_uniform(x, y), least, false);
             assert_eq!(covered, b);
             (cols, rows)
         };
+        let cells = |b, scales| cells_at_least(b, scales, [1.0; 2]);
         assert_eq!(cells(b, [1.0, 1.0]), (64, 2));
         assert_eq!(cells(b, [1.0, 100.0]), (64, 64));
         assert_eq!(cells(b, [4.0, 100.0]), (256, 64));
@@ -2001,6 +2146,9 @@ mod freeform_pixel_tests {
         let square = Rect::new(0.0, 0.0, 100.0, 100.0);
         assert_eq!(cells(square, [1.0, 1.0]), (64, 64));
         assert_eq!(cells(square, [100.0, 1.0]), (256, 64));
+        // Art that is enlarged inside a reduced tile keeps the cells of its enlarged size.
+        assert_eq!(cells_at_least(square, [1.0, 1.0], [2.0, 2.0]), (128, 128));
+        assert_eq!(cells_at_least(square, [2.0, 2.0], [0.5, 0.5]), (128, 128));
     }
 
     /// A cover that reaches a fraction of a cell past the box takes whole cells there, so the
@@ -2011,9 +2159,9 @@ mod freeform_pixel_tests {
         // 64 × 32 cells of 1.5625 points.
         let b = Rect::new(0.0, 0.0, 100.0, 50.0);
         let points = g.freeform_on(b);
-        let (own, ..) = freeform_pixels(&points, b, b, Affine::IDENTITY, false);
+        let (own, ..) = freeform_pixels(&points, b, b, Affine::IDENTITY, [1.0; 2], false);
         // 1.28 cells to the left, 0.64 above and 0.32 to the right.
-        let (rgba, cols, rows, covered) = freeform_pixels(&points, b, Rect::new(-2.0, -1.0, 100.5, 50.0), Affine::IDENTITY, false);
+        let (rgba, cols, rows, covered) = freeform_pixels(&points, b, Rect::new(-2.0, -1.0, 100.5, 50.0), Affine::IDENTITY, [1.0; 2], false);
         assert_eq!((cols, rows), (2 + 64 + 1, 1 + 32));
         assert_eq!(covered, Rect::new(-3.125, -1.5625, 101.5625, 50.0));
         let (row, wide_row) = (64 * 4, 67 * 4);

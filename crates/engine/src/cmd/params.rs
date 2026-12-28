@@ -455,7 +455,8 @@ fn check_member_keys(id: &str, params: &Value) -> Result<()> {
 /// for a filter that keeps one must have four finite coefficients and a finite inverse, a
 /// Transform effect's stored `moveMap` and `referenceMap` four finite coefficients, a stored
 /// `_scaled` for Mosaic Tiles or Patchwork must hold only their sizes, as numbers, and a stored
-/// `_rasterEffects` for Transform must be a list of raster and Transform effects.
+/// `_rasterEffects` for Transform must be a list of raster and Transform effects. A `textureImage` must be
+/// a texture's text or name a file with text ([`super::effectcmd::check_texture_type`]).
 /// Except for Halftone's `minDot`, `spread` and `seed`, numbers out of range pass: the effect clamps
 /// them when it draws. An installed effect plug-in's parameters are checked against its manifest,
 /// and an unknown effect is the command's to report.
@@ -496,6 +497,9 @@ pub fn check_effect_params(id: &str, effect: &str, params: &Value) -> Result<()>
         && !vectorcraft_render::effects::valid_stored_raster_effects(stored)
     {
         return Err(bad(id, "`_rasterEffects` must be a list of raster effects and Transform effects {id, params, visible}"));
+    }
+    if let Some(texture) = given.get(vectorcraft_render::effects::pixel::TEXTURE_IMAGE) {
+        super::effectcmd::check_texture_type(id, texture)?;
     }
     check_effect_blend(id, effect, params)?;
     check_effect_types(id, effect, params)?;
@@ -1184,6 +1188,41 @@ pub fn check_params(id: &str, params: &Value) -> Result<()> {
     check_params_in(id, params, false)
 }
 
+/// Whether the `effect.setParams` angle is clockwise. A missing or null word uses the default.
+pub(crate) fn scribble_angle_is_clockwise(id: &str, params: &Value) -> Result<bool> {
+    match params.get("scribbleAngle") {
+        None | Some(Value::Null) => Ok(false),
+        Some(way) => match way.as_str() {
+            Some("clockwise") => Ok(true),
+            Some("counterclockwise") => Ok(false),
+            _ => Err(bad(id, "`scribbleAngle` must be counterclockwise or clockwise")),
+        },
+    }
+}
+
+/// Refuses an unknown `scribbleAngle` word in the saved step `(id, params)`, or in a step or the
+/// preview of a saved batch, before the first step runs: a batch that stops later leaves the files it
+/// wrote. Keys that a command no longer reads still pass, as in [`check_saved_file_values`].
+pub(crate) fn check_saved_scribble_angles(id: &str, params: &Value) -> Result<()> {
+    if id == "effect.setParams" {
+        return scribble_angle_is_clockwise(id, params).map(drop);
+    }
+    if !matches!(id, "command.batch" | "action.batch") {
+        return Ok(());
+    }
+    if let Some(preview) = params.get("preview") {
+        check_saved_scribble_angles(preview["command"].as_str().unwrap_or_default(), &preview["params"])?;
+    }
+    for (i, step) in params.get("commands").and_then(Value::as_array).into_iter().flatten().enumerate() {
+        let step_id = step["command"].as_str().unwrap_or_default();
+        check_saved_scribble_angles(step_id, &step["params"]).map_err(|e| match id {
+            "action.batch" => bad(id, super::fileio::action_step(i, step_id, &e.to_string())),
+            _ => e,
+        })?;
+    }
+    Ok(())
+}
+
 /// Check each step of a top-level batch and each basic shape in a bounded drawing trail.
 fn check_params_in(id: &str, params: &Value, in_batch: bool) -> Result<()> {
     let Some(spec) = find_command(id) else {
@@ -1196,6 +1235,15 @@ fn check_params_in(id: &str, params: &Value, in_batch: bool) -> Result<()> {
         if let (Some(effect), Some(given)) = (super::effectcmd::requested_effect(params), params.get("params")) {
             check_effect_params(id, effect, given)?;
         }
+    } else if id == "effect.setParams" {
+        scribble_angle_is_clockwise(id, params)?;
+    }
+    // Which effect a step of a batch edits is known only when it runs, but no effect takes a file named by anything but text.
+    if id == "effect.setParams"
+        && let Some(texture) = params.get("params").and_then(|given| given.get(vectorcraft_render::effects::pixel::TEXTURE_IMAGE))
+        && texture.is_object()
+    {
+        super::effectcmd::check_texture_type(id, texture)?;
     }
     check_export_options(id, params)?;
     // Ungroup's switch is checked before `ids` selects anything and before a batch's first step.
@@ -1247,6 +1295,9 @@ fn check_params_in(id: &str, params: &Value, in_batch: bool) -> Result<()> {
     for (i, step) in steps.into_iter().flatten().enumerate() {
         if let Some(step_id) = step.get("command").and_then(Value::as_str) {
             let step_params = step.get("params").filter(|p| !p.is_null()).unwrap_or(&empty);
+            // The batch reads an action's references to art itself.
+            let without_references = crate::action_art::without_references(step_params);
+            let step_params = without_references.as_ref().unwrap_or(step_params);
             let checked = check_params_in(step_id, step_params, true).and_then(|()| match step_id {
                 "document.exportFont" | "document.exportFontFeatures" | "document.exportFontCollection" | crate::font_specimen::COMMAND
                     if id == "action.batch" =>

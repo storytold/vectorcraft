@@ -198,7 +198,8 @@ the limit. To lift it, type or choose a different path in each field that holds 
 the dialog and start again. A parameter dialog that a request opened with fixed parameters (a `__params` of
 `ui.paramDialog` that is not empty) runs its command inside the roots whoever answers it and whatever its fields hold;
 only dismissing it lifts the limit. A path the app fills in from its own defaults keeps the person's usual access.
-In Preferences, OK and Apply check each folder value supplied by automation against the window's roots.
+In Preferences, OK and Apply check each folder value supplied by automation against the window's roots, until the
+person types another folder in that row or chooses one with Browse…, also the same one.
 The preferences that move folders the app reads or writes on its own (Additional Fonts Folder, Additional Plug-ins Folder, Data
 Recovery's folder, the Templates folder) can only be pointed inside the roots by automation. An Additional
 Fonts Folder or Additional Plug-ins Folder that automation chose under roots stays confined after a restart: the app
@@ -262,7 +263,7 @@ No matches return an empty array. The result retains catalogue order.
 | `engine.execute` `file.exportSelectionMultiple` | `{}` | File › Export Selection as Multiple Assets…: does what `file.exportSelection {multiple: true}` does, whatever `exportSelectionPerObject` says → `{assets}`. Any param is an error |
 | CSS Properties panel | `window.panel {panel: "cssProperties"}`; `engine.execute` `css.copy` / `css.exportFile` | the panel shows `css.selection` of the selection (after Generate CSS, while nothing is selected, `css.generate`); its menu holds the options the commands take (`units`, `position`, `dimensions`, `unnamed`, `rasterize`). `css.copy {scope?, …options}` copies the CSS to the clipboard → `{css, rules}`; `css.exportFile {path?, scope?, …options}` writes `css.export` to `path` (else a picked file; the web downloads it) with the pictures of rasterized art next to it → `{path, rules, images, warnings}`, and the status bar shows `warnings` as Export As shows an export's notes |
 | `ui.dialog.*` on `openAiEditingData` | `{field: "source", value: "pdf" \| "editable"}` | Opening a PDF-compatible `.ai` in the window can ask which version to open if readable editing data draws differently from the PDF artwork. The initial choice is PDF artwork. Confirm opens the choice and Cancel abandons the open. The headless `document.open` default still falls back to PDF artwork and `editingData: "always"` chooses the editing data. |
-| `ui.dialog.*` on `importPdf` | `{field: "page" \| "allPages" \| "range" \| "cropTo" \| "password", value}` | opening (`app.open`, `file.open`) a PDF, `.ai` or `.ait` with a password, or one with several pages unless it is a `.ai` or `.ait` with its editing data or carries its VectorCraft document (those open whole), or placing (`file.place` without `page`) any of them with several pages or a password, opens the Import PDF dialog (`mode`: `open` or `place`; `pageCount`). While `__locked` is true, set `password` and `ui.dialog.confirm` to unlock it (a one-page file then opens or is placed). A file with pages to pick keeps the dialog open: the confirm replies as an accepted OK, nothing opens or is placed yet, and `ui.inspect` lists the dialog with `__locked` false. Then set `allPages: false` and `range` ("2-3, 5") to open some pages, or `page` to place one, and `cropTo` (`bounding`, `art`, `crop`, `trim`, `bleed`, `media`); `ui.dialog.confirm` opens or places them (placing keeps the other `file.place` params, such as `link`, `template` and `at`, in `__place`). Setting `path` makes `ui.dialog.confirm` read the file there instead; a path outside the read roots is refused as it is set. In `open` mode, a confirm while `__locked` is true with a changed `path` opens every page of that file at once. `document.open {pages, cropTo, password}` and `file.place {page, crop, password}` do the same without the dialog |
+| `ui.dialog.*` on `importPdf` | `{field: "page" \| "allPages" \| "range" \| "cropTo" \| "password", value}` | opening (`app.open`, `file.open`) a PDF, `.ai` or `.ait` with a password, or one with several pages unless it is a `.ai` or `.ait` with its editing data or carries its VectorCraft document (those open whole), or placing (`file.place` without `page`) any of them with several pages or a password, opens the Import PDF dialog (`mode`: `open` or `place`; `pageCount`). While `__locked` is true, set `password` and `ui.dialog.confirm` to unlock it (a one-page file then opens or is placed). A file with pages to pick keeps the dialog open: the confirm replies as an accepted OK, nothing opens or is placed yet, and `ui.inspect` lists the dialog with `__locked` false. Then set `allPages: false` and `range` ("2-3, 5") to open some pages, or `page` to place one, and `cropTo` (`bounding`, `art`, `crop`, `trim`, `bleed`, `media`); `ui.dialog.confirm` opens or places them (placing keeps the other `file.place` params, such as `link`, `template` and `at`, in `__place`). Setting `path` makes `ui.dialog.confirm` read the file there instead; a path outside the read roots is refused as it is set. In `open` mode, a confirm while `__locked` is true with a changed `path` opens every page of that file at once. `previewed` (read-only) is true once the preview of the page, box and text shown has ended, and false again when one of them or `password` changes, and `previewError` (read-only) is why that preview has no picture, or `null`. After a refused OK, the dialog shows the answer to that OK in its place. `previewError` still gives the preview's reason. `document.open {pages, cropTo, password}` and `file.place {page, crop, password}` do the same without the dialog |
 
 Swatch editors: `engine.execute` with `ui.swatchOptions {name}` opens the `swatchOptions` dialog for a colour swatch
 (fields `name`, `spot`, `global`, `mode`: `gray`/`rgb`/`hsb`/`lab`/`cmyk`/`web`, `color`: `"#rrggbb"` or a colour object,
@@ -904,6 +905,9 @@ fields measure visual bounds.
 
 Align to Glyph Bounds: the Align panel flyout's Align to Glyph Bounds submenu shows and toggles the
 `alignGlyphBoundsPoint` (Point Text) and `alignGlyphBoundsArea` (Area Text) preferences (`prefs.set`), checked while on.
+The Control bar's Align To menu and the menu of More Align options (…) in the Properties panel also have Use Preview
+Bounds, Align by Optical Center and Align to Glyph Bounds, which the Align To menu leaves out while the Artboard tool is
+chosen. The Properties menu's Show Panel shows the Align panel.
 
 Measure Type by Glyph Bounds: the Transform panel menu's Measure Type by Glyph Bounds item shows and toggles the
 `typeGlyphBounds` preference (`prefs.set`), checked while on; while it is on, the bounding box and the Transform
@@ -1328,9 +1332,14 @@ example `format` takes `jpeg`, and the size is `size` or `width` and `height` in
 (the file Save… writes; null until one is set) and `choice` (`save` or `done`). `ui.dialog.confirm` remembers the
 settings and saves. On desktop, it writes to `path` when set; otherwise, a save panel asks for the image's path, or the
 page's path with HTML output. Slice images go to the images folder beside that path, even when there is only one.
-Setting `path` first saves without a panel. On the web, it ignores `path` and downloads the files under the export's
-own names. After `ui.dialog.set {field: "choice", value: "done"}`, `ui.dialog.confirm` is Done: it remembers the
-settings and closes. `file.saveForWeb` with settings saves without the dialog. Saves from the
+Setting `path` first saves without a panel. In a Flatpak sandbox, when the save panel grants access to one file and the
+export needs to write other files, a folder panel follows if the platform provides one, and otherwise the app refuses
+the save and gives the reason. In the selected folder, the page or image uses the file name chosen in the save panel, and
+slice images go to the images folder (`outputSettings.imagesFolder`, `images` by default; when empty, the selected folder
+itself). They keep their own names there unless `outputSettings.fileName` gives a pattern, and `outputSettings.sliceName`
+gives one for slices without a name of their own. Canceling the folder panel writes nothing. On the web, it
+ignores `path` and downloads the files under the export's own names. After
+`ui.dialog.set {field: "choice", value: "done"}`, `ui.dialog.confirm` is Done: it remembers the settings and closes. `file.saveForWeb` with settings saves without the dialog. Saves from the
 dialog and `file.saveForWeb` with settings scale proportionally from `width`, or from `height` when `width` is absent.
 The dialog converts `size` to those settings when it saves. `file.saveForWeb.browser` writes the HTML page to a
 temporary folder and opens it in the default browser (desktop). Both return the export's `warnings`, and the status bar

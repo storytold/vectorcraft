@@ -101,8 +101,8 @@ pub use action_batch::batch_overwrites_one_file;
 pub(crate) use action_batch::normalized_absolute_path;
 pub(crate) use batch::{
     DISCARDED_PREVIEW, KEEP_NEW_ART_PAINTS, PREVIEW_KEPT_ART, PREVIEW_OUTPUT_ONLY, PREVIEW_OUTPUT_RECORDED, REMEMBERS_EACH_PAINT,
-    REPEAT_COMMITTED_TRANSFORM, RESTORED_SELECTION, checked_shape_trail_steps, draw_shape_trail, is_shape_trail, restores_selection,
-    save_without_file, skipped_restoration,
+    REPEAT_COMMITTED_TRANSFORM, RESTORED_SELECTION, can_switch_document, checked_shape_trail_steps, draw_shape_trail, is_shape_trail,
+    restores_selection, save_without_file, skipped_restoration,
 };
 pub use dxf::{UNSUPPORTED, Unsupported, unsupported, write_hint};
 pub use encode::{
@@ -210,7 +210,8 @@ pub use vectorcraft_format::write_atomic;
 use super::{CommandSpec, Result, Session, always, bad, cmd, has_doc, has_selection};
 use crate::EngineError;
 
-/// Converts a layer comp cancellation message to the engine's cancellation error.
+/// Converts a cancellation message of the PSD reader's layer comps or slices to the engine's
+/// cancellation error.
 pub(super) fn psd_comp_cancelled(error: &str) -> Option<EngineError> {
     let cancelled = vectorcraft_doc::cancel::Cancelled;
     (error == cancelled.to_string()).then_some(cancelled.into())

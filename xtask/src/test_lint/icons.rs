@@ -52,6 +52,7 @@ const PROPERTIES: &str = "crates/ui-egui/src/panels/properties.rs";
 const QUICK_ACTIONS: &str = "crates/ui-egui/src/panels/properties/quick_actions.rs";
 const ICON_DATA: &str = "crates/ui-egui/src/icon_data.rs";
 const APP_ICONS: &str = "crates/ui-egui/src/icons.rs";
+const CURSORS: &str = "crates/ui-egui/src/cursors.rs";
 const ENGINE: &str = "crates/engine/src/cmd.rs";
 const EFFECTS: &str = "crates/effects/src/catalog.rs";
 const EFFECT_GROUP: &str = "crates/effects/src/group.rs";
@@ -71,7 +72,8 @@ const NO_RESULT: &[&str] = &["help.commandPalette", "plugin.dialog", "ui.runInst
 /// Commands whose menu rows a toolbar does not hold, as `left_out` of `custom_toolbars/items.rs` says: the
 /// languages and the user's own things. An effect's row has the id `effect:<id>`, which the effects
 /// catalog gives.
-const LEFT_OUT: &[&str] = &["app.language", "effect.apply", "effect.dialog", "file.openWith", "plugin.dialog", "window.toolbar.custom"];
+const LEFT_OUT: &[&str] =
+    &["app.language", "effect.apply", "effect.dialog", "file.openWith", "plugin.dialog", "ui.actionStudio.playEntry", "window.toolbar.custom"];
 
 /// The effect that the rows of SVG filters apply, which is no row of its own.
 const SVG_FILTER: &str = "svg.filter";
@@ -462,7 +464,7 @@ impl App<'_> {
         self.files.iter().find(|file| file.source.path == path).ok_or_else(|| moved(&format!("{path} was not found"), path))
     }
 
-    /// The rows of the list `name` of a file.
+    /// The rows of the list `name` of a file: its value, or the last argument of the `T::new(…)` that is its value.
     fn table(&self, path: &str, name: &str) -> Result<(&File<'_>, Vec<Span>), String> {
         let file = self.file(path)?;
         let m = &file.source.m;
@@ -472,7 +474,11 @@ impl App<'_> {
         };
         let list = words(m, name.as_bytes(), 0, m.len()).into_iter().find(declared).and_then(|at| {
             let equals = at + m[at..].iter().position(|&c| c == b'=')?;
-            let (open, _) = unborrowed(m, (equals + 1, m.len()));
+            let (mut open, _) = unborrowed(m, (equals + 1, m.len()));
+            let path = m[open..].iter().take_while(|&&c| is_ident(c) || c == b':').count();
+            if m[open..open + path].ends_with(b"::new") {
+                open = parts(m, arguments(m, open + path - 3)).last()?.0;
+            }
             let close = matching(m, open).filter(|_| m[open] == b'[')?;
             Some(parts(m, split_args(m, open + 1, close)))
         });
@@ -919,7 +925,7 @@ impl App<'_> {
         }
 
         let mut names = input.framework.clone();
-        for (path, list) in [(ICON_DATA, "ICONS"), (ICON_DATA, "LUCIDE_ICONS"), (APP_ICONS, "CLASSIC")] {
+        for (path, list) in [(ICON_DATA, "ICONS"), (ICON_DATA, "LUCIDE_ICONS"), (APP_ICONS, "CLASSIC"), (CURSORS, "CURSOR_ICONS")] {
             names.extend(self.texts(path, list, Some(0))?);
         }
         names.extend(drawn.keys().cloned());

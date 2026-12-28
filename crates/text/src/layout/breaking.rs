@@ -757,8 +757,7 @@ pub(super) fn break_line_with_mojikumi<'k>(
         while g.get(cluster_end).is_some_and(|next| next.byte == gl.byte && (next.len == 0) == (gl.len == 0)) {
             cluster_end += 1;
         }
-        // No Break: the marked characters stay on one line, including across a space inside the run;
-        // Bunri-Kinshi keeps an inseparable pair, or a chain of them, on one line too.
+        // Treat No Break runs, Bunri-Kinshi pairs and Tate-chu-yoko blocks as whole clusters.
         if gl.ch != '\u{2028}' {
             while let Some(n) = g.get(cluster_end) {
                 if !splits_no_break(g, cluster_end) || n.ch == '\u{2028}' {
@@ -1065,10 +1064,10 @@ fn may_end_after(g: &[SGlyph], end: usize, kinsoku: KinsokuRules<'_>) -> bool {
     last.break_after() && last.len > 0 && !last.is_soft_hyphen() && kinsoku_allows(g, e - 1, kinsoku) && !splits_no_break(g, e)
 }
 
-/// Would a line ending at glyph index `end` split a No Break run, or an inseparable pair that
-/// Bunri-Kinshi keeps together ([`SGlyph::keeps_next`])?
+/// Would a line ending at glyph index `end` split a No Break run, an inseparable Bunri-Kinshi
+/// pair, or a Tate-chu-yoko block sharing a single vertical cell?
 fn splits_no_break(g: &[SGlyph], end: usize) -> bool {
-    end > 0 && g.get(end - 1).is_some_and(|a| (a.no_break && g.get(end).is_some_and(|b| b.no_break)) || (a.keeps_next && g.get(end).is_some()))
+    end > 0 && g.get(end - 1).zip(g.get(end)).is_some_and(|(a, b)| a.keeps_next || (a.no_break && b.no_break) || b.continues_tcy())
 }
 
 /// Does kinsoku allow a line break after glyph `j`? Not after an opening bracket, nor before a

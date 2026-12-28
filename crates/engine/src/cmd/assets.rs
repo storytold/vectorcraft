@@ -60,7 +60,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Export Assets",
             [],
             None,
-            "{assets?: [asset id…] (default all but the 3D assets, which assets.export3D writes), folder?, zip?, openLocation?, formats?, preset?, settings?, prefix?, subfolders?, folders? (as document.exportForScreens takes it), antiAlias?, acknowledgeLoss?: bool (as document.exportForScreens takes it)} each asset's art alone, cropped to it, in every format row: document.exportForScreens {assets} at the document's export settings (document.exportSettings) under the ones given; with subfolders false every file goes into the folder itself, mobile and density rows too → what document.exportForScreens returns (no folder: the files, or one zip, as dataBase64; warnings name a key in the rows or settings given that only another format takes, not one in the remembered settings). Leaves the remembered settings as they are (assets.settings.set changes them)",
+            "{assets?: [asset id…] (default all but the 3D assets, which assets.export3D writes), folder?, zip?, openLocation?, formats?, preset?, settings?, prefix?, subfolders?, folders? (as document.exportForScreens takes it), antiAlias?, acknowledgeLoss?: bool (as document.exportForScreens takes it)} each asset's art alone, cropped to it, in every format row: document.exportForScreens {assets} at the document's export settings (document.exportSettings) under the ones given; with subfolders false and no folders given every file goes into the folder itself, mobile and density rows too (a saved subfolders false keeps a saved folder per format or item) → what document.exportForScreens returns (no folder: the files, or one zip, as dataBase64; warnings name a key in the rows or settings given that only another format takes, not one in the remembered settings). Leaves the remembered settings as they are (assets.settings.set changes them)",
             has_doc,
             export
         ),
@@ -764,11 +764,15 @@ fn export_params(s: &Session, p: &Value) -> Result<Value> {
     if let Some(o) = p.as_object() {
         overlay(&mut q, o);
     }
-    // Create Sub-folders off puts every file in the folder itself, mobile and density rows too.
-    if q.get("subfolders").and_then(Value::as_bool) == Some(false) && p.get("folders").is_none() {
-        q.insert("folders".into(), json!("none"));
-    }
     let d = &s.doc()?.doc;
+    // Create Sub-folders off puts every file in the folder itself, mobile and density rows too. A saved folder per
+    // format or item is kept with it off, and stays unless `p` itself turns it off. The shared settings leave
+    // `folders` out, so it is read from the document.
+    if q.get("subfolders").and_then(Value::as_bool) == Some(false) && p.get("folders").is_none() {
+        let saved = d.export_settings.get("folders").and_then(Value::as_str);
+        let sorted = saved.filter(|folders| p["subfolders"] != false && *folders != "rows");
+        q.insert("folders".into(), json!(sorted.unwrap_or("none")));
+    }
     // 3D assets are written as mesh files, by assets.export3D: the export refuses one it is given.
     if !q.contains_key("assets") {
         let all: Vec<u64> = d.assets.iter().filter(|a| a.format_3d.is_none()).map(|a| a.id).collect();

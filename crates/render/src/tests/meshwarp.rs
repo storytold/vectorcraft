@@ -469,6 +469,55 @@ fn the_images_opacity_applies_once_over_the_warp_pieces() {
     }
 }
 
+/// Past the limit on made art, a piece of a warped image that is left out erases nothing below it in
+/// its knockout group, whether the pieces are drawn together or, when they blend, one by one.
+#[test]
+fn warp_pieces_past_the_limit_leave_no_hole() {
+    use vectorcraft_doc::live::{BlendSpacing, BlendSpec};
+
+    for blend in [vectorcraft_color::BlendMode::Normal, vectorcraft_color::BlendMode::Multiply] {
+        let mut d = warped(&|p| p, false, false, |g| {
+            let children = g.children_mut().unwrap();
+            for piece in children.iter_mut() {
+                Arc::make_mut(piece).blend = blend;
+            }
+            let green = Appearance::basic(Paint::solid(Color::rgb(0.0, 1.0, 0.0)), Paint::None, 0.0);
+            let page = Node::path(NodeId(900), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), green);
+            children.insert(0, Arc::new(page));
+        });
+        let render = |d: &Document, made_art| {
+            let mut r = Renderer::new();
+            let before = made_art_left_out();
+            let image = r.render(d, 100, 100, Affine::IDENTITY, &RenderOptions { background: None, made_art, ..Default::default() });
+            (image, r.made_drawn, made_art_left_out() - before)
+        };
+        let least = |image: &Rendered| (1..99).flat_map(|y| (1..99).map(move |x| (x, y))).map(|(x, y)| image.pixel(x, y)[3]).min();
+        // The image is half transparent, and shows nothing of the page that it knocks out. With only the
+        // first key drawn, no other key or step fills that in.
+        let floor = least(&render(&d, None).0).unwrap_or(0);
+        assert!((120..=136).contains(&floor), "{blend:?}: {floor}");
+        // The keys and the step of a blend are made art.
+        let layer = d.layers[0].id;
+        let key = d.layers[0].children().unwrap()[0].clone();
+        let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() });
+        let art = Node::new(NodeId(901), NodeKind::Blend { children: vec![key.clone(), key], spec });
+        *d.children_mut(Some(layer)).unwrap() = vec![Arc::new(art)];
+        let (_, made, _) = render(&d, None);
+        let mut limited = 0;
+        for limit in (0..40).map(|part| 1 + made * part / 40) {
+            let (image, _, left_out) = render(&d, Some(limit));
+            // The page below the image is drawn first, and shows beside the image.
+            if left_out == 0 || image.pixel(5, 5)[3] < 255 {
+                continue;
+            }
+            limited += 1;
+            let shown = least(&image).unwrap_or(0);
+            assert!(shown.saturating_add(8) >= floor, "{blend:?}, limit {limit}: {shown} below {floor}");
+        }
+        assert!(limited > 4, "{blend:?}: {limited} of the limits left out a part");
+    }
+}
+
 /// A clip group of a half transparent image made by hand, in a knockout group, knocks out by
 /// where its image is opaque: only the pieces of a warp knock out by their whole triangle.
 #[test]

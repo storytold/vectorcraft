@@ -598,6 +598,83 @@ fn artboard_range_skip_blank_and_ignore() {
 }
 
 #[test]
+fn print_includes_glyph_ink_that_reaches_past_an_area_text_frame() {
+    use vectorcraft_doc::{CharStyle, TextKind, TextObject};
+
+    let blank = settings(json!({"skipBlank": true}));
+    let ignore = settings(json!({"artboards": "ignore"}));
+    for (ink_left, prints) in [(96.0, true), (102.0, false)] {
+        let mut d = doc(100.0, 100.0, &[]);
+        let frame = Rect::new(102.0, 10.0, 150.0, 70.0);
+        let mut text = TextObject::point(craft_geom::Point::ZERO, "j", CharStyle::default());
+        text.kind = TextKind::Area { frame: shapes::rectangle(frame) };
+        // Use measured ink that is independent of which fonts the test machine has installed.
+        text.cached_bounds = Some(Rect::new(ink_left, 30.0, 110.0, 50.0));
+        let id = d.alloc_id();
+        d.insert(d.default_layer(), 0, Node::new(id, NodeKind::Text(Box::new(text)))).unwrap();
+
+        assert_eq!(crate::print::print_regions(&d, &blank).is_ok(), prints);
+        let all = crate::print::print_regions(&d, &ignore).unwrap();
+        assert_eq!(all, [(None, Rect::new(ink_left, frame.y0, frame.x1, frame.y1))]);
+    }
+}
+
+#[test]
+fn skip_blank_leaves_out_art_that_a_plain_opacity_mask_hides_on_the_artboard() {
+    use vectorcraft_doc::{CharStyle, Effect, NodeId, OpacityMask, TextKind, TextObject};
+
+    let blur = || Effect { id: "blur.gaussian".into(), params: json!({"radius": 5}), visible: true };
+    let white = || rgb(1.0, 1.0, 1.0);
+    // Each object draws from x 96 to 110, across the right edge of the artboard at x 100.
+    let mut text = TextObject::point(craft_geom::Point::ZERO, "j", CharStyle::default());
+    text.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(102.0, 10.0, 150.0, 70.0)) };
+    text.cached_bounds = Some(Rect::new(96.0, 30.0, 110.0, 50.0));
+    let text = Node::new(NodeId(100), NodeKind::Text(Box::new(text)));
+    let square =
+        Node::path(NodeId(101), shapes::rectangle(Rect::new(96.0, 30.0, 110.0, 50.0)), Appearance::basic(rgb(1.0, 0.0, 0.0), Paint::None, 0.0));
+    let group = Node::group(NodeId(102), vec![Arc::new(square.clone())]);
+
+    // The mask's white path from one x to another, a change to the mask, and whether the art prints.
+    type Change = fn(&mut OpacityMask);
+    let masks: &[(&str, (f64, f64), Change, bool)] = &[
+        ("beside the artboard", (102.0, 150.0), |_| {}, false),
+        ("hidden, beside the artboard", (102.0, 150.0), |m| Arc::make_mut(&mut m.art).visible = false, false),
+        ("on the artboard, away from the art", (50.0, 60.0), |_| {}, false),
+        ("over the art on the artboard", (90.0, 150.0), |_| {}, true),
+        ("disabled", (102.0, 150.0), |m| m.disabled = true, true),
+        ("inverted", (102.0, 150.0), |m| m.invert = true, true),
+        ("without Clip", (102.0, 150.0), |m| m.clip = false, true),
+        ("in a group", (102.0, 150.0), |m| m.art = Arc::new(Node::group(NodeId(201), vec![m.art.clone()])), true),
+    ];
+    let prints = |art: &Node, mask: OpacityMask| {
+        let mut d = doc(100.0, 100.0, &[]);
+        *Arc::make_mut(&mut d.layers[0]).children_mut().unwrap() = vec![Arc::new(art.clone().with_mask(Some(Box::new(mask))))];
+        crate::print::print_regions(&d, &settings(json!({"skipBlank": true}))).is_ok()
+    };
+    let mask = |(x0, x1): (f64, f64)| {
+        let path = shapes::rectangle(Rect::new(x0, 0.0, x1, 100.0));
+        OpacityMask::new(Node::path(NodeId(200), path, Appearance::basic(white(), Paint::None, 0.0)), true)
+    };
+    for (kind, art) in [("text", &text), ("path", &square), ("group", &group)] {
+        for (case, span, change, expected) in masks {
+            let mut mask = mask(*span);
+            change(&mut mask);
+            assert_eq!(prints(art, mask), *expected, "{kind}, mask {case}");
+        }
+        // A stroke and a blur of the mask's path reach past its shape, and a blur of the object past it.
+        let mut stroked = mask((102.0, 150.0));
+        Arc::make_mut(&mut stroked.art).appearance = Appearance::basic(white(), white(), 10.0).into();
+        assert!(prints(art, stroked), "{kind}, stroked mask");
+        let mut blurred = mask((102.0, 150.0));
+        Arc::make_mut(&mut blurred.art).appearance.effects.push(blur());
+        assert!(prints(art, blurred), "{kind}, blurred mask");
+        let mut soft = art.clone();
+        soft.appearance.effects.push(blur());
+        assert!(prints(&soft, mask((102.0, 150.0))), "{kind} with a blur");
+    }
+}
+
+#[test]
 fn skip_blank_leaves_out_art_that_draws_nothing() {
     let red = || rgb(1.0, 0.0, 0.0);
     // The opacity of the square and of the layer it is on, its paint, and whether it prints.

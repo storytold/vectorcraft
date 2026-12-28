@@ -751,6 +751,23 @@ fn the_opening_window_is_drawn_in_the_interface_language() {
     }
 }
 
+/// A drawing file that changed before it was read is reported as changed, also where it can't be read.
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn a_changed_drawing_that_cannot_be_read_is_reported_as_changed() {
+    use vectorcraft_doc::source::{OpenFile, SourceError};
+
+    let dir = crate::tests_folder::Folder::new("opening-changed-drawing");
+    let path = dir.join("plan.dxf");
+    std::fs::write(&path, "not a drawing\n").unwrap();
+    let file = Held::OnDisk(Arc::new(OpenFile::open(&path).unwrap()));
+    let changed = SourceError::Changed.to_string();
+    let error = |file: &Held| read_drawing(file, false).err().unwrap();
+    assert_ne!(error(&file), changed, "the file is as it was opened");
+    std::fs::write(&path, "no drawing here either\n").unwrap();
+    assert_eq!(error(&file), changed);
+}
+
 /// Cancel stops a drawing read that has started in the background for Place.
 #[cfg(not(target_family = "wasm"))]
 #[test]

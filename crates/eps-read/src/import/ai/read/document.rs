@@ -2,7 +2,7 @@ use super::super::{brush, plates};
 use super::art::{SymbolPdfs, element_name, join_and, sane};
 use super::containers::drop_commented_copies;
 use super::legacy_object::{LEGACY_TEXT, is_legacy_text, name_legacy_slots};
-use super::ops::appearance_from_art_style;
+use super::ops::{appearance_from_art_style, same_fitted_place};
 use super::placed_pdf::{PaintsUsed, PlacedInk, PlacedParts};
 use super::profile::IntoProfile;
 use super::types::{APPEARANCE_LEFT_OUT, FLIP, GState, Kind, LayerMark, MAX_DEPTH, STYLES_UNREAD, TypeLeftPlain, default_black, settle_black};
@@ -13,10 +13,12 @@ use super::{
 use crate::import::ai::obj::ReadAs;
 use crate::import::ai::type_paint::NewNames;
 use crate::import::ai::{EVEN_ALONG_CURVES_KEY, NameEncoding, StepRoom, for_copies};
+use vectorcraft_color::GradientKind;
 use vectorcraft_doc::graph::{MAX_GRAPH_CATEGORIES, MAX_GRAPH_CSV, MAX_GRAPH_SERIES, drop_blank_data, value_csv};
 use vectorcraft_doc::separated::MAX_NAME;
 use vectorcraft_doc::{
-    AppearanceItem, Arrowhead, DataSet, DataValue, GraphicStyle, Guide, ImageBlob, PatternDef, Symbol, TextWrap, Variable, VariableKind, Variables,
+    Appearance, AppearanceItem, Arrowhead, DataSet, DataValue, GraphicStyle, Guide, ImageBlob, PatternDef, Symbol, TextWrap, Variable, VariableKind,
+    Variables,
 };
 
 /// The note when a variable binding names a group whose type masks went out of it, all of them or all but the first.
@@ -3206,7 +3208,8 @@ fn link_styles(nodes: &mut [Arc<Node>], links: &HashMap<NodeId, u32>, styles: &[
             }
             // A panel style's gradients name no swatch. One fitted to the object does, and has the
             // style's stops all the same.
-            if g.transparency_matches(n) && g.appearance_on(n).is_style_of(&appearance) {
+            let style = g.appearance_on(n);
+            if g.transparency_matches(n) && (style.is_style_of(&appearance) || fit_style_gradients(n, &style, &mut appearance)) {
                 let n = Arc::make_mut(n);
                 n.appearance = appearance.into();
                 n.extras_mut().graphic_style = Some(*id);
@@ -3222,6 +3225,47 @@ fn link_styles(nodes: &mut [Arc<Node>], links: &HashMap<NodeId, u32>, styles: &[
         {
             link_styles(c, links, styles, depth + 1);
         }
+    }
+}
+
+/// A linked path may carry the fitted panel gradient as a placed gradient in its drawn look.
+/// Restore the fit only when placing the style on this path gives the same gradient and appearance.
+fn fit_style_gradients(n: &Node, style: &Appearance, appearance: &mut Appearance) -> bool {
+    if !matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) || !style.has_unplaced_gradient() {
+        return false;
+    }
+    let Some(bounds) = n.geometric_bounds() else { return false };
+    let mut placed = style.clone();
+    let mut fitted = appearance.clone();
+    for (expected, actual) in placed.items.iter_mut().zip(&mut fitted.items) {
+        let bounds = match expected {
+            AppearanceItem::Stroke(stroke) => stroke.paint_bounds(bounds),
+            AppearanceItem::Fill(_) => bounds,
+        };
+        if let (Paint::Gradient(expected), Paint::Gradient(actual)) = (expected.paint_mut(), actual.paint_mut())
+            && !expected.is_placed()
+            && matches!(expected.gradient.kind, GradientKind::Linear | GradientKind::Radial)
+            && actual.is_placed()
+        {
+            expected.pin(bounds);
+            if !same_fitted_place(expected, actual) {
+                return false;
+            }
+            expected.geom = actual.geom;
+            if expected.swatch.is_none() {
+                expected.swatch.clone_from(&actual.swatch);
+            }
+            let angle = expected.angle;
+            expected.angle = actual.angle;
+            actual.geom = None;
+            actual.angle = angle;
+        }
+    }
+    if placed.is_style_of(appearance) && style.is_style_of(&fitted) {
+        *appearance = fitted;
+        true
+    } else {
+        false
     }
 }
 
@@ -3928,6 +3972,34 @@ fn read_variable_sets(sets: &Obj) -> VariableRead {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_large_linked_gradient_keeps_a_placement_beyond_file_rounding() {
+        use super::*;
+        use craft_geom::{Vec2, shapes};
+        use vectorcraft_color::{Gradient, GradientPaint};
+
+        let bounds = Rect::new(0.0, 0.0, 100_000.0, 100.0);
+        let gradient = Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())));
+        let style = Appearance::basic(gradient, Paint::None, 0.0);
+        let n = Node::path(NodeId(1), shapes::rectangle(bounds), style.clone());
+        let placed = |shift| {
+            let mut appearance = style.clone();
+            appearance.pin_gradients(bounds);
+            let Paint::Gradient(g) = appearance.items[0].paint_mut() else { panic!("a gradient fill") };
+            let geom = g.geom.as_mut().unwrap();
+            geom.start += Vec2::new(shift, 0.0);
+            geom.end += Vec2::new(shift, 0.0);
+            appearance
+        };
+
+        let mut exact = placed(0.0002);
+        assert!(fit_style_gradients(&n, &style, &mut exact));
+        assert_eq!(exact, style);
+        let mut offset = placed(5.0);
+        assert!(!fit_style_gradients(&n, &style, &mut offset));
+        assert_eq!(offset, placed(5.0));
+    }
+
     use super::*;
     use std::rc::Rc;
 

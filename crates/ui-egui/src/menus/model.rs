@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 
 use super::labels::holds_plugin_commands;
 use super::state::why_off_with_graph_selection;
-use super::{Listed, PLACEHOLDER, TODO, display_label, menu_tree_named, plugin_revision, shown_label, shown_state_with, why_off};
+use super::{Listed, PLACEHOLDER, TODO, display_label, menu_tree_named, plugin_revision, recorded, shown_label, shown_state_with, why_off};
 use crate::i18n::LangExt as _;
 use crate::icons::ToolIcons;
 use crate::{UiState, VectorcraftApp};
@@ -76,6 +76,11 @@ pub(crate) struct Menus {
     pub(crate) shortcut_refreshes: u64,
     /// The rows `bar` was built from, kept while what the tree lists stays the same.
     tree: Option<KeptTree>,
+    /// What the rows of Edit › Recorded Operations in `bar` were made from ([`recorded`]).
+    recorded: Option<recorded::Key>,
+    /// How many times [`place_recorded`] made the rows of Edit › Recorded Operations.
+    #[cfg(test)]
+    pub(crate) recorded_builds: u64,
     /// The menus as built, before a layout.
     pub(crate) bar: MenuBar,
     /// `bar` laid out for the shell's target: what the in-window bar shows.
@@ -202,6 +207,8 @@ fn rows_key(app: &VectorcraftApp, input: Option<u64>) -> u64 {
     app.ui.align_to.hash(&mut h);
     crate::panels::actions::menu::key(app).hash(&mut h);
     crate::panels::script_console::key(app).hash(&mut h);
+    // Edit › Replay and Recorded Operations follow Action Studio's list and its panel's selection.
+    crate::panels::action_studio::menu_key(app).hash(&mut h);
     h.finish()
 }
 
@@ -369,12 +376,15 @@ fn patch_bar(app: &mut VectorcraftApp, patches: Vec<(usize, Item)>) -> bool {
     let mut patches = patches.into_iter().peekable();
     let mut replaced: Vec<(Item, Item)> = Vec::new();
     let mut at = 0;
+    // The places are those of the tree's rows, which Edit › Recorded Operations's list is not among.
+    let recorded = recorded::place_in_bar(&mut app.menus.bar, Vec::new());
     each_item_mut(&mut app.menus.bar, &mut |item| {
         if let Some((_, new)) = patches.next_if(|(place, _)| *place == at) {
             replaced.push((std::mem::replace(item, new.clone()), new));
         }
         at += 1;
     });
+    recorded::place_in_bar(&mut app.menus.bar, recorded);
     let laid = app.menus.laid.items();
     if !replaced.iter().all(|(old, _)| laid.contains(&old)) {
         return false;
@@ -387,6 +397,25 @@ fn patch_bar(app: &mut VectorcraftApp, patches: Vec<(usize, Item)>) -> bool {
         });
     });
     true
+}
+
+/// Puts the active document's list in Edit › Recorded Operations of `app.menus.bar` when the bar was built without it
+/// (`built`) or the list changed, and in `app.menus.laid` too when `laid` says that it is not laid out again after this.
+fn place_recorded(app: &mut VectorcraftApp, built: bool, laid: bool) {
+    let key = recorded::key(app);
+    if !built && app.menus.recorded == Some(key) {
+        return;
+    }
+    let rows = recorded::rows(app);
+    if laid {
+        app.menus.laid.edit(|bar| drop(recorded::place_in_bar(bar, rows.clone())));
+    }
+    recorded::place_in_bar(&mut app.menus.bar, rows);
+    app.menus.recorded = Some(key);
+    #[cfg(test)]
+    {
+        app.menus.recorded_builds += 1;
+    }
 }
 
 /// Identifies a pass across egui contexts and viewports: by the pass number [`MenuInputPass`] recorded and the input
@@ -889,7 +918,9 @@ fn rebuild(app: &mut VectorcraftApp, target: Target) -> bool {
         }
         Bar::Kept(patches) => (false, patch_bar(app, patches)),
     };
-    if !laid || app.menus.target != Some(target) {
+    let laid = laid && app.menus.target == Some(target);
+    place_recorded(app, tree_built, laid);
+    if !laid {
         lay_out(app, target);
     }
     if *app.menus.states != states {
@@ -1661,8 +1692,18 @@ mod tests {
             ("prefs.set", json!({"key": "showEastAsianOptions", "value": true})),
             ("prefs.set", json!({"key": "showEastAsianOptions", "value": false})),
             ("select.none", json!({})),
+            // The rows of Edit › Recorded Operations and the name in Edit › Replay.
+            ("actionStudio.setRecording", json!({"paused": false})),
+            ("ui.actionStudio.replay", json!({})),
+            ("actionStudio.clear", json!({})),
         ];
         runs.extend(commands.map(|command| vec![command]));
+        runs.push(vec![
+            ("actionStudio.setRecording", json!({"paused": false})),
+            new,
+            ("ui.actionStudio.toggleRecording", json!({})),
+            runs[0][1].clone(),
+        ]);
         let (states, trees) = (app.menus.rebuilds, app.menus.tree_builds);
         let mut ran: std::collections::BTreeMap<&str, u32> = runs.iter().flatten().map(|(id, _)| (*id, 0)).collect();
         let mut seed = 0x2545_f491_u64;
@@ -1682,6 +1723,33 @@ mod tests {
         assert!(never.is_empty(), "these commands never ran: {never:?}");
         let (states, trees) = (app.menus.rebuilds - states, app.menus.tree_builds - trees);
         assert!(trees > 0 && trees < states / 2, "{trees} tree builds in {states} state runs");
+    }
+
+    /// A recorded command puts its row in Edit › Recorded Operations without building or laying out the tree again, and
+    /// frames and commands that leave the list as it is do not make the rows again.
+    #[test]
+    fn a_recorded_command_changes_its_submenu_alone() {
+        if !crate::testing::in_own_process("menus::model::tests::a_recorded_command_changes_its_submenu_alone") {
+            return;
+        }
+        let (mut app, ctx) = settled_app();
+        app.run("actionStudio.setRecording", json!({"paused": false})).unwrap();
+        refresh(&mut app, &ctx);
+        let counts = |app: &VectorcraftApp| (app.menus.tree_builds, app.menus.layouts, app.menus.recorded_builds);
+        let (trees, layouts, lists) = counts(&app);
+        app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+        refresh(&mut app, &ctx);
+        assert_eq!(counts(&app), (trees, layouts, lists + 1));
+        let row = crate::panels::action_studio::PLAY_ENTRY;
+        assert_eq!(labels(&app, row), [Some("Rectangle".to_string()), Some("Rectangle".to_string())]);
+
+        refresh(&mut app, &ctx);
+        app.run("select.none", json!({})).unwrap();
+        refresh(&mut app, &ctx);
+        app.run("edit.undo", json!({})).unwrap();
+        refresh(&mut app, &ctx);
+        assert_eq!(counts(&app).2, lists + 1, "the list is the same");
+        assert_as_built_anew(&mut app, "a recorded command");
     }
 
     /// The items of the panel rows that show a chord from the window's keymap.

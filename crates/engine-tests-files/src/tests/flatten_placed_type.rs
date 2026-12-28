@@ -121,6 +121,44 @@ fn assert_looks_like(s: &Session, before: &[u8], case: &str) {
 }
 
 #[test]
+fn flattening_placed_effects_uses_the_files_composite_font() {
+    let _g = settings_lock();
+    let dir = Folder::new("flatten-placed-composite-font");
+    let family = vectorcraft_text::FALLBACK_FAMILY;
+    let font = |size| json!({"name": "Source Mix", "parts": {"kanji": {"font": family}, "roman": {"font": family, "size": size}}});
+    let mut draft = session();
+    draft.execute("type.compositeFonts.set", &json!({"fonts": [font(160)]})).unwrap();
+    draft.execute("text.create", &json!({"x": 20, "y": 90, "text": "Waffle", "size": 24, "font": "Source Mix"})).unwrap();
+    let live = dir.file("composite-live.vectorcraft");
+    let outlined = dir.file("composite-outlined.vectorcraft");
+    write(&live, &vectorcraft_format::save_file(doc(&draft)));
+    draft.execute("type.createOutlines", &json!({})).unwrap();
+    write(&outlined, &vectorcraft_format::save_file(doc(&draft)));
+
+    for (transform, envelope) in [(false, false), (true, false), (false, true), (true, true)] {
+        let flattened = |source| {
+            let mut s = session();
+            s.execute("type.compositeFonts.set", &json!({"fonts": [font(80)]})).unwrap();
+            place(&mut s, source);
+            if transform {
+                s.execute("effect.apply", &json!({"effect": "distort.transform", "params": {"rotate": 15, "moveH": 6}})).unwrap();
+            }
+            if envelope {
+                s.execute("object.envelope.makeWithWarp", &json!({"style": "arc", "bend": 25})).unwrap();
+            }
+            s.execute("object.setProps", &json!({"opacity": 60})).unwrap();
+            let result = s.execute(FLATTEN, &json!({"textToOutlines": true})).unwrap();
+            assert!(result["vector"].as_u64().is_some_and(|count| count > 0), "{result}");
+            assert_eq!(tally(doc(&s)).placed, 0, "the linked file was flattened");
+            picture(&s)
+        };
+        let expected = flattened(outlined.as_str());
+        assert!(expected.as_chunks::<4>().0.iter().any(|px| px[..3] != [255; 3]));
+        assert!(flattened(live.as_str()) == expected, "Transform {transform}, envelope {envelope}");
+    }
+}
+
+#[test]
 fn flattening_outlines_the_type_of_a_linked_file_without_transparency() {
     let _g = settings_lock();
     let dir = Folder::new("flatten-type");
