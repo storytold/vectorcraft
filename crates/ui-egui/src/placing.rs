@@ -481,22 +481,28 @@ pub(crate) fn read_to_ask(app: &VectorcraftApp, path: &str) -> Result<(Arc<Vec<u
     Ok((fileio::share_file(bytes), ReadOrigin { stamp, real }))
 }
 
-/// The drawing at `path`, opened to stay on disk while its import options are asked for, and what the file was
-/// then. `None` for one that is read whole ([`fileio::MAX_HELD_DRAWING`]), and for one that can't be
-/// opened, which the read of the whole file reports.
+/// The most bytes of a file that the import options asked for hold in memory when its reader takes parts of
+/// it: a larger one stays on disk.
+pub(crate) const MAX_HELD: u64 = if cfg!(test) { 64 << 10 } else { fileio::MAX_HELD_DRAWING };
+
+/// The file that the `path` of `file.place`'s params `p` names, opened to stay on disk while its import options
+/// are asked for: its path, the file and what it was then. `takes` tells from its path and first bytes whether
+/// the options are for it. `None` for one of at most [`MAX_HELD`] bytes, for one that an importer plug-in named
+/// in `p` reads, and for one that can't be opened, which the read of the whole file reports.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn drawing_on_disk(app: &VectorcraftApp, path: &str) -> Option<(Held, ReadOrigin)> {
+pub(crate) fn on_disk_to_ask(app: &VectorcraftApp, p: &Value, takes: impl Fn(&str, &[u8]) -> bool) -> Option<(String, Held, ReadOrigin)> {
+    let path = p.get("path").and_then(Value::as_str).filter(|_| p.get("importer").is_none_or(Value::is_null))?;
     let open = app.services.open_source.as_ref()?;
     let stamp = SourceFile::stamp_of(path);
-    let file = open(path).ok().filter(|file| crate::dialogs::dxf_import::stays_on_disk(path, file))?;
+    let file = open(path).ok().filter(|file| file.len() > MAX_HELD && takes(path, file.head()))?;
     let real = vectorcraft_plugins::registry::opened_path(file.file(), std::path::Path::new(path)).ok();
     check_read_opened(real.as_deref()).ok()?;
-    Some((Held::OnDisk(Arc::new(file)), ReadOrigin { stamp, real }))
+    Some((path.to_string(), Held::OnDisk(Arc::new(file)), ReadOrigin { stamp, real }))
 }
 
 /// `None`: the browser hands over whole files.
 #[cfg(target_arch = "wasm32")]
-pub(crate) fn drawing_on_disk(_: &VectorcraftApp, _: &str) -> Option<(Held, ReadOrigin)> {
+pub(crate) fn on_disk_to_ask(_: &VectorcraftApp, _: &Value, _: impl Fn(&str, &[u8]) -> bool) -> Option<(String, Held, ReadOrigin)> {
     None
 }
 

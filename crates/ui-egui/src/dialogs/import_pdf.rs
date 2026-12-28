@@ -866,10 +866,20 @@ fn is_pdf_place_extension(ext: &str) -> bool {
     matches!(ext, "pdf" | "ai" | "ait")
 }
 
+/// Returns the page count of an unencrypted PDF on disk when its page tree can be read.
+fn place_page_count(app: &VectorcraftApp, p: &Value) -> Option<usize> {
+    p.get("path").and_then(Value::as_str).filter(|path| is_pdf_place_extension(&fileio::extension(path)))?;
+    let (_, file, _) = crate::placing::on_disk_to_ask(app, p, |_, head| head.starts_with(b"%PDF-"))?;
+    let source = file.source();
+    let pages = vectorcraft_pdf::page_count(source).ok()?;
+    source.finish().ok()?;
+    pages
+}
+
 /// `file.place` with params `p` asks first (true) when they name a PDF (`.pdf`, `.ai`, `.ait`)
 /// with several pages or a password and no `page`.
 pub fn offer_place(app: &mut VectorcraftApp, p: &Value) -> bool {
-    if p.get("page").is_some() {
+    if p.get("page").is_some() || place_page_count(app, p) == Some(1) {
         return false;
     }
     let Some(PlaceSource { name, bytes, path, origin }) = place_source(app, p, is_pdf_place_extension) else { return false };
@@ -889,6 +899,9 @@ fn gives_password(p: &Value) -> bool {
 pub fn offer_place_password(app: &mut VectorcraftApp, p: &Value) -> bool {
     // A `page` that isn't a page number is left for `file.place` to refuse.
     if gives_password(p) || p.get("page").is_some_and(|v| v.as_u64().is_none_or(|n| n == 0)) {
+        return false;
+    }
+    if place_page_count(app, p).is_some() {
         return false;
     }
     let Some(PlaceSource { name, bytes, path, origin }) = place_source(app, p, is_pdf_place_extension) else { return false };

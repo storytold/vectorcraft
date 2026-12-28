@@ -5,7 +5,6 @@ use super::{
 };
 
 pub use vectorcraft_engine_base::{DOC_EXTS, DOCX_EXTS, FormatOption, RTF_EXTS, TEXT_EXTS, extension};
-use vectorcraft_import::load::raster_image_from;
 use vectorcraft_text_import as text_import;
 
 use super::reader::Reader;
@@ -450,7 +449,7 @@ pub const FORMATS: &[Format] = &[
         write: true,
         raster: true,
         options: &[ARTBOARD, ARTBOARDS, RANGE, USE_ARTBOARDS, RECT, PPI, SCALE, WIDTH, HEIGHT, BACKGROUND, ANTI_ALIAS, INTERLACED, EMBED_ICC],
-        reader: Reader::Source(super::load::read_image_file),
+        reader: Reader::Image(load::read_image),
     },
     Format {
         id: "jpg",
@@ -479,7 +478,7 @@ pub const FORMATS: &[Format] = &[
             EMBED_ICC,
             IMAGE_MAP,
         ],
-        reader: Reader::Source(super::load::read_image_file),
+        reader: Reader::Image(load::read_image),
     },
     Format {
         id: "gif",
@@ -490,7 +489,7 @@ pub const FORMATS: &[Format] = &[
         write: true,
         raster: true,
         options: PALETTE_OPTIONS,
-        reader: Reader::Source(super::load::read_image_file),
+        reader: Reader::Image(load::read_image),
     },
     Format {
         id: "webp",
@@ -516,7 +515,7 @@ pub const FORMATS: &[Format] = &[
             WEBP_QUALITY,
             EMBED_ICC,
         ],
-        reader: Reader::Source(super::load::read_image_file),
+        reader: Reader::Image(load::read_image),
     },
     Format {
         id: "tiff",
@@ -527,7 +526,7 @@ pub const FORMATS: &[Format] = &[
         write: true,
         raster: true,
         options: TIFF_OPTIONS,
-        reader: Reader::Source(super::tiffread::read),
+        reader: Reader::Image(super::tiffread::read),
     },
     Format {
         id: "bmp",
@@ -538,7 +537,7 @@ pub const FORMATS: &[Format] = &[
         write: true,
         raster: true,
         options: BMP_OPTIONS,
-        reader: Reader::Source(in_order::read),
+        reader: Reader::Image(in_order::read),
     },
     Format {
         id: "template",
@@ -638,7 +637,7 @@ pub const FORMATS: &[Format] = &[
         write: true,
         raster: true,
         options: TGA_OPTIONS,
-        reader: Reader::Source(in_order::read),
+        reader: Reader::Image(in_order::read),
     },
     Format {
         id: "psd",
@@ -660,15 +659,15 @@ pub const FORMATS: &[Format] = &[
     // PostScript programs, read as EPS files are; Print to PostScript writes them, exports don't.
     reader("ps", "PostScript", &["ps"], "application/postscript", false, Reader::Source(eps::read)),
     // ZSoft PCX images, read by `pcxread` and stored as PNG; exports don't write them.
-    reader("pcx", "PCX", &["pcx"], "image/x-pcx", true, Reader::Source(in_order::read)),
+    reader("pcx", "PCX", &["pcx"], "image/x-pcx", true, Reader::Image(in_order::read)),
     // Pixar picture files, read by `pxrread` and stored as PNG; exports don't write them.
-    reader("pxr", "Pixar", &["pxr"], "image/x-pixar", true, Reader::Source(in_order::read)),
+    reader("pxr", "Pixar", &["pxr"], "image/x-pixar", true, Reader::Image(in_order::read)),
     // JP2 and raw codestreams are decoded to PNG; JPX composition is not supported.
-    reader("jpeg2000", "JPEG 2000", &["jpf", "jpx", "jp2", "j2k", "j2c", "jpc"], "image/jp2", true, Reader::Image(raster_image_from)),
+    reader("jpeg2000", "JPEG 2000", &["jpf", "jpx", "jp2", "j2k", "j2c", "jpc"], "image/jp2", true, Reader::Image(load::read_image)),
     // HEVC-coded HEIF still images, decoded to PNG; image sequences are not read.
-    reader("heif", "HEIC/HEIF", &["heic", "heif"], "image/heic", true, Reader::Image(raster_image_from)),
+    reader("heif", "HEIC/HEIF", &["heic", "heif"], "image/heic", true, Reader::Image(load::read_image)),
     // AV1-coded AVIF still images, decoded to PNG; an image sequence opens as its still image.
-    reader("avif", "AVIF", &["avif"], "image/avif", true, Reader::Image(raster_image_from)),
+    reader("avif", "AVIF", &["avif"], "image/avif", true, Reader::Image(load::read_image)),
     // jxl-oxide reads a JPEG XL file's first frame, which is stored as PNG; exports write lossless files.
     Format {
         id: "jxl",
@@ -679,7 +678,7 @@ pub const FORMATS: &[Format] = &[
         write: true,
         raster: true,
         options: &[ARTBOARD, ARTBOARDS, RANGE, USE_ARTBOARDS, RECT, PPI, SCALE, WIDTH, HEIGHT, BACKGROUND, ANTI_ALIAS],
-        reader: Reader::Image(raster_image_from),
+        reader: Reader::Image(load::read_image),
     },
     // `.cdr` drawings of versions 1 to 27 (`WL` files, RIFF files from version 3, and the ZIP packages of 14 on), read by
     // `craft-cdr`; a `.cdt` template opens as a new untitled document. Exports don't write
@@ -717,7 +716,7 @@ pub const FORMATS: &[Format] = &[
     reader("cgm", "CGM", &["cgm"], "image/cgm", false, Reader::Source(metafile::read_cgm)),
     // Layered raster `.pcraft` documents, read by `pcraftread` as one image: the full-size
     // composite, the layers combined, or the preview with a note. Exports don't write them.
-    reader("pcraft", "PCRAFT", &["pcraft"], "application/x-pcraft", true, Reader::Source(bundles::read_pcraft)),
+    reader("pcraft", "PCRAFT", &["pcraft"], "application/x-pcraft", true, Reader::Image(bundles::read_pcraft)),
     // FreeHand templates share the drawing format. Never written.
     reader(
         "freehand",

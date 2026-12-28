@@ -10,7 +10,9 @@ use craft_geom::{Affine, Rect};
 use vectorcraft_color::swatch::Swatch;
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::separated::PlateFile;
+use vectorcraft_doc::source::Source;
 use vectorcraft_doc::{Document, ImageBlob, Node, NodeKind};
+use vectorcraft_eps::{EpsFile, ReadError};
 
 use super::super::fileio::{self, RasterImage};
 use super::super::{EngineError, Result};
@@ -37,6 +39,19 @@ pub(crate) struct DcsArt {
 /// Is `bytes` a DCS file (an EPS file naming its plates)?
 pub(crate) fn is_dcs(bytes: &[u8]) -> bool {
     vectorcraft_eps::dcs::read(bytes).is_some()
+}
+
+/// [`is_dcs`] of `file`: of a file on disk, its headers are read. An error when they can't be.
+pub(super) fn file_is_dcs(file: Source<'_>) -> Result<bool> {
+    let Source::File(_) = file else { return Ok(is_dcs(file.head())) };
+    if !vectorcraft_pdf::is_postscript(file.head()) {
+        return Ok(false);
+    }
+    match EpsFile::open(file) {
+        Ok(eps) => Ok(eps.is_dcs()?),
+        Err(ReadError::Source(e)) => Err(e.into()),
+        Err(ReadError::File(_)) => Ok(false),
+    }
 }
 
 /// The most bytes read from the start of a file to look at its DCS header.

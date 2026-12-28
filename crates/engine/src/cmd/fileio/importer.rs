@@ -11,8 +11,8 @@
 //!
 //! The importer is given the file's bytes, at most [`import::MAX_INPUT_BYTES`] of them: a file
 //! named by `path` that only an importer can read is read no further than that. An importer whose
-//! manifest sets `readsParts` reads the ranges it needs of a file that `document.open` leaves on disk,
-//! of any size ([`takes_parts`]). Its objects become
+//! manifest sets `readsParts` reads the ranges it needs of a file that `document.open` or `file.place`
+//! leaves on disk, of any size ([`takes_parts`], [`place_in_parts`]). Its objects become
 //! a new document whose artboard is their bounds (or, to place, the art of one group), and nothing
 //! opens or is placed when the importer fails, declines, is cancelled or returns objects that don't
 //! pass the checks a filter's output does.
@@ -28,6 +28,7 @@ use vectorcraft_doc::{CharStyle, Document, ImageObject, LAYER_COLORS, LayerColor
 use vectorcraft_plugins::import::{ImportObject, Mode};
 use vectorcraft_plugins::{Manifest, Plugin, export, import, objects};
 
+use super::super::place::PlacedFile;
 use super::super::{Result, bad, bool_or, str_param};
 use super::load::{Loaded, Source, detect, file_name};
 use super::reader::Source as FileSource;
@@ -261,45 +262,74 @@ fn read_path_for(path: &str, _: &Value, _: Mode, _: &str) -> Result<Vec<u8>> {
     super::read_file(path)
 }
 
-/// The file that `path` of `file.place`'s params `p` names, left on disk because its reader takes parts of it
-/// ([`super::opens_in_parts`]): a DXF or DWG drawing, an HP-GL plot or a metafile of more than
-/// [`MAX_HELD_DRAWING`] bytes ([`stays_on_disk`]), or a VectorCraft document placed as an editable copy (`link` false). `None` for any other file, which [`place_bytes`]
-/// reads: a placed document that stays linked holds its whole file, an importer that `importer` names is
-/// handed it, and a file with the name of a text file is placed as text.
-pub(crate) fn place_in_parts(p: &Value, cmd: &str) -> Result<Option<OpenFile>> {
-    use crate::cmd::place::{document::is_native, opens_as_text};
+/// The file that `path` of `file.place`'s params `p` names, left on disk for its reader to take parts of it.
+///
+/// A file of more than [`MAX_HELD_DRAWING`] bytes is left there when File › Open leaves it there
+/// ([`super::file_opens_in_parts`]), whatever its format, or when the importer that places it sets
+/// `readsParts` ([`for_place_in_parts`]). A VectorCraft document placed as an editable copy (`link` false)
+/// is left there at any size.
+///
+/// `None` for any other file, which [`place_bytes`] reads. That includes a linked document
+/// ([`crate::cmd::place::placed_as_link`], which `link_pdf` is for): it holds its whole file.
+pub(crate) fn place_in_parts(p: &Value, cmd: &str, link_pdf: bool) -> Result<Option<OpenFile>> {
+    use crate::cmd::place::placed_as_link;
     let Some(path) = str_param(p, "path") else { return Ok(None) };
     let copy = !bool_or(p, "link", true);
-    // Only a large drawing is left on disk whatever `link` says.
+    // Only a large file is left on disk whatever `link` says.
     if !copy && super::file_stamp(path).is_none_or(|(size, _)| size <= MAX_HELD_DRAWING) {
         return Ok(None);
     }
-    if named(p, cmd)?.is_some() {
+    let by_importer = named(p, cmd)?.is_some();
+    // Placing the file reports what is wrong with the importer.
+    if by_importer && !named_for_place(path, p, cmd).is_ok_and(|plugin| plugin.is_some_and(|plugin| plugin.manifest().reads_parts)) {
         return Ok(None);
     }
-    // The name alone doesn't tell a native file from a zipped `.cdr` drawing, whose directory is at its end.
-    let takes = |file: &OpenFile| {
-        let head = file.head();
-        let format = super::load::read_in_parts(path, head).filter(|_| !opens_as_text(path, head));
-        format.is_some_and(|format| if stays_on_disk(format.id) { file.len() > MAX_HELD_DRAWING } else { copy && is_native(path, head) })
+    let Some(file) = super::access::open_document_file(path)? else { return Ok(None) };
+    let (head, large) = (file.head(), file.len() > MAX_HELD_DRAWING);
+    // `file.place` holds all of a linked document, so one without the room for it isn't queued or described.
+    if !by_importer && placed_as_link(path, head, p, cmd, true) {
+        crate::cmd::place::document::check_size(&file_name(path), file.len(), cmd)?;
+    }
+    let on_disk = if by_importer {
+        large
+    } else if large {
+        !placed_as_link(path, head, p, cmd, link_pdf) && (for_place_in_parts(path, head, file.len()).is_some() || page_opens_in_parts(path, &file)?)
+    } else {
+        copy && copies_in_parts(path, head)
     };
-    Ok(super::reader::in_parts(path, &Value::Null)?.filter(takes))
+    Ok(on_disk.then_some(file))
 }
 
-/// The most bytes of a DXF or DWG drawing that Place, and the import options that Open and Place ask for, hold
-/// in memory (64 MiB), and of an HP-GL plot or a metafile that Place holds: a larger one stays on disk,
-/// where its reader takes it in parts.
+/// Whether File › Open of one page of `file`, named `name`, or of the whole file when it has no pages to
+/// choose from, leaves it on disk ([`super::file_opens_in_parts`]).
+fn page_opens_in_parts(name: &str, file: &OpenFile) -> Result<bool> {
+    Ok(super::file_opens_in_parts(name, file, &Value::Null)? || super::file_opens_in_parts(name, file, &serde_json::json!({"page": 1}))?)
+}
+
+/// Whether the file `name`, which starts with `head`, is a VectorCraft document whose reader takes parts of
+/// it. The name alone doesn't tell one from a zipped `.cdr` drawing, whose directory is at its end.
+fn copies_in_parts(name: &str, head: &[u8]) -> bool {
+    use crate::cmd::place::{document::is_native, opens_as_text};
+    super::load::read_in_parts(name, head).is_some() && is_native(name, head) && !opens_as_text(name, head)
+}
+
+/// The importer that places the file `name` of `len` bytes, which starts with `head`, when none is named, when
+/// it reads its file in parts (its manifest's `readsParts`) and `head` shows that no built-in format reads
+/// the file ([`undecided`]).
+pub(crate) fn for_place_in_parts(name: &str, head: &[u8], len: u64) -> Option<Arc<Plugin>> {
+    if undecided(name, head, len) || built_in(detect(name, head), head) || crate::cmd::place::opens_as_text(name, head) {
+        return None;
+    }
+    for_place(name).filter(|plugin| plugin.manifest().reads_parts)
+}
+
+/// The most bytes of a file that Place, and the import options that Open and Place ask for, hold in memory
+/// (64 MiB) when its reader takes parts of it: a larger one stays on disk.
 pub const MAX_HELD_DRAWING: u64 = if cfg!(test) { 64 << 10 } else { 64 << 20 };
 
 /// Whether `format` is the id of a DXF or DWG drawing's format.
 pub(crate) fn is_drawing(format: &str) -> bool {
     format == "dxf" || super::reads_as_dwg(format)
-}
-
-/// Whether Place leaves a file of more than [`MAX_HELD_DRAWING`] bytes of the format with the id `format`
-/// on disk: a drawing, an HP-GL plot, or an EMF, WMF, PICT or CGM picture.
-fn stays_on_disk(format: &str) -> bool {
-    is_drawing(format) || matches!(format, "hpgl" | "emf" | "wmf" | "pict" | "cgm")
 }
 
 /// The bytes of the file `path` of `file.place`'s params `p` names, as [`place_source`] reads them for
@@ -391,12 +421,12 @@ fn read(name: &str, file: FileSource<'_>, path: Option<&str>, plugin: &Plugin, p
     Ok((format, doc, ids, artboards, warnings))
 }
 
-/// The file `name` holding `bytes` read by importer `plugin` to place it, with `file.place`'s params
+/// The file `src` read by importer `plugin` to place it, with `file.place`'s params
 /// `p` (errors of command `cmd`) → the importer's format, the document holding its objects in its
 /// layers, and its warnings; artboards the importer returned are left out. Importer `plugin`'s
 /// manifest must set `place`.
-pub(crate) fn read_for_place(src: &PlaceSource<'_>, plugin: &Plugin, p: &Value, cmd: &str) -> Result<(&'static Format, Document, Vec<String>)> {
-    let (format, mut doc, _, _, mut warnings) = read(src.name, FileSource::Shared(&src.bytes), src.path, plugin, p, cmd, Mode::Place)?;
+pub(in crate::cmd) fn read_for_place(src: PlacedFile<'_>, plugin: &Plugin, p: &Value, cmd: &str) -> Result<(&'static Format, Document, Vec<String>)> {
+    let (format, mut doc, _, _, mut warnings) = read(src.name, src.file, src.path, plugin, p, cmd, Mode::Place)?;
     let base = crate::cmd::links::LinkBase::file(src.path);
     let links = crate::cmd::links::resolve(&mut doc, base, false, false);
     vectorcraft_doc::cancel::check()?;

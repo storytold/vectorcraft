@@ -60,6 +60,34 @@ fn excerpt_of(bytes: &[u8], pages: &[usize]) -> Option<Vec<u8>> {
     })
 }
 
+/// Counts the pages of a PDF on disk without holding the file whole.
+fn count_of(bytes: &[u8]) -> Option<usize> {
+    on_disk(bytes, |file| {
+        let source = Source::File(file);
+        let count = page_count(source).unwrap();
+        source.finish().unwrap();
+        assert!(!file.is_held_whole());
+        count
+    })
+}
+
+#[test]
+fn the_pages_of_a_small_pdf_with_a_cross_reference_table_are_counted() {
+    let bytes = pdf_with(&[PdfPage::new(9.0, 9.0, ""), PdfPage::new(9.0, 9.0, "")], &[], None);
+    assert!((bytes.len() as u64) < MIN_FILE);
+    assert_eq!(count_of(&bytes), Some(2));
+}
+
+#[test]
+fn counting_pages_skips_a_damaged_object_outside_the_page_tree() {
+    let mut bytes = two_pages();
+    let table = Table::read(Source::Borrowed(&bytes), MAX_ENTRIES).unwrap();
+    let Place::At { offset, .. } = table.places[&(first_extra(2) as u32)] else { panic!("the image has no offset") };
+    bytes[offset as usize] = b'x';
+    assert_eq!(count_of(&bytes), Some(2));
+    assert_eq!(excerpt_of(&bytes, &[0]), None);
+}
+
 /// `page` of the PDF `bytes` as a document, with the notes of its import.
 fn imported(bytes: &[u8], page: usize) -> (serde_json::Value, Vec<String>) {
     let report = import_with_report(bytes, &ImportOptions { pages: Some(vec![page]), ..Default::default() }).unwrap();
@@ -317,6 +345,7 @@ fn compressed(parms: &str, encode_xref: impl FnOnce(&[u8]) -> Vec<u8>) -> Vec<u8
 fn pages_in_an_object_stream_are_read() {
     let mut file = compressed(PNG_XREF, deflated);
     file[..8].copy_from_slice(b"%PDF-1.7");
+    assert_eq!(count_of(&file), Some(2));
     let part = excerpt_of(&file, &[1]).unwrap();
     assert_eq!(&part[..8], b"%PDF-1.7");
     assert!(holds(&part, "bbbb") && !holds(&part, "aaaa"));
@@ -334,6 +363,7 @@ fn a_compressed_entry_at_another_objects_index_has_no_excerpt() {
         deflated(&rows)
     });
     assert_eq!(excerpt_of(&file, &[0]), None);
+    assert_eq!(count_of(&file), None);
 }
 
 /// An explicit cross-reference index still needs a valid size that covers its rows.
@@ -418,12 +448,14 @@ fn a_file_without_an_excerpt_is_read_whole() {
     assert_eq!(excerpt_of(&damaged, &[0]), None, "a length that is wrong");
     let locked = pdf_with(&[page(first), page(first + 1)], &[&extra[0], &extra[0]], Some("pw"));
     assert_eq!(excerpt_of(&locked, &[0]), None, "encrypted");
+    assert_eq!(count_of(&locked), None, "encrypted");
     // A `Pages` of another generation refers to nothing, and the reader then takes the pages in file order.
     let mut astray = file.clone();
     let pages = b"/Pages 2 0 R";
     let at = astray.windows(pages.len()).position(|w| w == pages).unwrap();
     astray[at + pages.len() - 3] = b'1';
     assert_eq!(excerpt_of(&astray, &[0]), None, "a catalog that refers to no page tree");
+    assert_eq!(count_of(&astray), None, "a catalog that refers to no page tree");
     let small = pdf_with(&[PdfPage::new(9.0, 9.0, ""), PdfPage::new(9.0, 9.0, "")], &[], None);
     assert_eq!(excerpt_of(&small, &[0]), None, "short");
 }

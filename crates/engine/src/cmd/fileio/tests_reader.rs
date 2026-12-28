@@ -98,9 +98,11 @@ fn only_a_native_file_is_placed_from_disk_as_one() {
     let (_dir, text) = native_file("art.txt", 1 << 10);
     let (_dir_2, native) = native_file("art.vectorcraft", 1 << 10);
     let (_dir_3, drawing) = native_file("drawing.vectorcraft", 1 << 10);
-    std::fs::write(&drawing, zipped_drawing()).unwrap();
+    let zipped = synth::zip(&[synth::Member { name: "content/riffData.cdr".into(), data: synth::sample(1500, true), deflate: true }], b"");
+    assert!(zipped.len() as u64 <= MAX_HELD_DRAWING, "a larger one stays on disk as a drawing");
+    std::fs::write(&drawing, zipped).unwrap();
     for (path, in_parts) in [(text, false), (native, true), (drawing, false)] {
-        let file = super::importer::place_in_parts(&json!({"path": path, "link": false}), "file.place").unwrap();
+        let file = super::importer::place_in_parts(&json!({"path": path, "link": false}), "file.place", true).unwrap();
         assert_eq!(file.is_some(), in_parts, "{path}");
     }
 }
@@ -130,6 +132,30 @@ fn a_native_file_longer_than_a_chunk_needs_the_free_memory_for_it() {
         assert!(error.contains(&SourceError::Memory.to_string()), "link {link}: {error}");
         assert_eq!(FILES_READ.with(|r| r.take()), [""; 0], "link {link}");
         assert_eq!(s.doc().unwrap().doc.node_count(), nodes);
+    }
+}
+
+/// An embedded PDF page and a DCS file on disk whose reader takes the whole file need the free memory for it
+/// when it is longer than a chunk.
+#[test]
+fn a_file_on_disk_longer_than_a_chunk_is_held_whole_only_in_the_free_memory() {
+    use crate::cmd::place::document::MAX_FILE;
+    use vectorcraft_doc::source::{SPARE_MEMORY, with_free};
+    let dir = TempDir::new("place-room");
+    let max = MAX_FILE as u64;
+    // A PDF whose cross-reference table isn't at its end has no parts to take.
+    let plates = b"%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 9 9\n%%CyanPlate: art.C\n%%EndComments\n0 0 9 9 rectfill\n".to_vec();
+    for (name, bytes, id, p) in
+        [("art.pdf", pdf_with_images(100), "file.place", json!({"link": false, "page": 1})), ("art.eps", plates, "file.place.info", json!({}))]
+    {
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        std::fs::File::options().write(true).open(&path).unwrap().set_len(max + 1).unwrap();
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+        let p = merged(json!({"path": path.to_string_lossy()}), &p);
+        let refused = with_free(Some(SPARE_MEMORY + max), None, || s.execute(id, &p)).unwrap_err().to_string();
+        assert!(refused.contains(&SourceError::Memory.to_string()), "{name}: {refused}");
     }
 }
 
@@ -1496,6 +1522,178 @@ fn a_large_plot_or_metafile_is_placed_from_disk_as_from_memory() {
     }
 }
 
+/// A file larger than Place holds for each reader that takes parts of one: its name, and the file.
+fn large_files() -> Vec<(&'static str, Vec<u8>)> {
+    let long = "x".repeat(MAX_HELD_DRAWING as usize);
+    let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="90" height="70"><path d="M0 0H9V9Z"/><desc>{long}</desc></svg>"#);
+    let eps = format!(
+        "%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 100 100\n%%EndComments\n10 10 30 30 rectfill\nshowpage\n{}%%EOF\n",
+        "%x\n".repeat(30_000)
+    );
+    let samples = [90u8, 20, 200].repeat(300 * 300);
+    let picture = craft_image_codecs::Image::from_u8(300, 300, craft_image_codecs::ChannelLayout::Rgb, samples).unwrap();
+    let tiff = craft_image_codecs::encode(&picture, craft_image_codecs::Format::Tiff, &Default::default()).unwrap();
+    let mut files = vec![
+        ("art.bmp", noisy_bmp(200)),
+        ("art.pcx", pcx_with_palette(|i| [i, 0, 255 - i])),
+        ("art.pxr", pixar_picture()),
+        ("art.tif", tiff),
+        ("art.pdf", pdf_with_images(1200)),
+        ("art.eps", eps.into_bytes()),
+        ("art.svg", svg.into_bytes()),
+        ("art.fh8", vectorcraft_freehand::synth::placed_image(&noisy_bmp(200), 8)),
+        ("art.cdr", zipped_drawing()),
+        ("art.txt", b"some words\n".repeat(6000)),
+    ];
+    files.extend(images_with_other_data().into_iter().map(|(_, name, file)| (name, file)));
+    files
+}
+
+/// A file of any format larger than Place holds stays on disk, for the reader that File › Open uses to take
+/// parts of it, and comes in as from memory.
+#[test]
+fn a_large_file_of_each_format_is_placed_from_disk_as_from_memory() {
+    let dir = TempDir::new("place-large");
+    for (name, bytes) in large_files() {
+        assert!(bytes.len() as u64 > MAX_HELD_DRAWING, "{name}: {} bytes", bytes.len());
+        let path = dir.join(name);
+        std::fs::write(&path, &bytes).unwrap();
+        // The last page that each file has.
+        let page = if name == "art.pdf" { json!({"link": false, "page": 2}) } else { json!({"link": false}) };
+        let from_disk = merged(json!({"path": path.to_string_lossy()}), &page);
+        let placed = |p: Value| {
+            let mut s = Session::new();
+            s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+            let read = read_whole(&mut s, "file.place", p);
+            let doc = &s.doc().unwrap().doc;
+            assert_eq!(s.doc().unwrap().selection.objects.len(), 1, "{name}: one object is placed");
+            let images: Vec<_> = doc.images.iter().map(|(key, blob)| (key.clone(), blob.bytes.to_vec())).collect();
+            (read, serde_json::to_value(&doc.layers).unwrap(), images)
+        };
+        let (read, objects, images) = placed(from_disk.clone());
+        assert_eq!(read, [""; 0], "{name}");
+        let data = vectorcraft_format::base64_encode(&bytes);
+        let (_, held, held_images) = placed(merged(json!({"name": name, "dataBase64": data}), &page));
+        assert_eq!(objects, held, "{name}");
+        assert!(images == held_images, "{name}: the images differ");
+
+        let file = std::sync::Arc::new(OpenFile::open(&path).unwrap());
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+        assert!(s.prepare_place(&from_disk).unwrap().with_file(file.clone()).read().is_ok(), "{name}");
+        // The text file and the TIFF with one image are decoded as whole files.
+        assert_eq!(file.is_held_whole(), matches!(name, "art.txt" | "art.tif"), "{name}");
+        assert_eq!(read_whole(&mut Session::new(), "file.place.info", from_disk), [""; 0], "{name}");
+    }
+}
+
+/// An image placed from disk is linked to its file as one placed from memory is. A linked document holds its
+/// whole file, however large.
+#[test]
+fn large_images_and_documents_placed_from_disk_keep_their_links() {
+    let dir = TempDir::new("place-linked");
+    let (_dir, native) = native_file("art.vectorcraft", MAX_HELD_DRAWING as usize);
+    let mut files = large_files();
+    files.retain(|(name, _)| matches!(*name, "art.bmp" | "art.tif" | "art.pdf" | "art.eps"));
+    files.push(("art.png", image_file(image::ImageFormat::Png, HEAD + 1000)));
+    files.push(("art.vectorcraft", std::fs::read(native).unwrap()));
+    for (name, bytes) in files {
+        assert!(bytes.len() as u64 > MAX_HELD_DRAWING, "{name}: {} bytes", bytes.len());
+        let path = dir.join(name).to_string_lossy().into_owned();
+        std::fs::write(&path, &bytes).unwrap();
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+        let completed = std::rc::Rc::new(std::cell::Cell::new(0));
+        let reported = completed.clone();
+        let sink: ProgressSink = std::rc::Rc::new(move |read, total, what| {
+            if what == READ_STEP && read == total {
+                reported.set(reported.get() + 1);
+            }
+        });
+        let read = scope(&CancelToken::new(), Some(sink), || read_whole(&mut s, "file.place", json!({"path": path})));
+        if name == "art.tif" {
+            // One read and the final file checks report completion. Hashing from disk would report it for each chunk read.
+            assert!((1..=4).contains(&completed.get()), "{} completion reports for {name}", completed.get());
+        }
+        let st = s.doc().unwrap();
+        let [id] = st.selection.objects[..] else { panic!("{name}: one object is placed") };
+        let link = match &st.doc.node(id).unwrap().kind {
+            NodeKind::Image(image) => {
+                assert_eq!(read, [""; 0], "{name}");
+                image.link.clone().unwrap()
+            }
+            NodeKind::PlacedDocument(placed) => {
+                assert_eq!(read, [path.as_str()], "{name}");
+                placed.link.clone()
+            }
+            _ => panic!("{name}: not linked"),
+        };
+        let whole = crate::cmd::links::link_info(&path, &bytes);
+        assert_eq!((link.path, link.size, link.hash), (whole.path, whole.size, whole.hash), "{name}");
+    }
+}
+
+#[test]
+fn linked_image_place_info_reads_less_than_half_the_file() {
+    let dir = TempDir::new("place-info-linked");
+    let path = dir.join("art.jp2");
+    let bytes = [JP2, &boxed(b"free", &vec![0; OTHER_DATA])].concat();
+    std::fs::write(&path, &bytes).unwrap();
+    let reported = std::rc::Rc::new(std::cell::RefCell::new(vec![]));
+    let seen = reported.clone();
+    let sink: ProgressSink = std::rc::Rc::new(move |read, _, what| {
+        if what == READ_STEP {
+            seen.borrow_mut().push(read);
+        }
+    });
+    let p = json!({"path": path.to_string_lossy(), "link": true});
+    let files = scope(&CancelToken::new(), Some(sink), || read_whole(&mut Session::new(), "file.place.info", p));
+    assert!(files.is_empty());
+    let reported = reported.take();
+    let end = bytes.len() as u64;
+    assert_eq!(reported.last(), Some(&end));
+    assert!(reported.iter().copied().filter(|&read| read < end).all(|read| read < end / 2), "{reported:?}");
+}
+
+/// A large DCS file is an error without its link, as a small one is.
+#[test]
+fn a_large_dcs_file_is_not_placed_without_its_link() {
+    let dir = TempDir::new("place-dcs");
+    let head = "%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 9 9\n%%CyanPlate: art.C\n%%EndComments\n0 0 9 9 rectfill\n";
+    let path = dir.join("art.eps").to_string_lossy().into_owned();
+    std::fs::write(&path, format!("{head}{}", "%x\n".repeat(30_000))).unwrap();
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+    let nodes = s.doc().unwrap().doc.node_count();
+    let refused = s.execute("file.place", &json!({"path": path, "link": false})).unwrap_err().to_string();
+    assert!(refused.contains(crate::cmd::place::dcs::LINK_ONLY), "{refused}");
+    assert_eq!(s.doc().unwrap().doc.node_count(), nodes);
+}
+
+/// An image, a picked page and an image linked to its file place nothing when the file changes during their
+/// read.
+#[test]
+fn a_large_file_that_changes_while_it_is_placed_places_nothing() {
+    let dir = TempDir::new("place-changed");
+    let files = [
+        ("art.bmp", noisy_bmp(1100), json!({"link": false})),
+        ("art.pdf", pdf_with_images(1200), json!({"link": false, "page": 1})),
+        ("linked.bmp", noisy_bmp(1100), json!({})),
+    ];
+    for (name, bytes, options) in files {
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        let place = merged(json!({"path": path.to_string_lossy()}), &options);
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+        let nodes = s.doc().unwrap().doc.node_count();
+        let change = move || std::fs::File::options().write(true).open(&path).unwrap().set_len(1 << 10).unwrap();
+        let placed = scope(&CancelToken::new(), Some(at_first_read(change)), || s.execute("file.place", &place));
+        assert_eq!(placed.unwrap_err().to_string(), SourceError::Changed.to_string(), "{name}");
+        assert_eq!(s.doc().unwrap().doc.node_count(), nodes, "{name}");
+    }
+}
+
 /// A plot that changes while Place reads it from disk places nothing.
 #[test]
 fn a_large_plot_that_changes_while_it_is_placed_places_nothing() {
@@ -1683,8 +1881,7 @@ fn an_image_file_that_changes_or_is_canceled_while_it_is_read_opens_no_document(
     }
 }
 
-/// An RGB or gray TIFF on disk isn't read whole, and a CMYK one, whose image keeps the file, is read into
-/// one buffer. All of them open as they do from memory, with the same question about their profile.
+/// Single-image TIFFs are read whole and open as they do from memory, with the same profile information.
 #[test]
 fn a_tiff_opens_from_disk_as_from_memory() {
     use craft_image_codecs::ChannelLayout as L;
@@ -1715,7 +1912,7 @@ fn a_tiff_opens_from_disk_as_from_memory() {
             };
             assert_eq!(asked, expected, "{layout:?}");
         }
-        assert_eq!(file.is_held_whole(), layout.is_cmyk(), "{layout:?}");
+        assert!(file.is_held_whole(), "{layout:?}");
         if layout == L::Cmyk {
             let image = read.doc.images.values().next().unwrap();
             assert!(std::ptr::eq(image.bytes.as_slice(), source.whole().unwrap().head()), "one buffer");
@@ -1741,7 +1938,7 @@ fn an_rgb_tiff_reports_a_cmyk_profile_left_out_from_disk_and_memory() {
     let file = OpenFile::open(&path).unwrap();
     let disk = load_source_with(&name, reader::Source::File(&file), &LoadOptions::default()).unwrap();
     let memory = load_with(&name, &bytes, &LoadOptions::default()).unwrap();
-    assert!(!file.is_held_whole());
+    assert!(file.is_held_whole());
     assert_eq!((disk.icc_left_out, memory.icc_left_out), (true, true));
 }
 
