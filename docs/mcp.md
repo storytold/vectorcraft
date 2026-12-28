@@ -22299,7 +22299,9 @@ place (see CGM import) but can't be written.
 
 `document.open` reads ASCII DXF drawings of any version (by content or the `.dxf` extension), and `file.place`
 places one as a group. Both take `dxf: {layout, unit, scale, fit, fitTo, scaleLineweights, center, mergeLayers, xrefPaths}`
-(all optional). `document.dxfInfo` reads a drawing without opening it: its `version`, drawing `units`, `layouts`
+(all optional). `document.open` without `dxf` and `document.dxfInfo` read a drawing given by `path` in parts: its header,
+tables, objects and blocks are kept in memory, and entities that take more than about 256 MB are read a batch at a time.
+Both can be canceled while they read. `document.dxfInfo` reads a drawing without opening it: its `version`, drawing `units`, `layouts`
 (`Model` first, then the paper layouts), `layers`, and the default ratio (`unit`, `scale`: the drawing at 1:1 in its
 own unit; unitless metric drawings read millimetres, imperial ones inches). A ratio is 1 `unit` of the art = `scale`
 drawing units; `fit: true` instead scales the art to fit `fitTo` (a letter page when opening; when placing, the
@@ -22387,7 +22389,7 @@ Drawing standards files (`.dws`) are read as DWG drawings, and drawing templates
 that a template opens as a new untitled document.
 In the desktop app and `vectorcraft-cli` the conversion runs in a copy of the program started with `--dwg-worker`, so
 a damaged file stops that copy, not the app; it gives up after 30 minutes. Files over 512 MiB, or whose DXF would
-pass 1 GiB, are refused. What the conversion skips (objects of types it can't read) is listed in `warnings`; the fills and
+pass 8 GiB, are refused. A DXF over 64 MiB goes to a temporary file. What the conversion skips (objects of types it can't read) is listed in `warnings`; the fills and
 frames of multiline attributes, which it also drops, are not. A drawing
 whose version code the converter does not read (R1.0 to R9: `MC0.`, `AC1.`, `AC2.` and `AC1001` to `AC1004`, and any
 code other than `AC1006`, `AC1009`, `AC1012`, `AC1014`, `AC1015`, `AC1018`, `AC1021`, `AC1024`, `AC1027` and `AC1032`)

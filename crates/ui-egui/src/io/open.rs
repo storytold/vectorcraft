@@ -1221,8 +1221,8 @@ fn open_file_with(app: &mut VectorcraftApp, path: &str, background: bool, p: &Va
     // A file only an importer plug-in reads is not read past the importer's input limit.
     check_import_size(path, false)?;
     crate::opening::note_read(app, path);
-    // Such a file has no options to ask for first.
-    if let Some(file) = open_in_parts(app, path, p)? {
+    // A drawing asks for its import options first, from its bytes; no other such file has any.
+    if let Some(file) = open_in_parts(app, path, p)?.filter(|file| !dialogs::dxf_import::is_drawing(path, file.head())) {
         if background {
             let params = dialogs::import_pdf::with_preferred_text_as(app, Value::Null);
             return Ok(crate::opening::start_with(app, path, file, params));

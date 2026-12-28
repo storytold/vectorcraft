@@ -2010,12 +2010,6 @@ fn load_through(
             }
             read
         }
-        // A DWG drawing (or template) is read as the DXF craft-dwg converts it to. External
-        // references are found from the drawing's folder (when it has a path).
-        "dxf" | "dwg" | "dwt" => {
-            let (doc, warnings) = super::dxfimport::import(bytes, &opts.dxf, opts.path.as_deref(), opts.xrefs.as_ref())?;
-            (doc, warnings, false)
-        }
         "emf" | "wmf" => {
             let (doc, warnings) = super::metafile::import(bytes)?;
             (doc, warnings, false)
