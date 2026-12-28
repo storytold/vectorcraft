@@ -186,7 +186,8 @@ fn holds_members(n: &Node) -> bool {
 /// What the bakes of one document have spent of their limits so far, how many groups lost their
 /// effects in them ([`super::group_effects_left_out`]) and how many symbol instances and live objects were
 /// left as they are ([`super::art_left_out`]), and which blends were baked key by key
-/// ([`super::blend_steps_left_out`]): how many, and the ids of those after an earlier count.
+/// ([`super::blend_steps_left_out`]): how many, and the ids of those after an earlier count. Also whether
+/// the limit on the art of instances has refused what is being baked ([`super::made::instance_refused`]).
 pub(crate) struct Spent {
     repeaters: Option<usize>,
     hidden_repeaters: usize,
@@ -198,7 +199,8 @@ pub(crate) struct Spent {
     nested_dropped: u64,
     placed: u64,
     dropped: u64,
-    in_instances: (usize, usize),
+    made: super::made::Counts,
+    refused: bool,
 }
 
 impl Spent {
@@ -214,7 +216,8 @@ impl Spent {
             nested_dropped: NESTED_DROPPED.get(),
             placed: PLACED_NODES.get(),
             dropped: DROPPED_NODES.get(),
-            in_instances: super::made::in_instances(),
+            made: super::made::Counts::now(),
+            refused: super::made::instance_refused(),
         }
     }
 
@@ -240,7 +243,8 @@ impl Spent {
         NESTED_DROPPED.set(self.nested_dropped);
         PLACED_NODES.set(self.placed);
         DROPPED_NODES.set(self.dropped);
-        super::made::set_in_instances(self.in_instances);
+        self.made.put_back();
+        super::made::set_instance_refused(self.refused);
     }
 }
 

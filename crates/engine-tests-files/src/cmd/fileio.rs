@@ -57,6 +57,7 @@ mod tests_pxrread;
 mod tests_raster;
 #[cfg(not(target_arch = "wasm32"))]
 mod tests_readonly;
+mod tests_screen_drawings;
 mod tests_screens;
 mod tests_selexport;
 mod tests_svg;

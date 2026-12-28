@@ -76,23 +76,29 @@ type CsvRow = (usize, Vec<String>, Vec<bool>);
 /// line that text starts on: the separator a first line such as `sep=;` names
 /// ([`separator_line`]), which is left out of the text; else a semicolon ([`semicolon_separated`],
 /// first, as only it reads a tab in a quoted cell after a semicolon), a tab ([`tab_separated`]) or a
-/// comma. A semicolon guess yields to a single comma-separated header cell naming an existing
-/// variable, as in an older export of a one-column CSV.
+/// comma. A semicolon and a line that names a separator other than a tab yield to a file of one
+/// comma-separated column whose header names an existing variable ([`names_a_variable`]), as an
+/// older export wrote it.
 fn separated<'a>(text: &'a str, kinds: &BTreeMap<String, VariableKind>, cmd: &str) -> (char, &'a str, usize) {
     match separator_line(text) {
-        Some((separator, rows)) => (separator, rows, 2),
-        None if semicolon_separated(text) => {
-            let header = text.lines().find(|line| !line.trim().is_empty()).unwrap_or_default();
-            let known = csv_rows(header, ',', 1, cmd).is_ok_and(|rows| {
-                let Some((_, cells, _)) = rows.first() else { return false };
-                let [cell] = cells.as_slice() else { return false };
-                header_variable(cell.trim(), 1, kinds, &mut Vec::new(), cmd).is_ok_and(|(name, _)| kinds.contains_key(&name))
-            });
-            (if known { ',' } else { ';' }, text, 1)
-        }
+        Some((separator, rows)) if separator == '\t' || !names_a_variable(text, kinds, cmd) => (separator, rows, 2),
+        Some(_) => (',', text, 1),
+        None if semicolon_separated(text) => (if names_a_variable(text, kinds, cmd) { ',' } else { ';' }, text, 1),
         None if tab_separated(text) => ('\t', text, 1),
         None => (',', text, 1),
     }
+}
+
+/// Whether `text`, read with commas between cells, has one cell in every row, written as
+/// [`csv_escape`] writes it, and its header names a variable of `kinds`.
+fn names_a_variable(text: &str, kinds: &BTreeMap<String, VariableKind>, cmd: &str) -> bool {
+    csv_rows(text, ',', 1, cmd).is_ok_and(|rows| {
+        let Some(header) = rows.first().and_then(|(_, cells, _)| cells.first()) else { return false };
+        // An export puts a cell with a quote in it in quotes.
+        let exported = |cell: &String, quoted: &bool| *quoted || !cell.contains('"');
+        rows.iter().all(|(_, cells, quoted)| cells.len() == 1 && cells.iter().zip(quoted).all(|(cell, quoted)| exported(cell, quoted)))
+            && header_variable(header.trim(), 1, kinds, &mut Vec::new(), cmd).is_ok_and(|(name, _)| kinds.contains_key(&name))
+    })
 }
 
 /// Parse rows of cells with separator `sep`, starting at file line `first`.

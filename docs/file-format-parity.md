@@ -296,10 +296,12 @@ private editing data. VectorCraft:
   appearance and the style is written; other links to graphic styles, those on a styled group's members and those of
   paths filled by the even-odd rule included, are left out with a warning. The Graphic Styles panel's styles are written in its order, with their fills, strokes, transparency and effects (Warp,
   Transform, Free Distort, Pucker & Bloat, Twist, Zig Zag and Gaussian Blur too). A
-  style's linear or radial gradient fill is written with its gradient and angle, fits each object the style is applied
-  to, and comes back without its link to a gradient swatch. A pattern fill is written with its pattern and placement.
-  An object linked to a style with a gradient or pattern fill comes back without that link, with a warning. Styles with
-  gradient or pattern strokes, with a conic, diamond or freeform gradient or one that has a position of its own, mixes a spot ink with process inks, has a Smooth midpoint
+  style's fitted linear or radial gradient fill or stroke keeps its gradient and angle and fits each object the style
+  is applied to. The style comes back without its link to the gradient swatch. A pattern fill or stroke keeps its
+  pattern and placement. A path or compound path with no mask or effects keeps its link to a style with a single
+  fitted gradient or pattern fill when the path and style have the same appearance and the style can be written.
+  Links that cannot be kept are reported with a warning. Styles with gradient strokes that follow or cross a path,
+  with a conic, diamond or freeform gradient or one that has a position of its own, mixes a spot ink with process inks, has a Smooth midpoint
   between two stops at different places below 13% or above 87% or a Straight midpoint that can't be written as a stop of its own, with a pattern that isn't written as a pattern, lacks a symbol's art at the limit of 16,000,000 objects of symbol art or is past the 4,096 patterns the reader reads, with other fills, strokes or effects the reader doesn't read back, with a name another style has, with names over 1,024
   bytes and past 4,096 styles are left out with a warning. A panel with no style written opens with a new document's
   styles, with a warning. On a large canvas the art styles of objects on the layers and in their opacity masks, and the graphic styles, are
@@ -652,9 +654,9 @@ private editing data. VectorCraft:
   such as an image.
   Legacy `.ai` type keeps its manual kerning pairs (`Tk`, `TK`: the kerning after the character before the
   pair, or at a line's start the space before its first character), its discretionary hyphens (`T+`, `T-`) as
-  soft hyphens and its hyphenation language (`XL`); a line breaking value (`TG`) and Japanese layout rules
-  (`Xu`, `Tu`) that are on are not kept, with a warning. Legacy `.ai` saves write manual kerning as `Tk` and soft hyphens
-  as `T+`.
+  soft hyphens and its hyphenation language (`XL`). Import warns once if it drops a line breaking value (`TG`) used by
+  visible East Asian type, and warns once if it drops active Japanese layout rules (`Xu`, `Tu`). Legacy `.ai` saves write
+  manual kerning as `Tk` and soft hyphens as `T+`.
   Legacy `.ai` type keeps its paragraphs' letter and word spacing (`TC`, `TW`), hanging punctuation (`Tq`) and
   hyphenation (`Th`); its tab definitions (`Xb` … `XB`) set its paragraphs' tab stops. Paragraphs in a row with
   the same attributes share one copy of them while the text object is read, and those copies hold at most

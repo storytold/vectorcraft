@@ -69,13 +69,6 @@ pub(crate) fn last_lines_by_page(data: &[u8]) -> bool {
 /// VectorCraft wrote without it has the angle clockwise.
 pub const SCRIBBLE_ANGLES: &str = "%VectorCraftScribbleAngles: Counterclockwise";
 
-/// The angle, in degrees, of a Scribble's lines counted the other way round: the files count it
-/// counterclockwise and the effect clockwise. Half a turn is 180 both ways, the end of the effect's
-/// range that it keeps.
-pub fn scribble_angle(angle: f64) -> f64 {
-    if angle.abs() == 180.0 { 180.0 } else { 0.0 - angle }
-}
-
 /// The entry in an ink image's dictionary that marks it opaque ([`Node::colorize_opaque`]): 1, or 2
 /// when its white pixels are clear on the canvas ([`Node::colorize_clear_on_screen`]).
 ///

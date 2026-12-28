@@ -50,6 +50,7 @@ use craft_geom::{Affine, BezPath, FillRule, ParamCurve, PathData, PathSeg, Point
 use craft_pathops as po;
 use serde_json::{Value, json};
 use vectorcraft_brush::{BristleShape, BrushKind, Calligraphic, Variation};
+use vectorcraft_doc::hit::drawn_as_stored;
 use vectorcraft_doc::{AngleProfile, NodeId, NodeKind};
 
 use super::{FEEDBACK, blob_area, blob_tip, eraser_tip, points_json, polyline};
@@ -160,6 +161,9 @@ pub struct GestureTool {
     connect_to: Vec<NodeId>,
     /// Pencil/Paintbrush: Join to Open Path Ends, and the path end the stroke continues with it.
     join: JoinEnds,
+    /// The path end that the stroke pressed with `join` on continues, with its subpath. It stays when
+    /// `join` is turned off before the release.
+    continues: Option<PathEnd>,
     /// The stroke drawn last goes on a path that keeps its look ([`Self::keeps_look`]).
     keeps_look: bool,
     /// Pencil/Paintbrush starting on a selected path away from its ends: (path, Edit Selected
@@ -943,6 +947,7 @@ impl GestureTool {
             extend_from: None,
             connect_to: vec![],
             join: JoinEnds::default(),
+            continues: None,
             keeps_look: false,
             redraw: None,
             fidelity,
@@ -1640,6 +1645,17 @@ impl GestureTool {
         self.close_to = if self.join.on() { self.join.opposite(cx) } else { found.and_then(|(id, at_start, _)| Self::other_end(cx, id, at_start)) };
     }
 
+    /// Whether Join to Open Path Ends is on.
+    pub(crate) fn joins(&self) -> bool {
+        self.join.on()
+    }
+
+    /// The path that the stroke being drawn continues with Join to Open Path Ends, also once that is turned
+    /// off.
+    pub(crate) fn continued(&self) -> Option<NodeId> {
+        self.continues.filter(|_| self.active).map(|end| end.id)
+    }
+
     /// Whether the stroke drawn last goes on a path that keeps its own look, so that the Paintbrush
     /// does not paint that path with its brush: with `join` on, a stroke that continues or joins a path.
     pub(crate) fn keeps_look(&self) -> bool {
@@ -1650,6 +1666,7 @@ impl GestureTool {
     /// there, of any path, and else one of a selected path ([`Self::find_extend`]).
     fn press_extend(&mut self, cx: &ToolContext, p: Point) -> Option<(NodeId, bool, Point)> {
         self.join.clear();
+        self.continues = None;
         self.keeps_look = false;
         if !self.draws_path() || self.smoothing {
             self.set_extend(cx, None);
@@ -1665,7 +1682,8 @@ impl GestureTool {
             }
         }
         self.set_extend(cx, found);
-        self.keeps_look = self.join.start().is_some();
+        self.continues = self.join.start();
+        self.keeps_look = self.continues.is_some();
         found
     }
 
@@ -1676,10 +1694,8 @@ impl GestureTool {
             return None;
         }
         // `path.freehand` connects two paths, not two subpaths of one.
-        self.join
-            .landing_at(cx, self.extend_from, raw, end)
-            .filter(|l| !matches!((l, self.extend), (Landing::Joins(e), Some((id, _))) if e.id == id))
-            .filter(|l| self.keeps_stroke_direction(end, l.at()))
+        let same_path = |l: &Landing| matches!((l, self.extend), (Landing::Joins(e), Some((id, _))) if e.id == id);
+        self.join.landing_at(cx, self.extend_from, (raw, end), |l| !same_path(l) && self.keeps_stroke_direction(end, l.at()))
     }
 
     /// With `join` on, an endpoint can only move along the direction of a constrained straight stroke.
@@ -1729,7 +1745,8 @@ impl GestureTool {
         let editable = cx.doc.editable();
         for id in ids {
             let Some(pd) = cx.doc.node(id).and_then(|n| n.path_data()) else { continue };
-            if !editable(id) {
+            // What is added to a path that a blend draws elsewhere or turned would be drawn there too.
+            if !editable(id) || !drawn_as_stored(cx.doc, id) {
                 continue;
             }
             let Some(sp) = pd.subpaths.iter().rev().find(|s| !s.closed && !s.anchors.is_empty()) else { continue };
@@ -1744,7 +1761,8 @@ impl GestureTool {
         None
     }
 
-    /// The selected path whose outline is near `p` (Edit Selected Paths, off at 0 pixels).
+    /// The selected path whose outline is near `p` (Edit Selected Paths, off at 0 pixels). As for an
+    /// end ([`Self::find_end`]), a path that a blend draws elsewhere or turned is passed over.
     fn find_redraw(&self, cx: &ToolContext, p: Point) -> Option<(NodeId, f64)> {
         let tol = cx.tol(self.edit_within);
         if self.edit_within <= 0.0 || !tol.is_finite() {
@@ -1755,7 +1773,7 @@ impl GestureTool {
         cx.selection.objects.iter().find_map(|id| {
             redraw_targets(cx, *id)
                 .into_iter()
-                .filter(|m| cx.doc.is_editable(*m))
+                .filter(|m| cx.doc.is_editable(*m) && drawn_as_stored(cx.doc, *m))
                 .filter_map(|m| Some((m, cx.doc.node(m)?.path_data()?.nearest(p)?.4)))
                 .filter(|(_, d)| *d <= tol)
                 .min_by(|a, b| a.1.total_cmp(&b.1))
@@ -1815,7 +1833,7 @@ impl GestureTool {
             "fill": self.fill,
             "keepSelected": self.keep_selected,
         });
-        if let Some(end) = self.join.start() {
+        if let Some(end) = self.continues {
             let before = ToolContext { doc: cx.interaction_doc.unwrap_or(cx.doc), ..*cx };
             v["extend"] = end.json(&before);
         } else if let Some((id, start)) = self.extend {
@@ -2204,6 +2222,7 @@ impl Tool for GestureTool {
                 self.extend_from = None;
                 self.connect_to.clear();
                 self.join.clear();
+                self.continues = None;
                 self.redraw = None;
                 if self.id == "paintbrush" {
                     // The release can change a drawing stroke into an Alt-borrowed Smooth hover.

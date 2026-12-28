@@ -297,6 +297,9 @@ pub struct ToolContext<'a> {
     pub guides: bool,
     /// Whether guide paths are drawn, including locked guides.
     pub guides_visible: bool,
+    /// The Allow Snapping preference. When off, the session clears `smart_guides`, `snap_to_grid`, `snap_to_pixel` and `snap_to_point`.
+    /// The slice tools read this field for their own ruler-guide pass.
+    pub allow_snapping: bool,
     /// View → Hide Template: omit template layers when checking what covers an anchor, and from what
     /// a transform tool's reference point snaps to.
     pub hide_templates: bool,
@@ -475,6 +478,9 @@ pub struct ToolContext<'a> {
     /// default): on, a Direct Selection Cmd/Ctrl-drag of a direction handle scales both of its
     /// anchor's handles by one factor, each on its own line, instead of mirroring the opposite one.
     pub cmd_drag_scales_handles: bool,
+    /// Selection & Anchor Display → Arrow Keys Move Selected Handles (off by default): on, the
+    /// arrow keys nudge the direction handles picked with Direct Selection or Shared Points.
+    pub arrow_keys_move_handles: bool,
     /// Selection & Anchor Display → Alt-Drag Keeps the Copy When Alt Is Released First (off by
     /// default): on, a drag that has shown a copy goes on copying once Alt is let go
     /// ([`Self::drag_copies`]).

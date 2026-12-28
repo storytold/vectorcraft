@@ -39,7 +39,10 @@ pub struct MenuEntry {
 pub fn menu_entries(app: &VectorcraftApp) -> Vec<MenuEntry> {
     let mut out = vec![];
     let chord = command_shortcuts(app);
-    for (title, items) in menu_tree_named(app.session.prefs.font_names_in_english, &Listed::of(app)) {
+    for (title, mut items) in menu_tree_named(app.session.prefs.font_names_in_english, &Listed::of(app)) {
+        if title == "Edit" {
+            super::recorded::place(&mut items, super::recorded::rows(app));
+        }
         flatten(app, &chord, vec![title.to_string()], vec![crate::i18n::t(title).to_string()], &items, &mut out);
     }
     out

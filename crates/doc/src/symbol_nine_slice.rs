@@ -885,22 +885,54 @@ pub(crate) fn plain_paint(n: &Node) -> bool {
     n.appearance.items.iter().all(|i| matches!(i.paint(), Paint::None | Paint::Solid { .. }))
 }
 
+/// Whether the type path of `n` draws symbol art when the type draws: `n` is type whose path has a
+/// visible brushed stroke, or a visible fill or stroke with a pattern that `tile` says draws symbol
+/// art. Type in perspective draws no paint of its path.
+pub(crate) fn type_path_draws_symbols(n: &Node, mut tile: impl FnMut(&str) -> bool) -> bool {
+    let NodeKind::Text(t) = &n.kind else { return false };
+    if n.extras().perspective.is_some() {
+        return false;
+    }
+    let draws = |i: &crate::AppearanceItem| {
+        if !i.visible() || i.opacity() <= 0.0 {
+            return false;
+        }
+        if let crate::AppearanceItem::Stroke(s) = i {
+            if s.width <= 0.0 || s.paint.is_none() {
+                return false;
+            }
+            if s.brush.is_some() {
+                return true;
+            }
+        }
+        if let Paint::Pattern { pattern, .. } = i.paint() { tile(pattern) } else { false }
+    };
+    t.type_path_appearance().is_some_and(|a| a.items.iter().any(draws))
+}
+
+/// Whether opacity mask `mask` draws its art. An enabled mask draws its root whatever the stored
+/// visibility of the root.
+pub(crate) fn mask_draws(mask: &crate::OpacityMask) -> bool {
+    !(mask.disabled || mask.art.is_template() || mask.art.opacity <= 0.0)
+}
+
 /// Whether drawing `n` draws the art of a symbol: `n`, a member of it (the members and sources of
 /// live objects included) or the art of an opacity mask in it is a symbol instance, type with an
 /// inline graphic, a placed document (whose art may hold instances), an object with a visible
 /// brushed stroke (whose brush art may hold instances), or is painted (by a visible fill or stroke,
-/// or by its characters) with a pattern that `tile` says draws symbol art
+/// characters or a type path) with a pattern that `tile` says draws symbol art
 /// ([`SymbolBoxes::draws_symbol_art`]).
 pub(crate) fn draws_symbol_art_with(n: &Node, mut tile: impl FnMut(&str) -> bool) -> bool {
-    let mut stack = vec![n];
-    while let Some(n) = stack.pop() {
+    // Only type-path paint uses the inherited visibility in this scan.
+    let mut stack = vec![(n, !n.draws_nothing())];
+    while let Some((n, draws_here)) = stack.pop() {
         let draws = match &n.kind {
             NodeKind::SymbolInstance { .. } | NodeKind::PlacedDocument(_) => true,
             NodeKind::Text(t) => t.runs.iter().any(|r| r.inline.is_some()),
             _ => false,
         };
         let brushed = n.appearance.items.iter().any(|i| matches!(i, crate::AppearanceItem::Stroke(s) if s.visible && s.brush.is_some()));
-        if draws || brushed {
+        if draws || brushed || (draws_here && type_path_draws_symbols(n, &mut tile)) {
             return true;
         }
         let runs = match &n.kind {
@@ -915,8 +947,10 @@ pub(crate) fn draws_symbol_art_with(n: &Node, mut tile: impl FnMut(&str) -> bool
                 return true;
             }
         }
-        stack.extend(n.children().into_iter().flatten().map(|c| &**c));
-        stack.extend(n.extras().mask.as_ref().map(|m| &*m.art));
+        stack.extend(n.children().into_iter().flatten().map(|c| (&**c, draws_here && !c.draws_nothing())));
+        if let Some(mask) = &n.extras().mask {
+            stack.push((&mask.art, draws_here && mask_draws(mask)));
+        }
     }
     false
 }
@@ -1856,9 +1890,82 @@ mod tests {
             let bar = Node::path(d.alloc_id(), shapes::rectangle(across), Appearance::basic(fill, Paint::None, 0.0));
             if holds { one_piece(&d, &bar) } else { in_cells(&d, &bar) }
         }
+        // Paint on the type path belongs to the visible frame, separately from the letters.
+        let NodeKind::Text(mut framed) = plain.kind.clone() else { panic!() };
+        for (name, holds) in [("Plain", false), ("Outer", true)] {
+            let fill = Paint::Pattern { pattern: name.into(), xf: Default::default() };
+            framed.type_path_paint = Some(Box::new(Appearance::basic(fill, Paint::None, 0.0)));
+            let node = Node::new(d.alloc_id(), NodeKind::Text(framed.clone()));
+            if holds { one_piece(&d, &node) } else { in_cells(&d, &node) }
+        }
+        let outer = Paint::Pattern { pattern: "Outer".into(), xf: Default::default() };
+        framed.type_path_paint = Some(Box::new(Appearance::basic(outer.clone(), Paint::None, 0.0)));
+        let framed_text = Node::new(d.alloc_id(), NodeKind::Text(framed.clone()));
+        let mut hidden_text = Node::new(d.alloc_id(), NodeKind::Text(framed.clone()));
+        hidden_text.visible = false;
+        let mut masked = plain.clone();
+        for disabled in [false, true] {
+            let mut mask = OpacityMask::new(hidden_text.clone(), true);
+            mask.disabled = disabled;
+            masked.extras_mut().mask = Some(Box::new(mask));
+            assert_eq!(d.symbol_boxes().draws_symbol_art(&masked), !disabled, "hidden mask root, disabled: {disabled}");
+        }
+        let mut mask_group = Node::group(d.alloc_id(), vec![Arc::new(hidden_text.clone())]);
+        mask_group.visible = false;
+        masked.extras_mut().mask = Some(Box::new(OpacityMask::new(mask_group, true)));
+        assert!(!d.symbol_boxes().draws_symbol_art(&masked), "hidden mask descendant");
+
+        // The selection box follows placement of the visible symbol root.
+        let name = "Hidden root";
+        let art = Arc::new(hidden_text.clone());
+        d.symbols.push(Symbol { dynamic: false, name: name.into(), art: Arc::clone(&art) });
+        d.set_symbol_nine_slice(name, Some(SymbolNineSlice::default()));
+        let xf = Affine::scale_non_uniform(2.0, 1.5);
+        let shown = crate::symbol_overrides::root_shown(&art);
+        let placed = d.place_symbol_art(name, &shown, xf).unwrap();
+        assert!(matches!(placed.kind, NodeKind::Text(_)));
+        let inst = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: name.into(), xf });
+        let [a, _, c, _] = inst.drawn_corners(&d.symbol_boxes().quick()).unwrap();
+        let bounds = Rect::from_points(a, c);
+        let drawn = placed.geometric_bounds().unwrap();
+        assert!(near(bounds, drawn), "selection {bounds:?}, placement {drawn:?}");
+
+        // A tile's frame paint affects placement only when the framed text draws.
+        let grouped_text = Node::new(d.alloc_id(), NodeKind::Text(framed.clone()));
+        let mut hidden_group = Node::group(d.alloc_id(), vec![Arc::new(grouped_text)]);
+        hidden_group.visible = false;
+        let tile_background = Arc::new(square(&mut d, Rect::new(0.0, 0.0, 10.0, 10.0), 0.0));
+        for (name, text_art, holds) in
+            [("Framed text", framed_text, true), ("Hidden framed text", hidden_text, false), ("Framed text in a hidden group", hidden_group, false)]
+        {
+            d.patterns.push(PatternDef::new(name, vec![Arc::clone(&tile_background), Arc::new(text_art)]));
+            let fill = Paint::Pattern { pattern: name.into(), xf: Default::default() };
+            let bar = Node::path(d.alloc_id(), shapes::rectangle(across), Appearance::basic(fill, Paint::None, 0.0));
+            if holds { one_piece(&d, &bar) } else { in_cells(&d, &bar) }
+        }
+        let mut transparent = Appearance::basic(outer.clone(), Paint::None, 0.0);
+        transparent.fill_mut().unwrap().opacity = 0.0;
+        framed.type_path_paint = Some(Box::new(transparent));
+        let node = Node::new(d.alloc_id(), NodeKind::Text(framed.clone()));
+        in_cells(&d, &node);
+        let mut brush = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+        brush.stroke_mut().unwrap().brush = Some("Brush".into());
+        framed.type_path_paint = Some(Box::new(brush.clone()));
+        let node = Node::new(d.alloc_id(), NodeKind::Text(framed.clone()));
+        one_piece(&d, &node);
+        let mut weightless = brush.clone();
+        let stroke = weightless.stroke_mut().unwrap();
+        stroke.paint = outer.clone();
+        stroke.width = 0.0;
+        framed.type_path_paint = Some(Box::new(weightless));
+        let node = Node::new(d.alloc_id(), NodeKind::Text(framed.clone()));
+        in_cells(&d, &node);
+        brush.stroke_mut().unwrap().visible = false;
+        framed.type_path_paint = Some(Box::new(brush));
+        let hidden_frame = Node::new(d.alloc_id(), NodeKind::Text(framed));
+        in_cells(&d, &hidden_frame);
         // A hidden stroke painted with that pattern draws nothing: the gradient bar is drawn in
         // each cell.
-        let outer = Paint::Pattern { pattern: "Outer".into(), xf: Default::default() };
         let gradient = Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())));
         let mut hidden = Node::path(d.alloc_id(), shapes::rectangle(across), Appearance::basic(gradient, outer, 1.0));
         hidden.appearance.stroke_mut().unwrap().visible = false;

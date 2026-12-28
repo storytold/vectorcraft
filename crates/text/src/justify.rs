@@ -123,21 +123,31 @@ pub(crate) fn apply_desired(sg: &mut [SGlyph], j: &JustificationOptions, scale_g
     let mut flex = vec![Flex::default(); sg.len()];
     // The last glyph before `k` that is not a format control, when that glyph may take a letter gap.
     let mut owner: Option<usize> = None;
+    let mut block_start = 0;
     for k in 0..sg.len() {
         let ch = sg[k].ch;
+        let format = is_format_control(ch);
         let zero_width_space = ch == ZERO_WIDTH_SPACE;
-        // Only a glyph that is not a format control, or a zero-width space, looks past the
-        // controls after it, up to the next zero-width space, so each run of controls is passed
-        // over once.
-        let scans = zero_width_space || !is_format_control(ch);
+        // Block membership follows the immediate glyph, even when the letter-gap lookup skips
+        // over the format control that starts a block.
+        if !sg[k].continues_tcy() {
+            block_start = k;
+        }
+        let inside_tcy = sg.get(k + 1).is_some_and(SGlyph::continues_tcy);
+        // A zero-width space or the last control of a Tate-chu-yoko block can carry the preceding
+        // letter's gap. Moving it to the outside of the block keeps the block's own spacing fixed.
+        let trailing_control = format && !inside_tcy && owner.is_some_and(|i| i >= block_start);
+        let carries_gap = zero_width_space || trailing_control;
+        let scans = carries_gap || !format;
         let next =
             if scans { sg.get(k + 1..).and_then(|rest| rest.iter().find(|n| !is_format_control(n.ch) || n.ch == ZERO_WIDTH_SPACE)) } else { None };
-        // A letter followed by a zero-width space takes no gap. The zero-width space takes the
-        // letter's gap instead (the letter's space width, after its glyph scaling), so a line
-        // that breaks there ends without letter spacing.
-        let space_gap = if zero_width_space && continues_word(&sg[k], next) { owner.and_then(|o| sg.get(o)).map(space_width) } else { None };
-        let gap = !zero_width_space && scans && letter_gap(&sg[k], next);
-        if !is_format_control(ch) {
+        let space_gap = if carries_gap && !inside_tcy && !sg[k].keeps_next && continues_word(&sg[k], next) {
+            owner.and_then(|o| sg.get(o)).map(space_width)
+        } else {
+            None
+        };
+        let gap = !format && !inside_tcy && letter_gap(&sg[k], next);
+        if !format {
             owner = None;
         }
         let (Some(g), Some(f)) = (sg.get_mut(k), flex.get_mut(k)) else { continue };
@@ -146,7 +156,7 @@ pub(crate) fn apply_desired(sg: &mut [SGlyph], j: &JustificationOptions, scale_g
         if g.wari.is_some() {
             continue;
         }
-        if zero_width_space {
+        if carries_gap {
             if let Some(space) = space_gap {
                 g.adv += space * l_des;
                 f.letter = (space * (l_max - l_des).max(0.0), space * (l_des - l_min).max(0.0));

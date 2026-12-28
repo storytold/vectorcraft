@@ -327,7 +327,7 @@ fn the_shared_settings_drive_the_export_and_arent_an_undo_step() {
     assert_eq!(out[0].0, "Asset-1.webp");
     assert_eq!(run(&mut s, "document.exportSettings", json!({}))["settings"]["formats"][0]["format"], "jpg");
     // Bad settings are refused and change nothing.
-    for bad in [json!({"formats": [{"format": "dxf"}]}), json!({"preset": "tiny"}), json!({"folder": "/tmp"}), json!([])] {
+    for bad in [json!({"formats": [{"format": "txt"}]}), json!({"preset": "tiny"}), json!({"folder": "/tmp"}), json!([])] {
         assert!(s.execute("assets.settings.set", &bad).is_err(), "{bad}");
     }
     assert_eq!(run(&mut s, "document.exportSettings", json!({}))["settings"]["formats"][0]["format"], "jpg");
@@ -384,6 +384,27 @@ fn an_export_preset_sets_the_shared_settings() {
     assert_eq!(run(&mut s, "document.exportSettings", json!({}))["settings"]["prefix"], "p_");
 }
 
+#[test]
+fn an_export_preset_resets_the_dxf_options_its_drawing_preset_sets() {
+    let mut s = session();
+    run(
+        &mut s,
+        "assets.settings.set",
+        json!({"formats": [{"format": "dxf"}], "settings": {"dxf": {"version": "2018", "includeImages": true, "groupBlocks": true}}}),
+    );
+    run(
+        &mut s,
+        "document.exportPresets.save",
+        json!({"name": "Cut", "settings": {"formats": [{"format": "dxf"}], "settings": {"dxf": {"dxfPreset": "cnc", "scale": 2}}}}),
+    );
+    let result = run(&mut s, "assets.settings.set", json!({"exportPreset": "Cut"}));
+    let dxf = &result["settings"]["settings"]["dxf"];
+    assert_eq!(dxf["version"], "2000");
+    assert_eq!(dxf["includeImages"], false);
+    assert_eq!(dxf["scale"], 2);
+    assert_eq!(dxf["groupBlocks"], true);
+}
+
 /// `openLocation` (Open Location after Export) is remembered in the document's export settings,
 /// outside presets; null removes it, and only true or false is taken.
 #[test]
@@ -421,8 +442,9 @@ fn create_sub_folders_off_alone_ends_a_folder_per_format_or_item() {
 }
 
 /// An export preset applied to the shared settings keeps its folders, with Create Sub-folders on
-/// for a folder per row; with Create Sub-folders off every file goes into the folder itself,
-/// mobile and density rows too.
+/// for a folder per row. With Create Sub-folders off every file goes into the folder itself, mobile
+/// and density rows too, but for a saved folder per format or item, which an export keeps unless it
+/// turns Create Sub-folders off itself.
 #[test]
 fn create_sub_folders_off_puts_every_asset_file_in_the_folder() {
     let mut s = session();
@@ -444,9 +466,11 @@ fn create_sub_folders_off_puts_every_asset_file_in_the_folder() {
     assert_eq!(paths(&mut s, json!({})), ["SVG/Asset-1.svg"]);
     assert_eq!(paths(&mut s, json!({"subfolders": false})), ["Asset-1.svg"]);
     run(&mut s, "assets.settings.set", json!({"exportPreset": "Logo Package"}));
-    let out = paths(&mut s, json!({}));
-    assert_eq!(out.len(), 5, "{out:?}");
-    assert!(out.iter().all(|f| !f.contains('/')), "{out:?}");
+    let flat = paths(&mut s, json!({"subfolders": false}));
+    assert_eq!(flat.len(), 5, "{flat:?}");
+    assert!(flat.iter().all(|f| !f.contains('/')), "{flat:?}");
+    let by_format: Vec<String> = flat.iter().map(|f| format!("{}/{f}", f.rsplit_once('.').unwrap().1)).collect();
+    assert_eq!(paths(&mut s, json!({})), by_format);
     // Create Sub-folders set in the panel is the dialog's folder per row, on and off.
     let folders = |s: &mut Session| run(s, "document.exportSettings", json!({}))["settings"]["folders"].clone();
     run(&mut s, "assets.settings.set", json!({"subfolders": true}));

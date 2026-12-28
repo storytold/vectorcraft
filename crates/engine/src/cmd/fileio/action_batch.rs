@@ -1922,7 +1922,7 @@ fn destination_writes_artboards(steps: &[Value], doc: &vectorcraft_doc::Document
     let mut switched = false;
     for step in steps {
         let id = step.get("command").and_then(Value::as_str).unwrap_or("");
-        switched |= super::batch::opens_or_activates(id) || matches!(id, "file.close" | "file.closeAll");
+        switched |= super::batch::can_switch_document(id);
         if in_format(step) && gives_options(step) {
             artboards = selects(&|k: &str| step_value(step, k).cloned()) || (switched && artboards);
         }
@@ -2724,6 +2724,8 @@ mod tests {
             (&zipped, "2x/Logo.zip", false),
             (&assets, "Logo.svg", true),
             (&assets, "2x/png/Logo.svg", true),
+            (&assets, "Logo.dxf", true),
+            (&assets, "Logo.dwg", vectorcraft_cad::dwg::DECODES),
             (&assets, "Logo.txt", false),
             (&meshes, "Box.mtl", true),
             (&meshes, "2x/Box.mtl", false),

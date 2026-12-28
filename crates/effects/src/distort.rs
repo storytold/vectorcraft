@@ -233,7 +233,10 @@ pub(crate) fn transform_offsets(ps: &[Value], path: &PathData) -> Option<Vec<Vec
         if anchors > 0 {
             let mut moved = bounds;
             for k in 1..=copies {
-                if anchors.saturating_mul(k + 1) > MAX_COPY_ANCHORS || !vectorcraft_doc::live::reserve_copy_work(subpaths) {
+                if anchors.saturating_mul(k + 1) > MAX_COPY_ANCHORS
+                    || !vectorcraft_doc::live::fits_copied_path(subpaths.saturating_mul(k + 1))
+                    || !vectorcraft_doc::live::reserve_copy_work(subpaths)
+                {
                     return None;
                 }
                 moved = moved.map(|b| b + v);
@@ -302,7 +305,8 @@ pub(crate) fn drop_empty_subpaths(path: &mut PathData) {
 }
 
 /// [`transform`] whose copies make at most `max` anchors of the path, the original included, and
-/// stop once the placement limit refuses one ([`vectorcraft_doc::live::reserve_copy_work`]) or there
+/// stop once the placement limit refuses one ([`vectorcraft_doc::live::reserve_copy_work`],
+/// [`vectorcraft_doc::live::fits_copied_path`]) or there
 /// is no room for one ([`vectorcraft_doc::live::with_copy_room`]). With copies, the result has no
 /// subpath without anchors ([`drop_empty_subpaths`]).
 pub(crate) fn transform_within(path: &PathData, b: Rect, p: &Value, seed: u64, max: usize) -> PathData {
@@ -323,7 +327,8 @@ pub(crate) fn transform_within(path: &PathData, b: Rect, p: &Value, seed: u64, m
         if anchors > max || vectorcraft_doc::live::copies_left_out() {
             break;
         }
-        if !vectorcraft_doc::live::reserve_copy_work(cur.subpaths.len()) {
+        let more = cur.subpaths.len();
+        if !vectorcraft_doc::live::fits_copied_path(out.subpaths.len() + more) || !vectorcraft_doc::live::reserve_copy_work(more) {
             break;
         }
         #[cfg(test)]

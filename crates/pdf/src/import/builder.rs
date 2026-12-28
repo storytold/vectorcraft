@@ -676,6 +676,7 @@ impl<'p> Builder<'p> {
         let objects = 1 + usize::from(n.extras().mask.is_some());
         let Some(left) = self.objects_left.checked_sub(objects) else {
             self.lines.remove(&n.id);
+            self.pages.round_strokes.remove(&n.id);
             self.warn(TOO_MANY_OBJECTS);
             return;
         };
@@ -1428,7 +1429,15 @@ impl<'p> Builder<'p> {
             }
             FrameKind::Clip(clip, opened) => {
                 let area = clip.path_data().map(|p| p.to_bezpath()).filter(is_rectangle).map(|p| p.bounding_box().inflate(0.01, 0.01));
-                let noop = area.is_some_and(|r| bounds(&f.children).is_some_and(|b| contains(r, b)));
+                let noop = area.is_some_and(|r| {
+                    if self.pages.round_strokes.is_empty() {
+                        return bounds(&f.children).is_some_and(|b| contains(r, b));
+                    }
+                    !f.children.is_empty()
+                        && f.children
+                            .iter()
+                            .all(|n| crate::import_lines::page_art_bounds(n, &self.pages.round_strokes).is_some_and(|b| contains(r, b)))
+                });
                 let art = grouped(f.children, f.child_groups, rest);
                 if noop {
                     // A rectangle around all of its art (a form's box) clips nothing.
@@ -1737,9 +1746,14 @@ impl<'p> Builder<'p> {
             return children.iter().filter_map(|c| self.reach(c)).reduce(|a, b| a.union(b));
         }
         let shown = n.visual_bounds();
-        let Some(ink) = self.lines.get(&n.id).and_then(|l| l.ink.iter().copied().reduce(|a, b| a.union(b))) else { return shown };
-        let (dx, dy) = shown.zip(n.geometric_bounds()).map_or((0.0, 0.0), |(v, g)| (g.x0 - v.x0, g.y0 - v.y0));
-        Some(ink.inflate(dx.max(0.0), dy.max(0.0)))
+        let ink = self.lines.get(&n.id).and_then(|l| l.ink.iter().copied().reduce(|a, b| a.union(b)));
+        let shown = if let Some(ink) = ink {
+            let (dx, dy) = shown.zip(n.geometric_bounds()).map_or((0.0, 0.0), |(v, g)| (g.x0 - v.x0, g.y0 - v.y0));
+            Some(ink.inflate(dx.max(0.0), dy.max(0.0)))
+        } else {
+            shown
+        };
+        craft_geom::union_opt(shown, crate::import_lines::pending_round_bounds(n, &self.pages.round_strokes, shown))
     }
 
     /// Does a clip to `path`, a polygon covering the artboard, cut some of `n`? Art without bounds
@@ -2845,7 +2859,17 @@ impl<'p> Builder<'p> {
                     facts.knockout_object = first.text.object.filter(|&object| glyphs.iter().all(|g| g.text.object == Some(object)));
                     facts.fill_stroke = glyphs.iter().all(|g| g.text.fill_stroke).then_some((first.text.operator, last.text.operator));
                 }
-                self.push_line(t, opacity, facts, strokes);
+                let round_stroke =
+                    if opacity >= 0.999 && crate::import_lines::round_stroke(&t, &facts).is_some() && round_strokes_clear_of_later_fills(&glyphs) {
+                        glyphs
+                            .iter()
+                            .filter(|glyph| glyph.stroke.is_some() && !glyph.path.elements().is_empty())
+                            .map(|glyph| glyph.ink().bounds())
+                            .reduce(|a, b| a.union(b))
+                    } else {
+                        None
+                    };
+                self.push_line(t, opacity, facts, strokes, round_stroke);
                 if !over.is_empty() {
                     self.note_covering_outlines(&glyphs, &over);
                     self.outline_line(glyphs_at(glyphs, &over), OUTLINED_TEXT_NOTE);
@@ -2987,9 +3011,12 @@ impl<'p> Builder<'p> {
 
     /// Type `t` of a finished line, which told `facts`, comes in at `opacity`, and the lines of
     /// `strokes` over it ([`TextLine::split_strokes`]), which are of its text object and operators.
-    fn push_line(&mut self, t: TextObject, opacity: f32, facts: LineFacts, strokes: LineStrokes) {
+    fn push_line(&mut self, t: TextObject, opacity: f32, facts: LineFacts, strokes: LineStrokes, round_stroke: Option<Rect>) {
         let (knockout_object, fill_stroke) = (facts.knockout_object, facts.fill_stroke);
         let line = self.id();
+        if let Some(bounds) = round_stroke {
+            self.pages.round_strokes.insert(line, bounds);
+        }
         let over = strokes.finish(&t, &facts).into_iter().map(|(t, opacity, told)| {
             let facts = LineFacts { knockout_object, fill_stroke, as_drawn: None, over: Some(line), ..told };
             (t, opacity, facts)
@@ -4240,18 +4267,22 @@ impl<'p> Builder<'p> {
             None => line.push(&look, at, opacity, advance, &text),
         };
         let stroking = look.fill.is_none() && look.stroke.is_some();
+        let shown = self.glyph_text();
+        let operator = shown.fill_stroke.then_some(shown.operator);
         // A see-through stroke, or one over a see-through fill, goes on a line of such strokes
         // alone: [`import_lines`] makes one object of it and the line filled below it.
-        let over_fill = stroking && self.fill_pass.stroke(key, at, opacity, &text);
+        let over_fill = stroking && self.fill_pass.stroke(operator, key, at, opacity, &text);
+        let separate_pass = over_fill && operator.is_some();
         if look.fill.is_some() {
-            self.fill_pass.fill(key, at, opacity, &text);
+            self.fill_pass.fill(operator, key, at, opacity, &text);
         }
         // A stroke over a glyph filled before it, on the open line or one the same operator's
         // kerning finished: matched once its stroke pass ends.
         if let Some(s) = &look.stroke
             && stroking
+            && !separate_pass
         {
-            let glyph = glyph_run(o, m, drawn.clone(), opacity, ctm, overprint, self.glyph_text());
+            let glyph = glyph_run(o, m, drawn.clone(), opacity, ctm, overprint, shown);
             let (text, stroke) = (text.clone(), s.clone());
             let h = HeldStroke { font: key, at, opacity, text, stroke, overprint, glyph, actual: None, apart: false, first: (0, 0) };
             if self.hold_stroke(h) {
@@ -4263,6 +4294,7 @@ impl<'p> Builder<'p> {
         // A stroke over the glyph just filled (fill and stroke rendering).
         if let (Some(s), Some(line)) = (&look.stroke, &mut self.text)
             && stroking
+            && !separate_pass
             && line.stroke_filled(key, at, opacity, &text, s.clone(), overprint)
         {
             // Kept as outlines like the glyphs filled only (below), upright ones too: a vertical
@@ -4358,6 +4390,23 @@ fn unlike(glyphs: &[GlyphRun], own: Option<usize>, stroke: &GlyphRun) -> bool {
         same_opacity(own.opacity, stroke.opacity) && own.overprint == stroke.overprint && line(own).zip(line(stroke)).is_some_and(|(a, b)| a == b)
     };
     !own.and_then(|own| glyphs.get(own)).is_some_and(|own| own.draws_as(stroke) || alike(own))
+}
+
+/// Moving the character strokes above the fills is safe when no later text show paints over
+/// an earlier stroke. Keep the overlap work bounded on very long lines of type.
+fn round_strokes_clear_of_later_fills(glyphs: &[GlyphRun]) -> bool {
+    let Some(first) = glyphs.first() else { return true };
+    if glyphs.iter().all(|glyph| glyph.text.operator == first.text.operator) || glyphs.iter().all(|glyph| glyph.stroke.is_some()) {
+        return true;
+    }
+    if glyphs.len() > 256 {
+        return false;
+    }
+    let fills: Vec<_> = glyphs.iter().filter(|g| g.stroke.is_none()).map(|g| (g.text.operator, g.ink().bounds())).collect();
+    glyphs.iter().filter(|g| g.stroke.is_some()).all(|g| {
+        let ink = g.ink().bounds();
+        fills.iter().all(|&(operator, fill)| operator <= g.text.operator || !fill.overlaps(ink))
+    })
 }
 
 /// Those of `glyphs` whose indices are in `at`, which is sorted.

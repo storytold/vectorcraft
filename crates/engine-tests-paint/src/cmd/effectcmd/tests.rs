@@ -487,6 +487,36 @@ fn scribble_stores_an_earlier_variation_as_two_and_its_angle_within_180() {
     assert_eq!(params(&s), json!({"overlapVariation": 3, "spacingVariation": 1}));
 }
 
+/// `scribbleAngle: clockwise` turns the angle a Scribble takes, not another effect's; any other word
+/// but `counterclockwise` is refused.
+#[test]
+fn an_angle_given_clockwise_is_turned_for_a_scribble_only() {
+    for (effect, want) in [("stylize.scribble", -45.0), ("distort.twist", 45.0)] {
+        let (mut s, id) = session_with_rect();
+        s.execute("effect.apply", &json!({"effect": effect, "ids": [id.0], "item": null, "params": {"angle": 10}})).unwrap();
+        let edit = |way: &str| json!({"index": 0, "params": {"angle": 45}, "ids": [id.0], "item": null, "scribbleAngle": way});
+        let angle = |s: &Session| node(s, id).appearance.effects[0].params["angle"].as_f64();
+        assert!(s.execute("effect.setParams", &edit("left")).is_err());
+        assert_eq!(angle(&s), Some(10.0), "{effect}: a refused edit");
+        s.execute("effect.setParams", &edit("clockwise")).unwrap();
+        assert_eq!(angle(&s), Some(want), "{effect}, clockwise");
+        s.execute("effect.setParams", &edit("counterclockwise")).unwrap();
+        assert_eq!(angle(&s), Some(45.0), "{effect}, counterclockwise");
+    }
+    // A saved step's null angle is the default one, which was clockwise too.
+    let (mut s, id) = session_with_rect();
+    s.execute("effect.apply", &json!({"effect": "stylize.scribble", "ids": [id.0], "item": null, "params": {"angle": 10}})).unwrap();
+    let step = json!({"index": 0, "params": {"angle": null}, "ids": [id.0], "item": null, "scribbleAngle": "clockwise"});
+    s.replay("effect.setParams", &step).unwrap();
+    assert_eq!(node(&s, id).appearance.effects[0].params["angle"].as_f64(), Some(-30.0));
+
+    let step = json!({"index": 0, "params": {"spacing": 9}, "ids": [id.0], "item": null, "scribbleAngle": "clockwise"});
+    s.replay("effect.setParams", &step).unwrap();
+    let scribble = &node(&s, id).appearance.effects[0];
+    assert_eq!(scribble.params["spacing"].as_f64(), Some(9.0));
+    assert_eq!(scribble.params["angle"].as_f64(), Some(-30.0));
+}
+
 fn effects_for_test(s: &Session, id: NodeId) -> vectorcraft_doc::Node {
     effects::revolve_art(&node(s, id)).unwrap()
 }
