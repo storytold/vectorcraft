@@ -2,11 +2,14 @@
 //! delta says otherwise. A name this module does not know cannot be skipped safely, so parsing
 //! stops.
 
+use std::rc::Rc;
+
 use crate::Error;
 use crate::arrow::ArrowRec;
 use crate::container::Limits;
 use crate::cursor::{Cur, Piece, mul_size};
 use crate::mac;
+use crate::room::Room;
 
 /// `m11, m12, m13, m21, m22, m23` with `x' = m11·x + m12·y + m13`.
 pub(crate) type Matrix = [f64; 6];
@@ -260,7 +263,7 @@ pub(crate) enum Rec {
 pub(crate) struct RawFile {
     pub version: u16,
     pub recs: Vec<Rec>,
-    pub names: Vec<std::rc::Rc<str>>,
+    pub names: Vec<Rc<str>>,
     pub block_id: u32,
     pub props_id: u32,
     pub fallback: Option<(f64, f64)>,
@@ -290,15 +293,34 @@ struct Ctx<'a, 'b> {
     items: usize,
 }
 
-pub(crate) fn parse(c: &mut Cur<'_>, types: &[std::rc::Rc<str>], version: u16, limits: &Limits) -> Result<Vec<Rec>, Error> {
+pub(crate) fn parse(c: &mut Cur<'_>, types: &[Rc<str>], version: u16, limits: &Limits, mut room: Room) -> Result<Vec<Rec>, Error> {
     c.set_max_id(types.len());
     let mut ctx = Ctx { c, version, limits, nodes: 0, arrow_nodes: 0, items: 0 };
+    room.take_all::<Rec>(types.len())?;
     let mut recs = Vec::new();
-    recs.try_reserve(types.len()).map_err(|_| Error::new("the FreeHand file claims more records than can be read"))?;
+    recs.try_reserve_exact(types.len()).map_err(|_| crate::no_memory())?;
     for name in types {
-        recs.push(read_one(&mut ctx, name)?);
+        let (nodes, items) = (ctx.nodes + ctx.arrow_nodes, ctx.items);
+        let rec = read_one(&mut ctx, name)?;
+        // One record has at most 65,535 nodes and entries and one string, a few megabytes, so it is
+        // charged once it is read.
+        room.take_all::<Node3>(ctx.nodes + ctx.arrow_nodes - nodes)?;
+        room.take_all::<Prop>(ctx.items - items)?;
+        room.take_all::<u8>(held_bytes(&rec, version))?;
+        recs.push(rec);
     }
     Ok(recs)
+}
+
+/// The bytes of text and pictures that `rec` holds outside the record stream.
+fn held_bytes(rec: &Rec, version: u16) -> usize {
+    match rec {
+        Rec::Str(text) => text.len(),
+        Rec::LinkedFile { path, .. } => path.as_ref().map_or(0, String::len),
+        // A stream that is not compressed can belong to the file, and its pieces are copied.
+        Rec::Data(piece) if version < 9 => piece.bytes().len(),
+        _ => 0,
+    }
 }
 
 fn read_one(x: &mut Ctx<'_, '_>, name: &str) -> Result<Rec, Error> {
@@ -2000,7 +2022,8 @@ mod tests {
     fn mx_fill_markers_leave_their_holders_and_next_record_aligned() {
         let types = ["CharacterFill", "AttributeHolder", "ContentFill", "AttributeHolder", "AttributeHolder"].map(std::rc::Rc::<str>::from);
         let mut cursor = Cur::new(&[0, 0, 0, 1, 0, 0, 0, 3, 0, 2, 0, 4]);
-        let records = parse(&mut cursor, &types, 11, &Limits::default()).unwrap();
+        let limits = Limits::default();
+        let records = parse(&mut cursor, &types, 11, &limits, Room::new(&limits)).unwrap();
         assert!(matches!(
             records.as_slice(),
             [Rec::None, Rec::Holder { parent: 0, value: 1 }, Rec::None, Rec::Holder { parent: 0, value: 3 }, Rec::Holder { parent: 2, value: 4 }]

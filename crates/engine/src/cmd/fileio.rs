@@ -44,9 +44,14 @@ pub mod eps;
 mod export;
 pub(crate) use freehand::{freehand_font, seat_shape};
 
-/// Maximum input accepted by the FreeHand reader, in bytes.
+/// The bytes after which a file that is read whole is refused when it is a FreeHand drawing. Where the
+/// free memory is known, a drawing may have any number of chunks, so this is `usize::MAX`. Elsewhere, as
+/// in the web app, a drawing is one chunk, and this is the limit of its reader.
 pub fn freehand_input_limit() -> usize {
-    vectorcraft_freehand::Limits::default().max_input
+    match vectorcraft_doc::source::free_memory() {
+        Some(_) if !cfg!(target_family = "wasm") => usize::MAX,
+        _ => vectorcraft_freehand::Limits::default().max_input,
+    }
 }
 pub(crate) mod imagemap;
 mod imagepolicy;

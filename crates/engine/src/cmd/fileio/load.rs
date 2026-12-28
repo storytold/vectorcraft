@@ -6,7 +6,7 @@ use std::sync::Arc;
 use psdread::{PSD_SPOTS_LEFT_OUT, SpotError};
 use serde_json::{Value, json};
 use vectorcraft_color::cms::Cms;
-use vectorcraft_doc::source::SourceError;
+use vectorcraft_doc::source::{SourceError, need_memory};
 use vectorcraft_doc::source_icc::{InkSource, watch_inks, watch_inks_and_previews};
 use vectorcraft_doc::text::MAX_FILE_FONTS;
 use vectorcraft_doc::{CharStyle, Document, FileFont, FileFontFace, FileFonts, ImageBlob, LinkInfo, NodeId, NodeKind, TextObject, TextRun};
@@ -1655,7 +1655,7 @@ fn read_source(
             read.inks = noted;
             Ok((None, read))
         }
-        Err(error) if format.id != "freehand" || matches!(error, EngineError::Cancelled) => Err(error),
+        Err(error) if format.id != "freehand" || !blames_the_file(&error) => Err(error),
         // Any settings noted were for the drawing that couldn't be read.
         Err(error) => picture_in(file).map(|(pict, picture)| (Some(pict), Box::new(picture))).ok_or(error),
     }
@@ -1667,10 +1667,22 @@ fn read_boxed(read: reader::ReadSource, file: FileSource<'_>, reading: &Reading<
     read(file, reading).map(Box::new)
 }
 
+/// Whether `error` is about what the file holds, so that it may be a file of another format. A canceled
+/// read and one that the memory ended don't tell.
+pub(super) fn blames_the_file(error: &EngineError) -> bool {
+    match error {
+        EngineError::Cancelled => false,
+        EngineError::Other(why) => *why != SourceError::Memory.to_string(),
+        _ => true,
+    }
+}
+
 /// The PICT picture that `file` is, with its format, for a file that looks like a FreeHand drawing and
 /// can't be read as one. Only decoding can settle a collision with a plausible but unreadable stream.
 fn picture_in(file: FileSource<'_>) -> Option<(&'static Format, reader::Read)> {
-    if file.len() > super::freehand_input_limit() as u64 || !vectorcraft_metafile::is_pict(file.head()) {
+    // The picture is read whole, so a file past the limit of one chunk needs free memory for that.
+    let fits = file.len() <= vectorcraft_freehand::Limits::default().max_input as u64 || need_memory(file.len()).is_ok();
+    if !fits || !vectorcraft_metafile::is_pict(file.head()) {
         return None;
     }
     let pict = super::format("pict")?;
