@@ -51,6 +51,16 @@ impl CreateMode {
     }
 }
 
+/// The Create Mode that Make Repeater takes from `prefs`, by its name. A saved name that is not a mode stands for
+/// Create in Largest Object, the default.
+pub fn repeater_create_mode(prefs: &crate::Prefs) -> &'static str {
+    preferred(prefs).name()
+}
+
+fn preferred(prefs: &crate::Prefs) -> CreateMode {
+    CreateMode::named(&prefs.repeater_create_mode).unwrap_or(CreateMode::Largest)
+}
+
 /// The mode that a make with `p` uses: its `createMode`, else the preference. `None` when `p` names the
 /// boundary, and for a saved step or a call from a running filter plug-in without `createMode`, which cannot
 /// take the preference ([`Session::notes_preferences`]): these fill the largest path or compound path.
@@ -64,8 +74,7 @@ pub(super) fn create_mode(s: &Session, p: &Value, cmd: &str) -> Result<Option<Cr
         }
         return Ok(None);
     }
-    let preferred = || s.notes_preferences().then(|| CreateMode::named(&s.prefs.repeater_create_mode).unwrap_or(CreateMode::Largest));
-    Ok(asked.or_else(preferred))
+    Ok(asked.or_else(|| s.notes_preferences().then(|| preferred(&s.prefs))))
 }
 
 /// What the copies of a new Repeater fill.

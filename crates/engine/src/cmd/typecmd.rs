@@ -1321,9 +1321,13 @@ const REPEATER_OUTLINE_OMISSIONS: &str =
 const REPEATER_OUTLINE_EFFECTS: &str = "Expand the effects of the text that a Repeater fills before creating outlines.";
 
 /// Outline Repeater boundary text as one path with its first letter's paint.
-/// Return whether any paint or parts were omitted, or `None` for other text.
+/// Return whether any paint or parts were omitted, or `None` for other text and in a live object of a clipping path,
+/// which becomes the region it clips to ([`outline_live_clip`]).
 fn outline_filled_type(d: &mut Document, id: NodeId) -> Result<Option<bool>> {
     let Some(mut letters) = super::repeater::boundary_letters(d, id) else { return Ok(None) };
+    if matches!(super::flatten::clips_by(d, id), Clips::Part { live: Some(_), .. }) {
+        return Ok(None);
+    }
     let Some(n) = d.node(id).cloned() else { return Ok(None) };
     let NodeKind::Text(t) = &n.kind else { return Ok(None) };
     let reshaped = vectorcraft_render::effects::has_geometry(&n.appearance.effects);

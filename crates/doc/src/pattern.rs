@@ -3232,7 +3232,7 @@ impl RepeatSpec {
 
     /// A Repeater's grid frame: grid coordinates, with the center cell at the origin, to the
     /// document ([`crate::repeater::grid_frame`]). None for the other kinds, and for a boundary
-    /// that is not a path or compound path or has no area.
+    /// without a shape ([`Self::boundary_area`]) or whose shape has no area.
     pub fn repeater_frame(&self) -> Option<Affine> {
         let RepeatKind::Repeater(grid) = &self.kind else { return None };
         let (path, rule) = self.layout_outline(grid)?;

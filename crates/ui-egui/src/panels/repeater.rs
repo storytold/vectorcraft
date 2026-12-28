@@ -949,8 +949,9 @@ pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
             states.set(command, state);
         }
     }
+    let chosen = vectorcraft_engine::cmd::repeater_create_mode(&app.session.prefs);
     for (mode, label) in CREATE_MODES {
-        states.set(create_mode_ref(mode), CommandState::new().title(tl!(label)).checked(app.session.prefs.repeater_create_mode == mode));
+        states.set(create_mode_ref(mode), CommandState::new().title(tl!(label)).checked(chosen == mode));
     }
 }
 
@@ -1303,6 +1304,9 @@ mod tests {
         assert_eq!(checked(&app), [false, true, false]);
         assert!(app.run(CREATE_MODE, json!({"mode": "none"})).is_err());
         assert_eq!(checked(&app), [false, true, false], "an unknown mode changes nothing");
+        // A mode that a saved preference names and this build does not know.
+        app.session.prefs.repeater_create_mode = "smallest".into();
+        assert_eq!(checked(&app), [true, false, false], "Make fills the largest object");
     }
 
     /// A save dialog's OK saves nothing once another document is the active one, though that document has a

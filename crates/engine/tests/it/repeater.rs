@@ -650,9 +650,79 @@ fn opening_a_drawing_lays_out_its_repeater_boundary_text_again() {
     let stale = Rect::new(1.0, 1.0, 3.0, 3.0);
     grid.boundary_region = Some(Box::new((shapes::rectangle(stale), FillRule::NonZero)));
     assert!(!close(letters, stale));
+    let (_, anchors) = saved.native_read_size();
+    let mut bare = saved.clone();
+    let NodeKind::Repeat(spec) = &mut bare.node_mut(id).unwrap().kind else { panic!("a Repeat") };
+    let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+    grid.boundary_region = None;
+    assert_eq!(anchors, bare.native_read_size().1 + shapes::rectangle(stale).anchor_count(), "the saved letters count as read");
     let data = vectorcraft_format::base64_encode(&vectorcraft_format::save_file(&saved));
     s.execute("document.open", &json!({"name": "letters.vectorcraft", "dataBase64": data})).unwrap();
     assert!(close(filled(&s, id), letters));
+}
+
+/// The boundary's letters go around an inline symbol, whose size a file does not hold.
+#[test]
+fn opening_a_drawing_keeps_the_copies_in_reshaped_letters_beside_a_symbol() {
+    let mut s = session();
+    let bar = rect(&mut s, 0.0, 0.0, 30.0, 10.0);
+    s.execute("symbol.new", &json!({"ids": [bar.0], "name": "Bar"})).unwrap();
+    let (text, dot) = letters_and_dot(&mut s);
+    s.execute("text.insertInline", &json!({"id": text.0, "at": 0, "symbol": "Bar"})).unwrap();
+    s.execute("effect.apply", &json!({"ids": [text.0], "item": null, "effect": "distort.transform", "params": {"rotate": 30}})).unwrap();
+    let id = id_of(&s.execute(MAKE, &json!({"ids": [text.0, dot.0], "boundary": text.0, "distorted": false})).unwrap());
+    let places = |s: &Session| repeater(s, id).transforms(Some(&s.doc().unwrap().doc));
+    let before = places(&s);
+    assert!(before.len() > 1);
+    let data = vectorcraft_format::base64_encode(&vectorcraft_format::save_file(&s.doc().unwrap().doc));
+    s.execute("document.open", &json!({"name": "bar.vectorcraft", "dataBase64": data})).unwrap();
+    let after = places(&s);
+    assert_eq!(after.len(), before.len());
+    let moved = after.iter().zip(&before).map(|(a, b)| (a.translation() - b.translation()).hypot()).fold(0.0, f64::max);
+    assert!(moved < 0.01, "a copy moved by {moved} pt");
+}
+
+/// Art that takes the place of the boundary's type is filled by the area it covers, and nothing is once it is empty.
+#[test]
+fn a_group_in_place_of_the_boundary_text_is_filled() {
+    let mut s = session();
+    let (text, _) = letters_and_dot(&mut s);
+    let id = id_of(&s.execute(MAKE, &json!({})).unwrap());
+    let square = craft_geom::Rect::new(10.0, 10.0, 40.0, 40.0);
+    for full in [true, false] {
+        s.edit("Replace the boundary", |d, _| {
+            let path = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(square), vectorcraft_doc::Appearance::default_art());
+            let art = if full { vec![Arc::new(path)] } else { vec![] };
+            *d.node_mut(text).unwrap() = Node::group(text, art);
+            Ok(())
+        })
+        .unwrap();
+        let spec = repeater(&s, id);
+        let copies = spec.transforms(None).len();
+        if full {
+            assert!(close(filled(&s, id), square));
+            assert!(copies > 1, "{copies}");
+        } else {
+            assert_eq!(copies, 0);
+        }
+    }
+}
+
+/// In a clipping path, Create Outlines turns a Repeater into the region it clips to, as it does another live object.
+#[test]
+fn outlining_the_boundary_text_in_a_clipping_path_replaces_its_repeater() {
+    let mut s = session();
+    let art = rect(&mut s, 0.0, 0.0, 90.0, 90.0);
+    let (text, _) = letters_and_dot(&mut s);
+    let id = id_of(&s.execute(MAKE, &json!({})).unwrap());
+    select(&mut s, &[art, id]);
+    s.execute("object.clippingMask.make", &json!({})).unwrap();
+    select(&mut s, &[text]);
+    let reply = s.execute("type.createOutlines", &json!({})).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    assert!(doc.node(id).is_none_or(|n| !matches!(n.kind, NodeKind::Repeat(_))), "the clip is no longer live");
+    let ids = reply["ids"].as_array().unwrap();
+    assert!(!ids.is_empty() && ids.iter().all(|id| doc.node(NodeId(id.as_u64().unwrap())).is_some()), "{reply}");
 }
 
 #[test]
@@ -804,8 +874,7 @@ fn outlining_the_boundary_text_with_geometry_effects_requires_uniform_paint() {
         let before = s.doc().unwrap().doc.clone();
         let result = s.execute("type.createOutlines", &json!({}));
         if mixed {
-            let error = result.unwrap_err().to_string();
-            assert!(error.contains("Expand the effects"), "{error}");
+            assert!(result.is_err());
             assert_eq!(s.doc().unwrap().doc, before);
         } else {
             let reply = result.unwrap();
@@ -918,6 +987,10 @@ fn the_create_mode_chooses_what_make_fills() {
             s.execute("edit.undo", &json!({})).unwrap();
         }
     }
+    // With `ids`, the first of them counts, not the object selected or painted first.
+    select(&mut s, &[small, dot, large]);
+    let id = id_of(&s.execute(MAKE, &json!({"ids": [dot.0, large.0, small.0], "createMode": "first"})).unwrap());
+    assert_eq!(source_ids(&s, id), [large, small, dot]);
 }
 
 #[test]

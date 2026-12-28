@@ -1093,6 +1093,33 @@ fn a_repeater_keeps_a_path_as_its_boundary() {
     assert_eq!(children(&s, group), [a, b]);
 }
 
+/// An order may make type or an image the boundary of a Repeater, which then fills its letters or its frame.
+#[test]
+fn a_repeater_takes_text_and_an_image_as_its_boundary() {
+    let (mut s, [a, ..]) = {
+        let (s, _, ids) = three_rectangles();
+        (s, ids)
+    };
+    let text = id(&s.execute("text.create", &json!({"x": 10, "y": 90, "text": "HI", "size": 60, "font": "Inter"})).unwrap());
+    let mut png = Vec::new();
+    let pixels = image::RgbaImage::from_pixel(4, 4, image::Rgba([255, 0, 0, 255]));
+    pixels.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    s.execute("file.place", &json!({"name": "red.png", "dataBase64": vectorcraft_format::base64_encode(&png), "at": [20, 20]})).unwrap();
+    let picture = s.active().unwrap().selection.objects[0].0;
+    let boundary = id(&s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 300, "height": 300})).unwrap());
+    let params = json!({"ids": [a, text, picture, boundary], "boundary": boundary});
+    let repeater = id(&s.execute("object.repeater.make", &params).unwrap());
+    for order in [[a, boundary, picture, text], [a, boundary, text, picture]] {
+        patch(&mut s, &json!({"order": [{"parent": repeater, "children": order}]})).unwrap();
+        assert_eq!(children(&s, repeater), order);
+        let doc = &s.active().unwrap().doc;
+        let vectorcraft_doc::NodeKind::Repeat(spec) = &doc.node(NodeId(repeater)).unwrap().kind else { panic!("a Repeat") };
+        let area = spec.boundary_area().unwrap().geometric_bounds().unwrap();
+        assert!(area.width() > 0.0 && area.height() > 0.0, "{area:?}");
+        assert_eq!(spec.boundary().unwrap().id, NodeId(order[3]));
+    }
+}
+
 /// Ruler guides stay above a layer's art, wherever an order lists them.
 #[test]
 fn ruler_guides_stay_above_the_art() {

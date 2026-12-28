@@ -14320,7 +14320,8 @@ kind. With `nest` omitted or false, the command switches the selected repeat onl
 explicit `ids` creates a new repeat around those objects, including an existing repeat. The nested actions follow
 Open Repeat Options After Making a Repeat just like the ordinary menu actions.
 
-`object.repeater.make` makes a Repeater from two or more outermost objects (`ids`, else the selection).
+`object.repeater.make` makes a Repeater from two or more outermost objects (`ids`, else the selection), or from one
+or more with `createMode` `all`.
 `boundary` names one of those objects, a path, compound path, text object or image that the copies fill. Type is
 filled by its letters, without strokes or inline graphics, and the copies follow edits of the text and its fonts. An
 image is filled by its frame. Create Outlines turns the type into one path of its letters, which keeps the copies and
@@ -14334,7 +14335,7 @@ bounds area, favoring the backmost object in a tie. It passes over guide paths a
 If `ids` names a group, its larger child path, and a smaller separate path, the separate path becomes the boundary.
 `first` takes the first of `ids`, or the object that was selected first, and returns an error when it cannot be a
 boundary. `all` repeats every object given, and one is enough: the Repeater gets a new rectangle without paint as its
-boundary, three cells across and down around the middle of the objects, and `clipped` starts off when the call has no
+boundary, as wide and high as three steps of the grid around the middle of the objects, and `clipped` starts off when the call has no
 starting settings. `all` with a `boundary` is an error. Without `createMode` the command uses the
 `repeaterCreateMode` preference and records the mode in the journal. A saved step or a call from a running filter
 plug-in without it fills the largest path or compound path.

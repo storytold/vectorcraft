@@ -1608,8 +1608,12 @@ pub(super) fn refresh_repeaters(st: &mut DocState, inputs: cmd::repeater::Render
     Ok(true)
 }
 
-/// Refresh saved Repeater boundaries that depend on the fonts used to open the document.
-pub(crate) fn sample_loaded_repeaters(doc: Document) -> Result<Document> {
+/// The warning of an opened document whose Repeaters keep the letters saved for them.
+const SAVED_LETTERS_KEPT: &str = "The letters that a Repeater fills could not be laid out again, so its copies fill the letters saved in the file";
+
+/// `doc`, just read, with the letters that its Repeaters fill laid out in the fonts now, and a warning when that
+/// fails and the saved letters stay.
+pub(crate) fn sample_loaded_repeaters(doc: Document) -> Result<(Document, Option<&'static str>)> {
     fn holds_text_boundary(n: &Node) -> bool {
         matches!(&n.kind, NodeKind::Repeat(spec) if spec.boundary().is_some_and(|b| matches!(b.kind, NodeKind::Text(_))))
             || n.extras().mask.as_ref().is_some_and(|mask| holds_text_boundary(&mask.art))
@@ -1617,21 +1621,25 @@ pub(crate) fn sample_loaded_repeaters(doc: Document) -> Result<Document> {
     }
 
     if !text_trees(&doc).any(|tree| holds_text_boundary(tree)) {
-        return Ok(doc);
+        return Ok((doc, None));
     }
-    let doc = Arc::new(doc);
     let _fonts = vectorcraft_text::FontDb::global().lend_document_composite_fonts(&doc.composite_fonts);
     let _limit = vectorcraft_doc::canvas::CoordLimit::set(doc.coord_limit());
-    let doc = match sample_repeaters(&doc, &mut Default::default(), &mut None, cmd::repeater::RenderInputs::Fonts) {
-        Ok(Some(sampled)) => sampled,
-        Ok(None) => doc,
+    // A file does not hold the sizes of the symbols that type shows inline, which its letters are set around.
+    let mut doc = doc;
+    let read = doc.clone();
+    let _ = cmd::inline::refresh(None, &read, &mut doc);
+    let doc = Arc::new(doc);
+    let (doc, warning) = match sample_repeaters(&doc, &mut Default::default(), &mut None, cmd::repeater::RenderInputs::Fonts) {
+        Ok(Some(sampled)) => (sampled, None),
+        Ok(None) => (doc, None),
         Err(EngineError::Cancelled) => return Err(EngineError::Cancelled),
         Err(e) => {
             log::warn!("Repeaters opened with their previous boundary samples: {e}");
-            doc
+            (doc, Some(SAVED_LETTERS_KEPT))
         }
     };
-    Ok(Arc::unwrap_or_clone(doc))
+    Ok((Arc::unwrap_or_clone(doc), warning))
 }
 
 /// `doc` with what its Repeaters store of their boundaries refreshed after `inputs` changed, `None`

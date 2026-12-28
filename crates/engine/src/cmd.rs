@@ -1018,8 +1018,9 @@ pub use patterncmds::selected_repeats;
 /// refuses. Only the command itself checks that the result stays within the canvas range.
 pub use repeater::can_make_repeater;
 
-/// The reason Make Repeater gives when no object can be the boundary.
-pub use repeater::REPEATER_BOUNDARY_KINDS;
+/// The reason Make Repeater gives when no object can be the boundary, and the Create Mode it takes from the
+/// preferences.
+pub use repeater::{REPEATER_BOUNDARY_KINDS, repeater_create_mode};
 
 /// Which settings the next Make Repeater starts from, for a frontend that keeps [`can_make_repeater`]'s result.
 pub use repeater::last::{RepeaterStartKey, repeater_start_key};
