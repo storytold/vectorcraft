@@ -6,6 +6,10 @@ use vectorcraft_engine::Session;
 use super::*;
 use crate::dialogs::{symbol_delete, symbol_options};
 use crate::tests::panel_harness::Panel;
+use craft::ui::primitives::textures::{ThumbRender, ThumbRequest, ThumbSource as _};
+use vectorcraft_doc::Node;
+use vectorcraft_ui_dialogs::panels::symbols::testing::{render_art, render_thumb, thumb_px};
+use vectorcraft_ui_dialogs::panels::symbols::{SymbolPictures, SymbolThumb};
 
 include!("../../tests/support/panels/symbols/tests.rs");
 
@@ -68,6 +72,22 @@ fn thumbnails_show_the_symbols_a_symbol_nests() {
         let (painted, red) = painted(&img);
         assert!(painted > 0 && red * 10 >= painted * 9, "the nested Dot paints it: {painted} painted, {red} red");
     }
+}
+
+/// Don't Fill Open Paths takes the fills of the open paths in a symbol's preview, so an unchanged symbol
+/// gets a new thumbnail key.
+#[test]
+fn symbol_thumbnail_keys_follow_dont_fill_open_paths() {
+    let mut off = Document::new(100.0, 100.0);
+    let art = Node::group(off.alloc_id(), vec![]);
+    off.symbols.push(vectorcraft_doc::Symbol { name: "Plain".into(), art: Arc::new(art), dynamic: false });
+    let mut on = off.clone();
+    // The keys hold the active color settings, which another test can change.
+    vectorcraft_color::cms::with_active(vectorcraft_color::cms::active(), || {
+        assert_eq!(Thumbs::of(&off).key("Plain"), Thumbs::of(&on).key("Plain"));
+        on.setup.dont_fill_open_paths = true;
+        assert_ne!(Thumbs::of(&off).key("Plain"), Thumbs::of(&on).key("Plain"));
+    });
 }
 
 /// A symbol with a nested symbol replaced for one instance is not listed, and has a picture key for

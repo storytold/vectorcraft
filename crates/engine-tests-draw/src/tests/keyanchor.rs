@@ -719,6 +719,17 @@ fn smooth_keeps_the_key_on_the_surviving_coincident_turn() {
 }
 
 #[test]
+fn smooth_keeps_the_key_on_a_closed_hairpin_turn() {
+    let mut s = session();
+    // Closed path with a hairpin turn at anchor 2 (40, 0) where segments 1->2 and 2->3 turn back 180 deg,
+    // plus collinear midpoints so smoothing modifies the path.
+    let id = keyed(&mut s, "M0 0 L20 0 L40 0 L20 0 L10 30 L0 15 Z", json!([[0, 2], [0, 4]]), [0, 2]);
+    s.execute("object.path.smooth", &json!({"ids": [id.0], "level": 50})).unwrap();
+    assert_eq!(key_at(&s), Some((40.0, 0.0)));
+    assert!(key_anchor(&s).is_some());
+}
+
+#[test]
 fn simplify_keeps_the_key_on_the_restored_closed_path_start() {
     let mut s = session();
     let id = keyed(&mut s, "M50 0 L75 0 L100 0 L100 100 L0 100 L0 0 L25 0 Z", json!([[0, 0], [0, 2]]), [0, 0]);
@@ -1520,6 +1531,37 @@ fn changing_one_angle_of_a_sliced_ring_keeps_the_key_on_the_other_cut() {
     let at = key_at(&s);
     s.execute("addon.pathtools.shape.set", &json!({"id": id.0, "sliceEnd": 90})).unwrap();
     assert_eq!((key_anchor(&s), key_at(&s)), (Some((id, (0, 0))), at));
+}
+
+#[test]
+fn opening_a_sliced_ring_keeps_the_key_on_its_hole() {
+    let mut s = session();
+    let r = s
+        .execute(
+            "addon.pathtools.shape.create",
+            &json!({"kind": "ring", "center": [200, 150], "width": 100, "height": 100, "sliceStart": 0, "sliceEnd": 90}),
+        )
+        .unwrap();
+    let id = NodeId(r["id"].as_u64().unwrap());
+    // The closed slice's last anchor, where its hole starts, is the last of the open one's second contour.
+    let last = pts(&s, id).len() - 1;
+    s.execute("select.anchors", &json!({"id": id.0, "anchors": [[0, 0], [0, last]], "mode": "set"})).unwrap();
+    s.execute("select.key", &json!({"id": id.0, "anchor": [0, last]})).unwrap();
+    let at = key_at(&s);
+    s.execute("addon.pathtools.shape.set", &json!({"id": id.0, "sliceOpen": true})).unwrap();
+    assert_eq!(key_at(&s), at);
+    assert_eq!(key_anchor(&s).map(|(n, (contour, _))| (n, contour)), Some((id, 1)));
+}
+
+#[test]
+fn opening_a_slice_drops_a_key_on_its_center() {
+    let mut s = session();
+    let r = s.execute("addon.pathtools.shape.create", &json!({"kind": "ellipse", "center": [200, 150], "sliceStart": 0, "sliceEnd": 90})).unwrap();
+    let id = NodeId(r["id"].as_u64().unwrap());
+    s.execute("select.anchors", &json!({"id": id.0, "anchors": [[0, 0], [0, 1]], "mode": "set"})).unwrap();
+    s.execute("select.key", &json!({"id": id.0, "anchor": [0, 0]})).unwrap();
+    s.execute("addon.pathtools.shape.set", &json!({"id": id.0, "sliceOpen": true})).unwrap();
+    assert_eq!(key_anchor(&s), None);
 }
 
 #[test]

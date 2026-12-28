@@ -491,6 +491,112 @@ fn review13_background_only_clip_identity() {
     }
 }
 
+/// Each frame of a clipping story has its identity on one element, even when it paints only its background.
+#[test]
+fn the_frames_of_a_clipping_story_keep_one_identity_each() {
+    for characters in [false, true] {
+        let mut d = Document::new(200.0, 100.0);
+        let looks = [
+            ("filled", characters, false, false),
+            ("stroked", false, characters, false),
+            ("both", characters, characters, false),
+            ("frame-only", false, false, false),
+            ("shadowed-frame", false, false, true),
+        ];
+        let frames = looks.map(|(name, fill, stroke, shadow)| {
+            let mut t = point("Hi");
+            t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 160.0, 80.0)) };
+            t.type_path_paint = Some(Box::new(Appearance::default_art()));
+            for r in &mut t.runs {
+                let paint = |on: bool| if on { Paint::solid(vectorcraft_color::Color::BLACK) } else { Paint::None };
+                (r.style.fill, r.style.stroke, r.style.stroke_width) = (paint(fill), paint(stroke), 1.0);
+            }
+            let mut n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+            n.name = Some(name.into());
+            n.edit_attrs(|a| a.data.push(("role".into(), name.into())));
+            if shadow {
+                n.appearance.effects.push(vectorcraft_doc::Effect {
+                    id: "stylize.dropShadow".into(),
+                    params: serde_json::json!({"x": 10, "y": 10, "blur": 2}),
+                    visible: true,
+                });
+            }
+            Arc::new(n)
+        });
+        let mut story = Node::group(d.alloc_id(), frames.to_vec());
+        story.name = Some("story".into());
+        story.extras_mut().clip_pieces = true;
+        let mut g = Node::group(d.alloc_id(), vec![Arc::new(story)]);
+        g.set_clips(true);
+        d.insert(Some(d.layers[0].id), 0, g).unwrap();
+        let svg = crate::export(&d, &crate::ExportOptions::default());
+        assert_eq!(svg.matches("id=\"story\"").count(), 1, "{svg}");
+        for (name, ..) in looks {
+            assert_eq!(svg.matches(&format!("id=\"{name}\"")).count(), 1, "{name}: {svg}");
+            assert_eq!(svg.matches(&format!("data-role=\"{name}\"")).count(), 1, "{name}: {svg}");
+        }
+    }
+}
+
+#[test]
+fn a_baked_clipping_story_writes_a_painted_frames_identity_once() {
+    let mut d = Document::new(200.0, 100.0);
+    let mut text = point("Hi");
+    text.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 80.0, 80.0)) };
+    for run in &mut text.runs {
+        run.style.stroke = Paint::solid(vectorcraft_color::Color::BLACK);
+        run.style.stroke_width = 1.0;
+    }
+    let mut painted = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text.clone())));
+    painted.name = Some("Painted frame".into());
+    painted.edit_attrs(|a| a.data.push(("role".into(), "painted-frame".into())));
+
+    text.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(80.0, 0.0, 160.0, 80.0)) };
+    let mut moved = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)));
+    moved.appearance.effects.push(vectorcraft_doc::Effect {
+        id: "distort.transform".into(),
+        params: serde_json::json!({"moveH": 10}),
+        visible: true,
+    });
+    let mut story = Node::group(d.alloc_id(), vec![Arc::new(painted), Arc::new(moved)]);
+    story.extras_mut().clip_pieces = true;
+    let mut group = Node::group(d.alloc_id(), vec![Arc::new(story)]);
+    group.set_clips(true);
+    d.insert(Some(d.layers[0].id), 0, group).unwrap();
+
+    let svg = crate::export(&d, &crate::ExportOptions::default());
+    assert_eq!(svg.matches("id=\"Painted_frame\"").count(), 1, "{svg}");
+    assert!(!svg.contains("id=\"Painted_frame-2\""), "{svg}");
+    assert_eq!(svg.matches("data-name=\"Painted frame\"").count(), 1, "{svg}");
+    assert_eq!(svg.matches("data-role=\"painted-frame\"").count(), 1, "{svg}");
+}
+
+#[test]
+fn svg_source_marks_the_fill_copy_of_a_path_clipping_with_type() {
+    use craft_svg::tree::usvg::roxmltree;
+
+    let mut doc = Document::new(200.0, 100.0);
+    let text = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(point("Hi"))));
+    let mut appearance = Appearance::default_art();
+    appearance.fill_mut().unwrap().blend = BlendMode::Multiply;
+    appearance.stroke_mut().unwrap().blend = BlendMode::Multiply;
+    let path_id = doc.alloc_id();
+    let path = Node::path(path_id, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), appearance);
+    let mut pieces = Node::group(doc.alloc_id(), vec![Arc::new(text), Arc::new(path)]);
+    pieces.extras_mut().clip_pieces = true;
+    let mut group = Node::group(doc.alloc_id(), vec![Arc::new(pieces)]);
+    group.set_clips(true);
+    doc.insert(Some(doc.layers[0].id), 0, group).unwrap();
+
+    let source = crate::source::project(&doc).source;
+    let path_key = crate::source::PATH_KEY;
+    assert_eq!(source.matches(path_key).count(), 1, "{source}");
+    let xml = roxmltree::Document::parse(&source).unwrap();
+    let marked = xml.descendants().find(|node| node.attribute(path_key) == Some("true")).unwrap();
+    let owner = marked.ancestors().skip(1).find_map(|node| node.attribute("data-vc-source-node"));
+    assert_eq!(owner, Some(path_id.0.to_string().as_str()), "{source}");
+}
+
 /// Separating a frame to bake its effects keeps the text object's SVG identity on one element.
 #[test]
 fn baked_type_frame_keeps_one_text_identity() {
@@ -754,5 +860,58 @@ fn review13_frame_pattern_preserves_tile_attributes() {
         let svg = crate::export(&d, &crate::ExportOptions::default());
         assert_eq!(svg.matches("id=\"pattern-owner\"").count(), 1, "resource export restores the caller's identity scope: {svg}");
         assert!(svg.contains("tile-art") && svg.contains("data-source=\"tile\""), "{svg}");
+    }
+}
+
+#[test]
+fn live_hyphens_write_the_character_in_their_own_face() {
+    let db = FontDb::global();
+    for (family, character) in [("Svg Unicode Dash", '\u{2010}'), ("Svg Ascii Dash", '-')] {
+        db.add_font(vectorcraft_text::test_fonts::limited_font(family, &family.replace(' ', ""), &character.to_string()).unwrap());
+        let face = db.face(family, "Regular").unwrap();
+        let t = point("a");
+        let mut lay = vectorcraft_text::layout(db, &t);
+        let g = &mut lay.glyphs[0];
+        g.len = 0;
+        g.font_id = face.id();
+        g.gid = face.glyph_for(character);
+        let lines = text_lines(&t, &lay, false);
+        assert_eq!(lines.iter().flat_map(|l| &l.segs).map(|s| s.text.as_str()).collect::<String>(), character.to_string());
+        assert_eq!(drawn_hyphen(&lay.glyphs[0]), Some(character.to_string().as_str()));
+    }
+}
+
+#[test]
+fn a_hyphen_without_a_printable_character_requires_outlines() {
+    let db = FontDb::global();
+    let family = "Svg Soft Dash";
+    db.add_font(vectorcraft_text::test_fonts::limited_font(family, "SvgSoftDash-Regular", "\u{ad}").unwrap());
+    let face = db.face(family, "Regular").unwrap();
+    let mut lay = vectorcraft_text::layout(db, &point("a"));
+    let g = &mut lay.glyphs[0];
+    g.len = 0;
+    g.font_id = face.id();
+    g.gid = face.glyph_for('\u{ad}');
+    assert_ne!(g.gid, 0);
+    assert_eq!(face.glyph_for('-'), 0);
+    assert_eq!(face.glyph_for('\u{2010}'), 0);
+    assert_eq!(drawn_hyphen(g), None);
+    assert!(lacks_printable_hyphen(g));
+}
+
+/// A tatweel the layout adds needs no outlines, but a soft hyphen drawn with the tatweel's glyph does.
+#[test]
+fn a_soft_hyphen_with_the_tatweels_glyph_requires_outlines() {
+    let db = FontDb::global();
+    for (family, characters, lacks) in [("Svg Tatweel", "\u{640}", false), ("Svg Tatweel Dash", "\u{640}\u{ad}", true)] {
+        db.add_font(vectorcraft_text::test_fonts::one_glyph_font(family, &family.replace(' ', ""), characters).unwrap());
+        let face = db.face(family, "Regular").unwrap();
+        let mut lay = vectorcraft_text::layout(db, &point("a"));
+        let g = &mut lay.glyphs[0];
+        g.len = 0;
+        g.font_id = face.id();
+        g.gid = face.glyph_for('\u{640}');
+        assert_ne!(g.gid, 0, "{family}");
+        assert_eq!(lacks_printable_hyphen(g), lacks, "{family}");
     }
 }

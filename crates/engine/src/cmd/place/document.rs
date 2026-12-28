@@ -22,7 +22,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
 use craft_geom::{Affine, Rect};
-use vectorcraft_color::cms;
+use vectorcraft_color::cms::{self, Intent, ProfileKind};
 use vectorcraft_doc::links::hash_bytes;
 use vectorcraft_doc::placed_document::{PREVIEW_MAX, PREVIEW_PX_PER_PT, key_for, unread_links};
 use vectorcraft_doc::source_icc::{InkSource, note_inks, watch_inks};
@@ -30,6 +30,7 @@ use vectorcraft_doc::{ColorMode, Document, ImageBlob, LinkInfo, Node, NodeKind, 
 use vectorcraft_flatten::placed::group;
 use vectorcraft_pdf::CropTo;
 
+use super::super::expand::{clear_own_paint, discard_own_paint};
 use super::super::fileio;
 use super::super::links::{AlternatePaths, LinkBase, OutputSearch};
 use super::super::{EngineError, NodeId, Result, bad};
@@ -71,19 +72,19 @@ pub(crate) fn is_postscript(bytes: &[u8]) -> bool {
 /// The editing data of the `.ai` file `name` (`bytes`) when its PDF part is only a placeholder, or
 /// can't be read:
 /// the document its pages are read from ([`super::pdf_art`]), with the files it links. `None` for
-/// other files.
-pub(crate) fn editing_data(name: &str, bytes: &[u8]) -> Option<Document> {
+/// other files. The file is read without a copy of it.
+pub(crate) fn editing_data(name: &str, bytes: &Arc<Vec<u8>>) -> Option<Document> {
     if !is_pdf(name, bytes) {
         return None;
     }
     let opts = fileio::LoadOptions::default();
     vectorcraft_doc::cancel::check().ok()?;
-    let opened = vectorcraft_pdf::open_pdf(bytes, None).ok();
+    let opened = vectorcraft_pdf::open_shared_pdf(bytes, None).ok();
     let read = match &opened {
         Some(opened) => fileio::opened_page_document(bytes, opened, 0, &opts),
-        None => fileio::page_document(bytes, 0, &opts),
+        None => fileio::shared_page_document(bytes, 0, &opts),
     };
-    match fileio::page_or_editing_data(name, bytes, opened.as_ref(), &opts, 0, read) {
+    match fileio::page_or_editing_data(name, bytes.into(), opened.as_ref(), &opts, 0, read) {
         Ok((doc, _, true)) => Some(doc),
         _ => None,
     }
@@ -144,26 +145,26 @@ pub(crate) struct DocumentArt {
 /// page `page` of the PDF or `.ai` file `name`, clipped to its box `page_box` unless `bounding`
 /// ([`super::pdf_art`]); or the art of the EPS or PostScript file `name` ([`is_postscript`]) on
 /// its page `page`, clipped to its bounding box unless `bounding`, as placing it without Link reads
-/// it.
-pub(crate) fn document_art(
+/// it. A PDF the caller shares is read without a copy of it.
+pub(crate) fn document_art<'a>(
     name: &str,
-    bytes: &[u8],
+    bytes: impl Into<fileio::FileBytes<'a>>,
     path: Option<&str>,
     page: u32,
     bounding: bool,
     page_box: PageBox,
     cmd: &str,
 ) -> Result<DocumentArt> {
-    opened_document_art(name, (bytes, None, false), Some(LinkBase::file(path)), page, bounding, page_box, cmd)
+    opened_document_art(name, (bytes.into(), None, false), Some(LinkBase::file(path)), page, bounding, page_box, cmd)
 }
 
-/// [`document_art`] of `bytes` and, for a PDF already read, `opened`: the PDF `bytes` as
+/// [`document_art`] of `source` and, for a PDF already read, `opened`: the PDF `source` as
 /// [`vectorcraft_pdf::open_pdf`] read it without a password, so its page is read without reading
 /// the file again. `linked_pages` means the linked-pages command already checked the file's editing
 /// attachment once, before reading its pages.
 fn opened_document_art(
     name: &str,
-    (bytes, opened, linked_pages): (&[u8], Option<&vectorcraft_pdf::Opened>, bool),
+    (source, opened, linked_pages): (fileio::FileBytes<'_>, Option<&vectorcraft_pdf::Opened>, bool),
     base: Option<LinkBase<'_>>,
     page: u32,
     bounding: bool,
@@ -171,6 +172,7 @@ fn opened_document_art(
     cmd: &str,
 ) -> Result<DocumentArt> {
     let file = fileio::file_name(name);
+    let bytes = source.bytes();
     let pdf = is_pdf(name, bytes);
     if !pdf && !is_native(name, bytes) && !is_postscript(bytes) {
         return Err(bad(cmd, format!("`{file}` isn't a VectorCraft document, a PDF or a PDF-compatible .ai file")));
@@ -180,7 +182,7 @@ fn opened_document_art(
     }
     if pdf {
         let o = fileio::LoadOptions { crop: crop_to(page_box), ..Default::default() };
-        return super::pdf_art(name, (bytes, opened, !linked_pages), base, page as usize, o, bounding, cmd);
+        return super::pdf_art(name, (source, opened, !linked_pages), base, page as usize, o, bounding, cmd);
     }
     // A VectorCraft document, or an EPS or PostScript file: the document our EPS files carry, else
     // what its PostScript draws.
@@ -323,7 +325,7 @@ fn for_drawing(mut doc: Document, art: Node) -> (Document, Node) {
 /// ([`vectorcraft_doc::placed_document::set_loader`]).
 /// `None` past [`MAX_NESTED_READS`] placed documents read inside one another: opening a file can
 /// draw the placed documents in it, whose files can place others.
-pub(crate) fn read_document(p: &PlacedDocument, bytes: &[u8]) -> Option<(Document, Node, Rect)> {
+pub(crate) fn read_document(p: &PlacedDocument, bytes: &Arc<Vec<u8>>) -> Option<(Document, Node, Rect)> {
     let _drawing = Drawing::enter()?;
     // The document model keeps what is read, its type as measured here: in the installed fonts.
     let _fonts = vectorcraft_text::FontWait::current().waiting().enter();
@@ -388,6 +390,22 @@ pub(crate) struct Source {
 }
 
 impl Source {
+    /// The file that `p`, a placed document read earlier, shows, with its content `blob`, to show again
+    /// in a document of `color_mode`. Its key tells the PSD spot settings it was read with already.
+    pub(crate) fn shown_by(p: &PlacedDocument, blob: ImageBlob, color_mode: ColorMode) -> Self {
+        Self {
+            blob,
+            key: p.key.clone(),
+            page_box: p.page_box,
+            frame: Rect::new(0.0, 0.0, p.width, p.height),
+            warnings: vec![],
+            color_mode,
+            spot_psd_settings: None,
+            spot_psd_profile_ids: (None, None),
+            editing_data: false,
+        }
+    }
+
     /// Whether reading the file with the color settings `active` gives its PSD spot channels the
     /// same process equivalents.
     fn same_spot_settings(&self, active: &cms::Cms) -> bool {
@@ -398,9 +416,19 @@ impl Source {
 
 /// The VectorCraft document `name` (`bytes`, from `path` when there is one) read for showing
 /// artboard `page`, or the PDF or `.ai` file for showing page `page` clipped to its box
-/// `page_box` (its art's bounds when `bounding`).
-pub(crate) fn source(name: &str, bytes: &[u8], path: Option<&str>, page: u32, bounding: bool, page_box: PageBox, cmd: &str) -> Result<Source> {
-    read_source(name, bytes, None, path, (page, bounding, page_box), cmd)
+/// `page_box` (its art's bounds when `bounding`). The blob keeps the bytes of an earlier read of
+/// the same file when they are remembered, else what [`fileio::FileBytes::to_shared`] gives of `bytes`:
+/// the caller's shared buffer, or a copy of borrowed bytes or of a buffer with much spare room.
+pub(crate) fn source<'a>(
+    name: &str,
+    bytes: impl Into<fileio::FileBytes<'a>>,
+    path: Option<&str>,
+    page: u32,
+    bounding: bool,
+    page_box: PageBox,
+    cmd: &str,
+) -> Result<Source> {
+    read_source(name, bytes.into(), None, path, (page, bounding, page_box), cmd)
 }
 
 /// A PDF (or PDF-compatible `.ai`) whose pages are read for placing linked, read once for them all.
@@ -425,7 +453,7 @@ pub(crate) fn shared_source(
     page_box: PageBox,
     cmd: &str,
 ) -> Result<Source> {
-    read_source(name, file.bytes, Some(file), path, (page, bounding, page_box), cmd)
+    read_source(name, file.bytes.into(), Some(file), path, (page, bounding, page_box), cmd)
 }
 
 fn document_key(name: &str, bytes: &[u8], hash: String, page: u32, bounding: bool, page_box: PageBox) -> String {
@@ -436,17 +464,19 @@ fn document_key(name: &str, bytes: &[u8], hash: String, page: u32, bounding: boo
     key_for(&hash, page, bounding, page_box)
 }
 
-/// [`source`], the blob keeping `shared`'s bytes when given (else a copy of `bytes`), its hash
-/// used for the key (else `bytes` hashed) and its pages read from what was read of it; `shown` is
-/// the page (or artboard), whether the art's bounds are shown, and the page's box.
+/// [`source`], the blob keeping `shared`'s bytes when given (else those remembered of the file, else
+/// `file`'s: [`fileio::FileBytes::to_shared`]), its hash used for the key (else `file` hashed) and
+/// its pages read from what was read of it; `shown` is the page (or artboard), whether the art's
+/// bounds are shown, and the page's box.
 fn read_source(
     name: &str,
-    bytes: &[u8],
+    file: fileio::FileBytes<'_>,
     shared: Option<SharedFile<'_>>,
     path: Option<&str>,
     shown: (u32, bool, PageBox),
     cmd: &str,
 ) -> Result<Source> {
+    let bytes = file.bytes();
     let (page, bounding, page_box) = shown;
     let hash = shared.map_or_else(|| hash_bytes(bytes), |f| f.hash.to_string());
     let opened = shared.map(|f| f.opened);
@@ -464,8 +494,10 @@ fn read_source(
     // The same bytes, which the documents that place the file go on sharing.
     let kept_bytes = kept.as_ref().map(|m| m.source.blob.bytes.clone());
     let kept_unread = kept.as_ref().map(|m| m.unread);
-    // Inks read under other color settings show other colors: the file is read again.
-    if let Some(Remembered { mut source, inks, .. }) = kept
+    let colors = ColorsShown::of(&active);
+    // Inks read under other color settings show other colors, and the preview shows the colors of the
+    // settings it was drawn with: under others, the file is read again.
+    if let Some(Remembered { mut source, inks, .. }) = kept.filter(|m| m.colors == colors)
         && inks.as_ref().is_none_or(|inks| !inks.changed(&active))
     {
         // The copy given is kept instead, so the pages that share it go on sharing.
@@ -484,7 +516,7 @@ fn read_source(
     let (read, inks) = watch_inks(|| -> Result<(Source, usize)> {
         // Primed reads are the same as reads through the loader.
         let (art, inks) = watch_inks(|| -> Result<_> {
-            let a = opened_document_art(name, (bytes, opened, shared.is_some()), Some(LinkBase::file(path)), page, bounding, page_box, cmd)?;
+            let a = opened_document_art(name, (file, opened, shared.is_some()), Some(LinkBase::file(path)), page, bounding, page_box, cmd)?;
             let spots = a.doc.images.values().any(ImageBlob::is_psd_separated);
             let (doc, art) = for_drawing(a.doc, group(a.nodes, a.clip));
             let (doc, art) = doc.read_with_open_fills_hidden(art);
@@ -496,7 +528,7 @@ fn read_source(
         // Two placements of the same bytes can hold different PSD process values and swatches.
         let encoded = spot_psd_settings.as_ref().and_then(|settings| serde_json::to_vec(&(settings, spot_psd_profile_ids)).ok());
         let placed_key = encoded.map_or_else(|| key.clone(), |encoded| format!("{key}-{}", hash_bytes(&encoded)));
-        let bytes = shared.cloned().or(kept_bytes).unwrap_or_else(|| Arc::new(bytes.to_vec()));
+        let bytes = shared.cloned().or(kept_bytes).unwrap_or_else(|| file.to_shared());
         let mut blob = ImageBlob { mime: mime(name, &bytes).into(), bytes, proxy: None, file_font: Default::default() };
         let shown = PlacedDocument {
             link: LinkInfo { page: Some(page), ..LinkInfo::new(path.unwrap_or(name)) },
@@ -540,7 +572,7 @@ fn read_source(
         if m.len() >= MEMO_SIZE {
             m.remove(0);
         }
-        m.push(Remembered { path: path.map(str::to_string), key, scope, inks, unread, source: s.clone() });
+        m.push(Remembered { path: path.map(str::to_string), key, scope, colors, inks, unread, source: s.clone() });
     }
     Ok(s)
 }
@@ -558,6 +590,23 @@ pub(crate) fn says_no_preview(warning: &str) -> bool {
 /// The most files remembered.
 const MEMO_SIZE: usize = 32;
 
+/// What decides the colors a read shows: the identities of the RGB and CMYK profiles, the intent and
+/// the black point compensation. It does not keep the profiles loaded.
+#[derive(Clone, PartialEq, Eq)]
+struct ColorsShown {
+    profiles: [Option<String>; 2],
+    intent: Intent,
+    bpc: bool,
+}
+
+impl ColorsShown {
+    /// Those of the color settings `cms`.
+    fn of(cms: &cms::Cms) -> Self {
+        let profiles = [ProfileKind::Rgb, ProfileKind::Cmyk].map(|kind| cms.source_profile_identity(kind));
+        Self { profiles, intent: cms.settings().intent, bpc: cms.settings().bpc }
+    }
+}
+
 /// A file read for placing.
 #[derive(Clone)]
 struct Remembered {
@@ -568,6 +617,8 @@ struct Remembered {
     key: String,
     /// What the caller that placed it may read: its linked files were read, or not, by that.
     scope: ScopeHandle,
+    /// The colors its preview shows.
+    colors: ColorsShown,
     /// The color settings that inks became RGB through, in its art or its preview ([`watch_inks`]).
     inks: Option<InkSource>,
     /// How many of its linked files show their stored previews ([`unread_links`]).
@@ -663,23 +714,24 @@ pub(crate) fn node(d: &mut Document, s: &Source, link: LinkInfo, bounding: bool)
     Node::new(d.alloc_id(), NodeKind::PlacedDocument(Box::new(placed)))
 }
 
-/// `d` for output: linked images and placed documents that keep only their previews get their
-/// files back, else output as their previews, with a warning. The art of the stored brushes counts
-/// too.
-pub(crate) fn full_documents(d: &Document) -> (Cow<'_, Document>, Vec<String>) {
-    full_documents_for(d, super::super::links::OutputArt::All)
+/// `d` for output, its links looked for from `base`: linked images and placed documents that keep
+/// only their previews get their files back, else output as their previews, with a warning. The
+/// warnings count all the art `d` stores, that of the stored brushes and hidden art too. An export
+/// that leaves art out gives those of the art it draws
+/// ([`crate::cmd::fonts::drawn_preview_warnings`]).
+pub(crate) fn full_documents<'a>(d: &'a Document, base: LinkBase<'_>) -> (Cow<'a, Document>, Vec<String>) {
+    full_documents_for(d, base, super::super::links::OutputArt::All)
 }
 
 /// [`full_documents`] for a copy whose placed documents become editable groups
 /// ([`vectorcraft_format::placed_as_groups`]): the files linked in the template sublayers that
 /// drawing leaves out of a placed file's art are found too. Linked images that keep only their
 /// previews give a warning when `image_warnings` is set.
-pub(in crate::cmd) fn editable_documents(d: &Document, image_warnings: bool) -> (Cow<'_, Document>, Vec<String>) {
-    full_documents_for(d, super::super::links::OutputArt::Editable { image_warnings })
+pub(in crate::cmd) fn editable_documents<'a>(d: &'a Document, base: LinkBase<'_>, image_warnings: bool) -> (Cow<'a, Document>, Vec<String>) {
+    full_documents_for(d, base, super::super::links::OutputArt::Editable { image_warnings })
 }
 
-fn full_documents_for<'a>(d: &'a Document, art: super::super::links::OutputArt<'_>) -> (Cow<'a, Document>, Vec<String>) {
-    let base = LinkBase::default();
+fn full_documents_for<'a>(d: &'a Document, base: LinkBase<'_>, art: super::super::links::OutputArt<'_>) -> (Cow<'a, Document>, Vec<String>) {
     let (mut out, mut warnings) = super::super::links::full_linked_images(d, d, base);
     if !art.warns_of_images() {
         warnings.clear();
@@ -969,7 +1021,7 @@ fn load_placed_file(
     #[cfg(test)]
     OUTPUT_LOADS.with_borrow_mut(|keys| keys.push(p.key.clone()));
     // Inspect the saved bytes directly. The canvas loader may have already followed other files.
-    let mut opened = opened_document_art(name, (&bytes, None, false), None, p.page(), p.bounding, p.page_box, "draw").ok()?;
+    let mut opened = opened_document_art(name, ((&bytes).into(), None, false), None, p.page(), p.bounding, p.page_box, "draw").ok()?;
     opened.doc.layers.push(Arc::new(group(std::mem::take(&mut opened.nodes), opened.clip)));
     // Files linked only in the template sublayers that drawing leaves out are not looked for.
     if !matches!(art, super::super::links::OutputArt::Editable { .. }) {
@@ -1148,9 +1200,10 @@ fn verified_placed_file(
 /// Placed document `id` of `d` replaced by an editable copy of its art, as placing its file
 /// without Link gives (its resources joining `d`, renamed where `d` uses a name for something
 /// else), keeping the object's id, place, name, transparency and effects, but for the visible
-/// Pathfinder effects, which would combine the art ([`Node::effects_as_group`]): Break Link and
-/// Object › Expand. In a clipping path, the copy of a document placed at the bounds of its art is
-/// clipped to its frame, so the path clips to the same region ([`Document::stored_in_clipping_path`]).
+/// Pathfinder effects, which would combine the art ([`Node::effects_as_group`]), and for the fills and
+/// strokes of its own, which a placed document does not draw: Break Link and Object › Expand. In a
+/// clipping path, the copy of a document placed at the bounds of its art is clipped to its frame, so
+/// the path clips to the same region ([`Document::stored_in_clipping_path`]).
 /// A placed document in opacity-mask art or in the art of a symbol, graph design or pattern is
 /// replaced where it is stored. Art that nests too deep there is merged or left out, as placing
 /// does, and `warnings` get the notes of that, each once.
@@ -1161,7 +1214,7 @@ pub(crate) fn expand(d: &mut Document, id: NodeId, warnings: &mut Vec<String>, c
     done
 }
 
-/// What the [`expand_all`] calls of one command share.
+/// What the [`expand_all`] calls of one command share, and what to do about paint.
 #[derive(Default)]
 pub(crate) struct Passes {
     /// What they have taken of the limits on fitting the symbols of each file, by the file's
@@ -1169,6 +1222,16 @@ pub(crate) struct Passes {
     spent: BTreeMap<(String, String), super::symbols::Spent>,
     /// The notes of art that nested too deep, each once.
     pub(crate) warnings: Vec<String>,
+    /// Refuse a placed document whose own paint an effect can read, instead of dropping that paint.
+    pub(crate) discard_paint: bool,
+    /// The placed documents and blends that Object › Expand leaves as they are.
+    pub(crate) kept: HashSet<NodeId>,
+}
+
+impl Passes {
+    pub(crate) fn new(discard_paint: bool) -> Self {
+        Self { discard_paint, ..Self::default() }
+    }
 }
 
 /// [`expand`] for each of `ids`. A file they show is read once, its symbols are fitted to all of
@@ -1261,6 +1324,11 @@ fn expand_copies(
         }
         let art = super::placed(Node::new(d.alloc_id(), NodeKind::Group { children, clip: clip.is_some() }), placements[at]);
         let mut out = d.stored_node(id).map(|(n, _)| Node::clone(n)).ok_or(EngineError::NoNode(id))?;
+        if passes.discard_paint {
+            discard_own_paint(&mut out)?;
+        } else {
+            clear_own_paint(&mut out);
+        }
         out.appearance.effects = out.effects_as_group();
         // The parts of a placed document never knock each other out.
         out.knockout = vectorcraft_doc::live::group_knockout(&out, d.stored_in_knockout_group(id));

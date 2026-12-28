@@ -16,7 +16,7 @@ use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{AppearanceItem, Document, FillLayer, Node, NodeId, NodeKind, Symbol, SymbolExportType, SymbolNineSlice, SymbolRegistration};
 use vectorcraft_flatten::symbols::SIZES_KEY;
 
-use super::edit::{outermost, roots_in_paint_order, selected_roots};
+use super::edit::{editable_roots, outermost, roots_in_paint_order, selected_roots};
 use super::pathops::{remove_each, separate};
 use super::swatch::{anchor, names_param};
 use super::{
@@ -47,7 +47,7 @@ mod variants;
 
 pub(crate) use variants::{derive_variants, drop_unused_variants, refresh_symbol_variants};
 
-pub(crate) use brushes::{apply_brush, frame_marker, referenced_brush_names, stroke_paint};
+pub(crate) use brushes::{apply_brush, brush_stroke, frame_marker, referenced_brush_names};
 use brushes::{
     brush_apply, brush_delete, brush_duplicate, brush_freehand, brush_get, brush_list, brush_move, brush_new, brush_object_options, brush_options,
     brush_place_art, brush_remove, brush_replace_art, brush_selection_art, brush_set_current, brush_unused, expand_brush,
@@ -61,8 +61,9 @@ use symbolism::symbol_set_density;
 pub(super) use symbols::delete_unused_symbols;
 use symbols::selected_instances;
 pub(crate) use symbols::{
-    DEFAULT_SPRAY_DENSITY, InstanceClip, Placement, SYMBOL_SET, expand_instances_under, expandable_instances, instance_in_place, natural_size,
-    normalize, place_xf, sampled_instance_stays_linked, sampling_makes_art, set_natural_size, set_symbol, store_symbol, unreferenced_symbol_name,
+    DEFAULT_SPRAY_DENSITY, InstanceClip, Placement, SYMBOL_SET, expand_instances_under, expandable_instances, instance_in_place, instances_fit,
+    natural_size, normalize, place_xf, sampled_instance_stays_linked, sampling_makes_art, set_natural_size, set_symbol, store_symbol,
+    unreferenced_symbol_name,
 };
 use symbols::{
     symbol_adjust, symbol_break_link, symbol_delete, symbol_duplicate, symbol_duplicate_linked, symbol_instance_reset_transform, symbol_list,
@@ -110,7 +111,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Apply Brush",
             [],
             None,
-            "{name, ids?|id?} apply a brush to the strokes of the selected paths, compound paths and compound shapes (adds a stroke if missing) and make it current; an object in a compound path or compound shape stands for the outermost compound it is in, which draws the stroke; the brush settings of each path's top stroke (brush.objectOptions) are cleared, and clearing them is one undo step; when the brush is already current and applying it leaves every path as it was (its top stroke already has the brush, paint, a width above 0 and no settings of its own), nothing changes and no undo step is recorded → {ids}",
+            "{name, ids?|id?} apply a brush to the strokes of the selected paths, compound paths and compound shapes (one without a painted stroke takes the current stroke, a gradient swatch fitted to its own box, or black when the current stroke is none) and make it current; an object in a compound path or compound shape stands for the outermost compound it is in, which draws the stroke; the brush settings of each path's top stroke (brush.objectOptions) are cleared, and clearing them is one undo step; when the brush is already current and applying it leaves every path as it was (its top stroke already has the brush, paint, a width above 0 and no settings of its own), nothing changes and no undo step is recorded → {ids}",
             has_doc,
             brush_apply
         ),
@@ -191,7 +192,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Options of Selected Object…",
             [],
             None,
-            "{ids?|id?, params?: {…the fields brush.options takes that a path can set for itself: calligraphic angle (counter-clockwise from level), roundness, size, variation, modes; scatter size, spacing, scatter, rotation (counter-clockwise), modes, rotation_relative_to_path, colorization, hue_jitter, saturation_jitter, brightness_jitter; art width, width_mode, width_max, flip_along, flip_across, overlap, colorization; pattern scale, scale_mode, scale_max, spacing, fit, flip_along, flip_across, colorization (values outside their ranges are clamped; a colorization object changes only the fields it gives; a null item of an array such as size: [40, null] keeps each stroke's own item, else the brush's)}, useWidthProfile?: bool (Art, Pattern and Calligraphic strokes only, true requires a profile on every stroke and uses its width points, false restores the brush size source), reset?: bool} set the brush settings of the brushed strokes of the selected paths on those strokes only, leaving the brush and its other strokes as they are (the Brushes panel's Options of Selected Object); params add to each stroke's own settings, a mode params does not set (no modes, or a null item) stays the one each stroke draws with when a changed variation or range would change it, a setting equal to the brush's own value is dropped, and reset: true clears them so the strokes draw the brush again; without params, useWidthProfile or reset nothing changes; one undo step, none when nothing changes. The brushes' own edits (brush.options) still reach the settings a stroke does not set, applying a brush (brush.apply, stroke.setAdvanced or a brush.freehand extend with another brush) or removing it clears them, and a renamed brush keeps them. Refused with nothing painted with a brush selected, for paths painted with brushes of different types, for a bristle brush, for a field the type does not take and for a value of the wrong kind → {ids: the brushed paths, changed: the paths whose settings changed, options: the first stroke's own settings, useWidthProfile: whether its brush uses width points, canUseWidthProfile: whether every selected brush stroke has a profile it can use, canStopUsingWidthProfile: whether any selected stroke uses its profile, mixedWidthProfileSource: whether the selected strokes use different size sources}",
+            "{ids?|id?, params?: {…the fields brush.options takes that a path can set for itself: calligraphic angle (counter-clockwise from level), roundness, size, variation, modes; scatter size, spacing, scatter, rotation (counter-clockwise), modes, rotation_relative_to_path, colorization, hue_jitter, saturation_jitter, brightness_jitter; art width, width_mode, width_max, flip_along, flip_across, overlap, colorization; pattern scale, scale_mode, scale_max, spacing, fit, flip_along, flip_across, colorization (values outside their ranges are clamped; a colorization object changes only the fields it gives; a null item of an array such as size: [40, null] keeps each stroke's own item, else the brush's)}, useWidthProfile?: bool (Art, Pattern and Calligraphic strokes only, true requires a profile on every stroke and uses its width points, false restores the brush size source), reset?: bool} set the brush settings of the brushed strokes of the selected paths on those strokes only, leaving the brush and its other strokes as they are (the Brushes panel's Options of Selected Object); params add to each stroke's own settings, a mode params does not set (no modes, or a null item) stays the one each stroke draws with when a changed variation or range would change it, a setting equal to the brush's own value is dropped, and reset: true clears them so the strokes draw the brush again; without params, useWidthProfile or reset nothing changes; one undo step, none when nothing changes. The brushes' own edits (brush.options) still reach the settings a stroke does not set, applying a brush (brush.apply, stroke.setAdvanced or a brush.freehand extend with another brush) or removing it clears them, and a renamed brush keeps them. Refused with nothing painted with a brush selected, for paths painted with brushes of different types, for a bristle brush, for a field the type does not take and for a value of the wrong kind → {ids: the brushed paths, changed: the paths whose settings changed, options: the first stroke's own settings (with art_scale, which params does not take, where a path of a .ai file has a scale or guides of its own for its art brush; it stays until reset or another brush clears it), useWidthProfile: whether its brush uses width points, canUseWidthProfile: whether every selected brush stroke has a profile it can use, canStopUsingWidthProfile: whether any selected stroke uses its profile, mixedWidthProfileSource: whether the selected strokes use different size sources}",
             has_doc,
             brush_object_options
         ),
@@ -228,7 +229,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "New Symbol…",
             [],
             None,
-            "{name?, ids?|id?, registration?: 0..8 (9-point grid, 4 = centre; Symbol Options › Registration), exportType?: movieClip (default)|graphic, nineSlice?: bool, nineSliceGuides?: array, type?: static (default)|dynamic (Symbol Options › Symbol Type), alignToPixelGrid?: bool (default false; Symbol Options › Align to Pixel Grid), keepArt?: false} make a symbol from the selection and replace it with an instance, or with keepArt: true leave the selection as ordinary art where it is, still selected, with id null; the objects keep their stacking order in the symbol whatever the order ids list them in, each is taken once, and the instance goes where the frontmost one was; a path in a compound path stands for the outermost compound path it is in; an id that names no object is an error, and so is a clipping path without its clip group unless keepArt is true; a frame of threaded text in the selection that becomes an instance leaves its thread with the text it shows, which the symbol's art holds; nineSlice is Symbol Options › Enable Guides for 9-Slice Scaling, nineSliceGuides [left, top, right, bottom] as fractions of the natural size in from each edge, each -16..16 (below 0 or above 1 puts a guide outside the art), with left + right < 1 and top + bottom < 1 (default a quarter each); an instance of a symbol with guides keeps its corners' size when scaled, its edges stretch along their length and its center in both directions; alignToPixelGrid keeps the symbol's instances on the pixel grid as symbol.options describes → {name, id, registration, exportType, nineSlice, type, alignToPixelGrid}",
+            "{name?, ids?|id?, registration?: 0..8 (9-point grid, 4 = centre; Symbol Options › Registration), exportType?: movieClip (default)|graphic, nineSlice?: bool, nineSliceGuides?: array, type?: static (default)|dynamic (Symbol Options › Symbol Type), alignToPixelGrid?: bool (default false; Symbol Options › Align to Pixel Grid), keepArt?: false} make a symbol from the selection and replace it with an instance, or with keepArt: true leave the selection as ordinary art where it is, still selected, with id null; the objects keep their stacking order in the symbol whatever the order ids list them in, each is taken once, and the instance goes where the frontmost one was; a path in a compound path stands for the outermost compound path it is in; an id that names no object is an error, and so are a clipping path without its clip group and an object that is hidden, locked or on a locked artboard unless keepArt is true; a frame of threaded text in the selection that becomes an instance leaves its thread with the text it shows, which the symbol's art holds; nineSlice is Symbol Options › Enable Guides for 9-Slice Scaling, nineSliceGuides [left, top, right, bottom] as fractions of the natural size in from each edge, each -16..16 (below 0 or above 1 puts a guide outside the art), with left + right < 1 and top + bottom < 1 (default a quarter each); an instance of a symbol with guides keeps its corners' size when scaled, its edges stretch along their length and its center in both directions; alignToPixelGrid keeps the symbol's instances on the pixel grid as symbol.options describes → {name, id, registration, exportType, nineSlice, type, alignToPixelGrid}",
             has_selection,
             symbol_new
         ),
@@ -291,7 +292,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Redefine Symbol",
             [],
             None,
-            "{name, ids?|id?, keepArt?: false} replace the symbol's art with the selection (instances update, keeping their appearance changes to the objects at paths the new art still has; the selection becomes an instance, or with keepArt: true stays ordinary art where it is, still selected, and id is null; the objects are taken as in symbol.new: in stacking order, each once, a path in a compound path as that compound path, and a clipping path without its clip group refused unless keepArt is true; an id that names no object is an error; a frame of threaded text in the selection that becomes an instance leaves its thread with the text it shows, which the symbol's art holds; art that holds an instance of the symbol (opacity masks included), directly or through the symbols it nests, is refused) → {name, id}",
+            "{name, ids?|id?, keepArt?: false} replace the symbol's art with the selection (instances update, keeping their appearance changes to the objects at paths the new art still has; the selection becomes an instance, or with keepArt: true stays ordinary art where it is, still selected, and id is null; the objects are taken as in symbol.new: in stacking order, each once, a path in a compound path as that compound path, and a clipping path without its clip group, or an id of an object that is hidden, locked or on a locked artboard, refused unless keepArt is true; an id that names no object is an error; a frame of threaded text in the selection that becomes an instance leaves its thread with the text it shows, which the symbol's art holds; art that holds an instance of the symbol (opacity masks included), directly or through the symbols it nests, is refused) → {name, id}",
             has_selection,
             symbol_update
         ),
@@ -319,7 +320,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Symbol Instance Appearance",
             [],
             None,
-            "{id?|ids?: [one id] (default: the one selected object), path: [i…] (the object in the symbol's art: child indices in paint order from the art's root down through its groups; [] the root), fill?: \"#rrggbb\"|{…paint params of paint.setFill: color, none, swatch, tint, pattern, patternMatrix (to the symbol's own coordinates), gradient, keepModel}|null (null: the symbol's own again), stroke?: as fill, opacity?: 0..100|null, blend?: name|null} change the appearance of one object of a dynamic symbol instance's art, for that instance only: it stays linked, so editing the symbol reshapes it and keeps the change; refused for a static symbol, a path naming no object, or a fill or stroke other than null for an object that does not draw it (a guide, blend, envelope, Repeat, Intertwine group, gradient mesh or placed document; a symbol instance's stroke, and its fill unless a solid color or none, which stains its art; an image's fill or stroke without a Convert to Shape or Outline Object effect), with nothing of the call applied; opacity, blend and null are taken for every object → {id, overrides: how many objects the instance changes}",
+            "{id?|ids?: [one id] (default: the one selected object), path: [i…] (the object in the symbol's art: child indices in paint order from the art's root down through its groups; [] the root), fill?: \"#rrggbb\"|{…paint params of paint.setFill: color, none, swatch, tint, pattern, patternMatrix (to the symbol's own coordinates), gradient, keepModel}|null (null: the symbol's own again; a tint of an object around it stays, and still leaves out art it did not reach), stroke?: as fill, opacity?: 0..100|null, blend?: name|null} change the appearance of one object of a dynamic symbol instance's art, for that instance only: it stays linked, so editing the symbol reshapes it and keeps the change; refused for a static symbol, a path naming no object, or a fill or stroke other than null for an object that does not draw it (a guide, blend, envelope, Repeat, Intertwine group, gradient mesh or placed document; a symbol instance's stroke, and its fill unless a solid color or none, which stains its art; an image's fill or stroke without a Convert to Shape or Outline Object effect), with nothing of the call applied; opacity, blend and null are taken for every object → {id, overrides: how many objects the instance changes}",
             has_selection,
             symbol_instance_set_appearance
         ),
@@ -457,6 +458,15 @@ fn art_roots(s: &Session, p: &Value, cmd: &str) -> Result<Vec<NodeId>> {
     let objects = listed.iter().filter(|id| d.node(**id).is_some_and(|n| !n.is_layer()));
     let whole: Vec<NodeId> = objects.map(|id| paths.get(id).and_then(compound).unwrap_or(*id)).collect();
     Ok(roots_in_paint_order(d, &whole))
+}
+
+/// The objects `cmd` makes a symbol's art from ([`art_roots`]). Unless `keep_art`, an instance takes their
+/// place, so a named object that is hidden or locked, or on a locked artboard, is an error ([`editable_roots`]).
+fn symbol_art_roots(s: &Session, p: &Value, keep_art: bool, cmd: &str) -> Result<Vec<NodeId>> {
+    if !keep_art && let Some(ids) = given_objects(s, p, cmd)? {
+        editable_roots(&s.doc()?.doc, &ids, cmd)?;
+    }
+    art_roots(s, p, cmd)
 }
 
 /// The objects `cmd` takes ([`art_roots`]) as one art node (a group for several objects), ids kept.

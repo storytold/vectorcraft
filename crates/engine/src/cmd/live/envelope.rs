@@ -4,7 +4,7 @@ use vectorcraft_render::effects::take_group_effects;
 use super::super::flatten::in_clipping_path;
 use super::super::object::choice;
 use super::super::pathops::with_trim_param;
-use super::common::{ids_json, in_knockout_group, is_envelope, roots_param, selected_of, wrap};
+use super::common::{ids_json, in_knockout_group, is_envelope, selected_of, whole_roots_param, wrap};
 use super::mesh::{
     check_edited_mesh_bounds, contents_edited, envelope_edit_grid, handle_param, index_param, is_top_object, mesh_envelope, place_outline_point,
     warp_point_stays, whole,
@@ -77,7 +77,7 @@ pub(super) fn rows_cols(p: &Value, cmd: &str, default: (u32, u32)) -> Result<(u3
 pub(super) fn env_make_warp(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.envelope.makeWithWarp";
     let kind = warp_kind(p, C, None)?;
-    let roots = roots_param(s, p)?;
+    let roots = whole_roots_param(s, p, C)?;
     if roots.is_empty() {
         return Err(EngineError::Other("nothing selected".into()));
     }
@@ -99,7 +99,7 @@ fn mesh_kind(map: &EnvelopeMap, maintain: bool, rows: u32, cols: u32) -> Envelop
 pub(super) fn env_make_mesh(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.envelope.makeWithMesh";
     let (rows, cols) = rows_cols(p, C, (4, 4))?;
-    let roots = roots_param(s, p)?;
+    let roots = whole_roots_param(s, p, C)?;
     let st = s.doc()?;
     let nodes: Vec<Arc<Node>> = roots.iter().filter_map(|id| st.doc.node(*id).cloned()).map(Arc::new).collect();
     let src = live::envelope_content_bounds(&nodes).ok_or_else(|| bad(C, "selection has no bounds"))?;
@@ -122,7 +122,7 @@ pub(super) fn outline_of(n: &Node) -> Option<PathData> {
 
 pub(super) fn env_make_top(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.envelope.makeWithTopObject";
-    let roots = roots_param(s, p)?;
+    let roots = whole_roots_param(s, p, C)?;
     if roots.len() < 2 {
         return Err(bad(C, "select the content and a path on top"));
     }
@@ -379,7 +379,7 @@ fn expand_envelope(d: &mut Document, id: NodeId) -> Result<()> {
     let clips = crate::cmd::brushsym::InstanceClip::of(d, id).adds_nothing;
     let framed = d.stored_in_clipping_path(id);
     let clipping = in_clipping_path(d, id);
-    let g = envelope_art(d, &n, enclosing, (clipping, false), |doc, n| {
+    let g = envelope_art(d, &n, enclosing, (clipping, false), "object.envelope.expand", |doc, n| {
         Ok(if clips { expanded_clipping_live_group(doc, n, framed) } else { expanded_live_group(Some(doc), n) })
     })?;
     *d.node_mut(id).ok_or(EngineError::NoNode(id))? = g;

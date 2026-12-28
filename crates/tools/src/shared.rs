@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use vectorcraft_doc::hit::walk_drawn;
 use vectorcraft_doc::{AnchorRef, Document, Node, NodeId, NodeKind, SegmentRef, Selection};
 
-use crate::direct::{in_selection, in_selection_all};
+use crate::direct::{anchor_picked, in_selection, in_selection_all};
 use crate::{Action, ToolContext, drawn};
 
 /// The Shared Points tool's id.
@@ -174,6 +174,16 @@ pub(crate) fn segments_with(cx: &ToolContext, id: NodeId, (subpath, segment): (u
     found
 }
 
+/// Whether segment `segment` of path `id` can lie on a straight one ([`segments_with`]): its handles are
+/// near its ends. Told without a search of the document.
+pub(crate) fn nearly_straight(cx: &ToolContext, id: NodeId, (subpath, segment): (usize, usize)) -> bool {
+    drawn::subpath(cx.doc, id, subpath).filter(|sp| segment < sp.segment_count()).is_some_and(|sp| {
+        let c = sp.segment(segment);
+        // An end and its handle are each within the tolerance of the one end of the straight segment.
+        c.p1.distance(c.p0) <= 2.0 * COINCIDENCE && c.p2.distance(c.p3) <= 2.0 * COINCIDENCE
+    })
+}
+
 /// `anchors` as the objects a command lists them in: each path's id with its anchors.
 pub(crate) fn items(anchors: &SharedAnchors) -> Vec<Value> {
     anchors.iter().map(|(id, set)| json!({"id": id.0, "anchors": set})).collect()
@@ -219,9 +229,7 @@ pub(crate) fn toggle_anchors(cx: &ToolContext, id: NodeId, anchor: AnchorRef, to
         return vec![toggle];
     }
     // The end of a picked segment isn't a selected anchor: the click selects it.
-    let has = |id: NodeId, r: &AnchorRef| {
-        in_selection(cx, id) && !cx.selection.segments.contains_key(&id) && cx.selection.partial(id).is_none_or(|set| set.contains(r))
-    };
+    let has = |id: NodeId, r: &AnchorRef| anchor_picked(cx, id, *r);
     let selected = has(id, &anchor);
     if selected {
         // Taking an anchor out of a path lets its picked segments go, so a path without the anchor

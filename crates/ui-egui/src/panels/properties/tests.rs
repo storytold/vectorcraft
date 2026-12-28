@@ -1814,11 +1814,11 @@ fn vertical_alignment_buttons_align_the_selected_area_type() {
     assert_eq!(undo_depth(&panel.app()), undo + 1, "one undo step for both frames");
     // Differing alignments show none selected.
     panel.app().run("text.areaOptions", json!({"ids": [b], "verticalAlign": "bottom"})).unwrap();
-    assert_eq!(vertical_align::shown(&panel.app()).map(|s| s.shared), Some(None));
+    assert_eq!(vertical_align::shown(&*panel.app()).map(|s| s.shared), Some(None));
     // Columns turn the buttons off, and a click does nothing.
     panel.app().run("text.areaOptions", json!({"ids": [b], "columns": 2})).unwrap();
     panel.frame();
-    assert_eq!(vertical_align::shown(&panel.app()).map(|s| s.enabled), Some(false));
+    assert_eq!(vertical_align::shown(&*panel.app()).map(|s| s.enabled), Some(false));
     assert!(!panel.enabled("Align Center"));
     let undo = undo_depth(&panel.app());
     panel.click("Align Center");
@@ -1827,10 +1827,10 @@ fn vertical_alignment_buttons_align_the_selected_area_type() {
     // So does threading: a and c threaded, b left out of the selection.
     let c = make(&mut panel.app(), 10.0, 200.0);
     panel.app().run("select.set", json!({"ids": [a, c]})).unwrap();
-    assert_eq!(vertical_align::shown(&panel.app()).map(|s| s.enabled), Some(true));
+    assert_eq!(vertical_align::shown(&*panel.app()).map(|s| s.enabled), Some(true));
     panel.app().run("text.thread.create", json!({})).unwrap();
     panel.app().run("select.set", json!({"ids": [a]})).unwrap();
-    assert_eq!(vertical_align::shown(&panel.app()).map(|s| s.enabled), Some(false));
+    assert_eq!(vertical_align::shown(&*panel.app()).map(|s| s.enabled), Some(false));
 }
 
 /// With area type selected, the Paragraph section shows a Dynamic Text checkbox, and Word Gap and
@@ -1943,15 +1943,15 @@ fn the_graph_section_needs_one_graph_selected() {
     for (ids, what) in [(vec![rect], "a rectangle"), (vec![a, rect], "a graph and a rectangle"), (vec![a, b], "two graphs")] {
         panel.app().run("select.set", json!({ "ids": ids })).unwrap();
         panel.frame();
-        assert_eq!(graph::shown(&panel.app()), None, "{what}");
+        assert_eq!(graph::shown(&*panel.app()), None, "{what}");
         assert!(!panel.shows("Graph Type…"), "{what}");
     }
     let groups = series_groups(&panel.app(), a);
     panel.app().run("select.set", json!({"ids": [groups[0], groups[1]]})).unwrap();
-    assert!(graph::shown(&panel.app()).is_some(), "two series of one graph");
+    assert!(graph::shown(&*panel.app()).is_some(), "two series of one graph");
     let other = series_groups(&panel.app(), b)[0];
     panel.app().run("select.set", json!({"ids": [groups[0], other]})).unwrap();
-    assert_eq!(graph::shown(&panel.app()), None, "series of two graphs");
+    assert_eq!(graph::shown(&*panel.app()), None, "series of two graphs");
 }
 
 /// A canvas press sets the Tool Options value being typed, unless what the field edits has changed or its section is

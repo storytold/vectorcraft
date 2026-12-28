@@ -26,6 +26,7 @@ vectorcraft-pdf = { workspace = true, features = ["read-count"] }
 vectorcraft-plugins = { workspace = true, features = ["test-steady"] }
 vectorcraft-text = { workspace = true, features = ["test-fonts"] }
 vectorcraft-tools = { workspace = true, features = ["testing"] }
+toml = "1"
 
 vectorcraft-brush = { workspace = true }
 vectorcraft-color = { workspace = true }

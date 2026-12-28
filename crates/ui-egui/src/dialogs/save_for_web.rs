@@ -37,7 +37,7 @@ use super::preview_folders;
 use crate::file_asks::{self, Owner};
 use crate::{VectorcraftApp, io};
 
-pub(super) mod color_table;
+pub(super) use vectorcraft_ui_dialogs::save_for_web::color_table;
 pub(crate) mod output_settings;
 
 pub const KIND: &str = "saveForWeb";
@@ -372,7 +372,8 @@ pub(crate) fn save(app: &mut VectorcraftApp, p: Value) -> Result<Value, String> 
         if let Some(o) = p.as_object_mut() {
             o.insert("path".into(), json!(path));
         }
-        let approved = picked && app.services.exists.as_ref().is_some_and(|exists| exists(&path));
+        // Nobody was asked about a file at a name that was free when it was picked.
+        let approved = picked && !fileio::expects_new(&path) && app.services.exists.as_ref().is_some_and(|exists| exists(&path));
         write(app, p, path, approved)
     })
 }

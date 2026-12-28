@@ -19,7 +19,10 @@ pub(crate) struct Writer {
     /// `cmyk_blending`).
     cmyk: bool,
     /// Spot colours written with a Lab alternate, gathered from the exporters ([`Self::absorb`]).
-    lab_spots: Vec<(String, vectorcraft_color::cms::Lab)>,
+    lab_spots: Vec<crate::lab_spot::LabSpot>,
+    /// The document is CMYK, so its canvas mixes two spot inks of a gradient in CMYK
+    /// ([`vectorcraft_doc::inks::shown_gradient`]).
+    mixes_in_cmyk: bool,
     /// Spot colors written with an RGB alternate, gathered from the exporters ([`Self::absorb`]).
     rgb_spots: Vec<crate::rgb_spot::RgbSpot>,
     warnings: Vec<String>,
@@ -37,6 +40,8 @@ pub(crate) struct Writer {
     /// [`Self::page`] adds each page it finds out about, and groups the ones already here
     /// ([`super::entry::grouping_masked_pages`]).
     pub masked_pages: HashSet<usize>,
+    /// The links with a place in the structure tree ([`Self::tag_links`]).
+    links: Vec<super::links::TaggedLink>,
 }
 
 /// What [`Writer::finish`] gives: the file, the warnings of its drawing, and the notes on the
@@ -158,6 +163,7 @@ impl Writer {
             cmyk: out.blends_cmyk(cmyk),
             out: Arc::new(out),
             lab_spots: vec![],
+            mixes_in_cmyk: doc.color_mode == vectorcraft_doc::ColorMode::Cmyk,
             rgb_spots: vec![],
             warnings,
             rgb_in_cmyk: RgbInCmyk::default(),
@@ -165,6 +171,7 @@ impl Writer {
             images: vec![],
             pages: 0,
             masked_pages: HashSet::new(),
+            links: vec![],
         })
     }
 
@@ -194,6 +201,7 @@ impl Writer {
         ex.page_height = h;
         ex.shown = sheet.shown();
         let r = sheet.area;
+        let links = if fits && sheet.links { ex.start_links(r, sheet.view * sheet.place) } else { Default::default() };
         // Page Isolated Blending / Page Knockout Group: the page content is one group (the PDF
         // writer has no page group attributes; a flat PDF 1.3 file has none). In CMYK, transparency
         // at the top of a page is put in a group of its own, whose blending space `cmyk_blending`
@@ -241,7 +249,9 @@ impl Writer {
             }
             if fits {
                 let shown = (sheet.view * place).inverse().transform_rect_bbox(paper);
-                ex.paper = if [shown.x0, shown.y0, shown.x1, shown.y1].iter().all(|v| v.is_finite()) { shown.union(r) } else { r };
+                let finite = [shown.x0, shown.y0, shown.x1, shown.y1].iter().all(|v| v.is_finite());
+                ex.paper = if finite && !sheet.clip { shown.union(r) } else { r };
+                ex.page_xf = Affine::scale(sheet.unit) * sheet.view * place;
                 ex.children(&mut s, &doc.layers, r);
             }
             if page_group || cmyk_page_group {
@@ -272,6 +282,7 @@ impl Writer {
             let outline = std::mem::replace(&mut ex.outline_text, true);
             // Nor is it in the structure tree: printer's marks are artifacts.
             let tagging = std::mem::take(&mut ex.tagging);
+            ex.page_xf = Affine::scale(sheet.unit) * sheet.view;
             for m in moves {
                 let moved = *m != Vec2::ZERO;
                 if moved {
@@ -295,13 +306,7 @@ impl Writer {
         }
         s.finish();
         if fits && sheet.links {
-            let (links, more) = ex.links(r, sheet.view * sheet.place);
-            for annotation in links.into_iter().filter_map(super::links::annotation) {
-                page.add_annotation(annotation);
-            }
-            if more {
-                ex.warn(super::links::TOO_MANY_LINKS);
-            }
+            ex.write_links(&mut page, links, self.version, &mut self.links);
         }
         page.finish();
         Ok(())
@@ -309,7 +314,8 @@ impl Writer {
 
     /// Take an exporter's warnings, Lab and RGB spot colors and images once its pages are drawn.
     pub(crate) fn absorb(&mut self, ex: Exporter) {
-        for w in ex.warnings {
+        let shortened = ex.shortened_inks.warnings(ex.long_inks.iter().map(String::as_str), "PDF");
+        for w in ex.warnings.into_iter().chain(shortened) {
             if !self.warnings.contains(&w) {
                 self.warnings.push(w);
             }
@@ -333,6 +339,17 @@ impl Writer {
                 self.images.push((key.to_string(), image));
             }
         }
+    }
+
+    /// Give the file the structure tree of its links, when it is tagged and has some. Returns where
+    /// they stand, in the tree's order, for [`crate::tags::finish`].
+    pub(super) fn tag_links(&mut self) -> Vec<crate::tags::LinkTag> {
+        if self.links.is_empty() {
+            return vec![];
+        }
+        let (tree, tags) = super::links::tree(std::mem::take(&mut self.links));
+        self.pdf.document_mut().set_tag_tree(tree);
+        tags
     }
 
     /// The finished file (with the output intent and Trapped entries, and checked against its
@@ -362,7 +379,7 @@ impl Writer {
             cmyk_blending(&mut bytes, self.out.tagged, profile.as_deref(), without);
         }
         let lab = !self.lab_spots.is_empty() && !self.out.standard.cmyk_only();
-        let bytes = if lab { crate::lab_spot::lab_alternates(bytes, &self.lab_spots) } else { bytes };
+        let bytes = if lab { crate::lab_spot::lab_alternates(bytes, &self.lab_spots, self.mixes_in_cmyk)? } else { bytes };
         let bytes =
             if self.rgb_spots.is_empty() { bytes } else { crate::rgb_spot::rgb_alternates(bytes, &self.rgb_spots, self.out.tagged, self.version)? };
         let (bytes, settings) = self.out.write_catalog(bytes, display_doc_title)?;

@@ -8,7 +8,7 @@ use serde_json::Value;
 
 /// The craft-libs repository and commit the workspace pins (Cargo.toml).
 const REPO: &str = "https://github.com/storytold/craft-libs";
-const REV: &str = "26dc437df710a0b17fcaf0aa2c6c1616df3ab948";
+const REV: &str = "5943ff481569567e976f63fb96117d8a21a28d7e";
 const PACKAGES: &[(&str, &str, &str)] = &[
     ("craft-pdf", "0.1.0", REV),
     ("krilla", "0.8.2", REV),
@@ -29,6 +29,13 @@ fn source(rev: &str) -> String {
 }
 
 pub fn run(root: &Path) -> Result<(), String> {
+    validate(&resolved(root)?)?;
+    println!("PDF and SVG: shared crate, patched backends and patched usvg match their pinned sources");
+    Ok(())
+}
+
+/// `cargo metadata` with every package that `Cargo.lock` resolves.
+pub fn resolved(root: &Path) -> Result<Value, String> {
     let output = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
         .current_dir(root)
         .args(["metadata", "--locked", "--format-version", "1"])
@@ -37,10 +44,7 @@ pub fn run(root: &Path) -> Result<(), String> {
     if !output.status.success() {
         return Err(format!("cargo metadata: {}", String::from_utf8_lossy(&output.stderr)));
     }
-    let metadata: Value = serde_json::from_slice(&output.stdout).map_err(|e| format!("cargo metadata: {e}"))?;
-    validate(&metadata)?;
-    println!("PDF and SVG: shared crate, patched backends and patched usvg match their pinned sources");
-    Ok(())
+    serde_json::from_slice(&output.stdout).map_err(|e| format!("cargo metadata: {e}"))
 }
 
 fn validate(metadata: &Value) -> Result<(), String> {

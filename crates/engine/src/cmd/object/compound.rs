@@ -20,7 +20,7 @@ pub(super) fn compound_make(s: &mut Session, _: &Value) -> Result<Value> {
                 return Err(EngineError::Other("compound paths can only contain paths".into()));
             }
             n.walk(&mut |c| aligned |= c.extras().pixel_aligned);
-            compound_members(&n, &mut backmost, &mut units);
+            compound_members(&n, true, &mut backmost, &mut units);
         }
         let cid = d.alloc_id();
         // Under the even-odd rule the paths cut holes where they overlap whichever way they run.
@@ -95,8 +95,12 @@ struct Unit {
 /// nothing. A group's transparency applies to all of its members, so the backmost found in it
 /// takes that transparency too (see [`take_group_transparency`]). A shown path has the text wrap
 /// options of the outermost object it is in that has some to give it ([`Node::text_wrap_to_give`]),
-/// else its own.
-fn compound_members(n: &Node, backmost: &mut Option<Node>, out: &mut Vec<Unit>) {
+/// else its own. `around` tells whether all the objects searched around `n` are shown: type does not
+/// wrap around what a hidden object holds, so neither that object nor a plain group in it gives its
+/// options. A shown compound path or live object there does, since its options stand in for those of the
+/// objects it is made of.
+fn compound_members(n: &Node, around: bool, backmost: &mut Option<Node>, out: &mut Vec<Unit>) {
+    let shown = around && n.visible;
     let first = out.len();
     let found = backmost.is_some();
     match (&n.kind, n.children()) {
@@ -110,11 +114,15 @@ fn compound_members(n: &Node, backmost: &mut Option<Node>, out: &mut Vec<Unit>) 
             backmost.get_or_insert_with(|| n.clone());
         }
         (_, children) => {
-            children.into_iter().flatten().for_each(|c| compound_members(c, backmost, out));
+            children.into_iter().flatten().for_each(|c| compound_members(c, shown, backmost, out));
             if !found && let Some(b) = backmost {
                 take_group_transparency(b, n);
             }
         }
+    }
+    let live = || crate::cmd::textwrap::stands_in_for_children(n) || n.is_compound_shape() || vectorcraft_tools::builder::is_live_paint(n);
+    if !shown && !(n.visible && live()) {
+        return;
     }
     let taken = &mut out[first..];
     if let Some(wrap) = n.text_wrap_to_give(taken.iter().flat_map(|u| &u.paths).map(Arc::as_ref)) {
@@ -149,6 +157,134 @@ pub(crate) fn copy_transparency(to: &mut Node, from: &Node) {
     to.extras_mut().mask = from.extras().mask.clone();
 }
 
+/// Give `path`, a path of `compound`, the look the compound path drew it with: its paint, fill rule,
+/// transparency and pixel alignment. The path keeps its own opacity mask when the compound path has
+/// none. A gradient without a placement of its own fits the bounds of the path, not those of the
+/// compound path, after Release Compound Path as after a move. The art of the compound path's mask
+/// keeps its ids.
+pub(crate) fn give_compound_look(path: &mut Node, compound: &Node) {
+    if let (NodeKind::Compound { rule: compound_rule, .. }, NodeKind::Path { rule, .. }) = (&compound.kind, &mut path.kind) {
+        *rule = *compound_rule;
+    }
+    path.appearance = compound.appearance.clone();
+    let own_mask = path.extras().mask.clone();
+    copy_transparency(path, compound);
+    if compound.extras().mask.is_none() && own_mask.is_some() {
+        path.extras_mut().mask = own_mask;
+    }
+    if compound.extras().pixel_aligned {
+        path.extras_mut().pixel_aligned = true;
+    }
+}
+
+/// The look that compound path `id` of `d` gives a path that leaves it ([`give_compound_look`]), as a
+/// compound path without paths. The art of its opacity mask is a copy with ids of its own, since the
+/// compound path keeps the mask. `None` when `id` is not a compound path.
+pub(crate) fn compound_look(d: &mut Document, id: NodeId) -> Option<Node> {
+    let n = d.node(id)?;
+    let NodeKind::Compound { rule, .. } = &n.kind else { return None };
+    let mut look = Node::new(id, NodeKind::Compound { children: vec![], rule: *rule });
+    look.appearance = n.appearance.clone();
+    copy_transparency(&mut look, n);
+    look.extras_mut().pixel_aligned = n.extras().pixel_aligned;
+    if let Some(mask) = look.extras_if_any().and_then(|e| e.mask.as_mut()) {
+        mask.art = copy_mask_art(d, &mask.art);
+    }
+    Some(look)
+}
+
+/// The most objects that the copies of opacity masks made by one command may hold in all, for the
+/// paths that leave compound paths and the parts of released ones.
+const MAX_COPIED_MASK_OBJECTS: usize = 250_000;
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: how many times [`copy_mask_art`] copied a mask on this thread.
+    static MASKS_COPIED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// A copy of opacity mask art `art` with ids of its own.
+fn copy_mask_art(d: &mut Document, art: &Node) -> Arc<Node> {
+    #[cfg(test)]
+    MASKS_COPIED.with(|c| c.set(c.get() + 1));
+    Arc::new(d.reid_with_connectors(art))
+}
+
+/// How many objects a copy of `n`'s opacity mask makes, 0 without a mask: all that its art holds, the
+/// ruler guides of its layers and the art of the masks in it included.
+fn mask_objects(n: &Node) -> usize {
+    let mut objects = 0;
+    if let Some(m) = n.extras().mask.as_deref() {
+        m.art.walk(&mut |c| objects += 1 + mask_objects(c));
+    }
+    objects
+}
+
+/// An error when copies of opacity masks that hold `objects` objects in all are over
+/// [`MAX_COPIED_MASK_OBJECTS`].
+fn check_mask_objects(objects: usize) -> Result<()> {
+    if objects > MAX_COPIED_MASK_OBJECTS {
+        return Err(EngineError::Other(format!(
+            "the copies of the opacity mask for these paths would hold too many objects (at most {MAX_COPIED_MASK_OBJECTS})"
+        )));
+    }
+    Ok(())
+}
+
+/// An error when the opacity masks that paths leaving `containers` take ([`compound_look`]) would hold
+/// too many objects in all. `containers` has the container of each of the paths, so one appears
+/// for every path that leaves it. One that is not a compound path gives no mask.
+pub(crate) fn check_mask_copies(d: &Document, containers: impl IntoIterator<Item = NodeId>) -> Result<()> {
+    let mut sizes = std::collections::HashMap::new();
+    let size = |id: NodeId| d.node(id).filter(|n| matches!(n.kind, NodeKind::Compound { .. })).map_or(0, mask_objects);
+    let objects = containers.into_iter().fold(0, |all: usize, id| all.saturating_add(*sizes.entry(id).or_insert_with(|| size(id))));
+    check_mask_objects(objects)
+}
+
+/// [`check_mask_copies`] for the objects `ids` before they move into container `to` (`None`: the top
+/// level or a new layer). Paths that stay in a compound path or go into one take no mask. A command
+/// checks this before its edit, which ends typing in progress even when it then fails.
+pub(crate) fn check_moved_masks(d: &Document, ids: &[NodeId], to: Option<NodeId>) -> Result<()> {
+    if to.and_then(|id| d.node(id)).is_some_and(|n| matches!(n.kind, NodeKind::Compound { .. })) {
+        return Ok(());
+    }
+    check_mask_copies(d, ids.iter().filter_map(|id| d.parent_of(*id)))
+}
+
+/// Take the opacity masks off the compound paths of `d` that hold one of `paths`, in a copy of the
+/// document that only tells whether the paths can leave. No mask is copied for them then.
+pub(crate) fn drop_masks_around(d: &mut Document, paths: &[NodeId]) {
+    let masked = |id: &NodeId| d.node(*id).is_some_and(|n| matches!(n.kind, NodeKind::Compound { .. }) && n.extras().mask.is_some());
+    let around: std::collections::BTreeSet<NodeId> = paths.iter().filter_map(|id| d.parent_of(*id)).filter(masked).collect();
+    for id in around {
+        if let Some(n) = d.node_mut(id) {
+            n.extras_mut().mask = None;
+        }
+    }
+}
+
+/// Whether object `id` is a path of a compound path.
+pub(crate) fn in_compound(d: &Document, id: NodeId) -> bool {
+    d.parent_of(id).and_then(|p| d.node(p)).is_some_and(|p| matches!(p.kind, NodeKind::Compound { .. }))
+}
+
+/// Give `id`, a path now in place, the look of container `from` when that is a compound path the path
+/// left for a layer or a group ([`give_compound_look`]). [`check_mask_copies`] limits the mask art
+/// that many paths take.
+pub(crate) fn take_compound_look(d: &mut Document, id: NodeId, from: NodeId) {
+    if in_compound(d, id) {
+        return;
+    }
+    let Some(look) = compound_look(d, from) else { return };
+    if let Some(n) = d.node_mut(id) {
+        give_compound_look(n, &look);
+    }
+    // Type in the copied mask art whose layout caches `reid` dropped has them again.
+    if look.extras().mask.is_some() {
+        crate::cmd::typecmd::refresh_bounds_of(d, &[id]);
+    }
+}
+
 /// Is `n` a compound path to release: a compound path, or a path of several subpaths (an SVG `d`
 /// with several `M`s, a PDF path), which is one in Illustrator too (#1163)?
 fn releases(n: &Node) -> bool {
@@ -159,6 +295,17 @@ fn releases(n: &Node) -> bool {
     }
 }
 
+/// How many objects the copies of `n`'s opacity mask hold when Release Compound Path takes `n` apart:
+/// each part after the first has one.
+fn released_mask_objects(n: &Node) -> usize {
+    let parts = match &n.kind {
+        NodeKind::Compound { children, .. } => children.len(),
+        NodeKind::Path { path, .. } => path.subpaths.len(),
+        _ => 0,
+    };
+    if parts > 1 { mask_objects(n).saturating_mul(parts - 1) } else { 0 }
+}
+
 pub(super) fn compound_release(s: &mut Session, _: &Value) -> Result<Value> {
     let ids = selected_roots(s)?;
     // With no compound path selected, the document, the selection and the undo history stay as
@@ -167,6 +314,8 @@ pub(super) fn compound_release(s: &mut Session, _: &Value) -> Result<Value> {
     if !ids.iter().any(|id| d.node(*id).is_some_and(releases)) {
         return ok();
     }
+    let copied = ids.iter().filter_map(|id| d.node(*id)).map(released_mask_objects);
+    check_mask_objects(copied.fold(0, usize::saturating_add))?;
     s.edit_keeping_template_sources("Release Compound Path", &ids, |d, sel| {
         let mut out = vec![];
         let mut released = vec![];
@@ -177,26 +326,16 @@ pub(super) fn compound_release(s: &mut Session, _: &Value) -> Result<Value> {
                 NodeKind::Compound { children, .. } => {
                     for (k, c) in children.iter().enumerate() {
                         let mut c = (**c).clone();
-                        c.appearance = n.appearance.clone();
-                        // A path keeps its own opacity mask when the compound path has none.
-                        let own_mask = c.extras().mask.clone();
-                        copy_transparency(&mut c, &n);
-                        if n.extras().mask.is_none() && own_mask.is_some() {
-                            c.extras_mut().mask = own_mask;
-                        }
+                        give_compound_look(&mut c, &n);
                         // Each path keeps the compound path's opacity mask; after the first, a copy
                         // of its art with ids of its own.
                         if k > 0
                             && let Some(m) = n.extras().mask.as_deref()
                         {
-                            let art = Arc::new(d.reid(&m.art));
+                            let art = copy_mask_art(d, &m.art);
                             if let Some(mask) = c.extras_if_any().and_then(|e| e.mask.as_mut()) {
                                 mask.art = art;
                             }
-                        }
-                        // Each path keeps the compound path's pixel-aligned property.
-                        if n.extras().pixel_aligned {
-                            c.extras_mut().pixel_aligned = true;
                         }
                         out.push(c.id);
                         parts.push(c);
@@ -273,7 +412,9 @@ pub(in super::super) fn make_clipping_path(d: &mut Document, top: NodeId) -> Res
 /// A group mask needs eligible members and at least one visible member.
 fn check_clipping_group(g: &Node) -> Result<()> {
     let e = g.extras();
-    let special = e.compound_shape || e.shaper.is_some() || e.graph.is_some() || e.generated.is_some() || e.trace.is_some() || e.clip_pieces;
+    // The painted frames of a story are a plain group of type.
+    let pieces = e.clip_pieces && !g.clips_as_type();
+    let special = e.compound_shape || e.shaper.is_some() || e.graph.is_some() || e.generated.is_some() || e.trace.is_some() || pieces;
     let children = match &g.kind {
         NodeKind::Group { children, clip: false } if !special => children,
         _ => {
@@ -291,18 +432,20 @@ fn check_clipping_group(g: &Node) -> Result<()> {
     Ok(())
 }
 
-/// Clip to the overlap of the group's visible members, taking away the members' paint.
+/// Clip to the overlap of the group's visible members, taking away the members' paint. The paint of
+/// text frames stays, hidden while the group clips.
 fn as_clipping_group(g: &mut Node) {
     for c in g.children_mut().into_iter().flatten() {
         unpaint(Arc::make_mut(c));
     }
     g.extras_mut().clip_intersect = true;
+    g.extras_mut().clip_pieces = false;
     g.set_clipping_path(true);
 }
 
-/// Stop clip group or clipped layer `id` clipping; its clipping path stays, with its paint. The
-/// marks Make Clipping Mask set go: the clip group is no longer one Release takes apart, and a
-/// group that was its clipping path no longer clips by its members' overlap.
+/// Stop clip group or clipped layer `id` from clipping and keep its clipping path and paint.
+/// Clear the members' clipping path and intersection marks. A painted story used as the clipping
+/// path becomes a plain group.
 pub(in super::super) fn release_clip(d: &mut Document, id: NodeId) {
     if let Some(parent) = d.parent_of(id).and_then(|parent| d.node_mut(parent))
         && parent.extras().clip_paint_bounds.as_ref().is_some_and(|bounds| bounds.clip == id)
@@ -312,13 +455,21 @@ pub(in super::super) fn release_clip(d: &mut Document, id: NodeId) {
     let Some(n) = d.node_mut(id).filter(|n| matches!(n.kind, NodeKind::Group { clip: true, .. } | NodeKind::Layer { clip: true, .. })) else {
         return;
     };
+    let clip_at = n.clipping_path_index();
     n.set_clips(false);
     let children = n.children_mut().into_iter().flatten();
-    for child in children.filter(|child| child.is_clipping_path() || child.extras().clip_intersect) {
+    for (index, child) in children.enumerate() {
+        let story_mask = Some(index) == clip_at && child.extras().clip_pieces && child.clips_as_type();
+        if !child.is_clipping_path() && !child.extras().clip_intersect && !story_mask {
+            continue;
+        }
         let child = Arc::make_mut(child);
         child.set_clipping_path(false);
         if child.extras().clip_intersect {
             child.extras_mut().clip_intersect = false;
+        }
+        if story_mask {
+            child.extras_mut().clip_pieces = false;
         }
     }
 }
@@ -484,7 +635,201 @@ pub(super) fn clip_edit(s: &mut Session, mask: bool) -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use super::*;
+    use crate::cmd::{can_collect_in_new, rows_taken};
+
+    /// A document with a compound path of `paths` paths in its layer, whose opacity mask holds `art`
+    /// objects → (session, layer, compound path, paths).
+    fn masked_compound(paths: usize, art: usize) -> (Session, NodeId, NodeId, Vec<NodeId>) {
+        fn squares(d: &mut Document, count: usize) -> Vec<Arc<Node>> {
+            let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 40.0, 40.0));
+            (0..count).map(|_| Arc::new(Node::path(d.alloc_id(), square.clone(), Appearance::default()))).collect()
+        }
+
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+        let layer = s.doc().unwrap().doc.layers[0].id;
+        let (compound, members) = s
+            .edit("Compound", |d, _| {
+                let children = squares(d, paths);
+                let members: Vec<NodeId> = children.iter().map(|c| c.id).collect();
+                // The group counts as one of the objects.
+                let masks = squares(d, art - 1);
+                let group = Node::new(d.alloc_id(), NodeKind::Group { children: masks, clip: false });
+                let mut compound = Node::new(d.alloc_id(), NodeKind::Compound { children, rule: FillRule::NonZero });
+                compound.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(group, true)));
+                let id = compound.id;
+                d.insert(Some(layer), 0, compound)?;
+                Ok((id, members))
+            })
+            .unwrap();
+        MASKS_COPIED.set(0);
+        (s, layer, compound, members)
+    }
+
+    /// The commands that give every path of `paths`, of compound path `compound` in `layer`, or a copy of
+    /// it, an opacity mask of its own outside the compound path.
+    fn commands_that_copy_masks(layer: NodeId, compound: NodeId, paths: &[NodeId]) -> [(&'static str, Value); 5] {
+        let ids: Vec<u64> = paths.iter().map(|id| id.0).collect();
+        let rows: Vec<u64> = ids.iter().copied().chain([layer.0]).collect();
+        [
+            ("layer.move", json!({"ids": ids, "target": layer.0, "place": "inside"})),
+            ("layer.move", json!({"ids": ids, "target": layer.0, "place": "inside", "copy": true})),
+            ("layer.collectInNew", json!({"ids": ids})),
+            ("layer.merge", json!({"ids": rows})),
+            ("object.compoundPath.release", json!({"ids": [compound.0]})),
+        ]
+    }
+
+    /// Commands whose copies of an opacity mask would hold over 250,000 objects are errors that copy no
+    /// mask and leave the document and the undo steps as they were.
+    #[test]
+    fn copies_of_an_opacity_mask_over_the_limit_are_refused_before_any_is_made() {
+        // Release leaves the first path the mask itself, so 251 of the paths take a copy.
+        let (mut s, layer, compound, paths) = masked_compound(252, 1000);
+        let before = s.doc().unwrap().doc.clone();
+        let steps = s.doc().unwrap().history.undo.len();
+        for (command, p) in commands_that_copy_masks(layer, compound, &paths) {
+            let error = s.execute(command, &p).unwrap_err().to_string();
+            assert!(error.contains("opacity mask for these paths would hold too many objects (at most 250000)"), "{command}: {error}");
+            assert_eq!(MASKS_COPIED.get(), 0, "{command}");
+            assert_eq!(s.doc().unwrap().doc, before, "{command}");
+            assert_eq!(s.doc().unwrap().history.undo.len(), steps, "{command}");
+        }
+
+        let d = &s.doc().unwrap().doc;
+        assert!(check_mask_copies(d, std::iter::repeat_n(compound, 250)).is_ok(), "250,000 objects are within the limit");
+        assert!(check_mask_copies(d, std::iter::repeat_n(compound, 251)).is_err());
+        assert!(check_mask_copies(d, std::iter::repeat_n(layer, 300)).is_ok(), "a layer gives no mask");
+    }
+
+    /// Commands that move or copy rows out of a compound path are refused over the limit before they end
+    /// typing in progress: the typing goes on, and it is one undo step in the end.
+    #[test]
+    fn a_move_refused_for_its_opacity_masks_leaves_the_typing_in_progress() {
+        let refusal = check_mask_objects(usize::MAX).unwrap_err().to_string();
+        let (rows, layer, compound, paths) = masked_compound(251, 1000);
+        // Release Compound Path selects its objects first, so it is not one of these.
+        let of_rows = commands_that_copy_masks(layer, compound, &paths).into_iter().take(4).collect::<Vec<_>>();
+        // One path takes one copy, so the mask alone is over the limit.
+        let (one, layer, _, paths) = masked_compound(1, MAX_COPIED_MASK_OBJECTS + 1);
+        let of_one = vec![("node.move", json!({"id": paths[0].0, "parent": layer.0}))];
+        for (mut s, commands, count) in [(rows, of_rows, 4), (one, of_one, 1)] {
+            assert_eq!(commands.len(), count);
+            let id = s.execute("text.create", &json!({"x": 10, "y": 80, "text": "a"})).unwrap()["id"].as_u64().unwrap();
+            let view = crate::ViewInfo::default();
+            s.select_tool("type", view).unwrap();
+            s.set_tool_option("textSelection", &json!({"editing": id, "anchor": 1, "caret": 1}));
+            s.tool_text("b", view).unwrap();
+            assert!(s.typing_in_progress());
+            let before = s.doc().unwrap().doc.clone();
+            let steps = s.doc().unwrap().history.undo.len();
+            for (command, p) in commands {
+                assert_eq!(s.execute(command, &p).unwrap_err().to_string(), refusal, "{command} {p}");
+                assert!(s.typing_in_progress(), "{command} {p}");
+                assert_eq!(s.doc().unwrap().history.undo.len(), steps, "{command} {p}");
+                assert_eq!(s.doc().unwrap().doc, before, "{command} {p}");
+            }
+            s.tool_text("c", view).unwrap();
+            s.keep_typing().unwrap();
+            let st = s.doc().unwrap();
+            let text = match &st.doc.node(NodeId(id)).unwrap().kind {
+                NodeKind::Text(t) => t.plain_text(),
+                other => panic!("type is {other:?}"),
+            };
+            assert_eq!(text, "abc");
+            assert_eq!(st.history.undo.len(), steps + 1, "the typing is one step");
+        }
+    }
+
+    /// A path that stays in its compound path takes no opacity mask, so a mask over the limit does not
+    /// stop `node.move` from changing its place there.
+    #[test]
+    fn a_path_moves_within_a_compound_path_whose_opacity_mask_is_over_the_limit() {
+        let (mut s, _, compound, paths) = masked_compound(2, MAX_COPIED_MASK_OBJECTS + 1);
+        s.execute("node.move", &json!({"id": paths[0].0, "parent": compound.0, "index": 1})).unwrap();
+        let d = &s.doc().unwrap().doc;
+        let order: Vec<NodeId> = d.node(compound).unwrap().children().unwrap().iter().map(|c| c.id).collect();
+        assert_eq!(order, [paths[1], paths[0]]);
+        assert_eq!(MASKS_COPIED.get(), 0);
+    }
+
+    /// The ruler guides in mask art, and the art of masks in it, count toward the limit.
+    #[test]
+    fn everything_in_an_opacity_mask_counts_toward_the_limit() {
+        let mut d = Document::new(100.0, 100.0);
+        let mut masked = |children: Vec<Arc<Node>>| {
+            let art = Node::new(d.alloc_id(), NodeKind::Group { children, clip: false });
+            let mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(art, true)));
+            Arc::new(Node::path(d.alloc_id(), PathData::default(), Appearance::default()).with_mask(mask))
+        };
+        let guide = Arc::new(Node::new(NodeId(1000), NodeKind::RulerGuide { vertical: true, pos: 5.0, angle: 0.0, artboard: None }));
+        let inner = masked(vec![guide]);
+        assert_eq!(mask_objects(&inner), 2, "a group and a guide");
+        let outer = masked(vec![inner]);
+        assert_eq!(mask_objects(&outer), 4, "a group and a path, and the mask of that path");
+    }
+
+    /// The same commands under the limit give each path a mask with art of its own.
+    #[test]
+    fn copies_of_an_opacity_mask_under_the_limit_have_ids_of_their_own() {
+        for k in 0..5 {
+            let (mut s, layer, compound, paths) = masked_compound(3, 2);
+            let art = |s: &Session, id: NodeId| s.doc().unwrap().doc.node(id).unwrap().extras().mask.as_ref().unwrap().art.id;
+            let mask = art(&s, compound);
+            let (command, p) = commands_that_copy_masks(layer, compound, &paths)[k].clone();
+            let out = s.execute(command, &p).unwrap();
+            let given: Vec<NodeId> = match out["ids"].as_array().filter(|_| p["copy"] == true) {
+                Some(ids) => ids.iter().map(|id| NodeId(id.as_u64().unwrap())).collect(),
+                None => paths,
+            };
+            assert_eq!(given.len(), 3, "{command} {k}");
+            let masks: BTreeSet<NodeId> = given.iter().map(|id| art(&s, *id)).collect();
+            assert_eq!(masks.len(), 3, "{command} {k}");
+            let released = command == "object.compoundPath.release";
+            assert_eq!(MASKS_COPIED.get(), if released { 2 } else { 3 }, "{command} {k}");
+            assert_eq!(masks.contains(&mask), released, "{command} {k}: only Release gives the mask itself to a path");
+        }
+    }
+
+    /// Finding out whether the Layers panel offers Merge Selected and Collect in New Layer copies no
+    /// opacity mask. Neither is offered when the copies would be over the limit.
+    #[test]
+    fn the_layers_panel_copies_no_opacity_mask_to_enable_its_commands() {
+        for (count, art, offered) in [(3, 2, true), (251, 1000, false)] {
+            let (s, layer, compound, paths) = masked_compound(count, art);
+            let st = s.doc().unwrap();
+            let rows: Vec<NodeId> = paths.iter().copied().chain([layer]).collect();
+            assert_eq!(rows_taken(&st.doc, &rows).merge, offered, "{count} paths");
+            assert_eq!(can_collect_in_new(st, &paths), offered, "{count} paths");
+            assert_eq!(MASKS_COPIED.get(), 0, "{count} paths");
+            assert!(st.doc.node(compound).unwrap().extras().mask.is_some(), "{count} paths");
+        }
+    }
+
+    /// Release Compound Path on one path of many subpaths counts the copies of its opacity mask too.
+    #[test]
+    fn a_path_of_many_subpaths_with_a_large_opacity_mask_is_not_released() {
+        let (mut s, _, compound, _) = masked_compound(1, 1000);
+        let path = s
+            .edit("Path", |d, _| {
+                let mask = d.node(compound).and_then(|n| n.extras().mask.clone());
+                let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 40.0, 40.0));
+                let subpaths = square.subpaths.iter().cycle().take(252).cloned().collect();
+                let n = Node::path(d.alloc_id(), PathData::new(subpaths), Appearance::default()).with_mask(mask);
+                let id = n.id;
+                d.insert(d.parent_of(compound), 0, n)?;
+                d.remove(compound)?;
+                Ok(id)
+            })
+            .unwrap();
+        let before = s.doc().unwrap().doc.clone();
+        let error = s.execute("object.compoundPath.release", &json!({"ids": [path.0]})).unwrap_err().to_string();
+        assert!(error.contains("would hold too many objects"), "{error}");
+        assert_eq!(s.doc().unwrap().doc, before);
+    }
 
     #[test]
     fn clipping_edit_expands_each_nearest_group_once() {

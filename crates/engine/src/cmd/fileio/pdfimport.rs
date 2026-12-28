@@ -12,6 +12,7 @@ use vectorcraft_pdf::{Choice, CropTo, ImportOptions, PdfError, TextAs};
 use super::super::colormgmt::Grays;
 use super::super::place::document;
 use super::super::{Result, Session, bad, check_numbers, number_or, parse_range, text_param};
+use super::load::FileBytes;
 use super::{err, source};
 use crate::EngineError;
 
@@ -78,9 +79,12 @@ pub struct LoadOptions {
     /// the file (`loadDocumentFonts`; see [`crate::cmd::documentfonts`]). Only opening a file reads
     /// it.
     pub load_document_fonts: bool,
-    /// The path of the file read, when it has one: a DXF or DWG drawing's external references are
-    /// found from its folder.
+    /// The path of the file being read, when available. DXF and DWG use its folder to find external
+    /// references. SVG uses the path to recognize links to its own file.
     pub path: Option<String>,
+    /// Keeps the external references that a DXF or DWG drawing's read finds, for a later read with the
+    /// same value.
+    pub xrefs: Option<super::dxfimport::KeptXrefs>,
 }
 
 impl Default for LoadOptions {
@@ -109,6 +113,7 @@ impl Default for LoadOptions {
             link_pages: false,
             load_document_fonts: false,
             path: None,
+            xrefs: None,
         }
     }
 }
@@ -228,6 +233,7 @@ impl LoadOptions {
             link_pages,
             load_document_fonts,
             path: None,
+            xrefs: None,
         })
     }
 
@@ -338,6 +344,15 @@ pub fn page_document(bytes: &[u8], page: usize, o: &LoadOptions) -> Result<(Docu
     vectorcraft_pdf::import_with_report(bytes, &page_options(page, o)).map(|r| (r.document, r.warnings)).map_err(import_error)
 }
 
+/// [`page_document`] of a file the caller shares, read without a copy of the whole file.
+pub fn shared_page_document(bytes: &Arc<Vec<u8>>, page: usize, o: &LoadOptions) -> Result<(Document, Vec<String>)> {
+    vectorcraft_doc::cancel::check()?;
+    let opened = vectorcraft_pdf::open_shared_pdf(bytes, o.password.as_deref());
+    vectorcraft_doc::cancel::check()?;
+    let opened = opened.map_err(import_error)?;
+    opened_page_document(bytes, &opened, page, o)
+}
+
 /// [`page_document`] of `opened`, the PDF `bytes` already read.
 pub(crate) fn opened_page_document(bytes: &[u8], opened: &vectorcraft_pdf::Opened, page: usize, o: &LoadOptions) -> Result<(Document, Vec<String>)> {
     let _fonts = super::load::own_fonts_only();
@@ -364,6 +379,30 @@ pub fn pages_can_link(name: &str, bytes: &[u8]) -> bool {
     bytes.len() <= document::MAX_FILE && document::is_pdf(name, bytes)
 }
 
+/// Whether each of the `pages` (0-based; `None`: every page) of the PDF `bytes`, read as `opened`, holds
+/// art of its own: `document.open`'s `linkPages` refuses the notice that a `.ai` or `.ait` saved without PDF
+/// compatibility shows instead ([`linked_pages`]). A page that may be that notice is imported to tell.
+pub fn pages_hold_art(bytes: &[u8], opened: &vectorcraft_pdf::Opened, pages: Option<&[usize]>) -> bool {
+    let holds_art = |page: usize| page_holds_art(bytes, opened, page);
+    super::load::editing_only_attachment(opened).is_none()
+        && match pages {
+            Some(pages) => pages.iter().copied().all(holds_art),
+            None => (0..opened.page_count()).all(holds_art),
+        }
+}
+
+/// Whether a page of the PDF `bytes`, read as `opened`, holds art of its own ([`pages_hold_art`]).
+pub fn any_page_holds_art(bytes: &[u8], opened: &vectorcraft_pdf::Opened) -> bool {
+    // The boxes of every page are looked at before any page is imported.
+    super::load::editing_only_attachment(opened).is_none()
+        && (!opened.may_be_placeholder(None) || (0..opened.page_count()).any(|page| page_holds_art(bytes, opened, page)))
+}
+
+/// Whether page `page` (0-based) shows art, as far as its boxes tell or else its import.
+fn page_holds_art(bytes: &[u8], opened: &vectorcraft_pdf::Opened, page: usize) -> bool {
+    !opened.may_be_placeholder(Some(&[page])) || opened_page_document(bytes, opened, page, &LoadOptions::default()).is_ok()
+}
+
 /// `document.open` with `linkPages`: the pages `o` picks of the PDF (or PDF-compatible `.ai` or
 /// `.ait`) `name`, read from `path`, as a document holding one placed document per page, linked to
 /// that page of the file as File › Place with Link places one ([`document::source`]). Each page
@@ -377,8 +416,9 @@ pub fn pages_can_link(name: &str, bytes: &[u8]) -> bool {
 /// password (a linked page is read again without one), with `textAs: outlines` (a linked page shows
 /// the file's own type) and for a file over [`document::MAX_FILE`] → the document and the notes of
 /// reading its pages.
-pub(super) fn linked_pages(name: &str, bytes: &[u8], path: Option<&str>, o: &LoadOptions) -> Result<(Document, Vec<String>)> {
+pub(super) fn linked_pages(name: &str, input: FileBytes<'_>, path: Option<&str>, o: &LoadOptions) -> Result<(Document, Vec<String>)> {
     const C: &str = "document.open";
+    let bytes = input.bytes();
     let file = super::file_name(name);
     if !document::is_pdf(name, bytes) {
         return Err(bad(C, format!("linkPages: `{file}` isn't a PDF or a PDF-compatible .ai file")));
@@ -393,9 +433,11 @@ pub(super) fn linked_pages(name: &str, bytes: &[u8], path: Option<&str>, o: &Loa
     if bytes.len() > document::MAX_FILE {
         return Err(bad(C, format!("linkPages: `{file}` is over {} MB", document::MAX_FILE >> 20)));
     }
-    // The file is read once: every page is read from it.
+    // The file is read once: every page is read from it, and every page's object keeps the same one
+    // copy of it.
     vectorcraft_doc::cancel::check()?;
-    let opened = vectorcraft_pdf::open_pdf(bytes, None);
+    let shared = input.kept().ok_or_else(|| super::load::no_memory_for(name))?;
+    let opened = vectorcraft_pdf::open_shared_pdf(&shared, None);
     vectorcraft_doc::cancel::check()?;
     let opened = opened.map_err(import_error)?;
     if super::load::editing_only_attachment(&opened).is_some() {
@@ -416,8 +458,6 @@ pub(super) fn linked_pages(name: &str, bytes: &[u8], path: Option<&str>, o: &Loa
     doc.layers.clear();
     let link = crate::cmd::links::link_info(path, bytes);
     let gap = ImportOptions::default().artboard_gap;
-    // Every page's object keeps the same one copy of the file.
-    let shared = Arc::new(bytes.to_vec());
     // The file is hashed once for all its pages.
     let hash = link.hash.clone().unwrap_or_else(|| vectorcraft_doc::links::hash_bytes(bytes));
     let (mut warnings, mut cmyk_pages) = (Vec::<String>::new(), 0);
@@ -498,7 +538,7 @@ const INFO: &str = "document.pdfInfo";
 
 /// `document.pdfInfo`.
 pub(super) fn pdf_info(_: &mut Session, p: &Value) -> Result<Value> {
-    let bytes = source(p, INFO)?.bytes;
+    let bytes = Arc::new(source(p, INFO)?.bytes);
     let o = LoadOptions::from_params(INFO, p)?;
     check_numbers(p, &["thumbnailSize"], INFO)?;
     // Programs whose header is only `%!` are PostScript too, as `clipboard.importEps` reads them.
@@ -506,7 +546,7 @@ pub(super) fn pdf_info(_: &mut Session, p: &Value) -> Result<Value> {
         return postscript_info(&bytes, p);
     }
     // The file is read once, for its pages and the thumbnail.
-    let opened = match vectorcraft_pdf::open_pdf(&bytes, o.password.as_deref()) {
+    let opened = match vectorcraft_pdf::open_shared_pdf(&bytes, o.password.as_deref()) {
         Ok(opened) => opened,
         Err(e @ (PdfError::NeedsPassword | PdfError::WrongPassword)) => {
             return Ok(json!({"pages": 0, "needsPassword": true, "wrongPassword": e == PdfError::WrongPassword, "pageInfo": []}));

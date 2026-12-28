@@ -649,7 +649,7 @@ fn shown_task_bar(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace, ap
         && app.ui.open_panel.as_deref() != Some("swatches")
         && let Err(e) = app.run("window.panel.activate", json!({ "panel": "swatches" }))
     {
-        app.ui.status = e;
+        app.status(e);
     }
     match run {
         // Embed embeds the selected linked image or placed document, as Properties' Embed does.

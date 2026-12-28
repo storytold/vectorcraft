@@ -6,6 +6,9 @@
 
 use std::borrow::Cow;
 use std::sync::Arc;
+pub use vectorcraft_ui_dialogs::svg_options::Mode;
+pub(super) use vectorcraft_ui_dialogs::svg_options::first_use;
+pub(crate) use vectorcraft_ui_dialogs::svg_options::svg_params;
 
 use craft::ui::contract::{Bind, Scroll, Show as _, ShowContainer as _, TooltipSpec};
 use craft::ui::dialog::DialogId;
@@ -13,14 +16,15 @@ use craft::ui::layout_components::Stack;
 use craft::ui::patterns::form_dialogs::{CustomContext, DialogFields, FieldValue, HostedParamDialog, Param, ParamDialog, ParamKind};
 use craft::ui::sections::{DialogRole, FooterButton};
 use craft::ui::text::SelectableText;
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use vectorcraft_engine::cmd::fileio;
+use vectorcraft_engine::cmd::links::LinkBase;
 use vectorcraft_engine::cmd::rasterfx::checking_type_edges;
 use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, trim_key, with_lobe_fallback, with_trim_inner_lobes};
 
 use super::export_host::{self, After, Export, Open};
 use super::form::{fields_of, json_of};
-use super::png_options::{check, choice};
+use super::png_options::check;
 use crate::{VectorcraftApp, io};
 
 /// `Dialog::kind` of this dialog.
@@ -37,29 +41,6 @@ const PREVIEW_ROOT: &str = "VectorCraft SVG Preview";
 
 /// The longest code text the code view shows.
 const MAX_CODE: usize = 200_000;
-
-/// What OK does: Export As SVG, Save As or Save a Copy.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Mode {
-    Export,
-    Save,
-    SaveCopy,
-}
-
-/// (option value, label) for each choice list.
-const STYLING: [(&str, &str); 4] = [
-    ("css", "Internal CSS"),
-    ("presentation", "Presentation Attributes"),
-    ("style", "Style Attributes"),
-    ("entities", "Style Attributes (Entity References)"),
-];
-const FONTS: [(&str, &str); 2] = [("false", "SVG"), ("true", "Convert To Outlines")];
-const IMAGES: [(&str, &str); 2] = [("embed", "Embed"), ("link", "Link")];
-const OBJECT_IDS: [(&str, &str); 3] = [("layerNames", "Layer Names"), ("minimal", "Minimal"), ("unique", "Unique")];
-const PROFILES: [(&str, &str); 2] = [("svg11", "SVG 1.1"), ("tiny12", "SVG Tiny 1.2")];
-const ENCODINGS: [(&str, &str); 3] = [("utf8", "Unicode (UTF-8)"), ("utf16", "Unicode (UTF-16)"), ("latin1", "ISO 8859-1")];
-const UNITS: [(&str, &str); 6] =
-    [("document", "Document"), ("px", "Pixels"), ("pt", "Points"), ("mm", "Millimeters"), ("cm", "Centimeters"), ("in", "Inches")];
 
 /// Dialog fields that are not SVG options.
 const UI_KEYS: [&str; 5] = ["mode", "path", "showCode", "allArtboards", "range"];
@@ -78,19 +59,6 @@ pub(crate) struct SvgCodeKey {
     selected: Option<Vec<vectorcraft_doc::NodeId>>,
     /// The fonts now, while a tool keeps the open document from being laid out in them.
     fonts: Option<u64>,
-}
-
-/// The options a first SVG export starts from: the engine's defaults with Pixels,
-/// Internal CSS and Responsive on. Saves use Document or physical sizing from the open tab.
-/// Hidden layers are left to the command (Save keeps them, Export leaves them out).
-pub(super) fn first_use() -> Map<String, Value> {
-    let opts = vectorcraft_svg::ExportOptions { units: Some(vectorcraft_svg::SizeUnit::Px), ..Default::default() };
-    let mut m = serde_json::to_value(opts).ok().and_then(|v| v.as_object().cloned()).unwrap_or_default();
-    m.remove("hiddenLayers");
-    m.insert("styling".into(), json!("css"));
-    m.insert("responsive".into(), json!(true));
-    m.insert("useArtboards".into(), json!(true));
-    m
 }
 
 /// Open SVG Options for `mode`, filled with the options used last (a save starts from the ones
@@ -171,48 +139,6 @@ pub(crate) fn open_with_suggestion(app: &mut VectorcraftApp, mode: Mode, path: O
             .extra_buttons(vec![(BROWSER_ACTION.into(), browser)])
     });
     export_host::open(app, Export::Svg { mode, suggested_from }, selection, dialog);
-}
-
-/// A choice row over `(value, label)` pairs.
-fn pairs(key: &str, label: &'static str, choices: &[(&str, &'static str)]) -> Param {
-    let ids: Vec<&str> = choices.iter().map(|(v, _)| *v).collect();
-    let labels: Vec<&'static str> = choices.iter().map(|(_, l)| *l).collect();
-    choice(key, label, &ids, &labels)
-}
-
-/// The SVG options: profile, styling, fonts, images, object ids, decimals, encoding, minify,
-/// responsive, `<tspan>`s and metadata. `screens` (Export for Screens' Format Settings) leaves out
-/// Images and Variable Data: a linked image is another file. `tiny`: SVG Tiny has presentation
-/// attributes alone and no web fonts.
-pub(crate) fn svg_params(mode: Mode, screens: bool, tiny: bool) -> Vec<Param> {
-    let styling = pairs("styling", tl!("Styling:"), &STYLING);
-    let fonts = ParamKind::radio(FONTS.iter().map(|(v, l)| ((*v).to_string(), tl!(*l).into())).collect(), Some("false".into()));
-    let (lo, hi) = (*vectorcraft_svg::DECIMALS.start() as f64, *vectorcraft_svg::DECIMALS.end() as f64);
-    let mut rows = vec![
-        pairs("profile", tl!("SVG Profile:"), &PROFILES),
-        if tiny { styling.disabled_options(["css", "style", "entities"]) } else { styling },
-        Param::new("outlineText", tl!("Font:"), fonts),
-    ];
-    if !screens {
-        rows.push(pairs("images", tl!("Images:"), &IMAGES));
-    }
-    rows.push(pairs("objectIds", tl!("Object IDs:"), &OBJECT_IDS));
-    rows.push(Param::number("decimals", tl!("Decimal:"), 3.0, 1.0, 0).bounds(Some(lo), Some(hi)));
-    rows.push(pairs("encoding", tl!("Encoding:"), &ENCODINGS));
-    // Responsive omits width and height, so the unit has nothing to act on.
-    let units = if mode == Mode::Export { &UNITS[1..] } else { &UNITS[..] };
-    rows.push(pairs("units", tl!("Units:"), units).enabled_when("responsive", false));
-    rows.push(check("minify", tl!("Minify"), false));
-    rows.push(check("responsive", tl!("Responsive"), true));
-    // Embedded fonts need SVG 1.1 and text that stays text.
-    let embed = check("embedFonts", tl!("Embed Fonts (Glyphs Used)"), false);
-    rows.push(if tiny { embed.enabled_when("profile", "svg11") } else { embed.enabled_when("outlineText", "false") });
-    rows.push(check("fewerTspans", tl!("Fewer <tspan> Elements"), false).enabled_when("outlineText", "false"));
-    rows.push(check("metadata", tl!("Include Metadata"), true));
-    if !screens {
-        rows.push(check("variableData", tl!("Include Variable Data"), false));
-    }
-    rows
 }
 
 /// Use Artboards: all of them or a range; off = the bounds of all art.
@@ -306,10 +232,10 @@ pub(super) fn confirm(app: &mut VectorcraftApp, open: &Open, fields: &DialogFiel
         Mode::SaveCopy => "file.saveCopy",
     };
     // The command runs in OK, so a refusal keeps the dialog open; nothing follows its closing.
-    match suggested_from {
+    io::save::run_answered(app, io::save::SaveQuestion::Options(open.id), true, |app| match suggested_from {
         Some(base) => io::save_under_host_suggestion(app, fileio::SaveMode::SaveAs, &params, base),
         None => super::export_as::scoped(app, export_as_scope, |app| app.run(id, params)),
-    }
+    })
     .map(|_| None)
 }
 
@@ -380,7 +306,7 @@ pub(crate) fn encode_page<'a>(
         (Cow::Borrowed(&*st.doc), false)
     };
     fileio::check_linked_images("document.export", "svg", st, &doc, &params).map_err(|e| e.to_string())?;
-    let mut enc = fileio::encode_all(&doc, "svg", &params).map_err(|e| e.to_string())?;
+    let mut enc = fileio::encode_all_with_base(&doc, "svg", &params, LinkBase::of(st)).map_err(|e| e.to_string())?;
     if crop_fallback && !enc.warnings.iter().any(|w| w == STROKE_OUTLINE_LOBES) {
         enc.warnings.push(STROKE_OUTLINE_LOBES.into());
     }

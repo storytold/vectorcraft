@@ -53,15 +53,25 @@ fn objects_copied_while_an_interaction_is_open_have_their_fonts() {
     assert_eq!(type_in(&doc.node(id).unwrap().kind).runs[0].style.font_family, SEMIBOLD.0);
     assert!(s.in_interaction());
 
-    // The copy has the bounds of its fonts, not those of the document's type.
+    // The copy has the bounds of its fonts, not those of the document's type. It is laid out in the
+    // composite fonts copied with it (none), not in those that another test of the process registered.
     let copied = type_in(&s.clipboard.nodes[0].kind);
-    let laid_out = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), copied);
+    let db = vectorcraft_text::FontDb::global();
+    let laid_out = {
+        let _fonts = db.lend_document_composite_fonts(&s.clipboard.composite_fonts);
+        vectorcraft_text::layout(db, copied)
+    };
     assert_eq!(copied.cached_bounds, Some(laid_out.bounds));
     assert_ne!(copied.cached_bounds, type_in(&s.doc().unwrap().doc.node(id).unwrap().kind).cached_bounds);
 }
 
+/// Its composite font has the name of the default font, so it runs in a process of its own: the font
+/// database would set the type of the tests beside it in that font.
 #[test]
 fn copied_type_carries_and_uses_the_composite_font_of_the_resolved_family() {
+    if !super::in_own_process("tests::unresolved_fonts::copied_type_carries_and_uses_the_composite_font_of_the_resolved_family") {
+        return;
+    }
     let (mut s, _) = held();
     let (family, _) = SEMIBOLD.1;
     let mut font = CompositeFont::new(family, "JetBrains Mono", "Regular");
@@ -104,8 +114,12 @@ fn a_copied_symbol_has_the_fonts_of_its_type() {
     assert_eq!(fonts(&type_in(&s.clipboard.symbols[0].art.kind).runs)[..2], [SEMIBOLD.1, ITALIC.1]);
 }
 
+/// Its composite font has the name of the default font, so it runs in a process of its own.
 #[test]
 fn a_copied_scatter_brush_has_the_fonts_of_its_type() {
+    if !super::in_own_process("tests::unresolved_fonts::a_copied_scatter_brush_has_the_fonts_of_its_type") {
+        return;
+    }
     let mut s = Session::new();
     s.execute("file.new", &json!({})).unwrap();
     let text = s.execute("text.create", &json!({"x": 20, "y": 100, "text": "Lettering"})).unwrap()["id"].as_u64().unwrap();

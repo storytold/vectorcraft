@@ -56,6 +56,7 @@ fn a_marquee_found_after_another_tool_was_chosen_is_dropped() {
     let (mut app, _) = outlined();
     app.select_tool("selection");
     crate::menus::invoke(&mut app, "retype.find", json!({"installed": false}));
+    retype_runs::wait(&mut app);
     let fonts = |app: &mut VectorcraftApp| {
         let list = app.run("retype.list", json!({})).unwrap();
         (list["fonts"].clone(), list["shapes"].clone())
@@ -74,12 +75,49 @@ fn a_marquee_found_after_another_tool_was_chosen_is_dropped() {
     assert_eq!(app.run("retype.scan", json!({})).unwrap()["scanning"], json!(false));
 }
 
+/// With the installed fonts left out, outlined shapes are matched and read in the loaded fonts off the
+/// UI thread. The progress window names that, and a cancel leaves the document as it was.
 #[test]
-fn without_a_thread_or_with_the_installed_fonts_left_out_the_command_runs_at_once() {
+fn outlines_are_read_in_the_background_with_the_installed_fonts_left_out() {
     let (mut app, _) = outlined();
-    let r = retype_runs::start(&mut app, "type.retype", json!({"installed": false}), false).unwrap();
-    assert!(r["ids"].is_array(), "the command's own result: {r}");
-    assert!(app.retype_runs.running.is_none());
+    let (before, undo) = (app.session.doc().unwrap().doc.clone(), undos(&app));
+    let start = |app: &mut VectorcraftApp| retype_runs::start(app, "type.retype", json!({"installed": false}), false).unwrap();
+    assert_eq!(start(&mut app)["background"], json!(true));
+    assert_eq!(retype_runs::shown(&app).unwrap().step, "Comparing the loaded fonts…");
+    assert_eq!(app.run("retype.cancelSearch", json!({})).unwrap(), json!({"cancelled": 1}));
+    retype_runs::wait(&mut app);
+    assert!(std::sync::Arc::ptr_eq(&app.session.doc().unwrap().doc, &before), "canceled: the document is as it was");
+    assert_eq!(undos(&app), undo);
+    start(&mut app);
+    retype_runs::wait(&mut app);
+    assert_eq!(undos(&app), undo + 1, "one undo step: {}", app.ui.status);
+    assert!(has_type(&app));
+}
+
+/// A limit that leaves a shape out of Retype shows in the status bar, with and without a thread.
+#[test]
+fn the_status_bar_says_when_retype_reached_a_limit() {
+    for away in [true, false] {
+        let (mut app, g) = outlined();
+        app.retype_runs.off_the_ui_thread = away;
+        // A rectangle in more nested groups than Retype looks into.
+        let mut deep = app.session.execute("shape.rectangle", &json!({"x": 1, "y": 1, "width": 10, "height": 10})).unwrap()["id"].clone();
+        for _ in 0..20 {
+            app.session.execute("select.set", &json!({"ids": [deep]})).unwrap();
+            deep = app.session.execute("object.group", &json!({})).unwrap()["id"].clone();
+        }
+        app.session.execute("select.set", &json!({"ids": [g, deep]})).unwrap();
+        let before = undos(&app);
+        retype_runs::start(&mut app, "type.retype", json!({"installed": false}), false).unwrap();
+        retype_runs::wait(&mut app);
+        assert_eq!(undos(&app), before + 1, "the words are type again: {}", app.ui.status);
+        let expected = "Retype reached a processing limit: some shapes or image parts may be left as they were, and some lines may be split";
+        assert_eq!(app.ui.status, expected, "away: {away}");
+    }
+}
+
+#[test]
+fn without_a_thread_or_with_plain_shapes_alone_the_command_runs_at_once() {
     let (mut app, _) = outlined();
     app.retype_runs.off_the_ui_thread = false;
     let r = retype_runs::start(&mut app, "type.retypeFonts", json!({"count": 96}), true).unwrap();
@@ -93,9 +131,13 @@ fn without_a_thread_or_with_the_installed_fonts_left_out_the_command_runs_at_onc
     // A request with bad params leaves it running.
     assert!(retype_runs::start(&mut app, "type.retype", json!({"installed": 1}), false).is_err());
     assert!(app.retype_runs.running.is_some(), "the search goes on");
-    retype_runs::start(&mut app, "type.retype", json!({"installed": false}), false).unwrap();
+    let plain = app.session.execute("shape.rectangle", &json!({"x": 1, "y": 1, "width": 10, "height": 10})).unwrap()["id"].clone();
+    app.session.execute("select.set", &json!({"ids": [plain]})).unwrap();
+    let r = retype_runs::start(&mut app, "type.retypeScan", json!({"count": 96}), true).unwrap();
+    assert_eq!(r["searched"], json!(true), "what retype.find returns: {r}");
     assert!(app.retype_runs.running.is_none(), "the older search is stopped");
-    assert_eq!(undos(&app), before + 1, "the new request retyped once");
+    retype_runs::wait(&mut app);
+    assert_eq!(undos(&app), before + 1, "the rectangle alone: the older search retyped nothing");
     // Bad params fail before anything runs.
     let (mut app, _) = outlined();
     assert!(retype_runs::start(&mut app, "type.retype", json!({"installed": 1}), false).is_err());
@@ -117,6 +159,24 @@ fn image_only_retype_runs_in_background_even_without_installed_fonts() {
     retype_runs::wait(&mut app);
     assert!(app.ui.status.is_empty(), "{}", app.ui.status);
     assert_eq!(undos(&app), before + 1, "one replacement step");
+    assert!(has_type(&app));
+}
+
+#[test]
+/// Letters matched without a font that is available by the time the search ends are matched again on
+/// the search's thread, not on the UI thread.
+fn a_search_runs_again_when_fonts_were_added_meanwhile() {
+    let mut app = image_app();
+    let before = undos(&app);
+    retype_runs::start(&mut app, "type.retype", json!({"installed": false}), false).unwrap();
+    retype_runs::wait_until_done(&mut app);
+    let names = ("Retype Runs Added", "Regular", "Version 1.000", "RetypeRunsAdded-Regular");
+    assert_eq!(vectorcraft_text::FontDb::global().add_font(vectorcraft_text::test_fonts::named_copy(true, names).unwrap()), 1);
+    retype_runs::poll(&mut app);
+    assert!(app.retype_runs.running.is_some(), "the search runs again");
+    assert_eq!(undos(&app), before, "nothing yet");
+    retype_runs::wait(&mut app);
+    assert_eq!(undos(&app), before + 1, "one replacement step: {}", app.ui.status);
     assert!(has_type(&app));
 }
 

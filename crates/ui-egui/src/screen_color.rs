@@ -12,6 +12,7 @@
 //! working space is not sRGB, a color inside sRGB looks as it did on the screen.
 
 use std::hash::{Hash, Hasher};
+pub use vectorcraft_ui_dialogs::screen_color::sampled;
 
 use craft::color_ui::ui::{ScreenColorPicker, ScreenPickGesture, ScreenPickerWords};
 use craft::theme::Srgba;
@@ -19,7 +20,7 @@ use craft::ui::runtime::env::Env;
 use craft::ui::runtime::windows::WindowHost;
 use serde_json::{Value, json};
 use vectorcraft_color::Color;
-use vectorcraft_color::cms::{self, Cms};
+use vectorcraft_color::cms;
 
 use crate::VectorcraftApp;
 use crate::menus::opt_bool;
@@ -178,13 +179,6 @@ fn give_sample(app: &mut VectorcraftApp, color: &Color) {
     if let Err(e) = app.run("paint.sampleColor", params) {
         app.status(e);
     }
-}
-
-/// The color a display sRGB value stands for in `cms`'s working RGB space: it shows as that sRGB
-/// value. Components outside 0 to 1 are clamped, and a component that is not a number reads as 0.
-pub fn sampled(cms: &Cms, srgb: [f32; 3]) -> Color {
-    let [r, g, b] = cms.srgb_to_rgb(srgb.map(|v| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 }));
-    Color::rgb(r, g, b)
 }
 
 /// The color `owner` picked, once. One that arrives while another document is active, or after the

@@ -784,8 +784,8 @@ fn paint_kind_matches(actual: &Paint, kind: PaintKindFilter, dashed: bool) -> bo
 fn object_type_matches(n: &Node, kind: ObjectTypeFilter) -> bool {
     match kind {
         ObjectTypeFilter::Path => matches!(n.kind, NodeKind::Path { guide: false, .. }),
-        ObjectTypeFilter::OpenPath => n.path_data().is_some_and(|p| !p.is_closed()),
-        ObjectTypeFilter::ClosedPath => n.path_data().is_some_and(|p| p.is_closed()),
+        ObjectTypeFilter::OpenPath => matches!(n.kind, NodeKind::Path { guide: false, .. }) && n.path_data().is_some_and(|p| !p.is_closed()),
+        ObjectTypeFilter::ClosedPath => matches!(n.kind, NodeKind::Path { guide: false, .. }) && n.path_data().is_some_and(|p| p.is_closed()),
         ObjectTypeFilter::StrayPoint => n.path_data().is_some_and(|p| p.anchor_count() == 1),
         ObjectTypeFilter::Compound => matches!(n.kind, NodeKind::Compound { .. }),
         ObjectTypeFilter::Group => matches!(n.kind, NodeKind::Group { .. }),
@@ -1330,7 +1330,11 @@ fn replace(s: &mut Session, p: &Value) -> Result<Value> {
         let locks = orig.locked_artboards();
         let matched_eligible: HashSet<NodeId> = candidates
             .iter()
-            .filter(|(id, is_hidden, is_locked)| !*is_hidden && !*is_locked && orig.node(*id).is_some_and(|n| query.matches(orig, n, color_mode)))
+            .filter(|(id, is_hidden, is_locked)| {
+                !*is_hidden
+                    && !*is_locked
+                    && orig.node(*id).is_some_and(|n| !has_protected_descendant(n, &locks) && query.matches(orig, n, color_mode))
+            })
             .map(|(id, _, _)| *id)
             .collect();
 

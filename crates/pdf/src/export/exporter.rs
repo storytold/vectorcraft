@@ -2,8 +2,8 @@ use craft_geom::Point;
 
 use super::entry::RgbInCmyk;
 use super::{
-    Affine, Arc, BezPath, BlendMode, Color, Compatibility, Document, Exporter, Fill, FillRule, HashMap, HashSet, Node, NormalizedF32, Path,
-    PathBuilder, PathEl, Rect, Shape, Standard, Surface, cmyk, krilla, luma, rgb,
+    Affine, Arc, BTreeSet, BezPath, BlendMode, Color, Compatibility, Document, Exporter, Fill, FillRule, HashMap, HashSet, NameLimit, Node,
+    NormalizedF32, Path, PathBuilder, PathEl, Rect, Shape, ShortenedNames, Standard, Surface, SymbolBoxes, cmyk, krilla, luma, rgb,
 };
 
 pub(super) use crate::surface::xf;
@@ -52,14 +52,21 @@ pub(super) const UNWRITABLE_IMAGE: &str = "an image couldn't be written and is m
 pub(super) const UNWRITABLE_MASK_ART: &str =
     "art in an opacity mask is too large or too far away to write, and the object with that mask is missing from the picture";
 
+/// The art boxes of the symbols of `doc`, with the room that the brush art in them takes.
+pub(super) fn art_boxes(doc: &Document) -> SymbolBoxes<'_> {
+    doc.symbol_boxes().quick().with_brush_art(vectorcraft_brush::instance_reach).with_brush_check(vectorcraft_brush::is_brush)
+}
+
 impl<'a> Exporter<'a> {
     /// An exporter of `doc` writing images as `set` says; layers whose Print option is off are
     /// left out.
     pub(crate) fn new(doc: &'a Document, set: &'a crate::PdfSettings) -> Self {
         Self {
             doc,
-            symbols: doc.symbol_boxes().quick().with_brush_art(),
+            symbols: art_boxes(doc),
+            links_from: None,
             warnings: vec![],
+            has_spot_plate: Default::default(),
             images: HashMap::new(),
             image_left_out: None,
             unseen_art: false,
@@ -70,16 +77,19 @@ impl<'a> Exporter<'a> {
             warp_size: None,
             tile_placement: craft_geom::Affine::IDENTITY,
             cell_space: craft_geom::Affine::IDENTITY,
-            drawn_share: 1.0,
+            drawn_space: craft_geom::Affine::IDENTITY,
             art_parts: vec![],
             art_clips: vec![],
             brushes: Default::default(),
             brush_plate: doc.brush_plate.as_ref().filter(|plate| !plate.is_postscript()),
             brush_colors: None,
             mounted_origin: craft_geom::Vec2::ZERO,
+            page_xf: Affine::IDENTITY,
             knockout: doc.page_knockout,
             lab_spots: vec![],
             rgb_spots: vec![],
+            shortened_inks: ShortenedNames::new(doc, NameLimit::PDF),
+            long_inks: BTreeSet::new(),
             interpolate: set.standard != Standard::PdfA2b,
             pdf13: set.pdf13(),
             flattened: false,
@@ -89,6 +99,12 @@ impl<'a> Exporter<'a> {
             shown_colors: false,
             // PDF 1.3 and 1.4 files are written with the PDF 1.4 settings ([`Writer::new`]).
             sixteen_bit: !matches!(set.compatibility, Compatibility::Pdf13 | Compatibility::Pdf14),
+            // A DeviceN space holds at most 8 inks in PDF 1.4 (PDF Reference, third edition, table C.1)
+            // and 32 from PDF 1.5 on.
+            most_colorants: match set.compatibility {
+                Compatibility::Pdf13 | Compatibility::Pdf14 => 8,
+                _ => krilla::color::device_n::DeviceNSpace::MAX_COLORANTS,
+            },
             compression: &set.compression,
             non_printing: false,
             intent: vectorcraft_color::cms::active().settings().intent,
@@ -107,9 +123,12 @@ impl<'a> Exporter<'a> {
             layer_index: crate::forms::pdf_layers(doc).iter().enumerate().map(|(i, l)| (address(l.node), i)).collect(),
             in_layer: 0,
             paper: Rect::ZERO,
+            symbols_placing: Default::default(),
+            type_boxes: Default::default(),
             shown: None,
             page_unit: 1.0,
             page_height: 0.0,
+            open_symbols: Vec::new(),
             symbol_nodes: 0,
             symbol_limit: vectorcraft_doc::MAX_SYMBOL_NODES,
             mask_symbol_nodes: 0,
@@ -118,15 +137,23 @@ impl<'a> Exporter<'a> {
             mask_art_left_out: false,
             overprint: false,
             tiles_overprint: false,
+            overprint_blends: false,
+            inkless_covers: false,
+            gradients_in_group: false,
+            gradients_cover: false,
+            slice_inks: [false; 4],
+            mesh_plates: None,
             tiles_knock_out: false,
             tile_inks: HashMap::new(),
             blending_stand_ins: HashMap::new(),
+            blending_tiles: HashMap::new(),
             darken_overprints: false,
             discard_white: None,
             overprinted: false,
             invisible: false,
             tagging: crate::tags::Tagging::Off,
             tags: vec![],
+            linked: crate::tags::PageLinks::default(),
             inline_depth: 0,
             pattern_depth: 0,
             tile_work: Default::default(),
@@ -277,6 +304,11 @@ pub(super) fn cover(s: &mut Surface, page: Rect, level: u8, opacity: f32) {
     s.set_stroke(None);
     s.set_fill(Some(Fill { paint: rgb::Color::new(level, level, level).into(), opacity: norm(opacity), rule: krilla::paint::FillRule::NonZero }));
     s.draw_path(&p);
+}
+
+/// Whether [`cover`] fills `page` on `s`: a sheared space can take its corners past [`MAX_COORD`].
+pub(super) fn covers(s: &Surface, page: Rect) -> bool {
+    writable(s, Affine::IDENTITY, page.intersect(Rect::new(-MAX_COORD, -MAX_COORD, MAX_COORD, MAX_COORD)))
 }
 
 /// An alpha mask of constant `alpha` over the page. A group drawn through it is a transparency

@@ -16,6 +16,31 @@ use crate::tests::panel_harness::Panel;
 
 include!("../tests/support/panels/tests_links.rs");
 
+#[test]
+fn edit_original_checks_each_objects_relative_link_path() {
+    use vectorcraft_doc::{LinkInfo, NodeId, NodeKind};
+
+    let dir = Folder::new("edit-original-relative-paths");
+    let (mut app, first, _) = app(&dir);
+    std::fs::create_dir_all(dir.0.join("a")).unwrap();
+    let path = dir.file("a/x.png", &png(30, 20));
+    let second = app.run("file.place", json!({"path": path, "at": [50, 50], "link": true})).unwrap()["ids"][0].as_u64().unwrap();
+    let st = app.session.doc_mut().unwrap();
+    st.path = Some(dir.0.join("drawing.vectorcraft").to_string_lossy().into_owned());
+    let doc = std::sync::Arc::make_mut(&mut st.doc);
+    for (id, relative) in [(first, "a/x.png"), (second, "b/x.png")] {
+        let NodeKind::Image(image) = &mut doc.node_mut(NodeId(id)).unwrap().kind else { panic!("not an image") };
+        let mut link = LinkInfo::new(r"\\192.0.2.1\share\x.png");
+        link.relative = Some(relative.into());
+        image.link = Some(link);
+    }
+
+    app.run("select.set", json!({"ids": [first]})).unwrap();
+    crate::addons::select::link_status::refresh(&mut app, 1.0);
+    assert!(crate::place::can_edit_original(&app, first));
+    assert!(!crate::place::can_edit_original(&app, second));
+}
+
 /// How many nodes of the panel are named `label`.
 fn count(h: &Rig, label: &str) -> usize {
     h.query_all_by_label(label).count()
@@ -703,6 +728,33 @@ fn links_panel_leaves_dcs_images_out_of_embed() {
     let mut h = Panel::new(app, super::links::show);
     h.secondary_click(&format!("plates-{}.eps", placed.get()));
     assert!(!h.menu_item_enabled("Embed Image"), "one DCS image");
+}
+
+/// A file that only the writer finds at the name picked for Unembed… is kept until the replace question's
+/// OK, and the image stays embedded until then.
+#[test]
+fn unembed_asks_about_a_file_that_only_its_writer_finds() {
+    use crate::tests::picks::{answer_replace, poll, replace_asked, scripted};
+
+    let dir = Folder::new("unembed-writer");
+    let (mut app, _, embedded) = app(&dir);
+    let picker = scripted(&mut app);
+    let ctx = app.ui_ctx.clone().unwrap();
+    // The file is not there yet when the save panel's answer is checked.
+    app.services.exists = Some(std::sync::Arc::new(|_: &str| false));
+    let path = dir.file("late.png", b"another program's file");
+    for proceed in [false, true] {
+        super::links::unembed(&mut app, embedded, "embedded.png").unwrap();
+        let status = app.ui.status.clone();
+        picker.answer_saved(&path, None);
+        poll(&mut app, &ctx);
+        assert_eq!(replace_asked(&app).as_deref(), Some("late.png"), "{}", app.ui.status);
+        assert_eq!(app.ui.status, status);
+        assert!(is_embedded(&mut app, embedded));
+        answer_replace(&mut app, proceed);
+        assert_eq!(std::fs::read(&path).unwrap() == b"another program's file", !proceed, "{}", app.ui.status);
+        assert_eq!(is_embedded(&mut app, embedded), !proceed);
+    }
 }
 
 /// Unembed… acts on several selected embedded images: it asks for one folder, writes a file for

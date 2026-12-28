@@ -28,10 +28,10 @@ use vectorcraft_text::{FontDb, decorations, layout};
 
 use super::fileio::pdf::pdf_error;
 use super::flatten::{
-    FlattenOptions, FlattenerPreset, OutputNotes, OverWhite, brush_art_shows_transparency, flatten_document_noting_undecoded,
-    has_transparent_tile_images, live_instance_warning, mask_drops_on, placed_art_shows_transparency, symbol_art_shows_transparency,
+    FlattenOptions, FlattenedArt, FlattenerPreset, OverWhite, flatten_document_noting_undecoded, live_instance_warning, mask_drops_on,
 };
 use super::menucmds::{MAX_PIXELS, unique_key};
+use super::rasterfx::{contour_counts, contour_warnings};
 use super::{EngineError, Result, bad};
 
 /// The flattener options of `set`'s preset (`None`: transparency prints live); an error naming
@@ -88,20 +88,25 @@ pub(crate) struct PreparedNotes {
     /// What the printed art loses, such as an image that couldn't be decoded or a Repeater's
     /// distortion, which the job that prints the art cannot find in it.
     pub(crate) losses: Vec<String>,
-    /// PostScript only: pattern fills were expanded for the images in their tiles, or images with
-    /// see-through pixels were flattened with the art under them.
-    pub(crate) images_flattened: bool,
+    /// PostScript only: transparent art was flattened into art on the printed sheets, or pattern fills
+    /// were expanded for the images in their tiles.
+    pub(crate) transparency_flattened: bool,
     /// Type and strokes that the outline options leave as they are on the plates of
     /// [`flatten_plate`], for one [`live_instance_warning`] about all of them.
     pub(crate) live_text: bool,
     pub(crate) live_strokes: bool,
+    /// The contour gradients that the flattener drew with their first stop, and at a lower resolution
+    /// ([`super::rasterfx::contour_counts`]), on the printed sheets and off them. `losses` has the
+    /// notes for those that print.
+    pub(crate) flattened_contours: (usize, usize),
 }
 
 /// [`prepare`], with the note on an image Print as Bitmap prints below `advanced.bitmapResolution`
 /// added to `output.notes`. `output.losses` takes what the printed copy lost
 /// ([`vectorcraft_pdf::printed_document_noting`]). It also records decode failures that leave art
 /// missing from an image made by Print as Bitmap or the flattener, the type and strokes the preset's
-/// outline options leave, and what the flattener did to art that nests too deep in placed files.
+/// outline options leave, contour gradients that the flattener draws with their first stop or at a
+/// lower resolution, and what the flattener did to art that nests too deep in placed files.
 /// These notes use the final sheet areas when available. When the sheets cannot be laid out, losses
 /// anywhere in the art count.
 pub(crate) fn prepare_noting(
@@ -158,40 +163,44 @@ pub(crate) fn prepare_noting(
         JobFormat::PostScript(level) => level != Level::Three,
     };
     o.process_mixes = o.process_images && matches!(format, JobFormat::Pdf(_));
-    // Artboard sheets don't depend on the art. With artboards ignored the sheets follow the art's
-    // bounds, which flattening can change: a damaged image, art that stays live and art nested too
-    // deep are then checked again on the new sheets.
-    let pages = vectorcraft_pdf::preview(&printed, set).ok().map(|pv| super::print::areas(&pv));
-    let (mut flat, mut notes) = flatten_document_noting_undecoded(&printed, &o, pages.as_deref())?;
+    // Ignoring artboards or skipping blank ones makes the sheets depend on the art. When flattening
+    // changes the sheets, check damaged images, art that stays live, art nested too deep and flattened
+    // PostScript art on the new sheets.
+    let mut pages = vectorcraft_pdf::preview(&printed, set).ok().map(|pv| super::print::areas(&pv));
+    let postscript = format.level().is_some();
+    let follows_art = set.skip_blank || matches!(set.artboards, vectorcraft_pdf::PrintArtboards::Ignore);
+    let mut art = (postscript && follows_art).then(FlattenedArt::default);
+    let contours = contour_counts();
+    let (mut flat, mut notes) = flatten_document_noting_undecoded(&printed, &o, pages.as_deref(), art.as_mut())?;
     if let Some(flat) = &mut flat {
         vectorcraft_pdf::separate_flattened_images(flat, &printed, set).map_err(|e| super::fileio::pdf::pdf_error(cmd, e))?;
     }
-    output.images_flattened = format.level().is_some() && images_flattened(&printed, &o, &notes);
     let spots_in_process = notes.spots;
-    if matches!(set.artboards, vectorcraft_pdf::PrintArtboards::Ignore) {
+    if follows_art {
         let after = vectorcraft_pdf::preview(flat.as_ref().unwrap_or(&printed), set).ok().map(|pv| super::print::areas(&pv));
         output.losses.extend(notes.lost_inks_warning(after.as_deref()).map(str::to_owned));
-        let same_sheets = match (pages.as_deref(), after.as_deref()) {
-            (Some(before), Some(after)) => {
-                before.len() == after.len()
-                    && before.iter().zip(after).all(|(a, b)| {
-                        (a.x0 - b.x0).abs() <= 1e-6 && (a.y0 - b.y0).abs() <= 1e-6 && (a.x1 - b.x1).abs() <= 1e-6 && (a.y1 - b.y1).abs() <= 1e-6
-                    })
+        if sheets_changed(pages.as_deref(), after.as_deref()) {
+            if notes.undecoded_anywhere || notes.live_anywhere || notes.nested_anywhere {
+                // Recheck all the losses in one flattening using the new sheet areas.
+                notes = flatten_document_noting_undecoded(&printed, &o, after.as_deref(), None)?.1;
             }
-            (None, None) => true,
-            _ => false,
-        };
-        if !same_sheets && (notes.undecoded_anywhere || notes.live_anywhere || notes.nested_anywhere) {
-            // Recheck all the losses in one flattening using the new sheet areas.
-            notes = flatten_document_noting_undecoded(&printed, &o, after.as_deref())?.1;
+            if let Some(art) = art {
+                notes.flattened_on_pages = art.shows_on(after.as_deref());
+            }
         }
+        pages = after;
     } else {
         output.losses.extend(notes.lost_inks_warning(pages.as_deref()).map(str::to_owned));
     }
+    // See-through images over bare paper are not flattened, and neither is a pattern fill that is
+    // not expanded when nothing else is flattened.
+    output.transparency_flattened = postscript && notes.flattened_on_pages;
+    note_flattened_contours(&printed, &o, pages.as_deref(), contours, output);
     if notes.undecoded {
         output.losses.push(super::rasterfx::UNDECODED.to_owned());
     }
     output.losses.extend(live_instance_warning(notes.live_text, notes.live_strokes));
+    output.losses.extend(notes.clipping_text_warning().map(str::to_owned));
     if spots_in_process {
         output.losses.push(super::flatten::SPOTS_IN_PROCESS.to_owned());
     }
@@ -199,18 +208,27 @@ pub(crate) fn prepare_noting(
     Ok(Some(flat.unwrap_or_else(|| printed.into_owned())))
 }
 
-/// Whether flattening `doc` with `o` (`notes`) expanded pattern fills for the images in their tiles,
-/// or flattened images with see-through pixels with the art under them. See-through images over
-/// bare paper are not flattened, and neither is a pattern fill that is not expanded when nothing
-/// else is flattened.
-fn images_flattened(doc: &Document, o: &FlattenOptions, notes: &OutputNotes) -> bool {
-    notes.expanded
-        || (notes.flattened
-            && (has_transparent_tile_images(doc, o)
-                || doc.layers.iter().any(|l| o.draws_see_through_image(l))
-                || placed_art_shows_transparency(doc, o)
-                || symbol_art_shows_transparency(doc, o)
-                || brush_art_shows_transparency(doc, o)))
+/// Count in `output` the contour gradients drawn with their first stop or at a lower resolution since
+/// [`contour_counts`] stood at `before`, when `doc` was flattened with `o`, and add the notes for those
+/// that show on `pages` to its losses, once each. `None` for `pages`: those anywhere.
+fn note_flattened_contours(doc: &Document, o: &FlattenOptions, pages: Option<&[Rect]>, before: (usize, usize), output: &mut PreparedNotes) {
+    use super::fileio::{HiddenArtwork, flattened_contour_warnings_over};
+
+    let drew_contours = contour_warnings(before).next().is_some();
+    // No sheet means that no artwork is printed.
+    if drew_contours && pages.is_none_or(|pages| !pages.is_empty()) {
+        let areas = super::print::shown_areas(pages.unwrap_or_default(), false);
+        let flattener = (o.line_art_ppi.min(o.gradient_ppi), false);
+        let flatten = |art: &Document| flatten_document_noting_undecoded(art, o, None, None).ok().and_then(|(flat, _)| flat);
+        for warning in flattened_contour_warnings_over(doc, &areas, flattener, HiddenArtwork::Omitted, flatten) {
+            if !output.losses.iter().any(|loss| loss == warning) {
+                output.losses.push(warning.to_owned());
+            }
+        }
+    }
+    let drawn = contour_counts();
+    output.flattened_contours.0 += drawn.0 - before.0;
+    output.flattened_contours.1 += drawn.1 - before.1;
 }
 
 /// The document as it prints that separations of `set` start from when they flatten each plate with
@@ -293,14 +311,29 @@ pub(crate) fn flatten_plate(
     // The overprints left on a plate put its ink down, and the art they show is composited here.
     let mut o = FlattenOptions { preserve_overprints: true, plate: true, ..preset.clone() };
     o.over_white = Some(OverWhite::of(plate, level == Level::Three)?);
-    let (flat, notes) = flatten_document_noting_undecoded(plate, &o, Some(pages))?;
-    output.images_flattened |= images_flattened(plate, &o, &notes);
+    let contours = contour_counts();
+    let (flat, notes) = flatten_document_noting_undecoded(plate, &o, Some(pages), None)?;
+    output.transparency_flattened |= notes.flattened_on_pages;
+    note_flattened_contours(plate, &o, Some(pages), contours, output);
     output.live_text |= notes.live_text;
     output.live_strokes |= notes.live_strokes;
     if notes.undecoded && !output.losses.iter().any(|loss| loss == super::rasterfx::UNDECODED) {
         output.losses.push(super::rasterfx::UNDECODED.to_owned());
     }
     Ok(flat)
+}
+
+fn sheets_changed(before: Option<&[Rect]>, after: Option<&[Rect]>) -> bool {
+    match (before, after) {
+        (Some(before), Some(after)) => {
+            before.len() != after.len()
+                || !before.iter().zip(after).all(|(a, b)| {
+                    (a.x0 - b.x0).abs() <= 1e-6 && (a.y0 - b.y0).abs() <= 1e-6 && (a.x1 - b.x1).abs() <= 1e-6 && (a.y1 - b.y1).abs() <= 1e-6
+                })
+        }
+        (None, None) => false,
+        _ => true,
+    }
 }
 
 /// Shared limit on artwork copied or generated while outlining simulated character overprints.
@@ -614,6 +647,7 @@ impl<'a> CharacterOutlines<'a> {
     fn replace_children(&self, node: &mut Node, placed: &mut Document, depth: usize, in_envelope: bool) -> Result<()> {
         let in_envelope = in_envelope || matches!(node.kind, NodeKind::Envelope { .. });
         let skip = usize::from(node.clips());
+        let _shapes = effects::TypeOnOnePath::in_members_of(node);
         for child in node.children_mut().into_iter().flatten().skip(skip) {
             self.replace(child, placed, depth, in_envelope)?;
         }
@@ -798,6 +832,8 @@ impl<'a> CharacterOutlines<'a> {
                 return None;
             }
             let depth = OutlineDepth { in_envelope: true, in_live: false, ..depth.descend(levels, slice_levels) };
+            // An envelope bends the outlines as the canvas does, with a fill and stroke on one path.
+            let _shapes = effects::TypeOnOnePath::enter();
             // Transfer the enclosing effects after warping. Outlining records which filled
             // pieces came from character strokes so they still take the instance's stroke effects.
             let result = if clipping {
@@ -829,6 +865,7 @@ impl<'a> CharacterOutlines<'a> {
         if let Some(clip) = clip.filter(|_| depth.remaining == 0) {
             self.check_outline_depth(clip, depth, inline_depth)?;
         }
+        let _shapes = effects::TypeOnOnePath::in_members_of(node);
         let mut outline = |child: &mut Arc<Node>| {
             if paints(child) { self.outline(child, depth, inline_depth, rows) } else { Ok(()) }
         };
@@ -890,6 +927,8 @@ impl<'a> CharacterOutlines<'a> {
         // child indices while keeping the original Arc of each child it visits.
         let clip_groups = clip_groups(&placed);
         let depth = OutlineDepth { clip_groups: (!clip_groups.is_empty()).then_some(&clip_groups), ..depth };
+        // The instance's effects go on the group around its art.
+        let _shapes = effects::TypeOnOnePath::in_members_of(node);
         self.outline(&mut placed, depth, inline_depth, &rows)?;
         let mut group = Node::group(node.id, vec![placed]);
         group.bbox_angle = node.bbox_angle;
@@ -900,7 +939,7 @@ impl<'a> CharacterOutlines<'a> {
 /// A clipping text's glyph region and painted artwork must be processed separately.
 fn clipping_text(node: &Node) -> Option<&Node> {
     let first = node.children()?.first()?;
-    (node.clips() && first.visible && matches!(first.kind, NodeKind::Text(_))).then_some(first)
+    (node.clips() && first.visible && first.clips_as_type()).then_some(first)
 }
 
 /// Leave guides out of `nodes`: guide paths (the renderer draws them; they never print) and ruler

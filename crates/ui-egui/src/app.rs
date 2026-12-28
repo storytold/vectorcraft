@@ -135,6 +135,7 @@ impl VectorcraftApp {
             host,
             canvas: Box::new(CanvasCache {
                 contour_fallback: false,
+                contour_reduced: false,
                 renderer: vectorcraft_render::Renderer::new(),
                 texture: None,
                 key: None,
@@ -160,6 +161,8 @@ impl VectorcraftApp {
                 print_tiling_failed: None,
                 print_ppd_watch: Default::default(),
                 live_paint_gaps: None,
+                metric_guides: None,
+                guide_errors: Vec::new(),
                 find_font: None,
                 missing_fonts: vec![],
                 hidden_chars: Default::default(),
@@ -198,7 +201,9 @@ impl VectorcraftApp {
                 hover_outline: Default::default(),
                 grab: None,
                 kept_copy: false,
+                moves_patterns: false,
                 carry_target: None,
+                drag_out: Default::default(),
                 type_places: Default::default(),
                 carry_cursor: None,
                 last_drag: None,
@@ -260,6 +265,7 @@ impl VectorcraftApp {
                 doc_info: None,
                 map_surfaces: None,
                 palette: None,
+                palette_options: None,
             }),
             display_profile: Default::default(),
             perf: Perf::default(),
@@ -318,11 +324,14 @@ impl VectorcraftApp {
             concept_runs: Default::default(),
             retype_runs: Default::default(),
             document_fonts: Default::default(),
+            plate_reads: Default::default(),
             retype_scan: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             language_packs: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             artcraft_account: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            artcraft_generate: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             font_downloads: Default::default(),
             font_library: Default::default(),
@@ -403,6 +412,7 @@ impl VectorcraftApp {
             #[cfg(any(test, feature = "testing"))]
             fail_next_tool_choice: None,
             held_tool: Vec::new(),
+            held_switches: Default::default(),
         }
     }
 
@@ -434,14 +444,23 @@ impl VectorcraftApp {
         self
     }
 
-    /// Has the host's file services check every path against the roots in force ([`file_access`]).
+    /// Has the host's file services check every path against the roots in force ([`file_access`]), and
+    /// `open_reader` the real path of the file it opened too.
     fn check_file_services(&mut self) {
         let s = &mut self.services;
         if let Some(read) = s.read.take() {
             s.read = Some(Box::new(move |p: &str| file_access::check_read(p).and_then(|()| read(p))));
         }
         if let Some(open) = s.open_reader.take() {
-            s.open_reader = Some(Box::new(move |p: &str| file_access::check_read(p).and_then(|()| open(p))));
+            // A link put in the file's place after its path was checked is checked where it leads.
+            let checked = |file: crate::OpenedFile| file_access::check_read_opened(file.real.as_deref()).map(|()| file);
+            s.open_reader = Some(Box::new(move |p: &str| file_access::check_read(p).and_then(|()| open(p)).and_then(checked)));
+        }
+        if let Some(open) = s.open_source.take() {
+            s.open_source = Some(Box::new(move |p: &str| {
+                file_access::check_read(p).map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
+                open(p)
+            }));
         }
         if let Some(read_head) = s.read_head.take() {
             s.read_head = Some(Box::new(move |p: &str, max: usize| file_access::check_read(p).and_then(|()| read_head(p, max))));
@@ -533,6 +552,7 @@ impl VectorcraftApp {
         #[cfg(not(target_arch = "wasm32"))]
         crate::panels::three_d::poll_material_source(self);
         placing::poll(self);
+        crate::panels::separations::reads::poll(self);
         // Before the search done as well: a marquee's result is not for a scan mode that another tool ended.
         crate::panels::retype::scan::sync(self);
         retype_runs::poll(self);
@@ -649,9 +669,13 @@ impl VectorcraftApp {
         // The output collects every pass of the last frame, so each fired command runs once here
         // whatever number of passes fired it.
         if let Some(ctx) = self.ui_ctx.clone() {
+            #[cfg(not(target_arch = "wasm32"))]
+            crate::artcraft_account::relays(self, true);
             for fired in &out.fired {
                 shortcuts::run_fired(self, &ctx, fired);
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            crate::artcraft_account::relays(self, false);
             for fired in &out.dimmed {
                 shortcuts::run_dimmed(self, &ctx, fired);
             }
@@ -683,11 +707,11 @@ impl VectorcraftApp {
     }
 
     /// What the window's close button (or the system quitting the app) does, from `embed::logic`:
-    /// it waits for a running script to be asked and for a file dialog's sheet. While files are being
-    /// written in the background the window stays, and Quit goes on in a later frame
-    /// ([`unsaved::pump_waiting`]). It then applies a Shape Builder merge being computed and asks
-    /// about unsaved documents. With nothing to ask, the window closes and no recovery copies are
-    /// left behind. After Quit Without Waiting it closes at once and the copies stay.
+    /// it waits for a running script to be asked and for a file dialog's sheet, and asks about a picture
+    /// being made with ArtCraft. While files are being written in the background the window stays, and
+    /// Quit goes on in a later frame ([`unsaved::pump_waiting`]). It then applies a Shape Builder merge
+    /// being computed and asks about unsaved documents. With nothing to ask, the window closes and no
+    /// recovery copies are left behind. After Quit Without Waiting it closes at once and the copies stay.
     pub fn close_decision(&mut self) -> CloseDecision {
         if self.close_waits.quit_now() {
             return CloseDecision::Close;
@@ -702,6 +726,13 @@ impl VectorcraftApp {
         if self.file_sheet_open() {
             self.status(file_asks::busy());
             return CloseDecision::Hold;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let by = crate::closed_docs::By::now(self);
+            if crate::artcraft_generate::asks_to_quit(self, by) {
+                return CloseDecision::Hold;
+            }
         }
         if unsaved::quit_waits(self) {
             return CloseDecision::Hold;
@@ -907,6 +938,8 @@ impl VectorcraftApp {
         #[cfg(not(target_arch = "wasm32"))]
         crate::panels::fonts::tick(self);
         crate::artcraft_account::tick(self, ctx);
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::artcraft_generate::tick(self, ctx);
         if self.session.plugins_loading() {
             if self.session.poll_plugin_loads() {
                 ctx.request_repaint_after(std::time::Duration::from_millis(50));
@@ -1102,8 +1135,10 @@ impl VectorcraftApp {
         // Whether an action playing waits for this pass to show its last step.
         let step_held = crate::panels::actions::playback_held(self);
         let t0 = monotonic_ms();
+        let status = self.ui.status.clone();
         panels::library_panel::tidy(self);
         panels::plugin_panel::tidy(self);
+        chrome::note_status_before_work(self);
         let given = application_frame::shell_mode(self);
         let mut control_bar_place = chrome::control_bar_place(&self.ui);
         // PLAN: assumed `chrome::window_title(&VectorcraftApp) -> String` (shell-01 A1 names the call, no row gives its signature; shell-w9).
@@ -1168,6 +1203,7 @@ impl VectorcraftApp {
         crate::addons::options_focus::drop_unmet(self);
         panels::learn::locate::tidy(self, &ctx);
         crate::doc_windows::show(self, ui);
+        canvas::marks::end_guide_error(self);
         export_progress::show(self, ui);
         crate::script_palettes::show(self, &ctx);
         // After every window this pass may open, and before the palette's field takes the keyboard.
@@ -1216,6 +1252,11 @@ impl VectorcraftApp {
         // Last, over everything: the screen colour picker's loupe and capture windows.
         screen_color::show(self, ui);
         application_frame::note_layers(self, &ctx);
+        // The status bar draws before the canvas and the windows over it: a message they set or cleared shows in the
+        // next pass, also when no input wakes the window.
+        if self.ui.status != status {
+            ctx.request_repaint();
+        }
         (t0, step_held)
     }
 

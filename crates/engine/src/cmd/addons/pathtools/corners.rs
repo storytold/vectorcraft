@@ -118,13 +118,19 @@ fn edit_corners(s: &mut Session, label: &str, corners: Vec<(NodeId, BTreeSet<usi
         "corners": corners.iter().map(|(_, c)| c.len()).sum::<usize>(),
     });
     if !same {
-        s.edit(label, |d, sel| {
-            for (id, picked) in corners {
-                let Some(NodeKind::Path { path, live, .. }) = d.node_mut(id).map(|n| &mut n.kind) else { continue };
-                recut(path, live, sel, id, &picked, Some(radius), kind);
-            }
-            Ok(())
-        })?;
+        // Paths named by `ids` or `items` need not be selected.
+        let edited: Vec<NodeId> = corners.iter().map(|(id, _)| *id).collect();
+        s.edit_with_unselected_geometry(
+            label,
+            |d, sel| {
+                for (id, picked) in corners {
+                    let Some(NodeKind::Path { path, live, .. }) = d.node_mut(id).map(|n| &mut n.kind) else { continue };
+                    recut(path, live, sel, id, &picked, Some(radius), kind);
+                }
+                Ok(())
+            },
+            |()| edited,
+        )?;
     }
     Ok(out)
 }

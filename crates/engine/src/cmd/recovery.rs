@@ -1235,7 +1235,13 @@ struct Meta {
     /// The file it was read from when that import left things out of the document, and what
     /// (see [`crate::DocState::import_losses`]): a restored copy still refuses to replace it.
     imported_from: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    also_imported_from: Vec<String>,
     import_losses: Vec<String>,
+    /// The other files it was read from ([`crate::DocState::other_losses`]). A copy without them
+    /// has none, and a version that does not know them reads the one file above.
+    #[serde(skip_serializing_if = "fileio::OtherLosses::is_empty")]
+    other_losses: fileio::OtherLosses,
     /// The file the links' relative paths name places from, for a copy without `path` (see
     /// [`crate::DocState::links_from`]).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1804,7 +1810,9 @@ fn jobs_skipping(
             },
             saved,
             imported_from: st.imported_from.clone(),
+            also_imported_from: st.also_imported_from.clone(),
             import_losses: st.import_losses.clone(),
+            other_losses: st.other_losses.clone(),
             links_from: st.links_from.clone().filter(|_| st.path.is_none()),
             source_file: st.converted_from().cloned(),
             unresolved_fonts: save.doc().unresolved_fonts.clone(),
@@ -2324,7 +2332,9 @@ fn restore_one(s: &mut Session, store: &Arc<dyn RecoveryStore>, file: &str, from
     st.document_fonts = fonts;
     st.looked_for_document_fonts = looked;
     st.imported_from = meta.imported_from.clone();
+    st.also_imported_from = meta.also_imported_from.clone();
     st.import_losses = meta.import_losses.clone();
+    st.other_losses = meta.other_losses.clone().limited();
     st.opened_text_as = meta.text_as.unwrap_or_default();
     st.opened_from_pdf_content = meta.from_pdf_content;
     st.format = SAVE_FORMATS.iter().copied().find(|f| *f == meta.format).unwrap_or("vectorcraft");

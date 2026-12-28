@@ -12,6 +12,7 @@ use super::{
     Appearance, AppearanceItem, Arc, Beside, Color, Document, EngineError, LineCap, LineJoin, LiveShape, Node, NodeId, NodeKind, Paint, Point, Rect,
     Result, Session, StrokeLayer, TRACE_NAME, TraceView, Value, bad, fill_only, ids_json, json, root_ids, shape_node, str_param, switch_or, tr,
 };
+use crate::cmd::edit::check_named_editable;
 use crate::cmd::textwrap_results::{WRAPS_DROPPED, warn_dropped};
 
 #[cfg(test)]
@@ -115,6 +116,12 @@ impl TracePresetChanges {
     /// A change made by replacing the preferences: a new revision with no record.
     pub(crate) fn replaced(&mut self) {
         self.revision += 1;
+    }
+
+    /// Drop the records of the changes made after `revision`, which were taken back. The revision
+    /// itself never goes down.
+    pub(crate) fn forget_since(&mut self, revision: u64) {
+        self.changes.retain(|c| c.revision <= revision);
     }
 }
 
@@ -1842,6 +1849,7 @@ impl TraceRun {
             other => return Err(EngineError::Other(format!("`{other}` doesn't trace an image"))),
         };
         let prepared = prepare(s, command, p)?;
+        check_named_editable(s, p, &[prepared.inputs.target], command)?;
         // The object traced is named, so the command applies the trace to it whatever is
         // selected by then.
         let mut params = if p.is_object() { p.clone() } else { json!({}) };
@@ -1924,7 +1932,10 @@ impl TraceRun {
 /// Apply a trace, looking up library paints with the very keys the worker matched against.
 pub(super) fn trace_make(s: &mut Session, p: &Value, expand: bool) -> Result<Value> {
     let c = if expand { "imageTrace.makeAndExpand" } else { "imageTrace.make" };
+    let handed_in = s.trace_hand_off.take();
     let Prepared { inputs, trace, view, params_json, preset_label, library } = prepare(s, c, p)?;
+    // A trace handed in names its object, which may have been hidden or locked while it ran.
+    check_named_editable(s, p, &[inputs.target], c)?;
     let group_by_color = expand && by_color_param(c, p)?;
     // A saved preset's settings join the journal entry, so a replay traces as this run did after
     // the preset is changed, renamed or deleted.
@@ -1936,14 +1947,13 @@ pub(super) fn trace_make(s: &mut Session, p: &Value, expand: bool) -> Result<Val
     // A trace handed in for these very inputs ([`TraceRun`]), else one made now. A script's trace
     // stops when the script is asked to stop.
     let stop = s.script_in_run.then(|| s.script_interrupt());
-    let Traced { raster, res, swatches, seams: seam_fills, inks, display, exceeded_ink_cap, ink_cap, mut warnings, enlarge, .. } =
-        match s.trace_hand_off.take() {
-            Some(traced) if traced.inputs == inputs => traced,
-            _ => {
-                let go_on = |_: u64, _: u64| stop.as_ref().is_none_or(|i| !i.is_set());
-                trace_image(&inputs, &trace, TraceLimits::ALL, s.trace_enlarger.as_deref(), &go_on)?
-            }
-        };
+    let Traced { raster, res, swatches, seams: seam_fills, inks, display, exceeded_ink_cap, ink_cap, mut warnings, enlarge, .. } = match handed_in {
+        Some(traced) if traced.inputs == inputs => traced,
+        _ => {
+            let go_on = |_: u64, _: u64| stop.as_ref().is_none_or(|i| !i.is_set());
+            trace_image(&inputs, &trace, TraceLimits::ALL, s.trace_enlarger.as_deref(), &go_on)?
+        }
+    };
     let TraceInputs { target, image: img, .. } = inputs;
     warnings.extend(keep_warnings(&trace, &res));
     warnings.extend(trace_warnings((img.width, img.height), raster, res.worked_at));
@@ -2089,7 +2099,8 @@ pub(super) fn trace_make(s: &mut Session, p: &Value, expand: bool) -> Result<Val
         let wrapped = if src.extras().wrap.is_some() { &src } else { &image };
         // Tracing again a tracing that is already without the options removes none of them.
         let had_wrap = expand || src.extras().wrap.is_some();
-        let wrap_dropped = g.take_text_wrap(wrapped) && had_wrap;
+        let wrap_left = g.take_text_wrap(wrapped);
+        let wrap_dropped = wrap_left && had_wrap;
         if !expand
             && g.extras().wrap.is_none()
             && let Some(hidden) = g.children_mut().and_then(|c| c.first_mut())
@@ -2130,6 +2141,8 @@ pub(super) fn trace_make(s: &mut Session, p: &Value, expand: bool) -> Result<Val
                 t["split"] = split.clone();
             }
             g.extras_mut().trace = Some(Box::new(t));
+            // For Expand, which warns only about options that the limit left on the hidden image.
+            g.set_trace_wrap_left(wrap_left);
             // Records the objects this trace made: every object in the tracing.
             let mut made = vec![];
             g.walk(&mut |n| made.push(n.id));
@@ -2284,6 +2297,7 @@ pub(super) fn trace_set_view(s: &mut Session, p: &Value) -> Result<Value> {
 
 pub(super) fn trace_release(s: &mut Session, p: &Value) -> Result<Value> {
     let targets = trace_targets(s, p)?;
+    check_named_editable(s, p, &targets, "imageTrace.release")?;
     let ids = s.edit_keeping_template_sources("Release Image Trace", &targets, |d, sel| {
         let mut out = vec![];
         let mut released = Beside::replacing(d, &targets);
@@ -2307,6 +2321,7 @@ pub(super) fn trace_expand(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "imageTrace.expand";
     let by_color = by_color_param(C, p)?;
     let targets = trace_targets(s, p)?;
+    check_named_editable(s, p, &targets, C)?;
     if by_color {
         // A trace made with Auto Grouping is refused even when none of its paths were grouped.
         let d = &s.doc()?.doc;
@@ -2323,14 +2338,17 @@ pub(super) fn trace_expand(s: &mut Session, p: &Value) -> Result<Value> {
         for g in &targets {
             let n = d.node_mut(*g).ok_or(EngineError::NoNode(*g))?;
             n.name = None;
+            let wrap_left = n.trace_wrap_left();
             n.extras_mut().trace = None;
             let has_wrap = n.extras().wrap.is_some();
             if let Some(ch) = n.children_mut() {
                 let source_has_wrap = ch.first().is_some_and(|c| c.extras().wrap.is_some());
                 let source = ch.first().map(|c| c.id);
                 ch.retain(|c| Some(c.id) != source);
-                // Warn when only the source holds wrap options and the traced outline alone exceeds the limit.
-                wrap_dropped |= !has_wrap && source_has_wrap && wrap_outline_units(n) > MAX_TAKEN_WRAP;
+                // Warn about the options that the limit left on the source, also when the paths were
+                // simplified since, but not about ones the source was given later. A tracing that does
+                // not record which they are is measured.
+                wrap_dropped |= !has_wrap && source_has_wrap && wrap_left.unwrap_or_else(|| wrap_outline_units(n) > MAX_TAKEN_WRAP);
             }
             if by_color {
                 let items = d.node(*g).and_then(Node::children).cloned().unwrap_or_default();
@@ -3210,6 +3228,84 @@ mod cmyk_tests {
 
         let expanded = s.execute("imageTrace.expand", &json!({"ids": [trace]})).unwrap();
         assert!(expanded.get("warning").is_none(), "{expanded}");
+    }
+
+    /// Expanding a tracing past the outline limit warns about the options that the limit leaves on its
+    /// hidden image. It skips the warning when Make or Options sets replacement options on the image,
+    /// including when Release first clears wrap from the image or the tracing. It warns about those
+    /// too when tracing again leaves them on the image. Expand measures the outline when the tracing
+    /// has no record of what the limit leaves on the image.
+    #[test]
+    fn expanding_a_large_tracing_warns_only_about_the_wrap_the_limit_left() {
+        use vectorcraft_doc::{TextWrap, trace::TRACE_WRAP_LEFT};
+
+        // Traces the image or the tracing `id` into art past the limit, and gives the tracing's id.
+        let trace_past_limit = |s: &mut Session, id: u64| {
+            let params = json!({"ids": [id], "params": {"mode": "color", "palette": "limited", "colors": 3, "method": "overlapping"}});
+            let prepared = prepare(s, "imageTrace.make", &params).unwrap();
+            let mut traced = trace_now(&prepared.inputs, &prepared.trace, &|_, _| true).unwrap();
+            let path = traced.res.paths[0].clone();
+            let copies = MAX_TAKEN_WRAP / path.path.anchor_count() + 1;
+            traced.res.paths = vec![path; copies];
+            traced.res.parents.clear();
+            traced.hand_in(s);
+            s.execute("imageTrace.make", &params).unwrap()["id"].as_u64().unwrap()
+        };
+        let make = "object.textWrap.make";
+        let options = "object.textWrap.options";
+        let release = "object.textWrap.release";
+        let retrace = "imageTrace.make";
+        let replacement = TextWrap { offset: 12.0, ..TextWrap::default() };
+        // Whether the image has options before tracing, what sets the options after it (on the image or
+        // on the tracing), whether the tracing records what the limit left, and whether Expand warns.
+        for (before, steps, recorded, warns) in [
+            (true, vec![], true, true),
+            (true, vec![], false, true),
+            (false, vec![(make, true)], true, false),
+            (true, vec![(make, true)], true, false),
+            (true, vec![(options, true)], true, false),
+            (true, vec![(release, true), (make, true)], true, false),
+            (true, vec![(release, false), (make, true)], true, false),
+            (false, vec![(make, true), (retrace, false)], true, true),
+        ] {
+            let case = format!("before={before}, {steps:?}, recorded={recorded}");
+            let mut s = session(true);
+            let source = place(&mut s, three_inks(), 40, 20);
+            if before {
+                s.edit("Wrap", |d, _| {
+                    d.node_mut(source).unwrap().extras_mut().wrap = Some(TextWrap::default());
+                    Ok(())
+                })
+                .unwrap();
+            }
+            let mut trace = trace_past_limit(&mut s, source.0);
+            let expected = if steps.is_empty() { TextWrap::default() } else { replacement };
+            for (command, on_image) in steps {
+                if command == retrace {
+                    trace = trace_past_limit(&mut s, trace);
+                    continue;
+                }
+                let id = if on_image { source.0 } else { trace };
+                let params =
+                    if command == make || command == options { json!({"ids": [id], "offset": replacement.offset}) } else { json!({"ids": [id]}) };
+                s.execute(command, &params).unwrap();
+            }
+            if !recorded {
+                s.edit("Forget", |d, _| {
+                    d.node_mut(NodeId(trace)).unwrap().extras_mut().trace.as_deref_mut().unwrap().as_object_mut().unwrap().remove(TRACE_WRAP_LEFT);
+                    Ok(())
+                })
+                .unwrap();
+            }
+            let wraps = [NodeId(trace), source].map(|id| s.doc().unwrap().doc.node(id).unwrap().extras().wrap);
+            assert_eq!(wraps, [None, Some(expected)], "{case}: before Expand");
+
+            let expanded = s.execute("imageTrace.expand", &json!({"ids": [trace]})).unwrap();
+            assert_eq!(expanded.get("warning").and_then(Value::as_str), warns.then_some(WRAPS_DROPPED), "{case}");
+            let art = s.doc().unwrap().doc.node(NodeId(trace)).cloned().unwrap();
+            assert!(wrap_outline_units(&art) > MAX_TAKEN_WRAP, "{case}");
+            assert_eq!(art.extras().wrap, None, "{case}");
+        }
     }
 
     /// If CMYK inks cannot be read, library matching and expanded paints use decoded RGB keys,

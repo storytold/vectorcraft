@@ -102,6 +102,28 @@ fn a_spot_color_writes_the_image_in_its_ink() {
     assert!(String::from_utf8_lossy(&out).contains("/Separation/Ink"), "the ink's Separation space");
 }
 
+/// The spaces of an image have the shortened name of an ink whose own is past 127 bytes.
+#[test]
+fn an_image_in_a_spot_ink_with_a_long_name_has_its_shortened_name() {
+    let name = "v".repeat(128);
+    let spot = Paint::Solid { color: Color::cmyk(0.0, 1.0, 1.0, 0.0), swatch: Some(name.clone()), tint: 1.0 };
+    let mut d = doc(ColorMode::Cmyk, Some(spot));
+    let Some(ink) = d.swatches.iter_mut().find(|s| s.name == "Ink") else { panic!("the Ink swatch") };
+    ink.name.clone_from(&name);
+    let shortened = |out: &ExportReport| out.warnings.iter().filter(|w| w.contains("PDF's 127 bytes")).count();
+    let out = export_with_report(&d, &PdfOptions::uncompressed()).unwrap();
+    let found = images(&out.bytes);
+    assert!(found.contains(&("DeviceN".into(), vec![name[..127].into()], true)), "{found:?}");
+    let text = String::from_utf8_lossy(&out.bytes);
+    assert!(text.contains(&format!("/Separation/{}/", &name[..127])) && !text.contains(&name), "{text}");
+    assert_eq!(shortened(&out), 1, "{:?}", out.warnings);
+    // A PDF/A file writes the image in process colors, so it has no name to shorten.
+    let settings = PdfSettings { standard: Standard::PdfA2b, compatibility: Standard::PdfA2b.version(), ..PdfOptions::uncompressed().settings };
+    let out = export_with_report(&d, &PdfOptions { settings, ..Default::default() }).unwrap();
+    assert!(out.warnings.iter().any(|w| w.contains("without the spot ink")), "{:?}", out.warnings);
+    assert_eq!(shortened(&out), 0, "{:?}", out.warnings);
+}
+
 #[test]
 fn a_spot_colorized_image_keeps_the_ink_values_of_its_swatch() {
     let spot = Paint::Solid { color: Color::cmyk(0.0, 0.75, 0.75, 0.1), swatch: Some("Ink".into()), tint: 1.0 };
@@ -171,6 +193,136 @@ fn registration_writes_the_image_in_every_ink() {
     let found = images(&pdf(&d));
     let all = ["Cyan", "Magenta", "Yellow", "Black", "Ink", "Grouped Ink"].map(String::from).to_vec();
     assert!(found.contains(&("DeviceN".into(), all, true)), "{found:?}");
+}
+
+/// An image in Registration names only the spot swatches with a color of their own, so only their
+/// names are shortened.
+#[test]
+fn registration_shortens_only_the_ink_names_it_writes() {
+    let reg = Paint::Solid { color: Color::cmyk(1.0, 1.0, 1.0, 1.0), swatch: Some(vectorcraft_color::swatch::REGISTRATION.into()), tint: 1.0 };
+    let name = "v".repeat(128);
+    for (paint, shortened) in [(Paint::None, 0), (Paint::solid(Color::cmyk(1.0, 0.0, 1.0, 0.0)), 1)] {
+        let mut d = doc(ColorMode::Cmyk, Some(reg.clone()));
+        d.swatches.push(Swatch { name: name.clone(), paint, global: true, spot: true });
+        let out = export_with_report(&d, &PdfOptions::uncompressed()).unwrap();
+        let mut inks = ["Cyan", "Magenta", "Yellow", "Black", "Ink"].map(String::from).to_vec();
+        inks.extend((shortened == 1).then(|| name[..127].to_string()));
+        let found = images(&out.bytes);
+        assert!(found.contains(&("DeviceN".into(), inks, true)), "{found:?}");
+        let warned = out.warnings.iter().filter(|w| w.contains("PDF's 127 bytes")).count();
+        assert_eq!(warned, shortened, "{:?}", out.warnings);
+    }
+}
+
+/// An image colorized with a spot swatch named for a process plate is in that process ink, and
+/// Registration writes such a swatch on that plate alone, beside the other spot inks. A composite
+/// print job keeps the swatch's own color.
+#[test]
+fn a_spot_swatch_named_for_a_process_plate_writes_the_image_in_that_ink() {
+    let orange = Color::cmyk(0.0, 0.5, 1.0, 0.0);
+    let named = |colorize: Paint| {
+        let mut d = doc(ColorMode::Cmyk, Some(colorize));
+        d.swatches.retain(|w| w.name != "Cyan");
+        d.swatches.push(Swatch { name: "Cyan".into(), paint: Paint::solid(orange), global: true, spot: true });
+        d
+    };
+    let d = named(Paint::Solid { color: orange.tinted(0.5), swatch: Some("Cyan".into()), tint: 0.5 });
+    let cyan = ("DeviceN".to_string(), vec!["Cyan".to_string()], true);
+    let found = images(&pdf(&d));
+    assert!(found.contains(&cyan), "{found:?}");
+    let job = print(&d, &PrintOptions { colors: DocumentColors::Profile, uncompressed: true, ..Default::default() }).unwrap();
+    let found = images(&job.bytes);
+    assert!(found.iter().any(|(_, _, masked)| *masked), "composite print: {found:?}");
+    assert!(!found.iter().any(|(space, _, _)| space == "DeviceN"), "composite print: {found:?}");
+
+    let all = Paint::Solid { color: Color::cmyk(1.0, 1.0, 1.0, 1.0), swatch: Some(vectorcraft_color::swatch::REGISTRATION.into()), tint: 1.0 };
+    let found = images(&pdf(&named(all)));
+    let inks = ["Cyan", "Magenta", "Yellow", "Black", "Ink"].map(String::from).to_vec();
+    assert!(found.contains(&("DeviceN".into(), inks, true)), "{found:?}");
+}
+
+/// An image colorized with a spot swatch named for a process plate is in that process ink on the
+/// page and in the swatch's own color in an opacity mask, one image for each, whichever is drawn
+/// first.
+#[test]
+fn an_image_in_an_ink_named_for_a_process_plate_is_written_apart_for_opacity_masks() {
+    let orange = Color::cmyk(0.0, 0.2, 1.0, 0.0);
+    for masked_at in [0, 1] {
+        let mut d = doc(ColorMode::Cmyk, Some(Paint::Solid { color: orange, swatch: Some("Cyan".into()), tint: 1.0 }));
+        d.swatches.retain(|w| w.name != "Cyan");
+        d.swatches.push(Swatch { name: "Cyan".into(), paint: Paint::solid(orange), global: true, spot: true });
+        let art = Node::clone(&d.layers[0].children().unwrap()[0]);
+        let magenta = vectorcraft_doc::Appearance::basic(Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.0)), Paint::None, 0.0);
+        let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 40.0, 20.0));
+        let masked = Node::path(d.alloc_id(), square, magenta).with_mask(Some(Box::new(vectorcraft_doc::OpacityMask::new(art, true))));
+        d.insert(d.default_layer(), masked_at, masked).unwrap();
+        let out = pdf(&d);
+        let mut found = image_samples(&out);
+        found.sort();
+        let (page, mask) = (vec![255, 255], [0, 51, 255, 0].repeat(2));
+        assert_eq!(found, [("DeviceCMYK".to_string(), mask), ("DeviceN".to_string(), page)], "masked object at {masked_at}");
+        assert!(images(&out).contains(&("DeviceN".into(), vec!["Cyan".into()], true)), "masked object at {masked_at}: {:?}", images(&out));
+    }
+}
+
+/// An opaque image in a spot swatch named for a process plate has, in an opacity mask, the tints of
+/// the swatch's own color, each converted after it is tinted.
+#[test]
+fn an_opaque_image_in_an_ink_named_for_a_process_plate_is_tinted_before_conversion_in_a_mask() {
+    let red = Color::lab(50.0, 80.0, 70.0);
+    let mut d = doc(ColorMode::Rgb, Some(Paint::Solid { color: red, swatch: Some("Cyan".into()), tint: 1.0 }));
+    d.swatches.retain(|w| w.name != "Cyan");
+    d.swatches.push(Swatch { name: "Cyan".into(), paint: Paint::solid(red), global: true, spot: true });
+    d.images.insert("pic".into(), ImageBlob::png(gray_png(2, 1, vec![127, 127])));
+    let id = d.layers[0].children().unwrap()[0].id;
+    d.node_mut(id).unwrap().extras_mut().colorize_opaque = true;
+    let art = Node::clone(&d.layers[0].children().unwrap()[0]);
+    let black = vectorcraft_doc::Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+    let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 40.0, 20.0));
+    let masked = Node::path(d.alloc_id(), square, black).with_mask(Some(Box::new(vectorcraft_doc::OpacityMask::new(art, true))));
+    d.insert(d.default_layer(), 1, masked).unwrap();
+    let mut found = image_samples(&pdf(&d));
+    found.retain(|(space, _)| space != "DeviceN");
+    let samples: Vec<Vec<u8>> = found.into_iter().map(|(_, samples)| samples).collect();
+    let want = red.tinted(128.0 / 255.0).to_rgb().map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
+    assert_eq!(samples, [want.repeat(2)]);
+}
+
+/// A spot swatch named for a process plate whose paint is not a solid color is no ink: an image
+/// colorized with a link to it is in the color the link stores.
+#[test]
+fn an_image_in_a_plate_named_swatch_without_a_solid_color_keeps_its_stored_color() {
+    let gradient = Paint::Gradient(Box::new(vectorcraft_color::GradientPaint::new(vectorcraft_color::Gradient::default())));
+    for paint in [gradient, Paint::None] {
+        let link = Paint::Solid { color: Color::cmyk(0.0, 0.2, 1.0, 0.0), swatch: Some("Cyan".into()), tint: 1.0 };
+        let mut d = doc(ColorMode::Cmyk, Some(link));
+        d.swatches.retain(|w| w.name != "Cyan");
+        d.swatches.push(Swatch { name: "Cyan".into(), paint: paint.clone(), global: true, spot: true });
+        assert_eq!(image_samples(&pdf(&d)), [("DeviceCMYK".to_string(), [0, 51, 255, 0].repeat(2))], "{paint:?}");
+    }
+}
+
+/// An image colorized with Registration is in every ink while a DeviceN space of the file holds
+/// them: 8 in PDF 1.4 and 32 in PDF 1.7. With more it is in the process inks, with a warning.
+#[test]
+fn a_registration_image_respects_the_pdf14_devicen_colorant_limit() {
+    let all = Paint::Solid { color: Color::cmyk(1.0, 1.0, 1.0, 1.0), swatch: Some(vectorcraft_color::swatch::REGISTRATION.into()), tint: 1.0 };
+    let (pdf14, pdf17) = (Compatibility::Pdf14, Compatibility::Pdf17);
+    for (spots, compatibility, keeps) in [(4, pdf14, true), (5, pdf14, false), (5, pdf17, true), (29, pdf17, false)] {
+        let mut d = doc(ColorMode::Cmyk, Some(all.clone()));
+        // The document has the spot swatch "Ink" already.
+        for i in 1..spots {
+            d.swatches.push(Swatch { name: format!("Ink {i}"), paint: Paint::solid(Color::cmyk(0.0, 1.0, 1.0, 0.0)), global: true, spot: true });
+        }
+        let settings = PdfSettings { compatibility, ..PdfOptions::uncompressed().settings };
+        let out = export_with_report(&d, &PdfOptions { settings, created: Some(1_700_000_000), ..Default::default() }).unwrap();
+        let case = format!("{spots} spot inks in {compatibility:?}");
+        let samples = image_samples(&out.bytes);
+        let (space, inks) = if keeps { ("DeviceN", 4 + spots) } else { ("DeviceCMYK", 4) };
+        assert_eq!(samples, [(space.to_string(), vec![255; 2 * inks])], "{case}");
+        let warned = out.warnings.iter().any(|w| w.contains("too many for a DeviceN color space"));
+        assert_eq!(warned, !keeps, "{case}: {:?}", out.warnings);
+    }
 }
 
 /// A PDF/A file has no DeviceN space, since the writer refuses its calculator function there: an

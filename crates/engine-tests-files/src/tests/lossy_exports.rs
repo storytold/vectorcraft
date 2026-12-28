@@ -206,6 +206,32 @@ fn a_prepared_export_makes_a_lossy_source_only_for_a_caller_that_asks() {
     }
 }
 
+#[test]
+fn a_prepared_export_protects_the_additional_sources() {
+    let dir = TempDir::new("lossy-exports-multiple");
+    let out = dir.join("out");
+    let mut s = session();
+    let p = json!({"folder": out.to_string_lossy(), "formats": [{"format": "svg"}, {"format": "png", "suffix": ""}]});
+    let source = last_file(&run(&mut s, SCREENS, &p));
+    std::fs::write(&source, b"the original").unwrap();
+    read_with_losses(&mut s, &dir.join("first.ttf"));
+    s.doc_mut().unwrap().also_imported_from.push(source.to_string_lossy().into_owned());
+
+    let export = s.prepare_screen_export(SCREENS, &p).unwrap();
+    s.doc_mut().unwrap().also_imported_from.clear();
+    let mut written = vec![];
+    let error = export
+        .write(&mut |path, _| {
+            written.push(path.to_string());
+            Ok(())
+        })
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains(source.to_str().unwrap()) && error.contains("acknowledgeLoss"), "{error}");
+    assert!(written.is_empty(), "{written:?}");
+    assert_eq!(std::fs::read(&source).unwrap(), b"the original");
+}
+
 /// Exports that write their files themselves check each one again too: the last file comes to lead
 /// to the source while the first is written.
 #[test]

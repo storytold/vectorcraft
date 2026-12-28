@@ -1,10 +1,11 @@
 use std::collections::HashMap;
 
 use super::super::brush;
-use super::art::{four, sane, two};
+use super::art::{MESH_LINKS_LIMIT, four, sane, two};
 use super::containers::{depth, drop_commented_copies};
 use super::ops::Dictionaries;
 use super::placed_pdf::PlacedParts;
+use super::profile::Foreign;
 use super::raster::{end_hex, push_hex};
 use super::types::{
     FLIP, Kind, MAX_DEPTH, MAX_LISTED, MAX_NODES, MAX_NOTE, MAX_PATTERNS, MAX_PLACED_FOLDER, MAX_STACK, MAX_SUBREADERS, MAX_SYMBOLS, PatternHead,
@@ -82,26 +83,10 @@ impl<'a> Reader<'a> {
         // The header's comments (AI7 specification §2.1.1; DSC 3.0).
         let more = self.custom_more.take();
         if !self.header_done && self.frames.is_empty() {
+            if self.string_comment(c, more) {
+                return Ok(());
+            }
             let bytes = c.trim_ascii_end();
-            if let (Some(cmyk), Some(v)) = (more, bytes.strip_prefix(b"%+")) {
-                self.custom_color(v, cmyk);
-                return Ok(());
-            }
-            if let Some(v) = bytes.strip_prefix(b"%CMYKCustomColor:") {
-                self.custom_color(v, true);
-                return Ok(());
-            }
-            if let Some(v) = bytes.strip_prefix(b"%RGBCustomColor:") {
-                self.custom_color(v, false);
-                return Ok(());
-            }
-            if let Some(v) = bytes.strip_prefix(b"%For:") {
-                // `(username) (organization)`: the user who created the file.
-                if self.author.is_none() {
-                    self.author = ps_string(v).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-                }
-                return Ok(());
-            }
             if let Some(v) = bytes.strip_prefix(b"%Creator:") {
                 let creator = v.trim_ascii();
                 self.symbols_own_size = crate::ai_editing::own_creator(creator);
@@ -425,6 +410,69 @@ impl<'a> Reader<'a> {
         true
     }
 
+    /// Read header comment `c` when it is one that holds a string the document uses, or a `%%+` line of
+    /// one: `more`, of custom colors (CMYK when true). A string that a full line doesn't end goes on
+    /// in the next `%%+` lines.
+    fn string_comment(&mut self, c: &[u8], more: Option<bool>) -> bool {
+        let next = c.strip_prefix(b"%+");
+        if let Some(mut open) = self.open_comment.take() {
+            if let Some(v) = next {
+                let ended = open.add(v.strip_prefix(b" ").unwrap_or(v));
+                if !ended && is_full(c) {
+                    self.open_comment = Some(open);
+                    return true;
+                }
+                self.whole_comment(open.kind, &open.text);
+                // A string that no line ends: this line can hold a color of its own.
+                if !ended && matches!(open.kind, StringComment::Color { .. }) {
+                    self.whole_comment(open.kind, v);
+                }
+                return true;
+            }
+            self.whole_comment(open.kind, &open.text);
+            self.custom_more = None;
+        }
+        let (kind, v) = if let (Some(cmyk), Some(v)) = (more, next) {
+            (StringComment::Color { cmyk }, v)
+        } else if let Some(v) = c.strip_prefix(b"%CMYKCustomColor:") {
+            (StringComment::Color { cmyk: true }, v)
+        } else if let Some(v) = c.strip_prefix(b"%RGBCustomColor:") {
+            (StringComment::Color { cmyk: false }, v)
+        } else if let Some(v) = c.strip_prefix(b"%For:") {
+            (StringComment::For, v)
+        } else {
+            return false;
+        };
+        if is_full(c) {
+            let mut open = OpenComment { kind, text: Vec::new(), depth: 0 };
+            if !open.add(v) {
+                self.open_comment = Some(open);
+                return true;
+            }
+        }
+        self.whole_comment(kind, v);
+        true
+    }
+
+    /// Read a header comment whose string goes on when nothing follows it.
+    pub(super) fn end_open_comment(&mut self) {
+        if let Some(open) = self.open_comment.take() {
+            self.whole_comment(open.kind, &open.text);
+        }
+    }
+
+    /// Read a header comment of kind `kind` with its value `v`, the lines it goes on in included.
+    fn whole_comment(&mut self, kind: StringComment, v: &[u8]) {
+        match kind {
+            StringComment::Color { cmyk } => self.custom_color(v, cmyk),
+            // `(username) (organization)`: the user who created the file.
+            StringComment::For if self.author.is_none() => {
+                self.author = ps_string(v).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+            }
+            StringComment::For => {}
+        }
+    }
+
     /// A custom color of the header, `cyan magenta yellow black (name)` (`cmyk`) or
     /// `red green blue (name)`, each component from 0 to 1. One written otherwise isn't kept.
     fn custom_color(&mut self, v: &[u8], cmyk: bool) {
@@ -450,6 +498,14 @@ impl<'a> Reader<'a> {
             [Some(r), Some(g), Some(b)] if !cmyk => vectorcraft_color::Color::rgb(*r, *g, *b),
             _ => return,
         };
+        let whole = self.names.whole_bytes(&name);
+        if !self.listed_inks.contains(&whole) {
+            if self.listed_inks.len() < MAX_CUSTOM_COLORS {
+                self.listed_inks.push(whole);
+            } else {
+                self.custom_colors_left_out = true;
+            }
+        }
         let name = self.names.swatch_bytes(&name);
         if !name.trim().is_empty() && !self.custom_colors.iter().any(|n| n.name == name) {
             // A gradient or pattern defined after it does not take its swatch's name.
@@ -684,15 +740,8 @@ impl<'a> Reader<'a> {
             return;
         };
         let mut read: Vec<Arc<Node>> = frame.children.into_iter().map(Arc::new).collect();
-        drop_commented_copies(&mut read, &sub.hidden_ids, &Default::default());
-        let art: Vec<Arc<Node>> = read
-            .iter()
-            .map(|n| {
-                let mut kept = self.doc.reid(n);
-                self.reid_masks(&mut kept, 0);
-                Arc::new(kept)
-            })
-            .collect();
+        drop_commented_copies(&mut read, &sub.hidden_ids, &Default::default(), std::iter::empty());
+        let art: Vec<Arc<Node>> = read.iter().map(|n| Arc::new(self.copy_from(n, &sub.foreign_groups))).collect();
         // The objects of the art linked to graphic styles, and what the import fills its text slots
         // with, by their ids in the document.
         let typed = !(sub.slot_names.is_empty() && sub.slot_frames.is_empty() && sub.painted_frames.is_empty() && sub.type_clips.is_empty());
@@ -731,10 +780,13 @@ impl<'a> Reader<'a> {
         }
         self.pattern_looks.insert(def.name.clone(), sub.drawn_looks);
         self.doc.patterns.push(def);
+        self.mesh_link_bytes = sub.mesh_link_bytes;
+        self.rgb_rasters.extend(sub.rgb_rasters);
         for (key, blob) in sub.doc.images {
             self.doc.images.entry(key).or_insert(blob);
         }
         self.spots.extend(sub.spots);
+        self.mesh_spots.extend(sub.mesh_spots);
         self.stop_spots.extend(sub.stop_spots);
         self.cmyk_colors += sub.cmyk_colors;
         self.rgb_colors += sub.rgb_colors;
@@ -822,7 +874,7 @@ impl<'a> Reader<'a> {
         // Of type written twice, the copy on `%_` lines goes, as it does on the layers.
         let mut kids: Vec<Arc<Node>> = frame.children.into_iter().map(Arc::new).collect();
         // No blend in a symbol waits for its type.
-        drop_commented_copies(&mut kids, &sub.hidden_ids, &Default::default());
+        drop_commented_copies(&mut kids, &sub.hidden_ids, &Default::default(), std::iter::empty());
         sub.keep_symbol_frames(&kids, head.pattern_space);
         let mut kids: Vec<Node> = kids.into_iter().map(Arc::unwrap_or_clone).collect();
         // Unmarked foreign symbols do not declare the coordinate convention of their patterns.
@@ -830,13 +882,12 @@ impl<'a> Reader<'a> {
         // patterns of placed PDFs are placed in the symbol's space as their art is.
         // Only the import of a file's layers fills the text slots of a symbol's type: a reader of the
         // definitions alone (a file read as its PDF part, a symbol library) leaves such a symbol out.
-        // Scaling symbols for a large canvas leaves their text slots unscaled, so those symbols
-        // are left out too. The import also leaves out symbols whose type clips its group or is
-        // in an opacity mask, where it doesn't fill the slots, and symbols with type that a look draws
-        // for no text object of its own (a group's look, say), whose story isn't known.
+        // The import also leaves out symbols whose type clips its group or is in an opacity mask,
+        // where it doesn't fill the slots, and symbols with type that a look draws for no text
+        // object of its own (a group's look, say), whose story isn't known.
         let whole = !head.left_out
             && !kids.iter().any(|n| holds_look_slot(n, 0))
-            && !((self.defs_only || self.symbol_scale().is_some()) && kids.iter().any(|n| holds_text_slot(n, 0)))
+            && !(self.defs_only && kids.iter().any(|n| holds_text_slot(n, 0)))
             && sub.type_clips.is_empty()
             && !kids.iter().any(|n| masks_with_text_slot(n, 0))
             && !sub.images_incomplete
@@ -875,14 +926,14 @@ impl<'a> Reader<'a> {
             None => art,
         };
         let read_art = art;
-        let mut art = self.doc.reid(&read_art);
-        self.reid_masks(&mut art, 0);
+        let art = self.copy_from(&read_art, &sub.foreign_groups);
         self.remap_symbol_ids(&read_art, &art, &mut sub, head.pattern_space);
         let named = self.unique_symbol_name(if name.is_empty() { "Symbol" } else { &name });
         if !head.parts.is_empty() {
             self.symbol_parts.insert(named.clone(), super::dynamic::part_paths(&read_art, head.parts));
         }
         self.doc.symbols.push(Symbol { name: named.clone(), art: Arc::new(art), dynamic });
+        self.mesh_link_bytes = sub.mesh_link_bytes;
         if let Some(reg) = registration.and_then(symbol_registration) {
             self.doc.set_symbol_registration(&named, reg);
         }
@@ -897,10 +948,12 @@ impl<'a> Reader<'a> {
             self.symbol_blends_drawn.insert(named.clone());
         }
         self.symbol_names.entry(name).or_insert(named);
+        self.rgb_rasters.extend(sub.rgb_rasters);
         for (key, blob) in sub.doc.images {
             self.doc.images.entry(key).or_insert(blob);
         }
         self.spots.extend(sub.spots);
+        self.mesh_spots.extend(sub.mesh_spots);
         self.stop_spots.extend(sub.stop_spots);
         self.cmyk_colors += sub.cmyk_colors;
         self.rgb_colors += sub.rgb_colors;
@@ -917,18 +970,16 @@ impl<'a> Reader<'a> {
         if self.symbols_own_size { 1.0 } else { self.canvas_scale }
     }
 
-    /// Takes out the symbols read whose art holds type that a large canvas scale leaves unscaled, or a
-    /// blend that becomes steps a symbol's art can't have at the scale the file declares
-    /// ([`Self::define_symbol`]), when the file gives that scale after their definitions. Their art's
-    /// boxes are kept, as of the other symbols left out.
-    pub(super) fn leave_out_scaled(&mut self) {
-        let typed = self.scales_symbol_type();
-        if !typed && self.barred_steps.is_empty() {
+    /// Takes out the symbols read whose art holds a blend that becomes steps a symbol's art can't have at
+    /// the scale the file declares ([`Self::define_symbol`]), when the file gives that scale after their
+    /// definitions. Their art's boxes are kept, as of the other symbols left out.
+    pub(super) fn leave_out_barred(&mut self) {
+        if self.barred_steps.is_empty() {
             return;
         }
         let boxes = self.doc.symbol_boxes();
         let left: HashMap<String, Option<Rect>> = (self.doc.symbols.iter())
-            .filter(|s| (typed && holds_text_slot(&s.art, 0)) || self.becomes_barred(&s.art))
+            .filter(|s| self.becomes_barred(&s.art))
             .map(|s| (s.name.clone(), s.art.visual_bounds_with(&boxes).filter(|b| sane(*b) && b.area() > 0.0)))
             .collect();
         drop(boxes);
@@ -957,9 +1008,11 @@ impl<'a> Reader<'a> {
         self.doc.symbols.iter().any(|s| self.becomes_barred(&s.art))
     }
 
-    /// Does a symbol read hold type while the symbols' art is to be scaled ([`Self::symbol_scale`])?
-    pub(super) fn scales_symbol_type(&self) -> bool {
-        self.symbol_scale().is_some() && self.doc.symbols.iter().any(|s| holds_text_slot(&s.art, 0))
+    /// Does a symbol read hold type while the symbols' art is to be drawn at a scale
+    /// ([`Self::symbol_scale`]) that `to_doc`, art space → the document, doesn't have?
+    pub(super) fn scales_symbol_type_alone(&self, to_doc: Affine) -> bool {
+        let [layers, ..] = to_doc.as_coeffs();
+        self.symbol_scale().is_some_and(|s| s != layers) && self.doc.symbols.iter().any(|s| holds_text_slot(&s.art, 0))
     }
 
     /// Keeps a symbol's text slot names and frames, the frames' paint, its type that lost its look, the
@@ -998,8 +1051,7 @@ impl<'a> Reader<'a> {
                 let copies = steps
                     .iter()
                     .map(|step| {
-                        let mut copy = self.doc.reid(step);
-                        self.reid_masks(&mut copy, 0);
+                        let copy = self.copy_from(step, &sub.foreign_groups);
                         pair_ids(step, &copy, &mut ids, 0);
                         Arc::new(copy)
                     })
@@ -1067,6 +1119,31 @@ impl<'a> Reader<'a> {
         }
     }
 
+    /// A copy of `read`, art of this document, with ids of its own, those of the art of its opacity masks
+    /// included ([`Self::copy_from`]).
+    pub(super) fn copy_of(&mut self, read: &Node) -> Node {
+        let foreign = std::mem::take(&mut self.foreign_groups);
+        let copy = self.copy_from(read, &foreign);
+        let copied = std::mem::replace(&mut self.foreign_groups, foreign);
+        self.foreign_groups.extend(copied);
+        copy
+    }
+
+    /// A copy of `read`, art of the reader that has the groups of non-native art `foreign` by their ids,
+    /// with ids of this document, those of the art of its opacity masks included. The groups of
+    /// non-native art in it are known by those ids here too ([`Reader::foreign_groups`]).
+    fn copy_from(&mut self, read: &Node, foreign: &HashMap<NodeId, Foreign>) -> Node {
+        let mut copy = self.doc.reid(read);
+        self.reid_masks(&mut copy, 0);
+        if !foreign.is_empty() {
+            let mut ids = HashMap::new();
+            pair_ids(read, &copy, &mut ids, 0);
+            let groups = ids.into_iter().filter_map(|(id, copies)| Some((copies, foreign.get(&id)?)));
+            self.foreign_groups.extend(groups.flat_map(|(copies, art)| copies.into_iter().map(|id| (id, art.clone()))));
+        }
+        copy
+    }
+
     /// The symbol list (`section`: what follows `%AI24_BeginSymbolList`): the symbols' names in the
     /// Symbols panel's order. The first list is kept.
     fn symbol_list(&mut self, section: &[u8]) {
@@ -1119,9 +1196,9 @@ impl<'a> Reader<'a> {
     }
 
     /// A brush's art (`section`: what follows `%AI8_BeginBrushPattern`, its name as a string, then
-    /// the art), read by a reader of its own as a pattern's is, in a space with y down. Art it can't
-    /// read whole isn't kept: the brushes that use it aren't read. Kept art's colors are kept with
-    /// it, and count as the page's once a brush that is kept uses the art
+    /// the art), read by a reader of its own as a pattern's is, in a space with y down. A brush
+    /// needs its art to be read whole. Meshes that lose swatch links at the limit keep their point
+    /// colors and still count as whole. The art's colors count as the page's once a kept brush uses it
     /// ([`Reader::count_brush_art_colors`]): each name's first definition in the art, at most
     /// [`brush::MAX_BRUSH_ART_COLORS`] names. Art defined again replaces the art, except in
     /// brushes that a path has opened with ([`Reader::set_brush_art_aside`]).
@@ -1162,25 +1239,18 @@ impl<'a> Reader<'a> {
         self.global_names = std::mem::take(&mut sub.global_names);
         self.names.absorb(std::mem::take(&mut sub.names));
         // Images aren't kept: the document's images don't count a brush's art among their users. Art
-        // read with a note (something left out of it) isn't kept either.
+        // read with a note (something left out of it) isn't kept either, unless the note is only that
+        // meshes lose their links to swatches.
         let whole = read.is_ok()
             && sub.unsupported.is_empty()
             && sub.unknown.is_empty()
             && sub.unread.is_empty()
             && sub.hidden_unread.is_empty()
-            && sub.warnings.is_empty()
+            && sub.warnings.iter().all(|w| w == MESH_LINKS_LIMIT)
             && sub.frames.len() == 1
             && sub.doc.images.is_empty();
         let Some(frame) = sub.frames.pop().filter(|f| whole && !f.children.is_empty()) else { return };
-        let mut art: Vec<Arc<Node>> = frame
-            .children
-            .iter()
-            .map(|n| {
-                let mut kept = self.doc.reid(n);
-                self.reid_masks(&mut kept, 0);
-                Arc::new(kept)
-            })
-            .collect();
+        let mut art: Vec<Arc<Node>> = frame.children.iter().map(|n| Arc::new(self.copy_from(n, &sub.foreign_groups))).collect();
         let node = match art.len() {
             1 => art.pop().map(Arc::unwrap_or_clone),
             _ => Some(Node::group(self.doc.alloc_id(), art)),
@@ -1190,9 +1260,19 @@ impl<'a> Reader<'a> {
         self.set_brush_art_aside(&name);
         self.brush_art_looks.insert(name.clone(), sub.drawn_looks);
         self.brush_art.insert(name.clone(), node);
+        self.mesh_link_bytes = sub.mesh_link_bytes;
+        if !sub.warnings.is_empty() {
+            self.warn(MESH_LINKS_LIMIT);
+        }
         self.brushes_kept.art.remove(&name);
-        let mut colors =
-            BrushArtColors { spots: sub.spots, stop_spots: sub.stop_spots, cmyk: sub.cmyk_colors, rgb: sub.rgb_colors, mixed_inks: sub.mixed_inks };
+        let mut colors = BrushArtColors {
+            spots: sub.spots,
+            mesh_spots: sub.mesh_spots,
+            stop_spots: sub.stop_spots,
+            cmyk: sub.cmyk_colors,
+            rgb: sub.rgb_colors,
+            mixed_inks: sub.mixed_inks,
+        };
         colors.keep_first(brush::MAX_BRUSH_ART_COLORS);
         self.brush_art_colors.insert(name, colors);
     }
@@ -1228,10 +1308,14 @@ impl<'a> Reader<'a> {
     /// path's own settings, the colors of drawn looks, groups with drawn looks put back in them and
     /// groups whose own paint goes over live blends, envelopes or masked objects, listing the type
     /// beside type that lost its look, finding the areas that compound paths with type clip to, keeping
-    /// placed PDFs in symbols, cutting type into horizontal blocks and the styles of its runs
-    /// ([`Reader::take_back_budgets`] takes back what is left), with the scale to compare the outlines
-    /// at and the patterns and spot inks kept from placed PDFs.
+    /// placed PDFs in symbols, cutting type into horizontal blocks, the styles of its runs and the
+    /// swatch names of gradient mesh points ([`Reader::take_back_budgets`] takes back what is left; only
+    /// a kept definition commits its mesh link bytes), with the scale to compare the outlines at and the
+    /// patterns and spot inks kept from placed PDFs. What it reads is finished with what this reader
+    /// reads.
     fn lend_budgets(&mut self, sub: &mut Reader<'_>) {
+        sub.finishes = self.finishes;
+        sub.mesh_link_bytes = self.mesh_link_bytes;
         sub.type_state.totals = self.type_state.totals;
         sub.type_beside = self.type_beside;
         sub.blend_budget = self.blend_budget;
@@ -1426,6 +1510,54 @@ pub(super) const MAX_CUSTOM_COLORS: usize = 1000;
 /// The longest string the header's comments may give, in bytes.
 const MAX_STRING: usize = 4096;
 
+/// The most bytes kept of a header comment that goes on in `%%+` lines: a string of [`MAX_STRING`]
+/// bytes, each written as an escape of four, and what is before it.
+const MAX_OPEN: usize = 4 * MAX_STRING + 256;
+
+/// The header comments with a string that the document uses.
+#[derive(Clone, Copy)]
+enum StringComment {
+    /// `%%For`.
+    For,
+    /// `%%CMYKCustomColor`, or `%%RGBCustomColor`.
+    Color { cmyk: bool },
+}
+
+/// A header comment whose string its lines so far don't end.
+pub(super) struct OpenComment {
+    kind: StringComment,
+    /// Its value so far, at most [`MAX_OPEN`] bytes.
+    text: Vec<u8>,
+    /// How many parentheses are open.
+    depth: usize,
+}
+
+impl OpenComment {
+    /// Add `v`, what a line of the comment holds. True when no string is open after it.
+    fn add(&mut self, v: &[u8]) -> bool {
+        let room = MAX_OPEN.saturating_sub(self.text.len());
+        self.text.extend_from_slice(v.get(..room).unwrap_or(v));
+        let mut bytes = v.iter();
+        while let Some(b) = bytes.next() {
+            match b {
+                b'\\' => {
+                    bytes.next();
+                }
+                b'(' => self.depth += 1,
+                b')' if self.depth <= 1 => return true,
+                b')' => self.depth -= 1,
+                _ => {}
+            }
+        }
+        self.depth == 0
+    }
+}
+
+/// Is comment `c` (without its first `%`) as long as a line that goes on in a `%%+` one?
+fn is_full(c: &[u8]) -> bool {
+    c.len() + 1 >= crate::ps::FULL_LINE
+}
+
 /// The PostScript string `v` starts with (after spaces), its escapes read, when it ends on the line
 /// and holds at most [`MAX_STRING`] bytes.
 fn ps_string(v: &[u8]) -> Option<String> {
@@ -1517,19 +1649,20 @@ fn paints_pattern(n: &Node, placed: Option<&PlacedParts>, depth: usize) -> bool 
 
 /// Does the paint of a pattern's art `art`, strokes and effects included, stay within its tile
 /// `tile`? Hidden art counts as if shown, and guides are left out. A brushed stroke counts as reaching
-/// as far as brush art can, as `doc` may not have its brushes yet.
+/// as far as its brush's definition says, and the least room left for brush art when `doc` does not
+/// have its brush yet.
 fn within_tile(doc: &Document, art: &[Arc<Node>], tile: Rect) -> bool {
     let measure = Measure { preview: true, glyphs: false };
     let tolerance = TILE_TOLERANCE.min(1e-4 * tile.width().min(tile.height()));
     let room = tile.inflate(tolerance, tolerance);
-    let symbols = doc.symbol_boxes().with_brush_art();
+    let symbols = doc.symbol_boxes().with_brush_art(vectorcraft_brush::instance_reach);
     art.iter()
         .filter(|n| !n.is_guide())
         .filter_map(|n| {
             let mut shown = n.without_guides().unwrap_or_else(|| (**n).clone());
             shown.visible = true;
             show_members(&mut shown);
-            Some((bounds_in_with(&symbols, &shown, Affine::IDENTITY, measure)?, vectorcraft_brush::reach_within(&shown)))
+            Some((bounds_in_with(&symbols, &shown, Affine::IDENTITY, measure)?, vectorcraft_brush::reach_within(&symbols, &shown)))
         })
         .all(|(b, o)| b.x0 - o >= room.x0 && b.y0 - o >= room.y0 && b.x1 + o <= room.x1 && b.y1 + o <= room.y1)
 }
@@ -1617,6 +1750,22 @@ pub(super) fn symbol_registration(v: f64) -> Option<SymbolRegistration> {
 mod tests {
     use super::*;
 
+    /// A header string that no line ends takes [`MAX_OPEN`] bytes at most, however many lines go on
+    /// with it.
+    #[test]
+    fn an_open_header_string_keeps_a_limited_length() {
+        let mut reader = Reader::new(b"");
+        reader.string_comment(format!("%CMYKCustomColor: 0 1 0 0 ({}", "n".repeat(227)).as_bytes(), None);
+        let more = format!("%+ {}", "n".repeat(251));
+        let kept = |reader: &Reader<'_>| reader.open_comment.as_ref().map(|open| open.text.len());
+        reader.string_comment(more.as_bytes(), None);
+        assert_eq!(kept(&reader), Some(" 0 1 0 0 (".len() + 227 + 251), "within the limit");
+        for _ in 0..100 {
+            reader.string_comment(more.as_bytes(), None);
+        }
+        assert_eq!(kept(&reader), Some(MAX_OPEN));
+    }
+
     #[test]
     fn postscript_strings_read_their_escapes_and_end_on_the_line() {
         assert_eq!(ps_string(b" (Ann \\(R\\) (x) \\101\\0618) (Org)").as_deref(), Some("Ann (R) (x) A18"));
@@ -1701,6 +1850,37 @@ mod tests {
             assert_eq!(kept, Some(items), "own space: {own_space}");
             assert_eq!(reader.warnings.len(), usize::from(!own_space), "{:?}", reader.warnings);
         }
+    }
+
+    /// A copy of a group of non-native art is known as one too, also in opacity mask art that two objects
+    /// share, whether the art is a definition's, whose ids are its own, or this document's.
+    #[test]
+    fn copies_of_non_native_art_are_known_by_their_new_ids() {
+        let shared = Arc::new(Node::group(NodeId(1), vec![]));
+        let masked = |id| {
+            let mut n = Node::group(NodeId(id), vec![]);
+            n.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(Node::clone(&shared), true)));
+            Arc::new(n)
+        };
+        let read = Node::group(NodeId(5), vec![Arc::new(Node::group(NodeId(2), vec![])), masked(3), masked(4)]);
+        let mut reader = Reader::new(b"");
+        let known = |reader: &Reader<'_>| {
+            let mut ids: Vec<NodeId> = reader.foreign_groups.keys().copied().collect();
+            ids.sort_unstable();
+            ids
+        };
+        let places = |n: &Node| {
+            let [own, first, second] = n.children().unwrap().as_slice() else { panic!("{n:?}") };
+            let mut ids = vec![own.id, first.extras().mask.as_ref().unwrap().art.id, second.extras().mask.as_ref().unwrap().art.id];
+            ids.sort_unstable();
+            ids
+        };
+        let copy = reader.copy_from(&read, &HashMap::from([1, 2].map(|id| (NodeId(id), Foreign::Members(None)))));
+        assert_eq!(known(&reader), places(&copy));
+        let again = reader.copy_of(&copy);
+        let mut both = [places(&copy), places(&again)].concat();
+        both.sort_unstable();
+        assert_eq!(known(&reader), both);
     }
 
     /// An object linked to a graphic style in opacity mask art that two objects of a symbol share stays
@@ -2087,6 +2267,88 @@ mod tests {
         let mut reader = Reader::new(b"");
         reader.define_brush_art(format!("(A)\n0 A\n{}", blend()).as_bytes());
         assert!(reader.blend_budget < super::super::types::BLEND_BUDGET, "a brush's blend");
+    }
+
+    /// The points of a file's gradient meshes, those in the art of its symbols, patterns and brushes
+    /// among them, hold up to one limit of swatch names together: a mesh past it is read without links.
+    #[test]
+    fn meshes_in_definitions_and_on_the_page_share_the_limit_of_swatch_names() {
+        use crate::import::ai::mesh::MAX_LINK_BYTES;
+        use crate::import::ai::tests::mesh_in;
+
+        let mesh = mesh_in("[0 1 0 0 /DeviceCMYK (Berry) /Process]", "0.5");
+        // The name at each of the four points.
+        let one = 4 * "Berry".len();
+        /// How many points of the first mesh in `n` are linked.
+        fn links(n: &Node) -> Option<usize> {
+            match &n.kind {
+                NodeKind::Mesh(m) => Some(m.points.iter().filter(|p| p.swatch.as_deref() == Some("Berry")).count()),
+                _ => n.children()?.iter().find_map(|c| links(c)),
+            }
+        }
+        let reader = |left: usize| {
+            let mut reader = Reader::new(b"");
+            reader.template = Some([0.0, 0.0, 100.0, 100.0]);
+            reader.mesh_link_bytes = MAX_LINK_BYTES - left;
+            reader
+        };
+        // Room for the first of two symbols' meshes, and for both.
+        for (left, linked, spent) in [(2 * one - 1, [Some(4), Some(0)], one), (2 * one, [Some(4), Some(4)], 2 * one)] {
+            let mut reader = reader(left);
+            for name in ["One", "Two"] {
+                reader.define_symbol(symbol_section(name, &mesh).as_bytes());
+            }
+            let read: Vec<Option<usize>> = reader.doc.symbols.iter().map(|s| links(&s.art)).collect();
+            assert_eq!(read, linked, "{left} bytes left");
+            assert_eq!(reader.mesh_link_bytes, MAX_LINK_BYTES - left + spent);
+            let warned = reader.warnings.iter().any(|w| w == MESH_LINKS_LIMIT);
+            assert_eq!(warned, spent == one, "{:?}", reader.warnings);
+        }
+        let mut over_limit = reader(0);
+        over_limit.define_brush_art(format!("(Unlinked)\n0 A\n{mesh}").as_bytes());
+        assert_eq!(over_limit.brush_art.get("Unlinked").and_then(links), Some(0));
+        assert!(over_limit.warnings.iter().any(|w| w == MESH_LINKS_LIMIT));
+
+        // A brush's art and a pattern spend from it too, and a mesh after them has what they left.
+        let mut reader = reader(2 * one);
+        reader.define_brush_art(format!("(A)\n0 A\n{mesh}").as_bytes());
+        assert_eq!(reader.mesh_link_bytes, MAX_LINK_BYTES - one, "the brush's mesh");
+        reader.define_pattern(format!("(P) 0 0 200 100\n0 A\n0 Xw\n0 Ae\n{mesh}E\n").as_bytes());
+        assert_eq!(reader.mesh_link_bytes, MAX_LINK_BYTES, "the pattern's mesh");
+        reader.define_symbol(symbol_section("Last", &mesh).as_bytes());
+        assert_eq!(reader.doc.symbols.last().and_then(|s| links(&s.art)), Some(0));
+    }
+
+    #[test]
+    fn discarded_definitions_leave_mesh_swatch_bytes_for_later_art() {
+        use crate::import::ai::mesh::MAX_LINK_BYTES;
+        use crate::import::ai::tests::mesh_in;
+
+        let mesh = mesh_in("[0 1 0 0 /DeviceCMYK (Berry) /Process]", "0.5");
+        let initial = MAX_LINK_BYTES - 4 * "Berry".len();
+        let mut reader = Reader::new(b"");
+        reader.template = Some([0.0, 0.0, 100.0, 100.0]);
+        reader.mesh_link_bytes = initial;
+        // An open group after the mesh leaves each definition incomplete.
+        reader.define_brush_art(format!("(A)\n0 A\n{mesh}u\n").as_bytes());
+        assert!(reader.brush_art.is_empty());
+        assert_eq!(reader.mesh_link_bytes, initial, "discarded brush art");
+        reader.define_pattern(format!("(P) 0 0 200 100\n0 A\n0 Xw\n0 Ae\n{mesh}u\n").as_bytes());
+        assert!(reader.doc.patterns.iter().all(|p| p.name != "P"));
+        assert_eq!(reader.mesh_link_bytes, initial, "discarded pattern");
+        reader.define_symbol(symbol_section("Discarded", &format!("{mesh}u\n")).as_bytes());
+        assert!(reader.doc.symbols.is_empty());
+        assert_eq!(reader.mesh_link_bytes, initial, "discarded symbol");
+
+        reader.define_symbol(symbol_section("Kept", &mesh).as_bytes());
+        let mut linked = 0;
+        reader.doc.symbols[0].art.walk(&mut |n| {
+            if let NodeKind::Mesh(mesh) = &n.kind {
+                linked += mesh.points.iter().filter(|p| p.swatch.as_deref() == Some("Berry")).count();
+            }
+        });
+        assert_eq!(linked, 4);
+        assert_eq!(reader.mesh_link_bytes, MAX_LINK_BYTES);
     }
 
     /// Transform's copies in symbols' definitions are checked within what one import may draw.

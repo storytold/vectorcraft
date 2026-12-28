@@ -413,6 +413,9 @@ pub(super) struct Warper<'a> {
     pub(super) hidden: bool,
     /// Which opacity masks bend with the art they mask.
     pub(super) scope: MaskScope,
+    /// Does the object being mapped stand for an instance whose symbol was put in
+    /// [`BENDING_SYMBOLS`] last? Its opacity mask is the instance's own, not art of the symbol.
+    pub(super) stands_for_instance: bool,
     /// What the art being mapped has to do with the tiles of a pattern fill.
     pub(super) tiles: Tiles,
     /// Is the art being mapped a member of a knockout group in the envelope's contents?
@@ -597,10 +600,12 @@ fn carry_look(from: &Node, mut to: Node) -> Node {
     to
 }
 
-/// `art`, what an envelope bends in place of `from`, with the look of `from` ([`carry_look`]), marked
-/// when `from` is type ([`mark_bent_type`]), but not in a clipping path, which clips by flat outlines.
+/// `art`, what an envelope bends in place of `from`, with the look of `from` ([`carry_look`]) and its
+/// attributes ([`Node::stand_in_for`]), marked when `from` is type ([`mark_bent_type`]), but not in a
+/// clipping path, which clips by flat outlines.
 fn art_to_bend(from: &Node, art: Node, clipping: bool) -> Node {
-    let art = carry_look(from, art);
+    let mut art = carry_look(from, art);
+    art.stand_in_for(from);
     if matches!(from.kind, NodeKind::Text(_)) && !clipping { mark_bent_type(from, art) } else { art }
 }
 
@@ -673,9 +678,9 @@ fn combine_item_faces(n: &mut Node, effects: &[crate::Effect]) {
 }
 
 /// The plain art of `n`, a live object or placed document that an envelope bends
-/// ([`expanded_group_hooks`]), with `n`'s own effects that go on its pieces
-/// ([`Node::add_effects_on_pieces`]), which apply as those of type and symbol instances do
-/// ([`carry_look`]). They follow the distortion effects that a Repeater's group keeps from its
+/// ([`expanded_group_hooks`]), with `n`'s attributes ([`Node::stand_in_for`]) and `n`'s own effects
+/// that go on its pieces ([`Node::add_effects_on_pieces`]), which apply as those of type and symbol
+/// instances do ([`carry_look`]). They follow the distortion effects that a Repeater's group keeps from its
 /// boundary. The crossed box that Outline mode shows for a placed document draws flat, so its 3D
 /// effects are left out there ([`crate::placed_document::Crossed`]). In a clipping path they reshape
 /// the region it clips to, and the frame that a placed document clips by has them already.
@@ -688,6 +693,7 @@ fn expanded_member(n: &Node, hooks: Hooks) -> Node {
             group.appearance.effects.retain(|e| !e.id.starts_with("threeD."));
         }
     }
+    group.stand_in_for(n);
     group
 }
 
@@ -741,7 +747,7 @@ impl OutlineMarks {
                 self.live.insert(c.id);
             }
             NodeKind::SymbolInstance { symbol, .. } => instances.push(symbol.clone()),
-            NodeKind::PlacedDocument(p) => placed.push((c.id, within.map_or_else(|| (**p).clone(), |(outer, _)| p.within(outer)))),
+            NodeKind::PlacedDocument(p) => placed.push((c.id, within.map_or_else(|| (**p).clone(), |(outer, _)| p.within(outer, doc)))),
             _ if c.extras().type_outlines => {
                 self.stored.insert(c.id);
             }
@@ -814,6 +820,12 @@ fn unmark_stored_outlines(n: &Node, symbols: Option<&crate::Document>, art: &mut
     }
 }
 
+/// `n` with the knockout that [`group_knockout`] gives it: `n` itself when that is its own.
+fn with_group_knockout(n: &Node, enclosing: bool) -> std::borrow::Cow<'_, Node> {
+    let knockout = group_knockout(n, enclosing);
+    if knockout == n.knockout { std::borrow::Cow::Borrowed(n) } else { std::borrow::Cow::Owned(Node { knockout, ..n.clone() }) }
+}
+
 pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
     if PlacementBudget::refused() || !w.hooks.reserve.is_none_or(|reserve| reserve(0)) {
         return None;
@@ -864,14 +876,8 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
     if w.hidden {
         return map_plain_node(n, w);
     }
-    let settled;
-    let n = match group_knockout(n, w.knocks_out) {
-        knockout if knockout != n.knockout => {
-            settled = Node { knockout, ..n.clone() };
-            &settled
-        }
-        _ => n,
-    };
+    let settled = with_group_knockout(n, w.knocks_out);
+    let n = settled.as_ref();
     // This goes by the address of `n`, so it takes the object that is expanded below.
     let _charging = RepeaterCharging::enter(n);
     let _hidden = w.hooks.enter_if_hidden(n);
@@ -892,7 +898,7 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
     // strokes, frame and inline art are kept apart from the region first. A clip group in a
     // clipping path gives only its region, which the separate art would widen.
     if !w.hooks.clipping
-        && n.clipping_path().is_some_and(|clip| clip.visible && matches!(clip.kind, NodeKind::Text(_)))
+        && n.clipping_path().is_some_and(|clip| clip.visible && clip.clips_as_type())
         && let Some(separated) = w.hooks.separate_clip.and_then(|h| h(n))
     {
         return w.map_separated(n, &separated);
@@ -937,6 +943,9 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
         });
         if let Some(mut o) = bake(flat.as_ref().unwrap_or(n)) {
             o.appearance.effects.append(&mut after);
+            if is_live(n) {
+                o.stand_in_for(n);
+            }
             // The pieces of a path have copies of its own mask. The masks in a solid drawn on the plane
             // are on it already.
             let (plane, member_mask_plane, shown) = if flat.is_some() { (None, None, None) } else { (d.plane, d.mask_plane, d.shown) };
@@ -981,8 +990,9 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
             if let Some(d) = deeper {
                 // An instance of a symbol in that symbol's own art bends without end, so it is left
                 // out, as the canvas leaves it out.
-                let Some(_bending) = BendingSymbol::enter(n, w.hooks.symbols) else { return Some(Node::group(n.id, vec![])) };
-                let Some(mut o) = w.hooks.outline_node(n) else { return map_plain_node(n, w) };
+                let Some(bending) = BendingSymbol::enter(n, w.hooks.symbols) else { return Some(Node::group(n.id, vec![])) };
+                let stands_for_instance = bending.0;
+                let Some(mut o) = w.hooks.outline_node(n) else { return map_plain_node(n, &Warper { stands_for_instance, ..*w }) };
                 if d.type_outlines && matches!(n.kind, NodeKind::SymbolInstance { .. }) {
                     unmark_stored_outlines(n, w.hooks.symbols, &mut o);
                 }
@@ -990,7 +1000,7 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
                 let own = n.projection().filter(|_| !w.hooks.on_plane.is_some_and(|on_plane| on_plane(n, region)));
                 let plane = own.map(|own| Plane::of(own, &o, w.plane)).or(w.plane);
                 let type_outlines = d.type_outlines || matches!(n.kind, NodeKind::Text(_));
-                let d = Warper { type_outlines, plane, member_mask_plane: None, shown: None, ..d };
+                let d = Warper { type_outlines, plane, member_mask_plane: None, shown: None, stands_for_instance, ..d };
                 return d.map_generated(&art_to_bend(n, o, w.hooks.clipping), before);
             }
         }
@@ -1063,12 +1073,17 @@ fn map_plain_node(n: &Node, w: &Warper) -> Option<Node> {
         let hidden = w.hidden || hooks.geometry_only || (m.disabled && hooks.visible_appearance_only);
         let _mask = RepeatersInMask::enter();
         let _hidden = if m.disabled || n.draws_nothing() { hooks.enter_hidden.map(|enter| enter()) } else { None };
+        // The mask of an instance can show the instance's symbol again.
+        let _outside = w.stands_for_instance.then(OutsideBendingSymbol::enter);
         let visible = m.art.visible;
         let art = if hidden || m.disabled { Arc::clone(&m.art) } else { m.drawn_art() };
         let (scope, plane, tiles) = (w.scope.mask_art(), w.mask_plane, w.tiles.mask());
-        let mask = Warper { hidden, hooks, scope, shown: None, tiles, knocks_out: false, plane, member_mask_plane: None, ..*w };
+        let inside = Warper { hidden, hooks, scope, shown: None, stands_for_instance: false, ..*w };
+        let mask = Warper { tiles, knocks_out: false, plane, member_mask_plane: None, ..inside };
         m.art = Arc::new(Node { visible, ..map_node(&art, &mask)? });
     }
+    // The members of what stands for an instance are art of its symbol.
+    let w = &Warper { stands_for_instance: false, ..*w };
     match &mut out.kind {
         NodeKind::Path { path, live, .. } => {
             if placement_counts_anchors() && !w.reserve(if in_tile.is_some() { path.anchor_count() } else { mapped_anchors(path, w.piece) }) {
@@ -1175,7 +1190,7 @@ fn warp_image(n: &Node, im: &ImageObject, w: &Warper) -> Node {
         g.kind = NodeKind::Group { children: vec![], clip: false };
         return g;
     }
-    let look = (!w.options.anti_alias, w.options.preserve_shape == PreserveShape::Transparency);
+    let look = (n.extras().pixelated || !w.options.anti_alias, w.options.preserve_shape == PreserveShape::Transparency);
     warp_image_pieces(n, im, w.f, (k, shown), look, None, w.hooks.reserve)
 }
 
@@ -1633,14 +1648,16 @@ pub fn mesh_quad_nodes(m: &GradientMesh, n: usize) -> Vec<Node> {
 pub fn mesh_piece_nodes(m: &GradientMesh, pieces: Vec<MeshPiece>) -> Vec<Node> {
     let mut patch = None;
     let mut sources = None;
+    let mut corner_inks = None;
     pieces
         .into_iter()
         .map(|q| {
             // Pieces of one patch share attribution, including after envelopes move them.
             if patch != Some(q.patch) {
                 let (r, c) = q.patch;
+                let corners = [m.idx(r, c), m.idx(r, c + 1), m.idx(r + 1, c), m.idx(r + 1, c + 1)];
                 sources = crate::symbol_overrides::source_inks(|| {
-                    [m.idx(r, c), m.idx(r, c + 1), m.idx(r + 1, c), m.idx(r + 1, c + 1)]
+                    corners
                         .into_iter()
                         .map(|i| {
                             let p = &m.points[i];
@@ -1648,15 +1665,23 @@ pub fn mesh_piece_nodes(m: &GradientMesh, pieces: Vec<MeshPiece>) -> Vec<Node> {
                         })
                         .collect()
                 });
+                corner_inks = crate::appearance::kept_corners(|| {
+                    corners.map(|i| {
+                        let p = &m.points[i];
+                        (p.color, p.swatch.clone(), p.tint)
+                    })
+                });
                 patch = Some(q.patch);
             }
             let lost = sources
                 .as_ref()
                 .filter(|s| matches!(q.paint, Paint::Solid { swatch: None, .. }) && s.iter().any(|(_, name)| name.is_some()))
                 .cloned();
+            let mesh_inks = corner_inks.as_ref().and_then(|corners| crate::MeshInks::new(&q.paint, corners, q.uv)).map(Arc::new);
             let mut ap = Appearance::default();
             let mut fl = FillLayer::new(q.paint);
             fl.source_inks = sources.clone();
+            fl.mesh_inks = mesh_inks;
             fl.opacity = q.opacity;
             ap.items.push(AppearanceItem::Fill(fl));
             let mut node = Node::path(NodeId(0), PathData::single(SubPath::polyline(&q.pts, true)), ap);
@@ -2048,6 +2073,21 @@ pub(crate) fn blend_as_group(n: &Node, charge: &dyn Fn(usize) -> bool) -> Option
     Some(g)
 }
 
+/// [`blend_as_group`] for a group that is only compared with other art. The limits of an evaluation
+/// running on this thread neither refuse the group nor are charged for it, as in
+/// [`expanded_for_measuring`]. `None` when `charge` or the limit on generated objects refuses it.
+pub(crate) fn blend_as_group_to_compare(n: &Node, charge: &dyn Fn(usize) -> bool) -> Option<Node> {
+    let (left, refusals, left_out) = (GENERATED_LEFT.replace(None), GENERATION_REFUSALS.get(), LEFT_OUT.get());
+    let repeaters = RestoreRepeaterWork(REPEATER_WORK.replace(None));
+    let placement = PlacementBudget::replace(None);
+    let group = super::without_copy_room(|| blend_as_group(n, charge));
+    drop((repeaters, placement));
+    GENERATED_LEFT.set(left);
+    LEFT_OUT.set(left_out);
+    let refused = GENERATION_REFUSALS.replace(refusals) != refusals;
+    group.filter(|_| !refused)
+}
+
 /// Recursively replace every live object in `n` by plain geometry (for exporters).
 pub fn expand_deep(n: &Node, outline: Outliner) -> Node {
     expand_deep_hooks(n, outline.into())
@@ -2060,7 +2100,8 @@ pub fn expand_deep(n: &Node, outline: Outliner) -> Node {
 /// [`Hooks::live_member`] gives as the art they draw with them, or [`Hooks::clip_region`] as the
 /// region they clip to. When `n` itself [`draws_as_one_element`], its group has Knockout Group Off
 /// whatever its own setting, so its parts do not knock each other out in a knockout group either.
-/// The art of a member of a compound shape keeps the member's shape mode.
+/// The art of a live object inside `n` has its attributes and its mode in a compound shape
+/// ([`Node::stand_in_for`]); those of `n` itself are left to the caller.
 pub fn expand_deep_hooks(n: &Node, hooks: Hooks) -> Node {
     expand_deep_drawing(n, hooks, false, true)
 }
@@ -2146,7 +2187,7 @@ fn expand_deep_drawing(n: &Node, hooks: Hooks, keep_mounted: bool, enclosing: bo
                     let _entered = hooks.enter_member.and_then(|enter| enter(c));
                     expand_deep_drawing(c, hooks, keep_mounted, knocks_out)
                 });
-                art.take_shape_mode(c);
+                art.stand_in_for(c);
                 *c = Arc::new(art);
             }
         }
@@ -2252,6 +2293,12 @@ impl Drop for InnerGenerationBudget<'_> {
 /// Charge deferred artwork drawn inside a generation budget.
 pub fn charge_generated(n: usize) -> bool {
     Generating::charge(n)
+}
+
+/// Charge the generation budget and leave placement to the caller that reserves the objects.
+/// A generation refusal also ends the placement.
+pub fn charge_generated_only(n: usize) -> bool {
+    Generating::charge_unplaced(n)
 }
 
 std::thread_local! {
@@ -2407,6 +2454,23 @@ impl Drop for BendingSymbol {
     fn drop(&mut self) {
         if self.0 {
             BENDING_SYMBOLS.with_borrow_mut(Vec::pop);
+        }
+    }
+}
+
+/// Takes the symbol put in [`BENDING_SYMBOLS`] last out of it until it is dropped.
+struct OutsideBendingSymbol(Option<(usize, String)>);
+
+impl OutsideBendingSymbol {
+    fn enter() -> Self {
+        Self(BENDING_SYMBOLS.with_borrow_mut(Vec::pop))
+    }
+}
+
+impl Drop for OutsideBendingSymbol {
+    fn drop(&mut self) {
+        if let Some(symbol) = self.0.take() {
+            BENDING_SYMBOLS.with_borrow_mut(|bending| bending.push(symbol));
         }
     }
 }
@@ -2971,9 +3035,13 @@ fn subtree_has_drawn_live(n: &Node) -> bool {
 /// only their overrides show included ([`crate::SymbolBoxes::shown_art`]), grown by
 /// [`crate::SymbolBoxes::scaled_brush_pad`]. In boxes made
 /// by [`crate::SymbolBoxes::without_art_strokes`], the outsets in the art do not count, and the pad
-/// does. Unpainted Repeater boundary subtrees are excluded.
+/// does. The strokes of a blend's steps count where they reach past those of its keys
+/// ([`crate::blend::steps_outset`]). The paint of a group or layer adds to that of the type, compound
+/// shapes, clip groups and live objects in it, which it goes round, and not to that of paths, images
+/// and symbol instances ([`Node::visual_of_measured_members`]). Unpainted Repeater boundary subtrees
+/// are excluded.
 pub(crate) fn max_outset(nodes: &[Arc<Node>], symbols: Option<&crate::SymbolBoxes>) -> f64 {
-    outset_of(nodes, symbols, Some(false), Reshaping::Keeps)
+    outset_of(nodes, symbols, Some(false), 0.0, Reshaping::Keeps)
 }
 
 /// [`max_outset`] where the nodes, when `turned`, can also be drawn at any angle and smaller: as a
@@ -2985,60 +3053,84 @@ pub(crate) fn max_outset_turned(nodes: &[Arc<Node>], symbols: Option<&crate::Sym
 
 /// [`max_outset_turned`] of the contents of an object that does `around` to the corners of brushed art.
 pub(crate) fn max_outset_reshaped(nodes: &[Arc<Node>], symbols: Option<&crate::SymbolBoxes>, turned: bool, around: Reshaping) -> f64 {
-    outset_of(nodes, symbols, Some(turned), around)
+    outset_of(nodes, symbols, Some(turned), 0.0, around)
 }
 
 /// [`max_outset`] of the content of an envelope, which draws its type without the inline graphics and
 /// can bend brushed art into corners of any turn.
 pub(crate) fn max_outset_enveloped(nodes: &[Arc<Node>], symbols: Option<&crate::SymbolBoxes>) -> f64 {
-    outset_of(nodes, symbols, None, Reshaping::Makes)
+    outset_of(nodes, symbols, None, 0.0, Reshaping::Makes)
 }
 
 /// [`max_outset`], without the strokes in the inline graphics of the type in `nodes` when `turned` is
 /// `None`, and otherwise [`max_outset_turned`]. The Repeats and blends in `nodes` that turn their art
-/// turn the type in it too. `around` is what the objects around the nodes do to the corners of the
-/// brushed art in them.
-fn outset_of(nodes: &[Arc<Node>], symbols: Option<&crate::SymbolBoxes>, turned: Option<bool>, around: Reshaping) -> f64 {
+/// turn the type in it too. The paint of the groups and layers that `nodes` are in reaches `outer`, and
+/// `around` is what the objects around the nodes do to the corners of the brushed art in them.
+fn outset_of(nodes: &[Arc<Node>], symbols: Option<&crate::SymbolBoxes>, turned: Option<bool>, outer: f64, around: Reshaping) -> f64 {
+    let brush_room = symbols.is_some_and(|s| s.leaves_brush_room());
     let mut o = 0.0f64;
     for c in nodes {
-        o = o.max(c.appearance.outset());
+        let own = c.appearance.outset();
         let (art, turns) = match &c.kind {
             NodeKind::Repeat(r) => (r.repeated(), r.turns_copies()),
             NodeKind::Blend { children, spec } => (children.as_slice(), spec.turns_steps()),
             _ => (c.children().map_or(&[][..], |children| children.as_slice()), false),
         };
-        if let NodeKind::Text(t) = &c.kind {
-            o = o.max(t.char_paint_outset());
-            // The plane draws outlined strokes, which it can widen ([`Node::char_stroke_outsets`]).
-            if c.projection().is_some() {
-                let strokes = c.char_stroke_outsets();
-                o = o.max(t.outlined_char_paint_outset()).max(strokes.x).max(strokes.y);
-            }
-            if c.extras().perspective.is_none() {
-                o = o.max(t.type_path_outset());
-            }
-            if let (Some(s), Some(turned)) = (symbols, turned) {
-                o = o.max(if turned { s.inline_reach(t) } else { s.inline_outset(t) });
-            }
+        let art_turned = turned.map(|turned| turned || turns);
+        let art_around = if brush_room && !art.is_empty() { around.max(Reshaping::of(c)) } else { around };
+        let container = matches!(c.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) && !c.clips();
+        if container && !c.is_compound_shape() {
+            // Its paint goes along the paths in it, as that of the containers around it does.
+            o = o.max(own).max(outset_of(art, symbols, art_turned, outer.max(own), art_around));
+            continue;
         }
-        if let (Some(s), NodeKind::SymbolInstance { symbol, xf }) = (symbols, &c.kind)
-            && let Some(art) = s.art(symbol)
-        {
+        let inner = outset_of(art, symbols, art_turned, if container { own } else { 0.0 }, art_around);
+        let mut reach = own.max(inner).max(content_outset(c, symbols, turned, around));
+        if let NodeKind::Blend { children, .. } = &c.kind {
+            reach = reach.max(crate::blend::steps_outset(children, inner));
+        }
+        o = o.max(match c.kind {
+            NodeKind::Path { .. } | NodeKind::Compound { .. } => reach.max(outer),
+            NodeKind::Image(_) | NodeKind::SymbolInstance { .. } => reach,
+            _ => outer + reach,
+        });
+    }
+    o
+}
+
+/// How far the characters, the type path and the inline graphics of type `n` reach, or the art that
+/// symbol instance `n` shows, as [`outset_of`] counts them. 0 for any other object.
+fn content_outset(n: &Node, symbols: Option<&crate::SymbolBoxes>, turned: Option<bool>, around: Reshaping) -> f64 {
+    match (&n.kind, symbols) {
+        (NodeKind::Text(t), _) => {
+            let path = if n.extras().perspective.is_none() { t.type_path_outset() } else { 0.0 };
+            let inline = match (symbols, turned) {
+                (Some(s), Some(true)) => s.inline_reach(t),
+                (Some(s), Some(false)) => s.inline_outset(t),
+                _ => 0.0,
+            };
+            // The plane draws outlined strokes, which it can widen ([`Node::char_stroke_outsets`]).
+            let plane = if n.projection().is_some() {
+                let strokes = n.char_stroke_outsets();
+                t.outlined_char_paint_outset().max(strokes.x).max(strokes.y)
+            } else {
+                0.0
+            };
+            t.char_paint_outset().max(plane).max(path).max(inline)
+        }
+        (NodeKind::SymbolInstance { symbol, xf }, Some(s)) => {
+            let Some(art) = s.art(symbol) else { return 0.0 };
             let reach = if s.art_strokes() {
-                let (stretch, k) = (s.placed_stretch(symbol, *xf), c.art_stroke_scale());
-                let shown = s.shown_art(c, symbol).map_or(0.0, |shown| shown.placed_reach(stretch, k));
+                let (stretch, k) = (s.placed_stretch(symbol, *xf), n.art_stroke_scale());
+                let shown = s.shown_art(n, symbol, true).map_or(0.0, |shown| shown.placed_reach(stretch, k));
                 art.placed_reach(stretch, k).max(shown)
             } else {
                 0.0
             };
-            o = o.max(reach + s.scaled_brush_pad(c, symbol, *xf, || around));
+            reach + s.scaled_brush_pad(n, symbol, *xf, || around)
         }
-        if !art.is_empty() {
-            let around = if symbols.is_some_and(|s| s.leaves_brush_room()) { around.max(Reshaping::of(c)) } else { around };
-            o = o.max(outset_of(art, symbols, turned.map(|turned| turned || turns), around));
-        }
+        _ => 0.0,
     }
-    o
 }
 
 /// How much more room than its keys a blend's steps need for the brushed art of the symbol instances in
@@ -3067,7 +3159,7 @@ pub(crate) fn max_char_reach(art: &Node, symbols: &crate::SymbolBoxes) -> f64 {
     match &art.kind {
         NodeKind::Text(t) => t.char_paint_radius(art.projection().as_ref()).max(symbols.inline_reach(t)),
         NodeKind::SymbolInstance { symbol, xf } => symbols.art(symbol).map_or(0.0, |own| {
-            let shown = symbols.shown_art(art, symbol).map_or(0.0, |shown| shown.char_reach);
+            let shown = symbols.shown_art(art, symbol, true).map_or(0.0, |shown| shown.char_reach);
             own.char_reach.max(shown) * symbols.placed_stretch(symbol, *xf)
         }),
         NodeKind::Repeat(r) => r.reach_of_copies(symbols, |n| max_char_reach(n, symbols)),
@@ -3078,6 +3170,21 @@ pub(crate) fn max_char_reach(art: &Node, symbols: &crate::SymbolBoxes) -> f64 {
 #[cfg(test)]
 mod placement_tests {
     use super::*;
+
+    #[test]
+    fn generation_only_charge_leaves_placement_room() {
+        let mut left = 10;
+        let made = with_placement_work(&mut left, || {
+            with_generation_budget(10, || {
+                assert!(charge_generated_only(6));
+                assert_eq!(generation_left(), Some(4));
+                assert!(reserve_placement_work(|| 10));
+                assert!(!charge_generated_only(5));
+            });
+            ((), 0)
+        });
+        assert!(made.is_none());
+    }
 
     /// Art evaluated a second time leaves both budgets as the first evaluation left them.
     #[test]

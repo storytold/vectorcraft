@@ -21,7 +21,10 @@ fn dialog() -> Panel {
         }
         crate::dialogs::host::pump(app, ui.ctx());
     });
-    open(&mut panel.app()).unwrap();
+    {
+        let app: &mut VectorcraftApp = &mut panel.app();
+        open(app).unwrap();
+    }
     panel.frame();
     panel.frame();
     panel

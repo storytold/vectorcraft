@@ -7,6 +7,7 @@
 
 use std::ops::ControlFlow::{Break, Continue};
 use std::sync::Arc;
+pub(crate) use vectorcraft_ui_dialogs::panels::attributes::side_name;
 
 use craft::behavior::{IconId, Mixed, Value as Valued};
 use craft::keymap::CommandRef;
@@ -123,12 +124,6 @@ fn info(app: &mut VectorcraftApp) -> (Arc<AttributesInfo>, bool) {
 /// A value the targets share, or mixed where they differ (`None`).
 fn or_mixed<T>(v: Option<T>) -> Mixed<T> {
     v.map_or(Mixed::Mixed, Mixed::Same)
-}
-
-/// The name a framework label shows for a catalog string written with a trailing colon: the
-/// framework draws the colon itself.
-pub(crate) fn side_name(label: &str) -> String {
-    label.trim_end().trim_end_matches([':', '：']).trim_end().to_owned()
 }
 
 /// A pair of icon segments choosing one of two values (`current`: the targets' value, mixed where

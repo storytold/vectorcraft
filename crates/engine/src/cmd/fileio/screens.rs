@@ -18,14 +18,14 @@ use vectorcraft_doc::Document;
 use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, trims_inner_lobes, with_lobe_fallback, with_trim_inner_lobes};
 
 use super::super::{EngineError, NodeId, Result, Session, bad, bool_or, str_param, switch_or};
-use super::encode::{HELD_BYTES, add_note, single_artboard};
+use super::encode::{HELD_BYTES, add_note, check_jxl_size, clamped_ppi, single_artboard};
 use super::export::{OutputCrops, export_crop, export_reads, selected_artwork, without_artboards};
 use super::export_names::{check_reply, check_zip};
 use super::naming::{self, NameParts};
 use super::{
-    ARTBOARD_PARAMS, ArtboardPick, Format, Note, ReplaceCheck, artboard_file_names_keeping_dots, check_files_not_lossy_overwrite, create_dir,
-    distinct_names_by, lossy_source, merge, note_texts, replaced, replaces_reply, unique_file_names_keeping_dots, with_black_output, writable,
-    write_file,
+    ARTBOARD_PARAMS, ArtboardPick, Format, LossySource, Note, ReplaceCheck, artboard_file_names_keeping_dots, check_files_not_lossy_overwrite,
+    create_dir, distinct_names_by, lossy_source, merge, note_texts, replaced, replaces_reply, unique_file_names_keeping_dots, with_black_output,
+    writable, write_file,
 };
 
 const C: &str = "document.exportForScreens";
@@ -224,7 +224,10 @@ impl Row {
         }
         let format = writable(C, Some(str_param(row, "format").unwrap_or("png")), None)?;
         if UNWRITTEN_FORMATS.contains(&format.id) {
-            return Err(bad(C, "Export for Screens writes png, png8, jpg, webp, gif, tiff, bmp, tga, psd, svg, svgz, pdf, eps, ai or vectorcraft"));
+            return Err(bad(
+                C,
+                "Export for Screens writes png, png8, jpg, webp, jxl, gif, tiff, bmp, tga, psd, svg, svgz, pdf, eps, ai or vectorcraft",
+            ));
         }
         // Vector formats have no pixel size: it doesn't apply and adds no @2x suffix (not even one
         // left over from a raster row switched to SVG or PDF).
@@ -1327,6 +1330,14 @@ pub(crate) fn export(s: &mut Session, p: &Value, asked: &Value) -> Result<Value>
     for row in rows.iter().filter(|row| row.format.raster) {
         for item in &items {
             row.options_for(item.region, item.artboard)?;
+            // The writer checks each file's size too, but only once earlier files are written.
+            let scale = match row.size {
+                ScreenSize::Ppi(ppi) => clamped_ppi(ppi) / 72.0,
+                size => size.scale_for(C, item.region)?,
+            };
+            if let Ok((width, height)) = vectorcraft_render::raster_size(item.region, scale) {
+                check_jxl_size(row.format, width, height)?;
+            }
         }
     }
     // Before the folder is made or any row is written, with the artboards each file holds.
@@ -1513,9 +1524,9 @@ pub struct ScreenExport {
     ungrown: Option<Arc<Document>>,
     link_paths: (Option<String>, Option<String>),
     document_fonts: Option<Arc<crate::cmd::documentfonts::DocumentFonts>>,
-    /// The file the document was read from and what reading it left out, while the export may not
-    /// replace that file ([`lossy_source`]).
-    lossy: Option<(String, Vec<String>)>,
+    /// The files the document was read from and what reading each left out, while the export may not
+    /// replace them ([`lossy_source`]).
+    lossy: Option<LossySource>,
 }
 
 impl Session {

@@ -153,6 +153,21 @@ impl Renderer {
         std::mem::swap(&mut self.shared_masks, shared);
     }
 
+    /// [`Self::draw_clip_part`] of what the strokes of a clipping path paint, with the clipping path in
+    /// its own inks when they are strokes of type.
+    pub(crate) fn draw_clip_stroke(
+        &mut self,
+        ctx: &mut RenderContext,
+        f: &Frame,
+        stroke: Option<&Arc<Node>>,
+        shared: &mut SharedMasks,
+        source: Option<&vectorcraft_doc::node::ClipPaint>,
+    ) {
+        if let Some(stroke) = stroke {
+            self.draw_clip_part(ctx, f, stroke, shared, source.and_then(|p| p.stroke.as_ref()));
+        }
+    }
+
     /// [`Self::mask_values`] of an object's mask, taken from the drawing that the parts of the
     /// clipping path being painted share when `m` is one of their masks.
     ///

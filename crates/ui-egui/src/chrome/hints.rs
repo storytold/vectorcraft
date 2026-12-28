@@ -2,7 +2,7 @@ use super::status_bar::ANIMATED_ZOOM_HINT;
 use super::{Cow, Ui, VectorcraftApp, menus};
 use craft::behavior::IconId;
 use craft::theme::ControlSize;
-use craft::ui::bars::{Bar, BarKind};
+use craft::ui::bars::{Bar, BarBackgroundPress, BarKind};
 use craft::ui::contract::{Props as _, Show as _, ShowContainer as _};
 use craft::ui::display::{Elide, Icon, Text};
 use craft::ui::primitives::IconSpec;
@@ -37,6 +37,9 @@ fn hint_for(tool: &str) -> Option<&'static [(&'static str, bool)]> {
             (" to select multiple objects  |  ", false),
             ("Alt+Drag", true),
             (" the object to duplicate", false),
+            ("  |  ", false),
+            ("E", true),
+            (" while dragging a selection box to switch between touched and enclosed objects", false),
         ],
         REPEATER_HANDLES_HINT => &[
             ("Click", true),
@@ -47,6 +50,9 @@ fn hint_for(tool: &str) -> Option<&'static [(&'static str, bool)]> {
             (" to select multiple objects  |  ", false),
             ("Alt+Drag", true),
             (" the object to duplicate", false),
+            ("  |  ", false),
+            ("E", true),
+            (" while dragging a selection box to switch between touched and enclosed objects", false),
         ],
         "directSelection" => &[
             ("Click", true),
@@ -515,6 +521,12 @@ fn hint_for(tool: &str) -> Option<&'static [(&'static str, bool)]> {
             ("Double-click the tool", true),
             (" for options", false),
         ],
+        "fitTextToPath" => &[
+            ("Click", true),
+            (" on a path or at a distance from it to run the selected text along it there  |  ", false),
+            ("Esc", true),
+            (" to go back to the last tool", false),
+        ],
         "symbolSprayer" => &[
             ("Click or drag", true),
             (" to spray symbols  |  ", false),
@@ -908,7 +920,7 @@ pub(crate) fn hint_version(app: &VectorcraftApp, ctx: &egui::Context) -> Option<
 /// Shows the hint bar: the help icon and one line of the active tool's hint, bold segments in the strong face.
 pub fn hint_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
     let segments = bar_segments(app, ui.ctx());
-    Bar::new(tl!("Help Bar"), BarKind::Status).show(ui, |ui, _| {
+    let bar = Bar::new(tl!("Help Bar"), BarKind::Status).background_press(BarBackgroundPress::Absorb).show(ui, |ui, _| {
         Icon::new(IconSpec::svg(IconId::new("dc-help"))).size(ControlSize::Md).show(ui);
         let spans = segments
             .iter()
@@ -919,4 +931,7 @@ pub fn hint_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
             .collect();
         Text::styled(spans).elide(Elide::End).show(ui);
     });
+    if super::bar_hide_menu(ui, &bar.output.response, tl!("Help Bar"), tl!("Hide Help Bar"), &[]) {
+        super::hide_bar(app, "window.helpBar", tl!("Help Bar hidden. You can show it again via Window › Help Bar."));
+    }
 }

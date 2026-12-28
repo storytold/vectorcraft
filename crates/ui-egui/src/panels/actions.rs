@@ -20,12 +20,12 @@ use crate::{UiState, VectorcraftApp};
 
 pub(crate) mod edits;
 pub(crate) mod files;
-mod keys;
+use vectorcraft_ui_dialogs::panels::actions::keys;
 pub(crate) mod menu;
 pub(crate) mod model;
 pub(crate) mod playback;
 pub(crate) use model::prefs;
-mod recorded;
+use vectorcraft_ui_dialogs::panels::actions::recorded;
 mod recording;
 mod step_dialogs;
 #[cfg(test)]
@@ -67,7 +67,7 @@ pub use playback::{
     deserialize_playback, play, play_action, play_at, playback_drawn, playback_held, playback_options, playback_shown, tick_playback,
     waiting_at_stop,
 };
-pub(crate) use playback::{KnownCommands, add_script_actions, has_stop, is_ui_step, shown_text, step_place, stop_params, unknown_commands};
+pub(crate) use playback::{KnownCommands, add_script_actions, shown_text, step_place, stop_params, unknown_commands};
 pub use recording::{START_RECORDING, STOP_RECORDING, record, stop};
 pub(crate) use recording::{
     WriteSnapshot, WrittenStep, WrittenSteps, after_journaled_edit, after_recorded_command, before_recorded_command, recording_id, recording_start,

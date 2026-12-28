@@ -164,7 +164,8 @@
 //! - `font-scan`: a test that counts the app's builds without a wait for the scan of the installed
 //!   fonts, whose end adds one ([`font_scan`]).
 //! - `shared-state`: a test that changes a setting of the whole process, other than the color
-//!   settings, without a lock or a process of its own ([`shared_state`]).
+//!   settings, without a lock or a process of its own, or the fonts or Language packs in an engine
+//!   crate without a process of its own ([`shared_state`]).
 //! - `render-origin`: a part of a view drawn from an origin of its own, compared exactly with the
 //!   whole view ([`render_origin`]).
 //! - `value-skip`: a return with only a comment to explain it, when a value the test computed does
@@ -236,12 +237,49 @@
 //!   draws ([`private_guides`]).
 //! - `counted-rows`: a long list whose type counts its rows by hand, so two changes that each add a row
 //!   merge into a list that does not compile ([`counted_rows`]).
+//! - `unseeded-random`: random input that the seed of the test run does not set ([`unseeded_random`]).
+//! - `copied-message`: a test that looks for words copied from a message that has a constant, so a
+//!   change of the message breaks the test, or leaves it looking for words that nothing gives
+//!   ([`copied_message`]).
+//! - `shared-test`: a test in a file of helpers that two crates include, so it runs twice
+//!   ([`shared_test`]).
+//! - `plugin-time`: a test runs the events of a plug-in tool or an event handler in a crate that does not
+//!   turn on `vectorcraft-plugins/test-steady`, so a loaded machine can end them ([`plugin_time`]). A
+//!   change to the crate's manifest that takes the feature away counts for every hit in the crate.
+//!   A change to a parent module declaration counts if the file had no hit at the base.
+//!
+//! Two rules read code that ships, for results that are not exact or not complete:
+//! - `inexact-turn`: a rotation by an angle in degrees that is made from radians, which leaves a
+//!   quarter turn a little off ([`inexact_turn`]).
+//! - `silent-cut`: a reader of files that stops at a limit and does not say so ([`silent_cut`]).
 //!
 //! Two rules read code that ships, for work that grows with the square of what a file holds:
 //! - `name-scan-in-loop`: a loop that searches a list by name and adds to the same list
 //!   ([`name_scan`]).
 //! - `paired-search`: a loop that searches the rest of a text twice on each pass and uses the nearer
 //!   result ([`paired_search`]).
+//!
+//! One reads code that ships for a wrong answer:
+//! - `refused-boolean`: the area of a boolean operation that gives an empty path when it refuses its
+//!   input, so shapes too complex to combine count as shapes that do not overlap ([`refused_boolean`]).
+//!
+//! One more rule reads code that ships, for memory:
+//! - `copied-file`: all the bytes of a `&[u8]` parameter or of a `bytes` field, copied into a new `Arc`, a
+//!   dialog's file or, with `.into()`, another type that shares them ([`copied_file`]).
+//!
+//! One rule reads code that ships, for a panic that only a busy system shows:
+//! - `thread-spawn`: a thread started with `std::thread::spawn` or `Scope::spawn`, which panic when the
+//!   system can start no more threads ([`thread_spawn`]).
+//!
+//! `dropped-refusal` also reads code that ships: a click in the desktop app that drops the error of the
+//! command it runs, so nothing tells the user why no dialog opens ([`dropped_refusal`]).
+//!
+//! One rule reads all the code at every run, and fails on every hit:
+//! - `shared-method`: code that does by itself what a shared method does, from a table of the methods, the
+//!   calls that go around each one and the functions that keep such a call ([`shared_method`]).
+//!
+//! Each run also checks the file formats and the code that opens files as a whole, whatever changed: which
+//! of them read a user's file whole ([`whole_file`]).
 //!
 //! Test code is a test file (`tests.rs`, `tests_*.rs`, `*_tests.rs`, a file in a `tests` or
 //! `benches` folder, `crates/testkit`), an item under `#[cfg(test)]` or `#[cfg(all(test, …))]`,
@@ -253,7 +291,8 @@
 //!
 //! `// test-lint: allow <rule> <reason>` exempts the line it is on and the line below it; for the
 //! rules about a whole test it can be on any line from the line above the test attribute to the
-//! `fn` line. An allow without a reason exempts nothing.
+//! `fn` line, and for `copied-file` on any line from the line above the copy to the reported line. An
+//! allow without a reason exempts nothing.
 //!
 //! `cargo xtask test-lint` fails on a hit of any rule in the lines and tests changed since a base,
 //! except a `never-run` test that builds on macOS or Windows, which it lists without failing. The
@@ -261,7 +300,8 @@
 //! merge commit is checked out, and a shallow checkout fetches that parent); elsewhere the merge
 //! base of `HEAD` and `upstream/main` or `origin/main`. Uncommitted and untracked files count as
 //! changed. Hits on unchanged lines are counted but do not fail it, unless a changed line among
-//! the hit's gates leads to it. `--all` lists every hit in the workspace by crate and rule, and
+//! the hit's gates leads to it. Code that the change only moved ([`moved_code`]) fails it when the
+//! lint did not report the code at its old place. `--all` lists every hit in the workspace by crate and rule, and
 //! the hits do not make it fail.
 
 use std::cell::{OnceCell, RefCell};
@@ -278,6 +318,8 @@ mod color_presence;
 mod command_params;
 pub mod command_reads;
 mod command_specs;
+mod copied_file;
+mod copied_message;
 mod counted_rows;
 mod deep_stack;
 mod default_brush;
@@ -286,6 +328,7 @@ mod document_date;
 mod double_borrow;
 mod dropped_frame;
 mod dropped_parse;
+mod dropped_refusal;
 mod effect_params;
 mod empty_maximum;
 mod exact_rounding;
@@ -298,11 +341,14 @@ mod font_scan;
 mod font_skip;
 mod font_version;
 mod held_wait;
+pub mod icons;
+mod inexact_turn;
 mod last_by_name;
 mod link_time;
 mod loops;
 mod memo;
 mod message_borrow;
+mod moved_code;
 mod name_scan;
 mod name_scopes;
 mod os_paths;
@@ -310,25 +356,33 @@ mod paired_search;
 mod panel_dialog;
 mod parallel;
 mod path_word;
+mod plugin_time;
 mod private_guides;
 mod reach;
+mod refused_boolean;
 mod render_origin;
 mod section_name;
 mod session_fonts;
 mod set_compare;
+mod shared_method;
 mod shared_process;
 mod shared_state;
+mod shared_test;
+mod silent_cut;
 mod subset;
 mod tag_count;
 mod thread_limit;
+mod thread_spawn;
 mod timed_gate;
 mod unbounded_wait;
 mod unheld_answer;
 mod unknown_command;
 mod unpainted_bounds;
 mod unpainted_stroke;
+mod unseeded_random;
 mod unseen_move;
 mod value_skip;
+mod whole_file;
 mod written_id;
 
 /// Test files that read Rust source on purpose: they audit the source tree.
@@ -445,8 +499,18 @@ pub enum Rule {
     ThreadLimit,
     PrivateGuides,
     CountedRows,
+    CopiedMessage,
+    InexactTurn,
+    SilentCut,
+    SharedTest,
+    PluginTime,
     NameScanInLoop,
     PairedSearch,
+    RefusedBoolean,
+    UnseededRandom,
+    CopiedFile,
+    ThreadSpawn,
+    DroppedRefusal,
 }
 
 impl Rule {
@@ -519,8 +583,18 @@ impl Rule {
         Rule::ThreadLimit,
         Rule::PrivateGuides,
         Rule::CountedRows,
+        Rule::CopiedMessage,
+        Rule::InexactTurn,
+        Rule::SilentCut,
+        Rule::SharedTest,
+        Rule::PluginTime,
         Rule::NameScanInLoop,
         Rule::PairedSearch,
+        Rule::RefusedBoolean,
+        Rule::UnseededRandom,
+        Rule::CopiedFile,
+        Rule::ThreadSpawn,
+        Rule::DroppedRefusal,
     ];
 
     pub fn id(self) -> &'static str {
@@ -593,8 +667,18 @@ impl Rule {
             Rule::ThreadLimit => "thread-limit",
             Rule::PrivateGuides => "private-guides",
             Rule::CountedRows => "counted-rows",
+            Rule::CopiedMessage => "copied-message",
+            Rule::InexactTurn => "inexact-turn",
+            Rule::SilentCut => "silent-cut",
+            Rule::SharedTest => "shared-test",
+            Rule::PluginTime => "plugin-time",
             Rule::NameScanInLoop => "name-scan-in-loop",
             Rule::PairedSearch => "paired-search",
+            Rule::RefusedBoolean => "refused-boolean",
+            Rule::UnseededRandom => "unseeded-random",
+            Rule::CopiedFile => "copied-file",
+            Rule::ThreadSpawn => "thread-spawn",
+            Rule::DroppedRefusal => "dropped-refusal",
         }
     }
 
@@ -659,7 +743,7 @@ impl Rule {
                 "call `vectorcraft_text::FontDb::global().family_list()` before the app draws its first frame, or before frames without input in front of the first count: it waits until the installed fonts are read"
             }
             Rule::SharedState => {
-                "start the test with `if !in_own_process(\"path::of::the_test\") { return; }`, or hold a lock that every test reading the setting takes and restore the setting before it is released: `cargo test` runs the tests of a binary side by side in one process"
+                "start the test with `if !in_own_process(\"path::of::the_test\") { return; }`, or hold a lock that every test reading the setting takes and restore the setting before it is released: `cargo test` runs the tests of a binary side by side in one process. No lock holds back the tests that compare document revisions, so a change of the fonts or Language packs in an engine crate needs the process of its own"
             }
             Rule::RenderOrigin => {
                 "compare within one level where a pixel differs from its neighbors, or draw both views from one origin: coordinates round differently from another origin"
@@ -758,11 +842,41 @@ impl Rule {
             Rule::CountedRows => {
                 "let the compiler count the rows, with `; _]` in the type of a local or a slice (`const ROWS: &[Row] = &[…]`): two changes that each add a row merge into a list that does not compile"
             }
+            Rule::CopiedMessage => {
+                "compare with the constant: `w.contains(INKS_KEPT)`, with `pub(crate)` on it when the test is in another module, or `pub` when it is in `tests/`. When the result has only a part of the message, give that part a constant of its own. If the wording is what the test is about, say so in an allow comment"
+            }
+            Rule::InexactTurn => {
+                "use `craft_geom::rotate_deg(degrees)`, between two `Affine::translate` for a turn about a point: it is exact at a quarter turn, and gives the same transform as before at every other angle"
+            }
+            Rule::SilentCut => {
+                "add a warning, a note or an error where the rest is left out. If the function that calls this one gives it, or if nothing is lost, say so in an allow comment"
+            }
+            Rule::SharedTest => {
+                "move the test to the crate of its area (crates/engine-tests-* or crates/ui-egui-tests-*), beside the `include!` of this file, and leave only the helpers here"
+            }
+            Rule::PluginTime => {
+                "add `vectorcraft-plugins = { workspace = true, features = [\"test-steady\"] }` to `[dev-dependencies]` in the Cargo.toml of the crate: 200 ms can pass while the machine compiles or runs other tests"
+            }
             Rule::NameScanInLoop => {
                 "keep the names in a `HashSet` next to the list, or their places in a `HashMap`, filled before the loop: a file with many names makes the loop take the square of their number. If the list stays short, say what limits it in an allow comment"
             }
             Rule::PairedSearch => {
                 "search once for whichever comes first, with `rest.find(['{', ';'])` or a helper like `find_any` in crates/svg/src/import/scan.rs: a text that holds one of them many times makes each pass read all of the rest for the other"
+            }
+            Rule::UnseededRandom => {
+                "take the input from a `proptest!` whose config starts from `ProptestConfig::default()` or `with_cases(…)`, or write the seed in the test (`StdRng::seed_from_u64(7)`): new input on every run can fail a change that has nothing to do with the test"
+            }
+            Rule::RefusedBoolean => {
+                "use `try_boolean` (`try_boolean_n`) and `try_area`, and decide what their error means: a command that changes art stops with it, and a check that must not lose art takes the shapes to overlap"
+            }
+            Rule::CopiedFile => {
+                "take the file as an `&Arc<Vec<u8>>`, share it with `Arc::clone`, and let the callers pass the `Arc` they hold: a copy keeps a large file in memory twice. Store an `Arc<Vec<u8>>` in types that hold the bytes. If the bytes are few, or no caller holds an `Arc`, say so in an allow comment"
+            }
+            Rule::ThreadSpawn => {
+                "start the thread with `std::thread::Builder::new().spawn(…)`, or `.spawn_scoped(scope, …)` in a scope, and handle the error: do the work on this thread, or report that it cannot be done"
+            }
+            Rule::DroppedRefusal => {
+                "run the command with `crate::panels::run_or_report(app, id, params)`, or show the error with `if let Err(e) = … { app.status(e); }`: otherwise the click does nothing and nothing says why"
             }
         }
     }
@@ -786,7 +900,8 @@ pub struct Hit {
     /// brace, for a rule about a whole test or `all-unguarded`, through the second operand for
     /// `self-compare` and `mirror`, through the compared operand or condition for `exact-pixel`,
     /// through the variable's name for `env-gate-unset`, through the attribute's
-    /// `]` for `ignore-without-reason`, through the call's `)` for `reads-source`, else `line`. This span
+    /// `]` for `ignore-without-reason`, through the call's `)` for `reads-source`, from the `new`
+    /// or the start of the copy through its end or the `into` for `copied-file`, else `line`. This span
     /// controls changed-line detection; `all-unguarded` and `self-compare` exemptions still apply
     /// only near `line`.
     pub first: usize,
@@ -799,6 +914,9 @@ pub struct Hit {
     /// A `never-run` hit on a test that builds on macOS or Windows, which CI does not test on: it is
     /// listed without failing the check.
     pub report_only: bool,
+    /// For `copied-file` and `thread-spawn`, the byte offset of the hit on `line`, which tells two hits on
+    /// one line apart; 0 for the other rules.
+    pub column: usize,
 }
 
 impl Hit {
@@ -817,8 +935,9 @@ impl Hit {
 /// What the rules need beyond the file: asserting helper names by crate, the variables CI sets, the
 /// `cfg` predicates each file's module inherits from the `mod` declarations above it, by module the
 /// titles of the collapsible sections with whether each starts open, the parameters that commands and
-/// effects take with the functions of other files that run a command, and by crate the limits of a
-/// thread with the functions that work on another one.
+/// effects take with the functions of other files that run a command, by crate the limits of a thread
+/// with the functions that work on another one, by crate the messages that a constant holds, and the
+/// crates whose tests give plug-in events no more time than the app does.
 #[derive(Default)]
 pub struct Ctx {
     pub helpers: HashMap<String, HashSet<String>>,
@@ -827,6 +946,8 @@ pub struct Ctx {
     pub sections: HashMap<String, HashMap<String, Option<bool>>>,
     pub params: command_params::Known,
     pub threads: thread_limit::Threads,
+    pub messages: copied_message::Messages,
+    pub short_crates: HashSet<String>,
 }
 
 /// Whether a parent file's changed lines touch a `mod` declaration or `cfg` attribute that `gates`
@@ -853,39 +974,47 @@ fn route_gate_changed(
         || base_overrides.get(path).is_some_and(|routes| routes.iter().any(|(parent, _)| changed.contains_key(parent)))
 }
 
-/// The slow loops among `hits`, which no changed line of the file touches, that the lint did not
-/// report at the base: only test builds had the loop, in a module file or in an inline module, or an
-/// allow comment left it out. The file at `base` is read under `base_ctx`. A loop is known by the line
-/// of its hit, which the diff follows to the base, so a module that gets another name keeps its loops,
-/// and an equal loop elsewhere in the file does not stand in for one.
-fn newly_slow(root: &Path, base: &str, path: &str, hits: &[Hit], base_ctx: &Ctx) -> Result<Vec<Hit>, String> {
-    let slow = |h: &Hit| matches!(h.rule, Rule::NameScanInLoop | Rule::PairedSearch);
-    if !hits.iter().any(slow) {
-        return Ok(vec![]);
-    }
-    // With the blank lines at its start, which the lines of the diff count.
-    let Some(base_src) = read_git_blob_verbatim(root, base, path, MAX_FILE) else { return Ok(vec![]) };
-    let known: HashSet<(Rule, usize)> = lint_file(path, &base_src, base_ctx).iter().filter(|h| slow(h)).map(|h| (h.rule, h.line)).collect();
-    let diff = line_diff(root, base, &format!(":(literal){path}"))?;
-    let is_known = |h: &Hit| base_line(&diff, h.line).is_some_and(|line| known.contains(&(h.rule, line)));
-    Ok(hits.iter().filter(|h| slow(h) && !is_known(h)).cloned().collect())
+/// Whether `hit` is a slow loop, a copied file or a thread start, which also counts on an unchanged line
+/// when the lint did not report it at the base: only test builds had the code, in a module file or in an
+/// inline module, an allow comment left it out, a parameter that is copied had another type, or an
+/// import gave the name of the start to other code. The same holds for the hits of `refused-boolean`,
+/// which reads the code that ships too.
+fn counts_unchanged(hit: &Hit) -> bool {
+    matches!(hit.rule, Rule::NameScanInLoop | Rule::PairedSearch | Rule::RefusedBoolean | Rule::CopiedFile | Rule::ThreadSpawn)
 }
 
-/// The line of the old side that `line` of the new side is in `diff`, the [`line_diff`] of one file,
-/// or `None` for a line that the change adds.
-fn base_line(diff: &str, line: usize) -> Option<usize> {
-    let mut old = line;
-    for hunk in diff.lines().filter_map(|l| l.strip_prefix("@@ ")) {
-        let ((old_start, old_count), (start, count)) = (hunk_side(hunk, '-')?, hunk_range(hunk)?);
-        // The first line after the hunk: a side without lines names the line before it.
-        let (old_next, next) = (old_start + old_count.max(1), start + count.max(1));
-        if line >= next {
-            old = old_next + (line - next);
-        } else {
-            return (count == 0 || line < start).then_some(old);
-        }
-    }
-    Some(old)
+/// The place of a hit at the base.
+struct Origin {
+    path: String,
+    /// The first and last line that hold its code.
+    lines: moved_code::Range,
+    /// Whether the code is in another place now, where it can have another indentation.
+    moved: bool,
+}
+
+/// The hits that `paths` had at the base, read through `read` with all of their blank lines and under
+/// `ctx`. `None` for a file that the base does not have or that is larger than [`MAX_FILE`].
+fn base_hits(paths: BTreeSet<&str>, read: &dyn Fn(&str) -> Option<String>, ctx: &Ctx) -> HashMap<String, Option<Vec<Hit>>> {
+    let sources: Vec<(&str, Option<String>)> = paths.into_iter().map(|path| (path, read(path))).collect();
+    let hits = parallel::map(&sources, |(path, src)| src.as_ref().map(|src| lint_file(path, src, ctx)));
+    sources.iter().map(|(path, _)| (*path).to_owned()).zip(hits).collect()
+}
+
+/// Whether the lint reported `hit` at the base, where `origin` is its line and `base` holds the hits
+/// ([`base_hits`]). A hit is known by its line, so a module that gets another name keeps its hits, and
+/// equal code elsewhere does not stand in for it. On a line that did not move it is also known by its
+/// [`Hit::column`]. A hit that did not fail the check does not cover one that does.
+fn was_reported(hit: &Hit, origin: Option<&Origin>, base: &HashMap<String, Option<Vec<Hit>>>) -> bool {
+    let Some(Origin { path, lines: (first, last), moved }) = origin else { return false };
+    let Some(Some(hits)) = base.get(path) else { return true };
+    let lines = *first..=*last;
+    // The note names the parameter, of which one line can give several, or the bytes that are copied: a
+    // local can start to borrow another field.
+    let named = matches!(hit.rule, Rule::UnlistedParam | Rule::CopiedFile);
+    let same = |h: &Hit| h.rule == hit.rule && (*moved || h.column == hit.column) && (!named || h.note == hit.note);
+    // `plugin-time` gives one hit for all the places of a file, which its gates cover.
+    let is_there = |h: &Hit| lines.contains(&h.line) || (h.rule == Rule::PluginTime && h.gates.iter().any(|l| lines.contains(l)));
+    hits.iter().any(|h| same(h) && is_there(h) && (h.fails() || hit.report_only))
 }
 
 /// A source file read from the work tree, or `None` when it is missing or larger than [`MAX_FILE`].
@@ -908,24 +1037,77 @@ fn cached_read(read: impl Fn(&str) -> Option<String>) -> impl Fn(&str) -> Option
 
 pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     let opts = Options::parse(args)?;
-    let read_work = cached_read(|p| read_small(root, p));
     let repo = crate::repo_files(root)?;
     let ci_env = ci_env(root, &repo)?;
     let files: Vec<String> = repo.into_iter().filter(|p| is_scanned(p)).collect();
     if opts.all {
+        let read_work = cached_read(|p| read_small(root, p));
         let sources = read_all(root, &files)?;
         let overrides = with_root_routes(path_overrides(sources.iter().map(|(p, s)| (p.as_str(), s.as_str()))), &files);
         let module_cfgs = module_cfgs(&files, &read_work, &overrides);
         let params = command_params::Known::of(&sources, &sources, &|path| command_reads::source_of(&sources, path));
         let (sections, threads) = (section_name::titles(&sources), thread_limit::threads(&sources));
-        let ctx = Ctx { helpers: asserting_helpers(&sources), ci_env, module_cfgs, sections, params, threads };
+        let messages = copied_message::messages(&sources, &module_cfgs);
+        let short_crates = plugin_time::short_crates(&files.iter().map(|p| crate_of(p)).collect::<BTreeSet<_>>(), &read_work);
+        let ctx = Ctx { helpers: asserting_helpers(&sources), ci_env, module_cfgs, sections, params, threads, messages, short_crates };
         let hits: Vec<Hit> = parallel::map(&sources, |(p, s)| lint_file(p, s, &ctx)).into_iter().flatten().collect();
         print!("{}", report(&hits, sources.len()));
+        let repo = crate::repo_files(root)?;
+        for checked in [unseeded_random::check(root, &repo), whole_file::check(root, &repo)] {
+            if let Err(problems) = checked {
+                println!("{problems}");
+            }
+        }
+        if let Err(problems) = shared_method::check(root, &files) {
+            println!("{problems}");
+        }
         return Ok(());
     }
+    let repo = crate::repo_files(root)?;
+    unseeded_random::check(root, &repo)?;
+    whole_file::check(root, &repo)?;
+    let shared = shared_method::check(root, &files);
     let base = resolve_base(root, opts.base)?;
-    let changed = changed_lines(root, &base)?;
-    let changed: BTreeMap<String, Option<BTreeSet<usize>>> = changed.into_iter().filter(|(p, _)| is_scanned(p)).collect();
+    let found = hits_since(root, &base, &files, ci_env)?;
+    match (shared, finish(&found.counted, found.older, found.files, &base)) {
+        (Err(shared), Err(changed)) => Err(format!("{shared}\n{changed}")),
+        (shared, changed) => shared.and(changed),
+    }
+}
+
+/// What the lint finds in the changes since a base.
+struct Since {
+    /// The hits of the change, in the order of their files and lines.
+    counted: Vec<Hit>,
+    /// How many hits of the changed files the change did not bring in.
+    older: usize,
+    /// How many changed files the work tree has.
+    files: usize,
+}
+
+/// The hits in `root` that the change since `base` brings in. `files` are the scanned files of the
+/// work tree.
+fn hits_since(root: &Path, base: &str, files: &[String], ci_env: HashSet<String>) -> Result<Since, String> {
+    let read_work = cached_read(|p| read_small(root, p));
+    let diff = line_diff(root, base)?;
+    let hunks = moved_code::Hunks::by_file(&diff);
+    let base_sizes = base_blob_sizes(root, base);
+    let texts = base_sizes.as_ref().and_then(|sizes| {
+        let paths: Vec<&str> = hunks.keys().map(String::as_str).collect();
+        base_texts(root, base, &paths, sizes, MAX_FILE)
+    });
+    // With the blank lines at the start of a file, which the lines of the diff count.
+    let read_verbatim = cached_read(|p| match &texts {
+        Some(texts) if hunks.contains_key(p) && is_scanned(p) && !p.contains('\n') => texts.get(p).cloned(),
+        _ => read_git_blob_verbatim(root, base, p, MAX_FILE),
+    });
+    let mut changed = changed_in(root, &diff, &read_verbatim, &|_, _| false);
+    changed.extend(untracked(root)?.into_iter().map(|path| (path, None)));
+    changed.retain(|p, _| is_scanned(p));
+    let moves = moved_code::Moves::find(&changed, &hunks, &read_verbatim, &read_work);
+    // The changed lines without the code that moved, which counts when the lint did not report it at
+    // its old place, as do the lines next to a place that code has left.
+    let edited = changed_in(root, &diff, &read_verbatim, &|p, line| moves.is_gone(p, line));
     let crates: BTreeSet<String> = changed.keys().map(|p| crate_of(p)).chain([TESTKIT.to_owned()]).collect();
     let engine_tests = crates.iter().any(|c| c.starts_with(ENGINE_TEST_CRATES));
     let interface_tests = crates.iter().any(|c| c.starts_with(INTERFACE_TEST_CRATES));
@@ -934,20 +1116,23 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     let present: Vec<String> = changed.keys().filter(|p| root.join(p).is_file()).cloned().collect();
     // Files that load a module through `#[path]`, found with `git grep` (untracked files included)
     // instead of reading the tree, and the target roots beside a shared `tests/<dir>/mod.rs`.
-    let overrides = with_root_routes(discover_path_overrides(root, None, &read_work), &files);
-    let base_sizes = base_blob_sizes(root, &base);
-    let read_base = cached_read(|p| read_base_blob(root, &base, p, MAX_FILE, base_sizes.as_ref()));
+    let overrides = with_root_routes(discover_path_overrides(root, None, &read_work), files);
+    let read_base = cached_read(|p| read_base_blob(root, base, p, MAX_FILE, base_sizes.as_ref()));
     // The base's target roots come from the base tree: a root the change deleted still loaded the
     // shared module beside it.
     let base_overrides =
-        with_root_routes(discover_path_overrides(root, Some(&base), &read_base), &base_files(root, &base).unwrap_or_else(|| files.clone()));
-    // Files a changed file loads, directly or through other modules: a `cfg` added to their `mod`
-    // declaration can turn their tests off without a change to them.
+        with_root_routes(discover_path_overrides(root, Some(base), &read_base), &base_files(root, base).unwrap_or_else(|| files.to_vec()));
+    // Files a changed file loads, directly or through other modules: an edit to a `cfg` on their
+    // `mod` declaration can turn their tests on or off without a change to them.
     // Deleted files seed the walk too: a module they loaded at the base may have lost its only CI route.
     let seeds: Vec<String> = changed.keys().cloned().collect();
     let below: Vec<String> =
-        descendants(&seeds, &files, &overrides, &base_overrides, &read_work, &read_base).into_iter().filter(|p| !changed.contains_key(p)).collect();
-    let gated: Vec<String> = present.iter().chain(&below).cloned().collect();
+        descendants(&seeds, files, &overrides, &base_overrides, &read_work, &read_base).into_iter().filter(|p| !changed.contains_key(p)).collect();
+    // Crates whose manifest gives the plug-in events of their tests less time than at the base, and their
+    // files that did not change.
+    let shortened = plugin_time::shortened(root, base)?;
+    let less_time: Vec<String> = files.iter().filter(|p| shortened.contains(&crate_of(p)) && !changed.contains_key(*p)).cloned().collect();
+    let gated: Vec<String> = present.iter().chain(&below).chain(&less_time).cloned().collect();
     let gates = module_gates(&gated, &read_work, &overrides);
     let mut module_cfgs: HashMap<String, Vec<String>> = gates.iter().map(|(p, g)| (p.clone(), g.preds.clone())).collect();
     // A file that a crate target loaded at the base and no longer loads is compiled out: `any()`
@@ -964,12 +1149,23 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     let declaring: Vec<String> = files.iter().filter(|p| declares(p)).cloned().collect();
     let params = command_params::Known::of(&read_all(root, &declaring)?, &sources, &read_work);
     let (sections, threads) = (section_name::titles(&beside), thread_limit::threads(&beside));
-    let ctx = Ctx { helpers: asserting_helpers(&beside), ci_env, module_cfgs, sections, params, threads };
+    let messages = copied_message::messages(&beside, &self::module_cfgs(&copied_message::holders(&beside), &read_work, &overrides));
+    let short_crates = plugin_time::short_crates(&gated.iter().map(|p| crate_of(p)).collect::<BTreeSet<_>>(), &read_work);
+    let ctx = Ctx { helpers: asserting_helpers(&beside), ci_env, module_cfgs, sections, params, threads, messages, short_crates };
     // The gates the parent declarations gave at the base: a parent edit counts against a child's
-    // test when it becomes newly off or moves from report-only to failing.
-    let base_gates = module_gates(&gated, &read_base, &base_overrides);
+    // test when it becomes newly off, moves from report-only to failing, or gains a `plugin-time` hit.
+    // The files that code moved out of can be gone from the work tree.
+    let base_gated: BTreeSet<&String> = gated.iter().chain(moves.sources()).collect();
+    let base_crates: BTreeSet<String> = base_gated.iter().map(|p| crate_of(p)).collect();
+    let base_gates = module_gates(&base_gated.into_iter().cloned().collect::<Vec<_>>(), &read_base, &base_overrides);
     let base_cfgs = base_gates.iter().map(|(p, g)| (p.clone(), g.preds.clone())).collect();
-    let base_ctx = Ctx { helpers: ctx.helpers.clone(), ci_env: ctx.ci_env.clone(), module_cfgs: base_cfgs, ..Ctx::default() };
+    let base_ctx = Ctx {
+        helpers: ctx.helpers.clone(),
+        ci_env: ctx.ci_env.clone(),
+        module_cfgs: base_cfgs,
+        short_crates: plugin_time::short_crates(&base_crates, &read_base),
+        ..Ctx::default()
+    };
     // The base's `never-run` hits on the file as it was at the base (the current source when the
     // file is new or moved), computed once per file on its first parent-attributed hit.
     let base_off: RefCell<HashMap<String, (String, Vec<Hit>)>> = RefCell::new(HashMap::new());
@@ -982,32 +1178,103 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
         });
         !already_off(off, base_src, src, hit)
     };
+    // The rule reports one hit per file, so any hit under the base's gates makes it preexisting. An
+    // edit of the file's imports can make the first one.
+    let newly_short = |path: &str| read_base(path).is_none_or(|src| lint_file(path, &src, &base_ctx).iter().all(|h| h.rule != Rule::PluginTime));
+    let newly_fails = |path: &str, src: &str, hit: &Hit| match hit.rule {
+        Rule::NeverRun => newly_off(path, src, hit),
+        Rule::PluginTime => newly_short(path),
+        _ => false,
+    };
+    let has_less_time = |hit: &Hit| hit.rule == Rule::PluginTime && shortened.contains(&crate_of(&hit.path));
     let route_changed = |path: &str| {
         route_gate_changed(path, gates.get(path), base_gates.get(path), &base_overrides, &changed)
             || lost.get(path).is_some_and(|parents| parents.iter().any(|p| changed.contains_key(p)))
     };
+    // Where the code of a hit was at the base, or `None` for code that the change adds.
+    let origin = |hit: &Hit| -> Option<Origin> {
+        if let Some((path, lines)) = moves.origin(&hit.path, hit.line) {
+            return Some(Origin { path: path.to_owned(), lines, moved: true });
+        }
+        let line = match (changed.get(&hit.path), hunks.get(&hit.path)) {
+            (Some(None), _) => return None,
+            (_, Some(hunks)) => hunks.base_line(hit.line)?,
+            _ => hit.line,
+        };
+        Some(Origin { path: hit.path.clone(), lines: (line, line), moved: false })
+    };
     let (mut counted, mut older) = (vec![], 0usize);
+    // The hits that count unless the lint reported them at the base.
+    let mut asked: Vec<(Option<Origin>, Hit)> = vec![];
     let hits = parallel::map(&sources, |(path, src)| lint_file(path, src, &ctx));
     for ((path, src), hits) in sources.into_iter().zip(hits) {
         let parent_changed = route_changed(&path);
         let lines = changed.get(&path).and_then(Option::as_ref);
-        let untouched: Vec<Hit> = hits.iter().filter(|h| !touches(h, lines)).cloned().collect();
-        let slow = newly_slow(root, &base, &path, &untouched, &base_ctx)?;
+        let edited = moves.edited(&path, edited.get(&path).and_then(Option::as_ref), src.split('\n').count());
         for hit in hits {
-            if touches(&hit, lines) || (hit.rule == Rule::NeverRun && parent_changed && newly_off(&path, &src, &hit)) || slow.contains(&hit) {
+            if touches(&hit, edited.as_ref()) {
+                counted.push(hit);
+            } else if touches(&hit, lines) || counts_unchanged(&hit) {
+                asked.push((origin(&hit), hit));
+            } else if has_less_time(&hit) || ((parent_changed || hit.rule == Rule::PluginTime) && newly_fails(&path, &src, &hit)) {
                 counted.push(hit);
             } else {
                 older += 1;
             }
         }
     }
+    let in_changed = asked.len();
     for path in below.iter().filter(|p| route_changed(p)) {
         let Some(src) = read_work(path) else { continue };
-        let hits = lint_file(path, &src, &ctx);
-        counted.extend(hits.iter().filter(|h| h.rule == Rule::NeverRun && newly_off(path, &src, h)).cloned());
-        counted.extend(newly_slow(root, &base, path, &hits, &base_ctx)?);
+        for hit in lint_file(path, &src, &ctx) {
+            if counts_unchanged(&hit) {
+                asked.push((origin(&hit), hit));
+            } else if !has_less_time(&hit) && newly_fails(path, &src, &hit) {
+                counted.push(hit);
+            }
+        }
     }
-    finish(&counted, older, present.len(), &base)
+    for path in &less_time {
+        let Some(src) = read_work(path).filter(|src| plugin_time::concerns(src.as_bytes())) else { continue };
+        counted.extend(lint_file(path, &src, &ctx).into_iter().filter(|h| h.rule == Rule::PluginTime));
+    }
+    // The other rules also read what the files beside a test declare, and `unlisted-param` what the
+    // commands and the effects took.
+    let old_text = |path: &str| if changed.contains_key(path) { read_verbatim(path) } else { read_work(path) };
+    let with_texts =
+        |paths: BTreeSet<&String>| -> Vec<(String, String)> { paths.into_iter().filter_map(|path| Some((path.clone(), old_text(path)?))).collect() };
+    let params = if asked.iter().any(|(_, hit)| hit.rule == Rule::UnlistedParam) {
+        let gone = changed.keys().filter(|p| command_specs::declares(p) || effect_params::declares(p));
+        let asking = asked.iter().filter_map(|(origin, _)| Some(&origin.as_ref()?.path)).collect();
+        command_params::Known::of(&with_texts(declaring.iter().chain(gone).collect()), &with_texts(asking), &old_text)
+    } else {
+        command_params::Known::default()
+    };
+    let base_ctx = if asked.iter().all(|(_, hit)| counts_unchanged(hit) || hit.rule == Rule::NeverRun) {
+        base_ctx
+    } else {
+        // Only the crates that a hit was in, the test kit and the helpers that every engine test can call.
+        let crates: BTreeSet<String> =
+            asked.iter().filter_map(|(origin, _)| Some(crate_of(&origin.as_ref()?.path))).chain([TESTKIT.to_owned()]).collect();
+        let is_read = |path: &str| crates.contains(&crate_of(path)) || is_engine_test_helper(path);
+        let kept = beside.into_iter().filter(|(path, _)| is_read(path) && !changed.contains_key(path));
+        let before = changed.keys().filter(|path| is_read(path)).filter_map(|path| Some((path.clone(), read_verbatim(path)?)));
+        let beside: Vec<(String, String)> = kept.chain(before).collect();
+        let (sections, threads) = (section_name::titles(&beside), thread_limit::threads(&beside));
+        let messages = copied_message::messages(&beside, &self::module_cfgs(&copied_message::holders(&beside), &read_base, &base_overrides));
+        Ctx { helpers: asserting_helpers(&beside), sections, params, threads, messages, ..base_ctx }
+    };
+    let paths = asked.iter().filter_map(|(origin, _)| Some(origin.as_ref()?.path.as_str())).collect();
+    let base_hits = base_hits(paths, &read_verbatim, &base_ctx);
+    for (n, (origin, hit)) in asked.into_iter().enumerate() {
+        if !was_reported(&hit, origin.as_ref(), &base_hits) {
+            counted.push(hit);
+        } else if n < in_changed {
+            older += 1;
+        }
+    }
+    counted.sort();
+    Ok(Since { counted, older, files: present.len() })
 }
 
 /// Whether `base`, the hits of `base_src` under the base's gates, has a `never-run` hit for the test
@@ -1198,7 +1465,7 @@ impl Options {
 }
 
 fn finish(counted: &[Hit], older: usize, files: usize, base: &str) -> Result<(), String> {
-    let older = if older == 0 { String::new() } else { format!("; {older} hit(s) on unchanged lines of those files are not counted") };
+    let older = if older == 0 { String::new() } else { format!("; {older} hit(s) on unchanged or moved lines of those files are not counted") };
     let (failing, reported): (Vec<&Hit>, Vec<&Hit>) = counted.iter().partition(|h| h.fails());
     if !reported.is_empty() {
         println!(
@@ -1325,11 +1592,45 @@ fn base_blob_sizes(root: &Path, rev: &str) -> Option<HashMap<String, u64>> {
     let list = git(root, &["ls-tree", "-r", "-z", "--name-only", rev, "--", "crates", "apps", "xtask"]).ok()?;
     // Each batch request is one line; paths with newlines use read_git_blob instead.
     let paths: Vec<&str> = list.split('\0').filter(|path| is_scanned(path) && !path.contains('\n')).collect();
+    let output = cat_file(root, "--batch-check=%(objectsize)", rev, &paths)?;
+    let output = String::from_utf8_lossy(&output);
+    let mut lines = output.lines();
+    let mut sizes = HashMap::new();
+    for path in paths {
+        let size = lines.next()?;
+        if !size.ends_with("missing") {
+            sizes.insert(path.to_owned(), size.parse().ok()?);
+        }
+    }
+    Some(sizes)
+}
+
+/// The text of each of `paths` in the tree at `rev`, with all of its blank lines, read by one Git
+/// command. A file that is missing there, or that `sizes` ([`base_blob_sizes`]) leaves out or gives
+/// more than `limit` bytes, is left out. `None` when Git fails.
+fn base_texts(root: &Path, rev: &str, paths: &[&str], sizes: &HashMap<String, u64>, limit: u64) -> Option<HashMap<String, String>> {
+    let paths: Vec<&str> = paths.iter().copied().filter(|p| sizes.get(*p).is_some_and(|&size| size <= limit)).collect();
+    let output = cat_file(root, "--batch=%(objectsize)", rev, &paths)?;
+    let (mut rest, mut texts) = (output.as_slice(), HashMap::new());
+    for path in paths {
+        // The size on a line of its own, then the text and a line break.
+        let line = find(rest, b"\n", 0)?;
+        let size: usize = std::str::from_utf8(&rest[..line]).ok()?.parse().ok()?;
+        let text = rest.get(line + 1..line + 1 + size)?;
+        texts.insert(path.to_owned(), String::from_utf8_lossy(text).into_owned());
+        rest = rest.get(line + 2 + size..)?;
+    }
+    Some(texts)
+}
+
+/// What `git cat-file` with the option `batch` prints for `paths` in the tree at `rev`, or `None`
+/// when it fails. Each request is one line, so no path can hold a line break.
+fn cat_file(root: &Path, batch: &str, rev: &str, paths: &[&str]) -> Option<Vec<u8>> {
     let input: String = paths.iter().map(|path| format!("{rev}:{path}\n")).collect();
     let mut child = Command::new("git")
         .current_dir(root)
         .arg("cat-file")
-        .arg("--batch-check=%(objectsize)")
+        .arg(batch)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1349,19 +1650,7 @@ fn base_blob_sizes(root: &Path, rev: &str) -> Option<HashMap<String, u64>> {
         writer.join().ok()?.ok()?;
         output
     })?;
-    if !output.status.success() {
-        return None;
-    }
-    let output = String::from_utf8_lossy(&output.stdout);
-    let mut lines = output.lines();
-    let mut sizes = HashMap::new();
-    for path in paths {
-        let size = lines.next()?;
-        if !size.ends_with("missing") {
-            sizes.insert(path.to_owned(), size.parse().ok()?);
-        }
-    }
-    Some(sizes)
+    output.status.success().then_some(output.stdout)
 }
 
 fn resolve_base(root: &Path, explicit: Option<String>) -> Result<String, String> {
@@ -1386,9 +1675,8 @@ fn resolve_base(root: &Path, explicit: Option<String>) -> Result<String, String>
     Err("test-lint: no upstream/main or origin/main to compare with; pass --base <rev> or set TEST_LINT_BASE".into())
 }
 
-/// The patch from `base` to the work tree of the files that `files`, a Git pathspec, names, without
-/// lines around the changed ones.
-fn line_diff(root: &Path, base: &str, files: &str) -> Result<String, String> {
+/// The patch from `base` to the work tree of the Rust files, without lines around the changed ones.
+fn line_diff(root: &Path, base: &str) -> Result<String, String> {
     git(
         root,
         &[
@@ -1408,7 +1696,7 @@ fn line_diff(root: &Path, base: &str, files: &str) -> Result<String, String> {
             "--dst-prefix=b/",
             base,
             "--",
-            files,
+            "*.rs",
         ],
     )
 }
@@ -1416,15 +1704,33 @@ fn line_diff(root: &Path, base: &str, files: &str) -> Result<String, String> {
 /// The changed files since `base` with their changed lines (new numbering); `None` for a file that
 /// is new or untracked. A pure deletion marks the lines before and after it, or line 1 at the top
 /// of the file.
+#[cfg(test)]
 fn changed_lines(root: &Path, base: &str) -> Result<BTreeMap<String, Option<BTreeSet<usize>>>, String> {
-    let diff = line_diff(root, base, "*.rs")?;
+    let mut changed = changed_in(root, &line_diff(root, base)?, &|p| read_git_blob_verbatim(root, base, p, MAX_FILE), &|_, _| false);
+    changed.extend(untracked(root)?.into_iter().map(|path| (path, None)));
+    Ok(changed)
+}
+
+/// The Rust files that Git does not track and does not ignore.
+fn untracked(root: &Path) -> Result<Vec<String>, String> {
+    let list = git(root, &["ls-files", "-z", "--others", "--exclude-standard", "--", "*.rs"])?;
+    Ok(list.split('\0').filter(|p| !p.is_empty()).map(str::to_owned).collect())
+}
+
+/// The files and lines that `diff`, a [`line_diff`], changes ([`parse_diff_with`]). `read_base` gives
+/// a file of the base with all of its blank lines.
+fn changed_in(
+    root: &Path,
+    diff: &str,
+    read_base: &dyn Fn(&str) -> Option<String>,
+    has_moved: &dyn Fn(&str, usize) -> bool,
+) -> BTreeMap<String, Option<BTreeSet<usize>>> {
     // A base line inside a literal or a test can affect a finding even when it looks inert.
     // A file that cannot be read counts as all such lines.
     let test_lines: RefCell<HashMap<String, Option<BTreeSet<usize>>>> = RefCell::default();
     let can_change_test = |path: &str, line: usize| {
         let mut cache = test_lines.borrow_mut();
-        let lines =
-            cache.entry(path.to_owned()).or_insert_with(|| read_git_blob_verbatim(root, base, path, MAX_FILE).map(|src| lines_affecting_tests(&src)));
+        let lines = cache.entry(path.to_owned()).or_insert_with(|| read_base(path).map(|src| lines_affecting_tests(&src)));
         lines.as_ref().is_none_or(|l| l.contains(&line))
     };
     // The work tree is the new side of the diff. A file that cannot be read adds no blank lines.
@@ -1434,17 +1740,23 @@ fn changed_lines(root: &Path, base: &str) -> Result<BTreeMap<String, Option<BTre
         let src = cache.entry(path.to_owned()).or_insert_with(|| read_small(root, path));
         src.as_deref().map_or(line, |s| next_code_line(s, line))
     };
-    let mut out = parse_diff_in(&diff, &can_change_test, &code_after);
-    for path in git(root, &["ls-files", "-z", "--others", "--exclude-standard", "--", "*.rs"])?.split('\0').filter(|p| !p.is_empty()) {
-        out.insert(path.to_owned(), None);
-    }
-    Ok(out)
+    parse_diff_with(diff, &can_change_test, &code_after, has_moved)
 }
 
 /// [`parse_diff_in`] for a diff whose new side has no blank line after a deletion.
 #[cfg(test)]
 fn parse_diff(diff: &str, can_change_test: &dyn Fn(&str, usize) -> bool) -> BTreeMap<String, Option<BTreeSet<usize>>> {
     parse_diff_in(diff, can_change_test, &|_, line| line)
+}
+
+/// [`parse_diff_with`] for a diff that moves no code.
+#[cfg(test)]
+fn parse_diff_in(
+    diff: &str,
+    can_change_test: &dyn Fn(&str, usize) -> bool,
+    code_after: &dyn Fn(&str, usize) -> usize,
+) -> BTreeMap<String, Option<BTreeSet<usize>>> {
+    parse_diff_with(diff, can_change_test, code_after, &|_, _| false)
 }
 
 /// The first line of `src`, from 1-based `line` on, that holds code outside comments, or `line`
@@ -1461,10 +1773,13 @@ fn next_code_line(src: &str, line: usize) -> usize {
 /// changed lines also run from the line after the hunk's new lines up to `code_after(path, line)`,
 /// the next new-side line with code, so a `return` that a removed skip comment explained counts
 /// as changed.
-fn parse_diff_in(
+///
+/// A removed line that `has_moved(path, old line)` finds in the work tree does not count as removed.
+fn parse_diff_with(
     diff: &str,
     can_change_test: &dyn Fn(&str, usize) -> bool,
     code_after: &dyn Fn(&str, usize) -> usize,
+    has_moved: &dyn Fn(&str, usize) -> bool,
 ) -> BTreeMap<String, Option<BTreeSet<usize>>> {
     let mut out: BTreeMap<String, Option<BTreeSet<usize>>> = BTreeMap::new();
     let mut current: Option<String> = None;
@@ -1493,6 +1808,10 @@ fn parse_diff_in(
     for line in diff.lines() {
         if let (Some((_, _, significant, inert, old_line)), false, Some(path)) = (deletion.as_mut(), header, current.as_deref()) {
             if let Some(deleted) = line.strip_prefix('-') {
+                if has_moved(path, *old_line) {
+                    *old_line += 1;
+                    continue;
+                }
                 let blank_or_comment = inert_deleted_line(deleted);
                 *inert &= blank_or_comment;
                 *significant |= !blank_or_comment || can_change_test(path, *old_line);
@@ -2636,6 +2955,11 @@ impl Lines {
     fn of(&self, pos: usize) -> usize {
         self.0.partition_point(|&s| s <= pos)
     }
+
+    /// The byte offset of `pos` on its line.
+    fn column(&self, pos: usize) -> usize {
+        pos - self.0[self.of(pos) - 1]
+    }
 }
 
 // ---- Tests and calls ----
@@ -3241,7 +3565,8 @@ impl<'a> File<'a> {
 
     fn hit(&self, at: usize, rule: Rule, test: &str, note: String) -> Hit {
         let line = self.lines.of(at);
-        Hit { path: self.path.to_owned(), line, rule, test: test.to_owned(), note, first: line, last: line, gates: vec![], report_only: false }
+        let (path, test) = (self.path.to_owned(), test.to_owned());
+        Hit { path, line, rule, test, note, first: line, last: line, gates: vec![], report_only: false, column: 0 }
     }
 
     fn test_at(&self, pos: usize) -> &str {
@@ -3271,6 +3596,7 @@ impl<'a> File<'a> {
 /// Every hit in one file, exemptions applied.
 pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     let file = File::new(path, src);
+    let allows = allows(src, &file.m);
     let mut hits: Vec<Hit> = file.tests.iter().flat_map(|t| test_hits(&file, t, ctx)).collect();
     hits.extend(ignore_hits(&file));
     hits.extend(sleep_hits(&file));
@@ -3289,7 +3615,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(document_date::hits(&file));
     hits.extend(export_date::hits(&file));
     hits.extend(font_scan::hits(&file));
-    hits.extend(shared_state::hits(&file));
+    hits.extend(shared_state::hits(&file, &allows));
     hits.extend(render_origin::hits(&file));
     hits.extend(value_skip::hits(&file));
     hits.extend(fitted_bounds::hits(&file));
@@ -3324,12 +3650,21 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(thread_limit::hits(&file, &ctx.threads));
     hits.extend(private_guides::hits(&file));
     hits.extend(counted_rows::hits(&file, inherited_cfgs));
+    hits.extend(copied_message::hits(&file, inherited_cfgs, &ctx.messages));
+    hits.extend(inexact_turn::hits(&file, inherited_cfgs));
+    hits.extend(silent_cut::hits(&file, inherited_cfgs));
+    hits.extend(shared_test::hits(&file));
+    hits.extend(plugin_time::hits(&file, inherited_cfgs, &ctx.short_crates));
     hits.extend(name_scan::hits(&file, inherited_cfgs));
     hits.extend(paired_search::hits(&file, inherited_cfgs));
-    let allows = allows(src, &file.m);
+    hits.extend(refused_boolean::hits(&file, inherited_cfgs));
+    hits.extend(unseeded_random::hits(&file, inherited_cfgs));
+    hits.extend(copied_file::hits(&file, inherited_cfgs));
+    hits.extend(thread_spawn::hits(&file, inherited_cfgs));
+    hits.extend(dropped_refusal::hits(&file, inherited_cfgs));
     hits.retain(|h| {
         let first = if h.rule == Rule::AllUnguarded { h.line } else { h.first };
-        !allows.iter().any(|&(line, rule)| rule == h.rule && line + 1 >= first && line <= h.line)
+        !is_allowed(&allows, h.rule, first, h.line)
     });
     hits.sort();
     hits
@@ -3458,6 +3793,11 @@ fn allows(src: &str, m: &[u8]) -> Vec<(usize, Rule)> {
             words.next().map(|_| (lines.of(p), rule))
         })
         .collect()
+}
+
+/// Whether a comment of [`allows`] exempts a hit of `rule` on the lines `first..=last`.
+fn is_allowed(allows: &[(usize, Rule)], rule: Rule, first: usize, last: usize) -> bool {
+    allows.iter().any(|&(line, allowed)| allowed == rule && line + 1 >= first && line <= last)
 }
 
 /// What the rules read of one test.
@@ -5151,6 +5491,8 @@ fn closure_param_patterns(params: &str) -> Vec<&str> {
     for (i, &c) in b.iter().enumerate() {
         match c {
             b'(' | b'[' | b'{' | b'<' => depth += 1,
+            // The `>` of a `->` closes nothing.
+            b'>' if i > 0 && b[i - 1] == b'-' => {}
             b')' | b']' | b'}' | b'>' => depth = depth.saturating_sub(1),
             b':' if depth == 0 && !typed && b.get(i + 1) != Some(&b':') && (i == 0 || b[i - 1] != b':') => {
                 out.push(&params[start..i]);
@@ -15295,6 +15637,11 @@ fn cfg_value_in_build(p: &str, t: &Target, test: bool) -> Option<bool> {
     cfg_expr_value(p, &|atom| if atom == "test" { Some(test) } else { target_cfg_value(atom, t) })
 }
 
+/// Whether a `cfg` predicate could hold in a test build.
+fn can_run_in_tests(pred: &str) -> bool {
+    cfg_expr_value(pred, &|atom| (atom == "test").then_some(true)) != Some(false)
+}
+
 /// Evaluate boolean combinations without guessing the values of unknown atoms.
 fn cfg_expr_value<'a>(p: &'a str, atom: &dyn Fn(&'a str) -> Option<bool>) -> Option<bool> {
     for (head, all) in [("all(", true), ("any(", false)] {
@@ -16453,6 +16800,20 @@ mod tests {
         fn deref(&self) -> &Path {
             self.0.path()
         }
+    }
+
+    /// The hits of `hits` that also count on an unchanged line of `path`, and that the lint did not report
+    /// in the tree `base` under `base_ctx`.
+    fn newly_shipped(repo: &Path, base: &str, path: &str, hits: &[Hit], base_ctx: &Ctx) -> Vec<Hit> {
+        let hunks = moved_code::Hunks::by_file(&line_diff(repo, base).unwrap());
+        let read = |p: &str| read_git_blob_verbatim(repo, base, p, MAX_FILE);
+        let known = base_hits([path].into(), &read, base_ctx);
+        let is_new = |h: &&Hit| {
+            let line = hunks.get(path).map_or(Some(h.line), |hunks| hunks.base_line(h.line));
+            let origin = line.map(|line| Origin { path: path.to_owned(), lines: (line, line), moved: false });
+            counts_unchanged(h) && !was_reported(h, origin.as_ref(), &known)
+        };
+        hits.iter().filter(is_new).cloned().collect()
     }
 
     #[test]
@@ -21159,13 +21520,15 @@ mod tests {
     #[test]
     fn a_line_is_followed_to_the_base_through_the_hunks_before_it() {
         // Two lines added after line 3, line 10 replaced, two lines deleted from line 20 on.
-        let diff = "--- a/a.rs\n+++ b/a.rs\n@@ -3,0 +4,2 @@ fn f() {\n+a\n+b\n@@ -10 +12 @@\n-c\n+d\n@@ -20,2 +21,0 @@\n-e\n-f\n";
+        let header = "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n";
+        let hunks = |text: &str| moved_code::Hunks::by_file(&format!("{header}{text}")).remove("a.rs").unwrap_or_default();
+        let diff = hunks("@@ -3,0 +4,2 @@ fn f() {\n+a\n+b\n@@ -10 +12 @@\n-c\n+d\n@@ -20,2 +21,0 @@\n-e\n-f\n");
         let lines = [(3, Some(3)), (4, None), (5, None), (6, Some(4)), (11, Some(9)), (12, None), (13, Some(11)), (21, Some(19)), (22, Some(22))];
         for (line, base) in lines {
-            assert_eq!(base_line(diff, line), base, "line {line}");
+            assert_eq!(diff.base_line(line), base, "line {line}");
         }
-        assert_eq!(base_line("@@ -1,2 +0,0 @@\n-a\n-b\n", 1), Some(3), "the first lines are deleted");
-        assert_eq!(base_line("", 7), Some(7), "a file without a change");
+        assert_eq!(hunks("@@ -1,2 +0,0 @@\n-a\n-b\n").base_line(1), Some(3), "the first lines are deleted");
+        assert_eq!(hunks("").base_line(7), Some(7), "a file without a change");
     }
 
     #[test]
@@ -22138,6 +22501,52 @@ mod tests {
     }
 
     #[test]
+    fn a_thread_start_counts_when_its_import_or_cfg_changes() {
+        let path = "crates/x/src/load.rs";
+        let repo = TempRepo::new("thread-start");
+        std::fs::create_dir_all(repo.join("crates/x/src")).unwrap();
+        git(&repo, &["init", "--quiet"]).unwrap();
+        let src = "use std::thread::spawn;\n\nfn f() {\n    spawn(read);\n}\n";
+        for (base, lines) in [
+            (src.replace("std::thread", "pool"), vec![4]),
+            (src.replace("\n\n", "\n#[cfg(test)]\n"), vec![4]),
+            // It panicked at the base too.
+            (src.replace("use std", "pub use std"), vec![]),
+        ] {
+            std::fs::write(repo.join(path), &base).unwrap();
+            git(&repo, &["add", "-A"]).unwrap();
+            let tree = git(&repo, &["write-tree"]).unwrap();
+            std::fs::write(repo.join(path), src).unwrap();
+            let hits = lint_file(path, src, &ctx());
+            assert_eq!(hits.iter().map(|h| (h.line, h.rule)).collect::<Vec<_>>(), [(4, Rule::ThreadSpawn)]);
+            let shipped = newly_shipped(&repo, &tree, path, &hits, &ctx());
+            assert_eq!(shipped.iter().map(|h| h.line).collect::<Vec<_>>(), lines, "{base}");
+        }
+        // Line 5 starts two threads.
+        let two = "use std::thread::spawn as launch;\nuse std::thread::Scope;\n\nfn f(s: &Scope<'_, '_>) {\n    std::thread::spawn(read); launch(read);\n}\n";
+        let mixed = two.replace("launch(read)", "s.spawn(read)").replace("std::thread::spawn(read)", "launch(read)");
+        let other_spawn = |text: &str| text.replace("use std::thread::spawn", "use pool::spawn");
+        let second = "use pool::spawn as start;\nuse std::thread::spawn as launch;\n\nfn f() {\n    start(read); launch(read);\n}\n";
+        let first = "use std::thread::spawn as start;\nuse pool::spawn as launch;\n\nfn f() {\n    start(read); launch(read);\n}\n";
+        for (src, base, count, case) in [
+            (second.to_owned(), first.to_owned(), 1, "the imports of the two calls changed places"),
+            (two.to_owned(), two.to_owned(), 0, "both starts were there"),
+            (two.to_owned(), other_spawn(two), 1, "one import named other code"),
+            (two.to_owned(), two.replace("\n\n", "\n#[cfg(test)]\n"), 2, "only test builds had them"),
+            (other_spawn(&mixed), mixed.replace("use std::thread::Scope", "use pool::Scope"), 1, "the line had only the other start"),
+        ] {
+            std::fs::write(repo.join(path), base).unwrap();
+            git(&repo, &["add", "-A"]).unwrap();
+            let tree = git(&repo, &["write-tree"]).unwrap();
+            std::fs::write(repo.join(path), &src).unwrap();
+            let hits = lint_file(path, &src, &ctx());
+            let shipped = newly_shipped(&repo, &tree, path, &hits, &ctx());
+            assert_eq!(shipped.len(), count, "{case}");
+            assert_eq!(hits.iter().filter(|h| shipped.contains(h)).count(), count, "{case}: counted once each");
+        }
+    }
+
+    #[test]
     fn a_slow_loop_counts_when_its_module_stops_being_test_code() {
         let child = "crates/x/src/child.rs";
         let src = "fn read(mut s: &str) {\n    while s.find('a') < s.find('b') {\n        s = &s[1..];\n    }\n}\n";
@@ -22159,7 +22568,7 @@ mod tests {
             let tree = git(&repo, &["write-tree"]).unwrap();
             std::fs::write(repo.join(child), src).unwrap();
             let hits = lint_file(child, src, &Ctx { module_cfgs: cfgs("mod child;\n"), ..ctx() });
-            let slow = newly_slow(&repo, &tree, child, &hits, &Ctx { module_cfgs: cfgs(lib), ..ctx() }).unwrap();
+            let slow = newly_shipped(&repo, &tree, child, &hits, &Ctx { module_cfgs: cfgs(lib), ..ctx() });
             slow.iter().map(|h| h.line).collect::<Vec<_>>()
         };
         for (lib, base, lines, case) in [
@@ -22201,6 +22610,82 @@ mod tests {
         let allowed = src.replace("    while", "    // test-lint: allow paired-search a line has at most 80 characters\n    while");
         assert_ne!(src, allowed);
         assert_eq!(counted(src, "mod child;\n", Some(&allowed)), [2], "the change takes the allow comment away");
+        let refused = "fn reaches(a: &PathData, b: &PathData) -> bool {\n    area(&boolean(a, RULE, b, RULE, Intersect), RULE) > 0.0\n}\n";
+        assert_eq!(counted(refused, "#[cfg(test)]\nmod child;\n", Some(refused)), [2], "the area of a refused boolean");
+        assert_eq!(counted(refused, "mod child;\n", Some(refused)), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn an_unchanged_copy_of_a_file_counts_when_the_change_makes_it_one() {
+        let path = "crates/x/src/open.rs";
+        let src = "fn keep(bytes: &[u8]) -> Arc<Vec<u8>> {\n    Arc::new(bytes.to_vec())\n}\n";
+        let hits = lint_file(path, src, &ctx());
+        assert_eq!(hits.iter().map(|h| (h.rule, h.line)).collect::<Vec<_>>(), [(Rule::CopiedFile, 2)]);
+        let repo = TempRepo::new("copied-file");
+        std::fs::create_dir_all(repo.join("crates/x/src")).unwrap();
+        git(&repo, &["init", "--quiet"]).unwrap();
+        for (base, lines, case) in [
+            (src.to_owned(), vec![], "the copy was there"),
+            (format!("// Keep the file.\n{src}"), vec![], "the line of the copy moved"),
+            (src.replace("&[u8]", "&Page"), vec![2], "the parameter had another type"),
+            (format!("#![cfg(test)]\n{src}"), vec![2], "only test builds had it"),
+        ] {
+            std::fs::write(repo.join(path), base).unwrap();
+            git(&repo, &["add", "-A"]).unwrap();
+            let tree = git(&repo, &["write-tree"]).unwrap();
+            std::fs::write(repo.join(path), src).unwrap();
+            let new = newly_shipped(&repo, &tree, path, &hits, &ctx());
+            assert_eq!(new.iter().map(|h| h.line).collect::<Vec<_>>(), lines, "{case}");
+        }
+        // The line copies two files, and the copy of `a` was there.
+        let two = "fn keep(a: &[u8], b: &[u8]) {\n    keep_both(Arc::new(a.to_vec()), Arc::new(b.to_vec()));\n}\n";
+        let hits = lint_file(path, two, &ctx());
+        assert_eq!(hits.iter().map(|h| (h.rule, h.line)).collect::<Vec<_>>(), [(Rule::CopiedFile, 2), (Rule::CopiedFile, 2)]);
+        std::fs::write(repo.join(path), two.replace("b: &[u8]", "b: &[u16]")).unwrap();
+        git(&repo, &["add", "-A"]).unwrap();
+        let tree = git(&repo, &["write-tree"]).unwrap();
+        std::fs::write(repo.join(path), two).unwrap();
+        let new = newly_shipped(&repo, &tree, path, &hits, &ctx());
+        let notes: Vec<_> = new.iter().map(|h| h.note.as_str()).collect();
+        assert_eq!(notes, ["`Arc::new` gets a copy of all of `b`, which the caller still holds"]);
+        // Line 4 copies two parameters with one name: that of the closure on line 3 and that of the function.
+        let same = "fn keep(bytes: &[u8]) {\n    let own = |\n        bytes: &[u8]\n    | Arc::new(bytes.to_vec()); keep_both(own, Arc::new(bytes.to_vec()));\n}\n";
+        let hits = lint_file(path, same, &ctx());
+        assert_eq!(hits.iter().map(|h| (h.rule, h.line)).collect::<Vec<_>>(), [(Rule::CopiedFile, 4), (Rule::CopiedFile, 4)]);
+        for (base, count, case) in [
+            (same.to_owned(), 0, "both copies were there"),
+            (same.replace("        bytes: &[u8]", "        bytes: &Page"), 1, "the parameter of the closure had another type"),
+            (same.replace("&[u8]", "&Page"), 2, "both parameters had another type"),
+        ] {
+            std::fs::write(repo.join(path), base).unwrap();
+            git(&repo, &["add", "-A"]).unwrap();
+            let tree = git(&repo, &["write-tree"]).unwrap();
+            std::fs::write(repo.join(path), same).unwrap();
+            assert_eq!(newly_shipped(&repo, &tree, path, &hits, &ctx()).len(), count, "{case}");
+        }
+        // The change edits the closure's copy on line 2, and makes the other copy on line 3 one of bytes.
+        let split = "fn keep(bytes: &[u8]) {\n    let own = |bytes: &[u8]| Arc::new(\n        bytes.to_vec()); keep_both(own, Arc::new(bytes.to_vec()));\n}\n";
+        let hits = lint_file(path, split, &ctx());
+        assert_eq!(hits.iter().map(|h| (h.first, h.line)).collect::<Vec<_>>(), [(2, 3), (3, 3)]);
+        let base = split.replace("keep(bytes: &[u8])", "keep(bytes: &Page)").replace("| Arc::new(\n", "| std::sync::Arc::new(\n");
+        assert_eq!(lint_file(path, &base, &ctx()).iter().map(|h| (h.first, h.line)).collect::<Vec<_>>(), [(2, 3)]);
+        std::fs::write(repo.join(path), base).unwrap();
+        git(&repo, &["add", "-A"]).unwrap();
+        let tree = git(&repo, &["write-tree"]).unwrap();
+        std::fs::write(repo.join(path), split).unwrap();
+        let changed: BTreeSet<usize> = [1, 2].into();
+        let untouched: Vec<Hit> = hits.into_iter().filter(|h| !touches(h, Some(&changed))).collect();
+        assert_eq!(untouched.iter().map(|h| (h.first, h.line)).collect::<Vec<_>>(), [(3, 3)]);
+        assert_eq!(newly_shipped(&repo, &tree, path, &untouched, &ctx()), untouched);
+        // The line below the reported one names another parameter.
+        let below = "fn keep(icon: &[u8], file: &[u8]) -> Arc<Vec<u8>> {\n    Arc::new(Vec::from(\n        file,\n    ))\n}\n";
+        let hits = lint_file(path, below, &ctx());
+        assert_eq!(hits.iter().map(|h| h.line).collect::<Vec<_>>(), [2]);
+        std::fs::write(repo.join(path), below.replace("        file,", "        icon,")).unwrap();
+        git(&repo, &["add", "-A"]).unwrap();
+        let tree = git(&repo, &["write-tree"]).unwrap();
+        std::fs::write(repo.join(path), below).unwrap();
+        assert_eq!(newly_shipped(&repo, &tree, path, &hits, &ctx()), hits);
     }
 
     #[test]
@@ -22503,6 +22988,12 @@ mod tests {
         let sizes = base_blob_sizes(&root, &base).unwrap();
         assert_eq!(sizes.get("crates/x/src/padded.rs"), Some(&41));
         assert!(!sizes.contains_key("crates/x/src/other.txt"));
+        let paths = ["crates/x/src/padded.rs", "crates/x/src/missing.rs", "crates/x/src/small.rs"];
+        let texts = base_texts(&root, &base, &paths, &sizes, 41).unwrap();
+        assert_eq!(texts.get("crates/x/src/padded.rs"), Some(&format!("x{}", " \n".repeat(20))), "with its blank lines");
+        assert_eq!(texts.get("crates/x/src/small.rs").map(String::as_str), Some("fn f() {}\n"));
+        assert_eq!(texts.len(), 2);
+        assert!(!base_texts(&root, &base, &paths, &sizes, 40).unwrap().contains_key("crates/x/src/padded.rs"), "over the limit");
         assert_eq!(read_base_blob(&root, &base, "crates/x/src/other.txt", 6, Some(&sizes)).as_deref(), Some("other"));
         assert_eq!(read_base_blob(&root, &base, "crates/x/src/other.txt", 5, Some(&sizes)), None);
         assert_eq!(read_base_blob(&root, &base, "crates/x/src/padded.rs", 8, Some(&sizes)), None);

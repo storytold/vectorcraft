@@ -1,4 +1,5 @@
-//! Spot inks whose names are longer than a PostScript name can be (127 bytes).
+//! Spot inks whose names are longer than a PostScript name (127 bytes) or a line of the header
+//! comments (255 characters) holds.
 
 use super::*;
 
@@ -18,7 +19,8 @@ fn long_ink_names_are_shortened_alike_in_every_color_space_and_the_header() {
     let numbered = format!("{} 2", "v".repeat(115));
     assert!(ps.contains(&format!("/VCsp0 [/Separation ({stem}) cvn /DeviceCMYK {{")), "{ps}");
     assert!(ps.contains(&format!("/VCsp1 [/Separation ({numbered}) cvn /DeviceCMYK {{")), "{ps}");
-    assert!(ps.contains(&format!("/VCdn0 [/DeviceN [({stem}) cvn ({numbered}) cvn ] /DeviceCMYK")), "{ps}");
+    let one_line = ps.replace('\n', " ");
+    assert!(one_line.contains(&format!("/VCdn0 [/DeviceN [({stem}) cvn ({numbered}) cvn ] /DeviceCMYK")), "{ps}");
     assert!(ps.contains(&format!("%%DocumentCustomColors: ({stem})\n%%+ ({numbered})\n%%CMYKCustomColor: 0 0.2 0.8 0.1 ({stem})\n")), "{ps}");
     checked_page(&ps);
     let warnings = shortened(&out);
@@ -29,9 +31,80 @@ fn long_ink_names_are_shortened_alike_in_every_color_space_and_the_header() {
 /// The 127th byte of the name is inside a character, which is left out whole.
 #[test]
 fn a_long_ink_name_is_cut_between_two_characters() {
-    let d = spot_and_plain_doc(&"é".repeat(70), GOLD, 1.0);
+    let start = "v".repeat(126);
+    let d = spot_and_plain_doc(&format!("{start}é"), GOLD, 1.0);
     let ps = text(&export(&d, &opts(&d), None, None).unwrap());
-    assert!(ps.contains(&format!("[/Separation ({}) cvn ", r"\303\251".repeat(63))), "{ps}");
+    assert!(ps.contains(&format!("[/Separation ({start}) cvn ")), "{ps}");
+}
+
+/// Accented letters take eight characters each of a line, and four values of six characters are the
+/// most an ink's color takes: the names are shortened to the line though they are within 127 bytes.
+#[test]
+fn header_lines_with_long_escaped_names_and_titles_hold_255_characters() {
+    let accents = "é".repeat(30);
+    let long = [format!("{accents}A"), format!("{accents}B")];
+    let ink = Color::cmyk(0.1234, 0.2345, 0.3456, 0.4567);
+    let mut d = spot_gradient_doc(vec![spot_stop(0.0, &long[0], ink, 1.0), spot_stop(1.0, &long[1], ink, 1.0)]);
+    d.swatches.extend(long.each_ref().map(|name| spot_swatch(name, ink)));
+    let options = opts(&d);
+    let (editing, _) = eps_editing_data(&d, &AiEditingOptions::default(), options.region).unwrap();
+    let out = export(&d, &EpsOptions { title: "é".repeat(200), editing: Some(editing), ..options }, None, None).unwrap();
+    let ps = text(&out);
+    let (header, _) = ps.split_once("%%EndComments\n").unwrap();
+    let past: Vec<&str> = header.lines().filter(|l| l.len() > 255 || !l.is_ascii()).collect();
+    assert!(past.is_empty(), "{past:?}");
+    let e = r"\303\251";
+    assert!(header.contains(&format!("%%Title: ({})\n", e.repeat(30))), "{header}");
+    let written = [e.repeat(25), format!("{} 2", e.repeat(24))];
+    let colors = format!("%%CMYKCustomColor: 0.1234 0.2345 0.3456 0.4567 ({})\n%%+ 0.1234 0.2345 0.3456 0.4567 ({})\n", written[0], written[1]);
+    assert!(header.contains(&colors), "{header}");
+    let space = format!("[/DeviceN [({}) cvn ({}) cvn ]", written[0], written[1]);
+    assert!(ps.replace('\n', " ").contains(&space), "the program names the header's inks: {ps}");
+    let warnings: Vec<_> = out.warnings.iter().filter(|w| w.contains("a line of PostScript's header comments")).collect();
+    assert_eq!(warnings.len(), 2, "one warning an ink: {:?}", out.warnings);
+    // The editing data has the full names.
+    let read = import_trusting(&out.bytes, true, true).unwrap();
+    assert_eq!(spot_inks(&read.document), ["Gold Ink", "Leaf Ink", long[0].as_str(), long[1].as_str()], "{:?}", read.warnings);
+}
+
+/// The lines of `ps` with more than 255 characters, cut to their starts.
+fn past_255(ps: &str) -> Vec<&str> {
+    ps.lines().filter(|l| l.len() > 255).map(|l| l.get(..60).unwrap_or(l)).collect()
+}
+
+/// A DeviceN space names all its inks: 32 names of 127 bytes take over 4,000 characters.
+#[test]
+fn a_color_space_of_32_long_named_inks_is_in_lines_of_255_characters() {
+    let names: Vec<String> = (0..32).map(|i| format!("{i:02}{}", "v".repeat(125))).collect();
+    let stops = names.iter().enumerate().map(|(i, n)| spot_stop(i as f32 / 31.0, n, GOLD, 1.0)).collect();
+    let mut d = spot_gradient_doc(stops);
+    d.swatches.extend(names.iter().map(|n| spot_swatch(n, GOLD)));
+    let ps = text(&export(&d, &opts(&d), None, None).unwrap());
+    assert_eq!(past_255(&ps), Vec::<&str>::new());
+    let inks: String = names.iter().map(|n| format!("({n}) cvn ")).collect();
+    assert!(ps.replace('\n', " ").contains(&format!("/VCdn0 [/DeviceN [{inks}] /DeviceCMYK {{32 array astore 0")), "{ps}");
+    checked_page(&ps);
+}
+
+/// The definition of an ink whose name takes 200 characters goes on in a second line, and the page
+/// that uses it reads back in that ink.
+#[test]
+fn a_page_with_a_color_space_on_two_lines_reads_back_in_its_ink() {
+    let name = "é".repeat(25);
+    let d = spot_and_plain_doc(&name, GOLD, 1.0);
+    let options = opts(&d);
+    let (editing, _) = eps_editing_data(&d, &AiEditingOptions::default(), options.region).unwrap();
+    let out = export(&d, &EpsOptions { editing: Some(editing), ..options }, None, None).unwrap();
+    let ps = text(&out);
+    let (program, _) = ps.split_once("%%EOF\n").unwrap();
+    assert_eq!(past_255(program), Vec::<&str>::new());
+    let space = format!("/VCsp0 [/Separation ({}) cvn /DeviceCMYK {{", r"\303\251".repeat(25));
+    assert!(program.replace('\n', " ").contains(&space), "{program}");
+    // The first two are the page's `%%BoundingBox` and `%%HiResBoundingBox`.
+    let resized = ps.replacen("BoundingBox: 0 0 200 200\n", "BoundingBox: 0 0 300 250\n", 2);
+    let read = import_trusting(resized.as_bytes(), true, true).unwrap();
+    assert!(read.warnings.iter().any(|w| w.starts_with("the file's layers weren't read")), "{:?}", read.warnings);
+    assert_eq!(linked_fills(&read.document), [(name, 1.0)], "{:?}", read.warnings);
 }
 
 #[test]
@@ -102,6 +175,12 @@ fn a_tint_swatch_and_a_long_named_ink_keep_their_names_and_plates() {
     }
 }
 
+/// The page's ink of a default swatch's name is in that swatch's color group, and keeps its plate too.
+#[test]
+fn a_tint_swatch_named_like_a_default_swatch_in_a_group_keeps_its_plate() {
+    a_tint_swatch_and_a_long_named_ink_come_back("Bright Red", "Leaf Ink");
+}
+
 /// `tint` is the name of the spot swatch that tints another one.
 fn a_tint_swatch_and_a_long_named_ink_come_back(tint: &str, long: &str) {
     let read = page_with_a_tint_swatch(tint, long, 0);
@@ -134,6 +213,9 @@ fn page_with_a_tint_swatch(tint: &str, other: &str, more: usize) -> Imported {
     });
     let base = Paint::Solid { color: GOLD.tinted(0.5), swatch: Some("Gold Ink".into()), tint: 0.5 };
     let tint_swatch = Swatch { name: tint.into(), paint: base, global: true, spot: true };
+    for group in d.swatch_groups.iter_mut() {
+        group.swatches.retain(|s| s.name != tint);
+    }
     d.swatches.extend((0..more).map(|i| spot_swatch(&format!("Unused {i}"), LEAF)));
     d.swatches.extend([spot_swatch("Gold Ink", GOLD), tint_swatch, spot_swatch(other, LEAF)]);
     let options = opts(&d);

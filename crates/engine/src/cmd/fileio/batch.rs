@@ -7,6 +7,7 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 use vectorcraft_doc::Document;
 
+use super::super::prefscmds::SavedPrefs;
 use super::super::{Result, Session, bad, str_param};
 use crate::interaction::BatchStash;
 use crate::{BatchStepGroups, DocState, EngineError};
@@ -133,6 +134,14 @@ pub(crate) fn checked_shape_trail_steps(p: &Value) -> Result<&[Value]> {
     shape_trail_steps(p).ok_or_else(|| bad("shape.drawTrail", "commands must be a nonempty trail of basic shape commands within the copy limit"))
 }
 
+/// Is one of `steps`, or of the shapes of a trail among them, a `standalonePaints` step?
+pub(super) fn has_standalone_paints(steps: &[Value]) -> bool {
+    steps.iter().any(|step| {
+        step["standalonePaints"] == true
+            || (step["command"] == "shape.drawTrail" && step["params"]["commands"].as_array().is_some_and(|shapes| has_standalone_paints(shapes)))
+    })
+}
+
 /// Keep a trail as one recorded action, rather than flattening it into individually selected shapes.
 pub(crate) fn draw_shape_trail(s: &mut Session, p: &Value) -> Result<Value> {
     let steps = checked_shape_trail_steps(p)?;
@@ -168,6 +177,20 @@ pub(super) fn run_unwinding<T>(s: &mut Session, f: impl FnOnce(&mut Session) -> 
     }
 }
 
+/// Refuses the steps when one of them, or a shape in a trail among them, has options that
+/// [`execution_options`] refuses.
+fn check_step_options(steps: &[Value]) -> Result<()> {
+    for step in steps {
+        execution_options(step)?;
+        if step["command"] == "shape.drawTrail" {
+            for child in checked_shape_trail_steps(&step["params"])? {
+                execution_options(child)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl FnMut(Step<'_>)) -> Result<Value> {
     match p.get("discard") {
         None | Some(Value::Null | Value::Bool(false)) => {}
@@ -184,20 +207,14 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
     // `fileAccess: false` runs the steps with no file access, as a panel plug-in's answer runs. The
     // journal entry keeps it, so a replay skips the same files.
     let (no_files, require_save_path) = execution_options(p)?;
-    for step in &cmds {
-        execution_options(step)?;
-        if step["command"] == "shape.drawTrail" {
-            for child in checked_shape_trail_steps(&step["params"])? {
-                execution_options(child)?;
-            }
-        }
-    }
+    check_step_options(&cmds)?;
     // What an error rolls back besides the documents: session-level state a step may change
-    // (paint defaults, drawing mode, clipboard, the copied Repeater geometry, the Repeater geometry
-    // presets, the Untitled-N count, a begun undo group, the Concept to Vector jobs, the selected
-    // gradient stop, midpoint and freeform point, its saved press selection, the Appearance panel's
-    // active row, the Caps Lock state and whether `view.capsLock` set it, the snap to a marked size,
-    // whose mark is in the documents, the last color and gradient and Recent Colors).
+    // (paint defaults, drawing mode, clipboard, the copied Repeater geometry, the preferences with
+    // the presets saved in them and the snap to a marked size, whose mark is in the documents, the
+    // Untitled-N count, a begun undo group, the Concept to Vector jobs, the selected gradient stop,
+    // midpoint and freeform point, its saved press selection, the Appearance panel's active row, the
+    // Caps Lock state and whether `view.capsLock` set it, the last color and gradient and Recent
+    // Colors).
     // A drag or typing still in progress is a step of its own, as before Undo: the batch's steps
     // would otherwise run inside it and take its baseline as theirs (#1697).
     if s.active().is_some() && !s.previewing {
@@ -217,8 +234,7 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
     );
     let (clipboard_copied, copies, repeater_geometry) = (s.clipboard_copied, s.copies, s.repeater_geometry_clipboard.clone());
     let remembered = (s.last_solid, s.last_gradient.clone(), s.recent_colors.clone());
-    let repeater_presets = s.prefs.repeater_presets.clone();
-    let snap_to_size_reference = s.prefs.snap_to_size_reference;
+    let prefs = SavedPrefs::of(s);
     let repeater_last = s.repeater_last.clone();
     let gradient_marks = s.gradient_marks();
     let press_point = s.press_point;
@@ -243,7 +259,9 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
     let swatch_renames = s.swatch_renames.clone();
     let opens = s.plugin_events_mark();
     let remembers_each_paint = !s.previewing && (!s.replaying || p[REMEMBERS_EACH_PAINT] == true);
-    s.batch_stash = Some(BatchStash { remembers_each_paint, ..Default::default() });
+    // An `action.batch` step runs its own batch inside another one, whose stash comes back after it.
+    let item_docs = start.iter().filter(|st| s.libraries.opened(st)).map(|st| st.uid).collect();
+    let outer_stash = s.batch_stash.replace(BatchStash { remembers_each_paint, item_docs, ..BatchStash::of(&start) });
     let mut grouped = Vec::new();
     let mut live_cmds = (!s.previewing && !keep_shape_selection && s.action_studio_recording()).then(Vec::new);
     // The Type tool keeps what the steps' Undo and Redo change in it, to put back on a rollback.
@@ -253,17 +271,26 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
         crate::file_access::confine(no_files.as_ref(), || run_steps(s, &label, options, &mut cmds, &mut grouped, live_cmds.as_mut(), hook))
     });
     let stash = s.batch_stash.take().unwrap_or_default();
+    if r.is_ok() {
+        s.prune_concept_jobs();
+    }
+    s.batch_stash = outer_stash;
     let results = match r {
         Ok(results) => {
+            // A later step of the enclosing batch can still fail and roll these steps back too.
+            if let Some(outer) = &mut s.batch_stash {
+                outer.include(stash);
+            }
             s.notify_text_tool("batch.end");
             if !keep_shape_selection {
                 s.batch_steps = Some(grouped);
             }
-            s.prune_concept_jobs();
             results
         }
         Err(e) => {
             s.swatch_renames = swatch_renames;
+            // Before the documents, which come back to the fonts and the guide lock they had.
+            let replaced_prefs = prefs.restore(s);
             roll_back(s, start, &stash.docs, graphic_saves);
             // The undo groups begun before the batch that a step canceled are open again, with their entries.
             if let Some(journal) = stash.journal {
@@ -294,8 +321,7 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
             (s.paint, s.fill_active, s.draw_mode, s.draw_inside, s.draw_mode_picks, s.clipboard, s.untitled_counter, s.explicit_undo_group) = saved;
             (s.clipboard_copied, s.copies, s.repeater_geometry_clipboard) = (clipboard_copied, copies, repeater_geometry);
             (s.last_solid, s.last_gradient, s.recent_colors) = remembered;
-            s.prefs.repeater_presets = repeater_presets;
-            s.prefs.snap_to_size_reference = snap_to_size_reference;
+            s.put_back_tool_settings(&replaced_prefs);
             s.repeater_last = repeater_last;
             s.put_gradient_marks(gradient_marks);
             s.press_point = press_point;
@@ -400,7 +426,7 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
         // The batch journals itself, whichever document it ends in.
         let mut entry = p.clone();
         if let Some(o) = entry.as_object_mut() {
-            let standalone_paints = cmds.iter().any(|step| step["standalonePaints"] == true);
+            let standalone_paints = has_standalone_paints(&cmds);
             o.insert("commands".into(), Value::Array(cmds));
             if remembers_each_paint && standalone_paints {
                 o.insert(REMEMBERS_EACH_PAINT.into(), json!(true));
@@ -506,7 +532,7 @@ fn discard_batch(s: &mut Session, p: &Value) -> Result<Value> {
         s.explicit_undo_group.clone(),
     );
     let (clipboard_copied, copies, appearance_item) = (s.clipboard_copied, s.copies, s.active_appearance_item.clone());
-    let snap_to_size_reference = s.prefs.snap_to_size_reference;
+    let prefs = SavedPrefs::of(s);
     let repeater_last = s.repeater_last.clone();
     let (gradient_marks, press_point, caps_lock) = (s.gradient_marks(), s.press_point, (s.caps_lock, s.caps_lock_set));
     let (concept_jobs, swatch_renames, opens) = (s.concept_jobs_snapshot(), s.swatch_renames.clone(), s.plugin_events_mark());
@@ -571,6 +597,7 @@ fn discard_batch(s: &mut Session, p: &Value) -> Result<Value> {
         }
         Err(e) => {
             s.swatch_renames = swatch_renames;
+            let replaced_prefs = prefs.restore(s);
             roll_back(s, start, &[], graphic_saves);
             if let Some(mut trail) = style_trail {
                 trail.resources_scanned = s.script_style_trail.resources_scanned;
@@ -582,7 +609,7 @@ fn discard_batch(s: &mut Session, p: &Value) -> Result<Value> {
             s.sync_front_profiles();
             (s.paint, s.fill_active, s.draw_mode, s.draw_inside, s.draw_mode_picks, s.clipboard, s.untitled_counter, s.explicit_undo_group) = saved;
             (s.clipboard_copied, s.copies, s.active_appearance_item) = (clipboard_copied, copies, appearance_item);
-            s.prefs.snap_to_size_reference = snap_to_size_reference;
+            s.put_back_tool_settings(&replaced_prefs);
             s.repeater_last = repeater_last;
             s.put_gradient_marks(gradient_marks);
             s.press_point = press_point;
@@ -1057,9 +1084,10 @@ fn selection_step_group(id: &str, group: Option<u64>) -> BatchStepGroups {
 /// ones close, closed or replaced ones (`stash`) come back, and each has its art, selection,
 /// history, file, format and saved state again (#1697: undoing the batch's interaction alone left
 /// a Save As step's new file and an Undo step's history in place). Files the steps wrote stay
-/// written. Lock Guides, Lock Slices and Hide Slices stay as the steps left them, and the guides
-/// and slices they keep from being selected are deselected. `graphic_saves` is the count of saves to
-/// library graphics and text items before the batch.
+/// written, but for the stored PDF presets' ([`SavedPrefs::restore`]). Lock Guides, Lock Slices and Hide Slices stay as the steps left them (a Lock Guides that
+/// Lock Guides by Default set is back already, [`SavedPrefs::restore`]), and the guides and slices
+/// they keep from being selected are deselected. `graphic_saves` is the count of saves to library
+/// graphics and text items before the batch.
 fn roll_back(s: &mut Session, start: Vec<DocState>, stash: &[DocState], graphic_saves: u64) {
     let open = std::mem::take(&mut s.docs);
     s.docs = start;

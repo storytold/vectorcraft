@@ -4,6 +4,7 @@
 
 use std::cell::RefCell;
 use std::sync::{Arc, Mutex};
+pub use vectorcraft_ui_dialogs::place::PlaceOptions;
 
 use craft::behavior::CanvasView;
 use craft::behavior::{Input, Metrics, Sense};
@@ -24,8 +25,12 @@ use egui::{Response, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::NodeKind;
 use vectorcraft_engine::cmd::fileio;
+use vectorcraft_engine::file_access::{self, ScopeHandle};
 
+use crate::dialogs::import_pdf::DialogFile;
 use crate::file_asks::Owner;
+use crate::font_studio::import_fonts;
+use crate::placing::GivenFile;
 use crate::{VectorcraftApp, io};
 
 /// The loaded place cursor's thumbnail size (px on the longer side).
@@ -40,6 +45,24 @@ pub struct PlaceArrival {
 }
 
 pub type PlaceInbox = Arc<Mutex<Vec<PlaceArrival>>>;
+
+/// A font dropped on Create Font, by its row in the list of its import.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FontRow(pub(crate) u64);
+
+/// What a browser does with a dropped file before it reads it ([`VectorcraftApp::font_drop`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FontDrop {
+    /// Create Font does not take the file. It goes where [`VectorcraftApp::drop_target`] says.
+    Other,
+    /// Create Font shows why it does not take the font, which is not read.
+    Refused,
+    /// The font is listed in this row, which waits for its bytes in a [`FontInbox`].
+    Reads(FontRow),
+}
+
+/// The fonts dropped on Create Font that a browser has read, each `None` when it could not be read.
+pub type FontInbox = Arc<Mutex<Vec<(FontRow, Option<Vec<u8>>)>>>;
 
 /// Where files dropped on a canvas land: document `doc` ([`vectorcraft_engine::DocState::uid`]) at
 /// `at` (document coordinates), embedded when Shift was held. The document is kept because the web
@@ -152,32 +175,6 @@ struct Thumb {
     image: std::sync::Arc<egui::ColorImage>,
 }
 
-/// The Place dialog's options, as OK answers them.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct PlaceOptions {
-    /// Keep a link to the file.
-    pub link: bool,
-    /// Place onto a template layer.
-    pub template: bool,
-    /// Replace the selected object.
-    pub replace: bool,
-    /// Ask for each file's import options.
-    pub show_import_options: bool,
-}
-
-impl PlaceOptions {
-    /// The option the dialog field `key` names, for the dialog's rows and its `ui.dialog.set`.
-    pub(crate) fn flag(&mut self, key: &str) -> Option<&mut bool> {
-        match key {
-            "link" => Some(&mut self.link),
-            "template" => Some(&mut self.template),
-            "replace" => Some(&mut self.replace),
-            "showImportOptions" => Some(&mut self.show_import_options),
-            _ => None,
-        }
-    }
-}
-
 impl PlaceState {
     /// The names of the files the loaded cursor has thumbnails of.
     #[cfg(test)]
@@ -224,6 +221,28 @@ pub fn run_for_user(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String
     place_file(app, p, Read::ForUser { dropped: false })
 }
 
+/// [`run_for_user`] for the OK of import options that showed `file`, read from `path`: the bytes the
+/// dialog holds are placed, not the file as it is on disk now. The link and the journal keep the path.
+/// An error when the caller may not read the file the bytes came from ([`crate::placing::check_given`]),
+/// or the file `path` leads to now.
+/// Without `path`, `p` alone names the file: by its bytes, or by the path the dialog's was changed to.
+pub(crate) fn run_from_dialog(app: &mut VectorcraftApp, p: &Value, path: Option<&str>, file: &DialogFile) -> Result<(), String> {
+    app.placing.bytes_next = path.map(|path| GivenFile { path: path.to_string(), bytes: Arc::clone(&file.bytes), origin: file.origin.clone() });
+    let r = run_for_user(app, p).map(|_| ());
+    app.placing.bytes_next = None;
+    r
+}
+
+/// The scope [`place_file`] places in for the OK of the import options asked for with the params `p`: the
+/// caller's own, or, when it has no roots, the roots of the place cursor whose click asked ([`ASKED`]).
+pub(crate) fn asked_scope(app: &VectorcraftApp, p: &Value) -> ScopeHandle {
+    let token = p.get(ASKED).and_then(Value::as_u64);
+    match &app.place.asked {
+        Some((asked, roots)) if token == Some(*asked) && file_access::current().is_none() => file_access::confine(Some(roots), ScopeHandle::capture),
+        _ => ScopeHandle::capture(),
+    }
+}
+
 /// How [`place_file`] and [`queue_files`] read files: at once, or for the user, off the UI thread
 /// where they can ([`crate::placing::available`]); `dropped` when the file was dropped on the canvas.
 #[derive(Clone, Copy)]
@@ -249,20 +268,30 @@ fn place_file(app: &mut VectorcraftApp, p: &Value, mut read: Read) -> Result<Val
             read = Read::ForUser { dropped: true };
         }
     }
-    // The OK of import options a click of the place cursor asked for places within the roots the
-    // cursor was loaded in. A caller with roots of its own places within those.
-    let Some(token) = p.get(ASKED) else { return place_file_in(app, p, read) };
+    within_asked_roots(app, p, |app| place_file_in(app, p, read))
+}
+
+/// Runs `run` for the OK of the import options asked for with the params `p`. When a click of the
+/// place cursor asked for them ([`ASKED`]), it runs within the roots the cursor was loaded in, or
+/// within the caller's own when it has some; an error once that cursor is no longer loaded.
+pub(crate) fn within_asked_roots<T>(
+    app: &mut VectorcraftApp,
+    p: &Value,
+    run: impl FnOnce(&mut VectorcraftApp) -> Result<T, String>,
+) -> Result<T, String> {
+    let Some(token) = p.get(ASKED) else { return run(app) };
     forget_older_queue(app);
     let Some(roots) = app.place.asked.as_ref().filter(|(t, _)| Some(*t) == token.as_u64()).map(|(_, r)| r.clone()) else {
         return Err("the place cursor that asked for these import options is no longer loaded".into());
     };
     if vectorcraft_engine::file_access::current().is_some() {
-        return place_file_in(app, p, read);
+        return run(app);
     }
-    vectorcraft_engine::file_access::confine(Some(&roots), || place_file_in(app, p, read))
+    vectorcraft_engine::file_access::confine(Some(&roots), || run(app))
 }
 
 fn place_file_in(app: &mut VectorcraftApp, p: &Value, read: Read) -> Result<Value, String> {
+    crate::placing::check_given(app)?;
     let show = match p.get("showImportOptions") {
         None | Some(Value::Null) => None,
         Some(Value::Bool(b)) => Some(*b),
@@ -348,9 +377,9 @@ fn place_file_in(app: &mut VectorcraftApp, p: &Value, read: Read) -> Result<Valu
             }
             r
         }
-        _ => match crate::placing::given_bytes(app, &p) {
-            // A drawing placed through its import options places the bytes the dialog showed.
-            Some(bytes) => {
+        _ => match crate::placing::given_file(app, &p) {
+            // A file placed through its import options places the bytes the dialog showed.
+            Some(file) => {
                 // The edit the tool computes on another thread comes first; when it fails, nothing
                 // is placed, as `file.place` run as a command does.
                 let r = app.session.finish_tool_edit();
@@ -359,7 +388,7 @@ fn place_file_in(app: &mut VectorcraftApp, p: &Value, read: Read) -> Result<Valu
                 if let Some(e) = failed {
                     return Err(e);
                 }
-                let job = app.session.prepare_place(&p).and_then(|job| job.with_bytes(bytes).read());
+                let job = app.session.prepare_place(&p).and_then(|job| job.with_bytes(file.bytes).read_when(file.origin.stamp).read());
                 let r = job.and_then(|read| app.session.place_read(read)).map_err(|e| e.to_string());
                 app.sync_views();
                 match &r {
@@ -978,9 +1007,10 @@ impl VectorcraftApp {
     /// opens as a tab of its own and a picture or text is placed in the middle of the view. A
     /// library, a presets file, a plug-in, a shortcut set, a script or a file only an importer
     /// plug-in reads opens wherever it is dropped, as File → Open opens it ([`io::opens_as`],
-    /// [`fileio::opens_with_importer`]).
+    /// [`fileio::opens_with_importer`]). A font opens too while Create Font shows, which adds it to
+    /// its import.
     pub fn drop_target(&self, name: &str, spot: DropSpot, shift: bool) -> DropTarget {
-        if io::opens_as(name).is_some() || fileio::opens_with_importer(name) {
+        if io::opens_as(name).is_some() || fileio::opens_with_importer(name) || import_fonts::takes(self, name) {
             return DropTarget::Open;
         }
         let (st, at) = match spot {
@@ -1204,6 +1234,10 @@ pub type DropFile = (String, Option<String>, Vec<u8>);
 pub fn drop_files(app: &mut VectorcraftApp, mut files: Vec<(DropTarget, DropFile)>) {
     files.sort_by_key(|(target, _)| *target == DropTarget::Open);
     for (target, (name, path, bytes)) in files {
+        if target == DropTarget::Open && import_fonts::takes(app, &name) {
+            import_fonts::add_file(app, name, path, bytes);
+            continue;
+        }
         let r = match target {
             DropTarget::Place(DropAt { doc, reverts, at, embed }) => {
                 let mut p = match &path {
@@ -1217,7 +1251,7 @@ pub fn drop_files(app: &mut VectorcraftApp, mut files: Vec<(DropTarget, DropFile
             }
             DropTarget::Open => match path.as_deref() {
                 Some(path) if app.services.read.is_some() => io::open_path(app, path).map(|_| ()),
-                _ => io::open_bytes(app, &name, &bytes, path.clone()).map(|_| {
+                _ => io::open_bytes(app, &name, &fileio::share_file(bytes), path.clone()).map(|_| {
                     if let Some(path) = path.as_ref().filter(|_| io::caller_notes_recent(&name)) {
                         io::note_recent(app, path);
                     }
@@ -1583,6 +1617,28 @@ pub fn control_bar_details(app: &mut VectorcraftApp, ui: &mut egui::Ui) -> bool 
 #[cfg(test)]
 mod source_identity_tests {
     use super::*;
+
+    /// The OK of import options that a click of the cursor asked for runs within the roots the cursor was loaded
+    /// in, unless its caller has roots; another place's OK runs as its caller does.
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn asked_scope_keeps_the_cursors_roots() {
+        use file_access::{AutomationRoots, check_read, confine};
+        let dir = vectorcraft_testkit::TempDir::new("place-asked-scope");
+        for folder in ["cursor", "caller"] {
+            std::fs::create_dir_all(dir.join(folder)).unwrap();
+        }
+        let roots = |folder: &str| AutomationRoots::new(&[&dir.join(folder)], &[]).unwrap().unwrap();
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+        app.place.asked = Some((7, roots("cursor")));
+        // Whether the cursor's folder and the caller's folder may be read in the scope for `p`.
+        let reads =
+            |p: &Value| asked_scope(&app, p).run(|| ["cursor", "caller"].map(|folder| check_read(&dir.join(folder).to_string_lossy()).is_ok()));
+        assert_eq!(reads(&json!({ASKED: 7})), [true, false]);
+        assert_eq!(reads(&json!({ASKED: 8})), [true, true]);
+        assert_eq!(reads(&json!({})), [true, true]);
+        assert_eq!(confine(Some(&roots("caller")), || reads(&json!({ASKED: 7}))), [false, true]);
+    }
 
     #[test]
     fn same_named_pdf_sources_keep_independent_password_requirements() {

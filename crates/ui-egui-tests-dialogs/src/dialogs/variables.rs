@@ -23,7 +23,7 @@ mod tests {
         use crate::tests::panel_harness::Panel;
 
         let mut panel = Panel::new(app_with_variables(), crate::tests::picks::dialogs);
-        assert!(open(&mut panel.app(), "variable.rename", Some("Badge")));
+        assert!(open(&mut *panel.app(), "variable.rename", Some("Badge")));
         panel.frame();
         type_in(&mut panel, "Name", "Logo");
         panel.click("OK");
@@ -47,7 +47,7 @@ mod tests {
         app.run("dataset.select", json!({"name": "Second"})).unwrap();
         let mut panel = Panel::new(app, crate::tests::picks::dialogs);
 
-        assert!(open(&mut panel.app(), "dataset.set", None));
+        assert!(open(&mut *panel.app(), "dataset.set", None));
         panel.frame();
         assert_eq!(panel.value_role("Title", Role::TEXT_INPUT).as_deref(), Some("Original"), "the editor displays the active row's text");
         assert_eq!(panel.toggled("Badge"), Some(Mixed::Same(false)));
@@ -60,7 +60,7 @@ mod tests {
         assert_eq!(accepted["datasets"][1]["values"]["Title"], json!({"text": "Approved"}));
         assert_eq!(accepted["datasets"][1]["values"]["Badge"], json!({"visible": true}));
 
-        assert!(open(&mut panel.app(), "dataset.set", None));
+        assert!(open(&mut *panel.app(), "dataset.set", None));
         panel.frame();
         type_in(&mut panel, "Title", "Discarded");
         panel.click("Cancel");

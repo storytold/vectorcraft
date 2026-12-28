@@ -48,6 +48,7 @@ mod native;
 mod obj;
 mod predefined_cmap;
 mod preview;
+mod rgb_profile;
 mod shading;
 mod symbol;
 mod text;
@@ -107,37 +108,49 @@ use obj::PsError;
 #[cfg(any(test, feature = "work-count"))]
 pub use ai::ART_STYLE_PARSES;
 #[cfg(any(test, feature = "work-count"))]
+pub use ai::BRUSH_CHECKS_MADE;
+#[cfg(any(test, feature = "work-count"))]
+pub use ai::DASH_CHECKS_MADE;
+#[cfg(any(test, feature = "work-count"))]
 pub use ai::ENVELOPE_DRAWN;
 #[cfg(any(test, feature = "work-count"))]
 pub use ai::ENVELOPE_TYPE_DRAWN;
+pub use ai::MAX_AI_ART_COORD;
 #[cfg(any(test, feature = "work-count"))]
 pub use ai::MAX_COPY_CHECKS;
+#[cfg(any(test, feature = "work-count"))]
+pub use ai::WARPED_TYPE_DRAWN;
 pub use ai::blend_lays_turned;
 #[cfg(any(test, feature = "work-count"))]
 pub use ai::blend_work;
 #[cfg(any(test, feature = "work-count"))]
 pub use ai::objects_read;
+pub(crate) use ai::principal_axes;
 #[cfg(any(test, feature = "work-count"))]
 pub use ai::with_type_paint_limit;
 pub use ai::{
     BLEND_BUDGET, BLEND_PLUGIN, BRUSH_MANAGER, BrushesRead, CopyChecks, DEFORM_PLUGIN, EnvelopeGridPoint, IMAGE_RASTER_EFFECTS, MAX_ASSET_ARTS,
-    MAX_ASSET_MEMBERS, MAX_ASSET_TAGGED, MAX_ASSETS, MAX_BLEND_KEYS, MAX_BLEND_OBJECTS, MAX_CHECKED as ENVELOPE_CHECKS, MAX_EDITING_OBJECTS,
-    MAX_GRADIENT_STOPS, MAX_KEY_SLOTS, MAX_LISTED, MAX_LISTED_NAME, MAX_MESH_SIDE, MAX_ON_PATH_IDS, MAX_ON_PATH_RECORDS, MAX_ON_PATH_TAGGED,
-    MAX_PATTERNS, MAX_SYMBOLS, MAX_TYPED_BLENDS, ON_PATH_NAME, ParsedStyle, STOP_MIDPOINTS, TYPE_PAINTS_LEFT_OUT, affine_corners, blend_reads,
-    brush_plugin_name, brushes_kept, designs_read_within, envelope_outline, envelope_upright, gradient_size, holds_blend, holds_type, image_draws_as,
-    laid_cost, last_copy_shows, mesh_reads, nested_cost, parse_art_style, parsed_moves_with, parsed_type_color, parsed_type_gradient,
-    parsed_type_pattern, pathfinder_command, pathfinder_precision, pathfinder_removes_unpainted, puckers_outline, read_brush_object,
-    read_panel_style, read_parsed_style, read_style_list, same_steps_scaled, symbol_art_member, texts_in, transform_copies, turn_brush_art_over,
-    type_as_read, type_paint_limit, warp_number, wrapped_around,
+    MAX_ASSET_MEMBERS, MAX_ASSET_TAGGED, MAX_ASSETS, MAX_BLEND_KEYS, MAX_BLEND_OBJECTS, MAX_BRUSHED_ART, MAX_BRUSHED_TYPE,
+    MAX_CHECKED as ENVELOPE_CHECKS, MAX_EDITING_OBJECTS, MAX_FLOWED_TEXT, MAX_GRADIENT_STOPS, MAX_KEY_SLOTS, MAX_LISTED, MAX_LISTED_NAME,
+    MAX_MESH_LINK_BYTES, MAX_MESH_SIDE, MAX_ON_PATH_IDS, MAX_ON_PATH_RECORDS, MAX_ON_PATH_TAGGED, MAX_PATH_WARPS, MAX_PATTERNS, MAX_SYMBOLS,
+    MAX_TYPED_BLENDS, ON_PATH_NAME, ParsedStyle, STOP_MIDPOINTS, TYPE_PAINTS_LEFT_OUT, WarpedTypeSave, affine_corners, art_strokes, blend_reads,
+    brush_plugin_name, brushes_kept, designs_read_within, draws_as_look, envelope_outline, envelope_upright, flow_left, gradient_size, holds_blend,
+    holds_type, image_draws_as, laid_cost, last_copy_shows, mesh_links_swatch, mesh_reads, nested_cost, parse_art_style, parsed_moves_with,
+    parsed_type_color, parsed_type_gradient, parsed_type_pattern, pathfinder_command, pathfinder_precision, pathfinder_removes_unpainted,
+    puckers_outline, read_brush_object, read_panel_style, read_parsed_style, read_style_list, replaceable, reshapes_whole, same_steps_scaled,
+    short_swatch_name, shows_nothing, symbol_art_member, texts_in, transform_copies, turn_brush_art_over, type_as_read, type_paint_limit,
+    warp_number, warps, wrapped_around,
 };
 pub use ai::{HYPHENATION_LANGUAGES, MAX_LEGACY_SIZE, MAX_LEGACY_STORY_TABS, MAX_LEGACY_TAB_POSITION, MAX_LEGACY_TABS};
 pub use ai::{LINKED_PAGE_PICTURES, LINKED_PLACEHOLDERS, LINKED_PREVIEWS, NameEncoding, STYLES_UNREAD};
 #[cfg(any(test, feature = "work-count"))]
-pub use ai::{MAX_BRUSH_CHECKS, PAINTED_VISITS, use_test_drawn_work, use_test_look_comparisons};
+pub use ai::{MAX_BRUSH_CHECKS, PAINTED_VISITS, use_test_draw_work, use_test_look_comparisons};
+pub use ai::{MAX_DASH_CHECKS, aligns_dashes, dashed_path_opens_live, dashed_type_opens_live};
+pub use ai::{blurs_follow, image_checks};
 pub use ate::{
     MAX_BYTES as MAX_TEXT_DOCUMENT, MAX_FRAMES, MAX_KERN_RUNS, MAX_PARA_STYLE_TABS, MAX_SEGMENTS, MAX_SHEETS as MAX_TEXT_SHEETS, MAX_SPACING_NUMBER,
     MAX_STORY, MAX_STYLE_NAME_BYTES, MAX_TAB_POSITION, MAX_TABS, MAX_VALUES as MAX_TEXT_VALUES, NORMAL_CHAR_STYLE, NORMAL_PARA_STYLE, STRAIGHT_TURN,
-    dictionary_language_code, justification_percent, linked_own_scales, record_version, spacing_share, turn_under,
+    dictionary_language_code, justification_percent, length_fraction, linked_own_scales, record_version, spacing_share, turn_under,
 };
 pub use file_fonts::PageFonts;
 pub use native::{
@@ -146,7 +159,7 @@ pub use native::{
     decode_ai_private, is_loss, is_page_picture, layered_ai, layered_ai_from, layered_ai_with_mismatch, page_picture_key,
 };
 pub use native::{MAX_TEXT, MAX_WRAP_WORK, scale_art, scale_blend_distances, scale_document};
-pub(crate) use native::{keep_steps_in_symbols, place_instances_by, put_back_in_symbols, scale_read_symbols};
+pub(crate) use native::{data_effect_scaling, keep_steps_in_symbols, place_instances_by, put_back_in_symbols, scale_read_symbols};
 pub use predefined_cmap::{JAPANESE, composite_font, japanese_code, with_selectors};
 pub(crate) use text::document_font;
 pub use text::{document_font_kept, postscript_face, postscript_form, postscript_word};
@@ -369,6 +382,7 @@ fn read_checked(bytes: &[u8], editing_data: bool, trust: bool, names: NameEncodi
     // The PostScript reader can fall back to the page or preview when the editing data fails.
     vectorcraft_doc::cancel::check().map_err(|e| e.to_string())?;
     let mut r = read?;
+    text::drop_unshown_note(&mut r.warnings);
     r.document.limit_depth_noting(&mut r.warnings);
     r.warnings.extend(vectorcraft_text::FontDb::global().bind_document_file_fonts(&mut r.document));
     // The fonts of the document's type, whether it came from the page or from an editing copy: none

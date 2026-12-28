@@ -33,15 +33,17 @@ pub(in crate::import) fn non_printing_in(n: &Node, non_printing: bool) -> bool {
 /// branches that hold a hidden one are copied. On the heap: drawing the layers can read the files
 /// placed in them, which are drawn and compared in turn.
 #[inline(never)]
-fn without_undrawn(doc: &Document, non_printing: bool) -> Option<Box<Document>> {
+pub(super) fn without_undrawn(doc: &Document, non_printing: bool) -> Option<Box<Document>> {
     fn hidden(n: &Arc<Node>, non_printing: bool) -> Option<Arc<Node>> {
         let (NodeKind::Layer { children, .. } | NodeKind::Group { children, .. }) = &n.kind else { return None };
         if !on_page(n, non_printing) {
             return n.visible.then(|| Arc::new(Node { visible: false, ..Node::clone(n) }));
         }
         let non_printing = non_printing_in(n, non_printing);
+        // A template layer in a clipping object adds to the region it clips to.
+        let clip = n.clipping_path_index();
         let mut changed: Option<Vec<Arc<Node>>> = None;
-        for (i, c) in children.iter().enumerate() {
+        for (i, c) in children.iter().enumerate().filter(|(i, _)| Some(*i) != clip) {
             if let Some(new) = hidden(c, non_printing)
                 && let Some(slot) = changed.get_or_insert_with(|| children.clone()).get_mut(i)
             {

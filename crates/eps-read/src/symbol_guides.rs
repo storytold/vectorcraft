@@ -112,7 +112,7 @@ struct Measure<'a> {
 
 impl<'a> Measure<'a> {
     fn new(doc: &'a Document) -> Self {
-        Self { doc, boxes: doc.symbol_boxes(), brushed: doc.symbol_boxes().with_brush_art() }
+        Self { doc, boxes: doc.symbol_boxes(), brushed: doc.symbol_boxes().with_brush_art(vectorcraft_brush::instance_reach) }
     }
 
     /// The box that the 9-slice guides of symbol `symbol` cut and the box of its art with its strokes,
@@ -122,7 +122,8 @@ impl<'a> Measure<'a> {
         let art = definition_art(self.doc, symbol);
         let shape = definition_xf(self.doc, &symbol.name).transform_rect_bbox(self.boxes.art_bounds(&symbol.name)?);
         let drawn = art.visual_bounds_with(&self.boxes)?;
-        let brushed = vectorcraft_brush::reach_within(&art) > 0.0 || !art.visual_bounds_with(&self.brushed).is_some_and(|b| same(b, drawn));
+        let brushed =
+            vectorcraft_brush::reach_within(&self.boxes, &art) > 0.0 || !art.visual_bounds_with(&self.brushed).is_some_and(|b| same(b, drawn));
         let usable = |r: &Rect| r.is_finite() && r.width() > 1e-9 && r.height() > 1e-9;
         (!brushed && usable(&shape) && usable(&drawn)).then_some((shape, drawn))
     }

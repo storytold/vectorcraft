@@ -72,6 +72,8 @@ pub fn checked(app: &VectorcraftApp, id: &str, p: &Value) -> Option<bool> {
         id if let Some(switch) = super::tool_switches::switch(id) => switch.is_on(&app.session.prefs),
         id if let Some(option) = super::point_options::option(id) => option.is_on(&app.session.prefs),
         crate::panels::transform::SQUARE_BOX => app.session.prefs.bounding_box_stays_square,
+        id if let Some(option) = super::selection_options::option(id) => option.is_on(&app.session.prefs),
+        id if let Some(option) = super::new_type_options::option(id) => option.is_on(&app.session.prefs),
         // Type on a Path effect of the selected path type.
         "type.pathOptions" if p.get("effect").is_some() => selected_text(|k| matches!(k, vectorcraft_engine::doc::TextKind::OnPath { .. }))
             .is_some_and(|t| p.get("effect").and_then(Value::as_str) == Some(t.path_effect.id())),
@@ -89,6 +91,7 @@ pub fn checked(app: &VectorcraftApp, id: &str, p: &Value) -> Option<bool> {
         // Object › Align's Align To items: the choice the Align panel shows.
         id if let Some(v) = crate::panels::align::align_to_command(id) => crate::panels::align::shown_align_to(app) == v,
         "window.control" => app.ui.control_bar,
+        "window.statusBar" => app.ui.status_bar,
         "window.helpBar" => app.ui.help_bar,
         "window.documentBar" => crate::workspaces::document_bar_on(&app.ui),
         crate::application_frame::FRAME => app.ui.application_frame,
@@ -198,9 +201,10 @@ fn swapped_out(id: &str, why_off: &mut dyn FnMut(&str) -> Option<Option<String>>
 }
 
 /// Menu items shown only with Preferences › Type › Show East Asian Options on: Type › Composite
-/// Fonts… and Type › Kinsoku Shori Settings….
+/// Fonts…, Type › Kinsoku Shori Settings… and Type › Mojikumi Settings….
 fn east_asian_hidden(app: &VectorcraftApp, id: &str) -> bool {
-    [crate::dialogs::composite_fonts::COMMAND, crate::dialogs::kinsoku_sets::COMMAND].contains(&id) && !app.session.prefs.show_east_asian_options
+    [crate::dialogs::composite_fonts::COMMAND, crate::dialogs::kinsoku_sets::COMMAND, crate::dialogs::mojikumi_sets::COMMAND].contains(&id)
+        && !app.session.prefs.show_east_asian_options
 }
 
 /// How the menus show item `id` (params `p`) now: (enabled, checked: `Some` for an item that is on
@@ -525,6 +529,8 @@ fn ui_enabled(app: &VectorcraftApp, id: &str, document_shown: impl FnOnce() -> b
         }
         id if let Some(v) = crate::panels::align::align_to_command(id) => document_shown() && crate::panels::align::can_choose(app, v),
         "file.reveal" => app.services.reveal.is_some() && app.session.active().is_some_and(|d| d.path.is_some()),
+        // A package that waits for its document's save can be canceled before it runs.
+        "file.cancelExport" if crate::io::save::followed(app) => true,
         "file.cancelExport" | "file.exportInBackground" => app.background.running(crate::background::Kind::Export),
         "file.cancelSave" | "file.saveInBackground" => app.background.running(crate::background::Kind::Save),
         "file.cancelOpen" => crate::opening::can_cancel(app),

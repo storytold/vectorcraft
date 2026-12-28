@@ -907,7 +907,7 @@ mod tests {
         let canvas = paths(&live::expand_deep(&enveloped(path.clone(), options), Some(&glyphs)).children().unwrap()[1]);
         assert_ne!(member(false), canvas, "the group's envelope draws more than it clips to");
         assert_eq!(member(true), canvas, "an envelope in a group");
-        // Type that clips in the mask, unpainted, keeps the underline in its region there.
+        // Type that clips in the mask, unpainted and underlined, clips by the same region there.
         let mut underlined = unpainted(painted_type());
         if let NodeKind::Text(t) = &mut underlined.kind {
             t.runs[0].style.underline = true;
@@ -943,7 +943,8 @@ mod tests {
         let read = (file, Node::group(NodeId(0), vec![Arc::new(envelope)]), Rect::new(0.0, 0.0, 100.0, 100.0));
         vectorcraft_doc::placed_document::prime(&placed, Default::default(), read);
         let mask = Node::group(NodeId(34), vec![Arc::new(Node::new(NodeId(35), NodeKind::PlacedDocument(Box::new(placed))))]);
-        let doc = Document::new(100.0, 100.0);
+        let mut doc = Document::new(100.0, 100.0);
+        doc.images.insert("mask-in-clipping-path".into(), vectorcraft_doc::ImageBlob::new("application/json", vec![]));
         let art = |clipping| paths(&crate::bake::with_clipping_path(clipping, || crate::reshape::outlined_mask_art(Some(&doc), &mask, None)));
         assert!(art(false).len() > 3, "the envelope's frame, and a fill and a stroke outline for each square");
         assert_eq!(art(true), art(false));

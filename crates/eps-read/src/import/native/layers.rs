@@ -1,9 +1,10 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use vectorcraft_doc::cancel;
+use vectorcraft_doc::ink_names::NameLimit;
 
 use crate::PageFonts;
-use crate::ink_names::may_be_shortened;
+use crate::import::rgb_profile::RgbProfile;
 
 use super::build::{
     PAGE_MOVE, Page, ReadText, alone_scale, build, build_from, build_on_page, build_weighing, build_without_page, clear_compact_masks, reid_page_art,
@@ -52,7 +53,7 @@ pub(in super::super) fn layered(
     // custom colors the private data's header may lack.
     let private = matches!(data, Ok(Cow::Owned(_)));
     if private && let Ok(d) = data.as_deref() {
-        restore_page_ink_names(&mut visible, d, names);
+        restore_page_ink_names(&mut visible, d, names, NameLimit::POSTSCRIPT);
     }
     let read = |d: &[u8]| match (private, program_page) {
         (true, _) => ai::read_beside(d, true, ps, true, names),
@@ -87,15 +88,27 @@ pub(in super::super) fn layered(
 /// Most bytes of ink names that [`restore_ink_names`] gives a page's colors: each holds a copy.
 const MAX_RESTORED_NAMES: usize = 256 << 20;
 
-/// Give the spot inks of `page` the full names the private data `data` has for them
-/// ([`restore_ink_names`]). If the custom color list fills up or a name cannot be read, the inks
-/// keep their names and a warning appears if a spot ink's name may be shortened.
-fn restore_page_ink_names(page: &mut Imported, data: &[u8], names: ai::NameEncoding) {
-    if let Some(inks) = ai::shortened_inks(data, names) {
+/// Give the spot inks of `page`, whose names the file's page shortens to `limit`, the full names the
+/// private data `data` has for them ([`restore_ink_names`]). If the custom color list fills up or a
+/// name cannot be read, the inks keep their names and a warning appears if a spot ink's name may be
+/// shortened.
+fn restore_page_ink_names(page: &mut Imported, data: &[u8], names: ai::NameEncoding, limit: NameLimit) {
+    if !page.document.swatches_iter().any(|s| s.spot && limit.may_be_shortened(&s.name)) {
+        return;
+    }
+    if let Some(inks) = ai::shortened_inks(data, names, limit) {
         restore_ink_names(page, &inks, MAX_RESTORED_NAMES);
-    } else if page.document.swatches_iter().any(|s| s.spot && may_be_shortened(&s.name)) {
+    } else {
         page.warnings.push("some spot inks may keep their shortened names: not all custom colors of the file could be read".into());
     }
+}
+
+/// The document `visible` of a PDF part and its `warnings`, its spot inks with the full names that
+/// the editing data `data` has for them ([`restore_page_ink_names`]).
+fn with_ink_names(visible: Document, warnings: Vec<String>, data: &[u8], names: ai::NameEncoding) -> (Document, Vec<String>) {
+    let mut page = Imported { document: visible, warnings, preview: false, line_strokes: HashMap::new() };
+    restore_page_ink_names(&mut page, data, names, NameLimit::PDF);
+    (page.document, page.warnings)
 }
 
 /// Give the spot inks of `page` whose names `inks` lists (shortened → full, [`ai::shortened_inks`])
@@ -107,10 +120,10 @@ fn restore_ink_names(page: &mut Imported, inks: &HashMap<String, String>, mut ro
     if inks.is_empty() {
         return;
     }
-    let taken: HashSet<String> = page.document.swatches_iter().map(|s| s.name.clone()).collect();
+    let mut taken: HashSet<String> = page.document.swatches_iter().map(|s| s.name.clone()).collect();
     let mut names: HashMap<String, &str> = HashMap::new();
     for s in page.document.swatches_iter_mut().filter(|s| s.spot) {
-        if let Some(full) = inks.get(&s.name).filter(|full| !taken.contains(*full)) {
+        if let Some(full) = inks.get(&s.name).filter(|full| taken.insert((*full).clone())) {
             names.insert(std::mem::replace(&mut s.name, full.clone()), full);
         }
     }
@@ -303,7 +316,7 @@ pub fn layered_ai_with_mismatch(
         all.push(format!("{LAYERS_UNREAD} from its editing data ({why}): they come from its PDF part"));
         all
     };
-    let AiLayers { data, structure, alone, mut text, page_widths, page_frame, pdf_trim } = layers;
+    let AiLayers { data, structure, alone, mut text, page_widths, page_frame, pdf_trim, srgb_but } = layers;
     let (page, bounding_source) = match page_frame {
         AiPageFrame::Artboard => (Page::Artboard, None),
         AiPageFrame::BoundingBox(source) => (Page::Artboard, Some(source)),
@@ -317,6 +330,7 @@ pub fn layered_ai_with_mismatch(
             return Ok((visible, warnings, false, false));
         }
     };
+    let (visible, warnings) = with_ink_names(visible, warnings, &data, names);
     if !has_layers(&data) {
         let (mut visible, mut warnings) = (visible, warnings);
         let (boards, active) = ai::artboards(&data, &mut ai::Names::default());
@@ -382,6 +396,17 @@ pub fn layered_ai_with_mismatch(
     let (mut free, mut count) = (None, 0);
     let structure = structure.unwrap_or_else(&read);
     let layers_read = structure.is_ok();
+    // The layers' colors are numbers in the document's profile: the page's sRGB ones are converted
+    // to it, to be compared with them and to come in among them. The page as it was read stays for
+    // when the layers aren't used.
+    let profile = structure.as_ref().ok().and_then(|s| RgbProfile::of(&s.doc));
+    let in_profile = srgb_but.zip(profile.as_ref()).map(|(numbers, profile)| {
+        let (numbers, apart) = *numbers;
+        let mut converted = apart.map_or_else(|| visible.clone(), |page| with_ink_names(*page, vec![], &data, names).0);
+        profile.convert_page(&mut converted, &numbers);
+        converted
+    });
+    let page_art = in_profile.as_ref().unwrap_or(&visible);
     // Bounding Box changes the output frame. When the original PDF page matches the only
     // declared artboard, use it for checking the editing copy against the page's artwork.
     // Keep the cropped PDF document for the normal fallback.
@@ -395,28 +420,35 @@ pub fn layered_ai_with_mismatch(
         if !matches_source(declared) || !matches_source(board.rect) {
             return None;
         }
-        let mut uncropped = visible.clone();
+        let mut uncropped = page_art.clone();
         uncropped.artboards[0].rect = source;
         Some((uncropped, page.rect + (board.rect.origin() - source.origin())))
     });
     let (mut page_inks, mut visual_mismatch) = (false, false);
     let built = structure.and_then(|structure| {
         count = structure.warped_type.envelope_count();
-        let visible_page = comparison.as_ref().map_or(&visible, |(uncropped, _)| uncropped);
-        build_weighing(
-            structure,
-            &data,
-            Some(visible_page),
-            None,
-            page,
-            outlined,
-            trust,
-            unit,
-            &mut free,
-            &mut text,
-            &mut page_inks,
-            &mut visual_mismatch,
-        )
+        let visible_page = comparison.as_ref().map_or(page_art, |(uncropped, _)| uncropped);
+        let weigh = || {
+            build_weighing(
+                structure,
+                &data,
+                Some(visible_page),
+                None,
+                page,
+                outlined,
+                trust,
+                unit,
+                &mut free,
+                &mut text,
+                &mut page_inks,
+                &mut visual_mismatch,
+            )
+        };
+        // Both are drawn through that profile, as the images in it are.
+        match &profile {
+            Some(profile) => profile.active_in(weigh),
+            None => weigh(),
+        }
     });
     cancel::check().map_err(|e| e.to_string())?;
     // Layers that waited on the page only for their envelopes of type open alone, as they would
@@ -610,6 +642,7 @@ pub fn ai_layers_alone_decoded_with_fonts(
                 page_widths,
                 page_frame: AiPageFrame::Artboard,
                 pdf_trim: None,
+                srgb_but: None,
             });
         }
     };
@@ -622,6 +655,7 @@ pub fn ai_layers_alone_decoded_with_fonts(
             page_widths,
             page_frame: AiPageFrame::Artboard,
             pdf_trim: None,
+            srgb_but: None,
         });
     }
     // An image past the hard limits is read as an unread box, which the PDF part's art replaces.
@@ -636,6 +670,7 @@ pub fn ai_layers_alone_decoded_with_fonts(
                 page_widths,
                 page_frame: AiPageFrame::Artboard,
                 pdf_trim: None,
+                srgb_but: None,
             });
         }
     };
@@ -658,11 +693,21 @@ pub fn ai_layers_alone_decoded_with_fonts(
             page_widths,
             page_frame: AiPageFrame::Artboard,
             pdf_trim: None,
+            srgb_but: None,
         });
     }
     match build_without_page(structure, &data, pages, unit, &mut text, fonts) {
         Ok(Ok((doc, notes))) => Ok((doc, notes)),
-        Ok(_) => Err(AiLayers { data: Ok(data), structure: None, alone: None, text, page_widths, page_frame: AiPageFrame::Artboard, pdf_trim: None }),
+        Ok(_) => Err(AiLayers {
+            data: Ok(data),
+            structure: None,
+            alone: None,
+            text,
+            page_widths,
+            page_frame: AiPageFrame::Artboard,
+            pdf_trim: None,
+            srgb_but: None,
+        }),
         Err(structure) => Err(AiLayers {
             data: Ok(data),
             structure: Some(Ok(structure)),
@@ -671,6 +716,7 @@ pub fn ai_layers_alone_decoded_with_fonts(
             page_widths,
             page_frame: AiPageFrame::Artboard,
             pdf_trim: None,
+            srgb_but: None,
         }),
     }
 }
@@ -699,6 +745,8 @@ pub struct AiLayers {
     text: Box<ReadText>,
     /// The widths the PDF part gives the characters of its fonts ([`Self::with_page_widths`]).
     page_widths: vectorcraft_pdf::PageWidths,
+    /// How the PDF part's RGB colors came in, and the page with them ([`Self::with_srgb_but`]).
+    srgb_but: Option<Box<(vectorcraft_pdf::RgbNumbers, Option<Box<Document>>)>>,
 }
 
 struct AlonePageFrames {
@@ -738,7 +786,17 @@ impl AiLayers {
             page_widths: Default::default(),
             page_frame: AiPageFrame::Artboard,
             pdf_trim: None,
+            srgb_but: None,
         }
+    }
+
+    /// How the PDF part's RGB colors came in ([`vectorcraft_pdf::ImportReport::srgb_but`]): those in
+    /// sRGB numbers are converted to the RGB profile the editing copy tags the document with. `apart`:
+    /// the page those numbers are for, when it isn't the document that came in
+    /// ([`vectorcraft_pdf::ImportReport::apart`]).
+    pub fn with_srgb_but(mut self, srgb_but: Option<vectorcraft_pdf::RgbNumbers>, apart: Option<Box<Document>>) -> Self {
+        self.srgb_but = srgb_but.map(|numbers| Box::new((numbers, apart)));
+        self
     }
 
     /// Did the layers wait on the PDF part only for what they can open without ([`Self::open_alone`])?
@@ -963,7 +1021,7 @@ fn use_styles(
         LibraryPage::Pdf { .. } => None,
     };
     let pattern_placement_known = !matches!(page, LibraryPage::Pdf { trim: Some(PdfTrim { transform: None, .. }), .. });
-    let ai::GraphicStyles { mut styles, patterns, images, swatches, canvas_scale, warning } =
+    let ai::GraphicStyles { mut styles, patterns, images, swatches, canvas_scale, own_size, warning } =
         ai::graphic_styles(data, visible_space.is_some(), page_patterns, doc.color_mode, visible_space, pattern_placement_known, names);
     if let Some(warning) = warning.filter(|note| !warnings.contains(note)) {
         warnings.push(warning);
@@ -976,7 +1034,7 @@ fn use_styles(
         let transform = trim.and_then(|t| t.transform);
         for style in &mut styles {
             if let Some(k) = scale {
-                super::build::scale_style(style, k);
+                super::build::scale_style(style, k, own_size);
                 style.appearance.keep_strokes_in_range();
             }
             if let Some(transform) = transform.filter(|&xf| xf != Affine::IDENTITY) {
@@ -1504,7 +1562,7 @@ mod ink_name_tests {
     use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint, Swatch};
     use vectorcraft_doc::{Appearance, PatternDef};
 
-    use super::{Arc, Document, HashMap, Imported, MAX_RESTORED_NAMES, Node, Rect, ai, restore_ink_names, restore_page_ink_names};
+    use super::{Arc, Document, HashMap, Imported, MAX_RESTORED_NAMES, NameLimit, Node, Rect, ai, restore_ink_names, restore_page_ink_names};
 
     const FULL: &str = "Full name";
 
@@ -1582,7 +1640,7 @@ mod ink_name_tests {
         for spot in [true, false] {
             let (mut page, _) = page();
             page.document.swatches.push(Swatch { name: short.into(), paint: Paint::solid(Color::gray(0.2)), global: true, spot });
-            restore_page_ink_names(&mut page, data.as_bytes(), ai::NameEncoding::default());
+            restore_page_ink_names(&mut page, data.as_bytes(), ai::NameEncoding::default(), NameLimit::POSTSCRIPT);
             assert_eq!(swatches(&page), ["Cut", "Plain", short]);
             if spot {
                 assert_eq!(page.warnings, [warning]);
@@ -1592,9 +1650,44 @@ mod ink_name_tests {
         }
 
         let (mut page, _) = page();
-        restore_page_ink_names(&mut page, data.as_bytes(), ai::NameEncoding::default());
+        restore_page_ink_names(&mut page, data.as_bytes(), ai::NameEncoding::default(), NameLimit::POSTSCRIPT);
         assert_eq!(swatches(&page), ["Cut", "Plain"]);
         assert!(page.warnings.is_empty());
+    }
+
+    /// The numbers of the shortened names count the inks whose names the document leaves out (one of
+    /// spaces) or has as another's (one past the length of a swatch's name).
+    #[test]
+    fn shortened_names_are_numbered_as_the_header_lists_them() {
+        let creator = crate::ai_editing::CREATOR_TEXT;
+        let inks = |listed: &[&str]| {
+            let colors = listed.iter().map(|n| format!("1 0 0 0 ({n})")).collect::<Vec<_>>().join("\n%%+ ");
+            let data = format!("%!PS-Adobe-3.0\n%%Creator: {creator}\n%%CMYKCustomColor: {colors}\n%%EndComments\n");
+            ai::shortened_inks(data.as_bytes(), ai::NameEncoding::default(), NameLimit::POSTSCRIPT).unwrap()
+        };
+        let cut = |c: &str, number: &str| format!("{}{number}", c.repeat(if number.is_empty() { 127 } else { 115 }));
+
+        let spaces = " ".repeat(127);
+        let [blank, a, b] = [" ", "A", "B"].map(|end| format!("{spaces}{end}"));
+        let expected = [(cut(" ", ""), blank.clone()), (cut(" ", " 2"), a.clone()), (cut(" ", " 3"), b.clone())];
+        assert_eq!(inks(&[&blank, &a, &b]), HashMap::from(expected));
+
+        let whole = "v".repeat(1025);
+        let short = ai::short_swatch_name(&whole).unwrap();
+        let other = format!("{}C", "v".repeat(127));
+        let expected = [(cut("v", ""), short.clone()), (cut("v", " 2"), short.clone()), (cut("v", " 3"), other.clone())];
+        assert_eq!(inks(&[&whole, &short, &other]), HashMap::from(expected));
+    }
+
+    /// Two shortened inks with one full name don't both take it.
+    #[test]
+    fn one_shortened_ink_takes_a_full_name() {
+        let (mut page, mut inks) = page();
+        page.document.swatches.push(Swatch { name: "Cut 2".into(), paint: Paint::solid(Color::gray(0.2)), global: true, spot: true });
+        inks.insert("Cut 2".into(), FULL.into());
+        restore_ink_names(&mut page, &inks, MAX_RESTORED_NAMES);
+        assert_eq!(swatches(&page), [FULL, "Plain", "Cut 2"]);
+        assert_eq!(links(&page), [FULL, FULL, "Plain", FULL, FULL]);
     }
 
     /// Past the limit a color loses its link, so none links to a swatch that isn't there.

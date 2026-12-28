@@ -14,7 +14,7 @@ use craft::ui::patterns::preferences::{PreferencesDraft as _, PreferencesState, 
 use craft::ui::runtime::memory::SaveKey;
 use serde_json::{Map, Value, json};
 use vectorcraft_engine::Prefs;
-use vectorcraft_engine::cmd::prefscmds::{PREF_CATEGORIES, PREF_GROUPS, spec};
+use vectorcraft_engine::cmd::prefscmds::{PREF_CATEGORIES, PREF_GROUPS, PREF_SPECS, PrefControl, PrefKind, PrefSpec, spec};
 
 use crate::VectorcraftApp;
 use crate::file_asks::{self, Owner};
@@ -22,13 +22,13 @@ use crate::i18n::LangExt as _;
 
 #[cfg(not(target_arch = "wasm32"))]
 mod agent_setup;
-mod controls;
-mod descriptions;
+use vectorcraft_ui_dialogs::prefs_dialog::controls;
+use vectorcraft_ui_dialogs::prefs_dialog::descriptions;
 mod model;
 pub(crate) mod moved;
-mod placement;
+use vectorcraft_ui_dialogs::prefs_dialog::placement;
 mod runtime;
-mod script_access;
+use vectorcraft_ui_dialogs::prefs_dialog::script_access;
 
 pub(crate) use descriptions::description;
 pub(crate) use placement::section_titles;
@@ -326,7 +326,6 @@ impl PrefsWindow {
 
     /// Reads the draft's text and choice values again, after any write to the draft.
     fn sync_strings(&mut self) {
-        use vectorcraft_engine::cmd::prefscmds::{PREF_SPECS, PrefKind};
         self.strings = PREF_SPECS
             .iter()
             .filter(|s| matches!(s.kind, PrefKind::Text | PrefKind::Choice(_)))
@@ -393,10 +392,27 @@ fn is_known(key: &str) -> bool {
     UI_FIELDS.iter().any(|f| f.0 == key) || spec(key).is_some() || PREF_GROUPS.contains(&key)
 }
 
+/// The on/off preferences that have an effect in the app on this platform, each with its place in the Preferences
+/// window: the page, or for one with a control elsewhere its category, and the section's title ("" for none).
+pub(crate) fn switches() -> impl Iterator<Item = (&'static PrefSpec, &'static str, &'static str)> {
+    let shown = |spec: &PrefSpec| {
+        matches!(spec.kind, PrefKind::Bool)
+            && !matches!(spec.control, PrefControl::Always(_))
+            && model::on_this_platform(spec.key)
+            // Only a page that hosts the web version hands files over.
+            && (spec.key != "hostSaveInPlace" || cfg!(target_arch = "wasm32"))
+    };
+    PREF_SPECS.iter().filter(move |spec| shown(spec)).map(|spec| match placement::place(spec.key) {
+        Some((page, section)) => (spec, page.id, section.title),
+        None => (spec, spec.category, ""),
+    })
+}
+
 /// Opens the window on `category` (matched ignoring case; General when it names none). OK writes only the rows
 /// changed in the window: a setting changed some other way while it is open (a command, a panel menu, a script)
-/// keeps its new value.
+/// keeps its new value. A setting that a held key inverts goes back first, so the window shows its own value.
 pub fn open(app: &mut VectorcraftApp, category: Option<&str>) {
+    crate::shortcuts::end_held_switches(app);
     crate::original_editor::open(app);
     let mut draft = SettingsDraft::default();
     // One key per preference or group (the flattener presets have commands of their own).
@@ -457,6 +473,15 @@ pub fn open(app: &mut VectorcraftApp, category: Option<&str>) {
     w.state.selected = selected.to_string();
     w.sync_strings();
     app.prefs = Some(Box::new(w));
+}
+
+/// Opens the window on `page`, or turns the open one to it.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn go_to(app: &mut VectorcraftApp, page: &'static str) {
+    match &mut app.prefs {
+        Some(window) => window.go_to = Some(page),
+        None => open(app, Some(page)),
+    }
 }
 
 /// One pass of the window, while it is open. The window leaves `app` for the pass so its model can use the app.
@@ -537,6 +562,15 @@ pub fn confirm(app: &mut VectorcraftApp) -> Result<Value, String> {
 pub(crate) fn cancel(app: &mut VectorcraftApp) {
     if let Some(mut w) = app.prefs.take() {
         (Live { app: &mut *app, w: &mut w }).cancel();
+    }
+}
+
+/// Shows `value`, which a command just saved as the preference `key`, in the row of the open window. A row the user
+/// has edited there keeps the edit.
+pub(crate) fn show_saved(app: &mut VectorcraftApp, key: &str, value: &Value) {
+    if let Some(w) = app.prefs.as_mut() {
+        w.read_external(key, value);
+        w.sync_strings();
     }
 }
 

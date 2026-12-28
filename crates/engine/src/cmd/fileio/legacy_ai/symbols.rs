@@ -183,7 +183,7 @@ fn live_symbols(d: &Document, n: &Node, within: Option<&PlacedDocument>, depth: 
                 looked.emit(name, f);
             }
             NodeKind::PlacedDocument(p) if depth < MAX_DEPTH => {
-                let p = within.map_or_else(|| (**p).clone(), |outer| p.within(outer));
+                let p = within.map_or_else(|| (**p).clone(), |outer| p.within(outer, Some(d)));
                 let key = (p.key.clone(), depth);
                 if !looked.files.contains_key(&key) {
                     if !looked.take() {
@@ -574,7 +574,7 @@ mod tests {
         let inner = placed("inner");
         let frame = craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0);
         let leaf = Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: "S".into(), xf: Affine::IDENTITY });
-        d.keep_placed_read(&inner.within(&outer), Arc::new(vec![]), (Document::new(100.0, 100.0), leaf, frame));
+        d.keep_placed_read(&inner.within(&outer, None), Arc::new(vec![]), (Document::new(100.0, 100.0), leaf, frame));
         let child = Arc::new(Node::new(NodeId(2), NodeKind::PlacedDocument(Box::new(inner.clone()))));
         let art = Node::group(NodeId(3), vec![child; 20]);
         d.keep_placed_read(&outer, Arc::new(vec![]), (Document::new(100.0, 100.0), art, frame));
@@ -587,11 +587,11 @@ mod tests {
             live_symbols(&d, &node, None, 0, &mut looked, &mut |name| {
                 names.insert(name.to_string());
             });
-            assert_eq!(names, HashSet::from([format!("{RESOURCE_PREFIX}{}/S", inner.within(&outer).key)]));
+            assert_eq!(names, HashSet::from([format!("{RESOURCE_PREFIX}{}/S", inner.within(&outer, None).key)]));
         }
         assert_eq!(FILES_LOOKED.with(std::cell::Cell::get), 2);
         let outer_names = &looked.files[&(outer.key.clone(), 0)];
-        let inner_names = &looked.files[&(inner.within(&outer).key, 1)];
+        let inner_names = &looked.files[&(inner.within(&outer, None).key, 1)];
         assert!(Arc::ptr_eq(outer_names.iter().next().unwrap(), inner_names.iter().next().unwrap()));
     }
 

@@ -140,7 +140,7 @@ fn locate(app: &mut VectorcraftApp, finding: &Value) {
     let selected = match app.run("select.set", json!({ "ids": ids })) {
         Ok(result) => result,
         Err(error) => {
-            app.ui.status = error;
+            app.status(error);
             return;
         }
     };
@@ -150,12 +150,12 @@ fn locate(app: &mut VectorcraftApp, finding: &Value) {
     if found > 0
         && let Err(error) = app.run(crate::addons::arrange::ZOOM, json!({}))
     {
-        app.ui.status = error;
+        app.status(error);
         return;
     }
     let warning = tl!("Some affected artwork could not be selected. Unlock it or its artboard, or leave isolation mode, then try again.");
     if found < ids.len() {
-        app.ui.status = warning.to_string();
+        app.status(warning);
     } else if app.ui.status == warning {
         app.ui.status.clear();
     }

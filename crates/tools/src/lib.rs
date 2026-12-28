@@ -25,8 +25,10 @@ pub mod distort;
 pub mod draw2;
 pub mod drawn;
 pub mod extra;
+pub mod fit_text;
 pub mod guides;
 pub mod intertwine;
+pub mod marks;
 pub mod meshblend;
 pub mod meshedit;
 pub mod mirror;
@@ -78,6 +80,7 @@ mod cursor;
 mod input;
 mod kept_patterns;
 mod readout;
+mod swatch_place;
 
 pub use context::{
     DEFAULT_THEME_HANDLE_SIDE, GlyphSnap, MarqueeMode, PaintDefaults, PixelOp, PixelSnap, ScreenFrame, ToolContext, anchor_size_delta,
@@ -88,6 +91,7 @@ pub(crate) use input::PressCmd;
 pub use input::{Action, Mods, PenPose, PointerEvent, PointerKind, ToolKey};
 pub use kept_patterns::KeptPatterns;
 pub use readout::Readout;
+pub use swatch_place::{SwatchPlace, SwatchPlaces};
 
 /// Visual feedback drawn by the UI in screen space (coordinates here are document space).
 #[derive(Clone, Debug, PartialEq)]
@@ -163,7 +167,8 @@ pub enum SurroundingUnit {
 /// What a click would act on ([`Tool::hover_object`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct HoverTarget {
-    /// The object: what the Eyedropper reads or changes, or the path a Type tool uses.
+    /// The object: what the Eyedropper reads or changes, or the type a Type tool edits or the path it
+    /// uses.
     pub id: NodeId,
     /// An arrow (document units) from the path to the side of it that new type along it takes; None
     /// when the click sets no type along a path.
@@ -232,6 +237,14 @@ pub trait Tool: Send {
     }
     /// Replace the picked mesh points after a command renumbered some, during a drag too.
     fn keep_mesh_points(&mut self, _picked: meshedit::MeshPointSelection) {}
+    /// Were the held mesh points picked together with the selection (by a marquee or a Lasso loop), so
+    /// that Direct Selection moves both? The session hands this over with the points.
+    fn mesh_points_join_selection(&self) -> bool {
+        false
+    }
+    /// Take over what [`Tool::mesh_points_join_selection`] said of the points another tool held, after
+    /// [`Tool::keep_mesh_points`].
+    fn set_mesh_points_join_selection(&mut self, _join: bool) {}
     /// Move the pending selection restoration along with a Type or Eyedropper text range.
     fn replace_text_reselection(&mut self, _before: Option<DrawingSelection>) -> Option<DrawingSelection> {
         None
@@ -324,8 +337,9 @@ pub trait Tool: Send {
     fn wants_text(&self) -> bool {
         false
     }
-    /// The tool a gradient stop's one-shot pick switches back to after its click (the Eyedropper
-    /// armed by the Gradient panel's eyedropper); None when no such pick is armed.
+    /// The tool a one-shot pick for a gradient stop, a freeform point or the active fill or stroke
+    /// switches back to after its click (the Eyedropper armed by the Gradient panel's or the Fill and
+    /// Stroke popover's eyedropper); None when no such pick is armed.
     fn returns_to(&self) -> Option<&str> {
         None
     }
@@ -333,6 +347,11 @@ pub trait Tool: Send {
     /// ([`Self::value_box_open`]), which takes only the characters a value can hold.
     fn text_input(&mut self, _cx: &ToolContext, _s: &str) -> Vec<Action> {
         vec![]
+    }
+    /// The text [`Self::text_input`] would insert for `s` now, such as a document's own quote for a
+    /// straight one; `None` when it would insert nothing.
+    fn text_as_inserted(&self, _cx: &ToolContext, _s: &str) -> Option<String> {
+        None
     }
     /// Is the tool's on-canvas value box ([`value_box::ValueBox`]) open? Digits, Backspace and Tab
     /// then go to it, ahead of the shortcuts, while every other key keeps its meaning.
@@ -394,7 +413,7 @@ pub trait Tool: Send {
     }
     /// The object a click at `p` with `mods` would act on, which the canvas outlines while the
     /// pointer is there: the Eyedropper's source, as Smart Guides › Object Highlighting says, and
-    /// the path a Type tool would set type in or along, whatever it says. None when a click there
+    /// the type a Type tool would edit or the path it would set type in or along, whatever it says. None when a click there
     /// acts on no object, or the tool does not name one.
     fn hover_object(&self, _cx: &ToolContext, _p: Point, _mods: Mods) -> Option<HoverTarget> {
         None
@@ -426,19 +445,36 @@ pub trait Tool: Send {
     fn after_command(&mut self, _cx: &ToolContext) -> Vec<Action> {
         vec![]
     }
+    /// Does the tool hold points that it names by number, which a command from outside it can change
+    /// ([`Self::after_command`])? Direct Selection holds the points it picked on a blend's spine, and the point or
+    /// segment of a spine it pressed or drags.
+    fn holds_numbered_points(&self) -> bool {
+        false
+    }
     /// The undo history moved outside the tool (an edit, Undo or Redo the tool did not make), or
     /// another document became active. The Blend tool drops its first pick and stops adding to the
     /// blend it just made.
     fn history_moved(&mut self) {}
     /// The meshes and envelopes whose points the drag under way names by index, from its press on.
-    /// The session ends the drag when a command from outside the tool adds or removes their lines.
+    /// Points that only move along with the selection count once the drag has begun. The session ends the drag when a command from outside the tool adds or removes their lines.
     fn dragged_meshes(&self) -> Vec<NodeId> {
         vec![]
     }
-    /// The paths whose anchors or segments the drag under way names by index though they aren't
-    /// selected, once it has begun. The session ends the drag when a command from outside the tool
-    /// numbers them anew.
+    /// The blend whose spine points or segments the drag under way names by index, once it has begun. The session
+    /// ends the drag when a command from outside the tool numbers them anew.
+    fn dragged_spine(&self) -> Option<NodeId> {
+        None
+    }
+    /// The paths, and the type on a path, whose anchors or segments the drag under way names by index,
+    /// once it has begun. Include paths whose selected anchors or segments the drag moves. The session
+    /// ends the drag when a command from outside the tool numbers them anew.
     fn dragged_paths(&self) -> Vec<NodeId> {
+        vec![]
+    }
+    /// The paths, the type on a path and the blends (for their spines) whose points or segments the press under way
+    /// names by index, while its drag has not begun. When an edit from outside the tool numbers them anew, the
+    /// session drops the press ([`Self::drop_press`]) before the tool gets its next drag or release.
+    fn pressed_art(&self) -> Vec<NodeId> {
         vec![]
     }
     /// The anchors of other paths that move with the direct-selected ones when an arrow key nudges
@@ -446,8 +482,13 @@ pub trait Tool: Send {
     fn nudged_along(&self, _cx: &ToolContext) -> Vec<Value> {
         vec![]
     }
-    /// A press on the canvas did not reach the tool: it went to the view tools (held Space, the
-    /// middle button), or with Cmd/Ctrl held to the selection tool the session lends. The Live Paint Bucket counts it among the clicks a triple-click compares.
+    /// The picked mesh points that an arrow key moves with the rest of the selection, instead of their whole
+    /// meshes, as the `meshPoints` of `object.nudge`.
+    fn nudged_mesh_points(&self, _cx: &ToolContext) -> Vec<Value> {
+        vec![]
+    }
+    /// A press on the canvas went to a view tool, the borrowed selection tool, or the Plane
+    /// Switching Widget. The Live Paint Bucket counts it among the clicks a triple-click compares.
     fn press_elsewhere(&mut self) {}
     /// Time passes while the pointer button is held (`dt` seconds since the last tick, whether or
     /// not the pointer moved): tools that keep working while the brush holds still (Twirl, Pucker,
@@ -535,6 +576,8 @@ pub fn create(id: &str) -> Box<dyn Tool> {
         quickpen::ID => Box::new(quickpen::QuickPenTool::default()),
         // Not in the toolbar: `file.place.queue` loads it.
         "place" => Box::new(place::PlaceTool::default()),
+        // Not in the toolbar: `type.fitTextToPath` loads it.
+        fit_text::ID => Box::new(fit_text::FitTextTool::default()),
         three_point_arc::ID => Box::new(three_point_arc::ThreePointArcTool::default()),
         other => symbolism::create(other)
             .or_else(|| builder::create(other))
@@ -1044,6 +1087,7 @@ pub(crate) mod testutil {
             deferred_text_preview: false,
             selection: s,
             cancel_selection: None,
+            fit_bounds: None,
             zoom: 1.0,
             marquee_mode: MarqueeMode::Touching,
             new_art_basic: true,

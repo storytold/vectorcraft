@@ -195,7 +195,7 @@ fn swatch_new(s: &mut Session, p: &Value) -> Result<Value> {
             let paint = match swatch_paint(s, p, source, C)? {
                 Some(paint) => paint,
                 None if nested.is_some() => return Err(bad(C, "`paint` must give a color, swatch, gradient or pattern")),
-                None => s.paint.fill.clone(),
+                None => s.paint.shown(true),
             };
             // `tint` alone: that tint of the global colour the current fill links to.
             match (super::paint::tint_param(source, C)?, &paint) {
@@ -1014,8 +1014,9 @@ fn edit_brush_library(d: &mut Document, edit: &mut dyn FnMut(&mut vectorcraft_br
 /// `new` (a definition as written after an edit) with the parts of `raw` (its stored entry) that
 /// `base` (the definition as read from `raw` and written before the edit) does not hold. An object
 /// keeps the fields of `raw` that `base` leaves out, and drops the fields that `base` holds and
-/// `new` leaves out. An array takes the length of `new`, each element merged with the element at
-/// the same index in `raw`. An object's automatic layer name under its earlier key is dropped when
+/// `new` leaves out. An array takes the length of `new`, each element merged with the one it was in
+/// `raw`: the one with its `id`, as elements before it may have gone, else the one at the same index.
+/// An element whose `id` is new to the array has none. An object's automatic layer name under its earlier key is dropped when
 /// `base` holds it: a definition with both keys can't be read.
 pub(super) fn merge_stored(raw: Value, base: &Value, new: Value) -> Value {
     match (raw, new) {
@@ -1034,11 +1035,25 @@ pub(super) fn merge_stored(raw: Value, base: &Value, new: Value) -> Value {
             out.extend(raw.into_iter().filter(|(k, _)| base.get(k.as_str()).is_none()));
             Value::Object(out)
         }
-        (Value::Array(raw), Value::Array(new)) => {
-            let mut raw = raw.into_iter();
-            let merged = new.into_iter().enumerate().map(|(i, v)| match raw.next() {
-                Some(r) => merge_stored(r, base.get(i).unwrap_or(&Value::Null), v),
-                None => v,
+        (Value::Array(mut raw), Value::Array(new)) => {
+            let id = |v: &Value| v.get("id").and_then(Value::as_u64);
+            // Where each id is in `base`, which holds the elements of `raw` in their order; `None` for
+            // an id that several have.
+            let mut places: HashMap<u64, Option<usize>> = HashMap::new();
+            for (i, v) in base.as_array().into_iter().flatten().enumerate() {
+                if let Some(id) = id(v) {
+                    places.entry(id).and_modify(|place| *place = None).or_insert(Some(i));
+                }
+            }
+            let merged = new.into_iter().enumerate().map(|(i, v)| {
+                let place = match id(&v).filter(|_| !places.is_empty()) {
+                    Some(id) => places.get(&id).map(|place| place.unwrap_or(i)),
+                    None => Some(i),
+                };
+                match place.and_then(|i| Some((i, raw.get_mut(i)?))) {
+                    Some((i, r)) => merge_stored(r.take(), base.get(i).unwrap_or(&Value::Null), v),
+                    None => v,
+                }
             });
             Value::Array(merged.collect())
         }

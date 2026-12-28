@@ -375,7 +375,7 @@ impl Builder {
         let undrawable = unchecked.is_some_and(|blob| vectorcraft_render::reduced_size(&blob.bytes).is_none());
         let used = match (&read, known) {
             // A picture this large is refused before it is decoded.
-            (Err(_), Some(bytes)) if bytes > vectorcraft_doc::MAX_RASTER_ALLOC => 0,
+            (Err(_), Some(bytes)) if bytes > vectorcraft_doc::raster_allowance(file) => 0,
             (Ok(_), Some(_)) if undrawable => 0,
             (_, Some(bytes)) => bytes,
             (Ok(r), None) => rgba(r.width, r.height),

@@ -2,8 +2,8 @@ use std::collections::HashSet;
 
 use vectorcraft_doc::{NodeId, Selection};
 use vectorcraft_flatten::{
-    Applied, Plan, Targets, apply, apply_with_repeat_placement, can_hold_group_effects, group_clip_layers, group_flattened_layers,
-    needs_selected_repeat_placement, place_selected_repeat_sources, plan, plan_placed_sources, see_through_clip_layers,
+    Applied, Plan, Targets, apply, apply_with_repeat_placement, can_hold_group_effects, flattened_clip_layers, group_clip_layers,
+    group_flattened_layers, needs_selected_repeat_placement, place_selected_repeat_sources, plan, plan_placed_sources, see_through_clip_layers,
 };
 use vectorcraft_render::effects::stroke::trims_inner_lobes;
 
@@ -45,8 +45,9 @@ pub(super) fn flatten(s: &mut Session, p: &Value) -> Result<Value> {
         fields.remove("warning");
         fields.remove("warningDetails");
     }
-    // A placed document whose file can't be read stays linked, also when nothing else changes.
-    let noted = applied.file_warnings();
+    // A placed document whose file can't be read stays linked, also when nothing else changes, and so
+    // does clipping type that can't become outlines.
+    let noted = applied.left_warnings();
     if !noted.is_empty() {
         let mut details = out["warningDetails"].as_array().cloned().unwrap_or_default();
         details.extend(noted.into_iter().map(Value::from));
@@ -59,9 +60,10 @@ pub(super) fn flatten(s: &mut Session, p: &Value) -> Result<Value> {
 /// Plan and apply the flattening using the current trimming setting. `applied` takes what is left to
 /// report ([`Applied`]).
 fn flatten_targets(s: &mut Session, Targets { roots: named, clip_layers }: Targets, mut o: FlattenOptions, applied: &mut Applied) -> Result<Value> {
-    o.in_layers = true;
+    (o.in_layers, o.whole_effects) = (true, true);
     let mut src = s.doc()?.doc.clone();
-    let clip_layers = see_through_clip_layers(&src, &clip_layers, &o)?;
+    o.target_clip_layers = clip_layers;
+    let clip_layers = flattened_clip_layers(&src, &o.target_clip_layers, &named, &o)?;
     let mut roots = named.clone();
     if !clip_layers.is_empty() {
         let groups;
@@ -73,14 +75,18 @@ fn flatten_targets(s: &mut Session, Targets { roots: named, clip_layers }: Targe
     }
     let failed = vectorcraft_render::decode_failures();
     let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
+    let contours = rasterfx::contour_counts();
     let left_out = rasterfx::LeftOut::so_far();
     let uncut_before = vectorcraft_render::addons::halftone::uncut_strokes();
     let place_sources = needs_selected_repeat_placement(&src, &roots, &o);
     let planned = if place_sources { None } else { Some(plan(&src, &roots, &o, true, None)?.with_art_of_kept_layers(&src, &o)) };
     let planning_warnings = |d: &Document, planned: &Plan| {
-        let drawn =
-            [rasterfx::undecoded_warning(failed), rasterfx::rasterize_band_warning(band_fallbacks), rasterfx::uncut_strokes_warning(uncut_before)];
-        let mut warnings = drawn.into_iter().flatten().map(str::to_owned).collect::<Vec<_>>();
+        let drawn = rasterfx::undecoded_warning(failed)
+            .into_iter()
+            .chain(rasterfx::rasterize_band_warning(band_fallbacks))
+            .chain(rasterfx::contour_warnings(contours))
+            .chain(rasterfx::uncut_strokes_warning(uncut_before));
+        let mut warnings = drawn.map(str::to_owned).collect::<Vec<_>>();
         // The objects that are not flattened keep their effects.
         if planned.flat.iter().flat_map(|f| &f.roots).any(|id| d.node(*id).is_some_and(|n| can_hold_group_effects(d, n))) {
             rasterfx::note_left_out(left_out, &mut warnings);
@@ -101,7 +107,8 @@ fn flatten_targets(s: &mut Session, Targets { roots: named, clip_layers }: Targe
         let ids: Vec<u64> = kept.iter().map(|i| i.0).collect();
         return Ok(json!({ "ids": ids, "rasterized": 0, "vector": 0, "options": options }));
     }
-    let flatten = |d: &mut Document, sel: &mut Selection, placed: &mut HashSet<NodeId>| -> Result<(Vec<NodeId>, usize, usize, Vec<NodeId>)> {
+    type Flattened = (Vec<NodeId>, usize, usize, Vec<NodeId>);
+    let flatten = |d: &mut Document, sel: &mut Selection, placed: &mut HashSet<NodeId>| -> Result<(Flattened, bool)> {
         let before = d.clone();
         let threaded = crate::cmd::threads::frames(d);
         // The same groups, with the same ids, as in `src`, which the plan is made of.
@@ -137,9 +144,12 @@ fn flatten_targets(s: &mut Session, Targets { roots: named, clip_layers }: Targe
         // text they show.
         crate::cmd::threads::leave_threads(d, &threaded);
         applied.wrap_dropped |= drop_costly_wraps(&before, d, &out.0, &applied.covered);
-        Ok(out)
+        // Type that can't become outlines stays as it is.
+        let changed = !before.same_outside_layers(d) || !crate::cmd::plugin::same_art(&before.layers, &d.layers);
+        Ok((out, changed))
     };
-    let ((ids, vector, rasterized, linked), wrap_dropped) = with_dropped(|| s.edit_with_placed_backdrops("Flatten Transparency", flatten))?;
+    let ((ids, vector, rasterized, linked), wrap_dropped) =
+        with_dropped(|| s.edit_with_placed_backdrops_if_changed("Flatten Transparency", flatten))?;
     applied.wrap_dropped |= wrap_dropped;
     let mut out = json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>(), "rasterized": rasterized, "vector": vector, "options": options });
     if !linked.is_empty() {

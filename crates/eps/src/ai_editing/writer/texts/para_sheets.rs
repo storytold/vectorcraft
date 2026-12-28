@@ -1,5 +1,7 @@
 //! The paragraph styles of the text document (`/0 /6`), as the reader's `Texts::para` reads them:
-//! [`Sheets`] whose attributes are in key 5 and whose base is in key 6, as a paragraph run's are.
+//! [`Sheets`] whose attributes are in key 5 and whose base is in key 6, as a paragraph run's are. The
+//! character attributes a style gives type are in key 32 of its attributes, with the keys of a
+//! character sheet's: `Texts::para_characters` reads them.
 
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::{HyphenationOptions, JustificationOptions, Kinsoku, ParaStyle, TabStop, TextStyleDef};
@@ -9,7 +11,7 @@ use super::{MAX_LENGTH, MOJIKUMI, TextDoc, V, dict, held_para, hyphenation_entri
 use crate::import::{MAX_PARA_STYLE_TABS, NORMAL_PARA_STYLE};
 
 /// What the text document leaves out of the document's paragraph styles.
-pub(in crate::ai_editing) const PARAGRAPH_STYLES: &str = "attributes of paragraph styles other than alignment, indents, space before and after, hyphenation on or off and its options, justification spacing and auto leading, tab stops (without leaders, decimal ones aligned on a period, and up to the number the editing data has for styles), right-to-left direction, Kinsoku set, Kinsoku Shori Type, Burasagari, Bunri-Kinshi and built-in Mojikumi set, and paragraph styles without a name, with the name of an earlier one, with a name longer than 256 bytes, past the 4,095th or past the size the editing data has for styles are left out of the editing data for other apps";
+pub(in crate::ai_editing) const PARAGRAPH_STYLES: &str = "attributes of paragraph styles other than alignment, indents, space before and after, hyphenation on or off and its options, justification spacing and auto leading, tab stops (without leaders, decimal ones aligned on a period, and up to the number the editing data has for styles), right-to-left direction, Kinsoku set, Kinsoku Shori Type, Burasagari, Bunri-Kinshi, built-in Mojikumi set and the character attributes that the editing data has for character styles, and paragraph styles without a name, with the name of an earlier one, with a name longer than 256 bytes, past the 4,095th or, with their fonts, past the size the editing data has for styles are left out of the editing data for other apps; a font family or a font style set alone also sets the inherited other, and a stroke set without a weight also sets the inherited weight";
 
 /// The keys of a paragraph style's sheet: its attributes and the sheet it is based on.
 const ATTRIBUTES: u32 = 5;
@@ -17,6 +19,9 @@ const BASED_ON: u32 = 6;
 
 /// The key of the tab stops.
 const TABS: u32 = 30;
+
+/// The key of the character attributes a style gives type ([`TextDoc::set_para_characters`]).
+pub(super) const CHARACTERS: u32 = 32;
 
 /// The key of right-to-left direction, which a paragraph's attributes hold only when it is on.
 const RIGHT_TO_LEFT: u32 = 33;
@@ -37,13 +42,10 @@ impl ParaSheets {
     pub(super) fn of(defs: &[TextStyleDef], scale: impl Fn(&str) -> f64, mut room: impl FnMut(&V) -> bool) -> Self {
         let mut normals = defs.iter().filter(|d| d.name == NORMAL_PARA_STYLE);
         let at = scale(NORMAL_PARA_STYLE);
-        // The sheets hold no character attributes.
-        let define = |d: &TextStyleDef, base: &ParaStyle, at: f64| {
-            let (style, set, held) = defined(base, &d.attrs, at);
-            (style, set, held && d.char_attrs.is_empty())
-        };
+        // The character attributes the styles give type are added later, with a report of their own
+        // ([`TextDoc::set_para_characters`]).
         let base = ParaStyle::default();
-        let (mut normal, _, mut held) = normals.next().map_or((base.clone(), Map::new(), true), |d| define(d, &base, at));
+        let (mut normal, _, mut held) = normals.next().map_or((base.clone(), Map::new(), true), |d| defined(&base, &d.attrs, at));
         // The attributes of Normal, and those its sheet writes: left-to-right is the key left out.
         let sheet = |normal: &ParaStyle| {
             let whole = attributes(normal, &normal.tabs, at);
@@ -64,7 +66,7 @@ impl ParaSheets {
         let mut stops = MAX_PARA_STYLE_TABS.saturating_sub(normal.tabs.len());
         sheets.add(defs.iter().filter(|d| d.name != NORMAL_PARA_STYLE), |d| {
             let at = scale(&d.name);
-            let (mut style, mut set, mut held) = define(d, &normal, at);
+            let (mut style, mut set, mut held) = defined(&normal, &d.attrs, at);
             if style.tabs.len() > stops && set.remove("tabs").is_some() {
                 (style.tabs, held) = (normal.tabs.clone(), false);
             }
@@ -87,8 +89,15 @@ impl ParaSheets {
         let new_type = attributes(&ParaStyle::default(), &[], 1.0);
         // The options and tab stops a Normal without their keys leaves at the values of `unset`.
         self.0.any()
+            || self.0.own(0, CHARACTERS).is_some()
             || !new_type.iter().all(|(k, v)| self.0.gives(0, *k, v))
             || unset(&new_type).iter().any(|(k, v)| self.0.sets(0, *k) && !self.0.gives(0, *k, v))
+    }
+
+    /// The place of the sheet a paragraph styled `p` names: Normal's for one in no style that is
+    /// written.
+    pub(super) fn place(&self, p: &ParaStyle) -> usize {
+        self.0.place(p.style_name.as_deref()).unwrap_or(0)
     }
 
     /// The sheet a paragraph styled `p` names and the attributes its run keeps at `scale`, with the

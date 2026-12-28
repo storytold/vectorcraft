@@ -9,6 +9,7 @@ impl Interp<'_> {
     // ---------- the operators ----------
 
     fn replace_path_with_stroke_outline(&mut self) -> Res {
+        let unsure = self.g.path_unsure;
         let bp = self.take_path();
         let outline = self.stroke_outline(&bp)?;
         if outline.elements().len() >= MAX_PATH {
@@ -17,6 +18,7 @@ impl Interp<'_> {
         self.g.cur = outline.elements().iter().rev().find_map(|e| e.end_point());
         self.g.start = self.g.cur;
         self.g.path = outline;
+        self.g.path_unsure = unsure;
         Ok(())
     }
 
@@ -90,8 +92,10 @@ impl Interp<'_> {
             Gsave => self.gsave()?,
             Grestore => {
                 let unpainted = self.out.unpainted(self.saved.len(), &self.g.clips);
+                // Nothing shows on the null device, an unpainted path included.
+                let null = self.g.null;
                 self.grestore_to_save()?;
-                if let Some(path) = unpainted {
+                if let Some(path) = unpainted.filter(|_| !null) {
                     self.out.push(path, &self.g.clips);
                 }
             }
@@ -466,6 +470,7 @@ impl Interp<'_> {
                 let b = self.clip_bounds()?;
                 self.take_path();
                 self.g.path = b.to_path(0.1);
+                self.g.path_unsure = self.clip_unsure();
                 self.g.cur = Some(b.origin());
                 self.g.start = self.g.cur;
             }
@@ -486,7 +491,7 @@ impl Interp<'_> {
             Clip | EoClip => {
                 self.spend_elements(self.g.path.elements().len())?;
                 let bp = self.g.path.clone();
-                self.clip_with(bp, if op == EoClip { FillRule::EvenOdd } else { FillRule::NonZero });
+                self.clip_with_outlines(bp, if op == EoClip { FillRule::EvenOdd } else { FillRule::NonZero }, self.g.path_unsure);
             }
             RectClip => {
                 let bp = self.rects()?;
@@ -494,10 +499,12 @@ impl Interp<'_> {
                 self.clip_with(bp, FillRule::NonZero);
             }
             Fill | EoFill => {
+                self.path_painted(false);
                 let bp = self.take_path();
                 self.fill_path(bp, if op == EoFill { FillRule::EvenOdd } else { FillRule::NonZero })?;
             }
             Stroke => {
+                self.path_painted(true);
                 let bp = self.take_path();
                 self.stroke_path(bp)?;
             }

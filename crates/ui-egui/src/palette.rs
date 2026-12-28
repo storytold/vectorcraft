@@ -1,5 +1,5 @@
-//! The command palette: the commands a pick runs, the tools, the panels and the Effect menu's
-//! items as the framework palette's entries, with their search index.
+//! The command palette: the commands a pick runs, the tools, the panels and their options, and the
+//! Effect menu's items as the framework palette's entries, with their search index.
 
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
@@ -17,7 +17,10 @@ use crate::i18n::{Lang, LangExt as _};
 use crate::prefs_dialog::moved::{of_command, window_command};
 use crate::{VectorcraftApp, menus};
 
+mod panel_options;
 mod settings;
+
+pub(crate) use panel_options::say_state;
 
 /// Engine commands the palette leaves out, each with the UI command of the same name that runs it
 /// the way the panels and menus do: (engine id, UI command id). The Layers panel's Delete
@@ -152,12 +155,15 @@ impl Draft {
             let name = format!("{path} › {label}");
             return if self.keyed { format!("{name} ({})", self.id) } else { name };
         }
-        // A built-in effect's label translates by its effect id first, as the Effect menu's does. A
-        // filter or live-effect plug-in's name and submenu are the ones its translations give in `lang`.
-        let label = match self.id.strip_prefix("effect:") {
-            _ if !self.translates => crate::dialogs::plugin::item_label_in(&self.id, lang.code()).unwrap_or(self.label.as_str()),
-            Some(effect) => crate::i18n::tr_id(lang, effect, &self.label),
-            None => crate::i18n::tr(lang, &self.label),
+        let label = if let Some(id) = self.id.strip_prefix("tool:") {
+            vectorcraft_tools::tool_info(id).map(|tool| crate::i18n::tool_name(lang, tool)).unwrap_or(std::borrow::Cow::Borrowed(self.label.as_str()))
+        } else {
+            // Effects and filters use the same names as their menu items.
+            std::borrow::Cow::Borrowed(match self.id.strip_prefix("effect:") {
+                _ if !self.translates => crate::dialogs::plugin::item_label_in(&self.id, lang.code()).unwrap_or(self.label.as_str()),
+                Some(effect) => crate::i18n::tr_id(lang, effect, &self.label),
+                None => crate::i18n::tr(lang, &self.label),
+            })
         };
         let path = match self.translates {
             true => std::borrow::Cow::Borrowed(self.path.as_str()),
@@ -205,6 +211,10 @@ pub(crate) fn listed_engine_commands() -> impl Iterator<Item = &'static vectorcr
     })
 }
 
+/// The UI commands that are no result of their own ([`drafts`] tells why).
+const UI_SKIPPED: [&str; 5] =
+    ["plugin.dialog", crate::scripts_menu::COMMAND, PALETTE_TOGGLE, crate::shortcuts::switches::TOGGLE, crate::shortcuts::switches::WHILE_HELD];
+
 /// The palette's results before their names are made distinct: every listed engine command and
 /// plug-in command, UI command, tool, panel and Effect menu item.
 fn drafts() -> Vec<Draft> {
@@ -219,9 +229,9 @@ fn drafts() -> Vec<Draft> {
     // script of the Scripts folder runs from File › Scripts, by its path. The palette's own toggle
     // is no result ([`PALETTE_TOGGLE`]). A UI command that wraps an engine command, or has an
     // engine command's id, takes that command's menu path, so a search for the path still finds it.
-    // A UI command that only answers when it runs with no params is no result either.
-    let skipped = ["plugin.dialog", crate::scripts_menu::COMMAND, PALETTE_TOGGLE];
-    for c in menus::UI_COMMANDS.iter().filter(|c| !skipped.contains(&c.0) && !crate::shortcut_editor::UI_ANSWERS.contains(&c.0)) {
+    // A UI command that only answers when it runs with no params is no result either, nor are the two that only a row of
+    // Keyboard Shortcuts gives their params.
+    for c in menus::UI_COMMANDS.iter().filter(|c| !UI_SKIPPED.contains(&c.0) && !crate::shortcut_editor::UI_ANSWERS.contains(&c.0)) {
         let engine = WRAPPED.iter().find(|(_, ui)| *ui == c.0).map_or(c.0, |(engine, _)| *engine);
         let engine = vectorcraft_engine::find_command(engine);
         let path = engine.map(|e| e.menu.join(" › ")).unwrap_or_default();
@@ -536,7 +546,7 @@ fn tool_home(app: &VectorcraftApp, tool: &str) -> String {
     let lang = crate::i18n::current();
     let place = |name: &str, shown: Option<&str>| match shown.filter(|s| *s != tool).and_then(vectorcraft_tools::tool_info) {
         // The tool goes in first, so a toolbar named with a placeholder keeps its name.
-        Some(t) => crate::i18n::fmt(tl!("{toolbar}, in the {tool} group"), &[("tool", crate::i18n::tr(lang, t.label)), ("toolbar", name)]),
+        Some(t) => crate::i18n::fmt(tl!("{toolbar}, in the {tool} group"), &[("tool", &crate::i18n::tool_name(lang, t)), ("toolbar", name)]),
         None => name.to_string(),
     };
     // Tab hides every toolbar with the panels, as the main window's shell left it.
@@ -616,10 +626,11 @@ fn entries_with(app: &VectorcraftApp, lang: Lang, every: bool) -> (Vec<HelpEntry
     let tools = crate::icons::ToolIcons::of(&app.session.prefs);
     let drafts = named_drafts(lang);
     let params = params_texts(&drafts);
+    let generate_image = (!crate::artcraft_generate::listed(app)).then(|| format!("panel:{}", crate::artcraft_generate::ID));
     let commands = drafts
         .iter()
         .zip(params)
-        .filter(|(d, _)| d.id != menus::TODO)
+        .filter(|(d, _)| d.id != menus::TODO && generate_image.as_ref() != Some(&d.id))
         .enumerate()
         .map(|(at, (d, params))| {
             let home = homes.get(&d.id);
@@ -702,12 +713,13 @@ fn entries(app: &VectorcraftApp, lang: Lang) -> Vec<HelpEntry> {
     entries_with(app, lang, app.session.prefs.search_finds_settings).0
 }
 
-/// What the palette's entries are built from besides the tool homes: the catalog's generation
-/// (the language, the plug-ins, the Scripts folder, the shortcuts and the fonts), whether the
-/// homes follow the native menu bar, and what the settings inside windows are listed from.
+/// What the palette's entries are built from besides the tool homes: the catalog's generation,
+/// the Scripts folder's listing for Add Command, whether the homes follow the native menu bar,
+/// and what the settings inside windows are listed from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct BuildKey {
     catalog: u64,
+    scripts: u64,
     native: bool,
     /// The host state the settings inside windows are listed by, while they are (`searchFindsSettings`).
     settings: Option<crate::prefs_dialog::SettingsHost>,
@@ -718,6 +730,7 @@ impl BuildKey {
     fn of(app: &VectorcraftApp) -> BuildKey {
         BuildKey {
             catalog: app.menus.catalog_generation(),
+            scripts: crate::scripts_menu::revision(),
             native: app.services.native_menu.is_some(),
             settings: app.session.prefs.search_finds_settings.then(|| crate::prefs_dialog::settings_host(app)),
         }
@@ -731,11 +744,14 @@ pub(crate) struct Built {
     /// The entries the toolbars' command buttons read. The label of a [`Toggle`] stays the same here: a
     /// toolbar's button shows the state by looking pressed.
     entries: Vec<HelpEntry>,
-    /// The entries as the palette lists and searches them: each [`Toggle`] has its entry for its state.
+    /// The entries as the palette lists and searches them: each [`Toggle`] has its entry for its state, and the
+    /// `options` follow.
     rows: Vec<HelpEntry>,
     toggles: Vec<Toggle>,
     /// The states `rows` was made for ([`toggle_states`]).
     states: Vec<bool>,
+    /// The options of the panels, which a toolbar's command button cannot run.
+    options: Vec<panel_options::OptionRow>,
     // PLAN: an `Arc`, not the `SearchIndex` the decision names: `SearchIndex` is not `Clone`, and re-homing a tool entry goes through `Arc::make_mut` on `Built`
     index: Arc<SearchIndex>,
     tool_homes: Vec<String>,
@@ -764,13 +780,16 @@ fn build(app: &VectorcraftApp, ui: &egui::Ui) -> Built {
     let states = toggle_states(app, &toggles);
     let mut rows = entries.clone();
     put_toggles(&mut rows, &toggles, &states);
-    let index = index_of(ui, &rows);
     let by_id = entries.iter().enumerate().filter_map(|(i, e)| Some((e.ids().first()?.clone(), i))).collect();
+    let options = panel_options::rows(app, ui.ctx(), &entries, &by_id);
+    panel_options::put(&mut rows, &entries, &by_id, &[], &options);
+    let index = index_of(ui, &panel_options::search_rows(&rows, entries.len(), &by_id, &options));
     Built {
         entries,
         rows,
         toggles,
         states,
+        options,
         index: Arc::new(index),
         tool_homes: tool_homes(app),
         by_id: Arc::new(by_id),
@@ -790,8 +809,7 @@ fn index_of(ui: &egui::Ui, entries: &[HelpEntry]) -> SearchIndex {
 /// ([`button_text`]).
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ButtonText {
-    /// The result's label in the interface language, without the menu path in front of it and
-    /// without a closing ellipsis.
+    /// The button label in the interface language. Script labels keep the file stem's punctuation.
     pub label: String,
     /// The result's full name in the interface language: its menu path and its label.
     pub name: String,
@@ -927,13 +945,17 @@ fn kept_commands(app: &mut VectorcraftApp, ui: &egui::Ui) -> Arc<Built> {
 /// as costly as production's, so not per pass or per open), with the tool entries re-homed in
 /// place when a toolbar changes. A home is shown and never searched, so the index stays then. When
 /// the state of a [`Toggle`] changes, its row changes and the index is made again, since the rows'
-/// labels are searched.
+/// labels are searched. The options of the panels are read again when the palette opens and when the
+/// menus' states change while it is open, and the index is made again only when their names change.
 fn kept_build(app: &mut VectorcraftApp, ui: &egui::Ui) -> Arc<Built> {
     let key = BuildKey::of(app);
     // PLAN: assumed hub-w1 `CanvasCache::palette: Option<(BuildKey, Arc<Built>)>` (decision request)
     let mut built = match app.canvas.palette.take() {
         Some((kept, built)) if kept == key => built,
-        _ => Arc::new(build(app, ui)),
+        _ => {
+            app.canvas.palette_options = Some(app.menus.states.revision());
+            Arc::new(build(app, ui))
+        }
     };
     let homes = tool_homes(app);
     if built.tool_homes != homes {
@@ -946,12 +968,26 @@ fn kept_build(app: &mut VectorcraftApp, ui: &egui::Ui) -> Arc<Built> {
         }
         b.tool_homes = homes;
     }
+    let mut renamed = false;
     let states = toggle_states(app, &built.toggles);
     if built.states != states {
         let b = Arc::make_mut(&mut built);
         put_toggles(&mut b.rows, &b.toggles, &states);
-        b.index = Arc::new(index_of(ui, &b.rows));
         b.states = states;
+        renamed = true;
+    }
+    let states_now = Some(app.menus.states.revision());
+    if app.ui.palette_open && app.canvas.palette_options != states_now {
+        app.canvas.palette_options = states_now;
+        let options = panel_options::rows(app, ui.ctx(), &built.entries, &built.by_id);
+        let b = Arc::make_mut(&mut built);
+        renamed |= !panel_options::same_names(&b.options, &options);
+        panel_options::put(&mut b.rows, &b.entries, &b.by_id, &b.options, &options);
+        b.options = options;
+    }
+    if renamed {
+        let b = Arc::make_mut(&mut built);
+        b.index = Arc::new(index_of(ui, &panel_options::search_rows(&b.rows, b.entries.len(), &b.by_id, &b.options)));
     }
     app.canvas.palette = Some((key, built.clone()));
     built
@@ -1085,9 +1121,12 @@ pub(crate) fn toggle(app: &mut VectorcraftApp) {
 /// Records a palette pick whose run did not fail, which the runner reports: its count ranks it
 /// among the results that match a query as well. The palette has already put it first in the
 /// recent picks.
-// PLAN: counted by the command's key, not its id as the sheet says: panels, effects and filters share an id (`window.panel`, `effect.dialog`, `plugin.dialog`) and differ only in params
 pub(crate) fn record_pick(app: &mut VectorcraftApp, command: &CommandRef) {
-    app.ui.command_uses.count(&window_command(command).key_text());
+    let window = window_command(command);
+    let key = panel_options::listed(&app.canvas, command)
+        .and_then(|_| panel_options::alternate_pick_key(command))
+        .map_or_else(|| window.key_text(), std::borrow::Cow::Owned);
+    app.ui.command_uses.count(&key);
 }
 
 /// Why a palette pick of `command` runs nothing now, as the status line says it, or `None` while it
@@ -1105,6 +1144,9 @@ pub(crate) fn refusal(app: &VectorcraftApp, command: &CommandRef) -> Option<Stri
     }
     if id == "tool.options" && command.params["tool"] == crate::toolbar::WIDTH {
         return crate::toolbar::width_options_off(app).map(str::to_string);
+    }
+    if let Some(refused) = panel_options::refusal(app, command) {
+        return refused;
     }
     let why = match crate::menus::why_off(app, id)? {
         Some(why) => Some(why),
@@ -1124,13 +1166,20 @@ pub(crate) fn refusal(app: &VectorcraftApp, command: &CommandRef) -> Option<Stri
 /// the palette is closed.
 pub fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     if !app.ui.palette_open {
+        app.canvas.palette_options = None;
         return;
     }
     let built = kept_build(app, ui);
+    panel_options::follow(&mut app.ui.recent_commands, &built.options);
     let label = Env::of(ui).words::<PanelWords>().palette_search.clone();
     let crate::state::UiState { palette_open, recent_commands, command_uses, .. } = &mut app.ui;
     let uses: &CommandUses = command_uses;
-    let count = |command: &CommandRef| uses.count_of(&window_command(command).key_text());
+    let keys = panel_options::pick_keys(&built.options);
+    let count = |command: &CommandRef| {
+        let window = window_command(command);
+        let key = window.key_text();
+        uses.count_of(keys.get(key.as_ref()).map_or(key.as_ref(), String::as_str))
+    };
     let before = recent_commands.clone();
     let shown =
         CommandPalette::new(label, &built.rows, &built.index, Bind::bound(palette_open)).recents(Bind::bound(recent_commands)).uses(&count).show(ui);
@@ -1210,7 +1259,7 @@ mod tests {
 
     /// The ids of the results `query` lists, best first, with no recent picks or pick counts.
     pub(super) fn ranked(built: &Built, query: &str) -> Vec<String> {
-        rank(&built.index, query, &[], &|_| 0).into_iter().filter_map(|i| built.entries.get(i)).map(|e| id_of(e).to_string()).collect()
+        rank(&built.index, query, &[], &|_| 0).into_iter().filter_map(|i| built.rows.get(i)).map(|e| id_of(e).to_string()).collect()
     }
 
     /// The lowercased texts a word of a query is text in: the English name, the label, the menu
@@ -1992,19 +2041,28 @@ mod tests {
             assert!(ids.contains(*ui) && !ids.contains(*engine), "{ui} listed, {engine} not");
         }
         let answers = crate::shortcut_editor::UI_ANSWERS;
-        let skipped = ["plugin.dialog", crate::scripts_menu::COMMAND, PALETTE_TOGGLE];
-        let kept: Vec<&str> = menus::UI_COMMANDS.iter().map(|c| c.0).filter(|c| !skipped.contains(c) && !answers.contains(c)).collect();
-        assert_eq!(kept.len(), menus::UI_COMMANDS.len() - 3 - answers.len(), "each skipped command is a UI command");
+        let kept: Vec<&str> = menus::UI_COMMANDS.iter().map(|c| c.0).filter(|c| !UI_SKIPPED.contains(c) && !answers.contains(c)).collect();
+        assert_eq!(kept.len(), menus::UI_COMMANDS.len() - UI_SKIPPED.len() - answers.len(), "each skipped command is a UI command");
         assert!(kept.iter().all(|c| ids.contains(*c)));
     }
 
-    /// Each panel is a result under Window › Show Panel. A pick shows the panel, and a second pick
-    /// leaves it showing rather than hiding it as the Window menu item does.
+    /// Each panel is a result under Window › Show Panel, but for Generate Image while the app does not
+    /// use ArtCraft. A pick shows the panel, and a second pick leaves it showing rather than hiding it
+    /// as the Window menu item does.
     #[test]
     fn a_panel_is_a_result_whose_pick_shows_it() {
-        let built = built_for(&app_on(Session::new()));
-        let panels = built.entries.iter().filter(|e| id_of(e).starts_with("panel:")).count();
-        assert_eq!(panels, crate::state::all_panels().count());
+        let app = app_on(Session::new());
+        let built = built_for(&app);
+        let panels: std::collections::HashSet<_> = built.entries.iter().filter_map(|e| id_of(e).strip_prefix("panel:").map(str::to_owned)).collect();
+        let is_listed = |id: &String| id != crate::artcraft_generate::ID || crate::artcraft_generate::listed(&app);
+        let listed: std::collections::HashSet<_> = crate::state::all_panels().map(|(id, _)| id.to_owned()).filter(is_listed).collect();
+        assert_eq!(panels, listed);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let mut app = app_on(Session::new());
+            crate::artcraft_generate::open_sample(&mut app);
+            assert!(built_for(&app).entries.iter().any(|e| id_of(e) == format!("panel:{}", crate::artcraft_generate::ID)));
+        }
         // Many results hold "layers" in their menu path; the panel, named Layers, is shown first,
         // and "color guide" shows the Color Guide panel first too.
         for (query, want) in [("layers", "panel:layers"), ("color guide", "panel:colorGuide"), ("Layers ", "panel:layers")] {
@@ -2545,7 +2603,7 @@ mod tests {
     }
 
     /// An app over `session` with its menu model built in the current language.
-    fn app_on_current(session: Session) -> VectorcraftApp {
+    pub(super) fn app_on_current(session: Session) -> VectorcraftApp {
         let mut app = VectorcraftApp::new(session, crate::Services::default());
         crate::menus::model::refresh(&mut app, &crate::testing::ui_context());
         app
@@ -2558,14 +2616,14 @@ mod tests {
         for code in ["en", "de", "zh-hant"] {
             crate::i18n::set_current(Lang::from_code(code).unwrap());
             let c = built_for(&app_on_current(Session::new()));
+            let entries = panel_options::search_rows(&c.rows, c.entries.len(), &c.by_id, &c.options);
             let plain = |n: &str| n.trim_end_matches('…').to_lowercase();
-            for e in &c.rows {
+            for e in &entries {
                 let english = e.english().map_or("", |l| l.as_str());
                 for query in [english, e.label().as_str()] {
                     let results = ranked(&c, query);
                     assert!(results.iter().any(|r| r == id_of(e)), "{code}: {query} finds {}", id_of(e));
-                    let named = c
-                        .rows
+                    let named = entries
                         .iter()
                         .filter(|o| plain(o.label().as_str()) == plain(query) || o.english().is_some_and(|n| plain(n.as_str()) == plain(query)))
                         .count();
@@ -2625,7 +2683,7 @@ mod tests {
         }
 
         /// What the open palette was last built with.
-        fn built(&self) -> Arc<Built> {
+        pub(super) fn built(&self) -> Arc<Built> {
             self.app.canvas.palette.as_ref().map(|(_, built)| built.clone()).expect("the open palette is built")
         }
     }

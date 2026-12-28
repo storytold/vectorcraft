@@ -33,6 +33,8 @@ pub(crate) const EFFECT_STROKE_BUDGET: usize = 32 << 20;
 /// Clip regions per clipping path (`Renderer::clip_of`), and separately what clipping paths
 /// paint (`Renderer::clip_paint_of`).
 pub(crate) const CLIP_BUDGET: usize = 32 << 20;
+/// Where the rasters of objects with raster effects put their type (`Renderer::keep_letters_grid`).
+pub(crate) const LETTERS_GRID_BUDGET: usize = 8 << 20;
 /// The art drawn for objects with effects that apply through it (`Renderer::fx_art`).
 pub(crate) const FX_ART_BUDGET: usize = 64 << 20;
 /// Art made to measure objects and held until the frame ends, for the objects drawn to keep
@@ -61,6 +63,13 @@ pub(crate) const FREEFORM_BUDGET: usize = 32 << 20;
 /// Dithered gradient grids, per thread (`dither::set_dithered_paint`): a grid is at most 4096²
 /// pixels, 64 MiB.
 pub(crate) const DITHER_BUDGET: usize = 64 << 20;
+/// Contour gradient pictures, per thread (`contour::art`): a picture is at most 4096² pixels, 64 MiB.
+/// The budget is a 32nd of the installed memory, within what two and four of the largest pictures
+/// take with their fields. All documents share it, and pictures from earlier frames make room.
+pub(crate) fn contour_budget() -> usize {
+    let share = crate::installed_memory().map_or(0, |memory| memory / 32);
+    usize::try_from(share).unwrap_or(usize::MAX).clamp(160 << 20, 288 << 20)
+}
 /// Type drawn with an anti-aliasing method other than Sharp, as pixels (`Renderer::draw_type_edges`).
 pub(crate) const TYPE_EDGE_BUDGET: usize = 128 << 20;
 
@@ -93,12 +102,14 @@ pub(crate) struct FrameCache<K, V, S = PtrBuild> {
     clock: u64,
     /// The frame whose own entries were found to fill the budget: nothing more is kept in it.
     full: Option<u64>,
+    /// The frame since which there are more than `soft` entries ([`Self::sweep_late`]).
+    crowded: Option<u64>,
 }
 
 impl<K: Hash + Eq + Clone, V, S: BuildHasher + Default> FrameCache<K, V, S> {
     /// A cache holding at most `budget` bytes, sweeping entries of past frames beyond `soft` entries.
     pub(crate) fn new(budget: usize, soft: usize) -> Self {
-        Self { map: HashMap::default(), bytes: 0, budget, soft, clock: 0, full: None }
+        Self { map: HashMap::default(), bytes: 0, budget, soft, clock: 0, full: None, crowded: None }
     }
 
     /// The entry for `k`, marked as used in frame `stamp`.
@@ -197,6 +208,20 @@ impl<K: Hash + Eq + Clone, V, S: BuildHasher + Default> FrameCache<K, V, S> {
         }
     }
 
+    /// [`Self::sweep`] for entries that a frame marks as used only while the cache is
+    /// [`Self::crowded`]: their age counts from the frame that crowded it at the earliest.
+    pub(crate) fn sweep_late(&mut self, stamp: u64) {
+        self.crowded = (self.map.len() > self.soft).then(|| self.crowded.unwrap_or(stamp));
+        if self.crowded.is_some_and(|since| stamp.saturating_sub(since) > AGE) {
+            self.sweep(stamp);
+        }
+    }
+
+    /// Does [`Self::sweep_late`] drop the entries that go unused from now on?
+    pub(crate) fn crowded(&self) -> bool {
+        self.crowded.is_some()
+    }
+
     /// Drop the entries whose values `keep` returns false for.
     pub(crate) fn retain(&mut self, mut keep: impl FnMut(&V) -> bool) {
         let bytes = &mut self.bytes;
@@ -220,6 +245,7 @@ impl<K: Hash + Eq + Clone, V, S: BuildHasher + Default> FrameCache<K, V, S> {
         self.map.clear();
         self.bytes = 0;
         self.full = None;
+        self.crowded = None;
     }
 
     #[cfg(test)]
@@ -233,7 +259,6 @@ impl<K: Hash + Eq + Clone, V, S: BuildHasher + Default> FrameCache<K, V, S> {
         self.map.values().filter(move |s| s.stamp == stamp).map(|s| &s.value)
     }
 
-    #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
         self.map.is_empty()
     }

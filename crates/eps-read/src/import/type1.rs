@@ -56,10 +56,9 @@ impl Embedded {
     /// says neither.
     pub fn facts(&self) -> (Option<u16>, Option<(f64, f64)>) {
         use skrifa::MetadataProvider;
-        use skrifa::raw::TableProvider;
         let Self::TrueType(f) = self else { return (None, None) };
         let Ok(font) = skrifa::FontRef::new(&f.data) else { return (None, None) };
-        let fs_type = font.os2().ok().map(|o| o.fs_type());
+        let fs_type = vectorcraft_text::embed::fs_type_of(&font);
         let m = font.metrics(skrifa::instance::Size::unscaled(), skrifa::instance::LocationRef::default());
         let k = 1000.0 / f64::from(m.units_per_em.max(1));
         let (ascent, descent) = (f64::from(m.ascent) * k, f64::from(m.descent) * k);

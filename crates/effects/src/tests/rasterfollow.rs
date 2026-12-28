@@ -54,15 +54,16 @@ fn square(id: u64, effects: Vec<Effect>) -> Node {
     n
 }
 
-/// Where the art draws nothing, or the fill the effects are on is at 0% opacity, a white Rasterize
-/// background still draws, and a blur does not.
+/// A white Rasterize background and an SVG flood draw on clear input. Blur and SVG Offset need
+/// painted input, including when the effect is on a fill at 0% opacity.
 #[test]
-fn raster_effects_draw_without_art_only_for_a_white_background() {
+fn raster_effects_draw_without_art_when_they_create_pixels() {
     let blur = || fx("blur.gaussian", json!({}));
     let white = || fx("rasterize", json!({"background": "white"}));
+    let flood = fx(crate::SVG_FILTER, json!({"xml": r#"<filter id="f"><feFlood/></filter>"#}));
     let d = Document::new(100.0, 100.0);
     let raster_effects_draw = |n: &Node, drawn| raster_effects_draw(&d, n, drawn, &mut { MAX_LOOKED_AT }, &mut |_, _, _| None);
-    for (effect, alone) in [(blur(), false), (white(), true)] {
+    for (effect, alone) in [(blur(), false), (white(), true), (placed_filter(), false), (flood, true)] {
         let on_object = square(1, vec![effect.clone()]);
         assert!(raster_effects_draw(&on_object, true), "{}", effect.id);
         assert_eq!(raster_effects_draw(&on_object, false), alone, "{}", effect.id);
@@ -72,6 +73,44 @@ fn raster_effects_draw_without_art_only_for_a_white_background() {
         assert_eq!(raster_effects_draw(&on_fill, false), alone, "{}", effect.id);
         on_fill.appearance.fill_mut().unwrap().opacity = 0.0;
         assert_eq!(raster_effects_draw(&on_fill, true), alone, "{}, fill at 0% opacity", effect.id);
+    }
+}
+
+/// A visible Transform effect that places an image gives the Rasterize effects on each side their
+/// own limit, on an object and on a fill at 0% opacity. A later Offset Path keeps the Rasterize
+/// effects under one limit. A white image draws only within its limit.
+#[test]
+fn raster_effects_draw_the_white_image_from_before_a_visible_transform() {
+    let d = Document::new(100.0, 100.0);
+    let clear = vec![fx("rasterize", json!({"background": "transparent"})); vectorcraft_doc::appearance::MAX_RASTERIZE];
+    let white = vec![fx("rasterize", json!({"background": "white"}))];
+    let moved = |visible| vec![Effect { visible, ..transform(json!({"moveH": 10})) }];
+    let cases = [
+        ("before a move", [white.clone(), moved(true), clear.clone()].concat(), true),
+        (
+            "before a move with Offset Path after it",
+            [white.clone(), moved(true), clear.clone(), vec![fx("path.offsetPath", json!({"offset": 5}))]].concat(),
+            false,
+        ),
+        ("before a hidden move", [white.clone(), moved(false), clear.clone()].concat(), false),
+        ("before an identity transform", [white.clone(), vec![transform(json!({}))], clear.clone()].concat(), false),
+        (
+            "before a move with Transform Objects off",
+            [white.clone(), vec![transform(json!({"objects": false, "moveH": 10}))], clear.clone()].concat(),
+            false,
+        ),
+        ("past the limit before a move", [white.clone(), clear.clone(), moved(true)].concat(), false),
+        ("past the limit after a move", [moved(true), white, clear].concat(), false),
+    ];
+    for (what, effects, draws) in cases {
+        let mut on_object = square(1, effects.clone());
+        on_object.appearance.fill_mut().unwrap().opacity = 0.0;
+        let mut on_fill = square(2, vec![]);
+        let fill = on_fill.appearance.fill_mut().unwrap();
+        (fill.opacity, fill.effects) = (0.0, effects);
+        for (place, n) in [("object", on_object), ("fill", on_fill)] {
+            assert_eq!(raster_effects_draw(&d, &n, false, &mut { MAX_LOOKED_AT }, &mut |_, _, _| None), draws, "{what}, {place}");
+        }
     }
 }
 
@@ -718,7 +757,7 @@ fn a_pinned_transform_keeps_its_reference_point_without_its_raster_effects() {
 
 /// The raster effects stored on a fill's Transform effect follow the object's Transform effect as
 /// they do in the list: when an earlier or a later Transform effect of the fill makes copies, which
-/// holds them back, when a pixel filter's cells scale, and when a turn leaves a blur as it is.
+/// holds them back, when a blur's radius scales, and when a turn leaves a blur as it is.
 #[test]
 fn stored_raster_effects_follow_the_objects_transform_as_listed_ones_do() {
     let path = shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 50.0));
@@ -731,9 +770,9 @@ fn stored_raster_effects_follow_the_objects_transform_as_listed_ones_do() {
             vec![shadow(10.0, 0.0, 0.0), transform(json!({"rotate": 90})), transform(json!({"scaleH": 200, "scaleV": 200, "copies": 1}))],
         ),
         (
-            "a pixel filter",
+            "a scaled blur",
             json!({"scaleH": 300, "scaleV": 300}),
-            vec![fx("pixelate.crystallize", json!({"cellSize": 20})), transform(json!({"scaleH": 200, "scaleV": 200, "reference": 0}))],
+            vec![fx("blur.gaussian", json!({"radius": 20})), transform(json!({"scaleH": 200, "scaleV": 200, "reference": 0}))],
         ),
         (
             "a turned blur",
@@ -1179,23 +1218,36 @@ fn a_fill_whose_image_stays_is_drawn_with_the_object() {
 }
 
 /// The image of a stroke's own Rasterize moves with the stroke's or the object's Transform effect,
-/// except with an effect of the stroke that cuts to the outline of what it paints: on a path of its
-/// own that effect would cut the stroke to the path. The image of a fill moves with such an effect
-/// too, as a fill paints its path.
+/// also with an effect that cuts to the outline of what the stroke paints. The path that draws it is
+/// marked, so that the effect does not cut the stroke to the path. The image stays when such an effect
+/// of the stroke follows a Transform effect that moves it. The image of a fill moves with one there too,
+/// as a fill paints its path, and its path has no mark.
 #[test]
-fn a_stroke_cut_to_its_own_outline_has_no_moved_image() {
+fn the_moved_image_of_a_stroke_is_marked_when_an_effect_cuts_to_its_outline() {
     let rasterize = |params| fx(crate::RASTERIZE, params);
     let turn = || transform(json!({"rotate": 30}));
-    let mut hidden = fx("stylize.feather", json!({"radius": 2}));
+    let feather = || fx("stylize.feather", json!({"radius": 2}));
+    let mut hidden = feather();
     hidden.visible = false;
+    // The effects, whether the image of a stroke moves, and whether an effect cuts to its outline.
     let cases = [
-        (vec![rasterize(json!({}))], true),
-        (vec![rasterize(json!({})), hidden], true),
-        (vec![rasterize(json!({"clippingMask": true}))], false),
-        (vec![rasterize(json!({})), fx("stylize.feather", json!({"radius": 2}))], false),
-        (vec![rasterize(json!({})), fx("stylize.innerGlow", json!({}))], false),
+        (vec![rasterize(json!({}))], true, false),
+        (vec![rasterize(json!({})), hidden.clone()], true, false),
+        (vec![rasterize(json!({"clippingMask": true}))], true, true),
+        (vec![rasterize(json!({})), feather()], true, true),
+        (vec![rasterize(json!({})), fx("stylize.innerGlow", json!({}))], true, true),
+        (vec![feather(), rasterize(json!({}))], true, true),
+        (vec![rasterize(json!({})), turn(), hidden], true, false),
+        (vec![rasterize(json!({})), turn(), feather()], false, false),
+        (vec![rasterize(json!({})), turn(), rasterize(json!({"clippingMask": true}))], false, false),
+        (vec![rasterize(json!({"clippingMask": true})), turn(), feather()], false, false),
+        // A Transform effect that leaves the art where it is moves no image.
+        (vec![rasterize(json!({})), transform(json!({"rotate": 30, "objects": false})), feather()], true, true),
+        (vec![rasterize(json!({})), transform(json!({})), feather()], true, true),
+        // One before a geometry effect moves the art, not an image.
+        (vec![rasterize(json!({})), turn(), fx("distort.roughen", json!({})), rasterize(json!({"clippingMask": true}))], true, true),
     ];
-    for (own, moves) in cases {
+    for (own, moves, cuts) in cases {
         for stroke in [true, false] {
             let object_turns = filled(vec![own.clone()], vec![turn()]);
             let item_turns = filled(vec![own.iter().cloned().chain([turn()]).collect()], vec![]);
@@ -1206,7 +1258,10 @@ fn a_stroke_cut_to_its_own_outline_has_no_moved_image() {
                     layer.effects = effects;
                     n.appearance.items = vec![AppearanceItem::Stroke(layer)];
                 }
-                assert_eq!(!members(&n).is_empty(), moves || !stroke, "stroke {stroke}: {own:?}");
+                let group = crate::placed_image_group(&n);
+                assert_eq!(group.is_some(), moves || !stroke, "stroke {stroke}: {own:?}");
+                let marked = group.iter().filter_map(|g| g.children()).flatten().any(|c| crate::cuts_to_stroke(c));
+                assert_eq!(marked, stroke && cuts, "stroke {stroke}: {own:?}");
             }
         }
     }
@@ -1457,8 +1512,8 @@ fn symbol_instances_drawn_through_other_art_place_no_image() {
 }
 
 /// The images that the art of a symbol instance places count those that Transform effects place of the
-/// instance: 4004 draws and nine images inside one another in all. Past either limit the Transform
-/// effects in the art move the art of its image.
+/// instance: 4004 draws and nine images inside one another in all. Past either limit the first Transform
+/// effects in the art move the art of a later image, and as many of the last images as fit are placed.
 #[test]
 fn images_in_the_art_of_a_placed_symbol_instance_share_the_limits() {
     let rasterize = || fx(crate::RASTERIZE, json!({}));
@@ -1477,7 +1532,12 @@ fn images_in_the_art_of_a_placed_symbol_instance_share_the_limits() {
         (vec![rasterize(), copies(1000)], vec![rasterize(), copies(2), shadow(5.0, 5.0, 2.0)], None, None),
         (pairs(8), pairs(1), Some(vec![1]), None),
         (pairs(9), pairs(1), None, None),
-        (pairs(8), pairs(2), None, None),
+        (pairs(8), pairs(2), Some(vec![3]), None),
+        // 20 × 20 × 2 × 20 = 16000 draws, and 400 of the last image alone, or 800 with a shadow around it.
+        (vec![rasterize(), copies(19)], vec![rasterize(), copies(19), rasterize(), copies(19)], Some(vec![3]), None),
+        (vec![rasterize(), copies(19)], vec![rasterize(), copies(19), rasterize(), copies(19), shadow(5.0, 5.0, 2.0)], None, Some(4)),
+        // The last image alone is drawn 20 × 301 = 6020 times.
+        (vec![rasterize(), copies(19)], vec![rasterize(), copies(19), rasterize(), copies(300)], None, None),
     ];
     for (own, inside, at, end) in cases {
         let what = format!("{} effects around {}, {end:?}", own.len(), inside.len());
@@ -1496,6 +1556,70 @@ fn images_in_the_art_of_a_placed_symbol_instance_share_the_limits() {
         }
         let shown = vectorcraft_doc::symbol_overrides::instance_art(&art, &n);
         assert_eq!((crate::rasterize_stage(&shown), crate::raster::placed_image_end(&shown)), (at, end), "{what}");
+    }
+}
+
+/// In 20 places of a symbol instance, an object in its art, or a fill of that object, with two images in
+/// 20 places each keeps the last one. The first Transform effect copies the art of that image.
+#[test]
+fn the_last_image_that_fits_in_the_places_of_an_instance_is_placed() {
+    let pair = || [fx(crate::RASTERIZE, json!({})), transform(json!({"moveH": 1, "copies": 19}))];
+    let (outer, _) = instance(1, pair().to_vec());
+    let stage = crate::staged(&outer, &crate::rasterize_stage(&outer).expect("the outer images fit on their own"));
+    let in_stage = |art: &Node| vectorcraft_doc::symbol_overrides::instance_art(art, &stage);
+    let twice: Vec<Effect> = [pair(), pair()].concat();
+
+    let shown = in_stage(&square(2, twice.clone()));
+    assert_eq!(crate::rasterize_stage(&shown), Some(vec![3]));
+    let image = crate::staged(&shown, &[3]);
+    let marks = image.extras().image_marks.as_deref().expect("the images around it are counted");
+    // 20 places of the instance times 20 of the image.
+    assert_eq!((marks.draws, marks.images, marks.symbol_images, &marks.moves_art[..]), (400, 2, 1, &[1][..]));
+    assert_eq!(crate::rasterize_stage(&image), None);
+
+    let group = crate::item_image_group(&in_stage(&filled(vec![twice], vec![]))).expect("the last image of the fill fits");
+    let [piece] = &group.children().unwrap()[..] else { panic!("one fill") };
+    assert_eq!(crate::rasterize_stage(piece), Some(vec![3]));
+    assert_eq!(crate::rasterize_stage(&crate::staged(piece, &[3])), None);
+}
+
+/// Images in the opacity mask of an inline graphic share the limit with the images around the type, its
+/// own and those of a symbol instance that shows it, in the outlines of the type: 1001 × 4 draws fit and
+/// 1001 × 5 do not.
+#[test]
+fn images_in_an_outlined_inline_graphic_share_the_outer_image_limit() {
+    use vectorcraft_doc::{InlineArt, OpacityMask, TextObject, TextRun};
+
+    let placed = |copies: u32| vec![fx(crate::RASTERIZE, json!({})), transform(json!({"moveH": 1, "copies": copies}))];
+    let staged = |n: &Node| crate::staged(n, &crate::rasterize_stage(n).expect("the outer images fit on their own"));
+    let mut text = TextObject::point(Point::new(10.0, 60.0), "", Default::default());
+    text.runs = vec![TextRun::inline(InlineArt::new("Masked"), Default::default())];
+    let text = Node::new(NodeId(2), NodeKind::Text(Box::new(text)));
+    let mut own = text.clone();
+    own.appearance.effects = placed(1000);
+    let (outer, _) = instance(1, placed(1000));
+    let in_instance = vectorcraft_doc::symbol_overrides::instance_art(&text, &staged(&outer));
+
+    for (what, shown, inner_copies, fits) in [
+        ("no images around the type", &text, 4, true),
+        ("the type's images", &staged(&own), 3, true),
+        ("the type's images", &staged(&own), 4, false),
+        ("the instance's images", &in_instance, 3, true),
+        ("the instance's images", &in_instance, 4, false),
+    ] {
+        let mut art = square(900, vec![]);
+        // An unlinked mask keeps the effects in it.
+        art.extras_mut().mask = Some(Box::new(OpacityMask { linked: false, ..OpacityMask::new(square(901, placed(inner_copies)), true) }));
+        let mut doc = Document::new(200.0, 200.0);
+        doc.symbols.push(Symbol { dynamic: false, name: "Masked".into(), art: Arc::new(art) });
+        let outlines = crate::outline_text_with_graphics(&doc, shown).expect("the type draws its graphic");
+        let mut fit = vec![];
+        outlines.walk(&mut |n| {
+            if let Some(mask) = n.extras().mask.as_deref() {
+                fit.push(crate::rasterize_stage(&mask.art).is_some());
+            }
+        });
+        assert_eq!(fit, [fits], "{what}, {} inner places", inner_copies + 1);
     }
 }
 
@@ -1533,6 +1657,47 @@ fn images_of_a_type_frame_share_the_outer_image_limit() {
             assert!(counts_images(&text, &stage), "{what}: the art is not shared");
             assert_eq!(places_image(&instance_art(&text, &stage)), fits, "{what}");
         }
+    }
+}
+
+/// The canvas keeps type whose own effects place an image of it as type in the art of an instance with a
+/// raster effect. It outlines the type when the instance reshapes or recolors the art, or passes an effect
+/// on to it, when a group in the art recolors it, when the type has a visible effect on a fill or
+/// stroke that paints, and when the type is a clipping path.
+#[test]
+fn the_canvas_keeps_type_with_an_image_of_its_own_in_an_instances_art() {
+    if !fonts() {
+        eprintln!("skipped: built without the default font");
+        return;
+    }
+    let recolor = || fx("adjust.brightnessContrast", json!({"brightness": 50}));
+    let effects = || vec![fx(crate::RASTERIZE, json!({})), transform(json!({"rotate": 30}))];
+    let member = |effects: Vec<Effect>| Arc::new(type_node(2, effects));
+    let art = Node::group(NodeId(1), vec![member(effects())]);
+    let fill_shadow = Node::group(NodeId(1), vec![Arc::new(with_row(type_node(2, effects()), false, vec![shadow(1.0, 1.0, 0.0)]))]);
+    let plain = Node::group(NodeId(1), vec![member(vec![shadow(1.0, 1.0, 0.0)])]);
+    let mut recolored = Node::group(NodeId(3), vec![Arc::new(art.clone())]);
+    Arc::make_mut(&mut recolored.children_mut().unwrap()[0]).appearance.effects = vec![recolor()];
+    let mut clipped = Node::group(NodeId(1), vec![member(effects()), member(effects())]);
+    let NodeKind::Group { clip, .. } = &mut clipped.kind else { panic!("a group") };
+    *clip = true;
+
+    let around = |effects: Vec<Effect>| instance(9, effects).0;
+    let shaded = || around(vec![shadow(1.0, 1.0, 0.0)]);
+    let cases = [
+        ("a shadow", shaded(), &art, 1),
+        ("a shadow around a clip group", shaded(), &clipped, 1),
+        ("a shadow around type without an image", shaded(), &plain, 0),
+        ("a shadow on the type's own fill", shaded(), &fill_shadow, 0),
+        ("a shadow around a recolored group", shaded(), &recolored, 0),
+        ("a color adjustment", around(vec![recolor()]), &art, 0),
+        ("a Transform effect", around(vec![transform(json!({"rotate": 30}))]), &art, 0),
+        ("an effect of the fill", with_row(shaded(), false, vec![shadow(1.0, 1.0, 0.0)]), &art, 0),
+    ];
+    for (what, n, art, kept) in cases {
+        let mut live = 0;
+        crate::canvas_art(None, &n, Some(art)).unwrap().walk(&mut |c| live += usize::from(matches!(c.kind, NodeKind::Text(_))));
+        assert_eq!(live, kept, "{what}");
     }
 }
 
@@ -1717,6 +1882,25 @@ fn raster_effects_after_the_transform_paint_around_a_group_of_the_image() {
     let NodeKind::Path { guide, .. } = &mut n.kind else { panic!("a path") };
     *guide = true;
     assert!(crate::placed_image_group(&n).is_none(), "a guide");
+}
+
+#[test]
+fn a_blur_on_an_unpainted_type_frame_keeps_the_text_image_placed() {
+    let mut n = type_node(7, vec![fx(crate::RASTERIZE, json!({})), transform(json!({"rotate": 30})), shadow(5.0, 5.0, 2.0)]);
+    let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
+    t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 300.0, 100.0)) };
+    let blur = fx("blur.gaussian", json!({"radius": 5}));
+    t.type_path_paint = Some(Box::new(Appearance { effects: vec![blur.clone()], ..Default::default() }));
+
+    let group = crate::placed_image_group(&n).expect("the unpainted frame keeps the text image placed");
+    let [placed] = group.children().unwrap().as_slice() else { panic!("one image") };
+    assert_eq!(crate::rasterize_stage(placed), Some(vec![1]));
+
+    let NodeKind::Text(t) = &mut n.kind else { panic!("area type") };
+    let mut frame = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+    frame.effects.push(blur);
+    t.type_path_paint = Some(Box::new(frame));
+    assert!(crate::placed_image_group(&n).is_none(), "the painted frame draws separately");
 }
 
 /// A Transform effect with Transform Objects off, listed after a shadow around a placed image, goes
@@ -3569,6 +3753,7 @@ fn baked(n: Node) -> Node {
     let mut d = Document::new(800.0, 800.0);
     let layer = d.layers[0].id;
     d.insert(Some(layer), 0, n).unwrap();
+    super::store_empty_files(&mut d);
     bake_document(&d).unwrap().node(id).unwrap().clone()
 }
 
@@ -5168,7 +5353,7 @@ fn live_objects(key: &str, effects: &[Effect]) -> Vec<(&'static str, Node)> {
         placement: Default::default(),
     };
     let file = (Document::new(50.0, 50.0), Node::group(NodeId(0), vec![Arc::new(square(404, vec![]))]), page);
-    vectorcraft_doc::placed_document::prime(&placed, Default::default(), file);
+    vectorcraft_doc::placed_document::prime(&placed, super::empty_file().bytes, file);
     let kinds = [
         ("blend", NodeKind::Blend { children: pair(), spec: Default::default() }),
         ("envelope", envelope),

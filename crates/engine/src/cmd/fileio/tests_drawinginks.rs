@@ -302,6 +302,40 @@ fn a_placed_file_is_read_again_for_the_cmyk_profile_its_document_has_by_then() {
     assert_eq!(gone, (first, 1), "the linked file is gone");
 }
 
+/// A placed SVG accepts the same file found beside it and keeps the first image over a different file of the same name.
+#[test]
+fn a_placed_svg_keeps_its_image_over_a_same_name_substitute() {
+    if !crate::tests::in_own_process("cmd::fileio::tests_drawinginks::a_placed_svg_keeps_its_image_over_a_same_name_substitute") {
+        return;
+    }
+    let dir = vectorcraft_testkit::TempDir::new("placed-svg-link-substitute");
+    let assets = dir.join("assets");
+    std::fs::create_dir(&assets).unwrap();
+    let path = dir.join("linked.svg");
+    let image = assets.join("ink.tif");
+    std::fs::write(
+        &path,
+        br#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40"><image width="40" height="40" href="assets/ink.tif"/></svg>"#,
+    )
+    .unwrap();
+    let first = colors(read("picture.svg", &svg(true), under(cms::GENERIC_CMYK)).document());
+    let shown = BTreeSet::from([SHOWN]);
+    assert_ne!(first, shown);
+    for same in [false, true] {
+        std::fs::write(&image, tiff(true)).unwrap();
+        std::fs::write(dir.join("ink.tif"), tiff(same)).unwrap();
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+        s.execute("edit.assignProfile", &json!({"cmyk": cms::GENERIC_CMYK})).unwrap();
+        let placed = s.prepare_place(&json!({"path": path})).unwrap().read().unwrap();
+        std::fs::remove_file(&image).unwrap();
+        s.execute("edit.assignProfile", &json!({"cmyk": cms::DEVICE_CMYK})).unwrap();
+        let r = s.place_read(placed).unwrap();
+        assert_eq!(&colors(&s.doc().unwrap().doc), if same { &shown } else { &first }, "{r}");
+        assert_eq!(old_color_notes(&r), usize::from(!same), "{r}");
+    }
+}
+
 /// An opened SVG file keeps the image it links to, in the colors it was read with and with a note, when
 /// the image's file is gone before the drawing is read again for another working CMYK space.
 #[test]
@@ -353,8 +387,8 @@ fn an_opened_svg_keeps_a_linked_image_found_by_name_on_the_first_read() {
 
     let open = || read_for_open(path, svg.as_bytes(), Some(path.to_owned()), &json!({}), false, false);
     let mut read = cms::with_active(under(cms::GENERIC_CMYK), open).unwrap();
-    assert_eq!(load::images_read(read.document()), [true, true]);
     let first = image_bytes(read.document());
+    assert!(matches!(first.as_slice(), [Some(_), Some(_)]));
 
     std::fs::remove_file(image).unwrap();
     cms::with_active(under(cms::DEVICE_CMYK), || {
@@ -422,7 +456,7 @@ fn an_opened_svg_reads_its_links_once_for_each_read_of_the_drawing() {
     cms::with_active(under(cms::DEVICE_CMYK), || {
         read.finish_read().unwrap();
         assert_eq!(load::LINK_READS.get(), 2, "one more");
-        assert_eq!(load::images_read(read.document()), [true, true]);
+        assert!(matches!(image_bytes(read.document()).as_slice(), [Some(_), Some(_)]));
         assert_eq!(colors(read.document()), BTreeSet::from([SHOWN]));
         assert!(!read.read_left());
         let r = open_read(&mut Session::new(), read).unwrap();

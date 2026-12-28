@@ -18,6 +18,8 @@ mod last_filter;
 mod lifecycle;
 #[cfg(not(target_arch = "wasm32"))]
 mod lossy_exports;
+#[cfg(not(target_arch = "wasm32"))]
+mod native_exports;
 mod nativemenu;
 mod nativeoptions;
 mod numfields;
@@ -58,5 +60,6 @@ mod tab_focus_keys;
 mod tab_reorder;
 pub(crate) mod taskbar;
 mod trace_runs;
+mod type_paste_asks;
 
 pub(crate) use crate::testing::{SHARED_PLUGIN_NAMES, panel_harness, regional_text};

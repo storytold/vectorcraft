@@ -8,8 +8,8 @@
 #![doc(test(attr(forbid(unsafe_code))))]
 
 use vectorcraft_font::{
-    components as font_components, design as font_design, feature_io as font_feature_io, formats as font_formats, metadata as font_metadata,
-    opentype as font_opentype, spacing as font_spacing,
+    components as font_components, design as font_design, feature_io as font_feature_io, formats as font_formats, kerning as font_kerning,
+    metadata as font_metadata, opentype as font_opentype, spacing as font_spacing, vertical as font_vertical,
 };
 
 pub mod cmd;
@@ -21,10 +21,11 @@ pub mod font_collection;
 pub mod font_export;
 mod font_gradients;
 mod font_import;
-pub use font_import::{FontOutlineBrowse, FontOutlineCoverage};
+pub use font_import::{FontGlyph, FontNames, FontOutlineBrowse, FontOutlineCoverage, FontOutlineScan};
 #[cfg(not(target_arch = "wasm32"))]
 pub mod font_install;
 pub mod font_letters;
+pub mod font_metric_guides;
 pub mod font_sample;
 pub mod font_specimen;
 pub mod inspect;
@@ -57,7 +58,8 @@ pub use cmd::gradient::{GradientEditPaints, GradientSelections, StopOwner};
 pub use cmd::graph::{GraphTypeSubject, calculated_axes as graph_calculated_axes, graph_type_subject, has_graph_selection};
 pub use cmd::params::{check_keys, check_params};
 pub use cmd::pathops::{
-    HAIRLINE_SLIVER_WIDTH, HAIRLINE_SLIVER_WIDTH_RANGE, LOBE_FALLBACK_WARNING, TRIM_PARAM_COMMANDS, auto_simplify_level, can_outline_stroke,
+    HAIRLINE_SLIVER_WIDTH, HAIRLINE_SLIVER_WIDTH_RANGE, LOBE_FALLBACK_WARNING, TRIM_PARAM_COMMANDS, auto_simplify_level, auto_smooth_level,
+    can_outline_stroke,
 };
 pub use cmd::rasterfx::{export_pdf, flatten_raster_effects, flatten_raster_effects_for_print};
 pub use cmd::select::{path_fingerprint, storable_selection, stored_path_params, stored_path_step};
@@ -245,6 +247,9 @@ pub struct Session {
     shape_drawn: bool,
     /// The categories `prefs.reset` reset, `None` for every one ([`Session::take_prefs_resets`]).
     prefs_resets: Vec<Option<&'static str>>,
+    /// This session, as the one that sets a preference the whole process shares: a failed batch takes back
+    /// only what its own session set ([`cmd::prefscmds::SavedPrefs`]).
+    setter: vectorcraft_doc::process_setting::Setter,
     /// The saved export presets deleted since the last [`Session::take_deleted_export_presets`].
     pub(crate) deleted_export_presets: std::collections::BTreeSet<String>,
     /// The last file each open document was saved to as its own ([`Session::take_saved_files`]).
@@ -515,8 +520,8 @@ pub struct Session {
     /// The Concept to Vector providers and the jobs made with them ([`cmd::conceptvector`]); not
     /// saved.
     pub(crate) concept: cmd::conceptvector::ConceptState,
-    /// The installed fonts a [`cmd::RetypeSearch`] found, until the next `type.retype` or
-    /// `type.retypeFonts` takes it ([`cmd::RetypeFound::hand_in`]).
+    /// The matches a [`cmd::RetypeSearch`] made and the installed fonts it found, until the next
+    /// `type.retype`, `type.retypeFonts` or `type.retypeScan` takes them ([`cmd::RetypeFound::hand_in`]).
     pub(crate) retype_hand_off: Option<cmd::RetypeFound>,
     /// Whether a click or drag of the place cursor asks the frontend to place its file
     /// ([`UiRequest::Place`]) instead of running `file.place`: the desktop app sets it to read the
@@ -676,9 +681,13 @@ pub struct Session {
     /// an interaction opened since ([`Session::tool_drag_ended`]).
     pub(crate) tool_drag: Option<u64>,
     /// The tool closed its drag while the press goes on, so a drag the same press starts over does not
-    /// join an interaction opened since. Cleared when that drag opens its own interaction and when the
-    /// press ends.
+    /// join an interaction opened since. Also set when the drag ends in a caller's interaction it joined, which
+    /// stays open ([`Session::leave_joined_interaction`]). Cleared when that drag opens its own interaction and when
+    /// the press ends.
     pub(crate) ended_gesture: bool,
+    /// The documents the press under way found, while it names points or segments by number and has not begun its drag
+    /// ([`Session::drop_renumbered_press`]).
+    pub(crate) pressed_art_in: Option<tooling::PressDocuments>,
     /// The press under way, from its press to its release, also after a move that shows the button
     /// was let go elsewhere ([`Self::pointer_held`] is false from there on).
     pub(crate) press_drag: Option<tooling::PressDrag>,
@@ -765,10 +774,13 @@ pub(crate) fn adding_fonts() -> std::sync::MutexGuard<'static, ()> {
 /// Whether the tests that run every command with `{}` run command `id`. `plugin.clearCache` is
 /// left out: without an id it empties the cache of every plug-in installed in the process, which
 /// includes the caches that the plug-in storage tests check while they run.
-/// `tests/plugin_clear_cache.rs` runs it with `{}` in a test binary of its own.
+/// `tests/plugin_clear_cache.rs` runs it with `{}` in a test binary of its own. So is
+/// `text.rescanFonts`: a document of any session in the process gets a new revision when its type is
+/// next measured after it, and the tests that run beside it compare revisions. Tests of its own run
+/// it with `{}`, each in a process of its own.
 #[cfg(test)]
 pub(crate) fn runs_with_empty_params(id: &str) -> bool {
-    id != "plugin.clearCache"
+    !["plugin.clearCache", "text.rescanFonts"].contains(&id)
 }
 
 #[cfg(test)]
@@ -805,6 +817,7 @@ pub(crate) use interaction::{HeldInteraction, PreviewCopies};
 pub use interaction::{Interaction, LastTransform, UndoGroup, UndoScope};
 pub use prefs::{
     CONVERT_TO_ARTBOARDS_OFFSET_RANGE, ConfinedFolder, DrawMode, KEY_HOLD_DELAY, KEY_HOLD_DELAY_RANGE, PluginBudget, Prefs, ScriptPreference,
+    UnreadPreference,
 };
 pub use sanity::TOO_DEEP;
 pub(crate) use sanity::{deselect_hidden, is_guide_path};

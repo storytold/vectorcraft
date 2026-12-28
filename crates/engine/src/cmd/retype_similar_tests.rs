@@ -19,6 +19,8 @@ fn piece(id: u64, path: BezPath, image: Option<NodeId>) -> Piece {
         blend: Default::default(),
         keeps_outline: false,
         image,
+        other: None,
+        sampled: None,
     }
 }
 
@@ -63,7 +65,7 @@ fn a_search_can_be_for_some_words_or_a_marquee() {
         let run = SimilarSearch::prepare_in(&s, area, members).unwrap();
         run.run_in(10, FontDb::global(), &away()).unwrap().fonts[0].clone()
     };
-    let (all, _) = SimilarSearch::prepare(&s).unwrap().pieces().unwrap();
+    let (all, _) = SimilarSearch::prepare(&s).unwrap().pieces(FontDb::global()).unwrap();
     for (part, family) in [(upper, "Sans Elsewhere"), (lower, "Serif Elsewhere")] {
         let members: Vec<usize> = (0..all.len()).filter(|i| part.contains(all[*i].path.bounding_box().center())).collect();
         for found in [first(None, &members), first(Some(part), &[])] {

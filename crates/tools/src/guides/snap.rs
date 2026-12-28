@@ -286,13 +286,6 @@ impl PointSnap {
         Self::onto(op, targets)
     }
 
-    /// Snapping for a point placed anywhere, as a drawing tool's ([`DrawSnap`]) is: the art in the
-    /// window as targets ([`Targets::for_drawing`]), live text as Snap to Glyph asks.
-    pub fn drawn(cx: &ToolContext) -> Self {
-        let glyphs = (cx.snap_to_glyph && cx.smart_guides && cx.alignment_guides).then_some(cx.glyph_snap);
-        Self::new(cx, || Targets::for_drawing(cx.snap_art(), &[], visible(cx), glyphs))
-    }
-
     /// Where `p` goes, and the guides showing why.
     pub fn snap(&self, cx: &ToolContext, p: Point) -> (Point, Vec<Overlay>) {
         self.snap_from(cx, p, None)
@@ -1063,26 +1056,38 @@ impl DrawSnap {
 /// snaps as a drawn point does ([`DrawSnap`]). The targets ([`Targets::for_handle`]) are gathered
 /// on the first move that needs them and kept for the rest of the drag.
 #[derive(Default)]
-pub struct HandleSnap(pub(crate) DrawSnap);
+pub struct HandleSnap {
+    draw: DrawSnap,
+    at: Option<Point>,
+}
 
 impl HandleSnap {
+    /// Rebuild the snap targets with the dragged anchor at its current position.
+    pub(crate) fn reset_at(&mut self, at: Option<Point>) {
+        *self = Self { at, ..Self::default() };
+    }
+
     /// Where the handle of anchor `ai` of subpath `si` of path `id` goes with the pointer at `p`,
     /// and the guides showing why.
     pub fn snap(&mut self, cx: &ToolContext, (id, si, ai): (NodeId, usize, usize), p: Point, shift: bool) -> (Point, Vec<Overlay>) {
-        // A path's anchor, or one of type on a path's path (#3565), where the canvas draws it.
-        let anchor = crate::drawn::drawn_part(cx.doc, id, |n| match &n.kind {
-            vectorcraft_doc::NodeKind::Text(t) => t.type_path().map(std::borrow::Cow::Owned),
-            _ => n.path_data().map(std::borrow::Cow::Borrowed),
-        })
-        .and_then(|path| path.subpaths.get(si)?.anchors.get(ai).copied());
-        if shift && let Some(a) = anchor {
-            return (a.p + constrain_angle_from(p - a.p, 45.0, cx.constrain_angle), vec![]);
+        let anchor_pos = || {
+            crate::drawn::drawn_part(cx.doc, id, |n| match &n.kind {
+                vectorcraft_doc::NodeKind::Text(t) => t.type_path().map(std::borrow::Cow::Owned),
+                _ => n.path_data().map(std::borrow::Cow::Borrowed),
+            })
+            .and_then(|path| path.subpaths.get(si)?.anchors.get(ai).map(|a| a.p))
+        };
+        if shift && let Some(at) = self.at.or_else(anchor_pos) {
+            return (at + constrain_angle_from(p - at, 45.0, cx.constrain_angle), vec![]);
         }
-        if self.0.targets.is_none() {
-            self.0.hold(cx, || Targets::for_handle(cx.snap_art(), id));
+        if self.draw.targets.is_none() {
+            let moved = self.at.map(|at| ((id, si, ai), at));
+            // A move preview can change the path's anchor indexes.
+            let path_doc = if moved.is_some() { cx.interaction_doc.unwrap_or(cx.doc) } else { cx.doc };
+            self.draw.hold(cx, || Targets::for_handle_at(cx.snap_art(), path_doc, id, moved));
         }
-        let q = self.0.drag(cx, p, None);
-        (q, self.0.guides().to_vec())
+        let q = self.draw.drag(cx, p, None);
+        (q, self.draw.guides().to_vec())
     }
 }
 

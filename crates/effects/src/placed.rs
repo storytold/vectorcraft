@@ -47,6 +47,18 @@ pub fn place_from_file(n: &mut Node, xf: Affine, effect_scale: f64) {
     }
 }
 
+/// Places `n`, art of the document, by `xf` with everything it draws: its strokes, pattern tiles and
+/// opacity masks, and its effects as those in the art of a placed document follow the placement
+/// ([`follow_effects`]). The distances of the effects that do not follow it take its mean scale.
+pub(crate) fn place_drawn(n: &mut Node, xf: Affine) {
+    let scaling = Scaling { strokes: true, symbol_art_strokes: true, patterns: true, effects: Some(scale_for_placement), ..Default::default() };
+    vectorcraft_doc::pattern::place_art(n, xf, scaling);
+    let turn = xf.with_translation(Vec2::ZERO);
+    if turn != Affine::IDENTITY {
+        follow_placement(n, turn, Later::NONE);
+    }
+}
+
 /// The art of a placed document that live evaluation reshapes ([`crate::reshape`],
 /// [`crate::evaluate_container`]), placed: its members' own geometry effects applied
 /// ([`crate::group::members_as_drawn`]) before its symbol instances become the art they draw,
@@ -332,8 +344,7 @@ impl<'a> LiveInstances<'a> {
             art = crate::reshape::dressed(art, n);
             art.extras_mut().instance_art = true;
             art.appearance.effects = symbol_overrides::art_effects(n);
-            art.extras_mut().shape_mode = n.extras().shape_mode;
-            art.extras_mut().attrs = n.extras_mut().attrs.take();
+            art.stand_in_for(n);
             *n = art;
         } else if !vectorcraft_doc::live::is_live(n) && !stays {
             let clip = n.clipping_path_index();
@@ -734,6 +745,74 @@ fn follow_look(look: &mut Appearance, a: Affine, up: Later, seed: u64) -> Later 
     below
 }
 
+/// Gives the Transform effects in `n`, art of a placed document that joins a document, their moves
+/// and scales in the parameters that the effect's dialog shows ([`plain_transform`]), in its opacity
+/// masks too. An effect in turned or skewed art keeps its [`crate::distort::REFERENCE_MAP`], since the
+/// bounds of the art do not have its reference point.
+pub fn plain_transforms(n: &mut Node) {
+    if !holds_placed_transform(n) {
+        return;
+    }
+    let plain = |look: &mut Appearance| {
+        look.effects.iter_mut().for_each(plain_transform);
+        look.items.iter_mut().flat_map(|item| item.effects_mut()).for_each(plain_transform);
+    };
+    if look_holds(&n.appearance, is_placed_transform) {
+        plain(&mut n.appearance);
+    }
+    if let NodeKind::Text(t) = &mut n.kind
+        && let Some(path) = t.type_path_paint.as_deref_mut()
+    {
+        plain(path);
+    }
+    if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
+        plain_transforms(Arc::make_mut(&mut mask.art));
+    }
+    for c in n.children_mut().into_iter().flatten() {
+        plain_transforms(Arc::make_mut(c));
+    }
+}
+
+/// Puts the [`crate::distort::MOVE_MAP`] of Transform effect `e` into its move and drops
+/// [`crate::distort::SCALE_SHARES_SWAPPED`]. A move over the longest one the effect takes becomes
+/// that long in its own direction. With Random on, the move and scales then take shares of the
+/// values they show.
+fn plain_transform(e: &mut Effect) {
+    if !is_placed_transform(e) {
+        return;
+    }
+    if let Some(map) = crate::distort::move_map(&e.params) {
+        let most = crate::distort::MAX_MOVE;
+        let to = crate::distort::mapped_move(map, crate::distort::move_values(&e.params));
+        let fit = most / to.x.abs().max(to.y.abs()).max(most);
+        set_params(e, [("moveH", (to.x * fit).clamp(-most, most)), ("moveV", (to.y * fit).clamp(-most, most))]);
+    }
+    if let Some(p) = e.params.as_object_mut() {
+        p.remove(crate::distort::MOVE_MAP);
+        p.remove(crate::distort::SCALE_SHARES_SWAPPED);
+    }
+}
+
+/// Whether `e` is a Transform effect with parameters that [`follow_transform_effect`] adds.
+fn is_placed_transform(e: &Effect) -> bool {
+    e.id == TRANSFORM && [crate::distort::MOVE_MAP, crate::distort::SCALE_SHARES_SWAPPED].iter().any(|key| e.params.get(*key).is_some())
+}
+
+/// Whether an effect of `look`, on the object or on a fill or stroke, is one that `is` finds.
+fn look_holds(look: &Appearance, is: impl Fn(&Effect) -> bool) -> bool {
+    look.effects.iter().chain(look.items.iter().flat_map(|item| item.effects())).any(is)
+}
+
+/// Whether `n`, its opacity masks included, holds an effect that [`plain_transform`] changes.
+fn holds_placed_transform(n: &Node) -> bool {
+    let mut found = false;
+    walk_with_masks(n, &mut |n| {
+        found |= look_holds(&n.appearance, is_placed_transform)
+            || matches!(&n.kind, NodeKind::Text(t) if t.type_path_paint.as_deref().is_some_and(|path| look_holds(path, is_placed_transform)));
+    });
+    found
+}
+
 /// Whether the placement does more than move the file's art.
 fn resized(file: &FileArt<'_>) -> bool {
     file.xf.with_translation(Vec2::ZERO) != Affine::IDENTITY
@@ -967,6 +1046,7 @@ fn masks_as_art(
     let apart = owner.apart.iter().find(|(id, _)| *id == n.id).map(|(_, placed)| *placed);
     let faces = around.map(|around| around.faces(doc, n, apart == Some(true)));
     if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut()).filter(|m| shows && !m.disabled && (owner.shown)(&owner.place)) {
+        let _shapes = crate::TypeOnOnePath::separate();
         if let Some(left) = owner.left.as_deref() {
             nodes.restart_with(*left);
         }
@@ -1148,6 +1228,7 @@ fn members_as_art(
             }
             art.name = n.name.clone();
             (art.visible, art.opacity, art.blend, art.isolate) = (n.visible, n.opacity, n.blend, n.isolate);
+            art.stand_in_for(n);
             *n = art;
         }
     } else if vectorcraft_doc::live::is_live(n) {
@@ -1175,6 +1256,7 @@ fn members_as_art(
         }
         members_as_art(doc, &mut art, outline, nodes, shown, (depth + 1, knockout));
         drop(later);
+        art.stand_in_for(n);
         *n = art;
     } else {
         let clip = n.clipping_path_index();
@@ -1411,6 +1493,34 @@ mod mask_tests {
 
         assert!(!holds_instance(&art), "every mask holds the art of the symbol");
         assert!(MAX_SYMBOL_NODES - left >= 3 * each, "all of it counts: {left} left");
+    }
+
+    /// The art that replaces a live object or a symbol instance has the object's attributes and its
+    /// mode in a compound shape.
+    #[test]
+    fn the_art_of_live_objects_and_instances_has_their_attributes_and_shape_mode() {
+        let mut doc = Document::new(100.0, 100.0);
+        doc.symbols.push(Symbol { name: "Square".into(), art: Arc::new(square(20)), dynamic: false });
+        let spec = vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Steps(1), ..Default::default() };
+        let mut blend = Node::new(NodeId(2), NodeKind::Blend { children: vec![Arc::new(square(3)), Arc::new(square(4))], spec: Box::new(spec) });
+        blend.appearance.effects.push(Effect { id: "path.offsetPath".into(), params: json!({"offset": 5}), visible: true });
+        let instance = Node::new(NodeId(5), NodeKind::SymbolInstance { symbol: "Square".into(), xf: Affine::IDENTITY });
+        let mut members = [blend, instance];
+        for (member, url) in members.iter_mut().zip(["https://example.com/blend", "https://example.com/instance"]) {
+            member.edit_attrs(|a| a.url = url.into());
+            member.extras_mut().shape_mode = vectorcraft_doc::ShapeMode::Subtract;
+        }
+        let mut art = Node::group(NodeId(1), members.into_iter().map(Arc::new).collect());
+
+        let symbols = doc.symbol_boxes();
+        members_as_art(&doc, &mut art, &|n: &Node| drawn_instance(&symbols, n), &SymbolNodes::default(), &[], (0, None));
+
+        let [blend, instance] = art.children().unwrap().as_slice() else { panic!("two members") };
+        for (member, url) in [(blend, "https://example.com/blend"), (instance, "https://example.com/instance")] {
+            assert!(!vectorcraft_doc::live::is_live(member) && !holds_instance(member), "{url}: {member:?}");
+            assert_eq!(member.url(), Some(url));
+            assert_eq!(member.extras().shape_mode, vectorcraft_doc::ShapeMode::Subtract, "{url}");
+        }
     }
 
     /// The art of an instance with an effect of its own counts toward the symbol art limit wherever it

@@ -392,13 +392,6 @@ fn target_effects(app: &VectorcraftApp, p: &Value) -> (Value, Vec<vectorcraft_do
     app.session.appearance_effect_target(&params).map(|(target, effects)| (target, effects.to_vec())).unwrap_or_else(|| (json!({}), vec![]))
 }
 
-/// Is `id` a Pathfinder effect whose only options are its Pathfinder Options (every one but Soft
-/// Mix, which also has a Mixing Rate)?
-pub(super) fn has_only_pathfinder_options(id: &str) -> bool {
-    vectorcraft_effects::takes_pathfinder_options(id)
-        && vectorcraft_effects::default_params(id).is_some_and(|d| d.as_object().is_none_or(Map::is_empty))
-}
-
 /// A Pathfinder effect's Pathfinder Options in `fields`, where they are missing: for a new effect
 /// (`fresh`) the Pathfinder panel's current options, as `effect.apply` takes them; for an applied
 /// one saved without them, the values it evaluates with. A precision out of range (one that Scale
