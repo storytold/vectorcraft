@@ -34,6 +34,8 @@ struct ClippedArt<'d> {
     knockout: bool,
     /// The least Dim Images of the layers among them, from 0 to 1.
     dim_images: Option<f32>,
+    /// The least Dim All Art template percentage of the layers among them, from 0 to 1.
+    template_dim: Option<f32>,
 }
 
 impl RenderOptions {
@@ -59,9 +61,10 @@ impl Renderer {
             std::mem::replace(&mut self.isolation_settled, true),
             std::mem::replace(&mut self.knockout, found.knockout),
             std::mem::replace(&mut self.dim_images, found.dim_images),
+            std::mem::replace(&mut self.template_dim, found.template_dim),
         );
         self.draw_outside(ctx, f, &found, &regions);
-        (self.isolation_settled, self.knockout, self.dim_images) = outer;
+        (self.isolation_settled, self.knockout, self.dim_images, self.template_dim) = outer;
         if !f.opts.clipped_art_outlines {
             return;
         }
@@ -87,7 +90,8 @@ impl Renderer {
                 *c = ((u16::from(*c) * u16::from(v) + 127) / 255) as u8;
             }
         }
-        let comp = Composite { opacity: ISOLATION_DIM * found.opacity, mask: Some(group::Mask::Scale(coverage)), bounds, ..Default::default() };
+        let tpl = found.template_dim.unwrap_or(1.0);
+        let comp = Composite { opacity: ISOLATION_DIM * found.opacity * tpl, mask: Some(group::Mask::Scale(coverage)), bounds, ..Default::default() };
         self.draw_blended(ctx, f, found, &found.blends, comp);
     }
 
@@ -170,6 +174,7 @@ impl Renderer {
             masks: vec![],
             knockout: doc.page_knockout,
             dim_images: None,
+            template_dim: None,
         };
         for id in doc.ancestry(isolated)? {
             let node = siblings.iter().find(|n| n.id == id)?;
@@ -194,12 +199,16 @@ impl Renderer {
             found.isolates_blending |= node.isolate;
             found.masks.extend(node.extras().mask.as_deref().filter(|m| !m.disabled));
             found.knockout = node.knocks_out(found.knockout);
-            if let NodeKind::Layer { dim_images: Some(p), .. } = &node.kind
+            if let NodeKind::Layer { dim_images: Some(p), dim_all_art, .. } = &node.kind
                 && f.opts.dim_templates
                 && !f.opts.skip_templates
             {
                 let dim = f32::from(*p).clamp(0.0, 100.0) / 100.0;
-                found.dim_images = Some(found.dim_images.map_or(dim, |o| o.min(dim)));
+                if node.is_template() && *dim_all_art {
+                    found.template_dim = Some(found.template_dim.map_or(dim, |o| o.min(dim)));
+                } else {
+                    found.dim_images = Some(found.dim_images.map_or(dim, |o| o.min(dim)));
+                }
             }
             siblings = children;
             if id == isolated {

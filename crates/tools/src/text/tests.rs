@@ -813,6 +813,36 @@ fn the_caret_is_an_overlay_of_its_own() {
     assert!(!tool.overlays(&c).iter().any(|o| matches!(o, Overlay::TextCaret { .. })), "a selection has no caret");
 }
 
+/// On a path the marks of a split caret and the direction tick are turned with the type.
+#[test]
+fn a_split_caret_on_a_turned_path_draws_both_marks_and_the_tick() {
+    let s = "abc שלום";
+    let at = s.find('ש').unwrap();
+    let (mut d, id) = doc_with_text(s);
+    let NodeKind::Text(t) = &mut d.node_mut(id).unwrap().kind else { panic!("text") };
+    // Straight down the page: letters lean on their sides, and right to left runs up.
+    let down = craft_geom::Line::new((0.0, 0.0), (0.0, 300.0)).to_path(0.1);
+    t.kind = TextKind::OnPath { path: craft_geom::PathData::from_bezpath(&down), start: 0.0, end: None };
+    let mut tool = TypeTool::new("type");
+    tool.start_editing(id, 0);
+    (tool.anchor, tool.caret) = (at, at);
+    let (sel, p) = (Selection::default(), paint());
+    let marks: Vec<_> = tool
+        .overlays(&cx(&d, &sel, &p))
+        .into_iter()
+        .filter_map(|o| if let Overlay::TextCaret { a, b, dashed, at } = o { Some((a, b, dashed, at)) } else { None })
+        .collect();
+    let [(top, bottom, false, _), (other_top, other_bottom, true, _), (tick, tip, false, _)] = marks[..] else {
+        panic!("the caret, the second mark and the tick: {marks:?}")
+    };
+    assert_eq!(marks.iter().map(|m| m.3).collect::<Vec<_>>(), [at; 3]);
+    for (a, b) in [(top, bottom), (other_top, other_bottom)] {
+        assert!((a.y - b.y).abs() < 1e-6 && a.x > b.x, "a mark lies across the path: {a:?} {b:?}");
+    }
+    assert!(other_top.y + 1.0 < top.y, "the second mark stands before the Hebrew, the caret past it");
+    assert!(tick == top && (tip.x - tick.x).abs() < 1e-6 && tip.y < tick.y, "the tick points back along the path");
+}
+
 #[test]
 fn drag_selects_and_overlay_highlights() {
     let (d, id, mut tool) = editing("Select me please");
