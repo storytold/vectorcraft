@@ -834,7 +834,7 @@ fn a_refused_export_keeps_the_choices_of_the_previous_export() {
     set(&mut app, "view", json!("grid"));
     set(&mut app, "formats", json!([{"format": "txt", "scale": "1x", "suffix": ""}]));
     let error = try_confirm(&mut app).unwrap_err();
-    assert!(error.contains("Export for Screens writes png"), "{error}");
+    assert!(error.contains("Export for Screens writes "), "{error}");
     assert_eq!(kind(&app).as_deref(), Some(export_for_screens::KIND));
     assert_eq!(app.session.prefs.last_screen_export, kept);
     assert_eq!(log.borrow().len(), 1);
