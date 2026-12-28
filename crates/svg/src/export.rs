@@ -26,6 +26,7 @@ use craft_svg::write::SvgWriter;
 
 use crate::css::{self, Props, blend_css, css_string};
 
+mod drawn;
 mod glow;
 mod images;
 mod nodes;
@@ -36,7 +37,7 @@ mod variables;
 
 pub(crate) use images::SHARED_IMAGE;
 use images::{ImageLog, ImageTag};
-use nodes::{BlendSearch, BlendsInside, Links, MaskLog, PaintReach, SharedMasks, ShownArt, SymbolDef, SymbolKey};
+use nodes::{BlendSearch, BlendsInside, DrawnRuns, Links, MaskLog, PaintReach, SharedMasks, ShownArt, SymbolDef, SymbolKey};
 pub(crate) use nodes::{MASK_FLAGS, MIXES, Reuse, UNPAINTED};
 use output::{entity_value, latin1_refs, valid_xml_value, xml_attr_escape, xml_text};
 pub(crate) use output::{object_id_name, sanitize_id};
@@ -264,7 +265,7 @@ fn write(
         changed_paths: Default::default(),
         symbol_blends: Default::default(),
         blend_search: Default::default(),
-        inline_runs: Default::default(),
+        type_runs: Default::default(),
         anonymous: false,
         suppress_identity: false,
         links: Links::default(),
@@ -806,8 +807,8 @@ struct Writer<'a> {
     symbol_blends: std::cell::RefCell<HashMap<ShownArt, BlendsInside>>,
     /// The search of symbol, file and brush art under way ([`Writer::search_symbol_art`]).
     blend_search: std::cell::RefCell<Option<BlendSearch>>,
-    /// What [`Writer::drawn_inline_runs`] found in the type of each object it laid out, with that type.
-    inline_runs: std::cell::RefCell<HashMap<vectorcraft_doc::NodeId, (vectorcraft_doc::TextObject, Vec<usize>)>>,
+    /// What [`Writer::drawn_runs`] found in the type of each object it laid out, with that type.
+    type_runs: std::cell::RefCell<HashMap<vectorcraft_doc::NodeId, (vectorcraft_doc::TextObject, DrawnRuns)>>,
     /// Writing a copy of an object (a knockout mask): no object ids, so they stay unique.
     anonymous: bool,
     /// Suppress duplicate object identity while retaining character links.

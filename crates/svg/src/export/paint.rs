@@ -1,3 +1,4 @@
+use super::drawn::{DrawnPlace, DrawnSearch};
 use super::glow::{inner_glow_filter, written_opacity};
 use super::nodes::{
     MASK, UNDECODED, doc_path, holds_warp_pieces, item_paints, keeps_page_axes, node_appearances, paints_nothing, preserves_stroke_width,
@@ -1543,45 +1544,26 @@ impl Writer<'_> {
 
     /// Whether the artwork entering an object or item filter draws an effect matching `found`.
     pub(super) fn filter_input_holds(&self, n: &Node, item: Option<&AppearanceItem>, found: fn(&vectorcraft_effects::RasterFx) -> bool) -> bool {
-        if let Some(i) = item {
-            return self.paint_holds_effect(n, i, found);
-        }
-        let mut art = n.clone();
-        art.opacity = 1.0; // The object's own opacity applies after its filter.
-        art.appearance.effects.clear();
-        self.holds_effect(&art, found, true)
-    }
-
-    /// Whether `n`, a drawn fill or stroke, or a member draws an effect matching `found`. The art of
-    /// brushes and patterns is looked at with `paints`.
-    fn holds_effect(&self, n: &Node, found: fn(&vectorcraft_effects::RasterFx) -> bool, paints: bool) -> bool {
-        let matches = |fx: &[vectorcraft_doc::Effect]| vectorcraft_effects::raster_effects(fx).iter().any(found);
-        self.holds_painted(&[n], |c| {
+        let holds = |c: &Node, at: DrawnPlace| {
+            // The luminance of a mask's art counts, where a shadow, often black, hides as well as shows.
+            let matches = |f: &vectorcraft_effects::RasterFx| found(f) && !(at.in_mask() && has_halo(f));
             node_appearances(c).any(|ap| {
-                matches(&ap.effects)
+                written_effect(&ap.effects, true, matches)
                     || ap
                         .items
                         .iter()
                         .filter(|i| item_paints(i) && written_opacity(i.opacity()) > 0.0)
-                        .any(|i| matches(i.effects()) || paints && self.paint_holds_effect(c, i, found))
+                        .any(|i| written_effect(i.effects(), false, matches))
             })
-        })
-    }
-
-    /// Whether the pattern or brush that the fill or stroke `i` of `n` paints with carries a matching effect.
-    fn paint_holds_effect(&self, n: &Node, i: &AppearanceItem, found: fn(&vectorcraft_effects::RasterFx) -> bool) -> bool {
-        let pattern = match i.paint() {
-            Paint::Pattern { pattern, .. } => self.doc.pattern(pattern),
-            _ => None,
         };
-        pattern.is_some_and(|p| p.art.iter().any(|tile| self.holds_effect(tile, found, false))) || self.brush_holds_effect(n, i, found)
-    }
-
-    /// Whether the tiles drawn by a painted stroke carry a matching effect.
-    fn brush_holds_effect(&self, n: &Node, i: &AppearanceItem, found: fn(&vectorcraft_effects::RasterFx) -> bool) -> bool {
-        let AppearanceItem::Stroke(s) = i else { return false };
-        let Some(brush) = self.brushes.stroke(self.doc, s) else { return false };
-        self.brush_art_matches(n, s, &brush, |tile| self.holds_effect(tile, found, false))
+        if let Some(i) = item {
+            return self.paint_draws(n, i, DrawnPlace::default(), &DrawnSearch::new(&holds));
+        }
+        let mut art = n.clone();
+        art.opacity = 1.0; // The object's own opacity and mask apply after its filter.
+        art.extras_mut().mask = None;
+        art.appearance.effects.clear();
+        self.draws(&art, &holds)
     }
 
     /// Whether any drawn tile of this brush matches `found`.
@@ -1842,9 +1824,24 @@ fn blur_filter(radius: f64, linear: bool) -> String {
     format!("<feGaussianBlur in=\"SourceGraphic\" stdDeviation=\"{}\"{space}/>", sd(radius))
 }
 
-/// Is `f` a Gaussian Blur that blurs? One of radius 0 changes nothing.
-fn blurs(f: &vectorcraft_effects::RasterFx) -> bool {
-    matches!(f, vectorcraft_effects::RasterFx::GaussianBlur { radius, .. } if *radius > 0.0)
+/// Is `f` a Gaussian Blur or an SVG filter that blurs? One of radius 0 changes nothing.
+pub(super) fn blurs(f: &vectorcraft_effects::RasterFx) -> bool {
+    use vectorcraft_effects::{PixelFx, RasterFx};
+    match f {
+        RasterFx::GaussianBlur { radius, .. } => *radius > 0.0,
+        RasterFx::Pixel(PixelFx::Svg(filter)) => filter.blurs(),
+        _ => false,
+    }
+}
+
+/// Whether one of the raster `effects` that SVG has a filter for matches `found`. An SVG filter is
+/// written only as the last effect of a whole object ([`live_svg_filter`]).
+fn written_effect(effects: &[vectorcraft_doc::Effect], whole: bool, found: impl Fn(&vectorcraft_effects::RasterFx) -> bool) -> bool {
+    use vectorcraft_effects::{PixelFx, RasterFx};
+    let fx = vectorcraft_effects::raster_effects(effects);
+    let live = whole && matches!(fx.last(), Some(RasterFx::Pixel(PixelFx::Svg(_)))) && live_svg_filter(effects).is_some();
+    let last = fx.len().saturating_sub(1);
+    fx.iter().enumerate().any(|(k, f)| (!matches!(f, RasterFx::Pixel(_)) || live && k == last) && found(f))
 }
 
 /// Whether the effect adds a shadow or glow outside the source silhouette. One at zero opacity doesn't.

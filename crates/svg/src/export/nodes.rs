@@ -966,6 +966,31 @@ pub(super) fn shapeless(n: &Node) -> bool {
     }
 }
 
+/// The runs of a type object that are written, by index ([`Writer::drawn_runs`]).
+#[derive(Clone)]
+pub(super) struct DrawnRuns {
+    /// Those whose inline graphics are written, if they have one.
+    pub(super) inlines: Vec<usize>,
+    /// Those with characters or ruby that are written.
+    pub(super) characters: HashSet<usize>,
+}
+
+/// The members of `n` as the file draws them: in place of the clipping path of a clip group or clipping
+/// layer, the parts that it paints ([`Node::clip_paint`]), if any.
+pub(super) fn drawn_members(n: &Node) -> Vec<Arc<Node>> {
+    let clip = n.clipping_path_index();
+    let mut members = vec![];
+    for (i, c) in n.children().into_iter().flatten().enumerate() {
+        if Some(i) == clip {
+            let paint = c.clip_paint();
+            members.extend([paint.background, paint.fill, paint.stroke].into_iter().flatten().map(Arc::new));
+        } else {
+            members.push(c.clone());
+        }
+    }
+    members
+}
+
 /// The one member that group or layer `n` paints, when it paints nothing else.
 fn sole_member(n: &Node) -> Option<usize> {
     let (children, clip) = match &n.kind {
@@ -1814,20 +1839,28 @@ impl Writer<'_> {
     }
 
     /// The runs of `t`, the type of object `id`, whose inline graphics are written if they have one, by
-    /// index, as [`Self::text_node`] lays the type out: not those past the end of its frame or path. The
-    /// type is laid out for this once.
+    /// index ([`Self::drawn_runs`]).
     fn drawn_inline_runs(&self, id: vectorcraft_doc::NodeId, t: &vectorcraft_doc::TextObject) -> Vec<usize> {
+        self.drawn_runs(id, t).inlines
+    }
+
+    /// The runs of `t`, the type of object `id`, that are written, as [`Self::text_node`] lays the type
+    /// out: not those past the end of its frame or path. The type is laid out for this once.
+    pub(super) fn drawn_runs(&self, id: vectorcraft_doc::NodeId, t: &vectorcraft_doc::TextObject) -> DrawnRuns {
         if matches!(t.kind, vectorcraft_doc::TextKind::Point) {
-            return (0..t.runs.len()).collect();
+            return DrawnRuns { inlines: (0..t.runs.len()).collect(), characters: (0..t.runs.len()).collect() };
         }
-        if let Some((_, runs)) = self.inline_runs.borrow().get(&id).filter(|(of, _)| of == t) {
+        if let Some((_, runs)) = self.type_runs.borrow().get(&id).filter(|(of, _)| of == t) {
             return runs.clone();
         }
         let db = vectorcraft_text::FontDb::global();
         let resolved = self.doc.inline_resolved(t);
         let lay = vectorcraft_text::layout(db, &db.font_heights_resolved(&resolved));
-        let runs: Vec<usize> = lay.inlines.iter().map(|ig| ig.run).collect();
-        self.inline_runs.borrow_mut().insert(id, (t.clone(), runs.clone()));
+        let runs = DrawnRuns {
+            inlines: lay.inlines.iter().map(|ig| ig.run).collect(),
+            characters: lay.glyphs.iter().chain(&lay.ruby).map(|g| g.run).collect(),
+        };
+        self.type_runs.borrow_mut().insert(id, (t.clone(), runs.clone()));
         runs
     }
 
@@ -2187,7 +2220,7 @@ impl Writer<'_> {
     /// Fills and strokes that [`Self::shape`] doesn't write (hidden, unpainted or zero-width) are
     /// skipped.
     fn holds_raster(&self, n: &Node) -> bool {
-        self.holds(&[n], self.opts.hidden_layers, false, |n| {
+        self.holds(&[n], self.opts.hidden_layers, |n| {
             node_appearances(n).any(|ap| has_raster(&ap.effects) || ap.items.iter().any(|i| item_paints(i) && has_raster(i.effects())))
         })
     }
@@ -2195,7 +2228,7 @@ impl Writer<'_> {
     /// Can something in `nodes` blend with the art below them: an object, fill or stroke with a
     /// blend mode? Brush art and the inline art of type count as if they had one.
     fn holds_blend(&self, nodes: &[&Node]) -> bool {
-        self.holds(nodes, self.opts.hidden_layers, false, |n| n.blend != BlendMode::Normal || blends_inside(n))
+        self.holds(nodes, self.opts.hidden_layers, |n| n.blend != BlendMode::Normal || blends_inside(n))
     }
 
     /// [`Self::holds_blend`] of `art`, but for what blends only inside something written as an
@@ -2211,10 +2244,9 @@ impl Writer<'_> {
     }
 
     /// Is `found` true of one of `nodes`, their members at any depth, their symbols' art or the
-    /// art their live objects are written as? Include hidden art only with `hidden`. See
-    /// [`Self::holds_in`] for `drawn`.
-    pub(super) fn holds(&self, nodes: &[&Node], hidden: bool, drawn: bool, found: impl Fn(&Node) -> bool) -> bool {
-        self.holds_in(nodes, drawn, found, |_| true, |n| n.visible || hidden)
+    /// art their live objects are written as? Include hidden art only with `hidden`.
+    fn holds(&self, nodes: &[&Node], hidden: bool, found: impl Fn(&Node) -> bool) -> bool {
+        self.holds_in(nodes, false, found, |_| true, |n| n.visible || hidden)
     }
 
     /// Whether the drawn art contains a node matching `found`, skipping transparent subtrees and what
@@ -2225,8 +2257,8 @@ impl Writer<'_> {
 
     /// [`Self::holds`], looking at the members and the symbol art of the objects `enters` takes.
     /// Objects and their subtrees are visited only when `eligible` accepts the object. With `drawn`, the members
-    /// of compound paths, which only give them their shape, are left out and the inline graphics of
-    /// type are looked at too.
+    /// of compound paths, which only give them their shape, are left out, a clipping path counts with what
+    /// it paints ([`drawn_members`]), and the inline graphics that type draws are looked at too.
     /// An instance with overrides is looked at in the art it is written as
     /// ([`vectorcraft_brush::instance_art`]). The walk keeps its own stack, and looks at each
     /// shared symbol appearance at its shallowest visited depth.
@@ -2286,12 +2318,16 @@ impl Writer<'_> {
             if let NodeKind::Text(t) = &n.kind
                 && drawn
             {
-                for graphic in t.runs.iter().filter_map(|r| r.inline.as_ref()) {
+                // Type without inline graphics isn't laid out for this.
+                let runs = if t.runs.iter().any(|r| r.inline.is_some()) { self.drawn_inline_runs(n.id, t) } else { vec![] };
+                for graphic in runs.into_iter().filter_map(|run| t.runs.get(run)?.inline.as_ref()) {
                     let kind = NodeKind::SymbolInstance { symbol: graphic.symbol.clone(), xf: Affine::IDENTITY };
                     stack.push((std::sync::Arc::new(Node::new(vectorcraft_doc::NodeId(u64::MAX), kind)), nesting));
                 }
             }
-            if !(drawn && matches!(n.kind, NodeKind::Compound { .. })) {
+            if drawn && n.clips() {
+                stack.extend(drawn_members(n).into_iter().map(|member| (member, nesting)));
+            } else if !(drawn && matches!(n.kind, NodeKind::Compound { .. })) {
                 stack.extend(n.children().into_iter().flatten().map(|child| (child.clone(), nesting)));
             }
             false
@@ -3080,7 +3116,7 @@ impl Writer<'_> {
                         })
                 })
         };
-        c.knockout_outline().is_none() && !self.holds(&[&shape_art(c)], false, false, translucent)
+        c.knockout_outline().is_none() && !self.holds(&[&shape_art(c)], false, translucent)
     }
 
     /// One copy of the knockout shape of `c` in the definitions: `c` at full object opacity
