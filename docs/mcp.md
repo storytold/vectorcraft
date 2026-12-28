@@ -22540,7 +22540,9 @@ Undo, Redo, a canceled edit that put back an earlier state, or a revert in the d
 images differ in is left out of the dialog's fields, and OK keeps each image's own value of it unless `ui.dialog.set`
 sets it.
 The UI commands `links.editOriginal` and
-`links.reveal` open the linked file in its app or show it in its folder (desktop). Edit Original is unavailable for missing links.
+`links.reveal` open the linked file in its app or show it in its folder (desktop). Both use the file where the
+Links panel found it, for example by name in the document's folder, and return its place as `path`; a stored path that
+is not followed is never opened. Edit Original is unavailable for missing links.
 Relink the file to make the action available. Edit Original runs only from the app's window,
 except for a placed document, which opens in a tab. With the preference `editOriginalSystemDefaults` (Preferences ›
 File Handling › Use System Defaults for Edit Original, on by default) off, Edit Original opens a raster image in the app
