@@ -902,6 +902,43 @@ fn on_art_effects_refuse_guides_and_clipping_paths() {
     }
 }
 
+/// A compound path takes `onArt`, and not while it is a clipping path: one marked apart from its
+/// kind, or the first member of a clip group without a mark, as a file keeps it.
+#[test]
+fn on_art_effects_refuse_a_compound_clipping_path() {
+    use vectorcraft_doc::{NodeId, NodeKind};
+
+    for marked in [true, false] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({})).unwrap();
+        let [a, b] = [10, 100].map(|x| {
+            let rect = json!({"x": x, "y": 10, "width": 50, "height": 40});
+            s.execute("shape.rectangle", &rect).unwrap()["id"].as_u64().unwrap()
+        });
+        s.execute("select.set", &json!({"ids": [a, b]})).unwrap();
+        let id = s.execute("object.compoundPath.make", &json!({})).unwrap()["id"].as_u64().unwrap();
+        let art = s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 90, "height": 20})).unwrap()["id"].as_u64().unwrap();
+        let group = s.execute("object.group", &json!({"ids": [id, art]})).unwrap()["id"].as_u64().unwrap();
+        let apply = json!({"id": id, "item": null, "effect": "stylize.scribble", "params": {"onArt": true}});
+        let set = json!({"id": id, "item": null, "index": 0, "params": {"onArt": true}});
+        s.execute("effect.apply", &apply).unwrap();
+        s.edit("Clip the group", |d, _| {
+            d.node_mut(NodeId(id)).unwrap().set_clipping_path(marked);
+            let NodeKind::Group { clip, .. } = &mut d.node_mut(NodeId(group)).unwrap().kind else { panic!("a group") };
+            *clip = true;
+            Ok(())
+        })
+        .unwrap();
+        let before = s.doc().unwrap().doc.clone();
+        assert_eq!(before.node(NodeId(group)).unwrap().clipping_path().map(|path| path.id), Some(NodeId(id)));
+        for (command, params) in [("effect.apply", apply), ("effect.setParams", set)] {
+            let e = s.execute(command, &params).unwrap_err().to_string();
+            assert!(e.contains("`onArt` requires an effect on a whole path or compound path"), "{command}: {e}");
+            assert_eq!(s.doc().unwrap().doc, before, "{command}");
+        }
+    }
+}
+
 /// The Transform effect (`distort.transform`) is held to its params description: `effect.apply`
 /// and `effect.setParams` refuse each of its on/off options given as text, such as `reflectX:
 /// "false"`, and each of its numbers given as text, such as `copies: "0"`, and leave the effect
