@@ -983,9 +983,13 @@ TTF, OTF, WOFF, and WOFF2 fonts store localized names in the `name` table
 under the Windows ID of the language, or under its tag when it has no ID.
 UFOZ stores them as `openTypeNameRecords`. It omits names in languages
 without a Windows ID, and `document.exportFont` reports that in `warnings`.
-Importing a UFO source reads the Unicode names of the Windows platform for
-the fields above and leaves out the other records. Importing a TTF, OTF, WOFF
-or WOFF2 font takes the family from its names and does not fill
+Importing a UFO source reads the `openTypeNameRecords` of the Windows
+platform (`platformID` 3) with Unicode encoding 1 or 10 for the fields
+above. It leaves out records with another encoding, an unknown language ID,
+text that breaks the rules above, or no room within the limits above. It
+also leaves out US English records: the US English names come from the other
+keys of the source, such as `copyright`. Importing a TTF, OTF, WOFF or
+WOFF2 font takes the family from its names and does not fill
 `localizedNames` or the other metadata.
 
 ### Glyph components and accent anchors
