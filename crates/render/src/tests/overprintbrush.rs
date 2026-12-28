@@ -33,7 +33,7 @@ fn art(art: Node) -> BrushKind {
 /// The kinds of brush that draw art of their own.
 const KINDS: [fn(Node) -> BrushKind; 3] = [
     art,
-    |art| BrushKind::Scatter(Scatter { art, spacing: (150.0, 150.0), ..Default::default() }),
+    |art| BrushKind::Scatter(Scatter { art, spacing: (100.0, 100.0), ..Default::default() }),
     |side| BrushKind::Pattern(PatternBrush { side, colorization: Colorization::None, ..Default::default() }),
 ];
 
