@@ -707,7 +707,8 @@ mod tests {
             (parts.paints, parts.several)
         };
         assert_eq!(count(&d), (true, false));
-        let mut children = vec![Arc::new(Node { visible: false, ..square() }); MAX_LOOKED_AT];
+        let hidden = Arc::new(Node { visible: false, ..square() });
+        let mut children: Vec<_> = std::iter::repeat_n(hidden, MAX_LOOKED_AT).collect();
         children.push(Arc::new(square()));
         d.bake_placed_art(&p.key, Node::group(NodeId(3), children));
         assert_eq!(count(&d), (false, true));
