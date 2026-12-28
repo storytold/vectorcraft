@@ -2410,10 +2410,18 @@ impl Exporter<'_> {
             }
             _ => {
                 self.warn_gradient_knocks_out();
-                let rgba: Vec<u8> = match &field {
+                let mut rgba: Vec<u8> = match &field {
                     Some((field, _)) => field.display_grid(area, cols, rows).flat_map(|(c, a)| [q(c[0]), q(c[1]), q(c[2]), q(a)]).collect(),
                     None => shown.pixels(bounds, area, cols, rows, fill, &|c| c.to_rgb()).flatten().collect(),
                 };
+                // Dither's noise differs in each channel, which would make an image of grays that are written as
+                // black ink an RGB one: it gets the noise of one.
+                let mut drawn = shown.gradient.stops.iter().zip(shown.gradient.drawn_stops()).filter(|(_, draws)| *draws);
+                if !freeform && self.grays_are_ink() && drawn.all(|(s, _)| matches!(s.color, Color::Gray { .. })) {
+                    for px in rgba.as_chunks_mut::<4>().0 {
+                        (px[1], px[2]) = (px[0], px[0]);
+                    }
+                }
                 let pixels = if self.convert { self.out.pixels() } else { None };
                 crate::images::from_rgba_in(rgba, cols.into(), rows.into(), self.interpolate, pixels)
             }

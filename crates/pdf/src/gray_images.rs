@@ -148,7 +148,8 @@ fn spliced(pdf: &[u8], start: usize, end: usize, edits: Vec<(usize, usize, Vec<u
 /// names a device one or holds an array, and for other objects.
 fn image_space(pdf: &[u8], xref: &Xref, n: u32) -> Option<(usize, usize)> {
     let (start, end) = xref.dict(pdf, n)?;
-    let dict = pdf.get(start..find(pdf, b"stream", start).filter(|s| *s < end)?)?;
+    let dict = pdf.get(start..end)?;
+    let dict = dict.get(..find(dict, b"stream", 0)?)?;
     find(dict, b"/Subtype/Image", 0)?;
     let at = start + find(dict, COLOR_SPACE, 0)? + COLOR_SPACE.len();
     let (_, after) = number(pdf, at)?;
