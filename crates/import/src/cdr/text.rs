@@ -664,6 +664,7 @@ mod tests {
                 guides: vec![],
                 warnings: vec![],
                 left_out: Default::default(),
+                open_curves_filled: None,
             };
             let (_, warnings, _) = super::super::build(&d, &[], &[], super::super::note, "pages", "bitmaps", None);
             assert_eq!(warnings.iter().any(|w| w == super::super::TEXT_STRAIGHT), named, "{warnings:?}");
@@ -846,6 +847,7 @@ mod tests {
                 guides: vec![],
                 warnings: vec![],
                 left_out: Default::default(),
+                open_curves_filled: None,
             };
             let (_, warnings, _) = super::super::build(&d, &[], &[], super::super::note, "pages", "bitmaps", None);
             assert_eq!(warnings.iter().any(|w| w == super::super::TEXT_REPAIRED), repaired, "{frame:?} {size:?}: {warnings:?}");
@@ -1047,6 +1049,7 @@ mod tests {
                 guides: vec![],
                 warnings: vec![],
                 left_out: Default::default(),
+                open_curves_filled: None,
             };
             let (doc, warnings, _) = super::super::build(&d, &[], &[], super::super::note, "pages", "bitmaps", None);
             assert_eq!(doc.layers[0].children().map_or(0, |c| c.len()), 1, "{m:?}");
@@ -1116,6 +1119,7 @@ mod tests {
             guides: vec![],
             warnings: vec![],
             left_out: Default::default(),
+            open_curves_filled: None,
         };
         for (font, dashes, want_copies) in
             [(Some("Serif A"), vec![], 2), (Some("Serif A"), vec![2.0, 1.0], 1), (Some("Serif A Extended"), vec![], 1), (None, vec![], 3)]
@@ -1161,6 +1165,7 @@ mod tests {
             guides: vec![],
             warnings: vec![],
             left_out: Default::default(),
+            open_curves_filled: None,
         };
         let doc = Builder::new().document(&d);
         let swatch = doc.swatches.iter().find(|s| s.name == "Text ink").unwrap();

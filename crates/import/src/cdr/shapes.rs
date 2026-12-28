@@ -877,6 +877,7 @@ mod tests {
                 guides: vec![],
                 warnings: vec![],
                 left_out: Default::default(),
+                open_curves_filled: None,
             };
             let doc = Builder::new().document(&d);
             let swatch = doc.swatches.iter().find(|s| s.name == "Red ink").unwrap();
@@ -920,6 +921,7 @@ mod tests {
             guides: vec![],
             warnings: vec![],
             left_out: Default::default(),
+            open_curves_filled: None,
         };
         assert!(Document::new(612.0, 792.0).swatches.iter().any(|s| s.name == "Black" && !s.spot));
         let doc = Builder::new().document(&d);
@@ -957,6 +959,7 @@ mod tests {
             guides: vec![],
             warnings: vec![],
             left_out: Default::default(),
+            open_curves_filled: None,
         }
     }
 
@@ -1046,6 +1049,7 @@ mod tests {
             guides: vec![],
             warnings: vec![],
             left_out: Default::default(),
+            open_curves_filled: None,
         };
         let mut b = Builder::new();
         b.copies_left = 1000;
@@ -1083,6 +1087,7 @@ mod tests {
             guides: vec![],
             warnings: vec![],
             left_out: Default::default(),
+            open_curves_filled: None,
         };
         let mut b = Builder::new();
         b.copies_left = 1000;
@@ -1157,6 +1162,7 @@ mod tests {
                 guides: vec![cd::Guideline { at: cd::Pt { x: 0.0, y: 0.0 }, angle: 90.0, hidden }],
                 warnings: vec![],
                 left_out: Default::default(),
+                open_curves_filled: None,
             };
             let doc = Builder::new().document(&d);
             doc.layers
@@ -1185,6 +1191,7 @@ mod tests {
             guides: vec![cd::Guideline { at: cd::Pt { x: 0.0, y: 0.0 }, angle: 45.0, hidden: false }],
             warnings: vec![],
             left_out: Default::default(),
+            open_curves_filled: None,
         };
         let mut b = Builder::new();
         let doc = b.document(&d);
@@ -1259,6 +1266,7 @@ mod tests {
             guides: vec![],
             warnings: vec![],
             left_out: Default::default(),
+            open_curves_filled: None,
         };
         let doc = Builder::new().document(&drawing(vec![vec![layer(cd::Flags::default(), objects)]]));
         let kids = doc.layers[0].children().unwrap();
