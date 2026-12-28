@@ -1383,8 +1383,8 @@ fn add_row_effects(outer: &str, n: &mut Node, rows: &InstanceRowEffects, transfe
         let child = child.enter(c);
         (transfer.print.is_some() && !c.visible) || add_row_effects(outer, Arc::make_mut(c), rows, child)
     });
-    if evaluated_on_canvas {
-        // Expand Appearance can make this art objects of the document, which does not save the mark.
+    if evaluated_on_canvas && !marks_strokes() {
+        // Expand Appearance does not save these marks. An enclosing row still needs them.
         unmark_strokes(n);
     }
     added
@@ -15710,7 +15710,7 @@ mod row_effect_transfer_tests {
         stroke.effects.push(transform(7.0));
         instance.appearance.items.extend([AppearanceItem::Fill(fill), AppearanceItem::Stroke(stroke)]);
 
-        for (width, outlined) in [(100.0, false), (200.0, true)] {
+        for (width, outlined, nested) in [(100.0, false, false), (200.0, true, false), (200.0, true, true)] {
             let placed = vectorcraft_doc::PlacedDocument {
                 link: vectorcraft_doc::LinkInfo::new("/art/row-effects.vectorcraft"),
                 key: format!("row-effects-on-placed-type-{width}"),
@@ -15727,18 +15727,19 @@ mod row_effect_transfer_tests {
             doc.symbols.push(vectorcraft_doc::Symbol { name: "S".into(), art: Arc::new(art.clone()), dynamic: false });
             crate::tests::store_empty_files(&mut doc);
 
+            let marks = nested.then(MarkedStrokes::enter);
             add_instance_row_effects(Some(&doc), &instance, &mut art);
+            drop(marks);
             // Whether each painted row is a fill, and the moves of its effects.
             let mut rows = vec![];
             art.walk(&mut |n| {
                 assert!(!matches!(n.kind, NodeKind::Text(_)), "the type is outlined at a width of {width}");
-                assert!(!n.extras().outlined_text_stroke, "no mark is left at a width of {width}");
                 for item in n.appearance.items.iter().filter(|item| crate::paints(item)) {
                     let by: Vec<f64> = item.effects().iter().filter_map(|e| e.params["moveH"].as_f64()).collect();
-                    rows.push((matches!(item, AppearanceItem::Fill(_)), by));
+                    rows.push((matches!(item, AppearanceItem::Fill(_)), by, n.extras().outlined_text_stroke));
                 }
             });
-            assert_eq!(rows, [(true, vec![3.0]), (outlined, vec![7.0])], "the fill, then the stroke, at a width of {width}");
+            assert_eq!(rows, [(true, vec![3.0], false), (outlined, vec![7.0], nested)], "the fill, then the stroke, at a width of {width}");
         }
     }
 
