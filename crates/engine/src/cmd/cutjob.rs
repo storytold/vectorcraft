@@ -44,7 +44,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Cutting Machines",
             [],
             None,
-            "{} the machines a cut job can be set up for (`machine` in cut.preview, cut.dryRun and cut.export); none of them has been checked on the machine itself → {machines: [{id, name, languages: [language ids, the default first; empty: no program is written for the machine yet, and a cut job for it is refused], mediaWidth?: mm (the widest cut across the media), mediaLoad?: mm (the widest media it loads, where that is wider than mediaWidth), mediaLength?: mm, steps: {language id: mm per program step}, speed?: [min, max] the machine's own steps (absent: set on its panel), speeds?: [cm/s] the only speeds a machine with tool conditions takes, force?: [min, max] (as speed), acceleration?: [min, max] (as speed; GP-GL only), conditions?: the tool conditions a GP-GL program selects (numbered from 1), holders: the number of tool holders, tools: [tool ids, the default first], usb?: [vendor, product], verified: false, notes}], tools: [{id, name, pen, depth?: [min, max] the blade depths a program may set, in the machine's own steps (absent: the machine does not set the tool's depth)}], languages: [{id, name, extension, setsSpeed, setsForce, setsAcceleration, setsCondition, setsBladeOffset, setsDepth}]}",
+            "{} the machines a cut job can be set up for (`machine` in cut.preview, cut.dryRun and cut.export); none of them has been checked on the machine itself → {machines: [{id, name, languages: [language ids, the default first; empty: no program is written for the machine yet, and a cut job for it is refused], mediaWidth?: mm (the widest cut across the media), mediaLoad?: mm (the widest media it loads, where that is wider than mediaWidth), mediaLength?: mm, fileExtension?: preferred extension for this machine, steps: {language id: mm per program step}, speed?: [min, max] the machine's own steps (absent: set on its panel), speeds?: [cm/s] the only speeds a machine with tool conditions takes, force?: [min, max] (as speed), acceleration?: [min, max] (as speed; GP-GL only), conditions?: the tool conditions a GP-GL program selects (numbered from 1), holders: the number of tool holders, tools: [tool ids, the default first], usb?: [vendor, product], verified: false, notes}], tools: [{id, name, pen, depth?: [min, max] the blade depths a program may set, in the machine's own steps (absent: the machine does not set the tool's depth)}], languages: [{id, name, extension, setsSpeed, setsForce, setsAcceleration, setsCondition, setsBladeOffset, setsDepth}]}",
             always,
             machines
         ),
@@ -104,6 +104,7 @@ fn machine_json(m: &Machine) -> Value {
         ("mediaWidth", m.media_width_mm.map(|v| json!(v))),
         ("mediaLoad", m.media_load_mm.map(|v| json!(v))),
         ("mediaLength", m.media_length_mm.map(|v| json!(v))),
+        ("fileExtension", m.file_extension.map(|extension| json!(extension))),
         ("speed", m.speed.as_ref().map(range)),
         ("speeds", m.conditions.map(|c| json!(c.speeds))),
         ("force", m.force.as_ref().map(range)),
@@ -584,6 +585,7 @@ fn print_and_cut(d: &Document, marks: Option<NodeId>, cmd: &str) -> Result<Optio
 fn preview(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "cut.preview";
     let (plan, speed) = planned(s, p, C)?;
+    vectorcraft_cut::check_rounded_fit(&plan).map_err(|e| bad(C, e.to_string()))?;
     let to_doc = |&(x, y): &(f64, f64)| {
         let q = plan.to_document * craft_geom::Point::new(x, y);
         json!([round(q.x), round(q.y)])

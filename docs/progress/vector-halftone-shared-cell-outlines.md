@@ -1,0 +1,1 @@
+Vector Halftone joins Euclidean, Elliptical, and Merging cells wherever ink meets along a shared side. Outline view and expanded paths show the boundary of the ink and the curved holes in it. A side that is only partly shared still shows its exposed edge, and cells painted in different colors remain separate.

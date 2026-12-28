@@ -76,6 +76,29 @@ fn command_listings_take_query_menu_and_brief() {
     assert_eq!(ids(&r["commands"]), ids(&by_filter));
 }
 
+#[test]
+fn direct_engine_commands_and_mcp_listings_share_the_catalogue_filters() {
+    let mut h = Headless::with_document();
+    let full = h.call("engine.commands", json!({})).unwrap();
+    assert_eq!(h.call("engine.commands", json!({"filter": "", "query": "", "menu": "", "brief": false})).unwrap(), full);
+    assert_eq!(h.call("engine.commands", json!({"filter": "vc-11818-no-such-command"})).unwrap(), json!([]));
+
+    let options = json!({"filter": "", "query": "Add Anchor Points", "menu": "OBJECT > PATH", "brief": true});
+    let picked = h.call("engine.commands", options.clone()).unwrap();
+    let rows = picked.as_array().unwrap();
+    assert!(rows.iter().any(|row| row["id"] == "object.path.addAnchorPoints"));
+    assert!(rows.iter().all(|row| row.get("params").is_none() && row.get("schema").is_none() && row.get("inputSchema").is_none()));
+
+    let enabled = h.call("engine.commands", json!({"enabledOnly": true})).unwrap();
+    assert!(enabled.as_array().unwrap().len() < full.as_array().unwrap().len());
+    assert!(enabled.as_array().unwrap().iter().all(|row| row["enabled"] != false));
+
+    let mut server = Server::new(Box::new(h));
+    let wrapped = payload(&call(&mut server, "list_commands", options));
+    assert_eq!(wrapped, json!({"count": rows.len(), "commands": picked}));
+    assert_eq!(payload(&call(&mut server, "command_list", json!({"enabled_only": true}))), enabled);
+}
+
 #[path = "../../../apischema/src/conformance.rs"]
 mod conformance;
 
@@ -490,19 +513,27 @@ fn alias_tools_name_their_pair() {
 }
 
 /// answer_dialog's description gives the save-changes answers that docs/mcp.md gives: Don't Save
-/// sets `choice` and confirms in a second call, and `applyToAll` answers every waiting document.
+/// sets `choice` and confirms in one call, and `applyToAll` answers every waiting document. Both say
+/// that an app older than 0.24.0 gets the answer in a second request.
 #[test]
 fn answer_dialog_describes_the_save_changes_answers() {
     let tools = tool_definitions();
     let description = tools.iter().find(|t| t["name"] == "answer_dialog").unwrap()["description"].as_str().unwrap().to_string();
     for snippet in [
         "app.quit, file.close or file.closeAll",
-        r#"{set:[{field:"choice",value:"dontSave"}]} followed by a second call with {action:"confirm"}"#,
+        r#"{set:[{field:"choice",value:"dontSave"}],action:"confirm"}"#,
         r#"{field:"applyToAll",value:true}"#,
     ] {
         assert!(description.contains(snippet), "answer_dialog's description is missing {snippet}: {description}");
     }
     assert!(!description.contains("discard"), "the save-changes dialog takes choice, not discard: {description}");
+    let docs = include_str!("../../../../docs/mcp.md");
+    let row = docs.lines().find(|l| l.starts_with("| `answer_dialog` |")).unwrap();
+    for (name, text) in [("the description", description.as_str()), ("docs/mcp.md", row)] {
+        for snippet in ["older than 0.24.0 ignores", "whichever dialog is open when it arrives"] {
+            assert!(text.contains(snippet), "{name} is missing {snippet}: {text}");
+        }
+    }
 }
 
 #[test]

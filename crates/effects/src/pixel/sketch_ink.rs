@@ -1,209 +1,216 @@
-//! Effect › Sketch › Bas Relief, Charcoal, Photocopy and Stamp. Original filters built from public
-//! behaviour documentation: <https://helpx.adobe.com/illustrator/using/summary-effects.html> and
+//! Effect › Sketch › Charcoal, Photocopy and Stamp. Original filters built from public
+//! behavior documentation: <https://helpx.adobe.com/illustrator/using/summary-effects.html> and
 //! <https://helpx.adobe.com/photoshop-elements/using/sketch-filters.html> (the Sketch effects
-//! redraw the object in the foreground and background colours, black on white here; Bas Relief
-//! carves low relief lit from a direction, Charcoal draws bold edges and sketches the midtones in
-//! diagonal strokes, Photocopy copies only the edges of large dark areas and takes the midtones to
-//! black or white, Stamp simplifies the image to solid black and white as a rubber stamp would).
-//! Visual approximations, not reproductions of a proprietary algorithm; the ranges and defaults
-//! are chosen for VectorCraft.
+//! redraw the object in the foreground and background colors, black on white here; Charcoal draws
+//! the edges boldly and sketches the midtones with diagonal strokes, Photocopy copies large dark
+//! areas only around their edges, Stamp simplifies the image to solid black and white as a rubber
+//! stamp would, with the outlines of its lighter areas). Visual approximations, not reproductions of a proprietary algorithm; the ranges
+//! and defaults are chosen for VectorCraft.
 //!
-//! All four keep the object's coverage, so they paint nothing outside it. Their sizes are in
+//! All three keep the object's coverage, so they paint nothing outside it. Their sizes are in
 //! document points, whatever the raster's resolution.
 
-use std::f64::consts::FRAC_1_SQRT_2;
+use super::PixelSpace;
+use super::brushstrokes::{LEFT, RIGHT};
+use super::pixelate::Place;
+use super::sketch::finest;
+use super::sketch_relief::{Field, paint, start};
 
-use super::pixelate::{Place, cell, value_noise};
-use super::texture::{Light, Tones, premultiply};
-use super::{PixelSpace, blur_plane};
+/// How far (points) Charcoal's strokes run to either side.
+const STROKE: f64 = 6.0 * std::f64::consts::SQRT_2;
 
-const SALT_STROKES: u64 = 440;
+/// The σ (points) of the area over which Charcoal looks how much detail there is, and how far
+/// (points) an area full of detail reaches past where it is measured.
+const DETAILED: [f64; 2] = [4.9, 7.0];
 
-/// A pixel's size (points) at 72 ppi: how far the neighbours of a gradient add to a filter's reach.
-const MARGIN: f64 = 1.0;
-
-/// Redraw `p` as ink `ink` (0..1) of black on white paper, keeping its coverage.
-fn paint(p: &mut [u8; 4], ink: f64) {
-    let v = if ink.is_finite() { (1.0 - ink).clamp(0.0, 1.0) as f32 } else { 1.0 };
-    *p = premultiply([v; 3], f32::from(p[3]) / 255.0);
+/// The σ (points) that Charcoal softens the tones by first.
+fn charcoal_soft(detail: f64) -> f64 {
+    0.5 + 0.15 * (5.0 - detail.clamp(0.0, 5.0))
 }
 
-/// A smooth step from 0 at `t` ≤ 0 to 1 at `t` ≥ 1 (0 when `t` is not a number).
-fn ramp(t: f64) -> f64 {
-    let t = if t.is_finite() { t.clamp(0.0, 1.0) } else { 0.0 };
-    t * t * (3.0 - 2.0 * t)
+/// The σ (points) of the surroundings that Charcoal looks for a dark area's outline in.
+fn charcoal_outline(thickness: f64) -> f64 {
+    (1.0 + 3.2 * (thickness.clamp(1.0, 7.0) - 1.0)) / 12f64.sqrt()
 }
 
-/// The tone at (`x`, `y`) and its gradient per pixel, from central differences.
-fn gradient(tones: &Tones, x: usize, y: usize) -> (f64, f64, f64) {
-    let gx = 0.5 * (tones.get(x + 1, y) - tones.get(x.saturating_sub(1), y));
-    let gy = 0.5 * (tones.get(x, y + 1) - tones.get(x, y.saturating_sub(1)));
-    (tones.get(x, y), gx, gy)
+/// How far (points) Charcoal carries tones: along a stroke, and then to where it looks for detail or
+/// for an outline.
+pub(super) fn charcoal_carry(thickness: f64, detail: f64) -> f64 {
+    let detailed = STROKE + 3.0 * (DETAILED[0] + 1.0) + DETAILED[1];
+    3.0 * charcoal_soft(detail) + detailed.max(3.0 * charcoal_outline(thickness))
 }
 
-/// The σ (points) Bas Relief softens the object by, for Detail `detail` (1..15) and Smoothness
-/// `smoothness` (1..15).
-fn relief_softness(detail: f64, smoothness: f64) -> f64 {
-    0.2 + 0.15 * smoothness.clamp(1.0, 15.0) + 0.1 * (15.0 - detail.clamp(1.0, 15.0))
+/// How far `v` lies above `from`, as a share (0..1) of `range`.
+fn share(v: f32, from: f32, range: f32) -> f32 {
+    ((v - from) / range).clamp(0.0, 1.0)
 }
 
-/// How far (document units) Bas Relief reaches: the softened tones and their neighbours.
-pub(super) fn relief_reach(detail: f64, smoothness: f64) -> f64 {
-    3.0 * relief_softness(detail, smoothness) + MARGIN
-}
-
-/// Bas Relief: the object carved in low relief and lit from `light`. Surfaces facing the light turn
-/// white, those turned away black, flat areas grey with a hint of the object's own tones; `detail`
-/// (1..15) keeps finer features and `smoothness` (1..15) rounds the carving.
-pub(super) fn bas_relief(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSpace, detail: f64, smoothness: f64, light: Light) {
-    if !(detail.is_finite() && smoothness.is_finite()) {
-        return;
-    }
-    let Some(place) = Place::new(space, w, h) else { return };
-    let sigma = relief_softness(detail, smoothness);
-    let tones = Tones::new(px, w, h, sigma / place.px);
-    let toward = light.toward();
-    place.each(px, |x, y, p| {
-        if p[3] == 0 {
-            return;
-        }
-        let (tone, slope) = tones.slope(x, y, &place);
-        // A step from black to white, softened by σ, rises 0.4 per σ at its steepest.
-        let lit = -slope.dot(toward) * sigma;
-        paint(p, 1.0 - (0.5 + 0.2 * (tone - 0.5) + 2.5 * lit));
-    });
-}
-
-/// The σ (points) Charcoal softens the object by to find its edges, for Detail `detail` (0..5).
-fn charcoal_softness(detail: f64) -> f64 {
-    0.25 + 0.25 * (5.0 - detail.clamp(0.0, 5.0)) + 0.25
-}
-
-/// The σ (points) that thickens Charcoal's edges, for Thickness `thickness` (1..7).
-fn charcoal_thickening(thickness: f64) -> f64 {
-    0.35 * thickness.clamp(1.0, 7.0)
-}
-
-/// The distance (points) between the strokes sketching Charcoal's midtones.
-fn charcoal_spacing(thickness: f64) -> f64 {
-    1.5 + 0.5 * thickness.clamp(1.0, 7.0)
-}
-
-/// How far (document units) Charcoal reaches: the edges, their thickening and the strokes' tones.
-pub(super) fn charcoal_reach(thickness: f64, detail: f64) -> f64 {
-    (3.0 * (charcoal_softness(detail) + charcoal_thickening(thickness)) + 2.0 * MARGIN).max(2.0 * charcoal_spacing(thickness) + MARGIN)
-}
-
-/// Charcoal: bold, `thickness` (1..7) wide edges, as fine as `detail` (0..5) says, and the
-/// midtones sketched in diagonal strokes; `balance` (0..100) sets how far into the lights the
-/// charcoal reaches (50 is even).
+/// Charcoal: dark areas full of detail hatched along both diagonals, with thin lines around the
+/// strokes. A flat area stays paper, and so does a light one but for those lines. An edge that rises
+/// to the right gets a line of its own. `thickness` (1..7) above 1 draws an outline inside dark flat
+/// areas too, and widens it. `detail` (0..5) keeps finer features. The higher `balance` (0..100), the
+/// lighter the tones the charcoal takes.
 pub(super) fn charcoal(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSpace, thickness: f64, detail: f64, balance: f64) {
     if !(thickness.is_finite() && detail.is_finite() && balance.is_finite()) {
         return;
     }
-    let Some(place) = Place::new(space, w, h) else { return };
-    let sigma = charcoal_softness(detail);
-    let spacing = charcoal_spacing(thickness);
-    let bias = (balance.clamp(0.0, 100.0) - 50.0) / 100.0 * 0.8;
-    // The edges: how much the softened tones change across σ, 1 for a step from black to white.
-    let edge_tones = Tones::new(px, w, h, sigma / place.px);
-    let mut edge: Vec<f32> = (0..w * h)
-        .map(|k| {
-            let (_, gx, gy) = gradient(&edge_tones, k % w, k / w);
-            let contrast = gx.hypot(gy) / place.px * sigma / 0.4;
-            let weakest = 0.35 - 0.2 * bias / 0.4;
-            ramp((contrast - weakest) / 0.3) as f32
-        })
-        .collect();
-    blur_plane(&mut edge, w, h, charcoal_thickening(thickness) / place.px);
-    // The strokes' tones are softer than the edges', so the strokes don't follow every speck.
-    let tones = Tones::new(px, w, h, 0.5 * spacing / place.px);
+    let Some((place, bounds, tones)) = start(px, w, h, space) else { return };
+    let bold = (thickness.clamp(1.0, 7.0) - 1.0) as f32;
+    let pixels = |points: f64| points / place.px;
+    // The strokes' thinnest lines are a point wide, or a pixel where pixels are larger.
+    let next = pixels(1.0).max(1.0);
+    let field = |value: &dyn Fn(usize) -> f32| Field { v: (0..w * h).map(value).collect(), w, h };
+    let tones = tones.blur(pixels(charcoal_soft(detail)));
+
+    // Along a stroke a dark or a light speck gives way to the tone around it.
+    let [rising, falling] = [RIGHT, LEFT].map(|dir| tones.median_along(dir * STROKE, &place, &bounds));
+    let strokes = field(&|k| 0.5 * (rising.v[k] + falling.v[k]));
+    // Where both strokes leave out something, there is detail.
+    let specks = field(&|k| {
+        let (own, a, b) = (tones.v[k], rising.v[k], falling.v[k]);
+        share((a - own).abs().min((b - own).abs()), 0.0, 0.01)
+    });
+    // Each of these is as large as the raster, so they go once they are read.
+    drop((rising, falling));
+    let near = specks.highest(pixels(2.0)).blur(pixels(0.8));
+    let much = specks.blur(pixels(DETAILED[0]));
+    let full = field(&|k| share(much.v[k], 0.4, 0.2)).highest(pixels(DETAILED[1])).blur(pixels(1.0));
+    drop(much);
+
+    let (above, below) = (strokes.highest(next), strokes.lowest(next));
+    let uneven = field(&|k| share(above.v[k] - below.v[k], 0.0, 0.006)).highest(next).blur(pixels(0.8));
+    drop(below);
+    let beside = strokes.clone().blur(pixels(1.2));
+    let dark = 0.276 + 0.0036 * (balance.clamp(0.0, 100.0) as f32 - 50.0);
+    let range = 0.243 - 0.009 * bold;
+    let hatching = field(&|k| {
+        let own = strokes.v[k];
+        let tone = 2.0 * own - beside.v[k];
+        let line = share(above.v[k] - own, 0.01, 0.176) * share(0.765 - own, 0.0, 0.098);
+        let ink = (1.0 - share(tone, dark, range)) * uneven.v[k] * full.v[k];
+        // The strokes' tones are rounded, which leaves a trace of detail along plain edges too.
+        near.v[k] * ink + share(near.v[k], 0.4, 0.4) * line.min(0.4)
+    });
+    drop((above, uneven, beside));
+
+    // An edge that rises to the right is still steep in the tones smeared that way.
+    let smeared = tones.mean_along(RIGHT * STROKE, &place, Some(&bounds));
+    let (most, least) = (tones.highest(pixels(8.0)), tones.lowest(pixels(8.0)));
+    let around = (bold > 0.0).then(|| tones.blur(pixels(charcoal_outline(thickness))));
     place.each(px, |x, y, p| {
         if p[3] == 0 {
             return;
         }
-        let bold = edge.get(y * w + x).map_or(0.0, |e| ((f64::from(*e) - 0.3) / 0.3).clamp(0.0, 1.0));
-        let dark = 1.0 - tones.get(x, y);
-        let share = ((dark + bias - 0.2) / 0.6).clamp(0.0, 1.0);
-        let q = place.at(x, y);
-        // Across the strokes, which run rising to the right, and along them.
-        let (across, along) = ((q.x + q.y) * FRAC_1_SQRT_2 / spacing, (q.x - q.y) * FRAC_1_SQRT_2 / spacing);
-        let stroke = match (share > 0.0, cell(across)) {
-            (true, Some(line)) => {
-                let f = across - line as f64;
-                // Each stroke breaks and swells along its length.
-                let swell = (0.6 + 0.8 * value_noise(SALT_STROKES, along / 6.0, line as f64)).clamp(0.0, 1.2);
-                let reach = (share * swell).min(1.0);
-                let soft = 2.0 * place.px / spacing;
-                (((reach - (2.0 * f - 1.0).abs()) / soft + 0.5).clamp(0.0, 1.0)) * f64::from(reach > 0.0)
-            }
-            _ => 0.0,
-        };
-        paint(p, bold.max(stroke));
+        let k = y * w + x;
+        let range = most.v[k] - least.v[k];
+        let steep = smeared.slope(x, y, &place).hypot2().sqrt() as f32 * finest(&place) as f32 / range.max(0.08);
+        let edge = 0.7 * share(steep, 0.16, 0.167) * share(range, 0.04, 0.04) * (1.0 - near.v[k] * full.v[k]);
+        let outline = around.as_ref().map_or(0.0, |around| {
+            let own = strokes.v[k];
+            share(around.v[k] - own, 0.008, 0.047) * share(4.0 - own / 0.106, 0.0, 1.0) * (bold / 3.0).min(1.0)
+        });
+        paint(p, 1.0 - f64::from(hatching.v[k].max(edge).max(outline).min(1.0)));
     });
 }
 
-/// The σ (points) of Photocopy's narrow softening for Detail `detail` (1..24): the less detail,
-/// the wider.
-fn copy_softness(detail: f64) -> f64 {
-    0.15 * (25.0 - detail.clamp(1.0, 24.0))
+/// The σ (points) that Photocopy softens a pixel's own tone by.
+const COPY_SOFT: f64 = 1.0;
+
+/// The σ (points) of the surroundings that Photocopy compares a pixel with.
+pub(super) fn copy_surroundings(detail: f64) -> f64 {
+    2.0 + 0.6 * detail.clamp(1.0, 24.0)
 }
 
-/// How much wider Photocopy's second softening is than its first.
-const COPY_WIDER: f64 = 3.0;
-
-/// How far (document units) Photocopy reaches: the wide softening.
-pub(super) fn copy_reach(detail: f64) -> f64 {
-    3.0 * COPY_WIDER * copy_softness(detail) + MARGIN
-}
-
-/// Photocopy: black where a pixel is darker than its surroundings, white elsewhere. Large dark
-/// areas copy only around their edges and midtones go to black or white. `detail` (1..24) keeps
-/// finer features and `darkness` (1..50) copies more of the dark.
+/// Photocopy: as black as a pixel is darker than its surroundings, white elsewhere. Large dark
+/// areas copy darkest along their edges and fade to paper inside. The higher `detail` (1..24), the
+/// wider the surroundings, so more of a dark area copies. `darkness` (1..50) is the strength of the
+/// toner.
 pub(super) fn photocopy(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSpace, detail: f64, darkness: f64) {
     if !(detail.is_finite() && darkness.is_finite()) {
         return;
     }
-    let Some(place) = Place::new(space, w, h) else { return };
-    let sigma = copy_softness(detail) / place.px;
-    let narrow = Tones::new(px, w, h, sigma);
-    let wide = Tones::new(px, w, h, COPY_WIDER * sigma);
-    // How much darker than its surroundings a pixel must be to print.
-    let threshold = 0.02 + 0.10 * (1.0 - (darkness.clamp(1.0, 50.0) - 1.0) / 49.0);
-    let soft = 0.02;
+    let Some((place, _, tones)) = start(px, w, h, space) else { return };
+    let near = tones.clone().blur(COPY_SOFT / place.px);
+    let around = tones.blur(copy_surroundings(detail) / place.px);
+    let darkness = darkness.clamp(1.0, 50.0);
     place.each(px, |x, y, p| {
         if p[3] == 0 {
             return;
         }
-        paint(p, ((wide.get(x, y) - narrow.get(x, y) - threshold) / soft + 0.5).clamp(0.0, 1.0));
+        let (x, y) = (x as isize, y as isize);
+        paint(p, 1.0 - darkness * (around.get(x, y) - near.get(x, y)));
     });
 }
 
-/// The σ (points) Stamp softens the object by for Smoothness `smoothness` (1..50).
+/// The σ (points) of the surroundings that Stamp compares a pixel with.
+const STAMP_SURROUNDINGS: f64 = 3.45;
+
+/// The σ (points) that Stamp softens the tones by before it compares them.
+const STAMP_NEAR: f64 = 0.25;
+
+/// The σ (points) that Stamp softens its ink by for Smoothness `smoothness` (1..50).
 fn stamp_softness(smoothness: f64) -> f64 {
-    0.1 * smoothness.clamp(1.0, 50.0)
+    0.35 + 0.52 * smoothness.clamp(1.0, 50.0)
 }
 
-/// How far (document units) Stamp reaches: the softened tones and their neighbours.
+/// How far (points) Stamp reaches: a pixel's surroundings, and what its ink is softened by.
 pub(super) fn stamp_reach(smoothness: f64) -> f64 {
-    3.0 * stamp_softness(smoothness) + MARGIN
+    stamp_steps(smoothness).iter().sum()
 }
 
-/// Stamp: the object as solid black and white, like a rubber stamp. `balance` (0..50) sets how much
-/// of the object prints black and `smoothness` (1..50) rounds the shapes.
+/// How far (points) Stamp's steps look: the surroundings of a pixel, and the softening of the ink
+/// made from them. Each of the two reads whole pixels, up to 1.75 past three times its σ.
+pub(super) fn stamp_steps(smoothness: f64) -> [f64; 2] {
+    [STAMP_SURROUNDINGS, stamp_softness(smoothness)].map(|sigma| 3.0 * sigma + 1.75)
+}
+
+/// Stamp: the object as solid black and white, like a rubber stamp. The darkest areas print whole;
+/// a lighter one prints where it is darker than its surroundings, so a large flat area prints as an
+/// outline and a textured one fills with ink. The higher `balance` (0..50), the lighter the tones
+/// that print and the more ink they take. `smoothness` (1..50) rounds the shapes.
 pub(super) fn stamp(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSpace, balance: f64, smoothness: f64) {
     if !(balance.is_finite() && smoothness.is_finite()) {
         return;
     }
+    if w == 0 || h == 0 || w.checked_mul(h) != Some(px.len()) {
+        return;
+    }
     let Some(place) = Place::new(space, w, h) else { return };
-    let tones = Tones::new(px, w, h, stamp_softness(smoothness) / place.px);
-    let threshold = 0.2 + 0.6 * balance.clamp(0.0, 50.0) / 50.0;
-    place.each(px, |x, y, p| {
-        if p[3] == 0 {
-            return;
+    let cover = Field { v: px.iter().map(|p| f32::from(p[3]) / 255.0).collect(), w, h };
+    let opaque = px.iter().all(|p| p[3] == 255);
+    // Softens `f`, whose values are multiplied by the coverage. What is not covered doesn't count.
+    let soften = |f: Field, sigma: f64| {
+        let mut f = f.blur(sigma / place.px);
+        if opaque {
+            return f;
         }
-        let (tone, gx, gy) = gradient(&tones, x, y);
-        // A one pixel wide edge, whatever the softening.
-        paint(p, ((threshold - tone) / gx.hypot(gy).max(0.01) + 0.5).clamp(0.0, 1.0));
+        for (v, a) in f.v.iter_mut().zip(cover.clone().blur(sigma / place.px).v) {
+            // However little a faint mark covers once it is spread, it keeps its tone.
+            *v = if a > 0.0 { (*v / a).clamp(0.0, 1.0) } else { 1.0 };
+        }
+        f
+    };
+    let balance = balance.clamp(0.0, 50.0);
+    let tones = Field { v: px.iter().map(|p| (f32::from(p[0]) + f32::from(p[1]) + f32::from(p[2])) / 765.0).collect(), w, h };
+    let around = soften(tones.clone(), STAMP_SURROUNDINGS);
+    // The tone below which an area prints whole.
+    let solid = 0.2 + 0.0047 * balance;
+    let mut paper = soften(tones, STAMP_NEAR);
+    for ((v, around), a) in paper.v.iter_mut().zip(around.v).zip(&cover.v) {
+        let tone = f64::from(*v);
+        let darker = (f64::from(around) - tone).max(0.0);
+        let ink = 1.6 * balance * darker * (1.0 - tone).max(0.0) + 60.0 * (solid - tone).max(0.0);
+        *v = a * (1.0 - ink).max(0.0) as f32;
+    }
+    let soft = stamp_softness(smoothness);
+    let paper = soften(paper, soft);
+    /// The share of paper at which ink and paper meet.
+    const MEET: f64 = 0.655;
+    // An edge about a pixel wide, whatever the softening.
+    let sharp = 8.2 * soft / place.px.clamp(1e-6, 1.0);
+    place.each(px, |x, y, p| {
+        if p[3] > 0 {
+            paint(p, 0.5 + sharp * (paper.get(x as isize, y as isize) - MEET));
+        }
     });
 }

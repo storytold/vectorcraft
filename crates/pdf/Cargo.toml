@@ -42,12 +42,10 @@ craft-xml = { workspace = true }
 aes = "0.8"
 md-5 = { version = "0.10", default-features = false }
 sha2 = { version = "0.10", default-features = false }
-# The seed of the file key, salts and IVs (encrypt.rs).
+# The seed of the file key, salts and IVs (encrypt.rs). On wasm32 the binary picks the random
+# source, as getrandom asks of libraries: the web app the browser's (its `wasm_js` feature), an
+# embedder without JavaScript its own (`getrandom_backend = "custom"`).
 getrandom = "0.4"
-
-[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
-# The browser's crypto.getRandomValues.
-getrandom = { version = "0.4", features = ["wasm_js"] }
 
 [dev-dependencies]
 vectorcraft-testkit = { workspace = true }
@@ -56,8 +54,8 @@ vectorcraft-text = { workspace = true, features = ["test-fonts"] }
 serde_json = { workspace = true }
 # `draw_text`, to write test files with live text as other writers do.
 krilla = { workspace = true, features = ["simple-text"] }
-# How many times the symbol list is read to find symbols by name.
-vectorcraft-doc = { workspace = true, features = ["symbol-read-count"] }
+# How many times the symbol list is read to find symbols by name, and images read with little memory.
+vectorcraft-doc = { workspace = true, features = ["symbol-read-count", "image-room"] }
 # The counters vectorcraft-engine's tests turn on, also when this crate is tested without
 # vectorcraft-engine (`cargo xtask ci shard`).
 vectorcraft-pdf = { path = ".", features = ["read-count"] }

@@ -69,6 +69,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use craft_geom::PathData;
 use serde::{Deserialize, Serialize};
 
+pub use centerline::{
+    CenterlineBranch, follow_outline, mask_centerlines, mask_centerlines_watched, mask_outline_centerlines_watched, squared_distances,
+};
 pub use contour::{Component, Loop, trace_mask};
 pub use gradient::TracedGradient;
 pub use level::{Cut, Level, LevelOutline};
@@ -89,7 +92,7 @@ pub use layers::parallel_map;
 use layers::parallel_map_at_most;
 #[cfg(test)]
 pub(crate) use layers::shift_probe;
-pub use params::{Method, Mode, PRESET_NAMES, Palette, TraceParams, enhanced_preset, preset, presets};
+pub use params::{ENLARGE_MAX_SIDE, Method, Mode, NotEnlarged, PRESET_NAMES, Palette, TraceParams, enhanced_preset, preset, presets};
 pub use pipeline::{TraceResult, TraceSteps, TracedPath, trace, trace_watched, trace_within};
 #[cfg(test)]
 use pipeline::{clear_background, label_extents};

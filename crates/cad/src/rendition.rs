@@ -1,0 +1,215 @@
+//! The bytes the DXF and DWG readers read: a drawing's file through the shared source
+//! ([`Source`]), and the DXF a DWG drawing converts to ([`Rendition`]), which is in memory while it
+//! is small and in a temporary file once it is large. [`Reader`] reads either from any place.
+
+use std::io::{self, Read, Seek, SeekFrom, Write};
+#[cfg(not(target_family = "wasm"))]
+use std::sync::{Mutex, PoisonError};
+
+use vectorcraft_doc::cancel;
+use vectorcraft_doc::source::Source;
+
+/// The largest [`Rendition`] that stays in memory (64 MiB).
+const IN_MEMORY: usize = 64 << 20;
+
+/// Bytes that can be read from any place.
+pub(crate) trait ReadFrom {
+    /// How many bytes there are.
+    fn size(&self) -> u64;
+    /// Fills the start of `out` with the bytes at `at` and returns how many it filled: 0 only at the
+    /// end, or when `out` is empty.
+    fn read_from(&self, at: u64, out: &mut [u8]) -> io::Result<usize>;
+}
+
+/// The progress the source reports for its bytes is dropped, because the drawing's readers go
+/// through the file several times and report their own steps.
+impl ReadFrom for Source<'_> {
+    fn size(&self) -> u64 {
+        self.len()
+    }
+
+    fn read_from(&self, at: u64, out: &mut [u8]) -> io::Result<usize> {
+        cancel::quiet(|| self.reader(at).read(out))
+    }
+}
+
+/// Reads `of` from any place.
+pub(crate) struct Reader<T> {
+    of: T,
+    at: u64,
+}
+
+impl<T: ReadFrom> Reader<T> {
+    /// A reader at the start of `of`.
+    pub fn new(of: T) -> Self {
+        Self { of, at: 0 }
+    }
+}
+
+impl<T: ReadFrom> Read for Reader<T> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let n = self.of.read_from(self.at, out)?;
+        self.at = self.at.saturating_add(n as u64);
+        Ok(n)
+    }
+}
+
+impl<T: ReadFrom> Seek for Reader<T> {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        let place = match to {
+            SeekFrom::Start(at) => Some(at),
+            SeekFrom::End(by) => self.of.size().checked_add_signed(by),
+            SeekFrom::Current(by) => self.at.checked_add_signed(by),
+        };
+        self.at = place.ok_or(io::ErrorKind::InvalidInput)?;
+        Ok(self.at)
+    }
+}
+
+/// The DXF a DWG drawing converts to, as it was written.
+#[derive(Debug)]
+pub(crate) struct Rendition {
+    kept: Kept,
+    len: u64,
+    /// The most bytes that stay in memory.
+    in_memory: usize,
+}
+
+/// Where the bytes of a [`Rendition`] are.
+#[derive(Debug)]
+enum Kept {
+    Memory(Vec<u8>),
+    /// A temporary file without a name, which the system removes once it is closed.
+    #[cfg(not(target_family = "wasm"))]
+    File(Mutex<std::fs::File>),
+}
+
+impl Rendition {
+    /// An empty one to write to.
+    pub fn new() -> Self {
+        Self::within(IN_MEMORY)
+    }
+
+    /// An empty one that keeps at most `in_memory` bytes in memory.
+    pub fn within(in_memory: usize) -> Self {
+        Self { kept: Kept::Memory(Vec::new()), len: 0, in_memory }
+    }
+
+    /// How many bytes were written.
+    pub fn len(&self) -> u64 {
+        self.len
+    }
+
+    /// Moves the bytes to a temporary file when `more` bytes would take them past what stays in memory. The
+    /// web build has no files, and keeps them in memory.
+    fn make_room(&mut self, more: usize) -> io::Result<()> {
+        #[cfg(not(target_family = "wasm"))]
+        if let Kept::Memory(bytes) = &self.kept
+            && bytes.len().saturating_add(more) > self.in_memory
+        {
+            let mut file = tempfile::tempfile()?;
+            file.write_all(bytes)?;
+            self.kept = Kept::File(Mutex::new(file));
+        }
+        #[cfg(target_family = "wasm")]
+        let _ = (more, self.in_memory);
+        Ok(())
+    }
+}
+
+impl Write for Rendition {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.make_room(bytes.len())?;
+        match &mut self.kept {
+            Kept::Memory(kept) => {
+                kept.try_reserve(bytes.len()).map_err(|_| io::ErrorKind::OutOfMemory)?;
+                kept.extend_from_slice(bytes);
+            }
+            #[cfg(not(target_family = "wasm"))]
+            Kept::File(file) => file.get_mut().unwrap_or_else(PoisonError::into_inner).write_all(bytes)?,
+        }
+        self.len = self.len.saturating_add(bytes.len() as u64);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl ReadFrom for &Rendition {
+    fn size(&self) -> u64 {
+        self.len
+    }
+
+    fn read_from(&self, at: u64, out: &mut [u8]) -> io::Result<usize> {
+        match &self.kept {
+            Kept::Memory(bytes) => {
+                let left = usize::try_from(at).ok().and_then(|at| bytes.get(at..)).unwrap_or_default();
+                let n = left.len().min(out.len());
+                if let (Some(out), Some(bytes)) = (out.get_mut(..n), left.get(..n)) {
+                    out.copy_from_slice(bytes);
+                }
+                Ok(n)
+            }
+            // The place is set and read under one lock, so readers of one rendition don't move each other.
+            #[cfg(not(target_family = "wasm"))]
+            Kept::File(file) => {
+                let mut file = file.lock().unwrap_or_else(PoisonError::into_inner);
+                file.seek(SeekFrom::Start(at))?;
+                file.read(out)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// All that `reader` reads from where it is, five bytes at a time.
+    fn rest(reader: &mut impl Read) -> Vec<u8> {
+        let mut all = Vec::new();
+        let mut part = [0; 5];
+        loop {
+            match reader.read(&mut part).unwrap() {
+                0 => return all,
+                n => all.extend_from_slice(&part[..n]),
+            }
+        }
+    }
+
+    #[test]
+    fn a_rendition_past_its_room_in_memory_goes_on_in_a_file() {
+        let mut dxf = Rendition::within(8);
+        dxf.write_all(b"0\nSECT").unwrap();
+        assert!(matches!(dxf.kept, Kept::Memory(_)));
+        dxf.write_all(b"ION\n0\n").unwrap();
+        dxf.write_all(b"EOF\n").unwrap();
+        #[cfg(not(target_family = "wasm"))]
+        assert!(matches!(dxf.kept, Kept::File(_)));
+        let whole = b"0\nSECTION\n0\nEOF\n";
+        assert_eq!((dxf.len(), rest(&mut Reader::new(&dxf))), (whole.len() as u64, whole.to_vec()));
+        // Two readers keep places of their own.
+        let (mut one, mut two) = (Reader::new(&dxf), Reader::new(&dxf));
+        assert_eq!(one.seek(SeekFrom::End(-4)).unwrap(), whole.len() as u64 - 4);
+        two.seek(SeekFrom::Start(2)).unwrap();
+        let mut word = [0; 3];
+        one.read_exact(&mut word).unwrap();
+        assert_eq!(&word, b"EOF");
+        two.read_exact(&mut word).unwrap();
+        assert_eq!(&word, b"SEC");
+        two.seek(SeekFrom::Current(-3)).unwrap();
+        assert_eq!(rest(&mut two), whole[2..]);
+    }
+
+    #[test]
+    fn a_reader_past_the_end_reads_nothing_and_none_starts_before_the_file() {
+        let mut reader = Reader::new(Source::Borrowed(b"0\nEOF\n"));
+        assert_eq!(reader.seek(SeekFrom::End(3)).unwrap(), 9);
+        assert_eq!(rest(&mut reader), [0; 0]);
+        assert!(reader.seek(SeekFrom::Current(-10)).is_err());
+        reader.seek(SeekFrom::Start(2)).unwrap();
+        assert_eq!(rest(&mut reader), b"EOF\n");
+    }
+}

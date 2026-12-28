@@ -33,7 +33,7 @@ pub(super) fn image_section(app: &mut VectorcraftApp, ui: &mut Ui) {
         Grid::new(&HALVES).show(ui, |ui, _| {
             // PLAN: assumed `crate::place::LinkAction::{shown(linked) -> &'static [LinkAction], label(self), run(self, app, id, &name)}` (files-w14, fl.A18)
             for action in actions {
-                if Button::new(action.label()).sizing(Sizing::FillWidth).show(ui).clicked() {
+                if Button::new(action.label()).enabled(action.enabled(app, id)).sizing(Sizing::FillWidth).show(ui).clicked() {
                     action.run(app, id, &name);
                 }
             }
@@ -49,10 +49,11 @@ pub(super) fn image_section(app: &mut VectorcraftApp, ui: &mut Ui) {
 }
 
 /// The one selected Image Trace object: its preset (choosing another traces it again with that
-/// one), view, a button to reveal the tracing controls, Expand and Release.
+/// one), AI Enlarge, view, a button to reveal the tracing controls, Expand and Release.
 pub(super) fn trace_section(app: &mut VectorcraftApp, ui: &mut Ui, preset: &str, view: vectorcraft_doc::TraceView) {
     super::section(tl!("Image Trace")).show(ui, |ui, _| {
         Field::new(tl!("Preset")).show(ui, |ui, _| crate::panels::image_trace::preset_dropdown(app, ui, preset));
+        crate::panels::image_trace::enlarge::show_for_selection(app, ui);
         crate::panels::image_trace::view_row(app, ui, view);
         crate::panels::image_trace::split_row(app, ui);
         if Button::new(tl!("Image Trace")).sizing(Sizing::FillWidth).show(ui).clicked() {
@@ -102,6 +103,13 @@ pub(super) fn selected_objects_on_path(app: &VectorcraftApp) -> Option<ObjectsOn
         }
     }
     out
+}
+
+/// Whether Detach can take an object off the path, when every selected object is an Objects on Path
+/// group; `None` with any other selection. The Contextual Task Bar offers the Objects on Path tool's
+/// Detach and Expand by it.
+pub(crate) fn objects_on_path_detachable(app: &VectorcraftApp) -> Option<bool> {
+    selected_objects_on_path(app).map(|oop| oop.detachable)
 }
 
 /// What the Rotate field edits, as its edit target: the document, how many times File › Revert

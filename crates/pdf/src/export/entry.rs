@@ -1,3 +1,7 @@
+use std::borrow::Cow;
+
+use vectorcraft_effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
+
 use super::writer::{Sheet, Writer, date_time};
 use super::{Affine, Document, ExportReport, Exporter, HashSet, PageBoxes, PdfError, PdfOptions, Rect, krilla, write};
 use crate::{ActiveProfiles, Compatibility, PdfSettings, Standard, page_bleed, printer_marks};
@@ -13,7 +17,18 @@ pub fn export(doc: &Document, opts: &PdfOptions) -> Result<Vec<u8>, PdfError> {
 pub fn export_with_report(doc: &Document, opts: &PdfOptions) -> Result<ExportReport, PdfError> {
     // Type in the document's composite fonts is drawn in them, whether or not an app has the document open.
     let _lent = vectorcraft_text::FontDb::global().lend_composite_fonts(&doc.composite_fonts);
-    write::guard(|| leaving_out_undecodable(doc, |left_out| export_with_report_inner(doc, opts, left_out)))
+    let (report, fallback) = crate::output::in_document_spaces(doc, || {
+        with_lobe_fallback(|| {
+            write::guard(|| {
+                leaving_out_undecodable(doc, |left_out| grouping_masked_pages(|masked| export_with_report_inner(doc, opts, left_out, masked)))
+            })
+        })
+    });
+    let mut report = report?;
+    if fallback {
+        report.warnings.push(STROKE_OUTLINE_LOBES.into());
+    }
+    Ok(report)
 }
 
 /// Run `write` (a whole PDF written by a [`Writer`]), and run it again each time it fails on an
@@ -41,11 +56,33 @@ pub(crate) fn leaving_out_undecodable<T>(doc: &Document, mut write: impl FnMut(&
     }
 }
 
-fn export_with_report_inner(doc: &Document, opts: &PdfOptions, left_out: &mut HashSet<String>) -> Result<ExportReport, PdfError> {
+/// Run `write` (a whole PDF written by a [`Writer`]), and run it again when it gives `None`: it drew its
+/// pages, found more of them to group ([`Writer::masked_pages`]), which it added to the set it is given,
+/// and didn't finish the file.
+pub(crate) fn grouping_masked_pages<T>(mut write: impl FnMut(&mut HashSet<usize>) -> Result<Option<T>, PdfError>) -> Result<T, PdfError> {
+    let mut masked = HashSet::new();
+    loop {
+        if let Some(done) = write(&mut masked)? {
+            return Ok(done);
+        }
+    }
+}
+
+fn export_with_report_inner(
+    doc: &Document,
+    opts: &PdfOptions,
+    left_out: &mut HashSet<String>,
+    masked: &mut HashSet<usize>,
+) -> Result<Option<ExportReport>, PdfError> {
     let set = &opts.settings;
     let profiles = ActiveProfiles::default();
     set.check(&profiles)?;
+    if opts.tagged {
+        crate::tags::check_tagged(set)?;
+    }
     vectorcraft_doc::cancel::check().map_err(|_| PdfError::Cancelled)?;
+    let drawn = doc.with_open_fills_hidden();
+    let doc: &Document = &drawn;
     // The pages come from the artboards, which baking leaves as they are. The version a long page
     // raises the file to decides whether the layers are written, so it is settled before baking.
     let pages = pages(doc, opts)?;
@@ -59,13 +96,22 @@ fn export_with_report_inner(doc: &Document, opts: &PdfOptions, left_out: &mut Ha
         hidden: set.writes_layers() && !doc.page_knockout,
         non_printing: set.include_non_printing || set.create_layers,
         hidden_objects: false,
+        masks: true,
+        tiles: true,
     };
     // Geometry effects can expand meshes before the page walk. Keep their diagnostic sources
     // on the baked pieces so only pieces that survive export report lost ink.
+    let scoped = vectorcraft_brush::with_placed_brushes(doc);
+    let doc = scoped.as_ref();
     let baked = vectorcraft_doc::symbol_overrides::with_source_inks(|| vectorcraft_effects::bake_document_placing_symbols(doc, true, layers));
     // Baking stops early when cancelled, leaving a half-baked copy that must not be written.
     vectorcraft_doc::cancel::check().map_err(|_| PdfError::Cancelled)?;
     let doc = baked.as_ref().unwrap_or(doc);
+    // PDF/X files have no annotations over the art (ISO 15930: only printer's mark and trap
+    // network annotations, outside the bleed box): objects' URLs aren't written as links there.
+    let links = !set.standard.is_pdfx();
+    let links_from = opts.links_from.as_ref().map(|from| if links { baked_for_links(from, layers) } else { Cow::Borrowed(from) });
+    vectorcraft_doc::cancel::check().map_err(|_| PdfError::Cancelled)?;
 
     // The file's Title is File Info's; the page information names the document, as its tab does.
     let title = crate::pdfx::title(set.standard, opts.title.clone().unwrap_or_else(|| doc.info_title().to_owned()));
@@ -76,6 +122,9 @@ fn export_with_report_inner(doc: &Document, opts: &PdfOptions, left_out: &mut Ha
     crate::pdfx::require_date(set.standard, created_at)?;
     let display_doc_title = opts.display_doc_title || opts.title.as_deref().is_some_and(|title| !title.trim().is_empty());
     let mut w = Writer::new(doc, set, &title, created_at, doc.color_mode == vectorcraft_doc::ColorMode::Cmyk)?;
+    w.masked_pages = masked.clone();
+    // The run that groups them follows one that reported every page: its progress would start over.
+    let reports = masked.is_empty();
     // Preserve Editing: the native document as an embedded file (`check` refused PDF/A with it).
     let mut warnings = vec![];
     let mut settings: Vec<String> = set.warnings(&profiles).into_iter().map(|w| w.message).collect();
@@ -86,7 +135,7 @@ fn export_with_report_inner(doc: &Document, opts: &PdfOptions, left_out: &mut Ha
             "PDF 1.5 has no UserUnit, which a page longer than 14,400 pt (200 in) needs to keep its size: the file is written as PDF 1.6".into()
         });
     }
-    let given = opts.native.as_deref().filter(|_| set.preserve_editing);
+    let given = opts.native.as_ref().filter(|_| set.preserve_editing);
     // A native document the reader can't read back isn't embedded (nor its hash written).
     let native = given.filter(|n| crate::editing::fits(n.len()));
     if let Some(large) = given.filter(|_| native.is_none()) {
@@ -96,7 +145,8 @@ fn export_with_report_inner(doc: &Document, opts: &PdfOptions, left_out: &mut Ha
             crate::pages::decoded_size(large.len())
         ));
     } else if let Some(native) = native {
-        w.pdf.document_mut().embed_file(crate::editing::embedded_file(native, set.compression.compress_text, now.map(date_time)));
+        let active = opts.private_data.as_ref().map(|p| p.active_artboard);
+        w.pdf.document_mut().embed_file(crate::editing::embedded_file(native, active, set.compression.compress_text, now.map(date_time)));
     } else if set.preserve_editing {
         settings.push("Preserve editing needs the native document, which wasn't given: the PDF reopens as plain artwork".into());
     }
@@ -111,14 +161,18 @@ fn export_with_report_inner(doc: &Document, opts: &PdfOptions, left_out: &mut Ha
         settings.push("PDF layers can't be written with a knockout page group: every layer is plain page content".into());
     }
     ex.overprint = set.advanced.overprint == crate::Overprint::Preserve;
+    if opts.tagged {
+        ex.tagging = crate::tags::Tagging::On;
+    }
     let bleed = page_bleed(&set.bleed, doc);
     let marks = printer_marks(&set.marks);
     let scales = writes_user_units(set);
-    // PDF/X files have no annotations over the art (ISO 15930: only printer's mark and trap
-    // network annotations, outside the bleed box): objects' URLs aren't written as links there.
-    let links = !set.standard.is_pdfx();
+    ex.links_from = links_from.as_deref().map(|from| {
+        let _fonts = vectorcraft_text::FontDb::global().lend_document_composite_fonts(&from.composite_fonts);
+        (from, super::exporter::art_boxes(from))
+    });
     let mut linked = false;
-    for layer in doc.layers.iter().filter(|_| !links) {
+    for layer in links_from.as_deref().unwrap_or(doc).layers.iter().filter(|_| !links) {
         layer.walk(&mut |n| linked |= !n.is_ruler_guide() && n.url().is_some());
     }
     if linked {
@@ -131,7 +185,10 @@ fn export_with_report_inner(doc: &Document, opts: &PdfOptions, left_out: &mut Ha
     for (written, (i, boxes)) in pages.into_iter().enumerate() {
         // The page count and the page being written, for a client that asked for progress.
         vectorcraft_doc::cancel::check().map_err(|_| PdfError::Cancelled)?;
-        vectorcraft_doc::cancel::progress(written as u64 + 1, total, &format!("Writing page {} of {total}", written + 1));
+        log::trace!(target: "vectorcraft_pdf::page", "Writing page {} of {total}", written + 1);
+        if reports {
+            vectorcraft_doc::cancel::progress(written as u64 + 1, total, &format!("Writing page {} of {total}", written + 1));
+        }
         let (m, r) = (boxes.media, boxes.bleed);
         let info = if marks.page_info { crate::marks::page_info(doc, name, i, now) } else { String::new() };
         let art = crate::marks::art(doc, &marks, &boxes, bleed, &info);
@@ -163,13 +220,25 @@ fn export_with_report_inner(doc: &Document, opts: &PdfOptions, left_out: &mut Ha
         w.page(&mut ex, &sheet).map_err(|_| PdfError::BadArtboard(i))?;
     }
     vectorcraft_doc::cancel::check().map_err(|_| PdfError::Cancelled)?;
+    if ex.translucent_contour {
+        let kind = if set.standard.flattens() { set.standard.label() } else { "PDF 1.3" };
+        return Err(crate::pdfx::transparency_error(kind, "translucent contour gradients"));
+    }
+    if w.masked_pages.len() > masked.len() {
+        *masked = w.masked_pages;
+        return Ok(None);
+    }
     let (layers, overprinted, invisible) = (ex.layers, ex.overprinted, ex.invisible);
+    let tags = std::mem::take(&mut ex.tags);
+    let link_tags = w.tag_links();
     w.absorb(ex);
     let (bytes, more, catalog) = match w.finish(left_out, display_doc_title) {
         Ok(done) => done,
         Err(e) => return Err(writer_error(doc, opts, left_out, &long, e)),
     };
     let bytes = crate::forms::finish(bytes, doc, set, layers, overprinted, invisible)?;
+    // After the layers' forms are marked as optional content, which artifacts stay inside.
+    let bytes = if opts.tagged { crate::tags::finish(bytes, doc, set, &tags, &link_tags)? } else { bytes };
     // The writer gives the file its creation date as its modification date too.
     let bytes = match opts.modified.filter(|m| Some(*m) != created_at) {
         Some(modified) => crate::post::modification_date(bytes, modified)?,
@@ -184,7 +253,31 @@ fn export_with_report_inner(doc: &Document, opts: &PdfOptions, left_out: &mut Ha
     let bytes = crate::post::finish(bytes, opts, native.is_some(), &mut settings)?;
     warnings.dedup();
     settings.dedup();
-    Ok(ExportReport { bytes, warnings, setting_notes: settings })
+    Ok(Some(ExportReport { bytes, warnings, setting_notes: settings }))
+}
+
+/// Prepares `from` ([`PdfOptions::links_from`]) like the exported document so links cover the art
+/// it draws. A document without linked objects and placed documents stays as it is.
+fn baked_for_links(from: &Document, layers: vectorcraft_effects::WrittenLayers) -> Cow<'_, Document> {
+    let mut holds_links = false;
+    let mut look = |n: &vectorcraft_doc::Node| holds_links |= n.url().is_some() || matches!(n.kind, vectorcraft_doc::NodeKind::PlacedDocument(_));
+    from.layers.iter().for_each(|l| l.walk(&mut look));
+    from.symbols.iter().for_each(|s| s.art.walk(&mut look));
+    if !holds_links {
+        return Cow::Borrowed(from);
+    }
+    // Its type is measured in its own composite fonts, not in the exported document's.
+    let _fonts = vectorcraft_text::FontDb::global().lend_document_composite_fonts(&from.composite_fonts);
+    let drawn = from.with_open_fills_hidden();
+    let changed = {
+        let scoped = vectorcraft_brush::with_placed_brushes(&drawn);
+        let baked = vectorcraft_effects::bake_document_placing_symbols(&scoped, true, layers);
+        baked.or(match scoped {
+            Cow::Owned(scoped) => Some(scoped),
+            Cow::Borrowed(_) => None,
+        })
+    };
+    changed.map_or(drawn, Cow::Owned)
 }
 
 /// The artboards `opts` exports, in page order, with the boxes of their pages: Marks and Bleeds
@@ -208,6 +301,13 @@ pub fn page_areas(doc: &Document, opts: &PdfOptions) -> Result<Vec<Rect>, PdfErr
     Ok(pages(doc, opts)?.into_iter().map(|(_, b)| b.media).collect())
 }
 
+/// What each page of `doc` exported with `opts` draws of the art, in document space (its bleed
+/// box: the artboard with the bleed; the art is clipped there, and the printer's marks lie
+/// outside it), in page order.
+pub fn page_art_areas(doc: &Document, opts: &PdfOptions) -> Result<Vec<Rect>, PdfError> {
+    Ok(pages(doc, opts)?.into_iter().map(|(_, b)| b.bleed).collect())
+}
+
 /// The largest side of a page in units of its default user space that ISO 32000-1 (Annex C.2)
 /// gives: 14,400 (200 inches in units of 1/72 inch).
 pub(crate) const MAX_PAGE_SIDE: f64 = 14_400.0;
@@ -218,7 +318,7 @@ const MIN_PAGE_SIDE: f64 = 3.0;
 
 /// The largest real number the writer puts in a PDF 1.3 or 1.4 file: past it, krilla fails the
 /// file with `Limit(TooLargeFloat)`.
-const MAX_PDF14_REAL: f64 = 32_767.0;
+pub(super) const MAX_PDF14_REAL: f64 = 32_767.0;
 
 /// Pages with a side longer than [`MAX_PAGE_SIDE`] are written with a `UserUnit`: in PDF 1.6 and
 /// later files that aren't PDF/X files, unless `long_pages_in_points` applies. Other files have
@@ -254,6 +354,14 @@ fn user_unit(w: f64, h: f64) -> f64 {
 /// [`export`] gives for a page that the file's PDF version or standard can't hold.
 pub fn check_page_sizes(doc: &Document, opts: &PdfOptions) -> Result<(), PdfError> {
     for_long_pages(&opts.settings, &pages(doc, opts)?).map(|_| ())
+}
+
+/// Does the PDF of `doc` exported with `opts` hold its hidden layers (as PDF layers turned off)?
+/// Not in a version without PDF layers, unless a long page raises it, nor with a knockout page
+/// group, which draws the layers' objects one by one.
+pub fn writes_hidden_layers(doc: &Document, opts: &PdfOptions) -> Result<bool, PdfError> {
+    let raised = for_long_pages(&opts.settings, &pages(doc, opts)?)?;
+    Ok(raised.as_ref().unwrap_or(&opts.settings).writes_layers() && !doc.page_knockout)
 }
 
 /// The settings `set` is written with when one of `pages` has a side longer than
@@ -325,13 +433,16 @@ fn writer_error(doc: &Document, opts: &PdfOptions, left_out: &mut HashSet<String
                     artboards: Some(vec![*i]),
                     title: opts.title.clone(),
                     display_doc_title: opts.display_doc_title,
+                    tagged: opts.tagged,
                     created: opts.created,
                     modified: opts.modified,
                     native: None,
                     private_data: None,
                     thumbnails: vec![],
+                    links_from: None,
                 };
-                matches!(export_with_report_inner(doc, &alone, left_out), Err(PdfError::BadSetting(_)))
+                let written = grouping_masked_pages(|masked| export_with_report_inner(doc, &alone, left_out, masked));
+                matches!(written, Err(PdfError::BadSetting(_)))
             })
             .unwrap_or(*first),
     };

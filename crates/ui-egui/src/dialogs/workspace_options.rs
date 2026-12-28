@@ -7,7 +7,7 @@
 use craft::ui::contract::Bind;
 use craft::ui::patterns::form_dialogs::{DialogFields, HostedParamDialog, Param, ParamDialog, ParamKind, ParamResult};
 use serde_json::{Map, Value, json};
-use vectorcraft_engine::cmd::prefscmds::UNITS;
+use vectorcraft_engine::cmd::prefscmds::{TYPE_UNITS, UNITS};
 use vectorcraft_engine::units::Measure;
 
 use super::form;
@@ -27,16 +27,16 @@ const FOLLOW: &str = "preferences";
 const ROWS: [(&str, Measure); 2] = [("stroke", Measure::Stroke), ("type", Measure::Type)];
 
 /// A unit row: Follow Preferences, then the units of Preferences › Units.
-fn unit_row(key: &'static str, label: &'static str) -> Param {
+fn unit_row(key: &'static str, label: &'static str, choices: &[(&'static str, &'static str)]) -> Param {
     let options = std::iter::once((FOLLOW.to_string(), tl!("Follow Preferences").into()))
-        .chain(UNITS.iter().map(|&(id, label)| (id.to_string(), tl!(label).into())))
+        .chain(choices.iter().map(|&(id, label)| (id.to_string(), tl!(label).into())))
         .collect();
     Param::new(key, label, ParamKind::choice(options, Some(FOLLOW.into())))
 }
 
 /// The dialog's rows.
 fn params() -> Vec<Param> {
-    vec![Param::section(tl!("Units")), unit_row("stroke", tl!("Stroke:")), unit_row("type", tl!("Type:"))]
+    vec![Param::section(tl!("Units")), unit_row("stroke", tl!("Stroke:"), UNITS), unit_row("type", tl!("Type:"), TYPE_UNITS)]
 }
 
 fn build(fields: &mut DialogFields) -> ParamDialog<'_> {

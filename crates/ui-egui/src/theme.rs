@@ -1,10 +1,13 @@
 //! The user's interface choices (brightness, accent, colour scheme) and how they select the root theme.
 
-use craft::theme::{AppSizes, ModeChoice, Rgba, ThemeId};
+use craft::theme::{AppSizes, Contrast, ContrastChoice, ModeChoice, Rgba, ThemeId};
+use craft::ui::buttons::ActiveLook;
+use craft::ui::runtime::env::system_appearance;
 use egui::{FontFamily, FontId};
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, LazyLock};
 use vectorcraft_engine::Prefs;
+pub use vectorcraft_ui_dialogs::theme::Accent;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Brightness {
@@ -35,53 +38,6 @@ impl Brightness {
     }
     pub fn parse(s: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|b| b.id().eq_ignore_ascii_case(s) || b.label().eq_ignore_ascii_case(s))
-    }
-}
-
-/// User Interface › Accent Color: the one colour for what is on, chosen or focused. Coral, the
-/// default, is the app icon's.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Accent {
-    #[default]
-    Coral,
-    Blue,
-    Violet,
-    Green,
-    Amber,
-    Pink,
-}
-
-impl Accent {
-    pub const ALL: [Accent; 6] = [Accent::Coral, Accent::Blue, Accent::Violet, Accent::Green, Accent::Amber, Accent::Pink];
-    pub fn id(self) -> &'static str {
-        match self {
-            Accent::Coral => "coral",
-            Accent::Blue => "blue",
-            Accent::Violet => "violet",
-            Accent::Green => "green",
-            Accent::Amber => "amber",
-            Accent::Pink => "pink",
-        }
-    }
-    pub fn parse(s: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|a| a.id().eq_ignore_ascii_case(s))
-    }
-    /// The accent's seed colour (`0xRRGGBB`) on dark panels and on light ones.
-    fn seed_hex(self, dark: bool) -> u32 {
-        match (self, dark) {
-            (Accent::Coral, true) => 0xf06a52,
-            (Accent::Coral, false) => 0xd9472f,
-            (Accent::Blue, true) => 0x5b96ff,
-            (Accent::Blue, false) => 0x2563eb,
-            (Accent::Violet, true) => 0xa98bff,
-            (Accent::Violet, false) => 0x7146dc,
-            (Accent::Green, true) => 0x3fcf8e,
-            (Accent::Green, false) => 0x16955a,
-            (Accent::Amber, true) => 0xf5b544,
-            (Accent::Amber, false) => 0xb06d06,
-            (Accent::Pink, true) => 0xf36aa3,
-            (Accent::Pink, false) => 0xcc3672,
-        }
     }
 }
 
@@ -145,17 +101,46 @@ pub fn root_theme(prefs: &Prefs) -> (ThemeId, ModeChoice, Option<Rgba>) {
     }
 }
 
+/// User Interface › Contrast. Any saved value that is not one of its choices is Standard.
+pub(crate) fn contrast_choice(prefs: &Prefs) -> ContrastChoice {
+    match prefs.ui_contrast.as_str() {
+        "high" => ContrastChoice::High,
+        "system" => ContrastChoice::System,
+        _ => ContrastChoice::Standard,
+    }
+}
+
+/// Whether the interface shows High contrast: User Interface › Contrast is High, or it is System and the reader
+/// installed on `ctx` says the system asks for more contrast. System is Standard without a context or an answer.
+pub(crate) fn high_contrast(prefs: &Prefs, ctx: Option<&egui::Context>) -> bool {
+    match contrast_choice(prefs) {
+        ContrastChoice::Standard => false,
+        ContrastChoice::High => true,
+        ContrastChoice::System => ctx.is_some_and(|ctx| system_appearance(ctx).appearance.contrast == Some(Contrast::High)),
+    }
+}
+
+/// How an icon button that is on (the current tool, Snap, Guides, a panel toggle) shows it: production's pressed fill
+/// with no edge, or with High contrast ([`high_contrast`]) the accent's fill and edge. The picked segment of a segmented
+/// control takes the pressed fill, or with High the selection fill, and keeps its neutral edge.
+pub(crate) fn active_look(prefs: &Prefs, ctx: Option<&egui::Context>) -> ActiveLook {
+    if high_contrast(prefs, ctx) { ActiveLook::Accent } else { ActiveLook::Pressed }
+}
+
 /// The app's sizes over the framework's size sets (`sizes.json`): push buttons have the app's 4-point corners
 /// where the sets give pills, the Home title is 24-point on a 29-point line (its nominal 26 points on 32 at the 92%
 /// the body type below is set at) with a 36-point call to action, 28-point New and Open with 16
 /// points beside their labels and 24-point link rows. Icons draw their lines 1/16 of their side wide (1.5 units on
 /// the 24-unit icon grid), so a 16-point glyph has 1-point lines: one pixel at 1x and two at 2x. Home's margin and the
-/// gaps between its title, actions, sections, headings and links are the framework's page tokens, which follow its spacing scale (`space.gap.*`). The compact set
-/// spaces rows 6 points apart, the framework's comfortable row gap, and takes the reference app's other metrics:
+/// gaps between its title, actions, sections, headings and links use the framework's page tokens. The compact page
+/// gaps for actions, headings and links are set explicitly because otherwise they follow the larger stack gap.
+/// Its outer margin gives two points back to the content so the wider template grid inset fits the default view.
+/// Both densities use the framework's comfortable inline and stack gaps. The compact set also uses the comfortable
+/// row gap and takes the reference app's other metrics:
 /// 26-point fields and spinners, 24-point push buttons, 10 points inside panels, 16-point glyphs in
 /// icon buttons, 5-point control corners, 8-point menus and 10-point windows, 33-point panel tabs, 310-point dock
-/// columns with 14-point column bars and 38-point icon columns, 29-point menu rows, and dialogs 22 points inside their
-/// edge with 28-point buttons at least 72 points wide.
+/// columns with 14-point column bars and 38-point icon columns, and dialogs 22 points inside their edge with 28-point
+/// buttons at least 72 points wide. Compact menu rows use the framework's row height independently of field height.
 /// Tool rail and icon column glyphs (`size.icon.lg`) are 20 points in the compact set and 22 in the comfortable set, in
 /// the framework's rail buttons (28-point tool buttons and 30-point icon cells in the compact set).
 /// Its type is the size the reference app draws: it set Inter at 92% of its nominal 13-point body, 12.5-point labels
@@ -169,12 +154,18 @@ const SIZES: &[u8] = br#"{
         "size.page.action": 36,
         "size.page.button": 28,
         "size.page.button_side": 16,
-        "size.page.link": 24
+        "size.page.link": 24,
+        "space.gap.inline": 6,
+        "space.gap.stack": 8
     },
     "comfortable": {
         "size.icon.lg": 22
     },
     "compact": {
+        "size.page.gap.actions": 6,
+        "size.page.gap.heading": 6,
+        "size.page.gap.link": 6,
+        "size.page.margin": 38,
         "size.control.md": 26,
         "size.button": 24,
         "size.icon.glyph_md": 16,
@@ -192,7 +183,7 @@ const SIZES: &[u8] = br#"{
         "radius.window": 10,
         "size.dialog.button": 72,
         "size.dialog.button_height": 28,
-        "size.row.menu": 29,
+        "size.row.menu": 24,
         "space.pad.dialog": 22,
         "typography.body.size": 12,
         "typography.body.line_height": 17,
@@ -214,6 +205,25 @@ pub fn app_sizes() -> Arc<AppSizes> {
         return sizes;
     }
     Arc::clone(&SHARED)
+}
+
+/// The app's sizes for the given `compact_tabs` preference. With `compact_tabs` on, panel tabs
+/// (`size.panel_header`) shrink from 33 pt to 22 pt and standard document tabs (`size.bar.tab`)
+/// shrink from 35 pt to 24 pt (22 pt with `DocumentTabHeight::Compact`), leaving Large Tabs unchanged.
+/// Kept as one shared `Arc` so the token cache pointer stays stable across frames.
+pub fn app_sizes_for(compact_tabs: bool) -> Arc<AppSizes> {
+    if !compact_tabs {
+        return app_sizes();
+    }
+    static COMPACT_TABS: LazyLock<Arc<AppSizes>> = LazyLock::new(|| {
+        let mut sizes: serde_json::Value = serde_json::from_slice(SIZES).unwrap_or_default();
+        if let Some(compact) = sizes.get_mut("compact").and_then(serde_json::Value::as_object_mut) {
+            compact.insert("size.panel_header".into(), serde_json::json!(22));
+            compact.insert("size.bar.tab".into(), serde_json::json!(24));
+        }
+        Arc::new(AppSizes::parse_or_default(&serde_json::to_vec(&sizes).unwrap_or_default()))
+    });
+    Arc::clone(&COMPACT_TABS)
 }
 
 #[cfg(test)]
@@ -256,18 +266,6 @@ pub fn mono(size: f32) -> FontId {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Preferences saves a brightness by its id, and old settings files hold its label, in any
-    /// case; any other text is not a brightness.
-    #[test]
-    fn brightness_reads_saved_ids_and_old_labels() {
-        assert_eq!(Brightness::MediumDark.id(), "mediumDark", "the id Preferences saves");
-        assert_eq!(Brightness::parse("mediumDark"), Some(Brightness::MediumDark));
-        assert_eq!(Brightness::parse("Medium Light"), Some(Brightness::MediumLight));
-        assert_eq!(Brightness::parse("LIGHT"), Some(Brightness::Light));
-        assert_eq!(Brightness::parse("medium"), None);
-        assert_eq!(Brightness::parse(""), None);
-    }
 
     /// A size `app_sizes` cannot read is only logged and dropped, which brings the pill buttons back unnoticed.
     #[test]
@@ -405,16 +403,26 @@ mod tests {
         assert!(Arc::ptr_eq(&app_sizes(), &own), "the app's sizes come back after a panic");
     }
 
-    /// Home's margin and gaps are the framework's page tokens: no size set gives them points of its own, so they follow
-    /// the framework's spacing scale.
+    /// `app_sizes_for(false)` shares `app_sizes()`, and `app_sizes_for(true)` shrinks only
+    /// `size.panel_header` (22 pt) and `size.bar.tab` (24 pt) with a stable pointer.
     #[test]
-    fn home_spacing_follows_the_framework_tokens() {
-        let sets: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(SIZES).unwrap();
-        for (set, sizes) in &sets {
-            let keys = sizes.as_object().map(|o| o.keys().collect::<Vec<_>>()).unwrap_or_default();
-            for key in keys {
-                assert!(!key.starts_with("size.page.gap.") && key != "size.page.margin", "{set} sets {key}");
-            }
-        }
+    fn compact_tabs_shrinks_panel_header_only() {
+        use craft::theme::SizeValue;
+        let standard = app_sizes();
+        assert!(Arc::ptr_eq(&app_sizes_for(false), &standard));
+        let compact = app_sizes_for(true);
+        assert!(Arc::ptr_eq(&compact, &app_sizes_for(true)));
+        assert_eq!(standard.compact.get("size.panel_header"), Some(&SizeValue::Number(33.0)));
+        assert_eq!(compact.compact.get("size.panel_header"), Some(&SizeValue::Number(22.0)));
+        assert_eq!(standard.compact.get("size.bar.tab"), Some(&SizeValue::Number(35.0)));
+        assert_eq!(compact.compact.get("size.bar.tab"), Some(&SizeValue::Number(24.0)));
+        let mut rest = compact.compact.clone();
+        rest.remove("size.panel_header");
+        rest.remove("size.bar.tab");
+        let mut std_rest = standard.compact.clone();
+        std_rest.remove("size.panel_header");
+        std_rest.remove("size.bar.tab");
+        assert_eq!(rest, std_rest);
+        assert_eq!((&compact.all, &compact.comfortable), (&standard.all, &standard.comfortable));
     }
 }

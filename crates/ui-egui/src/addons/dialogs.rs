@@ -52,6 +52,13 @@ pub(crate) struct AddonDialogs {
     pub(crate) tangent_radius: Option<super::pathtools::tangent_circle_radius::Open>,
 }
 
+impl AddonDialogs {
+    pub(crate) fn owner(&self) -> Option<(DialogId, u64)> {
+        let open = self.open.as_ref()?;
+        open.document.map(|(uid, _)| (open.id, uid))
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Open {
     id: DialogId,
@@ -231,11 +238,18 @@ fn pump_commit(app: &mut VectorcraftApp) {
         let mut preview = mem::take(&mut app.addon_dialogs.preview);
         let label = vectorcraft_engine::find_command(spec.command).map_or(spec.command, |command| command.label);
         let answer = match params {
-            Ok(params) => preview.run(app, *previewing, label, spec.command, params),
+            Ok(params) => {
+                // Parameter errors can recover with Preview off; command errors need a successful run.
+                if !tracks_preview_error {
+                    clear_preview_error(app);
+                }
+                preview.run(app, *previewing, label, spec.command, params)
+            }
             Err(error) => {
                 preview.cancel(app);
                 preview = LivePreview::default();
                 app.status(error.clone());
+                app.addon_dialogs.preview_error = Some((app.ui.status_sets, app.ui.status.clone()));
                 Some(Err(error.clone()))
             }
         };
@@ -281,7 +295,7 @@ fn pump_commit(app: &mut VectorcraftApp) {
                 };
                 if let Err(error) = answer {
                     app.status(error);
-                } else if tracks_preview_error {
+                } else {
                     clear_preview_error(app);
                 }
             }

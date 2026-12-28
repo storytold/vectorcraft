@@ -37,8 +37,7 @@ impl Unit {
         Unit::Feet,
     ];
     /// The units Preferences › Units › East Asian Type offers: all of [`Unit::ALL`], then Q and
-    /// Ha. Only that preference lists Q and Ha; rulers, documents and the other Units
-    /// preferences stay on [`Unit::ALL`].
+    /// Ha. Type also offers Q; rulers, documents and Stroke stay on [`Unit::ALL`].
     pub const EAST_ASIAN: [Unit; 12] = [
         Unit::Points,
         Unit::Picas,

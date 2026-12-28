@@ -1,0 +1,1 @@
+Opening a file no longer looks up the older File › Open Recent Files entries that have no recorded resolved path while the window draws: a background job resolves them, and an entry that turns out to be another spelling of the opened file leaves the list when the job ends. A slow or unavailable network folder in the list no longer holds up the frame in which a file opens.

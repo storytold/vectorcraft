@@ -33,6 +33,7 @@ use egui::{Color32, Ui};
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, Knockout, Node, NodeId, OpacityMask};
 use vectorcraft_engine::cmd::TransparencyInfo;
+use vectorcraft_render::effects::stroke::{trim_key, with_trim_inner_lobes};
 
 use super::{current_paints, current_transparency, live_run, selection_len};
 use crate::VectorcraftApp;
@@ -81,7 +82,9 @@ pub(crate) fn state(app: &mut VectorcraftApp) -> (TransparencyInfo, Option<Arc<N
 /// Whether the object-only controls apply: while a mask is edited, or when editing a whole object
 /// instead of a dynamic symbol part or an Appearance fill or stroke.
 fn object_controls(app: &VectorcraftApp, editing: bool) -> bool {
-    editing || (app.session.appearance_item().is_none() && !app.session.active().is_some_and(|st| st.selection.symbol_part.is_some()))
+    editing
+        || (app.session.appearance_item().is_none()
+            && !app.session.active().is_some_and(|st| st.selection.symbol_part.is_some() || st.selection.is_type_paths()))
 }
 
 /// The key of one mask-row thumbnail: the masked object, the background it sits on and which picture it is.
@@ -99,6 +102,8 @@ pub(crate) struct MaskKey {
 pub(crate) struct MaskThumbs<'a> {
     doc: &'a Arc<Document>,
     revision: u64,
+    /// The stroke trimming cache key, whose low bit is the render setting.
+    trim: u64,
 }
 
 thread_local! {
@@ -126,13 +131,17 @@ fn thumb_image(doc: &Arc<Document>, obj: &Node, own_mask: bool, px: u32, bg: Opt
 
 impl ThumbSource<MaskKey> for MaskThumbs<'_> {
     fn revision(&self, key: &MaskKey, _: &ThumbRequest) -> Revision {
-        Revision::of(&(self.revision, key.node, key.bg, key.own_mask))
+        Revision::of(&(self.revision, key.node, key.bg, key.own_mask, self.trim))
     }
 
     fn render(&self, key: &MaskKey, request: &ThumbRequest) -> ThumbRender {
         let Some(obj) = super::layers::node_arc(self.doc, key.node) else { return ThumbRender::Blank };
         let (doc, px, bg, own_mask) = (self.doc.clone(), request.side, key.bg, key.own_mask);
-        let job: ThumbJob = Box::new(move |_| Ok(thumb_image(&doc, &obj, own_mask, px, bg).map_or(LoadedPicture::Blank, LoadedPicture::Image)));
+        let trim = self.trim & 1 != 0;
+        let job: ThumbJob = Box::new(move |_| {
+            let img = with_trim_inner_lobes(trim, || thumb_image(&doc, &obj, own_mask, px, bg));
+            Ok(img.map_or(LoadedPicture::Blank, LoadedPicture::Image))
+        });
         let _: Option<LoadFailure> = None;
         ThumbRender::Later(job)
     }
@@ -168,7 +177,8 @@ fn mask_row(
     object: bool,
 ) -> Vec<CollectionEvent<(), RowEvent>> {
     let Some(st) = app.session.active() else { return vec![] };
-    let source = MaskThumbs { doc: &st.doc, revision: st.revision };
+    let source = MaskThumbs { doc: &st.doc, revision: st.revision, trim: trim_key() };
+    let source = crate::ink_retry::InkRetry::new(ui.ctx(), "vc-mask-thumbs", &source);
     let store = Thumbnails::<MaskKey>::in_context(ui.ctx(), "vc-mask-thumbs", ThumbnailOptions::new());
     let request = mask_thumb_request(ui);
     let state_of = |ui: &Ui, node: NodeId, bg, own_mask| {
@@ -248,7 +258,10 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     // Mixed target values show blank, and an empty selection shows the defaults for new art.
     let item = (!editing && !symbol_part).then(|| app.session.appearance_item()).flatten().and_then(|_| current_transparency(app));
     let object = object_controls(app, editing);
+    let type_paths = app.session.active().is_some_and(|st| st.selection.is_type_paths());
+    let editable = has && (editing || symbol_part || !type_paths || item.is_some());
     let (op, blend) = match item {
+        None if type_paths && !editing => (None, None),
         Some((o, b)) => (Some(o), Some(b)),
         None if has => (info.opacity.map(|o| (o / 100.0) as f32), info.blend),
         None => (Some(1.0), Some(vectorcraft_color::BlendMode::Normal)),
@@ -260,7 +273,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     Row::new().fill_width().show(ui, |ui, _| {
         Select::new(tl!("Blend Mode"), Bind::bound_mixed(&mut shown_blend).policy(EditPolicy::OnCommit), &entries)
             .sizing(Sizing::FillWidth)
-            .enabled(has)
+            .enabled(editable)
             .show(ui);
         opacity = Field::new(tl!("Opacity"))
             .sizing(Sizing::Content)
@@ -269,7 +282,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                     .unit_kind(UnitKind::Percent)
                     .range(0.0..=100.0)
                     .popup_slider(0.0..=100.0)
-                    .enabled(has)
+                    .enabled(editable)
                     .edit_target(&target)
                     .show(ui)
                     .edit
@@ -450,20 +463,11 @@ pub(crate) fn run(app: &mut VectorcraftApp, id: &str, _params: &Value) -> Option
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::panel_docking::PANEL_MIN_WIDTH;
     use crate::tests::panel_harness::Panel;
     use craft::ui::contract::Role;
     use vectorcraft_engine::Session;
 
-    fn run_cmd(app: &mut VectorcraftApp, id: &str, p: serde_json::Value) -> serde_json::Value {
-        app.session.execute(id, &p).unwrap()
-    }
-
-    fn new_app() -> VectorcraftApp {
-        let mut app = VectorcraftApp::new(Session::new(), Default::default());
-        run_cmd(&mut app, "file.new", json!({"width": 100, "height": 100}));
-        app
-    }
+    include!("../tests/support/panels/transparency/tests.rs");
 
     /// A member's mask thumbnail and menu stay on the member while opacity follows the compound.
     #[test]
@@ -511,93 +515,6 @@ mod tests {
     }
 
     #[test]
-    fn transparency_shows_each_selected_symbol_parts_values() {
-        let mut app = new_app();
-        let rectangle = |app: &mut VectorcraftApp, x| run_cmd(app, "shape.rectangle", json!({"x": x, "y": 10, "width": 20, "height": 20}));
-        let left = rectangle(&mut app, 10)["id"].clone();
-        let right = rectangle(&mut app, 50)["id"].clone();
-        let instance = run_cmd(&mut app, "symbol.new", json!({"name": "Pair", "ids": [left, right], "type": "dynamic"}))["id"].clone();
-        run_cmd(
-            &mut app,
-            "transparency.set",
-            json!({"id": instance, "opacity": 75, "blend": "screen", "isolate": true, "knockout": "on", "knockoutShape": true}),
-        );
-        run_cmd(&mut app, "symbol.instance.setAppearance", json!({"id": instance, "path": [0], "opacity": 50, "blend": "multiply"}));
-        run_cmd(&mut app, "paint.setFill", json!({"id": instance, "color": "#123456"}));
-        run_cmd(&mut app, "select.set", json!({"ids": [instance]}));
-
-        let object_options = |app: &VectorcraftApp| {
-            let info = app.session.transparency_info();
-            (info.ids, info.isolate, info.knockout, info.knockout_shape)
-        };
-        let object = (vec![NodeId(instance.as_u64().unwrap())], Some(true), Some(Knockout::On), Some(true));
-        assert_eq!(object_options(&app), object);
-
-        let mut panel = Panel::new(app, show);
-        let values = |panel: &Panel| (panel.value_role("Opacity", Role::SPIN_BUTTON), panel.value_role("Blend Mode", Role::COMBO_BOX));
-        let whole = (Some("75%".to_owned()), Some("Screen".to_owned()));
-        assert_eq!(values(&panel), whole);
-
-        panel.app().run("symbol.instance.selectPart", json!({"id": instance, "path": [0]})).unwrap();
-        panel.frame();
-        assert_eq!(values(&panel), (Some("50%".into()), Some("Multiply".into())));
-        assert_eq!(object_options(&panel.app()), object);
-        panel.app().run("appearance.setActiveItem", json!({"index": 0})).unwrap();
-        panel.frame();
-        assert_eq!(values(&panel), (Some("50%".into()), Some("Multiply".into())));
-
-        panel.app().run("symbol.instance.selectPart", json!({"id": instance, "path": [1]})).unwrap();
-        panel.frame();
-        assert_eq!(values(&panel), (Some("100%".into()), Some("Normal".into())));
-        assert_eq!(object_options(&panel.app()), object);
-
-        panel.app().run("select.set", json!({"ids": [instance]})).unwrap();
-        panel.frame();
-        assert_eq!(values(&panel), whole);
-    }
-
-    #[test]
-    fn opacity_field_has_a_visible_label_before_it() {
-        let mut app = new_app();
-        run_cmd(&mut app, "shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20}));
-        let panel = Panel::new(app, show);
-        let field = panel.rect_role("Opacity", Role::SPIN_BUTTON);
-        let labels: Vec<_> = panel.texts().into_iter().filter(|(t, r)| t.trim_end_matches(':') == "Opacity" && r.right() <= field.left()).collect();
-        assert_eq!(labels.len(), 1, "one Opacity label painted before the field at {field:?}: {:?}", panel.texts());
-    }
-
-    /// At a panel's width the Blend Mode select, the Opacity label and the Opacity field sit on one line inside the
-    /// panel, and the label and the blend mode are painted whole, not cut to an ellipsis.
-    #[test]
-    fn opacity_label_and_blend_mode_are_painted_whole_on_one_line() {
-        for (selected, width) in [(false, 300.0), (false, PANEL_MIN_WIDTH), (true, PANEL_MIN_WIDTH), (true, 300.0)] {
-            let mut app = new_app();
-            if selected {
-                run_cmd(&mut app, "shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20}));
-            }
-            let mut panel = Panel::new(app, show);
-            panel.room(egui::vec2(width, 600.0));
-            panel.frame();
-            panel.frame();
-            let at = format!("object selected: {selected}, {width} pt wide");
-            let texts = panel.texts();
-            let cut: Vec<_> = panel.elided_texts().into_iter().filter(|t| matches!(t.trim_end_matches(':'), "Opacity" | "Normal")).collect();
-            assert!(cut.is_empty(), "{at}: the Opacity label and the blend mode are painted whole: cut {cut:?} of {texts:?}");
-            let label =
-                texts.iter().find(|(t, _)| t.trim_end_matches(':') == "Opacity").unwrap_or_else(|| panic!("{at}: no Opacity label: {texts:?}")).1;
-            let (blend, field) = (panel.rect_role("Blend Mode", Role::COMBO_BOX), panel.rect_role("Opacity", Role::SPIN_BUTTON));
-            assert!(
-                blend.right() <= label.left() && label.right() <= field.left(),
-                "{at}: the select, the label and the field: {blend:?} {label:?} {field:?}"
-            );
-            assert!(field.right() <= width + 0.5, "{at}: the field stays inside the panel: {field:?}");
-            for r in [blend, label] {
-                assert!((r.center().y - field.center().y).abs() <= 2.0, "{at}: {r:?} sits on the field's line: {field:?}");
-            }
-        }
-    }
-
-    #[test]
     fn panel_in_mask_editing_mode_shows_and_edits_the_masked_object() {
         let mut app = new_app();
         let a = run_cmd(&mut app, "shape.rectangle", json!({"x": 0, "y": 0, "width": 50, "height": 50}))["id"].as_u64().unwrap();
@@ -634,44 +551,6 @@ mod tests {
         panel.frame();
         assert!(panel.shows("Make Mask"));
         assert!(panel.app().session.active().unwrap().doc.mask_edit.is_none());
-    }
-
-    /// The row of the art and mask thumbnails keeps room for the corner brackets round the thumbnail being edited: all
-    /// four brackets are drawn whole inside their clip, not cut to two specks between the thumbnails, for an object
-    /// without a mask, for a masked object and while its mask is being edited.
-    #[test]
-    fn the_mask_row_draws_the_brackets_round_the_edited_thumbnail_whole() {
-        let rectangle =
-            |app: &mut VectorcraftApp, x| run_cmd(app, "shape.rectangle", json!({"x": x, "y": 10, "width": 20, "height": 20}))["id"].clone();
-        let brackets = |panel: &mut Panel| {
-            let row = panel.rect("Opacity mask thumbnails").expand(8.0);
-            panel
-                .clipped_shapes()
-                .into_iter()
-                .filter(|(_, shape)| matches!(shape, egui::Shape::Path(path) if !path.closed && path.points.len() == 3))
-                .map(|(clip, shape)| (clip, shape.visual_bounding_rect()))
-                .filter(|(_, bounds)| row.contains_rect(*bounds))
-                .collect::<Vec<_>>()
-        };
-        let mut plain = new_app();
-        rectangle(&mut plain, 10);
-        let mut masked = new_app();
-        let object = rectangle(&mut masked, 10);
-        let art = rectangle(&mut masked, 12);
-        run_cmd(&mut masked, "transparency.makeOpacityMask", json!({"ids": [object, art]}));
-        run_cmd(&mut masked, "select.set", json!({"ids": [object]}));
-        let mut editing = new_app();
-        rectangle(&mut editing, 10);
-        run_cmd(&mut editing, "transparency.makeOpacityMask", json!({}));
-        for (case, app) in [("no mask", plain), ("a mask", masked), ("editing the mask", editing)] {
-            let mut panel = Panel::new(app, show);
-            panel.frame();
-            let marks = brackets(&mut panel);
-            assert_eq!(marks.len(), 4, "{case}: four corner brackets mark the edited thumbnail: {marks:?}");
-            for (clip, bounds) in &marks {
-                assert!(clip.contains_rect(*bounds), "{case}: the bracket {bounds:?} is drawn whole inside its clip {clip:?}");
-            }
-        }
     }
 
     /// Picking other gradient mesh points (which gives the document no new revision) shows their
@@ -714,203 +593,6 @@ mod tests {
         assert_eq!(picked(&app), None);
         assert_eq!(app.session.transparency_info().opacity, Some(100.0), "the object's opacity, not the point's");
         assert_eq!(run_cmd(&mut app, "transparency.info", json!({}))["opacity"], json!(100.0));
-    }
-
-    #[test]
-    fn mixed_values_show_blank() {
-        let mut app = new_app();
-        let a = run_cmd(&mut app, "shape.rectangle", json!({"x": 0, "y": 0, "width": 50, "height": 50}))["id"].clone();
-        run_cmd(&mut app, "transparency.set", json!({"opacity": 50, "blend": "Screen"}));
-        let b = run_cmd(&mut app, "shape.rectangle", json!({"x": 60, "y": 0, "width": 30, "height": 30}))["id"].clone();
-        run_cmd(&mut app, "select.set", json!({"ids": [a, b]}));
-        let mut panel = Panel::new(app, show);
-        let blank = |v: Option<String>| v.is_none_or(|v| v.is_empty());
-        assert!(blank(panel.value("Opacity")) && blank(panel.value("Blend Mode")));
-        run_cmd(&mut panel.app(), "select.set", json!({"ids": [a]}));
-        panel.frame();
-        assert_eq!((panel.value("Opacity").as_deref(), panel.value("Blend Mode").as_deref()), (Some("50%"), Some("Screen")));
-        // Nothing selected: the defaults for new art, disabled.
-        run_cmd(&mut panel.app(), "select.none", json!({}));
-        panel.frame();
-        assert_eq!(panel.value("Opacity").as_deref(), Some("100%"), "a percent field reads its number and its unit");
-        assert!(panel.shows("No Selection") && !panel.enabled("Opacity"));
-    }
-
-    /// An unfinished Opacity expression belongs to the object or Appearance row it was typed for: after the selection
-    /// or the active row changes, the field shows the new target's value, even where it is the same, and further
-    /// typing starts a new value instead of finishing the old expression.
-    #[test]
-    fn unfinished_opacity_does_not_reach_a_new_target() {
-        use egui::{Key, Modifiers};
-        let mut app = new_app();
-        let a = run_cmd(&mut app, "shape.rectangle", json!({"x": 0, "y": 0, "width": 30, "height": 30}))["id"].clone();
-        let b = run_cmd(&mut app, "shape.rectangle", json!({"x": 50, "y": 0, "width": 30, "height": 30}))["id"].clone();
-        run_cmd(&mut app, "transparency.set", json!({"ids": [a, b], "opacity": 50}));
-        run_cmd(&mut app, "select.set", json!({"ids": [a]}));
-        let node = |panel: &Panel, id: &Value| panel.app().session.active().unwrap().doc.node(NodeId(id.as_u64().unwrap())).unwrap().clone();
-        let shown = |panel: &Panel| panel.value_role("Opacity", Role::SPIN_BUTTON);
-        let unfinished = |panel: &mut Panel| {
-            panel.click_role("Opacity", Role::SPIN_BUTTON);
-            panel.key(Key::A, Modifiers::COMMAND);
-            panel.type_text("20+");
-        };
-        let mut panel = Panel::new(app, show);
-        unfinished(&mut panel);
-        run_cmd(&mut panel.app(), "select.set", json!({"ids": [b]}));
-        panel.frame();
-        assert_eq!(shown(&panel).as_deref(), Some("50%"), "the field shows the other object's value");
-        panel.type_text("1");
-        panel.key(Key::Enter, Modifiers::NONE);
-        assert_eq!((node(&panel, &a).opacity, node(&panel, &b).opacity), (0.5, 0.01), "the typing gives the other object 1%, not 20+1");
-
-        // The object and its first row both show 100%.
-        run_cmd(&mut panel.app(), "transparency.set", json!({"opacity": 100}));
-        run_cmd(&mut panel.app(), "appearance.setActiveItem", json!({"index": 0}));
-        unfinished(&mut panel);
-        run_cmd(&mut panel.app(), "appearance.setActiveItem", json!({"index": null}));
-        panel.frame();
-        assert_eq!(shown(&panel).as_deref(), Some("100%"), "the field shows the object's value");
-        panel.type_text("1");
-        panel.key(Key::Enter, Modifiers::NONE);
-        let n = node(&panel, &b);
-        assert_eq!((n.opacity, n.appearance.items[0].opacity()), (0.01, 1.0), "the object takes 1% and the row keeps 100%");
-
-        // Two parts of a dynamic symbol instance, both at 100%.
-        run_cmd(&mut panel.app(), "transparency.set", json!({"ids": [a, b], "opacity": 100}));
-        let instance = run_cmd(&mut panel.app(), "symbol.new", json!({"name": "Pair", "ids": [a, b], "type": "dynamic"}))["id"].clone();
-        run_cmd(&mut panel.app(), "symbol.instance.selectPart", json!({"id": instance, "path": [0]}));
-        unfinished(&mut panel);
-        run_cmd(&mut panel.app(), "symbol.instance.selectPart", json!({"id": instance, "path": [1]}));
-        panel.frame();
-        assert_eq!(shown(&panel).as_deref(), Some("100%"), "the field shows the other part's value");
-    }
-
-    /// Types `20+` into the panel's Opacity field without committing it.
-    fn unfinished_opacity(panel: &mut Panel) {
-        use egui::{Key, Modifiers};
-        panel.click_role("Opacity", Role::SPIN_BUTTON);
-        panel.key(Key::A, Modifiers::COMMAND);
-        panel.type_text("20+");
-    }
-
-    /// Types `1` and Enter into the panel's focused Opacity field.
-    fn finish_opacity(panel: &mut Panel) {
-        panel.type_text("1");
-        panel.key(egui::Key::Enter, egui::Modifiers::NONE);
-    }
-
-    /// The opacity of object `id` in the active document.
-    fn opacity_of(panel: &Panel, id: &Value) -> f32 {
-        panel.app().session.active().unwrap().doc.node(NodeId(id.as_u64().unwrap())).unwrap().opacity
-    }
-
-    /// File › Revert drops an unfinished Opacity expression, though the reverted document has the same object,
-    /// with the same opacity, selected again before the next frame.
-    #[test]
-    fn unfinished_opacity_is_dropped_by_file_revert() {
-        let mut app = new_app();
-        let a = run_cmd(&mut app, "shape.rectangle", json!({"x": 0, "y": 0, "width": 30, "height": 30}))["id"].clone();
-        run_cmd(&mut app, "transparency.set", json!({"ids": [a], "opacity": 50}));
-        let dir = vectorcraft_testkit::TempDir::new("opacity-revert");
-        app.services.read = Some(Box::new(|path| std::fs::read(path).map_err(|e| e.to_string())));
-        app.services.write = Some(Box::new(|path, bytes| std::fs::write(path, bytes).map_err(|e| e.to_string())));
-        app.run("file.saveAs", json!({"path": dir.join("Opacity.vectorcraft")})).unwrap();
-        // An unsaved change for Revert to undo, leaving the rectangle as saved.
-        run_cmd(&mut app, "shape.rectangle", json!({"x": 50, "y": 0, "width": 30, "height": 30}));
-        run_cmd(&mut app, "select.set", json!({"ids": [a]}));
-        let mut panel = Panel::new(app, show);
-        unfinished_opacity(&mut panel);
-        panel.app().run("file.revert", json!({"confirmed": true})).unwrap();
-        run_cmd(&mut panel.app(), "select.set", json!({"ids": [a]}));
-        finish_opacity(&mut panel);
-        assert_eq!(opacity_of(&panel, &a), 0.01, "Revert drops the unfinished value: 1%, not 20+1");
-    }
-
-    /// Undo drops an unfinished Opacity expression, though the object it takes away and the object made and selected
-    /// after it have the same id and opacity.
-    #[test]
-    fn unfinished_opacity_is_dropped_by_undo() {
-        let mut app = new_app();
-        let a = run_cmd(&mut app, "shape.rectangle", json!({"x": 0, "y": 0, "width": 30, "height": 30}))["id"].clone();
-        run_cmd(&mut app, "select.set", json!({"ids": [a]}));
-        let mut panel = Panel::new(app, show);
-        unfinished_opacity(&mut panel);
-        run_cmd(&mut panel.app(), "edit.undo", json!({}));
-        let b = run_cmd(&mut panel.app(), "shape.rectangle", json!({"x": 50, "y": 0, "width": 30, "height": 30}))["id"].clone();
-        assert_eq!(b, a, "the new rectangle has the undone rectangle's id");
-        run_cmd(&mut panel.app(), "select.set", json!({"ids": [b]}));
-        finish_opacity(&mut panel);
-        assert_eq!(opacity_of(&panel, &b), 0.01, "Undo drops the unfinished value: 1%, not 20+1");
-    }
-
-    /// A canceled undo group drops an unfinished Opacity expression, though the object it takes away and the object
-    /// made and selected after it have the same id and opacity.
-    #[test]
-    fn unfinished_opacity_is_dropped_by_a_canceled_undo_group() {
-        let mut app = new_app();
-        run_cmd(&mut app, "edit.undoGroup.begin", json!({}));
-        let a = run_cmd(&mut app, "shape.rectangle", json!({"x": 0, "y": 0, "width": 30, "height": 30}))["id"].clone();
-        run_cmd(&mut app, "select.set", json!({"ids": [a]}));
-        let mut panel = Panel::new(app, show);
-        unfinished_opacity(&mut panel);
-        run_cmd(&mut panel.app(), "edit.undoGroup.end", json!({"cancel": true}));
-        let b = run_cmd(&mut panel.app(), "shape.rectangle", json!({"x": 50, "y": 0, "width": 30, "height": 30}))["id"].clone();
-        assert_eq!(b, a, "the new rectangle has the canceled group's rectangle's id");
-        run_cmd(&mut panel.app(), "select.set", json!({"ids": [b]}));
-        finish_opacity(&mut panel);
-        assert_eq!(opacity_of(&panel, &b), 0.01, "the canceled group drops the unfinished value: 1%, not 20+1");
-    }
-
-    /// Discard Empty Type drops an unfinished Opacity expression when it takes back the step that made the empty
-    /// text, though the object made and selected after it has the same id and opacity.
-    #[test]
-    fn unfinished_opacity_is_dropped_by_discard_empty_type() {
-        let mut app = new_app();
-        let a = run_cmd(&mut app, "text.create", json!({"x": 10, "y": 40, "text": ""}))["id"].clone();
-        run_cmd(&mut app, "select.set", json!({"ids": [a]}));
-        let mut panel = Panel::new(app, show);
-        unfinished_opacity(&mut panel);
-        run_cmd(&mut panel.app(), "text.discardEmpty", json!({"id": a}));
-        let b = run_cmd(&mut panel.app(), "shape.rectangle", json!({"x": 50, "y": 0, "width": 30, "height": 30}))["id"].clone();
-        assert_eq!(b, a, "the new rectangle has the discarded text's id");
-        run_cmd(&mut panel.app(), "select.set", json!({"ids": [b]}));
-        finish_opacity(&mut panel);
-        assert_eq!(opacity_of(&panel, &b), 0.01, "Discard Empty Type drops the unfinished value: 1%, not 20+1");
-    }
-
-    /// The same objects selected in another order keep an unfinished Opacity expression.
-    #[test]
-    fn unfinished_opacity_stays_when_the_same_objects_are_selected_in_another_order() {
-        let mut app = new_app();
-        let a = run_cmd(&mut app, "shape.rectangle", json!({"x": 0, "y": 0, "width": 30, "height": 30}))["id"].clone();
-        let b = run_cmd(&mut app, "shape.rectangle", json!({"x": 50, "y": 0, "width": 30, "height": 30}))["id"].clone();
-        run_cmd(&mut app, "select.set", json!({"ids": [a, b]}));
-        let mut panel = Panel::new(app, show);
-        unfinished_opacity(&mut panel);
-        run_cmd(&mut panel.app(), "select.set", json!({"ids": [b, a]}));
-        panel.frame();
-        finish_opacity(&mut panel);
-        assert_eq!((opacity_of(&panel, &a), opacity_of(&panel, &b)), (0.21, 0.21), "both objects take 20+1");
-    }
-
-    /// An active Appearance row is a row of the first selected object's stack: the same objects selected in another
-    /// order, with the same row index active again, drop an unfinished Opacity expression typed for the first one's row.
-    #[test]
-    fn unfinished_row_opacity_is_dropped_when_another_object_comes_first() {
-        let mut app = new_app();
-        let a = run_cmd(&mut app, "shape.rectangle", json!({"x": 0, "y": 0, "width": 30, "height": 30}))["id"].clone();
-        let b = run_cmd(&mut app, "shape.rectangle", json!({"x": 50, "y": 0, "width": 30, "height": 30}))["id"].clone();
-        run_cmd(&mut app, "select.set", json!({"ids": [a, b]}));
-        run_cmd(&mut app, "appearance.setActiveItem", json!({"index": 0}));
-        let mut panel = Panel::new(app, show);
-        unfinished_opacity(&mut panel);
-        run_cmd(&mut panel.app(), "select.set", json!({"ids": [b, a]}));
-        run_cmd(&mut panel.app(), "appearance.setActiveItem", json!({"index": 0}));
-        finish_opacity(&mut panel);
-        let row = |panel: &Panel, id: &Value| {
-            panel.app().session.active().unwrap().doc.node(NodeId(id.as_u64().unwrap())).unwrap().appearance.items[0].opacity()
-        };
-        assert_eq!(row(&panel, &b), 0.01, "the first object's row takes 1%, not 20+1");
     }
 
     /// Each knockout state and the state a click on the box moves it to.
@@ -1060,5 +742,52 @@ mod tests {
         let (blend, undo) = state(&panel);
         assert_ne!(blend, before.0, "Enter applies the blend mode");
         assert_eq!(undo, before.1 + 1, "the choice is one undo step");
+    }
+
+    /// Frame transparency needs a paint row; clearing or rejecting a row choice preserves the document.
+    #[test]
+    fn type_path_review_transparency_controls_require_a_frame_row() {
+        let (app, id) = frame_selection_app();
+        let mut panel = Panel::new(app, show);
+        assert!(!panel.enabled_role("Opacity", Role::SPIN_BUTTON));
+        assert!(!panel.enabled("Blend Mode"));
+        assert!(!panel.enabled("Isolate Blending"));
+        assert!(current_transparency(&panel.app()).is_none());
+        run_cmd(&mut panel.app(), "appearance.setActiveItem", json!({"index": 0}));
+        panel.frame();
+        assert!(panel.enabled_role("Opacity", Role::SPIN_BUTTON));
+        assert!(panel.enabled("Blend Mode"));
+        assert!(!panel.enabled("Isolate Blending"));
+        let before = panel.app().session.active().unwrap().doc.clone();
+        assert!(panel.app().session.execute("appearance.setActiveItem", &json!({"index": 999})).is_err());
+        assert_eq!(panel.app().session.active().unwrap().doc, before);
+        panel.frame();
+        assert!(panel.enabled_role("Opacity", Role::SPIN_BUTTON));
+        run_cmd(&mut panel.app(), "appearance.setActiveItem", json!({"index": null}));
+        panel.frame();
+        assert!(!panel.enabled_role("Opacity", Role::SPIN_BUTTON));
+        run_cmd(&mut panel.app(), "select.set", json!({"ids": [id]}));
+        panel.frame();
+        assert!(panel.enabled_role("Opacity", Role::SPIN_BUTTON));
+        assert!(panel.enabled("Isolate Blending"));
+    }
+
+    /// The Control bar reads the masked object even with a frame row active in its mask.
+    #[test]
+    fn review11_control_bar_mask_target() {
+        let (mut app, object) = frame_selection_app();
+        let mask = run_cmd(&mut app, "text.create", json!({"x": 0, "y": 0, "text": "Mask", "area": {"width": 80, "height": 60}}))["id"].clone();
+        run_cmd(&mut app, "select.set", json!({"ids": [object, mask]}));
+        run_cmd(&mut app, "transparency.makeOpacityMask", json!({}));
+        run_cmd(&mut app, "transparency.editOpacityMask", json!({}));
+        let frame = run_cmd(&mut app, "text.create", json!({"x": 0, "y": 0, "text": "Hi", "area": {"width": 80, "height": 60}}))["id"].clone();
+        run_cmd(&mut app, "select.typePath", json!({"ids": [frame]}));
+        run_cmd(&mut app, "paint.setFill", json!({"color": "#ff0000"}));
+        run_cmd(&mut app, "appearance.setActiveItem", json!({"index": 0}));
+        run_cmd(&mut app, "transparency.set", json!({"opacity": 40}));
+        let shown = crate::panels::current_transparency(&app).unwrap();
+        assert!((shown.0 - 0.4).abs() < 1e-6);
+        let info = app.session.transparency_info();
+        assert!((info.opacity.unwrap() - 40.0).abs() < 1e-6);
     }
 }

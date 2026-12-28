@@ -120,7 +120,7 @@ pub fn bevels_of(doc: &Document) -> Read {
 /// [`bevels_of`] with `work` point-to-line distances to simplify the paths with.
 pub fn bevels_within(doc: &Document, mut work: u64) -> Read {
     let mut out = Read::default();
-    for (i, sym) in doc.symbols.iter().enumerate() {
+    for (i, sym) in doc.listed_symbols().enumerate() {
         if i >= MAX_BEVELS {
             out.skipped.push((sym.name.clone(), format!("only the first {MAX_BEVELS} symbols are read")));
             continue;

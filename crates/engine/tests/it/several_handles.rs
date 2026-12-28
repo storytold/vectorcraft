@@ -136,6 +136,31 @@ fn a_cmd_drag_of_one_of_two_picked_handles_mirrors_its_opposite_handle() {
     near(anchor(&s, id, 2).h_in, Point::new(300.0, 140.0));
 }
 
+/// With Cmd/Ctrl-Drag Scales Both Handles in Proportion on, the same drag scales that handle and its
+/// opposite one, and both handles stay picked. Cmd/Ctrl pressed during a drag that already moves the
+/// picked handles changes nothing: they keep moving together.
+#[test]
+fn a_cmd_drag_of_one_of_two_picked_handles_scales_its_pair_with_the_preference_on() {
+    let (mut s, id) = session();
+    s.execute("prefs.set", &json!({"key": "cmdDragScalesHandles", "value": true})).unwrap();
+    click(&mut s, Point::new(180.0, 100.0), Mods::default());
+    click(&mut s, Point::new(300.0, 140.0), shift());
+    let cmd = Mods { cmd: true, ..Mods::default() };
+    let from = anchor(&s, id, 1);
+    drag(&mut s, Point::new(180.0, 100.0), Point::new(140.0, 100.0), cmd);
+    let a = anchor(&s, id, 1);
+    near(a.h_out, Point::new(140.0, 100.0));
+    near(a.h_in, from.p + (from.h_in - from.p) * 0.5);
+    near(anchor(&s, id, 2).h_in, Point::new(300.0, 140.0));
+
+    pointer(&mut s, PointerKind::Down, Point::new(300.0, 140.0), Mods::default());
+    pointer(&mut s, PointerKind::Drag, Point::new(306.0, 140.0), Mods::default());
+    pointer(&mut s, PointerKind::Drag, Point::new(310.0, 140.0), cmd);
+    pointer(&mut s, PointerKind::Up, Point::new(310.0, 140.0), cmd);
+    near(anchor(&s, id, 1).h_out, Point::new(150.0, 100.0));
+    near(anchor(&s, id, 2).h_in, Point::new(310.0, 140.0));
+}
+
 /// Both handles stay picked after a Cmd/Ctrl drag of one of them: a drag of the other without
 /// Cmd/Ctrl then moves both.
 #[test]

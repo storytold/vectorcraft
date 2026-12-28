@@ -1,6 +1,8 @@
 use super::*;
 use serde_json::json;
 
+include!("../tests/support/layout_migration/tests.rs");
+
 /// `ui.json` as VectorCraft 0.16 (8bf090b25) saved it after: Swatches moved below Layers;
 /// Color, then Stroke onto it, floated; Gradient floated with Transparency below it (a set);
 /// Align floated and collapsed; Pathfinder floated with Transform below it, the set docked as
@@ -11,44 +13,14 @@ const SAVED_BY_0_16: &str = include_str!("../../tests/fixtures/ui-before-canvas-
 /// Preferences as the production app saves them, with Tools on the right, toolbars and strips.
 const PRODUCTION_TOOLBARS: &str = include_str!("../../tests/fixtures/ui-production-toolbars.json");
 
-fn read(saved: &Value) -> ReadPreferences {
-    UiState::read_preferences(&serde_json::to_vec(saved).unwrap()).unwrap()
-}
-
 /// The file's `dock_tab_order`, which its workspace records convert with.
 fn tab_order(saved: &Value) -> Vec<DockTab> {
     serde_json::from_value(saved["dock_tab_order"].clone()).unwrap_or_default()
 }
 
-/// The id of the workspace `name`.
-fn id_of(ui: &UiState, name: &str) -> String {
-    crate::workspaces::find(ui, name).expect("the workspace is kept").id.clone()
-}
-
 /// Whether the workspace `name` is kept.
 fn has_workspace(ui: &UiState, name: &str) -> bool {
     crate::workspaces::names(ui).iter().any(|n| n == name)
-}
-
-#[test]
-fn legacy_help_bar_visibility_follows_each_layouts_status_bar() {
-    let prefs = read(&json!({
-        "status_bar": false,
-        "custom_workspaces": [{"name":"Hidden", "statusBar": false}, {"name":"Shown", "statusBar":true}],
-        "workspace_changes": [{"name":"Shown", "statusBar":false}]
-    }));
-    let ui = &prefs.ui;
-    assert!(!ui.help_bar);
-    assert!(!ui.workspaces.records[&id_of(ui, "Hidden")].help_bar);
-    assert!(ui.workspaces.records[&id_of(ui, "Shown")].help_bar);
-    assert!(!ui.workspaces.edited[&id_of(ui, "Shown")].help_bar, "the changes kept for a workspace follow their own status bar");
-    assert!(read(&json!({})).ui.help_bar);
-    for (status, help) in [(true, false), (false, true)] {
-        let prefs = read(&json!({"status_bar":status, "help_bar":help,
-            "custom_workspaces":[{"name":"Explicit", "statusBar":status, "helpBar":help}]}));
-        assert_eq!(prefs.ui.help_bar, help);
-        assert_eq!(prefs.ui.workspaces.records[&id_of(&prefs.ui, "Explicit")].help_bar, help);
-    }
 }
 
 /// The columns of the dock at `side` of a valid workspace.
@@ -308,6 +280,13 @@ fn a_production_preferences_file_loads_into_the_same_arrangement() {
     let slot = slot_of("pen").unwrap();
     assert_eq!(ui.tools_last_used.get(slot).map(String::as_str), Some("addAnchor"));
     assert!(ui.tools_last_used.get(slot_of("selection").unwrap()).is_none());
+}
+
+/// An old `slot_tool` entry for a Circle slot is remembered under the key the toolbar reads for it.
+#[test]
+fn an_old_circle_slot_memory_keys_the_slot_the_toolbar_reads() {
+    let memory = slot_memory(&BTreeMap::from([("circle".to_string(), "curvatureCircle".to_string())]));
+    assert_eq!(memory.get(crate::toolbar::slot_id("circle")).map(String::as_str), Some("curvatureCircle"));
 }
 
 #[test]

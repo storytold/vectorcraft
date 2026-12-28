@@ -15,9 +15,8 @@ mod tests;
 
 use craft_geom::{Affine, ArcPath, Point};
 use serde_json::{Value, json};
-use vectorcraft_color::Paint;
 use vectorcraft_color::recolor::Rng;
-use vectorcraft_doc::{Appearance, Document, Node, NodeId, NodeKind, TextKind, TextObject, TextRun};
+use vectorcraft_doc::{NodeId, NodeKind, TextKind, TextObject, TextRun};
 use vectorcraft_text::edit;
 
 use super::super::menucmds::whole_or;
@@ -27,6 +26,8 @@ use super::super::typecmd::{refresh_bounds, refresh_with_given_leading};
 use super::super::typemenu::{bake_dynamic_text, text_ids};
 use super::super::{CommandSpec, bad, cmd, has_selection, number_or, switch_or, targets};
 use crate::{EngineError, Result, Session};
+
+use vectorcraft_addons::typetools::{RELEASE, release_one};
 
 /// An attribute Text Tweaker sets: its `text.setRangeStyle` param, the values it takes and its
 /// default start and end.
@@ -83,8 +84,6 @@ pub fn specs() -> Vec<CommandSpec> {
     .collect()
 }
 
-/// Release Type on a Path's command (the id in [`specs`]).
-pub const RELEASE: &str = "addon.type.releasePath";
 /// What Release Type on a Path keeps: both, the path only, or the text only.
 pub const RELEASE_MODES: [&str; 3] = ["both", "path", "text"];
 
@@ -275,7 +274,7 @@ fn pen_at(lay: &vectorcraft_text::TextLayout, (byte, kind, nth): GlyphKey) -> Op
 /// object's own text space, so its transform stays). Type on a Path Options are dropped, and
 /// Dynamic Text is turned off at the sizes it draws the text at. None for other type, or when it
 /// can't be placed.
-fn released_text(t: &TextObject) -> Option<TextObject> {
+pub(in crate::cmd) fn released_text(t: &TextObject) -> Option<TextObject> {
     let TextKind::OnPath { path, .. } = &t.kind else { return None };
     let db = vectorcraft_text::FontDb::global();
     // Where the first drawn character sat; characters before an open path's start come before it
@@ -291,6 +290,7 @@ fn released_text(t: &TextObject) -> Option<TextObject> {
     // Point type has no brackets to fit: it keeps the sizes the path drew it at.
     bake_dynamic_text(&mut out);
     out.kind = TextKind::Point;
+    out.fitted = None;
     out.path_effect = Default::default();
     out.path_align = Default::default();
     out.path_spacing = 0.0;
@@ -309,12 +309,6 @@ fn released_text(t: &TextObject) -> Option<TextObject> {
     Some(out)
 }
 
-/// The path `t` is set on, as a plain path object `id` in document space, with no fill and no
-/// stroke: type paths carry no paint of their own. None for other type.
-fn released_path(id: NodeId, t: &TextObject) -> Option<Node> {
-    Some(Node::path(id, t.type_path()?, Appearance::basic(Paint::None, Paint::None, 1.0)))
-}
-
 fn release_path(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = RELEASE;
     let mode = choice(p, C, "mode", &RELEASE_MODES)?.unwrap_or("both");
@@ -328,7 +322,7 @@ fn release_path(s: &mut Session, p: &Value) -> Result<Value> {
     let mut plans: Vec<(NodeId, Option<TextObject>)> = Vec::with_capacity(ids.len());
     {
         let d = &s.doc()?.doc;
-        for id in ids {
+        for &id in &ids {
             let Some(NodeKind::Text(t)) = d.node(id).map(|n| &n.kind) else { continue };
             let text = match mode {
                 "path" => None,
@@ -337,7 +331,7 @@ fn release_path(s: &mut Session, p: &Value) -> Result<Value> {
             plans.push((id, text));
         }
     }
-    let (paths, texts) = s.edit("Release Type on a Path", |d, sel| {
+    let (paths, texts) = s.edit_keeping_template_sources("Release Type on a Path", &ids, |d, sel| {
         let (mut paths, mut texts) = (vec![], vec![]);
         for (id, text) in plans {
             let (path, text) = release_one(d, id, text, want_path, keep)?;
@@ -354,44 +348,4 @@ fn release_path(s: &mut Session, p: &Value) -> Result<Value> {
     let nums = |v: &[NodeId]| v.iter().map(|i| i.0).collect::<Vec<_>>();
     let all: Vec<NodeId> = all.into_iter().map(|(_, id)| id).collect();
     Ok(json!({ "ids": nums(&all), "paths": nums(&paths), "texts": nums(&texts) }))
-}
-
-/// Release type on a path `id` in `d`: its path (`want_path`) where the type was, or just above it
-/// when the original stays (`keep`), then the point type `text` (None: no text) above that.
-/// Without `keep` the original goes, and released text takes its place as the same object, so a
-/// frame of threaded text leaves its thread with the text it holds, as Convert To Point Type's
-/// does. The released (path, text).
-fn release_one(d: &mut Document, id: NodeId, text: Option<TextObject>, want_path: bool, keep: bool) -> Result<(Option<NodeId>, Option<NodeId>)> {
-    let (parent, idx, _) = d.position(id).ok_or(EngineError::NoNode(id))?;
-    let original = d.node(id).cloned().ok_or(EngineError::NoNode(id))?;
-    let NodeKind::Text(t) = &original.kind else { return Ok((None, None)) };
-    let path =
-        if want_path { Some(released_path(d.alloc_id(), t).ok_or_else(|| bad(RELEASE, format!("object {} has no path", id.0)))?) } else { None };
-    if !keep && text.is_none() {
-        d.remove(id)?;
-    }
-    // Where the next released object goes: above the original when it stays, else in its place.
-    let mut at = if keep { idx + 1 } else { idx };
-    let path = match path {
-        Some(n) => {
-            at += 1;
-            Some(d.insert(parent, at - 1, n)?)
-        }
-        None => None,
-    };
-    let text = match text {
-        None => None,
-        Some(text) if keep => {
-            let mut n = original.clone();
-            n.id = d.alloc_id();
-            n.kind = NodeKind::Text(Box::new(text));
-            Some(d.insert(parent, at, n)?)
-        }
-        Some(text) => {
-            // The original, now just above the path.
-            d.node_mut(id).ok_or(EngineError::NoNode(id))?.kind = NodeKind::Text(Box::new(text));
-            Some(id)
-        }
-    };
-    Ok((path, text))
 }

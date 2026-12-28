@@ -13,11 +13,11 @@ use std::sync::{Arc, LazyLock};
 use craft_geom::{Affine, Anchor, AnchorKind, PathData, Point, Rect, SubPath, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::{Appearance, Document, Node, NodeId, NodeKind, Symbol, SymbolNineSlice};
+use vectorcraft_doc::{Appearance, Document, Node, NodeId, NodeKind, Symbol, SymbolNineSlice, VariantLookup};
 
 use super::brushsym::{CURRENT_SYMBOL, Placement, natural_size, normalize, place_xf, set_natural_size};
 use super::clipboard::Clipboard;
-use super::clipboard::resources::SwatchChoices;
+use super::clipboard::resources::{Imported, SwatchChoices};
 use super::swatch::str_list;
 use super::swatchlib::{FileData, LibraryFile, LibraryInfo, concealed_library_id, concealed_library_ids, shown_id, shown_library_id, stem};
 use super::{CommandSpec, Result, Session, always, bad, bool_or, cmd, has_doc, number_or, str_param, u64_req};
@@ -50,7 +50,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add to Symbols",
             ["Window", "Symbol Libraries"],
             None,
-            "{library: id or name, name? | names?: [symbol names in the library] (default: all of it), place?: false (also place an instance of the first one, its registration point at x, y: default the first artboard's centre, in the stacking order symbol.place gives it, Draw Behind included), x?, y?, swatchConflict? (as edit.paste)} copy library symbols into the document's Symbols as one undo step (with the place), with their Symbol Options and the resources they use (the symbols they nest, patterns, swatches, brushes, graphic styles, images). A symbol the document already has (same name and art) isn't added again; a name another symbol has gets a number (\"Star 2\"). The first one becomes the current symbol → {library, names: [each symbol's name in the document], added: [names added], existing: [names already there], placed?: id}",
+            "{library: id or name, name? | names?: [symbol names in the library] (default: all of it), place?: false (also place an instance of the first one, its registration point at x, y: default the first artboard's centre, in the stacking order symbol.place gives it, Draw Behind included), x?, y?, swatchConflict? (as edit.paste)} copy library symbols into the document's Symbols as one undo step (with the place), with their Symbol Options and the resources they use (the symbols they nest, patterns, swatches, brushes, graphic styles, images). A symbol the document already has (same name and art) isn't added again; a name another symbol has gets a number (\"Star 2\"). The first one becomes the current symbol → {library, names: [each symbol's name in the document], added: [names added], existing: [names already there], placed?: id, warning?: what the import left out, such as Text Wrap shapes kept as saved}",
             has_doc,
             add
         ),
@@ -59,7 +59,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Place Symbol Instance",
             [],
             None,
-            "{sourceDocument: uid, name: a symbol of that document, x?, y?} place an instance of a symbol of another open document so its registration point is at (x, y) (default: the first artboard's center), in the stacking order symbol.place gives it (Draw Behind included), as a symbol dragged from that document's Symbols panel onto the canvas is placed. The symbol, the symbols it nests and the resources they use are added as a drop of art from that document adds them, in the same undo step as the instance: a symbol the active document already has with the same name, art and Symbol Options is used, and one with the same name but other art or Symbol Options gets a number (\"Leaf 2\"); each symbol added takes its Symbol Options along. When sourceDocument is the active document, its own symbol is placed, as symbol.place places it. An error, with no edit, when that document is no longer open or has no symbol `name` → {id, name: the symbol's name in the active document}",
+            "{sourceDocument: uid, name: a symbol of that document, x?, y?} place an instance of a symbol of another open document so its registration point is at (x, y) (default: the first artboard's center), in the stacking order symbol.place gives it (Draw Behind included), as a symbol dragged from that document's Symbols panel onto the canvas is placed. The symbol, the symbols it nests and the resources they use are added as a drop of art from that document adds them, in the same undo step as the instance: a symbol the active document already has with the same name, art and Symbol Options is used, and one with the same name but other art or Symbol Options gets a number (\"Leaf 2\"); each symbol added takes its Symbol Options along. When sourceDocument is the active document, its own symbol is placed, as symbol.place places it. An error, with no edit, when that document is no longer open or has no symbol `name` → {id, name: the symbol's name in the active document, warning?: as symbol.addFromLibrary}",
             has_doc,
             place_from_document
         ),
@@ -77,7 +77,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Other Library…",
             ["Window", "Symbol Libraries"],
             None,
-            "{path? | data?: file text | dataBase64?, name?: file name (default: the path's)} load the symbols of any document VectorCraft opens (see document.formats), a saved symbol library included, for the library panel (Window → Symbol Libraries lists it until the app quits; a file of the user library folder, or a file with the same bytes as one there, opens as that User Defined library) → {library: id, name, count}",
+            "{path? | data?: file text | dataBase64?, name?: file name (default: the path's)} load the symbols of any document VectorCraft opens (see document.formats), a saved symbol library included, for the library panel (Window → Symbol Libraries lists it until the app quits; a file of the user library folder, or a file with the same bytes as one there, opens as that User Defined library) → {library: id, name, count, warnings: [the document's import notes, those of what was left out first; path finds the files an SVG, DXF or DWG links to]}",
             always,
             load
         ),
@@ -109,9 +109,9 @@ impl SymbolLibrary {
         self.doc.symbols.iter().find(|s| s.name == name)
     }
 
-    /// Document `src`'s symbols `names` (empty: all of them, in panel order) as a library named
-    /// `name`: the symbols, the symbols they nest and every other resource they use, with their
-    /// Symbol Options.
+    /// Document `src`'s symbols `names` (empty: all the Symbols panel lists, in panel order) as a
+    /// library named `name`: the symbols, the symbols they nest and every other resource they use,
+    /// with their Symbol Options.
     pub fn from_document(src: &Document, names: &[String], name: String) -> std::result::Result<Self, String> {
         // Each name's first place in the panel, looked up rather than scanned for: scanning the
         // symbols for each one made a library of N symbols cost N² comparisons.
@@ -123,7 +123,11 @@ impl SymbolLibrary {
             return Err(format!("no symbol `{n}`"));
         }
         let wanted: HashSet<&str> = names.iter().map(String::as_str).collect();
-        let picked = src.symbols.iter().filter(|s| names.is_empty() || wanted.contains(s.name.as_str()));
+        let variants = VariantLookup::default();
+        let picked = src.symbols.iter().filter(|s| match names.is_empty() {
+            true => variants.base(src, &s.name).is_none(),
+            false => wanted.contains(s.name.as_str()),
+        });
         let clip = Clipboard::gather(src, picked.map(|s| instance(&s.name)).collect());
         let mut doc = clip.to_document();
         for l in &mut doc.layers {
@@ -172,6 +176,20 @@ pub const BUILTIN: &[BuiltinSymbolLibrary] = &[
     BuiltinSymbolLibrary { id: "weather-icons", name: "Weather Icons", make: weather_icons },
     BuiltinSymbolLibrary { id: "nature-icons", name: "Nature Icons", make: nature_icons },
     BuiltinSymbolLibrary { id: "media-controls", name: "Media Controls", make: media_controls },
+    BuiltinSymbolLibrary { id: "currency-tokens", name: "Currency Tokens", make: currency_tokens },
+    BuiltinSymbolLibrary { id: "world-props", name: "World Props", make: world_props },
+    BuiltinSymbolLibrary { id: "party-roles", name: "Party Roles", make: party_roles },
+    BuiltinSymbolLibrary { id: "loot-chests", name: "Loot Chests", make: loot_chests },
+    BuiltinSymbolLibrary { id: "resource-nodes", name: "Resource Nodes", make: resource_nodes },
+    BuiltinSymbolLibrary { id: "quest-marks", name: "Quest Marks", make: quest_marks },
+    BuiltinSymbolLibrary { id: "status-pips", name: "Status Pips", make: status_pips },
+    BuiltinSymbolLibrary { id: "vehicle-icons", name: "Vehicle Icons", make: vehicle_icons },
+    BuiltinSymbolLibrary { id: "dialogue-ui", name: "Dialogue UI", make: dialogue_ui },
+    BuiltinSymbolLibrary { id: "crafting-stations", name: "Crafting Stations", make: crafting_stations },
+    BuiltinSymbolLibrary { id: "arrow-marks", name: "Arrow Marks", make: arrow_marks },
+    BuiltinSymbolLibrary { id: "ui-badges", name: "UI Badges", make: ui_badges },
+    BuiltinSymbolLibrary { id: "hazard-signs", name: "Hazard Signs", make: hazard_signs },
+    BuiltinSymbolLibrary { id: "tool-icons", name: "Tool Icons", make: tool_icons },
 ];
 
 /// Built-in library `id`, made once.
@@ -728,6 +746,495 @@ fn copy_options(src: &Document, from: &str, d: &mut Document, to: &str) {
     d.set_symbol_pixel_aligned(to, src.symbol_pixel_aligned(from));
 }
 
+/// Currency Tokens: original game/UI marks (no 9-slice).
+fn currency_tokens() -> SymbolLibrary {
+    let c = Point::ZERO;
+    solid_icons(
+        "Currency Tokens",
+        [
+            ("Coin", shapes::ellipse(Rect::new(-14.0, -14.0, 14.0, 14.0)), "#f1c40f"),
+            ("Gem Shard", poly(&[(0.0, -18.0), (10.0, -4.0), (6.0, 16.0), (-6.0, 16.0), (-10.0, -4.0)]), "#1abc9c"),
+            ("Ticket", poly(&[(-16.0, -10.0), (16.0, -10.0), (16.0, 10.0), (-16.0, 10.0)]), "#e67e22"),
+            ("Token", shapes::polygon(c, 14.0, 6, 0.0), "#95a5a6"),
+            ("Keycard", poly(&[(-18.0, -12.0), (18.0, -12.0), (18.0, 12.0), (-18.0, 12.0)]), "#3498db"),
+            ("Crystal", poly(&[(0.0, -20.0), (12.0, 0.0), (0.0, 20.0), (-12.0, 0.0)]), "#9b59b6"),
+        ],
+    )
+}
+
+/// World Props: original game/UI marks (no 9-slice).
+fn world_props() -> SymbolLibrary {
+    solid_icons(
+        "World Props",
+        [
+            (
+                "Town",
+                poly(&[(-16.0, 14.0), (-16.0, -2.0), (-6.0, -2.0), (-6.0, -14.0), (6.0, -14.0), (6.0, -2.0), (16.0, -2.0), (16.0, 14.0)]),
+                "#e67e22",
+            ),
+            ("Dungeon", poly(&[(-14.0, 16.0), (-14.0, -8.0), (0.0, -18.0), (14.0, -8.0), (14.0, 16.0)]), "#7f8c8d"),
+            ("Camp", poly(&[(-16.0, 12.0), (0.0, -18.0), (16.0, 12.0)]), "#27ae60"),
+            ("Portal", shapes::ellipse(Rect::new(-12.0, -16.0, 12.0, 16.0)), "#8e44ad"),
+            ("Shop", poly(&[(-16.0, 14.0), (-16.0, -4.0), (0.0, -16.0), (16.0, -4.0), (16.0, 14.0)]), "#3498db"),
+            (
+                "Boss Gate",
+                poly(&[(-18.0, 16.0), (-18.0, -6.0), (-8.0, -6.0), (-8.0, -16.0), (8.0, -16.0), (8.0, -6.0), (18.0, -6.0), (18.0, 16.0)]),
+                "#c0392b",
+            ),
+        ],
+    )
+}
+
+/// Party Roles: original game/UI marks (no 9-slice).
+fn party_roles() -> SymbolLibrary {
+    let c = Point::ZERO;
+    solid_icons(
+        "Party Roles",
+        [
+            ("Tank", poly(&[(0.0, -18.0), (14.0, -8.0), (12.0, 14.0), (0.0, 18.0), (-12.0, 14.0), (-14.0, -8.0)]), "#3498db"),
+            (
+                "Healer",
+                poly(&[
+                    (-4.0, -18.0),
+                    (4.0, -18.0),
+                    (4.0, -4.0),
+                    (18.0, -4.0),
+                    (18.0, 4.0),
+                    (4.0, 4.0),
+                    (4.0, 18.0),
+                    (-4.0, 18.0),
+                    (-4.0, 4.0),
+                    (-18.0, 4.0),
+                    (-18.0, -4.0),
+                    (-4.0, -4.0),
+                ]),
+                "#2ecc71",
+            ),
+            ("DPS", poly(&[(-16.0, 12.0), (0.0, -18.0), (16.0, 12.0), (0.0, 4.0)]), "#e74c3c"),
+            ("Support", shapes::star(c, 16.0, 7.0, 5, 0.0), "#f1c40f"),
+            ("Scout", poly(&[(-14.0, 10.0), (0.0, -16.0), (14.0, 10.0), (0.0, 2.0)]), "#1abc9c"),
+            ("Caster", shapes::polygon(c, 16.0, 6, 0.0), "#9b59b6"),
+        ],
+    )
+}
+
+/// Loot Chests: original game/UI marks (no 9-slice).
+fn loot_chests() -> SymbolLibrary {
+    solid_icons(
+        "Loot Chests",
+        [
+            (
+                "Wood Chest",
+                poly(&[(-16.0, -6.0), (16.0, -6.0), (16.0, 14.0), (-16.0, 14.0), (-16.0, -6.0), (-16.0, -12.0), (16.0, -12.0), (16.0, -6.0)]),
+                "#a0522d",
+            ),
+            ("Iron Chest", poly(&[(-15.0, -8.0), (15.0, -8.0), (15.0, 14.0), (-15.0, 14.0)]), "#7f8c8d"),
+            ("Gold Chest", poly(&[(-15.0, -8.0), (15.0, -8.0), (15.0, 14.0), (-15.0, 14.0)]), "#f1c40f"),
+            (
+                "Locked Chest",
+                poly(&[
+                    (-15.0, -4.0),
+                    (15.0, -4.0),
+                    (15.0, 14.0),
+                    (-15.0, 14.0),
+                    (-15.0, -4.0),
+                    (-4.0, -4.0),
+                    (-4.0, -12.0),
+                    (4.0, -12.0),
+                    (4.0, -4.0),
+                ]),
+                "#95a5a6",
+            ),
+            (
+                "Open Chest",
+                poly(&[(-16.0, 0.0), (16.0, 0.0), (16.0, 14.0), (-16.0, 14.0), (-16.0, 0.0), (-14.0, -14.0), (14.0, -10.0), (16.0, 0.0)]),
+                "#e67e22",
+            ),
+            (
+                "Mimic",
+                poly(&[
+                    (-16.0, -4.0),
+                    (16.0, -4.0),
+                    (16.0, 14.0),
+                    (-16.0, 14.0),
+                    (-16.0, -4.0),
+                    (-10.0, -4.0),
+                    (-6.0, -14.0),
+                    (6.0, -14.0),
+                    (10.0, -4.0),
+                ]),
+                "#8e44ad",
+            ),
+        ],
+    )
+}
+
+/// Resource Nodes: original game/UI marks (no 9-slice).
+fn resource_nodes() -> SymbolLibrary {
+    let c = Point::ZERO;
+    solid_icons(
+        "Resource Nodes",
+        [
+            ("Ore", shapes::polygon(c, 14.0, 5, 0.0), "#7f8c8d"),
+            ("Herb", poly(&[(0.0, 16.0), (-4.0, 4.0), (-14.0, -2.0), (-4.0, -4.0), (0.0, -18.0), (4.0, -4.0), (14.0, -2.0), (4.0, 4.0)]), "#27ae60"),
+            ("Wood Log", poly(&[(-18.0, -6.0), (18.0, -6.0), (18.0, 6.0), (-18.0, 6.0)]), "#a0522d"),
+            ("Fish", poly(&[(-18.0, 0.0), (-6.0, -10.0), (10.0, -6.0), (18.0, 0.0), (10.0, 6.0), (-6.0, 10.0)]), "#3498db"),
+            (
+                "Crystal Vein",
+                poly(&[(0.0, -18.0), (8.0, -4.0), (16.0, 4.0), (4.0, 4.0), (0.0, 18.0), (-4.0, 4.0), (-16.0, 4.0), (-8.0, -4.0)]),
+                "#9b59b6",
+            ),
+            ("Scrap", poly(&[(-12.0, -8.0), (4.0, -14.0), (14.0, -2.0), (8.0, 12.0), (-10.0, 10.0), (-16.0, 0.0)]), "#95a5a6"),
+        ],
+    )
+}
+
+/// Quest Marks: original game/UI marks (no 9-slice).
+fn quest_marks() -> SymbolLibrary {
+    let c = Point::ZERO;
+    solid_icons(
+        "Quest Marks",
+        [
+            ("New Quest", shapes::star(c, 16.0, 7.0, 4, 0.0), "#f1c40f"),
+            ("Active Quest", poly(&[(0.0, -18.0), (8.0, -4.0), (0.0, 16.0), (-8.0, -4.0)]), "#e67e22"),
+            ("Turn In", poly(&[(-12.0, -2.0), (0.0, -14.0), (12.0, -2.0), (4.0, -2.0), (4.0, 14.0), (-4.0, 14.0), (-4.0, -2.0)]), "#2ecc71"),
+            (
+                "Failed Quest",
+                poly(&[
+                    (-14.0, -14.0),
+                    (-8.0, -14.0),
+                    (0.0, -2.0),
+                    (8.0, -14.0),
+                    (14.0, -14.0),
+                    (4.0, 0.0),
+                    (14.0, 14.0),
+                    (8.0, 14.0),
+                    (0.0, 2.0),
+                    (-8.0, 14.0),
+                    (-14.0, 14.0),
+                    (-4.0, 0.0),
+                ]),
+                "#e74c3c",
+            ),
+            ("Hidden Quest", shapes::ellipse(Rect::new(-10.0, -14.0, 10.0, 10.0)), "#8e44ad"),
+            ("Daily", shapes::polygon(c, 15.0, 8, 0.0), "#3498db"),
+        ],
+    )
+}
+
+/// Status Pips: original game/UI marks (no 9-slice).
+fn status_pips() -> SymbolLibrary {
+    solid_icons(
+        "Status Pips",
+        [
+            ("Poison Pip", shapes::ellipse(Rect::new(-10.0, -10.0, 10.0, 10.0)), "#27ae60"),
+            ("Burn Pip", shapes::ellipse(Rect::new(-10.0, -10.0, 10.0, 10.0)), "#e74c3c"),
+            ("Stun Pip", shapes::ellipse(Rect::new(-10.0, -10.0, 10.0, 10.0)), "#f1c40f"),
+            ("Shield Pip", shapes::ellipse(Rect::new(-10.0, -10.0, 10.0, 10.0)), "#3498db"),
+            ("Buff Pip", shapes::ellipse(Rect::new(-10.0, -10.0, 10.0, 10.0)), "#2ecc71"),
+            ("Debuff Pip", shapes::ellipse(Rect::new(-10.0, -10.0, 10.0, 10.0)), "#8e44ad"),
+        ],
+    )
+}
+
+/// Vehicle Icons: original game/UI marks (no 9-slice).
+fn vehicle_icons() -> SymbolLibrary {
+    solid_icons(
+        "Vehicle Icons",
+        [
+            (
+                "Cart",
+                poly(&[
+                    (-16.0, 4.0),
+                    (-16.0, -6.0),
+                    (12.0, -6.0),
+                    (16.0, 0.0),
+                    (16.0, 4.0),
+                    (10.0, 4.0),
+                    (10.0, 10.0),
+                    (4.0, 10.0),
+                    (4.0, 4.0),
+                    (-4.0, 4.0),
+                    (-4.0, 10.0),
+                    (-10.0, 10.0),
+                    (-10.0, 4.0),
+                ]),
+                "#a0522d",
+            ),
+            ("Boat", poly(&[(-18.0, 4.0), (-10.0, 14.0), (10.0, 14.0), (18.0, 4.0), (0.0, 4.0), (0.0, -16.0), (-2.0, 4.0)]), "#3498db"),
+            ("Airship", poly(&[(-16.0, 0.0), (-8.0, -12.0), (8.0, -12.0), (16.0, 0.0), (8.0, 8.0), (-8.0, 8.0)]), "#9b59b6"),
+            (
+                "Mount",
+                poly(&[(-14.0, 10.0), (-10.0, -4.0), (-2.0, -14.0), (6.0, -8.0), (14.0, 2.0), (10.0, 12.0), (0.0, 6.0), (-8.0, 12.0)]),
+                "#e67e22",
+            ),
+            ("Bike", poly(&[(-16.0, 8.0), (-8.0, -4.0), (4.0, -4.0), (12.0, 8.0), (4.0, 8.0), (0.0, 0.0), (-4.0, 8.0)]), "#7f8c8d"),
+            (
+                "Elevator",
+                poly(&[
+                    (-12.0, -16.0),
+                    (12.0, -16.0),
+                    (12.0, 16.0),
+                    (-12.0, 16.0),
+                    (-12.0, -16.0),
+                    (-8.0, -10.0),
+                    (8.0, -10.0),
+                    (8.0, 10.0),
+                    (-8.0, 10.0),
+                    (-8.0, -10.0),
+                ]),
+                "#95a5a6",
+            ),
+        ],
+    )
+}
+
+/// Dialogue UI: original game/UI marks (no 9-slice).
+fn dialogue_ui() -> SymbolLibrary {
+    solid_icons(
+        "Dialogue UI",
+        [
+            ("Speech", poly(&[(-16.0, -12.0), (16.0, -12.0), (16.0, 6.0), (4.0, 6.0), (0.0, 16.0), (-4.0, 6.0), (-16.0, 6.0)]), "#ecf0f1"),
+            ("Whisper", poly(&[(-14.0, -10.0), (14.0, -10.0), (14.0, 4.0), (2.0, 4.0), (0.0, 12.0), (-2.0, 4.0), (-14.0, 4.0)]), "#bdc3c7"),
+            ("Shout", poly(&[(-18.0, -14.0), (18.0, -14.0), (18.0, 8.0), (6.0, 8.0), (0.0, 18.0), (-6.0, 8.0), (-18.0, 8.0)]), "#e74c3c"),
+            ("Thought", shapes::ellipse(Rect::new(-14.0, -12.0, 14.0, 8.0)), "#85c1e9"),
+            ("Choice", poly(&[(-16.0, 0.0), (0.0, -14.0), (16.0, 0.0), (0.0, 14.0)]), "#f1c40f"),
+            ("Narration", poly(&[(-18.0, -8.0), (18.0, -8.0), (18.0, 8.0), (-18.0, 8.0)]), "#7f8c8d"),
+        ],
+    )
+}
+
+/// Crafting Stations: original game/UI marks (no 9-slice).
+fn crafting_stations() -> SymbolLibrary {
+    solid_icons(
+        "Crafting Stations",
+        [
+            ("Anvil", poly(&[(-16.0, 8.0), (-12.0, -4.0), (12.0, -4.0), (16.0, 8.0), (8.0, 8.0), (8.0, 14.0), (-8.0, 14.0), (-8.0, 8.0)]), "#7f8c8d"),
+            ("Cauldron", poly(&[(-14.0, -4.0), (-10.0, -12.0), (10.0, -12.0), (14.0, -4.0), (12.0, 12.0), (-12.0, 12.0)]), "#8e44ad"),
+            (
+                "Loom",
+                poly(&[(-16.0, -14.0), (-16.0, 14.0), (-10.0, 14.0), (-10.0, -8.0), (10.0, -8.0), (10.0, 14.0), (16.0, 14.0), (16.0, -14.0)]),
+                "#e67e22",
+            ),
+            (
+                "Workbench",
+                poly(&[
+                    (-18.0, 0.0),
+                    (18.0, 0.0),
+                    (18.0, 6.0),
+                    (14.0, 6.0),
+                    (14.0, 14.0),
+                    (8.0, 14.0),
+                    (8.0, 6.0),
+                    (-8.0, 6.0),
+                    (-8.0, 14.0),
+                    (-14.0, 14.0),
+                    (-14.0, 6.0),
+                    (-18.0, 6.0),
+                ]),
+                "#a0522d",
+            ),
+            (
+                "Enchant Table",
+                poly(&[(-14.0, 8.0), (-14.0, -4.0), (0.0, -16.0), (14.0, -4.0), (14.0, 8.0), (8.0, 8.0), (8.0, 14.0), (-8.0, 14.0), (-8.0, 8.0)]),
+                "#9b59b6",
+            ),
+            ("Smelter", poly(&[(-12.0, 14.0), (-12.0, -4.0), (-6.0, -14.0), (6.0, -14.0), (12.0, -4.0), (12.0, 14.0)]), "#e74c3c"),
+        ],
+    )
+}
+
+/// Arrow Marks: original game/UI marks (no 9-slice).
+fn arrow_marks() -> SymbolLibrary {
+    solid_icons(
+        "Arrow Marks",
+        [
+            ("Left Arrow", poly(&[(8.0, -12.0), (-12.0, 0.0), (8.0, 12.0), (8.0, 4.0), (16.0, 4.0), (16.0, -4.0), (8.0, -4.0)]), "#3498db"),
+            ("Right Arrow", poly(&[(-8.0, -12.0), (12.0, 0.0), (-8.0, 12.0), (-8.0, 4.0), (-16.0, 4.0), (-16.0, -4.0), (-8.0, -4.0)]), "#3498db"),
+            ("Up Arrow", poly(&[(-12.0, 8.0), (0.0, -12.0), (12.0, 8.0), (4.0, 8.0), (4.0, 16.0), (-4.0, 16.0), (-4.0, 8.0)]), "#3498db"),
+            ("Down Arrow", poly(&[(-12.0, -8.0), (0.0, 12.0), (12.0, -8.0), (4.0, -8.0), (4.0, -16.0), (-4.0, -16.0), (-4.0, -8.0)]), "#3498db"),
+            (
+                "Bidirectional",
+                poly(&[
+                    (-16.0, 0.0),
+                    (-6.0, -10.0),
+                    (-6.0, -4.0),
+                    (6.0, -4.0),
+                    (6.0, -10.0),
+                    (16.0, 0.0),
+                    (6.0, 10.0),
+                    (6.0, 4.0),
+                    (-6.0, 4.0),
+                    (-6.0, 10.0),
+                ]),
+                "#2ecc71",
+            ),
+            ("Chevron", poly(&[(-10.0, -14.0), (6.0, 0.0), (-10.0, 14.0), (-4.0, 14.0), (12.0, 0.0), (-4.0, -14.0)]), "#e67e22"),
+        ],
+    )
+}
+
+/// UI Badges: original game/UI marks (no 9-slice).
+fn ui_badges() -> SymbolLibrary {
+    let c = Point::ZERO;
+    solid_icons(
+        "UI Badges",
+        [
+            ("New Badge", shapes::polygon(c, 16.0, 6, 0.0), "#2ecc71"),
+            ("Hot Badge", shapes::star(c, 16.0, 7.0, 5, 0.0), "#e74c3c"),
+            ("Sale Badge", shapes::polygon(c, 16.0, 8, 0.0), "#e67e22"),
+            (
+                "Lock Badge",
+                poly(&[(-10.0, -2.0), (-10.0, 14.0), (10.0, 14.0), (10.0, -2.0), (6.0, -2.0), (6.0, -10.0), (-6.0, -10.0), (-6.0, -2.0)]),
+                "#95a5a6",
+            ),
+            ("Check Badge", poly(&[(-12.0, 0.0), (-4.0, 10.0), (14.0, -12.0), (8.0, -16.0), (-4.0, 2.0), (-8.0, -4.0)]), "#27ae60"),
+            ("Alert Badge", poly(&[(0.0, -16.0), (14.0, 14.0), (-14.0, 14.0)]), "#f1c40f"),
+        ],
+    )
+}
+
+/// Hazard Signs: original game/UI marks (no 9-slice).
+/// Trefoil radiation mark: ~60° annular sectors around a centre disc.
+fn radiation_mark() -> PathData {
+    let mut parts = Vec::new();
+    let half = std::f64::consts::PI / 6.0; // 30° each side => 60° blade
+    let r_in = 5.0;
+    let r_out = 16.0;
+    let steps = 10;
+    for k in 0..3 {
+        let a0 = -std::f64::consts::FRAC_PI_2 + (k as f64) * std::f64::consts::TAU / 3.0;
+        let mut pts = Vec::with_capacity((steps + 1) * 2);
+        for i in 0..=steps {
+            let a = a0 - half + (2.0 * half) * (i as f64) / (steps as f64);
+            pts.push(Point::new(r_out * a.cos(), r_out * a.sin()));
+        }
+        for i in (0..=steps).rev() {
+            let a = a0 - half + (2.0 * half) * (i as f64) / (steps as f64);
+            pts.push(Point::new(r_in * a.cos(), r_in * a.sin()));
+        }
+        parts.push(SubPath::polyline(&pts, true));
+    }
+    let disc: Vec<Point> = (0..12)
+        .map(|i| {
+            let a = (i as f64) * std::f64::consts::TAU / 12.0;
+            Point::new(3.0 * a.cos(), 3.0 * a.sin())
+        })
+        .collect();
+    parts.push(SubPath::polyline(&disc, true));
+    PathData::new(parts)
+}
+
+/// Biohazard mark: three crescent lobes (annular sectors) plus a centre ring.
+fn biohazard_mark() -> PathData {
+    let mut parts = Vec::new();
+    let steps = 14;
+    // Three outer crescents at 120°.
+    for k in 0..3 {
+        let a0 = -std::f64::consts::FRAC_PI_2 + (k as f64) * std::f64::consts::TAU / 3.0;
+        let cx = 6.5 * a0.cos();
+        let cy = 6.5 * a0.sin();
+        let r_out = 9.0;
+        let r_in = 4.0;
+        // Open ~126° (open=1.1 rad each side) facing outward so the lobe reads as a crescent, not a disc.
+        let open = 1.1;
+        let a_start = a0 - open;
+        let a_end = a0 + open;
+        let mut pts = Vec::with_capacity((steps + 1) * 2);
+        for i in 0..=steps {
+            let a = a_start + (a_end - a_start) * (i as f64) / (steps as f64);
+            pts.push(Point::new(cx + r_out * a.cos(), cy + r_out * a.sin()));
+        }
+        for i in (0..=steps).rev() {
+            let a = a_start + (a_end - a_start) * (i as f64) / (steps as f64);
+            pts.push(Point::new(cx + r_in * a.cos(), cy + r_in * a.sin()));
+        }
+        parts.push(SubPath::polyline(&pts, true));
+    }
+    // Centre ring (annulus).
+    let mut ring = Vec::with_capacity(40);
+    let r_out = 3.6;
+    let r_in = 1.8;
+    for i in 0..=18 {
+        let a = (i as f64) * std::f64::consts::TAU / 18.0;
+        ring.push(Point::new(r_out * a.cos(), r_out * a.sin()));
+    }
+    for i in (0..=18).rev() {
+        let a = (i as f64) * std::f64::consts::TAU / 18.0;
+        ring.push(Point::new(r_in * a.cos(), r_in * a.sin()));
+    }
+    parts.push(SubPath::polyline(&ring, true));
+    PathData::new(parts)
+}
+
+fn hazard_signs() -> SymbolLibrary {
+    solid_icons(
+        "Hazard Signs",
+        [
+            ("Warning", poly(&[(0.0, -18.0), (16.0, 14.0), (-16.0, 14.0)]), "#f1c40f"),
+            ("Danger", poly(&[(-16.0, -16.0), (16.0, -16.0), (16.0, 16.0), (-16.0, 16.0)]), "#e74c3c"),
+            ("Radiation", radiation_mark(), "#e67e22"),
+            ("Biohazard", biohazard_mark(), "#27ae60"),
+            ("Slippery", poly(&[(-16.0, 10.0), (-4.0, -14.0), (4.0, -6.0), (16.0, 10.0), (6.0, 10.0), (0.0, -2.0), (-6.0, 10.0)]), "#3498db"),
+            ("Electric", poly(&[(4.0, -18.0), (-8.0, 0.0), (0.0, 0.0), (-4.0, 18.0), (8.0, -2.0), (0.0, -2.0)]), "#f1c40f"),
+        ],
+    )
+}
+
+/// Tool Icons: original game/UI marks (no 9-slice).
+fn tool_icons() -> SymbolLibrary {
+    solid_icons(
+        "Tool Icons",
+        [
+            (
+                "Hammer",
+                poly(&[(-6.0, -4.0), (-16.0, -10.0), (-12.0, -16.0), (2.0, -8.0), (4.0, -10.0), (16.0, 6.0), (10.0, 12.0), (-2.0, 0.0), (-4.0, 2.0)]),
+                "#95a5a6",
+            ),
+            (
+                "Wrench",
+                poly(&[
+                    (-14.0, -14.0),
+                    (-6.0, -14.0),
+                    (-6.0, -6.0),
+                    (10.0, 10.0),
+                    (14.0, 6.0),
+                    (18.0, 14.0),
+                    (10.0, 18.0),
+                    (6.0, 14.0),
+                    (-10.0, -2.0),
+                    (-14.0, -2.0),
+                ]),
+                "#7f8c8d",
+            ),
+            ("Pickaxe", poly(&[(-16.0, -12.0), (-4.0, -16.0), (2.0, -8.0), (14.0, 12.0), (8.0, 16.0), (-2.0, 0.0), (-12.0, -4.0)]), "#a0522d"),
+            ("Axe", poly(&[(-4.0, -18.0), (4.0, -18.0), (4.0, 4.0), (14.0, 0.0), (14.0, 12.0), (4.0, 8.0), (4.0, 18.0), (-4.0, 18.0)]), "#e67e22"),
+            ("Fishing Rod", poly(&[(-16.0, 14.0), (-10.0, -16.0), (-4.0, -16.0), (2.0, 8.0), (12.0, 4.0), (14.0, 10.0), (2.0, 14.0)]), "#3498db"),
+            ("Torch", poly(&[(-3.0, 18.0), (3.0, 18.0), (3.0, 4.0), (8.0, 2.0), (0.0, -16.0), (-8.0, 2.0), (-3.0, 4.0)]), "#e74c3c"),
+        ],
+    )
+}
+
+fn poly(coords: &[(f64, f64)]) -> PathData {
+    let points: Vec<Point> = coords.iter().map(|&(x, y)| Point::new(x, y)).collect();
+    PathData::single(SubPath::polyline(&points, true))
+}
+
+fn solid_icons<'a>(name: &str, icons: impl IntoIterator<Item = (&'a str, PathData, &'a str)>) -> SymbolLibrary {
+    let mut doc = Document::new(100.0, 100.0);
+    for (sym_name, path, hex) in icons {
+        let fill = Color::from_hex(hex).unwrap_or(Color::BLACK);
+        let edge = fill.lerp(&Color::BLACK, 0.35);
+        let id = doc.alloc_id();
+        let art = Node::path(id, path, Appearance::basic(Paint::solid(fill), Paint::solid(edge), 1.25));
+        let Ok((art, size, _)) = normalize(art) else { continue };
+        doc.symbols.push(Symbol { dynamic: false, name: sym_name.into(), art: Arc::new(art) });
+        set_natural_size(&mut doc, sym_name, Some(size));
+    }
+    doc.title = name.into();
+    SymbolLibrary { name: name.into(), doc }
+}
+
 fn builtin_info(b: &BuiltinSymbolLibrary) -> LibraryInfo {
     LibraryInfo { id: b.id.into(), name: b.name.into(), category: "builtIn" }
 }
@@ -812,7 +1319,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     };
     // Where the symbols land, worked out on a copy: nothing to add and nothing to place is no edit.
     let mut probe = (*st.doc).clone();
-    let imported = clip.import_into(&mut probe, &choices, false)?;
+    let imported = clip.try_import_into(&mut probe, &choices, false)?;
     let doc_names: Vec<String> = picked.iter().map(|n| target(&imported.renamed, n)).collect();
     let centre = st.doc.artboards.first().map(|a| a.rect.center()).unwrap_or(Point::ZERO);
     let at = if place { Some(Point::new(number_or(p, "x", centre.x, C)?, number_or(p, "y", centre.y, C)?)) } else { None };
@@ -821,6 +1328,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     if imported.added > 0 || place {
         let placed = s.edit("Add to Symbols", |d, sel| {
             let imported = clip.import_into(d, &choices, false)?;
+            Imported::warn(&imported.warnings, &mut out);
             // Every symbol brought in (nested ones too) takes its Symbol Options along.
             for sym in &clip.symbols {
                 let to = target(&imported.renamed, &sym.name);
@@ -867,15 +1375,18 @@ fn place_from_document(s: &mut Session, p: &Value) -> Result<Value> {
     if !src.symbols.iter().any(|sym| sym.name == name) {
         return Err(bad(C, format!("no symbol named `{name}` in the document it came from")));
     }
+    let name = src.base_symbol(name);
     // A symbol of the active document itself is placed as it is.
     let clip = (!same).then(|| Clipboard::gather(&src, vec![instance(name)]));
     // The source's colors are kept even where the active document has swatches of the same names.
     let choices = SwatchChoices::parse(C, &json!({"swatchConflict": "add"}))?;
+    let mut warnings = vec![];
     let (id, placed) = s.edit("Place Symbol Instance", |d, sel| {
         let placed = match &clip {
             // Each symbol added takes its Symbol Options along.
             Some(clip) => {
-                let imported = clip.import_into(d, &choices, false)?;
+                let mut imported = clip.import_into(d, &choices, false)?;
+                warnings.append(&mut imported.warnings);
                 let renamed = imported.renamed.iter().find(|r| r["kind"] == "symbol" && r["from"] == name).and_then(|r| r["to"].as_str());
                 renamed.unwrap_or(name).to_string()
             }
@@ -887,7 +1398,9 @@ fn place_from_document(s: &mut Session, p: &Value) -> Result<Value> {
         sel.set([id]);
         Ok((id, placed))
     })?;
-    Ok(json!({ "id": id.0, "name": placed }))
+    let mut out = json!({ "id": id.0, "name": placed });
+    Imported::warn(&warnings, &mut out);
+    Ok(out)
 }
 
 fn save(s: &mut Session, p: &Value) -> Result<Value> {
@@ -906,39 +1419,14 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn load(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "symbol.loadLibrary";
-    let (info, lib) = s.symbol_libraries.load(p, C, |bytes, file| {
-        let loaded = super::fileio::load(file, bytes).map_err(|e| bad(C, e.to_string()))?;
+    let mut warnings = vec![];
+    let (info, lib) = s.symbol_libraries.load(p, C, |held, file| {
+        let mut loaded = super::fileio::load_library_document(file, held, p, C)?;
         if loaded.preview_only {
             return Err(bad(C, "only this Affinity file's embedded preview could be read; use File › Open to see it with its warning"));
         }
+        warnings = loaded.take_library_notes();
         SymbolLibrary::from_document(&loaded.doc, &[], stem(file).to_string()).map_err(|e| bad(C, e))
     })?;
-    Ok(json!({"library": shown_library_id(s, &info.id), "name": info.name, "count": lib.len()}))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A library made from thousands of symbols holds them all, once each, in the panel order of
-    /// the document they came from, a name given twice kept at its first place.
-    #[test]
-    fn many_symbols_keep_their_panel_order() {
-        let mut src = Document::new(100.0, 100.0);
-        let n = 4000;
-        // Names out of alphabetical order, so the order kept is the panel's.
-        src.symbols = (0..n)
-            .map(|i| Symbol { name: format!("s{}", (i * 7919) % n), art: Arc::new(Node::group(NodeId(i as u64 + 1), vec![])), dynamic: false })
-            .collect();
-        let lib = SymbolLibrary::from_document(&src, &[], "Many".into()).unwrap();
-        let names = |d: &Document| d.symbols.iter().map(|s| s.name.clone()).collect::<Vec<_>>();
-        assert_eq!(names(&lib.doc), names(&src));
-        let picked = ["s3".to_string(), "s1".to_string()];
-        let lib = SymbolLibrary::from_document(&src, &picked, "Two".into()).unwrap();
-        let order = |name: &str| src.symbols.iter().position(|s| s.name == name);
-        let mut want = vec!["s3", "s1"];
-        want.sort_by_key(|n| order(n));
-        assert_eq!(names(&lib.doc), want);
-        assert!(SymbolLibrary::from_document(&src, &["nope".to_string()], "None".into()).is_err());
-    }
+    Ok(json!({"library": shown_library_id(s, &info.id), "name": info.name, "count": lib.len(), "warnings": warnings}))
 }

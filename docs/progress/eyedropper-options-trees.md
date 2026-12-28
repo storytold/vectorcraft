@@ -1,0 +1,1 @@
+Eyedropper Options gives the Picks Up and Applies trees the full dialog width. Appearance starts collapsed in both trees. Open either tree or its Fill and Stroke groups independently. The arrow opens the group, and the checkbox still controls its settings.

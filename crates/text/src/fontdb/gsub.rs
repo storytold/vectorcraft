@@ -94,6 +94,8 @@ pub(super) struct GsubIndex {
     /// The first feature, listed ones first, that gives each glyph: by a single, multiple,
     /// alternate or ligature substitution, and the glyph it replaces (not known for a ligature).
     reached: HashMap<u32, (Tag, Option<u32>)>,
+    /// The features [`FontFace::text_features`] gives.
+    in_text: Vec<Tag>,
     /// The face's glyph categories ([`FontFace::glyph_categories`]), read the first time they are
     /// asked for.
     categories: std::sync::OnceLock<Vec<GlyphCategory>>,
@@ -209,10 +211,65 @@ fn read_categories(face: &FontFace) -> Vec<GlyphCategory> {
     }
     let all = lookups.lookups();
     let mut reads = MAX_SUBTABLE_READS;
+    let mut contextual_fractions = std::collections::BTreeSet::new();
+    let mut context_reads = 3072;
+    let mut ligature_reads = 4096;
+    if let Some(index) = kinds.iter().position(|kind| *kind == GlyphCategoryKind::Fractions) {
+        for &lookup in &wanted[index] {
+            let Ok(SubstitutionSubtables::ChainContextual(subtables)) = all.get(usize::from(lookup)).and_then(|value| value.subtables()) else {
+                continue;
+            };
+            for subtable in subtables.iter().take(context_reads).inspect(|_| context_reads -= 1).flatten() {
+                let skrifa::raw::tables::layout::ChainedSequenceContext::Format3(context) = subtable else { continue };
+                let input = context.input_coverages();
+                if !(2..=32).contains(&input.len()) {
+                    continue;
+                }
+                let Some(sequence) = input
+                    .iter()
+                    .map(|coverage| {
+                        let coverage = coverage.ok()?;
+                        let mut glyphs = coverage.iter();
+                        let glyph = glyphs.next()?;
+                        glyphs.next().is_none().then_some(glyph)
+                    })
+                    .collect::<Option<Vec<_>>>()
+                else {
+                    continue;
+                };
+                for record in context.seq_lookup_records().iter().take(1).filter(|record| record.sequence_index() == 0) {
+                    let Ok(SubstitutionSubtables::Ligature(tables)) =
+                        all.get(usize::from(record.lookup_list_index())).and_then(|value| value.subtables())
+                    else {
+                        continue;
+                    };
+                    let count = MAX_SUBTABLES.min(ligature_reads);
+                    'tables: for table in tables.iter().take(count).inspect(|_| ligature_reads -= 1).flatten() {
+                        let Ok(coverage) = table.coverage() else { continue };
+                        let Some(index) = coverage.get(sequence[0]) else { continue };
+                        let Ok(set) = table.ligature_sets().get(usize::from(index)) else { continue };
+                        for glyph in set.ligatures().iter().take(1024).flatten() {
+                            let components = glyph.component_glyph_ids();
+                            if !components.is_empty()
+                                && let Some(prefix) = sequence.get(1..=components.len())
+                                && components.iter().map(|id| id.get()).eq(prefix.iter().copied())
+                            {
+                                let id = u32::from(glyph.ligature_glyph().to_u16());
+                                if id != 0 && id < glyphs && contextual_fractions.len() < MAX_ENTRIES {
+                                    contextual_fractions.insert(id);
+                                }
+                                break 'tables;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     // What each lookup gives, read once when several kinds share it.
     let mut read: HashMap<u16, Vec<u32>> = HashMap::new();
     // The glyphs all the lookups read together may give: at most `MAX_ENTRIES`.
-    let mut left = MAX_ENTRIES;
+    let mut left = MAX_ENTRIES - contextual_fractions.len();
     let mut outputs = |lookup: u16, reads: &mut usize| -> Vec<u32> {
         if let Some(out) = read.get(&lookup) {
             return out.clone();
@@ -279,6 +336,9 @@ fn read_categories(face: &FontFace) -> Vec<GlyphCategory> {
     let mut categories = vec![];
     for (kind, lookups) in kinds.into_iter().zip(wanted) {
         let mut found: Vec<u32> = vec![];
+        if kind == GlyphCategoryKind::Fractions {
+            found.extend(contextual_fractions.iter().copied());
+        }
         for lookup in lookups {
             let room = MAX_ENTRIES.saturating_sub(found.len());
             found.extend(outputs(lookup, &mut reads).into_iter().filter(|g| *g != 0 && *g < glyphs).take(room));
@@ -374,6 +434,56 @@ fn has_feature(features: &skrifa::raw::tables::layout::FeatureList<'_>, tag: [u8
         .any(|r| r.feature(features.offset_data()).is_ok_and(|f| !f.lookup_list_indices().is_empty()))
 }
 
+/// The features of [`FontFace::text_features`], from the feature list `features` and the lookups
+/// `all` of a `GSUB` table. Only the kind of each lookup is read, of at most [`MAX_FEATURES`]
+/// feature records, [`MAX_FEATURE_LOOKUPS`] lookups in each and [`MAX_LOOKUPS`] lookups in all; a
+/// feature found once is not looked at again.
+fn read_text_features<'a>(
+    features: &skrifa::raw::tables::layout::FeatureList<'_>,
+    all: &skrifa::raw::ArrayOfOffsets<'a, skrifa::raw::tables::gsub::SubstitutionLookup<'a>>,
+) -> Vec<Tag> {
+    let mut found: Vec<(u8, u8, Tag)> = vec![];
+    let mut left = MAX_LOOKUPS;
+    for record in features.feature_records().iter().take(MAX_FEATURES) {
+        let tag = record.feature_tag().to_be_bytes();
+        // Where the feature comes in the list, and whether one of its lookups of any kind counts.
+        let (rank, any) = match &tag {
+            b"liga" | b"clig" => ((0, 0, *b"liga"), true),
+            b"dlig" => ((0, 1, tag), true),
+            b"calt" => ((0, 2, tag), true),
+            b"aalt" | b"salt" | b"swsh" | [b's', b's', ..] => match feature_rank(tag) {
+                Some((a, b)) => ((a + 1, b, tag), false),
+                None => continue,
+            },
+            _ => continue,
+        };
+        if found.contains(&rank) {
+            continue;
+        }
+        let Ok(feature) = record.feature(features.offset_data()) else { continue };
+        for i in feature.lookup_list_indices().iter().take(MAX_FEATURE_LOOKUPS) {
+            if left == 0 {
+                break;
+            }
+            left -= 1;
+            let Ok(subtables) = all.get(usize::from(i.get())).and_then(|l| l.subtables()) else { continue };
+            let text_only = matches!(
+                subtables,
+                SubstitutionSubtables::Ligature(_)
+                    | SubstitutionSubtables::Contextual(_)
+                    | SubstitutionSubtables::ChainContextual(_)
+                    | SubstitutionSubtables::Reverse(_)
+            );
+            if any || text_only {
+                found.push(rank);
+                break;
+            }
+        }
+    }
+    found.sort_unstable();
+    found.into_iter().map(|f| f.2).collect()
+}
+
 impl GsubIndex {
     /// Read `face`'s `GSUB` table. Empty when the face has none or it cannot be read; glyph ids past
     /// the face's glyph count are left out; the caps above bound what a damaged table makes it read.
@@ -409,6 +519,7 @@ impl GsubIndex {
         wanted.sort_by_key(|w| (w.0, w.1));
         wanted.dedup_by_key(|w| (w.0, w.1));
         let all = lookups.lookups();
+        index.in_text = read_text_features(&features, &all);
         let mut reads = MAX_SUBTABLE_READS;
         let mut entries = 0_usize;
         for (rank, lookup, tag) in wanted {
@@ -542,11 +653,22 @@ impl FontFace {
     /// substitution (lookup type 1) and the whole set of each alternate substitution (type 3), in
     /// extension lookups (type 7) too, as the shaper reads them. A feature gives the glyph its
     /// first substitution (the first subtable of the lookup whose coverage holds it). Ligatures and
-    /// contextual substitutions are not read, nor is the choice of a variable font's instance of
-    /// `FeatureVariations`. Empty when the face has no `GSUB` table or it cannot be read; glyph ids
-    /// past the face's glyph count are left out.
+    /// contextual substitutions depend on the glyphs around `gid` and are not read
+    /// ([`crate::alternates_in_context`] finds them in a text), nor is the choice of a variable
+    /// font's instance of `FeatureVariations`. Empty when the face has no `GSUB` table or it cannot
+    /// be read; glyph ids past the face's glyph count are left out.
     pub fn substitutions(&self, gid: u32) -> Vec<Substitution> {
         self.gsub_index().by_input.get(&gid).cloned().unwrap_or_default()
+    }
+
+    /// The features a character style can turn on or off whose glyphs can depend on the characters
+    /// around a glyph, so that [`Self::substitutions`] does not give them: `liga` (also for a face
+    /// that has only `clig`, which the style's `liga` turns on too), `dlig` and `calt` when they
+    /// have a lookup of any type, then those of `aalt`, `salt`, `ss01` to `ss20` and `swsh` with a
+    /// ligature or contextual lookup (types 4, 5, 6 and 8). Empty when the face has no `GSUB` table
+    /// or it cannot be read.
+    pub fn text_features(&self) -> &[[u8; 4]] {
+        &self.gsub_index().in_text
     }
 
     /// Do [`Self::substitutions`] of glyph `gid` give a glyph other than `gid` itself? It reads the
@@ -580,9 +702,9 @@ impl FontFace {
             features.push(*tag);
             at = (*from)?;
         }
-        let font = self.skrifa()?;
+        let map = self.character_map()?;
         let presentation = |c: u32| (0xFB50..=0xFDFF).contains(&c) || (0xFE70..=0xFEFF).contains(&c);
-        let mut chars: Vec<u32> = font.charmap().mappings().filter(|(_, g)| g.to_u32() == at).map(|(c, _)| c).collect();
+        let mut chars: Vec<u32> = map.mappings().filter(|(_, g)| g.to_u32() == at).map(|(c, _)| c).collect();
         chars.sort_by_key(|c| (presentation(*c), *c));
         let ch = chars.first().copied().and_then(char::from_u32)?;
         Some(GlyphOrigin { ch, features })

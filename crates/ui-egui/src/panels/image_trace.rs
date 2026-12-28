@@ -19,7 +19,8 @@ use craft::keymap::CommandRef;
 use craft::ui::buttons::{Button, IconButton, SplitButton, SplitMenu, ToggleButton};
 use craft::ui::choice::Checkbox;
 use craft::ui::contract::{
-    Bind, BindMut, Common, Component, Container, ContainerProps, Cx, Entry, Props as _, Role, Scroll, Show as _, ShowContainer as _, Sizing,
+    Bind, BindMut, Common, Component, Container, ContainerProps, Cx, Entry, MemoProps, Props as _, Role, Scroll, Show as _, ShowContainer as _,
+    Sizing,
 };
 use craft::ui::display::{Divider, Shade, Text};
 use craft::ui::form::{Field, SliderField, SliderFieldLayout};
@@ -27,7 +28,8 @@ use craft::ui::layout::BodyLayout;
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::menu::PanelRow;
 use craft::ui::patterns::presets::{
-    NameCheck, NamedPresetEvent, NamedPresetRow, NamedPresetStyle, PickerField, PresetError, PresetPicker, PresetRow, PresetSource, PresetState,
+    NameCheck, NamedPresetEvent, NamedPresetRow, NamedPresetStyle, PickerField, PresetError, PresetEvent, PresetFns, PresetPicker, PresetRow,
+    PresetSource, PresetState,
 };
 use craft::ui::pickers::Select;
 use craft::ui::runtime::commands::{CommandState, CommandStates};
@@ -36,6 +38,7 @@ use craft::ui::sections::Section;
 use craft::ui::style::{ComponentStyle, StyleCx};
 use egui::Ui;
 use serde_json::{Value, json};
+use vectorcraft_doc::cmyk::TooLarge;
 use vectorcraft_doc::{Node, NodeId, NodeKind, TraceView};
 use vectorcraft_engine::cmd::TracePresetChange;
 
@@ -43,7 +46,9 @@ use super::first_node;
 use crate::VectorcraftApp;
 use crate::chrome::rank;
 use crate::edits::{self, EditPath};
+use crate::preset_keys::PresetKeys;
 
+pub(crate) mod enlarge;
 pub(crate) mod rows;
 use rows::{RowsData, RowsHost, RowsOutput, Sampler};
 
@@ -98,34 +103,59 @@ pub(crate) struct TraceUi {
     synced: Value,
     /// The document contents and object `synced` came from.
     object: Option<ObjectKey>,
+    /// The Image Trace object the settings came from is gone with its document or by Revert. Its AI Enlarge setting is
+    /// still among them until [`sync_with_object`] takes it out.
+    object_gone: bool,
     /// Preview was off at the panel's last frame.
     preview_off: bool,
     /// The settings that wait for objects no longer selected, by document contents and object: the preset,
     /// the parameters, and the object's stored settings they were changed from.
     drafts: std::collections::HashMap<ObjectKey, (String, Value, Value)>,
+    /// The keys of the presets the Preset row lists.
+    keys: PresetKeys,
 }
 
 /// The Image Trace panel's run-only state: what it shows, and the view settings of its preset picker.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ImageTraceUi {
     pub(crate) shown: TraceUi,
-    pub(crate) picker: PresetState<String>,
+    pub(crate) picker: PresetState<u64>,
 }
 
 impl ImageTraceUi {
     /// Reset to Default: the settings go back to the Default preset's. Preview and Advanced are the
-    /// user's preferences and stay.
+    /// user's preferences and stay, and so do the keys of the presets, which an open name prompt
+    /// holds.
     pub(crate) fn reset(&mut self) {
-        self.shown = TraceUi::default();
+        self.shown = TraceUi { keys: std::mem::take(&mut self.shown.keys), revision: self.shown.revision, ..TraceUi::default() };
     }
 
     /// Release pending settings for drawings that have closed, even when the panel is hidden.
     pub(crate) fn retain_open_drawings(&mut self, open: &[u64]) {
         self.shown.drafts.retain(|(uid, _, _), _| open.contains(uid));
         if self.shown.object.is_some_and(|(uid, _, _)| !open.contains(&uid)) {
-            self.shown.object = None;
-            self.shown.synced = Value::Null;
+            self.shown.forget_object();
         }
+    }
+}
+
+impl TraceUi {
+    /// The object shown is gone: nothing is read from it any more.
+    fn forget_object(&mut self) {
+        self.object_gone |= !self.synced.is_null();
+        self.object = None;
+        self.synced = Value::Null;
+    }
+}
+
+/// A trace that the panel started on the object `node` of the document `doc` is done, and AI Enlarge was set to `on`
+/// elsewhere for it: the panel shows that too when it has a setting of its own for the object.
+pub(crate) fn enlarge_was_set(app: &mut VectorcraftApp, doc: u64, node: NodeId, on: bool) {
+    let st = &mut app.ui.image_trace_panel.shown;
+    if st.object.is_some_and(|(uid, _, id)| (uid, id) == (doc, node))
+        && let Some(own) = st.params.get_mut("enlarge")
+    {
+        *own = json!(on);
     }
 }
 
@@ -133,33 +163,46 @@ impl ImageTraceUi {
 /// whether it is built in (else the user saved it).
 pub(crate) type Preset = (String, Value, Value, bool);
 
-/// The presets as `imageTrace.presets` listed them at a revision of the saved presets, and the rows
-/// and select entries made from them.
-// PLAN: the contract's `revision` field is the key of the memo `app.canvas.trace_presets`; it is not kept twice.
+/// The presets as `imageTrace.presets` listed them at a revision of the saved presets, and the select
+/// entries made from them.
 #[derive(Debug)]
 pub(crate) struct PresetList {
     pub(crate) presets: Vec<Preset>,
-    pub(crate) rows: Vec<PresetRow<String>>,
     pub(crate) entries: Vec<Entry<String>>,
+}
+
+/// What the Preset row lists, and the keys of the saved presets among them, which alone can be renamed or deleted.
+#[derive(MemoProps)]
+struct ListedPresets<'a> {
+    rows: &'a [PresetRow<u64>],
+    saved: &'a [u64],
+}
+
+impl<'a> ListedPresets<'a> {
+    /// The Preset row's presets.
+    fn source(self) -> PresetSource<'a, u64> {
+        let fns = PresetFns::new(|listed: &ListedPresets<'_>, _| listed.rows.to_vec())
+            .can_rename(|listed, key| listed.saved.contains(key))
+            .can_delete(|listed, key| listed.saved.contains(key));
+        PresetSource::new(self, fns)
+    }
 }
 
 impl PresetList {
     fn new(presets: Vec<Preset>) -> Self {
         // A saved preset's name is the user's, shown as it is.
         let label = |p: &Preset| if p.3 { preset_label(&p.0).to_string() } else { p.0.clone() };
-        let rows = presets.iter().map(|p| PresetRow::item(p.0.clone(), label(p), 0)).collect();
         let entries = presets.iter().map(|p| Entry::new(p.0.clone(), label(p))).collect();
-        PresetList { presets, rows, entries }
+        PresetList { presets, entries }
     }
 }
 
-/// Every preset, built-in then saved. `imageTrace.presets` runs once for each revision of the saved
-/// presets ([`vectorcraft_engine::Session::trace_presets_revision`]); the list is kept in
-/// `app.canvas`, which the panel, the Control bar, Properties and Edit → Tracing Presets share.
+/// Every preset, built-in then saved. The panel, Control bar, Properties and Edit → Tracing Presets
+/// share this cache. A language change rebuilds the translated built-in labels.
 pub(crate) fn presets(app: &mut VectorcraftApp) -> Arc<PresetList> {
-    let revision = app.session.trace_presets_revision();
+    let cache_key = (app.session.trace_presets_revision(), crate::i18n::current());
     if let Some((key, list)) = &app.canvas.trace_presets
-        && *key == revision
+        && *key == cache_key
     {
         return list.clone();
     }
@@ -173,7 +216,7 @@ pub(crate) fn presets(app: &mut VectorcraftApp) -> Arc<PresetList> {
         })
         .unwrap_or_default();
     let list = Arc::new(PresetList::new(presets));
-    app.canvas.trace_presets = Some((revision, list.clone()));
+    app.canvas.trace_presets = Some((cache_key, list.clone()));
     list
 }
 
@@ -192,8 +235,8 @@ pub(crate) fn is_trace(n: &Node) -> bool {
         && n.children().is_some_and(|c| c.first().is_some_and(|i| matches!(i.kind, NodeKind::Image(_))))
 }
 
-/// What Trace acts on in the active document, and whether any selected object is an Image Trace
-/// object (wherever it is in the selection).
+/// What Trace acts on in the active document, and whether any outermost selected object is an
+/// Image Trace object.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Target {
     /// Present even with nothing selected, so Revert can retire that document's old drafts.
@@ -204,12 +247,24 @@ pub(crate) struct Target {
     is_trace: bool,
     /// The object is a plain image.
     is_image: bool,
+    /// The pixels of the image it is traced from, wide and high.
+    size: Option<(u32, u32)>,
     /// The object's stored trace settings.
     stored: Option<Value>,
     any_trace: bool,
 }
 
 impl Target {
+    /// Counts belong to the trace result, even when another object has the same settings.
+    /// Traces saved before counts were recorded have no row until traced again.
+    fn counts(&self) -> Option<(u64, u64, u64)> {
+        if !self.is_trace {
+            return None;
+        }
+        let info = self.stored.as_ref()?.get("info")?;
+        Some((info["paths"].as_u64()?, info["anchors"].as_u64()?, info["colors"].as_u64()?))
+    }
+
     fn object_key(&self) -> Option<ObjectKey> {
         let (uid, node) = self.object?;
         let (_, reverts) = self.document?;
@@ -217,9 +272,11 @@ impl Target {
     }
 }
 
-/// Whether any selected object is an Image Trace object.
-fn any_trace_selected(app: &VectorcraftApp) -> bool {
-    app.session.active().is_some_and(|st| st.selection.objects.iter().any(|id| st.doc.node(*id).is_some_and(is_trace)))
+/// Whether the selection holds an Image Trace object that Release and Expand take: one inside another selected object
+/// does not count.
+pub(crate) fn any_trace_selected(app: &VectorcraftApp) -> bool {
+    let roots = vectorcraft_engine::cmd::selected_root_ids(&app.session);
+    app.session.active().is_some_and(|st| roots.iter().any(|id| st.doc.node(*id).is_some_and(is_trace)))
 }
 
 /// The image or Image Trace object `imageTrace.make` takes from the selected roots, else the
@@ -238,6 +295,7 @@ fn find_target(app: &VectorcraftApp) -> Target {
         object: Some((st.uid, n.id)),
         is_trace: is_trace(n),
         is_image: matches!(n.kind, NodeKind::Image(_)),
+        size: source_image(n).map(|image| (image.width, image.height)),
         stored: n.extras().trace.as_deref().cloned(),
         any_trace,
     }
@@ -334,7 +392,7 @@ fn view_pick(ui: &mut Ui, current: TraceView) -> Option<TraceView> {
 /// Show the selected Image Trace objects with `view` (no new trace).
 fn set_view(app: &mut VectorcraftApp, view: TraceView) {
     if let Err(e) = app.run("imageTrace.setView", json!({ "view": view.id() })) {
-        app.ui.status = e;
+        app.status(e);
     }
 }
 
@@ -350,7 +408,9 @@ fn run_reporting(app: &mut VectorcraftApp, id: &str, params: Value) {
 /// View calls it; per the public documentation of the panel, that control is pressed and held to
 /// view the source image
 /// (<https://web.archive.org/web/20250831090623/https://helpx.adobe.com/illustrator/using/image-trace.html>).
-fn hold_source(app: &mut VectorcraftApp, down: bool) {
+/// `ctx` is the pass of the window the panel is drawn in, the main window or the panel's floating
+/// window: the canvas ends the hold when that window's primary button is up.
+fn hold_source(app: &mut VectorcraftApp, ctx: &egui::Context, down: bool) {
     let ids = app
         .session
         .active()
@@ -358,11 +418,12 @@ fn hold_source(app: &mut VectorcraftApp, down: bool) {
         .map(|st| st.selection.objects.iter().copied().filter(|id| st.doc.node(*id).is_some_and(is_trace)).collect::<Vec<_>>())
         .filter(|ids| !ids.is_empty())
         .map(std::sync::Arc::new);
+    if ids.is_some() {
+        app.ui.trace_hold_viewport = ctx.viewport_id();
+    }
     if ids != app.ui.trace_hold_source {
         app.ui.trace_hold_source = ids;
-        if let Some(ctx) = &app.ui_ctx {
-            ctx.request_repaint();
-        }
+        ctx.request_repaint();
     }
 }
 
@@ -413,8 +474,21 @@ fn cancel_disabled_ignore_sampler(app: &mut VectorcraftApp, params: &Value) {
     }
 }
 
-/// Also runs when the panel is closed: document changes and tool changes end the pick. Whether it ended it.
+/// Ends the pick when a paint or freeform point pick was armed since. The next click is that pick's, so it is not stale.
+fn end_replaced_sampler(app: &mut VectorcraftApp) -> bool {
+    let replaced = app.ui.trace_ignore_sampler.is_some() && crate::dialogs::brush_art_options::art_pick_armed(app);
+    if replaced {
+        cancel_ignore_sampler(app, false);
+    }
+    replaced
+}
+
+/// Also runs when the panel is closed: document changes and tool changes end the pick. Whether it ended it and left the
+/// click of this frame stale.
 pub(crate) fn refresh_ignore_sampler(app: &mut VectorcraftApp) -> bool {
+    if end_replaced_sampler(app) {
+        return false;
+    }
     let Some(s) = app.ui.trace_ignore_sampler.as_ref() else { return false };
     if !sampler_valid(app, s) {
         cancel_ignore_sampler(app, true);
@@ -428,6 +502,9 @@ pub(crate) fn refresh_ignore_sampler(app: &mut VectorcraftApp) -> bool {
 
 /// A stale sampler's click must not become a paint/selection click in the restored tool.
 pub(crate) fn discard_stale_ignore_click(app: &mut VectorcraftApp) -> bool {
+    if end_replaced_sampler(app) {
+        return false;
+    }
     let Some(s) = app.ui.trace_ignore_sampler.as_ref() else { return false };
     if sampler_valid(app, s) && sampler_tool_active(app, s) {
         return false;
@@ -464,8 +541,8 @@ fn start_ignore_sampler(app: &mut VectorcraftApp) {
     }
 }
 
-/// Sample the source in the color space Image Trace uses for its raster.
-fn sampled_ignore_color(app: &VectorcraftApp, s: &crate::state::TraceIgnoreSampler, p: &Value) -> Option<String> {
+/// The pixel of the source that the click `p` is on.
+fn ignore_color_pixel(app: &VectorcraftApp, s: &crate::state::TraceIgnoreSampler, p: &Value) -> Option<craft_geom::Point> {
     let point = craft_geom::Point::new(p["point"][0].as_f64()?, p["point"][1].as_f64()?);
     if !point.x.is_finite() || !point.y.is_finite() {
         return None;
@@ -485,8 +562,7 @@ fn sampled_ignore_color(app: &VectorcraftApp, s: &crate::state::TraceIgnoreSampl
     {
         return None;
     }
-    let [r, g, b] = app.session.trace_ignore_sample(s.target, pixel)?;
-    Some(format!("#{r:02x}{g:02x}{b:02x}"))
+    Some(pixel)
 }
 
 /// A miss keeps the pick armed; only a valid source color, Escape or invalid binding ends it.
@@ -506,7 +582,14 @@ pub(crate) fn apply_ignore_color_sample(app: &mut VectorcraftApp, p: &Value) {
     }
     // Outside the source or over a transparent pixel there is no color to accept. Keep the
     // binding and previous tool so the next canvas click can still complete this pick.
-    let Some(color) = sampled_ignore_color(app, s, p) else { return };
+    let Some(pixel) = ignore_color_pixel(app, s, p) else { return };
+    // The source is sampled in the color space Image Trace uses for its raster.
+    let color = match app.session.try_trace_ignore_sample(s.target, pixel) {
+        Ok(Some([r, g, b])) => format!("#{r:02x}{g:02x}{b:02x}"),
+        Ok(None) => return,
+        // The status the Eyedropper sets for such an image.
+        Err(TooLarge) => return app.status("No color was sampled: there isn't enough memory for the CMYK image's inks"),
+    };
     let s = s.clone();
     cancel_ignore_sampler(app, false);
     let list = presets(app);
@@ -555,7 +638,7 @@ pub(crate) fn open_settings(app: &mut VectorcraftApp) {
     if app.ui.open_panel.as_deref() != Some("imageTrace")
         && let Err(e) = app.run("window.panel.activate", json!({ "panel": "imageTrace" }))
     {
-        app.ui.status = e;
+        app.status(e);
         return;
     }
     app.ui.image_trace_advanced = true;
@@ -582,12 +665,17 @@ fn preset_buttons() -> [(&'static str, &'static str); 6] {
     ]
 }
 
+/// What the main part of [`trace_button`] runs: `imageTrace.make` with the Default preset, as Object › Image Trace ›
+/// Make does.
+pub(crate) fn trace_run() -> CommandRef {
+    CommandRef::with_params("imageTrace.make", json!({ "preset": "Default" }))
+}
+
 /// The Image Trace button for a selected image (Control bar, Properties): its main part traces it
 /// with the Default preset, its arrow lists the presets to trace it with.
 pub(crate) fn trace_button(app: &mut VectorcraftApp, ui: &mut Ui) {
     let list = presets(app);
-    let trace = CommandRef::with_params("imageTrace.make", json!({ "preset": "Default" }));
-    let chosen = SplitButton::command(trace, SplitMenu::Entries(&list.entries))
+    let chosen = SplitButton::command(trace_run(), SplitMenu::Entries(&list.entries))
         .label(tl!("Image Trace"))
         .arrow_label(tl!("Tracing Presets"))
         .tooltip(tl!("Trace the image with the Default preset"))
@@ -641,33 +729,50 @@ fn trace(app: &mut VectorcraftApp, st: &mut TraceUi) {
     // The settings are complete, so with a preset that no longer exists (a deleted saved one) they
     // are traced over Default, and the object shows Custom.
     let list = presets(app);
-    let known = find_preset(&list.presets, &st.preset).map(|p| p.0.as_str());
-    let preset = known.filter(|_| st.preset != "Custom").unwrap_or("Default");
-    let p = json!({ "preset": preset, "params": st.params, "view": st.view.id() });
+    let known = find_preset(&list.presets, &st.preset).filter(|_| st.preset != "Custom");
+    let preset = known.map_or("Default", |p| p.0.as_str());
+    // AI Enlarge as the panel shows it: the preference for an image that is not traced yet, also over a preset that
+    // has its own.
+    let mut params = st.params.clone();
+    if crate::ai_enlarge::offered(app) && params["enlarge"].is_null() {
+        let traced = target(app);
+        let on = enlarge::is_on(app, &traced, &params);
+        if on || known.is_some_and(|p| !p.1["enlarge"].is_null()) {
+            params["enlarge"] = json!(on);
+        }
+    }
+    let p = json!({ "preset": preset, "params": params, "view": st.view.id() });
     match crate::trace_runs::start(app, "imageTrace.make", p, true) {
         // Traced off the UI thread: the result comes to [`traced`].
         Ok(r) if r["background"] == true => {}
-        Ok(r) => adopt(st, &target(app), &r),
-        Err(e) => app.ui.status = e,
+        Ok(_) => adopt(st, &target(app)),
+        Err(e) => app.status(e),
     }
 }
 
-/// The panel takes trace `r`'s counts and the traced object's stored settings `target` at once: Undo before
+/// The panel takes the traced object's counts and settings at once: Undo before
 /// the next panel frame must still be recognized as a change, even when it returns to the previous
 /// settings.
-fn adopt(st: &mut TraceUi, target: &Target, r: &Value) {
+fn adopt(st: &mut TraceUi, target: &Target) {
     discard_retired_drafts(st, target.document);
-    st.info = Some((r["paths"].as_u64().unwrap_or(0), r["anchors"].as_u64().unwrap_or(0), r["colors"].as_u64().unwrap_or(0)));
+    st.info = target.counts();
     if let Some(stored) = &target.stored {
+        // The preference the image was traced with is the object's own setting now.
+        if st.params["enlarge"].is_null()
+            && let Some(on) = stored["params"].get("enlarge")
+        {
+            st.params["enlarge"] = on.clone();
+        }
         st.synced = stored.clone();
         st.object = target.object_key();
+        st.object_gone = false;
     }
 }
 
-/// A trace the panel started off the UI thread was applied with result `r` ([`crate::trace_runs`]).
-pub(crate) fn traced(app: &mut VectorcraftApp, r: &Value) {
+/// A trace the panel started off the UI thread was applied ([`crate::trace_runs`]).
+pub(crate) fn traced(app: &mut VectorcraftApp) {
     let t = target(app);
-    adopt(&mut app.ui.image_trace_panel.shown, &t, r);
+    adopt(&mut app.ui.image_trace_panel.shown, &t);
 }
 
 /// The preset `name` an object was traced with, or, when no preset in `all` has that name, the name that the saved
@@ -707,8 +812,30 @@ fn listed_preset(name: &str, params: &Value, all: &[Preset], changes: &[&TracePr
     if name == "Custom" {
         return name.to_string();
     }
-    let found = renamed_preset(name, all, changes).and_then(|n| find_preset(all, &n)).filter(|p| p.3 || p.1 == *params);
+    let found = renamed_preset(name, all, changes).and_then(|n| find_preset(all, &n)).filter(|p| p.3 || same_settings(&p.1, params));
     found.map_or_else(|| "Custom".into(), |p| p.0.clone())
+}
+
+/// Whether two sets of trace settings trace the same image the same way. AI Enlarge, which changes the image and
+/// belongs to no built-in preset, does not count.
+fn same_settings(a: &Value, b: &Value) -> bool {
+    let settings = |params: &Value| {
+        let mut params = params.clone();
+        if let Some(fields) = params.as_object_mut() {
+            fields.remove("enlarge");
+        }
+        params
+    };
+    settings(a) == settings(b)
+}
+
+/// Give the panel `settings`, with AI Enlarge as it is unless they say.
+fn use_settings(st: &mut TraceUi, settings: &Value) {
+    let enlarge = st.params.get("enlarge").cloned();
+    st.params = settings.clone();
+    if let Some(enlarge) = enlarge.filter(|_| settings["enlarge"].is_null()) {
+        st.params["enlarge"] = enlarge;
+    }
 }
 
 /// Drop only drafts for content that Revert replaced in the active document.
@@ -716,8 +843,7 @@ fn discard_retired_drafts(st: &mut TraceUi, document: Option<(u64, u64)>) {
     let Some((uid, reverts)) = document else { return };
     st.drafts.retain(|(doc, generation, _), _| *doc != uid || *generation == reverts);
     if st.object.is_some_and(|(doc, generation, _)| doc == uid && generation != reverts) {
-        st.object = None;
-        st.synced = Value::Null;
+        st.forget_object();
     }
 }
 
@@ -726,6 +852,7 @@ fn discard_retired_drafts(st: &mut TraceUi, document: Option<(u64, u64)>) {
 /// came back with the settings that waited for it.
 fn sync_with_object(st: &mut TraceUi, target: &Target, all: &[Preset], changes: &[&TracePresetChange]) -> bool {
     discard_retired_drafts(st, target.document);
+    st.info = target.counts();
     let (stored, object) = (target.stored.clone(), target.object_key());
     let same = |a: &Value, b: &Value| a["preset"] == b["preset"] && a["params"] == b["params"];
     let mut restored = false;
@@ -739,7 +866,17 @@ fn sync_with_object(st: &mut TraceUi, target: &Target, all: &[Preset], changes: 
         st.drafts.insert(left, (st.preset.clone(), st.params.clone(), st.synced.clone()));
     }
     // A plain image (or nothing) keeps the panel's settings, which no longer wait for the object left.
-    if stored.is_none() && object != st.object {
+    let object_gone = std::mem::take(&mut st.object_gone);
+    if stored.is_none() && (object != st.object || object_gone) {
+        // AI Enlarge was the setting of the object left: the image has its preset's, else the preference.
+        if (object_gone || !st.synced.is_null())
+            && let Some(params) = st.params.as_object_mut()
+        {
+            params.remove("enlarge");
+            if let Some(own) = find_preset(all, &st.preset).and_then(|preset| preset.1.get("enlarge")) {
+                params.insert("enlarge".into(), own.clone());
+            }
+        }
         st.synced = Value::Null;
         st.object = object;
     }
@@ -773,7 +910,8 @@ fn sync_with_object(st: &mut TraceUi, target: &Target, all: &[Preset], changes: 
 
 /// Bring the panel's preset in `st`, and the preset of each setting that waits for an object no longer selected, in
 /// line with the saved presets made, changed, renamed or deleted since the last frame (Manage Presets, or
-/// imageTrace.presets.save and .delete), as the commands recorded them, with the presets `all`.
+/// imageTrace.presets.save and .delete), as the commands recorded them, with the presets `all`. The keys of the Preset
+/// row follow the same changes.
 fn follow_preset_changes(app: &VectorcraftApp, st: &mut TraceUi, all: &[Preset]) {
     let revision = app.session.trace_presets_revision();
     if let Some(seen) = st.revision.filter(|seen| *seen != revision) {
@@ -782,7 +920,15 @@ fn follow_preset_changes(app: &VectorcraftApp, st: &mut TraceUi, all: &[Preset])
         for (preset, params, _) in st.drafts.values_mut() {
             follow_preset(preset, params, &changes, all);
         }
+        for c in changes {
+            match &c.renamed_from {
+                Some(from) => st.keys.renamed(from, &c.name),
+                None if c.deleted => st.keys.removed(&c.name),
+                None => {}
+            }
+        }
     }
+    st.keys.list(all.iter().map(|p| p.0.as_str()));
     st.revision = Some(revision);
 }
 
@@ -808,12 +954,12 @@ fn follow_preset(preset: &mut String, params: &Value, changes: &[&TracePresetCha
             None => {}
         }
     }
-    let as_shown = saved.iter().rev().find(|n| all.iter().any(|p| !p.3 && p.0 == **n && p.1 == *params));
+    let as_shown = saved.iter().rev().find(|n| all.iter().any(|p| !p.3 && p.0 == **n && same_settings(&p.1, params)));
     if let Some(name) = as_shown.filter(|_| !followed) {
         *preset = name.clone();
     }
     // A save or rename of the preset can also change its settings.
-    let changed_away = (followed || saved.contains(preset)) && all.iter().any(|p| !p.3 && p.0 == *preset && p.1 != *params);
+    let changed_away = (followed || saved.contains(preset)) && all.iter().any(|p| !p.3 && p.0 == *preset && !same_settings(&p.1, params));
     if changed_away || !all.iter().any(|p| p.0 == *preset) {
         *preset = "Custom".into();
     }
@@ -823,7 +969,7 @@ fn follow_preset(preset: &mut String, params: &Value, changes: &[&TracePresetCha
 fn choose_preset(st: &mut TraceUi, all: &[Preset], name: &str) -> bool {
     let Some(p) = all.iter().find(|p| p.0 == name) else { return false };
     st.preset = name.to_string();
-    st.params = p.1.clone();
+    use_settings(st, &p.1);
     true
 }
 
@@ -832,13 +978,14 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let t = target(app);
     // The panel's state is taken out while the frame runs, so the rows borrow it apart from `app`.
     let mut st = std::mem::take(&mut app.ui.image_trace_panel.shown);
+    // The saved preset changes since the last frame apply to the panel's settings before the selected object's
+    // settings, which `sync_with_object` resolves against every change, are adopted.
+    follow_preset_changes(app, &mut st, &list.presets);
+    // After a reset, the Default preset stays, also when a preset saved meanwhile has its settings.
     if st.params.is_null() {
         st.preset = "Default".into();
         st.params = list.presets.first().map(|p| p.1.clone()).unwrap_or_default();
     }
-    // The saved preset changes since the last frame apply to the panel's settings before the selected object's
-    // settings, which `sync_with_object` resolves against every change, are adopted.
-    follow_preset_changes(app, &mut st, &list.presets);
     let restored = {
         let changes: Vec<&TracePresetChange> = app.session.trace_preset_changes_since(0).collect();
         sync_with_object(&mut st, &t, &list.presets, &changes)
@@ -874,7 +1021,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let (mut retrace, held) = settings.inner.unwrap_or_default();
     let (preview_toggled, trace_clicked, expand_clicked) = actions;
     if !ui.is_sizing_pass() {
-        hold_source(app, t.any_trace && held);
+        hold_source(app, ui.ctx(), t.any_trace && held);
     }
     if preview_toggled {
         run_reporting(app, "imageTrace.preview", json!({}));
@@ -971,8 +1118,26 @@ fn show_actions(ui: &mut Ui, preview: bool, target: &Target) -> (bool, bool, boo
     (value != preview, trace_clicked, expand_clicked)
 }
 
+/// Renames the saved preset `key` of the Preset row; a refused name goes to the status bar. The name prompt can still
+/// name a preset that has been deleted, and then the rename is refused.
+fn rename_preset(app: &mut VectorcraftApp, keys: &PresetKeys, key: u64, to: &str) {
+    match keys.name(key) {
+        Some(name) => run_reporting(app, "imageTrace.presets.save", json!({ "name": name, "newName": to })),
+        None => app.status("no such tracing preset"),
+    }
+}
+
+/// Deletes the saved preset `key` of the Preset row.
+fn delete_preset(app: &mut VectorcraftApp, keys: &PresetKeys, key: u64) {
+    if let Some(name) = keys.name(key) {
+        run_reporting(app, "imageTrace.presets.delete", json!({ "name": name }));
+    }
+}
+
 fn show_settings(app: &mut VectorcraftApp, ui: &mut Ui, st: &mut TraceUi, list: &PresetList, t: &Target) -> (bool, bool) {
     let mut retrace = false;
+    // The person chose a preset or AI Enlarge here.
+    let mut chosen = false;
 
     // A preset button chooses its preset as the Preset row does; the button of the panel's
     // preset shows as on.
@@ -982,13 +1147,16 @@ fn show_settings(app: &mut VectorcraftApp, ui: &mut Ui, st: &mut TraceUi, list: 
             let mut on = was;
             ToggleButton::new(label, Bind::bound(&mut on)).tooltip(preset_label(name)).show(ui);
             if on && !was {
-                retrace |= choose_preset(st, &list.presets, name);
+                chosen |= choose_preset(st, &list.presets, name);
             }
         }
     });
-    let mut value = list.presets.iter().any(|p| p.0 == st.preset).then(|| st.preset.clone());
+    let mut value = st.keys.key(&st.preset);
     let session = &app.session;
-    let source = PresetSource::listed(&list.rows);
+    let listed = || st.keys.keys().zip(&list.presets).zip(&list.entries);
+    let rows: Vec<PresetRow<u64>> = listed().map(|((key, _), entry)| PresetRow::item(key, entry.label().as_str(), 0)).collect();
+    let saved: Vec<u64> = listed().filter(|((_, preset), _)| !preset.3).map(|((key, _), _)| key).collect();
+    let source = ListedPresets { rows: &rows, saved: &saved }.source();
     let taken = |name: &str| session.trace_preset_taken(name, None).then_some(PresetError::NameTaken);
     let preset_row = NamedPresetRow::new(
         tl!("Preset"),
@@ -996,28 +1164,74 @@ fn show_settings(app: &mut VectorcraftApp, ui: &mut Ui, st: &mut TraceUi, list: 
             .field(PickerField::Name),
     )
     .style(NamedPresetStyle::Menu)
-    .built_in(|name: &String| list.presets.iter().any(|p| p.3 && p.0 == *name))
+    .built_in(|key: &u64| !saved.contains(key))
     .check_name(NameCheck::of_host(&taken))
     .suggest_name(session.new_trace_preset_name())
     .show(ui);
     for event in preset_row.events {
         match event {
-            NamedPresetEvent::Apply(name) => retrace |= choose_preset(st, &list.presets, &name),
-            NamedPresetEvent::Create { name, .. } => run_reporting(app, "imageTrace.presets.save", json!({ "name": name, "params": st.params })),
-            NamedPresetEvent::Rename { key, text, .. } => run_reporting(app, "imageTrace.presets.save", json!({ "name": key, "newName": text })),
-            NamedPresetEvent::Delete(name) => run_reporting(app, "imageTrace.presets.delete", json!({ "name": name })),
+            NamedPresetEvent::Apply(key) => {
+                if let Some(name) = st.keys.name(key).map(str::to_owned) {
+                    chosen |= choose_preset(st, &list.presets, &name);
+                }
+            }
+            NamedPresetEvent::Create { name, .. } => {
+                let mut params = st.params.clone();
+                // The preset keeps what the row shows.
+                if crate::ai_enlarge::offered(app) {
+                    params["enlarge"] = json!(enlarge::is_on(app, t, &st.params));
+                }
+                run_reporting(app, "imageTrace.presets.save", json!({ "name": name, "params": params }));
+            }
+            NamedPresetEvent::Rename { key, text, .. } => rename_preset(app, &st.keys, key, &text),
+            NamedPresetEvent::Delete(key) => delete_preset(app, &st.keys, key),
+            _ => {}
+        }
+    }
+    // Rename and Delete on a row of the open list.
+    for event in preset_row.picker {
+        match event {
+            PresetEvent::Rename { key, text, .. } => rename_preset(app, &st.keys, key, &text),
+            PresetEvent::Delete(key) => delete_preset(app, &st.keys, key),
             _ => {}
         }
     }
     // The preset's enhanced version (with Shapes and Auto Grouping) or its legacy one.
     if let Some((_, legacy, better, _)) = list.presets.iter().find(|p| p.0 == st.preset && !p.2.is_null()) {
-        let on = *better == st.params;
+        let on = same_settings(better, &st.params);
         let mut value = on;
         Checkbox::new(Bind::bound(&mut value)).label(tl!("Enhanced")).show(ui);
         if value != on {
-            st.params = if on { legacy.clone() } else { better.clone() };
+            use_settings(st, if on { legacy } else { better });
             retrace = true;
         }
+    }
+    if let Some(row) = enlarge::row(app, t, &st.params) {
+        match enlarge::show(ui, row) {
+            Some(enlarge::Asked::Set(on)) => {
+                enlarge::set(app, on);
+                // An image that is not traced yet follows the preference, as it does in Quick Actions.
+                if t.is_trace {
+                    st.params["enlarge"] = json!(on);
+                } else if let Some(params) = st.params.as_object_mut() {
+                    params.remove("enlarge");
+                }
+                chosen = true;
+            }
+            Some(enlarge::Asked::SignIn) => crate::artcraft_account::ask_sign_in(app),
+            Some(enlarge::Asked::TryAgain) => {
+                crate::ai_enlarge::try_again(app);
+                if t.is_trace {
+                    trace(app, st);
+                }
+            }
+            None => {}
+        }
+        Divider::horizontal().show(ui);
+    }
+    if chosen {
+        retrace = true;
+        crate::trace_runs::keep_enlarge_of_panel(app, t.object, !t.is_trace);
     }
     let (mut picked, mut held) = (None, false);
     Row::new().show(ui, |ui, _| {
@@ -1039,16 +1253,21 @@ fn show_settings(app: &mut VectorcraftApp, ui: &mut Ui, st: &mut TraceUi, list: 
     }
     split_row(app, ui);
 
-    let data = RowsData::of_selection(app);
     let sampler = Sampler { enabled: t.is_trace || t.is_image, armed: app.ui.trace_ignore_sampler.is_some() };
     let (main, advanced) = rows::settings_group(ui, |ui| {
+        let data = RowsData::of_selection(app, &st.params);
         let main = rows::main_rows(ui, &mut st.params, &data, RowsHost::Panel);
-        let advanced = Section::new(tl!("Advanced"))
-            .open(Bind::bound(&mut app.ui.image_trace_advanced))
-            .show(ui, |ui, _| rows::advanced_rows(ui, &mut st.params, &data, RowsHost::Panel, Some(sampler)))
-            .inner
-            .unwrap_or_default();
-        (main, advanced)
+        // Where the Advanced heading ends: at the top of the open section's rows, else at the end of the closed section.
+        let mut rows_top = None;
+        let section = Section::new(tl!("Advanced")).open(Bind::bound(&mut app.ui.image_trace_advanced)).show(ui, |ui, _| {
+            if !ui.is_sizing_pass() {
+                rows_top = Some(ui.max_rect().top());
+            }
+            rows::advanced_rows(ui, &mut st.params, &data, RowsHost::Panel, Some(sampler))
+        });
+        let heading_end = rows_top.unwrap_or(section.output.response.rect.bottom());
+        crate::panel_docking::ask_float_room(app, ui, "imageTrace", heading_end);
+        (main, section.inner.unwrap_or_default())
     });
     // A setting is settled when its pick, check or drag ends. Switching to Custom while a slider
     // still drags would remove the preset's Enhanced row from under it.

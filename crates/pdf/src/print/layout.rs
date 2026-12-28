@@ -7,11 +7,15 @@
 //! tiling, the whole printed area (the artboard grown by its bleed and marks) from its top-left
 //! corner, of which each page shows one tile.
 
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use kurbo::{Affine, Rect, Vec2};
 use serde::Serialize;
 use vectorcraft_doc::marks::{PrinterMarks, outset};
 use vectorcraft_doc::range::parse_range;
-use vectorcraft_doc::{Document, Node, NodeKind, SymbolBoxes};
+use vectorcraft_doc::{Appearance, Document, Node, NodeKind, StrokeLayer, SymbolBoxes};
 
 use super::{Emulsion, Orientation, PrintArtboards, PrintScaling, PrintSettings};
 use crate::PdfError;
@@ -74,12 +78,57 @@ pub struct TileGrid {
     pub edges: [f64; 4],
 }
 
-/// Calls `f` with the bounds of each object of `n` that prints: visible, not on a template
-/// layer and not a guide (layers are already picked by the Print Layers option). Symbol
-/// instances are measured by their art from `symbols`. A box grows by the room brush art can
-/// paint past the brushed strokes of the object and of the objects in it
-/// ([`vectorcraft_brush::reach_within`]).
-fn printed(n: &Node, symbols: &SymbolBoxes, f: &mut impl FnMut(Rect)) {
+/// Most objects and anchors made to measure the brush art of one job. The objects past it are measured
+/// with the room for that art.
+const MAX_BRUSH_ART: usize = 20 * vectorcraft_effects::MAX_LOOKED_AT;
+
+/// What measures the art that prints.
+struct Measure<'a> {
+    doc: &'a Document,
+    symbols: SymbolBoxes<'a>,
+    /// Symbol boxes with room for brush art ([`SymbolBoxes::with_brush_art`]).
+    roomy: SymbolBoxes<'a>,
+    brushes: vectorcraft_brush::BrushLookup,
+    /// What is left of [`MAX_BRUSH_ART`].
+    left: Cell<usize>,
+    /// The brush art measured, by the object's address: each object is measured once for all the
+    /// artboards.
+    measured: RefCell<HashMap<*const Node, Option<Option<Rect>>>>,
+}
+
+impl<'a> Measure<'a> {
+    fn new(doc: &'a Document) -> Self {
+        Self {
+            doc,
+            symbols: doc.symbol_boxes(),
+            roomy: doc.symbol_boxes().with_brush_art(vectorcraft_brush::instance_reach),
+            brushes: Default::default(),
+            left: Cell::new(MAX_BRUSH_ART),
+            measured: Default::default(),
+        }
+    }
+
+    /// The box of the brush art that the brushed strokes of `n` and of the objects in it draw. `Some(None)`
+    /// when they draw none, and `None` when it can't be measured. `n` is held in the document.
+    fn brush_art(&self, n: &Node) -> Option<Option<Rect>> {
+        if let Some(art) = self.measured.borrow().get(&std::ptr::from_ref(n)) {
+            return *art;
+        }
+        let most = self.left.get().min(vectorcraft_effects::MAX_LOOKED_AT);
+        let mut left = most;
+        let mut brush = |path: &kurbo::BezPath, st: &StrokeLayer, left: &mut usize| self.brushes.box_along(&self.symbols, path, st, left);
+        let art = vectorcraft_effects::brush_art_box(self.doc, n, &mut left, &mut brush);
+        self.left.set(self.left.get().saturating_sub(most - left));
+        self.measured.borrow_mut().insert(n, art);
+        art
+    }
+}
+
+/// Calls `f` with each object of `n` that prints, its box and that box with the room brush art can
+/// paint past its brushed strokes and those of the objects in it ([`vectorcraft_brush::reach_within`]):
+/// visible, not on a template layer and not a guide (layers are already picked by the Print
+/// Layers option). Symbol instances are measured by their art.
+fn printed(n: &Node, measure: &Measure, f: &mut impl FnMut(&Node, Rect, Rect)) {
     if !n.visible {
         return;
     }
@@ -87,36 +136,186 @@ fn printed(n: &Node, symbols: &SymbolBoxes, f: &mut impl FnMut(Rect)) {
         NodeKind::Layer { template: true, .. } | NodeKind::Path { guide: true, .. } => {}
         NodeKind::Layer { children, .. } | NodeKind::Group { children, clip: false } => {
             for c in children {
-                printed(c, symbols, f);
+                printed(c, measure, f);
             }
         }
         _ => {
-            if let Some(b) = n.visual_bounds_with(symbols) {
-                let reach = vectorcraft_brush::reach_within(n);
-                f(if reach > 0.0 { b.inflate(reach, reach) } else { b });
+            if let Some(b) = n.visual_bounds_with(&measure.symbols) {
+                let reach = vectorcraft_brush::reach_within(&measure.roomy, n);
+                let room = n.visual_bounds_with(&measure.roomy).unwrap_or(b);
+                f(n, b, if reach > 0.0 { room.inflate(reach, reach) } else { room });
             }
         }
     }
 }
 
-/// Is there art that prints in `r`? The box of a symbol instance whose art holds brushed strokes
-/// grows by as far as their brush art can paint ([`SymbolBoxes::with_brush_art`]).
-pub(crate) fn has_art(doc: &Document, r: Rect) -> bool {
-    let symbols = doc.symbol_boxes().with_brush_art();
+/// Does the box `b` of an object, which can have no area, reach into the region `r`?
+fn overlaps(b: Rect, r: Rect) -> bool {
+    b.intersect(r).area() > 0.0 || r.contains_rect(b)
+}
+
+/// Is a visible effect on `n` or on an object in it, or on one of their fills and strokes?
+fn has_effects(n: &Node) -> bool {
     let mut any = false;
-    for l in &doc.layers {
-        printed(l, &symbols, &mut |b| any |= b.intersect(r).area() > 0.0 || r.contains_rect(b));
-    }
+    n.walk(&mut |n| {
+        let items = n.appearance.items.iter().flat_map(|item| item.effects());
+        any |= n.appearance.effects.iter().chain(items).any(|e| e.visible);
+    });
     any
 }
 
-/// The bounds of all the art that prints, with the brush art it paints. The box of a symbol
-/// instance whose art holds brushed strokes grows as in [`has_art`].
+/// Is there art that prints in `r`, the art brushes draw included?
+pub(crate) fn has_art(doc: &Document, r: Rect) -> bool {
+    let measure = Measure::new(doc);
+    doc.layers.iter().any(|l| covers(&measure, l, r))
+}
+
+/// Does the box of `n`, or of an object in it, reach into `r`, the art brushes draw included? The room
+/// for brush art tells which objects to measure it for, and stands in for it where it can't be
+/// measured.
+fn covers(measure: &Measure, n: &Node, r: Rect) -> bool {
+    let hit = |b: Rect| overlaps(b, r);
+    let mut any = false;
+    printed(n, measure, &mut |n, b, room| any = any || hit(b) || (hit(room) && measure.brush_art(n).is_none_or(|art| art.is_some_and(hit))));
+    any
+}
+
+/// Finds the regions that no art prints in, for Skip Blank Artboards.
+struct Blanks<'a> {
+    doc: &'a Document,
+    measure: Measure<'a>,
+    /// The objects left to look at. Those past them count as drawing.
+    left: usize,
+}
+
+impl<'a> Blanks<'a> {
+    fn new(doc: &'a Document) -> Self {
+        Self { doc, measure: Measure::new(doc), left: vectorcraft_effects::MAX_LOOKED_AT }
+    }
+
+    /// Does no art draw in `r`? [`has_art`] can count art there that draws nothing, such as fully
+    /// transparent art. No ink prints for it, so `r` is blank.
+    fn is_blank(&mut self, r: Rect) -> bool {
+        let doc = self.doc;
+        !doc.layers.iter().any(|l| self.draws(l, r))
+    }
+
+    /// Does `n` draw in `r`? The members of layers and groups are looked at one by one, inside
+    /// their clipping path. A symbol instance or live object draws wherever its box is.
+    fn draws(&mut self, n: &Node, r: Rect) -> bool {
+        if !n.visible || n.opacity <= 0.0 || n.is_template() {
+            return false;
+        }
+        let (NodeKind::Layer { children, .. } | NodeKind::Group { children, .. }) = &n.kind else {
+            return self.reaches(n, r) && self.art_draws(n);
+        };
+        // Effects can move the members or spread clipped art past them, so art with those draws
+        // anywhere in the box of the layer or group.
+        let lists = || n.appearance.items.iter().map(|item| item.effects()).chain([&n.appearance.effects]);
+        if lists().any(|fx| vectorcraft_effects::has_geometry(fx)) || (n.clips() && has_effects(n)) {
+            return self.reaches(n, r) && self.art_draws(n);
+        }
+        // Its raster effects paint past the members, so members that far from `r` count.
+        let spreads = lists().flatten().any(|e| e.visible);
+        let bounds = if spreads { n.visual_bounds_with(&self.measure.roomy).unwrap_or_default() } else { Rect::ZERO };
+        let spread = lists().map(|fx| vectorcraft_effects::outset(fx, bounds, n.id.0)).fold(0.0, f64::max);
+        let r = r.inflate(spread, spread);
+        // The fills and strokes of the layer or group paint the shapes of its members, or of its
+        // clipping path, where those draw nothing themselves, and strokes reach past the shapes.
+        if n.appearance.paints_members() {
+            let shapes = if n.clips() { children.get(..1).unwrap_or_default() } else { children.as_slice() };
+            // A visible, unpainted member lets art_draws check each container fill or stroke.
+            let member = Node::path(n.id, Default::default(), Appearance::default());
+            let mut container = Node::group(n.id, vec![Arc::new(member)]);
+            if n.appearance.items.iter().any(|item| {
+                let mut item = item.clone();
+                item.effects_mut().clear();
+                container.appearance = Appearance { items: vec![item], ..Appearance::default() }.into();
+                if !container.appearance.paints_members() {
+                    return false;
+                }
+                // The brush art of the paint follows the shapes, whose lengths and corners set its room.
+                let mut styled = n.clone();
+                styled.appearance = container.appearance.clone();
+                let reach = vectorcraft_brush::reach(&self.measure.roomy, &styled);
+                shapes.iter().any(|c| self.member_paint_reaches(c, &container.appearance, reach, r)) && self.art_draws(&container)
+            }) {
+                return true;
+            }
+        }
+        let clip_at = n.clipping_path_index();
+        let r = match n.clipping_path() {
+            Some(clip) => {
+                // The clipping path draws only the parts it paints as a clip.
+                let paint = clip.clip_paint();
+                // The document doesn't hold these objects, so what is measured by their addresses
+                // isn't kept.
+                let measured = self.measure.measured.take();
+                let painted = [&paint.background, &paint.fill, &paint.stroke].into_iter().flatten().any(|p| self.draws(p, r));
+                self.measure.measured.replace(measured);
+                if painted {
+                    return true;
+                }
+                let Some(shown) = clip.clip_box(Some(&self.measure.roomy)).map(|b| b.intersect(r)).filter(|b| b.area() > 0.0) else {
+                    return false;
+                };
+                shown
+            }
+            None => r,
+        };
+        let members = || children.iter().enumerate().filter(|(i, _)| Some(*i) != clip_at).map(|(_, c)| c);
+        // Some effects of the layer or group draw where its members draw nothing.
+        members().any(|c| self.draws(c, r)) || (self.effects_draw(n) && members().any(|c| covers(&self.measure, c, r)))
+    }
+
+    /// Does the box of `n`, or what its effects paint past it, reach into `r`?
+    fn reaches(&self, n: &Node, r: Rect) -> bool {
+        use vectorcraft_effects::preview;
+        let shown = preview::Measure { preview: true, glyphs: false };
+        let painted = || preview::bounds_in_with(&self.measure.roomy, n, Affine::IDENTITY, shown);
+        covers(&self.measure, n, r) || (has_effects(n) && painted().is_some_and(|b| overlaps(b, r)))
+    }
+
+    /// Does the container's paint `ap` on `c` reach into `r`, including its brush art?
+    fn member_paint_reaches(&self, c: &Node, ap: &Appearance, reach: f64, r: Rect) -> bool {
+        if !c.visible || c.is_template() || c.is_guide() || matches!(c.kind, NodeKind::Image(_) | NodeKind::SymbolInstance { .. }) {
+            return false;
+        }
+        match &c.kind {
+            NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } if !c.clips() => {
+                children.iter().any(|c| self.member_paint_reaches(c, ap, reach, r))
+            }
+            _ => c
+                .painted_by_container(ap, Some(&self.measure.roomy))
+                .or_else(|| c.visual_bounds_with(&self.measure.roomy))
+                .is_some_and(|b| overlaps(b.inflate(reach, reach), r)),
+        }
+    }
+
+    fn art_draws(&mut self, n: &Node) -> bool {
+        let Self { doc, measure, left } = self;
+        vectorcraft_effects::art_draws(doc, n, false, left, &mut |path, st, left| measure.brushes.art_along(doc, path, st, left))
+    }
+
+    /// Do raster effects of the layer or group `n` draw where its art doesn't?
+    fn effects_draw(&mut self, n: &Node) -> bool {
+        vectorcraft_effects::raster_effects_draw(self.doc, n, false, &mut self.left, &mut |_, _, _| None)
+    }
+}
+
+/// The bounds of all the art that prints, with the brush art it paints.
 fn art_bounds(doc: &Document) -> Option<Rect> {
-    let symbols = doc.symbol_boxes().with_brush_art();
+    let measure = Measure::new(doc);
     let mut all: Option<Rect> = None;
     for l in &doc.layers {
-        printed(l, &symbols, &mut |b| all = Some(all.map_or(b, |a| a.union(b))));
+        printed(l, &measure, &mut |n, b, room| {
+            let b = match (room != b).then(|| measure.brush_art(n)) {
+                Some(Some(Some(art))) => b.union(art),
+                Some(None) => room,
+                _ => b,
+            };
+            all = Some(all.map_or(b, |a| a.union(b)));
+        });
     }
     all
 }
@@ -135,7 +334,8 @@ pub(crate) fn regions(doc: &Document, set: &PrintSettings) -> Result<Vec<(Option
     };
     let mut out: Vec<(Option<usize>, Rect)> = picked.into_iter().filter_map(|i| Some((Some(i), doc.artboards.get(i)?.rect))).collect();
     if set.skip_blank {
-        out.retain(|(_, r)| has_art(doc, *r));
+        let mut blanks = Blanks::new(doc);
+        out.retain(|(_, r)| !blanks.is_blank(*r));
         if out.is_empty() {
             return Err(PdfError::BadSetting("nothing to print: every artboard picked is blank".into()));
         }
@@ -202,15 +402,39 @@ fn print_scale(set: &PrintSettings, marks: &PrinterMarks, bleed: [f64; 4], image
     match set.scaling {
         PrintScaling::None => Some((1.0, 1.0)),
         PrintScaling::Fit => {
-            // The largest scale whose artboard with its bleed and marks fits: the marks reach
-            // further when a larger scale grows the bleed.
-            let fit = |s: f64| {
-                let (_, most) = reach_around(marks, bleed, (s, s));
-                ((imageable.width() - most[2] - most[3]) / r.width()).min((imageable.height() - most[0] - most[1]) / r.height())
+            // Bleed scales with the art. Fitting their combined size gives an upper bound;
+            // the marks can only make the printed area larger.
+            let width = imageable.width();
+            let height = imageable.height();
+            let mut high = (width / (r.width() + bleed[2] + bleed[3])).min(height / (r.height() + bleed[0] + bleed[1]));
+            if !(high.is_finite() && high > 0.0) {
+                return None;
+            }
+            if !marks.any() {
+                return Some((high, high));
+            }
+            let fits = |s: f64| {
+                let (_, reach) = reach_around(marks, bleed, (s, s));
+                r.width() * s + reach[2] + reach[3] <= width && r.height() * s + reach[0] + reach[1] <= height
             };
-            let first = fit(1.0);
-            let s = if first <= 1.0 { first } else { fit(first) };
-            (s.is_finite() && s > 0.0).then_some((s, s))
+            if fits(high) {
+                return Some((high, high));
+            }
+            // At positive scales the marks' reach cannot shrink as the bleed grows. Keep the
+            // best feasible scale so a fit never crops the art or leaves room it could use.
+            let mut low = 0.0_f64;
+            for _ in 0..64 {
+                let candidate = low.midpoint(high);
+                if candidate <= low || candidate >= high {
+                    break;
+                }
+                if fits(candidate) {
+                    low = candidate;
+                } else {
+                    high = candidate;
+                }
+            }
+            (low > 0.0).then_some((low, low))
         }
         _ => Some((set.scale.width / 100.0, set.scale.height / 100.0)),
     }

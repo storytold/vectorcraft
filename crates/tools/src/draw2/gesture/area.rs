@@ -6,17 +6,21 @@
 //! pieces it added segments to. A piece's outline then loses the parts that lie inside the area
 //! of another piece, found through a grid of squares that lists the segments near each square, so
 //! the pieces show as one outline. When the tip's angle or roundness varies, each segment has its
-//! own space where its tip is round, and the grid is on the page. One call takes at most [`POINTS_PER_CALL`] new points and does at most
-//! [`WORK_PER_CALL`] units of work, plus the one step it was in; what is left waits for the next
-//! call ([`AreaPreview::pending`]). Until then a piece shows the outline it last finished, and the
-//! points not yet taken show as a thin line. The settled pieces show as paths of up to
-//! [`BLOCK_PIECES`] pieces each, and a call joins again only the paths whose pieces changed, at
-//! most [`JOIN_PIECES_PER_CALL`] pieces' worth. The grid holds at most [`LISTINGS`] listings.
+//! own space where its tip is round, and the grid is on the page. An Eraser segment takes the tip
+//! halfway along it. A Blob Brush segment along which the tip changes is outlined in parts
+//! ([`Part`]), each the convex hull of the tips at its two ends, and the lines of one part inside
+//! another are left out too. One call takes at most
+//! [`POINTS_PER_CALL`] new points and does at most [`WORK_PER_CALL`] units of work, plus the one
+//! step it was in; what is left waits for the next call ([`AreaPreview::pending`]). Until then a
+//! piece shows the outline it last finished, and the points not yet taken show as a thin line. The
+//! settled pieces show as paths of up to [`BLOCK_PIECES`] pieces each, and a call joins again only
+//! the paths whose pieces changed, at most [`JOIN_PIECES_PER_CALL`] pieces' worth. The grid holds
+//! at most [`LISTINGS`] listings.
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
-use craft_geom::{Affine, BezPath, Line, ParamCurve, PathData, PathEl, PathSeg, Point, SubPath};
+use craft_geom::{Affine, BezPath, Line, ParamCurve, PathData, PathEl, PathSeg, Point, SubPath, Vec2};
 use craft_pathops as po;
 use craft_pathops::{Cap, Join};
 use vectorcraft_brush::Variation;
@@ -29,8 +33,9 @@ pub(super) const PIECE_SEGMENTS: usize = 32;
 /// The most points of a drag one call takes.
 pub(super) const POINTS_PER_CALL: usize = 256;
 /// The most work one call does: one unit for each square of the grid a segment is listed in, and
-/// for each segment of the drag a piece of an outline is checked against. A call stops before the
-/// next point or the next segment of an outline once it has done this much.
+/// for each segment of the drag, or part of one, a piece of an outline is checked against, and
+/// [`PART_WORK`] for each part a segment is outlined in. A call stops before the next point or the
+/// next segment of an outline once it has done this much.
 pub(super) const WORK_PER_CALL: usize = 200_000;
 /// The most segments one square of the grid lists. A segment past them is not listed there, and
 /// the outlines inside its area there still show.
@@ -60,6 +65,31 @@ const CURVE_PIECES: usize = 32;
 /// How far inside another piece's area, as a share of its radius, a piece of an outline must be
 /// to be left out: an outline along the edge of another area still shows.
 const INSIDE: f64 = 5e-3;
+/// How far the tip's reach changes along a Blob Brush segment, as a share of its widest there, for the
+/// segment to be outlined in parts ([`Part`]) and not with the tip halfway along it.
+const PART_CHANGE: f64 = 1e-6;
+/// The most a tip turns along one part of a segment, in degrees.
+const PART_TURN: f64 = 30.0;
+/// The most parts between two jumps of the tip before they are halved: a tip turns at most once round
+/// along a segment.
+const PARTS: usize = 12;
+/// How far the tip halfway along a part may be from the hull of the tips at its ends, as a share of
+/// the tip's widest radius along the segment, before the part is halved.
+const BULGE: f64 = 0.06;
+/// The most halvings between two jumps of the tip.
+const HALVINGS: usize = 24;
+/// How far from a jump of the tip along a segment, as a share of it, the tips beside it are read.
+const BESIDE: f64 = 1e-9;
+/// The work each part of a segment outlined in parts counts as ([`WORK_PER_CALL`]).
+const PART_WORK: usize = 256;
+/// How many directions, evenly round the circle, a tip's reach is compared in.
+const REACHES: usize = 24;
+/// How many points the outline of a tip at the end of a part has. A side of a part's outline between
+/// two neighboring ones, at most a tenth of the tip's radius long, is checked at its middle.
+const TIP_POINTS: usize = 64;
+/// The least radius a tip that varies along the drag is outlined at when it does not change along a
+/// segment. An outline is fitted to within 0.01 pt whatever its size, over 1% of a 1 pt tip's radius.
+const OUTLINED_RADIUS: f64 = 4.0;
 
 /// What the outline depends on besides the drag's points: a change starts it again.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -70,10 +100,10 @@ pub(super) struct AreaKey {
     pub variation: f64,
     pub angle: f64,
     pub roundness: f64,
-    /// Each segment takes its own tip from the pen's readings at its ends ([`AreaPreview::step`]):
+    /// Each segment takes its own tips from the pen's readings at its ends ([`AreaPreview::step`]):
     /// its own size, and with `shaped` its own angle and roundness.
     pub varies: bool,
-    /// Each segment's tip has its own angle and roundness.
+    /// Each segment's tips have their own angle and roundness.
     pub shaped: bool,
     /// The tips at the points take the pen's pressure there: once the pen presses less than fully,
     /// a point pressed fully takes the tip of full pressure instead of that of a stroke without
@@ -89,6 +119,238 @@ pub(super) struct AreaKey {
 
 /// A tip's angle in degrees, roundness in percent and size in points.
 pub(super) type Tip = [f64; 3];
+
+/// How far `tip`, a Blob Brush's, reaches from its middle in direction `to`.
+fn reach_of([angle, roundness, size]: Tip, to: Vec2) -> f64 {
+    let [a, b, c, d, ..] = blob_tip(angle, roundness).as_coeffs();
+    size.max(MIN_BRUSH_SIZE) / 2.0 * (a * to.x + b * to.y).hypot(c * to.x + d * to.y)
+}
+
+/// A Blob Brush's tip `t` of the way along a segment, from 0 to 1.
+#[derive(Clone, Copy)]
+struct Station {
+    t: f64,
+    tip: Tip,
+    /// Where it is from the segment's start, on the page.
+    at: Vec2,
+    /// How far it reaches from the segment's start in each of [`REACHES`] directions.
+    reach: [f64; REACHES],
+}
+
+impl Station {
+    /// The tip `t` of the way along a segment that goes by `step` and has the tips `tip`.
+    fn new(tip: &dyn Fn(f64) -> Tip, step: Vec2, t: f64) -> Self {
+        let (at, tip) = (step * t, tip(t));
+        let reach = std::array::from_fn(|k| {
+            let to = Vec2::from_angle(std::f64::consts::TAU * k as f64 / REACHES as f64);
+            at.dot(to) + reach_of(tip, to)
+        });
+        Self { t, tip, at, reach }
+    }
+}
+
+/// How far `mid` is from the nearest of the tips blended between `from` and `to`, all of which their
+/// hull covers. A flat tip that turns is thinner than the blend across its short axis, and what the
+/// hull adds there counts as far as the tip does not cross it on its way from `from` to `to`.
+fn off_blend(from: &Station, to: &Station, mid: &Station) -> f64 {
+    let rows = || from.reach.iter().zip(&to.reach).zip(&mid.reach).map(|((a, b), m)| (b - a, m - a));
+    let (dot, len2) = rows().fold((0.0, 0.0), |(dot, len2), (ab, am)| (dot + ab * am, len2 + ab * ab));
+    let along = if len2 > 1e-18 { (dot / len2).clamp(0.0, 1.0) } else { 0.0 };
+    let (sin, cos) = mid.tip[0].to_radians().sin_cos();
+    let across = [Vec2::new(sin, cos), Vec2::new(-sin, -cos)].map(|d| {
+        let [a, b, m] = [from, to, mid].map(|s| (s.at.dot(d), reach_of(s.tip, d)));
+        let blend = (a.0 + a.1) + (b.0 + b.1 - a.0 - a.1) * along;
+        blend - (a.0.max(b.0).max(m.0) + m.1)
+    });
+    rows().map(|(ab, am)| (am - ab * along).abs()).chain(across).fold(0.0, f64::max)
+}
+
+/// Push to `out` the tips after `from` up to and including `to`, along a segment with the tips
+/// `station(t)`: the stretch between them is halved while the tip halfway along it is more than
+/// `most` off their blend and `halvings` are left.
+fn halve(station: &dyn Fn(f64) -> Station, from: &Station, to: &Station, most: f64, halvings: &mut usize, out: &mut Vec<Station>) {
+    if *halvings > 0 {
+        let mid = station((from.t + to.t) / 2.0);
+        if off_blend(from, to, &mid) > most {
+            *halvings -= 1;
+            halve(station, from, &mid, most, halvings, out);
+            halve(station, &mid, to, most, halvings, out);
+            return;
+        }
+    }
+    out.push(*to);
+}
+
+/// The tips along the drag's steps.
+pub(super) struct StepTips<'a> {
+    /// The tip along the step after point `j`, from 0 at its start to 1 at its end.
+    pub at: &'a dyn Fn(usize, f64) -> Tip,
+    /// Where along that step a value jumps from one end of its range to the other.
+    pub jumps: &'a dyn Fn(usize) -> [Option<f64>; 2],
+}
+
+/// The tips one segment takes.
+#[derive(Clone, PartialEq, Debug)]
+struct SegmentTips {
+    /// The tip halfway along it, which the whole of it has when it is not outlined in parts.
+    middle: Tip,
+    /// Its parts, when the tip changes along it: where each starts and ends along the segment, with
+    /// the tips there.
+    parts: Vec<[(f64, Tip); 2]>,
+}
+
+/// The parts of a Blob Brush segment that goes by `step` on the page and along which the tip is
+/// `tip(t)`, `t` from 0 at its start to 1 at its end, and jumps at `jumps`: none where the tip does
+/// not change, else as many between two jumps as keep the tip from turning more than [`PART_TURN`]
+/// along one and the hulls near the tips ([`BULGE`]), as `path.blob` cuts a stroke more finely.
+fn segment_parts(tip: &dyn Fn(f64) -> Tip, step: Vec2, jumps: [Option<f64>; 2]) -> Vec<[(f64, Tip); 2]> {
+    let station = |t: f64| Station::new(tip, step, t);
+    let jumps: Vec<f64> = jumps.into_iter().flatten().collect();
+    let mut cuts: Vec<f64> = jumps.iter().copied().filter(|t| *t > BESIDE && *t < 1.0 - BESIDE).chain([0.0, 1.0]).collect();
+    cuts.sort_by(f64::total_cmp);
+    // A jump at an end of the segment leaves the tip there on its own.
+    let alone = [0.0, 1.0].map(|end| jumps.iter().any(|t| (t - end).abs() <= BESIDE).then(|| [(end, tip(end)); 2]));
+    let mut parts = vec![];
+    // A jump changes the tip.
+    let mut changes = !jumps.is_empty();
+    for w in cuts.windows(2) {
+        let from = if w[0] > 0.0 || alone[0].is_some() { w[0] + BESIDE } else { 0.0 };
+        let to = if w[1] < 1.0 || alone[1].is_some() { w[1] - BESIDE } else { 1.0 };
+        if to <= from {
+            continue;
+        }
+        let at = |k: usize, n: usize| from + (to - from) * k as f64 / n as f64;
+        // Quarters: a tip turned half a turn or more can end as it started.
+        let quarters: [Tip; 5] = std::array::from_fn(|k| tip(at(k, 4)));
+        let widest = quarters.iter().map(|q| q[2].max(MIN_BRUSH_SIZE) / 2.0).fold(0.0, f64::max);
+        changes |= (0..REACHES / 2).any(|k| {
+            let to = Vec2::from_angle(std::f64::consts::TAU * k as f64 / REACHES as f64);
+            quarters.iter().any(|q| (reach_of(*q, to) - reach_of(quarters[0], to)).abs() > PART_CHANGE * widest)
+        });
+        // A round tip turned is the same tip.
+        let turn: f64 = if quarters.iter().any(|q| q[1] < 100.0) {
+            quarters.windows(2).map(|q| craft_geom::normalize_deg(q[1][0] - q[0][0]).abs()).sum()
+        } else {
+            0.0
+        };
+        let n = ((turn / PART_TURN).ceil() as usize).clamp(1, PARTS);
+        let mut last = station(from);
+        let mut kept = vec![last];
+        let mut halvings = HALVINGS;
+        for k in 1..=n {
+            let next = station(at(k, n));
+            halve(&station, &last, &next, BULGE * widest, &mut halvings, &mut kept);
+            last = next;
+        }
+        parts.extend(kept.windows(2).map(|w| [(w[0].t, w[0].tip), (w[1].t, w[1].tip)]));
+    }
+    parts.extend(alone.into_iter().flatten());
+    if changes { parts } else { vec![] }
+}
+
+/// A stretch of a segment along which the tip changes: its area is the convex hull of the tips at its
+/// ends.
+struct Part {
+    /// The tips at its ends: where each is, and the map from the circle of radius 1 to it, in the
+    /// grid's space.
+    ends: [(Point, Affine); 2],
+    /// The hull with both tips less the edge ([`INSIDE`]), its points in order round it: a line
+    /// inside it does not show.
+    inner: Vec<Point>,
+}
+
+impl Part {
+    fn new(ends: [(Point, Affine); 2]) -> Self {
+        Self { ends, inner: hull(ends, 1.0 - INSIDE).into_iter().map(|c| c.at).collect() }
+    }
+    /// Does `q` lie inside its area by more than the edge?
+    fn holds(&self, q: Point) -> bool {
+        let [first, rest @ ..] = &self.inner[..] else { return false };
+        // The points round the hull in order of the way they are seen from the first one.
+        let i = rest.partition_point(|p| (*p - *first).cross(q - *first) > 0.0);
+        i > 0 && rest.get(i).is_some_and(|next| (*next - rest[i - 1]).cross(q - rest[i - 1]) > 0.0)
+    }
+    /// The stretch of `line`, as from and to along it, that lies inside its area by more than the
+    /// edge; `None` when no point of the line does.
+    fn span(&self, line: Line) -> Option<(f64, f64)> {
+        let along = line.p1 - line.p0;
+        let (mut lo, mut hi) = (f64::NEG_INFINITY, f64::INFINITY);
+        for (a, b) in self.inner.iter().zip(self.inner.iter().cycle().skip(1)) {
+            let (at, rate) = ((*b - *a).cross(line.p0 - *a), (*b - *a).cross(along));
+            if rate > 0.0 {
+                lo = lo.max(-at / rate);
+            } else if rate < 0.0 {
+                hi = hi.min(-at / rate);
+            } else if at <= 0.0 {
+                return None;
+            }
+        }
+        (lo < hi && lo.is_finite() && hi.is_finite()).then_some((lo, hi))
+    }
+}
+
+/// A corner of a [`hull`].
+#[derive(Clone, Copy)]
+struct Corner {
+    at: Point,
+    /// Which of the two tips it is on, and which of the [`TIP_POINTS`] points round that tip it is.
+    tip: usize,
+    k: usize,
+}
+
+impl Corner {
+    /// Is the side from here to `next` round one tip, not a straight one that joins two tips?
+    fn round_to(self, next: Self) -> bool {
+        self.tip == next.tip && matches!(self.k.abs_diff(next.k), 1 | LAST_TIP_POINT)
+    }
+}
+
+/// The last of the points round a tip, next to the first.
+const LAST_TIP_POINT: usize = TIP_POINTS - 1;
+
+/// The convex hull of the tips `ends` ([`Part::ends`]) at `scale` of their size: its corners in order
+/// round it, each seen counter-clockwise from the one before where y goes up.
+fn hull(ends: [(Point, Affine); 2], scale: f64) -> Vec<Corner> {
+    let round = |k: usize| Vec2::from_angle(std::f64::consts::TAU * k as f64 / TIP_POINTS as f64) * scale;
+    let corners = ends
+        .iter()
+        .enumerate()
+        .flat_map(|(tip, &(middle, map))| (0..TIP_POINTS).map(move |k| Corner { at: middle + (map * round(k).to_point()).to_vec2(), tip, k }));
+    let mut pts: Vec<Corner> = corners.collect();
+    pts.sort_by(|a, b| a.at.x.total_cmp(&b.at.x).then(a.at.y.total_cmp(&b.at.y)));
+    pts.dedup_by(|a, b| a.at == b.at);
+    // The two sides of the hull, from the first point to the last and back.
+    let side = |pts: &mut dyn Iterator<Item = Corner>| {
+        let mut out: Vec<Corner> = vec![];
+        for p in pts {
+            while let [.., a, b] = out[..]
+                && (b.at - a.at).cross(p.at - a.at) <= 0.0
+            {
+                out.pop();
+            }
+            out.push(p);
+        }
+        out.pop();
+        out
+    };
+    let mut out = side(&mut pts.iter().copied());
+    out.extend(side(&mut pts.iter().rev().copied()));
+    out
+}
+
+/// A segment of an outline.
+#[derive(Clone, Copy)]
+struct Side {
+    seg: PathSeg,
+    /// It starts a contour.
+    starts: bool,
+    /// It ends a closed contour.
+    closes: bool,
+    /// The part of the piece's one segment whose outline it is on, for a segment in parts.
+    part: usize,
+    /// It is one of the short sides round a tip of that part ([`Corner::round_to`]).
+    round: bool,
+}
 
 /// The work of the last call.
 #[derive(Clone, Copy, Default, Debug)]
@@ -127,9 +389,8 @@ struct Block {
 struct Piece {
     from: usize,
     to: usize,
-    /// Its outline where the tip is round, segment by segment: the segment, whether it starts a
-    /// contour and whether it ends a closed one.
-    outline: Vec<(PathSeg, bool, bool)>,
+    /// Its outline in the grid's space, segment by segment, each part's after the one before.
+    outline: Vec<Side>,
     /// The part of its outline that shows, on the page.
     shown: BezPath,
 }
@@ -157,14 +418,17 @@ pub(super) struct AreaPreview {
     sq: Vec<Point>,
     /// The last point taken, on the page.
     last: Point,
-    /// The tip halfway along the last segment taken, when the tip varies along the drag.
-    last_middle: Option<Tip>,
-    /// The tip's radius along each segment, where its tip is round. It is also as far as the
-    /// segment's area reaches from the segment in the grid's space.
+    /// The tips of the last segment taken, when the tip varies along the drag (empty otherwise).
+    last_tips: Option<SegmentTips>,
+    /// The tip's radius along each segment, where its tip is round, the largest at the ends of its
+    /// parts. It is also as far as the segment's area reaches from the segment in the grid's space.
     radius: Vec<f64>,
-    /// The map from the grid's space to the space where each segment's tip is round, when each
-    /// segment's tip has its own angle and roundness (empty otherwise: the grid's space).
+    /// The map from the grid's space to the space where the tip halfway along each segment is round,
+    /// when each segment's tip has its own angle and roundness (empty otherwise: the grid's space).
     to_round: Vec<Affine>,
+    /// The parts of each segment, when the tip varies along the drag; none for a segment with one
+    /// tip.
+    parts: Vec<Vec<Part>>,
     pieces: Vec<Piece>,
     squares: HashMap<(i64, i64), Vec<u32>>,
     /// How many listings the squares hold ([`LISTINGS`]).
@@ -196,9 +460,10 @@ impl AreaPreview {
             side: widest.max(MIN_BRUSH_SIZE),
             sq: vec![],
             last: first,
-            last_middle: None,
+            last_tips: None,
             radius: vec![],
             to_round: vec![],
+            parts: vec![],
             pieces: vec![],
             squares: HashMap::new(),
             listed: 0,
@@ -240,22 +505,21 @@ impl AreaPreview {
     }
 
     /// Take the points of the drag `pts` added since the last call and check outlines, within this
-    /// call's limits. When the tip varies along the drag, segment `j` takes `middle(j)`, the tip
-    /// halfway along it. A last segment whose tip halfway along it changed since it was taken (a pen
-    /// turned or tilted in place at its end) takes the new tip, also where the tip at its end stays
-    /// the same (a size held at its least).
-    pub(super) fn step(&mut self, pts: &[Point], middle: &dyn Fn(usize) -> Tip) {
+    /// call's limits. When the tip varies along the drag, each segment takes [`Self::tips_of`] it from
+    /// `tips`. A last segment whose tips changed since it was taken (a pen turned or tilted in place
+    /// at its end) takes the new ones, also where the tip at its end stays the same (a size held at
+    /// its least).
+    pub(super) fn step(&mut self, pts: &[Point], tips: &StepTips) {
         self.work = AreaWork::default();
         let mut changed = BTreeSet::new();
         if self.key.varies
             && let Some(j) = self.sq.len().checked_sub(2)
-            && self.last_middle.is_some_and(|t| t != middle(j))
+            && let now = self.tips_of(j, tips)
+            && self.last_tips.as_ref() != Some(&now)
         {
             let k = self.piece_of(j);
             let old = self.radius[j];
-            let tip = middle(j);
-            self.set_tip(j, tip);
-            self.last_middle = Some(tip);
+            self.set_tips(j, now);
             changed.insert(k);
             // The pieces near the old tip or the new one are checked again.
             let new = self.radius[j];
@@ -271,9 +535,7 @@ impl AreaPreview {
             let Some(j) = i.checked_sub(1) else { continue };
             if self.key.varies {
                 self.radius.push(0.0);
-                let tip = middle(j);
-                self.set_tip(j, tip);
-                self.last_middle = Some(tip);
+                self.set_tips(j, self.tips_of(j, tips));
             } else {
                 self.radius.push(self.key.size / 2.0);
             }
@@ -291,22 +553,104 @@ impl AreaPreview {
         self.check_some();
     }
 
-    /// Give segment `j` the tip `[angle, roundness, size]`, the tip halfway along it: its radius,
-    /// and with `shaped` the map to the space where that tip is round.
-    fn set_tip(&mut self, j: usize, [angle, roundness, size]: Tip) {
-        self.radius[j] = size.max(MIN_BRUSH_SIZE) / 2.0;
-        if self.key.shaped {
-            let round = eraser_tip(angle, roundness).inverse();
+    /// The tips of segment `j`: for the Eraser the one halfway along it, which `path.eraseRegion`
+    /// sweeps along it, and for the Blob Brush those along it, as `path.blob` paints them
+    /// ([`segment_parts`]).
+    fn tips_of(&self, j: usize, tips: &StepTips) -> SegmentTips {
+        let at = |t: f64| (tips.at)(j, t);
+        let step = self.stretch * self.sq[j + 1] - self.stretch * self.sq[j];
+        SegmentTips { middle: at(0.5), parts: if self.key.blob { segment_parts(&at, step, (tips.jumps)(j)) } else { vec![] } }
+    }
+
+    /// Give segment `j`, the last one taken, the tips `tips` ([`Self::tips_of`]): its radius, with
+    /// `shaped` the map to the space where the tip halfway along it is round, and its parts.
+    fn set_tips(&mut self, j: usize, tips: SegmentTips) {
+        let AreaKey { blob, shaped, .. } = self.key;
+        let shape = |[angle, roundness, _]: Tip| match (shaped, blob) {
+            (false, _) => Affine::IDENTITY,
+            (true, true) => blob_tip(angle, roundness),
+            (true, false) => eraser_tip(angle, roundness),
+        };
+        let radius = |[_, _, size]: Tip| size.max(MIN_BRUSH_SIZE) / 2.0;
+        let (from, to) = (self.sq[j], self.sq[j + 1]);
+        let end = |(t, tip): (f64, Tip)| (from.lerp(to, t), shape(tip) * Affine::scale(radius(tip)));
+        let parts: Vec<Part> = tips.parts.iter().map(|ends| Part::new(ends.map(end))).collect();
+        self.radius[j] = tips.parts.iter().flatten().map(|(_, tip)| radius(*tip)).reduce(f64::max).unwrap_or_else(|| radius(tips.middle));
+        if shaped {
+            let round = shape(tips.middle).inverse();
             match self.to_round.get_mut(j) {
                 Some(m) => *m = round,
                 None => self.to_round.push(round),
             }
         }
+        self.work.work += PART_WORK * parts.len();
+        match self.parts.get_mut(j) {
+            Some(s) => *s = parts,
+            None => self.parts.push(parts),
+        }
+        self.last_tips = Some(tips);
     }
 
-    /// The map from the grid's space to the space where segment `m`'s tip is round.
-    fn round_of(&self, m: usize) -> Affine {
-        self.to_round.get(m).copied().unwrap_or(Affine::IDENTITY)
+    /// The parts of segment `m`: none when it has one tip.
+    fn parts_of(&self, m: usize) -> &[Part] {
+        self.parts.get(m).map_or(&[], Vec::as_slice)
+    }
+
+    /// Segment `m`, which has one tip, where that tip is round: the map there, its ends and the tip's
+    /// radius.
+    fn whole(&self, m: usize) -> (Affine, Point, Point, f64) {
+        let round = self.to_round.get(m).copied().unwrap_or(Affine::IDENTITY);
+        (round, round * self.sq[m], round * self.sq[m + 1], self.radius[m])
+    }
+
+    /// Do all of `points`, in the grid's space, lie inside the area of segment `m`, or of one of its
+    /// parts, by more than the edge ([`INSIDE`])? Adds the areas they were tested against to `tested`.
+    fn holds(&self, m: usize, points: &[Point], tested: &mut usize) -> bool {
+        let parts = self.parts_of(m);
+        if parts.is_empty() {
+            *tested += 1;
+            let (round, a, b, radius) = self.whole(m);
+            return points.iter().all(|q| distance_to_segment(round * *q, a, b) < radius * (1.0 - INSIDE));
+        }
+        parts.iter().any(|p| {
+            *tested += 1;
+            points.iter().all(|q| p.holds(*q))
+        })
+    }
+
+    /// Do all of `points` lie inside the area of one segment of the drag other than `own`, or of one
+    /// part of `own` other than `part`? The areas nearest along the drag, which hold most such points,
+    /// are tested first.
+    fn covered(&mut self, points: &[Point], own: usize, part: usize) -> bool {
+        let mut tested = 1;
+        let parts = self.parts_of(own);
+        let mut beside = (1..parts.len()).flat_map(|k| [Some(part + k), part.checked_sub(k)]).flatten().filter_map(|i| parts.get(i));
+        let in_own = beside.any(|p| {
+            tested += 1;
+            points.iter().all(|q| p.holds(*q))
+        });
+        // An area that holds them all is listed in the square of each of them.
+        let square = points.first().and_then(|q| self.square(*q));
+        let listed = square.and_then(|key| self.squares.get(&key)).map_or(&[][..], Vec::as_slice);
+        // The squares list the segments in the drag's order.
+        let at = listed.partition_point(|m| (*m as usize) < own);
+        let outward =
+            (0..listed.len()).flat_map(|k| [Some(at + k), at.checked_sub(k + 1)]).flatten().filter_map(|i| listed.get(i)).map(|m| *m as usize);
+        let covered = in_own || outward.chain(self.wide.iter().copied()).any(|m| m != own && self.holds(m, points, &mut tested));
+        self.work.work += tested;
+        covered
+    }
+
+    /// The stretches of `line` that lie inside the area of segment `m`, less its part `but`, by more
+    /// than the edge ([`INSIDE`]).
+    fn spans(&self, m: usize, but: Option<usize>, line: Line) -> Vec<(f64, f64)> {
+        let parts = self.parts_of(m);
+        if parts.is_empty() {
+            let (round, a, b, radius) = self.whole(m);
+            // A map keeps a line's points where they are along it.
+            return if but.is_none() { capsule_span(round * line, a, b, radius * (1.0 - INSIDE)).into_iter().collect() } else { vec![] };
+        }
+        parts.iter().enumerate().filter(|(i, _)| Some(*i) != but).filter_map(|(_, p)| p.span(line)).collect()
     }
 
     /// The paths to show: the settled pieces' outlines, joined [`BLOCK_PIECES`] at a time, the
@@ -446,22 +790,44 @@ impl AreaPreview {
     fn outline_piece(&mut self, k: usize) {
         let settled = self.settled_count();
         let Some(p) = self.pieces.get(k) else { return };
-        let width = 2.0 * self.radius[p.from];
         self.work.outlined += p.to + 1 - p.from;
-        // A piece whose tip has its own angle and roundness (one segment) is outlined where that
-        // tip is round and taken back to the grid's space.
-        let area = match self.to_round.get(p.from) {
-            Some(&round) => {
-                let pts = [round * self.sq[p.from], round * self.sq[p.to]];
-                round.inverse()
-                    * po::outline_stroke(&PathData::single(SubPath::polyline(&pts, false)), width, Cap::Round, Join::Round, 4.0).to_bezpath()
-            }
-            None => {
-                let pts = &self.sq[p.from..=p.to];
-                po::outline_stroke(&PathData::single(SubPath::polyline(pts, false)), width, Cap::Round, Join::Round, 4.0).to_bezpath()
-            }
+        let swept = |pts: &[Point], radius: f64| {
+            po::outline_stroke(&PathData::single(SubPath::polyline(pts, false)), 2.0 * radius, Cap::Round, Join::Round, 4.0).to_bezpath()
         };
-        let outline = segments(&area);
+        let (area, outline) = if self.key.varies {
+            let (mut area, mut outline) = (BezPath::new(), vec![]);
+            for (i, part) in self.parts_of(p.from).iter().enumerate() {
+                let mut one = BezPath::new();
+                let corners = hull(part.ends, 1.0);
+                for (k, c) in corners.iter().enumerate() {
+                    if k == 0 {
+                        one.move_to(c.at);
+                    } else {
+                        one.line_to(c.at);
+                    }
+                }
+                one.close_path();
+                // One side from each corner to the next, the last one back to the first.
+                let next = corners.iter().cycle().skip(1);
+                outline
+                    .extend(segments(&one, i).into_iter().zip(corners.iter().zip(next)).map(|(side, (a, b))| Side { round: a.round_to(*b), ..side }));
+                area.extend(one);
+            }
+            if outline.is_empty() {
+                // Its one segment is outlined where its tip is round and taken back to the grid's
+                // space, a small tip's enlarged about the segment's start ([`OUTLINED_RADIUS`]).
+                let (round, a, b, radius) = self.whole(p.from);
+                let up = (OUTLINED_RADIUS / radius).max(1.0);
+                let enlarged = swept(&[Point::ZERO, ((b - a) * up).to_point()], radius * up);
+                area = round.inverse() * Affine::translate(a.to_vec2()) * Affine::scale(1.0 / up) * enlarged;
+                outline = segments(&area, 0);
+            }
+            (area, outline)
+        } else {
+            let area = swept(&self.sq[p.from..=p.to], self.radius[p.from]);
+            let outline = segments(&area, 0);
+            (area, outline)
+        };
         let shown = self.stretch * area;
         if let Some(p) = self.pieces.get_mut(k) {
             p.outline = outline;
@@ -488,7 +854,7 @@ impl AreaPreview {
                 },
             };
             let Some(p) = self.pieces.get(c.piece) else { continue };
-            let Some(&(seg, starts, closes)) = p.outline.get(c.at) else {
+            let Some(&Side { seg, starts, closes, part, round }) = p.outline.get(c.at) else {
                 // The whole outline is checked.
                 let settled = self.settled_count();
                 let shown = self.stretch * std::mem::take(&mut c.out);
@@ -505,7 +871,7 @@ impl AreaPreview {
                 c.pen = None;
                 c.whole = true;
             }
-            let runs = self.visible(seg, own);
+            let runs = self.visible(seg, own, part, round);
             if !matches!(runs[..], [(a, b)] if a == 0.0 && b == 1.0) {
                 c.whole = false;
             }
@@ -531,18 +897,27 @@ impl AreaPreview {
         out.retain(|m| !own.contains(m));
         out.sort_unstable();
         out.dedup();
+        // Each part of a segment in parts is one more area to check against.
+        self.work.work += out.iter().chain([&own.start]).filter_map(|m| self.parts.get(*m)).map(Vec::len).sum::<usize>();
         out
     }
 
     /// The stretches of `seg` (from and to, 0 at its start, 1 at its end) that lie inside no area
-    /// of a segment of the drag but `own`.
-    fn visible(&mut self, seg: PathSeg, own: std::ops::Range<usize>) -> Vec<(f64, f64)> {
-        // Each segment's area is tested where its tip is round.
-        let inside = |s: &Self, q: Point, m: usize| {
-            let round = s.round_of(m);
-            distance_to_segment(round * q, round * s.sq[m], round * s.sq[m + 1]) < s.radius[m] * (1.0 - INSIDE)
-        };
+    /// of a segment of the drag but `own`, nor in another part of `own` than `part` when it is a
+    /// segment in parts. Each area is tested where its tip is round. A side with `round` shows
+    /// whole or not at all ([`Side::round`]).
+    fn visible(&mut self, seg: PathSeg, own: std::ops::Range<usize>, part: usize, round: bool) -> Vec<(f64, f64)> {
         match seg {
+            PathSeg::Line(line) if round => {
+                if self.covered(&[line.p0.midpoint(line.p1)], own.start, part) {
+                    vec![]
+                } else {
+                    vec![(0.0, 1.0)]
+                }
+            }
+            // A straight side of a part, with both ends inside one area: areas are convex, so all of
+            // it is.
+            PathSeg::Line(line) if !self.parts_of(own.start).is_empty() && self.covered(&[line.p0, line.p1], own.start, part) => vec![],
             PathSeg::Line(line) => {
                 let len = line.p0.distance(line.p1);
                 let n = (len / self.side).ceil().max(1.0);
@@ -569,14 +944,8 @@ impl AreaPreview {
                     keys
                 };
                 let near = self.candidates(keys, &own);
-                // A map keeps a line's points where they are along it.
-                let spans = near
-                    .iter()
-                    .filter_map(|&m| {
-                        let round = self.round_of(m);
-                        capsule_span(round * line, round * self.sq[m], round * self.sq[m + 1], self.radius[m] * (1.0 - INSIDE))
-                    })
-                    .collect();
+                let mut spans = self.spans(own.start, Some(part), line);
+                spans.extend(near.iter().flat_map(|m| self.spans(*m, None, line)));
                 gaps(&merge_spans(spans))
             }
             _ => {
@@ -590,7 +959,7 @@ impl AreaPreview {
                 for i in 0..n {
                     let mid = seg.eval((i as f64 + 0.5) / n as f64);
                     let near = self.candidates(self.square(mid), &own);
-                    shows.push(!near.iter().any(|&m| inside(self, mid, m)));
+                    shows.push(!near.iter().any(|m| self.holds(*m, &[mid], &mut 0)));
                 }
                 let mut runs: Vec<(f64, f64)> = vec![];
                 for (i, show) in shows.into_iter().enumerate() {
@@ -609,9 +978,9 @@ impl AreaPreview {
     }
 }
 
-/// The segments of `path`: each with whether it starts a contour and whether it ends a closed one.
-fn segments(path: &BezPath) -> Vec<(PathSeg, bool, bool)> {
-    let mut out: Vec<(PathSeg, bool, bool)> = vec![];
+/// The segments of `path`, the outline of part `part` of a segment of the drag.
+fn segments(path: &BezPath, part: usize) -> Vec<Side> {
+    let mut out: Vec<Side> = vec![];
     let (mut start, mut pen, mut first) = (Point::ZERO, Point::ZERO, true);
     for el in path.elements() {
         let seg = match *el {
@@ -624,18 +993,18 @@ fn segments(path: &BezPath) -> Vec<(PathSeg, bool, bool)> {
             PathEl::CurveTo(p1, p2, p3) => PathSeg::Cubic(craft_geom::CubicBez::new(pen, p1, p2, p3)),
             PathEl::ClosePath => {
                 if pen != start {
-                    out.push((PathSeg::Line(Line::new(pen, start)), first, false));
+                    out.push(Side { seg: PathSeg::Line(Line::new(pen, start)), starts: first, closes: false, part, round: false });
                     first = false;
                 }
                 if !first && let Some(last) = out.last_mut() {
-                    last.2 = true;
+                    last.closes = true;
                 }
                 pen = start;
                 first = true;
                 continue;
             }
         };
-        out.push((seg, first, false));
+        out.push(Side { seg, starts: first, closes: false, part, round: false });
         first = false;
         pen = seg.end();
     }
@@ -697,7 +1066,7 @@ fn capsule_span(line: Line, a: Point, b: Point, rad: f64) -> Option<(f64, f64)> 
     let len = e.hypot();
     if len > 0.0 {
         let u = e / len;
-        let n = craft_geom::Vec2::new(-u.y, u.x);
+        let n = Vec2::new(-u.y, u.x);
         let (mut s0, mut s1) = (f64::NEG_INFINITY, f64::INFINITY);
         for (at, rate, min, max) in [((p - a).dot(u), d.dot(u), 0.0, len), ((p - a).dot(n), d.dot(n), -rad, rad)] {
             if rate == 0.0 {

@@ -7,7 +7,6 @@ use serde_json::{Value, json};
 use vectorcraft_color::cms::{Lab, delta_e2000};
 use vectorcraft_color::{Color, Paint, Swatch};
 use vectorcraft_doc::swatches::color_name;
-use vectorcraft_doc::{Document, NodeId, NodeKind};
 
 use super::super::super::colorcmds::recolor_links;
 use super::super::super::menucmds::squash;
@@ -16,10 +15,10 @@ use super::super::super::{bad, checked_ids_or_selection, color_value, index, swi
 use super::super::arrange::whole_in;
 use crate::{Result, Session};
 
+use vectorcraft_addons::color::nearest::art_colors;
+
 const FIND: &str = "addon.color.nearestSwatch";
 const APPLY: &str = "addon.color.applyNearestSwatch";
-/// The most colours of the selection looked up.
-const MAX_COLORS: usize = 100;
 
 /// The `library` param ([`DOCUMENT_SWATCHES`] when left out) and its colour swatches with their Lab
 /// values.
@@ -43,48 +42,15 @@ fn candidates(s: &Session, p: &Value, cmd: &str) -> Result<(String, Vec<(Swatch,
 /// The `count` swatches of `among` closest to `c`, closest first, with their difference (ΔE 2000).
 fn nearest(among: &[(Swatch, Lab)], c: Color, count: usize) -> Vec<(&Swatch, f32)> {
     let lab = c.to_lab();
-    let mut v: Vec<(&Swatch, f32)> = among.iter().map(|(w, l)| (w, delta_e2000(*l, lab))).collect();
+    let scores = among.iter().map(|(w, l)| (w, delta_e2000(*l, lab)));
+    if count == 1 {
+        // A stable sort puts the first of equally close swatches first, as min_by does.
+        return scores.min_by(|a, b| a.1.total_cmp(&b.1)).into_iter().collect();
+    }
+    let mut v: Vec<(&Swatch, f32)> = scores.collect();
     v.sort_by(|a, b| a.1.total_cmp(&b.1));
     v.truncate(count);
     v
-}
-
-/// The solid colours and gradient stops of the fills (`fill`) and strokes (`stroke`) of `ids`, of
-/// everything inside them and of their type, once each and at most [`MAX_COLORS`].
-fn art_colors(d: &Document, ids: &[NodeId], fill: bool, stroke: bool) -> Vec<Color> {
-    let mut out: Vec<Color> = vec![];
-    let mut add = |p: &Paint| {
-        let colors: Vec<Color> = match p {
-            Paint::Solid { color, .. } => vec![*color],
-            Paint::Gradient(g) => g.gradient.stops.iter().map(|s| s.color).collect(),
-            _ => vec![],
-        };
-        for c in colors {
-            if out.len() < MAX_COLORS && !out.contains(&c) {
-                out.push(c);
-            }
-        }
-    };
-    for n in ids.iter().filter_map(|id| d.node(*id)) {
-        n.walk(&mut |m| {
-            for it in &m.appearance.items {
-                if if it.is_fill() { fill } else { stroke } {
-                    add(it.paint());
-                }
-            }
-            if let NodeKind::Text(t) = &m.kind {
-                for r in &t.runs {
-                    if fill {
-                        add(&r.style.fill);
-                    }
-                    if stroke {
-                        add(&r.style.stroke);
-                    }
-                }
-            }
-        });
-    }
-    out
 }
 
 /// A swatch's name and values as the results give them.
@@ -176,7 +142,7 @@ pub(super) fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     // took; look up every colour if documents with more colours need their own matches.
     let to = |c: Color| -> Option<&Paint> {
         let lab = c.to_lab();
-        paints.iter().min_by(|a, b| delta_e2000(a.0, lab).total_cmp(&delta_e2000(b.0, lab))).map(|(_, p)| p)
+        paints.iter().map(|(l, p)| (p, delta_e2000(*l, lab))).min_by(|a, b| a.1.total_cmp(&b.1)).map(|(p, _)| p)
     };
     let links = |c: &mut Color, link: &mut Option<String>, tint: &mut f32| {
         let Some(Paint::Solid { color, swatch, .. }) = to(*c) else { return false };

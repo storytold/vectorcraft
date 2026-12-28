@@ -1,0 +1,695 @@
+//! Action Studio (`actionStudio.*`): commands are recorded as they run, and the list can be
+//! renamed, locked, grouped, limited and played back.
+
+use serde_json::{Value, json};
+
+use crate::*;
+
+fn session_with_doc() -> Session {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({ "width": 200, "height": 200 })).unwrap();
+    // Recording starts paused; the tests resume it, as the panel does.
+    s.execute("actionStudio.setRecording", &json!({ "paused": false })).unwrap();
+    s
+}
+
+fn list(s: &mut Session) -> Value {
+    s.execute("actionStudio.list", &json!({})).unwrap()["actionStudio"].clone()
+}
+
+fn commands(s: &mut Session) -> Vec<String> {
+    let live = list(s);
+    let mut out = Vec::new();
+    for node in live["nodes"].as_array().unwrap() {
+        match node["kind"].as_str() {
+            Some("entry") => out.push(node["command"].as_str().unwrap().to_string()),
+            Some("group") => {
+                for child in node["children"].as_array().unwrap() {
+                    out.push(child["command"].as_str().unwrap().to_string());
+                }
+            }
+            other => panic!("unknown node kind {other:?}"),
+        }
+    }
+    out
+}
+
+fn entry_id(s: &mut Session, command: &str) -> u64 {
+    let live = list(s);
+    for node in live["nodes"].as_array().unwrap() {
+        if node["kind"] == "entry" && node["command"] == command {
+            return node["id"].as_u64().unwrap();
+        }
+        if node["kind"] == "group" {
+            for child in node["children"].as_array().unwrap() {
+                if child["command"] == command {
+                    return child["id"].as_u64().unwrap();
+                }
+            }
+        }
+    }
+    panic!("no entry for {command} in {live}");
+}
+
+#[test]
+fn commands_are_recorded_as_they_run() {
+    let mut s = session_with_doc();
+    s.execute("shape.rectangle", &json!({ "x": 20, "y": 20, "width": 60, "height": 60 })).unwrap();
+    s.execute("paint.setFill", &json!({ "color": "#ff0000" })).unwrap();
+    let recorded = commands(&mut s);
+    assert!(recorded.contains(&"shape.rectangle".to_string()), "{recorded:?}");
+    assert!(recorded.contains(&"paint.setFill".to_string()), "{recorded:?}");
+    // The Action Studio commands themselves are not recorded.
+    s.execute("actionStudio.list", &json!({})).unwrap();
+    assert_eq!(commands(&mut s), recorded);
+}
+
+#[test]
+fn recording_pauses_stop_new_entries() {
+    let mut s = session_with_doc();
+    s.execute("shape.rectangle", &json!({ "x": 20, "y": 20, "width": 60, "height": 60 })).unwrap();
+    let before = commands(&mut s).len();
+    s.execute("actionStudio.setRecording", &json!({ "paused": true })).unwrap();
+    s.execute("shape.rectangle", &json!({ "x": 90, "y": 20, "width": 60, "height": 60 })).unwrap();
+    assert_eq!(commands(&mut s).len(), before, "a paused recording adds nothing");
+    s.execute("actionStudio.setRecording", &json!({ "paused": false })).unwrap();
+    // Pause one type: rectangles stop being recorded, other commands still are.
+    let rect = entry_id(&mut s, "shape.rectangle");
+    s.execute("actionStudio.setPauseType", &json!({ "id": rect, "paused": true })).unwrap();
+    s.execute("shape.rectangle", &json!({ "x": 20, "y": 90, "width": 60, "height": 60 })).unwrap();
+    s.execute("paint.setFill", &json!({ "color": "#00ff00" })).unwrap();
+    let recorded = commands(&mut s);
+    assert_eq!(recorded.iter().filter(|c| *c == "shape.rectangle").count(), 1, "{recorded:?}");
+    assert!(recorded.contains(&"paint.setFill".to_string()), "{recorded:?}");
+    s.execute("actionStudio.clearPauseTypes", &json!({})).unwrap();
+    s.execute("shape.rectangle", &json!({ "x": 90, "y": 90, "width": 60, "height": 60 })).unwrap();
+    assert_eq!(commands(&mut s).iter().filter(|c| *c == "shape.rectangle").count(), 2);
+}
+
+#[test]
+fn locks_limit_and_clear_hold_in_the_session() {
+    let mut s = session_with_doc();
+    for i in 0..4 {
+        s.execute("shape.rectangle", &json!({ "x": 20 + i * 10, "y": 20, "width": 30, "height": 30 })).unwrap();
+    }
+    let first = entry_id(&mut s, "shape.rectangle");
+    s.execute("actionStudio.setLock", &json!({ "id": first, "lock": "full" })).unwrap();
+    // A locked entry cannot be deleted; an unlocked one can.
+    assert_eq!(s.execute("actionStudio.delete", &json!({ "id": first })).unwrap()["deleted"], false);
+    s.execute("actionStudio.setLimit", &json!({ "limit": 2 })).unwrap();
+    assert_eq!(commands(&mut s).len(), 2, "the limit keeps the locked entry and the newest");
+    assert_eq!(entry_id(&mut s, "shape.rectangle"), first, "the locked entry survived the limit");
+    // Clearing keeps only the locked entry.
+    s.execute("actionStudio.rename", &json!({ "id": first, "name": "Kept" })).unwrap();
+    s.execute("actionStudio.clear", &json!({})).unwrap();
+    let live = list(&mut s);
+    assert_eq!(live["nodes"].as_array().unwrap().len(), 1);
+    assert_eq!(live["nodes"][0]["name"], "Kept");
+}
+
+#[test]
+fn grouping_collects_steps_in_order() {
+    let mut s = session_with_doc();
+    s.execute("shape.rectangle", &json!({ "x": 20, "y": 20, "width": 60, "height": 60 })).unwrap();
+    s.execute("paint.setFill", &json!({ "color": "#ff0000" })).unwrap();
+    let rect = entry_id(&mut s, "shape.rectangle");
+    let fill = entry_id(&mut s, "paint.setFill");
+    let grouped = s.execute("actionStudio.group", &json!({ "id": fill, "target": rect })).unwrap();
+    let group = grouped["group"].as_u64().expect("a group was made");
+    let steps = s.execute("actionStudio.steps", &json!({ "id": group })).unwrap();
+    let names: Vec<&str> = steps["steps"].as_array().unwrap().iter().map(|step| step["command"].as_str().unwrap()).collect();
+    assert_eq!(names, ["shape.rectangle", "paint.setFill"]);
+}
+
+#[test]
+fn playing_an_entry_repeats_it_as_one_undo_step() {
+    let mut s = session_with_doc();
+    let drawn = s.execute("shape.rectangle", &json!({ "x": 20, "y": 20, "width": 60, "height": 60 })).unwrap();
+    let rect_id = drawn["id"].as_u64().unwrap();
+    s.execute("layer.delete", &json!({ "ids": [rect_id] })).unwrap();
+    let undo_before = s.active().unwrap().history.undo.len();
+    let entry = entry_id(&mut s, "shape.rectangle");
+    s.execute("actionStudio.play", &json!({ "id": entry })).unwrap();
+    assert_eq!(s.active().unwrap().history.undo.len(), undo_before + 1, "playback is one undo step");
+    s.execute("select.all", &json!({})).unwrap();
+    assert_eq!(s.active().unwrap().selection.len(), 1, "playing the entry drew the rectangle again");
+    // Playing back did not record new entries.
+    assert_eq!(commands(&mut s).iter().filter(|c| *c == "shape.rectangle").count(), 1);
+}
+
+#[test]
+fn a_recorded_batch_entry_plays_its_steps_without_nesting() {
+    let mut s = session_with_doc();
+    // A preview commit records a `command.batch` entry holding the steps it ran, with the
+    // batch's whole-batch options beside them.
+    let recorded = json!({
+        "label": "Draw, fill and select",
+        "fileAccess": false,
+        "requireSavePath": true,
+        "artboard": 5,
+        "commands": [
+            {
+                "command": "shape.rectangle",
+                "params": { "x": 20, "y": 20, "width": 60, "height": 60 },
+                "fileAccess": true,
+                "standalonePaints": true,
+                "restoredSelection": true,
+                "keepNewArtPaints": true
+            },
+            { "command": "paint.setFill", "params": { "color": "#ff0000" } },
+            {
+                "command": "command.batch",
+                "params": {
+                    "fileAccess": true,
+                    "commands": [{ "command": "shape.rectangle", "params": { "x": 90, "y": 20, "width": 60, "height": 60 } }]
+                }
+            },
+            { "command": "select.allOnArtboard", "params": {} }
+        ]
+    });
+    let batch =
+        std::sync::Arc::make_mut(&mut s.active_mut().unwrap().action_studio).record("Batch".into(), "command.batch".into(), recorded).unwrap();
+    // The exported steps are the batch's own steps.
+    let steps = s.execute("actionStudio.steps", &json!({ "id": batch })).unwrap();
+    let flat = steps["steps"].as_array().unwrap();
+    let names: Vec<&str> = flat.iter().map(|step| step["command"].as_str().unwrap()).collect();
+    assert_eq!(names, ["shape.rectangle", "paint.setFill", "shape.rectangle", "select.allOnArtboard"], "{steps}");
+    // Restrictions combine as the runner combines them: an outer `fileAccess: false`
+    // confines every step, and an outer `requireSavePath: true` requires every step.
+    assert!(flat.iter().all(|step| step["fileAccess"] == false), "{steps}");
+    assert!(flat.iter().all(|step| step["requireSavePath"] == true), "{steps}");
+    // Step execution flags ride along; the recorded artboard resolves into the step's
+    // own parameter, clamped to the document.
+    assert_eq!(flat[0]["standalonePaints"], true);
+    assert_eq!(flat[0]["restoredSelection"], true);
+    assert_eq!(flat[0]["keepNewArtPaints"], true);
+    let last = s.active().and_then(|d| d.doc.artboards.len().checked_sub(1));
+    match last {
+        Some(last) => assert_eq!(flat[3]["params"]["artboard"], json!(last.min(5))),
+        None => assert!(flat[3]["params"].get("artboard").is_none()),
+    }
+    assert!(flat[3].get("artboard").is_none(), "the runner reads the batch option, not a step sibling");
+    // Playing the entry repeats its steps as one batch, not a batch inside a batch.
+    let undo_before = s.active().unwrap().history.undo.len();
+    s.execute("actionStudio.play", &json!({ "id": batch })).unwrap();
+    assert_eq!(s.active().unwrap().history.undo.len(), undo_before + 1, "playback is one undo step");
+    assert_eq!(s.active().unwrap().selection.len(), 2, "playing the batch entry drew both rectangles");
+}
+
+#[test]
+fn a_pdf_password_is_never_recorded() {
+    let mut s = session_with_doc();
+    let before = commands(&mut s).len();
+    s.record_action_studio("document.exportPdf", &json!({ "security": { "openPassword": "secret", "permissionsPassword": "owner" } }));
+    assert_eq!(commands(&mut s).len(), before, "a password-bearing export is not recorded");
+    s.record_action_studio("document.exportPdf", &json!({ "security": { "printing": "high" } }));
+    assert_eq!(commands(&mut s).len(), before + 1, "an export without passwords is recorded");
+    let saved = serde_json::to_string(&list(&mut s)).unwrap();
+    assert!(!saved.contains("secret") && !saved.contains("owner"), "{saved}");
+}
+
+#[test]
+fn taking_back_a_provisional_entry_and_journaling_the_final_one() {
+    let mut s = session_with_doc();
+    let at = s.journal.len();
+    s.execute("shape.rectangle", &json!({ "x": 20, "y": 20, "width": 60, "height": 60 })).unwrap();
+    let before = commands(&mut s).len();
+    // The provisional journal entry and its Action Studio entry go together.
+    assert!(s.take_back_journaled(at, "shape.rectangle").is_some());
+    assert_eq!(commands(&mut s).len(), before - 1, "the provisional Action Studio entry went too");
+    // The final accepted command, with its destination, is recorded instead.
+    assert!(s.journal_written("shape.rectangle", &json!({ "x": 20, "y": 20, "width": 60, "height": 60, "path": "final" })));
+    let live = list(&mut s);
+    let last = live["nodes"].as_array().unwrap().last().unwrap();
+    assert_eq!(last["command"], "shape.rectangle");
+    assert_eq!(last["params"]["path"], "final", "playback repeats the final command");
+}
+
+#[test]
+fn taking_back_a_paused_provisional_keeps_the_older_identical_entry() {
+    let mut s = session_with_doc();
+    let params = json!({ "x": 20, "y": 20, "width": 60, "height": 60 });
+    s.execute("shape.rectangle", &params).unwrap();
+    let before = commands(&mut s).len();
+    s.execute("actionStudio.setRecording", &json!({ "paused": true })).unwrap();
+    let at = s.journal.len();
+    s.execute("shape.rectangle", &params).unwrap();
+    assert_eq!(commands(&mut s).len(), before, "a paused recording adds nothing");
+    assert!(s.take_back_journaled(at, "shape.rectangle").is_some());
+    assert_eq!(commands(&mut s).len(), before, "the take-back leaves the older identical entry");
+}
+
+#[test]
+fn taking_back_a_provisional_entry_restores_the_limit_eviction() {
+    let mut s = session_with_doc();
+    s.execute("actionStudio.setLimit", &json!({ "limit": 1 })).unwrap();
+    s.execute("shape.rectangle", &json!({ "x": 20, "y": 20, "width": 60, "height": 60 })).unwrap();
+    assert_eq!(commands(&mut s).len(), 1);
+    let at = s.journal.len();
+    s.execute("shape.rectangle", &json!({ "x": 90, "y": 20, "width": 60, "height": 60 })).unwrap();
+    assert_eq!(commands(&mut s).len(), 1, "the provisional entry evicts the accepted one at the limit");
+    assert!(s.take_back_journaled(at, "shape.rectangle").is_some());
+    let live = list(&mut s);
+    assert_eq!(live["nodes"][0]["params"]["x"], 20, "canceling brings the evicted entry back");
+}
+
+#[test]
+fn taking_back_two_consecutive_entries_restores_both() {
+    let mut s = session_with_doc();
+    s.execute("actionStudio.setLimit", &json!({ "limit": 1 })).unwrap();
+    s.execute("shape.rectangle", &json!({ "x": 10, "y": 10, "width": 20, "height": 20 })).unwrap();
+    let at1 = s.journal.len();
+    s.execute("shape.rectangle", &json!({ "x": 40, "y": 10, "width": 20, "height": 20 })).unwrap();
+    let at2 = s.journal.len();
+    s.execute("edit.undo", &json!({})).unwrap();
+    // Undo leaves no entry behind; the second rectangle's entry stays.
+    assert_eq!(commands(&mut s), ["shape.rectangle"]);
+    assert!(s.take_back_journaled(at2, "edit.undo").is_some());
+    assert!(s.take_back_journaled(at1, "shape.rectangle").is_some());
+    let live = list(&mut s);
+    assert_eq!(live["nodes"].as_array().unwrap().len(), 1);
+    assert_eq!(live["nodes"][0]["command"], "shape.rectangle");
+    assert_eq!(live["nodes"][0]["params"]["x"], 10);
+}
+
+#[test]
+fn taking_back_a_paused_provisional_never_touches_another_document() {
+    let mut s = session_with_doc();
+    let params = json!({ "x": 20, "y": 20, "width": 60, "height": 60 });
+    s.execute("shape.rectangle", &params).unwrap();
+    let doc_a_count = commands(&mut s).len();
+    // Open a second document, pause its recording, run the same command, and take it back.
+    s.execute("file.new", &json!({ "width": 200, "height": 200 })).unwrap();
+    s.execute("actionStudio.setRecording", &json!({ "paused": true })).unwrap();
+    let at = s.journal.len();
+    s.execute("shape.rectangle", &params).unwrap();
+    assert!(s.take_back_journaled(at, "shape.rectangle").is_some());
+    // Switch back to the first document: its entry must still be intact.
+    // (`document.activate` itself is journaled and recorded into the newly active document.)
+    s.execute("document.activate", &json!({ "index": 0 })).unwrap();
+    let doc_a = commands(&mut s);
+    assert_eq!(doc_a.iter().filter(|c| *c == "shape.rectangle").count(), 1);
+    assert_eq!(doc_a.len(), doc_a_count + 1);
+}
+
+#[test]
+fn non_boolean_switches_and_out_of_range_counts_are_rejected() {
+    let mut s = session_with_doc();
+    s.execute("shape.rectangle", &json!({ "x": 10, "y": 10, "width": 20, "height": 20 })).unwrap();
+    s.execute("paint.setFill", &json!({ "color": "#ff0000" })).unwrap();
+    let rect = entry_id(&mut s, "shape.rectangle");
+    let fill = entry_id(&mut s, "paint.setFill");
+    let group = s.execute("actionStudio.group", &json!({ "id": fill, "target": rect })).unwrap()["group"].as_u64().unwrap();
+
+    for bad in [json!("false"), json!(null), json!(1)] {
+        assert!(s.execute("actionStudio.setPauseType", &json!({ "id": rect, "paused": bad })).is_err());
+        assert!(s.execute("actionStudio.setCollapsed", &json!({ "id": group, "collapsed": bad })).is_err());
+        assert!(s.execute("actionStudio.setRecording", &json!({ "paused": bad })).is_err());
+    }
+    assert!(s.execute("actionStudio.setLimit", &json!({ "limit": vectorcraft_doc::ActionStudio::MAX_LIMIT + 1 })).is_err());
+    assert!(s.execute("actionStudio.setLimit", &json!({ "limit": u64::MAX })).is_err());
+    assert!(s.execute("actionStudio.setLimit", &json!({ "limit": -1 })).is_err());
+    assert!(s.execute("actionStudio.setLimit", &json!({ "limit": 0 })).is_ok());
+    assert!(s.execute("actionStudio.move", &json!({ "id": rect, "index": u64::MAX })).is_err());
+}
+
+#[test]
+fn setting_a_hotkey_clears_the_previous_owner_and_rejects_reserved_keys() {
+    let mut s = session_with_doc();
+    s.execute("shape.rectangle", &json!({ "x": 10, "y": 10, "width": 20, "height": 20 })).unwrap();
+    s.execute("paint.setFill", &json!({ "color": "#ff0000" })).unwrap();
+    let rect = entry_id(&mut s, "shape.rectangle");
+    let fill = entry_id(&mut s, "paint.setFill");
+    s.execute("actionStudio.setHotkey", &json!({ "id": rect, "hotkey": "F9" })).unwrap();
+    s.execute("actionStudio.setHotkey", &json!({ "id": fill, "hotkey": "F9" })).unwrap();
+    assert_eq!(s.active().unwrap().action_studio.find_entry(rect).unwrap().hotkey, None);
+    assert_eq!(s.active().unwrap().action_studio.find_entry(fill).unwrap().hotkey.as_deref(), Some("F9"));
+    for reserved in ["F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F13", "Ctrl+A"] {
+        assert!(s.execute("actionStudio.setHotkey", &json!({ "id": fill, "hotkey": reserved })).is_err(), "{reserved} must be rejected");
+    }
+}
+
+#[test]
+fn played_rotations_use_the_targets_own_pivot() {
+    let mut s = session_with_doc();
+    // An 80x20 rectangle at (60, 60) rotated 90° about its own center (100, 70):
+    // Action Studio omits originRel for centered rotations.
+    s.execute("shape.rectangle", &json!({ "x": 60, "y": 60, "width": 80, "height": 20 })).unwrap();
+    s.execute("object.rotate", &json!({ "angle": 90, "origin": [100, 70] })).unwrap();
+    let id = entry_id(&mut s, "object.rotate");
+    // A second rectangle elsewhere, played on: it turns about its own center, not [100, 70].
+    let second = s.execute("shape.rectangle", &json!({ "x": 140, "y": 140, "width": 40, "height": 10 })).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({ "ids": [second] })).unwrap();
+    let before = s.doc().unwrap().doc.bounds_of(&[NodeId(second)], false).unwrap();
+    s.execute("actionStudio.play", &json!({ "id": id })).unwrap();
+    let after = s.doc().unwrap().doc.bounds_of(&[NodeId(second)], false).unwrap();
+    // Turned about its own center: the center stays put, width and height swap.
+    assert!(after.center().distance(before.center()) < 1e-6, "{before:?} -> {after:?}");
+    assert!((after.width() - before.height()).abs() < 1e-6 && (after.height() - before.width()).abs() < 1e-6, "{before:?} -> {after:?}");
+}
+
+#[test]
+fn parameter_settings_commands_stay_out_of_the_list() {
+    for id in ["brush.options", "brush.objectOptions", "pattern.options", "symbol.options", "magicWand.options", "webExport.settings"] {
+        assert!(Session::action_studio_silent(id), "{id} stays silent");
+    }
+    // Toggles, selection flutters and keystroke text edits flood the list, so they
+    // stay silent too.
+    for id in ["paint.toggleActive", "select.toggle", "text.editRange"] {
+        assert!(Session::action_studio_silent(id), "{id} stays silent");
+    }
+    // Anchor picks, Pen add-anchor, Curvature tool, Split Path, and live-shape property edits
+    // are not recorded in Action Studio.
+    for id in
+        ["select.anchors", "select.anchorsMany", "object.setLiveShape", "path.appendAnchor", "path.curvature", "path.curvatureEdit", "path.split"]
+    {
+        assert!(Session::action_studio_silent(id), "{id} stays silent");
+    }
+    for id in ["shape.rectangle", "paint.setFill", "object.rotate"] {
+        assert!(!Session::action_studio_silent(id), "{id} still records");
+    }
+}
+
+#[test]
+fn setting_entry_params_replays_the_new_params() {
+    let mut s = session_with_doc();
+    s.execute("shape.rectangle", &json!({ "x": 20, "y": 20, "width": 60, "height": 60 })).unwrap();
+    s.execute("paint.setFill", &json!({ "color": "#ff0000" })).unwrap();
+    let fill = entry_id(&mut s, "paint.setFill");
+    s.execute("actionStudio.setParams", &json!({ "id": fill, "params": { "color": "#00ff00" } })).unwrap();
+    let steps = s.execute("actionStudio.steps", &json!({ "id": fill })).unwrap();
+    assert_eq!(steps["steps"][0]["params"], json!({ "color": "#00ff00" }), "playing the entry replays the new params");
+    // Unknown ids, missing or non-object params, and locked entries are errors that change nothing.
+    assert!(s.execute("actionStudio.setParams", &json!({ "id": 9999, "params": {} })).is_err());
+    assert!(s.execute("actionStudio.setParams", &json!({ "id": fill })).is_err());
+    assert!(s.execute("actionStudio.setParams", &json!({ "id": fill, "params": 5 })).is_err());
+    s.execute("actionStudio.setLock", &json!({ "id": fill, "lock": "full" })).unwrap();
+    assert!(s.execute("actionStudio.setParams", &json!({ "id": fill, "params": { "color": "#0000ff" } })).is_err());
+    let steps = s.execute("actionStudio.steps", &json!({ "id": fill })).unwrap();
+    assert_eq!(steps["steps"][0]["params"], json!({ "color": "#00ff00" }), "a refused edit keeps the old params");
+}
+
+#[test]
+fn pdf_place_password_is_never_recorded_or_set_via_params() {
+    let mut s = session_with_doc();
+    let before = commands(&mut s).len();
+    assert!(s.record_action_studio("file.place", &json!({ "path": "x.pdf", "password": "secret" })).is_none());
+    assert_eq!(commands(&mut s).len(), before);
+    s.execute("shape.rectangle", &json!({ "x": 10, "y": 10, "width": 20, "height": 20 })).unwrap();
+    let rect = entry_id(&mut s, "shape.rectangle");
+    assert!(s.execute("actionStudio.setParams", &json!({ "id": rect, "params": { "password": "secret" } })).is_err());
+}
+
+#[test]
+fn actions_keep_rotation_origin_while_action_studio_records_relative_pivot() {
+    let mut s = session_with_doc();
+    // 20x40 rect at (10, 20): center (20, 40), top-left corner (10, 20) -> rel (-0.5, -0.5).
+    s.execute("shape.rectangle", &json!({ "x": 10, "y": 20, "width": 20, "height": 40 })).unwrap();
+    let start = s.journal.len();
+    s.execute("object.rotate", &json!({ "angle": 90, "origin": [10, 20] })).unwrap();
+    let recorded = s.journal_for_action(start);
+    assert_eq!(recorded.last().and_then(|(_, p)| p.get("origin")), Some(&json!([10, 20])), "ordinary actions keep origin");
+    let rot = entry_id(&mut s, "object.rotate");
+    let steps = s.execute("actionStudio.steps", &json!({ "id": rot })).unwrap();
+    let params = &steps["steps"][0]["params"];
+    assert!(params.get("origin").is_none(), "Action Studio drops absolute origin: {params}");
+    let rel = params["originRel"].as_array().expect("Action Studio stores originRel");
+    assert!((rel[0].as_f64().unwrap() - (-0.5)).abs() < 1e-6 && (rel[1].as_f64().unwrap() - (-0.5)).abs() < 1e-6, "rel={rel:?}");
+
+    // Play the same rotation on a larger 40x80 rect at (100, 50): its top-left corner (100, 50)
+    // must stay fixed! Rotating 90° CCW (y-down) about (100, 50) maps (100, 50) -> (100, 50) and
+    // (140, 130) -> (180, 10), so new bounds are [100..180, 10..50].
+    let second = s.execute("shape.rectangle", &json!({ "x": 100, "y": 50, "width": 40, "height": 80 })).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({ "ids": [second] })).unwrap();
+    s.execute("actionStudio.play", &json!({ "id": rot })).unwrap();
+    let after = s.doc().unwrap().doc.bounds_of(&[NodeId(second)], false).unwrap();
+    assert!((after.x0 - 100.0).abs() < 1e-6 && (after.y1 - 50.0).abs() < 1e-6, "rotated about target's own top-left corner: {after:?}");
+    assert!((after.width() - 80.0).abs() < 1e-6 && (after.height() - 40.0).abs() < 1e-6, "{after:?}");
+}
+
+#[test]
+fn record_on_start_pref_starts_new_documents_recording() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({ "width": 200, "height": 200 })).unwrap();
+    assert!(s.active().unwrap().action_studio.recording_paused, "recording starts paused by default");
+    s.execute("prefs.set", &json!({ "key": "actionStudioAutoRecord", "value": true })).unwrap();
+    s.execute("file.new", &json!({ "width": 200, "height": 200 })).unwrap();
+    assert!(!s.active().unwrap().action_studio.recording_paused, "new documents start recording when Record on Start is enabled");
+}
+
+#[test]
+fn action_studio_playback_is_never_recorded_as_a_new_entry() {
+    let mut s = session_with_doc();
+    s.execute("shape.rectangle", &json!({ "x": 10, "y": 10, "width": 20, "height": 20 })).unwrap();
+    let before = commands(&mut s).len();
+    let rect = entry_id(&mut s, "shape.rectangle");
+    s.execute("actionStudio.play", &json!({ "id": rect })).unwrap();
+    assert_eq!(commands(&mut s).len(), before, "playing an entry does not record the playback");
+}
+
+#[test]
+fn transform_matrix_rotation_converts_to_relative_rotate() {
+    let mut s = session_with_doc();
+    // 20x40 rect at (10, 20): center (20, 40), top-left corner (10, 20) -> rel (-0.5, -0.5).
+    s.execute("shape.rectangle", &json!({ "x": 10, "y": 20, "width": 20, "height": 40 })).unwrap();
+    // 90° CCW (y-down) about (10, 20): exactly what the Rotate tool emits via object.transform.
+    let xf = craft_geom::Affine::translate((10.0, 20.0))
+        * craft_geom::Affine::rotate(-90.0_f64.to_radians())
+        * craft_geom::Affine::translate((-10.0, -20.0));
+    let m = xf.as_coeffs();
+    s.execute("object.transform", &json!({ "matrix": [m[0], m[1], m[2], m[3], m[4], m[5]] })).unwrap();
+    let rot = entry_id(&mut s, "object.rotate");
+    let steps = s.execute("actionStudio.steps", &json!({ "id": rot })).unwrap();
+    let params = &steps["steps"][0]["params"];
+    assert!((params["angle"].as_f64().unwrap() - 90.0).abs() < 1e-6, "{params}");
+    let rel = params["originRel"].as_array().expect("originRel recorded from matrix rotation");
+    assert!((rel[0].as_f64().unwrap() - (-0.5)).abs() < 1e-6 && (rel[1].as_f64().unwrap() - (-0.5)).abs() < 1e-6, "rel={rel:?}");
+    // Play on a larger 40x80 rect at (100, 50): its top-left corner (100, 50) must stay fixed.
+    let second = s.execute("shape.rectangle", &json!({ "x": 100, "y": 50, "width": 40, "height": 80 })).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({ "ids": [second] })).unwrap();
+    s.execute("actionStudio.play", &json!({ "id": rot })).unwrap();
+    let after = s.doc().unwrap().doc.bounds_of(&[NodeId(second)], false).unwrap();
+    assert!((after.x0 - 100.0).abs() < 1e-6 && (after.y1 - 50.0).abs() < 1e-6, "rotated about target's own top-left corner: {after:?}");
+}
+
+#[test]
+fn played_effects_target_selection_and_resolve_relative_origin() {
+    let mut s = session_with_doc();
+    let first = s.execute("shape.rectangle", &json!({ "x": 10, "y": 20, "width": 20, "height": 40 })).unwrap()["id"].as_u64().unwrap();
+    s.execute("effect.apply", &json!({ "ids": [first], "effect": "stylize.dropShadow", "params": { "x": 5.0, "y": 5.0 } })).unwrap();
+    let fx_id = entry_id(&mut s, "effect.apply");
+    let second = s.execute("shape.rectangle", &json!({ "x": 100, "y": 50, "width": 40, "height": 80 })).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({ "ids": [second] })).unwrap();
+    let before_first = s.doc().unwrap().doc.node(NodeId(first)).unwrap().appearance.effects.len();
+    let before_second = s.doc().unwrap().doc.node(NodeId(second)).unwrap().appearance.effects.len();
+    s.execute("actionStudio.play", &json!({ "id": fx_id })).unwrap();
+    let after_first = s.doc().unwrap().doc.node(NodeId(first)).unwrap().appearance.effects.len();
+    let after_second = s.doc().unwrap().doc.node(NodeId(second)).unwrap().appearance.effects.len();
+    assert_eq!(after_first, before_first, "playing an effect does not re-apply to the old object id");
+    assert_eq!(after_second, before_second + 1, "playing an effect applies to the selected object");
+
+    // Verify SVG filter `params.origin` is converted to `originRel` on record, preserved in
+    // `actionStudio.steps`, and resolved at step execution time (reflecting earlier moves).
+    s.execute("select.set", &json!({ "ids": [first] })).unwrap();
+    let rec = s.record_action_studio("effect.apply", &json!({ "ids": [first], "effect": "svg.filter", "params": { "origin": [10.0, 20.0] } }));
+    let svg_entry = rec.unwrap().recorded.id.unwrap();
+    let stored = s.active().unwrap().action_studio.find_entry(svg_entry).unwrap().params.clone();
+    assert!(stored["params"].get("origin").is_none(), "absolute origin replaced: {stored}");
+    let rel = stored["params"]["originRel"].as_array().expect("originRel stored");
+    assert!((rel[0].as_f64().unwrap() - (-0.5)).abs() < 1e-6 && (rel[1].as_f64().unwrap() - (-0.5)).abs() < 1e-6);
+    s.execute("select.set", &json!({ "ids": [second] })).unwrap();
+    let steps = s.execute("actionStudio.steps", &json!({ "id": svg_entry })).unwrap();
+    assert!(steps["steps"][0]["params"]["params"].get("origin").is_none(), "steps leave origin unresolved");
+    let step_rel = steps["steps"][0]["params"]["params"]["originRel"].as_array().expect("steps keep originRel");
+    assert!((step_rel[0].as_f64().unwrap() - (-0.5)).abs() < 1e-6 && (step_rel[1].as_f64().unwrap() - (-0.5)).abs() < 1e-6);
+    let mut resolved_step = steps["steps"][0]["params"].clone();
+    s.execute("object.move", &json!({ "ids": [second], "dx": 25.0, "dy": 15.0 })).unwrap();
+    crate::cmd::actionstudio::resolve_effect_origin(&s, &mut resolved_step);
+    let origin = resolved_step["params"]["origin"].as_array().expect("origin resolved after move");
+    assert!((origin[0].as_f64().unwrap() - 125.0).abs() < 1e-6 && (origin[1].as_f64().unwrap() - 65.0).abs() < 1e-6, "origin={origin:?}");
+}
+
+#[test]
+fn playing_inside_a_batch_is_refused_and_direct_batches_are_recorded() {
+    let mut s = session_with_doc();
+    s.execute("shape.rectangle", &json!({ "x": 10, "y": 10, "width": 20, "height": 20 })).unwrap();
+    let rect = entry_id(&mut s, "shape.rectangle");
+    assert!(s.execute("command.batch", &json!({ "commands": [{ "command": "actionStudio.play", "params": { "id": rect } }] })).is_err());
+    s.execute("command.batch", &json!({ "commands": [{ "command": "object.rotate", "params": { "angle": 15, "origin": [10, 10] } }] })).unwrap();
+    assert!(commands(&mut s).contains(&"command.batch".to_string()));
+    let batch_id = entry_id(&mut s, "command.batch");
+    let stored = s.active().unwrap().action_studio.find_entry(batch_id).unwrap().params.clone();
+    assert!(stored["commands"][0]["params"].get("origin").is_none(), "direct batch drops absolute origin: {stored}");
+    assert!(stored["commands"][0]["params"].get("originRel").is_some(), "direct batch keeps originRel: {stored}");
+}
+
+#[test]
+fn committed_preview_batch_with_single_rotation_records_origin_rel() {
+    let mut s = session_with_doc();
+    s.execute("shape.rectangle", &json!({ "x": 20, "y": 20, "width": 40, "height": 20 })).unwrap();
+    s.begin_interaction("Rotate").unwrap();
+    s.preview("command.batch", &json!({ "commands": [{ "command": "object.rotate", "params": { "angle": 30, "origin": [20, 20] } }] })).unwrap();
+    s.commit_interaction().unwrap();
+    let batch_id = entry_id(&mut s, "command.batch");
+    let stored = s.active().unwrap().action_studio.find_entry(batch_id).unwrap().params.clone();
+    assert!(stored["commands"][0]["params"].get("origin").is_none(), "preview batch drops absolute origin: {stored}");
+    assert!(stored["commands"][0]["params"].get("originRel").is_some(), "preview batch keeps originRel: {stored}");
+}
+
+#[test]
+fn effect_apply_with_string_id_plays_back_without_dropping_effect_id() {
+    let mut s = session_with_doc();
+    let first = s.execute("shape.rectangle", &json!({ "x": 10, "y": 10, "width": 40, "height": 40 })).unwrap()["id"].as_u64().unwrap();
+    let rec = s.record_action_studio("effect.apply", &json!({ "id": "stylize.dropShadow", "ids": [first], "params": { "x": 4.0, "y": 4.0 } }));
+    let fx_id = rec.unwrap().recorded.id.unwrap();
+    let steps = s.execute("actionStudio.steps", &json!({ "id": fx_id })).unwrap();
+    assert_eq!(steps["steps"][0]["params"]["id"], "stylize.dropShadow", "string effect id is kept: {steps}");
+    assert!(steps["steps"][0]["params"].get("ids").is_none(), "target ids are stripped: {steps}");
+    let second = s.execute("shape.rectangle", &json!({ "x": 100, "y": 10, "width": 40, "height": 40 })).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({ "ids": [second] })).unwrap();
+    let before = s.doc().unwrap().doc.node(NodeId(second)).unwrap().appearance.effects.len();
+    s.execute("actionStudio.play", &json!({ "id": fx_id })).unwrap();
+    let after = s.doc().unwrap().doc.node(NodeId(second)).unwrap().appearance.effects.len();
+    assert_eq!(after, before + 1, "playing effect.apply with string id succeeds");
+}
+
+#[test]
+fn revert_preserves_recording_paused_and_limit() {
+    let mut s = session_with_doc();
+    s.execute("actionStudio.setLimit", &json!({ "limit": 42 })).unwrap();
+    s.execute("actionStudio.setRecording", &json!({ "paused": false })).unwrap();
+    let doc = (*s.active().unwrap().doc).clone();
+    let idx = s.active_index().unwrap();
+    s.replace_document(idx, doc);
+    assert_eq!(s.active().unwrap().action_studio.limit, 42);
+    assert!(!s.active().unwrap().action_studio.recording_paused);
+}
+
+#[test]
+fn undo_scope_coalesces_repeated_set_props_and_restores_evicted_entries() {
+    let mut s = session_with_doc();
+    let r = s.execute("shape.rectangle", &json!({ "x": 10, "y": 10, "width": 20, "height": 20 })).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({ "ids": [r] })).unwrap();
+    s.execute("actionStudio.setLimit", &json!({ "limit": 3 })).unwrap();
+    s.execute("object.setProps", &json!({ "opacity": 90.0 })).unwrap();
+    s.execute("object.setProps", &json!({ "opacity": 80.0 })).unwrap();
+    let before = commands(&mut s);
+    assert_eq!(before.len(), 3, "at limit: rect + 2 setProps");
+
+    let scope = s.begin_undo_scope().unwrap();
+    for step in [70.0, 60.0, 50.0, 40.0, 30.0] {
+        s.execute("object.setProps", &json!({ "opacity": step })).unwrap();
+    }
+    s.end_undo_scope(scope, false);
+
+    let after = commands(&mut s);
+    assert_eq!(after.len(), 3, "drag leaves one new entry instead of five: {after:?}");
+    let last_id = s.active().unwrap().action_studio.nodes.last().unwrap().id();
+    let last = s.active().unwrap().action_studio.find_entry(last_id).unwrap();
+    assert_eq!(last.command, "object.setProps");
+    assert_eq!(last.params["opacity"].as_f64(), Some(30.0), "keeps final dragged value");
+    assert_eq!(after[0], "object.setProps", "only one older entry evicted, not five");
+}
+
+#[test]
+fn canceling_undo_group_restores_action_studio_list() {
+    let mut s = session_with_doc();
+    let r = s.execute("shape.rectangle", &json!({ "x": 10, "y": 10, "width": 20, "height": 20 })).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({ "ids": [r] })).unwrap();
+    let before = s.active().unwrap().action_studio.clone();
+
+    s.execute("edit.undoGroup.begin", &json!({ "label": "Canceled" })).unwrap();
+    s.execute("object.setProps", &json!({ "opacity": 50.0 })).unwrap();
+    s.execute("object.move", &json!({ "dx": 10, "dy": 0 })).unwrap();
+    s.execute("edit.undoGroup.end", &json!({ "cancel": true })).unwrap();
+
+    assert_eq!(s.active().unwrap().action_studio.nodes, before.nodes, "canceling undo group restores Action Studio list");
+}
+
+#[test]
+fn played_corner_scale_keeps_second_objects_fixed_corner_in_place() {
+    let mut s = session_with_doc();
+    // 20x40 rect at (10, 20): top-left corner (10, 20) -> originRel (-0.5, -0.5).
+    s.execute("shape.rectangle", &json!({ "x": 10, "y": 20, "width": 20, "height": 40 })).unwrap();
+    s.execute("object.scale", &json!({ "sx": 200, "sy": 200, "origin": [10, 20] })).unwrap();
+    let scale_id = entry_id(&mut s, "object.scale");
+    let steps = s.execute("actionStudio.steps", &json!({ "id": scale_id })).unwrap();
+    assert!(steps["steps"][0]["params"].get("origin").is_none(), "absolute origin removed: {steps}");
+    assert!(steps["steps"][0]["params"].get("originRel").is_some(), "originRel stored: {steps}");
+
+    // Play on a 40x80 rect at (500, 500): its top-left corner (500, 500) must stay fixed!
+    let second = s.execute("shape.rectangle", &json!({ "x": 500, "y": 500, "width": 40, "height": 80 })).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({ "ids": [second] })).unwrap();
+    s.execute("actionStudio.play", &json!({ "id": scale_id })).unwrap();
+    let after = s.doc().unwrap().doc.bounds_of(&[NodeId(second)], false).unwrap();
+    assert!((after.x0 - 500.0).abs() < 1e-6 && (after.y0 - 500.0).abs() < 1e-6, "fixed corner stayed at (500, 500): {after:?}");
+    assert!((after.width() - 80.0).abs() < 1e-6 && (after.height() - 160.0).abs() < 1e-6, "{after:?}");
+
+    // Also test a matrix-based corner scale via object.transform.
+    let third = s.execute("shape.rectangle", &json!({ "x": 10, "y": 20, "width": 20, "height": 40 })).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({ "ids": [third] })).unwrap();
+    let xf =
+        craft_geom::Affine::translate((10.0, 20.0)) * craft_geom::Affine::scale_non_uniform(2.0, 1.5) * craft_geom::Affine::translate((-10.0, -20.0));
+    let m = xf.as_coeffs();
+    s.execute("object.transform", &json!({ "matrix": [m[0], m[1], m[2], m[3], m[4], m[5]] })).unwrap();
+    let xf_id = entry_id(&mut s, "object.transform");
+    let fourth = s.execute("shape.rectangle", &json!({ "x": 500, "y": 500, "width": 40, "height": 80 })).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({ "ids": [fourth] })).unwrap();
+    s.execute("actionStudio.play", &json!({ "id": xf_id })).unwrap();
+    let after4 = s.doc().unwrap().doc.bounds_of(&[NodeId(fourth)], false).unwrap();
+    assert!((after4.x0 - 500.0).abs() < 1e-6 && (after4.y0 - 500.0).abs() < 1e-6, "matrix scale fixed corner stayed at (500, 500): {after4:?}");
+    assert!((after4.width() - 80.0).abs() < 1e-6 && (after4.height() - 120.0).abs() < 1e-6, "{after4:?}");
+}
+
+#[test]
+fn played_center_scale_matrix_keeps_second_objects_center_in_place() {
+    let mut s = session_with_doc();
+    // 40x20 rect centered at (30, 30).
+    let first = s.execute("shape.rectangle", &json!({ "x": 10, "y": 20, "width": 40, "height": 20 })).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({ "ids": [first] })).unwrap();
+    let xf =
+        craft_geom::Affine::translate((30.0, 30.0)) * craft_geom::Affine::scale_non_uniform(2.0, 1.5) * craft_geom::Affine::translate((-30.0, -30.0));
+    let m = xf.as_coeffs();
+    s.execute("object.transform", &json!({ "matrix": [m[0], m[1], m[2], m[3], m[4], m[5]] })).unwrap();
+    let xf_id = entry_id(&mut s, "object.transform");
+    let steps = s.execute("actionStudio.steps", &json!({ "id": xf_id })).unwrap();
+    assert_eq!(steps["steps"][0]["params"]["originRel"], json!([0.0, 0.0]), "records [0, 0] originRel for center transform: {steps}");
+
+    // Play on a 60x40 rect centered at (530, 520): its center must stay at (530, 520).
+    let second = s.execute("shape.rectangle", &json!({ "x": 500, "y": 500, "width": 60, "height": 40 })).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({ "ids": [second] })).unwrap();
+    s.execute("actionStudio.play", &json!({ "id": xf_id })).unwrap();
+    let after = s.doc().unwrap().doc.bounds_of(&[NodeId(second)], false).unwrap();
+    assert!((after.center().x - 530.0).abs() < 1e-6 && (after.center().y - 520.0).abs() < 1e-6, "center stayed at (530, 520): {after:?}");
+    assert!((after.width() - 120.0).abs() < 1e-6 && (after.height() - 60.0).abs() < 1e-6, "{after:?}");
+}
+
+#[test]
+fn undo_scope_does_not_coalesce_edits_to_different_objects() {
+    let mut s = session_with_doc();
+    let a = s.execute("shape.rectangle", &json!({ "x": 10, "y": 10, "width": 20, "height": 20 })).unwrap()["id"].as_u64().unwrap();
+    let b = s.execute("shape.rectangle", &json!({ "x": 50, "y": 10, "width": 20, "height": 20 })).unwrap()["id"].as_u64().unwrap();
+    let before = commands(&mut s).len();
+    let scope = s.begin_undo_scope().unwrap();
+    s.execute("object.setProps", &json!({ "ids": [a], "opacity": 50.0 })).unwrap();
+    s.execute("object.setProps", &json!({ "ids": [b], "opacity": 20.0 })).unwrap();
+    s.end_undo_scope(scope, false);
+    assert_eq!(commands(&mut s).len(), before + 2, "edits to different ids stay separate entries");
+}
+
+#[test]
+fn played_object_command_strips_recorded_selection_ids() {
+    let mut s = session_with_doc();
+    let first = s.execute("shape.rectangle", &json!({ "x": 10.5, "y": 10.5, "width": 20, "height": 20 })).unwrap()["id"].as_u64().unwrap();
+    s.execute("object.setPixelAligned", &json!({ "ids": [first], "on": true })).unwrap();
+    let entry = entry_id(&mut s, "object.setPixelAligned");
+    let steps = s.execute("actionStudio.steps", &json!({ "id": entry })).unwrap();
+    assert!(steps["steps"][0]["params"].get("ids").is_none(), "object command drops recorded ids: {steps}");
+
+    let second = s.execute("shape.rectangle", &json!({ "x": 100.5, "y": 100.5, "width": 20, "height": 20 })).unwrap()["id"].as_u64().unwrap();
+    s.execute("object.setPixelAligned", &json!({ "ids": [first], "on": false })).unwrap();
+    s.execute("select.set", &json!({ "ids": [second] })).unwrap();
+    s.execute("actionStudio.play", &json!({ "id": entry })).unwrap();
+    assert!(!s.doc().unwrap().doc.node(NodeId(first)).unwrap().extras().pixel_aligned, "first object untouched");
+    assert!(s.doc().unwrap().doc.node(NodeId(second)).unwrap().extras().pixel_aligned, "selected second object aligned");
+}
