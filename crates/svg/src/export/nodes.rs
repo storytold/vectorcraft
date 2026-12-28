@@ -316,7 +316,7 @@ fn reflected_width_appearance(appearance: &vectorcraft_doc::Appearance) -> Optio
 }
 
 /// The node's appearance and, for type outside perspective, its drawable type path's appearance.
-fn node_appearances(n: &Node) -> impl Iterator<Item = &vectorcraft_doc::Appearance> {
+pub(super) fn node_appearances(n: &Node) -> impl Iterator<Item = &vectorcraft_doc::Appearance> {
     let type_path = match &n.kind {
         NodeKind::Text(t) if n.extras().perspective.is_none() => t.type_path_appearance(),
         _ => None,
@@ -325,7 +325,7 @@ fn node_appearances(n: &Node) -> impl Iterator<Item = &vectorcraft_doc::Appearan
 }
 
 /// Whether [`Writer::shape`] writes `i`: it is visible, painted and, as a stroke, has a width.
-fn item_paints(i: &AppearanceItem) -> bool {
+pub(super) fn item_paints(i: &AppearanceItem) -> bool {
     match i {
         AppearanceItem::Fill(f) => f.visible && !f.paint.is_none(),
         AppearanceItem::Stroke(s) => s.visible && !s.paint.is_none() && s.width > 0.0,
@@ -2167,7 +2167,7 @@ impl Writer<'_> {
     /// Fills and strokes that [`Self::shape`] doesn't write (hidden, unpainted or zero-width) are
     /// skipped.
     fn holds_raster(&self, n: &Node) -> bool {
-        self.holds(&[n], self.opts.hidden_layers, |n| {
+        self.holds(&[n], self.opts.hidden_layers, false, |n| {
             node_appearances(n).any(|ap| has_raster(&ap.effects) || ap.items.iter().any(|i| item_paints(i) && has_raster(i.effects())))
         })
     }
@@ -2175,7 +2175,7 @@ impl Writer<'_> {
     /// Can something in `nodes` blend with the art below them: an object, fill or stroke with a
     /// blend mode? Brush art and the inline art of type count as if they had one.
     fn holds_blend(&self, nodes: &[&Node]) -> bool {
-        self.holds(nodes, self.opts.hidden_layers, |n| n.blend != BlendMode::Normal || blends_inside(n))
+        self.holds(nodes, self.opts.hidden_layers, false, |n| n.blend != BlendMode::Normal || blends_inside(n))
     }
 
     /// [`Self::holds_blend`] of `art`, but for what blends only inside something written as an
@@ -2187,21 +2187,23 @@ impl Writer<'_> {
         let knocks_out = art.knocks_out(false) && art.extras().mask.as_deref().is_none_or(|m| m.disabled);
         let isolates = |n: &Node| n.isolate || knocks_out && std::ptr::eq(n, art);
         let found = |n: &Node| n.blend != BlendMode::Normal || !isolates(n) && blends_inside(n);
-        self.holds_in(&[art], self.opts.hidden_layers, found, |n| !isolates(n))
+        self.holds_in(&[art], self.opts.hidden_layers, false, found, |n| !isolates(n))
     }
 
     /// Is `found` true of one of `nodes`, their members at any depth, their symbols' art or the
-    /// art their live objects are written as?
-    fn holds(&self, nodes: &[&Node], hidden: bool, found: impl Fn(&Node) -> bool) -> bool {
-        self.holds_in(nodes, hidden, found, |_| true)
+    /// art their live objects are written as? `hidden` and `drawn` are those of [`Self::holds_in`].
+    pub(super) fn holds(&self, nodes: &[&Node], hidden: bool, drawn: bool, found: impl Fn(&Node) -> bool) -> bool {
+        self.holds_in(nodes, hidden, drawn, found, |_| true)
     }
 
     /// [`Self::holds`], looking at the members and the symbol art of the objects `enters` takes.
-    /// Hidden objects, with the art in them, are looked at only with `hidden`.
+    /// Hidden objects, with the art in them, are looked at only with `hidden`. With `drawn`, the members
+    /// of compound paths, which only give them their shape, are left out and the inline graphics of
+    /// type are looked at too.
     /// An instance with overrides is looked at in the art it is written as
     /// ([`vectorcraft_brush::instance_art`]). The walk keeps its own stack, and looks at each
     /// shared symbol appearance at its shallowest visited depth.
-    fn holds_in(&self, nodes: &[&Node], hidden: bool, found: impl Fn(&Node) -> bool, enters: impl Fn(&Node) -> bool) -> bool {
+    fn holds_in(&self, nodes: &[&Node], hidden: bool, drawn: bool, found: impl Fn(&Node) -> bool, enters: impl Fn(&Node) -> bool) -> bool {
         let mut stack: Vec<(std::sync::Arc<Node>, u32)> = vec![];
         let mut symbols = HashMap::new();
         // Whether `n` itself is one; else its members, symbol art or expanded art go on the stack.
@@ -2247,7 +2249,17 @@ impl Writer<'_> {
                     stack.push((art, nesting + 1));
                 }
             }
-            stack.extend(n.children().into_iter().flatten().map(|child| (child.clone(), nesting)));
+            if let NodeKind::Text(t) = &n.kind
+                && drawn
+            {
+                for graphic in t.runs.iter().filter_map(|r| r.inline.as_ref()) {
+                    let kind = NodeKind::SymbolInstance { symbol: graphic.symbol.clone(), xf: Affine::IDENTITY };
+                    stack.push((std::sync::Arc::new(Node::new(vectorcraft_doc::NodeId(u64::MAX), kind)), nesting));
+                }
+            }
+            if !(drawn && matches!(n.kind, NodeKind::Compound { .. })) {
+                stack.extend(n.children().into_iter().flatten().map(|child| (child.clone(), nesting)));
+            }
             false
         };
         for n in nodes {
@@ -3034,7 +3046,7 @@ impl Writer<'_> {
                         })
                 })
         };
-        c.knockout_outline().is_none() && !self.holds(&[&shape_art(c)], false, translucent)
+        c.knockout_outline().is_none() && !self.holds(&[&shape_art(c)], false, false, translucent)
     }
 
     /// One copy of the knockout shape of `c` in the definitions: `c` at full object opacity
