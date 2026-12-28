@@ -23375,7 +23375,7 @@ An import of an EMF, WMF, PICT or CGM file makes up to 1,048,576 objects for eac
 16,777,216 pixels of brush tiles into patterns for each 4 MB. It leaves out the objects past the limit with a warning,
 and fills with a tile's average color past the limit of pixels. In the web app these limits hold for the whole file. The
 readers of these formats also have limits on what one file may hold, and a warning says when a file reached one. A file
-that makes more than 1,048,576 objects and needs more memory than is free is refused with an error. `file.place` holds
+that passes the limits of one 4 MB part and needs more memory than is free is refused with an error. `file.place` holds
 a file of up to 64 MB in memory and reads a larger one from disk in parts. These limits are VectorCraft's own.
 
 `document.open` and `file.place` read `.emf` and `.wmf` (placeable or not) into one artboard, the picture's frame, and
@@ -23392,7 +23392,7 @@ line, as far as its advances reach (NULs' included), placed before the type. An 
 draws with EMF+ records is read from them. Hatched, pattern, texture and gradient brushes fill with a pattern named
 `Pattern 1`, `Pattern 2` and so on: its art is one image, the brush's tile, repeating from where the file starts it, and
 brushes with the same tile at the same size share a pattern. A tile of one color is a solid fill. One file makes at most
-1,000 patterns from at most 16,777,216 pixels of tiles; a brush past that, or whose tile is too small or too far away for
+1,000 patterns from at most 16,777,216 pixels of tiles for each 4 MB of it; a brush past that, or whose tile is too small or too far away for
 a pattern, fills with its average color, with one warning. So does a shape that takes more than 250,000 tiles.
 Clip regions and clip paths combine in every mode the formats have. Records VectorCraft doesn't read are skipped with one warning.
 A file, or a metafile image inside it, cut short by one of the reader's limits adds one warning without a count.

@@ -991,7 +991,7 @@ impl Mapper {
             }
             self.blended(item, blend);
         }
-        Ok(())
+        Ok(cancel::check()?)
     }
 
     /// Whether the art has room to move into the document: past the objects of one chunk, there is free
@@ -1609,6 +1609,9 @@ mod tests {
         let read = scope(&token, None, || m.items(squares));
         assert!(matches!(read, Err(SourceError::Cancelled)), "{read:?}");
         assert_eq!(m.out.len(), CANCEL_CHECK);
+        // Canceled among the last items, too.
+        let read = scope(&token, None, || m.items(std::iter::empty()));
+        assert!(matches!(read, Err(SourceError::Cancelled)), "{read:?}");
     }
 
     #[test]

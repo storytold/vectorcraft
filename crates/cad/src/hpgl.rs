@@ -306,6 +306,7 @@ fn objects(plot: &mut Plot, to_points: Affine) -> Result<Vec<Node>, SourceError>
         }
         nodes.push(node(shape, to_points));
     }
+    cancel::check()?;
     if checked {
         // Each object moves into a shared copy of its own.
         need_memory(nodes.len().saturating_mul(size_of::<Node>()) as u64)?;

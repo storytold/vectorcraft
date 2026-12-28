@@ -49,7 +49,9 @@ const PLOT_SIZE: &str = "the declared plot size (PS) was ignored; drawing scale 
 pub(super) const PAGES: &str = "the file has more than 1,000 pages: the art of the rest is drawn on the last artboard";
 pub(super) const CANVAS: &str = "pages that don't fit on the canvas were left out";
 pub(super) const FAR_AWAY: &str = "objects far outside the drawing were left out";
+/// The warning past [`MAX_SHAPES`] times the plot's chunks, wherever in the plot the shapes are.
 pub(super) const TOO_MANY: &str = "the file has more than 1,048,576 objects for each 4 MB of it: the rest are left out";
+/// The warning past [`MAX_ELEMENTS`] times the plot's chunks, wherever in the plot the points are.
 pub(super) const TOO_MANY_POINTS: &str = "the file has more than 4,000,000 path points for each 4 MB of it: the rest are left out";
 
 /// The instructions polygon mode plays (the others are ignored there).

@@ -653,6 +653,36 @@ fn a_plot_that_does_not_fit_in_memory_is_an_error() {
     // Enough to play the plot, and not enough to make objects of its lines.
     assert_eq!(read(&more, SPARE_MEMORY + 1000), memory);
     assert_eq!(read(&more, u64::MAX), Ok(MAX_SHAPES + MAX_SHAPES / 2));
+    // One line of many points: enough to draw it, and not enough to make its anchors.
+    let n = 2 * MAX_ELEMENTS;
+    let line = [&b"IN;SP1;PR;PD"[..], &b"1,0,".repeat(n), b";PU;"].concat();
+    let drawn = 2 * (n + 1) * size_of::<craft_geom::PathEl>();
+    assert!(n * ELEMENT_BYTES > drawn);
+    assert_eq!(read(&line, SPARE_MEMORY + drawn as u64), memory);
+    assert_eq!(read(&line, SPARE_MEMORY + 2 * (n * ELEMENT_BYTES) as u64), Ok(1));
+}
+
+/// The size of a plot tells how many chunks it has.
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn a_longer_plot_may_hold_more_objects() {
+    let lines = [&b"IN;SP1;"[..], &b"PU0,0;PD9,9;".repeat(MAX_SHAPES + 1)].concat();
+    let long = [&lines[..], &vec![b' '; plot::CHUNK_BYTES as usize]].concat();
+    for (bytes, count) in [(&lines, MAX_SHAPES), (&long, MAX_SHAPES + 1)] {
+        let read = with_free(Some(u64::MAX), None, || import_file(Source::Borrowed(bytes))).unwrap();
+        assert_eq!((leaves(&read.document).len(), read.warnings.is_empty()), (count, count > MAX_SHAPES));
+        let placed = with_free(Some(u64::MAX), None, || import_to_place(bytes, None)).unwrap();
+        assert_eq!(leaves(&placed.document).len(), count);
+    }
+}
+
+/// A plot whose shapes are made into objects while the work is canceled gives no art.
+#[test]
+fn a_canceled_plot_makes_no_objects() {
+    let token = cancel::CancelToken::new();
+    token.cancel();
+    let made = cancel::scope(&token, None, || objects(&mut Plot::new(Chunks::default()), Affine::IDENTITY));
+    assert!(matches!(made, Err(SourceError::Cancelled)), "{made:?}");
 }
 
 /// A file read as HP-GL (picked by its extension) may start with any instruction the reader knows,

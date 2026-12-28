@@ -1243,6 +1243,20 @@ fn a_picture_that_may_belong_to_a_drawing_is_read_whole() {
     }
 }
 
+/// The read of a picture that looks like a drawing passes on why it stopped, and only a file that is no
+/// picture gives none.
+#[test]
+fn a_picture_that_looks_like_a_drawing_says_why_its_read_stopped() {
+    let picture = metafiles().into_iter().find_map(|(id, bytes)| (id == "pict").then_some(bytes)).unwrap();
+    let read = |bytes: &[u8]| load::picture_in(reader::Source::Borrowed(bytes)).map(|read| read.map(|(format, _)| format.id));
+    assert_eq!(read(&picture).unwrap(), Some("pict"));
+    assert_eq!(read(b"no picture").unwrap(), None);
+    let token = CancelToken::new();
+    token.cancel();
+    let canceled = scope(&token, None, || read(&picture));
+    assert!(matches!(canceled, Err(EngineError::Cancelled)), "{canceled:?}");
+}
+
 /// A file that changes or goes while it is read opens nothing, and says why.
 #[test]
 fn a_file_that_changes_while_it_opens_opens_no_document() {
@@ -1480,6 +1494,20 @@ fn a_large_plot_or_metafile_is_placed_from_disk_as_from_memory() {
             assert_eq!(disk, memory, "{id}, replace {replace}");
         }
     }
+}
+
+/// A plot that changes while Place reads it from disk places nothing.
+#[test]
+fn a_large_plot_that_changes_while_it_is_placed_places_nothing() {
+    let (_dir, path) = plot_file(3 << 20);
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+    let nodes = s.doc().unwrap().doc.node_count();
+    let changed = path.clone();
+    let change = move || std::fs::File::options().write(true).open(&changed).unwrap().set_len(1 << 20).unwrap();
+    let placed = scope(&CancelToken::new(), Some(at_first_read(change)), || s.execute("file.place", &json!({"path": path})));
+    assert_eq!(placed.unwrap_err().to_string(), SourceError::Changed.to_string());
+    assert_eq!(s.doc().unwrap().doc.node_count(), nodes);
 }
 
 /// A plot on disk that is gone when it has to be read again places nothing.
