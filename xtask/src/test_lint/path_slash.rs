@@ -11,7 +11,7 @@
 
 use super::flow::{Source, Span, arguments, callables, receiver, source};
 use super::loops::shipped;
-use super::{File, Hit, Rule, calls_at, cfg_expr_value, cfgs_at, contains, enclosing_open, is_ident, matching, statement_start, words};
+use super::{File, Hit, Rule, calls_at, cfg_expr_value, cfgs_at, contains, enclosing_open, is_ident, statement_start, words};
 
 /// The methods that give the text of a path.
 const TEXT_OF_PATH: [&str; 3] = ["to_string_lossy", "to_str", "display"];
