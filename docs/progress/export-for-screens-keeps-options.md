@@ -1,0 +1,5 @@
+# Export for Screens keeps its options
+
+Export for Screens opens on the options it was last accepted with in a document that has no export settings of its own, also after the app starts again (#16013): the folder, Open Location after Export, the sub-folders, Include Bleed, Include Artboard Fill, Export PDFs As, the prefix, the filename pattern and its counter, the format rows and Format Settings. A setting the document has goes over the kept one, and the Asset Export panel uses the same formats, format settings, prefix, sub-folders and folder. The tab and the grid or list view are kept for every document; the chosen artboards and assets are not kept. The preferences hold the options as `lastScreenExport`, without PDF passwords.
+
+Export to the Document's Folder (off by default, not on the web) exports to the folder of the saved document. A document that was never saved, or whose folder is a temporary or cloud storage folder, exports to the folder in the row above. Tests: `screens_last::tests`, `dialogs::tests_screens`, `panels::tests_asset_export`.

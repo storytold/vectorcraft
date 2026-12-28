@@ -157,7 +157,20 @@ fn shown_dialogs(app: &VectorcraftApp, host: &craft::ui::dialog::DialogHost) -> 
     let mut open = craft::automation::dialogs::inspect(host);
     crate::dialogs::javascript_files::show_selected(app, &mut open);
     crate::dialogs::save_for_web::output_settings::show_background(&mut open);
+    show_export_folder(&mut open);
     open
+}
+
+/// Empties the folder of an open Export for Screens in the list of open `dialogs` a reply shows when the request may not
+/// read it: the window opens on a folder the document or the last export kept.
+fn show_export_folder(dialogs: &mut Value) {
+    for dialog in dialogs.as_array_mut().into_iter().flatten().filter(|d| d["key"] == crate::dialogs::export_for_screens::KIND) {
+        if let Some(Value::String(folder)) = dialog.pointer_mut("/fields/folder")
+            && !readable(folder.trim())
+        {
+            folder.clear();
+        }
+    }
 }
 
 /// The hosted dialog that `params` names (`dialog`: an id as a decimal string or a number, or `"top"` for the top
@@ -1038,8 +1051,8 @@ fn steps_mut(set: &mut Value) -> impl Iterator<Item = (String, &mut serde_json::
 
 /// Takes out of `ui.inspect`'s copy of the UI state the paths the request may not read: recent files
 /// and their cached resolved path strings, a library panel's file, folder preferences (saved and in
-/// an open Preferences dialog), the page background images of Save for Web's settings and presets, and
-/// paths in recorded action steps. The filter edits only the copy.
+/// an open Preferences dialog), the page background images of Save for Web's settings and presets, the
+/// folders of the export presets and of the last Export for Screens, and paths in recorded action steps. The filter edits only the copy.
 fn leave_out_unreadable_paths(ui: &mut serde_json::Map<String, Value>) {
     if let Some(Value::Array(files)) = ui.get_mut("recent_files") {
         files.retain(|f| f.as_str().is_some_and(readable));
@@ -1060,6 +1073,7 @@ fn leave_out_unreadable_paths(ui: &mut serde_json::Map<String, Value>) {
     if let Some(Value::Object(prefs)) = ui.get_mut("engine_prefs") {
         leave_out_unreadable_folders(prefs);
         vectorcraft_engine::cmd::webexport::leave_out_hidden_backgrounds(prefs);
+        vectorcraft_engine::cmd::prefscmds::leave_out_hidden_export_folders(prefs);
     }
     if let Some(Value::Object(dialog)) = ui.get_mut("dialog")
         && dialog.get("kind").and_then(Value::as_str) == Some("preferences")

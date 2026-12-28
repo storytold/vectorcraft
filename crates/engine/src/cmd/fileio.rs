@@ -75,6 +75,7 @@ mod psdinfo;
 mod reader;
 mod save;
 mod screens;
+mod screens_last;
 mod svg;
 mod text;
 mod tiffread;
@@ -181,6 +182,7 @@ pub use screens::{
     first_file_at as screen_first_file_at, naming_time as screen_naming_time, preset_list as screen_export_preset_list,
     preset_rows as screen_preset_rows, validate_naming as validate_screen_naming,
 };
+pub(crate) use screens_last::first_folders as first_screen_folders;
 pub(crate) use svg::{
     art_page_bounds as svg_art_page_bounds, lost_artboards_warning as svg_lost_artboards_warning, preserves_editing as svg_preserves_editing,
 };

@@ -1561,8 +1561,10 @@ the suite) keep the agent to the folders you give it:
   (`fontsFolder`, `pluginsFolder`, `scratchPrimary`, `scratchSecondary`, `recoveryFolder`, `templatesFolder`) as
   `null`; an empty folder and the scratch disk choices `Startup` and `None` stay. In `prefs.get {}` and
   `prefs.reset`, an export preset in `screenExportPresets` leaves out its `folder` when the folder is outside the
-  read roots, and the preset stays. `backgroundImage` is empty in `webExportSettings` and `webExportPresets` when it
-  names a file outside the read roots. The preferences themselves are not changed.
+  read roots, and the preset stays; `lastScreenExport` and `ui_inspect`'s `ui.engine_prefs` leave it out too, and the
+  `folder` of an open Export for Screens dialog is empty in `ui_inspect` and `ui.dialog.set`. `backgroundImage` is
+  empty in `webExportSettings` and `webExportPresets` when it names a file outside the read roots. The preferences
+  themselves are not changed.
 - `document.inspect` (`inspect_document`) gives `path` as null when the document's file is outside the read roots.
   `document.json` names a linked image or placed file outside them by its file name alone in the link's `path`, and
   leaves out the link's `relative`, `size` and `modified`. This covers the art of the brushes in `unknown.brushes`
@@ -22984,16 +22986,36 @@ Batch exports (#1935):
   `preset`, its format settings, its prefix (none when it has none), its `folders` (Create Sub-folders is on for `rows`
   only) and anti-aliasing. With Create Sub-folders off, `assets.export` writes every file into the folder itself,
   mobile and density rows included.
+- **What the dialog keeps:** the Export for Screens dialog opens on the document's own export settings
+  (`document.exportSettings`). For a setting the document doesn't have, it opens on the one the dialog was last accepted
+  with, also after a restart (`lastScreenExport` in `prefs.get`; the artboards and assets that were chosen are not kept).
+  A document that sets any member of a group inherits none of that group from the last export.
+  The groups are (`formats`, `preset`), (`folders`, `subfolders`), (`settings`, `antiAlias`), and
+  (`name`, `counterStart`, `counterPer`, `date`).
+  The settings carried over omit PDF protection that requires a password.
+  The Asset Export panel shows and exports with the same formats, format settings, prefix, sub-folders and folder; it
+  names files without the filename pattern. Commands read the document's settings only. The tab, the grid or list view
+  and Export to the Document's Folder are those of the last accepted dialog in every document.
+  When no folder is picked and Export to the Document's Folder is on, the Asset Export panel uses the document's folder
+  when available.
+- **Export to the Document's Folder** (`ui.dialog.set` field `documentFolder`, a Boolean, off by default; not on the web):
+  the dialog exports to the folder the active document is saved in, in place of `folder`. A document that was never saved
+  or whose folder is in a temporary, cache or cloud storage folder exports to `folder`.
+  The cloud storage folders are OneDrive's on Windows, and on macOS iCloud Drive (`~/Library/Mobile Documents`) and
+  `~/Library/CloudStorage`.
 - **Extended dialog options:** with the dialog's More Options on (the preference `exportForScreensExtended`; off by
   default), the Export for Screens dialog also shows Export Preset (Custom and every preset, with Save Preset… and
-  Delete Preset buttons; Delete applies to a saved preset only), Folders (the five `folders` modes, in place of
-  Create Sub-folders), Insert (adds a token to the end of the filename pattern), Start at (`counterStart`, a whole
-  number from 0 to 999999), an example of the first file's name, and a Preset list for the format rows (Custom, or the
-  mobile or density rows). With it off, the dialog shows its standard controls only, and a line names
-  the choices the export still uses: item folders, and a counter start other than 1 when the filename pattern has a
-  counter (`#`). Whatever the preference, `ui.dialog.set` on the dialog takes `folders`
-  (one of the five modes) and `counterStart` (a whole number from 0 to 999999) and refuses other values, and
-  `ui.inspect` reports the folder mode in effect as `folders`.
+  Delete Preset buttons; Delete applies to a saved preset only), Folders (the five `folders` modes, in place of Create
+  Sub-folders), Insert (adds a token to the end of the filename pattern), Start at (`counterStart`, a whole number from
+  0 to 999999), an example of the first file's name, and a Preset list for the format rows (Custom, or the mobile or
+  density rows). With it off, the dialog shows its standard controls only, and a line names the choices the export still
+  uses: item folders, and a counter start other than 1 when the filename pattern has a counter (`#`). Whatever the
+  preference, `ui.dialog.set` on the dialog takes `folders` (one of the five modes) and `counterStart` (a whole number
+  from 0 to 999999) and refuses other values, and `ui.inspect` reports the folder mode in effect as `folders`. The other
+  fields refuse a value of another type, and `tab`, `view`, `select`, `subfolderBy`, `pdfs` and `preset` a value they
+  don't have: `pdfs` takes `single` or `multiple`. A format row gives its size as text in `scale`, such as `2x`, `100w`,
+  `100h`, or `72ppi`. A request with a refused field value changes none of its fields. When OK is refused after the
+  fields are set, the fields keep the new values.
 
 ```json
 {"name":"run_command","arguments":{"command":"document.exportForScreens","params":{"range":"1-3","name":"COMPANY-Logo-<filename>-####-YYYYMMDD","folders":"format","formats":[{"format":"svg"},{"format":"png"},{"format":"pdf"},{"format":"pdf","suffix":"-print","marks":{"trim":true,"registration":true,"colorBars":true,"pageInfo":true}}]}}}
