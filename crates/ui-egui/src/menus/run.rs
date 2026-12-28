@@ -1084,10 +1084,7 @@ fn run_ui_part7(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
                 .and_then(|spot| Ok((spot, on("global")?)))
                 .and_then(|(spot, global)| crate::dialogs::new_swatch::open(app, spot, global, opt_text(p, "group")?))
         }
-        "ui.newColorGroup" => {
-            let names = p.get("swatches").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect());
-            crate::dialogs::new_color_group::open(app, names.unwrap_or_default())
-        }
+        "ui.newColorGroup" => color_group_swatches(p).and_then(|names| crate::dialogs::new_color_group::open(app, names)),
         "ui.colorGroupOptions" => crate::dialogs::color_group_options::open(app, p),
         "ui.colorPicker" => crate::dialogs::open_color_picker(app, p),
         "ui.sampleScreenColor" => crate::screen_color::start(app, p),
@@ -1444,6 +1441,15 @@ fn run_ui_part12(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result
 /// Opens a preset manager with its `open` on the preset `{selected?}` names. A value that names no preset is an error.
 fn open_presets(app: &mut VectorcraftApp, p: &Value, open: fn(&mut VectorcraftApp, Option<&str>) -> Result<(), String>) -> Result<Value, String> {
     open(app, opt_text(p, "selected")?).map(|()| Value::Null)
+}
+
+/// Reads the swatch names for a new color group. Omission or null gives an empty list.
+fn color_group_swatches(p: &Value) -> Result<Vec<String>, String> {
+    let error = || "`swatches` must be an array of strings".to_owned();
+    match p.get("swatches") {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(value) => value.as_array().ok_or_else(error)?.iter().map(|name| name.as_str().map(str::to_owned).ok_or_else(error)).collect(),
+    }
 }
 
 /// UI commands, part 13.

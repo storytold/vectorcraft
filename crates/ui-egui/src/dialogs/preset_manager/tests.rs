@@ -1,4 +1,5 @@
 use serde_json::{Value, json};
+use vectorcraft_engine::cmd::flatten::PRESET_FORMAT;
 
 use super::*;
 use crate::VectorcraftApp;
@@ -138,6 +139,51 @@ fn an_edit_keeps_its_preset_when_another_is_selected_before_the_next_frame() {
     assert_eq!(selected(&app, "flattenerPresets"), Some(json!("B")));
 }
 
+#[test]
+fn a_queued_option_edit_reports_a_deleted_preset() {
+    let mut app = app();
+    let name = "Mine";
+    app.run("flattener.presets.save", json!({"name": name})).unwrap();
+    flattener_presets::open(&mut app, Some(name)).unwrap();
+    let ctx = app.ui_ctx.clone().expect("a window");
+    let id = craft::ui::dialog::dialog_id(flattener_presets::KEY);
+    app.dialogs().expect("a window").with(|h| h.set_json_field(&ctx, id, "balance", json!(20))).unwrap();
+    app.run("flattener.presets.delete", json!({"name": name})).unwrap();
+    pump(&mut app, &ctx);
+    assert_eq!(app.ui.status, no_preset(name));
+    assert!(app.session.prefs.flattener_presets.is_empty());
+}
+
+#[test]
+fn an_import_selects_its_preset_while_a_queued_edit_updates_the_original() {
+    let mut app = app();
+    let picker = crate::tests_picks::scripted(&mut app);
+    let name = "Mine";
+    let edited_balance = 20.0;
+    app.run("flattener.presets.save", json!({"name": name, "balance": 70})).unwrap();
+    let exported = app.run("flattener.presets.export", json!({"names": [name]})).unwrap();
+    let bytes = exported["data"].as_str().unwrap().as_bytes();
+    let mut expected_import = app.session.prefs.flattener_presets[0].clone();
+    let mut expected_original = expected_import.clone();
+    expected_original.options.balance = edited_balance;
+    expected_import.name = format!("{name} 2");
+
+    flattener_presets::open(&mut app, Some(name)).unwrap();
+    let ctx = app.ui_ctx.clone().expect("a window");
+    let id = craft::ui::dialog::dialog_id(flattener_presets::KEY);
+    let dialogs = app.dialogs().expect("a window");
+    dialogs.with(|h| h.get_mut_by_id::<PresetManager>(id).unwrap().queue(ManagerEvent::Action(ManagerAction::Import)));
+    pump(&mut app, &ctx);
+    assert_eq!(picker.requests().len(), 1, "Import requested a file");
+    dialogs.with(|h| h.set_json_field(&ctx, id, "balance", json!(edited_balance))).unwrap();
+    picker.answer_contents(&[(&format!("mine.{PRESET_FORMAT}"), bytes)]);
+    crate::tests_picks::poll(&mut app, &ctx);
+    pump(&mut app, &ctx);
+
+    assert_eq!(selected(&app, flattener_presets::KEY), Some(json!(expected_import.name)));
+    assert_eq!(app.session.prefs.flattener_presets, [expected_original, expected_import]);
+}
+
 /// Selecting the same preset while a rename is queued keeps later edits on the renamed preset.
 #[test]
 fn reselecting_the_same_preset_keeps_edits_after_a_rename() {
@@ -170,5 +216,14 @@ fn dialogs_refuse_a_name_that_is_not_a_string() {
     ] {
         assert_eq!(app.run(command, json!({param: 42})), Err(format!("`{param}` must be a string")), "{command}");
         assert_eq!(app.dialogs().expect("a window").with(|h| h.open_dialogs().len()), 0, "{command}");
+    }
+}
+
+#[test]
+fn a_new_color_group_requires_an_array_of_swatch_names() {
+    let mut app = app();
+    for swatches in [json!(42), json!(["Red", 42])] {
+        assert_eq!(app.run("ui.newColorGroup", json!({"swatches": swatches})), Err("`swatches` must be an array of strings".to_owned()));
+        assert!(app.dialogs().expect("a window").with(|h| h.open_dialogs().is_empty()));
     }
 }

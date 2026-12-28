@@ -100,9 +100,10 @@ fn run(app: &mut VectorcraftApp, event: &ManagerEvent, current: &str) -> Result<
         ManagerEvent::Rename(name) if name.trim() == current => Ok(None),
         ManagerEvent::Rename(name) => Ok(select(app.run("flattener.presets.save", json!({ "name": current, "newName": name }))?)),
         ManagerEvent::SetOption(key, value) => {
-            if app.session().prefs.flattener_presets.iter().any(|preset| preset.name == current) {
-                app.run("flattener.presets.save", json!({ "name": current, "options": { (key): value } }))?;
+            if !app.session().prefs.flattener_presets.iter().any(|preset| preset.name == current) {
+                return Err(preset_manager::no_preset(current));
             }
+            app.run("flattener.presets.save", json!({ "name": current, "options": { (key): value } }))?;
             Ok(None)
         }
         ManagerEvent::Edited(fields) => {
