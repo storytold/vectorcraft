@@ -149,11 +149,11 @@ pub(super) fn options_of(s: &WebSettings, natural: Option<PixelSize>) -> SaveFor
         if s.metadata == webexport::WebMetadata::Contact {
             o.insert("metadata".into(), json!("copyrightAndContact"));
         }
-        // The dialog's whole image is the engine's no slices, and its user slices the engine's every slice.
+        // The dialog has no choice for one image, so No Slices opens on All Slices.
         // shortcut: the selected slices are the document's in the engine; the dialog starts with none picked.
         let slices = match s.slices {
-            webexport::SliceScope::None => json!("all"),
-            webexport::SliceScope::All => json!("user"),
+            webexport::SliceScope::All | webexport::SliceScope::None => json!("all"),
+            webexport::SliceScope::User => json!("user"),
             webexport::SliceScope::Selected => json!({"selected": []}),
         };
         o.insert("slices".into(), slices);
@@ -188,8 +188,8 @@ fn settings_of(options: &SaveForWebOptions, table: &Value, path: Option<&str>) -
             o.insert("metadata".into(), json!("contact"));
         }
         let slices = match &options.slices {
-            WebSlices::All => "none",
-            WebSlices::User => "all",
+            WebSlices::All => "all",
+            WebSlices::User => "user",
             _ => "selected",
         };
         o.insert("slices".into(), json!(slices));
@@ -409,7 +409,8 @@ fn write(app: &mut VectorcraftApp, p: Value, path: String, approved: bool) -> Re
             if n > 1 && !has_warnings(&r) {
                 app.status(format!("Saved {n} files beside {path}"));
             } else {
-                io::report_saved(app, &path, &r);
+                // One slice's image is in the images folder, not at the picked path.
+                io::report_saved(app, r["path"].as_str().unwrap_or(&path), &r);
             }
             step.journal(app);
             Ok(r)

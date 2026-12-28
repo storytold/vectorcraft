@@ -161,6 +161,8 @@ apple-native-keyring-store = { version = "1.0.2", features = ["keychain"] }
 zbus-secret-service-keyring-store = { version = "1.0.1", features = ["crypto-rust"] }
 
 [dev-dependencies]
+# The native save node limit used by command tests.
+vectorcraft-format = { workspace = true, features = ["test-access"] }
 # Generate independent Word fixtures and damaged compound files for the reader tests.
 cfb = "0.15"
 # DWG files for the `.dwg` open and place tests, written from DXF by craft-dwg.
@@ -208,8 +210,9 @@ vectorcraft-pdf = { workspace = true, features = ["read-count"] }
 # an open performs.
 vectorcraft-eps = { workspace = true, features = ["work-count"] }
 # How many times the symbol list is read to find symbols by name, how many objects are measured
-# against locked artboards, images read with little memory, and the count of searched swatches.
-vectorcraft-doc = { workspace = true, features = ["symbol-read-count", "locked-artboard-count", "image-room", "swatch-scans"] }
+# against locked artboards, images read with little memory, the count of searched swatches, and a
+# lower limit on the objects that live art and effects make.
+vectorcraft-doc = { workspace = true, features = ["symbol-read-count", "locked-artboard-count", "image-room", "swatch-scans", "generated-limit"] }
 wat = { workspace = true }
 # Zstandard streams for the Illustrator editing data fuzz tests.
 ruzstd = { workspace = true }

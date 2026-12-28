@@ -461,7 +461,13 @@ struct RepeaterBudget(bool);
 
 impl RepeaterBudget {
     fn enter() -> Self {
-        Self(REPEATER_LEFT.with(|c| c.get().is_none() && c.replace(Some(vectorcraft_doc::live::MAX_GENERATED)).is_none()))
+        let outermost = REPEATER_LEFT.with(|c| c.get().is_none());
+        if outermost {
+            let limit = vectorcraft_doc::live::max_generated();
+            REPEATER_LEFT.with(|c| c.set(Some(limit)));
+            DISCARDED_STEPS_LEFT.set(limit);
+        }
+        Self(outermost)
     }
 }
 
@@ -1218,7 +1224,7 @@ pub(crate) fn charged_to_repeaters(
     let shared = REPEATER_LEFT.with(std::cell::Cell::get).unwrap_or_default();
     let hidden = charges_hidden();
     let by_hidden = HIDDEN_REPEATERS.with(std::cell::Cell::get);
-    let before = if hidden { shared.min(vectorcraft_doc::live::MAX_GENERATED.saturating_sub(by_hidden)) } else { shared };
+    let before = if hidden { shared.min(vectorcraft_doc::live::max_generated().saturating_sub(by_hidden)) } else { shared };
     let mut left = before;
     let _inside = InRepeater::enter(source);
     let mut attempt = Ok(None);
@@ -2047,7 +2053,7 @@ impl PlacedFiles {
             // A file has one baked art for all its places, so the levels are those of all of them.
             (drawn, others) = shown_files(d, true, true).into_iter().partition(|(key, _)| keys.contains(key));
         }
-        Self { drawn, others, nodes: (0, 0), too_many: vectorcraft_doc::live::MAX_GENERATED, gave_back: false }
+        Self { drawn, others, nodes: (0, 0), too_many: vectorcraft_doc::live::max_generated(), gave_back: false }
     }
 
     /// Bakes the files that draw, those in opacity masks too: before the layers, so that what is baked

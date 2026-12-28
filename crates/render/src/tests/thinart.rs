@@ -136,6 +136,26 @@ fn a_feathered_thin_line_shows() {
     }
 }
 
+/// Feather cuts the image that Rasterize made of a thin fill to the fill's own edges, also when an
+/// effect that shows nothing comes after it. The fill is just thinner than a pixel of the larger frame
+/// and covers half of one row of them. Drawn a pixel thick it would cover half of two.
+#[test]
+fn a_feathered_image_of_a_thin_fill_keeps_its_edges_with_a_hidden_glow() {
+    let opts = RenderOptions { supersample_by: Some(2), ..smooth() };
+    let effect = |id: &str, params: serde_json::Value| Effect { id: id.into(), params, visible: true };
+    let image = effect("rasterize", serde_json::json!({ "background": "transparent", "resolution": 72, "useDocumentResolution": false }));
+    let feather = effect("stylize.feather", serde_json::json!({ "radius": 0.5 }));
+    let glow = effect("stylize.innerGlow", serde_json::json!({ "opacity": 0, "blur": 5 }));
+    let drawn = |effects: Vec<Effect>| {
+        let look = Appearance { effects, ..Appearance::basic(black(), Paint::None, 0.0) };
+        exported(shapes::rectangle(Rect::new(20.0, 49.7575, 80.0, 50.2525)), look, &opts)
+    };
+    let expected = drawn(vec![image.clone(), feather.clone()]);
+    assert!(range(&expected).0 > 0.0, "the feathered image shows");
+    let actual = drawn(vec![image, feather, glow]);
+    assert!(actual.pixels == expected.pixels, "{:?} {:?}", range(&actual), range(&expected));
+}
+
 /// A dot far smaller than a pixel shows in the corner between four of them.
 #[test]
 fn a_tiny_dot_shows_between_pixels() {

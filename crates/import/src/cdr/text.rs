@@ -19,8 +19,8 @@ use super::shapes::{self, Builder, affine, blend};
 /// A line break inside a paragraph, as type stores it.
 const LINE_BREAK: char = '\u{2028}';
 
-/// The most subpaths and segments of the paths that text is set along, each path counted for every
-/// text on it, since each text measures the path and holds a copy of it: VectorCraft's own limit.
+/// The most subpaths and segments of the paths that text is set along for each chunk of the drawing,
+/// each path counted for every text on it, since each text measures the path and holds a copy of it: VectorCraft's own limit.
 /// Text past it opens straight.
 pub(super) const MAX_TEXT_PATHS: usize = 1 << 18;
 
@@ -666,7 +666,8 @@ mod tests {
                 left_out: Default::default(),
                 open_curves_filled: None,
             };
-            let (_, warnings, _) = super::super::build(&d, &[], &[], super::super::note, "pages", "bitmaps", None);
+            let (_, warnings, _) =
+                super::super::build(&d, (&[], &[]), super::super::Portion::default(), super::super::note, "pages", "bitmaps", None).unwrap();
             assert_eq!(warnings.iter().any(|w| w == super::super::TEXT_STRAIGHT), named, "{warnings:?}");
         }
     }
@@ -849,7 +850,8 @@ mod tests {
                 left_out: Default::default(),
                 open_curves_filled: None,
             };
-            let (_, warnings, _) = super::super::build(&d, &[], &[], super::super::note, "pages", "bitmaps", None);
+            let (_, warnings, _) =
+                super::super::build(&d, (&[], &[]), super::super::Portion::default(), super::super::note, "pages", "bitmaps", None).unwrap();
             assert_eq!(warnings.iter().any(|w| w == super::super::TEXT_REPAIRED), repaired, "{frame:?} {size:?}: {warnings:?}");
         }
     }
@@ -1051,7 +1053,8 @@ mod tests {
                 left_out: Default::default(),
                 open_curves_filled: None,
             };
-            let (doc, warnings, _) = super::super::build(&d, &[], &[], super::super::note, "pages", "bitmaps", None);
+            let (doc, warnings, _) =
+                super::super::build(&d, (&[], &[]), super::super::Portion::default(), super::super::note, "pages", "bitmaps", None).unwrap();
             assert_eq!(doc.layers[0].children().map_or(0, |c| c.len()), 1, "{m:?}");
             assert_eq!(warnings.iter().any(|w| w == super::super::TEXT_STROKES), named, "{m:?} {scale_with}: {warnings:?}");
         }

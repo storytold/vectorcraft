@@ -344,6 +344,7 @@ fn apply(doc: &mut Document, ops: &mut Ops) -> Result<Vec<Option<u64>>> {
     // a blend sent without its keys has the ones it had.
     let kept = ops.replaces.iter().filter(|(node, keep)| *keep && has_starts(node));
     let mut numbered: Vec<_> = kept.filter_map(|(node, _)| Some((node.id, doc.children(Some(node.id))?.to_vec()))).collect();
+    let mut surfaces = changed_surfaces(doc, &ops.replaces);
     for (node, keep) in &ops.replaces {
         let node = placed_in(doc, node);
         replace(doc, node, *keep)?;
@@ -369,6 +370,13 @@ fn apply(doc: &mut Document, ops: &mut Ops) -> Result<Vec<Option<u64>>> {
         doc.insert(parent, index.unwrap_or(usize::MAX), node).map_err(|e| bad(CMD, format!("insert: {e}")))?;
     }
     let inserted: Vec<NodeId> = fresh.iter().flatten().copied().collect();
+    for node in inserted.iter().filter_map(|id| doc.node(*id)) {
+        node.walk(&mut |n| {
+            if n.extras().mockup.is_some() {
+                surfaces.push(n.id);
+            }
+        });
+    }
     // Text comes without its layout, which is a cache, so lay out what came:
     let mut written: Vec<NodeId> = ops.replaces.iter().map(|(node, _)| node.id).collect();
     written.extend(&inserted);
@@ -424,10 +432,27 @@ fn apply(doc: &mut Document, ops: &mut Ops) -> Result<Vec<Option<u64>>> {
     if doc.layers.is_empty() {
         return Err(bad(CMD, "a document keeps at least one layer"));
     }
+    // Before the check of the locked art, which a new surface moves too.
+    for id in surfaces {
+        super::mockup::lay(doc, id, CMD)?;
+    }
     if let Some(locked) = locked {
         locked.check(doc, orders.iter().filter_map(|(parent, _)| *parent))?;
     }
     Ok(fresh.iter().map(|id| id.map(|id| id.0)).collect())
+}
+
+/// The Mockups in `replaces` whose surface is not the one they have in `doc`.
+fn changed_surfaces(doc: &Document, replaces: &[(Node, bool)]) -> Vec<NodeId> {
+    let mut ids = vec![];
+    for (node, _) in replaces {
+        node.walk(&mut |n| {
+            if n.extras().mockup.is_some() && doc.node(n.id).is_some_and(|old| old.extras().mockup != n.extras().mockup) {
+                ids.push(n.id);
+            }
+        });
+    }
+    ids
 }
 
 /// The art locked before a patch: each locked layer, group or object, with what it holds,
@@ -971,10 +996,15 @@ fn rect(v: &Value) -> Option<Rect> {
     ([x, y, x1, y1].iter().all(|n| n.is_finite()) && x1 > x && y1 > y).then(|| Rect::new(x, y, x1, y1))
 }
 
-/// An object from the client, its values kept within their ranges as a file's are. The JSON holds
+/// An object from the client, its values kept within their ranges as a file's are. A Mockup in it
+/// whose settings can't be used is an error, where a file's opens as a plain group. The JSON holds
 /// each clip's clipping path first, as `document.node` gives it; it goes back on top, marked.
 fn parse_node(json: Value, key: &str) -> Result<Node> {
-    let mut node = Node::from_value(json).map_err(|e| bad(CMD, format!("{key}: {e}")))?;
+    let (node, unusable) = vectorcraft_doc::mockup::counting_unusable(|| Node::from_value(json));
+    let mut node = node.map_err(|e| bad(CMD, format!("{key}: {e}")))?;
+    if unusable > 0 {
+        return Err(bad(CMD, format!("{key}: the settings of a Mockup can't be used")));
+    }
     node.keep_values_in_range();
     node.put_clipping_paths(vectorcraft_doc::ClippingPathAt::Top);
     Ok(node)

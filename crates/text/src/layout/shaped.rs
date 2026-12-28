@@ -159,6 +159,8 @@ pub(super) struct Shaped<'a, 'r> {
     /// The tallest metrics of glyphs `k..` for each `k`, `None` past the last glyph: with an inline
     /// graphic as far as Character Alignment can move it, beside the paragraph's largest character.
     rest: Vec<Option<Metrics>>,
+    /// The largest em of glyphs `k..` for each `k`, 0 past the last glyph.
+    rest_em: Vec<f64>,
 }
 
 impl<'a, 'r> Shaped<'a, 'r> {
@@ -184,9 +186,11 @@ impl<'a, 'r> Shaped<'a, 'r> {
         pen.steps_left = Rc::clone(&steps);
         let para_em = largest_em(sg);
         let mut rest = vec![None; sg.len() + 1];
+        let mut rest_em = vec![0.0; sg.len() + 1];
         for (k, g) in sg.iter().enumerate().rev() {
             let m = Metrics::of(g).union(Metrics::beside(g, para_em));
             rest[k] = Some(rest[k + 1].map_or(m, |r: Metrics| r.union(m)));
+            rest_em[k] = largest_em(std::slice::from_ref(g)).max(rest_em[k + 1]);
         }
         Self {
             para: Para { sg, line_end, para, start_credit, mirror, steps },
@@ -199,6 +203,7 @@ impl<'a, 'r> Shaped<'a, 'r> {
             max_steps,
             budget,
             rest,
+            rest_em,
         }
     }
 
@@ -235,13 +240,19 @@ impl Measure for Shaped<'_, '_> {
     }
 
     /// A longer line is placed as this one is, and gets the same room, unless a glyph after it
-    /// changes the line's tallest metrics (a larger character, which moves the line's inline graphics,
-    /// has a higher em box top). Past the frame's end every line is as wide.
+    /// changes the line's tallest metrics, or is a character larger than all of the line's, which
+    /// moves the line's inline graphics: its em box top can be the lower one, in a font whose em box
+    /// lies lower. Past the frame's end every line is as wide.
     fn may_widen(&mut self, &id: &usize, pos: usize, end: usize) -> bool {
         let Some(start) = self.starts.get(id).filter(|start| !start.past) else { return false };
-        let m = if start.pos == pos && start.to == end { start.m } else { self.para.sg.get(pos..end).and_then(Metrics::max) };
+        let (m, em) = if start.pos == pos && start.to == end {
+            (start.m, start.em)
+        } else {
+            let line = self.para.sg.get(pos..end).unwrap_or_default();
+            (Metrics::max(line), largest_em(line))
+        };
         match (m, self.rest.get(end).copied().flatten()) {
-            (Some(m), Some(rest)) => m.union(rest) != m,
+            (Some(m), Some(rest)) => m.union(rest) != m || (m.has_art() && self.rest_em.get(end).is_some_and(|rest| *rest > em)),
             _ => false,
         }
     }

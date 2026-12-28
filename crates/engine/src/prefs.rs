@@ -327,6 +327,10 @@ pub struct Prefs {
     /// that has shown a copy keeps it when Alt is let go before the mouse button. Off (the
     /// default), Alt at the release of the button decides between a copy and a move.
     pub alt_drag_keeps_copy: bool,
+    /// Selection & Anchor Display › Draw the Reflect Axis with One Drag: on, a Reflect tool drag draws
+    /// the axis from the point it starts on to the pointer. Off (the default), it draws the axis from
+    /// the reference point.
+    pub reflect_drag_draws_axis: bool,
     pub anchor_size: u32,
     pub handle_style: String,
     pub highlight_anchors_on_hover: bool,
@@ -505,6 +509,9 @@ pub struct Prefs {
     /// User Interface › Contrast: "standard" (the default) or "high" contrast for interface chrome, or "system" for the
     /// contrast the system's settings ask for.
     pub ui_contrast: String,
+    /// User Interface › Panel Dividers: the lines between the sections of panels, "gray" (the default), "tint" (toned
+    /// with the accent color) or "glow" (a soft glow in the accent color).
+    pub panel_dividers: String,
     pub canvas_color: String,
     /// User Interface > Show Artboard Shadows: draw the shadow around each artboard in normal Preview.
     pub show_artboard_shadows: bool,
@@ -785,6 +792,12 @@ pub struct Prefs {
     /// Not a Preferences dialog field.
     #[serde(skip_serializing_if = "serde_json::Map::is_empty")]
     pub last_print_paper: serde_json::Map<String, serde_json::Value>,
+    /// The choices the Export for Screens window was last accepted with
+    /// ([`crate::Session::keep_screen_export`]): the window opens on them in a document that has no
+    /// export settings of its own. `tab`, `view` and `documentFolder` (Export to the Document's
+    /// Folder) hold for every document. Not a Preferences dialog field.
+    #[serde(skip_serializing_if = "serde_json::Map::is_empty")]
+    pub last_screen_export: serde_json::Map<String, serde_json::Value>,
     /// Constrain Width and Height Proportions: the link between W and H in the Transform panel,
     /// the Properties panel and the Control bar (their size fields pass `proportional` to
     /// `object.setBounds`), and in the Pattern Options panel (to `pattern.options`).
@@ -1283,6 +1296,7 @@ impl Default for Prefs {
             reshape_bends_near_pointer: false,
             cmd_drag_scales_handles: false,
             alt_drag_keeps_copy: false,
+            reflect_drag_draws_axis: false,
             anchor_size: 3,
             handle_style: s("solid"),
             highlight_anchors_on_hover: true,
@@ -1378,6 +1392,7 @@ impl Default for Prefs {
             ui_accent: s("coral"),
             ui_color_scheme: s("classic"),
             ui_contrast: s("standard"),
+            panel_dividers: s("gray"),
             canvas_color: s("matchUi"),
             show_artboard_shadows: true,
             auto_collapse_icon_panels: false,
@@ -1474,6 +1489,7 @@ impl Default for Prefs {
             print_presets: vec![],
             repeater_presets: Default::default(),
             last_print_paper: serde_json::Map::new(),
+            last_screen_export: serde_json::Map::new(),
             constrain_proportions: false,
             single_corner_radius: true,
             transform_panel_patterns: "default".to_string(),

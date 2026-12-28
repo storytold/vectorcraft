@@ -25,13 +25,14 @@ use vectorcraft_engine::cancel::{self, CancelToken};
 use vectorcraft_engine::cmd::clipboard::{Clipboard, Flavour, ImageRead, ImageWork};
 use vectorcraft_engine::cmd::fileio::{self, ImagePolicies};
 use vectorcraft_engine::cmd::links::{EmbedRead, EmbedShown};
-use vectorcraft_engine::cmd::place::{PlaceRead, QueueRead};
+use vectorcraft_engine::cmd::place::{PlaceJob, PlaceRead, QueueRead};
 use vectorcraft_engine::file_access::{ScopeHandle, check_read_opened};
 use vectorcraft_engine::{SourceFile, SourceStamp};
 use vectorcraft_text::FontWait;
 
 use crate::VectorcraftApp;
 use crate::background::Lane;
+use crate::dialogs::import_opens::Held;
 use crate::export_progress::Shown;
 use crate::sysclip::{ArtPaste, CopySource, DecodedCopy, SystemPaste};
 
@@ -284,8 +285,19 @@ pub struct ReadOrigin {
 /// A file read before it is placed ([`Placing::bytes_next`]).
 pub(crate) struct GivenFile {
     pub(crate) path: String,
-    pub(crate) bytes: Arc<Vec<u8>>,
+    pub(crate) file: Held,
     pub(crate) origin: ReadOrigin,
+}
+
+impl GivenFile {
+    /// `job` placing this file.
+    pub(crate) fn given_to(self, job: PlaceJob) -> PlaceJob {
+        let job = match self.file {
+            Held::Bytes(bytes) => job.with_bytes(bytes),
+            Held::OnDisk(file) => job.with_file(file),
+        };
+        job.read_when(self.origin.stamp)
+    }
 }
 
 /// The files being read for Place, in the order they were started.
@@ -427,7 +439,7 @@ pub fn start(app: &mut VectorcraftApp, p: &Value, dropped: bool) -> Result<Value
     let given = given_file(app, p);
     let mut job = app.session.prepare_place(p).map_err(|e| e.to_string())?;
     if let Some(file) = given {
-        job = job.with_bytes(file.bytes).read_when(file.origin.stamp);
+        job = file.given_to(job);
     }
     let name = job.name();
     let insertion = Insertion::of(app).ok_or("no document")?;
@@ -451,8 +463,10 @@ pub(crate) fn check_given(app: &VectorcraftApp) -> Result<(), String> {
 /// they were read: those of [`Placing::bytes_next`] when it holds that file, else read through the
 /// app's services. A file read by its path alone, not through `open_reader`, has no known real path.
 pub(crate) fn read_to_ask(app: &VectorcraftApp, path: &str) -> Result<(Arc<Vec<u8>>, ReadOrigin), String> {
-    if let Some(file) = app.placing.bytes_next.as_ref().filter(|file| file.path == path) {
-        return Ok((Arc::clone(&file.bytes), file.origin.clone()));
+    if let Some(GivenFile { path: held, file: Held::Bytes(bytes), origin }) = &app.placing.bytes_next
+        && held == path
+    {
+        return Ok((Arc::clone(bytes), origin.clone()));
     }
     let stamp = SourceFile::stamp_of(path);
     let (bytes, real) = if let Some(open) = &app.services.open_reader {
@@ -465,6 +479,31 @@ pub(crate) fn read_to_ask(app: &VectorcraftApp, path: &str) -> Result<(Arc<Vec<u
         (read(path)?, None)
     };
     Ok((fileio::share_file(bytes), ReadOrigin { stamp, real }))
+}
+
+/// The most bytes of a file that the import options asked for hold in memory when its reader takes parts of
+/// it, and of a text file that Text Import Options does: a larger one stays on disk.
+pub(crate) const MAX_HELD: u64 = if cfg!(test) { 64 << 10 } else { fileio::MAX_HELD_DRAWING };
+
+/// The file that the `path` of `file.place`'s params `p` names, opened to stay on disk while its import options
+/// are asked for: its path, the file and what it was then. `takes` tells from its path and first bytes whether
+/// the options are for it. `None` for one of at most [`MAX_HELD`] bytes, for one that an importer plug-in named
+/// in `p` reads, and for one that can't be opened, which the read of the whole file reports.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn on_disk_to_ask(app: &VectorcraftApp, p: &Value, takes: impl Fn(&str, &[u8]) -> bool) -> Option<(String, Held, ReadOrigin)> {
+    let path = p.get("path").and_then(Value::as_str).filter(|_| p.get("importer").is_none_or(Value::is_null))?;
+    let open = app.services.open_source.as_ref()?;
+    let stamp = SourceFile::stamp_of(path);
+    let file = open(path).ok().filter(|file| file.len() > MAX_HELD && takes(path, file.head()))?;
+    let real = vectorcraft_plugins::registry::opened_path(file.file(), std::path::Path::new(path)).ok();
+    check_read_opened(real.as_deref()).ok()?;
+    Some((path.to_string(), Held::OnDisk(Arc::new(file)), ReadOrigin { stamp, real }))
+}
+
+/// `None`: the browser hands over whole files.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn on_disk_to_ask(_: &VectorcraftApp, _: &Value, _: impl Fn(&str, &[u8]) -> bool) -> Option<(String, Held, ReadOrigin)> {
+    None
 }
 
 /// `file.place.queue` with `p` for the active document, its files read and their thumbnails made off
