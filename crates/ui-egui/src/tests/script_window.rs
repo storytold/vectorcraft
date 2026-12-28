@@ -1117,6 +1117,8 @@ fn until_growth(app: &mut VectorcraftApp) {
 
 #[test]
 fn a_run_waiting_at_its_dialog_asks_for_no_frames() {
+    // The end of the first scan of the installed fonts asks for a frame.
+    vectorcraft_text::FontDb::global().wait_for_installed();
     let mut app = app();
     start(&mut app, &format!("{FORM} vc.log(w.show());"));
     assert!(until_window(&mut app));
