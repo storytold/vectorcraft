@@ -1055,7 +1055,16 @@ fn plain_group(c: Vec<std::sync::Arc<Node>>) -> NodeKind {
 }
 
 fn sublayer(c: Vec<std::sync::Arc<Node>>) -> NodeKind {
-    NodeKind::Layer { color: LayerColor::Preset(0), template: false, printable: true, children: c, clip: false, preview: true, dim_images: None }
+    NodeKind::Layer {
+        color: LayerColor::Preset(0),
+        template: false,
+        printable: true,
+        children: c,
+        clip: false,
+        preview: true,
+        dim_images: None,
+        dim_all_art: false,
+    }
 }
 
 /// Named by `ids`, Deep Ungroup takes apart locked and hidden groups, those nested in a group it

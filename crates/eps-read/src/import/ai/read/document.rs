@@ -1614,7 +1614,19 @@ impl<'a> Reader<'a> {
         let mark = if o.nums(crate::ai_editing::LAYER_MASK_KEY).first() == Some(&1.0) {
             (!referred).then_some(LayerMark::Art)
         } else {
-            o.text(crate::ai_editing::SUBLAYER_KEY).and_then(|text| serde_json::from_str(&text).ok()).map(LayerMark::Sublayer)
+            let dim_all = o.nums(crate::ai_editing::LAYER_DIM_ALL_ART_KEY).first() == Some(&1.0);
+            o.text(crate::ai_editing::SUBLAYER_KEY)
+                .and_then(|text| {
+                    serde_json::from_str::<(vectorcraft_doc::LayerColor, bool, bool, bool, Option<u8>, bool)>(&text)
+                        .ok()
+                        .map(|(c, t, p, pr, d, a)| (c, t, p, pr, d, a || dim_all))
+                        .or_else(|| {
+                            serde_json::from_str::<(vectorcraft_doc::LayerColor, bool, bool, bool, Option<u8>)>(&text)
+                                .ok()
+                                .map(|(c, t, p, pr, d)| (c, t, p, pr, d, dim_all))
+                        })
+                })
+                .map(LayerMark::Sublayer)
         };
         if !referred && mark.is_none() {
             return;

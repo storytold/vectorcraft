@@ -33,7 +33,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "New Layer…",
             ["Window", "Layers"],
             Some("Cmd+L"),
-            "{name?, top?: bool, below?: bool, color?, template?, locked?, visible?, printable?, preview?, dimImages?} a layer directly above the current layer, at its level (a sublayer beside a current sublayer), or directly below it in Draw Behind; `top`: above all layers (Ctrl/Cmd-click the button); `below`: directly below the current layer, at its level (Ctrl/Cmd+Alt-click the button), not with `top`. Options as layer.setProps; refused while an opacity mask is edited (the Layers panel lists only the mask) → {id}",
+            "{name?, top?: bool, below?: bool, color?, template?, locked?, visible?, printable?, preview?, dimImages?, dimAllArt?} a layer directly above the current layer, at its level (a sublayer beside a current sublayer), or directly below it in Draw Behind; `top`: above all layers (Ctrl/Cmd-click the button); `below`: directly below the current layer, at its level (Ctrl/Cmd+Alt-click the button), not with `top`. Options as layer.setProps; refused while an opacity mask is edited (the Layers panel lists only the mask) → {id}",
             super::maskedit::outside_mask_editing,
             new_layer
         ),
@@ -87,7 +87,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Layer Options…",
             ["Window", "Layers"],
             None,
-            "{ids?|id? (default: the highlighted rows, else the current layer), name? (with prefs.identifyObjectsBy xmlId: a valid XML ID, stored as the object name), visible?, locked?, template?, printable?, preview?, dimImages?: 0..100|true (50)|false, color?: index 0..26|\"#rrggbb\"|preset name (a hex color with an alpha part, #rrggbbaa or #rgba, is an error)} Layer Options; rows that are not layers take name, visible and locked, and `ids` may name ruler guides (their `guide.list` id), which hide or lock on their own. Template on also locks the layer and dims its images to 50% (unless given); off unlocks it and stops dimming. A path directly in a Live Paint group can't take the name Face or Edge, which name the group's faces and edges, unless it has it already. One undo step, and none when every row already has every option given",
+            "{ids?|id? (default: the highlighted rows, else the current layer), name? (with prefs.identifyObjectsBy xmlId: a valid XML ID, stored as the object name), visible?, locked?, template?, printable?, preview?, dimImages?: 0..100|true (50)|false, dimAllArt?: bool, color?: index 0..26|\"#rrggbb\"|preset name (a hex color with an alpha part, #rrggbbaa or #rgba, is an error)} Layer Options; rows that are not layers take name, visible and locked, and `ids` may name ruler guides (their `guide.list` id), which hide or lock on their own. Template on also locks the layer and dims it to 50% (unless given); off unlocks it and stops dimming. `dimAllArt` fades all art (vectors, type, effects and images) on a template layer instead of only its images (default false). A path directly in a Live Paint group can't take the name Face or Edge, which name the group's faces and edges, unless it has it already. One undo step, and none when every row already has every option given",
             has_doc,
             set_props
         ),
@@ -371,7 +371,7 @@ fn apply_options(n: &mut Node, p: &Value, xml_id: bool) {
         n.locked = v;
     }
     let mut lock = None;
-    if let NodeKind::Layer { template, printable, color, preview, dim_images, .. } = &mut n.kind {
+    if let NodeKind::Layer { template, printable, color, preview, dim_images, dim_all_art, .. } = &mut n.kind {
         let dim_given = p.get("dimImages").is_some();
         if let Some(v) = p.get("template").and_then(Value::as_bool)
             && v != *template
@@ -399,6 +399,9 @@ fn apply_options(n: &mut Node, p: &Value, xml_id: bool) {
             }
             None => {}
         }
+        if let Some(v) = p.get("dimAllArt").and_then(Value::as_bool) {
+            *dim_all_art = v;
+        }
         if let Some(c) = p.get("color").and_then(|v| layer_color_param(v).ok()) {
             *color = c;
         }
@@ -414,7 +417,9 @@ fn changes_options(n: &Node, p: &Value, xml_id: bool) -> bool {
     let mut after = n.clone();
     apply_options(&mut after, p, xml_id);
     let options = |n: &Node| match &n.kind {
-        NodeKind::Layer { color, template, printable, preview, dim_images, .. } => Some((*color, *template, *printable, *preview, *dim_images)),
+        NodeKind::Layer { color, template, printable, preview, dim_images, dim_all_art, .. } => {
+            Some((*color, *template, *printable, *preview, *dim_images, *dim_all_art))
+        }
         _ => None,
     };
     after.extras().auto_layer_name != n.extras().auto_layer_name
@@ -431,7 +436,7 @@ fn check_options(cmd: &str, p: &Value, xml_id: bool) -> Result<()> {
     if let Some(v) = p.get("color") {
         layer_color_param(v).map_err(|e| bad(cmd, e))?;
     }
-    for k in ["visible", "locked", "template", "printable", "preview"] {
+    for k in ["visible", "locked", "template", "printable", "preview", "dimAllArt"] {
         if p.get(k).is_some_and(|v| !v.is_boolean()) {
             return Err(bad(cmd, format!("`{k}` is true or false")));
         }

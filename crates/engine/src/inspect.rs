@@ -101,13 +101,14 @@ pub fn node_summary_opts(n: &Node, opts: SummaryOpts, symbols: &SymbolBoxes) -> 
         v["strokeOptions"] = stroke_options(&st);
     }
     match &n.kind {
-        NodeKind::Layer { color, template, printable, preview, dim_images, clip, .. } => {
+        NodeKind::Layer { color, template, printable, preview, dim_images, dim_all_art, clip, .. } => {
             let [r, g, b] = color.rgb();
             v["color"] = json!(format!("#{r:02x}{g:02x}{b:02x}"));
             v["template"] = json!(template);
             v["printable"] = json!(printable);
             v["preview"] = json!(preview);
             v["dimImages"] = json!(dim_images);
+            v["dimAllArt"] = json!(dim_all_art);
             v["clip"] = json!(clip);
         }
         NodeKind::Path { path, .. } => {
