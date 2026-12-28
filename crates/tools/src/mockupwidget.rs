@@ -46,6 +46,7 @@ impl MockupHandle {
 /// The handles of the selected Mockup.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MockupWidget {
+    /// The Mockup.
     pub id: NodeId,
     /// Each handle and its place in the document. The first one within reach takes a press.
     pub handles: Vec<(MockupHandle, Point)>,
@@ -165,6 +166,8 @@ impl MockupDrag {
         out
     }
 
+    /// The pointer moves to `p`: the handle follows it once it has left the click. Nothing where the
+    /// artwork can't lie on the surface.
     pub fn drag(&mut self, cx: &ToolContext, p: Point) -> Vec<Action> {
         if !self.began && p.distance(self.start) < cx.tol(SLOP_PX) {
             return vec![];
@@ -202,6 +205,7 @@ impl MockupDrag {
         out
     }
 
+    /// The release of the pointer: records the drag as one undo step, and nothing for a click.
     pub fn finish(self) -> Vec<Action> {
         if self.began { vec![Action::Commit] } else { vec![] }
     }

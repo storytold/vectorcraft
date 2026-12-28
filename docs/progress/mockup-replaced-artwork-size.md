@@ -1,0 +1,1 @@
+Object › Mockup › Replace Artwork keeps the greater of the artwork's width and height, in percent of the surface, so artwork of the first shape has its first size again after artwork of another shape. A saved Mockup whose settings can't be used opens as a plain group with a warning. Relief is not read from a linked picture that shows only its preview. The assessment is unchanged.
