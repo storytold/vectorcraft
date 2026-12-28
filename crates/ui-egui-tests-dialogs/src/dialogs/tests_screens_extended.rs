@@ -572,28 +572,33 @@ fn the_options_go_under_the_items_in_a_narrow_window() {
         assert_eq!(options.top() >= items.bottom(), !beside, "{options:?} under {items:?} at {width} pt");
         let clear = panel.painted_runs("Clear Selection");
         assert!(clear.iter().any(|(rect, clip, elided)| !elided && clip.contains_rect(*rect)), "Clear Selection is whole at {width} pt: {clear:?}");
+        assert!(is_whole(&panel, "Prefix:", Role::TEXT_INPUT), "the Prefix field is whole at {width} pt");
+        let [bleed, fill] = ["Include Bleed", "Include Artboard Fill"].map(|caption| panel.painted(caption)[0].height());
+        assert!((fill - bleed).abs() < 1.0, "Include Artboard Fill is on one line at {width} pt: {fill} and {bleed}");
     }
 }
 
-/// In a small window the dialog scrolls down to the last of the options.
+/// Whether the control of `role` named `name` shows with no part cut.
+fn is_whole(panel: &Panel, name: &str, role: Role) -> bool {
+    let whole = panel.rect_role(name, role);
+    panel.seen_rect_role(name, role).is_some_and(|seen| (seen.size() - whole.size()).length() < 1.0)
+}
+
+/// In a small window the dialog scrolls down to the last of the options, the Save button of a new preset.
 #[test]
 fn a_small_window_scrolls_to_the_last_option() {
-    let last = "+ Add Scale";
     for extended in [true, false] {
         let mut panel = panel(extended);
+        set(&panel, "__savePreset", json!("Digital"));
         panel.exact_window(egui::vec2(420.0, 360.0));
         for _ in 0..10 {
             panel.frame();
         }
-        let is_whole = |panel: &Panel| {
-            let whole = panel.rect_role(last, Role::BUTTON);
-            panel.seen_rect_role(last, Role::BUTTON).is_some_and(|seen| (seen.size() - whole.size()).length() < 1.0)
-        };
-        assert!(!is_whole(&panel), "{last} is below the window, more options {extended}");
-        panel.reveal(last);
+        assert!(!is_whole(&panel, "Save", Role::BUTTON), "Save is below the window, more options {extended}");
+        panel.reveal("Save");
         for _ in 0..10 {
             panel.frame();
         }
-        assert!(is_whole(&panel), "the dialog scrolls to {last}, more options {extended}");
+        assert!(is_whole(&panel, "Save", Role::BUTTON), "the dialog scrolls to Save, more options {extended}");
     }
 }
