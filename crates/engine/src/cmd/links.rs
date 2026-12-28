@@ -61,7 +61,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Check Links",
             [],
             None,
-            "{ids?: [image or placed document ids] (default: every linked image and placed document, in the layers and in opacity-mask art, symbols, graph designs, patterns and the art of stored brushes)} where each linked file is and whether it changed since it was read → {links: [{name, path?, status: ok|modified|missing, ids, found?: path (found away from its path: relative to the document, or by name in its folder), preview: true (showing the low-resolution preview, not the file), refused?: why the path is not followed (another computer, a device or a URL: missing if the file is not found elsewhere)}] (objects with one path have a row for each file they find by their own relative paths), missing, modified}; under automation read roots, path and found are left out when the file they name is outside the roots",
+            "{ids?: [image or placed document ids] (default: every linked image and placed document, in the layers and in opacity-mask art, symbols, graph designs, patterns and the art of stored brushes)} where each linked file is and whether it changed since it was read → {links: [{name, path?, status: ok|modified|missing, ids, found?: path (found away from its path: relative to the document, or by name in its folder), preview: true (showing the low-resolution preview, not the file), refused?: why the path is not followed (another computer, a device or a URL: missing if the file is not found elsewhere)}], missing, modified}. A row is for one stored path and the content shown from it. If objects with one path find different files by their own relative paths, each file gets a row. Under automation read roots, path and found are left out when the file they name is outside the roots",
             has_doc,
             check
         ),
@@ -7145,6 +7145,32 @@ mod tests {
         };
         assert_eq!(plate_bytes(&[link("pic.eps"), more()], base), 250);
         assert_eq!(plate_bytes(&[link("pic.eps"), more(), link("pic.eps")], base), 350);
+    }
+
+    #[test]
+    fn plate_checks_use_each_links_recorded_plate_size() {
+        let dir = Folder::new("plate-checks");
+        write(&dir.file("pic.eps"), b"%!PS");
+        let plate_path = dir.file("pic.C");
+        write(&plate_path, b"%!PS");
+        let (_, modified) = file_stamp(&plate_path).unwrap();
+        let hash = vectorcraft_doc::links::hash_bytes(b"%!PS");
+        let link = |id, relative: &str, size| PlateLink {
+            ids: vec![NodeId(id)],
+            link: LinkInfo { relative: Some(relative.into()), ..LinkInfo::new(r"\\192.0.2.1\share\pic.eps") },
+            files: vec![PlateFile { name: "pic.C".into(), size, modified: modified.unwrap_or(0), hash: Some(hash.clone()) }],
+        };
+        let doc = dir.file("doc.vectorcraft");
+        let base = LinkBase::file(Some(&doc));
+        let links = [link(1, "pic.eps", 4), link(2, "a/pic.eps", 4), link(3, "b/pic.eps", 5), link(4, "c/pic.eps", 5)];
+        let checks = check_plate_links(&links[..3], base, None);
+        assert_eq!(checks.changed, BTreeSet::from([NodeId(3)]));
+        assert_eq!(checks.pending, BTreeSet::new());
+
+        let [first, second, third, equal] = links;
+        let checks = check_plate_links(&[third, equal, first, second], base, None);
+        assert_eq!(checks.changed, BTreeSet::from([NodeId(3), NodeId(4)]));
+        assert_eq!(checks.pending, BTreeSet::new());
     }
 
     /// Many objects of one file and content that each keep a relative path of their own make one

@@ -486,7 +486,7 @@ fn relink_to_folder_takes_only_the_objects_whose_file_is_missing() {
     assert_eq!(link_path(&s, second), std::path::Path::new(STALE));
 }
 
-/// Relink All leaves a link to a different file alone and includes links to the same missing file.
+/// Relink All includes links that find the same file or are missing the same file.
 #[test]
 fn relink_all_matches_the_file_each_object_finds() {
     let dir = Folder::new("relink-all-per-relative");
@@ -506,6 +506,14 @@ fn relink_all_matches_the_file_each_object_finds() {
     let r = s.execute("links.relink", &params).unwrap();
     assert_eq!(r["relinked"], json!([first.0, second.0]), "{r}");
     assert_eq!(link_path(&s, second), std::path::Path::new(&replacement));
+
+    s.execute("edit.undo", &json!({})).unwrap();
+    image_link_mut(&mut s, first).relative = None;
+    write(&dir.file("x.png"), &png(600, 300, RED));
+    let r = s.execute("links.relink", &params).unwrap();
+    assert_eq!(r["relinked"], json!([first.0, second.0]), "{r}");
+    let replaced = std::path::PathBuf::from(replacement);
+    assert_eq!([first, second].map(|id| link_path(&s, id)), [replaced.clone(), replaced]);
 }
 
 /// Update Links gives each object the file at its own relative path. An object in a symbol that
