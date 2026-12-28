@@ -18964,7 +18964,7 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   Selected, off by default): on, `object.isolate` with no `id` and nothing selected isolates the active layer, when
   the document has more than one top-level layer and no isolation mode is active; an explicit `id` or a selection
   always wins, and a guide- or slice-only selection still counts as a selection. Off, the call fails when nothing is
-  selected, as before. Entering isolation mode on a layer, by any route, shows a toast in the app:
+  selected, as before. Entering isolation mode on a layer through `object.isolate` shows a toast in the app:
   `Layer [name] entered isolation mode.`
 - `ungroupKeepsClippingMasks` (General › Ungroup Keeps Clipping Masks, off by default): the default of the
   `includeClipGroups` param of `object.ungroup` (Object › Ungroup, Cmd/Ctrl+Shift+G), inverted. Ungroup acts only on the
