@@ -13671,7 +13671,8 @@ that an instance's own changes remove does not count either, nor does a clip gro
 remove its clipping path's paint. Other art without paint counts by its shape.
 Of the rest of the document, the graphic keeps the swatches, styles, symbols and other resources its art uses. `warnings` names a template layer left out, a
 layer that does not print, whose art prints in the graphic, and what the graphic does not keep: Page Isolated Blending
-or Page Knockout Group, changed Document Raster Effects Settings, variables and data sets. `library.use` centers the
+or Page Knockout Group, changed Document Raster Effects Settings, variables and data sets, ruler units other than points,
+extra artboards and unused swatches that the graphic discards. `library.use` centers the
 art that shows, which the size measures. Copies placed before stay as they are. Once the document is saved to a file of
 its own, or the graphic is moved to another library or it or its library is deleted (the document then counts as not
 saved), Save works as in any other document; scripts and plug-ins can't run the command, and a script's `document.save` never writes to a library. A
