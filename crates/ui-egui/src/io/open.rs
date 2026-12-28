@@ -8,9 +8,7 @@ use std::sync::Arc;
 use craft::host::{PickKind, PickRequest, Picked};
 use craft::platform::open::same_file;
 use vectorcraft_doc::source::SourceError;
-#[cfg(not(target_arch = "wasm32"))]
-use vectorcraft_engine::cmd::fileio::FileInput;
-use vectorcraft_engine::cmd::fileio::{FileBytes, OpenFile, ReadFrom};
+use vectorcraft_engine::cmd::fileio::{FileBytes, FileInput, OpenFile, ReadFrom};
 
 use super::save::{notes_of, show_with_notes, suggested};
 use super::{Value, VectorcraftApp, dialogs, fileio, json};
@@ -337,11 +335,11 @@ pub(crate) fn open_unasked(app: &mut VectorcraftApp, path: &str) -> Result<Value
     if opens_as(path).is_some() && fileio::extension(path) != "zip" {
         return Err(NO_DOCUMENT.into());
     }
-    check_import_size(path, false)?;
     let stamp = vectorcraft_engine::SourceFile::stamp_of(path);
     let input: FileInput = match open_in_parts(app, path, &Value::Null, false)? {
         Some(file) => file.into(),
         None => {
+            check_import_size(path, false)?;
             let bytes = read_for_open(app, path, fileio::freehand_input_limit())?;
             if opens_as_content(path, &bytes).is_some() {
                 return Err(NO_DOCUMENT.into());
@@ -867,21 +865,31 @@ fn import_from(app: &mut VectorcraftApp, p: &Value, path: &str, background: bool
     let plugin = vectorcraft_plugins::import::named(importer).map_err(|e| e.to_string())?;
     let importer = vectorcraft_plugins::export::format_id(plugin.id());
     let given = p.get("params").filter(|v| !v.is_null());
-    let opened = vectorcraft_engine::file_access::check_read(path).and_then(|()| check_import_size(path, true)).and_then(|()| {
+    let mut o = json!({ "importer": importer });
+    let opened = vectorcraft_engine::file_access::check_read(path).and_then(|()| {
+        // The importer may read a file that stays on disk, of any size.
+        let file = if plugin.manifest().reads_parts { open_in_parts(app, path, &o, false)? } else { None };
+        if file.is_none() {
+            check_import_size(path, true)?;
+        }
         if given.is_none() && !plugin.manifest().params.is_empty() {
             dialogs::plugin::open_import(app, &plugin, json!({ "path": path, "importer": importer, "picked": picks_a_file(p) }));
             return Ok(Value::Null);
         }
-        let mut o = json!({ "importer": importer });
         if let Some(params) = given {
             o["params"] = params.clone();
         }
-        let bytes = read(app, path)?;
+        let input: FileInput = match file {
+            Some(file) => file.into(),
+            None => read(app, path)?.into(),
+        };
         if background {
-            return Ok(crate::opening::start_with(app, path, bytes, o));
+            return Ok(crate::opening::start_with(app, path, input, o));
         }
         // The open notes it on the recent files, after any question it asks first.
-        open_document(app, path, &fileio::share_file(bytes), Some(path.to_string()), &o)
+        open_document_read(app, Some(path.to_string()), &o, None, |from, p, update_links, low_res_proxy_eps| {
+            fileio::read_input_for_open(path, input, from, p, update_links, low_res_proxy_eps, true)
+        })
     });
     if let Err(e) = &opened {
         report_open_error(app, &fileio::file_name(path), e);
@@ -1126,18 +1134,35 @@ fn read_document(app: &VectorcraftApp, path: &str, limit: usize, mode: Option<ve
     read(app, path)
 }
 
-/// Probes a document for a reader that takes it in parts. Changes and cancellation stop the open.
-/// Other probe failures fall back to a whole-file read. If `ask_options` is true, a text file
-/// that needs import options is read whole so the dialog can keep its bytes.
+/// The template at `path`, left on disk when its reader takes it in parts ([`probe`]).
+fn template_in_parts(app: &VectorcraftApp, path: &str) -> Result<Option<OpenFile>, String> {
+    probe(app, path, |file| opens_as_content(path, file.head()).is_none() && fileio::opens_in_parts(path, file.head(), &Value::Null))
+}
+
+/// The file at `path` to open with `document.open`'s params `p`, left on disk when a built-in reader
+/// or an importer plug-in takes it in parts ([`probe`]). If `ask_options` is true, a text file that needs
+/// import options is read whole so the dialog can keep its bytes.
 fn open_in_parts(app: &VectorcraftApp, path: &str, p: &Value, ask_options: bool) -> Result<Option<OpenFile>, String> {
+    // An importer that was named reads the file whatever else it could open as.
+    let named = p.get("importer").is_some_and(|importer| !importer.is_null());
+    probe(app, path, |file| {
+        let head = file.head();
+        (named || opens_as_content(path, head).is_none())
+            && !(ask_options && dialogs::text_import::asks(app, path, head, p))
+            && (fileio::imports_in_parts(path, head, file.len(), p) || fileio::opens_in_parts(path, head, p))
+    })
+}
+
+/// The file at `path` on disk when `takes` says that a reader takes it in parts. Changes and cancellation stop the open.
+/// Other probe failures fall back to the whole-file read, which reports its own errors.
+fn probe(app: &VectorcraftApp, path: &str, takes: impl FnOnce(&OpenFile) -> bool) -> Result<Option<OpenFile>, String> {
     let Some(open) = &app.services.open_source else { return Ok(None) };
     let file = match open(path) {
         Ok(file) => file,
         Err(e @ (SourceError::Changed | SourceError::Cancelled)) => return Err(e.to_string()),
         Err(_) => return Ok(None),
     };
-    let document = opens_as_content(path, file.head()).is_none() && !(ask_options && crate::dialogs::text_import::asks(app, path, file.head(), p));
-    Ok((document && fileio::opens_in_parts(path, file.head(), p)).then_some(file))
+    Ok(if takes(&file) { Some(file) } else { None })
 }
 
 /// Open the file at `path` (see [`open_bytes`]) → `document.open`'s result, or null.
@@ -1227,8 +1252,6 @@ fn open_file_with(app: &mut VectorcraftApp, path: &str, background: bool, p: &Va
     if opens_as(path) == Some(OpensAs::Material) && fileio::extension(path) != "zip" {
         return open_material(app, json!({"path": path}), Some(path));
     }
-    // A file only an importer plug-in reads is not read past the importer's input limit.
-    check_import_size(path, false)?;
     crate::opening::note_read(app, path);
     if let Some(file) = open_in_parts(app, path, p, true)? {
         // A PSD file with several layers or with slices asks for its import options first.
@@ -1243,6 +1266,8 @@ fn open_file_with(app: &mut VectorcraftApp, path: &str, background: bool, p: &Va
         }
         return Ok(r);
     }
+    // A file only an importer plug-in reads is not read past the importer's input limit.
+    check_import_size(path, false)?;
     let bytes = read_for_open(app, path, fileio::freehand_input_limit())?;
     // The background read gives back the buffer's spare room on its job.
     let bytes = if background { Arc::new(bytes) } else { fileio::share_file(bytes) };
@@ -1552,7 +1577,7 @@ pub fn new_from_template(app: &mut VectorcraftApp, path: Option<String>) -> Resu
 
 /// [`new_from_template`] for the file at `path`; with `background`, it is decoded off the UI thread.
 fn new_from_path(app: &mut VectorcraftApp, path: &str, background: bool) -> Result<Value, String> {
-    if let Some(file) = open_in_parts(app, path, &Value::Null, false)? {
+    if let Some(file) = template_in_parts(app, path)? {
         if background {
             return Ok(crate::opening::start_template(app, path, file));
         }

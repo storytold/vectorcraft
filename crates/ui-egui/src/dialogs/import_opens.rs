@@ -108,9 +108,10 @@ pub(crate) fn offer<'a>(app: &mut VectorcraftApp, name: &str, file: impl Into<Fi
 }
 
 /// [`offer`] of `file`, opened at `path` and left on disk for its reader ([`fileio::opens_in_parts`]):
-/// only a PSD file asks. A file without a question is given back.
+/// only a PSD file asks, and not when `p` names an importer to read it. A file without a question is
+/// given back.
 pub(crate) fn offer_on_disk(app: &mut VectorcraftApp, path: &str, file: OpenFile, p: &Value) -> Option<OpenFile> {
-    if gives_layers(p) {
+    if gives_layers(p) || p.get("importer").is_some_and(|importer| !importer.is_null()) {
         return Some(file);
     }
     if app.import_opens.is_empty() && !asking(app) {

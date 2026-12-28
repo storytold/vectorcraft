@@ -41,7 +41,8 @@ pub enum Reader {
     /// From one buffer that holds the whole file. For the formats on the closed list of
     /// `cargo xtask test-lint`, which only gets shorter.
     WholeFile,
-    /// By the importer plug-in of the format, which is handed the whole file.
+    /// By the importer plug-in of the format, which is handed the whole file, or reads the parts it
+    /// needs when its manifest sets `readsParts` ([`super::importer::takes_parts`]).
     Plugin,
     /// Not at all: the format is only written.
     ExportOnly,
@@ -180,12 +181,13 @@ impl FileInput {
 }
 
 /// Whether the file `name`, which starts with `head`, opens with `document.open`'s params `p` through
-/// a reader that accepts the file on disk ([`FileInput::File`]). The reader can still read the whole
-/// file, as with `pages: "all"`. Text and RTF readers check the size on disk first.
+/// a built-in reader that accepts the file on disk ([`FileInput::File`]). The reader can still read the
+/// whole file, as with `pages: "all"`. Text and RTF readers check the size on disk first.
 ///
-/// `false` for a named importer plug-in, linked pages and a text file with import options, which need the
-/// whole file, and for a file of another format with the name of a text file. For a [`Reader::Excerpt`]
-/// reader, the caller leaves the file on disk when `p` picks pages.
+/// `false` for a named importer plug-in ([`imports_in_parts`] tells whether that one reads parts), linked
+/// pages and a text file with import options, which need the whole file, and for a file of another
+/// format with the name of a text file. For a [`Reader::Excerpt`] reader, the caller leaves the file on
+/// disk when `p` picks pages.
 pub fn opens_in_parts(name: &str, head: &[u8], p: &serde_json::Value) -> bool {
     use crate::cmd::place::{opens_as_text, text_in_parts};
     if opens_as_text(name, head) {
@@ -201,6 +203,26 @@ pub fn opens_in_parts(name: &str, head: &[u8], p: &serde_json::Value) -> bool {
 /// Whether `p` names an importer plug-in or asks for linked pages that hold the whole file.
 fn needs_whole(p: &serde_json::Value) -> bool {
     p.get("importer").is_some_and(|id| !id.is_null()) || p.get("linkPages").and_then(serde_json::Value::as_bool) == Some(true)
+}
+
+/// Whether the file `name` of `len` bytes, which starts with `head`, opens with `document.open`'s
+/// params `p` through an importer plug-in whose manifest sets `readsParts`, so its caller can leave it
+/// on disk ([`FileInput::File`]). Without `importer` in `p`, a file of at most 64 KiB can stay on
+/// disk because its first bytes contain the whole file. A file over 64 KiB and up to 128 MiB is
+/// held in memory to check for a built-in format. Templates open without importers.
+pub fn imports_in_parts(name: &str, head: &[u8], len: u64, p: &serde_json::Value) -> bool {
+    super::importer::takes_parts(name, head, len, p)
+}
+
+/// [`input`] for `document.open`, which also leaves the file on disk for an importer that reads parts
+/// of it ([`imports_in_parts`]).
+pub(super) fn input_to_open(path: &str, p: &serde_json::Value, whole: impl FnOnce() -> Result<Vec<u8>>) -> Result<FileInput> {
+    if super::importer::may_take_parts(path, p)
+        && let Some(file) = super::access::open_document_file(path)?.filter(|file| imports_in_parts(path, file.head(), file.len(), p))
+    {
+        return Ok(file.into());
+    }
+    input(path, p, whole)
 }
 
 /// The file at `path` for a read with `document.open`'s params `p`: on disk when its reader accepts

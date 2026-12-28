@@ -27,8 +27,13 @@ use crate::{Error, Kind, Result};
 /// level 7 adds a filter's input scope ([`SCOPE_API`]); level 8 adds tools ([`TOOL_API`]) and the
 /// files a person picks for a run ([`FILES_API`]); level 9 adds explicit deletion of typed filter
 /// inputs ([`DELETE_INPUTS_API`]); level 10 adds a tool's hover events ([`HOVER_API`]) and its
-/// transforms of the whole selection ([`TRANSFORM_API`]).
+/// transforms of the whole selection ([`TRANSFORM_API`]), and an importer's `readsParts`
+/// ([`IMPORT_PARTS_API`]).
 pub const API_LEVEL: u32 = 10;
+
+/// The API level that adds an importer's `readsParts` and the host import that reads a range of the
+/// file being opened ([`crate::host::IMPORTS`]).
+pub const IMPORT_PARTS_API: u32 = 10;
 
 /// The API level that adds the `transform` a tool may return and the `selection` its events carry
 /// ([`crate::tool::Transform`], [`crate::tool::SelectedArt`]).
