@@ -1,10 +1,11 @@
 //! Gradient defs: text gradients span the laid-out text, stroke gradients the stroked area,
 //! identical gradients share a def named after their swatch, and midpoints survive re-import.
 
-use craft_geom::{Point, Rect, shapes};
-use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientSpread, GradientStop, Paint};
-use vectorcraft_doc::{Appearance, CharStyle, Document, Node, NodeKind, TextObject};
+use craft_geom::{PathData, Point, Rect, SubPath, shapes};
+use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientSpread, GradientStop, MidpointCurve, Paint, Swatch};
+use vectorcraft_doc::{Appearance, CharStyle, ColorMode, Document, Node, NodeKind, TextObject};
 use vectorcraft_svg::{ExportOptions, export, import};
+use vectorcraft_testkit::raster::{channel_diff, render_artboard};
 
 fn black_to_white() -> GradientPaint {
     GradientPaint::new(Gradient::new(GradientKind::Linear, vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)]))
@@ -16,6 +17,24 @@ fn doc_with(nodes: impl FnOnce(&mut Document) -> Vec<Node>) -> Document {
     for n in nodes(&mut d) {
         d.insert(Some(l), usize::MAX, n).unwrap();
     }
+    d
+}
+
+/// A page filled with a gradient of `kind` from the spot ink "Warm" to `to`, "Cool" (a spot ink) or
+/// "Plain" (a process color), in a document of `mode`.
+fn from_warm_ink(kind: GradientKind, to: &str, mode: ColorMode, midpoint: f32) -> Document {
+    let mut d = Document::new_with_mode(120.0, 80.0, mode);
+    let color = |rgb: Color, cmyk: Color| if mode == ColorMode::Cmyk { cmyk } else { rgb };
+    let warm = color(Color::rgb8(240, 90, 0), Color::cmyk(0.0, 0.7, 1.0, 0.0));
+    let cool = color(Color::rgb8(16, 32, 96), Color::cmyk(1.0, 0.8, 0.0, 0.4));
+    for (name, color, spot) in [("Warm", warm, true), ("Cool", cool, true), ("Plain", cool, false)] {
+        d.swatches.push(Swatch { name: name.into(), paint: Paint::solid(color), global: true, spot });
+    }
+    let stop = |at, color, name: &str| GradientStop { swatch: Some(name.into()), midpoint, ..GradientStop::new(at, color) };
+    let g = Gradient { midpoints: MidpointCurve::Smooth, ..Gradient::new(kind, vec![stop(0.0, warm, "Warm"), stop(1.0, cool, to)]) };
+    let paint = Paint::Gradient(Box::new(GradientPaint::new(g)));
+    let page = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 120.0, 80.0)), Appearance::basic(paint, Paint::None, 0.0));
+    d.insert(d.default_layer(), 0, page).unwrap();
     d
 }
 
@@ -77,6 +96,58 @@ fn identical_gradients_share_a_def_named_after_the_swatch() {
     assert_eq!(svg.matches("<linearGradient").count(), 2, "{svg}");
     assert_eq!(svg.matches("url(#Night_Fade)").count(), 3, "{svg}");
     assert!(svg.contains("id=\"Night_Fade-2\""), "{svg}");
+}
+
+/// The colors of two spot inks printed over each other lie on a curve, which SVG follows with stops.
+#[test]
+fn a_gradient_between_two_spot_inks_looks_as_on_the_canvas() {
+    for mode in [ColorMode::Rgb, ColorMode::Cmyk] {
+        for kind in [GradientKind::Linear, GradientKind::Radial, GradientKind::Conic, GradientKind::Diamond] {
+            for midpoint in [0.5, 0.8] {
+                let d = from_warm_ink(kind, "Cool", mode, midpoint);
+                let svg = export(&d, &ExportOptions::default());
+                assert!(!svg.contains("<image"), "{mode:?} {kind:?}: {svg}");
+                let (canvas, written) = (render_artboard(&d), render_artboard(&import(&svg).unwrap()));
+                // Away from the edges, the center and a conic gradient's seam.
+                for (x, y) in (4..56).step_by(4).chain(64..118).flat_map(|x| [(x, 12), (x, 30), (x, 66)]) {
+                    let (want, got) = (canvas.pixel(x, y), written.pixel(x, y));
+                    assert!(channel_diff(want, got) <= 6, "{mode:?} {kind:?} at midpoint {midpoint}: {got:?} at {x}, {y}, not {want:?}");
+                }
+            }
+        }
+    }
+}
+
+/// A gradient along a stroke with corners is written as slices, whose ends show the overprint too.
+#[test]
+fn a_gradient_along_a_stroke_between_two_spot_inks_looks_as_on_the_canvas() {
+    let mut d = from_warm_ink(GradientKind::Linear, "Cool", ColorMode::Rgb, 0.5);
+    let paint = d.layers[0].children().unwrap()[0].appearance.fill_paint();
+    let mut look = Appearance::basic(Paint::None, paint, 10.0);
+    look.stroke_mut().unwrap().gradient_mode = vectorcraft_doc::StrokeGradientMode::Along;
+    let corners = [(10.0, 20.0), (40.0, 60.0), (80.0, 60.0), (110.0, 20.0)].map(|(x, y)| Point::new(x, y));
+    let line = Node::path(d.alloc_id(), PathData::single(SubPath::polyline(&corners, false)), look);
+    d.insert(d.default_layer(), usize::MAX, line).unwrap();
+    let (canvas, written) = (render_artboard(&d), render_artboard(&import(&export(&d, &ExportOptions::default())).unwrap()));
+    for side in corners.windows(2) {
+        for way in [0.3, 0.5, 0.7] {
+            let p = side[0].lerp(side[1], way);
+            let (x, y) = (p.x as u32, p.y as u32);
+            let (want, got) = (canvas.pixel(x, y), written.pixel(x, y));
+            assert!(channel_diff(want, got) <= 6, "{got:?} at {x}, {y}, not {want:?}");
+        }
+    }
+}
+
+/// The curve gets the stops that it needs, not all those the canvas draws with, and an even mix gets none.
+#[test]
+fn a_gradient_from_a_spot_ink_has_few_stops() {
+    let stops = |to: &str| export(&from_warm_ink(GradientKind::Linear, to, ColorMode::Rgb, 0.5), &ExportOptions::default()).matches("<stop ").count();
+    let d = from_warm_ink(GradientKind::Linear, "Cool", ColorMode::Rgb, 0.5);
+    let Paint::Gradient(g) = d.layers[0].children().unwrap()[0].appearance.fill_paint() else { panic!("a gradient") };
+    let drawn = vectorcraft_doc::inks::shown_gradient(&d, &g.gradient).unwrap().stops.len();
+    assert!((3..=drawn * 2 / 3).contains(&stops("Cool")), "{} stops, the canvas draws {drawn}", stops("Cool"));
+    assert_eq!(stops("Plain"), 2);
 }
 
 #[test]

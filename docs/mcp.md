@@ -4537,8 +4537,9 @@ fills (`stroke: true` is refused):
 
 Method (the Gradient panel's menu): `classic` (the default) mixes the colours between stops in display RGB, except that
 neighboring stops linked to two different spot swatches show the two inks printed over each other, in any gradient but a
-freeform one. Vector art that SVG and CSS exports, Expand and transparency flattening write mixes the display colors
-evenly there. Raster exports in color show the overprint, and so does an image that SVG, PDF, EPS and metafile exports
+freeform one. Vector art that Expand and transparency flattening write mixes the display colors
+evenly there. SVG and CSS exports add stops that follow the overprint's colors. Raster exports in color show the overprint, and so does
+an image that SVG, PDF, EPS and metafile exports
 write for the gradient itself, such as an SVG export's image of a dithered fill. A PDF or EPS shading that can't keep
 the spot inks, as in PDF/A, in PostScript Level 2 or with more inks than the file's version allows, shows it too. A color image a raster effect makes
 shows it too, unless a file keeps each spot ink on a plate of its own there. When one of the two swatches is named

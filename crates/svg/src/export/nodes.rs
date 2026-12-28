@@ -6,7 +6,7 @@ use vectorcraft_doc::symbol_overrides::SymbolOverride;
 use vectorcraft_doc::{InlinePlacement, Knockout, MaskId, OpacityMask};
 
 use super::output::{sanitize_id, valid_xml_value, xml_attr_escape};
-use super::paint::{StrokePlan, exact_matrix, has_raster, pixel_gradient};
+use super::paint::{StrokePlan, exact_matrix, has_raster, pixel_gradient, shown_stroke};
 use super::text::OUTLINE_TOLERANCE;
 use super::{
     Affine, AppearanceItem, BezPath, BlendMode, Document, FillRule, FilterContext, HashMap, ImageTag, KnockoutMark, Node, NodeKind, Paint, PathData,
@@ -1557,11 +1557,12 @@ impl Writer<'_> {
                         }
                         (WrittenShape::Fill(outlines), _) if s.path_gradient().is_some() => {
                             // A gradient along or across the stroke: slices clipped to its outlines.
+                            let drawn = shown_stroke(self.doc, &paint_stroke);
                             let (slices, slice_xf) = if let Some(line) = &placed {
                                 let outlines: Vec<_> = outlines.iter().map(|o| plan_xf * o).collect();
-                                (stroke::written_slices(line, rule, &paint_stroke, &outlines), xf * plan_xf.inverse())
+                                (stroke::written_slices(line, rule, &drawn, &outlines), xf * plan_xf.inverse())
                             } else {
-                                (bp.as_ref().and_then(|bp| stroke::written_slices(bp, rule, s, outlines)), xf)
+                                (bp.as_ref().and_then(|bp| stroke::written_slices(bp, rule, &drawn, outlines)), xf)
                             };
                             if let Some(ws) = slices {
                                 // Note original stops as well as colors derived for the slices.

@@ -7,6 +7,7 @@ use super::{
     base64_encode, blend_css, css, fmt_num, stroke,
 };
 use std::borrow::Cow;
+use std::collections::HashSet;
 use vectorcraft_doc::cmyk::TooLarge;
 use vectorcraft_doc::contour_corners::region_box;
 use vectorcraft_doc::image_quad::max_stretch;
@@ -106,7 +107,7 @@ pub(crate) fn one_place(a: f32, b: f32) -> bool {
 }
 
 /// Which of a gradient's `stops` are written, each given with its offset as written and whether it
-/// lies along a Smooth curve. The gradient's own stops all are. A stop along a curve is left out at
+/// lies along a Smooth curve or the mix of two spot inks. The gradient's own stops all are. A stop along a curve is left out at
 /// the written offset of another stop, and beside an own stop that it would make the middle one of
 /// three at [`one_place`], which would then be left out in its stead.
 fn written_stops(stops: &[(String, bool)]) -> Vec<bool> {
@@ -158,6 +159,58 @@ pub(crate) fn smooth_offset_decimals(stops: &[vectorcraft_color::GradientStop]) 
         })
         .fold(6.0, f64::max);
     needed.min(9.0) as u8
+}
+
+/// How far (0..1, one color level) a straight mix in the file may lie from a stop that
+/// [`shown_gradient`] leaves out.
+const LEFT_OUT_STRAY: f32 = 1.0 / 255.0;
+
+/// Gradient `g` as the canvas shows it, two spot inks side by side printed over each other
+/// ([`vectorcraft_doc::inks::shown_gradient`]), with only as many of the stops added for that as a
+/// straight RGB mix between them needs to stay within [`LEFT_OUT_STRAY`] of the others. The
+/// gradient's own stops all stay.
+pub(crate) fn shown_gradient<'g>(doc: &vectorcraft_doc::Document, g: &'g vectorcraft_color::Gradient) -> Cow<'g, vectorcraft_color::Gradient> {
+    let Some(mut shown) = vectorcraft_doc::inks::shown_gradient(doc, g) else { return Cow::Borrowed(g) };
+    let all = std::mem::take(&mut shown.stops);
+    let looks: Vec<[f32; 4]> = all
+        .iter()
+        .map(|s| {
+            let [r, g, b] = s.color.to_rgb();
+            [r, g, b, s.opacity]
+        })
+        .collect();
+    // A stop that shares its offset with both ends isn't on a line between them (the way is not a number).
+    let straight = |from: usize, to: usize| {
+        let (Some(a), Some(b)) = (all.get(from), all.get(to)) else { return false };
+        (from + 1..to).all(|i| {
+            let along = (all[i].offset - a.offset) / (b.offset - a.offset);
+            (0..4).all(|c| (looks[from][c] + (looks[to][c] - looks[from][c]) * along - looks[i][c]).abs() <= LEFT_OUT_STRAY)
+        })
+    };
+    let mut own = g.stops.iter().map(|s| s.offset.to_bits()).peekable();
+    let mut last = 0;
+    for (i, s) in all.iter().enumerate() {
+        let is_own = own.next_if_eq(&s.offset.to_bits()).is_some();
+        if is_own || !straight(last, i + 1) {
+            last = i;
+            shown.stops.push(s.clone());
+        }
+    }
+    Cow::Owned(shown)
+}
+
+/// Stroke `s` with its gradient, if it has one, as [`shown_gradient`] gives it.
+pub(super) fn shown_stroke<'s>(doc: &vectorcraft_doc::Document, s: &'s StrokeLayer) -> Cow<'s, StrokeLayer> {
+    match &s.paint {
+        Paint::Gradient(g) => match shown_gradient(doc, &g.gradient) {
+            Cow::Owned(gradient) => {
+                let paint = Paint::Gradient(Box::new(GradientPaint { gradient, ..(**g).clone() }));
+                Cow::Owned(StrokeLayer { paint, ..s.clone() })
+            }
+            Cow::Borrowed(_) => Cow::Borrowed(s),
+        },
+        _ => Cow::Borrowed(s),
+    }
 }
 
 /// The usual file extension of an image MIME type.
@@ -621,7 +674,8 @@ impl Writer<'_> {
     /// Identical gradients share one def; a gradient from a swatch takes the swatch's name as its
     /// id. A midpoint other than halfway is written as an extra stop marked `data-vc-midpoint`, or
     /// for a Smooth one as the stops along its curve, each marked with the midpoint and `smooth`
-    /// (what import turns back into a midpoint).
+    /// (what import turns back into a midpoint). Between two spot inks, stops follow the colors of
+    /// the inks printed over each other ([`shown_gradient`]).
     fn gradient_def(&mut self, g: &GradientPaint, bounds: Rect) -> String {
         if g.gradient.kind == GradientKind::Freeform {
             // Object fills and strokes are images (see `raster_paint`); characters' paints aren't.
@@ -685,9 +739,13 @@ impl Writer<'_> {
         // Six decimals, or more where the curve is steep, keep a stop along a Smooth curve, and with
         // it the midpoint, between any two stops that four would tell apart.
         let decimals = if curve.is_empty() { 4 } else { smooth_offset_decimals(&g.gradient.stops) };
-        let expanded: Vec<_> = g.gradient.expanded_with_midpoints().collect();
+        let shown = shown_gradient(self.doc, &g.gradient);
+        let expanded: Vec<_> = shown.expanded_with_midpoints().collect();
+        let own: HashSet<u32> = g.gradient.stops.iter().map(|s| s.offset.to_bits()).collect();
+        let mixes = matches!(shown, Cow::Owned(_));
+        let along = |offset: f32, mid: Option<f32>| if mid.is_some() { !curve.is_empty() } else { mixes && !own.contains(&offset.to_bits()) };
         let places: Vec<(String, bool)> =
-            expanded.iter().map(|(offset, .., mid)| (fmt_num(f64::from(*offset), decimals), mid.is_some() && !curve.is_empty())).collect();
+            expanded.iter().map(|(offset, .., mid)| (fmt_num(f64::from(*offset), decimals), along(*offset, *mid))).collect();
         let stops: Vec<String> = expanded
             .iter()
             .zip(&places)
@@ -1020,7 +1078,8 @@ impl Writer<'_> {
                     }
                 }
                 None => {
-                    let (sample, spread) = (g.gradient.sampler(), g.gradient.spreader());
+                    let shown = vectorcraft_doc::inks::shown_gradient_paint(self.doc, g);
+                    let (sample, spread) = (shown.gradient.sampler(), g.gradient.spreader());
                     for (pts, t) in g.resolve(bounds).conic_wedges(cover, g.gradient.conic_wedge_count(CONIC_WEDGES), true) {
                         let d = self.path_d(&PathData::single(craft_geom::SubPath::polyline(&pts, true)), self.xf);
                         self.line(&format!("<path d=\"{d}\" fill=\"{}\"/>", sample(spread(t) as f32).0.to_hex()));
