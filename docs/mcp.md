@@ -3932,12 +3932,12 @@ an ICC profile of its own (or with the document's CMYK profile, or sRGB in a fil
 plates, a color mask or a colorize paint, and for an RGB one, with color in at least half of the area under that art. A
 CMYK image stays in a CMYK document, and an RGB one also there when the export converts it to the document's CMYK
 profile. The image becomes part of the flattened art when color downsampling would reduce the image on its own and leave
-the flattened art sharper. At least one axis of the placed image must exceed `abovePpi`, and the flattened art's resolution
-must be above `ppi` and at or below `abovePpi`. In every PDF, a fill, a stroke or a clipping path whose outline is longer
-than 125,000 pt where the page shows it is written in several shorter parts, which overlap (the outline of a stroke goes
-along both sides of its path). Fills and strokes with an opaque color, or an opaque linear or radial gradient, are painted
-once for each part, and so is an opaque image, without a distortion or a color of its own, alone in a clipping path; the
-file holds the image once. When that path holds one more clipping path around the image, without a fill or a stroke and
+the flattened art sharper. At least one axis of the placed image must exceed `abovePpi`, and the effective line-art
+resolution of the flattened region must be above `ppi` and at or below `abovePpi`. In every PDF, a fill, a stroke or a
+clipping path whose outline is longer than 125,000 pt where the page shows it is written in several shorter parts, which
+overlap (the outline of a stroke goes along both sides of its path). Fills and strokes with an opaque color, or an opaque
+linear or radial gradient, are painted once for each part, and so is an opaque image, without a distortion or a color of
+its own, alone in a clipping path; the file holds the image once. When that path holds one more clipping path around the image, without a fill or a stroke and
 in a group that only clips (no opacity, blend mode, effect or opacity mask, and not isolated or a knockout group), as
 when the image is also clipped to the pixels its art paints, each part is in both paths, so the gaps stay open. Other
 fills and strokes (with opacity, a blend mode, see-through gradient stops, a pattern, or a diamond, freeform, dithered,

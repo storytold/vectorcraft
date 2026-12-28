@@ -32,7 +32,7 @@ use super::compose::{
 };
 use super::files::{Files, Holds, unread_warning};
 use super::options::FlattenOptions;
-use super::reach::{ClipReach, MAX_LINES};
+use super::reach::{ClipReach, MAX_LINES, beside};
 use super::replaced::{ClipArea, FlattenedArt, ReplacedArt};
 use super::report::{LayerGroup, flattenable};
 use super::underlap::{SharedEdges, alphas, image_underlap, underlap};
@@ -949,9 +949,9 @@ fn plan_keeping(
                 !see_through[i] && drawn_under(i) && !in_knockout(i) && !reads_backdrop(&plain[i]) && !around().any(clip_paints)
             };
             let image = |i: usize, over: Rect| {
-                let scales = [o.line_art_ppi, o.gradient_ppi].map(|ppi| raster_scale(over, ppi.max(1.0)));
-                let sharper = o.downsamples_images.filter(|&limits| scales.iter().any(|s| stays_sharper(s * 72.0, limits)));
-                let takes = |im: &ImageObject, blob: &ImageBlob, area: Rect| {
+                let [line_art, gradients] = [o.line_art_ppi, o.gradient_ppi].map(|ppi| raster_scale(over, ppi.max(1.0)));
+                let sharper = o.downsamples_images.filter(|&limits| stays_sharper(line_art * 72.0, limits));
+                let takes = |im: &ImageObject, blob: &ImageBlob, area: [Point; 4]| {
                     if sharper.is_some_and(|limits| downsamples_image(im, limits)) {
                         return false;
                     }
@@ -960,7 +960,7 @@ fn plan_keeping(
                     cells.as_ref().is_some_and(|cells| mostly_colored(cells, area))
                 };
                 // The image made of the flat art reaches a pixel further, in the largest it can have.
-                let px = 1.0 / scales[0].min(scales[1]);
+                let px = 1.0 / line_art.min(gradients);
                 let r = over.inflate(2.0 * px, 2.0 * px);
                 let shown = clip_ancestors(src, roots[i]).into_iter().filter_map(|c| src.node(c)?.clipping_path()).all(|clip| clip_holds(clip, r));
                 shown && draws_image_under(&sc.doc, &plain[i], r, &takes)
@@ -2278,9 +2278,9 @@ fn clip_holds(clip: &Node, r: Rect) -> bool {
     ClipReach::new(&PathData::from_bezpath(&outline), &mut MAX_LINES.clone()).is_some_and(|clip| clip.surrounds(r, rule))
 }
 
-/// Checks whether `n` shows one accepted image across `r`, including through clips.
+/// Whether `n` shows one accepted image across `r`, including through clips.
 /// Passes the covered area to `takes` in normalized image coordinates.
-fn draws_image_under(doc: &Document, n: &Node, r: Rect, takes: &dyn Fn(&ImageObject, &ImageBlob, Rect) -> bool) -> bool {
+fn draws_image_under(doc: &Document, n: &Node, r: Rect, takes: &dyn Fn(&ImageObject, &ImageBlob, [Point; 4]) -> bool) -> bool {
     if !n.visible || masked(n) || has_effects(n) || clip_paints(n) {
         return false;
     }
@@ -2293,10 +2293,14 @@ fn draws_image_under(doc: &Document, n: &Node, r: Rect, takes: &dyn Fn(&ImageObj
         return false;
     }
     let (pixels, to_pixels) = (Rect::new(0.0, 0.0, f64::from(im.width), f64::from(im.height)), im.xf.inverse());
-    let corners = [(r.x0, r.y0), (r.x1, r.y0), (r.x1, r.y1), (r.x0, r.y1)].map(|p| to_pixels * Point::from(p));
+    let corners = rect_quad(r).map(|p| to_pixels * p);
     let units = corners.map(|p| Point::new(p.x / pixels.width(), p.y / pixels.height()));
-    let part = Rect::from_points(units[0], units[2]).union(Rect::from_points(units[1], units[3]));
-    corners.iter().all(|p| pixels.contains(*p)) && doc.image_blob(im).is_some_and(|blob| takes(im, blob, part))
+    corners.iter().all(|p| pixels.contains(*p)) && doc.image_blob(im).is_some_and(|blob| takes(im, blob, units))
+}
+
+/// The corners of `r` in perimeter order.
+fn rect_quad(r: Rect) -> [Point; 4] {
+    [(r.x0, r.y0), (r.x1, r.y0), (r.x1, r.y1), (r.x0, r.y1)].map(Point::from)
 }
 
 /// Checks whether PDF downsampling reduces either side at the image's placed size.
@@ -2319,17 +2323,37 @@ const COLOR_CELLS: u32 = 64;
 /// The number of grid crossings per row.
 const COLOR_STRIDE: usize = COLOR_CELLS as usize + 1;
 
-/// Checks whether at least half the samples covering the normalized area have color.
-fn mostly_colored(cells: &[bool], area: Rect) -> bool {
-    let span = |a: f64, b: f64| {
-        let at = |v: f64| v * f64::from(COLOR_CELLS) + 0.5;
-        let first = (at(a).floor() as usize).min(COLOR_STRIDE - 1);
-        first..(at(b).ceil() as usize).clamp(first + 1, COLOR_STRIDE)
-    };
-    let (rows, cols) = (span(area.y0, area.y1), span(area.x0, area.x1));
-    let met = rows.len() * cols.len();
-    let colored = rows.flat_map(|y| cols.clone().map(move |x| y * COLOR_STRIDE + x)).filter(|&i| cells.get(i) == Some(&true)).count();
-    2 * colored >= met
+/// Whether at least half the samples inside the normalized quadrilateral have color.
+/// Uses the nearest samples when the quadrilateral contains none.
+fn mostly_colored(cells: &[bool], area: [Point; 4]) -> bool {
+    let bounds = Rect::from_points(area[0], area[2]).union(Rect::from_points(area[1], area[3]));
+    let side = f64::from(COLOR_CELLS);
+    let span = |a: f64, b: f64| (a * side).floor() as u32..=((b * side).ceil() as u32).min(COLOR_CELLS);
+    let cols = span(bounds.x0, bounds.x1);
+    let samples = span(bounds.y0, bounds.y1)
+        .flat_map(|y| cols.clone().map(move |x| (Point::new(f64::from(x) / side, f64::from(y) / side), y as usize * COLOR_STRIDE + x as usize)));
+    let edges = std::array::from_fn::<_, 4, _>(|i| (area[i], area[(i + 1) % 4]));
+    let sign = (area[1] - area[0]).cross(area[2] - area[1]).signum();
+    let inside = |p| edges.iter().all(|&(a, b)| sign * (b - a).cross(p - a) >= 0.0);
+    let colored = |i| cells.get(i) == Some(&true);
+    let (met, colors) = samples.clone().filter(|&(p, _)| inside(p)).fold((0, 0), |(met, colors), (_, i)| (met + 1, colors + usize::from(colored(i))));
+    if met > 0 {
+        return 2 * colors >= met;
+    }
+    let mut nearest = f64::INFINITY;
+    let (mut met, mut colors) = (0, 0);
+    for (p, i) in samples {
+        let distance = edges.iter().map(|&(a, b)| beside(p, a, b)).fold(f64::INFINITY, f64::min);
+        if distance < nearest {
+            nearest = distance;
+            (met, colors) = (0, 0);
+        }
+        if distance == nearest {
+            met += 1;
+            colors += usize::from(colored(i));
+        }
+    }
+    met > 0 && 2 * colors >= met
 }
 
 /// Whether the file writes `blob` in the same colors as an image made of flat art that shows it, in a
@@ -10188,18 +10212,42 @@ mod tests {
         let layer = d.layers[0].id;
         let ids = [photo, panel].map(|n| d.insert(Some(layer), usize::MAX, n).unwrap());
 
-        for (above, kept) in [(288.0, true), (200.0, false), (120.0, true)] {
-            let o = FlattenOptions {
-                keeps_images: true,
-                line_art_ppi: 144.0,
-                gradient_ppi: 144.0,
-                downsamples_images: Some((72.0, above)),
-                ..Default::default()
-            };
+        for (above, line_art_ppi, gradient_ppi, kept) in
+            [(288.0, 144.0, 144.0, true), (200.0, 144.0, 72.0, false), (200.0, 72.0, 144.0, true), (120.0, 144.0, 144.0, true)]
+        {
+            let o = FlattenOptions { keeps_images: true, line_art_ppi, gradient_ppi, downsamples_images: Some((72.0, above)), ..Default::default() };
             let planned = plan(&d, &ids, &o, true, None).unwrap();
             let [flat] = planned.flat.as_slice() else { panic!("{} flat groups", planned.flat.len()) };
-            assert_eq!(planned.kept.contains(&ids[0]), kept, "above {above} ppi");
-            assert_eq!(flat.roots.contains(&ids[0]), !kept, "above {above} ppi");
+            assert_eq!(planned.kept.contains(&ids[0]), kept, "above {above} ppi, line art {line_art_ppi} ppi, gradients {gradient_ppi} ppi");
+            assert_eq!(flat.roots.contains(&ids[0]), !kept, "above {above} ppi, line art {line_art_ppi} ppi, gradients {gradient_ppi} ppi");
+        }
+    }
+
+    #[test]
+    fn a_rotated_photo_stays_when_its_covered_area_has_color() {
+        let xf = Affine::translate((100.0, 100.0)) * Affine::rotate(std::f64::consts::FRAC_PI_4) * Affine::translate((-64.0, -64.0));
+        for colored_inside in [false, true] {
+            let mut d = Document::new(200.0, 200.0);
+            let pixels = image::RgbaImage::from_fn(128, 128, |x, y| {
+                let p = xf * Point::new(f64::from(x) + 0.5, f64::from(y) + 0.5);
+                let in_band = (91.0..=109.0).contains(&p.y);
+                image::Rgba(if in_band == colored_inside { [200, 40, 90, 255] } else { [90, 90, 90, 255] })
+            });
+            let mut png = std::io::Cursor::new(vec![]);
+            pixels.write_to(&mut png, image::ImageFormat::Png).unwrap();
+            d.images.insert("photo".into(), ImageBlob::png(png.into_inner()));
+            let photo = ImageObject { key: "photo".into(), width: 128, height: 128, xf, link: None, placement: Default::default(), pixels: None };
+            let photo = Node::new(d.alloc_id(), NodeKind::Image(Box::new(photo)));
+            let look = Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0);
+            let mut panel = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(65.0, 95.0, 135.0, 105.0)), look);
+            panel.opacity = 0.5;
+            let layer = d.layers[0].id;
+            let ids = [photo, panel].map(|n| d.insert(Some(layer), usize::MAX, n).unwrap());
+            let o = FlattenOptions { keeps_images: true, line_art_ppi: 72.0, gradient_ppi: 72.0, ..Default::default() };
+
+            let planned = plan(&d, &ids, &o, true, None).unwrap();
+
+            assert_eq!(planned.kept.contains(&ids[0]), colored_inside);
         }
     }
 
@@ -10242,10 +10290,10 @@ mod tests {
     fn an_area_of_an_image_is_colored_by_the_cells_it_meets() {
         // The left half has a color.
         let cells: Vec<bool> = (0..COLOR_STRIDE * COLOR_STRIDE).map(|i| i % COLOR_STRIDE < COLOR_STRIDE / 2).collect();
-        let colored = |x0: f64, x1: f64| mostly_colored(&cells, Rect::new(x0, 0.3, x1, 0.9));
-        assert!(colored(0.1, 0.2) && colored(0.25, 0.74) && colored(0.0, 0.001));
-        assert!(!colored(0.6, 0.7) && !colored(0.4, 0.9) && !colored(0.999, 1.0));
-        assert!(!mostly_colored(&[], Rect::new(0.0, 0.0, 1.0, 1.0)));
+        let colored = |x0: f64, x1: f64| mostly_colored(&cells, rect_quad(Rect::new(x0, 0.3, x1, 0.9)));
+        assert!(colored(0.1, 0.2) && colored(0.25, 0.74) && colored(0.002, 0.003));
+        assert!(!colored(0.6, 0.7) && !colored(0.4, 0.9) && !colored(0.997, 0.998));
+        assert!(!mostly_colored(&[], rect_quad(Rect::new(0.0, 0.0, 1.0, 1.0))));
     }
 
     #[test]
@@ -10256,8 +10304,8 @@ mod tests {
         pixels.write_to(&mut png, image::ImageFormat::Png).unwrap();
         let cells = colored_cells(&ImageBlob::png(png.into_inner()), false, false).unwrap();
 
-        assert!(mostly_colored(&cells, Rect::new(0.95, 0.95, 1.0, 1.0)));
-        assert!(!mostly_colored(&cells, Rect::new(0.80, 0.95, 0.85, 1.0)));
+        assert!(mostly_colored(&cells, rect_quad(Rect::new(0.95, 0.95, 1.0, 1.0))));
+        assert!(!mostly_colored(&cells, rect_quad(Rect::new(0.80, 0.95, 0.85, 1.0))));
     }
 
     /// An image can stay beside an image made of the art over it only where the file writes both in the
@@ -10296,7 +10344,7 @@ mod tests {
         ] {
             let found = [(false, false), (false, true), (true, false), (true, true)].map(|(cmyk, separates)| {
                 let cells = colored_cells(&blob, cmyk, separates);
-                cells.is_some_and(|cells| mostly_colored(&cells, Rect::new(0.2, 0.2, 0.3, 0.3)))
+                cells.is_some_and(|cells| mostly_colored(&cells, rect_quad(Rect::new(0.2, 0.2, 0.3, 0.3))))
             });
             assert_eq!(found, stays, "{what}");
         }

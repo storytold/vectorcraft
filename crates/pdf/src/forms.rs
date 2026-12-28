@@ -133,9 +133,9 @@ pub(crate) fn plain_form(s: &mut Surface, draw: impl FnOnce(&mut Surface)) {
 
 /// Draw `draw` as a form that begins with what `start` writes in the form's own space.
 fn started_form(s: &mut Surface, start: impl FnOnce(&mut Surface), draw: impl FnOnce(&mut Surface)) {
-    let (transform, compositing) = (s.group_transform(), s.compositing());
+    let (transform, compositing, split) = (s.group_transform(), s.compositing(), s.splits_resources());
     let mut sb = s.stream_builder();
-    let mut fs = Surface::form(sb.surface(), compositing);
+    let mut fs = Surface::form(sb.surface(), compositing, split);
     start(&mut fs);
     fs.push_transform(&transform);
     draw(&mut fs);
@@ -144,6 +144,7 @@ fn started_form(s: &mut Surface, start: impl FnOnce(&mut Surface), draw: impl Fn
     let stream = sb.finish();
     s.push_transform(&transform.invert().unwrap_or_default());
     s.draw_graphic(Graphic::new(stream, false));
+    s.count_resources(1);
     s.pop();
 }
 

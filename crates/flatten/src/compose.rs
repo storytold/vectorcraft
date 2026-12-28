@@ -654,20 +654,30 @@ impl Builder<'_> {
     /// composites as before. Those that type runs around in the result keep their outlines, and so do
     /// those left when the operation is canceled or [`HIDING_WORK`] runs out.
     pub(super) fn leave_out_clipped(&mut self) {
-        let mut work = HIDING_WORK;
+        self.leave_out_clipped_with_budget(HIDING_WORK);
+    }
+
+    /// [`Self::leave_out_clipped`] with the most work it does.
+    fn leave_out_clipped_with_budget(&mut self, mut work: usize) {
         let mut extents: HashMap<usize, Option<Rect>> = HashMap::new();
         // The outlines of the clipping paths, for art inside their bounds.
         let mut clips: HashMap<usize, Option<ClipReach>> = HashMap::new();
         let mut lines = CLIP_LINES;
         let mut hidden = vec![];
-        for (i, shape) in self.shapes.iter().enumerate().filter(|(i, _)| !self.wraps[*i]) {
-            let mut clip = self.clip_of[i];
-            let Some(bounds) = shape.path.bounds().filter(|_| clip.is_some()) else { continue };
+        'shapes: for (i, shape) in self.shapes.iter().enumerate() {
             if work == 0 || vectorcraft_doc::cancel::is_cancelled() {
                 break;
             }
+            let mut clip = self.clip_of[i];
+            if clip.is_none() || self.wraps[i] {
+                continue;
+            }
+            let Some(bounds) = shape.path.bounds() else { continue };
             while let Some(c) = clip {
-                work = work.saturating_sub(1);
+                if work == 0 || vectorcraft_doc::cancel::is_cancelled() {
+                    break 'shapes;
+                }
+                work -= 1;
                 let path = &self.shapes[c].path;
                 let extent = *extents.entry(c).or_insert_with(|| path.bounds());
                 let beside = extent.is_some_and(|b| !meet(b.inflate(CLOSE, CLOSE), bounds));
@@ -2798,6 +2808,25 @@ mod tests {
         assert_eq!(builder.shapes.len(), shapes, "the shapes keep their places");
         assert_eq!(left(&builder), [4.0], "outside an ellipse's curve or the outer path");
         assert_eq!(left(&wraps), [4.0, 40.0, 17.0, 90.0], "type runs around these");
+    }
+
+    #[test]
+    fn art_keeps_its_outline_when_the_clip_walk_runs_out_of_work() {
+        let mut builder = Builder::default();
+        let outer = builder.shape(shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), FillRule::NonZero, Kind::Vector).unwrap();
+        builder.clip = Some(outer);
+        let inner = builder.shape(shapes::rectangle(Rect::new(0.0, 0.0, 80.0, 80.0)), FillRule::NonZero, Kind::Vector).unwrap();
+        // Reserves the budget for checking the art.
+        builder.wraps[inner] = true;
+        builder.clip = Some(inner);
+        let outline = shapes::rectangle(Rect::new(40.0, 40.0, 50.0, 50.0));
+        let art = builder.shape(outline.clone(), FillRule::NonZero, Kind::Vector).unwrap();
+
+        builder.leave_out_clipped_with_budget(1);
+        assert_eq!(builder.shapes[art].path, outline);
+
+        builder.leave_out_clipped();
+        assert!(builder.shapes[art].path.is_empty());
     }
 
     /// The silhouette of the art from one shape on has no outline of those before it.

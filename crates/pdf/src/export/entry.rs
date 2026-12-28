@@ -75,7 +75,7 @@ pub(crate) fn grouping_masked_pages<T>(mut write: impl FnMut(&mut HashSet<usize>
 /// Run `write` (a whole PDF with `set`), and run it again with `true` when it fails because a dictionary
 /// has more entries than a file of its version holds: then the objects of a page with that many
 /// gradients, patterns or images are written in several forms, each with its own resources
-/// ([`Exporter::in_stream`]).
+/// ([`Exporter::split_resources`]).
 fn splitting_resources<T>(set: &PdfSettings, mut write: impl FnMut(bool) -> Result<T, PdfError>) -> Result<T, PdfError> {
     let too_long = |e: &PdfError| matches!(e, PdfError::Write(e) if e.contains("TooLongDictionary"));
     match write(false) {
@@ -87,7 +87,7 @@ fn splitting_resources<T>(set: &PdfSettings, mut write: impl FnMut(bool) -> Resu
 
 /// The error for a file with `set` in which an object, or a knockout group, whose objects stay in one
 /// form, has too many gradients, patterns or images for one resource dictionary.
-fn too_many_resources(set: &PdfSettings) -> PdfError {
+pub(crate) fn too_many_resources(set: &PdfSettings) -> PdfError {
     let label = if set.standard == Standard::None { set.compatibility.label() } else { set.standard.label() };
     PdfError::BadSetting(format!(
         "{label} files hold up to 4,095 gradients, patterns or images in one object or knockout group, and one in the artwork has more: divide it, or choose PDF 1.5 or later without a standard"
@@ -181,6 +181,7 @@ fn export_with_report_inner(
     }
 
     let mut ex = Exporter::new(doc, set);
+    ex.split_resources = split;
     ex.non_printing = set.include_non_printing || set.create_layers;
     ex.out = w.out.clone();
     ex.left_out = left_out.clone();
@@ -246,7 +247,6 @@ fn export_with_report_inner(
             negative: false,
             links,
         };
-        ex.in_stream = split.then_some(0);
         w.page(&mut ex, &sheet).map_err(|_| PdfError::BadArtboard(i))?;
     }
     vectorcraft_doc::cancel::check().map_err(|_| PdfError::Cancelled)?;

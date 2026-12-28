@@ -464,8 +464,9 @@ impl Exporter<'_> {
         #[cfg(test)]
         MASKS_DRAWN.with(|n| n.set(n.get() + 1));
         let transform = s.group_transform();
+        let split = s.splits_resources();
         let mut sb = s.stream_builder();
-        let mut ms = Surface::stream(sb.surface());
+        let mut ms = Surface::separate_stream(sb.surface(), split);
         ms.push_transform(&transform);
         // An opaque backdrop when it matters: white outside the art (no clip), or black for the
         // inverting Difference pass below to turn white.
@@ -578,60 +579,39 @@ impl Exporter<'_> {
         }
         let unmeasured = children.len().saturating_sub(measured.len());
         let boxes = |i: usize| i.checked_sub(unmeasured).and_then(|i| measured.get(i));
-        let mut i = 0;
-        while let Some(c) = children.get(i) {
-            // A form takes the blend mode it is drawn with for each of its objects, unless something in
-            // it makes it a transparency group: there the objects stay in the stream.
-            if self.stream_is_full() && !s.compositing().blends {
-                i += self.children_in_form(s, children.get(i..).unwrap_or_default(), page, |k| boxes(i + k));
-                continue;
-            }
-            self.count_resources(1);
-            self.measured_node(s, c, page, false, boxes(i));
-            i += 1;
-        }
+        self.stream_objects(s, children.len(), true, |ex, s, i| {
+            ex.measured_node(s, &children[i], page, false, boxes(i));
+        });
         if isolated {
             s.pop();
         }
     }
 
-    /// Counts `entries` that an object adds to the resources of the stream written now.
-    pub(super) fn count_resources(&mut self, entries: usize) {
-        if let Some(n) = &mut self.in_stream {
-            *n = n.saturating_add(entries);
+    /// Draws objects in order, starting a form when the current stream fills up.
+    #[inline]
+    fn stream_objects(&mut self, s: &mut Surface, len: usize, can_split: bool, mut draw: impl FnMut(&mut Self, &mut Surface, usize)) {
+        let mut i = 0;
+        while i < len {
+            if can_split && s.stream_is_full() && !s.compositing().blends {
+                self.objects_in_form(s, &mut i, len, &mut draw);
+            } else {
+                s.count_resources(1);
+                draw(self, s, i);
+                i += 1;
+            }
         }
     }
 
-    /// Whether what follows goes in a form of its own, with its own resources.
-    fn stream_is_full(&self) -> bool {
-        /// PDF 1.4 readers hold 4,095 entries in a dictionary (PDF Reference 1.4, Appendix C). This
-        /// leaves room for the forms that hold the rest, and for an object with several paints.
-        const FULL: usize = 1000;
-        self.in_stream.is_some_and(|n| n >= FULL)
-    }
-
-    /// Draws the first of `children`, with the boxes that `measured` gives, in a form of their own until
-    /// that is full, and returns how many those are: one or more, unless there are none.
+    /// Draws objects starting at `i` in a separate form until it fills up.
     #[inline(never)]
-    fn children_in_form<'m>(
-        &mut self,
-        s: &mut Surface,
-        children: &[std::sync::Arc<Node>],
-        page: Rect,
-        measured: impl Fn(usize) -> Option<&'m Measured>,
-    ) -> usize {
-        let outer = self.in_stream.replace(0);
-        let mut drawn = 0;
+    fn objects_in_form(&mut self, s: &mut Surface, i: &mut usize, len: usize, draw: &mut impl FnMut(&mut Self, &mut Surface, usize)) {
         crate::forms::plain_form(s, |s| {
-            while let Some(c) = children.get(drawn).filter(|_| !self.stream_is_full()) {
-                self.count_resources(1);
-                self.measured_node(s, c, page, false, measured(drawn));
-                drawn += 1;
+            while *i < len && !s.stream_is_full() {
+                s.count_resources(1);
+                draw(self, s, *i);
+                *i += 1;
             }
         });
-        self.in_stream = outer;
-        self.count_resources(1);
-        drawn
     }
 
     /// The children of a knockout group ([`Self::measured_children`]), over `fill`, the fill of the
@@ -1084,14 +1064,15 @@ impl Exporter<'_> {
     /// white, then black through an alpha mask of the shapes drawn one over another.
     fn shapes_mask(&mut self, s: &mut Surface, shapes: &[(&Node, Option<&Measured>)], page: Rect) -> krilla::mask::Mask {
         let transform = s.group_transform();
+        let split = s.splits_resources();
         let mut sb = s.stream_builder();
-        let mut ms = Surface::stream(sb.surface());
+        let mut ms = Surface::separate_stream(sb.surface(), split);
         ms.push_transform(&transform);
         cover(&mut ms, page, 255, 1.0);
         let alpha = {
             let transform = ms.group_transform();
             let mut ab = ms.stream_builder();
-            let mut als = Surface::stream(ab.surface());
+            let mut als = Surface::separate_stream(ab.surface(), split);
             als.push_transform(&transform);
             let overprint = std::mem::take(&mut self.overprint);
             let tagging = std::mem::take(&mut self.tagging);
@@ -1175,8 +1156,9 @@ impl Exporter<'_> {
     /// the Color Dodge of black with white: P is 0 where A is 1.
     fn knockout_mask_art(&mut self, s: &mut Surface, shapes: &[KnockoutShape], page: Rect) -> (krilla::mask::Mask, Vec<Tiled>) {
         let transform = s.group_transform();
+        let split = s.splits_resources();
         let mut sb = s.stream_builder();
-        let mut ms = Surface::stream(sb.surface());
+        let mut ms = Surface::separate_stream(sb.surface(), split);
         ms.push_transform(&transform);
         // The white is in a group with the Color Dodge, which PDF import keeps together: it reads
         // a cover at the bottom of a mask as the color outside the mask's art.
@@ -1196,7 +1178,7 @@ impl Exporter<'_> {
             let alpha = {
                 let transform = ms.group_transform();
                 let mut ab = ms.stream_builder();
-                let mut als = Surface::stream(ab.surface());
+                let mut als = Surface::separate_stream(ab.surface(), split);
                 als.push_transform(&transform);
                 let overprint = std::mem::take(&mut self.overprint);
                 let tagging = std::mem::take(&mut self.tagging);
@@ -2762,57 +2744,35 @@ impl Exporter<'_> {
                 let placed = instance * Affine::translate(run.origin);
                 let local_area = placed.inverse().transform_rect_bbox(area);
                 let fits: Vec<bool> = run.art.iter().map(|(_, b)| writable(s, placed, *b)).collect();
-                let mut art = run.art.iter();
+                let mut remaining = run.art.as_slice();
                 for same in fits.chunk_by(|a, b| a == b) {
-                    let art = art.by_ref().take(same.len());
+                    let (art, rest) = remaining.split_at(same.len());
+                    remaining = rest;
+                    // Keeps each tile object separate in a knockout group.
+                    let can_split = !s.compositing().knocks_out;
                     if same[0] {
                         (self.mounted_origin, self.tile_placement) = (run.origin, placement * placed);
                         let moved = placed != Affine::IDENTITY;
                         if moved {
                             s.push_transform(&xf(placed));
                         }
-                        for (n, _) in art {
-                            let page = shown.map_or(Some(local_area), |shown| self.tile_page(n, placed, shown));
-                            self.with_unseen(page.is_none(), |ex| ex.node(s, n, page.unwrap_or(local_area), true));
-                        }
+                        self.stream_objects(s, art.len(), can_split, |ex, s, i| {
+                            let (n, _) = &art[i];
+                            let page = shown.map_or(Some(local_area), |shown| ex.tile_page(n, placed, shown));
+                            ex.with_unseen(page.is_none(), |ex| ex.node(s, n, page.unwrap_or(local_area), true));
+                        });
                         if moved {
                             s.pop();
                         }
                     } else {
-                        // A plain move is the same as another origin to draw the art about.
                         let origin = if instance.with_translation(Vec2::ZERO) == Affine::IDENTITY { -instance.translation() } else { Vec2::ZERO };
                         (self.mounted_origin, self.tile_placement) = (origin, placement);
-                        // One copy at a time: art this large can reach the area from many tiles.
-                        for (n, _) in art {
-                            // The placement scales strokes and effects, as in the space of the tile. An
-                            // uneven one scales them by its mean scale, as it scales any art. The effects
-                            // in a symbol's art keep their size.
-                            if evened.insert(address(n))
-                                && vectorcraft_doc::stroke_geometry::placed_width_scale(placed).is_none()
-                                && shows_stroke(self.doc, n)
-                            {
-                                self.warn("strokes in a stretched pattern whose tiles are past PDF's number limits have an even width");
-                            }
-                            let mut n = n.clone();
-                            let scaling = vectorcraft_doc::Scaling {
-                                strokes: true,
-                                effects: Some(vectorcraft_effects::scale_effect),
-                                symbol_art_strokes: true,
-                                patterns: true,
-                                ..Default::default()
-                            };
-                            vectorcraft_doc::pattern::place_art(&mut n, placed, scaling);
-                            let cut = if cuts_fit { slices.cut(&n, instance) } else { None };
-                            let nodes = self.symbol_nodes.saturating_add(cut.as_ref().map_or(0, |_| slices.objects()));
-                            cuts_fit &= cut.is_none() || nodes <= self.symbol_limit;
-                            let cut = cut.filter(|_| cuts_fit);
-                            if cut.is_some() {
-                                self.symbol_nodes = nodes;
-                            }
-                            let n = cut.as_ref().unwrap_or(&n);
-                            let page = shown.map_or(Some(area), |shown| self.tile_page(n, Affine::IDENTITY, shown));
-                            self.with_unseen(page.is_none(), |ex| ex.node(s, n, page.unwrap_or(area), true));
-                        }
+                        self.stream_objects(s, art.len(), can_split, |ex, s, i| {
+                            let (n, _) = &art[i];
+                            let n = ex.place_tile_object(n, (placed, instance), (&slices, &mut cuts_fit), &mut evened);
+                            let page = shown.map_or(Some(area), |shown| ex.tile_page(&n, Affine::IDENTITY, shown));
+                            ex.with_unseen(page.is_none(), |ex| ex.node(s, &n, page.unwrap_or(area), true));
+                        });
                     }
                 }
             }
@@ -2820,6 +2780,36 @@ impl Exporter<'_> {
         self.open_symbols = open_symbols;
         self.pattern_depth -= 1;
         (self.mounted_origin, self.tile_placement, self.drawn_space) = (mounted_origin, placement, drawn);
+    }
+
+    /// A copy of a tile object placed directly when its coordinates exceed PDF limits.
+    fn place_tile_object(
+        &mut self,
+        n: &Node,
+        (placed, instance): (Affine, Affine),
+        (slices, cuts_fit): (&vectorcraft_effects::TileSlices<'_>, &mut bool),
+        evened: &mut HashSet<usize>,
+    ) -> Node {
+        if evened.insert(address(n)) && vectorcraft_doc::stroke_geometry::placed_width_scale(placed).is_none() && shows_stroke(self.doc, n) {
+            self.warn("strokes in a stretched pattern whose tiles are past PDF's number limits have an even width");
+        }
+        let mut n = n.clone();
+        let scaling = vectorcraft_doc::Scaling {
+            strokes: true,
+            effects: Some(vectorcraft_effects::scale_effect),
+            symbol_art_strokes: true,
+            patterns: true,
+            ..Default::default()
+        };
+        vectorcraft_doc::pattern::place_art(&mut n, placed, scaling);
+        let cut = if *cuts_fit { slices.cut(&n, instance) } else { None };
+        let nodes = self.symbol_nodes.saturating_add(cut.as_ref().map_or(0, |_| slices.objects()));
+        *cuts_fit &= cut.is_none() || nodes <= self.symbol_limit;
+        if let Some(cut) = cut.filter(|_| *cuts_fit) {
+            self.symbol_nodes = nodes;
+            return cut;
+        }
+        n
     }
 
     /// The box round the `shown` parts that object `n` of a tile, placed by `placed`, reaches, in the
