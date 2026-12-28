@@ -1638,18 +1638,21 @@ fn read_source(
     file: FileSource<'_>,
     reading: &Reading<'_>,
     raster_inks: &std::sync::Arc<Cms>,
-) -> Result<(Option<&'static Format>, reader::Read)> {
+) -> Result<SourceRead> {
     let mut noted = None;
     let through = match format.id {
         "freehand" | "cdr" | "cdt" => reading.through,
         _ if format.raster => Some(raster_inks),
-        _ => return Ok((None, read(file, reading)?)),
+        _ => return Ok((None, read(file, reading).map(Box::new)?)),
     };
-    match importing_drawing(&mut noted, through, || read(file, reading)) {
-        Ok(read) => Ok((None, reader::Read { inks: noted, ..read })),
+    match importing_drawing(&mut noted, through, || read(file, reading).map(Box::new)) {
+        Ok(mut read) => {
+            read.inks = noted;
+            Ok((None, read))
+        }
         Err(error) if format.id != "freehand" || matches!(error, EngineError::Cancelled) => Err(error),
         // Any settings noted were for the drawing that couldn't be read.
-        Err(error) => picture_in(file).map(|(pict, picture)| (Some(pict), picture)).ok_or(error),
+        Err(error) => picture_in(file).map(|(pict, picture)| (Some(pict), Box::new(picture))).ok_or(error),
     }
 }
 
@@ -1852,14 +1855,12 @@ fn load_through(
     opts: &LoadOptions,
     through: Option<&std::sync::Arc<vectorcraft_color::cms::Cms>>,
 ) -> Result<Loaded> {
-    let (mut format, source) = readable(name, source, opts)?;
+    let (format, source) = readable(name, source, opts)?;
     let [left_out, unread] = [false; 2].map(std::cell::Cell::new);
     let stores_rgb = std::cell::Cell::new(None);
     let reading = Reading { name, options: opts, through, icc_left_out: &left_out, stores_rgb: &stores_rgb, layers_unread: &unread };
     let mut excerpt = None;
     let source = excerpted(format, source, &reading, &mut excerpt)?;
-    let file = FileBytes::at_hand(source);
-    let bytes = file.bytes();
     let raster_inks = through.map_or_else(vectorcraft_color::cms::working, std::sync::Arc::clone);
     // The fonts the file is read in, read first: importers measure type as they read it, and a
     // change of the fonts after this measures the document again ([`crate::Session::poll_fonts`]).
@@ -1868,7 +1869,37 @@ fn load_through(
     // What the other readers make of a file's type depends on the installed fonts (names, spacing,
     // notes), so their lookups wait for the first scan. A file without type makes none.
     let _wait = (!matches!(format.id, "vectorcraft" | "template" | "freehand")).then(|| FontWait::current().waiting().enter());
-    let title = file_name(name);
+    let read = match reader_of(format, source.head()) {
+        Reader::Source(read) => {
+            let result = read_source(format, read, source, &reading, &raster_inks);
+            source.finish()?;
+            Some(result?)
+        }
+        _ => None,
+    };
+    loaded(format, source, &reading, read, &raster_inks, fonts_generation)
+}
+
+/// What a [`Reader::Source`] made of a file, with the file's format when it is another one.
+type SourceRead = (Option<&'static Format>, Box<reader::Read>);
+
+/// The file `source` of `format` that [`load_through`] reads: what its reader made of it (`read`), or
+/// what is read here for the formats without a [`Reader::Source`]. An EPS file can draw placed EPS files
+/// as it is read, each read in turn while the one around it waits: `read` is kept on the heap and this
+/// is a function of its own, so that a level takes little stack.
+#[inline(never)]
+fn loaded(
+    mut format: &'static Format,
+    source: FileSource<'_>,
+    reading: &Reading<'_>,
+    read: Option<SourceRead>,
+    raster_inks: &std::sync::Arc<Cms>,
+    fonts_generation: u64,
+) -> Result<Loaded> {
+    let opts = reading.options;
+    let file = FileBytes::at_hand(source);
+    let bytes = file.bytes();
+    let title = file_name(reading.name);
     // The File Info a PDF, `.ai` or `.ait` gives.
     let mut file_info = None;
     let mut converted = false;
@@ -1886,14 +1917,12 @@ fn load_through(
     let mut svg_placeholders = vec![];
     let mut inks = None;
     let mut layers_unread = false;
-    let (mut doc, mut warnings, restored) = match format.id {
+    let (mut doc, mut warnings, restored) = match (format.id, read) {
         // The formats after this one are read from `bytes`: the whole file, or the parts of it that
         // [`excerpted`] took. [`Reader::Image`] reads raster images from the source.
-        _ if let Reader::Source(read) = reader_of(format, bytes) => {
-            let result = read_source(format, read, source, &reading, &raster_inks);
-            source.finish()?;
-            (icc_left_out, layers_unread) = (left_out.get(), unread.get());
-            let (other, reader::Read { doc, warnings, native, restored, inks: noted, svg, eps }) = result?;
+        (_, Some((other, read))) => {
+            (icc_left_out, layers_unread) = (reading.icc_left_out.get(), reading.layers_unread.get());
+            let reader::Read { doc, warnings, native, restored, inks: noted, svg, eps } = *read;
             format = other.unwrap_or(format);
             inks = noted;
             if let Some(native) = native {
@@ -1905,7 +1934,7 @@ fn load_through(
             }
             (doc, warnings, restored)
         }
-        "pdf" | "ai" | "ait" => {
+        ("pdf" | "ai" | "ait", None) => {
             // The file is read and checked once, for the document it carries, its pages, the
             // editor's copy and its File Info.
             vectorcraft_doc::cancel::check()?;
@@ -2162,14 +2191,14 @@ fn load_through(
             }
             read
         }
-        "affinity" => {
-            let i = importing_drawing(&mut inks, through, || super::affinity::import(&title, bytes))?;
+        ("affinity", None) => {
+            let i = importing_drawing(&mut inks, reading.through, || super::affinity::import(&title, bytes))?;
             preview_only = i.preview_only;
             (i.doc, i.warnings, false)
         }
         // A `.pcraft` document opens as its full-size image, its layers combined, or its preview
         // with a note that says so.
-        "pcraft" => {
+        ("pcraft", None) => {
             let mut img = raster_image(bytes)?;
             img.blob = crate::cmd::links::readable_and_kept(img.blob, true, false)?;
             let note = img.note.take();
@@ -2177,7 +2206,7 @@ fn load_through(
             (image_doc(&title, img)?, note.into_iter().collect(), false)
         }
         _ if format.raster => {
-            let mut img = noting_inks(&mut inks, &raster_inks, || image_of(format, source))?;
+            let mut img = noting_inks(&mut inks, raster_inks, || image_of(format, source))?;
             let note = img.note.take();
             icc_left_out = img.icc_left_out;
             (image_doc(&title, img)?, note.into_iter().collect(), false)
@@ -2215,7 +2244,7 @@ fn load_through(
     // Generated art that can't be drawn again keeps its art; opening runs no plug-in.
     warnings.extend(crate::cmd::plugin_generated::open_notes(&doc));
     warnings.extend(crate::cmd::compositefonts::installed_names_note(&doc));
-    let image_profile = image_profile(&doc, format, source, stores_rgb.get())?;
+    let image_profile = image_profile(&doc, format, source, reading.stores_rgb.get())?;
     Ok(Loaded {
         visual_mismatch,
         doc,
