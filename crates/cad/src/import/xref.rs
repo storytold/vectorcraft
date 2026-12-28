@@ -231,6 +231,8 @@ pub(super) struct Loader<'o, 'r> {
     x: &'o Xrefs<'r>,
     pub files: Vec<File>,
     pub missing: Vec<Xref>,
+    /// The names of the references whose files were looked for, found or not.
+    pub checked: Vec<String>,
     pub warnings: Vec<String>,
     /// How much of a drawing is in memory at a time.
     room: Room,
@@ -266,6 +268,7 @@ impl<'o, 'r> Loader<'o, 'r> {
             x,
             files: vec![],
             missing: vec![],
+            checked: vec![],
             warnings: vec![],
             room,
             by_memory,
@@ -380,6 +383,7 @@ impl<'o, 'r> Loader<'o, 'r> {
             }
             return;
         }
+        self.checked.push(full.clone());
         // A given path is the user's own: it is read as given, not as a path a drawing stores.
         let max = self.allowance();
         let file = if given.is_some() { (self.x.given)(&stored, max) } else { (self.x.read)(&stored, of.path, max) };

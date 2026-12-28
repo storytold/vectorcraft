@@ -1178,10 +1178,14 @@ DXF Import Options: opening a DXF drawing through the app (`app.open`, `file.ope
 (`file.place` with a `.dxf` file and no `dxf` options, which answers `{"dialog": "dxfImport"}`) opens the `dxfImport`
 dialog (`mode`: `open` or `place`; `layouts`, `units` and `version` describe the drawing). Its fields are the
 `document.open` `dxf` options: `layout` (one of `layouts`), `fit`, `unit` (a unit name such as `Millimeters`) and
-`scale` (1 unit = `scale` drawing units; ignored with `fit`), `scaleLineweights`, `center`, `mergeLayers`.
+`scale` (1 unit = `scale` drawing units; ignored with `fit`), `scaleLineweights`, `center`, `mergeLayers`,
+`xrefs` (read-only `[{name, path, found, checked}]`, with `checked` true if the file was looked for or the reference
+names no file and has no located file), `previewed` (read-only, true once the preview of the current choices ends)
+and `previewError` (read-only, the preview's reason for being empty or fitted, or `null`).
 `ui.dialog.confirm` opens or places the drawing (placing keeps the other `file.place` params in `__place`) and
 remembers `fit`, `scaleLineweights`, `center` and `mergeLayers` for the next drawing; an error (an unknown layout,
-art too large at that scale) keeps the dialog open.
+art too large at that scale) keeps the dialog open. If OK fails, the dialog can show that error in place of the
+preview's reason.
 
 Placement Options: the Links panel's flyout (or `ui.placementOptionsDialog {ids?}` for agents) opens the
 `placementOptions` dialog for the images `ids` names, or the selected ones (fields `preserve`: `transforms`/`bounds`/

@@ -598,6 +598,7 @@ fn cyclic_reads_use_the_drawing_and_byte_allowances() {
     let none = Xrefs::none();
     let r = import_with(&host, &points(), &Xrefs { path: Some("/x/host.dxf"), read: &read, ..none }).unwrap();
     assert_eq!(disk.asked.borrow().len(), MAX_XREF_FILES, "{:?}", disk.asked.borrow());
+    assert_eq!(r.checked_xrefs.len(), MAX_XREF_FILES, "the rest are not looked for");
     assert!(allowances.borrow().len() > 1);
     assert!(allowances.borrow().windows(2).all(|pair| pair[1] < pair[0]), "cyclic reads consume bytes");
     assert!(r.warnings.iter().any(|w| w.contains("past 64 drawings")), "{:?}", r.warnings);
@@ -715,6 +716,7 @@ fn references_past_the_lookup_limit_are_not_looked_for() {
     assert_eq!(disk.asked.borrow().len(), MAX_XREF_LOOKUPS + 1);
     // Those past the limit are listed too, so that a path can be given for them.
     assert_eq!(r.missing_xrefs.len(), gone.len());
+    assert_eq!(r.checked_xrefs.split_last(), Some((&"Zed".to_string(), &gone[..MAX_XREF_LOOKUPS])), "only the others were looked for");
     assert!(names(&r.document).contains(&"Zed"), "{:?}", names(&r.document));
     assert!(r.warnings.iter().any(|w| w.contains("past the first 256 looked for")), "{:?}", r.warnings);
 }

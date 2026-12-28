@@ -474,7 +474,7 @@ fn build(mut plot: Plot, keep: Keep, cap: bool) -> Result<Imported, SourceError>
     doc.layers = vec![Arc::new(layer)];
     doc.recenter_canvas();
     cancel::check()?;
-    Ok(Imported { document: doc, warnings: plot.warnings, missing_xrefs: vec![], read_xrefs: vec![] })
+    Ok(Imported { document: doc, warnings: plot.warnings, missing_xrefs: vec![], read_xrefs: vec![], checked_xrefs: vec![] })
 }
 
 /// A shape as a path, its plotter units through `to_points`.
