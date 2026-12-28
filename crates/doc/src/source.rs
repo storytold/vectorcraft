@@ -7,8 +7,7 @@
 //! Every read of a file on disk checks for a cancel ([`crate::cancel::check`]) and reports the bytes
 //! read ([`crate::cancel::progress`], as [`READ_STEP`]). A reader ends with [`Source::finish`], which
 //! fails when the file was changed, replaced or removed since it was opened: what was read may then
-//! mix two versions of it. It also fails when the system couldn't read a part of the file, whatever the
-//! reader made of that, and when the read was canceled.
+//! mix two versions of it.
 
 use std::fs::{File, Metadata};
 use std::io::{self, Read};

@@ -56,9 +56,6 @@ const MAX_COLUMN_BYTES: usize = if cfg!(test) { 4 << 10 } else { 1 << 20 };
 /// are drawn. It is more than once because an item that draws nothing, such as an image without a file,
 /// leaves its share to the ones after it.
 const KEPT_ITEMS: usize = 2;
-/// How many differently turned or scaled copies of blocks that are left out of a drawing read in batches
-/// are kept before the art up to them is measured.
-const MAX_LEFT_OUT: usize = if cfg!(test) { 100 } else { 100_000 };
 /// The longest font family a text style may name; a longer one is not a font, and is set in the
 /// default.
 const MAX_FAMILY_BYTES: usize = 256;
@@ -214,6 +211,10 @@ struct Art {
     /// What the items added in batches take ([`item_cost`]).
     cost: Cost,
 }
+
+/// How many differently turned or scaled copies of blocks that are left out of a drawing read in batches
+/// are kept before the art up to them is measured.
+const MAX_LEFT_OUT: usize = if cfg!(test) { 100 } else { 100_000 };
 
 /// Copies of one block, turned and scaled alike, that a drawing read in batches has no room for. They
 /// still place the drawing.
@@ -522,55 +523,8 @@ impl<'d, 'a> Build<'d, 'a> {
         Ok(art)
     }
 
-    /// Adds the items of `art` and the copies of blocks left out of it that are not measured yet to its
-    /// bounds, in the order they are in the drawing.
-    fn measure(&mut self, art: &mut Art) {
-        art.places.clear();
-        let mut left_out = std::mem::take(&mut art.left_out).into_iter().peekable();
-        let measured = std::mem::replace(&mut art.measured, art.items.len());
-        for (i, it) in art.items.iter().enumerate().skip(measured) {
-            while let Some(left) = left_out.next_if(|left| left.before <= i) {
-                art.bounds = craft_geom::union_opt(art.bounds, self.left_out_bounds(&left));
-            }
-            art.bounds = craft_geom::union_opt(art.bounds, self.item_bounds(it, 0));
-        }
-        for left in left_out {
-            art.bounds = craft_geom::union_opt(art.bounds, self.left_out_bounds(&left));
-        }
-    }
-
-    /// The bounds of the copies `left`, in world coordinates.
-    fn left_out_bounds(&mut self, left: &LeftOut) -> Option<Rect> {
-        let block = self.block_bounds(&left.block, 0)?;
-        let [a, b, c, d] = left.linear;
-        let at = |x, y| Affine::new([a, b, c, d, x, y]).transform_rect_bbox(block);
-        let all = at(left.offsets.x0, left.offsets.y0).union(at(left.offsets.x1, left.offsets.y1));
-        [all.x0, all.y0, all.x1, all.y1].iter().all(|v| v.is_finite()).then_some(all)
-    }
-
-    /// Adds `it`, an insert that is past the limits of a drawing read in batches with the text of its
-    /// attributes, to `art` without them, as an insert is drawn whose attributes there is no room for.
-    /// Without `room` for the insert itself, only its copies' places are kept. At [`MAX_LEFT_OUT`] of
-    /// those, the art so far is measured to make room for more.
-    fn add_bare_insert(&mut self, art: &mut Art, mut it: Item, room: bool) {
-        let Geom::Insert(insert) = &mut it.geom else { return };
-        for attrib in std::mem::take(&mut insert.attribs) {
-            art.bounds = craft_geom::union_opt(art.bounds, self.item_bounds(&attrib, 0));
-        }
-        if room {
-            art.cost = art.cost.plus(item_cost(&it));
-            art.items.push(it);
-        } else if let Geom::Insert(insert) = it.geom {
-            if art.left_out.len() >= MAX_LEFT_OUT {
-                self.measure(art);
-            }
-            art.leave_out(insert);
-        }
-    }
-
     /// Converts `records` and adds them to the items of `art`. Past [`KEPT_ITEMS`] times the limits of an
-    /// import they only add to its bounds, which place the drawing, but for an insert whose attributes
-    /// alone have too much text.
+    /// import they only add to its bounds, which place the drawing.
     fn add_art(&mut self, art: &mut Art, records: &[EntityRecord<'_>]) {
         for it in self.conv.items(records) {
             let cost = art.cost.plus(item_cost(&it));
@@ -580,6 +534,7 @@ impl<'d, 'a> Build<'d, 'a> {
                 (cost.text_bytes > KEPT_ITEMS * MAX_TEXT_BYTES, TOO_MUCH_TEXT),
             ];
             if let Some((_, warning)) = limit.into_iter().find(|(past, _)| *past) {
+                // The attributes alone may have too much text.
                 if matches!(it.geom, Geom::Insert(_)) {
                     self.warn(warning);
                     self.add_bare_insert(art, it, warning == TOO_MUCH_TEXT);
@@ -917,6 +872,52 @@ impl<'d, 'a> Build<'d, 'a> {
             self.block_height.insert(name.to_string(), h);
         }
         (h, hit)
+    }
+
+    /// Adds the items of `art` and the copies of blocks left out of it that are not measured yet to its
+    /// bounds, in the order they are in the drawing.
+    fn measure(&mut self, art: &mut Art) {
+        art.places.clear();
+        let mut left_out = std::mem::take(&mut art.left_out).into_iter().peekable();
+        let measured = std::mem::replace(&mut art.measured, art.items.len());
+        for (i, it) in art.items.iter().enumerate().skip(measured) {
+            while let Some(left) = left_out.next_if(|left| left.before <= i) {
+                art.bounds = craft_geom::union_opt(art.bounds, self.left_out_bounds(&left));
+            }
+            art.bounds = craft_geom::union_opt(art.bounds, self.item_bounds(it, 0));
+        }
+        for left in left_out {
+            art.bounds = craft_geom::union_opt(art.bounds, self.left_out_bounds(&left));
+        }
+    }
+
+    /// The bounds of the copies `left`, in world coordinates.
+    fn left_out_bounds(&mut self, left: &LeftOut) -> Option<Rect> {
+        let block = self.block_bounds(&left.block, 0)?;
+        let [a, b, c, d] = left.linear;
+        let at = |x, y| Affine::new([a, b, c, d, x, y]).transform_rect_bbox(block);
+        let all = at(left.offsets.x0, left.offsets.y0).union(at(left.offsets.x1, left.offsets.y1));
+        [all.x0, all.y0, all.x1, all.y1].iter().all(|v| v.is_finite()).then_some(all)
+    }
+
+    /// Adds `it`, an insert that is past the limits of a drawing read in batches with the text of its
+    /// attributes, to `art` without them, as an insert is drawn whose attributes there is no room for.
+    /// Without `room` for the insert itself, only its copies' places are kept. At [`MAX_LEFT_OUT`] of
+    /// those, the art so far is measured to make room for more.
+    fn add_bare_insert(&mut self, art: &mut Art, mut it: Item, room: bool) {
+        let Geom::Insert(insert) = &mut it.geom else { return };
+        for attrib in std::mem::take(&mut insert.attribs) {
+            art.bounds = craft_geom::union_opt(art.bounds, self.item_bounds(&attrib, 0));
+        }
+        if room {
+            art.cost = art.cost.plus(item_cost(&it));
+            art.items.push(it);
+        } else if let Geom::Insert(insert) = it.geom {
+            if art.left_out.len() >= MAX_LEFT_OUT {
+                self.measure(art);
+            }
+            art.leave_out(insert);
+        }
     }
 
     /// A block's bounds in its coordinates less its base point.
