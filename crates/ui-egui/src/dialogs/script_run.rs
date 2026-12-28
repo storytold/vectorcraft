@@ -61,7 +61,7 @@ use craft::behavior::ColumnWidth;
 use craft::color_ui::ui::ColorPickerDialog;
 use craft::host::{PickRequest, Picked};
 use craft::keymap::Key;
-use craft::text::segment::emergency_breaks;
+use craft::text::segment::{Options, emergency_breaks, line_breaks};
 use craft::theme::variant::Tone;
 use craft::ui::buttons::Button;
 use craft::ui::contract::{Bind, Gap, Outcome as _, Props as _, Scroll, Show as _, ShowContainer as _};
@@ -1128,7 +1128,8 @@ fn name_text(name: &str, width: f32, style: &StyleCx<'_>) -> Text {
     if wrapped == name { Text::new(name) } else { Text::styled(vec![Span::new(wrapped)]).label(name) }
 }
 
-/// Explicit breaks inside overlong words make Text measure all the lines it will paint.
+/// Explicit breaks inside overlong words make Text measure all the lines it will paint. A line ends at its last
+/// line-break opportunity, and between two grapheme clusters where it has none.
 fn wrap_name(name: &str, width: f32, measure: impl Fn(&str) -> f32) -> String {
     let mut wrapped = String::with_capacity(name.len());
     for part in name.split_inclusive(char::is_whitespace) {
@@ -1138,6 +1139,7 @@ fn wrap_name(name: &str, width: f32, measure: impl Fn(&str) -> f32) -> String {
             let mut breaks = emergency_breaks(word, 0..word.len());
             breaks.push(word.len());
             let mut ends = breaks.as_slice();
+            let lines = line_breaks(word, &Options::default());
             while !ends.is_empty() {
                 let fits = |&end: &usize| measure(&word[start..end]) <= width;
                 // Doubling the probe bounds the search without measuring distant prefixes on short lines.
@@ -1147,8 +1149,13 @@ fn wrap_name(name: &str, width: f32, measure: impl Fn(&str) -> f32) -> String {
                 }
                 let lower = probe / 2;
                 let count = (lower + ends[lower..probe.min(ends.len())].partition_point(fits)).max(1);
-                let end = ends[count - 1];
-                ends = &ends[count..];
+                let mut end = ends[count - 1];
+                if count < ends.len()
+                    && let Some(before) = lines[..lines.partition_point(|line| line.offset <= end)].last().filter(|line| line.offset > start)
+                {
+                    end = before.offset;
+                }
+                ends = &ends[ends.partition_point(|&at| at <= end)..];
                 if !ends.is_empty() {
                     wrapped.push_str(&word[start..end]);
                     wrapped.push('\n');
@@ -1319,6 +1326,7 @@ mod tests {
             ("abe\u{301}cd", 3.0, "ab\ne\u{301}c\nd"),
             ("a\u{0915}\u{094D}\u{0937}b", 3.0, "a\n\u{0915}\u{094D}\u{0937}\nb"),
             ("e\u{301}x", 1.0, "e\u{301}\nx"),
+            ("日本語。印刷", 3.0, "日本\n語。印\n刷"),
             ("", 3.0, ""),
         ] {
             assert_eq!(wrap_name(name, width, |word| word.chars().count() as f32), wrapped, "{name}");

@@ -231,8 +231,8 @@ fn properties(ui: &mut Ui, fields: &mut DialogFields, cx: &mut CustomContext) {
 }
 
 /// The document's graphics as thumbnails, with Add as Single Graphic and Delete Graphic below them.
-/// A thumbnail clicked while `apply` (a 3D object is selected) maps that graphic; art dropped on them
-/// is added. `picked` is the thumbnail Delete Graphic acts on: a click, a right click or an arrow key
+/// A thumbnail clicked while `apply` (a 3D object is selected) maps that graphic; art dropped on them,
+/// beside them or on the hint of an empty list is added. `picked` is the thumbnail Delete Graphic acts on: a click, a right click or an arrow key
 /// changes it. Returns the action asked for.
 fn library(ui: &mut Ui, data: &Data, apply: bool, picked: &mut Option<String>) -> Option<Action> {
     let mut action = None;

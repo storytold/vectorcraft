@@ -824,7 +824,7 @@ fn a_scripts_file_dialog_wraps_long_paths_in_a_narrow_window() {
     }
 
     for paths in [vec![path.clone()], vec![path.clone(), "/picked/other.txt".into()]] {
-        script_run::with_host(&panel.app(), |host, _| host.get_mut::<ScriptFiles>().unwrap().add(paths, false, false)).unwrap();
+        script_run::with_host(&*panel.app(), |host, _| host.get_mut::<ScriptFiles>().unwrap().add(paths, false, false)).unwrap();
         for _ in 0..8 {
             panel.advance(0.1);
             panel.frame();
