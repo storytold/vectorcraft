@@ -87,11 +87,25 @@ fn a_controls_line_moves_the_button_with_no_room_to_the_next_line() {
 fn a_magic_wand_tolerance_stands_on_the_line_of_its_check_box() {
     let mut app = app();
     app.run("magicWand.set", json!({"strokeColor": true, "strokeWeight": true, "opacity": true})).unwrap();
-    let panel = at(app, OPENING, crate::panels::magic_wand::show);
-    for label in [tl!("Fill Color"), tl!("Stroke Color"), tl!("Stroke Weight"), tl!("Opacity")] {
-        let check = panel.rect_role(label, Role::CHECK_BOX);
-        let tolerance = panel.rect_role(&format!("{} {label}", tl!("Tolerance:")), Role::SPIN_BUTTON);
+    let mut panel = at(app, OPENING, crate::panels::magic_wand::show);
+    let labels = [tl!("Fill Color"), tl!("Stroke Color"), tl!("Stroke Weight"), tl!("Opacity")];
+    let line = |panel: &Panel, label: &str| {
+        (panel.rect_role(label, Role::CHECK_BOX), panel.rect_role(&format!("{} {label}", tl!("Tolerance:")), Role::SPIN_BUTTON))
+    };
+    for label in labels {
+        let (check, tolerance) = line(&panel, label);
         assert!(beside(check, tolerance), "{label}: {check:?} {tolerance:?}");
+    }
+    // Too narrow for both: the tolerance stands under its own check box, over the next one.
+    let narrow = 0.7 * OPENING;
+    panel.room(egui::vec2(narrow, ROOM.y)).frame();
+    panel.frame();
+    let mut above = f32::NEG_INFINITY;
+    for label in labels {
+        let (check, tolerance) = line(&panel, label);
+        assert!(above <= check.top() && check.bottom() <= tolerance.top(), "{label}: {check:?} {tolerance:?}");
+        assert!(tolerance.right() <= narrow, "{label} stays in the panel: {tolerance:?}");
+        above = tolerance.bottom();
     }
 }
 

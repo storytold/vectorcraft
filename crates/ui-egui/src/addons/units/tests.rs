@@ -87,9 +87,14 @@ fn a_field_keeps_the_focus_when_the_panel_becomes_narrow() {
     panel.room(egui::vec2(NARROW_PANEL + 20.0, 1600.0)).frame();
     panel.focus_role("Picas", craft::ui::contract::Role::SPIN_BUTTON);
     let focused = panel.ctx().memory(|memory| memory.focused()).expect("a field has the focus");
+    panel.type_text("6");
     panel.room(egui::vec2(NARROW_PANEL - 20.0, 1600.0)).frame();
     panel.frame();
     assert_eq!(panel.ctx().memory(|memory| memory.focused()), Some(focused));
+    // The text typed before the resize is still the field's, and Enter applies it.
+    panel.key(egui::Key::Enter, egui::Modifiers::NONE);
+    let points = panel.app().addon_panels.units.points;
+    assert!(points.is_some_and(|points| near(points, 72.0)), "{points:?}");
 }
 
 /// In a narrow panel, a field's copy button puts its own unit's value on the clipboard. A copy the clipboard refuses
