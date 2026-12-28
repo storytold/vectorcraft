@@ -228,7 +228,7 @@ impl Part {
     /// Widen its columns and rows to take in these.
     fn paint(&mut self, columns: Range<usize>, rows: Range<usize>) {
         for (own, more) in [(&mut self.columns, columns), (&mut self.rows, rows)] {
-            *own = if own.is_empty() { more } else { own.start.min(more.start)..own.end.max(more.end) };
+            *own = if own.end == 0 { more } else { own.start.min(more.start)..own.end.max(more.end) };
         }
     }
 
@@ -513,7 +513,7 @@ mod tests {
         let (red, blue) = ([150, 30, 30, 255], [30, 30, 150, 255]);
         let touching: Vec<[u8; 4]> = (0..w * h).map(|i| if i % w < w / 2 { red } else { blue }).collect();
         let out = cut_paper(touching.clone(), w, h, 1.0, DEFAULTS);
-        assert!(out.iter().all(|p| *p == [90, 30, 90, 255]), "{:?} {:?}", out[0], out[w - 1]);
+        assert_eq!(out, vec![[90, 30, 90, 255]; w * h]);
         let mut apart = touching;
         for (i, p) in apart.iter_mut().enumerate() {
             let (x, y) = (i % w, i / w);
