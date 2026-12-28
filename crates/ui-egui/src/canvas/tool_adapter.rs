@@ -180,6 +180,11 @@ pub(crate) fn pointer_event(kind: PointerKind, pointer: &ToolPointer, cx: &ToolC
     // Only Rotate reads `ctrl` for the physical Control key (as [`held_tool_mods`] keeps it for key events); other
     // tools keep the normalised modifier contract, e.g. Selection's Ctrl+Shift pattern transform stays preference-led.
     mods.ctrl |= rotate_ctrl;
+    if rotate_ctrl && !crate::keymap::platform().is_mac() {
+        // The folded `cmd` would lend a Ctrl-held Rotate press to temporary Selection before Rotate can
+        // apply its axis lock; clear it so Rotate keeps the gesture (Cmd on macOS is still separate).
+        mods.cmd = false;
+    }
     PointerEvent {
         kind,
         pos: space.view.to_doc(pointer.pos),
@@ -344,7 +349,11 @@ impl<'a> SessionTool<'a> {
             let mut mods = tool_mods(frame.pick_mods, ev.mods.space);
             // Rotate alone reads physical Ctrl; take it from the release event, the same boundary as `pick_mods`,
             // so a Ctrl pressed after pointer-up in this pass cannot lock the final drag or release.
-            mods.ctrl |= self.rotate_active.get() && release_ctrl(&self.ctx, pointer.button);
+            let ctrl = self.rotate_active.get() && release_ctrl(&self.ctx, pointer.button);
+            if ctrl && !crate::keymap::platform().is_mac() {
+                mods.cmd = false;
+            }
+            mods.ctrl |= ctrl;
             ev.mods = mods;
         }
         ev

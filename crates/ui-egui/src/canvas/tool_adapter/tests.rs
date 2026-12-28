@@ -42,7 +42,8 @@ fn a_pointer_event_keeps_the_physical_control_key() {
     let cmd = craft::keymap::Mods { cmd: true, ..craft::keymap::Mods::NONE };
     let pointer = ToolPointer::new(at, craft::behavior::PointerButton::Primary, 0.0).mods(cmd);
     let ev = pointer_event(PointerKind::Drag, &pointer, &cx, true);
-    assert!(ev.mods.cmd && ev.mods.ctrl, "{:?}", ev.mods);
+    // Off macOS the folded Cmd is cleared so a Ctrl-held Rotate press is not lent to Selection.
+    assert!(ev.mods.ctrl && (!ev.mods.cmd || crate::keymap::platform().is_mac()), "{:?}", ev.mods);
     let ev = pointer_event(PointerKind::Drag, &pointer, &cx, false);
     assert!(ev.mods.cmd && !ev.mods.ctrl, "{:?}", ev.mods);
 }

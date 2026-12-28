@@ -288,15 +288,34 @@ impl Headless {
             .collect::<Result<Vec<_>, String>>()?;
         self.ensure_document();
         let mut requests = vec![];
+        let mut last_drag: Option<PointerEvent> = None;
         for (e, kind, pos, mods, backquote) in read {
             let ev = PointerEvent { kind, pos, mods, backquote, pressure: PointerEvent::json_pressure(e), pen: PointerEvent::json_pen(e) };
-            let reqs = self.session.pointer(&ev, self.view).map_err(|e| e.to_string())?;
-            self.apply_ui_requests(reqs, &mut requests)?;
-            // With no frames to show the highlight or apply an edit in later, each event waits for
-            // the work the tool runs on another thread (a hover's map, a release's merge).
-            if self.session.tool_waiting() {
-                let reqs = self.session.tool_poll(self.view, true).map_err(|e| e.to_string())?;
+            // The interactive canvas sends a final drag with the release's modifiers when they differ from
+            // the last drag's: Rotate commits that drag's matrix and Ctrl state, so pointer-up alone must
+            // not be the only event carrying a changed modifier.
+            let events = if kind == PointerKind::Up
+                && let Some(last) = last_drag
+                && (last.pos, last.mods, last.backquote) != (ev.pos, ev.mods, ev.backquote)
+            {
+                vec![PointerEvent { kind: PointerKind::Drag, ..ev }, ev]
+            } else {
+                vec![ev]
+            };
+            last_drag = match kind {
+                PointerKind::Drag => events.last().copied(),
+                PointerKind::Down | PointerKind::Up => None,
+                _ => last_drag,
+            };
+            for ev in events {
+                let reqs = self.session.pointer(&ev, self.view).map_err(|e| e.to_string())?;
                 self.apply_ui_requests(reqs, &mut requests)?;
+                // With no frames to show the highlight or apply an edit in later, each event waits for
+                // the work the tool runs on another thread (a hover's map, a release's merge).
+                if self.session.tool_waiting() {
+                    let reqs = self.session.tool_poll(self.view, true).map_err(|e| e.to_string())?;
+                    self.apply_ui_requests(reqs, &mut requests)?;
+                }
             }
             let hold = PointerEvent::json_hold(e);
             if hold > 0.0 {
