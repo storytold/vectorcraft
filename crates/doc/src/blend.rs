@@ -1900,7 +1900,9 @@ fn lerp_unmatched_stroke(
         None => {}
     }
     if !(sa.is_none() && sb.is_none()) {
-        let widths = (a.stroke_width(), b.stroke_width());
+        // A stroke that a separation plate cleared keeps its width, as on the other plates.
+        let width = |ap: &Appearance| ap.stroke().filter(|s| !source_paint(s).is_none()).map_or(0.0, |s| s.width);
+        let widths = (width(a), width(b));
         let w = lerp_f64(widths.0, widths.1, t);
         if let (Some(s), Some(x), Some(y)) = (out.stroke_mut(), a.stroke(), b.stroke()) {
             s.width = w;

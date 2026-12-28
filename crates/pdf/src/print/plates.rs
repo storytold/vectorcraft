@@ -3818,6 +3818,15 @@ mod mask_tests {
             a.stroke_mut().unwrap().overprint = on;
             square(a, x)
         };
+        let unmatched_stroke = |p: Paint, x: f64, on: bool| {
+            let mut n = stroke(p, x, on);
+            if x > 0.0 {
+                n.appearance.items.insert(0, AppearanceItem::Fill(FillLayer::new(Paint::None)));
+                n.appearance.items.insert(0, AppearanceItem::Fill(FillLayer::new(Paint::None)));
+                n.appearance.stroke_mut().unwrap().width = 4.0;
+            }
+            n
+        };
         let text = |p: Paint, x: f64, on: bool| {
             let style = CharStyle { fill: p, overprint_fill: on, ..Default::default() };
             Node::new(NodeId(0), NodeKind::Text(Box::new(TextObject::point(Point::new(x, 0.0), "A", style))))
@@ -3837,6 +3846,7 @@ mod mask_tests {
             ("fills", &fill, solid.clone()),
             ("fills of other stacks", &unmatched, solid.clone()),
             ("strokes", &stroke, solid.clone()),
+            ("strokes of other stacks", &unmatched_stroke, solid.clone()),
             ("rings", &ring, solid.clone()),
             ("characters", &text, solid.clone()),
             ("character strokes", &text_stroke, solid),
@@ -3874,9 +3884,16 @@ mod mask_tests {
                     let plate = Separator::new(&d, &set, postscript).plate(name);
                     let [knockout, overprint] = ids.map(|id| {
                         let NodeKind::Blend { children, spec } = &plate.node(id).unwrap().kind else { panic!("live blend keys") };
-                        blend_expand(children, spec).iter().map(&paint).collect::<Vec<_>>()
+                        let steps = blend_expand(children, spec);
+                        let widths: Vec<_> = steps.iter().map(|n| n.appearance.stroke().map(|s| s.width)).collect();
+                        (steps.iter().map(&paint).collect::<Vec<_>>(), widths)
                     });
                     let case = format!("{what}, {name}, PostScript: {postscript}");
+                    let ((knockout, widths), (overprint, overprint_widths)) = (knockout, overprint);
+                    assert_eq!(overprint_widths, widths, "{case}: the strokes are as wide");
+                    if what == "strokes of other stacks" {
+                        assert_eq!(widths, [2.0, 2.5, 3.0, 3.5, 4.0].map(Some), "{case}");
+                    }
                     for ((k, o), full) in knockout.iter().zip(&overprint).zip(full) {
                         assert!((ink(o)[0] - full).abs() < 1e-5, "{case}: {full} of the ink, got {o:?}");
                         assert!(o.is_none() == (full == 0.0), "{case}: only a key without the ink is clear");
