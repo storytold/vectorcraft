@@ -270,7 +270,7 @@ const ROWS: &[Row] = &[
             },
             Keep {
                 file: "crates/ui-egui/src/panels/find_replace_art.rs",
-                function: "show",
+                function: "show_body",
                 why: "Object Type label uses Tone::Accent to stand out as the primary filter; SideLabel does not support Tone",
             },
         ],
