@@ -33503,6 +33503,18 @@ The Action Studio panel records eligible journaled commands run on the active do
 - `actionStudio.setHotkey {id, hotkey?}` → `{id, hotkey}`: assign or clear a function key (`F9`, `F10`, `F11`, `F12`; default shortcuts `F1`..=`F8` are rejected).
 - `actionStudio.setParams {id, params}` → `{id}`: replace an entry's stored params in place (PDF passwords and `full`-locked entries are refused).
 
+The Edit menu plays the list without the panel. These commands run in the app's window, and none has a default shortcut:
+
+- `ui.actionStudio.replay {}`: Edit › Replay, named after the entry or group it plays: the one selected in the panel while the panel shows, else the entry recorded last. It follows Playback Options and records nothing. It is off while the list is empty, while the first step needs a selection and nothing fitting is selected, and while a playback that Playback Options steps through still runs.
+- `ui.actionStudio.toggleRecording {}` → `{recordingPaused}`: Edit › Recorded Operations › Resume Recording, or Pause Recording while the list records.
+- `ui.actionStudio.limit {}`: History Limit…, the dialog that sets how many entries the panel and Edit › Recorded Operations list.
+- `ui.actionStudio.openPanel {}`: Open Action Studio.
+
+Edit › Recorded Operations lists the rows the panel shows, in the same order and with the same names. `ui.menu.list`
+gives each row as `ui.actionStudio.playEntry` with its `{id}`. Calling `ui.menu.invoke` with
+`{command: "ui.actionStudio.playEntry", params: {id}}` plays the row as a click does, following Playback Options and
+refusing the request while playback is running. `actionStudio.play {id}` plays the same entry or group at once.
+
 ## Save location errors
 
 A save refused by the filesystem with PermissionDenied or ReadOnlyFilesystem returns

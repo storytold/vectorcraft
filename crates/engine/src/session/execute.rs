@@ -444,9 +444,22 @@ impl Session {
         r
     }
 
+    /// Whether these command-specific targets require only an open document.
+    pub(crate) fn names_its_target(&self, id: &str, params: &Value, has_given_ids: bool) -> bool {
+        let has = |key: &str| params.get(key).is_some_and(|v| !v.is_null());
+        match id {
+            "edit.clear" => params.get("ids").is_some() || has("points") || has("meshPoints"),
+            "edit.copy" | "edit.cut" => params.get("selectedArtboards").is_some(),
+            "type.changeCase" => !has_given_ids && has("selectedText"),
+            "graph.setData" | "graph.setType" | "graph.column" | "graph.marker" | "object.mockup.release" => has("id"),
+            "object.mockup.make" => has("photo"),
+            "object.mockup.replaceArtwork" => has("id") || (has("ids") && cmd::mockup::selected_mockup(self).is_some()),
+            _ => false,
+        }
+    }
+
     /// Is command `id` available with `params`, which name the objects `given`? `selects_first` tells that it
-    /// selects those objects before it runs. Clear, Cut, Copy, Change Case and the commands of a graph or a
-    /// Mockup need only a document when their params name what they act on.
+    /// selects those objects before it runs.
     fn enabled_for_params(
         &mut self,
         spec: &CommandSpec,
@@ -455,17 +468,7 @@ impl Session {
         given: Option<Vec<NodeId>>,
         selects_first: bool,
     ) -> std::result::Result<(), String> {
-        let has = |key: &str| params.get(key).is_some_and(|v| !v.is_null());
-        let names_its_target = match id {
-            "edit.clear" => params.get("ids").is_some() || has("points") || has("meshPoints"),
-            "edit.copy" | "edit.cut" => params.get("selectedArtboards").is_some(),
-            "type.changeCase" => given.is_none() && has("selectedText"),
-            "graph.setData" | "graph.setType" | "graph.column" | "graph.marker" | "object.mockup.release" => has("id"),
-            "object.mockup.make" => has("photo"),
-            "object.mockup.replaceArtwork" => has("id") || (has("ids") && cmd::mockup::selected_mockup(self).is_some()),
-            _ => false,
-        };
-        if names_its_target {
+        if self.names_its_target(id, params, given.is_some()) {
             return cmd::has_doc(self);
         }
         if selects_first {
