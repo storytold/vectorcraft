@@ -333,7 +333,8 @@ fn the_pictures_of_many_parts_open_with_all_of_them() {
     assert_eq!((size, tile.iter().any(|p| *p != tile[0])), ((256, 192), true));
 
     // The tile centers show red at the start and green at the end.
-    let grids: [(&str, bool, fn(usize) -> Vec<u8>); 2] =
+    type MakeFile = fn(usize) -> Vec<u8>;
+    let grids: [(&str, bool, MakeFile); 2] =
         [("a.heic", cfg!(feature = "heif"), pictures::heif_tiles), ("a.avif", cfg!(feature = "avif"), pictures::avif_tiles)];
     let close = |got: [u8; 4], want: [u8; 4]| got.into_iter().zip(want).all(|(g, w)| g.abs_diff(w) <= 8);
     for (name, _, file) in grids.into_iter().filter(|(_, decodes, _)| *decodes) {

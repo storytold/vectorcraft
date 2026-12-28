@@ -191,6 +191,9 @@ const LONG: (usize, usize) = (50, 51_200);
 const POINTS: (usize, usize) = (480, 1_966_080);
 /// Rows of a picture. The formats number at most 65,535.
 const ROWS: (usize, usize) = (60, 61_440);
+/// Rows of a picture that the document stores as PNG. From 32 MiB of samples on, another writer makes
+/// that PNG in more time and fewer bytes, so all the pictures stay below that.
+const STORED_ROWS: (usize, usize) = (30, 30_720);
 /// Rows of a picture whose format has fewer of them, or whose decoder takes longer for each.
 const FEWER_ROWS: (usize, usize) = (60, 15_360);
 
@@ -267,20 +270,20 @@ static CASES: &[Case] = &[
     open("png: text chunks", "a.png", pictures::png_text_chunks, SMALL, 20),
     pixels("jpeg: rows", "a.jpg", pictures::jpeg_rows, ROWS, 40),
     open("jpeg: comments", "a.jpg", pictures::jpeg_comments, POINTS, 20),
-    open("tiff: rows", "a.tif", pictures::tiff_rows, ROWS, 20),
-    open("bmp: rows", "a.bmp", pictures::bmp_rows, ROWS, 20),
+    open("tiff: rows", "a.tif", pictures::tiff_rows, STORED_ROWS, 20),
+    open("bmp: rows", "a.bmp", pictures::bmp_rows, STORED_ROWS, 20),
     pixels("gif: rows", "a.gif", pictures::gif_rows, ROWS, 40),
     pixels("webp: rows", "a.webp", pictures::webp_rows, FEWER_ROWS, 20),
-    open("tga: rows", "a.tga", pictures::tga_rows, ROWS, 20),
-    open("pcx: rows", "a.pcx", pictures::pcx_rows, ROWS, 20),
-    open("pxr: rows", "a.pxr", pictures::pxr_rows, ROWS, 20),
+    open("tga: rows", "a.tga", pictures::tga_rows, STORED_ROWS, 20),
+    open("pcx: rows", "a.pcx", pictures::pcx_rows, STORED_ROWS, 20),
+    open("pxr: rows", "a.pxr", pictures::pxr_rows, STORED_ROWS, 20),
     open("jpeg xl: rows", "a.jxl", pictures::jxl_rows, FEWER_ROWS, 40),
-    // The files of these are far smaller than their pixels: a tile takes from 100 to 1,000 bytes.
-    open("jpeg 2000: tiles", "a.j2k", pictures::jp2_tiles, (3, 768), 200),
-    open("heif: tiles", "a.heic", pictures::heif_tiles, (4, 256), 3000),
-    open("avif: tiles", "a.avif", pictures::avif_tiles, (4, 256), 3000),
-    // Opening a picture more than 65,535 pixels high also makes a smaller one to draw.
-    open("pcraft: tiles", "a.pcraft", pictures::pcraft_tiles, (3, 192), 40_000),
+    // The files of these are far smaller than their pixels: a tile takes from 100 to 1,000 bytes. The
+    // sizes stay below 32 MiB of samples, as those of `STORED_ROWS` do.
+    open("jpeg 2000: tiles", "a.j2k", pictures::jp2_tiles, (7, 448), 200),
+    open("heif: tiles", "a.heic", pictures::heif_tiles, (3, 192), 3000),
+    open("avif: tiles", "a.avif", pictures::avif_tiles, (3, 192), 3000),
+    open("pcraft: tiles", "a.pcraft", pictures::pcraft_tiles, (7, 112), 40_000),
     // At most 256 faces of a collection are read.
     Case { name: "font: faces", reader: Reader::Font, file: pictures::font_faces, start: 4, most: 256, memory: 20, limit: None },
     run("txt: paragraphs", (PLACE, r#"{"name": "a.txt"}"#), files::plain_text, SMALL, 60).refused(TXT_LIMIT),
