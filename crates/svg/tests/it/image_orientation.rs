@@ -249,6 +249,28 @@ fn a_cmyk_tiff_keeps_its_inks_turned_or_not() {
     }
 }
 
+/// A CMYK BigTIFF keeps its inks and profile when linked or embedded in SVG.
+#[test]
+fn a_cmyk_bigtiff_imports_with_its_inks_and_profile() {
+    use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image, SampleType, encode};
+    use vectorcraft_color::cms::{FOGRA51_CMYK, icc_bytes};
+
+    let icc = icc_bytes(FOGRA51_CMYK).unwrap();
+    let pixels = [10, 20, 30, 40, 50, 60, 70, 80];
+    let img = Image::from_raw(2, 1, ChannelLayout::Cmyk, SampleType::U8, pixels.to_vec()).unwrap().with_icc(Some(icc.to_vec()));
+    let tif = encode(&img, Format::Tiff, &EncodeOptions { tiff_bigtiff: true, ..Default::default() }).unwrap();
+    let dir = folder("cmyk-bigtiff");
+    std::fs::write(dir.join("scan.tif"), &tif).unwrap();
+    let data = format!("data:;base64,{}", base64_encode(&tif));
+    for (href, linked) in [("scan.tif", true), (data.as_str(), false)] {
+        let (d, im) = import_one(&format!(r#"<image href="{href}" width="20" height="10"/>"#), Some(&dir));
+        let blob = &d.images[&im.key];
+        assert_eq!(im.link.is_some(), linked);
+        assert_eq!(blob.cmyk().map(|inks| inks.data).as_deref(), Some(pixels.as_slice()), "linked={linked}");
+        assert_eq!(blob.icc_of_cmyk_image().as_deref(), Some(icc.as_ref()), "linked={linked}");
+    }
+}
+
 /// A gray TIFF with an alpha channel, which the image decoder can't read, imports as Open and
 /// Place read it, with its transparency: upright, and turned by Orientation 6.
 #[test]
@@ -287,6 +309,46 @@ fn a_cmyk_tiff_with_alpha_converts_through_its_profile() {
         let px = image::load_from_memory(&d.images[&im.key].bytes).unwrap().to_rgba8();
         assert_eq!(px.get_pixel(0, 0).0, [r, g, b, 128], "{what}");
     }
+}
+
+/// An image that is a TIFF with an extra channel besides its alpha comes in with a warning that the
+/// channel isn't shown, one with alpha alone without it.
+#[test]
+fn a_tiff_with_a_channel_that_is_not_shown_adds_a_warning() {
+    let warned = |extra: &[u16]| {
+        let channels = vec![vec![100; 4]; 3 + extra.len()];
+        let tiff = vectorcraft_testkit::tiff::Tiff { width: 2, height: 2, photometric: 2, bits: 8, extra, channels: &channels, ..Default::default() };
+        let href = format!("data:image/tiff;base64,{}", base64_encode(&vectorcraft_testkit::tiff::tiff(&tiff)));
+        let (d, w) = import_with(&svg(&format!(r#"<image href="{href}" width="20" height="20"/>"#)), &ImportOptions::default()).unwrap();
+        assert_eq!(images(&d).len(), 1, "{extra:?}");
+        w.iter().any(|w| w == "extra channels of TIFF images aren't shown")
+    };
+    assert!(warned(&[0]), "a channel that isn't alpha");
+    assert!(warned(&[2, 0]), "one after the alpha");
+    assert!(!warned(&[2]), "alpha alone");
+}
+
+/// A linked TIFF with an extra channel warns only when the image is drawn.
+#[test]
+fn a_linked_tiff_with_an_extra_channel_warns_when_drawn() {
+    let channels = [vec![100; 4], vec![100; 4], vec![100; 4], vec![100; 4]];
+    let tiff =
+        vectorcraft_testkit::tiff::Tiff { width: 2, height: 2, photometric: 2, bits: 8, extra: &[0], channels: &channels, ..Default::default() };
+    let dir = folder("extra-channel");
+    std::fs::write(dir.join("scan.tif"), vectorcraft_testkit::tiff::tiff(&tiff)).unwrap();
+    let read = |path: &str| std::fs::read(path).ok().map(|b| (b, LinkInfo::new(path)));
+    let f = dir.to_string_lossy();
+    let opts = ImportOptions { folder: Some(&f), file: None, read: Some(&read) };
+    let image = r#"<image href="scan.tif" width="20" height="20"/>"#;
+    let warning = "extra channels of TIFF images aren't shown";
+
+    let (d, w) = import_with(&svg(image), &opts).unwrap();
+    assert_eq!(images(&d).len(), 1);
+    assert!(w.iter().any(|w| w == warning), "{w:?}");
+
+    let (d, w) = import_with(&svg(&format!("<defs>{image}</defs>")), &opts).unwrap();
+    assert!(images(&d).is_empty());
+    assert!(!w.iter().any(|w| w == warning), "{w:?}");
 }
 
 /// A turned TIFF whose header claims more strips than the decoder can count (2^31 + 1 rows a
