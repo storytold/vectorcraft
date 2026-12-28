@@ -25545,6 +25545,119 @@ fn a_pathfinder_effect_is_written_on_its_side_of_the_paint() {
     assert!(paths.iter().any(|(_, color)| color.to_rgb() == green.to_rgb()), "{paths:?}");
 }
 
+/// Hard Mix and Soft Mix are written as their drawn look when the file holds a fill in another color
+/// model, in which they would mix to another color. An effect that mixes nothing stays live.
+#[test]
+fn a_mix_of_fills_that_the_file_holds_in_another_color_model_is_written_as_it_draws() {
+    use vectorcraft_doc::ColorMode::{Cmyk, Rgb};
+    let rgb = Color::rgb(1.0, 0.0, 0.0);
+    let cmyk = Color::cmyk(0.0, 1.0, 1.0, 0.0);
+    let lab = Color::Lab { l: 50.0, a: 40.0, b: 20.0 };
+    // The document's mode, the back fill, whether that names a global swatch, and whether a mix stays live.
+    let cases = [
+        (Cmyk, rgb, false, false),
+        (Cmyk, rgb, true, false),
+        (Cmyk, lab, false, false),
+        (Cmyk, lab, true, true),
+        (Cmyk, cmyk, false, true),
+        (Rgb, rgb, false, true),
+        (Rgb, lab, false, false),
+        (Rgb, lab, true, true),
+    ];
+    // The color where the two squares overlap.
+    let overlap = |nodes: &[Arc<Node>]| {
+        let mut paths = vec![];
+        filled_paths(nodes, &mut paths);
+        let both = Rect::new(30.0, 20.0, 50.0, 50.0);
+        let near = |b: &Rect| (b.x0 - both.x0).abs() + (b.y0 - both.y0).abs() + (b.x1 - both.x1).abs() + (b.y1 - both.y1).abs() < 0.1;
+        paths.iter().find(|(b, _)| near(b)).unwrap_or_else(|| panic!("no overlap in {paths:?}")).1.to_cmyk()
+    };
+    for (mode, back, linked, mix_stays) in cases {
+        for (id, stays) in [("pathfinder.hardMix", mix_stays), ("pathfinder.softMix", mix_stays), ("pathfinder.divide", true)] {
+            let mut made = None;
+            let (n, _, p) = read_one(|doc| {
+                doc.color_mode = mode;
+                let mut behind = square(doc, Rect::new(10.0, 10.0, 50.0, 50.0), back);
+                if linked {
+                    doc.swatches.push(Swatch { name: "Moss".into(), paint: solid(back), global: true, spot: false });
+                    behind.appearance.set_fill(Paint::Solid { color: back, swatch: Some("Moss".into()), tint: 1.0 });
+                }
+                let members = vec![behind, square(doc, Rect::new(30.0, 20.0, 70.0, 60.0), cmyk)];
+                let mut g = group(doc, members, false);
+                g.appearance = Appearance { effects: vec![fx(id, serde_json::json!({}))], ..Appearance::default() }.into();
+                made.insert(g).clone()
+            });
+            let what = format!("{id}, {back:?} in {mode:?}, linked: {linked}");
+            assert_eq!(p.contains("(Adobe Pathfinder)"), stays, "{what}: {p}");
+            assert_eq!(n.appearance.effects.len(), usize::from(stays), "{what}: {:?}", n.appearance.effects);
+            if !stays {
+                let (want, got) = (overlap(&pieces_of(&made.unwrap())), overlap(&[n]));
+                assert!(want.iter().zip(got).all(|(w, g)| (w - g).abs() < 1e-3), "{what}: {got:?}, want {want:?}");
+            }
+        }
+    }
+}
+
+/// A Pathfinder effect listed after a drop shadow stays live. It is written and read back ahead of the
+/// shadow, with several in their order, hidden ones too, and the group still draws the same.
+#[test]
+fn a_pathfinder_effect_after_a_drop_shadow_stays_live() {
+    const SHADOW: &str = "stylize.dropShadow";
+    // The effects of the group, and those read back.
+    let cases: [(&[&str], &[&str]); _] = [
+        (&[SHADOW, "pathfinder.add"], &["pathfinder.add", SHADOW]),
+        (&[SHADOW, "pathfinder.intersect"], &["pathfinder.intersect", SHADOW]),
+        (&[SHADOW, "pathfinder.exclude"], &["pathfinder.exclude", SHADOW]),
+        (&[SHADOW, "pathfinder.subtract"], &["pathfinder.subtract", SHADOW]),
+        (&[SHADOW, "pathfinder.minusBack"], &["pathfinder.minusBack", SHADOW]),
+        (&[SHADOW, "pathfinder.crop"], &["pathfinder.crop", SHADOW]),
+        (&["pathfinder.divide", SHADOW, "pathfinder.trim", "pathfinder.add"], &["pathfinder.divide", "pathfinder.trim", "pathfinder.add", SHADOW]),
+        (&[SHADOW, "pathfinder.divide"], &["pathfinder.divide", SHADOW]),
+    ];
+    for (effects, read) in cases {
+        for visible in [true, false] {
+            let what = format!("{effects:?}, shown: {visible}");
+            let made = |id: &&str| vectorcraft_doc::Effect { visible: visible || *id == SHADOW, ..fx(id, serde_json::json!({})) };
+            let own = Appearance { effects: effects.iter().map(made).collect(), ..Appearance::default() };
+            let mut group = None;
+            let (n, warnings, _) = read_one(|doc| group.insert(squares_with(doc, 0.0, own.effects.clone())).clone());
+            if visible {
+                same_pieces(&what, &pieces_of(&group.unwrap()), &pieces_of(&n));
+            }
+            assert!(!warnings.iter().any(|w| w == writer::EFFECTS), "{what}: {warnings:?}");
+            let got: Vec<_> = n.appearance.effects.iter().map(|e| (e.id.as_str(), e.visible)).collect();
+            let want: Vec<_> = read.iter().map(|id| (*id, visible || *id == SHADOW)).collect();
+            assert_eq!(got, want, "{what}");
+            assert!(writer::same_appearance(&n.appearance, &own), "{what}: {:?}", n.appearance);
+            assert_eq!(n.children().map(Vec::len), Some(2), "{what}");
+        }
+    }
+    // One that applies after the paint goes ahead of the shadow too, with a Divide after it.
+    let crop = fx("pathfinder.crop", serde_json::json!({"afterPaint": true}));
+    let effects = vec![drop_shadow(), crop, fx("pathfinder.divide", serde_json::json!({}))];
+    let mut group = None;
+    let (n, warnings, _) = read_one(|doc| group.insert(squares_with(doc, 0.0, effects)).clone());
+    assert!(!warnings.iter().any(|w| w == writer::EFFECTS), "{warnings:?}");
+    let got: Vec<_> = n.appearance.effects.iter().map(|e| (e.id.as_str(), e.is_after_paint())).collect();
+    assert_eq!(got, [("pathfinder.crop", true), ("pathfinder.divide", false), (SHADOW, false)]);
+    let group = group.unwrap();
+    same_pieces("Crop after the paint, then Divide", &pieces_of(&group), &pieces_of(&n));
+    // Pathfinder effects run before the others wherever they are listed.
+    let round = || fx("stylize.roundCorners", serde_json::json!({"radius": 5.0}));
+    for other in [drop_shadow(), round()] {
+        let drawn = |effects: [vectorcraft_doc::Effect; 2]| {
+            let mut g = group.clone();
+            g.appearance = Appearance { effects: effects.into(), ..Appearance::default() }.into();
+            serde_json::to_value(vectorcraft_effects::evaluate_container(None, &g).unwrap()).unwrap()
+        };
+        let add = fx("pathfinder.add", serde_json::json!({}));
+        assert_eq!(drawn([other.clone(), add.clone()]), drawn([add, other.clone()]), "{}", other.id);
+    }
+    // The order of two Pathfinder effects counts.
+    let of = |ids: [&str; 3]| Appearance { effects: ids.map(|id| fx(id, serde_json::json!({}))).into(), ..Appearance::default() };
+    assert!(!writer::same_appearance(&of([SHADOW, "pathfinder.divide", "pathfinder.add"]), &of([SHADOW, "pathfinder.add", "pathfinder.divide"])));
+}
+
 /// The pieces that the Pathfinder effects of group `g` leave.
 fn pieces_of(g: &Node) -> Vec<Arc<Node>> {
     vectorcraft_effects::pathfinder_children(None, g, None).unwrap()

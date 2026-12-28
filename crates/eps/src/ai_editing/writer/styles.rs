@@ -644,6 +644,16 @@ pub(super) fn bakes_members(n: &Node) -> bool {
     vectorcraft_effects::needs_bake(&own)
 }
 
+/// Is `item` a fill with a solid color that `doc`'s editing data holds in another color model: an RGB or
+/// Lab color in a CMYK document ([`ai_ops::linked_in_mode`]), or a Lab color that names no spot or global
+/// swatch in an RGB one, which is written as RGB?
+fn changes_model(doc: &Document, item: &AppearanceItem) -> bool {
+    let AppearanceItem::Fill(FillLayer { paint: Paint::Solid { color, swatch, tint }, .. }) = item else { return false };
+    let link = swatch.as_deref().map(|name| (name, *tint));
+    let unlinked_lab = matches!(color, Color::Lab { .. }) && !link.is_some_and(|(name, _)| ai_ops::full_color(doc, name).is_some());
+    unlinked_lab || std::mem::discriminant(color) != std::mem::discriminant(&ai_ops::linked_in_mode(doc, *color, link))
+}
+
 /// Would the first shown Pathfinder effect of group `n` take other paint from the group's `members` as
 /// they are written than it takes from them here ([`vectorcraft_effects::pathfinder_children`]), or draw
 /// here and not there, where they have more paths than it takes in
@@ -654,9 +664,10 @@ pub(super) fn bakes_members(n: &Node) -> bool {
 /// Exclude and Minus Back that of the front member: of the front path in it when it is a group. The
 /// other members give only their outlines, which stay the same. Every other effect takes the paint of
 /// each path, and Hard Mix and Soft Mix leave out the opacity and blending mode of a fill but take
-/// the object's, which hold a single fill's in the data. Any other later effect takes what the first one
-/// leaves.
-fn pathfinder_changes(n: &Node, members: &[Arc<Node>]) -> bool {
+/// the object's, which hold a single fill's in the data. The two mix in the color model of the fills, so a
+/// fill that `doc`'s data holds in another model changes the mix ([`changes_model`]). Any other later
+/// effect takes what the first one leaves.
+fn pathfinder_changes(doc: &Document, n: &Node, members: &[Arc<Node>]) -> bool {
     /// The shown paths and compound paths in `m`, bottom first, each with whether it clips a group
     /// (`clips`: `m` does).
     fn leaves<'a>(m: &'a Node, clips: bool, out: &mut Vec<(&'a Node, bool)>) {
@@ -702,7 +713,7 @@ fn pathfinder_changes(n: &Node, members: &[Arc<Node>]) -> bool {
     }
     // After another effect too, which gives its results the members' fills with their transparency.
     let mixes = n.appearance.effects.iter().any(|e| e.visible && matches!(e.id.as_str(), "pathfinder.hardMix" | "pathfinder.softMix"));
-    if mixes && paths.iter().any(|(p, _)| super::visible_items(p).iter().any(|i| super::translucent(i))) {
+    if mixes && paths.iter().any(|(p, _)| super::visible_items(p).iter().any(|i| super::translucent(i) || changes_model(doc, i))) {
         return true;
     }
     // After the group's paint, Subtract and Minus Back leave each path its own.
@@ -1933,19 +1944,12 @@ impl Writer<'_> {
 
     /// The text of a style of appearance `ap` and transparency `xy` (after its name): the chain
     /// of its stack (the fills and strokes that paint, the top one first, the contents among them
-    /// where the appearance puts them), its effects and its blend filter. The Pathfinder effects that
-    /// apply to the members come before the stack, and the other effects after it. Its fills and strokes
-    /// paint on `on` ([`Self::fill_filter`], [`Self::stroke_filter`]). `None` when a fill, stroke or
-    /// effect isn't one written here.
+    /// where the appearance puts them), its effects ([`chain_order`]) and its blend filter. Its fills and
+    /// strokes paint on `on` ([`Self::fill_filter`], [`Self::stroke_filter`]). `None` when a fill, stroke
+    /// or effect isn't one written here, or the effects have no order in the file.
     pub(super) fn style_text(&mut self, ap: &Appearance, xy: Xy, on: PaintOn<'_>) -> Option<String> {
         let mut s = String::from("/ActiveStyle :\n/CompoundFilter :\n(Chain Style Filter) 0 0 /Filter ,\n1 /Visible ,\n");
-        let on_members = |e: &Effect| vectorcraft_effects::is_pathfinder(&e.id) && !vectorcraft_effects::applies_after_paint(e);
-        let first = ap.effects.iter().take_while(|e| on_members(e)).count();
-        let (before, after) = ap.effects.split_at(first);
-        // An operation that takes the members can't come after one that takes the paint.
-        if after.iter().any(|e| vectorcraft_effects::after_paint_matters(&e.id) && on_members(e)) {
-            return None;
-        }
+        let (before, after) = chain_order(&ap.effects)?;
         let painting: Vec<(usize, &AppearanceItem)> = ap.items.iter().enumerate().filter(|(_, i)| !i.paint().is_none()).collect();
         // Crop after the stack would drop the group's own paint in the file.
         if !painting.is_empty() && after.iter().any(|e| e.visible && e.id == "pathfinder.crop" && vectorcraft_effects::applies_after_paint(e)) {
@@ -2459,7 +2463,7 @@ impl Writer<'_> {
             // [`pathfinder_changes`] doesn't weigh the paths of an instance's art.
             let instances = || members.iter().any(|c| holds(c, is_instance));
             let pathfinder = orig.appearance.effects.iter().any(|e| e.visible && vectorcraft_effects::is_pathfinder(&e.id));
-            if cuts_members(orig) || !members.iter().all(keeps) || pathfinder_changes(orig, members) || (pathfinder && instances()) {
+            if cuts_members(orig) || !members.iter().all(keeps) || pathfinder_changes(self.doc, orig, members) || (pathfinder && instances()) {
                 return None;
             }
         }
@@ -5582,12 +5586,29 @@ fn appearance_in_path_coords(ap: &Appearance, closed: Option<bool>) -> Cow<'_, A
     Cow::Owned(out)
 }
 
+/// The effects of an object in the order its chain lists them: the ones before the stack of its fills
+/// and strokes, and the ones after it. The Pathfinder effects come first, in their order, ahead of a
+/// shadow or other effect listed before them: they run first wherever they are listed, so the art draws
+/// the same, and the reader takes them only there. Those up to the first that applies after the paint
+/// ([`vectorcraft_effects::applies_after_paint`]) come before the stack. `None` when a later one would draw
+/// something else after the paint than on the members, as the two have no order in the file.
+fn chain_order(effects: &[Effect]) -> Option<(Vec<&Effect>, Vec<&Effect>)> {
+    let (mut before, others): (Vec<&Effect>, Vec<&Effect>) = effects.iter().partition(|e| vectorcraft_effects::is_pathfinder(&e.id));
+    let on_members = before.iter().take_while(|e| !vectorcraft_effects::applies_after_paint(e)).count();
+    let mut after = before.split_off(on_members);
+    if after.iter().any(|e| vectorcraft_effects::after_paint_matters(&e.id) && !vectorcraft_effects::applies_after_paint(e)) {
+        return None;
+    }
+    after.extend(others);
+    Some((before, after))
+}
+
 /// Do appearances `a` and `b` draw the same, as the reader reads one written from the other: the
-/// fills and strokes that paint, within the written numbers' precision, and the effects with
-/// their settings filled in from their defaults (blending modes in any case, colors as colors). A
-/// width profile that a stroke's brush doesn't follow doesn't draw, and the reader gives it none. One as
-/// wide as the stroke all along is read only with a brush whose width follows the pen
-/// ([`Writer::brush_filter`]), so it isn't compared.
+/// fills and strokes that paint, within the written numbers' precision, and the effects in the order
+/// they are written ([`chain_order`]) with their settings filled in from their defaults (blending modes
+/// in any case, colors as colors). A width profile that a stroke's brush doesn't follow doesn't draw,
+/// and the reader gives it none. One as wide as the stroke all along is read only with a brush whose
+/// width follows the pen ([`Writer::brush_filter`]), so it isn't compared.
 pub(in crate::ai_editing) fn same_appearance(a: &Appearance, b: &Appearance) -> bool {
     let norm = |ap: &Appearance| -> Value {
         let mut ap = ap.clone();
@@ -5612,6 +5633,9 @@ pub(in crate::ai_editing) fn same_appearance(a: &Appearance, b: &Appearance) -> 
             {
                 d.pattern = pattern;
             }
+        }
+        if let Some((before, after)) = chain_order(&ap.effects) {
+            ap.effects = before.into_iter().chain(after).cloned().collect();
         }
         for e in ap.effects.iter_mut().chain(ap.items.iter_mut().flat_map(|i| i.effects_mut().iter_mut())) {
             e.params = normalized_params(e);

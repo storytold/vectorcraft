@@ -1966,6 +1966,22 @@ fn a_clipping_layers_pathfinder_result_is_measured_by_the_clip_and_the_art_it_dr
     }
 }
 
+/// Subtract and Minus Back that apply after the paint leave the members of a clipping layer as they are,
+/// so the layer still clips them. Without `afterPaint` the result draws past the clipping path.
+#[test]
+fn a_clipping_layer_still_clips_under_a_pathfinder_effect_that_leaves_its_members() {
+    for id in ["pathfinder.subtract", "pathfinder.minusBack"] {
+        let mut d = clipping_layer_with(id);
+        Arc::make_mut(&mut d.layers[0]).appearance.effects[0].params = serde_json::json!({"afterPaint": true});
+        let image = Renderer::new().render(&d, 600, 100, Affine::IDENTITY, &RenderOptions::default());
+        assert_eq!(drawn_columns(&image), Some((0.0, 50.0)), "{id}: only the part inside the clipping path draws");
+        let far = Renderer::new().art_bounds_on(&d, Rect::new(450.0, 0.0, 650.0, 100.0));
+        assert_eq!(far, None, "{id}: the clipped rectangle has no art bounds");
+    }
+    let image = Renderer::new().render(&clipping_layer_with("pathfinder.divide"), 600, 100, Affine::IDENTITY, &RenderOptions::default());
+    assert_eq!(drawn_columns(&image).map(|(_, end)| end), Some(600.0), "Divide replaces the members, which then draw unclipped");
+}
+
 #[test]
 fn artboard_bounds_test_a_pathfinder_layers_clip_and_result_contours_separately() {
     for (id, ..) in crate::effects::PATHFINDER_EFFECTS {

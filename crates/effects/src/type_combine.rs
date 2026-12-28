@@ -62,7 +62,7 @@ fn combined_shapes(n: &Node, t: &TextObject, layout: &TextLayout, db: &FontDb) -
     let glyphs = layout.glyphs.iter().chain(&layout.ruby).map(|g| (g.run, &g.outline));
     let similarity = is_similarity(t.xf);
     let effects: Vec<Effect> = n.appearance.effects.iter().filter(|e| !e.goes_on_art()).cloned().collect();
-    let trap_only = effects.iter().all(|e| e.id == crate::trap::TRAP);
+    let trap_only = effects.iter().filter(|e| !e.leaves_members()).all(|e| e.id == crate::trap::TRAP);
     // Outline can use a character stroke's paint for a new hairline edge in the document.
     let edges = effects.iter().any(|e| e.visible && e.id == "pathfinder.outline");
     let looks = t.runs.iter().map(|run| placed_look(n, &run.style, layout, t.xf, similarity, edges));

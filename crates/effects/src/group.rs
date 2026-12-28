@@ -204,12 +204,14 @@ impl PathfinderEffectOptions {
 /// Does `n` (a group or layer) carry a visible Pathfinder effect, or is it a compound shape? Those
 /// of a clip group itself do not count: no Pathfinder operation runs over its clipping path and the
 /// art it clips. Nor do those of one object's flat pieces, which wait for the faces its 3D effect
-/// builds ([`Node::awaits_faces`]).
+/// builds ([`Node::awaits_faces`]). A clipping layer keeps clipping under an effect that leaves its
+/// members as they are ([`Effect::leaves_members`]), so that one does not count there.
 pub fn has_pathfinder(n: &Node) -> bool {
+    let runs = |e: &Effect| e.visible && is_pathfinder(&e.id) && !(n.clips() && e.leaves_members());
     n.is_compound_shape()
         || (matches!(n.kind, NodeKind::Group { clip: false, .. } | NodeKind::Layer { .. })
             && !n.awaits_faces()
-            && n.appearance.effects.iter().any(|e| e.visible && is_pathfinder(&e.id)))
+            && n.appearance.effects.iter().any(runs))
 }
 
 /// Is `n` a compound shape, or a group or layer with a Pathfinder effect, shown or hidden? The copies
@@ -2436,11 +2438,13 @@ fn front_shapes_at(leaves: &[Node]) -> usize {
 }
 
 /// The filled shapes of the object in front of `leaves`, each with its own paint and its path as `tidy`
-/// makes it: what Crop leaves when it applies after the paint ([`applies_after_paint`]). Empty when the
-/// object has no fill.
-fn filled_front_object(leaves: &[Node], tidy: impl Fn(PathData) -> PathData) -> Vec<Arc<Node>> {
+/// makes it: what Crop leaves when it applies after the paint ([`applies_after_paint`]). `style_of`
+/// gives the paint of a compound shape's area, which has none of its own. Empty when the object has
+/// no fill.
+fn filled_front_object(leaves: &[Node], style_of: impl Fn(&Node) -> Option<Node>, tidy: impl Fn(PathData) -> PathData) -> Vec<Arc<Node>> {
     let stroke = |l: &Node| l.extras().shape_source.is_some_and(|s| s.stroke);
-    let shapes = leaves.iter().skip(front_shapes_at(leaves)).filter(|l| has_visible_fill(l) && !stroke(l));
+    let filled = |l: &Node| style_of(l).map_or_else(|| has_visible_fill(l), |style| has_visible_fill(&style));
+    let shapes = leaves.iter().skip(front_shapes_at(leaves)).filter(|l| filled(l) && !stroke(l));
     let kept = shapes.filter_map(|l| {
         let (path, path_rule) = geometry(l)?;
         let mut shape = styled(l, tidy(path), false);
@@ -2518,6 +2522,16 @@ fn put_crop_object_last(all: &mut Vec<Vec<Node>>, orders: &[Vec<usize>]) {
         lv.retain(|_| at.next().is_none_or(|i| !front.contains(&i)));
     }
     all.push(cropping);
+}
+
+/// Remove the strokes of the members' shapes `all` ([`remove_strokes`]). Member `front`, the one Crop
+/// crops to, keeps those that make its cropping shape ([`front_strokes`]).
+fn remove_member_strokes(all: &mut [Vec<Node>], front: Option<usize>) {
+    for (i, lv) in all.iter_mut().enumerate() {
+        let cropping = if front == Some(i) { front_strokes(lv) } else { vec![] };
+        remove_strokes(lv);
+        lv.extend(cropping);
+    }
 }
 
 /// Make the shapes of the object in front of `leaves` one shape, so that Crop takes the whole object
@@ -3106,16 +3120,12 @@ fn pathfinder_pieces(
         // Crop crops to the front object of the member in front, also when that draws only strokes.
         let front = if op == PathfinderOp::Crop { all.iter().rposition(|lv| !lv.is_empty()) } else { None };
         if removes_strokes(op) {
-            for (i, lv) in all.iter_mut().enumerate() {
-                let cropping = if front == Some(i) { front_strokes(lv) } else { vec![] };
-                remove_strokes(lv);
-                lv.extend(cropping);
-            }
+            remove_member_strokes(&mut all, front);
         }
         // Remove Redundant Points: each result loses the anchors that don't change its shape.
         let tidy = |path: PathData| if options.remove_redundant_points { po::remove_redundant_points(&path, options.precision) } else { path };
         if after_paint && front_is_object {
-            let kept = front.and_then(|i| all.get(i)).map(|lv| filled_front_object(lv, tidy)).unwrap_or_default();
+            let kept = front.and_then(|i| all.get(i)).map(|lv| filled_front_object(lv, style_of, tidy)).unwrap_or_default();
             if !kept.is_empty() {
                 stack = kept;
                 continue;
