@@ -28274,12 +28274,14 @@ fn a_pattern_with_a_tile_height_the_file_rounds_keeps_its_place() {
     }
 }
 
-/// An object linked to a graphic style with a gradient or pattern fill keeps its look; its link is
-/// left out with a warning, and the style is written.
+/// A plain path with a fitted style gradient keeps its link and its look. A style whose pattern
+/// definition is not ready when the path is written still keeps its look and warns about its link.
 #[test]
 fn an_object_linked_to_a_graphic_style_with_a_gradient_or_a_pattern_keeps_its_look() {
     let graded = Paint::Gradient(Box::new(fitted_gradient(GradientKind::Linear, 30.0)));
-    for paint in [graded, Paint::Pattern { pattern: "Dots".into(), xf: Affine::translate((3.0, 4.0)) }] {
+    let radial = Paint::Gradient(Box::new(fitted_gradient(GradientKind::Radial, 90.0)));
+    for paint in [graded, radial, Paint::Pattern { pattern: "Dots".into(), xf: Affine::translate((3.0, 4.0)) }] {
+        let keeps_link = matches!(paint, Paint::Gradient(_));
         let mut doc = Document::new(200.0, 100.0);
         let grid = dot_pattern(&mut doc, "Dots");
         doc.patterns.push(grid);
@@ -28291,12 +28293,12 @@ fn an_object_linked_to_a_graphic_style_with_a_gradient_or_a_pattern_keeps_its_lo
         n.extras_mut().graphic_style = Some(9);
         put(&mut doc, n);
         let out = export_ai_editing(&doc, &opts()).unwrap();
-        assert!(out.warnings.iter().any(|w| w == writer::STYLE_LINKS), "{:?}", out.warnings);
+        assert_eq!(out.warnings.iter().any(|w| w == writer::STYLE_LINKS), !keeps_link, "{:?}", out.warnings);
         assert!(!out.warnings.iter().any(|w| w == writer::PANEL_STYLES), "{:?}", out.warnings);
         let back = read_back(&doc);
         assert_eq!(style_looks(&back), style_looks(&doc));
         assert_eq!(art_looks(&back), art_looks(&doc));
-        assert_eq!(back.layers[0].children().unwrap()[0].extras().graphic_style, None);
+        assert_eq!(linked_style(&back, &back.layers[0].children().unwrap()[0]), keeps_link.then_some("Filled"));
     }
 }
 

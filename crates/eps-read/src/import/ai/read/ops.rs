@@ -2267,7 +2267,7 @@ fn item_shows(item: &AppearanceItem) -> bool {
 /// hundredth of a point and a ten-thousandth of the longer gradient's length)? Radial ones may give the
 /// same ellipse by different points of it. Linear ones must also run the same way, to a few degrees,
 /// however short they are: past its ends, a ramp paints everything on either side of it.
-fn same_place(a: &vectorcraft_color::gradient::GradientPaint, b: &vectorcraft_color::gradient::GradientPaint) -> bool {
+pub(super) fn same_place(a: &vectorcraft_color::gradient::GradientPaint, b: &vectorcraft_color::gradient::GradientPaint) -> bool {
     let radial = a.gradient.kind != vectorcraft_color::gradient::GradientKind::Linear;
     let (Some(a), Some(b)) = (a.geom, b.geom) else { return a.geom.is_none() && b.geom.is_none() && a.angle == b.angle };
     let within = 1e-2 + 1e-4 * a.length().max(b.length());

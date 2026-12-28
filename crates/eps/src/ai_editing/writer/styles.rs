@@ -2645,6 +2645,23 @@ impl Writer<'_> {
         let id = orig.extras().graphic_style?;
         let doc = self.doc;
         let g = doc.graphic_style_by_id(id).filter(|_| self.styles.panel.contains_key(&id) || self.styles.held.contains_key(&id))?;
+        // A fitted fill can be recovered from a plain path's placed gradient. The other shapes
+        // and paint stacks may draw that gradient on a different outline.
+        if has_fill(g, |p| matches!(p, Paint::Gradient(_)))
+            && (!matches!(orig.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
+                || g.appearance.items.iter().filter(|i| !i.paint().is_none()).count() != 1
+                || g.appearance.items.iter().any(|i| !i.effects().is_empty())
+                || !g.appearance.effects.is_empty())
+        {
+            return None;
+        }
+        if g.appearance
+            .items
+            .iter()
+            .any(|i| matches!(i, AppearanceItem::Stroke(stroke) if matches!(stroke.paint, Paint::Gradient(_) | Paint::Pattern { .. })))
+        {
+            return None;
+        }
         if !g.transparency_matches(orig) || !g.appearance_on(orig).approx_eq(&orig.appearance) || filled_even_odd(orig) {
             return None;
         }
@@ -5472,11 +5489,10 @@ fn has_fill(g: &GraphicStyle, is: impl Fn(&Paint) -> bool) -> bool {
     g.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Fill(f) if is(&f.paint)))
 }
 
-/// Can an object be written with graphic style `g` when the panel has it? The reader reads no pattern
-/// on an object's style, and an object's gradient has a placement, which the style's doesn't: it links
-/// no object to a style with either.
+/// Can an object be written with graphic style `g` when the panel has it? A pattern style waits until
+/// after the object's look and the swatches are written, so the object has no name for it yet.
 fn objects_name(g: &GraphicStyle) -> bool {
-    g.id != 0 && !has_fill(g, |p| matches!(p, Paint::Gradient(_) | Paint::Pattern { .. }))
+    g.id != 0 && !g.appearance.items.iter().any(|i| matches!(i.paint(), Paint::Pattern { .. }))
 }
 
 /// Does the reader read `name` in a style list?
