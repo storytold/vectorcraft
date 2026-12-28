@@ -200,6 +200,33 @@ fn reselecting_the_same_preset_keeps_edits_after_a_rename() {
     assert_eq!(selected(&app, "flattenerPresets"), Some(json!("Renamed")));
 }
 
+/// A refused batch takes back its selection and its option, and the next frame changes no preset.
+#[test]
+fn a_refused_batch_takes_back_a_selection_and_an_option() {
+    let mut app = app();
+    app.run("flattener.presets.save", json!({"name": "A", "balance": 70})).unwrap();
+    app.run("flattener.presets.save", json!({"name": "B", "balance": 60})).unwrap();
+    let saved = app.session.prefs.flattener_presets.clone();
+    flattener_presets::open(&mut app, Some("A")).unwrap();
+    let batch = [("balance", json!(20)), ("selected", json!("B")), ("balance", json!(10)), ("noSuchField", json!(1))];
+    crate::dialogs::batch::refused_in::<PresetManager>(&app, &batch);
+    let ctx = app.ui_ctx.clone().expect("a window");
+    pump(&mut app, &ctx);
+    assert_eq!(selected(&app, flattener_presets::KEY), Some(json!("A")));
+    assert_eq!(app.session.prefs.flattener_presets, saved);
+}
+
+/// The preset editors open nothing for a new preset that starts from a preset that does not exist.
+#[test]
+fn the_preset_editors_refuse_an_unknown_base() {
+    let mut app = app();
+    for command in ["ui.printPresetDialog", "ui.pdfPresetDialog"] {
+        let refusal = app.run(command, json!({"preset": "Missing"})).unwrap_err();
+        assert!(refusal.contains("Missing"), "{command}: {refusal}");
+        assert_eq!(app.dialogs().expect("a window").with(|h| h.open_dialogs().len()), 0, "{command}");
+    }
+}
+
 /// The dialogs beside the managers refuse a name of the wrong type too, and open nothing.
 #[test]
 fn dialogs_refuse_a_name_that_is_not_a_string() {
@@ -219,6 +246,7 @@ fn dialogs_refuse_a_name_that_is_not_a_string() {
     }
 }
 
+/// New Color Group refuses `swatches` that is not an array of names, and opens nothing.
 #[test]
 fn a_new_color_group_requires_an_array_of_swatch_names() {
     let mut app = app();

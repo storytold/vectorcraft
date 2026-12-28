@@ -1946,7 +1946,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "ui.flattenerPresetsDialog",
         "Transparency Flattener Presets…",
         "",
-        "{selected?: preset name (default the first built-in preset)} open the presets manager (dialog `flattenerPresets`, fields `selected`, where a name that no preset has is an error, here and in the field, then the selected preset's `name` and option keys: setting them on a saved preset saves it, a new `name` renames it; built-in presets don't change). New, Delete, Import… and Export… run flattener.presets.save / delete / import / export",
+        "{selected?: preset name, or high|medium|low (default high)} open the presets manager (dialog `flattenerPresets`, fields `selected`, where a name that no preset has is an error, here and in the field, then the selected preset's `name` and option keys: setting them on a saved preset saves it, a new `name` renames it; built-in presets don't change). New, Delete, Import… and Export… run flattener.presets.save / delete / import / export",
     ),
     (
         "ui.tracingPresetsDialog",
@@ -2246,7 +2246,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "ui.pdfPresetsDialog",
         "PDF Presets…",
         "",
-        "{selected?: preset name (default the app's default preset)} open Edit → PDF Presets (dialog `pdfPresets`, field `selected`; a name that no preset has is an error, here and in the field): the built-in presets (read-only) and the saved ones, with the selected one's description and settings. New… and Edit… open the preset editor (ui.pdfPresetDialog); Delete, Import… and Export… run pdf.preset.delete / import / export",
+        "{selected?: preset name, or default (left out: the app's default preset)} open Edit → PDF Presets (dialog `pdfPresets`, field `selected`; a name that no preset has is an error, here and in the field): the built-in presets (read-only) and the saved ones, with the selected one's description and settings. New… and Edit… open the preset editor (ui.pdfPresetDialog); Delete, Import… and Export… run pdf.preset.delete / import / export",
     ),
     (
         "ui.pdfPresetDialog",
@@ -2622,7 +2622,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "ui.printPresetsDialog",
         "Print Presets…",
         "",
-        "{selected?: preset name (default [Default])} open Edit → Print Presets (dialog `printPresets`, field `selected`; a name that no preset has is an error, here and in the field): [Default] (protected) and the saved presets, with how the selected one differs from [Default]. New… and Edit… open the preset editor (ui.printPresetDialog); Delete, Import… and Export… run print.presets.delete / import / export",
+        "{selected?: preset name, or default (left out: [Default])} open Edit → Print Presets (dialog `printPresets`, field `selected`; a name that no preset has is an error, here and in the field): [Default] (protected) and the saved presets, with how the selected one differs from [Default]. New… and Edit… open the preset editor (ui.printPresetDialog); Delete, Import… and Export… run print.presets.delete / import / export",
     ),
     (
         "ui.printPresetDialog",
