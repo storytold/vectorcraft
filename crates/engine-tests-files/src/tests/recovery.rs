@@ -2296,6 +2296,27 @@ fn discard_deletes_copies_left_behind_only() {
     assert_eq!(store.list().unwrap(), [format!("{mine}/Untitled-1-1.json"), format!("{mine}/Untitled-1-1.vectorcraft")]);
 }
 
+/// Only a `file` that is left out means every copy: a null or a number is refused, and the copies stay.
+#[test]
+fn a_file_that_is_not_a_string_restores_and_discards_nothing() {
+    let (mut s, store) = session();
+    s.execute("file.recovery.save", &json!({})).unwrap();
+    drop(s);
+    let mut s = relaunch(&store);
+    let before = store.list().unwrap();
+    assert_eq!(copies(store.as_ref()).len(), 1);
+    let open = s.documents().len();
+    for cmd in ["file.recovery.restore", "file.recovery.discard"] {
+        for file in [json!(null), json!(5)] {
+            let e = s.execute(cmd, &json!({ "file": file })).unwrap_err().to_string();
+            assert!(e.contains(cmd) && e.contains("`file` must be a string"), "{cmd} {file}: {e}");
+            assert_eq!(store.list().unwrap(), before, "{cmd} {file}");
+            assert_eq!(s.documents().len(), open, "{cmd} {file}");
+        }
+    }
+    assert_eq!(restored(s.execute("file.recovery.restore", &json!({})).unwrap()), 1);
+}
+
 #[test]
 fn without_a_store_the_commands_say_where_to_set_one() {
     let mut s = Session::new();
