@@ -1170,16 +1170,15 @@ fn hidden_in(n: &Arc<Node>, doc: &mut Document, room: Option<Rect>) -> Option<Ar
     if !n.visible {
         return room.is_none_or(|r| fits_definition(n, r)).then(|| n.clone());
     }
-    let (NodeKind::Layer { children, .. } | NodeKind::Group { children, .. }) = &n.kind else { return None };
-    if room.is_some() && (n.clips() || n.extras().mask.is_some()) {
+    if !matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. }) || room.is_some() && (n.clips() || n.extras().mask.is_some()) {
         return None;
     }
-    let (clipping, members) = children.split_at(usize::from(n.clips()).min(children.len()));
-    let hidden: Vec<Arc<Node>> = members.iter().filter_map(|c| hidden_in(c, doc, room)).collect();
+    let members = n.children_over_clipping_path().skip(usize::from(n.clips()));
+    let hidden: Vec<Arc<Node>> = members.filter_map(|c| hidden_in(c, doc, room)).collect();
     if hidden.is_empty() {
         return None;
     }
-    let mut held = clipping.to_vec();
+    let mut held: Vec<Arc<Node>> = n.clipping_path().cloned().into_iter().collect();
     for c in &mut held {
         let mut seen = HashSet::new();
         c.walk(&mut |c| {

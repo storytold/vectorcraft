@@ -74,8 +74,8 @@ type PlacedEnvelopes = HashMap<(String, Place), usize>;
 fn envelopes(n: &Node, f: &mut dyn FnMut(&Node)) {
     match &n.kind {
         NodeKind::Envelope { .. } | NodeKind::SymbolInstance { .. } | NodeKind::Text(_) => f(n),
-        NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. }
-            if children.first().is_none_or(|c| super::clip_path(c).is_none()) => {}
+        NodeKind::Group { clip: true, .. } | NodeKind::Layer { clip: true, .. }
+            if n.clipping_path().is_none_or(|c| super::clip_path(c).is_none()) => {}
         _ => n.children().into_iter().flatten().for_each(|c| envelopes(c, f)),
     }
 }
@@ -224,7 +224,8 @@ pub(in crate::ai_editing) fn unbaked_type(doc: &Document) -> BTreeMap<String, Un
             out.push((place.clone(), n.clone()));
         }
         let Some(members) = members(n).filter(|_| !bakes_members(n)) else { return };
-        for (i, c) in (0_u32..).zip(members).skip(usize::from(n.clips())) {
+        let clip_at = n.clipping_path_index().and_then(|at| u32::try_from(at).ok());
+        for (i, c) in (0_u32..).zip(members).filter(|(i, _)| clip_at != Some(*i)) {
             place.push(i);
             walk(c, place, wrapping, out);
             place.pop();
@@ -279,7 +280,8 @@ pub(super) fn with_live_type(live: &Arc<Node>, made: &Arc<Node>, place: &mut Vec
         return None;
     }
     let mut out: Option<Node> = None;
-    for (i, (before, after)) in before.iter().zip(after).enumerate().skip(usize::from(live.clips())) {
+    let clip_at = live.clipping_path_index();
+    for (i, (before, after)) in before.iter().zip(after).enumerate().filter(|(i, _)| clip_at != Some(*i)) {
         place.push(u32::try_from(i).unwrap_or(u32::MAX));
         let changed = with_live_type(before, after, place, new);
         place.pop();
@@ -589,8 +591,8 @@ fn unstyled_warp(n: &Node, styled: Option<&StyledMap>, clips: bool) -> bool {
     if matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
         return loses_warp(n) && (clips || styled.is_none_or(|s| !s.contains_key(&n.id)));
     }
-    let clipped = matches!(n.kind, NodeKind::Group { clip: true, .. } | NodeKind::Layer { clip: true, .. });
-    n.children().into_iter().flatten().enumerate().any(|(i, c)| unstyled_warp(c, styled, clips || (clipped && i == 0)))
+    let clip_at = n.clipping_path_index();
+    n.children().into_iter().flatten().enumerate().any(|(i, c)| unstyled_warp(c, styled, clips || clip_at == Some(i)))
 }
 
 /// Is group `n` a clipping group whose clipping object isn't a path or compound path with points? Its
@@ -2817,17 +2819,16 @@ impl Writer<'_> {
                 NodeKind::Group { children, clip } => {
                     let mask = if include_masks { w.mask_room(n) } else { ImageRoom::default() };
                     let group = ImageRoom { objects: 1, bytes: 0 }.plus(mask);
-                    let (group, members) = if *clip {
-                        let Some((first, rest)) = children.split_first() else { return group };
-                        let Some((path, _)) = super::clip_path(first) else { return group };
-                        let subpaths: Vec<_> = path.subpaths.iter().filter(|sp| !sp.anchors.is_empty()).collect();
-                        let objects = super::clip_object_count(&subpaths, None, None);
-                        let mask = if include_masks && objects > 0 { w.mask_room(first) } else { ImageRoom::default() };
-                        (group.plus(ImageRoom { objects, bytes: 0 }).plus(mask), rest)
-                    } else {
-                        (group, children.as_slice())
-                    };
-                    return members.iter().fold(group, |total, c| total.plus(room(w, c, include_masks)));
+                    if !clip {
+                        return children.iter().fold(group, |total, c| total.plus(room(w, c, include_masks)));
+                    }
+                    let Some((first, rest)) = vectorcraft_doc::split_clipping_path(children) else { return group };
+                    let Some((path, _)) = super::clip_path(first) else { return group };
+                    let subpaths: Vec<_> = path.subpaths.iter().filter(|sp| !sp.anchors.is_empty()).collect();
+                    let objects = super::clip_object_count(&subpaths, None, None);
+                    let mask = if include_masks && objects > 0 { w.mask_room(first) } else { ImageRoom::default() };
+                    let clipping = group.plus(ImageRoom { objects, bytes: 0 }).plus(mask);
+                    return rest.fold(clipping, |total, c| total.plus(room(w, c, include_masks)));
                 }
                 NodeKind::Path { path, guide: true, .. } => with_points(path),
                 NodeKind::Path { path, .. } => super::object_count(with_points(path)),
@@ -3050,11 +3051,11 @@ impl Writer<'_> {
         if within {
             out.insert(n.id);
         }
-        let clips = matches!(n.kind, NodeKind::Group { clip: true, .. } | NodeKind::Layer { clip: true, .. });
-        let members = || n.children().into_iter().flatten();
-        let cut = clips && members().next().is_none_or(|c| super::clip_path(c).is_none());
+        let clip_at = n.clipping_path_index();
+        let cut = n.clips() && n.clipping_path().is_none_or(|c| super::clip_path(c).is_none());
         let within = within || cut || self.writes_graph(n, designs);
-        members().enumerate().for_each(|(i, c)| self.drawn_without_style(c, within || (clips && i == 0), designs, out));
+        let members = n.children().into_iter().flatten().enumerate();
+        members.for_each(|(i, c)| self.drawn_without_style(c, within || clip_at == Some(i), designs, out));
     }
 
     /// The comparisons of paths and type under a Warp for this file: with its artboards and the box of
@@ -3202,7 +3203,7 @@ impl Writer<'_> {
             NodeKind::SymbolInstance { symbol, .. } => self.cuts_envelope_of(symbol, cut, seen),
             NodeKind::Text(t) => t.runs.iter().filter_map(|r| r.inline.as_ref()).any(|i| self.cuts_envelope_of(&i.symbol, cut, seen)),
             NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => {
-                children.first().is_some_and(|c| super::clip_path(c).is_some()) && children.iter().any(|c| self.cuts_envelope(c, true, seen))
+                n.clipping_path().is_some_and(|c| super::clip_path(c).is_some()) && children.iter().any(|c| self.cuts_envelope(c, true, seen))
             }
             _ => n.children().into_iter().flatten().any(|c| self.cuts_envelope(c, cut, seen)),
         }

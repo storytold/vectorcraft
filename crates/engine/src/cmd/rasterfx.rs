@@ -1222,9 +1222,10 @@ pub(crate) fn replace_with_image(mut v: Node, image: Node) -> Node {
 /// group alone has the object's attributes (SVG id, data, events, URL, tags) and slice options, but
 /// the art keeps the data that tools read from a path itself ([`vectorcraft_doc::ObjectAttributes::tool_data`]).
 pub(crate) fn put_below(d: &mut Document, m: &mut Node, image: Node) {
+    let above_clip = usize::from(m.clipping_path_index() == Some(0));
     match &mut m.kind {
         NodeKind::Group { children, clip: false } => children.insert(0, Arc::new(image)),
-        NodeKind::Layer { children, clip, .. } => children.insert(usize::from(*clip).min(children.len()), Arc::new(image)),
+        NodeKind::Layer { children, .. } => children.insert(above_clip.min(children.len()), Arc::new(image)),
         _ => {
             // Taken before the copy is made, as tags can hold megabytes of text.
             let mut extras = m.extras_mut();
@@ -1617,10 +1618,12 @@ fn needs_shown(n: &Node, which: Which) -> bool {
 /// [`needs`] of the members of group or layer `n`. The clipping path of one with a Pathfinder effect
 /// counts as the member it is in that effect, too.
 fn members_need(n: &Node, which: Which) -> bool {
-    let Some((first, rest)) = n.children().and_then(|ch| ch.split_first()) else { return false };
-    let first_needs =
-        if n.clips() { clip_paint_needs(first, which) || (effects::has_pathfinder(n) && needs(first, which)) } else { needs(first, which) };
-    first_needs || rest.iter().any(|c| needs(c, which))
+    let clip = n.clipping_path_index();
+    n.children()
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .any(|(i, c)| if clip == Some(i) { clip_paint_needs(c, which) || (effects::has_pathfinder(n) && needs(c, which)) } else { needs(c, which) })
 }
 
 /// Does what `clip`, the clipping path of a clip group or clipping layer, paints
@@ -1818,19 +1821,22 @@ fn walk_inner(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Optio
     if !imaged(n, which) {
         let mut m = n.clone();
         walk_mask(out, &mut m, report);
-        // The first member of a clip group gives the region it clips to: an image in its place would
+        // The clipping path of a clip group gives the region it clips to: an image in its place would
         // clip to the image's frame.
-        let clip = usize::from(n.clips());
         if is_container(&m) {
-            let members = n.children()?.get(clip..).unwrap_or_default();
+            let clip = n.clipping_path_index().zip(n.clipping_path().cloned());
+            let members: Vec<Arc<Node>> = n.children_over_clipping_path().skip(usize::from(clip.is_some())).cloned().collect();
             let enclosing = report.knocked_out;
             report.knocked_out = n.knocks_out(enclosing);
-            let ch = walk_all(out, members, report);
+            let ch = walk_all(out, &members, report);
             report.knocked_out = enclosing;
-            if let Some(ch) = ch
+            if let Some(mut ch) = ch
                 && let Some(slot) = m.children_mut()
             {
-                slot.splice(clip.., ch);
+                if let Some((at, clip)) = clip {
+                    ch.insert(at.min(ch.len()), clip);
+                }
+                *slot = ch;
             }
         }
         return Some(m);
@@ -1922,15 +1928,13 @@ fn separate_raster_type_clip(n: &Node, which: Which) -> Option<Node> {
 /// taken apart ([`effects::expand_clipping`]), when that paint becomes an image. `None` for a layer
 /// with a Pathfinder effect, whose members the effect replaces.
 fn separate_raster_clip(n: &Node, which: Which) -> Option<Node> {
-    let clip = n.children().filter(|_| n.clips() && !effects::has_pathfinder(n))?.first()?;
+    let clip = n.clipping_path().filter(|_| !effects::has_pathfinder(n))?;
     clip_paint_needs(clip, which).then(|| effects::expand_clipping(n)).flatten()
 }
 
 /// Does the fill or stroke of the clipping path meet `placed` when it paints on its own?
 fn clip_paint_places(n: &Node, placed: impl FnMut(&Node) -> bool) -> bool {
-    let Some(clip) = n.children().filter(|_| n.clips() && !effects::has_pathfinder(n)).and_then(|ch| ch.first()) else {
-        return false;
-    };
+    let Some(clip) = n.clipping_path().filter(|_| !effects::has_pathfinder(n)) else { return false };
     if !n.visible || !clip.visible || matches!(n.kind, NodeKind::Layer { template: true, .. }) {
         return false;
     }
@@ -2045,20 +2049,24 @@ fn staged_inner(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Opt
 }
 
 /// Apply [`staged`] to the members of group or layer `n` and return `true` when one changes.
-/// The first member of a clip group defines the clip region, so stage only its opacity mask and
-/// only when that member is visible.
+/// The clipping path of a clip group defines the clip region, so stage only its opacity mask and
+/// only when it is visible.
 fn staged_members(out: &mut Document, n: &mut Node, report: &mut FlattenReport) -> bool {
-    let clip = usize::from(n.clips());
+    let clip_at = n.clipping_path_index();
+    let clipped: Vec<Arc<Node>> = n.children_over_clipping_path().skip(usize::from(clip_at.is_some())).cloned().collect();
     let enclosing = report.knocked_out;
     let knocked_out = n.knocks_out(enclosing);
     let Some(members) = n.children_mut() else { return false };
     report.knocked_out = knocked_out;
     let mut changed = false;
-    if let Some(first) = members.first_mut().filter(|c| clip == 1 && c.visible && c.extras().mask.is_some()) {
-        changed = staged_mask(out, Arc::make_mut(first), report);
+    if let Some(clip) = clip_at.and_then(|at| members.get_mut(at)).filter(|c| c.visible && c.extras().mask.is_some()) {
+        changed = staged_mask(out, Arc::make_mut(clip), report);
     }
-    if let Some(ch) = staged_all(out, members.get(clip..).unwrap_or_default(), report) {
-        members.splice(clip.., ch);
+    if let Some(mut ch) = staged_all(out, &clipped, report) {
+        if let Some((at, clip)) = clip_at.and_then(|at| Some((at, members.get(at)?.clone()))) {
+            ch.insert(at.min(ch.len()), clip);
+        }
+        *members = ch;
         changed = true;
     }
     report.knocked_out = enclosing;

@@ -2027,7 +2027,8 @@ impl Exporter<'_> {
             if let Some(children) = g.children() {
                 // Only a blend object gets here with this set, and the caller sets it back.
                 self.knockout &= g.knockout == vectorcraft_doc::Knockout::On && !self.knockout_adds_nothing(children);
-                self.children(s, children, page);
+                // A clipped Repeater becomes the clip group of its boundary and copies.
+                if g.clips() { self.clip_children(s, children, page) } else { self.children(s, children, page) }
             }
             self.mesh_plates = outer_plates;
             if let Some(outer) = outer {

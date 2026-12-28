@@ -42,7 +42,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "New Sublayer…",
             ["Window", "Layers"],
             None,
-            "{parent?: layer id (default: the highlighted row's layer, else the current layer), bottom?: bool, name?, …options as layer.new} a sublayer on top of the parent's contents; `bottom`: under the parent's contents, above a clipping layer's clipping path (Ctrl/Cmd+Alt-click the button); refused while an opacity mask is edited → {id}",
+            "{parent?: layer id (default: the highlighted row's layer, else the current layer), bottom?: bool, name?, …options as layer.new} a sublayer on top of the parent's contents; `bottom`: under the parent's contents (Ctrl/Cmd+Alt-click the button); refused while an opacity mask is edited → {id}",
             super::maskedit::outside_mask_editing,
             new_sublayer
         ),
@@ -123,7 +123,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move Rows",
             [],
             None,
-            "{ids|id, target, place?: \"above\"|\"below\"|\"inside\" (default inside), copy?: bool} drag rows in the Layers panel: above or below the target row (beside it, in its layer or group), or inside a layer, group or Intertwine group (on top of its contents). Layers go only in layers or at the top level, objects in layers, groups and Intertwine groups; an object placed beside a top-level layer goes inside it. An object placed in an Intertwine group becomes a member drawn in its row's order, with no arranged areas, and one placed in a group that is a member becomes part of that member; one that is or holds an Intertwine group, a Repeat, a graph or a Live Paint group is refused. A member moved out of its Intertwine group drops its arranged areas, and a group left with one member is replaced by that member, or becomes a plain group of it when the group has an opacity, blending, appearance, mask, lock or hidden state of its own, or a text wrap that the member cannot take because it is hidden or its outline is over 20,000 anchors and subpaths (with no member, it is removed). A path moved or copied out of a compound path takes its paint, fill rule, transparency and pixel alignment; refused when the copies of the opacity mask for the paths would hold more than 250,000 objects. A row never goes into itself; a locked layer or group takes nothing; the sources group of a Live Paint group or a Shaper Group stays in the group. `copy` (Alt-drag) moves copies, which may also go above or below a row they copy (the target among `ids`). A row that goes into a Live Paint group from elsewhere joins its paths as livePaint.merge adds them, and the group is selected (paths, compound paths, groups of them and Live Paint groups; anything else is refused and nothing moves); a row that goes into or leaves a Live Paint group's paths makes the group's faces and edges again, keeping the paint of those that stay. Every selected object left hidden or locked, such as one moved into a hidden layer or group, is deselected (the key object too). One undo step → {ids} (a row that joined a Live Paint group is listed as the group)",
+            "{ids|id, target, place?: \"above\"|\"below\"|\"inside\" (default inside), copy?: bool} drag rows in the Layers panel: above or below the target row (beside it, in its layer or group), or inside a layer, group or Intertwine group (on top of its contents). Layers go only in layers or at the top level, objects in layers, groups and Intertwine groups; an object placed beside a top-level layer goes inside it. An object placed in an Intertwine group becomes a member drawn in its row's order, with no arranged areas, and one placed in a group that is a member becomes part of that member; one that is or holds an Intertwine group, a Repeat, a graph or a Live Paint group is refused. A member moved out of its Intertwine group drops its arranged areas, and a group left with one member is replaced by that member, or becomes a plain group of it when the group has an opacity, blending, appearance, mask, lock or hidden state of its own, or a text wrap that the member cannot take because it is hidden or its outline is over 20,000 anchors and subpaths (with no member, it is removed). A path moved or copied out of a compound path takes its paint, fill rule, transparency and pixel alignment; refused when the copies of the opacity mask for the paths would hold more than 250,000 objects. A row never goes into itself; a locked layer or group takes nothing; the sources group of a Live Paint group or a Shaper Group stays in the group. A clipping path moved among the members of its clip group or clipping layer goes on clipping; one moved out releases the clip. `copy` (Alt-drag) moves copies, which may also go above or below a row they copy (the target among `ids`). A row that goes into a Live Paint group from elsewhere joins its paths as livePaint.merge adds them, and the group is selected (paths, compound paths, groups of them and Live Paint groups; anything else is refused and nothing moves); a row that goes into or leaves a Live Paint group's paths makes the group's faces and edges again, keeping the paint of those that stay. Every selected object left hidden or locked, such as one moved into a hidden layer or group, is deselected (the key object too). One undo step → {ids} (a row that joined a Live Paint group is listed as the group)",
             has_doc,
             move_rows
         ),
@@ -132,7 +132,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Reorder",
             [],
             None,
-            "{id, parent?: id (null = top level), index} put a row at `index` (0 = bottom) of `parent` (layers only at the top level or in layers; the clipping path of a clip group or clipping layer stays at its bottom: it does not move until the mask is released, and a row put below it goes just above it; a path other than a clip group's or clipping layer's clipping path also goes into a shown, unlocked compound path whose layer and groups are shown and unlocked and that is not on a locked artboard (unless it is new art there that is still selected), and gives up its own paint (the compound path becomes pixel-aligned when the path or the compound path it leaves was), and an empty compound path takes the paint the first path that goes in was drawn with; a path that leaves a compound path for a layer or a group takes its paint, fill rule, transparency and pixel alignment; an Intertwine group takes and gives up members as layer.move does), deselecting every selected object left hidden or locked (the key object too); a Live Paint group or its paths take a row as layer.move does",
+            "{id, parent?: id (null = top level), index} put a row at `index` (0 = bottom) of `parent` (layers only at the top level or in layers; moving the mask among its siblings retains its clipping role; moving it outside releases the clip; a path also goes into a shown, unlocked compound path whose layer and groups are shown and unlocked and that is not on a locked artboard (unless it is new art there that is still selected), and gives up its own paint (the compound path becomes pixel-aligned when the path or the compound path it leaves was), and an empty compound path takes the paint the first path that goes in was drawn with; a path that leaves a compound path for a layer or a group takes its paint, fill rule, transparency and pixel alignment; an Intertwine group takes and gives up members as layer.move does), deselecting every selected object left hidden or locked (the key object too); a Live Paint group or its paths take a row as layer.move does",
             has_doc,
             move_node
         ),
@@ -195,7 +195,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Make/Release Clipping Mask",
             ["Window", "Layers"],
             None,
-            "{id?: layer or group (default: the one highlighted layer or group row, else the one selected group, else the current layer)} make: its top object (a path, compound path or text, which loses its paint) clips the rest and moves to the bottom (new art added on top is clipped; a Shaper group is refused and changes nothing); release: it stops clipping, the clipping path stays unpainted → {clip}",
+            "{id?: layer or group (default: the one highlighted layer or group row, else the one selected group, else the current layer)} make: its top object (a path, compound path or text, which loses its paint) clips the rest and stays on top (new art added over it is clipped too; a Shaper group is refused and changes nothing); release: it stops clipping, the clipping path stays unpainted → {clip}",
             has_doc,
             clip_toggle
         ),
@@ -587,7 +587,8 @@ fn clip_toggle(s: &mut Session, p: &Value) -> Result<Value> {
         // The topmost object: a layer's ruler guides above its art do not clip.
         let top = top_clip_object(n).map(|c| c.id).ok_or_else(|| EngineError::Other("the layer has no objects to clip by".into()))?;
         super::object::make_clipping_path(d, top)?;
-        d.move_node(top, Some(id), 0)?;
+        let members: Vec<NodeId> = d.node(id).and_then(Node::children).into_iter().flatten().map(|c| c.id).collect();
+        super::object::unmark_but(d, &members, top);
         if let Some(n) = d.node_mut(id) {
             n.set_clips(true);
         }
@@ -603,11 +604,7 @@ fn add_layer(s: &mut Session, p: &Value, cmd: &str, label: &str, place: impl FnO
     check_options(cmd, p, xml_id)?;
     let name = str_param(p, "name").filter(|n| !n.trim().is_empty()).map(str::to_string);
     let id = s.edit(label, |d, _| {
-        let (parent, mut index) = place(d)?;
-        // The clipping path stays at the bottom of a clipping layer.
-        if d.children(parent).is_some_and(|c| !c.is_empty()) && parent.and_then(|p| d.node(p)).is_some_and(Node::clips) {
-            index = index.max(1);
-        }
+        let (parent, index) = place(d)?;
         let mut n = make_layer(d, name.as_deref());
         apply_options(&mut n, p, xml_id);
         Ok(d.insert(parent, index, n)?)
@@ -817,7 +814,7 @@ fn collect(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// Plan [`collect_rows`] for `ids` and `top`, before anything changes. Refuses the clipping path of a
-/// clip group or a clipping layer, without which the next object up would become the clipping path,
+/// clip group or a clipping layer, without which the clip would be released,
 /// rows that would leave a clipping path or go into one ([`ClippingPathsAround::keep_shape`]), the
 /// sources group of a Shaper Group or a Live Paint group ([`super::shaper::keep_source_groups`],
 /// [`LivePaintMove::plan`]), and paths whose opacity masks would hold too many objects
@@ -825,7 +822,7 @@ fn collect(s: &mut Session, p: &Value) -> Result<Value> {
 fn collect_plan(d: &Document, ids: &[NodeId], top: NodeId) -> Result<LivePaintMove> {
     const C: &str = "layer.collectInNew";
     if ids.iter().any(|id| is_clipping_path(d, *id)) {
-        return Err(bad(C, "a clipping path stays at the bottom of its layer or clip group; release the clipping mask first"));
+        return Err(bad(C, "a clipping path stays in its layer or clip group; release the clipping mask first"));
     }
     // The layer the new layer goes in; none beside a top-level layer.
     let into = ClippingPathsAround::of(d, d.parent_of(top).and_then(|p| d.layer_containing(p)));
@@ -1181,17 +1178,13 @@ fn move_rows(s: &mut Session, p: &Value) -> Result<Value> {
                 d.remove_many(&ids)?
             };
             let count = d.children(parent).map_or(0, Vec::len);
-            let mut index = match anchor {
+            let index = match anchor {
                 None => count,
                 Some(a) => {
                     let (_, i, _) = d.position(a).ok_or(EngineError::NoNode(a))?;
                     if place == Place::Above { i + 1 } else { i }
                 }
             };
-            // The clipping path stays at the bottom of a clip group or a clipping layer.
-            if count > 0 && parent.and_then(|p| d.node(p)).is_some_and(Node::clips) {
-                index = index.max(1);
-            }
             let out: Vec<NodeId> = nodes.iter().map(|n| n.id).collect();
             let ch = d.children_mut(parent)?;
             let index = index.min(ch.len());
@@ -1259,26 +1252,13 @@ impl NodeMove {
             if !matches!(n.kind, NodeKind::Path { guide: false, .. }) {
                 return Err(bad(cmd, "a compound path holds only paths"));
             }
-            // A clip group's or clipping layer's clipping path stays where it is: without it, the
-            // next object up would become the clipping path.
-            if d.position(id).is_some_and(|(from, i, _)| i == 0 && from.and_then(|f| d.node(f)).is_some_and(Node::clips)) {
-                return Err(bad(cmd, "a clipping path does not go into a compound path; release the clipping mask first"));
-            }
             if !d.is_editable(c.id) {
                 return Err(bad(cmd, "the compound path is hidden or locked"));
             }
         } else if !accepts(d, parent, n) {
             return Err(bad(cmd, "layers go only at the top level or in layers, objects in layers and groups"));
         }
-        // The clipping path stays at the bottom of its clip group or clipping layer.
         let from = d.parent_of(id);
-        let clips = |p: Option<NodeId>| p.and_then(|p| d.node(p)).filter(|p| p.clips());
-        let is_mask = clips(from).and_then(Node::children).and_then(|c| c.first()).is_some_and(|c| c.id == id);
-        if is_mask && (parent != from || index != 0) {
-            return Err(bad(cmd, "the clipping path stays at the bottom of its clip group; release the clipping mask first"));
-        }
-        let index =
-            if !is_mask && clips(parent).and_then(Node::children).is_some_and(|c| c.iter().any(|c| c.id != id)) { index.max(1) } else { index };
         // An empty compound path takes the paint of the first path that goes into it: the path's own,
         // or the paint of the compound path it leaves, which is what painted it.
         let from_compound = from.and_then(|p| d.node(p)).filter(|p| matches!(p.kind, NodeKind::Compound { .. }));
@@ -1863,14 +1843,14 @@ mod tests {
         fn has(c: &Node, s: &SymbolBoxes, rect: Rect) -> bool {
             match &c.kind {
                 NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => {
-                    let Some((clip, rest)) = children.split_first() else { return false };
+                    let Some((clip, mut rest)) = vectorcraft_doc::split_clipping_path(children) else { return false };
                     let paint = clip.clip_paint();
                     if (paint.background.is_some() || paint.fill.is_some() || paint.stroke.is_some()) && meets(clip.visual_bounds_with(s), rect) {
                         return true;
                     }
                     let Some(b) = c.visual_bounds_with(s).filter(|b| meets(Some(*b), rect)) else { return false };
                     let inside = Rect::new(b.x0.max(rect.x0), b.y0.max(rect.y0), b.x1.min(rect.x1), b.y1.min(rect.y1));
-                    rest.iter().any(|m| has(m, s, inside))
+                    rest.any(|m| has(m, s, inside))
                 }
                 NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } => children.iter().any(|m| has(m, s, rect)),
                 NodeKind::Path { guide: true, .. } => false,

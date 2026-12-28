@@ -1629,6 +1629,13 @@ impl Node {
         self.children()?.get(self.clipping_path_index()?)
     }
 
+    /// Whether its child `child` is this object's clipping path ([`Self::clipping_path`]), by id. It
+    /// looks through the children only for a child that can be one: the first or a marked one.
+    pub fn clips_by(&self, child: &Node) -> bool {
+        let is_first = || self.children().and_then(|c| c.first()).is_some_and(|c| c.id == child.id);
+        (child.is_clipping_path() || is_first()) && self.clipping_path().is_some_and(|c| c.id == child.id)
+    }
+
     /// This object's children, bottom to top, with its clipping path ([`Self::clipping_path`]) below
     /// the members it clips, wherever it lies among them.
     pub fn children_over_clipping_path(&self) -> impl Iterator<Item = &Arc<Node>> {

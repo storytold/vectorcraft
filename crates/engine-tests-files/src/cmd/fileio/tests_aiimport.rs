@@ -87,7 +87,10 @@ fn check_sample(s: &Session) {
     assert_eq!(names(pair), ["Red", ""]);
     assert!(pair[0].visible && !pair[1].visible, "the hidden member stays hidden");
     assert!(matches!(art[1].kind, NodeKind::Compound { .. }));
-    assert!(matches!(&art[2].kind, NodeKind::Group { clip: true, children } if matches!(children[0].kind, NodeKind::Path { clipping: true, .. })));
+    // The clipping path on top, as opening puts it.
+    assert!(
+        matches!(&art[2].kind, NodeKind::Group { clip: true, children } if matches!(children.last().map(|c| &c.kind), Some(NodeKind::Path { clipping: true, .. })))
+    );
     let hidden = &doc.layers[1];
     assert!(!hidden.visible);
     let kids = hidden.children().unwrap();
@@ -1072,9 +1075,10 @@ fn a_mixed_ai_graphic_style_library_reports_unsupported_tile_art_before_loading(
     let d = &s.doc().unwrap().doc;
     assert!(d.graphic_style("Vector Tile").is_some() && d.graphic_style("Placed Tile").is_some());
     let tile = d.pattern("Placed Artwork").expect("opening the document keeps its tile artwork");
-    // The file lies partly outside the tile: it is in a group clipped to it, after the clipping path.
+    // The file lies partly outside the tile: it is in a group clipped to it, under the clipping path.
     let [group] = tile.art.as_slice() else { panic!("expected one clipping group in the tile") };
-    let Some([_, node]) = group.children().map(Vec::as_slice) else { panic!("expected the placed EPS in the tile") };
+    assert_eq!(group.clipping_path_index(), Some(1));
+    let Some([node, _]) = group.children().map(Vec::as_slice) else { panic!("expected the placed EPS in the tile") };
     let vectorcraft_doc::NodeKind::PlacedDocument(p) = &node.kind else { panic!("expected the placed EPS in the tile") };
     assert_eq!(&*d.images[&p.key].bytes, placed.as_bytes());
 
@@ -1838,7 +1842,8 @@ fn a_file_whose_pdf_part_cant_be_read_places_from_its_editing_data() {
         assert_eq!((r["width"].as_f64(), r["height"].as_f64()), (Some(200.0), Some(100.0)), "{name}: {r}");
         assert!(r["warnings"][0].as_str().unwrap().starts_with("the PDF part couldn't be read ("), "{name}: {r}");
         let placed = s.doc().unwrap().doc.layers[0].children().unwrap().last().unwrap().clone();
-        assert_eq!(names(&placed.children().unwrap()[1..]), ["Pair", "Ring", "Window"], "{name}: after the clipping path");
+        assert_eq!(names(&placed.children().unwrap()[..3]), ["Pair", "Ring", "Window"], "{name}: under the clipping path");
+        assert_eq!(placed.clipping_path_index(), Some(3), "{name}");
         for off in [json!({"editingData": false}), json!({"layers": false})] {
             let mut p = json!({"name": name, "dataBase64": data, "link": false});
             p.as_object_mut().unwrap().extend(off.as_object().unwrap().clone());
@@ -2037,7 +2042,8 @@ fn an_ai_file_saved_without_its_pdf_part_places_in_the_encoding_picked() {
     s.execute("file.new", &json!({})).unwrap();
     let r = s.execute("file.place", &json!({"name": "art.ai", "dataBase64": file, "link": false, "legacyNameEncoding": "windows-949"})).unwrap();
     let placed = s.doc().unwrap().doc.layers[0].children().unwrap()[0].clone();
-    assert_eq!(names(&placed.children().unwrap()[1..]), ["빨강", "Ring", "Window"], "{r}");
+    assert_eq!(names(&placed.children().unwrap()[..3]), ["빨강", "Ring", "Window"], "{r}");
+    assert_eq!(placed.clipping_path_index(), Some(3), "{r}");
 }
 
 #[test]
@@ -2050,7 +2056,8 @@ fn an_ai_file_saved_without_its_pdf_part_places_from_its_editing_data() {
     assert_eq!((r["width"].as_f64(), r["height"].as_f64()), (Some(200.0), Some(100.0)), "{r}");
     let placed = s.doc().unwrap().doc.layers[0].children().unwrap()[0].clone();
     let kids = placed.children().unwrap();
-    assert_eq!(names(&kids[1..]), ["Pair", "Ring", "Window"], "after the clipping path");
+    assert_eq!(names(&kids[..3]), ["Pair", "Ring", "Window"], "under the clipping path");
+    assert_eq!(placed.clipping_path_index(), Some(3));
     // With `crop: "bounding"` the size is the bounds of the art that shows. They run from the red
     // square's left edge to the window's right one; the pair's hidden square, stroked 2 pt wide,
     // is left out.

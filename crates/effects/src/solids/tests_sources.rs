@@ -2973,6 +2973,12 @@ fn the_objects_counted_before_an_envelope_is_evaluated_are_the_fewest_it_leaves(
     let square = |id| rect(id, 0.0, 0.0, 40.0, 40.0, 0.0);
     assert_eq!(counted(shaper_group(36, vec![square(37), square(38)], vec![square(39)])), 1);
     assert_eq!(counted(mesh(50, 2, 3, |_| 0.5)), 6, "a piece for each patch");
+    let mut mask = square(70);
+    mask.set_clipping_path(true);
+    let members = [Arc::new(mask), Arc::new(mesh(71, 2, 3, |_| 0.5))];
+    let clipping = |children: Vec<Arc<Node>>| Node::new(NodeId(72), NodeKind::Group { children, clip: true });
+    assert_eq!(counted(clipping(members.to_vec())), 6, "a clip group: what it clips");
+    assert_eq!(counted(clipping(members.into_iter().rev().collect())), 6, "the same with the clipping path on top");
     assert_eq!(counted(intertwine(50)), 2, "the members, without the raised part");
     let mut compound = Node::group(NodeId(60), vec![Arc::new(square(61)), Arc::new(square(62))]);
     compound.extras_mut().compound_shape = true;

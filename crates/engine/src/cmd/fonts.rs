@@ -1761,7 +1761,7 @@ impl<'a> Printed<'a> {
     /// clipped Repeater clips to its boundary.
     fn region_templates(&mut self, n: &Node) {
         let art: &[Arc<Node>] = match &n.kind {
-            NodeKind::Group { children, clip: true } => children.get(..1).unwrap_or_default(),
+            NodeKind::Group { clip: true, .. } => n.clipping_path().map_or(&[], std::slice::from_ref),
             NodeKind::Repeat(r) if matches!(&r.kind, vectorcraft_doc::RepeatKind::Repeater(grid) if grid.clipped) => &[],
             NodeKind::Repeat(r) => r.repeated(),
             _ => n.children().map(Vec::as_slice).unwrap_or_default(),
@@ -3384,9 +3384,12 @@ mod tests {
             Arc::new(Node::path(doc.alloc_id(), square, Default::default()))
         };
         let (mask, on_page) = (square(0.0), square(720.0));
-        let nested = Arc::new(Node::new(doc.alloc_id(), NodeKind::Group { children: vec![mask, clipped], clip: true }));
+        let mut mask_on_top = square(0.0);
+        Arc::make_mut(&mut mask_on_top).set_clipping_path(true);
+        let nested = Arc::new(Node::new(doc.alloc_id(), NodeKind::Group { children: vec![mask, clipped.clone()], clip: true }));
+        let below = Arc::new(Node::new(doc.alloc_id(), NodeKind::Group { children: vec![clipped, mask_on_top], clip: true }));
         let mut repeat = |source: Vec<Arc<Node>>| Node::new(doc.alloc_id(), NodeKind::Repeat(vectorcraft_doc::RepeatSpec::grid(source, 5.0, 5.0)));
-        let (all, only_template) = (repeat(vec![drawn, region.clone(), nested, mark]), repeat(vec![region]));
+        let (all, only_template) = (repeat(vec![drawn, region.clone(), nested, below, mark]), repeat(vec![region]));
         let (set, inner) = (doc.alloc_id(), doc.alloc_id());
         let clip_group = |clip: Node| Arc::new(Node::new(set, NodeKind::Group { children: vec![Arc::new(clip)], clip: true }));
         let families = |art: Arc<Node>, areas: Option<&PrintAreas<'_>>| -> Vec<String> {

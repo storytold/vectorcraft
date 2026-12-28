@@ -2497,9 +2497,9 @@ fn create_in_path(s: &mut Session, p: &Value) -> Result<Value> {
         if !d.is_editable(pid) {
             return Err(bad(C, "the path is hidden or locked"));
         }
-        // The clipping path stays in its clip group, as `node.move` keeps it there.
-        if d.position(pid).is_some_and(|(from, i, _)| i == 0 && from.and_then(|f| d.node(f)).is_some_and(Node::clips)) {
-            return Err(bad(C, "the clipping path stays at the bottom of its clip group; release the clipping mask first"));
+        // Type made of the clipping path goes on clipping, so it can't go elsewhere.
+        if d.parent_of(pid).and_then(|p| d.node(p)).and_then(Node::clipping_path).is_some_and(|clip| clip.id == pid) {
+            return Err(bad(C, "the clipping path stays in its clip group; release the clipping mask first"));
         }
     }
     if !on_path && !path.is_closed() && path.bounds().is_none_or(|b| b.width() < 1.0 || b.height() < 1.0) {
@@ -2580,6 +2580,7 @@ fn create_in_path(s: &mut Session, p: &Value) -> Result<Value> {
             Some(parent) => type_out_of_path(d, sel, pid, parent, n)?,
             None => {
                 let (par, idx, _) = d.position(pid).ok_or(EngineError::NoNode(pid))?;
+                super::object::mark_replacement(d, &[pid], &mut n);
                 d.remove(pid)?;
                 d.insert(par, idx, n)?;
             }

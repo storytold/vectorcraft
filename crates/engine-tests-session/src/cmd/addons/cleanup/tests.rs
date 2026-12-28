@@ -1143,7 +1143,9 @@ fn deep_ungroup_named_locked_and_hidden_groups() {
     assert_eq!(s.doc().unwrap().selection.objects, [off_board]);
 }
 
-fn clipping_group(c: Vec<std::sync::Arc<Node>>) -> NodeKind {
+/// A clip group that clips by the first of `c`.
+fn clipping_group(mut c: Vec<std::sync::Arc<Node>>) -> NodeKind {
+    std::sync::Arc::make_mut(&mut c[0]).set_clipping_path(true);
     NodeKind::Group { children: c, clip: true }
 }
 
@@ -1187,7 +1189,10 @@ fn deep_ungroup_of_a_clipping_layer_keeps_its_clipping_path() {
     let art = rect(&mut s, 5.0, 5.0, 100.0, 50.0);
     let mask = wrap_all(&mut s, &[a, b], plain_group);
     let above = wrap_all(&mut s, &[art], plain_group);
-    change(&mut s, layer, |n| n.set_clips(true));
+    change(&mut s, layer, |n| {
+        n.set_clips(true);
+        std::sync::Arc::make_mut(&mut n.children_mut().unwrap()[0]).set_clipping_path(true);
+    });
     let steps = undo_steps(&s);
     let r = s.execute("addon.cleanup.deepUngroup", &json!({"ids": [layer.0]})).unwrap();
     assert_eq!((r["ungrouped"].clone(), r["ids"].clone(), undo_steps(&s)), (json!(1), json!([art.0]), steps + 1));

@@ -1338,9 +1338,10 @@ fn placed_by_id(n: &Node, hide_templates: bool, alone: bool) -> bool {
     let plain = alone && group && n.extras().shaper.is_none() && !has_live_effect(n, |_| true);
     // Hidden members still shape the steps of a blend and the outline of a compound path.
     let takes_hidden = matches!(n.kind, NodeKind::Blend { .. } | NodeKind::Compound { .. });
+    let clip_at = n.clipping_path_index();
     own || n.children().into_iter().flatten().enumerate().any(|(i, c)| {
         // A hidden clipping path still clips.
-        let clip = i == 0 && n.clips();
+        let clip = clip_at == Some(i);
         let shown = c.visible && c.opacity > 0.0 && !(hide_templates && c.is_template());
         (clip || takes_hidden || shown) && placed_by_id(c, hide_templates, plain && !clip)
     })

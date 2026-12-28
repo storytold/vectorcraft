@@ -3139,7 +3139,7 @@ fn at_a_mask(cx: &ToolContext, id: NodeId, path: Option<&PathData>, p: Point, to
 fn clipping_child(doc: &vectorcraft_doc::Document, pair: &[NodeId]) -> Option<(NodeId, bool)> {
     let &[holder, child] = pair else { return None };
     let holder = doc.node(holder).filter(|n| n.clips())?;
-    Some((holder.id, holder.children()?.first()?.id == child))
+    Some((holder.id, holder.clipping_path()?.id == child))
 }
 
 fn anchor_occluding_fill(cx: &ToolContext, hit: &Hit) -> bool {

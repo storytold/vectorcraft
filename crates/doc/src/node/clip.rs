@@ -54,7 +54,7 @@ impl Node {
     /// art that a nested clip group clips does not.
     pub fn live_clip_source_has(&self, found: &dyn Fn(&Node) -> bool) -> bool {
         let members: &[std::sync::Arc<Node>] = match &self.kind {
-            NodeKind::Group { children, clip: true } => children.get(..1).unwrap_or_default(),
+            NodeKind::Group { clip: true, .. } => self.clipping_path().map_or(&[], std::slice::from_ref),
             _ => self.children().map_or(&[], Vec::as_slice),
         };
         members.iter().any(|c| found(c) || c.live_clip_source_has(found))
@@ -184,10 +184,10 @@ impl Node {
         if (self.clips() && !self.extras().raised_copy) || !matches!(self.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) {
             return None;
         }
-        // The first child of a clip group is the area where the member is raised.
-        let area = usize::from(self.clips());
+        // The clipping path of a clip group is the area where the member is raised.
+        let area = self.clipping_path_index();
         let mut out: Option<Node> = None;
-        for (i, c) in self.children().into_iter().flatten().enumerate().skip(area) {
+        for (i, c) in self.children().into_iter().flatten().enumerate().filter(|(i, _)| area != Some(*i)) {
             if let Some(framed) = c.with_framed_placed_art()
                 && let Some(slot) = out.get_or_insert_with(|| self.clone()).children_mut().and_then(|ch| ch.get_mut(i))
             {
@@ -225,16 +225,16 @@ impl Node {
             self.walk(&mut |n| placed |= matches!(n.kind, NodeKind::PlacedDocument(_)));
             return placed.then(|| expanded_with_placed_frames(self, text, region_only));
         }
-        let clips = self.clips();
+        let clip = self.clipping_path_index();
         // The art of a raised copy adds nothing to the region, but an operation compares it with its member.
         let copied = !region_only && self.extras().raised_copy;
-        let members = if clips && !copied { 1 } else { usize::MAX };
+        let only = clip.filter(|_| !copied);
         let source = self.extras().shaper.is_some();
-        // A clip group clips by its first child, shown or hidden.
-        let shapes = |i: usize, c: &Node| clips || (c.visible && !(source && i == 0));
+        // A clip group clips by its clipping path, shown or hidden.
+        let shapes = |i: usize, c: &Node| clip.is_some() || (c.visible && !(source && i == 0));
         let _marks = crate::intertwine::takes_shapes(self).then(crate::intertwine::MarkRaised::enter);
         let mut out: Option<Node> = None;
-        for (i, c) in self.children().into_iter().flatten().enumerate().take(members) {
+        for (i, c) in self.children().into_iter().flatten().enumerate().filter(|(i, _)| only.is_none_or(|clip| clip == *i)) {
             if region_only && !shapes(i, c) {
                 continue;
             }

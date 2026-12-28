@@ -648,6 +648,21 @@ pub struct Document {
     /// find its objects too. Empty otherwise; never saved.
     #[serde(skip)]
     pub mounted_art: Vec<(Arc<Node>, serde_json::Value)>,
+    /// During an edit, each clipping path a conversion replaced with the object that takes its
+    /// place, in the order they were replaced. The clips are settled by it at the end of the edit,
+    /// which empties it; never saved.
+    #[serde(skip)]
+    pub clipping_replacements: Vec<(NodeId, NodeId)>,
+    /// During an edit, the unchanged copies of clipping paths that [`Document::reid`] made. Such a copy
+    /// has the mark of its source, which makes it no replacement for the clipping path of the clip it
+    /// goes into. Emptied with [`Self::clipping_replacements`]; never saved.
+    #[serde(skip)]
+    pub clipping_copies: Vec<NodeId>,
+    /// During an edit, the blends whose explicit starts ([`crate::BlendSpec::starts`]) count the
+    /// anchors of their keys as the edit leaves them, so the end of the edit does not move them
+    /// along with reordered members. Emptied with [`Self::clipping_replacements`]; never saved.
+    #[serde(skip)]
+    pub numbered_starts: Vec<NodeId>,
     /// The links given to objects while the document is open: one linked by a command, a copy of a
     /// linked object ([`Document::set_fresh_id`]), or one whose file was read again since the document
     /// was read. Any other object has the link it holds. Undo brings back the links of the document it

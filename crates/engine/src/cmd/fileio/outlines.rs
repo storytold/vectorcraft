@@ -594,9 +594,10 @@ impl Regions {
 /// [`clips_by`] gives that object as its `live`, found without a lookup by id. `clips` tells that `nodes`
 /// are the members of a clip group or clipping layer, and `part` that they are in a clipping path.
 fn clipping_lives(nodes: &[Arc<Node>], clips: bool, part: bool, out: &mut Vec<Vec<NodeId>>) {
+    let clip_at = if clips { vectorcraft_doc::clipping_path_in(nodes) } else { None };
     for (i, n) in nodes.iter().enumerate() {
         // A clip group clips by its clipping path alone, also in another clipping path.
-        let part = if clips { i == 0 } else { part };
+        let part = clip_at.map_or(part, |at| at == i);
         if part && is_live(n) {
             let mut types = vec![];
             n.walk(&mut |c| types.extend(is_type(c).then_some(c.id)));
@@ -672,7 +673,7 @@ impl Wraps {
     fn shape(&mut self, n: &Node, first: usize) {
         match &n.kind {
             NodeKind::Group { children, clip: false } => children.iter().for_each(|c| self.shape(c, first)),
-            NodeKind::Group { children, clip: true } => children.first().into_iter().for_each(|c| self.shape(c, first)),
+            NodeKind::Group { clip: true, .. } => n.clipping_path().into_iter().for_each(|c| self.shape(c, first)),
             _ => {
                 let below = first..self.flows.len();
                 n.walk(&mut |c| {

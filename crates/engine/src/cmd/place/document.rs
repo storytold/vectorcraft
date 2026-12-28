@@ -1322,7 +1322,8 @@ fn expand_copies(
         if let Some(r) = clip {
             children.insert(0, Arc::new(super::clip_path(d.alloc_id(), r)));
         }
-        let art = super::placed(Node::new(d.alloc_id(), NodeKind::Group { children, clip: clip.is_some() }), placements[at]);
+        let mut art = super::placed(Node::new(d.alloc_id(), NodeKind::Group { children, clip: clip.is_some() }), placements[at]);
+        art.put_clipping_paths(vectorcraft_doc::ClippingPathAt::Top);
         let mut out = d.stored_node(id).map(|(n, _)| Node::clone(n)).ok_or(EngineError::NoNode(id))?;
         if passes.discard_paint {
             discard_own_paint(&mut out)?;

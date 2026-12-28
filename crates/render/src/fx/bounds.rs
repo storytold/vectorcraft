@@ -696,13 +696,13 @@ fn without_undrawn(n: &Node) -> std::borrow::Cow<'_, Node> {
         return std::borrow::Cow::Borrowed(n);
     }
     let mut drawn = n.clone();
-    let (clips, source) = (n.clips(), usize::from(n.extras().shaper.is_some()));
+    let (clip, source) = (n.clipping_path_index(), usize::from(n.extras().shaper.is_some()));
     if source > 0 {
         drawn.extras_mut().shaper = None;
     }
     if let Some(children) = drawn.children_mut() {
-        let members = std::mem::take(children).into_iter().skip(source).enumerate();
-        *children = members.filter(|(i, c)| c.visible || clips && *i == 0).map(|(_, c)| Arc::new(without_undrawn(&c).into_owned())).collect();
+        let members = std::mem::take(children).into_iter().enumerate().skip(source);
+        *children = members.filter(|(i, c)| c.visible || clip == Some(*i)).map(|(_, c)| Arc::new(without_undrawn(&c).into_owned())).collect();
     }
     std::borrow::Cow::Owned(drawn)
 }
@@ -1261,7 +1261,7 @@ fn letters_box_in(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
         _ if !n.visible || ViewItems::leave_out(n) || is_clipped_repeater(n) => None,
         NodeKind::Text(_) if has_object_fx(n) || !leaves_box(symbols, n) => None,
         NodeKind::Text(_) => letters_drawn(symbols, n),
-        _ if n.clips() => n.children()?.first().and_then(|c| clipping_letters_box(symbols, c)),
+        _ if n.clips() => n.clipping_path().and_then(|c| clipping_letters_box(symbols, c)),
         NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } if !draws_result(n) => {
             // The source art of a Shaper group paints nothing.
             let drawn = children.get(usize::from(n.extras().shaper.is_some())..).unwrap_or_default();
@@ -2399,7 +2399,7 @@ fn letters_clip_bounds(symbols: &SymbolBoxes, n: &Node, after_reshape: bool, pai
     if !work.letters.get() || !n.clips() {
         return None;
     }
-    let clip = n.children()?.first().filter(|c| c.visible)?;
+    let clip = n.clipping_path().filter(|c| c.visible)?;
     let mut holds_type = false;
     clip.walk(&mut |c| holds_type |= matches!(c.kind, NodeKind::Text(_)));
     if !holds_type {
@@ -4159,7 +4159,7 @@ fn member_effects_reach(symbols: &SymbolBoxes, n: &Node, culls: bool, type_art: 
 /// Is `n` a clip group or clipping layer whose clipping path, shown or hidden, is or holds an
 /// Intertwine group with a visible geometry effect?
 fn clips_by_reshaped_intertwine(symbols: &SymbolBoxes, n: &Node) -> bool {
-    n.clips() && n.children().and_then(|c| c.first()).is_some_and(|c| holds_reshaped_intertwine(symbols, c))
+    n.clipping_path().is_some_and(|c| holds_reshaped_intertwine(symbols, c))
 }
 
 /// How far the regions that the clip groups and clipping layers in live object `n` clip to reach past
@@ -4176,7 +4176,7 @@ fn reshaped_region_reach(symbols: &SymbolBoxes, n: &Node) -> f64 {
         if !clips_by_reshaped_intertwine(symbols, n) {
             return 0.0;
         }
-        let region = n.children().and_then(|c| c.first()).and_then(|c| clip_region_box(c));
+        let region = n.clipping_path().and_then(|c| clip_region_box(c));
         return past_box(region, n.visual_bounds_with(symbols));
     }
     let members = art_members(n).iter().filter(|c| c.visible && !has_visible_effects(c));
@@ -4731,8 +4731,7 @@ fn node_holds(symbols: &SymbolBoxes, kind: &'static str, n: &Node, test: fn(&Nod
 /// group or clipping layer whose clipping path is reshaped or paints a background, and an object
 /// with a Vector Halftone whose dots are not clipped?
 fn paints_past_measure(n: &Node) -> bool {
-    let clip = n.children().filter(|_| n.clips()).and_then(|c| c.first());
-    clip.is_some_and(|c| effects::needs_bake(c) || c.clips_as_type() && c.clip_paint().background.is_some())
+    n.clipping_path().is_some_and(|c| effects::needs_bake(c) || c.clips_as_type() && c.clip_paint().background.is_some())
         || effects::addons::halftone::reach(n) > 0.0
 }
 

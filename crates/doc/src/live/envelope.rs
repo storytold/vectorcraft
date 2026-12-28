@@ -380,8 +380,8 @@ fn type_ink(n: &Arc<Node>, t: &crate::TextObject, m: Affine, projection: Option<
 fn find_type(n: &Node, typed: &mut std::collections::HashSet<usize>) -> bool {
     let holds = match &n.kind {
         NodeKind::Text(_) => true,
-        NodeKind::Layer { children, clip, .. } | NodeKind::Group { children, clip } => {
-            let by_shapes = children.first().filter(|c| *clip && !c.clips_by_overlap() && !c.extras().clip_pieces);
+        NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } => {
+            let by_shapes = n.clipping_path().filter(|c| !c.clips_by_overlap() && !c.extras().clip_pieces);
             let in_part = by_shapes.is_some_and(|c| c.holds_clip_in_part());
             children.iter().fold(in_part, |holds, c| find_type(c, typed) | holds)
         }

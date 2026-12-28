@@ -1334,11 +1334,10 @@ pub(crate) fn expandable_except(n: &Node, skip: &[NodeId]) -> bool {
         NodeKind::Path { clipping: true, .. } | NodeKind::Path { guide: true, .. } => false,
         NodeKind::Path { .. } | NodeKind::Compound { .. } => !n.appearance.is_basic() || vectorcraft_brush::has_brush(n),
         NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
-            let clip = usize::from(n.clips());
-            !n.appearance.items.is_empty()
-                || !n.appearance.effects.is_empty()
-                || children.iter().take(clip).any(|c| clip_expandable(c, &|id| skip.contains(id)))
-                || children.iter().skip(clip).any(|c| expandable_except(c, skip))
+            let clip = n.clipping_path_index();
+            let member =
+                |(i, c): (usize, &Arc<Node>)| if clip == Some(i) { clip_expandable(c, &|id| skip.contains(id)) } else { expandable_except(c, skip) };
+            !n.appearance.items.is_empty() || !n.appearance.effects.is_empty() || children.iter().enumerate().any(member)
         }
         NodeKind::Text(_) => {
             !n.appearance.items.is_empty()
@@ -1744,9 +1743,10 @@ fn unseen_as_shown((d, shown, direct): (&Document, &Document, bool), n: &Node, c
             }
         }
         if let NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } = &n.kind {
+            let clip_at = n.clipping_path_index();
             for (i, (c, drawn)) in children.iter().zip(drawn.children().into_iter().flatten()).enumerate() {
                 if !(direct && Arc::ptr_eq(c, drawn)) {
-                    look((d, shown, direct), c, drawn, clip || (n.clips() && i == 0), out);
+                    look((d, shown, direct), c, drawn, clip || clip_at == Some(i), out);
                 }
             }
         }
@@ -2912,11 +2912,13 @@ fn expanded_clip_lost_wrap(source: &Node, separated: &Node, group: &Node, ids: &
     !regions.is_empty() && (lost_at_separation || clip_lost_wrap(source, regions, Some(separated.id)))
 }
 
-/// List the first artwork with the clipping path's ID, which also identifies its separated paint.
+/// List the clipping path with the art made of what it paints, which has its ID so far: the frame
+/// behind the clip, or else the region, which is on top of the clipped fills.
 fn list_clipping_path(group: &Node, clip: NodeId, out: &mut Vec<Listed>, before: usize) {
-    let (mut at, mut found) = (0, None);
+    let (mut at, mut found, mut in_clip) = (0, None, false);
     group.walk(&mut |c| {
-        if found.is_none() && c.id == clip {
+        in_clip |= c.clipping_path().is_some_and(|path| path.id == clip);
+        if found.is_none() && c.id == clip && (!in_clip || c.is_clipping_path()) {
             found = Some(at);
         }
         at += 1;
@@ -3076,10 +3078,14 @@ fn separate_expandable_parts(d: &Document, n: &Node, skip: &AppearanceSkip) -> O
 
 /// Clip group or clipping layer `n` with its clipping path expanded ([`effects::expand_clipping`]):
 /// the art of what that path paints then expands as ordinary art does. `None` when nothing in the
-/// clipping path expands ([`clip_expandable`]).
+/// clipping path expands ([`clip_expandable`]). The region goes on top of the art it clips.
 fn expanded_clipping(n: &Node, skip: &AppearanceSkip) -> Option<Node> {
-    let clip = n.clipping_path()?;
-    if clip_expandable(clip, &|id| skip.contains(id)) { effects::expand_clipping(n) } else { None }
+    if !clip_expandable(n.clipping_path()?, &|id| skip.contains(id)) {
+        return None;
+    }
+    let mut m = effects::expand_clipping(n)?;
+    m.put_clipping_paths(vectorcraft_doc::ClippingPathAt::Top);
+    Some(m)
 }
 
 /// Expand the object inside its Crop Marks group before assigning new ids to it and the marks.
@@ -3516,12 +3522,12 @@ fn expanded_art(
     if container {
         // The place of each member in the walk of `n`: after `n` and the members before it.
         let mut at = 1;
-        let clip = usize::from(n.clips());
+        let clip = n.clipping_path_index();
         let _shapes = effects::TypeOnOnePath::in_members_of(&n);
         for (i, c) in n.children_mut().into_iter().flatten().enumerate() {
             // A layer's ruler guide expands to nothing, but the walk of `n` still visits it. So does a
             // clipping path: what expands of it did before `n` ([`expanded_clipping`]).
-            if c.is_ruler_guide() || i < clip {
+            if c.is_ruler_guide() || clip == Some(i) {
                 c.walk(&mut |_| at += 1);
                 continue;
             }
@@ -3621,12 +3627,9 @@ fn clip_region_holds_plugin_effect(
     let blended = matches!(clip.kind, NodeKind::Blend { .. });
     let hidden = takes_hidden_source(clip, false);
     let enveloped = matches!(clip.kind, NodeKind::Envelope { .. });
-    let baked = |i: usize, c: &Node| {
-        (hidden || adds_to_region(clip, i, c, cut)) && baked_art_holds_plugin_effect(c, true, cut, hidden, blended, false, enveloped)
-    };
+    let baked = |c: &Node| (hidden || adds_to_region(clip, c, cut)) && baked_art_holds_plugin_effect(c, true, cut, hidden, blended, false, enveloped);
     region_takes_plugin_effect(clip, items, false)
-        || ((cut || (bakes_region && vectorcraft_doc::live::is_live(clip)))
-            && clip.children().into_iter().flatten().enumerate().skip(shaper).any(|(i, c)| baked(i, c)))
+        || ((cut || (bakes_region && vectorcraft_doc::live::is_live(clip))) && clip.children().into_iter().flatten().skip(shaper).any(|c| baked(c)))
         || (is_container(clip) && geometry && !clip.clips_by_overlap() && holds_plugin_effect(d, clip, true, seen, keep))
         || effects::clip_members(clip).any(|(_, c)| clip_region_holds_plugin_effect(d, c, items && !compound, bakes_region, seen, keep))
 }
@@ -3644,15 +3647,15 @@ fn takes_hidden_source(n: &Node, grouped: bool) -> bool {
     }
 }
 
-/// Does `c`, member `i` of `n`, add to the region that `n` adds to: a visible member, or a hidden one
+/// Does `c`, a member of `n`, add to the region that `n` adds to: a visible member, or a hidden one
 /// that still shapes it, which is a path of a compound path, the clipping path of a clip group or the
 /// boundary of a Repeater? A Pathfinder operation leaves out the first two when it takes `c` as an
 /// `operand`.
-fn adds_to_region(n: &Node, i: usize, c: &Node, operand: bool) -> bool {
+fn adds_to_region(n: &Node, c: &Node, operand: bool) -> bool {
     c.visible
         || match &n.kind {
             NodeKind::Compound { .. } => !operand,
-            NodeKind::Group { clip: true, .. } => i == 0 && !operand,
+            NodeKind::Group { clip: true, .. } => !operand && n.clipping_path().is_some_and(|clip| std::ptr::eq(&**clip, c)),
             NodeKind::Repeat(r) => r.boundary().is_some_and(|b| std::ptr::eq(&**b, c)),
             _ => false,
         }
@@ -3706,14 +3709,14 @@ fn baked_art_holds_plugin_effect(n: &Node, items: bool, operand: bool, hidden: b
     let originals = originals || operand || (reshapes && !n.appearance.items.is_empty());
     let takes_all = operand || effects::cuts_members(n);
     let members = match &n.kind {
-        NodeKind::Group { children, clip: true } if !takes_all => children.get(..1).unwrap_or_default(),
+        NodeKind::Group { clip: true, .. } if !takes_all => n.clipping_path().map(std::slice::from_ref).unwrap_or_default(),
         NodeKind::Group { clip: false, .. } | NodeKind::Layer { .. } if !originals => n.editing_children(),
         _ => n.children().map_or(&[][..], Vec::as_slice),
     };
     let items_of_members = items && !matches!(n.kind, NodeKind::Compound { .. });
     region_takes_plugin_effect(n, items, operand)
-        || members.iter().enumerate().any(|(i, c)| {
-            (hidden || adds_to_region(n, i, c, takes_all))
+        || members.iter().any(|c| {
+            (hidden || adds_to_region(n, c, takes_all))
                 && baked_art_holds_plugin_effect(c, items_of_members, takes_all, hidden, blended, originals, enveloped)
         })
 }

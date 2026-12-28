@@ -2582,9 +2582,9 @@ fn settle(doc: &Document, art: &mut Node, clipping: bool, bent: Option<bool>) ->
     if let Some(mask) = art.extras_if_any().and_then(|extras| extras.mask.as_mut()) {
         one_object |= settle(doc, Arc::make_mut(&mut mask.art), false, bent.map(|_| false));
     }
-    let clips = art.clips();
+    let clip_at = art.clipping_path_index();
     for (index, child) in art.children_mut().into_iter().flatten().enumerate() {
-        let clipping = if clips { index == 0 } else { clipping };
+        let clipping = clip_at.map_or(clipping, |at| at == index);
         one_object |= settle(doc, Arc::make_mut(child), clipping, bent.map(|solid| solid && !clipping));
     }
     one_object
@@ -3420,7 +3420,12 @@ fn fresh_ids_in(
     let clip_paint = n.extras().clip_paint_bounds.is_some();
     let mut child_ids = std::collections::HashMap::new();
     n.remap_blend_child_ids(|n| {
-        for c in n.children_mut().into_iter().flatten() {
+        // A clipping path keeps its id over the art made of its paint, wherever it is among the
+        // members: the clip goes on naming it.
+        let clip = n.clipping_path_index();
+        let count = n.children().map_or(0, Vec::len);
+        for i in clip.into_iter().chain((0..count).filter(|i| clip != Some(*i))) {
+            let Some(c) = n.children_mut().and_then(|children| children.get_mut(i)) else { continue };
             // A separated paint mark can name a descendant of this child. The ordinary art walk has
             // the same order before and after ID reassignment, even when masks are handled separately.
             let old_ids = clip_paint.then(|| {

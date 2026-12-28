@@ -486,8 +486,7 @@ impl<'a> Finder<'a> {
         }
         self.around = around;
         // Without its clipping path, the group would be clipped by its next object.
-        let clip = n.children().and_then(|c| c.first()).filter(|_| n.clips());
-        if clip.is_some_and(|c| self.instances.found.contains_key(&c.id)) {
+        if n.clipping_path().is_some_and(|c| self.instances.found.contains_key(&c.id)) {
             return None;
         }
         if self.targets.len() > targets_before && top.is_none() && n.is_layer() && draws_as_one {
@@ -621,14 +620,13 @@ fn box_members(n: &mut Arc<Node>, boxes: &HashMap<NodeId, Rect>) {
         *n = Arc::new(Node::path(n.id, shapes::rectangle(bounds), Appearance::default()));
         return;
     }
-    let clips = matches!(n.kind, NodeKind::Group { clip: true, .. });
+    // The clipping path of a clipping group clips the others, shown or not.
+    let clip = if matches!(n.kind, NodeKind::Group { .. }) { n.clipping_path().map(|c| c.id) } else { None };
     if n.children().is_some_and(|c| !c.is_empty())
         && let Some(children) = Arc::make_mut(n).children_mut()
     {
-        // The first object of a clipping group clips the others, shown or not.
-        let mut first = clips;
         for c in children {
-            if std::mem::take(&mut first) {
+            if clip == Some(c.id) {
                 box_members(c, boxes);
             } else {
                 box_slots(c, boxes);

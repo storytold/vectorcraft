@@ -120,6 +120,14 @@ pub struct RaisedRun {
 /// Each object looked at is a step, and so are each anchor and each part of a paint, effect or text.
 const MAX_COMPARED: usize = 1 << 22;
 
+/// The index of the raised art among the children of `copy`, a marked copy of a raised member
+/// ([`crate::NodeExtras::raised_copy`]): beside its clipping path, the area where the member is raised,
+/// which is on top of the art in a document and below it in art just made.
+pub fn raised_art_index(copy: &Node) -> Option<usize> {
+    let area = copy.clipping_path_index();
+    (0..copy.children()?.len()).find(|i| Some(*i) != area)
+}
+
 /// The shown copies of raised members ([`crate::NodeExtras::raised_copy`]) among `children`, back to
 /// front, each with the member below it that draws alike ([`Comparison::draws_alike`]): one with the same
 /// effects too when there is one. A copy without such a member is left out: a member can be changed apart
@@ -139,7 +147,7 @@ pub fn raised_runs(children: &[Arc<Node>], compared: &Cell<usize>) -> Vec<Raised
         }
         let mut copies = vec![];
         for (k, copy) in chunk.iter().enumerate().filter(|(_, c)| c.visible) {
-            let Some(art) = copy.children().and_then(|ch| ch.get(1)) else { continue };
+            let Some(art) = raised_art_index(copy).and_then(|i| copy.children()?.get(i)) else { continue };
             // The copies of one tier are in the order of their members, so the search goes on from the
             // last one found, and then from there to the back.
             let places = (next..start).chain((0..next).rev());
@@ -1036,6 +1044,11 @@ mod tests {
         let runs = |list: &[Arc<Node>]| raised_runs(list, &Cell::new(0)).into_iter().map(|r| (r.members, r.copies)).collect::<Vec<_>>();
         let all = [(2..4, vec![(4, 2), (5, 3)])];
         assert_eq!(runs(&list), all);
+        // The same once a document holds the copies, with the areas on top.
+        let mut held = list.clone();
+        held.iter_mut().for_each(|n| Arc::make_mut(n).put_clipping_paths(crate::ClippingPathAt::Top));
+        assert_eq!((raised_art_index(&list[4]), raised_art_index(&held[4])), (Some(1), Some(0)));
+        assert_eq!(runs(&held), all);
         let changed = |change: &dyn Fn(&mut Node)| {
             let mut list = list.clone();
             change(Arc::make_mut(&mut list[2]));

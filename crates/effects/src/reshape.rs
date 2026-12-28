@@ -1425,7 +1425,7 @@ fn add_pattern_row_effects(doc: Option<&Document>, n: &mut Node, row: &[Effect],
     fn add_to_clips(n: &mut Node, e: &Effect) {
         match &mut n.kind {
             NodeKind::Group { children, clip: true } => {
-                if let Some(clip) = children.first_mut() {
+                if let Some(clip) = vectorcraft_doc::clipping_path_in(children).and_then(|k| children.get_mut(k)) {
                     // Clip outline evaluation applies geometry to a clipping group of copies too.
                     Arc::make_mut(clip).appearance.effects.push(e.clone());
                 }

@@ -555,7 +555,7 @@ fn clips(doc: &vectorcraft_doc::Document, id: vectorcraft_doc::NodeId) -> Vec<cr
         .filter_map(|id| doc.node(*id))
         .filter(|n| n.clips())
         .map(|n| {
-            let (outline, _) = vectorcraft_render::effects::clip_outline(&n.children().unwrap()[0]).unwrap();
+            let (outline, _) = vectorcraft_render::effects::clip_outline(n.clipping_path().unwrap()).unwrap();
             outline.bounding_box()
         })
         .collect()
@@ -650,7 +650,7 @@ fn a_legacy_file_paints_a_released_clip_once_around_template_sublayers() {
     doc.walk(|n| {
         order.push(n.id);
         if n.clips() {
-            assert!(!vectorcraft_render::effects::clip_paints(&n.children().unwrap()[0]));
+            assert!(!vectorcraft_render::effects::clip_paints(n.clipping_path().unwrap()));
         }
         if n.appearance.fill().is_some_and(|f| f.paint == fill) {
             assert!(!n.is_clipping_path());
