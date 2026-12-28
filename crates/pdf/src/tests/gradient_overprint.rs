@@ -736,6 +736,17 @@ fn the_pieces_of_a_see_through_mesh_set_the_plates_of_the_whole_mesh() {
     }
 }
 
+/// A gray piece of a mesh in all four process inks sets their plates too: as black ink alone it would keep the
+/// inks below it, which the mesh knocks out.
+#[test]
+fn the_gray_pieces_of_a_see_through_mesh_in_every_ink_set_every_plate() {
+    let rich = Paint::solid(Color::Cmyk { c: 0.4, m: 0.3, y: 0.2, k: 0.9 });
+    let d = brushed(two_patches(&Paint::solid(Color::gray(0.6)), &rich, 0.5), |st| st.overprint = true);
+    let pdf = text(&export_with_report(&d, &options()).unwrap());
+    assert_eq!(device_n_inks(&pdf), BTreeSet::from(["/Cyan/Magenta/Yellow/Black"]), "{pdf}");
+    assert!(pdf.contains("0 0 0 0.6 scn") && !pdf.contains("0 0 0 0.6 k"), "{pdf}");
+}
+
 /// The yellow points of a patch at 0% opacity, next to one that fades out, print nothing.
 #[test]
 fn an_invisible_patch_of_a_mesh_adds_no_plate() {
