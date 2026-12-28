@@ -170,10 +170,11 @@ fn a_panic_restores_the_limit() {
     assert_eq!(max_generated(), MAX_GENERATED);
 }
 
-/// EPS and EMF export write the art of each tile again, and do not count it.
+/// EPS and EMF export write the art of each tile again. A fill whose tiles hold too much is written as
+/// one color.
 #[test]
 fn a_pattern_fill_is_written_within_the_limit() {
-    check(pattern_fill, &["eps", "emf"]);
+    check(pattern_fill, &[]);
 }
 
 /// Flattening holds the paths of all the lines' art, which are not counted.

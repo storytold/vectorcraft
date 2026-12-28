@@ -324,9 +324,15 @@ enum Size {
     Over(usize),
 }
 
+/// [`MAX_TILE_WORK`], or four for each object that may be generated when a test runs with a lower limit
+/// on those ([`live::max_generated`]).
+fn max_tile_work() -> usize {
+    MAX_TILE_WORK.min(live::max_generated().saturating_mul(4))
+}
+
 impl Default for TileWork {
     fn default() -> Self {
-        Self::with_limit(MAX_TILE_WORK)
+        Self::with_limit(max_tile_work())
     }
 }
 
