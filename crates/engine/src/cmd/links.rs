@@ -994,17 +994,21 @@ pub(crate) fn link_place(link: &LinkInfo) -> LinkPlace {
     (link.path.clone(), link.relative.clone())
 }
 
+/// The [`LinkPlace`] of a link and the key of the content its object shows. Objects whose links have
+/// one place can show different content of a file that is missing now.
+pub(crate) type ShownLink = (LinkPlace, String);
+
 /// A linked file of a document (File → Package): its path, name and bytes.
 pub(crate) struct LinkedFile {
     /// The links' stored path.
     pub path: String,
-    /// The stored relative paths of the links that lead to this file, each once.
-    pub relatives: Vec<Option<String>>,
+    /// The links that lead to this file, each once.
+    pub links: Vec<ShownLink>,
     /// The file name of the stored path.
     pub name: String,
-    /// For a missing file, the hash of the content the document holds of it, else the hash the link
-    /// keeps of the file as last read. `None` when the file is found.
-    pub missing_hash: Option<String>,
+    /// For a file that is missing or can't be read, the hash of the content the document holds of it,
+    /// else the hash the link keeps of the file as last read. `None` when the file is read.
+    pub held_hash: Option<String>,
     /// Where the file is, which may be next to the current document after a move.
     /// Nested links must be resolved against this folder, not the obsolete original path.
     pub found_path: Option<String>,
@@ -1013,46 +1017,52 @@ pub(crate) struct LinkedFile {
     pub bytes: Option<Arc<Vec<u8>>>,
 }
 
-impl LinkedFile {
-    /// The [`LinkPlace`] of each link that leads to this file.
-    pub(crate) fn places(&self) -> impl Iterator<Item = LinkPlace> {
-        self.relatives.iter().map(|relative| (self.path.clone(), relative.clone()))
-    }
-}
-
 /// Every file the linked images of `d` (looking from `base`) show, in the layers, symbols and
 /// patterns, once for each stored path that leads to it. The links of one stored path can lead to
-/// several files by their relative paths. Those whose file is not found are one file when they show
-/// one content.
+/// several files by their relative paths. Those whose file is missing or can't be read are one file
+/// when they show one content, and files of their own when they show different content.
 pub(crate) fn linked_files(d: &Document, base: LinkBase) -> Vec<LinkedFile> {
-    let mut seen = BTreeSet::new();
+    let mut seen: BTreeSet<ShownLink> = BTreeSet::new();
+    // Each place is looked at once and each file found is read once, whatever content is shown of it.
+    let mut located: BTreeMap<LinkPlace, Option<String>> = BTreeMap::new();
+    let mut read: BTreeMap<String, Option<Arc<Vec<u8>>>> = BTreeMap::new();
     let mut out: Vec<LinkedFile> = vec![];
-    // The index in `out` by stored path, path found and hash of a missing file.
+    // The index in `out` by stored path, path found and [`LinkedFile::held_hash`].
     let mut index: BTreeMap<(String, Option<String>, Option<String>), usize> = BTreeMap::new();
     for g in groups(d, None) {
-        // Hashed once for the relative paths of a group, and only when a file is missing.
+        // Hashed once for the relative paths of a group, and only when a file isn't read.
         let held = std::cell::LazyCell::new(|| held_file(d, &g).map(|bytes| (hash_bytes(&bytes), bytes)));
         let held_bytes = || held.as_ref().map(|(_, bytes)| bytes.clone());
         let hash = || held.as_ref().map(|(hash, _)| hash.clone()).or_else(|| g.link.hash.clone());
         for link in g.links() {
-            if !seen.insert(link_place(&link)) {
+            let place = link_place(&link);
+            let shown = (place.clone(), g.key.clone());
+            if !seen.insert(shown.clone()) {
                 continue;
             }
-            let found = locate(&link, base);
-            let found_path = found.as_ref().map(|f| f.path.clone());
-            let missing_hash = if found.is_none() { hash() } else { None };
-            let file = (link.path.clone(), found_path.clone(), missing_hash.clone());
+            let found_path = located
+                .entry(place)
+                .or_insert_with(|| {
+                    let mut found = locate(&link, base)?;
+                    let path = found.path.clone();
+                    read.entry(path.clone()).or_insert_with(|| found.read().ok());
+                    Some(path)
+                })
+                .clone();
+            let bytes = found_path.as_ref().and_then(|path| read.get(path)?.clone());
+            let held_hash = if bytes.is_none() { hash() } else { None };
+            let file = (link.path.clone(), found_path.clone(), held_hash.clone());
             if let Some(known) = index.get(&file).and_then(|&i| out.get_mut(i)) {
-                known.relatives.push(link.relative);
+                known.links.push(shown);
                 if known.bytes.is_none() {
                     known.bytes = held_bytes();
                 }
                 continue;
             }
             index.insert(file, out.len());
-            let bytes = found.and_then(|mut f| f.read().ok()).or_else(held_bytes);
+            let bytes = bytes.or_else(held_bytes);
             let name = link.name().to_string();
-            out.push(LinkedFile { path: link.path, relatives: vec![link.relative], name, missing_hash, found_path, bytes });
+            out.push(LinkedFile { path: link.path, links: vec![shown], name, held_hash, found_path, bytes });
         }
     }
     out
@@ -7132,7 +7142,7 @@ mod tests {
         let mut read: Vec<_> = files
             .iter()
             .map(|file| {
-                let mut relatives: Vec<_> = file.relatives.iter().flatten().map(String::as_str).collect();
+                let mut relatives: Vec<_> = file.links.iter().filter_map(|((_, relative), _)| relative.as_deref()).collect();
                 relatives.sort_unstable();
                 (relatives, file.bytes.as_ref().unwrap().to_vec())
             })

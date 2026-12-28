@@ -876,6 +876,63 @@ fn package_keeps_apart_the_held_content_of_files_missing_at_one_path() {
     assert_eq!(read, [RED, RED, BLUE].map(|color| png(600, 300, color)));
 }
 
+/// Places `dir/x.png` twice as red and once more after it became blue, in a session whose document is
+/// `dir/doc.vectorcraft`. The three links have one place.
+fn placed_as_two_versions(dir: &Folder) -> (Session, [NodeId; 3]) {
+    let path = dir.file("x.png");
+    let mut s = session();
+    write(&path, &png(600, 300, RED));
+    let [first, second] = [(); 2].map(|()| place(&mut s, &path));
+    write(&path, &png(600, 300, BLUE));
+    let ids = [first, second, place(&mut s, &path)];
+    s.doc_mut().unwrap().path = Some(dir.file("doc.vectorcraft"));
+    let links = ids.map(|id| image(&s, id).link.unwrap());
+    assert!(links.iter().all(|l| (&l.path, &l.relative) == (&links[0].path, &links[0].relative)), "one place");
+    (s, ids)
+}
+
+/// Objects that hold different versions of one missing file are each packaged with the version they
+/// show, and those that show one version share its copy.
+#[test]
+fn package_copies_each_version_held_of_one_missing_file() {
+    let dir = Folder::new("package-held-versions");
+    let (mut s, ids) = placed_as_two_versions(&dir);
+    std::fs::remove_file(dir.file("x.png")).unwrap();
+    let (r, folder) = package(&mut s, &dir);
+    assert_eq!((&r["links"], &r["missingLinks"]), (&json!(2), &json!([])), "{r}");
+    let doc = folder.join("doc.vectorcraft");
+    assert_eq!(ids.map(|id| packaged_bytes(&doc, id)), [RED, RED, BLUE].map(|color| png(600, 300, color)));
+}
+
+/// Objects that show different versions of one file that is found are all packaged with that file.
+#[test]
+fn package_copies_a_file_that_is_found_once_for_every_version_shown() {
+    let dir = Folder::new("package-found-versions");
+    let (mut s, ids) = placed_as_two_versions(&dir);
+    let (r, folder) = package(&mut s, &dir);
+    assert_eq!((&r["links"], &r["missingLinks"]), (&json!(1), &json!([])), "{r}");
+    let doc = folder.join("doc.vectorcraft");
+    assert_eq!(ids.map(|id| packaged_bytes(&doc, id)), [BLUE; 3].map(|color| png(600, 300, color)));
+}
+
+/// The versions held of a file that is there but can't be read are packaged as those of a missing one.
+#[cfg(unix)]
+#[test]
+fn package_copies_each_version_held_of_an_unreadable_file() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = Folder::new("package-unreadable-versions");
+    let (mut s, ids) = placed_as_two_versions(&dir);
+    let path = dir.file("x.png");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    // Where permissions don't hold (root), the file is read.
+    let enforced = std::fs::read(&path).is_err();
+    let (r, folder) = package(&mut s, &dir);
+    let (links, colors) = if enforced { (2, [RED, RED, BLUE]) } else { (1, [BLUE; 3]) };
+    assert_eq!((&r["links"], &r["missingLinks"]), (&json!(links), &json!([])), "{r}");
+    let doc = folder.join("doc.vectorcraft");
+    assert_eq!(ids.map(|id| packaged_bytes(&doc, id)), colors.map(|color| png(600, 300, color)));
+}
+
 /// The links of a placed document are packaged by the same rule, and the content it holds of a
 /// missing file is told from the content the packaged document holds of a file missing at that path.
 #[test]
