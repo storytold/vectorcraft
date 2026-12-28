@@ -20,7 +20,8 @@
 //!   `%AI7_GridSettings` (§2.1.1), and the version comment `%%AI8_CreatorVersion`
 //!   ([`CREATOR_VERSION`]); with patterns, `%%VectorCraftPatternRasterSpace: CanvasOrigin`
 //!   ([`PATTERN_RASTER_CANVAS`]); in an EPS, `%%VectorCraftTemplateLayers: Flagged`
-//!   ([`TEMPLATE_LAYERS_FLAGGED`]).
+//!   ([`TEMPLATE_LAYERS_FLAGGED`]); with a text document, `%%VectorCraftLastLines: Direction`
+//!   ([`LAST_LINES_BY_DIRECTION`]).
 //! - Setup: the gradients the art uses as `n Bn` and a definition of each (§3.5: `%AI5_BeginGradient:
 //!   (name)`, `(name) type stops Bd`, `[`, each stop on a `%_` line as `color style opacity 6 midpoint
 //!   rampPoint Bs`, `BD`, `%AI5_EndGradient`), those only the swatches use in a non-printing block
@@ -142,7 +143,7 @@
 //!   one paint, `/SimpleStyle :`, which holds the pattern or gradient and its place in the document,
 //!   a pattern's in the symbol the type is in), the alignment, indents, spacing, hyphenation,
 //!   justification options, tab stops and direction of each paragraph, and the frame:
-//!   point type's point and matrix, area type's frame, rows, columns, gutters and first baseline,
+//!   point type's point and matrix, area type's frame, rows, columns, gutters, inset and first baseline,
 //!   type on a path's path and span, vertical type, and the frames a threaded story flows through.
 //! - Symbols, as the reader reads them ([`crate::import`]'s `.ai` reader, `read.rs`): every symbol
 //!   of the document defined in the setup after the patterns, in a non-printing block
@@ -174,7 +175,9 @@
 //!   nor in a symbol's art when it is an instance; the last three when they are written live,
 //!   and a group holding any of the last four when all of them are) with live effects or linked to a
 //!   graphic style is written as its drawn look (`u`, its vector art as its geometry effects leave it,
-//!   without shadows, glows or feathers, `U`, its transparency, `0 0 Xd`, `6 () XW`), then the
+//!   `U`, its transparency, `0 0 Xd`, `6 () XW`; with [`AiEditingOptions::effect_pixels`], what the
+//!   shadows, glows, feathers and blurs of a path, group or type draw, as images and opacity
+//!   masks), then the
 //!   object itself on `%_` lines (its points painted with nothing, or with its bottom gradient fill; a
 //!   group with its members; an instance's, mesh's, blend's or envelope's record) with its name and opacity
 //!   mask, then `1 (style) XW`. So is a path or compound path without either that has several fills
@@ -369,7 +372,8 @@ mod read_symbols;
 mod writer;
 mod zstd;
 pub(crate) use vectorcraft_eps_read::ai_editing::{
-    COMPACT_UNLINKED_MASK, CREATOR_TEXT, IMAGES_IN_PROFILE, LAYER_MASK_KEY, PATTERN_RASTER_CANVAS, SUBLAYER_KEY, TEMPLATE_LAYERS_FLAGGED,
+    COMPACT_UNLINKED_MASK, CREATOR_TEXT, IMAGES_IN_PROFILE, LAST_LINES_BY_DIRECTION, LAYER_MASK_KEY, PATTERN_RASTER_CANVAS, SUBLAYER_KEY,
+    TEMPLATE_LAYERS_FLAGGED,
 };
 
 use program::Program;
@@ -484,6 +488,9 @@ pub struct AiEditingOptions {
     /// assigned profile gets none. The pixels of RGB images are converted to an RGB profile, as
     /// they show; other colors are written as they are without it.
     pub embed_profiles: bool,
+    /// Draw the shadows, glows, feathers and blurs of paths, groups and type into their drawn looks,
+    /// which other apps show until the object is edited. Without it the looks lack them.
+    pub effect_pixels: bool,
 }
 
 /// The editing data and what it couldn't hold.
@@ -730,6 +737,7 @@ fn export_held_inner(
     let mut w = Writer::new(doc, to_art, origin);
     w.images_in_profile = profile.is_some() && doc.color_mode == vectorcraft_doc::ColorMode::Rgb;
     w.version = o.version;
+    w.effect_pixels = o.effect_pixels;
     w.template_settings = eps_page.is_some();
     w.eps_page = eps_page.map(|page| page.abs());
     // On a large canvas the layers' symbol instances are written as their art.
@@ -1879,6 +1887,9 @@ fn header(doc: &Document, o: &AiEditingOptions, w: &Writer, art: Rect, first: Re
     }
     if w.template_settings {
         let _ = writeln!(s, "%{TEMPLATE_LAYERS_FLAGGED}");
+    }
+    if !w.texts.is_empty() {
+        let _ = writeln!(s, "%{LAST_LINES_BY_DIRECTION}");
     }
     // The user and the organization (§2.1.1).
     ps::push_comment(&mut s, "%%For: ", &format!("{} ()", ps::bytes(doc.metadata.author.as_bytes())));

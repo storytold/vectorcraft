@@ -12,7 +12,7 @@ use super::{
 };
 use crate::import::ai::obj::ReadAs;
 use crate::import::ai::type_paint::NewNames;
-use crate::import::ai::{NameEncoding, StepRoom, for_copies};
+use crate::import::ai::{EVEN_ALONG_CURVES_KEY, NameEncoding, StepRoom, for_copies};
 use vectorcraft_doc::graph::{MAX_GRAPH_CATEGORIES, MAX_GRAPH_CSV, MAX_GRAPH_SERIES, drop_blank_data, value_csv};
 use vectorcraft_doc::separated::MAX_NAME;
 use vectorcraft_doc::{DataSet, DataValue, GraphicStyle, Guide, ImageBlob, PatternDef, Symbol, TextWrap, Variable, VariableKind, Variables};
@@ -517,6 +517,14 @@ pub(crate) fn slot_frame(name: Option<&str>) -> usize {
 /// The name of the text slot for type that a look draws (`1 /FreeUndo`): [`TEXT_SLOT`] with no
 /// story, as [`slot_of`] reads it.
 pub(crate) const LOOK_SLOT: &str = "\u{0}text:look";
+
+/// The artboard that the header of the legacy program `ps` of a `.ai` gives, in art space: the one
+/// its layers are read with ([`Reader::first_board`]). `None` without one.
+pub(crate) fn program_artboard(ps: &[u8]) -> Option<Rect> {
+    let mut header = Reader::header_of(ps, NameEncoding::default());
+    header.legacy_ai = true;
+    header.first_board().filter(|board| board.width() > 0.0 && board.height() > 0.0)
+}
 
 /// The artboards (names, and rects in art space) of the editing data `data` that [`read`] can't
 /// read as a whole, as far as it gets: where to put the pages of its PDF part instead, and what to
@@ -1629,6 +1637,23 @@ impl<'a> Reader<'a> {
         Ok(())
     }
 
+    /// Notes an object that is a blend's key object or spine.
+    fn blend_role(&mut self, o: &Obj) {
+        if let Some(kind) = o.text("ShapeBlendPathType")
+            && let Some(id) = self.last_object().map(|n| n.id)
+            && self.blend_roles.len() < 100_000
+        {
+            let detail = match kind.as_str() {
+                "K" => o.text("ShapeBlendPathID"),
+                "S" if matches!(o.get(EVEN_ALONG_CURVES_KEY), Some([V::Num(on), V::Name(ty)]) if *on == 1.0 && ty == "Bool") => {
+                    Some(EVEN_ALONG_CURVES_KEY.to_string())
+                }
+                _ => None,
+            };
+            self.blend_roles.insert(id, (kind, detail));
+        }
+    }
+
     /// An object's dictionary: its name (`AIArtName`, or the XML id `AI10_ArtUID`), the opacity
     /// mask it may carry, and in a pattern's definition the mark of the tile's box
     /// (`AIPattern_Editor_Backing_Tile_Rect`), which leaves that box out of the art. An error when
@@ -1672,13 +1697,7 @@ impl<'a> Reader<'a> {
         self.perspective_art(o);
         self.placed_page(o);
         self.trace_dictionary(o);
-        // A blend's key object or spine.
-        if let Some(kind) = o.text("ShapeBlendPathType")
-            && let Some(id) = self.last_object().map(|n| n.id)
-            && self.blend_roles.len() < 100_000
-        {
-            self.blend_roles.insert(id, (kind, o.text("ShapeBlendPathID")));
-        }
+        self.blend_role(o);
         // An envelope (a distortion, `AIDeformStyle` / `DeformValue`) is written on `%_` lines as
         // a group holding the mesh that shapes it (or its contents, while they are being edited);
         // the distorted art the file's PDF part draws follows on plain lines. That group isn't
@@ -1924,12 +1943,16 @@ impl<'a> Reader<'a> {
     /// Art space → where the art being read goes: the document, or while a pattern's definition is
     /// read, the pattern's space (y down). A symbol's definition is written in the symbol's space,
     /// except an envelope's contents in its dictionary (its `AIDeformArtKey` block), which are in the
-    /// canvas's space, y down (in the symbol's space in a file without a template box).
+    /// canvas's space, y down (in the symbol's space in a file without a template box). A definition
+    /// in the form of versions 10 to 13 is written in art space
+    /// ([`SymbolHead::art_space`](super::types::SymbolHead::art_space)), and the symbol's space is the
+    /// canvas's, where its instances' `TransformMatrix` takes the art from.
     pub(crate) fn space(&mut self) -> Affine {
         if self.pattern.is_some() {
             FLIP
-        } else if self.symbol.is_some() {
+        } else if let Some(head) = &self.symbol {
             match self.canvas_origin() {
+                Some(o) if head.art_space => Affine::new([1.0, 0.0, 0.0, -1.0, o.x, o.y]),
                 Some(o) if !self.envelope_blocks.is_empty() => Affine::translate(-o.to_vec2()),
                 _ => Affine::IDENTITY,
             }
@@ -2250,7 +2273,7 @@ impl<'a> Reader<'a> {
             return None;
         }
         let drafts = std::mem::take(&mut self.brush_drafts);
-        let settings_unread = brush::settings_unread(&drafts, &self.brushes_kept.taken, &self.brush_art);
+        let (settings_unread, folds_unread) = brush::settings_unread(&drafts, &self.brushes_kept.taken, &self.brush_art);
         let (lib, left_out) = brush::finish_brushes(drafts, &self.brushes_kept.taken, &self.brush_art, self.brush_order.as_deref());
         let used: std::collections::HashSet<NodeId> = lib.iter().flat_map(|b| b.art()).map(|a| a.id).collect();
         for (name, art) in &self.brush_art {
@@ -2265,6 +2288,9 @@ impl<'a> Reader<'a> {
         }
         if settings_unread > 0 {
             notes.push(brush::settings_unread_note(settings_unread));
+        }
+        if folds_unread > 0 {
+            notes.push(brush::folds_unread_note(folds_unread));
         }
         Some((lib, notes))
     }
@@ -2879,6 +2905,7 @@ impl<'a> Reader<'a> {
             canvas_scale: self.canvas_scale,
             symbols_own_size: self.symbols_own_size,
             symbol_scale: symbol_scale.unwrap_or(1.0),
+            says_hidden: self.says_hidden,
             symbol_guides: self.symbol_guides,
             template_layers_flagged: self.template_layers_flagged,
             xml_ids: self.xml_ids,

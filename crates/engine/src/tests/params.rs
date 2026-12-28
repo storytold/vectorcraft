@@ -181,6 +181,8 @@ fn an_effect_parameter_without_a_default_is_held_to_its_type() {
         ("distort.transform", json!({"moveMap": [1, 0, 0]}), "`moveMap` must be four finite coefficients [a, b, c, d]"),
         ("distort.transform", json!({"referenceMap": "x"}), "`referenceMap` must be four finite coefficients [a, b, c, d]"),
         ("distort.transform", json!({"scaleSharesSwapped": 1}), "`scaleSharesSwapped` must be true or false"),
+        ("distort.twist", json!({"strokeBounds": 1}), "`strokeBounds` must be true or false"),
+        ("warp.arc", json!({"strokeBounds": "yes"}), "`strokeBounds` must be true or false"),
     ] {
         assert_eq!(refusal("effect.apply", apply(effect, params.clone())), why, "{effect} {params}");
         assert_eq!(refusal("appearance.addEffect", apply(effect, params.clone())), why, "{effect} {params}");

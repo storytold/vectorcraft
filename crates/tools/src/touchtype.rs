@@ -185,7 +185,7 @@ fn char_box(t: &TextObject, lay: &TextLayout, gi: usize) -> Option<CharBox> {
         start: g.byte,
         quad,
         pen,
-        pivot: m * g.pivot,
+        pivot: m * g.turn_center,
         along: if g.rtl { -d } else { d },
         up,
         ex,

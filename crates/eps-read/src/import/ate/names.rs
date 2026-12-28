@@ -99,7 +99,7 @@ const PARA_SHEET_SET: [Key; 2] = set(Kind::ParaSheetEntry);
 const FRAME_SET: [Key; 2] = set(Kind::FrameEntry);
 
 /// The character features the reader looks at.
-const CHAR_FEATURES: [Key; 26] = [
+const CHAR_FEATURES: [Key; 37] = [
     ("Font", "0", Kind::Other),
     ("FontSize", "1", Kind::Other),
     ("AutoLeading", "4", Kind::Other),
@@ -112,6 +112,17 @@ const CHAR_FEATURES: [Key; 26] = [
     ("AutoKern", "11", Kind::Other),
     ("FontCaps", "12", Kind::Other),
     ("FontBaseline", "13", Kind::Other),
+    ("StrikethroughPosition", "15", Kind::Other),
+    ("UnderlinePosition", "16", Kind::Other),
+    ("Ligatures", "18", Kind::Other),
+    ("DiscretionaryLigatures", "19", Kind::Other),
+    ("ContextualLigatures", "20", Kind::Other),
+    ("Fractions", "23", Kind::Other),
+    ("Ordinals", "24", Kind::Other),
+    ("Swash", "25", Kind::Other),
+    ("Titling", "26", Kind::Other),
+    ("StylisticAlternates", "28", Kind::Other),
+    ("FigureStyle", "30", Kind::Other),
     ("BaselineDirection", "35", Kind::Other),
     ("Language", "38", Kind::Other),
     ("LeftAki", "49", Kind::Other),
@@ -129,7 +140,7 @@ const CHAR_FEATURES: [Key; 26] = [
 ];
 
 /// The paragraph features the reader looks at.
-const PARA_FEATURES: [Key; 26] = [
+const PARA_FEATURES: [Key; 30] = [
     ("Justification", "0", Kind::Other),
     ("FirstLineIndent", "1", Kind::Other),
     ("StartIndent", "2", Kind::Other),
@@ -147,11 +158,15 @@ const PARA_FEATURES: [Key; 26] = [
     ("WordSpacing", "17", Kind::Other),
     ("LetterSpacing", "18", Kind::Other),
     ("GlyphSpacing", "19", Kind::Other),
+    ("SingleWordJustification", "20", Kind::Other),
+    ("Hanging", "21", Kind::Other),
     ("KeepTogether", "23", Kind::Other),
     ("BurasagariType", "24", Kind::Other),
     ("KinsokuOrder", "25", Kind::Other),
+    ("KurikaeshiMojiShori", "26", Kind::Other),
     ("Kinsoku", "27", Kind::Other),
     ("MojiKumiTable", "28", Kind::Other),
+    ("EveryLineComposer", "29", Kind::Other),
     ("TabStops", "30", Kind::TabStops),
     ("DefaultTabWidth", "31", Kind::Other),
     ("DefaultStyle", "32", Kind::CharFeatures),
@@ -230,6 +245,7 @@ impl Kind {
                 ("TextOnPathTRange", "6", K::Other),
                 ("RowGutter", "7", K::Other),
                 ("ColumnGutter", "8", K::Other),
+                ("Spacing", "9", K::Other),
                 ("FirstBaselineAlignment", "10", K::FirstBaseline),
                 ("PathData", "11", K::PathOptions),
             ],
@@ -254,7 +270,9 @@ impl Kind {
             K::CharFeatures => &CHAR_FEATURES,
             K::ParaFeatures => &PARA_FEATURES,
             K::TabStops => &[("TabStops", "0", K::TabStop)],
-            K::TabStop => &[("TabAdvance", "0", K::Other), ("TabType", "1", K::Other)],
+            K::TabStop => {
+                &[("TabAdvance", "0", K::Other), ("TabType", "1", K::Other), ("TabLeader", "2", K::Other), ("DecimalCharacter", "3", K::Other)]
+            }
             K::Paint => &[("StreamTag", "99", K::Other), ("Color", "0", K::Color), ("CAIKnownStyleID", "5", K::Other)],
             K::Color => &[("Type", "0", K::Other), ("Values", "1", K::Other)],
             K::Other => &[],
@@ -369,6 +387,13 @@ mod tests {
         assert_eq!(numbered(named), parse("/0 << /3 << /0 [ << /0 << /0 (YakumonoHankaku) >> >> ] >> >> /1 << /3 << /28 0 /27 /nil >> >>"));
     }
 
+    #[test]
+    fn a_paragraphs_hanging_repeat_and_composer_settings_by_name_are_numbered() {
+        let named =
+            parse("/DocumentObjects << /OriginalNormalParagraphFeatures << /Hanging true /KurikaeshiMojiShori false /EveryLineComposer false >> >>");
+        assert_eq!(numbered(named), parse("/1 << /3 << /21 true /26 false /29 false >> >>"));
+    }
+
     /// The character attributes a paragraph sheet gives its type have the keys of a character sheet's.
     #[test]
     fn a_paragraph_sheets_character_attributes_by_name_are_numbered() {
@@ -377,6 +402,17 @@ mod tests {
              /Features << /StartIndent 3 /DefaultStyle << /FontSize 18 /Tracking 5 >> >> >> >> ] >> >>",
         ));
         assert_eq!(doc, parse("/0 << /6 << /0 [ << /0 << /0 (Body) /5 << /2 3 /32 << /1 18 /8 5 >> >> >> >> ] >> >>"));
+    }
+
+    /// Files saved for version 11 name an area frame's inset `Spacing`: key 9 of its frame data,
+    /// beside the gutters.
+    #[test]
+    fn an_area_frame_s_inset_by_name_is_key_9() {
+        let doc = numbered(parse(
+            "/DocumentResources << /TextFrameSet << /Resources [ << /Resource << /Data << /Type 1 /ColumnCount 2 \
+             /ColumnGutter 18.0 /Spacing 5.0 >> >> >> ] >> >>",
+        ));
+        assert_eq!(doc, parse("/0 << /8 << /0 [ << /0 << /2 << /0 1 /4 2 /8 18.0 /9 5.0 >> >> >> ] >> >>"));
     }
 
     #[test]
@@ -395,6 +431,25 @@ mod tests {
              /SubscriptPosition 0.125 /SmallCapSize 0.8 >> /OriginalNormalStyleFeatures << /FontBaseline 2 >> >>",
         ));
         assert_eq!(doc, parse("/1 << /0 << /3 0.5 /4 0.25 /5 0.4 /6 0.125 /7 0.8 >> /2 << /13 2 >> >>"));
+    }
+
+    /// A character's lines and OpenType settings, and a tab stop's leader and decimal character, take
+    /// the numbers the reader looks them up by.
+    #[test]
+    fn lines_open_type_settings_and_tab_leaders_take_their_numbers() {
+        let doc = numbered(parse(
+            "/DocumentObjects << /OriginalNormalStyleFeatures << /StrikethroughPosition 1 /UnderlinePosition 2 /Ligatures false \
+             /DiscretionaryLigatures true /ContextualLigatures false /Fractions true /Ordinals true /Swash true /Titling true \
+             /StylisticAlternates true /FigureStyle 2 >> /OriginalNormalParagraphFeatures << /TabStops << /TabStops [ \
+             << /TabAdvance 40 /TabType 3 /TabLeader (.) /DecimalCharacter (,) >> ] >> >> >>",
+        ));
+        assert_eq!(
+            doc,
+            parse(
+                "/1 << /2 << /15 1 /16 2 /18 false /19 true /20 false /23 true /24 true /25 true /26 true /28 true /30 2 >> \
+                 /3 << /30 << /0 [ << /0 40 /1 3 /2 (.) /3 (,) >> ] >> >> >>"
+            )
+        );
     }
 
     #[test]

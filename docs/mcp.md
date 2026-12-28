@@ -5072,7 +5072,10 @@ switch), is refused the same way:
 
 A key the effect has a default for takes a value of its default's type. A key only the `params` text names takes the
 type the effect reads: the earlier 3D `perspective`, `lightAzimuth` and `lightElevation` and Scribble's `variation` are
-numbers, an Outline Stroke's `width` is a number and a Gaussian Blur's `linear` is true or false. A number written as
+numbers, an Outline Stroke's `width` is a number, and a Gaussian Blur's `linear` and the `onArt` of Outline Stroke,
+Scribble and Convert to Shape are true or false. With `onArt` on, these effects work on what the fills and strokes draw.
+`effect.apply` and `effect.setParams` accept `onArt: true` on a whole path or compound path (`item: null`).
+The option defaults to false. A number written as
 text (`"10 pt"`), `true` for a number, `1` for a switch and `null` for either are refused; a key left out keeps its
 default. The `style` of Crop Marks must be `roman` or `japanese`. An installed plug-in effect's parameters take the
 types its manifest gives them. A step of `command.batch` gets the same error, and the document and its undo history
@@ -14845,6 +14848,18 @@ a Pathfinder effect's name or a double-click on its row in the Appearance panel 
 Mix's dialog also has Mixing Rate). A stored precision out of range opens at the bound, and OK keeps the stored value
 unless Precision is set.
 
+Hard Mix and Soft Mix mix the top fill that paints of each member that covers a face. When all the fills are gray they mix
+as gray, when they are RGB or gray they mix as RGB, and otherwise they mix as CMYK. Hard Mix takes the highest amount of
+each ink, which in RGB is the lowest value of each of red, green and blue. Soft Mix averages the fills: the front one
+counts in full, and each one behind it counts `mixingRate` percent as much as the one in front of it. A face that one
+fill covers keeps that fill, and one with a gradient or pattern in front keeps the front fill. Outline draws its edges as
+hairlines of 0.25 pt.
+
+`afterPaint` (true or false, false when it is missing) applies a Pathfinder effect after the group's fills and strokes, as
+a `.ai` file can hold it. Add, Intersect and Exclude then draw nothing. Subtract and Minus Back leave the members as they
+are. Crop leaves the front object without its stroke, or what it crops when that object has no fill. The other
+operations ignore it. The group's own fills and strokes still paint over what the operation leaves.
+
 On type, a Pathfinder effect combines the letters, with the underlines and strikethroughs, each in the paint of its
 run: the canvas, exports, `effect.expandAppearance` and `type.createOutlines` have the shapes it leaves, and the type
 stays editable. The art of color glyphs, inline graphics and the painted frame or path of the type take no part. The
@@ -19382,15 +19397,16 @@ stroke as a stroke, and opening a file reads the outlines it defines
 it writes ordinary character strokes with their lobes and warns. Outlining type preserves the trimmed appearance.
 Inside- and outside-aligned character strokes are written as outlines. With trimming off, a plain, solid, centered
 stroke paints up to half its width along the curve's normals. `blackOnScreen`
-(Appearance of Black › On Screen, `accurate` by default) sets how the canvas shows pure CMYK black, black ink alone
+(Appearance of Black › On Screen, `rich` by default) sets how the canvas shows pure CMYK black, black ink alone
 at 100%: `accurate` shows it through the CMYK profile, a dark grey, and `rich` shows it as RGB black. Rich blacks,
 black tints and images show the same either way, and exports are unchanged. `blackOutput` (Appearance of Black ›
-Printing / Exporting, `accurate` by default) does the same for RGB raster exports (`document.export`,
+Printing / Exporting, `rich` by default) does the same for RGB raster exports (`document.export`,
 `document.serialize`, `document.exportSelection`, `document.exportForScreens`, `document.exportForOffice`,
 `document.exportForWeb`), for the artboard renders of `screenshot`, `render_preview` and `document.compare`, which
 draw as a PNG export does, for Print as Bitmap, and for the art's colors (not its images or art the job draws as pixels) in a print job of a CMYK
 document written with `documentColors: "srgb"`: `rich` draws pure CMYK black as RGB black in the pixels; CMYK ink
-exports and the document's colours stay as they are. `antiAliasedBitmaps` (off by default;
+exports and the document's colours stay as they are. Preferences saved before `defaultsVersion` 2 switch both to
+`rich` once. `antiAliasedBitmaps` (off by default;
 desktop app): in View › Pixel Preview, on softens placed and embedded bitmaps; off, their pixels stay hard-edged.
 `smoothBitmaps` (Display Bitmaps as Anti-aliased Images, off by default): the same choice for the canvas unless
 Pixel Preview draws its own pixel raster, which requires a document pixel larger than a screen pixel and a region
@@ -29649,6 +29665,12 @@ along that side are shares of the other side. While `distortAppearance` is on, t
 is off, the content maps from its geometric bounds. Leaving Edit Contents measures the margins again when the content's
 strokes reach differently than when Edit Contents began, and always for an envelope whose file opened in Edit Contents.
 New envelopes have no margins, and no command sets them.
+
+With `keepStrokeWeight`, which needs `distortAppearance` and goes off with it, the strokes of paths in an envelope
+paint along the distorted paths at their own weight, as those of type do, and geometry effects still bend. An envelope
+opened from a `.ai` that draws its strokes so has it on. `object.envelope.options` sets it, and `object.envelope.info`
+reports it when it is on. New envelopes have it off unless `object.envelope.options` turned it on with no envelope
+selected.
 
 `object.envelope.release` gives back the content and the envelope's shape (a grey gradient mesh for warp and mesh
 envelopes, the path for a top-object envelope); the content keeps the envelope's opacity, blend mode and opacity mask

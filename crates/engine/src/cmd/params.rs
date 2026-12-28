@@ -556,7 +556,7 @@ pub(crate) fn check_effect_halftone_inks(id: &str, effect: &str, params: &Value)
 
 /// The Pathfinder Options in `params` of a Pathfinder effect (`effect`), as command `id` was given
 /// them: `precision` a number of points from 0.001 to 10, and `removeRedundantPoints` and
-/// `removeUnpainted` true or false. `effect.apply` and `effect.setParams` run this themselves
+/// `removeUnpainted` true or false, as `afterPaint` is. `effect.apply` and `effect.setParams` run this themselves
 /// before they edit, as they run [`check_effect_color`].
 pub(crate) fn check_effect_pathfinder(id: &str, effect: &str, params: &Value) -> Result<()> {
     use vectorcraft_render::effects;
@@ -568,7 +568,7 @@ pub(crate) fn check_effect_pathfinder(id: &str, effect: &str, params: &Value) ->
     {
         return Err(bad(id, "precision must be from 0.001 to 10 pt"));
     }
-    for key in ["removeRedundantPoints", "removeUnpainted"] {
+    for key in ["removeRedundantPoints", "removeUnpainted", effects::PATHFINDER_AFTER_PAINT] {
         if params.get(key).is_some_and(|v| !v.is_boolean()) {
             return Err(bad(id, format!("`{key}` must be true or false")));
         }
@@ -619,8 +619,9 @@ fn check_effect_types(id: &str, effect: &str, params: &Value) -> Result<()> {
 /// A value of the type effect `effect` reads for `key`, a parameter its params description names
 /// without a dialog default: the earlier 3D Perspective and light (`perspective`, `lightAzimuth`,
 /// `lightElevation`) and Scribble `variation` are numbers, an Outline Stroke's `width` is a number
-/// and a Gaussian Blur's `linear` is true or false. A Pathfinder effect's `precision` is a number and
-/// its `removeRedundantPoints` and `removeUnpainted` are true or false. A Glass, Texturizer or Rough
+/// and a Gaussian Blur's `linear`, a Warp's or Twist's `strokeBounds` and the `onArt` of Outline
+/// Stroke, Scribble and Convert to Shape are true or false. A Pathfinder effect's `precision` is a number and
+/// its `removeRedundantPoints`, `removeUnpainted` and `afterPaint` are true or false. A Glass, Texturizer or Rough
 /// Pastels `textureImage`, an SVG filter's `name` and `xml`, a Warp's `version`, the `style` of Crop
 /// Marks, Mosaic Tiles' and Patchwork's `_scaled` and an Extrude & Bevel's custom `bevelName` and
 /// `bevelProfile` have checks of their own; they aren't listed.
@@ -632,9 +633,13 @@ pub(crate) fn undefaulted_type(effect: &str, key: &str) -> Option<Value> {
         "variation" if effect == "stylize.scribble" => number(),
         "width" if effect == "path.outlineStroke" => number(),
         "linear" if effect == "blur.gaussian" => Some(Value::Bool(false)),
+        effects::STROKE_BOUNDS if effects::takes_stroke_bounds(effect) => Some(Value::Bool(false)),
+        "onArt" if effects::takes_on_art(effect) => Some(Value::Bool(false)),
         "scaleSharesSwapped" if effect == "distort.transform" => Some(Value::Bool(false)),
         "precision" if effects::takes_pathfinder_options(effect) => number(),
-        "removeRedundantPoints" | "removeUnpainted" if effects::takes_pathfinder_options(effect) => Some(Value::Bool(false)),
+        "removeRedundantPoints" | "removeUnpainted" | effects::PATHFINDER_AFTER_PAINT if effects::takes_pathfinder_options(effect) => {
+            Some(Value::Bool(false))
+        }
         _ => None,
     }
 }

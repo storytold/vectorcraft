@@ -48,6 +48,18 @@ impl Effect {
     pub fn goes_on_art(&self) -> bool {
         !(self.visible && self.id.starts_with("pathfinder."))
     }
+
+    /// Whether this Pathfinder effect has the parameter that applies it after the fills and strokes of
+    /// its group.
+    pub fn is_after_paint(&self) -> bool {
+        self.params.get("afterPaint").and_then(serde_json::Value::as_bool) == Some(true)
+    }
+
+    /// Whether this is a Subtract or Minus Back that applies after the paint, which leaves the members
+    /// as they are.
+    pub fn leaves_members(&self) -> bool {
+        matches!(self.id.as_str(), "pathfinder.subtract" | "pathfinder.minusBack") && self.is_after_paint()
+    }
 }
 
 fn yes() -> bool {
@@ -136,6 +148,9 @@ pub struct StrokeLayer {
     /// Transient owner of a linked brush. Its name stays local to that file.
     #[serde(skip)]
     pub brush_placement: Option<std::sync::Arc<str>>,
+    /// Hidden in the clipping path's fill pass but still used for stroke bounds.
+    #[serde(skip)]
+    pub measure_in_clip_fill: bool,
     /// Weight in points.
     pub width: f64,
     #[serde(default, skip_serializing_if = "crate::skip::is_default")]
@@ -287,6 +302,7 @@ impl StrokeLayer {
             source_inks: None,
             plate_source: None,
             brush_placement: None,
+            measure_in_clip_fill: false,
             width,
             cap: LineCap::Butt,
             join: LineJoin::Miter,

@@ -30,6 +30,9 @@ fn synthetic_glyphs(specs: &[(usize, usize, f64, char)]) -> Vec<SGlyph> {
             spacing: 0.0,
             bshift: 0.0,
             rotation: 0.0,
+            turns_in_cell: false,
+            turn: None,
+            flat_turn_center: None,
             ascent: 8.0,
             descent: 2.0,
             leading: 0.0,
@@ -145,6 +148,7 @@ fn composition_trim_stays_along_the_line_when_a_character_rotates() {
             glyph.bshift = 4.0;
             glyph.kern_shift = 3.0;
             glyph.rotation = rotation;
+            glyph.turn = (rotation != 0.0).then_some(crate::shape::Turn { cell: 15.0, own: 10.0, up: 6.0, width: 30.0 });
             glyph.lead = lead;
             let mut cx = Ctx {
                 on_path: angle != 0.0,
@@ -172,11 +176,13 @@ fn composition_trim_stays_along_the_line_when_a_character_rotates() {
             assert!(!trimmed.outline.elements().is_empty(), "fixture has drawn geometry");
             let shift = trimmed.xf * Point::ZERO - plain.xf * Point::ZERO;
             assert!((shift - expected).hypot() < 1e-9, "line {angle}, character {rotation}: {shift:?} versus {expected:?}");
-            let pivot_shift = trimmed.xf * trimmed.pivot - plain.xf * plain.pivot;
-            assert!((pivot_shift - expected).hypot() < 1e-9, "composition moves the turning point along the line: {pivot_shift:?}");
+            let center_shift = trimmed.xf * trimmed.turn_center - plain.xf * plain.turn_center;
+            assert!((center_shift - expected).hypot() < 1e-9, "composition moves the turning center along the line: {center_shift:?}");
             let unrotated = draw(0.0, 5.0);
             let actual = (trimmed.xf * trimmed.unturned).as_coeffs();
-            assert!(actual.iter().zip(unrotated.xf.as_coeffs()).all(|(a, b)| (a - b).abs() < 1e-9), "removing rotation keeps composition placement");
+            let center = if rotation == 0.0 { 0.0 } else { 5.0 };
+            let centered = Affine::translate(Vec2::new(angle.cos(), angle.sin()) * center) * unrotated.xf;
+            assert!(actual.iter().zip(centered.as_coeffs()).all(|(a, b)| (a - b).abs() < 1e-9), "removing rotation keeps composition placement");
         }
     }
 }
@@ -1465,9 +1471,9 @@ fn a_further_span_is_measured_across_the_height_of_its_line() {
         path: PathData::from_bezpath(&r.to_path(0.1)),
         wrap: vectorcraft_doc::TextWrap { offset: 0.0, invert: false },
     };
-    let small = breaking::Metrics { asc: 10.0, desc: 3.0, lead: 14.0, cap: 7.0, xh: 5.0, top: 10.0 };
+    let small = breaking::Metrics { asc: 10.0, desc: 3.0, lead: 14.0, cap: 7.0, xh: 5.0, top: 10.0, art: (0.0, 0.0) };
     // The tall line is set at the small line's leading, so it may share the small line's baseline.
-    let tall = breaking::Metrics { asc: 30.0, desc: 9.0, lead: 14.0, cap: 21.0, xh: 15.0, top: 30.0 };
+    let tall = breaking::Metrics { asc: 30.0, desc: 9.0, lead: 14.0, cap: 21.0, xh: 15.0, top: 30.0, art: (0.0, 0.0) };
     // An object down the middle of the frame splits every line in two, and `above` lies right of
     // it over y 20 to 40. A small line after a baseline of 50 is set at 64, over y 54 to 67, clear
     // of `above`; a tall line in the span right of it on that baseline covers y 34 to 73.
@@ -1488,6 +1494,7 @@ fn a_further_span_is_measured_across_the_height_of_its_line() {
             no_room_for: f64::INFINITY,
             steps_left: Rc::new(Cell::new(breaking::MAX_TOTAL_STEPS)),
             search: Default::default(),
+            cap_lines: false,
         };
         let left = pen.place(small, 0.0, 0.0, 0.0);
         pen.settled(64.0, small);
@@ -1529,8 +1536,8 @@ fn a_further_span_is_left_to_a_line_its_leading_sets_there() {
         wrap: vectorcraft_doc::TextWrap { offset: 0.0, invert: false },
     }];
     let regions = region::Region::cells(&frame, &LayoutOptions::default(), &wraps);
-    let small = breaking::Metrics { asc: 10.0, desc: 3.0, lead: 14.0, cap: 7.0, xh: 5.0, top: 10.0 };
-    let tall = breaking::Metrics { asc: 30.0, desc: 9.0, lead: 42.0, cap: 21.0, xh: 15.0, top: 30.0 };
+    let small = breaking::Metrics { asc: 10.0, desc: 3.0, lead: 14.0, cap: 7.0, xh: 5.0, top: 10.0, art: (0.0, 0.0) };
+    let tall = breaking::Metrics { asc: 30.0, desc: 9.0, lead: 42.0, cap: 21.0, xh: 15.0, top: 30.0, art: (0.0, 0.0) };
     let set = |prev: Option<f64>, model: LeadingModel, next: breaking::Metrics| {
         let mut pen = breaking::Pen {
             regions: Some(&regions),
@@ -1546,6 +1553,7 @@ fn a_further_span_is_left_to_a_line_its_leading_sets_there() {
             no_room_for: f64::INFINITY,
             steps_left: Rc::new(Cell::new(breaking::MAX_TOTAL_STEPS)),
             search: Default::default(),
+            cap_lines: false,
         };
         let left = pen.place(small, 0.0, 0.0, 0.0);
         let at = left.map_or(f64::NAN, |l| l.0);
@@ -1609,6 +1617,7 @@ fn shaped_composition_searches_share_the_frame_budget() {
         no_room_for: f64::INFINITY,
         steps_left: Rc::new(Cell::new(breaking::MAX_TOTAL_STEPS)),
         search,
+        cap_lines: false,
     };
     let compose = |pen: &breaking::Pen<'_>| {
         let mut measure = Shaped::new(&glyphs, &[], &para, &|_| 0.0, false, false, pen);
@@ -1652,7 +1661,7 @@ fn checked_source(
     // A word space may close by 2 pt.
     let flex: Vec<Flex> = glyphs.iter().map(|g| Flex { word: (0.0, if g.ch == ' ' { 2.0 } else { 0.0 }), ..Flex::default() }).collect();
     let regions = region::Region::cells(&frame.to_path(0.1), &LayoutOptions::default(), wrap);
-    let lines = vectorcraft_doc::SourceLines { ends: ends.to_vec(), hyphens: vec![], inputs: 0 };
+    let lines = vectorcraft_doc::SourceLines { ends: ends.to_vec(), hyphens: vec![], composer_unset: false, inputs: 0 };
     let pen = source_pen(&regions);
     flow::source_breaks(&lines, &(0..text.len()), 0, &glyphs, &[], &flex, share, para, &pen)
 }
@@ -1672,6 +1681,7 @@ fn source_pen(regions: &[region::Region]) -> breaking::Pen<'_> {
         no_room_for: f64::INFINITY,
         steps_left: std::rc::Rc::new(std::cell::Cell::new(breaking::MAX_TOTAL_STEPS)),
         search: Default::default(),
+        cap_lines: false,
     }
 }
 
@@ -1725,7 +1735,7 @@ fn a_files_line_is_measured_as_it_is_set() {
         }
         let flex: Vec<Flex> = glyphs.iter().map(|g| Flex { glyph: (0.0, g.adv / 10.0), ..Flex::default() }).collect();
         let regions = region::Region::cells(&Rect::new(0.0, 0.0, w, 100.0).to_path(0.1), &LayoutOptions::default(), &[]);
-        let lines = vectorcraft_doc::SourceLines { ends: vec![6, 7], hyphens: vec![], inputs: 0 };
+        let lines = vectorcraft_doc::SourceLines { ends: vec![6, 7], hyphens: vec![], composer_unset: false, inputs: 0 };
         flow::source_breaks(&lines, &(0..text.len()), 0, &glyphs, &[], &flex, None, &para, &source_pen(&regions)).is_some()
     };
     assert!(scaled(19.0) && !scaled(17.0));
@@ -1780,7 +1790,7 @@ fn checking_a_files_lines_leaves_the_layouts_steps() {
     let glyphs = full_width("ABCD EFGH");
     let para = ParaStyle::default();
     for ends in [vec![5, 9], vec![2, 9]] {
-        let lines = vectorcraft_doc::SourceLines { ends, hyphens: vec![], inputs: 0 };
+        let lines = vectorcraft_doc::SourceLines { ends, hyphens: vec![], composer_unset: false, inputs: 0 };
         let check = |pen: &breaking::Pen<'_>| flow::source_breaks(&lines, &(0..9), 0, &glyphs, &[], &[], None, &para, pen);
         let pen = source_pen(&regions);
         let search = pen.search.left();
@@ -1832,6 +1842,7 @@ fn shaped_first_word_uses_the_custom_kinsoku_set() {
         no_room_for: f64::INFINITY,
         steps_left: Rc::new(Cell::new(breaking::MAX_TOTAL_STEPS)),
         search: Rc::new(Budget::default()),
+        cap_lines: false,
     };
     let first_line = |para: &ParaStyle| {
         let mut measure = Shaped::new(&glyphs, &[], para, &|_| 0.0, false, false, &pen);

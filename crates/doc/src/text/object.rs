@@ -244,6 +244,7 @@ impl TextObject {
             list_count: 0,
             file_fonts: None,
             source_lines: None,
+            cap_height_lines: false,
             list_level_counts: Vec::new(),
             type_path_paint: None,
             fitted: None,
@@ -752,6 +753,12 @@ impl TextObject {
             fitted.distance = -fitted.distance;
         }
         true
+    }
+    /// Make this area type in the new frame `frame` (in text space), whose lines are measured as those
+    /// of new type are ([`Self::cap_height_lines`]). [`Self::reframe`] changes the frame of area type.
+    pub fn set_new_frame(&mut self, frame: PathData) {
+        self.kind = TextKind::Area { frame };
+        self.cap_height_lines = true;
     }
     /// Area type's frame (the type area) in document space; None for other type.
     pub fn area_frame(&self) -> Option<PathData> {

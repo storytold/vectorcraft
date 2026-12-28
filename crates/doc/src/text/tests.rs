@@ -286,6 +286,23 @@ fn dynamic_text_is_saved_only_when_on() {
     assert!(serde_json::from_value::<TextObject>(saved).unwrap().dynamic_text);
 }
 
+/// Area type made in a new frame has its lines measured by their cap height, and saves that; type
+/// saved without it reads as off and stays so when its frame changes.
+#[test]
+fn cap_height_lines_are_on_in_a_new_frame_and_off_in_older_type() {
+    let frame = |w: f64| craft_geom::shapes::ellipse(Rect::new(0.0, 0.0, w, 50.0));
+    let mut t = TextObject::point(Point::ZERO, "Hi", CharStyle::default());
+    assert!(serde_json::to_value(&t).unwrap().get("capHeightLines").is_none());
+    t.set_new_frame(frame(100.0));
+    let mut saved = serde_json::to_value(&t).unwrap();
+    assert_eq!(saved["capHeightLines"], true);
+    assert!(serde_json::from_value::<TextObject>(saved.clone()).unwrap().cap_height_lines);
+    saved.as_object_mut().unwrap().remove("capHeightLines");
+    let mut old = serde_json::from_value::<TextObject>(saved).unwrap();
+    assert!(old.reframe(frame(80.0)).is_some());
+    assert!(!old.cap_height_lines);
+}
+
 /// Character Direction is saved only when set, and styles written before it existed read as
 /// Default.
 #[test]

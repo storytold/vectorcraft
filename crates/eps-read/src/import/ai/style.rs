@@ -62,13 +62,15 @@
 //! effects (a path's stack of several fills and strokes when its drawn look places each of its
 //! gradients); others keep their drawn look. Effect › Pathfinder effects (`(Adobe Pathfinder)` in the
 //! object's chain) are read on a group with no fills or strokes of its own, which keeps its members.
+//! One listed before the chain's stack applies to the members, and one after it to what the stack paints
+//! ([`after_paint`]).
 
 use std::collections::HashMap;
 
 use serde_json::{Map, Value, json};
 use vectorcraft_color::{BlendMode, Color, Paint};
 use vectorcraft_doc::{Dash, Effect, Knockout, LineCap, LineJoin, StrokeAlign, WidthProfile};
-use vectorcraft_effects::{PATHFINDER_EFFECT_PRECISION, PathfinderEffectOptions, is_pathfinder};
+use vectorcraft_effects::{PATHFINDER_AFTER_PAINT, PATHFINDER_EFFECT_PRECISION, PathfinderEffectOptions, is_pathfinder};
 
 use super::brush::PathBrush;
 use super::lex::{Lexer, Tok};
@@ -97,6 +99,8 @@ const GAUSSIAN: &str = "Adobe PSL Gaussian Blur"; // brand-ok: the filter's name
 const BAS_RELIEF: &str = "PSAdapter_plugin_BsRl";
 const SHAPE_EFFECTS: &str = "Adobe Shape Effects"; // brand-ok: the filter's name in the files
 const PATHFINDER: &str = "Adobe Pathfinder"; // brand-ok: the filter's name in the files
+const CROP_MARKS: &str = "Adobe Trim Marks"; // brand-ok: the filter's name in the files
+const RASTERIZE: &str = "Adobe Rasterize"; // brand-ok: the filter's name in the files
 
 /// A stroke aligned inside or outside its path (Stroke panel › Align Stroke).
 const STROKE_OFFSET: &str = "Adobe Stroke Offset"; // brand-ok: the filter's name in the files
@@ -225,7 +229,7 @@ pub(super) struct ArtStyle {
     /// Feather, Round Corners, Scribble, Convert to Shape, the Path effects (Offset Path, Outline Object, Outline Stroke),
     /// Bas Relief read from its settings block, Gaussian Blur (but an object other than type whose
     /// style paints a gradient that isn't its own keeps its drawn look: `read::ops`' `styled`; and only
-    /// where the blur draws in the file's order: [`blur_in_order`]) and
+    /// where the blur draws in the file's order: [`blur_in_order`]), Crop Marks or Rasterize alone and
     /// some Distort & Transform effects ([`any_object_takes`]) on the object
     /// (and Pathfinder effects when it has no fills or strokes): what any object is read with. Type takes the other plain styles too (its drawn look
     /// can't be retyped), paths and compound paths [`Self::stacked`] and [`Self::path_warp`] ones; other objects keep their drawn look, which is the app's own rendering.
@@ -260,6 +264,8 @@ pub(super) struct ArtStyle {
     pub looks: Vec<ItemLook>,
     /// The object's live effects, in the order they apply.
     pub effects: Vec<Effect>,
+    /// A visible inner glow with no color in the file.
+    pub default_inner_glow: bool,
     /// How many of [`Self::items`] paint below the object's contents (`None`: none do).
     pub contents_index: Option<usize>,
     /// Its contents row is hidden (`0 /Visible`): the object's contents aren't drawn.
@@ -643,13 +649,14 @@ pub(super) fn art_styles(data: &[u8]) -> HashMap<String, ArtStyle> {
 pub(super) fn art_styles_at(data: &[u8], ppi: f64) -> HashMap<String, ArtStyle> {
     #[cfg(any(test, feature = "work-count"))]
     ART_STYLE_PARSES.set(ART_STYLE_PARSES.get() + 1);
-    art_styles_in(data, &mut Names::default(), ppi)
+    art_styles_in(data, &mut Names::default(), ppi, false)
 }
 
 /// The styles of the section `data` (between its markers), by name: the names of the styles and of
 /// the colours, gradients and patterns they paint with read by `names`, and the blurs' radii at the
-/// raster effects resolution `ppi` (NaN when the file's isn't read: its blurs aren't either).
-pub(super) fn art_styles_in(data: &[u8], names: &mut Names, ppi: f64) -> HashMap<String, ArtStyle> {
+/// raster effects resolution `ppi` (NaN when the file's isn't read: its blurs aren't either). `own`:
+/// VectorCraft wrote the data ([`after_paint`]).
+pub(super) fn art_styles_in(data: &[u8], names: &mut Names, ppi: f64, own: bool) -> HashMap<String, ArtStyle> {
     let mut styles = HashMap::new();
     let mut name: Option<String> = None;
     let mut filters: Vec<Filter> = vec![];
@@ -680,7 +687,7 @@ pub(super) fn art_styles_in(data: &[u8], names: &mut Names, ppi: f64) -> HashMap
             let filled = one_paint.as_ref().is_some_and(|one| one.xd && one.paint.paints == (false, true));
             let color = color.filter(|_| filled && !stroke_painted);
             let gradient = gradient.filter(|i| filled && !stroke_painted && !i.stroke && i.has_matrix());
-            let mut st = ArtStyle { simple_pattern: pattern, simple_color: color, simple_gradient: gradient, ..style(filters) };
+            let mut st = ArtStyle { simple_pattern: pattern, simple_color: color, simple_gradient: gradient, ..style(filters, own) };
             if let Some(one) = one_paint.filter(|_| filters.is_empty()) {
                 if let Some((mode, opacity)) = one.paint.xy {
                     let (isolate, knockout) = one.paint.xy_group.unwrap_or((false, Knockout::Off));
@@ -1307,8 +1314,14 @@ fn simple_paint_op(simple: &mut SimplePaint, op: &str, vals: &[V], names: &mut N
 }
 
 /// A variable-width stroke's profile: its widths (fractions of the stroke's) at positions along the
-/// path, the same both sides unless it gives each side's.
+/// path, the same both sides unless it gives each side's. `None` for one as wide as the stroke all along.
 fn width_profile(arrays: &HashMap<String, Vec<f64>>) -> Option<WidthProfile> {
+    let full = |w: f64| (w - 1.0).abs() < 1e-9;
+    given_profile(arrays).filter(|p| !p.points.iter().all(|(_, l, r)| full(*l) && full(*r)))
+}
+
+/// [`width_profile`], also for one as wide as the stroke all along.
+fn given_profile(arrays: &HashMap<String, Vec<f64>>) -> Option<WidthProfile> {
     let at = arrays.get("BSVariableWidthTValuesArray")?;
     let side = |key: &str| arrays.get(key).filter(|w| w.len() == at.len());
     let (left, right) = match (side("BSLeftWidthsArray"), side("BSRightWidthsArray")) {
@@ -1327,8 +1340,7 @@ fn width_profile(arrays: &HashMap<String, Vec<f64>>) -> Option<WidthProfile> {
         .map(|((t, l), r)| (t.clamp(0.0, 1.0), l.max(0.0), r.max(0.0)))
         .collect();
     points.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let uniform = points.iter().all(|(_, l, r)| (l - 1.0).abs() < 1e-9 && (r - 1.0).abs() < 1e-9);
-    (!uniform).then_some(WidthProfile { points })
+    Some(WidthProfile { points })
 }
 
 /// Entry `key` of `f`'s dictionary, written as `kind`: `Ok(None)` when the dictionary doesn't hold
@@ -1567,12 +1579,19 @@ impl Settings<'_> {
         (f.kinds.get(key) == Some(&Kind::Fill) && !f.gradient && f.pattern.is_none() && normal).then_some(())?;
         f.fill.as_ref()?.color()
     }
+
+    /// [`Self::color`], `missing` when the dictionary doesn't hold `key`, as in an effect applied with
+    /// only some of its settings.
+    fn color_or(&self, key: &str, missing: vectorcraft_color::Color) -> Option<vectorcraft_color::Color> {
+        if self.0.kinds.contains_key(key) { self.color(key) } else { Some(missing) }
+    }
 }
 
 /// Drop Shadow, Inner Glow, Outer Glow, Feather, Round Corners and Scribble (`None`: another
 /// filter). `Some(None)` is one whose settings aren't all read: an unknown key, a key of another
-/// kind, a value out of range or a missing setting keeps the drawn look. The keys are LiveEffect
-/// XML's
+/// kind, a value out of range or a missing setting other than a color keeps the drawn look. A shadow
+/// and an outer glow without a color are black, and an inner glow without one is white, as the files'
+/// drawn looks have them. The keys are LiveEffect XML's
 /// (https://community.adobe.com/questions-652/pageitem-applyeffect-liveeffectxml-769450).
 fn stylize(f: &Filter) -> Option<Option<(&'static str, serde_json::Value)>> {
     let s = Settings(f);
@@ -1592,7 +1611,7 @@ fn stylize(f: &Filter) -> Option<Option<(&'static str, serde_json::Value)>> {
                 "y": s.real("vert", -1e4..=1e4)?,
             });
             if s.choice("csrc", 1)? == 0 {
-                params["color"] = json!(s.color("sclr")?);
+                params["color"] = json!(s.color_or("sclr", vectorcraft_color::Color::BLACK)?);
             } else {
                 params["shade"] = json!("darkness");
                 params["darkness"] = json!(s.real("dark", 0.0..=100.0)?);
@@ -1611,7 +1630,7 @@ fn stylize(f: &Filter) -> Option<Option<(&'static str, serde_json::Value)>> {
                 "mode": s.mode()?,
                 "opacity": opacity()?,
                 "blur": s.real("blur", 0.0..=1000.0)?,
-                "color": s.color("gclr")?,
+                "color": s.color_or("gclr", vectorcraft_color::Color::WHITE)?,
                 "source": source,
             });
             Some(("stylize.innerGlow", params))
@@ -1619,7 +1638,8 @@ fn stylize(f: &Filter) -> Option<Option<(&'static str, serde_json::Value)>> {
         // `blur` is half the catalog's.
         GLOW => (|| {
             s.only(&["blnd", "opac", "blur", "sclr"], &[("usePSLBlur", Kind::Bool, 1.0), (EXPAND_VERSION, Kind::Int, 16.0)]).then_some(())?;
-            let params = json!({"mode": s.mode()?, "opacity": opacity()?, "blur": 2.0 * s.real("blur", 0.0..=500.0)?, "color": s.color("sclr")?});
+            let color = s.color_or("sclr", vectorcraft_color::Color::BLACK)?;
+            let params = json!({"mode": s.mode()?, "opacity": opacity()?, "blur": 2.0 * s.real("blur", 0.0..=500.0)?, "color": color});
             Some(("stylize.outerGlow", params))
         })(),
         // https://helpx.adobe.com/illustrator/desktop/special-effects-styles/apply-filter-effects/feather-object-edges.html
@@ -1802,6 +1822,50 @@ fn effect(f: &Filter, under: Under) -> Option<Effect> {
         _ => return None,
     };
     Some(Effect { id: id.into(), params, visible: f.visible })
+}
+
+/// The live effect filter `f` is on the whole object: [`effect`], or [`whole_only`].
+fn whole_effect(f: &Filter) -> Option<Effect> {
+    whole_only(f).unwrap_or_else(|| effect(f, ANYTHING))
+}
+
+/// Crop Marks (`styl` 0, the marks without the bent corners) or Rasterize (its resolution `dpi.`,
+/// Anti-alias `alis`, Create Clipping Mask `mask` and Add Around Object `padd` in points, with a
+/// transparent background in the document's color mode, `colr` 4 and `optn` 16), which are read on the
+/// whole object alone (`None`: another filter). `Some(None)` is one with a missing or unknown setting,
+/// or a value that isn't read, which keeps the drawn look.
+fn whole_only(f: &Filter) -> Option<Option<Effect>> {
+    let marks: [(&str, Kind); 1] = [("styl", Kind::Int)];
+    let raster = [("optn", Kind::Int), ("padd", Kind::Real), ("dpi.", Kind::Int), ("colr", Kind::Int), ("alis", Kind::Bool), ("mask", Kind::Bool)];
+    let (id, keys): (_, &[(&str, Kind)]) = match f.name.as_str() {
+        CROP_MARKS => (vectorcraft_effects::CROP_MARKS, marks.as_slice()),
+        RASTERIZE => (vectorcraft_effects::RASTERIZE, raster.as_slice()),
+        _ => return None,
+    };
+    let read = || {
+        let held = f.kinds.len() == keys.len() && f.arrays.is_empty() && !f.repeated && f.fill.is_none();
+        held.then_some(())?;
+        let value = |key: &str| {
+            let (_, kind) = keys.iter().find(|(k, _)| *k == key)?;
+            entry(f, key, *kind).ok().flatten()
+        };
+        let params = if id == vectorcraft_effects::CROP_MARKS {
+            (value("styl")? == 0.0).then(|| json!({"style": "roman"}))?
+        } else {
+            let known = value("optn")? == 16.0 && value("colr")? == 4.0;
+            json!({
+                "colorModel": known.then_some("document")?,
+                "useDocumentResolution": false,
+                "resolution": value("dpi.").filter(|v| (1.0..=2400.0).contains(v))?,
+                "background": "transparent",
+                "antiAlias": if value("alis")? == 1.0 { "art" } else { "none" },
+                "clippingMask": value("mask")? == 1.0,
+                "addAround": value("padd").filter(|v| (0.0..=1000.0).contains(v))?,
+            })
+        };
+        Some(Effect { id: id.into(), params, visible: f.visible })
+    };
+    Some(read())
 }
 
 /// The fields of filter `f`'s settings block `data`, when it was read and its `dataSize`, written
@@ -2087,8 +2151,9 @@ fn calligraphic_stroke(f: &Filter) -> Option<StyleItem> {
 }
 
 /// The entries an Art brush's filter may hold, with the settings [`art_stroke`] reads and those of a
-/// width that varies along the path ([`brush_profile`]). Any other entry keeps the drawn look.
-const ART_ENTRIES: [&str; 21] = [
+/// width that varies along the path or follows the pen ([`brush_profile`]). Any other entry keeps the
+/// drawn look.
+const ART_ENTRIES: [&str; 25] = [
     "StrokeStyle",
     "DisplayString",
     "Brush",
@@ -2110,22 +2175,37 @@ const ART_ENTRIES: [&str; 21] = [
     "kAIBeautifulStrokesParamsDictKey",
     "BSWidthSource",
     "BSAdvStrokeDictionaryVersion",
+    "BSScale",
+    "BSScaleMin",
+    "BSScaleMax",
+    "BSTabletDataSource",
 ];
 
 /// The width that varies along the path in an Art brush's filter `f`, which the brush follows in
-/// place of its own: `Ok(None)` without one, or with one as wide as the stroke all along. `Err` for
-/// one this doesn't read: a `BSWidthSource` other than 2, another version of the dictionary, an array
+/// place of its own: `Ok(None)` without one, or with one as wide as the stroke all along on a brush of a
+/// fixed width (one whose width follows the pen draws at another width without it). `Err` for one this doesn't read: a `BSWidthSource` other than 2, another version of the dictionary, an array
 /// that isn't one of the profile's, both the one width of the two sides and a width for each, or
 /// arrays that aren't as long as each other, from 2 to 1024 positions in order from 0 to 1 and widths
-/// of 0 or more.
+/// of 0 or more. A `BSWidthSource` of 1 is no such width where [`pen_scale`] says so,
+/// and the entries it comes with aren't read with another source or none.
 fn brush_profile(f: &Filter) -> Result<Option<WidthProfile>, ()> {
     const AT: &str = "BSVariableWidthTValuesArray";
     const SIDES: [&str; 3] = ["BSCenteredWidthsArray", "BSLeftWidthsArray", "BSRightWidthsArray"];
     let (source, version) = (entry(f, "BSWidthSource", Kind::Int)?, entry(f, "BSAdvStrokeDictionaryVersion", Kind::Int)?);
+    let pen_entries = ["BSScale", "BSScaleMin", "BSScaleMax", "BSTabletDataSource"].iter().any(|key| f.kinds.contains_key(*key));
+    if pen_entries && source != Some(1.0) {
+        return Err(());
+    }
     if f.arrays.is_empty() && source.is_none() && version.is_none() {
         return Ok(None);
     }
-    if source != Some(2.0) || version.is_some_and(|v| v != 1.0) {
+    if version.is_some_and(|v| v != 1.0) {
+        return Err(());
+    }
+    if source == Some(1.0) && f.arrays.is_empty() {
+        return if pen_scale(f)? { Ok(None) } else { Err(()) };
+    }
+    if source != Some(2.0) {
         return Err(());
     }
     let at = f.arrays.get(AT).filter(|at| (2..=1024).contains(&at.len())).ok_or(())?;
@@ -2139,7 +2219,20 @@ fn brush_profile(f: &Filter) -> Result<Option<WidthProfile>, ()> {
     {
         return Err(());
     }
-    Ok(width_profile(&f.arrays))
+    let fixed = entry(f, "ScaleYDependsOn", Kind::Int)?.is_none_or(|v| v == 0.0);
+    Ok(if fixed { width_profile(&f.arrays) } else { given_profile(&f.arrays) })
+}
+
+/// Check that the dictionary's pen scales match the Art brush filter's settings.
+/// Return `Err` for an invalid entry. If present, `BSTabletDataSource` can be any `/Int`.
+fn pen_scale(f: &Filter) -> Result<bool, ()> {
+    let _ = entry(f, "BSTabletDataSource", Kind::Int)?;
+    let mut agrees = entry(f, "ScaleYDependsOn", Kind::Int)?.is_some_and(|v| v != 0.0);
+    for (key, own) in [("BSScale", "Scaling"), ("BSScaleMin", "MinScaling"), ("BSScaleMax", "MaxScaling")] {
+        let (scale, own) = (entry(f, key, Kind::Real)?, entry(f, own, Kind::Real)?);
+        agrees &= scale.is_none_or(|v| own.is_some_and(|own| (v - own).abs() <= 1e-6));
+    }
+    Ok(agrees)
 }
 
 /// The entries of an Art brush's filter that hold its settings, in the order of
@@ -2332,7 +2425,9 @@ fn any_object_takes(e: &Effect) -> bool {
         | "distort.twist"
         | "distort.tweak"
         | "distort.zigZag"
-        | "blur.gaussian" => true,
+        | "blur.gaussian"
+        | vectorcraft_effects::CROP_MARKS
+        | vectorcraft_effects::RASTERIZE => true,
         id => is_pathfinder(id),
     }
 }
@@ -2410,7 +2505,23 @@ pub fn affine(p: &serde_json::Value) -> bool {
     })
 }
 
-fn style(filters: &[Filter]) -> ArtStyle {
+/// Effect `e` of filter `f`, listed after the stack of the object's chain. A Pathfinder effect there
+/// applies after the object's fills and strokes, which changes what some operations draw
+/// ([`vectorcraft_effects::after_paint_matters`]). Earlier versions of VectorCraft listed every
+/// Pathfinder effect there, without the `DisplayString` it now writes for one that applies after the
+/// paint, so in its `own` data one without that text applies to the members.
+fn after_paint(mut e: Effect, f: &Filter, own: bool) -> Effect {
+    if vectorcraft_effects::after_paint_matters(&e.id)
+        && (!own || f.kinds.contains_key("DisplayString"))
+        && let Value::Object(params) = &mut e.params
+    {
+        params.insert(PATHFINDER_AFTER_PAINT.into(), json!(true));
+    }
+    e
+}
+
+/// The style of the filters `filters`. `own`: VectorCraft wrote them ([`after_paint`]).
+fn style(filters: &[Filter], own: bool) -> ArtStyle {
     let mut st = ArtStyle {
         named: filters.iter().flat_map(|f| f.named.iter().cloned()).collect(),
         plain: true,
@@ -2422,10 +2533,14 @@ fn style(filters: &[Filter]) -> ArtStyle {
     let mut b = Builder { filters, plain: true };
     let chained = filters[root].compound && filters[root].name == CHAIN;
     let top = if filters[root].compound { b.children(root) } else { vec![root] };
+    let mut past_stack = false;
     for id in top {
         let f = &filters[id];
         match f.name.as_str() {
-            STACK if f.compound => b.stack(id, &mut st),
+            STACK if f.compound => {
+                b.stack(id, &mut st);
+                past_stack = true;
+            }
             FILL | FREEFORM | STROKE | STROKE_OFFSET | CALLIGRAPHIC | ART_BRUSH | CHAIN => {
                 if let Some((item, look)) = b.item(id) {
                     st.items.push(item);
@@ -2441,8 +2556,8 @@ fn style(filters: &[Filter]) -> ArtStyle {
                 }
             }
             // The object's Pathfinder effects are read only in its own chain.
-            _ => match effect(f, ANYTHING) {
-                Some(e) if chained || !is_pathfinder(&e.id) => st.effects.push(e),
+            _ => match whole_effect(f) {
+                Some(e) if chained || !is_pathfinder(&e.id) => st.effects.push(if past_stack { after_paint(e, f, own) } else { e }),
                 _ => b.plain = false,
             },
         }
@@ -2452,6 +2567,16 @@ fn style(filters: &[Filter]) -> ArtStyle {
     // A group's Pathfinder effects are drawn before its other effects: one listed after another
     // effect keeps the drawn look.
     if st.effects.iter().skip_while(|e| is_pathfinder(&e.id)).any(|e| is_pathfinder(&e.id)) {
+        b.plain = false;
+    }
+    // Crop Marks and Rasterize are read as the object's only effect: how VectorCraft orders them among
+    // others hasn't been compared with a file.
+    if st.effects.len() > 1 && st.effects.iter().any(|e| [vectorcraft_effects::CROP_MARKS, vectorcraft_effects::RASTERIZE].contains(&e.id.as_str())) {
+        b.plain = false;
+    }
+    // The file's inner glow covers the object's strokes too, and VectorCraft's stays inside its outline.
+    st.default_inner_glow = filters.iter().any(|f| f.name == INNER_GLOW && f.visible && !f.kinds.contains_key("gclr"));
+    if st.default_inner_glow && st.items.iter().any(|i| matches!(i, StyleItem::Stroke { paint, .. } if !paint.is_none())) {
         b.plain = false;
     }
     st.plain = b.plain;

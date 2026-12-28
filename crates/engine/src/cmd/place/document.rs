@@ -886,6 +886,23 @@ fn recover_placed(
     for (place, _) in &staged.loaded {
         recoverable.remove(&place.key);
     }
+    let mut apply = |out: &mut Cow<'_, Document>, p: &PlacedDocument, file: LoadedPlacedFile| match file {
+        LoadedPlacedFile::Document(file) => {
+            let copies = copies.get(p.key.as_str()).map_or(&[][..], Vec::as_slice);
+            if let Some(file) = finish_placed_file(*file, copies, base, warnings, remaining, in_files) {
+                apply_placed_file(out, p, file, &mut recovered, &mut previews);
+            }
+        }
+        LoadedPlacedFile::Plates(read) => {
+            for note in super::dcs::swatch_notes(out, &read.1.blob.spot_plates()) {
+                if !warnings.contains(&note) {
+                    warnings.push(note);
+                }
+            }
+            super::super::links::use_placed_plates(out.to_mut(), &p.key, *read);
+            previews.remove(&p.key);
+        }
+    };
     {
         let mut tried = HashSet::new();
         for (source, outside) in [(selected, false), (sources, true)] {
@@ -906,13 +923,12 @@ fn recover_placed(
                         return;
                     }
                     let mut exhausted = false;
-                    let copies = copies.get(p.key.as_str()).map_or(&[][..], Vec::as_slice);
                     if let Some(file) = load_placed_file(p, blob, (base, search), remaining, in_files, &mut exhausted) {
                         recoverable.remove(&p.key);
                         if remaining.is_some() {
                             staged.loaded.push(((**p).clone(), file));
-                        } else if let Some(file) = finish_placed_file(file, copies, base, warnings, remaining, in_files) {
-                            apply_placed_file(out, p, file, &mut recovered, &mut previews);
+                        } else {
+                            apply(out, p, file);
                         }
                     } else if exhausted {
                         staged.limited.insert(p.key.clone());
@@ -926,10 +942,7 @@ fn recover_placed(
         return;
     }
     for (p, file) in staged.loaded {
-        let copies = copies.get(p.key.as_str()).map_or(&[][..], Vec::as_slice);
-        if let Some(file) = finish_placed_file(file, copies, base, warnings, remaining, in_files) {
-            apply_placed_file(out, &p, file, &mut recovered, &mut previews);
-        }
+        apply(out, &p, file);
     }
     if !recovered.is_empty() {
         use_placed_sources(out.to_mut(), &recovered);
@@ -985,7 +998,14 @@ fn apply_placed_file(
     previews.remove(&p.key);
 }
 
-struct LoadedPlacedFile {
+/// What a placed document's file was read as for output.
+enum LoadedPlacedFile {
+    Document(Box<LoadedPlacedDocument>),
+    /// A DCS file, which is an image of its plates.
+    Plates(Box<(LinkInfo, fileio::RasterImage)>),
+}
+
+struct LoadedPlacedDocument {
     link: LinkInfo,
     blob: ImageBlob,
     art: DocumentArt,
@@ -1017,6 +1037,10 @@ fn load_placed_file(
     } else {
         (p.link.clone(), preview.bytes.clone())
     };
+    if preview.is_proxy() && p.link.hash.is_none() && p.link.size.is_none() && super::dcs::is_dcs(&bytes) {
+        let read = super::super::links::read_placed_plates(&bytes, link).ok()?;
+        return Some(LoadedPlacedFile::Plates(Box::new(read)));
+    }
     let name = link.name();
     #[cfg(test)]
     OUTPUT_LOADS.with_borrow_mut(|keys| keys.push(p.key.clone()));
@@ -1045,7 +1069,7 @@ fn load_placed_file(
         }
     }
     let blob = ImageBlob { mime: mime(name, &bytes).into(), bytes, proxy: preview.proxy.clone(), file_font: Default::default() };
-    Some(LoadedPlacedFile { link, blob, art: opened, remaining: remaining.get(), primaries: None })
+    Some(LoadedPlacedFile::Document(Box::new(LoadedPlacedDocument { link, blob, art: opened, remaining: remaining.get(), primaries: None })))
 }
 
 /// Finish the primary-only traversal of all readable descendants before searching beside any
@@ -1060,7 +1084,8 @@ fn stage_primary_placements(
     let mut staged = PrimaryPlacements::default();
     let base = LinkBase::file(Some(&link.path));
     recover_placed(&mut Cow::Borrowed(doc), doc, sources, base, &mut Vec::new(), (Some(remaining), PlacementPass::PrimaryOnly(&mut staged)), art);
-    for (_, child) in &mut staged.loaded {
+    for (_, file) in &mut staged.loaded {
+        let LoadedPlacedFile::Document(child) = file else { continue };
         if let Some(_drawing) = Drawing::enter() {
             let doc = &child.art.doc;
             let mut sources = doc.clone();
@@ -1072,7 +1097,7 @@ fn stage_primary_placements(
 }
 
 fn finish_placed_file(
-    file: LoadedPlacedFile,
+    file: LoadedPlacedDocument,
     copies: &[&LinkInfo],
     base: LinkBase<'_>,
     warnings: &mut Vec<String>,
@@ -1082,7 +1107,7 @@ fn finish_placed_file(
     use super::super::links::{OutputImageCache, output_linked_images_with_cache};
 
     let _drawing = Drawing::enter()?;
-    let LoadedPlacedFile { link, blob, art: opened, remaining: saved_remaining, primaries } = file;
+    let LoadedPlacedDocument { link, blob, art: opened, remaining: saved_remaining, primaries } = file;
     let budget = Cell::new(saved_remaining);
     let remaining = remaining.unwrap_or(&budget);
     let mut source = opened.doc;

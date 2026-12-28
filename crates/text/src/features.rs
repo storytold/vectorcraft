@@ -22,6 +22,8 @@ pub const LIGATURE_TRACKING_LIMITS: (f64, f64) = (-20.0, 55.0);
 pub struct OtFeatures {
     /// Vertical glyph alternates (`vert`), set by the writing direction.
     pub vertical: bool,
+    /// Turn glyphs about their pens without resizing their cells.
+    pub pen_rotation: bool,
     /// Standard ligatures (`liga`, `clig`). Suppressed automatically when tracking is outside
     /// [`LIGATURE_TRACKING_LIMITS`], unless the character turns them on explicitly.
     pub ligatures: bool,
@@ -93,6 +95,7 @@ impl Default for OtFeatures {
     fn default() -> Self {
         Self {
             vertical: false,
+            pen_rotation: false,
             ligatures: true,
             contextual: true,
             discretionary_ligatures: false,
@@ -167,6 +170,7 @@ impl OtFeatures {
         let mut off = Self { ligatures: false, contextual: false, ..Self::default() };
         let mut on = Self {
             vertical: false,
+            pen_rotation: false,
             ligatures: true,
             contextual: true,
             discretionary_ligatures: true,

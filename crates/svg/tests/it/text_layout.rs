@@ -801,9 +801,21 @@ fn underlined_type_writes_the_thickness_and_place_of_its_line() {
     let hebrew = bidi_doc("\u{5D0}\u{5D1}\u{5D2} abc", |t| t.runs[0].style.underline = true);
     assert!(text_tag(&export(&hebrew, &ExportOptions::default())).contains(" direction=\"rtl\""));
     assert_underlines_written("right to left", &hebrew);
-    let turned = line_svg("gypsy", lined(CharStyle { rotation: 30.0, ..style(20.0) }));
-    let given = ["text-decoration=\"underline\"", "thickness", "underline-offset"].map(|part| turned.contains(part));
-    assert_eq!(given, [true, false, false], "turned characters: {turned}");
+}
+
+#[test]
+fn turned_characters_with_decorations_are_outlined() {
+    for (underline, strikethrough) in [(true, false), (false, true), (true, true)] {
+        let st = CharStyle { rotation: 30.0, underline, strikethrough, ..style(20.0) };
+        let d = area_doc(vec![run("gypsy", st)], 280.0, Justify::Left);
+        for fewer_tspans in [false, true] {
+            let out = vectorcraft_svg::export_full(&d, &ExportOptions { fewer_tspans, ..Default::default() }, None);
+            assert!(!out.svg.contains("<text") && !out.svg.contains("text-decoration"), "{}", out.svg);
+            assert!(out.svg.contains("<path") && out.svg.contains("aria-label=\"gypsy\""), "{}", out.svg);
+            assert_eq!(out.warnings.len(), 1, "{:?}", out.warnings);
+            assert!(out.warnings[0].contains("preserve straight bars"), "{:?}", out.warnings);
+        }
+    }
 }
 
 /// Every styling writes the lines' thickness and place as CSS, which SVG has no attributes for. SVG
@@ -1423,6 +1435,75 @@ fn justified_lines_place_each_word() {
     assert!(words >= 3, "{svg}");
 }
 
+#[test]
+fn rotated_characters_round_trip_at_their_drawn_pens() {
+    let runs = [0.0, 30.0, 90.0, -20.0, 0.0]
+        .into_iter()
+        .zip(["A", "B", "V", "Y", "Z"])
+        .map(|(rotation, src)| run(src, CharStyle { rotation, ..style(20.0) }))
+        .collect();
+    let d = area_doc(runs, 260.0, Justify::Center);
+    let pens = |t: &TextObject| {
+        vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).glyphs.iter().map(|g| t.xf * (g.xf * g.pivot)).collect::<Vec<_>>()
+    };
+    let expected = pens(&the_text(&d));
+    for fewer_tspans in [false, true] {
+        let svg = export(&d, &ExportOptions { fewer_tspans, ..Default::default() });
+        assert!(!svg.contains("text-anchor="), "{svg}");
+        assert_eq!(svg.matches(" rotate=").count(), 3, "{svg}");
+        let viewer = viewer_glyph_positions(&svg, &[]);
+        assert_eq!(viewer.len(), expected.len(), "{svg}");
+        assert!(viewer.iter().zip(&expected).all(|((_, p, _), q)| p.distance(*q) < 0.02), "{viewer:?} vs {expected:?}");
+        let back = the_text(&vectorcraft_svg::import(&svg).unwrap());
+        assert_eq!(back.plain_text(), "ABVYZ");
+        let actual = pens(&back);
+        assert_eq!(expected.len(), actual.len());
+        assert!(expected.iter().zip(&actual).all(|(a, b)| a.distance(*b) < 0.02), "{expected:?} vs {actual:?}: {svg}");
+    }
+}
+
+#[test]
+fn the_hyphen_after_turned_letters_is_written_where_it_is_drawn() {
+    for (rotation, h_scale) in [(90.0, 100.0), (30.0, 150.0)] {
+        let turned = CharStyle { rotation, h_scale, ..style(20.0) };
+        let d = area_doc(vec![run("tele\u{ad}phone", turned)], 130.0, Justify::Left);
+        let svg = export(&d, &ExportOptions::default());
+        let (canvas, faces) = canvas_glyph_positions(&d);
+        let viewer = viewer_glyph_positions(&svg, &faces);
+        let hyphen = |drawn: &[Drawn]| drawn.iter().find(|(s, _, _)| s == "-").map(|(_, at, scale)| (*at, *scale)).expect("the word breaks");
+        let ((v, v_scale), (c, c_scale)) = (hyphen(&viewer), hyphen(&canvas));
+        assert!(v.distance(c) < 0.05 && (v_scale - c_scale).abs() < 1e-4, "{v:?} vs {c:?}: {svg}");
+    }
+}
+
+#[test]
+fn a_half_turned_first_character_round_trips_on_the_same_line() {
+    let turned = CharStyle { rotation: 180.0, ..style(40.0) };
+    let d = area_doc(vec![run("H", turned.clone()), run("ELLO", style(40.0))], 260.0, Justify::Left);
+    let (expected, faces) = canvas_glyph_positions(&d);
+    let dy = expected[0].1.y - expected[1].1.y;
+    assert!(-dy > turned.effective_leading() * 0.5, "the turned pen would look like a separate line");
+    for fewer_tspans in [false, true] {
+        let svg = export(&d, &ExportOptions { fewer_tspans, ..Default::default() });
+        let tags = tspans(&svg);
+        let first = tags.iter().position(|tag| attr(tag, "rotate") == Some(-180.0)).expect("a positioned turned character");
+        let y = attr(tags[first], "y").expect("the turned character's baseline");
+        assert_eq!(Some(y), attr(tags[first + 1], "y"), "{svg}");
+        assert!((attr(tags[first], "dy").expect("the turned pen's offset") - dy).abs() < 0.02, "{svg}");
+        let viewer = viewer_glyph_positions(&svg, &faces);
+        assert_eq!(viewer.len(), expected.len(), "{svg}");
+        assert!(viewer.iter().zip(&expected).all(|((_, p, _), (_, q, _))| p.distance(*q) < 0.02), "{viewer:?} vs {expected:?}");
+
+        let imported = vectorcraft_svg::import(&svg).unwrap();
+        let t = the_text(&imported);
+        assert_eq!(t.plain_text(), "HELLO");
+        assert_eq!(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t).lines.len(), 1);
+        let (actual, _) = canvas_glyph_positions(&imported);
+        assert_eq!(actual.len(), expected.len(), "{svg}");
+        assert!(actual.iter().zip(&expected).all(|((_, p, _), (_, q, _))| p.distance(*q) < 0.02), "{actual:?} vs {expected:?}");
+    }
+}
+
 /// The only type in `d`.
 fn the_text(d: &Document) -> TextObject {
     d.layers[0].children().unwrap().iter().find_map(|n| if let NodeKind::Text(t) = &n.kind { Some((**t).clone()) } else { None }).unwrap()
@@ -1548,7 +1629,13 @@ fn bullets_are_written_as_their_characters_where_they_are_drawn() {
     let (tag, _) = pieces.iter().find(|(_, text)| text.starts_with('\u{2022}')).expect("the bullet's tspan");
     assert!(!tag.contains("dy=") && !tag.contains("rotate="), "{svg}");
     assert!(
-        pieces.iter().any(|(tag, text)| text.starts_with('R') && tag.contains("dy=") && tag.contains("rotate=")),
+        pieces.iter().any(|(tag, text)| {
+            text.starts_with('R')
+                && attr(tag, "x").is_some()
+                && attr(tag, "y").is_some()
+                && attr(tag, "dy").is_some_and(|dy| dy < 0.0)
+                && attr(tag, "rotate") == Some(-20.0)
+        }),
         "the R keeps its shift and rotation: {svg}"
     );
     // Horizontally scaled type: a viewer stretches the bullet to the bullet's own width, not to the
@@ -2007,26 +2094,28 @@ fn a_drawn_repeat_mark_in_scaled_type_keeps_the_width_of_its_character() {
     use vectorcraft_text::test_fonts::{RARE_REPEAT_MARK_FAMILY, rare_repeat_mark_font};
     vectorcraft_text::FontDb::global().add_font(rare_repeat_mark_font().unwrap());
     // The test font draws 龘 and 々 with glyphs of different widths.
-    let st = CharStyle { font_family: RARE_REPEAT_MARK_FAMILY.into(), h_scale: 50.0, ..style(12.0) };
-    let mut t = TextObject::point(Point::new(20.0, 40.0), "龘\u{2028}々", st);
-    t.para.kurikaeshi_moji_shori = true;
-    let mut d = Document::new(300.0, 200.0);
-    let n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
-    let l = d.layers[0].id;
-    d.insert(Some(l), 0, n).unwrap();
-    let svg = export(&d, &ExportOptions::default());
-    // The textLength of each `<tspan>` that holds 龘 alone: the one on the first line and the one
-    // the mark is drawn as on the second.
-    let lengths: Vec<&str> = svg
-        .match_indices(">龘<")
-        .map(|(at, _)| {
-            let tag = &svg[svg[..at].rfind('<').unwrap_or(0)..at];
-            let from = tag.find("textLength=\"").unwrap_or_else(|| panic!("{tag}: {svg}")) + "textLength=\"".len();
-            &tag[from..from + tag[from..].find('"').unwrap_or(0)]
-        })
-        .collect();
-    assert_eq!(lengths.len(), 2, "{svg}");
-    assert_eq!(lengths[0], lengths[1], "{svg}");
+    for rotation in [0.0, 30.0] {
+        let st = CharStyle { font_family: RARE_REPEAT_MARK_FAMILY.into(), h_scale: 50.0, rotation, ..style(12.0) };
+        let mut t = TextObject::point(Point::new(20.0, 40.0), "龘\u{2028}々", st);
+        t.para.kurikaeshi_moji_shori = true;
+        let mut d = Document::new(300.0, 200.0);
+        let n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+        let l = d.layers[0].id;
+        d.insert(Some(l), 0, n).unwrap();
+        let svg = export(&d, &ExportOptions::default());
+        // The textLength of each `<tspan>` that holds 龘 alone: the one on the first line and the one
+        // the mark is drawn as on the second.
+        let lengths: Vec<&str> = svg
+            .match_indices(">龘<")
+            .map(|(at, _)| {
+                let tag = &svg[svg[..at].rfind('<').unwrap_or(0)..at];
+                let from = tag.find("textLength=\"").unwrap_or_else(|| panic!("{tag}: {svg}")) + "textLength=\"".len();
+                &tag[from..from + tag[from..].find('"').unwrap_or(0)]
+            })
+            .collect();
+        assert_eq!(lengths.len(), 2, "{svg}");
+        assert_eq!(lengths[0], lengths[1], "{svg}");
+    }
 }
 
 /// Kurikaeshi Moji Shori: a `<textPath>` cannot draw a character in another character's width, so

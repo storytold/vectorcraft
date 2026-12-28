@@ -72,6 +72,15 @@ impl<'a> Reader<'a> {
             if self.defs_only {
                 self.make_no_checks();
             }
+            // A layer's art starts from the default transparency, not from that of the art before
+            // it: a placed file writes no `Xy` when it has none of its own. VectorCraft's data
+            // leaves out an `Xy` that the art before the layer set.
+            if !self.symbols_own_size {
+                let plain = GState::default();
+                let gs = &mut self.gs;
+                (gs.opacity, gs.blend, gs.isolate, gs.knockout, gs.knockout_shape, gs.set_in) =
+                    (plain.opacity, plain.blend, plain.isolate, plain.knockout, plain.knockout_shape, plain.set_in);
+            }
         }
         // An image that nothing ended is in the art before this, not in it.
         if !matches!(kind, Kind::Obj(_)) {
@@ -4090,8 +4099,11 @@ impl<'a> Reader<'a> {
             self.wait_for_type(p, at);
             return;
         }
-        let live = (self.envelope_checks > 0).then(|| crate::import::ai::envelope::live(&p.obj, p.before, p.inner, scale)).flatten();
-        let Some(kind) = live else {
+        let kinds = (self.envelope_checks > 0).then(|| {
+            let on_grid = crate::import::ai::envelope::saved_grid(&p.obj, &p.before, &p.inner, scale);
+            Some((crate::import::ai::envelope::live(&p.obj, p.before, p.inner, scale)?, on_grid))
+        });
+        let Some((kind, on_grid)) = kinds.flatten() else {
             self.warn(crate::import::ai::envelope::DRAWN);
             return;
         };
@@ -4111,13 +4123,12 @@ impl<'a> Reader<'a> {
             self.warn(crate::import::ai::envelope::DRAWN);
             return;
         }
-        self.envelope_checks -= 1;
         // The drawn art's own properties (name, visibility, lock, transparency, appearance, mask,
         // attributes) become the envelope's. So does its id, which the XML ids and the assets name
         // it by: the art kept beside it gets a new one, until it takes the envelope's place again.
         let on_hidden_lines = self.hidden_ids.contains(&drawn.id);
         let mut envelope = drawn.clone();
-        envelope.kind = kind;
+        envelope.kind = kind.clone();
         super::perspective::take_plane(&mut envelope, drawn);
         let (layer, mark) = (self.doc.alloc_id(), self.doc.alloc_id());
         let patterns = marked_typed_tiles(&self.doc.patterns, mark);
@@ -4131,16 +4142,43 @@ impl<'a> Reader<'a> {
         if drawn.extras().mask.as_ref().is_some_and(|m| holds_text_slot(&m.art, 0) || masks_with_text_slot(&m.art, 0)) {
             (shown.extras_mut().mask, plain.extras_mut().mask) = (None, None);
         }
-        let mut alike = crate::import::ai::envelope::drawn_alike(&shown, &plain, layer, &shared, pages, &mut self.envelope_spent);
-        // In Edit Contents, a grid that draws the contents elsewhere than the drawn art is checked
-        // again moved onto that art.
-        if !alike
+        // Each way to draw it takes a check, until one draws alike: as its data gives it, with the
+        // strokes of its paths at their own weight, then both on the grid the file saves for a warp,
+        // which a warp that was scaled may need, since its data keeps its contents at another size.
+        let mut ways = std::collections::VecDeque::new();
+        for kind in std::iter::once(kind).chain(on_grid) {
+            let unbent = crate::import::ai::envelope::unbent_strokes(&kind);
+            ways.push_back((kind, true));
+            ways.extend(unbent.map(|kind| (kind, true)));
+        }
+        let (mut alike, mut nearest) = (false, crate::import::ai::envelope::Nearest::default());
+        while !alike
             && self.envelope_checks > 0
-            && let Some(kind) = crate::import::ai::envelope::moved_onto(&shown, &plain)
+            && let Some((kind, may_move)) = ways.pop_front()
         {
             self.envelope_checks -= 1;
             (envelope.kind, shown.kind) = (kind.clone(), kind);
-            alike = crate::import::ai::envelope::drawn_alike(&shown, &plain, layer, &shared, pages, &mut self.envelope_spent);
+            let most = crate::import::ai::envelope::MAX_ANY;
+            match crate::import::ai::envelope::drawn_alike(&shown, &plain, layer, &shared, pages, &mut self.envelope_spent, most) {
+                Ok(()) => alike = true,
+                Err(near) => {
+                    nearest.keep(near, &shown.kind);
+                    // In Edit Contents, a grid that draws the contents elsewhere than the drawn art
+                    // is checked again moved onto that art, after every other way.
+                    if may_move {
+                        ways.extend(crate::import::ai::envelope::moved_onto(&shown, &plain).map(|kind| (kind, false)));
+                    }
+                }
+            }
+        }
+        // The nearest way, where that is near enough for its size.
+        if !alike
+            && self.envelope_checks > 0
+            && let Some((any, kind)) = nearest.take()
+        {
+            self.envelope_checks -= 1;
+            (envelope.kind, shown.kind) = (kind.clone(), kind);
+            alike = crate::import::ai::envelope::drawn_alike(&shown, &plain, layer, &shared, pages, &mut self.envelope_spent, any).is_ok();
         }
         if !alike {
             self.warn(crate::import::ai::envelope::DRAWN);
@@ -4364,7 +4402,7 @@ impl PaintedSlots {
         let look = self.looks.get(&slot.id).copied().unwrap_or_else(|| look_of(slot));
         self.differs |= own && keep_frame_transparency(&mut paint, (frame.opacity, frame.blend), frame.knockout_shape, look);
         let mut text = TextObject::point(Point::ZERO, "", Default::default());
-        text.kind = TextKind::Area { frame: path };
+        text.set_new_frame(path);
         text.type_path_paint = Some(Box::new(paint));
         slot.kind = NodeKind::Text(Box::new(text));
     }
@@ -5637,6 +5675,7 @@ fn mask_has_look_slot(n: &Node) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vectorcraft_doc::TextKind;
 
     /// Wrap objects count at the places of their objects. An object that leaves takes its own along and moves the later ones
     /// down, but one whose place isn't known stays.

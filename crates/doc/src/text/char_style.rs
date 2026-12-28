@@ -75,6 +75,7 @@ pub struct CharStyle {
     pub h_scale: f64,
     #[serde(default = "hundred")]
     pub v_scale: f64,
+    /// Counterclockwise degrees. Horizontal type centers the cluster in its turned cell.
     #[serde(default)]
     pub rotation: f64,
     pub fill: Paint,

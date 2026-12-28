@@ -19,26 +19,32 @@
 //! offset from it. A right-to-left paragraph (key `33` of its attributes) swaps the two: its
 //! "left"-aligned lines end at the anchor and its "right"-aligned ones start there. The frame of the
 //! story gives a matrix that carries that layout onto the canvas of the app, which is 16383 points a
-//! side; the canvas's centre, 8191.5, is the centre of the file's `%AI3_TemplateBox`. A story without
-//! a layout has its point type's anchor at its frame's point. See [`Story::place`].
+//! side, with its centre at 8191.5. The `/RulerOrigin` entry after the text document's characters is the
+//! canvas point of the art's origin; a file without one has the canvas's centre at the centre of its
+//! `%AI3_TemplateBox` ([`type_center`]). A story without a layout has its point type's anchor at its
+//! frame's point. See [`Story::place`].
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
+use craft_eps::ai_lex::{Lexer, Tok};
 use craft_geom::path::measured_arclen;
 use craft_geom::{Affine, PathData, Point, Rect};
 use kurbo::{BezPath, CubicBez, Line, ParamCurve, ParamCurveArclen, ParamCurveDeriv, PathEl, PathSeg, QuadBez};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::text::MAX_AKI;
 use vectorcraft_doc::{
-    Burasagari, CharPosition, CharStyle, DocSetup, HyphenationOptions, JustificationOptions, Justify, Kinsoku, KinsokuShoriType, LineCap, LineJoin,
-    Mojikumi, Node, NodeId, NodeKind, ParaDirection, ParaStyle, PathAlign, PathEffect, TabAlign, TabStop, TextKind, TextObject, TextRun,
-    TextStyleDef,
+    Burasagari, CharPosition, CharStyle, Composer, DocSetup, HyphenationOptions, JustificationOptions, Justify, Kinsoku, KinsokuShoriType, LineCap,
+    LineJoin, Mojikumi, Node, NodeId, NodeKind, ParaDirection, ParaStyle, PathAlign, PathEffect, SingleWordJustify, TabAlign, TabStop, TextKind,
+    TextObject, TextRun, TextStyleDef,
 };
 
-use super::ai::TypePaint;
+use super::ai::{MAX_AI_ART_COORD, TypePaint};
 
 mod names;
+mod open_type;
+
+pub use open_type::{OpenType, held_features};
 
 /// Unique sheet names. The first sheet is the built-in Normal.
 fn style_names(sheets: &[Val], normal: &str) -> Vec<Option<String>> {
@@ -488,14 +494,16 @@ struct AreaFrame {
     row_gutter: Option<f64>,
     /// Key 8, the gutter between columns.
     column_gutter: Option<f64>,
+    /// Key 9, the inset from the frame's edges, which a frame without one leaves out.
+    inset: Option<f64>,
     /// Key 10, the first baseline (`0` its kind, `1` its minimum). Without it the first baseline
     /// is Ascent.
     first_baseline: Option<(vectorcraft_doc::FirstBaseline, f64)>,
 }
 
-/// Longest gutter or first-baseline minimum, as `text.areaOptions` caps them: read in the units of
-/// the text document, and again in document points once scaled.
-const MAX_AREA_LENGTH: f64 = 10_000.0;
+/// Longest gutter, inset or first-baseline minimum, as `text.areaOptions` caps them: read in the
+/// units of the text document, and again in document points once scaled.
+pub const MAX_AREA_LENGTH: f64 = 10_000.0;
 
 /// Whether an area length fits the document at its current scale.
 pub(super) fn area_length_fits(length: f64) -> bool {
@@ -529,6 +537,7 @@ impl AreaFrame {
             columns: count("4"),
             row_gutter: length(carries.get("7")),
             column_gutter: length(carries.get("8")),
+            inset: length(carries.get("9")),
             first_baseline,
         }
     }
@@ -547,6 +556,7 @@ impl AreaFrame {
         let row = self.row_gutter.map_or(row, scaled);
         area.gutter = self.column_gutter.map_or(column, scaled);
         area.row_gutter = (row != area.gutter).then_some(row);
+        area.inset = self.inset.map_or(area.inset, scaled);
         if let Some((kind, min)) = self.first_baseline {
             area.first_baseline = kind;
             area.first_baseline_min = scaled(min);
@@ -580,12 +590,17 @@ struct Para {
     /// Letter Spacing and Glyph Scaling, each `[min, desired, max]` as a share (1.0 is 100%).
     /// `None` where the paragraph leaves the key out or keeps a value that can't be read.
     spacing: [Option<[f64; 3]>; 3],
+    /// Key 20: Single Word Justification, in the numbers of `justify`: 0 left, 1 right, 2 center, 6
+    /// Full Justify. `None`: the default, where no level has a value that can be read.
+    single_word: Option<u8>,
     /// Key 30, its list (key 0): the tab stops, each its position from the frame's left edge (key
-    /// 0) and alignment (key 1: 0 left, the default, 1 center, 2 right, 3 decimal, in the order of
-    /// the Tabs panel's buttons), sorted. A stop that can't be read is left out, and so are those
-    /// past the first [`MAX_TABS`]. Leaders aren't read.
+    /// 0), alignment (key 1: 0 left, the default, 1 center, 2 right, 3 decimal, in the order of
+    /// the Tabs panel's buttons), leader (key 2, as [`held_leader`] gives it) and the character a
+    /// decimal stop aligns on (key 3, a period without one), sorted. A stop that can't be read is
+    /// left out, and so are those past the first [`MAX_TABS`].
     tabs: Vec<TabStop>,
-    /// The paragraph has more than [`MAX_TABS`] stops: those past them were left out.
+    /// The paragraph has more than [`MAX_TABS`] stops, or a leader of more than
+    /// [`TabStop::MAX_LEADER`] characters: those past them were left out.
     tabs_truncated: bool,
     /// Key 27: the Kinsoku set, `/nil` for None, else the index of one of the document's sets
     /// ([`Texts::kinsoku_sets`]). `None`: the default.
@@ -600,6 +615,13 @@ struct Para {
     burasagari: Option<Burasagari>,
     /// Key 23: Bunri-Kinshi.
     bunri_kinshi: bool,
+    /// Key 21: Roman Hanging Punctuation.
+    roman_hanging: bool,
+    /// Key 26: Kurikaeshi Moji Shori.
+    kurikaeshi: bool,
+    /// Key 29: the Every-line Composer when true, the Single-line Composer when false. `None`: the
+    /// default.
+    every_line: Option<bool>,
     /// Key 28: the Mojikumi set, `/nil` for None, else the index of one of the document's sets
     /// ([`Texts::mojikumi_sets`]). `None`: the default.
     mojikumi: Option<Mojikumi>,
@@ -659,8 +681,15 @@ pub const MAX_TAB_POSITION: f64 = 100_000.0;
 /// Most tab stops a story's paragraphs take in all: a paragraph style's stops are copied into
 /// every paragraph that has them. The paragraphs past it take the default stops, with a warning.
 const MAX_STORY_TABS: usize = 1 << 20;
-/// The warning when [`MAX_STORY_TABS`] leaves tab stops out.
+/// The warning when [`MAX_TABS`] or [`MAX_STORY_TABS`] leaves tab stops out, or [`held_leader`] the
+/// end of a leader. The text matches the warning in `ai/legacy_text.rs`.
 pub(crate) const TABS_LEFT_OUT: &str = "tab stops past VectorCraft's limits were left out";
+
+/// The tab leader `text` as a stop read here has it: its first [`TabStop::MAX_LEADER`] characters,
+/// without control characters.
+pub fn held_leader(text: &str) -> String {
+    text.chars().take(TabStop::MAX_LEADER).filter(|c| !c.is_control()).collect()
+}
 
 /// How [`Story::made_node`] makes a text object.
 #[derive(Clone, Copy)]
@@ -768,6 +797,12 @@ struct Style {
     /// Keys 49 and 50, Insert Aki Left and Right ([`CharStyle::aki_left`]), in 1/1000 em.
     aki_left: f64,
     aki_right: f64,
+    /// Key 16 at 1 or 2: Underline.
+    underline: bool,
+    /// Key 15 at 1 or 2: Strikethrough.
+    strikethrough: bool,
+    /// The OpenType settings, by their keys in [`open_type`].
+    open_type: OpenType,
 }
 
 /// Dictionary languages in a text document's character features. Earlier EPS text uses a
@@ -1063,7 +1098,7 @@ impl Texts {
             .zip(&self.char_style_names)
             .filter_map(|(sheet, name)| {
                 let name = name.as_ref()?;
-                let set = set_by(sheet, &self.char_sheets, MAX_SHEETS_BASED_ON, "6", |s| sheet_index(s.get("5"), &self.char_sheets));
+                let set = set_by(sheet, &self.char_sheets, MAX_SHEETS_BASED_ON, "6", |s| sheet_index(based_on_char(s), &self.char_sheets));
                 let style = self.character_style(Some(sheet), MAX_SHEETS_BASED_ON, &[]);
                 let own_scale = scale * style_scale(name, NORMAL_CHAR_STYLE, own_scales, unlinked);
                 let attrs = set_char_attrs(style, &set, own_scale, scale, name == NORMAL_CHAR_STYLE)?;
@@ -1079,18 +1114,29 @@ impl Texts {
     /// for those its sheet doesn't set. A duplicate name is not safely applicable. The character
     /// attributes that the sheets set (key 32) are read as those of a character sheet are
     /// ([`set_char_attrs`]), at the values type in the paragraph style alone has.
-    pub(super) fn paragraph_style_defs(&self, scale: f64, own_scales: &HashMap<String, f64>, unlinked: f64) -> Vec<TextStyleDef> {
+    pub(super) fn paragraph_style_defs(&self, scale: f64, own_scales: &HashMap<String, f64>, unlinked: f64, own_data: bool) -> Vec<TextStyleDef> {
+        let normal = self.para(None);
+        let single_word = |para: &Para| para_style(para, 1.0).justification.single_word;
         self.para_sheets
             .iter()
             .zip(&self.para_style_names)
             .filter_map(|(sheet, name)| {
                 let name = name.as_ref()?;
                 let own_scale = scale * style_scale(name, NORMAL_PARA_STYLE, own_scales, unlinked);
-                let mut attrs = para_style(&self.para(Some(sheet)), own_scale).style_attrs();
+                let para = self.para(Some(sheet));
+                let mut attrs = para_style(&para, own_scale).style_attrs();
                 let set = set_by(sheet, &self.para_sheets, MAX_SHEETS_BASED_ON + 1, "5", based_on_para);
                 if name != NORMAL_PARA_STYLE {
                     let sets = |keys: &[&str]| keys.iter().any(|key| set.iter().any(|features| features.get(key).is_some()));
-                    attrs.retain(|field, _| PARA_STYLE_ATTRS.iter().any(|(keys, fields)| fields.contains(&field.as_str()) && sets(keys)));
+                    // VectorCraft can write key 20 alone to preserve Normal's alignment in either direction.
+                    let turned = matches!(para.single_word, Some(0 | 1)) && para.rtl != normal.rtl;
+                    let options = sets(&["7", "17", "18", "19"]) || single_word(&para) != single_word(&normal);
+                    attrs.retain(|field, _| {
+                        if turned && field == "justification" {
+                            return options || (!own_data && sets(&["20"]));
+                        }
+                        PARA_STYLE_ATTRS.iter().any(|(keys, fields)| fields.contains(&field.as_str()) && sets(keys))
+                    });
                 }
                 let mut def = TextStyleDef::new(name, attrs);
                 let characters: Vec<&Val> = set.iter().filter_map(|features| features.get("32")).collect();
@@ -1131,8 +1177,8 @@ impl Texts {
     /// Omitted keys fall back to `[Normal Character Style]` in the style definition and text runs.
     /// VectorCraft's own rule: a value the document starts with is not a setting of the style.
     fn leave_out_default_characters(&mut self) {
-        /// Character keys that work together to set leading, fill, and stroke.
-        const GROUPS: [&[&str]; 3] = [&["4", "5"], &["53", "56"], &["54", "57", "60", "61", "62", "63", "64"]];
+        /// Character keys that work together to set leading, fill, stroke, and OpenType features.
+        const GROUPS: [&[&str]; 4] = [&["4", "5"], &["53", "56"], &["54", "57", "60", "61", "62", "63", "64"], open_type::KEYS];
 
         let Some(defaults) = self.para_defaults.get("32") else { return };
         let normal = self.para_sheets.first_mut().and_then(|sheet| sheet.get_mut("5")).and_then(|features| features.get_mut("32"));
@@ -1216,20 +1262,15 @@ impl Texts {
 
     /// The text document in the editing copy `data`, if it has one that can be read.
     pub(super) fn read(data: &[u8]) -> Option<Texts> {
-        fn find(h: &[u8], n: &[u8], from: usize) -> Option<usize> {
-            h.get(from..)?.windows(n.len()).position(|w| w == n).map(|p| p + from)
-        }
         #[cfg(test)]
         TEXTS_READS.set(TEXTS_READS.get() + 1);
-        let start = find(data, b"%AI11_BeginTextDocument", 0)?;
-        let from = find(data, b"/ASCII85Decode", start)? + b"/ASCII85Decode".len();
-        // Each line after the first starts with a `%`, and the end may be split across two of them.
-        let end = super::lex::ascii85_end(data.get(from..)?)?.end + from;
+        let (packed, _) = packed_document(data)?;
         // ASCII85 makes at most four bytes of a character (`z`): more than this would be over `MAX_BYTES`.
-        if end - from > MAX_BYTES / 4 {
+        if packed.len() > MAX_BYTES / 4 {
             return None;
         }
-        let packed: String = String::from_utf8_lossy(data.get(from..end)?)
+        // Each line after the first starts with a `%`, and the end may be split across two of them.
+        let packed: String = String::from_utf8_lossy(packed)
             .split(['\r', '\n'])
             .enumerate()
             .map(|(i, l)| if i > 0 { l.strip_prefix('%').unwrap_or(l) } else { l })
@@ -1295,7 +1336,43 @@ impl Texts {
         };
         texts.bound_named_paragraph_tabs(MAX_PARA_STYLE_TABS);
         texts.leave_out_default_characters();
+        if crate::ai_editing::last_lines_by_page(data) {
+            texts.turn_last_lines();
+        }
         Some(texts)
+    }
+
+    /// Gives the paragraphs and paragraph sheets of data with the sides of a justified paragraph's
+    /// last line by the page ([`crate::ai_editing::last_lines_by_page`]) the numbers of key 0 that
+    /// other files have: 3 and 4 are each other's in a right-to-left paragraph.
+    fn turn_last_lines(&mut self) {
+        // The number of a run or sheet with one of the two, a run's own where its sheet changes.
+        let turned = |texts: &Texts, run: &Val| {
+            let chain = texts.para_chain(Some(run));
+            let pick = |k: &str| chain.iter().find_map(|s| s.get(k)).or_else(|| texts.para_defaults.get(k)).and_then(Val::num);
+            let justify = pick("0").filter(|v| *v == 3.0 || *v == 4.0)?;
+            Some(if pick("33") == Some(1.0) { 7.0 - justify } else { justify })
+        };
+        let set = |entry: &mut Val, justify: Option<f64>| {
+            if let (Some(Val::Dict(features)), Some(justify)) = (entry.get_mut("5"), justify) {
+                features.insert("0".into(), Val::Num(justify));
+            }
+        };
+        let mut stories = std::mem::take(&mut self.stories);
+        for story in &mut stories {
+            let Some(Val::List(runs)) = story.get_mut("0").and_then(|s| s.get_mut("5")).and_then(|p| p.get_mut("0")) else { continue };
+            for entry in runs.iter_mut().filter_map(|run| run.get_mut("0")?.get_mut("0")) {
+                let justify = turned(self, entry);
+                set(entry, justify);
+            }
+        }
+        self.stories = stories;
+        // A sheet that sets neither its alignment nor its direction takes Normal's.
+        let own = |sheet: &Val| sheet.get("5").is_some_and(|features| features.get("0").or(features.get("33")).is_some());
+        let sheets: Vec<Option<f64>> = self.para_sheets.iter().map(|sheet| turned(self, sheet).filter(|_| own(sheet))).collect();
+        for (sheet, justify) in self.para_sheets.iter_mut().zip(sheets) {
+            set(sheet, justify);
+        }
     }
 
     /// Frame `i` of the document, if it is of a kind this reads.
@@ -1464,6 +1541,12 @@ impl Texts {
                 _ => None,
             })
         };
+        let flag = |k: &str| {
+            levels().find_map(|s| match s.get(k) {
+                Some(Val::Bool(b)) => Some(*b),
+                _ => None,
+            })
+        };
         // A set key's value: `/nil` gives `none`, an index one of `sets` (`None` inside for a set
         // VectorCraft doesn't have); `None` for a value that can't be read.
         fn set<T: Copy>(v: &Val, none: T, sets: &[Option<T>]) -> Option<Option<T>> {
@@ -1497,10 +1580,10 @@ impl Texts {
                 1 => Burasagari::Standard,
                 _ => Burasagari::Forced,
             }),
-            bunri_kinshi: levels().find_map(|s| match s.get("23") {
-                Some(Val::Bool(b)) => Some(*b),
-                _ => None,
-            }) == Some(true),
+            bunri_kinshi: flag("23") == Some(true),
+            roman_hanging: flag("21") == Some(true),
+            kurikaeshi: flag("26") == Some(true),
+            every_line: flag("29"),
             justify: pick("0").and_then(Val::num).map_or(0, |v| v.clamp(0.0, 6.0) as u8),
             rtl: pick("33").and_then(Val::num) == Some(1.0),
             first_indent: num("1"),
@@ -1514,6 +1597,10 @@ impl Texts {
             // one isn't walked again for every run.
             spacing: ["17", "18", "19"].map(|k| match pick(k).map(Val::list) {
                 Some([a, b, c]) => Some([a.num()?, b.num()?, c.num()?]),
+                _ => None,
+            }),
+            single_word: levels().find_map(|s| match s.get("20") {
+                Some(Val::Num(v)) if [0.0, 1.0, 2.0, 6.0].contains(v) => Some(*v as u8),
                 _ => None,
             }),
             hyphenation: {
@@ -1533,7 +1620,10 @@ impl Texts {
                     },
                 }
             },
-            tabs_truncated: pick("30").and_then(|t| t.get("0")).map(Val::list).is_some_and(|list| list.len() > MAX_TABS),
+            tabs_truncated: pick("30").and_then(|t| t.get("0")).map(Val::list).is_some_and(|list| {
+                let long = |t: &Val| t.get("2").and_then(Val::str).is_some_and(|leader| leader.chars().nth(TabStop::MAX_LEADER).is_some());
+                list.len() > MAX_TABS || list.iter().any(long)
+            }),
             tabs: {
                 let list = pick("30").and_then(|t| t.get("0")).map(Val::list).unwrap_or_default();
                 let mut tabs: Vec<TabStop> = list
@@ -1548,7 +1638,10 @@ impl Texts {
                             Some(Some(3.0)) => TabAlign::Decimal,
                             _ => return None,
                         };
-                        Some(TabStop { position, align, leader: String::new(), align_on: '.' })
+                        // The characters repeated across the tab, and the one a decimal stop aligns on.
+                        let leader = t.get("2").and_then(Val::str).map(held_leader).unwrap_or_default();
+                        let align_on = t.get("3").and_then(Val::str).and_then(|s| s.chars().next()).filter(|c| !c.is_control()).unwrap_or('.');
+                        Some(TabStop { position, align, leader, align_on })
                     })
                     .collect();
                 tabs.sort_by(|a, b| a.position.total_cmp(&b.position));
@@ -1559,7 +1652,8 @@ impl Texts {
     }
 
     /// A run's character style (`run`: its attributes, key 6, and the character style it is based
-    /// on, key 5): its own keys, else those of its character style and the ones that is based on,
+    /// on, key 5; or only the number of that style, for type without attributes of its own): its own
+    /// keys, else those of its character style and the ones that is based on,
     /// else those of `[Normal Character Style]`, else the document's.
     fn style(&self, run: Option<&Val>) -> Style {
         self.character_style(run, MAX_SHEETS_BASED_ON + 1, &[])
@@ -1575,7 +1669,7 @@ impl Texts {
         for _ in 0..max_entries {
             let Some(style) = at else { break };
             chain.extend(style.get("6"));
-            let under = sheet_index(style.get("5"), &self.char_sheets);
+            let under = sheet_index(based_on_char(style), &self.char_sheets);
             if under == Some(0) {
                 chain.extend(std::mem::take(&mut given));
             }
@@ -1594,7 +1688,7 @@ impl Texts {
         // Key 5 of a paint names the art style that paints it ([`Self::with_paints`]).
         let styled = |k: &str| pick(k).and_then(|p| p.get("5")).and_then(Val::str).and_then(|name| self.paints.get(name)).map(Arc::clone);
         let style_name = entry
-            .and_then(|r| sheet_index(r.get("5"), &self.char_sheets))
+            .and_then(|r| sheet_index(based_on_char(r), &self.char_sheets))
             .and_then(|i| self.char_style_names.get(i))
             .and_then(Option::as_ref)
             .filter(|name| name.as_str() != NORMAL_CHAR_STYLE)
@@ -1657,6 +1751,15 @@ impl Texts {
             language,
             aki_left: aki(pick("49")),
             aki_right: aki(pick("50")),
+            underline: matches!(num("16"), Some(1.0 | 2.0)),
+            strikethrough: matches!(num("15"), Some(1.0 | 2.0)),
+            open_type: OpenType::read(
+                |key| match pick(key) {
+                    Some(Val::Bool(on)) => Some(*on),
+                    _ => None,
+                },
+                num,
+            ),
         }
     }
 }
@@ -1743,8 +1846,73 @@ fn laid_out_lines(found: &[&Val], text: &str) -> Vec<(usize, bool)> {
     out
 }
 
-/// A point of the canvas (y down) in the units of the art (y up), given the centre `template` of
-/// the file's template box.
+/// The ASCII85 data of the text document in the editing copy `data`, its `~>` included, and what follows it.
+fn packed_document(data: &[u8]) -> Option<(&[u8], &[u8])> {
+    const KEY: &[u8] = b"/ASCII85Decode";
+    let section = data.get(super::lex::find(data, b"%AI11_BeginTextDocument")?..)?;
+    let packed = section.get(super::lex::find(section, KEY)? + KEY.len()..)?;
+    packed.split_at_checked(super::lex::ascii85_end(packed)?.end)
+}
+
+/// The canvas's centre in the units of the art, as the text document in the editing copy `data` is laid out: its
+/// `x y /RulerOrigin` entry, which follows its characters, is the canvas point of the art's origin. Without a
+/// readable one that puts the centre within [`MAX_AI_ART_COORD`] of the art's origin, the centre of the file's
+/// template box `template`. The two agree in files saved for version 14 and later. A file saved for versions 11 to 13
+/// has the template box round its artboard, and its text document stays where it was when the artboard is resized or
+/// moved.
+pub(super) fn type_center(data: &[u8], template: Option<[f64; 4]>) -> Option<(f64, f64)> {
+    let origin = packed_document(data).and_then(|(_, rest)| ruler_origin(rest));
+    let center = origin.map(|(x, y)| (CANVAS_CENTRE - x, y - CANVAS_CENTRE));
+    center.filter(|(x, y)| x.abs().max(y.abs()) <= MAX_AI_ART_COORD).or_else(|| template.map(box_center))
+}
+
+/// The centre of the box `[x0, y0, x1, y1]`.
+pub(super) fn box_center([x0, y0, x1, y1]: [f64; 4]) -> (f64, f64) {
+    ((x0 + x1) / 2.0, (y0 + y1) / 2.0)
+}
+
+/// The `x y /RulerOrigin` entry in the text document's own dictionary. Scan what follows its characters in `rest`
+/// up to the `;` that ends that dictionary, the end of its section or the start of another one.
+fn ruler_origin(rest: &[u8]) -> Option<(f64, f64)> {
+    let mut lex = Lexer::new(rest);
+    let mut depth = 0usize;
+    let mut array_depth = 0usize;
+    let mut entry = Vec::with_capacity(3);
+    let mut invalid = false;
+    while let Some(t) = lex.next_token() {
+        match t.tok {
+            Tok::Word(b":") => {
+                depth = depth.saturating_add(1);
+                invalid = true;
+            }
+            Tok::Word(b";") if depth != 0 => depth -= 1,
+            Tok::Word(b"[") if depth == 0 => {
+                array_depth = array_depth.saturating_add(1);
+                invalid = true;
+            }
+            Tok::Word(b"]") if depth == 0 && array_depth != 0 => array_depth -= 1,
+            Tok::Word(b";") if array_depth != 0 => break,
+            Tok::Word(b";" | b",") if depth == 0 && array_depth == 0 => {
+                if !invalid && let [Tok::Num(x), Tok::Num(y), Tok::Name(b"RulerOrigin")] = entry.as_slice() {
+                    return Some((*x, *y));
+                }
+                if matches!(t.tok, Tok::Word(b";")) {
+                    break;
+                }
+                entry.clear();
+                invalid = false;
+            }
+            Tok::Comment(c) if c.starts_with(b"AI11_EndTextDocument") || c.starts_with(b"AI11_BeginTextDocument") => return None,
+            Tok::Comment(_) => {}
+            tok if !invalid && entry.len() < 3 => entry.push(tok),
+            _ => invalid = true,
+        }
+    }
+    None
+}
+
+/// A point of the canvas (y down) in the units of the art (y up), given the canvas's centre
+/// `template` there ([`type_center`]).
 fn to_art((x, y): (f64, f64), template: (f64, f64)) -> (f64, f64) {
     (x - CANVAS_CENTRE + template.0, CANVAS_CENTRE + template.1 - y)
 }
@@ -2456,7 +2624,7 @@ impl Story {
     }
 
     /// The anchor of the story on the file's canvas: `(x, y)` in the units of the art, y up, given
-    /// the centre `(tx, ty)` of the file's template box.
+    /// the canvas's centre `(tx, ty)` there ([`type_center`]).
     pub(super) fn place(&self, template: (f64, f64)) -> (f64, f64) {
         let [a, b, c, d, e, f] = self.matrix();
         to_art((a * self.anchor.0 + c * self.anchor.1 + e, b * self.anchor.0 + d * self.anchor.1 + f), template)
@@ -2734,13 +2902,15 @@ impl Story {
         }
         t.vertical = self.vertical;
         t.kind = kind;
+        t.cap_height_lines = matches!(t.kind, TextKind::Area { .. });
         t.xf = xf;
         self.keep_lines(&mut t);
         Some(Node::new(id, NodeKind::Text(Box::new(t))))
     }
 
     /// Keep the lines the file laid area type `t` out in ([`vectorcraft_doc::SourceLines`]), when it
-    /// is one frame's and some line of it ends inside a paragraph.
+    /// is one frame's and some line of it ends inside a paragraph, or its frame isn't an upright box:
+    /// where a line of a paragraph of its own goes there depends on the file's layout too.
     fn keep_lines(&self, t: &mut TextObject) {
         if !matches!(self.frames.as_slice(), [FrameKind::Area(..)]) {
             return;
@@ -2760,8 +2930,10 @@ impl Story {
             }
         }
         ends.dedup();
-        if wraps {
+        if wraps || (!ends.is_empty() && t.in_shaped_frame()) {
             t.keep_source_lines(ends, hyphens);
+            let unset = self.paras.iter().all(|(_, p)| p.every_line.is_none());
+            t.source_lines.iter_mut().for_each(|lines| lines.composer_unset = unset);
         }
     }
 
@@ -2819,10 +2991,30 @@ impl Story {
     /// font, or a last line whose descent the file lets pass the frame's bottom. The frame is made
     /// taller from its bottom (`vectorcraft_text::fit_lines`) so the file's lines show: by their
     /// deepest descent, or, when that isn't enough (each line a little taller here, as in a paragraph
-    /// of CJK type in a fallback font, #2769), by the least that lays them out. Whether it was.
+    /// of CJK type in a fallback font, #2769), by the least that lays them out. The first frame of a
+    /// threaded story grows only by its lines' deepest descent, when the file's layout has the
+    /// characters of its lines, and not when that takes text the file has in the frames after it.
+    /// Whether it was.
     pub(super) fn fit_last_lines(&self, t: &mut TextObject) -> bool {
-        matches!(self.frames.as_slice(), [FrameKind::Area(..)])
-            && vectorcraft_text::fit_lines(vectorcraft_text::FontDb::global(), t, self.lines.len())
+        let db = vectorcraft_text::FontDb::global();
+        let (first, last) = match self.frames.as_slice() {
+            [FrameKind::Area(..)] => return vectorcraft_text::fit_lines(db, t, self.lines.len()),
+            [FrameKind::Area(..), ..] => (t.kind.clone(), self.laid_out.last()),
+            _ => return false,
+        };
+        let Some(&(chars, _)) = last else { return false };
+        if !vectorcraft_text::fit_source_lines(db, t, self.laid_out.len()) {
+            return false;
+        }
+        let text = t.plain_text();
+        let end = text.char_indices().nth(chars).map_or(text.len(), |(at, _)| at);
+        if vectorcraft_text::layout(db, t).lines.last().is_some_and(|l| l.end > end) {
+            if let TextKind::Area { frame } = first {
+                t.reframe(frame);
+            }
+            return false;
+        }
+        true
     }
 
     /// Were tab stops past [`MAX_STORY_TABS`] left out of its paragraphs (so far: making its text
@@ -2871,8 +3063,26 @@ impl Story {
         // its column is), and the file's line is the column's centre line, the middle of the line
         // (as `TextLayout::baselines` has it): the baseline is that far from it.
         let want = if t.vertical { -at.x - (first.descent - first.ascent) / 2.0 } else { at.y };
-        let min = first.first_baseline + (want - first.baseline);
-        if (want - first.baseline).abs() <= SAME || !min.is_finite() || min <= 0.0 {
+        let mut min = first.first_baseline + (want - first.baseline);
+        if (want - first.baseline).abs() <= SAME || !min.is_finite() {
+            return false;
+        }
+        // A shaped frame can drop the line below its first baseline to where it has room, so the two
+        // differ by more than the file's line moves: the file's distance from the inset-adjusted
+        // top is taken when the line goes there with it.
+        if !t.vertical
+            && let TextKind::Area { frame } = &probe.kind
+            && let Some(top) = frame.bounds().map(|b| b.y0 + t.area.inset.max(0.0))
+            && (first.baseline - top - first.first_baseline).abs() > 1e-6
+            && want - top > 0.0
+        {
+            (probe.area.first_baseline, probe.area.first_baseline_min) = (vectorcraft_doc::FirstBaseline::Fixed, want - top);
+            let tried = vectorcraft_text::layout(db, &probe);
+            if tried.lines.first().is_some_and(|l| l.region == 0 && (l.baseline - want).abs() <= SAME) {
+                min = want - top;
+            }
+        }
+        if min <= 0.0 {
             return false;
         }
         t.area.first_baseline = vectorcraft_doc::FirstBaseline::Fixed;
@@ -2983,6 +3193,8 @@ fn para_style(p: &Para, scale: f64) -> ParaStyle {
             1 if p.rtl => Justify::Left,
             1 => Justify::Right,
             2 => Justify::Center,
+            3 if p.rtl => Justify::JustifyRight,
+            4 if p.rtl => Justify::JustifyLeft,
             3 => Justify::JustifyLeft,
             4 => Justify::JustifyRight,
             5 => Justify::JustifyCenter,
@@ -3009,7 +3221,14 @@ fn para_style(p: &Para, scale: f64) -> ParaStyle {
                 letter_spacing: letter.map_or(d.letter_spacing, |v| v.map(justification_percent)),
                 glyph_scaling: glyph.map_or(d.glyph_scaling, |v| v.map(justification_percent)),
                 auto_leading: p.auto_leading.map_or(d.auto_leading, justification_percent),
-                ..d
+                single_word: match p.single_word {
+                    Some(0) if p.rtl => SingleWordJustify::AlignRight,
+                    Some(1) if p.rtl => SingleWordJustify::AlignLeft,
+                    Some(0) => SingleWordJustify::AlignLeft,
+                    Some(1) => SingleWordJustify::AlignRight,
+                    Some(2) => SingleWordJustify::AlignCenter,
+                    _ => SingleWordJustify::FullJustify,
+                },
             };
             // Out of range or out of order, as `text.setFormat` would refuse them.
             j.keep_in_range();
@@ -3019,16 +3238,23 @@ fn para_style(p: &Para, scale: f64) -> ParaStyle {
         kinsoku_type: p.kinsoku_type.unwrap_or_default(),
         burasagari: p.burasagari.unwrap_or_default(),
         bunri_kinshi: p.bunri_kinshi,
+        roman_hanging: p.roman_hanging,
+        kurikaeshi_moji_shori: p.kurikaeshi,
+        composer: match p.every_line {
+            Some(true) => Composer::EveryLine,
+            Some(false) => Composer::SingleLine,
+            None => Composer::default(),
+        },
         mojikumi: p.mojikumi.unwrap_or_default(),
         ..ParaStyle::default()
     }
 }
 
-/// Does a pattern's tile place by `xf`: a transform of finite numbers that can be inverted? One whose
-/// determinant is past the range of numbers can't.
+/// Does a fill or stroke keep its pattern placed by `xf`: a transform that can be inverted, or one that
+/// flattens the tile, with which the pattern paints nothing? A transform that is nearly flat, or whose
+/// numbers or determinant are past the range of numbers, does not.
 pub(super) fn pattern_places(xf: &Affine) -> bool {
-    let det = xf.determinant();
-    det.is_finite() && det.abs() >= 1e-12 && xf.is_finite()
+    crate::ai_ops::pattern_inverts(*xf) || crate::ai_ops::pattern_paints_nothing(*xf)
 }
 
 /// The character style of character attributes `s`: its font from the fonts the app has (the
@@ -3084,6 +3310,9 @@ fn char_style(s: &Style, scale: f64, to_text: Affine, takes: impl Fn(&TypePaint)
         // In ems of the type's own size, so the art's scale does not apply.
         aki_left: s.aki_left,
         aki_right: s.aki_right,
+        underline: s.underline,
+        strikethrough: s.strikethrough,
+        features: s.open_type.tags(),
         ..CharStyle::default()
     };
     style.keep_stroke_in_range();
@@ -3110,6 +3339,9 @@ const CHAR_STYLE_ATTRS: &[(&[&str], &[&str])] = &[
     (&["11"], &["kerning", "opticalKerning"]),
     (&["12"], &["all_caps", "small_caps"]),
     (&["13"], &["position"]),
+    (&["15"], &["strikethrough"]),
+    (&["16"], &["underline"]),
+    (open_type::KEYS, &["features"]),
     (&["35"], &["tateChuYoko", "standardVerticalRoman"]),
     (&["38"], &["language"]),
     (&["49"], &["akiLeft"]),
@@ -3133,12 +3365,15 @@ const PARA_STYLE_ATTRS: &[(&[&str], &[&str])] = &[
     (&["3"], &["right_indent"]),
     (&["4"], &["space_before"]),
     (&["5"], &["space_after"]),
-    (&["7", "17", "18", "19"], &["justification"]),
+    (&["7", "17", "18", "19", "20"], &["justification"]),
     (&["9"], &["hyphenate"]),
     (&["10", "11", "12", "13", "14", "15"], &["hyphenation"]),
+    (&["21"], &["roman_hanging"]),
     (&["23"], &["bunri_kinshi"]),
     (&["24"], &["burasagari"]),
     (&["25"], &["kinsoku_type"]),
+    (&["26"], &["kurikaeshi_moji_shori"]),
+    (&["29"], &["composer"]),
     (&["27"], &["kinsoku", "kinsoku_set"]),
     (&["28"], &["mojikumi", "mojikumi_set"]),
     (&["30"], &["tabs"]),
@@ -3163,6 +3398,7 @@ fn char_attrs(c: &CharStyle) -> Option<serde_json::Map<String, serde_json::Value
         ("language", json!(c.language)),
         ("akiLeft", json!(c.aki_left)),
         ("akiRight", json!(c.aki_right)),
+        ("features", json!(c.features)),
         ("overprint_stroke", json!(c.overprint_stroke)),
         ("stroke_cap", json!(c.stroke_cap)),
         ("stroke_join", json!(c.stroke_join)),
@@ -3247,6 +3483,12 @@ fn set_char_attrs(mut style: Style, set: &[&Val], scale: f64, page: f64, normal:
 /// The place of the paragraph style sheet that `entry`, a sheet or a run, is based on (key 6).
 fn based_on_para(entry: &Val) -> Option<usize> {
     entry.get("6").and_then(Val::num).filter(|i| i.is_finite() && *i >= 0.0).map(|i| i as usize)
+}
+
+/// The place of the character style sheet that `entry`, a sheet or a run, is based on: its key 5. A
+/// run without attributes of its own can be that number itself.
+fn based_on_char(entry: &Val) -> Option<&Val> {
+    if matches!(entry, Val::Num(_)) { Some(entry) } else { entry.get("5") }
 }
 
 fn sheet_index(value: Option<&Val>, sheets: &[Val]) -> Option<usize> {
@@ -3394,9 +3636,105 @@ mod tests {
         assert_eq!(justify(b"/0 0"), Justify::Right);
         assert_eq!(justify(b"/0 1 /33 1"), Justify::Left);
         assert_eq!(justify(b"/0 2"), Justify::Center);
+        // The last line of justified type too.
+        assert_eq!(justify(b"/0 3"), Justify::JustifyRight);
+        assert_eq!(justify(b"/0 4"), Justify::JustifyLeft);
         // Left to right keeps them.
         assert_eq!(justify(b"/0 0 /33 0"), Justify::Left);
         assert_eq!(justify(b"/0 1 /33 0"), Justify::Right);
+        assert_eq!(justify(b"/0 3 /33 0"), Justify::JustifyLeft);
+        assert_eq!(justify(b"/0 4 /33 0"), Justify::JustifyRight);
+    }
+
+    /// Key 20 is Single Word Justification, its left and right each other's in a right-to-left
+    /// paragraph. A value that can't be read takes the paragraph style's, and Full Justify is the default.
+    #[test]
+    fn a_paragraph_keeps_its_single_word_justification() {
+        let texts = |normal: &str| with_para_sheets("", &[("Normal", format!("/5 << {normal} >>").as_str())], "/0 3");
+        let single = |normal: &str, own: &str| {
+            let run = read(format!("/5 << {own} >> /6 0").as_bytes()).unwrap();
+            para_style(&texts(normal).para(Some(&run)), 1.0).justification.single_word
+        };
+        for (own, want) in [
+            ("", SingleWordJustify::FullJustify),
+            ("/20 0", SingleWordJustify::AlignLeft),
+            ("/20 1", SingleWordJustify::AlignRight),
+            ("/20 2", SingleWordJustify::AlignCenter),
+            ("/20 6", SingleWordJustify::FullJustify),
+            ("/20 0 /33 1", SingleWordJustify::AlignRight),
+            ("/20 1 /33 1", SingleWordJustify::AlignLeft),
+            ("/20 2 /33 1", SingleWordJustify::AlignCenter),
+        ] {
+            assert_eq!(single("", own), want, "{own}");
+        }
+        for unreadable in ["/20 7", "/20 -1", "/20 0.5", "/20 /nil"] {
+            assert_eq!(single("", unreadable), SingleWordJustify::FullJustify, "{unreadable}");
+            assert_eq!(single("/20 2", unreadable), SingleWordJustify::AlignCenter, "{unreadable}");
+        }
+        assert_eq!(single("/20 2", "/20 6"), SingleWordJustify::FullJustify);
+        // The run's direction turns the style's alignment round.
+        assert_eq!(single("/20 0", "/33 1"), SingleWordJustify::AlignRight);
+    }
+
+    /// Data VectorCraft wrote without its header's mark has the side of a justified paragraph's last
+    /// line by the page in right-to-left paragraphs too, and paragraphs and styles keep that side.
+    /// Marked data and other apps' have it by the paragraph's direction.
+    #[test]
+    fn unmarked_data_keeps_the_side_of_its_last_lines() {
+        use Justify::{Center, JustifyLeft, JustifyRight};
+        let runs = ["", "/0 4", "/33 0", "/0 2"].map(|own| format!("<< /0 << /0 << /0 () /5 << {own} >> /6 0 >> >> /1 1 >>")).join(" ");
+        let document = format!(
+            "/0 << /1 << /0 [ ] >> /6 << /0 [ << /0 << /0 (Normal) /5 << /0 3 /33 1 >> >> >> << /0 << /0 (Latin) /5 << /0 4 /33 0 >> /6 0 >> >> \
+             << /0 << /0 (Plain) /5 << /2 1 >> /6 0 >> >> ] >> /8 << /0 [ ] >> >>\n/1 << /1 [ << /0 << /5 << /0 [ {runs} ] >> >> >> ] /2 << >> >>\n"
+        );
+        let own = crate::ai_editing::CREATOR_TEXT;
+        let mark = format!("%{}\n", crate::ai_editing::LAST_LINES_BY_DIRECTION);
+        let by_direction = ([JustifyRight, JustifyLeft, JustifyLeft, Center], JustifyRight);
+        for (creator, mark, (paras, normal)) in [
+            (own, "", ([JustifyLeft, JustifyRight, JustifyLeft, Center], JustifyLeft)),
+            (own, mark.as_str(), by_direction),
+            ("Some App 1.0", "", by_direction),
+        ] {
+            let data = format!(
+                "%!PS-Adobe-3.0\n%%Creator: {creator}\n{mark}%%EndComments\n%AI11_BeginTextDocument\n/AI11TextDocument : /ASCII85Decode ,\n{}\n%AI11_EndTextDocument\n",
+                crate::ps::ascii85(document.as_bytes())
+            );
+            let texts = Texts::read(data.as_bytes()).unwrap();
+            let runs = texts.stories[0].get("0").and_then(|s| s.get("5")).and_then(|p| p.get("0")).unwrap().list();
+            let read: Vec<_> = runs.iter().map(|run| para_style(&texts.para(run.get("0").and_then(|r| r.get("0"))), 1.0).justify).collect();
+            assert_eq!(read, paras, "{creator} {mark}");
+            let defs = texts.paragraph_style_defs(1.0, &HashMap::new(), 1.0, creator == own);
+            let defined: Vec<_> = defs.iter().map(|def| def.attrs.get("justify").cloned()).collect();
+            assert_eq!(defined, [Some(serde_json::json!(normal)), Some(serde_json::json!(JustifyRight)), None], "{creator} {mark}");
+        }
+    }
+
+    /// A direction change can change single word alignment. Other apps' explicit settings are kept.
+    #[test]
+    fn a_style_that_sets_a_direction_turns_normals_single_word_alignment_round() {
+        use SingleWordJustify::{AlignLeft, AlignRight};
+
+        let options = |normal: &str, own: &str, own_data| {
+            let sheets = [("Normal", format!("/5 << {normal} >>")), ("Body", format!("/5 << {own} >> /6 0"))];
+            let texts = with_para_sheets("", &sheets.each_ref().map(|(name, rest)| (*name, rest.as_str())), "");
+            let defs = texts.paragraph_style_defs(1.0, &HashMap::new(), 1.0, own_data);
+            let body = defs.iter().find(|def| def.name == "Body").unwrap();
+            body.attrs.get("justification").map(|j| serde_json::from_value::<JustificationOptions>(j.clone()).unwrap().single_word)
+        };
+        assert_eq!(options("/20 0", "/20 1 /33 1", true), None);
+        assert_eq!(options("/20 0", "/20 1 /33 1", false), Some(AlignLeft));
+        for own_data in [true, false] {
+            let options = |normal, own| options(normal, own, own_data);
+            assert_eq!(options("/20 0", "/33 1"), Some(AlignRight));
+            assert_eq!(options("/20 0 /33 1", "/33 0"), Some(AlignLeft));
+            assert_eq!(options("/20 0", "/7 1.5 /20 1 /33 1"), Some(AlignLeft));
+            assert_eq!(options("/20 0 /33 1", "/33 1"), None);
+            assert_eq!(options("/20 0", "/33 0"), None);
+            assert_eq!(options("/20 0", "/2 3"), None);
+            assert_eq!(options("/20 2", "/33 1"), None);
+            assert_eq!(options("", "/33 1"), None);
+            assert_eq!(options("", "/20 1"), Some(AlignRight));
+        }
     }
 
     /// Key 7 is the paragraph's auto leading, a share of the type size; one that can't be read
@@ -3653,6 +3991,36 @@ mod tests {
         assert_eq!((p.kinsoku, p.kinsoku_type, p.burasagari, p.bunri_kinshi), (d.kinsoku, d.kinsoku_type, d.burasagari, d.bunri_kinshi));
     }
 
+    /// Key 21 is Roman Hanging Punctuation, key 26 Kurikaeshi Moji Shori and key 29 the Every-line
+    /// Composer, or the Single-line Composer when false: the paragraph's own, else those of its style,
+    /// Normal and the document. The styles come with them. Without the keys, and with values that
+    /// can't be read, VectorCraft's defaults.
+    #[test]
+    fn a_paragraph_keeps_its_hanging_repeat_and_composer_settings() {
+        use serde_json::json;
+        let sheets = [("Normal", "/5 << >>"), ("Quote", "/5 << /21 true /29 true >> /6 0")];
+        let texts = with_para_sheets("", &sheets, "/21 false /26 false /29 false");
+        let settings = |texts: &Texts, run: &str| {
+            let p = para_style(&texts.para(Some(&read(run.as_bytes()).unwrap())), 1.0);
+            (p.roman_hanging, p.kurikaeshi_moji_shori, p.composer)
+        };
+        for (run, want) in [
+            ("/5 << >> /6 0", (false, false, Composer::SingleLine)),
+            ("/5 << /21 true /26 true /29 true >> /6 0", (true, true, Composer::EveryLine)),
+            ("/5 << >> /6 1", (true, false, Composer::EveryLine)),
+            ("/5 << /21 false /29 false >> /6 1", (false, false, Composer::SingleLine)),
+            ("/5 << /21 1 /26 /nil /29 0 >> /6 1", (true, false, Composer::EveryLine)),
+        ] {
+            assert_eq!(settings(&texts, run), want, "{run}");
+        }
+        let bare = with_para_sheets("", &[("Normal", "/5 << >>")], "/0 0");
+        assert_eq!(settings(&bare, "/5 << >> /6 0"), (false, false, Composer::EveryLine));
+        let styles = texts.paragraph_style_defs(1.0, &HashMap::new(), 1.0, false);
+        let quote = styles.iter().find(|s| s.name == "Quote").unwrap();
+        assert_eq!((&quote.attrs["roman_hanging"], &quote.attrs["composer"]), (&json!(true), &json!("everyLine")));
+        assert!(!quote.attrs.contains_key("kurikaeshi_moji_shori"));
+    }
+
     /// Key 30 holds the paragraph's tab stops: their positions (key 0), sorted, and alignments (key
     /// 1: 0 left, 1 center, 2 right, 3 decimal), scaled as sizes are. A stop that can't be read is
     /// left out. A user's price list keeps a right stop at 269.29 and a left one at 272.13.
@@ -3704,6 +4072,26 @@ mod tests {
             tabs(b"/30 << /0 [ << /0 -1 >> << /0 1e9 >> << /0 /nil >> << /0 5 /1 7 >> << /0 6 /1 /x >> << /0 7 /1 2 >> ] >>", 1.0),
             [(7.0, TabAlign::Right)]
         );
+        // Key 2 is a stop's leader, at most eight characters without control characters, and key 3
+        // the character a decimal stop aligns on, the first of its text. Neither is read from
+        // another kind of value. A leader cut to eight characters is part of the story's warning.
+        let marks = |own: &str| {
+            let stops = format!("/5 << /30 << /0 [ << /0 5 /1 3 {own} >> ] >> >>");
+            let p = texts.para(Some(&read(stops.as_bytes()).unwrap()));
+            let tabs = para_style(&p, 1.0).tabs;
+            (tabs.into_iter().map(|t| (t.leader, t.align_on)).collect::<Vec<_>>(), p.tabs_truncated)
+        };
+        for (own, leader, align_on, cut) in [
+            ("", "", '.', false),
+            ("/2 (. ) /3 (,)", ". ", ',', false),
+            ("/2 (12345678)", "12345678", '.', false),
+            ("/2 (123456789) /3 (;:)", "12345678", ';', true),
+            ("/2 (\\001.) /3 (\\t)", ".", '.', false),
+            ("/2 7 /3 /x", "", '.', false),
+            ("/2 () /3 ()", "", '.', false),
+        ] {
+            assert_eq!(marks(own), (vec![(leader.to_string(), align_on)], cut), "{own}");
+        }
     }
 
     #[test]
@@ -3737,7 +4125,7 @@ mod tests {
         assert_eq!(style(b"/5 << >> /6 0").style_name, None);
         assert_eq!(style(b"/5 << /2 19 >>").style_name, None);
 
-        let defs = texts.paragraph_style_defs(1.0, &HashMap::new(), 1.0);
+        let defs = texts.paragraph_style_defs(1.0, &HashMap::new(), 1.0, false);
         let heading = defs.iter().find(|def| def.name == "Heading").unwrap();
         assert_eq!(heading.attrs.get("left_indent"), Some(&serde_json::json!(8.0)));
         assert_eq!(heading.attrs.get("first_line_indent"), Some(&serde_json::json!(2.0)));
@@ -3748,7 +4136,7 @@ mod tests {
 
         let mut texts = texts;
         texts.bound_named_paragraph_tabs(1);
-        let names: Vec<_> = texts.paragraph_style_defs(1.0, &HashMap::new(), 1.0).into_iter().map(|def| def.name).collect();
+        let names: Vec<_> = texts.paragraph_style_defs(1.0, &HashMap::new(), 1.0, false).into_iter().map(|def| def.name).collect();
         assert_eq!(names, [NORMAL_PARA_STYLE, "Heading"]);
         let parent = texts.para(Some(&read(b"/5 << >> /6 2").unwrap()));
         assert!(parent.style_name.is_none());
@@ -3796,7 +4184,7 @@ mod tests {
             ("Empty", "/5 << /2 3 /32 << >> >> /6 0"),
         ];
         let texts = with_para_sheets("/1 14 /38 4 /61 1", &sheets, "/32 << /38 0 >>");
-        let defs = texts.paragraph_style_defs(2.0, &HashMap::new(), 1.0);
+        let defs = texts.paragraph_style_defs(2.0, &HashMap::new(), 1.0, false);
         let red = json!(Paint::solid(Color::cmyk(0.0, 0.5, 0.5, 0.0)));
         let given: Vec<_> = defs.iter().map(|def| (def.name.as_str(), json!(def.char_attrs))).collect();
         assert_eq!(
@@ -3819,8 +4207,16 @@ mod tests {
 
         let sheets = [("Normal", "/5 << /32 << /4 false /5 20 /38 0 >> >>")];
         let texts = with_para_sheets("/1 14 /4 true", &sheets, "/32 << /4 false /5 12 /38 0 >>");
-        let defs = texts.paragraph_style_defs(1.0, &HashMap::new(), 1.0);
+        let defs = texts.paragraph_style_defs(1.0, &HashMap::new(), 1.0, false);
         assert_eq!(json!(defs[0].char_attrs), json!({"leading": 20.0}));
+
+        let sheets = [("Normal", "/5 << /32 << /19 false /23 true >> >>")];
+        let texts = with_para_sheets("/19 true", &sheets, "/32 << /19 false >>");
+        let defs = texts.paragraph_style_defs(1.0, &HashMap::new(), 1.0, false);
+        assert_eq!(json!(defs[0].char_attrs), json!({"features": ["frac"]}));
+        let normal = Val::Num(0.0);
+        let runs = texts.char_runs(&[(4, None)], &[(4, Some(&normal))], 4);
+        assert_eq!(char_style(&runs[0].1, 1.0, Affine::IDENTITY).features, ["frac"]);
     }
 
     /// A run has the attributes its paragraph gives where neither it nor its named character sheet
@@ -3875,6 +4271,30 @@ mod tests {
         assert_eq!(whole.iter().map(|(n, s)| (*n, s.size)).collect::<Vec<_>>(), [(2, 14.0), (3, 14.0), (3, 20.0), (20, 14.0)]);
     }
 
+    /// A run that is only the number of a character sheet has the attributes of that sheet and of the
+    /// ones under it, and links to its style. The number of the Normal sheet, and one past the
+    /// sheets, give what the paragraph does.
+    #[test]
+    fn a_run_given_as_a_number_is_in_that_character_style() {
+        let mut texts = with_para_sheets("/1 14 /10 30", &[("Normal", "/5 << >>"), ("Body", "/5 << /32 << /1 9 /8 5 >> >> /6 0")], "");
+        for (name, rest) in [("Wide", "/5 0 /6 << /8 80 >>"), ("Wider", "/5 1 /6 << /1 20 /16 1 >>")] {
+            texts.char_sheets.push(read(format!("/0 ({name}) {rest}").as_bytes()).unwrap());
+            texts.char_style_names.push(Some(name.to_string()));
+        }
+        let body = Val::Num(1.0);
+        for (sheet, name, size, tracking, underline) in [
+            (2.0, Some("Wider"), 20.0, 80.0, true),
+            (1.0, Some("Wide"), 9.0, 80.0, false),
+            (0.0, None, 9.0, 5.0, false),
+            (7.0, None, 9.0, 5.0, false),
+        ] {
+            let run = Val::Num(sheet);
+            let read_runs = texts.char_runs(&[(4, Some(&run))], &[(4, Some(&body))], 4);
+            let got: Vec<_> = read_runs.iter().map(|(n, s)| (*n, s.style_name.as_deref(), s.size, s.tracking, s.underline, s.rotation)).collect();
+            assert_eq!(got, [(4, name, size, tracking, underline, 30.0)], "{sheet}");
+        }
+    }
+
     /// A character style sheet gives the attributes of the keys it and the sheets it is based on
     /// hold, at the values type in the style has, and none of the Normal style's. A leading under
     /// Auto leading, and the Standard baseline direction of the Normal sheet are not attributes of
@@ -3924,6 +4344,12 @@ mod tests {
             ("/13 0", json!({"position": CharPosition::Normal})),
             ("/13 1", json!({"position": CharPosition::Superscript(d.superscript)})),
             ("/13 2", json!({"position": CharPosition::Subscript(d.subscript)})),
+            ("/15 1", json!({"strikethrough": true})),
+            ("/15 0", json!({"strikethrough": false})),
+            ("/16 2", json!({"underline": true})),
+            ("/16 true", json!({"underline": false})),
+            ("/18 false /19 true /30 2", json!({"features": ["-liga", "dlig", "onum", "pnum"]})),
+            ("/20 true", json!({"features": []})),
             ("/35 1", json!({"tateChuYoko": false, "standardVerticalRoman": true})),
             ("/35 2", json!({"tateChuYoko": false, "standardVerticalRoman": false})),
             ("/35 3", json!({"tateChuYoko": true, "standardVerticalRoman": false})),
@@ -4500,6 +4926,25 @@ mod tests {
         }
     }
 
+    /// A pattern whose matrix flattens its tile to a line stays flat in turned type, whose matrix would
+    /// round the line to a thin sliver.
+    #[test]
+    fn a_pattern_flattened_to_a_line_stays_flat_in_turned_type() {
+        // GUARDS: the characters took the black of key 0.
+        let line = Paint::Pattern { pattern: "Dots".into(), xf: Affine::new([0.3, 0.7, 0.6, 1.4, 10.0, 20.0]) };
+        let texts = patterned_texts().with_paints(HashMap::from([("Anon 1".to_string(), type_paint(line))]));
+        let run = "/6 << /53 << /99 /CAITextPaint /0 << /0 0 /1 [ 1.0 0.0 ] >> /5 (Anon 1) >> >>";
+        let run = read(run.as_bytes()).unwrap();
+        for turn in [0.0, 0.1, 0.5, 1.0, 2.0] {
+            let fill = char_style(&texts.style(Some(&run)), 1.0, Affine::rotate(turn)).fill;
+            let Paint::Pattern { pattern, xf } = &fill else { panic!("{turn}: {fill:?}") };
+            assert_eq!(pattern, "Dots");
+            assert!(xf.determinant() == 0.0, "{turn}: {xf:?}");
+            let want = Affine::rotate(turn) * craft_geom::Point::new(10.0, 20.0);
+            assert!((*xf * craft_geom::Point::ZERO - want).hypot() < 1e-9, "{turn}: {xf:?}");
+        }
+    }
+
     /// A named character style leaves out a fill that is a pattern, which it has no place for. Whether
     /// the pattern places is told at the size of the page, as for a run: one too small for the art's
     /// size is a pattern on a page ten times as large, and the color of the fill without it.
@@ -5018,6 +5463,53 @@ mod tests {
         assert_eq!(one.get("3"), Some(&Val::Bool(true)));
         assert!(one.is_node("Name"));
         assert_eq!(v.get("0").unwrap().str(), Some("a)b\n"));
+    }
+
+    /// The canvas's centre comes from the `/RulerOrigin` entry of the text document's own dictionary, else from the
+    /// template box.
+    #[test]
+    fn the_canvas_centre_is_the_text_documents_own_when_it_gives_one() {
+        let section =
+            |entry: &str| format!("%AI11_BeginTextDocument\r/AI11TextDocument : /ASCII85Decode ,\r%zz~>\r{entry};\r%AI11_EndTextDocument\r");
+        let template = Some([90.0, 40.0, 110.0, 60.0]);
+        let center = |data: &str| type_center(data.as_bytes(), template);
+        let own = section("7591 8251.25 /RulerOrigin ,\r");
+        assert_eq!(center(&own), Some((600.5, 59.75)));
+        assert_eq!(type_center(own.as_bytes(), None), Some((600.5, 59.75)), "a file without a template box");
+        for same in [
+            "%_7591 8251.25 /RulerOrigin ,\r",
+            "7591 8251.25\r% a comment\r/RulerOrigin ,\r",
+            "/Nested : 1 /Value , ; /Other ,\r7591 8251.25 /RulerOrigin ,\r",
+            "7591 8251.25 /RulerOrigin ",
+        ] {
+            assert_eq!(center(&section(same)), Some((600.5, 59.75)), "{same}");
+        }
+        let of_another = section("") + "7591 8251 /RulerOrigin ,\r";
+        let after_the_dictionary = section(";\r7591 8251 /RulerOrigin ,\r");
+        let after_the_section = section("").replace(";\r", "") + "7591 8251 /RulerOrigin ,\r";
+        let before_another = section("").replace(";\r%AI11_EndTextDocument\r", "") + &own;
+        for bad in [
+            after_the_section,
+            section("7591 8251 /RulerOrigin\r").replace(";\r", ""),
+            section("/Nested : 7591 8251 /RulerOrigin , ;\r"),
+            section("[ 7591 8251 /RulerOrigin ] /Other ,\r"),
+            section("7591 8251 /RulerOrigin /Other ,\r"),
+            section("1 7591 8251 /RulerOrigin ,\r"),
+            section("% 7591 8251 /RulerOrigin ,\r"),
+            section(""),
+            section("8251 /RulerOrigin ,\r"),
+            section("x 8251 /RulerOrigin ,\r"),
+            section("7591 inf /RulerOrigin ,\r"),
+            section("7591 8000000 /RulerOrigin ,\r"),
+            section("-8000000 8251 /RulerOrigin ,\r"),
+            before_another,
+            of_another,
+            after_the_dictionary,
+            String::new(),
+        ] {
+            assert_eq!(center(&bad), Some((100.0, 50.0)), "{bad}");
+        }
+        assert_eq!(type_center(b"", None), None);
     }
 
     #[test]
@@ -5798,6 +6290,9 @@ mod tests {
                     language: None,
                     aki_left: 0.0,
                     aki_right: 0.0,
+                    underline: false,
+                    strikethrough: false,
+                    open_type: OpenType::default(),
                 },
             )],
             kerns: vec![],
@@ -6313,7 +6808,7 @@ mod tests {
     }
 
     /// Area type keeps the breaks inside its paragraphs, in the bytes of its text; type of paragraphs
-    /// of a line each, and point type, has none to keep.
+    /// of a line each in an upright box, and point type, has none to keep.
     #[test]
     fn area_type_keeps_the_lines_its_file_laid_out() {
         let kept = |text: &str, laid_out: &[(usize, bool)], frame: FrameKind| {
@@ -6330,6 +6825,23 @@ mod tests {
         assert_eq!(kept("Caf\u{e9}s openings\rto\r", &lines, area()), Some((vec![7, 12, 16, 18], vec![12])));
         assert_eq!(kept("one\rtwo\r", &[(4, false), (8, false)], area()), None);
         assert_eq!(kept("one two\r", &[(4, false), (8, false)], FrameKind::Point(NO_MATRIX)), None);
+        // In a round frame a line of its own is kept too.
+        let round = FrameKind::Area(circle(), AreaFrame::default(), NO_MATRIX);
+        assert_eq!(kept("one\r", &[(4, false)], round), Some((vec![3], vec![])));
+    }
+
+    /// Files VectorCraft saved before it wrote the composer give paragraphs none: the lines kept from
+    /// them say so, and those of a paragraph with either composer don't.
+    #[test]
+    fn kept_lines_tell_that_the_file_gives_no_composer() {
+        for (every_line, unset) in [(None, true), (Some(false), false), (Some(true), false)] {
+            let mut s = story("one two\r", &[0.0], &Para { every_line, ..Para::default() });
+            s.frames = vec![FrameKind::Area(area_segments(), AreaFrame::default(), NO_MATRIX)];
+            s.laid_out = vec![(4, false), (8, false)];
+            let node = s.node(NodeId(1), 0, (0.0, 0.0), Affine::IDENTITY).unwrap();
+            let NodeKind::Text(t) = node.kind else { panic!("not text") };
+            assert_eq!(t.source_lines.map(|l| l.composer_unset), Some(unset), "{every_line:?}");
+        }
     }
 
     /// A `\x03` ends a line inside its paragraph: it comes in as a forced line break, and the
@@ -6374,7 +6886,8 @@ mod tests {
     }
 
     /// The file sets three lines in a frame whose third line's descent passes its bottom: the frame
-    /// grows from its bottom so the third shows. Only when the story's one frame is area type.
+    /// grows from its bottom so the third shows. The story's first frame has to be area type, and in a
+    /// threaded story the frame takes no text the file has in the next one.
     #[test]
     fn the_last_lines_the_file_sets_in_its_frame_show() {
         let db = vectorcraft_text::FontDb::global();
@@ -6393,10 +6906,25 @@ mod tests {
         s.frames = vec![FrameKind::Area(vec![], AreaFrame::default(), NO_MATRIX)];
         assert!(s.fit_last_lines(&mut t));
         assert_eq!(vectorcraft_text::layout(db, &t).lines.len(), 3);
-        // A story threaded through two frames: its lines are the first frame's alone.
-        let mut t = area(third.baseline - 20.0 + third.descent / 2.0);
+        // A story threaded through two frames, whose layout doesn't say which characters its lines hold.
+        let short = third.baseline - 20.0 + third.descent / 2.0;
+        let mut t = area(short);
         s.frames.push(FrameKind::Area(vec![], AreaFrame::default(), NO_MATRIX));
         assert!(!s.fit_last_lines(&mut t));
+        // When it does, its lines are the first frame's: that grows by a descent for the third.
+        s.laid_out = vec![(4, false), (8, false), (14, false)];
+        assert!(s.fit_last_lines(&mut t));
+        assert_eq!(vectorcraft_text::layout(db, &t).lines.len(), 3);
+        // As many lines as the file's, but the last of them has text the file has in the next frame.
+        let mut t = area(short);
+        s.laid_out = vec![(2, false), (4, false), (8, false)];
+        assert!(!s.fit_last_lines(&mut t));
+        assert_eq!(t.kind, area(short).kind);
+        // The file's first frame has two lines, and the third flows on into the next frame.
+        let mut t = area(short);
+        s.laid_out.truncate(2);
+        assert!(!s.fit_last_lines(&mut t));
+        assert_eq!(t.kind, area(short).kind);
     }
 
     /// #2769: the file sets three lines in a frame that is more than a descent too short for them
@@ -6438,9 +6966,11 @@ mod tests {
         let mut t = area(full + 5.0);
         assert!(!s.fit_last_lines(&mut t));
         assert_eq!(t.kind, area(full + 5.0).kind);
-        // So does the first frame of a story threaded through two: its lines are both frames'.
+        // So does the first frame of a story threaded through two: a descent more isn't enough for its
+        // third line, and the search for more would take text from the next frame.
         let mut threaded = one_frame(&[0.0, 15.6, 31.2]);
         threaded.frames.push(FrameKind::Area(vec![], AreaFrame::default(), NO_MATRIX));
+        threaded.laid_out = vec![(4, false), (8, false), (14, false)];
         let mut t = area(short);
         assert!(!threaded.fit_last_lines(&mut t));
         assert_eq!(t.kind, area(short).kind);
@@ -6478,6 +7008,30 @@ mod tests {
         let (placed, at, fb) = first(&s);
         assert!(placed && fb == vectorcraft_doc::FirstBaseline::Fixed, "{fb:?}");
         assert!(at.is_some_and(|y| (y - (own - 3.0)).abs() < 1e-6), "{at:?} for {}", own - 3.0);
+    }
+
+    /// The file sets a word at the top of a round frame, higher than a whole line has room there, and
+    /// the four after it on the next line: the first baseline goes where the file has it, and the
+    /// lines the file laid out are kept.
+    #[test]
+    fn a_round_frame_s_first_line_goes_to_its_top_as_the_file_lays_it_out() {
+        let (template, to_doc) = ((CANVAS_CENTRE, -CANVAS_CENTRE), Affine::new([1.0, 0.0, 0.0, -1.0, 0.0, 0.0]));
+        let mut s = story("nnn nnn nnn nnn nnn\r", &[-90.7, -75.1], &Para::default());
+        s.frames = vec![FrameKind::Area(circle(), AreaFrame::default(), NO_MATRIX)];
+        s.laid_out = vec![(4, false), (20, false)];
+        let mut node = s.node(NodeId(0), 0, template, to_doc).unwrap();
+        assert!(s.place_first_line(&mut node, 0, template, to_doc));
+        let NodeKind::Text(mut t) = node.kind else { panic!("area type") };
+        assert_eq!(t.area.first_baseline, vectorcraft_doc::FirstBaseline::Fixed);
+        let lines = |t: &TextObject| -> Vec<(usize, i64)> {
+            let laid = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+            laid.lines.iter().map(|l| (l.end, (l.baseline * 10.0).round() as i64)).collect()
+        };
+        assert_eq!(lines(&t), [(4, -907), (19, -751)]);
+        // Its lines aren't the file's any more once it is edited, and the first one stays there.
+        t.runs[0].text.push_str(" nnn");
+        assert!(t.source_lines_in_use().is_none());
+        assert_eq!(lines(&t).first(), Some(&(4, -907)));
     }
 
     #[test]
@@ -6840,6 +7394,52 @@ mod tests {
         // One that can be read is read beside one that can't.
         let a = area_of(vec![area_frame("/3 2 /4 -3 /8 12 /7 NaN")], 0, 1.0);
         assert_eq!((a.rows, a.columns, a.gutter, a.row_gutter), (2, 1, 12.0, Some(18.0)));
+    }
+
+    /// Area type keeps its frame's inset: its lines start and end that far inside the frame, and
+    /// its first line, already where the file has it, isn't moved.
+    #[test]
+    fn an_area_frame_s_inset_is_read() {
+        // GUARDS: the inset was left out, so the lines ran to the frame's edge.
+        assert_eq!(area_of(vec![area_frame("/9 8")], 0, 1.0).inset, 8.0);
+        // It scales with the art's units, and is capped before and after.
+        assert!((area_of(vec![area_frame("/9 0.8")], 0, 10.0).inset - 8.0).abs() < 1e-9);
+        assert_eq!(area_of(vec![area_frame("/9 1e300")], 0, 1.0).inset, MAX_AREA_LENGTH);
+        assert_eq!(area_of(vec![area_frame("/9 2e3")], 0, 10.0).inset, MAX_AREA_LENGTH);
+        for bad in ["/9 -8", "/9 NaN", "/9 inf", "/9 (8)", "/9 [ 8 ]"] {
+            assert_eq!(area_of(vec![area_frame(bad)], 0, 1.0).inset, 0.0, "{bad}");
+        }
+        // Each frame of a thread has its own.
+        let frames = vec![area_frame("/9 3"), area_frame("")];
+        assert_eq!((area_of(frames.clone(), 0, 1.0).inset, area_of(frames, 1, 1.0).inset), (3.0, 0.0));
+
+        let (template, to_doc) = ((CANVAS_CENTRE, -CANVAS_CENTRE), Affine::new([1.0, 0.0, 0.0, -1.0, 0.0, 0.0]));
+        let first_line = |options: &str| {
+            let NodeKind::Text(t) = area_story(options).node(NodeId(0), 0, template, to_doc).unwrap().kind else { panic!("area type") };
+            vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t).lines.first().map(|l| (l.x0, l.baseline)).unwrap()
+        };
+        let (plain, inset) = (first_line(""), first_line("/9 8"));
+        assert!((inset.0 - plain.0 - 8.0).abs() < 1e-6 && (inset.1 - plain.1 - 8.0).abs() < 1e-6, "{plain:?} {inset:?}");
+        let mut s = area_story("/9 8");
+        s.lines = vec![inset];
+        let mut node = s.node(NodeId(0), 0, template, to_doc).unwrap();
+        assert!(!s.place_first_line(&mut node, 0, template, to_doc));
+
+        // An inset that leaves less than a line's height in the frame: it grows, and keeps the inset.
+        let mut s = area_story("/9 45");
+        s.lines = vec![inset];
+        let NodeKind::Text(mut t) = s.node(NodeId(0), 0, template, to_doc).unwrap().kind else { panic!("area type") };
+        let height = own_frame_size(&t).1;
+        assert!(s.fit_first_line(&mut t));
+        assert!(own_frame_size(&t).1 > height && t.area.inset == 45.0, "{:?}", own_frame_size(&t));
+        assert_eq!(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t).lines.len(), 1);
+    }
+
+    /// A story of one line in the area frame [`area_frame`] makes with `options`.
+    fn area_story(options: &str) -> Story {
+        let mut s = story("Heading\r", &[], &Para::default());
+        s.frames = vec![area_frame(options)];
+        s
     }
 
     #[test]

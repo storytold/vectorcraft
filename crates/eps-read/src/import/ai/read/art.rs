@@ -266,12 +266,13 @@ impl<'a> Reader<'a> {
         let index = |key: &str| o.nums(key).first().copied().filter(|v| (0.0..f64::from(u32::MAX)).contains(v)).map(|v| v as u32);
         let (story, frame) = (index("StoryIndex").filter(|_| !look), index("FrameIndex").unwrap_or(0));
         // Type in a symbol's art is kept as a slot that the import fills from the text document
-        // (`fill_symbol_type`), in symbol space: the canvas's, which takes the art as it is written.
-        // Type whose story isn't known, a threaded frame after the first, type in a symbol whose art
-        // is moved off the canvas's space (an envelope's) or one without a template box to place it
-        // is left out. A look's type leaves the symbol out only when its slot is still there at the
-        // end of the definition (`define_symbol`), as `style_marker` may yet take it out.
-        if self.symbol.is_some() && !look && (story.is_none() || frame > 0 || self.canvas_origin().is_none() || self.space() != Affine::IDENTITY) {
+        // (`fill_symbol_type`), in symbol space, the canvas's. Type whose story isn't known, a
+        // threaded frame after the first, type in an envelope's contents, which are moved off that
+        // space, or type without a template box to place it is left out. A look's type leaves the
+        // symbol out only when its slot is still there at the end of the definition
+        // (`define_symbol`), as `style_marker` may yet take it out.
+        let placed = self.canvas_origin().is_some() && self.envelope_blocks.is_empty();
+        if self.symbol.is_some() && !look && (story.is_none() || frame > 0 || !placed) {
             self.left_out_of_symbol();
         }
         // So is type in a pattern's tile and in the opacity masks there (`take_tile_type`), in the
@@ -301,7 +302,10 @@ impl<'a> Reader<'a> {
         if story.is_some()
             && let Some(frame) = object_frame(o, self.lex.slice(start, self.lex.offset()))
         {
-            self.slot_frames.insert(n.id, frame);
+            // A frame in a symbol's art is kept in the symbol's space.
+            let in_art_space = self.symbol.as_ref().is_some_and(|head| head.art_space);
+            let to_symbol = if in_art_space { self.space() } else { Affine::IDENTITY };
+            self.slot_frames.insert(n.id, frame.map(|path| to_symbol * path));
         }
         // The story's XML id (`AI11_StoryUID` in its `/StoryDictionary`), which the variable
         // library's text variables bind it by, besides the object's own `AI10_ArtUID`: the first
@@ -820,8 +824,9 @@ impl<'a> Reader<'a> {
         let mut to_doc = self.space();
         // In a pattern's definition a gradient's `Xm` and `Bm` are written y down about the canvas point of art space's
         // origin, as the file's PDF part draws them; in a symbol's, as the instances in its art are, an envelope's
-        // contents' included (which `space` moves alone).
-        if (self.pattern.is_some() || self.symbol.is_some())
+        // contents' included (which `space` moves alone). `space` has that turn already for a symbol whose art is
+        // in art space.
+        if (self.pattern.is_some() || self.symbol.as_ref().is_some_and(|head| !head.art_space))
             && i.has_matrix()
             && let Some(t) = self.template
         {
@@ -1157,30 +1162,71 @@ impl<'a> Reader<'a> {
             self.image_left_out("an image VectorCraft can't read was left out");
             return Ok(());
         }
-        let Some(png) = missing_placeholder() else {
+        // A 1-bit image mask (ImageMask 1) keeps the color that colorizes it once its file is relinked.
+        let image_mask = bits == 1.0 && n.get(7) == Some(&1.0) && n.get(11) == Some(&1.0);
+        let colorize = image_mask.then(|| self.mask_paint());
+        if self.add_placeholder(LinkInfo::new(path), (w, h), xf, colorize, hidden)? {
+            self.mask_tail = image_mask;
+        } else {
             self.image_left_out("an image VectorCraft can't read was left out");
-            return Ok(());
-        };
-        // The placeholder is all the document has of the file: what a missing link shows.
-        let bytes = Arc::new(png);
-        let blob = ImageBlob { mime: "image/png".into(), bytes: bytes.clone(), proxy: Some(bytes), file_font: Default::default() };
-        let key = linked_key(&blob, &path);
+        }
+        Ok(())
+    }
+
+    /// A linked image of the file `link`, `w` × `h` pixels placed by `xf`, that shows a placeholder
+    /// until its file is found. `false` when no placeholder can be made.
+    fn add_placeholder(&mut self, link: LinkInfo, (w, h): (u32, u32), xf: Affine, colorize: Option<Paint>, hidden: bool) -> Result<bool, String> {
+        let area = xf.transform_rect_bbox(Rect::new(0.0, 0.0, f64::from(w), f64::from(h)));
+        let Some(blob) = self.placeholder_over(area, hidden) else { return Ok(false) };
+        let key = linked_key(&blob, &link.path);
         self.doc.images.entry(key.clone()).or_insert(blob);
+        let im = ImageObject { key, width: w, height: h, xf, link: Some(link), placement: Default::default(), pixels: None };
+        self.placeholder_images.push(NodeId(self.doc.peek_next_id()));
+        self.add_image_colorized(im, None, colorize, hidden)?;
+        Ok(true)
+    }
+
+    /// The placeholder that the next object, a linked one over `area` (the document's coordinates),
+    /// shows until its file is found, noted in the open result. `None` when none can be made.
+    fn placeholder_over(&mut self, area: Rect, hidden: bool) -> Option<ImageBlob> {
+        // The placeholder is all the document has of the file: what a missing link shows.
+        let bytes = Arc::new(missing_placeholder()?);
         self.warn(LINKED_PLACEHOLDERS);
         // A PostScript page doesn't draw the placeholder: there its pixels are left out of the
         // comparisons with the page.
         if !hidden && !self.gs.hidden && self.shown() {
-            let image = NodeId(self.doc.peek_next_id());
-            self.placeholders.push((image, xf.transform_rect_bbox(Rect::new(0.0, 0.0, f64::from(w), f64::from(h)))));
+            self.placeholders.push((NodeId(self.doc.peek_next_id()), area));
         }
-        let im = ImageObject { key, width: w, height: h, xf, link: Some(LinkInfo::new(path)), placement: Default::default(), pixels: None };
-        // A 1-bit image mask (ImageMask 1) keeps the color that colorizes it once its file is relinked.
-        let image_mask = bits == 1.0 && n.get(7) == Some(&1.0) && n.get(11) == Some(&1.0);
-        let colorize = image_mask.then(|| self.mask_paint());
-        self.placeholder_images.push(NodeId(self.doc.peek_next_id()));
-        self.add_image_colorized(im, None, colorize, hidden)?;
-        self.mask_tail = image_mask;
-        Ok(())
+        Some(ImageBlob { mime: "image/png".into(), bytes: bytes.clone(), proxy: Some(bytes), file_font: Default::default() })
+    }
+
+    /// A placed file that the program of a legacy format file names without its bytes or a preview:
+    /// the program's page doesn't draw it, so it shows a placeholder over its box `b`, which `m` takes
+    /// into art space. A raster file (`raster`) is a linked image, its rows running down from the
+    /// box's `lly`. An EPS file, whose rows run down from the box's `ury`, is a placed document, as is
+    /// a file with the name of a PDF or `.ai` file. Whether it could be placed.
+    fn place_without_pixels(&mut self, m: Affine, b: Rect, raster: bool, link: LinkInfo, hidden: bool) -> Result<bool, String> {
+        let (width, height) = (b.width(), b.height());
+        let from_top_left = if raster { Affine::translate(b.origin().to_vec2()) } else { Affine::new([1.0, 0.0, 0.0, -1.0, b.x0, b.y1]) };
+        let xf = self.space() * m * from_top_left;
+        let area = xf.transform_rect_bbox(Rect::new(0.0, 0.0, width, height));
+        if !sane(area) || xf.determinant().abs() < 1e-12 {
+            return Ok(false);
+        }
+        if raster && !named_as(&link.path, &["ai", "ait", "eps", "epsf", "pdf"]) {
+            let pixels = |side: f64| side.round().clamp(1.0, MAX_SIDE) as u32;
+            let (w, h) = (pixels(width), pixels(height));
+            let xf = xf * Affine::scale_non_uniform(width / f64::from(w), height / f64::from(h));
+            return self.add_placeholder(link, (w, h), xf, None, hidden);
+        }
+        let Some(blob) = self.placeholder_over(area, hidden) else { return Ok(false) };
+        let preview_key = linked_key(&blob, &link.path);
+        let key = key_for(&preview_key, 1, false, PageBox::Crop);
+        let link = LinkInfo { page: Some(1), ..link };
+        self.wait_for_page(&key, Some(preview_key), (width, height), !self.doc.images.contains_key(&key));
+        let placed = PlacedDocument { link, key, bounding: false, page_box: PageBox::Crop, width, height, xf, placement: Default::default() };
+        self.add_placed_eps(placed, blob, hidden)?;
+        Ok(true)
     }
 
     /// An image of `s` past [`raster::SMALL`] pixels, or reduced by the step `k`, or 1-bit gray:
@@ -1369,7 +1415,8 @@ impl<'a> Reader<'a> {
     /// `~`: the placed file read since `%AI5_BeginPlace` becomes a linked image in its place that
     /// shows the preview the data keeps of it, as a linked image whose file is missing does. An EPS
     /// file whose bytes the data includes becomes a placed document of them ([`Self::placed_eps`]).
-    /// One without a preview or those bytes, a path or a matrix isn't read.
+    /// One that a legacy program only names shows a placeholder ([`Self::place_without_pixels`]). Any
+    /// other without a preview or those bytes, and one without a path or a matrix, isn't read.
     pub(super) fn end_place(&mut self, hidden: bool) -> Result<(), String> {
         self.skip();
         // Where a symbol's art puts a placed file's pixels isn't known.
@@ -1417,6 +1464,17 @@ impl<'a> Reader<'a> {
             }
             Some(Place { matrix: Some(m), bounds: Some(b), path, preview: Some((png, w, h)), folder, .. }) if !path.is_empty() => {
                 (m, b, path, png, w, h, folder)
+            }
+            // The page of a legacy program has no art of a file that the program only names.
+            Some(Place { matrix: Some(m), bounds: Some(b), path, document: None, named: true, raster, folder, .. })
+                if self.legacy_program && !path.is_empty() && sane(b) && b.width() > 0.0 && b.height() > 0.0 =>
+            {
+                let mut link = LinkInfo::new(path);
+                link.relative = folder.and_then(|f| relative_path(&f, link.name()));
+                if !self.place_without_pixels(m, b, raster, link, hidden)? {
+                    self.unreadable("placed files", hidden);
+                }
+                return Ok(());
             }
             other => {
                 let boxed = other.as_ref().and_then(|p| Some((p.matrix?, p.bounds?))).filter(|(_, b)| sane(*b) && b.area() > 0.0);
@@ -1487,14 +1545,7 @@ impl<'a> Reader<'a> {
         let id = NodeId(self.doc.peek_next_id());
         let shift = elsewhere.filter(|_| self.placed_elsewhere.len() < MAX_PLACED_ELSEWHERE);
         self.placed_elsewhere.extend(shift.map(|shift| (id, shift)));
-        // One waits at each depth: a placed file in another's opacity mask doesn't take the place of the outer one.
-        // An outer one waiting shares its blob with this one now: it no longer has it alone.
-        let depth = self.frames.len();
-        self.placed_tails.retain(|t| t.depth < depth);
-        for t in self.placed_tails.iter_mut().filter(|t| t.key == key) {
-            t.fresh = false;
-        }
-        self.placed_tails.push(PlacedTail { id, key: key.clone(), size: (b.width(), b.height()), fresh, depth });
+        self.wait_for_page(&key, None, (b.width(), b.height()), fresh);
         let mut link = LinkInfo::new(path);
         link.relative = folder.and_then(|f| relative_path(&f, link.name()));
         self.add_image(ImageObject { key, width: w, height: h, xf, link: Some(link), placement: Default::default(), pixels: None }, hidden)?;
@@ -1519,9 +1570,24 @@ impl<'a> Reader<'a> {
         }
     }
 
+    /// The next object is a placed file, `size` large, showing the blob at `key` (`fresh`: stored for
+    /// it): it waits for the dictionary after it ([`Self::placed_page`]).
+    fn wait_for_page(&mut self, key: &str, preview_key: Option<String>, size: (f64, f64), fresh: bool) {
+        // One waits at each depth: a placed file in another's opacity mask doesn't take the place of the outer one.
+        // An outer one waiting shares its blob with this one now: it no longer has it alone.
+        let depth = self.frames.len();
+        self.placed_tails.retain(|t| t.depth < depth);
+        for t in self.placed_tails.iter_mut().filter(|t| t.key == key) {
+            t.fresh = false;
+        }
+        let id = NodeId(self.doc.peek_next_id());
+        self.placed_tails.push(PlacedTail { id, key: key.to_string(), preview_key, size, fresh, depth });
+    }
+
     /// The dictionary `o` after the placed file just read: with a page or a box in it, that file is
     /// a page of a PDF or `.ai` file. Its image keeps the preview under a key of its own for that
-    /// page and box, so that it doesn't share one with an image of another page of the file.
+    /// page and box, so that it doesn't share one with an image of another page of the file. A file
+    /// that is a placed document already ([`Self::place_without_pixels`]) takes that page and box.
     pub(super) fn placed_page(&mut self, o: &Obj) {
         // The dictionaries of art read inside the placed file's own (its opacity mask's) are not its.
         let depth = self.frames.len();
@@ -1539,16 +1605,23 @@ impl<'a> Reader<'a> {
         let page = page.map_or(Some(1), |v| v.first().copied().and_then(placed_page_number));
         let crop = crop.map_or(Some((false, PageBox::Crop)), |v| v.first().copied().and_then(placed_crop));
         let (Some(page), Some((bounding, page_box))) = (page, crop) else { return };
-        let Some(NodeKind::Image(im)) = self.last_object().filter(|n| n.id == tail.id).map(|n| &mut n.kind) else { return };
-        let old = im.key.clone();
-        let key = key_for(&old, page, bounding, page_box);
-        im.key.clone_from(&key);
+        let key = key_for(tail.preview_key.as_deref().unwrap_or(&tail.key), page, bounding, page_box);
+        let (old, image) = match self.last_object().filter(|n| n.id == tail.id).map(|n| &mut n.kind) {
+            Some(NodeKind::Image(im)) => (std::mem::replace(&mut im.key, key.clone()), true),
+            Some(NodeKind::PlacedDocument(p)) => {
+                (p.link.page, p.bounding, p.page_box) = (Some(page), bounding, page_box);
+                (std::mem::replace(&mut p.key, key.clone()), false)
+            }
+            _ => return,
+        };
         let blob = if tail.fresh { self.doc.images.remove(&old) } else { self.doc.images.get(&old).cloned() };
         if let Some(blob) = blob {
             self.doc.images.entry(key).or_insert(blob);
         }
-        self.placed_pages.push(PlacedPage { id: tail.id, page, bounding, page_box, size: tail.size });
-        self.mark_placed(tail.id);
+        if image {
+            self.placed_pages.push(PlacedPage { id: tail.id, page, bounding, page_box, size: tail.size });
+            self.mark_placed(tail.id);
+        }
     }
 
     /// The placed EPS file at `path` whose bytes `eps` the data includes, its box (in its own space,
@@ -1587,7 +1660,8 @@ impl<'a> Reader<'a> {
         Some((placed, blob))
     }
 
-    /// `placed` ([`Self::placed_eps`]) added as an object, its bytes `blob` kept under its key.
+    /// `placed` ([`Self::placed_eps`], [`Self::place_without_pixels`]) added as an object, its bytes
+    /// or its placeholder `blob` kept under its key.
     /// Placements of the same bytes share one blob.
     fn add_placed_eps(&mut self, placed: PlacedDocument, blob: ImageBlob, hidden: bool) -> Result<(), String> {
         self.doc.images.entry(placed.key.clone()).or_insert(blob);
@@ -1670,9 +1744,9 @@ pub(super) fn element_name(o: &Obj) -> Option<String> {
 }
 
 /// A placed file's preview as a PNG, with its size: `w h rowBytes 32 n ` (each number followed by
-/// a space), then `h` rows of `rowBytes` bytes, premultiplied ARGB. `None` when it isn't that, is
-/// larger than [`MAX_PIXELS`] or is cut short.
-pub(super) fn preview_png(data: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
+/// a space), then `h` rows of `rowBytes` bytes, ARGB with `straight` alpha or with colors multiplied
+/// by it. `None` when it isn't that, is larger than [`MAX_PIXELS`] or is cut short.
+pub(super) fn preview_png(data: &[u8], straight: bool) -> Option<(Vec<u8>, u32, u32)> {
     // A placed file's copy on `%_` lines has its header on one too: `%_512 256 2048 32 17 `.
     let data = data.trim_ascii_start();
     let mut rest = data.strip_prefix(b"%_").unwrap_or(data);
@@ -1694,8 +1768,12 @@ pub(super) fn preview_png(data: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
     let mut rgba = Vec::with_capacity(w * h * 4);
     for line in rest.chunks(row).take(h) {
         for &[a, r, g, b] in line.get(..w * 4)?.as_chunks::<4>().0 {
-            let straight = |c: u8| if a == 0 { 0 } else { (u32::from(c) * 255 / u32::from(a)).min(255) as u8 };
-            rgba.extend_from_slice(&[straight(r), straight(g), straight(b), a]);
+            let color = |c: u8| match a {
+                _ if straight => c,
+                0 => 0,
+                _ => (u32::from(c) * 255 / u32::from(a)).min(255) as u8,
+            };
+            rgba.extend_from_slice(&[color(r), color(g), color(b), a]);
         }
     }
     let raw =
@@ -1760,8 +1838,13 @@ fn native_eps(eps: &[u8]) -> bool {
 
 /// Does the file name at the end of `path` (`/` or `\` separators) end in `.ai` or `.ait`, any case?
 fn ai_named(path: &str) -> bool {
+    named_as(path, &["ai", "ait"])
+}
+
+/// Does the file name at the end of `path` (`/` or `\` separators) end in one of `extensions`, any case?
+fn named_as(path: &str, extensions: &[&str]) -> bool {
     let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
-    name.rsplit_once('.').is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("ai") || ext.eq_ignore_ascii_case("ait"))
+    name.rsplit_once('.').is_some_and(|(_, ext)| extensions.iter().any(|e| ext.eq_ignore_ascii_case(e)))
 }
 
 /// `doc` without the `%_` that starts each of its lines.

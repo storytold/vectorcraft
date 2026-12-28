@@ -10,9 +10,10 @@ use super::build::{
     PAGE_MOVE, Page, ReadText, alone_scale, build, build_from, build_on_page, build_weighing, build_without_page, clear_compact_masks, reid_page_art,
     same_ink, scale_symbol_art,
 };
+use super::page_on_layers::put_on_layers;
 use super::page_pictures::wants_page_pictures;
 use super::slots::{DREW_DIFFERENTLY, LAYERS_UNREAD};
-use super::{Affine, Arc, Cow, Document, Imported, Node, NodeKind, PathData, Rect, Vec2, ai};
+use super::{Affine, Arc, Cow, Document, Imported, Node, NodeKind, PathData, Rect, Texts, Vec2, ai};
 
 #[cfg(test)]
 thread_local! {
@@ -29,7 +30,8 @@ thread_local! {
 /// its layer tree, empty, below the page's layer when that could be read (#2033). A program in the
 /// legacy format without layers (`dsc.illustrator`, see [`program_alone`]) is read with its art on one
 /// layer; when that can't be used, the file is `visible` as it was. The program of a `.ai`
-/// (`ai_file`) in the legacy format keeps the artboard its header gives ([`Page::Program`]).
+/// (`ai_file`) in the legacy format keeps the artboard its header gives ([`Page::Program`]), its
+/// page too when its layers can't be used ([`on_header_artboard`]).
 /// The page's spot inks take the full names that private data has for them
 /// ([`restore_page_ink_names`]).
 /// `names`: the encoding of names that aren't UTF-8. Cancellation stops recovery of the editing copy.
@@ -45,7 +47,12 @@ pub(in super::super) fn layered(
     let program_page = if ai_file { Page::Program } else { Page::Art };
     let Some(data) = editing_copy(ps) else {
         let read = dsc.illustrator.then(|| on_one_layer(ps, &visible, program_page, trust, names)).flatten();
-        return Ok(read.unwrap_or(visible));
+        return Ok(read.unwrap_or_else(|| {
+            if ai_file {
+                on_header_artboard(&mut visible, ps, page_space);
+            }
+            visible
+        }));
     };
     // The layer tree is kept from the structure read, for the page to come in on when the layers
     // can't be used.
@@ -55,11 +62,7 @@ pub(in super::super) fn layered(
     if private && let Ok(d) = data.as_deref() {
         restore_page_ink_names(&mut visible, d, names, NameLimit::POSTSCRIPT);
     }
-    let read = |d: &[u8]| match (private, program_page) {
-        (true, _) => ai::read_beside(d, true, ps, true, names),
-        (false, Page::Program) => ai::read_program(d, true, true, names),
-        (false, _) => ai::read_over_page(d, true, names),
-    };
+    let read = |d: &[u8]| if private { ai::read_beside(d, true, ps, true, names) } else { ai::read_program(d, true, ai_file, names) };
     // Private data is an EPS's editing copy, whatever the file is named.
     let (tree, result) = match data.as_deref() {
         Ok(d) => match read(d) {
@@ -81,8 +84,35 @@ pub(in super::super) fn layered(
     match result {
         Ok(read) => Ok(read),
         Err(_) if vectorcraft_doc::cancel::is_cancelled() => Err(vectorcraft_doc::cancel::Cancelled.to_string()),
-        Err(why) => Ok(on_its_page(visible, data.as_deref().ok(), &tree, &why, page_space, names)),
+        Err(why) => {
+            let space = if ai_file { on_header_artboard(&mut visible, ps, page_space) } else { page_space };
+            Ok(on_its_page(visible, data.as_deref().ok(), &tree, &why, space, names))
+        }
     }
+}
+
+/// Put `page`, the legacy program `ps` of a `.ai` read as its page, on the artboard that its header
+/// gives ([`ai::program_artboard`]) in place of its art's bounding box, its art moved with it.
+/// `space` takes art space to the page's document. Returns the map to the document as moved. A
+/// header that gives no artboard leaves the page as it is, and so does an EPS with private data,
+/// whatever the file is named.
+#[inline(never)]
+pub(in super::super) fn on_header_artboard(page: &mut Imported, ps: &[u8], space: Affine) -> Affine {
+    if ai::has_eps_data(ps) {
+        return space;
+    }
+    let Some(board) = ai::program_artboard(ps).map(|board| space.transform_rect_bbox(board)) else { return space };
+    let doc = &mut page.document;
+    let Some(a) = doc.artboards.first_mut() else { return space };
+    let by = -board.origin().to_vec2();
+    let old = std::mem::replace(&mut a.rect, board + by);
+    for layer in &mut doc.layers {
+        place_art(Arc::make_mut(layer), &[old], &[by]);
+    }
+    for stroke in page.line_strokes.values_mut() {
+        Arc::make_mut(stroke).transform(Affine::translate(by), PAGE_MOVE);
+    }
+    Affine::translate(by) * space
 }
 
 /// Most bytes of ink names that [`restore_ink_names`] gives a page's colors: each holds a copy.
@@ -313,7 +343,7 @@ pub fn layered_ai_with_mismatch(
 ) -> Result<(Document, Vec<String>, bool, bool), String> {
     cancel::check().map_err(|e| e.to_string())?;
     let unread = |mut all: Vec<String>, why: &str| {
-        all.push(format!("{LAYERS_UNREAD} from its editing data ({why}): they come from its PDF part"));
+        all.push(format!("{LAYERS_UNREAD} from its editing data ({why}): {FROM_PDF_PART}"));
         all
     };
     let AiLayers { data, structure, alone, mut text, page_widths, page_frame, pdf_trim, srgb_but } = layers;
@@ -351,7 +381,7 @@ pub fn layered_ai_with_mismatch(
     }
     // The PDF part, its pages placed and named as the editing data's artboards are, when the
     // layers can't be used (`why`).
-    let from_pdf_part = |mut visible: Document, mut warnings: Vec<String>, why: &str, layers_read: bool| {
+    let from_pdf_part = |mut visible: Document, mut warnings: Vec<String>, text: &mut ReadText, why: &str, layers_read: bool| {
         #[cfg(test)]
         PDF_PART_RECOVERIES.with(|count| count.set(count.get() + 1));
         let mut read = ai::Names::new(names);
@@ -360,13 +390,20 @@ pub fn layered_ai_with_mismatch(
         if place_pages(&boards, active, &mut visible, unit) {
             read.absorb(board_names);
         }
-        // The editing data's locks, read again only here (and only when its layers could be read):
-        // the layers read below are spent on the editable document, which most files open as.
+        // The editing data's layers and locks, read again only here (and only when its layers could be
+        // read): the layers read below are spent on the editable document, which most files open as.
+        let mut on_layers = None;
+        let mut layer_notes = Vec::new();
         if layers_read {
             match ai::read_locks(&data, names) {
                 Ok(layers) => {
-                    let private_layers: Vec<LockTree> = layers.doc.layers.iter().map(|l| LockTree::from_node(l)).collect();
-                    apply_private_layer_locks(&mut visible.layers, &private_layers);
+                    on_layers = put_on_layers(&mut visible, &layers, text.texts(&data, &page_widths), unit);
+                    if on_layers.is_some() {
+                        layer_notes = layers.warnings;
+                    } else {
+                        let private_layers: Vec<LockTree> = layers.doc.layers.iter().map(|l| LockTree::from_node(l)).collect();
+                        apply_private_layer_locks(&mut visible.layers, &private_layers);
+                    }
                 }
                 Err(_) if cancel::is_cancelled() => return Err(cancel::Cancelled.to_string()),
                 Err(_) => {}
@@ -377,10 +414,18 @@ pub fn layered_ai_with_mismatch(
         use_brushes(&data, &mut visible, have, &mut warnings, &mut read);
         let page = LibraryPage::Pdf { unit, boards: &boards, trim: pdf_trim.as_deref() };
         let style_inks = use_styles(&data, &mut visible, have, page, &mut warnings, &mut read);
-        let mut all = unread(warnings, why);
+        let mut all = match on_layers {
+            None => unread(warnings, why),
+            Some(left_empty) => {
+                let empty = if left_empty { LEFT_EMPTY } else { "" };
+                warnings.push(format!("{LAYERS_UNREAD} from its editing data ({why}): {HOLD_PAGE_ART}{empty}"));
+                warnings
+            }
+        };
         use_symbols(&data, &mut visible, own_palette, page, &style_inks, &mut all, &mut read);
         use_variables(&data, &mut visible, &mut all, &mut read);
         add_notes(&mut all, read.notes());
+        add_legacy_name_notes(&mut all, layer_notes);
         cancel::check().map_err(|e| e.to_string())?;
         Ok((visible, all, false))
     };
@@ -501,9 +546,50 @@ pub fn layered_ai_with_mismatch(
             Ok((done, all, true, false))
         }
         Err(why) => {
-            let (doc, notes, read) = from_pdf_part(visible, warnings, &why, layers_read)?;
+            let (doc, notes, read) = from_pdf_part(visible, warnings, &mut text, &why, layers_read)?;
             Ok((doc, notes, read, visual_mismatch))
         }
+    }
+}
+
+/// Where the layers of a `.ai` whose own can't be used come from, at the end of its [`LAYERS_UNREAD`]
+/// note.
+pub(crate) const FROM_PDF_PART: &str = "they come from its PDF part";
+
+/// The end of that note when the PDF part's art is on the layers of the editing data ([`put_on_layers`]).
+pub(crate) const HOLD_PAGE_ART: &str = "they hold the art of its PDF part";
+
+/// What follows [`HOLD_PAGE_ART`] when a layer that the PDF part doesn't draw had art.
+const LEFT_EMPTY: &str = ", and the layers that part doesn't draw come in empty";
+
+/// The PDF part `visible` of a `.ai`, imported again after [`layered_ai_from`] opened the file as that part
+/// with the notes `warnings`: its art goes on the layers of the editing copy that `private` decodes, as it
+/// did then, or the note on them says that they come from the PDF part. `unit` and `names` as there. Does
+/// nothing, and decodes nothing, when the notes don't say that the art went on those layers.
+pub fn put_back_on_layers(
+    private: impl FnOnce() -> Option<Vec<u8>>,
+    visible: &mut Document,
+    warnings: &mut Vec<String>,
+    unit: f64,
+    names: ai::NameEncoding,
+) {
+    let on_layers = |note: &str| if note.starts_with(LAYERS_UNREAD) { note.rfind(HOLD_PAGE_ART) } else { None };
+    let Some((note, end)) = warnings.iter_mut().find_map(|note| on_layers(note).map(|end| (note, end))) else { return };
+    let put = private().and_then(|data| {
+        let layers = ai::read_locks(&data, names).ok()?;
+        let left_empty = put_on_layers(visible, &layers, Texts::read(&data).as_ref(), unit)?;
+        Some((left_empty, layers.warnings))
+    });
+    note.truncate(end);
+    match put {
+        Some((left_empty, notes)) => {
+            note.push_str(HOLD_PAGE_ART);
+            if left_empty {
+                note.push_str(LEFT_EMPTY);
+            }
+            add_legacy_name_notes(warnings, notes);
+        }
+        None => note.push_str(FROM_PDF_PART),
     }
 }
 
@@ -964,6 +1050,15 @@ fn add_notes(warnings: &mut Vec<String>, notes: Vec<String>) {
             warnings.push(n);
         }
     }
+}
+
+/// Add only the notes on names decoded with a legacy encoding.
+fn add_legacy_name_notes(warnings: &mut Vec<String>, mut notes: Vec<String>) {
+    notes.retain(|note| {
+        (note.starts_with("the name `") && note.ends_with("open the file with another legacyNameEncoding"))
+            || note.starts_with("more names that aren't UTF-8 were read as ")
+    });
+    add_notes(warnings, notes);
 }
 
 /// `doc` (a file read as its page or PDF part, in place of its layers) with the brushes of its

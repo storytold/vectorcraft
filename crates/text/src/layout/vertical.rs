@@ -27,7 +27,18 @@ pub(super) fn whole_character_widths(glyphs: &mut [SGlyph], unit: f64) {
         // The cluster's last glyph carries the manual kerning and the Insert Aki in its advance.
         let (adv, shift) = cluster.last().map_or((0.0, 0.0), |g| (g.adv - g.aki, g.kern_shift - g.aki_shift));
         let rounded_shift = Some(whole(adv) - whole(adv - shift)).filter(|s| s.is_finite()).unwrap_or(shift);
+        // Recenter the rotated cluster and account for each rounded pen position.
+        let extra = |g: &SGlyph| whole(g.adv - g.aki) - (g.adv - g.aki);
+        let center = if cluster.first().is_some_and(|g| g.turn.is_some()) { cluster.iter().map(extra).sum::<f64>() * 0.5 } else { 0.0 };
+        let mut moved = 0.0;
         for g in cluster {
+            if let Some(mut t) = g.turn {
+                let delta = extra(g);
+                t.cell += center - moved;
+                t.width += delta;
+                g.turn = Some(t);
+                moved += delta;
+            }
             // The space before the character and the space after it are each rounded.
             let aki_shift = points(g.aki_shift);
             let aki = if g.aki == 0.0 { 0.0 } else { aki_shift + points(g.aki - g.aki_shift) };

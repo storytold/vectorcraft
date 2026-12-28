@@ -242,7 +242,7 @@ fn type_gives_font_properties() {
     assert!(prop(&r, "background-color").is_none() && r.unsupported.is_none());
 }
 
-/// Turned characters leave the thickness and place of their underline to the reader, as in SVG export.
+/// CSS for turned characters omits underline thickness and position.
 #[test]
 fn turned_type_gives_no_thickness_or_place_of_its_line() {
     for (rotation, given) in [(0.0, true), (30.0, false)] {

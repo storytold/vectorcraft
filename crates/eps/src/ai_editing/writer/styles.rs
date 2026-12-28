@@ -705,6 +705,10 @@ fn pathfinder_changes(n: &Node, members: &[Arc<Node>]) -> bool {
     if mixes && paths.iter().any(|(p, _)| super::visible_items(p).iter().any(|i| super::translucent(i))) {
         return true;
     }
+    // After the group's paint, Subtract and Minus Back leave each path its own.
+    if vectorcraft_effects::applies_after_paint(effect) {
+        return split;
+    }
     let front_changes = || members.iter().rev().find_map(source_changes).unwrap_or(false);
     match effect.id.as_str() {
         "pathfinder.subtract" => members.iter().find_map(source_changes).unwrap_or(false),
@@ -965,7 +969,7 @@ fn flat_unpainted_image(n: &Node) -> bool {
 }
 
 /// Is `e` one of the effects of a [`raster_effects_image`]?
-fn raster_effect(e: &Effect) -> bool {
+pub(super) fn raster_effect(e: &Effect) -> bool {
     crate::import::IMAGE_RASTER_EFFECTS.contains(&e.id.as_str())
 }
 
@@ -1075,7 +1079,7 @@ fn warp_map_changes(e: &Effect) -> bool {
 
 /// Does `n` have a stroke with a brush that paints, one that its art style holds ([`Writer::style_text`]
 /// leaves out what paints nothing)?
-fn brushed(n: &Node) -> bool {
+pub(super) fn brushed(n: &Node) -> bool {
     n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some() && !s.paint.is_none()))
 }
 
@@ -1159,7 +1163,7 @@ fn dashed_path(n: &Node) -> bool {
 }
 
 /// Is `i` a stroke with dashes aligned to corners and path ends?
-fn corner_dashed(i: &AppearanceItem) -> bool {
+pub(super) fn corner_dashed(i: &AppearanceItem) -> bool {
     matches!(i, AppearanceItem::Stroke(s) if s.dash.as_ref().is_some_and(|d| d.align_corners && d.is_dashed()))
 }
 
@@ -1582,6 +1586,10 @@ impl Entries {
     fn bool(&mut self, key: &str, v: bool) {
         let _ = writeln!(self.0, "{} /Bool {} ,", u8::from(v), ps::bytes(key.as_bytes()));
     }
+
+    fn text(&mut self, key: &str, v: &str) {
+        let _ = writeln!(self.0, "{} /UnicodeString {} ,", ps::bytes(v.as_bytes()), ps::bytes(key.as_bytes()));
+    }
 }
 
 /// Decimals of a Gaussian Blur's standard deviation ([`blur_deviation`]). At 1 ppi the reader
@@ -1925,16 +1933,29 @@ impl Writer<'_> {
 
     /// The text of a style of appearance `ap` and transparency `xy` (after its name): the chain
     /// of its stack (the fills and strokes that paint, the top one first, the contents among them
-    /// where the appearance puts them), its effects and its blend filter. Its fills and strokes paint
-    /// on `on` ([`Self::fill_filter`], [`Self::stroke_filter`]). `None` when a fill, stroke or effect
-    /// isn't one written here.
+    /// where the appearance puts them), its effects and its blend filter. The Pathfinder effects that
+    /// apply to the members come before the stack, and the other effects after it. Its fills and strokes
+    /// paint on `on` ([`Self::fill_filter`], [`Self::stroke_filter`]). `None` when a fill, stroke or
+    /// effect isn't one written here.
     pub(super) fn style_text(&mut self, ap: &Appearance, xy: Xy, on: PaintOn<'_>) -> Option<String> {
-        let mut s = String::from(
-            "/ActiveStyle :\n/CompoundFilter :\n(Chain Style Filter) 0 0 /Filter ,\n1 /Visible ,\n\
-             /CompoundFilter :\n(Stack Style Filter) 0 0 /Filter ,\n1 /Visible ,\n",
-        );
-        let ci = ap.contents_index.unwrap_or(0).min(ap.items.len());
+        let mut s = String::from("/ActiveStyle :\n/CompoundFilter :\n(Chain Style Filter) 0 0 /Filter ,\n1 /Visible ,\n");
+        let on_members = |e: &Effect| vectorcraft_effects::is_pathfinder(&e.id) && !vectorcraft_effects::applies_after_paint(e);
+        let first = ap.effects.iter().take_while(|e| on_members(e)).count();
+        let (before, after) = ap.effects.split_at(first);
+        // An operation that takes the members can't come after one that takes the paint.
+        if after.iter().any(|e| vectorcraft_effects::after_paint_matters(&e.id) && on_members(e)) {
+            return None;
+        }
         let painting: Vec<(usize, &AppearanceItem)> = ap.items.iter().enumerate().filter(|(_, i)| !i.paint().is_none()).collect();
+        // Crop after the stack would drop the group's own paint in the file.
+        if !painting.is_empty() && after.iter().any(|e| e.visible && e.id == "pathfinder.crop" && vectorcraft_effects::applies_after_paint(e)) {
+            return None;
+        }
+        for e in before {
+            s.push_str(&self.effect_filter(e)?);
+        }
+        s.push_str("/CompoundFilter :\n(Stack Style Filter) 0 0 /Filter ,\n1 /Visible ,\n");
+        let ci = ap.contents_index.unwrap_or(0).min(ap.items.len());
         let below = painting.iter().filter(|(at, _)| *at < ci).count();
         // Found once for the stack, and only for a stroke that needs it: it reads the whole outline.
         let slid = painting.iter().any(|(_, i)| matches!(i, AppearanceItem::Stroke(st) if st.profile.is_some() && st.profile_start_norm() != 0.0));
@@ -1953,7 +1974,7 @@ impl Writer<'_> {
             s.push_str(CONDUIT);
         }
         s.push_str(";\n /Part ,\n");
-        for e in &ap.effects {
+        for e in after {
             s.push_str(&self.effect_filter(e)?);
         }
         blend_filter(&mut s, xy);
@@ -2085,6 +2106,12 @@ impl Writer<'_> {
                 let options = vectorcraft_effects::PathfinderEffectOptions::from_params(p);
                 d.int("Command", crate::import::pathfinder_command(id)?);
                 d.bool("ConvertCustom", true);
+                // The reader takes one after the stack without this text for one that an earlier version
+                // wrote there, which applies to the members.
+                if flag(p, vectorcraft_effects::PATHFINDER_AFTER_PAINT) == Some(true) && vectorcraft_effects::after_paint_matters(id) {
+                    let (_, label, _) = vectorcraft_effects::PATHFINDER_EFFECTS.iter().find(|(listed, ..)| *listed == id)?;
+                    d.text("DisplayString", label);
+                }
                 d.bool("ExtractUnpainted", options.remove_unpainted || !crate::import::pathfinder_removes_unpainted(id));
                 d.real("Mix", if id == "pathfinder.softMix" { num(p, "mixingRate")? / 100.0 } else { 0.5 });
                 d.real("Precision", crate::import::pathfinder_precision(options.precision));
@@ -2471,7 +2498,7 @@ impl Writer<'_> {
         let patterns = patterned.then(|| self.style_patterns(&orig.appearance));
         let text = text
             .filter(|_| !brushed || self.brush_seeds_fit(orig))
-            .filter(|t| object_reads(doc, orig, t, &mut self.styles.parsed, patterns.as_ref()))
+            .filter(|t| object_reads(doc, orig, t, &mut self.styles.parsed, patterns.as_ref(), Some((n, &mut self.stroke_bound_pairs))))
             .filter(|t| !brushed || (self.shades_as_drawn(orig) && self.brushed_style_reads(t, parts, orig)));
         let checks = self.checks_left;
         let text = text.filter(|t| !compared || draws_as_look(doc, n, orig, t, &mut self.styles.parsed, &mut self.checks_left));
@@ -2499,7 +2526,7 @@ impl Writer<'_> {
             self.styles.wanted.insert(id);
             return None;
         };
-        let reads = object_reads(doc, orig, text, &mut self.styles.parsed, None)
+        let reads = object_reads(doc, orig, text, &mut self.styles.parsed, None, Some((n, &mut self.stroke_bound_pairs)))
             && (!compared || draws_as_look(doc, n, orig, text, &mut self.styles.parsed, &mut self.checks_left));
         reads.then(|| name.clone())
     }
@@ -2519,7 +2546,7 @@ impl Writer<'_> {
         let Some(text) = self.style_text(&plain(appearance), Xy::of(orig), on) else { return false };
         let mut stand_in = orig.clone();
         stand_in.appearance = plain(&orig.appearance).into();
-        object_reads(self.doc, &stand_in, &text, &mut self.styles.parsed, None)
+        object_reads(self.doc, &stand_in, &text, &mut self.styles.parsed, None, None)
     }
 
     /// Define the patterns that `n`'s own fills and strokes paint with. False when one can't be
@@ -4333,8 +4360,8 @@ impl Writer<'_> {
     /// The story of type `t` of object `id`, which is in no thread, added to the text document for
     /// the type to be written with an art style: type which the text document holds
     /// ([`texts::holds_type`]) with all its characters' patterns and gradients
-    /// ([`Self::held_texts`]) and all its attributes ([`texts::TYPE_ATTRIBUTES`]): those left out (an
-    /// underline, a painted frame, tab stops the text document has no room for) show in the drawn look, which the reader replaces with
+    /// ([`Self::held_texts`]) and all its attributes ([`texts::TYPE_ATTRIBUTES`]): those left out (a
+    /// list, a painted frame, tab stops the text document has no room for) show in the drawn look, which the reader replaces with
     /// the type. Dynamic Text is written as the sizes its layout draws the type at, and area type's as
     /// its word spacing too.
     fn styled_type<'t>(&mut self, id: NodeId, t: &'t TextObject) -> Option<StyledType<'t>> {
@@ -4471,7 +4498,11 @@ impl Writer<'_> {
         let shown_by = std::mem::take(&mut self.shown);
         self.line("u");
         let (flat, limited) = (self.gradients_flat, self.gradients_limited);
-        self.look_art(&drawn_look(n, orig), live.as_deref());
+        let look = drawn_look(n, orig);
+        match self.effect_look(&look, orig, live.is_some()) {
+            Some(members) => members.iter().for_each(|m| self.node(m)),
+            None => self.look_art(&look, live.as_deref()),
+        }
         // How many of the members' gradients the drawn look has as their average color.
         let look_flat = self.gradients_flat - flat;
         self.line("U");
@@ -4934,8 +4965,8 @@ pub(super) fn path_profile<'a>(
 }
 
 /// The width profile of brushed stroke `st`: `None` without one, and for one as wide as the stroke all
-/// along, to within what the reader takes for that: the brush draws the same without it, and the reader
-/// reads it as none.
+/// along, to within what the reader takes for that: a brush of a fixed width draws the same without it,
+/// and the reader reads it as none there.
 pub(super) fn varying_profile(st: &StrokeLayer) -> Option<&vectorcraft_doc::WidthProfile> {
     let full = |w: f64| (w - 1.0).abs() < 1e-9;
     st.profile.as_ref().filter(|p| !p.points.iter().all(|q| full(q.1) && full(q.2)))
@@ -5234,8 +5265,8 @@ fn filled_even_odd(n: &Node) -> bool {
 /// Can the appearance of `n` be written as a style of its own: fills and strokes that paint without
 /// effects of their own, and no Warp, Distort & Transform or Blur effect? Those are written only in
 /// the Graphic Styles panel's styles, apart from those on images ([`warped_image`],
-/// [`live_effects_image`]), Warps on a path or compound path ([`warped_path`]), and Zig Zag, Pucker &
-/// Bloat, or Gaussian Blur with a brushed stroke.
+/// [`live_effects_image`]), Warps on a path or compound path ([`warped_path`]), Gaussian Blur on a path
+/// or compound path, and Zig Zag or Pucker & Bloat with a brushed stroke.
 /// Pucker & Bloat requires the whole object to move with its outline ([`crate::import::reshapes_whole`]).
 /// Gaussian Blur on a path or compound path uses the file's radius setting, which has no linear-light
 /// option. [`object_reads`] checks that the style preserves the effect's settings, and
@@ -5247,7 +5278,7 @@ fn own_style_holds(n: &Node) -> bool {
     let panel_only = |e: &Effect| match e.id.as_str() {
         "distort.zigZag" if brushed => false,
         "distort.puckerBloat" if brushed && path => !crate::import::reshapes_whole(n, ap),
-        "blur.gaussian" if brushed && path => e.params["linear"].as_bool() == Some(true),
+        "blur.gaussian" if path => e.params["linear"].as_bool() == Some(true),
         id => ["warp.", "distort.", "blur."].iter().any(|p| id.starts_with(p)),
     };
     ap.items.iter().filter(|i| !i.paint().is_none()).all(|i| i.effects().is_empty()) && !ap.effects.iter().any(panel_only)
@@ -5323,7 +5354,14 @@ fn in_document_colors<'a>(doc: &Document, ap: &'a Appearance) -> Cow<'a, Appeara
 /// ([`distorts_apart`]) is read as it is on type only, which stays type with a warning
 /// ([`Writer::with_style`]). `parsed` holds the texts already parsed, and `patterns` the patterns that
 /// type's style paints with.
-fn object_reads(doc: &Document, n: &Node, text: &str, parsed: &mut Parsed, patterns: Option<&StylePatterns>) -> bool {
+fn object_reads(
+    doc: &Document,
+    n: &Node,
+    text: &str,
+    parsed: &mut Parsed,
+    patterns: Option<&StylePatterns>,
+    look: Option<(&Node, &mut usize)>,
+) -> bool {
     if !matches!(n.kind, NodeKind::Text(_)) && distorts_apart(&n.appearance) {
         return false;
     }
@@ -5359,6 +5397,21 @@ fn object_reads(doc: &Document, n: &Node, text: &str, parsed: &mut Parsed, patte
     let colors = in_document_colors(doc, &n.appearance);
     let mut expected = appearance_in_path_coords(&colors, node_closure(n));
     leave_out_brush_settings(&mut expected);
+    let measured = |e: &Effect| e.visible && vectorcraft_effects::takes_stroke_bounds(&e.id);
+    let key = vectorcraft_effects::STROKE_BOUNDS;
+    if matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) && read.appearance.effects.iter().any(measured) {
+        if let Some((look, left)) = look {
+            if *left > 0 && read.appearance.has_drawn_stroke() {
+                // The parsed style starts with stroke bounds off.
+                crate::import::measure_with_strokes(n, &mut read.appearance, &strokes_as_written(look), &HashSet::new(), left);
+            }
+        } else {
+            // The pattern preflight checks only the style text.
+            for e in expected.to_mut().effects.iter_mut().filter(|e| measured(e) && e.params[key].as_bool() == Some(true)) {
+                e.params[key] = false.into();
+            }
+        }
+    }
     same_appearance(&read.appearance, &expected)
 }
 
@@ -5496,7 +5549,8 @@ fn node_closure(n: &Node) -> Option<bool> {
 }
 
 /// Appearance with closed strokes' `profile_start` rotated into path coordinates (and open
-/// strokes' ignored `profile_start` zeroed) to match `.ai` style read-back.
+/// strokes' ignored `profile_start` zeroed) to match `.ai` style read-back. A brushed stroke
+/// with constant widths also ignores its start on mixed subpaths.
 fn appearance_in_path_coords(ap: &Appearance, closed: Option<bool>) -> Cow<'_, Appearance> {
     let needs = ap.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if s.profile_start_norm() > 0.0));
     if !needs {
@@ -5517,6 +5571,9 @@ fn appearance_in_path_coords(ap: &Appearance, closed: Option<bool>) -> Cow<'_, A
                     Some(false) => {
                         st.profile_start = 0.0;
                     }
+                    None if st.brush.is_some() && st.profile.as_ref().is_some_and(|p| p.is_even()) => {
+                        st.profile_start = 0.0;
+                    }
                     None => {}
                 }
             }
@@ -5528,7 +5585,9 @@ fn appearance_in_path_coords(ap: &Appearance, closed: Option<bool>) -> Cow<'_, A
 /// Do appearances `a` and `b` draw the same, as the reader reads one written from the other: the
 /// fills and strokes that paint, within the written numbers' precision, and the effects with
 /// their settings filled in from their defaults (blending modes in any case, colors as colors). A
-/// width profile that a stroke's brush doesn't follow doesn't draw, and the reader gives it none.
+/// width profile that a stroke's brush doesn't follow doesn't draw, and the reader gives it none. One as
+/// wide as the stroke all along is read only with a brush whose width follows the pen
+/// ([`Writer::brush_filter`]), so it isn't compared.
 pub(in crate::ai_editing) fn same_appearance(a: &Appearance, b: &Appearance) -> bool {
     let norm = |ap: &Appearance| -> Value {
         let mut ap = ap.clone();
@@ -5539,9 +5598,9 @@ pub(in crate::ai_editing) fn same_appearance(a: &Appearance, b: &Appearance) -> 
         for i in &mut ap.items {
             if let AppearanceItem::Stroke(st) = i
                 && st.brush.is_some()
-                && !st.brush_uses_width_profile
+                && (!st.brush_uses_width_profile || varying_profile(st).is_none())
             {
-                (st.profile, st.profile_start) = (None, 0.0);
+                (st.profile, st.profile_start, st.brush_uses_width_profile) = (None, 0.0, false);
             }
         }
         // The writer shortens repeated dash lists without changing their painted period.
@@ -5566,7 +5625,8 @@ pub(in crate::ai_editing) fn same_appearance(a: &Appearance, b: &Appearance) -> 
 /// `#rrggbb`. A Warp's or Free Distort's map `version` is left out: the file holds the effect's
 /// settings, and the reader gives every one it reads the newest map, so a warp saved before the
 /// version existed is written with its settings as before. An object whose Free Distort would draw
-/// another way is told apart by [`distorts_apart`]. A Pathfinder effect's Pathfinder Options are the
+/// another way is told apart by [`distorts_apart`]. A Warp's or Twist's `strokeBounds` counts only when
+/// it is on: the reader infers it from the drawn look. A Pathfinder effect's Pathfinder Options are the
 /// ones it draws with, the defaults where it holds none, and no Divide and Outline Will Remove
 /// Unpainted Artwork for an operation that doesn't use it. Its precision is the text of the number
 /// written for it, which [`near`] compares exactly: precisions a few thousandths of a point apart are
@@ -5580,11 +5640,18 @@ fn normalized_params(e: &Effect) -> Value {
             m.extend(options);
         }
         p["precision"] = Value::String(format!("{:.4}", crate::import::pathfinder_precision(options.precision)));
+        p[vectorcraft_effects::PATHFINDER_AFTER_PAINT] = Value::Bool(vectorcraft_effects::applies_after_paint(e));
     }
     if vectorcraft_effects::takes_map_version(&e.id)
         && let Value::Object(m) = &mut p
     {
         m.remove("version");
+    }
+    if vectorcraft_effects::takes_stroke_bounds(&e.id)
+        && let Value::Object(m) = &mut p
+        && m.get(vectorcraft_effects::STROKE_BOUNDS) != Some(&Value::Bool(true))
+    {
+        m.remove(vectorcraft_effects::STROKE_BOUNDS);
     }
     if let Some(m) = word(&p, "mode") {
         p["mode"] = Value::String(m);
@@ -5808,6 +5875,21 @@ mod tests {
         w.checks_left = 1;
         assert!(w.object_style(&at(220.0), &orig).is_none());
         assert_eq!(w.checks_left, 1);
+    }
+
+    #[test]
+    fn a_warp_style_requires_the_drawn_look_to_show_stroke_bounds() {
+        let doc = Document::new(200.0, 200.0);
+        let black = Paint::solid(vectorcraft_color::Color::BLACK);
+        let mut ap = Appearance::basic(black.clone(), black, 30.0);
+        ap.effects.push(vectorcraft_effects::new_effect("warp.arc", &serde_json::json!({"bend": 50.0})).unwrap());
+        let mut path = Node::path(NodeId(8), craft_geom::shapes::rectangle(Rect::new(30.0, 30.0, 130.0, 110.0)), ap);
+        let plain = vectorcraft_effects::bake_appearance(None, &path).unwrap();
+        path.appearance.effects[0].params[vectorcraft_effects::STROKE_BOUNDS] = true.into();
+        let stroked = vectorcraft_effects::bake_appearance(None, &path).unwrap();
+        let mut writer = Writer::new(&doc, Affine::IDENTITY, (0.0, 0.0));
+        assert!(writer.object_style(&plain, &path).is_none());
+        assert!(writer.object_style(&stroked, &path).is_some());
     }
 
     /// A path with a Warp that the object limit leaves out gives back what it took of the page: the

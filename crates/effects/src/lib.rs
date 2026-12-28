@@ -112,13 +112,14 @@ pub use distort::{
 };
 pub use drawn::{BrushArt, MAX_LOOKED_AT, art_draws};
 pub use group::{
-    OutlineHook, PATHFINDER_EFFECT_PRECISION, PATHFINDER_EFFECTS, PATHFINDER_OPTION_KEYS, PATHFINDER_OPTIONS_DOC, PathfinderEffectOptions,
-    SharedSymbolArt, compound_shape_area, compound_shape_art, counting_three_d_members, cuts_members, drawing_three_d_members, draws, draws_effects,
-    each_own_paint_art, evaluate_container, evaluate_container_rows, evaluate_container_unprojected, evaluate_container_with_paint_budget,
-    finish_solids, has_container_appearance, has_pathfinder, has_paths_only_effects_around, has_plain_group_paint, holds_pathfinder, is_clear_path,
-    is_pathfinder, is_unpainted_path, keeps_members_three_d, measuring_three_d_members, member_leaves, member_shapes, paint_groups, paints,
-    paints_when_shown, pathfinder_children, pinned_container_appearance, reshapes_three_d_members, settle_raised_copies, shape_art,
-    solids_may_carry_raster, takes_part, takes_pathfinder_options, within_budget as pathfinder_within_budget,
+    OutlineHook, PATHFINDER_AFTER_PAINT, PATHFINDER_EFFECT_PRECISION, PATHFINDER_EFFECTS, PATHFINDER_OPTION_KEYS, PATHFINDER_OPTIONS_DOC,
+    PathfinderEffectOptions, SharedSymbolArt, after_paint_matters, applies_after_paint, compound_shape_area, compound_shape_art,
+    counting_three_d_members, cuts_members, drawing_three_d_members, draws, draws_effects, each_own_paint_art, evaluate_container,
+    evaluate_container_rows, evaluate_container_unprojected, evaluate_container_with_paint_budget, finish_solids, has_container_appearance,
+    has_pathfinder, has_paths_only_effects_around, has_plain_group_paint, holds_pathfinder, is_clear_path, is_pathfinder, is_unpainted_path,
+    keeps_members_three_d, measuring_three_d_members, member_leaves, member_shapes, paint_groups, paints, paints_when_shown, pathfinder_children,
+    pinned_container_appearance, replaces_members, reshapes_three_d_members, settle_raised_copies, shape_art, solids_may_carry_raster, takes_part,
+    takes_pathfinder_options, within_budget as pathfinder_within_budget,
 };
 pub use lighting::opaque_paint;
 pub use lighting_presets::{LIGHTING_PRESETS, LightingPreset, lighting_preset_params, matching_lighting_preset};
@@ -157,7 +158,8 @@ pub use reshape::{
     outline_text_with_inlines, outline_text_with_instances, paint_run_piece, paint_type_piece, painted_row_effects, placed_image_group,
     places_art_images, places_item_images, project_leaves, project_leaves_reserving, reshape, reshape_type_checked, reshape_type_rows_as,
     reshape_type_with_inline_art_checked, reshape_with_complete_inlines, separate_clipping_text_paint, separate_type_clip, split_type_rows,
-    stroke_boundary, try_separate_type_clip, try_separate_type_clip_reserving, type_outline, type_row_split_fits, unmark_inlines, whole_type_outline,
+    stroke_boundary, takes_on_art, try_separate_type_clip, try_separate_type_clip_reserving, type_outline, type_row_split_fits, unmark_inlines,
+    whole_type_outline,
 };
 pub use revolve::{
     CLASSIC_REVOLVE, REVOLVE, has_revolve, is_revolve, revolve_art, revolve_art_draft_in, revolve_art_drawn_in, revolve_art_in, revolve_options,
@@ -222,9 +224,10 @@ pub use catalog::{
 pub use distort::transform_translation;
 pub(crate) use geometry::{Budget, HiddenArt, apply_counted, painted_run_needs_document, spend_painted_run, trial_effects};
 pub use geometry::{
-    Carry, GeomContext, IncompleteEffect, Steps, apply_geometry, apply_geometry_bez, apply_geometry_bez_carrying, apply_geometry_bez_showing,
-    apply_geometry_carrying, apply_geometry_with, is_id_seeded, keep_parts, live_outlines_failed, measuring_effects, note_incomplete_effect,
-    noting_incomplete_effects, requires_complete_outlines, requires_whole_effects, try_live_outlines, try_whole_effects, whole_effects_failed,
+    Carry, GeomContext, IncompleteEffect, STROKE_BOUNDS, Steps, apply_geometry, apply_geometry_bez, apply_geometry_bez_carrying,
+    apply_geometry_bez_showing, apply_geometry_carrying, apply_geometry_with, is_id_seeded, keep_parts, live_outlines_failed, measuring_effects,
+    note_incomplete_effect, noting_incomplete_effects, requires_complete_outlines, requires_whole_effects, takes_stroke_bounds, try_live_outlines,
+    try_whole_effects, whole_effects_failed,
 };
 #[cfg(test)]
 pub(crate) use geometry::{MAX_EFFECT_LINES, apply_geometry_within};

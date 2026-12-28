@@ -293,7 +293,7 @@ pub fn area_text(mut story: Story, frame: Rect, setup: &vectorcraft_doc::DocSetu
     if !story.paras.is_empty() {
         t.set_paragraph_styles(story.paras);
     }
-    t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::from_origin_size(Point::ORIGIN, frame.size())) };
+    t.set_new_frame(shapes::rectangle(Rect::from_origin_size(Point::ORIGIN, frame.size())));
     t.system_layout = setup.system_layout;
     refresh_bounds(&mut t);
     t
