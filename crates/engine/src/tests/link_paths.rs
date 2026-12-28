@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use vectorcraft_doc::{NodeId, NodeKind};
 
 use crate::cmd::fileio::touched;
-use crate::tests_links::{Folder, RED, image, open, place, png, session, write};
+use crate::tests_links::{BLUE, Folder, RED, image, open, place, png, session, write};
 use crate::*;
 
 /// Paths to other computers (and, on Unix, a local file written as one: `//tmp/…`, which Linux
@@ -769,4 +769,109 @@ fn giving_back_a_missing_file_leaves_the_object_with_another_relative_path() {
         _ => panic!("not an image"),
     };
     assert_eq!((path(first), path(second)), ("x.png".to_string(), STALE.to_string()));
+}
+
+/// Packages the document `dir/doc.vectorcraft` open in `s` into `dir/out` → the reply, and the
+/// package's folder.
+fn package(s: &mut Session, dir: &Folder) -> (Value, std::path::PathBuf) {
+    let r = s.execute("file.package", &json!({"folder": dir.file("out"), "copyFonts": false, "report": false})).unwrap();
+    (r, dir.0.join("out/doc Folder"))
+}
+
+/// The bytes of the file that the relative path of image `id` of the document at `path` leads to.
+fn packaged_bytes(path: &std::path::Path, id: NodeId) -> Vec<u8> {
+    let doc = vectorcraft_format::load(&std::fs::read(path).unwrap()).unwrap();
+    let Some(NodeKind::Image(im)) = doc.node(id).map(|n| &n.kind) else { panic!("not an image") };
+    let relative = im.link.as_ref().unwrap().relative.as_ref().unwrap();
+    std::fs::read(path.parent().unwrap().join(relative)).unwrap()
+}
+
+/// Objects that store one path which is gone are each packaged with the file their relative path
+/// leads to.
+#[test]
+fn package_copies_the_file_each_object_finds() {
+    let dir = Folder::new("package-per-relative");
+    let (mut s, [first, second]) = placed_in_folders(&dir);
+    write(&dir.file("b/x.png"), &png(600, 300, BLUE));
+    let (r, folder) = package(&mut s, &dir);
+    assert_eq!((&r["links"], &r["missingLinks"]), (&json!(2), &json!([])), "{r}");
+    let doc = folder.join("doc.vectorcraft");
+    assert_eq!(packaged_bytes(&doc, first), png(600, 300, RED));
+    assert_eq!(packaged_bytes(&doc, second), png(600, 300, BLUE));
+}
+
+/// A file that only the second object's relative path leads to is copied. The first object's file is
+/// reported missing, and its link keeps the place its relative path names.
+#[test]
+fn package_reports_only_the_object_whose_file_is_missing() {
+    let dir = Folder::new("package-one-missing");
+    let (mut s, [first, second]) = placed_in_folders(&dir);
+    std::fs::remove_file(dir.file("a/x.png")).unwrap();
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    // The document holds only a preview of the file.
+    for blob in doc.images.values_mut() {
+        blob.proxy = Some(blob.bytes.clone());
+    }
+    let (r, folder) = package(&mut s, &dir);
+    assert_eq!((&r["links"], &r["missingLinks"]), (&json!(1), &json!(["x.png"])), "{r}");
+    let path = folder.join("doc.vectorcraft");
+    assert_eq!(packaged_bytes(&path, second), png(600, 300, RED));
+    let doc = vectorcraft_format::load(&std::fs::read(&path).unwrap()).unwrap();
+    let Some(NodeKind::Image(im)) = doc.node(first).map(|n| &n.kind) else { panic!("not an image") };
+    let link = im.link.as_ref().unwrap();
+    assert_eq!((link.path.as_str(), link.relative.as_deref()), (STALE, Some("../../a/x.png")));
+}
+
+/// The content the document holds stands for each missing file: once for objects that show one
+/// content, and apart for an object that shows another.
+#[test]
+fn package_keeps_apart_the_held_content_of_files_missing_at_one_path() {
+    let dir = Folder::new("package-held-per-content");
+    let (mut s, [first, second]) = placed_in_folders(&dir);
+    write(&dir.file("c/x.png"), &png(600, 300, BLUE));
+    let third = place(&mut s, &dir.file("c/x.png"));
+    let link = image_link_mut(&mut s, third);
+    link.path = STALE.into();
+    link.relative = Some("c/x.png".into());
+    for folder in ["a", "b", "c"] {
+        std::fs::remove_dir_all(dir.0.join(folder)).unwrap();
+    }
+    let (r, folder) = package(&mut s, &dir);
+    assert_eq!((&r["links"], &r["missingLinks"]), (&json!(2), &json!([])), "{r}");
+    let doc = folder.join("doc.vectorcraft");
+    let read = [first, second, third].map(|id| packaged_bytes(&doc, id));
+    assert_eq!(read, [RED, RED, BLUE].map(|color| png(600, 300, color)));
+}
+
+/// The links of a placed document are packaged by the same rule, and the content it holds of a
+/// missing file is told from the content the packaged document holds of a file missing at that path.
+#[test]
+fn package_copies_the_file_each_object_of_a_placed_document_finds() {
+    let dir = Folder::new("package-nested-per-relative");
+    let (part, [first, second]) = placed_in_folders(&dir);
+    write(&dir.file("b/x.png"), &png(600, 300, BLUE));
+    let options = vectorcraft_format::SaveOptions { include_linked: true, ..Default::default() };
+    write(&dir.file("part.vectorcraft"), &vectorcraft_format::save_with(&part.doc().unwrap().doc, &options).unwrap());
+    let mut s = session();
+    s.execute("file.place", &json!({"path": dir.file("part.vectorcraft"), "link": true})).unwrap();
+    s.doc_mut().unwrap().path = Some(dir.file("doc.vectorcraft"));
+    let (r, folder) = package(&mut s, &dir);
+    assert_eq!((&r["links"], &r["missingLinks"]), (&json!(3), &json!([])), "{r}");
+    let copy = folder.join("Links/part.vectorcraft");
+    assert_eq!(packaged_bytes(&copy, first), png(600, 300, RED));
+    assert_eq!(packaged_bytes(&copy, second), png(600, 300, BLUE));
+
+    // An image of the packaged document stores the same path and shows the blue content.
+    let own = place(&mut s, &dir.file("b/x.png"));
+    let link = image_link_mut(&mut s, own);
+    link.path = STALE.into();
+    link.relative = None;
+    for folder in ["a", "b", "out"] {
+        std::fs::remove_dir_all(dir.0.join(folder)).unwrap();
+    }
+    let (r, folder) = package(&mut s, &dir);
+    assert_eq!((&r["links"], &r["missingLinks"]), (&json!(3), &json!([])), "{r}");
+    assert_eq!(packaged_bytes(&folder.join("doc.vectorcraft"), own), png(600, 300, BLUE));
+    let copy = folder.join("Links/part.vectorcraft");
+    assert_eq!([first, second].map(|id| packaged_bytes(&copy, id)), [png(600, 300, RED), png(600, 300, RED)]);
 }

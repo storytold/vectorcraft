@@ -986,10 +986,24 @@ fn stale(d: &Document, g: &Group) -> bool {
     read_blob(d, &g.key, g.document.is_some()).is_none()
 }
 
+/// What a link's file is looked for by: its stored path and its stored relative path.
+pub(crate) type LinkPlace = (String, Option<String>);
+
+/// The [`LinkPlace`] of `link`.
+pub(crate) fn link_place(link: &LinkInfo) -> LinkPlace {
+    (link.path.clone(), link.relative.clone())
+}
+
 /// A linked file of a document (File → Package): its path, name and bytes.
 pub(crate) struct LinkedFile {
+    /// The links' stored path.
     pub path: String,
+    /// The stored relative paths of the links that lead to this file, each once.
+    pub relatives: Vec<Option<String>>,
     pub name: String,
+    /// For a missing file, the hash of the content the document holds of it, else the hash the link
+    /// keeps of the file as last read. `None` when the file is found.
+    pub missing_hash: Option<String>,
     /// The file actually read, which may be next to the current document after a move.
     /// Nested links must be resolved against this folder, not the obsolete original path.
     pub found_path: Option<String>,
@@ -998,31 +1012,65 @@ pub(crate) struct LinkedFile {
     pub bytes: Option<Arc<Vec<u8>>>,
 }
 
+impl LinkedFile {
+    /// The [`LinkPlace`] of each link that leads to this file.
+    pub(crate) fn places(&self) -> impl Iterator<Item = LinkPlace> {
+        self.relatives.iter().map(|relative| (self.path.clone(), relative.clone()))
+    }
+}
+
 /// Every file the linked images of `d` (looking from `base`) show, in the layers, symbols and
-/// patterns, once each.
+/// patterns, once for each stored path that leads to it. The links of one stored path can lead to
+/// several files by their relative paths. Those whose file is not found are one file when they show
+/// one content.
 pub(crate) fn linked_files(d: &Document, base: LinkBase) -> Vec<LinkedFile> {
-    let mut seen = std::collections::BTreeSet::new();
-    groups(d, None)
-        .into_iter()
-        .filter(|g| seen.insert(g.link.path.clone()))
-        .map(|g| {
-            let named = fileio::format_for_name(g.link.name()).or_else(|| fileio::readable_format_for_name(g.link.name()));
-            // A placed document's PostScript bytes are its file's own only when its name is one that
-            // PostScript is read from (`.eps`, `.epsf`, `.ps`, a PostScript `.ai` or `.ait`).
-            let postscript_name = matches!(fileio::extension(g.link.name()).as_str(), "eps" | "epsf" | "ps" | "ai" | "ait");
-            let postscript = |b: &ImageBlob| {
-                g.document.is_some()
-                    && postscript_name
-                    && b.mime == super::place::document::POSTSCRIPT
-                    && super::place::document::is_postscript(&b.bytes)
-            };
-            let own = |b: &&ImageBlob| !b.is_proxy() && (named.is_some_and(|f| f.mime == b.mime) || postscript(b));
-            let found = locate(&g.link, base);
+    let mut seen = BTreeSet::new();
+    let mut out: Vec<LinkedFile> = vec![];
+    // The index in `out` by stored path, path found and hash of a missing file.
+    let mut index: BTreeMap<(String, Option<String>, Option<String>), usize> = BTreeMap::new();
+    for g in groups(d, None) {
+        // Hashed once for the relative paths of a group, and only when a file is missing.
+        let held = std::cell::LazyCell::new(|| held_file(d, &g).map(|bytes| (hash_bytes(&bytes), bytes)));
+        let held_bytes = || held.as_ref().map(|(_, bytes)| bytes.clone());
+        let hash = || held.as_ref().map(|(hash, _)| hash.clone()).or_else(|| g.link.hash.clone());
+        for link in g.links() {
+            if !seen.insert(link_place(&link)) {
+                continue;
+            }
+            let found = locate(&link, base);
             let found_path = found.as_ref().map(|f| f.path.clone());
-            let bytes = found.and_then(|mut f| f.read().ok()).or_else(|| d.images.get(&g.key).filter(own).map(|b| b.bytes.clone()));
-            LinkedFile { path: g.link.path.clone(), name: g.link.name().to_string(), found_path, bytes }
-        })
-        .collect()
+            let missing_hash = if found.is_none() { hash() } else { None };
+            let file = (link.path.clone(), found_path.clone(), missing_hash.clone());
+            if let Some(known) = index.get(&file).and_then(|&i| out.get_mut(i)) {
+                known.relatives.push(link.relative);
+                if known.bytes.is_none() {
+                    known.bytes = held_bytes();
+                }
+                continue;
+            }
+            index.insert(file, out.len());
+            let bytes = found.and_then(|mut f| f.read().ok()).or_else(held_bytes);
+            let name = link.name().to_string();
+            out.push(LinkedFile { path: link.path, relatives: vec![link.relative], name, missing_hash, found_path, bytes });
+        }
+    }
+    out
+}
+
+/// The content `d` holds of the file of group `g`, when it is the file's own.
+fn held_file(d: &Document, g: &Group) -> Option<Arc<Vec<u8>>> {
+    let name = g.link.name();
+    let blob = d.images.get(&g.key).filter(|b| !b.is_proxy())?;
+    let named = fileio::format_for_name(name).or_else(|| fileio::readable_format_for_name(name));
+    // A placed document's PostScript bytes are its file's own only when its name is one that
+    // PostScript is read from (`.eps`, `.epsf`, `.ps`, a PostScript `.ai` or `.ait`).
+    let postscript = || {
+        g.document.is_some()
+            && matches!(fileio::extension(name).as_str(), "eps" | "epsf" | "ps" | "ai" | "ait")
+            && blob.mime == super::place::document::POSTSCRIPT
+            && super::place::document::is_postscript(&blob.bytes)
+    };
+    (named.is_some_and(|f| f.mime == blob.mime) || postscript()).then(|| blob.bytes.clone())
 }
 
 /// `d` for output: linked raster images that still show only their saved preview read their files
@@ -3892,13 +3940,21 @@ fn paths_relative_to(link: &LinkInfo, base: LinkBase, dir: &Path) -> (Option<Str
 /// relative path is possible, stores the absolute path to the file. Updates links in layers,
 /// symbols, graph designs, patterns, opacity masks and stored brush art.
 pub fn with_relative_paths(d: &Document, base: LinkBase, dest: &str) -> Option<Document> {
+    with_relative_paths_except(d, base, dest, &BTreeSet::new())
+}
+
+/// [`with_relative_paths`], which leaves the links at the places `kept` as they are.
+pub(crate) fn with_relative_paths_except(d: &Document, base: LinkBase, dest: &str, kept: &BTreeSet<LinkPlace>) -> Option<Document> {
     let dest = absolute_path(dest);
     let dir = Path::new(&dest).parent()?;
     // Resolve each distinct pair of stored paths once.
-    let key = |l: &LinkInfo| (l.path.clone(), l.relative.clone());
+    let key = link_place;
     let mut wanted = BTreeMap::new();
     let mut look = |l: &LinkInfo| {
-        wanted.entry(key(l)).or_insert_with(|| paths_relative_to(l, base, dir));
+        let place = key(l);
+        if !kept.contains(&place) {
+            wanted.entry(place).or_insert_with(|| paths_relative_to(l, base, dir));
+        }
     };
     let view = with_brush_art(d);
     view.visit_images(|_, im| im.link.iter().for_each(&mut look));
@@ -7037,6 +7093,49 @@ mod tests {
         assert_eq!(file.found_path, None);
         assert!(file.bytes.as_ref().is_some_and(|bytes| Arc::ptr_eq(bytes, &blob.bytes)));
         assert!(Arc::ptr_eq(&unembed_bytes(blob, "png", false, false).unwrap(), &blob.bytes));
+    }
+
+    /// Links to files missing at one path are one file when the document holds the same bytes for them,
+    /// under one key or several (as pages of a file have), or keeps the hash of those bytes. Other bytes
+    /// are another file.
+    #[test]
+    fn missing_files_are_told_apart_by_the_bytes_held() {
+        let mut d = Document::new(100.0, 100.0);
+        let layer = d.default_layer();
+        let (red, blue) = (png(40, 20, RED), png(40, 20, [0, 0, 255]));
+        let mut preview = ImageBlob::png(png(20, 10, RED));
+        preview.proxy = Some(preview.bytes.clone());
+        let shown = [
+            ("preview", preview, Some(hash_bytes(&red))),
+            ("one", ImageBlob::png(red.clone()), None),
+            ("two", ImageBlob::png(red.clone()), None),
+            ("other", ImageBlob::png(blue.clone()), None),
+        ];
+        for (key, blob, hash) in shown {
+            let image = ImageObject {
+                key: key.into(),
+                width: 40,
+                height: 20,
+                xf: Affine::IDENTITY,
+                link: Some(LinkInfo { relative: Some(format!("{key}/gone.png")), hash, ..LinkInfo::new("/no/such/gone.png".to_string()) }),
+                placement: PlacementOptions::default(),
+                pixels: None,
+            };
+            let id = d.alloc_id();
+            d.insert(layer, 0, Node::new(id, NodeKind::Image(Box::new(image)))).unwrap();
+            d.images.insert(key.into(), blob);
+        }
+        let files = linked_files(&d, LinkBase::default());
+        let mut read: Vec<_> = files
+            .iter()
+            .map(|file| {
+                let mut relatives: Vec<_> = file.relatives.iter().flatten().map(String::as_str).collect();
+                relatives.sort_unstable();
+                (relatives, file.bytes.as_ref().unwrap().to_vec())
+            })
+            .collect();
+        read.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(read, [(vec!["one/gone.png", "preview/gone.png", "two/gone.png"], red), (vec!["other/gone.png"], blue)]);
     }
 
     /// The colors of inks that became RGB are those of the content they were read from: groups that show
