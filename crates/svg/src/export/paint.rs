@@ -752,9 +752,16 @@ impl Writer<'_> {
     /// Note a gradient whose inks mix otherwise in an opacity mask of a CMYK document
     /// ([`vectorcraft_doc::inks::shown_gradient_in`]): the definition it is in serves only art in a
     /// mask or only art outside one.
-    pub(super) fn note_mask_mix(&mut self, g: &vectorcraft_color::Gradient) {
+    fn note_mask_mix(&mut self, g: &vectorcraft_color::Gradient) {
         let differs = self.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk && g.mixes_inks();
         self.canvas_space.mask_images += usize::from(differs);
+    }
+
+    /// [`Self::note_mask_mix`] for the gradient of `paint`, if it has one.
+    pub(super) fn note_paint_mask_mix(&mut self, paint: &Paint) {
+        if let Paint::Gradient(g) = paint {
+            self.note_mask_mix(&g.gradient);
+        }
     }
 
     /// `g` as the canvas shows it in the art being written, for paint sampled from it.

@@ -1567,9 +1567,7 @@ impl Writer<'_> {
                         }
                         (WrittenShape::Fill(outlines), _) if s.path_gradient().is_some() => {
                             // A gradient along or across the stroke: slices clipped to its outlines.
-                            if let Paint::Gradient(g) = original.paint() {
-                                self.note_mask_mix(&g.gradient);
-                            }
+                            self.note_paint_mask_mix(original.paint());
                             let drawn = shown_stroke(self.doc, &paint_stroke, in_mask);
                             let (slices, slice_xf) = if let Some(line) = &placed {
                                 let outlines: Vec<_> = outlines.iter().map(|o| plan_xf * o).collect();

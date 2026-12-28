@@ -323,8 +323,9 @@ fn tints_with_a_source_are_mixed_from_it_and_separated() {
 fn an_ink_with_a_source_that_fades_out_keeps_its_color() {
     let own = Color::cmyk(0.85, 0.55, 0.0, 0.0);
     let mut fade = two_swatches(own, own);
-    fade.stops[1].swatch.clone_from(&fade.stops[0].swatch);
+    let ink = fade.stops[0].swatch.clone();
     for s in &mut fade.stops {
+        s.swatch.clone_from(&ink);
         s.tints = Some(TintSource { shown: s.color, ink: Color::rgb(0.08, 0.43, 0.82) });
     }
     fade.stops[1].opacity = 0.0;
