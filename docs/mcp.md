@@ -23219,7 +23219,7 @@ least one copy opens, the engine result lists those copies with `"cancelled": tr
 canceled by the client gets no reply. With `--connect`, cancellation while waiting for the app's
 reply drops the connection, and the restore can finish in the app. Check `file.recovery.list` and
 the open documents to see which copies were restored. `file.recovery.discard {file?}` deletes the
-copies (default: all). Both refuse a `file` that is not a string, `null` included, and act on no copy;
+copies (default: all it can delete; a copy listed as `copyOnly` stays). Both refuse a `file` that is not a string, `null` included, and act on no copy;
 only a saved step reads a `null` as `file` left out. Without a folder or browser storage the commands are disabled and say how to set one.
 
 ```json

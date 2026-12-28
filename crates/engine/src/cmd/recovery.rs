@@ -2151,7 +2151,8 @@ fn list(s: &mut Session, _: &Value) -> Result<Value> {
 type Target = (String, Vec<String>, Vec<Hold>);
 
 /// The copies a command acts on, by gone app's area, each area held until its hold is dropped:
-/// `file` (a copy a crash left behind), or every one when `p` leaves `file` out.
+/// `file` (a copy a crash left behind), or every one when `p` leaves `file` out ([`text_param`]
+/// refuses a value of another type).
 fn targets(s: &mut Session, store: &dyn RecoveryStore, cmd: &str, p: &Value, discard: bool, warnings: &mut Vec<String>) -> Result<Vec<Target>> {
     let file = text_param(p, "file", cmd)?;
     let mut copies = vec![];
