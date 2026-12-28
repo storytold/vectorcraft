@@ -49,6 +49,7 @@ pub(super) struct Live {
 }
 
 impl Live {
+    /// Reads the active field and eyedropper state.
     pub(super) fn of(app: &VectorcraftApp) -> Self {
         Live { active: color_fields::active(app), sampling: color_fields::sampling(app) }
     }
@@ -59,6 +60,7 @@ impl Live {
 pub(super) enum ColorAction {
     /// The field shows in this rect.
     Shown(ColorField, Rect),
+    /// The field was clicked or focused.
     Activate(ColorField),
     /// The field's eyedropper was turned on or off.
     Sample(ColorField, bool),

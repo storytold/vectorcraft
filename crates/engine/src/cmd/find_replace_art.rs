@@ -41,7 +41,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Find Art",
             [],
             None,
-            "{scope?: \"document\"|\"artboard\"|\"selection\" (default \"document\"), artboard?: index (0-based; default 0), mode?: \"preview\"|\"replace\"|\"add\"|\"remove\"|\"intersect\" (default \"preview\"), match?: \"all\"|\"any\" (default \"all\"), hiddenLayers?: false, lockedLayers?: false, includeTints?: true, tolerance?: number (RGB 0..255, CMYK 0..100; default 0), fillColor?: colour|\"none\"|{swatch, tint?: 0..100} (a color swatch by name: a global or spot swatch matches the art linked to it whatever the tolerance, a process swatch its color), strokeColor?: as fillColor, anyColor?: as fillColor, fillType?: \"any\"|\"none\"|\"solid\"|\"gradient\"|\"pattern\", strokeType?: \"any\"|\"none\"|\"solid\"|\"gradient\"|\"pattern\"|\"dashed\", strokeMin?: pt, strokeMax?: pt, strokeCap?: \"any\"|\"butt\"|\"round\"|\"square\", strokeJoin?: \"any\"|\"miter\"|\"round\"|\"bevel\", opacityMin?: 0..100, opacityMax?: 0..100, blendMode?: string, objectType?: \"any\"|\"path\"|\"openPath\"|\"closedPath\"|\"strayPoint\"|\"compound\"|\"group\"|\"clippingMask\"|\"text\"|\"image\"|\"symbol\"|\"blend\"|\"envelope\", minPoints?: n, maxPoints?: n, fontFamily?: string, fontStyle?: string, fontSizeMin?: pt, fontSizeMax?: pt, graphicStyle?: string, overprint?: \"any\"|\"fill\"|\"stroke\"|\"either\"|\"none\", blendSteps?: n, symbol?: string, image?: string, name?: string, note?: string, caseSensitive?: false, wholeWord?: false}",
+            "{scope?: \"document\"|\"artboard\"|\"selection\" (default \"document\"), artboard?: index (0-based; default 0), mode?: \"preview\"|\"replace\"|\"add\"|\"remove\"|\"intersect\" (default \"preview\"), match?: \"all\"|\"any\" (default \"all\"), hiddenLayers?: false, lockedLayers?: false, includeTints?: true (a linked swatch matches every tint when true), tolerance?: number (RGB 0..255, CMYK 0..100; default 0), fillColor?: color|\"none\"|{swatch, tint?: 0..100} (a named global or spot swatch matches linked art regardless of tolerance. A process swatch matches its color. Tint applies only to global and spot swatches), strokeColor?: as fillColor, anyColor?: as fillColor, fillType?: \"any\"|\"none\"|\"solid\"|\"gradient\"|\"pattern\", strokeType?: \"any\"|\"none\"|\"solid\"|\"gradient\"|\"pattern\"|\"dashed\", strokeMin?: pt, strokeMax?: pt, strokeCap?: \"any\"|\"butt\"|\"round\"|\"square\", strokeJoin?: \"any\"|\"miter\"|\"round\"|\"bevel\", opacityMin?: 0..100, opacityMax?: 0..100, blendMode?: string, objectType?: \"any\"|\"path\"|\"openPath\"|\"closedPath\"|\"strayPoint\"|\"compound\"|\"group\"|\"clippingMask\"|\"text\"|\"image\"|\"symbol\"|\"blend\"|\"envelope\", minPoints?: n, maxPoints?: n, fontFamily?: string, fontStyle?: string, fontSizeMin?: pt, fontSizeMax?: pt, graphicStyle?: string, overprint?: \"any\"|\"fill\"|\"stroke\"|\"either\"|\"none\", blendSteps?: n, symbol?: string, image?: string, name?: string, note?: string, caseSensitive?: false, wholeWord?: false}",
             has_doc,
             find
         ),
@@ -50,7 +50,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Replace Art",
             [],
             None,
-            "{scope?: \"document\"|\"artboard\"|\"selection\" (default \"document\"), artboard?: index (0-based; default 0), mode?: \"preview\"|\"replace\"|\"add\"|\"remove\"|\"intersect\" (default \"preview\"), match?: \"all\"|\"any\" (default \"all\"), hiddenLayers?: false, lockedLayers?: false, includeTints?: true, tolerance?: number (RGB 0..255, CMYK 0..100; default 0), fillColor?: colour|\"none\"|{swatch, tint?: 0..100} (a color swatch by name: a global or spot swatch matches the art linked to it whatever the tolerance, a process swatch its color), strokeColor?: as fillColor, anyColor?: as fillColor, fillType?: \"any\"|\"none\"|\"solid\"|\"gradient\"|\"pattern\", strokeType?: \"any\"|\"none\"|\"solid\"|\"gradient\"|\"pattern\"|\"dashed\", strokeMin?: pt, strokeMax?: pt, strokeCap?: \"any\"|\"butt\"|\"round\"|\"square\", strokeJoin?: \"any\"|\"miter\"|\"round\"|\"bevel\", opacityMin?: 0..100, opacityMax?: 0..100, blendMode?: string, objectType?: \"any\"|\"path\"|\"openPath\"|\"closedPath\"|\"strayPoint\"|\"compound\"|\"group\"|\"clippingMask\"|\"text\"|\"image\"|\"symbol\"|\"blend\"|\"envelope\", minPoints?: n, maxPoints?: n, fontFamily?: string, fontStyle?: string, fontSizeMin?: pt, fontSizeMax?: pt, graphicStyle?: string, overprint?: \"any\"|\"fill\"|\"stroke\"|\"either\"|\"none\", blendSteps?: n, symbol?: string, image?: string, name?: string, note?: string, caseSensitive?: false, wholeWord?: false, replaceFillColor?: colour|\"none\"|{swatch, tint?: 0..100} (an RGB color is stored as CMYK in a CMYK document; a swatch keeps its color and link), replaceStrokeColor?: as replaceFillColor, replaceColor?: as replaceFillColor, colorTarget?: \"both\"|\"fill\"|\"stroke\" (default \"both\"), replaceStrokeWidth?: pt (>= 0), replaceStrokeCap?: \"butt\"|\"round\"|\"square\", replaceStrokeJoin?: \"miter\"|\"round\"|\"bevel\", replaceOpacity?: 0..100, replaceBlendMode?: string, replaceFontFamily?: string, replaceFontStyle?: string, replaceFontSize?: pt (> 0), replaceBlendSteps?: n (>= 1), simplifyTolerance?: pt (> 0), rotateDeg?: number, scaleX?: percent (> 0), scaleY?: percent (> 0), replaceName?: string, replaceNote?: string, remove?: \"none\"|\"objects\"|\"invisible\"|\"fill\"|\"stroke\"|\"effects\"|\"overprint\" (default \"none\")}",
+            "{scope?: \"document\"|\"artboard\"|\"selection\" (default \"document\"), artboard?: index (0-based; default 0), mode?: \"preview\"|\"replace\"|\"add\"|\"remove\"|\"intersect\" (default \"preview\"), match?: \"all\"|\"any\" (default \"all\"), hiddenLayers?: false, lockedLayers?: false, includeTints?: true (a linked swatch matches every tint when true), tolerance?: number (RGB 0..255, CMYK 0..100; default 0), fillColor?: color|\"none\"|{swatch, tint?: 0..100} (a named global or spot swatch matches linked art regardless of tolerance. A process swatch matches its color. Tint applies only to global and spot swatches), strokeColor?: as fillColor, anyColor?: as fillColor, fillType?: \"any\"|\"none\"|\"solid\"|\"gradient\"|\"pattern\", strokeType?: \"any\"|\"none\"|\"solid\"|\"gradient\"|\"pattern\"|\"dashed\", strokeMin?: pt, strokeMax?: pt, strokeCap?: \"any\"|\"butt\"|\"round\"|\"square\", strokeJoin?: \"any\"|\"miter\"|\"round\"|\"bevel\", opacityMin?: 0..100, opacityMax?: 0..100, blendMode?: string, objectType?: \"any\"|\"path\"|\"openPath\"|\"closedPath\"|\"strayPoint\"|\"compound\"|\"group\"|\"clippingMask\"|\"text\"|\"image\"|\"symbol\"|\"blend\"|\"envelope\", minPoints?: n, maxPoints?: n, fontFamily?: string, fontStyle?: string, fontSizeMin?: pt, fontSizeMax?: pt, graphicStyle?: string, overprint?: \"any\"|\"fill\"|\"stroke\"|\"either\"|\"none\", blendSteps?: n, symbol?: string, image?: string, name?: string, note?: string, caseSensitive?: false, wholeWord?: false, replaceFillColor?: color|\"none\"|{swatch, tint?: 0..100} (a direct RGB color is stored as CMYK in a CMYK document. A swatch keeps its color and link. Tint applies only to global and spot swatches), replaceStrokeColor?: as replaceFillColor, replaceColor?: as replaceFillColor, colorTarget?: \"both\"|\"fill\"|\"stroke\" (default \"both\"), replaceStrokeWidth?: pt (>= 0), replaceStrokeCap?: \"butt\"|\"round\"|\"square\", replaceStrokeJoin?: \"miter\"|\"round\"|\"bevel\", replaceOpacity?: 0..100, replaceBlendMode?: string, replaceFontFamily?: string, replaceFontStyle?: string, replaceFontSize?: pt (> 0), replaceBlendSteps?: n (>= 1), simplifyTolerance?: pt (> 0), rotateDeg?: number, scaleX?: percent (> 0), scaleY?: percent (> 0), replaceName?: string, replaceNote?: string, remove?: \"none\"|\"objects\"|\"invisible\"|\"fill\"|\"stroke\"|\"effects\"|\"overprint\" (default \"none\")}",
             has_doc,
             replace
         ),
@@ -488,6 +488,7 @@ fn parse_paint_filter(s: &Session, p: &Value, key: &str, cmd: &str) -> Result<Op
     if v.get("swatch").is_some() {
         return parse_swatch_filter(s, v, key, cmd).map(Some);
     }
+    super::paint::check_tint(v, cmd)?;
     let c = color_value(v).ok_or_else(|| bad(cmd, format!("`{key}`: not a colour: {v}")))?;
     Ok(Some(PaintFilter::Color(c)))
 }
@@ -1549,6 +1550,7 @@ mod tests {
         let tints =
             |s: &mut Session, on: bool, color| s.execute("art.find", &json!({"fillColor": color, "includeTints": on})).unwrap()["ids"].clone();
         assert_eq!(tints(&mut s, true, json!({"swatch": "Ink"})), json!([warm, ink]));
+        assert_eq!(tints(&mut s, true, json!({"swatch": "Ink", "tint": 50})), json!([warm, ink]));
         assert_eq!(tints(&mut s, false, json!({"swatch": "Ink"})), json!([ink]));
         assert_eq!(tints(&mut s, false, json!({"swatch": "Ink", "tint": 50})), json!([warm]));
 
@@ -1564,18 +1566,29 @@ mod tests {
         s.execute("art.replace", &json!({"fillColor": {"swatch": "Near"}, "replaceFillColor": {"swatch": "Ink"}})).unwrap();
         assert!(matches!(fill(&s, near), super::Paint::Solid { swatch: Some(name), .. } if name == "Ink"));
 
-        s.execute("art.replace", &json!({"fillColor": {"swatch": "Warm"}, "replaceColor": "#336699", "colorTarget": "fill"})).unwrap();
+        let rgb = "#336699";
+        s.execute("swatch.new", &json!({"name": "RGB Process", "color": rgb, "keepModel": true})).unwrap();
+        let replaced = s.execute("art.replace", &json!({"fillColor": {"swatch": "Warm"}, "replaceFillColor": {"swatch": "RGB Process"}})).unwrap();
+        assert_eq!(replaced["changed"], json!(2));
+        assert_eq!(fill(&s, warm), super::Paint::solid(super::Color::rgb8(0x33, 0x66, 0x99)));
+
+        s.execute("art.replace", &json!({"fillColor": {"swatch": "RGB Process"}, "replaceColor": rgb, "colorTarget": "fill"})).unwrap();
         assert!(matches!(fill(&s, warm), super::Paint::Solid { color: super::Color::Cmyk { .. }, swatch: None, .. }));
     }
 
     #[test]
-    fn a_swatch_param_that_names_no_color_is_an_error() {
+    fn invalid_swatch_and_tint_params_are_errors() {
         let (mut s, _) = swatch_art();
+        let ramp = json!({"kind": "linear", "stops": [{"offset": 0, "color": "#000"}, {"offset": 1, "color": "#fff"}]});
+        s.execute("swatch.new", &json!({"name": "Ramp", "gradient": ramp})).unwrap();
         for (color, says) in [
             (json!({"swatch": "Missing"}), "no swatch"),
             (json!({"swatch": 5}), "must be a string"),
+            (json!({"swatch": "Ink", "tint": "half"}), "`tint` must be a finite number"),
             (json!({"swatch": "Ink", "tint": 101}), "from 0 to 100"),
             (json!({"swatch": "Warm", "tint": 50}), "process"),
+            (json!({"swatch": "Ramp"}), "isn't a colour swatch"),
+            (json!({"c": 0, "m": 40, "y": 80, "k": 0, "tint": 50}), "`tint` goes with a global or spot `swatch`"),
             (json!({"swatch": "Ink", "shade": 5}), "shade"),
         ] {
             for (cmd, key) in [("art.find", "anyColor"), ("art.replace", "replaceColor")] {

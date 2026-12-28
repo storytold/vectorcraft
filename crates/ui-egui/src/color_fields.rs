@@ -3,9 +3,8 @@
 //! that field ([`take_swatch`]) instead of painting the selection, and the field's eyedropper samples the canvas or,
 //! when its press is let go outside the window, the screen.
 //!
-//! A field stops being active when it is no longer shown, another document becomes active, Escape is pressed, or the
-//! person presses anything but the field, the strip and the Swatches panel. Picking a color changes no document, so it
-//! records no undo step.
+//! A field stops being active when it is no longer shown, another document becomes active, or a press lands outside
+//! its active areas. Escape turns off an armed eyedropper first, then ends the field. Picking a color records no undo step.
 
 use craft::color_ui::ui::ScreenPickGesture;
 use craft::theme::Srgba;
@@ -54,6 +53,7 @@ impl ColorPick {
         ColorPick { paint: Paint::None, swatch: None }
     }
 
+    /// A solid color in its own model.
     pub(crate) fn color(color: Color) -> Self {
         ColorPick { paint: Paint::solid(color), swatch: None }
     }
@@ -65,12 +65,13 @@ impl ColorPick {
     }
 
     /// The solid `paint` of an object in `doc`, the document `uid`, with its link to a swatch.
-    fn of_paint(uid: u64, doc: &Document, paint: &Paint) -> Option<Self> {
+    pub(crate) fn of_paint(uid: u64, doc: &Document, paint: &Paint) -> Option<Self> {
         let Paint::Solid { color, swatch, tint } = paint else { return None };
         let linked = swatch.as_ref().and_then(|name| Self::swatch(uid, doc, name, (*tint < 1.0).then_some(*tint)));
         Some(linked.unwrap_or_else(|| Self::color(*color)))
     }
 
+    /// The paint represented by this pick.
     pub(crate) fn paint(&self) -> &Paint {
         &self.paint
     }
@@ -169,8 +170,11 @@ struct Active {
 /// What an [`Area`] shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AreaOf {
+    /// A color field and its controls.
     Field(ColorField),
+    /// The Swatch Strip.
     SwatchStrip,
+    /// The dockable Swatches panel.
     Swatches,
     /// A document's canvas, where a press leaves the field active while its eyedropper is on.
     Canvas(egui::Id),
@@ -364,7 +368,7 @@ fn sampled_color(shown: Srgba) -> ColorPick {
     ColorPick::color(crate::screen_color::sampled(&cms::active(), [shown.r, shown.g, shown.b]))
 }
 
-/// The solid fill or stroke that the art has at `at`, when it shows as `shown`.
+/// The fill or stroke Find compares, when it accounts for the color shown at `at`.
 fn art_color(app: &VectorcraftApp, at: Point, shown: Srgba) -> Option<ColorPick> {
     let st = app.session.active()?;
     let options = HitOptions { scope: st.isolation, tol: 0.0, ..Default::default() };
@@ -379,11 +383,14 @@ fn art_color(app: &VectorcraftApp, at: Point, shown: Srgba) -> Option<ColorPick>
     let paint = match (hit.kind, &leaf.kind) {
         (HitKind::Fill | HitKind::Stroke | HitKind::Bounds, NodeKind::Text(text)) => {
             let (first, rest) = text.runs.split_first()?;
-            let (fill, stroke) = (&first.style.fill, &first.style.stroke);
-            if rest.iter().any(|run| &run.style.fill != fill || &run.style.stroke != stroke) {
+            fn drawn_stroke(run: &vectorcraft_doc::TextRun) -> Option<&Paint> {
+                run.style.has_stroke().then_some(&run.style.stroke)
+            }
+            let (fill, stroke) = (&first.style.fill, drawn_stroke(first));
+            if rest.iter().any(|run| &run.style.fill != fill || drawn_stroke(run) != stroke) {
                 return None;
             }
-            matching_paint([fill, stroke], shows)
+            matching_paint(std::iter::once(fill).chain(stroke), shows)
         }
         (HitKind::Fill | HitKind::Stroke, _) => {
             let fill = matches!(hit.kind, HitKind::Fill);
@@ -394,7 +401,8 @@ fn art_color(app: &VectorcraftApp, at: Point, shown: Srgba) -> Option<ColorPick>
                     && item.blend() == BlendMode::Normal
                     && !matches!(item, AppearanceItem::Stroke(stroke) if stroke.width <= 0.0)
             });
-            matching_paint(paints.map(AppearanceItem::paint), shows)
+            let compared = if fill { leaf.appearance.fill().map(|layer| &layer.paint) } else { leaf.appearance.stroke().map(|layer| &layer.paint) };
+            matching_paint(paints.map(AppearanceItem::paint), shows).filter(|paint| Some(*paint) == compared)
         }
         _ => return None,
     }?;

@@ -653,13 +653,10 @@ fn load_from_selection(app: &mut VectorcraftApp) {
     let Some(st) = app.session.active() else { return };
     let Some(first_id) = st.selection.objects.first().copied() else { return };
     let Some(node) = st.doc.node(first_id) else { return };
-    let (fill, stroke, width) = match &node.kind {
-        NodeKind::Text(t) => t
-            .runs
-            .first()
-            .map(|r| (r.style.fill.clone(), r.style.stroke.clone(), r.style.stroke_width))
-            .unwrap_or_else(|| (vectorcraft_doc::CharStyle::default().fill, vectorcraft_color::Paint::None, 0.0)),
-        _ => (node.appearance.fill_paint(), node.appearance.stroke_paint(), node.appearance.stroke_width()),
+    let (fill, stroke) = crate::color_fields::paints(node);
+    let width = match &node.kind {
+        NodeKind::Text(t) => t.runs.first().map_or(0.0, |r| r.style.stroke_width),
+        _ => node.appearance.stroke_width(),
     };
     let panel = &mut app.ui.find_replace_art_panel;
     panel.conditions.clear();
@@ -683,14 +680,15 @@ fn load_from_selection(app: &mut VectorcraftApp) {
     }
 
     let allowed = ConditionKind::allowed_for(panel.object_type);
+    let pick = |paint| ColorPick::of_paint(st.uid, &st.doc, paint);
     if allowed.contains(&ConditionKind::Color)
-        && let Some((color, is_fill)) = fill.color().map(|c| (c, true)).or_else(|| stroke.color().map(|c| (c, false)))
+        && let Some((pick, is_fill)) = pick(&fill).map(|pick| (pick, true)).or_else(|| pick(&stroke).map(|pick| (pick, false)))
     {
         panel.push_condition(ConditionKind::Color);
         if let Some(row) = panel.conditions.last_mut() {
             row.match_fills = is_fill;
             row.match_strokes = !is_fill;
-            row.set_pick(false, ColorPick::color(color));
+            row.set_pick(false, pick);
         }
     }
     if allowed.contains(&ConditionKind::StrokeWidth) && !stroke.is_none() {
@@ -712,6 +710,7 @@ fn load_from_selection(app: &mut VectorcraftApp) {
     }
     panel.prune_conditions();
     panel.status = None;
+    crate::color_fields::deactivate(app);
 }
 
 /// Shows `pick` in the Find color of the condition `row`, or with `replace` in its Replace color. The panel's notice says

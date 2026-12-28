@@ -1,1 +1,12 @@
-The Find and Replace colors of the Find & Replace Art panel take colors from the Swatch Strip and the Swatches panel. A click on a color's chip or in its text field makes it the active field, and a click on a swatch then sets that color and leaves the art as it is. A second click on the chip opens the Color Picker. The field stops being active at Escape, at a click on the canvas or on another control, and when another document becomes active. Each color has an eyedropper that takes the color of the art, or of the screen when its press is let go outside the window, and a button between the two exchanges them. A picked CMYK color finds art by its ink values, and a global or spot swatch finds the art linked to it. `art.find` and `art.replace` take a swatch as `{swatch, tint?}` for this, and store an RGB replacement color as CMYK in a CMYK document.
+Click a Find or Replace color chip or its text field to make that field active. The Swatch Strip and the dockable
+Swatches panel can then set the field from a solid color swatch or None without painting the art. Choosing a gradient
+or pattern swatch leaves the field as it is and shows a status message. A second click on the chip opens the Color
+Picker. The eyedropper samples the canvas, or the screen when released outside the window. The first Escape turns off
+an armed eyedropper, and the next Escape ends the active field. Clicking outside the active field and its picking
+areas or switching documents also ends the field. The swap button exchanges the Find and Replace colors.
+
+A picked CMYK color finds art by its ink values. A global or spot swatch finds the art linked to it. From Selection
+preserves a selected paint's swatch link and tint. `art.find` and `art.replace` accept `{swatch, tint?}`, with tint
+available only for global and spot swatches. With `includeTints` on, a linked swatch matches every tint. In a CMYK
+document, `art.replace` converts a directly specified RGB replacement color to CMYK and keeps a named swatch's color
+model.

@@ -1,6 +1,9 @@
 use std::sync::Arc;
 
+use craft::behavior::PointerButton;
+use craft::keymap::Mods;
 use craft::ui::contract::Role;
+use craft::ui::runtime::windows::{Released, WindowHost};
 use egui::{UiBuilder, pos2, vec2};
 use vectorcraft_doc::{CharStyle, FillLayer, NodeId, StrokeLayer, TextRun};
 use vectorcraft_engine::Session;
@@ -48,6 +51,7 @@ fn window(app: VectorcraftApp) -> Panel {
         for (rect, show) in parts {
             ui.scope_builder(UiBuilder::new().max_rect(rect).id_salt(rect.top() as u32), |ui| show(app, ui));
         }
+        crate::testing::picks::dialogs(app, ui);
     });
     panel.room(vec2(300.0, 2500.0));
     (0..2).for_each(|_| panel.frame());
@@ -102,10 +106,69 @@ fn swatches_go_to_the_active_field_and_not_to_the_art() {
     click_swatch(&mut panel, SWATCHES, "Warm");
     assert_eq!(texts(&panel).1, "cmyk 0 40 80 0");
     click_swatch(&mut panel, SWATCHES, "Ramp");
-    assert_eq!(texts(&panel).1, "cmyk 0 40 80 0", "a gradient is no color");
+    assert_eq!(texts(&panel).1, "cmyk 0 40 80 0");
+    assert_eq!(panel.app().ui.status, "The color field takes a solid color swatch");
     click_swatch(&mut panel, STRIP, "None");
     assert_eq!(params(&panel)["replaceColor"], json!("none"));
     assert_eq!(art(&panel), before);
+}
+
+#[test]
+fn the_active_chip_opens_a_color_picker_that_sets_the_field() {
+    use crate::dialogs::color_picker;
+
+    let mut app = app();
+    app.run("file.documentColorMode", json!({"mode": "rgb"})).unwrap();
+    let mut panel = window(app);
+    let before = art(&panel);
+    panel.click("Pick Find Color");
+    assert_eq!(active(&panel.app()), Some(FIND));
+    assert_eq!(color_picker::open_picker(&panel.app()), None);
+
+    panel.click("Pick Find Color");
+    let id = color_picker::open_picker(&panel.app()).expect("the second click opens the Color Picker");
+    let dialogs = panel.app().dialogs().unwrap();
+    let hex = "#2050a0";
+    dialogs.with(|host| host.set_json_field(panel.ctx(), id, "color", json!(hex))).unwrap();
+    panel.frame();
+    assert_eq!(art(&panel), before);
+    assert!(dialogs.with(|host| host.confirm_by_id(panel.ctx(), id)));
+    panel.frame();
+    assert_eq!(texts(&panel).0, hex);
+    assert_eq!(art(&panel), before);
+}
+
+#[test]
+fn a_recent_color_goes_to_the_active_field_from_docked_swatches() {
+    let mut app = app();
+    let color = Color::cmyk(0.2, 0.4, 0.6, 0.0);
+    app.session.recent_colors = [color].into_iter().collect();
+    app.ui.swatches_show_recent_colors = true;
+    let mut panel = window(app);
+    let before = art(&panel);
+    panel.click("Pick Find Color");
+    click_swatch(&mut panel, SWATCHES, &crate::panels::libraries::own_value(&color));
+    assert_eq!(params(&panel)["anyColor"], color_json(&color));
+    assert_eq!(art(&panel), before);
+}
+
+#[test]
+fn a_recent_color_in_the_fill_popover_paints_with_a_field_active() {
+    let mut app = app();
+    let color = Color::cmyk(0.2, 0.4, 0.6, 0.0);
+    app.session.recent_colors = [color].into_iter().collect();
+    crate::panels::popup_view::with(&mut app, |app| app.ui.swatches_show_recent_colors = true);
+    let mut panel = Panel::new(app, crate::panels::properties::show);
+    let before = art(&panel);
+    panel.click("Fill");
+    panel.frame();
+    assert!(panel.shows_role("Fill", Role::DIALOG));
+
+    activate(&mut panel.app(), FIND);
+    panel.click_role(&crate::panels::libraries::own_value(&color), Role::LIST_BOX_OPTION);
+    assert_eq!(active(&panel.app()), Some(FIND));
+    assert_eq!(texts(&panel), Default::default());
+    assert_eq!(art(&panel), (Paint::solid(color), before.1, before.2 + 1));
 }
 
 /// Without an active field the strip paints: a click the fill and an Alt-click the stroke.
@@ -186,16 +249,41 @@ fn a_pick_follows_its_swatch() {
     assert_eq!(params(&panel)["anyColor"], json!("#00ff00"));
 }
 
-/// Clear starts over with a new condition, whose colors are not active.
 #[test]
-fn clear_leaves_no_field_active() {
+fn replacing_conditions_ends_the_active_field() {
+    for action in ["Clear", "From Selection"] {
+        let mut panel = window(app());
+        panel.click("Pick Find Color");
+        panel.focus(action);
+        assert_eq!(active(&panel.app()), Some(FIND));
+        panel.frame_with(vec![Event::Key { key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }]);
+        assert_eq!(active(&panel.app()), None, "{action}");
+    }
+}
+
+#[test]
+fn from_selection_keeps_a_swatch_link_and_tint() {
     let mut panel = window(app());
-    panel.click("Pick Find Color");
-    panel.focus("Clear");
-    assert_eq!(active(&panel.app()), Some(FIND));
-    panel.key(Key::Enter, Modifiers::NONE);
-    panel.frame();
-    assert_eq!(active(&panel.app()), None);
+    let (plain, linked, color) = {
+        let mut app = panel.app();
+        let ids = app.session.doc().unwrap().doc.selectable_art();
+        let [plain, linked] = ids.as_slice() else { panic!("expected two rectangles") };
+        let (plain, linked) = (plain.0, linked.0);
+        app.run("paint.setFill", json!({"ids": [linked], "swatch": "Ink", "tint": 50})).unwrap();
+        let color = paints(app.session.doc().unwrap().doc.node(NodeId(linked)).unwrap()).0.color().unwrap();
+        let direct = color_json(&color);
+        app.run("paint.setFill", json!({"ids": [plain], "color": direct, "keepModel": true})).unwrap();
+        assert_eq!(paints(app.session.doc().unwrap().doc.node(NodeId(plain)).unwrap()).0, Paint::solid(color));
+        (plain, linked, direct)
+    };
+    for (selected, filter, found) in [(linked, json!({"swatch": "Ink", "tint": 50}), json!([linked])), (plain, color, json!([plain, linked]))] {
+        panel.app().run("select.set", json!({"ids": [selected]})).unwrap();
+        panel.click("From Selection");
+        let mut app = panel.app();
+        let query = app.ui.find_replace_art_panel.filter_params(0);
+        assert_eq!(query["fillColor"], filter);
+        assert_eq!(app.run("art.find", query).unwrap()["ids"], found);
+    }
 }
 
 /// Find and Replace stand beside each other at the width of a docked panel and one under the other in a narrow one. Each
@@ -246,7 +334,7 @@ fn a_pick_stays_detached_when_a_swatch_name_is_reused_offscreen() {
 }
 
 #[test]
-fn the_sample_uses_the_unique_matching_visible_appearance_paint() {
+fn the_sample_uses_the_matching_appearance_paint_that_find_compares() {
     let mut app = app();
     let st = app.session.doc().unwrap();
     let id = st.selection.objects[0];
@@ -262,8 +350,9 @@ fn the_sample_uses_the_unique_matching_visible_appearance_paint() {
     let blended = AppearanceItem::Fill(FillLayer { blend: BlendMode::Multiply, ..FillLayer::new(ink.clone()) });
     let at = Point::new(130.0, 130.0);
     for (items, expected) in [
-        (vec![visible.clone(), hidden], Some("Ink")),
-        (vec![visible.clone(), different], Some("Ink")),
+        (vec![hidden.clone(), visible.clone()], Some("Ink")),
+        (vec![visible.clone(), hidden], None),
+        (vec![visible.clone(), different], None),
         (vec![visible.clone(), visible.clone()], Some("Ink")),
         (vec![visible, ambiguous], None),
         (vec![faded], None),
@@ -273,12 +362,15 @@ fn the_sample_uses_the_unique_matching_visible_appearance_paint() {
         assert_eq!(art_color(&app, at, shown).map(|pick| pick.text()).as_deref(), expected);
     }
 
-    let visible = StrokeLayer::new(ink, 12.0);
-    let hidden = StrokeLayer { visible: false, ..StrokeLayer::new(plain.clone(), 12.0) };
+    let visible = AppearanceItem::Stroke(StrokeLayer::new(ink, 12.0));
+    let hidden = AppearanceItem::Stroke(StrokeLayer { visible: false, ..StrokeLayer::new(plain.clone(), 12.0) });
     let at = Point::new(102.0, 130.0);
-    for (other, expected) in [(hidden, Some("Ink")), (StrokeLayer::new(plain, 12.0), None)] {
-        Arc::make_mut(&mut app.session.doc_mut().unwrap().doc).node_mut(id).unwrap().appearance.items =
-            vec![AppearanceItem::Stroke(visible.clone()), AppearanceItem::Stroke(other)];
+    for (items, expected) in [
+        (vec![hidden.clone(), visible.clone()], Some("Ink")),
+        (vec![visible.clone(), hidden], None),
+        (vec![visible, AppearanceItem::Stroke(StrokeLayer::new(plain, 12.0))], None),
+    ] {
+        Arc::make_mut(&mut app.session.doc_mut().unwrap().doc).node_mut(id).unwrap().appearance.items = items;
         assert_eq!(art_color(&app, at, shown).map(|pick| pick.text()).as_deref(), expected);
     }
 }
@@ -295,24 +387,28 @@ fn uniform_text_can_give_either_paint_when_the_sample_distinguishes_them() {
     let at = Point::new(20.0, 180.0);
     let sample = |app: &VectorcraftApp, color| art_color(app, at, srgba(&color)).map(|pick| pick.paint().clone());
 
-    let set_runs = |app: &mut VectorcraftApp, fill: &Paint, stroke: &Paint, second_fill: &Paint| {
+    let set_runs = |app: &mut VectorcraftApp, fill: &Paint, stroke: &Paint, second_fill: &Paint, width| {
         let node = Arc::make_mut(&mut app.session.doc_mut().unwrap().doc).node_mut(id).unwrap();
         let NodeKind::Text(text) = &mut node.kind else { panic!("expected text") };
         let mut style = text.runs[0].style.clone();
         style.fill = fill.clone();
         style.stroke = stroke.clone();
-        style.stroke_width = 2.0;
+        style.stroke_width = width;
         text.runs = vec![TextRun::new("HH", style.clone()), TextRun::new("HH", CharStyle { fill: second_fill.clone(), ..style })];
     };
-    set_runs(&mut app, &black, &ink, &black);
+    set_runs(&mut app, &black, &ink, &black, 2.0);
     assert_eq!(sample(&app, ink_color), Some(ink.clone()));
     assert_eq!(sample(&app, Color::BLACK), Some(black.clone()));
 
-    set_runs(&mut app, &plain_ink, &ink, &plain_ink);
+    set_runs(&mut app, &plain_ink, &ink, &plain_ink, 2.0);
     assert_eq!(sample(&app, ink_color), None);
-    set_runs(&mut app, &ink, &ink, &ink);
+    set_runs(&mut app, &plain_ink, &ink, &plain_ink, 0.0);
+    assert_eq!(sample(&app, ink_color), Some(plain_ink.clone()));
+    set_runs(&mut app, &black, &ink, &black, 0.0);
+    assert_eq!(sample(&app, ink_color), None);
+    set_runs(&mut app, &ink, &ink, &ink, 2.0);
     assert_eq!(sample(&app, ink_color), Some(ink.clone()));
-    set_runs(&mut app, &black, &ink, &plain_ink);
+    set_runs(&mut app, &black, &ink, &plain_ink, 2.0);
     assert_eq!(sample(&app, ink_color), None);
 }
 
@@ -346,6 +442,8 @@ fn the_eyedropper_takes_the_color_of_the_art() {
         let app = panel.app();
         assert_eq!((sampling(&app), active(&app)), (false, Some(FIND)));
     }
+    panel.key(Key::Escape, Modifiers::NONE);
+    assert_eq!(active(&panel.app()), None);
 
     panel.click("Take the Find color from the art");
     panel.frame();
@@ -357,4 +455,30 @@ fn the_eyedropper_takes_the_color_of_the_art() {
         assert_eq!((sampling(&app), active(&app)), (false, Some(FIND)));
     }
     assert_eq!(art(&panel), before);
+}
+
+#[test]
+fn an_injected_eyedropper_release_outside_the_window_starts_no_capture() {
+    let mut panel = window(app());
+    panel.click("Take the Find color from the art");
+    assert!(sampling(&panel.app()));
+    let at = panel.app().canvas_view().unwrap().to_screen(Point::new(130.0, 130.0));
+    let host = WindowHost::of(panel.ctx());
+    let button = PointerButton::Primary;
+    let outside = pos2(-20.0, at.y);
+    assert!(crate::screen_color::outside_window(panel.ctx(), outside));
+    host.inject_click(ViewportId::ROOT, at, button, 1, Mods::NONE, true);
+    host.inject_release(ViewportId::ROOT, Some(outside), Released::Button(button));
+    for _ in 0..12 {
+        if host.injected_idle() {
+            break;
+        }
+        panel.frame();
+    }
+    assert!(host.injected_idle());
+    let app = panel.app();
+    assert!(!sampling(&app));
+    assert!(!app.screen_pick.busy());
+    assert_eq!(app.ui.color_fields.screen, None);
+    assert_eq!(app.ui.status, "only the person at the computer can sample the screen");
 }
