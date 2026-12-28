@@ -3820,6 +3820,109 @@ fn object_isolate_without_id_uses_the_selection() {
     assert_eq!(s.doc().unwrap().isolation, Some(a));
 }
 
+/// With the default-off `isolateActiveLayerWhenNothingSelected` preference on, `object.isolate`
+/// with no id and no selection isolates the active layer, but only with more than one layer.
+#[test]
+fn object_isolate_without_id_isolates_the_active_layer_only_when_the_preference_is_on() {
+    let two_layers = |s: &mut Session| {
+        let first = s.doc().unwrap().doc.layers[0].id;
+        let _second = id_of(&s.execute("layer.new", &json!({})).unwrap());
+        s.execute("layer.setCurrent", &json!({"id": first.0})).unwrap();
+        s.execute("select.none", &json!({})).unwrap();
+        first
+    };
+
+    // Off by default: nothing selected still fails, even with two layers.
+    let mut s = session();
+    assert!(!s.prefs.isolate_active_layer_when_nothing_selected);
+    assert_eq!(s.execute("prefs.get", &json!({"key": "isolateActiveLayerWhenNothingSelected"})).unwrap(), json!(false));
+    let _first = two_layers(&mut s);
+    assert!(s.execute("object.isolate", &json!({})).is_err());
+    assert_eq!(s.doc().unwrap().isolation, None);
+
+    // On, with two layers: the active layer is isolated.
+    let mut s = session();
+    s.execute("prefs.set", &json!({"key": "isolateActiveLayerWhenNothingSelected", "value": true})).unwrap();
+    assert!(s.prefs.isolate_active_layer_when_nothing_selected);
+    let first = two_layers(&mut s);
+    assert_eq!(s.doc().unwrap().current_layer(), Some(first));
+    s.execute("object.isolate", &json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().isolation, Some(first));
+
+    // On, with a single layer: nothing to isolate against, so it still fails.
+    let mut s = session();
+    s.prefs.isolate_active_layer_when_nothing_selected = true;
+    s.execute("select.none", &json!({})).unwrap();
+    assert!(s.execute("object.isolate", &json!({})).is_err());
+    assert_eq!(s.doc().unwrap().isolation, None);
+
+    // On, but a selection exists: the selected object wins over the active layer.
+    let mut s = session();
+    s.prefs.isolate_active_layer_when_nothing_selected = true;
+    let _first = two_layers(&mut s);
+    let a = rect(&mut s, 0.0, 0.0, 50.0, 50.0);
+    sel(&mut s, &[a]);
+    s.execute("object.isolate", &json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().isolation, Some(a));
+
+    // On, but already in isolation mode: the active layer is not isolated, isolation stays put.
+    let mut s = session();
+    s.prefs.isolate_active_layer_when_nothing_selected = true;
+    let _first = two_layers(&mut s);
+    let a = rect(&mut s, 0.0, 0.0, 50.0, 50.0);
+    let b = rect(&mut s, 100.0, 0.0, 50.0, 50.0);
+    sel(&mut s, &[a, b]);
+    let g = id_of(&s.execute("object.group", &json!({})).unwrap());
+    s.execute("object.isolate", &json!({"id": g.0})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    assert!(s.execute("object.isolate", &json!({})).is_err());
+    assert_eq!(s.doc().unwrap().isolation, Some(g));
+
+    // On, but the active layer is hidden: isolating it is refused as for an explicit id.
+    let mut s = session();
+    s.prefs.isolate_active_layer_when_nothing_selected = true;
+    let first = two_layers(&mut s);
+    s.execute("layer.setProps", &json!({"ids": [first.0], "visible": false})).unwrap();
+    assert!(s.execute("object.isolate", &json!({})).is_err());
+    assert_eq!(s.doc().unwrap().isolation, None);
+}
+
+/// Entering isolation mode on a layer queues a toast naming it; isolating anything else, or the
+/// same layer again, queues none.
+#[test]
+fn isolating_a_layer_toasts_its_name() {
+    use vectorcraft_engine::cmd::toast::{Level, Toast};
+
+    // An explicitly isolated layer.
+    let mut s = session();
+    let layer = s.doc().unwrap().doc.layers[0].id;
+    s.execute("object.isolate", &json!({"id": layer.0})).unwrap();
+    assert_eq!(s.take_toasts(), vec![Toast::new("Layer [Layer 1] entered isolation mode.", Level::Info)]);
+    // The layer that is already isolated is not entered again.
+    s.execute("object.isolate", &json!({"id": layer.0})).unwrap();
+    assert_eq!(s.take_toasts(), vec![]);
+
+    // A group is not a layer: no toast.
+    let mut s = session();
+    let a = rect(&mut s, 0.0, 0.0, 50.0, 50.0);
+    let b = rect(&mut s, 100.0, 0.0, 50.0, 50.0);
+    sel(&mut s, &[a, b]);
+    let g = id_of(&s.execute("object.group", &json!({})).unwrap());
+    s.execute("object.isolate", &json!({"id": g.0})).unwrap();
+    assert_eq!(s.take_toasts(), vec![]);
+
+    // The active layer isolated by the nothing-selected preference toasts too.
+    let mut s = session();
+    s.prefs.isolate_active_layer_when_nothing_selected = true;
+    let first = s.doc().unwrap().doc.layers[0].id;
+    let _second = id_of(&s.execute("layer.new", &json!({})).unwrap());
+    s.execute("layer.setCurrent", &json!({"id": first.0})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    let _ = s.take_toasts();
+    s.execute("object.isolate", &json!({})).unwrap();
+    assert_eq!(s.take_toasts(), vec![Toast::new("Layer [Layer 1] entered isolation mode.", Level::Info)]);
+}
+
 /// In isolation mode Select › Same and Select › Object select only objects in the isolated group.
 #[test]
 fn select_menu_commands_stay_inside_the_isolated_group() {

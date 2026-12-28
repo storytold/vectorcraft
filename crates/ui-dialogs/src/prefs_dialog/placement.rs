@@ -64,6 +64,7 @@ pub const PREF_PLACEMENT: &[Page] = &[
                     "transformAgainFollowsHistory",
                     "doubleClickToIsolate",
                     "showClippedArtInIsolation",
+                    "isolateActiveLayerWhenNothingSelected",
                     "ungroupKeepsClippingMasks",
                     "openEyedropperOptions",
                     "openPathfinderOptions",
@@ -345,6 +346,7 @@ pub const PREF_PLACEMENT: &[Page] = &[
 /// Other words people search for a setting by, in English.
 const SYNONYMS: &[(&str, &str)] = &[
     ("doubleClickToIsolate", "double click"),
+    ("isolateActiveLayerWhenNothingSelected", "isolation isolate active layer selection"),
     ("linuxDisplayServer", "Wayland X11 XWayland"),
     ("explorerAppIcon", "thumbnail preview Windows"),
     ("historyStates", "undo redo memory"),
