@@ -2001,8 +2001,10 @@ fn delete_empty_artboards_keeps_a_board_reached_only_by_a_paths_brush() {
     ] {
         let mut s = row_of_artboards(1);
         s.execute("artboard.new", &json!({"x": 200, "y": 0, "width": 200, "height": 150})).unwrap();
-        let member = box_at(&mut s, 206.0, 6.0);
-        let clip = box_at(&mut s, 204.0, 12.0);
+        // The box of type leaves 5 pt round its 1 pt frame for the points of mitered corners, and the
+        // brush reaches 10 pt: 7 pt from the first board only the brush gets there.
+        let member = box_at(&mut s, 209.0, 6.0);
+        let clip = box_at(&mut s, 207.0, 12.0);
         let clip = if text {
             let made = s.execute("text.createInPath", &json!({"path": clip.0, "mode": "area", "text": "I", "size": 8})).unwrap();
             NodeId(made["id"].as_u64().unwrap())
