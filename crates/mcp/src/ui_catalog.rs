@@ -194,7 +194,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "file.exportForScreens",
         "Export for Screens…",
         "Cmd+Alt+E",
-        "{} opens the dialog (on the document's last settings; while the Artboard tool is in use, with the artboards it has selected chosen); with params = document.exportForScreens (name?: filename pattern, blank restores the default item names and omitted uses any preset pattern; no folder on the web: downloads the files or the zip; openLocation: shows the first file in the file manager; a folder on the desktop with Background Export on and no action recording: the files are written in the background → {background: true, status}; when a file to write is there, it asks before it writes → {pending: \"replaceFiles\"})",
+        "{} opens the dialog (on the document's last settings; while the Artboard tool is in use, with the artboards it has selected chosen); with params = document.exportForScreens (name?: filename pattern, blank restores the default item names and omitted uses any preset pattern; no folder on the web: downloads the files or the zip; openLocation: shows the first file in the file manager, except for a control or MCP request; a folder on the desktop with Background Export on and no action recording: the files are written in the background → {background: true, status}; when a file to write is there, it asks before it writes → {pending: \"replaceFiles\"})",
     ),
     ("file.documentSetup", "Document Setup…", "Cmd+Alt+P", "{}"),
     ("file.newDialog", "New…", "Cmd+N", "{} opens the New Document dialog"),
@@ -2279,7 +2279,12 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
     ("file.openRecent28", "Open Recent File 28", "", "{}"),
     ("file.openRecent29", "Open Recent File 29", "", "{}"),
     ("file.openRecent30", "Open Recent File 30", "", "{}"),
-    ("file.reveal", "Show in Folder", "", "{} show the document's file in the system file manager (desktop) → {path}"),
+    (
+        "file.reveal",
+        "Show in Folder",
+        "",
+        "{} show the document's file in the system file manager (desktop; not over the control channel or MCP) → {path}",
+    ),
     (
         "file.cancelExport",
         "Cancel Export",
@@ -2338,7 +2343,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "links.reveal",
         "Show in Folder",
         "",
-        "{id?} show the file of linked image `id` (default: the selected linked image) in the system's file manager → {path} (where the file was found)",
+        "{id?} show the file of linked image or placed document `id` (default: the selected linked image or placed document) in the system's file manager (not over the control channel or MCP) → {path} (where the file was found)",
     ),
     (
         "links.copyInfo",

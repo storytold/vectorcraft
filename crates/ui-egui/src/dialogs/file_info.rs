@@ -545,7 +545,7 @@ fn has_templates_folder(app: &VectorcraftApp) -> bool {
 fn show_folder(app: &mut VectorcraftApp) -> Result<(), String> {
     let r = app.session.execute("file.info.templates", &json!({ "create": true })).map_err(|e| e.to_string())?;
     let folder = r["folder"].as_str().ok_or("no metadata templates folder here")?.to_string();
-    crate::io::open_in_app(app, &folder)
+    crate::io::open_in_app(app, "Templates Folder", &folder)
 }
 
 /// The templates `file.info.templates` lists as `(label, file)`, and the folder they are in.

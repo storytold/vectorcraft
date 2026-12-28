@@ -22643,8 +22643,8 @@ The UI commands `links.editOriginal` and
 `links.reveal` open the linked file in its app or show it in its folder (desktop). Both use the file where the
 Links panel found it, for example by name in the document's folder, and return its place as `path`; a stored path that
 is not followed is never opened. Edit Original is unavailable for missing links.
-Relink the file to make the action available. Edit Original runs only from the app's window,
-except for a placed document, which opens in a tab. With the preference `editOriginalSystemDefaults` (Preferences ›
+Relink the file to make the action available. Both run only from the app's window, except Edit Original of
+a placed document, which opens in a tab. The same goes for `file.reveal`, which shows the document's own file in its folder. With the preference `editOriginalSystemDefaults` (Preferences ›
 File Handling › Use System Defaults for Edit Original, on by default) off, Edit Original opens a raster image in the app
 that made it, PhotoCraft, where it is installed, and anything else in the system's default app (#5236).
 The UI command `links.copyInfo {ids?}` (the panel menu's Copy Info) copies the file names of images and placed
@@ -24235,7 +24235,8 @@ format row of the document's export settings, the ones Export for Screens rememb
 those shared settings (not an undo step); its `subfolders: true` sets Export for Screens' Folders to a folder per row,
 and `subfolders: false` sets a folder per row (without `exportPreset`, also a folder per format or item) back to All
 in One Folder. Its `openLocation: true|false`
-is Open Location after Export, kept in `document.exportSettings` (not in presets). The panel menu's Create Sub-folders and
+is Open Location after Export, kept in `document.exportSettings` (not in presets). The file manager opens only for an
+export that a person asks for, not for one that a control or MCP request asks for. The panel menu's Create Sub-folders and
 Open Location after Export run these two (sub-folders sort the pictures; `assets.export3D` writes mesh files in the
 folder itself), and its Format Settings… opens Export for Screens on the first row's format
 settings (it is off when the panel would export 3D assets alone). `document.exportForScreens {assets: [id…]}` does the
