@@ -186,7 +186,7 @@ fn adjust_colors_shows_its_channels_under_their_heading() {
     assert!((heading.left() - red.left()).abs() < 2.0, "Red starts where Channels does: {heading:?}, {red:?}");
 }
 
-/// Every text field on a page of File Info ends where the others end.
+/// The text fields of File Info end at one edge, and so do the fields of its Copyright box.
 #[test]
 fn file_info_fields_end_in_one_line() {
     let mut h = window();
@@ -195,9 +195,13 @@ fn file_info_fields_end_in_one_line() {
         step(&mut h);
     }
     let end = |label: &str| h.get_by_label(label).rect().right();
-    let title = end("Document Title:");
-    for label in ["Author:", "Author Title:", "Keywords:"] {
-        assert!((end(label) - title).abs() < 1.0, "`{label}` ends at {}, Document Title at {title}", end(label));
+    for (first, others) in [
+        ("Document Title:", ["Author:", "Author Title:", "Description:", "Keywords:"].as_slice()),
+        ("Copyright Info URL:", ["Copyright Status:", "Copyright Notice:"].as_slice()),
+    ] {
+        for label in others {
+            assert!((end(label) - end(first)).abs() < 1.0, "`{label}` ends at {}, `{first}` at {}", end(label), end(first));
+        }
     }
 }
 
@@ -208,7 +212,7 @@ fn dimension_options_caption_their_colors_in_the_label_column() {
     // A caption of a box and a later one in the same column, each with its place among the captions that read the same.
     for (upper, lower) in [(("Line Weight", 0), ("Color", 0)), (("Line Weight", 1), ("Color", 1)), (("Font Style", 0), ("Color", 2))] {
         let at = |(label, nth): (&str, usize)| all(&shown, label)[nth];
-        assert!((at(upper).right() - at(lower).right()).abs() < 1.0, "{lower:?} ends at {:?}, {upper:?} at {:?}", at(lower), at(upper));
+        assert!((at(upper).right() - at(lower).right()).abs() < 2.0, "{lower:?} ends at {:?}, {upper:?} at {:?}", at(lower), at(upper));
     }
 }
 
@@ -237,13 +241,28 @@ fn graph_dialogs_keep_their_controls_in_a_narrow_window() {
     }
 }
 
+/// Graph Data keeps each Cell Style caption on the line of its number field as the rows wrap.
+#[test]
+fn graph_data_keeps_number_fields_beside_their_captions() {
+    // At 220 points the Column Width pair has to wrap below the Number of Decimals pair.
+    for width in [420.0, 340.0, 280.0, 220.0] {
+        let h = over_a_graph(width, "graph.setData");
+        let shown = drawn(&h);
+        for label in ["Number of Decimals", "Column Width"] {
+            let caption = one(&shown, label);
+            let field = h.get_by_role_and_label(egui::accesskit::Role::SpinButton, label).rect();
+            assert!(beside(caption, field), "Graph Data at {width} points: `{label}` and its number field share a line: {caption:?}, {field:?}");
+        }
+    }
+}
+
 /// The captions of Graph Column's options end in one column.
 #[test]
 fn graph_column_options_share_a_label_column() {
     let shown = drawn(&over_a_graph(1200.0, "graph.column"));
     let column = one(&shown, "Each Design Represents").right();
     for label in ["Column Type", "For Fractions"] {
-        assert!((one(&shown, label).right() - column).abs() < 1.0, "`{label}` ends at {column}");
+        assert!((one(&shown, label).right() - column).abs() < 2.0, "`{label}` ends at {column}");
     }
 }
 

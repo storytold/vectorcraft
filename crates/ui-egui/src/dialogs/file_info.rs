@@ -280,7 +280,8 @@ impl FileInfoDialog {
     }
 
     /// The rows of the form. The rows above the boxes, and the rows in each box, share one label column, so their
-    /// controls start at one x. The fields end at one x too.
+    /// controls start at one x. The text fields, Keywords and Copyright Status fill their rows; Rating and the dates
+    /// keep their own width.
     fn rows(ui: &mut egui::Ui, fields: &mut Info) {
         FieldGroup::new(tl!("File Info")).show(ui, |ui, _| {
             for (key, label) in [("title", tl!("Document Title:")), ("author", tl!("Author:")), ("authorTitle", tl!("Author Title:"))] {

@@ -663,17 +663,19 @@ fn body(ui: &mut egui::Ui, values: &mut Sheet, pane: &mut Pane<'_>) -> bool {
     });
     // Cell Style: decimals shown and the columns' width in digits.
     Row::new().wrap(true).wrap_width(WrapWidth::Room).show(ui, |ui, _| {
-        let on = Checkbox::new(Bind::given(values.decimals.is_some())).label(tl!("Number of Decimals:")).show(ui).value().copied();
-        if let Some(on) = on {
-            values.decimals = on.then_some(DEFAULT_DECIMALS);
-        }
-        let field = whole(&units, tl!("Number of Decimals"), values.decimals.unwrap_or(DEFAULT_DECIMALS), MAX_DECIMALS)
-            .enabled(values.decimals.is_some())
-            .show(ui);
-        if let Some(n) = digits(field.edit.events.landed().copied().flatten(), MAX_DECIMALS) {
-            values.decimals = Some(n);
-        }
-        // The caption and its field go to the next line together.
+        // Each caption and its field go to the next line together.
+        Row::new().show(ui, |ui, _| {
+            let on = Checkbox::new(Bind::given(values.decimals.is_some())).label(tl!("Number of Decimals:")).show(ui).value().copied();
+            if let Some(on) = on {
+                values.decimals = on.then_some(DEFAULT_DECIMALS);
+            }
+            let field = whole(&units, tl!("Number of Decimals"), values.decimals.unwrap_or(DEFAULT_DECIMALS), MAX_DECIMALS)
+                .enabled(values.decimals.is_some())
+                .show(ui);
+            if let Some(n) = digits(field.edit.events.landed().copied().flatten(), MAX_DECIMALS) {
+                values.decimals = Some(n);
+            }
+        });
         Row::new().show(ui, |ui, _| column_width(ui, &units, values, lines));
     });
     lines.sync(extent(values, active(state)), values);
