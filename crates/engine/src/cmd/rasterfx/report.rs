@@ -37,9 +37,8 @@ pub(super) struct FlattenReport {
     /// Ids from here on are the flattening's own (split appearance items, groups under shadows).
     first_new_id: u64,
     pub svg_previews: Option<SvgPreviews>,
-    /// What the distorted Repeaters in the masks and tiles that the flattening bakes may still
-    /// generate.
-    pub repeaters_left: usize,
+    /// What baking may still make of the masks and tiles that the flattening bakes.
+    pub art_left: vectorcraft_render::effects::ArtAllowance,
     /// Whether the art being looked at keeps its geometry effects live: that of a symbol, and the tiles
     /// of a pattern that nothing drawn uses.
     pub keeps_live: bool,
@@ -129,7 +128,7 @@ impl FlattenReport {
             groups_live: false,
             first_new_id: doc.peek_next_id(),
             svg_previews: None,
-            repeaters_left: vectorcraft_doc::live::max_generated(),
+            art_left: vectorcraft_render::effects::ArtAllowance::new(vectorcraft_doc::live::max_generated()),
             keeps_live: false,
             blends_lost: Default::default(),
         }

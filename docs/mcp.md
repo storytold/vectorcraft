@@ -14601,9 +14601,11 @@ objects together, with those of the envelopes, blends and repeats whose contents
 flattens transparency for a print job, a PDF or an EPS, and each pass that makes the editing data for other apps in an
 `.ai`, PDF or EPS file, counts its own. Each copy that effects leave in the art counts: 100 copies of a path are 100
 objects. In an export that writes opacity masks, the objects in a mask count in each step and cell that draws it. The
-effects in the art of symbol instances outside these objects may make another 4,000,000, and a mask that several objects
-of a symbol share counts for each of them. A symbol instance, envelope, blend or repeat that does not fit can miss effects and copies, and the steps of a blend can differ from the
-canvas, with a warning in the reply. A distorted Repeater that does not fit is written without the distortion and without
+effects in the art of symbol instances outside these objects may make another 4,000,000, and those of all other objects
+4,000,000 as well. A mask that several objects share counts for each of them. An object that does not fit, such as a
+symbol instance, an envelope, a blend, a repeat or a group with effects, is written without the effects and copies that
+it and the objects in it have, and so are the later objects whose effects make copies. The steps of a
+blend can differ from the canvas. The reply has a warning for each of these. A distorted Repeater that does not fit is written without the distortion and without
 geometry effects or color adjustments of its own, and the reply's `warnings`
 says so. The limit also counts the distorted Repeaters in a group, layer or live object with a geometry effect, and those
 in a compound shape or in a group or layer with a Pathfinder effect. When they do not fit, that group, layer or live

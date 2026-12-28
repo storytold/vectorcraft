@@ -151,12 +151,11 @@ fn a_blend_of_blends_is_written_within_the_limit() {
     check(nested_blends, &["eps", "effect.expandAppearance"]);
 }
 
-/// The copies that effects make of objects outside live art and symbols have no limit together.
+/// Expand and Expand Appearance do not count the copies of the group's members together. EPS export
+/// holds their paths, which are not counted.
 #[test]
 fn copies_of_copies_are_written_within_the_limit() {
-    let formats = ["vectorcraft", "svg", "pdf", "ai", "dxf", "eps", "emf", "wmf", "hpgl", "cmx", "pict", "dwg"];
-    let commands = ["document.save", "object.expand", "effect.expandAppearance", "object.flattenTransparency"];
-    check(copies_of_copies, &[formats.as_slice(), &commands].concat());
+    check(copies_of_copies, &["eps", "object.expand", "effect.expandAppearance"]);
 }
 
 /// The limit is lowered in every thread, and back to what it was also after a panic.

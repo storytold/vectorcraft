@@ -198,7 +198,7 @@ pub(crate) struct Spent {
     nested_dropped: u64,
     placed: u64,
     dropped: u64,
-    in_instances: (usize, usize),
+    made: super::made::Counts,
 }
 
 impl Spent {
@@ -214,7 +214,7 @@ impl Spent {
             nested_dropped: NESTED_DROPPED.get(),
             placed: PLACED_NODES.get(),
             dropped: DROPPED_NODES.get(),
-            in_instances: super::made::in_instances(),
+            made: super::made::Counts::now(),
         }
     }
 
@@ -240,7 +240,7 @@ impl Spent {
         NESTED_DROPPED.set(self.nested_dropped);
         PLACED_NODES.set(self.placed);
         DROPPED_NODES.set(self.dropped);
-        super::made::set_in_instances(self.in_instances);
+        self.made.put_back();
     }
 }
 
