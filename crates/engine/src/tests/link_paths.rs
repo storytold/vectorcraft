@@ -373,9 +373,7 @@ fn placed_in_folders(dir: &Folder) -> (Session, [NodeId; 2]) {
         let path = dir.file(relative);
         write(&path, &png(600, 300, RED));
         let id = place(&mut s, &path);
-        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
-        let Some(NodeKind::Image(im)) = doc.node_mut(id).map(|n| &mut n.kind) else { panic!("not an image") };
-        let link = im.link.as_mut().unwrap();
+        let link = image_link_mut(&mut s, id);
         link.path = STALE.into();
         link.relative = Some(relative.into());
         id
@@ -389,6 +387,12 @@ fn placed_in_folders(dir: &Folder) -> (Session, [NodeId; 2]) {
 /// Where the file of the link of image `id` is stored to be.
 fn link_path(s: &Session, id: NodeId) -> std::path::PathBuf {
     image(s, id).link.unwrap().path.into()
+}
+
+fn image_link_mut(s: &mut Session, id: NodeId) -> &mut vectorcraft_doc::LinkInfo {
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let Some(NodeKind::Image(im)) = doc.node_mut(id).map(|n| &mut n.kind) else { panic!("not an image") };
+    im.link.as_mut().unwrap()
 }
 
 /// The Links panel, Check Links, the missing-link markers and the file search follow the relative
@@ -428,6 +432,42 @@ fn each_objects_relative_path_gives_its_status() {
     assert_eq!(check["links"][0]["ids"], json!([first.0, second.0]));
 }
 
+/// A file at the stored path takes precedence over both relative paths.
+#[test]
+fn check_links_prefers_the_stored_path_for_both_objects() {
+    let dir = Folder::new("check-stored-path");
+    let (mut s, ids) = placed_in_folders(&dir);
+    let stored = dir.file("stored/x.png");
+    write(&stored, &png(600, 300, RED));
+    for id in ids {
+        image_link_mut(&mut s, id).path.clone_from(&stored);
+    }
+    let r = s.execute("links.check", &json!({})).unwrap();
+    assert_eq!(r["links"].as_array().unwrap().len(), 1, "{r}");
+    let row = &r["links"][0];
+    assert_eq!(row["ids"], json!(ids.map(|id| id.0)));
+    assert_eq!(row["status"], "ok");
+    assert_eq!(row["path"], stored);
+    assert_eq!(row.get("found"), None);
+}
+
+/// Both links find the file by name when neither relative path leads to a file.
+#[test]
+fn check_links_groups_both_objects_at_the_file_beside_the_document() {
+    let dir = Folder::new("check-file-by-name");
+    let (mut s, [first, second]) = placed_in_folders(&dir);
+    image_link_mut(&mut s, first).relative = None;
+    std::fs::remove_file(dir.file("b/x.png")).unwrap();
+    let beside = dir.file("x.png");
+    write(&beside, &png(600, 300, RED));
+    let r = s.execute("links.check", &json!({})).unwrap();
+    assert_eq!(r["links"].as_array().unwrap().len(), 1, "{r}");
+    let row = &r["links"][0];
+    assert_eq!(row["ids"], json!([first.0, second.0]));
+    assert_eq!(row["status"], "ok");
+    assert_eq!(row["found"], beside);
+}
+
 /// Relink to Folder and its missing-in-folder scope leave alone an object whose own file is there.
 #[test]
 fn relink_to_folder_takes_only_the_objects_whose_file_is_missing() {
@@ -444,6 +484,28 @@ fn relink_to_folder_takes_only_the_objects_whose_file_is_missing() {
     let r = s.execute("links.relink", &json!({"folder": dir.file("new")})).unwrap();
     assert_eq!(r["relinked"], json!([first.0]), "{r}");
     assert_eq!(link_path(&s, second), std::path::Path::new(STALE));
+}
+
+/// Relink All leaves a link to a different file alone and includes links to the same missing file.
+#[test]
+fn relink_all_matches_the_file_each_object_finds() {
+    let dir = Folder::new("relink-all-per-relative");
+    let (mut s, [first, second]) = placed_in_folders(&dir);
+    let replacement = dir.file("replacement.png");
+    write(&replacement, &png(200, 100, RED));
+    let params = json!({"ids": [first.0], "path": replacement, "scope": "all"});
+    let r = s.execute("links.relink", &params).unwrap();
+    assert_eq!(r["relinked"], json!([first.0]), "{r}");
+    assert_eq!(link_path(&s, first), std::path::Path::new(&replacement));
+    assert_eq!(link_path(&s, second), std::path::Path::new(STALE));
+
+    s.execute("edit.undo", &json!({})).unwrap();
+    for file in ["a/x.png", "b/x.png"] {
+        std::fs::remove_file(dir.file(file)).unwrap();
+    }
+    let r = s.execute("links.relink", &params).unwrap();
+    assert_eq!(r["relinked"], json!([first.0, second.0]), "{r}");
+    assert_eq!(link_path(&s, second), std::path::Path::new(&replacement));
 }
 
 /// Update Links gives each object the file at its own relative path. An object in a symbol that
@@ -511,6 +573,49 @@ fn embed_reads_the_file_at_each_objects_relative_path() {
     s.execute("links.embed", &json!({"ids": ids.map(|id| id.0)})).unwrap();
     let embedded = ids.map(|id| image(&s, id)).map(|im| (im.width, im.link.is_none()));
     assert_eq!(embedded, [(200, true), (400, true)]);
+}
+
+/// Embed uses the file read ahead for each preview and keeps a missing file linked.
+#[test]
+fn embed_handoff_keeps_the_missing_preview_linked() {
+    use vectorcraft_color::cms::{Cms, ColorSettings, Policy, with_active};
+
+    let dir = Folder::new("embed-handoff-per-relative");
+    let (s, [first, second]) = placed_in_folders(&dir);
+    let doc = dir.file("doc.vectorcraft");
+    std::fs::write(&doc, vectorcraft_format::save(&s.doc().unwrap().doc, false)).unwrap();
+    let [a, b] = ["a/x.png", "b/x.png"].map(|file| dir.file(file));
+    std::fs::remove_file(&a).unwrap();
+    std::fs::remove_file(&b).unwrap();
+    let settings = ColorSettings { rgb_policy: Policy::Convert, cmyk_policy: Policy::Convert, ..Default::default() };
+    with_active(std::sync::Arc::new(Cms::new(&settings).unwrap()), || {
+        let mut s = Session::new();
+        let r = open(&mut s, &doc);
+        assert_eq!(r["missingLinks"][0]["ids"], json!([first.0, second.0]));
+        let show = |s: &Session, id| {
+            let im = image(s, id);
+            let proxy = s.doc().unwrap().doc.images.get(&im.key).unwrap().is_proxy();
+            (im.link.unwrap(), proxy)
+        };
+        let (first_link, first_proxy) = show(&s, first);
+        let (second_link, second_proxy) = show(&s, second);
+        assert_eq!([first_link.path.as_str(), second_link.path.as_str()], [STALE, STALE]);
+        assert_eq!([first_proxy, second_proxy], [true, true]);
+        write(&a, &png(200, 100, RED));
+        let params = json!({"ids": [first.0, second.0]});
+        let read = s.prepare_embed(&params).unwrap().read().unwrap();
+        s.hand_in_embed(Some(read));
+
+        // Change what a fresh read would find.
+        std::fs::remove_file(&a).unwrap();
+        write(&b, &png(400, 200, RED));
+        let r = s.execute("links.embed", &params).unwrap();
+        assert_eq!(r["embedded"], json!([first.0]), "{r}");
+        assert_eq!(r["missing"], json!([second.0]), "{r}");
+        let embedded = image(&s, first);
+        assert_eq!((embedded.width, embedded.height, embedded.link), (200, 100, None));
+        assert_eq!(show(&s, second), (second_link, true));
+    });
 }
 
 /// Giving back the content of one missing file leaves an object with another relative path linked as
