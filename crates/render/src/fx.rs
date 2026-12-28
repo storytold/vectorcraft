@@ -24,6 +24,11 @@
 //!   effects before it in the stack, and the shadows and glows after it, are drawn around it by
 //!   splitting the stack there ([`Renderer::raster_fx`]).
 //!
+//! The effects draw in the order they are listed in, each around what the ones before it paint. One
+//! pass draws shadows and outer glows, then the content through the effects that change its pixels,
+//! then inner glows. A stack in another order, such as a blur before a shadow, is drawn in several
+//! passes, split where [`effects::last_pass`] says.
+//!
 //! While [`crate::RenderOptions::interacting`], an object whose content only moved draws its
 //! cached shadows, glows and filtered content at its new place instead of running the effects
 //! again ([`Renderer::move_shadow`], [`Renderer::move_pixel_content`]).
@@ -93,7 +98,8 @@ pub(crate) use entries::Drawn;
 pub(crate) use entries::{DocInputs, FxGeom, Inputs, Kept, PlacedImages, PlacedReach, Reads, ShadowEntry, StagePlaces};
 pub(crate) use pixels::{DrawWork, paint_names};
 pub(crate) use predicates::{
-    draws_type_rows, has_fx, has_object_fx, has_own_effects, keeps_undrawn, plain_in_outline, without_member_effects, without_own_effects,
+    draws_type_rows, has_drawn_fx, has_fx, has_object_fx, has_own_effects, keeps_undrawn, plain_in_outline, without_member_effects,
+    without_own_effects,
 };
 pub(crate) use raster::{
     BandPixels, PIXEL_BUDGET, PixelEntry, SharedCharges, TileId, add_rasterize_band_fallbacks, band_work_fallbacks, draws_from_whole_color,
@@ -111,7 +117,7 @@ pub use raster::{
 };
 pub(crate) use renderer::outline_type_art;
 #[cfg(test)]
-pub(crate) use renderer::{PLACED_MEASURES, PLACED_OUTLINES, shape_bounds_measures};
+pub(crate) use renderer::{PLACED_MEASURES, PLACED_OUTLINES, SHADOW_PIXEL_BUDGET, shape_bounds_measures};
 pub(crate) use work::{RepeatCharge, WorkAsked};
 #[cfg(test)]
 pub(crate) use {bounds::geometry_evaluations, renderer::FX_ARTS_MADE};

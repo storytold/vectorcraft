@@ -288,7 +288,7 @@ fn decode_raster(bytes: &[u8], shared: Option<&std::sync::Arc<Vec<u8>>>, most: u
     use ImageFormat as F;
     // A photo whose EXIF orientation turns or flips it (a camera held upright) is stored as it is
     // seen, so it places the way it was taken (#4284); the others keep their own bytes.
-    let orientation = matches!(kind, F::Png | F::Jpeg | F::Gif | F::WebP | F::Tiff).then(|| vectorcraft_doc::cmyk::exif_orientation(bytes)).flatten();
+    let orientation = raster_orientation(bytes, kind);
     let turned = orientation.is_some();
     // The resolution describes the stored pixels; a quarter turn swaps its axes.
     let quarter = orientation.is_some_and(|o| o.to_exif() >= 5);
@@ -841,8 +841,23 @@ pub fn file_clipped(d: &mut Document, image: Node, clip: Option<craft_geom::Path
 /// as they are after reading only their header, or a `.pcraft` document, whose full-size composite
 /// or preview it keeps the same way.
 pub fn kept_unread(bytes: &[u8]) -> bool {
-    use craft_image_codecs::Format as F;
-    matches!(craft_image_codecs::detect(bytes), Some(F::Png | F::Jpeg | F::Gif | F::WebP)) || is_pcraft(bytes)
+    craft_image_codecs::detect(bytes).is_some_and(keeps_encoded_kind) || is_pcraft(bytes)
+}
+
+/// Whether an image of `kind` keeps the bytes of its file when it isn't turned.
+fn keeps_encoded_kind(kind: ImageFormat) -> bool {
+    use ImageFormat as F;
+    matches!(kind, F::Png | F::Jpeg | F::Gif | F::WebP)
+}
+
+/// The EXIF orientation that turns or flips the image `bytes` of `kind`.
+fn raster_orientation(bytes: &[u8], kind: ImageFormat) -> Option<image::metadata::Orientation> {
+    (keeps_encoded_kind(kind) || kind == ImageFormat::Tiff).then(|| vectorcraft_doc::cmyk::exif_orientation(bytes)).flatten()
+}
+
+/// Whether the raster reader keeps the encoded image without decoding its pixels.
+pub(super) fn keeps_without_pixels(bytes: &[u8]) -> bool {
+    craft_image_codecs::detect(bytes).is_some_and(|kind| keeps_encoded_kind(kind) && raster_orientation(bytes, kind).is_none())
 }
 
 /// `blob`, an image [`raster_image`] read from a file, ready to keep. When `unread` (the

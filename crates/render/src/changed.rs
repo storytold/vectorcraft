@@ -473,10 +473,10 @@ impl SymbolReach {
 /// on their own: no effects of its own and no Pathfinder effect.
 fn clipping_member(n: &Node) -> Option<&Arc<Node>> {
     match &n.kind {
-        NodeKind::Layer { children, clip: true, .. } | NodeKind::Group { children, clip: true }
+        NodeKind::Layer { clip: true, .. } | NodeKind::Group { clip: true, .. }
             if !crate::fx::has_object_fx(n) && !crate::effects::has_pathfinder(n) =>
         {
-            children.first()
+            n.clipping_path()
         }
         _ => None,
     }

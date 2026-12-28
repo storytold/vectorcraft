@@ -3,6 +3,7 @@ use vectorcraft_ui_egui::configure_ui_fonts;
 
 mod tests {
     use craft::ui::fonts::{FontRef, Sample, UiFonts, assert_covers, missing_glyphs};
+    use vectorcraft_text::craft_fonts::with_bytes;
 
     use super::*;
 
@@ -21,7 +22,7 @@ mod tests {
             .filter(|f| {
                 vectorcraft_text::WEB_FONTS.iter().any(|w| w.demand && w.scripts.contains(&"Laoo") && w.family == f.family && w.style == f.style)
             })
-            .copied()
+            .map(with_bytes)
             .collect();
         assert!(!served.is_empty(), "the web serves a Lao face (a `demand` line of web-fonts.txt)");
         assert_covers(&UiFonts::new(&I18nScripts).craft_faces(&served).stack(), [Sample::new("lo", "Lao", "ພາສາລາວ ເປີດ ບັນທຶກ ໄຟລ໌")]);
@@ -41,7 +42,7 @@ mod tests {
             .filter(|f| {
                 vectorcraft_text::WEB_FONTS.iter().any(|w| w.demand && w.scripts.contains(&"Hebr") && w.family == f.family && w.style == f.style)
             })
-            .copied()
+            .map(with_bytes)
             .collect();
         assert!(!served.is_empty(), "the web serves a Hebrew face (a `demand` line of web-fonts.txt)");
         assert_covers(&UiFonts::new(&I18nScripts).craft_faces(&served).stack(), [Sample::new("he", "Hebrew", HEBREW)]);
@@ -102,10 +103,10 @@ mod tests {
             crate::testing::part_frame(&mut app, &ctx, egui::RawInput::default(), |_, ui| {
                 ui.ctx().fonts(|fonts| {
                     let chain = &fonts.definitions().families[&egui::FontFamily::Proportional];
-                    let index = |family: &str| {
-                        chain.iter().position(|face| face.starts_with(family)).unwrap_or_else(|| panic!("missing {family} in {chain:?}"))
-                    };
-                    assert!(index(preferred) < index(alternate), "expected {preferred} before {alternate} in {chain:?}");
+                    let index = |family: &str| chain.iter().position(|face| face.starts_with(family));
+                    let first = index(preferred).unwrap_or_else(|| panic!("missing {preferred} in {chain:?}"));
+                    // A face that is still packed is asked for after the listed ones.
+                    assert!(index(alternate).is_none_or(|other| first < other), "expected {preferred} before {alternate} in {chain:?}");
                 });
             });
         }

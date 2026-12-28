@@ -75,7 +75,7 @@ fn art_draws(n: &Node, clip: Rect) -> bool {
     match &n.kind {
         NodeKind::Group { children, clip: false } => children.iter().any(|c| art_draws(c, clip)),
         NodeKind::Group { children, clip: true } => {
-            children.first().and_then(|mask| meet(mask.geometric_bounds()?, clip)).is_some_and(|clip| children.iter().any(|c| art_draws(c, clip)))
+            n.clipping_path().and_then(|mask| meet(mask.geometric_bounds()?, clip)).is_some_and(|clip| children.iter().any(|c| art_draws(c, clip)))
         }
         NodeKind::Path { .. } | NodeKind::Compound { .. } => {
             let shows = |i: &AppearanceItem| {

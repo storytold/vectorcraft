@@ -91,9 +91,9 @@ fn open_exts_cover_every_readable_format() {
     assert_eq!(filters[0], ("All readable files", &[open_exts(), TEXT_DOCUMENT_EXTS].concat()[..]));
     assert_eq!(
         filters.len(),
-        16 + FORMATS.iter().filter(|f| formats::reads(f)).count(),
+        17 + FORMATS.iter().filter(|f| formats::reads(f)).count(),
         "and text, RTF and Word, swatch and graphic style libraries, libraries, flattener, PDF, print, perspective grid and export \
-         presets, composite fonts, shortcut sets, scripts, plug-ins"
+         presets, composite fonts, Mojikumi sets, shortcut sets, scripts, plug-ins"
     );
     let at = |label: &str| filters.iter().position(|f| f.0 == label).unwrap_or_else(|| panic!("File › Open has no {label} filter"));
     let styles: &[&str] = &[vectorcraft_doc::style_libs::STYLES_EXT];
@@ -585,7 +585,7 @@ fn clips(doc: &vectorcraft_doc::Document, id: vectorcraft_doc::NodeId) -> Vec<cr
         .filter_map(|id| doc.node(*id))
         .filter(|n| n.clips())
         .map(|n| {
-            let (outline, _) = vectorcraft_render::effects::clip_outline(&n.children().unwrap()[0]).unwrap();
+            let (outline, _) = vectorcraft_render::effects::clip_outline(n.clipping_path().unwrap()).unwrap();
             outline.bounding_box()
         })
         .collect()
@@ -680,7 +680,7 @@ fn a_legacy_file_paints_a_released_clip_once_around_template_sublayers() {
     doc.walk(|n| {
         order.push(n.id);
         if n.clips() {
-            assert!(!vectorcraft_render::effects::clip_paints(&n.children().unwrap()[0]));
+            assert!(!vectorcraft_render::effects::clip_paints(n.clipping_path().unwrap()));
         }
         if n.appearance.fill().is_some_and(|f| f.paint == fill) {
             assert!(!n.is_clipping_path());

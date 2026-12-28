@@ -78,6 +78,9 @@ impl Builder {
     /// `n` with its colour and gradient overlays baked into its paint and pixels (VectorCraft has
     /// no overlay effect).
     fn overlaid<'n>(&mut self, n: &'n af::Node) -> std::borrow::Cow<'n, af::Node> {
+        if !self.has_memory_for_overlays(n) {
+            return std::borrow::Cow::Borrowed(n);
+        }
         // Each kind of message once, however often it is heard.
         let mut warnings: Vec<String> = Vec::new();
         let mut work = self.overlay_work;
@@ -103,6 +106,9 @@ impl Builder {
         layer_level: bool,
         depth: usize,
     ) -> Option<Arc<Node>> {
+        if self.stopped() {
+            return None;
+        }
         if depth > MAX_DEPTH {
             self.warn("objects nested too deeply (left out)");
             return None;
@@ -122,7 +128,13 @@ impl Builder {
             self.warn("objects beyond the document range VectorCraft supports (left out)");
             return None;
         }
+        if !self.goes_on_to(n) {
+            return None;
+        }
         let n = &*self.overlaid(n);
+        if self.stopped() {
+            return None;
+        }
         // Register before descending so nested artboards keep their document order. Inside an
         // embedded document an artboard is just its content's frame.
         if let Kind::Artboard { rect, .. } = &n.kind
@@ -136,8 +148,17 @@ impl Builder {
         let child_level = matches!(n.kind, Kind::Layer) && layer_level;
         let embeds = n.class == vectorcraft_affinity::stream::Tag::of(b"EmbN");
         self.embedded += usize::from(embeds);
-        let children: Vec<Arc<Node>> = n.children.iter().filter_map(|c| self.node(c, to_doc, boards, child_level, depth + 1)).collect();
+        let mut children = Vec::new();
+        for c in &n.children {
+            children.extend(self.node(c, to_doc, boards, child_level, depth + 1));
+            if self.stopped() {
+                break;
+            }
+        }
         self.embedded -= usize::from(embeds);
+        if self.stopped() {
+            return None;
+        }
         let mut out = match &n.kind {
             Kind::Layer if layer_level => {
                 let mut l = (*self.layer_with(Some(if n.name.is_empty() { "Layer" } else { &n.name }), children)).clone();
@@ -227,6 +248,7 @@ impl Builder {
             }
             Kind::Image(img) => match self.image(img, to_doc) {
                 Some(kind) => self.base(n, kind),
+                None if self.stopped() => return None,
                 None if children.is_empty() => return None,
                 None => self.base(n, NodeKind::Group { children, clip: false }),
             },
@@ -235,6 +257,9 @@ impl Builder {
             Kind::Unsupported if children.is_empty() => return None,
             Kind::Unsupported => self.base(n, NodeKind::Group { children, clip: false }),
         };
+        if self.stopped() {
+            return None;
+        }
         if !matches!(n.kind, Kind::Shape { .. } | Kind::Text(_)) && n.effects.iter().any(|e| matches!(e, af::Effect::Outline { .. })) {
             self.warn("outline effects on groups, images and tables (left out)");
         }
@@ -244,6 +269,9 @@ impl Builder {
             if let Some(kind) = self.image(img, to_doc) {
                 let art = Node::new(self.doc.alloc_id(), kind);
                 out.extras_mut().mask = Some(Box::new(OpacityMask::new(art, true)));
+            }
+            if self.stopped() {
+                return None;
             }
         }
         if let Some(mask) = &n.mask {
@@ -309,7 +337,7 @@ mod tests {
     #[test]
     fn blend_modes_map_or_import_as_normal_with_a_warning() {
         let group = || NodeKind::Group { children: vec![], clip: false };
-        let mut b = Builder::new(1.0);
+        let mut b = Builder::in_portion(1.0, super::super::portion::Portion::default());
         assert_eq!(b.base(&blended(Blend::Multiply), group()).blend, BlendMode::Multiply);
         assert!(b.warnings.is_empty(), "{:?}", b.warnings);
         for _ in 0..2 {

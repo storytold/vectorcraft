@@ -559,7 +559,7 @@ fn holds_group_paint(n: &Node) -> bool {
         && n.appearance.effects.is_empty()
         && (n.is_compound_shape()
             || n.appearance.items.iter().any(vectorcraft_render::effects::paints)
-            || n.children().into_iter().flatten().skip(usize::from(n.clips())).any(|c| holds_group_paint(c)))
+            || n.children_over_clipping_path().skip(usize::from(n.clips())).any(|c| holds_group_paint(c)))
 }
 
 /// Collect IDs of Intertwine groups and Repeats with unused paint outside Blends, each with whether
@@ -710,8 +710,8 @@ fn in_group_paint(n: &Node, painted: bool, pick: &impl Fn(&Node) -> bool) -> boo
         return painted;
     }
     let painted = (painted || paints_members(n)) && !matches!(&n.kind, NodeKind::Repeat(spec) if is_clipped_repeater(spec));
-    let clips = n.clips();
-    n.children().into_iter().flatten().enumerate().any(|(i, c)| in_group_paint(c, painted && !(clips && i > 0), pick))
+    let clip_at = n.clipping_path_index();
+    n.children().into_iter().flatten().enumerate().any(|(i, c)| in_group_paint(c, painted && clip_at.is_none_or(|at| at == i), pick))
 }
 
 /// Whether, in or at `n`, a group with fills or strokes of its own paints a live object in which another
@@ -728,8 +728,8 @@ pub(super) fn paints_around_effects(n: &Node, painted: bool) -> bool {
     }
     // A compound shape becomes the area of the same shapes.
     let painted = !clipped && (painted || paints_members(n) || n.is_compound_shape());
-    let clips = n.clips();
-    n.children().into_iter().flatten().enumerate().any(|(i, c)| paints_around_effects(c, painted && !(clips && i > 0)))
+    let clip_at = n.clipping_path_index();
+    n.children().into_iter().flatten().enumerate().any(|(i, c)| paints_around_effects(c, painted && clip_at.is_none_or(|at| at == i)))
 }
 
 /// Whether [`paints_around_effects`] holds for one of `roots`.
@@ -809,7 +809,7 @@ impl<'d> SampledPaint<'d> {
             NodeKind::Repeat(spec) => {
                 let clipped = is_clipped_repeater(spec);
                 let copies = SampleScope {
-                    clip: if clipped { scope.clip.clipped_child(1) } else { scope.clip },
+                    clip: if clipped { scope.clip.clipped_child(false) } else { scope.clip },
                     painted: scope.painted && !clipped,
                     repeat: Some(scope.repeat == Some(true) || spec.samples_colors()),
                 };
@@ -817,11 +817,12 @@ impl<'d> SampledPaint<'d> {
             }
             _ => {
                 let painted = scope.painted || paints_members(n);
-                let clips = n.clips();
+                let clip_at = n.clipping_path_index();
                 let mut members = n.children().into_iter().flatten().enumerate();
                 let child_depth = depth + usize::from(scope.repeat.is_some());
                 members.any(|(i, c)| {
-                    let child = SampleScope { clip: scope.clip.child(n, i), painted: painted && !(clips && i > 0), ..scope };
+                    let is_clip = clip_at == Some(i);
+                    let child = SampleScope { clip: scope.clip.member(n, is_clip), painted: painted && (clip_at.is_none() || is_clip), ..scope };
                     self.in_art(c, c.visible, child, child_depth)
                 })
             }
@@ -934,7 +935,7 @@ fn expand_steps(s: &mut Session, p: &Value, mut paint: Option<&mut PaintGroups<'
     end_dimension_links(s, &mut ended)?;
     let rev0 = s.doc()?.revision;
     // The objects that all the blends may still make.
-    let mut left = vectorcraft_doc::live::MAX_GENERATED;
+    let mut left = vectorcraft_doc::live::max_generated();
     // Placed documents, and the blends that hold them, first: their art (type, strokes, gradients)
     // expands below.
     let mut in_blends = HashSet::new();

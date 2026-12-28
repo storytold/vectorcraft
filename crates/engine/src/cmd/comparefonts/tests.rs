@@ -453,6 +453,28 @@ fn a_decomposed_accent_is_not_missing_from_a_font_with_the_composed_letter() {
     }
 }
 
+/// The first of two marks changed on its own keeps the old font when that font draws the letter with
+/// both of them, though it lacks the letter with the first mark alone.
+#[test]
+fn a_mark_changed_before_another_joins_the_letter_that_has_both() {
+    const BOTH: &str = "Compare Fonts Two Marks Both";
+    const FIRST: &str = "Compare Fonts Two Marks First";
+    const PLAIN: &str = "Compare Fonts Two Marks Plain";
+    // The mark below comes first: ẹ, then ệ.
+    add_font(BOTH, &['e', 'ẹ', 'ệ']);
+    add_font(FIRST, &['e', 'ê']);
+    add_font(PLAIN, &['e']);
+    for (old, expected) in [(BOTH, vec![(1, 3)]), (FIRST, vec![])] {
+        let style = CharStyle { font_family: old.into(), ..Default::default() };
+        let before = TextObject::point(Point::ZERO, "e\u{302}\u{323}", style);
+        let mut after = before.clone();
+        vectorcraft_text::edit::style_range(&mut after.runs, 1, 3, |st| st.font_family = PLAIN.into());
+        let changed = after.runs.clone();
+        assert_eq!(super::super::textedit::protect_missing_glyphs(&before, &mut after), expected, "{old}");
+        assert_eq!(after.runs, if expected.is_empty() { changed } else { before.runs }, "{old}");
+    }
+}
+
 #[test]
 fn keeping_a_font_that_draws_a_composed_letter_reports_a_change() {
     const OLD: &str = "Keep Font Accent Old";

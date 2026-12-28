@@ -4,7 +4,7 @@ use super::{
     Affine, Document, EdgeMode, Filter, FilterPrimitive, Frame, Node, PixelFx, RasterFx, Rect, RenderContext, Renderer, SmartBlurMode, Vec2, effects,
     peniko,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, btree_map};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -300,6 +300,17 @@ pub(super) fn image_owner(n: &Node) -> u64 {
     }
 }
 
+/// [`image_owner`] of the image that holds the first `effects` effects of `n` for a later drawing pass
+/// ([`super::entries::Kept::effects`]), or of its Rasterize image when that is 0.
+pub(super) fn kept_image_owner(n: &Node, effects: usize) -> u64 {
+    if effects == 0 {
+        return image_owner(n);
+    }
+    let mut h = DefaultHasher::new();
+    (image_owner(n), effects).hash(&mut h);
+    h.finish()
+}
+
 /// What a pattern tile or a Rasterize image shows, and whether its bands are planned as for a coverage
 /// draw ([`crate::RenderOptions::plans_coverage`]). The live and coverage tiles of one pattern have
 /// the same `art`, as do the live and coverage images of one object in the same colors.
@@ -374,12 +385,53 @@ fn same_live_draw((a, x): (u64, &SharedCharge), (b, y): (u64, &SharedCharge)) ->
 }
 
 /// The charges of shared draws (pattern tiles and Rasterize images), keyed by unique draw number.
-pub(crate) type SharedCharges = BTreeMap<u64, SharedCharge>;
+/// A clone shares the charges until one of the two changes them.
+#[derive(Clone, Default)]
+pub(crate) struct SharedCharges(Arc<BTreeMap<u64, SharedCharge>>);
+
+impl std::ops::Deref for SharedCharges {
+    type Target = BTreeMap<u64, SharedCharge>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for SharedCharges {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        Arc::make_mut(&mut self.0)
+    }
+}
+
+impl<'a> IntoIterator for &'a SharedCharges {
+    type Item = (&'a u64, &'a SharedCharge);
+    type IntoIter = btree_map::Iter<'a, u64, SharedCharge>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a mut SharedCharges {
+    type Item = (&'a u64, &'a mut SharedCharge);
+    type IntoIter = btree_map::IterMut<'a, u64, SharedCharge>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter_mut()
+    }
+}
 
 /// Add `charges` to `to`, counting each shared draw once.
 fn add_shared(to: &mut SharedCharges, charges: &SharedCharges) {
     for (draw, charge) in charges {
-        to.entry(*draw).or_insert(*charge).paired |= charge.paired;
+        if let Some(&held) = to.get(draw) {
+            let paired = held.paired | charge.paired;
+            if paired != held.paired {
+                to.insert(*draw, SharedCharge { paired, ..held });
+            }
+        } else {
+            to.insert(*draw, *charge);
+        }
     }
 }
 
@@ -570,16 +622,20 @@ impl BandPixels {
         // The live draws that a draw of this charge is or stands for already.
         let mut used: BTreeSet<u64> = self.shared.iter().map(|(draw, c)| c.live.unwrap_or(*draw)).filter(|live| live_draws.contains(live)).collect();
         for same_art in [SharedCharge::mirrors, SharedCharge::redraws] {
-            for (draw, c) in &mut charge.shared {
-                if live_draws.contains(&c.live.unwrap_or(*draw)) {
+            let mut matches = Vec::new();
+            for (&draw, c) in &charge.shared {
+                if live_draws.contains(&c.live.unwrap_or(draw)) {
                     continue;
                 }
-                let free = other.shared.iter().filter(|(n, o)| same_art(&*c, o) && !used.contains(&o.live.unwrap_or(**n)));
-                let matching = free.filter(|(n, o)| allows((*draw, &*c), (**n, *o))).min_by_key(|(_, o)| o.pixels != c.pixels);
+                let free = other.shared.iter().filter(|(n, o)| same_art(c, o) && !used.contains(&o.live.unwrap_or(**n)));
+                let matching = free.filter(|(n, o)| allows((draw, c), (**n, *o))).min_by_key(|(_, o)| o.pixels != c.pixels);
                 if let Some(live) = matching.map(|(n, o)| o.live.unwrap_or(*n)) {
                     used.insert(live);
-                    c.live = Some(live);
+                    matches.push((draw, SharedCharge { live: Some(live), ..*c }));
                 }
+            }
+            for (draw, matched) in matches {
+                charge.shared.insert(draw, matched);
             }
         }
         charge
@@ -615,8 +671,11 @@ impl BandPixels {
             let c = &self.in_pass(*draw, c);
             let same = self.holds_draw(*draw, c);
             let repeats = !same && (c.repeats || repeats.contains(draw) || self.counts_live_draw(*draw, c));
-            if let Some(held) = self.shared.get_mut(draw) {
-                held.paired |= c.paired;
+            if let Some(&held) = self.shared.get(draw) {
+                let paired = held.paired | c.paired;
+                if paired != held.paired {
+                    self.shared.insert(*draw, SharedCharge { paired, ..held });
+                }
                 if !same && !repeats {
                     self.shared.insert(next_draw(), SharedCharge { live: Some(c.live.unwrap_or(*draw)), ..*c });
                 }
@@ -669,7 +728,10 @@ impl BandPixels {
 
     /// Move the charge of shared draw `from` to number `to`.
     pub(super) fn renumber(&mut self, from: u64, to: u64) {
-        if let Some(charge) = self.shared.remove(&from) {
+        if from != to
+            && let Some(&charge) = self.shared.get(&from)
+        {
+            self.shared.remove(&from);
             self.shared.entry(to).or_insert(charge);
         }
     }
@@ -685,7 +747,7 @@ impl BandPixels {
         let mut start = Self {
             own: self.own,
             repeated: self.repeated,
-            shared: SharedCharges::new(),
+            shared: SharedCharges::default(),
             bitmap_depth: self.bitmap_depth.saturating_add(1),
             coverage_pass: self.coverage_pass,
             coverage_bands: self.coverage_bands,
@@ -872,6 +934,28 @@ impl Renderer {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn replay_keeps_shared_charges_until_they_change() {
+    let mut renderer = Renderer::new();
+    let mut charge = BandPixels::default();
+    charge.shared.insert(1, SharedCharge { pixels: 10, ..Default::default() });
+    renderer.replay_band_pixels(&charge);
+    let pixels = renderer.band_pixels.clone();
+    let shared = renderer.band_shared.clone();
+
+    let ((), _) = renderer.record_band_pixels(|renderer| renderer.replay_band_pixels(&charge));
+    assert!(Arc::ptr_eq(&renderer.band_pixels.shared.0, &pixels.shared.0));
+    assert!(Arc::ptr_eq(&renderer.band_shared.0, &shared.0));
+
+    charge.shared.insert(1, SharedCharge { pixels: 10, paired: BitmapPasses::Inks as u8, ..Default::default() });
+    renderer.replay_band_pixels(&charge);
+    assert_eq!(renderer.band_pixels.shared[&1].paired, BitmapPasses::Inks as u8);
+    assert_eq!(renderer.band_shared[&1].paired, BitmapPasses::Inks as u8);
+    assert_eq!(pixels.shared[&1].paired, 0);
+    assert_eq!(shared[&1].paired, 0);
+}
+
 /// Maximum number of bands drawn for one Rasterize image.
 const MAX_BANDS: usize = 32;
 
@@ -1007,9 +1091,10 @@ pub(super) fn reads_whole_color(fx: &RasterFx) -> bool {
 
 /// Whether `fx` draws the art again from its tones instead of adjusting its colors: the Sketch
 /// filters except Plaster and Water Paper, which keep the art's colors, Neon Glow, Colored Pencil,
-/// which draws on gray paper, and Glowing Edges and Smart Blur's Edge Only mode, which draw bright
-/// lines on black. On each ink plane alone they would take the ink the plane lacks for white and
-/// paint the finished picture once per plane.
+/// which draws on gray paper, Glowing Edges and Smart Blur's Edge Only mode, which draw bright
+/// lines on black, and Cutout, which cuts one set of shapes by tone. On each ink plane alone they
+/// would take the ink the plane lacks for white and paint the finished picture once per plane, and
+/// Cutout would cut other shapes on each.
 pub(super) fn redraws_tones(fx: &PixelFx) -> bool {
     matches!(
         fx,
@@ -1019,6 +1104,7 @@ pub(super) fn redraws_tones(fx: &PixelFx) -> bool {
             | PixelFx::Chrome { .. }
             | PixelFx::ColoredPencil { .. }
             | PixelFx::ConteCrayon { .. }
+            | PixelFx::Cutout { .. }
             | PixelFx::GraphicPen { .. }
             | PixelFx::HalftonePattern { .. }
             | PixelFx::NotePaper { .. }
@@ -1117,7 +1203,9 @@ pub(super) fn separate_pixels(plane: Option<super::Ink>, pixels: &mut [u8]) {
 /// Shadow's is around the place its offset takes the content from; [`RasterFx::carries`] counts both.
 pub(super) fn looks_around(fx: &RasterFx, line: f64) -> Option<f64> {
     match fx {
-        RasterFx::Feather { radius: blur }
+        // A blur's three boxes reach three σ together.
+        RasterFx::Feather { radius, wide: true } => Some(3.0 * crate::effects::pixel::WIDE_FEATHER_BLUR * radius),
+        RasterFx::Feather { radius: blur, .. }
         | RasterFx::GaussianBlur { radius: blur, .. }
         | RasterFx::DropShadow { blur, .. }
         | RasterFx::OuterGlow { blur, .. }
@@ -1220,6 +1308,17 @@ pub(super) fn carried_window(visible: Rect, whole: Rect, after: &[RasterFx], lin
     window.unwrap_or(whole)
 }
 
+/// How far (document units) around what shows the Inner Glows of `fx` read the content's alpha, with
+/// device pixels `px` document units wide. 0 when they follow its outline and not what earlier effects
+/// `painted`.
+pub(super) fn inner_glows_look_around(painted: bool, fx: &[RasterFx], px: f64) -> f64 {
+    let looks = |fx: &RasterFx| match fx {
+        RasterFx::InnerGlow { opacity, blur, .. } if painted && *opacity > 0.0 => 2.0 * blur + 4.0 * px,
+        _ => 0.0,
+    };
+    fx.iter().map(looks).fold(0.0, f64::max)
+}
+
 /// The part of the content that the effects `after` it need ([`carried_window`]) in a view of
 /// `size` device pixels, `px` document units wide, which shows `visible`. Their raster goes past
 /// the view and holds `budget` pixels, so its pixels can be wider than the view's alone would be.
@@ -1292,16 +1391,12 @@ pub(crate) struct PixelEntry {
     /// rasters made before their objects moved: only a frame rendered while interacting draws
     /// it.
     pub(super) moved: bool,
-    /// The images in the content that failed to decode while the raster was made: each frame that
-    /// draws the raster counts them again ([`crate::paint::DecodeFailures::count_again`]). The raster
-    /// is made again when there is more room for them ([`crate::paint::DecodeFailures::has_more_room`]).
-    pub(super) failed: crate::paint::DecodeFailures,
+    /// Export warnings from making the raster, replayed whenever it is drawn.
+    pub(super) warnings: crate::paint::DrawWarnings,
     /// Whether a trimmed stroke fell back to keeping its lobes in the raster.
     pub(super) lobe_fallback: bool,
     /// The pattern tiles in the raster.
     pub(super) nesting: crate::pattern::Nesting,
-    /// How many Rasterize band fallbacks each draw of this raster reports.
-    pub(super) rasterize_band_fallbacks: u64,
     /// The banded request the raster was made for: a hit needs the same one.
     pub(super) band_request: Option<BandRasterRequest>,
     /// What drawing the content charged the frame's allowances: each frame that reuses the raster

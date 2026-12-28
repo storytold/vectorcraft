@@ -162,7 +162,7 @@ fn refresh_rebuilt_art(before: &Document, doc: &mut Document) -> Result<(bool, b
     // A dimension on a generated face measures the geometry from this edit.
     let dimension_changed = cmd::dimension::refresh(before, doc)?;
     if shaper_changed {
-        cmd::refresh_positional_masks(before, doc);
+        cmd::refresh_clips(before, doc)?;
     }
     let rebuilt = cmd::mockup::refresh(before, doc)? || shaper_changed || dimension_changed;
     let snapped = if rebuilt {
@@ -217,7 +217,7 @@ pub(crate) fn finish_snap_candidate(
     let held_ids = held_keys.map(|keys| keys.hold(current)).unwrap_or_default();
     #[cfg(test)]
     SNAP_CANDIDATE_REFRESHES.set(SNAP_CANDIDATE_REFRESHES.get() + 1);
-    cmd::refresh_positional_masks(before, current);
+    cmd::refresh_clips(before, current)?;
     cmd::refresh_pixel_aligned(before, current);
     let mut bound_art = Vec::new();
     refresh_path_attachments(before, before_sel, doc, selection, Some(&mut bound_art));
@@ -520,7 +520,8 @@ fn refresh_after_edit(
     inline_resolved: Option<&cmd::inline::Resolved>,
     placed_backdrops: &HashSet<NodeId>,
 ) -> Result<(Option<cmd::inline::Resolved>, bool, Option<&'static str>)> {
-    cmd::refresh_positional_masks(before, Arc::make_mut(doc));
+    // Clips keep their clipping paths, or stop clipping without them.
+    cmd::refresh_clips(before, Arc::make_mut(doc))?;
     // The variants of an edited symbol take its options before their instances go on the pixel grid,
     // and its art as snapped before anything measures them.
     let mut wrap = cmd::textwrap::WrapRefreshBudget::new();
@@ -996,6 +997,7 @@ impl Session {
         let _limit = vectorcraft_doc::canvas::CoordLimit::set(before.coord_limit());
         let doc = Arc::make_mut(&mut st.doc);
         doc.clear_checked_templates();
+        doc.clear_clipping_records();
         let edited = f(doc, &mut st.selection, &mut placed_backdrops);
         let edit = Edit {
             before: &before,
@@ -1048,6 +1050,10 @@ impl Session {
                 Ok(v)
             }
             Ok(v) => {
+                // The clips are settled: the next edit starts from none.
+                if st.doc.has_clipping_records() {
+                    Arc::make_mut(&mut st.doc).clear_clipping_records();
+                }
                 st.selection.prune(&st.doc);
                 // An edit that selects what it unlocks, shows or pastes leaves locked guides out,
                 // and one that selects the slices it makes leaves them out while they are locked
@@ -2085,6 +2091,7 @@ impl Session {
             kept_rollbacks: Arc::new(Interaction::NOT_KEPT.into()),
             revision: st.revision,
             preview: None,
+            preview_stroke_art: None,
             preview_warn_on_snap: false,
             preview_queued: false,
             tool_preview: false,
@@ -2128,6 +2135,7 @@ impl Session {
             shown_stop: None,
             text_place: None,
             text_place_on_baseline: None,
+            rejected: None,
         });
         Ok(())
     }
@@ -2177,6 +2185,7 @@ impl Session {
         if self.script_running() {
             return Err(EngineError::Busy);
         }
+        let _limit = vectorcraft_doc::canvas::CoordLimit::set(self.active().map_or(crate::MAX_COORD, |st| st.doc.coord_limit()));
         self.journal_dropped_preview_commands();
         self.restore_preview_appearance_item();
         let before_item = self.active_appearance_item.clone();
@@ -2349,7 +2358,10 @@ impl Session {
             it.copy_shown |= it.preview_copied && !feeds_samples;
             // A failed preview leaves the document at the snapshot, so nothing is left to commit
             // (not even an earlier successful preview, which the reset above already undid).
+            // If it was rejected for leaving the drawing area, record the error so committing the
+            // drag alerts the user instead of silently dropping it.
             it.preview = r.as_ref().ok().filter(|result| !crate::command_sets::svg_source_unchanged(cmd, result)).map(|_| (cmd.to_string(), params));
+            it.preview_stroke_art = r.as_ref().ok().and_then(|result| cmd::actionstudio::stroke_art(cmd, result));
             it.preview_warn_on_snap = it.preview.is_some() && warn_on_snap;
             it.preview_queued = false;
             it.tool_preview = by_tool;
@@ -2358,6 +2370,9 @@ impl Session {
                 it.swatch_edits.clear();
                 it.delivered_swatch_edits.clear();
                 it.new_art_weight = None;
+                it.rejected = r.as_ref().err().map(|e| e.to_string()).filter(|m| m == crate::interaction::OFF_DRAWING_AREA_ERR);
+            } else {
+                it.rejected = None;
             }
             it.last_preview_paint = after_paint;
             // After a failed preview a cancel still puts back the paints the interaction began with.
@@ -2502,6 +2517,9 @@ impl Session {
         let plugin_tool = vectorcraft_tools::plugin_tool::plugin_id(self.tool.id()).is_some();
         let st = self.doc_mut()?;
         let Some(mut it) = st.interaction.take() else { return Ok(()) };
+        if let Some(err) = it.rejected.take() {
+            return Err(EngineError::Other(err));
+        }
         let mut direct = std::mem::take(&mut it.preview_commands);
         let Some(preview) = it.preview.take().or_else(|| (!direct.is_empty()).then(|| direct.remove(0))) else {
             it.note_not_kept();
@@ -2520,6 +2538,7 @@ impl Session {
         let plane_placed = it.plane_placed;
         let repeater_last = it.repeater_last.take();
         let plugin_gesture = it.tool && plugin_tool;
+        let by_tool = it.tool_preview;
         // Alt pressed or released during a drag of objects, of objects in perspective, of ruler guides
         // or of a width point's center turns a move into a copy or back: name it for what it did in
         // the end.
@@ -2543,6 +2562,8 @@ impl Session {
             preview.1.get("dx").and_then(Value::as_f64).unwrap_or(0.0),
             preview.1.get("dy").and_then(Value::as_f64).unwrap_or(0.0),
         );
+        let stroke_before = cmd::actionstudio::StrokeSelectionSnapshot::capture(st, &it.doc, &it.selection);
+        let stroke_art = it.preview_stroke_art;
         st.keep_interaction(it);
         // The drag drew an object on, or attached one to, the plane Automatic Plane Positioning
         // held: the plane is back in its place now, as view state (undoing the drag holds it again).
@@ -2595,7 +2616,9 @@ impl Session {
         self.journal.push(entry.clone());
         // The Action Studio list records the committed edit too: the journal block in
         // `execute` was skipped while the preview's interaction was open.
-        let live = self.record_action_studio(&entry.0, &entry.1);
+        let outer = self.set_drawn_by_hand(self.drawn_by_hand | by_tool);
+        let live = self.record_action_studio_after(&entry.0, &entry.1, stroke_before, stroke_art);
+        self.set_drawn_by_hand(outer);
         if let Some(slot) = self.journal.len().checked_sub(1) {
             self.journal.set_live(slot, live);
         }

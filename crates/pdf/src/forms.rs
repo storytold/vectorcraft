@@ -45,16 +45,16 @@ pub(crate) struct PdfLayer<'a> {
 
 /// Collects layers before their sublayers, in paint order (bottom first). A clipping group directly
 /// inside a layer contributes its direct sublayers, unless it is hidden: its art is not written. Skips
-/// the first member of clipping groups and clipping layers because it has no layer form. Omits
+/// the clipping path of clipping groups and clipping layers because it has no layer form. Omits
 /// template layers and their contents.
 pub(crate) fn pdf_layers(doc: &Document) -> Vec<PdfLayer<'_>> {
     fn add<'a>(n: &'a Node, parent: Option<usize>, out: &mut Vec<PdfLayer<'a>>) {
-        let NodeKind::Layer { template: false, children, .. } = &n.kind else { return };
+        let NodeKind::Layer { template: false, .. } = &n.kind else { return };
         let i = out.len();
         out.push(PdfLayer { node: n, parent });
-        for child in children.iter().skip(usize::from(n.clips())) {
-            if let NodeKind::Group { children, clip: true } = &child.kind {
-                for member in children.iter().skip(1).filter(|_| child.visible) {
+        for child in n.children_over_clipping_path().skip(usize::from(n.clips())) {
+            if let NodeKind::Group { clip: true, .. } = &child.kind {
+                for member in child.children_over_clipping_path().skip(1).filter(|_| child.visible) {
                     add(member, Some(i), out);
                 }
             } else {

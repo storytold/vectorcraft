@@ -361,7 +361,13 @@ fn fit(rect: Rect, max: f64) -> f64 {
 fn render(r: &mut vectorcraft_render::Renderer, doc: &Document, rect: Rect, max: f64, transparent: bool) -> Result<Rendered> {
     let scale = fit(rect, max);
     vectorcraft_render::raster_size(rect, scale).map_err(|e| bad(C, e))?;
-    let opts = RenderOptions { background: (!transparent).then_some([255; 4]), skip_templates: true, rasterize_bands: true, ..Default::default() };
+    let opts = RenderOptions {
+        background: (!transparent).then_some([255; 4]),
+        skip_templates: true,
+        rasterize_bands: true,
+        made_art: Some(vectorcraft_render::PICTURE_ART),
+        ..Default::default()
+    };
     Ok(r.render_region_with(doc, rect, scale, &opts))
 }
 
@@ -472,13 +478,7 @@ fn encode_document_inner(doc: &Document, p: &Value, base: LinkBase<'_>, saving: 
     let _reads = full.use_prepared_placed_reads();
     let doc = &*full;
     // Include available bytes while retaining missing, relinkable objects in the attachment.
-    let editing = if set.include_linked {
-        let mut d = original.clone();
-        d.images = doc.images.clone();
-        Cow::Owned(d)
-    } else {
-        Cow::Borrowed(original)
-    };
+    let editing = if set.include_linked { Cow::Owned(crate::cmd::place::document::with_files_of(original, doc)) } else { Cow::Borrowed(original) };
     // The pages draw no fill in an open path when Document Setup says so; the editing data keeps it.
     let hidden = doc.with_open_fills_hidden();
     let doc = &*hidden;
@@ -563,6 +563,7 @@ fn encode_document_inner(doc: &Document, p: &Value, base: LinkBase<'_>, saving: 
             let options = vectorcraft_eps::AiEditingOptions {
                 title: doc.info_title().to_owned(),
                 created: doc.metadata.created.or(created),
+                effect_pixels: true,
                 ..Default::default()
             };
             // Colors are worked out in the document's own spaces, whichever document is in front.

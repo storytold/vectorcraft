@@ -2919,11 +2919,11 @@ fn placed_layers_keep_their_masks_and_are_clipped_to_the_canvas() {
     let g = placed(&s, &r);
     assert!(matches!(g.kind, NodeKind::Group { clip: true, .. }), "{r}");
     let kids = g.children().unwrap();
-    let b = kids[0].geometric_bounds_with(&s.doc().unwrap().doc.symbol_boxes()).unwrap();
-    assert!(matches!(kids[0].kind, NodeKind::Path { clipping: true, .. }));
+    let b = kids[2].geometric_bounds_with(&s.doc().unwrap().doc.symbol_boxes()).unwrap();
+    assert!(matches!(kids[2].kind, NodeKind::Path { clipping: true, .. }));
     assert_eq!((b.x0, b.y0, b.x1, b.y1), (46.0, 46.0, 54.0, 54.0), "the clipping path is the canvas");
-    assert_eq!(kids[1..].iter().map(|c| name(c)).collect::<Vec<_>>(), ["Bottom", "Over"]);
-    assert_eq!(pixels_of(&s, &kids[2]).0, (44.0, 44.0));
+    assert_eq!(kids[..2].iter().map(|c| name(c)).collect::<Vec<_>>(), ["Bottom", "Over"]);
+    assert_eq!(pixels_of(&s, &kids[1]).0, (44.0, 44.0));
     // A hidden layer that reaches past the canvas clips the group too, so showing it later draws
     // only the canvas. Left out, it doesn't.
     let mut hidden = layer("Hidden", [-2, -2, 6, 6], [0, 255, 0, 255]);
@@ -2933,7 +2933,7 @@ fn placed_layers_keep_their_masks_and_are_clipped_to_the_canvas() {
     let r = r.unwrap();
     let g = placed(&s, &r);
     assert!(matches!(g.kind, NodeKind::Group { clip: true, .. }), "{r}");
-    assert_eq!(g.children().unwrap()[1..].iter().map(|c| (name(c), c.visible)).collect::<Vec<_>>(), [("Bottom", true), ("Hidden", false)]);
+    assert_eq!(g.children().unwrap()[..2].iter().map(|c| (name(c), c.visible)).collect::<Vec<_>>(), [("Bottom", true), ("Hidden", false)]);
     let (s, r) = place(&f, json!({"layers": true}));
     assert!(matches!(placed(&s, &r.unwrap()).kind, NodeKind::Group { clip: false, .. }));
 }
@@ -3856,6 +3856,52 @@ fn the_layer_options_leave_the_file_on_disk() {
     }
     assert_eq!(read_whole("document.psdInfo", json!({})), [""; 0]);
     assert_eq!(read_whole("document.open", json!({"colorMode": "cmyk"})), [""; 0]);
+}
+
+/// A file larger than Place holds stays on disk whatever part of it is placed, and comes in as from memory.
+/// A linked one keeps the size and hash of its file. One that changes while its layers are read places nothing.
+#[test]
+fn a_large_file_is_placed_from_disk_as_from_memory() {
+    let mut f = comps_file();
+    // The reader stops at the end of the merged image.
+    f.resize(MAX_HELD_DRAWING as usize + 1, 0);
+    let (_dir, path) = on_disk(&f);
+    let name = path.to_string_lossy().into_owned();
+    let placed = |p: Value| {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+        super::access::FILES_READ.with(|r| r.borrow_mut().clear());
+        s.execute("file.place", &p).unwrap();
+        let read = super::access::FILES_READ.with(|r| r.take());
+        let doc = &s.doc().unwrap().doc;
+        let images: Vec<_> = doc.images.iter().map(|(key, blob)| (key.clone(), blob.bytes.to_vec())).collect();
+        (read, serde_json::to_value(&doc.layers).unwrap(), images)
+    };
+    let data = vectorcraft_format::base64_encode(&f);
+    for p in [json!({"link": false}), json!({"layers": true}), json!({"layers": true, "hiddenLayers": true, "layerComp": 1})] {
+        let (read, objects, images) = placed(merge(json!({"path": name}), p.clone()));
+        assert_eq!(read, [""; 0], "{p}");
+        let (_, held, held_images) = placed(merge(json!({"name": "layers.psd", "dataBase64": data}), p.clone()));
+        assert_eq!(objects, held, "{p}");
+        assert!(images == held_images, "{p}: the images differ");
+    }
+
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+    super::access::FILES_READ.with(|r| r.borrow_mut().clear());
+    s.execute("file.place", &json!({"path": name})).unwrap();
+    assert_eq!(super::access::FILES_READ.with(|r| r.take()), [""; 0]);
+    let st = s.doc().unwrap();
+    let [id] = st.selection.objects[..] else { panic!("one object is placed") };
+    let NodeKind::Image(image) = &st.doc.node(id).unwrap().kind else { panic!("not an image") };
+    let (link, whole) = (image.link.as_ref().unwrap(), crate::cmd::links::link_info(&name, &f));
+    assert_eq!((&link.path, link.size, &link.hash), (&whole.path, whole.size, &whole.hash));
+
+    let nodes = st.doc.node_count();
+    let job = s.prepare_place(&json!({"path": name, "layers": true})).unwrap().with_file(std::sync::Arc::new(OpenFile::open(&path).unwrap()));
+    std::fs::write(&path, comps_file()).unwrap();
+    assert_eq!(job.read().err().map(|e| e.to_string()), Some(vectorcraft_doc::source::SourceError::Changed.to_string()));
+    assert_eq!(s.doc().unwrap().doc.node_count(), nodes);
 }
 
 /// A layer comp reads its settings and the shape's vector mask at their offsets on disk.

@@ -87,7 +87,7 @@ pub(crate) fn params(cx: &EffectCx, effect: bool) -> Vec<Param> {
             .visible_when("resolutionPreset", "other")
             .unit(UnitKind::PixelsPerInch),
         Param::new("colorModel", tl!("Color Model:"), ParamKind::choice(options(&models), models.first().map(|(id, _)| id.to_string()))),
-        Param::new("background", tl!("Background:"), ParamKind::radio(options(&backgrounds), Some("white".into()))),
+        Param::new("background", tl!("Background:"), ParamKind::radio(options(&backgrounds), Some("white".into()))).options_after_caption(),
         Param::section(tl!("Options")),
     ];
     rows.push(if effect {

@@ -8,7 +8,7 @@ use vectorcraft_three_d::fold::{Blank, Issue, fold, pick};
 
 use super::super::super::{CommandSpec, bad, cmd, finite_numbers, has_doc, number_or};
 use super::check::{TOLERANCE, document_lines, found, issue_rows, lines, tolerance};
-use super::roles::{RoleTable, can_carry};
+use super::roles::RoleTable;
 use crate::{Result, Session};
 
 const FOLD: &str = "addon.packaging.fold";
@@ -32,13 +32,13 @@ pub fn fold_source(d: &Document) -> (Vec<Blank>, Vec<Issue>) {
 }
 
 /// The objects the print on a folded blank leaves out: the layers that do not print and, unless
-/// `fold_lines`, every object with a line role.
+/// `fold_lines`, every object whose role stroke draws.
 pub fn print_hidden(d: &Document, fold_lines: bool) -> Vec<NodeId> {
     fn walk(n: &Node, table: &RoleTable, fold_lines: bool, out: &mut Vec<NodeId>) {
         match &n.kind {
             NodeKind::Layer { printable: false, .. } => out.push(n.id),
             NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } => children.iter().for_each(|c| walk(c, table, fold_lines, out)),
-            _ if !fold_lines && can_carry(n) && table.role_of(n).is_some() => out.push(n.id),
+            _ if !fold_lines && table.drawn_role_of(n).is_some() => out.push(n.id),
             _ => {}
         }
     }

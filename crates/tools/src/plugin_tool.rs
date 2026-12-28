@@ -144,6 +144,8 @@ pub fn info(p: &Plugin) -> Option<&'static ToolInfo> {
     }
     let icon = m.icon.as_deref().and_then(|i| plugin::ICONS.iter().copied().find(|k| *k == i)).or_else(|| plugin::ICONS.first().copied())?;
     let id = tool_id(&m.id);
+    // The icon a tool draws itself goes by the tool's id.
+    let icon = if m.icon_svg.is_some() { id } else { icon };
     let name = display_name(&m.name);
     let label = if !name.chars().any(shows) {
         id
@@ -688,6 +690,8 @@ impl Tool for PluginTool {
         if replaced || self.stopped() || last.view.revision.0 != cx.revision.0 || !p.manifest().permissions().contains(&Permission::UiHover) {
             return self.guides.clear();
         }
+        // A tool that stopped and was chosen again has no document for its state yet.
+        self.settle(&p, cx.revision.0);
         self.unsaid = self.hover_event(cx, &p, Gesture { kind: EventKind::HoverEnd, ..last.gesture }).pop();
     }
 
@@ -1262,6 +1266,27 @@ mod tests {
         assert_eq!(names(&fail(&mut t, MAX_FAILURES)), ["status"]);
     }
 
+    /// What a hover end leaves after the stopped tool is chosen again belongs to the document, so the next press gets it.
+    #[test]
+    fn a_hover_end_of_a_restarted_tool_keeps_its_state_for_the_press() {
+        let (d, s, p) = (Document::new(100.0, 100.0), Selection::default(), Default::default());
+        let mut cx = cx(&d, &s, &p);
+        cx.revision.0 = 7;
+        let id = "tools.hover.restarted";
+        let left = json!({"left": true});
+        install(&module::tool(&manifest(id, hovering(&[])), &[("hover", ""), ("hoverEnd", r#"{"state":{"left":true}}"#), ("down", "{}")]));
+        let mut t = PluginTool::new(id, Map::new());
+        for x in 1..=MAX_FAILURES {
+            t.pointer(&cx, &ev(PointerKind::Move, f64::from(x), 1.0));
+        }
+        assert!(t.stopped());
+        t.chosen_again(&cx);
+        t.hover_ended(&cx);
+        assert_eq!(t.state, (7, left.clone()));
+        t.pointer(&cx, &ev(PointerKind::Down, 1.0, 1.0));
+        assert_eq!(t.state, (7, left), "the press keeps it");
+    }
+
     /// A refused release restores prior hover failures and defers the stop message.
     #[test]
     fn a_refused_release_keeps_hover_failures_separate() {
@@ -1626,6 +1651,18 @@ mod tests {
         assert!(crate::catalog::all_tools().all(|t| !t.id.starts_with(PREFIX)), "the built-in tools stay as they are");
         let (d, s, p) = (Document::new(100.0, 100.0), Selection::default(), Default::default());
         assert_eq!(crate::create("plugin.tools.listed").cursor(&cx(&d, &s, &p), Point::ZERO, Mods::default()), Cursor::Pen);
+    }
+
+    /// A tool that draws its own icon has its id as the icon's name, and the named icon again once
+    /// a version without the drawing takes its place.
+    #[test]
+    fn a_tool_with_its_own_icon_names_it_after_itself() {
+        let svg = r#"<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" fill="teal"/></svg>"#;
+        let icon = || crate::tool_info("plugin.tools.drawn").unwrap().icon;
+        answering("tools.drawn", json!({"icon": "star", "iconSvg": svg}), &[("down", "{}")]);
+        assert_eq!(icon(), "plugin.tools.drawn");
+        answering("tools.drawn", json!({"icon": "star"}), &[("down", "{}")]);
+        assert_eq!(icon(), "star");
     }
 
     #[test]

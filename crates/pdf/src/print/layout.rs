@@ -243,8 +243,9 @@ impl<'a> Blanks<'a> {
                 return true;
             }
         }
-        let (r, members) = match children.split_first() {
-            Some((clip, members)) if n.clips() => {
+        let clip_at = n.clipping_path_index();
+        let r = match n.clipping_path() {
+            Some(clip) => {
                 // The clipping path draws only the parts it paints as a clip.
                 let paint = clip.clip_paint();
                 // The document doesn't hold these objects, so what is measured by their addresses
@@ -258,12 +259,13 @@ impl<'a> Blanks<'a> {
                 let Some(shown) = clip.clip_box(Some(&self.measure.roomy)).map(|b| b.intersect(r)).filter(|b| b.area() > 0.0) else {
                     return false;
                 };
-                (shown, members)
+                shown
             }
-            _ => (r, children.as_slice()),
+            None => r,
         };
+        let members = || children.iter().enumerate().filter(|(i, _)| Some(*i) != clip_at).map(|(_, c)| c);
         // Some effects of the layer or group draw where its members draw nothing.
-        members.iter().any(|c| self.draws(c, r)) || (self.effects_draw(n) && members.iter().any(|c| covers(&self.measure, c, r)))
+        members().any(|c| self.draws(c, r)) || (self.effects_draw(n) && members().any(|c| covers(&self.measure, c, r)))
     }
 
     /// Does the box of `n`, or what its effects paint past it, reach into `r`?

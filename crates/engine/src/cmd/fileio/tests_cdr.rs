@@ -21,7 +21,7 @@ fn versions_3_and_4_open_and_place_as_editable_art() {
             let r = open_bytes(&mut s, name, &bytes, None).unwrap();
             assert_eq!(r["format"], "cdr", "{version} {name}");
             let w: Vec<&str> = r["warnings"].as_array().unwrap().iter().filter_map(|w| w.as_str()).collect();
-            assert!(w.iter().any(|w| w.contains("CDR blends, drop shadows")) && !w.iter().any(|w| w.contains("damaged")), "{version}: {w:?}");
+            assert!(w.iter().any(|w| w.contains("CDR drop shadows, extrusions")) && !w.iter().any(|w| w.contains("damaged")), "{version}: {w:?}");
             // The object left out lies in no PowerClip frame.
             assert!(!w.iter().any(|w| w.contains("PowerClip")), "{version}: {w:?}");
         }
@@ -256,7 +256,7 @@ fn a_linear_cdr_fountain_opens_and_places_with_its_original_inks_and_midpoint() 
     s.execute("file.new", &json!({"width":160,"height":100})).unwrap();
     s.execute("file.place", &json!({"name":"gradient.cdr", "dataBase64":vectorcraft_format::base64_encode(&file)})).unwrap();
     let p = paths(&s.doc().unwrap().doc);
-    let [clip, shape] = p.as_slice() else { panic!("expected a page clip and the filled shape") };
+    let [shape, clip] = p.as_slice() else { panic!("expected the filled shape and a page clip on top") };
     assert!(matches!(clip.kind, NodeKind::Path { clipping: true, .. }));
     let placed = fountain_paint(shape);
     assert_eq!(placed.gradient, opened.gradient);
@@ -391,7 +391,7 @@ fn a_cdr_fountain_keeps_editable_stop_opacity_through_open_place_and_render() {
     s.execute("file.new", &json!({"width":160,"height":100})).unwrap();
     s.execute("file.place", &json!({"name":"alpha.cdr","dataBase64":vectorcraft_format::base64_encode(&file)})).unwrap();
     let placed = paths(&s.doc().unwrap().doc);
-    let [mask, shape] = placed.as_slice() else { panic!("expected a page clip and the gradient") };
+    let [shape, mask] = placed.as_slice() else { panic!("expected the gradient and a page clip on top") };
     assert!(matches!(mask.kind, NodeKind::Path { clipping: true, .. }));
     assert_eq!(fountain_paint(shape).gradient, paint.gradient);
 }

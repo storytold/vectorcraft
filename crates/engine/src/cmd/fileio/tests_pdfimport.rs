@@ -167,7 +167,7 @@ fn linked_pages_keep_one_buffer_without_much_spare_room() {
 fn a_canceled_read_of_editing_data_alone_is_a_cancel() {
     use vectorcraft_doc::cancel::{self, CancelToken};
     let decoded = Ok(vectorcraft_testkit::ai::sample_data());
-    let read = || super::load::editing_copy_alone(&decoded, &LoadOptions::default(), Default::default(), None);
+    let read = || super::load::editing_copy_alone(&decoded, &LoadOptions::default(), Default::default(), None, true);
     assert!(read().is_ok());
     let token = CancelToken::new();
     token.cancel();

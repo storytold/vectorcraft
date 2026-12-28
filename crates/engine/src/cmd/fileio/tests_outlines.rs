@@ -304,6 +304,63 @@ fn stroked_type_that_only_clips_within_a_painted_clipping_path_becomes_outlines(
     }
 }
 
+/// In a stroked layer that a painted clipping path paints whole, stroked type that is the clipping path
+/// of a clip group paints and stays type. In a group that is that clipping path it gives only its shape,
+/// so it becomes outlines. The stroked type that paints beside the layer stays type.
+#[test]
+fn stroked_type_that_only_clips_in_a_layer_painted_whole_becomes_outlines() {
+    for (grouped, left) in [(false, 1), (true, 0)] {
+        let mut d = Document::new(200.0, 200.0);
+        let painting = stroked(label(&mut d, "H", (4.0, 40.0), Color::BLACK));
+        let inner = stroked(label(&mut d, "I", (40.0, 40.0), Color::BLACK));
+        let ids = [painting.id, inner.id];
+        let mut region = if grouped { group(&mut d, vec![inner]) } else { inner };
+        region.set_clipping_path(true);
+        let window = square(&mut d, Rect::new(36.0, 0.0, 60.0, 60.0), Color::BLACK);
+        let mut nested = group(&mut d, vec![region, window]);
+        nested.set_clips(true);
+        let mut within = Node::layer(d.alloc_id(), "Within", LayerColor::Preset(0));
+        within.children_mut().unwrap().push(Arc::new(nested));
+        let stroke = StrokeLayer::new(Paint::solid(Color::BLACK), 1.0);
+        within.appearance = Appearance { items: vec![AppearanceItem::Stroke(stroke)], ..Appearance::default() }.into();
+        let mut clip = group(&mut d, vec![painting, within]);
+        clip.extras_mut().clip_pieces = true;
+        clip.set_clipping_path(true);
+        let block = square(&mut d, Rect::new(0.0, 0.0, 60.0, 60.0), Color::BLACK);
+        let mut art = group(&mut d, vec![clip, block]);
+        art.set_clips(true);
+        let d = with_word(d, art, Affine::translate((10.0, 10.0)) * Affine::scale(3.0));
+
+        let (out, warnings) = outlined(&d);
+        assert_eq!(ids.map(|id| count(&out, |n| is_type(n) && n.id == id)), [1, left], "in a group: {grouped}");
+        assert_eq!(warnings, [HELD], "in a group: {grouped}");
+    }
+}
+
+/// Clip groups nested in the clipping paths of others, each with a fill and a stroke, are searched once
+/// each: a search of both paints at every level would not end.
+#[test]
+fn nested_painted_clipping_paths_are_searched_once_each() {
+    use std::collections::HashSet;
+    const LEVELS: usize = 60;
+    let mut d = Document::new(200.0, 200.0);
+    let block = square(&mut d, Rect::new(0.0, 0.0, 60.0, 60.0), Color::BLACK);
+    let (block_id, absent) = (block.id, d.alloc_id());
+    let mut art = block;
+    for _ in 0..LEVELS {
+        let mut region = group(&mut d, vec![art]);
+        region.extras_mut().clip_pieces = true;
+        region.set_clipping_path(true);
+        art = group(&mut d, vec![region]);
+        art.set_clips(true);
+        art.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::BLACK), 1.0).into();
+    }
+    let mut searched = HashSet::new();
+    assert!(!super::outlines::paints_in(&art, absent, &mut searched));
+    assert_eq!(searched.len(), LEVELS);
+    assert!(super::outlines::paints_in(&art, block_id, &mut HashSet::new()));
+}
+
 /// A group with type of two colors, painted by `ap`, whose fill or stroke at `row` has `effect`.
 fn two_colors(d: &mut Document, mut ap: Appearance, row: usize, effect: Effect) -> Node {
     let mut word = label(d, "Hi", (0.0, 40.0), Color::BLACK);

@@ -58,6 +58,7 @@ impl Document {
             color_mode,
             normal_char_default_color,
             canvas,
+            canvas_center,
             artboards,
             layers: _,
             swatches,
@@ -99,6 +100,7 @@ impl Document {
             color_profiles,
             profile_owners: _,
             export_settings,
+            large_canvas,
             extra,
             slices,
             slices_clip_to_artboard,
@@ -126,6 +128,9 @@ impl Document {
             inline_cycles: _,
             kept_inline_sizes: _,
             mounted_art: _,
+            clipping_replacements: _,
+            clipping_copies: _,
+            numbered_starts: _,
             link_given: _,
             prepared_placed: _,
             editable_read: _,
@@ -148,6 +153,7 @@ impl Document {
             && *color_mode == other.color_mode
             && *normal_char_default_color == other.normal_char_default_color
             && *canvas == other.canvas
+            && *canvas_center == other.canvas_center
             && *artboards == other.artboards
             && *swatches == other.swatches
             && *swatch_groups == other.swatch_groups
@@ -199,6 +205,7 @@ impl Document {
             && *layers_open == other.layers_open
             && *color_profiles == other.color_profiles
             && *export_settings == other.export_settings
+            && *large_canvas == other.large_canvas
             && *extra == other.extra
             && *slices == other.slices
             && *slices_clip_to_artboard == other.slices_clip_to_artboard
@@ -293,6 +300,31 @@ impl Document {
         Point::new(ab.rect.x0, ab.rect.y0) + self.artboard_ruler_origins.get(&ab.id).copied().unwrap_or(Vec2::ZERO)
     }
 
+    /// Center of the union of all artboards (or [`Point::ORIGIN`] when there are none).
+    pub fn artboards_center(&self) -> Point {
+        self.artboards.iter().map(|a| a.rect).reduce(|a, b| a.union(b)).map_or(Point::ORIGIN, |r| r.center())
+    }
+
+    /// Sets [`Self::canvas_center`] to the center of all current artboards, and switches to Large
+    /// Canvas mode when the union of those artboards exceeds [`crate::DRAWING_AREA_SIDE`].
+    pub fn recenter_canvas(&mut self) {
+        if let Some(u) = self.artboards.iter().map(|a| a.rect).reduce(|a, b| a.union(b)) {
+            self.canvas_center = Some(u.center());
+            if !self.canvas.is_infinite() && (u.width() > crate::DRAWING_AREA_SIDE || u.height() > crate::DRAWING_AREA_SIDE) {
+                self.large_canvas = true;
+            }
+        } else {
+            self.canvas_center = Some(Point::ORIGIN);
+        }
+    }
+
+    /// Ensure the document has a fixed canvas center, initializing it from the artboards if unset.
+    pub fn ensure_canvas_center(&mut self) {
+        if self.canvas_center.is_none() {
+            self.recenter_canvas();
+        }
+    }
+
     /// A new RGB document with one artboard of `size` and one layer ("Layer 1").
     pub fn new(width: f64, height: f64) -> Self {
         Self::new_with_mode(width, height, ColorMode::Rgb)
@@ -313,6 +345,7 @@ impl Document {
             color_mode: mode,
             normal_char_default_color: None,
             canvas: CanvasKind::Standard,
+            canvas_center: Some(Point::new(width / 2.0, height / 2.0)),
             artboards: vec![Artboard {
                 id: 1,
                 name: "Artboard 1".into(),
@@ -365,6 +398,7 @@ impl Document {
             color_profiles: ColorProfiles::default(),
             profile_owners: Default::default(),
             export_settings: Default::default(),
+            large_canvas: width > crate::DRAWING_AREA_SIDE || height > crate::DRAWING_AREA_SIDE,
             extra: Default::default(),
             slices: vec![],
             slices_clip_to_artboard: true,
@@ -392,6 +426,9 @@ impl Document {
             inline_cycles: Default::default(),
             kept_inline_sizes: Default::default(),
             mounted_art: vec![],
+            clipping_replacements: vec![],
+            clipping_copies: vec![],
+            numbered_starts: vec![],
             link_given: Default::default(),
             prepared_placed: Default::default(),
             editable_read: None,
@@ -922,7 +959,9 @@ impl Document {
 
     /// Remove the nodes `ids` names, as [`Document::remove_many`] does, and put the node that `make`
     /// builds from them (in the order of `ids`) in the parent of the last of them, at that node's
-    /// index less the number of listed nodes below it there. Returns the new node's id.
+    /// index less the number of listed nodes below it there. Returns the new node's id. A clipping
+    /// path wrapped alone is recorded in [`Self::clipping_replacements`] as replaced by a new node
+    /// that has a shape to clip by.
     ///
     /// It fails and leaves the document as it was when that takes the last source a Template
     /// Repeater around the listed nodes can place ([`crate::RepeatSpec::has_template_source`]).
@@ -940,6 +979,7 @@ impl Document {
         let below = |parent: &[usize], index: usize| places.get(parent).map_or(0, |kids| kids.partition_point(|(j, _)| *j < index));
         let to: Vec<usize> = up.iter().enumerate().map(|(l, &j)| j.saturating_sub(below(&up[..l], j))).collect();
         let at = i.saturating_sub(below(&up, i));
+        let mask = self.node_at(&up).and_then(Node::clipping_path).map(|n| n.id).filter(|mask| ids == [*mask]);
         let before = self.before_losing_sources(places.keys().map(Vec::as_slice));
         let node = if needs_path {
             // Build from the original nodes before mutating the tree so a refused replacement is atomic.
@@ -962,6 +1002,9 @@ impl Document {
             make(self.take(places, ids.len())?)
         };
         let id = node.id;
+        if let Some(mask) = mask.filter(|_| takes_clipping_role(&node)) {
+            self.clipping_replacements.push((mask, id));
+        }
         let children = self.children_at(&to).ok_or_else(|| DocError::Invalid("the container of the listed objects is gone".into()))?;
         let at = at.min(children.len());
         children.insert(at, Arc::new(node));
@@ -1057,11 +1100,29 @@ impl Document {
     /// Put each list of nodes in `items` directly above its anchor (`replace`: in its place), in
     /// list order, in one pass over the children of each parent. Each anchor is listed once and none
     /// lies inside another. For an anchor that is not in the tree, is listed twice or lies inside
-    /// another listed anchor, it fails with `NoNode` and leaves the document as it was.
+    /// another listed anchor, it fails with `NoNode` and leaves the document as it was. A clipping
+    /// path replaced by one node that has a shape to clip by, in a clip that keeps other members, is
+    /// recorded in [`Self::clipping_replacements`].
     pub fn insert_beside(&mut self, items: Vec<(NodeId, Vec<Node>)>, replace: bool) -> Result<(), DocError> {
         let anchors: Vec<NodeId> = items.iter().map(|(id, _)| *id).collect();
         let places = self.places(&anchors, true, |k| !replace || items[k].1.iter().any(|n| n.path_data().is_some()))?;
         let mut lists: Vec<Vec<Node>> = items.into_iter().map(|(_, nodes)| nodes).collect();
+        let listed: std::collections::HashSet<NodeId> = anchors.iter().copied().collect();
+        let mut replaced = vec![];
+        for (up, kids) in places.iter().filter(|_| replace) {
+            let Some(clip) = self.node_at(up) else { continue };
+            let Some(mask) = clip.clipping_path_index() else { continue };
+            let removed = kids.iter().filter(|(_, k)| lists[*k].is_empty()).count();
+            // With all the art removed beside the path, what replaces it would clip nothing.
+            if let Some((_, k)) = kids.iter().find(|(i, _)| *i == mask)
+                && let [new] = lists[*k].as_slice()
+                && clip.children().is_some_and(|c| c.len() > removed + 1)
+                && !listed.contains(&new.id)
+                && takes_clipping_role(new)
+            {
+                replaced.push((anchors[*k], new.id));
+            }
+        }
         self.edit_children(places, |k, anchor, children| {
             if !replace {
                 children.push(anchor);
@@ -1069,6 +1130,7 @@ impl Document {
             let nodes = lists.get_mut(k).map(std::mem::take).unwrap_or_default();
             children.extend(nodes.into_iter().map(Arc::new));
         })?;
+        self.clipping_replacements.append(&mut replaced);
         self.index.clear();
         Ok(())
     }
@@ -1420,6 +1482,12 @@ impl Document {
             _ => LAYER_COLORS[0].1,
         }
     }
+}
+
+/// Whether `n`, put in the place of a clipping path, clips in its place: it has a shape to clip by
+/// and is not a layer.
+fn takes_clipping_role(n: &Node) -> bool {
+    !n.is_layer() && n.has_clip_shapes()
 }
 
 #[cfg(test)]

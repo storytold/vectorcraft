@@ -134,7 +134,9 @@ fn a_clipped_tinted_tile_needs_room_for_the_converted_tile() {
     let id = d.layers[0].children().unwrap()[0].id;
     d.node_mut(id).unwrap().extras_mut().colorize = Some(Box::new(Paint::solid(Color::rgb(1.0, 0.0, 0.0))));
     let d = clipped(d);
-    let draw = |room| paint::with_decode_room(room, || view(&d, 1.0, 0, &hard_pixels()));
+    // On white: the colorized pixels differ in their opacity alone.
+    let opts = RenderOptions { background: Some([255; 4]), ..hard_pixels() };
+    let draw = |room| paint::with_decode_room(room, || view(&d, 1.0, 0, &opts));
     let small_copy = draw(5_000_000);
     let whole_tile = draw(10_000_000);
     let at = 20 * 100 + 20;

@@ -29,6 +29,33 @@ fn layered_tiff_resource_scan_respects_allocation_allowance() {
     assert!(recover(b"cut short", Some(&resources), 1 << 30).is_none());
 }
 
+/// The count of a compressed row says how far the next one is, not how much of it is read.
+#[test]
+fn a_row_count_of_many_bytes_reads_what_the_row_needs() {
+    use vectorcraft_doc::cancel::{CancelToken, ProgressSink, scope};
+    use vectorcraft_doc::source::{OpenFile, Source};
+    let count = 8usize << 20;
+    let dir = tempfile::tempdir().unwrap();
+    // Bytes that give no pixels may also come first, and are read then.
+    for (before, few) in [(0, true), (3 << 20, false)] {
+        let mut image = [&[0, 1][..], &(count as u32).to_be_bytes()].concat();
+        image.resize(6 + before, 0x80);
+        image.extend([3, 10, 20, 30, 40]);
+        image.resize(6 + count, 0x80);
+        let bytes = psd(2, 1, (4, 1), 8, 1, &[], &[], &[], &image);
+        let path = dir.path().join(format!("{before}.psb"));
+        std::fs::write(&path, &bytes).unwrap();
+        let open = OpenFile::open(&path).unwrap();
+        let read = std::rc::Rc::new(std::cell::Cell::new(0));
+        let seen = std::rc::Rc::clone(&read);
+        let sink: ProgressSink = std::rc::Rc::new(move |done, _, _| seen.set(done));
+        let shown = scope(&CancelToken::new(), Some(sink), || decode(Source::File(&open), 1 << 30, naive)).unwrap();
+        let pixels: Vec<_> = shown.pixels().map(|p| p.0).collect();
+        assert_eq!(pixels, [10, 20, 30, 40].map(|v| [v, v, v, 255]), "{before} bytes first");
+        assert_eq!(read.get() < 3 << 20, few, "{} bytes read, {before} bytes first", read.get());
+    }
+}
+
 #[test]
 fn cmyk_psd_native_budget_keeps_the_rgba_fallback_available() {
     let bytes = psd(1, 4, (2, 1), 16, 4, &[], &[], &[], &raw(&[&[0xff; 4], &[0xff; 4], &[0xff; 4], &[0; 4]]));

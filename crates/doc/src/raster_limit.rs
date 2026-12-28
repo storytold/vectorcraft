@@ -111,7 +111,12 @@ pub fn drawn_whole_limit(allowance: u64, w: u32, h: u32) -> u64 {
 /// The most memory decoding `len` bytes of image data may take: [`max_raster_alloc`], and past
 /// [`MAX_RASTER_ALLOC`] no more than data of that length can stand for.
 pub fn allowance_for_len(len: usize) -> u64 {
-    max_raster_alloc().min((len as u64).saturating_mul(MAX_EXPANSION).max(MAX_RASTER_ALLOC))
+    max_raster_alloc().min(most_decoded(len as u64).max(MAX_RASTER_ALLOC))
+}
+
+/// The most RGBA bytes that `len` bytes of image data can stand for.
+pub fn most_decoded(len: u64) -> u64 {
+    len.saturating_mul(MAX_EXPANSION)
 }
 
 /// Whether the reader that keeps the inks or the alpha of image `bytes` can take its samples within

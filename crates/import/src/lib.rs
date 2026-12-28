@@ -18,6 +18,7 @@
 //! - `affinity`: Affinity documents; `freehand`: FreeHand drawings.
 //! - `cdr`: `.cdr` drawings of versions 1 to 27 and `.cdt` templates, and `.cmx` files with 32-bit
 //!   coordinates.
+//! - `blend_depth`: the blends an import nests deeper than a document keeps.
 #![forbid(unsafe_code)]
 #![doc(test(attr(forbid(unsafe_code))))]
 
@@ -25,6 +26,7 @@ pub mod affinity;
 #[cfg(any(test, all(feature = "avif", not(target_arch = "wasm32"))))]
 mod avifbox;
 pub mod avifread;
+mod blend_depth;
 mod bmpread;
 mod boxparts;
 mod by_rows;

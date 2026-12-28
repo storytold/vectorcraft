@@ -531,9 +531,9 @@ fn container_fields_changed(a: &Node, b: &Node) -> bool {
     }
     match (kind, &b.kind) {
         (
-            NodeKind::Layer { color, template, printable, children: _, clip, preview, dim_images },
-            NodeKind::Layer { color: c, template: t, printable: p, children: _, clip: cl, preview: pr, dim_images: d },
-        ) => (color, template, printable, clip, preview, dim_images) != (c, t, p, cl, pr, d),
+            NodeKind::Layer { color, template, printable, children: _, clip, preview, dim_images, dim_all_art },
+            NodeKind::Layer { color: c, template: t, printable: p, children: _, clip: cl, preview: pr, dim_images: d, dim_all_art: da },
+        ) => (color, template, printable, clip, preview, dim_images, dim_all_art) != (c, t, p, cl, pr, d, da),
         (NodeKind::Group { children: _, clip: a }, NodeKind::Group { children: _, clip: b }) => a != b,
         (NodeKind::Compound { children: _, rule: a }, NodeKind::Compound { children: _, rule: b }) => a != b,
         (NodeKind::Blend { children: _, spec: a }, NodeKind::Blend { children: _, spec: b }) => a != b,
@@ -638,6 +638,11 @@ impl HistoryEntry {
     /// with a new number, and so does an edit merged into the newest step.
     pub fn serial(&self) -> u64 {
         self.serial
+    }
+
+    /// The number the step had when it was made, which Undo and Redo keep.
+    pub(crate) fn origin(&self) -> u64 {
+        self.origin
     }
 
     /// The step that undoing (redoing) the step `costs` came from makes: it keeps `doc`, the
@@ -827,6 +832,9 @@ pub struct History {
     pub byte_budget: usize,
     /// Counts the changes made in place to steps below the newest ([`History::put_back`]).
     pub(crate) rewrites: u64,
+    /// The highest [`HistoryEntry::origin`] of the undo steps let go while the document kept what
+    /// they did (trimmed, or removed by Clear History); 0 with none.
+    pub(crate) kept_through: u64,
     /// Between [`History::mark`] and [`History::release`] or [`History::put_back`].
     pub(crate) held: bool,
     /// The redo steps a new step cleared while held ([`History::clear_redo`]).
@@ -888,6 +896,7 @@ impl Default for History {
             limit: 0,
             byte_budget: default_history_budget(),
             rewrites: 0,
+            kept_through: 0,
             held: false,
             set_aside: None,
             symbol_edit_return: Default::default(),
@@ -1207,9 +1216,22 @@ impl History {
     /// Removes every undo and redo step, with the redo steps saved on entry to symbol editing. The
     /// caller prunes the bookmarks.
     pub(crate) fn clear_steps(&mut self) {
+        self.note_kept(self.undo.len());
         self.undo.clear();
         self.redo.clear();
         self.symbol_edit_return = Default::default();
+    }
+
+    /// Notes that the `n` oldest undo steps go while the document keeps what they did.
+    fn note_kept(&mut self, n: usize) {
+        let newest = self.undo.iter().take(n).map(HistoryEntry::origin).max();
+        self.kept_through = self.kept_through.max(newest.unwrap_or(0));
+    }
+
+    /// Whether Undo took back the step made with number `origin` ([`HistoryEntry::origin`]). A step
+    /// that was trimmed or cleared is still in effect.
+    pub(crate) fn undone(&self, origin: u64) -> bool {
+        origin > self.kept_through && !self.undo.iter().any(|e| e.origin == origin)
     }
 
     /// Start collecting trimmed script edits with an empty allocation and byte count.
@@ -1297,6 +1319,7 @@ impl History {
         if n == 0 {
             return;
         }
+        self.note_kept(n);
         let mut dropped: Vec<HistoryEntry> = self.undo.drain(..n).collect();
         if let Some(seen) = &mut self.seen_now {
             // A zero limit can remove even the newest step of the tracked state.

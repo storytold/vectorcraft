@@ -83,8 +83,9 @@ fn objects_that_geometry_effects_make_in_masks_come_from_the_budget() {
     draw_masks(&d, &mut n, &mut left);
     let shows = mask_count(&n);
     assert_eq!(shows, 3, "a group of the fill and the stroke, each an object of its own");
-    let made = shows + 2 * 3;
-    assert_eq!(left, 1000 - made, "the objects the effects make in the mask, and the three copies in each");
+    // Each becomes a compound path of the original and its three copies. The object of the mask was there before.
+    let made = shows - 1 + 2 * 4;
+    assert_eq!(left, 1000 - made, "the objects the effects make in the mask, and the members of each compound path");
 
     let mut shown = masked(1, Node::new(NodeId(4), NodeKind::SymbolInstance { symbol: "Copied".into(), xf: Affine::IDENTITY }));
     let mut left = 1000;

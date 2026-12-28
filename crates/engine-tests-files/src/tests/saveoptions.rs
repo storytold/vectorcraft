@@ -91,7 +91,8 @@ fn artboard_files_keep_the_clipping_path_of_a_layer() {
     let layer = &b.layers[0];
     let bounds: Vec<_> = layer.children().unwrap().iter().map(|c| c.geometric_bounds().unwrap().x0).collect();
     assert!(layer.clips());
-    assert_eq!(bounds, [10.0, 210.0]);
+    assert_eq!(bounds, [210.0, 10.0], "the clipping path is on top in an opened file");
+    assert_eq!(layer.clipping_path_index(), Some(1));
     // The clipping path alone is left out: it would widen the bounds of the file's art.
     let [a, b, _] = board_files(|layer| {
         layer.set_clips(true);

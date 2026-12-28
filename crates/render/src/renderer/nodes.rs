@@ -100,7 +100,7 @@ type SharedRuns = Vec<(std::ops::Range<usize>, std::ops::Range<usize>)>;
 /// whether placed documents are crossed ([`vectorcraft_doc::placed_document::Crossed`]), since the
 /// art its effects make from a placed document in it is the crossed box then. Placed documents are
 /// crossed only in a mode. A node's address is aligned to 8 bytes, so no other node has that key.
-fn geom_key(a: &Node) -> usize {
+pub(crate) fn geom_key(a: &Node) -> usize {
     let at = std::ptr::from_ref(a) as usize;
     match a.kind {
         NodeKind::Path { .. } | NodeKind::Compound { .. } => at,
@@ -656,7 +656,7 @@ impl Renderer {
         self.moved_strokes.clear();
         self.char_strokes.clear();
         self.effect_strokes.clear();
-        self.type_edges.clear();
+        self.clear_drawn_pixels();
         self.stroke_slices.clear();
         self.moved_slices.clear();
         self.geom.clear();
@@ -669,12 +669,17 @@ impl Renderer {
         self.snapped_clips.clear();
         self.letters_grids.clear();
         self.clip_paints.clear();
-        self.shadows.clear();
-        self.pixel_fx.clear();
         self.placed_arts.clear();
         self.live.clear();
         self.shown_bounds.clear();
         self.let_go_of_measured();
+    }
+
+    /// Clear cached shadows, raster effects and type edge rasters. The source geometry stays.
+    pub(crate) fn clear_drawn_pixels(&mut self) {
+        self.shadows.clear();
+        self.pixel_fx.clear();
+        self.type_edges.clear();
     }
 
     /// When a plug-in has been installed or removed since the last check
@@ -709,7 +714,7 @@ impl Renderer {
             self.pass_bounds.retain(|_, e| !holds_plugin_effect(&e.0) && !holds_instance(&e.0) && !crate::holds_placed_document(&e.0));
             self.let_go_of_pass_brush_art();
             self.pass_result_art.retain(|_, e| !holds_plugin_effect(&e.0) && !holds_instance(&e.0) && !crate::holds_placed_document(&e.0));
-            self.fx_geom.retain(|_, e| !effects::has_plugin_effect(&e.node));
+            self.fx_geom.retain(|e| !effects::has_plugin_effect(&e.node));
             // Symbol art can hold a plug-in effect.
             self.fx_stages.retain(|_, e| !effects::has_plugin_effect(&e.0) && !holds_instance(&e.0));
             self.fx_reach.retain(|_, e| !holds_plugin_effect(&e.group));
@@ -983,9 +988,10 @@ impl Renderer {
         if self.adds_nothing_strictly(f, a) {
             return;
         }
-        if f.patch_rejected() || self.skipped(f, a) {
+        if f.patch_rejected() || self.layer_is_full() || self.skipped(f, a) || self.past_made_art(f, a) {
             return;
         }
+        self.render_queued(ctx);
         // An image masked by one white shape painted straight into the shape, as an image in a
         // clip group is (envelopes with Preserve Shape Using Transparency cut distorted images into
         // many such pieces).
@@ -1110,6 +1116,8 @@ impl Renderer {
             self.backdrop.take(),
             std::mem::take(&mut self.clip_paths),
             self.picture.take(),
+            std::mem::take(&mut self.queued),
+            std::mem::take(&mut self.held),
         );
         let image_left_out = self.image_left_out.replace(false);
         let failures = crate::paint::decode_failures();
@@ -1156,7 +1164,7 @@ impl Renderer {
             || (!f.opts.mark_undecoded_images && crate::paint::decode_failures() > failures);
         self.image_left_out = image_left_out.map(|outer| outer || incomplete);
         let pm = self.finish(&mut mctx, self.raster);
-        (self.knockout, self.nested, self.backdrop, self.clip_paths, self.picture) = outer;
+        (self.knockout, self.nested, self.backdrop, self.clip_paths, self.picture, self.queued, self.held) = outer;
         self.shared_masks = shared_masks;
         self.isolation_settled = settled;
         if incomplete {
@@ -1216,6 +1224,13 @@ impl Renderer {
             return;
         }
         if fx::has_object_fx(a) {
+            if let NodeKind::Layer { template: true, dim_images: Some(p), dim_all_art: true, .. } = &a.kind
+                && f.opts.dim_templates
+                && !f.opts.skip_templates
+            {
+                let p = *p;
+                return self.with_template_dim(ctx, f, a, p, &mut |r, c, fr| r.draw_object_fx(c, fr, a, true));
+            }
             return self.draw_object_fx(ctx, f, a, true);
         }
         if let NodeKind::Text(t) = &a.kind
@@ -1262,10 +1277,11 @@ impl Renderer {
         } else if !n.is_container() {
             return;
         }
-        // Layer Options on screen: a layer whose Preview is off draws in outline, and Dim Images
-        // fades its images, a template's too (exports and thumbnails, which leave templates out,
-        // ignore both).
-        if let NodeKind::Layer { dim_images, .. } = &n.kind
+        // Layer Options on screen: a layer whose Preview is off draws in outline; Dim Images
+        // fades the images of a layer, and with Dim All Art enabled on a template layer it fades
+        // all of that layer's art (#11321). Exports and thumbnails, which leave templates out,
+        // ignore both.
+        if let NodeKind::Layer { dim_images, dim_all_art, .. } = &n.kind
             && f.opts.dim_templates
             && !f.opts.skip_templates
         {
@@ -1277,6 +1293,9 @@ impl Renderer {
                 return self.draw_node(ctx, &Frame { opts: &opts, ..*f }, n, force);
             }
             if let Some(p) = *dim_images {
+                if n.is_template() && *dim_all_art {
+                    return self.with_template_dim(ctx, f, n, p, &mut |r, c, fr| r.draw_layer_node(c, fr, n));
+                }
                 let outer = self.dim_images;
                 let dim = f32::from(p).clamp(0.0, 100.0) / 100.0;
                 self.dim_images = Some(outer.map_or(dim, |o| o.min(dim)));
@@ -1304,6 +1323,36 @@ impl Renderer {
             return;
         }
         self.draw_layer_node(ctx, f, n);
+    }
+
+    /// Runs `draw` inside a template layer's Dim All Art group, fading vectors, type, layer
+    /// effects, and images together to the smallest enclosing percentage.
+    fn with_template_dim(&mut self, ctx: &mut RenderContext, f: &Frame, n: &Node, p: u8, draw: &mut group::Content) {
+        let dim = f32::from(p).clamp(0.0, 100.0) / 100.0;
+        let outer = self.template_dim;
+        let base = outer.unwrap_or(1.0);
+        let eff = base.min(dim);
+        self.template_dim = Some(eff);
+        if base > 0.0 && eff >= base {
+            draw(self, ctx, f);
+        } else {
+            let blends = self.blends_through(f.symbols, n) || self.object_composite(f, n).1 != vectorcraft_color::BlendMode::Normal;
+            let comp = Composite { opacity: if base > 0.0 { eff / base } else { 0.0 }, blends, ..Default::default() };
+            self.group(ctx, f, comp, draw);
+        }
+        self.template_dim = outer;
+    }
+
+    /// The white fade still to apply to images inside the current Layer Options, after any
+    /// enclosing template group's opacity has already dimmed the whole layer.
+    pub(crate) fn image_fade(&self) -> Option<f32> {
+        let img = self.dim_images?;
+        let fade = match self.template_dim {
+            Some(tpl) if img < tpl && tpl > 0.0 => img / tpl,
+            Some(_) => 1.0,
+            None => img,
+        };
+        (fade < 1.0).then_some(fade)
     }
 
     /// [`Self::draw_node`] after culling and Layer Options.
@@ -2192,28 +2241,32 @@ impl Renderer {
         let mut run: (usize, Vec<Arc<Node>>) = (0, vec![]);
         elements(f, children, &mut |c| {
             let place = if c.extras().warp_piece { places.next() } else { None };
-            if c.extras().warp_piece && painted_straight(c) {
-                if effects::collapsed_warp_piece(c) {
-                    return;
+            let straight = c.extras().warp_piece && painted_straight(c);
+            if self.layer_is_full() || straight && effects::collapsed_warp_piece(c) {
+                return;
+            }
+            if straight
+                && let Some((&Some(image), sides)) = place
+                && let Some(drawn) = self.widened_piece(f, c, Some(*sides))
+            {
+                if image != run.0 {
+                    self.draw_warp_pieces(ctx, f, outline(run.0), std::mem::take(&mut run.1));
+                    run.0 = image;
                 }
-                if let Some((&Some(image), sides)) = place
-                    && let Some(drawn) = self.widened_piece(f, c, Some(*sides))
-                {
-                    if image != run.0 {
-                        self.draw_warp_pieces(ctx, f, outline(run.0), std::mem::take(&mut run.1));
-                        run.0 = image;
-                    }
+                if !self.layer_is_full() {
                     run.1.push(drawn);
-                    return;
                 }
+                return;
             }
             self.draw_warp_pieces(ctx, f, outline(run.0), std::mem::take(&mut run.1));
             // A piece over a backdrop, or given another look, reaches past its triangle too.
             let widened = self.widened_piece(f, c, None);
             let c = widened.as_ref().unwrap_or(c);
-            if self.skipped(f, c) {
+            if self.layer_is_full() || self.skipped(f, c) {
                 return;
             }
+            // The passes of an element open layers, so what the context holds is rendered before them.
+            self.render_queued(ctx);
             // Hard-edge coverage is binary, so an opaque fill replaces its knockout shape exactly.
             // This also serves supersampled exports. Analytical AA keeps the erase/add passes:
             // their intermediate rounding can differ from source-over at partially covered edges.
@@ -2230,8 +2283,9 @@ impl Renderer {
                 return self.knockout_once(ctx, f, c, backdrop.as_ref());
             }
             self.knockout_passes += u32::from(nests);
+            let made = self.made_drawn;
             self.knockout_pass(ctx, f, c, Compose::DestOut);
-            self.knockout_add(ctx, f, c, backdrop.as_ref());
+            self.drawing_again(made, |r| r.knockout_add(ctx, f, c, backdrop.as_ref()));
             self.knockout_passes -= u32::from(nests);
         });
         self.draw_warp_pieces(ctx, f, outline(run.0), run.1);
@@ -2245,10 +2299,14 @@ impl Renderer {
     /// gives the image's outer edge its coverage once however many pieces meet there. With it comes
     /// the area that they knock out, which reaches past an image that covers less than its pieces.
     fn draw_warp_pieces(&mut self, ctx: &mut RenderContext, f: &Frame, outline: Option<(&BezPath, &BezPath)>, mut pieces: Vec<Arc<Node>>) {
-        pieces.retain(|c| !self.skipped(f, c));
-        if pieces.is_empty() || f.patch_rejected() {
+        if pieces.is_empty() || f.patch_rejected() || self.layer_is_full() {
             return;
         }
+        pieces.retain(|c| !self.skipped(f, c));
+        if pieces.is_empty() {
+            return;
+        }
+        self.render_queued(ctx);
         let layer = |ctx: &mut RenderContext, clip: Option<&BezPath>, compose: Compose| {
             ctx.set_transform(f.view);
             ctx.set_fill_rule(fill_rule(FillRule::NonZero));
@@ -2272,8 +2330,9 @@ impl Renderer {
         self.nested += 1;
         let outer = std::mem::replace(&mut self.in_warp_run, true);
         for piece in &pieces {
+            let made = self.made_drawn;
             self.knockout_pass(ctx, f, piece, Compose::DestOut);
-            self.knockout_pass(ctx, f, piece, Compose::Plus);
+            self.drawing_again(made, |r| r.knockout_pass(ctx, f, piece, Compose::Plus));
         }
         self.in_warp_run = outer;
         self.nested -= 1;

@@ -35,7 +35,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 // PLAN: `IconId` / `Revision` / `dialog_id` / `HeldAnswer` paths below are assumed.
-use craft::behavior::IconId;
+use craft::behavior::{ColumnWidth, IconId};
 use craft::pages::range::{format_pages, parse_pages};
 use craft::pages::ui::range::PageRangeField;
 use craft::ui::buttons::IconButton;
@@ -44,7 +44,8 @@ use craft::ui::contract::{Bind, Entry, Props as _, Show as _, ShowContainer as _
 use craft::ui::dialog::{DialogId, DialogResult, DialogStack, HeldAnswer, HeldOk, StackDialog, dialog_id};
 use craft::ui::display::{Picture, PictureSize, Shade, Text};
 use craft::ui::form::Field;
-use craft::ui::layout_components::{Row, Stack};
+use craft::ui::layout::CellAlign;
+use craft::ui::layout_components::{Grid, Row, Stack};
 use craft::ui::list::ThumbSize;
 use craft::ui::patterns::form_dialogs::{FormDialog, PasswordFields, PasswordWords};
 use craft::ui::pickers::Select;
@@ -63,6 +64,9 @@ use crate::io;
 use crate::placing::ReadOrigin;
 
 pub(super) const KIND: &str = "importPdf";
+
+/// The preview with the page navigation, and the choices beside it or, in a narrow window, under it.
+const BESIDE: [ColumnWidth; 2] = [ColumnWidth::Content; 2];
 
 /// The longest side of the rendered page preview, in points; the picture shows it at its token size.
 const PREVIEW_PX: f64 = 200.0;
@@ -662,11 +666,12 @@ impl StackDialog for ImportPdfDialog {
     }
 }
 
-/// The pages form: the preview and page navigation on the left, the choices on the right.
+/// The pages form: the preview and page navigation, and the choices beside them, or under them where the window is too
+/// narrow for both.
 fn pages_body(ui: &mut egui::Ui, s: &mut State, preview: Option<&(Revision, Arc<egui::ColorImage>)>, token: u64, refusal: Option<&Label>) {
     let count = s.page_count;
     let current = s.page();
-    Row::new().show(ui, |ui, _| {
+    Grid::new(&BESIDE).cells(CellAlign::Top).show(ui, |ui, _| {
         Stack::new().show(ui, |ui, _| {
             if let Some((revision, image)) = preview {
                 let image = || (**image).clone();
@@ -866,10 +871,20 @@ fn is_pdf_place_extension(ext: &str) -> bool {
     matches!(ext, "pdf" | "ai" | "ait")
 }
 
+/// Returns the page count of an unencrypted PDF on disk when its page tree can be read.
+fn place_page_count(app: &VectorcraftApp, p: &Value) -> Option<usize> {
+    p.get("path").and_then(Value::as_str).filter(|path| is_pdf_place_extension(&fileio::extension(path)))?;
+    let (_, file, _) = crate::placing::on_disk_to_ask(app, p, |_, head| head.starts_with(b"%PDF-"))?;
+    let source = file.source();
+    let pages = vectorcraft_pdf::page_count(source).ok()?;
+    source.finish().ok()?;
+    pages
+}
+
 /// `file.place` with params `p` asks first (true) when they name a PDF (`.pdf`, `.ai`, `.ait`)
 /// with several pages or a password and no `page`.
 pub fn offer_place(app: &mut VectorcraftApp, p: &Value) -> bool {
-    if p.get("page").is_some() {
+    if p.get("page").is_some() || place_page_count(app, p) == Some(1) {
         return false;
     }
     let Some(PlaceSource { name, bytes, path, origin }) = place_source(app, p, is_pdf_place_extension) else { return false };
@@ -889,6 +904,9 @@ fn gives_password(p: &Value) -> bool {
 pub fn offer_place_password(app: &mut VectorcraftApp, p: &Value) -> bool {
     // A `page` that isn't a page number is left for `file.place` to refuse.
     if gives_password(p) || p.get("page").is_some_and(|v| v.as_u64().is_none_or(|n| n == 0)) {
+        return false;
+    }
+    if place_page_count(app, p).is_some() {
         return false;
     }
     let Some(PlaceSource { name, bytes, path, origin }) = place_source(app, p, is_pdf_place_extension) else { return false };

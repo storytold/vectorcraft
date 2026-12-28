@@ -11,8 +11,9 @@ use std::collections::{BTreeSet, HashMap};
 use kurbo::Rect;
 use vectorcraft_brush::{Brush, BrushKind};
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, Node, NodeId, NodeKind, StrokeLayer, TextObject};
+use vectorcraft_effects::EffectWork;
 
-use super::envelope::{Shared, Spent, WeighedStroke, alike_within};
+use super::envelope::{Shared, Spent, WeighedStroke, alike_over};
 
 /// The most strokes of type with an Art brush that one import draws to check against their drawn
 /// looks; type past them keeps its look.
@@ -51,8 +52,9 @@ pub fn art_strokes(appearance: &Appearance, is_art: impl Fn(&str) -> bool) -> Op
 /// does, with the brushes that `named` gives by name? Each of its strokes with an Art brush is weighed
 /// against the pixels where it shows ([`WeighedStroke`]): art too thin to tell apart there, or hidden
 /// by the other paints, isn't alike. The brush art comes off `room` before the two are drawn, once
-/// for each stroke weighed, and type whose art doesn't fit there isn't alike. Both are drawn on
-/// `layer`, an id no other node has.
+/// for each stroke weighed, and type whose art doesn't fit there isn't alike. What geometry effects in
+/// the tiles of its patterns make comes off `work` the same way. Both are drawn on `layer`, an id no
+/// other node has.
 pub fn draws_as_look<'b>(
     doc: &Document,
     named: &dyn Fn(&str) -> Option<&'b Brush>,
@@ -60,7 +62,7 @@ pub fn draws_as_look<'b>(
     appearance: &Appearance,
     drawn: &Node,
     layer: NodeId,
-    room: &mut usize,
+    (room, work): (&mut usize, &mut EffectWork),
 ) -> bool {
     if !matches!(text.kind, NodeKind::Text(_)) || *room == 0 {
         return false;
@@ -80,11 +82,14 @@ pub fn draws_as_look<'b>(
     let reach = craft_geom::union_opt(live.visual_bounds(), reach);
     let brushes: Vec<Brush> = brushes.into_iter().cloned().collect();
     let shared = Shared { patterns: &doc.patterns, images: &doc.images, brushes: &brushes, ppi: doc.raster_effects_ppi };
-    weighed.iter().all(|stroke| {
+    let mut spent = Spent::with_work(*work);
+    let alike = weighed.iter().all(|stroke| {
         #[cfg(any(test, feature = "work-count"))]
         BRUSH_CHECKS_MADE.set(BRUSH_CHECKS_MADE.get() + 1);
-        alike_within(&live, drawn, (reach, None), Some(stroke), layer, &shared, &[], &mut Spent::default())
-    })
+        alike_over(&live, drawn, reach, Some(stroke), layer, &shared, &mut spent)
+    });
+    *work = spent.work;
+    alike
 }
 
 /// Does type `text` draw nothing, whatever its fills and strokes: does it show no letters, inline
@@ -121,7 +126,7 @@ fn art_width(brush: &Brush, stroke: &StrokeLayer) -> f64 {
     let BrushKind::Art(art) = &set.as_ref().unwrap_or(brush).kind else { return 0.0 };
     let across = art.art.geometric_bounds().map_or(0.0, |b| b.height());
     let widest = stroke.profile.as_ref().filter(|_| stroke.brush_uses_width_profile).map_or(1.0, |p| p.widest());
-    across * art.width / 100.0 * stroke.width * widest
+    across * art.unrecorded_width(stroke) / 100.0 * stroke.width * widest
 }
 
 /// The bounds of the art that the strokes at `strokes` in type `live` draw with the brushes `named`
@@ -237,8 +242,40 @@ mod tests {
     }
 
     fn alike(drawn: &Node, appearance: &Appearance, room: &mut usize) -> bool {
+        alike_in(&Document::new(200.0, 100.0), drawn, appearance, (room, &mut EffectWork::new(0, 0)))
+    }
+
+    /// [`alike`] in `doc`, with what is left for brush art and for geometry effects.
+    fn alike_in(doc: &Document, drawn: &Node, appearance: &Appearance, left: (&mut usize, &mut EffectWork)) -> bool {
         let brushes = [ribbon()];
-        draws_as_look(&Document::new(200.0, 100.0), &|name| brushes.iter().find(|b| b.name == name), &text(), appearance, drawn, NodeId(999), room)
+        draws_as_look(doc, &|name| brushes.iter().find(|b| b.name == name), &text(), appearance, drawn, NodeId(999), left)
+    }
+
+    /// The effects in the tiles of a pattern on brushed type count for each drawing, and with an anchor
+    /// less left than they make, the type doesn't draw as its look.
+    #[test]
+    fn effects_in_the_tiles_of_brushed_type_count() {
+        let params = serde_json::json!({"moveH": 5.0, "copies": 1});
+        let black = AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::BLACK)));
+        let effects = vec![Effect { id: "distort.transform".into(), params, visible: true }];
+        let copied = Appearance { items: vec![black], effects, ..Default::default() };
+        let tile = Node::path(NodeId(7), shapes::rectangle(Rect::new(0.0, 0.0, 4.0, 4.0)), copied);
+        let mut doc = Document::new(200.0, 100.0);
+        doc.patterns.push(vectorcraft_doc::PatternDef::new("Tiled", vec![Arc::new(tile)]));
+        let mut brushed = ribbons(1.0, 1);
+        brushed.items.insert(0, AppearanceItem::Fill(FillLayer::new(Paint::Pattern { pattern: "Tiled".into(), xf: Default::default() })));
+        let drawn = look(&brushed);
+        let left = |anchors: usize| {
+            let mut work = EffectWork::new(anchors, 1_000_000);
+            (alike_in(&doc, &drawn, &brushed, (&mut { MAX_BRUSHED_ART }, &mut work)), work.anchors())
+        };
+        // The tile's 4 anchors and twice as many, for the type and for its look. Weighing the stroke
+        // draws the type twice more.
+        let once = 2 * (4 + 8);
+        assert_eq!(left(3 * once), (true, 0));
+        assert!(!left(3 * once - 1).0);
+        // The type and the tile's own 4 anchors for its look fit, and the copies there don't.
+        assert_eq!(left(once - 1), (false, 7));
     }
 
     /// Type draws as a look with the same brush art, and not as one with art twice as wide, one with a
@@ -256,7 +293,8 @@ mod tests {
             assert_eq!(alike(&look(drawn), &brushed, &mut { MAX_BRUSHED_ART }), same);
         }
         let none = |_: &str| None;
-        assert!(!draws_as_look(&Document::new(1.0, 1.0), &none, &text(), &brushed, &look(&brushed), NodeId(999), &mut { MAX_BRUSHED_ART }));
+        let left = (&mut { MAX_BRUSHED_ART }, &mut EffectWork::new(0, 0));
+        assert!(!draws_as_look(&Document::new(1.0, 1.0), &none, &text(), &brushed, &look(&brushed), NodeId(999), left));
     }
 
     /// The brush art comes off the room before anything is compared, for each comparison of each

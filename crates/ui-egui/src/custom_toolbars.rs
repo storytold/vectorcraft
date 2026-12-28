@@ -924,12 +924,13 @@ pub(crate) fn command_looks(app: &mut VectorcraftApp, ui: &egui::Ui, id: u32) ->
     let labels = bar.map(|b| b.labels.clone()).unwrap_or_default();
     let texts = crate::palette::button_texts(app, ui, &commands);
     let tools = crate::icons::ToolIcons::of(&app.session.prefs);
+    let one_list = app.session.prefs.window_panels_in_one_list;
     commands
         .into_iter()
         .zip(texts)
         .map(|(id, listed)| {
             let own = labels.get(&id).map(|l| shown_label(l));
-            let text = items::button_text(&id, listed);
+            let text = items::button_text(&id, listed, one_list);
             let icon = if own.is_none() && text.is_some() { items::icon(&id, tools) } else { None };
             let slot = icons::slot(&id).filter(|(family, _)| icon == Some(*family)).map(|(_, n)| n.to_owned());
             CommandLook { id, text, own, icon, slot }
@@ -1238,7 +1239,7 @@ pub(crate) fn add_menu(
             }
         });
         Menu::submenu_row(ui, tl!("Add Menu Item"), |ui, _| {
-            let all = items::menu_bar_items();
+            let all = items::menu_bar_items_with_panels(app.session.prefs.window_panels_in_one_list);
             let held = looks.iter().map(|l| l.id.as_str()).collect();
             menu_item_rows(ui, &all.rows, &all, &held, &name);
         });

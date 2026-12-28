@@ -31,6 +31,7 @@ mod clipped_art;
 mod images;
 pub(crate) use images::{KeptTiles, image_tint};
 mod nodes;
+pub(crate) use nodes::geom_key;
 #[cfg(test)]
 pub(crate) use nodes::with_wide_layer_budget;
 mod paint;
@@ -83,6 +84,12 @@ fn open_fills_hidden(doc: &Document) -> Option<Box<Document>> {
         std::borrow::Cow::Borrowed(_) => None,
         std::borrow::Cow::Owned(drawn) => Some(Box::new(drawn)),
     }
+}
+
+/// What `make` makes, on the heap as [`open_fills_hidden`]'s document is.
+#[inline(never)]
+fn on_heap<T>(make: impl FnOnce() -> T) -> Box<T> {
+    Box::new(make())
 }
 
 /// What [`Renderer::render_as`] returns: screen colors, ink amounts in the working CMYK space
@@ -163,9 +170,18 @@ impl Renderer {
             effect_strokes: FrameCache::new(lru::EFFECT_STROKE_BUDGET, 0),
             cur: None,
             made_again: false,
+            made_strokes: 0,
+            in_made_art: false,
+            made_drawn: 0,
+            made_art_omitted: false,
+            queued: 0,
+            queue_limit: super::made_art::QUEUE_LIMIT,
+            held: Default::default(),
+            apart_pixels: 0,
+            apart_limit: super::made_art::APART_PIXELS,
             fx_owner: None,
             live_root: None,
-            fx_geom: PtrMap::default(),
+            fx_geom: FrameCache::new(lru::FX_GEOM_BUDGET, 256),
             fx_stages: PtrMap::default(),
             fx_placement: None,
             fx_placed: None,
@@ -252,6 +268,7 @@ impl Renderer {
             moved_slices: PtrMap::default(),
             adjusts: HashMap::new(),
             dim_images: None,
+            template_dim: None,
             host_outline_images: None,
             in_warp_piece: false,
             in_warp_run: false,
@@ -368,8 +385,8 @@ impl Renderer {
         let doc = drawn.as_deref().unwrap_or(doc);
         // The supersampled render below makes these for itself, from the same document and options.
         let (own, asked) = (doc, opts);
-        let inks = proof::with_placed_inks(doc, opts, &mut self.placed_inks);
-        let doc = inks.as_ref().unwrap_or(doc);
+        let inks = on_heap(|| proof::with_placed_inks(doc, opts, &mut self.placed_inks));
+        let doc = (*inks).as_ref().unwrap_or(doc);
         let adjusted = proof::document_separations(doc, opts);
         let opts = adjusted.as_ref().unwrap_or(opts);
         let exact_pans = exact_pans || opts.supersample;
@@ -411,10 +428,10 @@ impl Renderer {
             self.mounted_proof_art = None;
             self.mounted_proof_source_art = None;
         }
-        let source = proof::source_colors(doc, opts, &mut self.proof_source_art);
-        let unseparated = source.as_ref().map(|_| doc.symbol_boxes().quick().with_brush_check(vectorcraft_brush::is_brush));
-        let bitmap_source = source.as_deref().map(|doc| doc.symbol_boxes().quick().with_brush_check(vectorcraft_brush::is_brush));
-        let prepared = proof::prepare(doc, opts, &mut self.proof_art);
+        let source = on_heap(|| proof::source_colors(doc, opts, &mut self.proof_source_art));
+        let unseparated = (*source).as_ref().map(|_| doc.symbol_boxes().quick().with_brush_check(vectorcraft_brush::is_brush));
+        let bitmap_source = (*source).as_deref().map(|doc| doc.symbol_boxes().quick().with_brush_check(vectorcraft_brush::is_brush));
+        let prepared = on_heap(|| proof::prepare(doc, opts, &mut self.proof_art));
         let doc: &Document = &prepared;
         self.measure_reaches_in(&[doc]);
         let w = width.clamp(1, MAX_CONTEXT_SIDE) as u16;
@@ -543,7 +560,10 @@ impl Renderer {
                 drop((cmy, k));
                 P::from_bytes(pixels)
             } else {
-                let rich = if ink::needs_black_coverage(opts) {
+                // A display frame draws the coverage only when a pixel can use it. The other outputs
+                // give the coverage itself.
+                let covers = ink::needs_black_coverage(opts) && (!matches!(output, FrameOutput::Display) || ink::holds_pure_black(&cmy, &k));
+                let rich = if covers {
                     self.black_coverage(budgets, initial_band_work.clone(), banded, |r, ink| {
                         r.draw_frame(&Frame { ink, exact_pans: true, plates: None, ..frame }, w, h)
                     })
@@ -700,6 +720,9 @@ impl Renderer {
 
     /// Start a frame: cache entries used from now on are marked with its stamp.
     pub(crate) fn begin_frame(&mut self) {
+        if std::mem::take(&mut self.made_art_omitted) {
+            self.clear_drawn_pixels();
+        }
         self.stamp += 1;
         self.measuring = false;
         self.inline_depth = 0;
@@ -708,6 +731,8 @@ impl Renderer {
         self.bitmap_ink_pass = false;
         // Nothing is drawn offscreen yet (even if an earlier frame stopped part way).
         (self.offscreen_live, self.offscreen_budget) = (0, 0);
+        self.in_made_art = false;
+        self.count_made_art_again();
         (self.fx_placement, self.fx_placed, self.fx_places, self.fx_place) = (None, None, None, 0);
         self.fx_stage_instance = None;
         self.repeat_levels = 0;
@@ -816,9 +841,7 @@ impl Renderer {
         if self.shadows.len() > 256 {
             self.shadows.retain(|_, e| recent(e.stamp));
         }
-        if self.fx_geom.len() > 256 {
-            self.fx_geom.retain(|_, e| recent(e.stamp));
-        }
+        self.fx_geom.sweep(g);
         if self.fx_stages.len() > 256 {
             self.fx_stages.retain(|_, e| recent(e.3));
         }
@@ -882,6 +905,7 @@ impl Renderer {
         }
         (self.nested, self.backdrop, self.picture) = (0, None, None);
         self.clip_paths.clear();
+        self.count_made_art_again();
         if opts.trim && !f.doc.artboards.is_empty() {
             let mut clip = BezPath::new();
             for ab in &f.doc.artboards {
@@ -1299,6 +1323,7 @@ impl Renderer {
             ctx.set_aliasing_threshold(opts.anti_alias.threshold());
             (r.knockout, r.nested, r.backdrop, r.picture) = (false, 0, None, None);
             r.clip_paths.clear();
+            r.count_made_art_again();
             let frame = Frame { ink, ..frame };
             if forced {
                 r.draw_forced_arc(&mut ctx, &frame, n);
@@ -1313,15 +1338,16 @@ impl Renderer {
             (self.symbol_nodes, self.twice_drawn, self.offscreen_live, self.offscreen_budget) = (budgets.0, budgets.1, budgets.2, budgets.3);
             (self.band_extra_symbol_nodes, self.band_extra_stack_work, self.repeat_symbol_nodes, self.band_pixels) = band_work.clone();
             let mut k = self.with_ink_stack_allowance(banded, budgets.4, |r| draw(r, Ink::K));
-            let rich = if ink::needs_black_coverage(opts) { self.black_coverage(budgets, band_work, banded, &mut draw) } else { Vec::new() };
             if let Some(bg) = background {
                 over_background(&mut cmy, Ink::Cmy.fixed8(bg));
                 over_background(&mut k, Ink::K.fixed8(bg));
             }
+            let covers = ink::needs_black_coverage(opts) && ink::holds_pure_black(&cmy, &k);
+            let rich = if covers { self.black_coverage(budgets, band_work, banded, &mut draw) } else { Vec::new() };
             let shown = RenderOptions { background, ..opts.clone() };
             ink::compose_as(&cmy, &k, &rich, &shown, 0).0
         } else {
-            let frame = Frame { ink: if !display && opts.rich_black { Ink::RichBlack } else { Ink::Display }, ..frame };
+            let frame = Frame { ink: if opts.rich_black { Ink::RichBlack } else { Ink::Display }, ..frame };
             if forced {
                 self.draw_forced_arc(&mut ctx, &frame, n);
             } else {
@@ -1729,7 +1755,7 @@ fn reshapes(path: &Node) -> bool {
 }
 
 /// The options of [`Renderer::render_region`]: as exported, transparent or on white.
-fn region_options(white: bool) -> RenderOptions {
+pub(crate) fn region_options(white: bool) -> RenderOptions {
     RenderOptions { background: white.then_some([255, 255, 255, 255]), skip_templates: true, ..Default::default() }
 }
 
