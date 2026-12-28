@@ -526,6 +526,8 @@ mod tests {
         assert_eq!(option(&panel, "toneRotation"), before);
         assert_eq!(panel.app().session.active().unwrap().history.undo.len(), steps);
 
+        // Typing hides the tooltip until the pointer comes back to the field.
+        panel.frame_with(vec![egui::Event::PointerGone]);
         let at = panel.rect_role("Tone Rotation", Role::SPIN_BUTTON).center();
         panel.frame_with(vec![egui::Event::PointerMoved(at)]);
         panel.advance(2.0);
