@@ -135,10 +135,10 @@ fn process_inks(inks: impl Iterator<Item = [f32; 4]>) -> usize {
     (0..4).filter(|&i| inks.iter().any(|ink| ink[i] > 0.0)).count()
 }
 
-/// The stops `gradient` is written with, the midpoints between two amounts of black ink in that ink
-/// alone ([`Gradient::with_black_midpoints`]).
+/// The stops `gradient` is written with, the midpoints between two colors in inks mixed in inks
+/// ([`Gradient::with_ink_midpoints`]).
 fn written_stops(gradient: &Gradient) -> Vec<(f32, Color, f32)> {
-    gradient.with_black_midpoints().as_ref().unwrap_or(gradient).expanded_stops()
+    gradient.with_ink_midpoints().as_ref().unwrap_or(gradient).expanded_stops()
 }
 
 /// A pattern of dashes starts at the start of the path when its offset is shorter than this.

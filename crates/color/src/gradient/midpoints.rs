@@ -112,13 +112,15 @@ impl GradientStop {
     }
 
     /// The stop at `offset` where this stop and `next` mix at `v` (0..1), with a centered
-    /// midpoint: its color mixed as `method` does (with `keep_model`, Classic in a color model the
-    /// two share, as [`Gradient::sample_keep_model`] mixes them), and the swatch the two link to,
-    /// or one links to beside paper white, at the tint and process plates between theirs.
+    /// midpoint: its color mixed as `method` does (with `keep_model`, Classic in inks or in a color
+    /// model the two share, as [`Gradient::with_ink_midpoints`] and [`Gradient::sample_keep_model`]
+    /// mix them), and the swatch the two link to, or one links to beside paper white, at the tint and process plates between theirs.
     fn mixed_with(&self, next: &GradientStop, method: GradientMethod, keep_model: bool, offset: f32, v: f32) -> GradientStop {
         let color: Color = match method {
             _ if self.color == next.color => self.color,
-            GradientMethod::Classic if keep_model => self.color.lerp_keep_model(&next.color, v),
+            GradientMethod::Classic if keep_model => {
+                self.color.lerp_inks(&next.color, v).unwrap_or_else(|| self.color.lerp_keep_model(&next.color, v))
+            }
             m => m.mix(&self.color, &next.color, v),
         };
         let lerp = |a: f32, b: f32| a + (b - a) * v;
@@ -163,7 +165,8 @@ impl Gradient {
     /// The gradient with stops of its own in place of its midpoints off center
     /// ([`MidpointCurve::stops_between`]), which its method mixes between with centered midpoints.
     /// A midpoint stays where `keeps` says so of the stops on either side of it. The stops of a
-    /// Classic gradient keep a color model the two share ([`Self::sample_keep_model`]).
+    /// Classic gradient keep a color model the two share ([`Self::sample_keep_model`]), and are CMYK
+    /// between a gray and a CMYK color.
     pub fn with_midpoint_stops(&self, keeps: impl Fn(&GradientStop, &GradientStop) -> bool) -> Cow<'_, Gradient> {
         self.midpoint_stops_on(self.painted_midpoints(), true, keeps)
     }

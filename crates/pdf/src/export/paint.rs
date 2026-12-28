@@ -1496,8 +1496,12 @@ impl Exporter<'_> {
                         let shown = mixed_inks.as_ref().unwrap_or(&g.gradient);
                         // The canvas masks with the colors on screen, so mask art keeps its stops.
                         let in_mask = self.image_left_out.is_some();
-                        let black = if in_mask { None } else { shown.with_black_midpoints() };
-                        let mut stops = black.as_ref().unwrap_or(shown).expanded_stops();
+                        let cmyk_doc = self.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk;
+                        // Stops of mixed models are written in RGB in an RGB document, whose canvas mixes them
+                        // there, so their midpoints do too.
+                        let one_model = || shown.stops.windows(2).all(|w| w[0].color.model() == w[1].color.model());
+                        let inked = if !in_mask && (cmyk_doc || one_model()) { shown.with_ink_midpoints() } else { None };
+                        let mut stops = inked.as_ref().unwrap_or(shown).expanded_stops();
                         if mixed_inks.is_some() {
                             self.count_rgb_stops(&g.gradient);
                             stops = fitted_stops(stops, g.gradient.kind);
@@ -1512,7 +1516,6 @@ impl Exporter<'_> {
                         // document, where `col` separates the rest and a gray is black ink alone
                         // when all the others are written in inks.
                         let mixed = stops.windows(2).any(|w| w[0].1.model() != w[1].1.model());
-                        let cmyk_doc = self.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk;
                         let one = |c: Color| match c {
                             Color::Cmyk { .. } if cmyk_doc => c,
                             _ if mixed => c.in_model(vectorcraft_color::cms::Model::Rgb),

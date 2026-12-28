@@ -2441,7 +2441,7 @@ impl<'a> Scene<'a> {
     }
 
     /// The process color space a gradient's stops are written in, and its stops in it (midpoints
-    /// as stops of their own, black ink alone between two amounts of it). Two spot inks side by side
+    /// as stops of their own, in inks between two colors in inks). Two spot inks side by side
     /// are printed over each other, as the canvas shows them
     /// ([`vectorcraft_doc::inks::shown_gradient`]), in at most
     /// [`vectorcraft_color::gradient::MAX_SPREAD_STOPS`] stops.
@@ -2451,7 +2451,7 @@ impl<'a> Scene<'a> {
             .map(|shown| vectorcraft_color::Gradient { spread: vectorcraft_color::GradientSpread::Pad, ..shown });
         let fitted = shown.as_ref().map(|shown| shown.fitted(vectorcraft_color::gradient::MAX_SPREAD_STOPS));
         let g = fitted.as_deref().unwrap_or(g);
-        let black = g.with_black_midpoints();
+        let black = g.with_ink_midpoints();
         let stops = black.as_ref().unwrap_or(g).expanded_stops();
         let space = if self.cmyk || stops.iter().any(|(_, c, _)| matches!(c, Color::Cmyk { .. })) {
             Space::Cmyk

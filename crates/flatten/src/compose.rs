@@ -194,8 +194,8 @@ impl SpotInks<'_> {
             (Some(_), Some([c, m, y, k])) => Color::cmyk(c, m, y, k),
             (Some(_), None) => white,
         });
-        // As in the composite, a moved midpoint between two blacks stays in black ink.
-        let process = process.with_black_midpoints().filter(|_| cmyk && curve.is_none()).unwrap_or(process);
+        // As in the composite, a moved midpoint between two colors in inks mixes their inks.
+        let process = process.with_ink_midpoints().filter(|_| cmyk && curve.is_none()).unwrap_or(process);
         let plane = |p: usize| ramp(&process, &|c| planes_of(c, cmyk)[p]);
         let process_ramp = Some(Box::new([plane(0), plane(1)]));
         Some(Box::new(FillPlates { process: [[1.0; 3]; 2], process_ramp, spots, registration, by_plate }))
@@ -966,8 +966,8 @@ impl Builder<'_> {
                                 let mut placed = (**g).clone();
                                 placed.pin(n.geometric_bounds().or_else(|| path.bounds()).unwrap_or_default());
                                 let plates = self.spots.as_mut().and_then(|s| s.gradient(&placed.gradient, cmyk));
-                                // The canvas keeps a moved midpoint between two blacks in black ink.
-                                if let Some(black) = placed.gradient.with_black_midpoints().filter(|_| cmyk) {
+                                // The canvas mixes the inks at a moved midpoint between two colors in inks.
+                                if let Some(black) = placed.gradient.with_ink_midpoints().filter(|_| cmyk) {
                                     placed.gradient = black;
                                 }
                                 let plane = |p: usize| Ramp::new(&placed.gradient, &|c| planes_of(c, cmyk)[p]);
