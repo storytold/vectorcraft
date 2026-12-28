@@ -501,8 +501,8 @@ pub struct Prefs {
     /// contrast the system's settings ask for.
     pub ui_contrast: String,
     /// User Interface › Panel Dividers: the lines between the sections of panels and between the groups of the bars,
-    /// "gray" (the default), "tint" (toned with the accent color) or "glow" (a soft glow in the accent color, which
-    /// the bars show as "tint").
+    /// "gray" (the default), "tint" (toned with the accent color) or "glow" (a soft glow in the accent color; the bars
+    /// and upright lines show it as "tint"). With high contrast it has no effect.
     pub panel_dividers: String,
     pub canvas_color: String,
     /// User Interface > Show Artboard Shadows: draw the shadow around each artboard in normal Preview.

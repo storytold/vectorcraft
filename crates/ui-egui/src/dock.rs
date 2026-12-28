@@ -1598,7 +1598,7 @@ pub(crate) mod tests {
     /// Accent Glow paints a glow.
     #[test]
     fn panel_dividers_change_the_lines_of_a_replayed_panel() {
-        let _steady = vectorcraft_text::test_fonts::steady_fonts(vectorcraft_text::FontDb::global());
+        let _steady = crate::testing::steady_inputs();
         let mut app = properties_app();
         app.run("select.none", json!({})).unwrap();
         let mut panel = Panel::showing(app, |app, ui| super::panel_body(app, ui, "properties"));
