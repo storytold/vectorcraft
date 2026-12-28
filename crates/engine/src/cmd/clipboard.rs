@@ -26,7 +26,7 @@ use std::sync::Arc;
 use craft_geom::{PathData, Rect};
 use serde_json::{Value, json};
 use vectorcraft_brush::Brush;
-use vectorcraft_color::Swatch;
+use vectorcraft_color::{Color, Swatch};
 use vectorcraft_doc::{
     ColorMode, ColorProfiles, Document, EmptyInstances, GraphDesign, GraphicStyle, ImageBlob, Node, NodeId, NodeKind, PatternDef,
     RasterEffectsSettings, Selection, Symbol, TextObject, TextStyleDef, TypeFragment, name_template_sources, name_template_sources_in,
@@ -1105,14 +1105,14 @@ impl Clipboard {
     /// symbols, patterns, graphic styles, brushes, character and paragraph styles, the background
     /// colors of copied artboards) mapped by `conv`, as Document Color Mode maps a document's
     /// ([`super::colormgmt::convert_art_and_style_colors`]).
-    /// Images keep their pixels.
-    pub(crate) fn with_colors(&self, conv: &dyn Fn(&vectorcraft_color::Color) -> vectorcraft_color::Color, initialize_dimension_inks: bool) -> Self {
+    /// Tint sources use `tint_rgb`, and images keep their pixels.
+    pub(crate) fn with_colors(&self, conv: &dyn Fn(&Color) -> Color, tint_rgb: &dyn Fn(&Color) -> Color, initialize_dimension_inks: bool) -> Self {
         let mut d = self.own_document();
         // Only a CMYK document's spot inks mix their tints from an RGB color.
         d.color_mode = self.source_settings.color_mode;
         // Not the stand-in document's own artboard and Document Setup colors: only what the
         // clipboard carries is mapped.
-        super::colormgmt::convert_art_and_style_colors(&mut d, conv, initialize_dimension_inks);
+        super::colormgmt::convert_art_and_style_colors(&mut d, conv, tint_rgb, initialize_dimension_inks);
         let mut clip = self.with_document(&d);
         // The background colors of copied artboards map too.
         for a in &mut clip.artboards {

@@ -358,6 +358,26 @@ fn a_gradient_between_two_spot_inks_gives_stops_for_the_overprint() {
     assert!(css.matches("%").count() > 2, "{css}");
 }
 
+/// Close ink stops keep distinct CSS percentages for linear, radial and conic gradients.
+#[test]
+fn very_close_spot_ink_stops_keep_distinct_css_percentages() {
+    let mut d = doc();
+    let stops = [("Warm", 0.100_000_1, Color::rgb8(240, 90, 0)), ("Cool", 0.100_000_4, Color::rgb8(16, 32, 96))].map(|(name, at, color)| {
+        d.swatches.push(vectorcraft_color::Swatch { name: name.into(), paint: Paint::solid(color), global: true, spot: true });
+        GradientStop { swatch: Some(name.into()), ..GradientStop::new(at, color) }
+    });
+    for kind in [GradientKind::Linear, GradientKind::Radial, GradientKind::Conic] {
+        let paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(kind, stops.to_vec()))));
+        let n = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 50.0)), Appearance::basic(paint, Paint::None, 0.0));
+        let id = add(&mut d, n);
+        let r = one(&d, id, &CssOptions::default());
+        let css = prop(&r, "background-image").unwrap();
+        let positions: Vec<f64> =
+            css.split('%').take_while(|part| part.contains(' ')).filter_map(|part| part.split_whitespace().last()?.parse().ok()).collect();
+        assert!(positions.len() > 2 && positions.windows(2).all(|w| w[0] < w[1]), "{css}");
+    }
+}
+
 /// A conic gradient is a CSS conic gradient (CSS turns clockwise from straight up): from where
 /// the vector points, at the center. A mirrored one has its stops mirrored about the seam, and an
 /// elliptical one is written circular, with a warning.

@@ -89,9 +89,9 @@ pub(super) fn color_op_in(op: &str, vals: &[V], names: &mut Names) -> Option<(Pa
             let [r, g, b] = last(3)? else { return None };
             Some((Paint::solid(Color::rgb(unit(*r), unit(*g), unit(*b))), None))
         }
-        "x" => named(vals, Some(false), true, names),
-        "xx" => named(vals, None, true, names),
-        "xk" => named(vals, None, false, names),
+        "x" => named(vals, Some(false), Some(true), names),
+        "xx" => named(vals, None, Some(true), names),
+        "xk" => named(vals, None, Some(false), names),
         "xs" | "xz" => registration(op, vals),
         _ => None,
     }
@@ -137,9 +137,9 @@ pub(super) fn is_registration(name: &str) -> bool {
 /// `rgb` forces RGB or CMYK, and `spot` tells whether the color is an ink of its own. In a CMYK
 /// document ([`Names::cmyk`]) a color defined in RGB takes its CMYK values when the operands have
 /// them. A spot ink at a tint takes those its name has at 100%, or stays in RGB when the file has
-/// none, and shows the tint of its RGB color ([`Named::rgb`]). A global process color, which `spot`
-/// or its name ([`Names::is_process`]) tells, is scaled from the CMYK values.
-fn named(vals: &[V], rgb: Option<bool>, spot: bool, names: &mut Names) -> Option<(Paint, Option<Named>)> {
+/// none, and shows the tint of its RGB color ([`Named::rgb`]). A global process color scales its CMYK
+/// values. For a gradient stop, `spot` is absent and the name identifies global process colors.
+fn named(vals: &[V], rgb: Option<bool>, spot: Option<bool>, names: &mut Names) -> Option<(Paint, Option<Named>)> {
     let at = vals.iter().rposition(|v| matches!(v, V::Str(_) | V::Name(_)))?;
     let name = vals.get(at)?;
     let before: Vec<f32> = vals.get(..at)?.iter().filter_map(V::num).map(|v| v as f32).collect();
@@ -162,7 +162,8 @@ fn named(vals: &[V], rgb: Option<bool>, spot: bool, names: &mut Names) -> Option
     };
     let has_cmyk = names.cmyk && n >= 7;
     let shown_name = names.swatch(name)?;
-    let own_tints = defined.filter(|_| has_cmyk && spot && !names.is_process(&shown_name));
+    let spot = spot.unwrap_or_else(|| !names.is_process(&shown_name));
+    let own_tints = defined.filter(|_| has_cmyk && spot);
     let color = if let Some(c) = defined.filter(|_| !has_cmyk) {
         c
     } else if let Some(c) = own_tints.filter(|_| tint < 1.0) {
@@ -217,7 +218,7 @@ fn stop_color(style: f64, comps: &[V], names: &mut Names) -> Option<(Color, Opti
             (Color::rgb(unit(*r), unit(*g), unit(*b)), None)
         }
         _ => {
-            let (paint, named) = named(comps, Some(style as i64 == 4), true, names)?;
+            let (paint, named) = named(comps, Some(style as i64 == 4), None, names)?;
             (paint.color()?, named)
         }
     })
@@ -455,13 +456,7 @@ impl ColorNames {
         if names.cmyk {
             // The palette's go before the art's, and each only with the CMYK color that the name has.
             let art = self.inks.into_iter().filter_map(|(name, ink)| Some((name, ink.color, ink.rgb?)));
-            let mut sources = HashMap::new();
-            for (name, shown, rgb) in palette.sources.iter().cloned().chain(art) {
-                if names.inks.get(&name) == Some(&shown) && !names.is_process(&name) {
-                    sources.entry(name).or_insert(rgb);
-                }
-            }
-            names.sources = Arc::new(sources);
+            names.add_sources(palette.sources.iter().cloned().chain(art));
         }
         names
     }
@@ -503,7 +498,7 @@ impl ColorNames {
     /// one name several colors, the first by [`InkRank`] is kept, as its swatch does. The tint of an ink
     /// defined in RGB ([`Named::rgb`]) doesn't give the ink's CMYK color.
     fn define_ink(&mut self, n: &Named, stop: bool) {
-        if self.collect_inks && !n.spot {
+        if self.collect_inks && !stop && !n.spot {
             self.process.insert(n.name.clone());
         }
         if !self.collect_inks

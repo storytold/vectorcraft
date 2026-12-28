@@ -220,6 +220,19 @@ fn stops_of_two_spot_inks_close_together_keep_their_offsets_apart() {
     assert!(svg.contains("offset=\"0.5\" stop-color=\"#f05a00\"") && svg.contains("offset=\"0.5001\" stop-color=\"#102060\""), "{svg}");
 }
 
+/// Ink stops closer than six decimal places still have distinct written offsets.
+#[test]
+fn very_close_spot_ink_stops_keep_their_offsets_apart() {
+    let mut d = from_warm_ink(GradientKind::Linear, "Cool", ColorMode::Rgb, 0.5);
+    let id = d.layers[0].children().unwrap()[0].id;
+    let Paint::Gradient(mut g) = d.node(id).unwrap().appearance.fill_paint() else { panic!("a gradient") };
+    (g.gradient.stops[0].offset, g.gradient.stops[1].offset) = (0.100_000_1, 0.100_000_4);
+    d.node_mut(id).unwrap().appearance.set_fill(Paint::Gradient(g));
+    let svg = export(&d, &ExportOptions::default());
+    let offsets: Vec<f64> = svg.split("<stop offset=\"").skip(1).map(|s| s.split('"').next().unwrap().parse().unwrap()).collect();
+    assert!(offsets.len() > 2 && offsets.windows(2).all(|w| w[0] < w[1]), "{offsets:?}");
+}
+
 /// A CMYK document writes the whole ramp in its inks' colors, and a midpoint outside the two inks
 /// still reads back as a midpoint.
 #[test]

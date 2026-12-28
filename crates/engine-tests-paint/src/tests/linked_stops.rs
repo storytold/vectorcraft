@@ -791,6 +791,10 @@ fn a_renamed_and_a_copied_swatch_keep_the_source_of_their_tints() {
     run(&mut s, "edit.undo", json!({}));
     run(&mut s, "edit.undo", json!({}));
     assert_eq!(doc(&s).tint_paint("Ink", 0.3).unwrap().color(), Some(INK_RGB.tinted(0.3)), "undone");
+    run(&mut s, "paint.editGradient", ink_to_white(100.0));
+    run(&mut s, "swatch.edit", json!({"name": "Ink", "newName": "Harbor"}));
+    assert_eq!(first_stop(&s, id), (INK, 1.0, Some(INK_RGB)), "a stop in the full ink");
+    run(&mut s, "edit.undo", json!({}));
 
     // In another color, the swatch's tints are tints of that color.
     let green = Color::cmyk(0.6, 0.0, 0.9, 0.0);

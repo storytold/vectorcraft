@@ -1359,7 +1359,11 @@ fn swatch_edit(s: &mut Session, p: &Value) -> Result<Value> {
     let spot = own_kind && bool_or(p, "spot", sw.spot);
     let global = spot || (own_kind && bool_or(p, "global", sw.global));
     let to = name_param(p, "newName", C)?.filter(|n| *n != name).map_or_else(|| name.clone(), |n| d.free_swatch_name(&n));
-    let shown = color.filter(|_| global).and_then(|c| d.own_ink(&Swatch { name: name.clone(), paint: Paint::solid(c), global, spot }));
+    let shown = color.filter(|_| global).and_then(|c| {
+        let mut ink = d.own_ink(&Swatch { name: name.clone(), paint: Paint::solid(c), global, spot })?;
+        ink.tints = ink.tints.filter(|_| Some(c) == solid);
+        Some(ink)
+    });
     let relink = Relink { from: name.clone(), to: to.clone(), color: shown, keep: global };
     // Swatch Options with nothing changed records no undo step. Linked art that shows another color than the swatch gives
     // it, as after a change of the color settings, still takes that color.
@@ -1386,9 +1390,9 @@ fn swatch_edit(s: &mut Session, p: &Value) -> Result<Value> {
                 }
             }
         }
-        // The source of the swatch's tints follows its name.
-        if to != name
-            && d.tint_sources.contains_key(&name)
+        if !spot || !same_paint {
+            d.tint_sources.remove(&name);
+        } else if to != name
             && let Some(source) = d.tint_sources.remove(&name)
         {
             d.tint_sources.insert(to.clone(), source);

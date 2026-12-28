@@ -348,6 +348,15 @@ impl Names {
         }
     }
 
+    /// Keep RGB tint sources paired with the CMYK colors already recorded for their names.
+    pub(super) fn add_sources(&mut self, sources: impl Iterator<Item = (String, Color, Color)>) {
+        for (name, shown, rgb) in sources {
+            if self.inks.get(&name) == Some(&shown) && matches!(shown, Color::Cmyk { .. }) {
+                Arc::make_mut(&mut self.sources).entry(name).or_insert(rgb);
+            }
+        }
+    }
+
     /// The names for a reader of part of the same data: these without their notes.
     pub(super) fn part(&self) -> Self {
         Self {

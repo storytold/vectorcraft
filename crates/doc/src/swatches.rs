@@ -97,16 +97,22 @@ impl Document {
         self.own_ink(self.swatch(name)?)
     }
     /// [`Document::own_color`] of `w`, a swatch of this document, with the RGB color its tints are mixed
-    /// from ([`Document::tint_sources`]): in a CMYK document, for a spot swatch that still has the color
-    /// the RGB one was given with.
+    /// from. Only an RGB source counts, for a spot swatch in a CMYK document that still has the
+    /// color the source was given with.
     pub fn own_ink(&self, w: &Swatch) -> Option<InkColor> {
         let color = self.own_color(w)?;
-        let source = self.tint_sources.get(&w.name).filter(|s| w.spot && self.color_mode == crate::ColorMode::Cmyk && s.shown == color);
+        let source = self
+            .tint_sources
+            .get(&w.name)
+            .filter(|s| w.spot && self.color_mode == crate::ColorMode::Cmyk && s.shown == color && matches!(s.ink, Color::Rgb { .. }));
         Some(InkColor { color, tints: source.map(|s| s.ink) })
     }
     /// Mix the tints of the spot swatch `name` from the RGB color `ink` for as long as the swatch keeps
-    /// the color it has now. Nothing happens for a swatch that is not a spot color of its own.
+    /// the color it has now. Only a spot swatch with its own color and an RGB source qualifies.
     pub fn set_tint_source(&mut self, name: &str, ink: Color) {
+        if !matches!(ink, Color::Rgb { .. }) {
+            return;
+        }
         let Some(shown) = self.swatch(name).filter(|w| w.spot).and_then(|w| self.own_color(w)) else { return };
         self.tint_sources.insert(name.to_string(), TintSource { shown, ink });
     }
@@ -818,6 +824,18 @@ mod tests {
         let green = Color::cmyk(0.6, 0.0, 0.9, 0.0);
         d.swatch_mut("Harbor").unwrap().paint = Paint::solid(green);
         assert_eq!(half(&d), Some(green.tinted(0.5)), "another color");
+    }
+
+    #[test]
+    fn a_non_rgb_tint_source_is_ignored() {
+        let cmyk = Color::cmyk(0.8, 0.3, 0.0, 0.1);
+        let ink = Color::lab(50.0, 20.0, 10.0);
+        let mut d = Document::new_with_mode(100.0, 100.0, crate::ColorMode::Cmyk);
+        d.swatches.push(Swatch { name: "Harbor".into(), paint: Paint::solid(cmyk), global: true, spot: true });
+        d.set_tint_source("Harbor", ink);
+        assert!(d.tint_sources.is_empty());
+        d.tint_sources.insert("Harbor".into(), TintSource { shown: cmyk, ink });
+        assert_eq!(d.tint_paint("Harbor", 0.5), Some(linked_at(cmyk.tinted(0.5), "Harbor", 0.5)));
     }
 
     /// Stops take the source of their swatch's tints where they show the swatch's color at their tint.

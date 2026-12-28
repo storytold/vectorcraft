@@ -483,6 +483,21 @@ fn period_decimals(period: f64, reach: f64, least: u8) -> u8 {
     if d.is_nan() || d == f64::INFINITY { 12 } else { d.clamp(f64::from(least), 12.0) as u8 }
 }
 
+/// Preserve distinct positions of an ink mix in CSS percentages.
+fn mix_decimals<I: Iterator<Item = f64>>(mixes: bool, positions: impl Fn() -> I, decimals: u8) -> u8 {
+    if mixes { crate::stop_decimals(positions, decimals, 12) } else { decimals }
+}
+
+/// A conic stop's percentage clockwise from the seam.
+fn conic_percent(t: f32, mirrored: bool, mixes: bool) -> f64 {
+    let turn = match (mirrored, mixes) {
+        (true, true) => 1.0 - f64::from(t),
+        (true, false) => f64::from(1.0 - t),
+        _ => f64::from(t),
+    };
+    turn * 100.0
+}
+
 /// A colour at `opacity`: `#rrggbb` when opaque, else `rgba()`.
 fn color_css(c: &Color, opacity: f32) -> String {
     if opacity >= 1.0 {
@@ -887,7 +902,9 @@ impl Rules<'_> {
         // (https://www.w3.org/TR/css-images-3/#repeating-gradients). A conic one: its stops
         // repeated around the turn. CSS holds no swatches, so the stops need no links.
         let kind = g.gradient.kind;
-        let shown = crate::export::shown_gradient(self.doc, &g.gradient, false).without_links();
+        let shown = crate::export::shown_gradient(self.doc, &g.gradient, false);
+        let mixes = matches!(shown, std::borrow::Cow::Owned(_));
+        let shown = shown.without_links();
         let cycle = if kind == GradientKind::Conic { None } else { shown.cycle() };
         let (gradient, geom, repeating) = match cycle {
             Some((cycle, runs)) => {
@@ -912,8 +929,10 @@ impl Rules<'_> {
             _ => 2,
         };
         let stops = |pos: &dyn Fn(f32) -> f64, decimals: u8| {
+            let percent = |t| pos(t) * 100.0;
+            let decimals = mix_decimals(mixes, || gradient.expanded().map(|s| percent(s.0)), decimals);
             let stops: Vec<String> =
-                gradient.expanded().map(|(t, c, o, _)| format!("{} {}%", color_css(&c, o * opacity), fmt_num(pos(t) * 100.0, decimals))).collect();
+                gradient.expanded().map(|(t, c, o, _)| format!("{} {}%", color_css(&c, o * opacity), fmt_num(percent(t), decimals))).collect();
             stops.join(", ")
         };
         match g.gradient.kind {
@@ -976,13 +995,15 @@ impl Rules<'_> {
                 if (geom.aspect.abs() - 1.0).abs() > 1e-9 && geom.unit_frame().is_some() {
                     self.warn("conic gradients are written circular (an elliptical sweep is left out)");
                 }
-                let mut stops: Vec<(f32, Color, f32)> = gradient.expanded().map(|(t, c, o, _)| (t, c, o)).collect();
-                if geom.is_mirrored() {
+                let mut stops: Vec<_> = gradient.expanded().collect();
+                let mirrored = geom.is_mirrored();
+                if mirrored {
                     stops.reverse();
-                    stops.iter_mut().for_each(|s| s.0 = 1.0 - s.0);
                 }
+                let percent = |t| conic_percent(t, mirrored, mixes);
+                let decimals = mix_decimals(mixes, || stops.iter().map(|s| percent(s.0)), 2);
                 let stops: Vec<String> =
-                    stops.iter().map(|(t, c, o)| format!("{} {}%", color_css(c, o * opacity), fmt_num(f64::from(*t) * 100.0, 2))).collect();
+                    stops.iter().map(|(t, c, o, _)| format!("{} {}%", color_css(c, o * opacity), fmt_num(percent(*t), decimals))).collect();
                 let at = format!("at {} {}", self.len(geom.start.x - b.x0), self.len(geom.start.y - b.y0));
                 Some(format!("conic-gradient(from {}deg {at}, {})", fmt_num(from, 2), stops.join(", ")))
             }

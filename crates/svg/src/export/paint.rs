@@ -842,9 +842,8 @@ impl Writer<'_> {
         self.note_mask_mix(&g.gradient);
         let shown = shown_gradient(self.doc, &g.gradient, self.canvas_space.in_mask);
         let mixes = matches!(shown, Cow::Owned(_));
-        // Six decimals, or more where the curve is steep, keep a stop along a Smooth curve, and with
-        // it the midpoint, or a stop of an ink mix between any two stops that four would tell apart.
-        let decimals = match (curve.is_empty(), mixes) {
+        // Smooth curves and ink mixes need more precision for their added stops.
+        let mut decimals = match (curve.is_empty(), mixes) {
             (false, _) => smooth_offset_decimals(&g.gradient.stops),
             (true, true) => 6,
             (true, false) => 4,
@@ -852,6 +851,7 @@ impl Writer<'_> {
         let mut expanded: Vec<_> = shown.expanded_with_midpoints().collect();
         if mixes {
             mark_midpoints(own_places(self.doc, &g.gradient, self.canvas_space.in_mask), &mut expanded);
+            decimals = crate::stop_decimals(|| expanded.iter().map(|s| f64::from(s.0)), decimals, 9);
         }
         let own: HashSet<u32> = g.gradient.stops.iter().map(|s| s.offset.to_bits()).collect();
         let along = |offset: f32, mid: Option<f32>| if mid.is_some() { !curve.is_empty() } else { mixes && !own.contains(&offset.to_bits()) };

@@ -511,7 +511,7 @@ fn choose(app: &mut VectorcraftApp, tgt: &Target, c: Color, phase: Live, behind:
 fn choose_tint(app: &mut VectorcraftApp, tgt: &Target, tint: &Tint, t: f32, phase: Live) {
     match apply_tint(app, tgt, tint, t, phase) {
         Ok(()) if phase == Live::Released => {
-            let ink = app.session().active().and_then(|st| st.doc.ink_color(&tint.swatch));
+            let ink = app.session.active().and_then(|st| st.doc.ink_color(&tint.swatch));
             let shown = ink.map_or_else(|| tint.base.tinted(t), |ink| ink.tinted(t));
             super::color_guide::choose_linked_base(app, shown, Some((tint.swatch.clone(), t)));
         }
