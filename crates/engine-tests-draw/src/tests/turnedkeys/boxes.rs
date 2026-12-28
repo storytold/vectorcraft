@@ -591,6 +591,42 @@ fn a_reflect_drag_outlines_a_turned_key_where_it_is_drawn() {
 }
 
 #[test]
+fn a_reflect_drag_outlines_a_selected_blend_once_when_its_turned_key_is_also_selected() {
+    use vectorcraft_tools::{Overlay, PointerEvent, PointerKind};
+
+    let v = ViewInfo { smart_guides: false, ..ViewInfo::default() };
+    for live in [true, false] {
+        let outlines = |with_key| {
+            let mut s = session();
+            let bar = quarter_turned_bar(&mut s);
+            let blend = s.doc().unwrap().doc.parent_of(bar).unwrap();
+            let ids = [blend, bar];
+            let ids = if with_key { &ids[..] } else { &ids[..1] };
+            select(&mut s, ids);
+            assert_eq!(s.doc().unwrap().selection.objects.as_slice(), ids);
+            s.prefs.reflect_drag_draws_axis = true;
+            s.prefs.real_time_drawing = live;
+            s.select_tool("reflect", v).unwrap();
+            s.pointer(&PointerEvent::new(PointerKind::Down, 400.0, 50.0), v).unwrap();
+            s.pointer(&PointerEvent::new(PointerKind::Drag, 400.0, 20.0), v).unwrap();
+            s.overlays(v)
+                .into_iter()
+                .flat_map(|o| match o {
+                    Overlay::Outlines { paths, .. } if live => paths.iter().map(craft_geom::Shape::bounding_box).collect(),
+                    Overlay::Path { path, color, .. } if !live && color == vectorcraft_tools::draw2::FEEDBACK => {
+                        vec![craft_geom::Shape::bounding_box(&path)]
+                    }
+                    _ => vec![],
+                })
+                .collect::<Vec<_>>()
+        };
+        let blend_only = outlines(false);
+        assert!(!blend_only.is_empty(), "live: {live}");
+        assert_eq!(outlines(true), blend_only, "live: {live}");
+    }
+}
+
+#[test]
 fn replaying_a_distort_preserves_inferred_box_rounding() {
     let mut s = session();
     let bar = quarter_turned_bar(&mut s);

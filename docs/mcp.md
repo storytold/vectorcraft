@@ -19071,9 +19071,10 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   reflects across a line from the point where the drag starts, snapped as a click there is, to the pointer, also when
   it starts on the reference point or after a click that set the first point of an axis. Shift turns the line to the
   nearest 45° step. While the button is down the reflected art shows, with an outline of the art as it was, or with Alt
-  the original itself. With `realTimeDrawing` off, the art stays in place and an outline of its reflection shows. A
-  release within 3 screen pixels of the first point changes nothing. A release without Alt leaves the reflected art
-  alone, and a release with Alt keeps the original and adds a copy, in one undo step either way; with
+  the original itself. With `realTimeDrawing` off, the art stays in place and an outline of its reflection shows.
+  The drag changes nothing if it ends with the pointer within 3 screen pixels of the press or the snapped end within
+  3 screen pixels of the first point. A release without Alt leaves the reflected art alone, and a release with Alt
+  keeps the original and adds a copy, in one undo step either way; with
   `altDragKeepsCopy` on, a copy that has shown stays one. The reference point then goes back to the center of the
   selection. Escape cancels the drag and keeps the reference point. Clicks, Alt-clicks and double-clicks do the same on or off.
 - `deleteKeepsPathsJoined` (General › Delete Removes Anchor Points and Keeps Paths Joined, off by default): the

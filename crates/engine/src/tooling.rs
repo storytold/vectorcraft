@@ -3872,13 +3872,14 @@ fn outlines_for_selection(doc: &vectorcraft_doc::Document, selection: &Selection
     outlines_of(doc, objects).into_iter().map(|path| Overlay::Path { path, color: FEEDBACK, width: 1.0, dashed: false }).collect()
 }
 
-/// The outlines of `objects` where the canvas draws them, a group's members each with their own, or
-/// the bounds of them all past [`FEEDBACK_MAX_POINTS`].
+/// The outlines of the outermost listed objects where the canvas draws them, a group's members each
+/// with their own, or the bounds of them all past [`FEEDBACK_MAX_POINTS`].
 fn outlines_of(doc: &vectorcraft_doc::Document, objects: &[NodeId]) -> Vec<craft_geom::BezPath> {
+    let objects = vectorcraft_doc::hit::outermost(doc, objects);
     let doc = vectorcraft_doc::hit::drawn_document(doc, objects.iter().copied());
     let nodes = objects.iter().filter_map(|&id| doc.node(id));
     vectorcraft_render::drawn_outlines(&doc, nodes, FEEDBACK_MAX_POINTS)
-        .unwrap_or_else(|| doc.bounds_of(objects, true).map(|b| craft_geom::shapes::rectangle(b).to_bezpath()).into_iter().collect())
+        .unwrap_or_else(|| doc.bounds_of(&objects, true).map(|b| craft_geom::shapes::rectangle(b).to_bezpath()).into_iter().collect())
 }
 
 /// The outlines of what the active tool's drag transforms, as it was before the drag

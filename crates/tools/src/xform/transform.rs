@@ -621,10 +621,9 @@ impl Tool for TransformTool {
         self.drag.is_some_and(|d| d.began)
     }
 
-    /// A drag that draws a Reflect axis from the pressed point, unless it copies or turns only pattern
-    /// tiles, which leaves the art in place.
+    /// A one-drag Reflect sample shows the original while it moves the art.
     fn shows_original(&self) -> bool {
-        self.drag.is_some_and(|d| d.began && d.draws_axis && !d.copies && !d.backquote)
+        self.drag.is_some_and(|d| d.draws_axis && d.last != Affine::IDENTITY && !d.copies && !d.backquote)
     }
 
     fn hover_ended(&mut self, _cx: &ToolContext) {
@@ -713,13 +712,16 @@ impl Tool for TransformTool {
                 let moved = p - d.start;
                 let (p, guides, hit) = self.snap.as_ref().map_or((p, vec![], false), |s| s.snap_hit(cx, p));
                 (d.pointer, d.moved) = (p, moved);
-                let copy = if d.draws_no_line(cx) {
-                    false
-                } else {
-                    d.copies = cx.drag_copies(ev.mods.alt, d.copies);
-                    d.copies
-                };
                 self.hover = guides;
+                if d.draws_no_line(cx) {
+                    d.last = Affine::IDENTITY;
+                    self.drag = Some(d);
+                    (self.guide, self.measure, self.readout) = (None, None, None);
+                    out.push(preview(cx, self.kind, d.last, false, false));
+                    return out;
+                }
+                let copy = cx.drag_copies(ev.mods.alt, d.copies);
+                d.copies = copy;
                 // A pointer on a point, a pixel or the grid keeps that place: the angle ticks pull
                 // only a pointer nothing else has.
                 let ticks = if hit { TickSnap::NONE } else { TickSnap::rotation(cx) };
@@ -755,9 +757,17 @@ impl Tool for TransformTool {
                     Some(d) if d.began && d.pivot => Some(self.snap_dragged_point(cx, p).0),
                     _ => None,
                 };
+                // Pointer input can release a one-drag axis without sending its final drag sample.
+                let axis_end = self
+                    .drag
+                    .filter(|d| d.began && d.draws_axis && p - d.start != d.moved)
+                    .map(|_| self.snap.as_ref().map_or(p, |s| s.snap_hit(cx, p).0));
                 // The levels end with the drag, but its release may work out the turn again.
                 let (level, copy_level) = (self.level.take(), self.copy_level.take());
-                let Some(d) = self.end_drag() else { return vec![] };
+                let Some(mut d) = self.end_drag() else { return vec![] };
+                if let Some(end) = axis_end {
+                    (d.pointer, d.moved, d.shift) = (end, p - d.start, ev.mods.shift);
+                }
                 if let Some(released) = released {
                     // The reference point dragged to a new place, for the selection as it is. A
                     // Reflect axis waiting from the old point is dropped, as a new point drops it.
@@ -768,8 +778,13 @@ impl Tool for TransformTool {
                     vec![]
                 } else if d.draws_no_line(cx) {
                     let mut actions = vec![Action::Cancel];
-                    if self.axis.as_ref().is_some_and(|axis| axis.revision == d.revision) {
+                    // The baseline revision changes when an outside command edits the document or selection.
+                    if cx.interaction_base.is_some_and(|(_, revision)| (cx.revision.0, revision) == d.revision)
+                        && self.axis.as_ref().is_some_and(|axis| axis.revision == d.revision)
+                    {
                         actions.push(Action::Notify(AXIS_DRAG_CANCELED.into()));
+                    } else {
+                        self.drop_axis();
                     }
                     actions
                 } else if d.began {
@@ -782,7 +797,7 @@ impl Tool for TransformTool {
                     let level_changed = level.is_some() && !d.pulled && d.backquote != ev.backquote;
                     let levels = if copy && d.axes.anchors { copy_level.as_ref() } else { level.as_ref() };
                     let level = levels.filter(|_| !d.pulled && !ev.backquote);
-                    let m = if d.axes.anchors || level_changed {
+                    let m = if d.axes.anchors || level_changed || axis_end.is_some() {
                         let angle = d.axes.angle_for(copy, ev.backquote);
                         self.solve(
                             angle,
@@ -2567,27 +2582,62 @@ mod tests {
             t.pointer(&c, &ev(PointerKind::Down, press.x, press.y));
             let drag = t.pointer(&c, &ev(PointerKind::Drag, 300.0, 20.0));
             assert_eq!(drag[0], Action::Begin("Reflect".into()));
-            t.pointer(&c, &ev(PointerKind::Drag, to.x, to.y));
+            let sample = t.pointer(&c, &ev(PointerKind::Drag, to.x, to.y));
+            assert_eq!(matrix(&sample[0]), Affine::IDENTITY);
+            assert!(!t.shows_original());
+            let overlays = t.overlays(&c);
+            assert!(!overlays.iter().any(|o| matches!(o, Overlay::Line { dashed: true, color, .. } if *color == super::super::CYAN)));
+            assert!(!overlays.iter().any(|o| matches!(o, Overlay::Measure { .. })));
+            assert_eq!(t.pointer(&c, &ev(PointerKind::Up, to.x, to.y)), vec![Action::Cancel]);
+
+            t.pointer(&c, &ev(PointerKind::Down, press.x, press.y));
+            t.pointer(&c, &ev(PointerKind::Drag, 300.0, 20.0));
             assert_eq!(t.pointer(&c, &ev(PointerKind::Up, to.x, to.y)), vec![Action::Cancel]);
         }
     }
 
+    /// A release somewhere else than the last drag sample ends the axis there, with Shift as it is then.
     #[test]
-    fn alt_on_a_sample_that_draws_no_reflect_axis_does_not_keep_a_copy() {
+    fn a_one_drag_reflect_axis_ends_where_the_button_goes_up() {
         let (d, id) = doc_with_rect();
         let mut s = Selection::default();
         s.add(id);
         let p = paint();
-        let c = ToolContext { alt_drag_keeps_copy: true, ..one_drag(&d, &s, &p, true) };
-        let mut t = TransformTool::new(TransformKind::Reflect);
-        t.pointer(&c, &ev(PointerKind::Down, 250.0, 50.0));
-        t.pointer(&c, &ev(PointerKind::Drag, 250.0, 20.0));
-        let back = t.pointer(&c, &ev(PointerKind::Drag, 250.0, 50.0).with_mods(alt()));
-        let drag = t.pointer(&c, &ev(PointerKind::Drag, 250.0, 20.0));
-        let up = t.pointer(&c, &ev(PointerKind::Up, 250.0, 20.0));
-        assert_eq!(up.last(), Some(&Action::Commit));
-        assert!(!copies(&up[0]));
-        assert!(!copies(&back[0]) && !copies(&drag[0]));
+        let c = one_drag(&d, &s, &p, true);
+        for (to, mods) in [((300.0, 50.0), Mods::default()), ((300.0, 55.0), Mods { shift: true, ..Mods::default() })] {
+            let mut t = TransformTool::new(TransformKind::Reflect);
+            t.pointer(&c, &ev(PointerKind::Down, 250.0, 50.0));
+            t.pointer(&c, &ev(PointerKind::Drag, 250.0, 20.0));
+            let up = t.pointer(&c, &ev(PointerKind::Up, to.0, to.1).with_mods(mods));
+            assert_eq!(up.last(), Some(&Action::Commit));
+            // The axis is horizontal, through y = 50.
+            assert!((matrix(&up[0]) * Point::new(120.0, 80.0)).distance(Point::new(120.0, 20.0)) < 1e-9, "{to:?}");
+        }
+    }
+
+    #[test]
+    fn a_sample_that_draws_no_reflect_axis_leaves_the_copy_latch_alone() {
+        let (d, id) = doc_with_rect();
+        let mut s = Selection::default();
+        s.add(id);
+        let p = paint();
+        let mods = |on| if on { alt() } else { Mods::default() };
+        for latched in [false, true] {
+            let c = ToolContext { alt_drag_keeps_copy: true, ..one_drag(&d, &s, &p, true) };
+            let mut t = TransformTool::new(TransformKind::Reflect);
+            t.pointer(&c, &ev(PointerKind::Down, 250.0, 50.0));
+            let drag = t.pointer(&c, &ev(PointerKind::Drag, 250.0, 20.0).with_mods(mods(latched)));
+            assert_eq!(copies(&drag[1]), latched);
+            let c = ToolContext { copy_shown: latched, ..c };
+            let back = t.pointer(&c, &ev(PointerKind::Drag, 250.0, 50.0).with_mods(mods(!latched)));
+            assert_eq!(matrix(&back[0]), Affine::IDENTITY);
+            assert!(!copies(&back[0]));
+            let drag = t.pointer(&c, &ev(PointerKind::Drag, 250.0, 20.0));
+            assert_eq!(copies(&drag[0]), latched);
+            let up = t.pointer(&c, &ev(PointerKind::Up, 250.0, 20.0));
+            assert_eq!(up.last(), Some(&Action::Commit));
+            assert_eq!(copies(&up[0]), latched);
+        }
     }
 
     #[test]
@@ -2605,10 +2655,11 @@ mod tests {
         t.pointer(&c, &ev(PointerKind::Drag, 250.0, 20.0));
         assert!(t.ends_on_escape(&c));
         t.pointer(&c, &ev(PointerKind::Drag, 250.0, 50.0));
-        let up = t.pointer(&c, &ev(PointerKind::Up, 250.0, 50.0));
+        let previewed = ToolContext { revision: (c.revision.0, c.revision.1 + 2), interaction_base: Some((&s, c.revision.1)), ..c };
+        let up = t.pointer(&previewed, &ev(PointerKind::Up, 250.0, 50.0));
         let [Action::Cancel, Action::Notify(what)] = up.as_slice() else { panic!("{up:?}") };
         // Cancel restores the document at a new revision before delivering the notification.
-        let restored = ToolContext { revision: (c.revision.0, c.revision.1 + 1), ..c };
+        let restored = ToolContext { revision: (c.revision.0, c.revision.1 + 3), ..c };
         t.notify(&restored, what);
         let m = reflected(&click(&mut t, &restored, 120.0, 250.0, none), false);
         assert!((m * Point::new(150.0, 130.0)).distance(Point::new(90.0, 130.0)) < 1e-9);
@@ -2652,8 +2703,7 @@ mod tests {
     }
 
     /// With the preference on, the axis is dashed across the view through the pressed point, on the
-    /// line the preview reflects across: on a 45° step with Shift, and vertical while the pointer is
-    /// back on the pressed point.
+    /// line the preview reflects across, on a 45° step with Shift.
     #[test]
     fn a_one_drag_reflect_axis_crosses_the_view_through_the_press() {
         let (d, id) = doc_with_rect();
@@ -2663,11 +2713,7 @@ mod tests {
         let c = one_drag(&d, &s, &p, true);
         let press = Point::new(250.0, 50.0);
         let shift = Mods { shift: true, ..Default::default() };
-        for (to, mods, along) in [
-            ((300.0, 95.0), shift, Vec2::new(1.0, 1.0)),
-            ((290.0, 80.0), Mods::default(), Vec2::new(4.0, 3.0)),
-            ((250.0, 50.0), Mods::default(), Vec2::new(0.0, 1.0)),
-        ] {
+        for (to, mods, along) in [((300.0, 95.0), shift, Vec2::new(1.0, 1.0)), ((290.0, 80.0), Mods::default(), Vec2::new(4.0, 3.0))] {
             let mut t = TransformTool::new(TransformKind::Reflect);
             t.pointer(&c, &ev(PointerKind::Down, press.x, press.y));
             t.pointer(&c, &ev(PointerKind::Drag, 400.0, 60.0));

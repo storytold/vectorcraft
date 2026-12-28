@@ -784,6 +784,66 @@ fn the_outlines_of_a_one_drag_reflect_axis_follow_real_time_drawing_samples() {
     at(&mut s, PointerKind::Up, 20.0);
 }
 
+#[test]
+fn a_refused_reflect_preview_restores_the_art_and_clears_its_original_outline() {
+    let v = ViewInfo { smart_guides: false, ..ViewInfo::default() };
+    let mut s = session();
+    s.prefs.reflect_drag_draws_axis = true;
+    s.prefs.allow_snapping = false;
+    let edge = vectorcraft_doc::MAX_COORD;
+    let id = rect(&mut s, edge - 100.0, 100.0, 20.0, 20.0);
+    let from = bounds(&s, id);
+    s.select_tool("reflect", v).unwrap();
+    let x = edge - 30.0;
+    s.pointer(&PointerEvent::new(PointerKind::Down, x, 150.0), v).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Drag, x - 20.0, 150.0), v).unwrap();
+    assert!(!close(bounds(&s, id), from));
+    assert_eq!(original_boxes(&mut s, v), vec![from]);
+
+    let requests = s.pointer(&PointerEvent::new(PointerKind::Drag, x, 180.0), v).unwrap();
+    assert!(
+        requests.iter().any(|r| matches!(r, vectorcraft_engine::UiRequest::Status(text) if text.contains("coordinates out of range"))),
+        "{requests:?}"
+    );
+    assert_eq!(bounds(&s, id), from);
+    assert!(original_boxes(&mut s, v).is_empty());
+}
+
+#[test]
+fn a_canceled_reflect_drag_keeps_the_waiting_axis_only_if_the_baseline_stayed_the_same() {
+    let v = ViewInfo { smart_guides: false, ..ViewInfo::default() };
+    for deselect in [false, true] {
+        let (mut s, [_, id, _]) = three_squares();
+        s.prefs.reflect_drag_draws_axis = true;
+        s.prefs.allow_snapping = false;
+        s.select_tool("reflect", v).unwrap();
+        let at = |s: &mut Session, kind, x, y| s.pointer(&PointerEvent::new(kind, x, y), v).unwrap();
+        let from = bounds(&s, id);
+        let undo = undo_len(&s);
+        at(&mut s, PointerKind::Down, 270.0, 50.0);
+        at(&mut s, PointerKind::Up, 270.0, 50.0);
+        assert!(s.tool_ends_on_escape(v));
+        at(&mut s, PointerKind::Down, 400.0, 50.0);
+        at(&mut s, PointerKind::Drag, 400.0, 20.0);
+        if deselect {
+            s.execute("select.none", &json!({})).unwrap();
+        }
+        at(&mut s, PointerKind::Drag, 400.0, 50.0);
+        at(&mut s, PointerKind::Up, 400.0, 50.0);
+        assert_eq!((bounds(&s, id), undo_len(&s)), (from, undo));
+        assert_eq!(s.tool_ends_on_escape(v), !deselect);
+
+        at(&mut s, PointerKind::Down, 270.0, 200.0);
+        at(&mut s, PointerKind::Up, 270.0, 200.0);
+        if deselect {
+            assert_eq!((bounds(&s, id), undo_len(&s)), (from, undo));
+        } else {
+            assert!(close(bounds(&s, id), Rect::new(300.0, 100.0, 340.0, 140.0)));
+            assert_eq!(undo_len(&s), undo + 1);
+        }
+    }
+}
+
 /// With `reflectDragDrawsAxis` on, one drag with the Reflect tool reflects the selection across the
 /// vertical line it draws. While the button is down an outline shows where the art was; the
 /// release leaves the reflected object alone, or with Alt the original and a copy, in one undo step,
