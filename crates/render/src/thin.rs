@@ -11,7 +11,7 @@
 use std::borrow::Cow;
 use std::ops::Range;
 
-use craft_geom::kurbo::{CubicBez, ParamCurveArea, QuadBez};
+use craft_geom::kurbo::{CubicBez, ParamCurveArea, PathSeg, QuadBez};
 use craft_geom::{Affine, BezPath, FillRule, ParamCurve, PathData, PathEl, Point, Rect, Shape, Vec2};
 
 /// The least thickness a long shape is drawn with, in pixels: enough over one that a shape lying evenly
@@ -39,6 +39,13 @@ const MAX_NESTED: usize = 1024;
 /// The furthest apart the boxes of the two sides of a thin closed line are, in pixels: its width and the
 /// miters of its corners.
 const BESIDE: f64 = 16.0;
+
+/// The most edges, and pairs of edges, compared to find subpaths whose edges meet. Past it, they are taken
+/// to meet.
+const MAX_EDGE_WORK: usize = 1 << 22;
+
+/// The parts of a curve whose boxes are compared to find where edges meet.
+const CURVE_PARTS: u32 = 8;
 
 /// What a path outlines.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -134,11 +141,73 @@ impl Ring {
         self.apart(other).iter().all(|d| *d <= BESIDE)
     }
 
-    /// Could a thin strip of this ring or of `other` be left where the two cancel each other? They overlap,
-    /// and a side of one box is close to that of the other or on it.
-    fn may_leave_strip(&self, other: &Ring) -> bool {
-        self.bounds.intersect(other.bounds).area() > 0.0 && self.apart(other).iter().any(|d| *d < 2.0 * LEAST_DOT)
+    /// How far this ring and `other` are from being the two sides of a hairline: the thickness between them
+    /// and the largest distance between their boxes. `None` when they cannot be the sides of a thin closed
+    /// line: they run the same way, lie further apart, or do not enclose a line that runs as `way`, an area,
+    /// does.
+    fn gap(&self, other: &Ring, way: f64) -> Option<f64> {
+        let area = self.area + other.area;
+        (self.area * other.area < 0.0 && area * way > 0.0 && self.beside(other))
+            .then(|| thickness(area.abs(), self.length + other.length) + self.apart(other).into_iter().fold(0.0, f64::max))
     }
+}
+
+/// Boxes that hold the edges of `ring`, a subpath of `path`: one for a line and [`CURVE_PARTS`] for a curve.
+fn edges(path: &BezPath, ring: &Ring) -> Vec<Rect> {
+    let part = 1.0 / f64::from(CURVE_PARTS);
+    let mut out = Vec::new();
+    for segment in closed(path, ring).segments() {
+        let parts = if matches!(segment, PathSeg::Line(_)) { 1 } else { CURVE_PARTS };
+        for i in 0..parts {
+            let from = f64::from(i) * part;
+            let piece = if parts == 1 { segment } else { segment.subsegment(from..from + part) };
+            out.push(piece.bounding_box().inflate(TOLERANCE, TOLERANCE));
+        }
+    }
+    out
+}
+
+/// `ring`, a subpath of `path`, as a closed path.
+fn closed(path: &BezPath, ring: &Ring) -> BezPath {
+    path.elements()[ring.elements.clone()].iter().copied().chain([PathEl::ClosePath]).collect()
+}
+
+/// Could an edge of `a` meet one of `b` within `area`? The boxes of the edges are compared, so the answer
+/// can be yes for edges that only pass close by. It is also yes once `left`, the comparisons still
+/// allowed, runs out.
+fn may_meet(a: &[Rect], b: &[Rect], area: Rect, left: &mut usize) -> bool {
+    let within = |edges: &[Rect]| edges.iter().copied().filter(|e| e.overlaps(area)).collect::<Vec<Rect>>();
+    let (near_a, near_b) = (within(a), within(b));
+    let work = near_a.len().saturating_mul(near_b.len()).saturating_add(a.len()).saturating_add(b.len());
+    let Some(rest) = left.checked_sub(work) else { return true };
+    *left = rest;
+    near_a.iter().any(|a| near_b.iter().any(|b| a.overlaps(*b)))
+}
+
+/// Could two of the `rings` of `path`, filled by `rule`, cancel each other in part and leave a strip apart
+/// from the rest? Their edges meet at the ends of such a strip, however far apart their boxes are. Yes as
+/// well when finding out takes more than `left` edges and comparisons.
+fn may_leave_strip(path: &BezPath, rings: &[Ring], rule: FillRule, mut left: usize) -> bool {
+    let mut flat: Vec<Option<Vec<Rect>>> = vec![None; rings.len()];
+    let too_many = path.elements().len().saturating_mul(CURVE_PARTS as usize) > left;
+    for (i, ring) in rings.iter().enumerate() {
+        for (j, other) in rings[..i].iter().enumerate() {
+            let area = ring.bounds.intersect(other.bounds);
+            if area.area() <= 0.0 || (rule == FillRule::NonZero && ring.area * other.area >= 0.0) {
+                continue;
+            }
+            if too_many {
+                return true;
+            }
+            let a = flat[i].take().unwrap_or_else(|| edges(path, ring));
+            let b = flat[j].get_or_insert_with(|| edges(path, other));
+            if may_meet(&a, b, area, &mut left) {
+                return true;
+            }
+            flat[i] = Some(a);
+        }
+    }
+    false
 }
 
 /// The shapes that `rings`, the subpaths of `path`, outline: the ring round each, then its holes. A ring
@@ -159,8 +228,7 @@ fn shapes(path: &BezPath, rings: &[Ring], outline: Outline) -> Vec<Vec<usize>> {
         let first = rings[by_size[0]].area;
         return by_size.into_iter().filter(|i| !nonzero || rings[*i].area * first > 0.0).map(|i| vec![i]).collect();
     }
-    let closed = |i: usize| path.elements()[rings[i].elements.clone()].iter().copied().chain([PathEl::ClosePath]).collect::<BezPath>();
-    let closed: Vec<BezPath> = (0..rings.len()).map(closed).collect();
+    let closed: Vec<BezPath> = rings.iter().map(|ring| closed(path, ring)).collect();
     // The shape whose hole each ring is, by the ring round that shape.
     let mut hole_of: Vec<Option<usize>> = vec![None; rings.len()];
     for (k, &i) in by_size.iter().enumerate() {
@@ -181,14 +249,26 @@ fn shapes(path: &BezPath, rings: &[Ring], outline: Outline) -> Vec<Vec<usize>> {
 }
 
 /// The lines that the `rings` of a stroke outline. The two sides of a closed line follow each other, run
-/// opposite ways and lie close together when it is thin. Any other line has one ring, and a ring left over
-/// that runs against the largest one is a side of a thick line.
+/// opposite ways and lie close together when it is thin. Any other line has one ring, which runs the same way
+/// as the outer side of a closed one. The rings are paired so that the fewest are left over that run against
+/// the largest one, then so that the pairs lie closest together. Such a ring left over is a side of a thick
+/// line.
 fn lines(rings: &[Ring]) -> Vec<Vec<usize>> {
     let largest = rings.iter().map(|r| r.area).max_by(|a, b| a.abs().total_cmp(&b.abs())).unwrap_or(0.0);
+    // For the rings from each one on: how many are left over, the gaps in the pairs, and whether the first
+    // is paired with the next.
+    let mut best = vec![(0_usize, 0.0_f64, false); rings.len() + 2];
+    for (i, ring) in rings.iter().enumerate().rev() {
+        let (left, gaps, _) = best[i + 1];
+        let alone = (left + usize::from(ring.area * largest <= 0.0), gaps, false);
+        let (left, gaps, _) = best[i + 2];
+        let pair = rings.get(i + 1).and_then(|next| ring.gap(next, largest)).map(|gap| (left, gaps + gap, true));
+        best[i] = pair.filter(|pair| (pair.0, pair.1) <= (alone.0, alone.1)).unwrap_or(alone);
+    }
     let mut out = Vec::new();
     let mut i = 0;
     while let Some(ring) = rings.get(i) {
-        if rings.get(i + 1).is_some_and(|next| ring.area * next.area < 0.0 && ring.beside(next)) {
+        if best[i].2 {
             out.push(vec![i, i + 1]);
             i += 2;
             continue;
@@ -307,12 +387,7 @@ fn widened(path: &BezPath, outline: Outline) -> Option<BezPath> {
         bounds.width() > 0.0 && bounds.height() > 0.0 && thickness(area, length) < LEAST_DOT
     });
     // Two thick rings can overlap and leave thin strips after their fill is resolved.
-    let candidate = candidate
-        || (rings.len() <= MAX_NESTED
-            && rings.iter().enumerate().any(|(i, ring)| {
-                rings[..i].iter().any(|other| (rule == FillRule::EvenOdd || ring.area * other.area < 0.0) && ring.may_leave_strip(other))
-            }));
-    if !candidate {
+    if !candidate && (rings.len() > MAX_NESTED || !may_leave_strip(path, &rings, rule, MAX_EDGE_WORK)) {
         return None;
     }
     let clean = craft_pathops::try_normalize(&PathData::from_bezpath(path), rule).ok()?.to_bezpath();
@@ -555,6 +630,49 @@ mod tests {
         }
     }
 
+    /// The outline of an open line runs against the inner side of a closed one near it, but is no side of it.
+    #[test]
+    fn a_thin_open_stroke_beside_a_small_closed_one_is_widened_with_it() {
+        let mut open = BezPath::new();
+        open.move_to((0.0, -2.0));
+        open.line_to((14.0, -2.0));
+        let stroke = |path: &BezPath| craft_geom::kurbo::stroke(path.iter(), &craft_geom::kurbo::Stroke::new(0.3), &Default::default(), 0.01);
+        for reversed in [false, true] {
+            let closed = rect(Rect::new(0.0, 0.0, 14.0, 14.0), reversed);
+            for open in [open.clone(), open.reverse_subpaths()] {
+                for (first, second) in [(&open, &closed), (&closed, &open)] {
+                    let mut path = stroke(first);
+                    path.extend(stroke(second));
+                    let wide = widened(&path, Outline::Stroke { half: false }).expect("both strokes are widened");
+                    for (x, y) in [(7.0, -2.4), (7.0, -1.6), (7.0, -0.4), (7.0, 0.4), (13.6, 7.0), (14.4, 7.0)] {
+                        assert!(filled(&wide, x, y), "closed reversed {reversed}: ({x}, {y})");
+                    }
+                    assert!(!filled(&wide, 7.0, 7.0) && !filled(&wide, 7.0, -1.0), "closed reversed {reversed}: the gaps stay");
+                }
+            }
+        }
+    }
+
+    /// The sides that two closed lines turn to each other can lie closer together than the sides of each.
+    #[test]
+    fn thin_closed_strokes_round_each_other_are_widened_each_on_its_own() {
+        let stroke =
+            |r: Rect, reversed: bool| craft_geom::kurbo::stroke(rect(r, reversed), &craft_geom::kurbo::Stroke::new(0.3), &Default::default(), 0.01);
+        let outer = Rect::new(0.0, 0.0, 20.0, 20.0);
+        for inset in [0.2, 0.3, 0.4] {
+            let inner = outer.inset(-inset);
+            for (first, second) in [(outer, inner), (inner, outer)] {
+                for (one, other) in [(false, false), (false, true), (true, false), (true, true)] {
+                    let mut path = stroke(first, one);
+                    path.extend(stroke(second, other));
+                    let wide = widened(&path, Outline::Stroke { half: false }).expect("both strokes are widened");
+                    assert!(filled(&wide, 10.0, -0.4) && filled(&wide, 10.0, inset + 0.4), "{inset} {one} {other}");
+                    assert!(!filled(&wide, 10.0, 10.0), "{inset} {one} {other}: the middle stays clear");
+                }
+            }
+        }
+    }
+
     /// The inner edge of a thick closed stroke round a small shape is no thin line.
     #[test]
     fn the_small_hole_of_a_thick_closed_stroke_stays() {
@@ -617,6 +735,60 @@ mod tests {
         let wide = widened(&path, Outline::Fill(FillRule::EvenOdd)).expect("the notch is widened");
         assert!(filled(&wide, 25.0, -0.2) && filled(&wide, 25.0, 0.6));
         assert!(!filled(&wide, 25.0, 25.0));
+    }
+
+    /// Two thick shapes whose boxes are far apart on every side leave a thin strip between their notches.
+    #[test]
+    fn a_strip_left_far_inside_the_boxes_of_two_shapes_is_widened() {
+        let closed = |points: [(f64, f64); 8]| {
+            let mut path = BezPath::new();
+            path.move_to(points[0]);
+            for p in &points[1..] {
+                path.line_to(*p);
+            }
+            path.close_path();
+            path
+        };
+        let inner = closed([(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (40.0, 10.0), (40.0, 0.0), (50.0, 0.0), (50.0, 50.0), (0.0, 50.0)]);
+        let outer = closed([(-10.0, -10.0), (10.0, -10.0), (10.0, 10.4), (40.0, 10.4), (40.0, -10.0), (60.0, -10.0), (60.0, 60.0), (-10.0, 60.0)]);
+        for (rule, reversed) in [(FillRule::EvenOdd, false), (FillRule::EvenOdd, true), (FillRule::NonZero, true)] {
+            let mut path = inner.clone();
+            path.extend(if reversed { outer.reverse_subpaths() } else { outer.clone() });
+            let wide = widened(&path, Outline::Fill(rule)).expect("the strip is widened");
+            assert!(filled(&wide, 25.0, 9.8) && filled(&wide, 25.0, 10.6), "{rule:?} {reversed}");
+            assert!(!filled(&wide, 25.0, 30.0) && !filled(&wide, 25.0, 5.0), "{rule:?} {reversed}: the rest stays clear");
+            assert!(filled(&wide, -5.0, 25.0), "{rule:?} {reversed}: and the frame filled");
+        }
+    }
+
+    /// The edges of a hole clear of the shape round it do not meet that shape's. Those of crossing shapes do,
+    /// and any may once the comparisons run out.
+    #[test]
+    fn edges_meet_where_shapes_cross_or_when_too_many_are_compared() {
+        let sides = |r: Rect| {
+            let path = r.to_path(0.1);
+            edges(&path, &rings(&path)[0])
+        };
+        let (square, area) = (sides(Rect::new(0.0, 0.0, 50.0, 50.0)), Rect::new(0.0, 0.0, 50.0, 50.0));
+        let hole = sides(Rect::new(1.0, 1.0, 49.0, 49.0));
+        let crossing = sides(Rect::new(20.0, -10.0, 30.0, 60.0));
+        let mut left = 1000;
+        assert!(!may_meet(&square, &hole, area, &mut left));
+        assert_eq!(left, 1000 - 4 * 4 - 8, "every pair of sides is compared");
+        assert!(may_meet(&square, &crossing, area, &mut left));
+        assert!(may_meet(&square, &hole, area, &mut 23));
+        let mut frame = rect(Rect::new(0.0, 0.0, 50.0, 50.0), false);
+        frame.extend(rect(Rect::new(10.0, 10.0, 40.0, 40.0), true));
+        let strip = |left: usize| may_leave_strip(&frame, &rings(&frame), FillRule::NonZero, left);
+        assert_eq!([strip(MAX_EDGE_WORK), strip(8)], [false, true], "a path with too many edges is not measured");
+        // The boxes follow a curve, so a round hole does not meet the round shape it lies in.
+        let round = |radius: f64| {
+            let path = craft_geom::kurbo::Circle::new((0.0, 0.0), radius).to_path(0.1);
+            edges(&path, &rings(&path)[0])
+        };
+        let mut left = MAX_EDGE_WORK;
+        assert!(!may_meet(&round(20.0), &round(12.0), Rect::new(-20.0, -20.0, 20.0, 20.0), &mut left));
+        assert!(left < MAX_EDGE_WORK, "their edges are compared");
     }
 
     /// Two thick squares that run opposite ways are no thin ring, though their areas cancel.
