@@ -26,7 +26,7 @@ pub(super) const MAX_PATTERNS: usize = 4096;
 const MAX_TILES: f64 = 10_000_000.0;
 const TILE_MARGIN: f64 = 8.0;
 /// The shortest tile side, in points.
-const MIN_TILE: f64 = 0.01;
+pub(super) const MIN_TILE: f64 = 0.01;
 /// The most pixels of a two-color picture drawn as paths: 128 × 128.
 const MAX_VECTOR_PIXELS: u64 = 1 << 14;
 /// The most rectangles one two-color picture is drawn with; a busier one becomes an image.
@@ -78,7 +78,8 @@ impl Builder {
         let key = (Arc::as_ptr(r) as usize, ink_keys, size_class(size));
         let made = match self.patterns.get(&key) {
             Some((_, made)) => made.clone(),
-            None if self.patterns.len() >= MAX_PATTERNS => None,
+            // The limit holds for the swatches of all fills, and for the pictures tried here.
+            None if self.doc.patterns.len().max(self.patterns.len()) >= MAX_PATTERNS => None,
             None => {
                 // The swatch's tile is as large as the first fill's.
                 let made = self.tile_art(t, inks, size).map(|art| {
@@ -133,10 +134,10 @@ impl Builder {
     }
 }
 
-/// Whether tiles of `w` × `h` pixels, the first placed by `xf`, can fill a shape in `area`: that
-/// tile lies in the document's range, its sides are at least [`MIN_TILE`] long and not in one line,
-/// and the fill lays at most [`MAX_TILES`].
-fn lays_tiles(xf: Affine, w: f64, h: f64, area: Rect) -> bool {
+/// Whether tiles of `w` × `h` pixels or points, the first placed by `xf`, can fill a shape in
+/// `area`: that tile lies in the document's range, its sides are at least [`MIN_TILE`] long and not
+/// in one line, and the fill lays at most [`MAX_TILES`].
+pub(super) fn lays_tiles(xf: Affine, w: f64, h: f64, area: Rect) -> bool {
     let corners = [(0.0, 0.0), (w, 0.0), (0.0, h), (w, h)].map(|(x, y)| xf * Point::new(x, y));
     if !corners.iter().all(|p| p.x.abs() <= crate::MAX_COORD && p.y.abs() <= crate::MAX_COORD) {
         return false;
@@ -154,7 +155,7 @@ fn lays_tiles(xf: Affine, w: f64, h: f64, area: Rect) -> bool {
 /// The proportions of a tile of `w` × `h` points to the nearest power of 2 and its size to the
 /// nearest power of 32. Fills whose tiles agree in both share a swatch: the canvas draws a swatch's
 /// tile at one scale for both axes, so one stretched much further along one axis looks blurred.
-fn size_class([w, h]: [f64; 2]) -> [i32; 2] {
+pub(super) fn size_class([w, h]: [f64; 2]) -> [i32; 2] {
     [(w / h).log2().round() as i32, ((w * h).log2() / 10.0).round() as i32]
 }
 
@@ -406,6 +407,33 @@ mod tests {
         assert!(b.tile_fill(&inked(&t, Some(cd::Color::Gray(1.0)), None), Affine::IDENTITY, AREA).is_none());
         assert_eq!(b.notes, [Warning::UnsupportedFills]);
         assert_eq!(b.doc.patterns.len(), 1);
+        let vector = super::super::vector_tiles::tests::tiles();
+        assert!(b.vector_tile_fill(&vector, Affine::IDENTITY, AREA).is_some());
+        assert_eq!(b.doc.patterns.len(), 2);
+        // With room for one more picture, the vector swatch does not take it.
+        b.patterns.remove(&(1, [None, None], [0, 0]));
+        assert!(b.tile_fill(&inked(&t, Some(cd::Color::Gray(1.0)), None), Affine::IDENTITY, AREA).is_some());
+        assert_eq!(b.doc.patterns.len(), 3);
+    }
+
+    #[test]
+    fn vector_and_picture_swatches_share_the_limit() {
+        let mut vector = super::super::vector_tiles::tests::tiles();
+        let picture = tiles();
+        let mut b = Builder::new();
+        for i in 0..MAX_PATTERNS - 1 {
+            let left = i as f64 / MAX_PATTERNS as f64;
+            vector.part = [left, 0.0, left + 1.0, 1.0];
+            assert!(b.vector_tile_fill(&vector, Affine::IDENTITY, AREA).is_some());
+        }
+        assert!(b.tile_fill(&picture, Affine::IDENTITY, AREA).is_some());
+        assert_eq!(b.doc.patterns.len(), MAX_PATTERNS);
+        assert!(b.tile_fill(&picture, Affine::scale(100.0), AREA).is_none());
+        vector.part = [0.0, 0.0, 2.0, 2.0];
+        assert!(b.vector_tile_fill(&vector, Affine::IDENTITY, AREA).is_none());
+        assert!(b.tile_fill(&picture, Affine::IDENTITY, AREA).is_some());
+        assert_eq!(b.notes, [Warning::UnsupportedFills]);
+        assert_eq!(b.doc.patterns.len(), MAX_PATTERNS);
     }
 
     /// A picture stored as an image is stored again in other colors only while the pixels for that
