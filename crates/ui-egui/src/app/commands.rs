@@ -72,13 +72,18 @@ const FONT_RESELECTION: &str = vectorcraft_engine::FONT_REFLOW_SELECTION_WARNING
 
 /// The status bar shows warnings from the reply itself or from the first step that has warnings.
 /// A later font refresh can end the Type edit, so also keep its warning asking for a new selection.
-/// A batch that discards its steps gives no other warning of its pastes.
-/// Batch results follow the order of the commands in `params`. Return the warnings with their first command ID.
-fn command_status_warning<'a, 'b>(id: &'a str, params: &'a Value, v: &'b Value) -> Option<(Vec<&'b str>, &'a str)> {
+/// A batch that discards its steps gives no other warning about pasted or placed art.
+/// Batch and Action Studio playback results are paired with their command IDs in execution order.
+fn command_status_warning<'a>(id: &'a str, params: &'a Value, v: &'a Value) -> Option<(Vec<&'a str>, &'a str)> {
     match id {
-        "command.batch" => {
+        "command.batch" | "actionStudio.play" => {
             let mut first = reply_warnings(id, v).map(|warnings| (warnings, id));
-            let (Some(results), Some(steps)) = (v["results"].as_array(), params["commands"].as_array()) else {
+            let (discard, steps) = if id == "command.batch" {
+                (params["discard"] == true, params["commands"].as_array())
+            } else {
+                (false, v["stepCommands"].as_array())
+            };
+            let (Some(results), Some(steps)) = (v["results"].as_array(), steps) else {
                 return first;
             };
             // An automatically reported font-selection warning stands beside the batch's first
@@ -86,10 +91,10 @@ fn command_status_warning<'a, 'b>(id: &'a str, params: &'a Value, v: &'b Value) 
             let pending_font_warning =
                 first.take_if(|(warnings, _)| v["warning"].as_str() == Some(FONT_RESELECTION) && warnings.as_slice() == [FONT_RESELECTION]);
             for (result, step) in results.iter().zip(steps) {
-                let source_id = step["command"].as_str().unwrap_or_default();
+                let source_id = step.as_str().or_else(|| step["command"].as_str()).unwrap_or_default();
                 match &mut first {
-                    // What the art of a paste that the batch undid lost is no news. A lost selection still is.
-                    None if params["discard"] == true && pastes(source_id, &Value::Null) => {
+                    // An undone paste or placement leaves no art. Report a lost text selection anyway.
+                    None if discard && (source_id == "file.place" || pastes(source_id, &Value::Null)) => {
                         let mut warnings = reply_warnings(source_id, result).unwrap_or_default();
                         warnings.retain(|note| *note == FONT_RESELECTION);
                         first = (!warnings.is_empty()).then_some((warnings, id));
@@ -154,6 +159,17 @@ fn command_status_warning_reads_preferences_import_warnings() {
 
     let reply = serde_json::json!({"imported": 1});
     assert_eq!(command_status_warning(id, &Value::Null, &reply), None);
+}
+
+#[cfg(test)]
+#[test]
+fn a_discarded_batch_does_not_report_placed_art_warnings() {
+    let params = serde_json::json!({
+        "discard": true,
+        "commands": [{"command": "file.place"}, {"command": "library.use"}],
+    });
+    let reply = serde_json::json!({"results": [{"warnings": ["Placement warning"]}, {"warnings": ["Library note"]}]});
+    assert_eq!(command_status_warning("command.batch", &params, &reply), Some((vec!["Library note"], "library.use")));
 }
 
 /// A batch keeps warnings from completed commands and skips the list from `cut.preview`.
