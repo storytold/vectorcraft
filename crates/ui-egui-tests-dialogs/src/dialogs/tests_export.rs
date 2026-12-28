@@ -159,7 +159,12 @@ fn export_dialogs_name_their_hints_rows_and_errors_in_the_accessibility_tree() {
 
     app.run("ui.hpglOptionsDialog", json!({})).unwrap();
     set(&mut app, "pens", json!(["#ff0000", "#000000"]));
-    set(&mut app, "__penError", json!("The pens could not be listed."));
+    // The app writes the reason on the dialog when Pen Table cannot start; the field is read only from outside.
+    assert!(try_set(&mut app, "__penError", json!("The pens could not be listed.")).is_err());
+    app.dialogs().unwrap().with(|host| {
+        let dialog = host.get_mut::<craft::ui::patterns::form_dialogs::HostedParamDialog>().unwrap();
+        dialog.set_field("__penError", craft::ui::patterns::form_dialogs::FieldValue::Text("The pens could not be listed.".into()));
+    });
     let shown = access_names(&mut app);
     assert!(shown.iter().any(|(_, n)| n == "2"), "the second pen's number is not named in {shown:?}");
     assert!(

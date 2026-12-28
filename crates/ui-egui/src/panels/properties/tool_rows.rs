@@ -3,8 +3,8 @@
 use std::collections::BTreeMap;
 
 use craft::behavior::{EditEvent, EditEvents, GestureId};
-use craft::ui::contract::{Bind, LabelScheme};
-use craft::ui::form::SliderFieldLayout;
+use craft::ui::contract::{Bind, LabelScheme, ShowContainer as _};
+use craft::ui::form::{FieldGroup, SliderFieldLayout};
 use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, ParamRows};
 use craft::ui::runtime::{env::Env, measure};
 use craft::ui::text::{RangeAlert, TextWords};
@@ -260,9 +260,13 @@ pub(super) fn option_rows(app: &mut VectorcraftApp, ui: &mut Ui, tool: &'static 
     let title = crate::dialogs::tool_options::title(tool);
     let mut edits = RowEdits::default();
     ui.push_id(editing.id(), |ui| {
-        let rows = ParamRows::new(title, &editing.rows.params, Bind::bound(&mut editing.fields));
-        let out = rows.sliders(SliderFieldLayout::Stacked).labels(LabelScheme::Inline).show(ui);
-        edits.note(&out.events, out.unparsed, out.out_of_range);
+        // The group sets the label scheme. `ParamRows::labels` would also draw a card under each heading's rows, and two
+        // cards do not fit beside each other in the panel.
+        FieldGroup::new(title.clone()).labels(LabelScheme::Inline).show(ui, |ui, _| {
+            let rows = ParamRows::new(title.clone(), &editing.rows.params, Bind::bound(&mut editing.fields));
+            let out = rows.sliders(SliderFieldLayout::Stacked).show(ui);
+            edits.note(&out.events, out.unparsed, out.out_of_range);
+        });
     });
     editing.finish(app, ui, &edits);
 }

@@ -302,7 +302,7 @@ fn opening(app: &VectorcraftApp, kind: Kind) -> Value {
 /// The dialog's rows: the grid of `kind`, then its check boxes. Move's number rows and Transform
 /// Patterns are decided by the journal and the preference, not by what the dialog remembers.
 fn rows(app: &VectorcraftApp, kind: Kind, opening: &Map<String, Value>) -> Vec<Param> {
-    let mut rows = grid_params(kind.dialog_kind(), opening, general_lengths(app), false);
+    let mut rows = grid_params(kind.dialog_kind(), opening, general_lengths(app));
     if kind == Kind::Move {
         rows = rows.into_iter().map(Param::not_remembered).collect();
     }

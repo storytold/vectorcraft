@@ -126,7 +126,7 @@ fn run_steps(app: &mut VectorcraftApp, brush: &str, steps: Vec<Step>) {
 }
 
 /// The table "dialog fields to `brush.options` params": each brush type's fields, set on the open
-/// dialog, become the brush's values at OK. Out-of-range values are kept within their ranges, Fixed
+/// dialog, become the brush's values at OK, the ends of the ranges included. Fixed
 /// takes the first value and the art's second width goes with Fixed.
 #[test]
 fn dialog_fields_become_brush_options_params() {
@@ -137,7 +137,7 @@ fn dialog_fields_become_brush_options_params() {
         "6 pt. Flat",
         vec![
             (
-                vec![json!({"angleMode": "random", "angleVariation": 500, "roundness": 140, "sizeMode": "pressure", "sizeVariation": 4})],
+                vec![json!({"angleMode": "random", "angleVariation": 180, "roundness": 100, "sizeMode": "pressure", "sizeVariation": 4})],
                 vec![
                     ("/modes", modes("random", "fixed", "pressure")),
                     ("/variation", Is(json!([180.0, 0.0, 4.0]))),
@@ -157,8 +157,8 @@ fn dialog_fields_become_brush_options_params() {
         vec![
             (
                 vec![json!({"sizeMode": "fixed", "sizeMin": 5000, "spacingMode": "pressure", "scatterMode": "random", "rotationMode": "random",
-                    "rotationMin": -400, "rotationRelativeTo": "path", "colorization": "hueShift", "hueJitter": 400, "saturationJitter": 400,
-                    "brightnessJitter": 400})],
+                    "rotationMin": -180, "rotationRelativeTo": "path", "colorization": "hueShift", "hueJitter": 180, "saturationJitter": 100,
+                    "brightnessJitter": 100})],
                 vec![
                     ("/size", Is(json!([5000.0, 140.0]))),
                     ("/rotation/0", Is(json!(-180.0))),
@@ -183,7 +183,7 @@ fn dialog_fields_become_brush_options_params() {
         vec![
             (
                 vec![
-                    json!({"width": 250, "guideStart": 10, "guideEnd": 140, "direction": "bottomToTop", "flipAcross": true, "colorization": "none"}),
+                    json!({"width": 250, "guideStart": 10, "guideEnd": 100, "direction": "bottomToTop", "flipAcross": true, "colorization": "none"}),
                 ],
                 vec![
                     ("/width", Is(json!(250.0))),

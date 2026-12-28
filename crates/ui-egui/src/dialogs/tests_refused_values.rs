@@ -241,8 +241,8 @@ fn the_star_size_dialog_creates_two_point_stars() {
     let star = state.doc.node(state.selection.objects[0]).unwrap();
     assert!(matches!(star.live_shape(), Some(vectorcraft_doc::LiveShape::Star { points: 2, .. })));
 
-    app.run("tool.options", json!({"tool": "star"})).unwrap();
-    refuses(&mut app, &[("points", json!(2), "")]);
+    super::shapes::open(&mut app, "star", Some(super::shapes::Click { at: craft_geom::Point::new(50.0, 50.0), alt: false }));
+    refuses(&mut app, &[("points", json!(1), "")]);
 }
 
 #[test]

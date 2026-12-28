@@ -169,6 +169,15 @@ pub(crate) fn rows(app: &vectorcraft_ui_dialogs::VectorcraftApp, tool: &str) -> 
     }
     let mut params = shape_params(tool, &values, general_lengths(app), true);
     params.retain(|row| row.key != "preview");
+    // Short captions, so that the arc's two lengths fit on one line of a panel.
+    let axis = |text| Label::from(crate::i18n::tr_ctx(crate::i18n::current(), "axis", text));
+    for row in &mut params {
+        match row.key.as_str() {
+            "lengthX" => row.label = axis("X Axis"),
+            "lengthY" => row.label = axis("Y Axis"),
+            _ => {}
+        }
+    }
     let fields = form::fields_of(&params, &values);
     ToolRows::new(params, fields, save_rows)
 }
@@ -289,7 +298,7 @@ fn shape_params(kind: &str, values: &Map<String, Value>, lengths: LengthUnits, t
             match kind {
                 "roundedRectangle" => params.push(Param::number("radius", tl!("Radius:"), 0.0, 1.0, 3).length(lengths)),
                 "ellipse" => {
-                    params.push(Param::new("anchors", tl!("Anchors:"), form::count_kind(kind, "anchors", 4, tool_options)));
+                    params.push(Param::new("anchors", tl!("Anchors:"), form::count_kind(kind, "anchors", 4)));
                     params.push(Param::new("live", tl!("Keep Ellipses with Other Anchor Counts Live"), ParamKind::bool(false)).tooltip(live_help()));
                 }
                 _ => {}
@@ -302,7 +311,7 @@ fn shape_params(kind: &str, values: &Map<String, Value>, lengths: LengthUnits, t
             if matches!(kind, "rectangularGrid" | "polarGrid") {
                 params.push(reference_param("reference", ""));
             }
-            let shape = form::grid_params(kind, values, lengths, tool_options);
+            let shape = form::grid_params(kind, values, lengths);
             if matches!(kind, "polygon" | "star") {
                 params.push(Param::new("sizeByEdge", tl!("Size by Edge Length"), ParamKind::bool(false)));
                 params.push(Param::number("edgeLength", tl!("Edge Length:"), 50.0, 1.0, 3).length(lengths).visible_when("sizeByEdge", true));

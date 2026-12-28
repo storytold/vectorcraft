@@ -373,11 +373,11 @@ fn join_rows() -> Vec<Param> {
 
 fn rows(op: PathOp, opening: &Map<String, Value>, lengths: LengthUnits) -> Vec<Param> {
     match op {
-        PathOp::Average => form::grid_params("average", opening, lengths, false),
+        PathOp::Average => form::grid_params("average", opening, lengths),
         PathOp::AverageJoin => join_rows(),
         // Offset and Miter Limit get step arrows; the Joins dropdown ignores them. Miter Limit stays in 1 to 500, the
         // range the command reads.
-        PathOp::OffsetPath => form::grid_params("offsetPath", opening, lengths, false)
+        PathOp::OffsetPath => form::grid_params("offsetPath", opening, lengths)
             .into_iter()
             .map(|row| {
                 let row = row.step_arrows(StepArrows::Leading);
