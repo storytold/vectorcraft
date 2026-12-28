@@ -33,10 +33,13 @@ use craft_geom::{Point, Rect, Size, Vec2};
 use egui::{Color32, ColorImage, Ui};
 use serde_json::{Value, json};
 use vectorcraft_doc::Unit;
-use vectorcraft_engine::cmd::fileio::{self, FileBytes};
+use vectorcraft_doc::cancel::{self, CancelToken};
+use vectorcraft_doc::source::Source as FileSource;
+use vectorcraft_engine::cmd::fileio::{self, FileBytes, OpenFile};
 
 use super::host::open_held;
-use super::import_pdf::{DialogFile, PlaceSource, other_place_params, place_source, preview_scale, render_preview, with_file};
+use super::import_opens::Held;
+use super::import_pdf::{PlaceSource, next_token, other_place_params, place_source, preview_scale, render_preview, with_file};
 use super::missing_links::Asked;
 use crate::placing::ReadOrigin;
 use crate::{VectorcraftApp, file_asks, io};
@@ -109,23 +112,51 @@ struct XrefRow {
     found: Option<String>,
 }
 
+/// The most bytes of a drawing that the dialog holds in memory: a larger one stays on disk.
+const MAX_HELD: u64 = if cfg!(test) { 64 << 10 } else { fileio::MAX_HELD_DRAWING };
+
+/// The drawing the dialog asks about.
+struct Drawing {
+    file: Held,
+    /// Unique per drawing the dialog opened (keys its preview).
+    token: u64,
+    /// What the file was when it was read, for a drawing being placed.
+    origin: ReadOrigin,
+}
+
+impl Drawing {
+    /// `file` read from `origin`, with a token of its own.
+    fn new(file: Held, origin: ReadOrigin) -> Arc<Self> {
+        Arc::new(Self { file, token: next_token(), origin })
+    }
+}
+
+/// Cancels the import of a preview that nothing waits for any more.
+struct CancelOnDrop(CancelToken);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
 /// What the dialog's OK needs besides its choices.
 struct Source {
     /// The `file.place` params the drawing is placed with; `None` opens it.
     place: Option<Value>,
     name: String,
     path: Option<String>,
-    file: Arc<DialogFile>,
-    /// What a DWG drawing converted off the UI thread brings.
+    file: Arc<Drawing>,
+    /// What a drawing read off the UI thread before its dialog opened brings.
     converted: Option<Converted>,
 }
 
-/// A DWG drawing converted off the UI thread ([`converted`]).
+/// A drawing read off the UI thread before its dialog opened ([`converted`]).
 pub(crate) struct Converted {
-    /// Its conversion, kept while the dialog is open, and for a place until the place's read is
-    /// done ([`crate::placing::Placing::keep_next`]), so that its previews, its OK and that read
+    /// The conversion of a DWG drawing, kept while the dialog is open, and for a place until the place's
+    /// read is done ([`crate::placing::Placing::keep_next`]), so that its previews, its OK and that read
     /// read the drawing without converting it again.
-    held: vectorcraft_cad::dwg::Held,
+    held: Option<vectorcraft_cad::dwg::Held>,
     /// Where it is placed, taken when Place started; `None` when it opens.
     placement: Option<crate::opening::Placement>,
 }
@@ -141,7 +172,7 @@ pub struct DxfImportDialog {
     place: Option<Value>,
     /// The destination artboard's size and the placement center relative to its top-left corner.
     board: Option<(Size, Vec2)>,
-    file: Arc<DialogFile>,
+    file: Arc<Drawing>,
     layouts: Vec<String>,
     units: String,
     version: String,
@@ -152,8 +183,8 @@ pub struct DxfImportDialog {
     /// Why OK refuses the scale shown fitted in the preview.
     preview_refused: Option<String>,
     /// The preview being imported off the UI thread, with the revision of its choices.
-    pending_preview: Option<(Revision, std::sync::mpsc::Receiver<PreviewImport>)>,
-    /// The import of a preview whose choices changed while it ran, left to end ([`pump`]).
+    pending_preview: Option<(Revision, std::sync::mpsc::Receiver<PreviewImport>, CancelOnDrop)>,
+    /// The import of a preview whose choices changed while it ran, canceled and left to end ([`pump`]).
     stale_preview: Option<std::sync::mpsc::Receiver<PreviewImport>>,
     /// Referenced DWG conversions kept until this preview is replaced or the dialog closes.
     xref_held: Vec<vectorcraft_cad::dwg::Held>,
@@ -182,7 +213,7 @@ impl DxfImportDialog {
     /// or `None` to open it.
     fn new(
         place: Option<Value>,
-        file: Arc<DialogFile>,
+        file: Arc<Drawing>,
         info: &vectorcraft_cad::DxfInfo,
         choices: DxfChoices,
         path: Option<String>,
@@ -700,21 +731,36 @@ fn offer_read(
     (path, origin): (Option<String>, ReadOrigin),
     place: Option<&Value>,
 ) -> bool {
-    let Some(info) = drawing_info(name, file.bytes()) else { return false };
-    show(app, name, DialogFile::new(file.to_shared(), origin), path, place, &info, None)
+    let Some(info) = drawing_info(name, FileSource::Borrowed(file.bytes())) else { return false };
+    show(app, name, Drawing::new(Held::Bytes(file.to_shared()), origin), path, place, &info, None)
+}
+
+/// [`offer`] of `file`, opened at `path` and left on disk, to open it. The dialog's previews and OK read it
+/// there in chunks.
+pub(super) fn offer_on_disk(app: &mut VectorcraftApp, path: &str, file: &Arc<OpenFile>) -> bool {
+    let file = Held::OnDisk(Arc::clone(file));
+    let Some(info) = drawing_info(path, file.source()) else { return false };
+    show(app, path, Drawing::new(file, ReadOrigin::default()), Some(path.to_string()), None, &info, None)
 }
 
 /// Whether [`offer`] asks about `bytes`: a drawing that can be read.
 pub(super) fn asks(name: &str, bytes: &[u8]) -> bool {
-    drawing_info(name, bytes).is_some()
+    drawing_info(name, FileSource::Borrowed(bytes)).is_some()
 }
 
-/// What `bytes` holds when it is a DXF or DWG drawing that can be read.
-fn drawing_info(name: &str, bytes: &[u8]) -> Option<vectorcraft_cad::DxfInfo> {
-    if !is_drawing(name, bytes) {
+/// What `file` holds when it is a DXF or DWG drawing that can be read.
+fn drawing_info(name: &str, file: FileSource<'_>) -> Option<vectorcraft_cad::DxfInfo> {
+    if !is_drawing(name, file.head()) {
         return None;
     }
-    vectorcraft_cad::info(bytes).ok()
+    let info = vectorcraft_cad::info_of(file).ok();
+    file.finish().ok()?;
+    info
+}
+
+/// Whether the file `name` is a drawing that its import options leave on disk ([`MAX_HELD`]).
+pub(crate) fn stays_on_disk(name: &str, file: &OpenFile) -> bool {
+    file.len() > MAX_HELD && is_drawing(name, file.head())
 }
 
 /// Whether the file `name`, which starts with `head`, is a DXF or DWG drawing.
@@ -722,36 +768,53 @@ pub(crate) fn is_drawing(name: &str, head: &[u8]) -> bool {
     fileio::detect(name, head).is_some_and(|f| is_drawing_ext(f.id))
 }
 
+/// Whether `file` is a DWG drawing this build converts.
+pub(crate) fn converts(file: &Held) -> bool {
+    vectorcraft_cad::dwg::DECODES && vectorcraft_cad::is_dwg(file.source().head())
+}
+
 /// [`offer`] for a file the user opens or places where files are read off the UI thread: a DWG
-/// drawing is converted on a job of its own ([`crate::opening::convert_drawing`]) and its dialog
-/// opens once that is done ([`converted`]) → true; false when `bytes` aren't a DWG drawing. The file
-/// at `path` was `origin` when `bytes` were read.
-pub fn convert_in_background(
+/// drawing is converted, and a drawing left on disk is read, on a job of its own
+/// ([`crate::opening::convert_drawing`]), and its dialog opens once that is done ([`converted`]) → true;
+/// false for any other file. The file at `path` was `origin` when `file` was read.
+pub(crate) fn convert_in_background(
     app: &mut VectorcraftApp,
     name: &str,
-    bytes: &Arc<Vec<u8>>,
+    file: &Held,
     (path, origin): (Option<String>, ReadOrigin),
     place: Option<&Value>,
 ) -> bool {
-    if !vectorcraft_cad::dwg::DECODES || !vectorcraft_cad::is_dwg(bytes) || fileio::detect(name, bytes).is_none_or(|f| !fileio::reads_as_dwg(f.id)) {
-        return false;
+    let head = file.source().head();
+    let takes = match file {
+        Held::Bytes(_) => converts(file) && fileio::detect(name, head).is_some_and(|f| fileio::reads_as_dwg(f.id)),
+        Held::OnDisk(_) => is_drawing(name, head),
+    };
+    if takes {
+        crate::opening::convert_drawing(app, name, file.clone(), (path, origin), place.cloned());
     }
-    crate::opening::convert_drawing(app, name, Arc::clone(bytes), (path, origin), place.cloned());
-    true
+    takes
 }
 
 /// [`offer_place`] for a file the user places where files are read off the UI thread: a DWG
-/// drawing is converted first ([`convert_in_background`]) → true; false when `p` names no DWG
-/// drawing. Place's checks run first, as for other files read for Place: a bad param, or a
+/// drawing is converted first, and a large one left on disk is read first ([`convert_in_background`])
+/// → true; false when `p` names no such drawing. Place's checks run first, as for other files read for Place: a bad param, or a
 /// selection that `replace` can't swap, is reported in the status bar at once and nothing is
 /// converted (true).
 pub fn convert_place_in_background(app: &mut VectorcraftApp, p: &Value) -> bool {
     let named = p.get("path").or_else(|| p.get("name")).and_then(Value::as_str).map(fileio::extension);
-    if !vectorcraft_cad::dwg::DECODES || p.get("dxf").is_some() || !named.as_deref().is_some_and(is_dwg_ext) {
+    if p.get("dxf").is_some() || !named.as_deref().is_some_and(is_drawing_ext) {
         return false;
     }
-    let Some(PlaceSource { name, bytes, path, origin }) = place_source(app, p, is_dwg_ext) else { return false };
-    if !vectorcraft_cad::is_dwg(&bytes) {
+    let (name, file, path, origin) = match place_on_disk(app, p) {
+        Some((path, file, origin)) => (path.clone(), file, Some(path), origin),
+        // A DXF drawing in memory is read as its dialog opens.
+        None if !vectorcraft_cad::dwg::DECODES || !named.as_deref().is_some_and(is_dwg_ext) => return false,
+        None => {
+            let Some(PlaceSource { name, bytes, path, origin }) = place_source(app, p, is_dwg_ext) else { return false };
+            (name, Held::Bytes(bytes), path, origin)
+        }
+    };
+    if matches!(file, Held::Bytes(_)) && !converts(&file) {
         return false;
     }
     if p.get("replace").and_then(Value::as_bool) == Some(true) {
@@ -764,10 +827,19 @@ pub fn convert_place_in_background(app: &mut VectorcraftApp, p: &Value) -> bool 
         app.status(e.to_string());
         return true;
     }
-    convert_in_background(app, &name, &bytes, (path, origin), Some(p))
+    convert_in_background(app, &name, &file, (path, origin), Some(p))
 }
 
-/// A DWG drawing converted off the UI thread ([`convert_in_background`]): its dialog opens, to
+/// The drawing that the `path` of `file.place`'s params `p` names, when it stays on disk
+/// ([`crate::placing::drawing_on_disk`]): its path, the file and what it was then.
+fn place_on_disk(app: &VectorcraftApp, p: &Value) -> Option<(String, Held, ReadOrigin)> {
+    // An importer plug-in takes the whole file.
+    let path = p.get("path").and_then(Value::as_str).filter(|_| p.get("importer").is_none_or(Value::is_null))?;
+    let (file, origin) = crate::placing::drawing_on_disk(app, path)?;
+    Some((path.to_string(), file, origin))
+}
+
+/// A drawing read off the UI thread ([`convert_in_background`]): its dialog opens, to
 /// place it with the `file.place` params `place` where `placement` says, or else to open it (it
 /// goes on the recent files once it opens); a drawing that can't be read is reported. The file at
 /// `path` was `origin` when it was read.
@@ -779,10 +851,10 @@ pub(crate) fn converted(
     place: Option<&Value>,
     placement: Option<crate::opening::Placement>,
 ) {
-    let (bytes, info) = conversion;
+    let (file, info) = conversion;
     match info {
         Ok((info, held)) => {
-            let file = DialogFile::new(bytes, origin);
+            let file = Drawing::new(file, origin);
             let asked = show(app, name, file, path.clone(), place, &info, Some(Converted { held, placement }));
             if asked && place.is_none() {
                 super::import_opens::note_asked(app, path.as_deref());
@@ -798,7 +870,7 @@ pub(crate) fn converted(
 fn show(
     app: &mut VectorcraftApp,
     name: &str,
-    file: Arc<DialogFile>,
+    file: Arc<Drawing>,
     path: Option<String>,
     place: Option<&Value>,
     info: &vectorcraft_cad::DxfInfo,
@@ -834,6 +906,10 @@ pub fn offer_place(app: &mut VectorcraftApp, p: &Value) -> bool {
     let named = p.get("path").or_else(|| p.get("name")).and_then(Value::as_str).map(fileio::extension);
     if p.get("dxf").is_some() || !named.as_deref().is_some_and(is_drawing_ext) {
         return false;
+    }
+    if let Some((path, file, origin)) = place_on_disk(app, p) {
+        let Some(info) = drawing_info(&path, file.source()) else { return false };
+        return show(app, &path, Drawing::new(file, origin), Some(path.clone()), Some(p), &info, None);
     }
     let Some(PlaceSource { name, bytes, path, origin }) = place_source(app, p, is_drawing_ext) else { return false };
     offer_read(app, &name, (&bytes).into(), (path, origin), Some(p))
@@ -889,7 +965,7 @@ fn confirm(app: &mut VectorcraftApp, source: &Source, choices: &DxfChoices) -> R
                 placement.check(app)?;
             }
             app.ui.dxf_import = remembered;
-            let mut p = with_file(place, source.path.as_deref(), &source.name, &source.file);
+            let mut p = with_file(place, source.path.as_deref(), &source.name, source.file.file.source().head());
             p["dxf"] = dxf;
             // Where new art goes now is taken before Replace selects the object it swaps again.
             let current = placement.and_then(|_| crate::placing::Insertion::of(app));
@@ -925,12 +1001,12 @@ fn confirm(app: &mut VectorcraftApp, source: &Source, choices: &DxfChoices) -> R
             });
             if source.converted.is_some() || !xref_held.is_empty() {
                 app.placing.keep_next = Some(Box::new(crate::placing::ConversionHolds {
-                    _drawing: source.converted.as_ref().map(|c| c.held.clone()),
+                    _drawing: source.converted.as_ref().and_then(|c| c.held.clone()),
                     _references: xref_held,
                 }));
             }
             app.placing.select_on_failure = user_selection.clone();
-            let r = crate::place::run_from_dialog(app, &p, source.path.as_deref(), &source.file);
+            let r = crate::place::run_from_dialog(app, &p, source.path.as_deref(), source.file.file.clone(), &source.file.origin);
             app.placing.keep_next = None;
             app.placing.select_on_failure = None;
             if let (Some(current), Some(insertion)) = (current, restore) {
@@ -945,7 +1021,19 @@ fn confirm(app: &mut VectorcraftApp, source: &Source, choices: &DxfChoices) -> R
         }
         None => {
             app.ui.dxf_import = remembered;
-            io::open_document(app, &source.name, &source.file.bytes, source.path.clone(), &json!({ "dxf": dxf })).map(|_| ())
+            let p = json!({ "dxf": dxf });
+            match &source.file.file {
+                Held::Bytes(bytes) => io::open_document(app, &source.name, bytes, source.path.clone(), &p).map(|_| ()),
+                // Asked for off the UI thread, it is read there too, and the conversions last until it is.
+                Held::OnDisk(file) if source.converted.is_some() && crate::opening::available() => {
+                    let file = file.again().map_err(|e| e.to_string())?;
+                    let conversions = (source.converted.as_ref().and_then(|c| c.held.clone()), xref_held);
+                    let then: crate::opening::Then = Box::new(move |_| drop(conversions));
+                    crate::opening::start_with_then(app, &source.name, file.into(), p, false, Some(then));
+                    Ok(())
+                }
+                Held::OnDisk(file) => io::open_document_on_disk(app, &source.name, file, &p).map(|_| ()),
+            }
         }
     }
 }
@@ -966,7 +1054,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
     });
     let ready = windows.with(|h| {
         let dialog = h.get_mut::<DxfImportDialog>()?;
-        let (key, pending) = dialog.pending_preview.as_ref()?;
+        let (key, pending, _) = dialog.pending_preview.as_ref()?;
         let imported = match pending.try_recv() {
             Ok(imported) => imported,
             Err(std::sync::mpsc::TryRecvError::Disconnected) => None,
@@ -982,14 +1070,14 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
     let wanted = windows.with(|h| {
         let dialog = h.get_mut::<DxfImportDialog>()?;
         let wanted = dialog.wanted_preview()?;
-        if let Some((key, _)) = &dialog.pending_preview {
-            // The preview of choices changed since is left to end on its own, and the current
+        if let Some((key, ..)) = &dialog.pending_preview {
+            // The preview of choices changed since is canceled and left to end, and the current
             // choices' preview starts now. Only one such preview runs besides it: a later change
             // waits for that one to end, which a conversion of a referenced DWG drawing bounds.
             if *key == wanted || !dialog.stale_preview_done() {
                 return None;
             }
-            dialog.stale_preview = dialog.pending_preview.take().map(|(_, pending)| pending);
+            dialog.stale_preview = dialog.pending_preview.take().map(|(_, pending, _)| pending);
         }
         let size = dialog.board.map(|(size, _)| (size.width, size.height));
         let cmd = if dialog.place.is_some() { "file.place" } else { "document.open" };
@@ -997,12 +1085,17 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
     });
     // References are read in the file access scope the dialog was opened in.
     let Some((key, file, cmd, dxf, board, path, scope)) = wanted else { return };
-    let import = move || import_preview(&file.bytes, cmd, &dxf, board, path.as_deref());
+    let import = move || import_preview(file.file.source(), cmd, &dxf, board, path.as_deref());
     if crate::opening::available() {
         let (sender, pending) = std::sync::mpsc::channel();
+        let token = CancelToken::new();
+        let import = {
+            let token = token.clone();
+            move || cancel::scope(&token, None, import)
+        };
         windows.with(|h| {
             if let Some(dialog) = h.get_mut::<DxfImportDialog>() {
-                dialog.pending_preview = Some((key, pending));
+                dialog.pending_preview = Some((key, pending, CancelOnDrop(token)));
             }
         });
         let wake = ctx.clone();
@@ -1023,9 +1116,9 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
     show_preview(app, ctx, key, result);
 }
 
-/// Imports the drawing `bytes`, at `path` when it has one, with the `dxf` options OK gives it. Fitted
+/// Imports the drawing `file`, at `path` when it has one, with the `dxf` options OK gives it. Fitted
 /// art fills an artboard of the size `board` when there is one, as `file.place` fits it.
-fn import_preview(bytes: &[u8], cmd: &str, dxf: &Value, board: Option<(f64, f64)>, path: Option<&str>) -> PreviewImport {
+fn import_preview(file: FileSource<'_>, cmd: &str, dxf: &Value, board: Option<(f64, f64)>, path: Option<&str>) -> PreviewImport {
     let (mut o, options_refused) = match fileio::dxfimport::options(cmd, Some(dxf)) {
         Ok(o) => (o, None),
         Err(why) if dxf.get("fit").and_then(Value::as_bool) == Some(false) => {
@@ -1040,7 +1133,7 @@ fn import_preview(bytes: &[u8], cmd: &str, dxf: &Value, board: Option<(f64, f64)
     if let Some(size) = board {
         o.fit_to = size;
     }
-    let (imported, held, scale_refused) = fileio::dxfimport::import_drawing_held(bytes, &o, path).ok()?;
+    let (imported, held, scale_refused) = fileio::dxfimport::import_drawing_held(file, &o, path).ok()?;
     Some((imported, held, options_refused.or(scale_refused)))
 }
 
@@ -1681,7 +1774,7 @@ pub(super) mod tests {
             assert_eq!(app.opening.converting.len(), 1);
             finish_conversions(&mut app);
             app.dialogs().unwrap().with(|dialogs| {
-                let bytes = &dialogs.get::<DxfImportDialog>().unwrap().file.bytes;
+                let Held::Bytes(bytes) = &dialogs.get::<DxfImportDialog>().unwrap().file.file else { panic!("the drawing is held in memory") };
                 assert!(bytes.capacity() - bytes.len() <= bytes.len() / 8);
             });
         });
@@ -1872,6 +1965,93 @@ pub(super) mod tests {
             let size = placed_size(&mut app);
             assert_ne!(app.session.doc().unwrap().selection.objects, before, "the place adds a new object");
             assert_ne!(size, previewed, "a later place reads the new file");
+        });
+    }
+
+    /// A drawing larger than the dialog holds in memory opens and is placed from disk through its dialog, and is
+    /// never read whole. One that changes while its dialog is open is not placed.
+    #[cfg(not(any(target_arch = "wasm32", all(target_os = "freebsd", target_arch = "aarch64"))))]
+    #[test]
+    fn a_large_drawing_opens_and_is_placed_from_disk() {
+        let dir = crate::tests_folder::Folder::new("dxf-import-large");
+        // The reader stops at the end-of-file marker, before the lines that make the file large.
+        let mut large = drawing();
+        large.resize(MAX_HELD as usize + 1, b'\n');
+        let path = dir.join("plan.dxf");
+        std::fs::write(&path, &large).unwrap();
+        let plan = path.to_string_lossy().into_owned();
+        let changed = vectorcraft_doc::source::SourceError::Changed.to_string();
+        crate::opening::tests::with_threads(|| {
+            for background in [false, true] {
+                let mut app = host::app();
+                app.services.read = Some(Box::new(|_| panic!("the drawing is read in parts")));
+                app.services.open_source = Some(Box::new(|p| OpenFile::open(std::path::Path::new(p))));
+                io::open_file(&mut app, &plan, background).unwrap();
+                assert_eq!(
+                    app.opening.converting.iter().map(|c| c.label.as_str()).collect::<Vec<_>>(),
+                    ["Opening plan.dxf"].repeat(background.into())
+                );
+                finish_conversions(&mut app);
+                assert_eq!(host::fields(&app, KIND)["mode"], "open");
+                host::confirm(&mut app, KIND).unwrap();
+                assert_eq!(app.opening.pending.len(), usize::from(background), "read off the UI thread when it was asked for there");
+                crate::opening::wait_read(&mut app);
+                crate::opening::poll(&mut app);
+                assert!(app.session.doc().unwrap().doc.node_count() > 1);
+
+                app.run("file.new", json!({"width": 600, "height": 400})).unwrap();
+                let empty = app.session.doc().unwrap().doc.node_count();
+                let place = |app: &mut VectorcraftApp| match background {
+                    true => crate::place::run_for_user(app, &json!({ "path": plan })),
+                    false => app.run("file.place", json!({ "path": plan })),
+                };
+                place(&mut app).unwrap();
+                finish_conversions(&mut app);
+                assert_eq!(host::fields(&app, KIND)["mode"], "place");
+                host::confirm(&mut app, KIND).unwrap();
+                while !app.placing.pending.is_empty() {
+                    crate::placing::wait(&mut app);
+                    crate::placing::poll(&mut app);
+                }
+                let placed = app.session.doc().unwrap().doc.node_count();
+                assert!(placed > empty);
+
+                place(&mut app).unwrap();
+                finish_conversions(&mut app);
+                std::fs::write(&path, drawing()).unwrap();
+                let refused = host::confirm(&mut app, KIND).err();
+                while !app.placing.pending.is_empty() {
+                    crate::placing::wait(&mut app);
+                    crate::placing::poll(&mut app);
+                }
+                assert!(refused.unwrap_or_else(|| app.ui.status.clone()).contains(&changed), "{}", app.ui.status);
+                assert_eq!(app.session.doc().unwrap().doc.node_count(), placed);
+                std::fs::write(&path, &large).unwrap();
+            }
+        });
+    }
+
+    /// Closing the dialog, and choices that change, cancel the import that a preview runs.
+    #[test]
+    fn a_preview_that_nothing_waits_for_is_canceled() {
+        let mut app = host::app();
+        let ctx = app.ui_ctx.clone().unwrap();
+        let jobs = preview_jobs(&mut app);
+        let token =
+            |app: &VectorcraftApp| app.dialogs().unwrap().with(|h| h.get::<DxfImportDialog>().unwrap().pending_preview.as_ref().unwrap().2.0.clone());
+        crate::opening::tests::with_threads(|| {
+            io::open_bytes(&mut app, "plan.dxf", &drawing(), None).unwrap();
+            pump(&mut app, &ctx);
+            let first = token(&app);
+            set(&app, "mergeLayers", json!(false));
+            pump(&mut app, &ctx);
+            assert!(first.is_cancelled());
+            jobs.run_all();
+            pump(&mut app, &ctx);
+            let second = token(&app);
+            assert!(!second.is_cancelled());
+            host::cancel(&app, KIND);
+            assert!(second.is_cancelled());
         });
     }
 
@@ -2104,7 +2284,7 @@ pub(super) mod tests {
     fn finish_preview(app: &VectorcraftApp) -> Option<vectorcraft_doc::Document> {
         app.dialogs().unwrap().with(|h| {
             let dialog = h.get_mut::<DxfImportDialog>().unwrap();
-            let (_, pending) = dialog.pending_preview.as_mut().unwrap();
+            let (_, pending, _) = dialog.pending_preview.as_mut().unwrap();
             let imported = pending.recv().unwrap();
             let (sender, done) = std::sync::mpsc::channel();
             sender.send(imported.clone()).unwrap();
@@ -2155,7 +2335,7 @@ pub(super) mod tests {
         app.dialogs().unwrap().with(|h| {
             let dialog = h.get_mut::<DxfImportDialog>().unwrap();
             let wanted = dialog.wanted_preview().unwrap();
-            dialog.pending_preview = Some((wanted, pending));
+            dialog.pending_preview = Some((wanted, pending, CancelOnDrop(CancelToken::new())));
             dialog.stale_preview = Some(stale);
         });
         pump(&mut app, &ctx);
@@ -2440,7 +2620,7 @@ pub(super) mod tests {
             let pending = |app: &VectorcraftApp| {
                 app.dialogs().unwrap().with(|h| {
                     let dialog = h.get::<DxfImportDialog>().unwrap();
-                    (dialog.pending_preview.as_ref().map(|(key, _)| *key), dialog.wanted_preview())
+                    (dialog.pending_preview.as_ref().map(|(key, ..)| *key), dialog.wanted_preview())
                 })
             };
             set(&app, "xrefPaths", json!({}));

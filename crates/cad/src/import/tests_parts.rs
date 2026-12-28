@@ -6,11 +6,14 @@ use std::rc::Rc;
 
 use vectorcraft_doc::cancel::{CancelToken, ProgressSink, scope};
 
-use super::parts::Size;
+use vectorcraft_doc::source::{SPARE_MEMORY, with_free};
+
+use super::parts::{CHUNK_MEMORY, Size};
 use super::*;
+use crate::dwg::NO_MEMORY;
 
 /// Every entity in a batch of its own, and none kept in memory.
-const NO_ROOM: Room = Room { batch_bytes: 1, batches: 0, tags: 1 << 20, bytes: 1 << 30 };
+const NO_ROOM: Room = Room { batch_bytes: 1, batches: 0, tags: 1 << 20, bytes: 1 << 30, chunk_bytes: 64 << 20 };
 
 /// What `bytes` comes in as with `o`, after checking that it comes in the same in batches.
 pub(super) fn alike(bytes: &[u8], o: &ImportOptions) -> Imported {
@@ -110,13 +113,22 @@ fn a_drawing_past_its_room_in_memory_is_read_again_or_refused() {
     let bytes = lines(20);
     // Each line is a batch of nine group codes: some of them fit, not all.
     let room = Room { batch_bytes: 1, batches: usize::MAX, tags: 40, ..Room::default() };
-    let read = |room, want| Parts::read(Source::Borrowed(&bytes), room, want).map(|parts| parts.not_held().is_some());
+    let read_with =
+        |free, room, want| with_free(Some(free), None, || Parts::read(Source::Borrowed(&bytes), room, want).map(|parts| parts.not_held().is_some()));
+    let read = |room, want| read_with(0, room, want);
     assert_eq!(read(room, Want::Art), Ok(true));
-    let refused = Err("the drawing is too large to open".to_string());
+    let refused = Err(NO_MEMORY.to_string());
     assert_eq!(read(room, Want::Whole), refused);
+    // Without a figure for the free memory, the room is all there is.
+    let unknown = Parts::read(Source::Borrowed(&bytes), room, Want::Whole).err();
+    assert_eq!(unknown.as_deref(), Some("the drawing is too large to open"));
+    // Past its room, the free memory decides.
+    let enough = CHUNK_MEMORY + SPARE_MEMORY;
+    assert_eq!(read_with(enough, room, Want::Whole), Ok(false));
+    assert_eq!(read_with(enough - 1, room, Want::Whole), refused);
     assert_eq!(read(Room { tags: 1 << 10, ..room }, Want::Whole), Ok(false));
-    // One batch alone doesn't fit.
-    assert_eq!(read(Room { tags: 5, ..room }, Want::Art), refused);
+    // One object is past the reader's own limit for a part, whatever memory is free.
+    assert_eq!(read_with(u64::MAX, Room { tags: 5, ..room }, Want::Art), Err("the drawing is too large to open".to_string()));
     // The memory they take counts too.
     let of_lines = Size::of(&craft_dxf::parse(&bytes).unwrap()).bytes;
     let room = Room { tags: 1 << 10, ..room };
@@ -140,8 +152,67 @@ fn the_layouts_of_a_drawing_of_many_leaders_are_read_in_little_room() {
     let leader = [(0, "LEADER"), (8, "0"), (340, "B7"), (10, "0"), (20, "0"), (10, "9"), (20, "9")];
     let bytes = file(&[("ENTITIES", &leader.repeat(20))]);
     let room = Room { tags: 40, ..NO_ROOM };
-    assert!(Parts::read(Source::Borrowed(&bytes), room, Want::Info).is_ok());
-    assert_eq!(Parts::read(Source::Borrowed(&bytes), room, Want::Art).err().as_deref(), Some("the drawing is too large to open"));
+    let read = |want| with_free(Some(0), None, || Parts::read(Source::Borrowed(&bytes), room, want).err());
+    assert_eq!((read(Want::Info), read(Want::Art).as_deref()), (None, Some(NO_MEMORY)));
+}
+
+/// Text past what one chunk may hold is kept when the drawing has more chunks, while there is memory.
+#[test]
+fn a_drawing_of_many_chunks_has_the_limits_of_one_for_each() {
+    let long = "x".repeat(50 << 10);
+    let text = |y| [(0, "TEXT"), (8, "0"), (10, "0"), (20, y), (40, "5"), (1, long.as_str())];
+    let bytes = file(&[("ENTITIES", &["0", "100", "200", "900"].map(text).concat())]);
+    let read = |chunk_bytes, free| {
+        let room = Room { chunk_bytes, ..NO_ROOM };
+        with_free(Some(free), None, || import_impl(Source::Borrowed(&bytes), &ImportOptions::default(), &Xrefs::none(), false, room))
+    };
+    let cut = |r: &Imported| r.warnings.iter().any(|w| w.contains("64 MB of text"));
+    let one = read(64 << 20, 0).unwrap().0;
+    assert!(cut(&one), "{:?}", one.warnings);
+    let many = read(50 << 10, u64::MAX).unwrap().0;
+    assert!(!cut(&many), "{:?}", many.warnings);
+    let kept = |r: &Imported| r.document.layers.iter().map(|l| l.children().map_or(0, Vec::len)).sum::<usize>();
+    assert_eq!((kept(&one) < 4, kept(&many)), (true, 4));
+    // Past the limits of one chunk, the free memory decides.
+    assert_eq!(read(50 << 10, 0).err().as_deref(), Some(NO_MEMORY));
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn blocks_and_layout_items_share_the_memory_budget() {
+    let long = "x".repeat(24 << 10);
+    let note = [(0, "TEXT"), (8, "0"), (10, "0"), (20, "0"), (40, "5"), (1, long.as_str())];
+    let mut blocks = vec![];
+    let mut entities = note.to_vec();
+    for name in ["A", "B"] {
+        blocks.extend([(0, "BLOCK"), (8, "0"), (2, name), (70, "0"), (10, "0"), (20, "0")]);
+        blocks.extend(note);
+        blocks.push((0, "ENDBLK"));
+        entities.extend([(0, "INSERT"), (8, "0"), (2, name), (10, "20"), (20, "30")]);
+    }
+    let bytes = file(&[("BLOCKS", &blocks), ("ENTITIES", &entities)]);
+    for room in [NO_ROOM, Room::default()] {
+        let read = |chunk_bytes, free| {
+            let room = Room { chunk_bytes, ..room };
+            with_free(Some(free), None, || import_impl(Source::Borrowed(&bytes), &ImportOptions::default(), &Xrefs::none(), false, room))
+        };
+        assert!(read(64 << 20, 0).is_ok());
+        assert!(read(40 << 10, CHUNK_MEMORY + SPARE_MEMORY).is_ok());
+        assert_eq!(read(40 << 10, CHUNK_MEMORY + SPARE_MEMORY - 1).err().as_deref(), Some(NO_MEMORY));
+    }
+}
+
+/// The copies of array inserts past what one chunk may make need free memory too, whether the drawing's
+/// entities are held in memory or read in batches.
+#[test]
+fn the_copies_of_array_inserts_past_one_chunk_need_free_memory() {
+    let array = [(0, "INSERT"), (8, "0"), (2, "B"), (10, "0"), (20, "0"), (70, "100"), (71, "100"), (44, "1"), (45, "1")];
+    let bytes = file(&[("ENTITIES", &array.repeat(201))]);
+    for room in [Room::default(), NO_ROOM] {
+        let room = Room { chunk_bytes: 1 << 10, ..room };
+        let read = with_free(Some(0), None, || import_impl(Source::Borrowed(&bytes), &ImportOptions::default(), &Xrefs::none(), false, room));
+        assert_eq!(read.err().as_deref(), Some(NO_MEMORY));
+    }
 }
 
 #[test]

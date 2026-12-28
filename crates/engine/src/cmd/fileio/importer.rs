@@ -258,21 +258,38 @@ fn read_path_for(path: &str, _: &Value, _: Mode, _: &str) -> Result<Vec<u8>> {
     super::read_file(path)
 }
 
-/// The VectorCraft document that `path` of `file.place`'s params `p` names, left on disk when it is
-/// placed as an editable copy (`link` false): its reader takes parts of it ([`super::opens_in_parts`]).
-/// `None` for any other file, which [`place_bytes`] reads: a placed document that stays linked holds
-/// its whole file, an importer that `importer` names is handed it, and a file with the name of a text
-/// file is placed as text.
+/// The file that `path` of `file.place`'s params `p` names, left on disk because its reader takes parts of it
+/// ([`super::opens_in_parts`]): a DXF or DWG drawing of more than [`MAX_HELD_DRAWING`] bytes, or a VectorCraft
+/// document placed as an editable copy (`link` false). `None` for any other file, which [`place_bytes`]
+/// reads: a placed document that stays linked holds its whole file, an importer that `importer` names is
+/// handed it, and a file with the name of a text file is placed as text.
 pub(crate) fn place_in_parts(p: &Value, cmd: &str) -> Result<Option<OpenFile>> {
     use crate::cmd::place::{document::is_native, opens_as_text};
-    let Some(path) = str_param(p, "path").filter(|_| !bool_or(p, "link", true)) else { return Ok(None) };
-    // A layer comp is an error for a file of these formats, which the read of the whole file reports.
-    if named(p, cmd)?.is_some() || p.get("layerComp").is_some_and(|v| !v.is_null()) {
+    let Some(path) = str_param(p, "path") else { return Ok(None) };
+    let copy = !bool_or(p, "link", true);
+    // Only a large drawing is left on disk whatever `link` says.
+    if !copy && super::file_stamp(path).is_none_or(|(size, _)| size <= MAX_HELD_DRAWING) {
+        return Ok(None);
+    }
+    if named(p, cmd)?.is_some() {
         return Ok(None);
     }
     // The name alone doesn't tell a native file from a zipped `.cdr` drawing, whose directory is at its end.
-    let native = |head: &[u8]| !opens_as_text(path, head) && super::load::read_in_parts(path, head).is_some() && is_native(path, head);
-    Ok(super::reader::in_parts(path, &Value::Null)?.filter(|file| native(file.head())))
+    let takes = |file: &OpenFile| {
+        let head = file.head();
+        let format = super::load::read_in_parts(path, head).filter(|_| !opens_as_text(path, head));
+        format.is_some_and(|format| if is_drawing(format.id) { file.len() > MAX_HELD_DRAWING } else { copy && is_native(path, head) })
+    };
+    Ok(super::reader::in_parts(path, &Value::Null)?.filter(takes))
+}
+
+/// The most bytes of a DXF or DWG drawing that Place, and the import options that Open and Place ask for, hold
+/// in memory (64 MiB): a larger one stays on disk, where its reader takes it in chunks.
+pub const MAX_HELD_DRAWING: u64 = if cfg!(test) { 64 << 10 } else { 64 << 20 };
+
+/// Whether `format` is the id of a DXF or DWG drawing's format.
+pub(crate) fn is_drawing(format: &str) -> bool {
+    format == "dxf" || super::reads_as_dwg(format)
 }
 
 /// The bytes of the file `path` of `file.place`'s params `p` names, as [`place_source`] reads them for

@@ -27,10 +27,10 @@ use vectorcraft_doc::NodeKind;
 use vectorcraft_engine::cmd::fileio;
 use vectorcraft_engine::file_access::{self, ScopeHandle};
 
-use crate::dialogs::import_pdf::DialogFile;
+use crate::dialogs::import_opens::Held;
 use crate::file_asks::Owner;
 use crate::font_studio::import_fonts;
-use crate::placing::GivenFile;
+use crate::placing::{GivenFile, ReadOrigin};
 use crate::{VectorcraftApp, io};
 
 /// The loaded place cursor's thumbnail size (px on the longer side).
@@ -221,13 +221,14 @@ pub fn run_for_user(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String
     place_file(app, p, Read::ForUser { dropped: false })
 }
 
-/// [`run_for_user`] for the OK of import options that showed `file`, read from `path`: the bytes the
-/// dialog holds are placed, not the file as it is on disk now. The link and the journal keep the path.
+/// [`run_for_user`] for the OK of import options that showed `file`, which was `origin` when it was read from
+/// `path`: the bytes the dialog holds are placed, not the file as it is on disk now. A file the dialog left
+/// on disk is an error when it changed since. The link and the journal keep the path.
 /// An error when the caller may not read the file the bytes came from ([`crate::placing::check_given`]),
 /// or the file `path` leads to now.
 /// Without `path`, `p` alone names the file: by its bytes, or by the path the dialog's was changed to.
-pub(crate) fn run_from_dialog(app: &mut VectorcraftApp, p: &Value, path: Option<&str>, file: &DialogFile) -> Result<(), String> {
-    app.placing.bytes_next = path.map(|path| GivenFile { path: path.to_string(), bytes: Arc::clone(&file.bytes), origin: file.origin.clone() });
+pub(crate) fn run_from_dialog(app: &mut VectorcraftApp, p: &Value, path: Option<&str>, file: Held, origin: &ReadOrigin) -> Result<(), String> {
+    app.placing.bytes_next = path.map(|path| GivenFile { path: path.to_string(), file, origin: origin.clone() });
     let r = run_for_user(app, p).map(|_| ());
     app.placing.bytes_next = None;
     r
@@ -388,7 +389,7 @@ fn place_file_in(app: &mut VectorcraftApp, p: &Value, read: Read) -> Result<Valu
                 if let Some(e) = failed {
                     return Err(e);
                 }
-                let job = app.session.prepare_place(&p).and_then(|job| job.with_bytes(file.bytes).read_when(file.origin.stamp).read());
+                let job = app.session.prepare_place(&p).and_then(|job| file.given_to(job).read());
                 let r = job.and_then(|read| app.session.place_read(read)).map_err(|e| e.to_string());
                 app.sync_views();
                 match &r {

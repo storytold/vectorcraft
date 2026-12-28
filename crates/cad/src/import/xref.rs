@@ -8,17 +8,21 @@
 use std::collections::{HashMap, HashSet};
 
 use craft_dxf::Tag;
-use vectorcraft_doc::source::Source;
+use vectorcraft_doc::source::{SPARE_MEMORY, Source, free_memory};
 
 use super::ImportOptions;
 use super::parts::{Parts, Room, Want};
 use super::reader::Drawing;
 use crate::MAX_NEST;
+use crate::dwg::NO_MEMORY;
 
 /// The most referenced drawings one import reads.
 pub const MAX_XREF_FILES: usize = 64;
-/// The most bytes the referenced drawings of one import may hold together.
+/// The bytes the referenced drawings of one import may hold together whatever memory is free. More are
+/// read where the free memory is known and holds them ([`Loader::allowance`]).
 pub const MAX_XREF_BYTES: u64 = 256 << 20;
+/// About the most memory that a byte of a referenced drawing takes once it is read.
+const MEMORY_PER_BYTE: u64 = 8;
 /// The most external references one import looks for, found or not.
 pub const MAX_XREF_LOOKUPS: usize = 256;
 /// The longest full name (`Plan|Rooms`) of an external reference that is read, in bytes. Every
@@ -26,7 +30,7 @@ pub const MAX_XREF_LOOKUPS: usize = 256;
 pub const MAX_XREF_NAME: usize = 512;
 
 const NESTED: &str = "external references nested more than 8 deep, or naming a drawing that holds them, are left out";
-const TOO_MANY: &str = "external references past 64 drawings or 256 MB in all are left out";
+const TOO_MANY: &str = "external references past 64 drawings are left out";
 const TOO_MANY_LOOKUPS: &str = "external references past the first 256 looked for are left out";
 const LONG_NAME: &str = "external references whose full names are longer than 512 bytes are left out";
 
@@ -87,6 +91,8 @@ pub(super) struct File {
     pub path: String,
     /// What the read of it left out.
     pub notes: Vec<String>,
+    /// How many bytes of DXF it has.
+    pub dxf_bytes: u64,
 }
 
 /// An external reference block of a drawing: its key (upper case), its name, the path it names,
@@ -104,6 +110,11 @@ pub(super) fn named(d: &Drawing<'_>) -> Vec<Named> {
     // Hash order isn't the file's: sorted, the reads and warnings come in the same order every time.
     out.sort();
     out
+}
+
+/// The free memory where a drawing may go by it: the web app keeps to [`MAX_XREF_BYTES`].
+fn known_free_memory() -> Option<u64> {
+    if cfg!(target_family = "wasm") { None } else { free_memory() }
 }
 
 /// Reads the drawings of an import's external references.
@@ -140,6 +151,13 @@ impl<'o, 'r> Loader<'o, 'r> {
         if self.warned.insert(w.clone()) {
             self.warnings.push(w);
         }
+    }
+
+    /// The most bytes the next drawing may hold: what is left of [`MAX_XREF_BYTES`], or what the free memory
+    /// has room for where that is more.
+    fn allowance(&self) -> u64 {
+        let room = known_free_memory().map_or(0, |free| free.saturating_sub(SPARE_MEMORY) / MEMORY_PER_BYTE);
+        MAX_XREF_BYTES.saturating_sub(self.bytes).max(room)
     }
 
     /// Read the drawings `refs` (of the drawing at `from`, file `parent`, `depth` deep, its blocks'
@@ -183,13 +201,14 @@ impl<'o, 'r> Loader<'o, 'r> {
                 self.lookups += 1;
             }
             // A given path is the user's own: it is read as given, not as a path a drawing stores.
-            let max = MAX_XREF_BYTES.saturating_sub(self.bytes);
+            let max = self.allowance();
             let file = if given.is_some() { (self.x.given)(&stored, max) } else { (self.x.read)(&stored, from, max) };
             let (found, bytes) = match file {
                 XrefFile::Read { path, bytes } => (path, bytes),
                 // Listed with the missing ones, so that a smaller drawing can be given for it.
                 XrefFile::TooLarge { .. } => {
-                    self.warn(format!("the external reference `{full}` ({stored}) is past the 256 MB allowance: it is left out"));
+                    let past = if known_free_memory().is_some() { "needs more memory than is free" } else { "is past the 256 MB allowance" };
+                    self.warn(format!("the external reference `{full}` ({stored}) {past}: it is left out"));
                     self.missing.push(Xref { name: full, path: listed });
                     continue;
                 }
@@ -207,20 +226,24 @@ impl<'o, 'r> Loader<'o, 'r> {
                 self.warn(NESTED.into());
                 continue;
             }
-            let read = Parts::read(Source::Borrowed(&bytes), Room::default(), Want::Whole).ok().and_then(|parts| {
+            let read = Parts::read(Source::Borrowed(&bytes), Room::default(), Want::Whole);
+            let past_memory = read.as_ref().is_err_and(|why| why == NO_MEMORY);
+            let read = read.ok().and_then(|parts| {
                 let inner = {
                     let d = Drawing::read(parts.document());
                     (d.sections > 0).then(|| named(&d))
                 };
-                inner.map(|inner| (parts.held, parts.notes, inner))
+                let dxf_bytes = parts.dxf_bytes();
+                inner.map(|inner| (parts.held, parts.notes, inner, dxf_bytes))
             });
-            let Some((tags, notes, inner)) = read else {
-                self.warn(format!("the external reference `{full}` ({stored}) isn't a drawing that can be read: it is left out"));
+            let Some((tags, notes, inner, dxf_bytes)) = read else {
+                let why = if past_memory { "needs more memory than is free" } else { "isn't a drawing that can be read" };
+                self.warn(format!("the external reference `{full}` ({stored}) {why}: it is left out"));
                 self.missing.push(Xref { name: full, path: listed });
                 continue;
             };
             let index = self.files.len();
-            self.files.push(File { tags, parent, block: key, name: full.clone(), path: found.clone(), notes });
+            self.files.push(File { tags, parent, block: key, name: full.clone(), path: found.clone(), notes, dxf_bytes });
             self.chain.push(identity);
             self.load(inner, Some(index), Some(&found), &format!("{full}|"), depth + 1);
             self.chain.pop();

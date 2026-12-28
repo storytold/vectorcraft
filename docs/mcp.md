@@ -22410,10 +22410,10 @@ place (see CGM import) but can't be written.
 
 `document.open` reads ASCII DXF drawings of any version (by content or the `.dxf` extension), and `file.place`
 places one as a group. Both take `dxf: {layout, unit, scale, fit, fitTo, scaleLineweights, center, mergeLayers, xrefPaths}`
-(all optional). `document.open` without `dxf` and `document.dxfInfo` read a drawing given by `path` in parts: its header,
+(all optional). `document.open`, `file.place` and `document.dxfInfo` read a drawing given by `path` in parts: its header,
 tables, objects and blocks are kept in memory, and entities that take more than about 256 MB are read a batch at a time.
-Both can be canceled while they read. File › Open shows the import options and reads the whole file, as do `file.place`
-and `document.open` with `dxf` options. `document.dxfInfo` reads a drawing without opening it: its `version`, drawing `units`, `layouts`
+All three can be canceled while they read. `file.place` and the import options of File › Open and Place hold the file of a drawing up to 64 MB in
+memory and leave a larger one on disk; one on disk that changes while its options are open gives an error. `document.dxfInfo` reads a drawing without opening it: its `version`, drawing `units`, `layouts`
 (`Model` first, then the paper layouts), `layers`, and the default ratio (`unit`, `scale`: the drawing at 1:1 in its
 own unit; unitless metric drawings read millimetres, imperial ones inches). A ratio is 1 `unit` of the art = `scale`
 drawing units; `fit: true` instead scales the art to fit `fitTo` (a letter page when opening; when placing, the
@@ -22449,7 +22449,11 @@ their lines and arrowheads, multileaders with their text or block; multilines th
 their style's fill, joints and caps; a helix the path of its spline. An entity that comes in as several objects is a
 group. Once the drawing has 2,000,000 objects, the rest are left out and the objects of an entity stay separate, each
 with a warning. Points, leaders and multilines past 4,000,000 path points in all are left out, with a warning, and so is
-any path that would take all the art past 4,000,000 path points. These limits are VectorCraft's own. A block shows the text of
+any path that would take all the art past 4,000,000 path points. These limits are VectorCraft's own. Those on a drawing's
+dashes, clipping steps, measured text, objects and path points in all hold for each 64 MB of its DXF, that of the
+drawings it references included, so a larger drawing gets them once for each 64 MB; in the web app they hold for the
+whole drawing. A drawing of more than 64 MB that needs more memory than is free is refused with an error. A document with more than 4,194,304 objects or 33,554,432
+anchors can't be saved as a VectorCraft file, which holds no more: a drawing that brings more gives a warning, and the save gives an error. A block shows the text of
 its constant attributes, and an insert's attribute that repeats one shown there adds nothing. The drawing's `$ATTMODE` says which
 attributes show, in the drawings it references too: 0 none, 1 the ones that are not invisible, 2 all. An attribute of
 an insert or multileader is left out when its layer is off or frozen, unless the insert or multileader is on that layer
@@ -22468,13 +22472,13 @@ unit to the host's, as a symbol named after the reference; its layers, linetypes
 `<reference>|<name>` (its linetypes, text styles and blocks replace copies the host saved), and its dashes keep its own `$LTSCALE`. Its layer `0` is not
 renamed: art on it takes the layer of the insert that places the reference. References nest up to
 8 deep, and the blocks of each referenced drawing nest up to 8 deep within it, as the imported drawing's do; a reference back to a drawing that holds it (by any path to that file), and an overlay inside a referenced
-drawing, are not followed. One import reads at most 64 referenced drawings and 256 MB, and looks for at most 256 references at their stored paths, found or not
+drawing, are not followed. One import reads at most 64 referenced drawings and 256 MB of them, or an eighth of the free memory where that is more and is known, and looks for at most 256 references at their stored paths, found or not
 (VectorCraft's own limits; a path `xrefPaths` gives is read past the 256 lookups, within the others). A reference that isn't found, is too large or can't be read is left out with a warning naming
 it, and the DXF Import Options dialog lists it with Locate…. A drawing placed by the user shows its warnings in the status bar ("Placed with 2 notes: …", each warning in the
 message's hover), and a drawing with no art left to place names the warnings in its error. `dxf.xrefPaths: {name: path}` reads a reference (by its name, `Plan|Doors` for one nested in `Plan`) from another
 file, a relative path from the working folder. `document.dxfInfo` lists `xrefs: [{name, path, found, checked}]`, `found`
 being the file found at the stored path, or `null`: it does not read the file or apply `xrefPaths`, so the import can
-still leave out a file it lists (one past the 256 MB allowance, or one that can't be read). It looks for at most 256
+still leave out a file it lists (one past that allowance, or one that can't be read). It looks for at most 256
 references with a stored path, as the import does; the rest are listed with `checked: false` and `found: null`, which
 means the file was not looked for, not that it is missing. A referenced drawing's raster images link to the files its
 own image definitions name, a relative path found from that drawing's folder. A layer the host saved for a nested
@@ -22491,7 +22495,7 @@ Locate… picker is open, and takes the drawing it gave. The dialog reads locate
 opened in, so a request confined to fewer files than that scope gets an error when it sets the dialog's `xrefPaths`.
 Where files are read off the UI thread, the preview reads the references on a background job and Cancel closes the
 dialog at once. A change to the layout or a located file starts its preview at once; a preview of earlier choices still
-running is left to end, and while one is, a further change waits for it. Elsewhere (the web, `VECTORCRAFT_SYNC_OPEN`)
+running is canceled, and while one ends, a further change waits for it. Elsewhere (the web, `VECTORCRAFT_SYNC_OPEN`)
 the preview reads the references on the UI thread, and Cancel and Escape wait
 for that read.
 
@@ -22500,10 +22504,11 @@ same `dxf` options, in builds with a DWG decoder (not web builds or FreeBSD on 6
 Drawing standards files (`.dws`) are read as DWG drawings, and drawing templates (`.dwt`, format `dwt`) too, except
 that a template opens as a new untitled document.
 In the desktop app and `vectorcraft-cli` the conversion runs in a copy of the program started with `--dwg-worker`, so
-a damaged file stops that copy, not the app; it gives up after 30 minutes. Files over 512 MiB, or whose DXF would
-pass 8 GiB, are refused. A DXF over 64 MiB goes to a temporary file. Export to DWG refuses a DXF past the limit the free
+a damaged file stops that copy, not the app; it gives up after 30 minutes. A drawing's DXF can take 8 GiB for
+each 512 MiB of the DWG, and one that would pass that is refused. A DWG over 512 MiB is refused when it does not fit in the free memory, and one over 8 GiB is always refused. A DXF over 64 MiB goes to a temporary file, and the
+conversion stops with an error when the disk of the temporary files has no room for it. Export to DWG refuses a DXF past the limit the free
 memory gives: a sixteenth of it, with the memory the program holds counted as free too, from 1 GiB to 8 GiB (1 GiB in
-32-bit builds). The free memory is read on Linux only, and on other systems the limit is 1 GiB. On every system the
+32-bit builds). For export the free memory is read on Linux only, and on other systems the limit is 1 GiB. On every system the
 environment variable `CADCRAFT_MEMORY_GB`, when set to a positive number, is the free memory in gigabytes to use for
 export, which then adds nothing for the memory the program holds. What the conversion skips (objects of types it can't
 read) is listed in `warnings`; the fills and
@@ -22513,9 +22518,9 @@ code other than `AC1006`, `AC1009`, `AC1012`, `AC1014`, `AC1015`, `AC1018`, `AC1
 answers an error that names its version and says to save it as DXF or as a DWG from R10 to 2018, without converting it.
 An `AD10nn` code other than `AD1006` is read as `AC10nn`. The web build answers an error saying to save the drawing as
 DXF.
-When the user opens or places a DWG drawing in the desktop app, it is converted off the UI thread: the status bar and,
+When the user opens or places a DWG drawing, or a DXF drawing over 64 MB, in the desktop app, it is converted or read off the UI thread: the status bar and,
 after 0.4 s, the open progress window show it (`file.cancelOpen` drops it, `file.openInBackground` closes the window),
-and its DXF Import Options open once it is converted. A drawing being placed goes in the document, on the layer and
+and its DXF Import Options open once that is done. A drawing being placed goes in the document, on the layer and
 (with `replace`) in place of the object that were current when Place started; it is not placed when that document
 was closed or reverted meanwhile, or when the object to replace was changed or deleted.
 

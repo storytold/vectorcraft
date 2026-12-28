@@ -170,6 +170,8 @@ pub enum FormatError {
     TooBig,
     #[error("the document is too large to save compressed ({0}): save it with Use Compression off")]
     TooBigToCompress(String),
+    #[error("the document has more objects or path points than a VectorCraft file can hold. Save it in another format or split it.")]
+    TooMuchArt,
     #[error("can't encode the document: {0}")]
     Encode(String),
     /// The file can't be read any further, or the read was canceled.
@@ -520,10 +522,18 @@ pub fn save_to(doc: &Document, o: &SaveOptions, w: impl Write) -> Result<Limited
 /// when the document's JSON, or the images and profiles after it, take more than `max` bytes unpacked
 /// (at most [`MAX_JSON`] and [`MAX_BLOBS`]).
 pub fn save_to_capped(doc: &Document, o: &SaveOptions, max: u64, w: impl Write) -> Result<Limited, FormatError> {
+    save_to_within(doc, o, max, vectorcraft_doc::node::MAX_READ_NODES, vectorcraft_doc::geom::path::MAX_READ_ANCHORS, w)
+}
+
+fn save_to_within(doc: &Document, o: &SaveOptions, max: u64, max_nodes: usize, max_anchors: usize, w: impl Write) -> Result<Limited, FormatError> {
     let (max_json, max_blobs) = (max.min(MAX_JSON), max.min(MAX_BLOBS));
     o.check()?;
     let pretty = o.pretty && !o.compress;
     let Body { d, v1, blobs, linked, limited } = body(doc, o)?;
+    let (nodes, anchors) = d.native_read_size();
+    if nodes > max_nodes || anchors > max_anchors {
+        return Err(FormatError::TooMuchArt);
+    }
     let entries = Entries { blobs: &blobs, linked: &linked, include_linked: o.include_linked };
     let mut out_blobs = Tail::new(o.version);
     // Images are only referenced by image objects' `key` (wherever the objects are: layers,
@@ -2311,6 +2321,37 @@ mod tests {
             panic!("one guide past the budget must be refused")
         };
         assert!(why.contains(&format!("more than {} objects", n - 1)), "{why}");
+    }
+
+    #[test]
+    fn saving_past_the_object_or_anchor_budget_writes_nothing() {
+        use craft_geom::{Point, Rect, shapes};
+        use vectorcraft_doc::{Appearance, Guide, Node, OpacityMask, Symbol};
+
+        let mut doc = Document::new(100.0, 100.0);
+        let rect = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+        let triangle = shapes::polygon(Point::new(5.0, 5.0), 5.0, 3, 0.0);
+        let layer = doc.default_layer().unwrap();
+        let id = doc.alloc_id();
+        let mut path = Node::path(id, rect.clone(), Appearance::default_art());
+        let mask = Node::path(doc.alloc_id(), triangle.clone(), Appearance::default_art());
+        path.extras_mut().mask = Some(Box::new(OpacityMask::new(mask, true)));
+        doc.insert(Some(layer), 0, path).unwrap();
+        let art = Arc::new(Node::path(doc.alloc_id(), triangle.clone(), Appearance::default_art()));
+        doc.symbols.push(Symbol { name: "Triangle".into(), art, dynamic: false });
+        doc.add_ruler_guide(&Guide::new(true, 20.0));
+        let nodes = 5;
+        let anchors = rect.anchor_count() + 2 * triangle.anchor_count();
+        for compress in [false, true] {
+            let options = SaveOptions { compress, ..SaveOptions::default() };
+            let mut bytes = Vec::new();
+            for (max_nodes, max_anchors) in [(nodes - 1, anchors), (nodes, anchors - 1)] {
+                assert!(matches!(save_to_within(&doc, &options, u64::MAX, max_nodes, max_anchors, &mut bytes), Err(FormatError::TooMuchArt)));
+                assert!(bytes.is_empty());
+            }
+            save_to_within(&doc, &options, u64::MAX, nodes, anchors, &mut bytes).unwrap();
+            assert!(load_file_within(&bytes, nodes, vectorcraft_doc::node::MAX_BUFFERED_VALUES).is_ok());
+        }
     }
 
     /// Ruler guide nodes a file holds out of place are put right as it is read: one below a layer's

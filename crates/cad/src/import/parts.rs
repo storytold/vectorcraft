@@ -11,7 +11,7 @@ use craft_dxf::model::{Document, EntityRecord};
 use craft_dxf::parts::{Part, PartError, PartOptions, PartProgress, PartReader};
 use craft_dxf::{DxfError, Tag, Value};
 use vectorcraft_doc::cancel;
-use vectorcraft_doc::source::Source;
+use vectorcraft_doc::source::{Chunks, Source, free_memory, need_memory};
 
 use super::{Steps, reader};
 use crate::dwg::{Converted, NO_MEMORY};
@@ -39,20 +39,28 @@ pub(super) struct Room {
     pub tags: usize,
     /// The most bytes those group codes and their values take.
     pub bytes: u64,
+    /// How many bytes of its DXF make one chunk of a drawing, for the limits of what it makes
+    /// ([`Parts::chunks`]).
+    pub chunk_bytes: u64,
 }
 
 impl Default for Room {
+    /// Of the group codes, the web app holds at most this many. Elsewhere, past them the free memory
+    /// decides ([`Memory::check`]).
     fn default() -> Self {
-        Self { batch_bytes: 64 << 20, batches: 4, tags: craft_dxf::max_tags(), bytes: 6 << 30 }
+        Self { batch_bytes: 64 << 20, batches: 4, tags: craft_dxf::max_tags(), bytes: 6 << 30, chunk_bytes: 64 << 20 }
     }
 }
+
+/// About the most memory that a batch of a drawing takes with what is made of it (512 MiB).
+pub(super) const CHUNK_MEMORY: u64 = 512 << 20;
 
 /// What is read of a drawing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Want {
     /// Everything it draws; entities that don't fit in the [`Room`] are read again.
     Art,
-    /// Everything, in memory; a drawing that doesn't fit is an error.
+    /// Everything, in memory.
     Whole,
     /// Its layouts, layers and external references.
     Info,
@@ -261,10 +269,18 @@ impl Memory {
         }
     }
 
-    /// Fails when what is in memory, with `kept` when that takes the place of the entities, has no room.
+    /// Fails when what is in memory, with `kept` when that takes the place of the entities, has no room and
+    /// there is no free memory for another batch. Where the free memory isn't known, and in the web app, only the
+    /// room is allowed.
     fn check(&self, kept: &Kept) -> Result<(), String> {
         let with = if self.in_batches { kept.size } else { self.entities_size };
-        if self.size.plus(with).fits(self.room) { Ok(()) } else { Err(TOO_LARGE.into()) }
+        if self.size.plus(with).fits(self.room) {
+            return Ok(());
+        }
+        if cfg!(target_family = "wasm") || free_memory().is_none() {
+            return Err(TOO_LARGE.into());
+        }
+        need_memory(CHUNK_MEMORY).map_err(|_| NO_MEMORY.into())
     }
 }
 
@@ -347,16 +363,27 @@ impl<'s> Parts<'s> {
         self.in_batches.then_some(self)
     }
 
-    /// Hands every entity of the ENTITIES section to `draw`, a batch at a time, in file order.
-    pub fn each_batch(&self, draw: impl FnMut(&[EntityRecord<'_>])) -> Result<(), String> {
+    /// How many bytes of DXF the drawing has.
+    pub fn dxf_bytes(&self) -> u64 {
+        (&self.dxf).size()
+    }
+
+    /// The chunks of a drawing whose DXF, and that of the drawings it references, takes `dxf_bytes`.
+    pub fn chunks(&self, dxf_bytes: u64) -> Chunks {
+        Chunks::of(dxf_bytes, self.room.chunk_bytes)
+    }
+
+    /// Hands every entity of the ENTITIES section to `draw`, a batch at a time, in file order. An error of
+    /// `draw` ends the read.
+    pub fn each_batch(&self, draw: impl FnMut(&[EntityRecord<'_>]) -> Result<(), String>) -> Result<(), String> {
         self.batches(TEXTS, super::STEPS, draw)
     }
 
-    fn batches(&self, from: u64, to: u64, mut draw: impl FnMut(&[EntityRecord<'_>])) -> Result<(), String> {
+    fn batches(&self, from: u64, to: u64, mut draw: impl FnMut(&[EntityRecord<'_>]) -> Result<(), String>) -> Result<(), String> {
         let mut reader = self.dxf.open(self.room, Steps::new(self.file_bytes, from, to))?;
         while let Some(part) = reader.next_part().map_err(|e| self.dxf.refusal(&e))? {
             if let Part::Entities(tags) = part {
-                draw(&Document::read(&tags).entities);
+                draw(&Document::read(&tags).entities)?;
             }
         }
         Ok(())
@@ -371,14 +398,10 @@ impl<'s> Parts<'s> {
         if kept.texts.is_empty() {
             return Ok(());
         }
-        let mut fits = Ok(());
         self.batches(READ, TEXTS, |entities| {
-            if fits.is_ok() {
-                kept.take_texts(entities);
-                fits = memory.check(kept);
-            }
-        })?;
-        fits
+            kept.take_texts(entities);
+            memory.check(kept)
+        })
     }
 }
 

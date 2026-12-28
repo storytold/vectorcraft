@@ -1401,6 +1401,42 @@ fn a_drawing_opens_from_disk_as_from_memory_without_being_read_whole() {
     }
 }
 
+/// A drawing larger than Place holds stays on disk, and comes in as the same drawing does from memory. One left
+/// on disk by import options that changes before it is placed is an error.
+#[test]
+fn a_large_drawing_is_placed_from_disk_as_from_memory() {
+    let small = super::tests_dxfimport::plan();
+    let mut large = small.clone();
+    // The reader stops at the end-of-file marker, before these lines.
+    large.resize(MAX_HELD_DRAWING as usize + 1, b'\n');
+    let dir = TempDir::new("reader-large-drawing");
+    let path = dir.join("plan.dxf");
+    std::fs::write(&path, &large).unwrap();
+    let name = path.to_string_lossy().into_owned();
+    let placed = |p: Value| {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+        let read = read_whole(&mut s, "file.place", p);
+        (read, serde_json::to_value(&s.doc().unwrap().doc.layers).unwrap())
+    };
+    for dxf in [json!({}), json!({"fit": true})] {
+        let (read, disk) = placed(json!({"path": name, "dxf": dxf}));
+        assert_eq!(read, [""; 0]);
+        let (_, memory) = placed(json!({"name": "plan.dxf", "dataBase64": vectorcraft_format::base64_encode(&small), "dxf": dxf}));
+        assert_eq!(disk, memory);
+    }
+
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+    let comp = s.execute("file.place", &json!({"path": name, "layerComp": 1})).unwrap_err().to_string();
+    assert!(comp.contains("layerComp applies to a PSD file"), "{comp}");
+    let job = || s.prepare_place(&json!({"path": name})).unwrap().with_file(std::sync::Arc::new(OpenFile::open(&path).unwrap()));
+    assert!(job().read().is_ok());
+    let kept = job();
+    std::fs::write(&path, &small).unwrap();
+    assert_eq!(kept.read().err().map(|e| e.to_string()), Some(SourceError::Changed.to_string()));
+}
+
 #[test]
 fn a_drawing_that_changes_or_is_canceled_while_it_opens_opens_no_document() {
     let (_dir, paths) = drawings();

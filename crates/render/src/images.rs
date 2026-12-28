@@ -61,9 +61,12 @@ pub fn installed_memory() -> Option<u64> {
 }
 
 /// Lets one image take more memory on a computer with more of it ([`vectorcraft_doc::follow_memory`]
-/// with [`installed_memory`]). The desktop app and the command line tool call it as they start.
+/// with [`installed_memory`]), and lets a file of any size be read while there is free memory for it
+/// ([`vectorcraft_doc::source::follow_free_memory`]). The desktop app and the command line tool call it as
+/// they start.
 pub fn follow_installed_memory() {
     vectorcraft_doc::follow_memory(installed_memory);
+    vectorcraft_doc::source::follow_free_memory(crate::free_memory::free_memory);
 }
 
 /// Installed memory in bytes (`MemTotal` in `/proc/meminfo`), or the memory limit of the process's
@@ -88,7 +91,7 @@ pub fn physical_memory() -> Option<u64> {
 /// (`/..`) gives the limit of its mount point alone. `read` reads a file; a file that can't be read, or that holds
 /// `max`, sets no limit.
 #[cfg(any(target_os = "linux", test))]
-fn cgroup_limit(cgroups: &str, mounts: &str, read: impl Fn(&str) -> Option<String>) -> Option<u64> {
+pub(crate) fn cgroup_limit(cgroups: &str, mounts: &str, read: impl Fn(&str) -> Option<String>) -> Option<u64> {
     let mut lowest: Option<u64> = None;
     for line in cgroups.lines() {
         let mut fields = line.splitn(3, ':');

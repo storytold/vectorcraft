@@ -6,6 +6,7 @@ use std::rc::Rc;
 
 use craft_geom::{Affine, Point, Vec2};
 use kurbo::{BezPath, ParamCurve, ParamCurveDeriv, PathEl, PathSeg, Shape};
+use vectorcraft_doc::source::Chunks;
 use vectorcraft_doc::{Justify, cancel};
 
 use craft_dxf::acis;
@@ -23,14 +24,14 @@ const DESCENT: f64 = 0.3;
 const LINE_SPACING: f64 = 5.0 / 3.0;
 /// The most copies one array insert (MINSERT) makes.
 const MAX_CELLS: i64 = 10_000;
-/// The most copies all the array inserts of a file make together.
-const MAX_TOTAL_CELLS: i64 = 2_000_000;
+/// The most copies all the array inserts of one chunk of a drawing make together.
+const MAX_TOTAL_CELLS: usize = 2_000_000;
 /// The most winding steps for island nesting: loops times boundary elements times samples.
 const MAX_ISLAND_WORK: usize = if cfg!(test) { 1_000 } else { 10_000_000 };
 /// The most segment midpoints sampled just inside each loop for island nesting.
 const MAX_ISLAND_SAMPLES: usize = 16;
-/// The most path elements the points, leaders and multilines of a file have together: as many as an
-/// import makes of all its art.
+/// The most path elements the points, leaders and multilines of one chunk of a drawing have together: as
+/// many as an import makes of all its art.
 const MAX_PART_ELEMENTS: usize = if cfg!(test) { 4_000 } else { MAX_ELEMENTS };
 /// The layer CAD apps put a dimension's definition points on.
 const DEFPOINTS: &str = "DEFPOINTS";
@@ -274,6 +275,8 @@ pub(crate) struct Converter {
     /// Entity types left out, with how many.
     pub skipped: BTreeMap<String, usize>,
     pub warnings: Vec<String>,
+    /// How many chunks the drawing is read in: the limits of all its entities hold for one.
+    pub(super) chunks: Chunks,
     /// Array insert copies made so far, against [`MAX_TOTAL_CELLS`].
     cells: i64,
     /// The pattern budget shared by entity sections and blocks.
@@ -313,14 +316,15 @@ pub(crate) struct Converter {
 const PATTERN_HATCH: &str = "pattern hatches without usable pattern lines come in as their boundaries";
 const DENSE_PATTERN: &str =
     "pattern hatches of more than 20,000 dashes, 200,000 boundary edges or 20,000,000 clipping steps come in as their boundaries";
-const MANY_PATTERNS: &str = "the drawing's pattern hatches have more than 2,000,000 dashes in all: the rest come in as their boundaries";
+const MANY_PATTERNS: &str =
+    "the drawing's pattern hatches have more than 2,000,000 dashes in all for each 64 MB of the drawing: the rest come in as their boundaries";
 const MUCH_PATTERN_WORK: &str = "the drawing's pattern hatches take too much work to clip: the rest come in as their boundaries";
 const MUCH_ISLAND_WORK: &str = "hatches with too many boundary points to sort into islands are filled as if every loop were a boundary";
 const MESH_VERTICES: &str = "polygon meshes and polyface mesh faces whose vertices are missing are left out";
 const BIG_ARRAY: &str = "array inserts are limited to 10,000 copies each";
-const MANY_ARRAYS: &str = "array inserts are limited to 2,000,000 copies in all";
+const MANY_ARRAYS: &str = "array inserts are limited to 2,000,000 copies in all for each 64 MB of the drawing";
 const FAR_AWAY: &str = "entities with coordinates out of range are left out";
-const MANY_PART_ELEMENTS: &str = "points, leaders and multilines past 4,000,000 path points in all are left out";
+const MANY_PART_ELEMENTS: &str = "points, leaders and multilines past 4,000,000 path points in all for each 64 MB of the drawing are left out";
 const TEXT_FILLS: &str = "fills behind multiline text are left out";
 const TEXT_FRAMES: &str = "frames around multiline text are left out";
 const FLAT_IMAGES: &str = "images with no width or height are left out";
@@ -336,6 +340,13 @@ impl Converter {
     /// (upper case) are off or frozen, and whose blocks `referenced` come from other drawings.
     pub fn new(refs: Rc<Refs>, hidden: HashSet<String>, referenced: HashMap<String, Referenced>) -> Self {
         Self { points: refs.points, attributes: refs.attribute_display, refs, hidden, referenced, ..Self::default() }
+    }
+
+    /// Allows the drawing the limits of one chunk for each of its `chunks`. Called before any entity is
+    /// converted.
+    pub fn set_chunks(&mut self, chunks: Chunks) {
+        self.chunks = chunks;
+        self.patterns = hatch::Budget::of(chunks);
     }
 
     pub(super) fn warn(&mut self, w: &str) {
@@ -376,8 +387,16 @@ impl Converter {
     }
 
     /// Convert block `name` with its own drawing's lookups, keeping shared limits and warnings.
-    /// `prefix`: the name of the external reference its art's names get put before them.
-    pub fn block_items(&mut self, name: &str, prefix: Option<&str>, records: &[EntityRecord<'_>], refs: Rc<Refs>) -> Vec<Item> {
+    /// `prefix`: the name of the external reference its art's names get put before them. In a drawing of
+    /// more than one chunk, `keep_going` gets each batch of items and stops the conversion with `false`.
+    pub fn block_items(
+        &mut self,
+        name: &str,
+        prefix: Option<&str>,
+        records: &[EntityRecord<'_>],
+        refs: Rc<Refs>,
+        mut keep_going: impl FnMut(&Self, &[Item]) -> bool,
+    ) -> Vec<Item> {
         let dimension = block_name(name).get(..2).is_some_and(|s| s.eq_ignore_ascii_case("*D"));
         let prefix = prefix.map_or_else(String::new, |p| format!("{p}|"));
         // Upper case, as linetypes take it, can be longer.
@@ -387,7 +406,20 @@ impl Converter {
         let in_dimension = std::mem::replace(&mut self.in_dimension, dimension);
         let prefix = std::mem::replace(&mut self.prefix, prefix);
         let prefix_bytes = std::mem::replace(&mut self.prefix_bytes, prefix_bytes);
-        let items = self.items(records);
+        let items = if self.chunks == Chunks::default() {
+            self.items(records)
+        } else {
+            let mut items = Vec::new();
+            for records in records.chunks(super::build::HELD_BATCH) {
+                let batch = self.items(records);
+                let more = keep_going(self, &batch);
+                items.extend(batch);
+                if !more || cancel::is_cancelled() {
+                    break;
+                }
+            }
+            items
+        };
         (self.refs, self.in_block, self.in_dimension) = (refs, in_block, in_dimension);
         (self.prefix, self.prefix_bytes) = (prefix, prefix_bytes);
         items
@@ -479,7 +511,7 @@ impl Converter {
             Geom::Path { bp, .. } | Geom::Shaded { bp, .. } => n.saturating_add(bp.elements().len()),
             Geom::Text(_) | Geom::Insert(_) | Geom::Image(_) => n,
         });
-        if elements > MAX_PART_ELEMENTS {
+        if elements > self.chunks.count(MAX_PART_ELEMENTS) {
             self.warn(MANY_PART_ELEMENTS);
             return;
         }
@@ -648,6 +680,11 @@ impl Converter {
         (!bp.elements().is_empty()).then_some(bp)
     }
 
+    /// Whether array copies or hatch dashes exceed one chunk's budget.
+    pub fn past_one_chunk(&self) -> bool {
+        self.cells > MAX_TOTAL_CELLS as i64 || self.patterns.past_one_chunk(self.chunks)
+    }
+
     /// Insert `ins` on `layer`, with the attributes in `followers`.
     fn insert(&mut self, ins: &model::Insert, layer: &str, followers: &[model::Record<'_>], ocs: Affine) -> Option<Geom> {
         let block = Some(ins.block.trim()).filter(|b| !b.is_empty())?.to_uppercase();
@@ -665,7 +702,8 @@ impl Converter {
             (cols, rows)
         };
         // Past the file-wide budget, each insert keeps only its first copy.
-        let left = (MAX_TOTAL_CELLS - self.cells).max(1);
+        let most = i64::try_from(self.chunks.count(MAX_TOTAL_CELLS)).unwrap_or(i64::MAX);
+        let left = most.saturating_sub(self.cells).max(1);
         let (cols, rows) = if cols * rows > left {
             self.warn(MANY_ARRAYS);
             (cols.min(left), (left / cols.min(left)).max(1).min(rows))
