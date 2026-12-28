@@ -49,7 +49,10 @@ the window stops listening and removes the file.
 Every file an agent's request opens or saves in the window stays inside the agent folders: those set in
 *Edit › Preferences › AI Integrations*, or `Documents/ArtCraft/Agents/VectorCraft` when none is set (made when
 first used). A request outside them is refused, as with `--automation-read-root`. The person at the keyboard
-is not confined. The `agent_folders` tool tells the agent which folders it may use.
+is not confined, except in some dialogs. When the person answers a dialog that holds a path the agent supplied,
+the work stays inside the agent folders. To lift the limit, replace the paths the agent supplied or dismiss the
+dialog and start again. The [Control protocol](control-protocol.md) lists the other cases in which an answer is
+confined, and those that only dismissing the dialog lifts. The `agent_folders` tool tells the agent which folders it may use.
 
 While agents may use VectorCraft but it is closed, Preferences › AI Integrations chooses what plain `mcp`
 does: open VectorCraft and wait for it (the default), run the call in a session without a window confined to
@@ -1663,9 +1666,13 @@ the suite) keep the agent to the folders you give it:
   existing folder's links are followed and the rest must be plain names, so `..` below a folder that
   doesn't exist is refused, as is a link that leads nowhere (writing through it would create its target).
   The result is compared with the root by whole folder names: `/work2/x` is not inside `/work`. On
-  Windows case is ignored, UNC paths (`\\server\share\…`) are resolved like drive-letter ones, and
-  device names (`CON`, `NUL`, `COM1`…) and a `:` in a name after the drive (an NTFS alternate data stream
-  such as `x.svg:evil`, which hides data in a stream no folder listing shows) are refused.
+  Windows case is ignored. A UNC path (`\\server\share\…`) is resolved like a drive-letter one when a root
+  of that kind is on the same share, by the server and share names as given or as the root resolves; any other
+  is refused by its name, and the other computer is not contacted. When two sets of roots apply, both must allow
+  lookup on the share. Device paths (`\\.\pipe\…`,
+  `\\?\GLOBALROOT\…`, `\??\…`), device names (`CON`, `NUL`, `COM1`…) and a `:` in a name after the drive (an
+  NTFS alternate data stream such as `x.svg:evil`, which hides data in a stream no folder listing shows) are
+  refused.
 - With `--connect`, the server makes the paths of `open_file`, `save_file`, `export` (`path` or
   `options.path`) and `screenshot {path}` absolute against its own working directory before it sends
   them to the app. Paths inside `run_command` and `command_batch` params go to the app as given, and the

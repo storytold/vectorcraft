@@ -729,12 +729,33 @@ fn control_channel(control: &automation_args::ControlArg, nightly: bool) -> Resu
         }
         return Ok((None, None));
     }
-    let options = ControlOptions::resolve(control.options(), &EnvNames::for_app("VECTORCRAFT")).map_err(|e| e.to_string())?;
+    token_of(&ControlOptions::resolve(control.options(), &EnvNames::for_app("VECTORCRAFT")).map_err(|e| e.to_string())?)
+}
+
+/// The port of `options` and, with a port, the token that every connection sends first: the one given or a new one.
+fn token_of(options: &ControlOptions) -> Result<ControlChannel, String> {
     let port = options.port;
     // Read before the window opens: a token file that can't be read keeps the app from starting
     // rather than leaving the channel open without one.
     let token = port.map(|_| options.server_token()).transpose().map_err(|e| e.to_string())?;
     Ok((port, token.map(|token| (options.token_notice(&token), token))))
+}
+
+/// The library folders next to the preferences, each named by `folder`, and the library panels that show them.
+fn attach_libraries(app: &mut VectorcraftApp, folder: &impl Fn(&str) -> Option<String>) {
+    // User Defined swatch, graphic style, symbol and brush libraries live next to the preferences.
+    app.session.swatch_libraries.set_user_dir(folder("Swatches"));
+    app.session.style_libraries.set_user_dir(folder("Graphic Styles"));
+    app.session.symbol_libraries.set_user_dir(folder("Symbols"));
+    app.session.brush_libraries.set_user_dir(folder("Brushes"));
+    app.session.material_library_dir = folder("Materials");
+    // With the User Defined libraries listed, the persistent library panels reopen.
+    vectorcraft_ui_egui::panels::library_panel::restore(app);
+    // So do the Libraries panel's libraries; runs without preferences (agents' test
+    // runs) keep theirs for the session only, never touching the user's.
+    if prefs_enabled() {
+        app.session.libraries.set_dir(folder("Libraries"));
+    }
 }
 
 /// A nightly's own session record: whether the previous session did not finish normally, to be
@@ -1220,19 +1241,7 @@ fn main() -> std::process::ExitCode {
                 if let Some(w) = &winit_window {
                     set_taskbar_icon(w);
                 }
-                // User Defined swatch, graphic style, symbol and brush libraries live next to the preferences.
-                app.session.swatch_libraries.set_user_dir(folder("Swatches"));
-                app.session.style_libraries.set_user_dir(folder("Graphic Styles"));
-                app.session.symbol_libraries.set_user_dir(folder("Symbols"));
-                app.session.brush_libraries.set_user_dir(folder("Brushes"));
-                app.session.material_library_dir = folder("Materials");
-                // With the User Defined libraries listed, the persistent library panels reopen.
-                vectorcraft_ui_egui::panels::library_panel::restore(&mut app);
-                // So do the Libraries panel's libraries; runs without preferences (agents' test
-                // runs) keep theirs for the session only, never touching the user's.
-                if prefs_enabled() {
-                    app.session.libraries.set_dir(folder("Libraries"));
-                }
+                attach_libraries(&mut app, &folder);
                 // Data Recovery copies live next to the preferences too (none for runs without
                 // preferences, such as agents' test runs, unless the recoveryFolder preference is set).
                 if std::env::var_os("VECTORCRAFT_NO_PREFS").is_none() {
