@@ -21,8 +21,8 @@
 //! SVG export prepares these images with [`flatten_pixel_effects`].
 
 use std::borrow::Cow;
-use std::collections::BTreeSet;
-use std::sync::Arc;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::{Arc, Weak};
 
 use craft_geom::{Affine, FillRule, PathData, Rect};
 use craft_image_codecs::PngCompression;
@@ -31,8 +31,8 @@ use vectorcraft_color::{BlendMode, Paint};
 use vectorcraft_doc::rastersettings::MAX_ADD_AROUND;
 use vectorcraft_doc::symbol_overrides::root_shown;
 use vectorcraft_doc::{
-    Appearance, AppearanceItem, ColorMode, Document, Effect, ImageBlob, ImageObject, Knockout, Node, NodeId, NodeKind, OpacityMask, RasterColorModel,
-    StrokeLayer,
+    Appearance, AppearanceItem, ColorMode, Document, Effect, ImageBlob, ImageObject, Knockout, MaskId, Node, NodeId, NodeKind, OpacityMask,
+    RasterColorModel, StrokeLayer,
 };
 pub(crate) use vectorcraft_engine_art::clip_group;
 use vectorcraft_render::addons::halftone::{UNCUT_STROKES_WARNING, uncut_strokes};
@@ -1777,9 +1777,9 @@ fn walk_mask(out: &mut Document, n: &mut Node, report: &mut FlattenReport) {
     }
     if let Some(m) = n.extras_if_any().and_then(|e| e.mask.as_mut())
         && !m.disabled
-        && let Some(art) = report.in_mask(|report| walk_baked(out, &m.drawn_art(), report))
+        && let Some(art) = report.prepare_mask(m, |report| walk_baked(out, &m.drawn_art(), report))
     {
-        m.art = Arc::new(Node { visible: m.art.visible, ..art });
+        m.art = art;
     }
 }
 
@@ -2157,9 +2157,9 @@ fn staged_mask(out: &mut Document, n: &mut Node, report: &mut FlattenReport) -> 
     }
     if let Some(m) = n.extras_if_any().and_then(|e| e.mask.as_mut())
         && !m.disabled
-        && let Some(art) = report.in_mask(|report| staged(out, &m.drawn_art(), report))
+        && let Some(art) = report.prepare_mask(m, |report| staged(out, &m.drawn_art(), report))
     {
-        m.art = Arc::new(Node { visible: m.art.visible, ..art });
+        m.art = art;
         return true;
     }
     false
@@ -2408,6 +2408,7 @@ fn flatten(doc: &Document, report: &mut FlattenReport) -> Option<Document> {
     // Rasterize images that Transform effects after them move, before those effects are baked.
     let pre = effects::evaluating_before_raster(|| staged_document(doc, report));
     report.placed_rasters.clear();
+    report.clear_prepared_masks();
     let doc = pre.as_ref().unwrap_or(doc);
     // Geometry effects first, so the vector objects kept above shadows are final.
     let baked = effects::bake_document(doc);
@@ -2427,22 +2428,24 @@ fn flatten(doc: &Document, report: &mut FlattenReport) -> Option<Document> {
     // SVG Tiny has no masks.
     let masks = !matches!(which, Which::Pixel { filters: false, .. });
     replace_definitions(&mut out, report, walk, (walk_baked, Some(masks)));
+    report.clear_prepared_masks();
     // Staging keeps shared source IDs while geometry is pending. Repair those duplicates
     // only after baking and raster rendering have consumed the original seeds.
+    let mut masks = HashMap::new();
     let mut layers = std::mem::take(&mut out.layers);
     for layer in &mut layers {
-        finish_raster_ids(&mut out, Arc::make_mut(layer));
+        finish_raster_ids(&mut out, Arc::make_mut(layer), &mut masks, false);
     }
     out.layers = layers;
     let mut symbols = std::mem::take(&mut out.symbols);
     for symbol in &mut symbols {
-        finish_raster_ids(&mut out, Arc::make_mut(&mut symbol.art));
+        finish_raster_ids(&mut out, Arc::make_mut(&mut symbol.art), &mut masks, false);
     }
     out.symbols = symbols;
     let mut patterns = std::mem::take(&mut out.patterns);
     for pattern in &mut patterns {
         for art in &mut pattern.art {
-            finish_raster_ids(&mut out, Arc::make_mut(art));
+            finish_raster_ids(&mut out, Arc::make_mut(art), &mut masks, false);
         }
     }
     out.patterns = patterns;
@@ -2451,20 +2454,26 @@ fn flatten(doc: &Document, report: &mut FlattenReport) -> Option<Document> {
 
 /// Finish separated subtrees whose geometry has been evaluated. Resource art can still carry
 /// live geometry for its writer, so keep its seeds until that writer evaluates it.
-fn finish_raster_ids(out: &mut Document, n: &mut Node) {
-    fn finish(out: &mut Document, n: &mut Node, ids_done: bool) {
-        let done = ids_done || !effects::needs_bake(n);
-        if done && !ids_done {
-            effects::fresh_ids(out, n, &mut Default::default());
-        }
-        for child in n.children_mut().into_iter().flatten() {
-            finish(out, Arc::make_mut(child), done);
-        }
-        if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
-            finish(out, Arc::make_mut(&mut mask.art), false);
+fn finish_raster_ids(out: &mut Document, n: &mut Node, masks: &mut HashMap<MaskId, (Weak<Node>, Arc<Node>)>, ids_done: bool) {
+    let done = ids_done || !effects::needs_bake(n);
+    if done && !ids_done {
+        effects::fresh_ids(out, n, &mut Default::default());
+    }
+    for child in n.children_mut().into_iter().flatten() {
+        finish_raster_ids(out, Arc::make_mut(child), masks, done);
+    }
+    if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
+        let id = mask.id();
+        if let Some((_, finished)) = masks.get(&id) {
+            mask.art = finished.clone();
+        } else {
+            let source = (Arc::strong_count(&mask.art) > 1 && masks.len() < 256).then(|| Arc::downgrade(&mask.art));
+            finish_raster_ids(out, Arc::make_mut(&mut mask.art), masks, false);
+            if let Some(source) = source {
+                masks.insert(id, (source, mask.art.clone()));
+            }
         }
     }
-    finish(out, n, false);
 }
 
 /// PDF bytes for `doc`, with raster effects rendered as images.

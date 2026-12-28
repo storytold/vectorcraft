@@ -2,10 +2,10 @@
 //! the document's raster effects resolution, one per object of the document.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::sync::{Arc, Weak};
 
-use vectorcraft_doc::{Document, ImageBlob, Node, NodeId, NodeKind};
+use vectorcraft_doc::{Document, ImageBlob, MaskId, Node, NodeId, NodeKind, OpacityMask};
 use vectorcraft_render::DecodeFailures;
 
 use super::placed_rasters::PlacedRasters;
@@ -44,6 +44,16 @@ pub(super) struct FlattenReport {
     /// of a pattern that nothing drawn uses.
     pub keeps_live: bool,
     pub blends_lost: BlendLosses,
+    prepared_masks: HashMap<MaskContext, PreparedMask>,
+    mask_order: VecDeque<MaskContext>,
+}
+
+type MaskContext = (MaskId, bool, bool);
+
+struct PreparedMask {
+    // Keep the original allocation alive for as long as its address is a cache key.
+    _source: Weak<Node>,
+    art: Option<Arc<Node>>,
 }
 
 #[derive(Default)]
@@ -132,6 +142,8 @@ impl FlattenReport {
             repeaters_left: vectorcraft_doc::live::MAX_GENERATED,
             keeps_live: false,
             blends_lost: Default::default(),
+            prepared_masks: HashMap::new(),
+            mask_order: VecDeque::new(),
         }
     }
 
@@ -140,6 +152,7 @@ impl FlattenReport {
     /// that the source does not. The source definition reports resolution reductions.
     pub fn in_definition<T>(&mut self, name: &str, make: impl FnOnce(&mut Self) -> T) -> T {
         self.placed_rasters.clear();
+        self.clear_prepared_masks();
         if !self.mask_definitions.contains(name) {
             return make(self);
         }
@@ -160,6 +173,32 @@ impl FlattenReport {
         self.knocked_out = enclosing;
         self.spot_plates = spot_plates;
         made
+    }
+
+    /// Reuse the result when several separated paint parts draw the same mask. Each pass uses
+    /// fixed definitions. A result with new warnings or changed generation budget stays per use.
+    pub fn prepare_mask(&mut self, mask: &OpacityMask, make: impl FnOnce(&mut Self) -> Option<Node>) -> Option<Arc<Node>> {
+        let key = (mask.id(), self.groups_live, self.keeps_live);
+        if let Some(prepared) = self.prepared_masks.get(&key) {
+            return prepared.art.clone();
+        }
+        let before = (self.checkpoint(), self.repeaters_left);
+        let art = self.in_mask(make).map(|art| Arc::new(Node { visible: mask.art.visible, ..art }));
+        if before == (self.checkpoint(), self.repeaters_left) && !vectorcraft_doc::cancel::is_cancelled() {
+            if self.mask_order.len() == 256
+                && let Some(oldest) = self.mask_order.pop_front()
+            {
+                self.prepared_masks.remove(&oldest);
+            }
+            self.prepared_masks.insert(key, PreparedMask { _source: Arc::downgrade(&mask.art), art: art.clone() });
+            self.mask_order.push_back(key);
+        }
+        art
+    }
+
+    pub fn clear_prepared_masks(&mut self) {
+        self.prepared_masks.clear();
+        self.mask_order.clear();
     }
 
     pub fn track_svg_previews(&mut self, doc: &Document) {
@@ -312,6 +351,29 @@ mod tests {
     use super::*;
     use craft_geom::Affine;
     use vectorcraft_doc::ImageObject;
+
+    #[test]
+    fn mask_preparation_reuses_only_results_in_the_same_context() {
+        let mask = OpacityMask::new(Node::group(NodeId(2), vec![]), true);
+        let doc = Document::default();
+        let mut report = FlattenReport::new(Which::All, &doc);
+        let prepare = |_: &mut FlattenReport| Some(Node::group(NodeId(3), vec![]));
+        let first = report.prepare_mask(&mask, prepare).unwrap();
+        let shared = report.prepare_mask(&mask, |_| panic!("identical mask prepared twice")).unwrap();
+        assert!(Arc::ptr_eq(&first, &shared));
+
+        report.groups_live = true;
+        let limited = report
+            .prepare_mask(&mask, |report| {
+                report.repeaters_left -= 1;
+                Some(Node::group(NodeId(4), vec![]))
+            })
+            .unwrap();
+        assert_eq!(limited.id, NodeId(4));
+        let retry = report.prepare_mask(&mask, prepare).unwrap();
+        assert_eq!(retry.id, NodeId(3));
+        assert!(!Arc::ptr_eq(&retry, &first));
+    }
 
     fn image(ppi: f64) -> Node {
         Node::new(
