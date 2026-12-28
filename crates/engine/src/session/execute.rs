@@ -898,7 +898,7 @@ impl Session {
 
     /// Capture the newest stroke's selection before a top-level command runs.
     fn action_studio_stroke_selection(&self) -> Option<StrokeSelectionSnapshot> {
-        if self.depth != 0 {
+        if self.depth != 0 || self.previewing || !self.action_studio_recording() {
             return None;
         }
         let st = self.active()?;

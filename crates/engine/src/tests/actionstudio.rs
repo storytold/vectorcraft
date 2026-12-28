@@ -675,10 +675,15 @@ fn a_direct_drawing_is_recorded_with_its_own_selection_params() {
         let entry = entry_id(&mut s, "shape.rectangle");
         let steps = s.execute("actionStudio.steps", &json!({ "id": entry })).unwrap();
         assert_eq!(steps["steps"][0]["params"]["select"], json!(false), "select new: {select_new}");
-        s.execute("path.blob", &json!({ "points": [[100, 100], [150, 100]], "keepSelected": false })).unwrap();
+        let blob = s.execute("path.blob", &json!({ "points": [[100, 100], [150, 100]], "keepSelected": false })).unwrap()["id"].clone();
         let entry = entry_id(&mut s, "path.blob");
         let steps = s.execute("actionStudio.steps", &json!({ "id": entry })).unwrap();
         assert_eq!(steps["steps"][0]["params"]["keepSelected"], json!(false), "select new: {select_new}");
+        // A command run on it does not link to it, as one does to a stroke drawn by hand.
+        s.execute("select.set", &json!({ "ids": [blob] })).unwrap();
+        s.execute("object.move", &json!({ "dx": 10, "dy": 0 })).unwrap();
+        let moved = entry_id(&mut s, "object.move");
+        assert_eq!(s.doc().unwrap().action_studio.find_entry(moved).unwrap().ran_on_stroke, None, "select new: {select_new}");
     }
 }
 

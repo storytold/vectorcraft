@@ -335,16 +335,16 @@ enum StrokeSelection {
 pub(crate) struct StrokeSelectionSnapshot {
     doc_uid: u64,
     entry: u64,
+    /// The stroke's art and the groups and layer it is in.
+    holders: Vec<NodeId>,
     selection: StrokeSelection,
 }
 
 impl StrokeSelectionSnapshot {
     /// Capture how the starting selection includes the pending stroke, if it is the newest entry.
     pub(crate) fn capture(st: &crate::DocState, doc: &Document, selection: &Selection) -> Option<Self> {
-        let stroke = st.pending_stroke.as_ref()?;
-        if st.action_studio.newest_entry_id() != Some(stroke.entry) {
-            return None;
-        }
+        let stroke = st.pending_stroke.as_ref().filter(|stroke| st.action_studio.is_newest_entry(stroke.entry))?;
+        let holders = doc.ancestry(stroke.art)?;
         let selection = if selection.objects == [stroke.art] {
             StrokeSelection::Alone
         } else if selection.contains_object(doc, stroke.art) {
@@ -352,17 +352,19 @@ impl StrokeSelectionSnapshot {
         } else {
             StrokeSelection::Unselected
         };
-        Some(Self { doc_uid: st.uid, entry: stroke.entry, selection })
+        Some(Self { doc_uid: st.uid, entry: stroke.entry, holders, selection })
     }
 
-    /// Return the stroke's entry if the command ran on it and it is still the newest entry.
+    /// Return the stroke's entry if the command ran on it and it is still the newest entry. A command
+    /// with `ids` ran on those objects, whatever was selected.
     pub(crate) fn entry_for(self, st: &crate::DocState, command: &str, params: &Value) -> Option<u64> {
-        let selected = match self.selection {
-            StrokeSelection::Alone => true,
-            StrokeSelection::WithOthers => !merges_only_with_selection(command, params),
-            StrokeSelection::Unselected => false,
+        let ran_on = match (params["ids"].as_array(), &self.selection) {
+            (Some(ids), _) => ids.iter().filter_map(Value::as_u64).any(|id| self.holders.contains(&NodeId(id))),
+            (None, StrokeSelection::Alone) => true,
+            (None, StrokeSelection::WithOthers) => !merges_only_with_selection(command, params),
+            (None, StrokeSelection::Unselected) => false,
         };
-        (selected && self.doc_uid == st.uid && st.action_studio.newest_entry_id() == Some(self.entry)).then_some(self.entry)
+        (ran_on && self.doc_uid == st.uid && st.action_studio.is_newest_entry(self.entry)).then_some(self.entry)
     }
 }
 

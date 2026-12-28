@@ -839,6 +839,32 @@ fn action_studio_preserves_the_merge_target_when_two_blobs_were_selected() {
     assert_eq!((objects(&s), selected(&s)), (3, vec![a]), "playback adds a copy of B and merges into A");
 }
 
+/// A batch run on a picked stroke, and a command given the stroke by id, link to it. A command given
+/// another object by id does not.
+#[test]
+fn action_studio_links_a_batch_and_a_command_with_ids_to_the_stroke_they_ran_on() {
+    let step = json!({"dx": 0, "dy": 60});
+    for (command, on_stroke, linked) in [("command.batch", None, true), ("object.move", Some(true), true), ("object.move", Some(false), false)] {
+        let (mut s, seed) = seeded(true);
+        s.execute("actionStudio.setRecording", &json!({"paused": false})).unwrap();
+        stroke_with(&mut s, "blobBrush", false, 100.0);
+        let drawn = newest(&s);
+        // What is selected differs from the object that `ids` names.
+        let picked = if on_stroke == Some(true) { seed } else { drawn };
+        s.execute("select.set", &json!({"ids": [picked.0]})).unwrap();
+        let mut params = step.clone();
+        match on_stroke {
+            None => params = json!({"commands": [{"command": "object.move", "params": params}]}),
+            Some(on_stroke) => params["ids"] = json!([if on_stroke { drawn.0 } else { seed.0 }]),
+        }
+        s.execute(command, &params).unwrap();
+        let live = &s.doc().unwrap().action_studio;
+        assert_eq!(live.nodes.len(), 2);
+        let link = live.find_entry(live.nodes[1].id()).unwrap().ran_on_stroke;
+        assert_eq!(link, linked.then(|| live.nodes[0].id()), "{command}, ids name the stroke: {on_stroke:?}");
+    }
+}
+
 /// A stroke drawn and cleared in one undo group is cleared at playback too.
 #[test]
 fn action_studio_plays_a_clear_of_the_stroke_in_the_same_undo_group() {

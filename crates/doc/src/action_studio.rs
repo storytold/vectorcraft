@@ -923,15 +923,14 @@ impl ActionStudio {
         Some(id)
     }
 
-    /// The highest recorded entry id, regardless of where entries are placed in the list.
-    pub fn newest_entry_id(&self) -> Option<u64> {
-        self.nodes
-            .iter()
-            .filter_map(|node| match node {
-                LiveNode::Entry(entry) => Some(entry.id),
-                LiveNode::Group(group) => group.children.iter().map(|entry| entry.id).max(),
-            })
-            .max()
+    /// Is `id` the entry recorded last of those still in the list, wherever it was moved?
+    pub fn is_newest_entry(&self, id: u64) -> bool {
+        // A newer entry is usually at the end, so the search starts there.
+        let newer = self.nodes.iter().rev().any(|node| match node {
+            LiveNode::Entry(entry) => entry.id > id,
+            LiveNode::Group(group) => group.children.iter().any(|entry| entry.id > id),
+        });
+        !newer && self.find_entry(id).is_some()
     }
 
     /// The recorded entries an item plays, in playback order.
