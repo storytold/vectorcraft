@@ -453,14 +453,11 @@ pub fn isolation_bar(app: &mut VectorcraftApp, ui: &mut Ui, area: egui::Rect) {
                             if let Some(x) = slid.events.committed() {
                                 dim_update = Some((x.clamp(0.0, 100.0), true));
                                 dim_interacted = true;
-                            } else if let Some(x) = slid.events.landed() {
-                                dim_update = Some((x.clamp(0.0, 100.0), true));
-                                dim_interacted = true;
+                            } else if slid.events.iter().any(|e| matches!(e, craft::behavior::EditEvent::Cancel { .. })) {
+                                dim_canceled = true;
                             } else if let Some(x) = slid.events.value() {
                                 dim_update = Some((x.clamp(0.0, 100.0), false));
                                 dim_interacted = true;
-                            } else if slid.events.iter().any(|e| matches!(e, craft::behavior::EditEvent::Cancel { .. })) {
-                                dim_canceled = true;
                             }
                             if slid.response.clicked() || slid.response.dragged() || slid.response.hovered() {
                                 dim_interacted = true;
@@ -657,16 +654,21 @@ mod tests {
         panel.room(vec2(1200.0, 600.0));
         panel.frame();
 
-        panel.click_role("Dim others", Role::SLIDER);
+        panel.focus_role("Dim others", Role::SLIDER);
         panel.app().prefs_changed = false;
         let saved_before = panel.app().session.prefs.isolation_dim_opacity;
 
         let slider = panel.rect_role("Dim others", Role::SLIDER);
-        panel.scroll_at(slider.center(), 40.0);
+        panel.frame_with(vec![egui::Event::PointerMoved(slider.center()), craft::ui::testing::pointer::wheel_lines(1.0)]);
+        panel.frame();
         let preview = panel.app().ui.isolation_dim_drag;
         assert!(preview.is_some(), "wheel turn opens drag preview instead of committing immediately");
         panel.frame();
         assert_eq!(panel.app().ui.isolation_dim_drag, preview, "idle frame must not clear pending wheel preview");
         assert!((panel.app().session.prefs.isolation_dim_opacity - saved_before).abs() < 1e-6, "wheel preview stays out of prefs until commit");
+
+        panel.end_wheel();
+        assert!(panel.app().ui.isolation_dim_drag.is_none(), "ending wheel gesture clears preview");
+        assert_eq!(Some(panel.app().session.prefs.isolation_dim_opacity), preview, "ending wheel gesture commits preview to prefs");
     }
 }
