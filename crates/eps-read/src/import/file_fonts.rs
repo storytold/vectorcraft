@@ -395,7 +395,7 @@ impl PageFonts {
         let mut out = vec![];
         for (name, candidates, needs, has_text) in groups {
             if (!require_text || has_text)
-                && let Some(font) = candidates.iter().find(|(_, face)| can_draw_editable_text(face, name, &needs, t))
+                && let Some(font) = candidates.iter().find(|(_, face)| needs.drawn_by(face, (&name.0, &name.1), &[t]))
             {
                 out.push((name, font));
             }
@@ -450,34 +450,6 @@ impl PageFonts {
         vectorcraft_text::FontDb::global().bind_file_fonts(t, |key| images.get(key));
         true
     }
-}
-
-/// A ligature component has a mapping but may have no ink or advance unless it joins its neighbors.
-fn can_draw_editable_text(face: &FontFace, name: &FontStyle, needs: &GlyphNeeds, text: &TextObject) -> bool {
-    if !needs.met_by(face) {
-        return false;
-    }
-    let Some(components) = face.file_ligature_components() else { return true };
-    let matching = |run: &vectorcraft_doc::TextRun| run.style.font_family == name.0 && run.style.font_style == name.1;
-    let whitespace = text.runs.iter().filter(|r| r.inline.is_none() && matching(r)).flat_map(|r| r.text.chars()).filter(|c| c.is_whitespace());
-    if !needs.drawn_in(face).chain(whitespace).any(|ch| components.contains(&face.glyph_for(ch))) {
-        return true;
-    }
-    let matches = |run: &vectorcraft_doc::TextRun| run.inline.is_none() && matching(run);
-    let runs: Vec<_> = text.runs.iter().filter(|run| !run.text.is_empty()).collect();
-    runs.chunk_by(|a, b| matches(a) == matches(b)).filter(|runs| runs.first().is_some_and(|run| matches(run))).all(|runs| {
-        let mut probe = TextObject::point(kurbo::Point::ORIGIN, "", CharStyle::default());
-        probe.para = text.para.clone();
-        probe.vertical = text.vertical;
-        probe.runs = runs.iter().copied().cloned().collect();
-        for run in &mut probe.runs {
-            run.style.file_font_id = Some(face.id());
-            run.style.font_style = face.style.clone();
-            run.style.font_version = None;
-            run.style.font_axes.clear();
-        }
-        !vectorcraft_text::layout(FontDb::global(), &probe).glyphs.iter().any(|glyph| glyph.font_id == face.id() && components.contains(&glyph.gid))
-    })
 }
 
 /// Measure `t` again in the fonts just bound to it: its layout bounds, baselines and ink.

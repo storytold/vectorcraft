@@ -8,7 +8,7 @@
 
 use kurbo::{BezPath, PathEl, Shape};
 use write_fonts::FontBuilder;
-use write_fonts::tables::cmap::Cmap;
+use write_fonts::tables::cmap::{Cmap, CmapSubtable, EncodingRecord, PlatformId, SequentialMapGroup};
 use write_fonts::tables::glyf::{Bbox, GlyfLocaBuilder, Glyph, SimpleGlyph};
 use write_fonts::tables::head::{Flags, Head, MacStyle};
 use write_fonts::tables::hhea::Hhea;
@@ -234,7 +234,7 @@ pub fn build_merged_file_font(info: &FileFontInfo, others: &[String], glyphs: &[
         underline_thickness: FWord::new(units(50.0)),
         ..Post::default()
     };
-    let cmap = Cmap::from_mappings(made.iter().enumerate().map(|(i, (c, ..))| (*c, GlyphId::new(i as u32 + 1)))).ok()?;
+    let cmap = character_table(made.iter().zip(1..).map(|((c, ..), gid)| (*c, gid)).collect())?;
     let hmtx = Hmtx::new(metrics, vec![]);
     let full = if info.style.is_empty() { info.family.clone() } else { format!("{} {}", info.family, info.style) };
     let postscript = postscript_name(info);
@@ -265,6 +265,33 @@ pub fn build_merged_file_font(info: &FileFontInfo, others: &[String], glyphs: &[
     }
     b.add_raw(Tag::new(b"name"), name);
     Some(b.build())
+}
+
+/// The most groups of characters in a row, with glyph IDs in a row, that a format 4 subtable is sure to
+/// hold: its 16-bit length counts 16 bytes, and at most 8 for each group and for the closing segment.
+const MAX_SHORT_GROUPS: usize = (u16::MAX as usize - 16) / 8 - 1;
+
+/// The character map of `mappings`, each character once with its glyph ID. A font with more than
+/// [`MAX_SHORT_GROUPS`] has its characters in format 12 subtables alone.
+fn character_table(mut mappings: Vec<(char, u32)>) -> Option<Cmap> {
+    mappings.sort_unstable();
+    let mut groups: Vec<SequentialMapGroup> = vec![];
+    for &(c, gid) in &mappings {
+        let code = u32::from(c);
+        match groups.last_mut() {
+            Some(group) if group.end_char_code + 1 == code && group.start_glyph_id + (code - group.start_char_code) == gid => {
+                group.end_char_code = code
+            }
+            _ => groups.push(SequentialMapGroup::new(code, code, gid)),
+        }
+    }
+    // Format 4 has the characters up to U+FFFF.
+    if groups.iter().filter(|group| group.start_char_code <= 0xFFFF).count() <= MAX_SHORT_GROUPS {
+        return Cmap::from_mappings(mappings.into_iter().map(|(c, gid)| (c, GlyphId::new(gid)))).ok();
+    }
+    let table = CmapSubtable::format_12(0, groups);
+    // The full repertoire of Unicode on each platform.
+    Some(Cmap::new(vec![EncodingRecord::new(PlatformId::Unicode, 4, table.clone()), EncodingRecord::new(PlatformId::Windows, 10, table)]))
 }
 
 /// `advance` (thousandths of an em) in font units: 0 when it isn't a number.
@@ -587,6 +614,33 @@ mod tests {
 
     fn near(a: Rect, b: Rect, tol: f64) -> bool {
         (a.x0 - b.x0).abs() < tol && (a.x1 - b.x1).abs() < tol && (a.y0 - b.y0).abs() < tol && (a.y1 - b.y1).abs() < tol
+    }
+
+    /// Every second character is a group of its own, and so is each character of a row with the glyph
+    /// IDs in the other order. A format 4 subtable holds 8,188 groups.
+    #[test]
+    fn a_font_with_thousands_of_scattered_characters_maps_them_all() {
+        use skrifa::raw::TableProvider;
+        use skrifa::raw::tables::cmap::CmapSubtable;
+
+        let scattered = |count: u32| (0..count).map(|i| 0x4E00 + 2 * i).collect::<Vec<_>>();
+        for (codes, short) in [(scattered(8_188), true), (scattered(8_189), false), ((0x4E00..0xCE00).rev().collect(), false)] {
+            let count = codes.len();
+            let chars: Vec<char> = codes.into_iter().filter_map(char::from_u32).collect();
+            assert_eq!(chars.len(), count);
+            let from: Vec<_> = chars.iter().map(|&ch| FileGlyph { ch, outline: BezPath::new(), advance: 1000.0 }).collect();
+            let bytes = build_file_font(&info(), &from).unwrap();
+            let font = skrifa::FontRef::new(&bytes).unwrap();
+            let cmap = font.cmap().unwrap();
+            let formats: Vec<bool> =
+                cmap.encoding_records().iter().map(|r| matches!(r.subtable(cmap.offset_data()).unwrap(), CmapSubtable::Format4(_))).collect();
+            assert_eq!(formats, [short; 2], "{count} characters");
+            let db = FontDb::with_font_dirs(vec![]);
+            let face = db.keep_file_font(&vectorcraft_doc::ImageBlob::new(vectorcraft_doc::FILE_FONT_MIME, bytes)).unwrap();
+            let unmapped = chars.iter().zip(1..).find(|&(&c, gid)| face.glyph_for(c) != gid);
+            assert_eq!(unmapped, None, "{count} characters");
+            assert_eq!(face.glyph_for('\u{4DFF}'), 0);
+        }
     }
 
     #[test]

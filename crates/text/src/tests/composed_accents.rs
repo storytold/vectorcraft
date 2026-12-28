@@ -87,6 +87,32 @@ fn a_fallback_font_with_only_the_composed_letter_draws_it() {
     assert_eq!(drawn, [(face.id(), face.glyph_for('\u{1B06}'), 0, text.len())]);
 }
 
+/// The first font loaded with the mark has no letter, and only the parts of the typed letter lead to
+/// the font that draws both.
+#[test]
+fn a_fallback_font_is_found_by_the_parts_of_a_letter() {
+    let (db, mark_only) = db_with(&[('\u{1B02}', 'a')]);
+    let mapping = [('\u{1B05}', 'A'), ('\u{1B35}', 'b'), ('\u{1B02}', 'c')];
+    let font = remapped_source_sans("Letter Parts Test", "LetterPartsTest-Regular", &mapping).expect("the test font builds");
+    assert_eq!(db.add_font(font), 1);
+    let parts = db.face("Letter Parts Test", "Regular").expect("the test font is registered");
+    let drawn = glyphs(&db, &point("\u{1B06}\u{1B02}", style(20.0)));
+    let gids: Vec<u32> = drawn.iter().map(|g| g.1).collect();
+    assert_eq!(gids, ['\u{1B05}', '\u{1B35}', '\u{1B02}'].map(|c| parts.glyph_for(c)));
+    assert!(drawn.iter().all(|g| g.0 == parts.id() && g.0 != mark_only.id()));
+}
+
+/// Characters that show nothing stay with the letters beside them in a font with no glyph for them.
+#[test]
+fn hidden_characters_stay_in_a_font_without_them() {
+    let (db, face) = db_with(&[('e', 'e'), (' ', ' ')]);
+    let text = "e\u{180B}e\u{200B}e\u{2060}e\u{34F}";
+    let drawn = glyphs(&db, &point(text, in_test_font()));
+    assert_eq!(drawn.iter().filter(|g| g.1 == face.glyph_for('e')).count(), 4);
+    assert!(drawn.iter().all(|g| g.0 == face.id()), "{drawn:?}");
+    assert_eq!(undrawn_chars(Some(&face), text, &in_test_font()), Vec::<char>::new());
+}
+
 /// The Standard composers set Arabic glyph by glyph, without the shaper that composes letters.
 #[test]
 fn every_composer_draws_the_composed_letter() {

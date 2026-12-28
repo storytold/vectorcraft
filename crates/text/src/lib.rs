@@ -37,6 +37,7 @@ pub mod letter_shapes;
 pub mod retype;
 mod sfnt;
 mod shape;
+mod shaper_rules;
 #[cfg(not(target_arch = "wasm32"))]
 mod suitcase;
 mod svg_glyph;

@@ -21,6 +21,7 @@ use vectorcraft_doc::{CharStyle, Digits, InlineArt, OpticalSpacing, SourceSpacin
 
 use crate::features::{OtFeatures, ligatures_suppressed_by};
 use crate::fontdb::{FontDb, FontFace};
+use crate::shaper_rules::ShaperRules;
 
 /// A shaped glyph with all character-style effects resolved, in points (y down).
 #[derive(Clone, Debug)]
@@ -946,6 +947,9 @@ pub(crate) fn shape_runs(
             // All Caps and Small Caps need a face with the capitals, not with the letters as typed.
             let face = if cluster_chars(cluster, st).all(|c| in_face(pmap.as_ref(), c)) {
                 primary.clone()
+            } else if i > seg.range.start && takes_unseen(&seg.face, cluster) {
+                // It doesn't part the letters on either side of it.
+                seg.face.clone()
             } else {
                 let whole = !starts_inside(own_runs, |(r, _)| r.start, &(i..i + cluster.len()));
                 let drawn = || cased_text(cluster, st.digits, st.all_caps || small_capital(cluster, st));
@@ -1774,7 +1778,7 @@ fn starts_inside<T>(runs: &[T], start: impl Fn(&T) -> usize, cluster: &Range<usi
 /// the composed letter: `e` and U+0301 are drawn with the glyph of `é`.
 pub fn undrawn_chars(face: Option<&FontFace>, text: &str, st: &CharStyle) -> Vec<char> {
     let Some(face) = face else { return cased_chars(text, st).collect() };
-    undrawn_in(face.character_map().as_ref(), text, &[], st).collect()
+    undrawn_in(face, face.character_map().as_ref(), text, &[], st).collect()
 }
 
 impl Piece<'_> {
@@ -1795,23 +1799,29 @@ pub fn undrawn_in_runs(runs: &[TextRun], face_of: impl Fn(&CharStyle) -> Option<
     let mut undrawn = vec![];
     for Piece { st, text, starts, .. } in shaped_pieces(runs).into_iter().filter(|p| !p.inline) {
         match face_of(st) {
-            Some(face) => undrawn.extend(undrawn_in(face.character_map().as_ref(), &text, &starts, st)),
+            Some(face) => undrawn.extend(undrawn_in(&face, face.character_map().as_ref(), &text, &starts, st)),
             None => undrawn.extend(cased_chars(&text, st)),
         }
     }
     undrawn
 }
 
-/// [`undrawn_chars`] of `text`, whose runs after the first start at `starts`, in the face with
+/// [`undrawn_chars`] of `text`, whose runs after the first start at `starts`, in `face` with
 /// character map `map`.
-fn undrawn_in<'a>(map: Option<&'a CharacterMap<'_>>, text: &'a str, starts: &'a [usize], st: &'a CharStyle) -> impl Iterator<Item = char> {
+fn undrawn_in<'a>(
+    face: &'a FontFace,
+    map: Option<&'a CharacterMap<'_>>,
+    text: &'a str,
+    starts: &'a [usize],
+    st: &'a CharStyle,
+) -> impl Iterator<Item = char> {
     let has = move |c| in_face(map, c);
     text.grapheme_indices(true).flat_map(move |(at, cluster)| {
         if cluster_chars(cluster, st).all(has) {
             return vec![];
         }
         let whole = !starts_inside(starts, |s| *s, &(at..at + cluster.len()));
-        crate::coverage::undrawn(&cased_text(cluster, st.digits, st.all_caps || small_capital(cluster, st)), whole, has)
+        crate::coverage::undrawn(&cased_text(cluster, st.digits, st.all_caps || small_capital(cluster, st)), whole, Some(face), has)
     })
 }
 
@@ -1855,12 +1865,19 @@ fn in_face(map: Option<&CharacterMap<'_>>, c: char) -> bool {
     map.is_none_or(|m| m.map(c).is_some())
 }
 
+/// Does the grapheme cluster `cluster` show nothing, and does `face` have glyphs for its characters or
+/// hide them ([`crate::coverage::hides`])?
+fn takes_unseen(face: &FontFace, cluster: &str) -> bool {
+    let has = |c| face.covers(c);
+    crate::coverage::shows_nothing(cluster) && cluster.chars().all(|c| has(c) || crate::coverage::hides(c, has))
+}
+
 /// Does shaping `piece` with primary face `face` send a visible character to a fallback face, because
 /// `face` has no glyph for it ([`undrawn_chars`])? White space and format controls
 /// ([`crate::justify::is_format_control`]) show nothing, so they don't count; a combining mark does.
 pub(crate) fn lacks_a_glyph(face: &FontFace, piece: &Piece<'_>) -> bool {
     let map = face.character_map();
-    undrawn_in(map.as_ref(), &piece.text, &piece.starts, piece.st).any(|c| !c.is_whitespace() && !crate::justify::is_format_control(c))
+    undrawn_in(face, map.as_ref(), &piece.text, &piece.starts, piece.st).any(|c| !c.is_whitespace() && !crate::justify::is_format_control(c))
 }
 
 /// The face of a grapheme cluster drawn as `drawn` ([`cased_text`]) that the primary face
@@ -1869,21 +1886,22 @@ pub(crate) fn lacks_a_glyph(face: &FontFace, piece: &Piece<'_>) -> bool {
 /// it is the first fallback face that draws all of it, so that a letter's marks are shaped with it
 /// and attach to it (#4491); when there is none, the face its first character takes on its own.
 fn cluster_face(db: &FontDb, primary: &Arc<FontFace>, pmap: Option<&CharacterMap<'_>>, drawn: &str, whole: bool) -> Arc<FontFace> {
-    let draws = |has: &dyn Fn(char) -> bool| crate::coverage::undrawn(drawn, whole, has).is_empty();
-    if draws(&|c| in_face(pmap, c)) {
+    let draws = |face: &FontFace, has: &dyn Fn(char) -> bool| crate::coverage::undrawn(drawn, whole, Some(face), has).is_empty();
+    if draws(primary, &|c| in_face(pmap, c)) {
         return primary.clone();
     }
     let fallback = |c| db.fallback_for_style(c, primary.id(), primary.weight, primary.italic);
     let typed: Vec<char> = drawn_chars(drawn, Digits::Default).collect();
-    let mut wanted = typed.clone();
-    if whole && typed.len() > 1 {
-        // A face with the composed letter alone is found by that letter.
-        wanted.extend(typed.iter().copied().nfc());
-    }
+    // A face with the composed letter alone is found by that letter, and one that draws the cluster with
+    // another letter on the way there, or with only some of the marks composed, by that one.
+    let composes = whole && typed.len() > 1;
+    let composed = typed.iter().copied().nfc().filter(|_| composes);
+    let others = std::iter::once_with(|| crate::coverage::characters_of_other_fonts(drawn)).filter(|_| composes).flatten();
+    let wanted = typed.iter().copied().chain(composed).chain(others);
     // Each character and each face is tried once, so that a long run of marks takes linear time.
     let (mut seen, mut tried) = (HashSet::new(), HashSet::new());
-    let mut faces = wanted.into_iter().filter(|c| seen.insert(*c)).filter_map(fallback).filter(|face| tried.insert(face.id()));
-    if let Some(face) = faces.find(|face| draws(&|c| face.covers(c))) {
+    let mut faces = wanted.filter(|c| seen.insert(*c)).filter_map(fallback).filter(|face| tried.insert(face.id()));
+    if let Some(face) = faces.find(|face| draws(face, &|c| face.covers(c))) {
         return face;
     }
     let own = typed.first().copied().filter(|&c| !in_face(pmap, c)).and_then(fallback);
@@ -1914,7 +1932,7 @@ fn nominal_glyphs(face: &FontFace, text: &str, start: usize, digits: Digits, upp
     for (at, cluster) in text.grapheme_indices(true) {
         let drawn = cased_text(cluster, digits, upper);
         if !drawn_chars(&drawn, Digits::Default).all(has)
-            && let Some(composed) = crate::coverage::composed(&drawn, has)
+            && let Some(composed) = crate::coverage::composed(&drawn, ShaperRules::ANY_FONT, has)
         {
             // A format character would show as a glyph of the letter, so it is left out.
             glyphs.extend(composed.into_iter().filter(|&c| !crate::justify::is_format_control(c)).map(|c| glyph(c, at)));
