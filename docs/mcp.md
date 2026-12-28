@@ -10295,7 +10295,10 @@ Show Me ends Presentation Mode first, and opens a panel that is minimized to its
 setting that is off by default has a Turn On switch, which sets it as `prefs.set` does, and an Off or
 On mark. The switch for Push Together also ends Hide Options in the Align panel.
 
-The bell has a dot while there are entries the list has not shown. Opening the list removes it. The
+An entry has a New mark the first time the list shows it, except Centerline and Autosave, which the
+version before had already.
+
+The bell has a dot while there are entries with a New mark the list has not shown. Opening the list removes it. The
 list's "Show a dot when there is something new" check box turns the dot off for later versions. The
 first start with no saved interface state has nothing unread. The web build saves none, so there the
 list opens from the menu, the bell and Home, and the bell has no dot.

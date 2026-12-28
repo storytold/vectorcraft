@@ -70,10 +70,14 @@ pub(super) struct Feature {
     pub(super) turn_on: Option<&'static str>,
     /// When the list includes the entry.
     pub(super) when: When,
+    /// Whether the entry has a New mark until the list has shown it. An entry about a feature the version before had
+    /// already has none.
+    pub(super) marked_new: bool,
 }
 
 /// What most entries have in common.
-const FEATURE: Feature = Feature { id: "", name: "", line: "", pictures: [&[], &[]], shows: Shows::Command(""), turn_on: None, when: When::Always };
+const FEATURE: Feature =
+    Feature { id: "", name: "", line: "", pictures: [&[], &[]], shows: Shows::Command(""), turn_on: None, when: When::Always, marked_new: true };
 
 /// The entries of one heading.
 pub(super) struct Section {
@@ -261,6 +265,7 @@ const DRAWING: &[Feature] = &[
         ),
         pictures: pictures!("centerline"),
         shows: Shows::MenuRow(addons::pathtools::CENTERLINE),
+        marked_new: false,
         ..FEATURE
     },
 ];
@@ -365,6 +370,7 @@ const EVERYDAY: &[Feature] = &[
         pictures: pictures!("autosave"),
         shows: Shows::Setting("saveToFileAutomatically"),
         turn_on: Some("saveToFileAutomatically"),
+        marked_new: false,
         ..FEATURE
     },
     Feature {

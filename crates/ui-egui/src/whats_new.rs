@@ -27,6 +27,8 @@ pub(crate) struct Runtime {
     open: bool,
     /// The entries, with what they were made for.
     listed: Option<(MadeFor, WhatsNew)>,
+    /// The entries without a New mark.
+    known: Option<WhatsNew>,
 }
 
 /// The entries differ by the interface language and by what the window offers.
@@ -83,9 +85,10 @@ pub(crate) fn state_key(app: &VectorcraftApp) -> Option<(usize, bool)> {
 }
 
 /// One pass of the window: shows the list while it is open and does what its buttons ask for. In a first start every
-/// feature is new to the user and none is news, so the entries are marked seen.
+/// feature is new to the user and none is news, so the entries are marked seen. The entries without a New mark always are.
 pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let first_start = std::mem::take(&mut app.ui.first_start);
+    app.whats_new.known.get_or_insert_with(known).mark_seen(ui.ctx());
     let entries = listed(app);
     if first_start {
         entries.mark_seen(ui.ctx());
@@ -173,6 +176,16 @@ fn list(made: MadeFor) -> WhatsNew {
         log::error!("What's New has no entries: {e}");
         WhatsNew::default()
     })
+}
+
+/// The entries without a New mark, only for their ids: this list is never shown.
+fn known() -> WhatsNew {
+    let known = SECTIONS.iter().flat_map(|section| section.features).filter(|feature| !feature.marked_new);
+    WhatsNew::new(known.map(|feature| WhatsNewEntry::new(feature.id, feature.name, feature.line, WhatsNewPicture::decoded(brand::image))))
+        .unwrap_or_else(|e| {
+            log::error!("What's New marks every entry as new: {e}");
+            WhatsNew::default()
+        })
 }
 
 /// The pixels of a picture's PNG file. A file that does not decode shows the app's icon in its place.

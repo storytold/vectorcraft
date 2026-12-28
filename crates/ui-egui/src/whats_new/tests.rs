@@ -356,7 +356,37 @@ fn a_first_start_has_nothing_unread_and_a_later_one_has_the_new_entries() {
         state_key(&app).map(|(unread, _)| unread)
     };
     assert_eq!(unread(true), Some(0), "every feature is new to a new user, so none is news");
-    assert_eq!(unread(false), Some(listed(&mut app()).entries().len()));
+    assert_eq!(unread(false), Some(marked_new(&mut app())));
+}
+
+/// How many entries of the list in `app` have a New mark until the list has shown them.
+fn marked_new(app: &mut VectorcraftApp) -> usize {
+    listed(app);
+    let made = app.whats_new.listed.as_ref().expect("the list was made").0;
+    shown(made).filter(|(_, feature)| feature.marked_new).count()
+}
+
+/// Centerline and Autosave are in the list, but the version before had them.
+#[test]
+fn features_of_the_version_before_have_no_new_mark() {
+    let known: Vec<_> =
+        SECTIONS.iter().flat_map(|section| section.features).filter(|feature| !feature.marked_new).map(|feature| feature.name).collect();
+    assert_eq!(known, ["Centerline", "Autosave"]);
+    let mut panel = list_of(app());
+    // Tall enough for every entry to show without scrolling.
+    panel.exact_window(vec2(900.0, 12_000.0));
+    for _ in 0..4 {
+        panel.frame();
+    }
+    let texts = panel.texts();
+    let count = |wanted: &str| texts.iter().filter(|(text, _)| text == wanted).count();
+    for name in known {
+        assert_eq!(count(name), 1, "{name} is in the list");
+    }
+    let mut app = panel.app();
+    let entries = listed(&mut app).entries().len();
+    assert_eq!(marked_new(&mut app), entries - 2);
+    assert_eq!(count("New"), entries - 2);
 }
 
 /// The menus read the command's state again when its key changes. The state has no dot in the window's first pass, so the
@@ -382,7 +412,7 @@ fn entries_seen_before_the_graphics_were_lost_stay_seen() {
                 ctx.run_ui(egui::RawInput::default(), |ui| show(&mut app, ui)).textures_delta.clear();
             }
             assert!(!app.whats_new.open);
-            let entries = listed(&mut app).entries().len();
+            let entries = marked_new(&mut app);
             assert!(entries > 0);
             let expected = if first_start { 0 } else { entries };
             assert_eq!(state_key(&app).map(|(count, _)| count), Some(expected), "first start: {first_start}, context: {context}");
@@ -438,7 +468,7 @@ fn turning_off_the_dot_keeps_the_unread_count() {
     });
     panel.exact_window(vec2(1600.0, 1000.0));
     panel.frame();
-    let unread = listed(&mut panel.app()).entries().len();
+    let unread = marked_new(&mut panel.app());
     assert!(unread > 0);
     assert_eq!(state_key(&panel.app()), Some((unread, false)));
     assert!(!IconButton::shows_marker(&resolve(panel.ctx(), WhatsNewCommand::Open)));
