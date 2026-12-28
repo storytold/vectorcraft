@@ -236,6 +236,28 @@ fn a_hidden_end_does_not_close_the_path() {
     }
 }
 
+/// The Pencil can join at either the pointer or the snapped point, and the cursor agrees with the release.
+#[test]
+fn pencil_join_checks_both_sides_of_a_grid_snap() {
+    for y in [100.0, 108.0] {
+        let (mut d, [a, b]) = two_paths();
+        d.grid.spacing = 50.0;
+        d.grid.subdivisions = 1;
+        d.node_mut(a).unwrap().path_data_mut().unwrap().subpaths[0].anchors[1].p.y = y;
+        d.node_mut(b).unwrap().path_data_mut().unwrap().subpaths[0].anchors[0].p.y = y;
+        let (mut s, p) = (Selection::default(), paint());
+        s.set([a, b]);
+        let cx = ToolContext { snap_to_grid: true, force_snap_to_grid: true, ..plain(&d, &s, &p) };
+        let mut pencil = tool("pencil", true);
+        pencil.set_option("editWithin", &json!(0));
+        let alt = Mods { alt: true, ..Mods::default() };
+        let (v, shown) = drag(pencil.as_mut(), &cx, &[(200.0, 108.0), (300.0, 108.0)], alt);
+        assert_eq!(v["extend"]["id"], json!(a.0), "y = {y}: {v}");
+        assert_eq!(v["connect"]["id"], json!(b.0), "y = {y}: {v}");
+        assert_eq!(shown, Cursor::PencilContinue, "y = {y}");
+    }
+}
+
 /// The center of a line or arc drawn with Alt stays where it is pressed, also near a path end.
 #[test]
 fn the_center_does_not_move_onto_a_path_end() {

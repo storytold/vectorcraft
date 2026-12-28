@@ -541,6 +541,42 @@ fn the_pointer_shows_what_an_end_on_a_path_does() {
     }
 }
 
+/// An arc's second end can join within a clipping compound path but cannot take a member out of it.
+#[test]
+fn the_second_end_and_cursor_respect_clipping_compound_paths() {
+    use vectorcraft_doc::Node;
+
+    for same_compound in [false, true] {
+        let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
+        let start = Node::path(d.alloc_id(), craft_geom::shapes::line((100.0, 100.0).into(), (200.0, 100.0).into()), Default::default());
+        let end = Node::path(d.alloc_id(), craft_geom::shapes::line((300.0, 100.0).into(), (300.0, 200.0).into()), Default::default());
+        let layer = d.layers[0].id;
+        let mut children = vec![end.into()];
+        if same_compound {
+            children.push(start.into());
+        } else {
+            d.insert(Some(layer), 0, start).unwrap();
+        }
+        let mut mask = Node::new(d.alloc_id(), NodeKind::Compound { children, rule: Default::default() });
+        mask.set_clipping_path(true);
+        let mut group = Node::group(d.alloc_id(), vec![mask.into()]);
+        group.set_clips(true);
+        d.insert(Some(layer), 0, group).unwrap();
+
+        let (s, p) = (Selection::default(), paint());
+        let cx = ToolContext { smart_guides: false, snap_to_point: false, ..cx(&d, &s, &p) };
+        let mut t = ThreePointArcTool::default();
+        t.set_option("join", &json!(true));
+        click(&mut t, &cx, (200.0, 100.0));
+        let near = (301.5, 101.0);
+        hover(&mut t, &cx, near, Mods::default());
+        let cursor = t.cursor(&cx, near.into(), Mods::default());
+        click(&mut t, &cx, near);
+        let (want, at) = if same_compound { (Cursor::PenJoin, (300.0, 100.0)) } else { (Cursor::ThreePointArc, near) };
+        assert_eq!((cursor, t.end), (want, Some(at.into())), "same compound: {same_compound}");
+    }
+}
+
 /// The catalog lists the tool in the Line Segment tool's group, after the Arc tool, with no
 /// default shortcut, and `create` makes it.
 #[test]

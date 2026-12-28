@@ -1035,6 +1035,15 @@ impl GestureTool {
         if snaps { self.snap.drag(&self.ends_context(cx), p, None) } else { p }
     }
 
+    /// Where the press would snap for a new stroke.
+    fn join_press_point(&mut self, cx: &ToolContext, p: Point) -> Point {
+        if self.join.on() && self.grid_snaps(cx) && (self.straight || !cx.snap_to_grid) {
+            self.snap.press(&self.ends_context(cx), p, &[], None)
+        } else {
+            p
+        }
+    }
+
     /// Is a straight line with its end at `end` back at its press point (within a pixel), so that
     /// there is no line? A Knife cut also is when the pointer, at `pointer`, is back where it went
     /// down, though its press snapped elsewhere.
@@ -1274,7 +1283,7 @@ impl GestureTool {
         if !matches!(ev.kind, PointerKind::Up) {
             return Some(vec![]);
         }
-        let out = self.finish(cx, ev.mods);
+        let out = self.finish(cx, ev.mods, ev.pos);
         self.active = false;
         self.marquee = false;
         self.clear();
@@ -1628,7 +1637,7 @@ impl GestureTool {
     fn set_extend(&mut self, cx: &ToolContext, found: Option<(NodeId, bool, Point)>) {
         self.extend = found.map(|(id, at_start, _)| (id, at_start));
         self.extend_from = found.map(|(_, _, end)| end);
-        self.close_to = found.and_then(|(id, at_start, _)| Self::other_end(cx, id, at_start));
+        self.close_to = if self.join.on() { self.join.opposite(cx) } else { found.and_then(|(id, at_start, _)| Self::other_end(cx, id, at_start)) };
     }
 
     /// Whether the stroke drawn last goes on a path that keeps its own look, so that the Paintbrush
@@ -1646,31 +1655,29 @@ impl GestureTool {
             self.set_extend(cx, None);
             return None;
         }
-        let taken = self.join.press(cx, p, p, true);
+        let snapped = self.join_press_point(cx, p);
+        let taken = self.join.press(cx, p, snapped, true);
         let found = taken.map(|e| (e.id, e.at_first, e.at)).or_else(|| self.find_extend(cx, p));
-        self.set_extend(cx, found);
-        if let Some(end) = taken {
-            self.close_to = end.opposite(cx);
-        } else if let Some((id, at_first, at)) = found.filter(|_| self.join.on()) {
+        if let Some((id, at_first, at)) = found.filter(|_| self.join.on() && taken.is_none()) {
             let last_open = cx.doc.node(id).and_then(|n| n.path_data()?.subpaths.iter().rposition(|s| !s.closed && !s.anchors.is_empty()));
             if let Some(subpath) = last_open {
                 self.join.continue_from(PathEnd { id, subpath, at_first, at });
             }
         }
+        self.set_extend(cx, found);
         self.keeps_look = self.join.start().is_some();
         found
     }
 
-    /// With `join` on, the path end that the stroke lands on by ending at `end`: the other end of the
-    /// path it continues, or an end of another path. None for a stroke that redraws a path, or for a
-    /// straight line with Shift that the end would turn.
-    fn landing(&self, cx: &ToolContext, end: Point) -> Option<Landing> {
+    /// With `join` on, finds a path end at the stroke's unsnapped end or the end it keeps.
+    /// A stroke that redraws a path or a Shift line that would turn skips the join.
+    fn landing(&self, cx: &ToolContext, raw: Point, end: Point) -> Option<Landing> {
         if !self.draws_path() || self.smoothing || self.redraw.is_some() || self.points.len() < 2 {
             return None;
         }
         // `path.freehand` connects two paths, not two subpaths of one.
         self.join
-            .landing_at(cx, self.extend_from, end, end)
+            .landing_at(cx, self.extend_from, raw, end)
             .filter(|l| !matches!((l, self.extend), (Landing::Joins(e), Some((id, _))) if e.id == id))
             .filter(|l| self.keeps_stroke_direction(end, l.at()))
     }
@@ -1682,8 +1689,8 @@ impl GestureTool {
     }
 
     /// Notes what a release with the stroke ending at `end` does there, for the cursor.
-    fn note_end(&mut self, cx: &ToolContext, end: Point) {
-        let landing = self.landing(cx, end);
+    fn note_end(&mut self, cx: &ToolContext, raw: Point, end: Point) {
+        let landing = self.landing(cx, raw, end);
         self.near_start = matches!(landing, Some(Landing::Closes(_))) || (landing.is_none() && self.release_closes_near_start(cx, end));
         self.connects = matches!(landing, Some(Landing::Joins(_))) || (landing.is_none() && self.connects_at(cx, end).is_some());
     }
@@ -1772,10 +1779,13 @@ impl GestureTool {
     }
 
     /// The open end of another path selected at the press that a continuing Pencil stroke ending
-    /// at `end` connects to. With `join` on, skips clipping paths and their compound members.
+    /// at `end` connects to. With `join` on, keeps clipping paths and their members in place.
     fn connects_at(&self, cx: &ToolContext, end: Point) -> Option<(NodeId, bool, Point)> {
-        let ids = self.connect_to.iter().copied().filter(|&id| !self.join.on() || !join_ends::clips(cx, id));
-        self.extend.and_then(|_| self.find_end(cx, end, ids)).filter(|&(_, _, to)| self.keeps_stroke_direction(end, to))
+        let (start, _) = self.extend?;
+        let before = ToolContext { doc: cx.interaction_doc.unwrap_or(cx.doc), ..*cx };
+        let cx = if self.join.on() { &before } else { cx };
+        let ids = self.connect_to.iter().copied().filter(|&id| !self.join.on() || !join_ends::clips(cx, start, id));
+        self.find_end(cx, end, ids).filter(|&(_, _, to)| self.keeps_stroke_direction(end, to))
     }
 
     /// Does a release now, with the stroke ending at `end`, close the stroke because it ends near
@@ -1905,7 +1915,7 @@ impl GestureTool {
         stale.into_iter().chain([Action::Commit]).collect()
     }
 
-    fn finish(&mut self, cx: &ToolContext, m: Mods) -> Vec<Action> {
+    fn finish(&mut self, cx: &ToolContext, m: Mods, raw_end: Point) -> Vec<Action> {
         if self.smooths() && self.began {
             return self.smooth_commit(cx);
         }
@@ -1954,7 +1964,7 @@ impl GestureTool {
                 // path selected at the press connects the two, and doesn't close.
                 let connect = pts.last().and_then(|&end| self.connects_at(cx, end));
                 // With `join` on, a stroke that ends on a path end lands on it first.
-                let landing = pts.last().and_then(|&end| self.landing(cx, end));
+                let landing = pts.last().and_then(|&end| self.landing(cx, raw_end, end));
                 let params = if let Some(landing) = landing {
                     self.landed_params(cx, landing)
                 } else if let Some((other, at_start, onto)) = connect {
@@ -2093,6 +2103,7 @@ impl Tool for GestureTool {
                 self.knife_shift(ev.mods);
                 self.moved |= self.points.first().is_some_and(|start| p.distance(*start) > craft_geom::EPS);
                 let p = self.constrained_drag(cx, p, ev.mods);
+                let raw_end = p;
                 let mut end = p;
                 if self.freehand_snaps(cx) && !self.smoothing && !self.straight {
                     // Where the stroke would end on a pixel: taken on release.
@@ -2124,14 +2135,14 @@ impl Tool for GestureTool {
                     // follows the point `finish` will test.
                     let kept = self.points.last().copied().filter(|l| l.distance(p) < cx.tol(1.0) && !self.freehand_snaps(cx));
                     let release_end = kept.unwrap_or(end);
-                    self.note_end(cx, release_end);
+                    self.note_end(cx, kept.unwrap_or(raw_end), release_end);
                     if self.points.last().is_some_and(|l| l.distance(p) < cx.tol(1.0)) {
                         self.refresh_last_pose(ev);
                     }
                     return vec![];
                 }
                 self.push(p, ev);
-                self.note_end(cx, end);
+                self.note_end(cx, raw_end, end);
                 if self.smooths() { self.smooth_preview(cx) } else { self.stroke_preview(cx) }
             }
             PointerKind::Up => {
@@ -2171,7 +2182,8 @@ impl Tool for GestureTool {
                         *last = end;
                     }
                 }
-                let mut out = if cancel { vec![Action::Cancel] } else { self.finish(cx, ev.mods) };
+                let raw_end = if p == end { self.points.last().copied().unwrap_or(p) } else { p };
+                let mut out = if cancel { vec![Action::Cancel] } else { self.finish(cx, ev.mods, raw_end) };
                 // A continuation appends pen samples; a redraw keeps the old pressure profile.
                 let draws = out.iter().any(|a| matches!(a, Action::Exec(..) | Action::Preview(..) | Action::Commit));
                 let kept = draws && !self.smoothing && self.redraw.is_none() && self.points.len() > 1 && self.pressures.len() == self.points.len();

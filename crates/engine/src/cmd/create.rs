@@ -974,13 +974,12 @@ const SAME_POINT: f64 = 1e-6;
 /// An end of an open subpath, as [`super::path::open_end_at`] gives it.
 type OpenEnd = (NodeId, usize, bool);
 
-/// The ends of open paths at `a` and `b`, the ends of what a `join` draws. The second is left out when
-/// joining it would [take away a clipping path](takes_clipping_path).
+/// Finds open path ends at `a` and `b`. Skips the second if it repeats the first or would remove a clipping path.
 fn open_ends_at(s: &Session, a: Point, b: Point) -> Result<(Option<OpenEnd>, Option<OpenEnd>)> {
     let st = s.doc()?;
     let find = |at| super::path::open_end_at(&st.doc, st.isolation, &st.selection.objects, at);
     let (start, end) = (find(a), find(b));
-    Ok((start, end.filter(|end| !takes_clipping_path(&st.doc, start, *end))))
+    Ok((start, end.filter(|end| Some(*end) != start && !takes_clipping_path(&st.doc, start, *end))))
 }
 
 /// Whether joining `end` into `start` removes a clipping path or takes a member out of a clipping compound path.
@@ -994,8 +993,7 @@ fn takes_clipping_path(d: &Document, start: Option<OpenEnd>, end: OpenEnd) -> bo
 /// The `join` of `p`, off by default. `joinStart` or `joinEnd` without it is an error.
 fn join_asked(p: &Value, cmd: &str) -> Result<bool> {
     let join = switch_or(p, "join", false, cmd)?;
-    let named = |key: &&str| p.get(key).is_some_and(|v| !v.is_null());
-    match ["joinStart", "joinEnd"].iter().find(|key| !join && named(key)) {
+    match ["joinStart", "joinEnd"].into_iter().find(|key| !join && p.get(*key).is_some()) {
         Some(key) => Err(bad(cmd, format!("{key} needs `join`"))),
         None => Ok(join),
     }
@@ -1008,6 +1006,9 @@ fn join_ends(s: &Session, p: &Value, a: Point, b: Point, cmd: &str) -> Result<(O
     if named.0.is_none() && named.1.is_none() {
         return open_ends_at(s, a, b);
     }
+    if named.0 == named.1 {
+        return Err(bad(cmd, "joinStart and joinEnd must name different path ends"));
+    }
     let doc = &s.doc()?.doc;
     if named.1.is_some_and(|end| takes_clipping_path(doc, named.0, end)) {
         return Err(bad(cmd, "joinEnd is an end of a clipping path, which is not joined on to another path"));
@@ -1018,7 +1019,7 @@ fn join_ends(s: &Session, p: &Value, a: Point, b: Point, cmd: &str) -> Result<(O
 /// The path end that `key` of `p` names, `{id, end, subpath?}` with the last open subpath by default. One
 /// that is not an end of an editable open path at `at` is an error.
 fn named_end(s: &Session, p: &Value, key: &str, at: Point, cmd: &str) -> Result<Option<OpenEnd>> {
-    let Some(v) = p.get(key).filter(|v| !v.is_null()) else { return Ok(None) };
+    let Some(v) = p.get(key) else { return Ok(None) };
     let id = object_param(v, "id", cmd)?.ok_or_else(|| bad(cmd, format!("{key} needs id")))?;
     let at_first = match str_param(v, "end") {
         Some("start") => true,

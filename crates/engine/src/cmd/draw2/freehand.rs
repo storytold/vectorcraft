@@ -550,6 +550,18 @@ fn set_brush(d: &mut Document, id: NodeId, name: &str) {
     }
 }
 
+/// Updates selection after continuing a path, keeping its compound path selected when appropriate.
+fn select_continuation(sel: &mut Selection, id: NodeId, target: NodeId, keep_selected: bool, key: Option<(NodeId, (usize, usize))>) {
+    if keep_selected {
+        let whole = if sel.objects.contains(&id) { id } else { target };
+        sel.set([whole]);
+        sel.key_anchor = key.filter(|(id, _)| *id == whole);
+    } else {
+        sel.remove(id);
+        sel.remove(target);
+    }
+}
+
 /// The strokes of a Paintbrush click's dot (`path.freehand` with `dot: true`). A butt cap, dashes,
 /// a width profile or a brush paint nothing on a zero-length segment, and arrowheads have no
 /// direction there: each stroke gets a round cap and a plain, solid line of its weight, without
@@ -672,13 +684,8 @@ pub(crate) fn freehand_brushed(s: &mut Session, p: &Value, brush_name: Option<&s
             {
                 s.edit("Paintbrush", |d, sel| {
                     set_brush(d, target, name);
-                    if keep_selected {
-                        let key = sel.key_anchor.filter(|(key, _)| *key == id);
-                        sel.set([id]);
-                        sel.key_anchor = key;
-                    } else {
-                        sel.remove(id);
-                    }
+                    let key = sel.key_anchor.filter(|(key, _)| *key == id);
+                    select_continuation(sel, id, target, keep_selected, key);
                     Ok(())
                 })?;
             }
@@ -824,16 +831,7 @@ pub(crate) fn freehand_brushed(s: &mut Session, p: &Value, brush_name: Option<&s
             if let Some(name) = brush_name {
                 set_brush(d, target, name);
             }
-            if keep_selected {
-                // A member path of a compound path that was not selected itself is selected with it.
-                let whole = if sel.objects.contains(&id) { id } else { target };
-                sel.set([whole]);
-                sel.key_anchor = joined_key.filter(|_| whole == id);
-            } else {
-                // A selected compound path would keep its member path selected.
-                sel.remove(id);
-                sel.remove(target);
-            }
+            select_continuation(sel, id, target, keep_selected, joined_key);
             Ok(())
         };
         s.edit_with_unselected_geometry(label, continue_path, |()| (!keep_selected).then_some(id))?;

@@ -2685,17 +2685,20 @@ is not joined on to another path.
 
 Where several path ends lie at one point, `joinStart` and `joinEnd` name the ones to join: `joinStart` the end that the first
 point of the line or arc is on, and `joinEnd` the end that its last point is on. Each is
-`{id, end: "start"|"end", subpath?}`, with the last open subpath by default. With either given, only the ends named join.
-An end that is not an end of an editable open path at that point is an error, and so is either of them without
-`join: true`. The Line Segment and Arc tools send them, so they join the ends the pointer showed.
+`{id, end: "start"|"end", subpath?}`, with the last open subpath by default. Omit both keys for automatic lookup.
+If either key is present, only the named ends join. Each present key needs an object with an `id` and requires
+`join: true`. A value of `null` or a name that fails to identify an editable open path end at that point is an error.
+Naming the same end twice is also an error. If automatic lookup finds the same end twice, only the first end joins.
+The Line Segment and Arc tools send these keys so they join the ends the pointer showed.
 
 The Line Segment, Arc, Pencil and Paintbrush tools have a `join` option too (Join to Open Path Ends in their Tool
 Options, off by default, saved with the preferences). With it on, a line, an arc or a stroke that starts on an end of an
 open path continues that path, and one that ends on an end of another open path joins the two, or closes the path it
 continues when the end is that path's other one. The path does not have to be selected. The tools find the ends as the
-Pen does: within 5 screen points, and not on a locked or hidden path, on a guide, or where a clipping mask hides the end.
-The continued path keeps its look, and each drag is one undo step. Over such an end the pointer shows the Pen's
-cursors for continuing, joining and closing a path (the Pencil shows its own).
+Pen does, with a reach of 5 screen points or the reach of an anchor point, whichever is larger. The end must belong to
+an unlocked, visible path other than a guide. An end that a clipping mask hides counts only while its path is selected.
+The continued path keeps its look, and each drag is one undo step. The pointer shows the Pen's cursors for continuing,
+joining and closing a path. The Pencil shows its own cursors, and the Paintbrush shows its own cursor for closing.
 
 - With the Line Segment and Arc tools, a click on an end holds it: the line or arc follows the pointer, and the next press
   and release place its other end. Escape, another tool, and an edit, Undo or Redo made outside the tool drop the end. A

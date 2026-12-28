@@ -213,7 +213,7 @@ fn a_line_or_arc_joins_the_ends_it_names() {
         let undo = undo_len(&s);
         let params = |join: bool, end: Value| json!({"x1": 200, "y1": 100, "x2": 100, "y2": 100.5, "join": join, "joinStart": {"id": id.0, "end": "end"}, "joinEnd": end});
         for (params, want) in [
-            (params(false, Value::Null), "joinStart needs `join`"),
+            (params(false, json!({"id": id.0, "end": "start"})), "joinStart needs `join`"),
             (params(true, json!({"id": id.0, "end": "start"})), "joinEnd is not an end of an editable open path at that end"),
         ] {
             let e = s.execute(command, &params).unwrap_err().to_string();
@@ -228,6 +228,73 @@ fn a_line_or_arc_joins_the_ends_it_names() {
             ((vec![(100.0, 100.0), (150.0, 60.0), (200.0, 100.0)].into_iter().map(Point::from).collect(), true), 2),
             "{command}"
         );
+    }
+}
+
+/// A present join name must be an object with an ID, even when the point already meets a path end.
+#[test]
+fn null_join_names_are_refused() {
+    let mut s = session();
+    open_path(&mut s, "M100 100 L200 100");
+    let before = s.doc().unwrap().doc.clone();
+    let undo = undo_len(&s);
+    for command in ["shape.line", "shape.arc"] {
+        for key in ["joinStart", "joinEnd"] {
+            for join in [None, Some(false), Some(true)] {
+                let mut params = json!({"x1": 200, "y1": 100, "x2": 280, "y2": 160});
+                if let Some(join) = join {
+                    params["join"] = json!(join);
+                }
+                params[key] = Value::Null;
+                let error = s.execute(command, &params).unwrap_err().to_string();
+                assert!(error.contains(key), "{command} {params}: {error}");
+            }
+        }
+    }
+    assert_eq!(s.doc().unwrap().doc, before);
+    assert_eq!(undo_len(&s), undo);
+}
+
+/// A short shape can reach one path end twice. Automatic lookup uses it once, and naming it twice fails.
+#[test]
+fn a_line_or_arc_uses_each_path_end_once() {
+    for command in ["shape.line", "shape.arc"] {
+        let mut s = session();
+        let id = open_path(&mut s, "M100 100 L200 100");
+        let old = path(&s, id);
+        let undo = undo_len(&s);
+        let mut ends = json!({"x1": 199.99999925, "y1": 100, "x2": 200.00000075, "y2": 100, "join": true});
+        if command == "shape.arc" {
+            ends["slope"] = json!(0);
+        }
+        let name = json!({"id": id.0, "end": "end"});
+        let mut named = ends.clone();
+        named["joinStart"] = name.clone();
+        named["joinEnd"] = name;
+        let error = s.execute(command, &named).unwrap_err().to_string();
+        assert!(error.contains("must name different path ends"), "{command}: {error}");
+        assert_eq!((path(&s, id), undo_len(&s)), (old, undo), "{command}");
+        assert_eq!(s.execute(command, &ends).unwrap(), json!({"id": id.0, "joined": true}));
+        let (points, closed) = anchors(&s, id);
+        assert!(!closed && points.len() > 2, "{command}: {points:?}");
+        assert_eq!(undo_len(&s), undo + 1);
+    }
+}
+
+/// A join needs two distinct arc ends, and a named path end must match the arc after rotation.
+#[test]
+fn invalid_arc_join_geometry_leaves_the_document_and_history_unchanged() {
+    let mut s = session();
+    let id = open_path(&mut s, "M200 100 L300 160");
+    let before = s.doc().unwrap().doc.clone();
+    let undo = undo_len(&s);
+    let same = json!({"x1": 300, "y1": 160, "x2": 300, "y2": 160, "join": true});
+    let turned = json!({"x1": 240, "y1": 120, "x2": 300, "y2": 160, "rotation": 90, "join": true, "joinEnd": {"id": id.0, "end": "end"}});
+    for (params, want) in [(same, "needs an arc with two ends"), (turned, "joinEnd is not an end of an editable open path at that end")] {
+        let error = s.execute("shape.arc", &params).unwrap_err().to_string();
+        assert!(error.contains(want), "{params}: {error}");
+        assert_eq!(s.doc().unwrap().doc, before);
+        assert_eq!(undo_len(&s), undo);
     }
 }
 
@@ -310,6 +377,25 @@ fn each_tool_joins_the_two_paths_it_is_drawn_between() {
     }
 }
 
+/// With an active perspective plane, the Line Segment and Arc tools draw a new shape.
+#[test]
+fn a_line_or_arc_drawn_in_perspective_leaves_the_path_at_its_start_alone() {
+    for tool in ["lineSegment", "arc"] {
+        let mut s = session();
+        let id = open_path(&mut s, "M150 350 L250 350");
+        s.execute("perspective.grid.preset", &json!({"kind": 2})).unwrap();
+        s.execute("perspective.grid.show", &json!({"visible": true})).unwrap();
+        s.execute("perspective.plane.set", &json!({"plane": "left"})).unwrap();
+        join_tool(&mut s, tool);
+        let before = s.doc().unwrap().doc.node(id).unwrap().clone();
+        let count = object_count(&s);
+        drag(&mut s, &[(250.0, 350.0), (280.0, 380.0), (300.0, 410.0)]);
+        assert_eq!(s.doc().unwrap().doc.node(id), Some(&before), "{tool}");
+        assert!(object_count(&s) > count, "{tool}");
+        assert_eq!(s.journal.last().unwrap().0, "perspective.draw", "{tool}");
+    }
+}
+
 /// With the Line Segment tool, a click on a path's end and a click elsewhere add one segment, and more clicks
 /// on the new end carry the path on.
 #[test]
@@ -371,6 +457,30 @@ fn members_of_compound_paths_are_continued_and_joined() {
     drag(&mut s, &[(200.0, 100.0), (250.0, 130.0), (300.0, 100.0)]);
     let layer = s.doc().unwrap().doc.layers[0].children().unwrap().iter().map(|n| n.id).collect::<Vec<_>>();
     assert_eq!(layer, [c]);
+}
+
+/// Applying a brush with one point follows the same compound path selection rule as a longer stroke.
+#[test]
+fn one_point_brush_continuations_update_compound_path_selection() {
+    for (keep, member_selected) in [(true, false), (true, true), (false, false)] {
+        let mut s = session();
+        let member = id_of(&s.execute("shape.line", &json!({"x1": 100, "y1": 100, "x2": 200, "y2": 100})).unwrap());
+        let compound = id_of(&s.execute("object.compoundPath.make", &json!({})).unwrap());
+        if member_selected {
+            s.execute("select.set", &json!({"ids": [member.0]})).unwrap();
+        }
+        let before = path(&s, member);
+        s.execute(
+            "brush.freehand",
+            &json!({"brush": "Charcoal", "style": "brush", "points": [[200, 100]], "extend": {"id": member.0}, "keepSelected": keep}),
+        )
+        .unwrap();
+        let st = s.doc().unwrap();
+        let selected = keep.then_some(if member_selected { member } else { compound }).into_iter().collect::<Vec<_>>();
+        assert_eq!(st.selection.objects, selected);
+        assert_eq!(st.doc.node(compound).unwrap().appearance.stroke().unwrap().brush.as_deref(), Some("Charcoal"));
+        assert_eq!(path(&s, member), before);
+    }
 }
 
 /// `extend` and `connect` of `path.freehand` take the open subpath that `subpath` names; an index that names

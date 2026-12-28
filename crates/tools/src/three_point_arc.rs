@@ -210,10 +210,15 @@ impl ThreePointArcTool {
         self.snap.clear();
     }
 
+    /// Whether the second end can join the path at the first end.
+    fn can_join_end(&self, cx: &ToolContext, end: OpenEnd) -> bool {
+        self.open[0].filter(|first| Some(first.at) == self.start).is_none_or(|first| !clips(cx, first.of.0, end.of.0))
+    }
+
     /// The end `which` (0 the first, 1 the second) placed at `p`: the open path end under it is
     /// noted, and with `join` on the end lands on it.
     fn place(&mut self, cx: &ToolContext, which: usize, p: Point) -> Point {
-        let found = open_end(cx, p);
+        let found = open_end(cx, p).filter(|&end| !self.join || which == 0 || self.can_join_end(cx, end));
         if let Some(slot) = self.open.get_mut(which) {
             *slot = found;
         }
@@ -310,7 +315,7 @@ impl ThreePointArcTool {
         }
         let closes = self.open[0].is_some_and(|first| first.of == found.of);
         // `shape.threePointArc` joins no clipping path on to the path the arc starts on.
-        if self.open[0].is_some_and(|first| first.of.0 != found.of.0) && clips(cx, found.of.0) {
+        if !self.can_join_end(cx, found) {
             return None;
         }
         Some(if closes { Cursor::PenClose } else { Cursor::PenJoin })
@@ -434,6 +439,7 @@ impl Tool for ThreePointArcTool {
                     }
                     if let (Some(a), Some(_), Some(e)) = (self.start, self.end, self.open[1])
                         && a.distance(e.at) > reach
+                        && self.can_join_end(cx, e)
                     {
                         self.end = Some(e.at);
                     }

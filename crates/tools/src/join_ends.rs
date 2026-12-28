@@ -6,7 +6,7 @@
 
 use craft_geom::{BezPath, Point};
 use serde_json::{Value, json};
-use vectorcraft_doc::{NodeId, Selection};
+use vectorcraft_doc::{NodeId, NodeKind, Selection};
 
 use crate::direct::Masks;
 use crate::pen;
@@ -19,18 +19,25 @@ pub(crate) const OPTION: &str = "join";
 /// the path end at a point.
 const SAME: f64 = 1e-6;
 
-/// Returns whether the path or its parent compound path serves as a clipping mask.
-pub(crate) fn clips(cx: &ToolContext, id: NodeId) -> bool {
-    [Some(id), cx.doc.parent_of(id)].into_iter().flatten().filter_map(|id| cx.doc.node(id)).any(|n| n.is_clipping_path())
+/// Returns whether joining `end` to `start` would remove a clipping path or one of its members.
+pub(crate) fn clips(cx: &ToolContext, start: NodeId, end: NodeId) -> bool {
+    let clipping = |id| cx.doc.node(id).is_some_and(|n| n.is_clipping_path());
+    let compound = |id| cx.doc.parent_of(id).filter(|p| matches!(cx.doc.node(*p).map(|n| &n.kind), Some(NodeKind::Compound { .. })));
+    let holder = compound(end);
+    start != end && (clipping(end) || (holder != compound(start) && holder.is_some_and(clipping)))
 }
 
 /// An end of an open subpath: the path, the subpath, whether the end is its first anchor, and
 /// where it is.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct PathEnd {
+    /// The path that contains this end.
     pub id: NodeId,
+    /// The index of the open subpath within the path.
     pub subpath: usize,
+    /// Whether this end is the first anchor of the subpath.
     pub at_first: bool,
+    /// The position of the anchor in document coordinates.
     pub at: Point,
 }
 
@@ -48,7 +55,7 @@ impl PathEnd {
 
     /// The other end of the subpath; none for a subpath of one anchor, and for an end that a clipping
     /// mask hides.
-    pub fn opposite(&self, cx: &ToolContext) -> Option<Point> {
+    fn opposite(&self, cx: &ToolContext) -> Option<Point> {
         let anchors = &cx.doc.node(self.id)?.path_data()?.subpaths.get(self.subpath)?.anchors;
         let other = if self.at_first { anchors.last() } else { anchors.first() };
         other.filter(|_| anchors.len() > 1).map(|a| a.p).filter(|at| Masks::new(cx).show(self.id)(*at))
@@ -63,7 +70,7 @@ fn reach(cx: &ToolContext) -> f64 {
 /// The path end the Pen takes at `p`: with nothing drawn from a path yet, the one it continues;
 /// while the subpath `drawn` is drawn on, the one it joins. An end of a path that a blend draws
 /// away from where the path is stored is passed over.
-pub(crate) fn end_near(cx: &ToolContext, p: Point, drawn: Option<(NodeId, usize)>) -> Option<PathEnd> {
+fn end_near(cx: &ToolContext, p: Point, drawn: Option<(NodeId, usize)>) -> Option<PathEnd> {
     let (id, subpath, at_first) = pen::open_end_at(cx, p, reach(cx), drawn)?;
     let shown = pen::end_point(cx, (id, subpath, at_first))?;
     let anchors = &cx.doc.node(id)?.path_data()?.subpaths.get(subpath)?.anchors;
@@ -116,6 +123,12 @@ pub(crate) struct JoinEnds {
 }
 
 impl JoinEnds {
+    /// The other end of the path being continued, unless a clipping mask hides it.
+    pub fn opposite(&self, cx: &ToolContext) -> Option<Point> {
+        self.start?.opposite(cx)
+    }
+
+    /// Returns whether Join to Open Path Ends is on.
     pub fn on(&self) -> bool {
         self.on
     }

@@ -1928,8 +1928,11 @@ fn join_point_between(anchors: &mut Anchors, ai: usize, prev: Option<usize>, nex
 /// How joining paths affects the anchor where they meet.
 #[derive(Clone, Copy)]
 pub(super) enum JoinKind {
+    /// Keeps the anchor kind.
     Keep,
+    /// Makes the anchor smooth for `true` or a corner for `false` and adjusts its handles.
     Adjust(bool),
+    /// Sets the anchor kind from its handles without moving them.
     FromHandles,
 }
 
