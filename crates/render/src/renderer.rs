@@ -173,6 +173,7 @@ impl Renderer {
             made_strokes: 0,
             in_made_art: false,
             made_drawn: 0,
+            left_out_before: 0,
             made_art_omitted: false,
             queued: 0,
             queue_limit: super::made_art::QUEUE_LIMIT,
@@ -732,7 +733,7 @@ impl Renderer {
         // Nothing is drawn offscreen yet (even if an earlier frame stopped part way).
         (self.offscreen_live, self.offscreen_budget) = (0, 0);
         self.in_made_art = false;
-        self.count_made_art_again();
+        self.start_made_art();
         (self.fx_placement, self.fx_placed, self.fx_places, self.fx_place) = (None, None, None, 0);
         self.fx_stage_instance = None;
         self.repeat_levels = 0;
@@ -905,7 +906,7 @@ impl Renderer {
         }
         (self.nested, self.backdrop, self.picture) = (0, None, None);
         self.clip_paths.clear();
-        self.count_made_art_again();
+        let earlier = self.count_made_art_again();
         if opts.trim && !f.doc.artboards.is_empty() {
             let mut clip = BezPath::new();
             for ab in &f.doc.artboards {
@@ -917,6 +918,7 @@ impl Renderer {
         } else {
             self.draw_page(&mut ctx, f);
         }
+        self.raise_made_art(earlier);
         let pixels = if f.patch_rejected() {
             self.picture = None;
             None
@@ -1323,13 +1325,14 @@ impl Renderer {
             ctx.set_aliasing_threshold(opts.anti_alias.threshold());
             (r.knockout, r.nested, r.backdrop, r.picture) = (false, 0, None, None);
             r.clip_paths.clear();
-            r.count_made_art_again();
+            let earlier = r.count_made_art_again();
             let frame = Frame { ink, ..frame };
             if forced {
                 r.draw_forced_arc(&mut ctx, &frame, n);
             } else {
                 r.draw_arc(&mut ctx, &frame, n);
             }
+            r.raise_made_art(earlier);
             Vec::<u8>::finish(r, &mut ctx)
         };
         let pixels = if !display && Self::blends_in_cmyk(doc, opts) {

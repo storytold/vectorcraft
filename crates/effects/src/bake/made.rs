@@ -86,6 +86,11 @@ pub(super) fn instance_refused() -> bool {
     REFUSED.get()
 }
 
+/// Set what [`instance_refused`] gives, for a bake that starts again from an earlier state.
+pub(super) fn set_instance_refused(refused: bool) {
+    REFUSED.set(refused);
+}
+
 /// Take `count` more objects from the limit on the art of instances, when baking is in one outside
 /// Repeaters and live objects, which have their own.
 pub(super) fn take(count: impl FnOnce() -> usize) -> bool {

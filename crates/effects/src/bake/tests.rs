@@ -7715,7 +7715,13 @@ fn masks_in_the_steps_of_a_live_object_stop_at_the_limit() {
     assert_eq!(more(repeater(masked(901, false)), repeater(square(901))), cells * MASK, "a mask in each cell");
     assert_eq!(more(repeater(masked(901, true)), repeater(square(901))), 0, "a disabled mask draws nothing");
     let hidden = Node { visible: false, ..masked(901, false) };
-    assert_eq!(more(repeater(hidden), repeater(square(901))), 0, "the mask of an object that is not written");
+    let bare = Node { visible: false, ..square(901) };
+    assert_eq!(more(repeater(hidden), repeater(bare.clone())), 0, "the mask of an object that is not written");
+    for masks in [false, true] {
+        write_masks(masks);
+        let written = cells * drawn_objects(&d, &square(901));
+        assert_eq!(more(repeater(square(901)), repeater(bare.clone())), written, "an object that is not written, masks {masks}");
+    }
     let mut whole = repeater(square(901));
     whole.extras_mut().mask = masked(1, false).extras().mask.clone();
     assert_eq!(more(whole, repeater(square(901))), MASK, "the mask of the Repeater itself");
@@ -7761,6 +7767,22 @@ fn masks_in_the_steps_of_a_live_object_stop_at_the_limit() {
     let drawn = drawn_objects(&d, &whole);
     assert_eq!(baked(drawn), (whole.clone(), lost), "all of it fits");
     assert_eq!(baked(drawn - 1), (d.node(NodeId(900)).unwrap().clone(), lost + 1), "one object does not fit");
+}
+
+/// A bake that goes back to an earlier state goes back before the refusal too, so art that fits is made.
+#[test]
+fn a_bake_tried_again_in_an_instance_starts_before_the_refusal() {
+    made::set_in_instances((0, 0));
+    let before = made::LIMIT.replace(10);
+    let (tries, refused) = made::in_instance(|| {
+        let spent = Spent::now();
+        let first = made::take(|| 11);
+        spent.put_back();
+        (first, made::in_instances(), made::take(|| 10))
+    });
+    made::LIMIT.set(before);
+    made::set_in_instances((0, 0));
+    assert_eq!((tries, refused), ((false, (0, 0), true), false));
 }
 
 /// A mask that objects in the art of an instance share counts for each of them, though it is baked once:

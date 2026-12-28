@@ -2944,7 +2944,7 @@ fn bake_kept_members(d: &mut Document, n: &Node, faces: bool) -> Option<Node> {
 /// How many objects `n` has with its blends and Repeats drawn, and each path of several subpaths counted
 /// as the compound path it becomes ([`crate::reshape::compound_members`]). A step of a blend counts as
 /// the larger of the keys beside it. The art of enabled opacity masks counts wherever it is drawn, in an
-/// export that writes masks.
+/// export that writes masks. What the export leaves out ([`unwritten`]) counts nothing.
 fn drawn_objects(d: &Document, n: &Node) -> usize {
     let masks = PLACING.with(|p| p.borrow().as_ref().is_some_and(|p| p.layers.get().masks));
     let drawn = DrawnCount { d, masks, done: HashMap::new() }.of(n);
@@ -2973,13 +2973,9 @@ struct DrawnCount<'a> {
 }
 
 impl DrawnCount<'_> {
-    /// The count of `n`, without masks in what the export leaves out ([`unwritten`]).
+    /// The count of `n`: nothing for what the export leaves out ([`unwritten`]).
     fn of(&mut self, n: &Node) -> Drawn {
-        let mut drawn = self.shown(n);
-        if self.masks && unwritten(n) {
-            (drawn.in_masks, drawn.mask) = (0, 0);
-        }
-        drawn
+        if unwritten(n) { Drawn { art: 0, in_masks: 0, mask: 0 } } else { self.shown(n) }
     }
 
     /// The count of `n` as an object that the export writes, as it writes the root of a mask.
