@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::{Document, Node};
-pub use vectorcraft_script::actions::{MADE_ART, MAX_ART_MARK_BYTES, MAX_ART_MARKS, share_marks};
+pub use vectorcraft_script::actions::{MADE_ART, MAX_ART_MARK_BYTES, MAX_ART_MARKS, MAX_STEP_MARKS, share_marks};
 use vectorcraft_script::actions::{add_mark, valid_marks};
 
 use crate::cmd::fileio::can_switch_document;
@@ -86,6 +86,7 @@ type DocumentKey = (u64, u64);
 /// The next object id of an open document.
 pub(crate) type NextId = (DocumentKey, u64);
 
+/// The key of the document open in `st`, which changes when a Revert replaces the document in its tab.
 pub(crate) fn document_of(st: &DocState) -> DocumentKey {
     (st.uid, st.reverts)
 }
@@ -99,6 +100,11 @@ fn moves_history(command: &str) -> bool {
     matches!(command, "edit.undo" | "edit.redo") || command.starts_with("history.")
 }
 
+/// Whether another document can be the active one after `command`.
+fn changes_document(command: &str) -> bool {
+    can_switch_document(command) || command == "file.recovery.restore"
+}
+
 /// What a journal entry did to the art while an action records: the document active after it, the
 /// objects it made there, and for a `command.batch` those that its steps made.
 #[derive(Clone, Debug, PartialEq)]
@@ -106,6 +112,15 @@ pub(crate) struct EntryArt {
     doc: DocumentKey,
     art: NewArt,
     steps: Vec<BatchStepArt>,
+}
+
+impl EntryArt {
+    /// Roughly the heap it takes, which the journal counts with the entry.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        let ids = |art: &NewArt| (art.roots.capacity() + art.inner.capacity()) * std::mem::size_of::<u64>();
+        let steps = self.steps.iter().map(|step| step.mark.capacity() + ids(&step.art)).sum::<usize>();
+        ids(&self.art) + self.steps.capacity() * std::mem::size_of::<BatchStepArt>() + steps
+    }
 }
 
 /// The objects that a step of a `command.batch` made while an action records, and the document they
@@ -374,13 +389,16 @@ impl Origins {
 
     /// Gives the journaled step `(command, params)`, or each step of a `command.batch`, its references
     /// to the art of the steps before it in `doc`. The steps of a batch that can change the active
-    /// document get none. `art` is what the entry made.
+    /// document and those of a batch with `discard: true` get none. `art` is what the entry made.
     fn link_step(&mut self, doc: DocumentKey, (command, params): &mut (String, Value), art: Option<&EntryArt>) {
         if command != "command.batch" {
             return self.refer(doc, command, params);
         }
+        if params["discard"] == true {
+            return;
+        }
         let Some(steps) = params.get_mut("commands").and_then(Value::as_array_mut) else { return };
-        if steps.iter().any(|step| can_switch_document(step["command"].as_str().unwrap_or_default())) {
+        if steps.iter().any(|step| changes_document(step["command"].as_str().unwrap_or_default())) {
             return;
         }
         let made: HashMap<&str, &BatchStepArt> = art.into_iter().flat_map(|entry| &entry.steps).map(|made| (made.mark.as_str(), made)).collect();
@@ -412,6 +430,18 @@ impl Origins {
         if !references.is_empty() {
             params[PICKED_ART] = Value::Object(references);
         }
+    }
+}
+
+/// Drops the references of `params` whose ids were taken out of them. `recorded` is the params before.
+pub(crate) fn drop_removed_references(params: &mut Value, recorded: &Value) {
+    let Some(mut picked) = params.get(PICKED_ART).and_then(Value::as_object).cloned() else { return };
+    picked.retain(|place, _| params.pointer(place).is_some() || recorded.pointer(place).is_none());
+    let Some(fields) = params.as_object_mut() else { return };
+    if picked.is_empty() {
+        fields.remove(PICKED_ART);
+    } else {
+        fields.insert(PICKED_ART.into(), Value::Object(picked));
     }
 }
 
@@ -486,22 +516,26 @@ impl ActionArt {
         self.made.retain(|_, made| !restored.contains(&made.doc));
     }
 
-    /// Takes the marks and references out of the `params` of a step about to run in `s` and puts the
-    /// ids of this run in place of the recorded ones. An error says why the art the step names is not
-    /// there, and then the step does not run.
-    pub(crate) fn prepare(&self, s: &Session, params: &mut Value) -> Result<StepArt, String> {
+    /// Takes the marks and references out of the `params` of a step of `command` about to run in `s` and
+    /// puts the ids of this run in place of the recorded ones. An error says why the art the step names
+    /// is not there, and then the step does not run.
+    pub(crate) fn prepare(&self, s: &Session, command: &str, params: &mut Value) -> Result<StepArt, String> {
         let Some(fields) = params.as_object_mut() else { return Ok(StepArt::default()) };
         let (marks, picked) = (fields.remove(MADE_ART), fields.remove(PICKED_ART));
         if let Some(marks) = &marks
-            && valid_marks(marks).is_none()
+            && valid_marks(marks, MAX_STEP_MARKS).is_none()
         {
-            return Err(format!("`{MADE_ART}` must be a list of at most {MAX_ART_MARKS} strings of at most {MAX_ART_MARK_BYTES} bytes each"));
+            return Err(format!(
+                "`{MADE_ART}` must be a list of strings of at most {MAX_ART_MARK_BYTES} bytes, at most {MAX_ART_MARKS} for a batch and {MAX_STEP_MARKS} for a step"
+            ));
         }
         if let Some(picked) = &picked {
             let picked = picked.as_object().ok_or_else(|| format!("`{PICKED_ART}` must be an object"))?;
+            let places: HashSet<String> =
+                id_places(command, params).into_iter().chain(operand_places(command, params)).map(|(place, _)| place).collect();
             for (place, reference) in picked {
                 let id = self.id_of(s.active().map(document_of), reference)?;
-                let recorded = params.pointer_mut(place).filter(|id| id.is_u64());
+                let recorded = params.pointer_mut(place).filter(|_| places.contains(place));
                 *recorded.ok_or_else(|| format!("`{PICKED_ART}` names `{place}`, which holds no object id"))? = json!(id);
             }
         }

@@ -523,6 +523,21 @@ fn playing_inside_a_batch_is_refused_and_direct_batches_are_recorded() {
     assert!(stored["commands"][0]["params"].get("originRel").is_some(), "direct batch keeps originRel: {stored}");
 }
 
+/// A played move acts on the selection, without the ids it was recorded with or their references.
+#[test]
+fn a_batch_with_references_to_new_art_plays_back_on_the_selection() {
+    let mut s = session_with_doc();
+    let rectangle = json!({ "x": 10, "y": 10, "width": 20, "height": 20, "madeArt": ["rect"] });
+    let moved = json!({ "ids": [0], "dx": 40, "dy": 0, "pickedArt": { "/ids/0": "rect:0/1" } });
+    let steps = json!([{ "command": "shape.rectangle", "params": rectangle }, { "command": "object.move", "params": moved }]);
+    s.execute("command.batch", &json!({ "commands": steps })).unwrap();
+    let batch_id = entry_id(&mut s, "command.batch");
+    s.execute("actionStudio.play", &json!({ "id": batch_id })).unwrap();
+    let layer = s.doc().unwrap().doc.layers[0].clone();
+    let lefts: Vec<f64> = layer.children().unwrap().iter().map(|node| node.geometric_bounds().unwrap().x0).collect();
+    assert_eq!(lefts, [50.0, 50.0]);
+}
+
 #[test]
 fn committed_preview_batch_with_single_rotation_records_origin_rel() {
     let mut s = session_with_doc();

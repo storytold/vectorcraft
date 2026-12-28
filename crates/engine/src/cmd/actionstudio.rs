@@ -453,6 +453,9 @@ fn flattened_steps(s: &Session, steps: Vec<(String, Value)>) -> Vec<Value> {
                     inner.remove("origin");
                 }
             }
+            if let Some(recorded) = step.get("params") {
+                crate::action_art::drop_removed_references(&mut params, recorded);
+            }
             let mut flat = json!({ "command": command, "params": params });
             for key in STEP_FLAGS {
                 if let Some(v) = step.get(key).filter(|v| !v.is_null()) {

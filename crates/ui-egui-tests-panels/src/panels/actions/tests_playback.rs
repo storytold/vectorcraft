@@ -1203,6 +1203,24 @@ fn a_recorded_pick_of_new_art_plays_on_the_new_art_at_each_speed() {
     }
 }
 
+/// The step's dialog keeps its references, and playback goes on from it with the art made before.
+#[test]
+fn a_step_confirmed_in_its_dialog_acts_on_the_new_art() {
+    use craft::ui::patterns::form_dialogs::HostedParamDialog;
+
+    let (mut app, _) = app_that_records_a_pick_of_new_art();
+    let before = lefts(&app);
+    for step in [2, 3] {
+        app.run(STEP_DIALOGS, json!({"set": 0, "action": 0, "step": step, "dialog": true})).unwrap();
+    }
+    play(&mut app, 0, 0).unwrap();
+    for _ in 0..2 {
+        confirm_dialog::<HostedParamDialog>(&mut app).unwrap();
+    }
+    assert!(app.ui.action_playing.is_none(), "{}", app.ui.status);
+    assert_eq!(lefts(&app), [before, vec![95.0]].concat());
+}
+
 /// Steps keep their references as they move in the action and between a set and its file. A step
 /// whose art is not made, since that step is off or plays later, ends the playback with nothing
 /// changed.

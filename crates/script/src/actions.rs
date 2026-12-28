@@ -12,17 +12,21 @@ pub const KEEP_NEW_ART_PAINTS: &str = "keepNewArtPaints";
 /// steps of its own, which make its art together.
 pub const MADE_ART: &str = "madeArt";
 
-/// The most art marks one step may have.
+/// The most art marks a recorded `command.batch` shares with its steps.
 pub const MAX_ART_MARKS: usize = 64;
 
-/// The longest art mark in bytes.
+/// The most art marks a step may have as it plays: its own and those of its batch.
+pub const MAX_STEP_MARKS: usize = 2 * MAX_ART_MARKS;
+
+/// The longest art mark in bytes, without a `+` at its start.
 pub const MAX_ART_MARK_BYTES: usize = 64;
 
-/// Returns the marks when the value is a list of strings within both limits.
-pub fn valid_marks(value: &Value) -> Option<&[Value]> {
-    let marks = value.as_array()?;
-    (marks.len() <= MAX_ART_MARKS && marks.iter().all(|mark| mark.as_str().is_some_and(|mark| mark.len() <= MAX_ART_MARK_BYTES)))
-        .then_some(marks.as_slice())
+/// Returns the marks when the value is a list of at most `most` strings of at most
+/// [`MAX_ART_MARK_BYTES`] each.
+pub fn valid_marks(value: &Value, most: usize) -> Option<&[Value]> {
+    let marks = value.as_array().filter(|marks| marks.len() <= most)?;
+    let short = |mark: &str| mark.strip_prefix('+').unwrap_or(mark).len() <= MAX_ART_MARK_BYTES;
+    marks.iter().all(|mark| mark.as_str().is_some_and(short)).then_some(marks.as_slice())
 }
 
 /// Adds `mark` to the [`MADE_ART`] of the step with `params`.
@@ -37,16 +41,18 @@ pub fn add_mark(params: &mut Value, mark: String) {
     }
 }
 
-/// Shares the batch's marks with its step at index `at`. The first step alone receives invalid
-/// marks so playback can report the error.
+/// Shares the batch's marks with its step at index `at`. When the batch's marks are not
+/// valid, the first step alone gets null marks, and playback reports the error. Params that are no object stay as they are.
 pub fn share_marks(params: &Value, step: &mut Value, at: usize) {
     let Some(value) = params.get(MADE_ART) else { return };
-    let Some(marks) = valid_marks(value) else {
+    let Some(marks) = valid_marks(value, MAX_ART_MARKS) else {
         if at == 0 {
-            if !step.is_object() {
+            if step.is_null() {
                 *step = json!({});
             }
-            step[MADE_ART] = value.clone();
+            if let Some(step) = step.as_object_mut() {
+                step.insert(MADE_ART.into(), Value::Null);
+            }
         }
         return;
     };

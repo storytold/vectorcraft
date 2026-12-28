@@ -11320,7 +11320,9 @@ already walks Image Trace. Short agent entry points:
   and the step changes nothing, when the marked step did not run before it, made another number of objects or made
   them in another document, or when a Revert has replaced the document since. A history restore between playback batches
   clears the marks for that document. A history step run by the action keeps the marks. The steps of a recorded
-  `command.batch` count as steps of their own. Recording adds no references to steps inside a batch that can open,
+  `command.batch` count as steps of their own, and each plays with the marks of its batch too. A mark that begins with
+  `+` adds the objects of its step to those of the steps before it with that mark. A batch with `discard: true` refuses
+  steps with `madeArt` or `pickedArt`. Recording adds no references to steps inside a batch that can open,
   activate, or close a document. Duplicating a step gives the copy fresh marks and updates its references to art made
   within the copy. The ids that a step takes from a `sourceDocument` never get references. A step with a main id from
   before the recording plays with all its recorded ids. Steps recorded by a version without references also play with

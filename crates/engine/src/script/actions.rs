@@ -126,7 +126,7 @@ fn do_script(h: &Host, a: &[Data]) -> std::result::Result<Data, HostError> {
         let outer = h.session.borrow_mut().set_replaying(true);
         // A save step that writes no file fails, as when the panel plays the action.
         let roots = s.no_files.then(crate::file_access::AutomationRoots::none);
-        let step_art = art.prepare(&h.session.borrow(), &mut params);
+        let step_art = art.prepare(&h.session.borrow(), &s.id, &mut params);
         let r = step_art.map_err(HostError::Error).and_then(|step_art| {
             let (_, reply) = crate::file_access::confine(roots.as_ref(), || command_value(h, &s.id, &params))?;
             art.ran(&h.session.borrow(), &s.id, &step_art);

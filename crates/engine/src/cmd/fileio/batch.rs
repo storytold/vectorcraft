@@ -509,6 +509,9 @@ fn discard_batch(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad("command.batch", format!("`{id}` is not a step of a batch with `discard: true`")));
         }
         check_known(id)?;
+        if step.get("params").and_then(crate::action_art::without_references).is_some() {
+            return Err(bad("command.batch", "`madeArt` and `pickedArt` are not accepted with `discard: true`"));
+        }
         parsed.push((id, step.get("params").filter(|v| !v.is_null()).cloned().unwrap_or_else(|| json!({}))));
     }
     if p.get("artboard").is_some_and(|v| !v.is_null()) {
@@ -850,7 +853,7 @@ fn run_steps(
             Vec::new()
         };
         let step_error = |reason: &str| EngineError::Other(format!("batch step {} (`{id}`) failed: {reason}", results.len()));
-        let step_art = art.prepare(s, &mut params).map_err(|reason| step_error(&reason))?;
+        let step_art = art.prepare(s, &id, &mut params).map_err(|reason| step_error(&reason))?;
         let requested = step_note_request(s, c.get("params"), &params, &step_art);
         let (no_files, step_require_save_path) = execution_options(&c)?;
         let standalone_paints = c.get("standalonePaints").and_then(Value::as_bool) == Some(true);

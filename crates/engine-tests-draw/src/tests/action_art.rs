@@ -283,6 +283,11 @@ fn a_step_whose_art_was_not_made_reports_it_and_changes_nothing() {
     let mut misplaced = steps.clone();
     let reference = misplaced[pick].1[PICKED_ART]["/ids/0"].clone();
     misplaced[pick].1[PICKED_ART] = json!({"/ids/7": reference});
+    let mut listed = steps.clone();
+    listed[pick].1[PICKED_ART] = json!([reference]);
+    let mut sized = steps.clone();
+    let rectangle = json!({"x": 10, "y": 10, "width": 20, "height": 20, (PICKED_ART): {"/width": reference}});
+    sized.push(("shape.rectangle".into(), rectangle));
     let mut unmarked = steps.clone();
     unmarked[made].1[MADE_ART] = json!("all");
     let mut elsewhere = steps.clone();
@@ -293,7 +298,9 @@ fn a_step_whose_art_was_not_made_reports_it_and_changes_nothing() {
         ("another count", fewer, "(1, and 2 when recorded)"),
         ("malformed", malformed, "is not a reference to a step's art"),
         ("no such param", misplaced, "holds no object id"),
-        ("marks of another type", unmarked, "must be a list of at most"),
+        ("a param that is no object id", sized, "holds no object id"),
+        ("references of another type", listed, "must be an object"),
+        ("marks of another type", unmarked, "must be a list of strings"),
         ("another document", elsewhere, "in another document"),
     ] {
         let (mut play, seed) = other_document();
@@ -505,12 +512,66 @@ fn invalid_batch_marks_reach_only_the_first_step_and_stop_playback() {
                 ]
             }),
         )]);
-        assert_eq!(params["commands"][0]["params"].get(MADE_ART), Some(&marks));
+        assert_eq!(params["commands"][0]["params"].get(MADE_ART), Some(&Value::Null));
         assert!(params["commands"][1]["params"].get(MADE_ART).is_none());
         let error = s.replay("command.batch", &params).unwrap_err().to_string();
         assert!(error.contains("batch step 0") && error.contains(MADE_ART), "{error}");
         assert_eq!(objects(&s), before);
     }
+}
+
+/// A batch and its step may each have the most and the longest marks, and params that are no object
+/// stay as they are.
+#[test]
+fn the_steps_of_a_batch_play_with_its_marks_and_their_own() {
+    let marks = |name: &str| (0..MAX_ART_MARKS).map(|n| format!("{name}{n:0>width$}", width = MAX_ART_MARK_BYTES - 1)).collect::<Vec<_>>();
+    let rectangle = |x: u32| json!({"command": "shape.rectangle", "params": {"x": x, "y": 100, "width": 20, "height": 20, (MADE_ART): marks("s")}});
+    let mut s = seeded().0;
+    let before = objects(&s);
+    let steps = [("command.batch".into(), json!({(MADE_ART): marks("b"), "commands": [rectangle(100), rectangle(150)]}))];
+    s.replay("command.batch", &batch(&steps)).unwrap();
+    assert_eq!(objects(&s), before + 2);
+
+    for given in [json!({(MADE_ART): ["mark"]}), json!({(MADE_ART): "mark"})] {
+        let mut params = json!(5);
+        share_marks(&given, &mut params, 0);
+        assert_eq!(params, json!(5), "{given}");
+    }
+}
+
+#[test]
+fn a_batch_with_discard_refuses_references() {
+    let (mut s, seed) = seeded();
+    for params in [json!({"ids": [seed.0], (PICKED_ART): {"/ids/0": "mark:0/1"}}), json!({"ids": [seed.0], (MADE_ART): ["mark"]})] {
+        let discarded = json!({"discard": true, "commands": [{"command": "object.move", "params": params}]});
+        let error = s.execute("command.batch", &discarded).unwrap_err().to_string();
+        assert!(error.contains(PICKED_ART) && error.contains("discard"), "{error}");
+    }
+}
+
+/// A batch over files finds the art its steps make in each file.
+#[test]
+fn a_batch_over_files_moves_the_new_art_of_each_file() {
+    let (mut s, _) = seeded();
+    let steps = recorded(&mut s, draw_pick_and_move);
+    let dir = vectorcraft_testkit::TempDir::new("action-art-files");
+    for (name, mut document) in [("a", seeded().0), ("b", other_document().0)] {
+        document.execute("document.save", &json!({"path": dir.join(format!("{name}.vectorcraft")).to_string_lossy()})).unwrap();
+    }
+    let mut params = batch(&steps);
+    params["folder"] = json!(dir.to_string_lossy());
+    let mut play = Session::new();
+    let result = play.execute("action.batch", &params).unwrap();
+    assert_eq!((&result["count"], &result["failed"]), (&json!(2), &json!(0)), "{result}");
+    let mut moved = Vec::new();
+    for index in 0..play.documents().len() {
+        play.execute("document.activate", &json!({"index": index})).unwrap();
+        let new = newest(&play);
+        moved.push(new);
+        assert_eq!((bounds(&play, new).x0, selected(&play)), (140.0, vec![new]), "file {index}");
+    }
+    assert_eq!(moved.len(), 2);
+    assert_ne!(moved[0], moved[1], "the ids differ between the files");
 }
 
 #[test]

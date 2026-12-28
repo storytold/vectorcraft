@@ -144,9 +144,13 @@ impl Journal {
     pub(crate) fn art(&self, i: usize) -> Option<&EntryArt> {
         self.art.get(i.checked_sub(self.dropped)?)?.as_ref()
     }
-    /// Notes what entry number `i` made, if kept.
+    /// Notes what entry number `i` made, if kept, and counts it in the entry's size.
     pub(crate) fn set_art(&mut self, i: usize, art: EntryArt) {
-        if let Some(slot) = i.checked_sub(self.dropped).and_then(|k| self.art.get_mut(k)) {
+        let Some(k) = i.checked_sub(self.dropped) else { return };
+        if let (Some(slot), Some(size)) = (self.art.get_mut(k), self.sizes.get_mut(k)) {
+            let (old, new) = (slot.as_ref().map_or(0, EntryArt::heap_bytes), art.heap_bytes());
+            *size = *size - old + new;
+            self.bytes = self.bytes - old + new;
             *slot = Some(art);
         }
     }
@@ -248,8 +252,8 @@ impl Journal {
     pub(crate) fn append_run(&mut self, run: Self) {
         for (entry, art) in run.entries.into_iter().zip(run.art) {
             self.push(entry);
-            if let Some(slot) = self.art.last_mut() {
-                *slot = art;
+            if let Some(art) = art {
+                self.set_art(self.len() - 1, art);
             }
         }
     }
@@ -330,6 +334,18 @@ mod tests {
     use serde_json::json;
 
     include!("tests/support/journal/tests.rs");
+
+    #[test]
+    fn the_art_an_entry_made_counts_in_its_size() {
+        let mut s = crate::Session::new();
+        s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+        s.journal.hold(Some(s.journal.len()));
+        s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+        let art = s.journal.art.last().unwrap().as_ref().unwrap().heap_bytes();
+        assert!(art > 0);
+        assert_eq!(s.journal.sizes.last().copied(), s.journal.last().map(|entry| entry_bytes(entry) + art));
+        assert_eq!(s.journal.bytes, s.journal.sizes.iter().sum::<usize>());
+    }
 
     #[test]
     fn removed_entries_leave_no_gap_in_the_numbers() {
