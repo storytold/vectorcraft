@@ -433,7 +433,9 @@ fn kshow_off_the_baseline_uses_each_letters_paint_and_matrix() {
         assert_eq!(actual.first_style().fill, expected.first_style().fill);
         let a = actual.xf.as_coeffs();
         let b = expected.xf.as_coeffs();
-        assert!(a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-6), "{a:?} vs {b:?}");
+        for (n, (x, y)) in a.into_iter().zip(b).enumerate() {
+            assert!((x - y).abs() < 1e-6, "{n}: {a:?} vs {b:?}");
+        }
     }
 }
 
