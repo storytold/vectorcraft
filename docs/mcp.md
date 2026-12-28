@@ -24638,7 +24638,21 @@ path are overset. Text that has
 several lines or a frame, is slanted or mirrored, or lies past the ends of its path opens straight, with a warning, and so does
 text whose paths together pass 262,144 subpaths and segments, a path counted for each text on it.
 
-Text of versions before 7, blends, drop shadows, extrusions, other objects the reader doesn't read yet, conical or square fountain fills, hue sweeps, radial fountain fills whose axes are not square, fountain fills before version 13 or on text or bitmaps, vector pattern and PostScript fills, pattern, bitmap and texture fills of text or
+A blend of version 9 and later opens as a live blend, as `object.blend.make` makes, with its step count. The objects
+it runs between are its key objects and stay editable, and the steps pair their outlines from the points where the
+drawing starts them. Hidden steps between hidden objects open as one hidden blend, and locked steps between locked
+objects lock the blend. A blend along a path follows a copy of that path, between the points nearest the centers of its
+objects. An object whose center is more than 0.5 points off the path bends the copy to that center, with a warning. From
+version 23 the accelerations become the easing and the color shift whose middle step lies nearest the drawing's. The turns of the
+steps and their colors around the hue circle are not kept. A warning names these changes, and an object acceleration
+always eases the sizes with the places. When the blends between three or more objects have different step counts, paths,
+accelerations or flags, each run of equal ones opens as a blend of its own, with a warning; of the object two blends share, the
+upper one has a hidden copy. The steps are left out, with a warning, when they are hidden and one of their objects is not, when one
+of their objects is left out, when the copies pass the import limits, or when the blend is nested deeper than the 32
+levels a document holds; the objects stay in their place. A chain that asks for more than the 100,000 steps a live
+blend draws keeps its step count and draws fewer, with a warning.
+
+Text of versions before 7, blends of versions before 9, drop shadows, extrusions, other objects the reader doesn't read yet, conical or square fountain fills, hue sweeps, radial fountain fills whose axes are not square, fountain fills before version 13 or on text or bitmaps, vector pattern and PostScript fills, pattern, bitmap and texture fills of text or
 without a picture the reader reads, and outline arrowheads are left out. Tiles that the drawing shifts, mirrors or
 changes with their object open as plain tiles, and lenses, graded transparency of other kinds or versions or on text or bitmaps or a clipping container, other transparency and merge modes without a VectorCraft
 blend mode are not applied. The `warnings` of `document.open` name each of these kinds the drawing had, and say when

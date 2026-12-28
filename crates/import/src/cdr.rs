@@ -1,8 +1,8 @@
 //! `.cdr` drawings of versions 1 to 27 (`.cdr`, and `.cdt` templates): the pages, layers,
 //! guidelines, groups, curves, rectangles, ellipses, arcs and polygons with uniform and fountain
 //! fills, two-color pattern, bitmap and texture fills and outlines, bitmaps, artistic text as point
-//! type or type on a path and paragraph text as area type, their hidden and locked states, fill rules and
-//! uniform transparency that `craft-cdr` reads, mapped to editable VectorCraft art. Pages become
+//! type or type on a path and paragraph text as area type, blends, their hidden and locked states, fill
+//! rules and uniform transparency that `craft-cdr` reads, mapped to editable VectorCraft art. Pages become
 //! artboards side by side; layers of the same name on different pages become one layer where the
 //! pages stack them in the same order. What the reader leaves out is listed in the warnings, one
 //! line for each kind ([`note`]). `.cmx` exchange
@@ -18,8 +18,10 @@ use vectorcraft_doc::{Artboard, ColorMode, Document, Guide, LayerColor, Node, No
 
 use super::load::err;
 use crate::Result;
+use crate::blend_depth::{UNBLENDED, unblend_deep};
 
 mod bitmaps;
+mod blends;
 mod fountain;
 mod shapes;
 mod text;
@@ -27,10 +29,16 @@ mod tiles;
 pub use text::line_height;
 
 const UNSUPPORTED_OBJECTS: &str = concat!(
-    "CDR blends, drop shadows, extrusions, text of versions before 7 and other objects VectorCraft doesn't read yet were left ",
-    "out, or text formatting it doesn't read yet (some places of text on a path, shifted or turned characters, character and ",
-    "word spacing, indents, decorations and multibyte characters) was not kept"
+    "CDR drop shadows, extrusions, blends of versions before 9, text of versions before 7 and other objects VectorCraft ",
+    "doesn't read yet were left out, or blend settings (how the steps spread along a path) or text formatting it doesn't read ",
+    "yet (some places of text on a path, shifted or turned characters, character and word spacing, indents, decorations and ",
+    "multibyte characters) was not kept"
 );
+const BLENDS_APPROXIMATED: &str =
+    "CDR blends opened without the turns, hue sweeps and paths a live blend can't follow, and their uneven steps were approximated";
+const BLENDS_SPLIT: &str =
+    "CDR blends with different settings between their objects opened as separate blends, with a hidden copy of the object they share";
+const BLEND_STEPS_LOST: &str = "steps of some CDR blends were left out: they are hidden while the objects show, an object was left out or is past the import limits, or a live blend can't draw as many";
 const UNSUPPORTED_FILLS: &str = concat!(
     "CDR conical or square fountain fills, hue sweeps, radial fountain fills whose axes are not square, fountain fills before ",
     "version 13 or on text or bitmaps, vector pattern and PostScript fills were left out, and so were two-color pattern, ",
@@ -130,15 +138,15 @@ pub fn is_cdr(bytes: &[u8]) -> bool {
 
 /// The drawing of a `.cdr` or `.cdt` file, with its warnings.
 pub fn import(bytes: &[u8]) -> Result<(Document, Vec<String>)> {
-    let d = craft_cdr::read(bytes, Limits::default()).map_err(|e| match e {
+    let read = craft_cdr::read_with_blends(bytes, Limits::default()).map_err(|e| match e {
         craft_cdr::Error::Version(v) => {
             let version = v / 100;
             err(format!("CDR {version} drawings can't be opened: VectorCraft reads versions 1 to 27"))
         }
         why => err(format!("this CDR drawing can't be read ({why})")),
     })?;
-    let (doc, mut warnings, frames_emptied) = build(&d, note, PAGES_CUT, BITMAPS_CUT);
-    if d.left_out.emptied_clips > 0 || frames_emptied {
+    let (doc, mut warnings, frames_emptied) = build(&read.drawing, &read.blends, note, PAGES_CUT, BITMAPS_CUT);
+    if read.drawing.left_out.emptied_clips > 0 || frames_emptied {
         warnings.push(EMPTY_FRAMES.to_string());
     }
     Ok((doc, warnings))
@@ -153,14 +161,21 @@ pub fn is_cmx(bytes: &[u8]) -> bool {
 /// and outlines, mapped as a `.cdr` drawing's are.
 pub fn import_cmx(bytes: &[u8]) -> Result<(Document, Vec<String>)> {
     let d = craft_cdr::read_cmx(bytes, Limits::default()).map_err(|why| err(format!("this CMX file can't be read ({why})")))?;
-    let (doc, warnings, _) = build(&d, cmx_note, CMX_PAGES_CUT, CMX_BITMAPS_CUT);
+    let (doc, warnings, _) = build(&d, &[], cmx_note, CMX_PAGES_CUT, CMX_BITMAPS_CUT);
     Ok((doc, warnings))
 }
 
-/// The document of `d`, one warning for each kind of content left out or changed, and whether a
-/// container was left clipping nothing because the mapping left out its contents.
-fn build(d: &cd::Drawing, note: fn(Warning) -> &'static str, pages_cut: &str, bitmaps_cut: &str) -> (Document, Vec<String>, bool) {
+/// The document of `d` with its `blends`, one warning for each kind of content left out or changed,
+/// and whether a container was left clipping nothing because the mapping left out its contents.
+fn build(
+    d: &cd::Drawing,
+    blends: &[cd::BlendChain],
+    note: fn(Warning) -> &'static str,
+    pages_cut: &str,
+    bitmaps_cut: &str,
+) -> (Document, Vec<String>, bool) {
     let mut b = shapes::Builder::new();
+    b.blends = blends::chains(d, blends);
     let mut doc = b.document(d);
     let mut warnings: Vec<String> = Vec::new();
     for w in d.warnings.iter().chain(&b.notes) {
@@ -192,8 +207,23 @@ fn build(d: &cd::Drawing, note: fn(Warning) -> &'static str, pages_cut: &str, bi
     if b.fountain_approximated {
         warnings.push(FOUNTAIN_APPROXIMATED.to_string());
     }
+    warnings.extend(blend_warnings(&b, &mut doc));
     doc.limit_depth_noting(&mut warnings);
     (doc, warnings, b.frames_emptied)
+}
+
+/// The warnings for the blends that `b` changed, and for those nested too deep for `doc`, which it
+/// takes apart.
+fn blend_warnings(b: &shapes::Builder, doc: &mut Document) -> Vec<String> {
+    [
+        (b.blends_approximated, BLENDS_APPROXIMATED),
+        (b.blends_split, BLENDS_SPLIT),
+        (b.blend_steps_lost, BLEND_STEPS_LOST),
+        (unblend_deep(&mut doc.layers, 1), UNBLENDED),
+    ]
+    .into_iter()
+    .filter_map(|(shown, warning)| shown.then(|| warning.to_string()))
+    .collect()
 }
 
 /// Where each page lies in the document: its artboard, and the map from its own space (points

@@ -376,7 +376,7 @@ fn contours_open_as_groups_and_blends_are_named_in_the_warnings() {
     assert_eq!(widths, [20.0, 30.0]);
     let (doc, warnings) = open(synth::linked_group(v, 7, None, None, vec![]));
     assert_eq!(paths(&doc).len(), 1);
-    assert!(warnings.iter().any(|w| w.contains("CDR blends, drop shadows")), "{warnings:?}");
+    assert!(warnings.iter().any(|w| w.contains("CDR drop shadows, extrusions")), "{warnings:?}");
 }
 
 /// A container whose clipped group holds only objects the reader leaves out (text here), or
@@ -400,7 +400,7 @@ fn containers_whose_contents_were_left_out_are_named_in_the_warnings() {
     let p = paths(&doc);
     let [frame] = p.as_slice() else { panic!("{p:?}") };
     assert!(matches!(frame.kind, NodeKind::Path { clipping: false, .. }), "{:?}", frame.kind);
-    assert!(warnings.iter().any(|w| w.contains("CDR blends, drop shadows")), "{warnings:?}");
+    assert!(warnings.iter().any(|w| w.contains("CDR drop shadows, extrusions")), "{warnings:?}");
     assert!(warnings.iter().any(|w| w.contains(frames)), "{warnings:?}");
     // The inner container names the group already being read, so it is left out at the limit.
     let (_, warnings) = open(vec![rect(10.0, vec![synth::container(5)])]);
@@ -421,7 +421,7 @@ fn a_container_that_keeps_its_contents_is_not_named_empty_for_other_losses() {
     };
     let unread = || synth::object(v, 4, &[(30, v.rect(10.0, 10.0, 0.0))], None);
     let nested = (0..300).fold(rect(5.0, vec![]), |inner, _| list(b"grp ", vec![inner]));
-    let unread_line = "CDR blends, drop shadows";
+    let unread_line = "CDR drop shadows, extrusions";
     let cases = [
         ("unread beside", vec![], vec![unread()], unread_line),
         ("unread inside", vec![unread()], vec![], unread_line),

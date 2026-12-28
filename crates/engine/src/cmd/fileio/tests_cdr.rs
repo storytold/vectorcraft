@@ -21,7 +21,7 @@ fn versions_3_and_4_open_and_place_as_editable_art() {
             let r = open_bytes(&mut s, name, &bytes, None).unwrap();
             assert_eq!(r["format"], "cdr", "{version} {name}");
             let w: Vec<&str> = r["warnings"].as_array().unwrap().iter().filter_map(|w| w.as_str()).collect();
-            assert!(w.iter().any(|w| w.contains("CDR blends, drop shadows")) && !w.iter().any(|w| w.contains("damaged")), "{version}: {w:?}");
+            assert!(w.iter().any(|w| w.contains("CDR drop shadows, extrusions")) && !w.iter().any(|w| w.contains("damaged")), "{version}: {w:?}");
             // The object left out lies in no PowerClip frame.
             assert!(!w.iter().any(|w| w.contains("PowerClip")), "{version}: {w:?}");
         }
