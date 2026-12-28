@@ -1724,18 +1724,19 @@ pub(crate) fn format_in_parts(name: &str, file: &reader::OpenFile) -> Result<Opt
 }
 
 /// The format of the file `name` for one whose first bytes don't tell it, when its reader takes parts of
-/// it: a `.cdr` drawing ([`cdr_past_head`]) or an HP-GL plot ([`plot_past_head`]). `None` for any other
-/// file and for one that can't be read here, which a read of the whole file reports. An error for a file
-/// that changed, or whose read was canceled.
+/// it: a `.cdr` drawing ([`cdr_past_head`]) or an HP-GL plot ([`plot_past_head`]). Returns an error for
+/// cancellation, a changed file, or a plot check that runs out of memory. Returns `None` for other
+/// formats and defers other read errors to the whole-file read.
 pub(super) fn past_head(name: &str, file: &reader::OpenFile) -> Result<Option<&'static Format>> {
     let found = match cdr_past_head(name, file) {
         Ok(None) => plot_past_head(name, file),
+        Err(SourceError::Memory) => return Ok(None),
         found => found,
     };
     match found {
         Ok(format) => Ok(format.filter(|format| format.reader.takes_parts())),
-        Err(SourceError::Memory | SourceError::Disk | SourceError::Io(_)) => Ok(None),
-        Err(e @ (SourceError::Cancelled | SourceError::Changed)) => Err(e.into()),
+        Err(SourceError::Disk | SourceError::Io(_)) => Ok(None),
+        Err(e @ (SourceError::Memory | SourceError::Cancelled | SourceError::Changed)) => Err(e.into()),
     }
 }
 

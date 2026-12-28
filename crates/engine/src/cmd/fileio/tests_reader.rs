@@ -1083,7 +1083,7 @@ fn a_plot_that_starts_at_the_end_of_the_first_bytes_is_told_by_the_bytes_after_t
 }
 
 /// A plot whose format check is canceled, or whose file is cut short by then, is not taken for another file.
-/// A file whose first bytes show another format isn't checked, whatever its name says.
+/// The plot check skips files with headers or extensions that identify other formats.
 #[test]
 fn a_plot_that_changes_or_is_canceled_during_its_format_check_is_an_error() {
     let dir = TempDir::new("reader-prolog-changed");
@@ -1095,8 +1095,17 @@ fn a_plot_that_changes_or_is_canceled_during_its_format_check_is_an_error() {
     let opens = scope(&token, None, || file_opens_in_parts(&pdf.to_string_lossy(), &file, &Value::Null));
     assert!(matches!(opens, Ok(false)), "{opens:?}");
 
+    let plot = plot_prolog(HEAD) + "IN;SP1;PD1016,0;";
+    for (name, in_parts) in [("part.txt", true), ("part.pmd", false)] {
+        let path = dir.join(name);
+        std::fs::write(&path, &plot).unwrap();
+        let file = OpenFile::open(&path).unwrap();
+        let opens = scope(&token, None, || file_opens_in_parts(name, &file, &Value::Null));
+        assert_eq!(opens.unwrap(), in_parts, "{name}");
+    }
+
     let path = dir.join("part.prn");
-    std::fs::write(&path, plot_prolog(HEAD) + "IN;SP1;PD1016,0;").unwrap();
+    std::fs::write(&path, plot).unwrap();
     let name = path.to_string_lossy();
     let file = OpenFile::open(&path).unwrap();
     let opens = scope(&token, None, || file_opens_in_parts(&name, &file, &Value::Null));
@@ -1104,6 +1113,19 @@ fn a_plot_that_changes_or_is_canceled_during_its_format_check_is_an_error() {
     std::fs::File::options().write(true).open(&path).unwrap().set_len(HEAD as u64).unwrap();
     let error = file_opens_in_parts(&name, &file, &Value::Null).unwrap_err();
     assert_eq!(error.to_string(), SourceError::Changed.to_string());
+}
+
+#[test]
+fn a_plot_check_reports_cancellation_from_its_last_read() {
+    let dir = TempDir::new("reader-prolog-last-read");
+    let path = dir.join("part.prn");
+    std::fs::write(&path, plot_prolog(HEAD) + "IN;SP1;PD1016,0;").unwrap();
+    let file = OpenFile::open(&path).unwrap();
+    let token = CancelToken::new();
+    let raised = token.clone();
+    // The plot fits in one read of the check.
+    let check = scope(&token, Some(at_first_read(move || raised.cancel())), || vectorcraft_cad::hpgl::file_is_hpgl(Source::File(&file), false));
+    assert!(matches!(check, Err(SourceError::Cancelled)), "{check:?}");
 }
 
 #[test]

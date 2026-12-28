@@ -230,8 +230,8 @@ pub(super) fn input_to_open(path: &str, p: &serde_json::Value, whole: impl FnOnc
 /// [`opens_in_parts`] for `file`, which also finds a file that only bytes past the first ones tell: a
 /// zipped `.cdr` drawing by the directory at its end, and an HP-GL plot by the instructions after a long
 /// prolog. `false` for such a file when its first bytes and its name alone would pick an importer
-/// plug-in, which is asked first ([`imports_in_parts`]). The error of a file that changed, or whose read
-/// was canceled.
+/// plug-in, which is asked first ([`imports_in_parts`]). Returns an error for cancellation, a changed
+/// file, or a plot check that runs out of memory.
 pub fn file_opens_in_parts(name: &str, file: &OpenFile, p: &serde_json::Value) -> Result<bool> {
     if opens_in_parts(name, file.head(), p) {
         return Ok(true);
