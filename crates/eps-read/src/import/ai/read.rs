@@ -1481,6 +1481,8 @@ struct Reader<'a> {
     crops_are_artboards: bool,
     /// The header has [`crate::ai_editing::PATTERN_RASTER_CANVAS`].
     pattern_raster_canvas: bool,
+    /// The header has [`crate::ai_editing::SCRIBBLE_ANGLES`].
+    scribble_angles_marked: bool,
     /// [`Structure::template_layers_flagged`].
     template_layers_flagged: bool,
     /// This reader reads a pattern's definition whose images are written about the canvas point of
@@ -1619,11 +1621,14 @@ impl<'a> Reader<'a> {
         r.global_names = names;
         r.names = colors;
         r.styles_ppi = ppi.unwrap_or(super::style::DEFAULT_PPI);
-        let mut header = Self::header_of(data, encoding);
-        if let Some(section) = styles {
-            r.styles = super::style::art_styles_in(section, &mut r.names, r.styles_ppi, header.symbols_own_size);
+        let header = (styles.is_some() || r.names.cmyk).then(|| Self::header_of(data, encoding));
+        if let (Some(section), Some(header)) = (styles, &header) {
+            let writer = super::style::StyleWriter { own: header.symbols_own_size, clockwise_scribbles: header.clockwise_scribbles() };
+            r.styles = super::style::art_styles_in(section, &mut r.names, r.styles_ppi, writer);
         }
-        if r.names.cmyk {
+        if r.names.cmyk
+            && let Some(mut header) = header
+        {
             let of_type: Vec<_> =
                 r.type_colors().into_iter().filter_map(|(_, (_, named))| named.as_ref()).map(|n| (n.name.clone(), n.color)).collect();
             r.names.add_inks(of_type.into_iter());
@@ -1634,6 +1639,12 @@ impl<'a> Reader<'a> {
             r.names.add_inks(inks.into_iter());
         }
         r
+    }
+
+    /// Do the data's Scribbles have their angles clockwise: did VectorCraft write it without
+    /// [`crate::ai_editing::SCRIBBLE_ANGLES`]? Known once the header is read.
+    fn clockwise_scribbles(&self) -> bool {
+        self.symbols_own_size && !self.scribble_angles_marked
     }
 
     fn new(data: &'a [u8]) -> Self {
@@ -1870,6 +1881,7 @@ impl<'a> Reader<'a> {
             says_hidden: true,
             crops_are_artboards: false,
             pattern_raster_canvas: false,
+            scribble_angles_marked: false,
             template_layers_flagged: false,
             tile_images_about_canvas: false,
             ruler_units: None,
