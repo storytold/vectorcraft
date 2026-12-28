@@ -2591,8 +2591,8 @@ fn a_negative_line_length_turns_the_angle() {
     panel.app().run("tool.setOption", json!({"values": {"length": 80, "angle": 30}})).unwrap();
     type_over(&mut panel, "Length", "-80");
     commit_tool_draft(&mut panel.app());
-    panel.frame();
     assert!(panel.app().ui.properties_panel.rows_saved_on_press.is_some());
+    panel.frame();
     assert!(panel.focused_role("Length", Role::SPIN_BUTTON));
     panel.key(Key::Enter, Modifiers::NONE);
     assert_eq!(tool_option(&panel, "lineSegment", "length").as_f64(), Some(80.0));
