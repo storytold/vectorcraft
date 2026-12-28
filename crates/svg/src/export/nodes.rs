@@ -1583,13 +1583,7 @@ impl Writer<'_> {
                                 p.extend(opacity);
                                 p.extend(blend);
                                 self.xf = slice_xf;
-                                // Slices of a ramp in display colors ([`shown_ramp`]) mix them, as mask
-                                // art does. The others mix their colors in inks.
-                                let on_screen =
-                                    in_mask || matches!(original.paint(), Paint::Gradient(g) if mixes_spot_inks(self.doc, &g.gradient, false));
-                                self.canvas_space.in_mask = on_screen;
-                                self.sliced(&ws, &p, &side);
-                                self.canvas_space.in_mask = in_mask;
+                                self.sliced(&ws, &p, &side, original.paint());
                             }
                         }
                         (WrittenShape::Fill(outlines), _) => {
@@ -1630,8 +1624,9 @@ impl Writer<'_> {
     }
 
     /// A stroke whose gradient runs along or across it ([`stroke::written_slices`]): a group (with
-    /// `props` and the `side` attribute) of its slices, clipped to its outlines.
-    fn sliced(&mut self, ws: &stroke::WrittenSlices, props: &Props, side: &str) {
+    /// `props` and the `side` attribute) of its slices, clipped to its outlines. `own` is the
+    /// stroke's paint.
+    fn sliced(&mut self, ws: &stroke::WrittenSlices, props: &Props, side: &str, own: &Paint) {
         self.warn("gradients along or across strokes are written as slices of linear gradients");
         let cid = self.clip_path_id();
         let clip = self.path_d(&PathData::from_bezpath(&ws.clip), self.xf);
@@ -1643,12 +1638,17 @@ impl Writer<'_> {
         self.depth += 1;
         self.line(&format!("<g clip-path=\"url(#{cid})\">"));
         self.depth += 1;
+        // Slices of a ramp in display colors ([`shown_ramp`]) mix them, as mask art does. The others mix
+        // their colors in inks.
+        let in_mask = self.canvas_space.in_mask;
+        self.canvas_space.in_mask |= matches!(own, Paint::Gradient(g) if mixes_spot_inks(self.doc, &g.gradient, false));
         for (shape, paint) in &ws.slices {
             let fill = self.paint(paint, None);
             let fill = self.attrs(&vec![("fill", fill)]);
             let d = self.path_d(&PathData::from_bezpath(shape), self.xf);
             self.line(&format!("<path d=\"{d}\"{fill}/>"));
         }
+        self.canvas_space.in_mask = in_mask;
         self.depth -= 1;
         self.line("</g>");
         self.depth -= 1;
