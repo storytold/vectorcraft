@@ -1206,6 +1206,115 @@ fn an_exported_svg_drop_shadow_is_svg_1_1_and_draws_as_the_canvas_does() {
 }
 
 #[test]
+fn a_group_filter_paints_at_full_opacity_over_its_translucent_child() {
+    let source = svg(r##"<defs><filter id="f"><feFlood flood-color="#0040ff"/></filter></defs>
+        <g filter="url(#f)"><rect x="40" y="20" width="60" height="50" opacity="0.5"/></g>"##);
+    let (doc, warnings) = import_with_report(&source).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let actual = render_artboard(&doc).over_white(65, 45);
+    let expected = resvg_render(&source, 200, 120).over_white(65, 45);
+    let [red, green, blue] = actual;
+    let [expected_red, expected_green, expected_blue] = expected;
+    assert!(red.abs_diff(expected_red) < 8, "red: {actual:?} != {expected:?}");
+    assert!(green.abs_diff(expected_green) < 8, "green: {actual:?} != {expected:?}");
+    assert!(blue.abs_diff(expected_blue) < 8, "blue: {actual:?} != {expected:?}");
+}
+
+#[test]
+fn an_outer_filter_region_clips_effects_inside_its_translucent_child() {
+    let body = r##"<defs>
+        <filter id="inner" filterUnits="userSpaceOnUse" x="-100" y="-100" width="400" height="320">
+          <feDropShadow dx="50" dy="0" stdDeviation="2" flood-color="blue"/>
+        </filter>
+        <filter id="outer" filterUnits="userSpaceOnUse" OUTER_REGION>
+          <feGaussianBlur stdDeviation="1"/>
+        </filter>
+        </defs>
+        <g filter="url(#outer)"><g id="Faded" opacity="0.5">
+          <rect x="40" y="40" width="20" height="20" filter="url(#inner)"/>
+        </g></g>"##;
+    let (doc, warnings) = open(&body.replace("OUTER_REGION", r#"x="10" y="0" width="90" height="120""#));
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let image = render_artboard(&doc);
+    let [r, g, b] = image.over_white(95, 50);
+    assert!(r < 220 && g < 220 && b > 240, "shadow inside the region: {r}, {g}, {b}");
+    assert_eq!(image.over_white(105, 50), [255, 255, 255], "shadow outside the region");
+
+    // The region has room for the rightward shadow, with less room to the left.
+    let (doc, warnings) = open(&body.replace("OUTER_REGION", r#"x="20" y="0" width="110" height="120""#));
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let id = art(&doc)[0].id;
+    assert_eq!(
+        doc.bounds_of(&[id], false),
+        Some(Rect::new(40.0, 40.0, 60.0, 60.0)),
+        "a region that contains the paint leaves tight selection bounds"
+    );
+}
+
+#[test]
+fn an_opacity_mask_region_clips_a_retained_childs_shadow() {
+    // The filters' own regions have room for all they paint, so only the mask's region cuts.
+    let (doc, warnings) = open(
+        r##"<defs>
+        <filter id="inner" filterUnits="userSpaceOnUse" x="-100" y="-100" width="400" height="320">
+          <feDropShadow dx="50" dy="0" stdDeviation="2"/>
+        </filter>
+        <filter id="outer" filterUnits="userSpaceOnUse" x="-100" y="-100" width="400" height="320">
+          <feGaussianBlur stdDeviation="1"/>
+        </filter>
+        <mask id="m" mask-type="alpha" maskUnits="userSpaceOnUse" x="0" y="0" width="100" height="120">
+          <rect x="5" y="5" width="10" height="10"/>
+          <g filter="url(#outer)"><g id="Faded" opacity="0.5">
+            <rect x="40" y="40" width="20" height="20" filter="url(#inner)"/>
+          </g></g>
+        </mask></defs>
+        <rect width="200" height="120" mask="url(#m)"/>"##,
+    );
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let image = render_artboard(&doc);
+    assert!(image.over_white(95, 50)[0] < 230, "the shadow shows inside the mask region");
+    assert_eq!(image.over_white(105, 50), [255, 255, 255], "the mask region cuts the shadow");
+}
+
+/// Only the alpha of an alpha mask's art counts (<https://www.w3.org/TR/css-masking-1/#the-mask-type>),
+/// so its black shadows and glows show the masked object as white ones would, whatever their blend mode.
+#[test]
+fn shadows_and_glows_in_an_alpha_mask_count_by_their_alpha() {
+    let shadow = r#"<feDropShadow dx="50" dy="0" stdDeviation="2"/>"#;
+    // The object's own colors with all of them taken away.
+    let darkness = r#"<feGaussianBlur in="SourceGraphic" stdDeviation="2"/><feOffset dx="50"/><feComponentTransfer result="p"><feFuncR type="linear" slope="0"/><feFuncG type="linear" slope="0"/><feFuncB type="linear" slope="0"/></feComponentTransfer><feMerge><feMergeNode in="p"/><feMergeNode in="SourceGraphic"/></feMerge>"#;
+    let outer = r#"<feGaussianBlur in="SourceAlpha" stdDeviation="4" result="b"/><feFlood flood-color="black"/><feComposite in2="b" operator="in" result="p"/><feMerge><feMergeNode in="p"/><feMergeNode in="SourceGraphic"/></feMerge>"#;
+    let inner = r#"<feGaussianBlur in="SourceAlpha" stdDeviation="2" result="b"/><feFlood flood-color="black"/><feComposite in2="b" operator="in"/><feComposite in2="SourceAlpha" operator="in" result="p"/><feMerge><feMergeNode in="SourceGraphic"/><feMergeNode in="p"/></feMerge>"#;
+    // The shadow lies at x 90 to 110, its left half over a rectangle of the mask.
+    for (id, blend, filter, points) in [
+        ("stylize.dropShadow", "normal", shadow, [(95, 50), (105, 50)]),
+        ("stylize.dropShadow", "difference", shadow, [(95, 50), (105, 50)]),
+        ("stylize.dropShadow", "normal", darkness, [(95, 50), (105, 50)]),
+        ("stylize.outerGlow", "normal", outer, [(38, 50), (62, 50)]),
+        ("stylize.innerGlow", "normal", inner, [(50, 50), (55, 50)]),
+    ] {
+        let body = format!(
+            r##"<defs><filter id="f" data-vc-blend="{blend}" filterUnits="userSpaceOnUse" x="-100" y="-100" width="400" height="320" color-interpolation-filters="sRGB">{filter}</filter>
+            <mask id="m" mask-type="alpha" maskUnits="userSpaceOnUse" x="0" y="0" width="200" height="120">
+              <rect x="90" y="40" width="10" height="20"/><rect x="40" y="40" width="20" height="20" filter="url(#f)"/>
+            </mask></defs><rect width="200" height="120" mask="url(#m)"/>"##
+        );
+        let (doc, warnings) = open(&body);
+        assert!(warnings.is_empty(), "{id} {blend}: {warnings:?}");
+        let mut ids = vec![];
+        let mask = art(&doc)[0].extras().mask.as_ref().expect("a mask");
+        mask.art.walk(&mut |n| ids.extend(n.appearance.effects.iter().map(|e| e.id.clone())));
+        assert_eq!(ids, [id], "{blend}");
+        let (canvas, reference) = (render_artboard(&doc), resvg_render(&svg(&body), 200, 120));
+        for (x, y) in points {
+            let (got, want) = (canvas.over_white(x, y)[0], reference.over_white(x, y)[0]);
+            assert!(want < 200, "{id} {blend} shows at {x}, {y}: {want}");
+            assert!(got.abs_diff(want) <= 16, "{id} {blend} at {x}, {y}: {got}, want {want}");
+        }
+    }
+}
+
+#[test]
 fn symbols_and_effects_export_import_export_is_stable() {
     // A doc with a symbol instance carrying a shadow: export → import → export is stable.
     let mut d = Document::new(200.0, 120.0);
