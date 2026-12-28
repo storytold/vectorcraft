@@ -1159,13 +1159,12 @@ impl<'p> Builder<'p> {
     }
 
     /// Can the object `only` of a group take what the group has ([`Self::folded`]): its blend mode,
-    /// isolation (`isolate`) and `mask`? One with a mask and a blend mode of its own does not take the
-    /// mask of a group with another blend mode, unless the group isolates, so that both blend modes stay.
+    /// isolation (`isolate`) and `mask`? Keep both blend modes of a non-isolated group and its child.
     fn takes_group(&mut self, only: &Arc<Node>, blend: BlendMode, isolate: bool, mask: Option<&OpacityMask>) -> bool {
         let both_blend = !isolate && blend != BlendMode::Normal && only.blend != BlendMode::Normal;
         (!only.is_container() || (blend == BlendMode::Normal && self.open_groups.draws_elements() && blended_shading(only)))
             && (!isolate || isolates_inside(only, &self.cell_blends))
-            && !(both_blend && mask.is_some() && only.extras().mask.is_some())
+            && !both_blend
             && self.takes_mask(only, mask)
     }
 
