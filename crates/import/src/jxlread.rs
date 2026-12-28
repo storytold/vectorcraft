@@ -280,6 +280,7 @@ pub(super) struct Feed<'a> {
 }
 
 impl<'a> Feed<'a> {
+    /// Takes the parts in file order without reading any bytes yet.
     pub(super) fn new(source: Source<'a>, parts: &[Part]) -> Self {
         Self { source, parts: parts.iter().rev().cloned().collect(), pending: vec![], read: 0 }
     }

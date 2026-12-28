@@ -20,10 +20,12 @@ fn the_boxes_read_of_a_container_stay_within_the_input_allowance() {
     // The signature is the first 12 bytes, and the file type ends at 32.
     assert!(ranges(&f, 64).unwrap_err().contains("too large"));
     assert_eq!(ranges(&f, len - 20).unwrap(), [(0, 12), (32, len)]);
-    // A box of other data is neither read nor counted.
+    // Boxes outside the codestream are skipped.
     let text = [&1008u32.to_be_bytes()[..], b"xml ", &[b' '; 1000]].concat();
-    let between = [&f[..32], &text, &f[32..], &text].concat();
-    assert_eq!(ranges(&between, len - 20).unwrap(), [(0, 12), (1040, 1008 + len)]);
+    let level = b"\0\0\0\x09jxll\x0a";
+    let between = [&f[..32], level, &text, &f[32..], &text].concat();
+    let skipped = (level.len() + text.len()) as u64;
+    assert_eq!(ranges(&between, len - 20).unwrap(), [(0, 12), (32 + skipped, len + skipped)]);
     // A box cut short goes on to the end of the file.
     assert_eq!(ranges(&f[..f.len() - 20], len).unwrap(), [(0, 12), (32, len - 20)]);
     assert_eq!(ranges(&f[32 + 8..], 1).unwrap(), [(0, 128)], "a bare codestream");
@@ -221,9 +223,10 @@ fn a_large_icc_profile_takes_its_memory_from_the_allowance() {
     let file = craft_jxl::encode(&image, options, &Metadata { icc: Some(icc.clone()), ..Metadata::default() }).unwrap();
     let (pixels, profile, _) = decode(&file, 512 << 20).unwrap();
     assert_eq!(pixels.into_raw(), [180, 40, 20, 255, 10, 140, 60, 255, 20, 80, 180, 255]);
+    let allocation_error = jxl_grid::AllocTracker::with_limit(0).alloc::<u8>(icc.len()).unwrap_err();
     assert!(profile == Some(icc), "the profile comes back whole");
     let refused = decode(&file, 16 << 20).unwrap_err();
-    assert!(refused.contains("can't be read"), "{refused}");
+    assert!(refused.ends_with(&allocation_error.to_string()), "{refused}");
 }
 
 /// Colors left in their embedded RGB profile keep it: the PNG they are stored in carries the

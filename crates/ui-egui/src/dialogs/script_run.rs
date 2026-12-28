@@ -1110,6 +1110,23 @@ const PRINT_LIST: f32 = 22.0;
 /// Document and Printer share the width that Pages leaves, also when a name in them has a longer word.
 const PRINT_COLUMNS: &[ColumnWidth] = &[ColumnWidth::fill(1.0).giving_way(), ColumnWidth::fill(1.0).giving_way(), ColumnWidth::Content];
 
+/// The print question's list of `jobs`, which scrolls when it is long.
+fn print_jobs(ui: &mut Ui, jobs: &[PrintRow]) {
+    egui::ScrollArea::vertical().id_salt("script-print-jobs").max_height(200.0).show(ui, |ui| {
+        ui.set_max_width(ui.available_width().min(PRINT_LIST * Env::of(ui).tokens.size.control.md));
+        Grid::new(PRINT_COLUMNS).gap(Gap::Row).cells(CellAlign::Top).fill_width().show(ui, |ui, _| {
+            for head in [tl!("Document"), tl!("Printer"), tl!("Pages")] {
+                Text::new(head).show(ui);
+            }
+            for job in jobs {
+                name_cell(ui, &job.document);
+                name_cell(ui, &job.printer);
+                Text::new(job.pages.to_string()).show(ui);
+            }
+        });
+    });
+}
+
 /// A grid cell with `name` as [`name_text`] fits it to the cell's width.
 fn name_cell(ui: &mut Ui, name: &str) {
     Stack::new().fill_width().show(ui, |ui, _| {
@@ -1213,21 +1230,7 @@ impl StackDialog for ScriptPrint {
         let prompt =
             Prompt::new(tl!("Print"), tl!("The script asks to print these jobs. Its changes to the documents are kept whether or not you print."))
                 .answers(buttons)
-                .extras(move |ui| {
-                    egui::ScrollArea::vertical().id_salt("script-print-jobs").max_height(200.0).show(ui, |ui| {
-                        ui.set_max_width(ui.available_width().min(PRINT_LIST * Env::of(ui).tokens.size.control.md));
-                        Grid::new(PRINT_COLUMNS).gap(Gap::Row).cells(CellAlign::Top).fill_width().show(ui, |ui, _| {
-                            for head in [tl!("Document"), tl!("Printer"), tl!("Pages")] {
-                                Text::new(head).show(ui);
-                            }
-                            for job in jobs {
-                                name_cell(ui, &job.document);
-                                name_cell(ui, &job.printer);
-                                Text::new(job.pages.to_string()).show(ui);
-                            }
-                        });
-                    });
-                });
+                .extras(move |ui| print_jobs(ui, jobs));
         match prompt.show(ui).picked? {
             0 if wait <= 0.0 && !enter => Some(DialogResult::Ok(PrintAnswer { print: true })),
             0 => None,
@@ -1334,6 +1337,46 @@ mod tests {
         });
         assert_eq!(wrapped, format!("a{invisible}\nb"));
         assert!(measurements.get() < 64, "{} width measurements", measurements.get());
+    }
+
+    #[test]
+    fn a_long_print_job_name_wraps_inside_its_column_in_a_narrow_window() {
+        let jobs = [
+            PrintRow { document: "WideDocumentName".repeat(4), printer: "Office".into(), pages: 17 },
+            PrintRow { document: "Proof".into(), printer: "Studio".into(), pages: 3 },
+        ];
+        let ctx = crate::testing::ui_context();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(280.0, 400.0));
+        let mut gap = 0.0;
+        let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            gap = Gap::Row.points(ui);
+            print_jobs(ui, &jobs);
+        });
+        let shapes = crate::testing::labels::painted_shapes(&out.shapes);
+        let text = |label: &str| {
+            shapes
+                .iter()
+                .find_map(|&(shape, transform, clip)| match shape {
+                    egui::Shape::Text(t) if t.galley.text().chars().filter(|&ch| ch != '\n').eq(label.chars()) => {
+                        Some((transform * t.galley.rect.translate(t.pos.to_vec2()), clip, t.galley.rows.len()))
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing print list text: {label}"))
+        };
+
+        let (document, _, lines) = text(&jobs[0].document);
+        let (printer, _, _) = text(&jobs[0].printer);
+        assert!(lines > 1);
+        assert!(document.left() >= screen.left());
+        assert!(document.right() <= printer.left() - gap, "{document:?} exceeds the column before {printer:?}");
+        for job in &jobs {
+            let (pages, clip, _) = text(&job.pages.to_string());
+            assert!(pages.left() > printer.right());
+            assert!(screen.contains_rect(pages) && clip.contains_rect(pages), "{pages:?} outside the visible list");
+        }
+        let (next_document, _, _) = text(&jobs[1].document);
+        assert!(next_document.top() > document.bottom());
     }
 
     /// A refused batch leaves each of the script dialogs without an answer.

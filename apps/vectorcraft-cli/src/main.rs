@@ -339,8 +339,9 @@ fn with_stores(mut h: Headless) -> Headless {
     h
 }
 
-/// The environment variables a CLI built for the release `channel` passes to the app it opens: the one that moves the
-/// settings folder, so the app writes its connection file where the CLI looks for it. A Nightly app does not start with it.
+/// The environment variables that a CLI built for the release `channel` asks the launcher to pass on to the app: the one
+/// that moves the settings folder, where the app writes its connection file. A Nightly app refuses that variable, so a
+/// Nightly CLI names none.
 fn launch_variables(channel: Option<&str>) -> &'static [&'static str] {
     if channel == Some("nightly-v1") { &[] } else { &["VECTORCRAFT_CONFIG_DIR"] }
 }
