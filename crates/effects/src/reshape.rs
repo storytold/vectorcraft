@@ -1419,24 +1419,32 @@ fn add_row_effects(outer: &str, n: &mut Node, rows: &InstanceRowEffects, transfe
 /// Take [`vectorcraft_doc::NodeExtras::outlined_text_stroke`] off the paths in `n` and its opacity
 /// masks. Art without a marked path is not copied.
 fn unmark_strokes(n: &mut Node) {
-    let mut marked = false;
-    vectorcraft_doc::swatches::walk_with_masks(n, &mut |n| marked |= n.extras().outlined_text_stroke);
-    if marked {
-        clear_stroke_marks(n);
+    if let Some(clean) = without_stroke_marks(n) {
+        *n = clean;
     }
 }
 
-/// [`unmark_strokes`] for art that holds a marked path.
-fn clear_stroke_marks(n: &mut Node) {
-    if n.extras().outlined_text_stroke {
+/// Copy just the branches containing a marked path, leaving unrelated members and masks shared.
+fn without_stroke_marks(n: &Node) -> Option<Node> {
+    let mut clean = n.extras().outlined_text_stroke.then(|| {
+        let mut n = n.clone();
         n.extras_mut().outlined_text_stroke = false;
+        n
+    });
+    if let Some(mask) = &n.extras().mask
+        && let Some(art) = without_stroke_marks(&mask.art)
+        && let Some(mask) = clean.get_or_insert_with(|| n.clone()).extras_if_any().and_then(|e| e.mask.as_mut())
+    {
+        mask.art = Arc::new(art);
     }
-    if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
-        clear_stroke_marks(Arc::make_mut(&mut mask.art));
+    for (index, child) in n.children().into_iter().flatten().enumerate() {
+        if let Some(child) = without_stroke_marks(child)
+            && let Some(member) = clean.get_or_insert_with(|| n.clone()).children_mut().and_then(|children| children.get_mut(index))
+        {
+            *member = Arc::new(child);
+        }
     }
-    for c in n.children_mut().into_iter().flatten() {
-        clear_stroke_marks(Arc::make_mut(c));
-    }
+    clean
 }
 
 /// The objects of `n` and its opacity masks, with the copies that visible Transform effects on `n` and
