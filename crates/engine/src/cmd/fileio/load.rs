@@ -1418,7 +1418,7 @@ fn noting_inks<R>(inks: &mut Option<InkSource>, through: &std::sync::Arc<vectorc
 /// Runs `import`, which reads a drawing, as [`noting_inks`] does when the drawing opens as a document
 /// of its own, through the color settings `through`. The inks of one read into another document
 /// (`None`) go through that document's settings, the active ones.
-fn importing_drawing<R>(
+pub(super) fn importing_drawing<R>(
     inks: &mut Option<InkSource>,
     through: Option<&std::sync::Arc<vectorcraft_color::cms::Cms>>,
     import: impl FnOnce() -> R,
@@ -1704,12 +1704,16 @@ fn load_through(
     let mut svg_placeholders = vec![];
     let mut inks = None;
     let mut layers_unread = false;
+    let stores_rgb = std::cell::Cell::new(None);
     let (mut doc, mut warnings, restored) = match format.id {
         // The formats after this one are read from `bytes`, the whole file ([`Reader::WholeFile`]).
         _ if let Reader::Source(read) = format.reader => {
-            let result = read(source, &Reading { name, options: opts });
+            let left_out = std::cell::Cell::new(false);
+            let result = read(source, &Reading { name, options: opts, through, icc_left_out: &left_out, stores_rgb: &stores_rgb });
             source.finish()?;
-            let reader::Read { doc, warnings, native } = result?;
+            icc_left_out = left_out.get();
+            let reader::Read { doc, warnings, native, inks: noted, preview_only: only_preview } = result?;
+            (inks, preview_only) = (noted, only_preview);
             if let Some(native) = native {
                 (native_pdf_compatible, native_has_preview, converted) = (Some(native.pdf_compatible), native.has_preview, native.old);
             }
@@ -2032,11 +2036,6 @@ fn load_through(
             let i = vectorcraft_cad::hpgl::import(bytes).map_err(err)?;
             (i.document, i.warnings, false)
         }
-        "affinity" => {
-            let i = importing_drawing(&mut inks, through, || super::affinity::import(&title, bytes))?;
-            preview_only = i.preview_only;
-            (i.doc, i.warnings, false)
-        }
         "cdr" | "cdt" => {
             let (doc, warnings) = importing_drawing(&mut inks, through, || super::cdr::import(bytes))?;
             (doc, warnings, false)
@@ -2049,15 +2048,6 @@ fn load_through(
             let (doc, warnings, unread) = noting_inks(&mut inks, &raster_inks, || layered_doc(&title, bytes, opts))?;
             layers_unread = unread;
             (doc, warnings, false)
-        }
-        // A `.pcraft` document opens as its full-size image, its layers combined, or its preview
-        // with a note that says so.
-        "pcraft" => {
-            let mut img = raster_image(bytes)?;
-            img.blob = crate::cmd::links::readable_and_kept(img.blob, true, false)?;
-            let note = img.note.take();
-            icc_left_out = img.icc_left_out;
-            (image_doc(&title, img)?, note.into_iter().collect(), false)
         }
         "freehand" => {
             let (picture, doc, warnings) = freehand_or_picture(bytes, &mut inks, through)?;
@@ -2116,7 +2106,7 @@ fn load_through(
     warnings.extend(crate::cmd::plugin_generated::open_notes(&doc));
     warnings.extend(crate::cmd::compositefonts::installed_names_note(&doc));
     let native_editable_eps = format.id == "eps" && restored && vectorcraft_eps::has_editable_eps_data(bytes);
-    let image_profile = if format.raster { ImageProfile::of(&doc, format.id, bytes) } else { None };
+    let image_profile = if format.raster { ImageProfile::of(&doc, format.id, bytes, stores_rgb.get()) } else { None };
     Ok(Loaded {
         visual_mismatch,
         doc,

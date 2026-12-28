@@ -30,7 +30,7 @@ use vectorcraft_doc::{ColorMode, Document, ImageBlob, Node, NodeKind};
 
 use super::load::{CLIP_KEYWORD, MAX_PNG_CLIP, RasterImage, as_png, image_clip, png_with_clip, stored};
 use super::psdread::{NOT_CMYK, NOT_RGB};
-use super::{pcraftread, pcxread, psdread, pxrread, tgaread};
+use super::{pcxread, psdread, pxrread, tgaread};
 use crate::cancel;
 use crate::cmd::Result;
 use crate::cmd::colormgmt::{CMYK_BPC_WARNING, ProfileChoice, ProfileQuestion};
@@ -76,8 +76,9 @@ pub(crate) enum ImageProfile {
 impl ImageProfile {
     /// That of the images of `d`, the document that `file`, a raster image file of format `format`,
     /// was read into: those of a layered file share one profile, and any with inks make it a CMYK
-    /// one. `None` for a file without images. Decodes no pixels.
-    pub(super) fn of(d: &Document, format: &str, file: &[u8]) -> Option<Self> {
+    /// one. `None` for a file without images. `stores_rgb` is what the reader of the file says
+    /// ([`super::Reading::stores_rgb`]). Decodes no pixels.
+    pub(super) fn of(d: &Document, format: &str, file: &[u8], stores_rgb: Option<bool>) -> Option<Self> {
         if d.images.is_empty() {
             return None;
         }
@@ -106,7 +107,6 @@ impl ImageProfile {
             // colors its file stores.
             "heif" | "avif" | "jpeg2000" | "jxl" => false,
             "psd" | "psb" => psdread::untagged_rgb(file),
-            "pcraft" => pcraftread::untagged_rgb(file),
             // Grays that are read as RGB, and a BMP's profile, which its reader leaves out.
             "bmp" => !bmp_names_profile(file) && !bmp_is_gray(file).unwrap_or(false),
             "pcx" => !pcxread::is_gray(file),
@@ -115,7 +115,7 @@ impl ImageProfile {
             "tiff" => tiff_is_rgb(file),
             _ => true,
         };
-        Some(embedded.unwrap_or_else(|| if untagged() { Self::Missing(ColorMode::Rgb) } else { Self::Unasked }))
+        Some(embedded.unwrap_or_else(|| if stores_rgb.unwrap_or_else(untagged) { Self::Missing(ColorMode::Rgb) } else { Self::Unasked }))
     }
 
     /// The question about it under the working settings `working` (whether or not they ask it): none

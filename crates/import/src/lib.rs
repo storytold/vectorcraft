@@ -8,6 +8,7 @@
 //! - `pcraftread`: `.pcraft` documents as one image.
 //! - `pcxread`, `pxrread`, `tgaread`, `jp2read`, `jxlread`, `heifread`, `avifread`: one image format
 //!   each.
+//! - `ranges`: the shared source of a file, as the Affinity and `.pcraft` readers take it.
 //! - `ppi`: the resolution an image file declares; `pngtext`: a PNG's text.
 //! - `affinity`: Affinity documents; `freehand`: FreeHand drawings.
 //! - `cdr`: `.cdr` drawings of versions 1 to 27 and `.cdt` templates, and `.cmx` files with 32-bit
@@ -35,6 +36,7 @@ pub mod psdread;
 pub mod psdslices;
 mod psdvector;
 pub mod pxrread;
+mod ranges;
 #[cfg(feature = "test-access")]
 pub mod test_access;
 pub mod tgaread;
@@ -70,4 +72,5 @@ mod tests_tiffbmp;
 use load::MAX_RASTER_ALLOC;
 use vectorcraft_doc::MAX_COORD;
 use vectorcraft_engine_base::{EngineError, MAX_ARTBOARDS, Result};
+#[cfg(test)]
 use vectorcraft_zip as zip;

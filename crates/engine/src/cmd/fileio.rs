@@ -33,6 +33,7 @@
 
 mod action_batch;
 mod batch;
+mod bundles;
 mod cmx;
 mod crop;
 pub mod dxf;
@@ -268,6 +269,9 @@ mod tests;
 mod tests_artboard_fill;
 #[cfg(test)]
 mod tests_brushpage;
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+mod tests_bundles;
 #[cfg(test)]
 mod tests_cdr;
 #[cfg(test)]

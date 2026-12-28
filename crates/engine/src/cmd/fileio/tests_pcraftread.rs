@@ -214,10 +214,11 @@ fn layers_that_cant_be_combined_leave_the_preview_with_a_note() {
     assert!(warnings(&r).is_empty() && pixels.width() == 30, "{r}");
 }
 
-/// A bundle whose list of files may not be the one craft-doc reads leaves the preview.
+/// The layers are measured with the list of files that they are read from, whatever the archive's
+/// comment holds.
 #[test]
-fn a_bundle_whose_files_cant_be_measured_is_not_combined() {
-    // The archive's comment is itself an end record, of the same files in a list of no bytes.
+fn a_bundle_with_a_second_end_record_in_its_comment_is_combined() {
+    // The comment is an end record of the same files in a list of no bytes.
     let mut commented = Bundle::new(vec![plain([255, 0, 0, 255], 1.0)]).bytes();
     let n = commented.len();
     let mut second = commented[n - 22..].to_vec();
@@ -225,8 +226,59 @@ fn a_bundle_whose_files_cant_be_measured_is_not_combined() {
     commented[n - 2..].copy_from_slice(&22u16.to_le_bytes());
     commented.extend_from_slice(&second);
     let (r, _, pixels) = place(&commented);
-    let w = warnings(&r);
-    assert!(pixels.width() == 30 && w.len() == 1 && w[0].contains("sizes of the files"), "{w:?}");
+    assert!(warnings(&r).is_empty(), "{r}");
+    assert_eq!(pixels.width(), 300);
+}
+
+/// The full-size image of a bundle on disk opens with only the parts that it uses read, and File ›
+/// Open is told that the RGB document names no profile.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_bundle_on_disk_opens_without_being_read_whole() {
+    use super::imagepolicy::ImageProfile;
+    use super::reader::{OpenFile, Source};
+    let mut b = Bundle::new(vec![plain([255, 0, 0, 255], 1.0)]);
+    b.full = Some(Some(png(300, 200, [0, 200, 0, 255])));
+    // The preview is larger than what is read of a file to find its format.
+    b.preview = Some(Some(vec![7; 1 << 20]));
+    for (icc, missing) in [("null", true), (r#""profile.icc""#, false)] {
+        b.icc = icc;
+        let bytes = b.bytes();
+        let dir = vectorcraft_testkit::TempDir::new("pcraft-parts");
+        let path = dir.join("art.pcraft");
+        std::fs::write(&path, &bytes).unwrap();
+        let name = path.to_string_lossy();
+        let file = OpenFile::open(&path).unwrap();
+        let options = super::pdfimport::LoadOptions::default();
+        let read = super::load::load_source_with(&name, Source::File(&file), &options).unwrap();
+        assert!(!file.is_held_whole(), "{icc}");
+        let whole = super::load::load_with(&name, &bytes, &options).unwrap();
+        assert_eq!(serde_json::to_value(&read.doc).unwrap(), serde_json::to_value(&whole.doc).unwrap(), "{icc}");
+        assert_eq!((&read.warnings, read.preview_only), (&whole.warnings, false), "{icc}");
+        assert_eq!(read.doc.images.len(), 1, "{icc}");
+        assert_eq!(matches!(read.image_profile, Some(ImageProfile::Missing(vectorcraft_doc::ColorMode::Rgb))), missing, "{icc}");
+    }
+}
+
+/// A bundle on disk that can't be opened says why, and one whose read is canceled is a cancel.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_bundle_on_disk_that_isnt_read_says_why() {
+    use super::reader::{OpenFile, Source};
+    use vectorcraft_doc::cancel::{CancelToken, scope};
+    let mut b = Bundle::new(vec![plain([255, 0, 0, 255], 1.0)]);
+    b.full = Some(Some(b"not a png".to_vec()));
+    let dir = vectorcraft_testkit::TempDir::new("pcraft-parts");
+    let path = dir.join("art.pcraft");
+    std::fs::write(&path, b.bytes()).unwrap();
+    let file = OpenFile::open(&path).unwrap();
+    let read = || super::load::load_source_with("art.pcraft", Source::File(&file), &super::pdfimport::LoadOptions::default());
+    let refused = read().err().unwrap().to_string();
+    assert!(refused.contains("isn't a PNG"), "{refused}");
+    let token = CancelToken::new();
+    token.cancel();
+    let canceled = scope(&token, None, read);
+    assert!(matches!(canceled, Err(crate::EngineError::Cancelled)), "{:?}", canceled.err());
 }
 
 /// A canceled read says it was canceled, wherever the image was asked for.

@@ -1,7 +1,7 @@
 use super::super::unique_name;
 use super::{
-    Result, Session, TEMPLATE_FORMATS, UNSUPPORTED, Unsupported, Value, bad, cmx, dxf, eps, hpgl, json, metafile, native, pdf, screens, svg, text,
-    unsupported,
+    Result, Session, TEMPLATE_FORMATS, UNSUPPORTED, Unsupported, Value, bad, bundles, cmx, dxf, eps, hpgl, json, metafile, native, pdf, screens, svg,
+    text, unsupported,
 };
 
 pub use vectorcraft_engine_base::{DOC_EXTS, DOCX_EXTS, FormatOption, RTF_EXTS, TEXT_EXTS, extension};
@@ -652,7 +652,7 @@ pub const FORMATS: &[Format] = &[
     },
     // Affinity Photo's `.afphoto` opens by its content but isn't listed: Finder shouldn't offer a
     // vector app for a raster editor's documents.
-    reader("affinity", "Affinity", &["af", "afdesign", "afpub"], "application/x-affinity", false, Reader::WholeFile),
+    reader("affinity", "Affinity", &["af", "afdesign", "afpub"], "application/x-affinity", false, Reader::Source(bundles::read_affinity)),
     // The large document form of PSD: read like a PSD (its layers, or its merged image), never
     // written.
     reader("psb", "PSB", &["psb"], "image/x-psb", true, Reader::WholeFile),
@@ -716,7 +716,7 @@ pub const FORMATS: &[Format] = &[
     reader("cgm", "CGM", &["cgm"], "image/cgm", false, Reader::WholeFile),
     // Layered raster `.pcraft` documents, read by `pcraftread` as one image: the full-size
     // composite, the layers combined, or the preview with a note. Exports don't write them.
-    reader("pcraft", "PCRAFT", &["pcraft"], "application/x-pcraft", true, Reader::WholeFile),
+    reader("pcraft", "PCRAFT", &["pcraft"], "application/x-pcraft", true, Reader::Source(bundles::read_pcraft)),
     // FreeHand templates share the drawing format. Never written.
     reader(
         "freehand",
