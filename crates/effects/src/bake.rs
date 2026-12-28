@@ -2607,6 +2607,22 @@ fn subtree_makes_copies(n: &Node, drawn_only: bool) -> bool {
     check(n, drawn_only, IN_BLEND.get())
 }
 
+/// Do the effects of `n` or of anything in it make copies? The art of symbols is not looked at.
+pub fn holds_copying_effects(n: &Node) -> bool {
+    subtree_makes_copies(n, false)
+}
+
+/// About how many objects and path points `n` has once its Transform effects and those of everything in
+/// it have made all their copies, counted without making any. A path counts its points once for each fill
+/// and stroke. What live objects and symbols make is not counted.
+pub fn copied_size(n: &Node) -> usize {
+    let copied = |size: usize, effects: &[Effect]| size.saturating_mul(crate::reshape::geometry_copies(effects));
+    let points: usize = n.path_data().map_or(0, |p| p.subpaths.iter().map(|s| s.anchors.len()).sum());
+    let rows = n.appearance.items.iter().map(|item| copied(points + 1, item_effects(item))).fold(0, usize::saturating_add);
+    let members = n.children().into_iter().flatten().map(|c| copied_size(c)).fold(0, usize::saturating_add);
+    copied(rows.max(points + 1).saturating_add(members), &n.appearance.effects)
+}
+
 /// Checks whether `n` and everything in it stay as they are when they exceed the plain-object allowance
 /// ([`made::in_object`]). A symbol instance uses its own allowance. A group or layer without art of its
 /// own to make leaves the decision to each of its members.

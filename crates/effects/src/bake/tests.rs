@@ -1675,6 +1675,22 @@ fn a_limit_on_copies_stops_an_effect_before_it_makes_them() {
     }
 }
 
+/// The size with copies counts the points and the object of a square once for each time that its effects
+/// and those of its group draw it.
+#[test]
+fn a_size_with_copies_multiplies_what_the_effects_draw() {
+    let mut square = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default());
+    let copying = |copies: usize| fx("distort.transform", json!({"moveH": 20, "copies": copies}));
+    square.appearance.items = vec![AppearanceItem::Fill(FillLayer { effects: vec![copying(2)], ..FillLayer::new(Paint::solid(Color::BLACK)) })];
+    assert_eq!(copied_size(&square), 3 * 5);
+    let mut group = Node::group(NodeId(2), vec![Arc::new(square)]);
+    assert_eq!(copied_size(&group), 1 + 15);
+    group.appearance.effects = vec![copying(9), copying(1)];
+    assert_eq!(copied_size(&group), 20 * 16);
+    group.appearance.effects[0].visible = false;
+    assert_eq!(copied_size(&group), 2 * 16);
+}
+
 /// A 10 pt square painted with a red to blue gradient and a Transform effect with 2 copies.
 fn gradient_copies(id: u64) -> Node {
     use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop};

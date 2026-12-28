@@ -112,9 +112,18 @@ pub fn has_transform_copies(n: &Node) -> bool {
 
 /// Does a visible Transform in `effects` make geometry copies with Transform Objects on?
 pub fn geometry_makes_copies(effects: &[Effect]) -> bool {
-    effects
-        .iter()
-        .any(|e| e.visible && e.id == "distort.transform" && crate::distort::transform_map(Rect::ZERO, &merged_params(&e.id, &e.params), 0).1 > 0)
+    copies_made(effects).any(|copies| copies > 0)
+}
+
+/// How many times the visible Transforms in `effects` draw a path, the original included.
+pub(crate) fn geometry_copies(effects: &[Effect]) -> usize {
+    copies_made(effects).fold(1, |all, copies| all.saturating_mul(copies + 1))
+}
+
+/// The geometry copies that each visible Transform in `effects` makes with Transform Objects on.
+fn copies_made(effects: &[Effect]) -> impl Iterator<Item = usize> + '_ {
+    let transforms = effects.iter().filter(|e| e.visible && e.id == "distort.transform");
+    transforms.map(|e| crate::distort::transform_map(Rect::ZERO, &merged_params(&e.id, &e.params), 0).1)
 }
 
 /// Is `n` a path or compound path with a visible Transform effect whose Transform Patterns or
