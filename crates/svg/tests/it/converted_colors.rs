@@ -617,7 +617,8 @@ fn placed_meshes_report_points_before_expansion() {
             placement: Default::default(),
         }
     }
-    fn load(_: &PlacedDocument, bytes: &[u8]) -> Option<(Document, Node, Rect)> {
+    fn load(_: &PlacedDocument, bytes: &std::sync::Arc<Vec<u8>>) -> Option<(Document, Node, Rect)> {
+        let bytes = bytes.as_slice();
         if bytes == b"missing" {
             return None;
         }

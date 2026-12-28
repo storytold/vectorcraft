@@ -183,27 +183,31 @@ fn separations_blend_spot_colors_with_effects_beside_a_raster_effect() {
     }
 }
 
-/// A blend whose keys have copying effects is written with a warning when its baked steps do not fit in
-/// the allowance, and without one when they do.
+/// An envelope and a blend whose contents have copying effects are written with one warning each when
+/// their baked art does not fit in the allowance, and without one when it does.
 #[test]
-fn an_export_warns_of_a_blend_whose_effects_do_not_fit() {
-    use vectorcraft_render::effects::{ART_LEFT_OUT, with_repeater_allowance};
+fn an_export_warns_once_of_live_objects_whose_effects_do_not_fit() {
+    use vectorcraft_render::effects::{ART_LEFT_OUT, BLEND_STEPS_LEFT_OUT, with_repeater_allowance};
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
-    let keys = [10, 100].map(|x| s.execute("shape.rectangle", &json!({"x": x, "y": 10, "width": 20, "height": 20})).unwrap()["id"].clone());
-    s.execute("effect.apply", &json!({"ids": keys, "effect": "distort.transform", "params": {"moveV": 5, "copies": 3}})).unwrap();
-    s.execute("select.set", &json!({"ids": keys})).unwrap();
+    let [bent, first, last] =
+        [10, 60, 150].map(|x| s.execute("shape.rectangle", &json!({"x": x, "y": 10, "width": 20, "height": 20})).unwrap()["id"].clone());
+    let copies = json!({"ids": [bent, first, last], "effect": "distort.transform", "params": {"moveV": 5, "copies": 3}});
+    s.execute("effect.apply", &copies).unwrap();
+    s.execute("select.set", &json!({"ids": [first, last]})).unwrap();
     s.execute("object.blend.make", &json!({"steps": 2})).unwrap();
+    s.execute("select.set", &json!({"ids": [bent]})).unwrap();
+    s.execute("object.envelope.makeWithWarp", &json!({"style": "arc", "bend": 20})).unwrap();
     for (what, command, params) in [
         ("SVG", "document.export", json!({"format": "svg"})),
         ("PDF", "document.exportPdf", json!({"compatibility": "1.7", "preserveEditing": false})),
     ] {
         let mut warned = || {
             let out = s.execute(command, &params).unwrap();
-            let warnings = ["warnings", "warningDetails"].iter().filter_map(|key| out[*key].as_array()).flatten();
-            warnings.filter(|w| *w == ART_LEFT_OUT).count()
+            let warnings: Vec<_> = ["warnings", "warningDetails"].iter().filter_map(|key| out[*key].as_array()).flatten().collect();
+            [ART_LEFT_OUT, BLEND_STEPS_LEFT_OUT].map(|text| warnings.iter().filter(|w| **w == text).count())
         };
-        assert_eq!((warned(), with_repeater_allowance(0, warned)), (0, 1), "{what}");
+        assert_eq!((warned(), with_repeater_allowance(0, warned)), ([0, 0], [1, 1]), "{what}");
     }
 }
 

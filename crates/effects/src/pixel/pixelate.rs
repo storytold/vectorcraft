@@ -4,12 +4,14 @@
 //! centre, so they keep their size at any zoom or resolution and move with the object. The random
 //! ones hash the pattern's cell indices: every redraw gives the same result.
 
+use std::collections::HashMap;
+use std::f64::consts::TAU;
 use std::sync::OnceLock;
 
-use craft_geom::{Affine, Point};
+use craft_geom::{Affine, Point, Vec2};
 
 use super::texture::{edge, nearest_two, premultiply, straight};
-use super::{Channels, PixelSpace, Px16, gaussian, pick, to16};
+use super::{Channels, Gauss, PixelSpace, Px16, gaussian, pick, to16, with_margin};
 use crate::util::noise;
 
 /// Mezzotint's patterns, in its Type menu's order: (label, parameter value).
@@ -191,14 +193,9 @@ impl<T: Copy> Around<T> {
     }
 }
 
-/// The random point of cell (`i`, `j`) of pattern `salt`, in cells.
-pub(super) fn point_in(salt: u64, i: i64, j: i64) -> Point {
-    Point::new(i as f64 + rand(salt, i, j, 0), j as f64 + rand(salt, i, j, 1))
-}
-
 /// A random point of cell (`i`, `j`) of pattern `salt` within `jitter` (0..1, a share of the
 /// cell) of its centre, in cells.
-fn jittered(salt: u64, i: i64, j: i64, jitter: f64) -> Point {
+pub(super) fn jittered(salt: u64, i: i64, j: i64, jitter: f64) -> Point {
     Point::new(i as f64 + 0.5 + jitter * (rand(salt, i, j, 0) - 0.5), j as f64 + 0.5 + jitter * (rand(salt, i, j, 1) - 0.5))
 }
 
@@ -220,65 +217,120 @@ pub(super) fn value_noise(salt: u64, x: f64, y: f64) -> f64 {
     top + (bottom - top) * fy
 }
 
-/// Crystallize: every pixel takes the colour at the nearest of one random point per `cell` ×
-/// `cell` square (a Voronoi diagram over a jittered grid): polygon crystals of solid colour.
+/// How far apart Crystallize's crystals lie, in Cell Sizes.
+const CRYSTAL_PITCH: f64 = 0.69;
+/// How far a crystal's point lies from the middle of its square of the grid, as a share of the square.
+const CRYSTAL_JITTER: f64 = 0.9;
+/// How many pixels wide the blend between two crystals is.
+const CRYSTAL_BLEND: f64 = 1.5;
+
+/// How far (points) from a pixel the content that decides Crystallize's lies.
+pub(super) fn crystallize_reach(cell_size: f64) -> f64 {
+    pane_reach(CRYSTAL_PITCH * cell_size)
+}
+
+/// Crystallize: every pixel takes the object's color at the nearest of the random points about 0.7
+/// `cell_size` apart: polygon crystals of solid color, blended where they meet. The object keeps
+/// its outline.
 pub(super) fn crystallize(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSpace, cell_size: f64) {
     let Some(place) = Place::new(space, w, h) else { return };
     if !(cell_size.is_finite() && cell_size > 0.0) {
         return;
     }
-    let src = px.to_vec();
+    let pitch = CRYSTAL_PITCH * cell_size;
+    let mut panes = Panes::new(px, &place, pitch);
     let mut around = Around::new();
     place.each(px, |x, y, out| {
+        if out[3] == 0 {
+            return;
+        }
         let q = place.at(x, y);
-        let (u, v) = (q.x / cell_size, q.y / cell_size);
-        let (Some(i), Some(j)) = (cell(u), cell(v)) else { return };
-        let mut best = (f64::INFINITY, None);
-        for (k, (di, dj)) in AROUND.iter().enumerate() {
-            // A cell farther than the best point so far can't hold a nearer one.
-            let (ci, cj) = (i.wrapping_add(*di), j.wrapping_add(*dj));
-            if gap(ci, u).hypot(gap(cj, v)) >= best.0 {
-                continue;
-            }
-            if let Some(p) = around.get((i, j), k, |a, b| point_in(1, a, b)) {
-                let d = (p.x - u).hypot(p.y - v);
-                if d < best.0 {
-                    best = (d, Some(p));
-                }
+        let (u, v) = (q.x / pitch, q.y / pitch);
+        let Some((near, next)) = nearest_two(u, v, &mut around, |i, j| jittered(1, i, j, CRYSTAL_JITTER)) else { return };
+        let own = straight(*out);
+        let mut c = panes.color(near).unwrap_or(own);
+        let share = (edge(u, v, near, next).0 * pitch / (CRYSTAL_BLEND * place.px) + 0.5).min(1.0) as f32;
+        if share < 1.0 {
+            for (c, other) in c.iter_mut().zip(panes.color(next).unwrap_or(own)) {
+                *c = other + (*c - other) * share;
             }
         }
-        if let Some(p) = best.1 {
-            let at = Point::new(p.x * cell_size, p.y * cell_size);
-            *out = place.index(at).and_then(|i| src.get(i)).copied().unwrap_or([0; 4]);
-        }
+        *out = premultiply(c, f32::from(out[3]) / 255.0);
     });
 }
 
-/// The object's colours softened by a Gaussian of `sigma` pixels, with its coverage as it is: what
-/// the cell filters (Pointillize, Patchwork, Stained Glass) fill their cells with.
+/// The colors of Crystallize's crystals and Stained Glass's panes, spaced `pitch` points apart.
+/// Read each color at its random point or search the circles around it for nearby color.
+pub(super) struct Panes {
+    soft: Soft,
+    /// Where the pixels of `soft` lie: the raster's, with clear ones around them.
+    place: Place,
+    pitch: f64,
+    /// The two panes read last, with their colors.
+    last: [Option<(Point, Option<[f32; 3]>)>; 2],
+    /// The colors of the panes whose point lies beside the object, by the point's bits.
+    beside: HashMap<[u64; 2], Option<[f32; 3]>>,
+}
+
+/// The circles around a pane's point, an eighth of a pane apart, that a color is looked for on.
+const PANE_RINGS: i32 = 11;
+
+/// How far (points) from a pixel the color of its pane or of the one next to it is read, `pitch`
+/// being how far apart the panes' points lie.
+pub(super) fn pane_reach(pitch: f64) -> f64 {
+    // The point next to a pixel lies within 2.33 panes of it.
+    (2.33 + f64::from(PANE_RINGS) / 8.0) * pitch + CELL_SOFT
+}
+
+/// The most pixels (standard deviation) that [`Panes::new`] softens over, which bounds the clear
+/// pixels it adds on each side to about 256 where a point is more than 170 pixels.
+const PANE_SOFT_PIXELS: f64 = 85.0;
+
+impl Panes {
+    /// The panes of the raster `px`, softened with clear pixels around it as far as the softening
+    /// carries, so that the colors are the same whether the raster ends at the object or past it.
+    pub(super) fn new(px: &[[u8; 4]], place: &Place, pitch: f64) -> Self {
+        let sigma = (DOT_SOFT / place.px).min(PANE_SOFT_PIXELS);
+        let margin = Gauss::of(sigma).map_or(0, Gauss::spread);
+        let (w, h) = (place.w + 2 * margin, place.h + 2 * margin);
+        let padded = with_margin(px, place.w, place.h, margin);
+        let shift = Vec2::new(margin as f64, margin as f64);
+        let place = Place { to_rel: place.to_rel * Affine::translate(-shift), to_px: Affine::translate(shift) * place.to_px, px: place.px, w, h };
+        Self { soft: Soft::new(&padded, w, sigma), place, pitch, last: [None; 2], beside: HashMap::new() }
+    }
+
+    /// The straight color (0..1) of the pane around `at` (in panes); `None` where no part of the
+    /// object is near.
+    pub(super) fn color(&mut self, at: Point) -> Option<[f32; 3]> {
+        if let Some((_, c)) = self.last.iter().flatten().find(|(p, _)| *p == at) {
+            return *c;
+        }
+        let center = Point::new(at.x * self.pitch, at.y * self.pitch);
+        let read = |way: Vec2| self.soft.straight(self.place.index(center + way * self.pitch));
+        // A point beside the object takes the nearest color on circles around it, out to the farthest
+        // pixel of its pane.
+        let around = |ring: i32| {
+            let way = |k: i32| Vec2::from_angle(TAU * f64::from(k) / f64::from(8 * ring)) * f64::from(ring) / 8.0;
+            (0..8 * ring).find_map(|k| read(way(k)))
+        };
+        let c =
+            read(Vec2::ZERO).or_else(|| *self.beside.entry([at.x.to_bits(), at.y.to_bits()]).or_insert_with(|| (1..=PANE_RINGS).find_map(around)));
+        self.last = [Some((at, c)), self.last[0]];
+        c
+    }
+}
+
+/// The object's colours softened by a Gaussian of `sigma` pixels: what the cell filters
+/// (Crystallize, Pointillize, Patchwork, Stained Glass) fill their cells with.
 pub(super) struct Soft {
     colour: Vec<Px16>,
-    alpha: Vec<u8>,
 }
 
 impl Soft {
     pub(super) fn new(px: &[[u8; 4]], w: usize, sigma: f64) -> Self {
         let mut colour = to16(px);
         gaussian(&mut colour, w, sigma);
-        Self { colour, alpha: px.iter().map(|p| p[3]).collect() }
-    }
-
-    /// The colour around pixel `k` (premultiplied, 0..1), as opaque as the object is at `k`; clear
-    /// outside the raster.
-    pub(super) fn at(&self, k: Option<usize>) -> [f32; 4] {
-        let a = k.and_then(|k| self.alpha.get(k)).map_or(0.0, |a| f32::from(*a) / 255.0);
-        match k.and_then(|k| self.colour.get(k)) {
-            Some(p) if p[3] > 0 => {
-                let s = a / f32::from(p[3]);
-                [f32::from(p[0]) * s, f32::from(p[1]) * s, f32::from(p[2]) * s, a]
-            }
-            _ => [0.0; 4],
-        }
+        Self { colour }
     }
 
     /// The straight colour (0..1) around pixel `k`, also just beside the object; `None` where there
@@ -300,11 +352,13 @@ const DOT_JITTER: f64 = 1.0;
 const DOT_STRAY: f64 = 64.0 / 255.0;
 /// How far (points) the colour a dot takes is softened.
 const DOT_SOFT: f64 = 0.5;
+/// How far (points) from the point of a dot, a crystal or a pane its colour comes from.
+pub(super) const CELL_SOFT: f64 = 3.0 * DOT_SOFT;
 
 /// How far (points) from a pixel the content that decides Pointillize's lies: its two nearest dots
 /// and the softened colour at their centres.
 pub(super) fn pointillize_reach(cell_size: f64) -> f64 {
-    2.0 * std::f64::consts::SQRT_2 * DOT_PITCH * cell_size + 3.0 * DOT_SOFT
+    2.0 * std::f64::consts::SQRT_2 * DOT_PITCH * cell_size + CELL_SOFT
 }
 
 /// Pointillize: the object as round dots `cell` across, packed closely at random on a white canvas,

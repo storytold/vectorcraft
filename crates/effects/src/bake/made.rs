@@ -29,7 +29,9 @@ thread_local! {
     pub(super) static LIMIT: Cell<usize> = const { Cell::new(MAX_GENERATED) };
 }
 
-fn limit() -> usize {
+/// The limit on the art of instances, and on the copies in the steps and cells of a live object that
+/// stays live ([`super::bake_kept_members`]).
+pub(super) fn limit() -> usize {
     #[cfg(test)]
     return LIMIT.get();
     #[cfg(not(test))]

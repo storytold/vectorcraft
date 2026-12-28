@@ -1790,7 +1790,7 @@ mod tests {
         let drawn = d.with_open_fills_hidden();
         let mut art = (*drawn.symbols.last().unwrap().art).clone();
         assert!(!art.appearance.items.iter().any(paints_fill));
-        let over = crate::SymbolOverride { path: vec![], fill: Some(red()), stroke: None, opacity: None, blend: None };
+        let over = crate::SymbolOverride { path: vec![], fill: Some(red()), stroke: None, ..Default::default() };
         crate::symbol_overrides::apply(&mut art, std::slice::from_ref(&over));
         assert!(!art.appearance.items.iter().any(paints_fill), "the instance's own fill");
         let mut art = (*d.symbols.last().unwrap().art).clone();
@@ -1800,7 +1800,7 @@ mod tests {
 
     #[test]
     fn an_instances_paint_on_open_and_closed_subpaths() {
-        let paint = |fill: Option<Paint>, stroke: Option<Paint>| crate::SymbolOverride { path: vec![], fill, stroke, opacity: None, blend: None };
+        let paint = |fill: Option<Paint>, stroke: Option<Paint>| crate::SymbolOverride { path: vec![], fill, stroke, ..Default::default() };
         let drawn = |art: Node, over: crate::SymbolOverride| {
             let mut d = doc(vec![]);
             d.symbols.push(Symbol { name: "Mark".into(), art: Arc::new(art), dynamic: true });
@@ -1835,7 +1835,7 @@ mod tests {
 
     #[test]
     fn an_instances_fill_is_the_top_one_of_several() {
-        let over = |fill: Paint| crate::SymbolOverride { path: vec![], fill: Some(fill), stroke: None, opacity: None, blend: None };
+        let over = |fill: Paint| crate::SymbolOverride { path: vec![], fill: Some(fill), stroke: None, ..Default::default() };
         let mut two = filled();
         two.items.push(AppearanceItem::Fill(FillLayer::new(Paint::None)));
         for closed in [&[false][..], &[false, true]] {
@@ -1881,7 +1881,7 @@ mod tests {
         // Instances can share the art in a file.
         let effects: Vec<usize> = art.appearance.items.iter().map(|i| i.effects().len()).collect();
         assert_eq!(effects, [0]);
-        let over = crate::SymbolOverride { path: vec![], fill: Some(red()), stroke: None, opacity: None, blend: None };
+        let over = crate::SymbolOverride { path: vec![], fill: Some(red()), stroke: None, ..Default::default() };
         crate::symbol_overrides::apply(&mut art, &[over]);
         assert!(fills_closed_parts(&art.appearance));
     }
