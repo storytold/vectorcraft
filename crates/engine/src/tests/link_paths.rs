@@ -82,7 +82,7 @@ fn linked_files_on_other_computers_are_never_read() {
     });
     assert_eq!(far_reads(&seen), Vec::<&String>::new());
     // The watch kept no stamp of them (`//tmp/…` would have one had it been looked at).
-    assert!(s.link_stamps.keys().all(|(_, p)| !far.contains(p)), "{:?}", s.link_stamps.keys());
+    assert!(s.link_stamps.keys().all(|(_, p)| !far.contains(&p.path)), "{:?}", s.link_stamps.keys());
 }
 
 /// The file a link leads to is the one found, never a stored path that is not followed, and only
