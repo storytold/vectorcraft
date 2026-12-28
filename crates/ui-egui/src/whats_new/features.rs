@@ -5,8 +5,7 @@
 //! version go when the next one's come.
 
 use crate::font_studio::SettingsTab;
-use crate::panels::option_rows;
-use crate::{closed_docs, dialogs, panels};
+use crate::{addons, closed_docs, dialogs, panels};
 
 /// What an entry's Show Me opens.
 #[derive(Clone, Copy, Debug)]
@@ -17,33 +16,41 @@ pub(super) enum Shows {
     Panel(&'static str),
     /// Opens Preferences at this setting.
     Setting(&'static str),
-    /// A panel whose controls for the feature a setting shows: Preferences at the setting while it is off, and the panel
-    /// once it is on. `row` is the command of the panel menu's row for them, which also ends Hide Options.
-    PanelWithSetting { panel: &'static str, setting: &'static str, row: &'static str },
     /// Chooses this tool and marks its button.
     Tool(&'static str),
-    /// Chooses this tool and shows its options in the Control bar.
-    BarTool(&'static str),
-    /// Chooses the Artboard tool and shows its options in the Properties panel. Without an artboard the panel has none, so
-    /// Preferences opens at this setting.
-    ArtboardTool { setting: &'static str },
     /// Opens the options of this tool.
     ToolOptions(&'static str),
     /// Opens the Help panel at this menu command, which needs a selection or acts at once: Help tells where its menu row
     /// is.
     MenuRow(&'static str),
+    /// Opens the Help panel at the Effect menu's row of this effect, which needs a selection.
+    EffectRow(&'static str),
     /// Opens Create Font on this tab.
     CreateFont(SettingsTab),
 }
 
-impl Shows {
-    /// The setting the entry is about. An entry whose setting is on or off has a Turn On switch.
-    pub(super) fn setting(self) -> Option<&'static str> {
-        match self {
-            Shows::Setting(key) | Shows::PanelWithSetting { setting: key, .. } => Some(key),
-            _ => None,
-        }
-    }
+/// When the list has an entry. Two entries that take each other's place have the same id, unless the list can change from
+/// one to the other while the app runs and their pictures differ: a drawn picture is kept under the id.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum When {
+    Always,
+    /// The app uses ArtCraft.
+    #[cfg(not(target_arch = "wasm32"))]
+    ArtCraft,
+    /// Image Trace offers AI Enlarge.
+    #[cfg(not(target_arch = "wasm32"))]
+    AiEnlarge,
+    /// Image Trace does not offer AI Enlarge.
+    NoAiEnlarge,
+    /// The Eyedropper can pick a color outside the window.
+    #[cfg(not(target_arch = "wasm32"))]
+    ScreenColors,
+    /// The Eyedropper cannot pick a color outside the window.
+    NoScreenColors,
+    /// The build reads AVIF.
+    Avif,
+    /// The build does not read AVIF.
+    NoAvif,
 }
 
 /// A new feature: its texts are the English ones, translated where the list is built.
@@ -55,7 +62,13 @@ pub(super) struct Feature {
     /// The app with the feature in use, in a light and in a dark theme, as PNG files.
     pub(super) pictures: [&'static [u8]; 2],
     pub(super) shows: Shows,
+    /// The setting the entry's Turn On switch changes: one that is off by default.
+    pub(super) turn_on: Option<&'static str>,
+    pub(super) when: When,
 }
+
+/// What most entries have in common.
+const FEATURE: Feature = Feature { id: "", name: "", line: "", pictures: [&[], &[]], shows: Shows::Command(""), turn_on: None, when: When::Always };
 
 /// The entries of one heading.
 pub(super) struct Section {
@@ -73,18 +86,94 @@ macro_rules! pictures {
     };
 }
 
-/// The entry the list has only while the window offers AI Enlarge.
-pub(super) const AI_ENLARGE: &str = "0.28.aiEnlarge";
-/// The entry the list has only in a build that reads AVIF.
-pub(super) const AVIF: &str = "0.28.avif";
-
 /// The entries of this version, in the order the list shows them.
 pub(super) const SECTIONS: &[Section] = &[
-    Section { title: tl_later!("Canvas and Drawing"), features: DRAWING },
-    Section { title: tl_later!("Type and Fonts"), features: TYPE },
-    Section { title: tl_later!("Color, Images and 3D"), features: COLOR },
+    Section { title: tl_later!("Try These First"), features: FIRST },
+    Section { title: tl_later!("Drawing"), features: DRAWING },
+    Section { title: tl_later!("Type and Color"), features: TYPE_AND_COLOR },
+    Section { title: tl_later!("Everyday"), features: EVERYDAY },
     Section { title: tl_later!("Files"), features: FILES },
-    Section { title: tl_later!("Workspace"), features: WORKSPACE },
+];
+
+const FIRST: &[Feature] = &[
+    // On the web, the panel only links to the desktop app.
+    #[cfg(not(target_arch = "wasm32"))]
+    Feature {
+        id: "0.28.generateImage",
+        name: tl_later!("Generate Image"),
+        line: tl_later!(
+            "Describe a picture and place it in your drawing. It needs an ArtCraft sign-in, and each picture uses credits. The ArtCraft Library panel has the pictures of your account."
+        ),
+        pictures: pictures!("generate-image"),
+        shows: Shows::Panel(crate::artcraft_generate::ID),
+        when: When::ArtCraft,
+        ..FEATURE
+    },
+    Feature {
+        id: "0.28.materialsAndReflections",
+        name: tl_later!("3D Materials and Reflections"),
+        line: tl_later!(
+            "Cover 3D objects in wood, marble, stone and more. Environment, on the Lighting tab of a 3D effect, sets what a surface reflects, such as a sunset."
+        ),
+        pictures: pictures!("reflections"),
+        shows: Shows::Command("ui.threeDMaterials"),
+        ..FEATURE
+    },
+    Feature {
+        id: "0.28.drawingsToFont",
+        name: tl_later!("Turn Your Drawings into a Font"),
+        #[cfg(not(target_arch = "wasm32"))]
+        line: tl_later!(
+            "Select the letters you drew and add them all to a font in one step. Create Font also spaces and kerns the font, and installs it."
+        ),
+        // The web build cannot install a font.
+        #[cfg(target_arch = "wasm32")]
+        line: tl_later!("Select the letters you drew and add them all to a font in one step. Create Font also spaces and kerns the font."),
+        pictures: pictures!("drawn-font"),
+        shows: Shows::CreateFont(SettingsTab::Glyphs),
+        ..FEATURE
+    },
+    Feature {
+        id: "0.28.fitTextToPath",
+        name: tl_later!("Fit Text to Path"),
+        line: tl_later!(
+            "Select a text object, choose Type › Fit Text to Path and click a path. The text runs along it, and the path keeps its look."
+        ),
+        pictures: pictures!("fit-text"),
+        shows: Shows::MenuRow("type.fitTextToPath"),
+        ..FEATURE
+    },
+    Feature {
+        id: "0.28.newEffects",
+        name: tl_later!("New Effects"),
+        line: tl_later!(
+            "Vector Bevel gives shapes and type a carved edge that you can still change. Six Artistic effects, such as Neon Glow and Plastic Wrap, now follow the tones and edges of your art."
+        ),
+        pictures: pictures!("new-effects"),
+        shows: Shows::EffectRow("stylize.vectorBevel"),
+        ..FEATURE
+    },
+    Feature {
+        id: "0.28.shapesFitTogether",
+        name: tl_later!("Shapes That Fit Together"),
+        line: tl_later!(
+            "The Shared Points tool moves a corner or an edge in every shape that shares it. Turn on Push Together to get buttons in the Align panel that slide objects until they touch."
+        ),
+        pictures: pictures!("shared-points"),
+        shows: Shows::Tool("sharedPoints"),
+        turn_on: Some("alignPushTogether"),
+        ..FEATURE
+    },
+    Feature {
+        id: "0.28.newIcons",
+        name: tl_later!("New Icons"),
+        line: tl_later!(
+            "Hundreds of icons are redrawn, and many more menu commands show an icon on your own toolbars. Tool Icon Size makes the tools larger."
+        ),
+        pictures: pictures!("new-icons"),
+        shows: Shows::Setting("toolIconSize"),
+        ..FEATURE
+    },
 ];
 
 const DRAWING: &[Feature] = &[
@@ -94,41 +183,25 @@ const DRAWING: &[Feature] = &[
         line: tl_later!("Draw as far out as you like. In New Document, set Canvas to Infinite under Advanced Options."),
         pictures: pictures!("infinite-canvas"),
         shows: Shows::Command("file.newDialog"),
+        ..FEATURE
     },
     Feature {
-        id: "0.28.pushTogether",
-        name: tl_later!("Push Together"),
-        line: tl_later!("Slide objects together until their outlines touch. Turn it on to show the buttons in the Align panel."),
-        pictures: pictures!("push-together"),
-        shows: Shows::PanelWithSetting { panel: "align", setting: "alignPushTogether", row: option_rows::PUSH_TOGETHER },
+        id: "0.28.hexGrid",
+        name: tl_later!("Repeater Hex Grid"),
+        line: tl_later!("Repeat a shape in a hexagon grid. Hexagons fit together with the same gap on all sides."),
+        pictures: pictures!("hex-grid"),
+        shows: Shows::Panel(panels::repeater::ID),
+        ..FEATURE
     },
     Feature {
-        id: "0.28.outsideEdges",
-        name: tl_later!("Align to Outside Edges"),
-        line: tl_later!("Put objects against the outside of the key object or the artboard. Turn it on to show the buttons in the Align panel."),
-        pictures: pictures!("outside-edges"),
-        shows: Shows::PanelWithSetting { panel: "align", setting: "alignOutsideEdges", row: option_rows::OUTSIDE_EDGES },
-    },
-    Feature {
-        id: "0.28.snappingPresets",
-        name: tl_later!("Snapping Presets"),
-        line: tl_later!("Change all the snapping switches at once for normal, grid, pixel or glyph work, in View › Snapping › Presets."),
-        pictures: pictures!("snapping-presets"),
-        shows: Shows::MenuRow("view.snappingPreset"),
-    },
-    Feature {
-        id: "0.28.levelGuides",
-        name: tl_later!("Level Guides While Rotating"),
-        line: tl_later!("With Smart Guides on, a guide appears when an edge of the object is level or upright as you rotate it."),
-        pictures: pictures!("level-guides"),
-        shows: Shows::Setting("rotationLevelGuides"),
-    },
-    Feature {
-        id: "0.28.pathLength",
-        name: tl_later!("Path Length Panel"),
-        line: tl_later!("See how long the selected paths are. Type another length to scale them to it."),
-        pictures: pictures!("path-length"),
-        shows: Shows::Panel(panels::path_length::ID),
+        id: "0.28.livelierBrushes",
+        name: tl_later!("Livelier Brushes"),
+        line: tl_later!(
+            "The size, angle and roundness of the Blob Brush can change at random or with your pen. Calligraphic, Art and Pattern brush strokes follow the Width tool."
+        ),
+        pictures: pictures!("brushes"),
+        shows: Shows::ToolOptions("blobBrush"),
+        ..FEATURE
     },
     Feature {
         id: "0.28.duplicateLinked",
@@ -136,177 +209,137 @@ const DRAWING: &[Feature] = &[
         line: tl_later!("Object › Duplicate Linked turns art into a symbol and adds a second copy, so that one edit changes both."),
         pictures: pictures!("duplicate-linked"),
         shows: Shows::MenuRow("symbol.duplicateLinked"),
+        ..FEATURE
     },
     Feature {
-        id: "0.28.blobBrushVariations",
-        name: tl_later!("Blob Brush Variations"),
-        line: tl_later!("Let the size, angle and roundness of the Blob Brush change at random or with your pen."),
-        pictures: pictures!("blob-brush"),
-        shows: Shows::ToolOptions("blobBrush"),
+        id: "0.28.smarterGuides",
+        name: tl_later!("Smarter Guides"),
+        line: tl_later!(
+            "Turn on Level Guides While Rotating to see when an edge is level or upright. Points also snap to the middle of a segment, and curves snap to where they touch."
+        ),
+        pictures: pictures!("level-guides"),
+        shows: Shows::Setting("rotationLevelGuides"),
+        turn_on: Some("rotationLevelGuides"),
+        ..FEATURE
     },
     Feature {
-        id: "0.28.hexGrid",
-        name: tl_later!("Repeater Hex Grid"),
-        line: tl_later!("Repeat a shape in a hexagon grid with the same gap on all sides."),
-        pictures: pictures!("hex-grid"),
-        shows: Shows::Panel(panels::repeater::ID),
+        id: "0.28.sliceShapes",
+        name: tl_later!("Slice Shapes"),
+        line: tl_later!(
+            "Cut a piece out of a parametric shape. Set Slice Start and Slice End in the panel, or drag the handles of the Parametric Shape tool. Reverse Slice keeps the other part."
+        ),
+        pictures: pictures!("slices"),
+        shows: Shows::Panel(addons::pathtools::shape::ID),
+        ..FEATURE
     },
 ];
 
-const TYPE: &[Feature] = &[
-    // The web build has no Fonts panel.
+const TYPE_AND_COLOR: &[Feature] = &[
+    // The web build has no Fonts panel and downloads no fonts.
     #[cfg(not(target_arch = "wasm32"))]
     Feature {
-        id: "0.28.fontsPanel",
-        name: tl_later!("Fonts Panel"),
-        line: tl_later!("Browse free fonts with your own text as the sample, and install them without leaving the app."),
+        id: "0.28.freeFonts",
+        name: tl_later!("Free Fonts in the App"),
+        line: tl_later!(
+            "Browse free fonts in the Fonts panel with your own text as the sample, and install them. Missing Fonts offers downloads for the fonts a document lacks."
+        ),
         pictures: pictures!("fonts-panel"),
         shows: Shows::Panel(panels::FONTS_ID),
+        ..FEATURE
     },
     Feature {
-        id: "0.28.compareFonts",
-        name: tl_later!("Compare Fonts"),
-        line: tl_later!("See the selected text in two to six fonts side by side on the canvas, and click the one to keep."),
+        id: "0.28.findFont",
+        name: tl_later!("Find the Right Font"),
+        #[cfg(not(target_arch = "wasm32"))]
+        line: tl_later!(
+            "Compare Fonts shows your text in two to six fonts on the canvas. The Retype panel looks for the font in a picture, and lists similar fonts to download."
+        ),
+        #[cfg(target_arch = "wasm32")]
+        line: tl_later!("Compare Fonts shows your text in two to six fonts on the canvas. The Retype panel looks for the font in a picture."),
         pictures: pictures!("compare-fonts"),
         shows: Shows::MenuRow(dialogs::compare_fonts::CMD),
-    },
-    Feature {
-        id: "0.28.ruby",
-        name: tl_later!("Ruby Text"),
-        line: tl_later!("Set small readings above or beside characters. Turn it on to show the Ruby section in the Character panel."),
-        pictures: pictures!("ruby"),
-        shows: Shows::PanelWithSetting { panel: "character", setting: "showEastAsianOptions", row: option_rows::EAST_ASIAN },
-    },
-    // A web page cannot read the folder beside a document.
-    #[cfg(not(target_arch = "wasm32"))]
-    Feature {
-        id: "0.28.documentFonts",
-        name: tl_later!("Document Fonts"),
-        line: tl_later!("Turn it on to use the fonts in the Fonts folder beside a document as it opens. Nothing is installed."),
-        pictures: pictures!("document-fonts"),
-        shows: Shows::Setting("loadDocumentFonts"),
+        ..FEATURE
     },
     #[cfg(not(target_arch = "wasm32"))]
     Feature {
-        id: "0.28.similarFonts",
-        name: tl_later!("Similar Fonts to Download"),
-        line: tl_later!("When none of your fonts match some lettering, the Retype panel lists fonts like it that you can download."),
-        pictures: pictures!("similar-fonts"),
-        shows: Shows::Panel(panels::retype::ID),
-    },
-    Feature {
-        id: "0.28.fontFromArt",
-        name: tl_later!("Create Font from Your Artwork"),
-        line: tl_later!("Select the letters you drew and add them all to your font as characters in one step."),
-        pictures: pictures!("font-from-art"),
-        shows: Shows::CreateFont(SettingsTab::Glyphs),
-    },
-    Feature {
-        id: "0.28.autoKern",
-        name: tl_later!("Auto Space and Kern"),
-        line: tl_later!("Space and kern a whole font in one step, on the Kerning tab of Create Font."),
-        pictures: pictures!("auto-kern"),
-        shows: Shows::CreateFont(SettingsTab::Kerning),
-    },
-    // The web build cannot install a font.
-    #[cfg(not(target_arch = "wasm32"))]
-    Feature {
-        id: "0.28.installFont",
-        name: tl_later!("Install Your Font"),
-        line: tl_later!("Install the font you draw in Create Font, and set type in it right away."),
-        pictures: pictures!("install-font"),
-        shows: Shows::CreateFont(SettingsTab::Glyphs),
-    },
-];
-
-const COLOR: &[Feature] = &[
-    Feature {
-        id: "0.28.materialLibrary",
-        name: tl_later!("3D Material Library"),
-        line: tl_later!("Cover 3D objects in wood, marble, stone and more from the 3D and Materials panel."),
-        pictures: pictures!("material-library"),
-        shows: Shows::Command("ui.threeDMaterials"),
-    },
-    Feature {
-        id: "0.28.materialExport",
-        name: tl_later!("3D Export with Materials"),
-        line: tl_later!("Export 3D Object keeps the materials of the library in glTF, USDZ, USDA and OBJ files."),
-        pictures: pictures!("material-export"),
-        shows: Shows::Panel(panels::three_d::ID),
-    },
-    // The web build cannot run the model.
-    #[cfg(not(target_arch = "wasm32"))]
-    Feature {
-        id: AI_ENLARGE,
-        name: tl_later!("AI Enlarge in Image Trace"),
-        line: tl_later!("Small pictures are enlarged before the trace, for cleaner edges. It needs an ArtCraft sign-in and uses no credits."),
-        pictures: pictures!("ai-enlarge"),
-        shows: Shows::Panel("imageTrace"),
-    },
-    Feature {
-        id: "0.28.convertToCmy",
-        name: tl_later!("Convert to CMY"),
-        line: tl_later!("Edit › Edit Colors › Convert to CMY mixes colors from cyan, magenta and yellow, with no black ink."),
-        pictures: pictures!("convert-to-cmy"),
-        shows: Shows::MenuRow("edit.colors.toCMY"),
-    },
-    #[cfg(not(target_arch = "wasm32"))]
-    Feature {
-        id: "0.28.pickOutside",
-        name: tl_later!("Pick Colors Outside the Window"),
-        line: tl_later!("Press in the document with the Eyedropper, and let go outside the window to pick a color on the screen."),
+        id: "0.28.colorsAtHand",
+        name: tl_later!("Colors Close at Hand"),
+        line: tl_later!(
+            "Press in the document with the Eyedropper, and let go outside the window to pick a color on the screen. The Swatch Strip can be one column wide, and libraries keep color themes."
+        ),
         pictures: pictures!("pick-outside"),
         shows: Shows::Tool("eyedropper"),
+        when: When::ScreenColors,
+        ..FEATURE
     },
     Feature {
-        id: "0.28.slimSwatchStrip",
-        name: tl_later!("Slim Swatch Strip"),
-        line: tl_later!("Drag the Swatch Strip narrow to keep your swatches in one column beside the drawing."),
+        id: "0.28.swatchStrip",
+        name: tl_later!("Colors Close at Hand"),
+        line: tl_later!("Drag the Swatch Strip narrow to keep your swatches in one column. Libraries keep color themes for any document."),
         pictures: pictures!("swatch-strip"),
         shows: Shows::Panel(panels::swatch_strip::ID),
+        when: When::NoScreenColors,
+        ..FEATURE
     },
-];
-
-const FILES: &[Feature] = &[
     Feature {
-        id: "0.28.freehand",
-        name: tl_later!("FreeHand Files"),
-        line: tl_later!("Open drawings from FreeHand 8 to 11 with their layers, paths and type to edit."),
-        pictures: pictures!("freehand"),
-        shows: Shows::MenuRow("file.open"),
+        id: "0.28.swatchGradients",
+        name: tl_later!("Gradients from Your Swatches"),
+        line: tl_later!("Select two or more color swatches, or a group of them, and choose Make Gradient in the menu of the Swatches panel."),
+        pictures: pictures!("swatch-gradient"),
+        shows: Shows::Panel("swatches"),
+        ..FEATURE
     },
-    // The web build does not read AVIF.
     #[cfg(not(target_arch = "wasm32"))]
     Feature {
-        id: AVIF,
-        name: tl_later!("AVIF Images"),
-        line: tl_later!("Open AVIF pictures, or place them in a document, linked or embedded."),
-        pictures: pictures!("avif"),
-        shows: Shows::MenuRow("file.place"),
+        id: "0.28.cleanerTrace",
+        name: tl_later!("Cleaner Image Trace"),
+        line: tl_later!(
+            "AI Enlarge makes a small picture larger before the trace, with an ArtCraft sign-in and no credits. Variable Width, a check box that starts off, keeps the widths of lines you trace as strokes."
+        ),
+        pictures: pictures!("image-trace"),
+        shows: Shows::Panel("imageTrace"),
+        when: When::AiEnlarge,
+        ..FEATURE
+    },
+    Feature {
+        id: "0.28.cleanerTrace",
+        name: tl_later!("Cleaner Image Trace"),
+        line: tl_later!("Variable Width, a check box that starts off in the Image Trace panel, keeps the widths of lines you trace as strokes."),
+        pictures: pictures!("image-trace"),
+        shows: Shows::Panel("imageTrace"),
+        when: When::NoAiEnlarge,
+        ..FEATURE
     },
 ];
 
-const WORKSPACE: &[Feature] = &[
+const EVERYDAY: &[Feature] = &[
+    Feature {
+        id: "0.28.getWorkBack",
+        name: tl_later!("Get Your Work Back"),
+        line: tl_later!(
+            "File › Reopen Closed Document brings back a document with its undo steps and unsaved changes. Bookmarks in the History panel keep states to go back to."
+        ),
+        pictures: pictures!("reopen-closed"),
+        shows: Shows::MenuRow(closed_docs::LAST),
+        ..FEATURE
+    },
     Feature {
         id: "0.28.actionStudio",
         name: tl_later!("Action Studio"),
         line: tl_later!("Press Record, and what you do becomes a list of steps. Play them again, group them, or save them as an action."),
         pictures: pictures!("action-studio"),
         shows: Shows::Panel(panels::action_studio::ID),
+        ..FEATURE
     },
+    // A web page has one window.
+    #[cfg(not(target_arch = "wasm32"))]
     Feature {
-        id: "0.28.bookmarks",
-        name: tl_later!("History Bookmarks"),
-        line: tl_later!("Keep a state of your drawing with a name, a note and a picture, and go back to it from the History panel."),
-        pictures: pictures!("bookmarks"),
-        shows: Shows::Panel("history"),
-    },
-    Feature {
-        id: "0.28.reopenClosed",
-        name: tl_later!("Reopen Closed Document"),
-        line: tl_later!("Bring back a document you closed, with its undo steps and unsaved changes, from the File menu."),
-        pictures: pictures!("reopen-closed"),
-        shows: Shows::MenuRow(closed_docs::LAST),
+        id: "0.28.dragBetweenWindows",
+        name: tl_later!("Drag Art Between Windows"),
+        line: tl_later!("Give a document a window of its own with Window › Arrange › Float in Window, and drag art from one window to another."),
+        pictures: pictures!("drag-windows"),
+        shows: Shows::MenuRow("window.arrange.floatInWindow"),
+        ..FEATURE
     },
     Feature {
         id: "0.28.quickActions",
@@ -314,44 +347,72 @@ const WORKSPACE: &[Feature] = &[
         line: tl_later!("Keep the buttons for what you have selected in a panel of their own."),
         pictures: pictures!("quick-actions"),
         shows: Shows::Panel(panels::properties::QUICK_ACTIONS_ID),
+        ..FEATURE
     },
     Feature {
-        id: "0.28.libraryThemes",
-        name: tl_later!("Library Color Themes and Text"),
-        line: tl_later!("Keep color groups and text in your libraries, and use them in any document."),
-        pictures: pictures!("library-themes"),
-        shows: Shows::Panel("libraries"),
+        id: "0.28.findSetting",
+        name: tl_later!("Find Any Setting"),
+        line: tl_later!("Turn it on, and Help › Search Commands also finds settings inside panels, dialogs and Preferences."),
+        pictures: pictures!("find-setting"),
+        shows: Shows::Setting("searchFindsSettings"),
+        turn_on: Some("searchFindsSettings"),
+        ..FEATURE
     },
     Feature {
-        id: "0.28.toolIconSize",
-        name: tl_later!("Tool Icon Size"),
-        line: tl_later!("Make the tools larger while the rest of the window keeps its size."),
-        pictures: pictures!("tool-icon-size"),
-        shows: Shows::Setting("toolIconSize"),
-    },
-    Feature {
-        id: "0.28.toolSettings",
-        name: tl_later!("Settings Beside Your Tools"),
+        id: "0.28.touchControls",
+        name: tl_later!("Touch Controls"),
         line: tl_later!(
-            "The Control bar has the settings of the Pen, Direct Selection, Curvature and Scissors tools. Others are in the options of their tool."
+            "The Touch workspace has a Document Bar with larger artboard and zoom buttons. Window › Document Bar shows it in any workspace."
         ),
-        pictures: pictures!("tool-settings"),
-        shows: Shows::BarTool("pen"),
+        pictures: pictures!("document-bar"),
+        shows: Shows::MenuRow("window.documentBar"),
+        ..FEATURE
+    },
+];
+
+const FILES: &[Feature] = &[
+    Feature {
+        id: "0.28.exportEach",
+        name: tl_later!("Export Every Object at Once"),
+        line: tl_later!("File › Export Selection as Multiple Assets makes an asset of each object you select, ready to export in one go."),
+        pictures: pictures!("export-assets"),
+        shows: Shows::MenuRow("file.exportSelectionMultiple"),
+        ..FEATURE
     },
     Feature {
-        id: "0.28.smartGuidesMenu",
-        name: tl_later!("Smart Guides Menu"),
-        line: tl_later!("Choose which guides, labels and angles appear, from a menu in the status bar, the Control bar and View."),
-        pictures: pictures!("smart-guides-menu"),
-        shows: Shows::MenuRow("view.smartGuides"),
-    },
-    Feature {
-        id: "0.28.optionsNearby",
-        name: tl_later!("Grid, Artboard and Angle Controls"),
+        id: "0.28.modelExport",
+        name: tl_later!("3D Models for Other Apps"),
         line: tl_later!(
-            "Properties has Grid Options, Constrain Angle and the Artboard tool's options, the zoom menu has Print Size, and panel menus show hidden buttons."
+            "Export 3D Object puts the objects you select in the Asset Export panel, which writes glTF, USDZ, USDA and OBJ files with your materials."
         ),
-        pictures: pictures!("artboard-options"),
-        shows: Shows::ArtboardTool { setting: "moveLockedWithArtboard" },
+        pictures: pictures!("model-export"),
+        shows: Shows::Panel(panels::three_d::ID),
+        ..FEATURE
+    },
+    Feature {
+        id: "0.28.freehand",
+        name: tl_later!("FreeHand Files"),
+        line: tl_later!("Open drawings from FreeHand 8 to 11 with their layers, paths and type to edit."),
+        pictures: pictures!("freehand"),
+        shows: Shows::MenuRow("file.open"),
+        ..FEATURE
+    },
+    Feature {
+        id: "0.28.avifAndJpegXl",
+        name: tl_later!("AVIF and JPEG XL Images"),
+        line: tl_later!("Open AVIF and JPEG XL pictures, or place them in a document. JPEG XL export is lossless and keeps transparency."),
+        pictures: pictures!("avif"),
+        shows: Shows::MenuRow("file.open"),
+        when: When::Avif,
+        ..FEATURE
+    },
+    Feature {
+        id: "0.28.avifAndJpegXl",
+        name: tl_later!("JPEG XL Images"),
+        line: tl_later!("Open JPEG XL pictures, or place them in a document. JPEG XL export is lossless and keeps transparency."),
+        pictures: pictures!("jpeg-xl"),
+        shows: Shows::MenuRow("file.open"),
+        when: When::NoAvif,
+        ..FEATURE
     },
 ];

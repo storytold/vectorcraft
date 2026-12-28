@@ -25,49 +25,53 @@ fn list_of(mut app: VectorcraftApp) -> Panel {
     crate::i18n::set_current(Lang::EN);
     app.run(COMMAND, json!({})).expect("the command opens the list");
     let mut panel = Panel::new(app, show);
-    panel.exact_window(vec2(900.0, 1400.0));
+    panel.exact_window(vec2(900.0, 1600.0));
     for _ in 0..4 {
         panel.frame();
     }
     panel
 }
 
-/// The entry that shows the setting `rotationLevelGuides`.
-const GUIDES: &str = "Level Guides While Rotating";
+/// The entry that shows the setting `rotationLevelGuides`, and the setting's row in Preferences.
+const GUIDES: [&str; 2] = ["Smarter Guides", "Level Guides While Rotating"];
 
-/// Every feature of the list.
-fn features() -> impl Iterator<Item = &'static Feature> {
-    SECTIONS.iter().flat_map(|section| section.features)
+/// What the list has in a window that offers `ai_enlarge`, uses `artcraft` and picks no color outside itself.
+fn features(ai_enlarge: bool, artcraft: bool) -> Vec<&'static Feature> {
+    shown(MadeFor { lang: Lang::EN, ai_enlarge, artcraft, screen_colors: false }).map(|(_, feature)| feature).collect()
+}
+
+/// The window uses ArtCraft with nobody signed in, and has the model of AI Enlarge. Nothing is sent.
+fn offer_everything(app: &mut VectorcraftApp) {
+    crate::artcraft_account::stand_in::person(app, false);
+    ai_enlarge::tests::stand(app, ai_enlarge::tests::Does::Enlarges);
 }
 
 /// The entries name panels, commands, settings and tools by their ids, and one that no longer exists opens nothing.
 #[test]
 fn every_entry_opens_what_it_names() {
     crate::i18n::set_current(Lang::EN);
-    for Feature { id: entry, shows, .. } in features() {
+    for Feature { id: entry, shows, .. } in SECTIONS.iter().flat_map(|section| section.features) {
         let mut app = crate::testing::windowed(app());
+        offer_everything(&mut app);
         let shown = show_me(&mut app, *shows);
         assert!(shown.is_ok(), "{entry}: {shown:?}");
         let dialog = app.dialogs().is_some_and(|host| host.with(|h| !h.open_dialogs().is_empty()));
+        let help = &app.ui.discover;
+        let picked = help.selected.and_then(|at| help.results.get(at)).filter(|hit| !hit.path.is_empty());
         match *shows {
             Shows::Panel(id) => assert!(panel_docking::visible(&app, id), "{entry}: the panel shows"),
-            Shows::Setting(_) | Shows::PanelWithSetting { .. } => assert!(app.prefs.is_some(), "{entry}: Preferences is open"),
+            Shows::Setting(_) => assert!(app.prefs.is_some(), "{entry}: Preferences is open"),
             Shows::Command("ui.threeDMaterials") => assert!(panel_docking::visible(&app, panels::three_d::ID), "{entry}: the panel shows"),
             Shows::Command(_) | Shows::ToolOptions(_) => assert!(dialog, "{entry}: its dialog is open"),
             Shows::Tool(id) => assert_eq!(app.session.tool_id(), id, "{entry}: the tool is chosen"),
-            Shows::BarTool(id) => {
-                assert_eq!(app.session.tool_id(), id, "{entry}: the tool is chosen");
-                assert!(app.ui.control_bar, "{entry}: the bar with its options shows");
-            }
-            Shows::ArtboardTool { .. } => {
-                assert_eq!(app.session.tool_id(), "artboard", "{entry}: the tool is chosen");
-                assert!(panel_docking::visible(&app, "properties"), "{entry}: the panel with its options shows");
-            }
             Shows::MenuRow(id) => {
                 assert!(panel_docking::visible(&app, panels::discover::ID), "{entry}: the Help panel shows");
-                let help = &app.ui.discover;
-                let picked = help.selected.and_then(|at| help.results.get(at));
-                assert!(picked.is_some_and(|hit| hit.id == id && !hit.path.is_empty()), "{entry}: Help tells where the row is: {picked:?}");
+                assert_eq!(picked.map(|hit| hit.id.as_str()), Some(id), "{entry}: Help tells where the row is");
+            }
+            Shows::EffectRow(id) => {
+                assert!(panel_docking::visible(&app, panels::discover::ID), "{entry}: the Help panel shows");
+                let effect = vectorcraft_effects::effect_catalog().into_iter().find(|effect| effect.id == id).expect("the effect exists");
+                assert_eq!(picked.map(|hit| hit.label.as_str()), Some(effect.label), "{entry}: Help tells where the row is");
             }
             Shows::CreateFont(tab) => {
                 assert!(app.ui.font_studio.as_ref().is_some_and(|studio| studio.open), "{entry}: Create Font is open");
@@ -77,13 +81,48 @@ fn every_entry_opens_what_it_names() {
     }
 }
 
+/// A Turn On switch shows only for a setting that is on or off, and an entry has one only for a setting that starts off.
+#[test]
+fn the_turn_on_switches_are_for_settings_that_start_off() {
+    let prefs = app().session.prefs.to_json();
+    let switches: Vec<&str> = features(true, true).iter().filter_map(|feature| feature.turn_on).collect();
+    assert!(!switches.is_empty());
+    for key in switches {
+        assert_eq!(prefs.get(key), Some(&json!(false)), "{key}");
+    }
+}
+
+/// What a window does not offer leaves its entry out, or the entry tells of the other features in it. An id shows once.
+#[test]
+fn the_entries_are_of_what_the_window_offers() {
+    let has = |list: &[&Feature], id: &str| list.iter().any(|feature| feature.id == id);
+    for (ai_enlarge, artcraft) in [(false, false), (false, true), (true, true)] {
+        let list = features(ai_enlarge, artcraft);
+        assert_eq!(has(&list, "0.28.generateImage"), artcraft);
+        let ids: std::collections::HashSet<&str> = list.iter().map(|feature| feature.id).collect();
+        assert_eq!(ids.len(), list.len());
+        assert_eq!(list.len(), features(true, true).len() - usize::from(!artcraft), "only Generate Image goes");
+        let trace = list.iter().find(|feature| feature.id == "0.28.cleanerTrace").expect("Image Trace has an entry");
+        assert_eq!(trace.line.contains("AI Enlarge"), ai_enlarge);
+    }
+    for screen_colors in [false, true] {
+        let mut colors = shown(MadeFor { lang: Lang::EN, ai_enlarge: true, artcraft: true, screen_colors })
+            .filter(|(_, feature)| feature.name == "Colors Close at Hand");
+        let (_, feature) = colors.next().expect("the colors have an entry");
+        assert_eq!(feature.line.contains("Eyedropper"), screen_colors);
+        // A drawn picture is kept under the entry's id, so each of the two has its own.
+        assert_eq!(feature.id == "0.28.colorsAtHand", screen_colors);
+        assert!(colors.next().is_none(), "there is one entry about the colors");
+    }
+}
+
 #[test]
 fn show_me_closes_the_list_and_opens_the_feature() {
     let mut panel = list_of(app());
-    panel.click("Show Me: Path Length Panel");
+    panel.click("Show Me: Repeater Hex Grid");
     let app = panel.app();
     assert!(!app.whats_new.open, "the list is out of the way");
-    assert!(panel_docking::visible(&app, panels::path_length::ID));
+    assert!(panel_docking::visible(&app, panels::repeater::ID));
 }
 
 /// The list is drawn before Preferences. Preferences stays scrolled to its setting when the list closes.
@@ -101,26 +140,13 @@ fn preferences_stays_at_its_setting_when_the_list_closes() {
     for _ in 0..60 {
         panel.frame();
     }
-    // The list names the feature too, so the row is found by its role.
-    let row_in_view = |panel: &Panel| panel.seen_rect_role(GUIDES, Role::CHECK_BOX).is_some_and(|rect| rect.is_positive());
+    let row_in_view = |panel: &Panel| panel.seen_rect_role(GUIDES[1], Role::CHECK_BOX).is_some_and(|rect| rect.is_positive());
     assert!(row_in_view(&panel), "Preferences scrolls to the row");
     panel.app().whats_new.open = false;
     for _ in 0..60 {
         panel.frame();
     }
     assert!(row_in_view(&panel), "the row stays in view");
-}
-
-/// The Control bar is off by default, and its panel menu can leave out the tool options.
-#[test]
-fn show_me_shows_the_tool_options_of_a_hidden_control_bar() {
-    let mut app = app();
-    app.ui.control_bar = false;
-    app.run("window.control.options", json!({"group": "toolOptions", "visible": false})).expect("the group is off");
-    assert!(show_me(&mut app, Shows::BarTool("pen")).is_ok());
-    assert_eq!(app.session.tool_id(), "pen");
-    assert!(app.ui.control_bar);
-    assert!(app.ui.control_bar_hidden_groups.is_empty());
 }
 
 /// The Home screen covers the drawing, where the tool works.
@@ -148,7 +174,8 @@ fn a_dialog_that_opens_beside_the_list_leaves_its_scroll_position() {
     for _ in 0..4 {
         panel.frame();
     }
-    let last = "Show Me: Grid, Artboard and Angle Controls";
+    // Its name depends on whether the build reads AVIF.
+    let last = &format!("Show Me: {}", features(false, false).last().expect("the list has entries").name);
     assert!(!panel.in_view(last));
     panel.key(egui::Key::End, egui::Modifiers::NONE);
     for _ in 0..60 {
@@ -160,39 +187,6 @@ fn a_dialog_that_opens_beside_the_list_leaves_its_scroll_position() {
         panel.frame();
     }
     assert!(panel.in_view(last), "the list stays at its end");
-}
-
-/// The buttons of the feature show in the panel only while its setting is on, so Show Me opens Preferences until then.
-#[test]
-fn show_me_opens_the_panel_once_the_setting_that_shows_its_buttons_is_on() {
-    let shows = features().find(|feature| feature.name == "Ruby Text").expect("the list has the entry").shows;
-    let mut app = app();
-    app.ui.character_hide_options = true;
-    assert!(!panel_docking::visible(&app, "character"));
-    assert!(show_me(&mut app, shows).is_ok());
-    assert!(app.prefs.take().is_some() && !panel_docking::visible(&app, "character"), "off: Preferences");
-    app.run("prefs.set", json!({"key": "showEastAsianOptions", "value": true})).expect("the setting is set");
-    assert!(show_me(&mut app, shows).is_ok());
-    assert!(app.prefs.is_none() && panel_docking::visible(&app, "character"), "on: the panel");
-    assert!(!app.ui.character_hide_options, "Hide Options ends");
-}
-
-/// Without the Control bar, only the Properties panel shows the Artboard tool's Include Locked and Hidden.
-#[test]
-fn show_me_opens_the_panel_with_the_artboard_tools_options() {
-    let shows = features().find(|feature| feature.name == "Grid, Artboard and Angle Controls").expect("the list has the entry").shows;
-    let mut app = app();
-    app.ui.control_bar = false;
-    app.run("window.panel.close", json!({"panel": "properties"})).expect("the panel closes");
-    assert!(!panel_docking::visible(&app, "properties"));
-    assert!(show_me(&mut app, shows).is_ok());
-    assert_eq!(app.session.tool_id(), "artboard");
-    assert!(panel_docking::visible(&app, "properties"));
-    assert!(app.prefs.is_none());
-
-    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
-    assert!(show_me(&mut app, shows).is_ok());
-    assert!(app.prefs.is_some(), "with no document open, Preferences has the setting");
 }
 
 /// A panel that is open but minimized to its title bar shows none of the feature.
@@ -219,21 +213,21 @@ fn show_me_closes_a_flyout_that_hides_the_floating_help_panel() {
     assert_eq!(app.ui.open_panel, None);
 }
 
-/// Image Trace has no AI Enlarge where the build has no model service or ArtCraft is turned off.
+/// Generate Image is not in the app while Use ArtCraft in This App is off.
 #[test]
-fn ai_enlarge_is_listed_only_while_the_window_offers_it() {
+fn the_list_follows_what_the_window_offers() {
     let mut app = app();
-    let without = listed(&mut app).entries().len();
-    crate::artcraft_account::stand_in::person(&mut app, false);
-    let _service = ai_enlarge::tests::stand(&mut app, ai_enlarge::tests::Does::Enlarges);
-    assert!(ai_enlarge::offered(&app));
-    assert_eq!(listed(&mut app).entries().len(), without + 1);
+    offer_everything(&mut app);
+    let with = listed(&mut app).entries().len();
+    app.ui.artcraft.on = false;
+    assert_eq!(listed(&mut app).entries().len(), with - 1);
 }
 
 #[test]
 fn a_command_no_menu_has_opens_nothing() {
     let mut app = app();
     assert!(show_me(&mut app, Shows::MenuRow("no.such.command")).is_err());
+    assert!(show_me(&mut app, Shows::EffectRow("no.such.effect")).is_err());
     assert_eq!(app.ui.discover.query, "", "the search in the Help panel stays as it was");
 }
 
@@ -271,7 +265,7 @@ fn show_me_ends_presentation_mode() {
 #[test]
 fn show_me_opens_preferences_at_the_settings_page() {
     let mut panel = list_of(app());
-    panel.click(&format!("Show Me: {GUIDES}"));
+    panel.click(&format!("Show Me: {}", GUIDES[0]));
     assert_eq!(prefs_dialog::page(&panel.app()), Some("Smart Guides"));
 }
 
@@ -279,6 +273,7 @@ fn show_me_opens_preferences_at_the_settings_page() {
 fn turn_on_sets_the_setting_and_leaves_the_list_open() {
     let mut app = app();
     prefs_dialog::open_at(&mut app, "alignPushTogether").expect("Preferences has the setting");
+    app.run("ui.align.hideOptions", json!({})).expect("the Align panel hides its options");
     let mut panel = list_of(app);
     let on = |panel: &Panel| panel.app().session.prefs.to_json()["alignPushTogether"].as_bool();
     let in_window = |panel: &Panel| prefs_dialog::fields(&panel.app()).and_then(|fields| fields["alignPushTogether"].as_bool());
@@ -289,6 +284,7 @@ fn turn_on_sets_the_setting_and_leaves_the_list_open() {
         assert_eq!(on(&panel), Some(expected));
         assert_eq!(in_window(&panel), Some(expected), "the open Preferences window shows it");
         assert!(panel.app().whats_new.open);
+        assert!(!panels::align::options_hidden(&panel.app()), "the Align panel shows the options the buttons are in");
     }
 }
 
@@ -400,6 +396,6 @@ fn the_entries_follow_the_language() {
 #[test]
 fn a_picture_that_does_not_decode_is_replaced() {
     assert!(Arc::ptr_eq(&pixels(b"not a picture"), &brand::image()));
-    let [light, _] = features().next().expect("the list has entries").pictures;
+    let [light, _] = features(true, true).first().expect("the list has entries").pictures;
     assert!(!Arc::ptr_eq(&pixels(light), &brand::image()));
 }

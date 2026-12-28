@@ -1,12 +1,11 @@
 What's New pictures (the PNG files in this folder).
 
-Pictures of VectorCraft with artwork drawn for it. material-library-light.png and
-material-library-dark.png show the CC0 materials Travertine009, Wood095, Marble012 and Onyx015 from
-ambientCG (https://ambientcg.com). These pictures, each with a -light.png and a -dark.png file, show
-text in fonts under the SIL Open Font License 1.1: compare-fonts (Lato, Merriweather, Montserrat,
-Playfair Display and Poppins), fonts-panel (Merriweather and Montserrat), library-themes (Playfair
-Display), ruby (Noto Sans CJK) and similar-fonts (Noto Sans and Poppins). The pictures are licensed
-like the rest of VectorCraft, under either of
+Pictures of VectorCraft with artwork drawn for it. reflections-light.png and reflections-dark.png show
+the CC0 materials Wood095 and Marble012 from ambientCG (https://ambientcg.com). These pictures, each
+with a -light.png and a -dark.png file, show text in fonts under the SIL Open Font License 1.1:
+compare-fonts (Lato, Merriweather, Montserrat, Playfair Display and Poppins), fit-text (Poppins) and
+fonts-panel (Merriweather and Montserrat). The pictures are licensed like the rest of VectorCraft, under
+either of
 
   * Apache License, Version 2.0 (https://www.apache.org/licenses/LICENSE-2.0)
   * MIT license (https://opensource.org/licenses/MIT)

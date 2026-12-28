@@ -11,11 +11,12 @@ use egui::{ColorImage, Ui};
 use serde_json::{Value, json};
 
 use crate::i18n::Lang;
-use crate::{VectorcraftApp, ai_enlarge, brand, font_studio, panel_docking, panels, prefs_dialog};
+use crate::panels::option_rows;
+use crate::{VectorcraftApp, ai_enlarge, artcraft_generate, brand, font_studio, panel_docking, panels, prefs_dialog, screen_color};
 
 mod features;
 
-use features::{Feature, SECTIONS, Section, Shows};
+use features::{Feature, SECTIONS, Section, Shows, When};
 
 /// The command that opens the list.
 pub(crate) const COMMAND: &str = "help.whatsNew";
@@ -28,11 +29,16 @@ pub(crate) struct Runtime {
     listed: Option<(MadeFor, WhatsNew)>,
 }
 
-/// The entries differ by the interface language and by whether the window offers AI Enlarge.
+/// The entries differ by the interface language and by what the window offers.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct MadeFor {
     lang: Lang,
+    /// Image Trace offers AI Enlarge.
     ai_enlarge: bool,
+    /// The Window menu lists Generate Image.
+    artcraft: bool,
+    /// The Eyedropper can pick a color outside the window.
+    screen_colors: bool,
 }
 
 /// Opens the list; one that is open stays as it is.
@@ -43,7 +49,13 @@ pub(crate) fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
 
 /// The entries, for the list and for a [`craft::ui::patterns::whats_new::WhatsNewButton`].
 pub(crate) fn listed(app: &mut VectorcraftApp) -> &WhatsNew {
-    let now = MadeFor { lang: app.ui_language(), ai_enlarge: ai_enlarge::offered(app) };
+    let now = MadeFor {
+        lang: app.ui_language(),
+        ai_enlarge: ai_enlarge::offered(app),
+        artcraft: artcraft_generate::listed(app),
+        // In a browser, the Eyedropper does not read the screen outside the page.
+        screen_colors: cfg!(not(target_arch = "wasm32")) && screen_color::available(app),
+    };
     if app.whats_new.listed.as_ref().is_none_or(|(made, _)| *made != now) {
         app.whats_new.listed = Some((now, list(now)));
     }
@@ -78,15 +90,16 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     if !app.whats_new.open {
         return;
     }
-    let Some((_, entries)) = &app.whats_new.listed else { return };
+    let Some((made, entries)) = &app.whats_new.listed else { return };
+    let made = *made;
     let prefs = app.session.prefs.to_json();
-    let is_on = |id: &str| prefs.get(feature(id)?.shows.setting()?)?.as_bool();
+    let is_on = |id: &str| prefs.get(feature(made, id)?.turn_on?)?.as_bool();
     // Without an id scope of its own, the list would start afresh when a dialog drawn before it opens or closes.
     let open = &mut app.whats_new.open;
     let out = ui.push_id("whats new", |ui| WhatsNewDialog::new(entries).opened(Bind::bound(open)).settings(is_on).show(ui)).inner;
     let done = match (out.set, out.show_me) {
-        (Some((id, on)), _) => feature(&id).and_then(|feature| feature.shows.setting()).map(|key| prefs_dialog::set_by_command(app, key, on)),
-        (None, Some(id)) => feature(&id).map(|feature| show_me(app, feature.shows).map(|_| ())),
+        (Some((id, on)), _) => feature(made, &id).and_then(|feature| feature.turn_on).map(|key| option_rows::set_setting(app, key, on)),
+        (None, Some(id)) => feature(made, &id).map(|feature| show_me(app, feature.shows).map(|_| ())),
         (None, None) => None,
     };
     if let Some(Err(e)) = done {
@@ -103,13 +116,6 @@ fn show_me(app: &mut VectorcraftApp, shows: Shows) -> Result<Value, String> {
         Shows::Command(id) => app.run(id, json!({})),
         Shows::Panel(id) => panel_docking::reveal_tool_panel(app, id),
         Shows::Setting(key) => prefs_dialog::open_at(app, key).map(|()| Value::Null),
-        Shows::PanelWithSetting { panel, setting, row } => {
-            if app.session.prefs.to_json().get(setting).and_then(Value::as_bool) != Some(true) {
-                return show_me(app, Shows::Setting(setting));
-            }
-            app.run(row, json!({"on": true}))?;
-            show_me(app, Shows::Panel(panel))
-        }
         Shows::Tool(id) => {
             // The tool works in the drawing, which the Home screen covers.
             app.ui.home = None;
@@ -118,20 +124,9 @@ fn show_me(app: &mut VectorcraftApp, shows: Shows) -> Result<Value, String> {
             panels::learn::locate::show_status_reason(app, &located);
             Ok(located)
         }
-        Shows::BarTool(id) => {
-            app.ui.control_bar = true;
-            app.run("window.control.options", json!({"group": "toolOptions", "visible": true}))?;
-            show_me(app, Shows::Tool(id))
-        }
-        Shows::ArtboardTool { setting } => {
-            if app.session.active().is_none_or(|state| state.doc.artboards.is_empty()) {
-                return show_me(app, Shows::Setting(setting));
-            }
-            show_me(app, Shows::Panel("properties"))?;
-            show_me(app, Shows::Tool("artboard"))
-        }
         Shows::ToolOptions(id) => app.run("tool.options", json!({"tool": id})),
-        Shows::MenuRow(id) => panels::discover::show_command(app, id),
+        Shows::MenuRow(id) => panels::discover::show_command(app, id, &Value::Null),
+        Shows::EffectRow(id) => panels::discover::show_command(app, "effect.dialog", &json!({"effect": id})),
         Shows::CreateFont(tab) => {
             font_studio::open_at(app, tab);
             Ok(Value::Null)
@@ -139,25 +134,38 @@ fn show_me(app: &mut VectorcraftApp, shows: Shows) -> Result<Value, String> {
     }
 }
 
-/// The feature with the id `id`.
-fn feature(id: &str) -> Option<&'static Feature> {
-    SECTIONS.iter().flat_map(|section| section.features).find(|feature| feature.id == id)
+/// The features the list made for `made` has, each with its section.
+fn shown(made: MadeFor) -> impl Iterator<Item = (&'static Section, &'static Feature)> {
+    let avif = vectorcraft_engine::cmd::fileio::readable_format("avif").is_some();
+    let has = move |when: When| match when {
+        When::Always => true,
+        #[cfg(not(target_arch = "wasm32"))]
+        When::ArtCraft => made.artcraft,
+        #[cfg(not(target_arch = "wasm32"))]
+        When::AiEnlarge => made.ai_enlarge,
+        When::NoAiEnlarge => !made.ai_enlarge,
+        #[cfg(not(target_arch = "wasm32"))]
+        When::ScreenColors => made.screen_colors,
+        When::NoScreenColors => !made.screen_colors,
+        When::Avif => avif,
+        When::NoAvif => !avif,
+    };
+    SECTIONS.iter().flat_map(|section| section.features.iter().map(move |feature| (section, feature))).filter(move |(_, feature)| has(feature.when))
+}
+
+/// The feature with the id `id` in the list made for `made`.
+fn feature(made: MadeFor, id: &str) -> Option<&'static Feature> {
+    shown(made).map(|(_, feature)| feature).find(|feature| feature.id == id)
 }
 
 /// The entries for `made`, under the headings of their sections.
-fn list(MadeFor { lang, ai_enlarge }: MadeFor) -> WhatsNew {
-    let entry = |section: &Section, feature: &'static Feature| {
+fn list(made: MadeFor) -> WhatsNew {
+    let lang = made.lang;
+    let entries = shown(made).map(|(section, feature)| {
         let (name, line) = (crate::i18n::tr(lang, feature.name), crate::i18n::tr(lang, feature.line));
         let [light, dark] = feature.pictures.map(|png| WhatsNewPicture::decoded(move || pixels(png)));
         WhatsNewEntry::new(feature.id, name, line, light.dark(dark)).section(crate::i18n::tr(lang, section.title))
-    };
-    let avif = vectorcraft_engine::cmd::fileio::readable_format("avif").is_some();
-    let shown = |feature: &&'static Feature| match feature.id {
-        features::AI_ENLARGE => ai_enlarge,
-        features::AVIF => avif,
-        _ => true,
-    };
-    let entries = SECTIONS.iter().flat_map(|section| section.features.iter().filter(shown).map(move |feature| entry(section, feature)));
+    });
     let notes = format!("{}/releases", vectorcraft_engine::cmd::help::github_url());
     WhatsNew::new(entries).and_then(|list| list.release_notes(notes)).unwrap_or_else(|e| {
         log::error!("What's New has no entries: {e}");

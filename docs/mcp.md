@@ -10133,21 +10133,28 @@ opens the feature:
 - its panel, its dialog, its tab of Create Font or the options of its tool;
 - its tool, which is chosen and marked in the toolbar;
 - Preferences on the page of its setting. When Preferences is open already, the edits in it stay;
-- the Help panel with the feature's menu command picked, which tells where the command is, for a
-  command that needs a selection or acts at once.
+- the Help panel with the feature's menu command or effect picked, which tells where it is in the menus,
+  for a command that needs a selection or acts at once.
 
-It ends Presentation Mode first, and opens a panel that is minimized to its title bar. The entry of a
+An entry can be about several features. Its line says where they are, and Show Me opens the first one.
+
+Show Me ends Presentation Mode first, and opens a panel that is minimized to its title bar. An entry with a
 setting that is off by default has a Turn On switch, which sets it as `prefs.set` does, and an Off or
-On mark. When the setting shows buttons in a panel, Show Me opens Preferences while it is off and the
-panel once it is on.
+On mark.
 
 The bell has a dot while there are entries the list has not shown. Opening the list removes it. The
 list's "Show a dot when there is something new" check box turns the dot off for later versions. The
 first start with no saved interface state has nothing unread. The web build saves none, so there the
-list opens from the menu, the bell and Home, and the bell has no dot. The web build's list leaves out the
-features it does not have: the Fonts panel, document fonts, similar fonts, installing a font, AI
-Enlarge, picking colors outside the window and AVIF. A desktop list leaves out AI Enlarge while Image
-Trace does not offer it, for example with Use ArtCraft in This App off. The entries and their pictures are part of the app, so the list needs no network; its Release Notes link
+list opens from the menu, the bell and Home, and the bell has no dot.
+
+The list leaves out what the app does not have. The web build has no entry for Generate Image, the Fonts panel or
+dragging art between windows, and its other entries do not name installing a font, similar fonts to
+download, AI Enlarge or picking colors outside the window. In the desktop app, Generate Image has an entry
+while Use ArtCraft in This App is on, and the Image Trace entry names AI Enlarge while Image Trace offers
+it. On a system where the app cannot sample the screen, the entry about colors does not name the Eyedropper.
+In a build that cannot read AVIF, the entry about AVIF and JPEG XL is about JPEG XL only.
+
+The entries and their pictures are part of the app, so the list needs no network; its Release Notes link
 opens a web page.
 
 ## Learn panel
