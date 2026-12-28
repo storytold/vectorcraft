@@ -227,13 +227,13 @@ pub(crate) fn art_page_bounds(doc: &Document, hidden: bool) -> Option<craft_geom
 }
 
 /// Takes the hidden members out of `n` and of the groups and sublayers in it. A clipping group or
-/// layer keeps a hidden clipping path, its first member, so that no other member clips in its place.
+/// layer keeps a hidden clipping path, wherever it lies, so that no other member clips in its place.
 /// The ids of those clipping paths go to `clips`: they stay hidden, as the operation leaves them out.
 fn drop_hidden_members(n: &mut Node, clips: &mut HashSet<NodeId>) {
-    let mut clip_path = n.clips();
+    let clip_path = n.clipping_path().map(|c| c.id);
     let Some(children) = n.children_mut() else { return };
     children.retain(|c| {
-        let clips_others = std::mem::take(&mut clip_path);
+        let clips_others = clip_path == Some(c.id);
         if clips_others && !c.visible {
             clips.insert(c.id);
         }

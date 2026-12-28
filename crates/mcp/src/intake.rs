@@ -183,10 +183,20 @@ fn label_of(method: &str, params: &Value) -> String {
     }
 }
 
+/// Marks the end of the input when dropped, so the engine thread stops waiting for lines also when the reader panics.
+struct EndOfInput<'a>(&'a Shared);
+
+impl Drop for EndOfInput<'_> {
+    fn drop(&mut self) {
+        self.0.end_of_input();
+    }
+}
+
 /// Read lines from `reader` until the end, acting on each as described in the module docs.
 pub(crate) fn read_loop(shared: &Shared, out: &SyncSender<String>, mut reader: impl BufRead) -> std::io::Result<()> {
+    let _end = EndOfInput(shared);
     let mut buf = Vec::new();
-    let result = loop {
+    loop {
         match read_line_capped(&mut reader, &mut buf, MAX_LINE_BYTES) {
             Ok(true) => {}
             Ok(false) => break Ok(()),
@@ -219,9 +229,7 @@ pub(crate) fn read_loop(shared: &Shared, out: &SyncSender<String>, mut reader: i
             Err(e) => break Err(std::io::Error::new(std::io::ErrorKind::InvalidData, e)),
         };
         intake(shared, out, line);
-    };
-    shared.end_of_input();
-    result
+    }
 }
 
 /// A reply that is already known: in order behind queued work, or at once when the engine is

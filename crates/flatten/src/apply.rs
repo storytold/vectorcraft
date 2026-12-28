@@ -679,14 +679,15 @@ fn bake_whole_roots_first(mut d: Document, faces: &[bool], incomplete: &[bool]) 
 
 /// Whether the clipping path of a clip group or clipping layer around object `id` of `src`, which cuts
 /// the flat art of the object, has a geometry effect that could not be applied in full. `known` keeps
-/// what each path gave.
-fn clip_incomplete(src: &Document, id: NodeId, known: &mut HashMap<NodeId, bool>) -> bool {
+/// what each path gave, and `paths` which path each clip has.
+fn clip_incomplete(src: &Document, id: NodeId, paths: &mut vectorcraft_doc::ClippingPathCache, known: &mut HashMap<NodeId, bool>) -> bool {
     clips_count()
         && src.ancestry(id).unwrap_or_default().windows(2).any(|pair| {
-            let Some(clip) = src.node(pair[0]).and_then(Node::clipping_path) else { return false };
+            let Some(clip) = paths.get(src, pair[0]) else { return false };
             // The clipping path itself is not clipped art.
-            clip.id != pair[1]
-                && *known.entry(clip.id).or_insert_with(|| {
+            clip != pair[1]
+                && *known.entry(clip).or_insert_with(|| {
+                    let Some(clip) = src.node(clip) else { return false };
                     let mut left = vectorcraft_doc::MAX_SYMBOL_NODES;
                     effects::noting_incomplete_effects(|| clip_outline_path(clip, &mut left)).1
                 })
@@ -782,7 +783,7 @@ fn plan_keeping(
     for (i, (error, incomplete)) in outline_errors.iter_mut().zip(&mut incomplete).enumerate() {
         let id = roots[i];
         let shows = || !shows_nothing(src, id, &plain[i]) || (src.is_visible(id) && clear_shape(src, id).shows());
-        *incomplete = o.whole_effects && shows() && (*incomplete || clip_incomplete(src, id, &mut clips));
+        *incomplete = o.whole_effects && shows() && (*incomplete || clip_incomplete(src, id, &mut clip_outlines.paths, &mut clips));
         if *incomplete && error.is_none() {
             *error = Some(EngineError::Other(EFFECT_INCOMPLETE.into()));
         }

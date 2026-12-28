@@ -281,6 +281,7 @@ impl Session {
             feeds_samples: false,
             tool_drag: None,
             ended_gesture: false,
+            pressed_art_in: None,
             press_drag: None,
             press_options: None,
             press_options_stored: false,

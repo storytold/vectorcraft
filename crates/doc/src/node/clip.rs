@@ -54,7 +54,7 @@ impl Node {
     /// art that a nested clip group clips does not.
     pub fn live_clip_source_has(&self, found: &dyn Fn(&Node) -> bool) -> bool {
         let members: &[std::sync::Arc<Node>] = match &self.kind {
-            NodeKind::Group { children, clip: true } => children.get(..1).unwrap_or_default(),
+            NodeKind::Group { clip: true, .. } => self.clipping_path().map_or(&[], std::slice::from_ref),
             _ => self.children().map_or(&[], Vec::as_slice),
         };
         members.iter().any(|c| found(c) || c.live_clip_source_has(found))
@@ -464,8 +464,9 @@ impl Node {
                 if n.extras().wrap.is_some() {
                     n.extras_mut().wrap = None;
                 }
-                // Type clips by all its letters, so its paint is not combined either.
-                if n.combines_letters() {
+                // Type clips by all its letters, so its paint is not combined either, also once it is art
+                // of its own without the mark of a clipping path.
+                if n.would_combine_letters() {
                     n.appearance.effects = n.appearance.effects_on_art();
                 }
                 n

@@ -13,7 +13,7 @@
 //! another document becomes active and when the document is edited from outside during it.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use craft_geom::{BezPath, Point, Rect};
 use serde_json::{Map, Value, json};
@@ -80,8 +80,44 @@ pub fn kept_in_toolbars(id: &str) -> bool {
     crate::tool_info(id).is_some() || plugin_id(id).is_some_and(vectorcraft_plugins::manifest::valid_id)
 }
 
-/// Plug-in `p`'s entry in the tool catalog: `None` for a plug-in of another kind. Equal entries are
-/// one allocation, so the memory they take is bounded by the plug-ins ever installed.
+/// The English marker used in catalog labels and accepted by scripts.
+pub const SUFFIX: &str = " (Plug-in)";
+
+/// Whether a built-in tool has the id or the English name `name`, in any case and with or without
+/// "Tool" at its end.
+fn named_as_built_in(name: &str) -> bool {
+    static NAMES: LazyLock<HashSet<String>> = LazyLock::new(|| crate::catalog::all_tools().flat_map(|t| [bare(t.label), bare(t.id)]).collect());
+    fn bare(s: &str) -> String {
+        let s = s.trim().to_lowercase();
+        s.strip_suffix(" tool").map(|s| s.trim_end().to_string()).unwrap_or(s)
+    }
+    NAMES.contains(&bare(name))
+}
+
+/// Whether `c` leaves a mark or a letter in a label: not a space, a control character or one of the
+/// characters that Unicode lists as ignored when they are shown (`Default_Ignorable_Code_Point`).
+fn shows(c: char) -> bool {
+    let ignored = matches!(c,
+        '\u{AD}' | '\u{34F}' | '\u{61C}' | '\u{115F}'..='\u{1160}' | '\u{17B4}'..='\u{17B5}' | '\u{180B}'..='\u{180F}'
+        | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{3164}' | '\u{FE00}'..='\u{FE0F}'
+        | '\u{FEFF}' | '\u{FFA0}' | '\u{FFF0}'..='\u{FFF8}' | '\u{1BCA0}'..='\u{1BCA3}' | '\u{1D173}'..='\u{1D17A}'
+        | '\u{E0000}'..='\u{E0FFF}');
+    !ignored && !c.is_whitespace() && !c.is_control()
+}
+
+/// The tool of the installed plug-in whose name is `name` without the "(Plug-in)" at its end,
+/// whether or not the tool's label has it: every plug-in's tool was once listed that way, and
+/// scripts choose tools by name.
+pub fn named_with_suffix(name: &str) -> Option<&'static ToolInfo> {
+    let plain = name.strip_suffix(SUFFIX)?;
+    registry::list().iter().filter(|p| display_name(&p.manifest().name) == plain).find_map(|p| info(p))
+}
+
+/// Plug-in `p`'s entry in the tool catalog: `None` for a plug-in of another kind. Its label is the
+/// plug-in's name, or its id when nothing of the name can be shown. "(Plug-in)" follows a name that a
+/// built-in tool has, that has the form of a plug-in tool's id, or that ends that way itself, which
+/// [`named_with_suffix`] gives to another plug-in. Equal entries are one allocation, so the memory
+/// they take is bounded by the plug-ins ever installed.
 pub fn info(p: &Plugin) -> Option<&'static ToolInfo> {
     static ENTRIES: Mutex<Option<HashMap<[&'static str; 3], &'static ToolInfo>>> = Mutex::new(None);
     let m = p.manifest();
@@ -89,9 +125,16 @@ pub fn info(p: &Plugin) -> Option<&'static ToolInfo> {
         return None;
     }
     let icon = m.icon.as_deref().and_then(|i| plugin::ICONS.iter().copied().find(|k| *k == i)).or_else(|| plugin::ICONS.first().copied())?;
-    let label = registry::intern(&format!("{} (Plug-in)", display_name(&m.name)));
-    let mut entries = ENTRIES.lock().unwrap_or_else(|e| e.into_inner());
     let id = tool_id(&m.id);
+    let name = display_name(&m.name);
+    let label = if !name.chars().any(shows) {
+        id
+    } else if named_as_built_in(&name) || name.starts_with(PREFIX) || name.ends_with(SUFFIX) {
+        registry::intern(&format!("{name}{SUFFIX}"))
+    } else {
+        registry::intern(&name)
+    };
+    let mut entries = ENTRIES.lock().unwrap_or_else(|e| e.into_inner());
     Some(
         entries
             .get_or_insert_with(HashMap::new)
@@ -562,6 +605,20 @@ mod tests {
         }
     }
 
+    /// A name of characters that leave no mark gives the id; one that also has letters stays.
+    #[test]
+    fn a_tool_whose_name_does_not_show_is_labeled_with_its_id() {
+        for (id, name, label) in [
+            ("tools.zerowidth", "\u{200B}\u{FEFF}", None),
+            ("tools.filler", "\u{3164} \u{2060}", None),
+            ("tools.joined", "Ko\u{200C}rbe", Some("Ko\u{200C}rbe")),
+        ] {
+            let p = install(&module::tool(&manifest(id, json!({"name": name})), &[]));
+            let tool = info(&p).unwrap();
+            assert_eq!(tool.label, label.unwrap_or(tool.id), "{id}");
+        }
+    }
+
     #[test]
     fn a_gesture_previews_and_keeps_what_the_plugin_returns() {
         let drawn = format!(r#"{{"objects":[{SQUARE}],"guides":[{{"points":[[0,0],[5,5],[9,0]],"closed":true}}]}}"#);
@@ -830,8 +887,25 @@ mod tests {
         assert!(crate::tool_info("plugin.tools.listed").is_none());
         answering("tools.listed", json!({"icon": "star", "cursor": "pen"}), &[("down", "{}")]);
         let info = crate::tool_info("plugin.tools.listed").unwrap();
-        assert_eq!((info.label, info.icon, info.shortcut), ("Ray (Plug-in)", "star", None));
+        assert_eq!((info.label, info.icon, info.shortcut), ("Ray", "star", None));
         assert!(std::ptr::eq(info, crate::tool_info("plugin.tools.listed").unwrap()), "one entry");
+        for (name, label, old) in [
+            ("star tool", "star tool (Plug-in)", "star tool (Plug-in)"),
+            ("Star", "Star (Plug-in)", "Star (Plug-in)"),
+            ("Star Trail", "Star Trail", "Star Trail (Plug-in)"),
+            ("Adobe Pen Tool", "Adobe Pen Tool", "Adobe Pen Tool (Plug-in)"),
+            ("Trail (Plug-in)", "Trail (Plug-in) (Plug-in)", "Trail (Plug-in) (Plug-in)"),
+            ("\u{200E}\u{200F}", "plugin.tools.listed", " (Plug-in)"),
+        ] {
+            answering("tools.listed", json!({"name": name}), &[("down", "{}")]);
+            assert_eq!(crate::tool_info("plugin.tools.listed").unwrap().label, label);
+            assert_eq!(named_with_suffix(old).map(|t| t.id), Some("plugin.tools.listed"), "{old}");
+            assert!(named_with_suffix(name).is_none(), "{name}");
+        }
+        answering("tools.labeling", json!({"name": "plugin.tools.listed"}), &[("down", "{}")]);
+        assert_eq!(crate::tool_info("plugin.tools.labeling").unwrap().label, "plugin.tools.listed (Plug-in)");
+        registry::remove("tools.labeling");
+        answering("tools.listed", json!({"icon": "star", "cursor": "pen"}), &[("down", "{}")]);
         assert!(installed().iter().any(|t| t.id == "plugin.tools.listed"));
         let rectangles = crate::catalog::group_of("rectangle");
         assert!(rectangles.is_some() && crate::catalog::group_of("plugin.tools.listed") == rectangles);

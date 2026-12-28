@@ -59,7 +59,7 @@ fn tree(nodes: &[Arc<Node>]) -> String {
 /// Placed EPS files drawn as the app draws them: the art of the file read as it opens, in its
 /// bounding box (the engine registers the app's own loader).
 fn draw_placed_eps() {
-    fn load(_: &vectorcraft_doc::PlacedDocument, bytes: &[u8]) -> Option<(vectorcraft_doc::Document, Node, Rect)> {
+    fn load(_: &vectorcraft_doc::PlacedDocument, bytes: &Arc<Vec<u8>>) -> Option<(vectorcraft_doc::Document, Node, Rect)> {
         let mut doc = import(bytes).ok()?.document;
         let frame = doc.artboards.first()?.rect;
         let layers = std::mem::take(&mut doc.layers);

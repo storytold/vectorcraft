@@ -153,7 +153,7 @@ fn a_placed_file_is_read_for_drawing_without_its_template_sublayers() {
     for (sublayer, held) in [(Sublayer::Art, 1), (Sublayer::Template, 0)] {
         let src = dir.file("card.vectorcraft");
         dressed_group_source(&src, "fill", sublayer);
-        let bytes = std::fs::read(&src).unwrap();
+        let bytes = std::sync::Arc::new(std::fs::read(&src).unwrap());
         let p = PlacedDocument {
             link: vectorcraft_doc::LinkInfo { page: Some(1), ..vectorcraft_doc::LinkInfo::new(&src) },
             key: "card".into(),

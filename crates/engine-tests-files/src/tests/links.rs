@@ -3546,6 +3546,46 @@ fn exports_find_a_moved_photo_by_its_relative_path() {
     assert!(!s.doc().unwrap().doc.images[&image(&s, id).key].is_proxy(), "the copy holds the photo");
 }
 
+/// Native exports, which go into their file as they are encoded, include a photo found by its
+/// relative path from the document, also a selection that its caller writes later.
+#[test]
+fn native_exports_include_a_moved_photo() {
+    let dir = Folder::new("export-native-relative-link");
+    let (photo, saved) = (dir.file("before/photo.png"), dir.file("before/art.vectorcraft"));
+    let (moved_photo, moved) = (dir.file("after/photo.png"), dir.file("after/art.vectorcraft"));
+    let bytes = png(320, 160, RED);
+    write(&photo, &bytes);
+    let mut s = session();
+    place(&mut s, &photo);
+    save(&mut s, &saved);
+    write(&moved, &std::fs::read(&saved).unwrap());
+    std::fs::remove_file(&photo).unwrap();
+    open(&mut s, &moved);
+    write(&moved_photo, &bytes);
+    s.execute("select.all", &json!({})).unwrap();
+    let params = json!({"format": "vectorcraft", "includeLinked": true});
+    let [all, selection, streamed, prepared] = ["all", "selection", "streamed", "prepared"].map(|name| dir.file(&format!("{name}.vectorcraft")));
+    for (command, path) in [("document.export", &all), ("document.exportSelection", &selection)] {
+        s.execute(command, &json!({"path": path, "format": "vectorcraft", "includeLinked": true})).unwrap();
+    }
+    let (_, file) = s.export_native_selection(&params, || Ok(Vec::new())).unwrap();
+    write(&streamed, &file.unwrap());
+    let (_, waiting) = s.prepare_native_selection(&params).unwrap();
+    let mut stream = |path: &str, fill: &mut dyn FnMut(&mut dyn std::io::Write) -> std::io::Result<()>| {
+        let mut file = Vec::new();
+        fill(&mut file).map_err(|e| vectorcraft_engine::EngineError::Other(e.to_string()))?;
+        write(path, &file);
+        Ok(())
+    };
+    waiting.unwrap().write_with(&prepared, &mut stream, &|| Ok(())).unwrap();
+    std::fs::remove_file(&moved_photo).unwrap();
+    for path in [&all, &selection, &streamed, &prepared] {
+        open(&mut s, path);
+        let previews: Vec<bool> = s.doc().unwrap().doc.images.values().map(|i| i.is_proxy()).collect();
+        assert_eq!(previews, [false], "{path} holds the photo");
+    }
+}
+
 /// The notes count the previews a file draws: a linked image without its file that is hidden, or on
 /// a template layer that the format leaves out, gives none, and the same image shown gives one.
 #[test]

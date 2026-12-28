@@ -5,7 +5,7 @@ use std::io::{Read as _, Write as _};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use craft::artcraft_account::generate::SaveProblem;
 use craft::artcraft_account::{AccountConfig, ArtCraftAccount, Clock, SavedSignIn, SignInStore};
@@ -51,8 +51,10 @@ const PRIVATE: &str = "/v1/media_files/visibility/needle_media";
 const RECENT: &str = "/v1/jobs/session";
 const FILE: &str = "/needle/file.png";
 
-/// A broken test ends after this instead of never.
-const GIVE_UP: Duration = Duration::from_secs(20);
+/// A broken test ends after nothing was reported for this long instead of never. Every report starts it anew.
+const GIVE_UP: Duration = Duration::from_secs(120);
+/// A broken test whose window keeps asking for frames ends after drawing them this many times.
+const MOST_ROUNDS: usize = 10_000;
 
 /// An answer: its status and its body. `None` cuts the connection.
 type Reply = Option<(u16, Vec<u8>)>;
@@ -161,6 +163,20 @@ impl Service {
         files_in(&self.folders().records).into_iter().find_map(read).expect("the record")
     }
 
+    /// Waits until no thread holds the one record. The library's thread can hold it after the app stopped waiting for it.
+    #[track_caller]
+    fn wait_for_record(&self) {
+        let lock = std::fs::File::create(self.record().0.with_extension("lock")).unwrap();
+        let (send, free) = channel();
+        std::thread::spawn(move || {
+            let locked = lock.lock();
+            // The next one to work on the record needs the lock.
+            drop(lock);
+            let _ = send.send(locked);
+        });
+        free.recv_timeout(GIVE_UP).expect("the record is free").unwrap();
+    }
+
     fn note_stages(&self) {
         for file in files_in(&self.folders().records) {
             let record = std::fs::read(file).ok().and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
@@ -231,13 +247,24 @@ impl Drop for Service {
     }
 }
 
-/// Time that moves only when the account code pauses.
-#[derive(Default)]
-struct TestClock(Mutex<Duration>);
+/// Time that moves only when the account code pauses, on a date that stands still: an approval does not grow too old while
+/// a test holds an answer back. The app saves a permission by the computer's date, so one that ends is not in force yet on
+/// this date.
+struct TestClock(Mutex<Duration>, SystemTime);
+
+impl Default for TestClock {
+    fn default() -> Self {
+        Self(Mutex::default(), SystemTime::now())
+    }
+}
 
 impl Clock for TestClock {
     fn now(&self) -> Duration {
         *self.0.lock().unwrap()
+    }
+
+    fn date(&self) -> SystemTime {
+        self.1
     }
 
     fn pause(&self, time: Duration, cancel: Option<&CancelToken>) {
@@ -351,8 +378,12 @@ impl Rig {
         rig.click("Generate for 5 credits");
         rig.click("Send for 5 credits");
         rig.see("Making your picture...");
-        // The panel says so from before ArtCraft answers.
-        rig.until("the row", |rig| !rig.app.artcraft_generate.open.as_ref().unwrap().list.jobs.is_empty());
+        // The panel says so from before the request goes out. The answer has the list read again.
+        rig.until("the row", |rig| {
+            let runtime = &rig.app.artcraft_generate;
+            let open = runtime.open.as_ref().unwrap();
+            runtime.sending == 0 && open.readings == 0 && !open.list.jobs.is_empty()
+        });
         (rig, state)
     }
 
@@ -363,10 +394,11 @@ impl Rig {
         self.until("the question", |rig| rig.service.count(JOB) > 0);
         self.app.artcraft_generate.work.cancel();
         drop(state);
-        self.until("the end of the work", |rig| finishing(&rig.app) == 0);
-        // The library's thread can still hold the record after the app stopped waiting for it.
-        let lock = std::fs::File::create(self.service.record().0.with_extension("lock")).unwrap();
-        lock.lock().unwrap();
+        // A canceled work has the list read again.
+        self.until("the end of the work", |rig| {
+            finishing(&rig.app) == 0 && rig.app.artcraft_generate.open.as_ref().is_some_and(|open| open.readings == 0)
+        });
+        self.service.wait_for_record();
     }
 
     /// One frame of the whole app, `later` seconds after the one before.
@@ -402,18 +434,24 @@ impl Rig {
     /// Runs the app until `done`, one report of a thread or a request at a time.
     #[track_caller]
     fn until(&mut self, what: &str, done: impl Fn(&mut Self) -> bool) {
-        let end = Instant::now() + GIVE_UP;
-        loop {
+        for _ in 0..MOST_ROUNDS {
             self.settle();
             if done(self) {
                 return;
             }
-            let left = end.saturating_duration_since(Instant::now());
-            if left.is_zero() || self.woken.recv_timeout(left).is_err() {
-                panic!("{what} never came: {:?}", self.words());
+            if self.woken.recv_timeout(GIVE_UP).is_err() {
+                break;
             }
             while self.woken.try_recv().is_ok() {}
         }
+        panic!("{what} never came: {:?}", self.words());
+    }
+
+    /// Moves the app's clock to the planned look, which the frames of [`Self::until`] would reach one step at a time.
+    #[track_caller]
+    fn look_is_due(&mut self) {
+        let due = self.app.artcraft_generate.next_look.expect("a look is planned");
+        self.app.now_override = Some(due.max(self.app.now()));
     }
 
     fn words(&mut self) -> Vec<String> {
@@ -545,12 +583,17 @@ fn named(tree: &TreeUpdate) -> Vec<(NodeId, Role, String, Pos2)> {
 #[test]
 fn one_press_sends_one_request_and_the_saved_picture_is_placed_in_one_step() {
     let mut rig = Rig::ready();
-    let state = rig.service.hold(JOB);
+    let asked = rig.service.count(CHECK);
+    let (session, state) = (rig.service.hold(CHECK), rig.service.hold(JOB));
     rig.click("Generate for 5 credits");
     assert!(rig.says("Send to ArtCraft?"));
     assert_eq!(rig.service.count(GENERATE), 0, "the person has not answered yet");
     rig.click("Send for 5 credits");
-    rig.see("Making your picture...");
+    rig.until("the question about the session", |rig| rig.service.count(CHECK) == asked + 1);
+    assert!(rig.says("Making your picture..."));
+    assert_eq!(rig.service.count(GENERATE), 0, "the app still asks whose session it is");
+    session.send(rig.service.usual(CHECK)).unwrap();
+    rig.until("the request", |rig| rig.service.count(GENERATE) == 1);
     assert_eq!(*rig.service.stages.lock().unwrap(), ["sending"], "the record is on the disk before the request");
     let sent = rig.service.bodies(GENERATE);
     let sent: Value = serde_json::from_str(&sent[0]).unwrap();
@@ -770,7 +813,8 @@ fn quitting_asks_about_a_picture_and_the_next_start_finishes_it() {
     assert!(!rig.quits());
 
     answer.send(rig.service.usual(GENERATE)).unwrap();
-    rig.see("Making your picture...");
+    rig.until("the question how far it is", |rig| rig.service.count(JOB) == 1);
+    assert!(rig.says("Making your picture..."));
     assert!(matches!(rig.app.close_decision(), CloseDecision::Hold), "while it is made");
     rig.click("Quit");
     assert!(rig.quits());
@@ -779,6 +823,7 @@ fn quitting_asks_about_a_picture_and_the_next_start_finishes_it() {
     let service = Arc::clone(&rig.service);
     rig.app.artcraft_generate.work.cancel();
     drop((rig, state));
+    service.wait_for_record();
     let mut rig = Rig::started(service);
     rig.until("the picture", |rig| rig.app.ui.status.contains("Your picture is ready."));
     assert_eq!((rig.service.pictures().len(), rig.service.count(GENERATE)), (1, 1));
@@ -1204,6 +1249,30 @@ fn a_control_elsewhere_is_found_also_when_a_description_has_its_name() {
     assert!(!finds(&mut rig, "Generate for 5 credits"));
 }
 
+#[test]
+fn a_control_of_the_panel_is_answered_as_one_that_is_not_there() {
+    let mut rig = Rig::ready();
+    let (there, missing) = ("Generate for 5 credits", "Generate for 6 credits");
+    assert!(rig.says(there) && !rig.says(missing));
+    let mut answer = |params: &str| match rig.control("ui.find", serde_json::from_str(params).unwrap()) {
+        craft::automation::Reply::Done(answer) => answer,
+        _ => panic!("{params} is answered later"),
+    };
+    for more in [
+        "",
+        r#", "index": 0"#,
+        r#", "index": 1"#,
+        r#", "role": "Button""#,
+        r#", "role": "Button", "within": "Nowhere", "index": 2"#,
+        r#", "label": "x""#,
+    ] {
+        let asked = format!(r#"{{"name": "{there}"{more}}}"#);
+        let (answered, expected) = (answer(&asked), answer(&asked.replace(there, missing)));
+        assert_eq!(answered["ok"], false, "{asked}: {answered}");
+        assert_eq!(answered.to_string(), expected.to_string().replace(missing, there), "{asked}");
+    }
+}
+
 /// Draws a frame, has the panel's place be `place`, and tells whether `ui.find` finds the control `target`.
 fn finds_with_panel_at(rig: &mut Rig, place: Rect, target: Value) -> bool {
     rig.settle();
@@ -1300,9 +1369,7 @@ fn news_from_before_the_account_was_opened_again_does_not_replace_the_list() {
 fn a_start_that_cannot_read_the_records_looks_again() {
     let (mut rig, state) = Rig::making();
     let service = Arc::clone(&rig.service);
-    rig.app.artcraft_generate.work.cancel();
-    drop(state);
-    rig.until("the end of the work", |rig| finishing(&rig.app) == 0);
+    rig.work_ends(state);
     drop(rig);
     let (records, aside) = (service.folders().records, service.folder.path().join("aside"));
     std::fs::rename(&records, &aside).unwrap();
@@ -1313,6 +1380,7 @@ fn a_start_that_cannot_read_the_records_looks_again() {
 
     std::fs::remove_file(&records).unwrap();
     std::fs::rename(&aside, &records).unwrap();
+    rig.look_is_due();
     rig.until("the picture", |rig| rig.app.ui.status.contains("Your picture is ready."));
 }
 
@@ -1395,6 +1463,7 @@ fn a_picture_without_an_answer_is_told_once_its_account_is_back() {
     assert!(rig.app.artcraft_generate.next_look.is_some());
     assert_eq!(rig.app.artcraft_generate.untold.as_deref(), Some("user_1"));
 
+    rig.look_is_due();
     rig.until("the question after the look", |rig| told(rig));
     assert_eq!(rig.app.artcraft_generate.untold, None);
     rig.until("the rows", |rig| rig.app.artcraft_generate.open.as_ref().is_some_and(|open| open.list.unreadable == 0 && !open.list.jobs.is_empty()));
@@ -1748,9 +1817,7 @@ fn a_start_with_artcraft_turned_off_finishes_a_picture_that_was_paid_for() {
     rig.until("the balance", |rig| rig.app.artcraft_account.balance_is_current());
     turn(&mut rig, false);
     let service = Arc::clone(&rig.service);
-    rig.app.artcraft_generate.work.cancel();
-    drop(state);
-    rig.until("the end of the work", |rig| finishing(&rig.app) == 0);
+    rig.work_ends(state);
     drop(rig);
 
     let asked = [COST, MODELS, CREDITS].map(|path| service.count(path));

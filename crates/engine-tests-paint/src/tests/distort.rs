@@ -1304,11 +1304,13 @@ fn perspective_moves_refuse_a_boolean_given_as_text() {
     let before = state(&s);
     let (from, to) = (json!([480, 410]), json!([500, 420]));
     for v in not_booleans().into_iter().chain([json!(null)]) {
-        for key in ["copy", "perpendicular", "snap"] {
+        for key in ["copy", "perpendicular", "snap", "skipPastHorizon"] {
             refuses_non_boolean(&mut s, "perspective.move", &json!({"from": from, "to": to, key: v}), key);
         }
-        refuses_non_boolean(&mut s, "perspective.transform", &json!({"matrix": [1.5, 0, 0, 1.5, 0, 0], "copy": v}), "copy");
-        for key in ["big", "fine", "copy", "wholeCompounds"] {
+        for key in ["copy", "skipPastHorizon"] {
+            refuses_non_boolean(&mut s, "perspective.transform", &json!({"matrix": [1.5, 0, 0, 1.5, 0, 0], key: v}), key);
+        }
+        for key in ["big", "fine", "copy", "wholeCompounds", "skipPastHorizon"] {
             refuses_non_boolean(&mut s, "perspective.nudge", &json!({"dx": 1, "dy": 0, key: v}), key);
         }
         assert_eq!(state(&s), before, "{v}");

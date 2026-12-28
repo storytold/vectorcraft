@@ -1886,6 +1886,25 @@ fn a_locked_instance_follows_the_clipping_path_in_its_symbols_art() {
     assert_eq!(path(&s), at(1), "the same object, now under the clipping path");
 }
 
+/// A blend sent with an explicit start keeps starting from the same anchor when the patch also puts
+/// the members of that key in another order.
+#[test]
+fn a_replaced_blends_start_follows_the_member_an_order_moves() {
+    let (mut s, _, [art, mask, other]) = three_rectangles();
+    let key = id(&s.execute("object.clippingMask.make", &json!({"ids": [art, mask]})).unwrap());
+    let blend = id(&s.execute("object.blend.make", &json!({"ids": [key, other], "steps": 1})).unwrap());
+    let mut sent = node(&mut s, blend);
+    let members = sent["kind"]["children"][0]["kind"]["children"].as_array().unwrap();
+    let place = |member: u64| u32::try_from(members.iter().position(|m| m["id"] == json!(member)).unwrap()).unwrap();
+    // The second of the four anchors of the art.
+    let start = place(art) * 4 + 1;
+    sent["kind"]["spec"]["starts"] = json!([start, null]);
+    patch(&mut s, &json!({"replace": [sent], "order": [{"parent": key, "children": [mask, art]}]})).unwrap();
+    assert_eq!(children(&s, key), [mask, art]);
+    let vectorcraft_doc::NodeKind::Blend { spec, .. } = &s.active().unwrap().doc.node(NodeId(blend)).unwrap().kind else { panic!("a blend") };
+    assert_eq!(spec.starts, [Some(5), None], "the art's second anchor, after the four of the clipping path");
+}
+
 /// An empty thread list names no frame: a patch of only that changes nothing and records no step.
 #[test]
 fn an_empty_thread_list_changes_nothing() {
