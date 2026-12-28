@@ -312,7 +312,7 @@ pub(crate) fn selected_trace(app: &VectorcraftApp) -> Option<(String, TraceView)
 fn selected_trace_params(app: &VectorcraftApp) -> Value {
     let Some(st) = app.session.active() else { return Value::Null };
     let [id] = st.selection.objects[..] else { return Value::Null };
-    st.doc.node(id).filter(|n| is_trace(n)).and_then(|n| stored_trace(n)).map_or(Value::Null, |t| t["params"].clone())
+    st.doc.node(id).filter(|n| is_trace(n)).and_then(stored_trace).map_or(Value::Null, |t| t["params"].clone())
 }
 
 /// Image Trace › View, in the UI language.

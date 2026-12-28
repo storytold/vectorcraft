@@ -242,12 +242,14 @@ fn removed_panels_and_settings_are_left_out_without_a_report() {
     let read = read(&saved);
     assert!(read.intact && !read.converted && read.unread.is_empty(), "{:?}", read.unread);
     app.ui = read.ui.sanitized();
-    for workspace in ["Studio", "Essentials", "Studio"] {
-        crate::workspaces::switch(&mut app, workspace).unwrap();
+    for workspace in [None, Some("Essentials"), Some("Studio")] {
+        if let Some(name) = workspace {
+            crate::workspaces::switch(&mut app, name).unwrap();
+        }
         let layout = panel_docking::layout_of(&app.ui);
-        assert!(app.ui.dock_workspace.validate().is_ok() && layout.contains(&CANVAS.to_string()), "{workspace}");
+        assert!(app.ui.dock_workspace.validate().is_ok() && layout.contains(&CANVAS.to_string()), "{workspace:?}");
         for (_, id) in removed {
-            assert!(!layout.contains(&id.to_string()), "{workspace}: {id}");
+            assert!(!layout.contains(&id.to_string()), "{workspace:?}: {id}");
         }
     }
     assert_eq!((app.ui.status.as_str(), &app.ui.status_notes), ("", &None));

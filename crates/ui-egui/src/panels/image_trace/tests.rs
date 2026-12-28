@@ -1149,8 +1149,12 @@ fn an_object_with_the_removed_enlarge_setting_shows_its_preset() {
     let mut panel = panel_over(traced());
     assert_eq!(shown_preset(&panel), "Ink");
     assert_eq!(shown(&panel).params.get("enlarge"), None);
+    let steps = undo(&panel.app());
     panel.click("Trace");
+    assert_eq!(undo(&panel.app()), steps + 1, "traced again");
     assert_eq!(selected_trace(&panel.app()).unwrap().0, "Ink");
+    let object = first_selected(&panel.app()).unwrap();
+    assert_eq!(object.extras().trace.as_deref().unwrap()["params"].get("enlarge"), None);
     let bar: fn(&mut VectorcraftApp, &mut Ui) = |app, ui| {
         control_bar(app, ui);
     };

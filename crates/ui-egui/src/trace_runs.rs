@@ -204,6 +204,10 @@ fn land(app: &mut VectorcraftApp, i: usize, done: Option<Done>) {
         app.ui.status.clear();
     }
     finish(app, r, done);
+    // The hover notes of a message that this one replaced; a script's failed print keeps its own.
+    if app.ui.script_print_failure_notes.is_empty() && app.ui.status_notes.as_ref().is_some_and(|(shown, _)| *shown != app.ui.status) {
+        app.ui.status_notes = None;
+    }
 }
 
 /// Applies trace `r`'s result in its document, which becomes the active one again, as its command

@@ -41,6 +41,21 @@ fn a_replaced_trace_leaves_the_message_of_the_one_that_runs() {
     assert_eq!((app.trace_runs.running.len(), app.ui.status.as_str()), (1, ""));
 }
 
+/// The hover notes of a message that the trace's own message replaced go once the trace ends, but not those that a
+/// script's failed print still counts in.
+#[test]
+fn a_trace_that_ends_drops_the_notes_of_a_replaced_message() {
+    for failed_prints in [vec![], vec![(1, 0)]] {
+        let mut app = app();
+        app.status("Traced with 1 note: a note");
+        app.ui.status_notes = Some((app.ui.status.clone(), vec!["a note".to_string()]));
+        app.ui.script_print_failure_notes = failed_prints.clone();
+        crate::menus::invoke(&mut app, "imageTrace.make", json!({"preset": "Default"}));
+        assert!(trace_runs::finish_first(&mut app));
+        assert_eq!(app.ui.status_notes.is_some(), !failed_prints.is_empty(), "{failed_prints:?}");
+    }
+}
+
 /// A trace without notes clears the message an earlier trace's notes left, with its hover notes,
 /// and leaves any other message, one with the same text set since included.
 #[test]

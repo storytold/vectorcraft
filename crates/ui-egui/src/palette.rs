@@ -2085,7 +2085,8 @@ mod tests {
             let shown = ranked(&built, query);
             assert_eq!(shown.first().map(String::as_str), Some(want), "{query}: {shown:?}");
             // English plural and verb forms can find more results than the text alone.
-            assert!(substring_rule(&built.entries, query).iter().all(|id| shown.contains(id)), "{query}");
+            let by_text = substring_rule(&built.entries, query);
+            assert!(!by_text.is_empty() && by_text.iter().all(|id| shown.contains(id)), "{query}");
         }
         assert_eq!(name_of(&names(Lang::EN), "panel:layers"), "Window › Show Panel › Layers");
         let zh = Lang::from_code("zh-hant").unwrap();

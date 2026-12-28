@@ -607,6 +607,9 @@ fn a_tab_closed_together_with_a_removed_panel_reopens_without_it() {
         let load = || serde_json::from_value::<UiState>(saved.clone()).unwrap().sanitized();
         for with_shortcut in [false, true] {
             h.app.ui = load();
+            let hidden = inspect(&h.app, &h.ctx)["hidden"].clone();
+            let hidden = hidden.as_array().unwrap();
+            assert!(hidden.contains(&json!("layers")) && !hidden.contains(&json!(removed)), "{hidden:?}");
             if with_shortcut {
                 restore_hidden_group(&mut h.app, "layers").unwrap();
             } else {
