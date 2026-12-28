@@ -544,7 +544,7 @@ fn the_controls_of_the_options_pane_start_at_one_edge() {
     };
     let options = [("Export Preset:", Role::COMBO_BOX), ("Folders:", Role::COMBO_BOX), ("Preset:", Role::COMBO_BOX), ("Name:", Role::TEXT_INPUT)];
     let pdf = [("Format:", Role::COMBO_BOX), ("PDF Preset:", Role::COMBO_BOX)];
-    let png = [("Format:", Role::COMBO_BOX), ("Anti-aliasing:", Role::COMBO_BOX)];
+    let png = [("Format:", Role::COMBO_BOX), ("Anti-aliasing", Role::COMBO_BOX)];
     for (settings, controls) in [("", &options[..]), ("pdf", &pdf[..]), ("png", &png[..])] {
         let lefts = lefts(settings, controls);
         let first = lefts[0];
@@ -557,7 +557,8 @@ fn the_controls_of_the_options_pane_start_at_one_edge() {
 /// The options stand beside the items in a wide window and under them, inside the window, in a narrow one.
 #[test]
 fn the_options_go_under_the_items_in_a_narrow_window() {
-    for (extended, width, beside) in [(true, 1100.0, true), (true, 480.0, false), (false, 1100.0, true), (false, 480.0, false)] {
+    let widths = [(1100.0, true), (480.0, false), (420.0, false)];
+    for (extended, (width, beside)) in [true, false].into_iter().flat_map(|extended| widths.map(|at| (extended, at))) {
         let mut panel = panel(extended);
         panel.exact_window(egui::vec2(width, 1000.0));
         for _ in 0..10 {
@@ -569,5 +570,30 @@ fn the_options_go_under_the_items_in_a_narrow_window() {
         assert!(options.left() >= 0.0 && options.right() <= width, "{options:?} is inside the {width} pt window");
         assert_eq!(options.left() >= items.right(), beside, "{options:?} beside {items:?} at {width} pt");
         assert_eq!(options.top() >= items.bottom(), !beside, "{options:?} under {items:?} at {width} pt");
+        let clear = panel.painted_runs("Clear Selection");
+        assert!(clear.iter().any(|(rect, clip, elided)| !elided && clip.contains_rect(*rect)), "Clear Selection is whole at {width} pt: {clear:?}");
+    }
+}
+
+/// In a small window the dialog scrolls down to the last of the options.
+#[test]
+fn a_small_window_scrolls_to_the_last_option() {
+    let last = "+ Add Scale";
+    for extended in [true, false] {
+        let mut panel = panel(extended);
+        panel.exact_window(egui::vec2(420.0, 360.0));
+        for _ in 0..10 {
+            panel.frame();
+        }
+        let is_whole = |panel: &Panel| {
+            let whole = panel.rect_role(last, Role::BUTTON);
+            panel.seen_rect_role(last, Role::BUTTON).is_some_and(|seen| (seen.size() - whole.size()).length() < 1.0)
+        };
+        assert!(!is_whole(&panel), "{last} is below the window, more options {extended}");
+        panel.reveal(last);
+        for _ in 0..10 {
+            panel.frame();
+        }
+        assert!(is_whole(&panel), "the dialog scrolls to {last}, more options {extended}");
     }
 }
