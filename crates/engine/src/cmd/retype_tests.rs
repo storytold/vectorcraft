@@ -2070,6 +2070,55 @@ fn image_letter_room_excludes_omitted_ink_from_the_fill() {
 }
 
 #[test]
+fn matched_image_letters_on_one_line_keep_distinct_colors_of_the_same_tone() {
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{CharStyle, TextObject};
+
+    let mut s = session();
+    let raster = vectorcraft_trace::Raster::from_fn(100, 60, |x, y| {
+        if (10..50).contains(&y) && (10..30).contains(&x) {
+            [120, 0, 0, 255]
+        } else if (10..50).contains(&y) && (60..80).contains(&x) {
+            [0, 0, 120, 255]
+        } else {
+            [255, 255, 255, 255]
+        }
+    });
+    let (id, _) = placed_image(&mut s, &raster.encode_png());
+    let d = &s.doc().unwrap().doc;
+    let n = d.node(NodeId(id)).unwrap();
+    let NodeKind::Image(img) = &n.kind else { panic!("image") };
+    let (mut next, mut cut) = (d.peek_next_id(), false);
+    let (pieces, _) = super::image::letters(d, n, img, 128, (2, 0), &mut next, &mut cut).unwrap();
+    let [a, b] = pieces.as_slice() else { panic!("two letters") };
+    assert_eq!(a.appearance, b.appearance, "matching still sees one ink");
+    let fills: Vec<_> = pieces.iter().map(|pc| pc.sampled.as_ref().and_then(|sample| sample.fill())).collect();
+    let style = CharStyle { fill: a.appearance.fill_paint(), ..CharStyle::default() };
+    let mut text = TextObject::point(kurbo::Point::ORIGIN, "A V", style.clone());
+    super::apply_image_ink(&mut text, &fills);
+
+    assert_eq!(text.plain_text(), "A V");
+    let [red, blue] = text.runs.as_slice() else { panic!("{:?}", text.runs) };
+    assert_eq!((&*red.text, &*blue.text), ("A ", "V"));
+    assert_eq!(red.style.fill, Paint::solid(Color::rgb8(120, 0, 0)));
+    assert_eq!(blue.style.fill, Paint::solid(Color::rgb8(0, 0, 120)));
+
+    // A second row or a one-letter result still starts with the pooled color.
+    for (letter, fill) in ["A", "V"].into_iter().zip(&fills) {
+        let mut line = TextObject::point(kurbo::Point::ORIGIN, letter, style.clone());
+        super::apply_image_ink(&mut line, std::slice::from_ref(&fill));
+        assert_eq!(line.runs.len(), 1);
+        assert_eq!(&line.runs[0].style.fill, fill.as_ref().expect("the letter's sampled fill"));
+    }
+
+    // The matching pass can recover several characters from one connected ink shape.
+    let read = super::touching::Touching::new(0, vec![(a.path.clone(), vec![]), (a.path.clone(), vec![])], 1);
+    let split = super::touching::separated(pieces, vec![read], None);
+    let after: Vec<_> = split.pieces.iter().map(|pc| pc.sampled.as_ref().and_then(|sample| sample.fill())).collect();
+    assert_eq!(after, [fills[0].clone(), fills[0].clone(), fills[1].clone()]);
+}
+
+#[test]
 fn image_letters_preserve_tagged_working_rgb() {
     image_letters_tagged_rgb(vectorcraft_color::cms::PROPHOTO_RGB);
 }
