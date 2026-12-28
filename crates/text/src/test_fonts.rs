@@ -1676,16 +1676,18 @@ pub const TYPED_LIGATURES_FAMILY: &str = "Typed Ligature Sans";
 /// contextual rule, and `p u` into P. `dlig` joins `qx` into Q, `vv` into V, and B and B into C.
 /// Both `liga` and `hlig` join alef and bet into R. `hlig` also joins `zz` into T. `liga` joins
 /// `ff` into F, F and `i` into G, `ll` into L, and L and `i` into I. `smcp` gives B for `b`,
-/// `hist` gives B for `e`, and `salt` gives D and E for W. Nothing gives S or U+FFFD.
+/// `hist` gives B for `e` and D for `d`. `salt` gives E at slot 2 for W and Y for `r`.
+/// A contextual rule set joins `rt` into U after a cyclic call. `calt` splits `c` into H
+/// and K, and `calt` joins K and `x` into Z and `rs` into X. Nothing gives S or U+FFFD.
 pub fn typed_ligatures_font(family: &str) -> Option<Vec<u8>> {
     use write_fonts::tables::cmap::Cmap;
     use write_fonts::tables::gsub::{
-        AlternateSet, AlternateSubstFormat1, Gsub, Ligature, LigatureSet, LigatureSubstFormat1, SingleSubst, SingleSubstFormat2, SubstitutionLookup,
-        SubstitutionLookupList,
+        AlternateSet, AlternateSubstFormat1, Gsub, Ligature, LigatureSet, LigatureSubstFormat1, MultipleSubstFormat1, Sequence, SingleSubst,
+        SingleSubstFormat2, SubstitutionLookup, SubstitutionLookupList,
     };
     use write_fonts::tables::layout::{
         ChainedSequenceContext, ChainedSequenceContextFormat3, CoverageFormat1, Feature, FeatureList, FeatureRecord, LangSys, Lookup, Script,
-        ScriptList, ScriptRecord, SequenceLookupRecord,
+        ScriptList, ScriptRecord, SequenceContext, SequenceContextFormat1, SequenceLookupRecord, SequenceRule, SequenceRuleSet,
     };
     use write_fonts::types::{GlyphId, GlyphId16};
 
@@ -1710,15 +1712,23 @@ pub fn typed_ligatures_font(family: &str) -> Option<Vec<u8>> {
         Some(SubstitutionLookup::Ligature(Lookup::new(Default::default(), vec![table])))
     };
     let small = SingleSubst::from(SingleSubstFormat2::new(CoverageFormat1::new(vec![gid('b')?]).into(), vec![gid('B')?]));
-    let historical = SingleSubst::from(SingleSubstFormat2::new(CoverageFormat1::new(vec![gid('e')?]).into(), vec![gid('B')?]));
-    let swashes = AlternateSubstFormat1::new(CoverageFormat1::new(vec![gid('W')?]).into(), vec![AlternateSet::new(vec![gid('D')?, gid('E')?])]);
+    let historical = SingleSubst::from(SingleSubstFormat2::new(CoverageFormat1::new(vec![gid('d')?, gid('e')?]).into(), vec![gid('D')?, gid('B')?]));
+    let swashes = AlternateSubstFormat1::new(
+        CoverageFormat1::new(vec![gid('W')?, gid('r')?]).into(),
+        vec![AlternateSet::new(vec![GlyphId16::new(u16::MAX), gid('E')?]), AlternateSet::new(vec![gid('Y')?])],
+    );
     let context = ChainedSequenceContext::from(ChainedSequenceContextFormat3::new(
         vec![],
         vec![CoverageFormat1::new(vec![gid('j')?]).into(), CoverageFormat1::new(vec![gid('k')?]).into()],
         vec![],
         vec![SequenceLookupRecord::new(0, 10)],
     ));
-    // Lookup 10 is called only by lookup 9. The other lookups are named by the features below.
+    let rules =
+        SequenceRuleSet::new(vec![SequenceRule::new(vec![gid('t')?], vec![SequenceLookupRecord::new(0, 17), SequenceLookupRecord::new(0, 18)])]);
+    let rule_set =
+        SequenceContext::from(SequenceContextFormat1::new(CoverageFormat1::new(vec![gid('a')?, gid('r')?]).into(), vec![None, Some(rules)]));
+    let split = MultipleSubstFormat1::new(CoverageFormat1::new(vec![gid('c')?]).into(), vec![Sequence::new(vec![gid('H')?, gid('K')?])]);
+    // Lookups 10 and 18 are called by 9 and 17, respectively.
     let lookups = SubstitutionLookupList::new(vec![
         ligature('/', &['m', '5'], 'W')?,
         ligature('W', &['x'], 'V')?,
@@ -1737,10 +1747,15 @@ pub fn typed_ligatures_font(family: &str) -> Option<Vec<u8>> {
         ligature('L', &['i'], 'I')?,
         SubstitutionLookup::Single(Lookup::new(Default::default(), vec![historical])),
         ligature('p', &[' ', 'u'], 'P')?,
+        SubstitutionLookup::Contextual(Lookup::new(Default::default(), vec![rule_set.into()])),
+        ligature('r', &['t'], 'U')?,
+        SubstitutionLookup::Multiple(Lookup::new(Default::default(), vec![split])),
+        ligature('K', &['x'], 'Z')?,
+        ligature('r', &['s'], 'X')?,
     ]);
     // Features sorted by tag, as OpenType requires.
     let features: [(&[u8; 4], Vec<u16>); 7] = [
-        (b"calt", vec![0, 1, 9, 16]),
+        (b"calt", vec![0, 1, 9, 16, 17, 19, 20, 21]),
         (b"dlig", vec![2, 6, 7]),
         (b"hist", vec![15]),
         (b"hlig", vec![3, 4]),

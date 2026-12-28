@@ -1097,6 +1097,22 @@ fn a_ligatures_glyph_turns_its_feature_on_for_its_characters() {
     }
 }
 
+/// A retry disables an alternate that blocks the ligature and keeps the other feature settings.
+#[test]
+fn a_ligature_retry_keeps_unrelated_features() {
+    let (mut app, id, _) = typed_ligatures("ab", &["salt", "ss01", "-liga"]);
+    select(&mut app, 1, 1);
+    activate(&mut app, GlyphCell::Glyph(sans('X')));
+    assert_eq!(glyph_ids(&app, &id), [sans('a'), sans('X'), sans('b')], "{}", app.ui.status);
+    let node_id = NodeId(id.as_u64().unwrap());
+    let NodeKind::Text(text) = &app.session.active().unwrap().doc.node(node_id).unwrap().kind else { panic!("text") };
+    let inserted = style_at(text, 1).expect("the inserted characters");
+    let features = vectorcraft_text::OtFeatures::from_tags(inserted.features.iter().map(String::as_str));
+    assert_eq!(features.feature_value("salt"), None);
+    assert_eq!(features.feature_value("ss01"), Some(1));
+    assert!(inserted.features.iter().any(|f| f == "-liga"));
+}
+
 /// Characters that the text around them joins into another glyph are not inserted: the status says why.
 #[test]
 fn a_ligatures_glyph_that_the_text_around_it_changes_is_not_inserted() {
@@ -1151,11 +1167,46 @@ fn a_ligatures_glyph_follows_its_characters_to_the_next_frame() {
     assert_eq!(undo_len(&app), undo + 1, "one undo step");
 }
 
+/// Replacing a selection after a Character preview follows that selection into its new frame.
+#[test]
+fn a_ligature_replaces_the_selection_where_a_character_preview_moves_it() {
+    use crate::panels::character::{apply_text_event, run_on_text, text_editing};
+    use craft::behavior::{EditEvent, GestureId, Mixed};
+    let (_, _, face) = typed_ligatures("a", &[]);
+    let pt = |c| face.advance(face.glyph_for(c)) * 12.0 / face.units_per_em();
+    let width = pt('a') + 2.0 * pt(' ') + 2.0 * pt('b') + pt('b') / 2.0;
+    let story = "a bb bb";
+    let (mut app, ids) = threaded(story, json!({"width": width, "height": 16}), &[json!([200, 10, 150, 100])]);
+    let (a, b) = (ids[0], ids[1]);
+    for id in ids {
+        app.run("text.setRangeStyle", json!({"id": id, "font": face.family})).unwrap();
+    }
+    assert_eq!(plain_of(&app, a), "a bb ");
+    app.session.set_tool_option("textSelection", &json!({"editing": a, "anchor": 3, "caret": 4}));
+    show_category(&mut app, "Entire Font");
+
+    let gesture = GestureId::new(81);
+    let apply = |app: &mut VectorcraftApp, size: &f64| {
+        run_on_text(app, "text.setRangeStyle", json!({"id": a, "start": 3, "end": 4, "size": size})).unwrap();
+    };
+    apply_text_event(&mut app, &EditEvent::begin(gesture, Mixed::Same(12.0), "Character".into(), None), apply);
+    apply_text_event(&mut app, &EditEvent::update(gesture, 48.0), apply);
+    assert!(plain_of(&app, a).len() <= 3, "the selected character moved to the second frame");
+    assert_eq!(text_editing(&app), Some((NodeId(a), 3, 4)), "the gesture still uses the baseline range");
+
+    activate(&mut app, GlyphCell::Glyph(sans('Q')));
+    let first = plain_of(&app, a);
+    let second = plain_of(&app, b);
+    let joined = first + &second;
+    assert_eq!(joined, "a bqx bb", "{}", app.ui.status);
+    assert!(glyph_ids(&app, &json!(b)).contains(&sans('Q')));
+}
+
 /// At a caret, a glyph that no character stands for goes in as U+FFFD drawn with it, in the font the panel shows, which has no
 /// glyph for U+FFFD; so does one that only a feature without a style tag gives. A form of a letter goes in as the letter.
 #[test]
 fn a_glyph_without_a_character_goes_in_at_the_caret() {
-    for (glyph, typed) in [('S', '\u{FFFD}'), ('T', '\u{FFFD}'), ('B', 'e')] {
+    for (glyph, typed) in [('S', '\u{FFFD}'), ('T', '\u{FFFD}'), ('B', 'b'), ('D', 'd')] {
         let (mut app, id, face) = typed_ligatures("ay", &[]);
         let text = id.as_u64().unwrap();
         assert!(!face.covers('\u{FFFD}'));
@@ -1627,6 +1678,27 @@ fn right_clicking_a_glyph_cell_offers_insert_glyph() {
     assert_eq!(plain_of(&panel.app(), id), "a");
 }
 
+/// The context menu inserts an unencoded ligature at the caret in one undo step.
+#[test]
+fn right_clicking_an_unencoded_ligature_offers_insert_glyph() {
+    let (mut app, id, face) = typed_ligatures("ab", &[]);
+    let glyph = sans('W');
+    let name = glyph_cell_name(&face, glyph);
+    select(&mut app, 1, 1);
+    let undo = undo_len(&app);
+    let mut panel = crate::tests::panel_harness::Panel::new(app, super::show);
+    panel.secondary_click(&name);
+    assert!(panel.menu_item_enabled("Insert Glyph"));
+    panel.click_menu_item("Insert Glyph");
+    let mut app = panel.app();
+    let node = id.as_u64().unwrap();
+    assert_eq!(plain_of(&app, node), "a/m5b");
+    assert_eq!(glyph_ids(&app, &id), [sans('a'), glyph, sans('b')]);
+    assert_eq!(undo_len(&app), undo + 1);
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(plain_of(&app, node), "ab");
+}
+
 /// In Alternates for Selection a right-click offers Apply Alternate in one undo step.
 #[test]
 fn right_clicking_an_alternate_cell_offers_apply_alternate() {
@@ -1781,21 +1853,27 @@ fn glyph_insertion_after_typing_preserves_text_and_undo() {
     }
 }
 
-/// A glyph replaces marked text, with Real-time Drawing off too.
+/// Encoded and unencoded glyphs replace marked text with Real-time Drawing off.
 #[test]
 fn glyph_insertion_replaces_preedit() {
-    let (mut app, id) = editing("BB");
-    app.session.prefs.real_time_drawing = false;
-    select(&mut app, 1, 1);
-    let before = undo_len(&app);
-    let view = app.view_info();
-    app.session.tool_preedit("xy", None, view).unwrap();
-    insert(&mut app, 'z').unwrap();
-    crate::panels::character::end_typing(&mut app);
-    assert_eq!(plain_of(&app, id.as_u64().unwrap()), "BzB");
-    assert_eq!(undo_len(&app), before + 1);
-    app.run("edit.undo", json!({})).unwrap();
-    assert_eq!(plain_of(&app, id.as_u64().unwrap()), "BB");
+    for (cell, expected, drawn) in [(GlyphCell::Char('z'), "aza", sans('z')), (GlyphCell::Glyph(sans('W')), "a/m5a", sans('W'))] {
+        let (mut app, id, _) = typed_ligatures("aba", &[]);
+        app.session.prefs.real_time_drawing = false;
+        select(&mut app, 1, 2);
+        let before = undo_len(&app);
+        let view = app.view_info();
+        app.session.tool_preedit("xy", None, view).unwrap();
+        let node = id.as_u64().unwrap();
+        assert_eq!(plain_of(&app, node), "axya");
+        activate(&mut app, cell);
+        crate::panels::character::end_typing(&mut app);
+        assert_eq!(plain_of(&app, node), expected);
+        assert_eq!(glyph_ids(&app, &id), [sans('a'), drawn, sans('a')]);
+        assert!(!app.session.tool_composing());
+        assert_eq!(undo_len(&app), before + 1);
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(plain_of(&app, node), "aba");
+    }
 }
 
 /// Explicit and implicit choices of the text's font preserve its instance, even with an unavailable style.

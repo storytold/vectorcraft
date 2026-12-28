@@ -73,8 +73,10 @@ pub struct Substitution {
     pub feature: [u8; 4],
     pub kind: SubstitutionKind,
     /// The glyphs, in the font's order: the one glyph of a single substitution, or the alternate
-    /// set (the feature at value `N` gives the `N`th).
+    /// set, with invalid glyph IDs omitted. Use [`Self::value_for`] for the original slot.
     pub glyphs: Vec<u32>,
+    /// Original feature values when invalid glyph IDs left gaps in the alternate set.
+    pub(crate) values: Vec<u16>,
 }
 
 impl Substitution {
@@ -82,8 +84,32 @@ impl Substitution {
     pub fn value_for(&self, glyph: u32) -> Option<u16> {
         match self.kind {
             SubstitutionKind::Single => (self.glyphs.first() == Some(&glyph)).then_some(1),
-            SubstitutionKind::Alternate => self.glyphs.iter().position(|g| *g == glyph).and_then(|i| u16::try_from(i + 1).ok()),
+            SubstitutionKind::Alternate => self.glyphs.iter().position(|g| *g == glyph).and_then(|index| self.value_at(index)),
         }
+    }
+
+    /// Returns the original feature value for the glyph at `index` in the filtered list.
+    pub(crate) fn value_at(&self, index: usize) -> Option<u16> {
+        if index >= self.glyphs.len() {
+            return None;
+        }
+        self.values.get(index).copied().or_else(|| u16::try_from(index + 1).ok())
+    }
+
+    /// Records valid output glyphs and keeps their feature values if filtering shifts their slots.
+    fn filtered(feature: Tag, kind: SubstitutionKind, out: Vec<u32>, glyph_count: u32) -> Self {
+        let mut glyphs = Vec::new();
+        let mut values = Vec::new();
+        let has_gaps = kind == SubstitutionKind::Alternate && out.iter().any(|&g| g >= glyph_count);
+        for (index, glyph) in out.into_iter().enumerate() {
+            if glyph < glyph_count {
+                glyphs.push(glyph);
+                if has_gaps && let Ok(value) = u16::try_from(index + 1) {
+                    values.push(value);
+                }
+            }
+        }
+        Self { feature, kind, glyphs, values }
     }
 }
 
@@ -461,6 +487,7 @@ const ALWAYS_ON: [&[u8; 4]; 24] = [
 /// ([`FontFace::ligature_texts`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LigatureText {
+    /// A candidate Unicode spelling whose glyph depends on the surrounding text and style.
     pub text: String,
     /// The features that join them, each once: features the shaper has on for every text, and
     /// features a character style can turn on (`calt`, `dlig`, `clig` with `liga`), with the value
@@ -725,10 +752,10 @@ impl GsubIndex {
     /// origin's `tag` when none is listed.
     fn feature_giving(&self, tag: Tag, from: u32, to: u32) -> String {
         let subs = self.by_input.get(&from).map_or(&[][..], Vec::as_slice);
-        let listed = subs.iter().filter(|s| can_be_on(s.feature)).filter_map(|s| Some((s, s.glyphs.iter().position(|g| *g == to)?)));
-        if let Some((sub, place)) = listed.min_by_key(|(s, _)| s.feature == *b"aalt") {
+        let listed = subs.iter().filter(|s| can_be_on(s.feature)).filter_map(|s| Some((s, s.value_for(to)?)));
+        if let Some((sub, value)) = listed.min_by_key(|(s, _)| s.feature == *b"aalt") {
             let name = String::from_utf8_lossy(&sub.feature);
-            return if place == 0 { name.into_owned() } else { format!("{name}={}", place + 1) };
+            return if value == 1 { name.into_owned() } else { format!("{name}={value}") };
         }
         String::from_utf8_lossy(&tag).into_owned()
     }
@@ -911,13 +938,13 @@ impl GsubIndex {
                 if !seen.insert(input) {
                     return;
                 }
-                let out: Vec<u32> = out.into_iter().filter(|g| *g < glyphs).collect();
-                for &g in out.iter().filter(|&&g| g != input) {
+                let sub = Substitution::filtered(tag, kind, out, glyphs);
+                for &g in sub.glyphs.iter().filter(|&&g| g != input) {
                     index.note_origin(tag, spelling_tag, input, g);
                 }
-                if listed && !out.is_empty() && entries < MAX_ENTRIES {
+                if listed && !sub.glyphs.is_empty() && entries < MAX_ENTRIES {
                     entries += 1;
-                    index.by_input.entry(input).or_default().push(Substitution { feature: tag, kind, glyphs: out });
+                    index.by_input.entry(input).or_default().push(sub);
                 }
             };
             match subtables {
@@ -941,6 +968,7 @@ impl GsubIndex {
                         for (input, to) in multiple_pairs(&t, MAX_ENTRIES) {
                             // Not listed as alternates, only reached.
                             if covered.insert(input) {
+                                let spelling_tag = spelling_tag.filter(|_| to.len() == 1);
                                 for g in to.into_iter().filter(|g| *g < glyphs && *g != input) {
                                     index.note_origin(tag, spelling_tag, input, g);
                                 }
@@ -1082,13 +1110,23 @@ impl FontFace {
     /// ends on (the lowest of all when only presentation forms do). `None` when no character maps
     /// that glyph (a glyph no feature reaches, a ligature).
     pub fn glyph_origin(&self, gid: u32) -> Option<GlyphOrigin> {
-        let index = self.gsub_index();
+        self.origin_from(gid, |at| self.gsub_index().reached.get(&at).copied())
+    }
+
+    /// Returns the source character and feature chain usable for spelling this glyph.
+    pub fn usable_glyph_origin(&self, gid: u32) -> Option<GlyphOrigin> {
+        self.origin_from(gid, |at| self.gsub_index().spelling_origins.get(&at).map(|&(tag, from)| (tag, Some(from))))
+            .filter(|origin| !origin.features.is_empty())
+    }
+
+    /// Follows substitution origins back to a mapped character.
+    fn origin_from(&self, gid: u32, substitution: impl Fn(u32) -> Option<(Tag, Option<u32>)>) -> Option<GlyphOrigin> {
         let mut features = vec![];
         let mut at = gid;
         for _ in 0..MAX_ORIGIN_STEPS {
-            let Some((tag, from)) = index.reached.get(&at) else { break };
-            features.push(*tag);
-            at = (*from)?;
+            let Some((tag, from)) = substitution(at) else { break };
+            features.push(tag);
+            at = from?;
         }
         let map = self.character_map()?;
         let mut chars: Vec<u32> = map.mappings().filter(|(_, g)| g.to_u32() == at).map(|(c, _)| c).collect();

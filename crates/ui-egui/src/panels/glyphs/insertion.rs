@@ -11,6 +11,7 @@ use vectorcraft_engine::Session;
 use vectorcraft_text::{LigatureText, MAX_STYLE_FEATURES, OtFeatures, edit, glyph_drawn_at, shaped_features};
 
 use super::*;
+use crate::panels::character::{self, command_text_doc};
 
 /// The character that holds the place of a glyph no character stands for. Copied text and searches
 /// have it, and it is what a font without the glyph draws.
@@ -37,7 +38,7 @@ impl Way {
         if !face.ligature_texts(gid).is_empty() {
             return Some(Self::Ligature);
         }
-        let Some(origin) = face.glyph_origin(gid) else {
+        let Some(origin) = face.usable_glyph_origin(gid).or_else(|| face.glyph_origin(gid)) else {
             return Some(Self::Choice(face.name_owner(gid).unwrap_or(PLACEHOLDER)));
         };
         if origin.features.is_empty() || origin.position().is_some() {
@@ -91,8 +92,9 @@ impl Way {
             Self::Ligature => {
                 for ligature in face.ligature_texts(gid).iter().take(MAX_TRIED) {
                     add(&ligature.text, style.clone());
-                    add(&ligature.text, CharStyle { features: with_features(&style.features, ligature), ..style.clone() });
-                    add(&ligature.text, CharStyle { features: with_features(&[], ligature), ..as_typed(style) });
+                    let featured = CharStyle { features: with_features(&style.features, ligature), ..style.clone() };
+                    add(&ligature.text, featured.clone());
+                    add(&ligature.text, as_typed(&featured));
                 }
             }
         }
@@ -117,35 +119,116 @@ fn with_features(features: &[String], ligature: &LigatureText) -> Vec<String> {
 /// panel shows, and leave the caret after it: one undo step. When the glyph is not drawn there, the
 /// status says why and nothing changes.
 pub(super) fn insert_glyph(app: &mut VectorcraftApp, face: &FontFace, gid: u32, way: Way) {
-    // Typing in progress stays a step of its own.
-    if crate::panels::character::try_end_typing(app).is_err() {
-        return;
-    }
-    let Some((id, a, b)) = crate::panels::character::text_editing(app) else {
-        app.status("Select text or click into text with the Type tool to insert glyphs");
-        return;
+    let marked = marked_range(app);
+    let (id, a, b) = match marked.map_or_else(|| character::text_editing_kept(app), |range| Ok(Some(range))) {
+        Ok(Some(range)) => range,
+        Ok(None) => return app.status("Select text or click into text with the Type tool to insert glyphs"),
+        Err(_) => return,
     };
     let (lo, hi) = (a.min(b), a.max(b));
-    let clear: Vec<NodeId> = crate::panels::character::text_story(app).unwrap_or_default().into_iter().filter(|f| *f != id).collect();
+    let clear: Vec<NodeId> = character::text_story(app).unwrap_or_default().into_iter().filter(|f| *f != id).collect();
     let (family, style) = inserted_font(app);
-    let Some(doc) = app.session.active().map(|st| &st.doc) else { return };
+    let Some(doc) = app.session.active().map(command_text_doc) else { return };
     let Some(NodeKind::Text(text)) = doc.node(id).map(|n| &n.kind) else { return };
     let style = edit::with_insert_font(edit::insertion_style(&text.runs, lo, hi), family, style);
     // The first character's place in the story: a full frame of threaded text flows it on.
     let at = story_start(doc, id, &clear) + lo;
     let clear: Vec<u64> = clear.iter().map(|f| f.0).collect();
-    for (text, style) in way.runs(face, gid, &style) {
-        let edit = json!({"id": id.0, "start": lo, "end": hi, "clear": clear, "runs": [{"text": text, "style": style}]});
-        match draws_on_a_copy(app, &edit, (id, at), &text, (face.id(), gid)) {
-            Ok(true) => return put_run(app, edit, (id, at), &text),
-            Ok(false) => {}
-            Err(e) => return app.status(e),
+    let edit = |text: &str, style: &CharStyle| {
+        json!({
+            "id": id.0, "start": lo, "end": hi, "clear": clear, "runs": [{"text": text, "style": style}]
+        })
+    };
+    let probe = |text: &str, style: &CharStyle| draws_on_a_copy(doc, &edit(text, style), (id, at), text, (face.id(), gid));
+    match find_run(face, gid, way, &style, probe) {
+        Ok(Some((text, style))) if marked.is_some() => commit_marked(app, &text, &style),
+        Ok(Some((text, style))) => put_run(app, edit(&text, &style), (id, at), &text),
+        Ok(None) => app.status(crate::i18n::fmt(
+            tl!("{glyph} is not drawn here: the characters around it or their style give other glyphs."),
+            &[("glyph", &glyph_label(face, gid))],
+        )),
+        Err(e) => app.status(e),
+    }
+}
+
+/// Returns the Type tool's marked range in the text it is composing.
+fn marked_range(app: &VectorcraftApp) -> Option<(NodeId, usize, usize)> {
+    let options = app.session.tool_options();
+    let marked = options.get("markedRange")?;
+    let start = usize::try_from(marked["start"].as_u64()?).ok()?;
+    let end = usize::try_from(marked["end"].as_u64()?).ok()?;
+    Some((NodeId(options["editing"].as_u64()?), start, end))
+}
+
+/// Replaces marked text with the chosen run and keeps the composition as one typing edit.
+fn commit_marked(app: &mut VectorcraftApp, text: &str, style: &CharStyle) {
+    let view = app.view_info();
+    app.session.set_tool_option("imeCommitStyle", &json!(style));
+    let result = app.session.tool_text(text, view);
+    app.session.set_tool_option("imeCommitStyle", &Value::Null);
+    match result {
+        Ok(_) => character::end_typing(app),
+        Err(e) => app.status(e.to_string()),
+    }
+    app.sync_views();
+}
+
+/// Finds the first candidate range that draws the requested glyph.
+fn find_run(
+    face: &FontFace,
+    gid: u32,
+    way: Way,
+    style: &CharStyle,
+    draws: impl Fn(&str, &CharStyle) -> Result<bool, String>,
+) -> Result<Option<(String, CharStyle)>, String> {
+    for (text, candidate) in way.runs(face, gid, style) {
+        if draws(&text, &candidate)? {
+            return Ok(Some((text, candidate)));
         }
     }
-    app.status(crate::i18n::fmt(
-        tl!("{glyph} is not drawn here: the characters around it or their style give other glyphs."),
-        &[("glyph", &glyph_label(face, gid))],
-    ));
+    if way == Way::Ligature {
+        for ligature in face.ligature_texts(gid).iter().take(MAX_TRIED) {
+            if let Some(candidate) = without_conflicts(style, ligature, &draws)? {
+                return Ok(Some((ligature.text.clone(), candidate)));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Turns off conflicting alternate features while retaining those that still draw the ligature.
+fn without_conflicts(
+    style: &CharStyle,
+    ligature: &LigatureText,
+    draws: &impl Fn(&str, &CharStyle) -> Result<bool, String>,
+) -> Result<Option<CharStyle>, String> {
+    let features = with_features(&style.features, ligature);
+    let needed = with_features(&[], ligature);
+    let mut candidate = CharStyle { all_caps: false, small_caps: None, digits: Default::default(), features: features.clone(), ..style.clone() };
+    let active = shaped_features(&candidate.features);
+    let on = OtFeatures::from_tags(active.iter().map(String::as_str));
+    let mut disabled = Vec::new();
+    let read = features.get(..MAX_STYLE_FEATURES).unwrap_or(&features);
+    for tag in active.iter().filter(|tag| vectorcraft_text::is_alternate_feature(tag) && !needed.contains(tag)) {
+        let name = OtFeatures::tag_name(tag);
+        if on.feature_value(name).is_some()
+            && let Some(index) = read.iter().rposition(|feature| feature == tag)
+        {
+            candidate.features[index] = format!("-{name}");
+            disabled.push(index);
+        }
+    }
+    if disabled.is_empty() || !draws(&ligature.text, &candidate)? {
+        return Ok(None);
+    }
+    // Restore each alternate whose original setting still draws the ligature.
+    for index in disabled {
+        let off = std::mem::replace(&mut candidate.features[index], features[index].clone());
+        if !draws(&ligature.text, &candidate)? {
+            candidate.features[index] = off;
+        }
+    }
+    Ok(Some(candidate))
 }
 
 /// The style feature values that list glyph `gid` for character `c`, with `aalt` last.
@@ -180,10 +263,10 @@ fn put_run(app: &mut VectorcraftApp, edit: Value, (id, at): (NodeId, usize), tex
 /// Whether `edit` (`text.editRange`), run on a copy of the active document in a session of its own,
 /// draws `text`, which it puts at byte `at` of the story of text `id`, as the one glyph `glyph` (its
 /// face and id). The error of an edit that fails.
-fn draws_on_a_copy(app: &VectorcraftApp, edit: &Value, (id, at): (NodeId, usize), text: &str, glyph: (u32, u32)) -> Result<bool, String> {
-    let (Some(st), Some(first)) = (app.session.active(), text.chars().next()) else { return Ok(false) };
+fn draws_on_a_copy(doc: &Document, edit: &Value, (id, at): (NodeId, usize), text: &str, glyph: (u32, u32)) -> Result<bool, String> {
+    let Some(first) = text.chars().next() else { return Ok(false) };
     let mut copy = Session::new();
-    copy.add_document(Document::clone(&st.doc), None);
+    copy.add_document(doc.clone(), None);
     copy.execute("text.editRange", edit).map_err(|e| e.to_string())?;
     let Some(doc) = copy.active().map(|st| &st.doc) else { return Ok(false) };
     let Some((frame, byte)) = story_place(doc, id, at, first) else { return Ok(false) };

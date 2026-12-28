@@ -257,8 +257,8 @@ fn the_gsub_reader_lists_alternate_sets_singles_and_the_feature_reaching_a_glyph
     use crate::{Substitution, SubstitutionKind};
     let db = db();
     let face = db.face(JOINING_ALTERNATES_FAMILY, "Regular").expect("the test face");
-    let salt = Substitution { feature: *b"salt", kind: SubstitutionKind::Alternate, glyphs: vec![g('w'), g('x'), g('y')] };
-    let ss01 = Substitution { feature: *b"ss01", kind: SubstitutionKind::Single, glyphs: vec![g('w')] };
+    let salt = Substitution { feature: *b"salt", kind: SubstitutionKind::Alternate, glyphs: vec![g('w'), g('x'), g('y')], values: vec![] };
+    let ss01 = Substitution { feature: *b"ss01", kind: SubstitutionKind::Single, glyphs: vec![g('w')], values: vec![] };
     assert_eq!(face.substitutions(g('u')), [salt.clone(), ss01.clone()], "salt (an alternate set) before ss01 (a single)");
     assert_eq!(salt.value_for(g('x')), Some(2));
     assert_eq!(salt.value_for(g('u')), None);
@@ -533,10 +533,43 @@ fn a_ligatures_characters_are_found_from_its_glyph() {
     assert_eq!(texts('V'), ["vv dlig", "/m5x calt"]);
     assert_eq!(texts('Q'), ["qx dlig"]);
     assert_eq!(texts('R'), ["\u{5D0}\u{5D1} liga"], "hlig has the lookup too");
-    assert_eq!(texts('E'), ["/m5 calt salt=2"]);
     assert_eq!(texts('J'), ["jk calt"]);
     assert!(texts('T').is_empty(), "no style has a tag for hlig");
     assert!(texts('B').is_empty(), "a single substitution");
+}
+
+/// An invalid alternate slot does not renumber a later valid glyph in discovery or spelling.
+#[test]
+fn alternate_values_keep_their_slots_after_an_invalid_glyph() {
+    let (_, face) = typed_db();
+    let substitutions = face.substitutions(g('W'));
+    assert_eq!(substitutions.len(), 1);
+    assert_eq!(substitutions[0].glyphs, [g('E')]);
+    assert_eq!(substitutions[0].value_for(g('E')), Some(2));
+    let spellings = face.ligature_texts(g('E'));
+    assert_eq!(spellings.len(), 1);
+    assert_eq!(spellings[0].features, ["calt", "salt=2"]);
+}
+
+/// A glyph from a split is discoverable but cannot stand for the entire original character.
+#[test]
+fn a_ligature_of_one_fragment_has_no_spelling_from_the_split() {
+    let (_, face) = typed_db();
+    assert_eq!(face.feature_reaching(g('K')), Some(*b"calt"));
+    assert_eq!(face.feature_reaching(g('Z')), Some(*b"calt"));
+    assert!(face.ligature_texts(g('Z')).is_empty());
+}
+
+/// Context lookup traversal skips a missing rule set and visits a cyclic lookup only once.
+#[test]
+fn a_context_rule_set_with_a_cycle_still_finds_its_ligature() {
+    let (_, face) = typed_db();
+    let contextual = face.ligature_texts(g('U'));
+    assert_eq!(contextual.len(), 1);
+    assert_eq!(contextual[0].text, "rt");
+    let direct = face.ligature_texts(g('W'));
+    assert_eq!(direct.len(), 1);
+    assert_eq!(direct[0].text, "/m5");
 }
 
 /// A mapped component offers both spellings, with the ordinary character or the expansion of a

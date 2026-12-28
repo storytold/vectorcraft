@@ -28414,8 +28414,9 @@ With the Type tool in a text, a double-click in the Glyphs panel's Show › Enti
 inserts a glyph that no character maps, in the font the panel shows, as one `text.editRange` and one undo step:
 
 - A glyph that a ligature gives goes in as the characters of the ligature, at the caret or over the selected characters:
-  `/m5` for a glyph that the font draws for a slash, an m and a 5. The tooltip names the characters. When the glyph is not
-  drawn with the features of the text there, the ligature's feature is turned on for the inserted characters.
+  `/m5` for a glyph that the font draws for a slash, an m and a 5. The tooltip shows the first spelling tried. When the glyph is
+  not drawn with the features of the text there, the ligature's feature is turned on for the inserted characters, and All
+  Caps, Small Caps, the numeral system and alternate features that keep it from being drawn are turned off for them.
 - At a caret, a glyph that is a form of one letter (`A.salt`, a small capital) goes in as that letter, drawn with the
   glyph. A form for one place in a word (`init`, `medi`, `fina`, `isol`) is not inserted.
 - At a caret, any other glyph goes in as U+FFFD, the replacement character, with a glyph choice. Copied text and Find

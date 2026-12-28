@@ -208,7 +208,7 @@ fn candidate_tags(subs: &[Substitution], most: usize) -> Vec<String> {
             SubstitutionKind::Single => sub.glyphs.len().min(1),
             SubstitutionKind::Alternate => sub.glyphs.len(),
         };
-        for value in 1..=u16::try_from(values).unwrap_or(u16::MAX) {
+        for value in (0..values).filter_map(|index| sub.value_at(index)) {
             let tag = if value == 1 { name.clone() } else { format!("{name}={value}") };
             if tags.len() < most && is_alternate_feature(&tag) && OtFeatures::known_tag(&tag) && !tags.contains(&tag) {
                 tags.push(tag);
