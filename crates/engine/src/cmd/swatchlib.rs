@@ -80,7 +80,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Other Library…",
             ["Window", "Swatch Libraries"],
             None,
-            "{path? | data?: file text | dataBase64?, name?: file name (default: the path's)} load a .vcswatches, .gpl, .ase (swatch exchange) or .acb (color book, read only) library, or the swatches of any document VectorCraft opens (see document.formats), such as a .ai or .eps swatch library, for the library panel (Window → Swatch Libraries lists it until the app quits; a file of the user library folder, or a file with the same extension and bytes as one there, opens as that User Defined library). A document's colors, tints, gradients and pattern swatches come in, in its order and color groups; swatch.library.add brings a pattern swatch's pattern with it. A document's graph designs are offered by Object › Graph › Column… and Marker… (graph.column, graph.marker and graph.design take the library's id) until the app quits. A document with no swatches is an error, and so is a .ai, .eps or PostScript file whose swatches are only the default ones (it has no palette of its own), unless it has graph designs, which then load with no swatches. A file larger than 256 MB is refused before it is read → {library: id, name, count, graphDesigns: the document's graph designs (0 for a library file), warnings: [the document's import notes, those of what was left out first (none for a library file); path finds the files an SVG, DXF or DWG links to]}",
+            "{path? | data?: file text | dataBase64?, name?: file name (default: the path's)} load a .vcswatches, .gpl, .ase (swatch exchange) or .acb (color book, read only) library, or the swatches of any document VectorCraft opens (see document.formats), such as a .ai or .eps swatch library, for the library panel (Window → Swatch Libraries lists it until the app quits; a file of the user library folder, or a file with the same extension and bytes as one there, opens as that User Defined library). A document's colors, tints, gradients and pattern swatches come in, in its order and color groups; swatch.library.add brings a pattern swatch's pattern with it. A document's graph designs are offered by Object › Graph › Column… and Marker… (graph.column, graph.marker and graph.design take the library's id) until the app quits. A document with no swatches is an error, and so is a .ai, .eps or PostScript file whose swatches are only the default ones (it has no palette of its own), unless it has graph designs, which then load with no swatches. A file larger than 256 MB is refused before it is read when the free memory has no room for it, and always in the web app → {library: id, name, count, graphDesigns: the document's graph designs (0 for a library file), warnings: [the document's import notes, those of what was left out first (none for a library file); path finds the files an SVG, DXF or DWG links to]}",
             always,
             load
         ),
@@ -425,10 +425,10 @@ impl<L: LibraryFile> Libraries<L> {
     }
 
     /// Load a library from `p` (`path`, `data` or `dataBase64`; `name`: the file's name) as the
-    /// load commands do, `parse(file, file name)` reading it: a VectorCraft document at `path` is left
-    /// on disk for its reader, any other file is held whole. A file of the user library folder, or a
-    /// file with the same extension and bytes as one there, is that User Defined library; others are
-    /// listed as loaded until the app quits.
+    /// load commands do, using `parse(file, file name)`. A document at `path` stays on disk if its
+    /// reader takes parts of it, so [`Source::head`] gives only its first bytes. Other files are held
+    /// whole. A file in the user library folder, or one with the same extension and bytes, opens as
+    /// that User Defined library. Other libraries are listed as loaded until the app quits.
     pub(crate) fn load(&mut self, p: &Value, cmd: &str, parse: impl FnOnce(Source<'_>, &str) -> Result<L>) -> Result<(LibraryInfo, Arc<L>)> {
         self.load_within(p, cmd, None, parse)
     }
@@ -898,26 +898,26 @@ fn too_big_message(max: usize) -> String {
     format!("the file is larger than {} MB", max >> 20)
 }
 
-/// Whether the library `p` gives (`path`, `data` or `dataBase64`) is larger than `max` bytes,
-/// checked before the file is read, copied or decoded.
-pub(crate) fn library_too_big(p: &Value, cmd: &str, max: usize) -> Result<bool> {
-    Ok(match text_param(p, "path", cmd)? {
-        Some(path) => super::fileio::file_stamp(path).is_some_and(|(len, _)| len > max as u64),
-        None => match text_param(p, "data", cmd)? {
-            Some(text) => text.len() > max,
-            // Base64 holds 3 bytes in every 4 characters (padding and white space hold none).
-            None => {
-                text_param(p, "dataBase64", cmd)?.is_some_and(|b| b.bytes().filter(|c| *c != b'=' && !c.is_ascii_whitespace()).count() * 3 / 4 > max)
-            }
-        },
-    })
+/// The bytes of the library `p` gives (`path`, `data` or `dataBase64`), counted before the file is read,
+/// copied or decoded: 0 when there is none.
+pub(crate) fn library_len(p: &Value, cmd: &str) -> Result<u64> {
+    if let Some(path) = text_param(p, "path", cmd)? {
+        return Ok(super::fileio::file_stamp(path).map_or(0, |(len, _)| len));
+    }
+    if let Some(text) = text_param(p, "data", cmd)? {
+        return Ok(text.len() as u64);
+    }
+    // Base64 holds 3 bytes in every 4 characters (padding and white space hold none).
+    let digits = |b: &str| b.bytes().filter(|c| *c != b'=' && !c.is_ascii_whitespace()).count() as u64;
+    Ok(text_param(p, "dataBase64", cmd)?.map_or(0, |b| digits(b) * 3 / 4))
 }
 
 fn load(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "swatch.library.load";
-    let max = super::place::document::MAX_FILE;
-    if library_too_big(p, C, max)? {
-        return Err(bad(C, too_big_message(max)));
+    let len = library_len(p, C)?;
+    let max = super::place::document::file_room(len);
+    if len > max as u64 {
+        return Err(bad(C, super::place::document::no_room()));
     }
     let mut designs = None;
     // The document a library with pattern swatches was read from, which holds their patterns.
@@ -927,7 +927,8 @@ fn load(s: &mut Session, p: &Value) -> Result<Value> {
     // refused too.
     let (info, lib) = s.swatch_libraries.load_within(p, C, Some(max), |held, file| {
         // A library file, or a document whose swatches become the library and whose graph
-        // designs the Graph Column and Graph Marker dialogs offer. A file left on disk is a document.
+        // designs the Graph Column and Graph Marker dialogs offer. A document whose reader takes
+        // parts stays on disk, so Source::head gives only its first bytes.
         let palette = (!matches!(held, Source::File(_))).then_some(held.head()).filter(|bytes| palette_io::sniff_bytes(bytes));
         if let Some(bytes) = palette {
             return palette_io::read_bytes(bytes, stem(file)).map_err(|e| bad(C, e));

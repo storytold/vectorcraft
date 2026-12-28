@@ -46,7 +46,7 @@ use self::paints::{FileInks, PaintStyle, SeriesStyles};
 use super::directives::holds_text_slot;
 use super::legacy_object::only_kept;
 use super::ops::FilePatterns;
-use super::types::{APPEARANCE_LEFT_OUT, GRAPH_OPS, GRAPH_PATTERN_UNREAD, GRAPH_PLAIN, GRAPH_UNENDED, Kind, MAX_NODES};
+use super::types::{APPEARANCE_LEFT_OUT, GRAPH_OPS, GRAPH_PATTERN_UNREAD, GRAPH_PLAIN, GRAPH_UNENDED, Kind};
 use super::{Affine, AppearanceItem, BlendMode, Global, Node, NodeId, NodeKind, Paint, Reader, Rect, V, obj};
 use crate::ai_graph::{
     CATEGORIES, Edges, LEGEND, Line, MAX_CUSTOMIZATIONS, NEAR_DEFAULT, PerKind, Plot, SeriesInks, UNCLIPPED, VALUES, axis_edges, axis_rows,
@@ -1440,7 +1440,7 @@ impl<'a> Reader<'a> {
 
     /// Graph design art made from a pattern definition's art `art` and its tile `tile` (y down), which is
     /// the design's frame: the art's one object, or a group of its objects. Art drawn around another
-    /// frame gets the tile as an unpainted rectangle behind it. `None` past the object limits.
+    /// frame gets the tile as an unpainted rectangle behind it. Returns `None` when the design does not fit.
     fn design_from(&mut self, art: &[Arc<Node>], tile: Rect) -> Option<Node> {
         let objects = art.iter().map(|n| n.count_with_masks()).fold(0, usize::saturating_add);
         // A group around several objects is one more.
@@ -1467,11 +1467,22 @@ impl<'a> Reader<'a> {
         Some(whole(members, id)).filter(|design| framed_by(design, tile))
     }
 
-    /// `None` when `objects` are more than a graph design may have, or the file with them.
+    /// Returns `None` when the design exceeds its object limit or the file has no room for its objects.
     fn design_room(&mut self, objects: usize) -> Option<()> {
-        let room = self.nodes.saturating_add(objects) <= MAX_NODES;
-        self.design_past_limit |= !room;
-        (room && objects <= GraphDesign::MAX_NODES).then_some(())
+        let nodes = self.nodes.saturating_add(objects);
+        if nodes > self.node_room.most {
+            self.design_past_limit = true;
+            return None;
+        }
+        (objects <= GraphDesign::MAX_NODES).then_some(())?;
+        let mut room = self.node_room;
+        if let Err(why) = room.check(nodes) {
+            self.design_past_limit = true;
+            self.warn(&format!("a graph keeps its drawn art because {why} with its design"));
+            return None;
+        }
+        self.node_room = room;
+        Some(())
     }
 }
 

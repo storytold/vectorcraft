@@ -34,11 +34,11 @@ use std::collections::HashMap;
 use super::super::docx::pictures::Space;
 use super::boxes::{CP, PLCS, SPA, entries};
 use super::pictures::{Blip, FBSE, Inline, Record, SP_CONTAINER, Shape, Size, embedded, extent, next_record};
-use super::{Fib, u32_at};
+use super::{Fib, limits, u32_at};
 
 /// The FibRgFcLcb97 pair of the OfficeArtContent.
 const DGG_INFO: usize = 50;
-/// The shared record budget for the drawings, their BLIP store, and their shapes. Each full set of
+/// The shared record budget, for each chunk of the file, for the drawings, their BLIP store, and their shapes. Each full set of
 /// 256 property entries in a group member shape counts as one more record each time it is read.
 const MAX_DRAWING_RECORDS: usize = 65_536;
 /// The most groups around a shape that is read.
@@ -88,7 +88,7 @@ impl<'a> Floating<'a> {
     /// their places in the text, or None for one that is not placed. What is damaged has no shapes.
     pub(super) fn read(places: [&[(u32, Option<usize>)]; 2], wd: &'a [u8], table: &'a [u8], fib: &Fib, cmd: &str) -> Self {
         let part = |index| fib.part(table, index, cmd).ok().flatten();
-        let mut floating = Self { wd, left: MAX_DRAWING_RECORDS, ..Self::default() };
+        let mut floating = Self { wd, left: limits::count(MAX_DRAWING_RECORDS), ..Self::default() };
         for ((drawing, places), (index, _)) in (0u8..).zip(places).zip(PLCS) {
             if !places.is_empty()
                 && let Some(plc) = part(index)

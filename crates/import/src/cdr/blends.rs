@@ -99,10 +99,18 @@ impl Builder {
         out
     }
 
+    /// Take `cost` from [`Self::blend_copies_left`]; `None`, and nothing taken, when it has less.
+    fn take_copies(&mut self, cost: usize) -> Option<()> {
+        let left = self.blend_copies_left.checked_sub(cost);
+        self.blend_copies_cut |= left.is_none();
+        self.blend_copies_left = left?;
+        Some(())
+    }
+
     /// A hidden copy of the mapped key, charged to the blend copy budget and to what the document may
     /// still get.
     fn shared_copy(&mut self, node: &Node) -> Option<Arc<Node>> {
-        self.blend_copies_left = self.blend_copies_left.checked_sub(vectorcraft_doc::pattern::art_size(node))?;
+        self.take_copies(vectorcraft_doc::pattern::art_size(node))?;
         let Room { anchors, objects } = Room::of(node);
         if !self.take_room(anchors, objects) {
             return None;
@@ -190,7 +198,7 @@ impl Builder {
         // The search for the nearest point reads the whole path for each key, and each key can add an
         // anchor to it.
         let segments = self.blend_path_cost(path);
-        self.blend_copies_left = self.blend_copies_left.checked_sub(segments.saturating_add(keys.len()).saturating_mul(keys.len()))?;
+        self.take_copies(segments.saturating_add(keys.len()).saturating_mul(keys.len()))?;
         let (mut outline, _) = outline_of(&path.geometry, to_doc * affine(&path.matrix))?;
         if !in_range(&outline) {
             return None;
@@ -226,7 +234,7 @@ impl Builder {
             let anchor = &mut drawn.anchors[at];
             anchor.translate(center - anchor.p);
         }
-        self.blend_copies_left = self.blend_copies_left.checked_sub(flatten_cost(&drawn))?;
+        self.take_copies(flatten_cost(&drawn))?;
         let anchors = anchors.into_iter().map(|a| u32::try_from(a).ok()).collect::<Option<_>>()?;
         self.take_room(spine.anchor_count(), 0).then_some((spine, anchors))
     }
@@ -457,7 +465,7 @@ mod tests {
         b.blend_copies_left = 0;
         b.blends = chains(&read.drawing, &read.blends);
         let doc = b.document(&read.drawing);
-        assert_eq!((b.blend_steps_lost, b.shared_copies.len()), (true, 0));
+        assert_eq!((b.blend_steps_lost, b.blend_copies_cut, b.shared_copies.len()), (true, true, 0));
         let [below, above] = art(&doc) else { panic!("{:?}", art(&doc)) };
         assert_eq!((widths(parts(below).0), width(above)), (vec![50, 30], 10));
     }

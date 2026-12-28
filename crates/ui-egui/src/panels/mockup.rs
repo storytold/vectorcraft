@@ -58,9 +58,10 @@ fn depth_picture(app: &VectorcraftApp, mockup: u64) -> Option<NodeId> {
     images.next().filter(|_| images.next().is_none())
 }
 
+/// Draws the panel: Make Mockup, and the settings of the selected Mockup or how to make one.
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let selected = vectorcraft_engine::cmd::mockup::selected_mockup(&app.session);
-    if button(ui, tl!("Make Mockup"), selected.is_none() && crate::menus::enabled(app, "object.mockup.make")) {
+    if button(ui, tl!("Make Mockup"), crate::menus::enabled(app, "object.mockup.make")) {
         app.run("object.mockup.make", json!({})).ok();
     }
     let info = selected.and_then(|id| app.session.execute("object.mockup.info", &json!({ "id": id.0 })).ok());
