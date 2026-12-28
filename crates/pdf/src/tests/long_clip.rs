@@ -556,8 +556,8 @@ fn a_long_fill_that_shows_through_is_painted_once_through_a_mask() {
     assert_eq!(outlines.fills.len(), outlines.clips.len() + 1, "the parts of the mask and the paint: {outlines:?}");
 }
 
-/// The mask of a long clipping path is on a group, which an object with a blend mode blends as a whole: a
-/// gradient overprints the art below it in the group. In a short path each paint blends by itself.
+/// An object with a blend mode that paints several times blends as a whole, in a group: a gradient
+/// overprints the art below it in the group, in the mask of a long clipping path and in a short path.
 #[test]
 fn a_gradient_overprints_in_the_mask_of_a_long_path_of_a_screen_object() {
     use vectorcraft_brush::{Brush, BrushKind, Scatter, store};
@@ -568,7 +568,7 @@ fn a_gradient_overprints_in_the_mask_of_a_long_path_of_a_screen_object() {
         let over = fill(Paint::Gradient(Box::new(GradientPaint::new(ramp.clone()))), |f| f.overprint = true);
         vec![square(fill(Paint::solid(Color::Cmyk { c: 0.0, m: 0.0, y: 1.0, k: 0.0 }), |_| {})), square(over)]
     };
-    for (n, long) in [(120, true), (2, false)] {
+    for n in [120, 2] {
         let kind = NodeKind::Path { path: grid(n), rule: FillRule::NonZero, live: None, clipping: true, guide: false };
         let mut children = vec![Arc::new(Node::new(NodeId(0), kind))];
         children.extend(art(600.0));
@@ -591,8 +591,8 @@ fn a_gradient_overprints_in_the_mask_of_a_long_path_of_a_screen_object() {
             // The group of a page that blends with the paper has a mask of its own.
             d.page_isolate = true;
             let pdf = pdf(&d);
-            assert_eq!(is_masked(&pdf), long, "{case}, {n}");
-            assert_eq!(pdf.contains("[/DeviceN[/Cyan/Magenta]/DeviceCMYK"), long, "{case}, {n}");
+            assert!(is_masked(&pdf), "{case}, {n}");
+            assert!(pdf.contains("[/DeviceN[/Cyan/Magenta]/DeviceCMYK"), "{case}, {n}");
             assert!(pdf.contains("/ShadingType 2"), "{case}, {n}");
         }
     }

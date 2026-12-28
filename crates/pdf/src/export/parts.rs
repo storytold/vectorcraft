@@ -210,7 +210,7 @@ impl Exporter<'_> {
             match item {
                 AppearanceItem::Fill(f) if f.visible && !f.paint.is_none() && f.opacity > 0.0 => {
                     parts.paint();
-                    self.paint_parts(&f.paint, parts);
+                    self.row_paint_parts(f.opacity, parts, |ex, parts| ex.paint_parts(&f.paint, parts));
                 }
                 AppearanceItem::Stroke(st) if st.visible && st.opacity > 0.0 => {
                     if !self.stroke_parts(st, parts) {
@@ -232,9 +232,25 @@ impl Exporter<'_> {
         parts.paint();
         // Brush art, or the slices of a gradient along or across the stroke. A line and its arrowheads
         // are one outline, or a group of their own ([`Self::stroke_path`]).
-        parts.several |= st.path_gradient().is_some() || self.brushes.stroke(self.doc, st).is_some();
-        self.paint_parts(&st.paint, parts);
+        self.row_paint_parts(st.opacity, parts, |ex, parts| {
+            parts.several |= st.path_gradient().is_some();
+            if let Some(brush) = ex.brushes.stroke(ex.doc, st) {
+                parts.several = true;
+                brush.art().into_iter().for_each(|art| ex.held_parts(art, parts));
+            }
+            ex.paint_parts(&st.paint, parts);
+        });
         true
+    }
+
+    /// Adds what `look` finds in the paint of a fill or stroke of `opacity` to `parts`. Below 100% the
+    /// writer draws the pieces of the paint in a group of that opacity: one painting operation.
+    fn row_paint_parts(&self, opacity: f32, parts: &mut Parts, look: impl FnOnce(&Self, &mut Parts)) {
+        if opacity < 1.0 {
+            parts.inside(|parts| look(self, parts));
+        } else {
+            look(self, parts);
+        }
     }
 
     /// Adds what type object `n` (`t`) paints to `parts`: the type path, the fills and strokes of the
