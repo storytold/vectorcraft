@@ -14,8 +14,17 @@ use crate::VectorcraftApp;
 use crate::canvas::rulers::unit_kind;
 
 /// The commands whose `dx` and `dy` are a distance on the page, in points with y down.
-const MOVES: [&str; 7] =
-    ["object.move", "edit.duplicate", "path.moveAnchors", "path.moveHandles", "artboard.move", "text.reshapeArea", "text.reshapePath"];
+const MOVES: [&str; 9] = [
+    "object.move",
+    "edit.duplicate",
+    "path.moveAnchors",
+    "path.moveHandles",
+    "artboard.move",
+    "text.reshapeArea",
+    "text.reshapePath",
+    "object.mesh.movePoints",
+    "object.slice.move",
+];
 
 /// The most decimals that an angle and a percentage show.
 const DECIMALS: usize = 2;
@@ -178,7 +187,7 @@ impl<'a> Amounts<'a> {
                     _ => format!("{across}, {down}"),
                 })
             }
-            Change::Reflect(Some(axis)) if axis == 0.0 => Some(tl!("Horizontal").to_string()),
+            Change::Reflect(Some(0.0)) => Some(tl!("Horizontal").to_string()),
             Change::Reflect(Some(axis)) if close(axis, 90.0) => Some(tl!("Vertical").to_string()),
             Change::Reflect(Some(axis)) => Some(self.degrees(axis)),
             Change::Reflect(None) | Change::Shear(None) => None,
@@ -225,7 +234,9 @@ mod tests {
     /// An app with a document in `unit` and a window whose numbers are English.
     fn app_in(unit: &str) -> VectorcraftApp {
         crate::i18n::set_current(crate::i18n::Lang::EN);
-        let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
+        let ctx = crate::testing::window_context();
+        let mut app = crate::testing::windowed_in(VectorcraftApp::new(Session::new(), Default::default()), &ctx);
+        crate::testing::set_number_region(&mut app, &ctx, "en-US");
         app.run("file.new", json!({ "width": 200, "height": 200 })).unwrap();
         app.run("document.setUnits", json!({ "units": unit })).unwrap();
         app
@@ -287,6 +298,7 @@ mod tests {
         }
         let turned = json!({ "matrix": [0, 2, -2, 0, 0, 0] });
         assert_eq!(text(&app, "object.transform", &turned).as_deref(), Some("-90°, 200%"));
+        assert_eq!(text(&app, "object.reflect", &json!({ "axis": -1e-12 })).as_deref(), Some("Horizontal"));
     }
 
     /// The drags of a turned bounding box's handles scale and shear along its axes, which the page's do not share.
@@ -307,9 +319,21 @@ mod tests {
     #[test]
     fn move_commands_show_both_axes() {
         let app = app_in("pt");
-        let cases = MOVES.map(|command| (command, json!({ "dx": 3, "dy": -2 }), "X +3 pt, Y -2 pt"));
-        for (command, params, shown) in cases {
-            assert_eq!(text(&app, command, &params).as_deref(), Some(shown), "{command}");
+        let commands = [
+            "object.move",
+            "edit.duplicate",
+            "path.moveAnchors",
+            "path.moveHandles",
+            "artboard.move",
+            "text.reshapeArea",
+            "text.reshapePath",
+            "object.mesh.movePoints",
+            "object.slice.move",
+        ];
+        assert_eq!(commands, MOVES);
+        let params = json!({ "dx": 3, "dy": -2 });
+        for command in commands {
+            assert_eq!(text(&app, command, &params).as_deref(), Some("X +3 pt, Y -2 pt"), "{command}");
         }
     }
 
@@ -331,6 +355,8 @@ mod tests {
             ("object.scale", json!({ "sx": 150, "sy": 0 })),
             ("object.rotate", json!({ "angle": "30" })),
             ("object.shear", json!({ "angle": "30" })),
+            ("object.shear", json!({ "angle": 90 })),
+            ("object.shear", json!({ "angle": 360 })),
             ("object.reflect", json!({ "axis": "diagonal" })),
             ("edit.duplicate", json!({})),
             ("shape.rectangle", json!({ "x": 20, "y": 20 })),

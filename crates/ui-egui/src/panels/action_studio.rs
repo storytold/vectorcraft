@@ -1914,7 +1914,9 @@ mod tests {
     #[test]
     fn a_move_row_shows_its_distance_after_its_name() {
         crate::i18n::set_current(crate::i18n::Lang::EN);
-        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        let ctx = crate::testing::window_context();
+        let mut app = crate::testing::windowed_in(VectorcraftApp::new(Session::new(), Default::default()), &ctx);
+        crate::testing::set_number_region(&mut app, &ctx, "en-US");
         run(&mut app, "file.new", json!({ "width": 200, "height": 200 }));
         run(&mut app, "actionStudio.setRecording", json!({ "paused": false }));
         run(&mut app, "shape.rectangle", json!({ "x": 20, "y": 20, "width": 60, "height": 60 }));
