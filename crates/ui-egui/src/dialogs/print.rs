@@ -55,6 +55,7 @@ use vectorcraft_pdf::{
 use vectorcraft_render::effects::stroke::{trim_key, with_trim_inner_lobes};
 
 use super::form;
+use crate::background::JobReply;
 use crate::file_asks::{self, Owner};
 use crate::panels::separations::intent_label;
 use crate::print::{Paper, Papers, PrinterOption};
@@ -784,17 +785,9 @@ fn discover(app: &mut VectorcraftApp) -> mpsc::Receiver<Vec<Printer>> {
     let (tx, rx) = mpsc::channel();
     match shared_printers(app) {
         Some(find) => {
-            let ctx = app.ui_ctx.clone();
-            app.jobs().spawn(
-                "printer-discovery",
-                Box::new(move || {
-                    // The dialog may have closed and dropped the receiver; nothing waits for the list then.
-                    let _ = tx.send(listed(find(), true));
-                    if let Some(ctx) = ctx {
-                        ctx.request_repaint();
-                    }
-                }),
-            );
+            let reply = JobReply::new(tx, app.ui_ctx.clone());
+            // The dialog may close and drop the receiver before the list is ready.
+            app.jobs().spawn("printer-discovery", Box::new(move || reply.send(listed(find(), true))));
         }
         None => {
             // The receiver is held by the dialog, so the send cannot fail.
