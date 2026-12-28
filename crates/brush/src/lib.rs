@@ -1127,8 +1127,14 @@ fn scope_brush(brush: &mut Brush, key: &str) {
 /// Resolves a writer's strokes against its document and only the mounted brushes they name.
 #[derive(Default)]
 pub struct BrushLookup {
-    local: std::cell::OnceCell<Vec<Arc<Brush>>>,
+    local: std::cell::RefCell<LocalBrushes>,
     mounted: std::cell::RefCell<HashMap<Arc<str>, MountedBrushes>>,
+}
+
+#[derive(Default)]
+struct LocalBrushes {
+    source: Option<vectorcraft_doc::Shared<serde_json::Map<String, serde_json::Value>>>,
+    brushes: Vec<Arc<Brush>>,
 }
 
 type MountedBrushes = HashMap<String, Option<Arc<Brush>>>;
@@ -1136,8 +1142,14 @@ type MountedBrushes = HashMap<String, Option<Arc<Brush>>>;
 impl BrushLookup {
     /// Look up a brush in the document's own library.
     pub fn get(&self, doc: &Document, name: &str) -> Option<Arc<Brush>> {
-        let local = self.local.get_or_init(|| stored_library(doc).into_iter().map(Arc::new).collect());
-        local.iter().find(|brush| brush.name == name).cloned()
+        let mut local = self.local.borrow_mut();
+        // Keep the copy-on-write snapshot alive. Editing the library then detaches the
+        // document, and an unchanged lookup only compares the two allocations.
+        if !local.source.as_ref().is_some_and(|v| vectorcraft_doc::Shared::ptr_eq(v, &doc.unknown)) {
+            local.brushes = stored_library(doc).into_iter().map(Arc::new).collect();
+            local.source = Some(doc.unknown.clone());
+        }
+        local.brushes.iter().find(|brush| brush.name == name).cloned()
     }
 
     /// Look up the stroke's brush in its owning document.

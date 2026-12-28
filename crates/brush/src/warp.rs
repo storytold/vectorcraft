@@ -32,7 +32,7 @@ const MAX_SUB: usize = 4000;
 /// where the caps were multiplying.
 const MAX_ANCHORS: usize = 2_000_000;
 /// Nodes [`anchors_of`] walks into before it gives up and charges the whole budget.
-const MAX_WALK: usize = 10_000;
+const MAX_WALK: usize = MAX_ANCHORS / 4;
 /// Points on each side of the box an Auto-Sliced pattern brush corner masks its tiles with.
 const MASK_STEPS: usize = 32;
 
@@ -146,11 +146,12 @@ fn densified(sp: &SubPath, flat_tol: f64, max_du: f64, breaks: &[f64], work: &Wo
     for (i, (&a, &b)) in pts.iter().zip(pts.iter().cycle().skip(1)).take(segs).enumerate() {
         let k = (((b.x - a.x).abs() / max_du).ceil() as usize).clamp(1, MAX_SUB);
         // Charged before the points are made; a subpath that outruns the stroke's allowance is dropped.
-        if !work.spend(k) {
+        let crossed = crossed(breaks, a.x, b.x);
+        if !work.spend(k.saturating_add(crossed.len())) {
             return None;
         }
         // The breaks the chord crosses, as parameters along it in order, go in among the even ones.
-        let mut cuts: Vec<f64> = crossed(breaks, a.x, b.x).iter().map(|&x| (x - a.x) / (b.x - a.x)).collect();
+        let mut cuts: Vec<f64> = crossed.iter().map(|&x| (x - a.x) / (b.x - a.x)).collect();
         cuts.sort_by(f64::total_cmp);
         let mut cuts = cuts.into_iter().peekable();
         for j in 1..=k {
@@ -891,6 +892,7 @@ fn anchors_of(n: &Node) -> usize {
 struct Budget {
     out: Vec<Node>,
     anchors: usize,
+    nodes: usize,
     /// The stroke's construction work, once a track has named it ([`Budget::track`]).
     work: Option<Arc<Work>>,
 }
@@ -902,20 +904,21 @@ impl Budget {
     }
 
     /// Take a piece if there is room. `None` (art that could not be placed) costs nothing. A node
-    /// costs as much as four anchors, so art made of nodes without anchors is not free.
+    /// has its own allowance, so art made of nodes without anchors is not free.
     fn take(&mut self, n: Option<Node>) {
         let Some(n) = n else { return };
         if self.full() {
             return;
         }
         let (anchors, nodes) = tree_cost(&n);
-        self.anchors = self.anchors.saturating_add(anchors).saturating_add(nodes.saturating_mul(4));
+        self.anchors = self.anchors.saturating_add(anchors);
+        self.nodes = self.nodes.saturating_add(nodes);
         self.out.push(n);
     }
 
     /// Whether the budget is spent, so the caller can stop walking the path.
     fn full(&self) -> bool {
-        self.anchors >= MAX_ANCHORS || self.work.as_ref().is_some_and(|w| w.spent())
+        self.anchors >= MAX_ANCHORS || self.nodes >= MAX_WALK || self.work.as_ref().is_some_and(|w| w.spent())
     }
 }
 

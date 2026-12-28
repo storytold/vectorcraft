@@ -64,9 +64,12 @@ fn rot(base: Vec2, angle: f64) -> Vec2 {
 /// Samples (point, tangent, fraction of the track's length) along a track, with extra tangents
 /// fanned in at corners so the outer edge of the sweep follows the nib around the corner. `step`
 /// (for a nib that varies along the track): segments are cut into pieces at most that long.
-fn samples(t: &Track, step: Option<f64>) -> Vec<(Point, Vec2, f64)> {
+fn samples(t: &Track, step: Option<f64>, limit: usize) -> Option<Vec<(Point, Vec2, f64)>> {
     let mut out = vec![];
     let n = t.segments();
+    if n >= limit {
+        return None;
+    }
     let len = t.len().max(1e-12);
     for i in 0..=n {
         let p = t.verts[i];
@@ -75,10 +78,16 @@ fn samples(t: &Track, step: Option<f64>) -> Vec<(Point, Vec2, f64)> {
             let (a, b) = t.in_out(i);
             let turn = a.cross(b).atan2(a.dot(b));
             let steps = (turn.abs() / 10f64.to_radians()).ceil().max(1.0) as usize;
+            if out.len().saturating_add(steps + 1) > limit {
+                return None;
+            }
             for k in 0..=steps {
                 out.push((p, rot(a, turn * k as f64 / steps as f64), f));
             }
         } else {
+            if out.len() == limit {
+                return None;
+            }
             out.push((p, t.tangents[i], f));
         }
         if let Some(step) = step
@@ -86,6 +95,9 @@ fn samples(t: &Track, step: Option<f64>) -> Vec<(Point, Vec2, f64)> {
         {
             let seg = t.cum[i + 1] - t.cum[i];
             let pieces = (seg / step).ceil().clamp(1.0, MAX_STEPS) as usize;
+            if out.len().saturating_add(pieces - 1) > limit {
+                return None;
+            }
             for k in 1..pieces {
                 let u = k as f64 / pieces as f64;
                 let s = t.cum[i] + seg * u;
@@ -96,19 +108,21 @@ fn samples(t: &Track, step: Option<f64>) -> Vec<(Point, Vec2, f64)> {
             }
         }
     }
-    out
+    Some(out)
 }
 
 /// The swept outline along `t` of the nib `nib(f)` (`f`: the fraction of the track's length) as
 /// closed subpaths. `step`: how often a varying nib is sampled (None: a constant nib).
-pub(crate) fn sweep(t: &Track, nib: &dyn Fn(f64) -> Nib, step: Option<f64>) -> Vec<SubPath> {
-    let s = samples(t, step);
+fn sweep(t: &Track, nib: &dyn Fn(f64) -> Nib, step: Option<f64>, left: usize) -> Option<Vec<SubPath>> {
+    // Each sample contributes two sides. Each open end adds 15 intermediate cap points.
+    let cap = if t.closed { 0 } else { 30 };
+    let s = samples(t, step, left.checked_sub(cap)? / 2)?;
     let left: Vec<Point> = s.iter().map(|(p, tg, f)| *p + nib(*f).support(normal(*tg))).collect();
     let right: Vec<Point> = s.iter().map(|(p, tg, f)| *p + nib(*f).support(-normal(*tg))).collect();
     if t.closed {
         let mut r = right;
         r.reverse();
-        return vec![SubPath::polyline(&left, true), SubPath::polyline(&r, true)];
+        return Some(vec![SubPath::polyline(&left, true), SubPath::polyline(&r, true)]);
     }
     let cap = |(p, tg, f): (Point, Vec2, f64), from: f64, to: f64, out: &mut Vec<Point>| {
         let (steps, nib) = (16, nib(f));
@@ -119,11 +133,11 @@ pub(crate) fn sweep(t: &Track, nib: &dyn Fn(f64) -> Nib, step: Option<f64>) -> V
     };
     let half = std::f64::consts::FRAC_PI_2;
     let mut poly = left.clone();
-    let (Some(&end), Some(&start)) = (s.last(), s.first()) else { return Vec::new() };
+    let (Some(&end), Some(&start)) = (s.last(), s.first()) else { return Some(Vec::new()) };
     cap(end, half, -half, &mut poly);
     poly.extend(right.iter().rev());
     cap(start, -half, -3.0 * half, &mut poly);
-    vec![SubPath::polyline(&poly, true)]
+    Some(vec![SubPath::polyline(&poly, true)])
 }
 
 /// The stroke's angle, roundness and size: Random ones drawn for this stroke (from `rng`), the
@@ -157,13 +171,13 @@ fn pressured(c: &Calligraphic, base: [f64; 3], pen: PenAt) -> [f64; 3] {
 }
 
 /// `sweep` of each track, stopping once the outlines kept pass [`MAX_OUTLINE_ANCHORS`].
-fn swept<'a>(tracks: impl Iterator<Item = &'a Track>, sweep: impl Fn(&Track) -> Vec<SubPath>) -> Vec<SubPath> {
+fn swept<'a>(tracks: impl Iterator<Item = &'a Track>, sweep: impl Fn(&Track, usize) -> Option<Vec<SubPath>>) -> Vec<SubPath> {
     let (mut subs, mut anchors) = (vec![], 0usize);
     for t in tracks {
         if anchors >= MAX_OUTLINE_ANCHORS {
             break;
         }
-        let made = sweep(t);
+        let Some(made) = sweep(t, MAX_OUTLINE_ANCHORS - anchors) else { break };
         anchors = anchors.saturating_add(anchors_in(&made));
         subs.extend(made);
     }
@@ -184,12 +198,12 @@ pub(crate) fn calligraphic(c: &Calligraphic, bp: &BezPath, weight: f64, stroke: 
             size * round / 100.0
         });
         let width = narrowest[0].min(narrowest[1]) * weight;
-        swept(tracks(bp, tolerance(width)).iter(), |t| sweep(t, &nib, Some((t.len() / MAX_STEPS).max(0.25))))
+        swept(tracks(bp, tolerance(width)).iter(), |t, left| sweep(t, &nib, Some((t.len() / MAX_STEPS).max(0.25)), left))
     } else {
         let [angle, round, size] = base;
         let nib = Nib::new(angle, round / 100.0, size * weight);
         // Flattened for the stroke's narrowest width, the nib's minor axis.
-        swept(tracks(bp, tolerance(size * weight * round / 100.0)).iter(), |t| sweep(t, &|_| nib, None))
+        swept(tracks(bp, tolerance(size * weight * round / 100.0)).iter(), |t, left| sweep(t, &|_| nib, None, left))
     };
     if subs.is_empty() {
         return vec![];
@@ -332,29 +346,31 @@ pub(crate) fn bristle(b: &Bristle, bp: &BezPath, weight: f64, stroke: &StrokeLay
             };
             let Some((sp, source)) = sp else { continue };
             let w = thick * (0.6 + 0.4 * edge) * rng.range(0.8, 1.2);
-            let subs: Vec<SubPath> = tracks(&sp, tolerance(w))
-                .iter()
-                .flat_map(|tt| {
-                    if posed {
-                        sweep(
-                            tt,
-                            &|f| {
-                                let original_fraction = source_fraction(&source, f * tt.len());
-                                let pressure = PenAt::of(stroke, original_fraction).control(Variation::Pressure).unwrap_or(0.5);
-                                Nib::new(0.0, 1.0, w * (0.5 + pressure))
-                            },
-                            pressure_varies.then_some((tt.len() / MAX_STEPS).max(0.25)),
-                        )
-                    } else {
-                        let nib = Nib::new(0.0, 1.0, w);
-                        sweep(tt, &|_| nib, None)
-                    }
-                })
-                .collect();
+            let mut subs = Vec::new();
+            for tt in &tracks(&sp, tolerance(w)) {
+                let left = MAX_OUTLINE_ANCHORS - anchors;
+                let made = if posed {
+                    sweep(
+                        tt,
+                        &|f| {
+                            let original_fraction = source_fraction(&source, f * tt.len());
+                            let pressure = PenAt::of(stroke, original_fraction).control(Variation::Pressure).unwrap_or(0.5);
+                            Nib::new(0.0, 1.0, w * (0.5 + pressure))
+                        },
+                        pressure_varies.then_some((tt.len() / MAX_STEPS).max(0.25)),
+                        left,
+                    )
+                } else {
+                    let nib = Nib::new(0.0, 1.0, w);
+                    sweep(tt, &|_| nib, None, left)
+                };
+                let Some(made) = made else { return out };
+                anchors += anchors_in(&made);
+                subs.extend(made);
+            }
             if subs.is_empty() {
                 continue;
             }
-            anchors = anchors.saturating_add(anchors_in(&subs));
             let mut n = filled(PathData::new(subs), &stroke.paint);
             n.opacity = (opacity * rng.range(0.7, 1.0) as f32).clamp(0.0, 1.0);
             out.push(n);

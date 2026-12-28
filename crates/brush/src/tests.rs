@@ -3860,3 +3860,19 @@ fn an_empty_construction_allowance_densifies_nothing() {
     let fresh = Work::default();
     assert!(crate::warp::densified_for_test(&sp, &fresh).is_some_and(|d| d.len() > 2));
 }
+
+#[test]
+fn brush_lookup_tracks_replaced_libraries() {
+    let mut doc = Document::new(20.0, 20.0);
+    let lookup = BrushLookup::default();
+    let mut pen = calli(0.0, 100.0, 10.0);
+    pen.name = "Pen".into();
+    store(&mut doc, &[pen]);
+    let small = lookup.get(&doc, "Pen").unwrap();
+    assert!(Arc::ptr_eq(&small, &lookup.get(&doc, "Pen").unwrap()));
+    let mut pen = calli(0.0, 100.0, 20.0);
+    pen.name = "Pen".into();
+    store(&mut doc, &[pen]);
+    let large = lookup.get(&doc, "Pen").unwrap();
+    assert_ne!(serde_json::to_value(&*small).unwrap(), serde_json::to_value(&*large).unwrap());
+}
