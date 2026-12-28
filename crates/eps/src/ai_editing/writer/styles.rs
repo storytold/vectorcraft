@@ -2136,7 +2136,7 @@ impl Writer<'_> {
                 "Adobe Round Corners" // brand-ok: the filter's name in the files
             }
             "stylize.scribble" => {
-                d.real("Angle", crate::ai_editing::scribble_angle(num(p, "angle")?));
+                d.real("Angle", num(p, "angle")?);
                 d.real("EdgeOverlap", num(p, "overlap")?);
                 d.real("EdgeOverlapVariation", num(p, "overlapVariation")?);
                 d.real("StrokeWidth", num(p, "strokeWidth")?);

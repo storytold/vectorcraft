@@ -14,6 +14,7 @@ use craft_geom::{FillRule, PathData};
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::appearance::{MAX_ALIGNED, ON_ART, SharedStack, align_effects};
+use vectorcraft_doc::scribble::{SCRIBBLE, turn_params};
 use vectorcraft_doc::{AppearanceItem, Document, Effect, Node, NodeKind, StrokeLayer, open_fills};
 use vectorcraft_render::addons::halftone::uncut_strokes;
 use vectorcraft_render::effects;
@@ -86,7 +87,7 @@ fn effect_specs() -> Vec<CommandSpec> {
             "Effect Options",
             [],
             None,
-            "{index: int, params?: {…} (merged into the current parameters; without a type, style or visibility setting, validated 3D values equal to their current values including defaults change nothing and add no undo step), warpStyle?: string (an existing Warp style suffix, e.g. arc or flag; changes only an applied Warp in place; params are checked against the new style), threeDType?: plane|extrude|revolve|inflate (the 3D and Materials panel's object type: changes only an applied 3D effect in place into Rotate, Extrude & Bevel, Revolve or Inflate; the settings the new effect also takes keep their values, rotation angles wrapped into -180..180 outside Revolve, and the others start at its defaults; params then merge into the new effect's; the type the effect already has, with nothing else given, changes nothing and records no undo step), visible?: bool (any other value but null is refused, when a step plays too), item?: appearance item index|null (as effect.remove), itemFallback?: bool (for a captured active row with aligned and named targets: use the same row index when no equal row exists), ids?|id?: [..], target?: \"object\"|\"contents\", aligned?: bool (index and item are rows of the stack of the first of ids, else of the first selected object's reference stack (see docs/mcp.md for compound members and Contents edits): each other target edits its equal effect or, for ordinary object effects, the same effect ID at the same index if it fits the stacking order; with the art of a graph design in a series given first, rows of the art's stack: docs/mcp.md), savedBevel?: [[x, y]…] (as effect.apply)} → {ids}",
+            "{index: int, params?: {…} (merged into the current parameters; without a type, style or visibility setting, validated 3D values equal to their current values including defaults change nothing and add no undo step), warpStyle?: string (an existing Warp style suffix, e.g. arc or flag; changes only an applied Warp in place; params are checked against the new style), threeDType?: plane|extrude|revolve|inflate (the 3D and Materials panel's object type: changes only an applied 3D effect in place into Rotate, Extrude & Bevel, Revolve or Inflate; the settings the new effect also takes keep their values, rotation angles wrapped into -180..180 outside Revolve, and the others start at its defaults; params then merge into the new effect's; the type the effect already has, with nothing else given, changes nothing and records no undo step), scribbleAngle?: counterclockwise|clockwise (which way a Scribble's angle in params turns, counterclockwise by default; clockwise is for actions recorded when it did; any other word is refused, and the angles of other effects do not turn), visible?: bool (any other value but null is refused, when a step plays too), item?: appearance item index|null (as effect.remove), itemFallback?: bool (for a captured active row with aligned and named targets: use the same row index when no equal row exists), ids?|id?: [..], target?: \"object\"|\"contents\", aligned?: bool (index and item are rows of the stack of the first of ids, else of the first selected object's reference stack (see docs/mcp.md for compound members and Contents edits): each other target edits its equal effect or, for ordinary object effects, the same effect ID at the same index if it fits the stacking order; with the art of a graph design in a series given first, rows of the art's stack: docs/mcp.md), savedBevel?: [[x, y]…] (as effect.apply)} → {ids}",
             has_doc,
             set_params
         ),
@@ -1090,6 +1091,18 @@ pub(crate) fn set_params(s: &mut Session, p: &Value) -> Result<Value> {
     set_params_on(s, p, index, &targets)
 }
 
+/// `params` with the angle a Scribble takes, when `scribbleAngle` in `p` says that theirs is
+/// clockwise; None when there is no angle to turn. A null one, which a saved step may give, draws as
+/// the default angle did.
+fn clockwise_scribble_params(p: &Value, params: &Value, cmd: &str) -> Result<Option<Value>> {
+    if !super::params::scribble_angle_is_clockwise(cmd, p)? || params.get("angle").is_none() {
+        return Ok(None);
+    }
+    let mut turned = params.clone();
+    turn_params(&mut turned);
+    Ok(Some(turned))
+}
+
 fn set_params_on(s: &mut Session, p: &Value, index: usize, targets: &[EffectTarget]) -> Result<Value> {
     const C: &str = "effect.setParams";
     let mut params = p.get("params").cloned().unwrap_or(Value::Null);
@@ -1104,6 +1117,8 @@ fn set_params_on(s: &mut Session, p: &Value, index: usize, targets: &[EffectTarg
             Ok(format!("warp.{style}"))
         })
         .transpose()?;
+    // What a Scribble takes when its angle is given clockwise.
+    let scribble_params = clockwise_scribble_params(p, &params, C)?;
     check_switches(p, &["visible"], C)?;
     let visible = p.get("visible").and_then(Value::as_bool);
     let warp_style = p.get("warpStyle").and_then(Value::as_str);
@@ -1254,7 +1269,8 @@ fn set_params_on(s: &mut Session, p: &Value, index: usize, targets: &[EffectTarg
             // another target's visibility changes.
             let unchanged = params.as_object().is_some_and(serde_json::Map::is_empty) && visible.is_none_or(|v| v == e.visible);
             let shows_all = !unchanged && e.id == vectorcraft_render::effects::addons::halftone::HALFTONE && halftone_hides_every_cmyk_ink(&e.params);
-            if let (Value::Object(mut new), cur) = (effects::upgrade_params(&e.id, &params), &mut e.params) {
+            let given = scribble_params.as_ref().filter(|_| e.id == SCRIBBLE).unwrap_or(&params);
+            if let (Value::Object(mut new), cur) = (effects::upgrade_params(&e.id, given), &mut e.params) {
                 if !cur.is_object() {
                     *cur = effects::merged_params(&e.id, &Value::Null);
                 }

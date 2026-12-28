@@ -43,7 +43,9 @@
 //! its Pucker & Bloat amounts halved when it opens
 //! ([`vectorcraft_doc::Document::migrate_pucker_bloat`]); [`save_with`] writes a version 3 document
 //! (version 1 with the Twist angles) with them doubled back for a file version older than
-//! [`LIVE_STAR_SINCE`].
+//! [`LIVE_STAR_SINCE`]. A document before version 5 has its Scribble angles, which turned clockwise,
+//! negated when it opens ([`vectorcraft_doc::Document::migrate_scribble_angles`]), and they are
+//! negated back for the same file versions.
 #![forbid(unsafe_code)]
 #![doc(test(attr(forbid(unsafe_code))))]
 
@@ -387,9 +389,11 @@ fn body(doc: &Document, o: &SaveOptions) -> Result<Body, FormatError> {
     }
     // Every app that doesn't read version 5 moves an anchor half its Pucker & Bloat amount. (So do
     // VectorCraft 0.25.3 to 0.27.0, which read version 5 with the amounts as they are.) Before the
-    // conversions below, which mark the document a still earlier version.
+    // conversions below, which mark the document a still earlier version. Those apps also turn a
+    // Scribble's lines clockwise, whose conversion comes first: it leaves an earlier document alone.
     let mut limited = Limited::default();
     if version < LIVE_STAR_SINCE {
+        d.store_legacy_scribble_angles();
         limited.pucker_bloat = d.store_legacy_pucker_bloat();
     }
     // Apps before version 4 take Color Halftone's Max Radius in points (#3260), and predate
@@ -968,8 +972,10 @@ fn load_unpacked(file: unpack::Unpacked<'_>, budget: Budget) -> Result<NativeFil
     // Saved before v3: the assigned profiles move out of `unknown`.
     doc.migrate_color_profiles();
     // A document before version 4: Pucker & Bloat amounts, which moved an anchor half as far, are
-    // halved. Before the radii, whose conversion marks the document today's version.
+    // halved. A document before version 5: Scribble angles, which turned clockwise, are negated. Both
+    // before the radii, whose conversion marks the document today's version.
     doc.migrate_pucker_bloat();
+    doc.migrate_scribble_angles();
     // A document before version 3: Color Halftone's Max Radius in points becomes pixels (#3260).
     doc.migrate_halftone_radii();
     doc.fix_next_id();
@@ -2368,6 +2374,35 @@ mod tests {
             d.version = version;
             let old = load(&save(&d, false)).unwrap();
             assert_eq!((old.version, amount(&old)), (vectorcraft_doc::FORMAT_VERSION, 20.0), "document version {version}");
+        }
+    }
+
+    /// A Scribble's angle turns counterclockwise since document version 5: a document from before
+    /// opens with its angle negated, one saved since as it was, and a save for an older file version
+    /// negates it back.
+    #[test]
+    fn scribble_angles_follow_the_document_version() {
+        let mut d = Document::new(100.0, 100.0);
+        let (l, id) = (d.layers[0].id, d.alloc_id());
+        let mut look = Appearance::default_art();
+        let params = serde_json::json!({"angle": 40.0});
+        look.effects.push(vectorcraft_doc::Effect { id: "stylize.scribble".into(), params, visible: true });
+        d.insert(Some(l), 0, Node::path(id, shapes::ellipse(Rect::new(0.0, 0.0, 10.0, 10.0)), look)).unwrap();
+        let angle = |d: &Document| d.node(id).unwrap().appearance.effects[0].params["angle"].as_f64().unwrap();
+        for version in MIN_VERSION..=VERSION {
+            let bytes = save_with(&d, &SaveOptions { version, ..SaveOptions::default() }).unwrap();
+            let json = String::from_utf8(unpack::Unpacked::new(&bytes).unwrap().json().to_vec()).unwrap();
+            let at = json.find("\"angle\":").unwrap() + "\"angle\":".len();
+            let saved: f64 = json[at..].split([',', '}']).next().unwrap().trim().parse().unwrap();
+            assert_eq!(saved, if version < LIVE_STAR_SINCE { -40.0 } else { 40.0 }, "file version {version}");
+            let back = load(&bytes).unwrap();
+            assert_eq!((back.version, angle(&back)), (vectorcraft_doc::FORMAT_VERSION, 40.0), "file version {version} opens as it was");
+        }
+        for version in 1..5 {
+            d.version = version;
+            let old = load(&save(&d, false)).unwrap();
+            assert_eq!((old.version, angle(&old)), (vectorcraft_doc::FORMAT_VERSION, -40.0), "document version {version}");
+            assert_eq!(angle(&load(&save(&old, false)).unwrap()), -40.0, "saved again, it is not turned twice");
         }
     }
 
