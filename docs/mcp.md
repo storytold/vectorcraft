@@ -987,9 +987,12 @@ Importing a UFO source reads the `openTypeNameRecords` of the Windows
 platform (`platformID` 3) with Unicode encoding 1 or 10 for the fields
 above. It leaves out records with another encoding, an unknown language ID,
 text that breaks the rules above, or no room within the limits above. It
-also leaves out US English records: the US English names come from the other
-keys of the source, such as `copyright`. Importing a TTF, OTF, WOFF or
-WOFF2 font takes the family from its names and does not fill
+also leaves out US English records. The US English family, credits, license
+and links come only from their own keys in the source, such as `familyName`
+and `copyright`. The style becomes Regular, Italic, Bold or Bold Italic, so
+a `styleName` such as `Medium` is not kept. The import does not read a US
+English full name: an exported font builds it from the family and the style.
+Importing a TTF, OTF, WOFF or WOFF2 font takes the family from its names and does not fill
 `localizedNames` or the other metadata.
 
 ### Glyph components and accent anchors
