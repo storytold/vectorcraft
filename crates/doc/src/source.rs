@@ -187,7 +187,7 @@ impl OpenFile {
 
     /// [`Self::again`] for a read that goes on when the file is removed from its path, or another one takes
     /// its place there: the bytes are still those of the open file. A change of those bytes is an error.
-    pub fn detached(&self) -> io::Result<Self> {
+    pub fn again_without_path(&self) -> io::Result<Self> {
         Ok(Self { path: None, ..self.again()? })
     }
 
@@ -439,7 +439,7 @@ mod tests {
             let (_dir, path, _) = file_of(HEAD * 2);
             let open = OpenFile::open(&path).unwrap();
             Source::File(&open).finish().unwrap();
-            let detached = open.detached().unwrap();
+            let detached = open.again_without_path().unwrap();
             change(&path);
             // Without its path, only a change of its own bytes counts.
             let own = matches!(what, "cut short" | "longer");

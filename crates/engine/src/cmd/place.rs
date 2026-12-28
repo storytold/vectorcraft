@@ -688,7 +688,7 @@ impl KeptFile {
     /// The same file for a later read, which goes on when it is gone from its path by then.
     fn detached(self) -> Self {
         match self {
-            Self::OnDisk(file) => Self::OnDisk(file.detached().map_or(file, Arc::new)),
+            Self::OnDisk(file) => Self::OnDisk(file.again_without_path().map_or(file, Arc::new)),
             bytes => bytes,
         }
     }
@@ -1924,9 +1924,7 @@ impl PlaceJob {
             self.reads_path = self.file.is_some();
         }
         let (loaded, psd, inks) = self.decode()?;
-        if !given {
-            self.file = self.file.take().map(KeptFile::detached);
-        }
+        self.file = self.file.take().map(KeptFile::detached);
         if !given && inks.is_none() && loaded.format.id != "hpgl" {
             self.first = self.file.take().filter(|_| loaded.board.is_some());
         }

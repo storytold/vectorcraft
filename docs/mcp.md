@@ -4949,7 +4949,8 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   read, with the same warning. This also applies when a different file of the same name is found beside the drawing.
   A copy with the same bytes can be read from its new location. That is VectorCraft's own rule. So is this one: a DXF or DWG drawing or an HP-GL plot
   that is read again because the artboard it is placed on changed since is placed there from what was first read of
-  each of its files that is gone or can't be read by then, with a warning that says so.
+  each of its files that is gone or can't be read by then, with a warning that says so. A drawing that the import options
+  hold open is read from there, without a warning, also when it is gone from its path.
   The CMYK bitmaps with transparency of a CDR, FreeHand, Affinity or SVG drawing or a Word file, the files an SVG links
   to included, the 1-bit bitmaps of a CDR drawing that show a CMYK color, and the images of an EPS or PostScript file in
   an indexed, Separation or DeviceN color space whose colors are CMYK are stored as RGB the same way when the file is
