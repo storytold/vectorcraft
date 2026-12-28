@@ -2989,8 +2989,9 @@ fn draws_image(n: &Node, drawn: &dyn Fn(&Node) -> bool) -> bool {
 /// Does `object` with `appearance`, whose stroke has a brush that is checked ([`brushes_apart`]), draw as
 /// `look`, its drawn look, with the pieces the brush draws ([`drawn_with_brushes`]), on a layer id no
 /// other node has? The look is `hidden` when it is on `%_` lines itself, with `ids` and `states` as
-/// [`look_alike`] takes them. What the brush draws is taken from `left`, and what geometry effects make
-/// for the comparison from `work`.
+/// [`look_alike`] takes them. What the effects make of the outline that the brush draws along, and what
+/// the brush draws, are taken from `left`; what other geometry effects make for the comparison, those in
+/// pattern tiles and in the look, is taken from `work`.
 fn brushed_as_look(
     (object, look, hidden): (&Node, &Node, bool),
     appearance: &Appearance,

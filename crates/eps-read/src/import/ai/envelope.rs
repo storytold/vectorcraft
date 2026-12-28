@@ -93,7 +93,8 @@ pub const MAX_DASH_CHECKS: usize = 256;
 /// an earlier reading spent doesn't keep an object from opening live. Each drawing of an object counts,
 /// and so does measuring what an envelope of type paints ([`painted_of`]). Measuring an object's bounds
 /// before its first drawing doesn't, nor where a moved grid belongs ([`moved_onto`]). Outlines compared
-/// without drawing them have a limit of their own (`read::ops`' `OutlineWork`).
+/// without drawing them have a limit of their own (`read::ops`' `OutlineWork`), and so have the effects
+/// under a brush ([`super::brush::ChecksLeft`]).
 const OPEN_WORK: EffectWork = EffectWork::new(32_000_000, 128_000_000);
 /// The most they make for the same comparisons in one save: a quarter of [`OPEN_WORK`], as opening
 /// can compare an object more than once (with the look of an envelope it is in, too).
