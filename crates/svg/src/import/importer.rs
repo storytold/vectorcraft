@@ -370,7 +370,7 @@ impl Importer {
     /// and so do two hidden groups ([`Self::stays_a_group`]).
     fn exposed_sublayer<'g>(&self, g: &'g usvg::Group, names: &HashSet<&str>) -> Option<(&'g usvg::Group, usvg::BlendMode, bool)> {
         let is_hidden = self.hidden.contains(g.id());
-        if self.filter_clips.contains(&(g as *const usvg::Group as usize)) {
+        if self.filter_wrappers.contains(&(g as *const usvg::Group as usize)) {
             return None;
         }
         if self.sublayers.contains(g.id()) {
@@ -432,7 +432,7 @@ impl Importer {
     /// Observe filter wrappers through conversion before reserving empty destinations. Empty
     /// groups have no painted bounds, so retaining them cannot introduce a region clip. Use the
     /// same conversion and bounds checks as the final pass, including effects and transforms.
-    pub(super) fn discover_filter_clips(
+    pub(super) fn discover_filter_wrappers(
         &mut self,
         art: &[usvg::Node],
         base: Affine,
@@ -732,10 +732,12 @@ impl Importer {
             // shapes): fold its opacity, blend and effects into the object unless the object fades,
             // blends or masks before the effects, or the wrapper limits what it blends with. A text
             // takes its own mask too.
+            let filtered_child_fades = !effects.is_empty() && children.len() == 1 && children[0].opacity != 1.0;
             if (is_text || id.is_empty() && mask.is_none() && !self.stays_a_group(g, children.iter().any(|c| !c.visible)))
                 && children.len() == 1
                 && (g.blend_mode() == usvg::BlendMode::Normal && !limits || children[0].blend == BlendMode::Normal)
-                && (effects.is_empty() || children[0].opacity == 1.0 && children[0].blend == BlendMode::Normal && children[0].extras().mask.is_none())
+                && !filtered_child_fades
+                && (effects.is_empty() || children[0].blend == BlendMode::Normal && children[0].extras().mask.is_none())
                 && let Some(only) = children.pop()
             {
                 let mut c = Arc::unwrap_or_clone(only);
@@ -752,6 +754,9 @@ impl Importer {
                     c.appearance.effects.extend(effects);
                 }
                 return Some(c);
+            }
+            if self.discovering && filtered_child_fades && id.is_empty() && !is_text && !self.sublayers.contains(g.id()) {
+                self.filter_wrappers.insert(g as *const usvg::Group as usize);
             }
             let mut n = self.named(id, NodeKind::Group { children, clip: false })?;
             n.appearance.effects = effects;
@@ -866,7 +871,7 @@ impl Importer {
             n = self.region_clipped(n, f.rect(), ts)?;
         }
         if n.id != id {
-            self.filter_clips.insert(g as *const usvg::Group as usize);
+            self.filter_wrappers.insert(g as *const usvg::Group as usize);
         }
         Some(n)
     }
@@ -1362,8 +1367,8 @@ impl Importer {
     }
 
     /// Reads the pixels of `blob`: to check them, unless the import converted them already, and to
-    /// make the preview of a linked image. The pass that looks for filter clips reads none
-    /// ([`Self::discover_filter_clips`]).
+    /// make the preview of a linked image. The pass that looks for filter wrappers reads none
+    /// ([`Self::discover_filter_wrappers`]).
     fn read_blob(&mut self, blob: ImageBlob, converted: bool, linked: bool, size: (u32, u32)) -> ImageBlob {
         if self.discovering {
             return blob;
@@ -1522,7 +1527,7 @@ mod tests {
             sublayers: HashSet::new(),
             sublayer_groups: HashSet::new(),
             guide_layers: HashSet::new(),
-            filter_clips: HashSet::new(),
+            filter_wrappers: HashSet::new(),
             knockouts: HashMap::new(),
             ellipses: HashSet::new(),
             mixing: HashSet::new(),

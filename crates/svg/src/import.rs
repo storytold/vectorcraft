@@ -394,7 +394,7 @@ fn import_after(
         sublayers: found.sublayers,
         sublayer_groups: HashSet::new(),
         guide_layers: HashSet::new(),
-        filter_clips: HashSet::new(),
+        filter_wrappers: HashSet::new(),
         knockouts: found.knockouts,
         ellipses: found.ellipses,
         mixing: found.mixing,
@@ -455,7 +455,7 @@ fn import_after(
     if let Some((_, guides)) = &settings {
         let mut names: HashSet<&str> = guides.iter().filter_map(|g| g.layer.as_deref()).collect();
         let layers = layer_mode(&im, art);
-        im.discover_filter_clips(art, base, &names, |im, c| layers && is_layer(im, c))?;
+        im.discover_filter_wrappers(art, base, &names, |im, c| layers && is_layer(im, c))?;
         // Prefer layers that survive the first depth normalization. If every match is
         // too deep, retain the first one so normalization still reports that branch.
         for max_depth in [vectorcraft_doc::MAX_DEPTH, usize::MAX] {
@@ -669,8 +669,8 @@ struct Importer {
     sublayer_groups: HashSet<NodeId>,
     /// First marked destinations for retained settings guides, even when empty.
     guide_layers: HashSet<String>,
-    /// Groups whose live filter adds an unmarked clip wrapper, by address in the usvg tree.
-    filter_clips: HashSet<usize>,
+    /// Groups whose imported filter prevents the inner art from becoming a direct child, by address in the usvg tree.
+    filter_wrappers: HashSet<usize>,
     /// The marks on the `<g>` elements of knockout groups, by the id of the element or of the mask
     /// that stands for the mark ([`prepass`]).
     knockouts: HashMap<String, KnockoutMark>,
@@ -699,7 +699,7 @@ struct Importer {
     /// The bytes the images whose pixels were read to check them take as RGBA, all together
     /// ([`Importer::with_pixels_checked`]).
     checked: u64,
-    /// Whether the art is only gone through to find filter clips ([`Importer::discover_filter_clips`]).
+    /// Whether conversion is only finding filter wrappers ([`Importer::discover_filter_wrappers`]).
     discovering: bool,
     /// Whether the art being converted is a mask's.
     in_mask: bool,
