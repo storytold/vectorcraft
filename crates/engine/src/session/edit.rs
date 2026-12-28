@@ -2499,6 +2499,7 @@ impl Session {
             self.active().filter(|_| self.text_place_follows_preview()).and_then(|st| self.stored_text_place(st.interaction.as_ref()?, &st.doc));
         self.restore_baseline_text_place(text_place);
         let paint = self.paint.clone();
+        let plugin_tool = vectorcraft_tools::plugin_tool::plugin_id(self.tool.id()).is_some();
         let st = self.doc_mut()?;
         let Some(mut it) = st.interaction.take() else { return Ok(()) };
         let mut direct = std::mem::take(&mut it.preview_commands);
@@ -2518,12 +2519,13 @@ impl Session {
         let perspective_again = it.perspective_again.take();
         let plane_placed = it.plane_placed;
         let repeater_last = it.repeater_last.take();
+        let plugin_gesture = it.tool && plugin_tool;
         // Alt pressed or released during a drag of objects, of objects in perspective, of ruler guides
         // or of a width point's center turns a move into a copy or back: name it for what it did in
         // the end.
         match (it.label.as_str(), preview.0.as_str(), previews_copy(&preview.0, &preview.1)) {
-            ("Move", "object.transform", true) => it.label = "Copy".into(),
-            ("Copy", "object.transform", false) => it.label = "Move".into(),
+            ("Move", "object.transform", true) if !plugin_gesture => it.label = "Copy".into(),
+            ("Copy", "object.transform", false) if !plugin_gesture => it.label = "Move".into(),
             ("Move in Perspective", "perspective.move", true) => it.label = "Copy in Perspective".into(),
             ("Copy in Perspective", "perspective.move", false) => it.label = "Move in Perspective".into(),
             ("Move Guide", "guide.move", true) => it.label = "Copy Guide".into(),
