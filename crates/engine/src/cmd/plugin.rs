@@ -656,12 +656,14 @@ impl FilterRun {
         let mut now = s.doc()?.doc.clone();
         let (mut d, mut ids) = build(&now, out.objects)?;
         if let Some(objects) = again {
-            super::settle_interaction(s)?;
-            let kept = s.doc()?.doc.clone();
-            if !Arc::ptr_eq(&kept, &now) {
-                now = kept;
-                (d, ids) = build(&now, objects)?;
-            }
+            settle_filter_typing(s, |s| {
+                let kept = s.doc()?.doc.clone();
+                if !Arc::ptr_eq(&kept, &now) {
+                    now = kept;
+                    (d, ids) = build(&now, objects)?;
+                }
+                Ok(())
+            })?;
         }
         let selectable = |d: &Document| ids.iter().copied().filter(|&id| d.node(id).is_some_and(objects::selectable)).collect::<Vec<_>>();
         if same_art(&d.layers, &now.layers) && d.plugin_data(&m.id) == now.plugin_data(&m.id) {
@@ -693,6 +695,23 @@ impl FilterRun {
             out["pluginName"] = json!(m.name);
         }
         Ok(out)
+    }
+}
+
+/// Reapplying an output to the kept document can still fail, for example
+/// when a second texture decode exhausts the shared allowance. Roll back the
+/// interaction, journal and history before the Type tool ends typing.
+pub(crate) fn settle_filter_typing(s: &mut Session, check: impl FnOnce(&Session) -> Result<()>) -> Result<()> {
+    let saved = crate::script::Savepoint::take(s, "plugin.run");
+    match super::edit::settle_interaction_checked(s, check) {
+        Ok(()) => {
+            saved.keep(s);
+            Ok(())
+        }
+        Err(error) => {
+            saved.restore(s);
+            Err(error)
+        }
     }
 }
 

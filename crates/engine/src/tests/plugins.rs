@@ -5577,6 +5577,16 @@ fn a_filter_that_writes_type_is_given_the_typing_in_progress() {
         assert_eq!(plain(&s, t), if applied { "AB" } else { "A" });
         (s, t)
     };
+    // A refusal on the kept document must also leave the tool, history and typing intact.
+    let (mut s, t) = typing(true);
+    let before = labels(&s);
+    let tool = s.tool_options();
+    let result = crate::cmd::plugin::settle_filter_typing(&mut s, |_| Err(EngineError::Cancelled));
+    assert!(matches!(result, Err(EngineError::Cancelled)));
+    assert!(s.in_interaction());
+    assert_eq!(plain(&s, t), "AB");
+    assert_eq!(labels(&s), before);
+    assert_eq!(s.tool_options(), tool);
     let bang = "test.engine.writes.typing.bang";
     let bad = "test.engine.writes.typing.bad";
     for applied in [false, true] {

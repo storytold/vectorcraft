@@ -746,6 +746,12 @@ fn undo_group_end(s: &mut Session, p: &Value) -> Result<Value> {
 /// only the dialog's OK keeps its values. Commands that ran on the preview, such as Copy,
 /// stay in the journal for their effects outside the document.
 pub(crate) fn settle_interaction(s: &mut Session) -> Result<()> {
+    settle_interaction_checked(s, |_| Ok(()))
+}
+
+/// A caller that can roll back a refused edit may inspect the kept document
+/// before the Type tool drops its caret, marked text and typing state.
+pub(super) fn settle_interaction_checked(s: &mut Session, check: impl FnOnce(&Session) -> Result<()>) -> Result<()> {
     s.put_back_interaction();
     if !s.previewing && dialog_preview_open(s) {
         return s.discard_dialog_preview();
@@ -763,6 +769,7 @@ pub(crate) fn settle_interaction(s: &mut Session) -> Result<()> {
         },
         None => s.commit_interaction()?,
     }
+    check(s)?;
     if typing {
         s.set_tool_option("endTyping", &Value::Bool(true));
     }
