@@ -362,10 +362,16 @@ impl<'a> LiveInstances<'a> {
             && let NodeKind::Repeat(r) = &mut n.kind
             && matches!(r.kind, vectorcraft_doc::RepeatKind::Grid { flip_rows: false, flip_cols: false, .. })
         {
-            for c in &mut r.source {
+            let mut outlined = r.clone();
+            for c in &mut outlined.source {
                 if matches!(&c.kind, NodeKind::SymbolInstance { xf, .. } if keeps_axes(*xf)) {
                     self.outline_in(Arc::make_mut(c), shown, depth + 1, true);
                 }
+            }
+            // The art keeps the layout square, but its paths can cost more than an instance.
+            // Keep the live source if that would change the placements retained by the Grid.
+            if [None, Some(self.doc)].into_iter().all(|doc| r.instances(doc) == outlined.instances(doc)) {
+                r.source = outlined.source;
             }
         } else if !vectorcraft_doc::live::is_live(n) && !stays {
             let clip = n.clipping_path_index();
@@ -1414,6 +1420,27 @@ mod mask_tests {
 
     fn square(id: u64) -> Node {
         Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art())
+    }
+
+    #[test]
+    fn outlining_keeps_large_grids_live_if_their_copy_count_would_change() {
+        let mut doc = Document::new(120.0, 100.0);
+        let mut shadow = square(45);
+        shadow.appearance.effects.push(crate::new_effect("stylize.dropShadow", &json!({"x": 5.0})).unwrap());
+        let members = vec![Arc::new(shadow); 25];
+        doc.symbols.push(Symbol { name: "Badge".into(), art: Arc::new(Node::group(NodeId(50), members)), dynamic: false });
+        let instance = Node::new(NodeId(51), NodeKind::SymbolInstance { symbol: "Badge".into(), xf: Affine::IDENTITY });
+        let mut spec = vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(instance)], 10.0, 7.0);
+        let vectorcraft_doc::RepeatKind::Grid { rows, cols, .. } = &mut spec.kind else { unreachable!() };
+        (*rows, *cols) = (500, 500);
+        let mut grid = Node::new(NodeId(52), NodeKind::Repeat(spec));
+        let live = LiveInstances { grid_sources: true, ..LiveInstances::new(&doc, HashSet::from(["Badge".to_owned()])) };
+
+        live.outline_in(&mut grid, &mut Vec::new(), 0, false);
+
+        let NodeKind::Repeat(spec) = &grid.kind else { panic!("a grid") };
+        assert!(holds_instance(&spec.repeated()[0]));
+        assert_eq!(spec.instances(Some(&doc)), 250_000);
     }
 
     /// Three squares, each with an unlinked opacity mask that shows `art`.
