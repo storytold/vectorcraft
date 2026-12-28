@@ -302,10 +302,10 @@ fn import_impl(source: Source<'_>, o: &ImportOptions, x: &Xrefs<'_>, fit_on_refu
     if cancel::is_cancelled() {
         return Err(parts::CANCELED.into());
     }
-    let xref::Loader { files, missing, warnings: xref_notes, .. } = loader;
+    let xref::Loader { files, missing, warnings: xref_notes, by_memory, .. } = loader;
     let read_xrefs = files.iter().map(|f| (f.name.clone(), f.path.clone())).collect();
-    let drawings = xref::drawings(&files, xref::UNCHECKED_MEMORY)?;
-    xref::attach(&mut d, &files, drawings);
+    let drawings = xref::drawings(&files, xref::UNCHECKED_MEMORY, by_memory)?;
+    xref::attach(&mut d, &files, drawings)?;
     notes.extend(xref_notes);
     notes.extend(files.iter().flat_map(|f| f.drawing.parts.notes.iter().cloned()));
     let layout = match &o.layout {

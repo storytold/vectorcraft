@@ -154,6 +154,35 @@ fn an_external_reference_draws_the_drawing_it_names_with_its_own_layers() {
     assert_eq!(stroke(symbol(doc, "Plan")), [0, 255, 0, 255]);
 }
 
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn a_later_alias_draws_the_rewritten_file() {
+    use std::sync::Arc;
+    use vectorcraft_doc::source::OpenFile;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("plan.dxf");
+    std::fs::write(&path, plan()).unwrap();
+    let mut longer = WALL.to_vec();
+    longer[4].1 = "100";
+    let revised = drawing(&[], &layer("Walls", "3"), &[], &longer);
+    let read = |stored: &str, _: Option<&str>, _: u64| {
+        if stored == "./plan.dxf" {
+            std::fs::write(&path, &revised).unwrap();
+        }
+        let file = OpenFile::open(&path).unwrap();
+        XrefFile::Read { path: stored.into(), file: XrefData::Disk(Arc::new(file)) }
+    };
+    let identity = |path: &str| path.trim_start_matches("./").to_owned();
+    let xrefs = Xrefs { read: &read, identity: &identity, ..Xrefs::none() };
+    let blocks = [xref_block("A", "plan.dxf", "4"), xref_block("B", "./plan.dxf", "4")].concat();
+    let host = drawing(&[], &[], &blocks, &[insert("A", "0", "0"), insert("B", "0", "20")].concat());
+    let r = import_with(&host, &points(), &xrefs).unwrap();
+    let (a, b) = ends(symbol(&r.document, "A"));
+    let (c, d) = ends(symbol(&r.document, "B"));
+    assert!(c.distance(d) > a.distance(b));
+}
+
 #[test]
 fn fitting_after_a_scale_refusal_reads_the_reference_once() {
     let disk = Disk::new(&[("plan.dxf", plan())]);

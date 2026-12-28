@@ -253,6 +253,11 @@ pub struct ClosedFile {
 }
 
 impl ClosedFile {
+    /// Whether the open file has the same recorded version, regardless of its path.
+    pub fn is_version_of(&self, file: &OpenFile) -> bool {
+        self.version == file.version
+    }
+
     /// Its size when it was first opened.
     pub fn len(&self) -> u64 {
         self.version.len

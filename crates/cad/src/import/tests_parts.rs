@@ -174,6 +174,26 @@ fn a_reference_read_in_batches_comes_in_as_it_does_at_once() {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn an_owned_file_changed_by_a_batch_callback_is_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("plan.dxf");
+    std::fs::write(&path, lines(3)).unwrap();
+    let file = OpenFile::open(&path).unwrap();
+    let parts = Parts::read_owned(XrefData::Disk(Arc::new(file)), NO_ROOM).unwrap();
+    let mut changed = false;
+    let result = parts.each_batch(|_| {
+        if !changed {
+            std::fs::write(&path, lines(5)).unwrap();
+            changed = true;
+        }
+        Ok(())
+    });
+    assert!(changed);
+    assert_eq!(result.unwrap_err(), SourceError::Changed.to_string());
+}
+
 /// A referenced drawing whose file changes before all its entities are read ends the import with an error
 /// that names it, and one that changes while it is first read is left out.
 #[cfg(not(target_family = "wasm"))]

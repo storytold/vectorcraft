@@ -10,21 +10,21 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use vectorcraft_doc::cancel;
-use vectorcraft_doc::source::{OpenFile, SPARE_MEMORY, Source, SourceError, free_memory, need_memory};
+use vectorcraft_doc::source::{ClosedFile, OpenFile, SPARE_MEMORY, Source, SourceError, free_memory, need_memory};
 
 use super::ImportOptions;
-use super::parts::{CHUNK_MEMORY, Parts, Room};
+use super::parts::{CANCELED, CHUNK_MEMORY, Parts, Room};
 use super::reader::Drawing;
 use crate::MAX_NEST;
-use crate::dwg::{NO_DISK, NO_MEMORY};
+use crate::dwg::{NO_DISK, NO_MEMORY, TOO_LARGE};
 
 /// The most referenced drawings one import reads where the free memory isn't known. Elsewhere only the
 /// references of a drawing that was followed before count, and this many are read for each drawing
 /// ([`Loader::most`]).
 pub const MAX_XREF_FILES: usize = 64;
-/// The bytes the referenced drawings of one import may hold together whatever memory is free. More are
-/// read where the free memory is known ([`Loader::allowance`]): this is then the most that is in memory
-/// of the entities of one of them at a time.
+/// The total file-byte allowance for references under the fixed limits. When free memory can
+/// accommodate a drawing of this size, the loader's memory allowance no longer caps individual
+/// files. Batch sizes are set separately.
 pub const MAX_XREF_BYTES: u64 = 256 << 20;
 /// About the most memory that a byte of a referenced drawing takes once it is read.
 const MEMORY_PER_BYTE: u64 = 8;
@@ -125,17 +125,37 @@ pub(super) struct ReadDrawing {
     pub parts: Parts<'static>,
     /// Its own external references.
     refs: Vec<Named>,
+    version: ReadVersion,
+}
+
+enum ReadVersion {
+    Memory(Arc<Vec<u8>>),
+    Disk(ClosedFile),
+}
+
+impl ReadVersion {
+    fn matches(&self, file: &XrefData) -> bool {
+        match (self, file) {
+            (Self::Memory(read), XrefData::Memory(file)) => read == file,
+            (Self::Disk(read), XrefData::Disk(file)) => read.is_version_of(file),
+            _ => false,
+        }
+    }
 }
 
 impl ReadDrawing {
     /// Reads the drawing in `file`, or tells why it can't be read.
     fn read(file: XrefData, room: Room) -> Result<Self, String> {
+        let version = match &file {
+            XrefData::Memory(bytes) => ReadVersion::Memory(bytes.clone()),
+            XrefData::Disk(file) => ReadVersion::Disk(file.to_reopen()),
+        };
         let parts = Parts::read_owned(file, room)?;
         let refs = {
             let d = Drawing::read(parts.document());
             (d.sections > 0).then(|| named(&d))
         };
-        refs.map(|refs| Self { parts, refs }).ok_or_else(|| NOT_A_DRAWING.into())
+        refs.map(|refs| Self { parts, refs, version }).ok_or_else(|| NOT_A_DRAWING.into())
     }
 }
 
@@ -214,8 +234,8 @@ pub(super) struct Loader<'o, 'r> {
     pub warnings: Vec<String>,
     /// How much of a drawing is in memory at a time.
     room: Room,
-    /// Whether the free memory is known, so that it decides instead of the fixed limits.
-    by_memory: bool,
+    /// Whether free memory was known when loading began.
+    pub by_memory: bool,
     /// The drawings read, or why they can't be, by their identities ([`Xrefs::identity`]).
     drawings: HashMap<String, Result<Rc<ReadDrawing>, String>>,
     bytes: u64,
@@ -377,7 +397,7 @@ impl<'o, 'r> Loader<'o, 'r> {
                 }
                 Ok(None) => return,
                 Err(why) if why == NO_MEMORY => format!(" {XREF_MEMORY}"),
-                Err(why) if why == NO_DISK || why == SourceError::Changed.to_string() => format!(": {why}"),
+                Err(why) if why == NO_DISK || why == TOO_LARGE || why == SourceError::Changed.to_string() => format!(": {why}"),
                 Err(_) => format!(" {NOT_A_DRAWING}"),
             },
             XrefFile::Unreadable { why, .. } => format!(": {why}"),
@@ -403,8 +423,14 @@ impl<'o, 'r> Loader<'o, 'r> {
             self.warn(NESTED.into());
             return Ok(None);
         }
-        let known = self.drawings.get(&identity).cloned();
-        let repeated = of.repeated || known.as_ref().is_some_and(Result::is_ok);
+        let known = self.drawings.get(&identity);
+        let repeated = of.repeated || known.is_some_and(Result::is_ok);
+        let known = known
+            .filter(|read| match read {
+                Ok(drawing) => drawing.version.matches(&file),
+                Err(_) => true,
+            })
+            .cloned();
         let read = known.unwrap_or_else(|| {
             let read = ReadDrawing::read(file, self.room).map(Rc::new);
             if !matches!(&read, Err(why) if *why == SourceError::Changed.to_string()) {
@@ -416,18 +442,20 @@ impl<'o, 'r> Loader<'o, 'r> {
     }
 }
 
-/// The drawings of `files`, in the same order. Each reference to a file has its own, and once the tags
-/// of them all are past `unchecked` bytes there must be free memory for the next one.
-pub(super) fn drawings(files: &[File], unchecked: u64) -> Result<Vec<Drawing<'_>>, String> {
+/// The drawings of `files`, in order, one per reference. In memory-based mode, require free
+/// memory after their tags exceed `unchecked` bytes.
+pub(super) fn drawings(files: &[File], unchecked: u64, by_memory: bool) -> Result<Vec<Drawing<'_>>, String> {
     let mut bytes = 0u64;
     let mut out = vec![];
     for f in files {
+        cancel::check().map_err(|_| CANCELED.to_string())?;
         bytes = bytes.saturating_add(f.drawing.parts.held_bytes());
-        if bytes > unchecked && known_free_memory().is_some() {
+        if by_memory && bytes > unchecked {
             need_memory(CHUNK_MEMORY).map_err(|_| NO_MEMORY.to_string())?;
         }
         out.push(Drawing::read(f.drawing.parts.document()));
     }
+    cancel::check().map_err(|_| CANCELED.to_string())?;
     Ok(out)
 }
 
@@ -438,17 +466,19 @@ pub(super) fn not_drawn(name: &str, why: &str) -> String {
 
 /// Draw each file of `files` (children after their parents) in its parent's block, the imported
 /// drawing being `root`; `drawings` are the files' drawings, in the same order.
-pub(super) fn attach<'a>(root: &mut Drawing<'a>, files: &'a [File], drawings: Vec<Drawing<'a>>) {
+pub(super) fn attach<'a>(root: &mut Drawing<'a>, files: &'a [File], drawings: Vec<Drawing<'a>>) -> Result<(), String> {
     // The points per unit each drawing is read in (children after their parents): a unitless
     // referenced drawing is in the unit of the drawing that references it.
     let root_points = unit_points(&root.header, None);
     let mut points: Vec<f64> = Vec::with_capacity(files.len());
     for (f, d) in files.iter().zip(&drawings) {
+        cancel::check().map_err(|_| CANCELED.to_string())?;
         let inherited = f.parent.and_then(|p| points.get(p).copied()).unwrap_or(root_points);
         points.push(unit_points(&d.header, Some(inherited)));
     }
     let mut drawings: Vec<Option<Drawing<'a>>> = drawings.into_iter().map(Some).collect();
     for i in (0..files.len()).rev() {
+        cancel::check().map_err(|_| CANCELED.to_string())?;
         let (Some(f), Some(child)) = (files.get(i), drawings.get_mut(i).and_then(Option::take)) else { continue };
         let host_points = f.parent.and_then(|p| points.get(p).copied()).unwrap_or(root_points);
         let child_points = points.get(i).copied().unwrap_or(host_points);
@@ -461,6 +491,7 @@ pub(super) fn attach<'a>(root: &mut Drawing<'a>, files: &'a [File], drawings: Ve
             parent.attach(&f.block, child, scale, (Some(&f.path), f.drawing.parts.not_held()));
         }
     }
+    cancel::check().map_err(|_| CANCELED.to_string())
 }
 
 /// Points per unit of a drawing with header `h`. A unitless drawing is in `inherited` (the unit of
@@ -542,11 +573,60 @@ mod tests {
         assert!(!Rc::ptr_eq(&a.drawing, &c.drawing));
         // Each reference to it counts for the memory that the drawings take.
         let each = a.drawing.parts.held_bytes();
-        let made = |free, unchecked| with_free(free, None, || drawings(&loader.files, unchecked).map(|d| d.len()));
-        assert_eq!(made(Some(0), each * 3), Ok(3));
-        assert_eq!(made(Some(0), each * 3 - 1), Err(NO_MEMORY.to_string()));
-        assert_eq!(made(Some(SPARE_MEMORY + CHUNK_MEMORY), 0), Ok(3));
-        assert_eq!(made(None, 0), Ok(3));
+        let made = |free, unchecked, by_memory| with_free(free, None, || drawings(&loader.files, unchecked, by_memory).map(|d| d.len()));
+        assert_eq!(made(Some(0), each * 3, true), Ok(3));
+        assert_eq!(made(Some(0), each * 3 - 1, true), Err(NO_MEMORY.to_string()));
+        assert_eq!(made(Some(SPARE_MEMORY + CHUNK_MEMORY), 0, true), Ok(3));
+        assert_eq!(made(None, 0, true), Err(NO_MEMORY.to_string()));
+        assert_eq!(made(None, 0, false), Ok(3));
+
+        let drawings_ready = drawings(&loader.files, each * 3, true).unwrap();
+        let mut root = Drawing::read(a.drawing.parts.document());
+        let token = cancel::CancelToken::new();
+        token.cancel();
+        cancel::scope(&token, None, || {
+            assert_eq!(drawings(&loader.files, each * 3, true).err().as_deref(), Some(CANCELED));
+            assert_eq!(attach(&mut root, &loader.files, drawings_ready).err().as_deref(), Some(CANCELED));
+        });
+    }
+
+    #[test]
+    fn a_given_nested_path_bypasses_the_repeat_lookup_limit() {
+        let options = ImportOptions { xref_paths: vec![("Plan|Door".into(), "door.dxf".into())], ..ImportOptions::default() };
+        let given = |path: &str, _| XrefFile::in_memory(path, b"0\nSECTION\n2\nENTITIES\n0\nENDSEC\n0\nEOF\n".to_vec());
+        let xrefs = Xrefs { given: &given, ..Xrefs::none() };
+        with_free(Some(u64::MAX), None, || {
+            let mut loader = Loader::new(&options, &xrefs, Room::default());
+            loader.lookups = loader.most(MAX_XREF_LOOKUPS);
+            let holder = Holder { prefix: "Plan|", depth: 1, repeated: true, ..Holder::default() };
+            let named = |name: &str| (name.to_uppercase(), name.into(), Some("gone.dxf".into()), false);
+            loader.load(&[named("A"), named("Door")], holder);
+            assert_eq!(loader.warnings, [TOO_MANY_REPEATS]);
+            let [door] = &loader.files[..] else { panic!("expected one reference") };
+            assert_eq!((&*door.name, &*door.path), ("Plan|Door", "door.dxf"));
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_oversized_dwg_reference_reports_the_size_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("plan.dwg");
+        std::fs::write(&path, b"AC1015").unwrap();
+        std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_len((8 << 30) + 1).unwrap();
+        let read = |stored: &str, _: Option<&str>, max: u64| {
+            let file = OpenFile::open(&path).unwrap();
+            assert!(file.len() <= max);
+            XrefFile::Read { path: stored.into(), file: XrefData::Disk(Arc::new(file)) }
+        };
+        let xrefs = Xrefs { read: &read, ..Xrefs::none() };
+        let options = ImportOptions::default();
+        with_free(Some(u64::MAX), None, || {
+            let mut loader = Loader::new(&options, &xrefs, Room::default());
+            loader.load(&[("PLAN".into(), "Plan".into(), Some("plan.dwg".into()), false)], Holder::default());
+            assert!(loader.files.is_empty());
+            assert_eq!(loader.warnings, [format!("the external reference `Plan` (plan.dwg): {TOO_LARGE}: it is left out")]);
+        });
     }
 
     #[test]
