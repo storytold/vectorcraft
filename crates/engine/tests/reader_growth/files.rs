@@ -8,6 +8,7 @@ use std::sync::Arc;
 use craft_cdr::synth::{self as cdr, V};
 use craft_cdr::synth_cmx as cmx;
 use craft_geom::Rect;
+use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image, SampleType};
 use serde_json::json;
 use vectorcraft_color::Color;
 use vectorcraft_doc::{Document, Node};
@@ -247,6 +248,27 @@ pub fn pdf_pages(n: usize) -> Vec<u8> {
     let head = ["<< /Type /Catalog /Pages 2 0 R >>".into(), format!("<< /Type /Pages /Kids [{kids}] /Count {n} >>"), stream("", "0 0 5 5 re f")];
     let page = "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 90 90] /Contents 3 0 R >>";
     pdf_of(&head.into_iter().chain((0..n).map(|_| page.to_string())).collect::<Vec<String>>())
+}
+
+// ---------- one image ----------
+
+/// An uncompressed TIFF at 300 ppi of the 8-bit RGB `samples`, `side` pixels wide and high.
+pub fn tiff_image(side: u32, samples: &[u8]) -> Vec<u8> {
+    let mut img = Image::from_raw(side, side, ChannelLayout::Rgb, SampleType::U8, samples.to_vec()).unwrap();
+    img.meta.dpi = Some((300.0, 300.0));
+    craft_image_codecs::encode(&img, Format::Tiff, &EncodeOptions::default()).unwrap()
+}
+
+/// A page that draws the 8-bit RGB `samples`,`side` pixels wide and high, as one uncompressed image.
+pub fn pdf_image(side: u32, samples: &[u8]) -> Vec<u8> {
+    let entries = format!("/Type /XObject /Subtype /Image /Width {side} /Height {side} /ColorSpace /DeviceRGB /BitsPerComponent 8");
+    let blank = " ".repeat(samples.len());
+    let mut file = pdf_page("200 0 0 200 0 0 cm /I Do", "/XObject << /I 5 0 R >>", vec![stream(&entries, &blank)]);
+    // The objects are text, so the samples take the place of the spaces afterwards. The image is the
+    // last stream.
+    let end = file.windows(10).rposition(|w| w == b"\nendstream").unwrap();
+    file[end - samples.len()..end].copy_from_slice(samples);
+    file
 }
 
 // ---------- editing data and PostScript ----------

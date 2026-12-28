@@ -39,7 +39,7 @@ fn a_pointer_gesture_draws_with_a_plugin_s_tool() {
     let mut h = with_tool("mcp.tool.draws");
     let listed = h.call("ui.tool.list", json!({})).unwrap();
     let plugins = listed.as_array().unwrap().last().unwrap().as_array().unwrap();
-    assert!(plugins.iter().any(|t| t["id"] == tool && t["label"] == "Ray (Plug-in)"), "{plugins:?}");
+    assert!(plugins.iter().any(|t| t["id"] == tool && t["label"] == "Ray"), "{plugins:?}");
 
     command(&mut h, "tool.select", json!({"tool": tool})).unwrap();
     let set = |h: &mut Headless, rays: u32| command(h, "tool.setOption", json!({"key": "params", "value": {"rays": rays}}));

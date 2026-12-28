@@ -201,6 +201,25 @@ fn toggle_point_and_reshape() {
     );
 }
 
+/// Smoothing a point, curving a segment, or reshaping it can bend an unselected path past the canvas.
+/// Each edit is refused.
+#[test]
+fn edits_of_an_unselected_path_keep_the_path_within_the_canvas() {
+    let mut s = session();
+    let id = line(&mut s, &[(3_999_800.0, 0.0), (3_999_999.0, 50.0), (3_999_999.0, 300.0)]);
+    s.execute("select.none", &json!({})).unwrap();
+    let (before, n) = (path(&s, id), steps(&s));
+    for (command, params) in [
+        ("addon.pen.togglePoint", json!({"id": id.0, "anchor": 1})),
+        ("addon.pen.segment", json!({"id": id.0, "segment": 1, "curved": true})),
+        ("addon.pen.reshape", json!({"id": id.0, "segment": 1, "t": 0.5, "dx": 100, "dy": 0})),
+    ] {
+        let error = s.execute(command, &params).unwrap_err().to_string();
+        assert!(error.contains("coordinates out of range"), "{command}: {error}");
+        assert_eq!((path(&s, id), steps(&s)), (before.clone(), n), "{command}");
+    }
+}
+
 #[test]
 fn the_panel_commands_set_the_next_segment_and_close_or_join() {
     let mut s = session();

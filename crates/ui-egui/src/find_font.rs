@@ -431,7 +431,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &Context) {
         Some(Action::FindInFolder) => match app.run("ui.findFontsInFolder", json!({})) {
             // Missing Fonts takes the dialog's place.
             Ok(_) => folder = true,
-            Err(e) => app.ui.status = e,
+            Err(e) => app.status(e),
         },
         Some(button) => {
             if let Some(from) = used.get(d.selected) {
@@ -443,7 +443,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &Context) {
                         d.families = replacement_families(app, &d.replace_from, &now);
                     }
                     Ok(_) => {}
-                    Err(e) => app.ui.status = e,
+                    Err(e) => app.status(e),
                 }
             }
         }

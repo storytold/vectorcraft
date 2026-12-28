@@ -843,7 +843,7 @@ impl Targets {
     pub fn for_drawing<'a>(art: impl Into<SnapArt<'a>>, exclude: &[NodeId], visible: Option<Rect>, glyphs: Option<GlyphSnap>) -> Self {
         let art = art.into();
         let mut t = Self::collect_inner(art, exclude, &[], visible, Gather::Drawing);
-        t.push_paths(art.doc, exclude, true);
+        t.push_paths(art.doc, exclude, true, None);
         if let Some(o) = glyphs {
             t.push_glyphs(art, exclude, visible, o);
         }
@@ -913,23 +913,39 @@ impl Targets {
     /// (its bounds and the segments through the handle move with it, so they would chase it).
     pub fn for_handle<'a>(art: impl Into<SnapArt<'a>>, id: NodeId) -> Self {
         let art = art.into();
+        Self::for_handle_at(art, art.doc, id, None)
+    }
+
+    /// Handle targets with the dragged anchor at its current position.
+    pub(super) fn for_handle_at(art: SnapArt<'_>, path_doc: &Document, id: NodeId, moved: Option<((NodeId, usize, usize), Point)>) -> Self {
         let mut t = Self::collect_inner(art, &[id], &[], None, Gather::Midpoints);
-        t.push_paths(art.doc, &[id], false);
+        t.push_paths(path_doc, &[id], false, moved);
         t.index()
     }
 
     /// The anchors of the paths `ids` as targets, on them and in line, and their segments too
-    /// when `segments`: at most [`BUDGET`] of each.
-    fn push_paths(&mut self, doc: &Document, ids: &[NodeId], segments: bool) {
+    /// when `segments`. The moved anchor remains a target beyond the usual budget.
+    fn push_paths(&mut self, doc: &Document, ids: &[NodeId], segments: bool, mut moved: Option<((NodeId, usize, usize), Point)>) {
         let (mut anchors, mut segment_budget) = (BUDGET, if segments { BUDGET } else { 0 });
-        for path in ids.iter().filter_map(|id| crate::drawn::path(doc, *id)) {
-            for sp in &path.subpaths {
-                for a in sp.anchors.iter().take(anchors) {
-                    self.push_anchor(a.p);
+        for (id, path) in ids.iter().filter_map(|&id| Some((id, crate::drawn::path(doc, id)?))) {
+            for (si, sp) in path.subpaths.iter().enumerate() {
+                for (ai, a) in sp.anchors.iter().take(anchors).enumerate() {
+                    let p = if let Some((key, at)) = moved
+                        && key == (id, si, ai)
+                    {
+                        moved = None;
+                        at
+                    } else {
+                        a.p
+                    };
+                    self.push_anchor(p);
                     anchors -= 1;
                 }
                 self.push_segments(sp, |_| false, &mut segment_budget);
             }
+        }
+        if let Some((_, at)) = moved {
+            self.push_anchor(at);
         }
     }
 
