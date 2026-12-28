@@ -2137,9 +2137,11 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
             // allowance, where the layer is drawn or its opacity mask is made.
             #[cfg(any(test, feature = "test-access"))]
             LOOK_MASKS.set(LOOK_MASKS.get() + 1);
-            let spent = self.spent.get();
+            let spent = self.spent.replace(0);
+            let trial = self.trial.replace(0);
             let read = self.mask(i);
-            let read_bytes = self.spent.replace(spent).saturating_sub(spent);
+            let read_bytes = self.spent.replace(spent);
+            self.trial.set(trial);
             self.looked.set(looked.saturating_add(read_bytes));
             let read = read.and_then(|mask| {
                 let Some(mask) = mask else { return Ok(None) };

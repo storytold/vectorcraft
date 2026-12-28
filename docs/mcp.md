@@ -24507,7 +24507,8 @@ VectorCraft's own rules:
 - An object slice is written as a user slice over its object's bounds. Each slice keeps its name, its type (Image
   or No Image), its link, target, message, alternative text, cell text and background color. An HTML Text slice is
   written as No Image with its type's text as HTML. Text alignment is written as the default.
-- More than 10000 slices, a slice text longer than 65536 characters, or a slice without finite bounds is an error.
+- The web app rejects exports with more than 10000 slices.
+- A slice text longer than 65536 characters or a slice without finite bounds is an error.
 
 PSD files (`.psd`, and `.psb`, the large document format) place as their merged image, the
 flattened picture every PSD file carries: Bitmap, Grayscale, Duotone, Indexed, RGB, CMYK

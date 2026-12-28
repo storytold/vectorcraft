@@ -492,6 +492,24 @@ fn visibility_scans_check_memory_before_decoding_more_planes() {
     assert_eq!(scan(None), (limited, true));
 }
 
+/// A visibility scan can read a mask after the layer budget crosses its first chunk.
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn visibility_mask_reads_use_the_visibility_budget() {
+    let photo = layer("Photo", [0, 0, 1, 1], [100, 100, 100, 255]);
+    let mut masked = group("Masked", b"norm");
+    masked.blocks.push((*b"vmsk", vector_mask(0, false, &[square(1, 0.5, 0.0, 1.0, 1.0)])));
+    // The first 65 layers decode 260 bytes. The visibility scan reads a 16-byte mask.
+    let mut layers = vec![photo.clone(); 65];
+    layers.extend([group_end(), group_end(), photo, masked, adjustment("Invert", b"nvrt", &[]), group("Outer", b"norm")]);
+    let f = file(32, 1, &layers, 8, false, false);
+    let (doc, warnings) = with_free(Some(SPARE_MEMORY + 8), None, || psdlayers::import(&f, false, 32, |c| [c[0], c[1], c[2]])).unwrap().unwrap();
+    let outer = doc.layers.last().unwrap();
+    assert_eq!(name(outer), "Outer");
+    assert_eq!(name(&outer.children().unwrap()[0]), "Masked");
+    assert!(warnings.is_empty(), "{warnings:?}");
+}
+
 /// Whether a group's mask hides its layers is asked for the group and again for the adjustment
 /// layers kept below it: a mask whose data is cut short is read for that once, as an intact one is.
 #[test]
@@ -1216,6 +1234,44 @@ fn layers_past_one_chunk_open_with_free_memory() {
     assert_eq!(read(0).err(), Some(SourceError::Memory.to_string()));
     let held = vectorcraft_doc::most_decoded(bytes.len() as u64);
     assert_eq!([held, held - 1].map(|limit| PsdSource::from(&bytes[..]).chunks(limit)), [Chunks::of(1, 1), Chunks::of(2, 1)]);
+}
+
+/// Discarded merges can cross the first chunk when free memory is known.
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn discarded_merges_past_one_chunk_require_known_free_memory() {
+    let group_layers = [
+        group_end(),
+        layer("Clear", [0, 0, 2, 2], [255, 0, 0, 0]),
+        knockout(layer("Cut", [0, 0, 2, 2], [0, 0, 255, 255]), 1, 0),
+        group("Group", b"norm"),
+    ];
+    // Each trial spends 224 bytes. Seven trials exceed the 1,536-byte first chunk.
+    let layers: Vec<_> = (0..7).flat_map(|_| group_layers.clone()).collect();
+    let f = file(2, 2, &layers, 8, false, false);
+    let read = |free| with_free(free, None, || psdlayers::import(&f, false, 192, |c| [c[0], c[1], c[2]]));
+    assert_eq!(read(Some(1 << 40)).unwrap().unwrap().0.layers.len(), 7);
+    assert_eq!(read(None).err().as_deref(), Some("the PSD file's layers take more memory to read than allowed"));
+}
+
+/// A merged layer reports a memory error when its cropped image buffer cannot fit.
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn merged_layers_check_room_for_the_cropped_image() {
+    // The first 24 layers decode 768 bytes. The merge allocates a 64-byte canvas and needs
+    // another 16 bytes for the cropped image.
+    let mut layers = vec![layer("Outside", [0, 0, 2, 4], [1, 2, 3, 255]); 24];
+    layers.extend([
+        group_end(),
+        layer("Left", [0, 0, 1, 1], [1, 2, 3, 255]),
+        L { blend: b"lddg", ..layer("Right", [0, 3, 1, 4], [1, 2, 3, 255]) },
+        group("Group", b"norm"),
+    ]);
+    let f = file(4, 2, &layers, 8, false, false);
+    let read = |free| with_free(Some(SPARE_MEMORY + free), None, || psdlayers::import(&f, false, 96, |c| [c[0], c[1], c[2]]));
+    assert_eq!(read(79).err(), Some(SourceError::Memory.to_string()));
+    let (doc, _) = read(80).unwrap().unwrap();
+    assert_eq!(name(&doc.layers.last().unwrap().children().unwrap()[0]), "Left + Right");
 }
 
 #[cfg(not(target_family = "wasm"))]

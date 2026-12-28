@@ -514,7 +514,8 @@ fn load_psd_art(
             return Err(bad(cmd, "layers: a linked PSD file is placed as its flat image; leave link out or give link: false"));
         }
         embed = true;
-        let comp = fileio::psd_chosen_comp(&src.bytes, opts.layer_comp.as_ref()).map_err(|e| bad(cmd, e))?;
+        let comp = fileio::psd_chosen_comp(&src.bytes, opts.layer_comp.as_ref())
+            .map_err(|e| fileio::psd_comp_cancelled(&e).unwrap_or_else(|| bad(cmd, e)))?;
         let spots = if comp.is_some() { Ok(None) } else { fileio::psd_spot_image(&src.bytes, &cms::active()) };
         match spots {
             Ok(Some(mut img)) => {

@@ -322,10 +322,10 @@ fn from_value(slice: &Value) -> Result<Option<PsdSlice>, String> {
 /// Image slice has no link, target, message or alternative text.
 fn for_kind(mut o: SliceOptions) -> SliceOptions {
     if o.kind == SliceKind::Image {
-        o.text.clear();
+        o.text = String::new();
     } else {
         for s in [&mut o.url, &mut o.target, &mut o.message, &mut o.alt] {
-            s.clear();
+            *s = String::new();
         }
     }
     o
@@ -629,6 +629,17 @@ mod tests {
         };
         assert_eq!(read(0), Err(vectorcraft_doc::source::SourceError::Memory.to_string()));
         assert!(read(u64::MAX).unwrap_err().contains("unknown type"));
+    }
+
+    /// Rejects a streamed descriptor item whose nested values exceed its budget.
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn a_streamed_descriptor_item_has_its_own_value_limit() {
+        let mut list = [b"VlLs\0\0\0\x01VlLs".as_slice(), &(MAX_VALUES as u32).to_be_bytes()].concat();
+        list.extend(b"bool\x01".repeat(MAX_VALUES));
+        let data = holding(&[("list", &list)]);
+        let read = each_in_list(&mut Reader::new(&data), "list", |_| Ok(()), |_| Ok(()));
+        assert_eq!(read, Err(TOO_MANY_VALUES.into()));
     }
 
     #[cfg(not(target_family = "wasm"))]
