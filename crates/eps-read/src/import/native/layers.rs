@@ -10,7 +10,7 @@ use super::build::{
     PAGE_MOVE, Page, ReadText, alone_scale, build, build_from, build_on_page, build_weighing, build_without_page, clear_compact_masks, reid_page_art,
     same_ink, scale_symbol_art,
 };
-use super::page_on_layers::put_on_layers;
+use super::page_on_layers::{eps_to_page, put_eps_on_layers, put_on_layers};
 use super::page_pictures::wants_page_pictures;
 use super::slots::{DREW_DIFFERENTLY, LAYERS_UNREAD};
 use super::{Affine, Arc, Cow, Document, Imported, Node, NodeKind, PathData, Rect, Texts, Vec2, ai};
@@ -27,7 +27,8 @@ thread_local! {
 /// has one that can't be used, `visible` with a warning that says why, with the swatches of the
 /// editing copy's palette ([`use_palette`]), its graphic styles ([`use_styles`]), its symbols
 /// ([`use_symbols`]) and its variable library ([`use_variables`]) when it could be read, and with
-/// its layer tree, empty, below the page's layer when that could be read (#2033). A program in the
+/// the page's art on its layers when they could be read and hold that art ([`put_eps_on_layers`]), or
+/// else with its layer tree, empty, below the page's layer (#2033). A program in the
 /// legacy format without layers (`dsc.illustrator`, see [`program_alone`]) is read with its art on one
 /// layer; when that can't be used, the file is `visible` as it was. The program of a `.ai`
 /// (`ai_file`) in the legacy format keeps the artboard its header gives ([`Page::Program`]), its
@@ -64,7 +65,8 @@ pub(in super::super) fn layered(
     }
     let read = |d: &[u8]| if private { ai::read_beside(d, true, ps, true, names) } else { ai::read_program(d, true, ai_file, names) };
     // Private data is an EPS's editing copy, whatever the file is named.
-    let (tree, result) = match data.as_deref() {
+    // `on`: how the page draws the layers, when it is the page of their art.
+    let (tree, on, result) = match data.as_deref() {
         Ok(d) => match read(d) {
             Ok(s) => {
                 // Data without the mark can have template layers, which its page doesn't draw, as
@@ -75,19 +77,17 @@ pub(in super::super) fn layered(
                     (true, false) => Page::Art,
                     (false, _) => program_page,
                 };
-                (layer_tree(&s.doc.layers), from_layers(s, d, &visible, page, trust))
+                let on = eps_to_page(&visible.document, &s).map(|_| page);
+                (layer_tree(&s.doc.layers), on, from_layers(s, d, &visible, page, trust))
             }
-            Err(why) => (vec![], Err(why)),
+            Err(why) => (vec![], None, Err(why)),
         },
-        Err(why) => (vec![], Err(why.clone())),
+        Err(why) => (vec![], None, Err(why.clone())),
     };
     match result {
         Ok(read) => Ok(read),
         Err(_) if vectorcraft_doc::cancel::is_cancelled() => Err(vectorcraft_doc::cancel::Cancelled.to_string()),
-        Err(why) => {
-            let space = if ai_file { on_header_artboard(&mut visible, ps, page_space) } else { page_space };
-            Ok(on_its_page(visible, data.as_deref().ok(), &tree, &why, space, names))
-        }
+        Err(why) => Ok(on_its_page(visible, data.as_deref().ok(), (&tree, on), &why, (page_space, ai_file.then_some(ps)), names)),
     }
 }
 
@@ -207,17 +207,22 @@ fn from_layers(mut structure: Box<ai::Structure>, data: &[u8], visible: &Importe
 }
 
 /// `v`, an EPS read as its page because the layers of its editing copy can't be used (`why`), with
-/// what [`layered`] says it takes from that copy (`data`, when it could be read) and with its layer
-/// tree `tree`.
+/// what [`layered`] says it takes from that copy (`data`, when it could be read), and with its art on
+/// the layers of that copy when `on` says how the page draws them, or else on a layer above its layer
+/// tree `tree`. `page_space` takes art space to the page. With the program of a `.ai`, the page then
+/// takes the artboard of its header ([`on_header_artboard`]): the art is matched with its layers on the
+/// page as the program draws it.
 #[inline(never)]
 fn on_its_page(
     mut v: Box<Imported>,
     data: Option<&[u8]>,
-    tree: &[Arc<Node>],
+    (tree, on): (&[Arc<Node>], Option<Page>),
     why: &str,
-    page_space: Affine,
+    (page_space, ai_program): (Affine, Option<&[u8]>),
     names: ai::NameEncoding,
 ) -> Box<Imported> {
+    let on_layers = data.zip(on).and_then(|(data, page)| page_on_layers(&mut v.document, data, page, names));
+    let page_space = ai_program.map_or(page_space, |ps| on_header_artboard(&mut v, ps, page_space));
     if let Some(data) = data {
         let mut read = ai::Names::new(names);
         let have = v.document.patterns.len();
@@ -228,6 +233,12 @@ fn on_its_page(
         use_symbols(data, &mut v.document, own_palette, page, &style_inks, &mut v.warnings, &mut read);
         use_variables(data, &mut v.document, &mut v.warnings, &mut read);
         add_notes(&mut v.warnings, read.notes());
+    }
+    if let Some((left_empty, notes)) = on_layers {
+        let empty = if left_empty { EPS_LEFT_EMPTY } else { "" };
+        v.warnings.push(format!("{LAYERS_UNREAD} ({why}): {HOLD_EPS_ART}{empty}"));
+        add_legacy_name_notes(&mut v.warnings, notes);
+        return v;
     }
     if tree.is_empty() {
         v.warnings.push(format!("{LAYERS_UNREAD} ({why}): it comes in as its page, in one layer"));
@@ -253,6 +264,17 @@ fn on_its_page(
     }
     v.warnings.push(format!("{LAYERS_UNREAD} ({why}): it comes in as its page, on a layer above its layers, which come in empty"));
     v
+}
+
+/// Put the art of `visible`, an EPS read as its page, on the layers of its editing copy `data`, which the
+/// page draws as `page` ([`put_eps_on_layers`]). The layers are read again for it: the ones read before
+/// are spent on the comparison with the page. Returns whether a layer that the page doesn't draw had
+/// art, and the notes of reading the layers, or `None` with `visible` as it was.
+#[inline(never)]
+fn page_on_layers(visible: &mut Document, data: &[u8], page: Page, names: ai::NameEncoding) -> Option<(bool, Vec<String>)> {
+    let layers = ai::read_eps_locks(data, matches!(page, Page::Program), names).ok()?;
+    let left_empty = put_eps_on_layers(visible, &layers, Texts::read(data).as_ref(), page.includes_non_printing())?;
+    Some((left_empty, layers.warnings))
 }
 
 /// `document`, read from the editing copy with the notes `warnings`, followed by the notes of
@@ -561,6 +583,13 @@ pub(crate) const HOLD_PAGE_ART: &str = "they hold the art of its PDF part";
 
 /// What follows [`HOLD_PAGE_ART`] when a layer that the PDF part doesn't draw had art.
 const LEFT_EMPTY: &str = ", and the layers that part doesn't draw come in empty";
+
+/// The end of the [`LAYERS_UNREAD`] note of an EPS, or of a `.ai` in the legacy format, when its page's art
+/// is on the layers of its editing data ([`put_eps_on_layers`]).
+pub(crate) const HOLD_EPS_ART: &str = "they hold the art of its page";
+
+/// What follows [`HOLD_EPS_ART`] when a layer that the page doesn't draw had art.
+pub(crate) const EPS_LEFT_EMPTY: &str = ", and the layers its page doesn't draw come in empty";
 
 /// The PDF part `visible` of a `.ai`, imported again after [`layered_ai_from`] opened the file as that part
 /// with the notes `warnings`: its art goes on the layers of the editing copy that `private` decodes, as it
