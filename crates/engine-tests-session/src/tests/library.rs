@@ -2180,6 +2180,31 @@ fn saving_an_edited_graphic_names_the_settings_and_data_left_out() {
     assert_eq!(run(&mut s, "document.save", json!({}))["warnings"], json!(notes));
 }
 
+#[test]
+fn saving_an_edited_graphic_names_units_artboards_and_unused_swatches() {
+    let (mut s, g, ..) = brand();
+    run(&mut s, "library.editGraphic", json!({"item": g}));
+    run(&mut s, "document.setUnits", json!({"units": "pixels"}));
+    run(&mut s, "swatch.new", json!({"name": "Unused ink", "color": "#123456"}));
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let mut extra = doc.artboards[0].clone();
+    extra.id += 1;
+    extra.name = "Extra".into();
+    doc.artboards.push(extra);
+    let unused = doc.swatches.iter().find(|swatch| swatch.name == "Unused ink").unwrap().clone();
+    doc.swatches.retain(|swatch| swatch.name != "Unused ink");
+    doc.swatch_groups.push(vectorcraft_color::SwatchGroup { name: "Extra inks".into(), swatches: vec![unused] });
+    let saved = run(&mut s, "document.save", json!({}));
+    assert_eq!(
+        saved["warnings"],
+        json!([
+            "the graphic does not keep the document's ruler units",
+            "the graphic does not keep extra artboards",
+            "the graphic does not keep unused swatches"
+        ])
+    );
+}
+
 /// A layer with a look of its own goes back into the library as a group that keeps it, a plain one
 /// as its objects, and a template layer is left out. A layer's lock is not kept. The reply names
 /// what the graphic doesn't keep.

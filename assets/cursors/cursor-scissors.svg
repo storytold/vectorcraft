@@ -1,6 +1,16 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke-linecap="round" stroke-linejoin="round">
-  <path d="M9.5 9.5L1.6 6.2L8.6 10.8L15.6 11.7L15.9 10.5Z" fill="#000" stroke="#000" stroke-width="1"/>
-  <path d="M9.5 9.5L6.2 1.6L10.8 8.6L11.7 15.6L10.5 15.9Z" fill="#000" stroke="#000" stroke-width="1"/>
-  <circle cx="18.4" cy="12.2" r="2.5" stroke="#000" stroke-width="1.8"/>
-  <circle cx="12.2" cy="18.4" r="2.5" stroke="#000" stroke-width="1.8"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48" viewBox="0 0 48 48" fill="none" stroke-linecap="round" stroke-linejoin="round">
+  <g id="outline" stroke="#fff">
+    <path d="M21.5 21.5L13.6 18.2L20.6 22.8L27.6 23.7L27.9 22.5Z" fill="#fff" stroke-width="3.4"/>
+    <path d="M21.5 21.5L18.2 13.6L22.8 20.6L23.7 27.6L22.5 27.9Z" fill="#fff" stroke-width="3.4"/>
+    <path d="M27.9 24.2a2.5 2.5 0 1 0 5 0a2.5 2.5 0 1 0 -5 0Z" fill="#fff" stroke-width="4.2"/>
+    <path d="M21.7 30.4a2.5 2.5 0 1 0 5 0a2.5 2.5 0 1 0 -5 0Z" fill="#fff" stroke-width="4.2"/>
+    <path d="M17.618 12.466L12.352 17.732C12.145 17.939 11.792 17.792 11.792 17.501L11.792 11.906L17.387 11.906C17.678 11.906 17.825 12.259 17.618 12.466Z" fill="#fff" stroke-width="2.4" stroke-linejoin="miter"/>
+  </g>
+  <g id="shape" stroke="#000">
+    <path d="M21.5 21.5L13.6 18.2L20.6 22.8L27.6 23.7L27.9 22.5Z" fill="#000" stroke-width="1"/>
+    <path d="M21.5 21.5L18.2 13.6L22.8 20.6L23.7 27.6L22.5 27.9Z" fill="#000" stroke-width="1"/>
+    <path d="M27.9 24.2a2.5 2.5 0 1 0 5 0a2.5 2.5 0 1 0 -5 0Z" stroke-width="1.8"/>
+    <path d="M21.7 30.4a2.5 2.5 0 1 0 5 0a2.5 2.5 0 1 0 -5 0Z" stroke-width="1.8"/>
+    <path d="M17.618 12.466L12.352 17.732C12.145 17.939 11.792 17.792 11.792 17.501L11.792 11.906L17.387 11.906C17.678 11.906 17.825 12.259 17.618 12.466Z" fill="#000" stroke="none"/>
+  </g>
 </svg>

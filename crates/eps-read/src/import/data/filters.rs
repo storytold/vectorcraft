@@ -305,6 +305,9 @@ fn fax(raw: &[u8], settings: CcittParams, cost: &mut Cost) -> Res<(Vec<u8>, usiz
     // Damaged data ends the rows: those decoded before it are kept, and damage in the first row
     // is an `ioerror`.
     if out.error.is_some() && out.rows_decoded == 0 {
+        // What follows an invalid code doesn't mend the first row. Damage in a later row still
+        // leaves the end-of-block code to find.
+        cost.cut &= out.error != Some(CcittErrorKind::InvalidData);
         return io("CCITTFaxDecode");
     }
     Ok((out.data, rtc.map_or(out.bytes_consumed, |(_, end)| end)))
@@ -509,22 +512,38 @@ pub(super) fn fax_settings(d: Option<&DictRef>) -> Res<CcittParams> {
     })
 }
 
+/// Whether the ASCII85 data `raw`, which has no end, is only cut short: more data can still complete
+/// its last group or its `~>`.
+fn ascii85_goes_on(raw: &[u8]) -> bool {
+    // A `~` ends the last group, so only the `>` can follow.
+    if let Some(end) = raw.iter().rposition(|b| !b.is_ascii_whitespace() && *b != 0)
+        && raw.get(end) == Some(&b'~')
+    {
+        return craft_eps::ascii85::decode(&[raw, b">"].concat(), ps::MAX_ASCII85).is_some();
+    }
+    let mut data = craft_eps::ascii85::Decoder::new(raw, ps::MAX_ASCII85);
+    std::io::copy(&mut data, &mut std::io::sink()).is_err_and(|e| e.kind() == std::io::ErrorKind::UnexpectedEof)
+}
+
 /// The bytes `f` decodes from `raw`, how many it read, and the channels of a decoded JPEG. `cost`
 /// gets the work it did, also when it fails.
 pub(super) fn decode(f: &Filter, raw: &[u8], cost: &mut Cost) -> Res<(Vec<u8>, usize, Option<u8>)> {
     let (data, used) = match &*f.name {
         "ASCIIHexDecode" => {
             let end = raw.iter().position(|b| *b == b'>');
-            cost.cut = end.is_none();
             let body = raw.get(..end.unwrap_or(raw.len())).unwrap_or_default();
-            (hex_decode(body).ok_or(PsError::Ps("ioerror", "ASCIIHexDecode".into()))?, end.map_or(raw.len(), |e| e + 1))
+            let data = hex_decode(body);
+            // A character that is no digit stays one whatever follows.
+            cost.cut = end.is_none() && data.is_some();
+            (data.ok_or(PsError::Ps("ioerror", "ASCIIHexDecode".into()))?, end.map_or(raw.len(), |e| e + 1))
         }
         "ASCII85Decode" => {
             let end = ps::ascii85_end(raw);
-            cost.cut = end.is_none();
             let mut text = String::from_utf8_lossy(raw.get(..end.as_ref().map_or(raw.len(), |e| e.start)).unwrap_or_default()).into_owned();
             text.push_str("~>");
-            (ps::ascii85_decode(&text).ok_or(PsError::Ps("ioerror", "ASCII85Decode".into()))?, end.map_or(raw.len(), |e| e.end))
+            let data = ps::ascii85_decode(&text);
+            cost.cut = end.is_none() && (data.is_some() || ascii85_goes_on(raw));
+            (data.ok_or(PsError::Ps("ioerror", "ASCII85Decode".into()))?, end.map_or(raw.len(), |e| e.end))
         }
         "RunLengthDecode" => run_length(raw, cost)?,
         "FlateDecode" | "LZWDecode" => {
@@ -603,6 +622,43 @@ mod tests {
         j.resize(j.len() + (blocks * 2).div_ceil(8), 0);
         j.extend([0xFF, 0xD9]);
         j
+    }
+
+    /// Text without its end is read on while more of it can help. An invalid character is damage at once.
+    #[test]
+    fn only_ascii_data_that_can_go_on_counts_as_cut_short() {
+        for (name, raw, expected, cut) in [
+            ("ASCIIHexDecode", b"4142 4".as_slice(), Some(b"AB@".as_slice()), true),
+            ("ASCIIHexDecode", b"4142 x", None, false),
+            ("ASCIIHexDecode", b"4142>", Some(b"AB"), false),
+            ("ASCII85Decode", b"5sdq,", Some(b"ABCD"), true),
+            // One digit of the next group, and the first half of the end.
+            ("ASCII85Decode", b"5sdq,5", None, true),
+            ("ASCII85Decode", b"5sdq,~ ", None, true),
+            // A `~` ends a group, and no group has one digit.
+            ("ASCII85Decode", b"5sdq,5~ ", None, false),
+            ("ASCII85Decode", b"5sdq,x", None, false),
+            ("ASCII85Decode", b"5sdq,~>", Some(b"ABCD"), false),
+        ] {
+            let filter = Filter { name: name.into(), fax: None, predictor: None, sub: (0, vec![]) };
+            let mut cost = Cost::default();
+            let data = decode(&filter, raw, &mut cost).ok().map(|(data, ..)| data);
+            assert_eq!((data.as_deref(), cost.cut), (expected, cut), "{name} of {}", raw.escape_ascii());
+        }
+    }
+
+    /// Group 3 two-dimensional data without its end is read on, except after an invalid code in its
+    /// first row. An invalid code in a later row leaves the end to find.
+    #[test]
+    fn fax_data_damaged_in_its_first_row_is_not_read_on() {
+        let settings =
+            CcittParams { k: 4, columns: 1, rows: 0, end_of_block: true, end_of_line: false, encoded_byte_align: false, black_is_1: false };
+        // A 1 tag bit starts each row, and a white run of 1 is 000111. No run starts with nine zeros.
+        for (raw, rows, cut) in [([0x80, 0, 0, 0, 0].as_slice(), None, false), (&[0x8F, 0, 0, 0, 0], Some(1), true), (&[0x80], None, true)] {
+            let mut cost = Cost::default();
+            let read = fax(raw, settings, &mut cost).ok().map(|(data, _)| data.len());
+            assert_eq!((read, cost.cut), (rows, cut), "{raw:x?}");
+        }
     }
 
     /// A CMYK JPEG past the DCTDecode pixel limit is refused before its inks are decoded, as an RGB

@@ -28,6 +28,44 @@ fn assert_same(got: Affine, want: Affine, what: &str) {
     assert!(close, "{what}: {got:?}, expected {want:?}");
 }
 
+#[test]
+fn placed_live_paths_evaluate_unrepresentable_effects_in_the_files_frame() {
+    use vectorcraft_doc::{Document, Scaling, pattern::place_art};
+
+    let doc = Document::new(120.0, 100.0);
+    let paths = |art: &Node| {
+        let mut paths = Vec::new();
+        art.walk(&mut |n| paths.extend(n.path_data().cloned()));
+        paths
+    };
+    let cases = [
+        ("distort.transform", json!({"rotate": 45}), Affine::scale_non_uniform(2.0, 1.0)),
+        ("warp.flag", json!({"bend": 50}), Affine::scale_non_uniform(-1.0, 1.0)),
+        ("distort.tweak", json!({"h": 27, "v": 14, "relative": true, "seed": 12}), Affine::scale_non_uniform(-1.0, 1.0)),
+        ("distort.freeDistort", json!({"corners": [[0, 0], [1, -0.6], [1, 1], [0, 1]], "version": 1}), Affine::scale_non_uniform(-1.0, 1.0)),
+    ];
+    for (id, params, placement) in cases {
+        let mut path = Node::path(NodeId(31), triangle(30.0), Appearance::default_art());
+        path.extras_mut().shape_mode = vectorcraft_doc::ShapeMode::Subtract;
+        path.appearance.effects.push(fx(id, params));
+        let mut expected = crate::reshape::own_effects_art(Some(&doc), &path).unwrap();
+        let mut actual = crate::placed::materialize_path_effects(&path, &doc, placement).unwrap();
+        let scaling = Scaling { strokes: true, ..Default::default() };
+        place_art(&mut actual, placement, scaling);
+        place_art(&mut expected, placement, scaling);
+        follow_placement(&mut actual, placement, Later::NONE);
+        let expected_paths = paths(&expected);
+        assert!(!expected_paths.is_empty(), "{id}");
+        assert_eq!(paths(&actual), expected_paths, "{id}");
+        assert_eq!(actual.visual_bounds(), expected.visual_bounds(), "{id}");
+        assert_eq!(actual.extras().shape_mode, vectorcraft_doc::ShapeMode::Subtract, "{id}");
+    }
+
+    let mut path = Node::path(NodeId(32), triangle(30.0), Appearance::default_art());
+    path.appearance.effects.push(transform(json!({"rotate": 90})));
+    assert!(crate::placed::materialize_path_effects(&path, &doc, Affine::scale_non_uniform(2.0, 1.0)).is_none());
+}
+
 /// Under reflections and quarter turns a Transform effect does to the placed art what it does to
 /// the art of the file, about each reference point.
 #[test]

@@ -43,7 +43,8 @@ pub struct RasterImage {
     /// the ICC profile of a PSD or PSB file that can't be used ([`psdread::samples_profile`],
     /// [`psdread::ink_profile_note`]), the extra channels of a TIFF besides its alpha
     /// ([`vectorcraft_doc::cmyk::tiff_channels_left_out`]), the strips or tiles of a TIFF whose file is
-    /// cut short, or the layer transparency of one past the limit ([`super::large_tiff::note`]).
+    /// cut short, or the layer transparency of one past the limit ([`super::large_tiff::note`]). Also
+    /// that the resolution of a JPEG XL file was not looked for in all of it.
     pub note: Option<String>,
     /// An image of RGB or CMYK samples whose file embeds an ICC profile that `blob`, written again
     /// from those samples, doesn't carry: it is damaged, or a profile of other colors
@@ -183,8 +184,8 @@ pub fn raster_image_shared(file: &std::sync::Arc<Vec<u8>>) -> Result<RasterImage
 }
 
 /// [`raster_image`] of the file `source`. For a JPEG XL container on disk, the reader first scans box
-/// headers throughout the file. It reads the codestream a piece at a time until the first frame is
-/// loaded, and may read some bytes past that frame. Boxed JPEG 2000, HEIF and AVIF files on disk can be read in parts
+/// headers for the resolution ([`super::ppi::jxl`]). It reads the codestream a piece at a time until the
+/// first frame is loaded, and may read some bytes past that frame. Boxed JPEG 2000, HEIF and AVIF files on disk can be read in parts
 /// ([`super::boxparts`]). A bare JPEG 2000 codestream, a HEIF or AVIF file with tables the reader
 /// cannot interpret, and other files are read whole. [`raster_allowance`] uses the whole file size.
 /// The caller calls [`Source::finish`] after the read, even if it fails.
@@ -193,7 +194,7 @@ pub fn raster_image_from(source: Source<'_>) -> Result<RasterImage> {
     if matches!(source, Source::File(_)) {
         let allowance = allowance_for_len(usize::try_from(source.len()).unwrap_or(usize::MAX));
         if jxlread::is_jxl(head) {
-            return jxl_image(source, super::ppi::jxl(source)?, allowance);
+            return jxl_image(source, allowance);
         }
         let parts = if super::jp2read::is_jpeg2000(head) {
             super::boxparts::jpeg2000(source)?
@@ -212,10 +213,17 @@ pub fn raster_image_from(source: Source<'_>) -> Result<RasterImage> {
     }
 }
 
-/// The JPEG XL image `source`, of resolution `ppi`, decoded within `allowance` bytes.
-fn jxl_image(source: Source<'_>, ppi: Option<(f64, f64)>, allowance: u64) -> Result<RasterImage> {
+/// The note of a JPEG XL image whose resolution was not looked for in the whole file
+/// ([`super::ppi::JxlResolution::unfinished`]).
+pub(super) const JXL_RESOLUTION_NOTE: &str = "the JPEG XL file has too many boxes to look for its resolution, so the image is 72 ppi";
+
+/// The JPEG XL image `source`, decoded within `allowance` bytes.
+fn jxl_image(source: Source<'_>, allowance: u64) -> Result<RasterImage> {
+    let found = super::ppi::jxl(source)?;
     let (img, icc, orientation) = jxlread::decode_source(source, allowance)?;
-    as_png(img, icc, jxlread::oriented_resolution(ppi, orientation))
+    let mut img = as_png(img, icc, jxlread::oriented_resolution(found.ppi, orientation))?;
+    img.note = found.unfinished.then(|| JXL_RESOLUTION_NOTE.into());
+    Ok(img)
 }
 
 /// Whether `bytes` start as a file that [`box_image`] reads.
@@ -267,13 +275,13 @@ fn decode_raster(bytes: &[u8], shared: Option<&std::sync::Arc<Vec<u8>>>, most: u
     if psdread::is_psd(bytes) {
         return psd_image_within(&bytes.into(), most);
     }
+    let allowance = raster_allowance(bytes).min(most);
+    if jxlread::is_jxl(bytes) {
+        return jxl_image(Source::Borrowed(bytes), allowance);
+    }
     let ppi = super::ppi::resolution(bytes);
     if let Some((w, h)) = vectorcraft_doc::cmyk::oversized_tiff(bytes) {
         return Err(err(format!("an image of {w} × {h} pixels is too large to draw")));
-    }
-    let allowance = raster_allowance(bytes).min(most);
-    if jxlread::is_jxl(bytes) {
-        return jxl_image(Source::Borrowed(bytes), ppi, allowance);
     }
     if is_box_image(bytes) {
         return box_image(bytes, ppi, allowance);

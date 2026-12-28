@@ -182,6 +182,9 @@ pub struct TextObject {
     /// which draw it until its text is edited ([`FileFonts`]); `None` for other type.
     #[serde(default, rename = "fileFonts", skip_serializing_if = "Option::is_none")]
     pub file_fonts: Option<Box<FileFonts>>,
+    /// Composite fonts used by temporary text expanded from a linked file for flattening.
+    #[serde(skip)]
+    pub placed_composite_fonts: Option<crate::Shared<Vec<CompositeFont>>>,
     /// The lines the file this area type came from laid it out in, which it keeps until what decides
     /// them is edited ([`SourceLines`]); `None` for other type.
     #[serde(default, rename = "sourceLines", skip_serializing_if = "Option::is_none")]

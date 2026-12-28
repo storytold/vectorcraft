@@ -188,11 +188,21 @@ impl Workspaces {
     /// `workspace` (the current name), `custom_workspaces` and `workspace_changes`. A saved name
     /// that is a built-in's is refused and reported; a remembered layout whose name no workspace
     /// has is dropped, and one per workspace is kept whatever the case. A setting of a workspace
-    /// that cannot be read gets its default, and its key is in the list returned.
+    /// that cannot be read gets its default, and its key is in the list returned. So is each of the
+    /// three keys with a value of another type; a list lost that way is reported as dropped data.
     pub(crate) fn from_legacy(saved: &Value, order: &[DockTab]) -> (Workspaces, Outcome, Vec<String>) {
         let mut out = Workspaces::default();
         let mut unread = Vec::new();
         let mut outcome = Outcome { intact: true, converted: false };
+        for key in ["custom_workspaces", "workspace_changes"] {
+            if saved.get(key).is_some_and(|list| !list.is_null() && !list.is_array()) {
+                unread.push(key.to_owned());
+                outcome.intact = false;
+            }
+        }
+        if saved.get("workspace").is_some_and(|name| !name.is_null() && !name.is_string()) {
+            unread.push("workspace".to_owned());
+        }
         let list = |key: &str| saved.get(key).and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]);
         let name_of = |v: &Value| v.get("name").and_then(Value::as_str).unwrap_or_default().to_string();
         let mut read = |list: &str, v: &Value, outcome: &mut Outcome| -> (WorkspaceRecord, Option<DockWorkspace<String>>) {

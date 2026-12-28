@@ -56,7 +56,8 @@ pub fn free_memory() -> Option<u64> {
 }
 
 /// The memory a program can still take in bytes: the share of the installed memory that `sysctl` prints as
-/// free (`kern.memorystatus_level`, in percent).
+/// free (`kern.memorystatus_level`, in percent). It is what the system itself goes by when memory gets short,
+/// so it counts memory in use that macOS can compress.
 #[cfg(target_os = "macos")]
 pub fn free_memory() -> Option<u64> {
     let out = std::process::Command::new("/usr/sbin/sysctl").args(["-n", "hw.memsize", "kern.memorystatus_level"]).output().ok()?;

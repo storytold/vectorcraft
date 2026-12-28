@@ -119,7 +119,7 @@ fn pdf_does_not_reuse_shadows_of_live_rounded_rectangles() {
 }
 
 #[test]
-fn pdf_does_not_reuse_isolated_shadows_across_colors_phases_or_effects() {
+fn pdf_shares_ordinary_shadows_across_fill_colors_but_keeps_phases_and_effects() {
     let mut d = Document::new(340.0, 100.0);
     for (x, fill, blur) in [
         (10.0, Color::rgb(0.25, 0.5, 0.75), 3.0),
@@ -138,7 +138,19 @@ fn pdf_does_not_reuse_isolated_shadows_across_colors_phases_or_effects() {
     effect.params["color"] = json!("#B23F1F");
     effect.params["shade"] = json!("color");
     add(&mut d, with(n, effect));
-    assert_eq!(shadow_passes(&d), 5);
+    assert_eq!(shadow_passes(&d), 4);
+}
+
+#[test]
+fn pdf_reuses_integrally_translated_shadows_with_fractional_blur() {
+    let mut d = Document::new(240.0, 100.0);
+    for (x, blur) in [(10.0, 2.25), (60.0, 2.25), (110.0, 2.5), (160.0, 2.5)] {
+        let n = rect(&mut d, Rect::new(x, 10.0, x + 24.0, 34.0), Color::rgb(0.25, 0.5, 0.75));
+        let mut effect = shadow();
+        effect.params["blur"] = json!(blur);
+        add(&mut d, with(n, effect));
+    }
+    assert_eq!(shadow_passes(&d), 2);
 }
 
 #[test]

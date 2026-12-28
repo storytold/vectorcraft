@@ -124,6 +124,29 @@ fn a_large_tiff_needs_room_for_its_metadata_copies() {
     assert_eq!(open(8 << 20).unwrap().note.as_deref(), Some(super::large_tiff::LAYERS_LEFT_OUT));
 }
 
+/// The XMP packet and the text tags are copied when the file opens too.
+#[test]
+fn a_large_tiff_needs_room_for_its_xmp_and_text_copies() {
+    use tiff::encoder::{TiffEncoder, colortype::RGB8};
+    use tiff::tags::Tag;
+    use vectorcraft_doc::source::{SPARE_MEMORY, SourceError, with_free};
+
+    let room = 5 << 20;
+    for tag in [Tag::Unknown(700), Tag::Artist, Tag::Copyright] {
+        let mut file = std::io::Cursor::new(Vec::new());
+        let mut encoder = TiffEncoder::new(&mut file).unwrap();
+        let mut image = encoder.new_image::<RGB8>(64, 64).unwrap();
+        image.rows_per_strip(8).unwrap();
+        image.encoder().write_tag(tag, "x".repeat(room).as_str()).unwrap();
+        image.write_data(&[64, 96, 128].repeat(64 * 64)).unwrap();
+        let file = file.into_inner();
+        let open = |room| with_free(Some(SPARE_MEMORY + room), None, || vectorcraft_doc::with_max_raster_alloc(8_000, || raster_image(&file)));
+        assert_eq!(open(room as u64).err().unwrap().to_string(), SourceError::Memory.to_string(), "{tag:?}");
+        let opened = open(8 << 20).unwrap();
+        assert_eq!((opened.width, opened.height, opened.note), (64, 64, None), "{tag:?}");
+    }
+}
+
 #[test]
 fn a_large_tiff_needs_room_for_the_png_writer_before_decoding() {
     use vectorcraft_doc::decode::decodes;

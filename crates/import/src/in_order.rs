@@ -105,7 +105,7 @@ fn extent(kind: Kind, file: Source<'_>) -> Result<Option<Extent>> {
             extent.bytes = extent.bytes.max(unpacked);
             Some(extent)
         }
-        Kind::Pixar => Some(of(pxrread::size(file)?, ColorType::Rgba8)),
+        Kind::Pixar => Some(of(pxrread::checked_size(file)?, ColorType::Rgba8)),
     })
 }
 
