@@ -360,11 +360,25 @@ pub fn hold_from(source: Source<'_>) -> Result<Held, String> {
     hold_in(&KEPT, source, convert)
 }
 
+/// The limits for writing a DWG: from 1 GiB of DXF to 8 GiB where the free memory holds it, with the
+/// memory this process holds, the open drawing included, counted as free, so that holding the drawing
+/// does not lower the limit. Where craft-dwg can't read the free memory (it reads it on Linux only)
+/// and [`craft_dwg::MEMORY_ENV`] doesn't give it, the DXF limit is 1 GiB. That variable, when set, is
+/// the whole figure. The worker needs memory of its own, so a DXF within the limit can still fail to
+/// convert. An error for a drawing over a DXF limit under 8 GiB says what was known of the memory.
+fn saving_limits() -> LimitOptions {
+    LimitOptions::for_saving()
+}
+
 fn convert(source: Source<'_>) -> Result<Converted, String> {
+    convert_within(source, opening_limits(source.len()))
+}
+
+/// The conversion of the DWG drawing in `source` within `limits`.
+fn convert_within(source: Source<'_>, limits: StreamLimits) -> Result<Converted, String> {
     if let Some(why) = unreadable(source.head()) {
         return Err(why);
     }
-    let limits = opening_limits(source.len());
     // The conversion holds the whole DWG while it reads it.
     if needs_more_memory(source.len()) {
         return Err(NO_MEMORY.into());
@@ -379,15 +393,6 @@ fn convert(source: Source<'_>) -> Result<Converted, String> {
     };
     let notes = craft_dwg::decode_to(Reader::new(source), limits, &mut dxf, watch).map_err(|e| refusal(&e))?;
     Ok(Converted { dxf, notes: notes.iter().map(|n| worded(n)).collect() })
-}
-
-/// The limits for writing a DWG: from 1 GiB of DXF to 8 GiB where the free memory holds it, with the
-/// memory this process holds, the open drawing included, counted as free.
-/// [`craft_dwg::MEMORY_ENV`], when set, is the whole figure. Where craft-dwg can't read the free memory
-/// (it reads it on Linux only) and the variable doesn't give it, the DXF limit is 1 GiB. The worker
-/// needs memory of its own, so a DXF within the limit can still fail to convert.
-fn saving_limits() -> LimitOptions {
-    LimitOptions::for_saving()
 }
 
 /// Why a DWG drawing was not converted.
@@ -637,7 +642,7 @@ mod tests {
 
     #[cfg(not(any(target_arch = "wasm32", all(target_os = "freebsd", target_arch = "aarch64"))))]
     #[test]
-    fn a_drawing_past_the_size_it_is_given_is_not_written() {
+    fn a_conversion_past_the_size_it_is_given_is_refused_both_ways() {
         allow_in_process();
         let dxf = b"  0\nSECTION\n  2\nHEADER\n  9\n$ACADVER\n  1\nAC1032\n  0\nENDSEC\n  0\nEOF\n";
         let within = |max_dxf_bytes| LimitOptions::fixed(craft_dwg::Limits { max_dxf_bytes, ..craft_dwg::Limits::DEFAULT });
@@ -645,6 +650,15 @@ mod tests {
         assert!(is_dwg(&dwg));
         let e = from_dxf_within(dxf, crate::DxfVersion::R2018, within(dxf.len() - 1)).unwrap_err();
         assert!(e.contains("larger than"), "{e}");
+        let opened = |max_dxf_bytes| {
+            let mut limits = StreamLimits::default();
+            limits.max_dxf_bytes = max_dxf_bytes;
+            convert_within(Source::Borrowed(&dwg), limits)
+        };
+        let size = dxf_of(&opened(1 << 20).unwrap()).len() as u64;
+        assert_eq!(dxf_of(&opened(size).unwrap()).len() as u64, size);
+        let e = opened(size - 1).unwrap_err();
+        assert!(e.contains("drawing data"), "{e}");
     }
 
     /// A worker whose time limit cannot start exits with code 1. One that was given no time limit starts no thread and

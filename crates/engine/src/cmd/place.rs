@@ -1563,16 +1563,16 @@ fn needs_guides(n: &Node) -> bool {
 fn without_left_out(n: &Node, keep_guides: bool) -> Option<Node> {
     let keep_guides = keep_guides || needs_guides(n);
     let mut kept: Option<Vec<Arc<Node>>> = None;
-    let (children, clip) = match &n.kind {
-        NodeKind::Group { children, clip } | NodeKind::Layer { children, clip, .. } => (&children[..], *clip),
-        NodeKind::Intertwine { children } => (&children[..], false),
-        _ => (&[][..], false),
+    let children = match &n.kind {
+        NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } | NodeKind::Intertwine { children } => &children[..],
+        _ => &[][..],
     };
-    let stays = usize::from(clip || n.extras().shaper.is_some());
-    for (index, child) in children.iter().enumerate().skip(stays) {
-        if (child.is_guide() && !keep_guides) || (child.is_layer() && !placeable(child)) {
+    let stays = n.clipping_path_index().or_else(|| n.extras().shaper.is_some().then_some(0));
+    for (index, child) in children.iter().enumerate() {
+        let looked_at = Some(index) != stays;
+        if looked_at && ((child.is_guide() && !keep_guides) || (child.is_layer() && !placeable(child))) {
             kept.get_or_insert_with(|| children[..index].to_vec());
-        } else if let Some(new) = without_left_out(child, keep_guides) {
+        } else if let Some(new) = looked_at.then(|| without_left_out(child, keep_guides)).flatten() {
             kept.get_or_insert_with(|| children[..index].to_vec()).push(Arc::new(new));
         } else if let Some(kept) = &mut kept {
             kept.push(child.clone());
@@ -1641,6 +1641,8 @@ fn build(d: &mut Document, l: Loaded, link: Option<LinkInfo>) -> Result<Node> {
             return Ok(node);
         }
     };
+    // Clipping paths go on top of the art they clip, as in an opened document.
+    node.put_clipping_paths(vectorcraft_doc::ClippingPathAt::Top);
     node.name = Some(l.name);
     Ok(node)
 }
@@ -1663,6 +1665,8 @@ fn vector_group(d: &mut Document, mut src: Document, mut nodes: Vec<Node>, clip:
         children.insert(0, Arc::new(clip_path(d.alloc_id(), r)));
     }
     let mut node = Node::new(d.alloc_id(), NodeKind::Group { children, clip: clip.is_some() });
+    // Clipping paths go on top of the art they clip, as in an opened document.
+    node.put_clipping_paths(vectorcraft_doc::ClippingPathAt::Top);
     node.name = Some(name);
     Ok(node)
 }
@@ -1731,12 +1735,12 @@ fn replace_xf(d: &Document, old: &Node, natural: Rect, image_xf: bool, new_image
 /// raster or DCS image (`new_image`), except a DCS file's plates; else `old` itself.
 fn replace_measured<'a>(d: &Document, old: &'a Node, new_image: bool) -> &'a Node {
     match &old.kind {
-        NodeKind::Group { children, clip: true } if new_image => match &children[..] {
-            [path, image] if matches!(path.kind, NodeKind::Path { clipping: true, .. }) => match &image.kind {
+        NodeKind::Group { children, clip: true } if new_image => match super::links::lone_clip(children) {
+            Some((_, _, image)) => match &image.kind {
                 NodeKind::Image(im) if d.images.get(&im.key).is_none_or(|b| !b.is_separated() || b.is_psd_separated()) => image,
                 _ => old,
             },
-            _ => old,
+            None => old,
         },
         _ => old,
     }
@@ -1777,7 +1781,9 @@ fn with_corners(mut node: Node, q: [Point; 4]) -> Option<Node> {
     match &mut node.kind {
         NodeKind::Image(_) => node.set_image_corners(q).ok()?,
         NodeKind::Group { children, clip: true } => {
-            let [path, image] = &mut children[..] else { return None };
+            let clip = vectorcraft_doc::clipping_path_in(children)?;
+            let [a, b] = &mut children[..] else { return None };
+            let (path, image) = if clip == 0 { (a, b) } else { (b, a) };
             let image = Arc::make_mut(image);
             let NodeKind::Image(im) = &image.kind else { return None };
             if !Homography::affine_is_invertible(im.xf) {
@@ -2595,6 +2601,8 @@ fn apply(s: &mut Session, read: PlaceRead) -> Result<Value> {
     }
     let vector = matches!(loaded.art, Art::Vector { .. });
     let (id, size, slice_ids) = s.edit("Place", |d, sel| {
+        // Read before the replaced object goes: whether it is the clipping path of its clip.
+        let clipped_by = old.filter(|old| d.parent_of(*old).and_then(|p| d.node(p)).and_then(Node::clipping_path).is_some_and(|c| c.id == *old));
         // The replaced object goes first, so the names that it gives for missing graph designs are free.
         let replaced = match old {
             Some(old) => {
@@ -2627,6 +2635,11 @@ fn apply(s: &mut Session, read: PlaceRead) -> Result<Value> {
             node.geometric_bounds_with(&symbols)
         }
         .unwrap_or_default();
+        // Art placed for a clipping path clips in its place.
+        if let Some(path) = clipped_by {
+            node.set_clipping_path(true);
+            d.clipping_replacements.push((path, node.id));
+        }
         let id = d.insert(into, index, node)?;
         super::links::note_new_links(d, id);
         // `parent` is no tracing before the art goes in (`art_parent`); an image first in an
@@ -2651,7 +2664,10 @@ fn apply(s: &mut Session, read: PlaceRead) -> Result<Value> {
     // take.
     if file_clipped {
         let image = s.doc()?.doc.node(id).and_then(|n| match &n.kind {
-            NodeKind::Group { children, clip: true } => children.get(1).filter(|c| matches!(c.kind, NodeKind::Image(_))).map(|c| c.id),
+            NodeKind::Group { children, clip: true } => vectorcraft_doc::split_clipping_path(children)
+                .and_then(|(_, mut clipped)| clipped.next())
+                .filter(|c| matches!(c.kind, NodeKind::Image(_)))
+                .map(|c| c.id),
             _ => None,
         });
         if let Some(image) = image {

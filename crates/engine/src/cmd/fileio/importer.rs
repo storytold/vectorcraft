@@ -407,6 +407,7 @@ pub(super) fn load(name: &str, file: FileSource<'_>, path: Option<&str>, plugin:
         if let (Some(bounds), Some(board)) = (doc.bounds_of(&ids, true), doc.artboards.first_mut()) {
             board.rect = artboard_rect(bounds);
         }
+        doc.recenter_canvas();
     } else {
         set_artboards(&mut doc, artboards);
     }
@@ -531,7 +532,7 @@ fn type_node(doc: &mut Document, t: import::OutType) -> Node {
     }
     let mut text = TextObject::point(Point::ZERO, &t.text, style);
     if let Some(rect) = t.frame {
-        text.kind = vectorcraft_doc::TextKind::Area { frame: craft_geom::shapes::rectangle(rect) };
+        text.set_new_frame(craft_geom::shapes::rectangle(rect));
     } else if let Some(on_path) = t.on_path {
         text.kind = vectorcraft_doc::TextKind::OnPath { path: on_path.path, start: on_path.start, end: on_path.end };
     }
@@ -586,6 +587,7 @@ fn set_artboards(doc: &mut Document, boards: Vec<import::OutArtboard>) {
     let Some(template) = doc.artboards.first().cloned() else { return };
     doc.artboards =
         boards.into_iter().zip(1u32..).map(|(b, id)| vectorcraft_doc::Artboard { id, name: b.name, rect: b.rect, ..template.clone() }).collect();
+    doc.recenter_canvas();
 }
 
 /// The artboard of art with bounds `r`: `r` within ±[`MAX_COORD`], at least 1 pt wide and high

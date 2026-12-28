@@ -965,3 +965,30 @@ fn a_make_called_by_a_plugin_uses_explicit_data_live_and_on_replay() {
     assert_eq!(info(&mut s)["spaceX"], json!(11.0), "the replayed filter run uses the packet's spacing");
     s.execute("plugin.remove", &json!({"id": id})).unwrap();
 }
+
+/// The journal entry of a plug-in run cannot hold the `defaultOnArt` of an effect that the run applies, so its
+/// Outline Stroke has no `onArt`, in the run and when the entry plays back.
+#[test]
+fn an_effect_applied_by_a_plugin_has_no_on_art_live_and_on_replay() {
+    let mut s = session();
+    let path = rect(&mut s, 60.0, 60.0, 20.0, 20.0);
+    let input = rect(&mut s, 20.0, 20.0, 5.0, 5.0);
+    select(&mut s, &[input]);
+    let id = "test.engine.effectonart";
+    install_calls_then_remove(&mut s, id, &[("effect.apply", json!({"ids": [path.0], "item": null, "effect": "path.outlineStroke"}))]);
+    let applied = |s: &Session| {
+        let effects = &s.doc().unwrap().doc.node(path).unwrap().appearance.effects;
+        effects.iter().map(|e| (e.id.clone(), e.params.get("onArt").cloned())).collect::<Vec<_>>()
+    };
+    let expected = [("path.outlineStroke".to_string(), None)];
+    s.execute("plugin.run", &json!({"id": id})).unwrap();
+    let (command, params) = s.journal.last().unwrap().clone();
+    assert_eq!(applied(&s), expected, "the live run");
+
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(applied(&s), []);
+    select(&mut s, &[input]);
+    s.replay(&command, &params).unwrap();
+    assert_eq!(applied(&s), expected, "the replayed run");
+    s.execute("plugin.remove", &json!({"id": id})).unwrap();
+}

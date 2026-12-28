@@ -1,7 +1,7 @@
 //! Edit → Perspective Grid Presets…: every preset in a list (the built-in views, protected, then
-//! the saved ones) with the selected one's settings beside it; New… (a preset starting from the
-//! selected one), Edit… (saved presets), Delete, Import… and Export… (the selected preset) under
-//! the list. New… and Edit… open the preset editor (the Define Grid dialog in its editor mode),
+//! the saved ones) with the selected one's settings beside it, or under it in a narrow window; New…
+//! (a preset starting from the selected one), Edit… (saved presets), Delete, Import… and Export…
+//! (the selected preset) under the list. New… and Edit… open the preset editor (the Define Grid dialog in its editor mode),
 //! whose OK comes back here.
 //!
 //! Also View → Perspective Grid → One/Two/Three Point Perspective: the built-in views of the type
@@ -14,11 +14,12 @@ use std::sync::Arc;
 use craft::behavior::{DisplayOrder, ItemSource, Selection};
 use craft::host::PickRequest;
 use craft::ui::buttons::Button;
-use craft::ui::contract::{Bind, Props as _, SelectMode, Show as _, ShowCollection as _, ShowContainer as _, clicked};
+use craft::ui::contract::{Bind, FieldLayout, Props as _, SelectMode, Show as _, ShowCollection as _, ShowContainer as _, WrapWidth, clicked};
 use craft::ui::dialog::{Dialog, DialogId, DialogResult, DialogStack, FieldRefusal, StackDialog, dialog_id};
 use craft::ui::display::{Shade, Text};
 use craft::ui::form::Field;
-use craft::ui::layout_components::{Row, Stack};
+use craft::ui::layout::CellAlign;
+use craft::ui::layout_components::{Grid, Row, Stack};
 use craft::ui::list::{List, ListRow};
 use craft::ui::sections::{DialogRole, FooterButton};
 use craft::ui::style::TypeRole;
@@ -30,6 +31,7 @@ use vectorcraft_tools::distort::perspective::GridDefinition;
 use vectorcraft_tools::distort::perspective::define::{BUILTINS, first_artboard, is_builtin, place_of_name};
 
 use super::perspective_grid::word;
+use super::preset_manager::MANAGER_COLUMNS;
 use crate::VectorcraftApp;
 use crate::file_asks::{self, Owner};
 use crate::menus::{Node, c, cp};
@@ -172,25 +174,26 @@ impl PresetsDialog {
     }
 }
 
-/// The list of presets with its buttons, and the settings of the preset at `index`. A button sets `action`; the
-/// built-in views take neither Edit… nor Delete.
+/// The list of presets with its buttons, and the settings of the preset at `index` beside them, or under them in a
+/// narrow window. A button sets `action`; the built-in views take neither Edit… nor Delete.
 fn body(ui: &mut egui::Ui, presets: &[GridDefinition], names: &[String], index: usize, action: &mut Option<Action>) {
     let Some(preset) = presets.get(index) else { return };
     let builtin = is_builtin(&preset.name);
-    Row::new().id_salt("presets-body").show(ui, |ui, _| {
+    Grid::new(&MANAGER_COLUMNS).cells(CellAlign::Top).id_salt("presets-body").show(ui, |ui, _| {
         Stack::new().id_salt("presets-list").show(ui, |ui, _| {
-            Text::new(word("Presets:")).role(TypeRole::Caption).shade(Shade::Muted).show(ui);
             let mut chosen = Selection::single(index);
-            let _ = List::<usize>::new(word("Presets:"))
-                .header(false)
-                .select(SelectMode::Single)
-                .selection(Bind::bound(&mut chosen))
-                .max_rows(LIST_ROWS)
-                .show_items(ui, &Names(names), &mut |key, _| ListRow::new(names.get(*key).cloned().unwrap_or_default()));
+            Field::new(word("Presets:")).layout(FieldLayout::Above).show(ui, |ui, _| {
+                let _ = List::<usize>::new(word("Presets:"))
+                    .header(false)
+                    .select(SelectMode::Single)
+                    .selection(Bind::bound(&mut chosen))
+                    .max_rows(LIST_ROWS)
+                    .show_items(ui, &Names(names), &mut |key, _| ListRow::new(names.get(*key).cloned().unwrap_or_default()));
+            });
             if let Some(picked) = chosen.items.first().filter(|k| **k != index).and_then(|k| presets.get(*k)) {
                 *action = Some(Action::Select(picked.name.clone()));
             }
-            Row::new().id_salt("presets-actions").show(ui, |ui, _| {
+            Row::new().wrap(true).wrap_width(WrapWidth::Room).id_salt("presets-actions").show(ui, |ui, _| {
                 for (act, label, tip, enabled) in [
                     (Action::New, "New…", Some("A new preset starting from the selected one"), true),
                     (Action::Edit, "Edit…", None, !builtin),

@@ -948,7 +948,7 @@ pub(crate) use edit::{Unrecorded, artboard_tool_picks, has_remaining_clip_art, o
 pub use layer::{can_collect_in_new, can_collect_selection, can_toggle_layer_clip, locked_within};
 pub use layerpanel::{RowsTaken, can_release_to_layers, rows_taken};
 pub(crate) use object::{add_flat_warning, bounds_rewrite, can_resize_repeater_extent, repeater_extent_option, transform_with_snap_warning};
-pub(crate) use object::{aligned_symbols, keep_aligned_in, refresh_pixel_aligned, refresh_positional_masks, snaps_after_edit};
+pub(crate) use object::{aligned_symbols, keep_aligned_in, refresh_clips, refresh_pixel_aligned, snaps_after_edit};
 #[cfg(test)]
 pub(crate) use object::{lengths_measured, transform_character_tiles};
 /// The rules `object.scale`, `object.reflect` and `object.shear` check their params with.
@@ -1021,7 +1021,11 @@ pub use repeater::last::{RepeaterStartKey, repeater_start_key};
 pub use pathops::{PATHFINDER_PRECISION_RANGE, PathfinderOptions};
 
 /// The Pathfinder Options a new Pathfinder effect takes (`effect.apply`).
-pub use effectcmd::{pathfinder_effect_options, validate_effect_params};
+pub use effectcmd::pathfinder_effect_options;
+
+/// What the steps of an action editor need for an effect: the defaults of a new step, and the check of
+/// an effect's `params`.
+pub use effectcmd::{set_new_effect_step_defaults, validate_effect_params};
 
 /// The Attributes panel's state ([`Session::attributes_info`]) and how many recent URLs it keeps.
 pub use attributes::RECENT_URLS;

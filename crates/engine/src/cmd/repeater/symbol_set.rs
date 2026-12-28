@@ -115,11 +115,12 @@ fn symbol_set(d: &mut Document, id: NodeId, work: &mut RepeatExpansion, symbols:
         }
         drawn.push(instance);
     }
-    // Expand's copies: a group of the instances for each copy, after the clipping path when the
+    // Expand's copies: a group of the instances for each copy, with the clipping path when the
     // Repeater is clipped.
     let mut group = work.copies_drawing(d, &repeater, drawn, LABEL)?;
+    let clip_at = group.clipping_path_index();
     let mut copies = group.children_mut().map(std::mem::take).unwrap_or_default();
-    let clip = (group.clips() && !copies.is_empty()).then(|| copies.remove(0));
+    let clip = clip_at.map(|at| copies.remove(at));
     let mut instances: Vec<Arc<Node>> = copies.iter().filter_map(|copy| copy.children()).flatten().filter(|n| is_instance(n)).cloned().collect();
     if instances.is_empty() {
         return Err(EngineError::Other(format!("{LABEL}: the Repeater draws no copies")));
@@ -148,7 +149,8 @@ fn symbol_set(d: &mut Document, id: NodeId, work: &mut RepeatExpansion, symbols:
         set.name = Some(SYMBOL_SET.into());
         let set_id = set.id;
         if let Some(children) = group.children_mut() {
-            *children = vec![clip, Arc::new(set)];
+            let set = Arc::new(set);
+            *children = if clip_at == Some(0) { vec![clip, set] } else { vec![set, clip] };
         }
         return Ok((set_id, group, None));
     }

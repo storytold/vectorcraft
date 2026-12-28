@@ -31,9 +31,8 @@ fn wraps_whole(n: &Node) -> bool {
     if !holds_objects(n) {
         return false;
     }
-    let children = n.children().map(Vec::as_slice).unwrap_or_default();
-    let (clip, art) = children.split_at(usize::from(n.clips()).min(children.len()));
-    clip.iter().any(|c| wraps_clip_region(c)) || art.iter().filter(|c| c.visible && !c.is_guide()).all(|c| wraps_whole(c))
+    let mut art = n.children_over_clipping_path().skip(usize::from(n.clips()));
+    n.clipping_path().is_some_and(|c| wraps_clip_region(c)) || art.by_ref().filter(|c| c.visible && !c.is_guide()).all(|c| wraps_whole(c))
 }
 
 /// Takes the options off the objects among `made`, and in them, that `d` has and `before`, the
@@ -820,7 +819,7 @@ mod tests {
                 let mut regions = vec![];
                 s.doc().unwrap().doc.layers[0].walk(&mut |n| {
                     if n.clips() {
-                        regions.extend(n.children().and_then(|c| c.first()).cloned());
+                        regions.extend(n.clipping_path().cloned());
                     }
                 });
                 let [region] = regions.as_slice() else { panic!("{case}: one clip group, got {}", regions.len()) };

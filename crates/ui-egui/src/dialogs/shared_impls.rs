@@ -127,6 +127,10 @@ impl HostCalls for VectorcraftApp {
         crate::dialogs::confirm::tell(self, message, detail)
     }
 
+    fn confirm_tell_over(&mut self, parent: craft::ui::dialog::DialogId, message: &str, detail: &str) {
+        crate::dialogs::confirm::tell_over(self, parent, message, detail)
+    }
+
     fn png_options_defaults(&self, f: &vectorcraft_engine::cmd::fileio::Format) -> serde_json::Map<String, serde_json::Value> {
         crate::dialogs::png_options::defaults(self, f)
     }

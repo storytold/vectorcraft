@@ -43,11 +43,3 @@ fn host(stored: &str) -> Vec<u8> {
 fn plan() -> Vec<u8> {
     dxf(&[], &[(0, "LINE"), (8, "0"), (10, "0"), (20, "0"), (11, "10"), (21, "0")])
 }
-
-fn symbols(s: &Session) -> Vec<String> {
-    s.documents()[s.active_index().unwrap()].doc.symbols.iter().map(|y| y.name.clone()).collect()
-}
-
-fn warnings(r: &Value) -> Vec<String> {
-    r["warnings"].as_array().unwrap().iter().map(|w| w.as_str().unwrap().to_string()).collect()
-}

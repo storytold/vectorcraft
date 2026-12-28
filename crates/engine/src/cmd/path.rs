@@ -599,6 +599,8 @@ fn move_selected(s: &mut Session, p: &Value, guides: Option<Vec2>, bend: bool, l
     let frames: HashMap<_, _> = if drawn { drawn_transforms(&s.doc()?.doc, whole.iter().copied()).into_iter().collect() } else { HashMap::new() };
     let apply = |doc: &mut Document, live: &mut Selection| -> Result<()> {
         live.clone_from(&selection);
+        let bent_tops: BTreeSet<NodeId> = bends.iter().map(|&(id, _, _, _)| compound_or_self(doc, id)).collect();
+        let bent_on_area = super::object::on_drawing_area(doc, &bent_tops.into_iter().collect::<Vec<_>>());
         for (by, part) in &moves {
             let motion = SelectionTransform { stored: Affine::translate(*by), canvas: Affine::translate(d), frames: &frames };
             transform_selected_in_frame(doc, part, live, &plain, motion, sc, interpolate)?;
@@ -617,6 +619,7 @@ fn move_selected(s: &mut Session, p: &Value, guides: Option<Vec2>, bend: bool, l
         for &guide in &guides {
             doc.edit_ruler_guide(guide, |g| *g = g.moved(by_guides));
         }
+        super::object::ensure_stayed_on_drawing_area(doc, &bent_on_area)?;
         super::live::move_points(doc, &points, |id| point_moves.get(&id).copied().unwrap_or(d), C)
     };
     // Anchors and objects selected whole that the pixel-grid snap puts back where they were change
@@ -862,6 +865,11 @@ fn transform_selected_in_frame(
 ) -> Result<bool> {
     let xf = motion.stored;
     let ids = super::edit::outermost(doc, sel.objects.clone());
+    let da = doc.drawing_area();
+    let on_area_before: BTreeSet<NodeId> = {
+        let symbols = (!doc.symbols.is_empty()).then(|| doc.symbol_boxes());
+        ids.iter().copied().filter(|id| doc.node(*id).is_some_and(|n| !Document::node_falls_off_rect(n, da, symbols.as_ref()))).collect()
+    };
     let c = xf.as_coeffs();
     let is_translation = (c[0] - 1.0).abs() < 1e-9 && c[1].abs() < 1e-9 && c[2].abs() < 1e-9 && (c[3] - 1.0).abs() < 1e-9;
     let delta = craft_geom::Vec2::new(c[4], c[5]);
@@ -906,6 +914,16 @@ fn transform_selected_in_frame(
     if is_translation && (delta.x != 0.0 || delta.y != 0.0) {
         for &i in &sel.guides {
             doc.edit_ruler_guide(i, |g| *g = g.moved(delta));
+        }
+    }
+    if !on_area_before.is_empty() && !doc.canvas.is_infinite() {
+        let symbols = (!doc.symbols.is_empty()).then(|| doc.symbol_boxes());
+        for id in &on_area_before {
+            if let Some(n) = doc.node(*id)
+                && Document::node_falls_off_rect(n, da, symbols.as_ref())
+            {
+                return Err(crate::EngineError::Other(crate::interaction::OFF_DRAWING_AREA_ERR.into()));
+            }
         }
     }
     Ok(snapped)

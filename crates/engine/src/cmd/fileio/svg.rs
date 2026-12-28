@@ -265,13 +265,13 @@ pub(crate) fn art_page_bounds(doc: &Document, hidden: bool) -> Option<craft_geom
 }
 
 /// Takes the hidden members out of `n` and of the groups and sublayers in it. A clipping group or
-/// layer keeps a hidden clipping path, its first member, so that no other member clips in its place.
+/// layer keeps a hidden clipping path, wherever it lies, so that no other member clips in its place.
 /// The ids of those clipping paths go to `clips`: they stay hidden, as the operation leaves them out.
 fn drop_hidden_members(n: &mut Node, clips: &mut HashSet<NodeId>) {
-    let mut clip_path = n.clips();
+    let clip_path = n.clipping_path().map(|c| c.id);
     let Some(children) = n.children_mut() else { return };
     children.retain(|c| {
-        let clips_others = std::mem::take(&mut clip_path);
+        let clips_others = clip_path == Some(c.id);
         if clips_others && !c.visible {
             clips.insert(c.id);
         }
@@ -502,10 +502,11 @@ fn svg_warns_once_when_rasterize_loses_a_fills_shadow_blend() {
 
     let mut doc = Document::new(160.0, 100.0);
     doc.raster_effects_ppi = 72.0;
+    // A shadow listed before the Rasterize effect is part of its image and loses nothing.
     let mut appearance = Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0);
     let effects = appearance.items[0].effects_mut();
-    effects.push(new_effect("stylize.dropShadow", &json!({"x": 6, "y": 6, "blur": 0, "opacity": 75, "mode": "multiply"})).unwrap());
     effects.push(new_effect("rasterize", &json!({})).unwrap());
+    effects.push(new_effect("stylize.dropShadow", &json!({"x": 6, "y": 6, "blur": 0, "opacity": 75, "mode": "multiply"})).unwrap());
     for x in [20.0, 90.0] {
         let n = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(x, 20.0, x + 40.0, 60.0)), appearance.clone());
         doc.insert(Some(doc.layers[0].id), 0, n).unwrap();
@@ -534,8 +535,8 @@ fn svg_warns_only_when_it_writes_an_image_that_loses_a_blend() {
 
     let mut appearance = Appearance::default_art();
     let effects = appearance.items[0].effects_mut();
-    effects.push(new_effect("stylize.dropShadow", &json!({"x": 6, "y": 6, "blur": 0, "opacity": 75, "mode": "multiply"})).unwrap());
     effects.push(new_effect("rasterize", &json!({})).unwrap());
+    effects.push(new_effect("stylize.dropShadow", &json!({"x": 6, "y": 6, "blur": 0, "opacity": 75, "mode": "multiply"})).unwrap());
     let make = |doc: &mut Document, x| Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(x, 20.0, x + 30.0, 50.0)), appearance.clone());
     let unused = make(&mut doc, 10.0);
     doc.symbols.push(Symbol { name: "Unused".into(), art: Arc::new(unused), dynamic: false });

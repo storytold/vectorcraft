@@ -14,7 +14,7 @@ use vectorcraft_color::Paint;
 use vectorcraft_doc::source::Source;
 use vectorcraft_doc::style_libs::{self, STYLE_LIBRARIES, STYLES_EXT, builtin_style_library};
 use vectorcraft_doc::swatches::{graph_paints, node_paints};
-use vectorcraft_doc::{Appearance, AppearanceItem, Document, GraphicStyle, Node, NodeKind, PatternDef, StyleLibrary};
+use vectorcraft_doc::{Appearance, AppearanceItem, ClippingPathAt, Document, GraphicStyle, Node, NodeKind, PatternDef, StyleLibrary};
 
 use super::clipboard::resources::same_wrapped_now;
 use super::menucmds::squash;
@@ -179,7 +179,17 @@ fn tile_options(pattern: &PatternDef) -> PatternDef {
 }
 
 fn tile_art_for_comparison(art: &[Arc<Node>]) -> Vec<Arc<Node>> {
-    copy_tile_art(&mut Document::new(1.0, 1.0), art).iter().map(|node| Arc::new(vectorcraft_doc::comparable_art(node))).collect()
+    let art = clipping_paths_on_top(&copy_tile_art(&mut Document::new(1.0, 1.0), art));
+    art.iter().map(|node| Arc::new(vectorcraft_doc::comparable_art(node))).collect()
+}
+
+/// `art` with each clip's clipping path on top, for comparison: a library file keeps it first.
+fn clipping_paths_on_top(art: &[Arc<Node>]) -> Vec<Arc<Node>> {
+    let mut art = art.to_vec();
+    for root in &mut art {
+        Arc::make_mut(root).put_clipping_paths(ClippingPathAt::Top);
+    }
+    art
 }
 
 fn same_tile_art(have: &[Arc<Node>], wanted: &[Arc<Node>]) -> bool {
@@ -538,7 +548,7 @@ fn load(s: &mut Session, p: &Value) -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Brushes, check_library_tiles, check_tile_brushes, matches_plain_style, matching_pattern, styles_unread};
+    use super::{Brushes, check_library_tiles, check_tile_brushes, matches_plain_style, matching_pattern, style_libs, styles_unread};
     use craft_geom::{Point, Rect};
     use std::sync::Arc;
     use vectorcraft_color::{Color, Paint};
@@ -602,6 +612,33 @@ mod tests {
         lib.patterns[0].art.push(Arc::new(Node::new(NodeId(2), NodeKind::Text(Box::new(text)))));
         let error = refusal(check_library_tiles(&lib, "graphicStyle.loadLibrary", ""));
         assert!(error.contains("`Hatch` with artwork the library cannot keep"), "{error}");
+    }
+
+    /// A library file keeps a tile's clipping path first, and the document keeps it on top: the
+    /// pattern read back is still the document's. One that another object clips is not.
+    #[test]
+    fn a_library_pattern_matches_the_documents_with_its_clipping_path_on_top() {
+        use craft_geom::shapes;
+
+        let square = |id, size| Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, size, size)), Appearance::default_art());
+        let clip = |by: usize| {
+            let mut members = [square(1, 80.0), square(2, 40.0)];
+            members[by].set_clipping_path(true);
+            let mut clip = Node::group(NodeId(3), members.into_iter().map(Arc::new).collect());
+            clip.set_clips(true);
+            Arc::new(clip)
+        };
+        let mut d = Document::new(100.0, 100.0);
+        d.patterns.push(PatternDef::new("Clipped", vec![clip(1)]));
+        let paint = vectorcraft_doc::pattern::pattern_paint("Clipped");
+        d.graphic_styles.push(GraphicStyle::new("Clipped", Appearance::basic(paint, Paint::None, 0.0)));
+        let lib = StyleLibrary::from_document(&d, &[], "Mine".into()).unwrap();
+        let lib = style_libs::read(&style_libs::write(&lib), "Mine").unwrap();
+        assert_eq!(lib.patterns[0].art[0].clipping_path_index(), Some(0), "first in the file");
+        let brushes = Brushes::new(&d, &lib);
+        assert_eq!(matching_pattern(&d, &lib.patterns[0], &brushes).map(|p| p.name.as_str()), Some("Clipped"));
+        d.patterns[0].art = vec![clip(0)];
+        assert!(matching_pattern(&d, &lib.patterns[0], &brushes).is_none(), "the other square clips");
     }
 
     #[test]

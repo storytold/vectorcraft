@@ -692,6 +692,7 @@ impl From<NodeWire> for Node {
             extras: Extras((extras != NO_EXTRAS).then(|| Box::new(extras))),
         };
         node.drop_marks_of_other_kinds();
+        crate::mockup::drop_unusable(&mut node);
         node
     }
 }

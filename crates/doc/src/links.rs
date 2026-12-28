@@ -510,15 +510,21 @@ impl Document {
     /// including those inside symbols, patterns, opacity masks and [`Document::mounted_art`]. Used to
     /// make packages portable.
     pub fn update_links(&mut self, mut f: impl FnMut(&mut LinkInfo)) {
-        fn walk(n: &mut Arc<Node>, f: &mut dyn FnMut(&mut LinkInfo)) {
+        self.update_links_with_keys(|_, link| f(link));
+    }
+
+    /// [`Self::update_links`], which also gives `f` the key in [`Document::images`] of the content each
+    /// linked object shows.
+    pub fn update_links_with_keys(&mut self, mut f: impl FnMut(&str, &mut LinkInfo)) {
+        fn walk(n: &mut Arc<Node>, f: &mut dyn FnMut(&str, &mut LinkInfo)) {
             let n = Arc::make_mut(n);
             match &mut n.kind {
                 NodeKind::Image(image) => {
                     if let Some(link) = &mut image.link {
-                        f(link);
+                        f(&image.key, link);
                     }
                 }
-                NodeKind::PlacedDocument(placed) => f(&mut placed.link),
+                NodeKind::PlacedDocument(placed) => f(&placed.key, &mut placed.link),
                 _ => {}
             }
             if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {

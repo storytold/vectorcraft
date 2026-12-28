@@ -844,8 +844,8 @@ front and back.
 
 - The panel's **Materials** tab shows the document's graphics as thumbnails. A graphic is a document symbol, as
   the public page allows existing symbols to be used. **Add as Single Graphic** keeps the selected art as a new
-  symbol (`threeD.addGraphic`) and leaves the art as it is; art dragged from the artboard onto the thumbnails is
-  added the same way. The thumbnails and Add as Single Graphic show without a selected 3D object too.
+  symbol (`threeD.addGraphic`) and leaves the art as it is; art dragged from the artboard onto the thumbnails,
+  beside them or onto the hint of an empty list is added the same way. The thumbnails and Add as Single Graphic show without a selected 3D object too.
 - Clicking a thumbnail maps that graphic onto the front of the 3D effect of each selected object
   (`threeD.mapGraphic`), in one undo step. A graphic larger than the object starts scaled down to fit inside it.
 - **Delete Graphic**, below the thumbnails and in a thumbnail's context menu, deletes the graphic's symbol from the

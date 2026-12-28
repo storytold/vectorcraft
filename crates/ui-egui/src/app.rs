@@ -696,12 +696,13 @@ impl VectorcraftApp {
         let native_ppp = self.ui_ctx.as_ref().map_or(1.0, |ctx| ctx.pixels_per_point() / ctx.zoom_factor());
         // The canvas steps through the zoom stops of the current window's display.
         // The runtime mirrors the interface, egui's own widgets included, when the root runs right to left.
+        let canvas = self.canvas_of(None);
+        let is_large = !canvas.is_infinite() && self.session.active().is_some_and(|d| d.doc.is_large_canvas());
         let mut root = root_env(&self.session.prefs, native_ppp, self.print_ppi()).direction(self.ui_direction());
         root.values.set(theme::active_look(&self.session.prefs, self.ui_ctx.as_ref()));
-        // The current window's document sets the zoom range: an infinite canvas zooms further.
-        let canvas = self.canvas_of(None);
-        if canvas.is_infinite() {
-            root.values.set(view::zoom_scheme(self.print_ppi(), native_ppp, canvas));
+        // The current window's document sets the zoom range: an infinite or Large Canvas zooms further.
+        if canvas.is_infinite() || is_large {
+            root.values.set(view::zoom_scheme(self.print_ppi(), native_ppp, canvas, is_large));
         }
         FrameInput::new(root).commands(menus::model::command_input(self)).host(self.host.clone())
     }
@@ -1305,6 +1306,11 @@ pub(crate) fn interface_direction(choice: &str, lang: i18n::Lang) -> craft::i18n
 /// Motion follows the system's reduced motion setting. With Contrast: System the look of an icon button that is on is
 /// Standard's here: [`VectorcraftApp::frame_input`], which has the window's context, sets the one the system asks for.
 pub(crate) fn root_env(prefs: &vectorcraft_engine::Prefs, native_ppp: f32, print: Option<f64>) -> RootEnv {
+    root_env_for(prefs, native_ppp, print, false)
+}
+
+/// [`root_env`] with the active document's Large Canvas mode (`large`).
+pub(crate) fn root_env_for(prefs: &vectorcraft_engine::Prefs, native_ppp: f32, print: Option<f64>, large: bool) -> RootEnv {
     let (theme, mode, accent) = theme::root_theme(prefs);
     let scaling = applied_ui_scaling(prefs.ui_scaling);
     let contrast = theme::contrast_choice(prefs);
@@ -1326,7 +1332,9 @@ pub(crate) fn root_env(prefs: &vectorcraft_engine::Prefs, native_ppp: f32, print
     // A brush tip too large for a cursor image, or partly under a panel, keeps its center mark in the ring's own frame.
     root.values.set(BrushTipMarks::WithRing);
     root.sizes = theme::app_sizes_for(prefs.compact_tabs);
-    root.values.set(view::zoom_scheme(print, native_ppp, vectorcraft_engine::doc::CanvasKind::Standard));
+    let brightness = theme::Brightness::parse(&prefs.ui_brightness).unwrap_or_default();
+    root.set_added_icons(&crate::plugin_icons::installed(brightness));
+    root.values.set(view::zoom_scheme(print, native_ppp, vectorcraft_engine::doc::CanvasKind::Standard, large));
     root.values.set(if prefs.scrub_numeric_fields { ScrubDrags::LabelOnly } else { ScrubDrags::Off });
     // Number fields as production drew them: the value and its unit one run at the start ("720 pt"), percentages
     // whole and lengths to a thousandth of a point (357.114 pt).
