@@ -1,10 +1,14 @@
+use std::collections::HashSet;
+
 use vectorcraft_tools::SwatchPlace;
 
 use super::super::gradient::{new_art_paint_on, new_stroke_bounds};
+use super::super::pathops::Style;
 use super::{
-    Arc, Beside, BuilderMap, EngineError, FillRule, Node, NodeId, Paint, PathData, Point, Rect, Result, Session, Touched, Value, as_one_key, b, bad,
-    check_numbers, f64_or, fill_param, finite, gap_param, ids_json, is_blend_key, json, marquee_param, named_ids, number_or, outermost, paint_param,
-    po, point_param, points_param, remnant, replace_leaves, replace_with_pieces, root_ids, sb_gaps_too_many, shape_node, switch_or,
+    Arc, Beside, BuilderMap, Document, EngineError, FillRule, Node, NodeId, Paint, PathData, Point, Rect, Result, Session, SubPath, Touched, Value,
+    as_one_key, b, bad, check_numbers, f64_or, fill_param, finite, gap_param, ids_json, is_blend_key, json, marquee_param, named_ids, number_or,
+    outermost, paint_param, po, point_param, points_param, remnant, replace_leaves, replace_with_pieces, root_ids, sb_gaps_too_many, shape_node,
+    switch_or,
 };
 
 /// Give `n` the fill (`fill`) or stroke `paint`, fitted to the box it paints when it is a current
@@ -17,6 +21,223 @@ fn give_paint(n: &mut Node, fill: bool, paint: &Paint, shaped: bool) {
         paint.clone()
     };
     n.appearance.set_paint_at(None, fill, paint);
+}
+
+/// The merged shape `union` with the look of `src`, one of the objects it is made from. From a clip
+/// group that is one input ([`b::is_clip_input`]), the shape is a copy of the group clipped to
+/// `union` when `covered` (the group covers all of it) and not `painted` (the caller gives it a
+/// paint). Otherwise it takes the look of the front-most filled path the group shows at the first
+/// point of `at` that has one, else of its front-most filled path. A group without one gives an
+/// unpainted path with `painted`, else an error: a copy of it would show more of its images or type.
+fn merged_shape(d: &mut Document, src: &Node, union: PathData, covered: bool, painted: bool, at: impl Iterator<Item = Point>) -> Result<Node> {
+    if !b::is_clip_input(d, src) {
+        return Ok(shape_node(d, union, Some(src)));
+    }
+    if covered && !painted {
+        return Ok(remnant(d, src, union, Some(FillRule::NonZero)));
+    }
+    let mut shown = vec![];
+    b::shown_paths(src, &mut shown);
+    shown.retain(|s| s.leaf.opacity * s.group_opacity > 0.0 && s.leaf.appearance.has_drawn_fill());
+    let over = |q: Point| shown.iter().rev().find(|s| b::path_contains(&s.path, s.rule, q));
+    let look = match at.into_iter().find_map(over).or(shown.last()) {
+        Some(look) => Style { opacity: look.leaf.opacity * look.group_opacity, ..Style::of(look.leaf) },
+        None if painted => Style {
+            appearance: vectorcraft_doc::Appearance::basic(Paint::None, Paint::None, 0.0),
+            opacity: 1.0,
+            blend: vectorcraft_color::BlendMode::Normal,
+        },
+        None => return Err(EngineError::Other(CLIP_WITHOUT_LOOK.into())),
+    };
+    let mut n = shape_node(d, union, None);
+    look.within(src).apply(&mut n);
+    Ok(n)
+}
+
+/// Why a merge that goes past clipped images or type, and gives no fill, is refused.
+const CLIP_WITHOUT_LOOK: &str = "Shape Builder: clipped images and type have no fill for the merged shape; pick a color from the swatches";
+
+/// Split the stroke run under a click and keep the roots selected.
+fn split_stroke(
+    d: &mut Document,
+    roots: &[NodeId],
+    (leaves, outlines): (&[Node], &[PathData]),
+    map: &BuilderMap,
+    click: Option<(Point, f64)>,
+    open_filled_as_closed: bool,
+    (fill, shaped): (Option<&Paint>, bool),
+) -> Result<Option<(Vec<NodeId>, NodeId, Touched)>> {
+    let Some((q, tol)) = click else { return Ok(None) };
+    let Some((i, run)) = map.stroke_at(outlines, q, tol) else { return Ok(None) };
+    let (Some(leaf), Some(drawn)) = (leaves.get(i), outlines.get(i)) else { return Ok(None) };
+    let snap = b::outline_snap(drawn);
+    let Some(rest) = po::cut_out(drawn, &run, open_filled_as_closed && b::fill_closes(d, leaf), snap).filter(|r| r.length() > snap) else {
+        return Ok(None);
+    };
+    // Keep gradients fitted to the original path. A blend key stays one object.
+    if let Some(n) = d.node_mut(leaf.id) {
+        n.pin_gradients();
+    }
+    let pieces: Vec<PathData> = [rest, PathData::single(run)].into_iter().filter(|pd| !pd.is_empty()).collect();
+    let mut replaced = Beside::replacing(d, &[leaf.id]);
+    let paint = d.node(leaf.id).map(|n| n.appearance.stroke_paint());
+    let own_paint = fill.is_some() && fill != paint.as_ref();
+    let (new_ids, split) = if own_paint && is_blend_key(d, leaf.id) {
+        let mut nodes: Vec<Node> = pieces.into_iter().map(|pd| remnant(d, leaf, pd, None)).collect();
+        if let Some(rest) = nodes.first_mut() {
+            rest.id = leaf.id;
+        }
+        if let (Some(f), Some(run)) = (fill, nodes.last_mut()) {
+            give_paint(run, false, f, shaped);
+        }
+        let nodes = as_one_key(d, leaf.id, nodes);
+        let ids: Vec<NodeId> = nodes.iter().map(|n| n.id).collect();
+        let split = nodes.last().map(|n| n.children().and_then(|c| c.last()).map_or(n.id, |c| c.id));
+        replaced.put(d, leaf.id, nodes)?;
+        (ids, split)
+    } else {
+        let ids = replace_with_pieces(d, &mut replaced, leaf.id, pieces)?;
+        let split = ids.last().copied();
+        (ids, split)
+    };
+    replaced.finish(d)?;
+    let split = split.ok_or(EngineError::NoNode(leaf.id))?;
+    // Pick Color From Color Swatches (or `fill`): the stroke takes that paint.
+    if let Some(f) = fill
+        && let Some(n) = d.node_mut(split)
+    {
+        give_paint(n, false, f, shaped);
+    }
+    // The roots stay selected, with the two paths in place of the path when it was one.
+    let ids: Vec<NodeId> = roots.iter().flat_map(|r| if *r == leaf.id { new_ids.clone() } else { vec![*r] }).collect();
+    let mut touched = Touched::default();
+    touched.add(map.hit(q, Some(tol)));
+    Ok(Some((ids, split, touched)))
+}
+
+/// The style source's place, or the front-most contributor whose masks show the whole union.
+fn merge_place(d: &Document, leaves: &[Node], picked: &[&po::Region], style: usize, union: &PathData) -> Result<usize> {
+    let sources: HashSet<usize> = picked.iter().flat_map(|r| r.sources.iter().copied()).collect();
+    let order: Vec<usize> = std::iter::once(style).chain((0..leaves.len()).rev().filter(|i| *i != style && sources.contains(i))).collect();
+    let places: Vec<&Node> = order.iter().map(|&i| &leaves[i]).collect();
+    b::first_showing(d, &places, union)
+        .map(|i| order[i])
+        .ok_or_else(|| EngineError::Other("Shape Builder: no clipping path here shows the whole merged shape".into()))
+}
+
+/// Put the merged shape with its source's look into the chosen replacement list.
+fn build_merged(
+    d: &mut Document,
+    leaves: &[Node],
+    picked: &[&po::Region],
+    style: Option<usize>,
+    union: &PathData,
+    ([first, last], fill, shaped): ([Option<Point>; 2], Option<&Paint>, bool),
+    outs: &mut [Option<Vec<Node>>],
+) -> Result<(Option<usize>, Option<NodeId>)> {
+    let Some(style) = style else { return Ok((None, None)) };
+    let place = merge_place(d, leaves, picked, style, union)?;
+    let inside = picked.iter().all(|r| r.sources.contains(&style));
+    let at = [first, last, po::interior_point(union)];
+    let mut merged = merged_shape(d, &leaves[style], union.clone(), inside, fill.is_some(), at.into_iter().flatten())?;
+    if let Some(f) = fill {
+        give_paint(&mut merged, true, f, shaped);
+    }
+    let id = merged.id;
+    outs[place].get_or_insert_with(|| vec![leaves[place].clone()]).push(merged);
+    Ok((Some(place), Some(id)))
+}
+
+/// Remove touched regions and edges from the outline of a closed, stroked path that a mask cuts.
+fn clipped_stroke_rest(d: &Document, leaf: &Node, i: usize, map: &BuilderMap, input: &b::MergeInput, touched: &Touched) -> Option<PathData> {
+    if !leaf.appearance.has_drawn_stroke() || leaf.opacity <= 0.0 {
+        return None;
+    }
+    let (outline, rule) = b::node_outline(leaf)?;
+    // The merge input keeps the original outline when its masks leave it whole.
+    if input.outline.as_ref()? == &outline || outline.subpaths.iter().any(|sp| !sp.closed) {
+        return None;
+    }
+    let picked = PathData::new(
+        touched
+            .regions
+            .iter()
+            .filter_map(|&k| map.regions.get(k))
+            .filter(|(r, ..)| r.sources.contains(&i))
+            .flat_map(|(r, ..)| r.path.subpaths.iter().cloned())
+            .collect(),
+    );
+    let snap = b::outline_snap(&map.shapes[i].path);
+    let edges = touched.edges.iter().filter_map(|&k| map.edges.get(k)).filter_map(|(e, _)| e.path.subpaths.first());
+    let runs: Vec<SubPath> = edges.flat_map(|e| runs_along(e, &outline, snap)).collect();
+    let mut rest = if picked.is_empty() {
+        outline
+    } else {
+        po::try_boolean(&outline, rule, &picked, FillRule::NonZero, po::BoolOp::Difference, po::DEFAULT_PRECISION).ok()?
+    };
+    for run in &runs {
+        if let Some(path) = po::cut_out(&rest, run, input.fill_closes, snap) {
+            rest = path;
+        }
+    }
+    b::retain_shown_contours(d, leaf.id, rest)
+}
+
+/// The runs of `edge` that lie along `outline`, within `tol`: an edge of a path that a mask cuts can
+/// go on along the mask.
+fn runs_along(edge: &SubPath, outline: &PathData, tol: f64) -> Vec<SubPath> {
+    let along = |sp: &SubPath, k: usize| {
+        let p = kurbo::ParamCurve::eval(&sp.segment(k), 0.5);
+        outline.nearest(p).is_some_and(|(.., d)| d <= tol)
+    };
+    let on: Vec<bool> = (0..edge.segment_count()).map(|k| along(edge, k)).collect();
+    let before = |k: usize| if k > 0 { on.get(k - 1) } else { on.last().filter(|_| edge.closed) };
+    let cuts = on.iter().enumerate().filter(|(k, now)| before(*k).is_some_and(|b| b != *now)).map(|(k, _)| k).collect();
+    edge.cut_at(&cuts).into_iter().filter(|run| run.segment_count() > 0 && along(run, 0)).collect()
+}
+
+/// What replaces each input after its touched regions and line pieces are removed.
+/// A closed stroked path cut by a mask uses its own outline for the remainder.
+fn merge_rests(
+    d: &mut Document,
+    leaves: &[Node],
+    map: &BuilderMap,
+    inputs: &[b::MergeInput],
+    rests: &[Option<b::Rest>],
+    touched: &Touched,
+) -> Vec<Option<Vec<Node>>> {
+    // What goes in place of each object the map was made from (none: it stays as it is).
+    let mut outs: Vec<Option<Vec<Node>>> = vec![];
+    for (i, leaf) in leaves.iter().take(map.shapes.len()).enumerate() {
+        let mut out = None;
+        let pieces: Vec<usize> = map.lines.iter().enumerate().filter(|(_, (l, _))| l.key == i as u64).map(|(k, _)| k).collect();
+        let rest = rests.get(i).and_then(Option::as_ref);
+        let keep: Vec<usize> = pieces.iter().copied().filter(|k| !touched.lines.contains(k) && !map.line_between(*k, &touched.regions)).collect();
+        if rest.is_some() || keep.len() != pieces.len() {
+            let mut kept = Vec::new();
+            if let Some(rest) = rest {
+                let path = inputs.get(i).and_then(|input| clipped_stroke_rest(d, leaf, i, map, input, touched)).unwrap_or_else(|| rest.path.clone());
+                if !path.is_empty() {
+                    kept.push(remnant(d, leaf, path, rest.united.then_some(FillRule::NonZero)));
+                }
+                if !rest.fallback_open.is_empty() {
+                    kept.push(remnant(d, leaf, rest.fallback_open.clone(), None));
+                }
+            } else if let Some(input) = inputs.get(i).filter(|_| !pieces.is_empty()) {
+                // The regions are unchanged, but some open pieces were removed.
+                let outline = input.outline.as_ref().unwrap_or(&map.shapes[i].path);
+                let retained: Vec<_> =
+                    outline.subpaths.iter().filter(|sp| sp.closed || input.fill_closes && po::encloses_area(sp)).cloned().collect();
+                if !retained.is_empty() {
+                    kept.push(remnant(d, leaf, PathData::new(retained), None));
+                }
+            }
+            kept.extend(keep.into_iter().filter_map(|k| map.lines.get(k)).map(|(line, _)| remnant(d, leaf, line.path.clone(), None)));
+            out = Some(kept);
+        }
+        outs.push(out);
+    }
+    outs
 }
 
 pub(super) fn sb_merge(s: &mut Session, p: &Value) -> Result<Value> {
@@ -62,12 +283,13 @@ pub(super) fn sb_merge(s: &mut Session, p: &Value) -> Result<Value> {
     let label = if erase { "Shape Builder Delete" } else { "Shape Builder" };
     let (ids, merged, touched, split, winding_limited) = s.edit(label, |d, sel| {
         let (shapes, leaves) = b::shape_builder_shapes(d, &roots, open_filled_as_closed);
+        let clip_inputs = b::clip_inputs(d, &leaves);
         let built;
         let map = match &shared {
             // The tool's map has the outline edges, which erasing and splitting need.
-            Some((m, _)) if m.shapes == shapes => m.as_ref(),
+            Some((m, _)) if m.shapes == shapes && m.clip_inputs == clip_inputs => m.as_ref(),
             _ => {
-                built = BuilderMap::checked(shapes, erase || split_tol.is_some(), gap);
+                built = BuilderMap::checked(shapes, erase || split_tol.is_some(), gap).without_clip_edges(clip_inputs);
                 &built
             }
         };
@@ -81,62 +303,18 @@ pub(super) fn sb_merge(s: &mut Session, p: &Value) -> Result<Value> {
         if map.gaps_limited() {
             return Err(sb_gaps_too_many());
         }
-        if let Some(tol) = split_tol
-            && let Some(&q) = pts.first()
-            && let Some((i, run)) = map.stroke_at(&outlines, q, tol)
-            && let (Some(leaf), Some(drawn)) = (leaves.get(i), outlines.get(i))
-            && let Some(rest) = po::cut_out(drawn, &run, open_filled_as_closed && b::fill_closes(d, leaf), b::outline_snap(drawn))
-            && rest.length() > b::outline_snap(drawn)
+        let click = pts.first().copied().zip(split_tol);
+        if let Some((ids, split, touched)) =
+            split_stroke(d, &roots, (&leaves, &outlines), map, click, open_filled_as_closed, (fill.as_ref(), shaped))?
         {
-            // The path keeps the rest of it, and a copy of it with the run under the click goes
-            // directly above it; the other objects stay as they are. Gradients fitted to the
-            // path's bounds keep that fit on both. A key of a blend stays one object: a path
-            // with both, or a group of them when the run takes paint of its own.
-            if let Some(n) = d.node_mut(leaf.id) {
-                n.pin_gradients();
-            }
-            let pieces: Vec<PathData> = [rest, PathData::single(run)].into_iter().filter(|pd| !pd.is_empty()).collect();
-            let mut replaced = Beside::replacing(d, &[leaf.id]);
-            let paint = d.node(leaf.id).map(|n| n.appearance.stroke_paint());
-            let own_paint = fill.is_some() && fill != paint;
-            let (new_ids, split) = if own_paint && is_blend_key(d, leaf.id) {
-                let mut nodes: Vec<Node> = pieces.into_iter().map(|pd| remnant(d, leaf, pd, None)).collect();
-                if let Some(rest) = nodes.first_mut() {
-                    rest.id = leaf.id;
-                }
-                if let (Some(f), Some(run)) = (&fill, nodes.last_mut()) {
-                    give_paint(run, false, f, shaped);
-                }
-                let nodes = as_one_key(d, leaf.id, nodes);
-                let ids: Vec<NodeId> = nodes.iter().map(|n| n.id).collect();
-                let split = nodes.last().map(|n| n.children().and_then(|c| c.last()).map_or(n.id, |c| c.id));
-                replaced.put(d, leaf.id, nodes)?;
-                (ids, split)
-            } else {
-                let ids = replace_with_pieces(d, &mut replaced, leaf.id, pieces)?;
-                let split = ids.last().copied();
-                (ids, split)
-            };
-            replaced.finish(d)?;
-            let split = split.ok_or(EngineError::NoNode(leaf.id))?;
-            // Pick Color From Color Swatches (or `fill`): the stroke takes that paint.
-            if let Some(f) = &fill
-                && let Some(n) = d.node_mut(split)
-            {
-                give_paint(n, false, f, shaped);
-            }
-            // The roots stay selected, with the two paths in place of the path when it was one.
-            let ids: Vec<NodeId> = roots.iter().flat_map(|r| if *r == leaf.id { new_ids.clone() } else { vec![*r] }).collect();
             sel.set(ids.iter().copied());
-            let mut touched = Touched::default();
-            touched.add(map.hit(q, Some(tol)));
             return Ok((ids, None, touched, Some(split), false));
         }
         let touched = map.merge_touched(&pts, marquee, piece_tol);
         if touched.is_empty() {
             return Err(EngineError::Other("Shape Builder: no region under the pointer".into()));
         }
-        let inputs = b::merge_inputs(d, &leaves.iter().collect::<Vec<_>>(), open_filled_as_closed);
+        let inputs = b::merge_inputs(d, &leaves.iter().collect::<Vec<_>>(), &map.shapes, open_filled_as_closed);
         // The tool computed this merge on another thread when it would come out the same.
         let ready = prepared.as_ref().filter(|m| {
             shared.as_ref().is_some_and(|(s, _)| Arc::ptr_eq(s, &m.map) && std::ptr::eq(s.as_ref(), map))
@@ -167,56 +345,19 @@ pub(super) fn sb_merge(s: &mut Session, p: &Value) -> Result<Value> {
         let covered =
             if swatches { picked.iter().find_map(|r| r.top()) } else { first.as_ref().and_then(top_at).or_else(|| last.as_ref().and_then(top_at)) };
         let style_src = covered.or(map.shapes.len().checked_sub(1));
-        // What goes in place of each object the map was made from (none: it stays as it is).
-        let mut outs: Vec<Option<Vec<Node>>> = vec![];
-        let mut merged_id = None;
-        for (i, leaf) in leaves.iter().take(map.shapes.len()).enumerate() {
-            let mut out = None;
-            let pieces: Vec<usize> = map.lines.iter().enumerate().filter(|(_, (l, _))| l.key == i as u64).map(|(k, _)| k).collect();
-            let rest = geometry.rests.get(i).and_then(Option::as_ref);
-            let keep: Vec<usize> = pieces.iter().copied().filter(|k| !touched.lines.contains(k) && !map.line_between(*k, &touched.regions)).collect();
-            if rest.is_some() || keep.len() != pieces.len() {
-                let mut kept = Vec::new();
-                if let Some(rest) = rest {
-                    if !rest.path.is_empty() {
-                        kept.push(remnant(d, leaf, rest.path.clone(), rest.united.then_some(FillRule::NonZero)));
-                    }
-                    if !rest.fallback_open.is_empty() {
-                        kept.push(remnant(d, leaf, rest.fallback_open.clone(), None));
-                    }
-                } else if !pieces.is_empty() {
-                    // The regions are unchanged, but some open pieces were removed.
-                    if let Some(input) = inputs.get(i) {
-                        let outline = input.outline.as_ref().unwrap_or(&map.shapes[i].path);
-                        let retained: Vec<_> =
-                            outline.subpaths.iter().filter(|sp| sp.closed || input.fill_closes && po::encloses_area(sp)).cloned().collect();
-                        if !retained.is_empty() {
-                            kept.push(remnant(d, leaf, PathData::new(retained), None));
-                        }
-                    }
-                }
-                for k in keep {
-                    if let Some((line, _)) = map.lines.get(k) {
-                        kept.push(remnant(d, leaf, line.path.clone(), None));
-                    }
-                }
-                out = Some(kept);
-            }
-            // The merged shape goes in place of the object it takes its look from, so it stays in
-            // that object's group (a clip group too).
-            if !erase && !union.is_empty() && Some(i) == style_src {
-                let mut m = shape_node(d, union.clone(), Some(leaf));
-                if let Some(f) = &fill {
-                    give_paint(&mut m, true, f, shaped);
-                }
-                merged_id = Some(m.id);
-                out.get_or_insert_with(|| vec![leaf.clone()]).push(m);
-            }
-            outs.push(out);
-        }
+        let mut outs = merge_rests(d, &leaves, map, &inputs, &geometry.rests, &touched);
+        let (placement, merged_id) = build_merged(
+            d,
+            &leaves,
+            &picked,
+            style_src.filter(|_| !erase && !union.is_empty()),
+            union,
+            ([first, last], fill.as_ref(), shaped),
+            &mut outs,
+        )?;
         let new_ids = replace_leaves(d, &roots, &leaves, outs)?;
         // A key of a blend that stays whole takes the merged shape in as part of it.
-        let merged_id = merged_id.map(|m| match style_src.and_then(|i| leaves.get(i)) {
+        let merged_id = merged_id.map(|m| match placement.and_then(|i| leaves.get(i)) {
             Some(leaf) if d.node(m).is_none() => leaf.id,
             _ => m,
         });
@@ -310,7 +451,7 @@ pub(super) fn sb_regions(s: &mut Session, p: &Value) -> Result<Value> {
     let roots = root_ids(s, p)?;
     let d = &s.doc()?.doc;
     let (shapes, leaves) = b::shape_builder_shapes(d, &roots, open_filled_as_closed);
-    let map = BuilderMap::checked(shapes, true, gap_param(p));
+    let map = BuilderMap::checked(shapes, true, gap_param(p)).without_clip_edges(b::clip_inputs(d, &leaves));
     if map.gaps_limited() {
         return Err(sb_gaps_too_many());
     }

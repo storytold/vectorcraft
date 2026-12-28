@@ -2171,13 +2171,36 @@ impl Session {
         r
     }
 
-    /// A key for the active tool. While the tool computes an edit on another thread, the key is held
-    /// and made once the edit is applied, after the input held before it.
+    /// Drops the edit the active tool, or the tool Cmd lent the selection tool's drag away from,
+    /// computes on another thread, with the input held for it. False when there is none, and while
+    /// a press held for the edit is not released: Escape cancels that gesture once it is made.
+    fn cancel_pending_edit(&mut self) -> bool {
+        let button = |input: &HeldInput| match input {
+            HeldInput::Pointer(ev) if matches!(ev.kind, PointerKind::Down | PointerKind::Up) => Some(ev.kind),
+            _ => None,
+        };
+        if self.held_input.iter().rev().find_map(|(_, input, _)| button(input)) == Some(PointerKind::Down) {
+            return false;
+        }
+        let canceled = self.tool.cancel_edit() || self.lender.as_mut().is_some_and(|t| t.cancel_edit());
+        if canceled {
+            self.held_input.clear();
+            self.edit_started_by = None;
+        }
+        canceled
+    }
+
+    /// A key for the active tool. While the tool computes an edit on another thread, Escape cancels
+    /// the edit and the input held for it ([`Self::cancel_pending_edit`]), and any other key is held and made once the edit is
+    /// applied, after the input held before it.
     pub fn tool_key(&mut self, key: ToolKey, mods: Mods, view: ViewInfo) -> Result<Vec<UiRequest>> {
         if self.script_running() {
             return Err(EngineError::Busy);
         }
         self.script_text_left = None;
+        if key == ToolKey::Escape && self.cancel_pending_edit() {
+            return Ok(vec![]);
+        }
         let n = self.next_input();
         if self.tool_editing() {
             self.held_input.push_back((n, HeldInput::Key(key, mods), view));

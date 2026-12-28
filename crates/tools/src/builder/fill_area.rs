@@ -6,7 +6,7 @@ use craft_geom::kurbo::{CubicBez, ParamCurveDeriv, ParamCurveNearest};
 use craft_geom::path::segment_bounds;
 use craft_geom::{ParamCurve, PathSeg};
 
-use super::lookup::path_contains;
+use super::lookup::{area_shapes, path_contains};
 use super::*;
 
 /// The area [`AreaFinder::find`] finds under a point.
@@ -200,13 +200,13 @@ fn within(inner: &Rect, outer: &Rect) -> bool {
 /// The clipping masks [`unmasked`] has read, by the object each clips, so the mask of a clip is
 /// looked for among its members once, however many paths it clips. None for an object that does not
 /// clip.
-type Masks = std::collections::HashMap<NodeId, Option<Mask>>;
+pub(super) type Masks = std::collections::HashMap<NodeId, Option<Mask>>;
 
 /// A clipping mask's id and outline: None for a mask that clips to nothing, which hides all it clips.
-type Mask = (NodeId, Option<(PathData, FillRule)>);
+pub(super) type Mask = (NodeId, Option<(PathData, FillRule)>);
 
 /// The clipping mask of `clip`.
-fn mask_of(clip: &Node) -> Option<Mask> {
+pub(super) fn mask_of(clip: &Node) -> Option<Mask> {
     #[cfg(test)]
     MASK_LOOKUPS.with(|n| n.set(n.get() + 1));
     let mask = clip.clipping_path()?;
@@ -287,7 +287,7 @@ fn mask_coincidence(p: Point) -> f64 {
 /// holds `p`. A piece on the outline ([`ON_MASK`]) shows when the filled area lies on one side of
 /// it (at most [`MASK_SIDE`] away), so every side of a square clipped by the same square shows.
 /// An outline with no filled area beside it (two copies under even-odd) stays hidden.
-fn shows_through(mask: &PathData, rule: FillRule, p: Point, dir: craft_geom::Vec2) -> bool {
+pub(super) fn shows_through(mask: &PathData, rule: FillRule, p: Point, dir: craft_geom::Vec2) -> bool {
     let Some((subpath, segment, _, edge, _)) = mask.nearest(p).filter(|(.., d)| *d <= ON_MASK) else {
         return path_contains(mask, rule, p);
     };
@@ -331,13 +331,25 @@ fn shows_through(mask: &PathData, rule: FillRule, p: Point, dir: craft_geom::Vec
 /// left out of the shape and goes whole to `unresolved`, since the part of it that shows is not
 /// known. None when nothing of the rest is inside.
 pub(super) fn clip_to(shape: po::Shape, filled: bool, mask: &PathData, rule: FillRule, unresolved: &mut Vec<PathData>) -> Option<po::Shape> {
-    let (b, mb) = (shape.path.bounds()?, mask.bounds()?);
+    clip_to_with(shape, filled, mask, rule, unresolved, |path, own| Ok(po::boolean(path, own, mask, rule, po::BoolOp::Intersect))).ok().flatten()
+}
+
+/// Cut to the mask using the caller's closed-contour intersection.
+pub(super) fn clip_to_with(
+    shape: po::Shape,
+    filled: bool,
+    mask: &PathData,
+    rule: FillRule,
+    unresolved: &mut Vec<PathData>,
+    intersect: impl FnOnce(&PathData, FillRule) -> Result<PathData, po::PathOpsError>,
+) -> Result<Option<po::Shape>, po::PathOpsError> {
+    let Some((b, mb)) = shape.path.bounds().zip(mask.bounds()) else { return Ok(None) };
     if !meet(&b, &mb) {
-        return None;
+        return Ok(None);
     }
     let (closed, lines): (Vec<SubPath>, Vec<SubPath>) = shape.path.subpaths.into_iter().partition(|sp| filled && sp.closed);
     let had_closed = !closed.is_empty();
-    let mut subs = if had_closed { po::boolean(&PathData::new(closed), shape.rule, mask, rule, po::BoolOp::Intersect).subpaths } else { vec![] };
+    let mut subs = if had_closed { intersect(&PathData::new(closed), shape.rule)?.subpaths } else { vec![] };
     for sp in lines {
         // A subpath whose crossings with the mask are past what can be found is left out of the
         // shape, so no part of it the mask hides bounds an area, and an area it can cut is not
@@ -349,10 +361,10 @@ pub(super) fn clip_to(shape: po::Shape, filled: bool, mask: &PathData, rule: Fil
         subs.extend(cut.into_iter().filter(|piece| middle(piece).is_some_and(|(p, dir)| shows_through(mask, rule, p, dir))));
     }
     if subs.is_empty() {
-        return None;
+        return Ok(None);
     }
     let rule = if had_closed { FillRule::NonZero } else { shape.rule };
-    Some(po::Shape::new(PathData::new(subs), rule, shape.key))
+    Ok(Some(po::Shape::new(PathData::new(subs), rule, shape.key)))
 }
 
 /// `shape`, the outline of a path in the clipping mask `mask` (filled with `rule`), without the
@@ -383,7 +395,7 @@ fn in_own_mask(shape: po::Shape, mask: &PathData, rule: FillRule) -> Option<po::
 
 /// `sp` cut where it crosses `mask`. None when its crossings are past what
 /// [`po::addons::pathtools::crossings_on`] finds.
-fn split(sp: &SubPath, mask: &PathData) -> Option<Vec<SubPath>> {
+pub(super) fn split(sp: &SubPath, mask: &PathData) -> Option<Vec<SubPath>> {
     let one = PathData::new(vec![sp.clone()]);
     let crossed = po::addons::pathtools::crossings_on(&one, &[mask])?;
     let places: Vec<(usize, f64)> = crossed.into_iter().map(|(_, s, t)| (s, t)).collect();
@@ -393,7 +405,7 @@ fn split(sp: &SubPath, mask: &PathData) -> Option<Vec<SubPath>> {
 
 /// The point at the middle of `piece`'s middle segment and the direction the piece runs there. None
 /// for a piece without segments.
-fn middle(piece: &SubPath) -> Option<(Point, craft_geom::Vec2)> {
+pub(super) fn middle(piece: &SubPath) -> Option<(Point, craft_geom::Vec2)> {
     let n = piece.segment_count();
     if n == 0 {
         return None;
@@ -484,7 +496,7 @@ impl AreaFinder {
     /// front-most path along it, so it stays inside the isolated object.
     pub fn new(doc: &Document, roots: &[NodeId], scope: Option<NodeId>, gap: f64, open_filled_as_closed: bool) -> Self {
         let roots = sorted_roots(doc, roots);
-        let (shapes, leaves) = shape_builder_shapes(doc, &roots, open_filled_as_closed);
+        let (shapes, leaves) = area_shapes(doc, &roots, open_filled_as_closed);
         let editable = doc.editable();
         let mut masks = Masks::new();
         let mut unresolved = vec![];
