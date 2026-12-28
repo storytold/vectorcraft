@@ -1,0 +1,157 @@
+//! The art of a brush on an overprinting stroke in Separations Preview and Overprint Preview: each paint of
+//! it overprints by itself, as on the printed plates.
+
+use craft_geom::{Affine, Point, Rect, shapes};
+use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Colorization, PatternBrush, Scatter};
+use vectorcraft_color::{BlendMode, Color, Paint, Swatch};
+use vectorcraft_doc::{Appearance, ColorMode, Document, Node, NodeId, StrokeLayer};
+
+use crate::{Arc, RenderOptions, Renderer, proof};
+
+const PAGE: Rect = Rect::new(0.0, 0.0, 100.0, 100.0);
+
+fn filled(id: u64, r: Rect, fill: Paint) -> Node {
+    Node::path(NodeId(id), shapes::rectangle(r), Appearance::basic(fill, Paint::None, 0.0))
+}
+
+fn cmyk(c: f32, m: f32, y: f32, k: f32) -> Paint {
+    Paint::solid(Color::cmyk(c, m, y, k))
+}
+
+fn spot(name: &str, color: Color, tint: f32) -> Paint {
+    Paint::Solid { color, swatch: Some(name.into()), tint }
+}
+
+fn white_ink() -> Paint {
+    spot("White Ink", Color::cmyk(0.0, 0.0, 0.0, 0.0), 1.0)
+}
+
+fn art(art: Node) -> BrushKind {
+    BrushKind::Art(ArtBrush { art, colorization: Colorization::None, ..Default::default() })
+}
+
+/// The kinds of brush that draw art of their own.
+const KINDS: [fn(Node) -> BrushKind; 3] = [
+    art,
+    |art| BrushKind::Scatter(Scatter { art, spacing: (150.0, 150.0), ..Default::default() }),
+    |side| BrushKind::Pattern(PatternBrush { side, colorization: Colorization::None, ..Default::default() }),
+];
+
+/// A page with 100% magenta on its left half and the spot color "Red Ink" on its right half, below an
+/// overprinting stroke. Its brush covers the page with 50% black, and that with `top` but for 20 at each side.
+fn under_brush(kind: fn(Node) -> BrushKind, top: Paint) -> Document {
+    let mut d = Document::new(100.0, 100.0);
+    d.color_mode = ColorMode::Cmyk;
+    let red = Color::cmyk(0.0, 1.0, 1.0, 0.0);
+    for (name, color) in [("Red Ink", red), ("White Ink", Color::cmyk(0.0, 0.0, 0.0, 0.0))] {
+        d.swatches.push(Swatch { name: name.into(), paint: Paint::solid(color), global: true, spot: true });
+    }
+    let mut line = Node::path(
+        NodeId(903),
+        shapes::line(Point::new(0.0, 50.0), Point::new(100.0, 50.0)),
+        Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0),
+    );
+    let stroke = line.appearance.stroke_mut().unwrap();
+    (stroke.brush, stroke.overprint) = (Some("Bar".into()), true);
+    let halves = [(Rect::new(0.0, 0.0, 50.0, 100.0), cmyk(0.0, 1.0, 0.0, 0.0)), (Rect::new(50.0, 0.0, 100.0, 100.0), spot("Red Ink", red, 1.0))];
+    let layer = d.layers[0].id;
+    for mut n in halves.map(|(r, fill)| filled(0, r, fill)).into_iter().chain([line]) {
+        n.id = d.alloc_id();
+        d.insert(Some(layer), usize::MAX, n).unwrap();
+    }
+    let members = [filled(901, PAGE, cmyk(0.0, 0.0, 0.0, 0.5)), filled(902, Rect::new(20.0, 0.0, 80.0, 100.0), top)];
+    let bar = Node::group(NodeId(904), members.map(Arc::new).to_vec());
+    vectorcraft_brush::store(&mut d, &[Brush { name: "Bar".into(), kind: kind(bar) }]);
+    d
+}
+
+/// The brushed stroke of [`under_brush`].
+fn stroke(d: &mut Document) -> &mut StrokeLayer {
+    let line = Arc::make_mut(&mut Arc::make_mut(&mut d.layers[0]).children_mut().unwrap()[2]);
+    line.appearance.stroke_mut().unwrap()
+}
+
+/// The magenta, yellow, black and Red Ink of `d` beside the top art of the brush on the magenta, and in it on
+/// the magenta and on the spot color, in percent.
+fn inks(r: &mut Renderer, d: &Document) -> [[f64; 4]; 3] {
+    [10.0, 35.0, 65.0].map(|x| {
+        ["Magenta", "Yellow", "Black", "Red Ink"]
+            .map(|plate| proof::sample_plate(r, d, &proof::ProofSetup::default(), plate, Point::new(x, 50.0)).unwrap().round())
+    })
+}
+
+/// With Discard White Overprint on, a white of the brush knocks out what is below it, the document's art too.
+/// With it off, the white puts no ink down and leaves all of it. One renderer shows both by turns.
+#[test]
+fn a_white_in_overprinting_brush_art_shows_as_it_prints() {
+    let whites = [cmyk(0.0, 0.0, 0.0, 0.0), Paint::solid(Color::WHITE), Paint::solid(Color::gray(0.0))];
+    for (kind, name) in KINDS.into_iter().zip(["art", "scatter", "pattern"]) {
+        for white in &whites {
+            let mut d = under_brush(kind, white.clone());
+            let mut r = Renderer::new();
+            for on in [true, false, true] {
+                d.setup.discard_white_overprint = on;
+                let beside = [100.0, 0.0, 50.0, 0.0];
+                let want = if on { [beside, [0.0; 4], [0.0; 4]] } else { [beside, beside, [0.0, 0.0, 50.0, 100.0]] };
+                assert_eq!(inks(&mut r, &d), want, "{name} brush, {white:?}, discard {on}");
+            }
+        }
+    }
+}
+
+/// Another color of the brush leaves the black of the brush below it, and so does a white ink.
+#[test]
+fn a_color_in_overprinting_brush_art_leaves_the_inks_below_it() {
+    for (top, yellow) in [(cmyk(0.0, 0.0, 1.0, 0.0), 100.0), (white_ink(), 0.0)] {
+        let d = under_brush(art, top.clone());
+        let want = [[100.0, 0.0, 50.0, 0.0], [100.0, yellow, 50.0, 0.0], [0.0, yellow, 50.0, 100.0]];
+        assert_eq!(inks(&mut Renderer::new(), &d), want, "{top:?}");
+    }
+}
+
+/// A white stroke that knocks out does so with all the art of its brush, whatever colors that art has.
+#[test]
+fn brush_art_of_a_white_stroke_knocks_out_with_discard_white_overprint_on() {
+    let mut d = under_brush(art, cmyk(0.0, 0.0, 1.0, 0.0));
+    stroke(&mut d).paint = cmyk(0.0, 0.0, 0.0, 0.0);
+    let mut r = Renderer::new();
+    assert_eq!(inks(&mut r, &d), [[0.0, 0.0, 50.0, 0.0], [0.0, 100.0, 0.0, 0.0], [0.0, 100.0, 0.0, 0.0]]);
+    d.setup.discard_white_overprint = false;
+    assert_eq!(inks(&mut r, &d), [[100.0, 0.0, 50.0, 0.0], [100.0, 100.0, 50.0, 0.0], [0.0, 100.0, 50.0, 100.0]]);
+}
+
+/// A stroke at half opacity fades its art as a whole over the art below.
+#[test]
+fn half_opaque_overprinting_brush_art_knocks_out_half() {
+    let mut d = under_brush(art, cmyk(0.0, 0.0, 0.0, 0.0));
+    stroke(&mut d).opacity = 0.5;
+    let [beside, on_magenta, on_spot] = inks(&mut Renderer::new(), &d);
+    assert_eq!((beside, on_magenta, on_spot), ([100.0, 0.0, 25.0, 0.0], [50.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 50.0]));
+}
+
+/// A stroke with a blend mode of its own blends its art as a whole.
+#[test]
+fn brush_art_of_a_stroke_in_multiply_blends_as_a_whole() {
+    let mut d = under_brush(art, cmyk(0.0, 0.0, 0.0, 0.0));
+    stroke(&mut d).blend = BlendMode::Multiply;
+    assert_eq!(inks(&mut Renderer::new(), &d)[1], [100.0, 0.0, 0.0, 0.0]);
+}
+
+/// Overprint Preview shows the same: paper where the white knocks out, the art below where it overprints, and
+/// neither while the preview is off.
+#[test]
+fn overprint_preview_shows_the_white_of_a_brush_as_it_prints() {
+    let mut d = under_brush(art, cmyk(0.0, 0.0, 0.0, 0.0));
+    let mut r = Renderer::new();
+    let mut shown = |d: &Document, overprint_preview| {
+        let opts = RenderOptions { background: Some([255; 4]), overprint_preview, ..Default::default() };
+        let shown = r.render(d, 100, 100, Affine::IDENTITY, &opts);
+        [10, 35].map(|x| shown.pixel(x, 50))
+    };
+    assert_eq!(shown(&d, true)[1], [255; 4], "discarded");
+    d.setup.discard_white_overprint = false;
+    let [beside, white] = shown(&d, true);
+    assert_eq!(white, beside, "overprinting");
+    assert_ne!(white, [255; 4]);
+    assert_eq!(shown(&d, false)[1], [255; 4], "without the preview");
+}

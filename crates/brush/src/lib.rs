@@ -2363,10 +2363,9 @@ fn stroke_pieces_at(
         } else if overprints {
             // Classify the generated paints while they still carry their source inks. Once
             // separated, a color with no ink on this plate also looks like paper white.
-            if out.iter().any(|piece| brush_has_knockout(piece, plate)) {
-                for piece in &mut out {
-                    darken_brush_paints(piece, plate);
-                }
+            let discards_white = |paint: &Paint| plate.discards_white(paint);
+            if out.iter().any(|piece| brush_has_knockout(piece, &discards_white)) {
+                darken_overprinting_art(&mut out, &discards_white);
             } else {
                 blend = BlendMode::Darken;
             }
@@ -2474,7 +2473,7 @@ pub fn mark_brush_overprints(n: &mut Node) {
 }
 
 /// Whether the brush draws any paper-white paint that must knock out.
-fn brush_has_knockout(n: &Node, plate: &vectorcraft_doc::BrushPlate) -> bool {
+fn brush_has_knockout(n: &Node, discards_white: &dyn Fn(&Paint) -> bool) -> bool {
     if !n.visible || n.opacity <= 0.0 {
         return false;
     }
@@ -2482,11 +2481,17 @@ fn brush_has_knockout(n: &Node, plate: &vectorcraft_doc::BrushPlate) -> bool {
         NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => {
             return vectorcraft_doc::split_clipping_path(children).is_some_and(|(clip, rest)| {
                 let paint = clip.clip_paint();
-                paint.background.iter().chain(&paint.fill).chain(&paint.stroke).chain(rest.map(Arc::as_ref)).any(|n| brush_has_knockout(n, plate))
+                paint
+                    .background
+                    .iter()
+                    .chain(&paint.fill)
+                    .chain(&paint.stroke)
+                    .chain(rest.map(Arc::as_ref))
+                    .any(|n| brush_has_knockout(n, discards_white))
             });
         }
         NodeKind::Group { children, clip: false } | NodeKind::Layer { children, clip: false, .. } => {
-            return children.iter().any(|c| brush_has_knockout(c, plate));
+            return children.iter().any(|c| brush_has_knockout(c, discards_white));
         }
         NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } | NodeKind::Text(_) => {}
         _ => return false,
@@ -2496,14 +2501,14 @@ fn brush_has_knockout(n: &Node, plate: &vectorcraft_doc::BrushPlate) -> bool {
             && item.opacity() > 0.0
             && item.blend() == BlendMode::Normal
             && !matches!(item, AppearanceItem::Stroke(s) if s.width <= 0.0)
-            && plate.discards_white(item.paint())
+            && discards_white(item.paint())
     }) || matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| {
-        r.inline.is_none() && (plate.discards_white(&r.style.fill) || r.style.stroke_width > 0.0 && plate.discards_white(&r.style.stroke))
+        r.inline.is_none() && (discards_white(&r.style.fill) || r.style.stroke_width > 0.0 && discards_white(&r.style.stroke))
     }))
 }
 
 /// Where a brush has a knockout, composite its other paints individually in drawing order.
-fn darken_brush_paints(n: &mut Node, plate: &vectorcraft_doc::BrushPlate) {
+fn darken_brush_paints(n: &mut Node, discards_white: &dyn Fn(&Paint) -> bool) {
     if !n.visible || n.opacity <= 0.0 {
         return;
     }
@@ -2511,7 +2516,7 @@ fn darken_brush_paints(n: &mut Node, plate: &vectorcraft_doc::BrushPlate) {
         NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Text(_) => {}
         NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
             for child in children {
-                darken_brush_paints(Arc::make_mut(child), plate);
+                darken_brush_paints(Arc::make_mut(child), discards_white);
             }
             return;
         }
@@ -2524,7 +2529,7 @@ fn darken_brush_paints(n: &mut Node, plate: &vectorcraft_doc::BrushPlate) {
         }
     }
     for item in brush_paint_items(n) {
-        if item.paint().is_none() || plate.discards_white(item.paint()) || item.blend() != BlendMode::Normal {
+        if item.paint().is_none() || discards_white(item.paint()) || item.blend() != BlendMode::Normal {
             continue;
         }
         match item {
@@ -2534,9 +2539,19 @@ fn darken_brush_paints(n: &mut Node, plate: &vectorcraft_doc::BrushPlate) {
     }
     if let NodeKind::Text(t) = &mut n.kind {
         for run in &mut t.runs {
-            run.style.overprint_fill = !run.style.fill.is_none() && !plate.discards_white(&run.style.fill);
-            run.style.overprint_stroke = run.style.has_stroke() && !plate.discards_white(&run.style.stroke);
+            run.style.overprint_fill = !run.style.fill.is_none() && !discards_white(&run.style.fill);
+            run.style.overprint_stroke = run.style.has_stroke() && !discards_white(&run.style.stroke);
         }
+    }
+}
+
+/// Give the paints of `pieces`, the art of a brush on an overprinting stroke, the Darken blend mode that shows
+/// them overprinting, each on its own: a paint without an ink leaves the art of the brush below it too. A white
+/// that Discard White Overprint knocks out (`discards_white`) keeps its mode and covers what is below, as on the
+/// printed plates.
+pub fn darken_overprinting_art(pieces: &mut [Node], discards_white: &dyn Fn(&Paint) -> bool) {
+    for piece in pieces {
+        darken_brush_paints(piece, discards_white);
     }
 }
 
