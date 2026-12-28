@@ -287,11 +287,12 @@ fn through(
     outcome
 }
 
-/// [`through`], and the conversion stays where `kept` finds it while the [`Held`] lasts.
+/// [`through`], and the conversion stays where `kept` finds it while the [`Held`] lasts, unless the file
+/// changed after its key was made.
 fn hold_in(kept: &Mutex<Kept>, source: Source<'_>, convert: impl FnOnce(Source<'_>) -> Result<Converted, String>) -> Result<Held, String> {
     let key = key_in(kept, source);
     let converted = through(kept, (source, key), &now, convert)?;
-    if let Some(key) = key {
+    if let Some(key) = key.filter(|_| cancel::quiet(|| source.finish()).is_ok()) {
         kept.lock().unwrap_or_else(PoisonError::into_inner).hold(key, &converted);
     }
     Ok(Held { _converted: converted })
@@ -535,6 +536,17 @@ mod tests {
             counting(&calls, b"other")(source)
         };
         super::through(&kept, (source, key_in(&kept, source)), &now, changing).unwrap();
+        assert_eq!(dxf_of(&through(&kept, &bytes, counting(&calls, b"0\nEOF\n")).unwrap()), b"0\nEOF\n");
+        // Neither does one that is held.
+        std::fs::write(&path, &bytes).unwrap();
+        let file = vectorcraft_doc::source::OpenFile::open(&path).unwrap();
+        let kept = Mutex::new(Kept::default());
+        let held = super::hold_in(&kept, Source::File(&file), |source| {
+            std::fs::write(&path, b"AC1015 other").unwrap();
+            counting(&calls, b"other")(source)
+        });
+        let held = held.unwrap();
+        assert_eq!(dxf_of(&held._converted), b"other");
         assert_eq!(dxf_of(&through(&kept, &bytes, counting(&calls, b"0\nEOF\n")).unwrap()), b"0\nEOF\n");
     }
 

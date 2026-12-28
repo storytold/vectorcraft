@@ -289,11 +289,13 @@ impl Story {
     }
 
     /// An error when its longest paragraph needs more memory to be set than is free, which is checked for
-    /// a story of more than [`MAX_TEXT`] bytes.
+    /// a story of more than [`MAX_TEXT`] characters: a file of one chunk has no more, though its text can
+    /// take more bytes as UTF-8. Nothing is checked in the web app, where every file is one chunk and the free
+    /// memory isn't known.
     pub fn check_memory(&self) -> Result<()> {
         /// The memory for a byte of a paragraph while its lines are set.
         const GLYPH: u64 = 512;
-        if self.runs.iter().map(|run| run.text.len()).sum::<usize>() <= MAX_TEXT {
+        if cfg!(target_family = "wasm") || self.runs.iter().map(|run| run.text.chars().count()).sum::<usize>() <= MAX_TEXT {
             return Ok(());
         }
         let (mut longest, mut len) = (0, 0);

@@ -3,8 +3,9 @@
 //! A limit on something a file has many of (paragraphs, runs, bytes of text) holds for each [`TEXT`]
 //! bytes of the file, so a longer file may hold more, and a short one that asks for more than its length
 //! explains is still refused. The bytes of a `.docx` document are those of its XML parts once unpacked.
-//! What goes past one chunk's limit also needs the memory for the next chunk to be free. In the web app a
-//! file is one chunk.
+//! What goes past one chunk's limit also needs the memory for the next chunk to be free: without it the file
+//! is refused ([`past`]), or it keeps to what one chunk may have where more is left out ([`left_out`]). In the
+//! web app a file is one chunk.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
@@ -107,6 +108,17 @@ pub(crate) fn room(bytes: u64) -> std::result::Result<(), SourceError> {
 /// Whether `used` of something is too much for the file being read, of which one chunk may have `limit`:
 /// it is more than all the chunks may have, or there isn't the memory for the chunks it fills.
 pub(crate) fn past(used: usize, limit: usize) -> bool {
+    beyond(used, limit, room)
+}
+
+/// [`past`] for what a file may go without: when there isn't the memory, the file still opens, with what is
+/// past the limit left out.
+pub(crate) fn left_out(used: usize, limit: usize) -> bool {
+    beyond(used, limit, need_memory)
+}
+
+/// [`past`], where `ask` says whether bytes of memory are free.
+fn beyond(used: usize, limit: usize, ask: fn(u64) -> std::result::Result<(), SourceError>) -> bool {
     if used <= limit {
         return false;
     }
@@ -115,11 +127,14 @@ pub(crate) fn past(used: usize, limit: usize) -> bool {
     }
     let now = CURRENT.get();
     let further = (used.div_ceil(limit.max(1)) as u64).saturating_sub(1);
-    if further > now.granted && !now.short {
-        CURRENT.set(Reading { granted: further, ..now });
-        return room((further - now.granted).saturating_mul(CHUNK_MEMORY)).is_err();
+    if now.short || further <= now.granted {
+        return now.short;
     }
-    now.short
+    if ask((further - now.granted).saturating_mul(CHUNK_MEMORY)).is_err() {
+        return true;
+    }
+    CURRENT.set(Reading { granted: further, ..now });
+    false
 }
 
 #[cfg(test)]
@@ -170,5 +185,18 @@ mod tests {
         assert_eq!(handled.unwrap_err().to_string(), SourceError::Memory.to_string(), "also when the reader goes on");
         // The next file starts afresh.
         assert_eq!(read(one, &[11]).unwrap(), [false]);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn what_a_file_may_go_without_is_left_out_when_memory_is_short() {
+        let read = |free: u64, f: fn() -> Vec<bool>| with_free(Some(free), None, || reading(2 * TEXT, || Ok(f())));
+        let one = SPARE_MEMORY + CHUNK_MEMORY;
+        let optional = || [10, 11, 20, 21].map(|used| left_out(used, 10)).to_vec();
+        assert_eq!(read(one, optional).unwrap(), [false, false, false, true]);
+        assert_eq!(read(0, optional).unwrap(), [false, true, true, true], "the file is no error");
+        // A chunk that was refused is not taken as free by what the file can't go without.
+        let both = || vec![left_out(11, 10), past(11, 10)];
+        assert_eq!(read(0, both).unwrap_err().to_string(), SourceError::Memory.to_string());
     }
 }

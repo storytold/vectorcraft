@@ -1344,6 +1344,9 @@ impl<'d, 'a> Build<'d, 'a> {
             return None;
         }
         self.elements += n;
+        if !self.has_memory() {
+            return None;
+        }
         let mut bp = bp.clone();
         bp.apply_affine(map);
         super::curve::bounds(&bp)?;
@@ -2281,10 +2284,10 @@ mod tests {
         }
     }
 
-    /// Text and dash charges check memory when they cross one chunk's limit.
+    /// Text, dash and path point charges check memory when they cross one chunk's limit.
     #[test]
     #[cfg(not(target_family = "wasm"))]
-    fn text_and_dash_charges_check_memory_past_one_chunk() {
+    fn text_dash_and_point_charges_check_memory_past_one_chunk() {
         let tags = craft_dxf::parse(EMPTY).unwrap();
         let mut d = Drawing::read(craft_dxf::model::Document::read(&tags));
         d.linetypes.insert("DASHED".into(), vec![1.0, -1.0]);
@@ -2298,8 +2301,13 @@ mod tests {
         line.move_to((0.0, 0.0));
         line.line_to((1.0, 0.0));
         dashes.dash_values = MAX_DASH_VALUES - 2;
+        let mut points = Build::new(&d, &o).in_chunks(chunks);
+        points.elements = MAX_ELEMENTS - 2;
 
         vectorcraft_doc::source::with_free(Some(0), None, || {
+            let mut undashed = || points.path(&line, Look::Line, 0.0, &props(), Affine::IDENTITY, &Inherit::default()).is_some();
+            assert_eq!([undashed(), undashed()], [true, false]);
+            assert!(points.no_memory, "the import fails, also when this was its last path");
             assert!(text.charge_text(MAX_TEXT_BYTES));
             assert!(!text.charge_text(1));
             let mut draw = || dashes.path(&line, Look::Line, 0.0, &p, Affine::IDENTITY, &Inherit::default());

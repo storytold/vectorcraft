@@ -302,6 +302,10 @@ pub(crate) struct Converter {
     pub(super) leader_attribs: usize,
     /// How many bytes of names the parts of multilines have so far.
     pub(super) mline_names: usize,
+    /// How many bytes of those names past one chunk's there was free memory for when it was last asked.
+    pub(super) mline_names_room: usize,
+    /// There wasn't the memory for more names, so it isn't asked again.
+    pub(super) mline_names_full: bool,
     /// How many path elements the entities in several parts have so far.
     part_elements: usize,
     /// The layers of the imported drawing that are off or frozen (upper case).
