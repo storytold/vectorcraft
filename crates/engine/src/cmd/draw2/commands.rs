@@ -4,7 +4,7 @@ use super::freehand::{blob, freehand};
 use super::quickpen::{quick_pen, quick_pen_length};
 use super::smooth::{join_scrub, smooth_region};
 use super::{CommandSpec, cmd, has_anchors, has_doc, has_selection};
-use crate::cmd::oncanvas::{holding, keeping_turn, on_canvas};
+use crate::cmd::oncanvas::{holding, on_canvas};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -58,9 +58,9 @@ pub fn specs() -> Vec<CommandSpec> {
             "Delete Anchor Point",
             [],
             None,
-            "{id (a path, or type on a path), subpath?, anchor, curvature?} remove one anchor, re-fitting the curve (with curvature: true, the curve where it was follows the remaining anchors, as the Curvature tool curves its points); type on a path keeps two anchors on its path at least; on a path with rounded Live Corners, the corner the anchor belongs to is removed and the other corners stay live",
+            "{id (a path, or type on a path), subpath?, anchor, curvature?, with?: [{id, anchors: [[subpath, anchor], ...]}, ...] (anchors of paths that are removed too in the same undo step, each once, as the Shared Points tool sends; a locked or hidden path is refused)} remove one anchor, re-fitting the curve (with curvature: true, the curve where it was follows the remaining anchors, as the Curvature tool curves its points) → {removedObject} (whether the path `id` went with its last anchors); type on a path keeps two anchors on its path at least; on a path with rounded Live Corners, the corner the anchor belongs to is removed and the other corners stay live",
             has_doc,
-            |s, p| keeping_turn(s, p, "path.removeAnchor", remove_anchor)
+            remove_anchor
         ),
         cmd!(
             "path.removeAnchors",

@@ -46,8 +46,12 @@ pub enum Cursor {
     ReshapeSegment,
     /// The Group Selection tool, and Direct Selection with Alt held: the white arrow with a plus.
     GroupSelection,
-    /// The Shared Points tool at rest: the white arrow with a point where two outlines meet.
+    /// The Shared Points tool at rest: the white arrow with three stacked anchor squares.
     SharedPoints,
+    /// The Shared Points tool with Alt held: [`Self::SharedPoints`] with a plus.
+    SharedPointsAdd,
+    /// The Shared Points tool with Cmd (Ctrl elsewhere) held: [`Self::SharedPoints`] with a minus.
+    SharedPointsDelete,
     /// The Shared Points tool over an anchor of a path that isn't selected: the white arrow with a
     /// hollow square where two outlines meet.
     SharedPointsAnchor,
@@ -59,7 +63,7 @@ pub enum Cursor {
     SharedPointsSegment,
     /// The Shared Points tool dragging a point or a segment: the black arrow with the shared point.
     SharedPointsMove,
-    /// Alt-dragging a copy with the Shared Points tool: a double arrowhead with the shared point.
+    /// Dragging a copy with the Shared Points tool, Alt held after the press: a double arrowhead with the shared point.
     SharedPointsCopy,
     /// The Select by Path tool: a hollow arrow with a curved selection path.
     SelectByPath,

@@ -1059,12 +1059,19 @@ impl DrawSnap {
 pub struct HandleSnap {
     draw: DrawSnap,
     at: Option<Point>,
+    /// The other paths with a handle that moves with the dragged one.
+    with: Vec<NodeId>,
 }
 
 impl HandleSnap {
+    /// Snapping for a handle that the handles of the paths `with` move along with.
+    pub(crate) fn along(with: Vec<NodeId>) -> Self {
+        Self { with, ..Self::default() }
+    }
+
     /// Rebuild the snap targets with the dragged anchor at its current position.
     pub(crate) fn reset_at(&mut self, at: Option<Point>) {
-        *self = Self { at, ..Self::default() };
+        *self = Self { at, ..Self::along(std::mem::take(&mut self.with)) };
     }
 
     /// Where the handle of anchor `ai` of subpath `si` of path `id` goes with the pointer at `p`,
@@ -1084,7 +1091,8 @@ impl HandleSnap {
             let moved = self.at.map(|at| ((id, si, ai), at));
             // A move preview can change the path's anchor indexes.
             let path_doc = if moved.is_some() { cx.interaction_doc.unwrap_or(cx.doc) } else { cx.doc };
-            self.draw.hold(cx, || Targets::for_handle_at(cx.snap_art(), path_doc, id, moved));
+            let paths: Vec<NodeId> = std::iter::once(id).chain(self.with.iter().copied().filter(|other| *other != id)).collect();
+            self.draw.hold(cx, || Targets::for_handle_at(cx.snap_art(), path_doc, &paths, moved));
         }
         let q = self.draw.drag(cx, p, None);
         (q, self.draw.guides().to_vec())

@@ -3,7 +3,7 @@
 
 /// The Selection and Direct Selection arrows' fill, painted black or white under their outline.
 pub const DC_ARROW_FILL: &[u8] = include_bytes!("../../../assets/icons/dc-arrow-fill.svg");
-/// The fill of the arrow in `dc-shared-points`.
+/// The fill of the arrow and the front square in `dc-shared-points`.
 pub const DC_SHARED_POINTS_FILL: &[u8] = include_bytes!("../../../assets/icons/dc-shared-points-fill.svg");
 
 /// VectorCraft's own `dc-*` icons, drawn with 1.5-unit strokes in a 24-unit view box.

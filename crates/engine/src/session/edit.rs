@@ -2422,7 +2422,7 @@ impl Session {
             "select.set" | "select.storedPath" | "select.none" | "select.allOnArtboard" => true,
             // Select All of the text being edited, `editing: true`, leaves the art selection as it is.
             "select.all" => params["editing"] != true,
-            "select.typePath" | "select.anchors" | "select.segments" => params["mode"].is_null() || params["mode"] == "set",
+            "select.typePath" | "select.anchors" | "select.segments" | "select.sharedPoints" => params["mode"].is_null() || params["mode"] == "set",
             "select.anchorsMany" => {
                 params["mode"] == "set"
                     || (params["mode"].is_null() && params["add"] != true)
@@ -3477,7 +3477,13 @@ fn previewed_paths(cmd: &str, params: &Value, doc: &Document, selection: &Select
         _ => false,
     };
     let with = match cmd {
-        "path.insertAnchor" | "path.editSegment" | "path.reshapeSegment" | "path.moveAnchors" | "object.nudge" => Some("with"),
+        "path.insertAnchor"
+        | "path.removeAnchor"
+        | "path.setHandle"
+        | "path.editSegment"
+        | "path.reshapeSegment"
+        | "path.moveAnchors"
+        | "object.nudge" => Some("with"),
         _ => None,
     };
     id(params)

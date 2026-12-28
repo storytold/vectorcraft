@@ -58,9 +58,11 @@ pub static CURSOR_ICONS: AppIcons = AppIcons::new(
         ("cursor-select-by-path", include_bytes!("../../../assets/cursors/cursor-select-by-path.svg")),
         ("cursor-shaper", include_bytes!("../../../assets/cursors/cursor-shaper.svg")),
         ("cursor-shared-points", include_bytes!("../../../assets/cursors/cursor-shared-points.svg")),
+        ("cursor-shared-points-add", include_bytes!("../../../assets/cursors/cursor-shared-points-add.svg")),
         ("cursor-shared-points-anchor", include_bytes!("../../../assets/cursors/cursor-shared-points-anchor.svg")),
         ("cursor-shared-points-anchor-selected", include_bytes!("../../../assets/cursors/cursor-shared-points-anchor-selected.svg")),
         ("cursor-shared-points-copy", include_bytes!("../../../assets/cursors/cursor-shared-points-copy.svg")),
+        ("cursor-shared-points-delete", include_bytes!("../../../assets/cursors/cursor-shared-points-delete.svg")),
         ("cursor-shared-points-move", include_bytes!("../../../assets/cursors/cursor-shared-points-move.svg")),
         ("cursor-shared-points-segment", include_bytes!("../../../assets/cursors/cursor-shared-points-segment.svg")),
         ("cursor-smooth", include_bytes!("../../../assets/cursors/cursor-smooth.svg")),
@@ -97,6 +99,11 @@ const DIAMOND_DROP: Vec2 = Vec2::new(20.0, 18.0);
 /// The middle of the brush's bristle edge, at its lower left.
 const BRISTLE_TIP: Vec2 = Vec2::new(6.0, 17.5);
 
+/// The side of the box of the glyphs drawn whole, with their white edge, in points.
+const DRAWN_BOX: f32 = 48.0;
+/// The arrow's tip in that box.
+const POINT: Vec2 = Vec2::new(14.0, 14.0);
+
 fn system(icon: CursorIcon) -> cb::Cursor {
     cb::Cursor::System(icon)
 }
@@ -109,6 +116,11 @@ fn tool(icon: &'static str, hotspot: Vec2, badge: Option<CursorBadge>) -> cb::Cu
 /// The pointer `pointer` with the small icon `mark` below and right of it.
 fn marked(pointer: PointerGlyph, mark: &'static str) -> cb::Cursor {
     PaintedCursor::pointer_tool(pointer, IconId::new(mark)).into()
+}
+
+/// The glyph `icon` as its file draws it, white edge included, with `hotspot` on the pointer.
+fn drawn(icon: &'static str, hotspot: Vec2) -> cb::Cursor {
+    PaintedCursor::drawn(IconId::new(icon), DRAWN_BOX, hotspot).into()
 }
 
 /// The system arrow with a badge.
@@ -177,7 +189,9 @@ pub fn tool_cursor(c: Cursor) -> cb::Cursor {
         Cursor::DirectAnchorSelected => PaintedCursor::anchor_selection(true).into(),
         Cursor::ReshapeSegment => tool("cursor-reshape-segment", TIP, None),
         Cursor::GroupSelection => badged(CursorBadge::Add),
-        Cursor::SharedPoints => tool("cursor-shared-points", TIP, None),
+        Cursor::SharedPoints => drawn("cursor-shared-points", POINT),
+        Cursor::SharedPointsAdd => drawn("cursor-shared-points-add", POINT),
+        Cursor::SharedPointsDelete => drawn("cursor-shared-points-delete", POINT),
         Cursor::SharedPointsAnchor => tool("cursor-shared-points-anchor", TIP, None),
         Cursor::SharedPointsAnchorSelected => tool("cursor-shared-points-anchor-selected", TIP, None),
         Cursor::SharedPointsSegment => tool("cursor-shared-points-segment", TIP, None),
@@ -381,6 +395,8 @@ const GLYPHS: &[Cursor] = &[
     Cursor::ReshapeSegment,
     Cursor::GroupSelection,
     Cursor::SharedPoints,
+    Cursor::SharedPointsAdd,
+    Cursor::SharedPointsDelete,
     Cursor::SharedPointsAnchor,
     Cursor::SharedPointsAnchorSelected,
     Cursor::SharedPointsSegment,

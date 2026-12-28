@@ -913,13 +913,14 @@ impl Targets {
     /// (its bounds and the segments through the handle move with it, so they would chase it).
     pub fn for_handle<'a>(art: impl Into<SnapArt<'a>>, id: NodeId) -> Self {
         let art = art.into();
-        Self::for_handle_at(art, art.doc, id, None)
+        Self::for_handle_at(art, art.doc, &[id], None)
     }
 
-    /// Handle targets with the dragged anchor at its current position.
-    pub(super) fn for_handle_at(art: SnapArt<'_>, path_doc: &Document, id: NodeId, moved: Option<((NodeId, usize, usize), Point)>) -> Self {
-        let mut t = Self::collect_inner(art, &[id], &[], None, Gather::Midpoints);
-        t.push_paths(path_doc, &[id], false, moved);
+    /// Handle targets with the dragged anchor at its current position. `ids` are the paths with a handle
+    /// that moves.
+    pub(super) fn for_handle_at(art: SnapArt<'_>, path_doc: &Document, ids: &[NodeId], moved: Option<((NodeId, usize, usize), Point)>) -> Self {
+        let mut t = Self::collect_inner(art, ids, &[], None, Gather::Midpoints);
+        t.push_paths(path_doc, ids, false, moved);
         t.index()
     }
 

@@ -76,6 +76,8 @@ fn hints_name_keys_as_the_menus_do() {
     assert!(text("zoom").contains(&pretty("Alt+Click")));
     assert!(text("rotate").contains(&pretty("Alt+Click")));
     assert!(text("eyedropper").contains(&pretty("Alt+Click")));
+    let delete = if cfg!(target_os = "macos") { "Cmd+Click to delete one" } else { "Ctrl+Click to delete one" };
+    assert!(text("sharedPoints").contains("Alt+Click to add a point") && text("sharedPoints").contains(delete));
     assert!(text("perspectiveSelection").contains(&pretty("Alt+Drag")) && text("perspectiveSelection").contains("perpendicular"));
     // The place cursor is no tool of the catalog, so it has no hint of its own.
     assert!(text("place").contains(&pretty("Cmd+Shift+/")), "the Search Commands shortcut");

@@ -618,6 +618,7 @@ pub(super) const ALLOWED: &[&str] = &[
     "select.same.textStrokeColor",
     "select.segments",
     "select.set",
+    "select.sharedPoints",
     "select.similar",
     "select.storedPath",
     "select.toggle",
