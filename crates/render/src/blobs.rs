@@ -33,6 +33,7 @@ pub(crate) fn blob_key_with(blob: &vectorcraft_doc::ImageBlob, embedded: bool) -
         mip: 0,
         tile: None,
         stack: 0,
+        own_grid: false,
     };
     (key, lut.map(|l| l.0), id.size)
 }
@@ -125,8 +126,9 @@ pub(crate) fn blob_pixmap_with(
 
 /// How many times to halve image pixels of `w`×`h` drawn through `m` (unit square → device
 /// pixels): [`images::mip_level`].
-pub(crate) fn mip_level(m: Affine, w: u16, h: u16) -> u8 {
-    images::mip_level(m * Affine::scale_non_uniform(1.0 / w.max(1) as f64, 1.0 / h.max(1) as f64), w, h)
+pub(crate) fn mip_level(m: Affine, w: impl Into<u32>, h: impl Into<u32>) -> u8 {
+    let (w, h) = (w.into(), h.into());
+    images::mip_level(m * Affine::scale_non_uniform(1.0 / f64::from(w.max(1)), 1.0 / f64::from(h.max(1))), w, h)
 }
 
 /// Image pixels `pm` (stored as `key`) to draw through `m` (unit square → device pixels), shrunk

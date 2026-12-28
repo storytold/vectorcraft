@@ -1067,6 +1067,52 @@ fn update_and_relink_warn_of_a_swatch_kept_for_a_new_spot_plate() {
     assert!(s.execute("links.update", &json!({ "ids": [id.0] })).unwrap().get("warnings").is_some(), "every read warns");
 }
 
+/// An older `.ai` that links to the file `named`.
+fn older_ai(named: &str) -> String {
+    format!(
+        "%!PS-Adobe-3.0\n%%Creator: a script\n%%BoundingBox: 10 10 51 31\n%AI5_FileFormat 4.0\n%AI3_TemplateBox: 100 50 100 50\n\
+         %AI5_ArtSize: 200 100\n%%EndComments\n%%BeginProlog\n%%EndProlog\n%%BeginSetup\n%%EndSetup\n%AI5_BeginLayer\n\
+         1 1 1 1 0 0 0 79 128 255 Lb\n(Art) Ln\n0 A\n[2 0 0 2 10 10] 0 0 20.25 10.25 ({named}) `\n%%IncludeFile: {named}\n~\nLB\n\
+         %AI5_EndLayer--\n%%PageTrailer\n%%Trailer\n%%EOF\n"
+    )
+}
+
+/// Whether each placed document of `s` shows a preview, and whether it shows plates.
+fn placed_previews(s: &Session) -> Vec<Option<(bool, bool)>> {
+    let doc = &s.doc().unwrap().doc;
+    let mut shown = vec![];
+    doc.walk(|n| {
+        if let NodeKind::PlacedDocument(p) = &n.kind {
+            shown.push(doc.images.get(&p.key).map(|blob| (blob.is_proxy(), blob.separated().is_some())));
+        }
+    });
+    shown
+}
+
+/// A file saved with its linked files keeps a placed document whose DCS file was missing when it opened
+/// as it is: the plates that the file shows by then belong to an image, which only the output has.
+#[test]
+fn a_placed_document_saved_with_its_files_takes_no_dcs_plates() {
+    let dir = temp_dir("legacy-included");
+    std::fs::create_dir(dir.join("links")).unwrap();
+    let path = write(&dir, "poster.ai", older_ai("links/pic.eps").as_bytes());
+    let mut s = Session::new();
+    s.execute("document.open", &json!({ "path": path })).unwrap();
+    assert_eq!(placed_previews(&s), [Some((true, false))]);
+    write(&dir, "links/pic.eps", &two_plates());
+    for (command, format, include) in [
+        ("document.export", "eps", "includeLinkedFiles"),
+        ("document.serialize", "vectorcraft", "includeLinked"),
+        ("document.export", "ai", "includeLinked"),
+    ] {
+        let saved = s.execute(command, &json!({ "format": format, include: true })).unwrap();
+        let mut opened = Session::new();
+        let name = format!("saved.{format}");
+        opened.execute("document.open", &json!({ "name": name, "dataBase64": saved["dataBase64"] })).unwrap();
+        assert_eq!(placed_previews(&opened), [Some((true, false))], "{format}");
+    }
+}
+
 /// An older `.ai` names a linked file by its path alone, so only the file shows that it is a DCS
 /// file: opening the `.ai` reads it as an image of its plates, over the box the record gives.
 #[test]
@@ -1074,13 +1120,7 @@ fn a_dcs_file_that_an_older_ai_names_opens_as_an_image_of_its_plates() {
     let dir = temp_dir("legacy-named");
     let named = "links/pic.eps";
     std::fs::create_dir(dir.join("links")).unwrap();
-    let program = format!(
-        "%!PS-Adobe-3.0\n%%Creator: a script\n%%BoundingBox: 10 10 51 31\n%AI5_FileFormat 4.0\n%AI3_TemplateBox: 100 50 100 50\n\
-         %AI5_ArtSize: 200 100\n%%EndComments\n%%BeginProlog\n%%EndProlog\n%%BeginSetup\n%%EndSetup\n%AI5_BeginLayer\n\
-         1 1 1 1 0 0 0 79 128 255 Lb\n(Art) Ln\n0 A\n[2 0 0 2 10 10] 0 0 20.25 10.25 ({named}) `\n%%IncludeFile: {named}\n~\nLB\n\
-         %AI5_EndLayer--\n%%PageTrailer\n%%Trailer\n%%EOF\n"
-    );
-    let path = write(&dir, "poster.ai", program.as_bytes());
+    let path = write(&dir, "poster.ai", older_ai(named).as_bytes());
     let mut s = Session::new();
     let r = s.execute("document.open", &json!({ "path": path })).unwrap();
     let node = &s.doc().unwrap().doc.layers[0].children().unwrap()[0];

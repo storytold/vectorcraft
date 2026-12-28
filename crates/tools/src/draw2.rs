@@ -26,7 +26,7 @@ pub use curvature::{
     CurvatureTool, EndCurve, curvature_close, curvature_extend, curvature_insert, curvature_move, curvature_move_reflow, curvature_remove,
     curvature_smooth,
 };
-pub use family::FamilyTool;
+pub use family::{FamilyTool, ease_arc_ends};
 pub use gesture::{GestureTool, can_smooth};
 
 /// Colour of tool feedback (Illustrator's selection blue).

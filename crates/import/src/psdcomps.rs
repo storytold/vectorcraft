@@ -13,22 +13,29 @@
 //! applies a layer's offset to its stored pixel and mask positions. A group's offset moves only
 //! its mask. Each child uses its own offset, if recorded. Layers keep their stored values for
 //! settings the comp omits. Placed layers keep their stored pixels when the comp picks an
-//! internal layer comp for them. Each descriptor has limits on nesting and item count. The importer
+//! internal layer comp for them. Each comp descriptor has limits on nesting and item count. Desktop
+//! reads can continue into additional chunks when free memory permits. The web app limits the file
+//! to one chunk. The importer
 //! reports an error if the comp list is unreadable. It warns and keeps the layer as stored when the
 //! selected comp's settings are unreadable or its recorded move exceeds the coordinate range.
 
+use vectorcraft_doc::cancel;
+
 use super::psdread::{Reader, resource};
-use super::psdslices::{Value, descriptor, field, number};
+use super::psdslices::{Room, Value, each_in_list, field, number};
 use super::psdsource::PsdSource;
 
 /// The image resource that holds the layer comps.
 const COMPS: u16 = 1065;
 
-/// The most values one descriptor holds, nested ones included.
-const MAX_VALUES: usize = 200_000;
-
-/// The most comps one file lists.
+/// The most comps one chunk of a file's comps has. Another chunk is read when there is memory for it
+/// ([`Room`]).
 const MAX_COMPS: usize = 10_000;
+
+/// The error of a comp list that is damaged.
+const UNREAD: &str = "the layer comps can't be read";
+/// The error of a layer's settings for the comps that are damaged.
+pub(super) const UNREAD_SETTINGS: &str = "the layer comp settings can't be read";
 
 /// One layer comp a file lists.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -81,31 +88,44 @@ pub(super) struct Settings {
 pub fn comps<'a>(file: impl Into<PsdSource<'a>>) -> Result<Vec<LayerComp>, String> {
     let file = file.into();
     let Some(data) = resource(&file.header()?.resources, COMPS)? else { return Ok(vec![]) };
-    let unread = "the layer comps can't be read";
-    let d = versioned(data).ok_or(unread)?;
-    let Some(Value::List(list)) = field(&d, "list") else { return Err(unread.into()) };
-    if list.len() > MAX_COMPS {
-        return Err(format!("the file has {} layer comps, more than the {MAX_COMPS} read", list.len()));
+    let (mut out, room) = (vec![], Room::new::<LayerComp>(MAX_COMPS));
+    // Why there is no room for more comps.
+    let mut full = None;
+    let listed = versioned_list(
+        data,
+        "list",
+        |i| room.before(i, "layer comps").inspect_err(|e| full = Some(e.clone())),
+        |c| {
+            let comp = listed_comp(&c).ok_or(UNREAD)?;
+            room.retain_text(comp.name.len() + comp.comment.len());
+            out.push(comp);
+            Ok(())
+        },
+    );
+    match (listed, full) {
+        (_, Some(e)) => Err(e),
+        (Ok(true), None) => Ok(out),
+        (Err(e), None) if e == cancel::Cancelled.to_string() => Err(e),
+        _ => Err(UNREAD.into()),
     }
-    let mut out = vec![];
-    for c in list {
-        let Value::Object(c) = c else { return Err(unread.into()) };
-        let id = number(field(c, "compID")).ok_or(unread)?;
-        let text = |k: &str| match field(c, k) {
-            Some(Value::Text(t)) => t.clone(),
-            _ => String::new(),
-        };
-        let captured = number(field(c, "capturedInfo")).unwrap_or(0);
-        out.push(LayerComp {
-            id,
-            name: text("Nm  "),
-            comment: text("comment"),
-            visibility: captured & 1 != 0,
-            position: captured & 2 != 0,
-            appearance: captured & 4 != 0,
-        });
-    }
-    Ok(out)
+}
+
+/// The comp that item `comp` of the comp list is; `None` for one that isn't an object or has no id.
+fn listed_comp(comp: &Value) -> Option<LayerComp> {
+    let Value::Object(c) = comp else { return None };
+    let text = |k: &str| match field(c, k) {
+        Some(Value::Text(t)) => t.clone(),
+        _ => String::new(),
+    };
+    let captured = number(field(c, "capturedInfo")).unwrap_or(0);
+    Some(LayerComp {
+        id: number(field(c, "compID"))?,
+        name: text("Nm  "),
+        comment: text("comment"),
+        visibility: captured & 1 != 0,
+        position: captured & 2 != 0,
+        appearance: captured & 4 != 0,
+    })
 }
 
 /// The comp of a PSD or PSB file that `choice` names (by id, or the first by name); `None` when no
@@ -124,48 +144,63 @@ pub fn chosen<'a>(file: impl Into<PsdSource<'a>>, choice: Option<&CompChoice>) -
     }
 }
 
-/// A version (16), then a descriptor; `None` when it can't be read.
-fn versioned(data: &[u8]) -> Option<Vec<(String, Value)>> {
+/// Reads a version 16 descriptor with [`each_in_list`].
+/// Returns `false` for other versions.
+fn versioned_list(
+    data: &[u8],
+    key: &str,
+    before: impl FnMut(usize) -> Result<(), String>,
+    each: impl FnMut(Value) -> Result<(), String>,
+) -> Result<bool, String> {
     let mut r = Reader::new(data);
-    if r.u32().ok()? != 16 {
-        return None;
+    if r.u32()? != 16 {
+        return Ok(false);
     }
-    let mut budget = MAX_VALUES;
-    descriptor(&mut r, 0, &mut budget).ok()
+    each_in_list(&mut r, key, before, each)
 }
 
-/// A layer's settings for `comp`, from its `shmd` block. Returns `Ok(None)` when the block
-/// has no `cmls` item or all entries list only other comps. Returns an error when the block,
-/// the item or the selected entry can't be read, or an unreadable list could name the comp.
-pub(super) fn layer_settings(data: &[u8], comp: &LayerComp) -> Result<Option<Settings>, ()> {
+/// Reads a layer's settings for `comp` from its metadata block.
+/// Returns `Ok(None)` if no entry applies. Returns an error for unreadable settings or cancellation.
+pub(super) fn layer_settings(data: &[u8], comp: &LayerComp) -> Result<Option<Settings>, String> {
     let mut r = Reader::new(data);
-    let count = r.u32().map_err(|_| ())?;
+    let count = r.u32()?;
     for _ in 0..count {
-        let (_, key, _, item) =
-            (r.array::<4>().map_err(|_| ())?, r.array::<4>().map_err(|_| ())?, r.take(4).map_err(|_| ())?, r.section(false).map_err(|_| ())?);
+        cancel::check().map_err(|e| e.to_string())?;
+        let (_, key, _, item) = (r.array::<4>()?, r.array::<4>()?, r.take(4)?, r.section(false)?);
         if &key == b"cmls" {
-            let d = versioned(item).ok_or(())?;
-            let Some(Value::List(list)) = field(&d, "layerSettings") else { return Err(()) };
-            let mut unread = false;
-            for entry in list {
-                let Value::Object(entry) = entry else {
-                    unread = true;
-                    continue;
-                };
-                let Some(Value::List(ids)) = field(entry, "compList") else {
-                    unread = true;
-                    continue;
-                };
-                match ids.iter().try_fold(false, |found, id| Some(number(Some(id))? == comp.id || found)) {
-                    Some(true) => return settings(entry, comp).map(Some),
-                    Some(false) => {}
-                    None => unread = true,
-                }
-            }
-            return if unread { Err(()) } else { Ok(None) };
+            let (mut found, mut unread) = (None, false);
+            let listed = versioned_list(
+                item,
+                "layerSettings",
+                |_| Ok(()),
+                |entry| {
+                    if found.is_none() {
+                        match entry_for(&entry, comp) {
+                            Ok(entry) => found = entry.map(|entry| settings(entry, comp)),
+                            Err(()) => unread = true,
+                        }
+                    }
+                    Ok(())
+                },
+            );
+            return match (listed, found) {
+                (Ok(true), Some(settings)) => settings.map(Some).map_err(|()| UNREAD_SETTINGS.into()),
+                (Ok(true), None) if !unread => Ok(None),
+                (Err(e), _) => Err(e),
+                _ => Err(UNREAD_SETTINGS.into()),
+            };
         }
     }
     Ok(None)
+}
+
+/// The fields of `entry`, an item of a layer's list of settings, when it lists `comp`; `None` when it
+/// lists only others. An error when the comps it lists can't be read.
+fn entry_for<'a>(entry: &'a Value, comp: &LayerComp) -> Result<Option<&'a [(String, Value)]>, ()> {
+    let Value::Object(entry) = entry else { return Err(()) };
+    let Some(Value::List(ids)) = field(entry, "compList") else { return Err(()) };
+    let listed = ids.iter().try_fold(false, |found, id| Some(number(Some(id))? == comp.id || found)).ok_or(())?;
+    Ok(listed.then_some(entry.as_slice()))
 }
 
 /// Reads the fields the chosen comp records in the selected entry.

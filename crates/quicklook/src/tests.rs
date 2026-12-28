@@ -102,11 +102,80 @@ fn streaming_preview_stops_at_the_end_of_the_requested_blob() {
     bytes.extend_from_slice(&[0; 50]);
     bytes.extend_from_slice(&png);
     let end = bytes.len();
-    bytes.extend_from_slice(&[3; 128]);
+    bytes.resize(end + (128 << 10), 3);
     let mut input = Cursor::new(&bytes);
     assert_eq!(preview_from_reader(&mut input, caps).unwrap(), Some(png));
     assert_eq!(input.position() as usize, end);
     assert!(matches!(preview_from_reader(Cursor::new(&bytes), ReadCaps { blobs: caps.blobs - 1, ..caps }), Err(FormatError::TooBig)));
+
+    let mut input = Cursor::new(&bytes);
+    let picture = thumbnail_from_reader(&mut input, bytes.len() as u64, 64.0, 64.0, || false).unwrap();
+    assert_eq!((picture.width, picture.height), (64, 32));
+    assert_eq!(picture.rgba[..4], [200, 30, 60, 255]);
+    // BufReader may read ahead, but the thumbnail must leave the bulk of the document tail unread.
+    assert!(input.position() < bytes.len() as u64 - (64 << 10));
+    assert!(matches!(thumbnail_from_reader(Cursor::new(&bytes), end as u64 - 1, 64.0, 64.0, || false), Err(QuickLookError::ReadLimit)));
+}
+
+#[test]
+fn streaming_thumbnail_reports_read_errors_and_retries_interrupted_reads() {
+    struct FailingReader<'a>(&'a [u8]);
+
+    impl Read for FailingReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.0.is_empty() {
+                return Err(io::Error::other("document read failed"));
+            }
+            self.0.read(buf)
+        }
+    }
+
+    struct InterruptedOnce<'a> {
+        bytes: &'a [u8],
+        interrupt: bool,
+    }
+
+    impl Read for InterruptedOnce<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if std::mem::take(&mut self.interrupt) {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            self.bytes.read(buf)
+        }
+    }
+
+    let bytes = saved(Some(png(64, 32)), false);
+    let reader = FailingReader(&bytes[..bytes.len() / 2]);
+    let result = thumbnail_from_reader(reader, bytes.len() as u64, 64.0, 64.0, || false);
+    assert!(matches!(result, Err(QuickLookError::Read(message)) if message == "document read failed"));
+
+    let reader = InterruptedOnce { bytes: &bytes, interrupt: true };
+    let picture = thumbnail_from_reader(reader, bytes.len() as u64, 64.0, 64.0, || false).unwrap();
+    assert_eq!(picture, thumbnail(&bytes, 64.0, 64.0).unwrap());
+}
+
+#[test]
+fn streaming_thumbnail_stops_before_the_next_read_when_canceled() {
+    use std::cell::Cell;
+
+    struct FirstChunk<'a> {
+        bytes: &'a [u8],
+        read: &'a Cell<bool>,
+    }
+
+    impl Read for FirstChunk<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            assert!(!self.read.replace(true), "the inner reader is called only for the first chunk");
+            self.bytes.read(buf)
+        }
+    }
+
+    let bytes = saved(Some(png(64, 32)), false);
+    let read = Cell::new(false);
+    let reader = FirstChunk { bytes: &bytes[..bytes.len() / 2], read: &read };
+    let result = thumbnail_from_reader(reader, bytes.len() as u64, 64.0, 64.0, || read.get());
+    assert!(read.get(), "the first chunk was read");
+    assert!(matches!(result, Err(QuickLookError::Read(message)) if message == "preview read canceled"));
 }
 
 #[test]
@@ -165,6 +234,8 @@ fn reading_stops_at_the_cap() {
     let len = std::fs::metadata(&path).unwrap().len();
     assert_eq!(read_file(&path, len).unwrap().len() as u64, len);
     assert!(matches!(read_file(&path, len - 1), Err(QuickLookError::TooLarge(n)) if n == len));
+    let streamed = thumbnail_from_opened(open_regular(&path).unwrap(), len - 1, 64.0, 64.0, || false);
+    assert!(matches!(streamed, Err(QuickLookError::TooLarge(n)) if n == len));
     assert!(matches!(read_file(&dir.join("missing.vectorcraft"), MAX_FILE), Err(QuickLookError::Read(_))));
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -20,8 +20,10 @@ swatch-scans = []
 # `vectorcraft_doc::visual_boxes_measured` for other crates' tests (dev-dependencies only).
 visual-box-count = []
 # `vectorcraft_doc::cmyk::with_image_room` for other crates' tests (dev-dependencies only).
-# It also gives `with_max_raster_alloc`.
+# It also gives `with_max_raster_alloc` and `source::with_free`.
 image-room = []
+# `vectorcraft_doc::live::with_max_generated` for other crates' tests (dev-dependencies only).
+generated-limit = []
 
 [dependencies]
 craft-geom = { workspace = true }
@@ -48,6 +50,10 @@ chrono = { workspace = true }
 # Field text in Devanagari, Gujarati and other Unicode digits (`units`).
 craft-i18n = { workspace = true }
 
+# The free space on the disk of the temporary files a read writes (`source`; MIT OR Apache-2.0). Already in Cargo.lock.
+[target.'cfg(any(unix, windows))'.dependencies]
+fs4 = "1.1"
+
 [dev-dependencies]
 flate2 = { workspace = true }
 # The CMYK JPEG reader `cmyk` had before craft-image-codecs, kept as the reference its inks match.
@@ -56,6 +62,6 @@ jpeg-encoder = { workspace = true }
 proptest = { workspace = true }
 # The files `source`'s tests read. Already in Cargo.lock (vectorcraft-format), so this adds no new crate.
 tempfile = "3"
-# The counters vectorcraft-ui-egui's tests turn on, also when this crate is tested without
-# vectorcraft-ui-egui (`cargo xtask ci shard`).
-vectorcraft-doc = { path = ".", features = ["swatch-scans", "visual-box-count"] }
+# The counters and the limit that the tests of vectorcraft-ui-egui and the engine turn on, also when this
+# crate is tested without them (`cargo xtask ci shard`).
+vectorcraft-doc = { path = ".", features = ["swatch-scans", "visual-box-count", "generated-limit"] }

@@ -12,7 +12,7 @@
 
 use super::boxes::entries;
 use super::numbers::{DEFAULTS, Numbers, Restart};
-use super::{Fib, Result, bytes_at, each_prl, spend, u16_at, u32_at};
+use super::{Fib, Result, bytes_at, each_prl, limits, spend, u16_at, u32_at};
 
 /// The FibRgFcLcb97 pair of the sections.
 const PLCF_SED: usize = 6;
@@ -21,7 +21,7 @@ const CP: usize = 4;
 const SED: usize = 12;
 /// `Sed.fcSepx` of a section with the default properties.
 const NO_SEPX: u32 = u32::MAX;
-/// The most sections read.
+/// The most sections read for each chunk of the file.
 const MAX_SECTIONS: usize = 100_000;
 /// The largest value of `sprmSNFtn` and `sprmSNEdn`.
 const MAX_START: u16 = 16_383;
@@ -94,14 +94,14 @@ pub(super) fn has_list(table: &[u8], fib: &Fib, cmd: &str) -> bool {
 }
 
 /// How many sections the list of the document whose tables are in the stream `table` has; None when
-/// there is no list, its size is wrong, or it has more than [`MAX_SECTIONS`].
+/// there is no list, its size is wrong, or it has more than [`MAX_SECTIONS`] for each chunk.
 pub(super) fn count(table: &[u8], fib: &Fib, cmd: &str) -> Option<usize> {
-    entries(fib.part(table, PLCF_SED, cmd).ok()??, SED).filter(|n| *n <= MAX_SECTIONS)
+    entries(fib.part(table, PLCF_SED, cmd).ok()??, SED).filter(|n| *n <= limits::count(MAX_SECTIONS))
 }
 
 /// The sections of the document of the WordDocument stream `wd`, whose tables are in the stream
 /// `table`; their properties, when they are `needed`, are taken from `prl_left`. None when there is no
-/// list of them, it is damaged, or there are more than [`MAX_SECTIONS`].
+/// list of them, it is damaged, or there are more than [`MAX_SECTIONS`] for each chunk.
 pub(super) fn read((wd, table): (&[u8], &[u8]), fib: &Fib, needed: Needed, prl_left: &mut usize, cmd: &str) -> Result<Option<Sections>> {
     let Ok(Some(plc)) = fib.part(table, PLCF_SED, cmd) else { return Ok(None) };
     let Some(n) = count(table, fib, cmd) else { return Ok(None) };
