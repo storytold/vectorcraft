@@ -102,12 +102,14 @@ mod tests {
     #[test]
     fn a_drawing_takes_what_its_saved_document_is_read_with() {
         let guide = |angle: f64| cd::Guideline { at: cd::Pt { x: 0.0, y: 0.0 }, angle, hidden: false };
+        let hidden = |angle: f64| cd::Guideline { hidden: true, ..guide(angle) };
         let group = cd::Object::Group { objects: vec![curve(5), curve(7)], flags: cd::Flags::default() };
         for (what, objects, guides, takes) in [
             ("group", vec![group], vec![], (12, 3)),
             ("clip", vec![clipped(true)], vec![], (18, 5)),
             ("arrowhead", vec![arrow()], vec![], (5, 1)),
             ("guides", vec![curve(2)], vec![guide(0.0), guide(90.0), guide(45.0)], (4, 4)),
+            ("hidden guides", vec![curve(2)], vec![hidden(0.0), hidden(90.0), hidden(45.0)], (4, 4)),
         ] {
             let mut b = Builder::new();
             let doc = b.document(&drawing(objects, guides));
@@ -267,6 +269,51 @@ mod tests {
         let doc = b.document(&d);
         assert_eq!(doc.layers.len(), max_layers);
         assert_eq!(b.room, Room::FULL);
+        assert_eq!(b.notes, [Warning::TooDeep]);
+    }
+
+    /// Hidden guides that are left out, for want of a layer or of room, take none from a shape read
+    /// after them.
+    #[test]
+    fn hidden_guides_leave_the_room_to_the_shapes_shown() {
+        for (what, more_layers) in [("no layer left", super::super::MAX_LAYERS - 1), ("no room left", 1)] {
+            for angle in [0.0, 45.0] {
+                // The first layer is read last.
+                let mut d = drawing(vec![curve(2)], vec![]);
+                d.pages[0].layers.extend((0..more_layers).map(|i| cd::Layer {
+                    name: format!("L{i}"),
+                    kind: cd::LayerKind::Drawing,
+                    flags: cd::Flags::default(),
+                    objects: vec![],
+                    guides: vec![],
+                }));
+                d.pages[0].layers.last_mut().unwrap().guides.push(cd::Guideline { at: cd::Pt { x: 0.0, y: 0.0 }, angle, hidden: true });
+                let mut b = Builder::new();
+                b.room = Room { anchors: 2, objects: 1 };
+                let doc = b.document(&d);
+                assert_eq!(doc.layers.len(), more_layers + 1, "{what}, {angle} degrees");
+                let art: Vec<Arc<Node>> = doc.layers.iter().filter_map(|l| l.children()).flatten().cloned().collect();
+                assert_eq!(anchor_counts(&art), [2], "{what}, {angle} degrees");
+                assert_eq!((b.room, b.notes), (Room { anchors: 0, objects: 0 }, vec![Warning::TooDeep]), "{what}, {angle} degrees");
+            }
+        }
+    }
+
+    /// As many hidden guides as a document may have leave a place for a guide shown that is read after
+    /// them.
+    #[test]
+    fn hidden_guides_leave_the_number_of_guides_to_those_shown() {
+        let most = super::super::MAX_GUIDES;
+        let guide = |hidden: bool| cd::Guideline { at: cd::Pt { x: 0.0, y: 0.0 }, angle: 0.0, hidden };
+        let guides = (0..=most).map(|i| guide(i < most)).collect();
+        let mut b = Builder::new();
+        let doc = b.document(&drawing(vec![curve(2)], guides));
+        let counts: Vec<(bool, usize)> = doc
+            .layers
+            .iter()
+            .map(|l| (l.visible, l.children().into_iter().flatten().filter(|n| matches!(n.kind, NodeKind::RulerGuide { .. })).count()))
+            .collect();
+        assert_eq!(counts, [(true, 1), (false, most - 1)]);
         assert_eq!(b.notes, [Warning::TooDeep]);
     }
 }

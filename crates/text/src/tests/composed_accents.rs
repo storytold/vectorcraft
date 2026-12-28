@@ -98,3 +98,14 @@ fn every_composer_draws_the_composed_letter() {
         assert_eq!(glyphs(&db, &t), [(face.id(), face.glyph_for('\u{622}'), 0, text.len())], "{composer:?}");
     }
 }
+
+/// A joiner after a letter that a Standard composer draws composed shows nothing, also in a font
+/// without a space, whose missing-glyph box it would take.
+#[test]
+fn a_joiner_after_a_composed_letter_shows_no_box() {
+    let (db, face) = db_with(&[('\u{622}', 'A')]);
+    let text = "\u{627}\u{653}\u{200D}";
+    let mut t = point(text, in_test_font());
+    t.para.composer = Composer::StandardEveryLine;
+    assert_eq!(glyphs(&db, &t), [(face.id(), face.glyph_for('\u{622}'), 0, text.len())]);
+}

@@ -1427,7 +1427,8 @@ the suite) keep the agent to the folders you give it:
   or a plug-in is not listed. While a person's Close All or Quit waits for a file to be written, a control request's
   `file.close` or `file.closeAll` counts as the person's, so what it closes is listed. A document that a person asks to
   close while a request's own close waits for a file is listed too.
-  A document that `library.editGraphic` or `library.editText` opened saves to its library item again. When the item was
+  A document that `library.editGraphic` or `library.editText` opened saves to its library item again if it still did when
+  it was closed. When the item was
   deleted since the close, or another document has it open for editing or saved to it since, the reopened one no longer
   does: it counts as one that was never saved, and the status bar and the reply's `warnings` say so.
   When the document's file is open in a tab already, that tab comes to the front and the reply is `document.activate`'s;
@@ -3653,7 +3654,8 @@ A file of some objects keeps only the symbols, patterns, swatches, graphic, char
 brushes, graph designs, composite fonts, Kinsoku Shori and Mojikumi sets and SVG filters that the objects use,
 directly or through another resource. The Default Graphic Style and the Normal text styles always stay with
 the resources they use. None and Registration stay. Every spot swatch stays when a linked image shows its
-preview. Swatches and patterns named in a plug-in effect's settings count as used. A stored brush entry that does
+preview. Swatches and patterns named in a plug-in effect's settings count as used, and all of them do when an installed
+plug-in effect on the objects gives its own paints (`paintOutput`). A stored brush entry that does
 not read as a brush is left out. Saved selections, collected assets, variables and data sets keep what is about
 the exported objects. A cropped export keeps the slices that meet the crop. Saved views, print and export
 settings, the document's material and Repeater style lists and the data that plug-ins stored in the document

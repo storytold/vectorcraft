@@ -208,6 +208,69 @@ fn a_save_refreshes_only_placements_that_match_the_saved_file_in_one_step() {
     assert_eq!(s.documents()[parent].history.undo.len(), undo + 1);
 }
 
+/// In symbols too, a save refreshes only the placements whose own link leads to the saved file.
+#[test]
+fn a_save_refreshes_only_the_symbols_whose_link_leads_to_the_saved_file() {
+    let dir = Folder::new("placed-relative-symbols");
+    std::fs::create_dir_all(dir.0.join("a")).unwrap();
+    std::fs::create_dir_all(dir.0.join("b")).unwrap();
+    let (a, b) = (dir.file("a/badge.vectorcraft"), dir.file("b/badge.vectorcraft"));
+    let mut s = session();
+    let source = s.active_index().unwrap();
+    s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 50, "height": 50})).unwrap();
+    s.execute("document.save", &json!({"path": b})).unwrap();
+    std::fs::copy(&b, &a).unwrap();
+
+    s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+    let first = place_badge(&mut s, &a, Some("a/badge.vectorcraft"));
+    let second = place_badge(&mut s, &b, Some("b/badge.vectorcraft"));
+    let parent = s.active_index().unwrap();
+    s.doc_mut().unwrap().path = Some(dir.file("doc.vectorcraft"));
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    for (name, of) in [("First", first), ("Second", second)] {
+        let mut art = doc.node(of).unwrap().clone();
+        art.id = doc.alloc_id();
+        doc.symbols.push(vectorcraft_doc::Symbol { name: name.into(), art: std::sync::Arc::new(art), dynamic: false });
+    }
+    let before = placed_key(&s, parent, first).to_owned();
+
+    s.execute("document.activate", &json!({"index": source})).unwrap();
+    s.execute("shape.ellipse", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+    s.execute("document.save", &json!({})).unwrap();
+    let saved = placed_key(&s, parent, second).to_owned();
+    assert_ne!(saved, before);
+    let shown: Vec<(&str, &str)> = s.documents()[parent]
+        .doc
+        .symbols
+        .iter()
+        .map(|symbol| match &symbol.art.kind {
+            NodeKind::PlacedDocument(placed) => (symbol.name.as_str(), placed.key.as_str()),
+            _ => panic!("not a placed document"),
+        })
+        .collect();
+    assert_eq!(shown, [("First", before.as_str()), ("Second", saved.as_str())]);
+}
+
+/// On Windows, a link that names the saved file in another letter case leads to it.
+#[test]
+fn a_save_refreshes_a_placement_that_names_the_file_in_another_case_on_windows() {
+    let dir = Folder::new("placed-case");
+    std::fs::create_dir_all(dir.0.join("Links")).unwrap();
+    let badge = dir.file("Links/badge.vectorcraft");
+    let mut s = session();
+    s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 50, "height": 50})).unwrap();
+    s.execute("document.save", &json!({"path": badge})).unwrap();
+    s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+    let id = place_badge(&mut s, &badge, Some("Links/BADGE.vectorcraft"));
+    let parent = s.active_index().unwrap();
+    s.doc_mut().unwrap().path = Some(dir.file("doc.vectorcraft"));
+    let before = placed_key(&s, parent, id).to_owned();
+    s.execute("document.activate", &json!({"index": 0})).unwrap();
+    s.execute("shape.ellipse", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+    s.execute("document.save", &json!({})).unwrap();
+    assert_eq!(placed_key(&s, parent, id) != before, cfg!(windows));
+}
+
 /// A place a link names from the file the document was read from is followed only when the
 /// document's own file follows it too: after a document read from a network share is saved on
 /// this computer, its links are not looked for on that share.

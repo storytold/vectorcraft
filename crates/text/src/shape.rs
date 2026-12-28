@@ -1769,7 +1769,8 @@ fn nominal_glyphs(face: &FontFace, text: &str, start: usize, digits: Digits, upp
         if !drawn_chars(&drawn, Digits::Default).all(has)
             && let Some(composed) = crate::coverage::composed(&drawn, has)
         {
-            glyphs.extend(composed.into_iter().map(|c| glyph(c, at)));
+            // A format character would show as a glyph of the letter, so it is left out.
+            glyphs.extend(composed.into_iter().filter(|&c| !crate::justify::is_format_control(c)).map(|c| glyph(c, at)));
             continue;
         }
         for (i, c) in cluster.char_indices() {

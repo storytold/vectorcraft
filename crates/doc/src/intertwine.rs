@@ -151,13 +151,15 @@ pub fn raised_runs(children: &[Arc<Node>], compared: &Cell<usize>) -> Vec<Raised
             // The copies of one tier are in the order of their members, so the search goes on from the
             // last one found, and then from there to the back.
             let places = (next..start).chain((0..next).rev());
-            comparison.steps_differ = false;
+            (comparison.steps_differ, comparison.uncompared) = (false, false);
             // The steps of a blend and those in its copy can differ: by rounding when both are scaled, and
-            // in number when there was no room for all of them in the copy. Then its keys tell.
+            // in number when there was no room for all of them in the copy. Then its keys tell. Once a
+            // blend could not be compared, a looser match could be another member than that blend.
             let passes = [(true, false), (true, true), (false, false), (false, true)];
             let found = passes.into_iter().find_map(|(effects, only_keys)| {
                 comparison.only_keys = only_keys;
-                if only_keys && !comparison.steps_differ { None } else { comparison.nearest(children, places.clone(), art, effects) }
+                let skipped = comparison.uncompared || (only_keys && !comparison.steps_differ);
+                if skipped { None } else { comparison.nearest(children, places.clone(), art, effects) }
             });
             if let Some(member) = found {
                 copies.push((start + k, member));
@@ -196,6 +198,8 @@ struct Comparison<'a> {
     /// Was a blend refused since this was cleared though the group in the copy has the same objects at
     /// both ends?
     steps_differ: bool,
+    /// Was a blend left uncompared since this was cleared, for want of its group ([`Self::grouped`])?
+    uncompared: bool,
     /// Are the steps of a blend left out, and only its keys compared?
     only_keys: bool,
     /// Are the objects compared now in the source of a repeat? Copies keep Random there
@@ -211,6 +215,7 @@ impl<'a> Comparison<'a> {
             weights: HashMap::new(),
             grouped: HashMap::new(),
             steps_differ: false,
+            uncompared: false,
             only_keys: false,
             in_source: false,
         }
@@ -292,8 +297,11 @@ impl Comparison<'_> {
                 if keys.len() > art.len() || (!placed && !self.same_ends(keys, art, effects)) {
                     return false;
                 }
-                // The keys tell what they can where the group is refused.
-                let Some(group) = self.grouped(a) else { return !placed || self.same_ends(keys, art, effects) };
+                // The keys at the ends alone do not tell this blend from another one.
+                let Some(group) = self.grouped(a) else {
+                    self.uncompared = true;
+                    return false;
+                };
                 let made = group.children().map_or(&[][..], Vec::as_slice);
                 if placed && !self.same_ends(made, art, effects) {
                     return false;
@@ -354,7 +362,7 @@ impl Comparison<'_> {
             1 + anchors.div_ceil(objects.max(1))
         };
         let each = blend.children().into_iter().flatten().map(|key| size(key)).max().unwrap_or(1);
-        // Half of what is left stays for the comparisons, which go by the keys at the ends without the group.
+        // Half of what is left stays for the comparisons.
         let takes = |objects: usize| {
             let steps = objects.saturating_mul(each);
             steps <= MAX_COMPARED.saturating_sub(self.compared.get()) / 2 && self.takes(steps)
@@ -1228,6 +1236,26 @@ mod tests {
         let group = Arc::make_mut(&mut Arc::make_mut(&mut art[2]).children_mut().unwrap()[1]);
         group.children_mut().unwrap().remove(1);
         assert_eq!(copies_among(&art, &Cell::new(0)), [(2, 0)], "a copy without room for a step");
+    }
+
+    /// With too few steps left to compare all of a blend, its copy belongs to no member, and never to a
+    /// blend below it with the same first and last key.
+    #[test]
+    fn a_copy_of_a_blend_too_large_to_compare_belongs_to_no_other_blend() {
+        let blend = |id: u64, middle: f64, steps: u32| {
+            let spec = crate::live::BlendSpec { spacing: crate::live::BlendSpacing::Steps(steps), ..Default::default() };
+            let keys = vec![square(id + 1, 0.0), moved(&square(id + 2, middle)), square(id + 3, 40.0)];
+            Node::new(NodeId(id), NodeKind::Blend { children: keys, spec: Box::new(spec) })
+        };
+        for (what, below) in [("another key", blend(10, 15.0, 2)), ("fewer steps", blend(10, 20.0, 1)), ("more steps", blend(10, 20.0, 9))] {
+            let art = marked_art(&[Arc::new(below), raise(blend(20, 20.0, 2)), square(3, 5.0)]);
+            for left in 0..2000 {
+                let found = copies_among(&art, &Cell::new(MAX_COMPARED - left));
+                assert!(found.is_empty() || found == [(3, 1)], "{what} below, {left} steps left: {found:?}");
+            }
+            assert_eq!(copies_among(&art, &Cell::new(MAX_COMPARED)), [], "{what} below, no steps left");
+            assert_eq!(copies_among(&art, &Cell::new(MAX_COMPARED - 100_000)), [(3, 1)], "{what} below, enough steps left");
+        }
     }
 
     /// The copy of a symbol instance belongs to the member with its own changes to the symbol's art, and

@@ -201,7 +201,13 @@ struct Group {
     other_relatives: Vec<String>,
     /// `other_relatives` as a set, looked up for every object added to the group.
     relatives_seen: std::collections::HashSet<String>,
+    /// Placed documents refreshed after a save of their file: the links that lead to it. One with the
+    /// same path and content and another link stays as it is.
+    matched: Option<Arc<StoredLinks>>,
 }
+
+/// Links as they are stored: each path with its relative path.
+type StoredLinks = std::collections::HashSet<(String, Option<String>)>;
 
 impl Group {
     /// The objects showing the file, their copies in the art of symbol variants after them.
@@ -302,6 +308,7 @@ fn groups_where(d: &Document, ids: Option<&[NodeId]>, include: impl Fn(&Node, Op
                 plate_files,
                 other_relatives: vec![],
                 relatives_seen: Default::default(),
+                matched: None,
             });
             out.len() - 1
         });
@@ -1978,12 +1985,13 @@ fn read_for(d: &Document, f: &mut Found, g: &Group, cmd: &str, reads: &mut Image
 }
 
 /// Objects `ids` show what was read (see [`install`], [`install_document`]), and with `also`, the
-/// objects outside the layer tree that show group `also`'s content.
+/// objects outside the layer tree that show group `also`'s content (of placed documents, only those
+/// with one of its `matched` links when it has them).
 fn install_read(d: &mut Document, ids: &[NodeId], read: Read, force: Option<Preserve>, also: Option<&Group>) -> Result<()> {
-    let also = also.map(|g| (g.link.path.as_str(), g.key.as_str()));
+    let shown = also.map(|g| (g.link.path.as_str(), g.key.as_str()));
     match read {
-        Read::Image(r) => install(d, ids, r, force, also),
-        Read::Document(link, src) => install_document(d, ids, &link, &src, force, also),
+        Read::Image(r) => install(d, ids, r, force, shown),
+        Read::Document(link, src) => install_document(d, ids, &link, &src, force, shown, also.and_then(|g| g.matched.as_deref())),
     }
 }
 
@@ -2378,7 +2386,8 @@ impl Nested<'_> {
 /// Placed documents `ids` (in the layers or outside them) show `src`, read from the file `link`
 /// points at, each placed as its Placement Options say (`force`: as that Preserve choice says,
 /// whatever they say); with `also` (a file's path and the content shown), so do the placed
-/// documents outside the layer tree that show that content.
+/// documents outside the layer tree that show that content, of them only those whose link is in
+/// `matched` when it is given.
 fn install_document(
     d: &mut Document,
     ids: &[NodeId],
@@ -2386,6 +2395,7 @@ fn install_document(
     src: &super::place::document::Source,
     force: Option<Preserve>,
     also: Option<(&str, &str)>,
+    matched: Option<&StoredLinks>,
 ) -> Result<()> {
     let mut clips = vec![];
     let (w, h) = (src.frame.width(), src.frame.height());
@@ -2395,8 +2405,11 @@ fn install_document(
     };
     let nested = nested_ids(d, ids);
     if also.is_some() || !nested.is_empty() {
-        let pick =
-            |n: &Node| matches!(n.kind, NodeKind::PlacedDocument(_)) && (nested.contains(&n.id) || also.is_some_and(|also| shows(n, also, true)));
+        let pick = |n: &Node| {
+            let NodeKind::PlacedDocument(p) = &n.kind else { return false };
+            let leads = || matched.is_none_or(|links| links.contains(&stored_link(&p.link)));
+            nested.contains(&n.id) || also.is_some_and(|also| shows(n, also, true) && leads())
+        };
         let mut make = |n: &Node, _: Option<(&PathData, FillRule)>| {
             let mut n = n.clone();
             let mut clip = ClipTo::Keep;
@@ -3681,7 +3694,7 @@ fn show_again(d: &mut Document, g: &Group, first: &Document, was: &Node, laid_ou
                 return true;
             }
             let src = super::place::document::Source::shown_by(p, blob, d.color_mode);
-            install_document(d, &g.ids, &p.link, &src, force, Some((&g.link.path, &g.key))).is_ok()
+            install_document(d, &g.ids, &p.link, &src, force, Some((&g.link.path, &g.key)), None).is_ok()
         }
         _ => false,
     }
@@ -3738,27 +3751,40 @@ fn set_links(d: &mut Document, ids: &[NodeId], link: &LinkInfo) {
     }
 }
 
-/// Whether `link` resolves to `path` within the caller's read scope.
+/// `link` as [`StoredLinks`] holds it.
+fn stored_link(link: &LinkInfo) -> (String, Option<String>) {
+    (link.path.clone(), link.relative.clone())
+}
+
+/// Whether `link` resolves to `path` within the caller's read scope. On Windows the letter case of
+/// paths does not count ([`super::findfiles::same_path`]).
 fn leads_to(st: &crate::DocState, link: &LinkInfo, path: &str) -> bool {
-    let is_path = |place: String| Path::new(&place) == Path::new(path);
+    let is_path = |place: String| super::findfiles::same_path(Path::new(&place), Path::new(path));
     let base = LinkBase::of(st);
     places(link, base).any(is_path) && as_caller(st, || located_path(link, base)).is_some_and(is_path)
 }
 
-/// Whether any placement resolves to `path` from another stored path, and the IDs of all
-/// placements that store `path` or resolve there.
-fn placed_targets(st: &crate::DocState, path: &str) -> (bool, Vec<NodeId>) {
-    let mut found_elsewhere = false;
-    let mut ids = vec![];
+/// The placements that store a path or resolve there.
+#[derive(Default)]
+struct PlacedTargets {
+    /// Whether one of them resolves there from another stored path.
+    found_elsewhere: bool,
+    ids: Vec<NodeId>,
+    links: StoredLinks,
+}
+
+/// The placements that store `path` or resolve there, with those in the art of symbol variants.
+fn placed_targets(st: &crate::DocState, path: &str) -> PlacedTargets {
+    let mut found = PlacedTargets::default();
     with_brush_art(&st.doc).visit_placed(|node, placed| {
-        if placed.link.path == path {
-            ids.push(node.id);
-        } else if leads_to(st, &placed.link, path) {
-            found_elsewhere = true;
-            ids.push(node.id);
+        let stores = placed.link.path == path;
+        if stores || leads_to(st, &placed.link, path) {
+            found.found_elsewhere |= !stores;
+            found.ids.push(node.id);
+            found.links.insert(stored_link(&placed.link));
         }
     });
-    (found_elsewhere, ids)
+    found
 }
 
 /// Placed documents of the document saved at `path` (document `saved` of `s`) in the other open
@@ -3773,8 +3799,8 @@ pub(crate) fn refresh_placed(s: &mut Session, saved: u64, path: &str) {
         .enumerate()
         .filter(|(_, st)| st.uid != saved)
         .filter_map(|(i, st)| {
-            let (found_elsewhere, ids) = placed_targets(st, &path);
-            (!ids.is_empty()).then_some((i, found_elsewhere, ids))
+            let found = placed_targets(st, &path);
+            (!found.ids.is_empty()).then_some((i, found))
         })
         .collect();
     if targets.is_empty() {
@@ -3783,15 +3809,15 @@ pub(crate) fn refresh_placed(s: &mut Session, saved: u64, path: &str) {
     // Each document is updated as the active one, through its own profiles, without switching
     // tools.
     let back = s.active;
-    for (i, found_elsewhere, ids) in targets {
+    for (i, found) in targets {
         s.active = Some(i);
         s.sync_front_profiles();
         // A file that can't be read leaves what its objects show: links.check reports it.
-        if found_elsewhere {
+        if found.found_elsewhere {
             let roots = caller_roots(&s.documents()[i]);
-            let _ = crate::file_access::confine(roots.as_ref(), || update_where(s, Some(ids), None));
+            let _ = crate::file_access::confine(roots.as_ref(), || update_where(s, Some(found.ids), None, Some(Arc::new(found.links))));
         } else {
-            let _ = update_where(s, None, Some(&path));
+            let _ = update_where(s, None, Some(&path), None);
         }
     }
     s.active = back;
@@ -4060,7 +4086,7 @@ fn check(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn update(s: &mut Session, p: &Value) -> Result<Value> {
-    update_where(s, ids_param(p, "ids", "links.update")?, None)
+    update_where(s, ids_param(p, "ids", "links.update")?, None, None)
 }
 
 /// Does an image read again for group `g` show its inks through the CMYK profile its file embeds?
@@ -4097,15 +4123,17 @@ fn refreshed_profile_note<'a>(d: &Document, g: &Group, read: &'a Read) -> Option
 /// Update Links in the active document of `s` for objects `ids` (default: the linked files that
 /// changed or show their preview), or with `path`, for the placed documents of the file at `path`
 /// whatever their status. The objects in symbols, graph designs, patterns and opacity masks that
-/// show the same content are read again too.
-fn update_where(s: &mut Session, ids: Option<Vec<NodeId>>, path: Option<&str>) -> Result<Value> {
+/// show the same content are read again too, of the placed documents there only those with a link in
+/// `matched` when it is given.
+fn update_where(s: &mut Session, ids: Option<Vec<NodeId>>, path: Option<&str>, matched: Option<Arc<StoredLinks>>) -> Result<Value> {
     let st = s.doc()?;
     let (mut reads, mut missing) = (vec![], vec![]);
     let mut warnings = vec![];
     let mut profile_notes = ProfileNotes::default();
     let mut image_reads = ImageReads::new();
     let asked = ids.is_some() || path.is_some();
-    for g in groups(&st.doc, ids.as_deref()).into_iter().filter(|g| path.is_none_or(|p| g.document.is_some() && g.link.path == p)) {
+    for mut g in groups(&st.doc, ids.as_deref()).into_iter().filter(|g| path.is_none_or(|p| g.document.is_some() && g.link.path == p)) {
+        g.matched.clone_from(&matched);
         vectorcraft_doc::cancel::check()?;
         match probe(&g, LinkBase::of(st)) {
             (Status::Missing, _) | (_, None) => missing.extend(ids_json(&g.ids)),

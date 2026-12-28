@@ -1389,6 +1389,14 @@ fn letter_before_mark<'a>(earlier: impl Iterator<Item = (char, &'a CharStyle, &'
     String::new()
 }
 
+/// The marks that follow a mark changed from style `old` to `new` in one run with it once it has its
+/// old font back. `later` gives the characters after the mark with their old and new styles.
+fn marks_after<'a>(later: impl Iterator<Item = (char, &'a CharStyle, &'a CharStyle)>, old: &CharStyle, new: &CharStyle) -> String {
+    let mut restored = new.clone();
+    restore_font(&mut restored, old);
+    later.take_while(|(c, before, after)| is_combining_mark(*c) && std::ptr::eq(*before, old) && **after == restored).map(|(c, ..)| c).collect()
+}
+
 /// Restores the old font where it covers glyphs the new font lacks, including carried faces.
 /// Keeps letters and their marks together where possible and returns the protected byte ranges.
 pub(crate) fn protect_missing_glyphs(before: &TextObject, after: &mut TextObject) -> Vec<(usize, usize)> {
@@ -1468,11 +1476,13 @@ pub(crate) fn protect_missing_glyphs(before: &TextObject, after: &mut TextObject
         let keep_together = new_joins
             && cluster.iter().all(|(_, _, old, _)| can_join(first_old, *old))
             && covers(first_old, old_first, &drawn(cluster), old_whole) == Some(true);
-        // The old font can draw the letter with its marks and lack the marks alone.
+        // The old font can draw the letter with its marks, those after the change included, and lack
+        // the marks alone.
         let rejoins = !letter.is_empty() && old_whole && {
             let small = first_new.0.small_caps.is_some() && old_first.is_lowercase();
-            let letter = vectorcraft_text::cased_text(&letter, first_new.0.digits, capitals || small);
-            covers(first_old, old_first, &(letter + &drawn(cluster)), true) == Some(true)
+            let later = marks_after(rest.iter().map(|(_, c, old, new)| (*c, old.0, new.0)), first_old.0, first_new.0);
+            let cased = |text: &str| vectorcraft_text::cased_text(text, first_new.0.digits, capitals || small);
+            covers(first_old, old_first, &(cased(&letter) + &drawn(cluster) + &cased(&later)), true) == Some(true)
         };
         // Composite layout splits each run into graphemes independently.
         let (mut old_start, mut new_start) = ((first_old.0, old_first, cluster_at), (first_new.0, first));
