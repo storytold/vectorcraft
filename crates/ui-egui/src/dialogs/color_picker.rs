@@ -363,6 +363,7 @@ pub(crate) fn follow_swatch_renames(app: &mut VectorcraftApp) {
     for change in changes {
         let uid = change.document;
         crate::panels::swatches::follow_swatch_edit(app, uid, &change.edit);
+        crate::panels::find_replace_art::follow_swatch_edit(app, uid, &change.edit);
         for open in &mut app.color_dialogs.pickers {
             if matches!(&open.target, Target::Fill { document: Some(document), .. } | Target::Stroke { document: Some(document), .. } if *document == uid)
                 && let Unchanged::Paint(Paint::Solid { swatch: Some(name), .. }) = &mut open.unchanged
@@ -1955,16 +1956,9 @@ fn commit(app: &mut VectorcraftApp, open: &Open, preview: LivePreview, picked: &
         }
     }
     if let Target::FindReplaceArt { row_id, is_replace, .. } = open.target {
-        let hex = picked_color(picked).to_hex();
-        let panel = &mut app.ui.find_replace_art_panel;
-        if let Some(row) = panel.conditions.iter_mut().find(|r| r.id == row_id) {
-            if is_replace {
-                row.replace_color = hex;
-            } else {
-                row.find_color = hex;
-            }
-            panel.status = None;
-        }
+        // `art.replace` stores an RGB color in the document's model.
+        let pick = crate::color_fields::ColorPick::color(picked_color(picked));
+        crate::panels::find_replace_art::set_color(app, row_id, is_replace, pick);
         return Ok(());
     }
     if let Target::ActionStudio { entry, .. } = open.target {
