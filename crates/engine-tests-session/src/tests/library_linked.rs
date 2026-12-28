@@ -207,7 +207,10 @@ fn two_sessions_place_one_linked_file() {
     let g = add(&mut s, "Logo", 20.0);
     let place = json!({"kind": "graphic", "item": g, "place": "linked"});
     let mut other = session(&dir);
+    let mut third = session(&dir);
     run(&mut other, "library.use", place.clone());
+    let file = files(&dir).remove(0).to_string_lossy().to_string();
+    assert_eq!(third.libraries.linked_graphic(&file), Some(("Brand", g.as_str())), "Edit Original finds the graphic");
     run(&mut s, "library.use", place.clone());
     assert_eq!(files(&dir).len(), 1);
     widen(&mut s, "Brand", &g);

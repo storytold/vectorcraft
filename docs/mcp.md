@@ -13594,7 +13594,7 @@ document linked to a file instead (→ `{kind, ids, linked: true, warning?}`), o
 `Linked Graphics` in the library folder the first time and is the graphic's from then on: a save of the graphic writes it
 again, and the Links panel shows the link as modified or updates it in its bounds, as Preferences › File Handling › Update Links says.
 When the graphic is saved but the file can't be written, `document.save` replies with a warning and the link keeps the
-art from before; the next save writes the file, also when nothing changed since or after a restart.
+art from before; the next save tries again, also when nothing changed since or after a restart.
 `links.*`, exports and Package treat the link as any other. It follows the graphic when the graphic or its library is
 renamed (the Links panel goes on showing the file's name, which starts with the graphic's first name) and when the graphic
 is moved to another library, also when that library has the same art already: the graphic there then has both files. A

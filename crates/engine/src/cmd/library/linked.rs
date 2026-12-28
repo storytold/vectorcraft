@@ -61,10 +61,17 @@ impl Libraries {
         self.dir.is_some()
     }
 
-    /// The graphic whose linked file is the file at `path`, as (its library's id, its id).
-    pub fn linked_graphic(&self, path: &str) -> Option<(&str, &str)> {
+    /// The graphic whose linked file is the file at `path`, as (its library's id, its id), also when
+    /// another window linked or moved it since the libraries were read.
+    pub fn linked_graphic(&mut self, path: &str) -> Option<(&str, &str)> {
         let name = std::path::Path::new(path).file_name()?.to_str()?;
-        let is_file = |file: &str| file.eq_ignore_ascii_case(name) && self.linked_path(file).is_some_and(|own| fileio::same_file(&own, path));
+        if !self.linked_path(name).is_some_and(|own| fileio::same_file(&own, path)) {
+            return None;
+        }
+        for id in self.libs.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>() {
+            self.refresh_links(&id);
+        }
+        let is_file = |file: &str| file.eq_ignore_ascii_case(name);
         self.libs.iter().find_map(|(id, lib)| {
             let g = lib.graphics.iter().find(|g| g.linked_files.iter().any(|file| is_file(file)))?;
             Some((id.as_str(), g.id.as_str()))
