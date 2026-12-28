@@ -241,10 +241,10 @@ fn graph_dialogs_keep_their_controls_in_a_narrow_window() {
     }
 }
 
-/// Graph Data keeps each Cell Style caption on the line of its number field as the rows wrap.
+/// In a narrow window Graph Data moves Column Width under Number of Decimals, and each caption keeps its number field on
+/// its line.
 #[test]
 fn graph_data_keeps_number_fields_beside_their_captions() {
-    // At 220 points the Column Width pair has to wrap below the Number of Decimals pair.
     for width in [420.0, 340.0, 280.0, 220.0] {
         let h = over_a_graph(width, "graph.setData");
         let shown = drawn(&h);
@@ -253,6 +253,8 @@ fn graph_data_keeps_number_fields_beside_their_captions() {
             let field = h.get_by_role_and_label(egui::accesskit::Role::SpinButton, label).rect();
             assert!(beside(caption, field), "Graph Data at {width} points: `{label}` and its number field share a line: {caption:?}, {field:?}");
         }
+        let (decimals, column_width) = (one(&shown, "Number of Decimals"), one(&shown, "Column Width"));
+        assert!(column_width.top() > decimals.bottom(), "Graph Data at {width} points: Column Width under Number of Decimals");
     }
 }
 
