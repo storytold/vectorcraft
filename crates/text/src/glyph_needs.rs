@@ -46,16 +46,17 @@ impl GlyphNeeds {
         self.clusters.extend(other.clusters);
     }
 
-    /// Does `face` draw all of it: does it have a glyph for each character, or for the letter that a
-    /// letter and its marks compose into ([`FontFace::undrawn_in_cluster`])?
+    /// Does `face` have a glyph for each character, or for the letter that a letter and its marks
+    /// compose into ([`FontFace::undrawn_in_cluster`])? White space may be missing from it, also under a
+    /// mark.
     pub fn met_by(&self, face: &FontFace) -> bool {
         let map = face.character_map();
         let has = |c| map.as_ref().is_some_and(|m| m.map(c).is_some());
         self.chars.iter().all(|&c| has(c)) && self.clusters.iter().all(|c| crate::coverage::undrawn(c, true, has).iter().all(|c| c.is_whitespace()))
     }
 
-    /// The characters whose glyphs `face` can draw it with: those typed, and those of
-    /// [`FontFace::composed_in_cluster`].
+    /// The characters that `face` can use to draw it: those typed, which it may have no glyph for, and
+    /// those of [`FontFace::composed_in_cluster`].
     pub fn drawn_in<'a>(&'a self, face: &'a FontFace) -> impl Iterator<Item = char> + 'a {
         let clusters = self.clusters.iter().flat_map(|c| visible_chars(c).chain(face.composed_in_cluster(c)));
         self.chars.iter().copied().chain(clusters)

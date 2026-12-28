@@ -824,9 +824,10 @@ impl ThreadFont {
 
 /// What a subset needs to draw the type of `texts` in the family and style of each of `fonts`.
 fn glyph_needs_by_font<'a>(texts: &[&'a TextObject], fonts: &[ThreadFont]) -> HashMap<(&'a str, &'a str), GlyphNeeds> {
+    let carried: HashSet<_> = fonts.iter().map(|f| (f.reference.family.as_str(), f.reference.style.as_str())).collect();
     let mut by_font = HashMap::<_, GlyphNeeds>::new();
     for &t in texts {
-        for (st, needs) in GlyphNeeds::by_style(&t.runs, |st| fonts.iter().any(|f| f.matches(st))) {
+        for (st, needs) in GlyphNeeds::by_style(&t.runs, |st| carried.contains(&(st.font_family.as_str(), st.font_style.as_str()))) {
             by_font.entry((st.font_family.as_str(), st.font_style.as_str())).or_default().extend(needs);
         }
     }

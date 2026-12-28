@@ -43,7 +43,7 @@ pub(super) fn editable(n: &Node) -> Option<&TextObject> {
         // The type layer names one font per run: a character its font lacks (a capital, in All
         // Caps) would be drawn with another. Breaks, joiners and variation selectors draw no glyph
         // of their own, nor does a mark that its letter composes with into a letter the font has.
-        && t.runs.iter().all(|r| face(&r.style).is_some())
+        && t.runs.iter().all(|r| r.text.is_empty() || face(&r.style).is_some())
         && vectorcraft_text::undrawn_in_runs(&t.runs, face).is_empty();
     plain.then_some(&**t)
 }

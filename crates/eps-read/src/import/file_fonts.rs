@@ -629,6 +629,24 @@ mod tests {
         assert_eq!(page.taken(&TextObject::point(kurbo::Point::ORIGIN, "fi", style), false).len(), 1);
     }
 
+    /// A letter and a mark that compose into a ligature component are drawn with its empty glyph.
+    #[test]
+    fn a_composed_ligature_component_cannot_supply_a_standalone_glyph() {
+        use vectorcraft_text::{FileLigature, build_merged_file_font};
+
+        let name = ("Page Font".to_owned(), "Regular".to_owned());
+        let info = FileFontInfo { family: name.0.clone(), style: name.1.clone(), ..Default::default() };
+        let ligatures = [FileLigature { text: "éf".to_owned(), outline: glyph('f').outline, advance: 850.0 }];
+        let bytes = build_merged_file_font(&info, &[], &[glyph('c'), glyph('e')], &ligatures).unwrap();
+        let blob = ImageBlob::new(FILE_FONT_MIME, bytes);
+        let face = FontDb::global().keep_file_font(&blob).unwrap();
+        assert!(face.covers('é'), "the font maps é for its ligature");
+        let page = PageFonts { fonts: HashMap::from([(name.clone(), vec![(blob, face)])]) };
+        let style = CharStyle { font_family: name.0, font_style: name.1, ..Default::default() };
+        assert!(page.taken(&TextObject::point(kurbo::Point::ORIGIN, "e\u{301}", style.clone()), false).is_empty());
+        assert_eq!(page.taken(&TextObject::point(kurbo::Point::ORIGIN, "ec", style), false).len(), 1);
+    }
+
     /// A glyph too far out to be written isn't in the kept font, so the license of its program doesn't
     /// restrict the font, whether it is shown before or after the glyphs the font has. With a glyph
     /// that is written beside it, it does.
