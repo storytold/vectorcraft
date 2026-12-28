@@ -80,7 +80,7 @@ fn an_image_reads_the_same_with_other_data_round_its_codestream() {
 
 #[test]
 fn a_partial_codestream_header_can_cross_the_first_read_boundary() {
-    let noise: Vec<u8> = (0..200 * 200 * 4u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8 | u8::from(i % 4 == 3) * 255).collect();
+    let noise: Vec<u8> = (0..200 * 200 * 4u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8 | (u8::from(i % 4 == 3) * 255)).collect();
     let bare = jxl(200, 200, ColorSpace::RGBA, BitDepth::Eight, &noise);
     let want = decode(&bare, 1 << 24).unwrap();
     assert_eq!(want.0.as_raw(), &noise);
