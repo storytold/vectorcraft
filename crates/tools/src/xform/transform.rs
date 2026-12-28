@@ -757,11 +757,8 @@ impl Tool for TransformTool {
                     Some(d) if d.began && d.pivot => Some(self.snap_dragged_point(cx, p).0),
                     _ => None,
                 };
-                // Pointer input can release a one-drag axis without sending its final drag sample.
-                let axis_end = self
-                    .drag
-                    .filter(|d| d.began && d.draws_axis && p - d.start != d.moved)
-                    .map(|_| self.snap.as_ref().map_or(p, |s| s.snap_hit(cx, p).0));
+                // A one-drag axis ends where the button goes up, with Shift as it is then.
+                let axis_end = self.drag.filter(|d| d.began && d.draws_axis).map(|_| self.snap.as_ref().map_or(p, |s| s.snap_hit(cx, p).0));
                 // The levels end with the drag, but its release may work out the turn again.
                 let (level, copy_level) = (self.level.take(), self.copy_level.take());
                 let Some(mut d) = self.end_drag() else { return vec![] };
@@ -2604,10 +2601,13 @@ mod tests {
         s.add(id);
         let p = paint();
         let c = one_drag(&d, &s, &p, true);
-        for (to, mods) in [((300.0, 50.0), Mods::default()), ((300.0, 55.0), Mods { shift: true, ..Mods::default() })] {
+        let shift = Mods { shift: true, ..Mods::default() };
+        for (last, to, mods) in
+            [((250.0, 20.0), (300.0, 50.0), Mods::default()), ((250.0, 20.0), (300.0, 55.0), shift), ((300.0, 55.0), (300.0, 55.0), shift)]
+        {
             let mut t = TransformTool::new(TransformKind::Reflect);
             t.pointer(&c, &ev(PointerKind::Down, 250.0, 50.0));
-            t.pointer(&c, &ev(PointerKind::Drag, 250.0, 20.0));
+            t.pointer(&c, &ev(PointerKind::Drag, last.0, last.1));
             let up = t.pointer(&c, &ev(PointerKind::Up, to.0, to.1).with_mods(mods));
             assert_eq!(up.last(), Some(&Action::Commit));
             // The axis is horizontal, through y = 50.
