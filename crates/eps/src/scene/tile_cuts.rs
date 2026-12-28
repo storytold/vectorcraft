@@ -314,7 +314,13 @@ impl Scene<'_> {
             return None;
         }
         let members: Vec<&Node> = art.iter().collect();
-        self.find_whole((node, clips, settled), &members, Depth { nest: depth.nest + 1, ..depth.deeper() }, depth.nest, found)
+        let before = found.pieces.len();
+        self.find_whole((node, clips, settled), &members, Depth { nest: depth.nest + 1, ..depth.deeper() }, depth.nest, found)?;
+        // On a plate the art without its ink is left out as it is drawn.
+        if self.tiles_keep_below && st.overprint {
+            found.pieces.iter_mut().skip(before).for_each(|p| p.opaque = false);
+        }
+        Some(())
     }
 
     /// [`Self::find_pieces`] of the members `children` of a clipping group, as [`Self::clip_group`] draws
