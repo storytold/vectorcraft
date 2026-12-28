@@ -1538,6 +1538,27 @@ fn image_parts_stacked_over_a_letter_join_it_and_rows_read_in_order() {
 }
 
 #[test]
+fn retype_does_not_mix_rows_inside_an_image_frame() {
+    use kurbo::{Rect, Shape};
+
+    let top_left = Rect::new(10.0, 10.0, 18.0, 22.0);
+    let top_right = Rect::new(30.0, 10.0, 38.0, 22.0);
+    let bottom_left = Rect::new(10.0, 35.0, 18.0, 47.0);
+    let bottom_right = Rect::new(30.0, 35.0, 38.0, 47.0);
+    let mut frame = Rect::new(0.0, 0.0, 50.0, 58.0).to_path(0.1);
+    frame.extend(Rect::new(3.0, 3.0, 47.0, 55.0).path_elements(0.1));
+    let mut counter = top_right.to_path(0.1);
+    counter.extend(Rect::new(32.0, 12.0, 36.0, 20.0).path_elements(0.1));
+    let parts = vec![frame, bottom_left.to_path(0.1), counter, bottom_right.to_path(0.1), top_left.to_path(0.1)];
+    let mut truncated = false;
+    let letters = super::image::letters_of(parts, |_| true, &mut truncated).unwrap();
+
+    assert_eq!(letters.iter().map(Shape::bounding_box).collect::<Vec<_>>(), [top_left, top_right, bottom_left, bottom_right]);
+    assert_eq!(letters[1].subpaths().count(), 2, "the letter keeps its counter");
+    assert!(!truncated);
+}
+
+#[test]
 fn a_mark_raised_over_lowercase_letters_reads_in_their_row() {
     use kurbo::Shape;
     let rect = |x0: f64, y0: f64, x1: f64, y1: f64| kurbo::Rect::new(x0, y0, x1, y1).to_path(0.1);
