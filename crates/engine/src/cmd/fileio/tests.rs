@@ -261,6 +261,47 @@ fn the_one_color_of_a_pattern_is_a_fill_its_art_paints() {
     assert!(wrong.is_empty(), "{wrong:?}");
 }
 
+#[test]
+fn save_for_web_ignores_slices_in_temporary_edit_layers() {
+    use crate::cmd::webexport::{SliceScope, WebFormat, WebSettings, export_files};
+    use craft_geom::{Affine, Rect, shapes};
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Document, MaskEdit, Node, SymbolEdit};
+
+    for mask in [false, true] {
+        let mut doc = Document::new(32.0, 32.0);
+        let square = |id, rect| Node::path(id, shapes::rectangle(rect), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        let owner = doc.alloc_id();
+        doc.insert(Some(doc.layers[0].id), 0, square(owner, Rect::new(2.0, 2.0, 30.0, 30.0))).unwrap();
+        let layer = doc.add_layer(Some("Editing"));
+        let mut sliced = square(doc.alloc_id(), Rect::new(10.0, 10.0, 20.0, 20.0));
+        sliced.extras_mut().slice = Some(Box::default());
+        doc.insert(Some(layer), 0, sliced).unwrap();
+        if mask {
+            doc.mask_edit = Some(MaskEdit { object: owner, layer });
+        } else {
+            doc.symbol_edit = Some(SymbolEdit {
+                symbol: "Artwork".into(),
+                layer,
+                instance: None,
+                xf: Affine::IDENTITY,
+                group: false,
+                changed: false,
+                back_isolation: None,
+                back_layer: None,
+            });
+        }
+        assert_eq!(doc.object_slices().len(), 1);
+        assert!(vectorcraft_render::encode::output_slice_layout(&doc).is_empty());
+        for clip_to_artboard in [false, true] {
+            let settings = WebSettings { format: WebFormat::Png24, slices: SliceScope::All, clip_to_artboard, ..Default::default() };
+            let saved = export_files(&doc, &[], &settings, false, "drawing", [2026, 12, 28, 0, 0, 0]).unwrap();
+            assert_eq!(saved.files.len(), 1, "mask {mask}, clip to artboard {clip_to_artboard}");
+            assert!(saved.files[0].whole);
+        }
+    }
+}
+
 /// Save for Web, the pictures drawn as a PNG export draws them, the embedded preview, the bounds of
 /// the art and the crop of a selection leave template sublayers out of a layer's own appearance too.
 #[test]
