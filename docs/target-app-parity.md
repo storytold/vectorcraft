@@ -459,7 +459,7 @@ Performance changes count as improvements to existing workflows.
 | Color, swatches, gradients, patterns and mesh | Color choices skip pattern-only libraries ([#13379](https://github.com/storytold/vectorcraft/pull/13379)); translated swatch names and inline renaming ([#13441](https://github.com/storytold/vectorcraft/pull/13441), [#13456](https://github.com/storytold/vectorcraft/pull/13456)) | Spot plates in some PDF gradients, freeform and mixed spot gradients in SVG |
 | Strokes, brushes and width profiles | Paintbrush query reuse ([#13420](https://github.com/storytold/vectorcraft/pull/13420)); brushes used by styles are retained ([#13012](https://github.com/storytold/vectorcraft/pull/13012)) | No missing feature is known |
 | Appearance, transparency, styles and masks | Clear clipping on layers left with ruler guides ([#13375](https://github.com/storytold/vectorcraft/pull/13375)); clipping effect bounds are kept when separate type paint is grouped ([#13325](https://github.com/storytold/vectorcraft/pull/13325)) | No missing feature is known |
-| Type core | Browser session font files ([#13217](https://github.com/storytold/vectorcraft/pull/13217)); inline graphics draw in reshaped type ([#13108](https://github.com/storytold/vectorcraft/pull/13108)) | Hyphenation without a Language pack for some languages, some color font glyphs, split caret on paths and at warichu boundaries, plus composer choice and diacritic positions in `.ai`, EPS, and PDF exchange |
+| Type core | Browser session font files ([#13217](https://github.com/storytold/vectorcraft/pull/13217)); inline graphics draw in reshaped type ([#13108](https://github.com/storytold/vectorcraft/pull/13108)) | Hyphenation without a Language pack for some languages, some color font glyphs, split caret at warichu boundaries, plus composer choice and diacritic positions in `.ai`, EPS, and PDF exchange |
 | Advanced type | Retype ranks loaded fonts for raster lettering ([#13471](https://github.com/storytold/vectorcraft/pull/13471)); favorite matches and variable CFF2 export ([#13462](https://github.com/storytold/vectorcraft/pull/13462), [#13020](https://github.com/storytold/vectorcraft/pull/13020)) | Retype panel ranking for compound outlined words and near matches for outlines in installed fonts that are not loaded |
 | Symbols, blends, envelopes, Repeat and perspective | Blend Options creates blends ([#11297](https://github.com/storytold/vectorcraft/pull/11297)); Smooth Color opacity steps and linked duplicates ([#13114](https://github.com/storytold/vectorcraft/pull/13114), [#13358](https://github.com/storytold/vectorcraft/pull/13358)) | Brush interpolation in blends |
 | Image Trace, graphs and image tools | Local tracing with photo presets and Paths and Corners controls | Automatic Mockup surfaces, preview of an untraced image in the web app |
@@ -846,7 +846,7 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 
 - color fonts: CPAL palette variables, some bitmap glyph types, and color glyphs in ruby;
 
-- Middle Eastern type: the split caret is not shown on paths or at warichu boundaries, and `.ai`, EPS and PDF files carry no composer choice or diacritic positions
+- Middle Eastern type: the split caret is not shown at warichu boundaries, and `.ai`, EPS and PDF files carry no composer choice or diacritic positions
 
 <a id="parity-area-type-core-basis"></a>
 
