@@ -119,17 +119,14 @@ pub(crate) fn check(app: &mut VectorcraftApp) -> Result<Value, String> {
         let at_start = app.updates_rt.startup_wait.take().is_some();
         app.updates_rt.startup_done = true;
         if app.updates_rt.allowed && vectorcraft_engine::file_access::process_confined() {
-            // Explicit checks always report why updates are unavailable, even before the
-            // startup delay expires. Automatic startup checks run separately in tick.
+            // Explicit checks always give the reason to both the window and the requesting client.
+            let reason = tl!("This window runs with the folders automation may use set, and an update would start again without them. Update from a window started without them.").to_string();
             dialogs.with(|h| {
                 if !h.is_open::<HostedAlert>() {
-                    h.open(HostedAlert::new(Alert::new(
-                        tl!("VectorCraft Updates").to_string(),
-                        tl!("This window runs with the folders automation may use set, and an update would start again without them. Update from a window started without them.").to_string(),
-                    )));
+                    h.open(HostedAlert::new(Alert::new(tl!("VectorCraft Updates").to_string(), reason.clone())));
                 }
             });
-            return Ok(Value::Null);
+            return Err(reason);
         }
         let Some(updater) = app.updates_rt.updater() else {
             // A nightly's updates are the Launcher's: say so, rather than offer a stable release
