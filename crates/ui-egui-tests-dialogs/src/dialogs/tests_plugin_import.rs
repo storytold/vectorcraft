@@ -26,11 +26,10 @@ fn filter_exts(requests: &[craft::host::PickRequest], name: &str) -> Option<Vec<
     requests.last()?.filters.iter().find(|f| f.name == name).map(|f| f.extensions.clone())
 }
 
-/// Opens `path` with the test importer through the control channel.
-fn open_with(app: &mut VectorcraftApp, tx: &Sender<ControlRequest>, path: &str) -> serde_json::Value {
+/// Sends a request through the control channel and returns its reply.
+fn request(app: &mut VectorcraftApp, tx: &Sender<ControlRequest>, method: &str, params: serde_json::Value) -> serde_json::Value {
     let ctx = app.ui_ctx().clone().unwrap();
-    let params = json!({"command": "file.openWith", "params": {"importer": "plugin.test.ui.svgreader", "path": path}});
-    let (req, reply) = ControlRequest::new("engine.execute", params);
+    let (req, reply) = ControlRequest::new(method, params);
     tx.send(req).unwrap();
     app.run_control(&ctx);
     reply.try_recv().unwrap()
@@ -73,10 +72,18 @@ fn open_with_lists_importers_and_opens_a_file_with_one() {
     std::fs::copy(&svg, root.join("a.svg")).unwrap();
     let (tx, rx) = std::sync::mpsc::channel();
     let mut confined = self::app().with_control(rx).with_automation_roots(AutomationRoots::new(&[&root], &[]).unwrap());
-    let r = open_with(&mut confined, &tx, &svg);
-    assert!(r["error"].as_str().is_some_and(|e| e.contains("outside the read root")), "{r}");
-    let r = open_with(&mut confined, &tx, &root.join("a.svg").to_string_lossy());
-    assert_eq!(r["result"]["format"], "plugin.test.ui.svgreader", "{r}");
+    let inside = root.join("a.svg");
+    for (path, allowed) in [(svg.as_str(), false), (inside.to_str().unwrap(), true)] {
+        let params = json!({"importer": "plugin.test.ui.svgreader", "path": path});
+        for (method, params) in [("engine.execute", json!({"command": "file.openWith", "params": params})), ("app.open", params)] {
+            let r = request(&mut confined, &tx, method, params);
+            if allowed {
+                assert_eq!(r["result"]["format"], "plugin.test.ui.svgreader", "{method}: {r}");
+            } else {
+                assert!(r["error"].as_str().is_some_and(|e| e.contains("outside the read root")), "{method}: {r}");
+            }
+        }
+    }
 
     // An importer is not a filter: Object › Plug-ins' command says where it is.
     let e = app.run("plugin.dialog", json!({"id": "test.ui.svgreader"})).unwrap_err();

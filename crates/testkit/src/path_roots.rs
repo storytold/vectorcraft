@@ -29,6 +29,9 @@ pub struct PathParam {
     pub folder: bool,
 }
 
+/// Generic path keys that name folders in specific commands.
+const FOLDER_PATHS: &[(&str, &str)] = &[("file.list", "path"), ("plugin.reload", "path")];
+
 /// The params of the commands `commands` (`(id, params description)`) that hold a path: every key
 /// that names a file or a folder in the command and that its description names, those of the
 /// commands it refers to and those of nested objects included.
@@ -42,7 +45,7 @@ pub fn path_params(commands: impl IntoIterator<Item = (&'static str, &'static st
         for &key in known.union(&described) {
             let named = described.contains(key) || takes_key(doc, key) || schema.iter().any(|(k, _)| *k == key);
             if let Some(location) = ParamsPlace::of(id).member(key, None).1.filter(|_| named) {
-                found.push(PathParam { id, key, folder: location == Location::Folder });
+                found.push(PathParam { id, key, folder: location == Location::Folder || FOLDER_PATHS.contains(&(id, key)) });
             }
         }
     }
@@ -434,7 +437,8 @@ pub struct Sweep<'a, T> {
     /// The result or the error of a call of a command, run under the roots of the folders.
     pub run: &'a dyn Fn(&mut T, &Folders, &str, &Value) -> Result<String, String>,
     /// The calls that give a path to a param of a command the engine doesn't have, for a command
-    /// that asks for more than the path.
+    /// that asks for more than the path. Return at least one call and the same number for every
+    /// path of that param.
     pub calls: &'a dyn Fn(PathParam, &str) -> Option<Vec<Value>>,
 }
 
@@ -492,12 +496,15 @@ impl<T> Sweep<'_, T> {
     fn check(&self, param: PathParam, folders: &Folders, state: &mut State<T>) -> Vec<String> {
         let objects = state.objects;
         let given = |p: &str| (self.calls)(param, p).or_else(|| calls(param, p, folders, objects));
-        let calls = |p: &str| given(p).unwrap_or_else(|| alone(param.key, p));
         let ext = extension(param);
         let outside = &folders.forms("in", param.folder, ext)[0].1;
-        let every = given(outside).is_some();
+        let first = given(outside);
+        let every = first.is_some();
+        let first = first.unwrap_or_else(|| alone(param.key, outside));
+        let count = first.len();
+        assert!(count > 0, "{} `{}` must have at least one call", param.id, param.key);
         let mut replies: Vec<String> = vec![];
-        for call in calls(outside) {
+        for call in first {
             replies.push(self.reply(folders, state, param.id, &call));
             // The first shape of a path alone that comes to the check stands for the others.
             if !every && replies.last().is_some_and(|reply| refuses(reply)) {
@@ -527,7 +534,8 @@ impl<T> Sweep<'_, T> {
             forms.extend([("the read root", folders.at("in")), ("the write root", folders.at("out"))]);
         }
         for (form, path) in forms.into_iter().skip(1) {
-            let calls = calls(&path);
+            let calls = given(&path).unwrap_or_else(|| alone(param.key, &path));
+            assert_eq!(calls.len(), count, "{} `{}` must have the same number of calls for every path", param.id, param.key);
             for &i in &taken {
                 let reply = self.reply(folders, state, param.id, &calls[i]);
                 if !refuses(&reply) && !wants_absolute(&reply, &path) {

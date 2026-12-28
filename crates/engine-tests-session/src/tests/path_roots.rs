@@ -2,8 +2,14 @@
 //! way to write a path that leads out of them.
 
 use serde_json::Value;
-use vectorcraft_testkit::path_roots::{Folders, Sweep, engine_params};
+use vectorcraft_engine::file_access::AutomationRoots;
+use vectorcraft_testkit::{
+    TempDir,
+    fixtures::exec,
+    path_roots::{Folders, Sweep, engine_params},
+};
 
+use super::{json, session};
 use crate::file_access::confine;
 use crate::*;
 
@@ -23,4 +29,43 @@ fn every_path_param_keeps_to_the_automation_roots() {
     let sweep = Sweep { params, opens_nothing: &[], start: &|session, _| session, run: &run, calls: &|_, _| None };
     let problems = sweep.problems();
     assert!(problems.is_empty(), "{} problems:\n{}", problems.len(), problems.join("\n"));
+}
+
+#[test]
+fn relinking_from_a_folder_keeps_to_the_read_root() {
+    let dir = TempDir::new("relink-folder");
+    let root = dir.join("read");
+    let inside = root.join("found");
+    let outside = dir.join("outside");
+    std::fs::create_dir_all(&inside).unwrap();
+    std::fs::create_dir(&outside).unwrap();
+    let original = root.join("photo.png");
+    let replacement = inside.join("photo.png");
+    std::fs::write(&original, tests_links::png(4, 4, [255, 0, 0])).unwrap();
+    std::fs::copy(&original, &replacement).unwrap();
+    std::fs::copy(&original, outside.join("photo.png")).unwrap();
+
+    let mut s = session();
+    let placed = exec(&mut s, "file.place", json!({"path": original, "link": true}));
+    std::fs::remove_file(&original).unwrap();
+    let links = |s: &mut Session| exec(s, "links.list", json!({}));
+    let before = links(&mut s);
+    assert_eq!(before["links"][0]["status"], "missing");
+    let st = s.doc().unwrap();
+    let doc = st.doc.clone();
+    let history = format!("{:?}", st.history);
+
+    let roots = AutomationRoots::new(&[&root], &[]).unwrap();
+    let e = confine(roots.as_ref(), || s.execute("links.relink", &json!({"folder": outside}))).unwrap_err();
+    assert!(e.to_string().contains("outside the read root"), "{e}");
+    let st = s.doc().unwrap();
+    assert_eq!(st.doc, doc);
+    assert_eq!(format!("{:?}", st.history), history);
+    assert_eq!(links(&mut s), before);
+
+    let r = confine(roots.as_ref(), || s.execute("links.relink", &json!({"folder": inside}))).unwrap();
+    assert_eq!(r["relinked"], placed["ids"]);
+    let after = links(&mut s);
+    assert_eq!(after["links"][0]["status"], "ok");
+    assert_eq!(after["links"][0]["path"], json!(replacement));
 }

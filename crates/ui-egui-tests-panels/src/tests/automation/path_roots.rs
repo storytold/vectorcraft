@@ -49,8 +49,9 @@ fn run(host: &mut Host, _: &Folders, id: &str, params: &Value) -> Result<String,
         app.run("ui.savePdfDialog", json!({})).unwrap();
     }
     app.ui.status.clear();
+    let dialogs = open_dialogs(app).len();
     let mut reply = request(app, tx, "engine.execute", json!({"command": id, "params": params}));
-    if reply["ok"] == true && !open_dialogs(app).is_empty() {
+    if reply["ok"] == true && open_dialogs(app).len() > dialogs {
         reply = request(app, tx, "ui.dialog.confirm", json!({}));
     }
     let ok = reply["ok"] == true;
