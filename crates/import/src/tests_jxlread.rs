@@ -362,6 +362,43 @@ fn a_cut_off_wide_box_decodes_only_with_a_complete_image() {
     assert_eq!(decode(&file, 1 << 20).unwrap_err(), TRUNCATED);
 }
 
+/// Of an EXIF block on disk only the resolution's tags and values are read, wherever they are in it.
+#[test]
+fn the_resolution_of_a_large_exif_block_is_read_by_itself() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use vectorcraft_doc::cancel::{CancelToken, scope};
+    use vectorcraft_doc::source::OpenFile;
+
+    // One value of the resolution follows 8 MiB that the tags don't use.
+    let far = 8u32 << 20;
+    let mut tiff = [b"II*\0".as_slice(), &8u32.to_le_bytes(), &2u16.to_le_bytes()].concat();
+    for (tag, kind, value) in [(282u16, 5u16, far), (296, 3, 2)] {
+        tiff.extend([&tag.to_le_bytes()[..], &kind.to_le_bytes(), &1u32.to_le_bytes(), &value.to_le_bytes()].concat());
+    }
+    tiff.resize(far as usize, 0);
+    tiff.extend([300u32.to_le_bytes(), 1u32.to_le_bytes()].concat());
+    let file = |tiff: &[u8]| {
+        let size = u32::try_from(tiff.len() + 12).unwrap().to_be_bytes();
+        [&super::jxlread::CONTAINER[..], &size, b"Exif", &[0; 4], tiff].concat()
+    };
+    let (whole, cut) = (file(&tiff), file(&tiff[..tiff.len() - 1]));
+    assert_eq!(super::ppi::jxl(Source::Borrowed(&whole)).unwrap(), Some((300.0, 300.0)));
+    // A value that ends past the block is none, also when the file goes on.
+    assert_eq!(super::ppi::jxl(Source::Borrowed(&[&cut[..], &[0; 64]].concat())).unwrap(), None);
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("exif.jxl");
+    std::fs::write(&path, &whole).unwrap();
+    let open = OpenFile::open(&path).unwrap();
+    let read = Rc::new(Cell::new(0));
+    let seen = Rc::clone(&read);
+    let found = scope(&CancelToken::new(), Some(Rc::new(move |done, _, _| seen.set(done))), || super::ppi::jxl(Source::File(&open)));
+    assert_eq!(found.unwrap(), Some((300.0, 300.0)));
+    // Progress is told once for each MiB that is read.
+    assert_eq!(read.get(), 0, "bytes read");
+}
+
 #[test]
 fn jxl_axis_exchanging_orientations_swap_resolution() {
     let ppi = Some((144.0, 72.0));

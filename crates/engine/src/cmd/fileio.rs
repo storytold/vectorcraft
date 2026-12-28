@@ -210,7 +210,8 @@ pub use vectorcraft_format::write_atomic;
 use super::{CommandSpec, Result, Session, always, bad, cmd, has_doc, has_selection};
 use crate::EngineError;
 
-/// Converts a layer comp cancellation message to the engine's cancellation error.
+/// Converts a cancellation message of the PSD reader's layer comps or slices to the engine's
+/// cancellation error.
 pub(super) fn psd_comp_cancelled(error: &str) -> Option<EngineError> {
     let cancelled = vectorcraft_doc::cancel::Cancelled;
     (error == cancelled.to_string()).then_some(cancelled.into())
