@@ -4245,13 +4245,16 @@ pub(crate) struct Source<'a> {
     pub path: Option<&'a str>,
 }
 
-/// The file `p` names for command `cmd` (see [`Source`]).
+/// The file `p` names for command `cmd` (see [`Source`]). A `path`, `name` or `dataBase64` that is
+/// neither a string nor null is an error.
 pub(crate) fn source<'a>(p: &'a Value, cmd: &str) -> Result<Source<'a>> {
-    match (str_param(p, "path"), str_param(p, "dataBase64")) {
+    let text = |key: &str| super::super::text_or_null(p, key, cmd);
+    let given_name = text("name")?;
+    match (text("path")?, text("dataBase64")?) {
         (Some(path), _) => Ok(Source { name: path, bytes: read_file(path)?, path: Some(path) }),
         (None, Some(b64)) => {
             let bytes = vectorcraft_format::base64_decode(b64).ok_or_else(|| bad(cmd, "bad base64"))?;
-            Ok(Source { name: str_param(p, "name").unwrap_or("Untitled"), bytes, path: None })
+            Ok(Source { name: given_name.unwrap_or("Untitled"), bytes, path: None })
         }
         _ => Err(bad(cmd, "give path, or name and dataBase64")),
     }

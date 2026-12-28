@@ -28,7 +28,7 @@
 
 use std::sync::{Arc, Mutex, PoisonError};
 
-use craft::ui::contract::{Bind, Entry, Props as _, Show as _, ShowContainer as _, WrapWidth};
+use craft::ui::contract::{Bind, Entry, Props as _, Show as _, ShowContainer as _, Sizing, WrapWidth};
 use craft::ui::dialog::FieldRefusal;
 use craft::ui::display::{Picture, PictureSize};
 use craft::ui::form::{Field, FieldDecimals, SliderField, SliderFieldLayout};
@@ -686,7 +686,7 @@ fn variation_row(key: &'static str, label: Label, suffix: &'static str, decimals
                 edits.push((mode_id.clone(), FieldValue::Text(picked.clone())));
             }
             let spread = clamped(d, &variation_id, (0.0, max));
-            let field = Field::new(tl!("Variation:")).id_salt("variation");
+            let field = Field::new(tl!("Variation:")).id_salt("variation").sizing(Sizing::Content);
             super::variation::zero_variation_help(field, mode != Variation::Fixed.id(), spread).show(ui, |ui, _| {
                 let typed = NumberField::new(tl!("Variation:"), Bind::given(Some(spread)))
                     .range(0.0..=max)
@@ -707,7 +707,6 @@ fn variation_row(key: &'static str, label: Label, suffix: &'static str, decimals
     })
     .companions(companions)
     .on_set(set_varied)
-    .full_width()
 }
 
 /// The drawing whose resources the stroke preview paints with, as it was when the dialog opened, in the profiles the
@@ -740,8 +739,9 @@ impl PreviewDrawing {
 }
 
 /// Preview the stroke painted with the current brush settings and the resources of `doc`, in the colors that `profiles`
-/// show them in. A Calligraphic brush also shows its nib.
+/// show them in. A Calligraphic brush also shows its nib. The preview of a brush made of art samples the Key Color.
 fn preview_row(doc: Option<Arc<Document>>, profiles: &OwnerProfiles, ty: &str) -> Param {
+    let key_color_fields: &[&str] = if matches!(ty, "calligraphic" | "bristle") { &[] } else { &brush_art_options::KEY_COLOR_FIELDS };
     let (ty, profiles) = (ty.to_owned(), profiles.clone());
     let drawing = doc.map(|doc| Mutex::new(PreviewDrawing::new(doc, &profiles)));
     Param::custom("preview", "", move |ui, d, _| {
@@ -791,7 +791,8 @@ fn preview_row(doc: Option<Arc<Document>>, profiles: &OwnerProfiles, ty: &str) -
         let one_line = if nib.is_some() { samples_fit(ui, &[NIB_SAMPLE, stroke]) } else { samples_fit(ui, &[stroke]) };
         if one_line { Row::new().show(ui, |ui, _| pictures(ui)).output } else { sample_stack(extent).show(ui, |ui, _| pictures(ui)).output }
     })
-    .companions(["keyColor", "keyColorPick"])
+    .companions(key_color_fields.iter().copied())
+    .on_set(brush_art_options::set_key_color)
     .full_width()
 }
 

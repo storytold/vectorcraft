@@ -1438,7 +1438,7 @@ the suite) keep the agent to the folders you give it:
   leaves the list when the check ends, and the rows below it move up by one. `file.recentFiles` gives paths without
   their ids; `ui.menu.list` gives the current ids, which can change before one is run. To open a specific file, pass
   its path to `open_file`. In the app, choosing Recent Files from a custom toolbar or the Command Palette opens the
-  Home screen's Recent Files list.
+  Home screen, which lists the recent files in the last view the user chose.
 - `file.reopenClosed {position?}` (File › Reopen Closed Document › Last Closed) opens the document closed last again, in
   its old tab place with its view, its undo steps and the changes it had when it closed, saved or not, and takes it off
   the list. `position` (1 to 5, 1 the newest) picks another document of the list, as `file.reopenClosed1` to
@@ -3267,8 +3267,8 @@ font whose licence (OS/2 `fsType`) forbids subsetting is embedded whole, one tha
 with a warning. A font used from a document's own Fonts folder that can only be embedded whole is also left out with a
 warning when its file is outside the automation read roots. Type drawn in a font only the document carries (kept from an opened file and not installed) is
 written as outlines with a warning, since viewers can't find that font by name. With `embedFonts: true` it is
-written as type in an installed font is, with its font embedded, unless the font's license forbids embedding, the
-font can only be embedded whole and its file is outside the automation read roots, the type uses color glyphs, or ligatures or combined characters of a font embedded as a subset, or `profile` is
+written as type in an installed font is, with its font embedded, unless the font's license forbids embedding or
+subsetting (the document has only the glyphs the file shows, not the whole font), the type uses color glyphs, ligatures or combined characters, or `profile` is
 `tiny12`; the warning then names the reason. Some right-to-left and mixed-direction type is written as outlines with
 `embedFonts: true` only (Character Direction, below, lists it). Type that is written as outlines anyway (vertical type, small caps,
 `outlineText`) gives no warning about the font. Type names its faces by numeric `font-weight` (600 for Semibold and for a Japanese face's W6, 300 for
@@ -4016,7 +4016,9 @@ object with a text wrap is among these objects, or the layers still look differe
 A replaced group keeps the art in it that the page leaves out, such as guides and hidden objects, still with the
 clipping path, opacity, blending mode and opacity mask of the groups it was in, but without those groups' effects.
 Layers look different when they draw an object the page doesn't (or miss one it draws), and, for an EPS whose page
-is the box of its art, when they print art outside it. When the PDF
+is the box of its art, when they print art outside it. Live type on the page that the layers have as outlines is not such a
+difference when everything on the layers was read and none of their own type shows: the outlines stay outlines, and a
+warning counts the page's text objects they stand for. When the PDF
 content of a `.ai` has a page for each artboard, the layers are compared with each page on its artboard, until the
 pages compared take 8,388,608 pixels at the comparison's scale (about 67 letter-size pages, or 4 when the PDF content
 is only images) or number 128; when it has pages for some of the artboards, or its pages are cropped to the art, they
@@ -5107,6 +5109,14 @@ that meaning, and so does a parameter whose schema allows null (see [Parameter s
 steps played from a journal, the Actions panel or a batch read an explicit `null` as the key left out, so actions
 recorded by earlier versions still play.
 
+A `path`, `folder` or other key that names a file is a string, and so are `dataBase64` and the `data`, `csv`, `svg`, `xml`
+and `name` beside it; `paths` and `files` are lists. A value of another type, such as `"path": ["a.svg"]`, is an error
+(`` `path` must be a string ``) in every command, the app's own included: the command doesn't run as if the key were left
+out. Two values are left to the command: an explicit `null`, which some file commands (`document.open`) read as the key
+left out, and a plug-in parameter given at the top level of `plugin.run` or one of the plug-in's own commands. The
+plug-in's manifest defines the types of its parameters. The same types are read in the file an effect's params name
+(`textureImage: {path}`). A saved step that gives such a value to a key its command reads is an error too when it plays.
+
 Only the top level is checked, except for the export and save commands below: the keys of an object inside a value
 (`artboardLayout: {…}`) are the command's to read. Another exception is an effect's `params`: `effect.apply` (and `appearance.addEffect`) and `effect.setParams`
 check them against the effect's own entry in `effect.list`, its `defaults` and the keys its `params` text names. A key
@@ -5208,8 +5218,12 @@ object can carry several formats' options). A command that takes its own reply b
 
 The app's own commands are not checked against their descriptions, but those listed here refuse a value of the wrong
 type and change nothing: `view.setZoom` (`zoom`, `center`), `view.screenMode` (`mode`), `window.panel` (`toggle`,
-`toggleGroup`), `file.revert` (`confirmed`), `file.close` (`index`), `ui.newSwatch` (`spot`, `global`),
-`ui.symbolOptions` (`edit`), `ui.batchDialog` (`set`, `action`) and `file.exportSelection` (`multiple`). So do the
+`toggleGroup`), `file.revert` (`confirmed`), `file.close` (`index`), `ui.newSwatch` (`spot`, `global`, `group`),
+`ui.newColorGroup` (`swatches`), `ui.symbolOptions` (`name`, `edit`, `keepArt`), `ui.brushOptions` and
+`ui.graphicStyleOptions` (`name`),
+`ui.printPresetDialog` and `ui.pdfPresetDialog` (`name`, `preset`), `ui.printPresetsDialog`, `ui.pdfPresetsDialog`,
+`ui.flattenerPresetsDialog`, `ui.tracingPresetsDialog` and `ui.perspectivePresetsDialog` (`selected`),
+`ui.batchDialog` (`set`, `action`) and `file.exportSelection` (`multiple`). So do the
 control channel's `ui.key`, `ui.move`, `ui.wheel`, `ui.click`, `ui.drag`, `ui.pointer`, `ui.resize`, `ui.screenshot`,
 `ui.render` and `ui.set` for their numbers, switches and `mods`, and the headless session's key, pointer and screenshot
 calls. Omitting a param or giving null keeps its default, with two exceptions: `ui.click`'s `count` and `ui.drag`'s
@@ -9114,7 +9128,8 @@ The rest of this section is VectorCraft's own rules:
   folder should be, the status bar says that the folder cannot be read.
 - These two notes, the names of startup scripts that could not start, and the message of each startup script that
   failed or was stopped stay in the status bar after the last run ends: the status bar shows the first of them, and
-  its hover lists them all, then the last run's message.
+  its hover lists them all, then the last run's message. At launch, the notices about saved preferences, the graphics
+  and Safe Mode come before them, and the hover lists at most 30 lines of notices and notes.
 - The scripts run one at a time, sorted by name without regard to case, then by name. Each runs as `script.run` runs a
   file, with the same limits, and each that changes a document adds its own Run Script undo step. The chosen script
   runs after the last of them.
@@ -11376,6 +11391,8 @@ already walks Image Trace. Short agent entry points:
   Asset Export.
   In `action.batch`, `overrideSave` points the Save and Save As
   steps at `destinationFolder`, and `overrideExport` points the Export and Export Selection steps there.
+  It gives `cut.exportPdfs` a folder named for each source file or data set inside `destinationFolder`.
+  Each pair keeps the job name and suffixes from the recorded step.
   Such a Save or Save As step, and the save or export of `destination: "folder"`, fail before they write when one of
   their files, named with the artboard names the document has when they run, is a file that a save wrote for another
   file or data set or from another document, or that any other step wrote earlier in the batch, also at a path of its
@@ -17631,9 +17648,9 @@ With the Reflect tool, a plain click (a `pointer_gesture` `down` and `up` withou
 click reflects the selection across the line through both points as one `object.transform` and one undo step. An
 Alt-click opens the Reflect dialog and sets no axis, so the plain click after it sets a first point. With
 Alt held when the second click is released, the transform has `copy: true` and reflects a copy. With Shift held then, the
-line turns about the first point to the nearest 45° step, as in a Shift-drag: the steps are counted from the selection's
-bounding box, or from the page's axes when anchors selected with Direct Selection reflect alone. A second click whose
-snapped point is within 3 screen pixels of the first point's snapped point does nothing.
+line turns about the first point to the nearest 45° step from the page's axes, as in a Shift-drag. A second click whose
+snapped point is within 3 screen pixels of the first point's snapped point does nothing. With the `reflectDragDrawsAxis`
+preference on, one drag draws the whole axis, from the point it starts on.
 
 ```json
 {"name":"run_command","arguments":{"command":"object.scale","params":{"sx":200,"sy":100}}}
@@ -18265,7 +18282,18 @@ the Key Color eyedropper active, click the preview artwork to sample its source 
 In its dialog, `ui.dialog.set` refuses a value that a menu field does not offer: a pattern tile that is neither one of
 the menu's choices nor a pattern the document had when the dialog opened, an unknown variation mode or an unknown
 direction. A menu field also takes the value it already holds, and an empty tile is the brush's own tile. A number field
-refuses a value that is not a number.
+refuses a value that is not a number. In Hue Shift mode `keyColor` takes a color such as `"#446688"`,
+`{"c": 100, "m": 50, "y": 0, "k": 25}` or a color object with a `model`, as `brush.get` returns it, whose components are
+kept as they are. It refuses any other value.
+
+`ui.printPresetsDialog`, `ui.pdfPresetsDialog`, `ui.flattenerPresetsDialog` and `ui.perspectivePresetsDialog` take a
+`selected` preset name. For print, PDF, and flattener presets, only the letters A to Z match in either case.
+Perspective preset names also match non-ASCII letters in either case. The print and PDF commands also accept
+`default`. The flattener command also accepts `high`, `medium`, and `low`.
+In an open dialog, `ui.dialog.set` accepts only preset names for `selected`, including presets saved after the
+dialog opened. An unknown name prevents the command from opening a dialog or leaves the current selection in place.
+If a command deletes the selected preset, the dialog selects the first preset. Delete in the dialog selects the
+preset above the deleted one.
 
 `shortcuts.list` and the CSV file of `shortcuts.exportText` leave out a command with no shortcut when a key press
 cannot run it. The table in Edit › Keyboard Shortcuts still lists it, with an empty shortcut. Such a command has no
@@ -18682,7 +18710,7 @@ VectorCraft's own:
   changes only when a step saves it. When `destinationFolder` is given, `overrideSave` still points `document.save` and
   `file.saveAs` steps into it, and `overrideExport` points `document.export`, `document.exportSelection`,
   `document.exportFont`, `document.exportFontFeatures`, `document.exportFontCollection`, `document.exportFontSpecimen`,
-  `document.exportForScreens` and `assets.export` steps into it. Any other step that writes a file, such as
+  `document.exportForScreens`, `assets.export`, `assets.export3D` and `cut.exportPdfs` steps into it. Any other step that writes a file, such as
   `file.saveCopy` or `document.exportPdf`, keeps its own path. A document that a step opens stays open and is not
   placed.
 - A file's art becomes one group named after the file, as an editable copy, with the resources it uses. It takes in the
@@ -19224,6 +19252,18 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   Shear tools and with the Perspective Selection tool, a perspective plane's objects, an artboard, a guide and a width
   point. Art dragged into another view of its document keeps a copy shown there or on its own canvas too. On or off, an
   Alt-drag that starts on one of several selected width points, or on one half of a discontinuous one, stays a copy.
+- `reflectDragDrawsAxis` (Selection & Anchor Display › Draw the Reflect Axis with One Drag, off by default): what a
+  Reflect tool drag does. Off, it reflects the selection across a line from the reference point to the pointer.
+  A drag starting on the reference point moves that point and transforms nothing. On, it
+  reflects across a line from the point where the drag starts, snapped as a click there is, to the pointer, also when
+  it starts on the reference point or after a click that set the first point of an axis. Shift turns the line to the
+  nearest 45° step. While the button is down the reflected art shows, with an outline of the art as it was, or with Alt
+  the original itself. With `realTimeDrawing` off, the art stays in place and an outline of its reflection shows.
+  The drag changes nothing if it ends with the pointer within 3 screen pixels of the press or the snapped end within
+  3 screen pixels of the first point. A release without Alt leaves the reflected art alone, and a release with Alt
+  keeps the original and adds a copy, in one undo step either way; with
+  `altDragKeepsCopy` on, a copy that has shown stays one. The reference point then goes back to the center of the
+  selection. Escape cancels the drag and keeps the reference point. Clicks, Alt-clicks and double-clicks do the same on or off.
 - `deleteKeepsPathsJoined` (General › Delete Removes Anchor Points and Keeps Paths Joined, off by default): the
   default of the `keepJoined` param of `edit.clear` (Delete, Backspace, Edit › Clear, and the Layers panel's Delete
   button while no row is highlighted). On, Delete removes the direct-selected anchors of a path as `path.removeAnchors` does, refitting the curve
@@ -19403,7 +19443,7 @@ their own Anti-aliasing option),
 control channel's `ui.drag` scrubs), `wholeInkPercents` (off by default: CMYK and Gray percent fields show and take
 up to two decimals; on, they show and take whole percents, and a color the Color panel's CMYK sliders convert to CMYK,
 such as a spectrum pick or a hex value, stores whole percents; colors already in the document keep their values), `showHomeScreen` (on by default: the Home screen while no document is open;
-off, an empty window, and the Home button or `app.home` still shows the screen), `autoCollapseIconPanels` (off by
+off, an empty window, and the Home button or `app.home` still shows the screen; its Recent Files show as List or Grid, and the desktop app keeps the choice), `autoCollapseIconPanels` (off by
 default: on, a click away from a panel popped out of the icon column puts it away), `hideStatusBarSnapping` (off by
 default: on, the status bar leaves out its Smart Guides, Snap to Point and Snap to Grid buttons and its Smart Guides
 and Snapping menus),
@@ -19679,9 +19719,16 @@ field shows, with `show` set to one of these values:
 - `colorProfile`: the profile the active document's colors use. That is the profile assigned for its color mode
   (Edit › Assign Profile), or that mode's working space (Edit › Color Settings) when none is assigned or the
   assigned one is not available.
+- `selectedObjects`: how many objects are selected, as `3 Objects`. A selected group counts as one object, and ruler
+  guides are not counted.
+- `selectionPathMetrics`: the total length and area of the selected paths in the document's units, as
+  `Path Length: 60 pt  Path Area: 200 pt²`. These are the `pathLength` and `pathArea` that `document.info` gives with
+  `selectionOnly`. The area is a dash when the paths enclose none. When the area of some paths could not be measured, the
+  rest is shown followed by `(incomplete)`, or `not measured` when there is no other area. With no path selected the
+  field shows `No selected paths`.
 
 It returns the value set. The choice is kept with the UI state. A missing or other `show` fails with
-``` `show` must be one of artboardName, currentTool, dateTime, undos, colorProfile ``` and leaves the choice as it was.
+``` `show` must be one of artboardName, currentTool, dateTime, undos, colorProfile, selectedObjects, selectionPathMetrics ``` and leaves the choice as it was.
 Without a document, the readouts that need one show a dash.
 
 The Smart Guides preferences (Preferences › Smart Guides) apply to `pointer_gesture` with Smart Guides on (the
@@ -21777,8 +21824,11 @@ one of them, in the layers, opacity-mask art, symbols, graph designs, patterns a
 `path` and `folder` and relinks each link to its own file. An unknown scope, `paths` without `each`, `each` with `ids`,
 `path` or `folder`, an entry without `path` or `ids`, an id in two entries and `missingInFolder` with `folder` are
 errors, and nothing is relinked. Each call is one undo step. The Links panel's Relink… opens the `relink` dialog
-(`ui.relinkDialog`) with a Replace menu of these four choices; the web build cannot pick a file to link to, so there
-Relink… is dimmed and `ui.relinkDialog` is an error. Its OK relinks only in the document where the dialog
+(`ui.relinkDialog`) with a Replace menu of these four choices. Its list groups links by their stored path and the file
+they find, if any, and gives each embedded image its own row. Rows with the same name also show the file's folder, or
+its path if the link finds a file with a different name. The list hides paths and folders outside the request's
+automation read roots.
+The web build cannot pick a file to link to, so there Relink… is dimmed and `ui.relinkDialog` is an error. Its OK relinks only in the document where the dialog
 opened; after File › Revert it relinks nothing and the status line reads "The document was reverted. Reopen this
 dialog to continue." A PNG, JPEG,
 another file (or each at the file of its name in a folder); images keep their bounds, one undo step each.
@@ -22885,8 +22935,11 @@ Color Objects and `objects.spots` counts them; spot swatches no art uses are not
 in the selection), `spotColorNames` and `spotColors` (the spot colors those objects use) and `pathLength` (pt: the total length of the paths, compound paths' pieces included and guides left
 out, which objects lists as Path Length in the document's units, say for a cut line or an LED strip along the letters),
 `pathArea` (pt²: the area the closed paths and compound paths enclose under their fill rules, holes subtracted, open
-paths and guides left out, which objects lists as Path Area in the document's units after Path Length when above 0;
-null for a request with a category other than `objects` or with `pathArea: false`, which skips that pass);
+paths and guides left out, which objects lists as Path Area in the document's units when above 0, after Path Length
+or at the end of the Objects rows when there is no Path Length row. The value is null for a request with a category
+other than `objects` or with `pathArea: false`, which skips the area pass),
+`pathAreaUnmeasured` (how many paths `pathArea` leaves out because their area could not be measured, which objects lists
+as Path Areas Not Measured when above 0; null with `pathArea`);
 `brushNames`, `brushes`, `spotObjects`, `patternObjects` and `gradientObjects` leave out hidden objects, objects at an
 opacity of 0 and the objects inside a hidden group or layer or one at an opacity of 0, their characters' paints and
 colorized images included, and so does `selectionOnly` for an object selected inside such a group or layer, while
@@ -23358,9 +23411,10 @@ error when those definitions would take more than 64 MB. `none` sends no font pr
 copy of the font by its PostScript name (`%%DocumentNeededResources`, `%%IncludeResource`) and gives each glyph's name
 in an encoding, and a note names every font the printer needs. The file lists the fonts it sends in
 `%%DocumentSuppliedResources`. Type that the fonts don't carry prints as outlines, as before: type in a gradient or
-pattern, color glyphs, glyphs bent along a curved path, ruby, and with `none` a glyph the font gives no name. So does type in a
-font whose license forbids embedding, and, with `subset`, a font that may only be embedded whole; both with a warning
-naming the font. With any of the three, PDF output embeds subsets of the fonts whose licenses allow it and draws the
+pattern, color glyphs, glyphs bent along a curved path, ruby, and with `none` a glyph the font gives no name. With
+`subset` and `complete`, so does type in a font whose license forbids embedding. A font that may only be embedded whole
+prints as outlines with `subset`, and also with `complete` when only the document carries it (with just the glyphs its
+file shows). Each has a warning naming the font. With any of the three, PDF output embeds subsets of the fonts whose licenses allow it and draws the
 others as outlines, and `none` or `complete` adds a note saying so.
 
 ```json
@@ -23422,7 +23476,8 @@ least one copy opens, the engine result lists those copies with `"cancelled": tr
 canceled by the client gets no reply. With `--connect`, cancellation while waiting for the app's
 reply drops the connection, and the restore can finish in the app. Check `file.recovery.list` and
 the open documents to see which copies were restored. `file.recovery.discard {file?}` deletes the
-copies. Without a folder or browser storage the commands are disabled and say how to set one.
+copies (default: all it can delete; a copy listed as `copyOnly` stays). Both refuse a `file` that is not a string, `null` included, and act on no copy;
+only a saved step reads a `null` as `file` left out. Without a folder or browser storage the commands are disabled and say how to set one.
 
 ```json
 {"name":"run_command","arguments":{"command":"prefs.set","params":{"key":"recoveryFolder","value":"/tmp/vc-recovery"}}}
@@ -24035,6 +24090,47 @@ The status line then gives the result when the send has ended, or else the bytes
 send may still write the piece it is in, and its result is not shown. Send is a button only, and only the person at the keyboard starts a
 send: a press of Send by a control or MCP request, or by input they inject, is refused, so automation can preview,
 dry-run and export a cut job but not run a machine.
+
+### Paired print and cut PDFs
+
+On desktop, Object › Cutting › Export Print and Cut PDFs… asks for the job name, the cut layer, the registration
+marks layer and the two suffixes, then for the output folder. The web app shows the command turned off, because it
+can't write into a folder. Artwork is required on a separate visible printing layer. The cut layer and the registration
+marks layer include their visible printing sublayers and groups. Hidden, template and nonprinting sublayers are omitted.
+
+`cut.exportPdfs` takes `folder` (an absolute path; a missing folder is created), `name`, optional `printSuffix` and `cutSuffix`
+(`_print` and `_cut` by default), and optional top-level layer ids `cut` and `marks`. It removes surrounding spaces and a
+lowercase `.pdf` ending from `name`. Control characters in the name are refused.
+
+```json
+{"name":"run_command","arguments":{"command":"cut.exportPdfs","params":{"folder":"/tmp","name":"sticker"}}}
+```
+
+Without `cut`, the command considers layers with Cut lines (`addon.packaging.setRole`) first. If no layer other than
+the marks layer has Cut lines, it considers layers with Crease, Partial Cut or Perforation lines. A suggested layer
+must draw only role lines. Give the cut layer id when several layers fit, when none fits, or when the cut lines lack a role.
+
+Without `marks`, the command uses the layer that `cut.marks` made, if there is one. If there is no marks layer or
+`marks` is `null`, both files omit marks. The command always refuses a generated marks layer nested inside another
+layer. The marks layer must be separate from the cut layer and free of cut or fold lines.
+
+- The print PDF has the visible layers that print and the marks. It also holds the cut layer, hidden and set not to
+  print, so that its paths can be shown again in an editor to adjust the artwork.
+- The cut PDF has the cut layer and the marks, without artwork or the background colors of the artboards.
+
+The command fails when the cut layer, the marks layer or the artwork has nothing on an artboard.
+
+A role counts only when the top stroke is visible and has positive width and opacity. Objects with cut or fold
+lines on layers other than the cut layer and the marks layer are in neither file. Their fills are omitted too.
+A warning names each affected layer. Artwork in separate objects still prints. If a blend, envelope, repeat,
+or Intertwine object on a printing artwork layer contains both role lines and other artwork, the command fails
+and asks you to put them in separate objects. A clipping path's own visible fill or stroke counts as artwork.
+Lines inside a symbol or a placed file are not recognized and print with the rest of its art.
+Both PDFs have every artboard and no editing data, and both are made before either is written.
+The suffixes must differ after case and Unicode normalization. If either destination name is taken, including by
+a dangling link, the command writes neither file. When the second file can't
+be written, the error names the first, which stays. The reply is `{print, cut, warnings}`, with the two paths.
+Nothing is sent to a device.
 
 ### Registration marks for print and cut
 

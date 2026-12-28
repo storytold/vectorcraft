@@ -826,7 +826,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "view.statusBarShow",
         "Status Bar Show",
         "",
-        "{show: \"artboardName\" | \"currentTool\" | \"dateTime\" | \"undos\" | \"colorProfile\"} the status bar's Show menu (a click on its info field): the field shows the name of the artboard the navigator shows, the tool in use (the default), the date and time (local on the desktop, UTC on the web), the active document's undo and redo step counts, or the profile its colors use (the one assigned for its color mode, else, or when that one is not available, that mode's working space); kept with the UI state; any other value is an error → show",
+        "{show: \"artboardName\" | \"currentTool\" | \"dateTime\" | \"undos\" | \"colorProfile\" | \"selectedObjects\" | \"selectionPathMetrics\"} the status bar's Show menu (a click on its info field): the field shows the name of the artboard the navigator shows, the tool in use (the default), the date and time (local on the desktop, UTC on the web), the active document's undo and redo step counts, the profile its colors use (the one assigned for its color mode, else, or when that one is not available, that mode's working space), how many objects are selected, or the selected paths' total length and area in the document's units; kept with the UI state; any other value is an error → show",
     ),
     ("view.edges", "Hide Edges", "Cmd+H", "{}"),
     ("view.artboards", "Hide Artboards", "Cmd+Shift+H", "{}"),
@@ -1725,7 +1725,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "ui.brushOptions",
         "Brush Options…",
         "",
-        "{name?} (default: the selected path's brush, else the current brush) open its Brush Options, what double-clicking a brush in the Brushes panel opens (dialog `brushOptions`): Calligraphic (fields name, angle −180..180, roundness 0..100, size 0..1296 pt, angleMode/roundnessMode/sizeMode: fixed|random|pressure, angleVariation/roundnessVariation/sizeVariation), Bristle (fields name, shape, size, length, density, thickness, opacity, stiffness), Scatter (fields sizeMin/sizeMax/sizeMode, spacingMin/spacingMax/spacingMode, scatterMin/scatterMax/scatterMode, rotationMin/rotationMax/rotationMode with modes fixed|random|pressure, rotationRelativeTo: page|path, hueJitter 0..180°, saturationJitter 0..100%, brightnessJitter 0..100%), Art (fields width %, scaleMode: proportional|stretch|betweenGuides, guideStart/guideEnd % of the art length, direction: leftToRight|rightToLeft|topToBottom|bottomToTop, flipAlong, flipAcross) or Pattern (fields scale %, scaleMax %, scaleMode: fixed|pressure|tilt|bearing|rotation|stylusWheel, spacing %, fit: stretch|addSpace|approximate, flipAlong, flipAcross); Scatter, Art and Pattern also colorization: none|tints|tintsAndShades|hueShift, keyColor, an eyedropper that samples the preview artwork in Hue Shift mode, and tips: true opens Colorization Tips (what each method does, beside a sample of the brush painted with it), as the Tips button beside Method does; OK runs brush.options only when its name or options changed; unchanged approval preserves the brush and adds no Undo",
+        "{name?} (default: the selected path's brush, else the current brush) open its Brush Options, what double-clicking a brush in the Brushes panel opens (dialog `brushOptions`): Calligraphic (fields name, angle −180..180, roundness 0..100, size 0..1296 pt, angleMode/roundnessMode/sizeMode: fixed|random|pressure, angleVariation/roundnessVariation/sizeVariation), Bristle (fields name, shape, size, length, density, thickness, opacity, stiffness), Scatter (fields sizeMin/sizeMax/sizeMode, spacingMin/spacingMax/spacingMode, scatterMin/scatterMax/scatterMode, rotationMin/rotationMax/rotationMode with modes fixed|random|pressure, rotationRelativeTo: page|path, hueJitter 0..180°, saturationJitter 0..100%, brightnessJitter 0..100%), Art (fields width %, scaleMode: proportional|stretch|betweenGuides, guideStart/guideEnd % of the art length, direction: leftToRight|rightToLeft|topToBottom|bottomToTop, flipAlong, flipAcross) or Pattern (fields scale %, scaleMax %, scaleMode: fixed|pressure|tilt|bearing|rotation|stylusWheel, spacing %, fit: stretch|addSpace|approximate, flipAlong, flipAcross); Scatter, Art and Pattern also colorization: none|tints|tintsAndShades|hueShift, keyColor in Hue Shift mode: a color such as \"#446688\" (a value that is not a color is an error), an eyedropper that samples the preview artwork in that mode (keyColorPick: true), and tips: true opens Colorization Tips (what each method does, beside a sample of the brush painted with it), as the Tips button beside Method does; OK runs brush.options only when its name or options changed; unchanged approval preserves the brush and adds no Undo",
     ),
     (
         "ui.brushObjectOptions",
@@ -1957,7 +1957,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "ui.flattenerPresetsDialog",
         "Transparency Flattener Presets…",
         "",
-        "{selected?: preset name} open the presets manager (dialog `flattenerPresets`, fields `selected`, then the selected preset's `name` and option keys: setting them on a saved preset saves it, a new `name` renames it; built-in presets don't change). New, Delete, Import… and Export… run flattener.presets.save / delete / import / export",
+        "{selected?: preset name, or high|medium|low (default high)} open the presets manager (dialog `flattenerPresets`, fields `selected`, where a name that no preset has is an error, here and in the field, then the selected preset's `name` and option keys: setting them on a saved preset saves it, a new `name` renames it; built-in presets don't change). New, Delete, Import… and Export… run flattener.presets.save / delete / import / export",
     ),
     (
         "ui.tracingPresetsDialog",
@@ -2257,7 +2257,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "ui.pdfPresetsDialog",
         "PDF Presets…",
         "",
-        "{selected?: preset name} open Edit → PDF Presets (dialog `pdfPresets`, field `selected`): the built-in presets (read-only) and the saved ones, with the selected one's description and settings. New… and Edit… open the preset editor (ui.pdfPresetDialog); Delete, Import… and Export… run pdf.preset.delete / import / export",
+        "{selected?: preset name, or default (left out: the app's default preset)} open Edit → PDF Presets (dialog `pdfPresets`, field `selected`; a name that no preset has is an error, here and in the field): the built-in presets (read-only) and the saved ones, with the selected one's description and settings. New… and Edit… open the preset editor (ui.pdfPresetDialog); Delete, Import… and Export… run pdf.preset.delete / import / export",
     ),
     (
         "ui.pdfPresetDialog",
@@ -2638,7 +2638,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "ui.printPresetsDialog",
         "Print Presets…",
         "",
-        "{selected?: preset name} open Edit → Print Presets (dialog `printPresets`, field `selected`): [Default] (protected) and the saved presets, with how the selected one differs from [Default]. New… and Edit… open the preset editor (ui.printPresetDialog); Delete, Import… and Export… run print.presets.delete / import / export",
+        "{selected?: preset name, or default (left out: [Default])} open Edit → Print Presets (dialog `printPresets`, field `selected`; a name that no preset has is an error, here and in the field): [Default] (protected) and the saved presets, with how the selected one differs from [Default]. New… and Edit… open the preset editor (ui.printPresetDialog); Delete, Import… and Export… run print.presets.delete / import / export",
     ),
     (
         "ui.printPresetDialog",
@@ -2740,7 +2740,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "ui.perspectivePresetsDialog",
         "Perspective Grid Presets…",
         "",
-        "{selected?} open Edit › Perspective Grid Presets (dialog `perspectiveGridPresets`, field `selected`): New… and Edit… open the preset editor (dialog `perspectiveGrid`, `name` the preset's name), whose OK runs perspective.presets.save and comes back; Delete, Import… and Export… run perspective.presets.*",
+        "{selected?: preset name (default the first built-in view)} open Edit › Perspective Grid Presets (dialog `perspectiveGridPresets`, field `selected`; a name that no preset has is an error, here and in the field): New… and Edit… open the preset editor (dialog `perspectiveGrid`, `name` the preset's name), whose OK runs perspective.presets.save and comes back; Delete, Import… and Export… run perspective.presets.*",
     ),
     (
         "ui.savePerspectivePreset",

@@ -297,6 +297,7 @@ impl Session {
             link_search: None,
             search_rules: None,
             deferred_overlay_cache: None,
+            original_outlines: None,
             search_threads: None,
             link_stamps: Default::default(),
             link_scan: None,

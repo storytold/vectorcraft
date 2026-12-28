@@ -368,6 +368,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("reshapeBendsNearPointer", "Selection & Anchor Display", "Selection", "Bend Segments Most Near the Pointer", bool),
     p!("cmdDragScalesHandles", "Selection & Anchor Display", "Selection", "Cmd/Ctrl-Drag Scales Both Handles in Proportion", bool),
     p!("altDragKeepsCopy", "Selection & Anchor Display", "Selection", "Alt-Drag Keeps the Copy When Alt Is Released First", bool),
+    p!("reflectDragDrawsAxis", "Selection & Anchor Display", "Selection", "Draw the Reflect Axis with One Drag", bool),
     p!("anchorSize", "Selection & Anchor Display", "Anchor Points, Handle, and Bounding Box Display", "Anchor Size", int(1, 7)),
     p!(
         "handleStyle",

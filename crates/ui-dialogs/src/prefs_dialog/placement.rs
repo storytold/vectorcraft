@@ -147,6 +147,7 @@ pub const PREF_PLACEMENT: &[Page] = &[
                     "reshapeBendsNearPointer",
                     "cmdDragScalesHandles",
                     "altDragKeepsCopy",
+                    "reflectDragDrawsAxis",
                     "selectSameTintPercent",
                 ],
             ),

@@ -290,6 +290,8 @@ impl VectorcraftApp {
             context: 0,
             ui_ctx: None,
             #[cfg(not(target_arch = "wasm32"))]
+            home_previews: None,
+            #[cfg(not(target_arch = "wasm32"))]
             updates_rt: Default::default(),
             frame_rate: Default::default(),
             hover_doc: None,
@@ -971,6 +973,8 @@ impl VectorcraftApp {
         panels::asset_export::drop_deleted_presets(self);
         // Interface state loaded or merged from another window this frame brings its workspace's units.
         crate::workspaces::sync_units(self);
+        // Last, so the messages of this frame count as the start's while its work goes on.
+        crate::start_notices::poll(self);
     }
 
     /// A document that opened, closed or became active since Home was chosen replaces it.
@@ -987,6 +991,8 @@ impl VectorcraftApp {
         self.clear_stale_home();
         application_frame::float_documents(self, ui);
         if application_frame::see_through(self) && !menus::home_showing(self) {
+            #[cfg(not(target_arch = "wasm32"))]
+            canvas::pause_home_previews(self, ui);
             application_frame::empty_middle(self, ui);
             return;
         }
@@ -1023,6 +1029,10 @@ impl VectorcraftApp {
         // Tiled panes and a floating document do not draw through `canvas::show`.
         canvas::end_released_trace_hold(self, ui.ctx());
         let tiled = canvas::tiled_area(self, ui);
+        #[cfg(not(target_arch = "wasm32"))]
+        if tiled || floats {
+            canvas::pause_home_previews(self, ui);
+        }
         let part = crate::doc_windows::docked_part(self);
         if tiled {
             crate::caught::over_part(self, ui, &part, |app, ui| app.canvas_bars(ui, floats));

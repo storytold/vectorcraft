@@ -776,7 +776,7 @@ fn limit_thumbnail_time(timer: std::thread::Builder) -> Result<(), String> {
 /// than `size` or without a visible pixel, or can't be read: `thumbnail` then opens the document.
 fn embedded_thumbnail(input: &str, size: u32) -> Option<Vec<u8>> {
     let ext = Path::new(input).extension().and_then(|e| e.to_str())?;
-    if !(vectorcraft_format::is_native_ext(ext) || ext.eq_ignore_ascii_case("vctemplate")) {
+    if !vectorcraft_format::is_native_or_template_ext(ext) {
         return None;
     }
     let bytes = vectorcraft_quicklook::read_file(Path::new(input), THUMBNAIL_MAX_FILE).ok()?;

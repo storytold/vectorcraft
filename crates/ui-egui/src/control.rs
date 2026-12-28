@@ -1492,6 +1492,9 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
     {
         return answer;
     }
+    if let Err(e) = crate::menus::check_request_path(method, p) {
+        return err(e);
+    }
     dispatch_known(app, ctx, method, p)
 }
 

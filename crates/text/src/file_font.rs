@@ -27,8 +27,7 @@ const SCALE: f64 = FILE_FONT_UPEM as f64 / 1000.0;
 const ACCURACY: f64 = 0.5;
 /// The most glyphs a font is built with: TrueType counts them in 16 bits, `.notdef` included.
 pub const MAX_FILE_GLYPHS: usize = 65_534;
-/// The furthest a point may lie from the glyph's origin (font units): further, the glyph is left
-/// out (its character takes the substitute).
+/// The exclusive coordinate limit for the curve's bounds, in font units.
 const MAX_COORD: f64 = 30_000.0;
 
 /// A glyph a file drew: the character it shows, its outline (thousandths of an em, y up, as PDF
@@ -387,6 +386,26 @@ pub fn can_write_file_glyph(outline: &BezPath) -> bool {
     glyph(outline).is_some()
 }
 
+/// Whether `advance` (thousandths of an em) fits after conversion to font units and rounding.
+/// The font stores the nearest width for finite widths outside its range, and 0 for nonfinite widths.
+pub fn can_write_file_advance(advance: f64) -> bool {
+    (0.0..=f64::from(u16::MAX)).contains(&(advance * SCALE).round())
+}
+
+/// Whether the glyph's contour count, point count, and coordinate steps fit the glyph table writer.
+fn simple_glyph_fits(glyph: &SimpleGlyph) -> bool {
+    // The writer requires fewer than i16::MAX contours and casts the point count to u16
+    // before subtracting one for each contour's end point index.
+    if glyph.contours.len() >= i16::MAX as usize || glyph.contours.iter().map(|c| c.len()).sum::<usize>() > u16::MAX as usize {
+        return false;
+    }
+    let mut last = (0i16, 0i16);
+    glyph.contours.iter().flat_map(|c| c.iter()).all(|p| {
+        let (x, y) = std::mem::replace(&mut last, (p.x, p.y));
+        p.x.checked_sub(x).is_some() && p.y.checked_sub(y).is_some()
+    })
+}
+
 /// `outline` (thousandths of an em, y up) as a TrueType glyph in font units: its cubic curves as
 /// quadratic ones, its contours that draw nothing (a lone point) left out. `Glyph::Empty` for a
 /// glyph without ink (a space); `None` when it can't be written (points that aren't numbers or lie
@@ -455,7 +474,13 @@ fn glyph(outline: &BezPath) -> Option<Glyph> {
     if !(b.is_finite() && b.x0 > -MAX_COORD && b.y0 > -MAX_COORD && b.x1 < MAX_COORD && b.y1 < MAX_COORD) {
         return None;
     }
-    SimpleGlyph::from_bezpath(&out).ok().map(Glyph::Simple)
+    // Control points are stored too and can lie outside the curve bounds.
+    let b = out.control_box();
+    let coordinates = f64::from(i16::MIN)..=f64::from(i16::MAX);
+    if ![b.x0, b.y0, b.x1, b.y1].iter().all(|v| coordinates.contains(v)) {
+        return None;
+    }
+    SimpleGlyph::from_bezpath(&out).ok().filter(simple_glyph_fits).map(Glyph::Simple)
 }
 
 /// The most characters of a PostScript name.
@@ -635,7 +660,9 @@ mod tests {
 
     /// The file's font's licence flags travel with the font built from its glyphs, so an export
     /// treats it as the file's font was treated (#4568): a restricted licence keeps its outlines
-    /// out of an SVG's `@font-face`, a missing one reads as print and preview, which may embed.
+    /// out of an SVG's `@font-face`, a missing one reads as print and preview, which may embed. One
+    /// that allows only the whole font keeps them out too, as the font built has just some of its
+    /// glyphs. The same bytes loaded as a font of their own may be embedded whole.
     #[test]
     fn a_file_fonts_licence_flags_carry_over_to_the_font_built_from_it() {
         use crate::embed::Embedding;
@@ -644,13 +671,19 @@ mod tests {
             (Some(2), Embedding::Forbidden),
             (Some(0x0200), Embedding::Forbidden),
             (Some(4), Embedding::Subset),
-            (Some(0x0108), Embedding::Whole),
+            (Some(0x0108), Embedding::Forbidden),
             (None, Embedding::Subset),
         ] {
             let bytes = build_file_font(&FileFontInfo { fs_type, ..info() }, &from).unwrap();
             let db = FontDb::with_font_dirs(vec![]);
-            let face = db.keep_file_font(&vectorcraft_doc::ImageBlob::new(vectorcraft_doc::FILE_FONT_MIME, bytes)).unwrap();
+            let face = db.keep_file_font(&vectorcraft_doc::ImageBlob::new(vectorcraft_doc::FILE_FONT_MIME, bytes.clone())).unwrap();
             assert_eq!(face.embedding(), want, "fsType {fs_type:?}");
+            assert_eq!(face.embed(&['H']).is_some(), want == Embedding::Subset, "fsType {fs_type:?}");
+            assert_eq!(face.fs_type(), fs_type.unwrap_or(4));
+
+            assert_eq!(db.add_font(bytes), 1);
+            let loaded = db.face("Kept Serif", "Regular").unwrap();
+            assert_eq!(loaded.embedding(), Embedding::from_fs_type(face.fs_type()), "fsType {fs_type:?}");
         }
     }
 
@@ -670,6 +703,58 @@ mod tests {
         let face = db.keep_file_font(&vectorcraft_doc::ImageBlob::new(vectorcraft_doc::FILE_FONT_MIME, bytes)).unwrap();
         assert_ne!(face.glyph_for('a'), 0);
         assert_eq!(face.glyph_for('w'), 0);
+    }
+
+    /// Every stored point, also a control point outside the curve, and every step from the point
+    /// before it fits 16 bits.
+    #[test]
+    fn an_outline_with_a_point_or_step_past_16_bits_cannot_be_written() {
+        let rect = |x0: f64, y0: f64, x1: f64, y1: f64| Rect::new(x0, y0, x1, y1).to_path(0.1);
+        assert!(can_write_file_glyph(&rect(-7000.0, 0.0, 7000.0, 500.0)));
+        assert!(!can_write_file_glyph(&rect(-14000.0, 0.0, 14000.0, 500.0)));
+        assert!(!can_write_file_glyph(&rect(0.0, -14000.0, 500.0, 14000.0)));
+        // The step from one contour to the next.
+        let mut apart = rect(-14000.0, 0.0, -13000.0, 500.0);
+        apart.extend(rect(13000.0, 0.0, 14000.0, 500.0));
+        assert!(!can_write_file_glyph(&apart));
+        for (control, fits) in [(16000.0, true), (20000.0, false)] {
+            let mut curve = BezPath::new();
+            curve.move_to((0.0, 0.0));
+            curve.quad_to((0.0, control), (500.0, 0.0));
+            curve.close_path();
+            assert_eq!(can_write_file_glyph(&curve), fits, "{control}");
+        }
+    }
+
+    #[test]
+    fn an_outline_with_too_many_contours_cannot_be_written() {
+        let contour = [PathEl::MoveTo((0.0, 0.0).into()), PathEl::LineTo((1.0, 1.0).into()), PathEl::ClosePath];
+        let mut outline = BezPath::new();
+        for _ in 0..i16::MAX - 1 {
+            outline.extend(contour);
+        }
+        assert!(can_write_file_glyph(&outline));
+        outline.extend(contour);
+        assert!(!can_write_file_glyph(&outline));
+    }
+
+    #[test]
+    fn an_outline_with_too_many_points_cannot_be_written() {
+        let mut outline = BezPath::new();
+        outline.move_to((0.0, 0.0));
+        for point in 1..u16::MAX {
+            outline.line_to((f64::from(point % 2), 1.0));
+        }
+        assert!(can_write_file_glyph(&outline));
+        outline.line_to((1.0, 1.0));
+        assert!(!can_write_file_glyph(&outline));
+    }
+
+    #[test]
+    fn a_width_the_font_cannot_hold_cannot_be_written() {
+        for (advance, fits) in [(0.0, true), (32_767.0, true), (32_768.0, false), (-1.0, false), (f64::NAN, false)] {
+            assert_eq!(can_write_file_advance(advance), fits, "{advance}");
+        }
     }
 
     #[test]

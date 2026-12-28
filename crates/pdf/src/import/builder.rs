@@ -22,7 +22,7 @@ use super::{
     gray_backdrop, hides_backdrop, holds_blending_cell, is_black_and_white, is_rectangle, luminance, mask_spec, mesh_shading, note_added_stops,
     shading_gradient,
 };
-use crate::import_fonts::program_facts;
+use crate::import_fonts::{FileProgram, program_facts};
 use crate::import_scan::MAX_NESTING;
 use crate::import_text::{LineFacts, LineStrokes, outlines_glyph, same_opacity};
 use crate::import_transfer::{TRANSFER_NOTE, Transfer, blends};
@@ -2814,6 +2814,7 @@ impl<'p> Builder<'p> {
         // outlines draw nothing, as the file does, where its type would draw the letter.
         let blank = (line.ink.is_empty() || (line.has_actual_text() && !line.has_painted_ink)) && glyphs.is_empty() && !line_type3;
         let conflict = line_conflict && (can_outline || blank);
+        let programs = std::mem::take(&mut line.programs);
         let unlike_type = |&(at, own): &(usize, Option<usize>)| glyphs.get(at).is_some_and(|g| unlike(&glyphs, own, g));
         let mut over: Vec<usize> = line.strokes_by_type().filter(unlike_type).map(|(at, _)| at).collect();
         over.append(&mut line.strokes_apart);
@@ -2836,6 +2837,7 @@ impl<'p> Builder<'p> {
                 None
             };
             let note = note.or_else(|| if can_outline { self.overlaps_note(&glyphs, over_fill, opacity, &strokes) } else { None });
+            self.license_text_line(programs, note);
             if let Some(note) = note {
                 self.outline_line(glyphs, note);
             } else {
@@ -2862,6 +2864,14 @@ impl<'p> Builder<'p> {
         // The strokes of its glyphs' outlines, right after it ([`import_lines`] makes them its stroke).
         for n in held {
             self.push_node(n);
+        }
+    }
+
+    /// Count the programs of live type. A reshaped line can also become type on a second reading
+    /// with the fonts kept on the first.
+    fn license_text_line(&mut self, programs: HashSet<FileProgram>, note: Option<&str>) {
+        if matches!(note, None | Some(RESHAPED_TEXT_NOTE)) {
+            self.file_glyphs.license_line(programs);
         }
     }
 
@@ -4276,16 +4286,15 @@ impl<'p> Builder<'p> {
         let outline = o.outline();
         // A font the file carries for a family that isn't available: the glyph goes into the font
         // kept with the document, which draws the line as the file does ([`crate::import_fonts`]).
-        if let Some(font) = self.file_font(key, o, &look) {
+        if let Some(program) = self.file_font(key, o, &look) {
             // A glyph set vertically has no horizontal width: its column's, twice its center.
             let advance = match vx {
                 Some(vx) => 2.0 * vx,
                 None => width.map_or(500.0, f64::from),
             };
-            let kept = self.file_glyphs.gather_or_match(font, &logical, &outline, advance);
+            let kept = self.file_glyphs.gather_or_match(program, &logical, &outline, advance);
             if let Some(line) = &mut self.text {
-                line.file_font = true;
-                line.file_conflict |= !kept;
+                line.note_file_glyph(program, &outline, !kept);
                 if kept && top.is_none() {
                     line.remember_file_glyph_text(logical);
                 }
@@ -4306,14 +4315,14 @@ impl<'p> Builder<'p> {
     }
 
     /// The font among the glyphs gathered for fonts kept with the document that glyphs of font
-    /// `key` (drawn with `look`) go into: when the file carries the font's program, no installed
-    /// face has its PostScript name, and its family and style aren't available as named. Decided
-    /// once per font.
-    pub(super) fn file_font(&mut self, key: u128, o: &craft::pdf::interpret::font::OutlineGlyph, look: &Look) -> Option<usize> {
+    /// `key` (drawn with `look`) go into, with the program's license flags: when the file carries
+    /// the font's program, no installed face has its PostScript name, and its family and style
+    /// aren't available as named. Decided once per font.
+    pub(super) fn file_font(&mut self, key: u128, o: &craft::pdf::interpret::font::OutlineGlyph, look: &Look) -> Option<FileProgram> {
         if let Some(f) = self.file_fonts.get(&key) {
             return *f;
         }
-        let font = self.keeps_file_font(key, o, look).then(|| {
+        let program = self.keeps_file_font(key, o, look).then(|| {
             let data = o.font_data();
             let (fs_type, metrics) = data.as_ref().map_or((None, None), |d| program_facts(d.data.as_ref().as_ref(), d.index));
             let name = self.fonts.get(&key).map(|f| f.name.clone()).or_else(|| data.and_then(|d| d.postscript_name)).unwrap_or_default();
@@ -4324,10 +4333,10 @@ impl<'p> Builder<'p> {
             };
             let (ascent, descent) = metrics.unwrap_or_default();
             let info = || FileFontInfo { family: look.family.clone(), style: look.style.clone(), postscript, ascent, descent, fs_type };
-            self.file_glyphs.font(&look.family, &look.style, info)
+            FileProgram { font: self.file_glyphs.font(&look.family, &look.style, info), fs_type }
         });
-        self.file_fonts.insert(key, font);
-        font
+        self.file_fonts.insert(key, program);
+        program
     }
 
     /// Whether the font qualifies to be kept with the document.
