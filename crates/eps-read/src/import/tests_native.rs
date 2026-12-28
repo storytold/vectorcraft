@@ -8577,15 +8577,17 @@ fn page_type_without_outlines_or_beside_unread_art_keeps_the_pdf_part() {
     let one_box = "0 0 0 1 k\n12 58 m\n76 58 L\n76 75 L\n12 75 L\nf\n";
     // The first contours of the outlines, fewer than half as many as the letters.
     let few = words.split_inclusive("f\n").take(10).collect::<String>();
-    let unread = words.clone() + &os1_group(&(square(50, 10) + "\nZZ"));
-    for (what, art, story) in [
-        ("no outlines", String::new(), 0),
-        ("one box over the type", one_box.to_string(), 0),
-        ("a few outlines", few, 0),
-        ("an unread object", unread, 0),
-        ("a text object without its story", words, 5),
+    let unread = os1_group(&(square(50, 10) + "\nZZ"));
+    for (what, art, story, hidden) in [
+        ("no outlines", String::new(), 0, ""),
+        ("one box over the type", one_box.to_string(), 0, ""),
+        ("a few outlines", few, 0, ""),
+        ("an unread object", words.clone() + &unread, 0, ""),
+        ("an unread object on a hidden layer", words.clone(), 0, unread.as_str()),
+        ("a text object without its story", words, 5, ""),
     ] {
-        let layers = layer("Art", true, &(square(10, 10) + "\n" + &art)) + &layer("Notes", false, &text_object(story));
+        let notes = text_object(story) + "\n" + hidden;
+        let layers = layer("Art", true, &(square(10, 10) + "\n" + &art)) + &layer("Notes", false, &notes);
         let file = private(&native_with_text(&layers, &doc));
         let (d, notes, read) = crate::layered_ai(&file, pdf_part_with_two_lines(), vec![], false, false, 1.0).unwrap();
         assert!(!read, "{what}: {notes:?}");
