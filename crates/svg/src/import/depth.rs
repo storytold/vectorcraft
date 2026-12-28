@@ -64,11 +64,19 @@ fn urls(value: &str) -> impl Iterator<Item = &str> {
                 rest = tail;
             }
             let id = id.trim_end();
+            if quote.is_none() && id.bytes().any(|b| b.is_ascii_whitespace()) {
+                continue;
+            }
             if !id.is_empty() {
                 return Some(id);
             }
         }
     })
+}
+
+/// SVG 2 href takes precedence over the XLink compatibility spelling.
+fn effective_href<'a>(n: XNode<'a, '_>) -> Option<&'a str> {
+    n.attribute("href").or_else(|| n.attribute(("http://www.w3.org/1999/xlink", "href")))
 }
 
 /// The elements `n` refers to, each with whether `n`'s descendants use it too.
@@ -77,9 +85,10 @@ fn references<'a, 'i>(n: XNode<'a, 'i>, ids: &HashMap<&str, XNode<'a, 'i>>, css:
         let inherited = INHERITED.contains(&name);
         out.extend(urls(value).filter_map(|id| ids.get(id)).map(|t| (*t, inherited)));
     };
+    out.extend(effective_href(n).and_then(|v| v.trim().strip_prefix('#')).and_then(|id| ids.get(id)).map(|t| (*t, false)));
     for a in n.attributes() {
         match a.name() {
-            "href" => out.extend(a.value().trim().strip_prefix('#').and_then(|id| ids.get(id)).map(|t| (*t, false))),
+            "href" => {}
             // Read with the style sheets' rules below.
             "style" if css.has_rules() => {}
             "style" => parse_decls(a.value()).iter().for_each(|(k, v, _)| add(out, k, v)),
@@ -123,10 +132,8 @@ fn resource_loop<'a, 'i>(xml: &'a roxmltree::Document<'i>, ids: &HashMap<&str, X
     let mut image_filters = std::collections::HashSet::new();
     for n in nodes.iter().filter(|n| n.tag_name().name() == "feImage") {
         let Some(filter) = n.parent_element().and_then(|p| p.attribute("id")) else { continue };
-        for a in n.attributes().filter(|a| a.name() == "href") {
-            if let Some(target) = a.value().trim().strip_prefix('#').and_then(|id| resources.get(id)) {
-                image_filters.insert((target.id(), filter));
-            }
+        if let Some(target) = effective_href(*n).and_then(|v| v.trim().strip_prefix('#')).and_then(|id| resources.get(id)) {
+            image_filters.insert((target.id(), filter));
         }
     }
     // A use inside a clip path converts its target as clip content too. Keep
@@ -148,15 +155,13 @@ fn resource_loop<'a, 'i>(xml: &'a roxmltree::Document<'i>, ids: &HashMap<&str, X
             }
         }
         if matches!(n.tag_name().name(), "use" | "feImage") {
-            for href in n.attributes().filter(|a| a.name() == "href") {
-                let targets = if n.tag_name().name() == "use" { ids } else { &resources };
-                if let Some(target) = href.value().trim().strip_prefix('#').and_then(|id| targets.get(id)) {
-                    add(context + index[&target.id()]);
-                }
+            let targets = if n.tag_name().name() == "use" { ids } else { &resources };
+            if let Some(target) = effective_href(n).and_then(|v| v.trim().strip_prefix('#')).and_then(|id| targets.get(id)) {
+                add(context + index[&target.id()]);
             }
         }
         for (name, kind) in RESOURCE_PROPERTIES {
-            if clip && name != "clip-path" {
+            if (clip && name != "clip-path") || (name == "filter" && n.tag_name().name() == "filter") {
                 continue;
             }
             let Some(value) = css.own(n, name) else { continue };
@@ -577,9 +582,13 @@ mod tests {
             let one = |me: &str, next: &str| format!("<{tag} id='{me}' {property}='url(#{next})'><rect width='1' height='1'/></{tag}>");
             format!("<defs>{}{}{}</defs><rect width='5' height='5' {property}='url(#a)'/>", one("a", "b"), one("b", "c"), one("c", "a"))
         };
-        for (tag, property) in [("clipPath", "clip-path"), ("mask", "mask"), ("filter", "filter")] {
+        for (tag, property) in [("clipPath", "clip-path"), ("mask", "mask")] {
             assert!(deep(&svg(&ring(tag, property))), "{tag}");
         }
+        assert!(!deep(&svg(&ring("filter", "filter"))));
+        let malformed = ring("clipPath", "clip-path").replace("a'", "a j'").replace("b'", "b j'").replace("c'", "c j'").replace(")", " j)");
+        assert!(!deep(&svg(&malformed)));
+        assert_eq!(urls("url(#a) url(#b j) url(#c )").collect::<Vec<_>>(), ["a", "c"]);
         // The property must match the target kind. Inline style wins over presentation.
         assert!(!deep(&svg(&ring("mask", "filter"))));
         assert!(!deep(&svg(&ring("clipPath", "clip-path").replace("<clipPath ", "<clipPath style='clip-path:none' "))));
@@ -610,6 +619,9 @@ mod tests {
         assert!(!deep(&svg(filter)));
         let indirect = "<filter id='f'><feImage href='#art'/></filter><g id='art'><rect filter='url(#f)' width='1' height='1'/></g>";
         assert!(deep(&svg(indirect)));
+        let conflicting =
+            "<filter id='f'><feImage href='#art' xlink:href='#r'/></filter><g id='art'><rect id='r' filter='url(#f)' width='1' height='1'/></g>";
+        assert!(deep(&svg(conflicting)));
         // A loop of one or two is left out by usvg, and one that is not a loop is fine.
         let two = "<defs><clipPath id='a' clip-path='url(#b)'><rect width='1' height='1'/></clipPath><clipPath id='b' clip-path='url(#a)'><rect width='1' height='1'/></clipPath></defs><rect clip-path='url(#a)' width='5' height='5'/>";
         assert!(!deep(&svg(two)));
