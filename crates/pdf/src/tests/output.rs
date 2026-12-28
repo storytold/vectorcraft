@@ -1719,6 +1719,33 @@ fn grays_in_an_opacity_mask_stay_gray_in_pdf_x() {
     }
 }
 
+/// Text that looks like an opacity mask in the comment of a JPEG image is no mask: the image's data stays as
+/// it is, and the image gets no copy.
+#[test]
+fn a_comment_of_a_gray_jpeg_that_looks_like_a_mask_stays_as_it_is() {
+    let mut plain = vec![];
+    image::GrayImage::from_pixel(4, 4, image::Luma([90])).write_to(&mut std::io::Cursor::new(&mut plain), image::ImageFormat::Jpeg).unwrap();
+    // The file of the image with `comment` in it, right after the marker that starts it.
+    let file = |comment: &str| {
+        let mut jpeg = plain[..2].to_vec();
+        jpeg.extend([0xff, 0xfe]);
+        jpeg.extend(u16::try_from(comment.len() + 2).unwrap().to_be_bytes());
+        jpeg.extend(comment.as_bytes());
+        jpeg.extend(&plain[2..]);
+        let mut d = image_doc(vec![]);
+        d.images.insert("img".into(), ImageBlob::new("image/jpeg", jpeg.clone()));
+        (standard_pdf(&d, json!({"standard": "pdfX4"})).bytes, jpeg)
+    };
+    let (bytes, _) = file("no mask");
+    let t = String::from_utf8_lossy(&bytes).into_owned();
+    let number: u32 = t.split("/Subtype/Image").next().unwrap().rsplit(" 0 obj").nth(1).unwrap().rsplit('\n').next().unwrap().parse().unwrap();
+    let (bytes, jpeg) = file(&format!("<</Type/Mask/S/Luminosity/G {number} 0 R>>"));
+    assert!(bytes.windows(jpeg.len()).any(|w| w == jpeg), "the image's data");
+    let t = String::from_utf8_lossy(&bytes).into_owned();
+    assert_eq!((t.matches("/Subtype/Image").count(), t.matches("/ColorSpace/DeviceGray").count()), (1, 1), "{t}");
+    assert!(crate::export::luminosity_mask_groups(&bytes).is_empty());
+}
+
 /// The profiles assigned to a document (Edit › Assign Profile) are its colour spaces whatever the
 /// working spaces of the session that exports it: a document opened again in a new session,
 /// which starts with the default working spaces, keeps its profiles. Its CMYK profile is the PDF/X
