@@ -1409,6 +1409,9 @@ fn inner_glow_blends(n: &Node) -> bool {
         if (characters || rows.peek().is_some()) && !rows.any(covers_glow) {
             return true;
         }
+    } else if effects::inner_glow_over_soft_paint(&own) {
+        // An image, a group or a layer, whose glow falls on what the effects before it painted.
+        return true;
     }
     draws_rows_directly(n)
         && n.appearance.items.iter().any(|i| {

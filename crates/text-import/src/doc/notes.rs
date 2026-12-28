@@ -21,7 +21,7 @@ use vectorcraft_doc::text::NumberStyle;
 use super::super::stories::NOTE_NAMES;
 use super::boxes::{clipped, entries};
 use super::numbers::{Numbering, Rule};
-use super::{Char, Fib, Piece, Result, main_text, text, too_long, u16_at, u32_at};
+use super::{Char, Fib, Piece, Result, main_text, past, text, too_long, u16_at, u32_at};
 
 /// The FibRgFcLcb97 pairs of the footnotes' and the endnotes' references and text.
 const PLCS: [(usize, usize); 2] = [(2, 3), (46, 47)];
@@ -162,8 +162,8 @@ pub(super) fn refer(notes: &mut [Notes; 2], at: usize) -> Option<String> {
 /// Adds the text of the footnotes and then of the endnotes to `text`, whose first `main` characters
 /// are the main text of the WordDocument stream `wd`, whose tables are in the stream `table`; the
 /// notes of each kind. None, and no text of theirs, for a kind whose lists or text are damaged. The
-/// characters of the notes are added to `stored`, which may be [`text::MAX_TEXT`]; it is checked
-/// before the notes' text is read, and counts text that can't be read. [`set_rules`] says how the
+/// characters of the notes are added to `stored`, which may be [`text::MAX_TEXT`] for each chunk of the
+/// file; it is checked before the notes' text is read, and counts text that can't be read. [`set_rules`] says how the
 /// notes are numbered.
 pub(super) fn append(
     text: &mut Vec<Char>,
@@ -191,7 +191,7 @@ pub(super) fn append(
             continue;
         };
         *stored = stored.saturating_add(end as usize);
-        if *stored > text::MAX_TEXT {
+        if past(*stored, text::MAX_TEXT) {
             return Err(too_long(cmd));
         }
         let Ok(chars) = main_text(wd, &clipped(pieces, &(cps.0..cps.0 + end)), end, cmd) else { continue };

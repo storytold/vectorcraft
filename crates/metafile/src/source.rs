@@ -9,7 +9,8 @@ use vectorcraft_doc::source::{Source, SourceError};
 /// Why a metafile gives no document.
 #[derive(Debug)]
 pub enum ReadError {
-    /// The file can't be read, was changed meanwhile, or the caller canceled the read.
+    /// The file can't be read, was changed meanwhile, there is not enough memory for its objects, or the
+    /// caller canceled the read.
     Source(SourceError),
     /// The file is not a metafile of the format, or is damaged.
     Metafile(String),
@@ -29,6 +30,12 @@ impl std::error::Error for ReadError {}
 impl From<io::Error> for ReadError {
     fn from(e: io::Error) -> Self {
         Self::Source(e.into())
+    }
+}
+
+impl From<SourceError> for ReadError {
+    fn from(e: SourceError) -> Self {
+        Self::Source(e)
     }
 }
 

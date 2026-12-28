@@ -51,7 +51,7 @@ vectorcraft-apischema = { workspace = true }
 vectorcraft-brush = { workspace = true }
 vectorcraft-cad = { workspace = true }
 vectorcraft-color = { workspace = true }
-vectorcraft-format = { workspace = true }
+vectorcraft-format = { workspace = true, features = ["test-access"] }
 vectorcraft-js = { workspace = true }
 vectorcraft-render = { workspace = true }
 vectorcraft-scriptcheck = { workspace = true }
