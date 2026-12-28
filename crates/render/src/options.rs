@@ -205,7 +205,7 @@ pub struct RenderOptions {
     /// `Some`. Defaults to [`ISOLATION_DIM`] (`0.5`). Applies in both Preview and Outline modes.
     pub isolation_dim: f32,
     /// Screen view with [`Self::isolated`]: the art that clipping paths hide of the isolated object
-    /// draws dimmed ([`ISOLATION_DIM`]) over the page.
+    /// draws dimmed ([`Self::isolation_dim`]) over the page.
     pub clipped_art_in_isolation: bool,
     /// Outline the clipping paths when [`Self::clipped_art_in_isolation`] shows the art they hide.
     pub clipped_art_outlines: bool,

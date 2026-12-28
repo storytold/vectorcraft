@@ -366,11 +366,35 @@ pub(crate) fn canvas_bars(app: &mut VectorcraftApp, ui: &mut Ui) {
     crate::language_packs::bar(app, ui, view.rect);
 }
 
+fn read_dim_events<T: Copy>(
+    events: &craft::behavior::EditEvents<T>,
+    to_f64: impl Fn(T) -> Option<f64>,
+    dim_update: &mut Option<(f64, bool)>,
+    dim_canceled: &mut bool,
+    dim_interacted: &mut bool,
+) {
+    if let Some(x) = events.committed().and_then(|v| to_f64(*v)) {
+        *dim_update = Some((x.clamp(0.0, 100.0), true));
+        *dim_interacted = true;
+    } else if events.iter().any(|e| matches!(e, craft::behavior::EditEvent::Cancel { .. })) {
+        *dim_canceled = true;
+    } else if let Some(x) = events.value().and_then(|v| to_f64(*v)) {
+        *dim_update = Some((x.clamp(0.0, 100.0), false));
+        *dim_interacted = true;
+    }
+}
+
 /// The isolation mode breadcrumb bar. It is drawn over the top of `area` (the canvas), after the
 /// canvas, so entering isolation mode does not change the canvas's size (#3126).
 pub fn isolation_bar(app: &mut VectorcraftApp, ui: &mut Ui, area: egui::Rect) {
-    let Some(st) = app.session.active() else { return };
-    let Some(iso) = st.isolation else { return };
+    let Some(st) = app.session.active() else {
+        app.ui.isolation_dim_drag = None;
+        return;
+    };
+    let Some(iso) = st.isolation else {
+        app.ui.isolation_dim_drag = None;
+        return;
+    };
     let ancestry = st.doc.ancestry(iso).unwrap_or_default();
     // Each crumb's node, whether it is a layer, and its name; a crumb's value in the bar is its index.
     let mut crumbs: Vec<(Option<vectorcraft_doc::NodeId>, bool, String)> =
@@ -450,15 +474,7 @@ pub fn isolation_bar(app: &mut VectorcraftApp, ui: &mut Ui, area: egui::Rect) {
                                 .label(tl!("Dim others"))
                                 .id_salt("isolation-dim-slider")
                                 .show(ui);
-                            if let Some(x) = slid.events.committed() {
-                                dim_update = Some((x.clamp(0.0, 100.0), true));
-                                dim_interacted = true;
-                            } else if slid.events.iter().any(|e| matches!(e, craft::behavior::EditEvent::Cancel { .. })) {
-                                dim_canceled = true;
-                            } else if let Some(x) = slid.events.value() {
-                                dim_update = Some((x.clamp(0.0, 100.0), false));
-                                dim_interacted = true;
-                            }
+                            read_dim_events(&slid.events, Some, &mut dim_update, &mut dim_canceled, &mut dim_interacted);
                             if slid.response.clicked() || slid.response.dragged() || slid.response.hovered() {
                                 dim_interacted = true;
                             }
@@ -468,10 +484,7 @@ pub fn isolation_bar(app: &mut VectorcraftApp, ui: &mut Ui, area: egui::Rect) {
                                 .unit("%")
                                 .id_salt("isolation-dim-pct")
                                 .show(ui);
-                            if let Some(x) = pct.edit.events.landed().and_then(|v| *v) {
-                                dim_update = Some((x.clamp(0.0, 100.0), true));
-                                dim_interacted = true;
-                            }
+                            read_dim_events(&pct.edit.events, |v| v, &mut dim_update, &mut dim_canceled, &mut dim_interacted);
                             if pct.response.clicked() || pct.response.dragged() || pct.response.hovered() {
                                 dim_interacted = true;
                             }
@@ -670,5 +683,36 @@ mod tests {
         panel.end_wheel();
         assert!(panel.app().ui.isolation_dim_drag.is_none(), "ending wheel gesture clears preview");
         assert_eq!(Some(panel.app().session.prefs.isolation_dim_opacity), preview, "ending wheel gesture commits preview to prefs");
+    }
+
+    #[test]
+    fn dim_others_pct_field_drag_stays_out_of_prefs_until_released() {
+        use craft::ui::runtime::env::{ScrubDrags, with_env};
+        fn draw_bar_with_field_scrub(app: &mut VectorcraftApp, ui: &mut Ui) {
+            with_env(
+                ui,
+                |env| {
+                    env.values.set(ScrubDrags::FieldAndLabel);
+                },
+                |ui| draw_bar(app, ui),
+            );
+        }
+        let mut panel = Panel::new(isolated_app(), draw_bar_with_field_scrub);
+        panel.room(vec2(1200.0, 600.0));
+        panel.frame();
+
+        panel.drag_hold_role("Dim others", Role::SPIN_BUTTON, egui::vec2(-40.0, 0.0));
+        {
+            let app = panel.app();
+            assert!(app.ui.isolation_dim_drag.is_some_and(|v| v < 50.0), "field drag updates preview state: {:?}", app.ui.isolation_dim_drag);
+            assert!((app.session.prefs.isolation_dim_opacity - 50.0).abs() < 1e-6, "field drag must not mutate session.prefs");
+            assert!(!app.prefs_changed, "field drag must not mark prefs_changed");
+        }
+
+        panel.release();
+        let app = panel.app();
+        assert!(app.ui.isolation_dim_drag.is_none(), "release clears field drag preview");
+        assert!(app.session.prefs.isolation_dim_opacity < 50.0, "release commits field drag to session.prefs");
+        assert!(app.prefs_changed, "release marks prefs_changed");
     }
 }
