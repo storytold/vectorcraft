@@ -5101,7 +5101,8 @@ Outline Stroke and Scribble leave a stroke with a brush, or with a gradient alon
 only such a stroke is neither outlined nor hatched.
 Scribble's `angle` is in degrees counterclockwise from level: at 30, the default, the lines rise to the right.
 `effect.setParams` with `scribbleAngle: "clockwise"` takes the `angle` in `params` as clockwise for each Scribble it
-changes. Actions recorded when the angle turned clockwise play with it.
+changes; the angles of other effects do not turn. Actions recorded when the angle turned clockwise play with it. Any
+word but `clockwise` and `counterclockwise`, the default, is refused for every effect.
 `effect.apply` and `effect.setParams` accept `onArt: true` on a whole path or compound path (`item: null`) that is not a
 guide or clipping path. A new effect there has `onArt: true` unless `params` gives `onArt: false`. On a fill or stroke, on
 other objects and in an effect saved without the option, it is off. When `params` leave `onArt` out, `effect.apply` takes

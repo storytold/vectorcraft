@@ -89,7 +89,8 @@ fn convert(command: &str, params: &mut Value, way: Way) {
             Way::Save => (CLOCKWISE, COUNTERCLOCKWISE),
             Way::Read => (COUNTERCLOCKWISE, CLOCKWISE),
         };
-        let word = map.get(SCRIBBLE_ANGLE).filter(|word| !word.is_null());
+        // A null word is one that was given, and the command reads it as counterclockwise.
+        let word = map.get(SCRIBBLE_ANGLE);
         if word.is_none() {
             map.insert(SCRIBBLE_ANGLE.into(), json!(added));
         } else if word.is_some_and(|word| word == left_out) {
@@ -210,6 +211,15 @@ mod tests {
             more.push((*command, params.clone()));
             let added = files::write_set("New", &[action(&more)]).len() - saved.len();
             assert_eq!(added, files::step_bytes(command, params), "{command} {params}");
+        }
+    }
+
+    /// Only a saved edit without the word is one from before.
+    #[test]
+    fn an_edit_that_gives_the_word_as_null_keeps_it() {
+        let params = json!({"index": 0, "params": {"angle": 45}, "scribbleAngle": null});
+        for way in [Way::Read, Way::Save] {
+            assert_eq!(*converted("effect.setParams", &params, way), params);
         }
     }
 

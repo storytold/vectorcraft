@@ -17,6 +17,6 @@ Tests
 - `crates/engine-tests-paint/src/cmd/effectcmd/tests.rs`: `an_angle_given_clockwise_is_turned_for_a_scribble_only`
 - `crates/engine-tests-paint/src/tests/effectedit.rs`: `a_batch_checks_scribble_angle_before_saving`
 - `crates/eps-read/src/import/ai/style/tests.rs`: `a_scribble_reads_its_settings`
-- `crates/ui-egui/src/panels/actions/scribble.rs`: `an_action_set_from_before_keeps_its_lines`, `a_saved_action_set_reads_back_with_its_angles`, `scribble_angles_in_batch_previews_and_nested_actions_turn_both_ways`, `preferences_keep_the_angles_and_read_those_from_before`
+- `crates/ui-egui/src/panels/actions/scribble.rs`: `an_action_set_from_before_keeps_its_lines`, `a_saved_action_set_reads_back_with_its_angles`, `an_edit_that_gives_the_word_as_null_keeps_it`, `scribble_angles_in_batch_previews_and_nested_actions_turn_both_ways`, `preferences_keep_the_angles_and_read_those_from_before`
 
 Headline numbers unchanged.
