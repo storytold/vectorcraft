@@ -2288,7 +2288,7 @@ fn a_switch_in_the_section_saves_only_its_own_option() {
 
 #[test]
 fn a_tool_highlight_picker_applies_only_to_the_option_it_opened_on() {
-    use craft::color_ui::ui::{ColorChoiceWords, ColorPickerDialog};
+    use craft::color_ui::ui::ColorPickerDialog;
     use craft::ui::dialog::StackDialog as _;
 
     for (tool, enabled, key) in [("livePaintBucket", "highlight", "color"), ("shapeBuilder", "highlightStroke", "highlightColor")] {
@@ -2307,9 +2307,10 @@ fn a_tool_highlight_picker_applies_only_to_the_option_it_opened_on() {
                 show(app, ui);
                 crate::tests::picks::dialogs(app, ui);
             });
-            let words = Env::of_root(panel.ctx()).words::<ColorChoiceWords>();
             panel.click_role("Color", Role::COMBO_BOX);
-            panel.click(words.select_custom.as_str());
+            // Select Custom Color is the last row, below the part of the list that is in view.
+            panel.key(Key::End, Modifiers::NONE);
+            panel.key(Key::Enter, Modifiers::NONE);
             panel.frame();
             let dialogs = panel.app().dialogs().unwrap();
             let ctx = panel.ctx().clone();
@@ -2341,6 +2342,8 @@ fn a_tool_highlight_picker_applies_only_to_the_option_it_opened_on() {
                 }
                 "revert" => {
                     let reverts = panel.app().session.active().unwrap().reverts;
+                    // Revert needs a change since the save.
+                    panel.app().run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
                     panel.app().run("file.revert", json!({"confirmed": true})).unwrap();
                     assert_eq!(panel.app().session.active().unwrap().reverts, reverts + 1);
                     assert_eq!(panel.app().session.tool_id(), tool);
@@ -2416,7 +2419,9 @@ fn clamped_option_form_fields_report_the_range() {
         let words = env.words::<TextWords>();
         let symbol = units.symbol(unit);
         let end = |value| words.range_end.fill(&[("n", &units.number(value, 0..=1)), ("unit", &symbol)]);
-        let expected = words.range_value.fill(&[("low", &end(low)), ("high", &end(high))]);
+        // The highlight widths take whole pixels only.
+        let sentence = if key == "width" { &words.range_integer } else { &words.range_value };
+        let expected = sentence.fill(&[("low", &end(low)), ("high", &end(high))]);
         assert_eq!(tool_option(&panel, tool, key).as_f64(), Some(high), "{tool}");
         assert_eq!(panel.app().ui.status, expected, "{tool}");
     }
@@ -2925,11 +2930,11 @@ fn explicitly_typing_the_shown_liquify_percentage_replaces_the_saved_fraction() 
             panel.key(Key::Enter, Modifiers::NONE);
             assert_eq!(tool_option(&panel, "wrinkle", key).as_f64(), Some(0.304));
             type_over(&mut panel, field, "30");
+            // The field proposes the percentage it already shows when it commits, which follows a press on the canvas.
             if press {
                 commit_tool_draft(&mut panel.app());
-            } else {
-                panel.key(Key::Enter, Modifiers::NONE);
             }
+            panel.key(Key::Enter, Modifiers::NONE);
             assert_eq!(tool_option(&panel, "wrinkle", key).as_f64(), Some(0.3), "{field}, canvas press: {press}");
         }
     }
