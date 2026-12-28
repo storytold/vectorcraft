@@ -27,7 +27,7 @@ use vectorcraft_doc::{
     StrokeLayer, Symbol,
 };
 use vectorcraft_engine::Session;
-use vectorcraft_engine::cmd::fileio;
+use vectorcraft_engine::cmd::{APPEARANCE_INCOMPLETE, fileio};
 use vectorcraft_flatten::testing::EFFECT_INCOMPLETE;
 
 use crate::counting::Counts;
@@ -95,8 +95,13 @@ fn passes_the_limit(doc: fn(usize) -> Document, writer: &str) -> (bool, String) 
     assert_eq!(fits.refused, None, "{writer} with {FITS} copies");
     let [small, large] = PAST.map(|copies| {
         let work = write(doc(copies), writer);
-        // Flatten Transparency refuses art past the limit. The others leave its effects out.
-        let expected = |e: &str| writer == "object.flattenTransparency" && e.contains(EFFECT_INCOMPLETE);
+        // These commands refuse art past the limit when they can change nothing else. The others leave
+        // its effects out.
+        let expected = |e: &str| match writer {
+            "object.flattenTransparency" => e.contains(EFFECT_INCOMPLETE),
+            "object.expand" | "effect.expandAppearance" => e.contains(APPEARANCE_INCOMPLETE),
+            _ => false,
+        };
         assert!(work.refused.as_deref().is_none_or(expected), "{writer} with {copies} copies: {:?}", work.refused);
         work
     });
@@ -125,17 +130,16 @@ fn check(doc: fn(usize) -> Document, over: &[&str]) {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// The commands and the flattening before EPS export expand the Repeater without counting its copies.
+/// Flattening, before EPS export too, expands the Repeater without counting its copies.
 #[test]
 fn a_distorted_repeater_is_written_within_the_limit() {
-    check(distorted_repeater, &["eps", "object.expand", "effect.expandAppearance", "object.flattenTransparency"]);
+    check(distorted_repeater, &["eps", "object.flattenTransparency"]);
 }
 
-/// Expand Appearance does not count the copies in the cells. EPS export holds their paths, which are
-/// not counted.
+/// EPS export holds the paths of the copies in the cells, which are not counted.
 #[test]
 fn a_grid_repeat_is_written_within_the_limit() {
-    check(grid_repeat, &["eps", "effect.expandAppearance"]);
+    check(grid_repeat, &["eps"]);
 }
 
 /// Flattening holds the paths of the instances, which are not counted.
@@ -144,18 +148,18 @@ fn nested_symbols_are_written_within_the_limit() {
     check(nested_symbols, &["eps", "object.flattenTransparency"]);
 }
 
-/// Expand Appearance does not count the copies in the steps. EPS export holds their paths, which are
-/// not counted.
+/// EPS export holds the paths of the copies in the steps, which are not counted.
 #[test]
 fn a_blend_of_blends_is_written_within_the_limit() {
-    check(nested_blends, &["eps", "effect.expandAppearance"]);
+    check(nested_blends, &["eps"]);
 }
 
-/// The copies that effects make of objects outside live art and symbols have no limit together.
+/// Except in Expand and Expand Appearance, the copies that effects make of objects outside live art and
+/// symbols have no limit together.
 #[test]
 fn copies_of_copies_are_written_within_the_limit() {
     let formats = ["vectorcraft", "svg", "pdf", "ai", "dxf", "eps", "emf", "wmf", "hpgl", "cmx", "pict", "dwg"];
-    let commands = ["document.save", "object.expand", "effect.expandAppearance", "object.flattenTransparency"];
+    let commands = ["document.save", "object.flattenTransparency"];
     check(copies_of_copies, &[formats.as_slice(), &commands].concat());
 }
 

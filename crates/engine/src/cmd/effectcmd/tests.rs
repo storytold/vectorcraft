@@ -269,6 +269,150 @@ fn an_image_past_the_pixels_left_stays_unmade() {
     assert!(super::raster_image(&mut d, &n, rows, false, &mut budget).is_err(), "no image is left");
 }
 
+/// A 10 pt square whose fill makes 19 copies of it, 20 pt apart.
+fn copying_square(d: &mut vectorcraft_doc::Document) -> vectorcraft_doc::Node {
+    let shape = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
+    let mut n = vectorcraft_doc::Node::path(d.alloc_id(), shape, vectorcraft_doc::Appearance::default_art());
+    n.appearance.items.retain(|item| item.is_fill());
+    let copies = effects::new_effect("distort.transform", &json!({"moveH": 20, "copies": 19})).unwrap();
+    n.appearance.fill_mut().unwrap().effects.push(copies);
+    n
+}
+
+/// The objects that one Expand Appearance makes have one limit: the first square takes what its copies
+/// need of it, and the second one, whose copies no longer fit, stays as it is and is counted. With room
+/// for both, both expand.
+#[test]
+fn copies_past_the_objects_left_leave_the_object() {
+    for (objects_left, second_expands) in [(30, false), (1_000, true)] {
+        let mut d = vectorcraft_doc::Document::new(500.0, 100.0);
+        let squares = [(); 2].map(|()| copying_square(&mut d));
+        let layer = d.default_layer().unwrap();
+        for (at, n) in squares.iter().enumerate() {
+            d.insert(Some(layer), at, n.clone()).unwrap();
+        }
+        let mut budget = super::RasterBudget { objects_left, ..super::RasterBudget::new() };
+        let mut out = vec![];
+        for n in &squares {
+            super::expand_node(&mut d, n.id, &[], &mut out, &mut budget);
+        }
+        assert_eq!(d.node(squares[0].id).unwrap().count(), 21, "{objects_left}: a compound path of the square and its copies");
+        assert_eq!(d.node(squares[1].id) != Some(&squares[1]), second_expands, "{objects_left}");
+        assert_eq!(budget.effects_left, usize::from(!second_expands), "{objects_left}");
+        assert!(budget.objects_left < objects_left, "{objects_left}: the copies are counted");
+        assert!(!budget.counting_objects);
+    }
+}
+
+/// Expand Appearance expands what a clipping path paints once to check it. The objects made for that
+/// check are given back, so the paint counts once.
+#[test]
+fn checked_clipping_paint_counts_its_objects_once() {
+    use std::sync::Arc;
+
+    let used = |checked: bool| {
+        let mut d = vectorcraft_doc::Document::new(500.0, 100.0);
+        let clip = copying_square(&mut d);
+        let mut art = copying_square(&mut d);
+        art.appearance.fill_mut().unwrap().effects.clear();
+        let id = d.alloc_id();
+        let group = vectorcraft_doc::Node::new(id, NodeKind::Group { children: vec![Arc::new(clip), Arc::new(art)], clip: true });
+        let layer = d.default_layer().unwrap();
+        d.insert(Some(layer), 0, group).unwrap();
+        let mut budget = super::RasterBudget { objects_left: 1_000, ..super::RasterBudget::new() };
+        // A check that is running already is not repeated.
+        let mut skip = super::AppearanceSkip { clip_trial: !checked, ..Default::default() };
+        super::expand_node_except(&mut d, id, &[], (None, &mut skip), &mut vec![], &mut budget);
+        assert_eq!(budget.effects_left, 0);
+        1_000 - budget.objects_left
+    };
+    let once = used(false);
+    assert!(once >= 20, "the copies are counted: {once}");
+    assert_eq!(used(true), once);
+}
+
+/// A clip group whose clipping path has a stroke that makes copies, over a square whose fill does.
+/// Gives the document, the group's id and the square's.
+fn clipped_copies() -> (vectorcraft_doc::Document, NodeId, NodeId) {
+    use std::sync::Arc;
+
+    let mut d = vectorcraft_doc::Document::new(500.0, 100.0);
+    let (mut clip, art) = (copying_square(&mut d), copying_square(&mut d));
+    let copies = clip.appearance.fill_mut().unwrap().effects.clone();
+    clip.appearance = vectorcraft_doc::Appearance::default_art().into();
+    clip.appearance.items.retain(|item| !item.is_fill());
+    *clip.appearance.items[0].effects_mut() = copies;
+    let (id, square) = (d.alloc_id(), art.id);
+    let group = vectorcraft_doc::Node::new(id, NodeKind::Group { children: vec![Arc::new(clip), Arc::new(art)], clip: true });
+    let layer = d.default_layer().unwrap();
+    d.insert(Some(layer), 0, group).unwrap();
+    (d, id, square)
+}
+
+/// The stroke of a clipping path is painted over the clipped art, and its objects are kept for it while
+/// that art expands: with one object too few for both, the art stays as it is and the stroke expands.
+#[test]
+fn a_clipping_stroke_keeps_its_objects_from_the_clipped_art() {
+    let expand = |objects_left: usize| {
+        let (mut d, group, square) = clipped_copies();
+        let mut budget = super::RasterBudget { objects_left, ..super::RasterBudget::new() };
+        super::expand_node(&mut d, group, &[], &mut vec![], &mut budget);
+        let mut live = vec![];
+        d.node(group).unwrap().walk(&mut |n| live.extend(n.appearance.items.iter().any(|i| !i.effects().is_empty()).then_some(n.id)));
+        (objects_left - budget.objects_left, budget.effects_left, live, square)
+    };
+    let (both, left, live, _) = expand(1_000);
+    assert_eq!((left, live), (0, vec![]), "with room for both, both expand");
+    let (_, left, live, square) = expand(both - 1);
+    assert_eq!((left, live), (1, vec![square]));
+}
+
+/// An expansion inside another one that is past the object limit already leaves a clip group as it is,
+/// also when it goes on without the clipping path.
+#[test]
+fn a_clip_group_stays_inside_an_expansion_past_the_limit() {
+    let (mut d, group, _) = clipped_copies();
+    let before = d.node(group).cloned().unwrap();
+    let (mut budget, mut out) = (super::RasterBudget::new(), vec![]);
+    let made = budget.within_object_limit(|budget| {
+        assert!(!vectorcraft_doc::live::reserve_placement_work(|| usize::MAX), "the limit is passed");
+        super::expand_node(&mut d, group, &[], &mut out, budget);
+    });
+    assert!(made.is_none());
+    assert_eq!(d.node(group), Some(&before));
+    assert!(out.is_empty(), "nothing expands: {out:?}");
+}
+
+/// The facets of a Vector Bevel and the marks of Crop Marks count toward the limit on objects: the
+/// second of two squares that have the effect stays as it is when its art does not fit.
+#[test]
+fn facets_and_marks_past_the_objects_left_leave_the_object() {
+    let expand = |effect: &str, objects_left: usize| {
+        let mut d = vectorcraft_doc::Document::new(500.0, 100.0);
+        let layer = d.default_layer().unwrap();
+        let squares = [0, 1].map(|at| {
+            let mut n = copying_square(&mut d);
+            n.appearance.fill_mut().unwrap().effects.clear();
+            n.appearance.effects = vec![effects::new_effect(effect, &json!({})).unwrap()];
+            d.insert(Some(layer), at, n.clone()).unwrap();
+            n
+        });
+        let mut budget = super::RasterBudget { objects_left, ..super::RasterBudget::new() };
+        for n in &squares {
+            super::expand_node(&mut d, n.id, &[], &mut vec![], &mut budget);
+        }
+        let stays = squares.map(|n| d.node(n.id) == Some(&n));
+        (objects_left - budget.objects_left, budget.effects_left, stays)
+    };
+    for effect in [effects::VECTOR_BEVEL, "cropMarks"] {
+        let (both, left, stays) = expand(effect, 10_000);
+        assert!(both > 2, "{effect}: the art is counted: {both}");
+        assert_eq!((left, stays), (0, [false, false]), "{effect}");
+        let (_, left, stays) = expand(effect, both - 1);
+        assert_eq!((left, stays), (1, [false, true]), "{effect}");
+    }
+}
+
 /// The Rasterize image of art longer than an image can be is drawn in bands at its own resolution, for
 /// an image of fewer pixels. The bands' pixels past that image's size are charged to the images that may
 /// be rendered, and the object stays as it is when they don't fit.

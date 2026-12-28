@@ -4253,25 +4253,45 @@ pub type StrokeArt<'a> = &'a mut dyn FnMut(&mut Document, &PathData, FillRule, &
 /// of a group that keeps `n`'s id, name, transparency, opacity mask and remaining raster effects.
 /// A single piece without transparency or effects of its own takes `n`'s place itself. Hidden fills,
 /// strokes and effects are dropped, and so are Pathfinder effects, which do nothing on a path.
-/// `None` for other kinds of objects.
+/// `None` for other kinds of objects, and once a placement limit
+/// ([`vectorcraft_doc::live::reserve_placement_work`]) refuses a piece: it takes each copy of the path,
+/// with its members, before that is made, and the brush art past what making it took.
 pub fn expand_leaf(d: &mut Document, n: &Node, stroke_art: StrokeArt) -> Option<Node> {
-    if let Some(m) = crate::vector_bevel_art(d, n) {
+    use vectorcraft_doc::live::{charging_unreserved, reserve_placement_work};
+
+    let count = |art: &Option<Node>| art.as_ref().map_or(0, Node::count_with_masks);
+    if let Some(m) = charging_unreserved(|| crate::vector_bevel_art(d, n), count)? {
         return Some(bake_pieces(d, m));
     }
-    if let Some(m) = crate::revolve::expand_revolve_art_in(Some(d), n).or_else(|| crate::solid_art_drawn_in(Some(d), n)) {
+    let solids = || crate::revolve::expand_revolve_art_in(Some(d), n).or_else(|| crate::solid_art_drawn_in(Some(d), n));
+    if let Some(m) = charging_unreserved(solids, count)? {
         return Some(bake_solids(d, n, m));
     }
     let (g, rule, ctx, mut m) = leaf_base(n)?;
     // A Pathfinder effect does nothing on a path, but would combine the pieces in their group.
     m.appearance.effects.retain(|e| e.visible && !is_pathfinder(&e.id));
     let mut pieces = vec![];
+    // The pieces take the place of the members of `n`.
+    let mut held = n.children().map_or(0, Vec::len);
     for (item, carried) in n.appearance.items.iter().zip(&m.appearance.items).filter(|(i, _)| makes_piece(i)) {
+        // Without room for one object, no brush makes its art.
+        let brushed = matches!(item, AppearanceItem::Stroke(st) if st.brush.is_some());
+        if !reserve_placement_work(|| usize::from(brushed)) {
+            return None;
+        }
         let (ig, mut it) = apply_item(item, carried, &g, &ctx);
         clear_item_effects(&mut it, ctx.seed);
         it.effects_mut().retain(|e| e.visible);
         let p = match &it {
-            AppearanceItem::Stroke(st) if st.brush.is_some() => stroke_art(d, &ig, rule, st),
-            _ => Some(piece(d, n, ig, rule, it)),
+            AppearanceItem::Stroke(st) if brushed => charging_unreserved(|| stroke_art(d, &ig, rule, st), |art| count(art).saturating_sub(1))?,
+            _ => {
+                let objects = 1 + crate::reshape::compound_members(&ig);
+                if !reserve_placement_work(|| objects.saturating_sub(held)) {
+                    return None;
+                }
+                held = held.saturating_sub(objects);
+                Some(piece(d, n, ig, rule, it))
+            }
         };
         pieces.extend(p.map(hoist_transparency));
     }

@@ -1294,6 +1294,35 @@ fn expanded_fills_and_strokes_leave_the_slice_on_their_group() {
     assert_eq!(holders, [NodeId(50)]);
 }
 
+/// A placement limit takes the copies that a fill's Transform effect makes of a path, and the brush art
+/// of a stroke, when Expand Appearance makes objects of them: with room for one object less, there is
+/// no art.
+#[test]
+fn expanded_fills_and_strokes_take_their_objects_from_a_placement_limit() {
+    let mut copied = Node::path(NodeId(50), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), Appearance::default_art());
+    copied.appearance.items.retain(|i| i.is_fill());
+    let mut brushed = copied.clone();
+    copied.appearance.fill_mut().unwrap().effects = vec![fx("distort.transform", json!({"moveH": 30, "copies": 9}))];
+    let stroke = StrokeLayer { brush: Some("brush".into()), ..StrokeLayer::new(Paint::solid(Color::BLACK), 1.0) };
+    brushed.appearance.items = vec![AppearanceItem::Stroke(stroke)];
+    let square = brushed.clone();
+    // A compound path of ten squares, and a brush that paints a group of two.
+    for (n, objects) in [(copied, 11), (brushed, 3)] {
+        for (room, fits) in [(objects, true), (objects - 1, false)] {
+            let mut d = doc_with(n.clone());
+            let mut left = room;
+            let made = vectorcraft_doc::live::with_placement_work(&mut left, || {
+                let mut brush = |_: &mut Document, _: &PathData, _: FillRule, _: &StrokeLayer| {
+                    Some(Node::group(NodeId(60), vec![Arc::new(square.clone()), Arc::new(square.clone())]))
+                };
+                (expand_leaf(&mut d, &n, &mut brush), 0)
+            });
+            let art = made.and_then(|(art, _)| art);
+            assert_eq!(art.map(|art| art.count()), fits.then_some(objects), "room for {room}");
+        }
+    }
+}
+
 #[test]
 fn type_with_its_own_transform_effect_copies_stays_type() {
     if skip_without_craft_fonts() {
