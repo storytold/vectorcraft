@@ -25044,9 +25044,22 @@ Text of versions before 7, blends of versions before 9, drop shadows of versions
 without a picture the reader reads are left out. Tiles that the drawing shifts, mirrors or
 changes with their object open as plain tiles, and lenses, graded transparency of other kinds or versions or on text or bitmaps or a clipping container, other transparency and merge modes without a VectorCraft
 blend mode are not applied. The `warnings` of `document.open` name each of these kinds the drawing had, and say when
-damaged parts or parts past the import limits were left out. A `.cdr`, `.cdt` or `.cmx` file opens with at most
-4,194,304 objects and 33,554,432 anchor points (524,288 and 4,194,304 on the web).
-Of those objects, 10,000 are reserved for layers. Drawings of versions after 27 are refused with a message, and so
+damaged parts or parts past the import limits were left out. The limits on what a `.cdr`, `.cdt` or `.cmx` file holds in
+all hold for each 64 MB of the file, so a larger file gets them once for each 64 MB. Among them are 1,000,000 objects and
+16,000,000 path points read, 4,194,304 objects and 33,554,432 anchor points made (10,000 of those objects are reserved
+for layers), 1 GB of decompressed data, 512 MB of bitmap pixels, 100,000 guides, 4,096 pattern swatches, and the
+limits above on arrowheads and on the paths of text. The limits on the nesting of groups, the pages, the layers and the
+spot colors stay the same for a file of any size. The file gets the limits of as many parts as fit in free memory at
+2 GB per part after setting aside a 512 MB reserve. It always gets the limits of at least one part, and a warning says
+when fewer parts fit and more of the drawing may have been left out. With more free memory, more parts can fit and
+the total limit on bitmap pixels grows. On computers where the app gives a larger raster allowance, a long enough
+file can also get a higher limit on bitmap pixels, including for one image. A file of more than 512 MB opens when
+it fits in the free memory with 512 MB to spare, and is refused with an error that names the memory when it doesn't.
+An import that runs out of memory fails with the same error. Where the free memory can't be read, and in the web app,
+the limits hold for the whole file.
+On the web, the file itself is limited to 256 MB, decompressed data to 512 MB and bitmap pixels to 256 MB. The web
+app can make up to 524,288 objects and 4,194,304 anchor points. A drawing with more objects or anchor points than
+a saved VectorCraft file opens with has a warning. Drawings of versions after 27 are refused with a message, and so
 are packages that are encrypted, ZIP64 archives or split across files. VectorCraft doesn't write `.cdr` files. After a drawing opens with
 warnings, an export or Save As to its own path needs `acknowledgeLoss: true`.
 
@@ -25101,7 +25114,7 @@ path ends are written as plain dashes from the start of each path. The file hold
 corners open again with VectorCraft's default limit of 10. A spot color at a low tint opens again with its
 ink's color changed (at 0% as white), a spot swatch without a name opens as a process color, and one whose color is
 not known is written as black at its tint. The `warnings` name each of these losses the document had. A coordinate
-past the 32-bit range, and a file larger than the CMX import reads, are refused with a message.
+past the 32-bit range, and a file larger than 512 MB (256 MB on the web), are refused with a message.
 
 ## Printing
 
