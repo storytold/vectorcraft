@@ -88,6 +88,8 @@ enum Ref<'a> {
     Name(Res, &'a str),
     /// Text in a plug-in effect setting.
     Setting(&'a str),
+    /// The art of a plug-in effect that paints, which can name any swatch or pattern of the document.
+    PaintedOutput,
     ImagePlates(&'a str, &'a vectorcraft_doc::LinkInfo),
     /// A colour linked to a swatch, at a tint.
     Swatch(&'a str, f32),
@@ -135,7 +137,10 @@ fn appearance_refs(a: &Appearance, f: Visit) {
             f(Ref::Name(Res::Swatch, name));
         }
     }
-    // Plug-in settings can name swatches and patterns.
+    // Plug-in settings and what a plug-in paints can name swatches and patterns.
+    if effects.clone().filter_map(|e| vectorcraft_plugins::effect::plugin_id(&e.id)).any(vectorcraft_plugins::effect::paints_output) {
+        f(Ref::PaintedOutput);
+    }
     let mut settings: Vec<_> = effects.filter(|e| e.id.starts_with(vectorcraft_plugins::PREFIX)).map(|e| &e.params).collect();
     while let Some(value) = settings.pop() {
         match value {
@@ -435,7 +440,10 @@ enum Source<'a> {
 #[derive(Default)]
 pub(super) struct Used {
     names: BTreeMap<Res, BTreeSet<String>>,
+    /// Whether what plug-in effects can name counts as used ([`Ref::Setting`], [`Ref::PaintedOutput`]).
     follow_settings: bool,
+    /// Whether every swatch and pattern was noted for a [`Ref::PaintedOutput`].
+    all_paints: bool,
     image_plates: BTreeSet<String>,
     mapped_images: BTreeMap<String, BTreeSet<PlateMapping>>,
     /// The tints (below 100 %) of each swatch used, as [`tint_key`] gives them.
@@ -578,6 +586,13 @@ impl Used {
                 if self.follow_settings {
                     self.note_name(defs, Res::Swatch, name, todo);
                     self.note_name(defs, Res::Pattern, name, todo);
+                }
+                return;
+            }
+            Ref::PaintedOutput => {
+                if self.follow_settings && !std::mem::replace(&mut self.all_paints, true) {
+                    defs.swatches.iter().for_each(|w| self.note_name(defs, Res::Swatch, &w.name, todo));
+                    defs.patterns.iter().for_each(|p| self.note_name(defs, Res::Pattern, &p.name, todo));
                 }
                 return;
             }
@@ -1479,8 +1494,14 @@ impl<'c> Def<'c> {
         let mut g = |r: Ref<'_>| match r {
             Ref::Name(res, n) => f(res, n),
             Ref::PlacedBrush(_, n) => f(Res::Brush, n),
-            Ref::Setting(_) | Ref::ImagePlates(..) | Ref::Swatch(..) | Ref::Style(_) | Ref::Family(_) | Ref::DimensionFamily(_) | Ref::Placed(..) => {
-            }
+            Ref::Setting(_)
+            | Ref::PaintedOutput
+            | Ref::ImagePlates(..)
+            | Ref::Swatch(..)
+            | Ref::Style(_)
+            | Ref::Family(_)
+            | Ref::DimensionFamily(_)
+            | Ref::Placed(..) => {}
         };
         match self {
             Def::Style(_, s) => {

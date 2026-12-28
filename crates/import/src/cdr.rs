@@ -387,6 +387,7 @@ impl shapes::Builder {
         for (i, p) in placed.iter().enumerate() {
             self.guides(&d.guides, p, Some(i as u32 + 1));
         }
+        let guides_shown = self.guide_list.len() + self.guide_paths.len();
         if !self.guide_paths.is_empty() {
             let paths = std::mem::take(&mut self.guide_paths);
             // At the layer limit the guide paths go on the top shown layer instead of a layer of
@@ -413,14 +414,7 @@ impl shapes::Builder {
             if layers.len() >= MAX_LAYERS {
                 self.notes.push(Warning::TooDeep);
             } else {
-                let mut art = std::mem::take(&mut self.hidden_paths);
-                for g in std::mem::take(&mut self.hidden_guides) {
-                    let kind = NodeKind::RulerGuide { vertical: g.vertical, pos: g.pos, angle: g.angle, artboard: g.artboard };
-                    art.push(Arc::new(Node::new(self.doc.alloc_id(), kind)));
-                }
-                let mut out = LayerOut::new(HIDDEN_GUIDES_LAYER.to_string());
-                out.add(art, cd::Flags { hidden: true, locked: false });
-                layers.push(out);
+                layers.extend(self.hidden_guides_layer(guides_shown));
             }
         }
         let mut doc = std::mem::replace(&mut self.doc, Document::new(1.0, 1.0));
@@ -483,13 +477,45 @@ impl shapes::Builder {
         }
     }
 
+    /// The hidden layer of the hidden guides, which take only what the art shown and the `shown` guides
+    /// leave of the document's room and of [`MAX_GUIDES`]. `None` when that is nothing.
+    fn hidden_guides_layer(&mut self, shown: usize) -> Option<LayerOut> {
+        let mut art = std::mem::take(&mut self.hidden_paths);
+        let mut guides = std::mem::take(&mut self.hidden_guides);
+        let left = MAX_GUIDES.saturating_sub(shown);
+        if art.len() + guides.len() > left {
+            self.note(Warning::TooDeep);
+            art.truncate(left);
+            guides.truncate(left - art.len());
+        }
+        art.retain(|path| self.take_room(path.path_data().map_or(0, |p| p.anchor_count()), 1));
+        for g in guides {
+            if !self.take_room(0, 1) {
+                break;
+            }
+            let kind = NodeKind::RulerGuide { vertical: g.vertical, pos: g.pos, angle: g.angle, artboard: g.artboard };
+            art.push(Arc::new(Node::new(self.doc.alloc_id(), kind)));
+        }
+        if art.is_empty() {
+            return None;
+        }
+        let mut out = LayerOut::new(HIDDEN_GUIDES_LAYER.to_string());
+        out.add(art, cd::Flags { hidden: true, locked: false });
+        Some(out)
+    }
+
     /// `guides` of a page placed by `p`: horizontal and vertical ones as guides of the page's
-    /// artboard, others as guide paths.
+    /// artboard, others as guide paths. Hidden ones leave the number of guides to those shown.
     fn guides(&mut self, guides: &[cd::Guideline], p: &Placed, artboard: Option<u32>) {
         for g in guides {
-            if self.guide_list.len() + self.guide_paths.len() + self.hidden_guides.len() + self.hidden_paths.len() >= MAX_GUIDES {
-                self.notes.push(Warning::TooDeep);
+            let shown = self.guide_list.len() + self.guide_paths.len();
+            if shown >= MAX_GUIDES {
+                self.note(Warning::TooDeep);
                 return;
+            }
+            if g.hidden && shown + self.hidden_guides.len() + self.hidden_paths.len() >= MAX_GUIDES {
+                self.note(Warning::TooDeep);
+                continue;
             }
             let at = p.to_doc * kurbo::Point::new(g.at.x, g.at.y);
             let turn = g.angle.rem_euclid(180.0);
@@ -501,7 +527,7 @@ impl shapes::Builder {
             let straight = vertical || turn.abs() < 1e-9;
             if !straight {
                 self.angled_guide(at, g.angle, p.rect, g.hidden);
-            } else if self.take_room(0, 1) {
+            } else if g.hidden || self.take_room(0, 1) {
                 let list = if g.hidden { &mut self.hidden_guides } else { &mut self.guide_list };
                 list.push(Guide { artboard, ..Guide::new(vertical, if vertical { at.x } else { at.y }) });
             }

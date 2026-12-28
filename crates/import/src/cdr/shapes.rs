@@ -55,7 +55,8 @@ pub(super) struct Builder {
     pub(super) guide_list: Vec<Guide>,
     /// Guidelines at other angles, as guide paths.
     pub(super) guide_paths: Vec<Arc<Node>>,
-    /// Hidden guidelines, as guides and guide paths of a hidden layer of their own.
+    /// Hidden guidelines, as guides and guide paths of a hidden layer of their own. They take room
+    /// ([`Self::room`]) once that layer is made.
     pub(super) hidden_guides: Vec<Guide>,
     pub(super) hidden_paths: Vec<Arc<Node>>,
     /// CMYK color uses read for the document's color mode.
@@ -621,7 +622,7 @@ impl Builder {
     /// A guideline through `at` (document space) at `angle` degrees counterclockwise, as a guide
     /// path from edge to edge of the page `rect`, so it moves with the page's artboard. A
     /// guideline that misses the page runs through `at` for the page's diagonal each way. A
-    /// `hidden` one goes with the hidden guides.
+    /// `hidden` one goes with the hidden guides, without taking room yet.
     pub(super) fn angled_guide(&mut self, at: Point, angle: f64, rect: Rect, hidden: bool) {
         let (s, c) = angle.to_radians().sin_cos();
         // The document's y axis points down.
@@ -641,7 +642,7 @@ impl Builder {
             self.note(Warning::TooDeep);
             return;
         }
-        if !self.take_room(path.anchor_count(), 1) {
+        if !hidden && !self.take_room(path.anchor_count(), 1) {
             return;
         }
         let n = Node::new(self.doc.alloc_id(), NodeKind::Path { path, rule: FillRule::NonZero, live: None, clipping: false, guide: true });

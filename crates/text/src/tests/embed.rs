@@ -158,6 +158,39 @@ fn a_named_instance_with_a_short_post_table_can_be_embedded() {
     assert!(skrifa::FontRef::new(&embedded.data).unwrap().post().is_ok());
 }
 
+/// The `OS/2` table written for a named instance has the weight, style and average width of that
+/// instance, and not those of the font's default one, also when the font has a table that is too short.
+#[test]
+fn a_named_instance_without_an_os2_table_is_embedded_with_its_own_weight() {
+    let font = with_tables(&variable_font().unwrap(), &[(b"OS/2", None)]);
+    let source = skrifa::FontRef::new(&font).unwrap();
+    // Only the glyphs up to the last one that the axis widens count in the average.
+    let widened = crate::test_fonts::VARIABLE_CHARS.chars().map(|c| source.charmap().map(c).unwrap().to_u32());
+    let count = u16::try_from(widened.max().unwrap() + 1).unwrap();
+    let mut maxp = table_of(&font, b"maxp");
+    maxp[4..6].copy_from_slice(&count.to_be_bytes());
+    let few = with_tables(&font, &[(b"maxp", Some(maxp))]);
+    let few = skrifa::FontRef::new(&few).unwrap();
+    let average = |table: &[u8]| skrifa::raw::tables::os2::Os2::read(FontData::new(table)).unwrap().x_avg_char_width();
+    let regular = average(&embed::os2_table(&few).unwrap());
+
+    let whole = variable_font().unwrap();
+    let own = table_of(&whole, b"OS/2");
+    let cut = |len: usize| with_tables(&whole, &[(b"OS/2", Some(own[..len].to_vec()))]);
+    // Without a table, and with one that ends before its style flags and one that ends after them.
+    for (what, font) in [("no table", font.clone()), ("32 bytes", cut(32)), ("68 bytes", cut(68))] {
+        let db = FontDb::with_font_dirs(vec![]);
+        assert_eq!(db.add_font(font), 3, "{what}");
+        for (style, weight, selection) in [("SemiBold", 550, 0x40), ("Bold", 700, 0x20)] {
+            let face = db.face(VARIABLE_FAMILY, style).unwrap();
+            let embedded = face.embed(&['l']).unwrap();
+            let os2 = skrifa::FontRef::new(&embedded.data).unwrap().os2().unwrap();
+            assert_eq!((os2.us_weight_class(), os2.fs_selection().bits()), (weight, selection), "{what}, {style}");
+            assert!(average(&embed::instance_os2_table(&few, Some(&face)).unwrap()) > regular, "{what}, {style} is wider");
+        }
+    }
+}
+
 /// A subset is taken from the font's own file when the subsetter reads its `post` table. A table
 /// with a cut header or name index list is replaced by one of version 3 that keeps its header fields.
 #[test]

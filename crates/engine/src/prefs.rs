@@ -985,7 +985,7 @@ impl Prefs {
     /// A version ([`Self::tool_settings_version`], [`Self::defaults_version`]) that can't be read
     /// is the current one, so no saved value is updated as if it were older.
     pub fn from_saved(saved: &serde_json::Map<String, Value>) -> (Self, Vec<UnreadPreference>) {
-        if let Ok(prefs) = serde_json::from_value(Value::Object(saved.clone())) {
+        if let Some(prefs) = Self::read_whole(saved.clone()) {
             return (prefs, vec![]);
         }
         let mut unread = vec![];
@@ -1008,9 +1008,34 @@ impl Prefs {
         (serde_json::from_value(Value::Object(read)).unwrap_or_default(), unread)
     }
 
-    /// Whether the preference `key` can hold `value`.
+    /// The preferences saved as `saved`, if each can hold its value. A group of options does not hold a
+    /// list of its fields in order, nor a choice an object of one key, though both deserialize: they are
+    /// saved as another kind of value. The entries of a list or a map are checked the same way.
+    fn read_whole(saved: serde_json::Map<String, Value>) -> Option<Self> {
+        let other_kind =
+            |saved: &Value, written: &Value| matches!((saved, written), (Value::Array(_), Value::Object(_)) | (Value::Object(_), Value::String(_)));
+        let nested: Vec<(String, Value)> =
+            saved.iter().filter(|(_, v)| v.is_array() || v.is_object()).map(|(key, v)| (key.clone(), v.clone())).collect();
+        let prefs: Self = serde_json::from_value(Value::Object(saved)).ok()?;
+        if nested.is_empty() {
+            return Some(prefs);
+        }
+        let written = prefs.to_json();
+        let holds = |(key, value): &(String, Value)| {
+            let Some(own) = written.get(key) else { return true };
+            let entries_hold = match (value, own) {
+                (Value::Array(saved), Value::Array(own)) => !saved.iter().zip(own).any(|(s, o)| other_kind(s, o)),
+                (Value::Object(saved), Value::Object(own)) => !saved.iter().any(|(k, s)| own.get(k).is_some_and(|o| other_kind(s, o))),
+                _ => true,
+            };
+            entries_hold && !other_kind(value, own)
+        };
+        nested.iter().all(holds).then_some(prefs)
+    }
+
+    /// Whether the preference `key` can hold `value` ([`Self::read_whole`]).
     fn can_read(key: &str, value: Value) -> bool {
-        serde_json::from_value::<Self>(Value::Object(serde_json::Map::from_iter([(key.to_string(), value)]))).is_ok()
+        Self::read_whole(serde_json::Map::from_iter([(key.to_string(), value)])).is_some()
     }
 
     /// The entries of `saved` that the preference `key` can hold, and the names of the others
@@ -1018,8 +1043,7 @@ impl Prefs {
     /// `key` holds or if the remaining entries still can't be read. An empty container of the
     /// kind `key` holds returns `Some`.
     fn readable_entries(key: &str, saved: &Value) -> Option<(Value, Vec<String>)> {
-        // An options group would also take a list, as its fields in order, and a choice would take an
-        // object of one key: neither holds such entries.
+        // Only an options group or a map can be an empty object, and neither holds a list's entries.
         let takes_object = Self::can_read(key, serde_json::json!({}));
         let mut left_out = vec![];
         let kept = match saved {
