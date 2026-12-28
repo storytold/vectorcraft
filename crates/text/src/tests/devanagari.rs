@@ -173,7 +173,7 @@ fn fallback_prefers_shaping_devanagari_face_over_unshaped_face() {
     use crate::test_fonts::{MATRA_FAMILY, alternates_family, alternates_font, matra_font};
     use kurbo::Shape;
 
-    let db = FontDb::with_font_dirs(vec![]);
+    let db = FontDb::empty();
     let outline = kurbo::Rect::new(50.0, 0.0, 450.0, 700.0).to_path(0.1);
     let glyphs: Vec<FileGlyph> = ['क', '\u{093F}'].into_iter().map(|ch| FileGlyph { ch, outline: outline.clone(), advance: 500.0 }).collect();
     let unshaped_info = FileFontInfo { family: "Unshaped Devanagari Test".into(), style: "Regular".into(), ..Default::default() };

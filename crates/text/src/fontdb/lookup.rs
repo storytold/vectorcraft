@@ -790,10 +790,8 @@ impl FontDb {
                 return Some(f);
             }
             #[cfg(not(target_arch = "wasm32"))]
-            if self.system_fallback_matching(c, &|face| face.id != exclude && face.has_gsub_script(tags)) {
-                return self.loaded_fallback(c, exclude, weight, italic);
-            }
-            return Some(f);
+            self.system_fallback_matching_budgeted(c, &|face| face.id != exclude && face.has_gsub_script(tags), true);
+            return self.loaded_fallback(c, exclude, weight, italic).or(Some(f));
         }
         #[cfg(not(target_arch = "wasm32"))]
         if !tags.is_empty() {
@@ -927,6 +925,13 @@ impl FontDb {
     /// later search for any face covering `c` finds none that isn't.
     #[cfg(not(target_arch = "wasm32"))]
     fn system_fallback_matching(&self, c: char, accepts: &dyn Fn(&FontFace) -> bool) -> bool {
+        self.system_fallback_matching_budgeted(c, accepts, false)
+    }
+
+    /// [`Self::system_fallback_matching`], charging optional shaping searches (when a covering
+    /// face is already loaded) against `shaping_searches` instead of the coverage-miss budget.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn system_fallback_matching_budgeted(&self, c: char, accepts: &dyn Fn(&FontFace) -> bool, optional: bool) -> bool {
         // Without the installed fonts, nothing is found and no miss is remembered.
         if c.is_control() || c.is_whitespace() || self.answers_without_installed() {
             return false;
@@ -949,10 +954,11 @@ impl FontDb {
         }
         {
             let mut sys = self.sys.lock().unwrap_or_else(|e| e.into_inner());
-            if sys.file_searches >= super::names::MAX_FILE_SEARCHES {
+            let counter = if optional { &mut sys.shaping_searches } else { &mut sys.file_searches };
+            if *counter >= super::names::MAX_FILE_SEARCHES {
                 return false;
             }
-            sys.file_searches += 1;
+            *counter += 1;
         }
         /// The longest file searched.
         const MAX_SEARCHED: u64 = 40 << 20;

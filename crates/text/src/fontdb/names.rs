@@ -12,6 +12,9 @@ pub(super) struct SysFallback {
     /// Characters that went on to read every cataloged font file (and found nothing, or a face).
     /// Each such search rereads the catalog, so only [`MAX_FILE_SEARCHES`] are made per scan.
     pub(super) file_searches: u32,
+    /// Optional shaping searches run when a covering face is already loaded, tracked separately
+    /// from [`Self::file_searches`] so they cannot exhaust the budget for coverage misses.
+    pub(super) shaping_searches: u32,
 }
 
 /// The most characters searched for in the font files themselves between two scans of the font
