@@ -166,11 +166,14 @@ fn overlaps(b: Rect, r: Rect) -> bool {
 /// Is a visible effect on `n` or on an object in it, or on one of their fills and strokes?
 fn has_effects(n: &Node) -> bool {
     let mut any = false;
-    n.walk(&mut |n| {
-        let items = n.appearance.items.iter().flat_map(|item| item.effects());
-        any |= n.appearance.effects.iter().chain(items).any(|e| e.visible);
-    });
+    n.walk(&mut |n| any |= has_own_effects(n));
     any
+}
+
+/// Is a visible effect on `n` itself, or on one of its fills and strokes?
+fn has_own_effects(n: &Node) -> bool {
+    let items = n.appearance.items.iter().flat_map(|item| item.effects());
+    n.appearance.effects.iter().chain(items).any(|e| e.visible)
 }
 
 /// Is there art that prints in `r`, the art brushes draw included?
@@ -211,12 +214,35 @@ impl<'a> Blanks<'a> {
         !doc.layers.iter().any(|l| self.draws(l, r))
     }
 
-    /// Does `n` draw in `r`? The members of layers and groups are looked at one by one, inside
-    /// their clipping path. A symbol instance or live object draws wherever its box is.
+    /// Does `n` draw in `r`, where its opacity mask can show it?
     fn draws(&mut self, n: &Node, r: Rect) -> bool {
         if !n.visible || n.opacity <= 0.0 || n.is_template() {
             return false;
         }
+        let Some(mask) = self.mask_box(n) else { return self.draws_unmasked(n, r) };
+        let shown = mask.intersect(r);
+        shown.area() > 0.0 && self.draws_unmasked(n, shown)
+    }
+
+    /// The box that the opacity mask of `n` hides everything outside of: that of a filled path or
+    /// compound path in an enabled mask with Clip on and Invert Mask off. `None` without such a mask,
+    /// and where strokes, effects or a projection can put the mask's art or `n` in another place.
+    fn mask_box(&self, n: &Node) -> Option<Rect> {
+        let mask = n.extras().mask.as_deref().filter(|m| m.clip && !m.invert && !m.disabled)?;
+        let art = &mask.art;
+        let plain = matches!(art.kind, NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. })
+            && art.appearance.painted_strokes().next().is_none()
+            && !has_own_effects(art);
+        if !plain || has_own_effects(n) || n.projection().is_some() {
+            return None;
+        }
+        art.visual_bounds_with(&self.measure.symbols)
+    }
+
+    /// [`Self::draws`] without the opacity mask of `n` itself. The members of layers and groups are
+    /// looked at one by one, inside their clipping path. A symbol instance or live object draws
+    /// wherever its box is.
+    fn draws_unmasked(&mut self, n: &Node, r: Rect) -> bool {
         let (NodeKind::Layer { children, .. } | NodeKind::Group { children, .. }) = &n.kind else {
             return self.reaches(n, r) && self.art_draws(n);
         };
