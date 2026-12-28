@@ -282,6 +282,9 @@ struct Page {
     /// rendering of the style there, the layers VectorCraft's live effects, and the two aren't
     /// held to look alike.
     restyled: Vec<Rect>,
+    /// Where type of the page that the layers have as outlines lies, and those outlines, in its pixels
+    /// ([`PageView::outlined`]).
+    outlined: Vec<Rect>,
     /// The column and row of its pixels that its move ([`Self::region`]) took partly off its area,
     /// where the layers can draw a neighboring artboard's art and the page the space between pages:
     /// they count as alike.
@@ -322,7 +325,7 @@ impl Page {
             d if d < -1e-6 => edges.push(Rect::new(0.0, hf - 1.0, wf, hf)),
             _ => {}
         }
-        Self { drawn, page_type, restyled: vec![], edges, page_marks, scale, size: (ra.width(), ra.height()), region }
+        Self { drawn, page_type, restyled: vec![], outlined: vec![], edges, page_marks, scale, size: (ra.width(), ra.height()), region }
     }
 
     /// The pixels that count as alike: the restyled looks' and the edges'.
@@ -334,8 +337,8 @@ impl Page {
     /// type, in the page's pixels. With `reflow` (`b`'s type laid out again from the file's text),
     /// type counts as type only where both have something: `b`'s where the page has type or draws
     /// anything in at least [`MARKED`] of it, the page's where at least half of it lies where `b` has
-    /// a text object, shown or not, or a placed file, including those in symbol instances.
-    /// Elsewhere it is art the other lacks.
+    /// a text object, shown or not, or a placed file, including those in symbol instances, or has the
+    /// type as outlines ([`Self::outlined`]). Elsewhere it is art the other lacks.
     fn counted_type(&self, b: &Document, rb: Rect, reflow: bool, flowed: &[Rect]) -> Vec<Rect> {
         let mut areas = vec![];
         type_areas(b, rb, self.scale, &mut areas);
@@ -354,11 +357,17 @@ impl Page {
             }));
             let on_layers = shares(&in_areas(&texts, w, h), w, h, &self.page_type);
             areas.extend(self.page_type.iter().zip(on_layers).filter(|(_, share)| *share >= 0.5).map(|(r, _)| *r));
+            areas.extend(&self.outlined);
         } else {
             areas.extend(&self.page_type);
         }
         areas
     }
+}
+
+/// `r` in the pixels of `region` drawn at `scale`.
+fn in_pixels(r: Rect, region: Rect, scale: f64) -> Rect {
+    Rect::new((r.x0 - region.x0) * scale, (r.y0 - region.y0) * scale, (r.x1 - region.x0) * scale, (r.y1 - region.y0) * scale)
 }
 
 /// `rb`, or when its sides are within half a point of `size` (a page area's, as an artboard taken for
@@ -752,12 +761,18 @@ impl PageView {
     /// too.
     pub(super) fn restyled(&mut self, looks: &[Rect], region: Rect) {
         for (i, page) in self.pages.iter_mut().enumerate() {
-            let (s, region) = (page.scale, if i == 0 { region } else { page.region });
-            page.restyled = looks
-                .iter()
-                .map(|r| r.inflate(OUTLINE_REACH, OUTLINE_REACH))
-                .map(|r| Rect::new((r.x0 - region.x0) * s, (r.y0 - region.y0) * s, (r.x1 - region.x0) * s, (r.y1 - region.y0) * s))
-                .collect();
+            let region = if i == 0 { region } else { page.region };
+            page.restyled = looks.iter().map(|r| in_pixels(r.inflate(OUTLINE_REACH, OUTLINE_REACH), region, page.scale)).collect();
+        }
+        self.drawn.clear();
+    }
+
+    /// Count what lies in `areas` (as [`Self::restyled`] takes them) as type where the layers' type is
+    /// laid out again: the page's type that the layers have as outlines, and those outlines.
+    pub(super) fn outlined(&mut self, areas: &[Rect], region: Rect) {
+        for (i, page) in self.pages.iter_mut().enumerate() {
+            let region = if i == 0 { region } else { page.region };
+            page.outlined = areas.iter().map(|r| in_pixels(*r, region, page.scale)).collect();
         }
         self.drawn.clear();
     }
