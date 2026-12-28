@@ -413,6 +413,8 @@ struct Found {
     settled: Option<u64>,
     /// Read when telling whether it changed needed them.
     bytes: Option<Vec<u8>>,
+    /// A verified probe hit carries the fingerprint even without retaining the bytes.
+    verified: Option<String>,
     /// `path` relative to the folder of [`LinkBase::relative`], when [`locate`] had that file.
     relative: Option<Option<String>>,
 }
@@ -458,6 +460,14 @@ impl Found {
         match self.bytes.take() {
             Some(b) => Ok(b),
             None => read_file(&self.path),
+        }
+    }
+
+    /// Refresh metadata on a verified cache hit just as after a fresh read.
+    fn probed_link(&self, base: &LinkInfo) -> LinkInfo {
+        match &self.verified {
+            Some(hash) => self.link_hashed(hash.clone(), base),
+            None => self.moved(base),
         }
     }
 
@@ -547,7 +557,7 @@ fn settled(modified: Option<u64>) -> Option<u64> {
 /// The file at `path` when there is one.
 fn found_at(path: String) -> Option<Found> {
     let (size, modified) = file_stamp(&path)?;
-    Some(Found { path, size, modified, settled: settled(modified), bytes: None, relative: None })
+    Some(Found { path, size, modified, settled: settled(modified), bytes: None, verified: None, relative: None })
 }
 
 /// Where the file of `link` (of a document looking from `base`) is: at its path, else at its
@@ -772,7 +782,9 @@ fn probe_with_plates(g: &Group, base: LinkBase, scanned: Option<&BTreeSet<NodeId
     if let Some(h) = &l.hash
         && let Some(known) = ProbeReads::hash_of(&f)
     {
-        return (if *h == known { Status::Ok } else { Status::Modified }, Some(f));
+        let status = if *h == known { Status::Ok } else { Status::Modified };
+        f.verified = Some(known);
+        return (status, Some(f));
     }
     let Ok(bytes) = f.read() else { return (Status::Missing, None) };
     let same = match &l.hash {
@@ -789,7 +801,7 @@ fn probe_with_plates(g: &Group, base: LinkBase, scanned: Option<&BTreeSet<NodeId
 }
 
 /// A file [`probe`] read: its real path, size and time.
-type ProbedFile = (String, u64, Option<u64>);
+type ProbedFile = (PathBuf, u64, Option<u64>);
 
 thread_local! {
     /// The hash of each file [`probe`] read within the operation holding a [`ProbeReads`].
@@ -808,11 +820,16 @@ pub(crate) struct ProbeReads(bool);
 
 impl ProbeReads {
     pub(crate) fn begin() -> Self {
-        Self(PROBED.with(|p| p.borrow_mut().replace(BTreeMap::new()).is_none()))
+        Self(PROBED.with(|p| {
+            let mut probes = p.borrow_mut();
+            let outermost = probes.is_none();
+            probes.get_or_insert_with(BTreeMap::new);
+            outermost
+        }))
     }
 
     fn key(f: &Found) -> ProbedFile {
-        let real = std::fs::canonicalize(&f.path).map_or_else(|_| f.path.clone(), |p| p.to_string_lossy().into_owned());
+        let real = std::fs::canonicalize(&f.path).unwrap_or_else(|_| PathBuf::from(&f.path));
         (real, f.size, f.modified)
     }
 
@@ -926,7 +943,7 @@ pub(crate) fn linked_files(d: &Document, base: LinkBase) -> Vec<LinkedFile> {
     let mut seen = std::collections::BTreeSet::new();
     // The bytes of each file found, by where: links with different stored paths (or keys) that find
     // one file hold one copy of it, not one each.
-    let mut read: BTreeMap<String, Option<Arc<Vec<u8>>>> = BTreeMap::new();
+    let mut read: BTreeMap<PathBuf, Option<Arc<Vec<u8>>>> = BTreeMap::new();
     groups(d, None)
         .into_iter()
         .filter(|g| seen.insert(g.link.path.clone()))
@@ -947,7 +964,7 @@ pub(crate) fn linked_files(d: &Document, base: LinkBase) -> Vec<LinkedFile> {
             let bytes = found
                 .and_then(|mut f| {
                     // Paths that lead to one file (`a/../b`, links) are one.
-                    let real = std::fs::canonicalize(&f.path).map_or_else(|_| f.path.clone(), |p| p.to_string_lossy().into_owned());
+                    let real = std::fs::canonicalize(&f.path).unwrap_or_else(|_| PathBuf::from(&f.path));
                     match read.get(&real) {
                         Some(shared) => shared.clone(),
                         None => {
@@ -2988,7 +3005,7 @@ fn resolve_links(d: &mut Document, base: LinkBase, update: bool, low_res_proxy_e
                     None => {
                         let link = match f.bytes.take() {
                             Some(b) => f.link(&b, &g.link),
-                            None => f.moved(&g.link),
+                            None => f.probed_link(&g.link),
                         };
                         if link != g.link {
                             set_links(d, &g.ids, &link);
@@ -3037,7 +3054,7 @@ fn resolve_links(d: &mut Document, base: LinkBase, update: bool, low_res_proxy_e
                 // Found away from its path, or read again: the link follows.
                 let link = match &bytes {
                     Some(b) => f.link(b, &g.link),
-                    None => f.moved(&g.link),
+                    None => f.probed_link(&g.link),
                 };
                 if link != g.link {
                     set_links(d, &g.ids, &link);
@@ -5116,8 +5133,20 @@ mod tests {
         let found = groups(&st.doc, None);
         assert_eq!(found.len(), 6, "six links");
         for g in &found {
+            let _nested = ProbeReads::begin();
             assert_eq!(probe(g, LinkBase::of(st)).0, Status::Modified);
         }
+        let mut same = found.into_iter().next().unwrap();
+        let hash = hash_bytes(&png(40, 20, RED));
+        same.link.hash = Some(hash.clone());
+        let (status, cached) = probe(&same, LinkBase::of(st));
+        assert_eq!(status, Status::Ok);
+        let cached = cached.unwrap();
+        assert!(cached.bytes.is_none());
+        let refreshed = cached.probed_link(&same.link);
+        assert_eq!(refreshed.size, Some(cached.size));
+        assert_eq!(refreshed.modified, cached.settled);
+        assert_eq!(refreshed.hash, Some(hash));
         assert_eq!(PROBE_READS.with(std::cell::Cell::get), 1, "the file is read once");
     }
 
