@@ -13,8 +13,17 @@ use super::super::colormgmt::Grays;
 use super::super::place::document;
 use super::super::{Result, Session, bad, check_numbers, number_or, parse_range, text_param};
 use super::load::FileBytes;
+use super::reader::{Reading, Source};
 use super::{err, source};
 use crate::EngineError;
+
+/// The parts of a PDF, `.ai` or `.ait` file that a read of the pages its options pick needs
+/// ([`vectorcraft_pdf::excerpt`]). `None`, for the whole file, when they pick none.
+pub(super) fn excerpt(file: Source<'_>, reading: &Reading<'_>) -> Result<Option<Vec<u8>>> {
+    let Some(range) = &reading.options.pages else { return Ok(None) };
+    // The read of the whole file reports a range that is wrong.
+    Ok(vectorcraft_pdf::excerpt(file, |count| parse_range(range, count).ok())?)
+}
 
 /// The `document.open` options besides the file. The PDF ones (pages, box, password, text,
 /// layers) and the DXF and SVG options are ignored by other formats.

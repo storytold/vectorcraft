@@ -23,6 +23,10 @@ pub type ReadSource = fn(Source<'_>, &Reading<'_>) -> Result<Read>;
 /// Reads the image of a raster image file from the shared source, as [`ReadSource`] reads a document.
 pub type ReadImage = fn(Source<'_>) -> Result<RasterImage>;
 
+/// Takes the parts of a file on disk that a read with these options needs, as a smaller file of the same
+/// format. `Ok(None)` requests the whole file. `Err` stops the read.
+pub type TakeExcerpt = fn(Source<'_>, &Reading<'_>) -> Result<Option<Vec<u8>>>;
+
 /// How the files of a format are read.
 #[derive(Clone, Copy, Debug)]
 pub enum Reader {
@@ -31,6 +35,9 @@ pub enum Reader {
     /// By a function that takes the parts of a raster image file it needs from the shared source. The
     /// image opens as a document of its size. For formats with [`super::Format::raster`].
     Image(ReadImage),
+    /// From one buffer: the parts of the file that the function takes from the shared source, or the
+    /// whole file when it takes none. For a format whose decoder only reads a buffer.
+    Excerpt(TakeExcerpt),
     /// From one buffer that holds the whole file. For the formats on the closed list of
     /// `cargo xtask test-lint`, which only gets shorter.
     WholeFile,
@@ -43,7 +50,7 @@ pub enum Reader {
 impl Reader {
     /// Whether the reader takes the parts of the file it needs, so a file on disk can stay there.
     pub(super) fn takes_parts(self) -> bool {
-        matches!(self, Self::Source(_) | Self::Image(_))
+        matches!(self, Self::Source(_) | Self::Image(_) | Self::Excerpt(_))
     }
 }
 
@@ -173,22 +180,30 @@ impl FileInput {
 }
 
 /// Whether the file `name`, which starts with `head`, opens with `document.open`'s params `p` through
-/// a reader that can take it from disk ([`FileInput::File`]). Text and RTF readers check the size
-/// on disk before reading the whole file. Returns `false` when import options other than those for
-/// layers and slices, or an importer plug-in, may take the file, since those are handed the whole
-/// file. Also `false` for a file of another format with the name of a text file.
+/// a reader that accepts the file on disk ([`FileInput::File`]). The reader can still read the whole
+/// file, as with `pages: "all"`. Text and RTF readers check the size on disk first.
+///
+/// Import options other than those for layers and slices, and importer plug-ins, generally require the
+/// whole file up front. For a [`Reader::Excerpt`] reader, the caller leaves the file on disk when `p`
+/// picks pages. Also `false` for a file of another format with the name of a text file.
 pub fn opens_in_parts(name: &str, head: &[u8], p: &serde_json::Value) -> bool {
     use crate::cmd::place::{opens_as_text, text_in_parts};
-    let in_parts = || if opens_as_text(name, head) { text_in_parts(name, head) } else { load::read_in_parts(name, head).is_some() };
-    !load::gives_whole_file_options(p) && in_parts()
+    if opens_as_text(name, head) {
+        return !load::gives_whole_file_options(p) && text_in_parts(name, head);
+    }
+    match load::read_in_parts(name, head).map(|format| load::reader_of(format, head)) {
+        Some(Reader::Excerpt(_)) => load::picks_pages(p),
+        Some(_) => !load::gives_whole_file_options(p),
+        None => false,
+    }
 }
 
-/// The file at `path` for a read with `document.open`'s params `p`: on disk when its reader takes
-/// parts of it ([`opens_in_parts`]), otherwise as `whole` reads it. With import options other than
-/// those for layers and slices, `whole` runs first so it can check the importer's size limit before
-/// opening the file.
+/// The file at `path` for a read with `document.open`'s params `p`: on disk when its reader accepts
+/// it ([`opens_in_parts`]), otherwise as `whole` reads it. With import options other than those for
+/// layers and slices, `whole` runs first so it can check the importer's size limit before opening the
+/// file, unless they pick pages without naming an importer.
 pub(super) fn input(path: &str, p: &serde_json::Value, whole: impl FnOnce() -> Result<Vec<u8>>) -> Result<FileInput> {
-    if load::gives_whole_file_options(p) {
+    if load::gives_whole_file_options(p) && !load::picks_pages(p) {
         return whole().map(Into::into);
     }
     match super::access::open_document_file(path)?.filter(|file| opens_in_parts(path, file.head(), p)) {

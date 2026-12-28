@@ -1,8 +1,10 @@
 //! Files that are read whole although the shared source can hand their reader the parts it needs.
 //!
 //! Every file format names its reader in the `reader` field of its row in [`FORMATS`]. A new format
-//! takes the shared source, `Reader::Source` or, for a raster image, `Reader::Image`.
-//! `Reader::WholeFile` is for the formats of [`WHOLE`], which were there before the source was. The list only gets shorter: [`check`] fails for a format that is not
+//! takes the shared source, `Reader::Source` or, for a raster image, `Reader::Image`. It takes
+//! `Reader::Excerpt` when its decoder only reads a buffer and a read can need less than the whole file.
+//! `Reader::WholeFile` is for the formats of [`WHOLE`], which were there before the source was. The list
+//! only gets shorter: [`check`] fails for a format that is not
 //! on it, and for one on it that no longer reads its file whole. It also fails for a row that takes its
 //! reader from another one (`Format { id: "…", ..TEXT_FILE }`).
 //!
@@ -35,7 +37,7 @@ const VARIANT: &str = "WholeFile";
 
 /// The formats that may be handed their whole file. Take a format off when its reader takes the shared
 /// source; add none.
-const WHOLE: &[&str] = &["affinity", "ai", "ait", "cdr", "cdt", "cgm", "cmx", "dwg", "dwt", "dxf", "emf", "pcraft", "pdf", "pict", "wmf"];
+const WHOLE: &[&str] = &["affinity", "cdr", "cdt", "cgm", "cmx", "dwg", "dwt", "dxf", "emf", "pcraft", "pict", "wmf"];
 
 /// The code that opens and places files: its files, and those whose paths start so.
 const READING: &[&str] = &[

@@ -93,6 +93,90 @@ fn a_file_with_options_is_read_whole() {
     assert!(opens_in_parts("art.rtf", &[b' '; HEAD], &Value::Null), "its first word comes later");
 }
 
+/// A two-page PDF with a square RGB image on each page.
+fn pdf_with_images(first_side: usize) -> Vec<u8> {
+    use vectorcraft_testkit::pdf::{PdfPage, first_extra, pdf_with};
+    let image = |fill: &str, side: usize| {
+        let data = fill.repeat(side * side * 3);
+        let size = format!("/Width {side} /Height {side} /ColorSpace /DeviceRGB /BitsPerComponent 8");
+        format!("<< /Type /XObject /Subtype /Image {size} /Length {} >>\nstream\n{data}\nendstream", data.len())
+    };
+    let page = |image: usize| {
+        let mut page = PdfPage::new(100.0, 100.0, "q 50 0 0 50 10 10 cm /Im Do Q");
+        page.resources = format!("/XObject << /Im {image} 0 R >>");
+        page
+    };
+    let first = first_extra(2);
+    pdf_with(&[page(first), page(first + 1)], &[&image("a", first_side), &image("b", 700)], None)
+}
+
+/// The picked page of a PDF, `.ai` or `.ait` opens without the file being read whole, as the same page
+/// of the file in memory does.
+#[test]
+fn a_picked_page_of_a_pdf_opens_without_the_file_being_read_whole() {
+    // A whole-file read reports an intermediate step at 4 MiB.
+    let bytes = pdf_with_images(1200);
+    let options = LoadOptions { pages: Some("2".into()), ..Default::default() };
+    for name in ["art.pdf", "art.ai", "art.ait", "art"] {
+        let dir = TempDir::new("reader-pdf");
+        let path = dir.join(name);
+        std::fs::write(&path, &bytes).unwrap();
+        let file = OpenFile::open(&path).unwrap();
+        let path = path.to_string_lossy();
+        let part = load_source_with(&path, reader::Source::File(&file), &options).unwrap();
+        assert!(!file.is_held_whole(), "{name}");
+        let whole = load_with(&path, &bytes, &options).unwrap();
+        assert_eq!(part.doc.images.len(), 1, "{name}: the image of page 2");
+        assert_eq!((part.format.id, part.warnings), (whole.format.id, whole.warnings));
+        assert_eq!(serde_json::to_value(&part.doc).unwrap(), serde_json::to_value(&whole.doc).unwrap(), "{name}");
+
+        for p in [json!({"path": path, "pages": "2"}), json!({"path": path, "page": 2})] {
+            let mut s = Session::new();
+            let read = std::rc::Rc::new(std::cell::Cell::new(0));
+            let reported = read.clone();
+            let sink: ProgressSink = std::rc::Rc::new(move |done, total, what| {
+                if what == READ_STEP && done < total {
+                    reported.set(reported.get().max(done));
+                }
+            });
+            let whole = scope(&CancelToken::new(), Some(sink), || read_whole(&mut s, "document.open", p));
+            assert_eq!(whole, [""; 0], "{name}");
+            assert!((1..bytes.len() as u64 / 2).contains(&read.get()), "{name}: read {} bytes before completion", read.get());
+            assert_eq!(s.doc().unwrap().doc.artboards.len(), 1);
+        }
+    }
+}
+
+/// Without pages to pick, with a reader that takes the whole file, and with an error to report, the
+/// whole file is read.
+#[test]
+fn a_pdf_whose_parts_do_not_do_is_read_whole() {
+    let dir = TempDir::new("reader-pdf-whole");
+    let path = dir.join("art.pdf");
+    std::fs::write(&path, pdf_with_images(700)).unwrap();
+    let head = b"%PDF-1.4\n";
+    assert!(opens_in_parts("art.pdf", head, &json!({"page": 1, "cropTo": "media", "linkPages": false})));
+    assert!(opens_in_parts("art.pdf", head, &json!({"pages": "1", "params": {}})));
+    for p in [
+        json!({}),
+        json!({"cropTo": "media"}),
+        json!({"pages": "1", "linkPages": true}),
+        json!({"pages": "1", "importer": "plugin.any"}),
+        json!({"pages": "1", "params": {"a": 1}}),
+    ] {
+        assert!(!opens_in_parts("art.pdf", head, &p), "{p}");
+    }
+    let open = |pages: &str| {
+        let file = OpenFile::open(&path).unwrap();
+        let read = load_source_with("art.pdf", reader::Source::File(&file), &LoadOptions { pages: Some(pages.into()), ..Default::default() });
+        (read.map(|read| read.doc.artboards.len()).map_err(|e| e.to_string()), file.is_held_whole())
+    };
+    assert_eq!(open("1-2"), (Ok(2), true));
+    let (read, whole) = open("3");
+    assert_eq!(read.unwrap_err(), "pages: range `3`: `3` is not a number from 1 to 2");
+    assert!(whole);
+}
+
 /// An SVG and an SVGZ on disk give the document, warnings and links that their bytes give, both for art
 /// and for a native document that the file carries, and aren't held whole.
 #[test]
@@ -709,6 +793,46 @@ fn a_text_file_that_changes_after_it_is_read_opens_no_document() {
         let read = read_input_for_open("art.rtf", file.into(), ReadFrom::default(), &Value::Null, false, false, false);
         assert_eq!(read.map(drop).unwrap_err().to_string(), SourceError::Changed.to_string());
     }
+}
+
+#[test]
+fn a_pdf_that_changes_during_a_picked_page_read_opens_no_document() {
+    let dir = TempDir::new("reader-pdf-changed");
+    let path = dir.join("art.pdf");
+    let bytes = pdf_with_images(700);
+    std::fs::write(&path, &bytes).unwrap();
+    let changed = std::cell::Cell::new(false);
+    let at = path.clone();
+    let len = bytes.len() as u64;
+    let sink: ProgressSink = std::rc::Rc::new(move |done, total, what| {
+        if what == READ_STEP && done < total && !changed.replace(true) {
+            std::fs::File::options().write(true).open(&at).unwrap().set_len(len + 1).unwrap();
+        }
+    });
+    let mut s = Session::new();
+    let opened = scope(&CancelToken::new(), Some(sink), || s.execute("document.open", &json!({"path": path.to_string_lossy(), "pages": "1"})));
+    assert_eq!(opened.unwrap_err().to_string(), SourceError::Changed.to_string());
+    assert_eq!(s.documents().len(), 0);
+}
+
+#[test]
+fn a_canceled_picked_page_read_opens_no_document() {
+    let dir = TempDir::new("reader-pdf-canceled");
+    let path = dir.join("art.pdf");
+    std::fs::write(&path, pdf_with_images(700)).unwrap();
+    let token = CancelToken::new();
+    let cancel = token.clone();
+    let sink: ProgressSink = std::rc::Rc::new(move |done, total, what| {
+        if what == READ_STEP && done < total {
+            cancel.cancel();
+        }
+    });
+    let mut s = Session::new();
+    FILES_READ.with(|r| r.borrow_mut().clear());
+    let opened = scope(&token, Some(sink), || s.execute("document.open", &json!({"path": path.to_string_lossy(), "pages": "1"})));
+    assert!(matches!(opened, Err(EngineError::Cancelled)), "{opened:?}");
+    assert_eq!(s.documents().len(), 0);
+    assert_eq!(FILES_READ.with(|r| r.take()), [""; 0]);
 }
 
 #[test]

@@ -1708,7 +1708,7 @@ pub(super) fn read_in_parts(name: &str, head: &[u8]) -> Option<&'static Format> 
 
 /// The reader of a `format` file that starts with `head`: that of EPS files for PostScript, which a
 /// `.ai` or `.ait` file can be too, else the one that the format names.
-fn reader_of(format: &Format, head: &[u8]) -> Reader {
+pub(super) fn reader_of(format: &Format, head: &[u8]) -> Reader {
     if vectorcraft_pdf::is_postscript(head) { Reader::Source(super::eps::read) } else { format.reader }
 }
 
@@ -1751,6 +1751,49 @@ fn image_of(format: &Format, source: FileSource<'_>) -> Result<RasterImage> {
     image
 }
 
+/// `source` for the reader of `format`: for a [`Reader::Excerpt`] reader, the parts of a file on disk that
+/// it takes, kept in `excerpt`, or the whole file when the reader returns `Ok(None)`. A reader error
+/// is returned directly. Any other source is given back as it is.
+fn excerpted<'a: 'b, 'b>(
+    format: &Format,
+    source: FileSource<'a>,
+    reading: &Reading<'_>,
+    excerpt: &'b mut Option<Arc<Vec<u8>>>,
+) -> Result<FileSource<'b>> {
+    let (Reader::Excerpt(take), FileSource::File(_)) = (reader_of(format, source.head()), source) else { return Ok(source) };
+    match take(source, reading)? {
+        Some(bytes) => {
+            source.finish()?;
+            Ok(FileSource::Shared(excerpt.insert(Arc::new(bytes))))
+        }
+        None => Ok(source.whole()?),
+    }
+}
+
+/// An excerpt reader's error is returned without opening the whole-file buffer.
+#[cfg(test)]
+#[test]
+fn excerpt_errors_are_returned_without_a_whole_file_read() {
+    let dir = vectorcraft_testkit::TempDir::new("excerpt-error");
+    let path = dir.join("art.pdf");
+    std::fs::write(&path, b"%PDF-1.7").unwrap();
+    let file = reader::OpenFile::open(&path).unwrap();
+    let format = format("pdf").unwrap().with_reader(Reader::Excerpt(|_, _| Err(err("excerpt error"))));
+    let (icc_left_out, stores_rgb, layers_unread) = Default::default();
+    let reading = Reading {
+        name: "art.pdf",
+        options: &LoadOptions::default(),
+        through: None,
+        icc_left_out: &icc_left_out,
+        stores_rgb: &stores_rgb,
+        layers_unread: &layers_unread,
+    };
+    let mut excerpt = None;
+    let result = excerpted(&format, FileSource::File(&file), &reading, &mut excerpt);
+    assert_eq!(result.unwrap_err().to_string(), "excerpt error");
+    assert!(!file.is_held_whole());
+}
+
 /// [`load_with`], the inks of a raster image file or of a drawing's images turned into RGB with the
 /// color settings `through` where they can't be kept. Without them, a raster image file's go through
 /// the working settings and a drawing's through the active ones.
@@ -1761,6 +1804,11 @@ fn load_through(
     through: Option<&std::sync::Arc<vectorcraft_color::cms::Cms>>,
 ) -> Result<Loaded> {
     let (mut format, source) = readable(name, source, opts)?;
+    let [left_out, unread] = [false; 2].map(std::cell::Cell::new);
+    let stores_rgb = std::cell::Cell::new(None);
+    let reading = Reading { name, options: opts, through, icc_left_out: &left_out, stores_rgb: &stores_rgb, layers_unread: &unread };
+    let mut excerpt = None;
+    let source = excerpted(format, source, &reading, &mut excerpt)?;
     let file = FileBytes::at_hand(source);
     let bytes = file.bytes();
     let raster_inks = through.map_or_else(vectorcraft_color::cms::working, std::sync::Arc::clone);
@@ -1789,13 +1837,10 @@ fn load_through(
     let mut svg_placeholders = vec![];
     let mut inks = None;
     let mut layers_unread = false;
-    let stores_rgb = std::cell::Cell::new(None);
     let (mut doc, mut warnings, restored) = match format.id {
-        // The formats after this one are read from `bytes`, the whole file ([`Reader::WholeFile`]),
-        // except the raster images that [`Reader::Image`] reads.
+        // The formats after this one are read from `bytes`: the whole file, or the parts of it that
+        // [`excerpted`] took. [`Reader::Image`] reads raster images from the source.
         _ if let Reader::Source(read) = reader_of(format, bytes) => {
-            let [left_out, unread] = [false; 2].map(std::cell::Cell::new);
-            let reading = Reading { name, options: opts, through, icc_left_out: &left_out, stores_rgb: &stores_rgb, layers_unread: &unread };
             let result = read_source(format, read, source, &reading, &raster_inks);
             source.finish()?;
             (icc_left_out, layers_unread) = (left_out.get(), unread.get());
@@ -2921,7 +2966,7 @@ const IMPORT_OPTIONS: [&str; 19] = [
 /// adds its preferences to `p` under other keys (`textAsDefault`, `svgSizing`). `null` and `{}` give
 /// none.
 pub fn gives_import_options(p: &Value) -> bool {
-    IMPORT_OPTIONS.iter().any(|key| gives(p, key))
+    gives_any(p, &IMPORT_OPTIONS)
 }
 
 /// The [`IMPORT_OPTIONS`] for the layers and slices of a file, which its reader follows when it takes
@@ -2934,9 +2979,21 @@ pub(super) fn gives_whole_file_options(p: &Value) -> bool {
     IMPORT_OPTIONS.iter().any(|key| !LAYER_OPTIONS.contains(key) && gives(p, key))
 }
 
-/// Whether `p` gives the import option `key`.
+/// Whether `p` has a value for `key`: `null` and `{}` are none.
 fn gives(p: &Value, key: &str) -> bool {
     p.get(key).is_some_and(|v| !v.is_null() && v.as_object().is_none_or(|o| !o.is_empty()))
+}
+
+/// Whether `p` has a value for one of `keys`: `null` and `{}` are none.
+fn gives_any(p: &Value, keys: &[&str]) -> bool {
+    keys.iter().any(|key| gives(p, key))
+}
+
+/// Whether the `document.open` params `p` pick pages for a built-in reader to import. An importer
+/// plug-in, and pages that open as links, take the whole file.
+pub(super) fn picks_pages(p: &Value) -> bool {
+    let as_links = p.get("linkPages").and_then(Value::as_bool) == Some(true);
+    gives_any(p, &["pages", "page"]) && !gives_any(p, &["importer", "params"]) && !as_links
 }
 
 /// [`read_for_open`]; with `ask` (the desktop app's File › Open), a document whose profile
