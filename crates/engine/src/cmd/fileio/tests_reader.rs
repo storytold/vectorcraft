@@ -1449,6 +1449,53 @@ fn a_large_drawing_is_placed_from_disk_as_from_memory() {
     assert_eq!(kept.read().err().map(|e| e.to_string()), Some(SourceError::Changed.to_string()));
 }
 
+/// A plot and a metafile larger than Place holds stay on disk, and come in as from memory, a plot that is
+/// read again for the object it replaces too.
+#[test]
+fn a_large_plot_or_metafile_is_placed_from_disk_as_from_memory() {
+    let (dir, plot) = plot_file(1 << 20);
+    let plot = std::fs::read(plot).unwrap();
+    for (id, bytes) in metafiles().into_iter().chain([("plt", plot)]) {
+        assert!(bytes.len() as u64 > MAX_HELD_DRAWING, "{id}: {} bytes", bytes.len());
+        let name = format!("art.{id}");
+        let path = dir.join(&name);
+        std::fs::write(&path, &bytes).unwrap();
+        for replace in [false, true] {
+            let placed = |mut p: Value| {
+                let mut s = Session::new();
+                s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+                if replace {
+                    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+                    p["replace"] = json!(true);
+                }
+                let read = read_whole(&mut s, "file.place", p);
+                let doc = &s.doc().unwrap().doc;
+                (read, doc.node_count(), serde_json::to_value(&doc.layers).unwrap())
+            };
+            let (read, objects, disk) = placed(json!({"path": path.to_string_lossy()}));
+            assert_eq!(read, [""; 0], "{id}, replace {replace}");
+            // The layer, the group and at least the two lines of the plot.
+            assert!(objects > 3, "{id}: {objects}");
+            let (_, _, memory) = placed(json!({"name": name, "dataBase64": vectorcraft_format::base64_encode(&bytes)}));
+            assert_eq!(disk, memory, "{id}, replace {replace}");
+        }
+    }
+}
+
+/// A plot on disk that is gone when it has to be read again places nothing.
+#[test]
+fn a_large_plot_that_is_gone_when_it_is_read_again_is_an_error() {
+    let (_dir, path) = plot_file(1 << 20);
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+    let nodes = s.doc().unwrap().doc.node_count();
+    let read = s.prepare_place(&json!({"path": path, "replace": true})).unwrap().read().unwrap();
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(s.place_read(read).unwrap_err().to_string(), SourceError::Changed.to_string());
+    assert_eq!(s.doc().unwrap().doc.node_count(), nodes);
+}
+
 #[test]
 fn a_drawing_that_changes_or_is_canceled_while_it_opens_opens_no_document() {
     let (_dir, paths) = drawings();

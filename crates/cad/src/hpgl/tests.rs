@@ -7,7 +7,12 @@ use kurbo::{BezPath, PathEl, Point, Shape as _};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{AppearanceItem, Document, LineCap, LineJoin, Node, NodeKind, StrokeLayer};
 
+#[cfg(not(target_family = "wasm"))]
+use vectorcraft_doc::source::{SPARE_MEMORY, with_free};
+
 use super::plot::{CANVAS, FAR_AWAY, HATCHES, LABELS, PAGES, RASTER, SYMBOLS, TICKS, TOO_MANY_POINTS, WINDOW};
+#[cfg(not(target_family = "wasm"))]
+use super::plot::{MAX_ELEMENTS, MAX_SHAPES, TOO_MANY};
 use super::*;
 
 /// Points per millimeter.
@@ -601,9 +606,53 @@ fn a_plot_read_in_small_steps_is_the_plot_in_memory() {
     assert!(whole.warnings.iter().any(|w| w == RASTER) && whole.warnings.iter().any(|w| w == LABELS), "{:?}", whole.warnings);
     let shown = |i: &Imported| (serde_json::to_value(&i.document).unwrap(), i.warnings.clone());
     for step in [1, 50, 131, 300, 4096] {
-        let parts = read(&[], || Lexer::in_steps(Source::Borrowed(&bytes), step), Keep::Canvas, true).unwrap();
+        let parts = read(&[], || Lexer::in_steps(Source::Borrowed(&bytes), step), Chunks::default(), Keep::Canvas, true).unwrap();
         assert_eq!(shown(&parts), shown(&whole), "{step} bytes at a time");
     }
+}
+
+/// The plot `bytes` read as `chunks` chunks while `free` bytes of memory are free.
+#[cfg(not(target_family = "wasm"))]
+fn in_chunks(bytes: &[u8], chunks: u64, free: u64) -> Result<Imported, ReadError> {
+    with_free(Some(free), None, || read(bytes, || Lexer::new(bytes), Chunks::of(chunks, 1), Keep::Canvas, true))
+}
+
+/// The limits for objects and path points hold for each chunk of a plot, so one of more chunks comes in
+/// whole.
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn the_limits_hold_for_each_chunk_of_a_plot() {
+    // Lines of their own, and one line of many points.
+    let lines: fn(usize) -> Vec<u8> = |n| [&b"IN;SP1;"[..], &b"PU0,0;PD9,9;".repeat(n)].concat();
+    let points: fn(usize) -> Vec<u8> = |n| [&b"IN;SP1;PR;PD"[..], &b"1,0,".repeat(n), b";PU;"].concat();
+    let objects: fn(&Imported) -> usize = |i| leaves(&i.document).len();
+    let drawn: fn(&Imported) -> usize = |i| bez(&leaves(&i.document)[0]).elements().len() - 1;
+    for (art, count, limit, warning) in [(lines, objects, MAX_SHAPES, TOO_MANY), (points, drawn, MAX_ELEMENTS, TOO_MANY_POINTS)] {
+        for n in [limit + 1, 2 * limit, 2 * limit + 1] {
+            // One chunk's art needs no look at the free memory.
+            let one = in_chunks(&art(n), 1, 0).unwrap();
+            assert_eq!((count(&one), one.warnings), (limit, vec![warning.to_string()]), "{n}");
+            let two = in_chunks(&art(n), 2, u64::MAX).unwrap();
+            let cut = n > 2 * limit;
+            assert_eq!((count(&two), two.warnings), (n.min(2 * limit), if cut { vec![warning.to_string()] } else { vec![] }), "{n}");
+        }
+    }
+}
+
+/// Past the first chunk's limits the free memory is checked, and the error says that it ran out.
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn a_plot_that_does_not_fit_in_memory_is_an_error() {
+    let plot = |lines: usize| [&b"IN;SP1;"[..], &b"PU0,0;PD9,9;".repeat(lines)].concat();
+    let read = |bytes: &[u8], free| in_chunks(bytes, 2, free).map(|i| leaves(&i.document).len()).map_err(|e| e.to_string());
+    let memory = Err(SourceError::Memory.to_string());
+    // The first chunk's art needs no look at the free memory.
+    assert_eq!(read(&plot(MAX_SHAPES), 0), Ok(MAX_SHAPES));
+    let more = plot(MAX_SHAPES + MAX_SHAPES / 2);
+    assert_eq!(read(&more, 0), memory);
+    // Enough to play the plot, and not enough to make objects of its lines.
+    assert_eq!(read(&more, SPARE_MEMORY + 1000), memory);
+    assert_eq!(read(&more, u64::MAX), Ok(MAX_SHAPES + MAX_SHAPES / 2));
 }
 
 /// A file read as HP-GL (picked by its extension) may start with any instruction the reader knows,

@@ -36,7 +36,8 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, PathData, Rect};
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::source::{Source, SourceError};
+use vectorcraft_doc::cancel;
+use vectorcraft_doc::source::{Chunks, Source, SourceError, need_memory};
 use vectorcraft_doc::{
     ARTBOARD_GAP, Appearance, AppearanceItem, Artboard, Dash, Document, FillLayer, LayerColor, MAX_COORD, Node, NodeId, NodeKind, StrokeLayer,
 };
@@ -171,16 +172,23 @@ pub fn import(bytes: &[u8]) -> Result<Imported, String> {
 }
 
 /// Read an HP-GL file as [`import`] does, reading a file on disk in parts.
-/// Reading stops early when the plot reaches the import limit for objects or points.
+/// The import limits for objects and points hold for each 4 MiB of the plot, and reading stops early
+/// when the plot reaches one. A plot that passes the limits of its first 4 MiB is an error when the
+/// memory for it runs out.
 /// The caller ends with [`Source::finish`].
 pub fn import_file(file: Source<'_>) -> Result<Imported, ReadError> {
-    read(file.head(), || Lexer::of(file), Keep::Canvas, true)
+    read(file.head(), || Lexer::of(file), chunks(file), Keep::Canvas, true)
+}
+
+/// The chunks of the plot `file` that each get the import limits.
+fn chunks(file: Source<'_>) -> Chunks {
+    Chunks::of(file.len(), plot::CHUNK_BYTES)
 }
 
 /// Why a plot file isn't read.
 #[derive(Debug)]
 pub enum ReadError {
-    /// The file can't be read to its end.
+    /// The file can't be read to its end, or there is not enough memory for its art.
     Source(SourceError),
     /// What the file holds isn't a plot.
     Plot(String),
@@ -216,13 +224,15 @@ impl From<&str> for ReadError {
 /// before it, placed that way, would pass the canvas's edge. Without it (placing scales the art
 /// into a rectangle), no page is left out for passing the canvas's edge.
 pub fn import_to_place(bytes: &[u8], placed: Option<Affine>) -> Result<Imported, String> {
-    import_to_place_with_limit(bytes, placed, MAX_COORD)
+    import_to_place_with_limit(Source::Borrowed(bytes), placed, MAX_COORD).map_err(|e| e.to_string())
 }
 
-/// Read a plot for placement within the destination document's coordinate limit.
-pub fn import_to_place_with_limit(bytes: &[u8], placed: Option<Affine>, limit: f64) -> Result<Imported, String> {
+/// Read a plot as [`import_to_place`] does for placement within the destination document's coordinate
+/// limit, reading a file on disk in parts, with the limits of [`import_file`].
+/// The caller ends with [`Source::finish`].
+pub fn import_to_place_with_limit(file: Source<'_>, placed: Option<Affine>, limit: f64) -> Result<Imported, ReadError> {
     let keep = placed.map_or(Keep::All, |m| Keep::Placed(m, limit));
-    read(bytes, || Lexer::new(bytes), keep, false).map_err(|e| e.to_string())
+    read(file.head(), || Lexer::of(file), chunks(file), keep, false)
 }
 
 /// Which pages of a plot [`build`] keeps for the canvas's edge.
@@ -237,10 +247,10 @@ enum Keep {
     All,
 }
 
-/// The plot of the file that starts with `head` and that `open` gives from its start, its pages kept
-/// for the canvas's edge by `keep` and its artboards limited to [`MAX_PAGES`] when `cap` is set (see
-/// [`build`]).
-fn read<'a>(head: &[u8], open: impl Fn() -> Lexer<'a>, keep: Keep, cap: bool) -> Result<Imported, ReadError> {
+/// The plot of the file that starts with `head` and that `open` gives from its start, with the import
+/// limits for each of its `chunks`, its pages kept for the canvas's edge by `keep` and its artboards
+/// limited to [`MAX_PAGES`] when `cap` is set (see [`build`]).
+fn read<'a>(head: &[u8], open: impl Fn() -> Lexer<'a>, chunks: Chunks, keep: Keep, cap: bool) -> Result<Imported, ReadError> {
     // The first bytes nearly always tell, without a read of a long first instruction to its end.
     if !head_tells_hpgl(head) {
         let mut lex = open();
@@ -253,7 +263,7 @@ fn read<'a>(head: &[u8], open: impl Fn() -> Lexer<'a>, keep: Keep, cap: bool) ->
         }
     }
     let mut lex = open();
-    let mut plot = Plot::new();
+    let mut plot = Plot::new(chunks);
     while !plot.full
         && let Some(op) = lex.op(false)
     {
@@ -264,7 +274,43 @@ fn read<'a>(head: &[u8], open: impl Fn() -> Lexer<'a>, keep: Keep, cap: bool) ->
     }
     let raster = lex.raster;
     drop(lex);
-    Ok(build(plot.finish(raster), keep, cap))
+    let plot = plot.finish(raster);
+    if plot.no_memory {
+        return Err(SourceError::Memory.into());
+    }
+    Ok(build(plot, keep, cap)?)
+}
+
+/// Memory for one path element while its shape becomes an object: the element and the anchor made of it.
+const ELEMENT_BYTES: usize = 128;
+/// The path elements that the rest of an object takes as much memory as.
+const OBJECT_ELEMENTS: usize = 8;
+
+/// The shapes of `plot`, taken out of it, as objects, moved by `to_points`. The free memory is checked
+/// along the way when the plot has more art than one chunk may make. An error when it runs out or the
+/// work is canceled.
+fn objects(plot: &mut Plot, to_points: Affine) -> Result<Vec<Node>, SourceError> {
+    let checked = plot.is_past_one_chunk();
+    let shapes = std::mem::take(&mut plot.shapes);
+    if checked {
+        need_memory(shapes.len().saturating_mul(size_of::<Node>()) as u64)?;
+    }
+    let mut nodes = Vec::with_capacity(shapes.len());
+    let mut unchecked = 0;
+    for shape in shapes {
+        unchecked += OBJECT_ELEMENTS + shape.path.elements().len();
+        if checked && unchecked >= plot::MAX_ELEMENTS / plot::MEMORY_CHECKS {
+            cancel::check()?;
+            need_memory(unchecked.saturating_mul(ELEMENT_BYTES) as u64)?;
+            unchecked = 0;
+        }
+        nodes.push(node(shape, to_points));
+    }
+    if checked {
+        // Each object moves into a shared copy of its own.
+        need_memory(nodes.len().saturating_mul(size_of::<Node>()) as u64)?;
+    }
+    Ok(nodes)
 }
 
 fn rgb(c: [u8; 3]) -> Paint {
@@ -280,11 +326,11 @@ fn rgb(c: [u8; 3]) -> Paint {
 /// placed by the transform from its center, would pass the destination limit on either side.
 /// With `cap` set, the pages past the [`MAX_PAGES`]th go on the last artboard, with a warning; when
 /// they don't fit there, it holds the [`MAX_PAGES`]th page alone if that fits, and the pages after
-/// it are left out.
-fn build(mut plot: Plot, keep: Keep, cap: bool) -> Imported {
+/// it are left out. An error when there is not enough memory or the work is canceled ([`objects`]).
+fn build(mut plot: Plot, keep: Keep, cap: bool) -> Result<Imported, SourceError> {
     // Plotter units, y up, to points, y down.
     let flip = Affine::scale_non_uniform(PT_PER_PLU, -PT_PER_PLU);
-    let mut nodes: Vec<Node> = plot.shapes.iter().map(|s| node(s, flip)).collect();
+    let mut nodes = objects(&mut plot, flip)?;
     // Where each page's shapes end. A page advance after the last art starts no page.
     let mut ends: Vec<usize> = plot.page_ends.iter().copied().filter(|&e| e < nodes.len()).collect();
     // Where the last artboard's own page ends when later pages are merged onto it.
@@ -394,12 +440,12 @@ fn build(mut plot: Plot, keep: Keep, cap: bool) -> Imported {
         *c = nodes.into_iter().take(kept).map(Arc::new).collect();
     }
     doc.layers = vec![Arc::new(layer)];
-    Imported { document: doc, warnings: plot.warnings, missing_xrefs: vec![], read_xrefs: vec![] }
+    Ok(Imported { document: doc, warnings: plot.warnings, missing_xrefs: vec![], read_xrefs: vec![] })
 }
 
 /// A shape as a path, its plotter units through `to_points`.
-fn node(s: &plot::Shape, to_points: Affine) -> Node {
-    let mut path = s.path.clone();
+fn node(s: plot::Shape, to_points: Affine) -> Node {
+    let mut path = s.path;
     path.apply_affine(to_points);
     let mut items = vec![];
     if let Some((c, _)) = s.fill {
