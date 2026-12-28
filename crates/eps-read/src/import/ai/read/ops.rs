@@ -1069,9 +1069,9 @@ impl<'a> Reader<'a> {
         let mut put_back = (self.styles.get(&style).filter(|st| !moves_with(object, st)))
             .and_then(|st| with_member_looks(&mut self.member_looks, object, look, st, self.in_brush_art));
         let turn = self.turned.filter(|(id, _)| *id == object.id).map_or(0.0, |(_, turn)| turn);
-        // In a brush's art, a path or compound path with a Warp, shown or hidden, keeps its look too:
-        // an Art brush bends no art with an effect.
-        let live = |st: &ArtStyle| !(self.in_brush_art && warps_path(object, st));
+        // In a brush's art, a path or compound path with a Warp or with an effect on a fill or stroke,
+        // shown or hidden, keeps its look too: an Art brush bends no art with an effect.
+        let live = |st: &ArtStyle| !(self.in_brush_art && (warps_path(object, st) || has_row_effects(object, st)));
         let paints = StylePaints {
             gradients: &self.gradients,
             patterns: &self.pattern_tiles,
@@ -1093,6 +1093,8 @@ impl<'a> Reader<'a> {
         // comes in in place of the look, and without it the layers can't be used.
         let unread = self.unread.any_in(look);
         let own_size = self.symbols_own_size;
+        // How many times as large the caller may still draw what is read at the file's size.
+        let still = self.outlines.scale;
         let (look_comparisons, outlines) = (&mut self.look_comparisons, &mut self.outlines);
         let mut painted = |object: &Node| {
             let st = read?;
@@ -1106,7 +1108,8 @@ impl<'a> Reader<'a> {
                     appearance.scale_effects(k, crate::import::data_effect_scaling(own_size));
                 }
                 appearance.keep_strokes_in_range();
-                rasterize_fits(object, &appearance).then_some(appearance)
+                let in_range = slot_of(object.name.as_deref()).is_some() || row_lengths_in_range(&appearance, still);
+                (in_range && rasterize_fits(object, &appearance)).then_some(appearance)
             })
         };
         let mut appearance = painted(put_back.as_ref().map_or(object, |p| &p.group));
@@ -3783,6 +3786,25 @@ fn rasterize_fits(object: &Node, appearance: &Appearance) -> bool {
     })
 }
 
+/// Are the lengths of the shadows, glows, feathers and blurs that show on `appearance`'s fills and
+/// strokes, drawn `times` as large, within the ranges the renderer draws them in
+/// (`vectorcraft_effects`' raster effects)? It draws a longer one at the end of its range.
+fn row_lengths_in_range(appearance: &Appearance, times: f64) -> bool {
+    const MAX_BLUR: f64 = 1000.0;
+    const MAX_SHADOW_OFFSET: f64 = 1e4;
+    let rows = appearance.items.iter().filter(|i| i.visible()).flat_map(|i| i.effects());
+    rows.filter(|e| e.visible).all(|e| {
+        let within = |key: &str, max: f64| e.params[key].as_f64().is_some_and(|v| (v * times).abs() <= max);
+        match e.id.as_str() {
+            "stylize.dropShadow" => within("blur", MAX_BLUR) && within("x", MAX_SHADOW_OFFSET) && within("y", MAX_SHADOW_OFFSET),
+            "stylize.innerGlow" | "stylize.outerGlow" => within("blur", MAX_BLUR),
+            "stylize.feather" => within("radius", MAX_BLUR),
+            "blur.gaussian" => within("radius", vectorcraft_effects::GAUSSIAN_BLUR_MAX_RADIUS),
+            _ => true,
+        }
+    })
+}
+
 /// `object`'s appearance with style `st`, its drawn look `look`: `None` when the style isn't one
 /// this reads, asks a symbol instance for fills or strokes or a group for some it doesn't take
 /// ([`group_paints`]), has Pathfinder effects on anything but a group with no fills or strokes, moves
@@ -3799,8 +3821,8 @@ fn styled(
     use crate::import::ai::style::StyleItem;
     // A text object's slot (an empty group standing for it) takes the style as the type will.
     let slot = slot_of(object.name.as_deref()).is_some();
-    // Several fills and strokes, or a Warp, on a path or a compound path. The caller checks one with a
-    // Warp that shows against its drawn look ([`look_alike`]).
+    // Several fills and strokes, a shadow, glow, feather or blur on one of them, or a Warp, on a path or a
+    // compound path. The caller checks one with a Warp that shows against its drawn look ([`look_alike`]).
     let stacked = !slot && !st.simple && (st.stacked || st.path_warp) && matches!(object.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
     // Warps and Transforms on an image, checked against its drawn look by the caller ([`look_alike`]).
     let image_shape = image_shapes(object, st);
@@ -5588,6 +5610,11 @@ fn warps_path(object: &Node, st: &crate::import::ai::style::ArtStyle) -> bool {
     st.path_warp && is_outline(object)
 }
 
+/// Whether `object` is a path or compound path with an effect of `st` on a fill or stroke, shown or hidden.
+fn has_row_effects(object: &Node, st: &crate::import::ai::style::ArtStyle) -> bool {
+    is_outline(object) && st.looks.iter().any(|l| !l.effects.is_empty())
+}
+
 /// Whether `object` was written on `%_` lines and `look` can be its drawn look, `hidden` or not: a group
 /// of paths, or one image where an effect (a blur, a shadow) rasterizes it.
 fn are_object_and_look(object: &Node, look: &Node, hidden: bool, hidden_ids: &HashSet<NodeId>) -> bool {
@@ -5722,6 +5749,41 @@ mod tests {
     use super::*;
     use craft_geom::shapes;
     use vectorcraft_doc::ImageObject;
+
+    #[test]
+    fn shown_row_effect_lengths_stay_within_the_scaled_limits() {
+        use serde_json::json;
+
+        let scale = 2.0;
+        let appearance = |effect, visible| {
+            let mut fill = FillLayer::new(Paint::solid(default_black(ColorMode::Rgb)));
+            fill.visible = visible;
+            fill.effects.push(effect);
+            Appearance { items: vec![AppearanceItem::Fill(fill)], ..Default::default() }
+        };
+        let cases: [(&str, &str, f64); 7] = [
+            ("stylize.dropShadow", "blur", 1000.0),
+            ("stylize.dropShadow", "x", 10_000.0),
+            ("stylize.dropShadow", "y", -10_000.0),
+            ("stylize.innerGlow", "blur", 1000.0),
+            ("stylize.outerGlow", "blur", 1000.0),
+            ("stylize.feather", "radius", 1000.0),
+            ("blur.gaussian", "radius", vectorcraft_effects::GAUSSIAN_BLUR_MAX_RADIUS),
+        ];
+        for (id, key, limit) in cases {
+            let mut params = if id == "stylize.dropShadow" { json!({"blur": 0, "x": 0, "y": 0}) } else { json!({}) };
+            params[key] = json!(limit / scale);
+            let mut effect = Effect { id: id.into(), params, visible: true };
+            assert!(row_lengths_in_range(&appearance(effect.clone(), true), scale), "{id} {key} at the limit");
+            effect.params[key] = json!((limit + limit.signum()) / scale);
+            assert!(!row_lengths_in_range(&appearance(effect, true), scale), "{id} {key} past the limit");
+        }
+
+        let mut feather = Effect { id: "stylize.feather".into(), params: json!({"radius": 501}), visible: false };
+        assert!(row_lengths_in_range(&appearance(feather.clone(), true), scale), "an effect that is off");
+        feather.visible = true;
+        assert!(row_lengths_in_range(&appearance(feather, false), scale), "an effect on a hidden fill");
+    }
 
     /// [`super::draws_look_outline`] for a look that shows what `object` paints, with all of it
     /// compared.
