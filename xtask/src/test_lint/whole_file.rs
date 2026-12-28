@@ -63,7 +63,6 @@ const READS: &[(&str, usize)] = &[
     ("crates/engine/src/cmd/fileio/action_batch.rs", 1),
     ("crates/engine/src/cmd/fileio/export_names.rs", 1),
     ("crates/engine/src/cmd/fileio/save.rs", 1),
-    ("crates/engine/src/cmd/links.rs", 1),
     ("crates/text-import/src/doc/pictures.rs", 1),
     ("crates/text-import/src/docx/pictures.rs", 2),
     ("crates/ui-egui/src/io/open.rs", 1),

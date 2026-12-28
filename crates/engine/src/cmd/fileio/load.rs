@@ -297,10 +297,18 @@ pub fn load(name: &str, bytes: &[u8]) -> Result<Loaded> {
 /// [`load`] for the document a library load command reads with its params `p`: their `path` finds
 /// the files it links to (an SVG's images, a DXF or DWG drawing's external references). An image an
 /// SVG links to is read up to [`crate::cmd::place::document::MAX_FILE`] bytes; a larger one is a
-/// placeholder with a note.
-pub(crate) fn load_library_document(name: &str, bytes: &[u8], p: &Value) -> Result<Loaded> {
+/// placeholder with a note. The errors are those of command `cmd`, but for a cancel, which stays one.
+pub(crate) fn load_library_document(name: &str, file: FileSource<'_>, p: &Value, cmd: &str) -> Result<Loaded> {
     let opts = LoadOptions { path: p["path"].as_str().map(str::to_string), ..Default::default() };
-    super::with_read_limit(crate::cmd::place::document::MAX_FILE, || load_with(name, bytes, &opts))
+    super::with_read_limit(crate::cmd::place::document::MAX_FILE, || load_source_with(name, file, &opts)).map_err(|e| match e {
+        EngineError::Cancelled => e,
+        e => bad(cmd, e.to_string()),
+    })
+}
+
+/// [`load`] of a file in memory or on disk.
+pub(crate) fn load_source(name: &str, file: FileSource<'_>) -> Result<Loaded> {
+    load_source_with(name, file, &LoadOptions::default())
 }
 
 /// What reading a file's PDF part told of the CMYK profile its colours carry, which holds for the

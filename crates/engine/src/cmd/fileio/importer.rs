@@ -26,9 +26,9 @@ use vectorcraft_doc::{CharStyle, Document, ImageObject, LAYER_COLORS, LayerColor
 use vectorcraft_plugins::import::{ImportObject, Mode};
 use vectorcraft_plugins::{Manifest, Plugin, export, import, objects};
 
-use super::super::{Result, bad, str_param};
+use super::super::{Result, bad, bool_or, str_param};
 use super::load::{Loaded, Source, detect, file_name};
-use super::{Format, err, extension, file_stem, format};
+use super::{Format, OpenFile, err, extension, file_stem, format};
 use crate::EngineError;
 
 const C: &str = "document.open";
@@ -219,6 +219,20 @@ fn read_for_importer(path: &str, mode: Mode) -> Result<Vec<u8>> {
 #[cfg(target_arch = "wasm32")]
 fn read_path_for(path: &str, _: &Value, _: Mode, _: &str) -> Result<Vec<u8>> {
     super::read_file(path)
+}
+
+/// The VectorCraft document that `path` of `file.place`'s params `p` names, left on disk when it is
+/// placed as an editable copy (`link` false): its reader takes parts of it ([`super::opens_in_parts`]).
+/// `None` for any other file, which [`place_bytes`] reads: a placed document that stays linked holds
+/// its whole file, and an importer that `importer` names is handed it.
+pub(crate) fn place_in_parts(p: &Value, cmd: &str) -> Result<Option<OpenFile>> {
+    let Some(path) = str_param(p, "path").filter(|_| !bool_or(p, "link", true)) else { return Ok(None) };
+    // A layer comp is an error for a file of these formats, which the read of the whole file reports.
+    if named(p, cmd)?.is_some() || p.get("layerComp").is_some_and(|v| !v.is_null()) {
+        return Ok(None);
+    }
+    let file = super::reader::in_parts(path, &Value::Null)?;
+    Ok(file.filter(|file| crate::cmd::place::document::is_native(path, file.head())))
 }
 
 /// The bytes of the file `path` of `file.place`'s params `p` names, as [`place_source`] reads them for
