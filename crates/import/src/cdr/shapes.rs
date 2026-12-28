@@ -139,7 +139,8 @@ pub(super) struct Builder {
     pub(super) blend_steps_lost: bool,
     /// The live shadows of the drawing's objects.
     pub(super) shadows: super::effects::Shadows,
-    /// A live shadow that the Drop Shadow effect can't draw was left out.
+    /// A live shadow that the Drop Shadow effect can't draw, or that did not fit [`Self::room`], was
+    /// left out.
     pub(super) shadows_left_out: bool,
     /// A kept shadow's Registration or spot color became process color.
     pub(super) shadow_inks_lost: bool,

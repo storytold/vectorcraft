@@ -190,7 +190,7 @@ mod tests {
     use craft_cdr::synth::{self, Bitmap, Pen, ShadowSettings, Tile, V, chunk, list};
     use serde_json::Value;
     use vectorcraft_color::Paint;
-    use vectorcraft_doc::{Document, Knockout};
+    use vectorcraft_doc::{Document, Knockout, PatternDef};
 
     use super::super::room::tests::reads_within;
     use super::super::tiles::MAX_PATTERNS;
@@ -497,6 +497,21 @@ mod tests {
         assert_eq!(b.patterns.len(), MAX_PATTERNS);
         assert!(b.object(object, Affine::IDENTITY, 1).unwrap().extras().mask.is_some());
         assert_eq!(b.recolored_left, 0);
+    }
+
+    /// Swatches that other fills made count toward the pattern limit before a mask's pixels are made.
+    #[test]
+    fn a_mask_past_the_swatches_of_other_fills_uses_no_pixels() {
+        let bytes = graded_file(MASK_TILE_SIZE, vec![graded_rect()]);
+        let read = craft_cdr::read_with_effects(&bytes, Limits::default()).unwrap();
+        let [object] = read.drawing.pages[0].layers[0].objects.as_slice() else { panic!("{:?}", read.drawing.pages) };
+        for (made, masked, left) in [(MAX_PATTERNS, false, 2), (MAX_PATTERNS - 1, true, 0)] {
+            let mut b = Builder::new();
+            b.recolored_left = 2;
+            b.doc.patterns.extend((0..made).map(|i| PatternDef::new(&format!("V{i}"), vec![])));
+            assert_eq!(b.object(object, Affine::IDENTITY, 1).unwrap().extras().mask.is_some(), masked, "{made}");
+            assert_eq!(b.recolored_left, left, "{made}");
+        }
     }
 
     /// Dropping a clip's picture transparency leaves opaque paint and no knockout.

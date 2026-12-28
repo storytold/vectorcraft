@@ -39,7 +39,7 @@ const UNSUPPORTED_OBJECTS: &str = concat!(
     "yet (some places of text on a path, shifted or turned characters, character and word spacing, indents, decorations and ",
     "multibyte characters) was not kept"
 );
-const SHADOWS_LEFT_OUT: &str = "CDR drop shadows that fall away from their object, are farther off or softer than a Drop Shadow effect draws, or are a second shadow of one object were left out";
+const SHADOWS_LEFT_OUT: &str = "CDR drop shadows that fall away from their object, are farther off or softer than a Drop Shadow effect draws, are a second shadow of one object or are past the import limits were left out";
 const SHADOW_INKS: &str = "Registration and spot colors in CDR drop shadows were converted to process colors";
 const BLENDS_APPROXIMATED: &str = concat!(
     "CDR blends opened without the turns, hue sweeps and paths a live blend can't follow, their uneven steps were approximated, ",

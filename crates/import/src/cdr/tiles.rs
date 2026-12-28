@@ -45,9 +45,15 @@ type MadeSwatch = (String, [f64; 2], bool);
 pub(super) type Made = HashMap<TileKey, (Arc<Raster>, Option<MadeSwatch>)>;
 
 impl Builder {
+    /// Whether the pattern limit is reached. It holds for the swatches of all fills, those of vector
+    /// patterns included, and for the pictures tried here.
+    fn patterns_full(&self) -> bool {
+        self.doc.patterns.len().max(self.patterns.len()) >= MAX_PATTERNS
+    }
+
     /// Whether a gray mask tile can reuse a pattern or has room for a new one.
     pub(super) fn gray_pattern_has_room(&self, raster: Option<&Arc<Raster>>, xf: Affine) -> bool {
-        self.patterns.len() < MAX_PATTERNS
+        !self.patterns_full()
             || raster.is_some_and(|r| {
                 let key = (Arc::as_ptr(r) as usize, [None, None], size_class(tile_size(r, xf)));
                 self.patterns.get(&key).is_some_and(|(_, made)| made.is_some())
@@ -86,8 +92,7 @@ impl Builder {
         let key = (Arc::as_ptr(r) as usize, ink_keys, size_class(size));
         let made = match self.patterns.get(&key) {
             Some((_, made)) => made.clone(),
-            // The limit holds for the swatches of all fills, and for the pictures tried here.
-            None if self.doc.patterns.len().max(self.patterns.len()) >= MAX_PATTERNS => None,
+            None if self.patterns_full() => None,
             None => {
                 // The swatch's tile is as large as the first fill's.
                 let made = self.tile_art(r, mono, inks, size).map(|art| {
