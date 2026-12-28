@@ -1074,8 +1074,7 @@ pub(crate) struct LinkedFile {
 pub(crate) enum LinkedBytes {
     /// In the file at [`LinkedFile::found_path`], which has not been read.
     Unread,
-    /// The file is missing or can't be read: the pixels the document holds when they are the file's own
-    /// (the buffer the document holds), else `None`.
+    /// The original image, PDF, or EPS file bytes held by the document, or `None` if it has no original bytes.
     Held(Option<Arc<Vec<u8>>>),
 }
 
@@ -1139,8 +1138,8 @@ impl LinkedFile {
 /// Every file the linked images of `d` (looking from `base`) show, in the layers, symbols and
 /// patterns, once for each stored path that leads to it. The links of one stored path can lead to
 /// several files by their relative paths. Those whose file is missing are one file when they show one
-/// content, and files of their own when they show different content. No file is read: the caller reads
-/// each one when it needs it ([`LinkedFile::read`]), so that they aren't all in memory at once.
+/// content, and files of their own when they show different content. Reads are deferred to
+/// [`LinkedFile::read`]. The caller decides how many file payloads to keep.
 pub(crate) fn linked_files(d: &Document, base: LinkBase) -> Vec<LinkedFile> {
     let mut seen: BTreeSet<ShownLink> = BTreeSet::new();
     // Each place is looked at once, whatever content is shown of it.

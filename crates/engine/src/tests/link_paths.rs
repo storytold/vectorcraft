@@ -947,17 +947,21 @@ fn package_counts_a_placed_document_while_collecting_its_links() {
     assert_eq!(r["links"], 3, "{r}");
 }
 
-/// A file that is there but can't be read is tried once for all the stored paths that lead to it, and
-/// takes no place within the limit of copies when the document holds only a preview of it.
-#[cfg(unix)]
+/// The package tries an unreadable file once across stored paths. Held original bytes take a copy
+/// slot. A preview alone leaves the file missing.
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn package_reports_an_unreadable_file_when_no_more_can_be_copied() {
+    use crate::cmd::fileio::with_read_limit;
     use crate::cmd::package::COPIES_ALLOWED;
-    use std::os::unix::fs::PermissionsExt;
     let dir = Folder::new("package-limit-unreadable");
     let mut s = session();
-    write(&dir.file("ok/pic.png"), &png(8, 8, BLUE));
-    write(&dir.file("a/x.png"), &png(600, 300, RED));
+    let readable = png(8, 8, BLUE);
+    let unreadable = png(600, 300, RED);
+    let read_limit = readable.len();
+    assert!(unreadable.len() > read_limit);
+    write(&dir.file("ok/pic.png"), &readable);
+    write(&dir.file("a/x.png"), &unreadable);
     // The readable file has the first link visited.
     place(&mut s, &dir.file("ok/pic.png"));
     for path in [STALE, r"\\192.0.2.1\other\x.png"] {
@@ -967,20 +971,30 @@ fn package_reports_an_unreadable_file_when_no_more_can_be_copied() {
         link.relative = Some("a/x.png".into());
     }
     s.doc_mut().unwrap().path = Some(dir.file("doc.vectorcraft"));
+    let params = json!({"folder": dir.file("held"), "copyFonts": false, "report": false});
+    let run = |s: &mut Session, params: &Value, slots| {
+        COPIES_ALLOWED.set(Some(slots));
+        let result = reads_of("x.png", || with_read_limit(read_limit, || s.execute("file.package", params)));
+        COPIES_ALLOWED.set(None);
+        result
+    };
+    let (r, reads) = run(&mut s, &params, 1);
+    assert!(r.unwrap_err().to_string().contains("package dependencies in smaller parts"));
+    assert_eq!(reads, 1);
+    assert!(!dir.0.join("held").exists());
+
+    let (r, reads) = run(&mut s, &params, 2);
+    let r = r.unwrap();
+    assert_eq!((&r["links"], &r["missingLinks"], reads), (&json!(2), &json!([]), 1), "{r}");
+    let folder = std::path::Path::new(r["folder"].as_str().unwrap());
+    assert!(std::fs::read(folder.join("Links").join("x.png")).unwrap() == unreadable, "the copy must match the original bytes");
+
     for blob in std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).images.values_mut() {
         blob.proxy = Some(blob.bytes.clone());
     }
-    let unreadable = dir.file("a/x.png");
-    std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o000)).unwrap();
-    // Where permissions don't hold (root), there is no such file.
-    if std::fs::read(&unreadable).is_ok() {
-        return;
-    }
     let params = json!({"folder": dir.file("out"), "copyFonts": false, "report": false});
     for limit in [2, 1] {
-        COPIES_ALLOWED.set(Some(limit));
-        let (r, read) = reads_of("a/x.png", || s.execute("file.package", &params));
-        COPIES_ALLOWED.set(None);
+        let (r, read) = run(&mut s, &params, limit);
         let r = r.unwrap();
         assert_eq!((&r["links"], &r["missingLinks"], read), (&json!(1), &json!(["x.png", "x.png"]), 1), "limit {limit}: {r}");
     }
@@ -1047,40 +1061,46 @@ fn place_by_relative(s: &mut Session, dir: &Folder, relative: &str, page: u32) {
     p.link.relative = Some(relative.into());
 }
 
-/// A PDF that two stored paths lead to is read once for its copy and the fonts of its pages, and once
-/// for the fonts alone.
+/// The package reads a PDF once across stored paths in either mode. It reads the raster image only
+/// with Copy Links on.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn package_reads_a_file_that_two_stored_paths_lead_to_once() {
+    use crate::cmd::fileio::FILES_READ;
     let dir = Folder::new("package-fonts-one-read");
     write_typed_pdf(&dir, "a/x.pdf", &[Some("SourceSans3-Regular"), Some("SourceSans3-Semibold")]);
     let mut s = session();
     s.execute("file.place", &json!({"path": dir.file("a/x.pdf"), "page": 1})).unwrap();
     place_by_relative(&mut s, &dir, "a/x.pdf", 2);
+    let pic = dir.file("pic.png");
+    write(&pic, &png(8, 8, BLUE));
+    place(&mut s, &pic);
     s.doc_mut().unwrap().path = Some(dir.file("doc.vectorcraft"));
-    for (copy_links, links) in [(true, 1), (false, 0)] {
+    for (copy_links, links) in [(true, 2), (false, 0)] {
         let params = json!({"copyLinks": copy_links, "copyFonts": true, "report": false});
-        let (r, reads) = reads_of("x.pdf", || s.execute("file.package", &params).unwrap());
-        assert_eq!((&r["links"], &r["fonts"], &r["skippedFonts"], reads), (&json!(links), &json!(2), &json!([]), 1), "copyLinks {copy_links}: {r}");
+        FILES_READ.with(|r| r.borrow_mut().clear());
+        let r = s.execute("file.package", &params).unwrap();
+        let reads = FILES_READ.with(std::cell::RefCell::take);
+        let count = |name: &str| reads.iter().filter(|path| path.ends_with(name)).count();
+        assert_eq!(count("x.pdf"), 1, "copyLinks {copy_links}: {reads:?}");
+        assert_eq!(count("pic.png"), usize::from(copy_links), "copyLinks {copy_links}: {reads:?}");
+        assert_eq!((&r["links"], &r["fonts"], &r["skippedFonts"]), (&json!(links), &json!(2), &json!([])), "copyLinks {copy_links}: {r}");
     }
 }
 
-#[cfg(unix)]
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn package_reads_fonts_from_the_held_bytes_of_an_unreadable_pdf() {
-    use std::os::unix::fs::PermissionsExt;
+    use crate::cmd::fileio::with_read_limit;
     let dir = Folder::new("package-fonts-unreadable");
     write_typed_pdf(&dir, "a/x.pdf", &[Some("SourceSans3-Regular")]);
     let mut s = session();
     place_by_relative(&mut s, &dir, "a/x.pdf", 1);
     s.doc_mut().unwrap().path = Some(dir.file("doc.vectorcraft"));
-    let path = dir.file("a/x.pdf");
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
-    // Root can still read the file.
-    if std::fs::read(&path).is_ok() {
-        return;
-    }
-    let r = s.execute("file.package", &json!({"copyLinks": false, "copyFonts": true, "report": false})).unwrap();
+    let pdf_len = std::fs::read(dir.file("a/x.pdf")).unwrap().len();
+    let params = json!({"copyLinks": false, "copyFonts": true, "report": false});
+    let (r, reads) = reads_of("x.pdf", || with_read_limit(pdf_len - 1, || s.execute("file.package", &params).unwrap()));
+    assert_eq!(reads, 1);
     assert_eq!((&r["links"], &r["fonts"], &r["skippedFonts"]), (&json!(0), &json!(1), &json!([])), "{r}");
 }
 
