@@ -753,16 +753,39 @@ fn cluster_extent(layout: &TextLayout, glyphs: &[PositionedGlyph], i: usize) -> 
     (left.is_finite() && right.is_finite()).then_some((left, right))
 }
 
+/// One end of the cluster of `glyphs[i]` in horizontal type on a path: the point on the glyphs'
+/// baseline and its direction there, at the end nearer the path's end when `far`, else at the one
+/// nearer its start. Glyphs without an advance (marks) don't measure the cluster while another one
+/// does. An end can lie past the path's: a glyph is set by its middle.
+fn path_cluster_end(glyphs: &[PositionedGlyph], i: usize, far: bool) -> Option<(Point, f64)> {
+    let g = glyphs.get(i)?;
+    let same = |o: &&PositionedGlyph| o.byte == g.byte && o.len == g.len;
+    let before = glyphs.get(..i)?.iter().rev().take_while(same).count();
+    let after = glyphs.get(i..)?.iter().take_while(same).count();
+    let mut wide = glyphs.get(i - before..i + after)?.iter().filter(|o| o.advance > 1e-9);
+    let end = if far { wide.next_back() } else { wide.next() }.unwrap_or(g);
+    Some((end.origin + dir(end.angle) * if far { end.advance } else { 0.0 }, end.angle))
+}
+
 /// Caret for byte offset `byte`, as a (top, bottom) segment in text space. In horizontal type, a
-/// cluster drawn with several glyphs is measured whole ([`cluster_extent`]). Inside a ligature the
-/// caret stands at its caret stops ([`PositionedGlyph::carets`]). Next to a character of a warichu
+/// cluster drawn with several glyphs is measured whole ([`cluster_extent`], [`path_cluster_end`]).
+/// Inside a ligature the caret stands at its caret stops ([`PositionedGlyph::carets`]). Next to a character of a warichu
 /// block the caret spans the band of its block line, as its highlight does.
 pub fn caret_position(layout: &TextLayout, byte: usize) -> (Point, Point) {
     let Some(line) = layout.lines.get(layout.line_of(byte)) else {
         return (Point::ZERO, Point::ZERO);
     };
     let glyphs = &layout.glyphs[line.glyph_start..line.glyph_end];
-    let (pos, angle, glyph) = if let Some(i) = glyphs.iter().position(|g| g.byte <= byte && g.byte + g.len > byte) {
+    // On a path, the leading end of a character's whole cluster.
+    let leading = |i: usize| {
+        let g = glyphs.get(i).filter(|g| layout.on_path && !layout.vertical && g.byte == byte && g.carets.is_empty())?;
+        let (pos, angle) = path_cluster_end(glyphs, i, g.rtl)?;
+        Some((pos, angle, Some(g)))
+    };
+    let at = glyphs.iter().position(|g| g.byte <= byte && g.byte + g.len > byte);
+    let (pos, angle, glyph) = if let Some(found) = at.and_then(leading) {
+        found
+    } else if let Some(i) = at {
         let g = &glyphs[i];
         let (origin, advance) = match cluster_extent(layout, glyphs, i) {
             Some((left, right)) => (Point::new(left, g.origin.y), right - left),
@@ -787,12 +810,14 @@ pub fn caret_position(layout: &TextLayout, byte: usize) -> (Point, Point) {
     (pos + up * line.ascent, pos - up * line.descent)
 }
 
-/// At a horizontal bidirectional run boundary, the logical insertion offset has two physical positions.
+/// At a bidirectional run boundary in horizontal type, on a path too, the logical insertion offset has two
+/// physical positions.
 /// Returns the alternate segment at the preceding cluster's trailing edge, and the direction of the
 /// primary caret (the following cluster). Ordinary caret hit testing and navigation keep using
 /// [`caret_position`]. A wrap, a ligature interior, or two coincident edges has no alternate caret.
+/// On a path the segment is turned as the preceding cluster is.
 pub fn alternate_caret_position(layout: &TextLayout, byte: usize) -> Option<(Point, Point, bool)> {
-    if layout.vertical || layout.on_path {
+    if layout.vertical {
         return None;
     }
     let line = layout.lines.get(layout.line_of(byte))?;
@@ -803,10 +828,14 @@ pub fn alternate_caret_position(layout: &TextLayout, byte: usize) -> Option<(Poi
     if after.rtl == before.rtl || after.warichu.is_some() || before.warichu.is_some() {
         return None;
     }
-    let (left, right) = cluster_extent(layout, glyphs, before_index)?;
-    let d = dir(before.angle);
+    let (pos, angle) = if layout.on_path {
+        path_cluster_end(glyphs, before_index, !before.rtl)?
+    } else {
+        let (left, right) = cluster_extent(layout, glyphs, before_index)?;
+        (Point::new(left, before.origin.y) + dir(before.angle) * if before.rtl { 0.0 } else { right - left }, before.angle)
+    };
+    let d = dir(angle);
     let up = Vec2::new(d.y, -d.x);
-    let pos = Point::new(left, before.origin.y) + d * if before.rtl { 0.0 } else { right - left };
     let top = pos + up * line.ascent;
     let bottom = pos - up * line.descent;
     let (primary, _) = caret_position(layout, byte);
