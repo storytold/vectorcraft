@@ -50,6 +50,36 @@ fn finish_probe(source: &mut RecentPreviews, recent: &[RecentFile], key: &ThumbK
 }
 
 #[test]
+fn measuring_home_leaves_preview_probes_for_the_real_pass() {
+    let dir = TempDir::new("home-recent-measure");
+    let path = dir.join("art.vectorcraft");
+    write_document(&path, Some((RED, 2)));
+    let recent = [RecentFile::new(path.clone(), "Art")];
+    let key = ThumbKey::Recent(path);
+    let ctx = egui::Context::default();
+    let jobs = Arc::new(ManualJobs::new());
+    let mut source = RecentPreviews::with_jobs(&ctx, jobs.clone());
+    let request = ThumbRequest::for_cell(32.0, 1.0);
+
+    craft::ui::runtime::measure::run(&ctx, || {
+        source.refresh(&recent);
+        source.revision(&key, &request);
+    });
+    assert_eq!(jobs.waiting(), 0, "measuring does not start a probe");
+
+    source.refresh(&recent);
+    source.revision(&key, &request);
+    assert_eq!(jobs.run_all(), 1, "the real pass starts the probe");
+
+    craft::ui::runtime::measure::run(&ctx, || {
+        source.refresh(&recent);
+        assert!(shown(&source, &key).is_none(), "measuring leaves the finished probe in the queue");
+    });
+    source.refresh(&recent);
+    assert!(shown(&source, &key).is_some(), "the real pass takes the finished probe");
+}
+
+#[test]
 fn a_recent_native_file_uses_its_embedded_preview_and_keeps_the_icon_without_one() {
     let dir = TempDir::new("home-recent-preview");
     let [with, template, without, invalid, clear, other] =
@@ -354,7 +384,7 @@ fn a_busy_probe_keeps_the_preview_and_retries_at_its_deadline() {
     assert_eq!(jobs.run_all(), 1);
     source.collect(&recent, now);
     let due = now + PROBE_RETRY;
-    assert_eq!(source.entries.borrow()[&path].next_check, Some(due));
+    assert!(source.entries.borrow()[&path].waiting_for_turn, "another probe has the turn");
     assert_eq!(shown(&source, &key), Some(picture));
 
     let repaints = observe_repaints(&ctx);
@@ -362,7 +392,7 @@ fn a_busy_probe_keeps_the_preview_and_retries_at_its_deadline() {
     let side = SIDE * 3;
     assert_eq!(source.revision_with(&key, side, early, FileStamp::at), before);
     assert_eq!(jobs.waiting(), 0, "a size change still waits for the retry");
-    assert_eq!(repaints.lock().unwrap().last(), Some(&(due - early)));
+    assert_eq!(repaints.lock().unwrap().last(), Some(&(PROBE_RETRY / 2)));
 
     drop(other);
     assert_eq!(source.revision_with(&key, side, due, FileStamp::at), before);

@@ -12,8 +12,9 @@ use craft::host::{Jobs, Wake, default_jobs};
 use craft::platform::watch::FileStamp;
 use craft::ui::primitives::textures::{Revision, ThumbRender, ThumbRequest, ThumbSource, ThumbnailOptions, Thumbnails};
 use craft::ui::shell::{RecentFile, ThumbKey};
-use vectorcraft_engine::file_access::{ScopeHandle, check_read};
-use vectorcraft_quicklook::QuickLookError;
+use vectorcraft_engine::file_access::{ScopeHandle, check_read, check_read_opened};
+use vectorcraft_plugins::registry::opened_path;
+use vectorcraft_quicklook::{QuickLookError, open_regular, thumbnail_from_opened};
 
 /// The same on-disk limit as the file manager's thumbnail command.
 const MAX_FILE: u64 = 256 << 20;
@@ -67,8 +68,11 @@ struct Entry {
     waiting_for_turn: bool,
 }
 
+/// Home's recent-file preview cache and background probes for one egui context.
 pub(crate) struct RecentPreviews {
+    /// The context that owns the cache and receives repaint requests from the probes.
     pub(super) ctx: Arc<egui::Context>,
+    /// Cached thumbnails for this context's recent files.
     pub(super) thumbnails: Thumbnails<ThumbKey>,
     probes: JobQueue<PathBuf, Found>,
     /// Held by the one probe that may read a preview. The other lane still reads stamps.
@@ -78,6 +82,7 @@ pub(crate) struct RecentPreviews {
 }
 
 impl RecentPreviews {
+    /// Create a preview cache for `ctx` and use the default background jobs to read files.
     pub(super) fn new(ctx: &egui::Context) -> Self {
         Self::with_jobs(ctx, default_jobs())
     }
@@ -99,6 +104,7 @@ impl RecentPreviews {
         Self { ctx, thumbnails, probes, turn: Arc::default(), probe_retry_at: Cell::new(None), entries: RefCell::default() }
     }
 
+    /// Take finished background probes and update the cache for `recent` without reading files on the calling thread.
     pub(super) fn refresh(&mut self, recent: &[RecentFile]) {
         self.collect(recent, Instant::now());
     }
@@ -223,8 +229,20 @@ fn read_version(
         if cancel.is_cancelled() {
             return Found::Keep;
         }
-        vectorcraft_quicklook::thumbnail_from_file(path, MAX_FILE, f64::from(side), f64::from(side))
+        match open_regular(path) {
+            Ok(file) => {
+                let real = opened_path(&file, path).ok();
+                if check_read_opened(real.as_deref()).is_err() {
+                    return Found::New(Version::default());
+                }
+                thumbnail_from_opened(file, MAX_FILE, f64::from(side), f64::from(side), || cancel.is_cancelled())
+            }
+            Err(err) => Err(err),
+        }
     };
+    if cancel.is_cancelled() {
+        return Found::Keep;
+    }
     if !allowed() {
         return Found::New(Version::default());
     }
