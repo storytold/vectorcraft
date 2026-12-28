@@ -401,7 +401,7 @@ fn paths(p: &Value) -> Result<(String, String)> {
     let folder = text_param(p, "folder", CMD)?.filter(|s| !s.trim().is_empty()).ok_or_else(|| bad(CMD, "missing `folder`"))?;
     let folder = Path::new(folder);
     if !folder.is_absolute() {
-        return Err(bad(CMD, "`folder` must be an absolute path"));
+        return Err(bad(CMD, "`folder` must be an absolute folder path"));
     }
     let name = text_param(p, "name", CMD)?.unwrap_or_default();
     if name.chars().any(char::is_control) {
@@ -651,7 +651,7 @@ mod tests {
         let cut = candidates(&s.doc().unwrap().doc).cut[0];
         assert!(refused(&mut s, json!({"cut": cut, "marks": cut})).contains("must be separate layers"));
         assert!(refused(&mut s, json!({"cut": "invalid"})).contains("`cut` must be a layer id"));
-        assert!(refused(&mut s, json!({"folder": "relative"})).contains("must be an absolute path"));
+        assert!(refused(&mut s, json!({"folder": "relative"})).contains("must be an absolute folder path"));
         let dir = TempDir::new("paired-missing-folder");
         let missing = dir.join("missing");
         s.execute(CMD, &json!({"folder": missing, "name": "Panel", "cut": "invalid"})).unwrap_err();
