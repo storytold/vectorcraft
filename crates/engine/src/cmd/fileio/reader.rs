@@ -1,6 +1,7 @@
 //! What reads the files of a format, which every format names ([`super::Format::reader`]).
 //!
-//! Formats with a [`Reader::Source`] reader can take the parts they need from a shared [`Source`].
+//! Formats with a [`Reader::Source`] or [`Reader::Image`] reader can take the parts they need from a
+//! shared [`Source`].
 //! The source checks for cancellation, reports progress, and detects changes to files on disk.
 //! Library load commands read the whole file before decoding it.
 
@@ -11,17 +12,23 @@ use vectorcraft_doc::Document;
 pub use vectorcraft_doc::source::{OpenFile, Source};
 
 use super::super::Result;
-use super::{LoadOptions, load, trimmed};
+use super::{LoadOptions, RasterImage, load, trimmed};
 
 /// Reads a file from the shared source.
 /// The dispatcher calls [`Source::finish`] after the reader returns, even if the read failed.
 pub type ReadSource = fn(Source<'_>, &Reading<'_>) -> Result<Read>;
+
+/// Reads the image of a raster image file from the shared source, as [`ReadSource`] reads a document.
+pub type ReadImage = fn(Source<'_>) -> Result<RasterImage>;
 
 /// How the files of a format are read.
 #[derive(Clone, Copy, Debug)]
 pub enum Reader {
     /// By a function that takes the parts it needs from the shared source. New formats use this one.
     Source(ReadSource),
+    /// By a function that takes the parts of a raster image file it needs from the shared source. The
+    /// image opens as a document of its size. For formats with [`super::Format::raster`].
+    Image(ReadImage),
     /// From one buffer that holds the whole file. For the formats on the closed list of
     /// `cargo xtask test-lint`, which only gets shorter.
     WholeFile,
@@ -34,7 +41,7 @@ pub enum Reader {
 impl Reader {
     /// Whether the reader takes the parts of the file it needs, so a file on disk can stay there.
     pub(super) fn takes_parts(self) -> bool {
-        matches!(self, Self::Source(_))
+        matches!(self, Self::Source(_) | Self::Image(_))
     }
 }
 

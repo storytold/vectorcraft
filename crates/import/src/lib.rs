@@ -8,7 +8,7 @@
 //!   memory or read in parts from disk.
 //! - `pcraftread`: `.pcraft` documents as one image.
 //! - `pcxread`, `pxrread`, `tgaread`, `jp2read`, `jxlread`, `heifread`, `avifread`: one image format
-//!   each.
+//!   each; `boxparts`: the parts of a JPEG XL, JPEG 2000, HEIF or AVIF file that its decoder needs.
 //! - `in_order`: BMP, Targa, PCX and Pixar files on disk, read a part at a time.
 //! - `ppi`: the resolution an image file declares; `pngtext`: a PNG's text.
 //! - `affinity`: Affinity documents; `freehand`: FreeHand drawings.
@@ -21,6 +21,7 @@ pub mod affinity;
 #[cfg(any(test, all(feature = "avif", not(target_arch = "wasm32"))))]
 mod avifbox;
 pub mod avifread;
+mod boxparts;
 pub mod cdr;
 pub mod freehand;
 pub mod heifread;
@@ -48,6 +49,8 @@ mod window;
 mod tests;
 #[cfg(test)]
 mod tests_avifread;
+#[cfg(test)]
+mod tests_boxparts;
 #[cfg(test)]
 mod tests_cdr;
 #[cfg(test)]
