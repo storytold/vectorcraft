@@ -7,7 +7,7 @@
 //! among its params, next to the recorded ids. A build that reads neither plays the recorded ids.
 
 use std::collections::{HashMap, HashSet};
-use std::hash::{BuildHasher, RandomState};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
@@ -148,8 +148,9 @@ impl Session {
         }
         let Some(st) = self.active() else { return };
         let (doc, art) = (document_of(st), NewArt::made_in(st, &step.before, &HashSet::new()));
-        if !art.is_empty() {
-            let mark = self.journal.mark((self.journal.len(), at), command, params);
+        if !art.is_empty()
+            && let Some(mark) = self.journal.mark((self.journal.len(), at), command, params)
+        {
             add_mark(params, mark.clone());
             self.step_art.push(BatchStepArt { mark, doc, art });
         }
@@ -250,10 +251,10 @@ fn mark_name(mark: &str) -> &str {
 
 /// Gives the copy of a step, with `params`, marks of its own: the steps that name the art of the
 /// original go on naming it. In the copy of a `command.batch`, the steps that name art made in the
-/// batch name the art of the copy.
-pub fn rename_marks(params: &mut Value) {
-    let names = RandomState::new();
-    let name = |mark: &str| (mark_name(mark).to_owned(), format!("{:016x}", names.hash_one(mark_name(mark))));
+/// batch name the art of the copy. It is an error when the system gives no random numbers.
+pub fn rename_marks(params: &mut Value) -> Result<(), String> {
+    let key = getrandom::u64().map_err(|e| format!("no random numbers ({e})"))?;
+    let name = |mark: &str| (mark_name(mark).to_owned(), mark_of(key, &mark_name(mark)));
     let mut renamed: HashMap<String, String> = marks_of(params).map(name).collect();
     for step in batch_step_params_mut(params) {
         renamed.extend(marks_of(step).map(name));
@@ -262,6 +263,14 @@ pub fn rename_marks(params: &mut Value) {
     for step in batch_step_params_mut(params) {
         rename_step_marks(step, &renamed);
     }
+    Ok(())
+}
+
+/// The mark for `what`: 16 hex digits, other ones with another `key`.
+pub(crate) fn mark_of(key: u64, what: &impl Hash) -> String {
+    let mut hasher = DefaultHasher::new();
+    (key, what).hash(&mut hasher);
+    format!("{:016x}", hasher.finish())
 }
 
 fn rename_step_marks(params: &mut Value, renamed: &HashMap<String, String>) {
@@ -335,8 +344,9 @@ pub(crate) fn link(journal: &Journal, steps: &mut [(usize, (String, Value))]) {
         doc = art.map(|entry| entry.doc).or(doc);
         let Some(doc) = doc else { continue };
         origins.link_step(doc, step, art);
-        if let Some(entry) = art.filter(|entry| !entry.art.is_empty()) {
-            let mark = journal.mark((*n, 0), &step.0, &step.1);
+        if let Some(entry) = art.filter(|entry| !entry.art.is_empty())
+            && let Some(mark) = journal.mark((*n, 0), &step.0, &step.1)
+        {
             origins.add(entry.doc, &entry.art, &mark);
             entry_marks[at] = Some(mark);
         }

@@ -1021,28 +1021,6 @@ fn step_note_request(s: &Session, requested: Option<&Value>, prepared: &Value, a
     art.resolved_request(requested?, prepared)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::action_art::{MADE_ART, PICKED_ART};
-
-    #[test]
-    fn batch_input_notes_keep_resolved_options_without_repeating_referenced_ids() {
-        let mut s = Session::new();
-        s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
-        let recorded_id = s.doc().unwrap().doc.peek_next_id() + 100;
-        s.batch_input_notes = Some(crate::BatchInputNotes { depth: 1, notes: Vec::new(), remaining: Some(4096) });
-        let params = json!({"commands": [
-            {"command": "shape.rectangle", "params": {"x": 100, "y": 100, "width": 20, "height": 20, (MADE_ART): ["rectangle"]}},
-            {"command": "object.scale", "params": {"ids": [recorded_id], "sx": 120, (PICKED_ART): {"/ids/0": "rectangle:0/1"}}}
-        ]});
-        s.execute("command.batch", &params).unwrap();
-        let notes = s.batch_input_notes.unwrap().notes;
-        assert!(notes[1].get("ids").is_none(), "{notes:?}");
-        assert_eq!(notes[1]["basis"], "page");
-    }
-}
-
 /// Normalize a recorded batch step for Action Studio playback (relativizing transform origins and
 /// effect origins) and append it to `live`.
 fn push_live_step(live: &mut Vec<Value>, id: &str, step: &Value, rotate_rel: Option<[f64; 2]>, pre_effect_rel: Option<Value>) {
@@ -1156,5 +1134,27 @@ fn roll_back(s: &mut Session, start: Vec<DocState>, stash: &[DocState], graphic_
         // An object the steps made can lose its node ID to a new one.
         st.rollbacks = rollbacks.saturating_add(u64::from(replaced));
         crate::deselect_hidden(&s.menu, &st.doc, &mut st.selection);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::action_art::{MADE_ART, PICKED_ART};
+
+    #[test]
+    fn batch_input_notes_keep_resolved_options_without_repeating_referenced_ids() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+        let recorded_id = s.doc().unwrap().doc.peek_next_id() + 100;
+        s.batch_input_notes = Some(crate::BatchInputNotes { depth: 1, notes: Vec::new(), remaining: Some(4096) });
+        let params = json!({"commands": [
+            {"command": "shape.rectangle", "params": {"x": 100, "y": 100, "width": 20, "height": 20, (MADE_ART): ["rectangle"]}},
+            {"command": "object.scale", "params": {"ids": [recorded_id], "sx": 120, (PICKED_ART): {"/ids/0": "rectangle:0/1"}}}
+        ]});
+        s.execute("command.batch", &params).unwrap();
+        let notes = s.batch_input_notes.unwrap().notes;
+        assert!(notes[1].get("ids").is_none(), "{notes:?}");
+        assert_eq!(notes[1]["basis"], "page");
     }
 }

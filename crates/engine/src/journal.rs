@@ -9,7 +9,7 @@
 //! grows the journal by a copy of every id list forever. A recording that must keep everything
 //! from its start holds the journal there ([`Journal::hold`]).
 
-use std::hash::{BuildHasher, RandomState};
+use std::sync::OnceLock;
 
 use serde_json::Value;
 
@@ -39,7 +39,7 @@ pub struct Journal {
     /// What each entry made while an action recorded, aligned with `entries`.
     art: Vec<Option<EntryArt>>,
     /// Gives each step whose art a later step names a mark of its own ([`Journal::mark`]).
-    marks: RandomState,
+    marks: OnceLock<Option<u64>>,
     /// Each kept entry's estimated size, and their sum.
     sizes: Vec<usize>,
     bytes: usize,
@@ -155,9 +155,11 @@ impl Journal {
         }
     }
     /// The mark of the step `(command, params)` at `place`, an entry's number and the place of a step
-    /// in its batch: 16 hex digits, other ones for another step or in another session.
-    pub(crate) fn mark(&self, place: (usize, usize), command: &str, params: &Value) -> String {
-        format!("{:016x}", self.marks.hash_one((place, command, params.to_string())))
+    /// in its batch: 16 hex digits, other ones for another step or in another session. None when the
+    /// system gives no random numbers.
+    pub(crate) fn mark(&self, place: (usize, usize), command: &str, params: &Value) -> Option<String> {
+        let key = (*self.marks.get_or_init(|| getrandom::u64().ok()))?;
+        Some(crate::action_art::mark_of(key, &(place, command, params.to_string())))
     }
     /// Take back the last entry before callers can observe it, preserving the rewrite count.
     pub(crate) fn pop_provisional(&mut self) -> Option<(JournalEntry, Option<LiveTakeBack>)> {

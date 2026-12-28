@@ -857,7 +857,7 @@ pub fn delete_sets(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String>
 pub(super) fn duplicate_step(app: &mut VectorcraftApp, action: usize, step: usize) -> Result<(), String> {
     let source = app.ui.actions.action(action).ok_or("no such action")?;
     let mut copy = source.steps.get(step).cloned().ok_or("no such action step")?;
-    vectorcraft_engine::action_art::rename_marks(&mut copy.params);
+    vectorcraft_engine::action_art::rename_marks(&mut copy.params)?;
     app.ui.actions.duplicate_step(action, step).map_err(list_error)?;
     app.ui.actions.replace_step(action, step + 1, copy).map_err(list_error)?;
     Ok(())
