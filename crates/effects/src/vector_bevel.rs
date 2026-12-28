@@ -191,18 +191,23 @@ pub fn profile_points(profile: &str, steps: usize) -> Vec<(f64, f64)> {
 }
 
 /// Evaluate the live Vector Bevel effect on `n`, returning a `Group` of pure-vector shaded facet
-/// paths (or `None` when `n` has no visible `stylize.vectorBevel` effect).
+/// paths (or `None` when `n` has no visible `stylize.vectorBevel` effect). The visible Pathfinder
+/// effects of type combine its letters before the bevel, wherever the list has them
+/// ([`Node::combines_letters`]). The facets of an object that is no group or layer do not carry its
+/// Pathfinder effects, except with a 3D effect.
 pub fn vector_bevel_art(d: &Document, n: &Node) -> Option<Node> {
     let at = n.appearance.effects.iter().rposition(|e| e.visible && e.id == VECTOR_BEVEL)?;
     let fx = &n.appearance.effects[at];
     let opts = VectorBevel::from_params(&fx.params);
     let before_refs: Vec<&Effect> = n.appearance.effects[..at].iter().filter(|e| e.visible && crate::is_geometry(&e.id)).collect();
     let after_refs: Vec<&Effect> = n.appearance.effects[at + 1..].iter().filter(|e| e.visible && crate::is_geometry(&e.id)).collect();
-    let after_non_geom: Vec<Effect> =
-        n.appearance.effects[at + 1..].iter().filter(|e| e.visible && e.id != VECTOR_BEVEL && !crate::is_geometry(&e.id)).cloned().collect();
+    let combines_facets = matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) || n.has_faces();
+    let on_facets = |e: &Effect| e.visible && e.id != VECTOR_BEVEL && !crate::is_geometry(&e.id) && (combines_facets || e.goes_on_art());
+    let after_non_geom: Vec<Effect> = n.appearance.effects[at + 1..].iter().filter(|e| on_facets(e)).cloned().collect();
     let before_raster: Vec<Effect> = n.appearance.effects[..at].iter().filter(|e| e.visible && crate::is_raster(&e.id)).cloned().collect();
+    let combines_letters = n.combines_letters();
     let mut base_node = n.clone();
-    base_node.appearance.effects.clear();
+    base_node.appearance.effects.retain(|e| combines_letters && !e.goes_on_art());
 
     let mut is_clip = false;
     let mut children = Vec::new();
@@ -1258,6 +1263,20 @@ mod tests {
         assert_eq!(kids[1].id, NodeId(51), "open line stays unchanged");
         assert_eq!(kids[2].id, NodeId(52), "image stays unchanged");
         assert!(matches!(kids[2].kind, NodeKind::Image(_)));
+    }
+
+    /// A Pathfinder effect listed after the bevel stays on the facets of a group and off those of a path.
+    #[test]
+    fn the_facets_of_a_path_do_not_carry_its_pathfinder_effect() {
+        let doc = Document::new(200.0, 200.0);
+        let add = Effect { id: "pathfinder.add".into(), params: json!({}), visible: true };
+        let mut path = rect_node(Color::rgb8(110, 120, 230), json!({"size": 16.0}));
+        let mut group = Node::group(NodeId(2), vec![Arc::new(path.clone())]);
+        group.appearance.effects = path.appearance.effects.clone();
+        path.appearance.effects.push(add.clone());
+        group.appearance.effects.push(add.clone());
+        assert!(vector_bevel_art(&doc, &path).expect("beveled path").appearance.effects.is_empty());
+        assert_eq!(vector_bevel_art(&doc, &group).expect("beveled group").appearance.effects, [add]);
     }
 
     #[test]

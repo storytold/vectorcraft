@@ -11,6 +11,7 @@ use vectorcraft_doc::{Document, NodeId};
 use vectorcraft_three_d::fold::kept_angle;
 
 use super::super::super::edit::refuse_symbol_part;
+use super::super::super::graph::{SeriesCounts, capture_fold_angle};
 use super::super::super::overprint::edit_counted;
 use super::super::super::pathops::number_given;
 use super::super::super::{CommandSpec, bad, cmd, switch_or};
@@ -18,8 +19,8 @@ use super::roles::{RoleTable, role_targets, taken_roots};
 use crate::{Result, Session};
 
 pub use vectorcraft_addons::packaging::angle::FoldAngles;
-pub(super) use vectorcraft_addons::packaging::angle::folds;
-use vectorcraft_addons::packaging::angle::{RANGE, changeable, has_missing_or_foldable_object, store};
+use vectorcraft_addons::packaging::angle::{RANGE, changeable, has_missing_or_foldable_object, keeps_angle, store};
+pub(super) use vectorcraft_addons::packaging::angle::{folds, takes_edit};
 
 const SET_FOLD_ANGLE: &str = "addon.packaging.setFoldAngle";
 
@@ -29,7 +30,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Set Fold Angle…",
         ["Object", "Plug-ins", "Packaging Tools"],
         None,
-        "{angle?: degrees -180..180, reset?: bool (false), ids?: [id…] (default: the selection)} give each Crease, Partial Cut and Perforation line among the objects (addon.packaging.roles; through groups and clip groups; objects that are locked or hidden, in a locked or hidden group or layer, or on a locked artboard are left out and counted as skipped, even when named in ids) its own fold angle, rounded to the millionth of a degree, or with reset: true take it away, so the line folds at its role's angle again: 90° for a Crease or a Perforation, -90° for a Partial Cut. A positive angle folds the panel away from the printed side, a negative one toward it; addon.packaging.fold and the Fold Preview window fold each hinge at the angle of the line with the most length in it. Cut lines and objects without a role are skipped and counted. Give exactly one of angle and reset: true. One undo step, none when nothing changes → {ids (the fold lines changed or kept), changed, skipped}",
+        "{angle?: degrees -180..180, reset?: bool (false), ids?: [id…] (default: the selection)} give each Crease, Partial Cut and Perforation line among the objects (addon.packaging.roles; through groups and clip groups; objects that are locked or hidden, in a locked or hidden group or layer, or on a locked artboard are left out and counted as skipped, even when named in ids) its own fold angle, rounded to the millionth of a degree, or with reset: true take it away, so the line folds at its role's angle again: 90° for a Crease or a Perforation, -90° for a Partial Cut. A positive angle folds the panel away from the printed side, a negative one toward it; addon.packaging.fold and the Fold Preview window fold each hinge at the angle of the line with the most length in it. Cut lines and objects without a role are skipped and counted. A graph keeps the angle for a mark's whole series, and for its axis lines and tick marks or its radar rings, and gives it to them when it is drawn again; the drop shadows of a graph and the art of its designs keep none, so an angle for them is skipped and counted, and reset: true takes away one they have. Give exactly one of angle and reset: true. One undo step, none when nothing changes → {ids (the fold lines changed or kept), changed, storedChanged (whether an angle a graph keeps changes), skipped}",
         has_fold_line,
         set_fold_angle
     )]
@@ -86,17 +87,25 @@ fn set_fold_angle(s: &mut Session, p: &Value) -> Result<Value> {
     let (targets, skipped) = role_targets(d, &roots, false);
     let mut skipped = skipped + named;
     let mut ids = folding(d, &RoleTable::of(d), &targets);
+    let mut counts = SeriesCounts::default();
     {
         let editable = d.editable();
-        ids.retain(|id| editable(*id));
+        ids.retain(|id| editable(*id) && d.node(*id).is_some_and(|n| takes_edit(d, n, angle.is_some(), &mut counts)));
     }
     skipped += targets.len() - ids.len();
     if ids.is_empty() {
         return Err(bad(SET_FOLD_ANGLE, NO_FOLD_LINE));
     }
     let label = if angle.is_some() { "Set Fold Angle" } else { "Reset Fold Angle" };
-    let changed = edit_counted(s, label, |d| Ok(ids.iter().filter(|id| store(d, **id, angle)).count()))?;
-    Ok(json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>(), "changed": changed, "skipped": skipped }))
+    let mut changed = 0;
+    let mut stored_changed = false;
+    edit_counted(s, label, |d| {
+        changed = ids.iter().filter(|id| store(d, **id, angle)).count();
+        // Also when a mark shows this angle already: its graph can keep another one, which the next drawing would use.
+        stored_changed = capture_fold_angle(d, &ids, angle, &mut counts);
+        Ok(changed + usize::from(stored_changed))
+    })?;
+    Ok(json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>(), "changed": changed, "storedChanged": stored_changed, "skipped": skipped }))
 }
 
 /// The lines among `ids` of `d` that fold (Crease, Partial Cut, Perforation), in order.
@@ -113,21 +122,30 @@ pub fn selection_fold_angles(s: &Session) -> FoldAngles {
     }
 }
 
-/// The lines Set Fold Angle changes among the selected objects of the active document, as it takes
-/// them with no `ids` (none, while it would refuse the selection). Given back as `ids`, they are the
-/// lines it changes.
-pub fn selection_fold_lines(s: &Session) -> Vec<NodeId> {
-    match (taken_roots(s, &Value::Null, SET_FOLD_ANGLE), s.doc()) {
-        (Ok((roots, _)), Ok(st)) => changeable(&st.doc, &roots).into_iter().map(|(n, _)| n.id).collect(),
-        _ => Vec::new(),
+/// The lines Set Fold Angle gives an angle among the selected objects of the active document, as it
+/// takes them with no `ids`, and the angle they all fold at (`None` when they differ). Given back as
+/// `ids`, they are the lines it changes. The command's reason when there are none.
+pub fn selection_fold_lines(s: &Session) -> std::result::Result<(Vec<NodeId>, Option<f64>), String> {
+    let (roots, _) = taken_roots(s, &Value::Null, SET_FOLD_ANGLE).map_err(|e| e.to_string())?;
+    let d = &s.doc().map_err(|e| e.to_string())?.doc;
+    let (mut ids, mut angles) = (Vec::new(), FoldAngles::default());
+    let mut counts = SeriesCounts::default();
+    for (n, role) in changeable(d, &roots, &mut counts) {
+        if !keeps_angle(d, n.id, &mut counts) {
+            continue;
+        }
+        ids.push(n.id);
+        angles.add(d, n, role, &mut counts);
     }
+    if ids.is_empty() { Err(NO_FOLD_LINE.into()) } else { Ok((ids, angles.angle)) }
 }
 
 /// The [`FoldAngles`] of the outermost objects `roots` of `d`.
 pub(super) fn fold_angles(d: &Document, roots: &[NodeId]) -> FoldAngles {
     let mut f = FoldAngles::default();
-    for (n, role) in changeable(d, roots) {
-        f.add(n, role);
+    let mut counts = SeriesCounts::default();
+    for (n, role) in changeable(d, roots, &mut counts) {
+        f.add(d, n, role, &mut counts);
     }
     f
 }

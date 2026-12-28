@@ -14,6 +14,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
+pub(super) use vectorcraft_ui_dialogs::swatch_options::{NO_WINDOW, field_label, hosted};
 
 use craft::cms::convert::CmykConverter;
 use craft::color_ui::gradient::stops::AltDrop;
@@ -29,7 +30,7 @@ use craft::ui::display::{Picture, PictureSize};
 use craft::ui::form::Field;
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::list::{ThumbAspect, ThumbSize};
-use craft::ui::patterns::form_dialogs::{CustomContext, DialogFields, FieldValue, HostedParamDialog, Param, ParamDialog, ParamKind, ParamResult};
+use craft::ui::patterns::form_dialogs::{CustomContext, DialogFields, FieldValue, HostedParamDialog, Param, ParamKind, ParamResult};
 use craft::ui::pickers::Select;
 use craft::ui::runtime::env::Label;
 use craft::ui::runtime::focus::{self, FocusTarget};
@@ -41,7 +42,7 @@ use vectorcraft_color::{Color, GradientKind, GradientPaint, GradientStop, Paint}
 use vectorcraft_doc::inks::{SpotInks, shown_gradient_paint};
 
 use super::color_context::ColorContext;
-use super::host::{HeldOptions, PreviewsOn as _, open_held_with, preview_canvas};
+use super::host::{HeldOptions, open_held_with, preview_canvas};
 use crate::VectorcraftApp;
 use crate::paint_preview::gradient_mesh;
 use crate::panels::color::{WorkingRgb, color_of_values, gamut, model_values, picked_color, working_rgb};
@@ -50,8 +51,6 @@ use crate::panels::gradient::{app_stops, editor_stops, ramp_sampler};
 /// The dialog kind of Swatch Options.
 pub const KIND: &str = "swatchOptions";
 
-/// What a dialog says when the window has no dialog host to open it on.
-pub(super) const NO_WINDOW: &str = "no window";
 const PREVIEW_LABEL: &str = "Swatch Options";
 
 /// The open Swatch Options dialog: its owner, the swatch it edits and its last preview attempt.
@@ -289,31 +288,9 @@ fn shown_values(mode: ColorPanelMode, color: &Color, fields: &DialogFields) -> M
     if mode == ColorPanelMode::HsbSliders { kept_or_converted(&HsbModel, working(color), kept_hsb(fields).as_ref()) } else { model_values(color) }
 }
 
-/// The label of a row, without the colon the form adds.
-pub(super) fn field_label(text: &str) -> String {
-    text.trim_end_matches(':').to_owned()
-}
-
 /// The Swatch Name row.
 pub(super) fn name_row() -> Param {
     Param::new("name", field_label(tl!("Swatch Name:")), ParamKind::text(""))
-}
-
-/// A hosted dialog for the command `key`, whose rows are `rows`: the one way the colour dialogs build theirs. One
-/// that `previews` does so on `canvas`.
-pub(super) fn hosted(
-    ctx: &egui::Context,
-    key: &'static str,
-    title: &str,
-    fields: DialogFields,
-    rows: Vec<Param>,
-    previews: bool,
-    canvas: Option<egui::Id>,
-) -> HostedParamDialog {
-    let title = title.to_owned();
-    HostedParamDialog::new(ctx, key, fields, move |values| {
-        ParamDialog::new(key, title.clone(), rows.clone()).values(Bind::bound(values)).previews_on(previews, canvas)
-    })
 }
 
 /// Runs `f` on the hosted dialog `id`; `None` when the dialog or the window is gone.
@@ -596,7 +573,9 @@ fn edit_freeform_swatch(
             if let Some(value) = gradient_number(ui, tl!("Opacity"), f64::from(point.opacity) * 100.0, 0.0..=100.0, "%") {
                 point.opacity = (value / 100.0) as f32;
             }
-            if let Some(value) = gradient_number(ui, tl!("Spread"), f64::from(point.spread) * 100.0, 0.0..=100.0, "%") {
+            if let Some(value) =
+                gradient_number(ui, crate::panels::gradient::named(tl!("Spread:")), f64::from(point.spread) * 100.0, 0.0..=100.0, "%")
+            {
                 point.spread = (value / 100.0) as f32;
             }
             if let Some(value) = gradient_number(ui, tl!("X"), point.at.x, -coord_limit..=coord_limit, "pt") {

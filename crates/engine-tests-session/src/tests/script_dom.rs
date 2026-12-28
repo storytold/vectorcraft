@@ -1095,43 +1095,24 @@ fn move_and_duplicate_place_by_element_placement() {
     assert!(e.contains("hidden or locked"), "{e}");
 }
 
-/// An object cannot go behind a clip group's clipping path; one put at the end of the group goes
-/// directly above the clipping path.
+/// The mask keeps its role when scripts move it below the clipped art or back on top.
 #[test]
-fn an_object_cannot_go_behind_a_clipping_path() {
-    let (mut s, a, b) = doc();
-    s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
-    let g = NodeId(s.execute("object.clippingMask.make", &json!({})).unwrap()["id"].as_u64().unwrap());
-    let kids = |s: &Session| s.active().unwrap().doc.node(g).unwrap().children().unwrap().iter().map(|n| n.id).collect::<Vec<_>>();
-    let before = kids(&s);
-    s.execute("object.setProps", &json!({"id": before[0].0, "name": "mask"})).unwrap();
-    s.execute("object.setProps", &json!({"id": before[1].0, "name": "art"})).unwrap();
-    s.execute("select.none", &json!({})).unwrap();
-    let e = failure(&mut s, "var p = app.activeDocument.pageItems; p.getByName('art').move(p.getByName('mask'), ElementPlacement.PLACEAFTER);");
-    assert!(e.contains("an object cannot go below a clipping mask"), "{e}");
-    assert_eq!(kids(&s), before);
-    // The clipping path moved directly below the object above it stays where it is.
-    let steps = undo_steps(&s);
+fn scripted_reordering_keeps_the_same_clipping_path() {
+    let (mut s, art, mask) = doc();
+    s.execute("object.setProps", &json!({"ids": [art.0], "name": "art"})).unwrap();
+    s.execute("object.setProps", &json!({"ids": [mask.0], "name": "mask"})).unwrap();
+    s.execute("select.set", &json!({"ids": [art.0, mask.0]})).unwrap();
+    let group = NodeId(s.execute("object.clippingMask.make", &json!({})).unwrap()["id"].as_u64().unwrap());
+    let kids = |s: &Session| s.active().unwrap().doc.node(group).unwrap().children().unwrap().iter().map(|n| n.id).collect::<Vec<_>>();
+    assert_eq!(kids(&s), [art, mask]);
     log(&mut s, "var p = app.activeDocument.pageItems; p.getByName('mask').move(p.getByName('art'), ElementPlacement.PLACEAFTER);");
-    assert_eq!(kids(&s), before);
-    assert_eq!(undo_steps(&s), steps);
-    // The clipping path put at the end of its own clip group stays where it is; put on top of the
-    // group's contents, it is refused.
+    assert_eq!(kids(&s), [mask, art]);
+    let steps = undo_steps(&s);
     log(&mut s, "var p = app.activeDocument.pageItems; p.getByName('mask').move(p.getByName('art').parent, ElementPlacement.PLACEATEND);");
-    assert_eq!(kids(&s), before);
-    assert_eq!(undo_steps(&s), steps);
-    for place in ["INSIDE", "PLACEATBEGINNING"] {
-        let e = failure(
-            &mut s,
-            &format!("var p = app.activeDocument.pageItems; p.getByName('mask').move(p.getByName('art').parent, ElementPlacement.{place});"),
-        );
-        assert!(e.contains("the clipping path stays at the bottom of its clip group"), "{place}: {e}");
-        assert_eq!(kids(&s), before, "{place}");
-    }
-    let c = rect(&mut s, 300.0, 10.0, 5.0, 5.0);
-    s.execute("object.setProps", &json!({"id": c.0, "name": "c"})).unwrap();
-    log(&mut s, "var p = app.activeDocument.pageItems; p.getByName('c').move(p.getByName('art').parent, ElementPlacement.PLACEATEND);");
-    assert_eq!(kids(&s), [before[0], c, before[1]]);
+    assert_eq!(undo_steps(&s), steps, "repeating the same position adds no undo step");
+    log(&mut s, "var p = app.activeDocument.pageItems; p.getByName('mask').move(p.getByName('art').parent, ElementPlacement.PLACEATBEGINNING);");
+    assert_eq!(kids(&s), [art, mask]);
+    assert_eq!(s.active().unwrap().doc.node(group).unwrap().clipping_path().map(|n| n.id), Some(mask));
 }
 
 #[test]
@@ -1157,32 +1138,23 @@ fn a_copy_goes_beside_its_source() {
     assert!(e.contains("into itself"), "{e}");
 }
 
-/// A clipping group's clipping path stays at the bottom of the group, so an object cannot go
-/// below it; above it is the bottom of the clipped art.
+/// Scripts can put an object, or a copy of one, directly behind the mask, which still clips.
 #[test]
-fn nothing_goes_below_a_clipping_path() {
-    let (mut s, a, b) = doc();
-    let c = rect(&mut s, 300.0, 10.0, 5.0, 5.0);
-    s.execute("object.setProps", &json!({"ids": [b.0], "name": "mask"})).unwrap();
-    s.execute("object.setProps", &json!({"ids": [c.0], "name": "loose"})).unwrap();
-    s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
-    let g = NodeId(s.execute("object.clippingMask.make", &json!({})).unwrap()["id"].as_u64().unwrap());
-    s.execute("select.none", &json!({})).unwrap();
-    let children = |s: &Session| -> Vec<NodeId> { s.active().unwrap().doc.node(g).unwrap().children().unwrap().iter().map(|n| n.id).collect() };
-    assert_eq!(children(&s)[0], b, "the clipping path is the group's first child");
-    let before = format!("{:?}", s.active().unwrap().doc.layers);
-    let steps = undo_steps(&s);
-    for source in [
-        "var p = app.activeDocument.pageItems; p.getByName('loose').move(p.getByName('mask'), ElementPlacement.PLACEAFTER);",
-        "var p = app.activeDocument.pageItems; p.getByName('loose').duplicate(p.getByName('mask'), ElementPlacement.PLACEAFTER);",
-    ] {
-        let e = failure(&mut s, source);
-        assert!(e.contains("an object cannot go below a clipping mask"), "{source}: {e}");
-    }
-    assert_eq!(format!("{:?}", s.active().unwrap().doc.layers), before, "a refused move changes nothing");
-    assert_eq!(undo_steps(&s), steps);
-    log(&mut s, "var p = app.activeDocument.pageItems; p.getByName('loose').move(p.getByName('mask'), ElementPlacement.PLACEBEFORE);");
-    assert_eq!(children(&s), [b, c, a]);
+fn scripted_move_and_duplicate_can_go_behind_a_mask() {
+    let (mut s, art, mask) = doc();
+    let loose = rect(&mut s, 300.0, 10.0, 5.0, 5.0);
+    s.execute("object.setProps", &json!({"ids": [mask.0], "name": "mask"})).unwrap();
+    s.execute("object.setProps", &json!({"ids": [loose.0], "name": "loose"})).unwrap();
+    s.execute("select.set", &json!({"ids": [art.0, mask.0]})).unwrap();
+    let group = NodeId(s.execute("object.clippingMask.make", &json!({})).unwrap()["id"].as_u64().unwrap());
+    log(&mut s, "var p = app.activeDocument.pageItems; p.getByName('loose').move(p.getByName('mask'), ElementPlacement.PLACEAFTER);");
+    log(&mut s, "var p = app.activeDocument.pageItems; p.getByName('loose').duplicate(p.getByName('mask'), ElementPlacement.PLACEAFTER);");
+    let node = s.active().unwrap().doc.node(group).unwrap();
+    let children = node.children().unwrap();
+    assert_eq!((children[0].id, children[1].id, children[3].id), (art, loose, mask));
+    assert_ne!(children[2].id, loose);
+    assert_eq!(children[2].path_data(), children[1].path_data());
+    assert_eq!(node.clipping_path().map(|n| n.id), Some(mask));
 }
 
 #[test]
@@ -1238,14 +1210,14 @@ fn a_path_inside_a_compound_path_is_not_reordered() {
 }
 
 /// [`doc`] with `a`, `b` and a rectangle `c` on top made into a clip group `g`, clipped by `c`. The
-/// page items are `g`, `b`, `a` and `c`, topmost first.
+/// page items are `g`, `c`, `b` and `a`, topmost first.
 fn clip_group() -> (Session, NodeId, NodeId, NodeId, NodeId) {
     let (mut s, a, b) = doc();
     let c = rect(&mut s, 0.0, 0.0, 200.0, 200.0);
     s.execute("select.set", &json!({"ids": [a.0, b.0, c.0]})).unwrap();
     let g = NodeId(s.execute("object.clippingMask.make", &json!({})).unwrap()["id"].as_u64().unwrap());
     s.execute("select.none", &json!({})).unwrap();
-    assert_eq!(children_of(&s, g), [c, a, b], "the clipping path is at the bottom");
+    assert_eq!(children_of(&s, g), [a, b, c], "the clipping path stays on top");
     (s, g, a, b, c)
 }
 
@@ -1255,36 +1227,17 @@ fn children_of(s: &Session, id: NodeId) -> Vec<NodeId> {
 }
 
 #[test]
-fn nothing_is_placed_below_a_clipping_path() {
-    let (mut s, g, a, b, c) = clip_group();
-    let d = rect(&mut s, 300.0, 10.0, 5.0, 5.0);
-    s.execute("select.none", &json!({})).unwrap();
-    let (before, steps) = (format!("{:?}", s.active().unwrap().doc.layers), undo_steps(&s));
-    // From outside the group, from above the clipping path inside it, a copy, and a copy of the
-    // clipping path below itself.
-    let out = log(
-        &mut s,
-        "var p = app.activeDocument.pageItems, mask = p[4], out = [];\
-         var tries = [function () { p[0].move(mask, ElementPlacement.PLACEAFTER); },\
-           function () { p[3].move(mask, ElementPlacement.PLACEAFTER); },\
-           function () { p[0].duplicate(mask, ElementPlacement.PLACEAFTER); },\
-           function () { mask.duplicate(mask, ElementPlacement.PLACEAFTER); }];\
-         for (var i = 0; i < tries.length; i++) { try { tries[i](); out.push('ran'); } catch (e) { out.push(e.message); } }\
-         vc.log(out);",
-    );
-    let messages = out[0].as_array().cloned().unwrap_or_default();
-    assert_eq!(messages.len(), 4, "{out:?}");
-    for m in &messages {
-        assert!(m.as_str().is_some_and(|m| m.contains("an object cannot go below a clipping mask")), "{out:?}");
-    }
-    assert_eq!(format!("{:?}", s.active().unwrap().doc.layers), before);
-    assert_eq!(undo_steps(&s), steps);
-    // Directly above the clipping path is allowed, and so is moving the clipping path beside itself.
-    log(&mut s, "var p = app.activeDocument.pageItems; p[0].move(p[4], ElementPlacement.PLACEBEFORE);");
-    assert_eq!(children_of(&s, g), [c, d, a, b]);
-    let steps = undo_steps(&s);
-    log(&mut s, "var p = app.activeDocument.pageItems; p[4].move(p[4], ElementPlacement.PLACEAFTER);");
-    assert_eq!((children_of(&s, g), undo_steps(&s)), (vec![c, d, a, b], steps));
+fn a_copy_of_the_mask_can_go_below_it_without_becoming_the_mask() {
+    let (mut s, g, a, b, mask) = clip_group();
+    s.execute("object.setProps", &json!({"ids": [mask.0], "name": "mask"})).unwrap();
+    log(&mut s, "var mask = app.activeDocument.pageItems.getByName('mask'); mask.duplicate(mask, ElementPlacement.PLACEAFTER);");
+    let children = children_of(&s, g);
+    assert_eq!((children[0], children[1], children[3]), (a, b, mask));
+    let d = &s.active().unwrap().doc;
+    let copy = d.node(children[2]).unwrap();
+    assert!(!copy.is_clipping_path());
+    assert_eq!(copy.path_data(), d.node(mask).unwrap().path_data());
+    assert_eq!(d.node(g).unwrap().clipping_path().map(|n| n.id), Some(mask));
 }
 
 #[test]
@@ -1300,22 +1253,58 @@ fn zorder_that_leaves_an_object_in_place_runs_no_command() {
         run(&mut s, "var p = app.activeDocument.pageItems; p[0].zOrder(ZOrderMethod.BRINGTOFRONT); p[0].zOrder(ZOrderMethod.BRINGFORWARD);").unwrap();
     assert_eq!((&r["slowestCommands"], undo_steps(&s)), (&json!([]), steps));
     assert_eq!(layer_order(&s)[..2], [a, b]);
-    // The lowest object above a clipping path, and the clipping path itself.
-    let (mut s, g, a, b, c) = clip_group();
+    // Art at the bottom and a mask at the top cannot move further in those directions.
+    let (mut s, g, a, b, mask) = clip_group();
+    s.execute("object.setProps", &json!({"ids": [a.0], "name": "back"})).unwrap();
+    s.execute("object.setProps", &json!({"ids": [mask.0], "name": "mask"})).unwrap();
     let steps = undo_steps(&s);
     let r = run(
         &mut s,
-        "var p = app.activeDocument.pageItems, ways = [ZOrderMethod.BRINGTOFRONT, ZOrderMethod.BRINGFORWARD,\
-           ZOrderMethod.SENDBACKWARD, ZOrderMethod.SENDTOBACK];\
-         p[2].zOrder(ZOrderMethod.SENDBACKWARD); p[2].zOrder(ZOrderMethod.SENDTOBACK);\
-         for (var k = 0; k < ways.length; k++) p[3].zOrder(ways[k]);",
+        "var p = app.activeDocument.pageItems; p.getByName('back').zOrder(ZOrderMethod.SENDTOBACK); p.getByName('mask').zOrder(ZOrderMethod.BRINGTOFRONT);",
     )
     .unwrap();
     assert_eq!((&r["slowestCommands"], undo_steps(&s)), (&json!([]), steps));
-    assert_eq!(children_of(&s, g), [c, a, b]);
+    assert_eq!(children_of(&s, g), [a, b, mask]);
     // A change still runs the command.
-    log(&mut s, "app.activeDocument.pageItems[1].zOrder(ZOrderMethod.SENDTOBACK);");
-    assert_eq!((children_of(&s, g), undo_steps(&s)), (vec![c, b, a], steps + 1));
+    log(&mut s, "app.activeDocument.pageItems.getByName('mask').zOrder(ZOrderMethod.SENDTOBACK);");
+    assert_eq!((children_of(&s, g), undo_steps(&s)), (vec![mask, a, b], steps + 1));
+    assert_eq!(s.active().unwrap().doc.node(g).unwrap().clipping_path().map(|n| n.id), Some(mask));
+}
+
+/// Moving the clipping path out of a group named as an image trace is refused, as the group would
+/// become a tracing; out of any other group it releases the clip.
+#[test]
+fn moving_a_mask_cannot_turn_its_group_into_a_tracing() {
+    for tracing_name in [false, true] {
+        let (mut s, art, mask) = doc();
+        s.execute("select.set", &json!({"ids": [art.0, mask.0]})).unwrap();
+        let group = NodeId(s.execute("object.clippingMask.make", &json!({})).unwrap()["id"].as_u64().unwrap());
+        s.edit("Image clip fixture", |d, _| {
+            d.node_mut(art).unwrap().kind = NodeKind::Image(Box::new(vectorcraft_doc::ImageObject {
+                key: "missing".into(),
+                width: 10,
+                height: 10,
+                xf: Affine::IDENTITY,
+                link: None,
+                placement: Default::default(),
+                pixels: None,
+            }));
+            d.node_mut(group).unwrap().name = Some(if tracing_name { vectorcraft_doc::TRACE_NAME } else { "Picture" }.into());
+            Ok(())
+        })
+        .unwrap();
+        let before = s.doc().unwrap().doc.clone();
+        let source = "var g=app.activeDocument.groupItems[0]; g.pathItems[0].move(app.activeDocument.layers[0]); vc.log(g.clipped);";
+        if tracing_name {
+            let error = failure(&mut s, source);
+            assert!(error.contains("can make a tracing"), "{error}");
+            assert_eq!(*s.doc().unwrap().doc, *before);
+        } else {
+            assert_eq!(log(&mut s, source), [json!(false)]);
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert!(s.doc().unwrap().doc.node(group).unwrap().clips());
+        }
+    }
 }
 
 #[test]
@@ -2180,6 +2169,138 @@ fn setting_selected_keeps_how_the_other_objects_are_selected() {
     assert_eq!(sel.anchors.get(&a).cloned(), anchors, "the direct-selected anchors stay");
 }
 
+/// How many times the run ran each selection command.
+fn select_calls(report: &Value) -> Vec<(String, u64)> {
+    let commands = report["slowestCommands"].as_array().unwrap();
+    commands
+        .iter()
+        .map(|c| (c["id"].as_str().unwrap().to_string(), c["calls"].as_u64().unwrap()))
+        .filter(|(id, _)| id.starts_with("select."))
+        .collect()
+}
+
+/// `[a, b, c]`: `a` and `b` in "Layer 1" and `c` in a layer above it. The selection is `b`, the key
+/// object, then `a` by one anchor or one `segment`, then `c` by its first anchor, and a guide.
+fn partly_selected(segment: bool) -> (Session, [NodeId; 3]) {
+    let (mut s, a, b) = doc();
+    s.execute("layer.new", &json!({})).unwrap();
+    let c = rect(&mut s, 200.0, 100.0, 50.0, 50.0);
+    s.execute("object.setProps", &json!({"ids": [a.0], "name": "a"})).unwrap();
+    s.execute("guide.add", &json!({"vertical": true, "pos": 300})).unwrap();
+    s.execute("select.set", &json!({"ids": [b.0]})).unwrap();
+    if segment {
+        s.execute("select.segments", &json!({"id": a.0, "segments": [[0, 1]], "mode": "add"})).unwrap();
+    } else {
+        s.execute("select.anchors", &json!({"id": a.0, "anchors": [[0, 1]], "mode": "add"})).unwrap();
+    }
+    s.execute("select.anchors", &json!({"id": c.0, "anchors": [[0, 0]], "mode": "add"})).unwrap();
+    s.execute("guide.select", &json!({"indexes": [0], "toggle": true})).unwrap();
+    s.execute("select.key", &json!({"id": b.0})).unwrap();
+    let sel = &s.active().unwrap().selection;
+    assert_eq!((sel.objects.as_slice(), sel.key, sel.guides.len()), ([b, a, c].as_slice(), Some(b), 1));
+    assert!(sel.anchors.contains_key(&a) && sel.anchors.contains_key(&c));
+    assert_eq!(sel.segments.contains_key(&a), segment);
+    (s, [a, b, c])
+}
+
+/// `selected = true` and `hasSelectedArtwork = true` select a path that has only an anchor or a
+/// segment selected whole, in its place in the selection, and `false` deselects it with its picks.
+/// The other partly selected path, the key object and the guide stay.
+#[test]
+fn selecting_a_partly_selected_path_selects_it_whole() {
+    let item = "app.activeDocument.pageItems.getByName('a').selected";
+    let layer = "app.activeDocument.layers.getByName('Layer 1').hasSelectedArtwork";
+    for segment in [false, true] {
+        for member in [item, layer] {
+            let setup = || partly_selected(segment);
+            let what = format!("segment: {segment}, {member}");
+            let (mut s, [a, b, c]) = setup();
+            let before = s.active().unwrap().selection.clone();
+            let (steps, start) = (undo_steps(&s), s.journal.len());
+            assert_eq!(log(&mut s, &format!("vc.log({member});")), [json!(true)], "{what}: a part reads as selected");
+            let r = run(&mut s, &format!("{member} = true;")).unwrap();
+            assert_eq!(select_calls(&r), [("select.add".to_string(), 1)], "{what}");
+            let whole = s.active().unwrap().selection.clone();
+            assert_eq!(whole.objects, [b, a, c], "{what}");
+            assert!(!whole.anchors.contains_key(&a) && whole.segments.is_empty(), "{what}: {whole:?}");
+            assert_eq!(whole.anchors.get(&c), before.anchors.get(&c), "{what}");
+            assert_eq!((whole.key, &whole.guides), (Some(b), &before.guides), "{what}");
+            let r = run(&mut s, &format!("{member} = true;")).unwrap();
+            assert!(select_calls(&r).is_empty(), "{what}: it is whole already: {r}");
+            assert_eq!(s.active().unwrap().selection, whole, "{what}");
+            assert_eq!(undo_steps(&s), steps, "{what}: selecting is no undo step");
+            // The recorded commands give the same selection.
+            let (mut replay, _) = setup();
+            for (id, params) in s.journal.since(start) {
+                replay.replay(id, params).unwrap();
+            }
+            assert_eq!(replay.active().unwrap().selection, whole, "{what}");
+            // Undoing a later edit brings the whole path back selected.
+            s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+            s.execute("select.none", &json!({})).unwrap();
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert_eq!(s.active().unwrap().selection, whole, "{what}");
+
+            let (mut s, _) = setup();
+            run(&mut s, &format!("{member} = false;")).unwrap();
+            let sel = &s.active().unwrap().selection;
+            // The layer holds `b` too.
+            assert_eq!(sel.objects, if member == item { vec![b, c] } else { vec![c] }, "{what}");
+            assert!(!sel.anchors.contains_key(&a) && sel.segments.is_empty(), "{what}: {sel:?}");
+            assert_eq!((sel.anchors.get(&c), &sel.guides), (before.anchors.get(&c), &before.guides), "{what}");
+            let r = run(&mut s, &format!("{member} = false;")).unwrap();
+            assert!(select_calls(&r).is_empty(), "{what}: {r}");
+        }
+    }
+}
+
+/// A group or compound path is selected whole with a path in it that has only an anchor selected.
+/// It reads as selected only when it is selected itself.
+#[test]
+fn selecting_a_group_selects_a_partly_selected_path_in_it_whole() {
+    for (make, item) in [("object.group", "groupItems[0]"), ("object.compoundPath.make", "compoundPathItems[0]")] {
+        let selected = format!("app.activeDocument.{item}.selected");
+        for member in [selected.as_str(), "app.activeDocument.layers[0].hasSelectedArtwork"] {
+            for held in [false, true] {
+                let what = format!("{member}, held: {held}");
+                let (mut s, a, b) = doc();
+                s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+                s.execute(make, &json!({})).unwrap();
+                let holder = &s.active().unwrap().doc.layers[0].children().unwrap()[0];
+                let (holder, path) = (holder.id, holder.children().unwrap()[0].id);
+                s.execute("select.set", &json!({"ids": if held { vec![holder.0] } else { vec![] }})).unwrap();
+                s.execute("select.anchors", &json!({"id": path.0, "anchors": [[0, 1]], "mode": "add"})).unwrap();
+                let sel = &s.active().unwrap().selection;
+                assert_eq!((sel.contains(holder), sel.anchors.len()), (held, 1), "{what}");
+                assert_eq!(log(&mut s, &format!("vc.log({selected});")), [json!(held)], "{what}");
+                let r = run(&mut s, &format!("{member} = true;")).unwrap();
+                assert_eq!(select_calls(&r), [("select.add".to_string(), 1)], "{what}");
+                let sel = &s.active().unwrap().selection;
+                assert_eq!(sel.objects, if held { [holder, path] } else { [path, holder] }, "{what}");
+                assert!(sel.anchors.is_empty(), "{what}: {sel:?}");
+                let r = run(&mut s, &format!("{member} = true;")).unwrap();
+                assert!(select_calls(&r).is_empty(), "{what}: {r}");
+            }
+        }
+    }
+}
+
+/// `selected = true` on a dynamic symbol instance selects the instance itself when only an object
+/// of its symbol's art is chosen in it.
+#[test]
+fn selecting_a_symbol_instance_ends_the_choice_of_an_object_in_it() {
+    for assign in ["app.activeDocument.pageItems[0].selected = true;", "app.activeDocument.layers[0].hasSelectedArtwork = true;"] {
+        let (mut s, a, b) = doc();
+        let made = s.execute("symbol.new", &json!({"name": "Pair", "ids": [a.0, b.0], "type": "dynamic"})).unwrap();
+        let id = NodeId(made["id"].as_u64().unwrap());
+        s.execute("symbol.instance.selectPart", &json!({"id": id.0, "path": [1]})).unwrap();
+        assert!(s.active().unwrap().selection.symbol_part.is_some());
+        run(&mut s, assign).unwrap();
+        let sel = &s.active().unwrap().selection;
+        assert_eq!((sel.objects.as_slice(), &sel.symbol_part), ([id].as_slice(), &None), "{assign}");
+    }
+}
+
 #[test]
 fn add_document_takes_only_a_document_preset() {
     let mut s = Session::new();
@@ -2683,7 +2804,8 @@ fn removing_all_the_paths_of_a_clipping_compound_path_is_refused() {
     s.execute("object.group", &json!({})).unwrap();
     run(&mut s, "var g = app.activeDocument.groupItems[0]; g.compoundPathItems[0].zOrder(ZOrderMethod.BRINGTOFRONT); g.clipped = true;").unwrap();
     let d = &s.active().unwrap().doc;
-    assert_eq!(d.parent_of(compound).and_then(|g| d.node(g)).and_then(|g| g.children()).map(|k| k[0].id), Some(compound));
+    let group = d.parent_of(compound).and_then(|g| d.node(g)).unwrap();
+    assert_eq!(group.children().unwrap().last().map(|k| k.id), Some(compound));
     let before = s.active().unwrap().doc.clone();
     let steps = undo_steps(&s);
     let e = failure(&mut s, "app.activeDocument.compoundPathItems[0].pathItems.removeAll();");
@@ -3402,7 +3524,8 @@ fn group_items_list_every_depth_and_clipped_toggles_the_mask() {
     let st = s.active().unwrap();
     let g = st.doc.node(gid).unwrap();
     assert!(g.clips());
-    assert_eq!(g.children().unwrap()[0].id, b);
+    assert_eq!(children_of(&s, gid), [a, b]);
+    assert_eq!(g.clipping_path().map(|node| node.id), Some(b));
     assert_eq!(undo_steps(&s), steps + 1);
     assert!(failure(&mut s, "app.activeDocument.groupItems[0].clipped = 'yes';").contains("true or false"));
     assert!(failure(&mut s, "app.activeDocument.groupItems.getByName('none');").contains("Not found"));
@@ -3830,27 +3953,20 @@ fn node_move_refuses_a_guide_and_a_locked_or_hidden_compound_path() {
     assert_eq!(format!("{:?}", s.active().unwrap().doc.layers), before);
 }
 
-/// `node.move` refuses a clip group's clipping path for a compound path and leaves the group
-/// clipped as it was; the art the group clips still goes in.
+/// Moving a mask into an existing compound releases the original clip.
 #[test]
-fn node_move_refuses_a_clipping_path_for_a_compound_path() {
-    let (mut s, a, b) = doc();
-    s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
-    let g = NodeId(s.execute("object.clippingMask.make", &json!({})).unwrap()["id"].as_u64().unwrap());
+fn node_move_into_a_compound_releases_the_original_clip() {
+    let (mut s, art, mask) = doc();
+    s.execute("select.set", &json!({"ids": [art.0, mask.0]})).unwrap();
+    let group = NodeId(s.execute("object.clippingMask.make", &json!({})).unwrap()["id"].as_u64().unwrap());
     s.execute("select.none", &json!({})).unwrap();
-    let cid = NodeId(s.execute("object.newGroup", &json!({"compound": true})).unwrap()["id"].as_u64().unwrap());
+    let compound = NodeId(s.execute("object.newGroup", &json!({"compound": true})).unwrap()["id"].as_u64().unwrap());
+    s.execute("node.move", &json!({"id": mask.0, "parent": compound.0, "index": 0})).unwrap();
     let d = &s.active().unwrap().doc;
-    assert_eq!(d.position(b).map(|(p, i, _)| (p, i)), Some((Some(g), 0)));
-    let (before, steps) = (format!("{:?}", d.layers), undo_steps(&s));
-    let err = s.execute("node.move", &json!({"id": b.0, "parent": cid.0, "index": 0})).unwrap_err().to_string();
-    assert!(err.contains("clipping path"), "{err}");
-    assert_eq!(format!("{:?}", s.active().unwrap().doc.layers), before);
-    assert_eq!(undo_steps(&s), steps);
-    s.execute("node.move", &json!({"id": a.0, "parent": cid.0, "index": 0})).unwrap();
-    let d = &s.active().unwrap().doc;
-    assert_eq!(d.parent_of(a), Some(cid));
-    assert!(d.node(g).unwrap().clips());
-    assert_eq!(d.position(b).map(|(p, i, _)| (p, i)), Some((Some(g), 0)));
+    assert_eq!(d.parent_of(mask), Some(compound));
+    assert!(!d.node(mask).unwrap().is_clipping_path());
+    assert_eq!(d.parent_of(art), Some(group));
+    assert!(!d.node(group).unwrap().clips());
 }
 
 /// `duplicate(compoundPath)` puts the copy into the compound path; an empty one takes its paint.
@@ -4205,7 +4321,8 @@ fn document_path_items_remove_all_refuses_a_clipping_path() {
     s.execute("object.arrange.bringToFront", &json!({})).unwrap();
     run(&mut s, "app.activeDocument.groupItems[0].clipped = true;").unwrap();
     let d = &s.active().unwrap().doc;
-    assert_eq!(d.parent_of(a).and_then(|g| d.node(g)).and_then(|g| g.children()).map(|k| k[0].id), Some(a));
+    let group = d.parent_of(a).and_then(|g| d.node(g)).unwrap();
+    assert_eq!(group.children().unwrap().last().map(|k| k.id), Some(a));
     let before = s.active().unwrap().doc.clone();
     let steps = undo_steps(&s);
     // The script catches the error and counts the paths before the run ends, so the run's own
@@ -4235,7 +4352,8 @@ fn document_path_items_remove_all_refuses_to_empty_a_clipping_compound_path() {
     s.execute("object.arrange.bringToFront", &json!({})).unwrap();
     run(&mut s, "app.activeDocument.groupItems[0].clipped = true;").unwrap();
     let d = &s.active().unwrap().doc;
-    assert_eq!(d.parent_of(compound).and_then(|g| d.node(g)).and_then(|g| g.children()).map(|k| k[0].id), Some(compound));
+    let group = d.parent_of(compound).and_then(|g| d.node(g)).unwrap();
+    assert_eq!(group.children().unwrap().last().map(|k| k.id), Some(compound));
     let before = s.active().unwrap().doc.clone();
     let steps = undo_steps(&s);
     let out = log(&mut s, CAUGHT_PATHS_REMOVE_ALL);
@@ -4684,7 +4802,7 @@ fn document_path_items_remove_all_keeps_empty_groups_but_removes_empty_compounds
         s.execute("layer.clippingMask.toggle", &json!({"id": layer.0})).unwrap();
         let d = &s.active().unwrap().doc;
         assert!(d.node(layer).unwrap().clips());
-        assert_eq!(d.node(layer).and_then(|n| n.children()).map(|k| k[0].id), Some(a));
+        assert_eq!(d.node(layer).and_then(|n| n.children()).and_then(|k| k.last()).map(|k| k.id), Some(a));
         let before = d.clone();
         let steps = undo_steps(&s);
         let out = log(&mut s, CAUGHT_PATHS_REMOVE_ALL);
@@ -5140,7 +5258,7 @@ fn remove_all_on_a_clip_group_releases_its_mask() {
 }
 
 /// `remove()` on a clip group's clipping path while other art stays in the group releases the
-/// mask, so the art above it is not made the clipping path, and so does emptying a clipping layer
+/// mask, so no other member is made the clipping path, and so does emptying a clipping layer
 /// with the document's `pageItems.removeAll()`.
 #[test]
 fn deleting_a_clipping_path_releases_its_mask() {
@@ -5153,7 +5271,8 @@ fn deleting_a_clipping_path_releases_its_mask() {
     let g = NodeId(s.execute("object.clippingMask.make", &json!({})).unwrap()["id"].as_u64().unwrap());
     s.execute("select.none", &json!({})).unwrap();
     let kids = |s: &Session| s.active().unwrap().doc.node(g).unwrap().children().unwrap().iter().map(|n| n.id).collect::<Vec<_>>();
-    let mask = kids(&s)[0];
+    let mask = s.active().unwrap().doc.node(g).unwrap().clipping_path().unwrap().id;
+    assert_eq!(kids(&s).len(), 3);
     assert!(matches!(s.active().unwrap().doc.node(mask).unwrap().kind, NodeKind::Compound { .. }));
     s.execute("object.setProps", &json!({"id": mask.0, "name": "mask"})).unwrap();
     let clips = |s: &Session| s.active().unwrap().doc.node(g).unwrap().clips();
@@ -5408,6 +5527,20 @@ fn has_selected_artwork_checks_the_limit_only_for_art_it_adds() {
     assert!(e.contains("at most 10000"), "{e}");
 }
 
+/// Selecting a partly selected path whole adds no object, so a selection at the limit takes it.
+#[test]
+fn has_selected_artwork_completes_a_partly_selected_path_at_the_limit() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    let a = rect(&mut s, 10.0, 20.0, 30.0, 40.0);
+    s.execute("select.anchors", &json!({"id": a.0, "anchors": [[0, 1]]})).unwrap();
+    let n = crate::script::dom::MAX_LISTED;
+    s.active_mut().unwrap().selection.objects = vec![a; n];
+    run(&mut s, "app.activeDocument.layers[0].hasSelectedArtwork = true;").unwrap_or_else(|e| panic!("{e}"));
+    let sel = &s.active().unwrap().selection;
+    assert_eq!((sel.objects.len(), sel.anchors.len()), (n, 0));
+}
+
 #[test]
 fn has_selected_artwork_on_an_empty_layer_passes_a_full_selection() {
     let (mut s, a, _) = doc();
@@ -5482,10 +5615,10 @@ fn every_page_item_has_its_layer_and_members_check_this() {
 
 /// A script that names each visible selected object after its place in `app.selection`, testing
 /// the members it uses with `hasOwnProperty` and `propertyIsEnumerable` first. The members of
-/// `later`, which a path, a group and type do not have available yet, are read only when
-/// `hasOwnProperty` reports them, so they are never read.
+/// `later`, which a path and a group do not have available yet, are read only when `hasOwnProperty`
+/// reports them, so they are never read.
 const NAME_PICKED: &str = "\
-    var picked = app.selection, k = picked.length, named = 0, later = ['resolution', 'meshItems', 'textPath'];\
+    var picked = app.selection, k = picked.length, named = 0, later = ['resolution', 'meshItems'];\
     if (!k) alert('Select something first.');\
     while (k--) {\
         var obj = picked[k];\

@@ -14,11 +14,16 @@ use crate::VectorcraftApp;
 pub(crate) mod held_tool;
 mod labels;
 mod presentation;
+pub(crate) mod switches;
 
 pub(crate) use held_tool::{HeldTool, note_tool_use};
 pub(crate) use labels::{leave_to_labels, run_left_by_labels};
 pub(crate) use presentation::{RotationEscape, presentation_step};
 use presentation::{escape_resets_rotation, rotation_escape, take_rotation_escape};
+pub(crate) use switches::end as end_held_switches;
+
+/// The commands that the repeats of a held key do not run again.
+const ONCE_PER_PRESS: [&str; 3] = [crate::panels::actions::PLAY_ACTION, switches::TOGGLE, crate::scripts_menu::COMMAND];
 
 /// Runs one command the key stage fired. A tool key chooses its tool (and starts or ends a hold), `Select All`
 /// with the Artboard tool selects artboards, Paste, Select All, Copy and Cut act on an open value box, and every other
@@ -38,10 +43,14 @@ pub(crate) fn run_fired(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &F
     if app.window_stopped() && fired.phase != FirePhase::Release && !crate::menus::model::gate_lets(app, &fired.command) {
         return;
     }
+    // A key that inverts a setting while it is held acts at once, during a drag too ([`switches::run_held`]).
     // Paste while a drawing tool's on-canvas value box has the keys types in its value instead of pasting objects
     // ([`crate::canvas::value_box::paste_command`]); Select All, Copy and Cut act on its value instead of on the
     // document ([`crate::canvas::value_box::edit_command`]).
-    if crate::canvas::value_box::paste_command(app, ctx, fired) || crate::canvas::value_box::edit_command(app, ctx, fired) {
+    if switches::run_held(app, ctx, fired)
+        || crate::canvas::value_box::paste_command(app, ctx, fired)
+        || crate::canvas::value_box::edit_command(app, ctx, fired)
+    {
         return;
     }
     // A menu's Select All (the macOS menu bar's, or the window's menu that gave the keys back) selects the text of the
@@ -171,8 +180,8 @@ pub(crate) fn run_fired(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &F
     if fired.phase == FirePhase::Release {
         return;
     }
-    // A held action key plays its action once, as production's action keys ignored repeats.
-    if fired.phase == FirePhase::Repeat && command.id == crate::panels::actions::PLAY_ACTION {
+    // A held action, preference or script key plays the action, toggles the preference or runs the script once.
+    if fired.phase == FirePhase::Repeat && ONCE_PER_PRESS.contains(&command.id.as_str()) {
         return;
     }
     // A panel's pick shows the panel, where `window.panel` would put a showing one away.
@@ -233,6 +242,7 @@ pub(crate) fn run_fired(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &F
     } else {
         None
     };
+    let status_sets = app.ui.status_sets;
     match menu_target(command).or_else(|| clicked_row(app, fired.source, command)) {
         Some((id, params)) => crate::menus::invoke(app, &id, params),
         None => crate::menus::invoke(app, &command.id, shortcut_params(command)),
@@ -243,6 +253,7 @@ pub(crate) fn run_fired(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &F
     }
     if picked {
         crate::palette::record_pick(app, command);
+        crate::palette::say_state(app, ctx, command, status_sets);
     }
 }
 
@@ -334,8 +345,10 @@ pub(crate) fn engine_id(id: &str) -> Option<&'static str> {
     }
 }
 
-/// Once per pass: the returns of held tools that a gesture or a dialog deferred.
+/// Once per pass: the returns of held tools that a gesture or a dialog deferred, and those of the settings that held
+/// keys invert.
 pub(crate) fn follow_holds(app: &mut VectorcraftApp, ctx: &egui::Context) {
+    switches::follow(app, ctx);
     held_tool::follow(app, ctx);
 }
 
@@ -491,8 +504,10 @@ fn something_to_deselect(selection: &vectorcraft_doc::Selection) -> bool {
 }
 
 /// An arrow nudge of the window or of a tool that left it. `direction` points the way of the arrow. In
-/// Presentation Mode Left and Right step the artboard and nothing moves; with only type selected, Alt steps the
-/// type's spacing; otherwise the selection moves (Shift ×10, Ctrl/Cmd ÷10, Alt copies, `patterns_only` moves pattern fills only).
+/// Presentation Mode Left and Right step the artboard and nothing moves; with only type selected, Alt without
+/// `patterns_only` steps the type's spacing; otherwise the selection moves (Shift ×10, Ctrl/Cmd ÷10, Alt copies,
+/// `patterns_only` moves pattern fills only and copies nothing).
+/// Mixed nudges with picked mesh points use the keyboard increment unless path anchors are selected.
 pub(crate) fn nudge(app: &mut VectorcraftApp, direction: egui::Vec2, mods: Mods, patterns_only: bool) {
     if app.ui.screen_mode == 3 {
         if direction.x != 0.0 {
@@ -501,6 +516,7 @@ pub(crate) fn nudge(app: &mut VectorcraftApp, direction: egui::Vec2, mods: Mods,
         return;
     }
     if mods.alt
+        && !patterns_only
         && let Some(vertical) = selected_type_is_vertical(app)
     {
         let key = match (direction.x, direction.y) {
@@ -516,30 +532,38 @@ pub(crate) fn nudge(app: &mut VectorcraftApp, direction: egui::Vec2, mods: Mods,
         return;
     }
     if app.session.active().is_some_and(|d| d.selection.has_objects_or_guides()) {
-        let mut params = json!({"dx": f64::from(direction.x), "dy": f64::from(direction.y), "big": mods.shift, "fine": mods.cmd, "copy": mods.alt});
+        let copy = mods.alt && !patterns_only;
+        let mut params = json!({"dx": f64::from(direction.x), "dy": f64::from(direction.y), "big": mods.shift, "fine": mods.cmd, "copy": copy});
+        let anchors = app.session.active().is_some_and(|d| !d.selection.anchors.is_empty());
+        let view = app.view_info();
+        // Alt copies whole objects when there are no selected anchors.
+        let points = if !patterns_only && (!mods.alt || anchors) { app.session.tool_nudged_mesh_points(view) } else { vec![] };
         if patterns_only {
             params["objects"] = json!(false);
             params["patterns"] = json!(true);
         } else if mods.is_none()
+            && (anchors || points.is_empty())
             && let Some(delta) = keyboard_grid_delta(app, direction)
         {
             params["gridDelta"] = json!([delta.x, delta.y]);
         }
         // With the Shared Points tool, what a drag of the points would take along moves with them.
-        let view = app.view_info();
-        if !patterns_only && app.session.active().is_some_and(|d| !d.selection.anchors.is_empty()) {
+        if !patterns_only && anchors {
             let with = app.session.tool_nudged_along(view);
             if !with.is_empty() {
                 params["with"] = json!(with);
             }
+        }
+        if !points.is_empty() {
+            params["meshPoints"] = json!(points);
         }
         let params = crate::panels::transform::on_canvas(app, params);
         let _ = app.run("object.nudge", params);
     }
 }
 
-/// The directional displacement from the selected anchors or the Transform panel's reference
-/// point. Special nudge modes keep their existing keyboard increment and coordinate behavior.
+/// The displacement to the next gridline from the center of the selected anchors or the Transform
+/// panel's reference point on the whole selection box.
 fn keyboard_grid_delta(app: &mut VectorcraftApp, direction: egui::Vec2) -> Option<craft_geom::Vec2> {
     let prefs = &app.session.prefs;
     if !prefs.snap_keyboard_nudges_to_grid || !prefs.allow_snapping || !app.ui.view.snap_to_grid || prefs.constrain_angle != 0.0 {

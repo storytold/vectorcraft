@@ -105,6 +105,11 @@ pub struct EnvelopeOptions {
     /// have none. Leaving Edit Contents measures them again when the strokes reach differently.
     #[serde(skip_serializing_if = "crate::skip::is_default")]
     pub bounds_margin: [f32; 4],
+    /// With Distort Appearance, the strokes of paths paint along the distorted paths at their own
+    /// weight, as type's do, and geometry effects still bend. The `.ai` reader sets it for an
+    /// envelope whose file draws its strokes so. New envelopes have it off.
+    #[serde(skip_serializing_if = "crate::skip::is_default")]
+    pub keep_stroke_weight: bool,
 }
 
 impl Default for EnvelopeOptions {
@@ -116,6 +121,7 @@ impl Default for EnvelopeOptions {
             distort_linear_gradients: false,
             distort_pattern_fills: false,
             bounds_margin: [0.0; 4],
+            keep_stroke_weight: false,
         }
     }
 }
@@ -129,6 +135,7 @@ impl EnvelopeOptions {
         distort_linear_gradients: false,
         distort_pattern_fills: false,
         bounds_margin: [0.0; 4],
+        keep_stroke_weight: false,
     };
     /// Do gradients bend with the art?
     pub fn gradients(&self) -> bool {
@@ -380,8 +387,8 @@ fn type_ink(n: &Arc<Node>, t: &crate::TextObject, m: Affine, projection: Option<
 fn find_type(n: &Node, typed: &mut std::collections::HashSet<usize>) -> bool {
     let holds = match &n.kind {
         NodeKind::Text(_) => true,
-        NodeKind::Layer { children, clip, .. } | NodeKind::Group { children, clip } => {
-            let by_shapes = children.first().filter(|c| *clip && !c.clips_by_overlap() && !c.extras().clip_pieces);
+        NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } => {
+            let by_shapes = n.clipping_path().filter(|c| !c.clips_by_overlap() && !c.extras().clip_pieces);
             let in_part = by_shapes.is_some_and(|c| c.holds_clip_in_part());
             children.iter().fold(in_part, |holds, c| find_type(c, typed) | holds)
         }
@@ -1018,7 +1025,8 @@ pub fn envelope_expand(content: &[Arc<Node>], kind: &EnvelopeKind, fidelity: f64
 }
 
 /// An envelope's content pushed through its map: Fidelity sets how finely curves are cut (and
-/// into how many pieces images are), the options what bends with the art.
+/// into how many pieces images are), the options what bends with the art. Type bends without a frame
+/// that only its Crop Marks draw.
 pub(super) fn expand_envelope(
     content: &[Arc<Node>],
     kind: &EnvelopeKind,
@@ -1027,6 +1035,7 @@ pub(super) fn expand_envelope(
     frame: Affine,
     hooks: Hooks,
 ) -> Vec<Node> {
+    let _frames = crate::marks::MarkedFramesLeftOut::enter();
     // Keep the source bounds and each group's geometry intact. Only skip hidden direct content.
     let members = content.iter().filter(|c| hooks.reserve.is_none() || c.visible);
     let Some(map) = EnvelopeMap::new(content, kind, frame, options) else {
@@ -1060,6 +1069,7 @@ pub(super) fn expand_envelope(
         mask_plane: None,
         member_mask_plane: None,
         baked: false,
+        stands_for_instance: false,
     };
     members.map(|c| map_node(c, &Warper { hidden: hooks.skips(c), ..w })).collect::<Option<Vec<_>>>().unwrap_or_default()
 }

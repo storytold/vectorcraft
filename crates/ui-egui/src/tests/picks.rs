@@ -17,6 +17,7 @@ use egui::{Pos2, Rect, vec2};
 use serde_json::{Value, json};
 use vectorcraft_engine::file_access;
 
+use crate::dialogs::confirm::REPLACE_FILES;
 use crate::{VectorcraftApp, file_asks};
 
 /// File › Open and Install Plug-in ask for no second picker while a file dialog is still open, and
@@ -201,6 +202,35 @@ fn a_command_asks_for_a_file_and_goes_on_with_the_answer() {
     }
 }
 
+/// A command run in the app, and a saved step that plays there, ask for no file when the one given is of the wrong type.
+#[test]
+fn a_file_of_the_wrong_type_asks_for_no_file() {
+    let mut app = app();
+    let picker = scripted(&mut app);
+    app.run("file.new", json!({"width": 100, "height": 80})).unwrap();
+    for command in ["file.open", "file.place"] {
+        for run in [VectorcraftApp::run, VectorcraftApp::replay] {
+            let error = run(&mut app, command, json!({"path": ["a.svg"]})).unwrap_err();
+            assert!(error.contains("`path` must be a string"), "{command}: {error}");
+            assert!(picker.requests().is_empty(), "{command}");
+        }
+    }
+}
+
+/// Place's own handler refuses a `paths` that is not a list, and reads the list beside a null `path`.
+#[test]
+fn direct_place_refuses_paths_that_are_not_a_list() {
+    let mut app = app();
+    let picker = scripted(&mut app);
+    app.run("file.new", json!({"width": 100, "height": 80})).unwrap();
+    let empty = crate::place::run(&mut app, &json!({"path": null, "paths": []})).unwrap_err();
+    assert_eq!(empty, "paths: give at least one file");
+    let error = crate::place::run(&mut app, &json!({"paths": "a.svg"})).unwrap_err();
+    assert_eq!(error, "`paths` must be a list");
+    assert!(picker.requests().is_empty());
+    assert!(open_dialogs(&app).is_empty());
+}
+
 /// Save as PDF with View PDF after Saving, asked for by automation without a path: the save panel
 /// it opened answers as automation's, so the PDF is written but not opened in the viewer, even
 /// when a person picked the file. The person's own Save as PDF opens it.
@@ -277,6 +307,30 @@ fn a_replace_files_question_runs_its_command_under_the_access_it_was_asked_with(
     answer_replace(&mut app, true);
     assert!(app.ui.status.contains("outside the read root"), "the file outside the folder is refused: {}", app.ui.status);
     assert_eq!(app.session.documents().len(), 1, "nothing else opened");
+}
+
+/// A question about replacing files goes with its window's graphics context, and another document's question opens in the
+/// new one: the answer reaches only the save that asked it, and nothing waits for the lost question.
+#[test]
+fn a_replace_files_answer_reaches_only_the_save_that_asked() {
+    for proceed in [true, false] {
+        let mut app = app();
+        let answers = Rc::new(RefCell::new(Vec::new()));
+        for name in ["lost", "open"] {
+            // A window with a new graphics context has a new dialog host.
+            app.ui_ctx = Some(crate::testing::ui_context());
+            app.run("file.new", json!({"width": 100, "height": 80})).unwrap();
+            let doc = app.session.active().unwrap().uid;
+            let there = [format!("/art/{name}.svg")];
+            crate::dialogs::confirm::ask_replace_files_noting(&mut app, doc, &there, &[], "", Box::new(|_| Ok(json!({}))));
+            let answers = answers.clone();
+            crate::io::save::follow(&mut app, doc, &json!({"pending": REPLACE_FILES}), move |_, _| answers.borrow_mut().push(name)).unwrap();
+        }
+        answer_replace(&mut app, proceed);
+        assert_eq!(*answers.borrow(), if proceed { vec!["open"] } else { vec![] }, "proceed {proceed}");
+        // Cancel names its own question too: neither save waits any more, before another frame.
+        assert!(!crate::io::save::followed(&app), "proceed {proceed}: nothing waits for a save");
+    }
 }
 
 /// A confirmation automation asked while confined to a folder: OK runs its command as automation's,

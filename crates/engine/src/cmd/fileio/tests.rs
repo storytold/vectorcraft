@@ -36,6 +36,36 @@ fn planar_tiffs_with_more_strips_than_can_be_counted_are_too_large() {
     assert_eq!(vectorcraft_doc::cmyk::oversized_tiff(&file), Some((3, 1 << 31 | 1)));
 }
 
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn a_large_tiff_reports_omitted_photoshop_layers_from_disk_and_bytes() {
+    use tiff::encoder::{TiffEncoder, colortype::RGB8};
+    use tiff::tags::Tag;
+    use vectorcraft_doc::source::{OpenFile, Source, with_free};
+
+    let mut file = Cursor::new(Vec::new());
+    let mut encoder = TiffEncoder::new(&mut file).unwrap();
+    let mut image = encoder.new_image::<RGB8>(64, 64).unwrap();
+    image.rows_per_strip(8).unwrap();
+    image.encoder().write_tag(Tag::Unknown(37724), vec![51u8; (16 << 20) + 1].as_slice()).unwrap();
+    image.write_data(&[90; 64 * 64 * 3]).unwrap();
+    let bytes = file.into_inner();
+    let dir = vectorcraft_testkit::TempDir::new("tiff-layer-warning");
+    let path = dir.join("layers.tiff");
+    std::fs::write(&path, &bytes).unwrap();
+    let file = OpenFile::open(&path).unwrap();
+
+    with_free(Some(1 << 40), None, || {
+        vectorcraft_doc::with_max_raster_alloc(8_000, || {
+            for source in [Source::File(&file), Source::Borrowed(&bytes)] {
+                let opened = load::load_source("layers.tiff", source).unwrap();
+                assert!(opened.warnings.iter().any(|note| note == "this TIFF image is too large to read transparency from its layers"));
+            }
+        });
+    });
+    assert!(!file.is_held_whole());
+}
+
 /// `vectorcraft-import` has its own list of the image formats it reads, since [`FORMATS`] is above it.
 #[test]
 fn the_image_reader_reads_the_formats_listed_as_readable_images() {
@@ -61,9 +91,9 @@ fn open_exts_cover_every_readable_format() {
     assert_eq!(filters[0], ("All readable files", &[open_exts(), TEXT_DOCUMENT_EXTS].concat()[..]));
     assert_eq!(
         filters.len(),
-        16 + FORMATS.iter().filter(|f| formats::reads(f)).count(),
+        17 + FORMATS.iter().filter(|f| formats::reads(f)).count(),
         "and text, RTF and Word, swatch and graphic style libraries, libraries, flattener, PDF, print, perspective grid and export \
-         presets, composite fonts, shortcut sets, scripts, plug-ins"
+         presets, composite fonts, Mojikumi sets, shortcut sets, scripts, plug-ins"
     );
     let at = |label: &str| filters.iter().position(|f| f.0 == label).unwrap_or_else(|| panic!("File › Open has no {label} filter"));
     let styles: &[&str] = &[vectorcraft_doc::style_libs::STYLES_EXT];
@@ -273,7 +303,7 @@ fn pictures_and_bounds_leave_template_sublayers_out_of_a_layers_appearance() {
         assert_eq!(web(&template.0), web(&empty.0), "{look}: Save for Web");
         let preview = |doc: &vectorcraft_doc::Document| vectorcraft_render::encode::first_artboard(doc, 100).unwrap().pixels;
         assert_eq!(preview(&template.0), preview(&empty.0), "{look}: embedded preview");
-        let holds = |doc: &vectorcraft_doc::Document| with_png_export_warnings(doc, 0, |d| d.node(template.2).is_some()).0;
+        let holds = |doc: &vectorcraft_doc::Document| with_png_export_warnings(doc, Default::default(), 0, None, |d| d.node(template.2).is_some()).0;
         assert!(!holds(&template.0) && holds(&art.0), "{look}: a picture drawn as a PNG export");
         let bounds = |doc: &vectorcraft_doc::Document| super::encode::export_art_bounds(doc, "png");
         assert_eq!(bounds(&template.0), bounds(&empty.0), "{look}: bounds of the art");
@@ -555,7 +585,7 @@ fn clips(doc: &vectorcraft_doc::Document, id: vectorcraft_doc::NodeId) -> Vec<cr
         .filter_map(|id| doc.node(*id))
         .filter(|n| n.clips())
         .map(|n| {
-            let (outline, _) = vectorcraft_render::effects::clip_outline(&n.children().unwrap()[0]).unwrap();
+            let (outline, _) = vectorcraft_render::effects::clip_outline(n.clipping_path().unwrap()).unwrap();
             outline.bounding_box()
         })
         .collect()
@@ -650,7 +680,7 @@ fn a_legacy_file_paints_a_released_clip_once_around_template_sublayers() {
     doc.walk(|n| {
         order.push(n.id);
         if n.clips() {
-            assert!(!vectorcraft_render::effects::clip_paints(&n.children().unwrap()[0]));
+            assert!(!vectorcraft_render::effects::clip_paints(n.clipping_path().unwrap()));
         }
         if n.appearance.fill().is_some_and(|f| f.paint == fill) {
             assert!(!n.is_clipping_path());
@@ -1506,7 +1536,7 @@ fn template_type_in_a_missing_font_gives_no_substitution_warning() {
                 let (_, warnings) = super::encode::encode_with_warnings(&doc, format, &params).unwrap();
                 assert_eq!(named(&warnings), warned, "{format}, {sublayer:?}, look {look}: {warnings:?}");
             }
-            let (_, warnings) = crate::cmd::rasterfx::with_png_export_warnings(&doc, 0, |_| ());
+            let (_, warnings) = crate::cmd::rasterfx::with_png_export_warnings(&doc, Default::default(), 0, None, |_| ());
             assert_eq!(named(&warnings), warned, "a picture, {sublayer:?}, look {look}: {warnings:?}");
         }
     }

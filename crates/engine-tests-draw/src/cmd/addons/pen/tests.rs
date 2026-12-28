@@ -201,6 +201,25 @@ fn toggle_point_and_reshape() {
     );
 }
 
+/// Smoothing a point, curving a segment, or reshaping it can bend an unselected path past the canvas.
+/// Each edit is refused.
+#[test]
+fn edits_of_an_unselected_path_keep_the_path_within_the_canvas() {
+    let mut s = session();
+    let id = line(&mut s, &[(3_999_800.0, 0.0), (3_999_999.0, 50.0), (3_999_999.0, 300.0)]);
+    s.execute("select.none", &json!({})).unwrap();
+    let (before, n) = (path(&s, id), steps(&s));
+    for (command, params) in [
+        ("addon.pen.togglePoint", json!({"id": id.0, "anchor": 1})),
+        ("addon.pen.segment", json!({"id": id.0, "segment": 1, "curved": true})),
+        ("addon.pen.reshape", json!({"id": id.0, "segment": 1, "t": 0.5, "dx": 100, "dy": 0})),
+    ] {
+        let error = s.execute(command, &params).unwrap_err().to_string();
+        assert!(error.contains("coordinates out of range"), "{command}: {error}");
+        assert_eq!((path(&s, id), steps(&s)), (before.clone(), n), "{command}");
+    }
+}
+
 #[test]
 fn the_panel_commands_set_the_next_segment_and_close_or_join() {
     let mut s = session();
@@ -224,6 +243,22 @@ fn the_panel_commands_set_the_next_segment_and_close_or_join() {
     let c = line(&mut s, &[(0.0, 100.0), (100.0, 100.0), (100.0, 200.0)]);
     s.execute("addon.pen.closeJoin", &json!({})).unwrap();
     assert!(path(&s, c).subpaths[0].closed);
+}
+
+/// A failed batch puts back the next segment its step set, in the chosen Smart Pen and for the next one.
+#[test]
+fn a_failed_batch_puts_back_the_next_segment() {
+    let mut s = session();
+    s.select_tool("smartPen", view()).unwrap();
+    let steps = json!([
+        {"command": "addon.pen.nextSegment", "params": {"curved": true}},
+        {"command": "select.set", "params": {"ids": [999_999]}},
+    ]);
+    s.execute("command.batch", &json!({ "commands": steps })).unwrap_err();
+    assert_eq!(s.tool_options()["next"], json!("straight"));
+    s.select_tool("pen", view()).unwrap();
+    s.select_tool("smartPen", view()).unwrap();
+    assert_eq!(s.tool_options()["next"], json!("straight"), "chosen again");
 }
 
 fn view() -> ViewInfo {

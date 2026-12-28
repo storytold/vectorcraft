@@ -366,6 +366,88 @@ fn a_clicked_spot_color_swatch_becomes_a_linked_color_guide_base() {
     assert_eq!(spot(&app), None, "a process color");
 }
 
+/// A recent color clicked in the panel paints the active proxy (Alt: the inactive one) and becomes the Color Guide's
+/// base, in place of a spot color.
+#[test]
+fn an_applied_recent_color_becomes_the_color_guides_base() {
+    use craft::ui::contract::Role;
+
+    for (mods, stroke) in [(egui::Modifiers::NONE, false), (egui::Modifiers::ALT, true)] {
+        let mut app = app();
+        let (id, cmyk) = art_with_two_recent_colors(&mut app);
+        app.run("swatch.new", json!({"name": "Ink", "color": "#0066cc", "spot": true})).unwrap();
+        app.run("select.set", json!({"ids": [id.0]})).unwrap();
+        clicked(&mut app, "Ink", none());
+        assert!(app.ui.color_guide_spot.is_some(), "the spot color is the base");
+        let mut panel = Panel::new(app, show);
+        panel.click_role_with(&chip_name(&cmyk), Role::LIST_BOX_OPTION, mods);
+        let app = panel.app();
+        let paints = crate::panels::current_paints(&app);
+        let painted = if stroke { paints.1 } else { paints.0 };
+        assert_eq!(painted, Paint::solid(cmyk), "stroke: {stroke}");
+        assert_eq!(crate::panels::color_guide::base_color(&app), cmyk, "stroke: {stroke}");
+        assert!(app.ui.color_guide_spot.is_none(), "stroke: {stroke}: the base links to no spot color");
+    }
+}
+
+/// While a plug-in run holds the documents, a clicked swatch or recent color is refused: the refusal shows in the
+/// status line, the paints stay, and the color does not become the Color Guide's base.
+#[test]
+fn a_refused_swatch_or_recent_color_leaves_the_color_guides_base() {
+    let busy = vectorcraft_engine::EngineError::PluginBusy.to_string();
+    let mut app = crate::tests::plugin_runs::held_by_a_run(|app| {
+        app.run("swatch.new", json!({"name": "Ink", "color": "#0066cc", "spot": true})).unwrap();
+    });
+    app.ui.color_guide_base = Some(Color::WHITE);
+    let paints = crate::panels::current_paints(&app);
+    type Click = fn(&mut VectorcraftApp);
+    let clicks: [(&str, Click); 3] = [
+        ("a swatch", |app| clicked(app, "Ink", none())),
+        ("a swatch with Alt", |app| clicked(app, "Ink", alt())),
+        ("a recent color", |app| apply_recent(app, Color::BLACK, false)),
+    ];
+    for (what, click) in clicks {
+        app.status("");
+        click(&mut app);
+        assert_eq!(app.ui.status, busy, "{what}: the refusal shows");
+        assert_eq!(crate::panels::current_paints(&app), paints, "{what}: the paints stay");
+        assert_eq!(app.ui.color_guide_base, Some(Color::WHITE), "{what}: the base stays");
+        assert!(app.ui.color_guide_spot.is_none(), "{what}: the base links to no spot color");
+    }
+}
+
+/// While a plug-in run holds the documents, an Alt-clicked swatch leaves the selected gradient stop or freeform point
+/// and the Color Guide's base as they are, and the refusal shows in the status line.
+#[test]
+fn a_refused_stop_or_point_recolor_leaves_the_color_guides_base() {
+    let busy = vectorcraft_engine::EngineError::PluginBusy.to_string();
+    let cases = [
+        ("stop", "paint.setFill", json!({"gradient": {"stops": [{"offset": 0, "color": "#ffffff"}, {"offset": 1, "color": "#000000"}]}})),
+        ("point", "paint.editGradient", json!({"kind": "freeform"})),
+    ];
+    for (case, command, params) in cases {
+        let mut app = crate::tests::plugin_runs::held_by_a_run(|app| {
+            app.run("swatch.new", json!({"name": "Ink", "color": "#0066cc", "spot": true})).unwrap();
+            app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 50, "height": 50})).unwrap();
+            app.run(command, params).unwrap();
+            let select = if case == "stop" { "gradient.selectStop" } else { "paint.freeform.selectPoint" };
+            app.run(select, json!({"index": 1})).unwrap();
+        });
+        let ink = Color::from_hex("#0066cc").unwrap();
+        let recolored = crate::panels::gradient::recolor_selected(&mut app, ink, &json!({"swatch": "Ink"}));
+        assert_eq!(recolored, Err(busy.clone()), "{case}: the selected {case} takes the click");
+        app.ui.color_guide_base = Some(Color::WHITE);
+        let paints = crate::panels::current_paints(&app);
+        app.status("");
+        clicked(&mut app, "Ink", alt());
+        assert_eq!(app.ui.status, busy, "{case}: the refusal shows");
+        assert_eq!(crate::panels::current_paints(&app), paints, "{case}: the paints stay");
+        assert_eq!(app.ui.color_guide_base, Some(Color::WHITE), "{case}: the base stays");
+        let selected = if case == "stop" { app.session.selected_stop() } else { app.session.selected_freeform_point() };
+        assert_eq!(selected, Some(1), "{case}: it stays selected");
+    }
+}
+
 /// The hex colors of the stops of the selection's gradient fill, and its stroke's color.
 fn stops_and_stroke(app: &VectorcraftApp) -> (Vec<String>, String) {
     let (fill, stroke) = crate::panels::current_paints(app);
@@ -710,6 +792,17 @@ fn a_pattern_of_reverted_contents_is_not_taken() {
     assert!(dnd::accepts(&drag, 7, 1));
     assert!(!dnd::accepts(&drag, 7, 2), "its own document, reverted since");
     assert!(dnd::accepts(&drag, 8, 5), "another document");
+}
+
+/// The panel does not take None dragged from the Color Guide or a Fill/Stroke proxy, which no swatch can be made of.
+/// A color, and a drag of its own rows that starts on [None], are taken.
+#[test]
+fn none_from_elsewhere_is_not_taken() {
+    let app = app();
+    let (uid, reverts) = app.session.active().map(|st| (st.uid, st.reverts)).unwrap();
+    assert!(!dnd::accepts(&PanelDrag::paint_from(Paint::None, Some((uid, reverts))), uid, reverts));
+    assert!(dnd::accepts(&PanelDrag::paint_from(Paint::solid(Color::WHITE), Some((uid, reverts))), uid, reverts), "a color is taken");
+    assert!(dnd::accepts(&rows_drag(&app, "[None]", &["[None]"]), uid, reverts), "the panel's own row");
 }
 
 /// A double click on a pattern swatch opens pattern editing and paints nothing: not the selected
@@ -1165,8 +1258,7 @@ fn recent_colors_keep_a_secondary_press_through_a_measuring_pass() {
             if let Some(color) = super::super::recent_colors(app, &mut row, None)
                 && !sizing
             {
-                super::super::color_guide::choose_base(app, color);
-                apply_click(app, &row, json!({"color": color_json(&color)}));
+                apply_recent(app, color, false);
             }
         }
     });
@@ -1858,6 +1950,9 @@ fn a_pattern_swatch_is_drawn_again_when_the_color_mode_changes() {
     let (a, b) = (pattern_key(&rgb, &cms, "Gray", 24).expect("a key").0, pattern_key(&cmyk, &cms, "Gray", 24).expect("a key").0);
     assert_eq!(a.1, b.1, "both documents hold the same art");
     assert_ne!(a, b, "the swatch is keyed by the color mode");
+    let mut unfilled = (*rgb).clone();
+    unfilled.setup.dont_fill_open_paths = true;
+    assert_ne!(pattern_key(&Arc::new(unfilled), &cms, "Gray", 24).expect("a key").0, a, "the swatch is keyed by Don't Fill Open Paths");
     let settings = vectorcraft_color::cms::ColorSettings { cmyk: vectorcraft_color::cms::FOGRA51_CMYK.into(), ..Default::default() };
     let other = Arc::new(vectorcraft_color::cms::Cms::new(&settings).unwrap());
     assert_ne!(pattern_key(&cmyk, &other, "Gray", 24).expect("a key").0, b, "the swatch is keyed by the color settings");

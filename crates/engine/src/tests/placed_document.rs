@@ -153,7 +153,7 @@ fn a_placed_file_is_read_for_drawing_without_its_template_sublayers() {
     for (sublayer, held) in [(Sublayer::Art, 1), (Sublayer::Template, 0)] {
         let src = dir.file("card.vectorcraft");
         dressed_group_source(&src, "fill", sublayer);
-        let bytes = std::fs::read(&src).unwrap();
+        let bytes = std::sync::Arc::new(std::fs::read(&src).unwrap());
         let p = PlacedDocument {
             link: vectorcraft_doc::LinkInfo { page: Some(1), ..vectorcraft_doc::LinkInfo::new(&src) },
             key: "card".into(),
@@ -418,7 +418,7 @@ fn ai_editing_copy_warns_about_missing_placed_files() {
     std::fs::remove_file(&src).unwrap();
     open(&mut s, &parent);
     let doc = &s.doc().unwrap().doc;
-    let (_, missing) = cmd::place::document::full_documents(doc);
+    let (_, missing) = cmd::place::document::full_documents(doc, Default::default());
     assert!(!missing.is_empty());
     for compatible in [true, false] {
         let enc = cmd::fileio::encode_all(doc, "ai", &json!({"pdfCompatible": compatible})).unwrap();
@@ -445,19 +445,63 @@ fn opening_with_a_raised_token_skips_linked_pdf_reads() {
     }
     let doc_path = dir.file("poster.vectorcraft");
     save(&mut s, &doc_path);
-    // A size change makes each probe read the PDF regardless of its timestamp.
+    // Updating the links reads each PDF again, since its size changed.
     for path in [&a, &b] {
         let mut bytes = std::fs::read(path).unwrap();
         bytes.push(b'\n');
         write(path, &bytes);
     }
 
+    // The document is in memory, so the cancel does not end the read before its links.
+    let bytes = std::fs::read(&doc_path).unwrap();
+    let open = || crate::cmd::fileio::read_for_open(&doc_path, &bytes, Some(doc_path.clone()), &json!({}), true, false).err();
     FILES_READ.with(|r| r.borrow_mut().clear());
     let token = CancelToken::new();
     token.cancel();
-    let result = cancel::scope(&token, None, || s.execute("document.open", &json!({"path": doc_path})));
-    assert!(matches!(result, Err(EngineError::Cancelled)), "{result:?}");
-    assert_eq!(FILES_READ.with(|r| r.take()), [doc_path]);
+    let error = cancel::scope(&token, None, open);
+    assert!(matches!(error, Some(EngineError::Cancelled)), "{error:?}");
+    assert_eq!(FILES_READ.with(|r| r.take()), [""; 0]);
+    assert!(open().is_none());
+    assert_ne!(FILES_READ.with(|r| r.take()), [""; 0], "CONTROL: without a cancel the PDFs are read");
+}
+
+/// Size and hash checks leave a placed file on disk. A link without a hash needs the whole file.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_placed_files_change_is_told_without_reading_it_whole() {
+    use crate::cmd::fileio::FILES_READ;
+    use crate::cmd::links::{LinkBase, resolve};
+
+    let dir = Folder::new("placed-link-hash");
+    let source = dir.file("card.pdf");
+    let mut s = session();
+    pdf_source(&source, "pdf", &[RED], 0);
+    let id = place(&mut s, &source);
+    let bytes = std::fs::read(&source).unwrap();
+    let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+    let check = |bytes: &[u8], keep_hash: bool| {
+        write(&source, bytes);
+        std::fs::File::options().write(true).open(&source).unwrap().set_modified(old).unwrap();
+        let mut doc = (*s.doc().unwrap().doc).clone();
+        if !keep_hash {
+            let NodeKind::PlacedDocument(p) = &mut doc.node_mut(id).unwrap().kind else { panic!("the placement stays") };
+            p.link.hash = None;
+        }
+        FILES_READ.with(|r| r.borrow_mut().clear());
+        let found = resolve(&mut doc, LinkBase::default(), false, false);
+        let reads = if keep_hash { vec![] } else { vec![source.clone()] };
+        assert_eq!(FILES_READ.with(|r| r.take()), reads);
+        let NodeKind::PlacedDocument(p) = &doc.node(id).unwrap().kind else { panic!("the placement stays") };
+        (found.missing.len(), found.modified.len(), p.link.modified)
+    };
+    // The same contents under another time: the link takes the time.
+    assert_eq!(check(&bytes, true), (0, 0, Some(1_000_000_000_000)));
+    let kept = placed(&s, id).link.modified;
+    let mut rewritten = bytes.clone();
+    *rewritten.last_mut().unwrap() ^= 1;
+    assert_eq!(check(&rewritten, true), (0, 1, kept), "the same size");
+    assert_eq!(check(&bytes[1..], true), (0, 1, kept), "another size");
+    assert_eq!(check(&rewritten, false), (0, 1, kept), "without a hash");
 }
 
 #[test]
@@ -481,14 +525,13 @@ fn printing_a_recovered_placement_clips_a_never_read_raster() {
     write(&source, &bytes);
     write(&raster, &super::dcs::two_plates());
     let st = s.doc().unwrap();
-    let (full, warnings) = crate::cmd::place::document::full_documents(&st.doc);
+    let (full, warnings) = crate::cmd::place::document::full_documents(&st.doc, Default::default());
     assert!(!warnings.iter().any(|warning| warning.contains("output as its preview")), "{warnings:?}");
     let _reads = full.use_prepared_placed_reads();
     let child = read(&p, &full.images[&p.key].bytes).unwrap();
     fn file_clip(n: &Node) -> Option<(Rect, Rect)> {
         if let NodeKind::Group { children, clip: true } = &n.kind
-            && let [path, image] = children.as_slice()
-            && matches!(image.kind, NodeKind::Image(_))
+            && let (Some(path), Some(image)) = (n.clipping_path(), children.iter().find(|c| matches!(c.kind, NodeKind::Image(_))))
         {
             return Some((path.geometric_bounds()?, image.geometric_bounds()?));
         }
@@ -894,13 +937,90 @@ fn expand_limits_the_copies_of_placed_documents_in_blends() {
         let (mut d, mut left) = (Document::clone(&intertwined), limit);
         let mut blends = HashSet::new();
         expand_placed_under(&mut d, &[group], &mut left, &mut blends, &mut Passes::default())?;
-        expand_intertwines(&mut d, &[group], &blends, &mut left)?;
+        expand_intertwines(&mut d, &[group], &HashSet::new(), &blends, &mut left)?;
         assert_eq!(d.node(blend).unwrap().count_with_masks(), intertwined_whole);
         assert_eq!(d.node(group).unwrap().children().unwrap().len(), 4, "both raised members are copied");
         Ok::<_, crate::EngineError>(left)
     };
     assert_eq!(copies(intertwined_whole * 2).unwrap(), 0, "both copies of the blend include the expanded inner groups");
     assert!(copies(intertwined_whole * 2 - 1).unwrap_err().to_string().contains("the blends would make too many objects"));
+}
+
+/// The steps of a blend from a placed document to a path carry the path's fill, which the canvas does
+/// not draw on a placed document. The groups they become do not have it.
+#[test]
+fn expand_placed_blend_steps_drop_unused_paint() {
+    use std::collections::HashSet;
+
+    use crate::cmd::{expand::expand_placed_under, place::document::Passes};
+    use vectorcraft_doc::live::{BlendSpacing, BlendSpec, MAX_GENERATED};
+
+    let dir = Folder::new("placed-expand-blend-step-paint");
+    let src = dir.file("blue.vectorcraft");
+    source(&src, 40.0, 20.0, BLUE, 0);
+    let mut s = session();
+    let placed = place(&mut s, &src);
+    let mut doc = Document::clone(&s.doc().unwrap().doc);
+    let layer = doc.layers[0].id;
+    let path = doc.alloc_id();
+    doc.insert(Some(layer), usize::MAX, Node::path(path, shapes::rectangle(Rect::new(280.0, 140.0, 320.0, 160.0)), look(RED))).unwrap();
+    let blend = doc.alloc_id();
+    // The first of two steps copies the placed key at one third of the distance.
+    let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(2), ..BlendSpec::default() });
+    doc.wrap(&[placed, path], |children| Node::new(blend, NodeKind::Blend { children, spec })).unwrap();
+
+    let groups = |mut doc: Document, mut passes: Passes| {
+        let mut left = MAX_GENERATED;
+        expand_placed_under(&mut doc, &[blend], &mut left, &mut HashSet::new(), &mut passes).unwrap();
+        let children = doc.node(blend).unwrap().children().unwrap();
+        let groups: Vec<_> = children.iter().filter(|n| matches!(n.kind, NodeKind::Group { .. })).collect();
+        assert_eq!(groups.len(), 2, "the placed key and its generated step become groups");
+        groups.iter().any(|n| !n.appearance.items.is_empty())
+    };
+    assert!(!groups(doc.clone(), Passes::default()));
+    assert!(!groups(doc, Passes::new(true)));
+}
+
+/// The largest difference between the drawings of `a` and `b` in one channel of one pixel.
+fn look_apart(a: &Document, b: &Document) -> u8 {
+    let page = Rect::new(0.0, 0.0, 400.0, 300.0);
+    let draw = |d: &Document| vectorcraft_render::Renderer::new().render_region(d, page, 1.0, true);
+    let (a, b) = (draw(a), draw(b));
+    assert_eq!(a.pixels.len(), b.pixels.len());
+    a.pixels.iter().zip(&b.pixels).map(|(a, b)| a.abs_diff(*b)).max().unwrap()
+}
+
+/// The fill and stroke of a group around a placed document paint its other members, before and after
+/// Expand. A placed document's own fill is not drawn, and the group of its art does not have it.
+#[test]
+fn expand_draws_painted_groups_and_placed_documents_as_before() {
+    let dir = Folder::new("placed-expand-group-paint");
+    let src = dir.file("blue.vectorcraft");
+    source(&src, 60.0, 40.0, BLUE, 2);
+    let stroke = Appearance::basic(Paint::None, Paint::solid(Color::rgb8(255, 0, 0)), 6.0);
+    for (command, params) in [("object.expand", json!({"fill": false, "stroke": false})), ("links.embed", json!({}))] {
+        let mut s = session();
+        let id = place(&mut s, &src);
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        doc.node_mut(id).unwrap().appearance = look(RED).into();
+        let mut selected = id;
+        if command == "object.expand" {
+            let layer = doc.layers[0].id;
+            let (path, group) = (doc.alloc_id(), doc.alloc_id());
+            doc.insert(Some(layer), usize::MAX, Node::path(path, shapes::rectangle(Rect::new(20.0, 20.0, 60.0, 60.0)), look(BLUE))).unwrap();
+            doc.wrap(&[id, path], |children| Node::group(group, children)).unwrap();
+            doc.node_mut(group).unwrap().appearance = stroke.clone().into();
+            selected = group;
+        }
+        s.select(|_, sel| sel.set([selected])).unwrap();
+        let before = s.doc().unwrap().doc.clone();
+        s.execute(command, &params).unwrap();
+        let after = s.doc().unwrap().doc.clone();
+        let made = after.node(id).unwrap();
+        assert!(matches!(made.kind, NodeKind::Group { .. }) && made.appearance.items.is_empty(), "{command}: {:?}", made.appearance.items);
+        let apart = look_apart(&before, &after);
+        assert!(apart <= 8, "{command}: a pixel changed by {apart}");
+    }
 }
 
 #[test]
@@ -1625,8 +1745,9 @@ fn flattening_regression_decorated_placed_transparency_detection() {
                 }
                 if matches!(resource, "opacity" | "opaque") {
                     let printed = s.execute("file.print", &json!({"format": "postscript"})).unwrap();
-                    let warned = printed["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().starts_with("transparency is flattened"));
-                    if warned != (resource == "opacity") {
+                    let warned = |text: &str| printed["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains(text));
+                    // The flattener keeps the decorated placement live, so the job writes its art opaque.
+                    if (warned("transparency is flattened"), warned("is written opaque: EPS")) != (false, resource == "opacity") {
                         missed.push((resource, fill, nested, false, resource == "opacity"));
                     }
                 }

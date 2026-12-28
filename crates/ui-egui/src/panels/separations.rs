@@ -17,10 +17,9 @@ use craft::theme::variant::Tone;
 use craft::ui::buttons::Button;
 use craft::ui::choice::{Checkbox, Radio, RadioGroup};
 use craft::ui::contract::{
-    Bind, CollectionEvent, ColumnSpec, Entry, Lazy, Politeness, Props as _, Scroll, SelectMode, Show as _, ShowCollection as _, ShowContainer as _,
-    Sizing, ToggleColumn, TooltipSpec, clicked,
+    Bind, CollectionEvent, ColumnSpec, Entry, FieldLayout, Lazy, Politeness, Props as _, Scroll, SelectMode, Show as _, ShowCollection as _,
+    ShowContainer as _, Sizing, ToggleColumn, TooltipSpec, announce, clicked,
 };
-use craft::ui::display::Text;
 use craft::ui::form::{Field, FieldGroup};
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::list::{List, ListRow, ThumbSize, ToggleCell};
@@ -37,6 +36,11 @@ use vectorcraft_render::proof;
 
 use crate::VectorcraftApp;
 use crate::file_asks::{Owner, ask};
+
+pub(crate) mod reads;
+
+/// How long the panel waits before it looks again for the inks of files being read.
+const READ_REFRESH: std::time::Duration = std::time::Duration::from_millis(250);
 
 const PROOF_TARGETS: [(&str, &str); 7] = [
     ("workingCmyk", "Working CMYK"),
@@ -61,7 +65,7 @@ fn act(app: &mut VectorcraftApp, id: &str, p: Value) -> Option<Value> {
     match app.run(id, p) {
         Ok(v) => Some(v),
         Err(e) => {
-            app.ui.status = e;
+            app.status(e);
             None
         }
     }
@@ -147,9 +151,10 @@ struct PlateCatalog {
     plates: Rc<proof::PlacedPlates>,
 }
 
-/// The document's plates, including inks from files the canvas can draw during preview.
+/// The document's plates, including inks from the placed files read already. No file is read: during
+/// `preview` the others are looked for, so the list tells whether one is missing ([`reads`]).
 fn panel_plates(app: &VectorcraftApp, doc: &Arc<Document>, revision: u64, preview: bool) -> Rc<proof::PlacedPlates> {
-    let files = if preview { proof::PlacedFiles::Drawn } else { proof::PlacedFiles::Read };
+    let files = if preview { proof::PlacedFiles::Held } else { proof::PlacedFiles::Read };
     if app.session.in_interaction() || app.session.tool_busy() {
         return Rc::new(proof::placed_plates(doc, files));
     }
@@ -187,7 +192,10 @@ struct InkPoint {
     /// The plates sampled, in the panel's order: reading a placed file can add one.
     plates: Vec<String>,
     /// Which placed files were not read ([`proof::PlacedPlates::read_state`]).
-    files: (Vec<String>, Vec<bool>),
+    files: (Vec<u64>, Vec<bool>),
+    /// Counts one redraw per reading that brings at least one file between collections
+    /// ([`reads::PlateReads::redraws`]). A nested file can add inks to the art without changing the fields above.
+    reads: u64,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -216,6 +224,7 @@ fn ink_point(app: &VectorcraftApp, view: &proof::ProofView) -> Option<InkPoint> 
         plugin_revision: vectorcraft_render::effects::plugin_revision(),
         plates: catalog.plates.iter().map(|plate| plate.name.clone()).collect(),
         files: catalog.read_state(),
+        reads: app.plate_reads.redraws,
     })
 }
 
@@ -283,32 +292,56 @@ pub(crate) fn ink_readout_pending(_: &VectorcraftApp, _: &egui::Context) -> bool
     false
 }
 
+/// Tells screen readers which plates a read added: by name for up to eight of them, else how many.
+fn announce_added_plates(ctx: &egui::Context, names: &[String]) {
+    let text = match names.len() {
+        0 => return,
+        1..=8 => crate::i18n::fmt(tl!("Plates added: {names}"), &[("names", &names.join(", "))]),
+        count => crate::i18n::fmt(tl!("Plates added: {count}"), &[("count", &count.to_string())]),
+    };
+    announce(ctx, text, Politeness::Polite);
+}
+
 /// The Plates section: the separations preview switch and the plates with their eyes.
 fn plates_section(app: &mut VectorcraftApp, ui: &mut Ui) {
     let mut v = proof::view();
     if let Some(want) = check(ui, tl!("Overprint Preview (separations)"), v.separations.is_some(), app.session.active().is_some()) {
-        act(app, "view.separationsPreview", json!({"on": want}));
+        act(app, "view.separationsPreview", json!({"on": want, "readFiles": false}));
+        reads::poll(app);
         v = proof::view();
     }
     let on = v.separations.is_some();
     let Some((document, doc, revision)) = app.session.active().map(|d| (d.uid, d.doc.clone(), d.revision)) else {
+        if !ui.is_sizing_pass() {
+            app.plate_reads.clear_shown();
+        }
         Notice::new(Tone::Neutral, tl!("No document open.")).show(ui);
         return;
     };
     if let Some(gray) = check(ui, tl!("Show Single Plates in Black"), !v.color_single_plate, on) {
-        act(app, "view.separationsPreview", json!({"colorSinglePlate": !gray}));
+        act(app, "view.separationsPreview", json!({"colorSinglePlate": !gray, "readFiles": false}));
+    }
+    if app.plate_reads.reads(document) {
+        ui.ctx().request_repaint_after(READ_REFRESH);
     }
     let catalog = panel_plates(app, &doc, revision, on);
+    if !ui.is_sizing_pass() {
+        if !on {
+            app.plate_reads.clear_shown();
+        } else if !app.session.in_interaction() && !app.session.tool_busy() {
+            announce_added_plates(ui.ctx(), &app.plate_reads.added(document, revision, &doc, &catalog));
+        }
+    }
     let plates = &catalog.plates;
     #[cfg(not(target_arch = "wasm32"))]
     let coverage = coverage(app, ui, &v);
-    let visible = |n: &str| v.separations.as_ref().is_none_or(|s| s.iter().any(|x| x == n));
-    let mut rows = vec![PlateRow { plate: None, shown: tl!("CMYK").to_string(), chip: None, visible: plates.iter().all(|p| visible(&p.name)) }];
+    let every = plates.iter().all(|p| v.shows_plate(&p.name));
+    let mut rows = vec![PlateRow { plate: None, shown: tl!("CMYK").to_string(), chip: None, visible: every }];
     rows.extend(plates.iter().map(|p| PlateRow {
         plate: Some(p.name.clone()),
         shown: if p.spot { crate::i18n::fmt(tl!("{name} (spot)"), &[("name", &p.name)]) } else { p.name.clone() },
         chip: Some(chip(p.rgb)),
-        visible: visible(&p.name),
+        visible: v.shows_plate(&p.name),
     }));
     let rows = Plates(rows);
     let columns = vec![
@@ -361,19 +394,19 @@ fn plates_section(app: &mut VectorcraftApp, ui: &mut Ui) {
         let CollectionEvent::Toggle(EditEvent::Set { after: edit, .. } | EditEvent::Commit { after: edit, .. }) = event else { continue };
         let p = match &edit.key {
             Some(plate) => eye_click(plate, edit.mods.alt),
-            None => json!({"plates": plates.iter().map(|p| p.name.clone()).collect::<Vec<_>>()}),
+            None => json!({"allPlates": true, "readFiles": false}),
         };
         act(app, "view.separationsPreview", p);
     }
     let name = ui.ctx().data(|data| data.get_temp::<String>(target_id));
     if on && let Some(plate) = name.as_ref().and_then(|name| plates.iter().find(|p| &p.name == name)) {
         let menu = Menu::context(tl!("Plates"), &out.response).show(ui, |ui, _| {
-            let toggle = if visible(&plate.name) { tl!("Hide Plate") } else { tl!("Show Plate") };
+            let toggle = if v.shows_plate(&plate.name) { tl!("Hide Plate") } else { tl!("Show Plate") };
             if MenuItem::new(toggle).show(ui).ran {
                 act(app, "view.separationsPreview", eye_click(&plate.name, false));
             }
             if MenuItem::new(tl!("Show Only This Plate")).show(ui).ran {
-                act(app, "view.separationsPreview", json!({"only": plate.name}));
+                act(app, "view.separationsPreview", json!({"only": plate.name, "readFiles": false}));
             }
             if MenuItem::new(tl!("Show All Plates")).show(ui).ran {
                 act(app, SHOW_ALL_PLATES, json!({}));
@@ -388,9 +421,11 @@ fn plates_section(app: &mut VectorcraftApp, ui: &mut Ui) {
 }
 
 /// The `view.separationsPreview` params for a click on plate `name`'s eye: with Alt, that plate
-/// alone, or every plate when it already shows alone; without, the plate shown or hidden.
+/// alone, or every plate when it already shows alone; without, the plate shown or hidden. The panel
+/// lists the plates of the files read already, so the command reads none.
 fn eye_click(name: &str, alt: bool) -> Value {
-    if alt { json!({"soloToggle": name}) } else { json!({"toggle": name}) }
+    let key = if alt { "soloToggle" } else { "toggle" };
+    json!({ key: name, "readFiles": false })
 }
 
 /// The `kind` profiles after `extra` (a built-in entry, shown in the UI language) as `(name, shown
@@ -465,20 +500,21 @@ fn settings_fields(app: &mut VectorcraftApp, ui: &mut Ui) {
         }
     }
     // Profile Mismatches and Missing Profiles: what opening and pasting ask about.
-    let asks: [(&str, &str, &'static str, bool); 3] = [
-        ("askMismatchOpen", tl!("Profile Mismatches:"), tl!("Ask When Opening"), st.ask_mismatch_open),
-        ("askMismatchPaste", "", tl!("Ask When Pasting"), st.ask_mismatch_paste),
-        ("askMissingOpen", tl!("Missing Profiles:"), tl!("Ask When Opening"), st.ask_missing_open),
-    ];
-    for (key, heading, label, on) in asks {
-        if !heading.is_empty() {
-            Text::new(heading).show(ui);
-        }
-        // The two "Ask When Opening" boxes share a label: the key tells them apart.
-        let value = Checkbox::new(Bind::given(on)).label(label).id_salt(key).show(ui).value().copied();
-        if let Some(on) = value {
-            act(app, "edit.colorSettings", json!({ key: on }));
-        }
+    let mismatches =
+        [("askMismatchOpen", tl!("Ask When Opening"), st.ask_mismatch_open), ("askMismatchPaste", tl!("Ask When Pasting"), st.ask_mismatch_paste)];
+    let missing = [("askMissingOpen", tl!("Ask When Opening"), st.ask_missing_open)];
+    for (caption, boxes) in [(tl!("Profile Mismatches:"), &mismatches[..]), (tl!("Missing Profiles:"), &missing[..])] {
+        Field::new(caption).layout(FieldLayout::Above).show(ui, |ui, _| {
+            Stack::new().show(ui, |ui, _| {
+                for &(key, label, on) in boxes {
+                    // The two "Ask When Opening" boxes share a label: the key tells them apart.
+                    let value = Checkbox::new(Bind::given(on)).label(label).id_salt(key).show(ui).value().copied();
+                    if let Some(on) = value {
+                        act(app, "edit.colorSettings", json!({ key: on }));
+                    }
+                }
+            });
+        });
     }
     Row::new().show(ui, |ui, _| {
         let load = tl!("Load Profile…");
@@ -516,7 +552,7 @@ fn load_profile(app: &mut VectorcraftApp) {
 fn gamut_check(app: &mut VectorcraftApp) {
     if let Some(r) = act(app, "color.gamutCheck", json!({})) {
         let n = r["outOfGamut"].as_array().map_or(0, Vec::len);
-        app.ui.status = gamut_check_status(n);
+        app.status(gamut_check_status(n));
     }
 }
 
@@ -586,18 +622,20 @@ fn assign_rows(app: &mut VectorcraftApp, ui: &mut Ui, row: &AssignRow) {
         vectorcraft_doc::ColorMode::Cmyk => tl!("Working CMYK: {name}"),
     };
     let working = crate::i18n::fmt(working, &[("name", &row.working)]);
-    let mut listed = None;
-    Text::new(tl!("Assign:")).show(ui);
-    let group = RadioGroup::new(tl!("Assign:"), Bind::given(choice)).show(ui, |ui, _| {
-        Radio::new(AssignChoice::None).label(tl!("Don't Color Manage This Document")).show(ui);
-        Radio::new(AssignChoice::Working).label(working.clone()).show(ui);
-        Row::new().show(ui, |ui, _| {
-            Radio::new(AssignChoice::Profile).label(tl!("Profile:")).enabled(!row.others.is_empty()).show(ui);
-            let items = row.others.iter().map(|n| (n.clone(), n.clone())).collect();
-            listed = pick(ui, tl!("Profile:"), false, !row.others.is_empty(), shown.unwrap_or_default().to_string(), items);
+    let (mut listed, mut chosen) = (None, None);
+    Field::new(tl!("Assign:")).layout(FieldLayout::Above).show(ui, |ui, _| {
+        let group = RadioGroup::new(tl!("Assign:"), Bind::given(choice)).show(ui, |ui, _| {
+            Radio::new(AssignChoice::None).label(tl!("Don't Color Manage This Document")).show(ui);
+            Radio::new(AssignChoice::Working).label(working.clone()).show(ui);
+            Row::new().show(ui, |ui, _| {
+                Radio::new(AssignChoice::Profile).label(tl!("Profile:")).enabled(!row.others.is_empty()).show(ui);
+                let items = row.others.iter().map(|n| (n.clone(), n.clone())).collect();
+                listed = pick(ui, tl!("Profile:"), false, !row.others.is_empty(), shown.unwrap_or_default().to_string(), items);
+            });
         });
+        chosen = group.output.value().copied();
     });
-    let radio = group.output.value().copied().and_then(|c| row.params(c, shown));
+    let radio = chosen.and_then(|c| row.params(c, shown));
     if let Some(p) = listed.and_then(|n| row.params(AssignChoice::Profile, Some(&n))).or(radio) {
         act(app, "edit.assignProfile", p);
     }
@@ -690,13 +728,10 @@ pub(crate) fn menu_states(_app: &VectorcraftApp, states: &mut CommandStates) {
     states.set(SHOW_ALL_PLATES, CommandState::new().enabled(proof::view().separations.is_some()).title(tl!("Show All Plates")));
 }
 
-/// Runs the panel's own menu command `id`; `None` for any other id. Show All Plates turns the
-/// preview off and on again, which shows every plate.
+/// Runs the panel's own menu command `id`; `None` for any other id. Show All Plates shows every
+/// plate, those of placed files that are read later included.
 pub(crate) fn run(app: &mut VectorcraftApp, id: &str, _params: &Value) -> Option<Result<Value, String>> {
-    (id == SHOW_ALL_PLATES).then(|| {
-        app.run("view.separationsPreview", json!({"on": false}))?;
-        app.run("view.separationsPreview", json!({"on": true}))
-    })
+    (id == SHOW_ALL_PLATES).then(|| app.run("view.separationsPreview", json!({"allPlates": true, "readFiles": false})))
 }
 
 #[cfg(test)]
@@ -1057,6 +1092,39 @@ mod tests {
         assert_eq!(row(Some("B")).params(AssignChoice::Profile, Some("B")), None);
         let none = AssignRow { others: vec![], ..row(None) };
         assert_eq!(none.params(AssignChoice::Profile, None), None, "no other profile to pick");
+    }
+
+    /// Each Ask box sets its own setting, and the first two Assign buttons clear and assign the working space.
+    #[test]
+    fn the_ask_boxes_and_the_assign_buttons_reach_their_settings() {
+        use craft::ui::contract::Role;
+
+        if !crate::testing::in_own_process("panels::separations::tests::the_ask_boxes_and_the_assign_buttons_reach_their_settings") {
+            return;
+        }
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({})).unwrap();
+        app.run("edit.assignProfile", json!({"rgb": null, "cmyk": null})).unwrap();
+        let working = AssignRow::of(&app.session.active().unwrap().doc).working;
+        let mut panel = Panel::new(app, show);
+        let asks = || {
+            let st = cms::working_settings();
+            [st.ask_mismatch_open, st.ask_mismatch_paste, st.ask_missing_open]
+        };
+        let mut want = asks();
+        for (at, name, nth) in [(0, "Ask When Opening", 0), (1, "Ask When Pasting", 0), (2, "Ask When Opening", 1)] {
+            panel.click_role_nth(name, Role::CHECK_BOX, nth);
+            panel.frame();
+            want[at] = !want[at];
+            assert_eq!(asks(), want, "{name} {nth}");
+        }
+        let rgb = |panel: &Panel| vectorcraft_engine::cmd::colormgmt::doc_profiles(&panel.app().session.active().unwrap().doc).0;
+        panel.click_role(&format!("Working RGB: {working}"), Role::RADIO_BUTTON);
+        panel.frame();
+        assert_eq!(rgb(&panel), Some(working));
+        panel.click_role("Don't Color Manage This Document", Role::RADIO_BUTTON);
+        panel.frame();
+        assert_eq!(rgb(&panel), None);
     }
 
     /// A profile highlighted in the Assign rows' Profile list assigns nothing, Escape leaves the document as it was,

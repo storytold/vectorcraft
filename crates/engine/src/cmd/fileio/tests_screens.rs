@@ -100,6 +100,23 @@ fn a_prepared_export_writes_what_the_command_writes() {
 }
 
 #[test]
+fn screen_exports_reject_a_malformed_open_location() {
+    let mut s = session(1);
+    s.execute("select.all", &json!({})).unwrap();
+    s.execute("assets.add", &json!({"multiple": false})).unwrap();
+    let settings = s.execute("document.exportSettings", &json!({})).unwrap();
+    let p = json!({"formats": [{"format": "svg"}], "openLocation": "true"});
+    for id in ["document.exportForScreens", "assets.export"] {
+        let run = s.execute(id, &p).unwrap_err();
+        let prepare = s.prepare_screen_export(id, &p).err().unwrap();
+        for error in [run, prepare] {
+            assert!(matches!(&error, crate::EngineError::BadParams { cmd, msg } if cmd == id && msg == "`openLocation` is true or false"), "{error}");
+        }
+        assert_eq!(s.execute("document.exportSettings", &json!({})).unwrap(), settings);
+    }
+}
+
+#[test]
 fn zip_downloads_round_trip() {
     let mut s = session(2);
     let p = json!({"subfolders": true, "formats": [{"format": "png"}, {"format": "png", "scale": 2}, {"format": "pdf"}]});

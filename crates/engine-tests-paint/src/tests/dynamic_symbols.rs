@@ -698,8 +698,10 @@ fn a_picked_clipping_path_is_outlined_by_its_own_geometry() {
     s.execute("effect.apply", &json!({"ids": [clip.0], "effect": "path.offsetPath", "params": {"offset": 10}})).unwrap();
     let group = top(&s);
     assert!(node(&s, group).clips());
+    let at = node(&s, group).clipping_path_index().unwrap();
+    assert_eq!(node(&s, group).children().unwrap()[at].id, clip);
     let inst = id(&s.execute("symbol.new", &json!({"name": "Clip", "ids": [group.0], "type": "dynamic"})).unwrap());
-    let b = part_outline_box(&s, inst, &[0]);
+    let b = part_outline_box(&s, inst, &[u32::try_from(at).unwrap()]);
     assert!((b.x0 - 10.0).abs() < 0.5 && (b.x1 - 50.0).abs() < 0.5, "the clipping path's own edge: {b:?}");
 }
 
@@ -869,6 +871,21 @@ fn commands_on_the_selection_leave_a_picked_objects_instance_alone() {
     assert_ne!(node(&s, other).kind, doc.node(other).unwrap().kind, "the named object turns");
     s.execute("transparency.setOpacityMask", &json!({"id": inst.0, "invert": true})).unwrap();
     assert!(node(&s, inst).extras().mask.as_ref().is_some_and(|m| m.invert), "the named instance's mask changes");
+}
+
+/// While an opacity mask is edited, `transparency.set` without ids sets the masked object that `transparency.info`
+/// answers for, also with an object of a dynamic instance in the mask picked.
+#[test]
+fn mask_editing_sets_the_masked_object_with_a_part_of_the_masks_art_picked() {
+    let mut s = session();
+    let masked = square(&mut s, 150.0);
+    s.execute("transparency.makeOpacityMask", &json!({"ids": [masked.0]})).unwrap();
+    let inst = pair(&mut s, "dynamic");
+    s.execute("symbol.instance.selectPart", &json!({"id": inst.0, "path": [1]})).unwrap();
+    s.execute("transparency.set", &json!({"opacity": 40})).unwrap();
+    assert_eq!(s.transparency_info().opacity, Some(40.0));
+    assert_eq!(s.transparency_info_of(&[masked]).opacity, Some(40.0));
+    assert!(node(&s, inst).extras().symbol_overrides.is_empty(), "the picked part keeps its opacity");
 }
 
 #[test]
@@ -2028,6 +2045,38 @@ fn a_variant_that_only_type_draws_stays() {
     }
 }
 
+/// An unnamed instance of a symbol's variant has the symbol's name, so the group of that name around
+/// it is needless: the Template Repeater places the instance in its stead.
+#[test]
+fn a_needless_group_around_a_variants_instance_leaves_the_template_its_source() {
+    let mut s = session();
+    let (inst, other) = card(&mut s);
+    s.execute("symbol.replace", &json!({"name": "Star", "ids": [inst.0], "path": [0]})).unwrap();
+    s.execute("edit.clear", &json!({"ids": [other.0]})).unwrap();
+    let source = id(&s.execute("object.group", &json!({"ids": [inst.0]})).unwrap());
+    let (area, boundary) = (square(&mut s, 110.0), square(&mut s, 150.0));
+    let template = id(&s.execute("object.group", &json!({"ids": [area.0]})).unwrap());
+    s.edit("Name", |d, _| {
+        for n in [area, source] {
+            d.node_mut(n).ok_or(EngineError::NoNode(n))?.name = Some("Card".into());
+        }
+        d.node_mut(inst).ok_or(EngineError::NoNode(inst))?.name = None;
+        Ok(())
+    })
+    .unwrap();
+    let make = json!({"ids": [boundary.0, source.0, template.0], "boundary": boundary.0, "geometry": "template", "templateId": template.0});
+    let repeater = id(&s.execute("object.repeater.make", &make).unwrap());
+    let NodeKind::SymbolInstance { symbol, .. } = node(&s, inst).kind else { panic!("an instance") };
+    assert_ne!(symbol, "Card", "the instance draws a variant");
+    s.execute("select.set", &json!({"ids": [source.0]})).unwrap();
+    let fixed = s.execute("addon.cleanup.fix", &json!({"kinds": ["needlessGroups"], "scope": "selection"})).unwrap();
+    assert_eq!(fixed["total"], 1);
+    assert_eq!(s.doc().unwrap().doc.parent_of(inst), Some(repeater));
+    let (copies, left) = copies_and_source(&s, repeater);
+    assert_eq!(left.id, inst);
+    assert_ne!(copies, 0);
+}
+
 /// A Template Repeater pasted into its own document keeps the name its source has, so an unnamed
 /// source with a replaced nested symbol follows its dynamic symbol's name like the copied one.
 #[test]
@@ -2453,5 +2502,293 @@ fn deleting_a_nested_symbol_while_its_holder_is_edited_keeps_appearance_changes(
         assert_eq!(overrides(&s, inst), 1, "the change stays (expand {expand})");
         assert_eq!(pixel(&s, 80, 30), RED, "the changed square keeps its fill (expand {expand})");
         assert_ne!(pixel(&s, 30, 30), RED, "no other object takes the change (expand {expand})");
+    }
+}
+
+/// Give square `id` an 8 pt green stroke.
+fn green_stroke(s: &mut Session, id: NodeId) {
+    s.execute("paint.setStroke", &json!({"ids": [id.0], "color": "#00ff00"})).unwrap();
+    s.execute("stroke.set", &json!({"ids": [id.0], "weight": 8})).unwrap();
+}
+
+/// Dynamic symbol "Card" in place: a group, at path `[0]`, that holds an instance of "Dot" at `[0, 0]`,
+/// and a square. Dot's art is a stroked square and an instance of "Core", a stroked square too. The
+/// instance of Card tints the nested Dot red.
+fn tinted_two_levels_deep(s: &mut Session) -> NodeId {
+    let core = square(s, 20.0);
+    green_stroke(s, core);
+    let core = id(&s.execute("symbol.new", &json!({"name": "Core", "ids": [core.0]})).unwrap());
+    let beside = square(s, 80.0);
+    green_stroke(s, beside);
+    let dot = id(&s.execute("symbol.new", &json!({"name": "Dot", "ids": [core.0, beside.0]})).unwrap());
+    let (b, c) = (square(s, 120.0), square(s, 155.0));
+    let group = id(&s.execute("object.group", &json!({"ids": [dot.0, b.0]})).unwrap());
+    let card = id(&s.execute("symbol.new", &json!({"name": "Card", "ids": [group.0, c.0], "type": "dynamic"})).unwrap());
+    s.execute("symbol.instance.setAppearance", &json!({"id": card.0, "path": [0, 0], "fill": "#ff0000"})).unwrap();
+    card
+}
+
+/// A fill that an instance gives a nested symbol instance tints every solid fill and stroke of its art.
+/// Delete Symbol expands the nested instance with the tint on all of them, in one undo step.
+#[test]
+fn deleting_a_nested_symbol_keeps_its_tint_on_strokes_and_lower_fills() {
+    let mut s = session();
+    let (inst, _) = card(&mut s);
+    s.edit("Paints", |d, _| {
+        let dot = d.symbols.iter_mut().find(|sym| sym.name == "Dot").expect("Dot");
+        let mut ap = vectorcraft_doc::Appearance::basic(Paint::solid(Color::rgb(0.0, 0.0, 1.0)), Paint::solid(Color::rgb(0.0, 1.0, 0.0)), 8.0);
+        let mut top = vectorcraft_doc::FillLayer::new(Paint::solid(Color::rgb(1.0, 1.0, 0.0)));
+        top.opacity = 0.5;
+        ap.items.insert(1, vectorcraft_doc::AppearanceItem::Fill(top));
+        std::sync::Arc::make_mut(&mut dot.art).appearance = ap.into();
+        Ok(())
+    })
+    .unwrap();
+    s.execute("symbol.instance.setAppearance", &json!({"id": inst.0, "path": [0], "fill": "#ff0000"})).unwrap();
+    let (before, undo) = (page(&s), undo_steps(&s));
+    assert_eq!((pixel(&s, 10, 30), pixel(&s, 30, 30)), (RED, RED), "the nested instance is tinted");
+    s.execute("symbol.delete", &json!({"name": "Dot"})).unwrap();
+    assert_eq!(pixel(&s, 10, 30), RED, "the stroke keeps the tint");
+    assert_eq!(pixel(&s, 30, 30), RED, "the fill under the translucent one keeps the tint");
+    assert!(page(&s) == before, "the page looks the same");
+    assert_eq!(undo_steps(&s), undo + 1);
+    // A fill of its own goes over the tint, which null takes back with it.
+    s.execute("symbol.instance.setAppearance", &json!({"id": inst.0, "path": [0], "fill": "#0000ff"})).unwrap();
+    assert_eq!(pixel(&s, 10, 30), RED, "the stroke keeps the tint under a new fill");
+    assert_ne!(pixel(&s, 30, 30), RED);
+    s.execute("symbol.instance.setAppearance", &json!({"id": inst.0, "path": [0], "fill": null})).unwrap();
+    assert_eq!((overrides(&s, inst), pixel(&s, 10, 30)), (0, [0, 255, 0, 255]));
+    for _ in 0..3 {
+        s.execute("edit.undo", &json!({})).unwrap();
+    }
+    assert!(page(&s) == before, "Undo brings the symbol back");
+}
+
+/// The same for an instance in a group of the art, whose own art holds an instance. The tint does not
+/// reach the art of that inner instance, and still does not when that symbol goes too, at once or later.
+#[test]
+fn deleting_a_symbol_nested_two_levels_deep_keeps_its_tint() {
+    for deletes in [vec![json!(["Dot"]), json!(["Core"])], vec![json!(["Dot", "Core"])], vec![json!(["Core"]), json!(["Dot"])]] {
+        let mut s = session();
+        tinted_two_levels_deep(&mut s);
+        let before = page(&s);
+        assert_eq!(pixel(&s, 80, 30), RED, "the nested instance is tinted");
+        for names in &deletes {
+            s.execute("symbol.delete", &json!({"names": names})).unwrap();
+            if deletes[0] != json!(["Core"]) {
+                assert_eq!(pixel(&s, 80, 30), RED, "the stroke keeps the tint ({names} of {deletes:?})");
+                assert!(page(&s) == before, "the page looks the same ({names} of {deletes:?})");
+            }
+        }
+        assert_eq!(pixel(&s, 80, 30), RED, "the stroke keeps the tint ({deletes:?})");
+    }
+}
+
+/// Dynamic symbol "Card" in place: an instance of "Dot", at path `[0]`, and a square. Dot's art is only an
+/// instance of "Core", a square with a green stroke, which has a yellow fill of its own when `stained` is
+/// true. The instance of Card tints the nested Dot red, which reaches the art of a stained Core alone.
+fn tinted_holder_of_an_instance(s: &mut Session, stained: bool) -> NodeId {
+    let core = square(s, 10.0);
+    green_stroke(s, core);
+    let core = id(&s.execute("symbol.new", &json!({"name": "Core", "ids": [core.0]})).unwrap());
+    if stained {
+        s.execute("paint.setFill", &json!({"ids": [core.0], "color": "#ffff00"})).unwrap();
+    }
+    let dot = id(&s.execute("symbol.new", &json!({"name": "Dot", "ids": [core.0]})).unwrap());
+    let b = square(s, 60.0);
+    let inst = id(&s.execute("symbol.new", &json!({"name": "Card", "ids": [dot.0, b.0], "type": "dynamic"})).unwrap());
+    s.execute("symbol.instance.setAppearance", &json!({"id": inst.0, "path": [0], "fill": "#ff0000"})).unwrap();
+    inst
+}
+
+/// A null fill for an object inside a tinted one takes back only what the object got itself: art the
+/// outer tint did not reach stays out of it, whether or not the object had a fill of its own when it was
+/// expanded, and art it reached shows it again.
+#[test]
+fn clearing_an_inner_fill_keeps_the_outer_tint_off_art_it_did_not_reach() {
+    for stained in [false, true] {
+        for own in [None, Some(json!("#0000ff")), Some(json!({"none": true}))] {
+            let mut s = session();
+            let inst = tinted_holder_of_an_instance(&mut s, stained);
+            let before = page(&s);
+            s.execute("symbol.delete", &json!({"name": "Dot"})).unwrap();
+            if let Some(fill) = &own {
+                s.execute("symbol.instance.setAppearance", &json!({"id": inst.0, "path": [0, 0], "fill": fill})).unwrap();
+            }
+            s.execute("symbol.delete", &json!({"name": "Core"})).unwrap();
+            let undo = undo_steps(&s);
+            s.execute("symbol.instance.setAppearance", &json!({"id": inst.0, "path": [0, 0], "fill": null})).unwrap();
+            let stroke = if stained { RED } else { [0, 255, 0, 255] };
+            assert_eq!(pixel(&s, 10, 30), stroke, "stained {stained}, own fill {own:?}");
+            assert!(page(&s) == before, "the page looks as it did without the inner fill (stained {stained}, own fill {own:?})");
+            let changes = stained || own == Some(json!("#0000ff"));
+            assert_eq!(undo_steps(&s), undo + usize::from(changes), "stained {stained}, own fill {own:?}");
+        }
+    }
+}
+
+/// Ungrouping the tinted group while its symbol is edited takes the tint off the instances, and with it
+/// what kept the object inside out of it.
+#[test]
+fn ungrouping_a_tinted_group_leaves_no_change_on_the_object_it_did_not_reach() {
+    let mut s = session();
+    let inst = tinted_holder_of_an_instance(&mut s, false);
+    let before = page(&s);
+    s.execute("symbol.delete", &json!({"name": "Dot"})).unwrap();
+    s.execute("symbol.delete", &json!({"name": "Core"})).unwrap();
+    assert_eq!(overrides(&s, inst), 2, "the group's tint, and what keeps the square out of it");
+    s.execute("symbol.edit", &json!({"name": "Card"})).unwrap();
+    let mut tinted = None;
+    s.doc().unwrap().doc.walk(|n| {
+        if matches!(&n.kind, NodeKind::Group { children, .. } if children.len() == 1) {
+            tinted = Some(n.id.0);
+        }
+    });
+    let tinted = tinted.expect("the group on the editing layer");
+    s.execute("select.set", &json!({"ids": [tinted]})).unwrap();
+    s.execute("object.ungroup", &json!({})).unwrap();
+    s.execute("symbol.exitEditing", &json!({})).unwrap();
+    assert_eq!(overrides(&s, inst), 0);
+    assert!(page(&s) == before, "the page looks the same");
+}
+
+/// A nested instance whose symbol's art is only an instance of another symbol: the tint did not reach
+/// that symbol's art, and does not once the outer of the two is expanded. One further in that has a
+/// fill of its own took the tint, keeps it when it is expanded too, and a null fill takes both back.
+#[test]
+fn deleting_a_symbol_that_only_holds_an_instance_keeps_the_tint_off_its_art() {
+    for stained in [false, true] {
+        let mut s = session();
+        let inst = tinted_holder_of_an_instance(&mut s, stained);
+        let before = page(&s);
+        assert_eq!(pixel(&s, 10, 30) == RED, stained, "stained {stained}");
+        for name in ["Dot", "Core"] {
+            s.execute("symbol.delete", &json!({"name": name})).unwrap();
+            assert!(page(&s) == before, "the page looks the same without {name} (stained {stained})");
+        }
+        let set = json!({"id": inst.0, "path": [0], "opacity": 100});
+        let count = s.execute("symbol.instance.setAppearance", &set).unwrap()["overrides"].clone();
+        assert_eq!(count, 2, "the group and the object in it, each counted once (stained {stained})");
+        s.execute("symbol.instance.setAppearance", &json!({"id": inst.0, "path": [0], "fill": null, "opacity": null})).unwrap();
+        assert_ne!(pixel(&s, 10, 30), RED, "null takes the tint back (stained {stained})");
+        assert_eq!(overrides(&s, inst), 0, "nothing is left that kept the object out of the tint (stained {stained})");
+    }
+}
+
+/// A nested instance with a fill of its own keeps it as its tint when the tint around it, of the same
+/// color, is taken back.
+#[test]
+fn taking_a_tint_back_keeps_an_inner_tint_of_the_same_color() {
+    let mut s = session();
+    let inst = tinted_two_levels_deep(&mut s);
+    s.execute("symbol.delete", &json!({"name": "Dot"})).unwrap();
+    assert_ne!(pixel(&s, 20, 30), RED, "the tint does not reach the art of Core");
+    s.execute("symbol.instance.setAppearance", &json!({"id": inst.0, "path": [0, 0, 0], "fill": "#ff0000"})).unwrap();
+    s.execute("symbol.delete", &json!({"name": "Core"})).unwrap();
+    assert_eq!((pixel(&s, 20, 30), pixel(&s, 80, 30)), (RED, RED), "both strokes are tinted");
+    s.execute("symbol.instance.setAppearance", &json!({"id": inst.0, "path": [0, 0], "fill": null})).unwrap();
+    assert_ne!(pixel(&s, 80, 30), RED, "null takes the outer tint back");
+    assert_eq!(pixel(&s, 20, 30), RED, "the inner object keeps its own tint");
+}
+
+/// A nested instance that subtracts from a compound shape still does when its symbol, whose art is only
+/// an instance, is deleted.
+#[test]
+fn deleting_a_nested_symbol_keeps_its_mode_in_a_compound_shape() {
+    let mut s = session();
+    let (back, front) = (square(&mut s, 10.0), square(&mut s, 30.0));
+    let core = id(&s.execute("symbol.new", &json!({"name": "Core", "ids": [front.0]})).unwrap());
+    let dot = id(&s.execute("symbol.new", &json!({"name": "Dot", "ids": [core.0]})).unwrap());
+    let shape = id(&s.execute("object.group", &json!({"ids": [back.0, dot.0]})).unwrap());
+    s.edit("Compound", |d, _| {
+        d.node_mut(dot).ok_or(EngineError::NoNode(dot))?.extras_mut().shape_mode = vectorcraft_doc::ShapeMode::Subtract;
+        let n = d.node_mut(shape).ok_or(EngineError::NoNode(shape))?;
+        n.extras_mut().compound_shape = true;
+        n.appearance = vectorcraft_doc::Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0).into();
+        Ok(())
+    })
+    .unwrap();
+    s.execute("symbol.new", &json!({"name": "Card", "ids": [shape.0], "type": "dynamic"})).unwrap();
+    let before = page(&s);
+    assert_eq!(pixel(&s, 20, 30), RED, "the back square");
+    assert_ne!(pixel(&s, 40, 30), RED, "the front square is cut out");
+    s.execute("symbol.delete", &json!({"name": "Dot"})).unwrap();
+    assert_ne!(pixel(&s, 40, 30), RED, "the front square is still cut out");
+    assert!(page(&s) == before, "the page looks the same");
+}
+
+/// A tint leaves gradients and patterns alone, and so does the expanded art. A fill of none or a
+/// gradient on a nested instance draws nothing, and takes nothing off the expanded art.
+#[test]
+fn deleting_a_nested_symbol_keeps_the_gradients_and_patterns_a_tint_leaves_alone() {
+    let gradient = json!({"kind": "linear", "stops": [{"offset": 0, "color": "#ffff00"}, {"offset": 1, "color": "#0000ff"}]});
+    let ramp = Paint::Gradient(Box::new(vectorcraft_color::GradientPaint::new(vectorcraft_color::Gradient::default())));
+    for fill in [Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, ramp] {
+        let mut s = session();
+        let tile = square(&mut s, 150.0);
+        s.execute("object.pattern.make", &json!({"ids": [tile.0], "name": "Dots", "edit": false})).unwrap();
+        s.execute("edit.clear", &json!({"ids": [tile.0]})).unwrap();
+        let (a, b) = (square(&mut s, 10.0), square(&mut s, 60.0));
+        s.execute("paint.setFill", &json!({"ids": [a.0], "gradient": gradient})).unwrap();
+        s.execute("paint.setFill", &json!({"ids": [b.0], "swatch": "Dots"})).unwrap();
+        green_stroke(&mut s, a);
+        green_stroke(&mut s, b);
+        let dot = id(&s.execute("symbol.new", &json!({"name": "Dot", "ids": [a.0, b.0]})).unwrap());
+        let c = square(&mut s, 110.0);
+        let inst = id(&s.execute("symbol.new", &json!({"name": "Card", "ids": [dot.0, c.0], "type": "dynamic"})).unwrap());
+        s.edit("Fill", |d, _| {
+            let change = vectorcraft_doc::symbol_overrides::SymbolOverride { path: vec![0], fill: Some(fill.clone()), ..Default::default() };
+            d.node_mut(inst).ok_or(EngineError::NoNode(inst))?.extras_mut().symbol_overrides.push(change);
+            Ok(())
+        })
+        .unwrap();
+        let before = page(&s);
+        let tinted = matches!(fill, Paint::Solid { .. });
+        assert_eq!(pixel(&s, 10, 30) == RED, tinted, "{fill:?}");
+        s.execute("symbol.delete", &json!({"name": "Dot"})).unwrap();
+        assert_eq!(pixel(&s, 10, 30) == RED, tinted, "the stroke looks the same ({fill:?})");
+        assert!(page(&s) == before, "the page looks the same ({fill:?})");
+        assert_eq!(overrides(&s, inst), usize::from(tinted), "{fill:?}");
+    }
+}
+
+/// Expanding the nested instance while the symbol that holds it is edited keeps the tint of the
+/// other symbol's instances: with Delete Symbol, Break Link to Symbol and Expand.
+#[test]
+fn expanding_a_nested_symbol_while_its_holder_is_edited_keeps_its_tint() {
+    for command in ["symbol.delete", "symbol.breakLink", "object.expand"] {
+        let mut s = session();
+        let (inst, _) = card(&mut s);
+        s.edit("Stroke", |d, _| {
+            let dot = d.symbols.iter_mut().find(|sym| sym.name == "Dot").expect("Dot");
+            let green = Paint::solid(Color::rgb(0.0, 1.0, 0.0));
+            std::sync::Arc::make_mut(&mut dot.art)
+                .appearance
+                .items
+                .push(vectorcraft_doc::AppearanceItem::Stroke(vectorcraft_doc::StrokeLayer::new(green, 8.0)));
+            Ok(())
+        })
+        .unwrap();
+        s.execute("symbol.instance.setAppearance", &json!({"id": inst.0, "path": [0], "fill": "#ff0000"})).unwrap();
+        let before = page(&s);
+        assert_eq!(pixel(&s, 10, 30), RED, "the nested instance is tinted");
+        s.execute("symbol.edit", &json!({"name": "Card"})).unwrap();
+        let mut nested = None;
+        s.doc().unwrap().doc.walk(|n| {
+            if matches!(&n.kind, NodeKind::SymbolInstance { symbol, .. } if symbol == "Dot") {
+                nested = Some(n.id.0);
+            }
+        });
+        // Expand with its Stroke option would replace the object with outlines that no change names.
+        let nested = nested.expect("Dot on the editing layer");
+        let params = match command {
+            "symbol.delete" => json!({"name": "Dot"}),
+            "symbol.breakLink" => json!({"ids": [nested]}),
+            _ => json!({"ids": [nested], "stroke": false}),
+        };
+        s.execute(command, &params).unwrap();
+        s.execute("symbol.exitEditing", &json!({})).unwrap();
+        assert_eq!(pixel(&s, 10, 30), RED, "the stroke keeps the tint ({command})");
+        assert!(page(&s) == before, "the page looks the same ({command})");
     }
 }

@@ -1575,7 +1575,7 @@ fn native_symbol_override_patterns_keep_incoming_font_meaning() {
         fill: Some(vectorcraft_doc::pattern::pattern_paint(&pattern)),
         stroke: Some(Paint::Pattern { pattern, xf: Affine::scale(2.0) }),
         opacity: Some(0.65),
-        blend: None,
+        ..Default::default()
     });
     let base = &source.symbols.iter().find(|definition| definition.name == inner).unwrap().art;
     let effective = vectorcraft_doc::symbol_overrides::instance_art(base, &instance);

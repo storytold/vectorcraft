@@ -37,7 +37,7 @@ use super::preview_folders;
 use crate::file_asks::{self, Owner};
 use crate::{VectorcraftApp, io};
 
-pub(super) mod color_table;
+pub(super) use vectorcraft_ui_dialogs::save_for_web::color_table;
 pub(crate) mod output_settings;
 
 pub const KIND: &str = "saveForWeb";
@@ -149,11 +149,11 @@ pub(super) fn options_of(s: &WebSettings, natural: Option<PixelSize>) -> SaveFor
         if s.metadata == webexport::WebMetadata::Contact {
             o.insert("metadata".into(), json!("copyrightAndContact"));
         }
-        // The dialog's whole image is the engine's no slices, and its user slices the engine's every slice.
+        // The dialog has no choice for one image, so No Slices opens on All Slices.
         // shortcut: the selected slices are the document's in the engine; the dialog starts with none picked.
         let slices = match s.slices {
-            webexport::SliceScope::None => json!("all"),
-            webexport::SliceScope::All => json!("user"),
+            webexport::SliceScope::All | webexport::SliceScope::None => json!("all"),
+            webexport::SliceScope::User => json!("user"),
             webexport::SliceScope::Selected => json!({"selected": []}),
         };
         o.insert("slices".into(), slices);
@@ -188,8 +188,8 @@ fn settings_of(options: &SaveForWebOptions, table: &Value, path: Option<&str>) -
             o.insert("metadata".into(), json!("contact"));
         }
         let slices = match &options.slices {
-            WebSlices::All => "none",
-            WebSlices::User => "all",
+            WebSlices::All => "all",
+            WebSlices::User => "user",
             _ => "selected",
         };
         o.insert("slices".into(), json!(slices));
@@ -372,7 +372,8 @@ pub(crate) fn save(app: &mut VectorcraftApp, p: Value) -> Result<Value, String> 
         if let Some(o) = p.as_object_mut() {
             o.insert("path".into(), json!(path));
         }
-        let approved = picked && app.services.exists.as_ref().is_some_and(|exists| exists(&path));
+        // Nobody was asked about a file at a name that was free when it was picked.
+        let approved = picked && !fileio::expects_new(&path) && app.services.exists.as_ref().is_some_and(|exists| exists(&path));
         write(app, p, path, approved)
     })
 }
@@ -408,7 +409,8 @@ fn write(app: &mut VectorcraftApp, p: Value, path: String, approved: bool) -> Re
             if n > 1 && !has_warnings(&r) {
                 app.status(format!("Saved {n} files beside {path}"));
             } else {
-                io::report_saved(app, &path, &r);
+                // One slice's image is in the images folder, not at the picked path.
+                io::report_saved(app, r["path"].as_str().unwrap_or(&path), &r);
             }
             step.journal(app);
             Ok(r)

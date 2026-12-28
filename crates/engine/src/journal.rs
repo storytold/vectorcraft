@@ -22,6 +22,19 @@ pub(crate) struct LiveTakeBack {
     pub doc_uid: u64,
     pub reverts: u64,
     pub recorded: vectorcraft_doc::RecordedEntry,
+    /// The pending stroke this entry replaced, if this entry was itself a stroke.
+    pub previous_stroke: Option<crate::cmd::actionstudio::PendingStroke>,
+}
+
+impl LiveTakeBack {
+    /// Take back this entry and restore any pending stroke it replaced.
+    pub(crate) fn undo(self, st: &mut crate::DocState) {
+        let id = self.recorded.id;
+        if st.pending_stroke.as_ref().is_some_and(|stroke| Some(stroke.entry) == id) {
+            st.pending_stroke = self.previous_stroke;
+        }
+        std::sync::Arc::make_mut(&mut st.action_studio).undo_tracked(&self.recorded);
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -37,6 +50,8 @@ pub struct Journal {
     bytes: usize,
     /// Keep every entry from this number on ([`Journal::hold`]).
     held: Option<usize>,
+    /// Keep entries and take-back info on a provisional push ([`Journal::defer_trim`]).
+    trim_deferred: bool,
     /// How many times kept entries were changed, dropped or renumbered ([`Journal::rewrites`]).
     rewrites: u64,
 }
@@ -104,8 +119,18 @@ impl Journal {
         self.live.push(None);
         self.sizes.push(size);
         self.bytes += size;
-        self.trim();
-        self.trim_live();
+        if !self.trim_deferred {
+            self.trim();
+            self.trim_live();
+        }
+    }
+    /// Defer trimming entries and take-back info on push, or resume and trim both now.
+    pub(crate) fn defer_trim(&mut self, defer: bool) {
+        self.trim_deferred = defer;
+        if !defer {
+            self.trim();
+            self.trim_live();
+        }
     }
     /// Attach Action Studio take-back info to entry number `i`, if kept.
     pub(crate) fn set_live(&mut self, i: usize, rec: Option<LiveTakeBack>) {
@@ -134,7 +159,7 @@ impl Journal {
         self.bytes = self.sizes.iter().sum();
         self.dropped = self.dropped.min(len);
     }
-    /// Go back to `before`, this journal as it was earlier, with the number its entries are held from then.
+    /// Go back to `before`, including its hold and whether trimming was deferred.
     pub(crate) fn put_back(&mut self, before: Journal) {
         let rewrites = self.rewrites + 1;
         *self = Journal { rewrites, ..before };

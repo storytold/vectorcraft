@@ -306,7 +306,7 @@ fn inserted_font(app: &VectorcraftApp) -> (String, String) {
 /// surrounding text. The return value contains any font warning on success.
 fn insert(app: &mut VectorcraftApp, ch: char) -> Option<Value> {
     if !can_insert(app) {
-        app.ui.status = "Select text or click into text with the Type tool to insert glyphs".into();
+        app.status("Select text or click into text with the Type tool to insert glyphs");
         return None;
     }
     let (family, style) = inserted_font(app);
@@ -1131,7 +1131,7 @@ fn insert_alternate(app: &mut VectorcraftApp, face: &FontFace, c: char, gid: u32
     }
     let db = FontDb::global();
     let Some((editing, a, b)) = super::character::text_editing(app) else {
-        app.ui.status = "Select text or click into text with the Type tool to insert glyphs".into();
+        app.status("Select text or click into text with the Type tool to insert glyphs");
         return;
     };
     let style = super::character::text_style(app).map(|(s, _)| s);
@@ -1551,7 +1551,7 @@ pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
     let (_, _, face) = browsed_face(app);
     let cats = categories(face.as_deref());
     let current = current_category(app, &cats);
-    let words = app.ui_ctx.as_ref().map(|ctx| Env::of_root(ctx).words::<GlyphsWords>());
+    let words = app.ui_ctx.as_ref().filter(|_| crate::i18n::current() != crate::i18n::Lang::EN).map(|ctx| Env::of_root(ctx).words::<GlyphsWords>());
     for id in CATEGORIES {
         let title = words.as_ref().map_or(*id, |w| w.category_name(id)).to_string();
         states.set(show_ref(id), CommandState::new().title(title).checked(current == *id));
@@ -1560,7 +1560,9 @@ pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
         states.set(show_ref(id), CommandState::new().title(label.clone()).checked(current == *id));
     }
     for (form, enabled, checked) in form_states(app) {
-        states.set(form_ref(form), CommandState::new().title(tl!(glyph_form_label(form))).enabled(enabled).checked(checked));
+        let state = CommandState::new().title(tl!(glyph_form_label(form))).enabled(enabled);
+        // Revert To Default Forms is an action and has no check.
+        states.set(form_ref(form), if form == GlyphForm::Default { state } else { state.checked(checked) });
     }
 }
 

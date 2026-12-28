@@ -24,12 +24,14 @@ pub mod cmyk;
 pub mod color_mask;
 pub mod compound_shape;
 pub mod connector;
+pub mod contour_corners;
 pub mod corners;
 pub mod coverage;
 pub mod decode;
 pub mod dependencies;
 pub mod depth;
 pub mod dimension;
+pub mod fitted_text;
 pub mod flare;
 pub mod generated;
 pub mod graph;
@@ -39,6 +41,7 @@ pub mod hit;
 mod id_index;
 pub mod image_quad;
 pub use id_index::{path_copies, path_lookups, tree_walks};
+pub mod ink_names;
 pub mod inks;
 mod inline;
 pub mod intertwine;
@@ -59,7 +62,9 @@ pub use symbol_nine_slice::{
 pub use symbol_overrides::SymbolOverride;
 pub use symbol_pixel_aligned::SYMBOL_PIXEL_ALIGNED;
 pub use symbol_registration::{SYMBOL_REGISTRATION, SymbolRegistration};
-pub use symbol_variants::{SYMBOL_VARIANTS, SymbolSwap, SymbolVariant, VariantBases, name_template_sources, name_template_sources_in};
+pub use symbol_variants::{
+    SYMBOL_VARIANTS, SymbolSwap, SymbolVariant, VariantBases, VariantLookup, art_symbol_references, name_template_sources, name_template_sources_in,
+};
 pub mod action_studio;
 pub mod links;
 pub mod live;
@@ -69,6 +74,7 @@ pub mod marks;
 mod mem;
 pub use mem::{appearance_heap_bytes, paint_heap_bytes};
 pub mod metadata;
+pub mod mockup;
 mod nearest;
 pub use nearest::NearestFinder;
 pub mod node;
@@ -79,15 +85,25 @@ pub mod overprint;
 pub mod pattern;
 pub mod perspective;
 mod pixels;
-pub use pixels::{DarknessAndAlpha, GraySource, ImageObjectSample, MAX_RASTER_ALLOC, NotCmyk, PixelPick, bilevel_coverage, header_size};
+pub use pixels::{DarknessAndAlpha, GraySource, ImageObjectSample, NotCmyk, PixelPick, bilevel_coverage, header_size};
 pub mod placed_document;
 pub mod plugin_data;
+pub mod png_rows;
 pub mod ppi;
+pub mod process_setting;
 pub mod profiles;
 mod pucker_bloat;
 pub mod puppet;
 pub mod random_transform;
 pub mod range;
+mod raster_limit;
+#[cfg(any(test, feature = "image-room"))]
+#[doc(hidden)]
+pub use raster_limit::with_max_raster_alloc;
+pub use raster_limit::{
+    MAX_RASTER_ALLOC, allowance_for_len, drawn_allowance, drawn_whole_limit, follow_memory, max_raster_alloc, most_decoded, raster_allowance,
+    reads_in_parts, too_large_to_draw,
+};
 pub mod rastersettings;
 mod reach;
 pub mod recolor;
@@ -104,18 +120,23 @@ pub mod segment_length;
 pub mod selection;
 pub mod separated;
 pub mod setup;
+pub mod shape_data;
 pub mod shaper;
 pub mod slices;
+pub mod source;
 pub mod source_icc;
+mod stored_brush;
+pub use stored_brush::find_stored_brush;
 pub mod style_libs;
 pub mod swatches;
 mod symbols;
-pub use symbols::{ArtChange, EmptyInstances, SymbolBoxes, without_hidden_members};
+pub use symbols::{ArtChange, BrushReach, EmptyInstances, SymbolBoxes, without_hidden_members};
 #[cfg(any(test, feature = "symbol-read-count"))]
 #[doc(hidden)]
 pub use symbols::{art_boxes_measured, symbols_read};
 pub mod text;
 mod tiff_page;
+pub mod tiff_parts;
 pub mod trace;
 pub mod twist;
 pub mod variables;
@@ -129,9 +150,9 @@ pub(crate) mod skip;
 
 pub use appearance::StrokeGradientMode;
 pub use appearance::{
-    AngleProfile, Appearance, AppearanceItem, ArrowAlign, Arrowhead, CustomArrowhead, Dash, Effect, FillLayer, LineCap, LineJoin, PaintSources,
-    PressureProfile, ProfilePreset, SavedProfile, StepClusters, StrokeAlign, StrokeLayer, WidthProfile, miter_limit_in_range,
-    normalize_profile_start, stroke_width_in_range,
+    AngleProfile, Appearance, AppearanceItem, ArrowAlign, Arrowhead, CustomArrowhead, Dash, Effect, FillLayer, LineCap, LineJoin, MeshCorner,
+    MeshInks, PaintSources, PressureProfile, ProfilePreset, SavedProfile, StepClusters, StrokeAlign, StrokeLayer, WidthProfile, miter_limit_in_range,
+    normalize_profile_start, stroke_width_in_range, with_mesh_inks,
 };
 pub use assets::ExportAsset;
 pub use compound_shape::ShapeMode;
@@ -157,7 +178,7 @@ pub use node::changed_nodes;
 pub use node::ellipse_arc_with_anchors;
 pub use node::{
     BentType, ClipPaintBounds, Clipped, Extras, ExtrasMut, ImageMarks, ImageObject, LAYER_COLORS, LayerColor, LiveShape, MaskId, Node, NodeExtras,
-    NodeId, NodeKind, OpacityMask, ShapeSource, clipping_path_in, split_clipping_path,
+    NodeId, NodeKind, OpacityMask, ShapeSource, WovenPart, clipping_path_in, split_clipping_path,
 };
 pub use node::{ForeignAttribute, ImageMap, MAX_SVG_SCRIPTS, MAX_TAG_TEXT, MAX_TAGS, ObjectAttributes, ObjectTag, SVG_EVENTS, attribute_copies};
 pub use node::{RepeaterExtent, Scaling};
@@ -175,18 +196,19 @@ pub use style_libs::StyleLibrary;
 pub use text::FontHeightReference;
 pub use text::GlyphChoice;
 pub use text::GlyphForm;
+pub use text::OpticalSpacing;
 pub use text::PATH_LEAD_MAX;
 pub use text::WarichuAlign;
 pub use text::{
     AreaFit, AreaOptions, Burasagari, CharAlign, CharPosition, CharStyle, Composer, Digits, FILE_FONT_MIME, FileFont, FileFontFace, FileFonts,
     FirstBaseline, HyphenationOptions, InlineArt, JustificationOptions, Justify, Kinsoku, KinsokuShoriType, LeadingModel, Mojikumi, ParaDirection,
-    ParaStyle, PathAlign, PathEffect, PolytonicEnds, RubyAlign, RubyPosition, RubySpan, ScriptMetrics, SingleWordJustify, SourceLines, TabAlign,
-    TabStop, TextFlow, TextKind, TextObject, TextRun, TextStyleDef, TextWrap, TypeFragment, VerticalAlign, WrapShape,
+    ParaStyle, PathAlign, PathEffect, PolytonicEnds, RubyAlign, RubyPosition, RubySpan, ScriptMetrics, SingleWordJustify, SourceLines, SourceSpacing,
+    TabAlign, TabStop, TextFlow, TextKind, TextObject, TextRun, TextStyleDef, TextWrap, TypeFragment, VerticalAlign, WrapShape,
 };
 pub use text::{
     CharClass, CompositeClass, CompositeFont, CompositePart, CompositeParts, CustomCharSet, KinsokuSet, MojikumiClass, MojikumiSet, MojikumiSpacing,
 };
-pub use trace::{TRACE_NAME, TraceMade, TraceView};
+pub use trace::{TRACE_NAME, TraceMade, TraceView, is_trace_group};
 pub use variables::{DataSet, DataValue, Variable, VariableKind, Variables};
 pub use vectorcraft_color as color;
 
@@ -223,7 +245,7 @@ pub use graphic_style::{DEFAULT_GRAPHIC_STYLE, GraphicStyle};
 pub use guides::{GridPrefs, Guide, RulerMode};
 #[cfg(test)]
 use limits::MAX_NEXT_ID;
-pub use limits::{DocError, FORMAT_VERSION, MAX_COORD};
+pub use limits::{DRAWING_AREA_HALF, DRAWING_AREA_SIDE, DocError, FORMAT_VERSION, LARGE_CANVAS_HALF, LARGE_CANVAS_SIDE, MAX_COORD};
 pub use records::{ImageBlob, MaskEdit, NewArtIds, SavedSelection, SavedView, SvgFilter, Symbol, SymbolEdit, TypeMeasured};
 pub use stored_art::{CopiedArtIds, StoredPlace, StoredRoot, comparable_art};
 pub use units::{ColorMode, Unit, arithmetic_signs, ascii_digits, ascii_digits_one_number, decimal_point, finite_in_every_unit, parse_number};
@@ -378,6 +400,10 @@ pub struct Document {
     /// as before.
     #[serde(default, skip_serializing_if = "skip::is_default")]
     pub canvas: CanvasKind,
+    /// Center of the document's drawing area (canvas).
+    /// Fixed at document creation time so moving or resizing artboards does not move the canvas.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canvas_center: Option<Point>,
     pub artboards: Vec<Artboard>,
     /// Top-level layers, bottom first.
     pub layers: Vec<Arc<Node>>,
@@ -514,6 +540,11 @@ pub struct Document {
     /// params), so the dialog reopens on them.
     #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
     pub export_settings: serde_json::Map<String, serde_json::Value>,
+    /// Whether this document was created or imported in Large Canvas mode (10x canvas scale,
+    /// 163,830 pt Drawing Area). When false, a document with artboards > 16,383 pt still qualifies
+    /// via [`Document::is_large_canvas`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub large_canvas: bool,
     /// Top-level keys this version doesn't know (written by a newer one), kept so saving doesn't
     /// lose them. Separate from [`Document::unknown`], which holds foreign data by design.
     #[serde(flatten)]
@@ -620,12 +651,31 @@ pub struct Document {
     /// saved.
     #[serde(skip)]
     inline_cycles: inline::InlineCycles,
+    /// The sizes that the inline graphics of a copy for output keep
+    /// ([`Document::keep_inline_sizes_of`]), never saved.
+    #[serde(skip)]
+    kept_inline_sizes: inline::KeptInlineSizes,
     /// Art kept elsewhere in the document's data (the art of the stored brushes, which
     /// `vectorcraft-brush` reads from [`Self::unknown`]) while it is set here, each root with the
     /// `owner` the Links panel names for it, so the stored-art lookups ([`StoredRoot::Mounted`])
     /// find its objects too. Empty otherwise; never saved.
     #[serde(skip)]
     pub mounted_art: Vec<(Arc<Node>, serde_json::Value)>,
+    /// During an edit, each clipping path a conversion replaced with the object that takes its
+    /// place, in the order they were replaced. The clips are settled by it at the end of the edit,
+    /// which empties it; never saved.
+    #[serde(skip)]
+    pub clipping_replacements: Vec<(NodeId, NodeId)>,
+    /// During an edit, the unchanged copies of clipping paths that [`Document::reid`] made. Such a copy
+    /// has the mark of its source, which makes it no replacement for the clipping path of the clip it
+    /// goes into. Emptied with [`Self::clipping_replacements`]; never saved.
+    #[serde(skip)]
+    pub clipping_copies: Vec<NodeId>,
+    /// During an edit, the blends whose explicit starts ([`crate::BlendSpec::starts`]) count the
+    /// anchors of their keys as the edit leaves them, so the end of the edit does not move them
+    /// along with reordered members. Emptied with [`Self::clipping_replacements`]; never saved.
+    #[serde(skip)]
+    pub numbered_starts: Vec<NodeId>,
     /// The links given to objects while the document is open: one linked by a command, a copy of a
     /// linked object ([`Document::set_fresh_id`]), or one whose file was read again since the document
     /// was read. Any other object has the link it holds. Undo brings back the links of the document it

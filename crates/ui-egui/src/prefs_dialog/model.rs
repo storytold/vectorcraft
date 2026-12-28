@@ -21,7 +21,7 @@ use vectorcraft_engine::Prefs;
 use vectorcraft_engine::cmd::prefscmds::{PREF_GROUPS, PrefKind, PrefSpec, spec};
 use vectorcraft_engine::units::{Measure, named_type_unit};
 
-use super::{APP_TITLE_BAR_SHOWN, PrefsWindow, UI_FIELDS, controls, descriptions, moved, placement, script_access};
+use super::{APP_TITLE_BAR_SHOWN, FOLDER_ROWS, PrefsWindow, UI_FIELDS, controls, descriptions, moved, placement, script_access};
 use crate::VectorcraftApp;
 use crate::dialogs::{form, host::HeldOk};
 use crate::i18n::{Lang, LangExt as _};
@@ -43,9 +43,6 @@ pub(super) fn language_choice(pref: &str, languages: Vec<Lang>) -> RowKind<'_> {
     }
     RowKind::choice(value, options)
 }
-
-/// The folder preferences, each shown as a path with Browse… where the host can pick a folder.
-const FOLDER_ROWS: [&str; 4] = ["fontsFolder", "pluginsFolder", "recoveryFolder", "templatesFolder"];
 
 /// The preferences that give every open document their grid when `prefs.set` names them. A reset that leaves one at its
 /// value is not applied, so documents keep the grid they were saved with.
@@ -142,6 +139,11 @@ pub(super) struct OptionsAsked {
     opening: DialogFields,
     /// What its OK runs.
     pub(super) ok: HeldOk<ParamResult>,
+}
+
+/// An options dialog of `vectorcraft-ui-dialogs`, with what its OK runs taking the app itself.
+fn of_app((dialog, mut ok): (HostedParamDialog, vectorcraft_ui_dialogs::host::HeldOk<ParamResult>)) -> (HostedParamDialog, HeldOk<ParamResult>) {
+    (dialog, Box::new(move |app, result| ok(app, result)))
 }
 
 /// Copies the leaves that differ from `before` into `target`. A boolean Eyedropper branch supplies the value for
@@ -321,6 +323,19 @@ pub(super) fn keywords_in(lang: Lang, key: &str, english: &str) -> &'static str 
 
 /// Whether the window shows the row `key` on this platform and with `app`'s host services.
 pub(super) fn shown_here(app: &VectorcraftApp, key: &str) -> bool {
+    on_this_platform(key)
+        && match key {
+            // Only where the session keeps script grants: not without a settings folder, and not on the web.
+            script_access::KEY => app.session.script_data_dir().is_some(),
+            "editOriginal" => app.services.check_application.is_some() && app.services.open_in_application.is_some(),
+            // Only where a hosting page can hand files over (the web).
+            "hostSaveInPlace" => app.services.page_inbox.is_some(),
+            _ => true,
+        }
+}
+
+/// Whether the preference `key` has an effect in the app on this platform.
+pub(super) fn on_this_platform(key: &str) -> bool {
     match key {
         key if UNREAD.contains(&key) => false,
         // macOS always has the system's title bar, the web has none.
@@ -340,11 +355,6 @@ pub(super) fn shown_here(app: &VectorcraftApp, key: &str) -> bool {
         // Without the condensed tab-title face (web builds, builds without craft-fonts) tab titles already draw in
         // the label's semibold face.
         "regularWidthTabTitles" => vectorcraft_text::craft_fonts::has_tab_title_face(),
-        // Only where the session keeps script grants: not without a settings folder, and not on the web.
-        script_access::KEY => app.session.script_data_dir().is_some(),
-        "editOriginal" => app.services.check_application.is_some() && app.services.open_in_application.is_some(),
-        // Only where a hosting page can hand files over (the web).
-        "hostSaveInPlace" => app.services.page_inbox.is_some(),
         _ => true,
     }
 }
@@ -762,15 +772,11 @@ impl Live<'_> {
             "easeArcEnds" => ("easeArcEnds", Some(shapes::options_dialog(self.app, &ctx, "arc"))),
             "keepEllipseAnchorsLive" => ("keepEllipseAnchorsLive", Some(shapes::options_dialog(self.app, &ctx, "ellipse"))),
             "paintbrushClickDrawsDot" => ("paintbrushClickDrawsDot", Some(freehand::dialog(self.app, &ctx, "paintbrush"))),
-            "openEyedropperOptions" => ("eyedropper", Some(eyedropper::dialog(self.app, &ctx))),
-            "openPathfinderOptions" => {
-                let (dialog, mut ok) = pathfinder_options::dialog(self.app, &ctx);
-                let ok: HeldOk<ParamResult> = Box::new(move |app, result| ok(app, result));
-                ("pathfinder", Some((dialog, ok)))
-            }
-            "openPerspectiveGridOptions" => ("perspectiveWidget", perspective_options::dialog(self.app, &ctx)),
-            "openPixelSnapOptions" => ("pixelSnap", Some(pixel_snap_options::dialog(self.app, &ctx))),
-            "openGlyphSnapOptions" => ("glyphSnap", Some(glyph_snap_options::dialog(self.app, &ctx))),
+            "openEyedropperOptions" => ("eyedropper", Some(of_app(eyedropper::dialog(self.app, &ctx)))),
+            "openPathfinderOptions" => ("pathfinder", Some(of_app(pathfinder_options::dialog(self.app, &ctx)))),
+            "openPerspectiveGridOptions" => ("perspectiveWidget", perspective_options::dialog(self.app, &ctx).map(of_app)),
+            "openPixelSnapOptions" => ("pixelSnap", Some(of_app(pixel_snap_options::dialog(self.app, &ctx)))),
+            "openGlyphSnapOptions" => ("glyphSnap", Some(of_app(glyph_snap_options::dialog(self.app, &ctx)))),
             _ => return,
         };
         if let Some((dialog, ok)) = opened {
@@ -1015,6 +1021,11 @@ impl PreferencesModel for Live<'_> {
                 let hint = self.folder_hint(key);
                 let output = PathSetting::new(tl!(sp.label), key, &mut self.w.draft, PickRequest::folder(key)).placeholder(hint).show(ui);
                 let touched = output.changed || output.picked.is_some();
+                // The field commits in a later pass, which can be the person's, what injected input typed in it.
+                if self.w.typed.pending() && output.changed && output.picked.is_none() {
+                    let folder = self.w.draft.get::<Value>(key).unwrap_or_default();
+                    self.w.remember_folder_field(key, &folder);
+                }
                 if touched {
                     // OK saves the folder set in the window, even if Browse picks the folder the field already shows.
                     self.w.touched.insert(key.to_string());
@@ -1080,6 +1091,34 @@ impl PreferencesModel for Live<'_> {
     }
 }
 
+impl Live<'_> {
+    /// Saves the edited rows with one `prefs.set`. A folder that automation gave has to lie inside the window's
+    /// automation roots; one that the person gave does not.
+    fn save_values(&mut self, values: Map<String, Value>, document_units: bool) -> Result<Value, String> {
+        use vectorcraft_engine::{cmd::prefscmds::with_folder_roots, file_access};
+        let folders = FOLDER_ROWS.into_iter().filter_map(|key| {
+            let path = values.get(key)?.as_str()?;
+            let given = self.w.given_folders.get(key).is_some_and(|paths| paths.contains(path));
+            (!path.is_empty()).then_some((key, given))
+        });
+        let (given, personal): (Vec<_>, Vec<_>) = folders.partition(|(_, given)| *given);
+        let roots = self.app.automation_roots.clone().filter(|_| !given.is_empty());
+        let params = json!({ "values": values, "documentUnits": document_units });
+        let run = || self.app.run("prefs.set", params);
+        if let Some(roots) = roots.as_ref()
+            && !personal.is_empty()
+        {
+            // Keep both kinds of edits in one save.
+            return with_folder_roots(roots.clone(), given.into_iter().map(|(key, _)| key).collect(), run);
+        }
+        let roots = roots.map(|roots| match file_access::current() {
+            Some(current) if !std::sync::Arc::ptr_eq(&current, &roots) => current.intersect(&roots),
+            _ => roots,
+        });
+        file_access::confine(roots.as_ref(), run)
+    }
+}
+
 impl PreferencesDraft for Live<'_> {
     /// A row set in the window counts even when it shows the value it opened with: a reset of a row a command changed
     /// while the window is open is still applied. The Edit Original app, kept outside the draft, counts too.
@@ -1088,6 +1127,7 @@ impl PreferencesDraft for Live<'_> {
     }
 
     fn apply(&mut self) -> Result<(), String> {
+        self.w.remember_folder_edits();
         // A `prefs.reset` run since the last frame shows in the draft before OK reads it.
         super::apply_prefs_resets_to(self.app, Some(&mut *self.w));
         // Only the rows changed in the window: a setting changed outside it while it is open keeps its new value.
@@ -1145,7 +1185,7 @@ impl PreferencesDraft for Live<'_> {
         }
         // A refused folder, typed or picked, comes back here as the engine's message.
         if !values.is_empty()
-            && let Err(e) = self.app.run("prefs.set", json!({ "values": values, "documentUnits": document_units }))
+            && let Err(e) = self.save_values(values, document_units)
         {
             // The agent settings were saved: the window shows them as saved (its own edits among them, a change made
             // outside it kept), and Apply doesn't send them again.

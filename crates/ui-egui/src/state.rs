@@ -2,11 +2,11 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use craft::behavior::canvas::{CanvasView, ZoomScheme};
+use craft::behavior::canvas::{CanvasView, ZoomFloor, ZoomScheme};
 use craft::behavior::selection::Selection;
 use craft::ui::canvas::ViewRequest;
 use craft::ui::dialog::DialogId;
-use craft::ui::shell::{RecentSort, RecentView, ScreenMode};
+use craft::ui::shell::{RecentView, ScreenMode};
 use craft_geom::Point;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -22,6 +22,12 @@ fn deserialize_float_rects<'de, D: serde::Deserializer<'de>>(deserializer: D) ->
     };
     let usable = |record| serde_json::from_value(record).ok().filter(|saved: &FloatRect| saved.rect().is_some());
     Ok(records.into_iter().filter_map(|(panel, record)| usable(record).map(|saved| (panel, saved))).collect())
+}
+
+/// Read the saved Home view, using the list for unknown values.
+fn deserialize_home_view<'de, D: serde::Deserializer<'de>>(d: D) -> Result<RecentView, D::Error> {
+    let v = Value::deserialize(d)?;
+    Ok(serde_json::from_value(v).unwrap_or(RecentView::List))
 }
 
 /// A one-shot Image Trace Ignore Color sampler, bound to the unchanged selected source.
@@ -163,7 +169,7 @@ impl View {
     /// else the first.
     pub fn of(st: &vectorcraft_engine::DocState) -> Self {
         let artboard = st.doc.opened_artboard.and_then(|id| st.doc.artboards.iter().position(|a| a.id == id)).unwrap_or(0);
-        let view = st.view.as_ref().and_then(|v| Self::saved(v, st.doc.canvas)).unwrap_or_default();
+        let view = st.view.as_ref().and_then(|v| Self::saved_for(v, st.doc.canvas, st.doc.is_large_canvas())).unwrap_or_default();
         Self { artboard, shown_canvas: Some(st.doc.canvas), ..view }
     }
 
@@ -171,7 +177,12 @@ impl View {
     /// the zoom range of `canvas`; `None` when the canvas can't show it (a zoom or centre that isn't
     /// finite, a zoom of 0 or less).
     pub fn saved(v: &vectorcraft_engine::doc::SavedView, canvas: CanvasKind) -> Option<Self> {
-        let zoom = canvas.clamp_zoom(v.zoom);
+        Self::saved_for(v, canvas, false)
+    }
+
+    /// [`Self::saved`] accounting for whether a standard canvas is in Large Canvas mode.
+    pub fn saved_for(v: &vectorcraft_engine::doc::SavedView, canvas: CanvasKind, large: bool) -> Option<Self> {
+        let zoom = canvas.clamp_zoom_for(v.zoom, large);
         v.is_usable().then(|| Self {
             zoom,
             fit_zoom: Some(zoom),
@@ -254,10 +265,25 @@ pub fn zoom_baseline(print: Option<f64>) -> f64 {
     print.map_or(1.0, |ppi| ppi / 72.0)
 }
 
-/// The zoom stops with 100% at [`zoom_baseline`]: the one scheme the status bar, the zoom
+/// Large Canvas zoom stops from 0.31% to 64000%.
+pub const LARGE_CANVAS_RUNGS: &[f64] = &[
+    0.00313, 0.00417, 0.00625, 0.00833, 0.0125, 0.01667, 0.025, 0.0313, 0.0417, 0.0625, 0.0833, 0.125, 0.1667, 0.25, 0.3333, 0.5, 0.6667, 1.0, 1.5,
+    2.0, 3.0, 4.0, 6.0, 8.0, 12.0, 16.0, 24.0, 32.0, 48.0, 64.0, 128.0, 256.0, 640.0,
+];
+
+/// Large Canvas zoom scheme: floor at 0.31% (0.00313).
+pub fn large_canvas_scheme() -> ZoomScheme {
+    let mut s = ZoomScheme::ILLUSTRATOR;
+    s.rungs = LARGE_CANVAS_RUNGS;
+    s.floor = ZoomFloor::Fixed(0.00313);
+    s
+}
+
+/// The zoom stops with 100% at [`zoom_baseline`]: the scheme the status bar, the zoom
 /// commands and the canvas step through.
-fn zoom_stops(print: Option<f64>) -> ZoomScheme {
-    ZoomScheme::ILLUSTRATOR.with_hundred(zoom_baseline(print))
+pub fn zoom_stops(print: Option<f64>, large: bool) -> ZoomScheme {
+    let scheme = if large { large_canvas_scheme() } else { ZoomScheme::ILLUSTRATOR };
+    scheme.with_hundred(zoom_baseline(print))
 }
 
 /// The zoom stops of an infinite canvas, lowest first: a standard canvas's stops, with more below
@@ -269,9 +295,11 @@ const INFINITE_RUNGS: [f64; 46] = [
 ];
 
 /// The zoom scheme of `canvas` in scheme units (100% at 1): the reference stops and range for a
-/// standard canvas, [`INFINITE_RUNGS`] and [`CanvasKind::zoom_range`] for an infinite one.
-pub fn canvas_zoom_scheme(canvas: CanvasKind) -> ZoomScheme {
+/// standard canvas, [`large_canvas_scheme`] for a Large Canvas standard document, or
+/// [`INFINITE_RUNGS`] and [`CanvasKind::zoom_range`] for an infinite one.
+pub fn canvas_zoom_scheme_for(canvas: CanvasKind, large: bool) -> ZoomScheme {
     match canvas {
+        CanvasKind::Standard if large => large_canvas_scheme(),
         CanvasKind::Standard => ZoomScheme::ILLUSTRATOR,
         CanvasKind::Infinite => {
             let (min, max) = canvas.zoom_range();
@@ -281,9 +309,10 @@ pub fn canvas_zoom_scheme(canvas: CanvasKind) -> ZoomScheme {
 }
 
 /// The zoom stops of a document on `canvas` in the percent the status bar shows, lowest first.
-pub fn zoom_stop_percents(canvas: CanvasKind) -> impl DoubleEndedIterator<Item = f64> {
+pub fn zoom_stop_percents_for(canvas: CanvasKind, large: bool) -> impl DoubleEndedIterator<Item = f64> {
     let rungs: &'static [f64] = match canvas {
-        CanvasKind::Standard => zoom_stops(None).rungs,
+        CanvasKind::Standard if large => LARGE_CANVAS_RUNGS,
+        CanvasKind::Standard => zoom_stops(None, false).rungs,
         CanvasKind::Infinite => &INFINITE_RUNGS,
     };
     rungs.iter().map(|rung| rung * 100.0)
@@ -291,20 +320,23 @@ pub fn zoom_stop_percents(canvas: CanvasKind) -> impl DoubleEndedIterator<Item =
 
 /// The zoom `z` as the status bar shows it, in percent of [`zoom_baseline`].
 pub fn zoom_display_percent(z: f64, print: Option<f64>) -> f64 {
-    zoom_stops(print).percent(z)
+    zoom_stops(print, false).percent(z)
 }
 
 /// The zoom the status bar's `pct` stands for.
 pub fn zoom_from_display_percent(pct: f64, print: Option<f64>) -> f64 {
-    zoom_stops(print).device(pct)
+    zoom_stops(print, false).device(pct)
 }
 
 /// The zoom stop after `z`, up or down, within `canvas`'s zoom range. The range has a fixed floor,
 /// so the document's size does not enter. The stops count from [`zoom_baseline`]`(print)`; past the
 /// last stop in that direction, the zoom stays where it is.
-pub fn next_zoom(z: f64, up: bool, print: Option<f64>, canvas: CanvasKind) -> f64 {
-    let (min, max) = canvas.zoom_range();
-    let stop = canvas_zoom_scheme(canvas).with_hundred(zoom_baseline(print)).step(z, if up { 1 } else { -1 }, craft_geom::Size::ZERO).clamp(min, max);
+pub fn next_zoom(z: f64, up: bool, print: Option<f64>, canvas: CanvasKind, large: bool) -> f64 {
+    let (min, max) = canvas.zoom_range_for(large);
+    let stop = canvas_zoom_scheme_for(canvas, large)
+        .with_hundred(zoom_baseline(print))
+        .step(z, if up { 1 } else { -1 }, craft_geom::Size::ZERO)
+        .clamp(min, max);
     if up { stop.max(z) } else { stop.min(z) }
 }
 
@@ -384,6 +416,8 @@ pub const ICON_PANELS: &[(&str, &str, &str)] = &[
     ("glyphs", "Glyphs", "dc-glyphs-panel"),
     #[cfg(not(target_arch = "wasm32"))]
     (crate::panels::FONTS_ID, "Fonts", "type"),
+    #[cfg(not(target_arch = "wasm32"))]
+    (crate::panels::ARTCRAFT_LIBRARY_ID, "ArtCraft Library", "image"),
     ("charStyles", "Character Styles", "type"),
     ("openType", "OpenType", "dc-touch-type"),
     ("paraStyles", "Paragraph Styles", "pilcrow"),
@@ -397,7 +431,9 @@ pub const ICON_PANELS: &[(&str, &str, &str)] = &[
     ("separations", "Separations Preview", "printer"),
     ("imageTrace", "Image Trace", "image"),
     (crate::panels::concept_vector::ID, "Concept to Vector", "sparkles"),
+    (crate::artcraft_generate::ID, "Generate Image", "sparkles"),
     ("magicWand", "Magic Wand", "wand-sparkles"),
+    (crate::panels::mockup::ID, "Mockup", "image"),
     (crate::panels::flattener_preview::ID, "Flattener Preview", "eye"),
     ("attributes", "Attributes", "settings"),
     (crate::panels::svg_interactivity::ID, "SVG Interactivity", "spline-pointer"),
@@ -420,6 +456,7 @@ pub const ICON_PANELS: &[(&str, &str, &str)] = &[
     (crate::addons::packaging::preview::ID, "Fold Preview", "dc-cube"),
     (crate::addons::pathtools::ID, "Anchor Inspector", "dc-anchor-smooth"),
     (crate::addons::pathtools::shape::ID, "Parametric Shape", "dc-parametric-shape"),
+    (crate::addons::pathtools::parallel_offset::ID, "Parallel Offset", "dc-parallel-offset"),
     (crate::addons::pen::ID, "Smart Pen", "spline-pointer"),
     (crate::addons::units::ID, "Unit Converter", "ruler"),
 ];
@@ -481,6 +518,9 @@ pub struct ViewFlags {
     /// View → Show/Hide Curvature Comb: draw the curvature comb of the selected paths.
     #[serde(default)]
     pub curvature_comb: bool,
+    /// View → Show/Hide Font Metric Guides: draw the font metrics of Create Font on the glyph artboards.
+    #[serde(default)]
+    pub font_metric_guides: bool,
     /// Type → Show Hidden Characters.
     pub hidden_chars: bool,
     /// Edit › Spelling › Auto Spell Check: a red underline under the words of the type its
@@ -515,6 +555,7 @@ impl Default for ViewFlags {
             gradient_annotator: true,
             live_paint_gaps: false,
             curvature_comb: false,
+            font_metric_guides: false,
             hidden_chars: false,
             auto_spell_check: false,
             templates: true,
@@ -688,12 +729,9 @@ pub struct UiState {
     /// The name of the export that `font_import_error` comes from, in English; `None` for an import error.
     #[serde(skip)]
     pub(crate) font_import_error_export: Option<&'static str>,
-    /// A font collection picked for the Create Font window, awaiting explicit face selection.
+    /// The fonts added to Import Fonts in the Create Font window, with the glyphs chosen, before a drawing is made.
     #[serde(skip)]
-    pub(crate) font_import_collection: Option<crate::font_studio::PendingCollection>,
-    /// A picked font's immutable coverage browser, before any drawing is created.
-    #[serde(skip)]
-    pub(crate) font_import_coverage: Option<crate::font_studio::PendingFontCoverage>,
+    pub(crate) font_import: Option<crate::font_studio::import_fonts::Import>,
     /// The latest outstanding Create Font open request; an older asynchronous answer is retired.
     #[serde(skip)]
     pub(crate) font_import_pick: Option<std::sync::Arc<()>>,
@@ -874,6 +912,10 @@ pub struct UiState {
     /// later can tell whether the line it started with is still the latest one. Not saved.
     #[serde(skip)]
     pub status_sets: u64,
+    /// `status` and `status_sets` in the last frame with no work in progress, or `None` once a command failed since.
+    /// While work runs, the status bar shows only a message set since that frame. Not saved.
+    #[serde(skip)]
+    pub status_before_work: Option<(String, u64)>,
     /// How many batches of a script's print jobs the desktop's worker has failed to send, so that a
     /// batch sent later can tell a failure from before it was submitted from one since. Not saved.
     #[serde(skip)]
@@ -925,6 +967,10 @@ pub struct UiState {
     /// The status text and its individual command warnings, kept for localization at draw time.
     #[serde(skip)]
     pub(crate) status_command_warnings: Option<(String, Vec<String>)>,
+    /// The start's notices, drawn before the messages of the files it opens and the scripts it runs
+    /// ([`crate::start_notices`]). Not saved.
+    #[serde(skip)]
+    pub(crate) start_notices: Option<crate::start_notices::Kept>,
     /// A print receipt's status text and its parts (the receipt, then the warnings it shows), kept
     /// for localization at draw time.
     #[serde(skip)]
@@ -932,6 +978,10 @@ pub struct UiState {
     /// An export status and the error from trying to open its location, translated separately.
     #[serde(skip)]
     pub status_reveal_error: Option<(String, String)>,
+    /// The status text of a failed font install and its error with the detail on a line of its own, kept for
+    /// localization at draw time.
+    #[serde(skip)]
+    pub(crate) status_font_error: Option<(String, String)>,
     /// What the startup scripts' round under way left out ([`crate::script_runs`]): the runs that
     /// could not start and the notes on the Startup Scripts folder, shown again when its last run
     /// ends. Not saved.
@@ -986,12 +1036,9 @@ pub struct UiState {
     pub tab_document: Option<(u64, u32)>,
     /// Draw Normal / Behind / Inside.
     pub draw_mode: u8,
-    /// The Home screen's recent files as cards or a list. Not saved.
-    #[serde(skip)]
+    /// The Home screen's recent files as cards or a list.
+    #[serde(deserialize_with = "deserialize_home_view")]
     pub home_view: RecentView,
-    /// The Home screen's recent files' order. Not saved.
-    #[serde(skip)]
-    pub home_sort: RecentSort,
     /// Recorded actions (Actions panel), persisted with the UI preferences under their old key.
     #[serde(rename = "action_sets", default = "crate::panels::actions::default_list", with = "crate::panels::actions::prefs")]
     pub actions: craft::automation::actions::ActionList,
@@ -1133,6 +1180,10 @@ pub struct UiState {
     /// swatches) or "" (none) (`ui.colorGuideLimit`).
     #[serde(default)]
     pub color_guide_limit: String,
+    /// Color Guide panel: Show None, Black and White in its panel menu, which draws the three
+    /// swatches beside the harmony rule (`colorGuide.plain_colors`).
+    #[serde(default = "yes", deserialize_with = "crate::panels::color::deserialize_show_recent_colors")]
+    pub color_guide_plain_colors: bool,
     /// Color Guide panel: the base color, set by a color chosen in the Color panel, the Swatches
     /// panel or the Color Picker and by the panel's base chip (none: the current color). Not
     /// saved.
@@ -1387,6 +1438,12 @@ pub struct UiState {
     /// The Parametric Shape panel's W or H gesture in progress. Not saved.
     #[serde(skip)]
     pub(crate) parametric_shape_resize: Option<crate::addons::pathtools::shape::Resize>,
+    /// Last egui pass in which the Parallel Offset panel was rendered (for Live Preview). Not saved.
+    #[serde(skip)]
+    pub(crate) parallel_offset_shown_pass: Option<u64>,
+    /// Cached Parallel Offset panel preview paths, recomputed only when doc/selection/options change.
+    #[serde(skip)]
+    pub(crate) parallel_offset_preview: Option<crate::addons::pathtools::parallel_offset::PreviewCache>,
     /// The length being typed in the Path Length panel. Not saved.
     #[serde(skip)]
     pub path_length_panel: crate::panels::path_length::PathLengthUi,
@@ -1731,6 +1788,15 @@ pub fn sanitize_toolbar_pos(toolbar_pos: &mut Option<[f32; 2]>) {
 }
 
 impl UiState {
+    /// Checks whether the first notice drawn, or the status text when there are no notices, matches `notice`.
+    pub(crate) fn status_starts_with(&self, notices: &[String], notice: &str) -> bool {
+        notices
+            .first()
+            .or_else(|| self.status_command_warnings.as_ref().filter(|(status, _)| *status == self.status).and_then(|(_, warnings)| warnings.first()))
+            .unwrap_or(&self.status)
+            == notice
+    }
+
     pub(crate) fn insert_note_slot(&mut self, index: usize) {
         if index < self.status_startup_note_text.len() {
             self.status_startup_note_text.insert(index, None);
@@ -1850,8 +1916,7 @@ impl Default for UiState {
             font_drafts: Default::default(),
             font_import_error: None,
             font_import_error_export: None,
-            font_import_collection: None,
-            font_import_coverage: None,
+            font_import: None,
             font_import_pick: None,
             scroll_to_font_import_error: false,
             font_specimen_exports: 0,
@@ -1905,6 +1970,7 @@ impl Default for UiState {
             status: String::new(),
             palette_start_failed: None,
             status_sets: 0,
+            status_before_work: None,
             script_print_failures: 0,
             script_print_failure_notes: Vec::new(),
             script_print_receipt: None,
@@ -1917,8 +1983,10 @@ impl Default for UiState {
             find_action: None,
             status_notes: None,
             status_command_warnings: None,
+            start_notices: None,
             status_print_parts: None,
             status_reveal_error: None,
+            status_font_error: None,
             startup_notes: Vec::new(),
             startup_note_text: Vec::new(),
             status_startup_note_text: Vec::new(),
@@ -1934,8 +2002,7 @@ impl Default for UiState {
             floating: Vec::new(),
             tab_document: None,
             draw_mode: 0,
-            home_view: RecentView::default(),
-            home_sort: RecentSort::default(),
+            home_view: RecentView::List,
             actions: crate::panels::actions::default_list(),
             action_set: None,
             actions_panel: Default::default(),
@@ -1975,6 +2042,7 @@ impl Default for UiState {
             flattener_preview: Default::default(),
             fold_preview: Default::default(),
             color_guide_limit: String::new(),
+            color_guide_plain_colors: true,
             color_guide_base: None,
             color_guide_spot: None,
             align_to: Default::default(),
@@ -2049,6 +2117,8 @@ impl Default for UiState {
             properties_panel: Default::default(),
             transform_panel: Default::default(),
             parametric_shape_resize: None,
+            parallel_offset_shown_pass: None,
+            parallel_offset_preview: None,
             path_length_panel: Default::default(),
             hidden_parts: BTreeSet::new(),
             popup_views: Default::default(),
@@ -2105,18 +2175,18 @@ mod tests {
     fn an_infinite_canvas_steps_past_the_standard_zoom_range() {
         let infinite = CanvasKind::Infinite;
         let (min, max) = infinite.zoom_range();
-        assert!(next_zoom(640.0, true, None, infinite) > 640.0, "zooms in past 64,000%");
-        assert!(next_zoom(0.0313, false, None, infinite) < 0.0313, "zooms out past 3.13%");
-        assert_eq!(next_zoom(640.0, true, None, CanvasKind::Standard), 640.0, "a standard canvas stops at 64,000%");
-        assert_eq!(next_zoom(max, true, None, infinite), max, "the greatest zoom stays");
-        assert_eq!(next_zoom(min, false, None, infinite), min, "the least zoom stays");
+        assert!(next_zoom(640.0, true, None, infinite, false) > 640.0, "zooms in past 64,000%");
+        assert!(next_zoom(0.0313, false, None, infinite, false) < 0.0313, "zooms out past 3.13%");
+        assert_eq!(next_zoom(640.0, true, None, CanvasKind::Standard, false), 640.0, "a standard canvas stops at 64,000%");
+        assert_eq!(next_zoom(max, true, None, infinite, false), max, "the greatest zoom stays");
+        assert_eq!(next_zoom(min, false, None, infinite, false), min, "the least zoom stays");
         assert_eq!(zoom_label(min, None), "0.0001%", "the least zoom does not read 0%");
         assert_eq!(zoom_label(0.005, None), "0.5%");
         assert_eq!(zoom_label(0.0313, None), "3.13%", "a zoom of 1% or more keeps two decimals");
         // Every step stays in the range and moves the way asked.
         let mut z = 1.0;
         for _ in 0..INFINITE_RUNGS.len() {
-            let up = next_zoom(z, true, None, infinite);
+            let up = next_zoom(z, true, None, infinite, false);
             assert!(up >= z && up <= max, "{z} → {up}");
             z = up;
         }
@@ -2124,5 +2194,14 @@ mod tests {
         let saved = vectorcraft_engine::doc::SavedView { name: "Far".into(), center: Point::new(3.0e8, 0.0), zoom: 5000.0, rotation: 0.0 };
         assert_eq!(View::saved(&saved, infinite).map(|v| v.zoom), Some(5000.0));
         assert_eq!(View::saved(&saved, CanvasKind::Standard).map(|v| v.zoom), Some(640.0));
+    }
+
+    #[test]
+    fn large_canvas_zoom_allows_stepping_down_to_0_31_percent() {
+        assert_eq!(next_zoom(0.0313, false, None, CanvasKind::Standard, true), 0.025);
+        assert_eq!(next_zoom(0.025, false, None, CanvasKind::Standard, true), 0.01667);
+        assert_eq!(next_zoom(0.00417, false, None, CanvasKind::Standard, true), 0.00313);
+        assert_eq!(next_zoom(0.00313, false, None, CanvasKind::Standard, true), 0.00313);
+        assert_eq!(next_zoom(0.00313, true, None, CanvasKind::Standard, true), 0.00417);
     }
 }

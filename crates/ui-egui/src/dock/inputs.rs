@@ -100,7 +100,10 @@ pub(super) fn panel(app: &VectorcraftApp, ctx: &Context, id: &str) -> u64 {
                         doc.menu,
                     )
                 }),
-                borrowed(ctx, "screen-export-presets", &prefs.screen_export_presets),
+                (
+                    borrowed(ctx, "screen-export-presets", &prefs.screen_export_presets),
+                    borrowed(ctx, "last-screen-export", &prefs.last_screen_export),
+                ),
                 session.documents().iter().map(|doc| doc.uid).collect::<Vec<_>>(),
                 file_capabilities(app),
                 (prefs.export_for_screens_extended, vectorcraft_render::effects::stroke::trim_key()),
@@ -218,6 +221,8 @@ pub(super) fn panel(app: &VectorcraftApp, ctx: &Context, id: &str) -> u64 {
                 }),
                 panels::layers::by_xml_id(app),
                 vectorcraft_render::effects::stroke::trim_key(),
+                // The Opacity control shows and sets the opacity of picked gradient mesh points.
+                panels::layers::opacity_points(app),
             ),
         ),
         "docInfo" => generation(ctx, id, (ui.doc_info.selection_only, ui.doc_info.category.clone())),
@@ -273,7 +278,7 @@ pub(super) fn panel(app: &VectorcraftApp, ctx: &Context, id: &str) -> u64 {
 }
 
 /// Pending work must get another real body pass even if its inputs stay the same.
-pub(super) fn pending(app: &VectorcraftApp, ctx: &Context, id: &str) -> bool {
+pub(crate) fn pending(app: &VectorcraftApp, ctx: &Context, id: &str) -> bool {
     let ui = &app.ui;
     match id {
         "anchorInspector" => app.addon_panels.options_focus.is_some(),
@@ -285,7 +290,11 @@ pub(super) fn pending(app: &VectorcraftApp, ctx: &Context, id: &str) -> bool {
             .is_some_and(|doc| doc.saving.is_some() && (doc.reveal_save.0 || doc.reveal_save.1)),
         "character" => app.character_focus.is_some() || (ui.snap_to_glyph_options && ui.snap_to_glyph_reveal),
         "gradient" => panels::gradient::memo_pending(app),
-        "separations" => ui.color_settings_scroll || panels::separations::ink_readout_pending(app, ctx),
+        "separations" => {
+            ui.color_settings_scroll
+                || app.session.active().is_some_and(|st| app.plate_reads.reads(st.uid))
+                || panels::separations::ink_readout_pending(app, ctx)
+        }
         "transform" => panels::transform::memo_pending(app, ctx),
         "properties" => {
             ui.properties_panel.memo_pending()
@@ -386,7 +395,7 @@ pub(crate) fn transform(app: &VectorcraftApp) -> impl PartialEq + Send + Sync + 
         app.ui.screen_mode,
         panels::part_hidden(app, "xf-hide-options"),
         prefs.use_registration_point_for_symbol,
-        prefs.constrain_proportions,
+        (prefs.constrain_proportions, prefs.transform_unit_steps),
         prefs.transform_panel_patterns.clone(),
         prefs.transform_pattern_tiles,
         (prefs.scale_corners, prefs.scale_strokes, prefs.show_on_shape_creation),

@@ -8,7 +8,8 @@
 //! So has a panel whose Hide Options leaves the setting out: Show Options in the panel's menu brings it back.
 //!
 //! The palette lists a command once, so a window takes one row of a search: its own result or the setting that matches
-//! the query best.
+//! the query best. A setting that is also an option of a panel ([`super::panel_options`]) has the option's row, whose
+//! pick changes it.
 
 use std::collections::{HashMap, HashSet};
 
@@ -30,7 +31,7 @@ type Name = (String, String);
 
 /// The place of these results among results that match a query equally well: after every command ([`super::tie_order`]),
 /// the settings of Preferences pages and panels first, then those of dialogs, then those of effects.
-const PANEL_ORDER: u8 = 6;
+pub(super) const PANEL_ORDER: u8 = 6;
 const DIALOG_ORDER: u8 = 7;
 const EFFECT_ORDER: u8 = 8;
 
@@ -138,6 +139,27 @@ const PANELS: &[(&str, &[&str])] = &[
         ],
     ),
     ("blend", &["Spacing:", "Distance:", "Steps:", "Orientation:", "Direction:", "Type:", "Ramp:", "Shift:", "Create Spine:"]),
+    (
+        "mockup",
+        &[
+            "Bend Down:",
+            "Bend Across:",
+            "Relief:",
+            "Top Left X:",
+            "Top Left Y:",
+            "Top Right X:",
+            "Top Right Y:",
+            "Bottom Right X:",
+            "Bottom Right Y:",
+            "Bottom Left X:",
+            "Bottom Left Y:",
+            "Horizontal:",
+            "Vertical:",
+            "Width:",
+            "Height:",
+            "Rotation:",
+        ],
+    ),
     (
         "repeater",
         &[
@@ -708,6 +730,7 @@ const DIALOGS: &[Dialog] = &[
             "Export to:",
             "Include Bleed",
             "Include Artboard Fill",
+            "Export to the Document's Folder",
             "Open Location after Export",
             "Create Sub-folders",
             "Folders:",
@@ -1381,7 +1404,7 @@ fn setting_shown(app: &VectorcraftApp, target: &str, label: &str) -> bool {
         ("panel:imageTrace", "AI Enlarge") => crate::ai_enlarge::offered(app),
         ("file.print", "PPD:") => !cfg!(target_arch = "wasm32"),
         ("file.print", "Send PDF directly (bypass driver)") => cfg!(windows) && app.services.print.is_some(),
-        ("file.exportForScreens", "Export to:" | "Open Location after Export") => !crate::io::is_web(app),
+        ("file.exportForScreens", "Export to:" | "Export to the Document's Folder" | "Open Location after Export") => !crate::io::is_web(app),
         ("file.exportForScreens", "Create Sub-folders") => !prefs.export_for_screens_extended,
         ("file.exportForScreens", "Folders:" | "Export Preset:" | "Start at:" | "Preset:") => prefs.export_for_screens_extended,
         ("ui.packageDialog", "Location") => !crate::io::is_web(app),
@@ -1434,12 +1457,12 @@ fn in_group(lang: Lang, heading: &'static str, label: &'static str) -> Name {
 }
 
 /// The English name of the result `e`.
-fn english_of(e: &HelpEntry) -> &str {
+pub(super) fn english_of(e: &HelpEntry) -> &str {
     e.english().unwrap_or_else(|| e.label()).as_str()
 }
 
 /// A row's label without the colon or ellipsis that ends it.
-fn plain(label: &str) -> &str {
+pub(super) fn plain(label: &str) -> &str {
     without_ellipsis(label.trim_end().trim_end_matches([':', '：']).trim_end())
 }
 
@@ -1457,10 +1480,10 @@ struct Setting<'a> {
 }
 
 /// The label of a setting's result.
-const SETTING_NAME: &str = tl_later!("{setting}, in {window}");
+pub(super) const SETTING_NAME: &str = tl_later!("{setting}, in {window}");
 
 /// `template` ([`SETTING_NAME`] or its translation) for `setting` in `window`.
-fn named(template: &str, setting: &str, window: &str) -> String {
+pub(super) fn named(template: &str, setting: &str, window: &str) -> String {
     fmt(template, &[("setting", setting), ("window", window)])
 }
 

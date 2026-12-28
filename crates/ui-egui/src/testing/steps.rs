@@ -263,6 +263,10 @@ pub mod dialogs {
     }
 
     pub mod confirm {
+        pub fn open_message(app: &crate::VectorcraftApp) -> Option<(String, String)> {
+            crate::dialogs::confirm::open_message(app)
+        }
+
         pub fn open_question(app: &crate::VectorcraftApp) -> Option<(String, String, String)> {
             crate::dialogs::confirm::open_question(app)
         }
@@ -289,7 +293,7 @@ pub mod dialogs {
     }
 
     pub mod export_for_screens {
-        pub use crate::dialogs::export_for_screens::KIND;
+        pub use crate::dialogs::export_for_screens::{Exports, KIND, params};
     }
 
     pub mod host {
@@ -331,7 +335,7 @@ pub mod dialogs {
         }
 
         pub mod adjustment {
-            pub const KEY: &str = crate::dialogs::repeater_style::adjustment::KEY;
+            pub const KEY: &str = vectorcraft_ui_dialogs::repeater_style::adjustment::testing::KEY;
         }
     }
 
@@ -381,7 +385,7 @@ pub mod dialogs {
     }
 
     pub mod transform_each {
-        pub const EACH_KEY: craft::ui::runtime::memory::SaveKey = crate::dialogs::transform_each::EACH_KEY;
+        pub const EACH_KEY: craft::ui::runtime::memory::SaveKey = vectorcraft_ui_dialogs::transform_each::testing::EACH_KEY;
 
         pub fn open(app: &mut crate::VectorcraftApp) {
             crate::dialogs::transform_each::open(app);
@@ -500,6 +504,11 @@ pub mod panels {
         crate::panels::current_stroke(app)
     }
 
+    /// A panel's live edit, let go.
+    pub fn released_live_run(app: &mut crate::VectorcraftApp, label: &str, cmd: &str, params: serde_json::Value) -> Result<(), String> {
+        crate::panels::try_live_run(app, label, cmd, params, crate::panels::Live::Released)
+    }
+
     pub fn swatch_paint_params(p: &vectorcraft_color::Paint) -> serde_json::Value {
         crate::panels::swatch_paint_params(p)
     }
@@ -557,6 +566,10 @@ pub mod panels {
     }
 
     pub mod color_wheel {
+        pub fn display_hsb(cms: &vectorcraft_color::cms::Cms, c: &vectorcraft_color::Color) -> [f32; 3] {
+            crate::panels::color_wheel::display_hsb(cms, c)
+        }
+
         pub fn run(app: &mut crate::VectorcraftApp, id: &str, params: &serde_json::Value) -> Option<Result<serde_json::Value, String>> {
             crate::panels::color_wheel::run(app, id, params)
         }

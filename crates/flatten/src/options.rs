@@ -1,7 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
 use vectorcraft_doc::appearance::AppearanceItem;
-use vectorcraft_doc::brush_room;
 use vectorcraft_doc::overprint::{DiscardWhite, image_overprints_whole};
 use vectorcraft_doc::pattern::uses_pattern;
 
@@ -158,12 +157,20 @@ pub struct FlattenOptions {
     /// one stays in its layer, as with a clipping layer. Not a preset option.
     #[serde(skip)]
     pub clip_layer_groups: Vec<NodeId>,
+    /// The clipping layers whose clipping paths are targets of this flattening.
+    #[serde(skip)]
+    pub target_clip_layers: Vec<NodeId>,
     /// The flat art of a layer goes in the layer, as Object › Flatten Transparency puts it, so a
     /// layer that paints nothing counts as the objects in it, and one that flattens with
     /// transparency of its own stays out of a layer that prints, shows or is a template where it
     /// differs. Off for exports. Not a preset option.
     #[serde(skip)]
     pub in_layers: bool,
+    /// The flat art replaces the objects in the document, so the flattening fails when a geometry
+    /// effect of one of them could not be applied in full. Off for exports and the Flattener Preview,
+    /// which show the art as the canvas draws it. Not a preset option.
+    #[serde(skip)]
+    pub whole_effects: bool,
     /// The document is a plate of PostScript separations: every color is the gray of one ink's
     /// coverage. Overprinting gradients and images that flatten leave the ink under them where they
     /// have none, and flat colors stay grays. Not a preset option.
@@ -227,7 +234,9 @@ impl FlattenOptions {
             converts_process: false,
             converted_spots: BTreeSet::new(),
             clip_layer_groups: vec![],
+            target_clip_layers: vec![],
             in_layers: false,
+            whole_effects: false,
             plate: false,
         }
     }
@@ -538,7 +547,7 @@ impl<'a> Painters<'a> {
             spots,
             converts,
             converted_spots,
-            symbols: d.symbol_boxes().with_brush_art(),
+            symbols: d.symbol_boxes().with_brush_art(vectorcraft_brush::instance_reach),
         };
         for layer in &d.layers {
             out.add(layer, transparent, None);
@@ -549,21 +558,11 @@ impl<'a> Painters<'a> {
     }
 
     /// Where `n` can paint ([`reach`]), grown by as far as the art of its brushed strokes can
-    /// paint past them ([`brush_room::room`], as the renderer culls a brushed path), and for
+    /// paint past them ([`vectorcraft_brush::reach`], as the renderer culls a brushed path), and for
     /// art drawn from elsewhere (symbol instances and the like) or with effects, where the renderer
     /// draws it, geometry effects included.
     fn reach(&self, n: &Node, drawn_elsewhere: bool) -> Option<Rect> {
-        let tip = brush_room::tip(n);
-        let brush_pad = n
-            .appearance
-            .items
-            .iter()
-            .filter(|i| i.visible())
-            .filter_map(|i| match i {
-                AppearanceItem::Stroke(s) if s.brush.is_some() => Some(brush_room::room(s.brush_weight(), tip)),
-                _ => None,
-            })
-            .fold(0.0_f64, f64::max);
+        let brush_pad = vectorcraft_brush::reach(&self.symbols, n);
         let own = reach(n).map(|r| r.inflate(brush_pad, brush_pad));
         let effects = !n.appearance.effects.is_empty() || n.appearance.items.iter().any(|i| !i.effects().is_empty());
         if !drawn_elsewhere && !effects {
@@ -595,12 +594,12 @@ impl<'a> Painters<'a> {
         let mut drawn_elsewhere = false;
         match &n.kind {
             NodeKind::Layer { .. } | NodeKind::Group { .. } => {
-                // The members after a clipping path paint only inside its bounds, unless the
+                // The members a clipping path clips paint only inside its bounds, unless the
                 // group's or layer's own effects draw them elsewhere. The clipping path itself is
                 // added with the clip around the group.
                 let own_effects = !n.appearance.effects.is_empty() || n.appearance.items.iter().any(|i| !i.effects().is_empty());
-                let clips = n.clips() && !own_effects;
-                let inner = match n.children().and_then(|c| c.first()).filter(|_| clips) {
+                let clip_at = n.clipping_path_index().filter(|_| !own_effects);
+                let inner = match clip_at.and_then(|at| n.children()?.get(at)) {
                     Some(path) => {
                         let bounds = effects::clip_outline(path).map(|(p, _)| craft_geom::kurbo::Shape::bounding_box(&p).inflate(1.0, 1.0));
                         // A clipping path without an outline shows nothing.
@@ -613,7 +612,7 @@ impl<'a> Painters<'a> {
                     None => clip,
                 };
                 for (i, c) in n.children().into_iter().flatten().enumerate() {
-                    self.add(c, transparent, if clips && i == 0 { clip } else { inner });
+                    self.add(c, transparent, if clip_at == Some(i) { clip } else { inner });
                 }
             }
             NodeKind::Path { .. } | NodeKind::Compound { .. } => {}
@@ -873,6 +872,31 @@ mod tests {
         assert!(near <= 4, "{near} candidates");
         let found: Vec<NodeId> = painters.near(Rect::new(0.0, 9_990.0, 5.0, 9_995.0)).map(|p| p.0).collect();
         assert_eq!(found.len(), 1, "the last box");
+    }
+
+    /// A line is counted as painting as far as its brush does: 50 pt to each side with a 100 pt nib,
+    /// past the 24 pt every brush on a 1 pt stroke is given.
+    #[test]
+    fn a_brushed_line_paints_as_far_as_its_nib_reaches() {
+        let mut d = Document::new(200.0, 200.0);
+        let mut lib = vectorcraft_brush::library(&d);
+        let Some(vectorcraft_brush::BrushKind::Calligraphic(c)) = lib.iter_mut().find(|b| b.name == "3 pt. Round").map(|b| &mut b.kind) else {
+            panic!("the 3 pt. Round brush")
+        };
+        c.size = 100.0;
+        vectorcraft_brush::store(&mut d, &lib);
+        let mut n = Node::path(
+            d.alloc_id(),
+            shapes::line((100.0, 40.0).into(), (100.0, 60.0).into()),
+            Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0),
+        );
+        n.appearance.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
+        let layer = d.layers[0].id;
+        let id = d.insert(Some(layer), 0, n).unwrap();
+        let none = BTreeSet::new();
+        let painters = Painters::of(&d, false, &none, &|_| false);
+        let found: Vec<NodeId> = painters.near(Rect::new(55.0, 45.0, 60.0, 55.0)).map(|p| p.0).collect();
+        assert_eq!(found, [id], "40 pt left of the line, under its nib");
     }
 
     #[test]

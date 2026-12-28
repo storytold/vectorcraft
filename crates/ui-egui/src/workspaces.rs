@@ -187,17 +187,25 @@ impl Workspaces {
     /// Read the workspaces of a file saved before [`WorkspaceSet`]: `saved` holds the keys
     /// `workspace` (the current name), `custom_workspaces` and `workspace_changes`. A saved name
     /// that is a built-in's is refused and reported; a remembered layout whose name no workspace
-    /// has is dropped, and one per workspace is kept whatever the case.
-    pub(crate) fn from_legacy(saved: &Value, order: &[DockTab]) -> (Workspaces, Outcome) {
+    /// has is dropped, and one per workspace is kept whatever the case. A setting of a workspace
+    /// that cannot be read gets its default, and its key is in the list returned.
+    pub(crate) fn from_legacy(saved: &Value, order: &[DockTab]) -> (Workspaces, Outcome, Vec<String>) {
         let mut out = Workspaces::default();
+        let mut unread = Vec::new();
         let mut outcome = Outcome { intact: true, converted: false };
         let list = |key: &str| saved.get(key).and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]);
         let name_of = |v: &Value| v.get("name").and_then(Value::as_str).unwrap_or_default().to_string();
-        let read = |v: &Value, outcome: &mut Outcome| -> (WorkspaceRecord, Option<DockWorkspace<String>>) {
-            let mut record = serde_json::from_value::<WorkspaceRecord>(v.clone()).unwrap_or_else(|_| {
-                outcome.intact = false;
-                WorkspaceRecord::default()
-            });
+        let mut read = |list: &str, v: &Value, outcome: &mut Outcome| -> (WorkspaceRecord, Option<DockWorkspace<String>>) {
+            let mut record = match v.as_object().and_then(crate::settings::read_values::<WorkspaceRecord>) {
+                Some((record, keys)) => {
+                    unread.extend(keys.into_iter().map(|key| format!("{list}.{key}")));
+                    record
+                }
+                None => {
+                    unread.push(list.to_owned());
+                    WorkspaceRecord::default()
+                }
+            };
             crate::layout_migration::assign_toolbar_ids(&mut record.toolbars);
             let (layout, converted) = crate::layout_migration::legacy_layout(v, order);
             *outcome = outcome.and(converted);
@@ -205,7 +213,7 @@ impl Workspaces {
             (record, converted.converted.then_some(layout))
         };
         for v in list("custom_workspaces") {
-            let (record, layout) = read(v, &mut outcome);
+            let (record, layout) = read("custom_workspaces", v, &mut outcome);
             let layout = layout.unwrap_or_else(|| crate::panel_docking::default_workspace(&[]));
             match out.set.save(&name_of(v), layout, chrome_of(&record), WorkspaceKeeps::NONE) {
                 Ok(id) => {
@@ -219,13 +227,13 @@ impl Workspaces {
             if out.edited.contains_key(&id) {
                 continue;
             }
-            let (record, layout) = read(v, &mut outcome);
+            let (record, layout) = read("workspace_changes", v, &mut outcome);
             out.set.edited.insert(id.clone(), layout.unwrap_or(own));
             out.remember(&id, record);
         }
         let current = saved.get("workspace").and_then(Value::as_str).and_then(|n| resolve(&out.set, n)).map(|w| w.id.clone());
         out.set.current = current.unwrap_or_else(|| ESSENTIALS_ID.into());
-        (out, outcome)
+        (out, outcome, unread)
     }
 }
 
@@ -366,11 +374,13 @@ pub fn sync_touch_workspace(app: &mut VectorcraftApp, touch_screen: bool) {
                 app.ui.touch_workspace_restore = Some(current_name(&app.ui).to_string());
             }
             // Touch is built in, so the switch finds it.
+            crate::shortcuts::switches::end_views(app, &["view.rulers"]);
             let _ = switch(app, TOUCH);
         }
     } else if app.ui.touch_workspace_restore.is_some() && is_current(&app.ui, TOUCH) {
         let back = app.ui.touch_workspace_restore.take().filter(|n| find(&app.ui, n).is_some()).unwrap_or_else(|| ESSENTIALS.to_string());
         // `back` names a workspace that exists (or Essentials), so the switch finds it.
+        crate::shortcuts::switches::end_views(app, &["view.rulers"]);
         let _ = switch(app, &back);
     } else if !auto {
         app.ui.touch_workspace_restore = None;
@@ -489,6 +499,10 @@ fn refusal(e: WorkspaceError, name: &str) -> String {
 
 /// Switch to workspace `key` as it was left (its changes since it was saved), else as saved.
 pub fn switch(app: &mut VectorcraftApp, key: &str) -> Result<String, String> {
+    crate::panel_docking::keeping_artcraft_library_shut(app, false, |app| switch_layout(app, key))
+}
+
+fn switch_layout(app: &mut VectorcraftApp, key: &str) -> Result<String, String> {
     let ui = &mut app.ui;
     let (id, name) =
         find(ui, key).map(|w| (w.id.clone(), w.name.clone())).ok_or_else(|| format!("unknown workspace (one of {})", names(ui).join(", ")))?;
@@ -522,6 +536,10 @@ fn close_stale_flyout(ui: &mut UiState) {
 
 /// Reset the current workspace to the way it was saved, dropping its changes.
 pub fn reset(app: &mut VectorcraftApp) -> String {
+    crate::panel_docking::keeping_artcraft_library_shut(app, false, reset_layout)
+}
+
+fn reset_layout(app: &mut VectorcraftApp) -> String {
     let ui = &mut app.ui;
     let id = ui.workspaces.set.current.clone();
     // The current workspace is always one the set has (`sanitize`); an unknown one has nothing to reset.
@@ -873,7 +891,13 @@ pub(crate) fn for_script(ui: &UiState) -> Box<dyn ScriptWorkspaces> {
 /// after it, which may rest on it. The status bar and the run's report then show why. → that error.
 pub(crate) fn apply_script_changes(app: &mut VectorcraftApp) -> Option<String> {
     let changes = app.session.take_script_workspace_changes();
-    let error = changes.iter().find_map(|change| apply_script_change(app, change).err())?;
+    // Every command comes here, also the person's.
+    if changes.is_empty() {
+        return None;
+    }
+    let error = crate::panel_docking::keeping_artcraft_library_shut(app, true, |app| {
+        changes.iter().find_map(|change| apply_script_change(app, change).err())
+    })?;
     app.session.report_script_workspace_error(&error);
     app.status(error.clone());
     Some(error)
@@ -884,6 +908,10 @@ fn apply_script_change(app: &mut VectorcraftApp, change: &WorkspaceChange) -> Re
     let saved_again = id.as_ref().zip(change.saved).is_some_and(|(id, saved)| app.ui.workspace_saves.of(id, &change.call) != saved);
     if id != change.id || new_id != change.new_id || saved_again {
         return Err("The workspaces changed while the script ran, so its other changes to them were left out".into());
+    }
+    if !matches!(&change.call, WorkspaceCall::Delete(_)) {
+        // Restore the rulers setting before the workspace saves or replaces it.
+        crate::shortcuts::switches::end_views(app, &["view.rulers"]);
     }
     match &change.call {
         WorkspaceCall::Save(name) => save_as(&mut app.ui, name),
@@ -1383,8 +1411,9 @@ mod tests {
             "custom_workspaces": [{"name": "Mine"}, {"name": "painting"}],
             "workspace_changes": [{"name": "MINE", "controlBar": true}, {"name": "mine", "controlBar": false}, {"name": "Gone"}],
         });
-        let (w, outcome) = Workspaces::from_legacy(&file, &[]);
+        let (w, outcome, unread) = Workspaces::from_legacy(&file, &[]);
         assert!(!outcome.intact, "the built-in's name was refused");
+        assert!(unread.is_empty(), "{unread:?}");
         assert_eq!(w.set.saved.len(), 1);
         let id = w.set.saved[0].id.clone();
         assert_eq!(w.edit_order, std::slice::from_ref(&id));

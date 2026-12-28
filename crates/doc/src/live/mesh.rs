@@ -30,6 +30,8 @@ pub struct MeshPoint {
     pub tint: f32,
 }
 
+type CornerColor<'a> = (Color, Option<&'a str>, f32);
+
 fn is_one(t: &f32) -> bool {
     *t == 1.0
 }
@@ -80,6 +82,8 @@ pub struct MeshQuad {
 pub struct MeshPiece {
     /// Source patch (row, column), before tessellation or joining.
     pub patch: (usize, usize),
+    /// Where in the patch the color is taken, 0..1 along its columns and its rows.
+    pub uv: (f64, f64),
     pub pts: Vec<Point>,
     pub paint: Paint,
     pub opacity: f32,
@@ -1396,6 +1400,20 @@ impl GradientMesh {
             .to_point()
     }
 
+    /// How much patch (r, c) spreads its local (u, v) out there, as an area with a sign (the
+    /// determinant of the derivative of [`Self::eval`]). The sign changes where the patch turns over.
+    pub(crate) fn turn_at(&self, (r, c): (usize, usize), u: f64, v: f64) -> f64 {
+        use craft_geom::kurbo::ParamCurveDeriv;
+        let (rows, cols) = ([self.edge_u(r, c), self.edge_u(r + 1, c)], [self.edge_v(r, c), self.edge_v(r, c + 1)]);
+        // The derivative at `t` along the edges `with`, `s` of the way from the first to the second.
+        // The edges `across` join their starts and their ends.
+        let along = |with: [CubicBez; 2], across: [CubicBez; 2], t: f64, s: f64| {
+            let [near, far] = with.map(|edge| edge.deriv().eval(t).to_vec2() - (edge.p3 - edge.p0));
+            (1.0 - s) * near + s * far + (across[1].eval(s) - across[0].eval(s))
+        };
+        along(rows, cols, u, v).cross(along(cols, rows, v, u))
+    }
+
     /// Returns the bilinear color and opacity of patch (r, c) at local (u, v).
     /// The swatch mix uses only corners with positive weight. It requires a swatch link, and each
     /// contributing corner must either share that swatch and color model or be unlinked paper
@@ -1424,11 +1442,17 @@ impl GradientMesh {
             [&self.points[self.idx(r, c)], &self.points[self.idx(r, c + 1)], &self.points[self.idx(r + 1, c)], &self.points[self.idx(r + 1, c + 1)]];
         let w = [(1.0 - u) * (1.0 - v), u * (1.0 - v), (1.0 - u) * v, u * v];
         let op = q.iter().zip(w).map(|(p, w)| p.opacity * w as f32).sum();
+        let (color, link) = Self::mix_colors(q.map(|p| (p.color, p.swatch.as_deref(), p.tint)), w);
+        (color, op, link)
+    }
+
+    /// Mix the colors and links of the four patch corners using their bilinear weights.
+    pub fn mix_colors(q: [(Color, Option<&str>, f32); 4], w: [f64; 4]) -> (Color, Option<(&str, f32)>) {
         if let Some((name, color, tint)) = Self::linked_mix(q, w) {
-            return (color, op, Some((name, tint)));
+            return (color, Some((name, tint)));
         }
         let cmyk: Option<Vec<[f32; 4]>> =
-            q.iter().map(|p| if let Color::Cmyk { c, m, y, k } = p.color { Some([c, m, y, k]) } else { None }).collect();
+            q.iter().map(|&(color, _, _)| if let Color::Cmyk { c, m, y, k } = color { Some([c, m, y, k]) } else { None }).collect();
         if let Some(inks) = cmyk {
             let mut mix = [0.0f32; 4];
             for (ink, w) in inks.iter().zip(w) {
@@ -1437,44 +1461,41 @@ impl GradientMesh {
                 }
             }
             let [c, m, y, k] = mix;
-            return (Color::Cmyk { c, m, y, k }, op, None);
+            return (Color::Cmyk { c, m, y, k }, None);
         }
-        let grey: Option<Vec<f32>> = q.iter().map(|p| if let Color::Gray { k } = p.color { Some(k) } else { None }).collect();
+        let grey: Option<Vec<f32>> = q.iter().map(|&(color, _, _)| if let Color::Gray { k } = color { Some(k) } else { None }).collect();
         if let Some(ks) = grey {
-            return (Color::Gray { k: ks.iter().zip(w).map(|(k, w)| k * w as f32).sum() }, op, None);
+            return (Color::Gray { k: ks.iter().zip(w).map(|(k, w)| k * w as f32).sum() }, None);
         }
         // Corners of one RGB color show it as it is, also where the display can't.
-        let mut corners = q.iter().zip(w).filter(|(_, w)| *w > 0.0).map(|(p, _)| p.color);
+        let mut corners = q.iter().zip(w).filter(|(_, w)| *w > 0.0).map(|(&(color, _, _), _)| color);
         if let Some(color @ Color::Rgb { .. }) = corners.next()
             && corners.all(|c| c == color)
         {
-            return (color, op, None);
+            return (color, None);
         }
         let mut rgb = [0.0f32; 3];
-        for (p, w) in q.iter().zip(w) {
-            for (ch, x) in rgb.iter_mut().zip(p.color.to_rgb()) {
+        for ((color, _, _), w) in q.into_iter().zip(w) {
+            for (ch, x) in rgb.iter_mut().zip(color.to_rgb()) {
                 *ch += x * w as f32;
             }
         }
-        (Color::from_display_rgb(rgb), op, None)
+        (Color::from_display_rgb(rgb), None)
     }
 
-    fn linked_mix(q: [&MeshPoint; 4], w: [f64; 4]) -> Option<(&str, Color, f32)> {
-        let (name, ink) = q.iter().copied().zip(w).find_map(|(p, w)| {
-            let name = p.swatch.as_deref()?;
-            (w > 0.0).then_some((name, p.color))
-        })?;
-        let corners = || q.iter().zip(w).filter(|(_, w)| *w > 0.0);
+    fn linked_mix(q: [CornerColor<'_>; 4], w: [f64; 4]) -> Option<(&str, Color, f32)> {
+        let corners = || q.into_iter().zip(w).filter(|(_, w)| *w > 0.0);
+        let (name, ink) = corners().find_map(|((color, swatch, _), _)| Some((swatch?, color)))?;
         let mut tint = 0.0;
         let mut mix = [0.0f32; 4];
-        for (p, w) in corners() {
-            let shown = match p.swatch.as_deref() {
-                Some(s) if s == name && p.color.model() == ink.model() => p.color,
-                None if crate::overprint::is_white(&Paint::solid(p.color)) => ink.tinted(0.0),
+        for ((color, swatch, corner_tint), w) in corners() {
+            let shown = match swatch {
+                Some(s) if s == name && color.model() == ink.model() => color,
+                None if crate::overprint::is_white(&Paint::solid(color)) => ink.tinted(0.0),
                 _ => return None,
             };
-            if p.swatch.is_some() {
-                tint += p.tint * w as f32;
+            if swatch.is_some() {
+                tint += corner_tint * w as f32;
             }
             let channels = match shown {
                 Color::Cmyk { c, m, y, k } => [c, m, y, k],
@@ -1660,8 +1681,9 @@ impl GradientMesh {
                     .chain((j0 + 1..=bottom).rev().map(|j| at(i0, j)))
                     .collect();
                 let half = side as f64 / 2.0;
-                let (paint, opacity) = self.paint_at(r, c, (i0 as f64 + half) / n as f64, (j0 as f64 + half) / n as f64);
-                out.push(MeshPiece { patch: (r, c), pts, paint, opacity });
+                let uv = ((i0 as f64 + half) / n as f64, (j0 as f64 + half) / n as f64);
+                let (paint, opacity) = self.paint_at(r, c, uv.0, uv.1);
+                out.push(MeshPiece { patch: (r, c), uv, pts, paint, opacity });
             }
         }
     }
@@ -1669,7 +1691,8 @@ impl GradientMesh {
     /// The side, in quads, of the blocks [`Self::pieces`] joins patch (r, c) into, cut into
     /// `n`×`n` `quads`: the largest divisor of `n` that keeps the color, opacity and linked tint
     /// changing by at most one 8-bit step across a block. 1 (no joining) where the patch folds over
-    /// itself, as the outline of a block across the fold wouldn't fill it as its quads do.
+    /// itself, as the outline of a block across the fold wouldn't fill it as its quads do. Where the
+    /// pieces keep their inks ([`crate::with_mesh_inks`]), each linked swatch's tint counts too.
     fn block_side(&self, r: usize, c: usize, n: usize, quads: &[MeshQuad]) -> usize {
         let corner = |dr: usize, dc: usize| self.points.get(self.idx(r + dr, c + dc));
         let (Some(p00), Some(p01), Some(p10), Some(p11)) = (corner(0, 0), corner(0, 1), corner(1, 0), corner(1, 1)) else {
@@ -1677,6 +1700,10 @@ impl GradientMesh {
         };
         // Corners all in CMYK mix in their inks ([`Self::color_at`]); the RGB they show is checked too.
         let inks = [p00, p01, p10, p11].iter().all(|p| matches!(p.color, Color::Cmyk { .. }));
+        let links: Vec<&str> = match crate::appearance::kept_links() {
+            Some(has_plate) => [p00, p01, p10, p11].into_iter().filter_map(|p| p.swatch.as_deref()).filter(|n| has_plate(n)).collect(),
+            None => vec![],
+        };
         let channels = |p: &MeshPoint| -> Vec<f32> {
             let mut v = p.color.to_rgb().to_vec();
             if inks && let Color::Cmyk { c, m, y, k } = p.color {
@@ -1685,6 +1712,7 @@ impl GradientMesh {
             v.push(p.opacity);
             // Linked tints can vary even when the displayed color is paper white.
             v.push(if p.swatch.is_some() { p.tint } else { 0.0 });
+            v.extend(links.iter().map(|n| if p.swatch.as_deref() == Some(*n) { p.tint } else { 0.0 }));
             v
         };
         let [a, b, cc, d] = [p00, p01, p10, p11].map(channels);

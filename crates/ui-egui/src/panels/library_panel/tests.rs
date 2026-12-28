@@ -161,6 +161,20 @@ fn a_clicked_library_color_becomes_the_color_guides_base() {
     assert_eq!(crate::panels::color_guide::base_color(&app), teal);
 }
 
+/// A swatch library color clicked with no document open is added nowhere: it does not become the Color Guide's base,
+/// and the error shows in the status line.
+#[test]
+fn a_library_color_clicked_with_no_document_leaves_the_color_guides_base() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    let ctx = context();
+    app.run("window.swatchLibrary", json!({"library": "pastels"})).unwrap();
+    let white = Some(vectorcraft_color::Color::WHITE);
+    app.ui.color_guide_base = white;
+    click(&mut app, &ctx, "Pastel Teal", Modifiers::NONE, 0.0);
+    assert!(app.ui.status.ends_with("no document open"), "{}", app.ui.status);
+    assert_eq!(app.ui.color_guide_base, white);
+}
+
 #[test]
 fn modifier_clicks_select_and_add_to_swatches_adds_the_selection() {
     let mut app = app();
@@ -291,7 +305,7 @@ fn save_dialog_writes_user_libraries_that_the_window_menu_lists() {
     let user_items = |app: &VectorcraftApp| -> Vec<(String, String)> {
         crate::menus::menu_entries(app)
             .into_iter()
-            .filter(|e| e.path == ["Window", "Swatch Libraries", "User Defined"])
+            .filter(|e| e.path == ["Window", "Artwork Libraries", "Swatch Libraries", "User Defined"])
             .map(|e| (e.label, e.command.unwrap_or_default()))
             .collect()
     };

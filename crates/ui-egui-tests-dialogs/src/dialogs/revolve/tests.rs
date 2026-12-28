@@ -369,6 +369,38 @@ fn releasing_a_map_art_box_drag_at_the_press_point_keeps_the_map_exactly() {
     assert_eq!(state.doc, doc_before, "the document is as it was");
 }
 
+/// Map Art with Preview on outlines the surface it shows in red on the artboard; the dialog's other pages do not.
+#[test]
+fn map_art_outlines_its_surface_on_the_artboard_while_previewing() {
+    use craft::ui::dialog::StackDialog as _;
+
+    fn red_lines(panel: &mut crate::tests::panel_harness::Panel) -> usize {
+        let red = |shape: &egui::Shape| match shape {
+            egui::Shape::Path(path) => path.stroke.color == egui::epaint::ColorMode::Solid(egui::Color32::RED),
+            egui::Shape::LineSegment { stroke, .. } => stroke.color == egui::Color32::RED,
+            _ => false,
+        };
+        panel.clipped_shapes().iter().filter(|(_, shape)| red(shape)).count()
+    }
+
+    let (mut panel, _, _) = map_art_panel(&fractional_map());
+    let ctx = panel.ctx().clone();
+    let set = |panel: &mut crate::tests::panel_harness::Panel, key: &str, value: Value| {
+        let done = super::super::three_d::with_fields(&mut panel.app(), |d| d.set_json_field(&ctx, key, value));
+        assert!(matches!(done, Some(Ok(()))), "{key}: {done:?}");
+        settle_panel(panel);
+    };
+    assert!(red_lines(&mut panel) > 0, "the dialog opens with Preview on");
+    // Map Art takes the place of the page tabs until its Done.
+    panel.click("Done");
+    settle_panel(&mut panel);
+    assert_eq!(red_lines(&mut panel), 0, "another page");
+    set(&mut panel, "__page", json!("mapArt"));
+    assert!(red_lines(&mut panel) > 0, "back on Map Art");
+    set(&mut panel, "preview", json!(false));
+    assert_eq!(red_lines(&mut panel), 0, "Preview off");
+}
+
 /// The theme's plot size, as a pass of the app's interface resolves it.
 fn plot_size() -> egui::Vec2 {
     let mut plot = None;
@@ -767,11 +799,12 @@ fn a_3d_dialog_in_a_millimeters_document_shows_its_lengths_in_millimeters() {
 
 #[test]
 fn reset_all_keeps_map_art_and_its_options() {
-    let mut h = drawn(SQUARE, CLASSIC_EXTRUDE);
+    let mut h = drawn(SQUARE, CLASSIC_REVOLVE);
     let maps = json!([{"surface": 1, "symbol": "Mark"}]);
     // The maps and their options as the Map Art page leaves them.
     super::super::three_d::with_fields(&mut h.app(), |d| {
         d.set_field("mapArt", FieldValue::Json(maps.clone()));
+        d.set_field("mapRuns", true.into());
         d.set_field("mapShade", true.into());
         d.set_field("mapInvisible", true.into());
     });
@@ -782,6 +815,7 @@ fn reset_all_keeps_map_art_and_its_options() {
     assert_eq!(h.json("mapArt"), maps, "the maps stay");
     let fields = h.fields();
     assert!(fields.bool("mapShade") == Some(true) && fields.bool("mapInvisible") == Some(true), "Shade Artwork and Invisible Geometry stay");
+    assert_eq!(fields.bool("mapRuns"), Some(true), "the maps stay on the parts of the profile");
     h.cancel();
 }
 

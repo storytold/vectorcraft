@@ -1,22 +1,25 @@
 use std::collections::HashSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
+pub(crate) use vectorcraft_ui_dialogs::panels::swatches::dnd::HeldRows;
+use vectorcraft_ui_dialogs::panels::swatches::dnd::{HeldRow, steps};
 
-use super::{Document, IndexCache, Paint, PanelDrag, REGISTRATION, Swatch, SwatchIndex, Value, VectorcraftApp, json, name_of, swatch_params};
+use super::{Document, IndexCache, Paint, PanelDrag, REGISTRATION, SwatchIndex, Value, VectorcraftApp, json, name_of, swatch_params};
 use crate::panel_drag::{DraggedPattern, SwatchRows, run_with_pattern};
 use craft::color_ui::ui::SwatchKey;
 use craft::keymap::Mods;
 use craft::ui::contract::{DropAt, ReorderMove};
-use vectorcraft_color::SwatchGroup;
 use vectorcraft_engine::{DocState, History, HistoryEntry};
 
-/// Swatches take paints and another document's pattern swatch, and take swatch rows or canvas art from the current
-/// document's current contents.
+/// Swatches take paints other than None and another document's pattern swatch, and take swatch rows or canvas art from
+/// the current document's current contents.
 pub(super) fn accepts(drag: &PanelDrag, document: u64, reverts: u64) -> bool {
     match drag {
         PanelDrag::Paint { rows: Some(rows), .. } => {
             (rows.document, rows.reverts) == (document, reverts) || drag.pattern_to_bring(Some(document)).is_some()
         }
+        // None from a Fill/Stroke proxy or the Color Guide: no swatch can be made of it.
+        PanelDrag::Paint { paint: Paint::None, .. } => false,
         // A pattern paint names a pattern of the contents it was dragged from.
         PanelDrag::Paint { paint: Paint::Pattern { .. }, source: Some((uid, from)), .. } => *uid != document || *from == reverts,
         PanelDrag::Paint { .. } => true,
@@ -90,33 +93,6 @@ pub(super) fn drag_of(start: &DragStart, key: &SwatchKey, names: Vec<String>) ->
     PanelDrag::Paint { paint, params, rows: Some(rows), library: None, source: None }
 }
 
-/// A row dragged from the list as it was when the drag started: its swatch or its colour group.
-#[derive(Clone, PartialEq)]
-enum HeldRow {
-    Swatch(Swatch),
-    Group(SwatchGroup),
-}
-
-impl HeldRow {
-    /// Row `name` of `d`: its swatch, else the color group of that name. With no index, looks directly in `d`.
-    fn of(d: &Document, index: Option<&SwatchIndex>, name: &str) -> Option<Self> {
-        match index.map_or_else(|| d.swatch(name), |index| index.swatch(d, name)) {
-            Some(w) => Some(HeldRow::Swatch(w.clone())),
-            None => index
-                .map_or_else(|| d.swatch_groups.iter().find(|g| g.name == name), |index| index.groups(d, name).next())
-                .cloned()
-                .map(HeldRow::Group),
-        }
-    }
-    /// Whether `d` holds this row unchanged. With no index, looks directly in `d`.
-    fn unchanged_in(&self, d: &Document, index: Option<&SwatchIndex>) -> bool {
-        match self {
-            HeldRow::Swatch(w) => index.map_or_else(|| d.swatch(&w.name), |index| index.swatch(d, &w.name)) == Some(w),
-            HeldRow::Group(g) => index.map_or_else(|| d.swatch_groups.iter().any(|x| x == g), |index| index.groups(d, &g.name).any(|x| x == g)),
-        }
-    }
-}
-
 /// The index that checks `rows` held rows against `d`: `index` when it holds the names of `d`, else an index of `d`
 /// from `cache` for more than one row, else none, so that a single row is looked up directly in `d`.
 fn checking_index(d: &Document, index: &Arc<SwatchIndex>, cache: &IndexCache, rows: usize) -> Option<Arc<SwatchIndex>> {
@@ -127,14 +103,6 @@ fn checking_index(d: &Document, index: &Arc<SwatchIndex>, cache: &IndexCache, ro
     } else {
         None
     }
-}
-
-/// The newest undo step of `st` and the one under it, and the next redo step and the one under it
-/// ([`HistoryEntry::serial`]), 0 for none.
-fn steps(st: &DocState) -> [u64; 4] {
-    let serial = |list: &[HistoryEntry], back: usize| list.len().checked_sub(back).and_then(|i| list.get(i)).map_or(0, HistoryEntry::serial);
-    let h = &st.history;
-    [serial(&h.undo, 1), serial(&h.undo, 2), serial(&h.redo, 1), serial(&h.redo, 2)]
 }
 
 /// A document as a drag from the list finds it: its `uid` and its count of File › Revert
@@ -176,42 +144,6 @@ impl DragStart {
         let back =
             rows.iter().map(|(_, r)| r.as_ref().zip(back.as_ref()).is_some_and(|(r, (d, index))| r.unchanged_in(d, index.as_deref()))).collect();
         HeldRows { uid: self.uid, reverts: self.reverts, doc: Arc::downgrade(&self.doc), steps: self.steps, rows, back }
-    }
-}
-
-/// The rows a drag from the list carries, in the order of its names, and the document (`uid`, and
-/// its count of File › Revert) and the state and undo history they were last checked against. A
-/// row is `None` once a state of the document since the drag started did not hold it unchanged:
-/// deleted, edited, or deleted and made again under its name, also with the same paint.
-#[derive(Clone, Default)]
-pub(crate) struct HeldRows {
-    uid: u64,
-    reverts: u64,
-    doc: Weak<Document>,
-    /// The newest undo step of the document and the one under it, and the next redo step and the
-    /// one under it ([`steps`]).
-    steps: [u64; 4],
-    rows: Vec<(String, Option<HeldRow>)>,
-    /// For each row, whether the document undoing the newest step gives back (that step's
-    /// document) holds it unchanged.
-    back: Vec<bool>,
-}
-
-impl PartialEq for HeldRows {
-    fn eq(&self, other: &Self) -> bool {
-        self.uid == other.uid
-            && self.reverts == other.reverts
-            && self.doc.ptr_eq(&other.doc)
-            && self.steps == other.steps
-            && self.rows == other.rows
-            && self.back == other.back
-    }
-}
-
-impl std::fmt::Debug for HeldRows {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let held: Vec<(&str, bool)> = self.rows.iter().map(|(n, r)| (n.as_str(), r.is_some())).collect();
-        f.debug_struct("HeldRows").field("uid", &self.uid).field("steps", &self.steps).field("held", &held).finish_non_exhaustive()
     }
 }
 

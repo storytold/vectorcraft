@@ -53,18 +53,20 @@ use vectorcraft_doc::hit::{
 };
 use vectorcraft_doc::objects_on_path::is_objects_on_path;
 use vectorcraft_doc::{Node, NodeId, NodeKind, OrientedBox, Scaling, Selection};
-use vectorcraft_effects::preview::{Measure, bounds_in_with, bounds_of_with, box_bounds_with};
+use vectorcraft_effects::preview::{Measure, bounds_in_with, bounds_of_with, box_bounds_with, placed_image_areas};
 
 use crate::bbox::{Handle, in_rotate_zone, move_delta, rotate_for_drag_ticked, scale_for_drag, slide_along};
 use crate::blendwidget::{self, BlendWidgetDrag};
 use crate::corners::{self, CornerDrag, over_widget};
 use crate::drawn::{shown_selection, transform_on_canvas};
+use crate::fit_text::DistanceDrag;
 use crate::guides::level::LevelSnap;
 use crate::guides::ticks::{TickSnap, rotation_ticks};
 use crate::guides::{
     ArtWithoutGuides, Landing, MovedArt, PIXEL_ALIGNED, PointSnap, RotationEdges, Search, ShownTargets, Targets, distance_guides, hold_on_path,
     is_whole,
 };
+use crate::mockupwidget::{self, MockupDrag};
 use crate::objects_on_path::{MemberDrag, MoveAllDrag, RotateAllDrag, SpaceDrag, WidgetDrag, WidgetKind, member_hover, widget_at};
 use crate::pathtype::{self, BracketDrag, over_bracket};
 use crate::pie::{self, PieDrag};
@@ -208,6 +210,8 @@ enum State {
     Sides(SideDrag),
     /// Dragging a selected blend's Appearance or Easing widget.
     BlendWidget(BlendWidgetDrag),
+    /// Dragging a handle of a selected Mockup.
+    Mockup(Box<MockupDrag>),
     /// Dragging an Objects on Path group's Rotate All widget.
     RotateAll(RotateAllDrag),
     /// Dragging an Objects on Path group's Space widget.
@@ -276,6 +280,8 @@ pub struct SelectionTool {
     last_move: Option<Value>,
     /// How far the move's last preview carried the selection ([`Tool::readout`]).
     moved: Option<Vec2>,
+    /// The move drags text that follows a path, which changes its distance from the path.
+    distance_drag: Option<DistanceDrag>,
     /// The move's last preview showed a copy ([`ToolContext::drag_copies`]).
     move_copies: bool,
     /// Pattern mode used for the most recent bounding-box preview.
@@ -953,13 +959,13 @@ impl KeptArt {
 
 /// What a measurement or a hit depends on besides the document as it is: the fonts, hyphenation
 /// exceptions, plug-ins and stroke trimming ([`vectorcraft_doc::hit::live_inputs`]), and the placed
-/// files read ([`vectorcraft_doc::placed_document::reads_revision`]).
+/// files read and allowed to be read ([`vectorcraft_doc::placed_document::reads_state`]).
 pub(crate) fn outside_inputs() -> (u64, u64) {
     #[cfg(test)]
     if let Some(held) = crate::testutil::HELD_OUTSIDE_INPUTS.get() {
         return held;
     }
-    (vectorcraft_doc::hit::live_inputs(), vectorcraft_doc::placed_document::reads_revision())
+    (vectorcraft_doc::hit::live_inputs(), vectorcraft_doc::placed_document::reads_state())
 }
 
 /// The measurements for one key; a slot holds `None` until it is measured.
@@ -972,6 +978,8 @@ struct Measured {
     /// [`ToolContext::square_box`].
     square_box: bool,
     bounds: Option<Option<Rect>>,
+    /// [`selection_page_box`].
+    page_box: Option<Option<Rect>>,
     oriented: Option<Option<OrientedBox>>,
     /// [`stored_selection_box`].
     stored_oriented: Option<Option<OrientedBox>>,
@@ -1142,6 +1150,7 @@ impl PreviewMemo {
             measure: cx.bounds_measure(),
             square_box: cx.square_box,
             bounds: None,
+            page_box: None,
             oriented: None,
             stored_oriented: None,
             by_object: HashMap::new(),
@@ -1256,6 +1265,15 @@ fn hit_under(cx: &ToolContext, p: Point) -> Option<Hit> {
 /// turns or moves is measured where the canvas shows it ([`shown_selection`]).
 pub fn selection_bounds(cx: &ToolContext) -> Option<Rect> {
     remembered(cx, |m| &mut m.bounds, || bounds_of_with(&shown_selection(cx.doc, cx.selection), &measurement_ids(cx), cx.bounds_measure()))
+}
+
+/// The selection's box square to the page whatever angle the objects keep, measured as
+/// [`selection_box`] is and as `object.scale` and `object.reflect` measure the bounds they act about.
+/// [`selection_bounds`] can be larger: it takes the boxes that a Repeater's template copies are fitted
+/// to, and this takes the art in them.
+pub(crate) fn selection_page_box(cx: &ToolContext) -> Option<Rect> {
+    let measure = || box_bounds_with(&shown_selection(cx.doc, cx.selection), &measurement_ids(cx), cx.bounds_measure(), true).map(|b| b.rect);
+    remembered(cx, |m| &mut m.page_box, measure)
 }
 
 /// [`selection_bounds`] square to the selection's own angle: the bounding box the Selection tool
@@ -1698,7 +1716,10 @@ fn over_raster_margin(cx: &ToolContext, p: Point) -> bool {
 }
 
 fn over_raster_margin_with(cx: &ToolContext, p: Point, mut measure: impl FnMut(&Node) -> Option<Rect>) -> bool {
-    over_raster_margin_with_evaluator(cx, p, &mut measure, |n| vectorcraft_effects::evaluate_container(Some(cx.doc), n))
+    let symbols = cx.doc.symbol_boxes();
+    // A Rasterize image that Transform effects place is over the pointer where they put it.
+    let evaluate = |n: &Node| vectorcraft_effects::drawn_container(Some(cx.doc), n).or_else(|| placed_image_areas(&symbols, n));
+    over_raster_margin_with_evaluator(cx, p, &mut measure, evaluate)
 }
 
 fn over_raster_margin_with_evaluator(
@@ -1953,7 +1974,11 @@ fn raster_margin_walk(
             || n.appearance.items.iter().any(|i| vectorcraft_effects::has_geometry(i.effects())))
             && let Some(art) = evaluate(n)
         {
-            return walk(cx, &art, p, need_source, measure, evaluate);
+            let (painted, over) = walk(cx, &art, p, need_source, measure, evaluate);
+            // As for an object that no effect moves, only what is painted outside its own art is margin.
+            let container = matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
+            let over = over && (container || !measure(n, None).is_some_and(|b| b.contains(p)));
+            return (painted, over);
         }
         let effects = |e: &[vectorcraft_doc::Effect]| {
             vectorcraft_effects::raster_effects_of(e, n.id.0)
@@ -2410,6 +2435,16 @@ impl SelectionTool {
         }
     }
 
+    /// The document changed after a press on a box edge or a Mockup's handle and before its drag
+    /// began, so what the press kept of the art is out of date.
+    fn press_is_stale(&self, cx: &ToolContext) -> bool {
+        match &self.state {
+            State::Shearing { revision, .. } => self.last_box_pos.is_none() && *revision != cx.revision,
+            State::Mockup(d) => d.stale(cx),
+            _ => false,
+        }
+    }
+
     /// Each press, whatever takes it, starts with no Select Behind of its own, and the double-click
     /// that follows one comes where that press is released, with the document as the release left
     /// it, before the pointer moves away; a press that drags or is released away is not a click
@@ -2479,6 +2514,16 @@ impl Tool for SelectionTool {
         if let (ToolKey::Up | ToolKey::Down | ToolKey::Left | ToolKey::Right, State::BlendWidget(d)) = (key, &mut self.state) {
             return d.step(cx, matches!(key, ToolKey::Up | ToolKey::Right), mods.shift);
         }
+        // The arrows while a Mockup's handle is pressed: its place, by one pixel (Shift: ten).
+        if let State::Mockup(d) = &mut self.state {
+            match key {
+                ToolKey::Left => return d.step(cx, (-1.0, 0.0), mods.shift),
+                ToolKey::Right => return d.step(cx, (1.0, 0.0), mods.shift),
+                ToolKey::Up => return d.step(cx, (0.0, -1.0), mods.shift),
+                ToolKey::Down => return d.step(cx, (0.0, 1.0), mods.shift),
+                _ => {}
+            }
+        }
         if key == ToolKey::Letter('e')
             && let State::Marquee { enclosed, .. } = &mut self.state
         {
@@ -2526,6 +2571,7 @@ impl Tool for SelectionTool {
     fn deactivate(&mut self, _cx: &ToolContext) -> Vec<Action> {
         match std::mem::take(&mut self.state) {
             State::BlendWidget(d) if d.adjusting() => vec![Action::Cancel],
+            State::Mockup(d) if d.adjusting() => vec![Action::Cancel],
             State::Corner(c) if c.adjusting() => vec![Action::Cancel],
             State::Pie(d) if d.adjusting() => vec![Action::Cancel],
             State::RotateAll(d) if d.adjusting() => vec![Action::Cancel],
@@ -2535,6 +2581,7 @@ impl Tool for SelectionTool {
             State::Bracket(b) if b.adjusting() => vec![Action::Cancel],
             State::Sides(d) => d.cancel(),
             State::BlendWidget(_)
+            | State::Mockup(_)
             | State::Corner(_)
             | State::Pie(_)
             | State::RotateAll(_)
@@ -2553,7 +2600,7 @@ impl Tool for SelectionTool {
         match self.state {
             State::Marquee { .. } => key == ToolKey::Letter('e'),
             State::Corner(_) => matches!(key, ToolKey::Up | ToolKey::Down),
-            State::BlendWidget(_) => matches!(key, ToolKey::Up | ToolKey::Down | ToolKey::Left | ToolKey::Right),
+            State::BlendWidget(_) | State::Mockup(_) => matches!(key, ToolKey::Up | ToolKey::Down | ToolKey::Left | ToolKey::Right),
             State::Loaded(_) => key == ToolKey::Escape,
             _ => false,
         }
@@ -2590,6 +2637,7 @@ impl Tool for SelectionTool {
             State::Pie(d) => d.adjusting(),
             State::Sides(d) => d.adjusting(),
             State::BlendWidget(d) => d.adjusting(),
+            State::Mockup(d) => d.adjusting(),
             State::RotateAll(d) => d.adjusting(),
             State::Space(d) => d.adjusting(),
             State::MoveAll(d) => d.adjusting(),
@@ -2620,11 +2668,7 @@ impl Tool for SelectionTool {
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
         // An external edit can change the box before this press has begun an interaction.
         // Drop the whole pending gesture, including release-only drags, without canceling edits.
-        if matches!(ev.kind, PointerKind::Drag | PointerKind::Up)
-            && self.last_box_pos.is_none()
-            && let State::Shearing { revision, .. } = self.state
-            && revision != cx.revision
-        {
+        if matches!(ev.kind, PointerKind::Drag | PointerKind::Up) && self.press_is_stale(cx) {
             self.state = State::Idle;
             return vec![];
         }
@@ -2795,6 +2839,15 @@ impl Tool for SelectionTool {
                 self.state = State::Idle;
                 released(d, released_away, |d| d.drag(cx, p), BlendWidgetDrag::finish)
             }
+            (PointerKind::Drag, State::Mockup(mut d)) => {
+                let out = d.drag(cx, p);
+                self.state = State::Mockup(d);
+                out
+            }
+            (PointerKind::Up, State::Mockup(d)) => {
+                self.state = State::Idle;
+                released(*d, released_away, |d| d.drag(cx, p), MockupDrag::finish)
+            }
             (PointerKind::Drag, State::RotateAll(mut d)) => {
                 let out = d.drag(cx, p, m.shift);
                 self.state = State::RotateAll(d);
@@ -2916,13 +2969,15 @@ impl Tool for SelectionTool {
             State::Shearing { handle, bx, .. } => return shear_cursor(handle, bx.angle - cx.view_angle()),
             // Alt-dragging leaves a copy behind; otherwise the filled arrow, hollow while the move
             // snaps to a point or a guide.
-            State::Moving { began: true, .. } if cx.drag_copies(m.alt, self.move_copies) => return Cursor::SelectionCopy,
+            State::Moving { began: true, .. } if self.distance_drag.is_none() && cx.drag_copies(m.alt, self.move_copies) => {
+                return Cursor::SelectionCopy;
+            }
             State::Moving { began: true, .. } => return if self.snapped { Cursor::ArrowHollow } else { Cursor::Arrow },
             State::Corner(_) => return Cursor::CornerRadius,
             State::Pie(_) | State::Sides(_) | State::BlendWidget(_) => return Cursor::ArrowHollow,
             State::RotateAll(_) => return Cursor::Rotate,
             State::Space(_) => return Cursor::ArrowHollow,
-            State::MoveAll(_) | State::Member(_) => return Cursor::Move,
+            State::MoveAll(_) | State::Member(_) | State::Mockup(_) => return Cursor::Move,
             State::Bracket(_) => return Cursor::PathBracket,
             State::Loaded(text) => return text.cursor(cx, p),
             _ => {}
@@ -2947,6 +3002,9 @@ impl Tool for SelectionTool {
         }
         if blendwidget::over_widget(cx, p) {
             return Cursor::ArrowHollow;
+        }
+        if mockupwidget::over_widget(cx, p) {
+            return Cursor::Move;
         }
         match widget_at(cx, p) {
             Some(WidgetKind::RotateAll) => return Cursor::Rotate,
@@ -3177,6 +3235,11 @@ impl SelectionTool {
             State::Corner(c) => *c = c.on_resized(now, ev, false),
             State::Bracket(b) => *b = b.clone().on_resized(now),
             State::Pie(d) => *d = d.clone().on_resized(now),
+            State::Mockup(d) => {
+                if !d.settle(now) {
+                    self.state = State::Idle;
+                }
+            }
             State::Loaded(text) => *text = text.pressed_on(shown),
             _ => {}
         }
@@ -3436,7 +3499,7 @@ pub(crate) fn is_area_type(n: &vectorcraft_doc::Node) -> bool {
 /// Is `n` type on a path outside perspective (Direct Selection drags its path's anchors)?
 pub(crate) fn is_path_type(n: &vectorcraft_doc::Node) -> bool {
     n.extras().perspective.is_none()
-        && matches!(&n.kind, vectorcraft_doc::NodeKind::Text(t) if matches!(t.kind, vectorcraft_doc::TextKind::OnPath { .. }))
+        && matches!(&n.kind, vectorcraft_doc::NodeKind::Text(t) if matches!(t.kind, vectorcraft_doc::TextKind::OnPath { .. }) && t.fitted.is_none())
 }
 
 /// Can `n` be a frame of a thread: area type or type on a path, outside perspective?
@@ -3568,9 +3631,9 @@ impl SelectionTool {
         if let Some(a) = release_guide_at(cx, p, m) {
             return vec![a];
         }
-        // A selected blend's widget takes a plain double-click: the artwork under it is neither
-        // edited nor isolated.
-        if blendwidget::over_widget(cx, p) {
+        // A selected blend's widget and a selected Mockup's handle take a plain double-click: the
+        // artwork under them is neither edited nor isolated.
+        if blendwidget::over_widget(cx, p) || mockupwidget::over_widget(cx, p) {
             return vec![];
         }
         // A live polygon's side widget takes a plain double-click the same way.
@@ -3638,6 +3701,10 @@ impl SelectionTool {
         }
         if let Some(d) = BlendWidgetDrag::hit(cx, ev) {
             self.state = State::BlendWidget(d);
+            return Some(vec![]);
+        }
+        if let Some(d) = MockupDrag::hit(cx, ev) {
+            self.state = State::Mockup(Box::new(d));
             return Some(vec![]);
         }
         if let Some(d) = WidgetDrag::hit(cx, ev) {
@@ -3724,6 +3791,20 @@ impl SelectionTool {
             if p.distance(press) < Self::drag_threshold(cx) {
                 return out;
             }
+            self.distance_drag = if copy || exclude.is_some() { None } else { DistanceDrag::at(cx, press) };
+            if self.distance_drag.is_some() {
+                out.push(Action::Begin("Path Text Distance".into()));
+            }
+        }
+        if let Some(drag) = &mut self.distance_drag {
+            let (preview, distance) = drag.drag(cx, p);
+            self.measure = cx.measurement_labels.then_some((p, distance));
+            (self.last_move, self.moved, self.move_copies, self.snapped) = (None, None, false, false);
+            self.state = State::Moving { start, press, hold, grip, began: true, deselect: None, key: None, exclude: None };
+            out.extend(preview);
+            return out;
+        }
+        if !began {
             let gather = match grip {
                 Grip::Point => MoveSnap::new,
                 Grip::Anchor => MoveSnap::by_anchor,

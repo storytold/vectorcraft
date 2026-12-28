@@ -198,6 +198,31 @@ fn a_clip_group_in_an_inline_graphic_counts_its_members_on_the_canvas_only() {
     }
 }
 
+/// An inline graphic of a symbol drawn at a quarter of its art's size keeps the weight of the art's
+/// stroke, which then passes the room the graphic takes. The room for a letter that hangs past the
+/// type area in the art starts past that stroke.
+#[test]
+fn a_letter_past_its_area_in_an_inline_graphic_counts_past_the_stroke_of_the_art() {
+    let mut text = (*wedge(Point::new(40.0, 100.0), false)).clone();
+    let NodeKind::Text(t) = &mut text.kind else { panic!("expected type") };
+    // The area ends 40 pt short of the glyph's tip.
+    let glyphs = t.cached_bounds.unwrap();
+    t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(glyphs.x0, glyphs.y0, glyphs.x1 - 40.0, glyphs.y1)) };
+    text.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 8.0).into();
+    let mut d = Document::new(200.0, 200.0);
+    d.symbols.push(Symbol { dynamic: false, name: "Wedge".into(), art: Arc::new(text) });
+    // Symbol art is 20 pt wide and high at its own size.
+    d.unknown.insert(vectorcraft_doc::SYMBOL_SIZES.into(), serde_json::json!({ "Wedge": [5.0, 5.0] }));
+    let graphic = inline_graphic(&d, "Wedge");
+    let symbols = d.symbol_boxes();
+    let NodeKind::Text(t) = &graphic.kind else { panic!("expected type") };
+    let stroke = symbols.inline_outset(t);
+    assert!(stroke > 1.0, "the stroke passes the room of the graphic: {stroke}");
+    // The visual bounds of the type hold the stroke, and the letter hangs a quarter of 40 pt past it.
+    let reach = type_reach_within(&symbols, &graphic);
+    assert!((9.5..10.5).contains(&reach), "{reach}");
+}
+
 /// A symbol instance that gives type in the symbol's art a character stroke counts its spikes only
 /// where the type is not inside a clip: the clipping path of a clip group counts, and the art it
 /// clips does not. Every one counts for Outline view, which draws past the clip.
@@ -238,6 +263,8 @@ fn barred(text: &str, style: CharStyle) -> (TextObject, Option<Rect>, Rect) {
     let (laid, ink) = vectorcraft_text::layout_and_ink(db, &t);
     let bars = vectorcraft_text::decorations(&laid, db, &t);
     assert_eq!(bars.len(), 1, "{text:?}");
+    let span = laid.glyphs.iter().map(|g| g.advance).sum::<f64>();
+    assert!((bars[0].1.bounding_box().width() - span).abs() < 1e-6);
     t.cached_bounds = Some(laid.bounds);
     (t, ink, bars[0].1.bounding_box())
 }
@@ -360,12 +387,11 @@ fn a_clipping_types_underline_counts_only_where_a_stroke_paints_it() {
     }
 }
 
-/// An envelope bends clipping type as its glyphs and bars together, so the unpainted underline of
-/// the clipping path in it counts, in a symbol instance too, though the same symbol measured outside
-/// an envelope leaves the bar out. An envelope that is the clipping path keeps its bars, as the box
-/// of its contents places its shape.
+/// An envelope bends clipping type as its glyphs without their bars, so the unpainted underline of
+/// the clipping path in it does not count, in a symbol instance either, as outside an envelope. An
+/// envelope that is the clipping path keeps its bars, as the box of its contents places its shape.
 #[test]
-fn an_unpainted_underline_of_clipping_type_counts_in_an_envelope() {
+fn an_unpainted_underline_of_clipping_type_does_not_count_in_an_envelope() {
     let style = CharStyle { underline: true, baseline_shift: -80.0, ..Default::default() };
     let text = Arc::new(Node::new(NodeId(1), NodeKind::Text(Box::new(barred("nnn", style).0))));
     let envelope = |content: Arc<Node>| {
@@ -386,11 +412,13 @@ fn an_unpainted_underline_of_clipping_type_counts_in_an_envelope() {
     d.symbols.push(Symbol { dynamic: false, name: "Clipped".into(), art: Arc::new(group.clone()) });
     let instance = Node::new(NodeId(4), NodeKind::SymbolInstance { symbol: "Clipped".into(), xf: Affine::IDENTITY });
     let symbols = d.symbol_boxes();
+    let alone = type_reach_within(&symbols, &envelope(text.clone()));
+    assert!(alone > 2.0, "type that clips nothing draws its bar in an envelope: {alone}");
     for (what, n) in [("a clip group", group), ("a symbol instance", instance)] {
         let flat = type_reach_within(&symbols, &n);
         assert!(flat < 1.0, "{what}: {flat}");
         let bent = type_reach_within(&symbols, &envelope(Arc::new(n)));
-        assert!(bent > 2.0, "{what} in an envelope: {bent}");
+        assert!(bent < 1.0, "{what} in an envelope: {bent}");
     }
     let bent = envelope(text);
     let repeat = Node::new(NodeId(6), NodeKind::Repeat(RepeatSpec::grid(vec![Arc::new(bent.clone())], 10.0, 10.0)));

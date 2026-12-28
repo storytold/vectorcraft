@@ -5,6 +5,7 @@ use std::sync::Arc;
 use craft::behavior::{ColumnWidth, IconId, Proposal};
 use craft::ui::buttons::{Button, IconButton};
 use craft::ui::contract::{BodyCx, LabelScheme, Pad, Props as _, Show as _, ShowContainer as _};
+use craft::ui::form::FieldGroup;
 use craft::ui::layout_components::{Grid, Row, Stack};
 use craft::ui::patterns::panels::Inspector;
 
@@ -362,8 +363,10 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui, first: Option<&Node>, n_sel: usiz
     // The Gradient tool: the gradient's type and, for a freeform one, how clicks add points (#921).
     if app.session.tool_id() == "gradient" {
         section(tl!("Gradient")).show(ui, |ui, _| {
-            super::gradient::type_row(app, ui);
-            super::gradient::draw_radios(app, ui);
+            FieldGroup::new(tl!("Gradient")).show(ui, |ui, _| {
+                super::gradient::type_row(app, ui);
+                super::gradient::draw_radios(app, ui);
+            });
         });
     }
     let is_image = n_sel == 1 && matches!(kind, Some(NodeKind::Image(_)));
@@ -675,6 +678,11 @@ pub(crate) fn multi_color(app: &mut VectorcraftApp) -> bool {
     multi
 }
 
+/// How many objects are selected (`n`), as the panel's heading and the status bar's Selected Objects readout show it.
+pub(crate) fn object_count(n: usize) -> String {
+    crate::i18n::tn(n as u64, "{n} Object", "{n} Objects")
+}
+
 /// The panel's heading: what the sections are for (the artboards with the Artboard tool, the
 /// selected ruler guides), No Selection with nothing selected (the Document section follows it), else the
 /// selection's kind.
@@ -683,7 +691,7 @@ fn heading(first: Option<&vectorcraft_doc::Node>, n_sel: usize, editing_artboard
         _ if editing_artboards => tl!("Artboard").to_string(),
         (None, _) if guides => tl!("Guides").to_string(),
         (None, _) => tl!("No Selection").to_string(),
-        (_, n) if n > 1 => crate::i18n::tn(n as u64, "{n} Object", "{n} Objects"),
+        (_, n) if n > 1 => object_count(n),
         (Some(n), _) if crate::panels::image_trace::is_trace(n) => tl!("Image Tracing").to_string(),
         (Some(n), _) => tl!(n.kind_label()).to_string(),
     }
@@ -717,9 +725,14 @@ pub(crate) use type_sections::focus_off_canvas;
 pub use type_sections::type_sections;
 
 pub(crate) mod dynamic_text;
-pub(crate) mod graph;
+pub(crate) use vectorcraft_ui_dialogs::panels::properties::graph;
 pub(crate) mod quick_actions;
-pub(crate) mod vertical_align;
+pub(crate) mod vertical_align {
+    pub use vectorcraft_ui_dialogs::panels::properties::vertical_align::*;
+
+    #[cfg(test)]
+    mod tests;
+}
 
 #[cfg(test)]
 mod tests;

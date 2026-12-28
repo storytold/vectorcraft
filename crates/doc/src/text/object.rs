@@ -155,6 +155,7 @@ impl TextObject {
             baked.push(style);
         }
         let breaks_as_in_file = self.source_lines_in_use().is_some();
+        let spaced_as_in_file = self.source_spacing_in_use().is_some();
         for (run, style) in self.runs.iter_mut().zip(baked) {
             run.style = style;
             if let Some(inline) = &mut run.inline {
@@ -192,6 +193,9 @@ impl TextObject {
         // The type and its frame grew together: its lines are the same.
         if breaks_as_in_file && let Some(inputs) = self.line_break_inputs() {
             self.source_lines.iter_mut().for_each(|lines| lines.inputs = inputs);
+        }
+        if spaced_as_in_file {
+            self.renew_source_spacing();
         }
         self.cached_bounds = None;
         self.cached_baselines.clear();
@@ -244,8 +248,11 @@ impl TextObject {
             list_count: 0,
             file_fonts: None,
             source_lines: None,
+            cap_height_lines: false,
+            source_spacing: None,
             list_level_counts: Vec::new(),
             type_path_paint: None,
+            fitted: None,
             cached_bounds: None,
             cached_baselines: Vec::new(),
             cached_ink: None,
@@ -683,6 +690,15 @@ impl TextObject {
     pub fn char_paint_reach(&self) -> f64 {
         self.char_stroke_reach().max(self.transformed_outset(self.char_fill_outset()))
     }
+    /// [`Self::char_paint_reach`] of the character fills and strokes whose paint and opacity `shows` picks.
+    pub fn char_paint_reach_of(&self, shows: impl Fn(&Paint, f32) -> bool) -> f64 {
+        let fill = |r: &TextRun| if shows(&r.style.fill, 1.0) { r.style.fill.contour_outset() } else { 0.0 };
+        let stroke = |r: &TextRun| {
+            let stroke = r.style.has_stroke().then(|| r.style.stroke_layer());
+            stroke.filter(|st| shows(&st.paint, st.opacity)).map_or(0.0, |st| st.reach())
+        };
+        self.transformed_outset(self.runs.iter().map(|r| fill(r).max(stroke(r))).fold(0.0, f64::max))
+    }
     /// How far the characters' strokes can paint past their glyphs, their miter spikes and square
     /// caps included ([`StrokeLayer::reach`]), in document space: what a change of the type must
     /// redraw. They stretch with the type, so this is as far as its transform takes them on either
@@ -700,8 +716,17 @@ impl TextObject {
         let [a, b, c, d, ..] = self.xf.as_coeffs();
         reach * (a.abs() + c.abs()).max(b.abs() + d.abs())
     }
+    /// Text that follows a path ([`Self::fitted`]) keeps its distance from it at the transform's
+    /// average scale (the square root of its area scale).
     pub fn transform(&mut self, a: Affine) {
         self.xf = a * self.xf;
+        let scale = a.determinant().abs().sqrt();
+        if let Some(fitted) = &mut self.fitted
+            && scale.is_finite()
+            && scale > 0.0
+        {
+            fitted.distance *= scale;
+        }
     }
     /// Type on a path's path in document space; None for other type.
     pub fn type_path(&self) -> Option<PathData> {
@@ -727,7 +752,18 @@ impl TextObject {
             *start = 1.0 - e;
             *end = (s > 1e-9).then_some(1.0 - s);
         }
+        // The type path stays where it is, now on the other side of the letters.
+        if let Some(fitted) = &mut self.fitted {
+            fitted.reversed = !fitted.reversed;
+            fitted.distance = -fitted.distance;
+        }
         true
+    }
+    /// Make this area type in the new frame `frame` (in text space), whose lines are measured as those
+    /// of new type are ([`Self::cap_height_lines`]). [`Self::reframe`] changes the frame of area type.
+    pub fn set_new_frame(&mut self, frame: PathData) {
+        self.kind = TextKind::Area { frame };
+        self.cap_height_lines = true;
     }
     /// Area type's frame (the type area) in document space; None for other type.
     pub fn area_frame(&self) -> Option<PathData> {
@@ -741,13 +777,25 @@ impl TextObject {
     pub fn type_path_outline(&self) -> Option<PathData> {
         self.area_frame().or_else(|| self.type_path())
     }
-    /// The type path's stored appearance when it has paint or visible object effects.
-    /// None for point type and for a type path without either.
+    /// The type path's stored appearance ([`Self::type_path_paint`]) when one of its fills and strokes
+    /// has paint or the path has a visible object effect that draws without paint: Crop Marks, one that
+    /// makes pixels ([`crate::Effect::paints_without_input`]) or a plug-in, which can paint its own art.
+    /// None for point type, and for any other type path. Under a
+    /// [`MarkedFramesLeftOut`](crate::marks::MarkedFramesLeftOut), a path with visible Crop Marks counts
+    /// only when a fill, a stroke or another effect of it draws.
     pub fn type_path_appearance(&self) -> Option<&crate::Appearance> {
         if matches!(self.kind, TextKind::Point) {
             return None;
         }
-        self.type_path_paint.as_deref().filter(|a| a.items.iter().any(|i| !i.paint().is_none()) || a.effects.iter().any(|e| e.visible))
+        self.type_path_paint.as_deref().filter(|a| {
+            if a.effects.iter().any(|e| e.paints_without_input() || (e.visible && e.id.starts_with("plugin."))) {
+                true
+            } else if a.has_crop_marks() {
+                !crate::marks::MarkedFramesLeftOut::on() || a.has_visible_fill() || a.painted_strokes().any(|s| s.width > 0.0)
+            } else {
+                a.items.iter().any(|i| !i.paint().is_none())
+            }
+        })
     }
     /// How far the type path's strokes paint past it, in document space (0 without any).
     pub fn type_path_outset(&self) -> f64 {
@@ -828,11 +876,16 @@ impl TextObject {
     /// fractions of the path. False, changing nothing, for other type, a degenerate `xf` or a path
     /// that would not be finite.
     pub fn set_type_path(&mut self, path: &PathData) -> bool {
-        matches!(self.kind, TextKind::OnPath { .. })
-            && self.reshape_local(|frame, to_text| {
-                *frame = path.transformed(to_text);
-                true
-            })
+        matches!(self.kind, TextKind::OnPath { .. }) && self.set_type_path_outline(path)
+    }
+    /// Replace the type path ([`Self::type_path_outline`]) of area type or type on a path with
+    /// `path`, given in document space. False, changing nothing, for point type, a degenerate `xf`
+    /// or a path that would not be finite.
+    pub fn set_type_path_outline(&mut self, path: &PathData) -> bool {
+        self.reshape_local(|frame, to_text| {
+            *frame = path.transformed(to_text);
+            true
+        })
     }
     /// Edit a copy of the area frame with `f` (given the document → text space map) and keep it
     /// when `f` succeeds and the result is finite.

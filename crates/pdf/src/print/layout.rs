@@ -101,7 +101,7 @@ impl<'a> Measure<'a> {
         Self {
             doc,
             symbols: doc.symbol_boxes(),
-            roomy: doc.symbol_boxes().with_brush_art(),
+            roomy: doc.symbol_boxes().with_brush_art(vectorcraft_brush::instance_reach),
             brushes: Default::default(),
             left: Cell::new(MAX_BRUSH_ART),
             measured: Default::default(),
@@ -141,7 +141,7 @@ fn printed(n: &Node, measure: &Measure, f: &mut impl FnMut(&Node, Rect, Rect)) {
         }
         _ => {
             if let Some(b) = n.visual_bounds_with(&measure.symbols) {
-                let reach = vectorcraft_brush::reach_within(n);
+                let reach = vectorcraft_brush::reach_within(&measure.roomy, n);
                 let room = n.visual_bounds_with(&measure.roomy).unwrap_or(b);
                 f(n, b, if reach > 0.0 { room.inflate(reach, reach) } else { room });
             }
@@ -234,14 +234,18 @@ impl<'a> Blanks<'a> {
                 if !container.appearance.paints_members() {
                     return false;
                 }
-                let reach = vectorcraft_brush::reach(&container);
+                // The brush art of the paint follows the shapes, whose lengths and corners set its room.
+                let mut styled = n.clone();
+                styled.appearance = container.appearance.clone();
+                let reach = vectorcraft_brush::reach(&self.measure.roomy, &styled);
                 shapes.iter().any(|c| self.member_paint_reaches(c, &container.appearance, reach, r)) && self.art_draws(&container)
             }) {
                 return true;
             }
         }
-        let (r, members) = match children.split_first() {
-            Some((clip, members)) if n.clips() => {
+        let clip_at = n.clipping_path_index();
+        let r = match n.clipping_path() {
+            Some(clip) => {
                 // The clipping path draws only the parts it paints as a clip.
                 let paint = clip.clip_paint();
                 // The document doesn't hold these objects, so what is measured by their addresses
@@ -255,12 +259,13 @@ impl<'a> Blanks<'a> {
                 let Some(shown) = clip.clip_box(Some(&self.measure.roomy)).map(|b| b.intersect(r)).filter(|b| b.area() > 0.0) else {
                     return false;
                 };
-                (shown, members)
+                shown
             }
-            _ => (r, children.as_slice()),
+            None => r,
         };
+        let members = || children.iter().enumerate().filter(|(i, _)| Some(*i) != clip_at).map(|(_, c)| c);
         // Some effects of the layer or group draw where its members draw nothing.
-        members.iter().any(|c| self.draws(c, r)) || (self.effects_draw(n) && members.iter().any(|c| covers(&self.measure, c, r)))
+        members().any(|c| self.draws(c, r)) || (self.effects_draw(n) && members().any(|c| covers(&self.measure, c, r)))
     }
 
     /// Does the box of `n`, or what its effects paint past it, reach into `r`?

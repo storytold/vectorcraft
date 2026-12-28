@@ -228,8 +228,10 @@ fn show_open(app: &mut VectorcraftApp, uid: u64, path: &str) -> Result<Option<Va
 }
 
 /// Opens the closed document `uid` from what the session keeps of it, or from its file when the
-/// edit this ends in the current document left no memory for it.
+/// edit this ends in the current document left no memory for it. Says so when it no longer saves to
+/// the library item it was opened from.
 fn bring_back(app: &mut VectorcraftApp, uid: u64) -> Result<Value, String> {
+    let item_lost = app.session.closed_item_lost(uid);
     let Some(index) = app.session.reopen_closed(uid) else {
         let path = find(app, uid).and_then(ClosedDocument::path).map(str::to_owned).ok_or(NONE)?;
         return read_again(app, uid, &path, false);
@@ -240,7 +242,16 @@ fn bring_back(app: &mut VectorcraftApp, uid: u64) -> Result<Value, String> {
     // Fonts that are still missing are asked about, as when a file opens.
     crate::dialogs::missing_fonts::after_open(app, &Value::Null);
     let title = app.session.documents().get(index).map(|d| d.title());
-    Ok(json!({ "index": index, "title": title }))
+    let mut r = json!({ "index": index, "title": title });
+    if item_lost && let Some(name) = &title {
+        let text = tl!(
+            "“{name}” no longer saves to its library item: the item was deleted, or another document has it open or has changed it. Save the document to a file to keep it."
+        );
+        let text = crate::i18n::fmt(text, &[("name", name)]);
+        r["warnings"] = json!([text]);
+        app.status(text);
+    }
+    Ok(r)
 }
 
 /// Gives tab `index` the view the closed document `uid` had.

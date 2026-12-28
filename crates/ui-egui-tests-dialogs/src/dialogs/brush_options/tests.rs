@@ -455,6 +455,23 @@ fn key_color_pick_cannot_start_on_another_drawing() {
     assert_eq!(app.ui.status, "Return to the original drawing to edit its brush");
 }
 
+/// A paint pick armed during the Key Color pick replaces it: the row's pick ends, and the Eyedropper waits for the
+/// paint's click.
+#[test]
+fn a_paint_pick_replaces_the_key_color_pick() {
+    let mut app = app();
+    open(&mut app, "Confetti");
+    set(&mut app, json!({"colorization": "hueShift", "keyColorPick": true}));
+    frame(&mut app, vec![]);
+    assert!(app.ui.brush_key_color_pick.is_some());
+    app.run("tool.setOption", json!({"tool": "eyedropper", "values": {"paint": "selection"}})).unwrap();
+    frame(&mut app, vec![]);
+    assert!(app.ui.brush_key_color_pick.is_none());
+    assert_eq!(fields_of(&app).bool("keyColorPick"), None);
+    assert_eq!(app.session.tool_id(), "eyedropper");
+    assert_eq!(app.session.tool_options(), json!({"stop": null, "paint": "selection", "brushKeyColor": false}));
+}
+
 /// #8024: the first Escape ends the Key Color pick and returns to the tool that armed it, leaving
 /// Brush Options open with its Key Color. The dialog half (Escape ends a sampling row before it
 /// cancels the dialog) is the framework's; this is the app half.

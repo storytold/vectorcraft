@@ -309,7 +309,6 @@ fn end_to_join(cx: &ToolContext, p: Point, tol: f64, drawn: (NodeId, usize)) -> 
     ends.sort_by(|(d, on, order, ..), (e, other_on, other, ..)| d.total_cmp(e).then_with(|| other_on.cmp(on)).then_with(|| other.cmp(order)));
 
     let editable = cx.doc.editable();
-    let clipping = |id: NodeId| cx.doc.node(id).is_some_and(Node::is_clipping_path);
     let compound = |id: NodeId| cx.doc.parent_of(id).filter(|up| matches!(cx.doc.node(*up).map(|n| &n.kind), Some(NodeKind::Compound { .. })));
     let around = compound(drawn.0);
     let holders = scope.and_then(|id| cx.doc.ancestry(id)).unwrap_or_default();
@@ -342,8 +341,7 @@ fn end_to_join(cx: &ToolContext, p: Point, tol: f64, drawn: (NodeId, usize)) -> 
     let found = ends.into_iter().find(|&(.., at, stored, (id, ..))| {
         let whole = compound(id);
         // A join removes the path it takes, and a group without its clipping path would clip to other art.
-        let clips = id != drawn.0 && (clipping(id) || whole != around && whole.is_some_and(clipping));
-        if clips || !editable(id) {
+        if cx.doc.join_takes_clipping_path(drawn.0, id) || !editable(id) {
             return false;
         }
         if shown.contains(&id) {
@@ -363,6 +361,15 @@ fn last_anchor(cx: &ToolContext, id: NodeId, subpath: Option<usize>) -> Option<(
     };
     let ai = pd.subpaths.get(si)?.anchors.len().checked_sub(1)?;
     Some((si, ai))
+}
+
+/// The anchor a drag is adding to `id`'s subpath. None while the preview that adds it is not applied
+/// (Real-time Drawing and Editing off, or an edit refused): the last anchor is then the one the new
+/// segment starts from, as the document held it when the drag began.
+pub(crate) fn placed_anchor(cx: &ToolContext, id: NodeId, subpath: Option<usize>) -> Option<(NodeId, usize, usize)> {
+    let (si, ai) = last_anchor(cx, id, subpath)?;
+    let before = cx.interaction_doc?.node(id)?.path_data()?.subpaths.get(si)?;
+    (ai >= before.anchors.len()).then_some((id, si, ai))
 }
 
 /// Return the endpoint if the Pen selected it when appending an anchor.
@@ -548,7 +555,7 @@ impl Tool for PenTool {
                     {
                         self.stop();
                         let end = if at_first { "first" } else { "last" };
-                        let mut params = json!({"ids": [id.0, other.0], "ends": ["last", end]});
+                        let mut params = json!({"ids": [id.0, other.0], "ends": ["last", end], "drawing": true});
                         params["subpaths"] = json!([si, other_si]);
                         let reselect =
                             self.before.take().and_then(|before| crate::reselect_after_drawing(cx, before, id, appended_anchor(cx, id, Some(si))));
@@ -777,6 +784,16 @@ impl Tool for PenTool {
         }
         // Pen + Alt and Auto Add/Delete edit selected type on a path's path, so its anchors show.
         let mut o = crate::direct::type_path_overlays(cx);
+        // The anchor a drag shapes: the first one closing the path, else the last one.
+        let shaped = match (self.handle, self.drag) {
+            (Some((id, si, ai, _)), _) => Some((id, si, ai)),
+            (None, Some(Place { path: Some(id), subpath: Some(si), closing: true, .. })) => Some((id, si, 0)),
+            (None, Some(Place { path: Some(id), subpath, closing: false, .. })) => placed_anchor(cx, id, subpath),
+            _ => None,
+        };
+        if let Some((id, si, ai)) = shaped.filter(|_| self.dragged) {
+            crate::direct::show_shaped_handles(&mut o, cx, id, si, ai);
+        }
         let snapping = cx.smart_guides || cx.snap_to_point || cx.snap_to_grid || cx.snaps_to_pixel(PixelOp::Drawing);
         // The rubber band preference hides only the preview segment; Measurement Labels decides the readout.
         if self.drag.is_none()

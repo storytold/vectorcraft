@@ -6,7 +6,7 @@ use crate::font_library::LibraryFonts;
 use crate::font_menu::{picker_settings, store_picker_settings};
 use crate::panels::{color_key, live_run, srgba, stroke};
 use crate::{VectorcraftApp, i18n};
-use craft::behavior::Proposal;
+use craft::behavior::{ColumnWidth, Proposal};
 use craft::color_ui::ui::{ColorPickerDialog, ColorPickerResult};
 use craft::font_manager::picker::{FamilySet, FontFilters, FontPicker, FontPickerSettings};
 use craft::theme::variant::Tone;
@@ -15,14 +15,16 @@ use craft::ui::buttons::Button;
 use craft::ui::choice::{Checkbox, Segmented, Swatch};
 use craft::ui::contract::overlay::{Dismiss, Outside};
 use craft::ui::contract::{
-    Bind, EditResponse, Entry, FieldLabelRole, LeastWidth, Overlay, POPOVER_PAD, Props as _, Show as _, ShowContainer as _, SideLabel, pad_of,
+    Bind, EditResponse, Entry, FieldLabelRole, LeastWidth, Overlay, POPOVER_PAD, Props as _, Show as _, ShowContainer as _, SideLabel, WrapWidth,
+    pad_of,
 };
 use craft::ui::dialog::{
     DialogId, DialogResult, DialogStack, FieldRefusal, HeldAnswer, HeldOk, StackDialog, dialog_id, serde_fields, set_serde_field,
 };
 use craft::ui::display::{Divider, Shade, Text};
-use craft::ui::form::Field;
-use craft::ui::layout_components::{Row, Stack};
+use craft::ui::form::{Field, FieldGroup};
+use craft::ui::layout::CellAlign;
+use craft::ui::layout_components::{Grid, Row, Stack};
 use craft::ui::notices::{Notice, NoticeLayout};
 use craft::ui::patterns::form_dialogs::{FormCx, FormDialog, FormOutput, HostRequests, ResetFooter, ResetPick};
 use craft::ui::pickers::Select;
@@ -103,6 +105,9 @@ const HINTS: [&str; 3] = [
 /// Where the floating strip sits from the canvas corner.
 const STRIP_OFFSET: egui::Vec2 = egui::vec2(24.0, 24.0);
 
+/// The columns of the dialog's fields.
+const FIELD_PAIR: [ColumnWidth; 2] = [ColumnWidth::fill(1.0), ColumnWidth::fill(1.0)];
+
 /// The option a number field edits.
 type NumSlot = fn(&mut DimensionOptions) -> &mut f64;
 
@@ -142,13 +147,6 @@ const EXTENSION_TINT: Tint =
     Tint { name: "Extension Line Color", key: "extensionColor", slot: |o| &mut o.extension_color, ink: |inks| inks.extension };
 const TEXT_TINT: Tint = Tint { name: "Text Color", key: "textColor", slot: |o| &mut o.text_color, ink: |inks| inks.text };
 const TINTS: [Tint; 3] = [LINE_TINT, EXTENSION_TINT, TEXT_TINT];
-
-/// Which of the two kinds of line a row edits.
-#[derive(Clone, Copy)]
-enum Line {
-    Dimension,
-    Extension,
-}
 
 /// What the rows report to their caller, and whether they draw colors as a CMYK document prints them.
 #[derive(Default)]
@@ -489,7 +487,7 @@ pub(super) fn printed_picker_color(color: Srgba, ink: Option<DimensionInk>) -> S
 fn update(app: &mut VectorcraftApp, id: u64, o: &DimensionOptions) {
     let ran = read(o).and_then(|()| app.run("dimension.update", json!({"ids":[id],"options":o})).map(drop));
     if let Err(e) = ran {
-        app.ui.status = e;
+        app.status(e);
     }
 }
 
@@ -500,8 +498,8 @@ struct FontList<'a> {
     sets: &'a [FamilySet<'a>],
 }
 
-/// The rows of the dialog's body, in the order the sections have always shown them, with the colors drawn as
-/// [`Edited::cmyk`] says. Returns whether the draft can be saved.
+/// The rows of the dialog's body, in a box for each part of a dimension, with the colors drawn as [`Edited::cmyk`]
+/// says. Returns whether the draft can be saved.
 fn dialog_rows(
     ui: &mut Ui,
     form: &mut FormCx<'_, '_>,
@@ -517,32 +515,47 @@ fn dialog_rows(
     }
     let mut edited = Edited { cmyk, ..Edited::default() };
     let e = &mut edited;
-    GroupBox::new(tl!("Units & Scale"), None).show(ui, |ui, _| {
-        Row::new().wrap(true).show(ui, |ui, _| {
+    let units = tl!("Units & Scale");
+    GroupBox::new(units, None).show(ui, |ui, _| {
+        field_grid(ui, units, |ui| {
             units_row(ui, o, e);
             precision_row(ui, o, e);
+            scale_rows(ui, o);
         });
-        scale_row(ui, o);
+        check_row(ui, "Hide Units", &mut o.hide_units);
         Text::new(tl!("Drawing : real size — 1:10 labels 1 unit on the page as 10.")).role(TypeRole::Caption).shade(Shade::Faint).show(ui);
     });
-    GroupBox::new(tl!("Dimension Lines"), None).show(ui, |ui, _| {
-        line_row(ui, o, e, Line::Dimension, true);
-        Row::new().wrap(true).show(ui, |ui, _| {
+    let lines = tl!("Dimension Lines");
+    GroupBox::new(lines, None).show(ui, |ui, _| {
+        field_grid(ui, lines, |ui| {
+            number_row(ui, o, e, LINE_WEIGHT);
+            e.set |= choose(ui, "Line Type", LINE_TYPES, &mut o.line_type);
             arrow_style_row(ui, o, e);
             number_row(ui, o, e, ARROW_SCALE);
+            captioned_color_row(ui, o, e, LINE_TINT);
         });
     });
-    GroupBox::new(tl!("Extension Lines"), None).show(ui, |ui, _| {
-        line_row(ui, o, e, Line::Extension, true);
-        Row::new().wrap(true).show(ui, |ui, _| {
+    let extensions = tl!("Extension Lines");
+    GroupBox::new(extensions, None).show(ui, |ui, _| {
+        field_grid(ui, extensions, |ui| {
+            number_row(ui, o, e, EXTENSION_WEIGHT);
+            e.set |= choose(ui, "Line Type", LINE_TYPES, &mut o.extension_type);
             number_row(ui, o, e, EXTENSION_OFFSET);
             number_row(ui, o, e, EXTENSION_LENGTH);
+            captioned_color_row(ui, o, e, EXTENSION_TINT);
         });
         e.set |= check_row(ui, "Hide Extension Lines", &mut o.hide_extensions);
     });
-    GroupBox::new(tl!("Dimension Text"), None).show(ui, |ui, _| {
-        font_rows(ui, o, font);
-        text_rows(ui, o, e, true);
+    let text = tl!("Dimension Text");
+    GroupBox::new(text, None).show(ui, |ui, _| {
+        field_grid(ui, text, |ui| {
+            font_rows(ui, o, font);
+            number_row(ui, o, e, FONT_SIZE);
+            captioned_color_row(ui, o, e, TEXT_TINT);
+            e.set |= choose(ui, "Position", POSITIONS, &mut o.text_position);
+            number_row(ui, o, e, TEXT_OFFSET);
+            e.set |= choose(ui, "Alignment", ALIGNMENTS, &mut o.text_alignment);
+        });
     });
     if let Some(request) = edited.pick {
         form.requests().request_color(request);
@@ -566,6 +579,16 @@ fn dialog_rows(
         Notice::new(Tone::Bad, reason.clone()).layout(NoticeLayout::Inline).show(ui);
     }
     read(o).is_ok()
+}
+
+/// The fields of the box `title`, two to a line, or one to a line where the window is too narrow for two. The captions
+/// one above another share a label column.
+fn field_grid(ui: &mut Ui, title: &'static str, mut fields: impl FnMut(&mut Ui)) {
+    FieldGroup::new(title).show(ui, |ui, _| {
+        Row::new().wrap_width(WrapWidth::Room).show(ui, |ui, _| {
+            Grid::new(&FIELD_PAIR).cells(CellAlign::Top).show(ui, |ui, _| fields(ui));
+        });
+    });
 }
 
 /// A labelled dropdown over `choices`, whose values are the serde names of `slot`'s type; whether it changed `slot`.
@@ -633,6 +656,11 @@ fn color_row(ui: &mut Ui, o: &mut DimensionOptions, e: &mut Edited, tint: Tint) 
     }
 }
 
+/// A [`color_row`] after the caption Color, for the dialog.
+fn captioned_color_row(ui: &mut Ui, o: &mut DimensionOptions, e: &mut Edited, tint: Tint) {
+    Field::new(tl!("Color")).side(SideLabel::new().role(FieldLabelRole::Describes)).show(ui, |ui, _| color_row(ui, o, e, tint));
+}
+
 fn units_row(ui: &mut Ui, o: &mut DimensionOptions, e: &mut Edited) {
     e.set |= choose(ui, "Units", UNITS, &mut o.units);
 }
@@ -648,36 +676,26 @@ fn precision_row(ui: &mut Ui, o: &mut DimensionOptions, e: &mut Edited) {
     }
 }
 
-/// The drawing:real scale as text with the presets beside it, and Hide Units.
-fn scale_row(ui: &mut Ui, o: &mut DimensionOptions) {
+/// The drawing:real scale as text, and the presets.
+fn scale_rows(ui: &mut Ui, o: &mut DimensionOptions) {
     let presets: Vec<Entry<String>> = SCALES.iter().map(|&scale| Entry::new(scale.to_owned(), scale)).collect();
-    Row::new().wrap(true).show(ui, |ui, _| {
-        Field::new(tl!("Scale")).show(ui, |ui, _| {
-            TextField::new(tl!("Scale"), Bind::bound(&mut o.scale)).show(ui);
-        });
-        if let Some(scale) =
-            Select::new(tl!("Scale Presets"), Bind::given(o.scale.clone()), &presets).placeholder(tl!("Presets")).show(ui).events.committed().cloned()
-        {
-            o.scale = scale;
-        }
-        check_row(ui, "Hide Units", &mut o.hide_units);
+    Field::new(tl!("Scale")).show(ui, |ui, _| {
+        TextField::new(tl!("Scale"), Bind::bound(&mut o.scale)).show(ui);
     });
+    let mut picked = None;
+    Field::new(tl!("Presets")).side(SideLabel::new().role(FieldLabelRole::Describes)).show(ui, |ui, _| {
+        let select = Select::new(tl!("Scale Presets"), Bind::given(o.scale.clone()), &presets).placeholder(tl!("Presets"));
+        picked = select.show(ui).events.committed().cloned();
+    });
+    if let Some(scale) = picked {
+        o.scale = scale;
+    }
 }
 
-/// The weight and colour of `line`, and its type when `full`.
-fn line_row(ui: &mut Ui, o: &mut DimensionOptions, e: &mut Edited, line: Line, full: bool) {
-    let (weight, tint) = match line {
-        Line::Dimension => (LINE_WEIGHT, LINE_TINT),
-        Line::Extension => (EXTENSION_WEIGHT, EXTENSION_TINT),
-    };
+/// The weight and color of a line, for the Properties section.
+fn line_row(ui: &mut Ui, o: &mut DimensionOptions, e: &mut Edited, weight: Num, tint: Tint) {
     Row::new().wrap(true).show(ui, |ui, _| {
         number_row(ui, o, e, weight);
-        if full {
-            e.set |= match line {
-                Line::Dimension => choose(ui, "Line Type", LINE_TYPES, &mut o.line_type),
-                Line::Extension => choose(ui, "Line Type", LINE_TYPES, &mut o.extension_type),
-            };
-        }
         color_row(ui, o, e, tint);
     });
 }
@@ -736,18 +754,10 @@ fn font_rows(ui: &mut Ui, o: &mut DimensionOptions, font: &mut FontList<'_>) {
     });
 }
 
-/// The text's size and colour, its position (with its offset when `full`) and its alignment.
-fn text_rows(ui: &mut Ui, o: &mut DimensionOptions, e: &mut Edited, full: bool) {
-    Row::new().wrap(true).show(ui, |ui, _| {
-        number_row(ui, o, e, FONT_SIZE);
-        color_row(ui, o, e, TEXT_TINT);
-    });
-    Row::new().wrap(true).show(ui, |ui, _| {
-        e.set |= choose(ui, "Position", POSITIONS, &mut o.text_position);
-        if full {
-            number_row(ui, o, e, TEXT_OFFSET);
-        }
-    });
+/// The text's size and color, its position and its alignment, for the Properties section.
+fn text_rows(ui: &mut Ui, o: &mut DimensionOptions, e: &mut Edited) {
+    line_row(ui, o, e, FONT_SIZE, TEXT_TINT);
+    e.set |= choose(ui, "Position", POSITIONS, &mut o.text_position);
     e.set |= choose(ui, "Alignment", ALIGNMENTS, &mut o.text_alignment);
 }
 
@@ -760,7 +770,7 @@ pub(crate) fn mode_control(app: &mut VectorcraftApp, ui: &mut Ui) {
     if let Some(picked) = Segmented::new(tl!("Dimension Type"), Bind::given(mode), &entries).show(ui).events.committed().cloned()
         && let Err(e) = select_mode(app, &picked)
     {
-        app.ui.status = e;
+        app.status(e);
     }
 }
 
@@ -775,7 +785,7 @@ fn options_button(app: &mut VectorcraftApp, ui: &mut Ui) {
     if Button::new(tl!("Tool Options…")).show(ui).clicked()
         && let Err(e) = open(app)
     {
-        app.ui.status = e;
+        app.status(e);
     }
 }
 
@@ -866,10 +876,10 @@ pub fn properties_section(app: &mut VectorcraftApp, ui: &mut Ui) {
     crate::panels::section(tl!("Dimension")).show(ui, |ui, _| {
         units_row(ui, &mut next, e);
         precision_row(ui, &mut next, e);
-        line_row(ui, &mut next, e, Line::Dimension, false);
+        line_row(ui, &mut next, e, LINE_WEIGHT, LINE_TINT);
         arrow_style_row(ui, &mut next, e);
-        crate::panels::section(tl!("Extension Lines")).show(ui, |ui, _| line_row(ui, &mut next, e, Line::Extension, false));
-        crate::panels::section(tl!("Dimension Text")).show(ui, |ui, _| text_rows(ui, &mut next, e, false));
+        crate::panels::section(tl!("Extension Lines")).show(ui, |ui, _| line_row(ui, &mut next, e, EXTENSION_WEIGHT, EXTENSION_TINT));
+        crate::panels::section(tl!("Dimension Text")).show(ui, |ui, _| text_rows(ui, &mut next, e));
     });
     if edited.set {
         update(app, id, &next);
@@ -881,7 +891,7 @@ pub fn properties_section(app: &mut VectorcraftApp, ui: &mut Ui) {
             *slot(&mut style) = value;
             match read(&style) {
                 Ok(()) => live_run(app, "Update Dimensions", "dimension.update", json!({"ids":[id],"options":style}), live),
-                Err(e) => app.ui.status = e,
+                Err(e) => app.status(e),
             }
         });
     }
@@ -902,12 +912,12 @@ pub fn properties_section(app: &mut VectorcraftApp, ui: &mut Ui) {
         if Button::new(tl!("Apply to All")).show(ui).clicked()
             && let Err(e) = app.run("dimension.applyToAll", json!({"id":id}))
         {
-            app.ui.status = e;
+            app.status(e);
         }
         if Button::new(tl!("Set as Default")).show(ui).clicked()
             && let Err(e) = app.run("tool.setOption", json!({"tool":"dimension","values":{"style":o}}))
         {
-            app.ui.status = e;
+            app.status(e);
         }
     });
 }

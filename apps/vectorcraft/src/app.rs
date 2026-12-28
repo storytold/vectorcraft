@@ -293,6 +293,7 @@ impl App {
             open_files(&mut self.app, files);
             #[cfg(not(target_os = "macos"))]
             report_not_unicode(&mut self.app, &request.rejected_names);
+            vectorcraft_ui_egui::start_notices::files_asked(&mut self.app);
         }
         let now = ctx.input(|i| i.time);
         if let Some(w) = &self.winit_window {

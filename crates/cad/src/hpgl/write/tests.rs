@@ -829,6 +829,69 @@ fn a_clear_gradient_stroke_leaves_a_clipping_path_to_its_fill() {
     }
 }
 
+/// A marked group of type that clips is drawn as the type in it is on its own: letters with a stroke in its color over the
+/// clipped art, others in their fill below it, and a painted frame in its own color below both.
+#[test]
+fn a_clipping_group_of_painted_type_plots_as_its_type_does() {
+    let paint = |r, g, b| Paint::solid(Color::rgb8(r, g, b));
+    let pens = [
+        (false, false, vec![[255, 255, 0], [0, 0, 255], [0, 0, 0]]),
+        (true, false, vec![[255, 255, 0], [0, 0, 0], [255, 0, 0]]),
+        (true, true, vec![[255, 255, 0], [0, 0, 255], [0, 0, 0], [255, 0, 0]]),
+    ];
+    for (stroked_type, mixed, want) in pens {
+        let plotted = |grouped: bool| {
+            let d = doc_with(|d| {
+                let stroke = if stroked_type { paint(255, 0, 0) } else { Paint::None };
+                let style = CharStyle { size: 30.0, fill: paint(0, 0, 255), stroke, stroke_width: 1.0, ..CharStyle::default() };
+                let mut area = TextObject::point(Point::ZERO, "O", style);
+                area.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 60.0)) };
+                area.type_path_paint = Some(Box::new(Appearance::basic(paint(255, 255, 0), Paint::None, 1.0)));
+                let mut clip = Node::new(d.alloc_id(), NodeKind::Text(Box::new(area)));
+                if grouped {
+                    let mut frames = vec![Arc::new(clip)];
+                    if mixed {
+                        let style = CharStyle { size: 30.0, fill: paint(0, 0, 255), ..CharStyle::default() };
+                        let mut frame = TextObject::point(Point::ZERO, "O", style);
+                        frame.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(100.0, 10.0, 180.0, 60.0)) };
+                        frames.push(Arc::new(Node::new(d.alloc_id(), NodeKind::Text(Box::new(frame)))));
+                    }
+                    clip = Node::group(d.alloc_id(), frames);
+                    clip.extras_mut().clip_pieces = true;
+                }
+                let clipped = stroked(d, line((0.0, 25.0), (200.0, 25.0)), Color::BLACK);
+                let mut group = Node::group(d.alloc_id(), vec![Arc::new(clip), Arc::new(clipped)]);
+                group.set_clips(true);
+                vec![group]
+            });
+            plot(&d, &opts(&d))
+        };
+        let grouped = plotted(true);
+        assert_eq!(grouped.pens, want, "stroked: {stroked_type}, mixed: {mixed}");
+        if !mixed {
+            assert_eq!(text(&grouped), text(&plotted(false)), "stroked: {stroked_type}");
+        }
+    }
+}
+
+#[test]
+fn a_fill_only_path_in_a_type_clip_plots_below_the_clipped_art() {
+    let d = doc_with(|d| {
+        let blue = filled(d, rect(10.0, 10.0, 90.0, 60.0), Color::rgb8(0, 0, 255));
+        let style =
+            CharStyle { size: 30.0, fill: Paint::None, stroke: Paint::solid(Color::rgb8(255, 0, 0)), stroke_width: 1.0, ..Default::default() };
+        let text = TextObject::point(Point::new(100.0, 40.0), "O", style);
+        let frame = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)));
+        let mut mask = Node::group(d.alloc_id(), vec![Arc::new(frame), Arc::new(blue)]);
+        mask.extras_mut().clip_pieces = true;
+        let art = stroked(d, line((0.0, 25.0), (200.0, 25.0)), Color::BLACK);
+        let mut group = Node::group(d.alloc_id(), vec![Arc::new(mask), Arc::new(art)]);
+        group.set_clips(true);
+        vec![group]
+    });
+    assert_eq!(plot(&d, &opts(&d)).pens, [[0, 0, 255], [0, 0, 0], [255, 0, 0]]);
+}
+
 /// An object or group at 0% opacity shows nothing, and a fill or stroke at 0% opacity gives a
 /// path no color: here only the blue fill's outline is drawn.
 #[test]
@@ -952,6 +1015,25 @@ fn type_is_drawn_as_its_outlines() {
     // A pen-up move to each contour (the O's two and the l's one), and the two around the pen.
     let t = text(&out);
     assert!(t.matches("PU").count() >= 5, "{t}");
+}
+
+/// Stroked type whose letters run against each other is plotted along the line of its stroke, once
+/// whether it has a fill too or not.
+#[test]
+fn type_with_a_fill_and_a_stroke_is_plotted_once() {
+    let plotted = |fill: Paint| {
+        let stroke = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+        let style = CharStyle { size: 50.0, fill, stroke, stroke_width: 1.0, ..CharStyle::default() };
+        let d = doc_with(|d| {
+            let t = vectorcraft_text::test_fonts::crossed_type(Point::new(10.0, 60.0), false, style).unwrap();
+            vec![Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)))]
+        });
+        text(&plot(&d, &opts(&d)))
+    };
+    let unfilled = plotted(Paint::None);
+    assert!(unfilled.contains("PD"), "{unfilled}");
+    let filled = plotted(Paint::solid(Color::BLACK));
+    assert_eq!(filled, unfilled);
 }
 
 /// Black 20 pt type "Plan A" of `kind`, with a left indent, alone, in a group, in a symbol or in
@@ -1379,8 +1461,12 @@ fn a_shadow_warns_only_when_it_can_fall_on_the_artboard() {
         };
         let art = Node::group(vectorcraft_doc::NodeId(0), vec![Arc::new(art)]);
         let file = (Document::new(0.0, 0.0), art, Rect::new(0.0, 40.0, 10.0, 50.0));
-        vectorcraft_doc::placed_document::prime(&placed, Default::default(), file);
-        in_layer(Node::new(vectorcraft_doc::NodeId(901), NodeKind::PlacedDocument(Box::new(placed))))
+        let blob = vectorcraft_doc::ImageBlob::new("application/json", vec![]);
+        vectorcraft_doc::placed_document::prime(&placed, blob.bytes.clone(), file);
+        let key = placed.key.clone();
+        let mut d = in_layer(Node::new(vectorcraft_doc::NodeId(901), NodeKind::PlacedDocument(Box::new(placed))));
+        d.images.insert(key, blob);
+        d
     };
     // The clipping path of a layer near the artboard has a stroke, and a fill with a shadow.
     let fill_and_stroke = {
@@ -1625,6 +1711,24 @@ fn a_zoom_blur_in_a_symbol_is_measured_from_the_square_as_placed() {
         let expected = side * std::f64::consts::FRAC_1_SQRT_2;
         assert!((expected - 1e-6..expected * 1.2).contains(&reach), "{what}: {reach}, not {expected}");
     }
+}
+
+/// The blurred stroke of a clipping path reaches as far when the path lies above its art.
+#[test]
+fn the_stroke_of_a_clipping_path_on_top_of_its_art_reaches_as_far() {
+    let mut d = Document::new(200.0, 100.0);
+    let art = filled(&mut d, rect(0.0, 0.0, 50.0, 50.0), Color::BLACK);
+    let mut mask = stroked(&mut d, rect(40.0, 40.0, 60.0, 60.0), Color::BLACK);
+    let blur = vectorcraft_doc::Effect { id: "blur.gaussian".into(), params: Default::default(), visible: true };
+    mask.appearance.stroke_mut().unwrap().effects.push(blur);
+    mask.set_clipping_path(true);
+    let (art, mask) = (Arc::new(art), Arc::new(mask));
+    let id = d.alloc_id();
+    let walk = Walk::new(&d, d.artboards[0].rect, 0.1);
+    let reach = |children: Vec<Arc<Node>>| walk.inner_effects_reach(&Node::new(id, NodeKind::Group { children, clip: true }), 0, 0);
+    let (first, on_top) = (reach(vec![mask.clone(), art.clone()]), reach(vec![art, mask]));
+    assert!(first > 1.0, "{first}");
+    assert!((first - on_top).abs() < 1e-9, "{first} first, {on_top} on top");
 }
 
 /// The points of a line shorter than a plotter unit come off the plot's budget, though the line is not
@@ -2178,6 +2282,34 @@ fn symbol_doc(art: Node, instance: impl FnOnce(&mut Node)) -> Document {
     });
     d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "s".into(), art: Arc::new(art) });
     d
+}
+
+/// `p` with a black stroke that a Transform effect copies `copies` times, each 0.1 pt to the right of the
+/// one before.
+fn copied(d: &mut Document, p: PathData, copies: usize) -> Node {
+    let mut n = stroked(d, p, Color::BLACK);
+    let params = serde_json::json!({"moveH": 0.1, "copies": copies});
+    n.appearance.stroke_mut().unwrap().effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
+    n
+}
+
+/// The copies that effects make in the art of all the instances of a plot count together. An instance
+/// whose copies do not fit is drawn without them, with a warning.
+#[test]
+fn copies_in_symbol_art_stop_at_the_limit() {
+    const COPIES: usize = 400;
+    // Two instances fit the limit of 1,000 objects.
+    for (instances, lines) in [(2, 2 * (COPIES + 1)), (4, 2 * (COPIES + 1) + 2)] {
+        let mut d = doc_with(|d| {
+            let place = |i: u32| NodeKind::SymbolInstance { symbol: "s".into(), xf: Affine::translate((0.0, 20.0 * f64::from(i))) };
+            (0..instances).map(|i| Node::new(d.alloc_id(), place(i))).collect()
+        });
+        let art = copied(&mut d, rect(10.0, 10.0, 20.0, 20.0), COPIES);
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "s".into(), art: Arc::new(art) });
+        let out = plot(&d, &opts(&d));
+        assert_eq!(out.warnings.iter().any(|w| w == vectorcraft_effects::ART_LEFT_OUT), instances == 4, "{:?}", out.warnings);
+        assert_eq!(text(&out).matches("PD").count(), lines, "{instances} instances");
+    }
 }
 
 /// Symbols nested more than 8 deep are left out with a warning.

@@ -96,6 +96,20 @@ fn names_written(out: &AiEditingOutput) -> (Vec<Option<String>>, Vec<String>, bo
     (leaves(out).into_iter().map(|n| n.name).collect(), ids, out.warnings.iter().any(|w| w == writer::OBJECT_LIMIT))
 }
 
+#[test]
+fn a_wrapper_layer_and_its_object_keep_their_name_without_copy_room() {
+    let mut doc = Document::new(400.0, 100.0);
+    let object = named(polygon(&mut doc, 4), "Badge");
+    doc.layers = vec![Arc::new(object)];
+    for limit in [0, writer::MAX_COPIED_NAMES] {
+        let out = with_copied_names(limit, || export_ai_editing(&doc, &opts()).unwrap());
+        let text = String::from_utf8_lossy(&out.program).replace("\r\n", "\n");
+        let (names, _, warned) = names_written(&out);
+        assert_eq!(text.matches("\n(Badge) Ln\n").count(), 1);
+        assert_eq!((names, warned), (vec![Some("Badge".into())], false));
+    }
+}
+
 /// A symbol `Leaf` of a square named `name`, in a group.
 fn add_named_leaf(doc: &mut Document, name: &str) {
     let leaf = named(polygon(doc, 4), name);
@@ -376,6 +390,36 @@ fn an_instance_too_deep_to_draw_is_left_out_with_a_warning() {
     };
     assert_eq!(written(writer::MAX_COPIED_ANCHORS), (1, false));
     assert_eq!(written(99), (0, true));
+}
+
+/// An instance with rounded corners linked to a graphic style with a long name stays live with its style,
+/// without the limit's warning, where its rounded art fits and a copy with such a name wouldn't: the
+/// name, like the instance, is no part of the copy of art in its drawn look. Without room for the art,
+/// the style goes with it, with the limit's warning.
+#[test]
+fn an_instances_long_style_name_takes_no_room_from_its_rounded_art() {
+    // GUARDS: the instance was left out, though its art fits.
+    let mut doc = Document::new(400.0, 100.0);
+    let leaf = polygon(&mut doc, 4);
+    add_symbol(&mut doc, "Leaf", leaf);
+    let rounded = fx("stylize.roundCorners", serde_json::json!({"radius": 3.0}));
+    let mut n = with_effects(instance(&mut doc, "Leaf", Affine::translate((50.0, 0.0))), &[rounded]);
+    let mut style = vectorcraft_doc::GraphicStyle::new("S".repeat(writer::SHORT_TEXT + 100), (*n.appearance).clone());
+    style.id = 40;
+    doc.graphic_styles.push(style);
+    n.extras_mut().graphic_style = Some(40);
+    put(&mut doc, n);
+    // The instances with a style and the paths written, and whether the limit's warning is given.
+    let written = |limit: usize| {
+        let out = with_copied_anchors(limit, || export_ai_editing(&doc, &opts()).unwrap());
+        let found = leaves(&out);
+        let styled = |n: &&Node| matches!(n.kind, NodeKind::SymbolInstance { .. }) && n.extras().graphic_style.is_some();
+        let live = found.iter().filter(styled).count();
+        (live, found.iter().filter(|n| n.path_data().is_some()).count(), out.warnings.iter().any(|w| w == writer::OBJECT_LIMIT))
+    };
+    assert_eq!(written(writer::MAX_COPIED_ANCHORS), (1, 0, false));
+    assert_eq!(written(99), (1, 0, false));
+    assert_eq!(written(1), (0, 0, true));
 }
 
 /// The limit holds 400 copies of a path of 10,000 anchors and 40 of one of 100,000, and 300 copies of
@@ -832,6 +876,34 @@ fn one_repeat_of_a_pattern_counts_the_copies_in_it() {
         assert_eq!(written(writer::MAX_COPIED_ANCHORS), (true, false), "{tile_type:?}");
         assert_eq!(written(100), (!left_out, left_out), "{tile_type:?}");
     }
+}
+
+/// Type with a pattern whose repeat has no room for its anchors has tiles written a few times in a save,
+/// not again for each type object: neither that repeat nor the tile of a hidden pattern under it.
+#[test]
+fn a_repeat_past_the_anchor_limit_isnt_written_for_each_type_object() {
+    let save = |count: usize| {
+        let mut doc = tiled_document(200.0, 40.0 + 20.0 * count as f64, &["Dots", "Rows"]);
+        let art = polygon(&mut doc, 50);
+        doc.patterns[1] = vectorcraft_doc::PatternDef {
+            tile: Rect::new(0.0, 0.0, 40.0, 40.0),
+            tile_type: vectorcraft_doc::TileType::BrickByRow { offset: 0.5 },
+            ..vectorcraft_doc::PatternDef::new("Rows", vec![Arc::new(art)])
+        };
+        for i in 0..count {
+            let mut n = label(&mut doc, 10.0, 20.0 + 20.0 * i as f64, "Rows");
+            let hidden = AppearanceItem::Fill(FillLayer { visible: false, ..FillLayer::new(patterned("Dots", Affine::IDENTITY)) });
+            n.appearance = Appearance { items: vec![hidden, tiled_fill("Rows", Affine::IDENTITY)], ..Appearance::default() }.into();
+            put(&mut doc, n);
+        }
+        writer::TILES_WRITTEN.set(0);
+        let out = with_copied_anchors(100, || export_ai_editing(&doc, &opts()).unwrap());
+        assert!(out.warnings.iter().any(|w| w == writer::OBJECT_LIMIT), "{:?}", out.warnings);
+        writer::TILES_WRITTEN.get()
+    };
+    let few = save(2);
+    assert!((1..=4).contains(&few), "{few}");
+    assert_eq!(save(8), few);
 }
 
 /// The small members of a pattern's tiles go on being written, for as long as there is room for them,
@@ -1456,21 +1528,192 @@ fn copies_of_warped_type_and_meshes_stay_within_the_anchor_limit() {
     }
 }
 
-/// The copies of type that stays type take no room: a repeat of it is written whole without any.
+/// The copies of type that stays type count its text: a repeat of 9 labels of 4 bytes is written whole
+/// with room for the 32 bytes of its 8 copies, and as one label with room for one byte less.
 #[test]
-fn copies_of_type_that_stays_type_need_no_room() {
+fn copies_of_type_that_stays_type_count_its_text() {
+    // GUARDS: point type held no anchors, so its copies were written without any room.
     let mut doc = Document::new(400.0, 300.0);
     let label = text_node(&mut doc, vectorcraft_doc::TextObject::point(Point::new(5.0, 30.0), "Hill", style(24.0, Color::BLACK)));
     let repeat = Node::new(doc.alloc_id(), NodeKind::Repeat(vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(label)], 8.0, 12.0)));
     put(&mut doc, repeat);
-    let written = |limit: usize| {
-        let out = with_copied_anchors(limit, || export_ai_editing(&doc, &opts()).unwrap());
-        let mut labels = 0;
-        crate::ai_alone(&out.program).unwrap().0.walk(|n| labels += usize::from(matches!(n.kind, NodeKind::Text(_))));
-        (labels, out.warnings.iter().any(|w| w == writer::OBJECT_LIMIT))
+    let written = |limit: usize| types_written(&with_copied_anchors(limit, || export_ai_editing(&doc, &opts()).unwrap()));
+    assert_eq!(written(writer::MAX_COPIED_ANCHORS), (vec![4; 9], false));
+    assert_eq!(written(8 * 4), (vec![4; 9], false));
+    assert_eq!(written(8 * 4 - 1), (vec![4], true));
+}
+
+/// The copies of type that Transform effects of its groups only move share one limit (type keeps such an
+/// effect of its own live): with room for the 3 copies of each of two labels of 20 bytes, both are
+/// written with them. With room for one byte less, the second is written once, with the warning.
+#[test]
+fn moved_copies_of_type_share_the_room_of_the_document() {
+    // GUARDS: each label was written with its copies, whatever the copies of the others took.
+    let mut doc = Document::new(400.0, 300.0);
+    for x in [10.0, 200.0] {
+        let mut label = type_of(&mut doc, 10.0, &story(20));
+        label.transform(Affine::translate((x, 10.0)), false);
+        let mut label = group(&mut doc, vec![label], false);
+        label.appearance.effects.push(fx("distort.transform", serde_json::json!({"moveV": 30.0, "copies": 3})));
+        put(&mut doc, label);
+    }
+    let written = |limit: usize| types_written(&with_copied_anchors(limit, || export_ai_editing(&doc, &opts()).unwrap()));
+    assert_eq!(written(2 * 3 * 20), (vec![20; 8], false));
+    assert_eq!(written(2 * 3 * 20 - 1), (vec![20; 5], true));
+    assert_eq!(written(0), (vec![20; 2], true));
+}
+
+/// A square filled with a linear gradient of 100 stops, which 99 lines place: 98 more than for one of
+/// two stops.
+fn many_stops(doc: &mut Document) -> Node {
+    let stops: Vec<(f32, Color, f32, f32)> = (0..100_u8).map(|i| f32::from(i) / 99.0).map(|at| (at, Color::rgb(at, 0.0, 0.0), 1.0, 0.5)).collect();
+    let mut n = square(doc, Rect::new(10.0, 10.0, 30.0, 30.0), Color::BLACK);
+    n.appearance.set_fill(gradient_paint(ramp(GradientKind::Linear, &stops), None, None));
+    n
+}
+
+/// A copy of a square with a gradient of 100 stops counts 4 anchors and 98 lines. With room for 10
+/// such copies in instances of a symbol, all 10 are written, and with room for one less than that, 9.
+/// The document's own square is written each time.
+#[test]
+fn the_stops_of_gradients_in_copies_of_a_symbol_count() {
+    // GUARDS: a copy counted its 4 anchors alone, however many lines placed its gradient.
+    let mut doc = Document::new(400.0, 100.0);
+    let own = many_stops(&mut doc);
+    put(&mut doc, own);
+    let art = many_stops(&mut doc);
+    add_symbol(&mut doc, "Leaf", art);
+    for i in 0..10 {
+        let n = isolated(&mut doc, "Leaf", 30.0 * f64::from(i));
+        put(&mut doc, n);
+    }
+    let written = |limit: usize| anchors_written(&with_copied_anchors(limit, || export_ai_editing(&doc, &opts()).unwrap()));
+    assert_eq!(written(10 * 102), (vec![4; 11], false));
+    assert_eq!(written(10 * 102 - 1), (vec![4; 10], true));
+}
+
+/// Copies left out for the stops of their gradients stop others from being placed, as those left out for
+/// their anchors do. With room for 450, 4 of 20 copies of 102 are written, 5 are placed and left out, and
+/// the last 11 aren't placed.
+#[test]
+fn copies_past_the_limit_for_their_gradients_are_not_placed() {
+    // GUARDS: a copy was looked at as its 4 anchors, which fit, so all 20 were placed.
+    let mut doc = Document::new(800.0, 100.0);
+    let art = many_stops(&mut doc);
+    add_symbol(&mut doc, "Leaf", art);
+    for i in 0..20 {
+        let n = isolated(&mut doc, "Leaf", 30.0 * f64::from(i));
+        put(&mut doc, n);
+    }
+    writer::INSTANCES_PLACED.with(|c| c.set(0));
+    let out = with_copied_anchors(450, || export_ai_editing(&doc, &opts()).unwrap());
+    assert_eq!(anchors_written(&out), (vec![4; 4], true));
+    assert_eq!(writer::INSTANCES_PLACED.with(std::cell::Cell::get), 9);
+}
+
+/// The same goes for the 3 copies that a Transform effect makes, which are left out together.
+#[test]
+fn the_stops_of_gradients_in_copies_of_an_effect_count() {
+    // GUARDS: the 3 copies counted 12 anchors in all, however many lines placed their gradients.
+    let mut doc = Document::new(400.0, 100.0);
+    let n = many_stops(&mut doc);
+    let n = copied(n);
+    put(&mut doc, n);
+    let written = |limit: usize| anchors_written(&with_copied_anchors(limit, || export_ai_editing(&doc, &opts()).unwrap()));
+    assert_eq!(written(3 * 102), (vec![4; 4], false));
+    assert_eq!(written(3 * 102 - 1), (vec![4], true));
+}
+
+/// A document with a square named `name`, in a group unless `kind` is an effect, and copies of it that
+/// an effect, a Repeater or a blend makes, by `kind`. The blend's other key is a clipping group that shows such a
+/// square: the two don't pair, so each of the 3 steps is a copy of the nearer key, in which the square
+/// keeps its name. A step between keys that pair is interpolated and has no names.
+fn named_copies(kind: &str, name: &str) -> Document {
+    let mut doc = Document::new(400.0, 300.0);
+    let leaf = square(&mut doc, Rect::new(10.0, 10.0, 30.0, 30.0), Color::BLACK);
+    let art = group(&mut doc, vec![named(leaf, name)], false);
+    let n = match kind {
+        // The effect isn't live on a square with such a gradient, so the copies are objects of their own.
+        "effect" => {
+            let leaf = many_stops(&mut doc);
+            copied(named(leaf, name))
+        }
+        "repeater" => {
+            let boundary = square(&mut doc, Rect::new(0.0, 0.0, 200.0, 200.0), Color::BLACK);
+            distorted_repeater(&mut doc, art, boundary)
+        }
+        "blend" => {
+            let place = Rect::new(300.0, 10.0, 320.0, 30.0);
+            let (region, leaf) = (square(&mut doc, place, Color::BLACK), square(&mut doc, place, Color::BLACK));
+            let last = group(&mut doc, vec![region, named(leaf, name)], true);
+            let ease = BlendEase { kind: BlendEaseType::InOut, ramp: 0.5 };
+            let spec = BlendSpec { spacing: BlendSpacing::Steps(3), ease, ..Default::default() };
+            blend_of(&mut doc, vec![Arc::new(art), Arc::new(last)], spec)
+        }
+        _ => panic!("{kind}"),
     };
-    assert_eq!(written(writer::MAX_COPIED_ANCHORS), (9, false));
-    assert_eq!(written(0), (9, false));
+    put(&mut doc, n);
+    doc
+}
+
+/// The names in the copies that effects and Repeaters make, and in the steps of a blend that copy a
+/// key, count toward the limit on the names of copies, and those of the document's own objects don't.
+/// With room for just the names of the copies all are written, with room for one byte less one copy
+/// goes without its name, with the warning, and without room only the document's own objects keep
+/// theirs.
+#[test]
+fn names_of_copies_made_by_effects_repeaters_and_blends_stay_within_their_limit() {
+    // GUARDS: these copies were written with their whole names as the document's own, without a limit.
+    let name = "N".repeat(100);
+    for (kind, own) in [("effect", 1), ("repeater", 1), ("blend", 2)] {
+        let doc = named_copies(kind, &name);
+        let written = |limit: usize| {
+            let (_, ids, warned) = names_written(&with_copied_names(limit, || export_ai_editing(&doc, &opts()).unwrap()));
+            (ids.iter().filter(|id| id.contains(&name)).count(), warned)
+        };
+        let (whole, warned) = written(writer::MAX_COPIED_NAMES);
+        assert!(whole >= own + 3 && !warned, "{kind}: {whole} names, warned: {warned}");
+        let copies = whole - own;
+        assert_eq!(written(copies * name.len()), (whole, false), "{kind}");
+        assert_eq!(written(copies * name.len() - 1), (whole - 1, true), "{kind}");
+        assert_eq!(written(0), (own, true), "{kind}");
+    }
+}
+
+/// The copies of a symbol's art and the pieces of a brush are made without the long names in that
+/// art, which are read where they are written: with room for all of them each copy has its name, and
+/// with room for 2 the others are written without one.
+#[test]
+fn copies_are_made_without_the_long_names_of_their_art() {
+    // GUARDS: each copy held the whole names of its art, those there was no room to write as well.
+    let name = "N".repeat(1000);
+    let mut symbols = Document::new(400.0, 100.0);
+    add_named_leaf(&mut symbols, &name);
+    for i in 0..20 {
+        let n = isolated(&mut symbols, "Leaf", 10.0 * f64::from(i));
+        put(&mut symbols, n);
+    }
+    let mut strokes = Document::new(400.0, 100.0);
+    let leaf = square(&mut strokes, Rect::new(0.0, 0.0, 8.0, 8.0), Color::BLACK);
+    let art = group(&mut strokes, vec![named(leaf, &name)], false);
+    let strokes = on_large_canvas(brushed(strokes, art, 1));
+    for (what, doc) in [("symbol", symbols), ("brush", strokes)] {
+        let written = |limit: usize| {
+            for made in [&writer::INSTANCES_PLACED, &writer::PIECES_MADE, &writer::NAMES_COPIED] {
+                made.with(|c| c.set(0));
+            }
+            let out = with_copied_names(limit, || export_ai_editing(&doc, &opts()).unwrap());
+            let made = writer::INSTANCES_PLACED.with(std::cell::Cell::get) + writer::PIECES_MADE.with(std::cell::Cell::get);
+            let (names, _, warned) = names_written(&out);
+            let whole = names.iter().flatten().filter(|n| **n == name).count();
+            assert_eq!(names.iter().flatten().count(), whole, "{what}: no other names");
+            (made, whole, warned, writer::NAMES_COPIED.with(std::cell::Cell::get))
+        };
+        let (made, whole, warned, held) = written(writer::MAX_COPIED_NAMES);
+        assert!(made >= 10, "{what}: {made} copies");
+        assert_eq!((whole, warned, held), (made, false, 0), "{what}");
+        assert_eq!(written(2 * name.len()), (made, 2, true, 0), "{what}");
+    }
 }
 
 /// Copies that don't fit leave the room to those of the objects after them.
@@ -1615,6 +1858,27 @@ fn a_live_blend_without_room_for_its_steps_is_written_as_its_keys() {
         let mut blends = 0;
         crate::ai_alone(&out.program).unwrap().0.walk(|n| blends += usize::from(matches!(n.kind, NodeKind::Blend { .. })));
         assert_eq!((blends > 0, drawn_within(&doc, limit)), (live, (8, !live)), "room for {limit}");
+    }
+}
+
+/// A blend with a shadow draws its steps in its drawn look and in the blend itself: with room for the
+/// anchors of one of them it is written live without its shadow, with a warning.
+#[test]
+fn a_shadowed_blend_without_room_for_its_steps_twice_stays_live_without_its_shadow() {
+    let mut doc = Document::new(400.0, 100.0);
+    let keys = vec![key_square(&mut doc, 20.0, 20.0, 20.0, Color::BLACK), key_square(&mut doc, 220.0, 20.0, 20.0, Color::BLACK)];
+    let mut blend = blend_of(&mut doc, keys, BlendSpec { spacing: BlendSpacing::Steps(3), ..BlendSpec::default() });
+    blend.appearance.effects = vec![drop_shadow()];
+    put(&mut doc, blend);
+    // Three steps of four anchors.
+    for (limit, shadows) in [(24, 1), (23, 0), (12, 0)] {
+        let out = with_copied_anchors(limit, || export_ai_editing(&doc, &opts()).unwrap());
+        let back = crate::ai_alone(&out.program).unwrap().0;
+        let [n] = back.layers[0].children().unwrap().as_slice() else { panic!("room for {limit}: {:#?}", back.layers[0]) };
+        assert!(matches!(n.kind, NodeKind::Blend { .. }), "room for {limit}: {:?}", n.kind);
+        assert_eq!(n.appearance.effects.len(), shadows, "room for {limit}");
+        let warned = |text: &str| out.warnings.iter().any(|w| w == text);
+        assert_eq!((warned(writer::EFFECTS), warned(writer::OBJECT_LIMIT)), (shadows == 0, false), "room for {limit}: {:?}", out.warnings);
     }
 }
 
@@ -2039,6 +2303,60 @@ fn tiles_of_type_are_soon_not_laid_out() {
     assert!((1..=20).contains(&cut) && left_out, "{cut} tiles laid out, left out: {left_out}");
 }
 
+/// Type whose Transform makes more copies than fit keeps the Transform with all of them in each instance
+/// written as its symbol's art. Only its drawn look is written without them, with the warning, and the
+/// art beside it and the instances after it are written: the copies are tried in the first instance
+/// alone, so six of them leave room for the seventh.
+#[test]
+fn type_whose_copies_do_not_fit_leaves_the_rest_of_the_instances_art_in_place() {
+    let mut doc = Document::new(800.0, 100.0);
+    let mut copied = type_of(&mut doc, 12.0, "Hi");
+    copied.appearance.effects = vec![fx("distort.transform", serde_json::json!({"moveH": 1.0, "copies": 100}))];
+    let beside = square(&mut doc, Rect::new(0.0, 20.0, 10.0, 30.0), SKY);
+    let art = group(&mut doc, vec![copied, beside], false);
+    add_symbol(&mut doc, "Copied", art);
+    let plain = square(&mut doc, Rect::new(0.0, 0.0, 10.0, 10.0), SKY);
+    add_symbol(&mut doc, "Plain", plain);
+    for i in 0..7 {
+        let n = isolated(&mut doc, if i < 6 { "Copied" } else { "Plain" }, f64::from(i) * 100.0);
+        put(&mut doc, n);
+    }
+    let out = with_copied_anchors(1000, || export_ai_editing(&doc, &opts()).unwrap());
+    assert!(out.warnings.iter().any(|w| w == writer::OBJECT_LIMIT), "{:?}", out.warnings);
+    let back = crate::ai_alone(&out.program).unwrap().0;
+    let held: Vec<usize> = back.layers[0]
+        .children()
+        .unwrap()
+        .iter()
+        .map(|n| {
+            let mut all = vec![];
+            paths(std::slice::from_ref(n), &mut all);
+            all.len()
+        })
+        .collect();
+    assert_eq!(held, [2, 2, 2, 2, 2, 2, 1], "the type and the square beside it, then the plain square");
+    let copies: Vec<Option<f64>> = leaves(&out)
+        .iter()
+        .filter(|n| matches!(n.kind, NodeKind::Text(_)))
+        .map(|n| n.appearance.effects.iter().find(|e| e.id == "distort.transform").and_then(|e| e.params["copies"].as_f64()))
+        .collect();
+    assert_eq!(copies, [Some(100.0); 6], "the type keeps its Transform");
+
+    let drawn_subpaths = |out: &AiEditingOutput| {
+        let text = String::from_utf8_lossy(&out.program);
+        // Symbol definitions are in the setup, and the live objects in the layers' looks use `%_` lines.
+        let layers = text.split_once("%%EndSetup").unwrap().1;
+        layers.lines().filter(|line| !line.starts_with('%') && line.ends_with(" m")).count()
+    };
+    let art = Arc::make_mut(&mut doc.symbols[0].art);
+    let text = Arc::make_mut(&mut art.children_mut().unwrap()[0]);
+    text.appearance.effects[0].params["copies"] = serde_json::json!(0);
+    let no_copies = with_copied_anchors(1000, || export_ai_editing(&doc, &opts()).unwrap());
+    let drawn = drawn_subpaths(&out);
+    assert!(drawn > 7, "outlines beside the seven squares: {drawn}");
+    assert_eq!(drawn, drawn_subpaths(&no_copies), "each instance draws one set of type outlines");
+}
+
 /// The pieces of a brush made of type count by their text: with room for one byte, no more than two of
 /// 8 bytes are made for five strokes on a large canvas, where each is written as its pieces alone.
 #[test]
@@ -2056,4 +2374,49 @@ fn pieces_of_a_brush_of_type_without_room_are_not_made() {
     assert!(whole > 30 && !left_out, "{whole} pieces, left out: {left_out}");
     let (cut, left_out) = made(1);
     assert!((1..=2).contains(&cut) && left_out, "{cut} pieces, left out: {left_out}");
+}
+
+/// An instance with a live effect that is written without its style, because no style holds the effect
+/// or its opacity mask doesn't fit within the object limit, leaves the copy after it as much room as an
+/// instance of a symbol with a short name does.
+#[test]
+fn an_instance_written_without_its_style_leaves_the_room_of_its_symbols_name() {
+    // GUARDS: the length of the symbol's name stayed charged once the style was not written.
+    const LONG: usize = 50;
+    let make = |name: &str, effect: vectorcraft_doc::Effect| {
+        let mut doc = Document::new(400.0, 100.0);
+        let square = polygon(&mut doc, 4);
+        let art = group(&mut doc, vec![square], false);
+        add_symbol(&mut doc, name, art);
+        let leaf = polygon(&mut doc, 100);
+        add_symbol(&mut doc, "Leaf", leaf);
+        let mut n = with_effects(instance(&mut doc, name, Affine::translate((50.0, 0.0))), &[effect]);
+        let mask = (0..4).map(|_| polygon(&mut doc, 4)).collect();
+        n.extras_mut().mask = Some(Box::new(OpacityMask::new(group(&mut doc, mask, false), false)));
+        put(&mut doc, n);
+        let after = isolated(&mut doc, "Leaf", 0.0);
+        put(&mut doc, after);
+        doc
+    };
+    let long = "L".repeat(writer::SHORT_TEXT + LONG);
+    for (effect, objects) in
+        [(fx("warp.arc", serde_json::json!({"bend": 30.0})), false), (fx("stylize.roundCorners", serde_json::json!({"radius": 3.0})), true)]
+    {
+        let docs = ["Short", &long].map(|name| make(name, effect.clone()));
+        let all = crate::import::objects_read(&export_ai_editing(&docs[0], &opts()).unwrap().program).unwrap();
+        // Whether the instance has a style, and whether the copy after it is written whole.
+        let written = |doc: &Document, max: usize, limit: usize| {
+            let out = with_copied_anchors(limit, || export_within(doc, &opts(), max).unwrap());
+            let styled = String::from_utf8_lossy(&out.program).contains("(Anon 1) XW");
+            (styled, anchors_written(&out).0.contains(&100))
+        };
+        let mut seen = 0;
+        for max in if objects { 1..all } else { all..all + 1 } {
+            let Some(least) = (100..100 + LONG).find(|&limit| written(&docs[0], max, limit) == (false, true)) else { continue };
+            // The symbol's name has room before the copy.
+            assert_eq!(written(&docs[1], max, least), (false, true), "{}, room for {max} objects and {least} anchors", effect.id);
+            seen += 1;
+        }
+        assert!(seen > 0, "{}: the copy fits where the instance has no style", effect.id);
+    }
 }

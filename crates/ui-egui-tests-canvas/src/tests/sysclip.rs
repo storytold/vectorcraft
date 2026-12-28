@@ -403,6 +403,43 @@ fn copy_says_in_the_status_bar_when_an_image_could_not_be_decoded() {
     }
 }
 
+/// The SVG's warning about the art [`conic_rect`] makes.
+const WEDGES: &str = "conic gradients are written as solid wedges clipped to their shapes";
+
+/// Makes a rectangle with a conic gradient, which SVG doesn't have, and selects it.
+fn conic_rect(app: &mut VectorcraftApp) {
+    let id = run(app, "shape.rectangle", json!({"x": 100, "y": 10, "width": 40, "height": 20}))["id"].clone();
+    run(app, "select.set", json!({"ids": [id]}));
+    let stops = json!([{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}]);
+    run(app, "paint.setFill", json!({"gradient": {"kind": "conic", "stops": stops}}));
+}
+
+/// Each Copy of art the SVG changes says so in the status bar once its formats are written, made at
+/// once or on the worker. The SVG and its markup as text give the note once. With Include SVG Code
+/// off, no SVG is made and nothing is said.
+#[test]
+fn copy_says_in_the_status_bar_what_the_svg_changes() {
+    for worker in [false, true] {
+        let (mut app, board) = if worker { app_with_worker() } else { app() };
+        conic_rect(&mut app);
+        let status = format!("Copied with 1 note: {WEDGES}");
+        for copy in ["first", "second"] {
+            app.status("Ready");
+            run(&mut app, "edit.copy", json!({}));
+            background::wait_all(&mut app);
+            assert_eq!(written(&board), [PRIVATE, OBJECTS, SVG, PNG, TEXT], "worker {worker}: {copy}");
+            assert_eq!(app.ui.status, status, "worker {worker}: {copy}");
+            assert_eq!(app.ui.status_notes, Some((status.clone(), vec![WEDGES.to_string()])), "worker {worker}: {copy}");
+        }
+        run(&mut app, "prefs.set", json!({"key": "copyAsSvg", "value": false}));
+        app.status("Ready");
+        run(&mut app, "edit.copy", json!({}));
+        background::wait_all(&mut app);
+        assert_eq!(written(&board), [PRIVATE, OBJECTS, PNG], "worker {worker}: without the SVG");
+        assert_eq!(app.ui.status, "Ready", "worker {worker}: without the SVG");
+    }
+}
+
 /// A script whose Copy leaves a note and whose commands take a recording past its limit keeps the
 /// limit on the status bar once the Copy's formats are written.
 #[test]
@@ -1165,4 +1202,26 @@ fn on_the_web_a_paste_behind_a_dialog_or_a_menu_leaves_the_document_alone() {
     let ctx = app.ui_ctx().clone().unwrap();
     app.paste_from_host(&ctx, picture(), egui::Modifiers::COMMAND, VectorcraftApp::paste_origin(&ctx));
     assert_eq!(count(&app), 1, "a paste with a panel's flyout open goes in");
+}
+
+/// On the web Copy writes the SVG alone: the status bar says what the SVG changes, and a Copy
+/// without notes, or without an SVG, clears that message.
+#[test]
+fn on_the_web_copy_says_what_the_svg_changes() {
+    let mut app = web_app();
+    run(&mut app, "file.new", json!({"width": 200, "height": 200}));
+    let plain = run(&mut app, "shape.rectangle", json!({"x": 10, "y": 10, "width": 40, "height": 20}))["id"].clone();
+    for svg in [true, false] {
+        run(&mut app, "prefs.set", json!({"key": "copyAsSvg", "value": true}));
+        conic_rect(&mut app);
+        app.status("Ready");
+        run(&mut app, "edit.copy", json!({}));
+        let status = format!("Copied with 1 note: {WEDGES}");
+        assert_eq!(app.ui.status, status);
+        assert_eq!(app.ui.status_notes, Some((status, vec![WEDGES.to_string()])));
+        run(&mut app, "select.set", json!({"ids": [&plain]}));
+        run(&mut app, "prefs.set", json!({"key": "copyAsSvg", "value": svg}));
+        run(&mut app, "edit.copy", json!({}));
+        assert_eq!((app.ui.status.as_str(), &app.ui.status_notes), ("", &None), "SVG written: {svg}");
+    }
 }

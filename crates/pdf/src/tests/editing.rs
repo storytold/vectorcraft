@@ -22,7 +22,7 @@ fn doc() -> Document {
 fn pdf_with(native: Option<&[u8]>, compress: bool) -> ExportReport {
     let mut settings: PdfSettings = serde_json::from_value(json!({"preserveEditing": true})).unwrap();
     settings.compression.compress_text = compress;
-    export_with_report(&doc(), &PdfOptions { settings, native: native.map(<[u8]>::to_vec), created: Some(0), ..Default::default() }).unwrap()
+    export_with_report(&doc(), &PdfOptions { settings, native: native.map(|n| n.to_vec().into()), created: Some(0), ..Default::default() }).unwrap()
 }
 
 /// `pdf` with `from` replaced by `to` (the same length, so the cross-reference stays valid).

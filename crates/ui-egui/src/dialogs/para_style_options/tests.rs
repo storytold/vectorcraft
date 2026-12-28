@@ -2,8 +2,10 @@ use super::*;
 use crate::tests::panel_harness::Panel;
 use crate::tests::picks::dialogs;
 use craft::ui::dialog::{DialogHost, DialogId, StackDialog};
+use serde_json::Map;
 use vectorcraft_engine::Session;
 use vectorcraft_engine::doc::{Composer, NodeId, NodeKind, ParaStyle};
+use vectorcraft_ui_dialogs::para_style_options::testing::JUSTIFICATION_FIELDS;
 
 /// The rows Hyphenation gates.
 const HYPHENATION_COUNTS: [&str; 4] = ["words_longer_than", "after_first", "hyphen_limit", "hyphenation_zone"];

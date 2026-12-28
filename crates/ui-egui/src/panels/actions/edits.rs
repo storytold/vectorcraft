@@ -3,6 +3,10 @@
 //! and the order of its sets; the commands keep action names unique ([`model::action_name_taken`]).
 
 use std::collections::BTreeSet;
+pub(crate) use vectorcraft_ui_dialogs::panels::actions::edits::select_object_params;
+pub use vectorcraft_ui_dialogs::panels::actions::edits::{
+    ACTION_OPTIONS, INSERT_MENU_ITEM, INSERT_SELECT_OBJECT, INSERT_STOP, NEW_ACTION, SELECT_OBJECT_STEP,
+};
 
 use craft::automation::actions::{Action, ActionColor, ActionListError, ActionStep};
 use craft::automation::ui::actions::{ActionSelection, ActionsWords, LibraryPrompt};
@@ -40,24 +44,12 @@ type Place = (usize, usize, Option<usize>);
 pub const INCLUDE_STEPS: &str = "ui.action.stepsIncluded";
 /// The command that renames an action ([`rename_action`]).
 pub const RENAME_ACTION: &str = "ui.action.rename";
-/// The command that makes an action and records into it ([`new_action`]).
-pub const NEW_ACTION: &str = "ui.action.new";
-/// The command that changes an action's name, function key and color ([`action_options`]).
-pub const ACTION_OPTIONS: &str = "ui.action.options";
 /// The command behind the panel menu's Button Mode ([`button_mode`]).
 pub const BUTTON_MODE: &str = "ui.action.buttonMode";
-/// The command that inserts a stop ([`insert_stop`]).
-pub const INSERT_STOP: &str = "ui.action.insertStop";
-/// The command that inserts a menu item's command as a step ([`insert_menu_item`]).
-pub const INSERT_MENU_ITEM: &str = "ui.action.insertMenuItem";
 /// The command that inserts a Select Path step ([`insert_select_path`]).
 pub const INSERT_SELECT_PATH: &str = "ui.action.insertSelectPath";
 /// The command id of a Select Path step, with {id, fingerprint} as its params.
 pub const SELECT_PATH_STEP: &str = "select.storedPath";
-/// The command a Select Object step runs, with {note, caseSensitive, wholeWord} as its params.
-pub const SELECT_OBJECT_STEP: &str = "select.byNote";
-/// The command that inserts a Select Object step ([`insert_select_object`]).
-pub const INSERT_SELECT_OBJECT: &str = "ui.action.insertSelectObject";
 /// The command that deletes one step of an action ([`delete_step`]).
 pub const DELETE_STEP: &str = "ui.action.deleteStep";
 /// The command that moves one step of an action ([`move_step`]).
@@ -70,9 +62,6 @@ pub const DUPLICATE: &str = "ui.actionSet.duplicate";
 pub const RESET: &str = "ui.actionSet.reset";
 /// The command that deletes every action set in the panel ([`clear`]).
 pub const CLEAR: &str = "ui.actionSet.clear";
-
-/// The longest note a Select Object step searches for, in bytes, as `select.byNote` takes it.
-const MAX_SELECT_NOTE: usize = 1024;
 
 fn index(p: &Value, key: &str) -> Option<usize> {
     p.get(key).and_then(Value::as_u64).and_then(|i| usize::try_from(i).ok())
@@ -523,7 +512,8 @@ pub fn insert_stop(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String>
 /// Ungroup step holds `includeClipGroups` as General › Ungroup Keeps Clipping Masks sets it then,
 /// an Object › Repeat › Release step holds `selectShapesOnly` as General › Repeat › Select Only
 /// the Shapes When Releasing a Repeater sets it then, and a Convert to Artboards step holds `offset` as
-/// General › Artboards › Convert to Artboards Offset sets it then. The step keeps these values for playback.
+/// General › Artboards › Convert to Artboards Offset sets it then. An Effect › Path › Outline Stroke step holds
+/// `defaultOnArt: true`, as the journal records it. The step keeps these values for playback.
 /// A View or Window menu item that the app runs itself
 /// ([`crate::menus::plays_in_app`]) plays on its own, with no undo step. The place is as
 /// [`insert_stop`] takes it, and the step is selected as a stop is. A command and params that no such
@@ -569,6 +559,7 @@ pub fn insert_menu_item(app: &mut VectorcraftApp, p: &Value) -> Result<Value, St
     {
         fields.entry("offset").or_insert_with(|| json!(app.session.prefs.convert_to_artboards_offset));
     }
+    vectorcraft_engine::cmd::set_new_effect_step_defaults(command, &mut params);
     insert(app, p, ActionStep::new(command, params))
 }
 
@@ -588,33 +579,6 @@ pub fn insert_select_path(app: &mut VectorcraftApp, p: &Value) -> Result<Value, 
     let st = app.session.active().ok_or("no document open")?;
     let params = vectorcraft_engine::stored_path_step(st)?;
     insert(app, p, ActionStep::new(SELECT_PATH_STEP, params))
-}
-
-/// The note, Case Sensitive and Whole Word in a Select Object step's params, the note without its
-/// leading and trailing spaces. Case Sensitive and Whole Word may be left out. No note, an empty
-/// note or one longer than 1,024 bytes, a value of another type, or params that are not an object
-/// is an error.
-pub(crate) fn select_object_params(p: &Value) -> Result<(String, bool, bool), String> {
-    if !p.is_object() {
-        return Err("`params` must be an object".into());
-    }
-    let key = "note";
-    let note = match p.get(key) {
-        None | Some(Value::Null) => "",
-        Some(v) => v.as_str().ok_or_else(|| format!("`{key}` must be a string"))?,
-    }
-    .trim();
-    if note.is_empty() {
-        return Err("the note is empty".into());
-    }
-    if note.len() > MAX_SELECT_NOTE {
-        return Err("the note is longer than 1,024 bytes".into());
-    }
-    let flag = |key: &str| match p.get(key) {
-        None | Some(Value::Null) => Ok(false),
-        Some(v) => v.as_bool().ok_or_else(|| format!("`{key}` must be true or false")),
-    };
-    Ok((note.to_string(), flag("caseSensitive")?, flag("wholeWord")?))
 }
 
 /// `ui.action.insertSelectObject {set?, action?, step?, note, caseSensitive?, wholeWord?}`: inserts

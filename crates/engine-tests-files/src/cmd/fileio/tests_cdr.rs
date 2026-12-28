@@ -16,7 +16,7 @@ fn every_version_opens_as_editable_art() {
         let r = open_bytes(&mut s, "drawing.cdr", &synth::sample_file(version, version >= 700), None).unwrap();
         assert_eq!(r["format"], "cdr", "{version}");
         let w: Vec<&str> = r["warnings"].as_array().unwrap().iter().filter_map(|w| w.as_str()).collect();
-        assert!(w.iter().any(|w| w.contains("CDR blends, drop shadows")), "{version}: {w:?}");
+        assert!(w.iter().any(|w| w.contains("CDR drop shadows, extrusions")), "{version}: {w:?}");
         let doc = &s.doc().unwrap().doc;
         assert_eq!(doc.artboards.len(), 1);
         assert_eq!((doc.artboards[0].rect.width().round(), doc.artboards[0].rect.height().round()), (612.0, 792.0));
@@ -61,7 +61,7 @@ fn versions_1_and_2_open_and_place_as_editable_art() {
             let r = open_bytes(&mut s, name, &bytes, None).unwrap();
             assert_eq!(r["format"], "cdr", "{name}");
             let w: Vec<&str> = r["warnings"].as_array().unwrap().iter().filter_map(|w| w.as_str()).collect();
-            assert!(w.len() == 1 && w[0].contains("CDR blends, drop shadows"), "{w:?}");
+            assert!(w.len() == 1 && w[0].contains("CDR drop shadows, extrusions"), "{w:?}");
         }
         assert_eq!(detect("drawing.cdt", &bytes).map(|f| f.id), Some("cdt"));
         let doc = &s.doc().unwrap().doc;
@@ -132,6 +132,56 @@ fn detection_by_content_place_and_template() {
     }
 }
 
+/// Line spacing is a multiple of the font's own line height, also when the font is only in the folder
+/// `Fonts` beside the drawing, and the font that stands in for it while the drawing is read has another one.
+#[test]
+fn line_spacing_fits_a_font_beside_the_drawing() {
+    use craft_cdr::synth::{Tx16Look, Tx16Para, Tx16Text, V, list};
+    use vectorcraft_doc::CharStyle;
+    use vectorcraft_text::{FileFontInfo, FileGlyph, FontDb, build_file_font};
+
+    if !crate::tests::in_own_process("cmd::fileio::tests_cdr::line_spacing_fits_a_font_beside_the_drawing") {
+        return;
+    }
+
+    // The face is much taller than any text face: its ascent and descent in ems.
+    const FAMILY: &str = "Cdr Leading Beside Sans";
+    const HEIGHT: f64 = 3.0;
+    let info = FileFontInfo { family: FAMILY.into(), style: "Regular".into(), ascent: 2000.0, descent: -1000.0, ..FileFontInfo::default() };
+    let outline = kurbo::Shape::to_path(&kurbo::Rect::new(0.0, 0.0, 500.0, 700.0), 0.1);
+    let font = build_file_font(&info, &['o', 'n', 'e'].map(|ch| FileGlyph { ch, outline: outline.clone(), advance: 600.0 })).unwrap();
+    let style = CharStyle { font_family: FAMILY.into(), ..CharStyle::default() };
+    let stands_in = FontDb::global().style_face(&style).unwrap();
+    let (ascent, descent) = stands_in.vertical_metrics();
+    assert!((ascent + descent) / stands_in.units_per_em() < HEIGHT - 0.5, "the font that stands in is as tall");
+
+    let v = V(1600);
+    let look = Tx16Look { font: Some(FAMILY.into()), size: Some(20.0), ..Tx16Look::default() };
+    let plain = Tx16Text::plain("one", false);
+    let paras = plain.paras.into_iter().map(|p| Tx16Para { base: look.clone(), line_spacing: Some(1_500_000), ..p }).collect();
+    let text = synth::text_object16(v, 6, &[synth::frame_arg(v, 200.0, 100.0)], None, &Tx16Text { paras, ..plain });
+    let page = synth::page(false, vec![synth::layer(v, [0, 0, 0, 0x98], "L", vec![text])]);
+    let bytes = synth::file_of(1600, vec![list(b"doc ", vec![synth::mcfg(v, 612.0, 792.0)]), page]);
+
+    let dir = vectorcraft_testkit::TempDir::new("cdr-leading-beside-font");
+    std::fs::create_dir(dir.join("Fonts")).unwrap();
+    std::fs::write(dir.join("Fonts").join("Tall.ttf"), font).unwrap();
+    let path = dir.join("drawing.cdr");
+    std::fs::write(&path, bytes).unwrap();
+    let mut s = Session::new();
+    s.execute("prefs.set", &json!({"key": "loadDocumentFonts", "value": true})).unwrap();
+    s.execute("document.open", &json!({"path": path})).unwrap();
+    let fonts = s.execute("text.documentFonts", &json!({})).unwrap();
+    assert_eq!(fonts["fonts"][0]["family"], FAMILY, "{fonts}");
+    let doc = &s.doc().unwrap().doc;
+    let art: Vec<_> = doc.layers.iter().flat_map(|l| l.children().unwrap()).collect();
+    let [n] = art.as_slice() else { panic!("{art:?}") };
+    let NodeKind::Text(text) = &n.kind else { panic!("{:?}", n.kind) };
+    let style = &text.runs[0].style;
+    let leading = style.leading.unwrap();
+    assert!((leading - 1.5 * HEIGHT * style.size).abs() < 1e-6, "{leading} at {}", style.size);
+}
+
 /// A drawing whose open left things out is not written over unasked: the file stays as it was
 /// until the write says `acknowledgeLoss`.
 #[test]
@@ -143,7 +193,7 @@ fn a_drawing_the_open_left_things_out_of_is_not_written_over_unasked() {
     std::fs::write(&src, &original).unwrap();
     let mut s = Session::new();
     let opened = s.execute("document.open", &json!({ "path": src.to_string_lossy() })).unwrap();
-    assert!(opened["warnings"].to_string().contains("CDR blends, drop shadows"), "{opened}");
+    assert!(opened["warnings"].to_string().contains("CDR drop shadows, extrusions"), "{opened}");
     let e = s.execute("document.export", &json!({ "path": src.to_string_lossy(), "format": "svg" })).unwrap_err().to_string();
     assert!(e.contains("acknowledgeLoss"), "{e}");
     assert_eq!(std::fs::read(&src).unwrap(), original);

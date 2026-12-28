@@ -4,7 +4,7 @@ use super::region::Region;
 use super::ruby::{ruby_layout, work_limit_for_base_glyphs};
 use super::vertical::{EM_CENTER, QUARTER_TURN, align_vertically, finish_bounds};
 use super::{
-    Affine, BezPath, CharStyle, Ctx, FontDb, LayoutOptions, OtFeatures, PathData, Point, Rect, Shape, TextKind, TextLayout, TextObject,
+    Affine, BezPath, CharStyle, Ctx, FontDb, HashMap, LayoutOptions, OtFeatures, PathData, Point, Rect, Shape, TextKind, TextLayout, TextObject,
     VerticalAlign, keep_lone_ligature_carets,
 };
 
@@ -44,32 +44,68 @@ fn object_options(t: &TextObject, color_glyph_ink_links: bool) -> LayoutOptions 
     }
 }
 
+/// `frame`, whose bounds are `b`, made `by` times as tall from its top, or, for vertical type, as
+/// wide from its right edge.
+fn frame_across(frame: &PathData, b: Rect, vertical: bool, by: f64) -> PathData {
+    let (edge, scale) = if vertical {
+        (Affine::translate((b.x1, 0.0)), Affine::scale_non_uniform(by, 1.0))
+    } else {
+        (Affine::translate((0.0, b.y0)), Affine::scale_non_uniform(1.0, by))
+    };
+    frame.transformed(edge * scale * edge.inverse())
+}
+
+/// The first line's distance from the top of its frame to its baseline, inside the inset, that Area
+/// Type Options › First Baseline gives area type `t` ([`LineInfo::first_baseline`](crate::LineInfo),
+/// without what a shaped frame or a wrap object moves the line down by), laid out in `roomy`, its
+/// frame with room for any of its lines. The type keeps the lines its file laid it out in. 0 when
+/// no line fits in that frame.
+fn roomy_first_baseline(db: &FontDb, t: &TextObject, roomy: PathData) -> f64 {
+    let mut t = t.clone();
+    t.reframe(roomy);
+    layout(db, &t).lines.first().map_or(0.0, |l| l.first_baseline)
+}
+
 /// Area type in a frame too short for its first line draws nothing (type that doesn't fit its frame
 /// isn't drawn). For importers whose source shows that line: the frame is made taller, from its
 /// top, by what the first line needs (vertical type's frame wider, from its right edge, where its
 /// first column is). Whether it was.
 pub fn fit_first_line(db: &FontDb, t: &mut TextObject) -> bool {
     let TextKind::Area { frame } = &t.kind else { return false };
-    let across = |b: &Rect| if t.vertical { b.width() } else { b.height() };
-    let Some(b) = frame.bounds().filter(|b| across(b) > 1e-6) else { return false };
-    if !layout(db, t).lines.is_empty() {
+    let Some(b) = frame.bounds() else { return false };
+    let (across, along) = if t.vertical { (b.width(), b.height()) } else { (b.height(), b.width()) };
+    let length = |v: f64| if v.is_finite() { v.max(0.0) } else { 0.0 };
+    let insets = 2.0 * length(t.area.inset);
+    // A frame whose columns the inset leaves no room in along their lines holds none, however tall.
+    let max = vectorcraft_doc::AreaOptions::MAX_ROWS_COLUMNS;
+    let columns = t.area.columns.clamp(1, max) as f64;
+    let room = (along - (columns - 1.0) * length(t.area.gutter)) / columns - insets;
+    if !(across > 1e-6 && across.is_finite() && room > 0.0) || !layout(db, t).lines.is_empty() {
         return false;
     }
     // The height of its first line (a column's width): the line's as point type, its baseline at
-    // least Area Type Options › First Baseline's Min from the frame's top.
-    let point = TextObject { kind: TextKind::Point, ..t.clone() };
-    let min = if t.area.first_baseline_min.is_finite() { t.area.first_baseline_min.max(0.0) } else { 0.0 };
-    let Some(need) = layout(db, &point).lines.first().map(|l| l.ascent.max(min) + l.descent) else { return false };
+    // least as far from the frame's top as Area Type Options › First Baseline puts it, with the
+    // inset on both sides of it.
+    let point = layout(db, &TextObject { kind: TextKind::Point, ..t.clone() });
+    let Some(line) = point.lines.first() else { return false };
+    // Vertical type's rows are side by side, each as wide as that. Horizontal type's rows are left
+    // to `fit_lines`, which counts the source's lines.
+    let rows = if t.vertical { t.area.rows.clamp(1, max) as f64 } else { 1.0 };
+    let gutters = (rows - 1.0) * length(t.area.row_gutter.unwrap_or(t.area.gutter));
+    let share = |cell: f64| (cell * rows + gutters) / across;
+    let min = length(t.area.first_baseline_min);
+    // Twice its tallest line or largest leading: room for a line and what is above it.
+    let roomy = share(2.0 * line_pitch(t, &point) + min + insets).max(1.0);
+    if !roomy.is_finite() {
+        return false;
+    }
+    let first = min.max(roomy_first_baseline(db, t, frame_across(frame, b, t.vertical, roomy)));
     // (A little more than it, for the rounding of the layout.)
-    let by = (need + 0.05) / across(&b);
+    let by = share(line.ascent.max(first) + line.descent + insets + 0.05);
     if !(by.is_finite() && by > 1.0) {
         return false;
     }
-    let taller = if t.vertical {
-        frame.transformed(Affine::translate((b.x1, 0.0)) * Affine::scale_non_uniform(by, 1.0) * Affine::translate((-b.x1, 0.0)))
-    } else {
-        frame.transformed(Affine::translate((0.0, b.y0)) * Affine::scale_non_uniform(1.0, by) * Affine::translate((0.0, -b.y0)))
-    };
+    let taller = frame_across(frame, b, t.vertical, by);
     let Some(short) = t.reframe(taller) else { return false };
     // Something else keeps the line out (a frame narrower than a letter): as the source has it.
     if layout(db, t).lines.is_empty() {
@@ -276,14 +312,15 @@ fn ink_ends(text: &str, ends: impl Iterator<Item = usize>) -> Option<Vec<usize>>
     .collect()
 }
 
-/// Area type that keeps the lines its file laid it out in ([`vectorcraft_doc::SourceLines`]) and is
-/// set in the Every-line Composer: takes the Single-line Composer when that finds more of those
-/// breaks, at least half of them, so that the lines an edit doesn't reach stay where they are.
-/// Whether it did. Its wrap objects and fonts must be settled. Type with right-to-left text or a
-/// Mojikumi set of its own is left as it is, as vertical type is: it doesn't keep its file's lines.
+/// Area type that keeps the lines its file laid it out in ([`vectorcraft_doc::SourceLines`]), whose
+/// file gives it no composer, so that it is set in the Every-line one: takes the Single-line
+/// Composer when that finds more of those breaks, at least half of them, so that the lines an edit
+/// doesn't reach stay where they are. Whether it did. Its wrap objects and fonts must be settled.
+/// Type with right-to-left text or a Mojikumi set of its own is left as it is, as vertical type is:
+/// it doesn't keep its file's lines.
 pub fn take_source_composer(db: &FontDb, t: &mut TextObject) -> bool {
     use vectorcraft_doc::{Composer, ParaDirection::RightToLeft};
-    let Some(lines) = t.source_lines_in_use() else { return false };
+    let Some(lines) = t.source_lines_in_use().filter(|lines| lines.composer_unset) else { return false };
     if t.para_styles().any(|p| p.composer != Composer::EveryLine || p.direction == Some(RightToLeft) || p.mojikumi_set.is_some())
         || t.runs.iter().any(|r| r.style.char_direction == Some(RightToLeft) || r.text.contains(super::starts_bidi))
     {
@@ -378,8 +415,10 @@ fn bar_rects(layout: &TextLayout, db: &FontDb, t: &TextObject) -> Vec<(usize, Re
             if !on {
                 continue;
             }
-            // Font units run y down in the glyph's transform: the bar's top is at -offset.
-            let (top, bottom) = ((g.xf * Point::new(0.0, -offset)).y, (g.xf * Point::new(0.0, -offset + thickness)).y);
+            // Font units run y down in the glyph's transform: the bar's top is at -offset. A
+            // turned glyph's bar stays along the line.
+            let xf = g.xf * g.unturned;
+            let (top, bottom) = ((xf * Point::new(0.0, -offset)).y, (xf * Point::new(0.0, -offset + thickness)).y);
             let bar = Rect::new(x0, top.min(bottom), x1, top.max(bottom));
             if bar.width() > 0.0 && bar.height() > 0.0 && bar.width().is_finite() && bar.height().is_finite() {
                 out.push((g.run, bar));
@@ -481,6 +520,14 @@ fn layout_with_measurement(db: &FontDb, t: &TextObject, opts: &LayoutOptions) ->
     let t = if t.source_lines.is_some() && (opts.composer.is_some() || opts.fit.min_scale().is_some() || t.source_lines_in_use().is_none()) {
         current = TextObject { source_lines: None, ..t.clone() };
         &current
+    } else {
+        t
+    };
+    // Nor is type spaced as its file set it once its text or what shapes it was edited.
+    let spaced;
+    let t = if t.source_spacing.is_some() && t.source_spacing_in_use().is_none() {
+        spaced = TextObject { source_spacing: None, ..t.clone() };
+        &spaced
     } else {
         t
     };
@@ -784,6 +831,7 @@ fn layout_runs(db: &FontDb, t: &TextObject, opts: &LayoutOptions, set: Option<&T
         db,
         text: &text,
         faces,
+        hyphens: HashMap::new(),
         runs,
         set_runs,
         inlines,
@@ -791,6 +839,7 @@ fn layout_runs(db: &FontDb, t: &TextObject, opts: &LayoutOptions, set: Option<&T
         opts,
         vertical,
         whole_widths: t.whole_widths(),
+        source_spacing: t.source_spacing.as_deref(),
         upright_cluster: None,
         tcy_block: None,
         out: TextLayout::default(),

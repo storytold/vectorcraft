@@ -1,6 +1,6 @@
 //! Path Precision Tools in the interface: its submenu (Object › Plug-ins › Path Precision Tools),
 //! which selects its tools, opens its panels and runs Split / Add Points at Crossings, Set Corners… ([`set_corners`]), Divide into
-//! Dashes ([`dashes`]), Expand Dashes into Paths, Convert to Parametric Shape, Tangent Circle… ([`tangent_circle`]), Common Tangents… (the tangent lines, or circles connected along them, [`tangents`]), Add Bounding Rectangle…, Add Bounding Circle… and Add Inscribed Circle; the Anchor Inspector panel (the selected
+//! Dashes ([`dashes`]), Expand Dashes into Paths, Convert to Parametric Shape, Tangent Circle… ([`tangent_circle`]), Common Tangents… (the tangent lines, or circles connected along them, [`tangents`]), Add Bounding Rectangle…, Add Bounding Circle…, Add Inscribed Circle and Measure Closest Distance; the Anchor Inspector panel (the selected
 //! anchor's position and handles as numbers, the add-on's anchor edits, the Corner Tool's values,
 //! [`corner`], and the Shared Edge Merge Tool's, [`shared_edge`]); the Parametric Shape panel
 //! ([`shape`]); its tools' options dialog (a double-click on the tool); and the Tangent Circle Tool's radius dialog
@@ -10,6 +10,7 @@
 
 pub mod corner;
 pub mod dashes;
+pub mod parallel_offset;
 pub mod set_corners;
 pub mod shape;
 pub mod shared_edge;
@@ -20,7 +21,7 @@ pub mod tangents;
 use craft::behavior::{ColumnWidth, EditEvents};
 use craft::menu::Node;
 use craft::ui::buttons::Button;
-use craft::ui::contract::{Bind, Props as _, Scroll, Show as _, ShowContainer as _, Sizing, clicked};
+use craft::ui::contract::{Bind, FieldLayout, Props as _, Scroll, Show as _, ShowContainer as _, clicked};
 use craft::ui::display::{Divider, Text};
 use craft::ui::form::Field;
 use craft::ui::layout_components::{Grid, Row, Stack};
@@ -37,6 +38,7 @@ use vectorcraft_tools::addons::{anchor_eraser, extend_path, measure_inspect, par
 use crate::canvas::rulers::general_lengths;
 use crate::dialogs::host::open_held;
 use crate::edits::{EditPath, apply_event};
+use crate::field_grid::{NARROW_PANEL, controls_line};
 use crate::menus::{Sep, c, cp};
 use crate::panels::empty_state;
 use crate::{VectorcraftApp, fields};
@@ -55,6 +57,9 @@ pub const BOUNDING_RECTANGLE: &str = "addon.pathtools.boundingRectangle";
 pub const BOUNDING_CIRCLE: &str = "addon.pathtools.boundingCircle";
 /// Add Inscribed Circle's command, whose menu item runs it with no dialog.
 pub const INSCRIBED_CIRCLE: &str = "addon.pathtools.inscribedCircle";
+/// Measure Closest Distance's command, whose menu item runs it with no dialog: the Measure & Inspect
+/// tool shows the gap between the two selected paths.
+pub const CLOSEST_DISTANCE: &str = "addon.pathtools.closestDistance";
 pub const CENTERLINE: &str = "addon.pathtools.centerline";
 /// The close modes, as `addon.pathtools.close` names them, and their labels.
 const CLOSE_MODES: [(&str, &str); 3] = [("handles", "Keep Handles"), ("straight", "Straight"), ("smooth", "Smooth")];
@@ -106,20 +111,6 @@ pub(crate) struct Readout {
     pub anchor: Option<AnchorReadout>,
 }
 
-/// The parameters of the add-on's Path Effects that pick one of some values, as (label, value).
-pub(crate) fn effect_choices(effect: &str, key: &str) -> Option<&'static [(&'static str, &'static str)]> {
-    use vectorcraft_effects::addons::path as fx;
-    match (effect, key) {
-        (fx::ADD_ANCHORS, "target") => Some(&[("All", "all"), ("Curved", "curved"), ("Straight", "straight")]),
-        (fx::ADD_ANCHORS, "spacing") => Some(&[("By Count", "count"), ("By Distance", "distance")]),
-        (fx::EXTEND, "startShape" | "endShape") => Some(&[("Straight", "straight"), ("Arc", "arc")]),
-        (fx::CLOSE, "mode") => Some(&[("Straight", "straight"), ("Smooth", "smooth")]),
-        (fx::RETRACT, "handles") => Some(&[("All", "all"), ("Shorter Than Length", "shorter")]),
-        (fx::SPLIT, "anchors") => Some(&[("Corner", "corner"), ("Smooth", "smooth"), ("Both", "both")]),
-        _ => None,
-    }
-}
-
 /// Object › Plug-ins › Path Precision Tools.
 pub fn menu() -> Vec<Node> {
     let tool = |label, id: &str| cp(label, "tool.select", json!({ "tool": id }));
@@ -133,10 +124,12 @@ pub fn menu() -> Vec<Node> {
         tool("Slide Anchor Along Path", slide_anchor::ID),
         cp("Shared Edge Merge Tool", shared_edge::COMMAND, json!({})),
         tool("Tangent Circle Tool", tangent_circle_tool::ID),
+        cp("Parallel Offset Tool", parallel_offset::TOOL_COMMAND, json!({})),
         tool("Trim at Crossings Tool", trim::ID),
         Sep,
         cp("Anchor Inspector", "window.panel", json!({ "panel": ID })),
         cp("Parametric Shape", "window.panel", json!({ "panel": shape::ID })),
+        cp("Parallel Offset", "window.panel", json!({ "panel": parallel_offset::ID })),
         Sep,
         cp("Add Points at Crossings", "addon.pathtools.crossings", json!({})),
         cp("Split at Crossings", "addon.pathtools.crossings", json!({ "cut": true })),
@@ -148,8 +141,19 @@ pub fn menu() -> Vec<Node> {
         cp("Add Bounding Rectangle…", BOUNDING_RECTANGLE, json!({ "offset": 0, "each": false })),
         cp("Add Bounding Circle…", BOUNDING_CIRCLE, json!({ "offset": 0, "each": false })),
         cp("Add Inscribed Circle", INSCRIBED_CIRCLE, json!({})),
+        cp("Measure Closest Distance", CLOSEST_DISTANCE, json!({})),
         cp("Centerline…", CENTERLINE, json!({ "tolerance": 0.5, "minimumBranchLength": 1.0, "keepOriginal": false, "variableWidth": false })),
     ]
+}
+
+/// Clears held tool shortcuts and shows the gap's length and angle in the status bar, which screen
+/// readers read. The length is in the document's units.
+pub(crate) fn report_closest_distance(app: &mut VectorcraftApp, reply: &Value) {
+    app.held_tool.clear();
+    if let (Some(distance), Some(angle)) = (reply["distance"].as_f64(), reply["angle"].as_f64()) {
+        let distance = app.session.general_unit().readout(distance);
+        app.status(format!("Closest distance: {distance}, angle: {angle:.1}°"));
+    }
 }
 
 /// The first direct-selected anchor (path, subpath, anchor) and how many are selected.
@@ -200,6 +204,12 @@ pub(super) fn row<R>(ui: &mut Ui, label: &'static str, salt: &'static str, mut f
     Field::new(tl!(label)).id_salt(salt).show(ui, |ui, _| field(ui)).inner.flatten()
 }
 
+/// A place of a [`halves`](crate::field_grid::halves) grid: the label above the control that `field` draws. → what the
+/// control edited this pass.
+pub(super) fn place<R>(ui: &mut Ui, label: &'static str, salt: &'static str, mut field: impl FnMut(&mut Ui) -> Option<R>) -> Option<R> {
+    Field::new(tl!(label)).layout(FieldLayout::Above).id_salt(salt).show(ui, |ui, _| field(ui)).inner.flatten()
+}
+
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     if app.session.active().is_none() {
         empty_state(ui, "dc-anchor-smooth", tl!("No document"), tl!("Open a document to edit its anchor points."));
@@ -233,7 +243,8 @@ fn show_inspector(app: &mut VectorcraftApp, ui: &mut Ui) {
         field.id_salt(salt).enabled(enabled).show(ui).edit.events
     };
     // The grid takes the panel's width: sized by its content, it can widen the rows after it past the panel's edge.
-    let _ = Grid::new(&COLUMNS).fill_width().show(ui, |ui, _| {
+    let columns = if ui.available_width() < NARROW_PANEL { 2 } else { 4 };
+    let _ = Grid::new(&COLUMNS[..columns]).fill_width().show(ui, |ui, _| {
         for (label, key, v, o) in [("X", "x", anchor.map(|a| a.x), origin.x), ("Y", "y", anchor.map(|a| a.y), origin.y)] {
             Text::new(tl!(label)).show(ui);
             edits.push(length(ui, key, NumberField::length(tl!(label), Bind::given(v), lengths), &|v| json!({ key: v + o })));
@@ -253,11 +264,13 @@ fn show_inspector(app: &mut VectorcraftApp, ui: &mut Ui) {
         }
     });
     Divider::horizontal().show(ui);
-    for (label, id) in ACTIONS {
-        if clicked(&Button::new(tl!(label)).sizing(Sizing::FillWidth).enabled(selected).show(ui)) {
-            action = Some((id, json!({})));
+    controls_line(ui, "anchor-actions", |ui| {
+        for (label, id) in ACTIONS {
+            if clicked(&Button::new(tl!(label)).enabled(selected).show(ui)) {
+                action = Some((id, json!({})));
+            }
         }
-    }
+    });
     let _ = Row::new().fill_width().show(ui, |ui, _| {
         if clicked(&Button::new(tl!("Add Points")).enabled(selected).show(ui)) {
             action = Some(("addon.pathtools.addPoints", json!({ "count": f64::from(points) })));
@@ -351,12 +364,12 @@ fn options_params(tool: &str, lengths: LengthUnits) -> Vec<Param> {
             Param::new("radius", tl!("Radius"), kind).length(lengths),
             Param::new("addPoints", tl!(tangent_circle_tool::ADD_POINTS), ParamKind::bool(false)),
             Param::new("center", tl!("Circle Center"), ParamKind::bool(true)),
-            Param::new("radii", tl!("Circle Radii Lines"), ParamKind::bool(true)),
+            Param::new("radii", tl!("Circle Radii Lines"), ParamKind::bool(true)).beside_previous(),
             Param::new("color", tl!("Color"), ParamKind::choice(colors, Some("red".into()))),
             Param::new("snapTolerance", tl!("Snap Tolerance"), snap).unit(UnitKind::Pixels),
             Param::new("snapWithoutGuides", tl!("Snap When Smart Guides Are Off"), ParamKind::bool(true)),
             Param::new("askRadius", tl!("Ask For Circle Radius"), ParamKind::bool(false)),
-            Param::new("autoUpdateDefault", tl!("Auto-Update Default"), ParamKind::bool(false)),
+            Param::new("autoUpdateDefault", tl!("Auto-Update Default"), ParamKind::bool(false)).beside_previous(),
         ];
     }
     let (size, tolerance) = (anchor_eraser::SIZE_RANGE, anchor_eraser::TOLERANCE_RANGE);

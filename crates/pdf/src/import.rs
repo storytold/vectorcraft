@@ -20,7 +20,7 @@ use vectorcraft_doc::{
     Node, NodeId, NodeKind, OpacityMask, PatternDef, StrokeLayer,
 };
 
-use crate::import_color::{Colors, Native};
+use crate::import_color::Colors;
 use crate::import_mask::{
     BottomCover, CellBlends, MaskSpec, cell_blend, contains, gray_backdrop, hides_backdrop, holds_blending_cell, is_black_and_white, is_rectangle,
     luminance, mask_spec, white_cover,
@@ -28,7 +28,7 @@ use crate::import_mask::{
 use crate::import_scan::{FontNames, MAX_NESTING, Ocgs, Scan, TextOverprint, Walked, all_on, reopen_changes_visibility, scan_page, tag_key};
 use crate::import_shading::{
     FunctionBudget, FunctionPaint, background_paint, box_clip, clipped, extend_clip, fold_stop_opacity, function_paint, gradient_shape, mesh_shading,
-    shading_gradient,
+    note_added_stops, shading_gradient,
 };
 use crate::import_text::{Families, LineFacts, Look, Placement, TextLine, TypeStroke, Upright};
 use crate::{CropTo, ImportOptions, ImportReport, PdfError, TextAs};
@@ -40,22 +40,31 @@ mod cid;
 mod cover;
 mod device;
 mod entry;
+mod layer_clips;
 mod overlap;
 mod reshaped;
 mod state;
 mod stretched;
+mod turns;
 mod type3_size;
 
 pub(crate) use cid::replacement;
 #[cfg(test)]
 pub(crate) use cid::{CidText, font_chars, identify_glyph, unify_radical};
+#[cfg(test)]
+pub(crate) use entry::{
+    CLIPS_LEFT_OUT, GROUP_SHOWS_BELOW, HIDDEN_ART_MOVED, MASK_HIDES_BELOW, MASKS_SHOW_BELOW, SPAN_LETTERS_SHOW_BELOW, TEST_MAX_OBJECTS,
+    TOO_MANY_OBJECTS, VISIBILITY_READS, WITHHELD_ART_PRINTS, import_with_reader_options, read,
+};
 pub use entry::{
-    CONFLICTING_GLYPHS_NOTE, INVISIBLE_TEXT_NOTE, MIXED_INKS_NOTE, OFF_ARTBOARD_NOTE, OUTLINED_TEXT_NOTE, OVERLAPPING_GLYPHS_NOTE,
+    CONFLICTING_GLYPHS_NOTE, INVISIBLE_TEXT_NOTE, MIXED_INKS_NOTE, OFF_ARTBOARD_NOTE, OUTLINED_TEXT_NOTE, OVERLAPPING_GLYPHS_NOTE, PAGE_AGAIN_STEP,
     PAGE_EDGE_TOLERANCE, PAGE_STEP, PAST_PAGE_NOTE, RESHAPED_TEXT_NOTE, STOP_INKS_NOTE, UNMATCHED_GLYPHS_NOTE, UNNAMED_CHARACTERS_NOTE,
     holds_outlines, import, import_opened, import_with_report, is_glyph_line_outlines, is_glyph_outlines, is_inks_note, is_outlines_note, page_step,
+    pages_read_again,
 };
-#[cfg(test)]
-pub(crate) use entry::{TEST_MAX_OBJECTS, import_with_reader_options, read};
 #[cfg(any(test, feature = "read-count"))]
 pub use entry::{form_content_of, function_evaluations_of, imports_of};
 pub(crate) use state::{OutlinedLines, closed_subpaths, round3};
+#[cfg(test)]
+pub(crate) use turns::TEST_MAX_COMPARISONS;
+pub use turns::is_layer_order_note;

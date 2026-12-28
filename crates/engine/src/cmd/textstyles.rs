@@ -25,7 +25,7 @@ use vectorcraft_doc::{CharStyle, Document, NodeId, NodeKind, ParaStyle, TabStop,
 pub(crate) use vectorcraft_flatten::families::{each_node_with_text_mut, each_text_mut};
 use vectorcraft_text::edit::restyle_paragraphs;
 
-use super::clipboard::resources::import_text_styles;
+use super::clipboard::resources::{Imported, import_text_styles};
 use super::typecmd::{refresh_bounds, text_targets};
 use super::{CommandSpec, Result, Run, Session, bad, bool_or, has_doc, index, object_param, ok, str_param};
 
@@ -233,7 +233,7 @@ macro_rules! style_cmds {
 pub const MAX_LOAD_BYTES: usize = 64 << 20;
 
 /// The params of `charStyle.load`, `paraStyle.load` and `textStyle.loadAll`.
-const LOAD_PARAMS: &str = "{path? | data?: file text | dataBase64?, name?: file name (default: the path's)} copy the styles of this kind (textStyle.loadAll: character and paragraph styles) from a document VectorCraft opens (see document.formats; at most 64 MB) into this one, after its own, in one undo step, with the swatches and patterns they paint with, the symbols and brushes those patterns use, and the styles of either kind that type in those patterns and symbols is set in, as Paste brings those of pasted type (a global or spot color whose name this document gives another color is this document's). A style that is the same as the style here of its name, or of its name with a number (`Body 2`), isn't added again; any other is added under a free name (`Body 2`). The file's Normal styles aren't loaded, and a style whose attributes don't read or are out of the range charStyle.new or paraStyle.new takes, or whose name is empty, is skipped → {added: [names here], existing: [names already here], skipped: [names in the file]} (textStyle.loadAll: {charStyles: {…}, paraStyles: {…}}); charStyle.load and paraStyle.load list only the styles of their own kind";
+const LOAD_PARAMS: &str = "{path? | data?: file text | dataBase64?, name?: file name (default: the path's)} copy the styles of this kind (textStyle.loadAll: character and paragraph styles) from a document VectorCraft opens (see document.formats; at most 64 MB) into this one, after its own, in one undo step, with the swatches and patterns they paint with, the symbols and brushes those patterns use, and the styles of either kind that type in those patterns and symbols is set in, as Paste brings those of pasted type (a global or spot color whose name this document gives another color is this document's). A style that is the same as the style here of its name, or of its name with a number (`Body 2`), isn't added again; any other is added under a free name (`Body 2`). The file's Normal styles aren't loaded, and a style whose attributes don't read or are out of the range charStyle.new or paraStyle.new takes, or whose name is empty, is skipped → {added: [names here], existing: [names already here], skipped: [names in the file]} (textStyle.loadAll: {charStyles: {…}, paraStyles: {…}}), warning?: as symbol.addFromLibrary; charStyle.load and paraStyle.load list only the styles of their own kind";
 
 pub fn specs() -> Vec<CommandSpec> {
     let mut v = style_cmds!(
@@ -1379,11 +1379,19 @@ fn sort_tabs(st: &mut ParaStyle, attrs: &Map<String, Value>, kept: Option<&Map<S
 }
 
 /// Check a character style's `fill` or `stroke` (`key`): each solid color and gradient stop has a
-/// tint from 0 to 1, and a link to a global swatch of `d`, whose color at that tint it takes.
+/// tint from 0 to 1, and a link to a global swatch of `d`, whose color at that tint it takes. A
+/// gradient equal to the one its gradient swatch in `d` holds keeps the links and colors of that
+/// swatch's stops, as the gradient of a text range does.
 fn style_paint(d: &Document, paint: &mut vectorcraft_color::Paint, key: &str, c: &str) -> Result<()> {
     match paint {
         vectorcraft_color::Paint::Solid { color, swatch, tint } => style_color(d, color, swatch.as_deref(), *tint, key, c),
         vectorcraft_color::Paint::Gradient(g) => {
+            let same = |held: &vectorcraft_color::Paint| matches!(held, vectorcraft_color::Paint::Gradient(h) if h.gradient == g.gradient);
+            let swatch = g.swatch.as_deref().and_then(|name| d.swatch(name));
+            let tints_fit = g.gradient.stops.iter().all(|stop| (0.0..=1.0).contains(&stop.tint));
+            if tints_fit && swatch.is_some_and(|w| same(&w.paint) || same(&super::gradient::unplaced(&w.paint))) {
+                return Ok(());
+            }
             g.gradient.stops.iter_mut().try_for_each(|stop| style_color(d, &mut stop.color, stop.swatch.as_deref(), stop.tint, key, c))
         }
         _ => Ok(()),
@@ -2010,12 +2018,12 @@ fn load(s: &mut Session, p: &Value, kinds: &[Kind]) -> Result<Value> {
     }
     let (chars, paras) = (kinds.contains(&Kind::Char), kinds.contains(&Kind::Para));
     let mut trial = (*s.doc()?.doc).clone();
-    let mut placed = import_text_styles(&src, &mut trial, chars, paras)?;
+    let (mut placed, mut warnings) = import_text_styles(&src, &mut trial, chars, paras)?;
     // An undo step only when the document changes. The step takes the document the import made,
     // unless the edit first ends a typing session, which can change the document it starts from.
     if trial != *s.doc()?.doc {
         if super::typing_in_progress(s) {
-            placed = s.edit(label, |d, _| import_text_styles(&src, d, chars, paras))?;
+            (placed, warnings) = s.edit(label, |d, _| import_text_styles(&src, d, chars, paras))?;
         } else {
             s.edit(label, |d, _| {
                 *d = trial;
@@ -2027,10 +2035,12 @@ fn load(s: &mut Session, p: &Value, kinds: &[Kind]) -> Result<Value> {
         let names = |added: bool| placed.iter().filter(|p| p.para == para && p.added == added).map(|p| p.name.as_str()).collect::<Vec<_>>();
         json!({ "added": names(true), "existing": names(false), "skipped": skipped[usize::from(para)] })
     };
-    Ok(match kinds {
+    let mut out = match kinds {
         [kind] => reply(*kind == Kind::Para),
         _ => json!({ "charStyles": reply(false), "paraStyles": reply(true) }),
-    })
+    };
+    Imported::warn(&warnings, &mut out);
+    Ok(out)
 }
 
 #[cfg(test)]

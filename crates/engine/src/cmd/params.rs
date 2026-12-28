@@ -334,6 +334,58 @@ pub(crate) fn check_exclusive_keys(id: &str, params: &Value) -> Result<()> {
     Ok(())
 }
 
+/// The type command `id`, described by `doc`, reads its top-level param `key` as when `key` says
+/// which file to use: a list under `paths` and `files`, and a string under every other key that
+/// names a file or a folder ([`super::key_location`]) and under `dataBase64`, the bytes given in
+/// place of a file, with its text (`data`, `csv`, `svg` or `xml`) and `name` beside it. `None` for
+/// any other key.
+fn file_value_type(id: &str, doc: &'static str, key: &str) -> Option<&'static str> {
+    let text = match key {
+        "dataBase64" => true,
+        "data" | "csv" | "svg" | "xml" | "name" => takes_key(doc, "dataBase64"),
+        _ => {
+            super::key_location(key)?;
+            // A key that names part of the document in this command is the command's to read.
+            super::ParamsPlace::of(id).member(key, None).1?;
+            !matches!(key, "paths" | "files")
+        }
+    };
+    text.then_some("a string").or((key == "paths" || key == "files").then_some("a list"))
+}
+
+/// Checks top-level file parameter types for command `id` using `doc` ([`file_value_type`]).
+/// Reports the first value of the wrong type. Commands handle explicit nulls, and plug-in
+/// manifests define parameter types for `plugin.run` and the plug-in's own commands.
+pub fn check_file_values(id: &str, doc: &'static str, params: &Value) -> Result<()> {
+    check_file_values_of(id, doc, params, |_| true)
+}
+
+/// [`check_file_values`] for a saved step that is played: a key `doc` doesn't name is one the
+/// command no longer reads, and passes.
+pub fn check_saved_file_values(id: &str, doc: &'static str, params: &Value) -> Result<()> {
+    check_file_values_of(id, doc, params, |key| takes_key(doc, key))
+}
+
+/// [`check_file_values`] for the keys `checked` picks.
+fn check_file_values_of(id: &str, doc: &'static str, params: &Value, checked: impl Fn(&str) -> bool) -> Result<()> {
+    let Value::Object(given) = params else { return Ok(()) };
+    if id == "plugin.run" || super::plugin::is_command_id(id) {
+        return Ok(());
+    }
+    for (key, v) in given.iter().filter(|(key, _)| checked(key)) {
+        let wrong = match file_value_type(id, doc, key) {
+            _ if v.is_null() => None,
+            Some("a list") if v.is_array() => None,
+            Some("a string") if v.is_string() => None,
+            what => what,
+        };
+        if let Some(what) = wrong {
+            return Err(bad(id, format!("`{key}` must be {what}")));
+        }
+    }
+    Ok(())
+}
+
 /// The parameter error of command `id` for `key`, which isn't one of `keys`: with the nearest of
 /// them, or all of them.
 pub(crate) fn unknown(id: &str, key: &str, keys: &[&str]) -> crate::EngineError {
@@ -356,7 +408,9 @@ const MEMBER_KEYS: &[(&str, &str, &[&str])] = &[
     ("addon.pathtools.cornerSet", "items", &["id", "anchors"]),
     ("addon.pathtools.cornerRemove", "items", &["id", "anchors"]),
     ("path.moveAnchors", "with", &["id", "anchors"]),
+    ("path.moveAnchors", "meshPoints", &["id", "index", "points"]),
     ("object.nudge", "with", &["id", "anchors", "segments"]),
+    ("object.nudge", "meshPoints", &["id", "index", "points"]),
     ("path.insertAnchor", "with", &["id", "subpath", "segment", "reversed"]),
     ("path.editSegment", "with", &["id", "subpath", "segment", "reversed"]),
     ("path.reshapeSegment", "with", &["id", "subpath", "segment", "reversed"]),
@@ -554,7 +608,7 @@ pub(crate) fn check_effect_halftone_inks(id: &str, effect: &str, params: &Value)
 
 /// The Pathfinder Options in `params` of a Pathfinder effect (`effect`), as command `id` was given
 /// them: `precision` a number of points from 0.001 to 10, and `removeRedundantPoints` and
-/// `removeUnpainted` true or false. `effect.apply` and `effect.setParams` run this themselves
+/// `removeUnpainted` true or false, as `afterPaint` is. `effect.apply` and `effect.setParams` run this themselves
 /// before they edit, as they run [`check_effect_color`].
 pub(crate) fn check_effect_pathfinder(id: &str, effect: &str, params: &Value) -> Result<()> {
     use vectorcraft_render::effects;
@@ -566,7 +620,7 @@ pub(crate) fn check_effect_pathfinder(id: &str, effect: &str, params: &Value) ->
     {
         return Err(bad(id, "precision must be from 0.001 to 10 pt"));
     }
-    for key in ["removeRedundantPoints", "removeUnpainted"] {
+    for key in ["removeRedundantPoints", "removeUnpainted", effects::PATHFINDER_AFTER_PAINT] {
         if params.get(key).is_some_and(|v| !v.is_boolean()) {
             return Err(bad(id, format!("`{key}` must be true or false")));
         }
@@ -616,9 +670,10 @@ fn check_effect_types(id: &str, effect: &str, params: &Value) -> Result<()> {
 
 /// A value of the type effect `effect` reads for `key`, a parameter its params description names
 /// without a dialog default: the earlier 3D Perspective and light (`perspective`, `lightAzimuth`,
-/// `lightElevation`) and Scribble `variation` are numbers, an Outline Stroke's `width` is a number
-/// and a Gaussian Blur's `linear` is true or false. A Pathfinder effect's `precision` is a number and
-/// its `removeRedundantPoints` and `removeUnpainted` are true or false. A Glass, Texturizer or Rough
+/// `lightElevation`) and Scribble `variation` are numbers, an Outline Stroke's `width` is a number,
+/// and a Gaussian Blur's `linear`, a Feather's `wide`, a Warp's or Twist's `strokeBounds` and the `onArt` of
+/// Outline Stroke, Scribble and Convert to Shape are true or false. A Pathfinder effect's `precision` is a number and
+/// its `removeRedundantPoints`, `removeUnpainted` and `afterPaint` are true or false. A Glass, Texturizer or Rough
 /// Pastels `textureImage`, an SVG filter's `name` and `xml`, a Warp's `version`, the `style` of Crop
 /// Marks, Mosaic Tiles' and Patchwork's `_scaled` and an Extrude & Bevel's custom `bevelName` and
 /// `bevelProfile` have checks of their own; they aren't listed.
@@ -630,9 +685,14 @@ pub(crate) fn undefaulted_type(effect: &str, key: &str) -> Option<Value> {
         "variation" if effect == "stylize.scribble" => number(),
         "width" if effect == "path.outlineStroke" => number(),
         "linear" if effect == "blur.gaussian" => Some(Value::Bool(false)),
+        effects::STROKE_BOUNDS if effects::takes_stroke_bounds(effect) => Some(Value::Bool(false)),
+        "onArt" if effects::takes_on_art(effect) => Some(Value::Bool(false)),
+        "wide" if effect == "stylize.feather" => Some(Value::Bool(false)),
         "scaleSharesSwapped" if effect == "distort.transform" => Some(Value::Bool(false)),
         "precision" if effects::takes_pathfinder_options(effect) => number(),
-        "removeRedundantPoints" | "removeUnpainted" if effects::takes_pathfinder_options(effect) => Some(Value::Bool(false)),
+        "removeRedundantPoints" | "removeUnpainted" | effects::PATHFINDER_AFTER_PAINT if effects::takes_pathfinder_options(effect) => {
+            Some(Value::Bool(false))
+        }
         _ => None,
     }
 }
@@ -797,8 +857,6 @@ pub const UNCHECKED: &[&str] = &[
     "library.renameGroup",
     "library.use",
     "links.placementOptions",
-    "livePaint.fill",
-    "livePaint.strokeEdge",
     "magicWand.set",
     "object.align",
     "object.blend.make",
@@ -1118,7 +1176,7 @@ fn check_export_options(id: &str, params: &Value) -> Result<()> {
     check_option_keys(id, "", given, &keys, why_not, &trees)
 }
 
-/// [`check_object`], [`check_keys`], [`check_exclusive_keys`] and [`check_member_keys`] for an engine command, the steps of a `command.batch` or an
+/// [`check_object`], [`check_keys`], [`check_file_values`], [`check_exclusive_keys`] and [`check_member_keys`] for an engine command, the steps of a `command.batch` or an
 /// `action.batch` included, [`check_effect_params`] for the effect `effect.apply` adds and
 /// [`check_export_options`] for an export. A command the engine doesn't have passes: running it reports that.
 /// A batch step with a plug-in command's id gets [`check_object`] even so: an earlier step may install its plug-in.
@@ -1133,10 +1191,11 @@ fn check_params_in(id: &str, params: &Value, in_batch: bool) -> Result<()> {
     };
     // Before the checks below read a key, and for the commands in [`UNCHECKED`] too.
     check_object(id, params)?;
-    if let ("effect.apply" | "appearance.addEffect", Some(effect), Some(given)) =
-        (id, super::effectcmd::requested_effect(params), params.get("params"))
-    {
-        check_effect_params(id, effect, given)?;
+    if matches!(id, "effect.apply" | "appearance.addEffect") {
+        super::check_switches(params, &[super::effectcmd::DEFAULT_ON_ART], id)?;
+        if let (Some(effect), Some(given)) = (super::effectcmd::requested_effect(params), params.get("params")) {
+            check_effect_params(id, effect, given)?;
+        }
     }
     check_export_options(id, params)?;
     // Ungroup's switch is checked before `ids` selects anything and before a batch's first step.
@@ -1152,9 +1211,10 @@ fn check_params_in(id: &str, params: &Value, in_batch: bool) -> Result<()> {
         super::switch_or(params, "selectShapesOnly", false, id)?;
     }
     if UNCHECKED.contains(&id) {
-        return Ok(());
+        return check_file_values(id, spec.params, params);
     }
     check_keys(id, spec.params, params)?;
+    check_file_values(id, spec.params, params)?;
     check_exclusive_keys(id, params)?;
     check_member_keys(id, params)?;
     if in_batch {

@@ -1,5 +1,6 @@
 use super::*;
 use vectorcraft_engine::Session;
+use vectorcraft_ui_dialogs::panels::color::GAMUT_MAPS;
 
 include!("../../tests/support/panels/color/tests.rs");
 

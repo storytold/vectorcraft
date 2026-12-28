@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 
+use super::super::edit::{editable_roots, roots_in_paint_order};
 use super::mesh::whole;
 use super::{
     Arc, BlendEase, BlendEaseType, BlendOrientation, BlendSpacing, Document, EngineError, Node, NodeId, NodeKind, Result, Selection, Session, Value,
@@ -35,6 +36,15 @@ pub(super) fn roots_param(s: &Session, p: &Value) -> Result<Vec<NodeId>> {
             .collect());
     }
     selected_roots(s)
+}
+
+/// [`roots_param`] with a compound path in place of a named path of it, as a selected one stands for
+/// its compound path: for a command `cmd` that moves the objects into a new one. A named object that
+/// is hidden or locked, or on a locked artboard, is an error ([`editable_roots`]).
+pub(super) fn whole_roots_param(s: &Session, p: &Value, cmd: &str) -> Result<Vec<NodeId>> {
+    let roots = roots_param(s, p)?;
+    let d = &s.doc()?.doc;
+    if named_ids(p)?.is_some() { editable_roots(d, &roots, cmd) } else { Ok(roots_in_paint_order(d, &roots)) }
 }
 
 /// Selected nodes of a kind (the selection itself or an ancestor). None while an object of a
@@ -110,9 +120,13 @@ pub(super) fn wrap(
     Ok(id)
 }
 
-/// Put `nodes` where `id` was (replacing it). Returns their ids.
-pub(super) fn replace_with(d: &mut Document, id: NodeId, nodes: Vec<Node>) -> Result<Vec<NodeId>> {
+/// Put `nodes` where `id` was (replacing it). One node that replaces a clipping path clips in its
+/// place. Returns their ids.
+pub(super) fn replace_with(d: &mut Document, id: NodeId, mut nodes: Vec<Node>) -> Result<Vec<NodeId>> {
     let (par, idx, _) = d.position(id).ok_or(EngineError::NoNode(id))?;
+    if let [node] = nodes.as_mut_slice() {
+        crate::cmd::object::mark_replacement(d, &[id], node);
+    }
     d.remove(id)?;
     let mut out = vec![];
     for (k, n) in nodes.into_iter().enumerate() {
@@ -204,8 +218,10 @@ pub(super) fn percent_param(p: &Value, cmd: &str, key: &str, current: f64, min: 
     }
 }
 
-/// `starts`: per object of `ids` (else of `roots`), the anchor its blend starts from.
-pub(super) fn starts_param(p: &Value, roots: &[NodeId]) -> Result<Vec<(NodeId, u32)>> {
+/// `starts`: per object of `ids` (else of `roots`), the anchor its blend starts from. A path of a
+/// compound path has none: the compound path is the key, and its anchors are counted through all of
+/// its paths.
+pub(super) fn starts_param(d: &Document, p: &Value, roots: &[NodeId]) -> Result<Vec<(NodeId, u32)>> {
     const C: &str = "object.blend.make";
     let Some(v) = p.get("starts").filter(|v| !v.is_null()) else { return Ok(vec![]) };
     let list = v.as_array().ok_or_else(|| bad(C, "`starts` must be an array of anchor indices (or nulls)"))?;
@@ -216,6 +232,10 @@ pub(super) fn starts_param(p: &Value, roots: &[NodeId]) -> Result<Vec<(NodeId, u
             continue;
         }
         let i = a.as_u64().and_then(|i| u32::try_from(i).ok()).ok_or_else(|| bad(C, "a start must be an anchor index ≥ 0 or null"))?;
+        let key = crate::cmd::path::compound_or_self(d, *id);
+        if key != *id {
+            return Err(bad(C, format!("a start for object {} needs the id of its compound path, {}", id.0, key.0)));
+        }
         out.push((*id, i));
     }
     Ok(out)

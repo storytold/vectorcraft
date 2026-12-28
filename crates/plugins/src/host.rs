@@ -4,7 +4,8 @@
 //! read and write its settings (`settings`) and `vc_cache_*` its cache (`cache`, [`crate::storage`]);
 //! `vc_call` runs a command its manifest's `commandAllowlist` names and `vc_call_result` reads that
 //! command's result (`commands`, through the [`Bridge`] the run is given). From level 8 on,
-//! `vc_file_read` reads the files a person picked for the run (`files.read`, [`crate::picked`]). A
+//! `vc_file_read` reads the files a person picked for the run (`files.read`, [`crate::picked`]), and
+//! from level 10 on `vc_import_read` reads a range of the file an importer opens (`import.read`). A
 //! module may import one only when its manifest gives at least the import's API level
 //! ([`Import::api`]) and lists its permission, and the host checks each import when the module is
 //! loaded ([`check_imports`], [`check_granted`]): one it doesn't offer, one with another signature
@@ -26,7 +27,7 @@ use std::sync::Arc;
 use wasmi::{Caller, Engine, Extern, ExternType, Linker, Module, StoreLimits, ValType};
 
 use crate::manifest::Manifest;
-use crate::permissions::{self, FILES_API, PROGRESS_API, Permission};
+use crate::permissions::{self, FILES_API, IMPORT_PARTS_API, PROGRESS_API, Permission};
 use crate::picked::{FILE_SLICE, MAX_FILE_BYTES, MAX_FILE_READ, PickedFiles};
 use crate::storage::{self, Meter, Storage, StorageError};
 use crate::{Error, Result};
@@ -148,13 +149,14 @@ pub const MAX_CALL_BYTES: usize = 64 << 20;
 pub const CALL_FUEL: u64 = 10_000;
 
 /// What `vc_file_read` returns: the run was given no file with that handle, or the plug-in was
-/// removed or replaced since the run began.
+/// removed or replaced since the run began. `vc_import_read` returns it outside `vc_run`.
 pub const FILE_BAD_HANDLE: i32 = -1;
-/// What `vc_file_read` returns: the buffer doesn't lie inside the module's memory.
+/// What `vc_file_read` and `vc_import_read` return: the buffer doesn't lie inside the module's memory.
 pub const FILE_OUTSIDE_MEMORY: i32 = -2;
-/// What `vc_file_read` returns: the buffer is larger than [`crate::picked::MAX_FILE_READ`].
+/// What `vc_file_read` and `vc_import_read` return: the buffer is larger than
+/// [`crate::picked::MAX_FILE_READ`].
 pub const FILE_TOO_LARGE: i32 = -3;
-/// What `vc_file_read` returns: the offset is negative.
+/// What `vc_file_read` and `vc_import_read` return: the offset is negative.
 pub const FILE_BAD_OFFSET: i32 = -4;
 /// What `vc_file_read` returns: the read would take the run past
 /// [`crate::picked::MAX_FILE_BYTES`]; nothing was read.
@@ -185,6 +187,31 @@ impl std::fmt::Display for CallPending {
 }
 
 impl wasmi::errors::HostError for CallPending {}
+
+/// What `vc_import_read` pauses the run with, for the host to read the range ([`Run::part`]) from the
+/// file, which the store doesn't hold.
+#[derive(Debug)]
+pub(crate) struct PartPending;
+
+impl std::fmt::Display for PartPending {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("vc_import_read")
+    }
+}
+
+impl wasmi::errors::HostError for PartPending {}
+
+/// A range of the file being opened that `vc_import_read` asked for, checked against the file's size
+/// and the module's memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Part {
+    /// Where it starts in the file.
+    pub(crate) at: u64,
+    /// Where its bytes go in the module's memory.
+    pub(crate) out: usize,
+    /// Its bytes, at least 1 and at most [`MAX_FILE_READ`].
+    pub(crate) len: usize,
+}
 
 /// What a storage call or a file read ends the run with when the instructions it may take can't pay
 /// for its bytes ([`STORAGE_BYTES_PER_FUEL`]); the host reports why ([`Run::storage_stop`]).
@@ -219,7 +246,7 @@ const fn storage_import(name: &'static str, params: &'static [ValType], signatur
 }
 
 /// The host imports, in module [`MODULE`]: all of API level 2 but `vc_file_read`, which is of level
-/// 8. With `progress`:
+/// 8, and `vc_import_read`, which is of level 10. With `progress`:
 ///
 /// - `vc_progress(done: i64, total: i64)`: `done` of `total` steps are finished (`total` 0 or less:
 ///   not known). Negative values count as 0 and `done` is clamped to `total`;
@@ -259,7 +286,15 @@ const fn storage_import(name: &'static str, params: &'static [ValType], signatur
 ///   fewer at the end of the file (0 from its end on). A read that fails returns
 ///   [`FILE_BAD_HANDLE`], [`FILE_OUTSIDE_MEMORY`], [`FILE_TOO_LARGE`], [`FILE_BAD_OFFSET`],
 ///   [`FILE_BUDGET`] or [`FILE_FAILED`].
-pub const IMPORTS: [Import; 12] = [
+///
+/// With `import.read`, for an importer whose manifest sets `readsParts`:
+///
+/// - `vc_import_read(offset: i64, out: i32, out_cap: i32) -> i32`: copies the bytes from `offset` on
+///   of the file being opened into the `out_cap` bytes at `out` → how many it copied, as
+///   `vc_file_read` does. A call with bad arguments returns [`FILE_BAD_HANDLE`],
+///   [`FILE_OUTSIDE_MEMORY`], [`FILE_TOO_LARGE`] or [`FILE_BAD_OFFSET`]. A file that can't be read any
+///   further ends the run.
+pub const IMPORTS: [Import; 13] = [
     Import {
         name: "vc_progress",
         params: &[ValType::I64, ValType::I64],
@@ -293,7 +328,18 @@ pub const IMPORTS: [Import; 12] = [
         permission: Permission::FilesRead,
         api: FILES_API,
     },
+    Import {
+        name: IMPORT_READ,
+        params: &[ValType::I64, I32, I32],
+        results: &[I32],
+        signature: "(param i64 i32 i32) (result i32)",
+        permission: Permission::ImportRead,
+        api: IMPORT_PARTS_API,
+    },
 ];
+
+/// The host import that reads a range of the file being opened.
+const IMPORT_READ: &str = "vc_import_read";
 
 /// Which of a plug-in's stores a storage import reads or writes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -393,8 +439,19 @@ impl Deadline {
         Self { at: web_time::Instant::now() + std::time::Duration::from_millis(wall_time_ms) }
     }
 
+    /// The deadline of one tool event or one event handler, `wall_time_ms` from now. In a test build a
+    /// budget above 0 lasts at least `steady::EVENT_WALL_TIME_MS`.
+    pub(crate) fn of_event(wall_time_ms: u64) -> Self {
+        #[cfg(any(test, feature = "test-steady"))]
+        let wall_time_ms = crate::steady::event_wall_time_ms(wall_time_ms);
+        Self::new(wall_time_ms)
+    }
+
     pub(crate) fn passed(&self) -> bool {
-        web_time::Instant::now() >= self.at
+        let now = web_time::Instant::now();
+        #[cfg(any(test, feature = "test-steady"))]
+        let now = now + crate::steady::time_passed();
+        now >= self.at
     }
 
     pub(crate) fn check(&self) -> Result<()> {
@@ -441,6 +498,11 @@ pub(crate) struct Run {
     /// The files a person picked for the run ([`Run::give_files`]), and the bytes it read of them.
     files: Option<Arc<PickedFiles>>,
     file_bytes: usize,
+    /// The size of the file `vc_import_read` reads, from `vc_run` on of an importer that reads its file
+    /// in parts ([`Run::give_import`]).
+    import_size: Option<u64>,
+    /// The range `vc_import_read` paused the run for.
+    pub(crate) part: Option<Part>,
     /// The commands `vc_call` may run (the manifest's `commandAllowlist`), once the module has
     /// loaded and when the run has something to run them ([`Run::allow_calls`]); `None` otherwise.
     allowed: Option<Vec<String>>,
@@ -477,6 +539,8 @@ impl Run {
             storage_stop: None,
             files: None,
             file_bytes: 0,
+            import_size: None,
+            part: None,
             allowed: None,
             calls: 0,
             call_bytes: 0,
@@ -501,6 +565,31 @@ impl Run {
     /// From now on, `vc_file_read` reads `files`.
     pub(crate) fn give_files(&mut self, files: Arc<PickedFiles>) {
         self.files = Some(files);
+    }
+
+    /// From now on, `vc_import_read` reads a file of `size` bytes.
+    pub(crate) fn give_import(&mut self, size: u64) {
+        self.import_size = Some(size);
+    }
+
+    /// `vc_import_read`: checks the read of the bytes from `offset` on of the file being opened into the
+    /// `out_cap` bytes at `out` of the module's memory, which holds `memory` bytes, and keeps it for the
+    /// host to make ([`Run::part`]) → what the import returns when there is nothing to read.
+    fn import_read(&mut self, memory: usize, offset: i64, out: (usize, usize)) -> std::result::Result<(), i32> {
+        let size = self.import_size.ok_or(FILE_BAD_HANDLE)?;
+        if out.1 > MAX_FILE_READ {
+            return Err(FILE_TOO_LARGE);
+        }
+        if out.0.checked_add(out.1).is_none_or(|end| end > memory) {
+            return Err(FILE_OUTSIDE_MEMORY);
+        }
+        let at = u64::try_from(offset).map_err(|_| FILE_BAD_OFFSET)?;
+        let len = usize::try_from(size.saturating_sub(at)).unwrap_or(usize::MAX).min(out.1);
+        if len == 0 {
+            return Err(0);
+        }
+        self.part = Some(Part { at, out: out.0, len });
+        Ok(())
     }
 
     /// `vc_file_read`: copies the bytes from `offset` on of the picked file with handle `handle` into
@@ -965,6 +1054,21 @@ pub(crate) fn linker(engine: &Engine, granted: &[Permission]) -> Linker<Host> {
             },
         );
     }
+    if granted.contains(&Permission::ImportRead) {
+        // A read of bytes that are there pauses the run: the host makes it from the file the run was
+        // given ([`crate::Plugin::run_parts`]), and resumes the run with the count.
+        let _ = linker.func_wrap(
+            MODULE,
+            IMPORT_READ,
+            |mut caller: Caller<'_, Host>, from: i64, out: i32, out_cap: i32| -> std::result::Result<i32, wasmi::Error> {
+                let Some((data, host)) = memory_and_host(&mut caller) else { return Ok(FILE_OUTSIDE_MEMORY) };
+                match host.run.import_read(data.len(), from, (offset(out), offset(out_cap))) {
+                    Ok(()) => Err(wasmi::Error::host(PartPending)),
+                    Err(code) => Ok(code),
+                }
+            },
+        );
+    }
     if granted.contains(&Permission::Commands) {
         // A call that can be made pauses the run: the host makes it with what the run was given to
         // make calls with ([`crate::Plugin::run_calling`]), and resumes the run with the code.
@@ -1011,8 +1115,15 @@ pub(crate) fn check_imports(module: &Module) -> Result<Vec<&'static Import>> {
 }
 
 /// Checks that `manifest` allows the host imports `imports`: each import's API level and permission.
-/// The error names the first import it doesn't allow.
+/// The error names the first import it doesn't allow. A module imports `vc_import_read` when its
+/// manifest sets `readsParts`, and only then: it would otherwise see nothing of its file, or be handed
+/// all of it as well.
 pub(crate) fn check_granted(manifest: &Manifest, imports: &[&Import]) -> Result<()> {
+    if manifest.reads_parts != imports.iter().any(|i| i.name == IMPORT_READ) {
+        return Err(Error::Abi(format!(
+            "an importer whose manifest sets `readsParts` imports `env.{IMPORT_READ}`, and only such an importer does (plug-in API level {IMPORT_PARTS_API})"
+        )));
+    }
     let granted = manifest.permissions();
     match imports.iter().find(|i| manifest.api < i.api || !granted.contains(&i.permission)) {
         Some(import) => {

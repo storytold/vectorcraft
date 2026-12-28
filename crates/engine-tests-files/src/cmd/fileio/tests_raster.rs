@@ -1272,9 +1272,9 @@ fn export_pdf_warns_when_an_incomplete_mask_discards_rasterize_bands() {
 }
 
 /// Appearance of Black › Printing / Exporting (#394): Output All Blacks as Rich Black makes an
-/// RGB PNG of a CMYK document draw pure black ink as RGB black; Accurately (the default) shows it
-/// through the CMYK profile. `blackOnScreen` does not change the export; a rich black is the same
-/// either way.
+/// RGB PNG of a CMYK document draw pure black ink as RGB black, which is the default; Accurately
+/// shows it through the CMYK profile. `blackOnScreen` does not change the export; a rich black is
+/// the same either way.
 #[test]
 fn black_output_rich_draws_pure_cmyk_black_as_rgb_black_in_png() {
     let mut s = Session::new();
@@ -1286,6 +1286,10 @@ fn black_output_rich_draws_pure_cmyk_black_as_rgb_black_in_png() {
         let png = rgba(&b64(&s.execute("document.export", &json!({"format": "png", "background": "white"})).unwrap()));
         png.get_pixel(10, 10).0
     };
+    assert_eq!(centre(&mut s), [0, 0, 0, 255], "RGB black by default");
+    s.execute("prefs.set", &json!({"key": "blackOnScreen", "value": "accurate"})).unwrap();
+    assert_eq!(centre(&mut s), [0, 0, 0, 255], "blackOnScreen does not change exports");
+    s.execute("prefs.set", &json!({"key": "blackOutput", "value": "accurate"})).unwrap();
     let accurate = centre(&mut s);
     let shown = vectorcraft_color::Color::cmyk(0.0, 0.0, 0.0, 1.0).to_rgba8(1.0);
     assert!(accurate.iter().zip(shown).all(|(a, b)| a.abs_diff(b) <= 1), "accurate: {accurate:?}");
@@ -1315,6 +1319,7 @@ fn black_output_rich_covers_ink_plane_documents_and_leaves_cmyk_exports_alone() 
     let png =
         |s: &mut Session| rgba(&b64(&s.execute("document.export", &json!({"format": "png", "background": "white"})).unwrap())).get_pixel(10, 10).0;
     let cmyk = |s: &mut Session, format: &str| b64(&s.execute("document.export", &json!({"format": format, "colorModel": "cmyk"})).unwrap());
+    s.execute("prefs.set", &json!({"key": "blackOutput", "value": "accurate"})).unwrap();
     let accurate = png(&mut s);
     assert!(accurate[0] > 10, "accurate: dark grey, {accurate:?}");
     let inks = [cmyk(&mut s, "tiff"), cmyk(&mut s, "jpg")];

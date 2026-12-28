@@ -16,6 +16,31 @@ use crate::tests::panel_harness::Panel;
 
 include!("../tests/support/panels/tests_links.rs");
 
+#[test]
+fn edit_original_checks_each_objects_relative_link_path() {
+    use vectorcraft_doc::{LinkInfo, NodeId, NodeKind};
+
+    let dir = Folder::new("edit-original-relative-paths");
+    let (mut app, first, _) = app(&dir);
+    std::fs::create_dir_all(dir.0.join("a")).unwrap();
+    let path = dir.file("a/x.png", &png(30, 20));
+    let second = app.run("file.place", json!({"path": path, "at": [50, 50], "link": true})).unwrap()["ids"][0].as_u64().unwrap();
+    let st = app.session.doc_mut().unwrap();
+    st.path = Some(dir.0.join("drawing.vectorcraft").to_string_lossy().into_owned());
+    let doc = std::sync::Arc::make_mut(&mut st.doc);
+    for (id, relative) in [(first, "a/x.png"), (second, "b/x.png")] {
+        let NodeKind::Image(image) = &mut doc.node_mut(NodeId(id)).unwrap().kind else { panic!("not an image") };
+        let mut link = LinkInfo::new(r"\\192.0.2.1\share\x.png");
+        link.relative = Some(relative.into());
+        image.link = Some(link);
+    }
+
+    app.run("select.set", json!({"ids": [first]})).unwrap();
+    crate::addons::select::link_status::refresh(&mut app, 1.0);
+    assert!(crate::place::can_edit_original(&app, first));
+    assert!(!crate::place::can_edit_original(&app, second));
+}
+
 /// How many nodes of the panel are named `label`.
 fn count(h: &Rig, label: &str) -> usize {
     h.query_all_by_label(label).count()
@@ -305,22 +330,22 @@ fn a_nested_rows_tooltip_names_what_holds_it() {
         let row = json!({"id": 9, "name": "a.png", "status": "ok", "path": "/x/a.png", "owner": owner});
         super::links::status_tip(&row, mask.map(str::to_string))
     };
-    assert_eq!(tip(json!({"kind": "symbol", "name": "Mark"}), None), "/x/a.png\nSymbols: Mark");
-    assert_eq!(tip(json!({"kind": "pattern", "name": "Dots"}), None), "/x/a.png\nPattern: Dots");
-    assert_eq!(tip(json!({"kind": "graphDesign", "name": "Bar"}), None), "/x/a.png\nGraph Design: Bar");
-    assert_eq!(tip(json!({"kind": "brush", "name": "Leaf", "index": 2}), None), "/x/a.png\nBrushes: Leaf");
-    assert_eq!(tip(json!({"kind": "layers", "maskOf": 7}), Some("<Ellipse>")), "/x/a.png\nOpacity Mask: <Ellipse>");
-    assert_eq!(tip(json!({"kind": "symbol", "name": "Mark", "maskOf": 7}), None), "/x/a.png\nSymbols: Mark\nOpacity Mask: 7");
-    // A row in the layers says only its file.
+    assert_eq!(tip(json!({"kind": "symbol", "name": "Mark"}), None), "Linked: /x/a.png\nSymbols: Mark");
+    assert_eq!(tip(json!({"kind": "pattern", "name": "Dots"}), None), "Linked: /x/a.png\nPattern: Dots");
+    assert_eq!(tip(json!({"kind": "graphDesign", "name": "Bar"}), None), "Linked: /x/a.png\nGraph Design: Bar");
+    assert_eq!(tip(json!({"kind": "brush", "name": "Leaf", "index": 2}), None), "Linked: /x/a.png\nBrushes: Leaf");
+    assert_eq!(tip(json!({"kind": "layers", "maskOf": 7}), Some("<Ellipse>")), "Linked: /x/a.png\nOpacity Mask: <Ellipse>");
+    assert_eq!(tip(json!({"kind": "symbol", "name": "Mark", "maskOf": 7}), None), "Linked: /x/a.png\nSymbols: Mark\nOpacity Mask: 7");
+    // A row in the layers says only that it is linked and its file.
     let row = json!({"id": 9, "name": "a.png", "status": "ok", "path": "/x/a.png"});
-    assert_eq!(super::links::status_tip(&row, None), "/x/a.png");
+    assert_eq!(super::links::status_tip(&row, None), "Linked: /x/a.png");
     // The labels take the UI language's colon (#7991).
     let fr = crate::i18n::Lang::from_code("fr").unwrap();
     crate::i18n::set_current(fr);
     let french = tip(json!({"kind": "symbol", "name": "Mark", "maskOf": 7}), None);
     crate::i18n::set_current(crate::i18n::Lang::EN);
-    let (symbols, mask) = (crate::i18n::tr(fr, "Symbols"), crate::i18n::tr(fr, "Opacity Mask"));
-    assert_eq!(french, format!("/x/a.png\n{symbols}\u{a0}: Mark\n{mask}\u{a0}: 7"));
+    let [linked, symbols, mask] = ["Linked", "Symbols", "Opacity Mask"].map(|word| crate::i18n::tr(fr, word));
+    assert_eq!(french, format!("{linked}\u{a0}: /x/a.png\n{symbols}\u{a0}: Mark\n{mask}\u{a0}: 7"));
 }
 
 /// The tooltip of an image in the opacity mask of an object inside a symbol names that object,
@@ -370,6 +395,32 @@ fn a_row_in_a_stored_brushs_art_finds_its_object() {
     let found = super::links::stored_objects(doc, [row].into());
     assert_eq!(found.iter().map(|(id, _)| *id).collect::<Vec<_>>(), [row]);
     assert!(matches!(found[0].1.kind, vectorcraft_doc::NodeKind::Image(_)), "{:?}", found[0].1.kind);
+}
+
+/// Each row's screen reader description says whether its image is linked, embedded or missing and names the page it
+/// shows, and with any of the rows selected, so with its Link Info open, every control has a name and a value.
+#[test]
+fn rows_tell_a_screen_reader_their_status_and_page() {
+    let dir = Folder::new("spoken-rows");
+    let (mut app, linked, embedded) = app(&dir);
+    let gone = dir.file("gone.png", &png(20, 20));
+    let missing = app.run("file.place", json!({"path": gone, "at": [200, 50], "link": true})).unwrap()["ids"][0].as_u64().unwrap();
+    std::fs::remove_file(gone).unwrap();
+    let doc = std::sync::Arc::make_mut(&mut app.session.doc_mut().unwrap().doc);
+    let vectorcraft_doc::NodeKind::Image(image) = &mut doc.node_mut(vectorcraft_doc::NodeId(linked)).unwrap().kind else { panic!("not an image") };
+    image.link.as_mut().unwrap().page = Some(3);
+
+    let mut panel = Panel::new(app, super::links::show);
+    for (id, name, says) in
+        [(linked, "linked.png", ["Linked", "Page: 3"].as_slice()), (embedded, "embedded.png", &["Embedded"]), (missing, "gone.png", &["Missing"])]
+    {
+        panel.app().run("select.set", json!({"ids": [id]})).unwrap();
+        panel.frame();
+        assert!(panel.selected(name) && panel.shows("Dimensions"), "{name}: its row is selected and its Link Info is open");
+        let description = panel.description(name).unwrap_or_default();
+        assert!(says.iter().all(|part| description.contains(part)), "{name}: {description:?}");
+        assert!(panel.unannounced().is_empty(), "{name}: {:?}", panel.unannounced());
+    }
 }
 
 /// The rows of a linked and an embedded image in the layer tree find their objects, and their
@@ -427,7 +478,7 @@ fn edit_original_opens_raster_images_in_photocraft_without_system_defaults() {
     app.run("links.editOriginal", json!({"id": linked})).unwrap();
     installed.set(true);
     // A file that isn't a raster image goes to the system's app.
-    crate::io::open_original(&mut app, "/Art/plan.emf").unwrap();
+    crate::io::open_original(&mut app, "links.editOriginal", "/Art/plan.emf").unwrap();
     assert_eq!(*opened.borrow(), [(false, path.clone()), (true, path.clone()), (false, path), (false, "/Art/plan.emf".to_string())]);
     // PhotoCraft failing to open it is said, not hidden behind the system's app.
     app.services.open_in_photocraft = Some(Box::new(|_: &str| Err("PhotoCraft didn't start".to_string())));
@@ -703,6 +754,33 @@ fn links_panel_leaves_dcs_images_out_of_embed() {
     let mut h = Panel::new(app, super::links::show);
     h.secondary_click(&format!("plates-{}.eps", placed.get()));
     assert!(!h.menu_item_enabled("Embed Image"), "one DCS image");
+}
+
+/// A file that only the writer finds at the name picked for Unembed… is kept until the replace question's
+/// OK, and the image stays embedded until then.
+#[test]
+fn unembed_asks_about_a_file_that_only_its_writer_finds() {
+    use crate::tests::picks::{answer_replace, poll, replace_asked, scripted};
+
+    let dir = Folder::new("unembed-writer");
+    let (mut app, _, embedded) = app(&dir);
+    let picker = scripted(&mut app);
+    let ctx = app.ui_ctx.clone().unwrap();
+    // The file is not there yet when the save panel's answer is checked.
+    app.services.exists = Some(std::sync::Arc::new(|_: &str| false));
+    let path = dir.file("late.png", b"another program's file");
+    for proceed in [false, true] {
+        super::links::unembed(&mut app, embedded, "embedded.png").unwrap();
+        let status = app.ui.status.clone();
+        picker.answer_saved(&path, None);
+        poll(&mut app, &ctx);
+        assert_eq!(replace_asked(&app).as_deref(), Some("late.png"), "{}", app.ui.status);
+        assert_eq!(app.ui.status, status);
+        assert!(is_embedded(&mut app, embedded));
+        answer_replace(&mut app, proceed);
+        assert_eq!(std::fs::read(&path).unwrap() == b"another program's file", !proceed, "{}", app.ui.status);
+        assert_eq!(is_embedded(&mut app, embedded), !proceed);
+    }
 }
 
 /// Unembed… acts on several selected embedded images: it asks for one folder, writes a file for

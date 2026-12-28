@@ -202,6 +202,7 @@ fn the_dialogs_own_rows_and_settings_get_no_unused_option_notes() {
         json!({"format": "jpg", "quality": 100}),
         json!({"format": "webp"}),
         json!({"format": "gif"}),
+        json!({"format": "jxl"}),
         json!({"format": "tiff"}),
         json!({"format": "svg"}),
         json!({"format": "pdf"}),
@@ -795,6 +796,19 @@ fn an_exported_preset_file_is_named_after_the_preset() {
         let file = name(original);
         assert!(crate::io::has_dated_settings_filename(&file, stem, "vcexportpresets"), "{file}");
     }
+}
+
+#[test]
+fn a_non_boolean_open_location_is_refused() {
+    use craft::ui::dialog::FieldRefusal;
+
+    let (mut app, _) = app(1, false);
+    open(&mut app);
+    let initial = values(&app);
+    let value = json!("true");
+    let refusal = super::batch::refused_in::<super::export_for_screens::ExportForScreensDialog>(&app, &[("openLocation", value.clone())]);
+    assert_eq!(refusal, FieldRefusal::Rejects(&value).message("openLocation"));
+    assert_eq!(values(&app), initial);
 }
 
 /// A refused batch keeps the choice of folder per item, which the older field for it would replace.

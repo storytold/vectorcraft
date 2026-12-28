@@ -11,14 +11,17 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
+use vectorcraft_doc::source::Source;
 use vectorcraft_doc::style_libs::{self, STYLE_LIBRARIES, STYLES_EXT, builtin_style_library};
 use vectorcraft_doc::swatches::{graph_paints, node_paints};
-use vectorcraft_doc::{Appearance, AppearanceItem, Document, GraphicStyle, Node, NodeKind, PatternDef, StyleLibrary};
+use vectorcraft_doc::{Appearance, AppearanceItem, ClippingPathAt, Document, GraphicStyle, Node, NodeKind, PatternDef, StyleLibrary};
 
+use super::clipboard::resources::same_wrapped_now;
 use super::menucmds::squash;
 use super::swatchlib::{
     FileData, LibraryFile, LibraryInfo, concealed_library_id, concealed_library_ids, names_param, shown_id, shown_library_id, stem,
 };
+use super::textwrap::AddedWrap;
 use super::{CommandSpec, Result, Session, always, bad, checked_ids_param, cmd, has_doc, str_param, switch_or, text_param, unique_name};
 
 mod brushes;
@@ -50,7 +53,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add to Graphic Styles",
             ["Window", "Graphic Style Libraries"],
             None,
-            "{library: id or name, name? | names?: [style names in the library] (default: all of it), apply?: false (also apply the first one to `ids` or the selection, as graphicStyle.apply; with nothing selected or targeted and no ids the next object drawn takes it, see appearance.newArt), add?: false (with apply: add its appearance on top, as Alt-click), ids? (with apply, an empty list is refused, as is a library without styles)} copy library styles into the document's Graphic Styles as one undo step (with the apply). A style the document already has (same name and look) isn't added again. If it names a missing brush the library supplies under that name, the style is reused and the brush is restored in the same undo step. A name taken by another style gets a number (\"Halo 2\"). The patterns and brushes they paint with come along, the brushes their pattern tiles' strokes use included (a name taken by another pattern or swatch, by another brush, or by a missing brush that a document stroke names gets a number, including references in type paths, opacity masks, Shaper edits, graphic styles and the art of unused brushes; otherwise, one the document already has under any name is used as it is) → {library, added: [names in the document], existing: [names already there], applied?: name (applied to objects), newArt?: true (set for the next object drawn), warning?: a brush the styles use is in neither the library nor the document, so their strokes are drawn without it, warningDetails?: the same warnings as separate strings}",
+            "{library: id or name, name? | names?: [style names in the library] (default: all of it), apply?: false (also apply the first one to `ids` or the selection, as graphicStyle.apply; with nothing selected or targeted and no ids the next object drawn takes it, see appearance.newArt), add?: false (with apply: add its appearance on top, as Alt-click), ids? (with apply, an empty list is refused, as is a library without styles)} copy library styles into the document's Graphic Styles as one undo step (with the apply). A style the document already has (same name and look) isn't added again. If it names a missing brush the library supplies under that name, the style is reused and the brush is restored in the same undo step. A name taken by another style gets a number (\"Halo 2\"). The patterns and brushes they paint with come along, the brushes their pattern tiles' strokes use included (a name taken by another pattern or swatch, by another brush, or by a missing brush that a document stroke names gets a number, including references in type paths, opacity masks, Shaper edits, graphic styles and the art of unused brushes; otherwise, one the document already has under any name is used as it is) → {library, added: [names in the document], existing: [names already there], applied?: name (applied to objects), newArt?: true (set for the next object drawn), warning?: a brush the styles use is in neither the library nor the document, so their strokes are drawn without it, or the type in a pattern keeps its saved Text Wrap shapes, warningDetails?: the same warnings as separate strings}",
             has_doc,
             add
         ),
@@ -147,8 +150,9 @@ fn get(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// Pattern `name` of `lib` in `d`, with the brushes its tile strokes use brought along and named as
 /// in `d` ([`Brushes::bring_tile`]): the document's own when it has the same pattern (under any
-/// name), else the library's added (under a free name). Returns the name it has in `d`.
-fn bring_pattern(d: &mut Document, lib: &StyleLibrary, name: &str, brushes: &mut Brushes) -> String {
+/// name), else the library's added (under a free name), its type wrapped with `wrap`. Returns the name
+/// it has in `d`.
+fn bring_pattern(d: &mut Document, lib: &StyleLibrary, name: &str, brushes: &mut Brushes, wrap: &mut AddedWrap) -> String {
     let Some(def) = lib.patterns.iter().find(|p| p.name == name) else { return name.to_string() };
     if let Some(same) = matching_pattern(d, def, brushes) {
         let (name, art) = (same.name.clone(), same.art.clone());
@@ -162,6 +166,7 @@ fn bring_pattern(d: &mut Document, lib: &StyleLibrary, name: &str, brushes: &mut
     // A library read from a file holds type without its layout.
     art.iter_mut().for_each(|n| super::typecmd::refresh_bounds_in(d, n));
     super::patterncmds::add_pattern(d, PatternDef { name: new.clone(), art, ..def });
+    wrap.resolve(d, |d, art| d.patterns.iter_mut().filter(|p| p.name == new).flat_map(|p| p.art.iter_mut()).for_each(art));
     new
 }
 
@@ -174,12 +179,27 @@ fn tile_options(pattern: &PatternDef) -> PatternDef {
 }
 
 fn tile_art_for_comparison(art: &[Arc<Node>]) -> Vec<Arc<Node>> {
-    copy_tile_art(&mut Document::new(1.0, 1.0), art).iter().map(|node| Arc::new(vectorcraft_doc::comparable_art(node))).collect()
+    let art = clipping_paths_on_top(&copy_tile_art(&mut Document::new(1.0, 1.0), art));
+    art.iter().map(|node| Arc::new(vectorcraft_doc::comparable_art(node))).collect()
+}
+
+/// `art` with each clip's clipping path on top, for comparison: a library file keeps it first.
+fn clipping_paths_on_top(art: &[Arc<Node>]) -> Vec<Arc<Node>> {
+    let mut art = art.to_vec();
+    for root in &mut art {
+        Arc::make_mut(root).put_clipping_paths(ClippingPathAt::Top);
+    }
+    art
+}
+
+fn same_tile_art(have: &[Arc<Node>], wanted: &[Arc<Node>]) -> bool {
+    tile_art_for_comparison(have) == tile_art_for_comparison(wanted)
 }
 
 /// Compare the options and the artwork a library adds after the artwork is detached from its drawing,
 /// with the brushes its strokes use compared by [`Brushes::match_tile_names`]. Search for matching
-/// artwork with its original IDs first, then compare normalized artwork if no exact match exists.
+/// artwork with its original IDs first, then compare normalized artwork if no exact match exists, and
+/// last the artwork with both sides wrapped in the fonts now ([`same_wrapped_now`]).
 /// A tile whose missing brush the library would restore matches only when no other tile does, as
 /// the brush comes back for every stroke that names it.
 fn matching_pattern<'a>(d: &'a Document, def: &PatternDef, brushes: &Brushes) -> Option<&'a PatternDef> {
@@ -194,7 +214,10 @@ fn matching_pattern<'a>(d: &'a Document, def: &PatternDef, brushes: &Brushes) ->
         .partition(|p| brushes.restores_tile(&p.art));
     [whole, lacking].into_iter().find_map(|tiles| {
         let exact = tiles.iter().find(|p| tile_key(&p.art) == wanted_key);
-        exact.or_else(|| tiles.iter().find(|p| tile_art_for_comparison(&tile_key(&p.art)) == *wanted_art)).copied()
+        exact
+            .or_else(|| tiles.iter().find(|p| tile_art_for_comparison(&tile_key(&p.art)) == *wanted_art))
+            .or_else(|| tiles.iter().find(|p| same_wrapped_now(&tile_key(&p.art), &wanted_key, same_tile_art)))
+            .copied()
     })
 }
 
@@ -204,17 +227,24 @@ fn same_tile(p: &PatternDef, def: &PatternDef, brushes: &Brushes) -> bool {
         return false;
     }
     let (have, wanted) = (tile_key(&p.art), tile_key(&def.art));
-    have == wanted || tile_art_for_comparison(&have) == tile_art_for_comparison(&wanted)
+    have == wanted || same_tile_art(&have, &wanted) || same_wrapped_now(&have, &wanted, same_tile_art)
 }
 
 /// Library style `g` as a document style: its patterns brought along (`renamed`: library pattern
 /// name → its name in `d`, filled in as they come), the `brushes` its strokes and pattern tiles use
-/// too, and a free name and id.
-fn adopt(d: &mut Document, lib: &StyleLibrary, g: &GraphicStyle, renamed: &mut HashMap<String, String>, brushes: &mut Brushes) -> GraphicStyle {
+/// too, and a free name and id. `wrap` is as in [`bring_pattern`].
+fn adopt(
+    d: &mut Document,
+    lib: &StyleLibrary,
+    g: &GraphicStyle,
+    renamed: &mut HashMap<String, String>,
+    brushes: &mut Brushes,
+    wrap: &mut AddedWrap,
+) -> GraphicStyle {
     let mut g = g.clone();
     for it in &mut g.appearance.items {
         if let Paint::Pattern { pattern, .. } = it.paint_mut() {
-            *pattern = renamed.entry(pattern.clone()).or_insert_with_key(|n| bring_pattern(d, lib, n, brushes)).clone();
+            *pattern = renamed.entry(pattern.clone()).or_insert_with_key(|n| bring_pattern(d, lib, n, brushes, wrap)).clone();
         }
     }
     brushes.bring(&mut g);
@@ -252,16 +282,16 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, format!("`{}` has no graphic styles to apply", lib.name)));
     }
     let undo_before = s.doc()?.history.undo.len();
-    let placed = add_plain(s, &lib, &picked)?;
+    let (placed, kept_shapes) = add_plain(s, &lib, &picked)?;
     let mut out = json!({
         "library": shown_library_id(s, &info.id),
         "added": placed.iter().filter(|(_, added)| *added).map(|(name, _)| name).collect::<Vec<_>>(),
         "existing": placed.iter().filter(|(_, added)| !*added).map(|(name, _)| name).collect::<Vec<_>>(),
     });
     let missing = brushes::missing(&s.doc()?.doc, placed.iter().map(|(name, _)| name.as_str()));
-    if !missing.is_empty() {
-        let warnings: Vec<String> =
-            missing.iter().map(|b| format!("The brush `{b}` is missing, so the strokes that use it are drawn without it")).collect();
+    let missing = missing.iter().map(|b| format!("The brush `{b}` is missing, so the strokes that use it are drawn without it"));
+    let warnings: Vec<String> = missing.chain(kept_shapes.map(str::to_string)).collect();
+    if !warnings.is_empty() {
         out["warning"] = json!(warnings.join("; "));
         out["warningDetails"] = json!(warnings);
     }
@@ -282,7 +312,12 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(out)
 }
 
-fn add_plain(s: &mut Session, lib: &StyleLibrary, picked: &[&GraphicStyle]) -> Result<Vec<(String, bool)>> {
+/// The names of styles in the document, with whether each was added.
+type PlacedStyles = Vec<(String, bool)>;
+
+/// The names of the styles `picked` of `lib` in the document, with whether each was added, and the
+/// warning when type in the patterns added keeps its wrap shapes.
+fn add_plain(s: &mut Session, lib: &StyleLibrary, picked: &[&GraphicStyle]) -> Result<(PlacedStyles, Option<&'static str>)> {
     let d = &s.doc()?.doc;
     let mut brushes = Brushes::new(d, lib);
     let (existing, mut renamed) = loop {
@@ -321,9 +356,10 @@ fn add_plain(s: &mut Session, lib: &StyleLibrary, picked: &[&GraphicStyle]) -> R
         }
     };
     if existing.iter().all(Option::is_some) && !brushes.has_additions() {
-        return Ok(existing.into_iter().flatten().map(|name| (name, false)).collect());
+        return Ok((existing.into_iter().flatten().map(|name| (name, false)).collect(), None));
     }
     s.edit("Add to Graphic Styles", |d, _| {
+        let mut wrap = AddedWrap::new();
         let placed = picked
             .iter()
             .zip(existing)
@@ -331,14 +367,14 @@ fn add_plain(s: &mut Session, lib: &StyleLibrary, picked: &[&GraphicStyle]) -> R
                 if let Some(name) = existing {
                     return (name, false);
                 }
-                let new = adopt(d, lib, g, &mut renamed, &mut brushes);
+                let new = adopt(d, lib, g, &mut renamed, &mut brushes, &mut wrap);
                 let name = new.name.clone();
                 d.graphic_styles.push(new);
                 (name, true)
             })
             .collect();
         brushes.store(d);
-        Ok(placed)
+        Ok((placed, wrap.note()))
     })
 }
 
@@ -473,19 +509,21 @@ fn check_library_tiles(lib: &StyleLibrary, cmd: &str, recovery: &str) -> Result<
 fn load(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "graphicStyle.loadLibrary";
     let mut warnings = vec![];
-    let (info, lib) = s.style_libraries.load(p, C, |bytes, file| {
-        // A library file, or a document whose graphic styles become the library.
-        match std::str::from_utf8(bytes).ok().filter(|t| style_libs::sniff(t)) {
+    let (info, lib) = s.style_libraries.load(p, C, |held, file| {
+        // A library file, or a document whose graphic styles become the library. A file left on disk
+        // is a document.
+        let text = (!matches!(held, Source::File(_))).then_some(held.head()).and_then(|bytes| std::str::from_utf8(bytes).ok());
+        match text.filter(|t| style_libs::sniff(t)) {
             Some(t) => read_library(t, stem(file)).map_err(|e| bad(C, e)),
             None => {
-                let mut loaded = super::fileio::load_library_document(file, bytes, p).map_err(|e| bad(C, e.to_string()))?;
+                let mut loaded = super::fileio::load_library_document(file, held, p, C)?;
                 if loaded.preview_only {
                     return Err(bad(C, "only this Affinity file's embedded preview could be read; use File › Open to see it with its warning"));
                 }
                 let check_tiles = !loaded.restored
                     && (matches!(loaded.format.id, "ai" | "ait" | "eps" | "ps")
                         || (loaded.format.id == "pdf" && loaded.editor_copy)
-                        || vectorcraft_pdf::is_postscript(bytes));
+                        || vectorcraft_pdf::is_postscript(held.head()));
                 if check_tiles && let Some(warning) = loaded.warnings.iter().find(|warning| vectorcraft_eps::is_graphic_style_tile_loss(warning)) {
                     return Err(bad(C, warning.clone()));
                 }
@@ -510,7 +548,7 @@ fn load(s: &mut Session, p: &Value) -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Brushes, check_library_tiles, check_tile_brushes, matches_plain_style, matching_pattern, styles_unread};
+    use super::{Brushes, check_library_tiles, check_tile_brushes, matches_plain_style, matching_pattern, style_libs, styles_unread};
     use craft_geom::{Point, Rect};
     use std::sync::Arc;
     use vectorcraft_color::{Color, Paint};
@@ -574,6 +612,33 @@ mod tests {
         lib.patterns[0].art.push(Arc::new(Node::new(NodeId(2), NodeKind::Text(Box::new(text)))));
         let error = refusal(check_library_tiles(&lib, "graphicStyle.loadLibrary", ""));
         assert!(error.contains("`Hatch` with artwork the library cannot keep"), "{error}");
+    }
+
+    /// A library file keeps a tile's clipping path first, and the document keeps it on top: the
+    /// pattern read back is still the document's. One that another object clips is not.
+    #[test]
+    fn a_library_pattern_matches_the_documents_with_its_clipping_path_on_top() {
+        use craft_geom::shapes;
+
+        let square = |id, size| Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, size, size)), Appearance::default_art());
+        let clip = |by: usize| {
+            let mut members = [square(1, 80.0), square(2, 40.0)];
+            members[by].set_clipping_path(true);
+            let mut clip = Node::group(NodeId(3), members.into_iter().map(Arc::new).collect());
+            clip.set_clips(true);
+            Arc::new(clip)
+        };
+        let mut d = Document::new(100.0, 100.0);
+        d.patterns.push(PatternDef::new("Clipped", vec![clip(1)]));
+        let paint = vectorcraft_doc::pattern::pattern_paint("Clipped");
+        d.graphic_styles.push(GraphicStyle::new("Clipped", Appearance::basic(paint, Paint::None, 0.0)));
+        let lib = StyleLibrary::from_document(&d, &[], "Mine".into()).unwrap();
+        let lib = style_libs::read(&style_libs::write(&lib), "Mine").unwrap();
+        assert_eq!(lib.patterns[0].art[0].clipping_path_index(), Some(0), "first in the file");
+        let brushes = Brushes::new(&d, &lib);
+        assert_eq!(matching_pattern(&d, &lib.patterns[0], &brushes).map(|p| p.name.as_str()), Some("Clipped"));
+        d.patterns[0].art = vec![clip(0)];
+        assert!(matching_pattern(&d, &lib.patterns[0], &brushes).is_none(), "the other square clips");
     }
 
     #[test]

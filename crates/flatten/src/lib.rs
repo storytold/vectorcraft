@@ -33,6 +33,8 @@
 //! - `outline`: strokes and type as paths; `clipping`: art as clipping paths.
 //! - `expand`: pattern fills as their tiles; `repeats`: Repeats as their copies; `envelope`:
 //!   envelopes as the art they draw; `symbols`: symbol instances as their art.
+//! - `own_paint`: the own fills and strokes of groups as art, where expanding their members would
+//!   change what they paint.
 //! - `placed`: placed documents as editable art, with the resources the art uses (`families`: its
 //!   composite fonts, `plates`: its image plates, `names`: free names).
 //! - `wraps`: the text wrap options of the art that takes the place of other art.
@@ -77,11 +79,13 @@ pub mod intertwine;
 pub mod names;
 mod options;
 pub mod outline;
+pub mod own_paint;
 pub mod placed;
 pub mod plates;
 mod presets;
 mod reach;
 pub mod repeats;
+mod replaced;
 mod report;
 pub mod spots;
 pub mod symbols;
@@ -89,19 +93,22 @@ mod underlap;
 pub mod wraps;
 
 pub use analysis::{
-    Clips, LayersShow, LiveClipWork, carry, carry_with_wrap, clips_by, draws_faces, holds_graphics, in_clipping_path, instance_group,
-    instance_group_as_drawn, needs_graphics_art, outline_text_in_place, outlined_text, outlined_text_with_marked_graphics, see_through_images,
-    separate_clipping_type, shows_faces, with_three_d_art,
+    Clips, LayersShow, LiveClipWork, SeparateClippingPiecesError, SeparatedPieces, carry, carry_with_wrap, clips_by, draws_faces, holds_graphics,
+    in_clipping_path, instance_group, instance_group_as_drawn, needs_graphics_art, outline_text_in_place, outlined_text,
+    outlined_text_with_marked_graphics, painted_clipping_piece, see_through_images, separate_clipping_pieces, separate_clipping_type, shown_art,
+    shows_faces, with_three_d_art,
 };
 pub use apply::{
-    Applied, OutputNotes, Plan, apply, apply_with_repeat_placement, brush_art_shows_transparency, expand_transparent_tile_images,
-    flatten_document_noting_in, flatten_document_noting_undecoded, flatten_expanded_noting_in, group_clip_layers, group_flattened_layers,
-    has_transparent_tile_images, mask_drops_on, needs_selected_repeat_placement, place_selected_repeat_sources, placed_art_shows_transparency, plan,
-    plan_placed_sources, raster_scale, see_through_clip_layers, symbol_art_shows_transparency,
+    Applied, ExpandedTiles, OutputNotes, Plan, apply, apply_with_repeat_placement, brush_art_shows_transparency, expand_tiles_noting,
+    flatten_document_noting_in, flatten_document_noting_undecoded, flatten_expanded_noting_in, flatten_source_noting_in, flattened_clip_layers,
+    group_clip_layers, group_flattened_layers, has_transparent_tile_images, is_live_group, mask_drops_on, needs_selected_repeat_placement,
+    place_selected_repeat_sources, placed_art_shows_transparency, plan, plan_placed_sources, raster_scale, see_through_clip_layers,
+    symbol_art_shows_transparency,
 };
 pub use files::{live_instance_warning, unread_warning};
 pub use options::{FlattenOptions, OverWhite, can_hold_group_effects};
 pub use presets::{FlattenerPreset, PRESET_EXTS, PRESET_FORMAT};
+pub use replaced::FlattenedArt;
 pub use report::{
     FlattenReport, Highlight, LayerGroup, Overprints, Targets, document_targets, flattenable, flattens_whole, report, report_targets, whole_document,
 };
@@ -130,11 +137,12 @@ pub mod testing {
         live_clip_work, painted,
     };
     pub use super::apply::{
-        GUIDES_SEEN, KEPT_SEEN, coverage_document, drop_overprints, expand_see_through, flatten_document, flatten_expanded, held_guides,
-        layers_show_transparency, opaque, render_raster, split_placed_source_groups, with_clips_ignored, with_every_region,
+        EFFECT_INCOMPLETE, GUIDES_SEEN, KEPT_SEEN, coverage_document, drop_overprints, expand_see_through, flatten_document, flatten_expanded,
+        held_guides, layers_show_transparency, opaque, render_raster, split_placed_source_groups, with_clips_ignored, with_every_region,
     };
     pub use super::compose::with_source_preparations;
     pub use super::families::PASSES;
     pub use super::files::{Files, Holds, places_files};
+    pub use super::placed::live_art::with_placed_art;
     pub use super::repeats::finish_copies;
 }

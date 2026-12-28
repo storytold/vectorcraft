@@ -249,6 +249,99 @@ fn the_runs_written_cover_a_distant_area() {
     }
 }
 
+/// Over an area that needs more runs or stops than allowed, the runs are those that the page shows,
+/// with all their stops. An area within the limits, and one off the page, keep their own runs.
+#[test]
+fn an_area_past_the_limits_gets_the_runs_the_page_shows() {
+    let geom = GradientGeom { start: Point::new(0.0, 0.0), end: Point::new(10.0, 0.0), aspect: 1.0, focal: None };
+    let page = Rect::new(5000.0, 0.0, 5200.0, 100.0);
+    let area = Rect::new(0.0, -1000.0, 20000.0, 1000.0);
+    let g = Gradient { spread: GradientSpread::Repeat, repeats: 1, ..Gradient::new(GradientKind::Linear, black_white()) };
+    assert!(g.padded_over(&geom, area).unwrap().capped);
+    let (p, covered) = g.padded_on_page(&geom, area, page).unwrap();
+    assert_eq!((p.runs, p.gradient.stops.len(), p.capped, covered), (20, 40, false, page));
+    for x in [5000.5, 5093.0, 5199.5] {
+        let q = Point::new(x, 50.0);
+        let want = g.sample(g.spread_param(geom.param_at(GradientKind::Linear, q)) as f32).0.to_rgb();
+        let got = p.gradient.sample(p.geom.param_at(GradientKind::Linear, q) as f32).0.to_rgb();
+        // test-lint: allow all-unguarded want and got are [f32; 3]
+        assert!(want.iter().zip(got).all(|(a, b)| (a - b).abs() < 2e-3), "{x}: {want:?} vs {got:?}");
+    }
+
+    // 100 runs of 300 stops are more stops than allowed, and the 20 that the page shows are not.
+    let many = (0..300).map(|i| GradientStop::new(i as f32 / 299.0, Color::gray((i % 2) as f32))).collect();
+    let many = Gradient { stops: many, ..g.clone() };
+    let long = Rect::new(4600.0, 0.0, 5600.0, 100.0);
+    let whole = many.padded_over(&geom, long).unwrap();
+    assert!(whole.thinned && !whole.capped && whole.gradient.stops.len() <= MAX_SPREAD_STOPS);
+    let (p, covered) = many.padded_on_page(&geom, long, page).unwrap();
+    assert_eq!((p.runs, p.gradient.stops.len(), p.thinned, covered), (20, 6000, false, page));
+
+    // The gradient of two stops fits the long area, and not once it has all of those stops.
+    assert!(!g.padded_over(&geom, long).unwrap().thinned);
+    assert_eq!(g.padded_as(&many, &geom, long, page), Some(p));
+
+    let within = Rect::new(4500.0, 0.0, 5500.0, 100.0);
+    assert_eq!(g.padded_on_page(&geom, within, page), g.padded_over(&geom, within).map(|p| (p, within)));
+    let off = Rect::new(0.0, 200.0, 20000.0, 300.0);
+    assert_eq!(g.padded_on_page(&geom, off, page), g.padded_over(&geom, off).map(|p| (p, off)));
+}
+
+/// Runs that end at the same level compare as equal however many of them there are.
+#[test]
+fn the_level_where_runs_end_is_a_whole_number() {
+    let geom = GradientGeom { start: Point::ORIGIN, end: Point::new(1.0, 0.0), aspect: 1.0, focal: None };
+    let ending = |start: f64| Padded {
+        gradient: Gradient::default(),
+        geom,
+        first: start / 1000.0,
+        runs: (1000.0 - start) as usize,
+        capped: true,
+        simplified: false,
+        thinned: false,
+    };
+    for start in [744.0, 980.0, 999.0] {
+        assert_eq!(ending(start).outermost_level(), 1000.0, "{start}");
+    }
+}
+
+/// Stops added close together that end the runs before the page leave the gradient without them.
+#[test]
+fn padded_as_rejects_mixed_radial_runs_that_end_before_the_page() {
+    let geom = GradientGeom { start: Point::ORIGIN, end: Point::new(1.0, 0.0), aspect: 1.0, focal: None };
+    let area = Rect::new(0.0, -1.0, 500.0, 1.0);
+    let page = Rect::new(400.0, -1.0, 420.0, 1.0);
+    let g = Gradient { spread: GradientSpread::Repeat, repeats: 1, ..Gradient::new(GradientKind::Radial, black_white()) };
+    let mut mixed = g.clone();
+    mixed.stops.insert(1, GradientStop::new(1e-5, Color::gray(1e-5)));
+
+    let whole = g.padded_over(&geom, area).unwrap();
+    let (own, own_covered) = g.padded_on_page(&geom, area, page).unwrap();
+    assert_eq!(own_covered, page);
+    assert!(!own.capped && own.first * own.outermost_level() > MAX_SPREAD_RUNS as f64);
+
+    let (shown, covered) = mixed.padded_on_page(&geom, area, page).unwrap();
+    assert_eq!(covered, area);
+    assert!(shown.capped && shown.runs == MAX_SPREAD_RUNS);
+    assert_eq!((shown.geom, shown.first, shown.runs), (whole.geom, whole.first, whole.runs));
+    assert!(g.padded_as(&mixed, &geom, area, page).is_none());
+}
+
+/// Two stops that nearly meet end the runs of a radial at level 10 or so where there is room for
+/// both. Over a large area one of them is left out, and the runs that reach the page stay.
+#[test]
+fn runs_that_reach_the_page_stay_when_its_own_would_end_before_it() {
+    let mut stops: Vec<GradientStop> = (0..300).map(|i| GradientStop::new(i as f32 / 299.0, Color::gray((i % 2) as f32))).collect();
+    stops.insert(1, GradientStop::new(1e-5, Color::gray(1e-5 * 299.0)));
+    let g = Gradient { spread: GradientSpread::Repeat, repeats: 1, ..Gradient::new(GradientKind::Radial, stops) };
+    let geom = GradientGeom { start: Point::new(0.0, 50.0), end: Point::new(10.0, 50.0), aspect: 1.0, focal: None };
+    let (area, page) = (Rect::new(0.0, 40.0, 1000.0, 60.0), Rect::new(400.0, 40.0, 600.0, 60.0));
+    let whole = g.padded_over(&geom, area).unwrap();
+    assert!(whole.thinned && !whole.capped);
+    assert!(g.padded_over(&geom, page).unwrap().capped);
+    assert_eq!(g.padded_on_page(&geom, area, page), Some((whole, area)));
+}
+
 /// A tiny radial centered just outside the area, beside a side between any evenly spaced
 /// samples of it: the runs written start from the area's true innermost level.
 #[test]

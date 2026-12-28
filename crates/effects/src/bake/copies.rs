@@ -8,18 +8,24 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 
-use vectorcraft_doc::live::{is_drawn_live, own_anchors, replaces_instance, with_copy_room_of, without_copies};
+use craft_geom::PathData;
+use vectorcraft_doc::color::{GradientKind, Paint};
+use vectorcraft_doc::live::{
+    gradient_lines, is_drawn_live, own_anchors, paint_lines, path_gradient_boxes, replaces_instance, unpainted_lines, with_copy_room_of,
+    without_copies,
+};
 use vectorcraft_doc::swatches::walk_with_masks;
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
 
 use super::{
-    BLEND_STEPS_LOST, DROPPED_NODES, FreshMasks, GROUP_EFFECTS_LOST, HIDDEN_REPEATERS, NESTED_DROPPED, NESTED_NODES, PLACED_NODES, REPEATER_LEFT,
-    blend_steps_left_out, item_effects, needs_bake, needs_own_bake,
+    ART_LOST, BLEND_STEPS_LOST, DROPPED_NODES, FreshMasks, GROUP_EFFECTS_LOST, HIDDEN_REPEATERS, NESTED_DROPPED, NESTED_NODES, PLACED_NODES,
+    REPEATER_LEFT, blend_steps_left_out, item_effects, needs_bake, needs_own_bake,
 };
-use crate::adjust::adjust_noting_images;
-use crate::group::{has_plain_group_paint, paints};
-use crate::reshape::{geometry_makes_copies, is_drawn_image};
+use crate::adjust::{adjust_noting_images, forget_shared_copies};
+use crate::group::{draws, has_plain_group_paint, member_shapes};
+use crate::reshape::{clip_bounds, geometry_makes_copies, is_drawn_image};
 
 /// Once the copies left out were made with this many times the anchors that may be kept, no more are
 /// tried until the document is baked again ([`bake_copies_again`]).
@@ -28,7 +34,8 @@ const REFUSED_LIMITS: usize = 2;
 /// What baking did with the copies of art ([`with_copied_anchor_limit`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BakedCopies {
-    /// The anchors that the copies hold, but for those in the art that takes the place of a symbol
+    /// The anchors that the copies hold, with the text of their type and the lines of their gradients
+    /// ([`vectorcraft_doc::live::own_anchors`]), but for those in the art that takes the place of a symbol
     /// instance. That art keeps the instance's id, so a writer can count it as it writes it.
     pub anchors: usize,
     /// Whether an object was baked without its copies, in any of the bakes ([`bake_copies_again`]).
@@ -173,22 +180,25 @@ fn holds_members(n: &Node) -> bool {
     matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. })
         && !n.is_compound_shape()
         && !needs_own_bake(n)
-        && !(n.clips() && n.children().and_then(|c| c.first()).is_some_and(|clip| copies_art(clip)))
+        && n.clipping_path().is_none_or(|clip| !copies_art(clip))
 }
 
 /// What the bakes of one document have spent of their limits so far, how many groups lost their
-/// effects in them ([`super::group_effects_left_out`]), and which blends were baked key by key
+/// effects in them ([`super::group_effects_left_out`]) and how many symbol instances and live objects were
+/// left as they are ([`super::art_left_out`]), and which blends were baked key by key
 /// ([`super::blend_steps_left_out`]): how many, and the ids of those after an earlier count.
 pub(crate) struct Spent {
     repeaters: Option<usize>,
     hidden_repeaters: usize,
     effects_lost: u64,
+    art_lost: u64,
     steps_lost: u64,
     lost_since: (u64, Vec<NodeId>),
     nested: u64,
     nested_dropped: u64,
     placed: u64,
     dropped: u64,
+    in_instances: (usize, usize),
 }
 
 impl Spent {
@@ -197,12 +207,14 @@ impl Spent {
             repeaters: REPEATER_LEFT.get(),
             hidden_repeaters: HIDDEN_REPEATERS.get(),
             effects_lost: GROUP_EFFECTS_LOST.get(),
+            art_lost: ART_LOST.get(),
             steps_lost: blend_steps_left_out(),
             lost_since: (blend_steps_left_out(), vec![]),
             nested: NESTED_NODES.get(),
             nested_dropped: NESTED_DROPPED.get(),
             placed: PLACED_NODES.get(),
             dropped: DROPPED_NODES.get(),
+            in_instances: super::made::in_instances(),
         }
     }
 
@@ -217,6 +229,7 @@ impl Spent {
         REPEATER_LEFT.set(self.repeaters);
         HIDDEN_REPEATERS.set(self.hidden_repeaters);
         GROUP_EFFECTS_LOST.set(self.effects_lost);
+        ART_LOST.set(self.art_lost);
         BLEND_STEPS_LOST.with_borrow_mut(|lost| {
             lost.forget_since(self.lost_since.0);
             self.lost_since.1.iter().for_each(|id| lost.add(*id));
@@ -227,53 +240,118 @@ impl Spent {
         NESTED_DROPPED.set(self.nested_dropped);
         PLACED_NODES.set(self.placed);
         DROPPED_NODES.set(self.dropped);
+        super::made::set_in_instances(self.in_instances);
     }
 }
 
-/// The anchors that `n`, art of `doc`, holds once a writer has evaluated the live objects left in it,
-/// such as those in its opacity masks: type in an envelope and a placed document hold none before. A
-/// gradient mesh stays one. Each fill and stroke that a group such as a blend's step has of its own
-/// ([`has_plain_group_paint`]) counts as many again as the shapes it paints hold: a writer makes art in
-/// the shape of the group's members of it ([`crate::group::member_shapes`]). Opacity masks, the paint
-/// that groups among the members have of their own and what a clip group shows inside its clipping path
-/// are not part of those shapes. The copies that those live objects make are left out, as the writer
-/// counts them when it evaluates the objects, and so is the art in place of the symbol instances with
-/// the ids `instances`. Art that holds more than `most` isn't counted further.
+/// `n` with an empty group for each of its members, at any depth of layers, groups and compound paths, that
+/// takes the place of a symbol instance with an id in `instances`: the others keep their places, such as
+/// that of a clipping path. `None` when it has no such member.
+fn without_replaced(n: &Node, instances: &HashSet<NodeId>) -> Option<Node> {
+    if instances.is_empty() || !matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. } | NodeKind::Compound { .. }) {
+        return None;
+    }
+    let mut out: Option<Node> = None;
+    for (i, c) in n.children().into_iter().flatten().enumerate() {
+        let left = if replaces_instance(c, instances) { Some(Node::group(c.id, vec![])) } else { without_replaced(c, instances) };
+        let Some(left) = left else { continue };
+        if let Some(place) = out.get_or_insert_with(|| n.clone()).children_mut().and_then(|children| children.get_mut(i)) {
+            *place = Arc::new(left);
+        }
+    }
+    out
+}
+
+/// The anchors that `n`, art of `doc`, holds after a writer evaluates the live objects left in it,
+/// such as those in its opacity masks: a placed document holds none before. The text of its type and the
+/// lines of its gradients count as anchors ([`own_anchors`]). A gradient mesh stays one. Each fill and
+/// stroke that a group such as a blend's step has of its own ([`has_plain_group_paint`]) counts as many
+/// again as the shapes it paints hold, and the lines of its gradient once for each shape: a writer makes
+/// art in the shape of the group's members ([`crate::group::member_shapes`]). The shape of type is its
+/// glyph outlines, and its text counts once. Opacity masks, the paint that groups among the members
+/// have of their own and what a clip group shows inside its clipping path are not part of those
+/// shapes. The copies that those live objects make are left out, as the writer counts them when it
+/// evaluates the objects, and so is the art in place of the symbol instances with the ids `instances`.
+/// Art that holds more than `most` isn't counted further.
 pub fn written_anchors(doc: &Document, n: &Node, instances: &HashSet<NodeId>, most: usize) -> usize {
-    /// Adds the anchors of `n` to `total`. The anchors of the shape that a group around `n` paints of
-    /// it are given back.
-    fn add(doc: &Document, n: &Node, instances: &HashSet<NodeId>, most: usize, total: &mut usize) -> usize {
+    /// Adds the anchors of `n` to `total`. The anchors of the shapes that a group around `n` paints of
+    /// it, and how many shapes those are, are given back. `painted` is true if an enclosing group
+    /// has a fill or stroke of its own.
+    fn add(doc: &Document, n: &Node, instances: &HashSet<NodeId>, most: usize, total: &mut usize, painted: bool) -> (usize, usize) {
         if *total > most {
-            return 0;
+            return (0, 0);
         }
         if let Some(m) = n.extras().mask.as_deref() {
-            add(doc, &m.art, instances, most, total);
+            add(doc, &m.art, instances, most, total, false);
         }
         if replaces_instance(n, instances) {
-            return 0;
+            return (0, 0);
         }
         let live = is_drawn_live(n) && !matches!(n.kind, NodeKind::Mesh(_));
         let evaluated = live.then(|| without_copies(|| crate::live::expand_live_deep(Some(doc), n)));
         let art = evaluated.as_ref().unwrap_or(n);
         let own = own_anchors(art);
         *total = total.saturating_add(own);
-        let (mut shape, clips) = (own, art.clips());
+        // A shape painted anew holds none of the lines of the gradients of what it is the shape of.
+        let mut shape = match &art.kind {
+            NodeKind::Text(t) if painted && art.visible && *total <= most => {
+                PathData::from_bezpath(&crate::reshape::glyph_outlines(t)).anchor_count()
+            }
+            NodeKind::Text(_) => 0,
+            _ => own.saturating_sub(paint_lines(art)),
+        };
+        let clip_at = art.clipping_path_index();
+        // A path, a compound path with its members, a compound shape and type with outlines are one shape each.
+        let whole = matches!(art.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Text(_)) || art.is_compound_shape();
+        let mut shapes = usize::from(whole && (!matches!(art.kind, NodeKind::Text(_)) || shape > 0));
+        let group_paint = has_plain_group_paint(art);
+        let separated = art.clip_paint_bounds();
         for (i, c) in art.children().into_iter().flatten().enumerate() {
-            let member = add(doc, c, instances, most, total);
-            // A clip group's shape is that of its clipping path, its first member.
-            if !clips || i == 0 {
+            // A clip group's shape is that of its clipping path. Paint separated from a clipping path is
+            // no part of the group's shape.
+            let shown = clip_at.map_or_else(|| separated.is_none_or(|bounds| !bounds.excludes_node(c)), |at| at == i);
+            let before = *total;
+            let (member, members) = add(doc, c, instances, most, total, (painted || group_paint) && shown);
+            // The art in place of an instance counted its mask alone.
+            if !replaces_instance(c, instances) {
+                *total = before.max(total.saturating_sub(unpainted_lines(art, c)));
+            }
+            if shown {
                 shape = shape.saturating_add(member);
+                if !whole {
+                    // The members of a clipping path clip as one region.
+                    shapes = shapes.saturating_add(if clip_at.is_some() { members.min(1) } else { members });
+                }
             }
         }
-        if has_plain_group_paint(art) {
-            let rows = art.appearance.items.iter().filter(|i| paints(i)).count();
-            *total = total.saturating_add(rows.saturating_mul(shape));
+        if *total <= most && group_paint {
+            // Each shape is painted by a path with a gradient of its own, one that repeats with the runs
+            // that cross the shape.
+            let mut geometry = None;
+            for row in art.appearance.items.iter().filter(|i| draws(i)) {
+                let lines = if matches!(row.paint(), Paint::Gradient(g) if g.gradient.kind == GradientKind::Linear && g.gradient.is_spread()) {
+                    let (bounds, members) = geometry.get_or_insert_with(|| {
+                        let counted = without_replaced(art, instances);
+                        without_copies(|| (clip_bounds(Some(doc), art), member_shapes(Some(doc), counted.as_ref().unwrap_or(art))))
+                    });
+                    members.iter().filter(|(path, _)| path.anchor_count() > 0).fold(0usize, |sum, (path, _)| {
+                        let place = path_gradient_boxes(row, &path.to_bezpath(), *bounds);
+                        sum.saturating_add(gradient_lines(row.paint(), Some(place)))
+                    })
+                } else {
+                    gradient_lines(row.paint(), None).saturating_mul(shapes)
+                };
+                *total = total.saturating_add(shape).saturating_add(lines);
+                if *total > most {
+                    break;
+                }
+            }
         }
         let unpainted = !n.visible || n.is_guide() || n.extras().drawn_instance || is_drawn_image(n);
-        if unpainted { 0 } else { shape }
+        if unpainted { (0, 0) } else { (shape, shapes) }
     }
     let mut total = 0;
-    add(doc, n, instances, most, &mut total);
+    add(doc, n, instances, most, &mut total, false);
     total
 }
 
@@ -283,7 +361,7 @@ pub(super) fn counts_alone(art: &Node) -> bool {
     !INSIDE.get() && COUNTING.with(|c| c.borrow().is_some()) && copies_art(art)
 }
 
-/// The images that a bake has added to a document ([`noting_images`]).
+/// The images that a bake has added to a document ([`ImageAdditions`]).
 struct AddedImages {
     /// Where the document is, to tell it from others that are baked meanwhile. Only compared.
     doc: *const Document,
@@ -291,30 +369,62 @@ struct AddedImages {
 }
 
 thread_local! {
-    static ADDED_IMAGES: RefCell<Option<AddedImages>> = const { RefCell::new(None) };
+    /// Those of the bakes that run now, the innermost last.
+    static ADDED_IMAGES: RefCell<Vec<AddedImages>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Notes the recolored images that a bake adds to a document ([`adjusted`]) until it is dropped. The
+/// images are then noted for the bake of that document around it.
+pub(super) struct ImageAdditions;
+
+impl ImageAdditions {
+    pub(super) fn start(d: &Document) -> Self {
+        let added = AddedImages { doc: std::ptr::from_ref(d), keys: HashSet::new() };
+        ADDED_IMAGES.with_borrow_mut(|bakes| bakes.push(added));
+        Self
+    }
+
+    /// The keys of the images noted so far, which the bake around does not get.
+    fn take(self) -> HashSet<String> {
+        ADDED_IMAGES.with_borrow_mut(|bakes| bakes.last_mut().map(|added| std::mem::take(&mut added.keys)).unwrap_or_default())
+    }
+
+    /// Takes the images noted so far out of `d`.
+    pub(super) fn discard(self, d: &mut Document) {
+        for key in self.take() {
+            if let Some(blob) = d.images.remove(&key) {
+                forget_shared_copies(&blob.bytes);
+            }
+        }
+    }
+}
+
+impl Drop for ImageAdditions {
+    fn drop(&mut self) {
+        ADDED_IMAGES.with_borrow_mut(|bakes| {
+            if let Some(added) = bakes.pop()
+                && let Some(around) = bakes.iter_mut().rfind(|around| std::ptr::eq(around.doc, added.doc))
+            {
+                around.keys.extend(added.keys);
+            }
+        });
+    }
 }
 
 /// `bake` run on `d`, and the keys of the recolored images it added to it ([`adjusted`]).
 fn noting_images<T>(d: &mut Document, bake: impl FnOnce(&mut Document) -> T) -> (T, HashSet<String>) {
-    struct Outer(Option<AddedImages>);
-    impl Drop for Outer {
-        fn drop(&mut self) {
-            ADDED_IMAGES.set(self.0.take());
-        }
-    }
-    let added = AddedImages { doc: std::ptr::from_ref::<Document>(d), keys: HashSet::new() };
-    let _outer = Outer(ADDED_IMAGES.replace(Some(added)));
+    let images = ImageAdditions::start(d);
     let out = bake(d);
-    (out, ADDED_IMAGES.take().map(|added| added.keys).unwrap_or_default())
+    (out, images.take())
 }
 
 /// `n` recolored by its adjustments in `d` ([`crate::adjust_in_document`]). The images that this adds
-/// are noted for the bake of `d` around it ([`noting_images`]).
-pub(super) fn adjusted(d: &mut Document, n: &Node) -> Option<Node> {
+/// are noted for the bake of `d` around it ([`ImageAdditions`]).
+pub(super) fn adjusted(d: &mut Document, n: &Node, symbol_art: Option<Node>) -> Option<Node> {
     let doc = std::ptr::from_ref::<Document>(d);
-    adjust_noting_images(d, n, None, &mut |key| {
-        ADDED_IMAGES.with_borrow_mut(|added| {
-            if let Some(added) = added.as_mut().filter(|added| std::ptr::eq(added.doc, doc)) {
+    adjust_noting_images(d, n, symbol_art, &mut |key| {
+        ADDED_IMAGES.with_borrow_mut(|bakes| {
+            if let Some(added) = bakes.iter_mut().rfind(|added| std::ptr::eq(added.doc, doc)) {
                 added.keys.insert(key.to_owned());
             }
         });

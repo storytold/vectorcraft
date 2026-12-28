@@ -81,18 +81,36 @@ pub(super) struct Metrics {
     pub(super) xh: f64,
     /// Height of the top of the ideographic em box above the baseline.
     pub(super) top: f64,
+    /// How far inline graphics go above and below the baseline (0 without one).
+    pub(super) art: (f64, f64),
 }
 
 impl Metrics {
     pub(super) fn of(g: &SGlyph) -> Self {
         // A warichu glyph's em is the em of the line its block sits in.
         let em = super::vertical::glyph_em(g);
-        Self { asc: g.ascent, desc: g.descent, lead: g.leading, cap: g.cap, xh: g.xh, top: (g.face.ideographic_centre() + 0.5) * em }
+        let art = g.inline.map_or((0.0, 0.0), |i| i.reach);
+        Self { asc: g.ascent, desc: g.descent, lead: g.leading, cap: g.cap, xh: g.xh, top: (g.face.ideographic_centre() + 0.5) * em, art }
     }
+    /// [`Self::of`], an inline graphic where Character Alignment moves it on a line whose largest em
+    /// is `line_em`.
+    pub(super) fn beside(g: &SGlyph, line_em: f64) -> Self {
+        let m = Self::of(g);
+        let up = g.inline.map_or(0.0, |graphic| super::vertical::em_shift(g, graphic.align, line_em));
+        Self { art: (m.art.0 + up, m.art.1 - up), ..m }
+    }
+    /// The metrics of a line of glyphs `g`, its inline graphics where Character Alignment moves them
+    /// on that line.
     pub(super) fn max(g: &[SGlyph]) -> Option<Self> {
-        let mut it = g.iter();
-        let first = Self::of(it.next()?);
-        Some(it.fold(first, |m, g| m.union(Self::of(g))))
+        Self::max_beside(g, largest_em(g))
+    }
+    /// [`Self::max`] of the part `g` of a line whose largest em is `line_em`.
+    pub(super) fn max_beside(g: &[SGlyph], line_em: f64) -> Option<Self> {
+        g.iter().map(|g| Self::beside(g, line_em)).reduce(Self::union)
+    }
+    /// Whether the line has an inline graphic whose reach counts.
+    pub(super) fn has_art(self) -> bool {
+        self.art != (0.0, 0.0)
     }
     /// The larger of each of the metrics of `self` and `o`: those of a line holding both.
     pub(super) fn union(self, o: Self) -> Self {
@@ -103,7 +121,13 @@ impl Metrics {
             cap: self.cap.max(o.cap),
             xh: self.xh.max(o.xh),
             top: self.top.max(o.top),
+            art: (self.art.0.max(o.art.0), self.art.1.max(o.art.1)),
         }
+    }
+    /// How far above and below its baseline a line measured by its cap height takes room: from
+    /// [`CAP_LINE_HEIGHT`] of the cap height down to the baseline, and all of its inline graphics.
+    fn cap_reach(self) -> (f64, f64) {
+        ((CAP_LINE_HEIGHT * self.cap).max(self.art.0), self.art.1.max(0.0))
     }
     /// Distance from the frame top to the first baseline.
     pub(super) fn first_baseline(&self, fb: FirstBaseline, min: f64) -> f64 {
@@ -117,6 +141,11 @@ impl Metrics {
         };
         v.max(min)
     }
+}
+
+/// The largest em of the glyphs `g` (0 without any).
+pub(super) fn largest_em(g: &[SGlyph]) -> f64 {
+    g.iter().map(super::vertical::glyph_em).fold(0.0, f64::max)
 }
 
 /// What a line band was placed below: the baseline of the line above it and the em box top that
@@ -152,7 +181,13 @@ pub(super) struct Pen<'r> {
     /// What is left of the every-line composer's search over the frame's paragraphs (shared by
     /// this pen's copies): see [`super::shaped::Budget`].
     pub(super) search: std::rc::Rc<super::shaped::Budget>,
+    /// Lines in a shaped cell are measured by their cap height ([`Pen::measure_caps`]).
+    pub(super) cap_lines: bool,
 }
+
+/// How much of its cap height a line measured by it ([`Pen::cap_lines`]) takes above its baseline: it
+/// has the room the frame has from there down to the baseline.
+const CAP_LINE_HEIGHT: f64 = 0.9;
 
 /// The largest number of steps layout takes to move a line down a frame cell to find room for it:
 /// in a cell taller than this many leads, a step is the cell's height divided by this.
@@ -167,6 +202,17 @@ const FIRST_LINE_SEARCH: usize = 20;
 pub(super) const MAX_TOTAL_STEPS: usize = 10_000_000;
 
 impl Pen<'_> {
+    /// Whether the lines from here, in a shaped cell without wrap objects, are as wide as the frame is
+    /// from [`CAP_LINE_HEIGHT`] of their cap height down to their baseline (`caps`) or across their
+    /// full ascent and descent.
+    pub(super) fn measure_caps(&mut self, caps: bool) {
+        if self.cap_lines != caps {
+            self.cap_lines = caps;
+            // The widths it was found by have changed.
+            self.no_room_for = f64::INFINITY;
+        }
+    }
+
     /// Baseline and horizontal span for a line with estimated metrics `est` and indents that starts
     /// with a word `word` wide; `None` = the frame is full (overflow).
     /// In a frame that isn't a rectangle, lines too short for the word are left empty and it moves
@@ -223,6 +269,25 @@ impl Pen<'_> {
             // The baseline moves down the cell a lead at a time, or a `MAX_STEPS`th of the cell's
             // height when that is more, in at most `MAX_STEPS` steps.
             let step = est.lead.max(1.0).max(r.cell.height() / MAX_STEPS as f64);
+            // A rectangle's lines are all as wide unless wrap objects narrow them.
+            let no_wrap = r.wraps.is_empty();
+            let constant = (r.rect || r.polys.is_empty()) && no_wrap;
+            let min = if constant { 0.0 } else { min };
+            let fits = |&(a, b): &(f64, f64)| {
+                let room = b - a - ind_l - ind_r;
+                room > est.asc.max(1.0) && room + EPS >= min
+            };
+            let caps = self.cap_lines && !constant && no_wrap;
+            let (up, down) = if caps { est.cap_reach() } else { (est.asc, est.desc) };
+            let check_art = caps && est.has_art();
+            let desc = if check_art { est.desc.max(est.art.1) } else { est.desc };
+            let span = |b: f64| {
+                // The span clamps the band to the frame, so check the graphic's top first.
+                if check_art && b - est.art.0 < r.top() - 0.01 {
+                    return None;
+                }
+                r.span(b - up, b + down)
+            };
             for _ in 0..=MAX_STEPS {
                 let left = self.steps_left.get();
                 if left == 0 {
@@ -231,19 +296,11 @@ impl Pen<'_> {
                 }
                 self.steps_left.set(left - 1);
                 // A baseline a step no longer moves (past a gutter of 1e300, say) won't reach a line.
-                if baseline + est.desc > r.bottom() + 0.01 || baseline + step <= baseline || baseline.is_nan() {
+                if baseline + desc > r.bottom() + 0.01 || baseline + step <= baseline || baseline.is_nan() {
                     break;
                 }
-                // A rectangle's lines are all as wide: none below has more room for the word
-                // (until wrap shapes can narrow the first baseline: they stay bounded).
-                let constant = (r.rect || r.polys.is_empty()) && r.wraps.is_empty();
-                let min = if constant { 0.0 } else { min };
-                let fits = |&(a, b): &(f64, f64)| {
-                    let room = b - a - ind_l - ind_r;
-                    room > est.asc.max(1.0) && room + EPS >= min
-                };
-                if r.wraps.is_empty() {
-                    match r.span(baseline - est.asc, baseline + est.desc) {
+                if no_wrap {
+                    match span(baseline) {
                         Some(s) if fits(&s) => return Some((baseline, s.0, s.1, false)),
                         // Too narrow here is too narrow all the way down the cell: next cell.
                         Some(_) if constant => break,
@@ -253,14 +310,14 @@ impl Pen<'_> {
                             // stays as wide: a frame whose top edge slopes a little doesn't drop it
                             // a whole step, and one that narrows upwards keeps it where it was.
                             if self.above.prev.is_none()
-                                && next + est.desc <= r.bottom() + 0.01
-                                && let Some(s) = r.span(next - est.asc, next + est.desc).filter(fits)
+                                && next + desc <= r.bottom() + 0.01
+                                && let Some(s) = span(next).filter(fits)
                             {
                                 let wide = |m: &(f64, f64)| fits(m) && m.1 - m.0 + EPS >= s.1 - s.0;
                                 let (mut above, mut below, mut at) = (baseline, next, s);
                                 for _ in 0..FIRST_LINE_SEARCH {
                                     let mid = 0.5 * (above + below);
-                                    match r.span(mid - est.asc, mid + est.desc).filter(wide) {
+                                    match span(mid).filter(wide) {
                                         Some(s) => (below, at) = (mid, s),
                                         None => above = mid,
                                     }
@@ -1224,19 +1281,21 @@ fn soft_kinsoku_lets_small_kana_and_the_prolonged_sound_mark_start_a_line() {
 }
 
 /// Glyph indices inside `g[ws..we]` (a word) where a hyphenated break may go under `opts`, in the
-/// language of the word's first letter; never next to a Hangul letter, which takes no hyphen, and
-/// nowhere in a Korean word that Korean Line Break Anywhere off keeps whole.
+/// language of the word's first letter; never next to a Hangul letter, which takes no hyphen, nor
+/// where no face has a hyphen to draw, and nowhere in a Korean word that Korean Line Break Anywhere
+/// off keeps whole.
 fn hyphen_breaks(text: &str, g: &[SGlyph], ws: usize, we: usize, opts: &HyphenationOptions) -> Vec<usize> {
     if g.get(ws..we).is_some_and(|word| word.iter().any(|h| h.keeps_word)) {
         return Vec::new();
     }
     let mut points = word_hyphen_breaks(text, g, ws, we, opts);
     let hangul = |i: usize| g.get(i).is_some_and(|h| h.inline.is_none() && crate::shape::is_hangul(h.ch));
-    points.retain(|&k| !hangul(k.wrapping_sub(1)) && !hangul(k));
+    let drawn = |i: usize| g.get(i).is_some_and(|h| crate::shape::hyphen_source(h).is_some());
+    points.retain(|&k| !hangul(k.wrapping_sub(1)) && !hangul(k) && drawn(k.wrapping_sub(1)));
     points
 }
 
-/// [`hyphen_breaks`] before the points next to Hangul are left out.
+/// [`hyphen_breaks`] before the points next to Hangul or without a hyphen to draw are left out.
 fn word_hyphen_breaks(text: &str, g: &[SGlyph], ws: usize, we: usize, opts: &HyphenationOptions) -> Vec<usize> {
     // Strip leading/trailing punctuation (quotes, commas).
     let (mut a, mut b) = (ws, we);
@@ -1263,6 +1322,12 @@ fn word_hyphen_breaks(text: &str, g: &[SGlyph], ws: usize, we: usize, opts: &Hyp
     points_for(word, opts, g[a].hyphen_language).into_iter().filter_map(|ci| starts.get(offs.get(ci)?).copied()).collect()
 }
 
+/// Whether the hyphen has an advance or visible content in the style it is drawn in
+/// ([`SGlyph::hyphen_stroked`]).
+fn hyphen_drawn(h: &SGlyph) -> bool {
+    h.adv != 0.0 || crate::shape::glyph_draws(FontDb::global(), &h.face, h.gid, h.hyphen_stroked)
+}
+
 /// Break candidates for the every-line composer: hyphenation points under `hyphenate` (the
 /// paragraph's Hyphenation options) when it is given. No break comes before a space: a line that
 /// may end after a dash, a Thai word or a space ends after the spaces that follow it, as in
@@ -1287,12 +1352,14 @@ pub(super) fn candidates<'k>(
                 for k in
                     hyphen_breaks(text, g, ws, j, opts).into_iter().filter(|&k| k > 0 && kinsoku_allows(g, k - 1, kinsoku) && !splits_no_break(g, k))
                 {
-                    v.push(Breakpoint { end: k, hyphen: hyphen_glyph(&g[k - 1]).adv });
+                    let h = hyphen_glyph(&g[k - 1]);
+                    v.push(Breakpoint { end: k, hyphen: h.adv, drawn: hyphen_drawn(&h) });
                 }
             }
-            let hy = if gl.is_soft_hyphen() { hyphen_glyph(gl).adv } else { 0.0 };
+            let h = gl.is_soft_hyphen().then(|| hyphen_glyph(gl));
+            let hy = h.as_ref().map_or(0.0, |h| h.adv);
             if j + 1 < g.len() && g[j + 1].byte != gl.byte && !g[j + 1].is_space() && kinsoku_allows(g, j, kinsoku) && !splits_no_break(g, j + 1) {
-                v.push(Breakpoint { end: j + 1, hyphen: hy });
+                v.push(Breakpoint { end: j + 1, hyphen: hy, drawn: h.as_ref().is_some_and(hyphen_drawn) });
             }
             ws = j + 1;
         }
@@ -1303,7 +1370,8 @@ pub(super) fn candidates<'k>(
         for k in
             hyphen_breaks(text, g, ws, g.len(), opts).into_iter().filter(|&k| k > 0 && kinsoku_allows(g, k - 1, kinsoku) && !splits_no_break(g, k))
         {
-            v.push(Breakpoint { end: k, hyphen: hyphen_glyph(&g[k - 1]).adv });
+            let h = hyphen_glyph(&g[k - 1]);
+            v.push(Breakpoint { end: k, hyphen: h.adv, drawn: hyphen_drawn(&h) });
         }
     }
     v.sort_by_key(|b| b.end);
@@ -1316,7 +1384,7 @@ pub(super) fn candidates<'k>(
 fn a_pen_out_of_baseline_steps_finds_no_room() {
     let frame = kurbo::Shape::to_path(&kurbo::Rect::new(0.0, 0.0, 400.0, 400.0), 0.1);
     let regions = Region::cells(&frame, &super::LayoutOptions::default(), &[]);
-    let est = Metrics { asc: 10.0, desc: 3.0, lead: 14.0, cap: 7.0, xh: 5.0, top: 10.0 };
+    let est = Metrics { asc: 10.0, desc: 3.0, lead: 14.0, cap: 7.0, xh: 5.0, top: 10.0, art: (0.0, 0.0) };
     let pen = |steps| Pen {
         regions: Some(&regions),
         ri: 0,
@@ -1331,6 +1399,7 @@ fn a_pen_out_of_baseline_steps_finds_no_room() {
         no_room_for: f64::INFINITY,
         steps_left: std::rc::Rc::new(std::cell::Cell::new(steps)),
         search: Default::default(),
+        cap_lines: false,
     };
     assert!(pen(MAX_TOTAL_STEPS).place(est, 0.0, 0.0, 0.0).is_some());
     assert!(pen(0).place(est, 0.0, 0.0, 0.0).is_none());

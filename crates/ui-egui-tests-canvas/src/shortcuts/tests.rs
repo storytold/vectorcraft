@@ -958,7 +958,8 @@ fn a_single_key_shortcut_opens_the_dialog_its_menu_item_opens() {
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
-/// Smooth on F opens its slider without smoothing the path; Enter keeps the result as one undo step.
+/// Smooth on F opens its slider at 0 without smoothing the path; running Auto-Smooth and pressing
+/// Enter keeps the result as one undo step.
 #[test]
 fn smooth_on_a_single_key_waits_for_its_slider() {
     let mut app = app_with_shortcut("object.path.smooth", "F");
@@ -972,9 +973,14 @@ fn smooth_on_a_single_key_waits_for_its_slider() {
     idle(&mut app, &ctx, 1);
     assert!(crate::dialogs::smooth_slider::showing(&app), "{}", app.ui.status);
     assert_eq!(undo_len(&app), before, "the path is not smoothed yet");
+    crate::dialogs::smooth_slider::auto(&mut app).unwrap();
+    idle(&mut app, &ctx, 1);
+    assert_eq!(undo_len(&app), before, "Auto-Smooth previews without committing an undo step");
+    let previewed = app.session.active().unwrap().doc.clone();
     key_frame(&mut app, &ctx, press(Key::Enter, Modifiers::NONE));
     idle(&mut app, &ctx, 1);
     assert!(!crate::dialogs::smooth_slider::showing(&app));
+    assert_eq!(app.session.active().unwrap().doc, previewed, "Enter keeps the previewed geometry");
     assert_eq!(undo_len(&app), before + 1, "the slider's result is one undo step");
 }
 
@@ -1365,6 +1371,31 @@ fn optional_grid_nudge_uses_the_moving_axis_and_transform_reference() {
     app.run("prefs.set", json!({"key": "allowSnapping", "value": false})).unwrap();
     key_frame(&mut app, &ctx, tap(Key::ArrowRight, Modifiers::NONE));
     assert_eq!(bounds(&app).x1, 41.0, "Allow Snapping also gates the keyboard preference");
+}
+
+#[test]
+fn optional_grid_nudge_keeps_the_increment_for_mesh_points_and_whole_objects() {
+    use vectorcraft_tools::{PointerEvent, PointerKind};
+
+    let mut app = grid_nudge_app(50.0, 5);
+    let mut square = |x| {
+        let params = json!({"x": x, "y": 10, "width": 50, "height": 50});
+        app.session.execute("shape.rectangle", &params).unwrap()["id"].as_u64().unwrap()
+    };
+    let (mesh, path) = (square(13), square(103));
+    app.session.execute("object.mesh.create", &json!({"ids": [mesh], "rows": 1, "cols": 1})).unwrap();
+    app.session.execute("select.none", &json!({})).unwrap();
+    app.select_tool("directSelection");
+    let view = app.view_info();
+    for (kind, x, y) in [(PointerKind::Down, 50.0, -5.0), (PointerKind::Drag, 160.0, 70.0), (PointerKind::Up, 160.0, 70.0)] {
+        app.session.pointer(&PointerEvent::new(kind, x, y), view).unwrap();
+    }
+    let ctx = ready(&mut app);
+    key_frame(&mut app, &ctx, tap(Key::ArrowRight, Modifiers::NONE));
+    let st = app.session.active().unwrap();
+    let vectorcraft_doc::NodeKind::Mesh(grid) = &st.doc.node(NodeId(mesh)).unwrap().kind else { panic!("mesh expected") };
+    assert_eq!(grid.points.iter().map(|p| p.p.x).collect::<Vec<_>>(), [13.0, 64.0, 13.0, 64.0]);
+    assert_eq!(st.doc.node(NodeId(path)).unwrap().geometric_bounds().unwrap().x0, 104.0);
 }
 
 #[test]
@@ -1787,8 +1818,9 @@ fn quick_pen_arrows_choose_an_arc_side_with_nudge_and_shortcut_fallbacks() {
     bind(&mut app, "view.rulers", "Up");
     key_frame(&mut app, &ctx, vec![]);
     let rows = app.run("shortcuts.list", json!({"query": "view.rulers"})).unwrap();
-    assert_eq!(rows[0]["id"], "view.rulers");
-    assert_eq!(rows[0]["overridden"], true);
+    // Another row shows the rulers while its key is held.
+    let row = rows.as_array().unwrap().iter().find(|row| row["id"] == "view.rulers").expect("the command's own row");
+    assert_eq!(row["overridden"], true);
     let rulers = app.ui.view.rulers;
     key_frame(&mut app, &ctx, tap(Key::ArrowUp, Modifiers::NONE));
     assert_ne!(app.ui.view.rulers, rulers, "the reassigned key toggled rulers");
@@ -1899,6 +1931,51 @@ fn quick_pen_modified_arrows_preserve_held_arcs_and_nudge_after_release() {
     key_frame(&mut app, &ctx, tap(Key::ArrowDown, Modifiers::SHIFT));
     let after = app.session.active().unwrap().doc.bounds_of(&ids, false);
     assert_ne!(after, before, "after release, Shift+Arrow nudges the artwork");
+}
+
+/// An arrow key moves a picked spine point of a blend. With Backtick held (pattern paint only) and in Presentation Mode
+/// the point stays, and Alt nudges a copy of the blend.
+#[test]
+fn arrows_nudge_a_picked_spine_point_only_when_they_nudge_art() {
+    use vectorcraft_tools::{PointerEvent, PointerKind};
+    let mut app = new_app();
+    let mut add = |x| app.run("shape.rectangle", json!({"x": x, "y": 40, "width": 20, "height": 20})).unwrap()["id"].clone();
+    let keys = [add(40), add(240)];
+    let blend = app.run("object.blend.make", json!({"ids": keys, "steps": 1})).unwrap()["id"].as_u64().unwrap();
+    app.run("object.blend.spine.addAnchor", json!({"id": blend, "x": 150, "y": 50})).unwrap();
+    app.run("select.set", json!({"ids": [blend]})).unwrap();
+    app.select_tool("directSelection");
+    let ctx = ready(&mut app);
+    focus_canvas(&mut app, &ctx);
+    let view = app.view_info();
+    for kind in [PointerKind::Down, PointerKind::Up] {
+        app.session.pointer(&PointerEvent::new(kind, 150.0, 50.0), view).unwrap();
+    }
+    // The picked middle point, and the two ends.
+    let point = |app: &VectorcraftApp| {
+        let doc = &app.session.active().unwrap().doc;
+        let vectorcraft_doc::NodeKind::Blend { spec, .. } = &doc.node(NodeId(blend)).unwrap().kind else { panic!("blend expected") };
+        let anchors = &spec.spine.as_ref().unwrap().subpaths[0].anchors;
+        (anchors[1].p, [anchors[0].p, anchors[2].p])
+    };
+    let start = point(&app);
+    key_frame(&mut app, &ctx, press(Key::Backtick, Modifiers::NONE));
+    key_frame(&mut app, &ctx, tap(Key::ArrowDown, Modifiers::NONE));
+    key_frame(&mut app, &ctx, tap(Key::Backtick, Modifiers::NONE));
+    assert_eq!(point(&app), start, "a pattern-only arrow moves no point");
+    app.ui.screen_mode = 3;
+    key_frame(&mut app, &ctx, tap(Key::ArrowDown, Modifiers::NONE));
+    assert_eq!(point(&app), start, "Presentation Mode moves no point");
+    app.ui.screen_mode = 0;
+    key_frame(&mut app, &ctx, vec![]);
+    focus_canvas(&mut app, &ctx);
+    key_frame(&mut app, &ctx, tap(Key::ArrowDown, Modifiers::NONE));
+    let nudged = point(&app);
+    assert!(nudged.0.y > start.0.y && (nudged.0.x - start.0.x).abs() < 1e-9, "{start:?} -> {nudged:?}");
+    assert_eq!(nudged.1, start.1, "the points that are not picked stay");
+    key_frame(&mut app, &ctx, tap(Key::ArrowDown, Modifiers::ALT));
+    assert_eq!(point(&app), nudged, "Alt leaves the original's point");
+    assert_ne!(app.session.active().unwrap().selection.objects.as_slice(), [NodeId(blend)], "Alt nudges a copy");
 }
 
 /// With the Live Paint Bucket a plain Right picks the next swatch; Alt+Right and Shift+Right do not.

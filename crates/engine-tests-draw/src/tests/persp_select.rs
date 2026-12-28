@@ -764,6 +764,7 @@ fn transform_again_keeps_the_choice_of_planes_unless_it_is_given_one() {
     s.execute("perspective.transform", &json!({"ids": [right.0, left.0], "matrix": half})).unwrap();
     let (r0, l0) = boxes(&s);
     s.execute("object.transformAgain", &json!({})).unwrap();
+    assert_eq!(s.journal.last().unwrap().1["onePlane"], json!(false), "kept for a selection that has compound paths");
     let (r1, l1) = boxes(&s);
     assert_same_box(r1, halved(r0), "right, repeated");
     assert_same_box(l1, halved(l0), "left, repeated");
@@ -983,6 +984,42 @@ fn transform_again_repeats_a_nudge_of_an_attached_compound_path_member() {
     assert_eq!(s.replay("perspective.transform", &saved).unwrap(), json!({"ids": [compound.0]}));
 }
 
+/// A nudge moves a path in perspective without the compound path it is in, which is not in perspective,
+/// and its journal entry keeps that. A nudge saved without the choice moves the whole compound path, and
+/// so does `wholeCompounds: true`.
+#[test]
+fn a_saved_nudge_without_the_choice_moves_the_whole_compound_path() {
+    let nudge = json!({"dx": 1, "dy": 0});
+    let play = |params: &serde_json::Value, replay: bool| {
+        let (mut s, member, left, _) = two_plane_session();
+        let sibling = s.execute("shape.rectangle", &json!({"x": 440, "y": 370, "width": 90, "height": 90})).unwrap();
+        let sibling = NodeId(sibling["id"].as_u64().unwrap());
+        s.execute("select.set", &json!({"ids": [member.0, sibling.0]})).unwrap();
+        let compound = NodeId(s.execute("object.compoundPath.make", &json!({})).unwrap()["id"].as_u64().unwrap());
+        s.execute("perspective.attach", &json!({"ids": [member.0], "plane": "right"})).unwrap();
+        s.execute("perspective.plane.set", &json!({"plane": "right"})).unwrap();
+        s.execute("select.set", &json!({"ids": [member.0, left.0]})).unwrap();
+        let sibling_box = |s: &Session| s.doc().unwrap().doc.node(sibling).unwrap().geometric_bounds();
+        let (before, other) = (sibling_box(&s), plane_box(&s, left, Plane::Left));
+        let r = if replay { s.replay("perspective.nudge", params) } else { s.execute("perspective.nudge", params) };
+        let mut ids: Vec<u64> = r.unwrap()["ids"].as_array().unwrap().iter().filter_map(|id| id.as_u64()).collect();
+        ids.sort_unstable();
+        assert_ne!(plane_box(&s, left, Plane::Left), other, "{params}: the other object moves");
+        let whole = sibling_box(&s) != before;
+        assert_eq!(attached(&s, compound).is_some(), whole, "{params}: only a compound path that moves is attached");
+        let mut want = [if whole { compound.0 } else { member.0 }, left.0];
+        want.sort_unstable();
+        assert_eq!(ids, want, "{params}");
+        (whole, s.journal.last().unwrap().1.clone())
+    };
+    let (whole, recorded) = play(&nudge, false);
+    assert!(!whole, "live: {recorded}");
+    assert_eq!(recorded["wholeCompounds"], json!(false));
+    assert!(!play(&recorded, true).0, "played");
+    assert!(play(&nudge, true).0, "saved before");
+    assert!(play(&json!({"dx": 1, "dy": 0, "wholeCompounds": true}), false).0, "asked for");
+}
+
 /// The arrow keys measure their step at the centre of the box that the tool draws, which is on the plane
 /// of the first selected object in perspective.
 #[test]
@@ -1112,6 +1149,320 @@ fn arrow_keys_nudge_in_perspective() {
     assert!(!s.tool_claims_key(ToolKey::Right, v));
     assert!(s.execute("perspective.nudge", &json!({"dx": 1, "dy": 0})).is_err());
     assert!(s.execute("perspective.nudge", &json!({"dx": 0, "dy": 0})).is_err());
+}
+
+/// [`persp_session`] with a second rectangle on the right plane that reaches past its horizon, below
+/// the first and clear of it: the session, the first rectangle and the second, which is not selected.
+fn session_with_a_crossing_path() -> (Session, NodeId, NodeId) {
+    let (mut s, id) = persp_session();
+    let g = grid(&s);
+    // The horizon of the right plane is the upright line through its vanishing point.
+    let r = s.execute("shape.rectangle", &json!({"x": 650, "y": 500, "width": g.vp_right + 6.0 - 650.0, "height": 40})).unwrap();
+    let crossing = NodeId(r["id"].as_u64().unwrap());
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    persp::set_attachment(doc.node_mut(crossing).unwrap(), Plane::Right, 0.0);
+    let hi = g.homography(Plane::Right).unwrap().inverse().unwrap();
+    let before = path_anchors(&s, crossing).into_iter().filter(|p| hi.apply(*p).is_some()).count();
+    assert_eq!(before, 2, "two corners before the horizon and two past it");
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.select_tool("perspectiveSelection", ViewInfo::default()).unwrap();
+    (s, id, crossing)
+}
+
+fn path_anchors(s: &Session, id: NodeId) -> Vec<Point> {
+    s.doc().unwrap().doc.node(id).unwrap().path_data().unwrap().anchors().map(|(_, _, a)| a.p).collect()
+}
+
+/// The perspective box of a selection leaves out a path that reaches past the horizon, and so does
+/// every edit of the selection: each one makes the document it makes with the other object selected alone.
+#[test]
+fn edits_in_perspective_act_on_what_the_box_holds() {
+    let v = ViewInfo::default();
+    // Drags between two points of the right plane.
+    let drag_on_plane = |s: &mut Session, from: Point, to: Point, mods: Mods| {
+        let h = grid(s).homography(Plane::Right).unwrap();
+        let (from, to) = (h.apply(from).unwrap(), h.apply(to).unwrap());
+        drag(s, &[from, to, to], mods);
+    };
+    let alt = Mods { alt: true, ..Default::default() };
+    type Edit<'a> = &'a dyn Fn(&mut Session, Rect);
+    let edits: [(&str, Edit); 7] = [
+        ("resize", &|s, b| drag_on_plane(s, Point::new(b.x1, b.y1), Point::new(b.x0 + 2.0 * b.width(), b.y0 + 2.0 * b.height()), Mods::default())),
+        ("snapped move", &|s, b| {
+            s.execute("perspective.grid.snap", &json!({"on": true})).unwrap();
+            drag_on_plane(s, b.center(), b.center() + Vec2::new(25.3, 11.7), Mods::default());
+        }),
+        ("copy", &|s, b| drag_on_plane(s, b.center(), b.center() + Vec2::new(80.0, 0.0), alt)),
+        ("nudge", &|s, _| {
+            s.tool_key(ToolKey::Right, Mods::default(), v).unwrap();
+        }),
+        ("nudged copy", &|s, _| {
+            s.tool_key(ToolKey::Right, alt, v).unwrap();
+        }),
+        ("transform command", &|s, _| {
+            s.execute("perspective.transform", &json!({"matrix": [1.2, 0, 0, 1.2, 5, 0]})).unwrap();
+        }),
+        ("move command and Transform Again", &|s, _| {
+            s.execute("perspective.move", &json!({"from": [480, 410], "to": [490, 412]})).unwrap();
+            s.execute("object.transformAgain", &json!({})).unwrap();
+        }),
+    ];
+    for (what, edit) in edits {
+        let run = |mixed: bool| {
+            let (mut s, id, crossing) = session_with_a_crossing_path();
+            if mixed {
+                s.execute("select.set", &json!({"ids": [crossing.0, id.0]})).unwrap();
+            }
+            let (doc, n) = (s.doc().unwrap().doc.clone(), undo_len(&s));
+            let b = bounds_of(&plane_pts(&s, id, Plane::Right, 0.0));
+            edit(&mut s, b);
+            assert!(s.doc().unwrap().doc != doc, "{what}: an edit");
+            (s.doc().unwrap().doc.clone(), undo_len(&s) - n)
+        };
+        assert!(run(true) == run(false), "{what}: the path past the horizon stays out of the edit");
+    }
+}
+
+/// A move of a path past the horizon and a flat object, which the move attaches, leaves the path where
+/// it is, and so does Transform Again, when the flat object is in perspective.
+#[test]
+fn a_flat_object_moves_without_the_path_past_the_horizon() {
+    let (mut s, id, crossing) = session_with_a_crossing_path();
+    s.execute("perspective.release", &json!({"ids": [id.0]})).unwrap();
+    s.execute("select.set", &json!({"ids": [crossing.0, id.0]})).unwrap();
+    let path = path_anchors(&s, crossing);
+    let mut flat = path_anchors(&s, id);
+    for (command, params) in
+        [("perspective.move", json!({"from": [480, 410], "to": [490, 412], "plane": "right"})), ("object.transformAgain", json!({}))]
+    {
+        s.execute(command, &params).unwrap();
+        assert_eq!(attached(&s, id), Some((Plane::Right, 0.0)), "{command}");
+        assert_eq!(path_anchors(&s, crossing), path, "{command}: the path stays");
+        let moved = path_anchors(&s, id);
+        assert_ne!(moved, flat, "{command}: the other object moves");
+        flat = moved;
+    }
+}
+
+/// An edit of the selection that leaves out the path past the horizon says so: the commands in their
+/// replies, the drags, the handles and the arrow keys in one status message. An edit that takes every object
+/// says nothing.
+#[test]
+fn an_edit_that_leaves_out_the_path_past_the_horizon_says_so() {
+    let v = ViewInfo::default();
+    let mixed = || {
+        let (mut s, id, crossing) = session_with_a_crossing_path();
+        s.execute("select.set", &json!({"ids": [crossing.0, id.0]})).unwrap();
+        (s, id, crossing)
+    };
+    let message = persp::left_out_message(1).unwrap();
+    let (mut s, id, crossing) = mixed();
+    for (command, params) in [
+        ("perspective.move", json!({"from": [480, 410], "to": [490, 412]})),
+        ("object.transformAgain", json!({})),
+        ("perspective.transform", json!({"matrix": [1.1, 0, 0, 1.1, 0, 0]})),
+        ("object.transformAgain", json!({})),
+        ("perspective.transform", json!({"matrix": [1, 0, 0, 1, 5, 0]})),
+        ("perspective.nudge", json!({"dx": 1, "dy": 0})),
+    ] {
+        let r = s.execute(command, &params).unwrap();
+        assert_eq!(r["ids"], json!([id.0]), "{command} {params}");
+        assert_eq!(r["skipped"], json!([{"id": crossing.0, "reason": "past the horizon"}]), "{command} {params}");
+        assert_eq!(r["warning"], message, "{command} {params}");
+    }
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    let all = s.execute("perspective.nudge", &json!({"dx": 1, "dy": 0})).unwrap();
+    assert_eq!((all.get("skipped"), all.get("warning")), (None, None), "nothing left out");
+
+    let told = |s: &mut Session, from: Point, to: Point| {
+        let mut out = vec![];
+        for (kind, p) in [(PointerKind::Down, from), (PointerKind::Drag, to), (PointerKind::Drag, to), (PointerKind::Up, to)] {
+            out.extend(s.pointer(&PointerEvent::new(kind, p.x, p.y), v).unwrap());
+        }
+        out
+    };
+    let says = vec![UiRequest::Status(message)];
+    for handle in [false, true] {
+        for leaves_out in [true, false] {
+            let (mut s, id, _) = mixed();
+            if !leaves_out {
+                s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+            }
+            let b = bounds_of(&plane_pts(&s, id, Plane::Right, 0.0));
+            let h = grid(&s).homography(Plane::Right).unwrap();
+            let from = if handle { Point::new(b.x1, b.y1) } else { b.center() };
+            let (from, to) = (h.apply(from).unwrap(), h.apply(from + Vec2::new(20.0, 10.0)).unwrap());
+            let expected = if leaves_out { says.clone() } else { vec![] };
+            assert_eq!(told(&mut s, from, to), expected, "handle: {handle}");
+        }
+    }
+    let (mut s, ..) = mixed();
+    assert_eq!(s.tool_key(ToolKey::Right, Mods::default(), v).unwrap(), says, "an arrow key");
+}
+
+/// The journal keeps that an edit leaves out paths past the horizon, also when none is selected, and a replay on
+/// a selection with one leaves it out too. A step saved without the choice edits the path, and so does
+/// `skipPastHorizon: false`. An edit of named objects keeps no choice.
+#[test]
+fn a_saved_edit_without_the_choice_takes_the_path_past_the_horizon() {
+    let edits = [
+        ("perspective.move", json!({"from": [480, 410], "to": [482, 410]})),
+        ("object.transformAgain", json!({})),
+        ("perspective.transform", json!({"matrix": [1, 0, 0, 1, 2, 0]})),
+        ("perspective.nudge", json!({"dx": 1, "dy": 0})),
+    ];
+    let mixed = || {
+        let (mut s, id, crossing) = session_with_a_crossing_path();
+        s.execute("select.set", &json!({"ids": [crossing.0, id.0]})).unwrap();
+        (s, id, crossing)
+    };
+    let (alone, id, _) = session_with_a_crossing_path();
+    for (what, mut live) in [("beside the path", mixed().0), ("without the path", alone)] {
+        let mut recorded = vec![];
+        for (command, params) in &edits {
+            live.execute(command, params).unwrap();
+            recorded.push(live.journal.last().unwrap().clone());
+        }
+        assert!(recorded.iter().all(|(_, p)| p["skipPastHorizon"] == true), "{what}: {recorded:?}");
+        let (mut played, ..) = mixed();
+        for (command, params) in &recorded {
+            played.replay(command, params).unwrap();
+        }
+        assert!(played.doc().unwrap().doc == live.doc().unwrap().doc, "{what}: the replay makes the same document");
+        live.execute("perspective.move", &json!({"ids": [id.0], "from": [480, 410], "to": [482, 410]})).unwrap();
+        assert_eq!(live.journal.last().unwrap().1.get("skipPastHorizon"), None, "{what}: named objects");
+    }
+    let (mut saved, id, crossing) = mixed();
+    let (mut whole, ..) = mixed();
+    for (command, params) in &edits {
+        let before = (path_anchors(&saved, id), path_anchors(&saved, crossing));
+        let r = saved.replay(command, params).unwrap();
+        assert_eq!(r.get("skipped"), None, "{command}");
+        assert_ne!(path_anchors(&saved, id), before.0, "{command}");
+        assert_ne!(path_anchors(&saved, crossing), before.1, "{command}");
+        let mut params = params.clone();
+        params["skipPastHorizon"] = json!(false);
+        whole.execute(command, &params).unwrap();
+    }
+    assert!(whole.doc().unwrap().doc == saved.doc().unwrap().doc, "turned off by its param");
+}
+
+/// A path past the horizon inside a compound path that is not in perspective stays with its compound path,
+/// also when the edit could attach the compound path to a plane.
+#[test]
+fn a_member_past_the_horizon_keeps_its_compound_path_out_of_the_edit() {
+    let (mut s, id, crossing) = session_with_a_crossing_path();
+    let part = s.execute("shape.rectangle", &json!({"x": 560, "y": 560, "width": 20, "height": 20})).unwrap();
+    let part = NodeId(part["id"].as_u64().unwrap());
+    s.execute("select.set", &json!({"ids": [crossing.0, part.0]})).unwrap();
+    s.execute("object.compoundPath.make", &json!({})).unwrap();
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    persp::set_attachment(doc.node_mut(crossing).unwrap(), Plane::Right, 0.0);
+    s.execute("select.set", &json!({"ids": [crossing.0, id.0]})).unwrap();
+    let compound = [path_anchors(&s, crossing), path_anchors(&s, part)];
+    for (command, params) in [
+        ("perspective.move", json!({"from": [480, 410], "to": [478, 410], "plane": "right"})),
+        ("perspective.transform", json!({"matrix": [1, 0, 0, 1, 2, 0], "plane": "right"})),
+        ("object.transformAgain", json!({})),
+    ] {
+        let r = s.execute(command, &params).unwrap();
+        assert_eq!(r["ids"], json!([id.0]), "{command}");
+        assert_eq!(r["skipped"], json!([{"id": crossing.0, "reason": "past the horizon"}]), "{command}");
+        assert_eq!([path_anchors(&s, crossing), path_anchors(&s, part)], compound, "{command}");
+    }
+    let (command, params) = s.journal.last().unwrap();
+    assert_eq!(command, "object.transformAgain");
+    assert_eq!(params["onePlane"], json!(false), "record the root choice before filtering");
+
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    persp::set_attachment(doc.node_mut(part).unwrap(), Plane::Right, 0.0);
+    s.execute("select.set", &json!({"ids": [crossing.0, part.0]})).unwrap();
+    let r = s.execute("perspective.move", &json!({"from": [480, 410], "to": [478, 410]})).unwrap();
+    assert_eq!(r["ids"], json!([part.0]));
+    assert_eq!(r["skipped"], json!([{"id": crossing.0, "reason": "past the horizon"}]));
+    assert_eq!(path_anchors(&s, crossing), compound[0]);
+    assert_ne!(path_anchors(&s, part), compound[1]);
+}
+
+#[test]
+fn skipping_an_outer_compound_keeps_its_inner_compound_in_place() {
+    use std::sync::Arc;
+    use vectorcraft_doc::Node;
+
+    let (mut s, id, crossing) = session_with_a_crossing_path();
+    let part = s.execute("shape.rectangle", &json!({"x": 560, "y": 560, "width": 20, "height": 20})).unwrap();
+    let part = NodeId(part["id"].as_u64().unwrap());
+    let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let layer = doc.layers[0].id;
+    let member = doc.remove(part).unwrap();
+    let mut inner = Node::new(doc.alloc_id(), NodeKind::Compound { children: vec![member], rule: Default::default() });
+    persp::set_attachment(&mut inner, Plane::Right, 0.0);
+    let crossing = doc.remove(crossing).unwrap();
+    let outer = doc.alloc_id();
+    let mut node = Node::new(outer, NodeKind::Compound { children: vec![Arc::new(inner), crossing], rule: Default::default() });
+    persp::set_attachment(&mut node, Plane::Right, 0.0);
+    doc.insert(Some(layer), 0, node).unwrap();
+
+    s.execute("select.set", &json!({"ids": [part.0, id.0]})).unwrap();
+    let before = path_anchors(&s, part);
+    let r = s.execute("perspective.transform", &json!({"matrix": [1, 0, 0, 1, 2, 0]})).unwrap();
+    assert_eq!(r["skipped"], json!([{"id": outer.0, "reason": "past the horizon"}]));
+    assert_eq!(r["ids"], json!([id.0]));
+    assert_eq!(path_anchors(&s, part), before);
+}
+
+/// The clipping path measures a clip group: one that lies before the horizon takes part in an edit with
+/// other objects, whatever the group clips.
+#[test]
+fn a_clip_group_before_the_horizon_is_edited_with_the_others() {
+    let (mut s, id, crossing) = session_with_a_crossing_path();
+    let clip = s.execute("shape.rectangle", &json!({"x": 660, "y": 505, "width": 30, "height": 20})).unwrap();
+    let clip = NodeId(clip["id"].as_u64().unwrap());
+    s.execute("select.set", &json!({"ids": [crossing.0, clip.0]})).unwrap();
+    let group = s.execute("object.clippingMask.make", &json!({})).unwrap();
+    let group = NodeId(group["id"].as_u64().unwrap());
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    persp::set_attachment(doc.node_mut(group).unwrap(), Plane::Right, 0.0);
+    s.execute("select.set", &json!({"ids": [group.0]})).unwrap();
+    let st = s.doc().unwrap();
+    let (plane, depth, bounds) = grid(&s).plane_bounds(&st.doc, &st.selection.objects).unwrap();
+    assert_eq!((plane, depth), (Plane::Right, 0.0));
+    assert_same_box(bounds, bounds_of(&plane_pts(&s, clip, plane, depth)), "measured by the clipping path");
+    let before = path_anchors(&s, clip);
+    let nudge = s.execute("perspective.nudge", &json!({"dx": 1, "dy": 0})).unwrap();
+    assert_eq!(nudge["ids"], json!([group.0]));
+    assert_ne!(path_anchors(&s, clip), before, "the clip group moves alone");
+
+    s.execute("select.set", &json!({"ids": [group.0, id.0]})).unwrap();
+    let (before, other) = (path_anchors(&s, clip), path_anchors(&s, id));
+    let r = s.execute("perspective.move", &json!({"from": [480, 410], "to": [478, 410]})).unwrap();
+    assert_eq!(r.get("skipped"), None);
+    assert_ne!(path_anchors(&s, clip), before, "the clip group moves");
+    assert_ne!(path_anchors(&s, id), other, "with the other object");
+}
+
+/// A path past the horizon can still be edited: a press on it in a mixed selection selects it alone
+/// and drags it, and a command that names it acts on it with the others.
+#[test]
+fn a_path_past_the_horizon_moves_when_pressed_or_named() {
+    let (mut s, id, crossing) = session_with_a_crossing_path();
+    s.execute("select.set", &json!({"ids": [crossing.0, id.0]})).unwrap();
+    let (other, path) = (path_anchors(&s, id), path_anchors(&s, crossing));
+    let at = Point::new(700.0, 520.0);
+    drag(&mut s, &[at, at - Vec2::new(10.0, 0.0), at - Vec2::new(10.0, 0.0)], Mods::default());
+    assert_eq!(s.doc().unwrap().selection.objects, vec![crossing]);
+    let moved = path_anchors(&s, crossing);
+    assert_ne!(moved, path, "the pressed path moves");
+    assert_eq!(path_anchors(&s, id), other, "the other object stays");
+    // Alone it has no perspective box, so the arrow keys have no step for it.
+    assert!(s.execute("perspective.nudge", &json!({"dx": 1, "dy": 0})).is_err());
+    // Selected alone or named, the commands act on it.
+    s.execute("perspective.transform", &json!({"matrix": [1, 0, 0, 1, 5, 0]})).unwrap();
+    let alone = path_anchors(&s, crossing);
+    assert_ne!(alone, moved, "selected alone");
+    s.execute("perspective.transform", &json!({"ids": [crossing.0, id.0], "matrix": [1, 0, 0, 1, 5, 0]})).unwrap();
+    assert_ne!(path_anchors(&s, crossing), alone, "named");
+    assert_ne!(path_anchors(&s, id), other, "named with it");
 }
 
 #[test]

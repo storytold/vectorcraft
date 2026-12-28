@@ -283,7 +283,7 @@ impl OwnFonts {
                 return Ok(installed);
             }
         }
-        Err("The font could not be installed.\nAnother app is changing the installed fonts of this family.".to_owned())
+        Err("The font could not be installed. Another app is changing the installed fonts of this family.".to_owned())
     }
 
     /// Reads the installed family and writes it with `build`. → `None` as for [`Self::store_family`].

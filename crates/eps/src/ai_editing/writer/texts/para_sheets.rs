@@ -1,15 +1,17 @@
 //! The paragraph styles of the text document (`/0 /6`), as the reader's `Texts::para` reads them:
-//! [`Sheets`] whose attributes are in key 5 and whose base is in key 6, as a paragraph run's are.
+//! [`Sheets`] whose attributes are in key 5 and whose base is in key 6, as a paragraph run's are. The
+//! character attributes a style gives type are in key 32 of its attributes, with the keys of a
+//! character sheet's: `Texts::para_characters` reads them.
 
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::{HyphenationOptions, JustificationOptions, Kinsoku, ParaStyle, TabStop, TextStyleDef};
 
 use super::sheets::{Attributes, Sheets, copy, overlaid, resource};
-use super::{MAX_LENGTH, MOJIKUMI, TextDoc, V, dict, held_para, hyphenation_entries, justification_entries, tab_entry};
+use super::{MAX_LENGTH, MOJIKUMI, SINGLE_WORD, TextDoc, V, dict, held_para, hyphenation_entries, justification_entries, tab_entry};
 use crate::import::{MAX_PARA_STYLE_TABS, NORMAL_PARA_STYLE};
 
 /// What the text document leaves out of the document's paragraph styles.
-pub(in crate::ai_editing) const PARAGRAPH_STYLES: &str = "attributes of paragraph styles other than alignment, indents, space before and after, hyphenation on or off and its options, justification spacing and auto leading, tab stops (without leaders, decimal ones aligned on a period, and up to the number the editing data has for styles), right-to-left direction, Kinsoku set, Kinsoku Shori Type, Burasagari, Bunri-Kinshi and built-in Mojikumi set, and paragraph styles without a name, with the name of an earlier one, with a name longer than 256 bytes, past the 4,095th or past the size the editing data has for styles are left out of the editing data for other apps";
+pub(in crate::ai_editing) const PARAGRAPH_STYLES: &str = "attributes of paragraph styles other than alignment, indents, space before and after, hyphenation on or off and its options, justification spacing and auto leading, Single Word Justification, tab stops with their leaders (the first eight characters, without control characters) and decimal characters (up to the number the editing data has for styles), right-to-left direction, Kinsoku set, Kinsoku Shori Type, Burasagari, Bunri-Kinshi, Kurikaeshi Moji Shori, Roman Hanging Punctuation, the Single-line or Every-line Composer, built-in Mojikumi set and the character attributes that the editing data has for character styles, and paragraph styles without a name, with the name of an earlier one, with a name longer than 256 bytes, past the 4,095th or, with their fonts, past the size the editing data has for styles are left out of the editing data for other apps; a font family or a font style set alone also sets the inherited other, and a stroke set without a weight also sets the inherited weight";
 
 /// The keys of a paragraph style's sheet: its attributes and the sheet it is based on.
 const ATTRIBUTES: u32 = 5;
@@ -17,6 +19,9 @@ const BASED_ON: u32 = 6;
 
 /// The key of the tab stops.
 const TABS: u32 = 30;
+
+/// The key of the character attributes a style gives type ([`TextDoc::set_para_characters`]).
+pub(super) const CHARACTERS: u32 = 32;
 
 /// The key of right-to-left direction, which a paragraph's attributes hold only when it is on.
 const RIGHT_TO_LEFT: u32 = 33;
@@ -37,13 +42,10 @@ impl ParaSheets {
     pub(super) fn of(defs: &[TextStyleDef], scale: impl Fn(&str) -> f64, mut room: impl FnMut(&V) -> bool) -> Self {
         let mut normals = defs.iter().filter(|d| d.name == NORMAL_PARA_STYLE);
         let at = scale(NORMAL_PARA_STYLE);
-        // The sheets hold no character attributes.
-        let define = |d: &TextStyleDef, base: &ParaStyle, at: f64| {
-            let (style, set, held) = defined(base, &d.attrs, at);
-            (style, set, held && d.char_attrs.is_empty())
-        };
+        // The character attributes the styles give type are added later, with a report of their own
+        // ([`TextDoc::set_para_characters`]).
         let base = ParaStyle::default();
-        let (mut normal, _, mut held) = normals.next().map_or((base.clone(), Map::new(), true), |d| define(d, &base, at));
+        let (mut normal, _, mut held) = normals.next().map_or((base.clone(), Map::new(), true), |d| defined(&base, &d.attrs, at));
         // The attributes of Normal, and those its sheet writes: left-to-right is the key left out.
         let sheet = |normal: &ParaStyle| {
             let whole = attributes(normal, &normal.tabs, at);
@@ -64,14 +66,17 @@ impl ParaSheets {
         let mut stops = MAX_PARA_STYLE_TABS.saturating_sub(normal.tabs.len());
         sheets.add(defs.iter().filter(|d| d.name != NORMAL_PARA_STYLE), |d| {
             let at = scale(&d.name);
-            let (mut style, mut set, mut held) = define(d, &normal, at);
+            let (mut style, mut set, mut held) = defined(&normal, &d.attrs, at);
             if style.tabs.len() > stops && set.remove("tabs").is_some() {
                 (style.tabs, held) = (normal.tabs.clone(), false);
             }
             let left = stops.checked_sub(style.tabs.len())?;
             let mut own = attributes(&style, &style.tabs, at);
             own.extend(unset(&own));
-            own.retain(|(k, _)| sets(&set, *k));
+            // A single word's left or right alignment is written the other way round in a right-to-left
+            // paragraph, so a style with another direction than Normal's sets it too.
+            let turned = |k: u32, v: &V| k == SINGLE_WORD && matches!(v, V::Int(0 | 1)) && style.direction != normal.direction;
+            own.retain(|(k, v)| sets(&set, *k) || turned(*k, v));
             own.sort_by_key(|(k, _)| *k);
             room(&resource(&d.name, &own, ATTRIBUTES, Some(BASED_ON))).then(|| {
                 stops = left;
@@ -87,8 +92,15 @@ impl ParaSheets {
         let new_type = attributes(&ParaStyle::default(), &[], 1.0);
         // The options and tab stops a Normal without their keys leaves at the values of `unset`.
         self.0.any()
+            || self.0.own(0, CHARACTERS).is_some()
             || !new_type.iter().all(|(k, v)| self.0.gives(0, *k, v))
             || unset(&new_type).iter().any(|(k, v)| self.0.sets(0, *k) && !self.0.gives(0, *k, v))
+    }
+
+    /// The place of the sheet a paragraph styled `p` names: Normal's for one in no style that is
+    /// written.
+    pub(super) fn place(&self, p: &ParaStyle) -> usize {
+        self.0.place(p.style_name.as_deref()).unwrap_or(0)
     }
 
     /// The sheet a paragraph styled `p` names and the attributes its run keeps at `scale`, with the
@@ -127,10 +139,11 @@ fn attributes(p: &ParaStyle, tabs: &[TabStop], scale: f64) -> Attributes {
 }
 
 /// The attributes that `features` leaves out of a paragraph or style ([`TextDoc::para_features`]), at
-/// the values paragraphs without their keys have: the default justification options (7, 17 to 19) and
+/// the values paragraphs without their keys have: the default justification options (7, 17 to 20) and
 /// hyphenation options (10 to 15), no Mojikumi set (28) and no tab stops (30).
 pub(super) fn unset(features: &[(u32, V)]) -> Attributes {
-    justification_entries(&JustificationOptions::default())
+    // Full Justify is the same in either direction.
+    justification_entries(&JustificationOptions::default(), false)
         .into_iter()
         .chain(hyphenation_entries(&HyphenationOptions::default(), 1.0))
         .chain([(MOJIKUMI, V::Name("nil")), tab_entry(&[], 1.0)])
@@ -149,12 +162,15 @@ fn sets(attrs: &Map<String, Value>, key: u32) -> bool {
         3 => &["right_indent"],
         4 => &["space_before"],
         5 => &["space_after"],
-        7 | 17..=19 => &["justification"],
+        7 | 17..=SINGLE_WORD => &["justification"],
         9 => &["hyphenate"],
         10..=15 => &["hyphenation"],
+        21 => &["roman_hanging"],
         23 => &["bunri_kinshi"],
         24 => &["burasagari"],
         25 => &["kinsoku_type"],
+        26 => &["kurikaeshi_moji_shori"],
+        29 => &["composer"],
         27 => &["kinsoku", "kinsoku_set"],
         MOJIKUMI => &["mojikumi", "mojikumi_set"],
         TABS => &["tabs"],

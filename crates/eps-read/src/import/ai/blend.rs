@@ -9,7 +9,8 @@
 //! How the editing data writes one isn't documented. As written in files users sent (used
 //! locally, never committed): the blend's own art on `%_` lines, a group holding the key objects
 //! and the spine, each object's `/ArtDictionary` naming its part (`ShapeBlendPathType`: `K` a key,
-//! `S` the spine) and a key's id (`ShapeBlendPathID`); then the steps drawn, a group on plain
+//! `S` the spine), a key's id (`ShapeBlendPathID`), and the spine's curve spacing preference
+//! (`VectorCraftEvenAlongCurves`); then the steps drawn, a group on plain
 //! lines; then `(Adobe Path Blends) 1 0 n XP` and `n` bytes as hex on `%` lines (`%_%` lines
 //! for a blend in hidden art, as an opacity mask's is: all of it is on `%_` lines). Those bytes
 //! start `DCBA`. A blend whose spine was never edited has no spine part: only its keys.
@@ -19,11 +20,14 @@
 //! is the distance in points, as a 32-bit float. Word 5 is 0 for Align to Page and, for Align to
 //! Path, a 32-bit float of 8 or more. Word 10 is the number of keys, and the words after it are a
 //! record of six words per key that starts with the key's id. For Specified Steps, the steps
-//! between two keys are counted from the steps drawn. The orientation is the record's when it lays
-//! the blend out as the steps are drawn, else whichever one does (the closest when both do). A blend
-//! with no spine part whose record names its keys in their order has no spine of its own: it runs
-//! straight between its keys' centers. A blend whose parts don't agree, whose spacing isn't one of
-//! these, or that doesn't come out as drawn, keeps its drawn steps.
+//! between two keys are counted from the steps drawn. Smooth Color's steps are counted from the
+//! keys' colors, which a file saves rounded, so a blend of two keys can draw one or two steps more or
+//! fewer than the count and still read live when their sizes and turns match. The orientation is
+//! the record's when it matches the drawing, or the closest one that matches. Steps on a curved
+//! spine follow even arc lengths or even curve parameters. The spine dictionary sets which layout
+//! is tried first. A blend with no spine part whose record names its keys in their order has no spine of
+//! its own: it runs straight between its keys' centers. A blend whose parts don't agree, whose
+//! spacing isn't one of these, or that doesn't come out as drawn, keeps its drawn steps.
 //!
 //! A key object can hold a blend, or be one: that blend's own art, steps and record come before the
 //! key object's dictionary, among the key objects on `%_` lines, so it is live before the blend
@@ -52,7 +56,7 @@ use std::sync::Arc;
 use craft_geom::{FillRule, ParamCurve, PathData, Point, SubPath};
 use vectorcraft_color::{BlendMode, Color, Paint};
 use vectorcraft_doc::blend::{
-    Lerp, blend_expand, blend_expand_within, blend_key_transforms, blend_steps, blend_steps_made, depends_on_start, member_pairs_of,
+    Lerp, blend_expand, blend_expand_within, blend_key_transforms, blend_steps, blend_steps_made, counts_by_color, depends_on_start, member_pairs_of,
 };
 use vectorcraft_doc::live::{BlendOrientation, BlendSpacing, BlendSpec, EnvelopeKind, GradientMesh, expanded_group_with_children};
 use vectorcraft_doc::{
@@ -63,6 +67,8 @@ use vectorcraft_effects::has_geometry;
 
 /// The plugin that writes blends.
 pub const PLUGIN: &str = "Adobe Path Blends"; // brand-ok: the plugin name the files use
+/// The spine dictionary key for even curve parameter spacing.
+pub const EVEN_ALONG_CURVES_KEY: &str = "VectorCraftEvenAlongCurves";
 /// The most bytes of a blend's record read.
 pub(super) const MAX_RECORD: usize = 4096;
 /// The most keys read from one blend.
@@ -109,7 +115,7 @@ pub fn blend_work() -> (usize, usize) {
     BLEND_WORK.get()
 }
 
-/// A blend part an object's dictionary names: its type (`K`, `S`) and its id.
+/// A blend part's type and its key ID (`K`) or curve spacing key (`S`).
 pub(super) type Roles = HashMap<NodeId, (String, Option<String>)>;
 
 /// The bytes of hex digits `hex`, or `None` when they aren't pairs of hex digits.
@@ -189,7 +195,7 @@ pub fn same_steps_scaled(blend: &NodeKind, k: f64) -> bool {
 /// for another kind of object.
 fn steps_scaled(blend: &NodeKind, k: f64) -> Vec<usize> {
     let mut scaled = Node::new(NodeId(0), blend.clone());
-    crate::import::scale_art(&mut scaled, k);
+    crate::import::scale_art(&mut scaled, k, false);
     if let NodeKind::Blend { children, spec } = &scaled.kind { blend_steps(children, spec) } else { vec![] }
 }
 
@@ -442,8 +448,8 @@ pub(super) fn live_blend(edit: &Node, drawn: &Node, record: &Record, roles: &Rol
     let parts = edit.children()?;
     let role = |n: &Arc<Node>| roles.get(&n.id);
     let keys: Vec<Arc<Node>> = parts.iter().filter(|n| role(n).is_some_and(|(t, _)| t == "K")).cloned().collect();
-    let spine = parts.iter().filter(|n| role(n).is_some_and(|(t, _)| t == "S")).find_map(|n| match &n.kind {
-        NodeKind::Path { path, .. } => Some(path.clone()),
+    let spine = parts.iter().find_map(|n| match (role(n), &n.kind) {
+        (Some((t, option)), NodeKind::Path { path, .. }) if t == "S" => Some((path.clone(), option.as_deref() == Some(EVEN_ALONG_CURVES_KEY))),
         _ => None,
     });
     // Each key named once, and the record's keys the same.
@@ -481,16 +487,16 @@ pub(super) fn live_blend(edit: &Node, drawn: &Node, record: &Record, roles: &Rol
     // A blend whose spine was never edited has none written: its spine is the straight lines
     // between the keys' centers, in the record's order. With the keys in that order it is the
     // spine of a blend that has none of its own.
-    let (spine, key_anchors) = match spine {
-        Some(spine) => {
+    let (spine, key_anchors, even_along_curves) = match spine {
+        Some((spine, even_along_curves)) => {
             let anchors = on_spine(&keys, &spine)?;
-            (Some(spine), anchors)
+            (Some(spine), anchors, even_along_curves)
         }
-        None if in_order => (None, vec![]),
+        None if in_order => (None, vec![], false),
         None => {
             let spine = straight_spine(&keys, ids, roles)?;
             let anchors = on_spine(&keys, &spine)?;
-            (Some(spine), anchors)
+            (Some(spine), anchors, false)
         }
     };
     let spacing = match record.spacing {
@@ -502,12 +508,19 @@ pub(super) fn live_blend(edit: &Node, drawn: &Node, record: &Record, roles: &Rol
         }
         Some(spacing) => spacing,
     };
-    let spec = BlendSpec { spacing, spine, key_anchors, ..BlendSpec::default() };
+    let mut spec = BlendSpec { spacing, spine, key_anchors, even_along_curves, ..BlendSpec::default() };
     // As many objects as the spacing lays out between each pair of keys (the orientation doesn't
     // change how many), counted before anything is laid out: as many as are drawn.
-    let steps = blend_steps(&keys, &spec);
-    if steps.iter().copied().fold(keys.len(), usize::saturating_add) != drawn.len() {
-        return None;
+    let mut steps = blend_steps(&keys, &spec);
+    let counted = steps.iter().copied().fold(keys.len(), usize::saturating_add);
+    let rounded = counted != drawn.len();
+    if rounded {
+        // The steps drawn are compared as drawn, one or two more or fewer than its own.
+        spec.spacing = rounded_steps(spacing, &keys, counted, &drawn)?;
+        steps = blend_steps(&keys, &spec);
+        if steps.iter().copied().fold(keys.len(), usize::saturating_add) != drawn.len() {
+            return None;
+        }
     }
     // Prepare the drawn steps for comparison before sampling the key pairs.
     let Some(compared) = drawn.iter().map(|d| drawn_as(d)).collect::<Option<Vec<_>>>() else {
@@ -515,12 +528,69 @@ pub(super) fn live_blend(edit: &Node, drawn: &Node, record: &Record, roles: &Rol
         return None;
     };
     let nested = keys.iter().any(|k| holds_blend(k));
+    let before = *budget;
     if nested || keys.iter().chain(&drawn).any(|n| holds_type(n)) {
         *budget -= cost;
     } else {
         paths_cost(&keys, &steps, &drawn, budget)?;
     }
-    let drawn = compared;
+    let taken = before - *budget;
+    let mut found = laid_as_drawn(&keys, &spec, &compared, record.orientation, budget);
+    // The second spacing layout costs as much as the first.
+    let curved = spec.spine.as_ref().and_then(|s| s.subpaths.first()).is_some_and(|s| (0..s.segment_count()).any(|i| !s.segment_is_line(i)));
+    let matches_whole = |found: &Option<(BlendSpec, bool)>| found.as_ref().is_some_and(|(_, whole)| *whole);
+    if !matches_whole(&found) && (curved || even_along_curves) && !spec.key_anchors.is_empty() && *budget >= taken {
+        *budget -= taken;
+        spec.even_along_curves = !even_along_curves;
+        let other = laid_as_drawn(&keys, &spec, &compared, record.orientation, budget);
+        if found.is_none() || matches_whole(&other) {
+            found = other;
+        }
+    }
+    let (spec, sizes_and_turns_match) = found?;
+    if rounded && !sizes_and_turns_match {
+        return None;
+    }
+    let spec = BlendSpec { spacing, ..spec };
+    Some(NodeKind::Blend { children: keys, spec: Box::new(spec) })
+}
+
+/// The fewest steps in a pair of keys whose Smooth Color count [`rounded_steps`] lets differ.
+const ROUNDED_STEPS: usize = 64;
+
+/// The drawn step count as Specified Steps when a two-key Smooth Color blend counts by color
+/// ([`counts_by_color`]) and differs from that count by at most two. The drawing must have at least
+/// [`ROUNDED_STEPS`] steps, and neighboring centers must be within a tenth of the smallest key
+/// dimension and within 1 point.
+fn rounded_steps(spacing: BlendSpacing, keys: &[Arc<Node>], counted: usize, drawn: &[Arc<Node>]) -> Option<BlendSpacing> {
+    let [a, b] = keys else { return None };
+    let between = drawn.len().checked_sub(2)?;
+    let close = counted.abs_diff(drawn.len()) <= 2 && (ROUNDED_STEPS..=MAX_STEPS).contains(&between);
+    if spacing != BlendSpacing::SmoothColor || !close || !counts_by_color(a, b) {
+        return None;
+    }
+    let boxes = drawn.iter().map(|n| n.visual_bounds()).collect::<Option<Vec<_>>>()?;
+    let size = [a, b].into_iter().filter_map(|k| k.visual_bounds()).map(|b| b.width().min(b.height())).fold(f64::INFINITY, f64::min);
+    let limit = (size / 10.0).min(1.0);
+    if boxes.windows(2).all(|w| matches!(w, [p, q] if p.center().distance(q.center()) <= limit)) {
+        Some(BlendSpacing::Steps(u32::try_from(between).ok()?))
+    } else {
+        None
+    }
+}
+
+/// `spec`, the settings of a blend of `keys`, in the orientation (`recorded`: the record's) that lays
+/// it out as the steps `drawn`, and whether their sizes and turns are the drawn ones too, not just
+/// their centers; `None` when neither does. The steps of blends in the keys are taken from `budget`;
+/// the layouts themselves are charged before.
+fn laid_as_drawn(
+    keys: &[Arc<Node>],
+    spec: &BlendSpec,
+    drawn: &[Drawn],
+    recorded: Option<BlendOrientation>,
+    budget: &mut usize,
+) -> Option<(BlendSpec, bool)> {
+    let nested = keys.iter().any(|k| holds_blend(k));
     // The orientations that lay the steps out as drawn (the check compares the steps' centers, which
     // turning the steps along the spine leaves in place). Of those that also lay them out at their
     // drawn sizes and turned as drawn, the record's, else the closest; when none does, the closest
@@ -534,7 +604,7 @@ pub(super) fn live_blend(edit: &Node, drawn: &Node, record: &Record, roles: &Rol
     let mut inner = 0;
     for orientation in [BlendOrientation::AlignToPage, BlendOrientation::AlignToPath] {
         let spec = BlendSpec { orientation, ..spec.clone() };
-        let mut laid = blend_expand(&keys, &spec);
+        let mut laid = blend_expand(keys, &spec);
         laid.iter_mut().for_each(measure_type_in);
         count_laid(laid.len());
         if nested {
@@ -549,18 +619,18 @@ pub(super) fn live_blend(edit: &Node, drawn: &Node, record: &Record, roles: &Rol
         if nested {
             laid.iter_mut().for_each(draw_blends);
         }
-        if let Some(off) = how_far(&laid, &drawn, false) {
+        if let Some(off) = how_far(&laid, drawn, false) {
             fits.push((off, spec, laid));
         }
     }
-    let as_drawn: Vec<&(f64, BlendSpec, Vec<Node>)> = fits.iter().filter(|(_, _, laid)| how_far(laid, &drawn, true).is_some()).collect();
+    let as_drawn: Vec<&(f64, BlendSpec, Vec<Node>)> = fits.iter().filter(|(_, _, laid)| how_far(laid, drawn, true).is_some()).collect();
     as_drawn
         .iter()
         .copied()
-        .find(|(_, s, _)| Some(s.orientation) == record.orientation)
+        .find(|(_, s, _)| Some(s.orientation) == recorded)
         .or_else(|| as_drawn.iter().copied().min_by(|a, b| a.0.total_cmp(&b.0)))
         .or_else(|| fits.iter().filter(|_| !typed).min_by(|a, b| a.0.total_cmp(&b.0)))
-        .map(|(_, spec, _)| NodeKind::Blend { children: keys, spec: Box::new(spec.clone()) })
+        .map(|(_, spec, _)| (spec.clone(), !as_drawn.is_empty()))
 }
 
 /// The most blends of an import that wait for their type.
@@ -768,6 +838,21 @@ impl TypedBlends {
         self.blends.iter().flat_map(|b| &b.slots).copied().collect()
     }
 
+    /// The ids of the groups [`Self::own_art`] gives.
+    pub(crate) fn own_groups(&self) -> HashSet<NodeId> {
+        self.blends.iter().map(|b| b.edit).collect()
+    }
+
+    /// Each waiting blend's drawn steps and its separate key group.
+    pub(crate) fn steps_and_keys(&self) -> impl Iterator<Item = (NodeId, NodeId)> + '_ {
+        self.blends.iter().map(|b| (b.drawn, b.edit))
+    }
+
+    /// Stop waiting for blends whose drawn steps left the document.
+    pub(crate) fn discard_removed(&mut self, removed: &HashSet<NodeId>) {
+        self.blends.retain(|b| !removed.contains(&b.drawn));
+    }
+
     /// The waiting blends' own art in `doc`: for each, the group of its key objects and spine.
     pub(crate) fn own_art<'a>(&self, doc: &'a Document) -> Vec<&'a Node> {
         if self.blends.is_empty() {
@@ -868,20 +953,42 @@ impl TypedBlends {
 }
 
 /// The objects of `doc`'s layers that `is` picks and that have text wrap options or are in a group
-/// that has, when the layers also hold area type to wrap around them. Area type keeps out of the
-/// outline of each step of a blend read as drawn, and out of the bounds of a live blend.
+/// that has, when the layers also hold area type to wrap around them: any outside the innermost
+/// object with options around the picked one, also in another group with options. Area type keeps out
+/// of the outline of each step of a blend read as drawn, and out of the bounds of a live blend.
 pub fn wrapped_around(doc: &Document, is: &dyn Fn(&Node) -> bool) -> HashSet<NodeId> {
-    fn find(n: &Node, wrapped: bool, is: &dyn Fn(&Node) -> bool, out: &mut (HashSet<NodeId>, bool)) {
-        let wrapped = wrapped || (n.extras().wrap.is_some() && !matches!(n.kind, NodeKind::Layer { .. }));
-        if wrapped && is(n) {
-            out.0.insert(n.id);
-        }
-        out.1 |= !wrapped && matches!(&n.kind, NodeKind::Text(t) if matches!(t.kind, TextKind::Area { .. }));
-        n.children().into_iter().flatten().for_each(|c| find(c, wrapped, is, out));
+    #[derive(Default)]
+    struct Found {
+        /// How many area type objects that have no text wrap options themselves were met.
+        texts: usize,
+        /// How many of them are in each object with options.
+        held: Vec<usize>,
+        /// The picked objects, each with the place in `held` of the innermost object with options.
+        picked: Vec<(NodeId, usize)>,
     }
-    let mut out = (HashSet::new(), false);
-    doc.layers.iter().for_each(|l| find(l, false, is, &mut out));
-    if out.1 { out.0 } else { HashSet::new() }
+    fn find(n: &Node, around: Option<usize>, is: &dyn Fn(&Node) -> bool, out: &mut Found) {
+        let own = (n.extras().wrap.is_some() && !matches!(n.kind, NodeKind::Layer { .. })).then_some(out.held.len());
+        if own.is_some() {
+            out.held.push(0);
+        }
+        let around = own.or(around);
+        if let Some(at) = around
+            && is(n)
+        {
+            out.picked.push((n.id, at));
+        }
+        let before = out.texts;
+        out.texts += usize::from(own.is_none() && matches!(&n.kind, NodeKind::Text(t) if matches!(t.kind, TextKind::Area { .. })));
+        n.children().into_iter().flatten().for_each(|c| find(c, around, is, out));
+        let inside = out.texts - before;
+        if let Some(held) = own.and_then(|at| out.held.get_mut(at)) {
+            *held = inside;
+        }
+    }
+    let mut out = Found::default();
+    doc.layers.iter().for_each(|l| find(l, None, is, &mut out));
+    let Found { texts, held, picked } = out;
+    picked.into_iter().filter(|(_, at)| held.get(*at).is_some_and(|held| texts > *held)).map(|(id, _)| id).collect()
 }
 
 /// Take the objects `ids` out of `n`, at any depth, into `taken`.
@@ -1483,14 +1590,14 @@ fn moved_by(from: &PathData, to: &PathData) -> Option<kurbo::Vec2> {
 }
 
 /// What the reader makes of a blend written as the key objects `keys`, named by `ids` in their
-/// order, the spine `spine` (`None`: no spine part), the record `bytes` and the drawn steps `drawn`,
+/// order, the spine and its curve spacing flag (`None` for no spine), the record `bytes` and the drawn steps `drawn`,
 /// in data whose layers draw `grown` times as large: the live blend's settings as read, or `None`
 /// where it keeps the drawn steps, read as written or `grown` times as large. Takes from `budget` as
 /// [`live_blend`] does for one reading.
 pub fn blend_reads(
     keys: &[Arc<Node>],
     ids: &[String],
-    spine: Option<&PathData>,
+    spine: Option<(&PathData, bool)>,
     bytes: &[u8],
     drawn: &[Node],
     grown: f64,
@@ -1503,18 +1610,22 @@ pub fn blend_reads(
         roles.insert(k.id, ("K".to_string(), Some(id.clone())));
         parts.push(k.clone());
     }
-    if let Some(s) = spine {
+    if let Some((s, even_along_curves)) = spine {
         let id = NodeId(u64::MAX);
-        roles.insert(id, ("S".to_string(), None));
+        roles.insert(id, ("S".to_string(), even_along_curves.then(|| EVEN_ALONG_CURVES_KEY.to_string())));
         parts.push(Arc::new(Node::path(id, s.clone(), Default::default())));
     }
     let edit = Node::new(NodeId(u64::MAX - 1), NodeKind::Group { children: parts, clip: false });
     let drawn = Node::new(NodeId(u64::MAX - 2), NodeKind::Group { children: drawn.iter().cloned().map(Arc::new).collect(), clip: false });
     let mut left = *budget;
-    let NodeKind::Blend { spec, .. } = live_blend(&edit, &drawn, &record, &roles, budget)? else { return None };
+    let live = live_blend(&edit, &drawn, &record, &roles, budget)?;
     if grown != 1.0 {
+        // Where it makes another number of steps at that size, the reader puts the drawn ones back.
+        if !same_steps_scaled(&live, grown) {
+            return None;
+        }
         let grow = |mut n: Node| {
-            crate::import::scale_art(&mut n, grown);
+            crate::import::scale_art(&mut n, grown, false);
             n
         };
         let mut record = record;
@@ -1523,6 +1634,7 @@ pub fn blend_reads(
         }
         live_blend(&grow(edit), &grow(drawn), &record, &roles, &mut left)?;
     }
+    let NodeKind::Blend { spec, .. } = live else { return None };
     Some(*spec)
 }
 
@@ -4744,6 +4856,31 @@ mod tests {
         }
     }
 
+    /// Area type wraps around an object with text wrap options when it is outside that object, also in a
+    /// group with options that holds both. It does not wrap around the group that holds it, nor around an
+    /// object with no options but the group's.
+    #[test]
+    fn area_type_in_a_group_with_text_wrap_wraps_around_the_objects_there() {
+        let wrap = |mut n: Node| {
+            n.extras_mut().wrap = Some(Default::default());
+            n
+        };
+        for (own, in_text, wrapped) in [(true, true, vec![NodeId(41)]), (false, true, vec![]), (true, false, vec![])] {
+            let square = Node::path(NodeId(41), craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0)), Default::default());
+            let mut art = vec![Arc::new(if own { wrap(square) } else { square })];
+            if in_text {
+                let mut t = TextObject::point(Point::ZERO, "Area", CharStyle::default());
+                t.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 50.0, 50.0)) };
+                art.insert(0, Arc::new(Node::new(NodeId(40), NodeKind::Text(Box::new(t)))));
+            }
+            let mut doc = Document::new(200.0, 100.0);
+            let layer = doc.layers[0].id;
+            doc.insert(Some(layer), usize::MAX, wrap(Node::group(NodeId(42), art))).unwrap();
+            let found = wrapped_around(&doc, &|n| matches!(n.kind, NodeKind::Path { .. } | NodeKind::Group { .. }));
+            assert_eq!(found.into_iter().collect::<Vec<_>>(), wrapped, "own options {own}, type in the group {in_text}");
+        }
+    }
+
     /// A waiting blend with a drawn step that an Asset Export asset holds keeps its drawn steps, so that
     /// the asset keeps its object. An asset that holds the whole blend or an object elsewhere doesn't.
     #[test]
@@ -4765,6 +4902,21 @@ mod tests {
             doc.prune_assets();
             assert_eq!(doc.assets.iter().map(|a| a.nodes.clone()).collect::<Vec<_>>(), [vec![held]]);
         }
+    }
+
+    /// Only blends whose drawn steps were removed stop waiting.
+    #[test]
+    fn removed_drawn_steps_stop_waiting_for_type() {
+        let make = |base| {
+            let (_, _, roles) = two_type_keys("Drow");
+            let roles = roles.into_iter().map(|(id, role)| (NodeId(id.0 + base), role)).collect();
+            let record = Record { ids: vec!["A".into(), "B".into()], spacing: None, orientation: None };
+            TypedBlend { edit: NodeId(base + 10), drawn: NodeId(base + 11), record, roles, slots: vec![NodeId(base + 1), NodeId(base + 2)] }
+        };
+        let mut blends = TypedBlends { blends: vec![make(0), make(100)], ..Default::default() };
+        blends.discard_removed(&HashSet::from([NodeId(11)]));
+        assert_eq!(blends.steps_and_keys().collect::<Vec<_>>(), [(NodeId(111), NodeId(110))]);
+        assert_eq!(blends.slots(), HashSet::from([NodeId(101), NodeId(102)]));
     }
 
     /// The ids of the own art of blends that keep their steps leave the text threads and bindings,

@@ -179,6 +179,62 @@ mod tests {
         Ok(stops.map(|stop| (stop.stop_offset, [stop.color.red, stop.color.green, stop.color.blue, stop.color.alpha])).collect())
     }
     #[test]
+    fn saved_svg_glyphs_reach_the_export_and_are_one_undo_step() -> Result<(), String> {
+        let mut session = crate::Session::new();
+        run(&mut session, "file.new", json!({"width": 600, "height": 1000, "artboards": 2}))?;
+        run(&mut session, "artboard.setProps", json!({"index": 0, "name": "A", "x": 0, "y": 0}))?;
+        run(&mut session, "artboard.setProps", json!({"index": 1, "name": "B", "x": 1000, "y": 0}))?;
+        run(&mut session, "shape.rectangle", json!({"x": 25, "y": 150, "width": 400, "height": 650}))?;
+        let id = run(&mut session, "shape.rectangle", json!({"x": 1025, "y": 150, "width": 400, "height": 650}))?["id"].clone();
+        run(&mut session, "paint.setStroke", json!({"ids": [id], "none": true}))?;
+        run(
+            &mut session,
+            "paint.setFill",
+            json!({"ids": [id], "gradient": {
+                "kind": "radial", "start": [1225, 475], "end": [1425, 475],
+                "stops": [{"offset": 0, "color": "#FF0000"}, {"offset": 1, "color": "#0000FF", "opacity": 58}]
+            }}),
+        )?;
+        let settings = |svg: bool| json!({"family": "Colors", "features": {"layers": "A=B@gradient", "svgGlyphs": svg}});
+        run(&mut session, "document.setFontSettings", settings(false))?;
+        assert_eq!(run(&mut session, "document.setFontSettings", settings(true))?, json!({"changed": true}));
+        // Saving the same settings again adds no step, so one undo removes the setting.
+        assert_eq!(run(&mut session, "document.setFontSettings", settings(true))?, json!({"changed": false}));
+
+        let document = |session: &mut crate::Session| -> Result<Option<String>, String> {
+            let font = run(session, "document.exportFont", json!({"format": "ttf"}))?;
+            let bytes = font["dataBase64"].as_str().and_then(vectorcraft_format::base64_decode).ok_or("Missing font bytes")?;
+            let face = ttf_parser::Face::parse(&bytes, 0).map_err(|error| error.to_string())?;
+            let glyph = face.glyph_index('A').ok_or("Missing A")?;
+            assert!(face.is_color_glyph(glyph), "COLR stays with and without SVG glyphs");
+            Ok(face.glyph_svg_image(glyph).map(|document| String::from_utf8_lossy(document.data).into_owned()))
+        };
+        let svg = document(&mut session)?.ok_or("Missing SVG glyph")?;
+        assert!(svg.contains("<radialGradient") && svg.contains(r#"stop-opacity="0.58""#), "{svg}");
+        run(&mut session, "edit.undo", json!({}))?;
+        assert_eq!(document(&mut session)?, None);
+        run(&mut session, "edit.redo", json!({}))?;
+        assert_eq!(document(&mut session)?, Some(svg));
+
+        // The proofs are drawn without the SVG glyphs, so only the font is refused for a conic layer.
+        run(
+            &mut session,
+            "paint.setFill",
+            json!({"ids": [id], "gradient": {
+                "kind": "conic", "start": [1225, 475], "end": [1425, 475],
+                "stops": [{"offset": 0, "color": "#FF0000"}, {"offset": 1, "color": "#0000FF"}]
+            }}),
+        )?;
+        let error = run(&mut session, "document.exportFont", json!({"format": "ttf"})).err().ok_or("A conic SVG glyph was exported")?;
+        assert!(error.contains("SVG color glyphs need linear or radial gradients"), "{error}");
+        for format in ["png", "csv"] {
+            run(&mut session, "document.exportFont", json!({"format": format, "sample": "A"}))?;
+        }
+        run(&mut session, crate::font_specimen::COMMAND, json!({"sample": "A"}))?;
+        Ok(())
+    }
+
+    #[test]
     fn authored_gradient_layers_export_and_preview_their_colors() -> Result<(), String> {
         let mut session = crate::Session::new();
         run(&mut session, "file.new", json!({"width": 600, "height": 1000, "artboards": 2}))?;

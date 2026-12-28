@@ -252,28 +252,30 @@ fn app_bar_in(chrome: craft::host::target::WindowChrome) -> Shown {
     bar
 }
 
-/// The ArtCraft mark shows in every window frame, directly left of Home and right of the app icon where the bar draws
-/// one, and stays inside the bar at UI scales 1 and 2.
+/// The app icon, the ArtCraft mark and Home start the bar in that order in every window frame, on one line, and stay
+/// inside the bar at UI scales 1 and 2 and in a narrow window.
 #[test]
-fn the_artcraft_mark_sits_left_of_home_in_every_window_frame() {
+fn the_app_icon_and_the_artcraft_mark_sit_left_of_home_in_every_window_frame() {
     use craft::host::target::WindowChrome;
-    for (chrome, has_icon) in [(WindowChrome::Integrated, true), (WindowChrome::Native, false)] {
+    for chrome in [WindowChrome::Integrated, WindowChrome::Native, WindowChrome::Inset] {
         let mut bar = app_bar_in(chrome);
-        for scale in [1.0_f32, 2.0] {
+        for (scale, width) in [(1.0_f32, 1600.0_f32), (2.0, 1600.0), (2.0, 800.0)] {
+            let case = format!("{chrome:?} at scale {scale}, {width} wide");
             bar.app().session.prefs.ui_scaling = f64::from(scale);
             bar.fixture.ctx().set_zoom_factor(scale);
-            bar.fixture.window(egui::vec2(1600.0, 1000.0) / scale);
+            bar.fixture.window(egui::vec2(width, 1000.0) / scale);
             bar.settle();
-            let rect = |name: &str| bar.app_bar_control(name).map(|control| control.rect);
-            let mark = rect("About VectorCraft").unwrap_or_else(|| panic!("the mark shows in {:?}", bar.names()));
-            let home = rect("Home").expect("Home shows");
+            let rect = |name: &str| bar.app_bar_control(name).unwrap_or_else(|| panic!("{case}: {name} is missing from {:?}", bar.names())).rect;
+            let (icon, mark, home) = (rect("VectorCraft"), rect("About VectorCraft"), rect("Home"));
             let window = bar.fixture.ctx().content_rect();
             let title = craft::ui::runtime::env::Env::of_root(bar.fixture.ctx()).tokens.size.bar.title;
-            assert!(mark.top() >= window.top() && mark.bottom() <= window.top() + title, "{mark:?} is outside the {title} pt bar");
-            assert!(mark.right() <= home.left(), "the mark {mark:?} is left of Home {home:?}");
-            let icon = rect("VectorCraft");
-            assert_eq!(icon.is_some(), has_icon, "the app icon in {chrome:?}");
-            assert!(icon.is_none_or(|icon| icon.right() <= mark.left()), "the app icon {icon:?} is left of the mark {mark:?}");
+            let strip = egui::Rect::from_min_size(window.min, egui::vec2(window.width(), title));
+            for (name, rect) in [("the app icon", icon), ("the mark", mark), ("Home", home)] {
+                assert!(strip.contains_rect(rect), "{case}: {name} at {rect:?} is outside the {title} pt bar");
+                assert!((rect.center().y - mark.center().y).abs() <= 1.0, "{case}: {name} at {rect:?} is not level with the mark {mark:?}");
+            }
+            assert!(icon.right() <= mark.left(), "{case}: the app icon {icon:?} is not left of the mark {mark:?}");
+            assert!(mark.right() <= home.left(), "{case}: the mark {mark:?} is not left of Home {home:?}");
         }
     }
 }
@@ -466,7 +468,7 @@ fn status_messages_keep_their_origin_when_the_pointer_enters_and_leaves() {
     }
 }
 
-/// `view.statusBarShow` takes only the five readouts, leaving the choice as it was otherwise, and the
+/// `view.statusBarShow` takes only the readouts of the Show menu, leaving the choice as it was otherwise, and the
 /// choice is saved with the UI state, which reads a value it does not know as Current Tool.
 #[test]
 fn the_status_bar_show_choice_is_checked_and_saved() {
@@ -475,7 +477,8 @@ fn the_status_bar_show_choice_is_checked_and_saved() {
     assert_eq!(app.run("view.statusBarShow", json!({"show": "dateTime"})).unwrap(), json!("dateTime"));
     for bad in [json!({}), json!({"show": "zoom"}), json!({"show": 2}), json!({"show": null}), json!({"show": "DateTime"})] {
         let err = app.run("view.statusBarShow", bad.clone()).unwrap_err();
-        assert!(err.contains("`show` must be one of artboardName, currentTool, dateTime, undos, colorProfile"), "{bad}: {err}");
+        let choices = "artboardName, currentTool, dateTime, undos, colorProfile, selectedObjects, selectionPathMetrics";
+        assert!(err.contains(&format!("`show` must be one of {choices}")), "{bad}: {err}");
         assert_eq!(app.ui.status_bar_show, super::StatusBarShow::DateTime, "{bad} leaves the choice");
     }
     let saved = serde_json::to_value(&app.ui).unwrap();
@@ -484,6 +487,8 @@ fn the_status_bar_show_choice_is_checked_and_saved() {
     assert_eq!(read.status_bar_show, super::StatusBarShow::DateTime);
     for (stored, shown) in [
         (json!("colorProfile"), super::StatusBarShow::ColorProfile),
+        (json!("selectedObjects"), super::StatusBarShow::SelectedObjects),
+        (json!("selectionPathMetrics"), super::StatusBarShow::SelectionPathMetrics),
         (json!("zoom"), super::StatusBarShow::CurrentTool),
         (json!(7), super::StatusBarShow::CurrentTool),
     ] {
@@ -542,7 +547,8 @@ fn the_status_bar_rotation_picker_requires_a_document_view() {
 }
 
 /// While background work runs the status bar shows it where the message was, with the count of the jobs after the
-/// first, and the message of the work's result takes the same place when it ends. Screen readers find the progress.
+/// first, and the message of the work's result takes the same place when it ends. Screen readers find the progress. A
+/// command refused meanwhile shows why after the progress.
 #[test]
 fn background_activity_keeps_the_status_message_origin() {
     let mut bar = status_readout_app();
@@ -574,7 +580,14 @@ fn background_activity_keeps_the_status_message_origin() {
     let message = status_text(&several, "Saving test.vectorcraft");
     assert!(message.text.ends_with("(+1)"), "{message:?}");
     assert_eq!(message.at.x, before);
+    assert!(!several.iter().any(|t| t.text.starts_with("Exporting")), "the count stands for the second job's line: {several:?}");
     assert!(!bar.fixture.by_role(Role::PROGRESS_INDICATOR).is_empty(), "the busy progress stays accessible: {:?}", bar.names());
+    let refused = bar.app().run("layer.delete", json!({"ids": [999_999]})).unwrap_err();
+    assert_eq!(bar.app().ui.status, refused);
+    let both = status_readout_frame(&mut bar);
+    let progress = status_text(&both, "Saving test.vectorcraft");
+    assert_eq!(progress.at.x, before, "the progress stays where it was");
+    assert!(status_text(&both, "invalid parameters").at.x > progress.at.x, "the refusal shows after it: {both:?}");
     tx.send(()).unwrap();
     crate::background::wait_all(&mut bar.app());
     let after = status_readout_frame(&mut bar);
@@ -1115,7 +1128,7 @@ fn direct_selection_bar() -> (Shown, serde_json::Value) {
 fn the_point_options_menu_sets_each_preference() {
     let (mut bar, _) = direct_selection_bar();
     let rows = [
-        ("Show Handles When Multiple Anchors Are Selected", "showHandlesMultipleAnchors", false),
+        ("Show Handles When Multiple Anchors Are Selected", "showHandlesMultipleAnchors", true),
         ("Delete Removes Anchor Points and Keeps Paths Joined", "deleteKeepsPathsJoined", true),
         ("Double-Click Adds Anchor Points", "doubleClickAddsAnchorPoints", true),
         ("Keep Handle Angles When Reshaping Segments", "reshapeKeepsHandleAngles", true),
@@ -1141,10 +1154,10 @@ fn the_point_options_menu_sets_each_preference() {
 #[test]
 fn the_point_options_menu_follows_the_preferences() {
     let (mut bar, _) = direct_selection_bar();
-    bar.app().run("prefs.set", json!({"values": {"showHandlesMultipleAnchors": false, "reshapeKeepsHandleAngles": true}})).unwrap();
+    bar.app().run("prefs.set", json!({"values": {"showHandlesMultipleAnchors": true, "reshapeKeepsHandleAngles": true}})).unwrap();
     bar.settle().click("Point Options").settle();
     for (label, on) in [
-        ("Show Handles When Multiple Anchors Are Selected", false),
+        ("Show Handles When Multiple Anchors Are Selected", true),
         ("Double-Click Adds Anchor Points", false),
         ("Keep Handle Angles When Reshaping Segments", true),
     ] {
@@ -1937,6 +1950,21 @@ fn the_zoom_hint_follows_animated_zoom() {
     assert!(off.contains(" to zoom into an area") && !off.contains("Hold"), "{off}");
 }
 
+/// The Reflect tool's hint says that a drag draws the line while Selection & Anchor Display › Draw the
+/// Reflect Axis with One Drag is on.
+#[test]
+fn the_reflect_hint_follows_the_one_drag_axis() {
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.select_tool("reflect");
+    let mut bar = Shown::new(app, egui::vec2(1600.0, 300.0), super::hint_bar);
+    let hint = |bar: &mut Shown| bar.settle().texts().into_iter().map(|t| t.text).collect::<String>();
+    let off = hint(&mut bar);
+    assert!(off.contains(" to transform") && !off.contains(" along the line"), "{off}");
+    bar.app().run("prefs.set", json!({"key": "reflectDragDrawsAxis", "value": true})).unwrap();
+    let on = hint(&mut bar);
+    assert!(on.contains(" along the line to reflect across") && !on.contains(" to transform"), "{on}");
+}
+
 /// With no document the window's title names the app.
 #[test]
 fn window_title_with_no_document_is_the_app_name() {
@@ -2648,6 +2676,252 @@ fn the_control_bar_snapping_menu_shares_glyph_and_alignment_settings() {
     dismiss(&mut bar);
     open(&mut bar);
     check(&bar, "Snap to Slices", true);
+}
+
+/// [`tool_menu_bar`] with the Selection tool.
+fn selection_tool_bar() -> (Shown, impl Drop) {
+    tool_menu_bar("selection")
+}
+
+/// The Control bar over a new document with `tool`, in English, and the guard that puts the language back.
+fn tool_menu_bar(tool: &str) -> (Shown, impl Drop + use<>) {
+    struct RestoreLanguage(crate::i18n::Lang);
+    impl Drop for RestoreLanguage {
+        fn drop(&mut self) {
+            crate::i18n::set_current(self.0);
+        }
+    }
+    let language = RestoreLanguage(crate::i18n::current());
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    app.select_tool(tool);
+    let mut bar = control_shown(app);
+    bar.room(egui::vec2(1600.0, 700.0)).settle();
+    (bar, language)
+}
+
+/// Each row of the Selection Options menu writes its preference, which `prefs.get` and the saved preferences then hold,
+/// and the menu shows the choice when it opens again. The three rules of the selection box replace each other.
+#[test]
+fn the_selection_options_menu_sets_each_selection_preference() {
+    let (mut bar, _language) = selection_tool_bar();
+    let rows = [
+        ("Fully Enclosed", "marqueeSelection", json!("enclosed")),
+        ("Drag Direction", "marqueeSelection", json!("directional")),
+        ("Touching", "marqueeSelection", json!("touching")),
+        ("Object Selection by Path Only", "objectSelectionByPathOnly", json!(true)),
+        ("Type Object Selection by Path Only", "typeSelectionByPathOnly", json!(true)),
+        ("Select Inside Unfilled Shapes", "selectInsideUnfilledShapes", json!(true)),
+        ("Select Blends and Envelopes by Artwork", "selectBlendsAndEnvelopesByArt", json!(true)),
+        ("Double-Click to Isolate", "doubleClickToIsolate", json!(false)),
+    ];
+    for (label, key, value) in rows {
+        bar.click("Selection Options").settle();
+        let row = bar.find(label).unwrap_or_else(|| panic!("no {label}: {:?}", bar.names()));
+        let on = value != json!(false);
+        assert_eq!(bar.checked(&row), !on, "{label} before the click");
+        bar.click_on(&row).settle();
+        assert_eq!(bar.app().run("prefs.get", json!({ "key": key })).unwrap(), value, "{label}");
+        assert_eq!(bar.app().ui.engine_prefs[key], value, "{label} is saved");
+        assert!(bar.find(label).is_none(), "{label} closes the menu");
+        bar.click("Selection Options").settle();
+        let row = bar.named(label);
+        assert_eq!(bar.checked(&row), on, "{label} after the click");
+        if key == "marqueeSelection" {
+            let chosen: Vec<&str> = ["Touching", "Fully Enclosed", "Drag Direction"]
+                .into_iter()
+                .filter(|rule| bar.find(rule).is_some_and(|row| bar.checked(&row)))
+                .collect();
+            assert_eq!(chosen, [label], "one rule at a time");
+        }
+        bar.key(egui::Key::Escape).settle();
+    }
+}
+
+/// The Selection Options menu follows a change made in Preferences or by `prefs.set`.
+#[test]
+fn the_selection_options_menu_follows_the_preferences() {
+    let (mut bar, _language) = selection_tool_bar();
+    bar.app()
+        .run("prefs.set", json!({"values": {"marqueeSelection": "directional", "typeSelectionByPathOnly": true, "doubleClickToIsolate": false}}))
+        .unwrap();
+    bar.click("Selection Options").settle();
+    for (label, on) in [
+        ("Touching", false),
+        ("Drag Direction", true),
+        ("Type Object Selection by Path Only", true),
+        ("Object Selection by Path Only", false),
+        ("Double-Click to Isolate", false),
+    ] {
+        let row = bar.named(label);
+        assert_eq!(bar.checked(&row), on, "{label}");
+    }
+}
+
+/// The Selection Options menu shows only with the Selection tool, a document open and the bar's Tool Options on.
+#[test]
+fn the_selection_options_menu_shows_only_with_the_selection_tool() {
+    let (mut bar, _language) = selection_tool_bar();
+    let shows = |bar: &mut Shown| bar.settle().find("Selection Options").is_some();
+    assert!(shows(&mut bar));
+    for tool in ["directSelection", "groupSelection", "pen"] {
+        bar.app().select_tool(tool);
+        assert!(!shows(&mut bar), "{tool}");
+    }
+    bar.app().select_tool("selection");
+    assert!(shows(&mut bar), "the menu comes back with the tool");
+    bar.app().run("window.control.options", json!({"group": "toolOptions", "visible": false})).unwrap();
+    assert!(!shows(&mut bar), "Tool Options is off");
+    bar.app().run("window.control.options", json!({"group": "toolOptions", "visible": true})).unwrap();
+    assert!(shows(&mut bar));
+    bar.app().run("file.close", json!({})).unwrap();
+    assert!(!shows(&mut bar), "no document is open");
+}
+
+/// With nothing selected and with a rectangle selected, a narrow bar leaves Snapping out before the Selection Options
+/// menu.
+#[test]
+fn the_selection_options_menu_stays_on_a_narrow_bar_after_snapping() {
+    let (mut bar, _language) = selection_tool_bar();
+    for case in ["nothing selected", "a rectangle"] {
+        if case == "a rectangle" {
+            bar.app().run("shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 20})).unwrap();
+        }
+        let seen = control_bar_widths(&mut bar, &["Selection Options", "Snapping", "Stroke:"]);
+        assert!(seen.iter().any(|s| s.iter().all(|shown| *shown)), "{case}: a wide bar shows them all");
+        assert!(seen.iter().any(|s| s[0] && !s[1]), "{case}: some width shows it without Snapping");
+        assert!(seen.iter().all(|s| !s[1] || s[0]), "{case}: Snapping shows only with it");
+        assert!(seen.iter().all(|s| !s[0] || s[2]), "{case}: it shows only with Stroke");
+    }
+}
+
+/// The Selection Options menu takes no room from the controls of a selected rectangle or of selected type: every width
+/// that shows it shows them too, and some width shows them without it.
+#[test]
+fn the_selection_options_menu_leaves_before_the_controls_of_the_selection() {
+    let (mut bar, _language) = selection_tool_bar();
+    let [x, y, w, h] = BAR_FIELDS;
+    let shared = ["Opacity:", "Recolor Artwork", "Horizontal Align Left", "Transform", "Reference point", x, y, w, h];
+    let cases = [
+        ("shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 20}), ["Profile", "Global Edit Options"]),
+        ("text.create", json!({"x": 10, "y": 100, "text": "Hi"}), ["Character:", "Paragraph:"]),
+    ];
+    for (command, params, own) in cases {
+        let id = bar.app().run(command, params).unwrap()["id"].clone();
+        bar.app().run("select.set", json!({ "ids": [id] })).unwrap();
+        let names: Vec<&str> = ["Selection Options"].into_iter().chain(own).chain(shared).collect();
+        let seen = control_bar_widths(&mut bar, &names);
+        assert!(seen.iter().any(|s| s.iter().all(|shown| *shown)), "{command}: a wide bar shows {names:?}");
+        for s in &seen {
+            assert!(!s[0] || s[1..].iter().all(|shown| *shown), "{command}: it shows only with {:?}: {s:?}", &names[1..]);
+        }
+        let without = seen.iter().any(|s| !s[0] && s[1..].iter().all(|shown| *shown));
+        assert!(without, "{command}: some width shows {:?} without it", &names[1..]);
+    }
+}
+
+/// Each row of the New Type Options menu turns its preference the other way, which `prefs.get` and the saved preferences
+/// then hold, and shows it when the menu opens again. The other three stay as they were.
+#[test]
+fn the_new_type_options_menu_sets_each_preference() {
+    let (mut bar, _language) = tool_menu_bar("type");
+    let rows = [
+        ("Fill New Type Objects With Placeholder Text", "placeholderText", false),
+        ("Auto Size New Area Type", "autoSizeAreaType", true),
+        ("Start Lists From Typed Markers", "typedLists", false),
+        ("Show Character Alternates", "showCharacterAlternates", false),
+    ];
+    let values = |bar: &Shown| rows.map(|(_, key, _)| bar.app().run("prefs.get", json!({ "key": key })).unwrap());
+    for (i, (label, key, want)) in rows.into_iter().enumerate() {
+        let mut expected = values(&bar);
+        bar.click("New Type Options").settle();
+        let row = bar.named(label);
+        assert_eq!(bar.checked(&row), !want, "{label} before the click");
+        bar.click_on(&row).settle();
+        expected[i] = json!(want);
+        assert_eq!(values(&bar), expected, "{label} changes its own preference");
+        assert_eq!(bar.app().ui.engine_prefs[key], json!(want), "{label} is saved");
+        bar.click("New Type Options").settle();
+        let row = bar.named(label);
+        assert_eq!(bar.checked(&row), want, "{label} after the click");
+        bar.key(egui::Key::Escape).settle();
+    }
+}
+
+/// The New Type Options menu shows a change made in Preferences or by `prefs.set`.
+#[test]
+fn the_new_type_options_menu_follows_the_preferences() {
+    let (mut bar, _language) = tool_menu_bar("areaType");
+    bar.app().run("prefs.set", json!({"values": {"autoSizeAreaType": true, "typedLists": false}})).unwrap();
+    bar.settle().click("New Type Options").settle();
+    for (label, on) in [
+        ("Fill New Type Objects With Placeholder Text", true),
+        ("Auto Size New Area Type", true),
+        ("Start Lists From Typed Markers", false),
+        ("Show Character Alternates", true),
+    ] {
+        let row = bar.named(label);
+        assert_eq!(bar.checked(&row), on, "{label}");
+    }
+}
+
+/// The New Type Options menu shows only with a Type tool, a document open and the bar's Tool Options on, and the Character
+/// group does not have to show.
+#[test]
+fn the_new_type_options_menu_shows_only_with_a_type_tool() {
+    let (mut bar, _language) = tool_menu_bar("type");
+    let shows = |bar: &mut Shown| bar.settle().find("New Type Options").is_some();
+    assert!(shows(&mut bar));
+    for (tool, shown) in
+        [("selection", false), ("verticalTypeOnPath", true), ("touchType", false), ("areaType", true), ("pen", false), ("type", true)]
+    {
+        bar.app().select_tool(tool);
+        assert_eq!(shows(&mut bar), shown, "{tool}");
+    }
+    for (group, menu) in [("character", true), ("toolOptions", false)] {
+        bar.app().run("window.control.options", json!({"group": group, "visible": false})).unwrap();
+        assert_eq!(shows(&mut bar), menu, "{group} is off");
+        bar.app().run("window.control.options", json!({"group": group, "visible": true})).unwrap();
+        assert!(shows(&mut bar), "{group} is on again");
+    }
+    bar.app().run("file.close", json!({})).unwrap();
+    assert!(!shows(&mut bar), "no document is open");
+}
+
+/// A row of the New Type Options menu leaves the text being typed, and the characters selected in it, as they are, and
+/// makes no undo step.
+#[test]
+fn the_new_type_options_menu_keeps_the_text_being_edited() {
+    let (mut bar, _language) = tool_menu_bar("type");
+    let editing = {
+        let mut app = bar.app();
+        app.run("text.create", json!({"x": 20, "y": 80, "text": "Letters"})).unwrap();
+        app.session.apply_actions(vec![vectorcraft_tools::Action::Notify("text.editNew".into())]).unwrap();
+        app.session.set_tool_option("select", &json!({"start": 1, "end": 4}));
+        crate::panels::character::text_editing(&app).expect("the text is being edited")
+    };
+    assert_eq!((editing.1, editing.2), (1, 4), "three characters are selected");
+    // Room for the type, alignment and transform groups too, which show while text is edited.
+    bar.room(egui::vec2(4000.0, 700.0)).settle();
+    let undo = bar.app().session.active().unwrap().history.undo.len();
+    bar.click("New Type Options").settle().click("Show Character Alternates").settle();
+    let app = bar.app();
+    assert!(!app.session.prefs.show_character_alternates, "the row ran");
+    assert_eq!(crate::panels::character::text_editing(&app), Some(editing));
+    assert_eq!(app.session.active().unwrap().history.undo.len(), undo);
+}
+
+/// With no type selected, a narrow bar leaves Snapping out before the New Type Options menu, and the menu before the
+/// Character group.
+#[test]
+fn the_new_type_options_menu_leaves_a_narrow_bar_after_snapping() {
+    let (mut bar, _language) = tool_menu_bar("type");
+    let seen = control_bar_widths(&mut bar, &["Snapping", "New Type Options", "Character:"]);
+    assert!(seen.iter().any(|s| s.iter().all(|shown| *shown)), "a wide bar shows them all");
+    assert!(seen.iter().any(|s| !s[0] && s[1]), "some width shows it without Snapping");
+    assert!(seen.iter().any(|s| !s[1] && s[2]), "some width shows the Character group without it");
+    assert!(seen.iter().all(|s| (!s[0] || s[1]) && (!s[1] || s[2])), "they leave in that order");
 }
 
 /// `window.control.dock {edge}` docks the Control bar to the top or the bottom of the window, or floats it, and the
@@ -4762,7 +5036,11 @@ fn regular_width_tab_titles_widens_the_document_tabs() {
     let mut bar = Shown::new(app, egui::vec2(1600.0, 200.0), tabs_with_views);
     let fonts = |faces: &[EmbeddedFace]| {
         let semibold = Family::named(SEMIBOLD).weight(600);
-        UiFonts::new(&I18nScripts).craft_faces(&vectorcraft_text::INTERFACE_FACES).craft_faces(faces).family(semibold)
+        UiFonts::new(&I18nScripts)
+            .craft_faces(&vectorcraft_text::INTERFACE_FACES)
+            .packed_faces(vectorcraft_text::craft_fonts::packed_interface_faces())
+            .craft_faces(faces)
+            .family(semibold)
     };
     fonts(&[TAB]).install(bar.fixture.ctx());
     let read = |bar: &mut Shown| -> Vec<f32> {

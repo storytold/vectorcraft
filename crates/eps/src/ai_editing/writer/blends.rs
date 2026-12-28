@@ -3,8 +3,8 @@
 //!
 //! The blend's own art on `%_` lines: `0 Ae` (not in an older version's data), a group of its key objects, each with an
 //! `/ArtDictionary` naming it a key (`ShapeBlendPathType` `K`) and its id (`ShapeBlendPathID`, a
-//! letter or digit), and its spine as an unpainted path named the spine (`S`), written only when the
-//! blend has a spine of its own; then its steps drawn, a group on plain lines; then `0 Ae`,
+//! letter or digit), and its spine as an unpainted path named the spine (`S`) with its curve spacing
+//! flag ([`EVEN_ALONG_CURVES_KEY`]) when on; then its steps drawn, a group on plain lines; then `0 Ae`,
 //! the `XP` line of the blend plugin ([`BLEND_PLUGIN`], `1 0 n XP`) and the blend's record, `n` bytes
 //! as hex on `%` lines; then the blend's name in an `/ArtDictionary` and its transparency, as a
 //! group's after its end. The record
@@ -48,8 +48,8 @@ use vectorcraft_doc::{AppearanceItem, ColorMode, Document, Node, NodeId, NodeKin
 use super::{MAX_NEST, Writer, Xy, clip_path, hide, paint_objects_in, texts};
 use crate::ai_ops;
 use crate::import::{
-    BLEND_PLUGIN, MAX_BLEND_KEYS, MAX_BLEND_OBJECTS, MAX_KEY_SLOTS, MAX_TYPED_BLENDS, blend_reads, holds_blend, holds_type, laid_cost, nested_cost,
-    same_steps_scaled, texts_in, type_as_read, wrapped_around,
+    BLEND_PLUGIN, EVEN_ALONG_CURVES_KEY, MAX_BLEND_KEYS, MAX_BLEND_OBJECTS, MAX_KEY_SLOTS, MAX_TYPED_BLENDS, blend_reads, holds_blend, holds_type,
+    laid_cost, nested_cost, same_steps_scaled, texts_in, type_as_read, wrapped_around,
 };
 
 pub(in crate::ai_editing) const BLENDS: &str = "blends with easing, a color shift, start points of their own, Fill to Stroke as Rings, or Blend Stroke Edges, blends that keep contour starts other than the ones the keys match best, blends with geometry effects, an appearance or an opacity mask of their own, blends of objects other than type, paths, compound paths, groups and blends, of type that is threaded, Dynamic Text, scaled by two factors, in a Lab color, painted with a pattern, with attributes the editing copy leaves out or that it holds as outlines, of area type in a document with text wrap options, blends of type in the art of a graph, blends of type with text wrap options or in a group with them in a document with area type, blends of type past 256 or past 1,000 text objects in their key objects, blends of clipping groups whose clipping object is hidden or isn't a path or compound path, of more than 62 key objects, of hidden key objects, of key objects that hold a blend of type or a blend that is written as its steps itself, of key objects with geometry or Pathfinder effects or a group's own fills and strokes, or of key objects the editing copy would change (empty paths or subpaths, paths and compound path members of several subpaths, several fills or strokes, strokes a plain line can't draw, dashes of more than 64 lengths, hidden fills or strokes, fills or strokes other than a color, in a Lab color or with transparency or effects of their own, effects or opacity masks), blends where one key object has a fill or stroke of no paint or a stroke of no width and another has one that draws, blends inside objects with geometry or Pathfinder effects or a group's own fills and strokes, blends whose spine has more than one part, blends whose step count is close to where rounding changes it, blends that would open with other settings or not as they are drawn, blends in opacity masks, pattern tiles, symbols and art cut to a clipping object or nested eight levels deep in art written in place of other objects (symbol instances, live objects, brushed strokes), blends whose art would pass the most objects the reader reads, and blends that hold other blends or that make another number of steps at the reduced scale of a large canvas are written as their steps in the editing data for other apps";
@@ -77,8 +77,8 @@ const HEX_LINE: usize = 60;
 pub(super) struct LiveBlend {
     keys: Vec<Arc<Node>>,
     ids: Vec<String>,
-    /// Its spine part; `None`: the blend has no spine of its own.
-    spine: Option<PathData>,
+    /// The spine part and its curve spacing flag.
+    spine: Option<(PathData, bool)>,
     record: Vec<u8>,
     steps: Vec<Arc<Node>>,
     /// The anchors of the steps between the keys.
@@ -100,10 +100,10 @@ impl Writer<'_> {
     /// Blend `n` as the reader reads it live, or `None` when it would read other settings or none
     /// (the blend is then written as its steps).
     pub(super) fn live_blend(&mut self, n: &Node) -> Option<LiveBlend> {
-        // Hidden lines (pattern tiles, opacity masks), symbols' definitions and art cut to a
-        // clipping object aren't read as live blends. (No blend is written live in a look: a blend's
-        // own look holds its steps, and other styled objects' looks hold no blends.)
-        if self.hidden > 0 || self.in_symbol || self.clip.is_some() || self.nest >= MAX_NEST {
+        // Hidden lines (pattern tiles, opacity masks) but those of a group with an art style, symbols'
+        // definitions and art cut to a clipping object aren't read as live blends. (No blend is
+        // written live in a look, which holds its steps.)
+        if (self.hidden > 0 && !self.at_group()) || self.in_symbol || self.clip.is_some() || self.nest >= MAX_NEST {
             return None;
         }
         // At a large canvas's scale it makes other steps than the ones drawn ([`counted_at_full_size`]).
@@ -269,10 +269,13 @@ impl Writer<'_> {
         }
         let drawn: Vec<Node> = steps.iter().map(|s| Arc::unwrap_or_clone(self.colors_as_written(s.clone()))).collect();
         // The spine part as written: the first subpath of the spine laid out.
-        let part = written.spine.as_ref().and_then(|s| s.subpaths.first()).map(|sp| PathData::single(sp.clone()));
+        let part = written.spine.as_ref().and_then(|s| s.subpaths.first());
+        let curved = part.is_some_and(|s| (0..s.segment_count()).any(|i| !s.segment_is_line(i)));
+        let part = part.map(|sp| (PathData::single(sp.clone()), written.even_along_curves));
         let mut budget = self.blend_budget;
-        let read = blend_reads(keys, &ids, part.as_ref(), &record, &drawn, self.canvas_scale, &mut budget)?;
-        if read != written {
+        let read = blend_reads(keys, &ids, part.as_ref().map(|(path, even)| (path, *even)), &record, &drawn, self.canvas_scale, &mut budget)?;
+        let without_curve_spacing = |spec| BlendSpec { even_along_curves: false, ..spec };
+        if read != written && (curved || without_curve_spacing(read.clone()) != without_curve_spacing(written)) {
             return None;
         }
         // The reader lays out a group's own fill on the group, which matches no fill drawn as art in
@@ -287,7 +290,7 @@ impl Writer<'_> {
             return None;
         }
         self.blend_budget = budget;
-        let read = NodeKind::Blend { children: keys.clone(), spec: Box::new(written) };
+        let read = NodeKind::Blend { children: keys.clone(), spec: Box::new(read) };
         Some(LiveBlend { keys: given.clone(), ids, spine: part, record, steps, copies, read, inner })
     }
 
@@ -364,7 +367,7 @@ impl Writer<'_> {
         // Its strokes and effects are scaled here, and those of its unlinked opacity masks where the
         // masks are written ([`Self::mask_art_in_layer`]).
         crate::ai_editing::unmark_design_copies(&mut art);
-        crate::import::scale_art(Arc::make_mut(&mut art), 1.0 / self.canvas_scale);
+        crate::import::scale_art(Arc::make_mut(&mut art), 1.0 / self.canvas_scale, true);
         self.node(&art);
         (self.full_size, self.full_size_drawn) = outer;
     }
@@ -512,9 +515,13 @@ impl Writer<'_> {
             }
             self.blend_role = None;
             self.blend_level = level;
-            if let Some(spine) = &b.spine {
+            if let Some((spine, even_along_curves)) = &b.spine {
                 self.plain_object(spine, FillRule::NonZero, None, None, Xy::OPAQUE);
-                self.body.push_str("%_/ArtDictionary :\n%_(S) /String (ShapeBlendPathType) ,\n%_;\n%_\n");
+                self.body.push_str("%_/ArtDictionary :\n%_(S) /String (ShapeBlendPathType) ,\n");
+                if *even_along_curves {
+                    let _ = writeln!(self.body, "%_1 /Bool ({EVEN_ALONG_CURVES_KEY}) ,");
+                }
+                self.body.push_str("%_;\n%_\n");
             }
             self.line("U");
             self.line("9 () XW");

@@ -6,8 +6,11 @@ use super::{
 use super::{AntiAlias, Pixmap, single_threaded_context};
 use crate::paint;
 use crate::text_geom::{GlyphPlacement, RunItems};
+use crate::thin::Outline;
 use crate::{MAX_RASTER_SIDE, TypeAntiAlias, TypeEdgeEntry};
+use std::borrow::Cow;
 use vectorcraft_doc::overprint::{DiscardWhite, is_white};
+use vectorcraft_doc::symbol_overrides::shared_art_in_images;
 
 impl PlacedEntry {
     /// Whether the placement still has the same source art, font inputs and retained stain.
@@ -20,11 +23,14 @@ impl PlacedEntry {
 
 impl Renderer {
     /// The type path of type `n` with its own fills and strokes ([`Node::type_path_shape`]), which
-    /// paint behind the characters.
+    /// paint behind the characters. One with effects that apply through its art, such as Crop Marks,
+    /// draws that art, as any path does ([`Self::draw_object_fx`]).
     pub(super) fn draw_type_path(&mut self, ctx: &mut RenderContext, f: &Frame, n: &Node) {
-        if let Some(shape) = n.type_path_shape()
-            && let NodeKind::Path { path, rule, .. } = &shape.kind
-        {
+        let Some(shape) = n.type_path_shape() else { return };
+        if fx::has_object_fx(&shape) {
+            return self.draw_object_fx(ctx, f, &Arc::new(shape), false);
+        }
+        if let NodeKind::Path { path, rule, .. } = &shape.kind {
             self.draw_shape(ctx, f, &shape, &path.to_bezpath(), *rule);
         }
     }
@@ -48,14 +54,18 @@ impl Renderer {
     pub(crate) fn draw_outlined_type_highlights(&mut self, ctx: &mut RenderContext, f: &Frame, a: &Arc<Node>) {
         let NodeKind::Text(t) = &a.kind else { return };
         let t = &*f.doc.inline_resolved(t);
-        let g = self.text_geom_of(a, t).0;
+        let g = match f.text_snap(t) {
+            Some(xf) => Arc::new(text_geom_snapped(t, Some(xf))),
+            None => self.text_geom_of(a, t).0,
+        };
         draw_highlights(ctx, f, t, &g);
     }
 
     /// Draw the inline graphics of type `t` (laid out in `g`): each symbol's art through the
     /// normal node path, placed by the layout (inside the text's own transparency group, so its
-    /// opacity and blend mode apply). A missing symbol draws nothing.
-    fn draw_inlines(&mut self, ctx: &mut RenderContext, f: &Frame, t: &TextObject, g: &TextGeom) {
+    /// opacity and blend mode apply). The images that the art places count those around the type `n`
+    /// ([`shared_art_in_images`]). A missing symbol draws nothing.
+    fn draw_inlines(&mut self, ctx: &mut RenderContext, f: &Frame, n: &Node, t: &TextObject, g: &TextGeom) {
         if g.inlines.is_empty() && !t.runs.iter().any(|r| r.inline.is_some()) {
             return;
         }
@@ -72,7 +82,11 @@ impl Renderer {
             let Some(art) = t.runs.get(ig.run).and_then(|r| r.inline.as_ref()) else { continue };
             let Some(sym) = f.symbols.symbol(&art.symbol) else { continue };
             let placement = f.doc.inline_placement(&art.symbol, t.xf * ig.xf);
-            let (node, kept) = self.placed_art(&sym.art, placement.xf, Some(placement.stroke_scale), None);
+            let (node, kept) = match shared_art_in_images(&sym.art, n) {
+                // The key of kept art does not tell the images around the type apart.
+                Some(counted) => (place(&counted, placement.xf, Some(placement.stroke_scale), None), false),
+                None => self.placed_art(&sym.art, placement.xf, Some(placement.stroke_scale), None),
+            };
             let source = f.source_symbol(&art.symbol).map(|sym| crate::frame::SourceArt::inline(&sym.art, f.unseparated_art));
             let frame = Frame { unseparated_art: source.as_ref().map(|art| art as &dyn crate::frame::SourceNodes).or(f.unseparated_art), ..*f };
             self.draw_placed_art(ctx, &frame, &node, kept);
@@ -308,7 +322,7 @@ impl Renderer {
             for art in g.colours.iter() {
                 self.draw_colour_glyph(ctx, f, art, t.xf);
             }
-            self.draw_inlines(ctx, f, t, g);
+            self.draw_inlines(ctx, f, n, t, g);
             return;
         }
         let tb = t.xf.transform_rect_bbox(g.bounds);
@@ -381,17 +395,16 @@ impl Renderer {
                 && gradient.contour().is_some()
             {
                 overprint(ctx, run.style.overprint_fill);
-                self.draw_contour(ctx, f, gradient, path, FillRule::NonZero, true);
+                self.draw_contour(ctx, f, gradient, path, FillRule::NonZero, (true, false));
             } else {
                 let blend = darken(overprint_fill);
                 let probed = f.probes_paint(fill, blend);
                 overprint(ctx, overprint_fill && !probed);
                 let mut draw = |r: &mut Self, ctx: &mut RenderContext, f: &Frame| {
                     ctx.set_transform(f.view * t.xf);
-                    ctx.set_fill_rule(peniko::Fill::NonZero);
                     if paint::set_fill_paint(ctx, fill, g.bounds, f, r) {
                         r.fold_alpha(ctx, f.ink, fill);
-                        ctx.fill_path(path);
+                        r.fill_shown(ctx, f, Cow::Borrowed(path), Outline::Fill(FillRule::NonZero));
                     }
                 };
                 if probed {
@@ -425,7 +438,7 @@ impl Renderer {
             }
         }
         overprint(ctx, false);
-        self.draw_inlines(ctx, f, t, g);
+        self.draw_inlines(ctx, f, n, t, g);
         if let Some(all) = &all {
             self.draw_text_items(ctx, f, n, above, (all, stroke_all.as_ref().unwrap_or(all)), tb);
         }
@@ -529,7 +542,7 @@ impl Renderer {
         let linear = fx::linear_key(output);
         let shift = output.translation();
         let settings = (t.anti_alias, threshold, f.opts.anti_alias, f.opts.precise, self.alpha.to_bits());
-        let inputs = own.then(|| self.raster_inputs(f, n, fx::Reads::of(n)));
+        let inputs = own.then(|| self.on_own_pixels(|r| r.raster_inputs(f, n, fx::Reads::of(n))));
         let whole = |v: f64| (v - v.round()).abs() < 1e-6;
         let kept = inputs.as_ref().and_then(|inputs| {
             let e = self.type_edges.get(&key, self.stamp)?;
@@ -543,19 +556,20 @@ impl Renderer {
                     crate::effects::stroke::note_lobe_fallback();
                 }
                 e.nesting.note();
-                fx::add_rasterize_band_fallbacks(e.rasterize_band_fallbacks);
-                (e.image.clone(), ox, oy, e.contour_fallbacks, e.band_pixels.clone())
+                e.warnings.replay();
+                (e.image.clone(), ox, oy, e.contours, e.band_pixels.clone())
             })
         });
         let (image, ox, oy) = match kept {
-            Some((image, x, y, fallbacks, band_pixels)) => {
-                self.stats.contour_fallbacks += fallbacks;
+            Some((image, x, y, contours, band_pixels)) => {
+                self.stats.add_contours(contours);
                 self.replay_band_pixels(&band_pixels);
                 (image, x, y)
             }
             None => {
-                let before = self.stats.contour_fallbacks;
-                let (band_fallbacks, work_fallbacks) = (fx::rasterize_band_fallbacks(), fx::band_work_fallbacks());
+                let before = self.stats.contours();
+                let sized = (self.stats.drafted, self.stats.view_sized);
+                let (warnings, work_fallbacks) = (crate::paint::DrawMark::now(), fx::band_work_fallbacks());
                 let (((pm, lobe_fallback), nesting), band_pixels) = self.record_band_pixels(|r| {
                     crate::pattern::with_nesting(|| {
                         crate::effects::stroke::with_lobe_fallback(|| r.draw_type_pixels(&frame, n, t, g, geom_kept, (w, h), threshold))
@@ -563,10 +577,13 @@ impl Renderer {
                 });
                 self.stats.type_edges += 1;
                 let image = Arc::new(pm);
-                // Type whose pattern tiles depend on the frame's remaining band work is not kept.
-                if let Some(inputs) = inputs.filter(|_| fx::band_work_fallbacks() == work_fallbacks) {
+                // Type whose pattern tiles depend on the frame's remaining band work is not kept, nor is
+                // type drawn with a draft of its contour gradient or with cells that depend on the
+                // frame's size.
+                let same_size = (self.stats.drafted, self.stats.view_sized) == sized;
+                if let Some(inputs) = inputs.filter(|_| fx::band_work_fallbacks() == work_fallbacks && same_size) {
                     let bytes = usize::from(w) * usize::from(h) * 4 + lru::node_bytes(n);
-                    let contour_fallbacks = self.stats.contour_fallbacks - before;
+                    let contours = self.stats.contours_since(before);
                     let e = TypeEdgeEntry {
                         node: n.clone(),
                         linear,
@@ -577,8 +594,8 @@ impl Renderer {
                         lobe_fallback,
                         nesting,
                         image: image.clone(),
-                        contour_fallbacks,
-                        rasterize_band_fallbacks: fx::rasterize_band_fallbacks().wrapping_sub(band_fallbacks),
+                        contours,
+                        warnings: warnings.warnings(),
                         band_pixels,
                     };
                     self.type_edges.insert(key, e, bytes, self.stamp);
@@ -622,11 +639,8 @@ impl Renderer {
         let draw = |r: &mut Self, frame: &Frame, n: &Node, t: &TextObject| {
             let mut off = single_threaded_context(w, h);
             off.set_aliasing_threshold(threshold);
-            r.inside_layer(|r| r.draw_text_geom(&mut off, frame, n, t, g, kept));
-            off.flush();
-            let mut pm = Pixmap::new(w, h);
-            off.render_with(&mut pm, &mut r.resources, r.raster);
-            pm
+            let settings = r.raster;
+            r.on_own_pixels(|r| r.render_apart(&mut off, settings, |r, off| r.draw_text_geom(off, frame, n, t, g, kept)))
         };
         let mut sharp = TextObject { anti_alias: TypeAntiAlias::Sharp, ..t.clone() };
         // The edge method runs only for knockout paint. Coverage uses black as a proxy for it.
@@ -672,9 +686,9 @@ impl Renderer {
             // The coverage leaves out the opacity folded in from the object the type is drawn in
             // (a translucent brushed path), which the pixels already take.
             let folded = std::mem::replace(&mut r.alpha, 1.0);
-            let fallbacks = r.stats.contour_fallbacks;
+            let contours = r.stats.contours();
             let covered = draw(r, frame, &inked, &ink);
-            r.stats.contour_fallbacks = fallbacks;
+            r.stats.restore_contours(contours);
             r.alpha = folded;
             for (p, c) in pm.data_mut().iter_mut().zip(covered.data()) {
                 *p = edge_pixel(*p, c.a, t.anti_alias);
@@ -735,10 +749,9 @@ impl Renderer {
                         if let vectorcraft_color::Paint::Gradient(g) = &fl.paint
                             && g.contour().is_some()
                         {
-                            r.draw_contour(ctx, f, g, all, FillRule::NonZero, true);
+                            r.draw_contour(ctx, f, g, all, FillRule::NonZero, (true, false));
                         } else if paint::set_fill_paint(ctx, &fl.paint, tb, f, r) {
-                            ctx.set_fill_rule(peniko::Fill::NonZero);
-                            ctx.fill_path(all);
+                            r.fill_shown(ctx, f, Cow::Borrowed(all), Outline::Fill(FillRule::NonZero));
                         }
                     });
                 }
@@ -780,7 +793,7 @@ impl Renderer {
         };
         let sx = image.width as f64 / pm.width().max(1) as f64;
         let sy = image.height as f64 / pm.height().max(1) as f64;
-        let quality = if f.opts.smooth_images { peniko::ImageQuality::Medium } else { peniko::ImageQuality::Low };
+        let quality = if f.opts.smooths_image(f.view * xf) { peniko::ImageQuality::Medium } else { peniko::ImageQuality::Low };
         ctx.set_paint(vello_cpu::Image {
             image: vello_cpu::ImageSource::Pixmap(pm),
             sampler: peniko::ImageSampler { quality, ..Default::default() },
