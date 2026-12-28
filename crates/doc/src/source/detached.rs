@@ -33,6 +33,7 @@ impl OpenFile {
             head: Vec::new(),
             whole: OnceLock::new(),
             read: Arc::clone(&self.read),
+            failed: Arc::clone(&self.failed),
         };
         Ok(DetachedReader { file, at: 0, buffer: Vec::new(), buffer_at: 0 })
     }

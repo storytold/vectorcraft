@@ -24723,11 +24723,12 @@ A file that is not a PSD or PSB file is an error.
 resources and layer records, then the image data in use. With layers requested and no `layerComp`, VectorCraft
 tries to decode the merged image only if named spot channels open as plates, the spot channels are damaged,
 the file has no layers, or its layers can't be read. `document.psdInfo` and PSD Import Options decode no pixels.
-A file that changes during the initial read opens nothing. If it changes before its inks are read again for
+A file that changes while it is read in parts opens nothing. If it changes before its inks are read again for
 new color settings, it keeps the colors from the first read and adds a note. `file.place` reads the whole file
 first. So does `document.open` when given `pages`, `page`, `cropTo`, `crop`, `password`, `textAs`, `editingData`,
 `legacyNameEncoding`, `linkPages`, `colorMode`, `profileChoice`, `dxf`, `text`, `importer`, or `params`.
 `null` and empty objects count as omitted. `layers`, `hiddenLayers`, `layerComp`, and `importSlices` allow reads in parts.
+This only decides how the file is read. The values are still checked, so `layers: {}` is an error.
 
 `importSlices` brings a PSD or PSB file's slices in as user slices (Object › Slice), which Save for Web exports.
 The [PSD import options](https://helpx.adobe.com/illustrator/desktop/add-and-import-files/import-from-other-apps/photoshop-import-options.html)
@@ -30650,7 +30651,8 @@ long and thin that, in its own proportions, a side is less than 0.1% of the surf
 
 - `object.mockup.set {id?, corners?, bend?, placement?, strength?}` changes the surface and the artwork's place on it. A
   value left out stays, and so does a corner given as `null` and a value given as `object.mockup.info` reports it, which
-  rounds to six decimals. A call that changes nothing records no undo step.
+  rounds to six decimals. That includes a `strength` of `null` without a relief, where a number is an error. A call that
+  changes nothing records no undo step.
 - `object.mockup.relief {id?, source, depth?, strength?}` lets the artwork follow the relief of the surface: `photo`
   reads the folds that the light and dark of the photo show, and `depth` reads the image `depth` as a depth picture of
   the same view, white nearest. The Mockup keeps what it read, so the depth picture can be deleted. `none` makes the

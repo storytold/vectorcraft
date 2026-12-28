@@ -56,6 +56,9 @@ const MAX_COLUMN_BYTES: usize = if cfg!(test) { 4 << 10 } else { 1 << 20 };
 /// are drawn. It is more than once because an item that draws nothing, such as an image without a file,
 /// leaves its share to the ones after it.
 const KEPT_ITEMS: usize = 2;
+/// How many differently turned or scaled copies of blocks that are left out of a drawing read in batches
+/// are kept before the art up to them is measured.
+const MAX_LEFT_OUT: usize = if cfg!(test) { 100 } else { 100_000 };
 /// The longest font family a text style may name; a longer one is not a font, and is set in the
 /// default.
 const MAX_FAMILY_BYTES: usize = 256;
@@ -200,10 +203,52 @@ fn item_cost(it: &Item) -> Cost {
 #[derive(Default)]
 struct Art {
     items: Vec<Item>,
+    /// How many of the items are in `bounds`.
+    measured: usize,
+    /// The copies of blocks that were left out past the limits and are not in `bounds` yet.
+    left_out: Vec<LeftOut>,
+    /// Where each block with one linear part is in `left_out`.
+    places: HashMap<(String, [u64; 4]), usize>,
     /// Of the items, and of those left out past the limits.
     bounds: Option<Rect>,
     /// What the items added in batches take ([`item_cost`]).
     cost: Cost,
+}
+
+/// Copies of one block, turned and scaled alike, that a drawing read in batches has no room for. They
+/// still place the drawing.
+struct LeftOut {
+    /// How many items were kept before the first of them.
+    before: usize,
+    block: String,
+    /// The first four numbers of their transforms.
+    linear: [f64; 4],
+    /// The box of the points that they are moved to.
+    offsets: Rect,
+}
+
+impl Art {
+    /// Notes where the copies that `insert` makes of its block are, without looking at the block: the
+    /// blocks are converted once all the entities are, in the order they are in, as for a drawing in
+    /// memory. The limit on the copies of array inserts then leaves out the same ones.
+    fn leave_out(&mut self, insert: InsertItem) {
+        let InsertItem { block, cells, .. } = insert;
+        let parts = |cell: &Affine| {
+            let [a, b, c, d, x, y] = cell.as_coeffs();
+            ([a, b, c, d], Point::new(x, y))
+        };
+        for alike in cells.chunk_by(|a, b| parts(a).0 == parts(b).0) {
+            let Some(first) = alike.first() else { continue };
+            let (linear, at) = parts(first);
+            let offsets = alike.iter().fold(Rect::from_points(at, at), |all, cell| all.union_pt(parts(cell).1));
+            let next = self.left_out.len();
+            let place = *self.places.entry((block.clone(), linear.map(f64::to_bits))).or_insert(next);
+            match self.left_out.get_mut(place) {
+                Some(kept) => kept.offsets = kept.offsets.union(offsets),
+                None => self.left_out.push(LeftOut { before: self.items.len(), block: block.clone(), linear, offsets }),
+            }
+        }
+    }
 }
 
 /// A drawing as a document.
@@ -473,12 +518,59 @@ impl<'d, 'a> Build<'d, 'a> {
                 self.add_art(&mut art, &block);
             }
         }
-        art.bounds = art.items.iter().fold(art.bounds, |acc, it| craft_geom::union_opt(acc, self.item_bounds(it, 0)));
+        self.measure(&mut art);
         Ok(art)
     }
 
+    /// Adds the items of `art` and the copies of blocks left out of it that are not measured yet to its
+    /// bounds, in the order they are in the drawing.
+    fn measure(&mut self, art: &mut Art) {
+        art.places.clear();
+        let mut left_out = std::mem::take(&mut art.left_out).into_iter().peekable();
+        let measured = std::mem::replace(&mut art.measured, art.items.len());
+        for (i, it) in art.items.iter().enumerate().skip(measured) {
+            while let Some(left) = left_out.next_if(|left| left.before <= i) {
+                art.bounds = craft_geom::union_opt(art.bounds, self.left_out_bounds(&left));
+            }
+            art.bounds = craft_geom::union_opt(art.bounds, self.item_bounds(it, 0));
+        }
+        for left in left_out {
+            art.bounds = craft_geom::union_opt(art.bounds, self.left_out_bounds(&left));
+        }
+    }
+
+    /// The bounds of the copies `left`, in world coordinates.
+    fn left_out_bounds(&mut self, left: &LeftOut) -> Option<Rect> {
+        let block = self.block_bounds(&left.block, 0)?;
+        let [a, b, c, d] = left.linear;
+        let at = |x, y| Affine::new([a, b, c, d, x, y]).transform_rect_bbox(block);
+        let all = at(left.offsets.x0, left.offsets.y0).union(at(left.offsets.x1, left.offsets.y1));
+        [all.x0, all.y0, all.x1, all.y1].iter().all(|v| v.is_finite()).then_some(all)
+    }
+
+    /// Adds `it`, an insert that is past the limits of a drawing read in batches with the text of its
+    /// attributes, to `art` without them, as an insert is drawn whose attributes there is no room for.
+    /// Without `room` for the insert itself, only its copies' places are kept. At [`MAX_LEFT_OUT`] of
+    /// those, the art so far is measured to make room for more.
+    fn add_bare_insert(&mut self, art: &mut Art, mut it: Item, room: bool) {
+        let Geom::Insert(insert) = &mut it.geom else { return };
+        for attrib in std::mem::take(&mut insert.attribs) {
+            art.bounds = craft_geom::union_opt(art.bounds, self.item_bounds(&attrib, 0));
+        }
+        if room {
+            art.cost = art.cost.plus(item_cost(&it));
+            art.items.push(it);
+        } else if let Geom::Insert(insert) = it.geom {
+            if art.left_out.len() >= MAX_LEFT_OUT {
+                self.measure(art);
+            }
+            art.leave_out(insert);
+        }
+    }
+
     /// Converts `records` and adds them to the items of `art`. Past [`KEPT_ITEMS`] times the limits of an
-    /// import they only add to its bounds, which place the drawing.
+    /// import they only add to its bounds, which place the drawing, but for an insert whose attributes
+    /// alone have too much text.
     fn add_art(&mut self, art: &mut Art, records: &[EntityRecord<'_>]) {
         for it in self.conv.items(records) {
             let cost = art.cost.plus(item_cost(&it));
@@ -488,6 +580,11 @@ impl<'d, 'a> Build<'d, 'a> {
                 (cost.text_bytes > KEPT_ITEMS * MAX_TEXT_BYTES, TOO_MUCH_TEXT),
             ];
             if let Some((_, warning)) = limit.into_iter().find(|(past, _)| *past) {
+                if matches!(it.geom, Geom::Insert(_)) {
+                    self.warn(warning);
+                    self.add_bare_insert(art, it, warning == TOO_MUCH_TEXT);
+                    continue;
+                }
                 self.warn(warning);
                 art.bounds = craft_geom::union_opt(art.bounds, self.item_bounds(&it, 0));
                 continue;
@@ -2171,5 +2268,84 @@ mod tests {
         line.line_to((1.0, 1.0));
         line.line_to((0.0, 1.0));
         assert!(b.path(&line, Look::Line, 0.0, &p, Affine::IDENTITY, &inh).is_some());
+    }
+
+    /// A drawing of blocks, each its name and its entities, and of the entities `art`. The block `C` holds
+    /// a line.
+    fn drawing(blocks: &[(&str, &str)], art: &str) -> String {
+        let line = [("C", "  0\nLINE\n  8\n0\n 10\n0\n 20\n0\n 11\n1\n 21\n1\n")];
+        let block = |(name, art): &(&str, &str)| format!("  0\nBLOCK\n  8\n0\n  2\n{name}\n 70\n0\n 10\n0\n 20\n0\n{art}  0\nENDBLK\n");
+        let blocks: String = line.iter().chain(blocks).map(block).collect();
+        format!("  0\nSECTION\n  2\nBLOCKS\n{blocks}  0\nENDSEC\n  0\nSECTION\n  2\nENTITIES\n{art}  0\nENDSEC\n  0\nEOF\n")
+    }
+
+    /// Checks two boxes within what adding numbers in another order changes.
+    fn assert_same_box(a: Option<Rect>, b: Option<Rect>) {
+        let (a, b) = (a.unwrap(), b.unwrap());
+        assert!([a.x0 - b.x0, a.y0 - b.y0, a.x1 - b.x1, a.y1 - b.y1].iter().all(|d| d.abs() < 1e-6), "{a:?} {b:?}");
+    }
+
+    /// An array of 10,000 copies of the block `C`.
+    const ARRAY: &str = "  0\nINSERT\n  8\n0\n  2\nC\n 70\n100\n 71\n100\n 44\n2\n 45\n2\n";
+
+    /// How many copies the array of block `A` makes.
+    fn copies_in_a(b: &mut Build<'_, '_>) -> usize {
+        let items = b.block("A").unwrap();
+        let Geom::Insert(insert) = &items[0].geom else { panic!("an insert") };
+        insert.cells.len()
+    }
+
+    /// Past the number of copies that are noted, the ones left out still place the drawing, and their
+    /// blocks are looked at in the order of the drawing.
+    #[test]
+    fn the_notes_of_the_inserts_left_out_are_limited() {
+        let turned = |i: usize| format!("  0\nINSERT\n  8\n0\n  2\nC\n 10\n{}\n 50\n{}\n", i * 10, i as f64 / 4.0);
+        let turned: String = (0..MAX_LEFT_OUT + 4).map(turned).collect();
+        let inserts = format!("  0\nINSERT\n  8\n0\n  2\nA\n{turned}  0\nINSERT\n  8\n0\n  2\nB\n 10\n500\n");
+        let dxf = drawing(&[("A", ARRAY), ("B", &ARRAY.repeat(200))], &inserts);
+        let tags = craft_dxf::parse(dxf.as_bytes()).unwrap();
+        let d = Drawing::read(craft_dxf::model::Document::read(&tags));
+        let o = ImportOptions::default();
+        let records = d.layout_records(d.layout(reader::MODEL).unwrap());
+        let mut whole = Build::new(&d, &o);
+        let mut all = Art { items: whole.conv.items(&records), ..Art::default() };
+        whole.measure(&mut all);
+
+        let mut b = Build::new(&d, &o);
+        let mut art = Art::default();
+        art.cost.nodes = KEPT_ITEMS * MAX_NODES;
+        b.add_art(&mut art, &records);
+        assert_eq!((art.items.len(), art.left_out.len(), art.places.len()), (0, 6, 6));
+        b.measure(&mut art);
+        assert_eq!((copies_in_a(&mut whole), copies_in_a(&mut b)), (10_000, 10_000));
+        assert_same_box(art.bounds, all.bounds);
+    }
+
+    /// The copies that the array inserts of a drawing may make go to the blocks in the order they are
+    /// placed in, also when the insert of a later block is left out past the limits.
+    #[test]
+    fn an_insert_left_out_takes_no_array_copies_from_the_ones_before_it() {
+        let inserts = "  0\nINSERT\n  8\n0\n  2\nA\n  0\nINSERT\n  8\n0\n  2\nB\n 10\n500\n 50\n90\n";
+        // The block B has as many copies as all array inserts may make together.
+        let dxf = drawing(&[("A", ARRAY), ("B", &ARRAY.repeat(200))], inserts);
+        let tags = craft_dxf::parse(dxf.as_bytes()).unwrap();
+        let d = Drawing::read(craft_dxf::model::Document::read(&tags));
+        let o = ImportOptions::default();
+        let records = d.layout_records(d.layout(reader::MODEL).unwrap());
+        assert_eq!(records.len(), 2);
+
+        let mut whole = Build::new(&d, &o);
+        let mut all = Art { items: whole.conv.items(&records), ..Art::default() };
+        whole.measure(&mut all);
+
+        let mut b = Build::new(&d, &o);
+        let mut art = Art::default();
+        b.add_art(&mut art, &records[..1]);
+        art.cost.nodes = KEPT_ITEMS * MAX_NODES;
+        b.add_art(&mut art, &records[1..]);
+        assert_eq!((art.items.len(), art.left_out.len(), art.bounds), (1, 1, None));
+        b.measure(&mut art);
+        assert_eq!((copies_in_a(&mut whole), copies_in_a(&mut b)), (10_000, 10_000));
+        assert_same_box(art.bounds, all.bounds);
     }
 }

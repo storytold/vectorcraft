@@ -134,6 +134,26 @@ fn art_left_out_of_a_drawing_read_in_batches_still_places_it() {
     assert!(r.warnings.iter().any(|w| w.contains("64 MB of text")), "{:?}", r.warnings);
 }
 
+/// An insert whose attributes have more text than is left is drawn without them.
+#[test]
+fn an_insert_with_too_much_text_is_kept_without_it_in_batches() {
+    // The first text leaves no room for the attribute when the drawing is drawn, and both leave none
+    // when its items are kept.
+    let (long, tag) = ("x".repeat(60 << 10), "x".repeat(10 << 10));
+    let text = [(0, "TEXT"), (8, "0"), (10, "0"), (20, "0"), (40, "5"), (1, long.as_str())];
+    let mut blocks = vec![(0, "BLOCK"), (8, "0"), (2, "*U1"), (70, "1"), (10, "0"), (20, "0")];
+    blocks.extend(LINE);
+    blocks.push((0, "ENDBLK"));
+    let mut entities = text.repeat(2);
+    entities.extend([(0, "INSERT"), (8, "0"), (66, "1"), (2, "*U1"), (10, "20"), (20, "30")]);
+    entities.extend([(0, "ATTRIB"), (8, "0"), (10, "20"), (20, "30"), (40, "5"), (1, tag.as_str()), (2, "TAG"), (70, "0"), (0, "SEQEND")]);
+    let r = alike(&file(&[("BLOCKS", &blocks), ("ENTITIES", &entities)]), &ImportOptions::default());
+    assert!(r.warnings.iter().any(|w| w.contains("64 MB of text")), "{:?}", r.warnings);
+    // One of the two texts, and the block.
+    let shown: Vec<_> = r.document.layers.iter().map(|layer| layer.children().map_or(0, |art| art.len())).collect();
+    assert_eq!(shown.iter().sum::<usize>(), 2, "{shown:?}");
+}
+
 /// The leaders and regions of a drawing don't count for what `document.dxfInfo` reads of it.
 #[test]
 fn the_layouts_of_a_drawing_of_many_leaders_are_read_in_little_room() {

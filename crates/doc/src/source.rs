@@ -7,7 +7,8 @@
 //! Every read of a file on disk checks for a cancel ([`crate::cancel::check`]) and reports the bytes
 //! read ([`crate::cancel::progress`], as [`READ_STEP`]). A reader ends with [`Source::finish`], which
 //! fails when the file was changed, replaced or removed since it was opened: what was read may then
-//! mix two versions of it.
+//! mix two versions of it. It also fails when the system couldn't read a part of the file, whatever the
+//! reader made of that, and when the read was canceled.
 
 use std::fs::{File, Metadata};
 use std::io::{self, Read};
@@ -112,6 +113,8 @@ pub struct OpenFile {
     whole: OnceLock<Arc<Vec<u8>>>,
     /// The bytes read so far, for the progress.
     read: Arc<AtomicU64>,
+    /// The first error that the system gave for a read of it, which [`Source::finish`] gives again.
+    failed: Arc<OnceLock<(io::ErrorKind, String)>>,
 }
 
 impl OpenFile {
@@ -128,7 +131,8 @@ impl OpenFile {
             return Err(not_a_file());
         }
         let version = Version::of(&meta);
-        let mut open = Self { file, path: path.to_owned(), version, head: Vec::new(), whole: OnceLock::new(), read: Arc::default() };
+        let mut open =
+            Self { file, path: path.to_owned(), version, head: Vec::new(), whole: OnceLock::new(), read: Arc::default(), failed: Arc::default() };
         open.head = open.read_vec(0, version.len.min(HEAD as u64))?;
         // A caller may go by the first bytes alone and never finish the source.
         open.unchanged()?;
@@ -165,6 +169,7 @@ impl OpenFile {
             head: self.head.clone(),
             whole: OnceLock::new(),
             read: Arc::default(),
+            failed: Arc::default(),
         })
     }
 
@@ -174,7 +179,10 @@ impl OpenFile {
             cancel::check()?;
             read_exact_at(&self.file, part, at).map_err(|e| match e.kind() {
                 io::ErrorKind::UnexpectedEof => SourceError::Changed,
-                _ => SourceError::Io(e),
+                kind => {
+                    self.failed.get_or_init(|| (kind, e.to_string()));
+                    SourceError::Io(e)
+                }
             })?;
             let n = part.len() as u64;
             at += n;
@@ -311,14 +319,18 @@ impl<'a> Source<'a> {
         SourceReader { source: self, at }
     }
 
-    /// Checks whether the file changed during the read and reports final progress.
-    /// Call this after decoding, even if decoding fails.
+    /// Checks whether the file changed or a read of it failed, reports final progress, and checks for a
+    /// cancel that came with that report. Call this after decoding, even if decoding fails.
     pub fn finish(self) -> Result<(), SourceError> {
         match self {
             Self::File(file) => {
                 file.unchanged()?;
+                if let Some((kind, why)) = file.failed.get() {
+                    return Err(SourceError::Io(io::Error::new(*kind, why.as_str())));
+                }
                 // The parts that the reader left out don't keep the progress short of the end.
                 cancel::progress(file.len(), file.len(), READ_STEP);
+                cancel::check()?;
                 Ok(())
             }
             Self::Borrowed(_) | Self::Shared(_) => Ok(()),
@@ -501,6 +513,42 @@ mod tests {
         cancel::scope(&cancel::CancelToken::new(), Some(sink), || Source::File(&open).finish()).unwrap();
         let end = bytes.len() as u64;
         assert_eq!(last.get(), (end, end));
+    }
+
+    #[test]
+    fn a_cancel_at_the_final_report_cancels_the_read() {
+        let (_dir, path, _) = file_of(HEAD * 2);
+        let open = OpenFile::open(&path).unwrap();
+        let token = cancel::CancelToken::new();
+        let raised = token.clone();
+        let sink: cancel::ProgressSink = Rc::new(move |_, _, _| raised.cancel());
+        let finished = cancel::scope(&token, Some(sink), || Source::File(&open).finish());
+        assert!(matches!(finished, Err(SourceError::Cancelled)), "{finished:?}");
+    }
+
+    /// A reader can take a failed read for a damaged file and read the file another way. The error is
+    /// still that of the whole read, also when later reads succeed.
+    #[test]
+    fn a_read_that_failed_is_the_error_of_the_file() {
+        for detached in [false, true] {
+            let (_dir, path, bytes) = file_of(HEAD * 2);
+            let end = bytes.len() as u64;
+            let mut open = OpenFile::open(&path).unwrap();
+            // Nothing can be read through a handle that only writes.
+            let readable = std::mem::replace(&mut open.file, File::options().append(true).open(&path).unwrap());
+            let read = if detached {
+                open.detached().unwrap().read(&mut [0; 9]).map(drop).map_err(SourceError::from)
+            } else {
+                Source::File(&open).read_at(0, end).map(drop)
+            };
+            let Err(SourceError::Io(why)) = read else { panic!("detached {detached}: {read:?}") };
+            open.file = readable;
+            assert_eq!(Source::File(&open).read_at(0, end).unwrap(), Some(bytes), "detached {detached}");
+            let finished = Source::File(&open).finish();
+            let Err(SourceError::Io(kept)) = finished else { panic!("detached {detached}: {finished:?}") };
+            assert_eq!((kept.kind(), kept.to_string()), (why.kind(), why.to_string()), "detached {detached}");
+            assert!(Source::File(&open.again().unwrap()).finish().is_ok(), "detached {detached}: another read of the file");
+        }
     }
 
     #[test]

@@ -577,6 +577,20 @@ fn only_plot_files_are_taken_for_hpgl() {
     let long = [&b"\x1b%-12345X"[..], &b"@PJL COMMENT a job line of some length\r\n".repeat(400), b"\x1bE\x1b%0BIN;SP1;PD100,0;"].concat();
     assert!(long.len() > 16_000 && is_hpgl(&long));
     assert_eq!(leaves(&plot_bytes(&long).document).len(), 1);
+    // The first bytes don't tell it before the first instruction.
+    let first = long.len() - b"IN;SP1;PD100,0;".len();
+    for (end, prolog) in [(1, true), (9, true), (5_000, true), (first, true), (first + 1, true), (first + 2, false), (long.len(), false)] {
+        assert_eq!(ends_in_prolog(&long[..end]), prolog, "{end} bytes");
+        assert_eq!(ends_in_prolog(&[&b"\r\n "[..], &long[..end]].concat()), prolog, "{end} bytes after a blank line");
+    }
+    assert!(!ends_in_prolog(b"") && !ends_in_prolog(b"head") && !ends_in_prolog(b"@PJL COMMENT\n"));
+    assert!(!ends_in_prolog(b"\x1b%-12345X@PJL\r\n%PDF-1.7"));
+    // A device control sequence may be cut before the colon that ends it.
+    let control = b"\x1b.(\x1b.M500;10;:IN;SP1;";
+    for (end, prolog) in [(3, true), (6, true), (8, true), (11, true), (12, true), (13, true), (14, true), (15, true), (16, false)] {
+        assert_eq!(ends_in_prolog(&control[..end]), prolog, "{end} bytes of a device control sequence");
+    }
+    assert!(!ends_in_prolog(b"\x1b.M500 m") && !ends_in_prolog(&[&b"\x1b.M"[..], &[b'1'; 80]].concat()));
     // Instructions of any kind may follow the first eight, garbage included.
     assert!(is_hpgl(b"IN;SP1;PU;PD;PU;PD;PU;PD;hello world"));
 }

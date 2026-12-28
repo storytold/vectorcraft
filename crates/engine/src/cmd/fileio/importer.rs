@@ -99,11 +99,16 @@ pub(super) fn takes_parts(name: &str, head: &[u8], len: u64, p: &Value) -> bool 
 /// Whether the bytes past the first ones, `head`, of the file `name` of `len` bytes may show a built-in
 /// format. One of at most [`import::MAX_INPUT_BYTES`] is read whole to look for it, as for an importer
 /// that is handed the whole file. A larger file may be a ZIP archive with its directory at the end,
-/// a FreeHand drawing with a late header, or a legacy CDR drawing starting with `WL` with records
-/// that end past the first 64 KiB.
+/// a FreeHand drawing with a late header, a legacy CDR drawing starting with `WL` with records
+/// that end past the first 64 KiB, or an HP-GL plot after a printer prolog of that length.
 fn undecided(name: &str, head: &[u8], len: u64) -> bool {
     let freehand = || head.starts_with(&[0x1C]) || detect(name, head).is_some_and(|f| f.id == "freehand");
-    len > head.len() as u64 && (len <= import::MAX_INPUT_BYTES as u64 || head.starts_with(b"PK\x03\x04") || head.starts_with(b"WL") || freehand())
+    len > head.len() as u64
+        && (len <= import::MAX_INPUT_BYTES as u64
+            || head.starts_with(b"PK\x03\x04")
+            || head.starts_with(b"WL")
+            || vectorcraft_cad::hpgl::ends_in_prolog(head)
+            || freehand())
 }
 
 /// An extension alone is a weak FreeHand match. Decide before decoding so a damaged

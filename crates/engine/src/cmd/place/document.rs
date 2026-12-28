@@ -750,6 +750,33 @@ pub(crate) fn full_documents<'a>(d: &'a Document, base: LinkBase<'_>) -> (Cow<'a
     full_documents_for(d, base, super::super::links::OutputArt::All)
 }
 
+/// `original` with the files that `full`, its copy for output ([`full_documents`]), got back, for a file
+/// that opens as `original` again: objects whose files are missing stay as they are and can be relinked.
+/// A placed document that `full` shows as an image of a DCS file's plates keeps the preview it has: the
+/// plates belong to that image, and no placed document can be read from them.
+pub(in crate::cmd) fn with_files_of(original: &Document, full: &Document) -> Document {
+    use super::super::links::with_brush_art;
+    let mut shown = HashSet::new();
+    with_brush_art(full).visit_stored(|n, _| {
+        if let NodeKind::Image(im) = &n.kind {
+            shown.insert(im.key.clone());
+        }
+    });
+    let mut out = original.clone();
+    out.images = full.images.clone();
+    with_brush_art(original).visit_stored(|n, _| {
+        if let NodeKind::PlacedDocument(p) = &n.kind
+            && shown.contains(&p.key)
+        {
+            match original.images.get(&p.key) {
+                Some(kept) => out.images.insert(p.key.clone(), kept.clone()),
+                None => out.images.remove(&p.key),
+            };
+        }
+    });
+    out
+}
+
 /// [`full_documents`] for a copy whose placed documents become editable groups
 /// ([`vectorcraft_format::placed_as_groups`]): the files linked in the template sublayers that
 /// drawing leaves out of a placed file's art are found too. Linked images that keep only their

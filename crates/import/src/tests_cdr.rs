@@ -6,6 +6,22 @@ use vectorcraft_doc::{Node, NodeKind};
 include!("../../engine/src/tests/support/cmd/fileio/tests_cdr_readers.rs");
 include!("../../engine/src/tests/support/cmd/fileio/tests_cdr_import.rs");
 
+/// What the first bytes and the directory of a file say doesn't hold once the file has changed.
+#[test]
+fn a_file_that_changes_while_it_is_looked_at_is_not_told_apart() {
+    use vectorcraft_doc::source::{OpenFile, SourceError};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("archive.zip");
+    let mut bytes = b"PK\x03\x04".to_vec();
+    bytes.resize(200 << 10, 0);
+    std::fs::write(&path, &bytes).unwrap();
+    let open = OpenFile::open(&path).unwrap();
+    assert!(matches!(super::cdr::is_cdr_file(&open), Ok(false)));
+    bytes.push(0);
+    std::fs::write(&path, &bytes).unwrap();
+    assert!(matches!(super::cdr::is_cdr_file(&open), Err(SourceError::Changed)));
+}
+
 #[test]
 fn bitmap_limits_follow_the_larger_raster_allowance_for_long_files() {
     use super::cdr::limits_for_len;

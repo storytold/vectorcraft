@@ -258,13 +258,23 @@ impl<'a> Scan<'a> {
     }
 
     pub(super) fn take(&mut self, n: usize) -> Result<&[u8], String> {
+        self.take_start(n, n, |_| true)
+    }
+
+    /// Moves past the next `n` bytes, and gives and reads only the first of them: `most`, or as many as
+    /// are read at a time when that is more. While these are not `enough`, twice as many are read.
+    pub(super) fn take_start(&mut self, n: usize, most: usize, enough: impl Fn(&[u8]) -> bool) -> Result<&[u8], String> {
         if n as u64 > self.left() {
             return Err(TRUNCATED.into());
         }
-        self.peek(n)?;
+        let mut given = n.min(most.max(self.step as usize));
+        while given < n && !enough(self.peek(given)?) {
+            given = n.min(given.saturating_mul(2));
+        }
+        self.peek(given)?;
         let from = (self.at - self.start) as usize;
         self.at += n as u64;
-        Ok(self.window.get(from..from + n).ok_or(TRUNCATED)?)
+        Ok(self.window.get(from..from + given).ok_or(TRUNCATED)?)
     }
 
     /// Moves past `n` bytes, or to the end.

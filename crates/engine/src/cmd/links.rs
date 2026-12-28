@@ -603,14 +603,13 @@ impl Found {
     /// `base` pointing at this file with the size and hash of `bytes`. Keeps the settled time only
     /// when the bytes read match the size found earlier.
     fn link(&self, bytes: &[u8], base: &LinkInfo) -> LinkInfo {
-        let size = bytes.len() as u64;
-        let modified = self.settled.filter(|_| size == self.size);
-        LinkInfo { size: Some(size), modified, hash: Some(hash_bytes(bytes)), ..self.moved(base) }
+        self.link_hashed(hash_bytes(bytes), bytes.len() as u64, base)
     }
 
-    /// [`Self::link`] with a hash already taken of the file of `self.size` bytes.
-    fn link_hashed(&self, hash: String, base: &LinkInfo) -> LinkInfo {
-        LinkInfo { size: Some(self.size), modified: self.settled, hash: Some(hash), ..self.moved(base) }
+    /// [`Self::link`] with the hash already taken of the `size` bytes read of the file.
+    fn link_hashed(&self, hash: String, size: u64, base: &LinkInfo) -> LinkInfo {
+        let modified = self.settled.filter(|_| size == self.size);
+        LinkInfo { size: Some(size), modified, hash: Some(hash), ..self.moved(base) }
     }
 
     /// `base` pointing at this file. A file found away from `base`'s path takes its relative path
@@ -1895,7 +1894,8 @@ fn recover_output_image(
     };
     img.blob = ImageBlob { mime, bytes: blob.bytes.clone(), proxy: proxy.cloned(), file_font: Default::default() };
     img.key = key.to_string();
-    Some(RecoveredImage { image: img, link: file.link_hashed(hash.clone(), link), unread: unread_original })
+    let link = file.link_hashed(hash.clone(), decoded.bytes.len() as u64, link);
+    Some(RecoveredImage { image: img, link, unread: unread_original })
 }
 
 /// A paste can retain the source key after rewriting the TIFF. New previews record the
@@ -2149,7 +2149,7 @@ fn read_image(f: &mut Found, base: &LinkInfo, inks: Option<&ShownInks>, reads: &
             img
         }
     };
-    Ok((f.link_hashed(hash, base), img))
+    Ok((f.link_hashed(hash, bytes.len() as u64, base), img))
 }
 
 /// A linked file read for the objects that show it.
@@ -3495,6 +3495,25 @@ impl Resolved {
             }
         }
     }
+
+    /// Adds `rows`, those of one file, to the list that `listing` names.
+    fn list(&mut self, listing: Listing, rows: Vec<Value>) {
+        match listing {
+            Listing::Unlisted => {}
+            Listing::Missing => self.missing.extend(rows),
+            Listing::Modified => self.modified.extend(rows),
+            Listing::Updated => self.updated.extend(rows),
+        }
+    }
+}
+
+/// The list of [`Resolved`] that a linked file goes in.
+enum Listing {
+    /// None: the objects show the file they keep a link to.
+    Unlisted,
+    Missing,
+    Modified,
+    Updated,
 }
 
 /// What an import's linked artwork still displays in place of its files.
@@ -3651,6 +3670,69 @@ pub(crate) fn replaced_missing_file(first: &LinkInfo, path: &str, document: Opti
     first.path != path && !there() && differs()
 }
 
+/// Reads the modified file `f` of the objects of `g`, or one that they have only a preview of because it
+/// has never been read, and shows it.
+fn read_modified(
+    d: &mut Document,
+    f: &mut Found,
+    g: &Group,
+    out: &mut Resolved,
+    profile_notes: &mut ProfileNotes,
+    image_reads: &mut ImageReads,
+) -> Listing {
+    let unread = is_unread(d, &g.link, &g.key, g.document.is_some());
+    let force = unread.then_some(Preserve::Bounds);
+    let path = f.path.clone();
+    let read = noting_inks(&mut out.inks, &path, || read_for(d, f, g, "document.open", image_reads));
+    let installed = read.and_then(Read::with_plate_names).and_then(|read| {
+        let profile = if unread { None } else { refreshed_profile_note(d, g, &read) };
+        let profile = profile.map(|(path, note)| (path.to_owned(), note));
+        let mut notes = spot_swatch_notes(d, std::iter::once(&read));
+        notes.extend(file_notes(std::iter::once(&read)));
+        install_read(d, &g.ids, read, force, Some(g))?;
+        if let Some((path, note)) = profile {
+            profile_notes.add(&path, note);
+        }
+        Ok(notes)
+    });
+    match installed {
+        Ok(notes) => {
+            out.warn(notes);
+            if unread { Listing::Unlisted } else { Listing::Updated }
+        }
+        Err(_) => Listing::Missing,
+    }
+}
+
+/// Reads the file `f` again for the placed documents of `g`, whose bytes the document has lost. A file
+/// that changed since it was compared with the link is a modified one, which is read when `update` is set.
+fn read_lost_document(
+    d: &mut Document,
+    f: &mut Found,
+    g: &Group,
+    update: bool,
+    out: &mut Resolved,
+    profile_notes: &mut ProfileNotes,
+    image_reads: &mut ImageReads,
+) -> Listing {
+    // Use the same bytes that were checked against the hash.
+    match f.holds_what_was_hashed() {
+        Some(true) => {}
+        Some(false) if update => return read_modified(d, f, g, out, profile_notes, image_reads),
+        Some(false) => return Listing::Modified,
+        None => return Listing::Missing,
+    }
+    let Ok(read) = read_for(d, f, g, "document.open", image_reads) else { return Listing::Missing };
+    let notes = no_preview_notes(&read);
+    match install_read(d, &g.ids, read, Some(Preserve::Bounds), Some(g)) {
+        Ok(()) => {
+            out.warn(notes);
+            Listing::Unlisted
+        }
+        Err(_) => Listing::Missing,
+    }
+}
+
 /// Resolves `d`'s stored links. A substitute for a file read in `first` is reported as missing
 /// before it can change the document or add an update row or profile warning.
 fn resolve_links(d: &mut Document, base: LinkBase, update: bool, low_res_proxy_eps: bool, first: Option<&Document>) -> Resolved {
@@ -3658,10 +3740,10 @@ fn resolve_links(d: &mut Document, base: LinkBase, update: bool, low_res_proxy_e
     let mut profile_notes = ProfileNotes::default();
     let first_groups = first.map(|doc| groups(doc, None).into_iter().filter(|g| !stale(doc, g)).collect::<Vec<_>>());
     let first_links: BTreeMap<_, _> = first_groups.iter().flatten().flat_map(|g| g.ids.iter().map(move |id| (*id, g))).collect();
-    // The image (with its preview) and hash of each file read for a preview here, by path and by
+    // The image (with its preview), hash and size of each file read for a preview here, by path and by
     // whether its inks show through its own profile: images of other keys linking to the same file
     // share them, rather than each reading, decoding and keeping a copy of its own.
-    let mut read_images: BTreeMap<(String, bool), (ImageBlob, String)> = BTreeMap::new();
+    let mut read_images: BTreeMap<(String, bool), (ImageBlob, String, u64)> = BTreeMap::new();
     // Each file found away from its path or read again.
     let mut moved: Vec<MovedLink> = vec![];
     let mut image_reads = ImageReads::new();
@@ -3693,69 +3775,24 @@ fn resolve_links(d: &mut Document, base: LinkBase, update: bool, low_res_proxy_e
         match (status, found) {
             (Status::Missing, _) => out.missing.extend(row),
             (Status::Modified, Some(mut f)) if update || unread => {
-                let force = unread.then_some(Preserve::Bounds);
-                let path = f.path.clone();
-                let read = noting_inks(&mut out.inks, &path, || read_for(d, &mut f, &g, "document.open", &mut image_reads));
-                match read.and_then(Read::with_plate_names).and_then(|read| {
-                    let profile = if unread { None } else { refreshed_profile_note(d, &g, &read) };
-                    let profile = profile.map(|(path, note)| (path.to_owned(), note));
-                    let mut notes = spot_swatch_notes(d, std::iter::once(&read));
-                    notes.extend(file_notes(std::iter::once(&read)));
-                    install_read(d, &g.ids, read, force, Some(&g))?;
-                    if let Some((path, note)) = profile {
-                        profile_notes.add(&path, note);
-                    }
-                    Ok(notes)
-                }) {
-                    Ok(notes) => {
-                        out.warn(notes);
-                        if !unread {
-                            out.updated.extend(row);
-                        }
-                    }
-                    Err(_) => out.missing.extend(row),
-                }
+                let listing = read_modified(d, &mut f, &g, &mut out, &mut profile_notes, &mut image_reads);
+                out.list(listing, row);
             }
             (Status::Modified, _) => out.modified.extend(row),
             // A placed document keeps its file's bytes: only lost ones are read again.
+            (Status::Ok, Some(mut f)) if g.document.is_some() && stale(d, &g) => {
+                let listing = read_lost_document(d, &mut f, &g, update, &mut out, &mut profile_notes, &mut image_reads);
+                out.list(listing, row);
+            }
             (Status::Ok, Some(mut f)) if g.document.is_some() => {
-                let read = if stale(d, &g) {
-                    // Use the same bytes that were checked against the hash, or newer ones when links are
-                    // updated.
-                    match f.holds_what_was_hashed() {
-                        Some(same) if same || update => Some(read_for(d, &mut f, &g, "document.open", &mut image_reads)),
-                        Some(_) => {
-                            out.modified.extend(row);
-                            continue;
-                        }
-                        None => {
-                            out.missing.extend(row);
-                            continue;
-                        }
-                    }
-                } else {
-                    None
+                let link = match (f.bytes.take(), f.hash.take()) {
+                    (Some(bytes), _) => f.link(&bytes, &g.link),
+                    (None, Some(hash)) => f.link_hashed(hash, f.size, &g.link),
+                    (None, None) => f.moved(&g.link),
                 };
-                match read {
-                    Some(Ok(read)) => {
-                        let notes = no_preview_notes(&read);
-                        match install_read(d, &g.ids, read, Some(Preserve::Bounds), Some(&g)) {
-                            Ok(()) => out.warn(notes),
-                            Err(_) => out.missing.extend(row),
-                        }
-                    }
-                    Some(Err(_)) => out.missing.extend(row),
-                    None => {
-                        let hash = f.bytes.take().map(|bytes| hash_bytes(&bytes)).or_else(|| f.hash.take());
-                        let link = match hash {
-                            Some(hash) => f.link_hashed(hash, &g.link),
-                            None => f.moved(&g.link),
-                        };
-                        if link != g.link {
-                            set_links(d, &g.ids, &link);
-                            moved.push((g.showing(), true, link));
-                        }
-                    }
+                if link != g.link {
+                    set_links(d, &g.ids, &link);
+                    moved.push((g.showing(), true, link));
                 }
             }
             (Status::Ok, Some(mut f)) => {
@@ -3764,13 +3801,13 @@ fn resolve_links(d: &mut Document, base: LinkBase, update: bool, low_res_proxy_e
                 // their own inks.
                 let eps_preview = eps_preview && !is_dcs_file(&mut f);
                 let read_as = (f.path.clone(), g.own_profile);
-                if let Some((blob, hash)) = read_images.get(&read_as).filter(|_| preview && !eps_preview).cloned() {
+                if let Some((blob, hash, size)) = read_images.get(&read_as).filter(|_| preview && !eps_preview).cloned() {
                     let Ok(blob) = apply_plate_names(blob, &g.link) else {
                         out.missing.extend(row);
                         continue;
                     };
                     store_image(d, &g.key, blob, true);
-                    let link = f.link_hashed(hash, &g.link);
+                    let link = f.link_hashed(hash, size, &g.link);
                     if link != g.link {
                         set_links(d, &g.ids, &link);
                         moved.push((g.showing(), false, link));
@@ -3788,7 +3825,7 @@ fn resolve_links(d: &mut Document, base: LinkBase, update: bool, low_res_proxy_e
                     };
                     add_image_note(&mut out.warnings, &g.link, &img);
                     let blob = img.blob;
-                    read_images.insert(read_as, (blob.clone(), hash_bytes(b)));
+                    read_images.insert(read_as, (blob.clone(), hash_bytes(b), b.len() as u64));
                     let Ok(blob) = apply_plate_names(blob, &g.link) else {
                         out.missing.extend(row);
                         continue;
@@ -6840,6 +6877,54 @@ mod tests {
         let bytes = found.read().unwrap();
         let link = found.link(&bytes, &LinkInfo::new(path));
         assert_eq!((link.size, link.modified), (Some(6), None));
+    }
+
+    /// An image whose file is replaced between the look at it and the read links to what was read.
+    #[test]
+    fn an_image_read_links_to_the_size_of_the_bytes_it_was_read_from() {
+        let dir = Folder::new("image-link-size");
+        let path = dir.file("pic.png");
+        write(&path, b"first");
+        set_time(&path, 1_000_000_000, 0);
+        let _clock = test_clock::at(1_000_000_010_000);
+        let mut found = found_at(path.clone()).unwrap();
+        assert_eq!((found.size, found.settled), (5, Some(1_000_000_000_000)));
+
+        let bytes = png(40, 20, RED);
+        write(&path, &bytes);
+        let (link, img) = read_image(&mut found, &LinkInfo::new(path), None, &mut ImageReads::new()).unwrap();
+        assert_eq!((img.width, img.height), (40, 20));
+        assert_eq!((link.size, link.modified, link.hash), (Some(bytes.len() as u64), None, Some(hash_bytes(&bytes))));
+    }
+
+    /// The bytes of a placed document are lost, and its file changes after it was compared with the link:
+    /// it is a modified file, updated or listed as one.
+    #[test]
+    fn a_lost_document_whose_file_changes_after_the_check_counts_as_modified() {
+        let dir = Folder::new("lost-then-replaced");
+        let path = dir.file("page.pdf");
+        let page = |width| pdf(&[PdfPage::new(width, 50.0, "0 g 0 0 10 10 re f")], None);
+        write(&path, &page(100.0));
+        let mut s = session();
+        s.execute("file.place", &json!({"path": path, "link": true})).unwrap();
+        let mut placed = Document::clone(&s.doc().unwrap().doc);
+        let g = groups(&placed, None).remove(0);
+        placed.images.remove(&g.key);
+        assert!(g.document.is_some() && stale(&placed, &g));
+
+        for (update, listed, width) in [(false, [0, 1, 0], 100.0), (true, [0, 0, 1], 700.0)] {
+            write(&path, &page(100.0));
+            let mut d = placed.clone();
+            let mut file = found_at(path.clone()).unwrap();
+            assert_eq!(file.is_document_of(&g.link), Some(true));
+            write(&path, &page(700.0));
+            let mut out = Resolved::default();
+            let listing = read_lost_document(&mut d, &mut file, &g, update, &mut out, &mut ProfileNotes::default(), &mut ImageReads::new());
+            out.list(listing, rows(std::iter::once(&g), None));
+            assert_eq!([&out.missing, &out.modified, &out.updated].map(Vec::len), listed, "update {update}");
+            let link = linked(d.node(g.ids[0]).unwrap()).unwrap().0;
+            assert_eq!(link.hash, Some(hash_bytes(&page(width))), "update {update}");
+        }
     }
 
     /// The artwork of a placed document is recovered from the contents that its link was compared with.
