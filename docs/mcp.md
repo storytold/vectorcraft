@@ -23828,7 +23828,7 @@ marks layer and the two suffixes, then for the output folder. The web app shows 
 can't write into a folder. Artwork is required on a separate visible printing layer. The cut layer and the registration
 marks layer include their visible printing sublayers and groups. Hidden, template and nonprinting sublayers are omitted.
 
-`cut.exportPdfs` takes `folder` (the absolute path to an existing folder), `name`, optional `printSuffix` and `cutSuffix`
+`cut.exportPdfs` takes `folder` (an absolute path; a missing folder is created), `name`, optional `printSuffix` and `cutSuffix`
 (`_print` and `_cut` by default), and optional top-level layer ids `cut` and `marks`. It removes surrounding spaces and a
 lowercase `.pdf` ending from `name`. Control characters in the name are refused.
 
@@ -23846,7 +23846,9 @@ layer. The marks layer must be separate from the cut layer and free of cut or fo
 
 - The print PDF has the visible layers that print and the marks. It also holds the cut layer, hidden and set not to
   print, so that its paths can be shown again in an editor to adjust the artwork.
-- The cut PDF has the cut layer and the marks, and no artwork.
+- The cut PDF has the cut layer and the marks, without artwork or the background colors of the artboards.
+
+The command fails when the cut layer, the marks layer or the artwork has nothing on an artboard.
 
 A role counts only when the top stroke is visible and has positive width and opacity. Objects with cut or fold
 lines on layers other than the cut layer and the marks layer are in neither file. Their fills are omitted too.

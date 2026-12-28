@@ -1236,16 +1236,6 @@ fn filter_steps(cmds: &[Value], drop_open: bool) -> (Vec<Value>, Vec<usize>) {
         .unzip()
 }
 
-/// Creates the per-source folder a redirected paired PDF step requires.
-#[cfg(not(target_arch = "wasm32"))]
-fn prepare_paired_pdf_folder(run: &Run<'_>, places: &[usize], stem: &str) -> Result<()> {
-    let Some(folder) = run.dest_folder.filter(|_| run.override_export) else { return Ok(()) };
-    let id = super::super::paired_pdf::CMD;
-    let Some((_, &place)) = run.steps.iter().zip(places).find(|(step, _)| step["command"].as_str() == Some(id)) else { return Ok(()) };
-    let folder = output_folder(folder, stem).ok_or_else(|| EngineError::Other(action_step(place, id, "invalid destination folder")))?;
-    super::create_dir(&folder.to_string_lossy()).map_err(|e| EngineError::Other(action_step(place, id, &e.to_string())))
-}
-
 /// Plays the steps of `run` as one `command.batch`, in which
 /// a save step that writes no file fails, as when the Actions panel plays the action. When a step
 /// fails, the error names it by its place in the caller's `commands`, from 1, counting the Open
@@ -1266,7 +1256,6 @@ fn play_steps(
 ) -> Result<Value> {
     use super::batch::{Step, batch_with};
 
-    prepare_paired_pdf_folder(run, places, stem)?;
     let mut commands = run.steps.to_vec();
     if let Some(recorded) = run.resolved.and_then(|rows| rows.get(source)) {
         for (command, place) in commands.iter_mut().zip(places) {

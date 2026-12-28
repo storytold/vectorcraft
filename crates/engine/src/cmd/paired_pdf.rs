@@ -23,7 +23,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Export Print and Cut PDFs…",
         ["Object", "Cutting"],
         None,
-        "{folder: absolute path of an existing folder, name: job name (surrounding spaces and a lowercase .pdf ending are removed; control characters are refused), cut?: top-level layer id (default: the only layer of nothing but Cut and fold lines that has Cut lines, or when no layer has Cut lines the only one of nothing but fold lines), marks?: top-level layer id or null for none (default: the layer cut.marks made), printSuffix?: \"_print\", cutSuffix?: \"_cut\"} write <name><printSuffix>.pdf, the visible printing layers and the marks with the cut layer hidden and set not to print, and <name><cutSuffix>.pdf, only the cut layer and the marks. Both have every artboard and no editing data. A role counts only on a visible top stroke with positive width and opacity. Objects with cut or fold lines on other layers are in neither file, including their fills. A warning names each layer. A blend, envelope, repeat, or Intertwine object on a printing artwork layer that mixes role lines with other artwork must be separated into distinct objects before exporting. A clipping path's own paint counts as artwork. An error when several cut layers fit and none is given, and when either file exists: neither is written then → {print, cut, warnings}",
+        "{folder: absolute path of a folder (created when missing), name: job name (surrounding spaces and a lowercase .pdf ending are removed; control characters are refused), cut?: top-level layer id (default: the only layer of nothing but Cut and fold lines that has Cut lines, or when no layer has Cut lines the only one of nothing but fold lines), marks?: top-level layer id or null for none (default: the layer cut.marks made), printSuffix?: \"_print\", cutSuffix?: \"_cut\"} write <name><printSuffix>.pdf, the visible printing layers and the marks with the cut layer hidden and set not to print, and <name><cutSuffix>.pdf, only the cut layer and the marks. Both have every artboard and no editing data. A role counts only on a visible top stroke with positive width and opacity. Objects with cut or fold lines on other layers are in neither file, including their fills. A warning names each layer. A blend, envelope, repeat, or Intertwine object on a printing artwork layer that mixes role lines with other artwork must be separated into distinct objects before exporting. A clipping path's own paint counts as artwork. An error when several cut layers fit and none is given, and when either file exists: neither is written then → {print, cut, warnings}",
         has_doc,
         export
     )]
@@ -195,9 +195,13 @@ fn output_objects(layer: &Node) -> Vec<OutputObject<'_>> {
     collect_output(layer, false)
 }
 
-/// Whether the layer has anything to output.
-fn has_output(layer: &Node, roles: &RoleTable) -> bool {
-    output_objects(layer).iter().any(|object| object.contents(roles).draws())
+/// Whether `layer` of `d` draws anything on an artboard.
+fn has_output(d: &Document, layer: &Node, roles: &RoleTable) -> bool {
+    let on_page = |n: &Node| {
+        n.geometric_bounds()
+            .is_some_and(|b| d.artboards.iter().any(|a| b.x0 <= a.rect.x1 && b.x1 >= a.rect.x0 && b.y0 <= a.rect.y1 && b.y1 >= a.rect.y0))
+    };
+    output_objects(layer).iter().any(|object| on_page(object.node) && object.contents(roles).draws())
 }
 
 /// The members of `n` that output draws. A blend draws its hidden members too.
@@ -290,8 +294,8 @@ impl Picked {
         }
         let picked = Self { cut, marks };
         let roles = RoleTable::of(d);
-        if d.layers.iter().any(|l| picked.has(l) && !has_output(l, &roles)) {
-            return Err(bad(CMD, "the cut layer and the registration layer must each hold visible objects"));
+        if d.layers.iter().any(|l| picked.has(l) && !has_output(d, l, &roles)) {
+            return Err(bad(CMD, "the cut layer and the registration layer must each hold visible objects on an artboard"));
         }
         Ok(picked)
     }
@@ -318,8 +322,11 @@ impl Picked {
                 line.visible = false;
             }
         }
-        if !d.layers.iter().any(|l| !self.has(l) && has_output(l, &roles)) {
-            return Err(bad(CMD, "there is no artwork to print: put it on a visible layer that prints, apart from the cut lines and the marks"));
+        if !d.layers.iter().any(|l| !self.has(l) && has_output(&d, l, &roles)) {
+            return Err(bad(
+                CMD,
+                "there is no artwork to print: put it on an artboard and on a visible layer that prints, apart from the cut lines and the marks",
+            ));
         }
         self.show(&mut d, false);
         Ok(d)
@@ -407,7 +414,8 @@ fn paths(p: &Value) -> Result<(String, String)> {
     if [name, print, cut].iter().any(|part| part.trim().is_empty()) {
         return Err(bad(CMD, "`name`, `printSuffix` and `cutSuffix` must not be empty"));
     }
-    let normalized = |suffix: &str| suffix.nfc().collect::<String>().to_lowercase();
+    // Lower case and then upper case: some letters have two lower-case forms.
+    let normalized = |suffix: &str| suffix.nfc().collect::<String>().to_lowercase().to_uppercase();
     if normalized(print) == normalized(cut) {
         return Err(bad(CMD, "`printSuffix` and `cutSuffix` must differ after case and Unicode normalization"));
     }
@@ -439,8 +447,11 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     let source: Cow<'_, Document> = st.doc.without_edit_modes();
     let found = candidates(&source);
     let picked = Picked::of(&source, p, &found)?;
-    let encode = |d: &Document, layers: bool| {
-        let settings = json!({"compatibility": "1.6", "createLayers": layers, "preserveEditing": false, "includeNonPrinting": false});
+    // The background colors of the artboards are printed, not cut.
+    let encode = |d: &Document, print: bool| {
+        let settings = json!({
+            "compatibility": "1.6", "createLayers": print, "preserveEditing": false, "includeNonPrinting": false, "includeArtboardFill": print,
+        });
         fileio::check_linked_scripts(CMD, "pdf", st, &settings)?;
         fileio::check_linked_images(CMD, "pdf", st, d, &settings)?;
         fileio::pdf::encode_with_base(CMD, d, &settings, LinkBase::of(st))
@@ -455,6 +466,9 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
             warnings.push(text);
         }
     }
+    if let Some(folder) = Path::new(&print).parent().and_then(Path::to_str) {
+        fileio::create_dir(folder)?;
+    }
     fileio::write_new_file(&print, &print_bytes)?;
     if let Err(e) = fileio::write_new_file(&cut, &cut_bytes) {
         return Err(EngineError::Other(format!("the print PDF was saved as {print}, but the cut PDF was not: {e}")));
@@ -462,7 +476,8 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"print": print, "cut": cut, "warnings": warnings}))
 }
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
 mod tests {
     use super::*;
     use vectorcraft_color::{Color, Paint};
@@ -583,6 +598,7 @@ mod tests {
         for more in [
             json!({"cutSuffix": "_PRINT"}),
             json!({"printSuffix": "_caf\u{e9}", "cutSuffix": "_cafe\u{301}"}),
+            json!({"printSuffix": "_\u{3c3}", "cutSuffix": "_\u{3c2}"}),
             json!({"cutSuffix": "/other"}),
             json!({"cutSuffix": " "}),
             json!({"name": ""}),
@@ -638,9 +654,53 @@ mod tests {
         assert!(refused(&mut s, json!({"folder": "relative"})).contains("must be an absolute path"));
         let dir = TempDir::new("paired-missing-folder");
         let missing = dir.join("missing");
-        let error = s.execute(CMD, &json!({"folder": missing, "name": "Panel"})).unwrap_err().to_string();
-        assert!(error.contains(missing.to_str().unwrap()), "{error}");
-        assert_eq!(std::fs::read_dir(dir.as_path()).unwrap().count(), 0);
+        s.execute(CMD, &json!({"folder": missing, "name": "Panel", "cut": "invalid"})).unwrap_err();
+        assert!(!missing.exists(), "a refused export makes no folder");
+        s.execute(CMD, &json!({"folder": missing, "name": "Panel"})).unwrap();
+        assert!(missing.join("Panel_cut.pdf").is_file());
+    }
+
+    /// The background color of an artboard is in the print file only.
+    #[test]
+    fn the_cut_file_leaves_out_artboard_backgrounds() {
+        let mut s = job();
+        s.edit("Color the artboard", |d, _| {
+            d.artboards[0].color = Some(Color::BLACK);
+            Ok(())
+        })
+        .unwrap();
+        let dir = TempDir::new("paired-background");
+        let (_, print, cut) = pair(&mut s, &dir, json!({}));
+        let filled = |pdf: &[u8]| boxes(vectorcraft_pdf::import(pdf).unwrap(), false).iter().any(|r| r.width() > 799.0);
+        assert!(filled(&print) && !filled(&cut));
+    }
+
+    /// A cut layer whose lines are all beside the artboards would give a file without lines.
+    #[test]
+    fn lines_beside_every_artboard_are_refused() {
+        let mut s = artwork();
+        add_lines(&mut s, "Knife", "cut", 2000.0);
+        assert!(refused(&mut s, json!({})).contains("on an artboard"));
+        s.execute("artboard.new", &json!({"x": 1900, "y": 0, "width": 400, "height": 600})).unwrap();
+        let dir = TempDir::new("paired-second-artboard");
+        let (_, print, cut) = pair(&mut s, &dir, json!({}));
+        let sizes = |pdf: &[u8]| vectorcraft_pdf::info(pdf, None).unwrap().pages.iter().map(|p| p.boxes.clone()).collect::<Vec<_>>();
+        assert_eq!(sizes(&print).len(), 2);
+        assert_eq!(sizes(&print), sizes(&cut));
+    }
+
+    /// Of two layers with marks, the caller names one, and a warning tells of the other.
+    #[test]
+    fn two_marks_layers_need_a_choice() {
+        let mut s = job();
+        let marks = candidates(&s.doc().unwrap().doc).marks[0];
+        s.execute("layer.duplicate", &json!({"id": marks})).unwrap();
+        assert_eq!(candidates(&s.doc().unwrap().doc).marks.len(), 2);
+        assert!(refused(&mut s, json!({})).contains("several layers can be the marks layer"));
+        let dir = TempDir::new("paired-two-marks");
+        let (reply, ..) = pair(&mut s, &dir, json!({"marks": marks}));
+        let warnings = reply["warnings"].as_array().unwrap();
+        assert_eq!(warnings.iter().filter(|w| w.as_str().unwrap().contains("registration marks")).count(), 1, "{warnings:?}");
     }
 
     /// Explicitly omitting marks removes generated marks from both PDFs.
@@ -652,7 +712,7 @@ mod tests {
         assert_eq!(reply["print"].as_str(), dir.join("Panel_print.pdf").to_str());
         for file in [&print, &cut] {
             let paths = boxes(vectorcraft_pdf::import(file).unwrap(), false);
-            assert!(paths.iter().all(|r| r.x0 > 100.0 && r.x1 < 700.0), "{paths:?}");
+            assert!(!paths.is_empty() && paths.iter().all(|r| r.x0 > 100.0 && r.x1 < 700.0), "{paths:?}");
         }
     }
 
@@ -894,12 +954,14 @@ mod tests {
         let layer = s.execute("layer.new", &json!({"name": "Knife"})).unwrap()["id"].clone();
         s.execute("layer.newSublayer", &json!({"parent": layer, "name": "Off", "printable": false})).unwrap();
         s.execute("shape.rectangle", &json!({"x": 320, "y": 200, "width": 72, "height": 40})).unwrap();
-        refused(&mut s, json!({"cut": layer}));
+        assert!(refused(&mut s, json!({"cut": layer})).contains("must each hold visible objects"));
         // The artwork shares the layer of the cut lines.
         let mut s = artwork();
         let line = s.execute("shape.rectangle", &json!({"x": 320, "y": 200, "width": 72, "height": 40})).unwrap()["id"].clone();
         s.execute("addon.packaging.setRole", &json!({"ids": [line], "role": "cut"})).unwrap();
-        refused(&mut s, json!({}));
+        assert!(refused(&mut s, json!({})).contains("no layer is known as the cut layer"));
+        let shared = s.doc().unwrap().doc.layers[0].id.0;
+        assert!(refused(&mut s, json!({"cut": shared})).contains("no artwork to print"));
     }
 
     #[test]
