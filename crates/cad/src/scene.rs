@@ -49,8 +49,9 @@ fn no_unit_code(unit: Unit, metric: bool) -> String {
 
 const IMAGES_OFF: &str = "placed images are left out (Include Placed Images is off)";
 const HATCHES_OFF: &str = "fill hatches are left out: filled areas are written as their outlines (Include Fill Hatches is off)";
-const UNRESOLVED_FILLS: &str =
-    "fills with too many overlaps to resolve are written with every outline they are made of, and their hatches may leave the overlaps unfilled";
+/// The warning for a fill whose overlapping subpaths could not be united.
+pub(crate) const UNRESOLVED_FILLS: &str =
+    "fills too complex to unite are written with every outline they are made of, and their hatches may leave the overlaps unfilled";
 const WIDE_LINES: &str =
     "lines wider than 2.11 mm (the widest lineweight) are written at 2.11 mm: Alter Paths for Appearance writes their true width";
 const STROKE_EXTRAS: &str = "stroke alignment, width profiles, arrowheads and brushes are left out (Maximize Editability writes strokes as lines)";
@@ -1285,21 +1286,6 @@ impl<'a> Scene<'a> {
         Some(vectorcraft_brush::stroke_pieces(doc, &b, bp, st))
     }
 
-    /// The subpaths of a non-zero fill united into outlines that don't overlap. `None` for one subpath
-    /// and for an even-odd fill, which are written as they are, and, with a warning, for a fill that
-    /// can't be resolved.
-    fn united(&mut self, bp: &BezPath, rule: FillRule) -> Option<BezPath> {
-        let several = bp.elements().iter().filter(|e| matches!(e, PathEl::MoveTo(_))).count() > 1;
-        if rule != FillRule::NonZero || !several {
-            return None;
-        }
-        let united = craft_pathops::try_normalize_in_parts(&PathData::from_bezpath(bp), rule);
-        if united.is_err() {
-            self.warn(UNRESOLVED_FILLS);
-        }
-        united.ok().map(|p| p.to_bezpath())
-    }
-
     /// A filled area as its outlines followed by a solid hatch (R12, or with hatches left out: the
     /// outlines alone). Laser and cutter software reads the outlines and skips hatches. `clean`: the path has no
     /// overlaps, so the hatch's even-odd rule reads it as it is.
@@ -1309,12 +1295,17 @@ impl<'a> Scene<'a> {
             self.lines(&closed_fill(bp), style, 0.0, None);
             return;
         }
-        let united = if clean { None } else { self.united(bp, rule) };
-        let outline = united.as_ref().unwrap_or(bp);
+        let several = bp.elements().iter().filter(|e| matches!(e, PathEl::MoveTo(_))).count() > 1;
+        let united = (rule == FillRule::NonZero && several && !clean)
+            .then(|| craft_pathops::try_normalize_in_parts(&PathData::from_bezpath(bp), rule).map(|p| p.to_bezpath()));
+        let outline = united.as_ref().and_then(|u| u.as_ref().ok()).unwrap_or(bp);
         // A fill with no loop of three points or more encloses no area: no outline and no hatch.
         let loops: Vec<Vec<Point>> = polygons(outline).into_iter().filter(|p| p.len() >= 3).collect();
         if loops.is_empty() {
             return;
+        }
+        if matches!(united, Some(Err(_))) {
+            self.warn(UNRESOLVED_FILLS);
         }
         // The outlines close as the fill does, so an open path's fill keeps its closing edge.
         self.lines(&closed_fill(outline), style, 0.0, None);

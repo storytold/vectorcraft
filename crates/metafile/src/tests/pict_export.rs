@@ -488,9 +488,11 @@ fn a_fill_or_stroke_of_a_thousand_copies_is_painted_whole() {
     let painted_whole = |n: Node| {
         let out = pict(&doc_with(100.0, 100.0, vec![n]));
         assert!(!out.warnings.iter().any(|w| w.contains("written even-odd")), "{:?}", out.warnings);
-        painted(&read(&out), (30.0, 50.0))
+        let pic = read(&out);
+        assert!(fills(&pic).iter().all(|(bp, _)| bp.bounding_box().x1 < 110.0), "it is cut to the frame");
+        painted(&pic, (30.0, 50.0))
     };
-    let squares: Vec<BezPath> = (0..1000).map(|_| square(10.0, 10.0, 60.0, 60.0, true)).collect();
+    let squares: Vec<BezPath> = (0..1000).map(|_| square(10.0, 10.0, 160.0, 60.0, true)).collect();
     assert!(painted_whole(compound(&squares, FillRule::NonZero)));
     let mut lines = BezPath::new();
     for _ in 0..1000 {
