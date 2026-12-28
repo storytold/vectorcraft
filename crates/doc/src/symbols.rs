@@ -2495,8 +2495,11 @@ impl<'a> SymbolBoxes<'a> {
         if self.slice_map(symbol, *xf).is_some() {
             return None;
         }
-        // The instance's own fills and strokes can paint farther than the symbol's.
-        for part in crate::symbol_overrides::changed_parts(self.symbol_art(symbol)?, &inst.extras().symbol_overrides) {
+        // The instance's own fills and strokes can paint farther than the symbol's. Its tints,
+        // opacities and blend modes can't, and the reach of the art holds the strokes they are on.
+        let art = self.symbol_art(symbol)?;
+        let painted = inst.extras().symbol_overrides.iter().filter(|o| o.paints());
+        for part in painted.flat_map(|o| crate::symbol_overrides::changed_parts(art, std::slice::from_ref(o))) {
             reach += part.appearance.outset();
             if matches!(part.kind, NodeKind::Text(_)) {
                 bounds = craft_geom::union_opt(Some(bounds), part.visual(Some(self)))?;

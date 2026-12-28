@@ -48,6 +48,7 @@ mod native;
 mod obj;
 mod predefined_cmap;
 mod preview;
+mod rgb_profile;
 mod shading;
 mod symbol;
 mod text;
