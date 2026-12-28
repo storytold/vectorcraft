@@ -59,7 +59,7 @@ struct WrittenSymbol {
     links: Option<FoundLinks>,
     /// The sizes its images were sampled for.
     sampled: SampledFor,
-    /// This records the symbol's mask context if any images depend on it.
+    /// This records the symbol's mask context if any gradients depend on it.
     in_mask: Option<bool>,
     /// The copies of symbol art written in the def ([`MaskLog::copies`]).
     copies: usize,

@@ -701,25 +701,26 @@ impl Writer<'_> {
 
     /// [`shown_gradient`] of `g` where the art is being written.
     fn shown_gradient<'g>(&mut self, g: &'g vectorcraft_color::Gradient) -> Cow<'g, vectorcraft_color::Gradient> {
-        self.count_mask_mix(g);
-        shown_gradient(self.doc, g, self.canvas_space.in_mask)
+        let shown = shown_gradient(self.doc, g, self.canvas_space.in_mask);
+        self.count_mask_mix(g, matches!(shown, Cow::Owned(_)));
+        shown
     }
 
     /// `g` with its gradient as [`mixed_gradient`] gives it where the art is being written.
     fn mixed_paint<'g>(&mut self, g: &'g GradientPaint) -> Cow<'g, GradientPaint> {
-        self.count_mask_mix(&g.gradient);
-        match mixed_gradient(self.doc, &g.gradient, self.canvas_space.in_mask) {
+        let mixed = mixed_gradient(self.doc, &g.gradient, self.canvas_space.in_mask);
+        self.count_mask_mix(&g.gradient, mixed.is_some());
+        match mixed {
             Some(gradient) => Cow::Owned(GradientPaint { gradient, ..g.clone() }),
             None => Cow::Borrowed(g),
         }
     }
 
-    /// Counts `g` when it can show other colors in mask art, so the definition it is in serves only one of
-    /// the two.
-    fn count_mask_mix(&mut self, g: &vectorcraft_color::Gradient) {
+    /// Counts `g`, whose inks were `mixed` or not where the art is being written, when it can show other
+    /// colors in mask art or outside it, so the definition it is in serves only one of the two.
+    fn count_mask_mix(&mut self, g: &vectorcraft_color::Gradient, mixed: bool) {
         let mixes = self.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk
-            && g.links_two_inks()
-            && vectorcraft_doc::inks::SpotInks::of(self.doc, g).is_some();
+            && (mixed || self.canvas_space.in_mask && mixed_gradient(self.doc, g, false).is_some());
         self.canvas_space.mask_images += usize::from(mixes);
     }
 

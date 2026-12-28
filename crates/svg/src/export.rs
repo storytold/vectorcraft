@@ -566,7 +566,7 @@ struct WrittenPattern {
     fine_for: f64,
     /// The sizes its images were sampled for.
     sampled: SampledFor,
-    /// This records the tile's mask context if any images depend on it.
+    /// This records the tile's mask context if any gradients depend on it.
     in_mask: Option<bool>,
 }
 
@@ -713,7 +713,8 @@ struct CanvasSpace {
     in_mask: bool,
     /// Counts the images that depend on the size they are drawn at.
     images: SizedImages,
-    /// Counts images of all-Lab freeform gradients in CMYK documents and uses of definitions that contain them.
+    /// Counts what shows other colors in mask art of CMYK documents: images of all-Lab freeform gradients,
+    /// gradients that mix two spot inks, and uses of definitions that contain them.
     mask_images: usize,
 }
 
