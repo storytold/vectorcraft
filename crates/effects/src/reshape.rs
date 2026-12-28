@@ -5703,24 +5703,34 @@ fn drop_clip_group_pathfinder(n: &mut Node) {
 /// with [`has_transform_art`] is always reshaped. The fills and strokes in the art whose own
 /// Transform effects reach their appearance become objects of their own ([`transform_items`]).
 pub fn reshape(doc: Option<&Document>, n: &Node, symbol_art: Option<&Node>) -> Option<Node> {
-    let own =
-        !geometry_effects(n).is_empty() || n.projection().is_some() || has_item_geometry(n) || has_instance_row_raster(n) || n.combines_letters();
-    let type_rows = has_type_row_raster(n);
-    if !has_transform_art(n) && (!(own || type_rows) || !needs_outline(n)) {
+    if !reshapes_for_drawing(n) {
         return None;
     }
     let _painted = PaintedType::enter(n);
     if let Some(art) = marked_frame_art(doc, n, false) {
         return Some(art);
     }
-    if !type_rows {
+    if !has_type_row_raster(n) {
         return as_art(doc, n, symbol_art);
     }
-    if !own {
+    if !has_shape_effects(n) {
         return reshape_type_rows(doc, n, symbol_art, OutlinePaint::RowRaster(TypeRowLayout::default()));
     }
     let flags = (false, None, OutlinePaint::RowRaster(TypeRowLayout::default()));
     as_art_opts(doc, doc, n, symbol_art, &outline_text, (&SymbolNodes::default(), &[], None), flags)
+}
+
+/// Whether drawing `n` calls for reshaped art.
+pub(crate) fn reshapes_for_drawing(n: &Node) -> bool {
+    has_transform_art(n) || needs_outline(n) && (has_shape_effects(n) || has_type_row_raster(n))
+}
+
+fn has_shape_effects(n: &Node) -> bool {
+    crate::has_geometry(&n.appearance.effects)
+        || n.projection().is_some()
+        || has_item_geometry(n)
+        || has_instance_row_raster(n)
+        || n.combines_letters()
 }
 
 /// [`reshape`] of type drawn as its outlines only for the raster effects on its own fills and strokes
@@ -5988,6 +5998,15 @@ pub fn instance_as_drawn(doc: Option<&Document>, n: &Node, symbol_art: Option<&N
 /// [`reshape`] without its checks (no geometry effects: just the art).
 pub(crate) fn as_art(doc: Option<&Document>, n: &Node, symbol_art: Option<&Node>) -> Option<Node> {
     as_art_with(doc, doc, n, symbol_art, &outline_text, &SymbolNodes::default())
+}
+
+/// Type outlined for painting, with its object geometry effects applied.
+pub(crate) fn painted_type_art(doc: &Document, n: &Node) -> Option<Node> {
+    if let Some(art) = reshape(Some(doc), n, None) {
+        return Some(art);
+    }
+    let _painted = PaintedType::enter(n);
+    as_art(Some(doc), n, None)
 }
 
 /// [`as_art`] with live objects evaluated through `outline` ([`evaluated_with`]). `symbols` is the
@@ -8217,7 +8236,7 @@ fn is_inline_graphic(n: &Node) -> bool {
 }
 
 /// Remove the inline graphics in `n`, the outlines of type, at any depth of its groups.
-fn without_inlines(n: &mut Node) {
+pub(crate) fn without_inlines(n: &mut Node) {
     let Some(children) = n.children_mut() else { return };
     children.retain(|c| !is_inline_graphic(c));
     for c in children.iter_mut().filter(|c| matches!(c.kind, NodeKind::Group { .. })) {
@@ -8244,7 +8263,7 @@ fn letter_bounds(art: &Node, measure: impl FnOnce(&Node) -> Option<Rect>) -> Opt
 }
 
 /// Run `f` on the art of each inline graphic in `n`, a group of type's outlines, in order.
-fn each_inline<'a>(n: &'a Node, f: &mut dyn FnMut(&'a Node)) {
+pub(crate) fn each_inline<'a>(n: &'a Node, f: &mut dyn FnMut(&'a Node)) {
     for c in n.children().into_iter().flatten() {
         if c.extras().inline_art {
             f(c);
