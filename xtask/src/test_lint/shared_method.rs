@@ -131,7 +131,7 @@ const ROWS: &[Row] = &[
             Keep { file: "crates/engine/src/cmd/clipboard/resources/cut_out.rs", function: "cut_to_layers", why: "it is the shared method" },
             Keep {
                 file: "crates/engine/src/cmd/clipboard.rs",
-                function: "linked_document",
+                function: "Clipboard::linked_document",
                 why: "it fills a new document with what the clipboard holds",
             },
             Keep {
@@ -141,7 +141,7 @@ const ROWS: &[Row] = &[
             },
             Keep {
                 file: "crates/engine/src/cmd/clipboard/objects/write.rs",
-                function: "expanded",
+                function: "Writer::expanded",
                 why: "Object > Expand runs in the copy, and the clipboard gets the objects with the resources they use",
             },
             Keep { file: "crates/engine/src/cmd/fileio/encode.rs", function: "bounds_without", why: "the copy is measured and not written" },
@@ -185,10 +185,14 @@ const ROWS: &[Row] = &[
             },
             Keep {
                 file: "crates/engine/src/cmd/fileio/outlines.rs",
-                function: "document",
+                function: "TypeOutliner::document",
                 why: "it changes the objects on the layers and puts the layers back",
             },
-            Keep { file: "crates/engine/src/cmd/fileio/outlines.rs", function: "layers", why: "it puts back the layers from before an outline" },
+            Keep {
+                file: "crates/engine/src/cmd/fileio/outlines.rs",
+                function: "TypeOutliner::layers",
+                why: "it puts back the layers from before an outline",
+            },
             Keep {
                 file: "crates/engine/src/cmd/fileio/pdf.rs",
                 function: "pdf_art",
@@ -220,11 +224,23 @@ const ROWS: &[Row] = &[
         reason: "the copy is for measuring and has every resource of the document, which a file of some objects must not have",
         keeps: &[
             Keep { file: "crates/engine/src/cmd/fileio/export.rs", function: "crop_by", why: "it measures the copy" },
-            Keep { file: "crates/engine/src/cmd/fileio/export.rs", function: "crop_as", why: "it measures the copy" },
-            Keep { file: "crates/engine/src/cmd/fileio/export.rs", function: "with_boxes", why: "it measures the copy" },
-            Keep { file: "crates/engine/src/cmd/fileio/export.rs", function: "of", why: "it finds the placed files that the copy shows" },
-            Keep { file: "crates/engine/src/cmd/fileio/export.rs", function: "own", why: "it finds the placed files that the copy shows" },
-            Keep { file: "crates/engine/src/cmd/fileio/export.rs", function: "measure", why: "it reads the placed files that the copy shows" },
+            Keep { file: "crates/engine/src/cmd/fileio/export.rs", function: "OutputCrops::crop_as", why: "it measures the copy" },
+            Keep { file: "crates/engine/src/cmd/fileio/export.rs", function: "OutputCrops::with_boxes", why: "it measures the copy" },
+            Keep {
+                file: "crates/engine/src/cmd/fileio/export.rs",
+                function: "OutputCrops::of",
+                why: "it finds the placed files that the copy shows",
+            },
+            Keep {
+                file: "crates/engine/src/cmd/fileio/export.rs",
+                function: "OutputCrops::own",
+                why: "it finds the placed files that the copy shows",
+            },
+            Keep {
+                file: "crates/engine/src/cmd/fileio/export.rs",
+                function: "OutputCrops::measure",
+                why: "it reads the placed files that the copy shows",
+            },
         ],
         older: &[],
     },
@@ -265,18 +281,8 @@ const ROWS: &[Row] = &[
 const OLDER_CAPTIONS: &[Older] = &[
     Older { file: "crates/ui-egui/src/font_studio.rs", function: "captioned_number", places: 1 },
     Older { file: "crates/ui-egui/src/font_studio.rs", function: "captioned_slider", places: 1 },
-    Older { file: "crates/ui-egui/src/font_studio.rs", function: "captioned_text", places: 1 },
-    Older { file: "crates/ui-egui/src/font_studio.rs", function: "character_sets_ui", places: 1 },
-    Older { file: "crates/ui-egui/src/font_studio.rs", function: "coverage_ui", places: 1 },
-    Older { file: "crates/ui-egui/src/font_studio.rs", function: "linked_metrics_ui", places: 2 },
-    Older { file: "crates/ui-egui/src/font_studio.rs", function: "listed_number", places: 1 },
-    Older { file: "crates/ui-egui/src/font_studio/kerning_classes.rs", function: "class_fields", places: 1 },
     Older { file: "crates/ui-egui/src/font_studio/kerning_classes.rs", function: "pair_fields", places: 1 },
-    Older { file: "crates/ui-egui/src/font_studio/optical_masters.rs", function: "instance_fields", places: 1 },
-    Older { file: "crates/ui-egui/src/font_studio/optical_masters.rs", function: "master_fields", places: 1 },
     Older { file: "crates/ui-egui/src/font_studio/vertical_writing.rs", function: "glyph_fields", places: 1 },
-    Older { file: "crates/ui-egui/src/font_studio/window.rs", function: "Contents::assign_artboards", places: 1 },
-    Older { file: "crates/ui-egui/src/font_studio/window.rs", function: "Contents::glyphs", places: 1 },
     Older { file: "crates/ui-egui/src/font_studio/window.rs", function: "Contents::spacing", places: 1 },
 ];
 
