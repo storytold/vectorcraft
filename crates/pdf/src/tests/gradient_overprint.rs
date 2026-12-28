@@ -1344,11 +1344,12 @@ fn a_white_gray_in_overprinting_brush_art_knocks_out_in_pdf_x_4() {
 }
 
 /// A white fill, stroke or character in the brush art of an overprinting stroke knocks out with Discard White
-/// Overprint on, in CMYK and in RGB, as in printed separations: it is written as a gray, as `0 0 0 0 k` would keep
-/// the inks below it. With the setting off it keeps them, and a white spot ink overprints either way.
+/// Overprint on, in CMYK, in RGB and as 0% of a spot ink, as in printed separations: it is written as a gray, as
+/// `0 0 0 0 k` or 0% of the ink would keep the inks below it. With the setting off it keeps them, and a white
+/// spot ink overprints either way.
 #[test]
 fn a_white_in_overprinting_brush_art_knocks_out_with_discard_white_overprint() {
-    let spot = Paint::Solid { color: NONE, swatch: Some("Opaque White".into()), tint: 1.0 };
+    let spot = |tint| Paint::Solid { color: NONE, swatch: Some("Opaque White".into()), tint };
     let fill = |p: Paint| square(2.0, 6.0, p);
     let stroke = |p: Paint| {
         let mut n = square(2.0, 6.0, Paint::None);
@@ -1360,8 +1361,10 @@ fn a_white_in_overprinting_brush_art_knocks_out_with_discard_white_overprint() {
         Node::new(NodeId(0), NodeKind::Text(Box::new(TextObject::point(Point::new(2.0, 8.0), "A", style))))
     };
     let kinds: [(&str, &dyn Fn(Paint) -> Node, &str); _] = [("fill", &fill, "k"), ("stroke", &stroke, "K"), ("type", &letter, "k")];
+    // Each white with whether it is written in a spot ink where it does not knock out, and whether it can.
+    let whites = [(Paint::solid(NONE), false, true), (Paint::solid(Color::WHITE), false, true), (spot(0.0), true, true), (spot(1.0), true, false)];
     for (what, art, op) in kinds {
-        for (white, knocks_out) in [(Paint::solid(NONE), true), (Paint::solid(Color::WHITE), true), (spot.clone(), false)] {
+        for (white, in_spot, can) in &whites {
             for (standard, discard) in [(None, true), (None, false), (Some(Standard::PdfX1a), true), (Some(Standard::PdfX4), true)] {
                 let below = square(0.0, 10.0, Paint::solid(CYAN));
                 let parts = vec![Arc::new(below), Arc::new(art(white.clone()))];
@@ -1373,13 +1376,35 @@ fn a_white_in_overprinting_brush_art_knocks_out_with_discard_white_overprint() {
                     (opts.settings.standard, opts.settings.compatibility) = (standard, standard.version());
                 }
                 let pdf = text(&export_with_report(&d, &opts).unwrap()).split_whitespace().collect::<Vec<_>>().join(" ");
-                let written = |op: &str| pdf.contains(&format!(" {op} "));
-                let gray = if standard == Some(Standard::PdfX4) { ["1 scn", "1 SCN"] } else { ["1 g", "1 G"] };
+                let knocks_out = *can && discard;
                 let case = format!("{what}, {white:?}, {standard:?}, discard: {discard}: {pdf}");
-                assert_eq!(written(gray[usize::from(op == "K")]), knocks_out && discard, "{case}");
-                assert_eq!(written(&format!("0 0 0 0 {op}")), knocks_out && !discard, "{case}");
-                assert_eq!(pdf.contains("/Separation/Opaque#20White"), !knocks_out, "{case}");
+                // A tagged gray in PDF/X-4, which has a profile of one component.
+                let gray =
+                    if standard == Some(Standard::PdfX4) { pdf.contains("/N 1") } else { pdf.contains(if op == "K" { " 1 G " } else { " 1 g " }) };
+                assert_eq!(gray, knocks_out, "{case}");
+                assert_eq!(pdf.contains(&format!(" 0 0 0 0 {op} ")), !in_spot && !knocks_out, "{case}");
+                assert_eq!(pdf.contains("/Separation/Opaque#20White"), *in_spot && !knocks_out, "{case}");
             }
         }
+    }
+}
+
+/// The white in a tile of an overprinting pattern is no white of a brush: it covers the art of its tile and is
+/// written as before.
+#[test]
+fn a_white_in_the_tile_of_an_overprinting_pattern_is_written_in_cmyk() {
+    let tiled = |d: &mut Document| {
+        let art = vec![Arc::new(square(0.0, 10.0, Paint::solid(CYAN))), Arc::new(square(2.0, 6.0, Paint::solid(NONE)))];
+        d.patterns.push(PatternDef { tile: Rect::new(0.0, 0.0, 10.0, 10.0), ..PatternDef::new("Tile", art) });
+        assert!(d.setup.discard_white_overprint);
+    };
+    let mut filled = magenta(ColorMode::Cmyk);
+    tiled(&mut filled);
+    add_overprinting(&mut filled, pattern_paint("Tile"));
+    let mut in_brush = brushed(square(0.0, 10.0, pattern_paint("Tile")), |st| st.overprint = true);
+    tiled(&mut in_brush);
+    for (what, d) in [("a fill", filled), ("a fill in brush art", in_brush)] {
+        let pdf = text(&export_with_report(&d, &options()).unwrap());
+        assert!(pdf.contains("0 0 0 0 k") && !pdf.contains(" 1 g "), "{what}: {pdf}");
     }
 }

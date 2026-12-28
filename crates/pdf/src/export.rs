@@ -242,6 +242,8 @@ pub(crate) struct Exporter<'a> {
     /// there overprints too ([`Self::overprinted_tiles`]), and the opacity of a paint of several objects
     /// is a mask ([`Self::push_paint_opacity`]).
     tiles_overprint: bool,
+    /// Whether what is drawn is the art of a brush on an overprinting stroke, and not the tiles of a pattern in it.
+    brush_overprints: bool,
     /// Whether the current paint blends in place of preserving the inks below it.
     overprint_blends: bool,
     /// Whether a paint without ink still covers what was drawn before it: in a pattern cell that

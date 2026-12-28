@@ -691,14 +691,18 @@ impl Exporter<'_> {
             && self.out.standard != Standard::PdfA2b
     }
 
-    /// Is `c` a white that would be `0 0 0 0 k` where the art around it overprints, though Discard White
-    /// Overprint lets paper white knock out? That color puts nothing down and keeps the inks below it with the
-    /// overprint mode of the file, so the white is written as a gray one ([`Self::knocks_out_white`]).
-    fn is_discarded_white(&mut self, c: &Color) -> bool {
-        vectorcraft_doc::overprint::is_white(&Paint::solid(*c))
-            && self.knocks_out_white(&Color::Gray { k: 0.0 })
-            && (!self.out.tagged || self.out.device_cmyk())
-            && matches!(self.page_color(c), Color::Cmyk { c, m, y, k } if c.max(m).max(y).max(k) <= 0.0)
+    /// Is `p` a white in the art of a brush on an overprinting stroke that Discard White Overprint lets knock
+    /// out, though the color it is written in puts nothing down and keeps the inks below it: `0 0 0 0 k`, with
+    /// the overprint mode of the file, or 0% of a spot ink? It is written as a gray instead
+    /// ([`Self::knocks_out_white`]).
+    fn brush_white_knocks_out(&mut self, p: &Paint) -> bool {
+        if !self.brush_overprints || !self.knocks_out_white(&Color::Gray { k: 0.0 }) || !self.paper_white(p) {
+            return false;
+        }
+        let Paint::Solid { color, swatch, .. } = p else { return false };
+        let spot = swatch.as_deref().is_some_and(|name| self.doc.swatch(name).is_some_and(|w| w.spot));
+        spot || ((!self.out.tagged || self.out.device_cmyk())
+            && matches!(self.page_color(color), Color::Cmyk { c, m, y, k } if c.max(m).max(y).max(k) <= 0.0))
     }
 
     /// Whether gradients of process colors in the brush art or pattern tiles being drawn knock out: the
@@ -1503,11 +1507,8 @@ impl Exporter<'_> {
     pub(super) fn paint_in(&mut self, s: &Surface, p: &Paint, bounds: Rect, space: Affine) -> Option<krilla::paint::Paint> {
         match p {
             Paint::None => None,
-            Paint::Solid { color: c, swatch, tint } => {
-                let paper = Color::Gray { k: 0.0 };
-                let c = if self.is_discarded_white(c) { &paper } else { c };
-                Some(self.solid(c, swatch.as_deref(), *tint).into())
-            }
+            Paint::Solid { .. } if self.brush_white_knocks_out(p) => Some(self.solid(&Color::Gray { k: 0.0 }, None, 1.0).into()),
+            Paint::Solid { color: c, swatch, tint } => Some(self.solid(c, swatch.as_deref(), *tint).into()),
             Paint::Gradient(g) => {
                 let geom = g.resolve(bounds);
                 // A linear or radial gradient that repeats or reflects, where it isn't an area

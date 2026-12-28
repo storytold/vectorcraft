@@ -137,6 +137,7 @@ impl<'a> Exporter<'a> {
             mask_art_left_out: false,
             overprint: false,
             tiles_overprint: false,
+            brush_overprints: false,
             overprint_blends: false,
             inkless_covers: false,
             gradients_in_group: false,
