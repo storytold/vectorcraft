@@ -176,9 +176,9 @@ pub const SVG_FILTERS: Reader = Reader::Command("svgFilter.import", "{}");
 const SVG_LIMIT: &str = "the SVG expands to more than";
 const CDR_LIMIT: &str = "past the chunk count limit";
 const AFFINITY_LIMIT: &str = "too many layers";
-const TXT_LIMIT: &str = "the text file is too large";
 const RTF_LIMIT: &str = "too many paragraphs or formatting changes";
-const DOCX_LIMIT: &str = "too much text or formatting";
+/// What more than one chunk of a file asks for, which the tests don't say is free.
+const MEMORY_LIMIT: &str = "there isn't enough memory";
 const ASE_LIMIT: &str = "colors and groups";
 
 /// Many small parts.
@@ -289,11 +289,11 @@ static CASES: &[Case] = &[
     open("pcraft: tiles", "a.pcraft", pictures::pcraft_tiles, (7, 112), 40_000),
     // At most 256 faces of a collection are read.
     Case { name: "font: faces", reader: Reader::Font, file: pictures::font_faces, start: 4, most: 256, memory: 20, limit: None },
-    run("txt: paragraphs", (PLACE, r#"{"name": "a.txt"}"#), files::plain_text, SMALL, 60).refused(TXT_LIMIT),
+    run("txt: paragraphs", (PLACE, r#"{"name": "a.txt"}"#), files::plain_text, SMALL, 60).refused(MEMORY_LIMIT),
     run("rtf: paragraphs", (PLACE, r#"{"name": "a.rtf"}"#), files::rtf_paragraphs, SMALL, 200).refused(RTF_LIMIT),
     run("rtf: runs", (PLACE, r#"{"name": "a.rtf"}"#), files::rtf_runs, SMALL, 400).refused(RTF_LIMIT),
-    run("docx: paragraphs", (PLACE, r#"{"name": "a.docx"}"#), files::docx_paragraphs, SMALL, 60).refused(DOCX_LIMIT),
-    run("docx: runs", (PLACE, r#"{"name": "a.docx"}"#), files::docx_runs, SMALL, 60).refused(DOCX_LIMIT),
+    run("docx: paragraphs", (PLACE, r#"{"name": "a.docx"}"#), files::docx_paragraphs, SMALL, 60).refused(MEMORY_LIMIT),
+    run("docx: runs", (PLACE, r#"{"name": "a.docx"}"#), files::docx_runs, SMALL, 60).refused(MEMORY_LIMIT),
     // The reader keeps the first 4096 styles and still parses the rest, which the larger files measure.
     run("docx: styles", (PLACE, r#"{"name": "a.docx"}"#), files::docx_styles, LONG, 60).refused("parts of the file were left out"),
     run("ase: colors", (SWATCHES, r#"{"name": "a.ase"}"#), files::ase_colors, SMALL, 60).refused(ASE_LIMIT),

@@ -48,7 +48,7 @@ use vectorcraft_doc::{Document, Unit, cancel};
 use parts::{Parts, Room, Want};
 
 pub use reader::BINARY_SENTINEL;
-pub use xref::{MAX_XREF_BYTES, MAX_XREF_FILES, MAX_XREF_LOOKUPS, MAX_XREF_NAME, Xref, XrefFile, Xrefs};
+pub use xref::{MAX_XREF_BYTES, MAX_XREF_FILES, MAX_XREF_LOOKUPS, MAX_XREF_NAME, Xref, XrefData, XrefFile, Xrefs, xref_lookups};
 
 use crate::{DxfVersion, INSUNITS, SCALE_RANGE};
 
@@ -110,6 +110,9 @@ pub struct Imported {
     /// The names of the external references whose drawings were read (a nested one's with its
     /// parents': `Plan|Doors`), each with the path of the file read.
     pub read_xrefs: Vec<(String, String)>,
+    /// The names of the external references whose files were looked for, found or not. A reference past
+    /// the limits ([`xref_lookups`]) isn't, though `missing_xrefs` can list it.
+    pub checked_xrefs: Vec<String>,
 }
 
 /// What a drawing holds, for the import options.
@@ -275,9 +278,9 @@ pub fn import_from(source: Source<'_>, o: &ImportOptions, x: &Xrefs<'_>) -> Resu
     import_impl(source, o, x, false, Room::default()).map(|(imported, _)| imported)
 }
 
-/// Import a drawing, fitting it if the requested scale fails and returning the reason.
-pub fn import_or_fitted(bytes: &[u8], o: &ImportOptions, x: &Xrefs<'_>) -> Result<(Imported, Option<String>), String> {
-    import_impl(Source::Borrowed(bytes), o, x, true, Room::default())
+/// Import a drawing as [`import_from`] does, fitting it if the requested scale fails and returning the reason.
+pub fn import_or_fitted(source: Source<'_>, o: &ImportOptions, x: &Xrefs<'_>) -> Result<(Imported, Option<String>), String> {
+    import_impl(source, o, x, true, Room::default())
 }
 
 fn import_impl(source: Source<'_>, o: &ImportOptions, x: &Xrefs<'_>, fit_on_refusal: bool, room: Room) -> Result<(Imported, Option<String>), String> {
@@ -296,18 +299,18 @@ fn import_impl(source: Source<'_>, o: &ImportOptions, x: &Xrefs<'_>, fit_on_refu
     if d.sections == 0 {
         return Err("not a DXF drawing".into());
     }
-    let mut loader = xref::Loader::new(o, x);
+    let mut loader = xref::Loader::new(o, x, room);
     // The progress is that of the drawing itself.
-    cancel::quiet(|| loader.load(xref::named(&d), None, x.path, "", 0));
+    cancel::quiet(|| loader.load(&xref::named(&d), xref::Holder::imported(x.path)));
     if cancel::is_cancelled() {
         return Err(parts::CANCELED.into());
     }
-    let xref::Loader { files, missing, warnings: xref_notes, .. } = loader;
+    let xref::Loader { files, missing, checked, warnings: xref_notes, by_memory, .. } = loader;
     let read_xrefs = files.iter().map(|f| (f.name.clone(), f.path.clone())).collect();
-    let drawings = files.iter().map(|f| reader::Drawing::read(parts::document(&f.tags))).collect();
-    xref::attach(&mut d, &files, drawings);
+    let drawings = xref::drawings(&files, xref::UNCHECKED_MEMORY, by_memory)?;
+    xref::attach(&mut d, &files, drawings)?;
     notes.extend(xref_notes);
-    notes.extend(files.iter().flat_map(|f| f.notes.iter().cloned()));
+    notes.extend(files.iter().flat_map(|f| f.drawing.parts.notes.iter().cloned()));
     let layout = match &o.layout {
         None => d.layouts.first(),
         Some(name) => d.layout(name),
@@ -322,7 +325,9 @@ fn import_impl(source: Source<'_>, o: &ImportOptions, x: &Xrefs<'_>, fit_on_refu
         (None, None) => natural,
         (u, s) => u.unwrap_or(unit).points() / s.unwrap_or(1.0),
     };
-    let built = build::Build::new(&d, o).run(layout, &parts, (natural, ratio), fit_on_refusal)?;
+    // The drawings it references are read in chunks of their own.
+    let dxf_bytes = files.iter().fold(parts.dxf_bytes(), |n, f| n.saturating_add(f.drawing.parts.dxf_bytes()));
+    let built = build::Build::new(&d, o).in_chunks(parts.chunks(dxf_bytes)).run(layout, &parts, (natural, ratio), fit_on_refusal)?;
     let build::Built { mut document, mut warnings, refused } = built;
     // A drawing read in one pass has reported that pass only.
     cancel::progress(source.len(), source.len(), READ_STEP);
@@ -332,7 +337,7 @@ fn import_impl(source: Source<'_>, o: &ImportOptions, x: &Xrefs<'_>, fit_on_refu
     document.units = if o.fit || refused.is_some() { unit } else { o.unit.unwrap_or(unit) };
     warnings.extend(notes);
     document.limit_depth_noting(&mut warnings);
-    Ok((Imported { document, warnings, missing_xrefs: missing, read_xrefs }, refused))
+    Ok((Imported { document, warnings, missing_xrefs: missing, read_xrefs, checked_xrefs: checked }, refused))
 }
 
 #[cfg(test)]

@@ -316,7 +316,7 @@ pub fn expand_transparent_image_patterns(
     see_through: &BTreeSet<String>,
     colorize: &dyn Fn(&Document, &Node) -> bool,
 ) -> Result<usize> {
-    expand_transparent_image_patterns_within(d, root, see_through, colorize, vectorcraft_doc::live::MAX_GENERATED)
+    expand_transparent_image_patterns_within(d, root, see_through, colorize, vectorcraft_doc::live::max_generated())
 }
 
 /// [`expand_transparent_image_patterns`] with the expanded art held to `budget` objects.

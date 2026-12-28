@@ -839,6 +839,8 @@ pub(super) struct Writer<'a> {
     pub(super) effect_pixels: bool,
     /// How many more pixels of them the looks may hold.
     look_pixels_left: usize,
+    /// How many more pixels may be drawn for looks that are then nested too deep to be written.
+    unwritten_pixels_left: usize,
     /// The document they are drawn in, made for the first of them.
     effect_stage: Option<Box<effect_looks::EffectStage>>,
     /// How many parts of art drawn for an object (a live object's art, a symbol instance's art, a
@@ -1170,6 +1172,7 @@ impl<'a> Writer<'a> {
             styled_around: 0,
             effect_pixels: false,
             look_pixels_left: effect_looks::MAX_LOOK_PIXELS,
+            unwritten_pixels_left: effect_looks::MAX_LOOK_PIXELS,
             effect_stage: None,
             drawn: 0,
             wrap_moved: false,

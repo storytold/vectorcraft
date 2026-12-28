@@ -13,6 +13,7 @@
 
 use vectorcraft_brush::{Brush, BrushKind};
 use vectorcraft_color::cms::icc::MAX_PROFILE;
+use vectorcraft_doc::source::{Chunks, need_memory};
 use vectorcraft_doc::swatches::walk_with_masks;
 
 use super::super::brush::tile_object;
@@ -102,7 +103,8 @@ impl Foreign {
     }
 }
 
-/// The most bytes that the profile takes in the images of a document, each of which holds a copy.
+/// The most bytes that the profile takes in the images of a document, each of which holds a copy, for each
+/// chunk of the editing data ([`Chunks::of_art`]).
 const MAX_TAGS: usize = 256 << 20;
 /// The images would take more than that.
 const TOO_MANY: &str = "the RGB images don't carry the document's color profile, which is too large for their number: they were converted to sRGB";
@@ -132,13 +134,13 @@ impl<'a> IntoProfile<'a> {
     /// For `doc`, tagged, whose images of keys `images` have samples in its profile and whose
     /// objects `foreign` hold non-native art or are some: `None` when nothing in it changes. The
     /// images with the profile, or converted to sRGB ([`Self::within`]), are added to `doc`'s.
-    pub(super) fn new(doc: &mut Document, images: &HashSet<String>, foreign: &'a HashMap<NodeId, Foreign>) -> Option<Self> {
-        Self::within(doc, images, foreign, MAX_TAGS)
+    pub(super) fn new(doc: &mut Document, images: &HashSet<String>, foreign: &'a HashMap<NodeId, Foreign>, chunks: Chunks) -> Option<Self> {
+        Self::within(doc, images, foreign, [MAX_TAGS, chunks.count(MAX_TAGS)])
     }
 
-    /// [`Self::new`], with at most `limit` bytes of the profile in the images: when they would take
-    /// more, none takes it and their pixels are converted to sRGB.
-    fn within(doc: &mut Document, images: &HashSet<String>, foreign: &'a HashMap<NodeId, Foreign>, limit: usize) -> Option<Self> {
+    /// [`Self::new`], with at most `limit` bytes of the profile in the images, and memory for them when
+    /// they are more than `one_chunk`: else none takes it and their pixels are converted to sRGB.
+    fn within(doc: &mut Document, images: &HashSet<String>, foreign: &'a HashMap<NodeId, Foreign>, [one_chunk, limit]: [usize; 2]) -> Option<Self> {
         if images.is_empty() && foreign.values().all(|art| art.colors().is_none()) {
             return None;
         }
@@ -148,7 +150,13 @@ impl<'a> IntoProfile<'a> {
         }
         let mut keys = HashMap::new();
         let chunk = profile.as_ref().filter(|_| !images.is_empty()).and_then(RgbProfile::png_chunk);
-        let fits = chunk.as_ref().is_none_or(|chunk| chunk.len().saturating_mul(images.len()) <= limit);
+        let copies = chunk.as_ref().map_or(0, |chunk| chunk.len().saturating_mul(images.len()));
+        let fits = copies <= limit
+            && (copies <= one_chunk || {
+                // The images are written again with the profile while those read are still held.
+                let read = images.iter().filter_map(|key| doc.images.get(key)).map(|blob| blob.bytes.len() as u64).fold(0, u64::saturating_add);
+                need_memory(read.saturating_add(copies as u64)).is_ok()
+            });
         if let Some((profile, chunk)) = profile.as_ref().zip(chunk) {
             for key in images {
                 let shown = |blob| if fits { rgb_profile::tagged(blob, &chunk) } else { profile.image_in_srgb(blob) };
@@ -280,6 +288,7 @@ mod tests {
     use craft_geom::{Rect, shapes};
     use vectorcraft_color::cms::{self, DISPLAY_P3, GENERIC_CMYK};
     use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::source::with_free;
     use vectorcraft_doc::{Appearance, ColorMode};
     use vectorcraft_testkit::ai;
 
@@ -479,9 +488,16 @@ mod tests {
         let images = HashSet::from([key.clone(), white_key.clone()]);
         let copies = 2 * RgbProfile::of(&doc).unwrap().png_chunk().unwrap().len();
         // Display P3's (200, 60, 40) in sRGB, worked out from the primaries of both.
-        for (limit, want, carries) in [(copies, [200u8, 60, 40], true), (copies - 1, [217, 42, 23], false)] {
+        let (tagged, plain) = ([200u8, 60, 40], [217, 42, 23]);
+        for (limits, free, want, carries) in [
+            ([copies; 2], 0, tagged, true),
+            ([copies - 1; 2], 1 << 40, plain, false),
+            ([copies - 1, copies], 1 << 40, tagged, true),
+            ([copies - 1, copies], 0, plain, false),
+        ] {
+            let limit = format!("{limits:?}, {free} bytes free");
             let (mut doc, foreign) = (doc.clone(), HashMap::new());
-            let into = IntoProfile::within(&mut doc, &images, &foreign, limit).unwrap();
+            let into = with_free(Some(free), None, || IntoProfile::within(&mut doc, &images, &foreign, limits)).unwrap();
             assert_eq!(into.note.is_none(), carries, "{limit}");
             let keys = [&key, &white_key].map(|key| into.keys.get(key).unwrap_or(key).clone());
             into.finish(&mut doc);
@@ -519,7 +535,7 @@ mod tests {
         let other_key = other.content_key();
         doc.images.insert(other_key.clone(), other);
         let foreign = HashMap::new();
-        let into = IntoProfile::within(&mut doc, &HashSet::from([key.clone(), other_key.clone()]), &foreign, 0).unwrap();
+        let into = IntoProfile::within(&mut doc, &HashSet::from([key.clone(), other_key.clone()]), &foreign, [0; 2]).unwrap();
         let converted = into.keys[&other_key].clone();
         assert_eq!(into.keys[&key], other_key);
         into.finish(&mut doc);
@@ -547,7 +563,7 @@ mod tests {
         let (mut own, shown) = (image(&mut doc), image(&mut doc));
         let mut group = Node::group(doc.alloc_id(), vec![Arc::new(shown)]);
         let foreign = HashMap::from([(group.id, Foreign::Members(None))]);
-        let mut into = IntoProfile::new(&mut doc, &HashSet::from([key.clone()]), &foreign).unwrap();
+        let mut into = IntoProfile::new(&mut doc, &HashSet::from([key.clone()]), &foreign, Chunks::default()).unwrap();
         into.node(&mut own);
         into.node(&mut group);
         into.finish(&mut doc);
@@ -586,7 +602,7 @@ mod tests {
             brush(BrushKind::Pattern(vectorcraft_brush::PatternBrush { side: group, ..Default::default() })),
             brush(BrushKind::Scatter(vectorcraft_brush::Scatter { art: tile.clone(), ..Default::default() })),
         ];
-        let mut into = IntoProfile::new(&mut doc, &HashSet::new(), &foreign).unwrap();
+        let mut into = IntoProfile::new(&mut doc, &HashSet::new(), &foreign, Chunks::default()).unwrap();
         into.brushes(&mut lib, &HashMap::from([("Post art".to_string(), tile.clone())]));
         let fill = |n: &Node| n.appearance.fill().and_then(|f| f.paint.color());
         for (b, group) in lib.iter().zip([lib[0].art()[0], &*lib[1].art()[0].children().unwrap()[1]]) {

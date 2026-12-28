@@ -26130,16 +26130,21 @@ fn a_mix_of_fills_that_the_file_holds_in_another_color_model_is_written_as_it_dr
     let rgb = Color::rgb(1.0, 0.0, 0.0);
     let cmyk = Color::cmyk(0.0, 1.0, 1.0, 0.0);
     let lab = Color::Lab { l: 50.0, a: 40.0, b: 20.0 };
-    // The document's mode, the back fill, whether that names a global swatch, and whether a mix stays live.
+    let gray = Color::gray(0.5);
+    // The document's mode, the back fill, whether that names a global swatch, the front fill, and whether a mix
+    // stays live. A global gray is held as CMYK, which mixes otherwise with an RGB fill only.
     let cases = [
-        (Cmyk, rgb, false, false),
-        (Cmyk, rgb, true, false),
-        (Cmyk, lab, false, false),
-        (Cmyk, lab, true, true),
-        (Cmyk, cmyk, false, true),
-        (Rgb, rgb, false, true),
-        (Rgb, lab, false, false),
-        (Rgb, lab, true, true),
+        (Cmyk, rgb, false, cmyk, false),
+        (Cmyk, rgb, true, cmyk, false),
+        (Cmyk, lab, false, cmyk, false),
+        (Cmyk, lab, true, cmyk, true),
+        (Cmyk, cmyk, false, cmyk, true),
+        (Cmyk, gray, true, cmyk, true),
+        (Rgb, rgb, false, cmyk, true),
+        (Rgb, lab, false, cmyk, false),
+        (Rgb, lab, true, cmyk, true),
+        (Rgb, gray, false, rgb, true),
+        (Rgb, gray, true, rgb, false),
     ];
     // The color where the two squares overlap.
     let overlap = |nodes: &[Arc<Node>]| {
@@ -26149,7 +26154,7 @@ fn a_mix_of_fills_that_the_file_holds_in_another_color_model_is_written_as_it_dr
         let near = |b: &Rect| (b.x0 - both.x0).abs() + (b.y0 - both.y0).abs() + (b.x1 - both.x1).abs() + (b.y1 - both.y1).abs() < 0.1;
         paths.iter().find(|(b, _)| near(b)).unwrap_or_else(|| panic!("no overlap in {paths:?}")).1.to_cmyk()
     };
-    for (mode, back, linked, mix_stays) in cases {
+    for (mode, back, linked, front, mix_stays) in cases {
         for (id, stays) in [("pathfinder.hardMix", mix_stays), ("pathfinder.softMix", mix_stays), ("pathfinder.divide", true)] {
             let mut made = None;
             let (n, _, p) = read_one(|doc| {
@@ -26159,12 +26164,12 @@ fn a_mix_of_fills_that_the_file_holds_in_another_color_model_is_written_as_it_dr
                     doc.swatches.push(Swatch { name: "Moss".into(), paint: solid(back), global: true, spot: false });
                     behind.appearance.set_fill(Paint::Solid { color: back, swatch: Some("Moss".into()), tint: 1.0 });
                 }
-                let members = vec![behind, square(doc, Rect::new(30.0, 20.0, 70.0, 60.0), cmyk)];
+                let members = vec![behind, square(doc, Rect::new(30.0, 20.0, 70.0, 60.0), front)];
                 let mut g = group(doc, members, false);
                 g.appearance = Appearance { effects: vec![fx(id, serde_json::json!({}))], ..Appearance::default() }.into();
                 made.insert(g).clone()
             });
-            let what = format!("{id}, {back:?} in {mode:?}, linked: {linked}");
+            let what = format!("{id}, {front:?} over {back:?} in {mode:?}, linked: {linked}");
             assert_eq!(p.contains("(Adobe Pathfinder)"), stays, "{what}: {p}");
             assert_eq!(n.appearance.effects.len(), usize::from(stays), "{what}: {:?}", n.appearance.effects);
             if !stays {

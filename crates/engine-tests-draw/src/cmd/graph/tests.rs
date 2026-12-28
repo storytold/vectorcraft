@@ -6610,6 +6610,7 @@ fn a_library_copied_to_user_defined_keeps_its_graph_designs_under_the_loaded_id(
     assert!(s.execute("graph.design", &json!({"library": copy})).is_err());
 }
 
+/// A library over 256 MB needs free memory for it, which isn't known here.
 #[test]
 fn a_swatch_library_file_over_the_size_limit_is_refused_before_it_is_read() {
     let dir = vectorcraft_testkit::TempDir::new("graph-design-library-size");
@@ -6617,8 +6618,9 @@ fn a_swatch_library_file_over_the_size_limit_is_refused_before_it_is_read() {
     let f = std::fs::File::create(&path).unwrap();
     f.set_len(((256 << 20) + 1) as u64).unwrap();
     let mut s = Session::new();
-    let e = s.execute("swatch.library.load", &json!({"path": path})).unwrap_err().to_string();
-    assert!(e.contains("larger than 256 MB"), "{e}");
+    let load = || s.execute("swatch.library.load", &json!({"path": path}));
+    let e = vectorcraft_doc::source::with_free(None, None, load).unwrap_err().to_string();
+    assert!(e.contains(&vectorcraft_doc::source::SourceError::Memory.to_string()), "{e}");
 }
 
 #[test]

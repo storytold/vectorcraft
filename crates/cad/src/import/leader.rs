@@ -30,13 +30,13 @@ const CONSTANT_ATTRIBS: &str = "values that multileaders give the constant attri
 const LEADER_TOLERANCES: &str = "the tolerances of multileaders are left out";
 const TEXT_FRAMES: &str = "frames around multileader text are left out";
 const TEXT_UNDERLINES: &str = "lines under multileader text are left out";
-const MANY_LEADER_ATTRIBS: &str = "the blocks of multileaders are limited to 100,000 attributes in all";
+const MANY_LEADER_ATTRIBS: &str = "the blocks of multileaders are limited to 100,000 attributes in all for each 64 MB of the drawing";
 // The limits of `MLeader::read`.
 const MANY_LEADER_POINTS: &str = "multileaders are limited to 256 leaders, 4,096 lines and 100,000 points each";
 const MANY_LEADER_VALUES: &str = "multileaders are limited to 4,096 attribute values each";
 
-/// The most attributes the blocks of all the multileaders of a file have together: each copies its
-/// definition.
+/// The most attributes the blocks of all the multileaders of one chunk of a drawing have together: each
+/// copies its definition.
 const MAX_LEADER_ATTRIBS: usize = if cfg!(test) { 1_000 } else { 100_000 };
 
 /// The width of the filled arrowhead over its length.
@@ -347,7 +347,7 @@ impl Converter {
                 None => Some(TextItem { text: super::text::plain(value), ..def.text.clone() }).filter(|t| !t.text.trim().is_empty()),
             };
             let Some(set) = set.filter(|_| seen.insert(*handle)) else { continue };
-            if self.leader_attribs >= MAX_LEADER_ATTRIBS {
+            if self.leader_attribs >= self.chunks.count(MAX_LEADER_ATTRIBS) {
                 self.warn(MANY_LEADER_ATTRIBS);
                 break;
             }

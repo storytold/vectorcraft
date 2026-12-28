@@ -2737,9 +2737,9 @@ fn variable_import_reads_a_data_source_by_its_extension() {
     assert_eq!(names, ["Row 1"]);
 
     // `path` is required, and the command takes no other parameter.
-    for bad in [json!({}), json!({"path": 3})] {
+    for (bad, says) in [(json!({}), "missing `path`"), (json!({"path": 3}), "`path` must be a string")] {
         let e = s.execute("variable.import", &bad).unwrap_err().to_string();
-        assert!(e.contains("missing `path`"), "{bad}: {e}");
+        assert!(e.contains(says), "{bad}: {e}");
     }
     let e = s.execute("variable.import", &json!({"path": dir.file("rows.csv"), "csv": "Name\nX\n"})).unwrap_err().to_string();
     assert!(e.contains("unknown parameter `csv`"), "{e}");

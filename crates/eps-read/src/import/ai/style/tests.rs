@@ -182,6 +182,13 @@ fn a_shadow_or_glow_without_a_color_takes_the_effects_own() {
     ] {
         assert_eq!(only_effect(&effect_style(name, keys)).params["color"], json!(color), "{name}");
         assert!(!effect_style(name, &format!("{keys}3 /Int ({color_key}) ,\n")).plain, "{name}: a number for the color");
+        // A pattern after the color is the paint, one whose matrix can't be read too.
+        let entry = color_entry(color_key, "0 1 0");
+        assert!(effect_style(name, &format!("{keys}{entry}")).plain, "{name}: a color of its own");
+        for matrix in ["[1 0 0 1 0 0]", "[1 0 0 1 (bad) 0 0]", "[1 0 0 1 0 0"] {
+            let patterned = entry.replace(" Xa\n", &format!(" Xa\n(Dots) 0 0 1 1 0 0 0 0 0 {matrix} p\n"));
+            assert!(!effect_style(name, &format!("{keys}{patterned}")).plain, "{name}: a pattern placed by {matrix}");
+        }
     }
 }
 
@@ -2375,6 +2382,8 @@ fn a_style_of_one_paint_reads_as_the_fill_and_stroke_its_xd_turns_on() {
         format!("0 0 1 0 k\n{stroke}"),
         "0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n0 1 Xd\n".to_string(),
         "0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] P\n1 0 Xd\n".to_string(),
+        "(Dots) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0 p\n0 1 Xd\n".to_string(),
+        "(Dots) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0 P\n1 0 Xd\n".to_string(),
         "2 (Sky) 0 0 0 100 1 0 0 1 0 0 Bg\n0 1 Xd\n".to_string(),
         "0 0 1 0 k\n1 1 Xd\n".to_string(),
     ] {
