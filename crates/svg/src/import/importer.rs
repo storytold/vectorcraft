@@ -1634,10 +1634,12 @@ mod tests {
         assert!(res.is_none());
         assert!(matches!(im.error, Some(SvgError::TooManyImages(crate::MAX_NESTED_SVG_IMAGES))));
         assert_eq!(im.error.take().unwrap().to_string(), "the SVG expands to more than 256 nested SVG images");
-        // An SVG of two chunks may show twice as many.
-        crate::chunks::with_at_least(2, || crate::chunks::reading("<svg/>", || im.svg_image(&tree, Affine::IDENTITY)));
-        assert!(im.error.is_none(), "{:?}", im.error);
-        assert_eq!(im.nested_svg_images, crate::MAX_NESTED_SVG_IMAGES + 1);
+        #[cfg(not(target_family = "wasm"))]
+        {
+            crate::chunks::with_at_least(2, || crate::chunks::reading("<svg/>", || im.svg_image(&tree, Affine::IDENTITY)));
+            assert!(im.error.is_none(), "{:?}", im.error);
+            assert_eq!(im.nested_svg_images, crate::MAX_NESTED_SVG_IMAGES + 1);
+        }
     }
 
     /// A pattern gets its name from the names kept for the patterns made so far. The document's list

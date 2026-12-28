@@ -295,8 +295,12 @@ struct FilterFiles {
     found: HashMap<String, Option<PathBuf>>,
     /// Each file found; `None` for one that no filter can hold.
     read: HashMap<PathBuf, Option<FilterFile>>,
-    /// How many more bytes may be read.
+    budget: FilterRead,
+}
+
+struct FilterRead {
     left: usize,
+    past: Past,
 }
 
 impl FilterFiles {
@@ -307,8 +311,9 @@ impl FilterFiles {
             if folder.is_absolute() { Some(folder.to_path_buf()) } else { std::path::absolute(folder).ok() }
         });
         let folder = folder.and_then(|folder| std::fs::canonicalize(folder).ok());
-        let left = usize::try_from(chunks::writable(MAX_FILTER_FILES as u64)).unwrap_or(usize::MAX);
-        FilterFiles { given_folder, folder, found: HashMap::new(), read: HashMap::new(), left }
+        let (left, past) = chunks::writable_after(MAX_FILTER_FILES as u64, 0);
+        let budget = FilterRead { left: usize::try_from(left).unwrap_or(usize::MAX), past };
+        FilterFiles { given_folder, folder, found: HashMap::new(), read: HashMap::new(), budget }
     }
 
     /// The file at `path`, and its path in the SVG's folder; `None` when it isn't a file in that folder or
@@ -733,7 +738,7 @@ impl Files {
             let held = match files.read.entry(file.clone()) {
                 Entry::Occupied(held) => held.into_mut(),
                 Entry::Vacant(place) => {
-                    let held = self.filter_file(&path, &file, name, reading, &mut files.left);
+                    let held = self.filter_file(&path, &file, name, reading, &mut files.budget);
                     place.insert(held)
                 }
             };
@@ -748,10 +753,10 @@ impl Files {
 
     /// Linked file `file`, called `name` and linked to by `path`, for a filter to hold, read as one an
     /// `<image>` links to is ([`shown`]), or taken from `reading` when one links to that path. `None` when
-    /// it can't be read, is longer than the `left` bytes that may be read, isn't a raster image, has more
+    /// it can't be read, is longer than the bytes that may be read, isn't a raster image, has more
     /// pixels than a filter's images may have, or is longer as a data URL than a filter may be. What is
-    /// read is taken off `left`, whether or not a filter can hold it.
-    fn filter_file(&self, path: &str, file: &Path, name: Arc<str>, reading: &Reading<'_, '_>, left: &mut usize) -> Option<FilterFile> {
+    /// read is taken off the budget, whether or not a filter can hold it.
+    fn filter_file(&self, path: &str, file: &Path, name: Arc<str>, reading: &Reading<'_, '_>, budget: &mut FilterRead) -> Option<FilterFile> {
         match reading.by_file.get(path).map(|outcome| &outcome.source) {
             Some(Ok(Source::Raster(kind, bytes, extra_channels))) if !too_many_pixels(bytes) => {
                 FilterFile::of(*kind, bytes.clone(), name, *extra_channels)
@@ -759,16 +764,15 @@ impl Files {
             Some(_) => None,
             None => {
                 let size = std::fs::metadata(file).ok()?.len();
-                if size > *left as u64 {
-                    self.no_memory.fetch_or(chunks::is_short(MAX_FILTER_FILES as u64), Ordering::Relaxed);
-                    return None;
+                if size > budget.left as u64 {
+                    return self.filter_read_short(budget.past);
                 }
                 let (bytes, _) = reading.opts.read.and_then(|read| read(path))?;
-                if bytes.len() > *left {
-                    *left = 0;
-                    return None;
+                if bytes.len() > budget.left {
+                    budget.left = 0;
+                    return self.filter_read_short(budget.past);
                 }
-                *left -= bytes.len();
+                budget.left -= bytes.len();
                 let format = image_format(&bytes)?;
                 if too_many_pixels(&bytes) {
                     return None;
@@ -779,6 +783,11 @@ impl Files {
                 Some(file)
             }
         }
+    }
+
+    fn filter_read_short(&self, past: Past) -> Option<FilterFile> {
+        self.no_memory.fetch_or(past == Past::Memory, Ordering::Relaxed);
+        None
     }
 
     /// Change each href of the `<image>` and `<feImage>` elements of `xml` that usvg would decode
@@ -1559,25 +1568,36 @@ impl Files {
         }
     }
 
-    /// The room for changing `text`, an SVG image's whose own bytes are counted: those, what is left of
-    /// [`MAX_NESTED_SVG_TEXT`] for each chunk, and one byte more. Writing that comes to the limit leaves that
-    /// byte, and room used up is past the limit ([`Files::count_text`]), or past what the free memory has
-    /// room for.
-    fn room_for(&self, text: &str) -> usize {
-        let left = chunks::writable(MAX_NESTED_SVG_TEXT).saturating_sub(self.svg_text.load(Ordering::Relaxed));
-        usize::try_from(left).unwrap_or(usize::MAX).saturating_add(text.len()).saturating_add(1)
+    /// The bytes an SVG image may write, including its own text and one byte past the budget.
+    fn room_for(&self, text: &str) -> (usize, Past) {
+        let (left, past) = chunks::writable_after(MAX_NESTED_SVG_TEXT, self.svg_text.load(Ordering::Relaxed));
+        (usize::try_from(left).unwrap_or(usize::MAX).saturating_add(text.len()).saturating_add(1), past)
     }
 
-    /// The bytes of SVG image text read once `written` bytes are made of `text`, whose own are counted.
-    fn text_with(&self, text: &str, written: usize) -> u64 {
-        self.svg_text.load(Ordering::Relaxed).saturating_add(written.saturating_sub(text.len()) as u64)
-    }
-
-    /// The SVG images' text comes to `read` bytes now: is that within [`MAX_NESTED_SVG_TEXT`] for each
-    /// chunk? Past it the text counts too, so that an image shown again isn't changed again.
-    fn count_text(&self, read: u64) -> bool {
+    /// Counts what a rewrite adds to the image text.
+    fn count_text(&self, text: &str, written: usize) -> Option<()> {
+        let more = written.saturating_sub(text.len()) as u64;
+        let read = self.svg_text.load(Ordering::Relaxed).saturating_add(more);
         self.svg_text.store(read, Ordering::Relaxed);
-        read <= chunks::most(MAX_NESTED_SVG_TEXT)
+        let fits = if more == 0 && read <= chunks::most(MAX_NESTED_SVG_TEXT) { Ok(()) } else { chunks::fits(read, MAX_NESTED_SVG_TEXT, more) };
+        match fits {
+            Ok(()) => Some(()),
+            Err(past) => {
+                self.flag(past, &self.too_much_svg_read).store(true, Ordering::Relaxed);
+                None
+            }
+        }
+    }
+
+    /// Reads edited image text and notes a memory failure.
+    fn edited_xml<'t>(&self, text: &'t str) -> Option<roxmltree::Document<'t>> {
+        super::parse(text)
+            .inspect_err(|e| {
+                if matches!(e, SvgError::NoMemory) {
+                    self.no_memory.store(true, Ordering::Relaxed);
+                }
+            })
+            .ok()
     }
 
     /// [`Files::svg`]'s image once it is counted.
@@ -1604,16 +1624,14 @@ impl Files {
         let (colored, unread, dropped) = colors::readable_counting(text, &xml);
         // What changing them adds counts as text read, whether or not it is used, and each time where an
         // entity repeats an element, though the text holds it once.
-        if !self.count_text(self.text_with(text, colored.as_ref().map_or(text.len(), String::len).saturating_add(dropped))) {
-            return leave_out(&self.too_much_svg_read, true);
-        }
+        self.count_text(text, colored.as_ref().map_or(text.len(), String::len).saturating_add(dropped))?;
         let note = |after: &roxmltree::Document| {
             if let Some(mut found) = self.unread_colors.lock().ok().filter(|_| unread) {
                 found.find(&xml, after);
             }
         };
         let read = colored.as_deref().and_then(|text| {
-            let xml = super::parse(text).ok()?;
+            let xml = self.edited_xml(text)?;
             let (result, tests) = budget::check_spending(&xml, budget::Cost::limits().less(spent), left);
             Some((text, xml, result.ok()?, tests))
         });
@@ -1633,15 +1651,13 @@ impl Files {
         };
         // Its text with the custom properties worked out, unless that can't be read or is past a limit.
         // What that adds counts as text read, as above.
-        let most = self.room_for(text);
+        let (most, _) = self.room_for(text);
         let mut room = most;
         let resolved = variables::resolve(text, text, &xml, &mut room);
         let written = resolved.as_ref().map_or(0, |r| r.svg.len().saturating_add(r.dropped)).max(most - room);
-        if !self.count_text(self.text_with(text, written)) {
-            return leave_out(&self.too_much_svg_read, true);
-        }
+        self.count_text(text, written)?;
         let read = resolved.as_ref().and_then(|r| {
-            let xml = super::parse(&r.svg).ok()?;
+            let xml = self.edited_xml(&r.svg)?;
             let (result, tests) = budget::check_spending(&xml, budget::Cost::limits().less(spent), left);
             Some((r.svg.as_str(), xml, result.ok()?, tests))
         });
@@ -1676,11 +1692,11 @@ impl Files {
             return leave_out(&self.overflowing_filter, true);
         }
         let mut edits = Edits::default();
-        let most = self.room_for(text);
+        let (most, past) = self.room_for(text);
         let mut room = most;
         let Some(mixing) = mixing_in_image(text, &xml, &mut edits, &mut room) else {
-            self.count_text(self.text_with(text, most));
-            let past = if chunks::is_short(MAX_NESTED_SVG_TEXT) { Past::Memory } else { Past::Limit };
+            let total = self.svg_text.load(Ordering::Relaxed).saturating_add(most.saturating_sub(text.len()) as u64);
+            self.svg_text.store(total, Ordering::Relaxed);
             return leave_out(self.flag(past, &self.too_much_svg_read), true);
         };
         let groups = Groups { mixing, clip_paths: clip_path_ids(&xml) };
@@ -1688,9 +1704,7 @@ impl Files {
         super::server_transform::write_inherited(text, &xml, &mut edits);
         let (keyed, repeated) = edits.apply_counting(text);
         // What the edits add counts as text read, as above. What usvg makes of it is measured below.
-        if !self.count_text(self.text_with(text, keyed.len().saturating_add(repeated))) {
-            return leave_out(&self.too_much_svg_read, true);
-        }
+        self.count_text(text, keyed.len().saturating_add(repeated))?;
         // In the text usvg gets: the edits can write what a style sheet gives where usvg drops the rule.
         let edited = match &keyed {
             Cow::Owned(edited) => Some(self.xml(edited)?),
@@ -1715,11 +1729,9 @@ impl Files {
         let mut circles_opened = Edits::default();
         let opens = reuse.as_ref().is_err_and(|lost| links::open_circles(&keyed, read, lost, &mut circles_opened));
         let (opened, repeated) = circles_opened.apply_counting(&keyed);
-        if !self.count_text(self.text_with(&keyed, opened.len().saturating_add(repeated))) {
-            return leave_out(&self.too_much_svg_read, true);
-        }
+        self.count_text(&keyed, opened.len().saturating_add(repeated))?;
         let (cost, reuse) = if opens {
-            let xml = super::parse(&opened).ok()?;
+            let xml = self.edited_xml(&opened)?;
             (cost_of(&xml, cost)?, circles::measure(&xml))
         } else {
             (cost, reuse)
@@ -1733,7 +1745,11 @@ impl Files {
                 // It isn't shown: only its text and selector tests stay counted.
                 self.set_spent(budget::Cost { elements: spent.elements, bytes: spent.bytes, ..self.spent() });
                 // The text was read before the edits: any other error is about what they add to it.
-                let why = if matches!(e, SvgError::TooDeep(_)) { &self.too_deep } else { &self.too_much_svg_read };
+                let why = match e {
+                    SvgError::TooDeep(_) => &self.too_deep,
+                    SvgError::NoMemory => &self.no_memory,
+                    _ => &self.too_much_svg_read,
+                };
                 return leave_out(why, true);
             }
         };
@@ -2735,6 +2751,43 @@ mod tests {
         assert_eq!(files.left_out().len(), 1);
     }
 
+    #[test]
+    fn a_nested_svg_image_uses_the_resolvers_element_limit() {
+        let svg = doc(r#"<rect width="1" height="1"/><rect width="2" height="2"/>"#);
+        let shows = |opts: &usvg::Options| {
+            let files = Files::default();
+            let resolver = files.resolver(1);
+            matches!((resolver.resolve_data)("image/svg+xml", Arc::new(svg.as_bytes().to_vec()), opts), Some(ImageKind::SVG(_)))
+        };
+        assert!(shows(&usvg::Options::default()));
+        assert!(!shows(&usvg::Options { max_elements: 1, ..usvg::Options::default() }));
+    }
+
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn added_image_text_needs_memory_past_one_chunk() {
+        use vectorcraft_doc::source::{SPARE_MEMORY, with_free};
+
+        let svg = doc(r##"<linearGradient id="a" gradientTransform="scale(2)"/><linearGradient href="#a"/><rect width="1" height="1"/>"##);
+        let read = |free| {
+            chunks::with_at_least(2, || {
+                chunks::reading(&svg, || {
+                    with_free(Some(free), None, || {
+                        let files = Files::default();
+                        files.svg_text.store(MAX_NESTED_SVG_TEXT - svg.len() as u64, Ordering::Relaxed);
+                        let (room, _) = files.room_for(&svg);
+                        let image = (files.resolver(1).resolve_data)("image/svg+xml", Arc::new(svg.as_bytes().to_vec()), &usvg::Options::default());
+                        (room, image.is_some(), files.no_memory.load(Ordering::Relaxed), files.too_much_svg_read.load(Ordering::Relaxed))
+                    })
+                })
+            })
+        };
+        let available = 8 << 20;
+        // The room holds the image's own text and one byte more.
+        assert_eq!(read(SPARE_MEMORY + available as u64), (available + svg.len() + 1, true, false, false));
+        assert_eq!(read(0), (2 * svg.len() + 1, false, true, false));
+    }
+
     /// The images of an SVG of two chunks may take twice as much, while there is the memory for it. What is
     /// past one chunk's limit without that memory is left out, and the warning says so.
     #[test]
@@ -2783,8 +2836,11 @@ mod tests {
             };
             chunks::with_at_least(2, || chunks::reading("<svg/>", || with_free(Some(free), None, read)))
         };
-        assert_eq!(shown(u64::MAX), (true, vec![]));
-        assert_eq!(shown(0), (false, vec![NO_MEMORY.to_string()]));
+        let element_room = chunks::with_at_least(2, || chunks::reading("<svg/>", budget::max_elements));
+        if element_room >= crate::import::MAX_SVG_ELEMENTS as u64 + 2 {
+            assert_eq!(shown(u64::MAX), (true, vec![]));
+            assert_eq!(shown(0), (false, vec![NO_MEMORY.to_string()]));
+        }
         // A data URL in the SVG's text is decoded in the same room.
         let url = data("image/png", &png());
         let decoded = |free: u64| {
@@ -3006,10 +3062,11 @@ mod tests {
             let links: Vec<FilterLink> = filter.children().filter_map(FilterLink::of).collect();
             Files::default().read_filter_files(&svg, filter, &links, &reading, held).is_some()
         };
-        let mut held = FilterFiles { left, ..FilterFiles::of(Some(&folder)) };
+        let mut held = FilterFiles::of(Some(&folder));
+        held.budget.left = left;
         let linked = ["text.png", "a.png", "b.png", "./a.png", "text.png"];
         assert_eq!(linked.map(|href| holds(href, &mut held)), [false, true, false, true, false]);
-        assert_eq!(held.left, png().len() - 1);
+        assert_eq!(held.budget.left, png().len() - 1);
         let looked_for = (0..MAX_FILTER_PATHS).map(|i| (i.to_string(), None)).collect();
         let mut held = FilterFiles { found: looked_for, ..FilterFiles::of(Some(&folder)) };
         assert!(!holds("c.png", &mut held));
@@ -3039,11 +3096,30 @@ mod tests {
             copied: HashSet::new(),
             measured: budget::Cost::default(),
         };
-        let mut left = png().len() - 1;
-        let result = Files::default().filter_file(path, &file, Arc::from("a.png"), &reading, &mut left);
-        std::fs::remove_dir_all(dir).unwrap();
+        let mut budget = FilterRead { left: png().len() - 1, past: Past::Limit };
+        let files = Files::default();
+        let result = files.filter_file(path, &file, Arc::from("a.png"), &reading, &mut budget);
         assert!(result.is_none());
-        assert_eq!(left, 0);
+        assert_eq!(budget.left, 0);
+        #[cfg(not(target_family = "wasm"))]
+        chunks::with_at_least(2, || {
+            chunks::reading("<svg/>", || {
+                use vectorcraft_doc::source::with_free;
+
+                for (free_at_start, free_at_read, short) in [(0, u64::MAX, true), (u64::MAX, 0, false)] {
+                    let mut budget = with_free(Some(free_at_start), None, || FilterFiles::of(dir.to_str()).budget);
+                    let files = Files::default();
+                    with_free(Some(free_at_read), None, || {
+                        for left in [0, png().len() - 1] {
+                            budget.left = left;
+                            assert!(files.filter_file(path, &file, Arc::from("a.png"), &reading, &mut budget).is_none());
+                            assert_eq!(files.no_memory.swap(false, Ordering::Relaxed), short);
+                        }
+                    });
+                }
+            });
+        });
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// The warning about the files embedded in filters names each once, and no more than [`MAX_NAMED`].

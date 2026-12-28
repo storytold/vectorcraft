@@ -589,6 +589,7 @@ pub fn editing(svg: &str) -> Option<Editing> {
     if !svg.contains(EDITING_NS) || import::xml_too_deep(svg) || entities::expansion_too_large(svg) {
         return None;
     }
+    chunks::need_tree(svg).ok()?;
     let opts = usvg::roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() };
     let xml = usvg::roxmltree::Document::parse_with_options(svg, opts).ok()?;
     let el = xml.descendants().find(|n| n.tag_name().namespace() == Some(EDITING_NS) && n.tag_name().name() == "document")?;
@@ -659,6 +660,10 @@ pub(crate) const MAX_SVGZ: u64 = 512 << 20;
 
 /// SVG text from SVG or SVGZ bytes: UTF-8, UTF-16 (after a byte order mark) or, when the XML
 /// declaration says so, ISO 8859-1.
+///
+/// An SVGZ file may unpack to `MAX_SVGZ` (512 MiB) for each 4 MiB of compressed input. In the web app
+/// the total limit is `MAX_SVGZ`. Bytes beyond the first `MAX_SVGZ` require free memory
+/// ([`SvgError::NoMemory`]).
 pub fn text_of(bytes: &[u8]) -> Result<std::borrow::Cow<'_, str>, SvgError> {
     text_in(bytes, read::room_of(bytes.len() as u64), |_| ())
 }
@@ -929,6 +934,17 @@ pub fn push_num(out: &mut String, v: f64, decimals: u8) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn reading_editing_data_checks_memory_for_a_large_tree() {
+        use vectorcraft_doc::source::with_free;
+
+        let tags = "<".repeat(import::MAX_SVG_ELEMENTS);
+        let svg = format!(r#"<svg xmlns:vc="{EDITING_NS}"><metadata><vc:document>abc</vc:document></metadata><!--{tags}--></svg>"#);
+        assert_eq!(with_free(Some(0), None, || editing_data(&svg)), None);
+        assert_eq!(with_free(Some(u64::MAX), None, || editing_data(&svg)).as_deref(), Some("abc"));
+    }
 
     #[test]
     fn base64_vectors() {

@@ -28,6 +28,8 @@ const STEP: u64 = 4 << 20;
 thread_local! {
     /// The chunks of the drawing that this thread imports; `None` while it imports none.
     static CURRENT: Cell<Option<Chunks>> = const { Cell::new(None) };
+    /// The remaining bytes from the last free memory check.
+    static ALLOWANCE: Cell<u64> = const { Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -87,13 +89,14 @@ pub(crate) fn need_tree(svg: &str) -> Result<(), SvgError> {
 
 /// What `f` gives when the limits hold for each chunk of `svg`, the drawing it imports.
 pub(crate) fn reading<T>(svg: &str, f: impl FnOnce() -> T) -> T {
-    struct Outer(Option<Chunks>);
+    struct Outer(Option<Chunks>, u64);
     impl Drop for Outer {
         fn drop(&mut self) {
             CURRENT.set(self.0);
+            ALLOWANCE.set(self.1);
         }
     }
-    let _outer = Outer(CURRENT.replace(Some(of(svg))));
+    let _outer = Outer(CURRENT.replace(Some(of(svg))), ALLOWANCE.replace(0));
     f()
 }
 
@@ -128,14 +131,12 @@ pub(crate) struct Room {
     most: u64,
     /// The bytes that may be taken without a look at the free memory.
     unasked: u64,
-    /// The bytes that may be taken before the free memory is looked at again.
-    allowed: u64,
 }
 
 impl Room {
     /// The room in `chunks`, of which one may take `limit` bytes.
     pub(crate) fn of(chunks: Chunks, limit: u64) -> Self {
-        Self { most: chunks.most(limit), unasked: limit, allowed: limit }
+        Self { most: chunks.most(limit), unasked: limit }
     }
 
     /// The room in the drawing being imported, of whose chunks one may take `limit` bytes.
@@ -146,24 +147,12 @@ impl Room {
     /// The room left once `spent` bytes are taken.
     pub(crate) fn after(self, spent: u64) -> Self {
         let left = |bytes: u64| bytes.saturating_sub(spent);
-        Self { most: left(self.most), unasked: left(self.unasked), allowed: left(self.allowed) }
+        Self { most: left(self.most), unasked: left(self.unasked) }
     }
 
     /// The most bytes that may be taken.
     pub(crate) fn most(&self) -> u64 {
         self.most
-    }
-
-    /// Whether `total` bytes fit, when the ones not taken yet need `more` bytes of memory.
-    pub(crate) fn take(&mut self, total: u64, more: u64) -> Result<(), Past> {
-        if total > self.most {
-            return Err(Past::Limit);
-        }
-        if total > self.allowed {
-            need_memory(more.saturating_add(STEP)).map_err(|_| Past::Memory)?;
-            self.allowed = total.saturating_add(STEP);
-        }
-        Ok(())
     }
 
     /// Adds `bytes` to `buffer` if they fit. A buffer that has to grow does so once the memory for the larger
@@ -177,11 +166,16 @@ impl Room {
             // Half as long again, but no longer than may be taken without asking while `total` isn't.
             let most = if total as u64 <= self.unasked { self.unasked } else { self.most };
             let longer_by = |spare: usize| total.saturating_add(spare).min(usize::try_from(most).unwrap_or(usize::MAX));
-            let mut larger = longer_by(total / 2);
-            if larger as u64 > self.unasked && need_memory(larger as u64).is_err() {
-                larger = longer_by((total / 2).min(STEP as usize));
-                need_memory(larger as u64).map_err(|_| Past::Memory)?;
-            }
+            let larger = longer_by(total / 2);
+            let larger = if larger as u64 <= self.unasked {
+                larger
+            } else {
+                let free = free_memory().ok_or(Past::Memory)?;
+                [larger, longer_by((total / 2).min(STEP as usize)), total]
+                    .into_iter()
+                    .find(|&size| free >= (size as u64).saturating_add(SPARE_MEMORY))
+                    .ok_or(Past::Memory)?
+            };
             buffer.reserve_exact(larger - buffer.len());
         }
         buffer.extend_from_slice(bytes);
@@ -192,26 +186,50 @@ impl Room {
 /// Whether `total` bytes fit in the drawing being imported, of whose chunks one may take `limit`, when the
 /// last `more` of them aren't in memory yet.
 pub(crate) fn fits(total: u64, limit: u64, more: u64) -> Result<(), Past> {
-    Room::here(limit).take(total, more)
+    if total > most(limit) {
+        return Err(Past::Limit);
+    }
+    if total <= limit {
+        return Ok(());
+    }
+    let charge = more.max(1);
+    if let Some(left) = ALLOWANCE.get().checked_sub(charge) {
+        ALLOWANCE.set(left);
+    } else {
+        need_memory(more.saturating_add(STEP)).map_err(|_| Past::Memory)?;
+        if CURRENT.get().is_some() {
+            ALLOWANCE.set(STEP);
+        }
+    }
+    Ok(())
 }
 
 /// The most bytes that may be written while the drawing is imported, of which one chunk may take `limit`:
 /// [`most`], or what the free memory has room for where that is less and more than `limit`.
 pub(crate) fn writable(limit: u64) -> u64 {
-    writable_in(current(), limit)
+    writable_in(current(), limit, 0)
+}
+
+/// More bytes that can be written after `spent` bytes are already in memory.
+pub(crate) fn writable_after(limit: u64, spent: u64) -> (u64, Past) {
+    let chunks = current();
+    let left = writable_in(chunks, limit, spent);
+    let past = if left < chunks.most(limit).saturating_sub(spent) { Past::Memory } else { Past::Limit };
+    (left, past)
 }
 
 /// [`most`] and [`writable`] for SVG text `svg`: in the drawing being imported, or in `svg` itself outside an
 /// import.
 pub(crate) fn written_for(svg: &str, limit: u64) -> (u64, u64) {
     let chunks = CURRENT.get().unwrap_or_else(|| of(svg));
-    (chunks.most(limit), writable_in(chunks, limit))
+    (chunks.most(limit), writable_in(chunks, limit, 0))
 }
 
-/// [`writable`] in `chunks`.
-fn writable_in(chunks: Chunks, limit: u64) -> u64 {
-    let most = chunks.most(limit);
-    if most == limit { limit } else { free_memory().map_or(0, |free| free.saturating_sub(SPARE_MEMORY)).clamp(limit, most) }
+/// More bytes that fit in `chunks` after `spent` bytes.
+fn writable_in(chunks: Chunks, limit: u64, spent: u64) -> u64 {
+    let most = chunks.most(limit).saturating_sub(spent);
+    let unasked = limit.saturating_sub(spent);
+    if most == unasked { unasked } else { free_memory().map_or(0, |free| free.saturating_sub(SPARE_MEMORY)).clamp(unasked, most) }
 }
 
 /// Whether the free memory leaves less than [`most`] to write ([`writable`]).
@@ -265,7 +283,7 @@ mod tests {
 
     #[test]
     fn past_one_chunk_the_memory_has_to_be_free() {
-        let take = |free: Option<u64>, total: u64| with_free(free, None, || Room::of(Chunks::of(3, 1), 100).take(total, 50));
+        let take = |free: Option<u64>, total: u64| with_at_least(3, || reading("<svg/>", || with_free(free, None, || fits(total, 100, 50))));
         assert_eq!(take(Some(0), 100), Ok(()), "one chunk's limit needs no look at the memory");
         let room = SPARE_MEMORY + STEP + 50;
         assert_eq!(take(Some(room), 101), Ok(()));
@@ -274,6 +292,21 @@ mod tests {
         assert_eq!(take(Some(room - 1), 101), Err(Past::Memory));
         assert_eq!(take(None, 101), Err(Past::Memory), "memory that isn't known");
         assert_eq!(Room::of(Chunks::of(3, 1), 100).after(150).most(), 150);
+    }
+
+    #[test]
+    fn a_read_checks_free_memory_again_after_spending_its_allowance() {
+        with_at_least(2, || {
+            reading("<svg/>", || {
+                let limit = 2 * STEP;
+                with_free(Some(SPARE_MEMORY + STEP + 1), None, || assert_eq!(fits(limit + 1, limit, 1), Ok(())));
+                with_free(Some(0), None, || {
+                    reading("<svg/>", || assert_eq!(fits(101, 100, 1), Err(Past::Memory)));
+                    assert_eq!(fits(limit + 1 + STEP, limit, STEP), Ok(()));
+                    assert_eq!(fits(limit + 2 + STEP, limit, 1), Err(Past::Memory));
+                });
+            });
+        });
     }
 
     #[test]
@@ -288,17 +321,20 @@ mod tests {
         assert_eq!(add(0, 20), Ok((100, false)), "one chunk's limit needs no look at the memory");
         // 101 bytes go in a buffer of 151.
         assert_eq!(add(SPARE_MEMORY + 151, 21), Ok((101, true)));
-        assert_eq!(add(SPARE_MEMORY + 150, 21), Err((Past::Memory, 80)));
+        assert_eq!(add(SPARE_MEMORY + 150, 21), Ok((101, false)));
+        assert_eq!(add(SPARE_MEMORY + 101, 21), Ok((101, false)));
+        assert_eq!(add(SPARE_MEMORY + 100, 21), Err((Past::Memory, 80)));
         assert_eq!(add(u64::MAX, 220), Ok((300, true)));
         assert_eq!(add(u64::MAX, 221), Err((Past::Limit, 80)));
         // Where half as long again doesn't fit, a long buffer grows by one step.
         let long = 3 * STEP;
         let grows = |free: u64| {
             let mut buffer = vec![0; long as usize];
-            with_free(Some(SPARE_MEMORY + free), None, || Room::of(Chunks::of(3, 1), long).add(&mut buffer, &[0]))
+            with_free(Some(SPARE_MEMORY + free), None, || Room::of(Chunks::of(3, 1), long).add(&mut buffer, &[0])).map(|()| buffer.capacity() as u64)
         };
-        assert_eq!(grows(long + 1 + STEP), Ok(()));
-        assert_eq!(grows(long + STEP), Err(Past::Memory));
+        assert_eq!(grows(long + 1 + STEP), Ok(long + 1 + STEP));
+        assert_eq!(grows(long + STEP), Ok(long + 1));
+        assert_eq!(grows(long), Err(Past::Memory));
     }
 
     #[test]

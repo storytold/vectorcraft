@@ -1966,7 +1966,7 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
         }
         // The links followed in the circles of markers: usvg converts a marker for about each of them,
         // so an SVG with more is past the limit on conversions.
-        let mut left = MAX_NODES;
+        let mut left = chunks::count(MAX_NODES);
         // How many shapes take the fill, and the stroke, of what they are shown for.
         let mut borrowed = [0u64; PAINTS];
         // How many times usvg copies both of those besides.
@@ -2242,7 +2242,7 @@ impl Listed {
     /// pointers half as many times.
     const COMPARED: u128 = 4096;
 
-    /// More than any SVG has.
+    /// An unlimited count. Comparisons count toward the drawing's traversal limit.
     pub(super) const MOST: Listed = Listed([(u64::MAX, u64::MAX); Listed::KINDS.len()]);
 
     fn add(&mut self, kind: &str, read: u64, made: u64) {

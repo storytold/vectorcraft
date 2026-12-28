@@ -3476,8 +3476,10 @@ An import has limits of its own: 999,999 elements, 2,000,000 objects, 64 MB of c
 images, and 512 MB each for the text of its SVG images, for its data URLs and for what its SVGZ images unpack to. They hold for each
 64 MB of the SVG's text or each 999,999 start and end tags in it, whichever gives the higher limit. An SVGZ file may unpack to 512 MB
 for each 4 MB of it. In the web app they hold for the whole file, with 500,000 elements and objects. An SVG may have 4,000,000 style
-sheet parts (selectors, declarations and values) in all. What goes past the limits of one such part needs free memory: without it the
-SVG is refused with `there isn't enough memory to read the file`, and an image is left out with a warning.
+sheet parts (selectors, declarations and values) in all. Installed memory or a container's memory limit can lower the element limit.
+Beyond one chunk's limits, only elements, copied styles, and text or bytes kept in memory require free memory. Selector tests, object
+counts, and image counts use the per-chunk limits alone. If the required memory is unavailable, the SVG is refused with
+`there isn't enough memory to read the file`, or an image is left out with a warning.
 A color import can't read
 (`color()`, `lab()`, `oklch()`) is passed over, as CSS does: the declaration or attribute before it applies
 (`fill:#f00;fill:color(display-p3 1 0 0)` is red), else the inherited or initial color, and then `warnings` names it.

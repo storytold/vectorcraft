@@ -813,10 +813,11 @@ impl<'o> Art<'o> {
         };
         let (file, made) = File::of(path, link, edited.as_ref().unwrap_or(&xml));
         let more = made.saturating_sub(size) as u64;
+        let growth = made.max(text.len()).max(svg.len()).max(flat.len()).saturating_sub(size) as u64;
+        let peak = self.before.read.text.saturating_add(growth);
         self.before.read.text = self.before.read.text.saturating_add(more);
-        if self.before.read.text > chunks::most(MAX_NESTED_SVG_TEXT) {
-            return None;
-        }
+        let checked = self.before.read.text.max(peak.min(chunks::most(MAX_NESTED_SVG_TEXT)));
+        chunks::fits(checked, MAX_NESTED_SVG_TEXT, growth).ok()?;
         let new: Vec<String> = warnings.into_iter().filter(|w| !self.before.warnings.contains(w)).collect();
         self.before.warnings.extend(new);
         self.before.unread.extend(&unread);
@@ -1278,6 +1279,31 @@ mod tests {
         let xml = super::super::parse(&copied).unwrap();
         let found: Vec<&str> = xml.descendants().filter(|n| n.has_tag_name("a")).filter_map(link_of).collect();
         assert_eq!(found, ["icons/sheet.svg#details", "icons/help.html", "https://example.com/x", "/top.html"]);
+    }
+
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn a_linked_svg_needs_memory_for_what_it_expands_to() {
+        use vectorcraft_doc::source::with_free;
+
+        let rects = "<rect/>".repeat(64);
+        let svg = format!(r#"<svg xmlns="{SVG_NS}"><style>rect{{fill:red}}</style>{rects}</svg>"#);
+        let packed = crate::compress(&svg);
+        let read = |path: &str| Some((packed.clone(), LinkInfo::new(path.to_string())));
+        let opts = ImportOptions { read: Some(&read), ..ImportOptions::default() };
+        let fits = |free| {
+            chunks::with_at_least(2, || {
+                chunks::reading("<svg/>", || {
+                    with_free(Some(free), None, || {
+                        let mut art = Art::new("", &opts);
+                        art.before.read.text = MAX_NESTED_SVG_TEXT - packed.len() as u64;
+                        art.read("/art/sheet.svg", "sheet.svg".to_string(), false).is_some()
+                    })
+                })
+            })
+        };
+        assert!(fits(u64::MAX));
+        assert!(!fits(0));
     }
 
     #[test]

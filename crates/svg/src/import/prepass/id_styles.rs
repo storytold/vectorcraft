@@ -280,11 +280,13 @@ mod tests {
         assert!(edits.list.is_empty() && edits.styles.is_empty(), "nothing is edited");
         assert_eq!(warnings.len(), 1, "{warnings:?}");
 
-        // An SVG of two chunks may match twice as many pairs.
-        warnings.clear();
-        let in_two_chunks = || crate::chunks::reading(&svg, || preserve_matches(&svg, &xml, &mut edits, &mut warnings));
-        assert!(crate::chunks::with_at_least(2, in_two_chunks).is_ok());
-        assert!(!edits.list.is_empty() && warnings.is_empty(), "{warnings:?}");
+        #[cfg(not(target_family = "wasm"))]
+        {
+            warnings.clear();
+            let in_two_chunks = || crate::chunks::reading(&svg, || preserve_matches(&svg, &xml, &mut edits, &mut warnings));
+            assert!(crate::chunks::with_at_least(2, in_two_chunks).is_ok());
+            assert!(!edits.list.is_empty() && warnings.is_empty(), "{warnings:?}");
+        }
     }
 
     #[test]

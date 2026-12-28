@@ -35,6 +35,10 @@ pub enum ReadError {
 /// The text of the SVG or SVGZ `file`, as [`crate::text_of`] gives it. A file in memory that is UTF-8
 /// and not compressed lends its text.
 ///
+/// An SVGZ file may unpack to `MAX_SVGZ` (512 MiB) for each 4 MiB of compressed input. In the web app
+/// the total limit is `MAX_SVGZ`. Bytes beyond the first `MAX_SVGZ` require free memory
+/// ([`SvgError::NoMemory`] from [`crate::text_of`], [`SourceError::Memory`] here).
+///
 /// This does not call [`Source::finish`]. The caller does that, even after an error, to find out if
 /// the file on disk changed.
 pub fn read_text(file: Source<'_>) -> Result<Cow<'_, str>, ReadError> {

@@ -661,3 +661,73 @@ impl<'r, 'a, 'i> Uses<'r, 'a, 'i, '_, '_> {
         }
     }
 }
+
+#[cfg(test)]
+#[cfg(not(target_family = "wasm"))]
+mod tests {
+    use super::*;
+
+    fn copy_with_spent(chunks: usize, copied: usize, read: usize) -> (bool, bool) {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg"><defs><g id="g"><text y="9">x</text></g></defs><use href="#g" font-size="30"/></svg>"##;
+        let xml = roxmltree::Document::parse(svg).unwrap();
+        let group = xml.descendants().find(|n| n.has_tag_name("g")).unwrap();
+        let text = group.first_element_child().unwrap();
+        let use_node = xml.descendants().find(is_use).unwrap();
+        let cx = Ctx::new(&xml, 96.0);
+        let mut warnings = vec![];
+        let (pending, paints) = cx.build(&xml, text, "text", &mut warnings).unwrap();
+        let mut slots = TextSlots { prefix: "test-".into(), texts: vec![pending], ..TextSlots::default() };
+        let mut inst = Instances { paints: vec![paints], ..Instances::default() };
+        let mut edits = vec![];
+        let ids = first_ids(&xml);
+        let slot_of = HashMap::from([(text.id(), 0)]);
+        let mut uses = Uses {
+            svg,
+            style_xml: &xml,
+            cx: &cx,
+            copying: true,
+            has_sheets: false,
+            holders: HashSet::from([group.id()]),
+            left_out: LeftOut::of(&xml, &ids),
+            ids,
+            style_ids: HashMap::new(),
+            styled: HashMap::from([(text.id(), text), (use_node.id(), use_node)]),
+            slot_of: &slot_of,
+            reader: Reader { slot_of: &slot_of, css: cx.css.clone(), displayed: RefCell::default() },
+            slots: &mut slots,
+            inst: &mut inst,
+            edits: &mut edits,
+            warnings: &mut warnings,
+            copies: HashMap::new(),
+            divided: HashSet::new(),
+            root_names: xml.root_element().namespaces().map(|n| (n.name(), n.uri())).collect(),
+            names: HashMap::new(),
+            copied,
+            read,
+            refused_work: 0,
+            refused_read: 0,
+            made: 0,
+        };
+        let copy = chunks::with_at_least(chunks as u64, || chunks::reading(svg, || uses.copy(&cx, use_node, group)));
+        assert_eq!(copy.is_some(), slots.has_copies);
+        (slots.has_copies, warnings.iter().any(|w| w == LIMIT))
+    }
+
+    #[test]
+    fn copies_fit_within_the_byte_limit_for_each_chunk() {
+        for chunks in [1, 2] {
+            let limit = chunks * MAX_COPIED;
+            assert_eq!(copy_with_spent(chunks, limit - 128, 0), (true, false));
+            assert_eq!(copy_with_spent(chunks, limit, 0), (false, true));
+        }
+    }
+
+    #[test]
+    fn copies_fit_within_the_traversal_limit_for_each_chunk() {
+        for chunks in [1, 2] {
+            let limit = chunks * MAX_READ;
+            assert_eq!(copy_with_spent(chunks, 0, limit - 16), (true, false));
+            assert_eq!(copy_with_spent(chunks, 0, limit - 1), (false, true));
+        }
+    }
+}
