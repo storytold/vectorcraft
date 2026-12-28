@@ -82,3 +82,9 @@ pub(crate) fn ask(app: &mut VectorcraftApp, message: &str, detail: &str, command
 pub(crate) fn tell(app: &mut VectorcraftApp, message: &str, detail: &str) {
     app.confirm_tell(message, detail)
 }
+
+/// [`tell`] over the open dialog `parent`, at once: the message shows above it, and `parent` shows again when the
+/// message closes.
+pub(crate) fn tell_over(app: &mut VectorcraftApp, parent: craft::ui::dialog::DialogId, message: &str, detail: &str) {
+    app.confirm_tell_over(parent, message, detail)
+}

@@ -455,9 +455,21 @@ pub(super) fn show_all(s: &mut Session, p: &Value) -> Result<Value> {
 pub(super) fn isolate(s: &mut Session, p: &Value) -> Result<Value> {
     let id = object_param(p, "id", "object.isolate")?
         .or_else(|| s.active().and_then(|d| d.selection.objects.first().copied()))
+        .or_else(|| {
+            // General › Enter Isolation Mode Isolates the Active Layer When Nothing Is Selected
+            // (off by default): with no id and no selection, isolate the active layer, but only
+            // when the document has more than one top-level layer and no isolation mode is active.
+            // A guide- or slice-only selection is still a selection, so it stays as it was.
+            if !s.prefs.isolate_active_layer_when_nothing_selected {
+                return None;
+            }
+            let st = s.active()?;
+            let nothing_selected = st.selection.guides.is_empty() && st.selection.slices.is_empty();
+            (st.isolation.is_none() && nothing_selected && st.doc.layers.len() > 1).then(|| st.current_layer()).flatten()
+        })
         .ok_or_else(|| bad("object.isolate", "missing id"))?;
     let guides_locked = s.menu.guides_locked;
-    let (isolation, prev) = {
+    let (isolation, prev, layer_name) = {
         let st = s.doc_mut()?;
         // Groups, layers and single objects (a path, a compound path, an image…); type isn't
         // isolated: a double-click on it edits its text.
@@ -484,7 +496,9 @@ pub(super) fn isolate(s: &mut Session, p: &Value) -> Result<Value> {
         {
             return Err(bad("object.isolate", "the object is outside the isolated group"));
         }
-        (isolation, st.isolation)
+        // The name a toast names when the isolated object is a layer (shown by the app).
+        let layer_name = st.doc.node(isolation).filter(|n| n.is_layer()).map(|n| n.display_name());
+        (isolation, st.isolation, layer_name)
     };
     if let Some(prev) = prev
         && prev != isolation
@@ -494,12 +508,20 @@ pub(super) fn isolate(s: &mut Session, p: &Value) -> Result<Value> {
         let st = s.doc_mut()?;
         crate::cmd::distortcmds::finish_edit_text(st, prev);
     }
-    let st = s.doc_mut()?;
-    st.choose_isolation(Some(isolation));
-    st.selection.clear();
-    // New art on a locked artboard, now deselected, is protected.
-    st.sync_new_art();
-    st.revision += 1;
+    {
+        let st = s.doc_mut()?;
+        st.choose_isolation(Some(isolation));
+        st.selection.clear();
+        // New art on a locked artboard, now deselected, is protected.
+        st.sync_new_art();
+        st.revision += 1;
+    }
+    // Entering isolation mode on a layer tells the user which layer it is.
+    if prev != Some(isolation)
+        && let Some(name) = layer_name
+    {
+        s.toast(crate::cmd::toast::Toast::new(format!("Layer [{name}] entered isolation mode."), crate::cmd::toast::Level::Info));
+    }
     ok()
 }
 
