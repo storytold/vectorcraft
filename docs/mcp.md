@@ -22689,8 +22689,9 @@ Color Objects and `objects.spots` counts them; spot swatches no art uses are not
 in the selection), `spotColorNames` and `spotColors` (the spot colors those objects use) and `pathLength` (pt: the total length of the paths, compound paths' pieces included and guides left
 out, which objects lists as Path Length in the document's units, say for a cut line or an LED strip along the letters),
 `pathArea` (pt²: the area the closed paths and compound paths enclose under their fill rules, holes subtracted, open
-paths and guides left out, which objects lists as Path Area in the document's units after Path Length when above 0;
-null for a request with a category other than `objects` or with `pathArea: false`, which skips that pass),
+paths and guides left out, which objects lists as Path Area in the document's units when above 0, after Path Length
+or at the end of the Objects rows when there is no Path Length row. The value is null for a request with a category
+other than `objects` or with `pathArea: false`, which skips the area pass),
 `pathAreaUnmeasured` (how many paths `pathArea` leaves out because their area could not be measured, which objects lists
 as Path Areas Not Measured when above 0; null with `pathArea`);
 `brushNames`, `brushes`, `spotObjects`, `patternObjects` and `gradientObjects` leave out hidden objects, objects at an

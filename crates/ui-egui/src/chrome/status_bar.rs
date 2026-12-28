@@ -1293,8 +1293,7 @@ mod tests {
         assert!(texts.iter().any(|(text, _)| text == want), "{want:?} was not painted: {texts:?}");
     }
 
-    /// Selected Objects counts the selected objects: a group is one object, and a selection changed by the pointer, a
-    /// command or Undo shows at once.
+    /// Selected Objects counts a group as one object and updates after selection commands and Undo.
     #[test]
     fn selected_objects_counts_the_selection() {
         let mut panel = settled_status_bar();
@@ -1315,6 +1314,20 @@ mod tests {
         assert_painted(&mut panel, "1 Object");
         panel.app().run("edit.undo", json!({})).unwrap();
         assert_painted(&mut panel, "2 Objects");
+
+        let guide = panel.app().run("guide.add", json!({"vertical": true, "pos": 50})).unwrap();
+        let picked = panel.app().run("guide.select", json!({"indexes": [guide["index"]]})).unwrap();
+        assert_eq!(picked["selected"], json!([guide["index"]]));
+        assert_painted(&mut panel, "0 Objects");
+    }
+
+    #[test]
+    fn selection_readouts_are_empty_without_a_document() {
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        for show in ["selectedObjects", "selectionPathMetrics"] {
+            app.run("view.statusBarShow", json!({"show": show})).unwrap();
+            assert_eq!(info_text(&app, &vectorcraft_tools::Mods::default()), (String::new(), None), "{show}");
+        }
     }
 
     /// The path readout gives the length and area of the selected paths, a dash for the area of open paths, and names a

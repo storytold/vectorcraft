@@ -5,15 +5,11 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Weak};
 
-use craft_geom::{Affine, FillRule, PathData, SubPath, Vec2};
+use craft_geom::{Affine, FillRule, PathData, Point, SubPath, Vec2};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
 
 use super::super::{object, pathops};
 use crate::{DocState, Session};
-
-/// How far, in points, a point of a moved outline may be from where the move puts it for [`is_moved`] to take the outline
-/// as the same shape.
-const SAME_SHAPE: f64 = 1e-9;
 
 /// The area that paths enclose under their fill rules, and how many paths it leaves out because their area could not be
 /// measured.
@@ -66,23 +62,30 @@ impl ClosedOutline {
         (!subpaths.is_empty()).then(|| ClosedOutline { path: PathData { subpaths }, rule })
     }
 
-    /// The enclosed area, or `None` when it cannot be measured. The outline is measured with its first point at the
-    /// origin: the precision then follows its size, and the area is the same wherever the path is.
+    /// The enclosed area, or `None` if it cannot be measured. Use the first point of a subpath
+    /// with at least two anchors as the origin. Shorter subpaths do not contribute to area.
     fn measure(&self) -> Option<f64> {
         #[cfg(test)]
         AREAS_MEASURED.set(AREAS_MEASURED.get() + 1);
-        let first = self.path.subpaths.iter().find_map(|s| s.anchors.iter().next()).map_or(Vec2::ZERO, |a| a.p.to_vec2());
+        let first = self.path.subpaths.iter().find(|s| s.anchors.len() >= 2).map_or(Vec2::ZERO, |s| s.anchors[0].p.to_vec2());
         craft_pathops::try_area(&self.path.transformed(Affine::translate(-first)), self.rule).ok().filter(|area| area.is_finite())
     }
 
-    /// Whether this is the shape of `other` moved by some distance or not at all, which leaves the area as it is.
+    /// Whether this is a translation of `other`, allowing rounding on each axis at the scale
+    /// of the largest absolute coordinate among the compared points and the offset-defining points.
     fn is_moved(&self, other: &Self) -> bool {
         let (a, b) = (&self.path.subpaths, &other.path.subpaths);
         let Some((from, to)) = b.iter().zip(a).find_map(|(b, a)| Some((b.anchors.iter().next()?, a.anchors.iter().next()?))) else {
             return false;
         };
         let by = to.p - from.p;
-        let moved = |from: craft_geom::Point, to: craft_geom::Point| (to - from - by).hypot() <= SAME_SHAPE;
+        let offset_x = from.p.x.abs().max(to.p.x.abs());
+        let offset_y = from.p.y.abs().max(to.p.y.abs());
+        let within_rounding = |from: f64, to: f64, by: f64, offset_scale: f64| {
+            let scale = offset_scale.max(from.abs()).max(to.abs());
+            (to - from - by).abs() <= (8.0 * f64::EPSILON) * scale
+        };
+        let moved = |from: Point, to: Point| within_rounding(from.x, to.x, by.x, offset_x) && within_rounding(from.y, to.y, by.y, offset_y);
         self.rule == other.rule
             && a.len() == b.len()
             && a.iter().zip(b).all(|(a, b)| {
@@ -131,8 +134,7 @@ pub(super) fn compound_members<'a>(roots: impl IntoIterator<Item = &'a Node>) ->
     members
 }
 
-/// The outlines of the last reading with their areas, by object. A drag that moves the selection, or an edit of one of
-/// many selected paths, takes the areas of the unchanged shapes from here.
+/// The measured outlines and their areas, by object. Reused areas keep their measured outlines as the reference.
 type MeasuredAreas = HashMap<NodeId, (ClosedOutline, Option<f64>)>;
 
 /// The paths of the selected objects together ([`Session::selection_path_metrics`]).

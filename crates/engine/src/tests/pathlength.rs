@@ -114,6 +114,38 @@ fn an_edit_measures_only_the_areas_it_changes() {
         assert_eq!(path_metrics_measured().1 - before, measured, "{command} {params}");
         assert!((got.area - area).abs() < 1e-6, "{command} {params}: {got:?}");
     }
+
+    let st = s.doc_mut().unwrap();
+    let doc = Arc::make_mut(&mut st.doc);
+    let NodeKind::Path { path, .. } = &mut doc.node_mut(a).unwrap().kind else { panic!("expected a path") };
+    let anchor = &mut path.subpaths[0].anchors[1];
+    anchor.p.x += 1e-10;
+    anchor.h_in.x += 1e-10;
+    anchor.h_out.x += 1e-10;
+    st.revision += 1;
+
+    let (_, before) = path_metrics_measured();
+    s.selection_path_metrics().unwrap();
+    assert_eq!(path_metrics_measured().1 - before, 1, "a tiny shape edit");
+}
+
+#[test]
+fn a_distant_single_anchor_does_not_change_the_area_of_a_thin_strip() {
+    use craft_geom::{Point, SubPath};
+
+    let mut s = session();
+    let id = rect(&mut s, 0.0, 0.0, 100.0, 1.0);
+    let st = s.doc_mut().unwrap();
+    let doc = Arc::make_mut(&mut st.doc);
+    let NodeKind::Path { path, live, .. } = &mut doc.node_mut(id).unwrap().kind else { panic!("expected a path") };
+    let corners = [(0.0, 0.0), (100.0, 0.0), (100.0, 0.001), (0.0, 0.001)].map(|(x, y)| Point::new(x, y));
+    path.subpaths = vec![SubPath::polyline(&[Point::new(0.0, -1e9)], true), SubPath::polyline(&corners, true)];
+    *live = None;
+    st.revision += 1;
+
+    let got = s.selection_path_metrics().unwrap();
+    // Measured from the distant point, the strip's height is rounded and the area is off by about 5e-6.
+    assert!((got.area - 0.1).abs() < 1e-9, "{got:?}");
 }
 
 /// Putting the shown picks back takes one selection change and the same walks over the selected objects for 2 paths and
