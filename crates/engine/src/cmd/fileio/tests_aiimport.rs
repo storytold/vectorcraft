@@ -958,6 +958,42 @@ fn an_installed_thread_font_keeps_a_subset_with_the_composed_letter_as_a_fallbac
     assert_eq!(db.file_faces(frame).len(), 0, "the installed font draws the type");
 }
 
+/// A subset that has é only as a part of its éf ligature does not take a story with é alone from the
+/// subset that draws it.
+#[test]
+fn a_thread_is_not_measured_in_a_subset_with_an_empty_glyph_for_an_accented_letter() {
+    let (mut doc, a, b) = thread_with_carried_font("éf e");
+    let whole = imported_frame(&doc, a).file_fonts_in_use()[0].clone();
+    let ligature = vectorcraft_doc::FileFont { key: "ligature".into(), ..whole.clone() };
+    let outline = kurbo::Shape::to_path(&kurbo::Rect::new(50.0, 0.0, 950.0, 700.0), 0.1);
+    let info = vectorcraft_text::FileFontInfo {
+        family: whole.family.clone(),
+        style: whole.style.clone(),
+        postscript: "ZyxwvuCarried-Regular".into(),
+        ascent: 800.0,
+        descent: -200.0,
+        fs_type: None,
+    };
+    let glyphs = [' ', 'e'].map(|ch| vectorcraft_text::FileGlyph { ch, outline: outline.clone(), advance: 1000.0 });
+    let ligatures = [vectorcraft_text::FileLigature { text: "éf".into(), outline, advance: 1000.0 }];
+    let bytes = vectorcraft_text::build_merged_file_font(&info, &[], &glyphs, &ligatures).unwrap();
+    doc.images.insert(ligature.key.clone(), vectorcraft_doc::ImageBlob::new(vectorcraft_doc::FILE_FONT_MIME, bytes));
+    let images = std::mem::take(&mut doc.images);
+    let db = vectorcraft_text::FontDb::global();
+    for (id, text, font) in [(a, "éf ", &ligature), (b, "e\u{301}", &whole)] {
+        let NodeKind::Text(t) = &mut doc.node_mut(id).unwrap().kind else { panic!("not text") };
+        t.runs = vec![vectorcraft_doc::TextRun::new(text, t.runs[0].style.clone())];
+        t.file_fonts = Some(Box::new(vectorcraft_doc::FileFonts::new(vec![font.clone()], text)));
+        assert!(db.bind_file_fonts(t, |key| images.get(key)));
+    }
+    let mut doc = with_bound_images(doc, images, &[a, b]);
+
+    load::initialize_file_threads(&mut doc, false, true);
+
+    assert_eq!([a, b].map(|id| imported_frame(&doc, id).plain_text()).concat(), "éf e\u{301}");
+    assert_frame_in_carried_font(imported_frame(&doc, a));
+}
+
 /// A native save of an imported thread keeps its frame breaks and carried font on reopen.
 #[test]
 fn an_imported_thread_reopens_in_its_carried_font_after_a_native_save() {

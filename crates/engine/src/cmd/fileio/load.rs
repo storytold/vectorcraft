@@ -761,8 +761,8 @@ fn reflow_in_file_fonts(before: &Document, doc: &mut Document, source: ThreadSou
 /// reflow, and flow a thread again when they change. A paragraph that two frames share takes one
 /// style as its thread flows: a run whose font that changes names no face, and one that it sets in
 /// capitals needs other characters. Such runs name the subset of their family and style. A subset
-/// that can't draw the type now set in it ([`GlyphNeeds::drawn_by`]) is given up for its thread, which
-/// takes the substitute.
+/// that does not draw all of the type now set in it ([`GlyphNeeds::drawn_by`]) is given up for its
+/// thread, which takes the substitute.
 fn settle_measuring_fonts(doc: &mut Document, carried: &mut [ThreadFonts]) {
     // `doc` before the first thread is renamed. No frame is in two threads.
     let mut settled = None;
@@ -773,7 +773,7 @@ fn settle_measuring_fonts(doc: &mut Document, carried: &mut [ThreadFonts]) {
         let needs = glyph_needs_by_font(&texts, fonts);
         for f in fonts.iter_mut().filter(|f| f.measure.is_some()) {
             let name = (f.reference.family.as_str(), f.reference.style.as_str());
-            if needs.get(&name).is_some_and(|needs| !needs.drawn_by(&f.face, name, &texts)) {
+            if needs.get(&name).is_some_and(|needs| !needs.drawn_by(&f.face, name.0, name.1, &texts)) {
                 f.measure = None;
                 renamed = true;
             }
@@ -838,15 +838,17 @@ fn glyph_needs_by_font<'a>(texts: &[&'a TextObject], fonts: &[ThreadFont]) -> Ha
     by_font
 }
 
-/// Does `t` set type in `font`'s family and style, and does `face` draw it?
+/// Does `t` set type in `font`'s family and style, and does `face` draw all of it?
 fn file_font_covers(font: &FileFont, face: &FontFace, t: &TextObject) -> bool {
     let set_in = |st: &CharStyle| st.font_family == font.family && st.font_style == font.style;
     if !t.runs.iter().any(|r| !r.text.is_empty() && set_in(&r.style)) {
         return false;
     }
-    let mut all = GlyphNeeds::default();
-    GlyphNeeds::by_style(&t.runs, set_in).for_each(|(_, needs)| all.extend(needs));
-    all.drawn_by(face, (&font.family, &font.style), &[t])
+    let mut needs = GlyphNeeds::default();
+    for (_, more) in GlyphNeeds::by_style(&t.runs, set_in) {
+        needs.extend(more);
+    }
+    needs.drawn_by(face, &font.family, &font.style, &[t])
 }
 
 /// A thread frame with its text and active saved fonts before reflow, and all of a
@@ -879,11 +881,12 @@ fn thread_file_fonts(doc: &Document, texts: &[&TextObject]) -> Vec<ThreadFont> {
     fonts
 }
 
-/// Choose the first subset in frame order that draws all of the thread's type `texts` in each
-/// missing family and style. Except on import, the active saved bindings of the frames with type in
-/// that family and style must agree; when they have none, those of the other frames must. After an
-/// edit, each frame with such type must have one, and none is chosen for type of `edited`, the frames
-/// whose text it changed as they were ([`edited_frames`]). At most `most` are chosen.
+/// Choose the first subset in frame order that draws all of the thread's type `texts`, read as one
+/// story ([`GlyphNeeds::drawn_by`]), in each missing family and style. Except on import, the active
+/// saved bindings of the frames with type in that family and style must agree; when they have none,
+/// those of the other frames must. After an edit, each frame with such type must have one, and none is
+/// chosen for type of `edited`, the frames whose text it changed as they were ([`edited_frames`]). At
+/// most `most` are chosen.
 fn choose_thread_measuring_fonts(texts: &[&TextObject], edited: &[&TextObject], fonts: &mut [ThreadFont], source: ThreadSource, most: usize) {
     if fonts.iter().all(|f| f.available) {
         return;
@@ -930,7 +933,7 @@ fn choose_thread_measuring_fonts(texts: &[&TextObject], edited: &[&TextObject], 
         if !chosen.contains(&name)
             && !unbound.contains(&name)
             && (imported || saved_keys.iter().find_map(|keys| keys.get(&name)).copied().flatten() == Some(f.reference.key.as_str()))
-            && needs.get(&name).is_some_and(|needs| needs.drawn_by(&f.face, name, &[&story]))
+            && needs.get(&name).is_some_and(|needs| needs.drawn_by(&f.face, name.0, name.1, &[&story]))
         {
             chosen.insert(name);
             f.measure = Some(f.face.id());
@@ -2687,6 +2690,7 @@ impl InkFile {
         let Some(inks) = loaded.inks.clone() else { return Ok(None) };
         let file = match file {
             FileSource::File(on_disk) if loaded.format.raster && !on_disk.is_held_whole() => on_disk.again().ok().map(FileInput::File),
+            _ if !has_room_to_keep(file) => None,
             _ => match file.whole() {
                 Ok(file) => FileBytes::at_hand(file).kept().map(FileInput::Bytes),
                 Err(SourceError::Memory) => None,
@@ -2695,6 +2699,35 @@ impl InkFile {
         };
         Ok(Some(Self { name: name.to_owned(), file, rest, inks }))
     }
+}
+
+/// Whether all of `file` can be read into memory to be decoded again. One on disk past the limit of one chunk
+/// of a FreeHand drawing, the largest file that is kept, needs free memory for that where it is known.
+fn has_room_to_keep(file: FileSource<'_>) -> bool {
+    let FileSource::File(on_disk) = file else { return true };
+    on_disk.is_held_whole()
+        || file.len() <= vectorcraft_freehand::Limits::default().max_input as u64
+        || vectorcraft_doc::source::free_memory().is_none()
+        || need_memory(file.len()).is_ok()
+}
+
+/// A large file on disk is kept for a second decoding only where there is the memory for all of it.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn a_large_file_is_kept_to_decode_again_only_in_free_memory() {
+    use vectorcraft_doc::source::{OpenFile, SPARE_MEMORY, with_free};
+
+    let dir = vectorcraft_testkit::TempDir::new("keep-large");
+    let limit = vectorcraft_freehand::Limits::default().max_input as u64;
+    let on_disk = |len: u64| {
+        let path = dir.join(format!("{len}.fh11"));
+        std::fs::File::create(&path).unwrap().set_len(len).unwrap();
+        OpenFile::open(&path).unwrap()
+    };
+    let (small, large) = (on_disk(limit), on_disk(limit + 1));
+    let kept = |file: &OpenFile, free| with_free(Some(free), None, || has_room_to_keep(FileSource::File(file)));
+    let enough = SPARE_MEMORY + limit + 1;
+    assert_eq!([kept(&large, enough - 1), kept(&large, enough), kept(&small, 0)], [false, true, true]);
 }
 
 /// Whether a second read of the file at `document` loses decoded artwork or substitutes a different file for a link

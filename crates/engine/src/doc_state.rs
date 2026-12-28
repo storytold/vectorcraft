@@ -505,6 +505,8 @@ struct EmptyArtboards {
     /// The document measured. While this reference lasts, its allocation holds no other document,
     /// and `Arc::make_mut` moves a document it changes to a new allocation.
     doc: std::sync::Weak<Document>,
+    outside: (u64, u64, u64),
+    trim: u64,
     any: bool,
 }
 
@@ -1044,15 +1046,17 @@ impl DocState {
             self.by_script = Some(ByScript::Changed { doc: doc.clone(), path: path.clone(), links_from: links_from.clone() });
         }
     }
-    /// `measure`'s answer for the document now. `measure` runs once for each version of the document,
-    /// so a menu that asks on every frame measures it once, and a change of the selection or the view
-    /// keeps the answer.
+    /// `measure`'s answer for this document while its external measurement inputs stay the same.
+    /// The selection and the view leave this answer intact.
     pub(crate) fn any_empty_artboards(&self, measure: impl FnOnce(&Document) -> bool) -> bool {
-        let mut last = self.empty_artboards.borrow_mut();
-        if !std::ptr::eq(last.doc.as_ptr(), Arc::as_ptr(&self.doc)) {
+        let (outside, trim) = (outside_inputs(), vectorcraft_render::effects::stroke::trim_key());
+        let Ok(mut last) = self.empty_artboards.try_borrow_mut() else {
+            return measure(&self.doc);
+        };
+        if !std::ptr::eq(last.doc.as_ptr(), Arc::as_ptr(&self.doc)) || last.outside != outside || last.trim != trim {
             #[cfg(test)]
             EMPTY_ARTBOARD_MEASURES.with(|c| c.set(c.get() + 1));
-            *last = EmptyArtboards { doc: Arc::downgrade(&self.doc), any: measure(&self.doc) };
+            *last = EmptyArtboards { doc: Arc::downgrade(&self.doc), outside, trim, any: measure(&self.doc) };
         }
         last.any
     }

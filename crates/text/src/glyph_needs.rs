@@ -2,7 +2,6 @@
 //! subsets a file carries for its type.
 
 use std::collections::HashSet;
-use std::ops::Range;
 
 use vectorcraft_doc::{CharStyle, Digits, TextObject, TextRun};
 
@@ -67,64 +66,52 @@ impl GlyphNeeds {
             && self.clusters.iter().all(|c| crate::coverage::undrawn(c, true, Some(face), has).iter().all(|c| c.is_whitespace()))
     }
 
-    /// Does `face`, a carried font held by [`FontDb::global()`], draw the type of `texts` in
-    /// `family` and `style`, whose needs these are? A letter mapped only as part of a ligature
-    /// is drawn only where it joins its neighbors.
-    pub fn drawn_by(&self, face: &FontFace, (family, style): (&str, &str), texts: &[&TextObject]) -> bool {
+    /// Does `face`, a font that [`FontDb::keep_file_font`] keeps, draw all the type of `texts` in the font
+    /// `family` and `style`, whose needs these are? It has the needed glyphs ([`Self::met_by`]), and no
+    /// letter is drawn with the empty glyph that the font has for it as a part of a ligature
+    /// ([`FontFace::file_ligature_components`]). A character that shows nothing can take that glyph from
+    /// a ligature's space.
+    pub fn drawn_by(&self, face: &FontFace, family: &str, style: &str, texts: &[&TextObject]) -> bool {
         if !self.met_by(face) {
             return false;
         }
         let Some(components) = face.file_ligature_components() else { return true };
-        let set_in = |run: &TextRun| run.inline.is_none() && run.style.font_family == family && run.style.font_style == style;
-        let mut whitespace = texts.iter().flat_map(|t| &t.runs).filter(|r| set_in(r)).flat_map(|r| r.text.chars()).filter(|c| c.is_whitespace());
-        let is_part = |ch| components.contains(&face.glyph_for(ch));
-        if !self.drawn_in(face).any(is_part) && !whitespace.any(is_part) {
+        let matches = |run: &TextRun| run.inline.is_none() && run.style.font_family == family && run.style.font_style == style;
+        let typed = texts.iter().flat_map(|t| &t.runs).filter(|r| matches(r)).flat_map(|r| r.text.chars());
+        if !self.drawn_in(face).chain(typed.filter(|c| c.is_whitespace())).any(|ch| components.contains(&face.glyph_for(ch))) {
             return true;
         }
-        texts.iter().all(|text| {
-            let runs: Vec<&TextRun> = text.runs.iter().filter(|run| !run.text.is_empty()).collect();
-            // The paragraph each stretch starts in.
-            let mut paragraph = 0;
-            runs.chunk_by(|a, b| set_in(a) == set_in(b)).all(|runs| {
-                let first = paragraph;
-                paragraph += runs.iter().map(|run| run.text.matches('\n').count()).sum::<usize>();
-                !runs.first().is_some_and(|run| set_in(run)) || joins_ligature_parts(face, &components, (text, first), runs)
-            })
+        // A part of a ligature is only drawn as such where the ligature does not form. The type in other
+        // fonts stays in, so that each paragraph keeps its own attributes: its composer can turn ligatures off.
+        texts.iter().filter(|text| text.runs.iter().any(matches)).all(|text| {
+            let mut probe = TextObject::point(kurbo::Point::ORIGIN, "", CharStyle::default());
+            probe.para = text.para.clone();
+            probe.paras = text.paras.clone();
+            probe.vertical = text.vertical;
+            probe.runs = text.runs.iter().filter(|run| !run.text.is_empty()).cloned().collect();
+            for run in probe.runs.iter_mut().filter(|run| matches(run)) {
+                run.style.file_font_id = Some(face.id());
+                run.style.font_style = face.style.clone();
+                run.style.font_version = None;
+                run.style.font_axes.clear();
+            }
+            let plain = probe.plain_text();
+            let hidden = |byte: usize| {
+                let typed = plain.get(byte..).and_then(|tail| tail.chars().next());
+                typed.is_some_and(|c| shows_nothing(c.encode_utf8(&mut [0; 4])))
+            };
+            let laid = crate::layout(FontDb::global(), &probe);
+            !laid.glyphs.iter().any(|glyph| glyph.font_id == face.id() && components.contains(&glyph.gid) && !hidden(glyph.byte))
         })
     }
 
     /// The characters that `face` can use to draw it: those typed, which it may have no glyph for, and
     /// those of [`FontFace::composed_in_cluster`].
-    pub fn drawn_in<'a>(&'a self, face: &'a FontFace) -> impl Iterator<Item = char> + 'a {
+    fn drawn_in<'a>(&'a self, face: &'a FontFace) -> impl Iterator<Item = char> + 'a {
         let clusters = self.clusters.iter().flat_map(move |c| visible_chars(c).chain(face.composed_in_cluster(c)));
         let split_compositions = self.split_clusters.iter().flat_map(move |c| face.composed_in_cluster(c));
         self.chars.iter().copied().chain(clusters).chain(split_compositions)
     }
-}
-
-/// Does `face` draw `runs`, neighbors in `text` from its paragraph `first` on, without one of the glyphs
-/// `components` standing alone?
-fn joins_ligature_parts(face: &FontFace, components: &Range<u32>, (text, first): (&TextObject, usize), runs: &[&TextRun]) -> bool {
-    let mut probe = TextObject::point(kurbo::Point::ORIGIN, "", CharStyle::default());
-    probe.vertical = text.vertical;
-    probe.runs = runs.iter().copied().cloned().collect();
-    // The composer decides which letters join.
-    probe.set_paragraph_styles((0..probe.paragraph_count()).map(|i| text.para_at(first + i).clone()).collect());
-    for run in &mut probe.runs {
-        run.style.file_font_id = Some(face.id());
-        run.style.font_style = face.style.clone();
-        run.style.font_version = None;
-        run.style.font_axes.clear();
-    }
-    let plain = probe.plain_text();
-    !crate::layout(FontDb::global(), &probe).glyphs.iter().any(|glyph| {
-        glyph.font_id == face.id()
-            && components.contains(&glyph.gid)
-            && !plain
-                .get(glyph.byte..)
-                .and_then(|tail| tail.chars().next())
-                .is_some_and(|c| crate::coverage::shows_nothing(c.encode_utf8(&mut [0; 4])))
-    })
 }
 
 /// The characters of `cluster` that need a glyph, without white space.
@@ -134,7 +121,10 @@ fn visible_chars(cluster: &str) -> impl Iterator<Item = char> + '_ {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use vectorcraft_doc::color::{Color, Paint};
+    use vectorcraft_doc::{Composer, FILE_FONT_MIME, ImageBlob, ParaStyle};
 
     use super::*;
     use crate::test_fonts::limited_font;
@@ -186,7 +176,6 @@ mod tests {
     fn a_ligature_joins_with_the_composer_of_its_paragraph() {
         use crate::{FileFontInfo, FileGlyph, FileLigature, build_merged_file_font};
         use kurbo::Shape;
-        use vectorcraft_doc::{Composer, FILE_FONT_MIME, ImageBlob, ParaStyle};
 
         let outline = kurbo::Rect::new(0.0, 0.0, 400.0, 500.0).to_path(0.1);
         let info = FileFontInfo { family: "Joined Letters".into(), style: "Regular".into(), ..Default::default() };
@@ -206,7 +195,7 @@ mod tests {
             let mut all = GlyphNeeds::default();
             GlyphNeeds::by_style(&t.runs, |st| st.font_family == name.0).for_each(|(_, needs)| all.extend(needs));
             assert!(all.met_by(&face), "the font maps both letters");
-            assert_eq!(all.drawn_by(&face, name, &[&t]), drawn, "{composers:?}");
+            assert_eq!(all.drawn_by(&face, name.0, name.1, &[&t]), drawn, "{composers:?}");
         }
     }
 
@@ -214,7 +203,6 @@ mod tests {
     fn a_hidden_character_can_use_the_space_from_a_ligature() {
         use crate::{FileFontInfo, FileGlyph, FileLigature, build_merged_file_font};
         use kurbo::Shape;
-        use vectorcraft_doc::{FILE_FONT_MIME, ImageBlob};
 
         let outline = kurbo::Rect::new(0.0, 0.0, 400.0, 500.0).to_path(0.1);
         let name = ("Ligature Space", "Regular");
@@ -225,7 +213,7 @@ mod tests {
         let face = FontDb::global().keep_file_font(&ImageBlob::new(FILE_FONT_MIME, bytes)).unwrap();
         let st = CharStyle { font_family: name.0.into(), font_style: name.1.into(), ..Default::default() };
         let text = TextObject::point(kurbo::Point::ORIGIN, "fi\u{200B}a", st);
-        assert!(needs(&text.runs).drawn_by(&face, name, &[&text]));
+        assert!(needs(&text.runs).drawn_by(&face, name.0, name.1, &[&text]));
     }
 
     /// An accent in a color of its own is drawn apart from its letter.
@@ -239,6 +227,48 @@ mod tests {
         let same = [TextRun::new("e", typed.clone()), TextRun::new("e\u{301}", red.clone())];
         assert!(needs(&same).met_by(&face));
         assert!(!needs(&[TextRun::new("e", typed), TextRun::new("\u{301}", red)]).met_by(&face));
+    }
+
+    /// A font with c, e and `ligature`, whose letters it has only for that, the resource that keeps it, and
+    /// type set in it.
+    fn ligature_font(family: &str, ligature: &str) -> (ImageBlob, Arc<FontFace>, CharStyle) {
+        let style = "Regular";
+        let outline = kurbo::Shape::to_path(&kurbo::Rect::new(0.0, 0.0, 400.0, 500.0), 0.1);
+        let info = crate::FileFontInfo { family: family.into(), style: style.into(), ..Default::default() };
+        let glyphs = ['c', 'e'].map(|ch| crate::FileGlyph { ch, outline: outline.clone(), advance: 600.0 });
+        let ligature = crate::FileLigature { text: ligature.into(), outline, advance: 850.0 };
+        let bytes = crate::build_merged_file_font(&info, &[], &glyphs, &[ligature]).expect("the font builds");
+        let blob = ImageBlob::new(FILE_FONT_MIME, bytes);
+        let face = FontDb::global().keep_file_font(&blob).expect("the font is kept");
+        (blob, face, CharStyle { font_family: family.into(), font_style: style.into(), ..Default::default() })
+    }
+
+    /// A Standard composer draws Devanagari letter by letter, so the ligature forms only in a paragraph with
+    /// another composer, whichever paragraph is the first.
+    #[test]
+    fn a_ligature_is_looked_for_with_the_composer_of_its_paragraph() {
+        let ligature = "\u{917}\u{93F}";
+        let (_blob, face, set_in) = ligature_font("Glyph Needs Devanagari", ligature);
+        let (shaped, unshaped) = (Composer::EveryLine, Composer::StandardEveryLine);
+        for (composers, drawn) in [([unshaped, shaped], true), ([shaped, unshaped], false)] {
+            let mut t = TextObject::point(kurbo::Point::ORIGIN, &format!("c\n{ligature}"), set_in.clone());
+            t.paras = composers.map(|composer| ParaStyle { composer, ..t.para.clone() }).to_vec();
+            t.para = t.paras[0].clone();
+            assert_eq!(needs(&t.runs).drawn_by(&face, &set_in.font_family, &set_in.font_style, &[&t]), drawn, "{composers:?}");
+        }
+    }
+
+    /// A font that has é and f only for its éf ligature draws texts where the ligature forms, and no text
+    /// with one of them alone.
+    #[test]
+    fn a_letter_a_font_has_only_for_a_ligature_is_not_drawn_alone() {
+        let (_blob, face, set_in) = ligature_font("Glyph Needs Ligature", "éf");
+        for (other, drawn) in [("ce", true), ("é", false), ("f", false), ("e\u{301}", false), ("a", false)] {
+            let [first, second] = ["éf", other].map(|text| TextObject::point(kurbo::Point::ORIGIN, text, set_in.clone()));
+            let mut all = needs(&first.runs);
+            all.extend(needs(&second.runs));
+            assert_eq!(all.drawn_by(&face, &set_in.font_family, &set_in.font_style, &[&first, &second]), drawn, "éf and {other:?}");
+        }
     }
 
     #[test]

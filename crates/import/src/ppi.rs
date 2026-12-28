@@ -5,11 +5,15 @@
 //! sizes an image by it (72 ppi when the file has none); images converted to PNG on import keep it
 //! as a `pHYs` chunk. The formats the image decoder reads are read by [`vectorcraft_doc::ppi`].
 
-use std::borrow::Cow;
+use std::cell::{Cell, RefCell};
+use std::ops::Range;
 
-use vectorcraft_doc::ppi::{in_range, tiff};
+use vectorcraft_doc::ppi::{in_range, tiff, tiff_at};
 pub use vectorcraft_doc::ppi::{png_chunks, with_png_resolution};
 use vectorcraft_doc::source::{Source, SourceError};
+
+use super::boxparts::MAX_ENTRIES;
+use super::window::Window;
 
 /// Points per pixel of a raster image at the resolution it declares (72 ppi when none).
 pub fn pt_per_px(ppi: Option<(f64, f64)>) -> (f64, f64) {
@@ -32,7 +36,7 @@ pub fn resolution(bytes: &[u8]) -> Option<(f64, f64)> {
         return vectorcraft_doc::ppi::resolution(bytes);
     }
     let r = if super::jxlread::is_jxl(bytes) {
-        jxl(Source::Borrowed(bytes)).ok().flatten()
+        jxl(Source::Borrowed(bytes)).ok().and_then(|found| found.ppi)
     } else if super::psdread::is_psd(bytes) {
         return psd_resolution(&bytes.into());
     } else if super::pcxread::is_pcx(bytes) {
@@ -85,27 +89,58 @@ fn jp2(b: &[u8]) -> Option<(f64, f64)> {
     Some((dx.or(cx).unwrap_or(72.0), dy.or(cy).unwrap_or(72.0)))
 }
 
-/// The resolution of a JPEG XL file: the tags in the first `Exif` box of its container.
-pub(super) fn jxl(source: Source<'_>) -> Result<Option<(f64, f64)>, SourceError> {
+/// The resolution of a JPEG XL file.
+#[derive(Debug, Default, PartialEq)]
+pub(super) struct JxlResolution {
+    /// The tags in the first `Exif` box of the container.
+    pub(super) ppi: Option<(f64, f64)>,
+    /// The first [`MAX_ENTRIES`] boxes after the signature have no `Exif` box, and more boxes follow that
+    /// were not looked at.
+    pub(super) unfinished: bool,
+}
+
+/// The resolution of the JPEG XL file `source`.
+pub(super) fn jxl(source: Source<'_>) -> Result<JxlResolution, SourceError> {
     if !source.head().starts_with(&super::jxlread::CONTAINER) {
-        return Ok(None);
+        return Ok(JxlResolution::default());
     }
     let mut exif = None;
+    let mut count = 0;
+    let mut unfinished = false;
     super::boxparts::each_box(source, super::jxlread::CONTAINER.len() as u64, |b| {
+        count += 1;
+        unfinished = count > MAX_ENTRIES;
         let cut_short = b.end > source.len();
-        exif = Some(b).filter(|b| &b.kind == b"Exif" && !cut_short);
-        exif.is_none() && !cut_short
+        exif = Some(b).filter(|b| &b.kind == b"Exif" && !cut_short && !unfinished);
+        exif.is_none() && !cut_short && !unfinished
     })?;
-    let Some(exif) = exif else { return Ok(None) };
-    let known = usize::try_from(exif.data).ok().zip(usize::try_from(exif.end).ok()).and_then(|(at, end)| source.head().get(at..end));
-    let payload = match known {
-        Some(payload) => Cow::Borrowed(payload),
-        None => Cow::Owned(source.read_at(exif.data, exif.end - exif.data)?.unwrap_or_default()),
-    };
-    // The offset of the TIFF structure comes first.
-    let block = || {
-        let (offset, rest) = payload.split_first_chunk::<4>()?;
-        tiff(rest.get(usize::try_from(u32::from_be_bytes(*offset)).ok()?..)?)
-    };
-    Ok(block().filter(in_range))
+    let ppi = exif.map(|exif| exif_resolution(source, exif.data..exif.end)).transpose()?.flatten();
+    Ok(JxlResolution { ppi, unfinished })
+}
+
+/// The resolution tags of the EXIF block at `block` of `source`, behind the offset of the TIFF
+/// structure in it. Only the structure's header, its first directory and the values are read,
+/// whatever the block holds besides.
+fn exif_resolution(source: Source<'_>, block: Range<u64>) -> Result<Option<(f64, f64)>, SourceError> {
+    let mut window = Window::new(source);
+    let whole_offset = block.end.saturating_sub(block.start) >= 4;
+    let Some(offset) = window.array::<4>(block.start)?.filter(|_| whole_offset) else { return Ok(None) };
+    let start = block.start + 4 + u64::from(u32::from_be_bytes(offset));
+    let (window, fault) = (RefCell::new(window), Cell::new(None));
+    let found = tiff_at(&|at, out| {
+        let within = |at: &u64| at.checked_add(out.len() as u64).is_some_and(|end| end <= block.end);
+        let Some(at) = start.checked_add(at as u64).filter(within) else { return false };
+        match window.borrow_mut().get(at, out.len()) {
+            Ok(Some(bytes)) => {
+                out.copy_from_slice(bytes);
+                true
+            }
+            Ok(None) => false,
+            Err(e) => {
+                fault.set(Some(e));
+                false
+            }
+        }
+    });
+    fault.into_inner().map_or(Ok(found.filter(in_range)), Err)
 }

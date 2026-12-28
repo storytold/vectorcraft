@@ -395,7 +395,7 @@ impl PageFonts {
         let mut out = vec![];
         for (name, candidates, needs, has_text) in groups {
             if (!require_text || has_text)
-                && let Some(font) = candidates.iter().find(|(_, face)| needs.drawn_by(face, (&name.0, &name.1), &[t]))
+                && let Some(font) = candidates.iter().find(|(_, face)| needs.drawn_by(face, &name.0, &name.1, &[t]))
             {
                 out.push((name, font));
             }
