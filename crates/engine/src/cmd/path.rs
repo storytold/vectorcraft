@@ -7,7 +7,7 @@ use craft_geom::{Affine, Anchor, AnchorKind, Anchors, PathData, Point, SubPath, 
 use craft_pathops::addons::pathtools::COINCIDENCE;
 use craft_pathops::addons::{ReshapeMode, reshape_segment};
 use serde_json::{Value, json};
-use vectorcraft_doc::hit::{drawn_transform, drawn_transforms};
+use vectorcraft_doc::hit::{drawn_as_stored, drawn_transform, drawn_transforms};
 use vectorcraft_doc::{AnchorRef, AreaFit, Document, Node, NodeId, NodeKind, RepeaterExtent, Scaling, SegmentRef, Selection, TextKind, TextObject};
 use vectorcraft_tools::addons::box3d::CustomShape;
 
@@ -110,7 +110,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Join",
             ["Object", "Path"],
             Some("Cmd+J"),
-            "{ids?: [path, ...] (default: the selected paths; a compound path ID expands to its open member paths), subpaths?: [usize, usize] (with ids: which subpaths to join, two of one path or one of each of two paths; one index twice closes that subpath of one path; default: every open subpath of each path), ends?: [\"first\"|\"last\", \"first\"|\"last\"] (which end of each path to join, for exactly two open paths/subpaths; default without ids: direct-selected ends if any, else the nearest pair; default with ids: the nearest pair), drawing?: bool (default false; with two ids and subpaths, true refits current gradient swatches already fitted to the first path), to?: \"corner\"|\"smooth\" (the joined anchor: corner retracts both handles, smooth pulls handles in line with the neighbours)} join up to 20,000 open paths/subpaths at once into one (the first keeps its id, selected), or close a single open path; a joined path of three or more anchors whose own two ends lie on one another is closed too, with one anchor there, unless ends is given or, without ids, ends of both but not all four are direct-selected; the ends of a blend key that the blend turns along its spine are joined where the canvas shows them; without ids and ends, direct-selected anchors lying on one another along a path merge into one anchor instead",
+            "{ids?: [path, ...] (default: the selected paths; a compound path ID expands to its open member paths), subpaths?: [usize, usize] (needs ids: which subpaths to join, two of one path or one of each of two paths; one index twice closes that subpath of one path; default: every open subpath of each path), ends?: [\"first\"|\"last\", \"first\"|\"last\"] (which end of each path to join, for exactly two open paths/subpaths; default without ids: direct-selected ends if any, else the nearest pair; default with ids: the nearest pair), drawing?: bool (default false; with two ids and subpaths, true refits current gradient swatches already fitted to the first path), to?: \"corner\"|\"smooth\" (the joined anchor: corner retracts both handles, smooth pulls handles in line with the neighbours, or with its curves where both neighbours are at one point, across them where the path turns straight back)} join up to 20,000 open paths/subpaths at once into one (the first keeps its id, selected), or close a single open path; a joined path of three or more anchors whose own two ends lie on one another is closed too, with one anchor there, unless ends is given or, without ids, ends of both but not all four are direct-selected; the ends of a blend key that the blend turns along its spine are joined where the canvas shows them; without ids and ends, direct-selected anchors lying on one another along a path merge into one anchor instead",
             has_selected_path,
             join
         ),
@@ -128,7 +128,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Average & Join…",
             ["Object", "Path"],
             Some("Cmd+Alt+Shift+J"),
-            "{to: \"corner\"|\"smooth\" (the joined anchor: corner retracts both handles, smooth pulls handles in line with the neighbours), ids?: [path, ...] (default: the selection; a compound path ID expands to its open member paths)} move two open path ends to their midpoint and join them there, as one undo step: the two direct-selected anchors when they are open path ends, else the nearest ends of the two open paths in ids or the selection (or both ends of one open path, closing it), where two paths whose other two ends lie on one another become a closed path unless the ends were direct-selected; the ends of a blend key that the blend turns along its spine are measured and joined where the canvas shows them → the joined path stays selected",
+            "{to: \"corner\"|\"smooth\" (the joined anchor: corner retracts both handles, smooth pulls handles in line with the neighbours, or with its curves where both neighbours are at one point, across them where the path turns straight back), ids?: [path, ...] (default: the selection; a compound path ID expands to its open member paths)} move two open path ends to their midpoint and join them there, as one undo step: without ids, two direct-selected anchors, which must be open path ends; with ids, or with no anchor direct-selected, the nearest ends of the two open paths in ids or the selection (or both ends of one open path, closing it). Two paths whose other two ends lie on one another become a closed path when it has three or more anchors, unless ids is left out and the ends are direct-selected; the ends of a blend key that the blend turns along its spine are measured and joined where the canvas shows them → the joined path stays selected",
             has_selected_path,
             average_join
         ),
@@ -137,7 +137,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Convert Anchor Points",
             [],
             None,
-            "{to: \"corner\"|\"smooth\"} convert the direct-selected anchors (all anchors of fully selected paths, every point of a selected blend's spine; a spine from Replace Spine changes only its handles, its points and the keys' spread along it staying as they are) as one undo step: corner retracts both handles, smooth pulls handles in line with the neighbours (smooth anchors keep theirs)",
+            "{to: \"corner\"|\"smooth\"} convert the direct-selected anchors (all anchors of fully selected paths, every point of a selected blend's spine; a spine from Replace Spine changes only its handles, its points and the keys' spread along it staying as they are) as one undo step: corner retracts both handles, smooth pulls handles in line with the neighbours, or with the anchor's curves where both neighbours are at one point (across them where the path turns straight back); a smooth anchor with both handles keeps them, and an anchor with no direction there, such as a single point, stays as it is",
             has_selection,
             convert_anchors
         ),
@@ -1863,13 +1863,69 @@ fn nearest_orientation((fa, la): (Point, Point), (fb, lb): (Point, Point)) -> (f
     best
 }
 
-/// Corner or smooth on an anchor a join leaves behind.
+/// Corner or smooth on an anchor a join leaves behind ([`converted_point`]).
 fn join_point(sp: &mut SubPath, ai: usize, smooth: bool) {
-    if smooth {
-        sp.smooth_anchor(ai);
-    } else if let Some(a) = sp.anchors.get_mut(ai) {
-        a.retract();
+    if let Some(to) = converted_point(sp, ai, smooth)
+        && let Some(a) = sp.anchors.get_mut(ai)
+    {
+        *a = to;
     }
+}
+
+/// Anchor `ai` of `sp` as a corner without handles or, with `smooth`, as a smooth point between its
+/// neighbors ([`point_between`]). `None` when there is no such anchor.
+fn converted_point(sp: &SubPath, ai: usize, smooth: bool) -> Option<Anchor> {
+    Some(point_between(*sp.anchors.get(ai)?, &sp.anchors, ai, neighbors(sp, ai), smooth))
+}
+
+/// The indices of the anchors before and after anchor `ai` of `sp`, across the seam when it is closed.
+fn neighbors(sp: &SubPath, ai: usize) -> (Option<usize>, Option<usize>) {
+    let last = sp.anchors.len().saturating_sub(1);
+    let prev = if ai > 0 { Some(ai - 1) } else { sp.closed.then_some(last) };
+    let next = if ai < last { Some(ai + 1) } else { sp.closed.then_some(0) };
+    (prev, next)
+}
+
+/// Anchor `a` made smooth along its two curves, for neighbors `prev` and `next` that lie on one
+/// another (less than 0.000001 pt apart) and so give no direction between them. The handles run
+/// along the mean of the directions in which the two curves arrive and leave, and across them where
+/// the path turns straight back. Each handle is a third of the way to its neighbor long. When that
+/// neighbor lies on the anchor, the handle keeps its length, or a retracted one is a third of the way
+/// to the neighbor's handle long. A smooth anchor with both handles comes back as it is. `None` when
+/// the neighbors are apart and when no curve has a direction.
+fn smooth_along_curves(a: Anchor, prev: Option<Anchor>, next: Option<Anchor>) -> Option<Anchor> {
+    const TOUCHING: f64 = 1e-6;
+    let at = |n: Option<Anchor>| n.map_or(a.p, |n| n.p);
+    if at(prev).distance(at(next)) >= TOUCHING {
+        return None;
+    }
+    if a.kind == AnchorKind::Smooth && a.has_in() && a.has_out() {
+        return Some(a);
+    }
+    // From the anchor to the first of a curve's other points that is off it.
+    let toward = |points: [Point; 3]| points.into_iter().find(|q| q.distance(a.p) >= TOUCHING).map(|q| q - a.p);
+    let back = prev.and_then(|n| toward([a.h_in, n.h_out, n.p]));
+    let ahead = next.and_then(|n| toward([a.h_out, n.h_in, n.p]));
+    let arrive = back.and_then(super::smooth::unit).map(|back| -back);
+    let leave = ahead.and_then(super::smooth::unit);
+    let along = match (arrive, leave) {
+        (Some(arrive), Some(leave)) => super::smooth::unit(arrive + leave).unwrap_or(Vec2::new(-leave.y, leave.x)),
+        (Some(one), None) | (None, Some(one)) => one,
+        (None, None) => return None,
+    };
+    let length = |n: Option<Anchor>, handle: Point, side: Option<Vec2>| {
+        let apart = n.map_or(0.0, |n| n.p.distance(a.p));
+        let own = handle.distance(a.p);
+        if apart >= TOUCHING {
+            apart / 3.0
+        } else if n.is_some() && own >= TOUCHING {
+            own
+        } else {
+            side.map_or(0.0, |side| side.hypot() / 3.0)
+        }
+    };
+    let (h_in, h_out) = (a.p - along * length(prev, a.h_in, back), a.p + along * length(next, a.h_out, ahead));
+    Some(Anchor { p: a.p, h_in, h_out, kind: AnchorKind::Smooth })
 }
 
 fn coincident_join_anchors(a: &Anchor, b: &Anchor) -> bool {
@@ -1899,9 +1955,14 @@ fn merge_coincident(sp: &mut SubPath, picked: impl Fn(usize) -> bool, join_kind:
             first.h_in = last.h_in;
         }
         sp.anchors.pop();
-        if let Some(smooth) = join_kind {
-            join_point(sp, 0, smooth);
-        }
+    }
+    // The merged anchors with the handles they had: an anchor made smooth here must not turn the
+    // curves its neighbors follow. Other joins read no curves, so they keep no copy.
+    let mut given = if join_kind == Some(true) { sp.anchors.clone() } else { Anchors::default() };
+    if sp.anchors.len() < before
+        && let Some(smooth) = join_kind
+    {
+        join_point(sp, 0, smooth);
     }
     // Back to front, so the indices `picked` knows stay true for the anchors still to visit. A
     // merged anchor is only marked here; the marked anchors are removed in one pass at the end.
@@ -1921,6 +1982,11 @@ fn merge_coincident(sp: &mut SubPath, picked: impl Fn(usize) -> bool, join_kind:
             if let Some(a) = anchors.get_mut(i - 1) {
                 a.h_out = b.h_out;
             }
+            if let Some(out) = given.get(i).map(|b| b.h_out)
+                && let Some(a) = given.get_mut(i - 1)
+            {
+                a.h_out = out;
+            }
             if let Some(slot) = gone.get_mut(i) {
                 *slot = true;
             }
@@ -1931,7 +1997,9 @@ fn merge_coincident(sp: &mut SubPath, picked: impl Fn(usize) -> bool, join_kind:
                 // The neighbors the anchor has on the path as it now stands, as `join_point` sees them.
                 let prev = if i > 1 { Some(i - 2) } else { closed.then_some(last) };
                 let after = next.or(closed.then_some(0));
-                join_point_between(anchors, i - 1, prev, after, smooth);
+                if let Some(a) = anchors.get_mut(i - 1) {
+                    *a = point_between(*a, &given, i - 1, (prev, after), smooth);
+                }
             }
         } else {
             next = Some(i);
@@ -1954,17 +2022,24 @@ fn merge_coincident(sp: &mut SubPath, picked: impl Fn(usize) -> bool, join_kind:
     before - sp.anchors.len()
 }
 
-/// [`join_point`] on anchor `ai` of `anchors` with its neighbors given by index.
-fn join_point_between(anchors: &mut Anchors, ai: usize, prev: Option<usize>, next: Option<usize>, smooth: bool) {
-    let at = |j: Option<usize>| j.and_then(|j| anchors.get(j)).map(|a| a.p);
-    let (prev, next) = (at(prev), at(next));
-    if let Some(a) = anchors.get_mut(ai) {
-        if smooth {
-            a.smooth_between(prev, next);
-        } else {
-            a.retract();
-        }
+/// [`converted_point`] for anchor `a`, number `ai` of its path, with its two neighbors given by
+/// their index in `anchors`, the path's anchors before any of them was converted. A smooth point's
+/// handles are in line with its neighbors, or with the curves `anchors` has there when the neighbors
+/// lie on one another ([`smooth_along_curves`]). A smooth point with both
+/// handles, a path's only anchor and an anchor where the path has no direction come back as they are.
+fn point_between(mut a: Anchor, anchors: &Anchors, ai: usize, (prev, next): (Option<usize>, Option<usize>), smooth: bool) -> Anchor {
+    if !smooth {
+        a.retract();
+        return a;
     }
+    // The only anchor of a closed path is not its own neighbor: the path has no segment.
+    let at = |j: Option<usize>| j.filter(|&j| j != ai).and_then(|j| anchors.get(j)).copied();
+    let (prev, next) = (at(prev), at(next));
+    if let Some(along) = anchors.get(ai).and_then(|given| smooth_along_curves(*given, prev, next)) {
+        return along;
+    }
+    a.smooth_between(prev.map(|n| n.p), next.map(|n| n.p));
+    a
 }
 
 /// How joining paths affects the anchor where they meet.
@@ -1985,6 +2060,81 @@ impl JoinKind {
             *anchor = Anchor::with_handles(anchor.p, anchor.h_in, anchor.h_out);
         }
     }
+
+    /// The kind for joins that leave the handles alone until all of them are made, and the
+    /// adjustment for [`finish_joins`] to make then.
+    fn adjusted_later(self) -> (Self, Option<bool>) {
+        match self {
+            Self::Adjust(smooth) => (Self::Keep, Some(smooth)),
+            kind => (kind, None),
+        }
+    }
+}
+
+/// The anchors where subpaths were joined into one, for adjusting them after the last join: a
+/// smooth anchor can follow its curves, which adjusting another one first would turn.
+#[derive(Default)]
+struct JoinPoints {
+    /// How many anchors the subpath has.
+    len: usize,
+    /// The places of the joined anchors in it.
+    at: Vec<usize>,
+}
+
+impl JoinPoints {
+    /// The subpath `at`, a path and its subpath's number, before any join.
+    fn new(d: &Document, at: (NodeId, usize)) -> Self {
+        Self { len: Self::count(d, at), at: vec![] }
+    }
+
+    /// How many anchors subpath `si` of path `id` has.
+    fn count(d: &Document, (id, si): (NodeId, usize)) -> usize {
+        d.node(id).and_then(Node::path_data).and_then(|path| path.subpaths.get(si)).map_or(0, |sp| sp.anchors.len())
+    }
+
+    /// Follow the subpath reversed.
+    fn turn(&mut self) {
+        let last = self.len.saturating_sub(1);
+        for at in &mut self.at {
+            *at = last.saturating_sub(*at);
+        }
+    }
+
+    /// `other` was joined to the end of this subpath, both oriented by `reverse` as [`join_two`]
+    /// takes it, which made a subpath of `len` anchors.
+    fn join(&mut self, mut other: Self, reverse: (bool, bool), len: usize) {
+        if reverse.0 {
+            self.turn();
+        }
+        if reverse.1 {
+            other.turn();
+        }
+        let shift = len.saturating_sub(other.len);
+        self.at.push(self.len.saturating_sub(1));
+        self.at.extend(other.at.into_iter().map(|at| at + shift));
+        self.len = len;
+    }
+}
+
+/// Close subpath `si` of path `id`, made by joins with `kind`, when its own ends lie on one another,
+/// then make its joined anchors `points` smooth (`Some(true)`) or corners. Each is worked out from
+/// the path as the joins left it, so their order does not matter.
+fn finish_joins(d: &mut Document, (id, si): (NodeId, usize), mut points: JoinPoints, (kind, smooth): (JoinKind, Option<bool>)) -> Result<()> {
+    close_where_ends_meet(d, id, si, kind)?;
+    let Some(smooth) = smooth else { return Ok(()) };
+    let Some(sp) = path_mut(d, id)?.subpaths.get_mut(si) else { return Ok(()) };
+    if sp.closed {
+        points.at.push(0);
+    }
+    let before = sp.clone();
+    for ai in points.at {
+        if let Some(to) = converted_point(&before, ai, smooth)
+            && let Some(a) = sp.anchors.get_mut(ai)
+        {
+            *a = to;
+        }
+    }
+    Ok(())
 }
 
 /// Close subpath `si` of path `id`, merging coincident endpoints if present.
@@ -2097,6 +2247,9 @@ pub(super) fn join(s: &mut Session, p: &Value) -> Result<Value> {
     let ids = ids_param(p, "ids", C)?;
     if drawing && (subpaths.is_none() || ids.as_ref().is_none_or(|ids| ids.len() != 2)) {
         return Err(bad(C, "`drawing` needs two `ids` and `subpaths`"));
+    }
+    if subpaths.is_some() && ids.is_none() {
+        return Err(bad(C, "`subpaths` needs `ids`"));
     }
     if let Some(ids) = ids {
         if ends.is_some() && ids.len() > 2 {
@@ -2387,15 +2540,17 @@ fn join_nearest(d: &mut Document, mut open_subs: Vec<(NodeId, usize)>, join_kind
     };
     let ends = open_subs.iter().map(|&at| ends_of(d, at)).collect::<Result<Vec<_>>>()?;
     let mut nearest = NearestEnds::new(ends);
+    let (kind, adjust) = join_kind.adjusted_later();
+    let mut points: Vec<JoinPoints> = open_subs.iter().map(|&at| JoinPoints::new(d, at)).collect();
     for _ in 1..open_subs.len() {
         let (i, pair) = nearest.pair().ok_or_else(err)?;
         let ((ida, sa), (idb, sb)) = (open_subs[i], open_subs[pair.other]);
         if ida == idb {
-            join_subpaths_in_node(d, ida, (sa, sb), pair.reverse, join_kind)?;
+            join_subpaths_in_node(d, ida, (sa, sb), pair.reverse, kind)?;
         } else {
             // `join_two` removes `b` only when `sb` was its last subpath; otherwise `b` keeps its
             // other subpaths.
-            join_two(d, ida, idb, (sa, sb), pair.reverse, join_kind)?;
+            join_two(d, ida, idb, (sa, sb), pair.reverse, kind)?;
         }
         // Subpath `sb` is gone and `sa` took the merged result; later subpaths shift down.
         for item in &mut open_subs {
@@ -2404,10 +2559,12 @@ fn join_nearest(d: &mut Document, mut open_subs: Vec<(NodeId, usize)>, join_kind
             }
         }
         nearest.merge(i, pair.other, ends_of(d, open_subs[i])?);
+        let other = std::mem::take(&mut points[pair.other]);
+        points[i].join(other, pair.reverse, JoinPoints::count(d, open_subs[i]));
     }
     // The earlier of two subpaths takes the merged result, so the first one is left.
     let (first, si) = open_subs.first().copied().ok_or_else(err)?;
-    close_where_ends_meet(d, first, si, join_kind)?;
+    finish_joins(d, (first, si), points.into_iter().next().unwrap_or_default(), (kind, adjust))?;
     Ok(compound_or_self(d, first))
 }
 
@@ -2595,19 +2752,25 @@ fn join_ends(
     join_kind: JoinKind,
     named: bool,
 ) -> Result<NodeId> {
-    let joined = join_pair(d, (a, sa), (b, sb), r, join_kind)?;
-    if !named {
-        // In one path, the subpath `sb` is gone, and a later `sa` moved down by one.
-        let si = if a == b && sa > sb { sa - 1 } else { sa };
-        close_where_ends_meet(d, a, si, join_kind)?;
+    // Named ends, or one subpath's own two, leave a single joined anchor.
+    if named || (a, sa) == (b, sb) {
+        return join_pair(d, (a, sa), (b, sb), r, join_kind);
     }
+    let (kind, adjust) = join_kind.adjusted_later();
+    let (mut points, other) = (JoinPoints::new(d, (a, sa)), JoinPoints::new(d, (b, sb)));
+    let joined = join_pair(d, (a, sa), (b, sb), r, kind)?;
+    // In one path, the subpath `sb` is gone, and a later `sa` moved down by one.
+    let si = if a == b && sa > sb { sa - 1 } else { sa };
+    points.join(other, r, JoinPoints::count(d, (a, si)));
+    finish_joins(d, (a, si), points, (kind, adjust))?;
     Ok(joined)
 }
 
 /// An end of an open subpath of an editable path (not a guide) at `at`: the path, the subpath and
 /// whether the end is the subpath's first anchor. In isolation mode (`scope`), only a path inside
-/// the isolated node counts. Among several, one in or inside the selection `selected` comes first,
-/// then the last in paint order.
+/// the isolated node counts. A path that a blend draws elsewhere or turned is passed over, also where
+/// its end is drawn at `at`: what is added to it would be drawn turned too. Among several, one in or
+/// inside the selection `selected` comes first, then the last in paint order.
 pub(super) fn open_end_at(d: &Document, scope: Option<NodeId>, selected: &[NodeId], at: Point) -> Option<(NodeId, usize, bool)> {
     let editable = d.editable();
     let mut found: Option<((NodeId, usize, bool), bool)> = None;
@@ -2630,7 +2793,7 @@ pub(super) fn open_end_at(d: &Document, scope: Option<NodeId>, selected: &[NodeI
             } else {
                 continue;
             };
-            if found.is_none_or(|(_, was)| chosen || !was) {
+            if found.is_none_or(|(_, was)| chosen || !was) && drawn_as_stored(d, n.id) {
                 found = Some(((n.id, si, end), chosen));
             }
         }
@@ -2639,14 +2802,15 @@ pub(super) fn open_end_at(d: &Document, scope: Option<NodeId>, selected: &[NodeI
 }
 
 /// Whether `end`, given as [`open_end_at`] gives one, is an end that it could find at `at`: of an open
-/// subpath of an editable path that is not a guide and, in isolation mode (`scope`), is inside the
-/// isolated node.
+/// subpath of an editable path that is not a guide, is drawn where it is stored and, in isolation mode
+/// (`scope`), is inside the isolated node.
 pub(super) fn is_open_end_at(d: &Document, scope: Option<NodeId>, (id, si, at_first): (NodeId, usize, bool), at: Point) -> bool {
     let Some(NodeKind::Path { path, guide: false, .. }) = d.node(id).map(|n| &n.kind) else { return false };
     let ends = path.subpaths.get(si).filter(|sp| !sp.closed).and_then(end_points);
     ends.is_some_and(|(first, last)| if at_first { first } else { last }.distance(at) < 1e-6)
         && d.is_editable(id)
         && scope.is_none_or(|s| d.ancestry(id).unwrap_or_default().contains(&s))
+        && drawn_as_stored(d, id)
 }
 
 /// `sp`, an open subpath whose end (its first anchor when `at_first`) lies on an end of `arc`
@@ -2893,21 +3057,22 @@ fn convert_points(s: &mut Session, targets: &AnchorTargets, blends: &[NodeId], s
     s.edit("Convert Anchor Points", |d, _| {
         for (id, v) in targets {
             let path = path_mut(d, *id)?;
+            // Every point is worked out from the path as it was, so the order does not matter. The
+            // copy shares its anchors with the document's undo state.
+            let before = path.clone();
             for &(si, ai) in v {
-                let Some(sp) = path.subpaths.get_mut(si) else { continue };
-                if smooth {
-                    sp.smooth_anchor(ai);
-                } else if let Some(a) = sp.anchors.get_mut(ai) {
-                    a.retract();
+                if let Some(to) = before.subpaths.get(si).and_then(|sp| converted_point(sp, ai, smooth))
+                    && let Some(a) = path.subpaths.get_mut(si).and_then(|sp| sp.anchors.get_mut(ai))
+                {
+                    *a = to;
                 }
             }
         }
         let convert = |sp: &mut SubPath| {
-            for ai in 0..sp.anchors.len() {
-                if smooth {
-                    sp.smooth_anchor(ai);
-                } else if let Some(a) = sp.anchors.get_mut(ai) {
-                    a.retract();
+            let before = sp.clone();
+            for (ai, a) in sp.anchors.iter_mut().enumerate() {
+                if let Some(to) = converted_point(&before, ai, smooth) {
+                    *a = to;
                 }
             }
         };
@@ -3915,9 +4080,16 @@ mod tests {
         {
             sp.anchors[0].h_in = last.h_in;
             sp.anchors.pop();
+        }
+        // The path with the handles its anchors had, which the curves are read from.
+        let mut given = sp.clone();
+        let adjust = |sp: &mut SubPath, given: &SubPath, ai: usize| {
             if let Some(smooth) = join_kind {
-                join_point(sp, 0, smooth);
+                sp.anchors[ai] = point_between(sp.anchors[ai], &given.anchors, ai, neighbors(given, ai), smooth);
             }
+        };
+        if sp.anchors.len() < before {
+            adjust(sp, &given, 0);
         }
         for i in (1..sp.anchors.len()).rev() {
             if picked(i - 1)
@@ -3927,9 +4099,9 @@ mod tests {
             {
                 sp.anchors[i - 1].h_out = b.h_out;
                 sp.anchors.remove(i);
-                if let Some(smooth) = join_kind {
-                    join_point(sp, i - 1, smooth);
-                }
+                given.anchors[i - 1].h_out = given.anchors[i].h_out;
+                given.anchors.remove(i);
+                adjust(sp, &given, i - 1);
             }
         }
         before - sp.anchors.len()
@@ -4000,6 +4172,68 @@ mod tests {
         let a = sp.anchors[0];
         assert_eq!((a.h_in, a.h_out, a.kind), (Point::new(-2.0, 0.0), Point::new(10.0 / 3.0, 0.0), AnchorKind::Smooth));
         assert_eq!(sp.anchors.len(), 2);
+    }
+
+    /// Anchors merged within one closed path leave a ring of two anchors, and the smooth one follows
+    /// the curves it got from the merged pair.
+    #[test]
+    fn a_smooth_merge_that_leaves_two_anchors_follows_the_curves() {
+        let at = Point::new(90.0, 0.0);
+        let arrives = Anchor { h_in: Point::new(90.0, -50.0), ..Anchor::corner(at) };
+        let leaves = Anchor { h_out: Point::new(90.0, 50.0), ..Anchor::corner(at) };
+        let mut sp = SubPath::new(vec![Anchor::corner(Point::ZERO), arrives, leaves], true);
+        assert_eq!(merge_coincident(&mut sp, |i| i > 0, Some(true)), 1);
+        let smooth = Anchor { p: at, h_in: Point::new(90.0, -30.0), h_out: Point::new(90.0, 30.0), kind: AnchorKind::Smooth };
+        assert_eq!(sp.anchors.to_vec(), [Anchor::corner(Point::ZERO), smooth]);
+    }
+
+    /// Two merged pairs of one closed path leave a curve and a line between two anchors. Each anchor
+    /// follows the two as they were, not as the other anchor's new handles would turn them.
+    #[test]
+    fn two_smooth_merges_on_one_path_follow_the_curves_as_they_were() {
+        let (o, far) = (Point::ZERO, Point::new(90.0, 0.0));
+        let leaves = Anchor { h_out: Point::new(0.0, 90.0), ..Anchor::corner(o) };
+        let mut sp = SubPath::new(vec![Anchor::corner(o), leaves, Anchor::corner(far), Anchor::corner(far)], true);
+        let ring = SubPath::new(vec![leaves, Anchor::corner(far)], true);
+        assert_eq!(merge_coincident(&mut sp, |_| true, Some(true)), 2);
+        let alone = [converted_point(&ring, 0, true).unwrap(), converted_point(&ring, 1, true).unwrap()];
+        assert_eq!(sp.anchors.to_vec(), alone);
+        assert_eq!(alone.map(|a| a.kind), [AnchorKind::Smooth; 2]);
+    }
+
+    /// A run across the seam of a closed path becomes one anchor that follows the curves the whole
+    /// run had: joining its last two anchors first does not turn them.
+    #[test]
+    fn a_smooth_merge_across_the_seam_follows_the_curves_of_the_whole_run() {
+        let (o, far) = (Point::ZERO, Point::new(90.0, 0.0));
+        let leaves = Anchor { h_out: Point::new(0.0, 60.0), ..Anchor::corner(o) };
+        let arrives = Anchor { h_in: Point::new(0.0, -60.0), ..Anchor::corner(o) };
+        let mut sp = SubPath::new(vec![Anchor::corner(o), leaves, Anchor::corner(far), arrives], true);
+        assert_eq!(merge_coincident(&mut sp, |i| i != 2, Some(true)), 2);
+        let smooth = Anchor { p: o, h_in: Point::new(0.0, -30.0), h_out: Point::new(0.0, 30.0), kind: AnchorKind::Smooth };
+        assert_eq!(sp.anchors.to_vec(), [smooth, Anchor::corner(far)]);
+    }
+
+    /// Both neighbors of an anchor without handles lie on it: their handles give the direction, and
+    /// each new handle is a third of the way to the one on its side.
+    #[test]
+    fn a_smooth_anchor_on_its_neighbors_gets_handles_from_theirs() {
+        let o = Point::ZERO;
+        let other = Anchor { h_in: Point::new(0.0, 30.0), h_out: Point::new(0.0, -60.0), ..Anchor::corner(o) };
+        let sp = SubPath::new(vec![Anchor::corner(o), other], true);
+        let smooth = Anchor { p: o, h_in: Point::new(0.0, -20.0), h_out: Point::new(0.0, 10.0), kind: AnchorKind::Smooth };
+        assert_eq!(converted_point(&sp, 0, true), Some(smooth));
+    }
+
+    /// An open path's end whose neighbor lies on it has one curve: that one gives the direction and
+    /// its handle keeps its length, and the side without a curve has no handle.
+    #[test]
+    fn a_smooth_end_on_its_neighbor_follows_its_only_curve() {
+        let o = Point::ZERO;
+        let end = Anchor { h_in: Point::new(-9.0, 0.0), h_out: Point::new(0.0, 30.0), ..Anchor::corner(o) };
+        let mut sp = SubPath::new(vec![end, Anchor::corner(o)], false);
+        join_point(&mut sp, 0, true);
+        assert_eq!(sp.anchors[0], Anchor { p: o, h_in: o, h_out: Point::new(0.0, 30.0), kind: AnchorKind::Smooth });
     }
 
     /// One long run of selected anchors on one another, open or closed, becomes one anchor.

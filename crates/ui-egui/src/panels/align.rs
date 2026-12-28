@@ -10,7 +10,7 @@ use craft::ui::buttons::{IconButton, PopupMark, ToggleButton};
 use craft::ui::contract::{Bind, Gap, PopupKind, Props as _, Show as _, ShowContainer as _, Sizing, Trigger};
 use craft::ui::display::Divider;
 use craft::ui::layout_components::Row;
-use craft::ui::menu::{Menu, MenuItem, PanelRow};
+use craft::ui::menu::{Menu, MenuItem, PanelMenu, PanelRow};
 use craft::ui::runtime::commands::{CommandState, CommandStates};
 use craft::ui::text::NumberField;
 use egui::Ui;
@@ -410,8 +410,8 @@ pub(crate) fn why_off(app: &VectorcraftApp, b: &Button) -> Option<Option<String>
 
 /// The Control bar's Align content: the align buttons, the Align To menu button showing the choice
 /// of [`shown_align_to`], and the Distribute buttons while they can act (the artboards the Artboard
-/// tool has selected, else two or more objects). The bar's row decides what leaves when it is
-/// narrow.
+/// tool has selected, else two or more objects). Below the choices the menu lists
+/// [`measurement_rows`], except with the Artboard tool chosen. The bar's row decides what leaves when it is narrow.
 pub(crate) fn control_bar_strip(app: &mut VectorcraftApp, ui: &mut Ui) {
     let (icon, name) = align_to_icon_name(shown_align_to(app), key_is_anchor(app));
     let distributes = if on_artboards(app) { artboards_distribute(app) } else { objects_aligned(app) > 1 };
@@ -427,6 +427,11 @@ pub(crate) fn control_bar_strip(app: &mut VectorcraftApp, ui: &mut Ui) {
         Menu::new(tl!("Align To")).opened_by(&button.response, Trigger::Press).show(ui, |ui, _| {
             for (id, _) in ALIGN_TO_COMMANDS {
                 MenuItem::command(CommandRef::new(id)).show(ui);
+            }
+            // Artboards are measured by their own edges.
+            if !on_artboards(app) {
+                let rows = std::iter::once(PanelRow::Separator).chain(measurement_rows()).collect();
+                PanelMenu::new(rows, Vec::new()).follows_rows(true).show(ui);
             }
         });
         if distributes {
@@ -660,21 +665,47 @@ pub(super) fn show_options(app: &mut VectorcraftApp) -> bool {
     hidden
 }
 
-/// The rows of the Align panel's menu.
-pub(crate) fn menu_rows(_app: &VectorcraftApp) -> Vec<PanelRow> {
-    vec![
-        PanelRow::Command(CommandRef::new("ui.align.hideOptions")),
-        option_rows::row(option_rows::OUTSIDE_EDGES),
-        option_rows::row(option_rows::PUSH_TOGETHER),
+/// The menu rows that change how Align and Distribute measure objects: Use Preview Bounds, Align by Optical Center and
+/// the Align to Glyph Bounds submenu. The Align panel's menu, the Control bar's Align To menu and the Properties panel's
+/// More Align options menu ([`more_options`]) list them.
+fn measurement_rows() -> [PanelRow; 3] {
+    [
         PanelRow::Command(CommandRef::new("ui.align.usePreviewBounds")),
-        // Cancel Key Object clears the key, and Align To shows its stored choice again.
-        PanelRow::Command(CommandRef::new("ui.align.cancelKeyObject")),
         PanelRow::Command(CommandRef::new("ui.align.opticalCenters")),
         PanelRow::Submenu(
             tl!("Align to Glyph Bounds").into(),
             vec![PanelRow::Command(CommandRef::new("ui.align.glyphBoundsPoint")), PanelRow::Command(CommandRef::new("ui.align.glyphBoundsArea"))],
         ),
     ]
+}
+
+/// The rows of the Align panel's menu.
+pub(crate) fn menu_rows(_app: &VectorcraftApp) -> Vec<PanelRow> {
+    let [preview_bounds, optical_centers, glyph_bounds] = measurement_rows();
+    vec![
+        PanelRow::Command(CommandRef::new("ui.align.hideOptions")),
+        option_rows::row(option_rows::OUTSIDE_EDGES),
+        option_rows::row(option_rows::PUSH_TOGETHER),
+        preview_bounds,
+        // Cancel Key Object clears the key, and Align To shows its stored choice again.
+        PanelRow::Command(CommandRef::new("ui.align.cancelKeyObject")),
+        optical_centers,
+        glyph_bounds,
+    ]
+}
+
+/// The Properties panel's More Align options button. Its menu lists [`measurement_rows`], then Show Panel, which shows the
+/// Align panel for the rest (Distribute Objects, Distribute Spacing, Align To).
+pub(super) fn more_options(app: &VectorcraftApp, ui: &mut Ui) {
+    let button = IconButton::new(IconId::new("ellipsis")).label(tl!("More Align options")).popup(PopupKind::Menu).show(ui).response;
+    Menu::new(tl!("More Align options")).opened_by(&button, Trigger::Click).show(ui, |ui, _| {
+        // `window.panel` brings a closed panel back with its tab group, and hides a panel that floats or whose flyout is
+        // open. `window.panel.activate` brings a panel that shows to the front.
+        let show = if crate::panel_docking::visible(app, "align") { "window.panel.activate" } else { "window.panel" };
+        let show_panel = PanelRow::Labelled(tl!("Show Panel").into(), CommandRef::with_params(show, json!({"panel": "align"})));
+        let rows = measurement_rows().into_iter().chain([PanelRow::Separator, show_panel]).collect();
+        PanelMenu::new(rows, Vec::new()).show(ui);
+    });
 }
 
 /// The state of the panel menu's rows: Hide Options reads Show Options while the options are

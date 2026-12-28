@@ -1230,7 +1230,7 @@ impl<'a> Printed<'a> {
                 .iter()
                 .enumerate()
                 .filter(|(_, n)| n.opacity > 0.0)
-                .filter_map(|(i, n)| vectorcraft_render::painted_bounds_with(&self.boxes.unmeasured(), n).map(|b| (i, b)))
+                .filter_map(|(i, n)| self.painted_bounds(n).map(|b| (i, b)))
                 .filter(|(_, b)| b.area() > 0.0)
                 .collect(),
         );
@@ -1250,7 +1250,7 @@ impl<'a> Printed<'a> {
     fn knockout_shape(&mut self, n: &Node, lower: &KnockoutBounds, order: usize, areas: Option<&PrintAreas<'_>>) {
         let mut shape = n.clone().with_mask(None);
         shape.opacity = 1.0;
-        let Some(bounds) = vectorcraft_render::painted_bounds_with(&self.boxes.unmeasured(), &shape).filter(|b| b.area() > 0.0) else { return };
+        let Some(bounds) = self.painted_bounds(&shape).filter(|b| b.area() > 0.0) else { return };
         let clipped = PrintAreas::Clip(bounds, areas);
         let overlap = PrintAreas::Knockout(lower, order, &clipped);
         if clipped.meets(bounds) && overlap.meets(bounds) {
@@ -1299,9 +1299,7 @@ impl<'a> Printed<'a> {
             _ => None,
         };
         let open = !moved && container_clip == Some(false);
-        let bounds = (!open && (areas.is_some() || container_clip == Some(true)))
-            .then(|| vectorcraft_render::painted_bounds_with(&self.boxes.unmeasured(), n))
-            .flatten();
+        let bounds = (!open && (areas.is_some() || container_clip == Some(true))).then(|| self.painted_bounds(n)).flatten();
         if let Some(a) = areas
             && !open
             && !bounds.is_some_and(|b| a.meets(b))
@@ -1890,7 +1888,7 @@ impl<'a> Printed<'a> {
     /// The clip of the opacity mask of `n`, moved by `shift`, when it clips: the box its art paints.
     fn mask_clip(&self, n: &Node, shift: Vec2) -> Option<Clip> {
         let m = n.extras().mask.as_deref().filter(|m| !m.disabled && m.clip)?;
-        let b = vectorcraft_render::painted_bounds_with(&self.boxes.unmeasured(), &m.art);
+        let b = self.painted_bounds(&m.art);
         Some(Clip::new(ClipShape::Rect(b), shift))
     }
 
@@ -1965,7 +1963,7 @@ impl<'a> Printed<'a> {
             None => {
                 // What type paints holds its glyphs: no outlines are built for type that paints
                 // wholly inside or outside each page.
-                let bounds = vectorcraft_render::painted_bounds_with(&self.boxes.unmeasured(), n).or_else(|| n.geometric_bounds().filter(|_| in_cut));
+                let bounds = self.painted_bounds(n).or_else(|| n.geometric_bounds().filter(|_| in_cut));
                 if !bounds.is_some_and(|b| self.crosses_a_page(b + self.shift)) {
                     return false;
                 }
@@ -2092,9 +2090,15 @@ impl<'a> Printed<'a> {
         vectorcraft_render::effects::preview::clip_region_box(n.clipping_path()?)
     }
 
+    /// Where `n` paints, its effects applied as far as the output applies them
+    /// ([`vectorcraft_render::bounds_within_limit`]).
+    fn painted_bounds(&self, n: &Node) -> Option<Rect> {
+        vectorcraft_render::bounds_within_limit(&self.boxes.unmeasured(), n, vectorcraft_render::painted_bounds_with)
+    }
+
     /// Whether what `n` paints, its effects applied, meets one of `areas`.
     fn meets(&self, n: &Node, areas: &PrintAreas<'_>) -> bool {
-        vectorcraft_render::painted_bounds_with(&self.boxes.unmeasured(), n).is_some_and(|b| areas.meets(b))
+        self.painted_bounds(n).is_some_and(|b| areas.meets(b))
     }
 }
 

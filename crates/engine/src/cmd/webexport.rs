@@ -1171,9 +1171,11 @@ struct Cell<'a> {
 /// The slices of `doc` as laid out for `s` and its image `r`, for [`cells`]: none when `s` saves one
 /// image ([`WebSettings::without_slices`]).
 fn slice_areas(doc: &Document, s: &WebSettings, r: &WebRender) -> Vec<SliceArea> {
+    if s.without_slices() {
+        return vec![];
+    }
     match r.art {
-        _ if s.without_slices() => vec![],
-        Some(art) => doc.slice_layout(|_| Some(art)),
+        Some(art) => doc.without_edit_modes().slice_layout(|_| Some(art)),
         None => vectorcraft_render::encode::output_slice_layout(doc),
     }
 }
@@ -1322,7 +1324,8 @@ pub struct WebExportFiles {
 }
 
 impl Session {
-    /// Prepare and journal the export without writing any output file.
+    /// Prepare and journal the export without writing any output file. The caller checks the files against
+    /// [`portal_grants_only`](super::fileio::portal_grants_only) before it writes them.
     pub fn prepare_web_export(&mut self, params: &Value) -> Result<WebExportFiles> {
         self.web_hand_off = Some(None);
         let result = self.execute(C, params);
@@ -1378,12 +1381,12 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     if settings.output == WebOutput::Html {
         settings.output_settings.keep_background(dir, &targets).map_err(|e| bad(C, e))?;
     }
-    super::fileio::portal_grants_only(path, targets.iter().map(String::as_str))?;
     if let Some(slot) = &mut s.web_hand_off {
         let reply = json!({"path": targets.first(), "files": targets, "bytes": total, "width": width, "height": height, "warnings": warnings});
         *slot = Some(WebExportFiles { files: files.into_iter().zip(targets).map(|(f, path)| (path, f.bytes)).collect(), reply });
         return Ok(Value::Null);
     }
+    super::fileio::portal_grants_only(path, targets.iter().map(String::as_str))?;
     let replaced = super::fileio::replaced(s.replace_check.as_ref(), targets.iter().map(String::as_str));
     if !replaced.is_empty() {
         return Ok(super::fileio::replaces_reply(&replaced));

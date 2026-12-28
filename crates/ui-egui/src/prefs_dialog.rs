@@ -213,7 +213,7 @@ pub struct PrefsWindow {
     /// Automation drove the window: a pass that carried injected input showed it. OK then saves no agent setting
     /// changed in it until the window closes ([`model::Live`]'s `apply`).
     automated: bool,
-    /// Folder values supplied by automation while this window is open.
+    /// Folder values supplied by automation while this window is open. A folder row the person sets loses its own.
     given_folders: std::collections::BTreeMap<&'static str, std::collections::BTreeSet<String>>,
     /// The folder values before an automated pass, also used when that pass applies the draft.
     folders_before_pass: Option<FolderValues>,
@@ -255,6 +255,18 @@ impl PrefsWindow {
             && let Some(path) = value.as_str()
         {
             self.remember_folder(folder, path);
+        }
+    }
+
+    /// Notes who set the folder row `key` in the running pass, in its field or with Browse… (`picked`). What injected
+    /// input typed is automation's also when the field commits it in the person's pass. A folder the person sets is
+    /// theirs, and so is each one they set in the row after it, also one that automation gave before.
+    fn note_folder_edit(&mut self, key: &str, picked: bool) {
+        if self.typed.pending() && !picked {
+            let folder = self.draft.get::<Value>(key).unwrap_or_default();
+            self.remember_folder_field(key, &folder);
+        } else if self.folders_before_pass.is_none() {
+            self.given_folders.remove(key);
         }
     }
 

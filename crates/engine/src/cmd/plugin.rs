@@ -1224,6 +1224,8 @@ pub const WEB_MENU_ITEMS: &[(&[&str], &str)] = &[(&["Type"], "Add Font Files…"
 /// between two. [`placed_menu`] reads them, so its result is the same with and without the desktop
 /// app.
 pub const DESKTOP_MENU_ITEMS: &[(&[&str], &str)] = &[
+    (&["Edit"], "Replay Recorded Operation"),
+    (&["Edit"], "Recorded Operations"),
     (&["Edit"], "Spelling"),
     (&["Edit"], "Edit Custom Dictionary…"),
     (&["Edit"], "Edit Colors"),

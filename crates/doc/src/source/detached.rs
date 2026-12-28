@@ -29,6 +29,7 @@ impl OpenFile {
         let file = Self {
             file: self.file.try_clone()?,
             path: self.path.clone(),
+            in_place: self.in_place,
             version: self.version,
             head: Vec::new(),
             whole: OnceLock::new(),

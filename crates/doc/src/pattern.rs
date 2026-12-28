@@ -2717,6 +2717,12 @@ fn resets_envelope_frame(content: &[Arc<Node>], transform: Affine) -> bool {
 /// `interrupted` when a nested layout or the shared measurement allowance stopped early; the
 /// bounds returned at the document's own axes are then the nested layouts' estimates.
 fn measured_node_bounds(n: &Arc<Node>, m: Affine, count: &NestedCount, blank_type: Option<bool>, interrupted: &Cell<bool>) -> Option<Rect> {
+    // A placed Grid can replace a symbol instance by a group while keeping its layout square.
+    if blank_type.is_none()
+        && let Some(b) = n.extras().layout_box
+    {
+        return Some(m.transform_rect_bbox(b));
+    }
     match &n.kind {
         // The Warp measures moving art into its axes before evaluating live layouts. In
         // particular a Grid Repeat still lays out along those axes after its source is rotated.
@@ -2810,9 +2816,6 @@ fn measured_node_bounds(n: &Arc<Node>, m: Affine, count: &NestedCount, blank_typ
         _ => {
             if let Some(blank) = blank_type {
                 return crate::live::envelope_content_geometry(n, m, blank);
-            }
-            if let Some(b) = n.extras().layout_box {
-                return Some(m.transform_rect_bbox(b));
             }
             if m == Affine::IDENTITY {
                 return n.geometric_bounds();

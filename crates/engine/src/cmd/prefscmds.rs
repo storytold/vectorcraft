@@ -367,6 +367,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("reshapeKeepsHandleAngles", "Selection & Anchor Display", "Selection", "Keep Handle Angles When Reshaping Segments", bool),
     p!("reshapeBendsNearPointer", "Selection & Anchor Display", "Selection", "Bend Segments Most Near the Pointer", bool),
     p!("cmdDragScalesHandles", "Selection & Anchor Display", "Selection", "Cmd/Ctrl-Drag Scales Both Handles in Proportion", bool),
+    p!("arrowKeysMoveHandles", "Selection & Anchor Display", "Selection", "Arrow Keys Move Selected Handles", bool),
     p!("altDragKeepsCopy", "Selection & Anchor Display", "Selection", "Alt-Drag Keeps the Copy When Alt Is Released First", bool),
     p!("reflectDragDrawsAxis", "Selection & Anchor Display", "Selection", "Draw the Reflect Axis with One Drag", bool),
     p!("anchorSize", "Selection & Anchor Display", "Anchor Points, Handle, and Bounding Box Display", "Anchor Size", int(1, 7)),
@@ -1560,9 +1561,11 @@ fn shown_prefs(prefs: &Prefs) -> Value {
 }
 
 /// Whether `path`, trimmed as the app trims a folder before it uses it, is a folder the request being
-/// served may not read.
+/// served may not read. Under read roots another platform's absolute path
+/// ([`crate::file_access::written_elsewhere`]) is one: the check reads it as a name in the working folder.
 fn hidden_folder(path: &str) -> bool {
-    !path.trim().is_empty() && crate::file_access::check_read(path.trim()).is_err()
+    let path = path.trim();
+    !path.is_empty() && (crate::file_access::written_elsewhere(path) || crate::file_access::check_read(path).is_err())
 }
 
 /// Takes out of `prefs`, the preferences as JSON, the export folders the request being served may not
