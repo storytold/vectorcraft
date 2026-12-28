@@ -4,6 +4,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use vectorcraft_ui_egui::testing::steps::AppSteps;
 
+use craft::host::PickKind;
 use craft::ui::dialog::{DialogId, StackDialog};
 use craft::ui::patterns::form_dialogs::HostedSaveForWeb;
 use craft::ui::shell::WindowDialogs;
@@ -368,6 +369,85 @@ fn a_document_with_slices_saves_a_file_for_each_slice() {
             assert!(app.ui.status.ends_with(&format!("images/{}", wanted[0])), "the status names the file written: {}", app.ui.status);
         }
     }
+}
+
+/// The save panel's answer in a Flatpak sandbox: the document portal keeps only this name in its folder.
+const PORTAL: &str = "/run/user/1000/doc/a1b2c3d4";
+
+/// Makes `app`'s save panel answer the suggested name in [`PORTAL`] and its folder panel `folder` (`None`: Cancel).
+/// Returns the kinds of the panels asked for.
+fn portal_panels(app: &mut VectorcraftApp, folder: Option<&std::path::Path>) -> Rc<RefCell<Vec<PickKind>>> {
+    let kinds = Rc::new(RefCell::new(vec![]));
+    let (asked, folder) = (kinds.clone(), folder.map(|folder| folder.to_string_lossy().into_owned()));
+    save_panel(app, move |request| {
+        asked.borrow_mut().push(request.kind);
+        if request.kind == PickKind::Folder { folder.clone() } else { Some(format!("{PORTAL}/{}", request.file_name.as_deref().unwrap())) }
+    });
+    kinds
+}
+
+/// A save panel's answer in the document portal gives access to one file. An export that writes others asks for a folder
+/// and writes all its files there, from the dialog and from `file.saveForWeb` with settings.
+#[test]
+fn an_export_of_several_files_into_the_document_portal_asks_for_a_folder() {
+    for (dialog, html) in [(true, false), (true, true), (false, false)] {
+        let dir = vectorcraft_testkit::TempDir::new(&format!("sfw-portal-{dialog}-{html}"));
+        let (mut app, _) = app(dir.as_ref(), false);
+        app.run("object.slice.create", json!({"x": 0, "y": 0, "width": 30, "height": 20})).unwrap();
+        let kinds = portal_panels(&mut app, Some(dir.as_ref()));
+        if dialog {
+            app.run("file.saveForWeb", json!({})).unwrap();
+            set(&mut app, "html", json!(html));
+            frame(&mut app);
+            save(&mut app);
+        } else {
+            app.run("file.saveForWeb", json!({"format": "gif"})).unwrap();
+            answer_saves(&mut app);
+        }
+        assert!(app.ui.status.contains("choose a folder"), "{dialog} {html}: {}", app.ui.status);
+        assert!(!dir.join("images").exists(), "{dialog} {html}: nothing is written before the folder is picked");
+        // The folder panel waits: it is listed once it answers.
+        assert_eq!(*kinds.borrow(), [PickKind::Save], "{dialog} {html}");
+        answer_saves(&mut app);
+        assert_eq!(*kinds.borrow(), [PickKind::Save, PickKind::Folder], "{dialog} {html}");
+        settle(&mut app);
+
+        let slices = app.session.execute("slice.list", &json!({})).unwrap()["slices"].as_array().unwrap().len();
+        assert_eq!(std::fs::read_dir(dir.join("images")).unwrap().count(), slices, "{dialog} {html}: {}", app.ui.status);
+        assert_eq!(dir.join("Untitled-1.html").exists(), html, "{dialog} {html}");
+    }
+}
+
+/// Cancel in the folder panel writes nothing. A path the request names in the document portal is refused without a panel,
+/// and an export of one file is written at the save panel's answer without a folder panel.
+#[test]
+fn the_document_portal_asks_for_a_folder_only_after_a_save_panel_and_for_several_files() {
+    let dir = vectorcraft_testkit::TempDir::new("sfw-portal-one");
+    let (mut app, _) = app(dir.as_ref(), false);
+    let written = Rc::new(RefCell::new(vec![]));
+    let log = written.clone();
+    app.services.write = Some(Box::new(move |path: &str, _: &[u8]| {
+        log.borrow_mut().push(path.to_string());
+        Ok(())
+    }));
+    let kinds = portal_panels(&mut app, None);
+    app.run("file.saveForWeb", json!({"format": "gif"})).unwrap();
+    answer_saves(&mut app);
+    assert_eq!(*kinds.borrow(), [PickKind::Save]);
+    assert_eq!(*written.borrow(), [format!("{PORTAL}/Untitled-1.gif")]);
+
+    written.borrow_mut().clear();
+    app.run("object.slice.create", json!({"x": 0, "y": 0, "width": 30, "height": 20})).unwrap();
+    app.run("file.saveForWeb", json!({"format": "gif"})).unwrap();
+    answer_saves(&mut app);
+    answer_saves(&mut app);
+    assert_eq!(*kinds.borrow(), [PickKind::Save, PickKind::Save, PickKind::Folder]);
+    assert!(written.borrow().is_empty(), "Cancel writes nothing: {:?}", written.borrow());
+
+    let error = app.run("file.saveForWeb", json!({"path": format!("{PORTAL}/art.gif"), "format": "gif"})).unwrap_err();
+    assert!(error.contains("only “art.gif”"), "{error}");
+    assert_eq!(kinds.borrow().len(), 3, "a named path opens no panel");
+    assert!(written.borrow().is_empty(), "{:?}", written.borrow());
 }
 
 /// A page's image that is there already, which the save panel did not ask about, is asked about

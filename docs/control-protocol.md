@@ -1318,8 +1318,9 @@ example `format` takes `jpeg`, and the size is `size` or `width` and `height` in
 (the file Save… writes; null until one is set) and `choice` (`save` or `done`). `ui.dialog.confirm` remembers the
 settings and saves. On desktop, it writes to `path` when set; otherwise, a save panel asks for the image's path, or the
 page's path with HTML output. Slice images go to the images folder beside that path, even when there is only one.
-Setting `path` first saves without a panel. On the web, it ignores `path` and downloads the files under the export's
-own names. After `ui.dialog.set {field: "choice", value: "done"}`, `ui.dialog.confirm` is Done: it remembers the
+Setting `path` first saves without a panel. In a Flatpak sandbox the save panel can give access to one file only: when the
+export writes other files, a folder panel follows, and all the files go into that folder under the picked name. Cancel
+there writes nothing. On the web, it ignores `path` and downloads the files under the export's own names. After `ui.dialog.set {field: "choice", value: "done"}`, `ui.dialog.confirm` is Done: it remembers the
 settings and closes. `file.saveForWeb` with settings saves without the dialog. Saves from the
 dialog and `file.saveForWeb` with settings scale proportionally from `width`, or from `height` when `width` is absent.
 The dialog converts `size` to those settings when it saves. `file.saveForWeb.browser` writes the HTML page to a
