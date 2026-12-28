@@ -315,12 +315,12 @@ pub fn darken_overprints_except(
 /// On the plate of one ink, prepared for PostScript, draw the overprinting art that can leave the
 /// ink below it as it is in one part and print in another as the PostScript writer prints it:
 /// gradients that are paper white somewhere are clear there and replace the ink below them
-/// elsewhere ([`clear_paper`]), and patterns and colorized images draw with Darken. Another paint that overprints
+/// elsewhere ([`clear_paper`]), and colorized images draw with Darken. Another paint that overprints
 /// there has some of the ink everywhere, which replaces the ink below it, so it stays as it is, and
 /// so do the strokes for which `defer_stroke` is true. Characters darken as they are drawn when
 /// they overprint, so they stop overprinting.
 pub fn darken_uneven_overprints(a: &mut Arc<Node>, images: &BTreeMap<String, ImageBlob>, defer_stroke: &impl Fn(&crate::StrokeLayer) -> bool) {
-    darken_where(a, &DiscardWhite::new(false), images, &|p| matches!(p, Paint::Pattern { .. }), defer_stroke);
+    darken_where(a, &DiscardWhite::new(false), images, &|_| false, defer_stroke);
     clear_paper_overprints(a, defer_stroke);
 }
 

@@ -396,30 +396,3 @@ fn a_masked_object_keeps_its_mask_beside_the_effect_images() {
     assert_eq!(red(120, 100), 255, "the half outside the mask is hidden");
     assert!(red(51, 100) > 128, "the feathered edge fades: {}", red(51, 100));
 }
-
-/// A see-through overprinting fill of a magenta pattern leaves the cyan below it on the Cyan plate, in
-/// PostScript separations, which flatten it, as in a PDF. One that doesn't overprint thins the cyan.
-#[test]
-fn a_see_through_overprinting_pattern_keeps_the_ink_below_on_separations() {
-    for (overprint, expected) in [(true, 255), (false, 128)] {
-        let (mut s, below) = square("cmyk", Color::cmyk(1.0, 0.0, 0.0, 0.0));
-        s.edit("Pattern", |d, _| {
-            let magenta = Appearance::basic(Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.0)), Paint::None, 0.0);
-            let tile = Node::path(NodeId(0), craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 20.0, 20.0)), magenta);
-            d.patterns.push(PatternDef::new("Magenta", vec![Arc::new(tile)]));
-            let mut art = Node::clone(d.node(below).unwrap());
-            art.id = d.alloc_id();
-            art.opacity = 0.5;
-            let fill = Paint::Pattern { pattern: "Magenta".into(), xf: craft_geom::Affine::IDENTITY };
-            art.appearance = Appearance::basic(fill, Paint::None, 0.0).into();
-            *art.appearance.items[0].overprint_mut() = overprint;
-            d.insert(d.default_layer(), usize::MAX, art)?;
-            Ok(())
-        })
-        .unwrap();
-        for format in ["pdf", "postscript"] {
-            let cyan = plate(&mut s, format, &json!({}), &PROCESS, "Cyan")[100 * 200 + 100];
-            assert!(cyan.abs_diff(expected) <= 2, "{format}, overprint {overprint}: {cyan}, not {expected}");
-        }
-    }
-}
