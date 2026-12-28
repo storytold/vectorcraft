@@ -10047,7 +10047,9 @@ fn painted_linked_type_used_as_a_mask_notes_an_opacity_mask_past_the_depth_limit
     for (mode, dict, groups, kept, noted) in
         [("4", &mask, most - 1, 2, false), ("4", &mask, most, 0, true), ("4", &disabled, most, 0, false), ("7", &mask, most, 0, false)]
     {
-        let r = legacy_read(&format!("{}q\n{}{dict}{square}Q\n{}", "u\n".repeat(groups), linked_type(mode), "U\n".repeat(groups)));
+        let mut r = legacy_read(&format!("{}q\n{}{dict}{square}Q\n{}", "u\n".repeat(groups), linked_type(mode), "U\n".repeat(groups)));
+        // The import leaves out what is too deep once the file is read.
+        r.doc.limit_depth();
         let (mut frames, mut masks) = (0, 0);
         r.doc.walk(|n| {
             frames += usize::from(matches!(n.kind, NodeKind::Text(_)));
