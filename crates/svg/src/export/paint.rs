@@ -161,16 +161,35 @@ pub(crate) fn smooth_offset_decimals(stops: &[vectorcraft_color::GradientStop]) 
     needed.min(9.0) as u8
 }
 
+/// Gradient `g` with all the stops the canvas draws two spot inks side by side with, printed over each
+/// other ([`vectorcraft_doc::inks::shown_gradient`]); `None` when it draws `g` as it is. `in_mask`: in
+/// the art of an opacity mask. The canvas takes a mask from the colors on screen, so there a CMYK
+/// document mixes two inks as an RGB one does.
+fn mixed_gradient(doc: &vectorcraft_doc::Document, g: &vectorcraft_color::Gradient, in_mask: bool) -> Option<vectorcraft_color::Gradient> {
+    use vectorcraft_doc::inks::{SpotInks, shown_gradient, spot_color};
+    if !in_mask {
+        return shown_gradient(doc, g);
+    }
+    if !g.links_two_inks() {
+        return None;
+    }
+    SpotInks::among(g, false, |name| spot_color(doc, name))?.mixed(g)
+}
+
 /// How far (0..1, one color level) a straight mix in the file may lie from a stop that
 /// [`shown_gradient`] leaves out.
 const LEFT_OUT_STRAY: f32 = 1.0 / 255.0;
 
 /// Gradient `g` as the canvas shows it, two spot inks side by side printed over each other
-/// ([`vectorcraft_doc::inks::shown_gradient`]), with only as many of the stops added for that as a
+/// ([`mixed_gradient`]), with only as many of the stops added for that as a
 /// straight RGB mix between them needs to stay within [`LEFT_OUT_STRAY`] of the others. The
-/// gradient's own stops all stay.
-pub(crate) fn shown_gradient<'g>(doc: &vectorcraft_doc::Document, g: &'g vectorcraft_color::Gradient) -> Cow<'g, vectorcraft_color::Gradient> {
-    let Some(mut shown) = vectorcraft_doc::inks::shown_gradient(doc, g) else { return Cow::Borrowed(g) };
+/// gradient's own stops all stay. `in_mask`: as [`mixed_gradient`] takes it.
+pub(crate) fn shown_gradient<'g>(
+    doc: &vectorcraft_doc::Document,
+    g: &'g vectorcraft_color::Gradient,
+    in_mask: bool,
+) -> Cow<'g, vectorcraft_color::Gradient> {
+    let Some(mut shown) = mixed_gradient(doc, g, in_mask) else { return Cow::Borrowed(g) };
     let all = std::mem::take(&mut shown.stops);
     let looks: Vec<[f32; 4]> = all
         .iter()
@@ -197,20 +216,6 @@ pub(crate) fn shown_gradient<'g>(doc: &vectorcraft_doc::Document, g: &'g vectorc
         }
     }
     Cow::Owned(shown)
-}
-
-/// Stroke `s` with its gradient, if it has one, as [`shown_gradient`] gives it.
-pub(super) fn shown_stroke<'s>(doc: &vectorcraft_doc::Document, s: &'s StrokeLayer) -> Cow<'s, StrokeLayer> {
-    match &s.paint {
-        Paint::Gradient(g) => match shown_gradient(doc, &g.gradient) {
-            Cow::Owned(gradient) => {
-                let paint = Paint::Gradient(Box::new(GradientPaint { gradient, ..(**g).clone() }));
-                Cow::Owned(StrokeLayer { paint, ..s.clone() })
-            }
-            Cow::Borrowed(_) => Cow::Borrowed(s),
-        },
-        _ => Cow::Borrowed(s),
-    }
 }
 
 /// The usual file extension of an image MIME type.
@@ -548,13 +553,14 @@ impl Writer<'_> {
         let stretch = if self.tiny() { self.around_stretch } else { 1.0 };
         let PatternPlacement { key, bent, placed, decimals: tile_decimals } = self.pattern_placement(name, def, m);
         let nest = self.pattern_nest;
-        let serving = || self.patterns.get(&key).into_iter().flatten().filter(|(_, nesting, _)| nesting.serves(nest));
+        let serving = || self.patterns.get(&key).into_iter().flatten().filter(|(_, nesting, _)| nesting.serves(nest, self.in_mask));
         let finest = serving().max_by(|(.., a), (.., b)| a.total_cmp(b));
         if let Some((id, nesting, finest)) =
             finest.filter(|(.., finest)| *finest >= stretch || nest >= MAX_TILE_DEPTH || serving().count() >= MAX_PATTERN_SIZES)
         {
             self.pattern_reach = self.pattern_reach.max(nest + nesting.levels);
-            let (id, finest) = (id.clone(), *finest);
+            let (id, finest, mixes) = (id.clone(), *finest, nesting.in_mask.is_some());
+            self.mask_mixes += usize::from(mixes);
             self.fine_clips += usize::from(finest.is_finite());
             if finest < stretch {
                 self.warn(stroke::OUTSIDE_CLIP_INEXACT);
@@ -582,6 +588,7 @@ impl Writer<'_> {
         self.around_stretch *= max_stretch(m);
         let saved_group_xf = std::mem::replace(&mut self.group_xf, Affine::IDENTITY);
         let clips = self.fine_clips;
+        let mixes = self.mask_mixes;
         let saved_outer_xf = self.outer_xf;
         self.outer_xf = saved_outer_xf * m;
         let saved_decimals = self.decimals;
@@ -614,7 +621,7 @@ impl Writer<'_> {
         self.links = links;
         self.knockout_levels = saved_levels;
         self.pattern_nest -= 1;
-        let nesting = PatternNesting { at: nest, levels: self.pattern_reach - nest };
+        let nesting = PatternNesting { at: nest, levels: self.pattern_reach - nest, in_mask: self.mask_mixed_since(mixes) };
         self.pattern_reach = self.pattern_reach.max(reach);
         let fine_for = if self.fine_clips > clips { stretch } else { f64::INFINITY };
         self.patterns.entry(key).or_default().push((id.clone(), nesting, fine_for));
@@ -668,6 +675,48 @@ impl Writer<'_> {
             }
         }
         PatternPlacement { key, bent, placed, decimals }
+    }
+
+    /// [`shown_gradient`] of `g` where the art is being written.
+    fn shown_gradient<'g>(&mut self, g: &'g vectorcraft_color::Gradient) -> Cow<'g, vectorcraft_color::Gradient> {
+        self.count_mask_mix(g);
+        shown_gradient(self.doc, g, self.in_mask)
+    }
+
+    /// `g` with its gradient as [`mixed_gradient`] gives it where the art is being written.
+    fn mixed_paint<'g>(&mut self, g: &'g GradientPaint) -> Cow<'g, GradientPaint> {
+        self.count_mask_mix(&g.gradient);
+        match mixed_gradient(self.doc, &g.gradient, self.in_mask) {
+            Some(gradient) => Cow::Owned(GradientPaint { gradient, ..g.clone() }),
+            None => Cow::Borrowed(g),
+        }
+    }
+
+    /// Counts `g` in [`Writer::mask_mixes`] when it can show other colors in mask art.
+    fn count_mask_mix(&mut self, g: &vectorcraft_color::Gradient) {
+        let mixes = self.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk
+            && g.links_two_inks()
+            && vectorcraft_doc::inks::SpotInks::of(self.doc, g).is_some();
+        self.mask_mixes += usize::from(mixes);
+    }
+
+    /// [`PatternNesting::in_mask`] of a definition written since [`Writer::mask_mixes`] was `before`.
+    pub(super) fn mask_mixed_since(&self, before: usize) -> Option<bool> {
+        (self.mask_mixes > before).then_some(self.in_mask)
+    }
+
+    /// Stroke `s` with its gradient, if it has one, as [`Self::shown_gradient`] gives it.
+    pub(super) fn shown_stroke<'s>(&mut self, s: &'s StrokeLayer) -> Cow<'s, StrokeLayer> {
+        match &s.paint {
+            Paint::Gradient(g) => match self.shown_gradient(&g.gradient) {
+                Cow::Owned(gradient) => {
+                    let paint = Paint::Gradient(Box::new(GradientPaint { gradient, ..(**g).clone() }));
+                    Cow::Owned(StrokeLayer { paint, ..s.clone() })
+                }
+                Cow::Borrowed(_) => Cow::Borrowed(s),
+            },
+            _ => Cow::Borrowed(s),
+        }
     }
 
     /// The id of a `<linearGradient>`/`<radialGradient>` def for `g` resolved against `bounds`.
@@ -739,7 +788,7 @@ impl Writer<'_> {
         // Six decimals, or more where the curve is steep, keep a stop along a Smooth curve, and with
         // it the midpoint, between any two stops that four would tell apart.
         let decimals = if curve.is_empty() { 4 } else { smooth_offset_decimals(&g.gradient.stops) };
-        let shown = shown_gradient(self.doc, &g.gradient);
+        let shown = self.shown_gradient(&g.gradient);
         let expanded: Vec<_> = shown.expanded_with_midpoints().collect();
         let own: HashSet<u32> = g.gradient.stops.iter().map(|s| s.offset.to_bits()).collect();
         let mixes = matches!(shown, Cow::Owned(_));
@@ -961,7 +1010,7 @@ impl Writer<'_> {
     /// size in points), its colors at the box's edge running on past the box ([`freeform_pixels`]);
     /// a linear, radial, conic or diamond gradient is sampled at the document's raster effects
     /// resolution (at most [`MAX_GRADIENT_PX`] a side), with dither's noise on a fill and two spot
-    /// inks side by side printed over each other ([`vectorcraft_doc::inks::shown_gradient_paint`]).
+    /// inks side by side printed over each other ([`Self::mixed_paint`]).
     /// Art that is drawn enlarged ([`Self::drawn_scale`]) is sampled for that size. Nothing is written
     /// for an empty box.
     ///
@@ -1015,7 +1064,7 @@ impl Writer<'_> {
                 let along = |len: f64, scale: f64| (len * k * scale.max(1.0)).ceil().clamp(1.0, MAX_GRADIENT_PX) as u16;
                 let [across, down] = self.drawn_axis_scales();
                 let (cols, rows) = (along(cover.width(), across), along(cover.height(), down));
-                let shown = vectorcraft_doc::inks::shown_gradient_paint(self.doc, g);
+                let shown = self.mixed_paint(g);
                 (shown.pixels(b, cover, cols, rows, fill, &Color::to_rgb).flatten().collect(), cols, rows)
             };
             let Ok(img) = craft_image_codecs::Image::from_raw(
@@ -1078,7 +1127,7 @@ impl Writer<'_> {
                     }
                 }
                 None => {
-                    let shown = vectorcraft_doc::inks::shown_gradient_paint(self.doc, g);
+                    let shown = self.mixed_paint(g);
                     let (sample, spread) = (shown.gradient.sampler(), g.gradient.spreader());
                     for (pts, t) in g.resolve(bounds).conic_wedges(cover, g.gradient.conic_wedge_count(CONIC_WEDGES), true) {
                         let d = self.path_d(&PathData::single(craft_geom::SubPath::polyline(&pts, true)), self.xf);
@@ -1187,7 +1236,7 @@ impl Writer<'_> {
 
     fn write_contour_image(&mut self, g: &GradientPaint, path: &BezPath, even_odd: bool, props: &Props, fill: bool) -> Option<()> {
         let scale = self.drawn_scale() * self.doc.raster_effects_ppi / 72.0;
-        let shown = vectorcraft_doc::inks::shown_gradient_paint(self.doc, g);
+        let shown = self.mixed_paint(g);
         let Some(raster) = vectorcraft_effects::contour::ContourRaster::new(&shown, path, even_odd, scale, fill, &Color::to_rgb).ok()? else {
             return Some(());
         };

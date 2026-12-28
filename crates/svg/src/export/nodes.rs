@@ -6,7 +6,7 @@ use vectorcraft_doc::symbol_overrides::SymbolOverride;
 use vectorcraft_doc::{InlinePlacement, Knockout, MaskId, OpacityMask};
 
 use super::output::{sanitize_id, valid_xml_value, xml_attr_escape};
-use super::paint::{StrokePlan, exact_matrix, has_raster, pixel_gradient, shown_stroke};
+use super::paint::{StrokePlan, exact_matrix, has_raster, pixel_gradient};
 use super::text::OUTLINE_TOLERANCE;
 use super::{
     Affine, AppearanceItem, BezPath, BlendMode, Document, FillRule, FilterContext, HashMap, ImageTag, KnockoutMark, Node, NodeKind, Paint, PathData,
@@ -63,10 +63,10 @@ struct WrittenSymbol {
 
 impl WrittenSymbol {
     /// Whether an instance where the patterns nest as `nest` can use it, `in_link` when the instance is
-    /// inside an `<a>`. One that holds links serves outside other links only, and one without its links
-    /// inside them.
-    fn serves(&self, nest: u32, in_link: bool) -> bool {
-        self.nesting.serves(nest) && (self.links.is_none() || self.in_link == in_link)
+    /// inside an `<a>` and `in_mask` when it is in the art of an opacity mask. One that holds links serves
+    /// outside other links only, and one without its links inside them.
+    fn serves(&self, nest: u32, in_link: bool, in_mask: bool) -> bool {
+        self.nesting.serves(nest, in_mask) && (self.links.is_none() || self.in_link == in_link)
     }
 }
 
@@ -1557,7 +1557,7 @@ impl Writer<'_> {
                         }
                         (WrittenShape::Fill(outlines), _) if s.path_gradient().is_some() => {
                             // A gradient along or across the stroke: slices clipped to its outlines.
-                            let drawn = shown_stroke(self.doc, &paint_stroke);
+                            let drawn = self.shown_stroke(&paint_stroke);
                             let (slices, slice_xf) = if let Some(line) = &placed {
                                 let outlines: Vec<_> = outlines.iter().map(|o| plan_xf * o).collect();
                                 (stroke::written_slices(line, rule, &drawn, &outlines), xf * plan_xf.inverse())
@@ -2112,7 +2112,10 @@ impl Writer<'_> {
         let shared_masks = std::mem::take(&mut self.shared_masks);
         // Nothing is below the art on the canvas.
         self.wrapped = true;
+        let (in_mask, mixes) = (std::mem::replace(&mut self.in_mask, true), self.mask_mixes);
         let art = self.detached_picture(2 + usize::from(isolated), |w| w.node(&drawn));
+        // A definition that holds this mask shows the same gradients in it wherever it is used.
+        (self.in_mask, self.mask_mixes) = (in_mask, mixes);
         self.wrapped = false;
         self.shared_masks = shared_masks;
         self.knockout = knockout;
@@ -3888,8 +3891,8 @@ impl Writer<'_> {
         let variant = usize::from(active);
         // A definition serves where the patterns in it nest as they would in the instance's own art.
         let nest = self.pattern_nest;
-        let in_link = self.links.open.is_some();
-        let serves = |w: &&WrittenSymbol| w.serves(nest, in_link);
+        let (in_link, in_mask) = (self.links.open.is_some(), self.in_mask);
+        let serves = |w: &&WrittenSymbol| w.serves(nest, in_link, in_mask);
         let own = defs[variant].iter().find(serves);
         // A `<use>` that would take the placed 9-slice art past `MAX_SYMBOL_NODES` gives way to
         // the instance's own art, which leaves out the instances that don't fit.
@@ -3902,6 +3905,7 @@ impl Writer<'_> {
                 self.filter_context.note_filter_dependent_art();
             }
             self.pattern_reach = self.pattern_reach.max(self.pattern_nest + written.nesting.levels);
+            self.mask_mixes += usize::from(written.nesting.in_mask.is_some());
             self.links.find_all(written.links.as_ref());
             let drops = written.links.as_ref().zip(self.links.open.as_deref()).is_some_and(|(links, open)| links.differ_from(open));
             let id = written.id.clone();
@@ -3914,7 +3918,7 @@ impl Writer<'_> {
         // A knockout shape shares its element's definitions, so they are no copies it repeats. Where
         // the element took the one written for use in a live filter or inside an `<a>`, the shape's own
         // holds the same copies and uses its masks.
-        let same_nest = |w: &&WrittenSymbol| w.nesting.serves(nest);
+        let same_nest = |w: &&WrittenSymbol| w.nesting.serves(nest, in_mask);
         let first = self.masks.copies_again.and_then(|_| defs[1 - variant].iter().chain(&defs[variant]).find(same_nest));
         let again = first.map(|w| (w.copies, VecDeque::from(w.masks.clone())));
         // Nested instances multiply the appearances a symbol is defined with, and the sizes and turns
@@ -3960,8 +3964,9 @@ impl Writer<'_> {
         let base = vectorcraft_doc::symbol_overrides::root_shown(&sym.art);
         let reach = std::mem::replace(&mut self.pattern_reach, self.pattern_nest);
         let enclosing_links = self.links.found.take();
+        let mixes = self.mask_mixes;
         let art = self.shared_art(&id, isolated, |w| w.detached(3, |w| w.node(painted.as_ref().unwrap_or(&base))));
-        let nesting = PatternNesting { at: self.pattern_nest, levels: self.pattern_reach - self.pattern_nest };
+        let nesting = PatternNesting { at: self.pattern_nest, levels: self.pattern_reach - self.pattern_nest, in_mask: self.mask_mixed_since(mixes) };
         self.pattern_reach = self.pattern_reach.max(reach);
         let links = std::mem::replace(&mut self.links.found, enclosing_links);
         self.links.find_all(links.as_ref());
@@ -4007,11 +4012,12 @@ impl Writer<'_> {
     fn symbol_placement(&mut self, key: &SymbolKey, placed: Option<Affine>) -> Option<(Affine, SymbolPlacement)> {
         let written = &self.symbols.get(key)?.written;
         let (variant, nest, in_link) = (usize::from(self.filter_context.active), self.pattern_nest, self.links.open.is_some());
+        let in_mask = self.in_mask;
         // A knockout shape takes the def its element used, or writes its own like it, also past the
         // limit.
         let shape = self.masks.copies_again.is_some();
         let usable = |defs: &[Vec<WrittenSymbol>; 2]| {
-            let serves = |w: &WrittenSymbol| w.serves(nest, in_link);
+            let serves = |w: &WrittenSymbol| w.serves(nest, in_link, in_mask);
             defs[variant].iter().any(serves) || defs[1 - variant].iter().any(|w| (shape || !w.filter_dependent) && serves(w))
         };
         let mut found = (Affine::IDENTITY, None);

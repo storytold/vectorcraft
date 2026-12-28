@@ -1,9 +1,10 @@
 //! Gradient defs: text gradients span the laid-out text, stroke gradients the stroked area,
 //! identical gradients share a def named after their swatch, and midpoints survive re-import.
 
-use craft_geom::{PathData, Point, Rect, SubPath, shapes};
-use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientSpread, GradientStop, MidpointCurve, Paint, Swatch};
-use vectorcraft_doc::{Appearance, CharStyle, ColorMode, Document, Node, NodeKind, TextObject};
+use craft_geom::{Affine, PathData, Point, Rect, SubPath, shapes};
+use vectorcraft_color::{Color, ContourGradient, Gradient, GradientKind, GradientPaint, GradientSpread, GradientStop, MidpointCurve, Paint, Swatch};
+use vectorcraft_doc::pattern::pattern_paint;
+use vectorcraft_doc::{Appearance, CharStyle, ColorMode, Document, Node, NodeKind, OpacityMask, PatternDef, Symbol, TextObject};
 use vectorcraft_svg::{ExportOptions, export, import};
 use vectorcraft_testkit::raster::{channel_diff, render_artboard};
 
@@ -135,6 +136,105 @@ fn a_gradient_along_a_stroke_between_two_spot_inks_looks_as_on_the_canvas() {
             let (x, y) = (p.x as u32, p.y as u32);
             let (want, got) = (canvas.pixel(x, y), written.pixel(x, y));
             assert!(channel_diff(want, got) <= 6, "{got:?} at {x}, {y}, not {want:?}");
+        }
+    }
+}
+
+/// A CMYK document with the RGB spot inks "Red" and "Azure", and a gradient of `kind` between them
+/// over the page.
+fn rgb_inks_in_cmyk(kind: GradientKind, dither: bool) -> (Document, Paint) {
+    let mut d = Document::new_with_mode(120.0, 80.0, ColorMode::Cmyk);
+    let stops = [("Red", 0.0, Color::rgb8(255, 0, 0)), ("Azure", 1.0, Color::rgb8(0, 160, 255))].map(|(name, at, color)| {
+        d.swatches.push(Swatch { name: name.into(), paint: Paint::solid(color), global: true, spot: true });
+        GradientStop { swatch: Some(name.into()), ..GradientStop::new(at, color) }
+    });
+    let mut g = GradientPaint::new(Gradient { dither, ..Gradient::new(kind, stops.to_vec()) });
+    g.contour = (kind == GradientKind::Contour).then_some(ContourGradient { distance: 40.0, ..Default::default() });
+    (d, Paint::Gradient(Box::new(g)))
+}
+
+/// A rectangle over `area` of the page.
+fn area(d: &mut Document, area: Rect, fill: Paint) -> Node {
+    Node::path(d.alloc_id(), shapes::rectangle(area), Appearance::basic(fill, Paint::None, 0.0))
+}
+
+/// A black rectangle over `at`, with `art` as its opacity mask.
+fn masked_by(d: &mut Document, at: Rect, art: Node) -> Node {
+    let mut n = area(d, at, Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0)));
+    n.extras_mut().mask = Some(Box::new(OpacityMask::new(art, true)));
+    n
+}
+
+/// Asserts that the SVG of `d`, opened again, looks as `d` does in the middle rows.
+fn assert_as_on_canvas(d: &Document, what: &str) {
+    let svg = export(d, &ExportOptions::default());
+    let (canvas, written) = (render_artboard(d), render_artboard(&import(&svg).unwrap()));
+    for (x, y) in (4..54).step_by(5).chain((66..118).step_by(5)).flat_map(|x| [(x, 14), (x, 30), (x, 66)]) {
+        let (want, got) = (canvas.pixel(x, y), written.pixel(x, y));
+        assert!(channel_diff(want, got) <= 8, "{what}: {got:?} at {x}, {y}, not {want:?}");
+    }
+}
+
+/// The canvas takes an opacity mask from the colors on screen, so two spot inks in its art mix in them
+/// in a CMYK document too, and in inks again after it.
+#[test]
+fn two_spot_inks_in_the_mask_of_a_cmyk_document_mix_on_screen() {
+    let page = Rect::new(0.0, 0.0, 120.0, 80.0);
+    for (kind, dither) in [
+        (GradientKind::Linear, false),
+        (GradientKind::Radial, false),
+        (GradientKind::Conic, false),
+        (GradientKind::Diamond, false),
+        (GradientKind::Linear, true),
+        (GradientKind::Contour, false),
+    ] {
+        let (mut d, paint) = rgb_inks_in_cmyk(kind, dither);
+        let art = area(&mut d, page, paint);
+        let masked = masked_by(&mut d, page, art);
+        d.insert(d.default_layer(), 0, masked).unwrap();
+        assert_as_on_canvas(&d, &format!("{kind:?}, dither {dither}"));
+    }
+    let (mut d, paint) = rgb_inks_in_cmyk(GradientKind::Linear, false);
+    let mut look = Appearance::basic(Paint::None, paint.clone(), 80.0);
+    look.stroke_mut().unwrap().gradient_mode = vectorcraft_doc::StrokeGradientMode::Along;
+    let corners = [(0.0, 40.0), (40.0, 40.0), (120.0, 40.0)].map(|(x, y)| Point::new(x, y));
+    let line = Node::path(d.alloc_id(), PathData::single(SubPath::polyline(&corners, false)), look);
+    let masked = masked_by(&mut d, page, line);
+    d.insert(d.default_layer(), 0, masked).unwrap();
+    assert_as_on_canvas(&d, "along a stroke");
+}
+
+/// A pattern tile and a symbol that mix two spot inks are written once for mask art and once for
+/// other art, whichever comes first.
+#[test]
+fn a_tile_or_symbol_in_a_mask_and_outside_it_has_the_colors_of_each() {
+    let page = Rect::new(0.0, 0.0, 120.0, 80.0);
+    let (left, right) = (Rect::new(0.0, 0.0, 60.0, 80.0), Rect::new(60.0, 0.0, 120.0, 80.0));
+    for symbol in [false, true] {
+        for mask_first in [false, true] {
+            let (mut d, paint) = rgb_inks_in_cmyk(GradientKind::Linear, false);
+            let art = std::sync::Arc::new(area(&mut d, page, paint));
+            if symbol {
+                d.symbols.push(Symbol { dynamic: false, name: "Fade".into(), art });
+            } else {
+                d.patterns.push(PatternDef::new("Fade", vec![art]));
+            }
+            let show = |d: &mut Document, at: Rect| {
+                if symbol {
+                    let xf = Affine::scale_non_uniform(at.width() / page.width(), 1.0);
+                    Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Fade".into(), xf })
+                } else {
+                    area(d, at, pattern_paint("Fade"))
+                }
+            };
+            let plain = show(&mut d, left);
+            let mask = show(&mut d, page);
+            let masked = masked_by(&mut d, right, mask);
+            let nodes = if mask_first { [masked, plain] } else { [plain, masked] };
+            for n in nodes {
+                d.insert(d.default_layer(), usize::MAX, n).unwrap();
+            }
+            assert_as_on_canvas(&d, &format!("symbol {symbol}, mask first {mask_first}"));
         }
     }
 }

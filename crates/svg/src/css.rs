@@ -873,7 +873,7 @@ impl Rules<'_> {
         // (https://www.w3.org/TR/css-images-3/#repeating-gradients). A conic one: its stops
         // repeated around the turn. CSS holds no swatches, so the stops need no links.
         let kind = g.gradient.kind;
-        let shown = crate::export::shown_gradient(self.doc, &g.gradient).without_links();
+        let shown = crate::export::shown_gradient(self.doc, &g.gradient, false).without_links();
         let cycle = if kind == GradientKind::Conic { None } else { shown.cycle() };
         let (gradient, geom, repeating) = match cycle {
             Some((cycle, runs)) => {

@@ -240,6 +240,8 @@ fn write(
         names: HashMap::new(),
         depth: 1,
         patterns: HashMap::new(),
+        in_mask: false,
+        mask_mixes: 0,
         gradients: HashMap::new(),
         pattern_nest: 0,
         pattern_reach: 0,
@@ -540,13 +542,20 @@ struct PatternNesting {
     at: u32,
     /// How many more its content nests, with the definition's own tile.
     levels: u32,
+    /// For content with gradients that show other colors in the art of an opacity mask
+    /// ([`Writer::shown_gradient`]): whether it was written there.
+    in_mask: Option<bool>,
 }
 
 impl PatternNesting {
-    /// Does the definition show what the content written `at` pattern tiles deep would? One with
+    /// Does the definition show what the content written `at` pattern tiles deep would, in the art of an
+    /// opacity mask when `in_mask`? One with
     /// patterns written as one color at [`vectorcraft_doc::pattern::MAX_TILE_DEPTH`] does so only as
     /// deep as it is, and another wherever all its patterns stay within that depth.
-    fn serves(self, at: u32) -> bool {
+    fn serves(self, at: u32, in_mask: bool) -> bool {
+        if self.in_mask.is_some_and(|written| written != in_mask) {
+            return false;
+        }
         let fits = |at: u32| at + self.levels <= vectorcraft_doc::pattern::MAX_TILE_DEPTH;
         if fits(self.at) { fits(at) } else { at == self.at }
     }
@@ -587,6 +596,11 @@ struct Writer<'a> {
     /// [`Self::around_stretch`] its clips outside strokes were written for: infinite when it has none
     /// ([`Self::fine_clips`]).
     patterns: HashMap<String, Vec<(String, PatternNesting, f64)>>,
+    /// Whether the art of an opacity mask is being written.
+    in_mask: bool,
+    /// How many gradients that show other colors in mask art were written, with the uses of
+    /// definitions that hold any ([`PatternNesting::in_mask`]).
+    mask_mixes: usize,
     /// Gradient def ids by content (everything but the id).
     gradients: HashMap<String, String>,
     /// Pattern tiles being written inside one another.
