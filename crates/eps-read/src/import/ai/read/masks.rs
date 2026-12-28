@@ -537,6 +537,23 @@ mod tests {
         assert_eq!(copy_weight(&group(vec![masked(1, &mask()), masked(2, &mask())]), 1), 9);
     }
 
+    /// The names copied with text in opacity-mask art contribute to its copy weight.
+    #[test]
+    fn names_in_the_text_of_an_opacity_mask_count_toward_its_copy_weight() {
+        let mask = |postscript: &str, name: &str| {
+            let style = vectorcraft_doc::CharStyle { font_postscript: Some(postscript.into()), ..Default::default() };
+            let text = TextObject::point(kurbo::Point::ZERO, "A", style);
+            let mut n = Node::new(NodeId(2), NodeKind::Text(Box::new(text)));
+            n.name = Some(name.into());
+            let mut masked = Node::path(NodeId(1), PathData::default(), Default::default());
+            masked.extras_mut().mask = Some(Box::new(OpacityMask::new(n, true)));
+            masked
+        };
+        let plain = copy_weight(&mask("Font", "Text"), 1);
+        assert!(copy_weight(&mask(&"FamilyFace".repeat(20), "Text"), 1) > plain);
+        assert!(copy_weight(&mask("Font", &"Text in a mask ".repeat(20)), 1) > plain);
+    }
+
     /// A gradient mesh counts with its points, in the art and in its opacity masks' art.
     #[test]
     fn a_gradient_mesh_counts_with_its_points() {
