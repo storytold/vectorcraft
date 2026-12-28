@@ -102,7 +102,7 @@ mod raster_limit;
 pub use raster_limit::with_max_raster_alloc;
 pub use raster_limit::{
     MAX_RASTER_ALLOC, allowance_for_len, drawn_allowance, drawn_whole_limit, follow_memory, max_raster_alloc, most_decoded, raster_allowance,
-    too_large_to_draw,
+    reads_in_parts, too_large_to_draw,
 };
 pub mod rastersettings;
 mod reach;

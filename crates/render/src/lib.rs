@@ -36,7 +36,7 @@ pub use fx::{
 };
 #[doc(hidden)]
 pub use paint::with_decode_room;
-pub use paint::{DecodeFailures, DrawMark, allowance_for as image_allowance, decode_failures, image_decodes, reduced_size};
+pub use paint::{DecodeFailures, DrawMark, allowance_for as image_allowance, decode_failures, drawn_in_tiles, image_decodes, reduced_size};
 mod pattern;
 pub mod placed_document;
 pub mod proof;
