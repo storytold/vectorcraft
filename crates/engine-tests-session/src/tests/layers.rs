@@ -658,7 +658,13 @@ fn layer_options_validate_and_template_locks_and_dims() {
     assert!(!n.is_template() && !n.locked);
     assert!(matches!(n.kind, NodeKind::Layer { dim_images: None, .. }));
     run(&mut s, "layer.setProps", json!({"id": layer.0, "preview": false, "dimImages": 30, "printable": false}));
-    assert!(matches!(node(&s, layer).kind, NodeKind::Layer { preview: false, dim_images: Some(30), printable: false, .. }));
+    assert!(matches!(node(&s, layer).kind, NodeKind::Layer { preview: false, dim_images: Some(30), dim_all_art: false, printable: false, .. }));
+    let raw_off = serde_json::to_value(&node(&s, layer).kind).unwrap();
+    assert!(raw_off.get("dim_all_art").is_none(), "dim_all_art omitted when false: {raw_off}");
+    run(&mut s, "layer.setProps", json!({"id": layer.0, "dimAllArt": true}));
+    assert!(matches!(node(&s, layer).kind, NodeKind::Layer { dim_all_art: true, .. }));
+    let raw_on = serde_json::to_value(&node(&s, layer).kind).unwrap();
+    assert_eq!(raw_on["dim_all_art"], json!(true));
     let summary = &crate::inspect::document(&s)["layers"][0];
     assert_eq!((summary["preview"].clone(), summary["dimImages"].clone()), (json!(false), json!(30)));
 }

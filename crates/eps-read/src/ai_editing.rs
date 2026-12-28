@@ -8,6 +8,10 @@ pub const COMPACT_UNLINKED_MASK: &str = "VectorCraftCompactUnlinkedMask";
 /// mask is the layer's.
 pub const LAYER_MASK_KEY: &str = "VectorCraftLayerMask";
 
+/// Private Boolean key in the dictionary right after a layer's name (`Ln`): on a template layer
+/// with Dim Images enabled, fade all of its art instead of only its images.
+pub const LAYER_DIM_ALL_ART_KEY: &str = "VectorCraftLayerDimAllArt";
+
 /// Private string key in the dictionary of a group that is a sublayer in the group of a masked layer's
 /// art: the settings that only layers have, as JSON (`[color, template, print, preview, dim images]`).
 pub const SUBLAYER_KEY: &str = "VectorCraftSublayer";
