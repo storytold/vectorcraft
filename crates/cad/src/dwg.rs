@@ -650,7 +650,7 @@ mod tests {
         assert!(is_dwg(&dwg));
         let e = from_dxf_within(dxf, crate::DxfVersion::R2018, within(dxf.len() - 1)).unwrap_err();
         assert!(e.contains("larger than"), "{e}");
-        let opened =|max_dxf_bytes| {
+        let opened = |max_dxf_bytes| {
             let mut limits = StreamLimits::default();
             limits.max_dxf_bytes = max_dxf_bytes;
             convert_within(Source::Borrowed(&dwg), limits)

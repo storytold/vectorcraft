@@ -556,7 +556,7 @@ impl Renderer {
                     crate::effects::stroke::note_lobe_fallback();
                 }
                 e.nesting.note();
-                fx::add_rasterize_band_fallbacks(e.rasterize_band_fallbacks);
+                e.warnings.replay();
                 (e.image.clone(), ox, oy, e.contours, e.band_pixels.clone())
             })
         });
@@ -569,7 +569,7 @@ impl Renderer {
             None => {
                 let before = self.stats.contours();
                 let sized = (self.stats.drafted, self.stats.view_sized);
-                let (band_fallbacks, work_fallbacks) = (fx::rasterize_band_fallbacks(), fx::band_work_fallbacks());
+                let (warnings, work_fallbacks) = (crate::paint::DrawMark::now(), fx::band_work_fallbacks());
                 let (((pm, lobe_fallback), nesting), band_pixels) = self.record_band_pixels(|r| {
                     crate::pattern::with_nesting(|| {
                         crate::effects::stroke::with_lobe_fallback(|| r.draw_type_pixels(&frame, n, t, g, geom_kept, (w, h), threshold))
@@ -595,7 +595,7 @@ impl Renderer {
                         nesting,
                         image: image.clone(),
                         contours,
-                        rasterize_band_fallbacks: fx::rasterize_band_fallbacks().wrapping_sub(band_fallbacks),
+                        warnings: warnings.warnings(),
                         band_pixels,
                     };
                     self.type_edges.insert(key, e, bytes, self.stamp);
@@ -639,11 +639,8 @@ impl Renderer {
         let draw = |r: &mut Self, frame: &Frame, n: &Node, t: &TextObject| {
             let mut off = single_threaded_context(w, h);
             off.set_aliasing_threshold(threshold);
-            r.on_own_pixels(|r| r.inside_layer(|r| r.draw_text_geom(&mut off, frame, n, t, g, kept)));
-            off.flush();
-            let mut pm = Pixmap::new(w, h);
-            off.render_with(&mut pm, &mut r.resources, r.raster);
-            pm
+            let settings = r.raster;
+            r.on_own_pixels(|r| r.render_apart(&mut off, settings, |r, off| r.draw_text_geom(off, frame, n, t, g, kept)))
         };
         let mut sharp = TextObject { anti_alias: TypeAntiAlias::Sharp, ..t.clone() };
         // The edge method runs only for knockout paint. Coverage uses black as a proxy for it.

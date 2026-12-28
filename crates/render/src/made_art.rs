@@ -3,16 +3,19 @@
 //!
 //! A context holds what is drawn into it until it is rendered. Between two objects outside every
 //! open layer, [`Renderer::render_queued`] renders what it holds once that passes [`QUEUE_LIMIT`].
-//! The caches let go of the parts of art made for one drawing once those are drawn
+//! A layer that is open around more art than that is drawn again into a context of its own
+//! ([`Renderer::layer_content`]). The caches let go of the parts of art made for one drawing once those are drawn
 //! ([`Renderer::forget_made`]), and [`RenderOptions::made_art`] limits the work.
 
 use std::sync::Arc;
 
-use craft_geom::{Affine, BezPath, PathEl, Point};
+use craft_geom::{Affine, BezPath, PathEl, Point, Rect};
 use vectorcraft_doc::Node;
-use vello_cpu::RenderContext;
+use vello_cpu::peniko::{self, BlendMode, Compose, Mix};
+use vello_cpu::{Pixmap, RasterizerSettings, RenderContext, RenderMode};
 
-use crate::group::Region;
+use crate::effects::render_allowance;
+use crate::group::{ClipPath, Content, Region, draw_pixmap};
 use crate::{Frame, Renderer, fx};
 
 /// How much a picture of a document (the preview in a file, a thumbnail) draws of the art that live
@@ -21,6 +24,29 @@ pub const PICTURE_ART: u64 = 1 << 24;
 
 /// The most [`tiles_crossed`] that a context holds before it is rendered.
 pub(crate) const QUEUE_LIMIT: u64 = 1 << 21;
+
+/// How many times [`QUEUE_LIMIT`] a context holds that composites in floating point.
+const PRECISE_QUEUES: u64 = 4;
+
+/// The most pixels that layers drawn again in each other keep alive ([`Renderer::layer_content`]):
+/// 512 MB. The outermost one can take more.
+pub(crate) const APART_PIXELS: u64 = 1 << 27;
+
+/// How the art in the current context can be rendered in parts.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Held {
+    /// The part of [`Renderer::nested`] that is not a layer open in the context.
+    outside: u32,
+    /// The settings the context is rendered with, `None` for the frame's.
+    settings: Option<RasterizerSettings>,
+    /// The count of [`Renderer::queued`] past which the open layer is drawn again
+    /// ([`Renderer::layer_content`]), `None` when no open layer can be.
+    layer_limit: Option<u64>,
+    /// Whether that layer passed it.
+    layer_full: bool,
+    /// Whether the context holds the picture of a layer drawn again.
+    pictures: bool,
+}
 
 /// What each object of made art counts as besides its paths, in path elements.
 const OBJECT_COST: u64 = 16;
@@ -75,7 +101,7 @@ impl Renderer {
     /// Start counting for an empty context that the frame's art is drawn into. The passes of a frame
     /// drawn in ink planes each count all of the art, so that they leave out the same objects.
     pub(crate) fn count_made_art_again(&mut self) {
-        (self.queued, self.made_drawn) = (0, 0);
+        (self.queued, self.made_drawn, self.held, self.apart_pixels) = (0, 0, Held::default(), 0);
     }
 
     /// Run `draw`, which draws again the art drawn since [`Self::made_drawn`] was `start`: another
@@ -104,17 +130,147 @@ impl Renderer {
         }
     }
 
-    /// Render what `ctx` holds when that is more than [`QUEUE_LIMIT`]: before an object, outside
-    /// every open layer. The pixels are the same. A frame that composites in floating point holds
-    /// all of its art, as its picture between two objects would be rounded.
+    /// The settings that the current context is rendered with.
+    pub(crate) fn context_raster(&self) -> RasterizerSettings {
+        self.held.settings.unwrap_or(self.raster)
+    }
+
+    /// The most that the current context holds. With floating-point compositing the picture between
+    /// two objects is rounded to 8 bits, so such a context holds more.
+    fn most_held(&self) -> u64 {
+        match self.context_raster().render_mode {
+            RenderMode::OptimizeSpeed => self.queue_limit,
+            RenderMode::OptimizeQuality => self.queue_limit.saturating_mul(PRECISE_QUEUES),
+        }
+    }
+
+    /// Render what `ctx` holds when that is more than [`Self::most_held`]: before an object, outside
+    /// every open layer. The pixels are the same with 8-bit compositing. With floating-point
+    /// compositing they can differ by the rounding of the picture, so only a context with art that live
+    /// objects and effects make is rendered in parts.
     pub(crate) fn render_queued(&mut self, ctx: &mut RenderContext) {
-        if self.queued <= self.queue_limit || self.nested > 0 || self.raster.render_mode != vello_cpu::RenderMode::OptimizeSpeed {
+        if self.queued <= self.most_held() || self.nested > self.held.outside {
+            return;
+        }
+        let exact = self.context_raster().render_mode == RenderMode::OptimizeSpeed;
+        if !exact && !self.in_made_art && !self.held.pictures {
             return;
         }
         #[cfg(test)]
         QUEUES_RENDERED.set(QUEUES_RENDERED.get() + 1);
         let (w, h) = (ctx.width(), ctx.height());
         self.flatten(ctx, Region { x: 0, y: 0, w, h });
+        self.held.pictures = false;
+    }
+
+    /// Whether the open layer that [`Self::layer_content`] draws holds as much art as it may. The rest
+    /// of its art is then left out, as the layer is drawn again.
+    pub(crate) fn layer_is_full(&mut self) -> bool {
+        let full = self.in_made_art && self.nested > self.held.outside && self.held.layer_limit.is_some_and(|limit| self.queued > limit);
+        self.held.layer_full |= full;
+        self.held.layer_full
+    }
+
+    /// Draw with `draw` the content of the layer just opened in `ctx`, which [`Self::nested`] counts.
+    /// The context can't be rendered while the layer is open. When live objects and effects make more
+    /// than the context may hold, what the layer holds is erased, and the content is drawn again into
+    /// a context of its own that is rendered in parts. The layer then gets that picture. The layer
+    /// holds its art when image work is limited or a filter reads outside the context
+    /// ([`Self::in_filter_layer`]).
+    pub(crate) fn layer_content(&mut self, ctx: &mut RenderContext, f: &Frame, draw: &mut Content) {
+        if self.held.layer_limit.is_some() || render_allowance::is_active() {
+            // An enclosing layer can redraw this one. With an allowance, a discarded draw could
+            // cache an image and change what the next draw charges.
+            return draw(self, ctx, f);
+        }
+        // The pixels of a context of its own and of the picture it is rendered over.
+        let pixels = 2 * u64::from(ctx.width()) * u64::from(ctx.height());
+        if self.apart_pixels > 0 && self.apart_pixels.saturating_add(pixels) > self.apart_limit {
+            // Too many layers around this one are drawn again: this one holds all of its art.
+            return draw(self, ctx, f);
+        }
+        let (made, left_out, work) = (self.made_drawn, made_art_left_out(), self.draw_work());
+        let (contours, warnings) = (self.stats.contours(), crate::paint::DrawMark::now());
+        self.held.layer_limit = Some(self.queued.saturating_add(self.most_held()));
+        draw(self, ctx, f);
+        self.held.layer_limit = None;
+        if !std::mem::take(&mut self.held.layer_full) {
+            return;
+        }
+        #[cfg(test)]
+        LAYERS_REDRAWN.set(LAYERS_REDRAWN.get() + 1);
+        restore_made_art_left_out(left_out);
+        self.set_draw_work(&work);
+        self.stats.restore_contours(contours);
+        warnings.restore();
+        // The clip paths cut each object of the content, so they must not cut its picture again.
+        for _ in &self.clip_paths {
+            ctx.pop_clip_path();
+        }
+        let (w, h) = (ctx.width(), ctx.height());
+        ctx.set_transform(Affine::IDENTITY);
+        ctx.push_layer(None, Some(BlendMode::new(Mix::Normal, Compose::DestOut)), None, None, None);
+        ctx.set_paint(peniko::Color::BLACK);
+        ctx.fill_rect(&Rect::new(0.0, 0.0, f64::from(w), f64::from(h)));
+        ctx.pop_layer();
+        // Each multithreaded context has threads of its own, so only the outermost layer drawn again
+        // gets one.
+        let threaded = f.mt && self.held.settings.is_none();
+        let mut own = if threaded { f.threaded_context(w, h, self.threads) } else { f.offscreen_context(w, h) };
+        let (settings, clips) = (self.context_raster(), self.clip_paths.clone());
+        self.apart_pixels = self.apart_pixels.saturating_add(pixels);
+        let picture = self.drawing_again(made, |r| r.render_own(&mut own, settings, clips, |r, own| draw(r, own, f)));
+        drop(own);
+        self.apart_pixels = self.apart_pixels.saturating_sub(pixels);
+        draw_pixmap(ctx, Arc::new(picture), (0.0, 0.0));
+        self.push_clip_paths(ctx);
+        self.held.pictures = true;
+        self.queued = self.queued.saturating_add(u64::from(w) * u64::from(h) / (TILE * TILE) as u64);
+    }
+
+    /// Count the open filter layer while running `draw`. The filter also reads art outside the
+    /// context, so the layer keeps its art unless an enclosing layer is drawn again.
+    pub(crate) fn in_filter_layer<T>(&mut self, draw: impl FnOnce(&mut Self) -> T) -> T {
+        let outer = self.held.layer_limit;
+        self.held.layer_limit = outer.or(Some(u64::MAX));
+        self.nested += 1;
+        let out = draw(self);
+        self.nested -= 1;
+        self.held.layer_limit = outer;
+        out
+    }
+
+    /// What `draw` draws into the empty context `ctx`, which is rendered with `settings`, in parts when
+    /// it holds much. Groups in it can't copy their backdrop, as in [`Self::inside_layer`].
+    pub(crate) fn render_apart(
+        &mut self,
+        ctx: &mut RenderContext,
+        settings: RasterizerSettings,
+        draw: impl FnOnce(&mut Self, &mut RenderContext),
+    ) -> Pixmap {
+        self.render_own(ctx, settings, vec![], draw)
+    }
+
+    /// [`Self::render_apart`] with `clips` cutting each object drawn.
+    fn render_own(
+        &mut self,
+        ctx: &mut RenderContext,
+        settings: RasterizerSettings,
+        clips: Vec<ClipPath>,
+        draw: impl FnOnce(&mut Self, &mut RenderContext),
+    ) -> Pixmap {
+        let held = Held { outside: self.nested + 1, settings: Some(settings), ..Held::default() };
+        let outer = (
+            std::mem::replace(&mut self.held, held),
+            std::mem::replace(&mut self.clip_paths, clips),
+            self.picture.take(),
+            std::mem::take(&mut self.queued),
+        );
+        self.push_clip_paths(ctx);
+        self.inside_layer(|r| draw(r, ctx));
+        let picture = self.finish(ctx, settings);
+        (self.held, self.clip_paths, self.picture, self.queued) = outer;
+        picture
     }
 
     /// Whether the frame leaves `a` out, as it has drawn [`crate::RenderOptions::made_art`] of the
@@ -171,6 +327,8 @@ impl Renderer {
 thread_local! {
     /// How many times [`Renderer::render_queued`] has rendered what a context held on this thread.
     static QUEUES_RENDERED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many layers [`Renderer::layer_content`] has drawn again on this thread.
+    static LAYERS_REDRAWN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -209,6 +367,10 @@ mod tests {
             d.insert(Some(layer), usize::MAX, n).unwrap();
         }
         d
+    }
+
+    fn translucent_blend(d: &mut Document) -> Vec<Node> {
+        vec![square(d, (15.0, 15.0), 60.0, Color::rgb8(40, 200, 90)), Node { opacity: 0.5, ..blend(d, 20.3, 8, 4) }]
     }
 
     fn draw(r: &mut Renderer, d: &Document, made_art: Option<u64>) -> Rendered {
@@ -254,6 +416,335 @@ mod tests {
             assert!(QUEUES_RENDERED.get() > before + 1, "{what}: the context was rendered between objects");
             assert!(got.pixels == expected.pixels, "{what}");
         }
+    }
+
+    /// `d` drawn at once and drawn with little room, and how many contexts were rendered between
+    /// objects and layers drawn again for the second.
+    fn whole_and_in_parts(d: &Document, view: Affine, opts: &RenderOptions) -> ([(Rendered, u64); 2], (usize, usize)) {
+        with_workers(d, view, opts, crate::default_threads())
+    }
+
+    fn with_workers(d: &Document, view: Affine, opts: &RenderOptions, threads: u16) -> ([(Rendered, u64); 2], (usize, usize)) {
+        let render = |queue_limit| {
+            let mut r = Renderer::new();
+            r.queue_limit = queue_limit;
+            r.threads = threads;
+            let image = r.render(d, 100, 100, view, opts);
+            (image, r.made_drawn)
+        };
+        let whole = render(QUEUE_LIMIT);
+        let before = (QUEUES_RENDERED.get(), LAYERS_REDRAWN.get());
+        let parts = render(40);
+        ([whole, parts], (QUEUES_RENDERED.get() - before.0, LAYERS_REDRAWN.get() - before.1))
+    }
+
+    /// Live art in an open layer is drawn again into a context of its own that is rendered in parts,
+    /// with the same pixels, and counts once.
+    #[test]
+    fn a_layer_open_around_much_live_art_draws_the_same_pixels() {
+        let faint = |d: &mut Document, top| Node { opacity: 0.5, ..blend(d, top, 8, 4) };
+        let below = |d: &mut Document| square(d, (15.0, 15.0), 60.0, Color::rgb8(40, 200, 90));
+        let documents = [
+            ("translucent blend", page(translucent_blend)),
+            (
+                "layer in a layer",
+                page(|d| {
+                    let members = vec![Arc::new(faint(d, 20.3)), Arc::new(below(d)), Arc::new(faint(d, 45.0))];
+                    vec![below(d), Node { opacity: 0.7, ..Node::group(d.alloc_id(), members) }]
+                }),
+            ),
+            (
+                // The blending member makes the clip a clip path that cuts each object.
+                "clip path",
+                page(|d| {
+                    let ellipse = shapes::ellipse(Rect::new(5.0, 10.0, 80.0, 50.0));
+                    let path = Node::path(d.alloc_id(), ellipse, Appearance::basic(Paint::None, Paint::None, 0.0));
+                    let multiplied = Node { blend: BlendMode::Multiply, ..below(d) };
+                    let children = vec![Arc::new(path), Arc::new(multiplied), Arc::new(faint(d, 20.3))];
+                    vec![below(d), Node::new(d.alloc_id(), NodeKind::Group { children, clip: true })]
+                }),
+            ),
+            (
+                "knockout group",
+                page(|d| {
+                    let members = vec![Arc::new(below(d)), Arc::new(faint(d, 20.3))];
+                    vec![Node { knockout: Knockout::On, ..Node::group(d.alloc_id(), members) }]
+                }),
+            ),
+            (
+                "knockout blend",
+                page(|d| {
+                    let keys = [2.0, 70.0].map(|x| Arc::new(Node { opacity: 0.5, ..square(d, (x, 20.3), 20.0, Color::rgb8(220, 30, 30)) }));
+                    let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(8), ..Default::default() });
+                    let steps = Node::new(d.alloc_id(), NodeKind::Blend { children: keys.to_vec(), spec });
+                    vec![below(d), Node { knockout: Knockout::On, ..steps }]
+                }),
+            ),
+        ];
+        for (what, d) in &documents {
+            for made_art in [None, Some(200)] {
+                let threads = [crate::default_threads()];
+                let workers: &[u16] = if *what == "layer in a layer" { &[0, 2] } else { &threads };
+                for &threads in workers {
+                    let ([whole, parts], (rendered, redrawn)) =
+                        with_workers(d, Affine::IDENTITY, &RenderOptions { made_art, ..Default::default() }, threads);
+                    assert!(rendered > 0 && redrawn > 0, "{what}: {rendered} rendered, {redrawn} drawn again");
+                    assert!(parts.0.pixels == whole.0.pixels, "{what}, limit {made_art:?}, workers {threads}");
+                    assert_eq!(parts.1, whole.1, "{what}, limit {made_art:?}, workers {threads}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_redrawn_layer_reports_the_same_export_warnings() {
+        use vectorcraft_doc::{FillLayer, ImageBlob, ImageObject};
+
+        let d = page(|d| {
+            let mut raster = square(d, (8.0, 8.0), 20.0, Color::BLACK);
+            raster.appearance.effects.push(Effect {
+                id: "rasterize".into(),
+                params: serde_json::json!({"background": "transparent", "useDocumentResolution": false, "resolution": 2400}),
+                visible: true,
+            });
+            d.images.insert("broken".into(), ImageBlob::new("image/png", b"broken layer test image".to_vec()));
+            let image = Node::new(
+                d.alloc_id(),
+                NodeKind::Image(Box::new(ImageObject {
+                    key: "broken".into(),
+                    width: 10,
+                    height: 10,
+                    xf: Affine::translate((30.0, 10.0)),
+                    link: None,
+                    placement: Default::default(),
+                    pixels: None,
+                })),
+            );
+            // The overlapping fills exceed Halftone's cut budget for the white stroke.
+            let mut under = square(d, (24.0, 8.0), 12.0, Color::BLACK);
+            under.appearance.stroke_mut().unwrap().paint = Paint::solid(Color::WHITE);
+            let mut over = square(d, (28.0, 8.0), 16.0, Color::BLACK);
+            over.appearance.items = vec![AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::rgb8(90, 90, 90)))); 4097];
+            // The cache keeps both warnings from sampling the art for the dots.
+            let mut halftone = Node::group(d.alloc_id(), vec![Arc::new(under), Arc::new(over), Arc::new(image)]);
+            halftone.appearance.effects.push(Effect {
+                id: crate::effects::addons::halftone::HALFTONE.into(),
+                params: serde_json::json!({"frequency": 18}),
+                visible: true,
+            });
+            let children = vec![Arc::new(halftone), Arc::new(raster), Arc::new(blend(d, 30.0, 8, 4))];
+            vec![Node { opacity: 0.5, ..Node::group(d.alloc_id(), children) }]
+        });
+        let opts = RenderOptions { rasterize_bands: true, ..Default::default() };
+        let warnings = || [crate::decode_failures(), crate::rasterize_band_fallbacks(), crate::addons::halftone::uncut_strokes()];
+        let render = |queue_limit| {
+            let mut r = Renderer::new();
+            r.threads = 0;
+            r.queue_limit = queue_limit;
+            let before = warnings();
+            let redrawn = LAYERS_REDRAWN.get();
+            let budget = fx::RASTERIZE_BUDGET.replace(100.0);
+            let _ = r.render(&d, 100, 100, Affine::IDENTITY, &opts);
+            fx::RASTERIZE_BUDGET.set(budget);
+            let after = warnings();
+            let counted: [u64; 3] = std::array::from_fn(|i| after[i] - before[i]);
+            (counted, LAYERS_REDRAWN.get() - redrawn)
+        };
+        let (parts, redrawn) = render(40);
+        let (whole, untouched) = render(QUEUE_LIMIT);
+        assert_eq!(untouched, 0);
+        assert!(redrawn > 0);
+        assert!(whole.iter().min() > Some(&0), "{whole:?}");
+        assert_eq!(parts, whole);
+    }
+
+    #[test]
+    fn a_translucent_pattern_brush_in_a_blend_draws_the_same_pixels() {
+        use vectorcraft_brush::{Brush, BrushKind, Colorization, PatternBrush};
+
+        let d = page(|d| {
+            let side = Node::path(
+                d.alloc_id(),
+                shapes::rectangle(Rect::new(0.0, -2.0, 2.0, 2.0)),
+                Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+            );
+            let brush = Brush {
+                name: "Tiles".into(),
+                kind: BrushKind::Pattern(PatternBrush { side, colorization: Colorization::None, ..Default::default() }),
+            };
+            vectorcraft_brush::store(d, std::slice::from_ref(&brush));
+            let children = [20.0, 80.0].map(|y| {
+                let mut appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+                let stroke = appearance.stroke_mut().unwrap();
+                stroke.brush = Some(brush.name.clone());
+                stroke.opacity = 0.5;
+                let line = shapes::line((10.0, y).into(), (90.0, y).into());
+                assert!(vectorcraft_brush::stroke_pieces(d, &brush, &line.to_bezpath(), stroke).len() > 20);
+                Arc::new(Node::path(d.alloc_id(), line, appearance))
+            });
+            let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(4), ..Default::default() });
+            vec![Node::new(d.alloc_id(), NodeKind::Blend { children: children.to_vec(), spec })]
+        });
+        let ([whole, parts], (rendered, redrawn)) = whole_and_in_parts(&d, Affine::IDENTITY, &RenderOptions::default());
+        assert!(rendered > 0 && redrawn > 0);
+        assert!(whole.0.pixels.as_chunks::<4>().0.iter().any(|p| (1..255).contains(&p[3])));
+        assert!(parts.0.pixels == whole.0.pixels);
+    }
+
+    /// An image-work allowance keeps live art in its original layer.
+    #[test]
+    fn a_layer_with_an_image_work_allowance_is_drawn_once() {
+        use vectorcraft_effects::render_allowance::{Allowance, with_allowance};
+
+        let d = page(translucent_blend);
+        let whole = draw(&mut Renderer::new(), &d, None);
+        let mut parts = Renderer::new();
+        parts.queue_limit = 40;
+        let before = LAYERS_REDRAWN.get();
+        let allowance = Allowance { images: u32::MAX, pixels: u64::MAX, refused: false };
+        let (image, _) = with_allowance(allowance, || draw(&mut parts, &d, None));
+        assert_eq!(LAYERS_REDRAWN.get(), before);
+        assert!(image.pixels == whole.pixels);
+    }
+
+    /// Past the pixels that layers drawn again may keep alive, a layer holds its art.
+    #[test]
+    fn a_layer_past_the_pixels_kept_alive_holds_its_art() {
+        let d = page(|d| {
+            let inner = Node { opacity: 0.5, ..blend(d, 20.3, 8, 4) };
+            vec![Node { opacity: 0.7, ..Node::group(d.alloc_id(), vec![Arc::new(inner)]) }]
+        });
+        let expected = draw(&mut Renderer::new(), &d, None);
+        for (limit, layers) in [(APART_PIXELS, 2), (1, 1)] {
+            let mut r = Renderer::new();
+            (r.queue_limit, r.apart_limit) = (40, limit);
+            let before = LAYERS_REDRAWN.get();
+            let image = draw(&mut r, &d, None);
+            assert_eq!(LAYERS_REDRAWN.get() - before, layers, "limit {limit}");
+            assert_eq!(r.apart_pixels, 0);
+            assert!(image.pixels == expected.pixels, "limit {limit}");
+        }
+    }
+
+    /// The document's own art stays in its layer, however much it is.
+    #[test]
+    fn a_layer_of_plain_art_is_drawn_once() {
+        let d = page(|d| {
+            let members = (0..20).map(|i| Arc::new(square(d, (f64::from(i) * 4.0, 20.0), 15.0, Color::rgb8(200, 0, 0)))).collect();
+            vec![Node { opacity: 0.5, ..Node::group(d.alloc_id(), members) }]
+        });
+        let ([whole, parts], (_, redrawn)) = whole_and_in_parts(&d, Affine::IDENTITY, &RenderOptions::default());
+        assert_eq!(redrawn, 0);
+        assert!(parts.0.pixels == whole.0.pixels);
+    }
+
+    /// What an effect draws into an image of its own is rendered in parts.
+    #[test]
+    fn effect_images_of_much_live_art_draw_the_same_pixels() {
+        for (id, params) in [
+            ("blur.gaussian", serde_json::json!({"radius": 2})),
+            ("stylize.dropShadow", serde_json::json!({"x": 4, "y": 4, "blur": 2})),
+            ("stylize.innerGlow", serde_json::json!({"blur": 4})),
+        ] {
+            let d = page(|d| {
+                let children = vec![Arc::new(blend(d, 20.3, 8, 4))];
+                let mut group = Node::group(d.alloc_id(), children);
+                group.appearance.effects.push(Effect { id: id.into(), params: params.clone(), visible: true });
+                vec![group]
+            });
+            let ([whole, parts], (rendered, _)) = whole_and_in_parts(&d, Affine::IDENTITY, &RenderOptions::default());
+            assert!(rendered > 0, "{id}");
+            assert!(parts.0.pixels == whole.0.pixels, "{id}");
+        }
+    }
+
+    /// A frame that composites in floating point renders live art in parts, and each part rounds its
+    /// pixels to 8 bits. The document's own art is still composited at once.
+    #[test]
+    fn a_precise_frame_renders_live_art_in_parts() {
+        let opts = RenderOptions { precise: true, ..Default::default() };
+        let near = |a: &Rendered, b: &Rendered| a.pixels.iter().zip(&b.pixels).map(|(a, b)| a.abs_diff(*b)).max();
+        for opacity in [1.0, 0.5] {
+            let d = page(|d| vec![square(d, (15.0, 15.0), 60.0, Color::rgb8(40, 200, 90)), Node { opacity, ..blend(d, 20.3, 12, 6) }]);
+            let ([whole, parts], (rendered, _)) = whole_and_in_parts(&d, Affine::IDENTITY, &opts);
+            assert!(rendered > 0, "opacity {opacity}");
+            let off = near(&whole.0, &parts.0);
+            assert!(off.is_some_and(|off| off <= 2), "opacity {opacity}: {off:?}");
+        }
+        let plain = page(|d| (0..40).map(|i| square(d, (f64::from(i) * 2.0, 20.3), 15.0, Color::rgb8(200, 0, 0))).collect());
+        let ([whole, parts], (rendered, _)) = whole_and_in_parts(&plain, Affine::IDENTITY, &opts);
+        assert_eq!(rendered, 0);
+        assert!(parts.0.pixels == whole.0.pixels);
+    }
+
+    /// A layer picture over the precise frame's queue limit is rendered before the next object.
+    #[test]
+    fn a_precise_frame_renders_a_layer_picture_before_plain_art() {
+        let opts = RenderOptions { precise: true, ..Default::default() };
+        let blend_only = page(translucent_blend);
+        let (_, (without_squares, _)) = whole_and_in_parts(&blend_only, Affine::IDENTITY, &opts);
+        let d = page(|d| {
+            let mut art = translucent_blend(d);
+            art.extend((0..3).map(|i| square(d, (10.0 + f64::from(i) * 22.0, 82.0), 12.0, Color::rgb8(200, 0, 0))));
+            art
+        });
+        // The 100 by 100 layer picture counts as 625, above the precise limit of 4 * 40.
+        let ([whole, parts], (rendered, redrawn)) = whole_and_in_parts(&d, Affine::IDENTITY, &opts);
+        assert!(redrawn > 0);
+        assert!(rendered > without_squares);
+        let off = whole.0.pixels.iter().zip(&parts.0.pixels).map(|(a, b)| a.abs_diff(*b)).max();
+        assert!(off.is_some_and(|off| off <= 2), "{off:?}");
+    }
+
+    /// The layer of a shadow filter also reads the art outside the frame, so what it holds is not
+    /// replaced by a picture of the frame's size.
+    #[test]
+    fn a_filter_layer_keeps_its_art() {
+        let mut r = Renderer::new();
+        assert!(r.held.layer_limit.is_none());
+        r.in_made_art = true;
+        r.nested = 1;
+        r.queued = QUEUE_LIMIT * 100;
+        r.in_filter_layer(|r| {
+            assert_eq!(r.nested, 2);
+            assert_eq!(r.held.layer_limit, Some(u64::MAX));
+            assert!(!r.layer_is_full());
+        });
+        assert_eq!(r.nested, 1);
+        assert!(r.held.layer_limit.is_none());
+        // An open layer around the filter is still drawn again.
+        r.held.layer_limit = Some(QUEUE_LIMIT);
+        assert!(r.in_filter_layer(|r| r.layer_is_full()));
+    }
+
+    #[test]
+    fn a_live_blend_shadow_filter_draws_the_same_pixels_at_the_frame_edge() {
+        let d = page(|d| {
+            let mut live = blend(d, 20.0, 8, 4);
+            live.appearance.effects.push(Effect {
+                id: "stylize.dropShadow".into(),
+                params: serde_json::json!({"mode": "normal", "opacity": 100, "x": 0, "y": 30, "blur": 8}),
+                visible: true,
+            });
+            vec![live]
+        });
+        let render = |queue_limit| {
+            let mut r = Renderer::new();
+            r.threads = 0;
+            r.queue_limit = queue_limit;
+            let opts = RenderOptions { shadows_only: true, ..Default::default() };
+            let budget = fx::SHADOW_PIXEL_BUDGET.replace(64.0);
+            let image = r.render(&d, 100, 100, Affine::translate((-12.0, 0.0)), &opts);
+            fx::SHADOW_PIXEL_BUDGET.set(budget);
+            assert!(r.shadows.is_empty());
+            image
+        };
+        let whole = render(QUEUE_LIMIT);
+        let before = (QUEUES_RENDERED.get(), LAYERS_REDRAWN.get());
+        let parts = render(40);
+        assert_eq!((QUEUES_RENDERED.get(), LAYERS_REDRAWN.get()), before);
+        assert!(whole.pixel(0, 55)[3] > 0 && whole.pixel(65, 55)[3] > 0);
+        assert!(parts.pixels == whole.pixels);
     }
 
     /// The limit leaves out only the art that live objects and effects make, and what comes after it

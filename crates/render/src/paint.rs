@@ -972,6 +972,19 @@ impl DecodeFailures {
             }
         }
     }
+
+    fn combine(mut self, other: Self) -> Self {
+        self.count += other.count;
+        self.no_room.extend(other.no_room);
+        self.no_room.sort_unstable();
+        self.no_room.dedup();
+        self.missing.extend(other.missing);
+        self.missing.sort_unstable();
+        self.missing.dedup();
+        self.inks |= other.inks;
+        self.unread |= other.unread;
+        self
+    }
 }
 
 /// The failures counted on this thread when a draw that may be discarded starts.
@@ -1021,9 +1034,56 @@ pub struct DrawMark {
     strokes: u64,
 }
 
+/// The export warnings that a cached draw reports whenever its result is used.
+#[derive(Clone, Default)]
+pub(crate) struct DrawWarnings {
+    decoded: DecodeFailures,
+    bands: u64,
+    strokes: u64,
+}
+
+impl DrawWarnings {
+    pub(crate) fn in_raster(mut self, room: crate::images::RasterRoom) -> Self {
+        self.decoded = self.decoded.in_raster(room);
+        self
+    }
+
+    pub(crate) fn has_more_room(&self) -> bool {
+        self.decoded.has_more_room()
+    }
+
+    pub(crate) fn replay(&self) {
+        self.decoded.count_again();
+        crate::fx::add_rasterize_band_fallbacks(self.bands);
+        crate::addons::halftone::add_uncut_strokes(self.strokes);
+    }
+
+    pub(crate) fn combine(self, other: Self) -> Self {
+        Self {
+            decoded: self.decoded.combine(other.decoded),
+            bands: self.bands.wrapping_add(other.bands),
+            strokes: self.strokes.wrapping_add(other.strokes),
+        }
+    }
+}
+
 impl DrawMark {
     pub fn now() -> Self {
         Self { decoded: DecodeMark::now(), bands: crate::rasterize_band_fallbacks(), strokes: crate::addons::halftone::uncut_strokes() }
+    }
+
+    pub(crate) fn warnings(&self) -> DrawWarnings {
+        DrawWarnings {
+            decoded: DecodeFailures::since(self.decoded.count),
+            bands: crate::rasterize_band_fallbacks().wrapping_sub(self.bands),
+            strokes: crate::addons::halftone::uncut_strokes().wrapping_sub(self.strokes),
+        }
+    }
+
+    pub(crate) fn take(self) -> DrawWarnings {
+        let warnings = self.warnings();
+        self.restore();
+        warnings
     }
 
     /// Take back what was counted since, for art that is discarded.

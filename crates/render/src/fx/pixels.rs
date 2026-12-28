@@ -505,7 +505,7 @@ impl Renderer {
                 && e.node.is(content.node)
                 && Some(&e.inputs) == inputs.as_ref()
                 && (interacting || !e.moved)
-                && !e.failed.has_more_room()
+                && !e.warnings.has_more_room()
         };
         // During a drag, what the frame shows of the content, against the content's anchor.
         let crop = keep_k.map(|d| (d, shown(full, screen, f.view * content.reach.origin(), d)));
@@ -525,12 +525,11 @@ impl Renderer {
             self.stats.add_contours(e.contours);
             let (image, at, k, charge) = (e.image.clone(), e.top_left(f.view, f.output), e.k, e.charge.clone());
             content.set_seen_letters_grid(e.drawn);
-            e.failed.count_again();
+            e.warnings.replay();
             if e.lobe_fallback {
                 note_lobe_fallback();
             }
             e.nesting.note();
-            add_rasterize_band_fallbacks(e.rasterize_band_fallbacks);
             if e.image_left_out {
                 self.image_left_out = self.image_left_out.map(|_| true);
             }
@@ -564,9 +563,8 @@ impl Renderer {
         let to_doc = view.inverse();
         let px = f.px / k;
         let frame = Frame { mt: false, exact_pans: true, view, visible: to_doc.transform_rect_bbox(Rect::new(0.0, 0.0, w, h)), px, ..*f };
-        let (before, decoded, contours) = (self.stats.moved, crate::paint::decode_failures(), self.stats.contours());
+        let (before, warnings, contours) = (self.stats.moved, crate::paint::DrawMark::now(), self.stats.contours());
         let raster_room = crate::images::RasterRoom::start();
-        let band_fallbacks = rasterize_band_fallbacks();
         let work = self.start_raster_work(content);
         let outer_image_left_out = self.image_left_out.replace(false);
         let pattern_images_left_out = crate::pattern::images_left_out();
@@ -599,8 +597,7 @@ impl Renderer {
         };
         self.tile_side = tile;
         let charge = self.end_raster_work(content, work);
-        let failed = crate::paint::DecodeFailures::since(decoded).in_raster(raster_room);
-        let band_fallbacks = rasterize_band_fallbacks().wrapping_sub(band_fallbacks);
+        let warnings = warnings.warnings().in_raster(raster_room);
         let contours = self.stats.contours_since(contours);
         let image_left_out = self.image_left_out.unwrap_or(false) || crate::pattern::images_left_out() > pattern_images_left_out;
         self.image_left_out = outer_image_left_out.map(|outer| outer || image_left_out);
@@ -651,12 +648,11 @@ impl Renderer {
             *kept.image(KeptMode::of(f.opts)).borrow_mut() = Some(KeptImage::Raster(
                 image.clone(),
                 (place, content.seen_letters_grid()),
-                failed.clone(),
+                warnings.clone(),
                 image_left_out,
                 nesting,
                 lobe_fallback,
                 contours,
-                band_fallbacks,
                 work_fallback,
             ));
         }
@@ -695,10 +691,9 @@ impl Renderer {
                 made,
                 inputs,
                 moved,
-                failed,
+                warnings,
                 lobe_fallback,
                 nesting,
-                rasterize_band_fallbacks: band_fallbacks,
                 band_request,
                 charge,
                 image_left_out,
@@ -722,7 +717,7 @@ impl Renderer {
 
     /// Draw the raster kept by an earlier draw of the same part of a split stack.
     fn draw_split_raster(&mut self, ctx: &mut RenderContext, f: &Frame, content: &Content) -> bool {
-        let Some(KeptImage::Raster(image, place, failed, image_left_out, nesting, lobe_fallback, contours, band_fallbacks, work_fallback)) =
+        let Some(KeptImage::Raster(image, place, warnings, image_left_out, nesting, lobe_fallback, contours, work_fallback)) =
             content.kept.and_then(|k| k.image(KeptMode::of(f.opts)).borrow().clone())
         else {
             return false;
@@ -734,11 +729,10 @@ impl Renderer {
         note_band_work_fallback(work_fallback);
         nesting.note();
         self.stats.add_contours(contours);
-        failed.count_again();
+        warnings.replay();
         if lobe_fallback {
             note_lobe_fallback();
         }
-        add_rasterize_band_fallbacks(band_fallbacks);
         if image_left_out {
             self.image_left_out = self.image_left_out.map(|_| true);
         }
@@ -767,10 +761,7 @@ impl Renderer {
                 cmy
             }
             None => {
-                self.inside_layer(|r| paint(r, &mut off, &source));
-                off.flush();
-                let mut pm = Pixmap::new(ctx.width(), ctx.height());
-                off.render(&mut pm, &mut self.resources);
+                let mut pm = self.render_apart(&mut off, Default::default(), |r, off| paint(r, off, &source));
                 plates.show_rgb_pixels(&mut pm);
                 pm
             }
@@ -825,7 +816,6 @@ impl Renderer {
     ) -> [Pixmap; 2] {
         let bitmap_ink_pass = std::mem::replace(&mut self.bitmap_ink_pass, true);
         let [cmy_ink, k_ink] = ink.planes();
-        let (w, h) = (ctx.width(), ctx.height());
         let inside_band = self.rasterize_band.is_some();
         let banded = !inside_band && draws_in_bands(frame.opts);
         let budgets = (self.symbol_nodes, self.twice_drawn, self.offscreen_live, self.offscreen_budget, self.stack_work);
@@ -834,10 +824,9 @@ impl Renderer {
         let repeat_charge = self.repeat_charge;
         let band_pixels = self.band_pixels.clone();
         let made = self.made_drawn;
-        let mut cmy = vello_cpu::Pixmap::new(w, h);
-        let ((), cmy_charge) = self.bitmap_band_pass(&band_pixels, BitmapPasses::Inks, |r| paint(r, ctx, &Frame { ink: cmy_ink, ..*frame }));
-        ctx.flush();
-        ctx.render(&mut cmy, &mut self.resources);
+        let (cmy, cmy_charge) = self.bitmap_band_pass(&band_pixels, BitmapPasses::Inks, |r| {
+            r.render_apart(ctx, Default::default(), |r, ctx| paint(r, ctx, &Frame { ink: cmy_ink, ..*frame }))
+        });
         ctx.reset();
         (self.twice_drawn, self.offscreen_live, self.offscreen_budget) = (budgets.1, budgets.2, budgets.3);
         if inside_band {
@@ -851,14 +840,13 @@ impl Renderer {
         if !banded {
             self.stack_work = budgets.4;
         }
-        let mut k = vello_cpu::Pixmap::new(w, h);
-        let ((), k_charge) = self.bitmap_band_pass(&band_pixels, BitmapPasses::Inks, |r| {
-            r.with_ink_stack_allowance(banded, budgets.4, |r| r.drawing_again(made, |r| paint(r, ctx, &Frame { ink: k_ink, ..*frame })));
+        let (k, k_charge) = self.bitmap_band_pass(&band_pixels, BitmapPasses::Inks, |r| {
+            r.with_ink_stack_allowance(banded, budgets.4, |r| {
+                r.drawing_again(made, |r| r.render_apart(ctx, Default::default(), |r, ctx| paint(r, ctx, &Frame { ink: k_ink, ..*frame })))
+            })
         });
         self.repeat_charge = self.repeat_charge.max(cmy_repeat_charge);
         self.charge_bitmap_passes(&band_pixels, BitmapPasses::Inks, [cmy_charge, k_charge]);
-        ctx.flush();
-        ctx.render(&mut k, &mut self.resources);
         ctx.reset();
         self.bitmap_ink_pass = bitmap_ink_pass;
         [cmy, k]
@@ -873,18 +861,17 @@ impl Renderer {
         rect: Rect,
         paint: &mut dyn FnMut(&mut Self, &mut RenderContext, &Frame),
     ) -> Option<std::rc::Rc<RasterImage>> {
-        if let Some(KeptImage::Grid(image, failed, image_left_out, nesting, lobe_fallback, contours, band_fallbacks, work_fallback)) =
+        if let Some(KeptImage::Grid(image, warnings, image_left_out, nesting, lobe_fallback, contours, work_fallback)) =
             content.kept.and_then(|k| k.image(KeptMode::of(f.opts)).borrow().clone())
         {
             if let Some(kept) = content.kept {
                 self.charge_kept_image(kept, KeptMode::of(f.opts));
             }
             note_band_work_fallback(work_fallback);
-            failed.count_again();
+            warnings.replay();
             if lobe_fallback {
                 note_lobe_fallback();
             }
-            add_rasterize_band_fallbacks(band_fallbacks);
             if image_left_out {
                 self.image_left_out = self.image_left_out.map(|_| true);
             }
@@ -898,8 +885,7 @@ impl Renderer {
         if !self.take_effect_image(Some(content.node.id), u64::from(w) * u64::from(h)) {
             return None;
         }
-        let failures = crate::paint::decode_failures();
-        let band_fallbacks = rasterize_band_fallbacks();
+        let warnings = crate::paint::DrawMark::now();
         let contours = self.stats.contours();
         let outer_image_left_out = self.image_left_out.replace(false);
         let pattern_images_left_out = crate::pattern::images_left_out();
@@ -914,12 +900,11 @@ impl Renderer {
             let work_fallback = band_work_fallbacks() != work_fallbacks;
             *k.image(KeptMode::of(f.opts)).borrow_mut() = Some(KeptImage::Grid(
                 (image.clone(), content.seen_letters_grid()),
-                crate::paint::DecodeFailures::since(failures),
+                warnings.warnings(),
                 left_out,
                 nesting,
                 lobe_fallback,
                 self.stats.contours_since(contours),
-                rasterize_band_fallbacks().wrapping_sub(band_fallbacks),
                 work_fallback,
             ));
         }
@@ -1077,21 +1062,18 @@ impl Renderer {
         let px = f.px / k;
         let frame = Frame { mt: false, exact_pans: true, view, visible, px, ..*f };
         let mut off = f.offscreen_context(w, h);
-        let (before, decoded, raster_room) = (self.stats.contours(), crate::paint::DecodeMark::now(), crate::images::RasterRoom::start());
+        let (before, warnings, raster_room) = (self.stats.contours(), crate::paint::DrawMark::now(), crate::images::RasterRoom::start());
         let work = self.start_raster_work(content);
-        self.inside_layer(|r| paint(r, &mut off, &frame));
-        // The frame charges the content, and counts the images that failed to decode in it, once:
+        let pm = self.render_apart(&mut off, Default::default(), |r, off| paint(r, off, &frame));
+        // The frame charges the content and counts its warnings once:
         // when it draws the moved raster, or draws the content.
         let charge = self.end_raster_work(content, work);
         self.undo_raster_work(content, &charge);
-        let failed = decoded.take();
+        let warnings = warnings.take();
         let contours = self.stats.contours_since(before);
         self.stats.restore_contours(before);
-        off.flush();
-        let mut pm = vello_cpu::Pixmap::new(w, h);
-        off.render(&mut pm, &mut self.resources);
         drop(off);
-        let failed = failed.in_raster(raster_room);
+        let warnings = warnings.in_raster(raster_room);
         if effects::render_allowance::refused() || self.pixel_fx.get(&old).is_none_or(|e| e.made.pixels.as_slice() != pm.data_as_u8_slice()) {
             return;
         }
@@ -1099,7 +1081,7 @@ impl Renderer {
         if let Some(mut e) = self.pixel_fx.remove(&old) {
             e.drawn = e.drawn.map(|(view, anti_alias)| (view * Affine::translate(e.anchor - anchor), anti_alias));
             (e.node, e.anchor, e.moved) = (Drawn::of(content.node, owner.as_ref()), anchor, true);
-            (e.contours, e.charge, e.failed) = (contours, charge, failed);
+            (e.contours, e.charge, e.warnings) = (contours, charge, warnings);
             self.pixel_fx.insert(key, e);
         }
     }
@@ -1462,12 +1444,9 @@ impl Renderer {
         self.rasterize_band_fixed_grid = self.rasterize_band.is_some() && whole_image.is_none();
         // The image is the same whichever tile of a picture shows it.
         let tile = self.tile_side.take();
-        self.on_own_pixels(|r| r.inside_layer(|r| paint(r, &mut off, &frame)));
+        let pm = self.on_own_pixels(|s| s.render_apart(&mut off, Default::default(), |s, off| paint(s, off, &frame)));
         self.tile_side = tile;
         self.rasterize_band_fixed_grid = fixed_grid;
-        off.flush();
-        let mut pm = crate::group::blank_pixmap(w, h);
-        off.render(&mut pm, &mut self.resources);
         #[cfg(test)]
         let rendered = pm.data().as_ptr() as usize;
         let mut pixels = crate::group::into_bytes(pm);
@@ -1797,11 +1776,7 @@ impl Renderer {
         let opts = hard_edged(chain, frame.own_px()).then(|| crate::RenderOptions { anti_alias: crate::AntiAlias::None, ..frame.opts.clone() });
         let source = Frame { opts: opts.as_ref().unwrap_or(frame.opts), ..*frame };
         let mut off = source.offscreen_context(w, h);
-        self.inside_layer(|r| paint(r, &mut off, &source));
-        off.flush();
-        let mut pm = vello_cpu::Pixmap::new(w, h);
-        off.render(&mut pm, &mut self.resources);
-        pm
+        self.render_apart(&mut off, Default::default(), |r, off| paint(r, off, &source))
     }
 
     /// What Effect › Rasterize `r`, first in the content's chain, makes of `content` drawn by
@@ -2141,11 +2116,8 @@ impl Renderer {
         let spread = filter_spread(blur_pixels);
         let side = tile_raster_side(self.tile_side, Some(spread), device_reach.inflate(spread, spread), k);
         let tile = std::mem::replace(&mut self.tile_side, side);
-        self.inside_layer(|r| draw(r, &mut off, &shifted, None));
+        let pm = self.render_apart(&mut off, Default::default(), |r, off| draw(r, off, &shifted, None));
         self.tile_side = tile;
-        off.flush();
-        let mut pm = vello_cpu::Pixmap::new(w, h);
-        off.render(&mut pm, &mut self.resources);
         let layered = composite.is_some_and(|(m, o)| m != vectorcraft_doc::color::BlendMode::Normal || o < 1.0);
         if let Some((m, o)) = composite.filter(|_| layered) {
             ctx.set_transform(Affine::IDENTITY);
