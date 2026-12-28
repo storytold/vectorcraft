@@ -251,6 +251,34 @@ fn a_missing_link_keeps_its_relative_path_when_the_moved_document_is_saved() {
     }
 }
 
+/// Export Print and Cut PDFs looks for a linked file beside the document, as the other exports do: an
+/// image that was missing when a moved document opened is output from its file once that is back.
+#[test]
+fn print_and_cut_pdfs_find_a_linked_image_beside_the_moved_document() {
+    let a = Folder::new("paired-pdf-a");
+    let b = Folder::new("paired-pdf-b");
+    let away = Folder::new("paired-pdf-away");
+    let pic = a.file("art/photo.png");
+    write(&pic, &png(600, 300, RED));
+    let mut s = session();
+    place(&mut s, &pic);
+    let cut = s.execute("layer.new", &json!({"name": "Knife"})).unwrap()["id"].clone();
+    super::rect(&mut s, 0.0, 0.0, 50.0, 50.0);
+    save(&mut s, &a.file("poster.vectorcraft"));
+    std::fs::remove_dir_all(&b.0).unwrap();
+    std::fs::rename(&a.0, &b.0).unwrap();
+    std::fs::rename(b.0.join("art"), away.0.join("art")).unwrap();
+    let r = open(&mut s, &b.file("poster.vectorcraft"));
+    assert_eq!(r["missingLinks"][0]["name"].as_str(), Some("photo.png"), "{r}");
+    let mut warned = |name: &str| {
+        let r = s.execute("cut.exportPdfs", &json!({"folder": b.0, "name": name, "cut": cut})).unwrap();
+        r["warnings"].to_string().contains("linked image output as its preview")
+    };
+    assert!(warned("missing"));
+    std::fs::rename(away.0.join("art"), b.0.join("art")).unwrap();
+    assert!(!warned("found"));
+}
+
 /// A file found by name in the document's folder, then missing before the next save, keeps the
 /// place it was last found: the saved relative path names that place, not the folder its old
 /// relative path named.

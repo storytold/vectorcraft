@@ -23821,21 +23821,36 @@ dry-run and export a cut job but not run a machine.
 
 ### Paired print and cut PDFs
 
-On desktop, choose **Object > Cutting > Export Print and Cut PDFs**. The command is disabled on the web
-because it needs a destination folder. Confirm the two layers, edit the job name and suffixes, then choose
-the output folder. Keep artwork, contours and registration marks on separate top-level layers. Each chosen
-layer is exported as a whole, including its visible group members.
+On desktop, Object › Cutting › Export Print and Cut PDFs… asks for the job name, the cut layer, the registration
+marks layer and the two suffixes, then for the output folder. The web app shows the command turned off, because it
+can't write into a folder. Keep the artwork, the lines to cut and the registration marks on separate top-level
+layers. The cut layer and the registration marks layer are exported whole, with their visible sublayers and groups.
 
-`cut.exportPdfs` takes `folder` (absolute), `name`, optional `printSuffix` and `cutSuffix` (defaults `_print` and
-`_cut`), and optional top-level layer ids `cut` and `marks`. The Cut swatch role and the layer created by
-`cut.marks` supply the defaults. Specify an id for ambiguous matches and for cut paths without a role.
-Use `marks: null` to omit marks. Unchosen candidates are excluded from both outputs.
+`cut.exportPdfs` takes `folder` (an absolute path), `name`, optional `printSuffix` and `cutSuffix` (`_print` and
+`_cut` by default), and optional top-level layer ids `cut` and `marks`:
 
-The print PDF shows printable artwork and the shared marks. It keeps the chosen cut layer hidden with printing
-disabled, so you can show its paths again to adjust the artwork. The cut PDF contains contours and the same
-marks. Both use every artboard, with Preserve Editing off. Both render before either file is written.
-Existing files are never replaced. A failure writing the second file reports the first file's path.
-Success returns `print`, `cut` and `warnings`. No data is sent to a device.
+```json
+{"name":"run_command","arguments":{"command":"cut.exportPdfs","params":{"folder":"/tmp","name":"sticker"}}}
+```
+
+Without `cut`, the cut layer is the only layer with lines of the Cut role (`addon.packaging.setRole`), or, when no
+layer has any, the only layer with Crease, Partial Cut or Perforation lines. A layer that also holds artwork is not
+taken for it. Without `marks`, the marks are those of the layer that `cut.marks` made, and `null` leaves the marks
+out. The command fails when several layers fit or none does; give the id then, and for cut lines without a role.
+
+- The print PDF has the visible layers that print and the marks. It also holds the cut layer, hidden and set not to
+  print, so that its paths can be shown again in an editor to adjust the artwork.
+- The cut PDF has the cut layer and the marks, and no artwork.
+
+A role counts only when the top stroke is visible and has positive width and opacity. Objects with cut or fold
+lines on any other layer are in neither file, including their fills, and a warning names each such layer. Artwork
+in separate objects still prints. If a blend, envelope, repeat, or Intertwine object on a printing artwork layer
+contains both role lines and other artwork, the command fails and asks you to put them in separate objects. Lines
+inside a symbol or a placed file are not recognized and print with the rest of its art.
+Both PDFs have every artboard and no editing data, and both are made before either is written.
+The command never replaces a file: when either one exists, it fails and writes neither. When the second file can't
+be written, the error names the first, which stays. The reply is `{print, cut, warnings}`, with the two paths.
+Nothing is sent to a device.
 
 ### Registration marks for print and cut
 

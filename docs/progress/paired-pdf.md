@@ -1,6 +1,6 @@
-# Paired PDF export (#14141)
+# Print and cut PDFs (#14141)
 
-On desktop, Object > Cutting > Export Print and Cut PDFs exports both files from one document revision.
-The command is disabled on the web because it needs a destination folder.
-The desktop dialog and headless command share layer suggestions and the same export path.
+Object › Cutting › Export Print and Cut PDFs… (`cut.exportPdfs`) writes a PDF to print and a PDF to cut from one
+document revision, with the same artboards and registration marks. Cut and fold lines never show in the print PDF.
+The command also runs without a window. On the web it is turned off, because it needs a folder to write into.
 See [the command reference](../mcp.md#paired-print-and-cut-pdfs).

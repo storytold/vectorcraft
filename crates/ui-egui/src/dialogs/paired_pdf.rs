@@ -1,24 +1,62 @@
-//! Object > Cutting > Export Print and Cut PDFs. Keep layer ids bound to the
-//! document revision for the lifetime of the dialog and native folder picker.
-use super::{form, host};
-use crate::{
-    VectorcraftApp,
-    file_asks::{self, Owner},
-};
+//! Object › Cutting › Export Print and Cut PDFs…: the job name, the cut layer, the registration layer
+//! and the two suffixes, then the folder (`cut.exportPdfs`). The layer ids are those of the document
+//! revision the dialog opened on, so a change of the document before the export asks to open it again.
+use std::path::Path;
+
 use craft::host::{PickKind, PickRequest};
 use craft::ui::contract::Bind;
 use craft::ui::patterns::form_dialogs::{HostedParamDialog, Param, ParamDialog, ParamKind, ParamResult};
 use craft::ui::runtime::env::Label;
 use serde_json::{Value, json};
-use std::path::Path;
+use vectorcraft_doc::Document;
 pub(crate) use vectorcraft_engine::cmd::paired_pdf::CMD;
-use vectorcraft_engine::cmd::paired_pdf::candidates;
+use vectorcraft_engine::cmd::paired_pdf::{Candidates, can_export, candidates};
 
+use super::{form, host};
+use crate::VectorcraftApp;
+use crate::file_asks::{self, Owner};
+
+/// The choice of no registration layer.
+const NO_LAYER: &str = "none";
+/// The choice shown while the layer still has to be chosen.
+const UNCHOSEN: &str = "choose";
+
+/// The choice a layer list starts on: the only layer of `ids`. With several, one has to be chosen,
+/// and with none also, unless the layer is `optional`.
 fn suggested(ids: &[u64], optional: bool) -> String {
     match ids {
         [one] => one.to_string(),
-        [] if optional => "none".to_owned(),
-        _ => "choose".to_owned(),
+        [] if optional => NO_LAYER.to_owned(),
+        _ => UNCHOSEN.to_owned(),
+    }
+}
+
+/// The layers of `doc` that the registration layer (`marks`), or else the cut layer, can be: the
+/// choice and the text of each.
+fn layer_choices(doc: &Document, found: &Candidates, marks: bool) -> Vec<(String, String)> {
+    let fits = |id: u64| if marks { !found.has_lines(id) } else { !found.marks.contains(&id) };
+    let layers = doc.layers.iter().filter(|l| can_export(l) && fits(l.id.0));
+    layers.map(|l| (l.id.0.to_string(), format!("{} (#{})", l.name.as_deref().unwrap_or(tl!("Layer")), l.id.0))).collect()
+}
+
+/// The choices of the registration layer (`marks`) or the cut layer.
+fn layer_param(doc: &Document, found: &Candidates, marks: bool) -> ParamKind {
+    let mut items = vec![(UNCHOSEN.to_owned(), Label::from(tl!("Choose a layer")))];
+    if marks {
+        items.push((NO_LAYER.to_owned(), Label::from(tl!("None"))));
+    }
+    items.extend(layer_choices(doc, found, marks).into_iter().map(|(id, name)| (id, Label::from(name))));
+    ParamKind::choice(items, None)
+}
+
+/// The layer that the answer `value` of a layer list names, null for none.
+fn chosen(value: &Value, marks: bool) -> Result<Value, String> {
+    match value.as_str() {
+        Some(NO_LAYER) if marks => Ok(Value::Null),
+        value => value
+            .and_then(|id| id.parse::<u64>().ok())
+            .map(|id| json!(id))
+            .ok_or_else(|| tl!("Choose the cut layer and the registration marks layer.").to_owned()),
     }
 }
 
@@ -31,33 +69,23 @@ pub(crate) fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
     let target = (st.uid, st.revision, st.reverts);
     let doc = st.doc.without_edit_modes();
     let found = candidates(&doc);
-    let choices = |optional: bool| {
-        let mut items = vec![("choose".to_owned(), Label::from(tl!("Choose a layer")))];
-        if optional {
-            items.push(("none".to_owned(), Label::from(tl!("None"))));
-        }
-        for layer in &doc.layers {
-            let id = layer.id.0;
-            let excluded = if optional { &found.cut } else { &found.marks };
-            if excluded.contains(&id) {
-                continue;
-            }
-            let name = layer.name.as_deref().unwrap_or(tl!("Layer"));
-            items.push((id.to_string(), Label::from(format!("{name} (#{id})"))));
-        }
-        ParamKind::choice(items, None)
-    };
     let rows = vec![
         Param::new("name", tl!("Job name"), ParamKind::text("")),
-        Param::new("cut", tl!("Cut layer"), choices(false)),
-        Param::new("marks", tl!("Registration marks layer"), choices(true)),
+        Param::new("cut", tl!("Cut layer"), layer_param(&doc, &found, false)),
+        Param::new("marks", tl!("Registration marks layer"), layer_param(&doc, &found, true)),
         Param::new("printSuffix", tl!("Print suffix"), ParamKind::text("_print")),
         Param::new("cutSuffix", tl!("Cut suffix"), ParamKind::text("_cut")),
     ];
+    // The title of a document without a file has no extension to take off.
     let title = st.title();
-    let name = Path::new(&title).file_stem().and_then(|s| s.to_str()).unwrap_or("Job");
-    let values = json!({"name":name,"cut":suggested(&found.cut,false),"marks":suggested(&found.marks,true),
-        "printSuffix":"_print","cutSuffix":"_cut"});
+    let stem = Path::new(&title).file_stem().and_then(|s| s.to_str()).filter(|_| st.path.is_some());
+    let values = json!({
+        "name": stem.unwrap_or(&title),
+        "cut": suggested(&found.suggested_cut(), false),
+        "marks": suggested(&found.marks, true),
+        "printSuffix": "_print",
+        "cutSuffix": "_cut",
+    });
     let fields = form::fields_of(&rows, values.as_object().unwrap_or(&Default::default()));
     let shown = rows.clone();
     let dialog = HostedParamDialog::command(&ctx, CMD, fields, move |f| {
@@ -69,14 +97,8 @@ pub(crate) fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
             return Err(tl!("The document changed. Reopen the export dialog.").to_owned());
         }
         let mut p = Value::Object(form::json_of(&rows, &result.fields));
-        for key in ["cut", "marks"] {
-            p[key] = match p[key].as_str() {
-                Some("none") if key == "marks" => Value::Null,
-                value => {
-                    json!(value.and_then(|id| id.parse::<u64>().ok()).ok_or_else(|| tl!("Confirm the cut and registration layers.").to_owned())?)
-                }
-            };
-        }
+        p["cut"] = chosen(&p["cut"], false)?;
+        p["marks"] = chosen(&p["marks"], true)?;
         if p["cut"] == p["marks"] {
             return Err(tl!("Choose separate marks and cut layers.").to_owned());
         }
@@ -111,5 +133,24 @@ mod tests {
         let row = entries.iter().find(|e| e.command.as_deref() == Some(CMD)).expect("paired PDF menu entry");
         assert_eq!(row.path, ["Object", "Cutting"]);
         assert_eq!(row.enabled, !cfg!(target_arch = "wasm32"));
+    }
+
+    #[test]
+    fn each_layer_list_leaves_out_templates_and_the_layers_of_the_other_kind() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({})).unwrap();
+        s.execute("layer.new", &json!({"name": "Sketch", "template": true})).unwrap();
+        s.execute("layer.new", &json!({"name": "Knife"})).unwrap();
+        let line = s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 50, "height": 50})).unwrap()["id"].clone();
+        s.execute("addon.packaging.setRole", &json!({"ids": [line], "role": "crease"})).unwrap();
+        let marks = s.execute("cut.marks", &json!({})).unwrap()["layer"].to_string();
+        let doc = &s.active().unwrap().doc;
+        let found = candidates(doc);
+        let knife = suggested(&found.suggested_cut(), false);
+        let ids = |marks: bool| layer_choices(doc, &found, marks).into_iter().map(|(id, _)| id).collect::<Vec<_>>();
+        let art = doc.layers[0].id.0.to_string();
+        assert_eq!(ids(false), [art.clone(), knife]);
+        assert_eq!(ids(true), [art, marks.clone()]);
+        assert_eq!(suggested(&found.marks, true), marks);
     }
 }
