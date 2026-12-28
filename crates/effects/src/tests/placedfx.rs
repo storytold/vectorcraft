@@ -33,6 +33,11 @@ fn placed_live_paths_evaluate_unrepresentable_effects_in_the_files_frame() {
     use vectorcraft_doc::{Document, Scaling, pattern::place_art};
 
     let doc = Document::new(120.0, 100.0);
+    let paths = |art: &Node| {
+        let mut paths = Vec::new();
+        art.walk(&mut |n| paths.extend(n.path_data().cloned()));
+        paths
+    };
     let cases = [
         ("distort.transform", json!({"rotate": 45}), Affine::scale_non_uniform(2.0, 1.0)),
         ("warp.flag", json!({"bend": 50}), Affine::scale_non_uniform(-1.0, 1.0)),
@@ -49,7 +54,9 @@ fn placed_live_paths_evaluate_unrepresentable_effects_in_the_files_frame() {
         place_art(&mut actual, placement, scaling);
         place_art(&mut expected, placement, scaling);
         follow_placement(&mut actual, placement, Later::NONE);
-        assert_eq!(actual.path_data(), expected.path_data(), "{id}");
+        let expected_paths = paths(&expected);
+        assert!(!expected_paths.is_empty(), "{id}");
+        assert_eq!(paths(&actual), expected_paths, "{id}");
         assert_eq!(actual.visual_bounds(), expected.visual_bounds(), "{id}");
         assert_eq!(actual.extras().shape_mode, vectorcraft_doc::ShapeMode::Subtract, "{id}");
     }
