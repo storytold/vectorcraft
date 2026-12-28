@@ -306,6 +306,14 @@ impl<'a> Reader<'a> {
         let mesh_ended = std::mem::take(&mut self.mesh_ended);
         let vals = self.operands();
         let vals = self.take_head(vals);
+        if w == "XW"
+            && !self.unread_mask_owners.is_empty()
+            && Self::nums(&vals).last() == Some(&1.0)
+            && vals.iter().any(|v| v.text().is_some_and(|style| !style.is_empty()))
+            && let Some(kinds) = self.last_unread_mask_kinds()
+        {
+            return Err(super::super::unread_error(kinds.iter()));
+        }
         if self.graph_record(w, &vals, hidden, (group_ended, mesh_ended)) {
             return Ok(());
         }
@@ -558,6 +566,9 @@ impl<'a> Reader<'a> {
             "XG" | "XF" => self.image_link_op(w, vals, hidden)?,
             // A plugin group ends; a blend's record follows on `%` lines.
             "XP" => {
+                if let Some(kinds) = self.last_unread_mask_kinds() {
+                    return Err(super::super::unread_error(kinds.iter()));
+                }
                 let name = vals.iter().find_map(V::text).unwrap_or_default();
                 let len = Self::nums(&vals).last().copied().unwrap_or(0.0);
                 if name == crate::import::ai::blend::PLUGIN && len.is_finite() && len > 0.0 && len <= crate::import::ai::blend::MAX_RECORD as f64 {
@@ -752,7 +763,7 @@ impl<'a> Reader<'a> {
         if matches!(w, "Xy" | "Xd" | "XW" | "BB" | "LB" | "XT" | "XH" | "Go" | "Xt" | "XD") {
             return;
         }
-        self.after_object = false;
+        self.set_after_object(false);
         self.plugin_ended = None;
         self.legacy_apart = None;
         // A multi-layer mask's end (`MB`, `Mi` before it) draws nothing: the layer's state, or one that
@@ -1062,7 +1073,8 @@ impl<'a> Reader<'a> {
         let style = vals.iter().rev().find_map(|v| self.names.text(v)).unwrap_or_default();
         // A plugin's `XP` comes between an envelope's or a blend's art and its style, and an envelope of
         // type has its text slots, hidden, between its look and its art.
-        let (object_read, ended) = (std::mem::take(&mut self.after_object), std::mem::take(&mut self.plugin_ended));
+        let (object_read, ended) = (self.after_object, self.plugin_ended.take());
+        self.set_after_object(false);
         let last = self.frames.last().and_then(|f| f.children.last()).map(|n| n.id);
         let art = ended.filter(|(id, _)| last == Some(*id)).map(|(_, ended)| self.plugin_art(ended, code == 1.0 && !style.is_empty(), hidden));
         let after = art.map_or(object_read || ended.is_some(), |art| art.is_some());

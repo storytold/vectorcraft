@@ -79,7 +79,7 @@ pub use page_pictures::{is_page_picture, page_picture_key};
 #[cfg(test)]
 use slots::join_pieces;
 #[cfg(test)]
-pub(crate) use slots::{LAYERS_UNREAD, SYMBOLS_LEFT_OUT, with_mask_copies};
+pub(crate) use slots::{LAYERS_UNREAD, SHOWN_ART_LEFT_OUT, SYMBOLS_LEFT_OUT, with_mask_copies};
 pub use slots::{MAX_TEXT, is_loss};
 #[cfg(test)]
 pub(crate) use symbols_left_out::SYMBOL_TYPE_UNREAD;

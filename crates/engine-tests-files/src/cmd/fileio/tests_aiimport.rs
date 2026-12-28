@@ -1812,6 +1812,34 @@ fn a_file_whose_pdf_part_cant_be_read_notes_an_image_left_out() {
     assert_eq!(r["warnings"], json!([unread_pdf_part(&e), "an image whose data is cut short was left out"]), "{r}");
 }
 
+/// Recovery keeps the layers, reports both warnings, and guards the source file.
+#[test]
+fn a_file_recovered_with_unread_art_is_not_written_over_unasked() {
+    let path_art = format!("0 g\n{}f\n", ai::rect(20.0, 20.0, 60.0, 50.0));
+    let layers = ai::layer("Live", &path_art) + &ai::layer("Mixed", &format!("u\n{path_art}ZZ\nU\n"));
+    let data = ai::editing_data(200.0, 100.0, &layers);
+    let [(name, file), _] = refused_files(&compressed(data.as_bytes()), ai::page_pdf());
+    let mut s = Session::new();
+    let pdf_error = open(&mut s, name, &file, json!({"editingData": false})).unwrap_err().to_string();
+    let path = std::env::temp_dir().join(format!("vc-ai-recovered-art-{}.ai", std::process::id()));
+    std::fs::write(&path, &file).unwrap();
+    let path = path.to_string_lossy().to_string();
+    let r = s.execute("document.open", &json!({"path": path})).unwrap();
+    let loss = "art VectorCraft can't read from the file yet is left out (`ZZ`)";
+    assert_eq!(r["warnings"], json!([unread_pdf_part(&pdf_error), loss]), "{r}");
+    let layers = &s.doc().unwrap().doc.layers;
+    assert_eq!(names(layers), ["Live", "Mixed"]);
+    let [group] = layers[1].children().unwrap().as_slice() else { panic!("one group in the mixed layer") };
+    assert!(matches!(&group.kind, NodeKind::Group { children, clip: false } if children.len() == 1));
+
+    let error = s.execute("document.export", &json!({"path": path})).unwrap_err().to_string();
+    assert!(error.contains("left things out") && error.contains(loss), "{error}");
+    assert_eq!(std::fs::read(&path).unwrap(), file);
+    s.execute("document.export", &json!({"path": path, "acknowledgeLoss": true})).unwrap();
+    assert_ne!(std::fs::read(&path).unwrap(), file);
+    std::fs::remove_file(&path).unwrap();
+}
+
 /// A copied file whose PDF part can't be read pastes the objects of its editing data when asked
 /// for them, with the note; without `editingData` its page can't be read.
 #[test]
@@ -2440,6 +2468,27 @@ fn an_ai_file_whose_pdf_part_draws_nothing_opens_from_its_editing_data() {
     let mut s = Session::new();
     open(&mut s, "blank.ai", &ai::ai(b"%AI24_ZStandard_Data\0\0\0\0\0\0\0\0", ""), json!({})).unwrap();
     assert_ne!(names(&s.doc().unwrap().doc.layers), ["Art", "Hidden"]);
+}
+
+/// Editing data with an operator the reader doesn't know in one group opens with the rest of its art,
+/// and a note that names the operator, where the PDF part is a notice or an empty page. A PDF part of
+/// text is the art instead.
+#[test]
+fn editing_data_with_art_that_cant_be_read_opens_without_it_where_no_page_has_it() {
+    let mut data = ai::sample_data();
+    let group = b"0 Ae\nu\n";
+    let at = data.windows(group.len()).position(|w| w == group).unwrap() + group.len();
+    data.splice(at..at, *b"ZZ\n");
+    for page in [PLACEHOLDER, ""] {
+        let mut s = Session::new();
+        let r = open(&mut s, "art.ai", &ai::ai(&compressed(&data), page), json!({})).unwrap();
+        check_sample(&s);
+        let told = r["warnings"].as_array().unwrap().iter().filter(|w| w.as_str().unwrap().contains("(`ZZ`)")).count();
+        assert_eq!(told, 1, "{page:?}: {r}");
+    }
+    let mut s = Session::new();
+    open(&mut s, "text.ai", &ai::ai_with(&compressed(&data), TEXT_ART, "/ArtBox [0 0 200 100]"), json!({})).unwrap();
+    assert_eq!(text_and_others(&s), (1, 0));
 }
 
 /// A page that draws nothing only because what it holds couldn't be read (an image that can't be

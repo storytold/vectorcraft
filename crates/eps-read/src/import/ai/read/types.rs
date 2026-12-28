@@ -369,6 +369,8 @@ pub(super) struct Frame {
     pub(super) hidden: bool,
     /// [`Reader::after_object`] when it opened.
     pub(super) after: bool,
+    /// [`Reader::after_unread_object`] when it opened.
+    pub(super) after_unread_object: bool,
     /// [`Reader::plugin_ended`] when it opened.
     pub(super) plugin_ended: Option<(NodeId, PluginEnded)>,
     /// [`Reader::group_ended`] when it opened.
@@ -393,6 +395,8 @@ pub(super) struct Frame {
     pub(super) base: usize,
     /// Where what it holds starts in the data.
     pub(super) start: usize,
+    /// Whether a child with an incomplete opacity mask was removed.
+    pub(super) mask_owner_left_out: bool,
     /// The clipping paths' indexes among the children.
     pub(super) clips: Vec<usize>,
     /// Its wrap objects, those of wraparound text that ended in it included ([`Reader::end_wraparound`]).
@@ -600,6 +604,11 @@ impl UnreadMarks {
                 self.within.remove(&n.id);
             });
         }
+    }
+
+    /// What the marked objects hold that isn't read, in reading order.
+    pub(super) fn kinds(&self) -> impl Iterator<Item = &String> {
+        self.marks.iter().flat_map(|(_, kinds)| kinds)
     }
 
     /// The marks, in reading order.

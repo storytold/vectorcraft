@@ -92,6 +92,7 @@ impl<'a> Reader<'a> {
             children: Vec::new(),
             hidden,
             after: self.after_object,
+            after_unread_object: self.after_unread_object,
             plugin_ended: self.plugin_ended.take(),
             group_ended: self.group_ended,
             look_ended: self.look_ended,
@@ -109,13 +110,14 @@ impl<'a> Reader<'a> {
             parts: None,
             compound_members: false,
             unread: Vec::new(),
+            mask_owner_left_out: false,
             skipped: self.skipped,
             left_out: self.left_out,
             notes: Vec::new(),
             state: None,
             drawn_envelope: None,
         });
-        self.after_object = false;
+        self.set_after_object(false);
         Ok(())
     }
 
@@ -166,9 +168,15 @@ impl<'a> Reader<'a> {
             }
             None => return Err("it has art outside its layers".into()),
         }
-        self.after_object = true;
+        self.set_after_object(true);
         self.look_ended = Some(id);
         Ok(())
+    }
+
+    /// Set whether an object just ended and clear any previous unread owner.
+    pub(super) fn set_after_object(&mut self, after: bool) {
+        self.after_object = after;
+        self.after_unread_object = false;
     }
 
     /// The last object read, while nothing else started.
@@ -213,6 +221,7 @@ impl<'a> Reader<'a> {
             children: mut kids,
             gs,
             mut clips,
+            mask_owner_left_out,
             hidden: opened_hidden,
             compound_members,
             mut unread,
@@ -240,7 +249,7 @@ impl<'a> Reader<'a> {
             }
             return self.add_parts(&kind, kids, &clips, opened_hidden || hidden);
         }
-        let has_clips = matches!(kind, Kind::Group) && unread.is_empty() && !clips.is_empty();
+        let has_clips = matches!(kind, Kind::Group) && !mask_owner_left_out && unread.is_empty() && !clips.is_empty();
         if has_clips && self.take_out_clips(&mut kids, &clips, &gs, opened_hidden || hidden, holds_lifted)? {
             return Ok(());
         }
@@ -3058,11 +3067,11 @@ impl<'a> Reader<'a> {
         match self.frames.last_mut() {
             Some(parent) => {
                 parent.children.push(layer);
-                self.after_object = true;
+                self.set_after_object(true);
             }
             None => {
                 self.doc.layers.push(Arc::new(layer));
-                self.after_object = false;
+                self.set_after_object(false);
             }
         }
         Ok(())
@@ -3207,6 +3216,7 @@ impl<'a> Reader<'a> {
         self.pending_unread_fill = f.pending_unread_fill;
         self.pending_unread_stroke = f.pending_unread_stroke;
         self.after_object = f.after;
+        self.after_unread_object = f.after_unread_object;
         self.plugin_ended = f.plugin_ended;
         self.mesh_ended = f.mesh_ended;
         // The last group that ended is the block's own.
@@ -3254,6 +3264,7 @@ impl<'a> Reader<'a> {
             pending_unread_fill,
             pending_unread_stroke,
             after,
+            after_unread_object,
             plugin_ended,
             group_ended,
             look_ended,
@@ -3279,6 +3290,7 @@ impl<'a> Reader<'a> {
             self.keep_state(state);
         }
         self.after_object = after;
+        self.after_unread_object = after_unread_object;
         self.plugin_ended = plugin_ended;
         // Operators in a dictionary that is an object of its own end it, whatever comes of their art.
         let about_it = matches!(o.ty.as_str(), "ArtDictionary" | LEGACY_TEXT) || (self.look_ended == look_ended && children.is_empty());
@@ -3307,7 +3319,7 @@ impl<'a> Reader<'a> {
         {
             (self.group_ended, self.look_ended, self.plugin_ended) = (false, None, None);
             let last = self.frames.last().and_then(|f| f.children.last());
-            self.after_object &= !last.is_some_and(|n| self.plugin_group == Some(n.id));
+            self.set_after_object(self.after_object && !last.is_some_and(|n| self.plugin_group == Some(n.id)));
         }
         // The dictionary right after a layer's name is the layer's: its XML id names the layer to the
         // variable library's bindings.
@@ -3323,6 +3335,9 @@ impl<'a> Reader<'a> {
                 let envelope = o.get("AIDeformOptionsKey").is_some();
                 self.dynamic_entries(&o);
                 self.art_dictionary(&o)?;
+                if envelope && let Some(kinds) = self.last_unread_mask_kinds() {
+                    return Err(super::super::unread_error(kinds.iter()));
+                }
                 let before = self.envelope_art.take();
                 if envelope {
                     // It counts whether it is hidden or not, which its drawn art, later, says. One that
@@ -3466,6 +3481,17 @@ impl<'a> Reader<'a> {
         }
     }
 
+    /// [`Self::unreadable`] for a whole object. In a file read without what isn't read
+    /// ([`Reader::leave_out_unread`]), the transparency and name written after it aren't those of the
+    /// object before it.
+    pub(super) fn unread_object(&mut self, what: &str, hidden: bool) {
+        self.unreadable(what, hidden);
+        if self.leave_out_unread {
+            self.after_object = false;
+            self.after_unread_object = true;
+        }
+    }
+
     /// Keep what an opacity mask's art doesn't read with the mask, until its dictionary says
     /// whether the mask is enabled. Whether art of a mask is being read. Operators it doesn't know
     /// are kept up to 16, as [`Reader::note_unknown`] keeps them.
@@ -3501,8 +3527,14 @@ impl<'a> Reader<'a> {
         true
     }
 
-    /// Stand in for one unread object with a box that the page can match.
+    /// Stand in for one unread object with a box that the page can match, or leave it out when the
+    /// file is read that way ([`Reader::leave_out_unread`]).
     pub(super) fn unread_box(&mut self, what: &str, bounds: super::Rect, hidden: bool) -> Result<Option<NodeId>, String> {
+        // No page art to match: the object is left out.
+        if self.leave_out_unread {
+            self.unread_object(what, hidden);
+            return Ok(None);
+        }
         self.skip();
         if (hidden && !self.in_mask()) || self.gs.hidden || !self.shown() {
             self.hidden_unread.insert(what.into());
@@ -3568,7 +3600,7 @@ impl<'a> Reader<'a> {
             Some(self.space())
         };
         let (Some(name), Some(m), Some(place)) = (name, matrix, place) else {
-            self.unreadable("symbols", hidden);
+            self.unread_object("symbols", hidden);
             return Ok(());
         };
         let xf = place * m;
@@ -3590,7 +3622,7 @@ impl<'a> Reader<'a> {
                 match bounds.map(|b| xf.transform_rect_bbox(b)).filter(|_| usable && self.symbol.is_none()) {
                     Some(b) => self.unread_box("symbols", b, hidden).map(|_| ()),
                     None => {
-                        self.unreadable("symbols", hidden);
+                        self.unread_object("symbols", hidden);
                         Ok(())
                     }
                 }
@@ -3792,7 +3824,7 @@ impl<'a> Reader<'a> {
             self.warn(crate::import::ai::blend::DRAWN);
         }
         self.hidden_ids.remove(&id);
-        self.after_object = false;
+        self.set_after_object(false);
         self.group_ended = false;
         true
     }
@@ -3833,7 +3865,7 @@ impl<'a> Reader<'a> {
             }
             // The state block that follows is the drawn steps', which the live blend takes over.
             self.look_ended = self.frames.last().and_then(|f| f.children.last()).map(|n| n.id);
-            self.after_object = true;
+            self.set_after_object(true);
             self.group_ended = true;
             return;
         }
@@ -3914,7 +3946,7 @@ impl<'a> Reader<'a> {
         }
         // The blend's own state block follows its record, as a group's follows its end.
         self.look_ended = self.frames.last().and_then(|f| f.children.last()).map(|n| n.id);
-        self.after_object = true;
+        self.set_after_object(true);
         self.group_ended = true;
     }
 
@@ -3935,7 +3967,7 @@ impl<'a> Reader<'a> {
         if let Some(n) = f.children.get(at).filter(|n| matches!(n.kind, NodeKind::Group { .. } | NodeKind::Envelope { .. })) {
             (self.plugin_group, self.look_ended) = (Some(n.id), Some(n.id));
             f.children.truncate(at + 1);
-            self.after_object = true;
+            self.set_after_object(true);
             self.group_ended = true;
         }
     }

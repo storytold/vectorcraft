@@ -843,6 +843,16 @@ impl TypedBlends {
         self.blends.iter().map(|b| b.edit).collect()
     }
 
+    /// Each waiting blend's drawn steps and its separate key group.
+    pub(crate) fn steps_and_keys(&self) -> impl Iterator<Item = (NodeId, NodeId)> + '_ {
+        self.blends.iter().map(|b| (b.drawn, b.edit))
+    }
+
+    /// Stop waiting for blends whose drawn steps left the document.
+    pub(crate) fn discard_removed(&mut self, removed: &HashSet<NodeId>) {
+        self.blends.retain(|b| !removed.contains(&b.drawn));
+    }
+
     /// The waiting blends' own art in `doc`: for each, the group of its key objects and spine.
     pub(crate) fn own_art<'a>(&self, doc: &'a Document) -> Vec<&'a Node> {
         if self.blends.is_empty() {
@@ -4892,6 +4902,21 @@ mod tests {
             doc.prune_assets();
             assert_eq!(doc.assets.iter().map(|a| a.nodes.clone()).collect::<Vec<_>>(), [vec![held]]);
         }
+    }
+
+    /// Only blends whose drawn steps were removed stop waiting.
+    #[test]
+    fn removed_drawn_steps_stop_waiting_for_type() {
+        let make = |base| {
+            let (_, _, roles) = two_type_keys("Drow");
+            let roles = roles.into_iter().map(|(id, role)| (NodeId(id.0 + base), role)).collect();
+            let record = Record { ids: vec!["A".into(), "B".into()], spacing: None, orientation: None };
+            TypedBlend { edit: NodeId(base + 10), drawn: NodeId(base + 11), record, roles, slots: vec![NodeId(base + 1), NodeId(base + 2)] }
+        };
+        let mut blends = TypedBlends { blends: vec![make(0), make(100)], ..Default::default() };
+        blends.discard_removed(&HashSet::from([NodeId(11)]));
+        assert_eq!(blends.steps_and_keys().collect::<Vec<_>>(), [(NodeId(111), NodeId(110))]);
+        assert_eq!(blends.slots(), HashSet::from([NodeId(101), NodeId(102)]));
     }
 
     /// The ids of the own art of blends that keep their steps leave the text threads and bindings,

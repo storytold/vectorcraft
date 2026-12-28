@@ -1573,13 +1573,25 @@ impl WarpedType {
         !self.envelopes.is_empty()
     }
 
-    /// The art these keep beside the document's: the drawn looks of warped type, the slots of type with
-    /// dashes aligned to corners, the drawn looks of objects in opacity masks, and the parts of the
-    /// envelopes of type that [`Self::compared`] keeps for this value of `compared`.
-    pub(crate) fn art(&self, compared: bool) -> impl Iterator<Item = &Node> {
-        let envelopes = if self.keeps_envelopes(compared) { self.envelopes.as_slice() } else { &[] };
-        let looks = self.looks.iter().map(|l| &l.look).chain(self.dashed.iter().map(|d| &*d.styled)).chain(self.masked.values());
-        looks.chain(envelopes.iter().flat_map(|e| e.before.iter().chain(&e.inner)))
+    /// The art these keep beside the document's, each with the ID of the object it can replace: the drawn
+    /// looks of warped type, the slots of type with dashes aligned to corners, the drawn looks of objects in
+    /// opacity masks, and the parts of the envelopes of type that [`Self::compared`] keeps for this value of
+    /// `compared`.
+    pub(crate) fn owned_art(&self, compared: bool) -> impl Iterator<Item = (NodeId, &Node)> {
+        let kept = if self.keeps_envelopes(compared) { self.envelopes.as_slice() } else { &[] };
+        let looks = self.looks.iter().map(|l| (l.slot, &l.look));
+        let dashed = self.dashed.iter().map(|d| (d.slot, &*d.styled));
+        let masked = self.masked.iter().map(|(&id, art)| (id, art));
+        let envelopes = kept.iter().flat_map(|e| e.before.iter().chain(&e.inner).map(move |art| (e.drawn, art)));
+        looks.chain(dashed).chain(masked).chain(envelopes)
+    }
+
+    /// Discard art saved for objects that left the document.
+    pub(crate) fn discard_removed(&mut self, removed: &HashSet<NodeId>) {
+        self.looks.retain(|l| !removed.contains(&l.slot));
+        self.dashed.retain(|d| !removed.contains(&d.slot));
+        self.masked.retain(|id, _| !removed.contains(id));
+        self.envelopes.retain(|e| !removed.contains(&e.drawn));
     }
 
     /// Keeps waiting envelopes for layers `compared` with a page or configured by [`Self::open_alone`].
@@ -3130,7 +3142,7 @@ mod tests {
         for (before, inner) in [(Some(instance.clone()), vec![]), (None, vec![instance])] {
             let envelope = TypedEnvelope { obj: Obj::default(), before, inner, drawn: NodeId(2), scale: 10.0 };
             let mut warped = WarpedType { envelopes: vec![envelope], ..Default::default() };
-            let aside = |warped: &WarpedType, compared: bool| warped.art(compared).map(|n| n.id).collect::<Vec<_>>();
+            let aside = |warped: &WarpedType, compared: bool| warped.owned_art(compared).map(|(_, n)| n.id).collect::<Vec<_>>();
             assert_eq!(aside(&warped, false), []);
             assert_eq!(aside(&warped, true), [NodeId(1)]);
             warped.open_alone(&[0], 1);
