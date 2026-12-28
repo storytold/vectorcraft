@@ -1967,6 +1967,23 @@ fn edited_graphic(doc: &Document, name: String, warnings: &mut Vec<String>, cmd:
     document_notes(doc, "graphic", warnings);
     let nothing = "the graphic has no art: draw or show something before saving it";
     let (clip, from) = Clipboard::from_layers(doc);
+    if doc.units != vectorcraft_doc::Unit::Points {
+        warnings.push("the graphic does not keep the document's ruler units".into());
+    }
+    if doc.artboards.len() > 1 {
+        warnings.push("the graphic does not keep extra artboards".into());
+    }
+    // The stored graphic starts with the default palette and replaces entries that its art brings.
+    let (defaults, groups) = vectorcraft_color::default_swatches(doc.color_mode.model());
+    let kept: HashMap<_, _> = defaults
+        .iter()
+        .chain(groups.iter().flat_map(|group| &group.swatches))
+        .chain(&clip.swatches)
+        .map(|swatch| (swatch.name.as_str(), swatch))
+        .collect();
+    if doc.swatches_iter().any(|swatch| kept.get(swatch.name.as_str()).copied() != Some(swatch)) {
+        warnings.push("the graphic does not keep unused swatches".into());
+    }
     stored_graphic(&clip, &from, doc.color_mode, name, nothing, cmd)
 }
 
