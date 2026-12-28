@@ -380,8 +380,8 @@ pub(crate) struct Drawings<'a> {
     /// The bytes given back for the pixels of damaged images, and for compressed data that is left
     /// out.
     given_back: u64,
-    /// No more metafiles are read: the art of one was past the limit.
-    no_metafiles: bool,
+    /// Why no more metafiles are read: the art of one was past the limit, or didn't fit in the free memory.
+    no_metafiles: Option<LeftOut>,
     /// No more gzip data is unpacked: what some of it unpacked to was past the limit.
     no_gzip: bool,
     /// What is read of the form of a drawing being read.
@@ -1026,8 +1026,8 @@ impl<'a> Drawings<'a> {
     /// The metafile in the gzip data `packed`. The bytes unpacked count towards the limit on all
     /// pictures.
     fn unpacked(&mut self, packed: &[u8]) -> std::result::Result<Vec<u8>, LeftOut> {
-        if self.no_metafiles || self.no_gzip {
-            return Err(LeftOut::Limit);
+        if let Some(why) = self.no_metafiles.or(self.no_gzip.then_some(LeftOut::Limit)) {
+            return Err(why);
         }
         let left = self.limits.bytes.saturating_sub(self.spent);
         let unchecked = MAX_RASTER_ALLOC.saturating_sub(self.spent).min(MAX_PICTURE as u64);
@@ -1048,8 +1048,8 @@ impl<'a> Drawings<'a> {
 
     /// The EMF, WMF or PICT picture `bytes` as vector art, clipped to its frame.
     fn metafile(&mut self, name: String, format: &'static Format, bytes: &[u8], readers: Readers) -> std::result::Result<Source, LeftOut> {
-        if self.no_metafiles {
-            return Err(LeftOut::Limit);
+        if let Some(why) = self.no_metafiles {
+            return Err(why);
         }
         let Metafile { src, nodes, frame, copy: art, warnings } = (readers.metafile)(format, bytes)?;
         let pixels = src.images.values().fold(0_u64, |sum, blob| {
@@ -1058,7 +1058,7 @@ impl<'a> Drawings<'a> {
         });
         if let Err(why) = self.spend(art.saturating_add(pixels)) {
             // What a metafile draws is known only once it is read, so none is read after this one.
-            self.no_metafiles = true;
+            self.no_metafiles = Some(why);
             return Err(why);
         }
         for note in warnings {
@@ -1935,8 +1935,20 @@ mod tests {
         assert_eq!(found, [Some(Ok(0)), Some(Ok(1)), Some(Err(LeftOut::Limit)), Some(Ok(1))]);
         let mut d = within(once - 1);
         assert_eq!(d.picture("a.wmf", picture(0.0)), Some(Err(LeftOut::Limit)));
-        assert!(d.no_metafiles, "no other metafile is read");
+        assert_eq!(d.no_metafiles, Some(LeftOut::Limit), "no other metafile is read");
         assert_eq!(d.spent, wmf.len() as u64, "the rest of the limit is left for images");
+    }
+
+    /// The metafiles after one that didn't fit in the free memory are left out for that reason too, packed or
+    /// not.
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn metafiles_after_one_without_memory_are_left_out_for_memory() {
+        let (plain, packed) = (wmf(), gzip(&wmf()));
+        let mut d = Drawings::within(Limits::of(Chunks::of(2, 1)), READERS);
+        d.spent = MAX_RASTER_ALLOC;
+        let read = with_free(Some(0), None, || [&plain, &plain, &packed].map(|bytes| d.read_file("a.wmf", bytes).err()));
+        assert_eq!(read, [Some(LeftOut::Memory); 3]);
     }
 
     /// The pictures of a document of two chunks may take twice as much, when there is the memory for them.
@@ -2072,7 +2084,7 @@ mod tests {
         let mut d = within(small + size - 1);
         assert_eq!((d.art("a.wmz"), d.spent), (Err(LeftOut::Limit), small));
         assert_eq!((d.art("text.wmz"), d.given_back), (Err(LeftOut::Limit), 0));
-        assert_eq!((d.no_gzip, d.no_metafiles), (true, false));
+        assert_eq!((d.no_gzip, d.no_metafiles), (true, None));
     }
 
     /// What damaged gzip data unpacked to is given back until that reaches the limit.

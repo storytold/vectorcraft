@@ -131,8 +131,10 @@ pub(crate) fn svg_source_unchanged(id: &str, result: &Value) -> bool {
 /// `p`, the params of command `id` and those of a `command.batch`'s steps, without their [`REPLAY_ONLY`] values or batch step flags for files already written,
 /// and those of an `action.batch`'s New Swatch steps without their library.
 /// A `select.all` `editing` id becomes true: the action does not name the frame of this document.
+/// References to art ([`crate::action_art::PICKED_ART`]) go with the ids they stand for.
 pub(crate) fn strip_replay_only(id: &str, p: &mut Value) {
     let strip = |id: &str, p: &mut Value| {
+        let referring = p.get(crate::action_art::PICKED_ART).is_some().then(|| p.clone());
         if let Value::Object(m) = p {
             if id == "document.editSvgSource" && m.contains_key("recorded") {
                 m.retain(|key, _| key == "recorded");
@@ -148,6 +150,9 @@ pub(crate) fn strip_replay_only(id: &str, p: &mut Value) {
             {
                 *editing = Value::Bool(true);
             }
+        }
+        if let Some(recorded) = referring {
+            crate::action_art::drop_removed_references(p, &recorded);
         }
     };
     strip(id, p);

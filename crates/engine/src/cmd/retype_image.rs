@@ -339,7 +339,18 @@ pub(super) fn letters(
     };
     let space = ImageSampleSpace::from_working(profile.uses_working_rgb());
     let paint = |ink: Ink| InkPaint { ink, colorize: colorize.cloned(), space };
-    let appearance = paint(ink).appearance(&samples(ink, &letters)?);
+    // Keep the pooled paint for matching, and retain each letter's sampled color for the editable line.
+    let primary = Arc::new(paint(ink));
+    let (appearance, primary_samples) = if colorize.is_none() {
+        let samples = letters
+            .iter()
+            .map(|letter| Ok(Sampled { sum: samples(ink, std::slice::from_ref(letter))?, paint: primary.clone() }))
+            .collect::<Result<Vec<_>>>()?;
+        (Sampled::appearance(&samples).unwrap_or_default(), Some(samples.into_iter()))
+    } else {
+        (primary.appearance(&samples(ink, &letters)?), None)
+    };
+    let mut primary_samples = primary_samples.into_iter().flatten();
     let parent = d.parent_of(n.id);
     let mut other = vec![];
     // The letters of a group share its color. Each keeps its own samples, since the shapes after the image
@@ -371,7 +382,7 @@ pub(super) fn letters(
             keeps_outline: false,
             image: Some(n.id),
             other: None,
-            sampled: None,
+            sampled: primary_samples.next(),
         });
         *next = next.saturating_add(1);
     }
@@ -386,11 +397,78 @@ pub(super) fn outlines(traced: Vec<tr::TracedPath>) -> Vec<BezPath> {
 /// The letters the ink `parts` make, in the pixels they were traced from: rows from the top,
 /// each from the left. Only the parts whose box `keep` takes count, and `truncated` is set when
 /// those past [`MAX_PARTS`] were left out.
-fn letters_of(parts: Vec<BezPath>, keep: impl Fn(Rect) -> bool, truncated: &mut bool) -> Result<Vec<BezPath>> {
-    let parts = parts.into_iter().filter(|p| keep(p.bounding_box())).collect();
+pub(super) fn letters_of(parts: Vec<BezPath>, keep: impl Fn(Rect) -> bool, truncated: &mut bool) -> Result<Vec<BezPath>> {
+    let mut parts: Vec<_> = parts.into_iter().filter(|p| keep(p.bounding_box())).collect();
+    if let Some(frame) = around_rows(&parts)? {
+        parts.remove(frame);
+    }
     let (parts, cut) = kept_parts(parts, MAX_PARTS)?;
     *truncated |= cut;
     Ok(reading_order(without_specks(grouped(parts))))
+}
+
+/// The largest ink part is a frame when its single rectangular opening contains two separated
+/// rows of smaller parts, each with side-by-side parts. A counter with isolated marks stays in the matcher.
+fn around_rows(parts: &[BezPath]) -> Result<Option<usize>> {
+    let mut frame = None;
+    let mut area = 0.0;
+    for (index, part) in parts.iter().enumerate() {
+        if index % 256 == 0 {
+            vectorcraft_doc::cancel::check()?;
+        }
+        let bounds = part.bounding_box();
+        if bounds.area() > area {
+            frame = Some((index, bounds));
+            area = bounds.area();
+        }
+    }
+    let Some((frame, outer)) = frame else { return Ok(None) };
+    let mut contours = parts[frame].subpaths();
+    let (Some(a), Some(b)) = (contours.next(), contours.next()) else { return Ok(None) };
+    if contours.next().is_some() {
+        return Ok(None);
+    }
+    let (outer_area, hole) = if a.area().abs() >= b.area().abs() { (a.area().abs(), b) } else { (b.area().abs(), a) };
+    let opening = hole.bounding_box();
+    if !usable_box(opening) || outer_area < 0.9 * outer.area() || hole.area().abs() < 0.9 * opening.area() {
+        return Ok(None);
+    }
+    let inside = |b: Rect| b.x0 > opening.x0 && b.y0 > opening.y0 && b.x1 < opening.x1 && b.y1 < opening.y1;
+    let min_height = (opening.height() * 0.06).clamp(1.0, 6.0);
+    let mut inside_parts = Vec::new();
+    // Check at most a trace's worth of outline elements. Without enough evidence the frame remains available for matching.
+    let mut left = MAX_ANCHORS;
+    let work = hole.len().saturating_mul(4);
+    for (index, part) in parts.iter().enumerate().filter(|(index, _)| *index != frame) {
+        if index % 256 == 0 {
+            vectorcraft_doc::cancel::check()?;
+        }
+        let b = part.bounding_box();
+        if b.height() < min_height || b.height() * 2.0 >= opening.height() || !inside(b) {
+            continue;
+        }
+        let Some(remaining) = left.checked_sub(work) else { break };
+        left = remaining;
+        let corners = [(b.x0, b.y0), (b.x1, b.y0), (b.x0, b.y1), (b.x1, b.y1)];
+        if corners.into_iter().all(|(x, y)| hole.winding(kurbo::Point::new(x, y)) != 0) {
+            if inside_parts.len() == MAX_PARTS {
+                return Ok(None);
+            }
+            inside_parts.push((b, ()));
+        }
+    }
+    let mut top_row_bottom = f64::INFINITY;
+    for (bounds, row) in reading_rows(inside_parts) {
+        let left_edge = row.iter().map(|(b, ())| b.x1).fold(f64::INFINITY, f64::min);
+        let right_edge = row.iter().map(|(b, ())| b.x0).fold(f64::NEG_INFINITY, f64::max);
+        if left_edge < right_edge {
+            if top_row_bottom < bounds.y0 {
+                return Ok(Some(frame));
+            }
+            top_row_bottom = top_row_bottom.min(bounds.y1);
+        }
+    }
+    Ok(None)
 }
 
 /// The letters of image `img` (object `n` of `d`) whose middle lies in `area` (document space), as
@@ -987,10 +1065,11 @@ impl InkSum {
         }
     }
 
-    /// The mean color of the samples of `ink`, preferring the solid ones to exclude the blended edges.
-    /// Black, or white for light ink, when there are none.
+    /// The mean color of the samples of `ink`. Use solid samples alone when they make up at least
+    /// half of the ink. A few isolated highlights or dark pixels should not set the whole color.
+    /// Black, or white for light ink, when there are no samples.
     fn color(&self, ink: Ink, space: ImageSampleSpace) -> Color {
-        let [r, g, b, count] = if self.solid[3] > 0 { self.solid } else { self.all };
+        let [r, g, b, count] = if self.solid[3] >= self.all[3].div_ceil(2) { self.solid } else { self.all };
         if count == 0 {
             return if ink.light { Color::rgb8(255, 255, 255) } else { Color::rgb8(0, 0, 0) };
         }
@@ -1027,7 +1106,7 @@ impl InkPaint {
     }
 }
 
-/// What a letter in the other ink of an image adds to the color of its group.
+/// What a letter in an image adds to the color of its group.
 #[derive(Clone)]
 pub(super) struct Sampled {
     sum: InkSum,
@@ -1035,6 +1114,11 @@ pub(super) struct Sampled {
 }
 
 impl Sampled {
+    /// The fill of an uncolorized letter with opaque ink to sample.
+    pub(super) fn fill(&self) -> Option<Paint> {
+        (self.paint.colorize.is_none() && self.sum.all[3] > 0).then(|| Paint::solid(self.sum.color(self.paint.ink, self.paint.space)))
+    }
+
     /// The paint `letters`, those of one group, share. `None` for no letter.
     pub(super) fn appearance<'a>(letters: impl IntoIterator<Item = &'a Self>) -> Option<Appearance> {
         let mut letters = letters.into_iter();

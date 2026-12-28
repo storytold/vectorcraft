@@ -379,6 +379,30 @@ fn cased_type_takes_a_subset_with_the_capitals_it_is_drawn_in() {
     }
 }
 
+/// Type whose accent is a combining mark takes a subset that has the composed letter and no glyph for
+/// the mark.
+#[test]
+fn type_with_a_combining_mark_takes_a_subset_with_the_composed_letter() {
+    let postscript = "PageOnlySans-Bold";
+    let (doc, _) = crate::ai_alone(&editing_copy(postscript)).unwrap();
+    let plain = texts(&doc)[0].runs[0].style.clone();
+    let all_caps = CharStyle { all_caps: true, ..plain.clone() };
+    for (style, subset, taken) in [(&plain, "Hé", true), (&plain, "He", false), (&all_caps, "Hé", false), (&all_caps, "HÉ", true)] {
+        let mut doc = doc.clone();
+        let accented = type_node(&mut doc, Point::new(58.5, 58.5), "He\u{301}", style.clone(), None);
+        let id = accented.id;
+        doc.insert(Some(doc.layers[0].id), usize::MAX, accented).unwrap();
+        PageFonts::of(&page(postscript, subset)).keep_in(&mut doc);
+        let NodeKind::Text(t) = &doc.node(id).unwrap().kind else { panic!("not text") };
+        let case = (style.all_caps, subset);
+        assert_eq!(t.file_fonts.is_some(), taken, "{case:?}");
+        if taken {
+            assert_eq!(file_glyphs(t), (2, 2), "{case:?}");
+            assert!(vectorcraft_text::layout(FontDb::global(), t).glyphs.iter().all(|g| g.gid != 0), "{case:?}");
+        }
+    }
+}
+
 /// The layers match the page's type when the comparison measures both in the font the file carries.
 #[test]
 fn the_untrusted_layer_comparison_measures_type_in_the_font_the_page_carries() {

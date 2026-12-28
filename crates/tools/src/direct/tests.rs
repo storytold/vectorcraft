@@ -5182,6 +5182,33 @@ fn a_handle_dragged_with_cmd_mirrors_and_snaps() {
     assert_eq!((command.as_str(), &v["x"], &v["symmetric"]), ("path.setHandle", &json!(121.0), &json!(true)), "{v}");
 }
 
+/// A dragged direction handle and a dragged anchor land on a ruler guide, locked or not, with Smart
+/// Guides on or off, and follow the pointer once the guides are hidden.
+#[test]
+fn a_dragged_handle_and_anchor_land_on_a_locked_ruler_guide() {
+    let (mut arch_d, arch) = arch_doc();
+    arch_d.add_ruler_guide(&vectorcraft_doc::Guide::new(true, 121.0));
+    let mut whole = Selection::default();
+    whole.set([arch]);
+    let (mut squares, _, b) = two_squares();
+    // Clear of the artboard's center line, which Smart Guides line the anchor up with too.
+    squares.add_ruler_guide(&vectorcraft_doc::Guide::new(true, 260.0));
+    let (p, corner, none) = (paint(), anchors_of(b, &[(0, 0)]), Mods::default());
+    for smart_guides in [true, false] {
+        // Whether the guides can be picked and whether they show, where the handle dragged to x = 120
+        // goes, and how far the anchor dragged from x = 300 to 261 moves.
+        for (guides, guides_visible, handle_x, anchor_dx) in [(true, true, 121.0, -40.0), (false, true, 121.0, -40.0), (false, false, 120.0, -39.0)] {
+            let state = format!("smart guides {smart_guides}, unlocked {guides}, shown {guides_visible}");
+            let c = ToolContext { smart_guides, guides, guides_visible, ..cx(&arch_d, &whole, &p) };
+            let (v, _) = drag(&mut DirectSelectionTool::new(false), &c, (100.0, 250.0), (120.0, 240.0), none);
+            assert_eq!(v["x"], json!(handle_x), "{state}: {v}");
+            let c = ToolContext { smart_guides, guides, guides_visible, ..cx(&squares, &corner, &p) };
+            let (v, _) = drag(&mut DirectSelectionTool::new(false), &c, (300.0, 300.0), (261.0, 240.0), none);
+            assert_eq!(v["dx"], json!(anchor_dx), "{state}: {v}");
+        }
+    }
+}
+
 /// With Cmd/Ctrl-Drag Scales Both Handles in Proportion on, the same drag passes the pointer on as
 /// it is, off the guide, since both handles stay on their lines. Cmd/Ctrl let go, the handle snaps.
 #[test]

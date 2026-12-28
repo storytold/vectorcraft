@@ -130,6 +130,7 @@ impl RecentPreviews {
     }
 
     /// Take finished background probes and update the cache for `recent` without reading files on the calling thread.
+    /// A picture of a file the request being served may not read is dropped, so its icon is drawn.
     pub(super) fn refresh(&mut self, recent: &[RecentFile]) {
         self.collect(recent, Instant::now());
     }
@@ -138,7 +139,7 @@ impl RecentPreviews {
         if craft::ui::runtime::measure::active(&self.ctx) {
             return;
         }
-        let wanted: HashSet<_> = recent.iter().map(|file| file.path.as_path()).filter(|path| holds_preview(path)).collect();
+        let wanted: HashSet<_> = recent.iter().map(|file| file.path.as_path()).filter(|path| holds_preview(path) && may_read(path)).collect();
         let entries = self.entries.get_mut();
         let previous_count = entries.len();
         entries.retain(|path, _| wanted.contains(path.as_path()));
@@ -247,8 +248,7 @@ fn read_version(
     current: impl FnOnce(FileStamp) -> bool,
     stamp_of: impl FnOnce(&Path) -> Option<FileStamp>,
 ) -> Found {
-    let allowed = || check_read(&path.to_string_lossy()).is_ok();
-    if !allowed() {
+    if !may_read(path) {
         return Found::New(Version::default());
     }
     let Some(stamp) = stamp_of(path) else { return Found::New(Version::default()) };
@@ -269,7 +269,7 @@ fn read_version(
     if cancel.is_cancelled() {
         return Found::Keep;
     }
-    if !allowed() {
+    if !may_read(path) {
         return Found::New(Version::default());
     }
     if FileStamp::at(path) != Some(stamp) {
@@ -291,8 +291,18 @@ fn holds_preview(path: &Path) -> bool {
     path.extension().and_then(|ext| ext.to_str()).is_some_and(vectorcraft_format::is_native_or_template_ext)
 }
 
+/// Whether the request being served, or the user when none is, may read `path`. Only a check under read roots looks
+/// the path up.
+fn may_read(path: &Path) -> bool {
+    check_read(&path.to_string_lossy()).is_ok()
+}
+
 impl ThumbSource<ThumbKey> for RecentPreviews {
+    /// A file the request being served may not read is not probed: it has the revision of a file without a preview.
     fn revision(&self, key: &ThumbKey, request: &ThumbRequest) -> Revision {
+        if matches!(key, ThumbKey::Recent(path) if !may_read(path)) {
+            return Revision::default();
+        }
         self.revision_with(key, request.side, Instant::now(), FileStamp::at)
     }
 
