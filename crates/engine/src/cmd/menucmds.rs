@@ -151,7 +151,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Crop Image",
             ["Object"],
             None,
-            "{rect?: [x, y, width, height] | trim?: true (to the pixels that aren't fully transparent, pixel for pixel; an image with none to cut is left as it is, trimmed: false), ppi?: number (without trim: the cropped image's resolution in pixels per inch, resampled from the cut pixels; 1 to 2400, at most the image's own, or 300 for a linked image; default the image's own; a rect over the whole image with a new ppi only resamples it)} crop the selected image (default: to the artboard it sits on); what its Color Mask hides stays hidden; a linked image that shows its preview is an error: embed or relink it first → {id, width, height, trimmed? (with trim), warning? (without trim: as object.rasterize says), warningDetails?: the same warnings as separate strings}",
+            "{rect?: [x, y, width, height] | trim?: true (to the pixels that aren't fully transparent, pixel for pixel; an image with none to cut is left as it is, trimmed: false), ppi?: number (without trim: the cropped image's resolution in pixels per inch, resampled from the cut pixels; 1 to 2400, at most the image's own, or 300 for a linked image; default the image's own; a rect over the whole image with a new ppi only resamples it)} crop the selected image (default: to the artboard it sits on); what its Color Mask hides stays hidden; a linked image that shows its preview is an error: embed or relink it first; the artwork of a Mockup stays where it lies when its photo is cropped, and a crop that leaves the Mockup's surface far off the photo is an error → {id, width, height, trimmed? (with trim), warning? (without trim: as object.rasterize says), warningDetails?: the same warnings as separate strings}",
             has_image,
             crop_image
         ),
@@ -2025,7 +2025,7 @@ fn put_pixels(s: &mut Session, id: NodeId, cut: Cut, shown: Option<MaskPixels>) 
 /// Crop Image's edit: an image of the pixels `own`, `width` × `height` and placed by `xf`, takes the
 /// place of image `id`. `shown` is what the image's color mask shows of it: the mask keeps its
 /// settings and hides those pixels. With `None`, an image that has a color mask takes one made
-/// again for the new pixels ([`super::refresh_color_masks`]).
+/// again for the new pixels ([`super::refresh_color_masks`]). A Mockup's surface stays in place on it.
 fn put_cropped(
     s: &mut Session,
     id: NodeId,
@@ -2045,15 +2045,15 @@ fn put_cropped(
                 masked
             }
         });
-        if let Some(n) = d.node_mut(id) {
-            if let Some(masked) = masked
-                && let Some(m) = n.extras_mut().color_mask.as_deref_mut()
-            {
-                (m.key, m.from) = (masked, key.clone());
-            }
-            n.kind = NodeKind::Image(Box::new(ImageObject { key, width, height, xf, link: None, placement: Default::default(), pixels: None }));
+        let Some(n) = d.node_mut(id) else { return Ok(()) };
+        let before = n.clone();
+        if let Some(masked) = masked
+            && let Some(m) = n.extras_mut().color_mask.as_deref_mut()
+        {
+            (m.key, m.from) = (masked, key.clone());
         }
-        Ok(())
+        n.kind = NodeKind::Image(Box::new(ImageObject { key, width, height, xf, link: None, placement: Default::default(), pixels: None }));
+        super::mockup::photo_cropped(d, &before)
     })
 }
 

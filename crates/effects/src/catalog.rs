@@ -448,7 +448,7 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "artistic.cutout",
             "Cutout…",
             ARTISTIC,
-            "{levels: 2..8 (4; steps per colour channel: more levels, more flat colours), edgeSimplicity: 0..10 (4; simpler, smoother edges), edgeFidelity: 1..3 (2; keeps more of the edges' detail)} redraws the object as flat pieces of coloured paper, each piece painted in the average colour that falls into it, keeping its coverage. Original visual approximation; chosen VectorCraft defaults.",
+            "{levels: 2..8 (4; how many steps of tone the object is cut into), edgeSimplicity: 0..10 (4; simpler outlines, and small pieces join their neighbors), edgeFidelity: 1..3 (2; outlines closer to the art)} redraws the object as flat, straight-sided pieces of colored paper, one for each area of one tone (the mean of red, green and blue) in the average color of that area, keeping its coverage. Original visual approximation; chosen VectorCraft defaults.",
             json!({"levels": 4.0, "edgeSimplicity": 4.0, "edgeFidelity": 2.0}),
         ),
         r(

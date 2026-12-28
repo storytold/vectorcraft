@@ -174,7 +174,7 @@ fn parallelogram(im: &ImageObject, q: &[Point; 4]) -> Option<Affine> {
 }
 
 /// The homography taking the unit square's corners (0,0), (1,0), (1,1), (0,1) to `q`.
-fn square_to(q: &[Point; 4]) -> Homography {
+pub(crate) fn square_to(q: &[Point; 4]) -> Homography {
     let [p0, p1, p2, p3] = *q;
     let (sx, sy) = (p0.x - p1.x + p2.x - p3.x, p0.y - p1.y + p2.y - p3.y);
     let (dx1, dx2, dy1, dy2) = (p1.x - p2.x, p3.x - p2.x, p1.y - p2.y, p3.y - p2.y);
