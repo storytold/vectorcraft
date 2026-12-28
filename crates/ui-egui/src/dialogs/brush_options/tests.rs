@@ -565,6 +565,61 @@ fn art_pictures_use_the_documents_patterns_and_symbols() {
     }
 }
 
+/// A menu field refuses a value its menu does not offer, and a number field refuses a value that is not a number. The
+/// dialog keeps the values it had, and OK changes nothing.
+#[test]
+fn values_a_field_does_not_offer_are_refused() {
+    let mut app = app();
+    for (brush, key, bad) in [
+        ("6 pt. Flat", "sizeMode", json!("wobble")),
+        ("6 pt. Flat", "angleMode", json!("stylusWheel")),
+        ("6 pt. Flat", "sizeVariation", json!("wide")),
+        ("Bristle Round", "shape", json!("wobble")),
+        ("Bristle Round", "density", json!("thick")),
+        ("Confetti", "spacingMode", json!("wobble")),
+        ("Confetti", "sizeMax", json!(null)),
+        ("Confetti", "hueJitter", json!("much")),
+        ("Arrow", "widthMode", json!("random")),
+        ("Arrow", "width", json!("wide")),
+        ("Arrow", "direction", json!("sideways")),
+        ("Diamonds", "scaleMode", json!("random")),
+        ("Diamonds", "innerCornerTile", json!("autoWobble")),
+        ("Diamonds", "outerCornerTile", json!("pattern:Missing")),
+        ("Diamonds", "outerCornerTile", json!("original")),
+        ("Diamonds", "innerCornerTile", json!(null)),
+        ("Diamonds", "sideTile", json!("Missing")),
+        ("Diamonds", "startTile", json!("autoBetween")),
+    ] {
+        let saved = app.run("brush.get", json!({ "name": brush })).unwrap();
+        open(&mut app, brush);
+        let (before, id, ctx) = (json!(fields_of(&app)), open_id(&app), ctx(&app));
+        let refused = app.dialogs().unwrap().with(|host| host.set_json_field(&ctx, id, key, bad.clone()));
+        assert_eq!(refused, Err(FieldRefusal::Rejects(&bad).message(key)), "{brush}");
+        assert_eq!(json!(fields_of(&app)), before, "{brush} {key}");
+        confirm(&mut app).unwrap();
+        assert_eq!(app.run("brush.get", json!({ "name": brush })).unwrap(), saved, "{brush} {key}");
+    }
+}
+
+/// An empty tile value goes back to the brush's own tile, and a menu field takes the value it holds, so the values read
+/// from the dialog can be set again.
+#[test]
+fn a_tile_takes_empty_and_a_menu_takes_the_value_it_holds() {
+    let mut app = app();
+    app.run("brush.options", json!({"name": "6 pt. Flat", "params": {"modes": ["stylusWheel", "fixed", "fixed"]}})).unwrap();
+    open(&mut app, "6 pt. Flat");
+    assert_eq!(fields_of(&app).text("angleMode"), Some("stylusWheel"), "a mode the menu does not offer");
+    set(&mut app, json!({"angleMode": "stylusWheel"}));
+    assert_eq!(fields_of(&app).text("angleMode"), Some("stylusWheel"));
+    cancel(&mut app);
+
+    open(&mut app, "Chain");
+    set(&mut app, json!({"innerCornerTile": "autoSliced"}));
+    assert_eq!(brush_art_options::tile_choice(&fields_of(&app), "innerCornerTile"), "autoSliced");
+    set(&mut app, json!({"innerCornerTile": ""}));
+    assert_eq!(brush_art_options::tile_choice(&fields_of(&app), "innerCornerTile"), "original");
+}
+
 /// Each corner tile has a menu: Original (only when the brush has corner art), None and the four
 /// automatic tiles. An empty tile key is the brush's own tile; a pick is kept, even a None or the
 /// value already shown.

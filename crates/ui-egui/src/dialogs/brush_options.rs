@@ -29,6 +29,7 @@
 use std::sync::{Arc, Mutex, PoisonError};
 
 use craft::ui::contract::{Bind, Entry, Props as _, Show as _, ShowContainer as _, WrapWidth};
+use craft::ui::dialog::FieldRefusal;
 use craft::ui::display::{Picture, PictureSize};
 use craft::ui::form::{Field, FieldDecimals, SliderField, SliderFieldLayout};
 use craft::ui::layout_components::{Row, Stack};
@@ -510,6 +511,28 @@ pub(super) fn clamped(fields: &DialogFields, key: &str, (lo, hi): (f64, f64)) ->
     fields.number(key).unwrap_or(lo).clamp(lo, hi)
 }
 
+/// Sets number field `key` to `value` from outside its row, and refuses a value that is not a number.
+pub(super) fn set_number(f: &mut DialogFields, key: &str, value: Value) -> Result<(), String> {
+    f.set(key, value.as_f64().ok_or_else(|| FieldRefusal::Rejects(&value).message(key))?);
+    Ok(())
+}
+
+/// Sets menu field `key` to `value` from outside its row: one of `ids`, or the id the field holds. Any other value is
+/// refused.
+pub(super) fn set_choice<'a>(f: &mut DialogFields, key: &str, value: &Value, ids: impl IntoIterator<Item = &'a str>) -> Result<(), String> {
+    let id = value.as_str().filter(|id| f.text(key) == Some(*id) || ids.into_iter().any(|offered| offered == *id));
+    f.set(key, id.ok_or_else(|| FieldRefusal::Rejects(value).message(key))?);
+    Ok(())
+}
+
+/// Sets field `key` of a row with a variation from outside the row: the menu of [`mode_key`] or a number.
+pub(super) fn set_varied(f: &mut DialogFields, key: &str, value: Value) -> Result<(), String> {
+    match key.strip_suffix("Mode") {
+        Some(of) => set_choice(f, key, &value, Variation::offered(of == "size").iter().map(|mode| mode.id())),
+        None => set_number(f, key, value),
+    }
+}
+
 /// The Calligraphic brush the fields describe.
 fn calligraphic(d: &DialogFields) -> Calligraphic {
     let value = |i: usize| CALLI.get(i).zip(Calligraphic::RANGES.get(i)).map_or(0.0, |((key, ..), r)| clamped(d, key, *r));
@@ -616,13 +639,7 @@ fn bristle_shape_row() -> Param {
         shown.response.clone()
     })
     .opens_with("roundPoint")
-    .on_set(|f: &mut DialogFields, key: &str, value: Value| {
-        let Some(id) = value.as_str().filter(|id| SHAPES.iter().any(|(s, _)| s == id)) else {
-            return Err(craft::ui::dialog::FieldRefusal::Rejects(&value).message(key));
-        };
-        f.set(key, id);
-        Ok(())
-    })
+    .on_set(|f: &mut DialogFields, key: &str, value: Value| set_choice(f, key, &value, SHAPES.iter().map(|(id, _)| *id)))
 }
 
 /// A Bristle slider, kept within `range` while typed or dragged. A custom row: a value set by command
@@ -642,6 +659,7 @@ fn bristle_slider(key: &'static str, label: &'static str, range: (f64, f64)) -> 
         }
         shown.edit.response.clone()
     })
+    .on_set(set_number)
 }
 
 /// One Calligraphic value: its number, the mode of its variation, and (enabled while the mode is not
@@ -688,6 +706,7 @@ fn variation_row(key: &'static str, label: Label, suffix: &'static str, decimals
         shown.output
     })
     .companions(companions)
+    .on_set(set_varied)
     .full_width()
 }
 
