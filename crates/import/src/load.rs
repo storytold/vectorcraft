@@ -97,12 +97,13 @@ fn too_large_note_within(bytes: &[u8], allowance: u64) -> Option<String> {
 
 /// What Open, Place and the Links panel say of encoded image `bytes`: that the image is shown at
 /// reduced size when the renderer decodes it smaller ([`vectorcraft_render::reduced_size`]),
-/// nothing when the renderer reads it at its own size a row at a time, otherwise a note if the
-/// image exceeds the allowance.
+/// nothing when the renderer reads it at its own size a row at a time, or in tiles where it is
+/// enlarged ([`vectorcraft_render::drawn_in_tiles`]), otherwise a note if the image exceeds the
+/// allowance.
 pub fn size_note(bytes: &[u8]) -> Option<String> {
     let Some(drawn) = vectorcraft_render::reduced_size(bytes) else { return too_large_note(bytes) };
     let (w, h) = vectorcraft_doc::header_size(bytes)?;
-    (drawn != (w, h)).then(|| format!("an image of {w} × {h} pixels is shown at reduced size"))
+    (drawn != (w, h) && !vectorcraft_render::drawn_in_tiles(bytes)).then(|| format!("an image of {w} × {h} pixels is shown at reduced size"))
 }
 
 /// Whether `bytes` start as a file in a format [`raster_image`] reads, whether or not the rest of
@@ -150,7 +151,9 @@ pub fn is_raster_image(bytes: &[u8]) -> bool {
 /// A Targa file, which starts with no signature, is recognized by its header
 /// ([`super::tgaread::is_targa`]) and becomes RGBA with the transparency it stores
 /// ([`super::tgaread::fix_alpha`]). An image stored as PNG whose decoded samples, or whose pixels
-/// as RGBA, need more than [`raster_allowance`] is refused as too large to draw.
+/// as RGBA, need more than [`raster_allowance`] is refused as too large to draw, except that an upright
+/// gray or RGB TIFF is then read a group of strips or rows of tiles at a time
+/// ([`super::large_tiff::image`]).
 /// A TIFF with more strips or tiles than the decoder can count
 /// ([`vectorcraft_doc::cmyk::oversized_tiff`]) is refused as too large to draw. JPEG XL images are
 /// read with [`jxlread`] and stored as PNG, with the ICC profile their colors are left in.
@@ -235,19 +238,24 @@ fn box_image(bytes: &[u8], ppi: Option<(f64, f64)>, allowance: u64) -> Result<Ra
 
 /// [`raster_image`] of `bytes`, which `shared` holds when the image may keep them without a copy,
 /// read within `most` bytes when [`raster_allowance`] is more.
-fn read_raster(bytes: &[u8], shared: Option<&std::sync::Arc<Vec<u8>>>, most: u64) -> Result<RasterImage> {
+pub(super) fn read_raster(bytes: &[u8], shared: Option<&std::sync::Arc<Vec<u8>>>, most: u64) -> Result<RasterImage> {
     let mut img = decode_raster(bytes, shared, most)?;
     if img.note.is_none() {
-        img.note = match vectorcraft_doc::cmyk::tiff_channels_left_out(bytes) {
-            0 => None,
-            1 => Some("an extra channel of this TIFF image isn't shown".into()),
-            n => Some(format!("{n} extra channels of this TIFF image aren't shown")),
-        };
+        img.note = tiff_channels_note(bytes);
     }
     Ok(img)
 }
 
-/// [`read_raster`] without a note of the channels a TIFF's readers leave out.
+/// Describe the extra channels left out of a TIFF.
+pub(super) fn tiff_channels_note(bytes: &[u8]) -> Option<String> {
+    match vectorcraft_doc::cmyk::tiff_channels_left_out(bytes) {
+        0 => None,
+        1 => Some("an extra channel of this TIFF image isn't shown".into()),
+        n => Some(format!("{n} extra channels of this TIFF image aren't shown")),
+    }
+}
+
+/// Decode the image and attach any notes from its decoder.
 fn decode_raster(bytes: &[u8], shared: Option<&std::sync::Arc<Vec<u8>>>, most: u64) -> Result<RasterImage> {
     if super::pcraftread::is_pcraft(bytes) {
         return super::pcraftread::image(bytes);
@@ -276,7 +284,7 @@ fn decode_raster(bytes: &[u8], shared: Option<&std::sync::Arc<Vec<u8>>>, most: u
     use ImageFormat as F;
     // A photo whose EXIF orientation turns or flips it (a camera held upright) is stored as it is
     // seen, so it places the way it was taken (#4284); the others keep their own bytes.
-    let orientation = matches!(kind, F::Png | F::Jpeg | F::Gif | F::WebP | F::Tiff).then(|| vectorcraft_doc::cmyk::exif_orientation(bytes)).flatten();
+    let orientation = raster_orientation(bytes, kind);
     let turned = orientation.is_some();
     // The resolution describes the stored pixels; a quarter turn swaps its axes.
     let quarter = orientation.is_some_and(|o| o.to_exif() >= 5);
@@ -302,6 +310,15 @@ fn decode_raster(bytes: &[u8], shared: Option<&std::sync::Arc<Vec<u8>>>, most: u
         let img = stored(kept, kind.mime_type(), size, ppi)?;
         // A TIFF kept here is a CMYK one.
         return Ok(if kind == F::Tiff { cmyk_written_again(img, bytes) } else { img });
+    }
+    // An image read for its pixels, within `most`, has to be whole.
+    if kind == F::Tiff
+        && !turned
+        && most == u64::MAX
+        && past_one_part(bytes, allowance)
+        && let Some(img) = super::large_tiff::image(bytes, ppi, allowance)?
+    {
+        return Ok(img);
     }
     let extra_samples = || vectorcraft_doc::cmyk::extra_samples_tiff_srgb(bytes, most);
     // The ICC profile of the samples the image decoder reads; the other readers give sRGB pixels.
@@ -329,12 +346,8 @@ fn decode_raster(bytes: &[u8], shared: Option<&std::sync::Arc<Vec<u8>>>, most: u
                 } else {
                     vectorcraft_doc::decode::decode_image(kind, bytes, allowance).map_err(err)?
                 };
-                // A profile the decoder can't read leaves the image without one. A TIFF's profile is
-                // read by the TIFF reader, as before, for the first page of a file that is not a
-                // BigTIFF. That of a BigTIFF, also in colors that reader doesn't take, or of a later
-                // page, shown when the first is a reduced copy, is the decoder's.
-                let first_page = || craft_image_codecs::tiff_info(bytes).is_ok_and(|info| !info.big_tiff && info.default_page() == Some(0));
-                icc = if kind == F::Tiff && first_page() { vectorcraft_doc::cmyk::tiff_icc_profile(bytes) } else { profile };
+                // A profile the decoder can't read leaves the image without one.
+                icc = if kind == F::Tiff { tiff_profile(bytes, profile) } else { profile };
                 img
             }
         },
@@ -347,6 +360,24 @@ fn decode_raster(bytes: &[u8], shared: Option<&std::sync::Arc<Vec<u8>>>, most: u
         other => D::ImageRgba8(other.into_rgba8()),
     };
     samples_png(img, icc, shown_ppi)
+}
+
+/// Does TIFF `bytes` hold an image that takes more than `allowance` bytes, as decoded or as RGBA, and
+/// that may be read in parts ([`vectorcraft_doc::reads_in_parts`])?
+fn past_one_part(bytes: &[u8], allowance: u64) -> bool {
+    header_layout(bytes).is_some_and(|(_, w, h, per_pixel)| {
+        let pixels = u64::from(w) * u64::from(h);
+        pixels.saturating_mul(per_pixel.max(4)) > allowance && vectorcraft_doc::reads_in_parts(bytes, pixels)
+    })
+}
+
+/// The ICC profile of the image TIFF `bytes` are shown as, for which the image decoder gives `decoded`.
+/// The TIFF reader reads that of the first page of a file that is not a BigTIFF. That of a BigTIFF, also
+/// in colors that reader doesn't take, or of a later page, shown when the first is a reduced copy, is
+/// the decoder's.
+pub(super) fn tiff_profile(bytes: &[u8], decoded: Option<Vec<u8>>) -> Option<Vec<u8>> {
+    let first_page = craft_image_codecs::tiff_info(bytes).is_ok_and(|info| !info.big_tiff && info.default_page() == Some(0));
+    if first_page { vectorcraft_doc::cmyk::tiff_icc_profile(bytes) } else { decoded }
 }
 
 /// [`as_png`] of `img`, leaving out an ICC profile `icc` its PNG can't carry ([`png_takes_icc`],
@@ -804,8 +835,23 @@ pub fn file_clipped(d: &mut Document, image: Node, clip: Option<craft_geom::Path
 /// as they are after reading only their header, or a `.pcraft` document, whose full-size composite
 /// or preview it keeps the same way.
 pub fn kept_unread(bytes: &[u8]) -> bool {
-    use craft_image_codecs::Format as F;
-    matches!(craft_image_codecs::detect(bytes), Some(F::Png | F::Jpeg | F::Gif | F::WebP)) || is_pcraft(bytes)
+    craft_image_codecs::detect(bytes).is_some_and(keeps_encoded_kind) || is_pcraft(bytes)
+}
+
+/// Whether an image of `kind` keeps the bytes of its file when it isn't turned.
+fn keeps_encoded_kind(kind: ImageFormat) -> bool {
+    use ImageFormat as F;
+    matches!(kind, F::Png | F::Jpeg | F::Gif | F::WebP)
+}
+
+/// The EXIF orientation that turns or flips the image `bytes` of `kind`.
+fn raster_orientation(bytes: &[u8], kind: ImageFormat) -> Option<image::metadata::Orientation> {
+    (keeps_encoded_kind(kind) || kind == ImageFormat::Tiff).then(|| vectorcraft_doc::cmyk::exif_orientation(bytes)).flatten()
+}
+
+/// Whether the raster reader keeps the encoded image without decoding its pixels.
+pub(super) fn keeps_without_pixels(bytes: &[u8]) -> bool {
+    craft_image_codecs::detect(bytes).is_some_and(|kind| keeps_encoded_kind(kind) && raster_orientation(bytes, kind).is_none())
 }
 
 /// `blob`, an image [`raster_image`] read from a file, ready to keep. When `unread` (the

@@ -11,7 +11,7 @@ use craft::ui::runtime::commands::CommandStates;
 use serde_json::{Value, json};
 use vectorcraft_engine::Session;
 
-use super::asset_export::{menu_rows, menu_states};
+use super::asset_export::{menu_rows, menu_states, resolve_export_folder};
 use crate::dialogs::ExportForScreensDialog;
 use crate::tests::panel_harness::Panel;
 use crate::{Services, VectorcraftApp};
@@ -103,6 +103,52 @@ fn the_rows_are_the_shared_export_settings() {
     let log = log.borrow();
     assert_eq!(log.len(), 1);
     assert_eq!(log[0].0, "Untitled-1.zip");
+}
+
+/// In a document without export settings the panel shows and exports with the settings of the last Export for Screens, as
+/// that window does; a change of the rows starts from them.
+#[test]
+fn a_new_document_takes_the_settings_of_the_last_export_for_screens() {
+    let (mut app, log, [a, _]) = app(true);
+    app.run("assets.add", json!({"ids": [a]})).unwrap();
+    let mut p = panel(app);
+    assert_eq!(check(&p, SUBFOLDERS, json!({})), Some(true));
+    let last = json!({"formats": [{"format": "svg", "scale": "1x", "suffix": "-last"}], "folders": "none", "subfolders": false, "prefix": "x-"});
+    p.app().session.keep_screen_export(last.as_object().unwrap().clone());
+    p.frame();
+    assert!(p.shows_value("-last"), "the open panel shows them");
+    assert_eq!(check(&p, SUBFOLDERS, json!({})), Some(false));
+    p.click("Export");
+    {
+        let log = log.borrow();
+        let [(name, _)] = log.as_slice() else { panic!("one file") };
+        assert!(name.starts_with("x-") && name.ends_with("-last.svg"), "{name}");
+    }
+    p.app().run("file.new", json!({"width": 50, "height": 50})).unwrap();
+    p.frame();
+    p.click("+ Add Scale");
+    let saved = settings(&p);
+    assert_eq!((saved["formats"].as_array().map(Vec::len), &saved["formats"][0]["suffix"]), (Some(2), &json!("-last")), "{saved}");
+}
+
+#[test]
+fn export_resolves_the_picked_document_and_remembered_folders_in_order() {
+    let (mut app, ..) = app(false);
+    let session = &mut app.session;
+    let folder = std::path::absolute("/work/clients").unwrap();
+    let resolve = |session: &Session, picked: Option<String>| resolve_export_folder(session, &session.screen_export_settings(), picked);
+    let last = json!({"folder": "/last", "documentFolder": true});
+    session.keep_screen_export(last.as_object().unwrap().clone());
+    assert_eq!(resolve(session, None).as_deref(), Some("/last"));
+
+    session.active_mut().unwrap().path = Some(folder.join("logo.vectorcraft").to_string_lossy().into_owned());
+    assert_eq!(resolve(session, Some("/picked".into())).as_deref(), Some("/picked"));
+    assert_eq!(resolve(session, None), Some(folder.to_string_lossy().into_owned()));
+
+    session.prefs.last_screen_export.insert("documentFolder".into(), json!(false));
+    assert_eq!(resolve(session, None).as_deref(), Some("/last"));
+    session.prefs.last_screen_export.remove("folder");
+    assert_eq!(resolve(session, None), vectorcraft_engine::cmd::fileio::export_folder());
 }
 
 /// The panel menu applies and saves presets, and lists presets imported while it is open.

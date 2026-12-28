@@ -8,6 +8,17 @@ use crate::*;
 
 include!("support/package.rs");
 
+/// Package writes nothing when the native document cannot be saved.
+#[test]
+fn package_refuses_to_write_an_oversized_document() {
+    let dir = Folder::new("package-too-much-art");
+    let mut s = session();
+    save(&mut s, &dir.file("drawing.vectorcraft"));
+    let err = vectorcraft_format::with_save_node_budget(0, || s.execute("file.package", &json!({"folder": dir.file("out")}))).unwrap_err();
+    assert!(err.to_string().contains(&vectorcraft_format::FormatError::TooMuchArt.to_string()), "{err}");
+    assert!(!dir.0.join("out").exists());
+}
+
 #[test]
 fn package_copies_the_files_a_linked_eps_files_native_document_places_beside_it() {
     let dir = Folder::new("package-placed-eps-links");

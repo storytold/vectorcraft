@@ -232,4 +232,12 @@ fn curvature_tool_clicks_in_a_turned_key_keep_the_points_where_they_are() {
         assert_eq!(s.doc().unwrap().doc.parent_of(id), Some(key));
         assert_at(&drawn(&s, id), &clicks[..=i], "the points clicked");
     }
+    // After Undo the next click goes on from the points left.
+    s.execute("edit.undo", &json!({})).unwrap();
+    let next = Point::new(190.0, 200.0);
+    for kind in [PointerKind::Down, PointerKind::Up] {
+        s.pointer(&PointerEvent::new(kind, next.x, next.y), v).unwrap();
+    }
+    let id = s.doc().unwrap().selection.objects[0];
+    assert_at(&drawn(&s, id), &[clicks[0], clicks[1], next], "the points left and the one clicked");
 }

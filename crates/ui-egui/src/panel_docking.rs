@@ -68,6 +68,8 @@ const GLYPHS_MIN_HEIGHT: f32 = 260.0;
 const GLYPHS_DEFAULT_HEIGHT: f32 = 360.0;
 /// The panels with a scrolling list or form between fixed parts, which need [`GLYPHS_MIN_HEIGHT`].
 const BROWSERS: [&str; 4] = ["glyphs", crate::panels::FONTS_ID, crate::panels::ARTCRAFT_LIBRARY_ID, crate::artcraft_generate::ID];
+/// The panels whose body is a framework `Panel`, which has the panel padding itself. The library panels are too.
+const FRAMED_PANELS: [&str; 5] = ["colorGuide", "graphicStyles", "libraries", "symbols", crate::panels::links::ID];
 
 // PLAN: the sheet deletes HEADLESS_AREA, but a command run before the dock first drew (headless, or before the first frame) still needs an area to float into.
 /// The area a command floats into before the dock area ever drew.
@@ -1971,6 +1973,10 @@ pub(crate) fn floating_size(panel: &str) -> egui::Vec2 {
         "imageTrace" => egui::vec2(260.0, 460.0),
         // Tall enough to show the CMYK sliders and the room of a full list of Recent Colors.
         "color" => egui::vec2(260.0, 440.0),
+        // Wide enough for two fields beside each other, and for the size buttons of Glyphs beside its slider.
+        "character" | "transform" | "glyphs" => egui::vec2(300.0, 360.0),
+        // Wide enough for its three buttons on one line in English.
+        "colorEffects" => egui::vec2(280.0, 360.0),
         crate::addons::packaging::preview::ID => egui::vec2(520.0, 440.0),
         // Tall enough to show its asset list and, in the lower half it gives them, the export settings of a 3D asset
         // above the Export button. A shorter dock area caps the window at its height.
@@ -2161,8 +2167,9 @@ impl PanelSpecs<String> for Specs {
         let spec =
             if browser { spec.heights(DockHeights::new(GLYPHS_DEFAULT_HEIGHT).compact(GLYPHS_MIN_HEIGHT).fill(GLYPHS_DEFAULT_HEIGHT)) } else { spec };
         // The Fonts, ArtCraft Library and Generate Image panels pad their own parts and draw their rules to the group's
-        // edges.
-        let pads_itself = browser && panel != "glyphs";
+        // edges. A framed panel's frame pads its body and its footer.
+        let pads_itself =
+            (browser && panel != "glyphs") || FRAMED_PANELS.contains(&panel.as_str()) || crate::panels::library_panel::parse(panel).is_some();
         let spec = if pads_itself { spec.body_pad(Pad::None) } else { spec };
         let spec = if panel == "color" { spec.flyout_growth(self.color_growth) } else { spec };
         // A flyout holds the shown panel's minimum width only when that panel asks for a flyout width.

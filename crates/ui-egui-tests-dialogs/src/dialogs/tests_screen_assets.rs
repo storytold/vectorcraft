@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use vectorcraft_engine::{Prefs, Session};
 
 use super::export_for_screens;
-use super::tests_export::{cancel, frame, kind, set, try_confirm};
+use super::tests_export::{cancel, fields, frame, kind, set, try_confirm};
 use super::tests_screens::{Log, Window, field, files_under, zip_names};
 use crate::tests::panel_harness::Panel;
 use crate::{Services, VectorcraftApp};
@@ -156,6 +156,21 @@ fn the_assets_tab_exports_meshes_beside_pictures() {
     assert!(log.borrow().is_empty(), "Open Location is off");
     let saved = app.run("document.exportSettings", json!({})).unwrap()["settings"].clone();
     assert_eq!((&saved["folders"], &saved["openLocation"]), (&json!("rows"), &json!(false)), "{saved}");
+}
+
+#[test]
+fn meshes_and_pictures_use_the_documents_folder() {
+    let (mut app, ..) = solid_and_flat(false, "obj");
+    let folder = std::path::absolute("/work/clients").unwrap().join("assets");
+    app.session.active_mut().unwrap().path = Some(folder.join("logo.vectorcraft").to_string_lossy().into_owned());
+    open_assets_tab(&mut app);
+    set(&mut app, "folder", json!("/last"));
+    set(&mut app, "documentFolder", json!(true));
+    let fields = fields(&app);
+    let export_for_screens::Exports { meshes, pictures } = export_for_screens::params(&app, fields.as_object().unwrap()).unwrap();
+    let expected = json!(folder.to_string_lossy());
+    assert_eq!(meshes.unwrap()["folder"], expected);
+    assert_eq!(pictures.unwrap()["folder"], expected);
 }
 
 /// With 3D assets alone checked, the format rows and the pictures' names and sub-folders are off, the presets menu stays

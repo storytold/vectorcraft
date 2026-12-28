@@ -343,6 +343,34 @@ fn document_command_status_translates_each_import_warning() {
     assert_eq!(super::status_bar::status_message(&app), crate::i18n::message(de, &summary));
 }
 
+/// A notice added to the message in the status bar goes before it, and each of them is translated by itself. The first
+/// notice in an empty status bar is the whole message.
+#[test]
+fn an_added_notice_goes_before_the_message_and_is_translated_by_itself() {
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    let de = crate::i18n::Lang::from_code("de").unwrap();
+    let notices = ["fonts not copied: Example Sans", "Sent to Office", "fonts not copied: Example Serif"];
+    app.status("");
+    for (i, notice) in notices.iter().enumerate().rev() {
+        app.status_first(*notice);
+        assert_eq!(app.ui.status, notices[i..].join("; "));
+    }
+    let german = notices.map(|notice| crate::i18n::message(de, notice));
+    assert_ne!(german[0], notices[0], "the fixture has a translated notice");
+    crate::i18n::set_current(de);
+    let shown = super::status_bar::status_message(&app);
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    assert_eq!(shown, german.join("; "));
+    // A later message replaces them all, and a notice added to it joins only that one.
+    app.status(notices[1]);
+    app.status_first(notices[0]);
+    assert_eq!(app.ui.status, notices[..2].join("; "));
+    // Also when that message was written to the state itself.
+    app.ui.status = notices[2].into();
+    app.status_first(notices[0]);
+    assert_eq!(app.ui.status, [notices[0], notices[2]].join("; "));
+}
+
 /// A print receipt and the warnings after it are translated one by one: the receipt's own
 /// placeholder does not take in the warnings.
 #[test]

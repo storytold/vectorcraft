@@ -1,4 +1,5 @@
 use super::{EngineError, Result, Session, Value, bad, json};
+use vectorcraft_doc::source::SourceError;
 use vectorcraft_plugins::import::{self, Mode};
 
 // ---------- the file system (none on the web, where commands take and return bytes) ----------
@@ -441,6 +442,7 @@ fn decode_past(data: &str, limit: usize) -> Result<Option<Vec<u8>>> {
 }
 
 pub(super) fn check_document_data_for(name: &str, data: &str, limit: usize, mode: Option<Mode>) -> Result<()> {
+    check_document_data_memory(data, WHOLE_STEP)?;
     if let Some(max) = importer_probe(name, limit, mode)
         && decode_past(data, max)?.is_some_and(|prefix| past_importer_limit(name, &prefix, mode))
     {
@@ -462,6 +464,53 @@ pub fn read_document_stream(name: &str, stream: impl std::io::Read, limit: usize
     read_document_stream_for(name, stream, limit, None)
 }
 
+/// How much of a file can be read whole before checking free memory.
+const WHOLE_STEP: usize = 512 << 20;
+
+fn check_document_data_memory(data: &str, step: usize) -> Result<()> {
+    use vectorcraft_doc::source::{free_memory, need_memory};
+    if data.len() / 4 * 3 > step && free_memory().is_some() {
+        let decoded = vectorcraft_format::base64_decoded_len(data);
+        if decoded > step as u64 {
+            need_memory(decoded)?;
+        }
+    }
+    Ok(())
+}
+
+/// Reads up to `step` bytes before checking memory. Then grows by an eighth of the bytes held,
+/// with a minimum of `step / 8` and one byte. Checks the full new capacity while the old one is live.
+fn read_rest(mut stream: impl std::io::Read, bytes: &mut Vec<u8>, step: usize) -> std::io::Result<()> {
+    use std::io::Read;
+    use vectorcraft_doc::source::{SourceError, free_memory, need_memory};
+    let full = |e: String| std::io::Error::new(std::io::ErrorKind::OutOfMemory, e);
+    // Free memory that can no longer be read during the read is an error too.
+    let known = free_memory().is_some();
+    loop {
+        let read = if bytes.len() < step {
+            step - bytes.len()
+        } else {
+            // A file that ends here needs no more memory.
+            let mut next = Vec::new();
+            if stream.by_ref().take(1).read_to_end(&mut next)? == 0 {
+                return Ok(());
+            }
+            let more = (bytes.len() / 8).max(step / 8).max(1);
+            if bytes.capacity() - bytes.len() < more {
+                if known {
+                    need_memory((bytes.len() as u64).saturating_add(more as u64)).map_err(|e| full(e.to_string()))?;
+                }
+                bytes.try_reserve_exact(more).map_err(|_| full(SourceError::Memory.to_string()))?;
+            }
+            bytes.append(&mut next);
+            more - 1
+        };
+        if stream.by_ref().take(read as u64).read_to_end(bytes)? < read {
+            return Ok(());
+        }
+    }
+}
+
 /// Use the same open stream for the probe and any bounded importer continuation.
 pub fn read_document_stream_for(name: &str, mut stream: impl std::io::Read, limit: usize, mode: Option<Mode>) -> std::io::Result<Vec<u8>> {
     use std::io::Read;
@@ -472,7 +521,8 @@ pub fn read_document_stream_for(name: &str, mut stream: impl std::io::Read, limi
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, import::too_large().to_string()));
         }
     }
-    stream.by_ref().take((limit as u64).saturating_add(1).saturating_sub(bytes.len() as u64)).read_to_end(&mut bytes)?;
+    let left = (limit as u64).saturating_add(1).saturating_sub(bytes.len() as u64);
+    read_rest(stream.by_ref().take(left), &mut bytes, WHOLE_STEP)?;
     if bytes.len() > limit {
         let cap = document_prefix_limit(name, &bytes, mode)?;
         if let Some(max) = cap.or_else(|| importer_reach(name, limit, mode)) {
@@ -484,7 +534,7 @@ pub fn read_document_stream_for(name: &str, mut stream: impl std::io::Read, limi
                 return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, import::too_large().to_string()));
             }
         }
-        stream.read_to_end(&mut bytes)?;
+        read_rest(stream, &mut bytes, WHOLE_STEP)?;
     }
     Ok(bytes)
 }
@@ -538,10 +588,15 @@ pub(super) fn read_file_with(path: &str, document: bool, mode: Option<Mode>) -> 
         return Err(e);
     }
     let mut stream = file.take(cap.map_or(u64::MAX, |n| (n as u64).saturating_add(1)));
-    let bytes = if document && cap.is_none_or(|n| n > super::freehand_input_limit()) {
-        read_document_stream_for(path, stream, super::freehand_input_limit(), mode).map_err(|e| EngineError::Other(format!("{path}: {e}")))?
+    // A read that stops before the limits of FreeHand drawings and importers needs no probe for them.
+    let limit = super::freehand_input_limit();
+    let bytes = if document && cap.is_none_or(|n| n > limit.min(import::MAX_INPUT_BYTES)) {
+        read_document_stream_for(path, stream, limit, mode).map_err(|e| EngineError::Other(format!("{path}: {e}")))?
     } else {
+        // One more than the file holds, so the read that finds its end doesn't grow the buffer.
         let mut bytes = Vec::new();
+        let space = usize::try_from(meta.len()).unwrap_or(usize::MAX).saturating_add(1);
+        bytes.try_reserve_exact(space).map_err(|_| EngineError::Other(format!("{path}: {}", vectorcraft_doc::source::SourceError::Memory)))?;
         stream.read_to_end(&mut bytes).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
         bytes
     };
@@ -573,6 +628,26 @@ pub(super) fn open_document_file(path: &str) -> Result<Option<super::reader::Ope
 /// No file: the browser hands the bytes of a file over.
 #[cfg(target_arch = "wasm32")]
 pub(super) fn open_document_file(_: &str) -> Result<Option<super::reader::OpenFile>> {
+    Ok(None)
+}
+
+/// The drawing at `path` that an external reference names, opened to be read in parts. `None` when it
+/// may not be read or can't be opened. A change during the read returns an error.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn open_xref(path: &str) -> std::result::Result<Option<super::reader::OpenFile>, SourceError> {
+    if may_read(path).is_err() {
+        return Ok(None);
+    }
+    match super::reader::OpenFile::open(std::path::Path::new(path)) {
+        Ok(file) => Ok(Some(file)),
+        Err(e @ SourceError::Changed) => Err(e),
+        Err(_) => Ok(None),
+    }
+}
+
+/// No file: the browser has no folder to find a drawing in.
+#[cfg(target_arch = "wasm32")]
+pub(super) fn open_xref(_: &str) -> std::result::Result<Option<super::reader::OpenFile>, SourceError> {
     Ok(None)
 }
 
@@ -1408,6 +1483,36 @@ pub(crate) fn write_new_file(path: &str, _: &[u8]) -> Result<()> {
 mod tests {
     use super::*;
     use crate::file_access::{AutomationRoots, confine};
+
+    #[test]
+    fn inline_data_checks_free_memory_for_its_decoded_size() {
+        use vectorcraft_doc::source::{SPARE_MEMORY, SourceError, with_free};
+        let check = |free, step| with_free(Some(free), None, || check_document_data_memory("Y WJjZA==\n", step)).map_err(|e| e.to_string());
+        assert_eq!(check(SPARE_MEMORY + 4, 3), Ok(()));
+        assert_eq!(check(SPARE_MEMORY + 3, 3), Err(SourceError::Memory.to_string()));
+        assert_eq!(check(0, 4), Ok(()));
+    }
+
+    /// The first growth and subsequent growth both check the full new capacity.
+    #[test]
+    fn a_file_read_whole_stops_when_the_memory_is_full() {
+        use vectorcraft_doc::source::{SPARE_MEMORY, SourceError, with_free};
+        let read = |free, step, held, capacity, rest: &[u8]| {
+            with_free(Some(free), None, || {
+                let mut bytes = Vec::with_capacity(capacity);
+                bytes.resize(held, b'x');
+                read_rest(rest, &mut bytes, step).map(|()| bytes).map_err(|e| e.to_string())
+            })
+        };
+        assert_eq!(read(SPARE_MEMORY + 18, 16, 16, 16, b"ab").as_deref(), Ok(b"xxxxxxxxxxxxxxxxab".as_slice()));
+        assert_eq!(read(SPARE_MEMORY + 17, 16, 16, 16, b"a"), Err(SourceError::Memory.to_string()));
+        assert_eq!(read(SPARE_MEMORY + 36, 16, 32, 32, b"a").map(|bytes| bytes.len()), Ok(33));
+        assert_eq!(read(SPARE_MEMORY + 35, 16, 32, 32, b"a"), Err(SourceError::Memory.to_string()));
+        assert_eq!(read(SPARE_MEMORY + 5, 4, 4, 4, b"a").as_deref(), Ok(b"xxxxa".as_slice()));
+        assert_eq!(read(0, 16, 16, 18, b"ab").as_deref(), Ok(b"xxxxxxxxxxxxxxxxab".as_slice()));
+        assert_eq!(read(0, 16, 4, 16, b"abcdefghijkl").as_deref(), Ok(b"xxxxabcdefghijkl".as_slice()));
+        assert_eq!(read(0, 16, 16, 16, b"").as_deref(), Ok(b"xxxxxxxxxxxxxxxx".as_slice()));
+    }
 
     /// A file another app puts at the path as soon as a save is in place is not described as the
     /// file the save wrote.
