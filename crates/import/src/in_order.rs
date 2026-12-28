@@ -9,7 +9,7 @@ use craft_image_codecs::{ChannelLayout, CodecError, Format, Limits, SampleType};
 use image::codecs::{bmp::BmpDecoder, tga::TgaDecoder};
 use image::{ColorType, DynamicImage, ImageDecoder, ImageError};
 use vectorcraft_doc::png_rows::Rows;
-use vectorcraft_doc::source::{Source, SourceError, SourceReader, free_memory};
+use vectorcraft_doc::source::{Source, SourceError, SourceReader, free_memory, need_memory};
 use vectorcraft_doc::{allowance_for_len, header_size, length_reads_in_parts, too_large_to_draw};
 
 use super::load::{RasterImage, as_png, err, raster_image, raster_image_shared, samples_png};
@@ -127,9 +127,11 @@ fn past_allowance(kind: Kind, file: Source<'_>, ppi: Option<(f64, f64)>, allowan
     if !length_reads_in_parts(file.len(), pixels.saturating_sub(unbacked)) {
         return Ok(None);
     }
-    vectorcraft_doc::decode::note_decode();
     let band = by_rows::band_rows(width, allowance);
     let steps = (band, by_rows::band_room(width, band));
+    // Finding the bands can read the whole file.
+    need_memory(steps.1)?;
+    vectorcraft_doc::decode::note_decode();
     let bands: Vec<_> = by_rows::bands(height, band).collect();
     let layout = if kind == Kind::Bmp && color == ColorType::Rgb8 { ChannelLayout::Rgb } else { ChannelLayout::Rgba };
     let rows = Rows { width, height, layout, sample: SampleType::U8 };

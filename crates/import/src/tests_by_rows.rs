@@ -451,6 +451,17 @@ fn a_read_in_bands_can_be_canceled_and_needs_the_memory_for_a_band() {
     }
 }
 
+/// The data of this file ends in its first row, which the search for the bands finds. Without the memory
+/// for a band, the file is refused before that search.
+#[test]
+fn a_file_is_not_searched_for_bands_without_the_memory_for_one() {
+    let file = run_length_bmp(&[20, 5]);
+    let refused = |free| with_free(Some(free), None, || with_max_raster_alloc(LIMIT, || raster_image(&file))).err().unwrap().to_string();
+    let no_memory = SourceError::Memory.to_string();
+    assert_ne!(refused(1 << 40), no_memory);
+    assert_eq!(refused(SPARE_MEMORY), no_memory);
+}
+
 /// The parts of a file are found before the first band is read, and the read can be canceled then too.
 #[test]
 fn finding_the_bands_of_a_file_can_be_canceled() {
