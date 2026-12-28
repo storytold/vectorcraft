@@ -103,6 +103,33 @@ fn a_long_linked_file_may_expand_to_more_objects() {
 }
 
 #[test]
+fn an_import_retried_without_linked_art_loses_its_chunks() {
+    use std::sync::Mutex;
+
+    let rect = r#"<rect width="1" height="1"/>"#;
+    let sheet = svg(&format!(r#"<g id="art">{}</g>"#, rect.repeat(32)));
+    let main = svg(&format!(r##"{rect}<use href="sheet.svg#art"/><image href="probe.png" width="1" height="1"/>"##));
+    let limits = Mutex::new(vec![]);
+    let read = |path: &str| {
+        if path.ends_with("sheet.svg") {
+            Some((sheet.clone().into_bytes(), vectorcraft_doc::LinkInfo::new(path)))
+        } else {
+            assert!(path.ends_with("probe.png"), "{path}");
+            limits.lock().unwrap().push(crate::chunks::most(1));
+            None
+        }
+    };
+    let opts = ImportOptions { folder: Some("/art"), file: None, read: Some(&read) };
+    let (doc, _) =
+        with_free(Some(u64::MAX), None, || with_chunks_of(main.len().max(sheet.len()) as u64, u64::MAX, || crate::import::import(&main, &opts, 5)))
+            .unwrap();
+    let mut paths = 0;
+    doc.walk(|n| paths += usize::from(matches!(n.kind, NodeKind::Path { .. })));
+    assert_eq!(paths, 1);
+    assert_eq!(limits.into_inner().unwrap(), [2, 1]);
+}
+
+#[test]
 fn styles_may_have_more_parts_in_more_chunks() {
     let most = budget::MAX_STYLE_PARTS;
     let refused = |chunks: u64, parts: usize| {

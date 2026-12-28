@@ -136,12 +136,13 @@ impl Drawing {
 }
 
 /// Counts linked file `id` (its path, with links resolved), which holds `bytes`, in the drawing being
-/// imported, once. Gives whether its text is to be counted as well once it is unpacked
-/// ([`add_unpacked`]): that of an SVGZ file not counted before.
-pub(crate) fn add_file(id: &Arc<str>, bytes: &[u8]) -> bool {
-    let Some(Drawing { plain, unpacked, packed, .. }) = CURRENT.get() else { return false };
+/// imported. `None` when it is counted already or no drawing is imported. The text of an SVGZ file is counted
+/// once it is unpacked ([`add_unpacked`]).
+pub(crate) fn add_file(id: Arc<str>, bytes: &[u8]) -> Option<FileCredit> {
+    let before = CURRENT.get()?;
+    let Drawing { plain, unpacked, packed, .. } = before;
     if !FILES.with_borrow_mut(|files| files.insert(id.clone())) {
-        return false;
+        return None;
     }
     let is_packed = crate::is_svgz(bytes);
     CURRENT.set(Some(if is_packed {
@@ -151,7 +152,32 @@ pub(crate) fn add_file(id: &Arc<str>, bytes: &[u8]) -> bool {
         let tags = if vectorcraft_doc::cmyk::image_format(bytes).is_some() { 0 } else { Length::of(bytes).tags };
         Drawing::of(plain.and(Length { bytes: bytes.len() as u64, tags }), unpacked, packed)
     }));
-    is_packed
+    Some(FileCredit { before: Some(before), id, is_packed })
+}
+
+/// The length that a linked file adds to the drawing being imported ([`add_file`]). Dropping it before
+/// [`FileCredit::keep`] takes the length back, with that of every file counted since.
+pub(crate) struct FileCredit {
+    before: Option<Drawing>,
+    id: Arc<str>,
+    /// Is it an SVGZ file?
+    pub is_packed: bool,
+}
+
+impl FileCredit {
+    /// Keeps the length: the file is read. Call it before the files it links to are read.
+    pub(crate) fn keep(mut self) {
+        self.before = None;
+    }
+}
+
+impl Drop for FileCredit {
+    fn drop(&mut self) {
+        if let Some(before) = self.before {
+            CURRENT.set(Some(before));
+            FILES.with_borrow_mut(|files| files.remove(&self.id));
+        }
+    }
 }
 
 /// Counts `text`, which a linked SVGZ file unpacked to, in the drawing being imported.
@@ -405,23 +431,30 @@ mod tests {
         with_chunks_of(10, 10, || reading_file("<svg/>", Some("own.svg".into()), f));
     }
 
+    fn count_file(id: &str, bytes: &[u8]) -> bool {
+        let Some(credit) = add_file(id.into(), bytes) else { return false };
+        let is_packed = credit.is_packed;
+        credit.keep();
+        is_packed
+    }
+
     #[test]
     fn a_linked_file_adds_its_length_once() {
         in_small_chunks(|| {
             assert_eq!(most(1), 1);
-            assert!(!add_file(&"own.svg".into(), &[b' '; 100]));
+            assert!(!count_file("own.svg", &[b' '; 100]));
             assert_eq!(most(1), 1, "a drawing that links to itself");
-            assert!(!add_file(&"a.svg".into(), &[b' '; 4]));
+            assert!(!count_file("a.svg", &[b' '; 4]));
             assert_eq!(most(1), 1);
-            assert!(!add_file(&"b.svg".into(), &[b' '; 10]));
+            assert!(!count_file("b.svg", &[b' '; 10]));
             assert_eq!((most(1), most_unpacked()), (2, 2 * crate::MAX_SVGZ));
-            assert!(!add_file(&"b.svg".into(), &[b' '; 10]));
+            assert!(!count_file("b.svg", &[b' '; 10]));
             assert_eq!(most(1), 2, "a file read again");
             reading("<svg/>", || assert_eq!(most(1), 1, "a drawing read inside it has its own files"));
-            assert!(!add_file(&"b.svg".into(), &[b' '; 10]));
+            assert!(!count_file("b.svg", &[b' '; 10]));
             assert_eq!(most(1), 2);
         });
-        assert!(!add_file(&"a.svg".into(), &[0x1f, 0x8b]), "no drawing is imported");
+        assert!(!count_file("a.svg", &[0x1f, 0x8b]), "no drawing is imported");
     }
 
     #[test]
@@ -429,7 +462,7 @@ mod tests {
         let image = [b"\x89PNG\r\n\x1a\n".as_slice(), &vec![b'<'; MAX_SVG_ELEMENTS]].concat();
         let added = |bytes: &[u8]| {
             reading("<svg/>", || {
-                assert!(!add_file(&"a".into(), bytes));
+                assert!(!count_file("a", bytes));
                 most(1)
             })
         };
@@ -445,13 +478,13 @@ mod tests {
             bytes
         };
         in_small_chunks(|| {
-            assert!(add_file(&"a.svgz".into(), &packed(10)));
+            assert!(count_file("a.svgz", &packed(10)));
             assert_eq!((most(1), most_unpacked()), (1, crate::MAX_SVGZ));
             add_unpacked(&" ".repeat(94));
             assert_eq!((most(1), most_unpacked()), (10, crate::MAX_SVGZ), "what it unpacked to makes no room to unpack more");
-            assert!(add_file(&"b.svgz".into(), &packed(4)));
+            assert!(count_file("b.svgz", &packed(4)));
             assert_eq!((most(1), most_unpacked()), (10, 2 * crate::MAX_SVGZ));
-            assert!(!add_file(&"b.svgz".into(), &packed(4)), "its text is counted already");
+            assert!(!count_file("b.svgz", &packed(4)), "its text is counted already");
         });
     }
 

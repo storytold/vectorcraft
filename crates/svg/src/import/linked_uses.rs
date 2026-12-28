@@ -797,7 +797,8 @@ impl<'o> Art<'o> {
         let size = if is_own { bytes.len().max(self.text.len()) } else { bytes.len() };
         let is_raster = !is_own && vectorcraft_doc::cmyk::image_format(&bytes).is_some();
         // The file adds its own chunks to the limits it is read within.
-        let is_unpacked_first = !is_own && !is_raster && chunks::add_file(&identity(path), &bytes);
+        let credit = (!is_own && !is_raster).then(|| chunks::add_file(identity(path), &bytes)).flatten();
+        let is_unpacked_first = credit.as_ref().is_some_and(|credit| credit.is_packed);
         self.before.read.text = self.before.read.text.saturating_add(size as u64);
         // The file is in memory, and its text and elements are kept beside it.
         let read_so_far = self.before.read.text;
@@ -848,6 +849,9 @@ impl<'o> Art<'o> {
         };
         if is_own || (self.own_path.is_none() && self.own.is_none() && is_alike()) {
             self.own = Some(self.files.len());
+        }
+        if let Some(credit) = credit {
+            credit.keep();
         }
         Some(file)
     }
@@ -1303,7 +1307,7 @@ mod tests {
 
     #[test]
     #[cfg(not(target_family = "wasm"))]
-    fn a_linked_svg_needs_memory_for_what_it_expands_to() {
+    fn a_linked_svgz_rejected_for_memory_adds_its_text_when_retried() {
         use vectorcraft_doc::source::with_free;
 
         let rects = "<rect/>".repeat(64);
@@ -1311,19 +1315,40 @@ mod tests {
         let packed = crate::compress(&svg);
         let read = |path: &str| Some((packed.clone(), LinkInfo::new(path.to_string())));
         let opts = ImportOptions { read: Some(&read), ..ImportOptions::default() };
-        let fits = |free| {
-            chunks::with_at_least(2, || {
+        chunks::with_chunks_of(svg.len() as u64, u64::MAX, || {
+            chunks::reading("<svg/>", || {
+                let mut art = Art::new("", &opts);
+                art.before.read.text = MAX_NESTED_SVG_TEXT - packed.len() as u64;
+                let mut fits = |free| with_free(Some(free), None, || art.read("/art/sheet.svgz", "sheet.svgz".to_string(), false).is_some());
+                assert!(!fits(0));
+                assert_eq!((chunks::most(1), chunks::most_unpacked()), (1, crate::MAX_SVGZ));
+                assert!(fits(u64::MAX));
+                assert_eq!(chunks::most(1), 2);
+            });
+        });
+    }
+
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn a_linked_svgz_can_unpack_in_the_room_its_packed_bytes_add() {
+        use std::sync::atomic::Ordering;
+        use vectorcraft_doc::source::with_free;
+
+        let svg = format!(r#"<svg xmlns="{SVG_NS}"><rect width="1" height="1"/></svg>"#);
+        let packed = crate::compress(&svg);
+        let read = |path: &str| Some((packed.clone(), LinkInfo::new(path)));
+        let opts = ImportOptions { read: Some(&read), ..ImportOptions::default() };
+        let fits = |packed_chunk| {
+            chunks::with_chunks_of(u64::MAX, packed_chunk, || {
                 chunks::reading("<svg/>", || {
-                    with_free(Some(free), None, || {
-                        let mut art = Art::new("", &opts);
-                        art.before.read.text = MAX_NESTED_SVG_TEXT - packed.len() as u64;
-                        art.read("/art/sheet.svg", "sheet.svg".to_string(), false).is_some()
-                    })
+                    let mut art = Art::new("", &opts);
+                    art.before.read.unpacked.store(crate::MAX_SVGZ - svg.len() as u64 + 1, Ordering::Relaxed);
+                    with_free(Some(u64::MAX), None, || art.read("/art/sheet.svgz", "sheet.svgz".into(), false).is_some())
                 })
             })
         };
-        assert!(fits(u64::MAX));
-        assert!(!fits(0));
+        assert!(fits(packed.len() as u64 - 1));
+        assert!(!fits(u64::MAX));
     }
 
     /// A file whose art a `<use>` shows adds chunks to a short drawing, by its text when it is an SVGZ file, for

@@ -923,7 +923,7 @@ impl Files {
         if bytes.is_empty() && link.size.is_some_and(|size| size > 0) {
             return Ok(Outcome::not_read("is too large to read"));
         }
-        let is_unpacked_first = (nested || image_format(&bytes).is_none()) && chunks::add_file(&identity(file), &bytes);
+        let credit = (nested || image_format(&bytes).is_none()).then(|| chunks::add_file(identity(file), &bytes)).flatten();
         let counted = if nested { bytes.len() as u64 } else { 0 };
         reading.svg_text = reading.svg_text.saturating_add(counted);
         if nested {
@@ -934,17 +934,30 @@ impl Files {
                 return Err(Past::Memory);
             }
         }
-        Ok(match self.source(file, bytes, link) {
-            Ok(Some(Source::Svg(svg))) => {
-                if is_unpacked_first {
-                    chunks::add_unpacked(&svg.text);
+        let source = match self.source(file, bytes, link) {
+            Ok(Some(source)) => source,
+            Ok(None) => return Ok(Outcome::not_read("is not an image VectorCraft reads")),
+            Err(TooLarge) => return Ok(Outcome::not_read("is too large for the available memory")),
+        };
+        if let Some(credit) = credit {
+            if credit.is_packed
+                && let Source::Svg(svg) = &source
+            {
+                chunks::add_unpacked(&svg.text);
+                let unpacked = svg.text.len() as u64;
+                let total = reading.svg_text.saturating_add(unpacked.saturating_sub(counted));
+                if nested && chunks::fits(total, MAX_NESTED_SVG_TEXT, unpacked) == Err(Past::Memory) {
+                    return Err(Past::Memory);
                 }
+            }
+            credit.keep();
+        }
+        Ok(match source {
+            Source::Svg(svg) => {
                 let inside = *inside.get_or_insert_with(|| depth::height(xml, MAX_ELEMENT_DEPTH).unwrap_or(MAX_ELEMENT_DEPTH));
                 self.svg_file(svg, file, inside, counted, reading)
             }
-            Ok(Some(source)) => Outcome::shown(source),
-            Ok(None) => Outcome::not_read("is not an image VectorCraft reads"),
-            Err(TooLarge) => Outcome::not_read("is too large for the available memory"),
+            source => Outcome::shown(source),
         })
     }
 
@@ -1713,9 +1726,11 @@ impl Files {
         };
         let cost_of = |edited: &roxmltree::Document, cost| match self.measure_edited(edited, cost, spent) {
             Ok(cost) => Some(cost),
-            // An image that nests too deep is left out, whatever other limit it is past, except the
-            // selector tests and the parts of the styles: past those, how deep it nests can't be measured.
-            Err(e) if !matches!(e, SvgError::StylesTooComplex | SvgError::TooManyStyles(_)) && depth::height(edited, left).is_none() => {
+            // Check depth only when the styles are safe to read.
+            Err(e)
+                if !matches!(e, SvgError::StylesTooComplex | SvgError::TooManyStyles(_) | SvgError::NoMemory)
+                    && depth::height(edited, left).is_none() =>
+            {
                 self.within_limits(Err(SvgError::TooDeep(MAX_ELEMENT_DEPTH)))
             }
             past => self.within_limits(past),
@@ -1826,12 +1841,15 @@ impl Files {
         self.set_spent(most(spent.add(tests), self.spent()));
         match result {
             Ok(edited) => Ok(most(edited, cost)),
-            Err(e @ (SvgError::StylesTooComplex | SvgError::TooManyStyles(_) | SvgError::TooDeep(_))) => Err(e),
+            Err(e @ (SvgError::StylesTooComplex | SvgError::TooManyStyles(_) | SvgError::TooDeep(_) | SvgError::NoMemory)) => Err(e),
             // The elements or the copied styles stopped it before it made all the tests: only those limit it now.
             Err(e) => {
                 let (result, tests) = budget::check_spending(edited, budget::Cost { elements: u64::MAX, bytes: u64::MAX, ..left }, usize::MAX);
                 self.set_spent(most(spent.add(tests), self.spent()));
-                Err(if matches!(result, Err(SvgError::StylesTooComplex)) { SvgError::StylesTooComplex } else { e })
+                match result {
+                    Err(past @ (SvgError::StylesTooComplex | SvgError::NoMemory)) => Err(past),
+                    _ => Err(e),
+                }
             }
         }
     }
@@ -2491,6 +2509,46 @@ mod tests {
                 assert_eq!(notes, ["images were left out: they are too large for the available memory"]);
             }
         }
+    }
+
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn a_nested_svgz_needs_memory_for_its_new_chunks() {
+        use vectorcraft_doc::source::with_free;
+
+        let main = "<svg/>";
+        let xml = super::super::parse(main).unwrap();
+        let text = linking(&[]);
+        let packed = crate::compress(std::str::from_utf8(&text).unwrap());
+        let read = |path: &str| Some((packed.clone(), LinkInfo::new(path)));
+        let opts = ImportOptions { read: Some(&read), ..ImportOptions::default() };
+        let mut reading = Reading {
+            opts: &opts,
+            warnings: &mut vec![],
+            placeholder: None,
+            by_file: HashMap::new(),
+            active: vec![],
+            placed: false,
+            svg_reads: 0,
+            svg_text: MAX_NESTED_SVG_TEXT,
+            copied: HashSet::new(),
+            measured: budget::Cost::default(),
+        };
+        let mut files = Files::default();
+        chunks::with_chunks_of(text.len() as u64, packed.len() as u64 - 1, || {
+            chunks::reading(main, || {
+                chunks::add_file(identity("earlier.svg"), b" ").unwrap().keep();
+                let mut read = |free, nested| with_free(Some(free), None, || files.file(Some("sheet.svgz"), nested, &xml, &mut None, &mut reading));
+                assert!(matches!(read(0, true), Err(Past::Memory)));
+                assert_eq!((chunks::most(1), chunks::most_unpacked()), (1, crate::MAX_SVGZ));
+                assert!(chunks::add_file(identity("earlier.svg"), b" ").is_none());
+
+                let outcome = read(u64::MAX, false).ok().unwrap();
+                assert!(matches!(outcome.source, Ok(Source::Svg(_))));
+                assert!(!outcome.capped);
+                assert_eq!((chunks::most(1), chunks::most_unpacked()), (2, 2 * crate::MAX_SVGZ));
+            });
+        });
     }
 
     /// A linked file adds chunks to a short drawing, by its text when it is an SVGZ file.
