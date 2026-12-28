@@ -47,23 +47,57 @@ fn saved_preferences_of_the_wrong_type_are_named_and_the_others_are_read() {
     let saved = json!({"keyboardIncrement": 7, "lockGuidesByDefault": true, "notAPreference": 1});
     let mut expected = Prefs::from_saved(saved.as_object().unwrap());
     assert_eq!((expected.0.keyboard_increment, expected.0.lock_guides_by_default), (7.0, true));
-    assert_eq!(expected.1, Vec::<String>::new());
+    assert_eq!(expected.1, []);
 
     let bad = [
         ("snappingTolerance", json!("wide")),
+        ("constrainAngle", json!([45.0])),
         ("showSliceNumbers", json!(null)),
         ("hyphenationLanguage", json!(5)),
         ("printPresets", json!({"name": "Proof"})),
+        ("toolSettings", json!([{"pen": {}}])),
+        ("pathfinder", json!([0.5, "yes"])),
+        ("transparencyGridSize", json!({"large": null, "small": null})),
     ];
     let mut damaged = saved;
     for (key, value) in bad {
         damaged[key] = value;
-        expected.1.push(key.to_string());
+        expected.1.push(UnreadPreference { key: key.into(), entries: vec![] });
     }
     let (prefs, mut unread) = Prefs::from_saved(damaged.as_object().unwrap());
     unread.sort_unstable();
     expected.1.sort_unstable();
     assert_eq!((prefs, unread), expected);
+}
+
+/// A saved list, map or group of options with entries that can't be read keeps the others in their order, and the
+/// entries left out are named: by their name or key, and by their place in a list when they have no name.
+#[test]
+fn the_entries_of_a_saved_list_that_can_be_read_are_kept_and_the_others_are_named() {
+    let saved = json!({
+        "printPresets": [{"name": "Proof"}, {"name": "Broken", "settings": 5}, "Lost", {"name": ""}, {"name": 3}, {"name": "", "settings": 5}],
+        "colorThemes": [{"name": "No colors"}],
+        "toolSettings": {"pen": {"rubberBand": false}, "pencil": "smooth"},
+        "scriptPreferences": {"count": {"integer": 4}, "size": {"length": 2}},
+        "pathfinder": {"precision": 0.5, "removeUnpainted": "yes"},
+    });
+    let (prefs, mut unread) = Prefs::from_saved(saved.as_object().unwrap());
+    assert_eq!(prefs.print_presets.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Proof", ""]);
+    assert_eq!(prefs.color_themes, []);
+    assert_eq!(json!(prefs.tool_settings), json!({"pen": {"rubberBand": false}}));
+    assert_eq!(json!(prefs.script_preferences), json!({"count": {"integer": 4}}));
+    assert_eq!(prefs.pathfinder, PathfinderOptions { precision: 0.5, ..Default::default() });
+
+    unread.sort_unstable();
+    let unread: Vec<(&str, Vec<&str>)> = unread.iter().map(|u| (u.key.as_str(), u.entries.iter().map(String::as_str).collect())).collect();
+    let expected = [
+        ("colorThemes", vec!["No colors"]),
+        ("pathfinder", vec!["removeUnpainted"]),
+        ("printPresets", vec!["Broken", "#3", "#5", "#6"]),
+        ("scriptPreferences", vec!["size"]),
+        ("toolSettings", vec!["pencil"]),
+    ];
+    assert_eq!(unread, expected);
 }
 
 /// A saved version that can't be read does not make the settings saved with it older ones: they stay as saved.
@@ -75,7 +109,7 @@ fn a_saved_version_that_cannot_be_read_updates_no_setting() {
     });
     let (mut prefs, mut unread) = Prefs::from_saved(saved.as_object().unwrap());
     unread.sort_unstable();
-    assert_eq!(unread, ["defaultsVersion", "toolSettingsVersion"]);
+    assert_eq!(unread.iter().map(|u| u.key.as_str()).collect::<Vec<_>>(), ["defaultsVersion", "toolSettingsVersion"]);
     prefs.migrate_defaults();
     prefs.migrate_tool_settings();
     assert!(prefs.smooth_bitmaps);

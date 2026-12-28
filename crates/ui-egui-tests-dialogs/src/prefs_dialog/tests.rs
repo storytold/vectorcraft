@@ -438,6 +438,26 @@ fn a_saved_preference_that_cannot_be_read_leaves_the_others_as_saved() {
     assert_eq!(read(json!({"keyboardIncrement": 7, "lockGuidesByDefault": true})), ((7.0, true), String::new()));
 }
 
+/// A saved preset that can't be read is named in the status bar. The other presets are kept, including in the
+/// preferences the app hands over to be saved.
+#[test]
+fn a_saved_preset_that_cannot_be_read_leaves_the_other_presets() {
+    let mut a = app();
+    a.ui.status.clear();
+    a.ui.engine_prefs = json!({"printPresets": [{"name": "Damaged", "settings": 5}, {"name": "Proof"}]});
+    restore(&mut a);
+    let names = |a: &VectorcraftApp| a.session.prefs.print_presets.iter().map(|p| p.name.clone()).collect::<Vec<_>>();
+    assert_eq!(names(&a), ["Proof"]);
+    assert!(a.ui.status.contains("printPresets") && a.ui.status.contains("Damaged"), "{}", a.ui.status);
+    assert!(!a.ui.status.contains("Proof"), "{}", a.ui.status);
+
+    snapshot(&mut a);
+    a.ui.status.clear();
+    restore(&mut a);
+    assert_eq!(names(&a), ["Proof"]);
+    assert!(a.ui.status.is_empty(), "{}", a.ui.status);
+}
+
 /// Neither docs/control-protocol.md nor Preferences lists `__titlebarFromEnv` or `__desktopKeepsFrame` as fields.
 /// With the variable set and a desktop that draws the frame, `ui.dialog.set` of either is refused.
 #[test]
