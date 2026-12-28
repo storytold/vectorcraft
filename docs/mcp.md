@@ -14436,10 +14436,9 @@ the layout fills the reshaped boundary. The distorted Repeaters of one vector ex
 objects together, with those of the envelopes, blends and repeats whose contents have geometry effects; each pass that
 flattens transparency for a print job, a PDF or an EPS, and each pass that makes the editing data for other apps in an
 `.ai`, PDF or EPS file, counts its own. Each copy that effects leave in the art counts: 100 copies of a path are 100
-objects. The effects in the art of symbol instances outside these objects may make another 4,000,000. An instance whose
-art does not fit is written as its symbol's art without those effects, and an envelope, blend or repeat that does not fit
-can miss effects, copies and steps, both with a warning in the reply. A Repeater that does not fit is
-written without the distortion and without geometry effects or color adjustments of its own, and the reply's `warnings`
+objects. The effects in the art of symbol instances outside these objects may make another 4,000,000. A symbol instance,
+envelope, blend or repeat that does not fit can miss effects, copies and steps, with a warning in the reply. A Repeater
+that does not fit is written without the distortion and without geometry effects or color adjustments of its own, and the reply's `warnings`
 says so. The limit also counts the distorted Repeaters in a group, layer or live object with a geometry effect, and those
 in a compound shape or in a group or layer with a Pathfinder effect. When they do not fit, that group, layer or live
 object is written without that effect too, and a compound shape as a group of its objects. Fills and strokes of the

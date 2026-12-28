@@ -9,8 +9,8 @@
 
 use std::cell::Cell;
 
+use vectorcraft_doc::Node;
 use vectorcraft_doc::live::{MAX_GENERATED, charging_unreserved, reserve_placement_work};
-use vectorcraft_doc::{Node, NodeKind};
 
 use super::{IN_REPEATER, INSTANCE_DEPTH, UNWRITTEN};
 
@@ -105,15 +105,23 @@ pub(super) fn reserve(count: usize) -> bool {
 }
 
 /// What `make` makes to take the place of `n`, with the objects it adds charged. `None` as well when they
-/// do not fit or a limit has refused before ([`refused`]). The art of a symbol instance is charged only to
-/// a placement limit here, as its symbol's art is not made by effects ([`take_for_instance`]).
+/// do not fit or a limit has refused before ([`refused`]).
 pub(super) fn made(n: &Node, make: impl FnOnce() -> Option<Node>) -> Option<Node> {
+    placed(n, make).filter(|art| take(|| added(n, art)))
+}
+
+/// [`made`] for the art of symbol instance `n`, charged only to a placement limit: its symbol's art is not
+/// made by effects, and [`take_for_instance`] takes what they add to it.
+pub(super) fn placed(n: &Node, make: impl FnOnce() -> Option<Node>) -> Option<Node> {
     if refused() {
         return None;
     }
-    let added = |m: &Node| m.count_with_masks().saturating_sub(n.count_with_masks());
-    let art = charging_unreserved(make, |m| m.as_ref().map_or(0, added)).flatten()?;
-    (matches!(n.kind, NodeKind::SymbolInstance { .. }) || take(|| added(&art))).then_some(art)
+    charging_unreserved(make, |art| art.as_ref().map_or(0, |art| added(n, art))).flatten()
+}
+
+/// How many more objects `art` has than `n`, whose place it takes.
+fn added(n: &Node, art: &Node) -> usize {
+    art.count_with_masks().saturating_sub(n.count_with_masks())
 }
 
 /// `bake` run for the art of a symbol instance, and whether that art did not fit: the instance then stays

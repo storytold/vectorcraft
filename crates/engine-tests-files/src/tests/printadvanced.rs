@@ -183,6 +183,30 @@ fn separations_blend_spot_colors_with_effects_beside_a_raster_effect() {
     }
 }
 
+/// A blend whose keys have copying effects is written with a warning when its baked steps do not fit in
+/// the allowance, and without one when they do.
+#[test]
+fn an_export_warns_of_a_blend_whose_effects_do_not_fit() {
+    use vectorcraft_render::effects::{ART_LEFT_OUT, with_repeater_allowance};
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+    let keys = [10, 100].map(|x| s.execute("shape.rectangle", &json!({"x": x, "y": 10, "width": 20, "height": 20})).unwrap()["id"].clone());
+    s.execute("effect.apply", &json!({"ids": keys, "effect": "distort.transform", "params": {"moveV": 5, "copies": 3}})).unwrap();
+    s.execute("select.set", &json!({"ids": keys})).unwrap();
+    s.execute("object.blend.make", &json!({"steps": 2})).unwrap();
+    for (what, command, params) in [
+        ("SVG", "document.export", json!({"format": "svg"})),
+        ("PDF", "document.exportPdf", json!({"compatibility": "1.7", "preserveEditing": false})),
+    ] {
+        let mut warned = || {
+            let out = s.execute(command, &params).unwrap();
+            let warnings = ["warnings", "warningDetails"].iter().filter_map(|key| out[*key].as_array()).flatten();
+            warnings.filter(|w| *w == ART_LEFT_OUT).count()
+        };
+        assert_eq!((warned(), with_repeater_allowance(0, warned)), (0, 1), "{what}");
+    }
+}
+
 /// A group with a fill and a Transform effect loses the effect when the distorted Repeater in it does
 /// not fit in the allowance. Flattening and Print as Bitmap then draw the Repeater, so no writer
 /// finds it, and the reply still says once that the effect can be missing. A group without a fill

@@ -514,9 +514,9 @@ pub fn group_effects_left_out() -> u64 {
 pub const ART_LEFT_OUT: &str = "geometry effects, copies and blend steps can be missing from symbol instances, envelopes, blends and repeats, \
      because the effects in them make too many objects";
 
-/// How many symbol instances and live objects this thread has left as they are so far because their baked
-/// art did not fit in what one export may generate. An export compares the count before and after it
-/// bakes ([`ART_LEFT_OUT`]). Hidden ones are not counted, nor is a distorted Repeater left live, which
+/// How many symbol instances and live objects this thread has left with effects unbaked so far because
+/// their baked art did not fit in what one export may generate. An export compares the count before and
+/// after it bakes ([`ART_LEFT_OUT`]). Hidden ones and those that it leaves out are not counted, nor is a distorted Repeater left live, which
 /// has a warning of its own ([`REPEATER_UNDISTORTED`]).
 pub fn art_left_out() -> u64 {
     ART_LOST.get()
@@ -1531,9 +1531,10 @@ fn count_left_out_instance() {
     count_left_out_art();
 }
 
-/// Count the object being baked for the export's warning ([`art_left_out`]) when it shows.
+/// Count the object being baked for the export's warning ([`art_left_out`]) when it shows and the export
+/// writes it.
 fn count_left_out_art() {
-    if SHOWS.get() != Shows::Hidden {
+    if SHOWS.get() != Shows::Hidden && !UNWRITTEN.get() {
         ART_LOST.set(ART_LOST.get() + 1);
     }
 }
@@ -2671,7 +2672,7 @@ fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
 /// Bakes the crop marks and their object as a group, with the slice options on the group.
 fn bake_crop_marks(d: &mut Document, n: &Node, place: Place) -> Option<Node> {
     // Crop marks keep the object's own 3D effect live, like other path-only effects around it.
-    let mut m = crop_marks_art(Some(d), n)?;
+    let mut m = made::made(n, || crop_marks_art(Some(d), n))?;
     if let Some(slice) = n.slice_for_art()
         && let Some(object) = m.children_mut().and_then(|children| children.first_mut())
     {
@@ -2783,7 +2784,9 @@ fn bake_through_outlines(d: &mut Document, n: &Node, place: Place) -> Option<Nod
         return None;
     }
     let charged = !instance || (n.projection().is_none() && !has_item_geometry(n) && !has_instance_row_raster(n));
-    let evaluate = || made::made(n, || reshape(Some(d), n, symbol.as_ref()));
+    // What an instance adds to its symbol's art is charged below ([`charge_instance_art`]).
+    let art = || reshape(Some(d), n, symbol.as_ref());
+    let evaluate = || if instance { made::placed(n, art) } else { made::made(n, art) };
     let reshaped = if charged { with_repeaters_charged(d, n, symbol.as_ref(), evaluate) } else { Ok(evaluate()) };
     let refused = reshaped.is_err();
     if refused && !instance {
@@ -3070,7 +3073,13 @@ fn clip_group_with_type_clip(d: &mut Document, n: &Node) -> Option<Node> {
         return None;
     }
     let clipping = baking_clipping_path();
+    let copies = |clip: &Node| {
+        let makes = crate::reshape::geometry_makes_copies(&text.appearance.effects);
+        clip.path_data().filter(|_| makes).map_or(0, crate::reshape::compound_members)
+    };
     let clip = match clip_region_path(text) {
+        // The copies of the type are subpaths of the region, as those of a path are ([`bake_clip`]).
+        Some(clip) if !made::reserve(copies(&clip)) => return None,
         Some(clip) => clip,
         None if clipping => {
             let mut empty = Node::path(text.id, PathData::default(), Appearance::default());

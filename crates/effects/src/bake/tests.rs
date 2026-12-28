@@ -7033,21 +7033,25 @@ fn copies_in_an_instance_with_its_own_effect_stop_at_the_limit() {
     check_instances_stop_making_copies(&mut d, copying);
 }
 
-/// The copies that a Transform effect makes of a clipping path are subpaths of one path. In the art of a
-/// symbol instance they count toward the limit too.
+/// The copies that a Transform effect makes of a clipping path, which are subpaths of one path, and crop
+/// marks count toward the limit too in the art of a symbol instance.
 #[test]
-fn copies_of_a_clipping_path_in_a_symbol_stop_at_the_limit() {
+fn clipping_path_copies_and_crop_marks_in_a_symbol_stop_at_the_limit() {
     let square = |id| Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
-    let mut clip = Node { appearance: Appearance::default(), ..square(801) };
+    let mut clip = Node { appearance: Appearance::default().into(), ..square(801) };
     clip.appearance.effects.push(fx("distort.transform", json!({"moveH": 1, "copies": 50})));
-    let art = Node::new(NodeId(800), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(square(802))], clip: true });
-    let mut d = doc_with(instance(900, "Clipped", Affine::IDENTITY));
-    add_symbol(&mut d, "Clipped", art);
-    for (limit, left) in [(1_000, 0), (10, 1)] {
-        let (before, lost) = (made::LIMIT.replace(limit), art_left_out());
-        let out = bake(&d, Some((true, u64::MAX, ALL))).unwrap_or_else(|| d.clone());
-        made::LIMIT.set(before);
-        assert_eq!((is_instance(&out, 900), art_left_out() - lost), (left == 1, left), "with a limit of {limit}");
+    let clipped = Node::new(NodeId(800), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(square(802))], clip: true });
+    let mut marked = square(800);
+    marked.appearance.effects.push(fx("cropMarks", json!({})));
+    for (what, art, small) in [("a clipping path", clipped, 10), ("crop marks", marked, 1)] {
+        let mut d = doc_with(instance(900, "Art", Affine::IDENTITY));
+        add_symbol(&mut d, "Art", art);
+        for (limit, left) in [(1_000, 0), (small, 1)] {
+            let (before, lost) = (made::LIMIT.replace(limit), art_left_out());
+            let out = bake(&d, Some((true, u64::MAX, ALL))).unwrap_or_else(|| d.clone());
+            made::LIMIT.set(before);
+            assert_eq!((is_instance(&out, 900), art_left_out() - lost), (left == 1, left), "{what}, with a limit of {limit}");
+        }
     }
 }
 
