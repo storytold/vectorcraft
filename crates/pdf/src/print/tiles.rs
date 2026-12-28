@@ -23,8 +23,12 @@ pub(super) fn overprinting_tiles(doc: &Document) -> Option<(Document, BTreeSet<S
     if !roots().any(uses_overprinting_pattern) {
         return None;
     }
-    let mut copies =
-        Copies { doc, names: BTreeMap::new(), taken: doc.patterns.iter().map(|p| p.name.clone()).collect(), pending: vec![], left: MAX_INSTANCE_ART };
+    let mut symbols = BTreeMap::new();
+    for s in &doc.symbols {
+        symbols.entry(s.name.as_str()).or_insert_with(|| (&*s.art, s.art.count()));
+    }
+    let taken = doc.patterns.iter().map(|p| p.name.clone()).collect();
+    let mut copies = Copies { doc, symbols, names: BTreeMap::new(), taken, pending: vec![], left: MAX_INSTANCE_ART };
     let mut d = doc.clone();
     let symbols = d.symbols.iter_mut().map(|s| &mut s.art);
     for n in d.layers.iter_mut().chain(symbols).chain(d.patterns.iter_mut().flat_map(|p| p.art.iter_mut())) {
@@ -63,6 +67,8 @@ fn uses_overprinting_pattern(n: &Arc<Node>) -> bool {
 
 struct Copies<'a> {
     doc: &'a Document,
+    /// The art of each symbol and how many objects it has.
+    symbols: BTreeMap<&'a str, (&'a Node, usize)>,
     /// The copy of each pattern used so far.
     names: BTreeMap<String, String>,
     /// The names of all patterns.
@@ -138,9 +144,16 @@ impl Copies<'_> {
         if depth >= vectorcraft_doc::depth::MAX_DRAWN_DEPTH {
             return None;
         }
-        let sym = self.doc.symbols.iter().find(|s| s.name == *symbol)?;
-        let art = self.doc.place_symbol_art(symbol, &vectorcraft_doc::symbol_overrides::instance_art(&sym.art, n), *xf)?;
-        self.left = self.left.checked_sub(art.count())?;
-        Some(art)
+        // The count comes off before the art is copied, so that nothing is copied past the limit.
+        let (art, count) = *self.symbols.get(symbol.as_str())?;
+        self.left = self.left.checked_sub(count)?;
+        let art = vectorcraft_doc::symbol_overrides::instance_art(art, n);
+        let mut room = Some(self.left);
+        let placed = self.doc.place_symbol_art_reserving(symbol, &art, *xf, |pieces| {
+            room = usize::try_from(pieces).ok().and_then(|pieces| self.left.checked_sub(pieces));
+            room.is_some()
+        });
+        self.left = room?;
+        placed
     }
 }

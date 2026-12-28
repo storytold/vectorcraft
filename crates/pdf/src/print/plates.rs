@@ -22,8 +22,8 @@ use vectorcraft_doc::repeater_template::template_name_in;
 use vectorcraft_doc::separated::{InkPlate, PlatesStopped, Separated};
 use vectorcraft_doc::swatches::{node_paints, override_paints};
 use vectorcraft_doc::{
-    AppearanceItem, ColorMode, CopiedArtIds, Document, ImageBlob, MeshCorner, Node, NodeKind, PatternDef, PlacedDocument, SYMBOL_EXPORT_TYPE,
-    SYMBOL_NINE_SLICE, SYMBOL_PIXEL_ALIGNED, SYMBOL_REGISTRATION, SYMBOL_SIZES, StrokeLayer, Symbol, cancel,
+    Appearance, AppearanceItem, ColorMode, CopiedArtIds, Document, ImageBlob, MeshCorner, Node, NodeKind, PatternDef, PlacedDocument,
+    SYMBOL_EXPORT_TYPE, SYMBOL_NINE_SLICE, SYMBOL_PIXEL_ALIGNED, SYMBOL_REGISTRATION, SYMBOL_SIZES, StrokeLayer, Symbol, cancel,
 };
 
 use super::depth::{drawn_inline_symbols, drawn_nodes};
@@ -994,14 +994,32 @@ impl<'a> Separator<'a> {
     /// Mark to overprint the solid fills, strokes and characters of `n`, art in the tiles of an
     /// overprinting pattern on a PostScript plate, that put none of ink `plate` down
     /// ([`Self::no_ink`]) and that `discard_white` doesn't knock out. They become paper white, and
-    /// one marked so is cut out of the tile, not painted. The parts of gradients without the ink
+    /// one marked so is cut out of the tile, not painted. So is a gradient mesh none of whose points
+    /// has the ink. The parts of gradients without the ink
     /// become paper white, which the writer leaves out in these tiles. Brush art is marked as a whole.
     fn mark_inkless_tile_art(&self, plate: &str, n: &mut Node, discard_white: &DiscardWhite, defer_stroke: &impl Fn(&StrokeLayer) -> bool) {
+        // Exactly paper white: a black can carry a trace of another ink that counts as none.
+        let paper = || Paint::solid(Color::Gray { k: 0.0 });
+        let leaves = |p: &Paint| matches!(p, Paint::Solid { .. }) && !discard_white.discards(p) && self.no_ink(plate, p);
         let mark = |p: &mut Paint, overprint: &mut bool| {
-            let solid = matches!(p, Paint::Solid { .. });
-            *overprint |= solid && !discard_white.discards(p) && self.no_ink(plate, p);
+            if leaves(p) {
+                (*p, *overprint) = (paper(), true);
+            }
             self.clear_inkless_stops(plate, p);
         };
+        // An opaque mesh covers the plates of all its points' inks, and is cut out of the others.
+        let outline = match &n.kind {
+            NodeKind::Mesh(m) if m.is_valid() => m.points.iter().all(|p| p.opacity >= 1.0 && leaves(&p.paint())).then(|| m.outline()),
+            _ => None,
+        };
+        if let Some(outline) = outline {
+            let mut look = Appearance::basic(paper(), Paint::None, 0.0);
+            look.items.iter_mut().for_each(|i| *i.overprint_mut() = true);
+            look.effects = std::mem::take(&mut n.appearance.effects);
+            n.kind = Node::path(n.id, outline, Appearance::default()).kind;
+            n.appearance = look.into();
+            return;
+        }
         let frame = match &mut n.kind {
             NodeKind::Text(t) => {
                 for r in &mut t.runs {
@@ -1015,8 +1033,9 @@ impl<'a> Separator<'a> {
         for it in n.appearance.items.iter_mut().chain(frame.into_iter().flat_map(|appearance| &mut appearance.items)) {
             match it {
                 AppearanceItem::Stroke(st) if defer_stroke(st) => st.overprint = true,
-                AppearanceItem::Stroke(st) => mark(&mut st.paint, &mut st.overprint),
-                AppearanceItem::Fill(fl) => mark(&mut fl.paint, &mut fl.overprint),
+                AppearanceItem::Stroke(st) if st.blend == BlendMode::Normal => mark(&mut st.paint, &mut st.overprint),
+                AppearanceItem::Fill(fl) if fl.blend == BlendMode::Normal => mark(&mut fl.paint, &mut fl.overprint),
+                _ => {}
             }
         }
         for c in n.children_mut().into_iter().flatten() {
@@ -1207,7 +1226,7 @@ impl<'a> Separator<'a> {
         let (symbol_count, pattern_count) = (source.symbols.len(), source.patterns.len());
         // The symbol the art is of, the art, the pattern it is of, and whether an object that
         // isolates blending draws it.
-        let overprinted: Vec<usize> =
+        let overprinted: BTreeSet<usize> =
             (0..).zip(d.patterns.iter()).filter(|(_, p)| self.overprinting_tiles.contains(&p.name)).map(|(i, _)| i).collect();
         let nodes = d
             .layers

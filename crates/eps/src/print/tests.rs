@@ -2273,6 +2273,11 @@ fn an_overprinting_pattern_keeps_the_ink_below_on_postscript_plates() {
         d.patterns.push(PatternDef::new("Art", vec![square(40.0, cmyk(0.0, 1.0)), square(20.0, cmyk(0.5, 0.0)), square(10.0, cmyk(0.0, 0.0))]));
         d.patterns.push(PatternDef::new("Nested", vec![square(40.0, pattern("Art"))]));
         d.patterns.push(PatternDef { tile, ..PatternDef::new("Symbol", vec![Arc::new(instance.clone())]) });
+        // Up to half a percent of cyan beside a 100% black counts as none.
+        d.patterns.push(PatternDef::new("Black", vec![square(40.0, Paint::solid(Color::cmyk(0.004, 0.0, 0.0, 1.0)))]));
+        let mesh =
+            vectorcraft_doc::live::GradientMesh::from_surface(1, 1, &|u, v| Point::new(40.0 * u, 40.0 * v), &|_, _| Color::cmyk(0.0, 1.0, 0.0, 0.0));
+        d.patterns.push(PatternDef { tile, ..PatternDef::new("Mesh", vec![Arc::new(Node::new(NodeId(0), NodeKind::Mesh(mesh)))]) });
         d
     };
     // In the tile that starts at (80, 40): magenta alone, the light cyan and the white.
@@ -2292,6 +2297,8 @@ fn an_overprinting_pattern_keeps_the_ink_below_on_postscript_plates() {
         ("nested", overprinting(pattern("Nested"), Paint::None), true),
         ("type", type_, true),
         ("symbol", overprinting(pattern("Symbol"), Paint::None), false),
+        ("black", overprinting(pattern("Black"), Paint::None), false),
+        ("mesh", overprinting(pattern("Mesh"), Paint::None), false),
     ];
     let mut wrong = vec![];
     for (name, art, squares) in &cases {
