@@ -16232,12 +16232,15 @@ on top of each other, and an open path becomes one path per piece. Each cut leav
 so `path.moveAnchors {dx, dy}` (or a Direct Selection drag) pulls the path apart there; `path.join {}` (Connect
 Selected End Points) joins the ends again. The Control Bar, Properties, and Contextual Task Bar enable Join and
 Connect when Object › Path › Join is available. `path.join {ids: [a, b], ends: ["last", "first"]}` joins the ends asked for.
+A joined path of three or more anchors whose own two ends lie on one another (less than 0.000001 pt apart) is closed in the
+same undo step, with one anchor there: two paths that meet at both ends become one closed path. It stays open when `ends` is
+given, or, without `ids`, when ends of both are direct-selected, unless all four are.
 For the Pen's join (drawing on from one open path, a click on another's end makes them one path), the Pen passes
 `drawing: true`. With two `ids` and `subpaths`, this refits current gradient swatches already fitted to the first path
 onto the joined path. `drawing` is a boolean that defaults to `false`. `path.averageJoin {to: "corner"|"smooth", ids?}`
 (Average & Join, Cmd+Alt+Shift+J) moves two ends to their midpoint and joins them there, the joined anchor a corner or a smooth point, in one
 undo step: the two direct-selected anchors when they are open path ends, else the nearest ends of the two open paths in `ids` or the
-selection (both ends of one, closing it); anything else is refused. `path.convertAnchor {id, subpath?, anchor, to, x?, y?}` and
+selection (both ends of one, closing it; two paths whose other two ends lie on one another become a closed path unless the ends were direct-selected); anything else is refused. `path.convertAnchor {id, subpath?, anchor, to, x?, y?}` and
 `path.split {id, subpath?, anchor}` do the same to one anchor (the Anchor Point and Scissors tools). On Shift+Alt+click the
 Scissors tool sends `path.split` with `cutWidthProfile: true`, which also divides an open path's width profile between the
 pieces or rotates a closed path's, so the widths stay in place. The preference `scissorsCutWidthProfile` is stored but no
