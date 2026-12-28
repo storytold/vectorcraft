@@ -1115,6 +1115,7 @@ impl FontDb {
         let (i, spec) = super::scan::enumerate_faces(&blob.bytes).into_iter().next()?;
         let mut face = super::build::make_face(super::face::FontBytes::Owned(blob.bytes.clone()), i, spec, None)?;
         face.programs = craft::font_instructions::FontPrograms::default().into();
+        face.partial = true;
         let face = Arc::new(face);
         faces.by_id.insert(face.id, Arc::downgrade(&face));
         faces.by_blob.insert(allocation, Arc::downgrade(&face));

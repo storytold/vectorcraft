@@ -367,8 +367,10 @@ pub struct ExportOptions {
     /// outlines, with a warning, too.
     pub embed_fonts: bool,
     /// Whether a font [`Self::embed_fonts`] can only embed whole may be: one it refuses is left out
-    /// with a warning, and bidirectional type, or type in a font only the document carries, that uses
-    /// it is written as outlines. `None` embeds them all. Callers set it, so it is not deserialized.
+    /// with a warning, and bidirectional type that uses it is written as outlines. `None` embeds them
+    /// all. A font only the document carries is not one of them: it has just some of its font's glyphs,
+    /// so its type is written as outlines where the license forbids subsetting. Callers set it, so it
+    /// is not deserialized.
     #[serde(skip)]
     pub may_embed_whole: Option<WholeFontCheck>,
     /// Include Variable Data: write the document's text variables, its data sets and the object

@@ -3260,8 +3260,8 @@ font whose licence (OS/2 `fsType`) forbids subsetting is embedded whole, one tha
 with a warning. A font used from a document's own Fonts folder that can only be embedded whole is also left out with a
 warning when its file is outside the automation read roots. Type drawn in a font only the document carries (kept from an opened file and not installed) is
 written as outlines with a warning, since viewers can't find that font by name. With `embedFonts: true` it is
-written as type in an installed font is, with its font embedded, unless the font's license forbids embedding, the
-font can only be embedded whole and its file is outside the automation read roots, the type uses color glyphs, or ligatures or combined characters of a font embedded as a subset, or `profile` is
+written as type in an installed font is, with its font embedded, unless the font's license forbids embedding or
+subsetting (the document has only the glyphs the file shows, not the whole font), the type uses color glyphs, ligatures or combined characters, or `profile` is
 `tiny12`; the warning then names the reason. Some right-to-left and mixed-direction type is written as outlines with
 `embedFonts: true` only (Character Direction, below, lists it). Type that is written as outlines anyway (vertical type, small caps,
 `outlineText`) gives no warning about the font. Type names its faces by numeric `font-weight` (600 for Semibold and for a Japanese face's W6, 300 for
@@ -23298,9 +23298,10 @@ error when those definitions would take more than 64 MB. `none` sends no font pr
 copy of the font by its PostScript name (`%%DocumentNeededResources`, `%%IncludeResource`) and gives each glyph's name
 in an encoding, and a note names every font the printer needs. The file lists the fonts it sends in
 `%%DocumentSuppliedResources`. Type that the fonts don't carry prints as outlines, as before: type in a gradient or
-pattern, color glyphs, glyphs bent along a curved path, ruby, and with `none` a glyph the font gives no name. So does type in a
-font whose license forbids embedding, and, with `subset`, a font that may only be embedded whole; both with a warning
-naming the font. With any of the three, PDF output embeds subsets of the fonts whose licenses allow it and draws the
+pattern, color glyphs, glyphs bent along a curved path, ruby, and with `none` a glyph the font gives no name. With
+`subset` and `complete`, so does type in a font whose license forbids embedding. A font that may only be embedded whole
+prints as outlines with `subset`, and also with `complete` when only the document carries it (with just the glyphs its
+file shows). Each has a warning naming the font. With any of the three, PDF output embeds subsets of the fonts whose licenses allow it and draws the
 others as outlines, and `none` or `complete` adds a note saying so.
 
 ```json
