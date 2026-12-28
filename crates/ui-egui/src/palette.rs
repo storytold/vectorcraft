@@ -613,9 +613,9 @@ fn toggle_states(app: &VectorcraftApp, toggles: &[Toggle]) -> Vec<bool> {
 /// setting's window; the runner runs a command with no params as its menu item does. An entry is found
 /// by its label, its English name, its menu path, its id (and the id of the engine command a UI command
 /// wraps), its description and both labels of a [`Toggle`], and shows its home ([`home_text`]) in place
-/// of its path. The homes name places in the menu bar as it is shown now. The Preferences pages follow
-/// the commands, and the settings inside windows ([`settings`]) follow the pages with `every`, which the
-/// preference that lists them gives; without it, only the preferences that a tool's options hold do
+/// of its path. Panel results and `window.` commands are also found by the current menu path of their home.
+/// The Preferences pages follow the commands, and the settings inside windows ([`settings`]) follow the pages with
+/// `every`, which the preference that lists them gives; without it, only the preferences that a tool's options hold do
 /// ([`settings::tool_preferences`]). The second list tells which of the entries are a [`Toggle`].
 fn entries_with(app: &VectorcraftApp, lang: Lang, every: bool) -> (Vec<HelpEntry>, Vec<Toggle>) {
     let mut toggles = Vec::new();
@@ -647,12 +647,21 @@ fn entries_with(app: &VectorcraftApp, lang: Lang, every: bool) -> (Vec<HelpEntry
                 // makes the name distinct ([`distinct_names`]) stays, unless the row's home shows that
                 // same path or it is the Tools in front of a tool's name, which the tool's toolbar shows.
                 let tool = d.id.starts_with("tool:");
-                let drop = if d.in_context { home.is_some_and(|h| h.path == path) || (tool && d.path == "Tools") } else { home.is_some() || tool };
+                // The home of a Window menu item whose path is the one it has with all panels in one list: the item is
+                // in a submenu of that path's menu while the Window menu groups its panels and libraries.
+                let of_item = || d.path.starts_with("Window › ") && crate::shortcut_editor::menu_bar_path(&d.id) == Some(d.path.as_str());
+                let place = home.filter(|_| of_item());
+                let drop = if d.in_context {
+                    place.is_some() || home.is_some_and(|h| h.path == path) || (tool && d.path == "Tools")
+                } else {
+                    home.is_some() || tool
+                };
                 let label = match shown.strip_prefix(&format!("{path} › ")) {
                     Some(label) if drop && !d.path.is_empty() => label.to_string(),
                     _ => shown.clone(),
                 };
-                let segments: Vec<String> = if d.path.is_empty() { Vec::new() } else { path.split(" › ").map(str::to_string).collect() };
+                let listed = place.map_or(path.as_str(), |h| h.path.as_str());
+                let segments: Vec<String> = if d.path.is_empty() { Vec::new() } else { listed.split(" › ").map(str::to_string).collect() };
                 let wrapped = WRAPPED.iter().find(|(_, ui)| *ui == d.id).map(|(engine, _)| (*engine).to_string());
                 // A plug-in item is also found by its manifest's own text ([`Draft::plain`]).
                 let (english, plain) = (d.name(Lang::EN), d.plain());
@@ -667,6 +676,11 @@ fn entries_with(app: &VectorcraftApp, lang: Lang, every: bool) -> (Vec<HelpEntry
                 let mut words = description(params);
                 if english != plain {
                     words = if words.is_empty() { english } else { format!("{words}\n{english}") };
+                }
+                if (d.id.starts_with("panel:") || d.id.starts_with("window."))
+                    && let Some(home) = home
+                {
+                    words = if words.is_empty() { home.path.clone() } else { format!("{words}\n{}", home.path) };
                 }
                 // A tool is also found by the settings of its options, listed as their own results or not.
                 for name in settings::tool_option_names(&d.id, lang) {
@@ -711,7 +725,7 @@ fn entries(app: &VectorcraftApp, lang: Lang) -> Vec<HelpEntry> {
 }
 
 /// What the palette's entries are built from besides the tool homes: the catalog's generation
-/// (the language, the plug-ins, the Scripts folder, the shortcuts and the fonts), whether the
+/// (the language, the menu layout, the plug-ins, the Scripts folder, the shortcuts and the fonts), whether the
 /// homes follow the native menu bar, and what the settings inside windows are listed from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct BuildKey {
@@ -880,7 +894,7 @@ pub(crate) fn command_matches(app: &mut VectorcraftApp, ui: &egui::Ui, q: &str, 
             .collect()
     };
     let (items, items_index) = built.menu_items.get_or_init(|| {
-        let items = crate::custom_toolbars::items::search_entries(crate::i18n::current());
+        let items = crate::custom_toolbars::items::search_entries(crate::i18n::current(), app.session.prefs.window_panels_in_one_list);
         let index = index_of(ui, &items);
         (items, index)
     });
@@ -939,8 +953,9 @@ fn kept_commands(app: &mut VectorcraftApp, ui: &egui::Ui) -> Arc<Built> {
 
 /// The built entries for the current [`BuildKey`]: built again when the key moves (the index is
 /// as costly as production's, so not per pass or per open), with the tool entries re-homed in
-/// place when a toolbar changes. A home is shown and never searched, so the index stays then. When
-/// the state of a [`Toggle`] changes, its row changes and the index is made again, since the rows'
+/// place when a toolbar changes. Tool homes are display-only, so the index stays then. The home
+/// paths of panels and `window.` commands are searched. The build key includes the menu layout, so a layout change
+/// rebuilds the index. When the state of a [`Toggle`] changes, its row changes and the index is made again, since the rows'
 /// labels are searched. The options of the panels are read again when the palette opens and when the
 /// menus' states change while it is open, and the index is made again only when their names change.
 fn kept_build(app: &mut VectorcraftApp, ui: &egui::Ui) -> Arc<Built> {
@@ -2288,6 +2303,55 @@ mod tests {
             .find(|e| tool_of(e).is_none() && e.home().is_some_and(|h| h.as_str() == tl!("No menu item")))
             .expect("a command with no menu item");
         assert_eq!(none.label().as_str(), name_of(&names(Lang::EN), id_of(none)), "a row with no home keeps its whole name");
+    }
+
+    /// A panel's result shows the submenu that lists the panel, and its place at the top level of the Window menu while
+    /// all panels are in one list. The library commands that share a name do the same, with the plain name in both.
+    #[test]
+    fn a_panel_or_library_result_shows_its_place_in_the_window_menu() {
+        let library = "window.swatchLibrary.other";
+        let repeater = format!("panel:{}", crate::panels::repeater::ID);
+        let query = "object tools repeater";
+        let label = |app: &VectorcraftApp| entry(&entries(app, Lang::EN), library).label().as_str().to_string();
+        let name = |app: &VectorcraftApp| button_text_of(entry(&entries(app, Lang::EN), library)).name;
+        let mut app = app_on(Session::new());
+        assert_eq!(home_of(&app, "panel:colorGuide"), "Window › Color Tools");
+        assert_eq!(home_of(&app, library), "Window › Artwork Libraries › Swatch Libraries");
+        assert_eq!(label(&app), "Other Library…");
+        assert_eq!(name(&app), "Window › Artwork Libraries › Swatch Libraries › Other Library…", "Add Command shows it so");
+        let grouped = built_for(&app);
+        assert!(ranked(&grouped, query).contains(&repeater));
+        assert!(ranked(&grouped, "toolbars document bar").iter().any(|id| id == "window.documentBar"));
+        app.run("window.panelsInOneList", json!({})).unwrap();
+        crate::menus::model::refresh(&mut app, &crate::testing::ui_context());
+        assert_eq!(home_of(&app, "panel:colorGuide"), "Window");
+        assert_eq!(home_of(&app, library), "Window › Swatch Libraries");
+        assert_eq!(label(&app), "Other Library…");
+        assert_eq!(name(&app), "Window › Swatch Libraries › Other Library…");
+        assert!(!ranked(&built_for(&app), query).contains(&repeater));
+    }
+
+    #[test]
+    fn the_live_palette_rebuilds_its_index_when_the_window_menu_layout_changes() {
+        let mut app = app_on(Session::new());
+        let ctx = app.ui_ctx().clone().unwrap();
+        let repeater = format!("panel:{}", crate::panels::repeater::ID);
+        let query = "object tools repeater";
+        let cached = |app: &mut VectorcraftApp| {
+            let _ = crate::testing::part_frame(app, &ctx, egui::RawInput::default(), |app, ui| {
+                kept_build(app, ui);
+            });
+            app.canvas.palette.as_ref().expect("the palette is cached").1.clone()
+        };
+        let grouped = cached(&mut app);
+        assert!(ranked(&grouped, query).contains(&repeater));
+
+        assert_eq!(app.run("window.panelsInOneList", json!({})), Ok(json!(true)));
+        crate::menus::model::refresh(&mut app, &ctx);
+        let one_list = cached(&mut app);
+        assert!(!Arc::ptr_eq(&grouped.index, &one_list.index));
+        assert!(!ranked(&one_list, query).contains(&repeater));
+        assert!(ranked(&one_list, "repeater").contains(&repeater));
     }
 
     /// A Recent Fonts row the menu adds after the palette's results were built is found in Type › Recent Fonts.

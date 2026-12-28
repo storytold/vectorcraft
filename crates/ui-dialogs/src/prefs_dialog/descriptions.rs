@@ -495,6 +495,7 @@ pub const DESCRIPTIONS: &[(&str, &str)] = &[
         "The size of the tool buttons and their icons in the Tools panel, its flyouts and the toolbars you made. The rest of the window keeps its size; UI Scaling changes everything.",
     ),
     ("menuToggleCheckmarks", "Menu toggles such as Show Rulers keep a fixed label and show a checkmark when enabled."),
+    ("windowPanelsInOneList", "Show grouped panels, bars, and library menus directly in the Window menu, including Fonts and Retype from Type."),
     (
         "openDocumentsAsTabs",
         "From now on, documents you open or create open as tabs; off, each opens in a floating window. Documents already open stay where they are.",

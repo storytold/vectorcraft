@@ -888,6 +888,7 @@ The rectangle, ellipse and polyline fixtures in `crates/doc/src/blend.rs`, `crat
 | `assets/icons/dc-page-knockout-group.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Page Knockout Group (a Transparency panel command in the Command Palette), on a custom toolbar |
 | `assets/icons/dc-paint-complement.svg` | VectorCraft contributors, revised by Auriga | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Complement (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-paint-invert.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Invert (a Command Palette command), on a custom toolbar |
+| `assets/icons/dc-panels-in-one-list.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Window › Show All Panels in One List, on a custom toolbar |
 | `assets/icons/dc-panels-only.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Panels Except Tools and Control (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-panels-show.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Panels (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-para-bullets.svg` | VectorCraft contributors | Original work, drawn for VectorCraft: three dots, each before a line | MIT OR Apache-2.0 |  |

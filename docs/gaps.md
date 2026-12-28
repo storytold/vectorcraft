@@ -61,7 +61,7 @@ Group Selection keeps an already selected component selected during a drag; a co
 
 Creating a gradient from solid or empty paint uses the document's color model for its default stops, including drawing its vector with the Gradient tool. Explicit `keepModel: true` retains RGB defaults, and existing gradients keep their own colors. Scores and estimates are unchanged.
 
-Window → Help Bar toggles the bottom tool-help strip independently of the status bar. Its visibility is saved with workspaces and UI preferences; Presentation Mode hides both bars. Scores and estimates are unchanged.
+Window → Toolbars → Help Bar toggles the bottom tool-help strip independently of the status bar. Its visibility is saved with workspaces and UI preferences; Presentation Mode hides both bars. Scores and estimates are unchanged.
 
 The closed font-family fields in Character, Properties and Control now accept the
 mouse wheel for selected text (#5253). Each effective notch applies one family and
@@ -665,7 +665,7 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
 
 - **Implemented and tested (2026-11-19):** Character Styles and Paragraph Styles panel rows have item context menus with {Kind} Style Options…, Duplicate {Kind} Style, Delete {Kind} Style, Redefine {Kind} Style, and Clear Overrides. Right-clicking an unselected row highlights it before displaying the menu; right-clicking an item in an existing multi-selection preserves the selection. Style Options and Delete are disabled for the Normal style; Redefine is enabled when active text has styling; Clear Overrides is enabled when text is selected. Duplicate creates `<name> copy` and highlights it; Delete removes non-Normal styles in one undo step. Tests in crates/ui-egui/src/panels/text_styles/tests.rs. Scores and estimates unchanged.
 
-- **Production workflow addition (2026-11-18):** Window > Production Preflight brings existing output-aware font/overflow checks, linked-file probes and effective image resolution into one panel. Findings select and zoom to affected art, and results recheck after edits, Undo/Redo and external link changes. Resource-art resolution is explicitly not checked. This does not close the remaining G12 gaps or change estimates.
+- **Production workflow addition (2026-11-18):** Window > Output > Production Preflight brings existing output-aware font/overflow checks, linked-file probes and effective image resolution into one panel. Findings select and zoom to affected art, and results recheck after edits, Undo/Redo and external link changes. Resource-art resolution is explicitly not checked. This does not close the remaining G12 gaps or change estimates.
 
 - **Implemented and tested (2026-11-15):** Swatches list rows and thumbnail cells have item context menus with Swatch Options…, Duplicate Swatch and Delete Swatch. Right-click selects the target without painting art; actions use that item's name and are disabled for reserved or missing swatches. All 39 Swatches tests pass, covering all five views, command dispatch, selection and Undo; the regression fails with the menu hooks removed. Rendered list and thumbnail menus were inspected. Full workspace CI passed on Linux/WSL on the merged branch (all 13 gates), including the test-helper correction for the upstream compile error tracked in #7727; native Windows full CI has two unchanged engine-test failures. Other panels without context menus remain in G12; estimate unchanged.
 
@@ -766,7 +766,7 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
 - **Done (from users' reports):** Object › Create Gradient Mesh on an embedded image turns it into a mesh over its
   rectangle, with the image's transform kept; each point takes the average colour and opacity of the picture around it
   (#1676). A linked image is refused, as the public documentation has it.
-- **Partial:** blend easing (#1124, 30.7): Window › Blend has Type (Ease In, Ease Out, Ease In Out,
+- **Partial:** blend easing (#1124, 30.7): Window › Object Tools › Blend has Type (Ease In, Ease Out, Ease In Out,
   Ease Out In), Ramp 0–100% and independent color Shift; easing is disabled without a spine.
   The original polynomial distributions approximate the public description. With the Selection or
   Blend tool, on-canvas widgets on a blend with a spine set the color Shift and, when the steps follow
@@ -878,7 +878,7 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   Reset (`symbol.instance.reset`, the Properties panel and the Symbols panel menu) drops them, and making the
   symbol static drops them; stored in the native format.
   Color eyedropper for scatter, art and pattern brushes (Hue Shift colorization; samples canvas art);
-  symbol libraries ([public source](https://helpx.adobe.com/illustrator/desktop/manage-objects/traces-mockups-symbols/create-or-import-symbol-libraries.html)): Window › Symbol Libraries and the Symbols panel's Symbol
+  symbol libraries ([public source](https://helpx.adobe.com/illustrator/desktop/manage-objects/traces-mockups-symbols/create-or-import-symbol-libraries.html)): Window › Artwork Libraries › Symbol Libraries and the Symbols panel's Symbol
   Libraries Menu open each library in a library panel of its own (twenty-two original libraries generated in code,
   Basic Shapes, UI Frames with default 9-slice guides on Panel, Button and Bar, Map Markers with Pin,
   Flag, Crosshair and Checkpoint, Inventory Icons with Sword, Shield, Potion, Key and Gem, Skill Icons with
@@ -893,7 +893,7 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   a file (`symbol.libraries`, `symbol.addFromLibrary`, `symbol.saveLibrary`, `symbol.loadLibrary`); brush
   libraries ([public source](https://helpx.adobe.com/illustrator/desktop/paint-and-fill/apply-and-edit-strokes/create-new-brush-libraries.html),
   [import](https://helpx.adobe.com/illustrator/desktop/paint-and-fill/apply-and-edit-strokes/import-brushes-from-brush-libraries-or-other-files.html)):
-  Window › Brush Libraries and the Brushes panel's Brush Libraries Menu open each library in a library panel of
+  Window › Artwork Libraries › Brush Libraries and the Brushes panel's Brush Libraries Menu open each library in a library panel of
   its own (twenty-one original libraries generated in code: Art Ribbons, Ink and Wash, Calligraphic Nibs, Pressure Sensitive, Bristle Brushes (one
   bristle brush for each tip shape), Paint, Pattern Borders, Decorative (Leaf Vine, Blossom Chain, Pennant Garland and Lantern String pattern brushes), Ornamental, Scatter Shapes, Stipple (Fine, Dense, Soft and Bold dot textures), Game Trails, Energy Beams, Dry Media (grainy chalk, pencil, crayon and charcoal art brushes), Impact Bursts (Star Burst, Ring Shock, Slash Arc, Spark Fan, Debris Spray and Crack Line), Tech Circuit (Circuit Trace, Bus Lines and Terminal Nodes), Engraving (Fine, Dense, Tapered and Broken Hatching), Arrows (Solid, Open, Double, Chevron and Dashed Arrow), Image Brush, Artistic Brushes and Vector Packs; User Defined; Other Library… reads the brushes of any document VectorCraft opens); a
   click adds a
@@ -909,7 +909,7 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   Direct Selection of a path, compound path or type inside a dynamic instance also takes opacity and blend
   (`transparency.set`) and a gradient or pattern fill or stroke (`paint.setFill` / `paint.setStroke`,
   Eyedropper), for that instance only;
-  graphic style libraries (Window › Graphic Style Libraries; thirteen original libraries generated in code, including
+  graphic style libraries (Window › Artwork Libraries › Graphic Style Libraries; thirteen original libraries generated in code, including
   Game HUD with Health Fill, Mana Glow, Damage Flash, Quest Outline, Coin Shine and Boss Alert, Status Effects
   with Poison Tint, Freeze Edge, Burn Aura, Stun Pulse, Stealth Fade and Shield Buff, Neon & Glow with Cyan Neon,
   Magenta Laser, Amber Tube, Electric Lime, Pulse Violet and Cobalt Phosphor, Rarity Tiers with Common Fill, Rare Glow, Epic Edge, Legendary Aura, Mythic Pulse and Unique Shine, Painted and Sketched with
@@ -984,7 +984,7 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   File › Scripts › Other Script… and `script.run` run JavaScript files over the command registry, `#targetengine`
   runs a script in a named engine whose globals last between runs,
   File › Scripts lists the scripts of the Scripts folder, and
-  Window › Script Console shows their output, errors and run reports. Actions, Batch, Variables (text, visibility, image and graph), data set CSV import and
+  Window › Web and Scripting › Script Console shows their output, errors and run reports. Actions, Batch, Variables (text, visibility, image and graph), data set CSV import and
   export, and full agent control over MCP are done.
 - **Estimate:** 12–24 h.
 - **Done (2026-10-16):** the MCP server hears the client during a long call: `notifications/cancelled` stops a queued or running export (PDF pages, flattening, baking, drawing, artboards) without writing anything or changing the document, `ping` and the list methods answer at once, any other request that would wait behind a call running for two seconds or more is refused as busy (`-32003`, naming the call), and `_meta.progressToken` gets page progress (#2165, #2171, #2172). Reading the document during an export is not served (refused as busy); estimate unchanged.
@@ -1134,7 +1134,7 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
 
 ## G18 Generative AI features
 
-- **Done:** Concept to Vector in part: Window › Concept to Vector makes 1 to 5 styles of one selected image
+- **Done:** Concept to Vector in part: Window › Images › Concept to Vector makes 1 to 5 styles of one selected image
   side by side and inserts the ticked ones beside it as one undo step (`conceptVector.*`). Providers plug in
   by id (`crates/engine/src/concept_vector.rs`), and a request to any provider makes up to 8 variations; the
   only provider is built in and makes five offline Image Trace styles.

@@ -1013,6 +1013,12 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "{group: \"snapping\"|\"anchors\"|\"toolOptions\"|\"objectOptions\"|\"imageOptions\"|\"fillStroke\"|\"opacity\"|\"graphicStyle\"|\"character\"|\"paragraph\"|\"verticalAlignment\"|\"alignDistribute\"|\"transform\"|\"artboardOptions\"|\"documentOptions\", visible?: bool} turn a group of the Control bar's options on (true), off (false) or toggle it (omitted), as the bar's panel menu does; a group that is off stays out of the bar even while its tool or object is selected, and one that is on shows only while the selection or the tool calls for it; every group starts on; kept with the workspace; another group or a `visible` that is not true or false is an error and changes nothing; returns {group, visible}",
     ),
     (
+        "window.panelsInOneList",
+        "Show All Panels in One List",
+        "",
+        "{} toggle User Interface › Menus › Show All Panels in One List to move items from Color Tools, Object Tools, Images, Output, Web and Scripting, and Artwork Libraries to the top level of Window, along with the bars in Toolbars and Fonts and Retype in Type → true when on",
+    ),
+    (
         "window.toolbar",
         "Tools",
         "",
@@ -1174,7 +1180,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "window.quickPenToolbar",
         "Quick Pen Toolbar",
         "",
-        "{} show or hide the toolbar the Quick Pen tool shows on the canvas (toggles; returns whether it shows), as Window › Quick Pen Toolbar and the toolbar's More Options › Hide Toolbar do; selecting the Quick Pen tool shows it again",
+        "{} show or hide the toolbar the Quick Pen tool shows on the canvas (toggles; returns whether it shows), as Quick Pen Toolbar in the Window menu and the toolbar's More Options › Hide Toolbar do; selecting the Quick Pen tool shows it again",
     ),
     (
         "window.quickPenToolbar.pin",
@@ -2845,5 +2851,5 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "",
         "{} open the Find and Replace dialog (Edit › Find and Replace…; listed last in ui.inspect's `dialogs`, with key null; fields and buttons as ui.paramDialog with edit.findReplace)",
     ),
-    ("ui.retype", "Retype", "", "{} open the Retype panel (Window › Retype) or start Retype"),
+    ("ui.retype", "Retype", "", "{} open the Retype panel (Retype in the Window menu) or start Retype"),
 ];

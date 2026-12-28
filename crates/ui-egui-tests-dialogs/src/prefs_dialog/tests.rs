@@ -53,6 +53,7 @@ fn a_toggle_command_changes_its_row_in_the_open_window() {
         ("view.preciseCursors", "usePreciseCursors"),
         ("view.boundingBoxStaysSquare", "boundingBoxStaysSquare"),
         ("file.saveToFileAutomatically", "saveToFileAutomatically"),
+        ("window.panelsInOneList", "windowPanelsInOneList"),
     ] {
         let mut a = app();
         open(&mut a, None);

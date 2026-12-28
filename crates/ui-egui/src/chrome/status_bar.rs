@@ -397,7 +397,7 @@ pub fn status_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
 
     if hide {
-        super::hide_bar(app, "window.statusBar", tl!("Status Bar hidden. You can show it again via Window › Status Bar."));
+        super::hide_bar(app, "window.statusBar", tl!("Status Bar hidden. You can show it again from the Window menu."));
     }
     if stop {
         app.session.script_interrupt().set();

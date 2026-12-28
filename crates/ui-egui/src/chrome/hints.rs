@@ -932,6 +932,6 @@ pub fn hint_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
         Text::styled(spans).elide(Elide::End).show(ui);
     });
     if super::bar_hide_menu(ui, &bar.output.response, tl!("Help Bar"), tl!("Hide Help Bar"), &[]) {
-        super::hide_bar(app, "window.helpBar", tl!("Help Bar hidden. You can show it again via Window › Help Bar."));
+        super::hide_bar(app, "window.helpBar", tl!("Help Bar hidden. You can show it again from the Window menu."));
     }
 }

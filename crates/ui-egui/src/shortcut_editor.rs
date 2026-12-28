@@ -419,10 +419,11 @@ fn item_rows() -> &'static ItemRows {
 }
 
 /// [`item_rows`] with the menus of the platform `target`: the application menu, with the Settings pages, Language and
-/// Appearance, is on macOS alone.
+/// Appearance, is on macOS alone. A group is the item's path with all panels in one list, whichever layout the Window
+/// menu has, so the rows of a panel or a library stay under Window and its name.
 fn item_rows_on(target: Target) -> ItemRows {
     let mut rows = ItemRows::default();
-    for (name, items) in menus::menu_tree() {
+    for (name, items) in menus::menu_tree_with_panels(true) {
         rows.add(&items, &mut vec![name.to_string()], target.platforms());
     }
     rows
@@ -835,7 +836,7 @@ fn command_doc(id: &str) -> Option<(&'static str, &'static str)> {
 }
 
 /// The (menu path, params) of each item of the menu bar that [`menu_bar_items`] reads, by command
-/// id: "Window › Swatch Libraries" for Window › Swatch Libraries › Other Library….
+/// id, with the Window menu's panels in one list: "Window › Swatch Libraries" for Other Library… of the swatch libraries.
 fn menu_bar_paths() -> &'static HashMap<String, Vec<(String, Value)>> {
     fn walk(items: &[Node], path: &mut Vec<String>, out: &mut HashMap<String, Vec<(String, Value)>>) {
         for node in items {
@@ -855,7 +856,7 @@ fn menu_bar_paths() -> &'static HashMap<String, Vec<(String, Value)>> {
     static PATHS: OnceLock<HashMap<String, Vec<(String, Value)>>> = OnceLock::new();
     PATHS.get_or_init(|| {
         let mut out = HashMap::new();
-        for (name, items) in menus::menu_tree() {
+        for (name, items) in menus::menu_tree_with_panels(true) {
             walk(&items, &mut vec![name.to_string()], &mut out);
         }
         out

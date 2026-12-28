@@ -419,6 +419,41 @@ fn a_button_saved_before_its_item_was_built_is_the_items() {
     assert_eq!(left, json!(["object.lock"]));
 }
 
+/// The menu path of a Window menu item names the item's button by its place in either layout of the menu, whichever
+/// one is on.
+#[test]
+fn a_window_menu_path_of_either_layout_names_the_items_button() {
+    let mut app = app();
+    for one_list in [false, true] {
+        app.session.prefs.window_panels_in_one_list = one_list;
+        for path in ["menu:Window › Document Bar", "menu:Window › Toolbars › Document Bar"] {
+            let added = app.run("toolbar.addCommand", json!({"command": path, "toolbar": "Mine"})).unwrap();
+            assert_eq!(added, json!(["window.documentBar"]), "{path} {one_list}");
+            app.run("toolbar.removeCommand", json!({"command": path, "toolbar": "Mine"})).unwrap();
+        }
+    }
+}
+
+#[test]
+fn a_brush_library_item_keeps_its_id_and_search_shows_its_current_path() {
+    crate::i18n::set_current(Lang::EN);
+    let grouped = menu_bar_items_with_panels(false);
+    let one_list = menu_bar_items_with_panels(true);
+    let command = CommandRef::with_params("window.brushLibrary", json!({"library": "arrows"}));
+    let grouped_item = grouped.items.iter().find(|item| item.command == command).expect("Arrows in the grouped menu");
+    let one_list_item = one_list.items.iter().find(|item| item.command == command).expect("Arrows in the one-list menu");
+    assert_eq!(grouped_item.id, one_list_item.id);
+
+    for (one_list, item, path) in
+        [(false, grouped_item, &["Window", "Artwork Libraries", "Brush Libraries"][..]), (true, one_list_item, &["Window", "Brush Libraries"][..])]
+    {
+        assert_eq!(item.path.as_slice(), path);
+        let entries = search_entries(Lang::EN, one_list);
+        let entry = entries.iter().find(|entry| entry.ids().contains(&item.id)).expect("Arrows in Add Command search");
+        assert_eq!(entry.path().iter().map(|part| part.as_str()).collect::<Vec<_>>(), path);
+    }
+}
+
 /// A saved button for an export or a library save that writes no file without a path loads as the
 /// button that opens its dialog, with its label, and once when the toolbar holds both. A click on
 /// the one for Export Cut File opens the Cut dialog.
