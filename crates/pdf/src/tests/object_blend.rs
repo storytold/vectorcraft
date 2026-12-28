@@ -149,6 +149,27 @@ fn only_an_object_that_paints_several_times_is_a_group() {
     assert_eq!((t.matches("/Itrue").count(), t.matches("/S/Transparency").count()), (0, 1), "a symbol of an object that blends: {t}");
 }
 
+/// A line and its separate arrowhead take the stroke's blend mode together. Overprint keeps the
+/// inks below the stroke in the group.
+#[test]
+fn a_blending_stroke_groups_its_separate_arrowhead() {
+    for (blend, overprint, groups, isolated) in
+        [(BlendMode::Normal, false, 0, 0), (BlendMode::Difference, false, 1, 1), (BlendMode::Difference, true, 1, 0)]
+    {
+        let stroke = StrokeLayer {
+            blend,
+            overprint,
+            end_arrow: Some(Arrowhead::Triangle),
+            ..StrokeLayer::new(Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0)), 0.005)
+        };
+        let (_, line) = super::stroke::line_doc(stroke);
+        let t = text(&over_page(page(), line, BlendMode::Normal));
+        assert_eq!((t.matches("/S/Transparency").count(), t.matches("/Itrue").count()), (groups, isolated), "{blend:?}, overprint {overprint}: {t}");
+        assert_eq!(t.contains("/BM/Difference"), blend == BlendMode::Difference, "{t}");
+        assert_eq!(t.contains("/OPtrue"), overprint, "{t}");
+    }
+}
+
 /// A paint below 100% opacity that is drawn in pieces is a group already, which takes the mode of
 /// the object once.
 #[test]
@@ -342,15 +363,18 @@ fn overlapping_bitmap_glyphs_take_the_blend_mode_of_their_type_once() {
     }
 }
 
-/// Two type objects without a fill, each with one color bitmap glyph, paint twice: a symbol that
-/// holds both is a group, and one that holds one is not.
+/// Each type object with one color bitmap glyph paints once when its fill shows nothing.
+/// A symbol that holds two such objects needs a group to blend them together.
 #[test]
 fn bitmap_glyphs_in_separate_type_objects_paint_apart() {
-    let glyph = |x: f64| bitmap_glyphs(x, 1, Paint::None);
-    let groups = [vec![glyph(20.0)], vec![glyph(20.0), glyph(40.0)]].map(|glyphs| {
-        let mut d = page();
-        let n = instance(&mut d, glyphs);
-        isolated_groups(d, n)
-    });
-    assert_eq!(groups, [0, 1]);
+    let empty = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, vec![]))));
+    for fill in [Paint::None, empty] {
+        let glyph = |x: f64| bitmap_glyphs(x, 1, fill.clone());
+        let groups = [vec![glyph(20.0)], vec![glyph(20.0), glyph(40.0)]].map(|glyphs| {
+            let mut d = page();
+            let n = instance(&mut d, glyphs);
+            isolated_groups(d, n)
+        });
+        assert_eq!(groups, [0, 1], "{fill:?}");
+    }
 }

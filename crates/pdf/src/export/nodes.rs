@@ -94,6 +94,8 @@ impl PaintOverprint {
         }
     }
 
+    /// Sets the overprint blend state for `draw` and restores it afterward.
+    /// Uses `mode` to decide how to handle inks and leaves pushing it to the caller.
     pub(super) fn draw<'a>(
         self,
         ex: &mut Exporter<'a>,

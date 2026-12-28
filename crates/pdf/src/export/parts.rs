@@ -1,7 +1,7 @@
 //! Whether an object with a blend mode is drawn as a transparency group: the mode applies to the
 //! object as a whole, while PDF applies the mode of the graphics state to each painting operation.
 
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 use craft_geom::{Affine, Vec2};
 use vectorcraft_doc::overprint::{DiscardWhite, is_white};
@@ -313,8 +313,18 @@ impl Exporter<'_> {
         if !parts.several {
             let (text, layout) = super::text_layout(self.doc, t);
             self.inline_parts(n, &text, &layout, parts);
-            glyph_parts(&text, &layout, parts);
+            self.glyph_parts(&text, &layout, parts);
         }
+    }
+
+    /// Counts color glyphs and overlapping text pieces in addition to the run paints.
+    fn glyph_parts(&self, t: &TextObject, layout: &TextLayout, parts: &mut Parts) {
+        // An image glyph counts with its run's fill, or paints by itself when that fill shows nothing.
+        let unfilled = |run: usize| t.runs.get(run).is_none_or(|r| !self.paint_shows(&r.style.fill, 1.0));
+        if layout.glyphs.iter().any(|g| g.image.is_some() && unfilled(g.run)) {
+            parts.paint();
+        }
+        parts.several |= layout.glyphs.iter().any(|g| g.colour.is_some() || (g.image.is_some() && layout.glyphs.len() > 1)) || pieces_overlap(layout);
     }
 
     /// Whether a character paint draws with its own Darken blend mode.
@@ -344,36 +354,30 @@ impl Exporter<'_> {
     }
 }
 
-/// Adds what the glyphs of `t`, laid out as `layout`, paint to `parts` besides the fills and strokes of
-/// their runs: color glyphs are art of several layers, or an image each, and the pieces that text is
-/// written in can overlap.
-fn glyph_parts(t: &TextObject, layout: &TextLayout, parts: &mut Parts) {
-    // An image glyph counts with its run's fill. One in a run without a fill paints by itself.
-    let unfilled = |run: usize| t.runs.get(run).is_none_or(|r| r.style.fill.is_none());
-    if layout.glyphs.iter().any(|g| g.image.is_some() && unfilled(g.run)) {
-        parts.paint();
-    }
-    parts.several |= layout.glyphs.iter().any(|g| g.colour.is_some() || (g.image.is_some() && layout.glyphs.len() > 1)) || pieces_overlap(layout);
-}
-
 /// Whether the boxes of two pieces that the text of `layout` is written in overlap. The letters of a line
 /// are one piece while they have the same font, size and angle. List markers and line-break hyphens
-/// are written separately ([`Exporter::glyph_text`]).
+/// are written separately. Missing glyphs and inserted glyphs such as kashidas share one outline per run.
 fn pieces_overlap(layout: &TextLayout) -> bool {
     let mut pieces: Vec<Rect> = vec![];
+    let mut outlines: HashMap<usize, Rect> = HashMap::new();
     let mut last = None;
     for (i, g) in layout.glyphs.iter().enumerate().filter(|(_, g)| !g.off_path && !g.outline.elements().is_empty()) {
-        let [a, b, c, d, ..] = g.xf.as_coeffs();
         let marker = if g.len == 0 { layout.marker_of(i).map(|m| m.glyphs.start) } else { None };
         let hyphen = marker.is_none() && break_hyphen(g).is_some();
-        let piece = Some((g.run, g.line, g.font_id, [a, b, c, d], marker));
         let ink = g.outline.bounding_box();
+        if g.gid == 0 || (g.len == 0 && marker.is_none() && !hyphen) {
+            outlines.entry(g.run).and_modify(|drawn| *drawn = drawn.union(ink)).or_insert(ink);
+            continue;
+        }
+        let [a, b, c, d, ..] = g.xf.as_coeffs();
+        let piece = Some((g.run, g.line, g.font_id, [a, b, c, d], marker));
         match pieces.last_mut() {
             Some(drawn) if !hyphen && last == piece => *drawn = drawn.union(ink),
             _ => pieces.push(ink),
         }
         last = if hyphen { None } else { piece };
     }
+    pieces.extend(outlines.into_values());
     boxes_overlap(pieces)
 }
 
@@ -525,7 +529,7 @@ mod tests {
         assert_eq!(count(&d), (false, true));
     }
 
-    /// A list marker and a line-break hyphen can each overlap the text in the same line.
+    /// A list marker, a line-break hyphen and a fallback outline can each overlap text on the same line.
     #[test]
     fn markers_and_break_hyphens_are_separate_text_pieces() {
         let d = Document::new(100.0, 100.0);
@@ -542,6 +546,18 @@ mod tests {
         assert!(break_hyphen(&layout.glyphs[1]).is_some());
         assert!(pieces_overlap(&layout));
 
+        layout.glyphs[1].gid = letter.gid;
+        assert!(break_hyphen(&layout.glyphs[1]).is_none());
+        assert!(pieces_overlap(&layout));
+
+        layout.glyphs[1].len = letter.len;
+        layout.glyphs[1].gid = 0;
+        assert!(pieces_overlap(&layout));
+        layout.glyphs[0].gid = 0;
+        assert!(!pieces_overlap(&layout));
+
+        layout.glyphs[0].gid = letter.gid;
+        layout.glyphs[1].len = 0;
         layout.glyphs[1].gid = letter.gid;
         let tab = vectorcraft_text::PositionedGlyph { outline: Default::default(), gid: 0, ..layout.glyphs[1].clone() };
         layout.glyphs.push(tab);
