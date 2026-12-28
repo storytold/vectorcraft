@@ -110,10 +110,16 @@ pub struct OpenFile {
     head: Vec<u8>,
     /// All of it, once a reader asked for that.
     whole: OnceLock<Arc<Vec<u8>>>,
+    read: Arc<Reads>,
+}
+
+/// What the reads of an open file came to, those of its detached readers included.
+#[derive(Debug, Default)]
+struct Reads {
     /// The bytes read so far, for the progress.
-    read: Arc<AtomicU64>,
-    /// The first error that the system gave for a read of it, which [`Source::finish`] gives again.
-    failed: Arc<OnceLock<(io::ErrorKind, String)>>,
+    bytes: AtomicU64,
+    /// The first error that the system gave for a read, which [`Source::finish`] gives again.
+    failed: OnceLock<(io::ErrorKind, String)>,
 }
 
 impl OpenFile {
@@ -130,8 +136,7 @@ impl OpenFile {
             return Err(not_a_file());
         }
         let version = Version::of(&meta);
-        let mut open =
-            Self { file, path: path.to_owned(), version, head: Vec::new(), whole: OnceLock::new(), read: Arc::default(), failed: Arc::default() };
+        let mut open = Self { file, path: path.to_owned(), version, head: Vec::new(), whole: OnceLock::new(), read: Arc::default() };
         open.head = open.read_vec(0, version.len.min(HEAD as u64))?;
         // A caller may go by the first bytes alone and never finish the source.
         open.unchanged()?;
@@ -168,7 +173,6 @@ impl OpenFile {
             head: self.head.clone(),
             whole: OnceLock::new(),
             read: Arc::default(),
-            failed: Arc::default(),
         })
     }
 
@@ -179,13 +183,13 @@ impl OpenFile {
             read_exact_at(&self.file, part, at).map_err(|e| match e.kind() {
                 io::ErrorKind::UnexpectedEof => SourceError::Changed,
                 kind => {
-                    self.failed.get_or_init(|| (kind, e.to_string()));
+                    self.read.failed.get_or_init(|| (kind, e.to_string()));
                     SourceError::Io(e)
                 }
             })?;
             let n = part.len() as u64;
             at += n;
-            let before = self.read.fetch_add(n, Ordering::Relaxed);
+            let before = self.read.bytes.fetch_add(n, Ordering::Relaxed);
             let read = before.saturating_add(n);
             if before / REPORT != read / REPORT || read >= self.len() {
                 // Bytes read twice don't take the count past the file.
@@ -324,7 +328,7 @@ impl<'a> Source<'a> {
         match self {
             Self::File(file) => {
                 file.unchanged()?;
-                if let Some((kind, why)) = file.failed.get() {
+                if let Some((kind, why)) = file.read.failed.get() {
                     return Err(SourceError::Io(io::Error::new(*kind, why.as_str())));
                 }
                 // The parts that the reader left out don't keep the progress short of the end.

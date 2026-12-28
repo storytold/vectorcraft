@@ -33,7 +33,6 @@ impl OpenFile {
             head: Vec::new(),
             whole: OnceLock::new(),
             read: Arc::clone(&self.read),
-            failed: Arc::clone(&self.failed),
         };
         Ok(DetachedReader { file, at: 0, buffer: Vec::new(), buffer_at: 0 })
     }
@@ -135,7 +134,7 @@ mod tests {
     fn a_detached_reader_reads_ahead_only_in_order() {
         let (_dir, file, _) = open(HEAD * 4);
         let mut reader = file.detached().unwrap();
-        let read = |file: &OpenFile| file.read.load(std::sync::atomic::Ordering::Relaxed);
+        let read = |file: &OpenFile| file.read.bytes.load(std::sync::atomic::Ordering::Relaxed);
         let start = read(&file);
         let mut part = [0; 512];
         for at in [HEAD * 3, HEAD, HEAD * 2] {
