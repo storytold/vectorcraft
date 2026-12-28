@@ -195,7 +195,7 @@ pub(super) fn made(n: &Node, make: impl FnOnce() -> Option<Node>) -> Option<Node
 /// copies. The work limit is four times the object limit because each pass can charge for both copied
 /// subpaths and placed objects, and the trial that preserves type can be followed by a full container
 /// evaluation. Any surrounding placement budget also pays for the work, including work done before a refusal.
-fn within_work(n: &Node, make: impl FnOnce() -> Option<Node>) -> Option<Node> {
+pub(super) fn within_work(n: &Node, make: impl FnOnce() -> Option<Node>) -> Option<Node> {
     if !IN_OBJECT.get() || INSTANCE_DEPTH.get() > 0 || IN_REPEATER.get() || !subtree_makes_copies(n, false) {
         return make();
     }

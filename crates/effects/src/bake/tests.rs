@@ -8121,6 +8121,36 @@ fn an_object_with_copying_descendants_skips_evaluation_after_the_limit() {
     assert_eq!((evaluated, art, refused), (false, None, true));
 }
 
+/// The check before a group is evaluated leaves out the copies of a symbol instance in it, which have an
+/// allowance of their own. The work limit covers them.
+#[test]
+fn copies_of_an_instance_do_not_block_the_group_around_it() {
+    let mut inside = instance(901, "S", Affine::IDENTITY);
+    inside.appearance.effects.push(fx("distort.transform", json!({"moveH": 30, "copies": 2})));
+    let group = Node::group(NodeId(900), vec![Arc::new(inside)]);
+    assert_eq!([true, false].map(|drawn_only| subtree_makes_copies(&group, drawn_only)), [false, true]);
+}
+
+/// The copies in a clipping path stop at the work limit while the path is made.
+#[test]
+fn a_clipping_path_stops_while_its_copies_are_made() {
+    const MEMBERS: usize = 20;
+    let member = |id| {
+        let mut path = Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default());
+        path.appearance.effects.push(fx("distort.transform", json!({"moveH": 20, "copies": 10})));
+        Arc::new(path)
+    };
+    let clip = Node::group(NodeId(900), (901..901 + MEMBERS as u64).map(member).collect());
+    let mut d = doc_with(clip.clone());
+    let before = made::LIMIT.replace(10);
+    crate::distort::COPIES_MADE.set(0);
+    let (art, refused) = made::in_object(|| with_clipping_path(true, || bake_clip(&mut d, &clip)));
+    made::LIMIT.set(before);
+    made::Counts::default().put_back();
+    assert_eq!((art.is_none(), refused), (true, true));
+    assert!(crate::distort::COPIES_MADE.get() < 10 * MEMBERS, "the last members make no copies");
+}
+
 /// An omitted copying descendant does not prevent a group or a clip from evaluating its own move
 /// after the written object allowance is spent.
 #[test]

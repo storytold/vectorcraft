@@ -2596,11 +2596,13 @@ fn makes_copies(n: &Node) -> bool {
 }
 
 /// Checks whether the effects of `n` or any of its descendants make copies. With `drawn_only`, it
-/// skips members that draw nothing unless a blend's steps can show them.
+/// skips members that draw nothing unless a blend's steps can show them, and symbol instances, whose
+/// copies have an allowance of their own.
 fn subtree_makes_copies(n: &Node, drawn_only: bool) -> bool {
     fn check(n: &Node, drawn_only: bool, in_blend: bool) -> bool {
         let in_blend = shows_hidden_members(n, in_blend);
-        makes_copies(n) || n.children().into_iter().flatten().any(|c| (!drawn_only || in_blend || !undrawn(c)) && check(c, drawn_only, in_blend))
+        let own = !(drawn_only && matches!(n.kind, NodeKind::SymbolInstance { .. })) && makes_copies(n);
+        own || n.children().into_iter().flatten().any(|c| (!drawn_only || in_blend || !undrawn(c)) && check(c, drawn_only, in_blend))
     }
     check(n, drawn_only, IN_BLEND.get())
 }
@@ -3276,7 +3278,7 @@ fn bake_through_outlines(d: &mut Document, n: &Node, place: Place) -> Option<Nod
     // The Repeaters in the opacity mask of refused art can still fit: the caller bakes the mask
     // ([`bake_node_inner`]). A hidden instance keeps its mask as it is, as other hidden objects
     // that are left out do.
-    let bake = |m: &Node| if refused || (in_blend && !n.visible) { baked_with_lobes(|| bake_object(d, m)) } else { bake_node(d, m) };
+    let mut bake = |m: &Node| if refused || (in_blend && !n.visible) { baked_with_lobes(|| bake_object(d, m)) } else { bake_node(d, m) };
     let (mut baked, no_room) = if instance { bake_instance_art(n, m, bake) } else { (bake(&m).unwrap_or(m), false) };
     if in_blend {
         (baked.visible, baked.opacity) = (n.visible, n.opacity);
@@ -3624,10 +3626,10 @@ fn bake_clip(d: &mut Document, c: &Node) -> Option<Node> {
         return one_deeper(|| bake_node(d, c));
     }
     let mut bake = || {
-        if made::spent() || (subtree_makes_copies(c, true) && made::spent_by_objects()) {
+        if made::spent() {
             return None;
         }
-        let Some(a) = crate::clip::clip_for_bake(c) else { return one_deeper(|| bake_node(d, c)) };
+        let Some(a) = made::within_work(c, || crate::clip::clip_for_bake(c)) else { return one_deeper(|| bake_node(d, c)) };
         // Its copies are subpaths of one path, which counts as one object after this. What a distorted
         // Repeater in it generates is charged already.
         let added = || crate::group::objects_with_copies(&a).saturating_sub(crate::group::objects_with_copies(c));
