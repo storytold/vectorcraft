@@ -715,4 +715,33 @@ mod tests {
         assert!(app.session.prefs.isolation_dim_opacity < 50.0, "release commits field drag to session.prefs");
         assert!(app.prefs_changed, "release marks prefs_changed");
     }
+
+    #[test]
+    fn dim_others_clears_pending_wheel_preview_when_leaving_isolation() {
+        let mut panel = Panel::new(isolated_app(), draw_bar);
+        panel.room(vec2(1200.0, 600.0));
+        panel.frame();
+
+        panel.focus_role("Dim others", Role::SLIDER);
+        panel.app().prefs_changed = false;
+        let saved_before = panel.app().session.prefs.isolation_dim_opacity;
+        let group_id = panel.app().session.active().unwrap().isolation.unwrap().0;
+
+        let slider = panel.rect_role("Dim others", Role::SLIDER);
+        panel.frame_with(vec![egui::Event::PointerMoved(slider.center()), craft::ui::testing::pointer::wheel_lines(1.0)]);
+        panel.frame();
+        assert!(panel.app().ui.isolation_dim_drag.is_some(), "wheel turn opens preview");
+
+        // Exit isolation before the wheel gesture commits.
+        panel.app().run("object.exitIsolation", json!({})).unwrap();
+        panel.frame();
+        assert!(panel.app().ui.isolation_dim_drag.is_none(), "leaving isolation clears pending wheel preview");
+        assert!((panel.app().session.prefs.isolation_dim_opacity - saved_before).abs() < 1e-6, "pending wheel preview must not commit on exit");
+
+        // Re-entering isolation sees the saved preference, not the discarded wheel preview.
+        panel.app().run("object.isolate", json!({ "id": group_id })).unwrap();
+        panel.frame();
+        assert!(panel.app().ui.isolation_dim_drag.is_none(), "re-entering isolation keeps preview cleared");
+        assert!((panel.app().session.prefs.isolation_dim_opacity - saved_before).abs() < 1e-6, "re-entering isolation keeps saved preference");
+    }
 }
