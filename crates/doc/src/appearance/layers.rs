@@ -1,5 +1,6 @@
 use super::profile::{AngleProfile, PressureProfile, WidthProfile};
 use super::stroke_style::{ArrowAlign, Arrowhead, Dash, LineCap, LineJoin, StrokeAlign};
+use super::wire::read_buffered;
 use super::{BlendMode, Deserialize, Paint, Serialize};
 
 /// A live effect in an appearance stack. Parameters are interpreted by `vectorcraft-effects`.
@@ -71,13 +72,13 @@ pub struct FillLayer {
     /// separation is prepared ([`super::with_mesh_inks`]). Never saved.
     #[serde(skip)]
     pub mesh_inks: Option<std::sync::Arc<super::MeshInks>>,
-    #[serde(default = "one", skip_serializing_if = "crate::skip::is_one")]
+    #[serde(default = "one", deserialize_with = "read_buffered", skip_serializing_if = "crate::skip::is_one")]
     pub opacity: f32,
     #[serde(default, skip_serializing_if = "crate::skip::is_default")]
     pub blend: BlendMode,
     #[serde(default = "yes", skip_serializing_if = "crate::skip::is_true")]
     pub visible: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, deserialize_with = "read_buffered", skip_serializing_if = "Vec::is_empty")]
     pub effects: Vec<Effect>,
     /// Overprint Fill: on press the fill's inks print over the inks below instead of knocking
     /// them out (Overprint Preview and Separations Preview show it).
@@ -145,11 +146,11 @@ pub struct StrokeLayer {
     pub miter_limit: f64,
     #[serde(default, skip_serializing_if = "crate::skip::is_default")]
     pub align: StrokeAlign,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "read_buffered", skip_serializing_if = "Option::is_none")]
     pub dash: Option<Dash>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "read_buffered", skip_serializing_if = "Option::is_none")]
     pub start_arrow: Option<Arrowhead>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "read_buffered", skip_serializing_if = "Option::is_none")]
     pub end_arrow: Option<Arrowhead>,
     /// The subpath whose end has the end arrowhead, counted through the path's subpaths in order
     /// (a compound path's members one after another) without its open lone anchors. `None`, or an
@@ -160,7 +161,7 @@ pub struct StrokeLayer {
     /// Arrowhead scale in percent (start, end).
     #[serde(default = "hundreds", skip_serializing_if = "is_hundreds")]
     pub arrow_scale: (f64, f64),
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "read_buffered", skip_serializing_if = "Option::is_none")]
     pub profile: Option<WidthProfile>,
     /// Where the width profile starts along a closed subpath, as a fraction `0..1` of its length.
     /// Zero starts at the subpath's first anchor; open subpaths ignore it.
@@ -180,13 +181,13 @@ pub struct StrokeLayer {
     /// Older files omit this flag and continue using the brush's own size source.
     #[serde(default, skip_serializing_if = "crate::skip::is_default")]
     pub brush_uses_width_profile: bool,
-    #[serde(default = "one", skip_serializing_if = "crate::skip::is_one")]
+    #[serde(default = "one", deserialize_with = "read_buffered", skip_serializing_if = "crate::skip::is_one")]
     pub opacity: f32,
     #[serde(default, skip_serializing_if = "crate::skip::is_default")]
     pub blend: BlendMode,
     #[serde(default = "yes", skip_serializing_if = "crate::skip::is_true")]
     pub visible: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, deserialize_with = "read_buffered", skip_serializing_if = "Vec::is_empty")]
     pub effects: Vec<Effect>,
     /// Arrowhead placement at both ends.
     #[serde(default, skip_serializing_if = "crate::skip::is_default")]
@@ -203,27 +204,27 @@ pub struct StrokeLayer {
     /// The pen pressure the stroke was drawn with (Paintbrush with a tablet): pressure-sensitive
     /// brushes vary with it. It belongs to this path's shape, so appearances copied to other
     /// art leave it behind ([`Appearance::without_pressure`]).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "read_buffered", skip_serializing_if = "Option::is_none")]
     pub pressure: Option<PressureProfile>,
     /// How far the pen leaned from upright along the stroke (Paintbrush with a tablet that reads
     /// tilt): 0 upright to 1 lying flat (90°). Brushes with Tilt variation vary with it. Like the
     /// pressure, it stays with this path.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "read_buffered", skip_serializing_if = "Option::is_none")]
     pub tilt: Option<PressureProfile>,
     /// Which way the pen leaned along the stroke, in degrees counter-clockwise on the page from the
     /// x axis. Brushes with Bearing variation vary with it. Like the pressure, it stays with this
     /// path.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "read_buffered", skip_serializing_if = "Option::is_none")]
     pub bearing: Option<AngleProfile>,
     /// How far the pen's barrel was turned along the stroke, in degrees counter-clockwise (a pen
     /// that reads barrel rotation). Brushes with Rotation variation vary with it. Like the
     /// pressure, it stays with this path.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "read_buffered", skip_serializing_if = "Option::is_none")]
     pub rotation: Option<AngleProfile>,
     /// Where the finger wheel of an airbrush pen was set along the stroke: 0 at one end of its
     /// travel to 1 at the other. Brushes with Stylus Wheel variation vary with it. Like the
     /// pressure, it stays with this path.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "read_buffered", skip_serializing_if = "Option::is_none")]
     pub wheel: Option<PressureProfile>,
 }
 
