@@ -176,6 +176,20 @@ fn assert_as_on_canvas(d: &Document, what: &str) {
     }
 }
 
+/// The stops for two inks whose own stops lie close together are written apart.
+#[test]
+fn stops_between_close_spot_inks_keep_places_of_their_own() {
+    let mut d = from_warm_ink(GradientKind::Linear, "Cool", ColorMode::Rgb, 0.5);
+    let id = d.layers[0].children().unwrap()[0].id;
+    let look = &mut d.node_mut(id).unwrap().appearance;
+    let Paint::Gradient(mut g) = look.fill_paint() else { panic!("a gradient") };
+    (g.gradient.stops[0].offset, g.gradient.stops[1].offset) = (0.5, 0.5001);
+    *look = Appearance::basic(Paint::Gradient(g), Paint::None, 0.0).into();
+    let svg = export(&d, &ExportOptions::default());
+    let offsets: Vec<f64> = svg.split("<stop offset=\"").skip(1).map(|s| s.split('"').next().unwrap().parse().unwrap()).collect();
+    assert!(offsets.len() > 3 && offsets.windows(2).all(|w| w[0] < w[1]), "{offsets:?}");
+}
+
 /// The canvas takes an opacity mask from the colors on screen, so two spot inks in its art mix in them
 /// in a CMYK document too, and in inks again after it.
 #[test]

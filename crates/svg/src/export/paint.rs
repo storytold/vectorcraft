@@ -162,6 +162,13 @@ pub(crate) fn smooth_offset_decimals(stops: &[vectorcraft_color::GradientStop]) 
     needed.min(9.0) as u8
 }
 
+/// How many decimals tell the offsets of `stops` apart, at least four and at most the nine that hold single
+/// precision: one more than the smallest step between two of them needs.
+fn close_offset_decimals(stops: &[vectorcraft_color::GradientStop]) -> u8 {
+    let steps = stops.windows(2).map(|w| f64::from(w[1].offset - w[0].offset)).filter(|step| *step > 0.0);
+    (1.0 - steps.fold(1.0, f64::min).log10().floor()).clamp(4.0, 9.0) as u8
+}
+
 /// Gradient `g` with all the stops the canvas draws two spot inks side by side with, printed over each
 /// other ([`vectorcraft_doc::inks::shown_gradient`]); `None` when it draws `g` as it is. `in_mask`: in
 /// the art of an opacity mask. The canvas takes a mask from the colors on screen, so there a CMYK
@@ -806,8 +813,9 @@ impl Writer<'_> {
         let curve = if g.gradient.painted_midpoints().is_straight() { "" } else { " smooth" };
         // Six decimals, or more where the curve is steep, keep a stop along a Smooth curve, and with
         // it the midpoint, between any two stops that four would tell apart.
-        let decimals = if curve.is_empty() { 4 } else { smooth_offset_decimals(&g.gradient.stops) };
         let shown = self.shown_gradient(&g.gradient);
+        let decimals = if curve.is_empty() { 4 } else { smooth_offset_decimals(&g.gradient.stops) };
+        let decimals = if matches!(shown, Cow::Owned(_)) { decimals.max(close_offset_decimals(&shown.stops)) } else { decimals };
         let expanded: Vec<_> = shown.expanded_with_midpoints().collect();
         let own: HashSet<u32> = g.gradient.stops.iter().map(|s| s.offset.to_bits()).collect();
         let mixes = matches!(shown, Cow::Owned(_));
