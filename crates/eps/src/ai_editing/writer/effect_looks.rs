@@ -8,6 +8,8 @@
 //! - Feather: an opacity mask when it matches the feathered pixels, or an image otherwise.
 //!   Gradient art keeps its mask and warns if the colors differ.
 //! - Gaussian Blur: an image of the blurred art in place of the art.
+//! - An Inner Glow, Feather or blur listed after a shadow or glow works on that too: one image of the
+//!   art with all of them.
 //!
 //! The pixels have the document's raster effects resolution, or a lower one for a large object.
 //! RGB images in CMYK looks give a warning. A zero-radius Feather or Gaussian Blur adds no pixels.
@@ -179,6 +181,9 @@ struct Effects {
     glow: Option<RasterFx>,
     feather: bool,
     blur: bool,
+    /// An effect works on the shadow or glow that one listed before it paints, so one image holds the
+    /// art with all of them.
+    joined: bool,
 }
 
 impl Effects {
@@ -186,6 +191,13 @@ impl Effects {
     fn of(effects: &[Effect]) -> Option<Self> {
         let mut out = Self::default();
         for fx in vectorcraft_effects::raster_effects(effects) {
+            out.joined |= match fx {
+                RasterFx::InnerGlow { .. } => out.below.is_some(),
+                RasterFx::Feather { .. } | RasterFx::GaussianBlur { .. } if vectorcraft_effects::changes_pixels(&fx) => {
+                    out.below.is_some() || out.glow.is_some()
+                }
+                _ => false,
+            };
             let second = match fx {
                 RasterFx::DropShadow { .. } | RasterFx::OuterGlow { .. } => out.below.replace(fx).is_some(),
                 RasterFx::InnerGlow { .. } => out.glow.replace(fx).is_some(),
@@ -203,19 +215,26 @@ impl Effects {
 
     /// How many images the look holds.
     fn images(&self) -> usize {
+        if self.joined {
+            return 1;
+        }
         usize::from(self.below.is_some()) + usize::from(self.glow.is_some()) + usize::from(self.feather || self.blur)
     }
 }
 
 /// How far the raster effects of `effects` spread past the art (points), at `ppi` pixels an inch.
-/// A shadow's distance isn't counted: its pixels are placed at it.
-fn spread(effects: &[Effect], ppi: f64) -> f64 {
-    let blurred = vectorcraft_effects::raster_effects(effects).iter().fold(0.0_f64, |most, fx| match fx {
-        RasterFx::DropShadow { blur, .. } | RasterFx::OuterGlow { blur, .. } => most.max(1.5 * blur),
-        RasterFx::GaussianBlur { radius, .. } => most.max(1.5 * radius),
-        _ => most,
+/// A shadow's distance counts only in the one image of `joined` effects: the pixels of another are
+/// placed at it.
+fn spread(effects: &[Effect], joined: bool, ppi: f64) -> f64 {
+    let away = |dx: f64, dy: f64| if joined { dx.abs().max(dy.abs()) } else { 0.0 };
+    // Each spreads from what those before it paint.
+    let blurred = vectorcraft_effects::raster_effects(effects).into_iter().map(|fx| match fx {
+        RasterFx::DropShadow { blur, dx, dy, .. } => 1.5 * blur + away(dx, dy),
+        RasterFx::OuterGlow { blur, .. } => 1.5 * blur,
+        RasterFx::GaussianBlur { radius, .. } => 1.5 * radius,
+        _ => 0.0,
     });
-    blurred + 2.0 * 72.0 / ppi
+    blurred.sum::<f64>() + 2.0 * 72.0 / ppi
 }
 
 impl Writer<'_> {
@@ -252,8 +271,8 @@ impl Writer<'_> {
             return None;
         }
         let shown = Effects::of(&n.appearance.effects)?;
-        // The reader may place a gradient by the look, which an image of the blurred art lacks.
-        if shown.blur && gradient(orig) {
+        // The reader may place a gradient by the look, which an image of the art lacks.
+        if (shown.blur || shown.joined) && gradient(orig) {
             return None;
         }
         let knockout = n.knockout.resolve(self.knocks_out);
@@ -263,7 +282,7 @@ impl Writer<'_> {
         }
         let scale = if self.writes_reduced_art() { self.canvas_scale } else { 1.0 };
         let ppi = self.doc.raster_ppi() * scale;
-        let spread = spread(&n.appearance.effects, ppi);
+        let spread = spread(&n.appearance.effects, shown.joined, ppi);
         let bounds = vectorcraft_render::painted_bounds(self.doc, &art)?;
         let area = Area::over(bounds.inflate(spread, spread), ppi / 72.0)?;
         // A shadow with a Darkness is drawn beside the art ([`shadowed`]).
@@ -301,8 +320,15 @@ impl Writer<'_> {
     /// [`Self::effect_look`] of the effects `shown`, drawn on `area` over `art`, the object without them.
     fn effect_members(&mut self, n: &Node, shown: &Effects, art: &Node, area: &Area, ppi: f64) -> Option<Vec<Node>> {
         let color_mode = self.doc.color_mode;
+        if shown.joined {
+            let all = self.drawn_pixels(&with_effects(art, n, |_| true), area, color_mode)?;
+            return Some(vec![area.image(ChannelLayout::Rgba, straight(&all), Vec2::ZERO)?]);
+        }
         let plain = self.drawn_pixels(art, area, color_mode)?;
         let alpha = channel(&plain, 3);
+        let soft = if shown.feather || shown.blur { Some(self.drawn_pixels(&with_effects(art, n, softens), area, color_mode)?) } else { None };
+        // A shadow or glow falls from the softened art: what softens it is listed first.
+        let shape = soft.as_ref().map_or_else(|| alpha.clone(), |soft| channel(soft, 3));
         let mut members = vec![];
         if let Some(fx) = &shown.below {
             members.push(match fx {
@@ -312,10 +338,9 @@ impl Writer<'_> {
                     let shadow = self.drawn_pixels(&shadowed(art, n, area.region.width()), &away, color_mode)?;
                     composited(area.image(ChannelLayout::Rgba, straight(&shadow), Vec2::new(*dx, *dy))?, *mode, *opacity)
                 }
-                _ => self.cast(fx, &alpha, area, ppi)?,
+                _ => self.cast(fx, &shape, area, ppi)?,
             });
         }
-        let soft = if shown.feather || shown.blur { Some(self.drawn_pixels(&with_effects(art, n, softens), area, color_mode)?) } else { None };
         members.push(match &soft {
             Some(soft) if shown.blur => area.image(ChannelLayout::Rgba, straight(soft), Vec2::ZERO)?,
             Some(soft) => {
@@ -414,10 +439,14 @@ fn with_effects(art: &Node, n: &Node, takes: impl Fn(&Effect) -> bool) -> Node {
     out
 }
 
-/// `art` with the Drop Shadow of `n` at its full strength, `away` points to the right of the art.
+/// `art` with the Drop Shadow of `n` at its full strength, `away` points to the right of the art, as it
+/// falls from the art with the effects listed before it.
 fn shadowed(art: &Node, n: &Node, away: f64) -> Node {
-    let mut out = with_effects(art, n, |e| e.id == "stylize.dropShadow");
-    for e in &mut out.appearance.effects {
+    let mut out = with_effects(art, n, |e| e.id != "stylize.outerGlow");
+    if let Some(at) = out.appearance.effects.iter().position(|e| e.id == "stylize.dropShadow") {
+        out.appearance.effects.truncate(at + 1);
+    }
+    for e in out.appearance.effects.iter_mut().filter(|e| e.id == "stylize.dropShadow") {
         let mut params = vectorcraft_effects::merged_params(&e.id, &e.params);
         (params["mode"], params["opacity"], params["x"], params["y"]) = (json!("normal"), json!(100.0), json!(away), json!(0.0));
         e.params = params;

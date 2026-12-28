@@ -69,6 +69,7 @@ fn cases() -> Vec<(&'static str, Vec<Effect>, usize)> {
         ),
         ("a feather", vec![feather()], 1),
         ("a feather with a shadow", vec![feather(), shadow()], 2),
+        ("a shadow that is feathered with the art", vec![shadow(), feather()], 1),
         (
             "a feather with an inner glow",
             vec![feather(), fx("stylize.innerGlow", json!({"source": "edge", "blur": 8.0, "opacity": 100.0, "mode": "normal", "color": "#0000ff"}))],
