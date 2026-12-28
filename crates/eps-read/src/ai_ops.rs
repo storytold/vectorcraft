@@ -424,18 +424,36 @@ pub(crate) fn pattern_paints_nothing(xf: Affine) -> bool {
 
 /// `placed`, the pattern placement `xf` carried into another space, still flat when `xf` is. Rounding
 /// can turn a flat placement into a thin sliver that paints, as it is carried or as it is written:
-/// it then becomes a point at its origin. So does a `placed` that can't be inverted and whose
-/// determinant is only what rounding leaves of its two products, for an `xf` that an earlier step
-/// rounded. Any other `placed` is unchanged.
+/// it then becomes a point at its origin. The `placed` of an `xf` that is not flat is unchanged,
+/// however thin: its pattern paints.
 pub fn keep_flat(xf: Affine, placed: Affine) -> Affine {
-    let [a, b, c, d, x, y] = placed.as_coeffs();
-    let products = (a * d).abs() + (b * c).abs();
-    let rounded = !pattern_inverts(placed) && products.is_finite() && placed.determinant().abs() <= 8.0 * f64::EPSILON * products;
-    let flat = placed.is_finite() && (pattern_paints_nothing(xf) || rounded);
-    if !flat || (pattern_paints_nothing(placed) && pattern_paints_nothing(matrix_as_written(placed))) {
+    let stays = pattern_paints_nothing(placed) && pattern_paints_nothing(matrix_as_written(placed));
+    if !pattern_paints_nothing(xf) || !placed.is_finite() || stays {
         return placed;
     }
+    let [.., x, y] = placed.as_coeffs();
     Affine::new([0.0, 0.0, 0.0, 0.0, x, y])
+}
+
+/// [`keep_flat`] for a placement read from a file, whose decimal numbers can be flat where the numbers
+/// read from them are not. A `placed` that can't be inverted, and whose determinant is only what
+/// rounding leaves of its two products, is flat too.
+pub(crate) fn keep_read_flat(xf: Affine, placed: Affine) -> Affine {
+    let [a, b, c, d, x, y] = placed.as_coeffs();
+    let products = (a * d).abs() + (b * c).abs();
+    let rounded = products.is_finite() && placed.determinant().abs() <= 8.0 * f64::EPSILON * products;
+    let flat = placed.is_finite() && !pattern_inverts(placed) && rounded;
+    keep_flat(if flat { Affine::new([0.0, 0.0, 0.0, 0.0, x, y]) } else { xf }, placed)
+}
+
+/// The matrix that writes a pattern placed by `xf`, in art drawn through `to_art`, from a tile
+/// `height` high with y up ([`tile_flip`]). A flat `xf` is written flat. `None` for a matrix that is
+/// not finite, and for an `xf` that paints and whose matrix can't be inverted once it is written.
+pub fn written_placement(xf: Affine, to_art: Affine, height: f64) -> Option<Affine> {
+    // Flattened before the flip, which would move a point's origin to the tile's other corner.
+    let m = keep_flat(xf, to_art * xf) * tile_flip(height);
+    let reads_back = if pattern_paints_nothing(xf) { written_places(m) } else { written_inverts(m) };
+    reads_back.then_some(m)
 }
 
 /// `m` with its numbers as they are written ([`matrix`]).
@@ -443,15 +461,18 @@ fn matrix_as_written(m: Affine) -> Affine {
     Affine::new(m.as_coeffs().map(|v| (v * 1e10).round() / 1e10))
 }
 
-/// Can `m`, which places a pattern swatch, still be inverted once it is written ([`matrix`])?
+/// Can `m`, which places a pattern swatch, still be inverted once it is written ([`matrix`])? Not
+/// where rounding widens or mirrors a nearly flat matrix: the written one has to cover from half to
+/// twice the area.
 pub fn written_inverts(m: Affine) -> bool {
-    pattern_inverts(matrix_as_written(m))
+    let written = matrix_as_written(m);
+    pattern_inverts(written) && (0.5..=2.0).contains(&(written.determinant() / m.determinant()))
 }
 
 /// Does a fill or stroke whose pattern is placed by `m` read back as it is once `m` is written
 /// ([`matrix`]): can the written matrix be inverted, or do both paint nothing? A matrix that only
 /// its rounding flattens does not: its pattern paints.
-pub fn written_places(m: Affine) -> bool {
+fn written_places(m: Affine) -> bool {
     written_inverts(m) || (pattern_paints_nothing(m) && pattern_paints_nothing(matrix_as_written(m)))
 }
 
@@ -503,8 +524,24 @@ mod tests {
         let nearly_collinear = Affine::new([1e6, 1e6, 1e6, 1000000.000000001, 0.0, 0.0]);
         for paints in [thin, anisotropic, nearly_collinear] {
             assert_eq!(keep_flat(paints, paints), paints);
+            assert_eq!(keep_read_flat(paints, paints), paints);
         }
         assert!(!written_places(thin));
+        // One that is flat but for its last digit is flat when a file gives it, and paints otherwise.
+        let last_digit = Affine::new([1.0, 1.0, 1.0, 1.0 + f64::EPSILON, 5.0, 6.0]);
+        assert_eq!(keep_read_flat(last_digit, last_digit), point);
+        assert_eq!(keep_flat(last_digit, last_digit), last_digit);
+        for space in [Affine::IDENTITY, Affine::rotate(0.1), Affine::rotate(0.5), Affine::scale(1.0 / 3.0)] {
+            assert_eq!(written_placement(last_digit, space, 10.0), None, "{space:?}");
+            assert!(written_placement(line, space, 10.0).is_some_and(pattern_paints_nothing), "{space:?}");
+        }
+        // GUARDS: the written digits of this one can be inverted, so it was written, mirrored.
+        let widened = Affine::new([1.0, 3.0, 1.0 / 3.0, 1.0 - f64::EPSILON / 2.0, 5.0, 6.0]);
+        assert!(widened.determinant() < 0.0 && matrix_as_written(widened).determinant() > 1e-12);
+        assert_eq!(written_placement(widened, Affine::IDENTITY, 10.0), None);
+        // A small one keeps its shape, and is written though it only inverts once it is rounded.
+        let small = Affine::scale(9.9999e-7);
+        assert!(!pattern_inverts(small) && written_inverts(small));
         assert!(!written_places(keep_flat(point, Affine::translate((f64::INFINITY, 0.0)) * point)));
         assert!(written_places(Affine::scale(1e-5)) && written_inverts(Affine::scale(1e-5)));
     }
