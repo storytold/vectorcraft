@@ -23,7 +23,3 @@ impl Drop for Dir {
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
-
-fn refused(s: &Session, path: &Path) -> Option<PickError> {
-    s.open_plugin_file(path).err()
-}

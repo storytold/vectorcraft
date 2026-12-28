@@ -5472,10 +5472,14 @@ fn closure_body_start(b: &[u8], end: usize, to: usize) -> usize {
     if !b[body..to.max(body)].starts_with(b"->") {
         return body;
     }
-    // Brackets in the return type (`-> [u8; { 1 }]`) hold no body.
+    // Brackets in the return type (`-> [u8; { 1 }]`, `-> Row<{ 1 }>`) hold no body.
     let mut i = body + 2;
     while i < to && b[i] != b'{' {
-        i = if matches!(b[i], b'(' | b'[') { matching(b, i).map_or(to, |close| close + 1) } else { i + 1 };
+        i = match b[i] {
+            b'(' | b'[' => matching(b, i).map_or(to, |close| close + 1),
+            b'<' => angle_end(b, i),
+            _ => i + 1,
+        };
     }
     i.min(to)
 }
@@ -12568,38 +12572,43 @@ fn generic_span(m: &[u8], from: usize, to: usize) -> Option<(usize, usize)> {
 }
 
 /// Whether the generic parameter list declares the type parameter `name`.
-fn declares_generic(m: &[u8], (open, close): (usize, usize), name: &[u8]) -> bool {
+fn declares_generic(m: &[u8], list: (usize, usize), name: &[u8]) -> bool {
+    generic_place(m, list, name, false).is_some()
+}
+
+/// Where the generic parameter list declares the parameter `name`: a type, or a `constant`.
+fn generic_place(m: &[u8], (open, close): (usize, usize), name: &[u8], constant: bool) -> Option<usize> {
+    let code = &m[..close];
+    // Where the name at `at` starts, after its `r#`, and where it ends.
+    let named = |at: usize| name_at(code, at + if code[at..].starts_with(b"r#") { 2 } else { 0 });
     let (mut at, mut depth, mut first) = (open + 1, 0usize, true);
     while at < close {
         let c = m[at];
         if depth == 0 && first && is_ident(c) {
-            let start = at + if m[at..close].starts_with(b"r#") { 2 } else { 0 };
-            let (_, end) = name_at(&m[..close], start);
-            if &m[at..end] != b"const" && &m[start..end] == name {
-                return true;
+            let (mut start, mut end) = named(at);
+            let is_const = &m[at..end] == b"const";
+            if is_const {
+                (start, end) = named(skip_ws(code, end));
+            }
+            if is_const == constant && &m[start..end] == name {
+                return Some(start);
             }
             first = false;
             at = end;
             continue;
         }
         match c {
-            b'#' if first && depth == 0 && m.get(at + 1) == Some(&b'[') => {
-                let Some(end) = matching(&m[..close], at + 1) else { return false };
-                at = end;
-            }
+            b'#' if first && depth == 0 && m.get(at + 1) == Some(&b'[') => at = matching(code, at + 1)?,
             b'<' => depth += 1,
             b'>' if m[at - 1] != b'-' => depth = depth.saturating_sub(1),
-            b'(' | b'[' | b'{' => {
-                let Some(end) = matching(&m[..close], at) else { return false };
-                at = end;
-            }
+            b'(' | b'[' | b'{' => at = matching(code, at)?,
             b',' if depth == 0 => first = true,
             c if !c.is_ascii_whitespace() => first = false,
             _ => {}
         }
         at += 1;
     }
-    false
+    None
 }
 
 /// The type a value expression builds when the whole expression is `Fake`, `Fake { … }` or
