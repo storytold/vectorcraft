@@ -341,7 +341,7 @@ struct App {
     /// ([`prefs::save_at_exit`]).
     ctx: egui::Context,
     /// The crash log entries the launch notice is about, with the log folder, until the status bar
-    /// has drawn the notice; then they are marked reported (`crash_notice::mark_reported`).
+    /// has drawn the notice first in its message. Then they are marked reported (`crash_notice::mark_reported`).
     pending_crash_notice: Option<(std::path::PathBuf, crash_notice::Previous)>,
     /// The preferences, written through [`prefs::save_tick`] and on exit.
     settings: SharedSettings<AppSettings>,
@@ -807,18 +807,28 @@ fn finish_pending_update(nightly: bool) {
 }
 
 /// macOS: queues the files an earlier start was asked to open before it started this one on
-/// another renderer. Returns the error when they could not be read, for the window to report.
+/// another renderer. Returns the error when that start could not pass them on or they could not be
+/// read, for the window to report.
 #[cfg(all(target_os = "macos", feature = "wgpu"))]
 fn queue_open_handoff() -> Option<String> {
     match gpu::take_open_handoff() {
         Ok(paths) => {
             open_documents::queue(paths);
-            None
+            gpu::open_handoff_error()
         }
         Err(e) => {
             log::warn!("the files the earlier start was asked to open could not be read ({e}): they won't open");
             Some(e)
         }
+    }
+}
+
+/// Tells that the files Finder or the Dock asked the earlier start to open were lost on the way
+/// ([`queue_open_handoff`]).
+#[cfg(any(all(target_os = "macos", feature = "wgpu"), test))]
+fn tell_lost_files(app: &mut VectorcraftApp, error: Option<&str>) {
+    if let Some(e) = error {
+        app.status_first(format!("VectorCraft started again, but the files it was asked to open were lost ({e}). Open them again"));
     }
 }
 
@@ -1406,15 +1416,13 @@ fn main() -> std::process::ExitCode {
                     let _ = in_window_menus;
                     single_instance::set_ui(&cc.egui_ctx);
                 }
+                #[cfg(all(target_os = "macos", feature = "wgpu"))]
+                tell_lost_files(&mut app, handoff_error.as_deref());
+                // The files and the scripts below write their own messages: the notices so far stay
+                // before them.
+                vectorcraft_ui_egui::start_notices::keep(&mut app);
                 let held_files = file_access::unconfined(|| open_or_hold(&mut app, command_line_files));
                 report_not_unicode(&mut app, &not_unicode);
-                // The files Finder or the Dock asked the earlier start to open were lost on the way.
-                // This is set after the renderer notice and the command line's opens, so their
-                // status messages do not replace it.
-                #[cfg(all(target_os = "macos", feature = "wgpu"))]
-                if let Some(e) = &handoff_error {
-                    app.status(format!("VectorCraft started again, and the files it was asked to open could not be read ({e}). Open them again"));
-                }
                 // With General › Run Startup Scripts on and Safe Mode off, the startup scripts run
                 // now, as the person's own; in Safe Mode they wait for the choice that ends it.
                 file_access::unconfined(|| vectorcraft_ui_egui::script_runs::run_at_launch(&mut app));

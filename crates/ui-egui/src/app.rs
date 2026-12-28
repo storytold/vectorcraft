@@ -970,6 +970,8 @@ impl VectorcraftApp {
         panels::asset_export::drop_deleted_presets(self);
         // Interface state loaded or merged from another window this frame brings its workspace's units.
         crate::workspaces::sync_units(self);
+        // Last, so the messages of this frame count as the start's while its work goes on.
+        crate::start_notices::poll(self);
     }
 
     /// A document that opened, closed or became active since Home was chosen replaces it.

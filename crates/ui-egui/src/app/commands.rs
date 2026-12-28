@@ -911,6 +911,7 @@ impl VectorcraftApp {
             self.ui.status = error.to_string();
             // New also when it repeats the message from before the work in progress.
             self.ui.status_before_work = None;
+            crate::start_notices::error_shown(&mut self.ui);
             self.ui.profile_defaults_warning = None;
             if id == "script.run" {
                 crate::script_runs::keep_failure_name(self);
@@ -1119,13 +1120,18 @@ impl VectorcraftApp {
     /// The status bar cuts a line that does not fit at its end and shows the whole of it on hover. Only the message's
     /// text is kept, without the list of notes a save, an open or a script gave with it.
     pub fn status_first(&mut self, notice: impl Into<String>) {
-        let mut notices = match &self.ui.status_command_warnings {
+        let mut notices = self.status_parts();
+        notices.insert(0, notice.into());
+        self.status_with_command_warnings(&notices.iter().map(String::as_str).collect::<Vec<_>>());
+    }
+
+    /// The notices the status bar shows now ([`Self::status_first`]), or its one message; none when it is empty.
+    pub(crate) fn status_parts(&self) -> Vec<String> {
+        match &self.ui.status_command_warnings {
             Some((status, notices)) if *status == self.ui.status => notices.clone(),
             _ if self.ui.status.is_empty() => Vec::new(),
             _ => vec![self.ui.status.clone()],
-        };
-        notices.insert(0, notice.into());
-        self.status_with_command_warnings(&notices.iter().map(String::as_str).collect::<Vec<_>>());
+        }
     }
 
     /// Begin the interaction a dialog or a panel previews on. Typing in progress is kept as its own
