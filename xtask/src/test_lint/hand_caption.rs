@@ -103,6 +103,7 @@ fn names_next_control(m: &[u8], src: &[u8], end: usize) -> Option<bool> {
     let mut controls: Vec<String> = Vec::new();
     let mut from = end + 1;
     loop {
+        let attributes = from;
         from = stamp_after_attrs(code, from, code.len());
         if from >= code.len() {
             return Some(false);
@@ -111,15 +112,17 @@ fn names_next_control(m: &[u8], src: &[u8], end: usize) -> Option<bool> {
         if !words(code, ui.as_bytes(), from, to).is_empty() {
             return Some(captioned(from, to) || controls.iter().any(|control| shows(code, (from, to), &ui, control)));
         }
-        bind_control(code, (from, to), &mut controls, &captioned);
+        let has_cfg = !words(code, b"cfg", attributes, from).is_empty();
+        bind_control(code, (from, to), has_cfg, &mut controls, &captioned);
         from = to + 1;
     }
 }
 
 /// Reads the statement `m[from..to]` into `controls`, the names of the locals that hold a control with the caption,
 /// when it is a `let` or an assignment to a local: its value makes such a control (`captioned`) or is made from one
-/// (`field.enabled(on)`, `off_for(field, on)`). A statement that gives one of the names another value takes it out.
-fn bind_control(m: &[u8], (from, to): (usize, usize), controls: &mut Vec<String>, captioned: &dyn Fn(usize, usize) -> bool) {
+/// (`field.enabled(on)`, `off_for(field, on)`). A statement that gives one of the names another value takes it out,
+/// unless it has a `cfg`: a build without that statement keeps the control.
+fn bind_control(m: &[u8], (from, to): (usize, usize), has_cfg: bool, controls: &mut Vec<String>, captioned: &dyn Fn(usize, usize) -> bool) {
     let (word, word_end) = name_at(m, from);
     let is_let = &m[word..word_end] == b"let";
     let equals = if is_let { let_pattern_end(m, word_end) } else { skip_ws(m, word_end) };
@@ -130,38 +133,60 @@ fn bind_control(m: &[u8], (from, to): (usize, usize), controls: &mut Vec<String>
     } else {
         return;
     };
-    let bound = bound.filter(|&(_, (from, to))| captioned(from, to) || controls.iter().any(|control| has_local(m, (from, to), control)));
+    let keeps = |value: (usize, usize)| controls.iter().any(|control| keeps_control(m, value, control, value.0));
+    let bound = bound.filter(|&(_, value)| captioned(value.0, value.1) || keeps(value));
     let is_rebound =
         |control: &str| if is_let { pattern_binds(m, control.as_bytes(), word_end, equals) } else { control.as_bytes() == &m[word..word_end] };
-    controls.retain(|control| !is_rebound(control));
+    controls.retain(|control| has_cfg || !is_rebound(control));
     controls.extend(bound.map(|(name, _)| name));
 }
 
 /// Whether a call in the statement `m[from..to]` puts the local `control` on `ui`: `control.show(ui)`,
 /// `off_for(control, on).show(ui)`, `show_field(ui, control)` or `ui.add(control)`. `control.measure_in(ui, …)` and
-/// other methods whose name starts with `measure` draw nothing.
+/// other methods whose name starts with `measure` draw nothing, and neither does the code in their arguments.
 fn shows(m: &[u8], (from, to): (usize, usize), ui: &str, control: &str) -> bool {
+    let mut measured = from;
     (from..to).filter(|&open| m[open] == b'(').any(|open| {
         let head = turbofish_head(m[..open].trim_ascii_end());
         let name = head.len() - head.iter().rev().take_while(|&&c| is_ident(c)).count();
-        if name == head.len() || head[name..].starts_with(b"measure") {
+        if name == head.len() || open < measured {
+            return false;
+        }
+        if head[name..].starts_with(b"measure") {
+            measured = matching(m, open).unwrap_or(to);
             return false;
         }
         let mut parts = arguments(m, name);
         if m[..name].trim_ascii_end().ends_with(b".") {
             parts.push(receiver(m, name));
         }
-        parts.iter().any(|&(from, to)| place_name(&m[from..to]).as_deref() == Some(ui)) && parts.iter().any(|&part| has_local(m, part, control))
+        parts.iter().any(|&(from, to)| place_name(&m[from..to]).as_deref() == Some(ui))
+            && parts.iter().any(|&part| keeps_control(m, part, control, from))
     })
 }
 
-/// Whether `m[from..to]` uses the local `name`: a field, a method, a function or a module of that name is none.
-fn has_local(m: &[u8], (from, to): (usize, usize), name: &str) -> bool {
-    words(m, name.as_bytes(), from, to).into_iter().any(|at| {
-        let after = m[at + name.len()..to].trim_ascii_start();
+/// Whether the expression `m[from..to]` uses the local `control` and keeps its caption. A `.label(…)` call gives
+/// it another caption when the call has an argument and its receiver holds the control.
+fn keeps_control(m: &[u8], (from, to): (usize, usize), control: &str, since: usize) -> bool {
+    let relabels = |at| {
+        if !m[..at].trim_ascii_end().ends_with(b".") || arguments(m, at).is_empty() {
+            return false;
+        }
+        let span = receiver(m, at);
+        span.0 >= from && holds_control(m, span, control, since)
+    };
+    holds_control(m, (from, to), control, since) && !words(m, b"label", from, to).into_iter().any(relabels)
+}
+
+/// Whether the expression uses the local `control`. Fields, methods, functions and modules are excluded, along
+/// with locals bound at `since` or later, such as closure parameters.
+fn holds_control(m: &[u8], (from, to): (usize, usize), control: &str, since: usize) -> bool {
+    words(m, control.as_bytes(), from, to).into_iter().any(|at| {
+        let after = m[at + control.len()..to].trim_ascii_start();
         let before = m[..at].trim_ascii_end();
         let is_field = before.ends_with(b".") && !before.ends_with(b"..");
-        !is_field && !before.ends_with(b"::") && !after.starts_with(b":")
+        let is_local = !is_field && !before.ends_with(b"::") && !after.starts_with(b":");
+        is_local && shadow_binding(m, control, at).is_none_or(|bound| bound < since)
     })
 }
 
@@ -329,6 +354,7 @@ mod tests {
     fn a_caption_before_a_control_in_a_local_is_found() {
         for after in [
             "let field = TextField::new(a, bind);\nfield.show(ui);",
+            "let field = TextField::new(a, bind);\nfield.enabled(!entry.label().is_empty()).show(ui);",
             "let value = read();\nlet mut field: TextField<'_> = TextField::new(a, bind).id_salt(\"a\");\nlet out = off_for(field, on).show(ui);",
             "let field = TextField::new(a, bind);\nlet field = field.enabled(on);\nif let Some(text) = field.show(ui).value() { save(text); }",
             "let field = TextField::new(a, bind);\nlet narrow = if on { field.sizing(fill) } else { field };\nRow::new().show(ui, |ui, _| narrow.show(ui));",
@@ -336,6 +362,7 @@ mod tests {
             "let field = TextField::new(a, bind);\nui.add(field);",
             "let mut field = TextField::new(a, bind);\nfield = field.enabled(on);\nfield.show(ui);",
             "let field;\nfield = TextField::new(a, bind);\nfield.show(ui);",
+            "#[cfg(windows)]\nlet field = TextField::new(a, bind);\n#[cfg(not(windows))]\nlet field = TextField::new(b, bind);\nfield.show(ui);",
         ] {
             assert_eq!(lines(&format!("Text::new(a).show(ui);\n{after}")), [1], "{after}");
         }
@@ -353,6 +380,12 @@ mod tests {
             "let field = TextField::new(a, bind);\nlet row = Entry { field: 1 };\nrow.show(ui);",
             "let mut field = TextField::new(a, bind);\nfield = TextField::new(b, bind);\nfield.show(ui);",
             "let field = TextField::new(a, bind);\nlet size = field.measure_in(ui, Proposal::Ideal);",
+            "let field = TextField::new(a, bind);\nlet size = Row::new().measure_in(ui, Proposal::Ideal, |ui, _| field.show(ui));",
+            "let field = TextField::new(a, bind);\nRow::new().show(ui, |ui, _| {\nlet field = TextField::new(b, bind);\nfield.show(ui);\n});",
+            "let field = TextField::new(a, bind);\nshow_each(ui, |ui, field| field.show(ui));",
+            "let field = TextField::new(a, bind);\nlet field = field.label(b);\nfield.show(ui);",
+            "let field = TextField::new(a, bind);\nfield.label(b).show(ui);",
+            "let field = TextField::new(a, bind);\noff_for(field, on).label(b).show(ui);",
             "let id = Id::new(a);\nTextField::new(b, bind).id(id).show(ui);",
         ] {
             assert_eq!(lines(&format!("Text::new(a).show(ui);\n{after}")), [0; 0], "{after}");
