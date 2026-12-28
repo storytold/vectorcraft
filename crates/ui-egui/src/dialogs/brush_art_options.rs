@@ -53,7 +53,7 @@ use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, Document, Node, NodeId, NodeKind, PatternDef};
 use vectorcraft_engine::DocState;
 
-use super::brush_options::{clamped, mode_key};
+use super::brush_options::{clamped, controls_row, mode_key};
 use super::color_context::OwnerProfiles;
 use crate::VectorcraftApp;
 use crate::panels::color_key;
@@ -324,6 +324,7 @@ const PEN_SIZE_MODES: [Variation; 6] =
 
 /// A value that can follow the pen (an art brush's Width, a pattern brush's Scale): its field and
 /// the fields of its second value and its [`PEN_SIZE_MODES`] menu.
+#[derive(Clone, Copy)]
 struct PenSize {
     key: &'static str,
     max_key: &'static str,
@@ -339,35 +340,51 @@ struct PenSize {
 
 /// The row of `size`: a logarithmic slider and editable percentage field (always enabled, even in
 /// Fixed mode, so widths below 100% can be dialed in or typed directly), how the value varies, and
-/// the second value (live only for a mode that follows the pen).
+/// the second value (live only for a mode that follows the pen). How the value varies and the second value go on a
+/// line of their own in a dialog that is too narrow for one line.
 fn pen_size_row(size: PenSize) -> Param {
-    let PenSize { key, max_key, mode_key, label, max_label, mode_label, range, mode } = size;
-    Param::custom(key, label, move |ui, f, _| {
-        let mode = mode(f);
-        let entries = variation_entries(&PEN_SIZE_MODES);
-        Row::new()
-            .show(ui, |ui, _| {
-                let slid = SliderField::new(label, Bind::given(clamped(f, key, range)), range.0..=range.1)
-                    .layout(SliderFieldLayout::Inline)
-                    .scale(SliderScale::Log)
-                    .step(1.0)
-                    .typed_decimals(0)
-                    .unit_kind(UnitKind::Percent)
-                    .field_decimals(FieldDecimals::Fixed(0))
-                    .marks(&[100.0])
-                    .id_salt(key)
-                    .show(ui);
-                if let Some(value) = slid.edit.events.landed() {
-                    // The slider quantizes new edits; Cancel restores the exact opening value.
-                    f.set(key, *value);
-                }
-                id_select(ui, f, mode_key, mode_label, &entries, mode.id().to_string());
-                Text::new(tl!("Max:")).shade(if mode.follows_pen() { Shade::Normal } else { Shade::Muted }).show(ui);
-                number_cell(ui, f, max_key, max_label, range, UnitKind::Percent, mode.follows_pen());
-            })
-            .output
+    Param::custom(size.key, size.label, move |ui, f, _| {
+        let mut cells = |ui: &mut Ui| {
+            size.value_cells(ui, f);
+            // The menu, the caption and the second value go to the next line together.
+            Row::new().id_salt("variation").show(ui, |ui, _| size.variation_cells(ui, f));
+        };
+        let fits = craft::ui::layout::fits_one_line_narrowed(ui, egui::Id::unique(("penSize", size.key)), |ui| {
+            Row::new().show(ui, |ui, _| cells(ui));
+        });
+        // One row for both layouts, so that a field keeps the keyboard focus when the window's width changes.
+        controls_row().wrap(!fits).show(ui, |ui, _| cells(ui)).output
     })
-    .companions([max_key, mode_key])
+    .companions([size.max_key, size.mode_key])
+}
+
+impl PenSize {
+    /// The slider and the field of the value.
+    fn value_cells(&self, ui: &mut Ui, f: &mut DialogFields) {
+        let (key, range) = (self.key, self.range);
+        let slid = SliderField::new(self.label, Bind::given(clamped(f, key, range)), range.0..=range.1)
+            .layout(SliderFieldLayout::Inline)
+            .scale(SliderScale::Log)
+            .step(1.0)
+            .typed_decimals(0)
+            .unit_kind(UnitKind::Percent)
+            .field_decimals(FieldDecimals::Fixed(0))
+            .marks(&[100.0])
+            .id_salt(key)
+            .show(ui);
+        if let Some(value) = slid.edit.events.landed() {
+            // The slider quantizes new edits; Cancel restores the exact opening value.
+            f.set(key, *value);
+        }
+    }
+
+    /// The menu of how the value varies, and the second value.
+    fn variation_cells(&self, ui: &mut Ui, f: &mut DialogFields) {
+        let mode = (self.mode)(f);
+        id_select(ui, f, self.mode_key, self.mode_label, &variation_entries(&PEN_SIZE_MODES), mode.id().to_string());
+        Text::new(tl!("Max:")).shade(if mode.follows_pen() { Shade::Normal } else { Shade::Muted }).show(ui);
+        number_cell(ui, f, self.max_key, self.max_label, self.range, UnitKind::Percent, mode.follows_pen());
+    }
 }
 
 /// `brush.options` params from the fields.
@@ -579,7 +596,7 @@ fn scatter_row(key: &'static str, label: &'static str, unit: UnitKind, range: (f
     Param::custom(min_key(key), label, move |ui, f, _| {
         let mode = scatter_mode(f, key);
         let entries = variation_entries(Variation::offered(key == "size"));
-        Row::new()
+        controls_row()
             .show(ui, |ui, _| {
                 number_cell(ui, f, &min_key(key), label, range, unit, true);
                 number_cell(ui, f, &max_key(key), label, range, unit, mode != Variation::Fixed);
@@ -851,7 +868,7 @@ fn colorization_rows(source: &ArtSource, profiles: &OwnerProfiles) -> Vec<Param>
         if cx.sampling_ended() {
             pick = false;
         }
-        let shown = Row::new()
+        let shown = controls_row()
             .show(ui, |ui, _| {
                 for &c in &colors {
                     let (name, [r, g, b]) = profiles.scoped(|| (c.to_hex(), c.to_rgb()));

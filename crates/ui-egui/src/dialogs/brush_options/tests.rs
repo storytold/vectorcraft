@@ -287,6 +287,14 @@ fn brush_key_color_eyedropper_updates_the_open_dialog() {
 
 #[test]
 fn the_key_color_eyedropper_samples_the_original_art_in_the_brush_preview() {
+    // The preview shows at its own size in the first window and is smaller in the second.
+    for window in [1200.0, 420.0] {
+        sample_the_brush_preview(window);
+    }
+}
+
+/// Samples the key color from the art in the preview of Brush Options, in a window `width` wide.
+fn sample_the_brush_preview(width: f32) {
     use crate::tests::panel_harness::Panel;
 
     let mut app = app();
@@ -296,7 +304,7 @@ fn the_key_color_eyedropper_samples_the_original_art_in_the_brush_preview() {
     app.run("brush.new", json!({"name": "Preview color", "type": "art", "ids": [shape]})).unwrap();
     app.select_tool("paintbrush");
     let mut panel = Panel::new(app, crate::tests::picks::dialogs);
-    panel.room(vec2(1200.0, 1200.0));
+    panel.exact_window(vec2(width, 1200.0));
     open(&mut panel.app(), "Preview color");
     set(&mut panel.app(), json!({"colorization": "hueShift", "keyColor": "#446688", "keyColorPick": true}));
     panel.frame();
@@ -1055,4 +1063,123 @@ fn fixed_art_width_and_pattern_scale_can_be_lowered_below_100_percent() {
     assert!(!is_open(&panel.app()));
     let p50 = drawn_height(&panel.app(), pattern_id);
     assert!((p50 / p100 - 0.5).abs() < 0.02, "50% pattern scale halves height: {p50} / {p100}");
+}
+
+/// A panel in a window `width` wide with the dialog that `open` opens.
+fn dialog_in_window(app: VectorcraftApp, width: f32, open: impl FnOnce(&mut VectorcraftApp)) -> crate::tests::panel_harness::Panel {
+    let mut panel = crate::tests::panel_harness::Panel::new(app, draw_hosted_options);
+    panel.exact_window(vec2(width, 1200.0));
+    open(&mut panel.app());
+    for _ in 0..6 {
+        panel.advance(0.1);
+        panel.frame();
+    }
+    panel
+}
+
+/// The rect of the control of `role` named `name`, which has to show whole.
+fn uncut(panel: &crate::tests::panel_harness::Panel, name: &str, role: craft::ui::contract::Role) -> Rect {
+    let rect = panel.rect_role(name, role);
+    let seen = panel.seen_rect_role(name, role).unwrap_or(Rect::NOTHING);
+    assert!((seen.size() - rect.size()).abs().max_elem() < 1.0, "{name}: {seen:?} of {rect:?}");
+    rect
+}
+
+/// The right edge of the dialog's content: the edge of its last button, which is OK or Cancel by platform.
+fn right_edge(panel: &crate::tests::panel_harness::Panel) -> f32 {
+    panel.rect("OK").right().max(panel.rect("Cancel").right())
+}
+
+/// A field that has the keyboard focus keeps it when the window becomes too narrow for its row.
+#[test]
+fn typing_in_scale_continues_after_the_window_gets_narrow() {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+
+    let mut panel = dialog_in_window(app(), 1200.0, |app| open(app, "Diamonds"));
+    panel.click_role("Scale", Role::SPIN_BUTTON);
+    panel.key(Key::A, Modifiers::COMMAND);
+    panel.exact_window(vec2(420.0, 1200.0));
+    for _ in 0..6 {
+        panel.advance(0.1);
+        panel.frame();
+    }
+    panel.type_text("50");
+    panel.key(Key::Tab, Modifiers::NONE);
+    assert_eq!(fields_of(&panel.app()).number("scale"), Some(50.0));
+}
+
+/// The controls of a value stand on one line in a wide window and continue on the next line in a narrow window, and
+/// the preview keeps its shape in both.
+#[test]
+fn the_rows_and_the_preview_show_in_full_in_a_wide_and_in_a_narrow_dialog() {
+    use craft::ui::contract::Role;
+
+    // The brush, the first and the last control of a row of it, and the ratio of its preview.
+    let rows = [
+        ("Diamonds", ("Scale", Role::SPIN_BUTTON), ("Scale: Maximum", Role::SPIN_BUTTON), STROKE_SAMPLE),
+        ("Tapered Stroke", ("Width", Role::SPIN_BUTTON), ("Width: Maximum", Role::SPIN_BUTTON), STROKE_SAMPLE),
+        ("Confetti", ("Size", Role::SPIN_BUTTON), ("Size", Role::COMBO_BOX), STROKE_SAMPLE),
+        ("6 pt. Flat", ("Angle:", Role::SPIN_BUTTON), ("Variation:", Role::SPIN_BUTTON), NIB_STROKE_SAMPLE),
+    ];
+    for (brush, (first, first_role), (last, last_role), (wide, high)) in rows {
+        let [open_wide, narrow] = [1200.0, 420.0].map(|window| {
+            let panel = dialog_in_window(app(), window, |app| open(app, brush));
+            let (first, last) = (uncut(&panel, first, first_role), uncut(&panel, last, last_role));
+            let preview = uncut(&panel, "Brush Preview", Role::IMAGE);
+            let ratio = preview.width() / preview.height();
+            assert!((ratio - f32::from(wide) / f32::from(high)).abs() < 0.05, "{brush} in a window {window} wide: {preview:?}");
+            (last.top() >= first.bottom(), preview.width(), right_edge(&panel) - preview.right())
+        });
+        assert_eq!((open_wide.0, narrow.0), (false, true), "{brush}: whether the last control is on another line");
+        assert!(narrow.1 < open_wide.1, "{brush}: {} and {}", narrow.1, open_wide.1);
+        assert!(narrow.2.abs() < 1.5, "{brush}: the preview ends {} before the edge of the narrow dialog", narrow.2);
+    }
+}
+
+/// The colors of a brush continue on the next line in a narrow window, with the eyedropper after them.
+#[test]
+fn many_key_colors_show_in_full_in_a_narrow_dialog() {
+    use craft::ui::contract::Role;
+
+    let mut app = app();
+    app.run("paint.setStroke", json!({"none": true})).unwrap();
+    let ids: Vec<Value> = (0..12)
+        .map(|i| {
+            let id = app.run("shape.rectangle", json!({"x": 10 + 20 * i, "y": 40, "width": 15, "height": 20})).unwrap()["id"].clone();
+            app.run("paint.setFill", json!({"color": format!("#{:02x}4080", 20 * i)})).unwrap();
+            id
+        })
+        .collect();
+    app.run("brush.new", json!({"name": "Many colors", "type": "art", "ids": ids})).unwrap();
+    let panel = dialog_in_window(app, 420.0, |app| {
+        open(app, "Many colors");
+        set(app, json!({"colorization": "hueShift"}));
+    });
+    let colors = json_colors(&fields_of(&panel.app()));
+    assert_eq!(colors.len(), 12);
+    let wells: Vec<Rect> = colors.iter().map(|color| panel.rect(&color.to_hex())).collect();
+    let dropper = uncut(&panel, "Eyedropper: click the art to sample the key color", Role::BUTTON);
+    assert!(dropper.top() >= wells[0].bottom(), "{dropper:?} and {:?}", wells[0]);
+    assert!(wells.iter().all(|well| well.right() <= right_edge(&panel)), "{wells:?}");
+}
+
+/// The colors that the open dialog offers as the key color.
+fn json_colors(fields: &DialogFields) -> Vec<vectorcraft_color::Color> {
+    serde_json::from_value(json(fields, "__colors").unwrap().clone()).unwrap()
+}
+
+/// New Brush's sample shows in full and keeps its shape.
+#[test]
+fn the_new_brush_sample_shows_in_full_in_a_wide_and_in_a_narrow_dialog() {
+    use craft::ui::contract::Role;
+
+    let [wide, narrow] = [1200.0, 420.0].map(|window| {
+        let panel = dialog_in_window(app(), window, |app| drop(app.run("ui.newBrush", json!({})).unwrap()));
+        let sample = uncut(&panel, "Brush Preview", Role::IMAGE);
+        assert!((sample.width() / sample.height() - 4.0).abs() < 0.05, "in a window {window} wide: {sample:?}");
+        (sample.width(), right_edge(&panel) - sample.right())
+    });
+    assert!(narrow.0 < wide.0, "{narrow:?} and {wide:?}");
+    assert!(narrow.1.abs() < 1.5, "the sample ends {} before the edge of the narrow dialog", narrow.1);
 }
