@@ -528,7 +528,7 @@ fn a_linked_picture_without_its_file_gives_no_relief() {
     let tile = Arc::new(vectorcraft_doc::links::missing_placeholder().unwrap());
     s.edit("Link Photo", |d, _| {
         let NodeKind::Image(im) = &mut d.node_mut(photo).unwrap().kind else { panic!("{photo} is an image") };
-        im.link = Some(vectorcraft_doc::LinkInfo::new("/no/such/picture.png".into()));
+        im.link = Some(vectorcraft_doc::LinkInfo::new("/no/such/picture.png"));
         let key = im.key.clone();
         let blob = d.images.get_mut(&key).unwrap();
         assert!(!Arc::ptr_eq(&blob.bytes, &tile));
@@ -545,7 +545,7 @@ fn a_linked_picture_without_its_file_gives_no_relief() {
         s.edit("Lose Files", |d, _| {
             for image in [photo, depth] {
                 let NodeKind::Image(im) = &mut d.node_mut(image).unwrap().kind else { panic!("{image} is an image") };
-                im.link = Some(vectorcraft_doc::LinkInfo::new("/no/such/picture.png".into()));
+                im.link = Some(vectorcraft_doc::LinkInfo::new("/no/such/picture.png"));
                 let key = im.key.clone();
                 d.images.insert(key, blob.clone());
             }
@@ -885,6 +885,11 @@ fn a_patch_checks_the_surface_of_a_mockup_inserted_in_parts() {
     let parent = doc.parent_of(id).unwrap();
     let mut node = json!(doc.node(id).unwrap());
     let children = std::mem::replace(&mut node["kind"]["children"], json!([]));
+    let corners = json!([[50, 60], [250, 50], [260, 250], [40, 240]]);
+    s.execute("object.mockup.set", &json!({"id": id.0, "corners": corners})).unwrap();
+    let laid = mesh(&mut s, id);
+    assert_ne!(laid, before);
+    node["mockup"] = json!(s.doc().unwrap().doc.node(id).unwrap())["mockup"].clone();
     let mut patch = replacing(&mut s, node.clone());
     patch.as_object_mut().unwrap().remove("replace");
     patch["insert"] = json!([
@@ -901,7 +906,7 @@ fn a_patch_checks_the_surface_of_a_mockup_inserted_in_parts() {
 
     let result = s.execute("document.patch", &patch).unwrap();
     let copy = NodeId(result["ids"][0].as_u64().unwrap());
-    assert_eq!(mesh(&mut s, copy), before);
+    assert_eq!(mesh(&mut s, copy), laid);
 }
 
 /// Saved and opened, a Mockup keeps its surface, relief and artwork, and can still be changed.

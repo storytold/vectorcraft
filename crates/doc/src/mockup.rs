@@ -65,7 +65,8 @@ impl Placement {
     /// surface, stays the greater one's share, so artwork no larger than the surface stays so. If
     /// the placement already fits the first artwork's proportions, returning to those proportions
     /// restores its first size. Artwork that is too long and thin for a mockup keeps its
-    /// proportions, and [`MockupSpec::check`] refuses it.
+    /// proportions, and [`MockupSpec::check`] refuses it. Returns the placement unchanged if either
+    /// `art` or `surface` is zero, negative, or non-finite.
     #[must_use]
     pub fn fitting(self, art: f64, surface: f64) -> Self {
         if [art, surface].iter().any(|v| !v.is_finite() || *v <= 0.0) {
@@ -805,6 +806,10 @@ mod tests {
         }
         // Artwork of one shape after another does not shrink.
         let small = Placement { width: 0.4, height: 0.4, ..Placement::FULL };
+        for invalid in [0.0, -1.0, f64::NAN] {
+            assert_eq!(small.fitting(invalid, 2.0), small);
+            assert_eq!(small.fitting(2.0, invalid), small);
+        }
         let back = small.fitting(2.0, 1.0).fitting(0.5, 1.0).fitting(1.0, 1.0);
         assert!((back.width - 0.4).abs() < 1e-9 && (back.height - 0.4).abs() < 1e-9, "{back:?}");
         // Nor on a surface that is not square, where a side is another share across it than down it.

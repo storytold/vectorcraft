@@ -49,7 +49,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Mockup Relief",
             [],
             None,
-            "{id?: a Mockup or an object in it (default: the selected one), source: photo (the folds that the light and dark of the photo show)|depth (a depth picture of the same view, white nearest)|none (a smooth surface), depth?: id of the image to read as the depth picture (stretched over the photo; required with depth; it can be deleted afterward; a linked picture that shows only its preview is an error), strength?: 0 to 100 (default: the current strength, 50 at first, halved to avoid folds; errors if no tried strength works)} let the artwork follow the relief of the photographed surface → {id}",
+            "{id?: a Mockup or an object in it (default: the selected one), source: photo (the folds that the light and dark of the photo show)|depth (a depth picture of the same view, white nearest)|none (a smooth surface), depth?: id of the image to read as the depth picture (stretched over the photo; required with depth; it can be deleted afterward), strength?: 0 to 100 (default: the current strength, 50 at first, halved to avoid folds; errors if no tried strength works)} Let the artwork follow the relief of the photographed surface. A linked picture that shows only its preview is an error. → {id}",
             has_doc,
             relief
         ),
