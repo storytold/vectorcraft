@@ -87,7 +87,8 @@ fn a_non_isolated_group_and_its_only_path_keep_both_blend_modes() {
         let back = import(&export(&d, &PdfOptions::default()).unwrap()).unwrap();
         let mut kept_both = false;
         back.walk(|node| {
-            if node.blend == BlendMode::Multiply && !node.isolate
+            if node.blend == BlendMode::Multiply
+                && !node.isolate
                 && let Some(children) = node.children()
                 && let [only] = children.as_slice()
                 && only.blend == child_mode
