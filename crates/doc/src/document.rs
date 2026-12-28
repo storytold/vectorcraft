@@ -63,6 +63,7 @@ impl Document {
             layers: _,
             swatches,
             swatch_groups,
+            tint_sources,
             graphic_styles,
             materials,
             char_styles,
@@ -157,6 +158,7 @@ impl Document {
             && *artboards == other.artboards
             && *swatches == other.swatches
             && *swatch_groups == other.swatch_groups
+            && *tint_sources == other.tint_sources
             && *graphic_styles == other.graphic_styles
             && *materials == other.materials
             && *char_styles == other.char_styles
@@ -361,6 +363,7 @@ impl Document {
             layers: vec![],
             swatches: swatches.into(),
             swatch_groups: swatch_groups.into(),
+            tint_sources: Default::default(),
             graphic_styles: default_graphic_styles(mode).into(),
             materials: Vec::new().into(),
             char_styles: Default::default(),

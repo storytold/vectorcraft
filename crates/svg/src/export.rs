@@ -41,7 +41,7 @@ pub(crate) use nodes::{MASK_FLAGS, MIXES, Reuse, UNPAINTED};
 use output::{entity_value, latin1_refs, valid_xml_value, xml_attr_escape, xml_text};
 pub(crate) use output::{object_id_name, sanitize_id};
 pub use paint::SHARED_IMAGE_SIZE;
-pub(crate) use paint::{one_place, smooth_offset_decimals};
+pub(crate) use paint::{one_place, shown_gradient, smooth_offset_decimals};
 use text::{CarriedFace, FaceKey, FontPlace, FontUse};
 
 /// The space in which a stroke's weight and turns are measured.
@@ -567,7 +567,7 @@ struct WrittenPattern {
     fine_for: f64,
     /// The sizes its images were sampled for.
     sampled: SampledFor,
-    /// This records the tile's mask context if any images depend on it.
+    /// This records the tile's mask context if any gradients depend on it.
     in_mask: Option<bool>,
 }
 
@@ -717,7 +717,8 @@ struct CanvasSpace {
     in_mask: bool,
     /// Counts the images that depend on the size they are drawn at.
     images: SizedImages,
-    /// Counts images of all-Lab freeform gradients in CMYK documents and uses of definitions that contain them.
+    /// Counts images of all-Lab freeform gradients in CMYK documents, gradients that mix spot inks there
+    /// ([`Writer::note_mask_mix`]), and uses of definitions that contain either.
     mask_images: usize,
 }
 

@@ -1279,7 +1279,7 @@ impl Exporter<'_> {
     pub(super) fn sweep_unwritable(&self, g: &vectorcraft_color::Gradient) -> bool {
         !self.calculators
             || self.overfills_sweep(g)
-            || (g.links_two_inks()
+            || (g.mixes_inks()
                 && !self.keeps_spot_stops(g)
                 && self.shown_gradient(g).is_some_and(|shown| shown.expanded().nth(MAX_SWEEP_STOPS).is_some()))
     }
@@ -1298,14 +1298,7 @@ impl Exporter<'_> {
     /// takes an opacity mask from the colors on screen, so the art of a mask in a CMYK document mixes
     /// two inks as an RGB document does.
     fn shown_gradient(&self, g: &vectorcraft_color::Gradient) -> Option<vectorcraft_color::Gradient> {
-        use vectorcraft_doc::inks::{SpotInks, shown_gradient, spot_color};
-        if self.image_left_out.is_none() {
-            return shown_gradient(self.doc, g);
-        }
-        if !g.links_two_inks() {
-            return None;
-        }
-        SpotInks::among(g, false, |name| spot_color(self.doc, name))?.mixed(g)
+        vectorcraft_doc::inks::shown_gradient_in(self.doc, g, self.image_left_out.is_some())
     }
 
     /// Gradient paint `g` with its gradient as [`Self::shown_gradient`] gives it.
@@ -1332,7 +1325,7 @@ impl Exporter<'_> {
         page: Rect,
     ) -> Option<vectorcraft_color::gradient::Padded> {
         let (own, _) = g.runs_on_page(geom, area, page, self.repeats_in_inks(g))?;
-        if g.links_two_inks()
+        if g.mixes_inks()
             && self.spot_stops(&own.gradient).is_none()
             && let Some(mut shown) = self.shown_gradient(g).and_then(|mixed| g.runs_as(&mixed, geom, area, page, self.repeats_in_inks(&mixed)))
         {

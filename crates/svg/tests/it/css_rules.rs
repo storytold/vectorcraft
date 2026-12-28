@@ -341,6 +341,57 @@ fn gradients_give_css_gradients() {
     assert!(bg.starts_with("radial-gradient(circle ") && bg.contains(" at 50px 50px, #ffffff 0%, #000000 100%)"), "{bg}");
 }
 
+/// Two spot inks print over each other between their stops, which CSS follows with stops of its own.
+#[test]
+fn a_gradient_between_two_spot_inks_gives_stops_for_the_overprint() {
+    let mut d = doc();
+    let stops = [("Warm", 0.0, Color::rgb8(240, 90, 0)), ("Cool", 1.0, Color::rgb8(16, 32, 96))].map(|(name, at, color)| {
+        d.swatches.push(vectorcraft_color::Swatch { name: name.into(), paint: Paint::solid(color), global: true, spot: true });
+        GradientStop { swatch: Some(name.into()), ..GradientStop::new(at, color) }
+    });
+    let g = Gradient::new(GradientKind::Linear, stops.to_vec());
+    let paint = Paint::Gradient(Box::new(GradientPaint::new(g)));
+    let n = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 50.0)), Appearance::basic(paint, Paint::None, 0.0));
+    let id = add(&mut d, n);
+    let r = one(&d, id, &CssOptions::default());
+    let css = prop(&r, "background-image").unwrap();
+    assert!(css.matches("%").count() > 2, "{css}");
+}
+
+/// Close ink stops keep distinct CSS percentages for linear, radial and conic gradients.
+#[test]
+fn very_close_spot_ink_stops_keep_distinct_css_percentages() {
+    let mut d = doc();
+    let stops = [("Warm", 0.100_000_1, Color::rgb8(240, 90, 0)), ("Cool", 0.100_000_4, Color::rgb8(16, 32, 96))].map(|(name, at, color)| {
+        d.swatches.push(vectorcraft_color::Swatch { name: name.into(), paint: Paint::solid(color), global: true, spot: true });
+        GradientStop { swatch: Some(name.into()), ..GradientStop::new(at, color) }
+    });
+    for (kind, mirrored) in [(GradientKind::Linear, false), (GradientKind::Radial, false), (GradientKind::Conic, false), (GradientKind::Conic, true)]
+    {
+        let mut stops = stops.to_vec();
+        if mirrored {
+            // Both positions round to the same f32 when subtracted from 1.
+            stops[0].offset = 0.100_000_12;
+            stops[1].offset = 0.100_000_16;
+        }
+        let mut g = GradientPaint::new(Gradient::new(kind, stops));
+        if mirrored {
+            g.geom = Some(GradientGeom { start: Point::new(50.0, 25.0), end: Point::new(100.0, 25.0), aspect: -1.0, focal: None });
+        }
+        let paint = Paint::Gradient(Box::new(g));
+        let n = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 50.0)), Appearance::basic(paint, Paint::None, 0.0));
+        let id = add(&mut d, n);
+        let r = one(&d, id, &CssOptions::default());
+        let css = prop(&r, "background-image").unwrap();
+        let positions: Vec<f64> =
+            css.strip_suffix(')').unwrap().split_terminator('%').map(|part| part.split_whitespace().last().unwrap().parse().unwrap()).collect();
+        assert!(positions.len() > 2 && positions.windows(2).all(|w| w[0] < w[1]), "{css}");
+        if mirrored {
+            assert!(css.starts_with("conic-gradient(") && positions[0] > 80.0, "{css}");
+        }
+    }
+}
+
 /// A conic gradient is a CSS conic gradient (CSS turns clockwise from straight up): from where
 /// the vector points, at the center. A mirrored one has its stops mirrored about the seam, and an
 /// elliptical one is written circular, with a warning.

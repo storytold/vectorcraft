@@ -10,6 +10,7 @@ use super::{
     Writer, Written, WrittenPattern, WrittenShape, base64_encode, blend_css, css, fmt_num, stroke,
 };
 use std::borrow::Cow;
+use std::collections::HashSet;
 use vectorcraft_color::{Freeform, cms::Model};
 use vectorcraft_doc::cmyk::TooLarge;
 use vectorcraft_doc::contour_corners::region_box;
@@ -110,7 +111,7 @@ pub(crate) fn one_place(a: f32, b: f32) -> bool {
 }
 
 /// Which of a gradient's `stops` are written, each given with its offset as written and whether it
-/// lies along a Smooth curve. The gradient's own stops all are. A stop along a curve is left out at
+/// lies along a Smooth curve or the mix of two spot inks. The gradient's own stops all are. A stop along a curve is left out at
 /// the written offset of another stop, and beside an own stop that it would make the middle one of
 /// three at [`one_place`], which would then be left out in its stead.
 fn written_stops(stops: &[(String, bool)]) -> Vec<bool> {
@@ -162,6 +163,113 @@ pub(crate) fn smooth_offset_decimals(stops: &[vectorcraft_color::GradientStop]) 
         })
         .fold(6.0, f64::max);
     needed.min(9.0) as u8
+}
+
+/// How far (0..1, one color level) a straight mix in the file may lie from a stop that
+/// [`shown_gradient`] leaves out.
+const LEFT_OUT_STRAY: f32 = 1.0 / 255.0;
+
+/// The offsets of `g`'s own stops, and of its midpoints that [`shown_gradient`] keeps, each with its
+/// midpoint ([`vectorcraft_color::Gradient::expanded_with_midpoints`]): those between two stops whose
+/// inks mix are replaced by the stops of the mix. Other arguments: as [`shown_gradient`]'s.
+fn own_places(doc: &vectorcraft_doc::Document, g: &vectorcraft_color::Gradient, in_mask: bool) -> Vec<(f32, Option<f32>)> {
+    // Two swatches that are not both spot inks of the document mix as plain colors do.
+    let mixed = |[a, b]: [&vectorcraft_color::GradientStop; 2]| {
+        a.mixes_inks_with(b) && {
+            let pair = vectorcraft_color::Gradient { midpoints: g.midpoints, ..vectorcraft_color::Gradient::new(g.kind, vec![a.clone(), b.clone()]) };
+            vectorcraft_doc::inks::shown_gradient_in(doc, &pair, in_mask).is_some()
+        }
+    };
+    let mut pairs = g.stops.windows(2).map(|p| mixed([&p[0], &p[1]]));
+    let mut replaced = false;
+    let mut places = Vec::new();
+    for (offset, _, _, mid) in g.expanded_with_midpoints() {
+        if mid.is_none() {
+            replaced = pairs.next().unwrap_or(false);
+        } else if replaced {
+            continue;
+        }
+        places.push((offset, mid));
+    }
+    places
+}
+
+/// Give each of `stops`, the written stops of the mix of a gradient ([`shown_gradient`]), that stands
+/// for a midpoint among the gradient's `own` places ([`own_places`]) that midpoint. The mix of a CMYK
+/// document ([`vectorcraft_color::Gradient::in_inks`]) has midpoints as ordinary stops.
+fn mark_midpoints(own: Vec<(f32, Option<f32>)>, stops: &mut [(f32, Color, f32, Option<f32>)]) {
+    let mut left = stops.iter_mut().peekable();
+    for (offset, mid) in own {
+        while left.next_if(|s| s.0 < offset).is_some() {}
+        // Own stops are taken too, so a midpoint at the same offset can't match one.
+        if let Some(stop) = left.next_if(|s| s.0 == offset)
+            && mid.is_some()
+        {
+            stop.3 = mid;
+        }
+    }
+}
+
+/// Gradient `g` as the canvas shows it, in an opacity mask when `in_mask`, two spot inks side by side
+/// printed over each other and tints mixed as their ink is defined
+/// ([`vectorcraft_doc::inks::shown_gradient_in`]), with only as many of the stops added for that as a
+/// straight RGB mix between them needs to stay within [`LEFT_OUT_STRAY`] of the others. The
+/// gradient's own stops and midpoints all stay ([`own_places`]).
+pub(crate) fn shown_gradient<'g>(
+    doc: &vectorcraft_doc::Document,
+    g: &'g vectorcraft_color::Gradient,
+    in_mask: bool,
+) -> Cow<'g, vectorcraft_color::Gradient> {
+    let Some(mut shown) = vectorcraft_doc::inks::shown_gradient_in(doc, g, in_mask) else { return Cow::Borrowed(g) };
+    let all = std::mem::take(&mut shown.stops);
+    let looks: Vec<[f32; 4]> = all
+        .iter()
+        .map(|s| {
+            let [r, g, b] = s.color.to_rgb();
+            [r, g, b, s.opacity]
+        })
+        .collect();
+    // A stop that shares its offset with both ends isn't on a line between them (the way is not a number).
+    let straight = |from: usize, to: usize| {
+        let (Some(a), Some(b)) = (all.get(from), all.get(to)) else { return false };
+        (from + 1..to).all(|i| {
+            let along = (all[i].offset - a.offset) / (b.offset - a.offset);
+            (0..4).all(|c| (looks[from][c] + (looks[to][c] - looks[from][c]) * along - looks[i][c]).abs() <= LEFT_OUT_STRAY)
+        })
+    };
+    let mut own = own_places(doc, g, in_mask).into_iter().map(|(offset, _)| offset).peekable();
+    let mut last = 0;
+    for (i, s) in all.iter().enumerate() {
+        while own.next_if(|offset| *offset < s.offset).is_some() {}
+        let is_own = own.next_if(|offset| *offset == s.offset).is_some();
+        if is_own || !straight(last, i + 1) {
+            last = i;
+            shown.stops.push(s.clone());
+        }
+    }
+    Cow::Owned(shown)
+}
+
+/// `g` with its gradient as [`shown_gradient`] gives it, the stops of a mix then in display RGB and
+/// unlinked: what is cut from it has the colors on screen and mixes no inks again.
+pub(super) fn shown_ramp<'g>(doc: &vectorcraft_doc::Document, g: &'g GradientPaint, in_mask: bool) -> Cow<'g, GradientPaint> {
+    let Cow::Owned(shown) = shown_gradient(doc, &g.gradient, in_mask) else { return Cow::Borrowed(g) };
+    let mut gradient = shown.without_links();
+    for stop in &mut gradient.stops {
+        stop.color = Color::from_display_rgb(stop.color.to_rgb());
+    }
+    Cow::Owned(GradientPaint { gradient, ..g.clone() })
+}
+
+/// Stroke `s` with its gradient, if it has one, as [`shown_ramp`] gives it.
+pub(super) fn shown_stroke<'s>(doc: &vectorcraft_doc::Document, s: &'s StrokeLayer, in_mask: bool) -> Cow<'s, StrokeLayer> {
+    match &s.paint {
+        Paint::Gradient(g) => match shown_ramp(doc, g, in_mask) {
+            Cow::Owned(shown) => Cow::Owned(StrokeLayer { paint: Paint::Gradient(Box::new(shown)), ..s.clone() }),
+            Cow::Borrowed(_) => Cow::Borrowed(s),
+        },
+        _ => Cow::Borrowed(s),
+    }
 }
 
 /// The usual file extension of an image MIME type.
@@ -646,11 +754,37 @@ impl Writer<'_> {
         PatternPlacement { key, bent, placed, decimals }
     }
 
+    /// Note a gradient whose inks mix otherwise in an opacity mask of a CMYK document
+    /// ([`vectorcraft_doc::inks::shown_gradient_in`]): the definition it is in serves only art in a
+    /// mask or only art outside one.
+    fn note_mask_mix(&mut self, g: &vectorcraft_color::Gradient) {
+        let mixes = |in_mask| vectorcraft_doc::inks::shown_gradient_in(self.doc, g, in_mask).is_some();
+        let differs = self.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk && (mixes(false) || mixes(true));
+        self.canvas_space.mask_images += usize::from(differs);
+    }
+
+    /// [`Self::note_mask_mix`] for the gradient of `paint`, if it has one.
+    pub(super) fn note_paint_mask_mix(&mut self, paint: &Paint) {
+        if let Paint::Gradient(g) = paint {
+            self.note_mask_mix(&g.gradient);
+        }
+    }
+
+    /// `g` as the canvas shows it in the art being written, for paint sampled from it.
+    fn sampled_gradient<'g>(&mut self, g: &'g GradientPaint) -> Cow<'g, GradientPaint> {
+        self.note_mask_mix(&g.gradient);
+        match vectorcraft_doc::inks::shown_gradient_in(self.doc, &g.gradient, self.canvas_space.in_mask) {
+            Some(gradient) => Cow::Owned(GradientPaint { gradient, ..g.clone() }),
+            None => Cow::Borrowed(g),
+        }
+    }
+
     /// The id of a `<linearGradient>`/`<radialGradient>` def for `g` resolved against `bounds`.
     /// Identical gradients share one def; a gradient from a swatch takes the swatch's name as its
     /// id. A midpoint other than halfway is written as an extra stop marked `data-vc-midpoint`, or
     /// for a Smooth one as the stops along its curve, each marked with the midpoint and `smooth`
-    /// (what import turns back into a midpoint).
+    /// (what import turns back into a midpoint). Between two spot inks, stops follow the colors of
+    /// the inks printed over each other ([`shown_gradient`]).
     fn gradient_def(&mut self, g: &GradientPaint, bounds: Rect) -> String {
         if g.gradient.kind == GradientKind::Freeform {
             // Object fills and strokes are images (see `raster_paint`); characters' paints aren't.
@@ -711,12 +845,24 @@ impl Writer<'_> {
         };
         self.note_gradient_colors(&g.gradient);
         let curve = if g.gradient.painted_midpoints().is_straight() { "" } else { " smooth" };
-        // Six decimals, or more where the curve is steep, keep a stop along a Smooth curve, and with
-        // it the midpoint, between any two stops that four would tell apart.
-        let decimals = if curve.is_empty() { 4 } else { smooth_offset_decimals(&g.gradient.stops) };
-        let expanded: Vec<_> = g.gradient.expanded_with_midpoints().collect();
+        self.note_mask_mix(&g.gradient);
+        let shown = shown_gradient(self.doc, &g.gradient, self.canvas_space.in_mask);
+        let mixes = matches!(shown, Cow::Owned(_));
+        // Smooth curves and ink mixes need more precision for their added stops.
+        let mut decimals = match (curve.is_empty(), mixes) {
+            (false, _) => smooth_offset_decimals(&g.gradient.stops),
+            (true, true) => 6,
+            (true, false) => 4,
+        };
+        let mut expanded: Vec<_> = shown.expanded_with_midpoints().collect();
+        if mixes {
+            mark_midpoints(own_places(self.doc, &g.gradient, self.canvas_space.in_mask), &mut expanded);
+            decimals = crate::stop_decimals(|| expanded.iter().map(|s| f64::from(s.0)), decimals, 9);
+        }
+        let own: HashSet<u32> = g.gradient.stops.iter().map(|s| s.offset.to_bits()).collect();
+        let along = |offset: f32, mid: Option<f32>| if mid.is_some() { !curve.is_empty() } else { mixes && !own.contains(&offset.to_bits()) };
         let places: Vec<(String, bool)> =
-            expanded.iter().map(|(offset, .., mid)| (fmt_num(f64::from(*offset), decimals), mid.is_some() && !curve.is_empty())).collect();
+            expanded.iter().map(|(offset, .., mid)| (fmt_num(f64::from(*offset), decimals), along(*offset, *mid))).collect();
         let stops: Vec<String> = expanded
             .iter()
             .zip(&places)
@@ -934,7 +1080,7 @@ impl Writer<'_> {
     /// ([`freeform_pixels`]). A linear, radial, conic or diamond gradient is sampled at the
     /// document's raster effects resolution (at most [`MAX_GRADIENT_PX`] a side), with dither's
     /// noise on a fill and two spot inks side by side printed over each other
-    /// ([`vectorcraft_doc::inks::shown_gradient_paint`]).
+    /// ([`Self::sampled_gradient`]).
     /// Art that the page shows enlarged ([`Self::page_placement`]) is sampled for its size there, so a
     /// cell of dither's noise is one pixel at the raster effects resolution on the page. The noise
     /// can be finer in symbols that share definitions sampled at powers of two. An empty box produces no image.
@@ -994,7 +1140,7 @@ impl Writer<'_> {
                 let (own, on_page) = (self.drawn_axis_scales(), axis_scales(self.page_placement()));
                 let [across, down] = [own[0].max(on_page[0]), own[1].max(on_page[1])];
                 let (cols, rows) = (along(cover.width(), across), along(cover.height(), down));
-                let shown = vectorcraft_doc::inks::shown_gradient_paint(self.doc, g);
+                let shown = self.sampled_gradient(g);
                 (shown.pixels(b, cover, cols, rows, fill, &Color::to_rgb).flatten().collect(), cols, rows, false)
             };
             let Ok(img) = craft_image_codecs::Image::from_raw(
@@ -1058,7 +1204,8 @@ impl Writer<'_> {
                     }
                 }
                 None => {
-                    let (sample, spread) = (g.gradient.sampler(), g.gradient.spreader());
+                    let shown = self.sampled_gradient(g);
+                    let (sample, spread) = (shown.gradient.sampler(), g.gradient.spreader());
                     for (pts, t) in g.resolve(bounds).conic_wedges(cover, g.gradient.conic_wedge_count(CONIC_WEDGES), true) {
                         let d = self.path_d(&PathData::single(craft_geom::SubPath::polyline(&pts, true)), self.xf);
                         self.line(&format!("<path d=\"{d}\" fill=\"{}\"/>", sample(spread(t) as f32).0.to_hex()));
@@ -1191,7 +1338,7 @@ impl Writer<'_> {
         }
         let own = self.drawn_scale();
         let on_page = near_one(max_stretch(self.page_placement()));
-        let shown = vectorcraft_doc::inks::shown_gradient_paint(self.doc, g);
+        let shown = self.sampled_gradient(g);
         // An outline can have too many parts to measure at the page's size and not at its own.
         let at = |scale: f64| {
             let density = scale * self.doc.raster_effects_ppi / 72.0;
@@ -2167,6 +2314,37 @@ mod freeform_pixel_tests {
         let (row, wide_row) = (64 * 4, 67 * 4);
         let inside: Vec<u8> = rgba.chunks(wide_row).skip(1).flat_map(|r| r[2 * 4..2 * 4 + row].to_vec()).collect();
         assert_eq!(inside, own);
+    }
+}
+
+#[cfg(test)]
+mod mixed_stops_tests {
+    use super::*;
+    use vectorcraft_color::{Gradient, GradientStop, MidpointCurve, Swatch};
+
+    /// A midpoint between two stops at one offset stands on none of the gradient's own stops.
+    #[test]
+    fn a_zero_width_midpoint_keeps_its_own_stops_unmarked() {
+        let inks = [("Ink A", Color::rgb8(240, 90, 0)), ("Ink B", Color::rgb8(16, 32, 96))];
+        let mut doc = vectorcraft_doc::Document::new(100.0, 100.0);
+        for (name, color) in inks {
+            doc.swatches.push(Swatch { name: name.into(), paint: Paint::solid(color), global: true, spot: true });
+        }
+        let mut own = Gradient::new(
+            GradientKind::Linear,
+            vec![
+                GradientStop { swatch: Some("Ink A".into()), ..GradientStop::new(0.0, inks[0].1) },
+                GradientStop { swatch: Some("Ink B".into()), midpoint: 0.8, ..GradientStop::new(0.5, inks[1].1) },
+                GradientStop::new(0.5, Color::BLACK),
+                GradientStop::new(1.0, Color::WHITE),
+            ],
+        );
+        own.midpoints = MidpointCurve::Smooth;
+        let shown = shown_gradient(&doc, &own, false);
+        let mut stops: Vec<_> = shown.expanded_with_midpoints().collect();
+        mark_midpoints(own_places(&doc, &own, false), &mut stops);
+        let marks: Vec<_> = stops.iter().filter(|s| s.0 == 0.5).map(|s| (s.1, s.3)).collect();
+        assert_eq!((marks[0], marks[marks.len() - 1]), ((inks[1].1, None), (Color::BLACK, None)), "{marks:?}");
     }
 }
 
