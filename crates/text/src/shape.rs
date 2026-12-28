@@ -292,10 +292,10 @@ impl SGlyph {
         self.lead *= k;
     }
 
-    /// A space between words. Not a space inside a warichu block, which is set with its block and
-    /// takes no part in justifying or breaking its line.
+    /// A space between words. Spaces inside a tate-chu-yoko or warichu block are set with the block
+    /// and take no part in justifying or breaking its line.
     pub fn is_space(&self) -> bool {
-        self.inline.is_none() && self.wari.is_none() && matches!(self.ch, ' ' | '\t' | '\u{3000}' | '\u{2002}'..='\u{200B}')
+        self.inline.is_none() && self.tcy.is_none() && self.wari.is_none() && matches!(self.ch, ' ' | '\t' | '\u{3000}' | '\u{2002}'..='\u{200B}')
     }
     /// A line may break after this glyph.
     pub fn break_after(&self) -> bool {

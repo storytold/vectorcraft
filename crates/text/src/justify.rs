@@ -103,7 +103,7 @@ fn continues_word(g: &SGlyph, next: Option<&SGlyph>) -> bool {
 /// one shaped cluster (a letter and its combining marks) take none between them, and neither do the
 /// two halves of an inseparable pair that Bunri-Kinshi keeps together.
 fn letter_gap(g: &SGlyph, next: Option<&SGlyph>) -> bool {
-    gap_owner(g) && !g.keeps_next && continues_word(g, next)
+    gap_owner(g) && !g.keeps_next && !next.is_some_and(SGlyph::continues_tcy) && continues_word(g, next)
 }
 
 /// The width of a word space in `g`'s font and size: what letter spacing is a share of.
@@ -135,7 +135,11 @@ pub(crate) fn apply_desired(sg: &mut [SGlyph], j: &JustificationOptions, scale_g
         // A letter followed by a zero-width space takes no gap. The zero-width space takes the
         // letter's gap instead (the letter's space width, after its glyph scaling), so a line
         // that breaks there ends without letter spacing.
-        let space_gap = if zero_width_space && continues_word(&sg[k], next) { owner.and_then(|o| sg.get(o)).map(space_width) } else { None };
+        let space_gap = if zero_width_space && sg[k].tcy.is_none() && continues_word(&sg[k], next) {
+            owner.and_then(|o| sg.get(o)).map(space_width)
+        } else {
+            None
+        };
         let gap = !zero_width_space && scans && letter_gap(&sg[k], next);
         if !is_format_control(ch) {
             owner = None;
