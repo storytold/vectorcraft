@@ -3994,7 +3994,9 @@ instead, also over other objects of the same bounds, and a second warning counts
 A replaced group keeps the art in it that the page leaves out, such as guides and hidden objects, still with the
 clipping path, opacity, blending mode and opacity mask of the groups it was in, but without those groups' effects.
 Layers look different when they draw an object the page doesn't (or miss one it draws), and, for an EPS whose page
-is the box of its art, when they print art outside it. When the PDF
+is the box of its art, when they print art outside it. Live type on the page that the layers have as outlines is not such a
+difference when everything on the layers was read and none of their own type shows: the outlines stay outlines, and a
+warning counts the page's text objects they stand for. When the PDF
 content of a `.ai` has a page for each artboard, the layers are compared with each page on its artboard, until the
 pages compared take 8,388,608 pixels at the comparison's scale (about 67 letter-size pages, or 4 when the PDF content
 is only images) or number 128; when it has pages for some of the artboards, or its pages are cropped to the art, they
