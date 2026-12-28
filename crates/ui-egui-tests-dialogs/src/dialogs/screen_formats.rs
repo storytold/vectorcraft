@@ -104,6 +104,8 @@ mod tests {
         set(&panel, "formats", json!([{"format": "dxf", "scale": "1x", "suffix": ""}]));
         panel.frame();
         panel.click_role("Format", Role::COMBO_BOX);
+        // The list shows its first rows, and End scrolls it to the last ones.
+        panel.key(egui::Key::End, egui::Modifiers::NONE);
         panel.click_role("PLT", Role::LIST_BOX_OPTION);
         assert_eq!(fields(&panel)["formats"], json!([{"format": "hpgl", "scale": "1x", "suffix": ""}]));
         assert_eq!(panel.value_role("Format", Role::COMBO_BOX).as_deref(), Some("PLT"));
