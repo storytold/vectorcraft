@@ -1566,6 +1566,13 @@ mod tests {
         s.execute("art.replace", &json!({"fillColor": {"swatch": "Near"}, "replaceFillColor": {"swatch": "Ink"}})).unwrap();
         assert!(matches!(fill(&s, near), super::Paint::Solid { swatch: Some(name), .. } if name == "Ink"));
 
+        s.execute("paint.setStroke", &json!({"ids": [near], "swatch": "Warm"})).unwrap();
+        let query = json!({"strokeColor": {"swatch": "Warm"}, "replaceStrokeColor": {"swatch": "Ink", "tint": 50}});
+        s.execute("art.replace", &query).unwrap();
+        let stroke = s.doc().unwrap().doc.node(vectorcraft_doc::NodeId(near)).unwrap().appearance.stroke_paint();
+        assert!(matches!(stroke, super::Paint::Solid { swatch: Some(name), tint, .. } if name == "Ink" && tint == 0.5));
+        assert!(matches!(fill(&s, near), super::Paint::Solid { tint, .. } if tint == 1.0));
+
         let rgb = "#336699";
         s.execute("swatch.new", &json!({"name": "RGB Process", "color": rgb, "keepModel": true})).unwrap();
         let replaced = s.execute("art.replace", &json!({"fillColor": {"swatch": "Warm"}, "replaceFillColor": {"swatch": "RGB Process"}})).unwrap();

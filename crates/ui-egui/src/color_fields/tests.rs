@@ -249,6 +249,54 @@ fn a_pick_follows_its_swatch() {
     assert_eq!(params(&panel)["anyColor"], json!("#00ff00"));
 }
 
+/// A swatch that is deleted while its field has other text does not come back with a new swatch of the name.
+#[test]
+fn a_pick_behind_changed_text_follows_its_swatch() {
+    let mut app = app();
+    let st = app.session.doc().unwrap();
+    let ink = ColorPick::swatch(st.uid, &st.doc, "Ink", None).unwrap();
+    find_replace_art::set_color(&mut app, 1, false, ink);
+    app.ui.find_replace_art_panel.conditions[0].find_color = "In".into();
+    app.run("swatch.delete", json!({"name": "Ink"})).unwrap();
+    app.run("swatch.new", json!({"name": "Ink", "color": "#00ff00", "spot": true})).unwrap();
+    let row = &mut app.ui.find_replace_art_panel.conditions[0];
+    assert_eq!(row.find_color, "In");
+    row.find_color = "Ink".into();
+    assert_eq!(app.ui.find_replace_art_panel.replace_params(0)["anyColor"], json!("Ink"));
+}
+
+/// The Escape that ends the field does not reach the window's own uses of the key. The next one does.
+#[test]
+fn the_escape_that_ends_the_field_does_nothing_else() {
+    let passed_on = std::rc::Rc::new(std::cell::Cell::new(0));
+    let count = passed_on.clone();
+    let mut panel = Panel::showing(app(), move |app, ui| {
+        begin_frame(app, ui.ctx());
+        if ui.input(|i| i.key_pressed(Key::Escape)) {
+            count.set(count.get() + 1);
+        }
+        find_replace_art::show(app, ui);
+    });
+    panel.click("Pick Find Color");
+    let escape = || vec![Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }];
+    panel.frame_with(escape());
+    assert_eq!((active(&panel.app()), passed_on.get()), (None, 0));
+    panel.frame_with(escape());
+    assert_ne!(passed_on.get(), 0);
+}
+
+/// A right-click on the strip gives the active field the swatch and leaves the stroke alone.
+#[test]
+fn a_right_click_on_the_strip_fills_the_active_field() {
+    let mut panel = window(app());
+    let before = art(&panel);
+    panel.click("Pick Find Color");
+    // The strip comes before the Swatches panel, so this is its chip.
+    panel.secondary_click("Ink");
+    assert_eq!(texts(&panel).0, "Ink");
+    assert_eq!(art(&panel), before);
+}
+
 #[test]
 fn replacing_conditions_ends_the_active_field() {
     for action in ["Clear", "From Selection"] {
@@ -421,6 +469,12 @@ fn the_sampled_art_says_its_swatch_only_when_the_color_is_its_own() {
     let named = |app: &VectorcraftApp, at| art_color(app, at, shown).map(|pick| pick.text());
     let at = Point::new(130.0, 130.0);
     assert_eq!(named(&app, at).as_deref(), Some("Ink"));
+    app.run("view.outline", json!({})).unwrap();
+    assert_eq!(named(&app, at), None, "Outline view draws no fill");
+    app.run("view.outline", json!({})).unwrap();
+    app.run("paint.setStroke", json!({"color": color_json(&ink), "keepModel": true})).unwrap();
+    assert_eq!(named(&app, at), None, "the stroke has the same color without the swatch");
+    app.run("paint.setStroke", json!({"none": true})).unwrap();
     app.run("transparency.set", json!({"opacity": 50})).unwrap();
     assert_eq!(named(&app, at), None);
 

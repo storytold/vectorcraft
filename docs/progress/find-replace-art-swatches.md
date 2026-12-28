@@ -7,6 +7,6 @@ areas or switching documents also ends the field. The swap button exchanges the 
 
 A picked CMYK color finds art by its ink values. A global or spot swatch finds the art linked to it. From Selection
 preserves a selected paint's swatch link and tint. `art.find` and `art.replace` accept `{swatch, tint?}`, with tint
-available only for global and spot swatches. With `includeTints` on, a linked swatch matches every tint. In a CMYK
-document, `art.replace` converts a directly specified RGB replacement color to CMYK and keeps a named swatch's color
+available only for global, spot and tint swatches. A tint swatch uses its own percentage when `tint` is left out. With
+`includeTints` on, a linked swatch matches every tint of its base. In a CMYK document, `art.replace` converts a directly specified RGB replacement color to CMYK and keeps a named swatch's color
 model.

@@ -122,11 +122,16 @@ impl ConditionRow {
         }
     }
 
-    /// Updates both picks after a swatch edit.
+    /// Updates both picks after a swatch edit, also one whose text is being changed. That text stays as typed.
     pub(super) fn follow_swatch_edit(&mut self, uid: u64, edit: &SwatchEdit) {
         for replace in [false, true] {
-            if let Some(pick) = self.pick(replace).and_then(|pick| pick.after_swatch_edit(uid, edit)) {
+            let shown = self.pick(replace).is_some();
+            let kept = if replace { &mut self.replace_pick } else { &mut self.find_pick };
+            let Some(pick) = kept.as_ref().and_then(|pick| pick.after_swatch_edit(uid, edit)) else { continue };
+            if shown {
                 self.set_pick(replace, pick);
+            } else {
+                *kept = Some(pick);
             }
         }
     }

@@ -294,17 +294,23 @@ fn follow_input(app: &mut VectorcraftApp, ctx: &Context) {
         (i.key_pressed(Key::Escape), i.pointer.any_down(), i.events.iter().filter_map(pressed).collect::<Vec<_>>())
     });
     let elsewhere = presses.into_iter().any(|at| !keeps_active(app, ctx, at));
+    // A text field takes the key too: it restores the text.
+    let text_has_keys = crate::shortcuts::text_has_keys(app, ctx);
     let fields = &mut app.ui.color_fields;
-    match &mut fields.active {
+    let used = match &mut fields.active {
         // During a press the canvas gives the key to the eyedropper, whose cancel turns it off.
         Some(active) if escape && active.sampling && !elsewhere => {
-            if !held {
-                active.sampling = false;
-                ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
-            }
+            active.sampling = held;
+            !held
         }
-        _ if escape || elsewhere => fields.active = None,
-        _ => {}
+        _ if escape || elsewhere => {
+            fields.active = None;
+            escape && !held && !text_has_keys
+        }
+        _ => false,
+    };
+    if used {
+        ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
     }
 }
 
@@ -370,6 +376,10 @@ fn sampled_color(shown: Srgba) -> ColorPick {
 
 /// The fill or stroke Find compares, when it accounts for the color shown at `at`.
 fn art_color(app: &VectorcraftApp, at: Point, shown: Srgba) -> Option<ColorPick> {
+    // Outline view draws no paints.
+    if app.outline_view() {
+        return None;
+    }
     let st = app.session.active()?;
     let options = HitOptions { scope: st.isolation, tol: 0.0, ..Default::default() };
     let hit = hit_test_visible(&st.doc, at, options)?;
@@ -394,9 +404,9 @@ fn art_color(app: &VectorcraftApp, at: Point, shown: Srgba) -> Option<ColorPick>
         }
         (HitKind::Fill | HitKind::Stroke, _) => {
             let fill = matches!(hit.kind, HitKind::Fill);
+            // Fills and strokes both count: where they overlap, either can be on top.
             let paints = leaf.appearance.items.iter().filter(|item| {
-                item.is_fill() == fill
-                    && item.visible()
+                item.visible()
                     && item.opacity() >= 1.0
                     && item.blend() == BlendMode::Normal
                     && !matches!(item, AppearanceItem::Stroke(stroke) if stroke.width <= 0.0)
