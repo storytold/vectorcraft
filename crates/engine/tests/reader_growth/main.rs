@@ -25,7 +25,7 @@ use cases::{Case, Output, Reader, SVG_FILTERS};
 use counting::Counts;
 use craft_geom::Affine;
 use serde_json::json;
-use vectorcraft_color::Paint;
+use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Document, ImageBlob, ImageObject, Node, NodeKind};
 
 /// The time the process has spent on the processor, all its threads together. Other programs that
@@ -180,6 +180,36 @@ fn a_psd_file_that_opens_as_its_merged_image_counts_as_refused() {
     let flat = vectorcraft_engine::cmd::fileio::encode(&files::layered(3), "psd", &json!({"layers": false})).unwrap();
     let refused = open(flat).unwrap();
     assert!(refused.starts_with("a.psd opened from another part of the file"), "{refused}");
+}
+
+/// The rectangles of the style rule case alone make its document grow, so this checks that they open
+/// with the colors of the last rules: the style sheet is read to its end.
+#[test]
+fn the_svg_of_many_style_rules_opens_with_the_last_of_them() {
+    let _one = measuring();
+    let Ok(Output::Document(doc)) = Reader::Open("a.svg").prepare(files::svg_style_rules(2000))() else { panic!("not read") };
+    let mut fills = vec![];
+    doc.walk(|n| {
+        if let Paint::Solid { color, .. } = n.appearance.fill_paint() {
+            fills.push(color.to_hex());
+        }
+    });
+    let last: Vec<String> = (0..files::STYLED_RECTS).map(|i| Color::rgb8(0, 7, (0xcf - i) as u8).to_hex()).collect();
+    assert_eq!(fills, last);
+}
+
+/// The one stroke of the long style case opens with all its dashes and gaps in their order, each as
+/// long against the first as in the file.
+#[test]
+fn the_svg_of_one_long_style_opens_with_all_of_it() {
+    let _one = measuring();
+    let Ok(Output::Document(doc)) = Reader::Open("a.svg").prepare(files::svg_long_style(2000))() else { panic!("not read") };
+    let mut dashes = vec![];
+    doc.walk(|n| dashes.extend(n.appearance.stroke().and_then(|s| s.dash.clone()).map(|d| d.pattern)));
+    let [pattern] = &dashes[..] else { panic!("{} dashed strokes", dashes.len()) };
+    let lengths: Vec<f64> = pattern.iter().map(|v| (v / pattern[0] * 1000.0).round() / 1000.0).collect();
+    let written: Vec<f64> = (0..2000).map(|i| f64::from(i % 9 + 1)).collect();
+    assert_eq!(lengths, written);
 }
 
 /// The rectangles of the gradient case alone make its document grow, so this checks that each of them

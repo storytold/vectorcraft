@@ -154,6 +154,8 @@ static CASES: &[Case] = &[
     open("svg: patterns", "a.svg", files::svg_patterns, SMALL, 250).refused(SVG_LIMIT),
     open("svg: text spans", "a.svg", files::svg_text_spans, SMALL, 250),
     open("svg: long names", "a.svg", files::svg_long_names, SMALL, 250).refused(SVG_LIMIT),
+    open("svg: style rules", "a.svg", files::svg_style_rules, SMALL, 250),
+    open("svg: one long style value", "a.svg", files::svg_long_style, SMALL, 250),
     open("svgz: paths", "a.svgz", files::svgz_paths, SMALL, 700),
     open("pdf: paths", "a.pdf", files::pdf_paths, SMALL, 200),
     open("pdf: one long path", "a.pdf", files::pdf_long_path, SMALL, 200),
