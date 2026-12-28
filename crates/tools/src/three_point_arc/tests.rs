@@ -543,6 +543,44 @@ fn the_pointer_shows_what_an_end_on_a_path_does() {
     }
 }
 
+/// `join` turned on after the first end was placed beside a path's end leaves the arc's start off that path:
+/// over the path's other end the pointer shows that the arc joins it, not that it closes it.
+#[test]
+fn a_start_beside_an_end_does_not_close_the_path() {
+    let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
+    let line = craft_geom::shapes::line((100.0, 100.0).into(), (200.0, 100.0).into());
+    let line = vectorcraft_doc::Node::path(d.alloc_id(), line, vectorcraft_doc::Appearance::default_art());
+    d.insert(Some(d.layers[0].id), 0, line).unwrap();
+    let (s, p) = (Selection::default(), paint());
+    let cx = ToolContext { smart_guides: false, snap_to_point: false, ..cx(&d, &s, &p) };
+    for (start, want) in [((198.5, 100.5), Cursor::PenJoin), ((200.0, 100.0), Cursor::PenClose), ((199.9999996, 100.0), Cursor::PenClose)] {
+        let mut t = ThreePointArcTool::default();
+        click(&mut t, &cx, start);
+        t.set_option("join", &json!(true));
+        hover(&mut t, &cx, (100.0, 100.0), Mods::default());
+        assert_eq!(t.cursor(&cx, (100.0, 100.0).into(), Mods::default()), want, "from {start:?}");
+    }
+}
+
+/// The end of a path in a blend key that is drawn turned is not taken, also where it is drawn in place.
+#[test]
+fn an_end_in_a_turned_key_is_passed_over() {
+    let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
+    let look = vectorcraft_doc::Appearance::default_art;
+    let square = craft_geom::shapes::rectangle(Rect::new(60.0, 60.0, 140.0, 140.0));
+    let square = vectorcraft_doc::Node::path(d.alloc_id(), square, look());
+    let line = craft_geom::shapes::line((100.0, 100.0).into(), (130.0, 100.0).into());
+    let line = vectorcraft_doc::Node::path(d.alloc_id(), line, look());
+    let key = vectorcraft_doc::Node::group(d.alloc_id(), vec![square.into(), line.into()]);
+    add_turned_blend_key(&mut d, key);
+    let (s, p) = (Selection::default(), paint());
+    let cx = ToolContext { smart_guides: false, snap_to_point: false, ..cx(&d, &s, &p) };
+    let mut t = ThreePointArcTool::default();
+    t.set_option("join", &json!(true));
+    hover(&mut t, &cx, (100.0, 100.0), Mods::default());
+    assert_eq!(t.cursor(&cx, (100.0, 100.0).into(), Mods::default()), Cursor::ThreePointArc);
+}
+
 /// An arc's second end can join within a clipping compound path but cannot take a member out of it.
 #[test]
 fn the_second_end_and_cursor_respect_clipping_compound_paths() {

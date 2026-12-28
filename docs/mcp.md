@@ -2701,12 +2701,16 @@ result is then `{id, joined: true}`. With `join: true`, a line or an arc whose t
 so is a closed arc. `perspective.draw` refuses a line or an arc that joins a path. A clipping path can be continued, but it
 is not joined on to another path.
 
+`shape.line`, `shape.arc` and `shape.threePointArc` join no path that a blend draws turned or away from where it is stored,
+also when one of its ends is drawn in place: what they add to it would be drawn turned too. The lookup passes over such an
+end, and `shape.line` and `shape.arc` refuse one that `joinStart` or `joinEnd` names.
+
 Where several path ends lie at one point, `joinStart` and `joinEnd` name the ones to join: `joinStart` the end that the first
 point of the line or arc is on, and `joinEnd` the end that its last point is on. Each is
 `{id, end: "start"|"end", subpath?}`, with the last open subpath by default. Omit both keys for automatic lookup.
 If either key is present, only the named ends join. Each present key needs an object with an `id` and requires
 `join: true`. A value of `null` or a name that fails to identify an editable open path end at that point is an error.
-Naming the same end twice is also an error. If automatic lookup finds the same end twice, only the first end joins.
+Naming the same end twice is also an error, and `"start"` and `"end"` of a subpath of one anchor are the same end. If automatic lookup finds the same end twice, only the first end joins.
 The Line Segment and Arc tools send these keys so they join the ends the pointer showed.
 
 The Line Segment, Arc, Pencil and Paintbrush tools have a `join` option too (Join to Open Path Ends in their Tool
@@ -2715,6 +2719,8 @@ open path continues that path, and one that ends on an end of another open path 
 continues when the end is that path's other one. The path does not have to be selected. The tools find the ends as the
 Pen does, with a reach of 5 screen points or the reach of an anchor point, whichever is larger. The end must belong to
 an unlocked, visible path other than a guide. An end that a clipping mask hides counts only while its path is selected.
+A path that a blend draws turned or away from where it is stored is left alone, by the Pencil and the Paintbrush also with
+the option off.
 The continued path keeps its look, and each drag is one undo step. The pointer shows the Pen's cursors for continuing,
 joining and closing a path. The Pencil shows its own cursors, and the Paintbrush shows its own cursor for closing.
 
@@ -16335,7 +16341,7 @@ Connect when Object › Path › Join is available. `path.join {ids: [a, b], end
 With `ids`, as with a selection, Join takes every open subpath of each path: `path.join {ids: [a]}` joins the open subpaths of
 one path to one another, the nearest ends first, and closes the path when it has a single open subpath. A single join can
 include up to 20,000 open subpaths. `ends` needs exactly two subpaths to join: the two that `subpaths` names, or the only
-two open ones. `subpaths: [i, j]` joins only those two, both of one path or one of each of two paths, and `path.join {ids: [a], subpaths: [i, i]}` closes one subpath.
+two open ones. `subpaths: [i, j]` needs `ids`, and without them is an error. It joins only those two, both of one path or one of each of two paths, and `path.join {ids: [a], subpaths: [i, i]}` closes one subpath.
 Every path in `ids` must have an open subpath, while Join with a selection skips closed paths.
 A compound path named with other IDs must have exactly one open member path, and with two IDs, `subpaths` requires
 the IDs of the paths themselves.
@@ -16347,7 +16353,7 @@ For the Pen's join (drawing on from one open path, a click on another's end make
 onto the joined path. `drawing` is a boolean that defaults to `false`. `path.averageJoin {to: "corner"|"smooth", ids?}`
 (Average & Join, Cmd+Alt+Shift+J) moves two ends to their midpoint and joins them there, the joined anchor a corner or a smooth point, in one
 undo step: without `ids`, two direct-selected anchors, which must be open path ends; with `ids`, or with no anchor direct-selected, the nearest ends of the two open paths in `ids` or the
-selection (both ends of one, closing it). Two paths whose other two ends lie on one another become a closed path, unless `ids` is left out and the ends are direct-selected. Anything else is refused. `path.convertAnchor {id, subpath?, anchor, to, x?, y?}` and
+selection (both ends of one, closing it). Two paths whose other two ends lie on one another become a closed path when it has three or more anchors, unless `ids` is left out and the ends are direct-selected. Anything else is refused. `path.convertAnchor {id, subpath?, anchor, to, x?, y?}` and
 `path.split {id, subpath?, anchor}` do the same to one anchor (the Anchor Point and Scissors tools); with `to: "smooth"` and no `x` and `y`, `path.convertAnchor` curves a point as
 the Curvature tool does and leaves it as it is where the path turns back on itself. On Shift+Alt+click the
 Scissors tool sends `path.split` with `cutWidthProfile: true`, which also divides an open path's width profile between the
@@ -16802,8 +16808,9 @@ last open subpath of their path, or the one that `subpath` (an index) names; a `
 the path is an error. A `connect` that names the clipping path of a group or a layer, or a path in a compound path or group that is
 one, is refused with `connect names a clipping path, which is not joined on to another path`, unless `extend` names a path
 in the same compound path or group. A Pencil stroke that ends on such a path continues the path it started on without connecting.
-`path.joinScrub` passes over a clipping path in the same way. It joins the first end along the scrub to the next end whose
-path it can remove: not one on a clipping path that the first path is not in. When the first end is on a clipping path, the
+`path.joinScrub` passes over a clipping path in the same way. It looks first for two crossing paths whose overhanging ends are
+both scrubbed, and trims and joins those. Only when it finds none does it join the first end along the scrub to the next end
+whose path it can remove: not one on a clipping path that the first path is not in. When the first end is on a clipping path, the
 other path is added to that one. It does not trim a crossing of a clipping path with a path outside it. When nothing is left
 to join it returns `{id: null}`. Two paths in the same clipping path, and two ends of one path, join as elsewhere.
 

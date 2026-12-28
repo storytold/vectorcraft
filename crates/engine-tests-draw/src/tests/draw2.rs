@@ -9691,8 +9691,25 @@ fn join_to_smooth_smooths_both_meeting_places() {
     s.execute("path.join", &json!({"ids": [a.0, b.0], "to": "smooth"})).unwrap();
     let ring = &path(&s, a).subpaths[0];
     assert!(ring.closed);
-    let (corner, smooth) = (craft_geom::AnchorKind::Corner, craft_geom::AnchorKind::Smooth);
-    assert_eq!(ring.anchors.iter().map(|x| x.kind).collect::<Vec<_>>(), [smooth, smooth, corner, corner]);
+    let (angled, round) = (craft_geom::AnchorKind::Corner, craft_geom::AnchorKind::Smooth);
+    assert_eq!(ring.anchors.iter().map(|x| x.kind).collect::<Vec<_>>(), [round, round, angled, angled]);
+    assert!(smooth(ring.anchors[0]) && smooth(ring.anchors[1]), "their handles are in line: {:?}", ring.anchors);
+}
+
+/// `subpaths` counts the subpaths of the paths in `ids`. Without `ids` it is an error, also with one path
+/// selected, and joins nothing.
+#[test]
+fn join_refuses_subpaths_without_ids() {
+    let mut s = session();
+    let lines = [100.0, 200.0, 300.0].map(|y| [Point::new(100.0, y), Point::new(200.0, y)]);
+    let id = path_of_lines(&mut s, &lines);
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    let (before, steps) = (path(&s, id).clone(), undo_steps(&s));
+    let error = s.execute("path.join", &json!({"subpaths": [0, 1]})).unwrap_err().to_string();
+    assert!(error.contains("`subpaths` needs `ids`"), "{error}");
+    assert_eq!((path(&s, id).clone(), undo_steps(&s)), (before, steps));
+    s.execute("path.join", &json!({"ids": [id.0], "subpaths": [0, 1]})).unwrap();
+    assert_eq!(path(&s, id).subpaths.len(), 2, "with `ids` those two are joined");
 }
 
 /// Two paths of one segment that share both ends: both neighbors of each joined anchor are at the
