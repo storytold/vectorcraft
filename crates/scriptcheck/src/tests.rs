@@ -3671,7 +3671,7 @@ fn includes_whose_folders_are_refused_have_bounded_work() {
     let mut m = mem(&[]);
     let r = check("main.jsx", script.as_bytes(), Some(&mut m), &Limits::default());
     // Every folder is absolute, so none is followed: each include is looked up only as named.
-    assert!(m.asked.len() <= 1024, "{}", m.asked.len());
+    assert!(m.asked.len() < 1000, "direct lookups should also stop: {}", m.asked.len());
     assert!(r.includes.iter().any(|i| i.status == IncludeStatus::Limit), "the work stopped");
     assert!(r.includes.iter().take(10).all(|i| i.status != IncludeStatus::Limit), "the first includes were followed");
 }

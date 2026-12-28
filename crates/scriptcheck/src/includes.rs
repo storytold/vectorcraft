@@ -107,7 +107,8 @@ pub(crate) fn follow(
             let mut status = IncludeStatus::NotFollowed;
             let (mut found, mut to): (Option<String>, Option<usize>) = (None, None);
             let mut refused = false;
-            for path in candidates(&folder, &inc.value, &inc.paths, &examined) {
+            let cut = Cell::new(false);
+            for path in candidates(&folder, &inc.value, &inc.paths, &examined, &cut) {
                 acc.steps = acc.steps.saturating_add(1);
                 if let Some(&(before, file)) = read.get(&path) {
                     (status, found, to) = (before, Some(path), file);
@@ -160,7 +161,7 @@ pub(crate) fn follow(
                 (found, to) = (Some(path), Some(file));
                 break;
             }
-            if found.is_none() && examined.get() > MAX_CANDIDATE_BYTES {
+            if cut.get() {
                 status = IncludeStatus::Limit;
             }
             if status == IncludeStatus::Missing && refused {
@@ -297,16 +298,28 @@ fn join(folder: &str, rel: &str) -> Option<String> {
 ///
 /// Every folder looked at is charged to `examined` by its length and the name's, the ones refused
 /// too, and once that is past [`MAX_CANDIDATE_BYTES`] no more paths are given.
-fn candidates<'a>(folder: &'a str, name: &'a str, paths: &'a [String], examined: &'a Cell<usize>) -> impl Iterator<Item = String> + 'a {
-    let charge = move |bytes: usize| examined.set(examined.get().saturating_add(bytes.saturating_add(1)));
-    charge(name.len());
-    let name = Some(name).filter(|n| !unfollowed(n));
+fn candidates<'a>(
+    folder: &'a str,
+    name: &'a str,
+    paths: &'a [String],
+    examined: &'a Cell<usize>,
+    cut: &'a Cell<bool>,
+) -> impl Iterator<Item = String> + 'a {
+    let charge = move |bytes: usize| {
+        let total = examined.get().saturating_add(bytes.saturating_add(1));
+        examined.set(total);
+        if total > MAX_CANDIDATE_BYTES {
+            cut.set(true);
+            return false;
+        }
+        true
+    };
+    let name = Some(name).filter(|n| !unfollowed(n) && charge(n.len()));
     let first = name.and_then(|n| join(folder, n));
     let inside = name.into_iter().flat_map(move |n| {
         paths
             .iter()
-            .take_while(move |_| examined.get() <= MAX_CANDIDATE_BYTES)
-            .inspect(move |p| charge(p.len() + n.len()))
+            .take_while(move |p| charge(p.len().saturating_add(n.len())))
             .filter(|p| !unfollowed(p))
             .filter_map(move |p| walk(folder, p))
             .filter_map(move |p| join(&p, n))
@@ -326,7 +339,21 @@ mod tests {
     use super::*;
 
     fn tried(folder: &str, name: &str, paths: &[String]) -> Vec<String> {
-        candidates(folder, name, paths, &Cell::new(0)).collect()
+        candidates(folder, name, paths, &Cell::new(0), &Cell::new(false)).collect()
+    }
+
+    #[test]
+    fn candidate_work_stops_at_the_first_over_budget_path() {
+        let examined = Cell::new(MAX_CANDIDATE_BYTES - 2);
+        let cut = Cell::new(false);
+        let paths = ["a".to_string(), "b".to_string(), "c".to_string()];
+        assert_eq!(candidates("", "x", &paths, &examined, &cut).collect::<Vec<_>>(), ["x"]);
+        assert!(cut.replace(false));
+        assert_eq!(examined.get(), MAX_CANDIDATE_BYTES + 3, "only the crossing folder was examined");
+        assert!(candidates("", "later", &paths, &examined, &cut).next().is_none());
+        assert!(cut.replace(false));
+        assert!(candidates("", "/absolute", &paths, &examined, &cut).next().is_none());
+        assert!(!cut.get());
     }
 
     #[test]
