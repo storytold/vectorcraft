@@ -153,7 +153,7 @@ fn flattening_placed_effects_uses_the_files_composite_font() {
             picture(&s)
         };
         let expected = flattened(outlined.as_str());
-        assert!(expected.chunks_exact(4).any(|px| px[..3] != [255; 3]));
+        assert!(expected.as_chunks::<4>().0.iter().any(|px| px[..3] != [255; 3]));
         assert!(flattened(live.as_str()) == expected, "Transform {transform}, envelope {envelope}");
     }
 }
