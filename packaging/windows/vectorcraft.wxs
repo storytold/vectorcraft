@@ -51,9 +51,11 @@
       </RegistrySearch>
     </Property>
     <Property Id="EXISTINGDESKTOPSHORTCUT_MACHINE">
-      <DirectorySearch Id="DesktopSearchMachine" Path="[%PUBLIC]\Desktop" Depth="0">
-        <FileSearch Name="VectorCraft.lnk" />
-      </DirectorySearch>
+      <RegistrySearch Id="DesktopRegistryMachine" Root="HKLM" Key="Software\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders" Name="Common Desktop" Type="directory">
+        <DirectorySearch Id="DesktopSearchMachine" Path="." Depth="0">
+          <FileSearch Name="VectorCraft.lnk" />
+        </DirectorySearch>
+      </RegistrySearch>
     </Property>
     <!-- After LaunchConditions: the scope page and FindRelatedProducts (WIX_UPGRADE_DETECTED) come
          before it in both sequences. "first", so the execute sequence keeps the wizard's choice. -->
