@@ -1662,9 +1662,17 @@ fn recognized<'a>(name: &str, file: FileSource<'a>) -> Result<(Option<&'static F
 
 /// The format of the file `name`, which starts with `head`, when its reader takes parts of the file and
 /// the bytes tell the format. A name alone doesn't: the signature of a zipped drawing is at its end.
+/// A plot has no signature: its first instructions tell it, when `head` holds as many as are checked.
 pub(super) fn read_in_parts(name: &str, head: &[u8]) -> Option<&'static Format> {
-    detect("", head).filter(|format| format.reader.takes_parts())?;
-    detect(name, head).filter(|format| format.reader.takes_parts())
+    let format = detect(name, head).filter(|format| format.reader.takes_parts())?;
+    let told = match format.id {
+        // A shorter head is the whole file.
+        "hpgl" if head.len() < vectorcraft_doc::source::HEAD => vectorcraft_cad::hpgl::is_named_hpgl(head),
+        "hpgl" => vectorcraft_cad::hpgl::head_tells_hpgl(head),
+        // Plot instructions only identify the HP-GL format.
+        _ => detect("", head).is_some_and(|format| format.reader.takes_parts() && format.id != "hpgl"),
+    };
+    told.then_some(format)
 }
 
 /// [`load_with`], the inks of a raster image file or of a drawing's images turned into RGB with the
@@ -2027,10 +2035,6 @@ fn load_through(
         "cgm" => {
             let (doc, warnings) = super::metafile::import_cgm(bytes)?;
             (doc, warnings, false)
-        }
-        "hpgl" => {
-            let i = vectorcraft_cad::hpgl::import(bytes).map_err(err)?;
-            (i.document, i.warnings, false)
         }
         "affinity" => {
             let i = importing_drawing(&mut inks, through, || super::affinity::import(&title, bytes))?;
