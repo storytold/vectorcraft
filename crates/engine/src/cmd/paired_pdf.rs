@@ -426,12 +426,15 @@ fn paths(p: &Value) -> Result<(String, String)> {
         }
         let target = folder.join(file);
         let path = target.to_str().ok_or_else(|| bad(CMD, "`folder` must be Unicode text"))?;
+        // The web app writes no files ([`export`]).
         #[cfg(not(target_arch = "wasm32"))]
-        fileio::may_write(path)?;
-        match target.symlink_metadata() {
-            Ok(_) => return Err(EngineError::Other(format!("{path} already exists: choose another name, suffix or folder"))),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(EngineError::Other(format!("{path}: {e}"))),
+        {
+            fileio::may_write(path)?;
+            match target.symlink_metadata() {
+                Ok(_) => return Err(EngineError::Other(format!("{path} already exists: choose another name, suffix or folder"))),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(EngineError::Other(format!("{path}: {e}"))),
+            }
         }
         Ok(path.to_string())
     };
