@@ -629,9 +629,22 @@ impl Exporter<'_> {
                 if self.out.standard == Standard::PdfA2b && self.keeps_inks_below() && self.leaves_an_ink_out([*c]) != Some(false) {
                     self.warn(PDFA_KNOCKS_OUT);
                 }
-                self.col(c)
+                match *c {
+                    Color::Gray { k } if self.overprints_as_ink() => color(&Color::cmyk(0.0, 0.0, 0.0, k)),
+                    _ => self.col(c),
+                }
             }
         }
+    }
+
+    /// Is a solid gray that is drawn now written as black ink, to overprint ([`Self::keeps_inks_below`])?
+    /// With the overprint mode of the file (`/OPM 1`), only a DeviceCMYK color leaves the inks it has
+    /// none of as they are: a DeviceGray one sets them to none. An RGB file has no inks to keep, and in
+    /// one whose CMYK colors are tagged with a profile no color overprints that way.
+    fn overprints_as_ink(&self) -> bool {
+        self.keeps_inks_below()
+            && (!self.out.tagged || self.out.device_cmyk())
+            && self.out.blends_cmyk(self.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk)
     }
 
     /// Where inkless paint covers earlier art, use the same color as solid paper white.
