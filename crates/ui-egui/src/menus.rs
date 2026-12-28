@@ -69,6 +69,7 @@ mod submenus;
 pub(crate) mod tool_switches;
 mod tree;
 mod ui_commands;
+mod window_menu;
 
 pub use context::context_items;
 pub(crate) use context::shown_labels;
@@ -98,6 +99,7 @@ pub(crate) use state::{
     shown_document, shown_state_with, toggle_on, why_off,
 };
 pub(crate) use submenus::PATH_EFFECTS;
+pub(crate) use tree::menu_tree_with_panels;
 pub use tree::{Listed, menu_tree, menu_tree_named};
 pub use ui_commands::UI_COMMANDS;
 

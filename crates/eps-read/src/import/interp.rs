@@ -319,7 +319,14 @@ const CATEGORIES: &str = "Category Generic Font CIDFont CMap FontSet Encoding Fo
                           ImageType PatternType FunctionType ShadingType";
 
 impl<'a> Interp<'a> {
+    /// An interpreter of the program `src`.
+    #[cfg(test)]
     pub fn new(src: &'a [u8], g: GState, out: Out) -> Self {
+        Self::over(Lexer::new(src), g, out)
+    }
+
+    /// An interpreter of the program that `lex` scans.
+    pub fn over(lex: Lexer<'a>, g: GState, out: Out) -> Self {
         let made = super::obj::track();
         let live_before = super::obj::live_bytes();
         let system = new_dict();
@@ -400,12 +407,13 @@ impl<'a> Interp<'a> {
         ] {
             system.borrow_mut().insert(Key::name(name), Obj::Dict(d.clone()));
         }
+        let max_ops = max_ops().saturating_add((lex.left() as u64).saturating_mul(OPS_PER_BYTE));
         Self {
             made,
             live_before,
             names_scanned: super::obj::Names::default(),
             program_file: Rc::new(RefCell::new(Stream::Current)),
-            lex: Lexer::new(src),
+            lex,
             running: vec![],
             stack: vec![],
             dicts: vec![system.clone(), global.clone(), user.clone()],
@@ -422,7 +430,7 @@ impl<'a> Interp<'a> {
             stack_start: stack_address(),
             stack_room: STACK_ROOM,
             ops: 0,
-            max_ops: max_ops().saturating_add((src.len() as u64).saturating_mul(OPS_PER_BYTE)),
+            max_ops,
             allocated: 0,
             peak: 0,
             sparing: false,

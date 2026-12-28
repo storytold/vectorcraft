@@ -23,8 +23,8 @@ mod tests_read_only_save;
 
 pub use export::{EXPORT_CANCELLED, cancel_exports, export, export_for_screens, export_pdf, hide_exports, reveal, save_command_output};
 pub(crate) use export::{
-    EXPORT_SELECTION, export_files, exported_with_notes, file_url, open_in_app, open_original, reveal_path, run_to_file, save_command_output_named,
-    selection_path, take_selection,
+    EXPORT_SELECTION, can_reveal, export_files, exported_with_notes, file_url, open_in_app, open_original, reveal_path, run_to_file,
+    save_command_output_named, selection_path, take_selection,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use open::open_unasked;
@@ -34,7 +34,7 @@ pub use open::{
 };
 #[cfg(test)]
 pub(crate) use open::{RECENT_NOTES, open_file, opened_with_notes, read_for_open};
-pub(crate) use open::{add_session_fonts, caller_notes_recent, open_document_then, read_other, show_open};
+pub(crate) use open::{add_session_fonts, caller_notes_recent, open_document_on_disk, open_document_then, read_other, show_open};
 pub(crate) use open::{
     being_opened, being_read, document_index_for_path, import_bytes, import_presets, open_notes, open_with_on, opened, opened_after_notice,
     report_opened, show_opened,
@@ -341,6 +341,46 @@ mod tests {
         }
         assert_eq!(told(&mut app), Some(("Can't save “Poster.vectorcraft”.".to_string(), "the disk is full".to_string())), "the message is shown");
         assert!(app.told.0.is_empty());
+    }
+
+    /// The functions that hand a file to another app refuse automation themselves, for callers without a check of their own.
+    #[test]
+    fn a_file_is_handed_to_another_app_only_for_a_person() {
+        let handed = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+        let service = || {
+            let handed = handed.clone();
+            Some(Box::new(move |path: &str| {
+                handed.borrow_mut().push(path.to_string());
+                Ok(())
+            }) as crate::services::RevealFn)
+        };
+        let services = crate::Services { reveal: service(), open_file: service(), ..Default::default() };
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), services);
+        for hand in [super::reveal_path, super::open_in_app, super::open_original] {
+            app.ui.answering_control = true;
+            let error = hand(&mut app, "Templates Folder", "/art/a.png").unwrap_err();
+            assert!(error.contains("only the person at the keyboard"), "{error}");
+            assert!(handed.borrow().is_empty());
+            app.ui.answering_control = false;
+            hand(&mut app, "Templates Folder", "/art/a.png").unwrap();
+            assert_eq!(handed.take(), ["/art/a.png"]);
+        }
+
+        let photocraft = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+        let opened = photocraft.clone();
+        app.session.prefs.edit_original_system_defaults = false;
+        app.services.open_in_photocraft = Some(Box::new(move |path| {
+            opened.borrow_mut().push(path.to_string());
+            Ok(true)
+        }));
+        app.ui.answering_control = true;
+        let error = super::open_original(&mut app, "Edit Original", "/art/a.png").unwrap_err();
+        assert!(error.contains("only the person at the keyboard"), "{error}");
+        assert!(photocraft.borrow().is_empty());
+        app.ui.answering_control = false;
+        super::open_original(&mut app, "Edit Original", "/art/a.png").unwrap();
+        assert_eq!(photocraft.take(), ["/art/a.png"]);
+        assert!(handed.borrow().is_empty());
     }
 
     #[test]

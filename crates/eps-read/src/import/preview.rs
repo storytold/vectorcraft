@@ -3,7 +3,10 @@
 //! bitmap in comments, stretched over the page.
 
 use craft_geom::{Affine, Rect};
+use vectorcraft_doc::source::SourceError;
 use vectorcraft_doc::{Document, ImageBlob, ImageObject, Node, NodeKind};
+
+use crate::file::EpsFile;
 
 /// A preview's document and how the user is told about it.
 pub(super) struct Preview {
@@ -12,17 +15,17 @@ pub(super) struct Preview {
     pub what: &'static str,
 }
 
-/// The best preview of `bytes` (the whole file; `ps` its PostScript) over `frame`: the TIFF
-/// image, else the metafile's vectors, else the EPSI bitmap.
-pub(super) fn preview(bytes: &[u8], ps: &[u8], frame: Rect) -> Option<Preview> {
+/// The best preview of `file` over `frame`: the TIFF image, else the metafile's vectors, else the EPSI
+/// bitmap.
+pub(super) fn preview(file: &EpsFile<'_>, frame: Rect) -> Result<Option<Preview>, SourceError> {
     const IMAGE: &str = "its preview was placed instead, at screen resolution";
-    if let Some(document) = crate::sections(bytes).and_then(|(_, tiff)| tiff).and_then(tiff_rgba).and_then(|img| image_doc(img, frame)) {
-        return Some(Preview { document, what: IMAGE });
+    if let Some(document) = file.tiff()?.and_then(|tiff| tiff_rgba(&tiff)).and_then(|img| image_doc(img, frame)) {
+        return Ok(Some(Preview { document, what: IMAGE }));
     }
-    if let Some(document) = crate::metafile_preview(bytes).and_then(|wmf| metafile_doc(wmf, frame)) {
-        return Some(Preview { document, what: "its Windows metafile preview was opened instead, which may simplify the art" });
+    if let Some(document) = file.metafile()?.and_then(|wmf| metafile_doc(&wmf, frame)) {
+        return Ok(Some(Preview { document, what: "its Windows metafile preview was opened instead, which may simplify the art" }));
     }
-    epsi(ps).and_then(|img| image_doc(img, frame)).map(|document| Preview { document, what: IMAGE })
+    Ok(file.with_bitmap(epsi)?.and_then(|img| image_doc(img, frame)).map(|document| Preview { document, what: IMAGE }))
 }
 
 /// Most pixels a TIFF preview may have: its RGBA copy is four bytes each besides the decoded image.

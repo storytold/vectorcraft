@@ -851,6 +851,28 @@ struct Enlarged {
 impl Enlarged {
     /// A path at its own size and place.
     const NOT: Self = Self { scale: 1.0, center: Vec2::ZERO };
+
+    /// How a path is brought to this size.
+    fn map(self) -> Affine {
+        Affine::scale(self.scale) * Affine::translate(-self.center)
+    }
+}
+
+/// The region `path` fills, without overlaps, as `contour` is measured on it: enlarged by the map
+/// given with it, which scales by the number given last. `None` when the gradient cannot be measured
+/// on the path, which then shows the first stop inside it, or the path fills nothing.
+pub(crate) fn enlarged_region(path: &BezPath, rule: FillRule, contour: ContourGradient) -> Option<(PathData, Affine, f64)> {
+    if !ContourField::can_sample(path) {
+        return None;
+    }
+    let mut large = enlargement(path, contour);
+    let mut found = measured(path, rule, contour, 1.0, large);
+    if found.is_err() && large.scale > 1.0 {
+        large = Enlarged::NOT;
+        found = measured(path, rule, contour, 1.0, large);
+    }
+    let there = large.map();
+    Some((found.ok()??.region.transformed(there), there, large.scale))
 }
 
 /// The region `path` fills, resolved at the size of `large` and measured for `contour`. `None` for a

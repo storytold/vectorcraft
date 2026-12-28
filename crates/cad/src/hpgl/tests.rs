@@ -581,6 +581,31 @@ fn only_plot_files_are_taken_for_hpgl() {
     assert!(is_hpgl(b"IN;SP1;PU;PD;PU;PD;PU;PD;hello world"));
 }
 
+/// A plot read a few bytes at a time gives what it gives in memory, wherever the reads end.
+#[test]
+fn a_plot_read_in_small_steps_is_the_plot_in_memory() {
+    let kinds: [&[u8]; _] = [
+        b"PA0,0;PD1016,0,1016.25,-1016;PU;",
+        b"PA10,10;PE:\xc1<=\xc1\xc3\xc5\xc7;PU;",
+        b"CO\"PD9,9;\";DT*;LBPD5,5;*DT;LBPD6,6;\x03SM*;PA5,5;SM;",
+        b"\x1b.r12,3;4:PA3,3;PD40,50;PU;",
+        b"\x1b%0A\x1b*r1A\x1b*b12WPD0,0,99,99;\x1b*rC\x1b%0BSP2;PA7,7;PD70,80;PU;",
+        b"\x1b%-12345X@PJL COMMENT PD1,1;\r\n@PJL ENTER LANGUAGE=HPGL2\r\nSP3;PA0,0;PD8,9;PU;",
+        b"QQ1,2;RA300,400;PM0;PD20,30,40,50;PM2;FP;",
+        b"AA0,0,90;CI25;LT2,4;PD1,2,3,4;LT;",
+        b"PG;",
+    ];
+    let bytes = [b"IN;SP1;".to_vec(), kinds.concat().repeat(4)].concat();
+    let whole = import(&bytes).unwrap();
+    assert!(leaves(&whole.document).len() > 20 && whole.document.artboards.len() == 4, "{:?}", whole.warnings);
+    assert!(whole.warnings.iter().any(|w| w == RASTER) && whole.warnings.iter().any(|w| w == LABELS), "{:?}", whole.warnings);
+    let shown = |i: &Imported| (serde_json::to_value(&i.document).unwrap(), i.warnings.clone());
+    for step in [1, 50, 131, 300, 4096] {
+        let parts = read(&[], || Lexer::in_steps(Source::Borrowed(&bytes), step), Keep::Canvas, true).unwrap();
+        assert_eq!(shown(&parts), shown(&whole), "{step} bytes at a time");
+    }
+}
+
 /// A file read as HP-GL (picked by its extension) may start with any instruction the reader knows,
 /// or one of another set that a semicolon ends; its content alone doesn't make it HP-GL.
 #[test]
@@ -753,6 +778,12 @@ fn hostile_files_import_without_panics() {
     let many = format!("IN;SP1;PR;PD{}", "1,0,".repeat(300_000));
     let i = plot(&many);
     assert!(i.warnings.iter().any(|w| w == TOO_MANY_POINTS), "{:?}", i.warnings);
+
+    let point = [pe_number(1, false), pe_number(0, false)].concat();
+    let many = [&b"IN;SP1;PE"[..], &point.repeat(300_000), b";"].concat();
+    let i = plot_bytes(&many);
+    assert!(i.warnings.iter().any(|w| w == TOO_MANY_POINTS), "{:?}", i.warnings);
+
     // Scaling points past any range give relative pen widths no wider than the widest pen.
     let i = plot("IN;IP-99999999999999999999,0,99999999999999999999,0;WU1;PW32767;SP1;PD100,0;");
     let r = i.document.artboards[0].rect;

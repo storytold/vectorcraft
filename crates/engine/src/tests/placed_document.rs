@@ -445,7 +445,7 @@ fn opening_with_a_raised_token_skips_linked_pdf_reads() {
     }
     let doc_path = dir.file("poster.vectorcraft");
     save(&mut s, &doc_path);
-    // A size change makes each probe read the PDF regardless of its timestamp.
+    // Updating the links reads each PDF again, since its size changed.
     for path in [&a, &b] {
         let mut bytes = std::fs::read(path).unwrap();
         bytes.push(b'\n');
@@ -454,7 +454,7 @@ fn opening_with_a_raised_token_skips_linked_pdf_reads() {
 
     // The document is in memory, so the cancel does not end the read before its links.
     let bytes = std::fs::read(&doc_path).unwrap();
-    let open = || crate::cmd::fileio::read_for_open(&doc_path, &bytes, Some(doc_path.clone()), &json!({}), false, false).err();
+    let open = || crate::cmd::fileio::read_for_open(&doc_path, &bytes, Some(doc_path.clone()), &json!({}), true, false).err();
     FILES_READ.with(|r| r.borrow_mut().clear());
     let token = CancelToken::new();
     token.cancel();
@@ -463,6 +463,45 @@ fn opening_with_a_raised_token_skips_linked_pdf_reads() {
     assert_eq!(FILES_READ.with(|r| r.take()), [""; 0]);
     assert!(open().is_none());
     assert_ne!(FILES_READ.with(|r| r.take()), [""; 0], "CONTROL: without a cancel the PDFs are read");
+}
+
+/// Size and hash checks leave a placed file on disk. A link without a hash needs the whole file.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_placed_files_change_is_told_without_reading_it_whole() {
+    use crate::cmd::fileio::FILES_READ;
+    use crate::cmd::links::{LinkBase, resolve};
+
+    let dir = Folder::new("placed-link-hash");
+    let source = dir.file("card.pdf");
+    let mut s = session();
+    pdf_source(&source, "pdf", &[RED], 0);
+    let id = place(&mut s, &source);
+    let bytes = std::fs::read(&source).unwrap();
+    let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+    let check = |bytes: &[u8], keep_hash: bool| {
+        write(&source, bytes);
+        std::fs::File::options().write(true).open(&source).unwrap().set_modified(old).unwrap();
+        let mut doc = (*s.doc().unwrap().doc).clone();
+        if !keep_hash {
+            let NodeKind::PlacedDocument(p) = &mut doc.node_mut(id).unwrap().kind else { panic!("the placement stays") };
+            p.link.hash = None;
+        }
+        FILES_READ.with(|r| r.borrow_mut().clear());
+        let found = resolve(&mut doc, LinkBase::default(), false, false);
+        let reads = if keep_hash { vec![] } else { vec![source.clone()] };
+        assert_eq!(FILES_READ.with(|r| r.take()), reads);
+        let NodeKind::PlacedDocument(p) = &doc.node(id).unwrap().kind else { panic!("the placement stays") };
+        (found.missing.len(), found.modified.len(), p.link.modified)
+    };
+    // The same contents under another time: the link takes the time.
+    assert_eq!(check(&bytes, true), (0, 0, Some(1_000_000_000_000)));
+    let kept = placed(&s, id).link.modified;
+    let mut rewritten = bytes.clone();
+    *rewritten.last_mut().unwrap() ^= 1;
+    assert_eq!(check(&rewritten, true), (0, 1, kept), "the same size");
+    assert_eq!(check(&bytes[1..], true), (0, 1, kept), "another size");
+    assert_eq!(check(&rewritten, false), (0, 1, kept), "without a hash");
 }
 
 #[test]
@@ -492,8 +531,7 @@ fn printing_a_recovered_placement_clips_a_never_read_raster() {
     let child = read(&p, &full.images[&p.key].bytes).unwrap();
     fn file_clip(n: &Node) -> Option<(Rect, Rect)> {
         if let NodeKind::Group { children, clip: true } = &n.kind
-            && let [path, image] = children.as_slice()
-            && matches!(image.kind, NodeKind::Image(_))
+            && let (Some(path), Some(image)) = (n.clipping_path(), children.iter().find(|c| matches!(c.kind, NodeKind::Image(_))))
         {
             return Some((path.geometric_bounds()?, image.geometric_bounds()?));
         }

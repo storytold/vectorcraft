@@ -160,6 +160,59 @@ fn fit_first_line_widens_a_vertical_frame_from_its_right_edge() {
     assert_eq!(layout(FontDb::global(), &t).lines.len(), 1);
 }
 
+/// A frame too short for its first line grows by the line and the inset on both sides of it, in
+/// horizontal and in vertical type.
+#[test]
+fn fit_first_line_makes_room_for_the_inset() {
+    for upright in [false, true] {
+        let grown = |inset: f64| {
+            let mut t = vertical("§§");
+            t.vertical = upright;
+            // Long enough along the line, too short across it.
+            let frame = if upright { Rect::new(0.0, 0.0, 10.0, 200.0) } else { Rect::new(0.0, 0.0, 200.0, 10.0) };
+            t.kind = TextKind::Area { frame: PathData::from_bezpath(&frame.to_path(0.1)) };
+            t.area.inset = inset;
+            assert!(fit_first_line(FontDb::global(), &mut t), "vertical {upright}, inset {inset}");
+            assert_eq!(layout(FontDb::global(), &t).lines.len(), 1, "vertical {upright}, inset {inset}");
+            let TextKind::Area { frame } = &t.kind else { panic!("area") };
+            let b = frame.bounds().unwrap();
+            if upright { b.width() } else { b.height() }
+        };
+        let (plain, inset) = (grown(0.0), grown(6.0));
+        assert!((inset - plain - 12.0).abs() < 1e-6, "vertical {upright}: {plain} and {inset}");
+    }
+    // Two rows of vertical type, side by side: the frame is wider than a column with its insets,
+    // and each row is too narrow for one.
+    let mut t = vertical("§§");
+    t.kind = TextKind::Area { frame: PathData::from_bezpath(&Rect::new(0.0, 0.0, 60.0, 200.0).to_path(0.1)) };
+    (t.area.rows, t.area.row_gutter, t.area.inset) = (2, Some(4.0), 6.0);
+    assert!(layout(FontDb::global(), &t).lines.is_empty());
+    assert!(fit_first_line(FontDb::global(), &mut t));
+    assert_eq!(layout(FontDb::global(), &t).lines.len(), 1);
+    // A first baseline at its leading is further from the edge than the line's ascent: the frame
+    // makes room for it too.
+    let mut t = vertical_styled("§§", CharStyle { size: 20.0, leading: Some(50.0), ..CharStyle::default() });
+    t.kind = TextKind::Area { frame: PathData::from_bezpath(&Rect::new(0.0, 0.0, 40.0, 200.0).to_path(0.1)) };
+    (t.area.first_baseline, t.area.inset) = (FirstBaseline::Leading, 6.0);
+    assert!(layout(FontDb::global(), &t).lines.is_empty());
+    assert!(fit_first_line(FontDb::global(), &mut t));
+    assert_eq!(layout(FontDb::global(), &t).lines.len(), 1);
+}
+
+/// A frame whose inset leaves no room along the line, or less than a letter takes, stays as it is.
+#[test]
+fn fit_first_line_leaves_a_frame_with_no_room_along_the_line() {
+    // Along the line, 200 points in two columns with a gutter of 20: 90 each.
+    for (inset, why) in [(45.0, "no room"), (44.0, "less than a letter's")] {
+        let mut t = vertical("§§");
+        t.kind = TextKind::Area { frame: PathData::from_bezpath(&Rect::new(0.0, 0.0, 10.0, 200.0).to_path(0.1)) };
+        (t.area.columns, t.area.gutter, t.area.inset) = (2, 20.0, inset);
+        let before = t.kind.clone();
+        assert!(!fit_first_line(FontDb::global(), &mut t), "{why}");
+        assert_eq!(t.kind, before, "{why}");
+    }
+}
+
 /// First Baseline Em Box Height in vertical area type: the first column's em box edge touches the
 /// frame's right edge inside the inset, as far in as leading measured from em box top to top sets
 /// it.
@@ -1635,6 +1688,57 @@ fn mojikumi_predefined_sets_space_punctuation_by_their_rules() {
     }
 }
 
+/// `Mojikumi::full_spacing` names the space the composer leaves between two characters and at a line's
+/// ends: a custom set whose rules hold those spaces draws the line where the preset itself does.
+#[test]
+fn mojikumi_full_spacing_is_the_space_the_preset_draws() {
+    use crate::test_fonts::{FULL_WIDTH_FAMILY, full_width_font};
+    use std::sync::Arc;
+    use vectorcraft_doc::{Mojikumi, MojikumiClass, MojikumiSet, MojikumiSpacing};
+    let db = FontDb::with_font_dirs(vec![]);
+    db.add_font(full_width_font().expect("test font"));
+    let class = |c: char| match c {
+        '「' => MojikumiClass::OpeningBracket,
+        '」' => MojikumiClass::ClosingBracket,
+        '。' => MojikumiClass::FullStop,
+        '、' => MojikumiClass::Comma,
+        '・' => MojikumiClass::MiddleDot,
+        'A' => MojikumiClass::WesternLetter,
+        _ => MojikumiClass::Ideographic,
+    };
+    for text in ["「「一」「二・三」、A四。", "一、「二・"] {
+        let style = CharStyle { size: 20.0, font_family: FULL_WIDTH_FAMILY.into(), font_style: "Regular".into(), ..CharStyle::default() };
+        let mut t = TextObject::point(Point::ZERO, text, style);
+        t.xf = Affine::IDENTITY;
+        let mut ends = Vec::new();
+        for preset in [Mojikumi::None, Mojikumi::LineEndHalf, Mojikumi::YakumonoHankaku, Mojikumi::GyomatsuYakumonoHankaku] {
+            t.para.mojikumi = preset;
+            t.para.mojikumi_set = None;
+            let own = layout(&db, &t);
+            let classes: Vec<_> = [MojikumiClass::LineStart].into_iter().chain(text.chars().map(class)).chain([MojikumiClass::LineEnd]).collect();
+            let mut set = MojikumiSet::new("Spelled out".into(), preset);
+            for pair in classes.windows(2) {
+                set.set_spacing(pair[0], pair[1], preset.full_spacing(pair[0], pair[1]));
+            }
+            t.para.mojikumi_set = Some(Arc::new(set.clone()));
+            let spelled = layout(&db, &t);
+            let width = |l: &TextLayout| l.glyphs.iter().map(|glyph| glyph.advance).sum::<f64>();
+            assert_eq!(own.glyphs.len(), spelled.glyphs.len());
+            for i in 0..own.glyphs.len() {
+                let (own, spelled) = (ink(&own, i).x0, ink(&spelled, i).x0);
+                assert!((own - spelled).abs() < 0.01, "{preset:?} {text}, character {i}: {spelled} for {own}");
+            }
+            assert!((width(&own) - width(&spelled)).abs() < 0.01, "{preset:?} {text}: {} for {}", width(&spelled), width(&own));
+            // A rule with more space than the preset's does move the characters after it.
+            set.set_spacing(classes[1], classes[2], MojikumiSpacing::new(1000, 1000, 1000, 0).expect("an ordered range"));
+            t.para.mojikumi_set = Some(Arc::new(set));
+            assert!(ink(&layout(&db, &t), 2).x0 > ink(&own, 2).x0 + 1.0, "{preset:?} {text}");
+            ends.push(width(&own));
+        }
+        assert!(ends[2] < ends[1] && ends[1] < ends[0], "the presets space {text} differently: {ends:?}");
+    }
+}
+
 /// The predefined Mojikumi sets measure a line as they set it, with both composers, horizontal
 /// and vertical: in a measure of three and a half ems, a closing bracket that fits only half width
 /// ends the line with YakumonoHankaku and GyomatsuYakumonoHankaku, and goes to the next line with
@@ -2392,7 +2496,7 @@ fn proportional_metrics_kern_the_glyphs_they_respace() {
         return;
     };
     let db = FontDb::with_font_dirs(vec![]);
-    db.add_font(noto.bytes.to_vec());
+    db.add_font(crate::craft_fonts::with_bytes(noto).bytes.to_vec());
     let lay = |pm: bool, kerning: Option<f64>| {
         let s = CharStyle { font_family: "Noto Sans CJK SC".into(), ..st(pm, kerning) };
         layout(&db, &vertical_styled("「カタカナ」とトップ、ヤッホー。", s)).glyphs.iter().map(|g| g.advance).collect::<Vec<_>>()

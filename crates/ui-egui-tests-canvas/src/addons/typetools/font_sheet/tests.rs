@@ -102,11 +102,11 @@ fn typing_several_sizes_previews_the_ladder_and_refuses_duplicates() {
     crate::menus::invoke(&mut panel.app(), super::COMMAND, json!({}));
     panel.frame();
     type_font_sheet_text(&mut panel, "Font Names Containing", "Source Serif 4");
-    type_font_sheet_text(&mut panel, "Sizes (pt, comma-separated)", "12, 12");
+    type_font_sheet_text(&mut panel, "Sizes (pt)", "12, 12");
     assert!(!panel.enabled("OK"));
     assert!(panel.app().session.active().unwrap().doc == before);
 
-    type_font_sheet_text(&mut panel, "Sizes (pt, comma-separated)", "12, 24, 36");
+    type_font_sheet_text(&mut panel, "Sizes (pt)", "12, 24, 36");
     assert!(panel.enabled("OK"));
     panel.click_role("Preview", Role::CHECK_BOX);
     panel.frame();
@@ -120,7 +120,7 @@ fn typing_several_sizes_previews_the_ladder_and_refuses_duplicates() {
 
 #[test]
 fn correcting_font_sheet_sizes_clears_only_the_owned_preview_error() {
-    let sizes = "Sizes (pt, comma-separated)";
+    let sizes = "Sizes (pt)";
     for previewing in [true, false] {
         for later_message in [false, true] {
             let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());

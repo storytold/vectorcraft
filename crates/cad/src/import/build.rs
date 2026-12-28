@@ -7,18 +7,20 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
+use craft_dxf::model::EntityRecord;
 use craft_geom::{Affine, FillRule, PathData, Point, Rect};
 use kurbo::{BezPath, PathEl};
 use vectorcraft_color::{Color, Gradient, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::{
     Appearance, AppearanceItem, CharStyle, Dash, Document, ImageBlob, ImageObject, LAYER_COLORS, LayerColor, LineCap, LinkInfo, Node, NodeKind,
-    Symbol, TextObject,
+    Symbol, TextObject, cancel,
 };
 
 use super::ImportOptions;
 use super::entity::{Alpha, Col, Converter, Geom, ImageItem, InsertItem, Item, Lw, Props, Shade, Span, TextItem};
 use super::hatch::{Grad, Second};
-use super::reader::{Drawing, LayoutDef, block_name};
+use super::parts::{CANCELED, Parts};
+use super::reader::{self, Drawing, LayoutDef, block_name};
 use crate::{CAP_HEIGHT, MAX_NEST};
 
 /// Points per millimetre.
@@ -50,6 +52,10 @@ const MAX_DASH_VALUES: usize = if cfg!(test) { 1_000 } else { 4_000_000 };
 const MAX_TEXT_BYTES: usize = if cfg!(test) { 64 << 10 } else { 64 << 20 };
 /// The most bytes of multiline text an import measures to tell whether its lines fit their column.
 const MAX_COLUMN_BYTES: usize = if cfg!(test) { 4 << 10 } else { 1 << 20 };
+/// How many times the limits of an import the items of a drawing read in batches may take before they
+/// are drawn. It is more than once because an item that draws nothing, such as an image without a file,
+/// leaves its share to the ones after it.
+const KEPT_ITEMS: usize = 2;
 /// The longest font family a text style may name; a longer one is not a font, and is set in the
 /// default.
 const MAX_FAMILY_BYTES: usize = 256;
@@ -177,6 +183,36 @@ impl Cost {
             text_bytes: self.text_bytes.saturating_add(o.text_bytes),
         }
     }
+}
+
+/// The least that `it` takes from the limits if it is drawn.
+fn item_cost(it: &Item) -> Cost {
+    let own = Cost { nodes: 1, ..Cost::default() };
+    match &it.geom {
+        Geom::Path { bp, .. } | Geom::Shaded { bp, .. } => Cost { elements: bp.elements().len(), ..own },
+        Geom::Text(t) => Cost { text_bytes: t.text.len(), ..own },
+        Geom::Insert(insert) => insert.attribs.iter().fold(own, |cost, it| cost.plus(item_cost(it))),
+        Geom::Image(_) => own,
+    }
+}
+
+/// The art of a layout in drawing units.
+#[derive(Default)]
+struct Art {
+    items: Vec<Item>,
+    /// Of the items, and of those left out past the limits.
+    bounds: Option<Rect>,
+    /// What the items added in batches take ([`item_cost`]).
+    cost: Cost,
+}
+
+/// A drawing as a document.
+pub(super) struct Built {
+    pub document: Document,
+    /// What was approximated or left out.
+    pub warnings: Vec<String>,
+    /// Why the drawing was fitted, when it couldn't come in at the scale asked for.
+    pub refused: Option<String>,
 }
 
 pub(crate) struct Build<'d, 'a> {
@@ -423,19 +459,68 @@ impl<'d, 'a> Build<'d, 'a> {
         true
     }
 
-    /// Import `layout`; `natural` and `ratio` are points per drawing unit in the drawing's own
-    /// unit and at the scale asked for (fitting computes its own).
-    pub fn run(mut self, layout: &LayoutDef, natural: f64, ratio: f64) -> Result<(Document, Vec<String>), String> {
+    /// The art of `layout` and its bounds. The entities of a drawing that `parts` does not hold in memory
+    /// are converted a batch at a time.
+    fn layout_art(&mut self, layout: &LayoutDef, parts: &Parts<'_>) -> Result<Art, String> {
+        let mut art = Art::default();
+        match parts.not_held() {
+            None => art.items = self.conv.items(&self.d.layout_records(layout)),
+            Some(parts) => {
+                let (paper, block) = self.d.layout_art(layout);
+                if let Some(paper) = paper {
+                    parts.each_batch(|entities| self.add_art(&mut art, &reader::records_in(entities, paper)))?;
+                }
+                self.add_art(&mut art, &block);
+            }
+        }
+        art.bounds = art.items.iter().fold(art.bounds, |acc, it| craft_geom::union_opt(acc, self.item_bounds(it, 0)));
+        Ok(art)
+    }
+
+    /// Converts `records` and adds them to the items of `art`. Past [`KEPT_ITEMS`] times the limits of an
+    /// import they only add to its bounds, which place the drawing.
+    fn add_art(&mut self, art: &mut Art, records: &[EntityRecord<'_>]) {
+        for it in self.conv.items(records) {
+            let cost = art.cost.plus(item_cost(&it));
+            let limit = [
+                (cost.nodes > KEPT_ITEMS * MAX_NODES, TOO_MANY),
+                (cost.elements > KEPT_ITEMS * MAX_ELEMENTS, TOO_MANY_POINTS),
+                (cost.text_bytes > KEPT_ITEMS * MAX_TEXT_BYTES, TOO_MUCH_TEXT),
+            ];
+            if let Some((_, warning)) = limit.into_iter().find(|(past, _)| *past) {
+                self.warn(warning);
+                art.bounds = craft_geom::union_opt(art.bounds, self.item_bounds(&it, 0));
+                continue;
+            }
+            art.cost = cost;
+            art.items.push(it);
+        }
+    }
+
+    /// Import `layout`, whose entities `parts` gives; `natural` and `ratio` are points per drawing unit in
+    /// the drawing's own unit and at the scale asked for (fitting computes its own). With
+    /// `fit_on_refusal`, a drawing that can't come in at that scale is fitted instead, and the reason
+    /// is returned with it.
+    pub fn run(mut self, layout: &LayoutDef, parts: &Parts<'_>, (natural, ratio): (f64, f64), fit_on_refusal: bool) -> Result<Built, String> {
         if layout.block.is_some() {
             self.conv.points.leave_model_view();
         }
-        let items = self.conv.items(&self.d.layout_records(layout));
-        let bounds = items.iter().fold(None, |acc, it| craft_geom::union_opt(acc, self.item_bounds(it, 0)));
-        let (k, size, offset) = self.placement(bounds, natural, ratio)?;
+        let Art { items, bounds, .. } = self.layout_art(layout, parts)?;
+        let mut refused = None;
+        let (k, size, offset) = match self.placement(bounds, natural, ratio, self.o.fit) {
+            Err(why) if fit_on_refusal && !self.o.fit => {
+                refused = Some(why);
+                self.placement(bounds, natural, ratio, true)?
+            }
+            placed => placed?,
+        };
         self.map = Affine::new([k, 0.0, 0.0, -k, offset.x, offset.y]);
         self.symbol_map = Affine::new([k, 0.0, 0.0, -k, 0.0, 0.0]);
         self.lw_scale = if self.o.scale_lineweights { k / natural } else { 1.0 };
         let layers = self.layers(&items);
+        if cancel::is_cancelled() {
+            return Err(CANCELED.into());
+        }
         let Self { mut doc, conv, warnings: notes, .. } = self;
         if !layers.is_empty() {
             doc.layers = layers;
@@ -454,13 +539,14 @@ impl<'d, 'a> Build<'d, 'a> {
         if bounds.is_none() {
             warnings.push(format!("the {} layout has no art", layout.name));
         }
-        Ok((doc, warnings))
+        Ok(Built { document: doc, warnings, refused })
     }
 
-    /// Points per drawing unit, the artboard's size, and where the drawing's origin goes.
-    fn placement(&self, bounds: Option<Rect>, natural: f64, ratio: f64) -> Result<(f64, craft_geom::Size, Point), String> {
+    /// Points per drawing unit, the artboard's size, and where the drawing's origin goes; `fit`: scaled
+    /// to the artboard instead of by `ratio`.
+    fn placement(&self, bounds: Option<Rect>, natural: f64, ratio: f64, fit: bool) -> Result<(f64, craft_geom::Size, Point), String> {
         let b = bounds.unwrap_or(Rect::ZERO);
-        let k = if self.o.fit {
+        let k = if fit {
             let (w, h) = self.fit_box(b);
             let ratio = |a: f64, b: f64| (b > 1e-12).then_some(a / b);
             [ratio(w, b.width()), ratio(h, b.height())].into_iter().flatten().reduce(f64::min).unwrap_or(natural)
@@ -470,7 +556,7 @@ impl<'d, 'a> Build<'d, 'a> {
         if !(k.is_finite() && k > 0.0) {
             return Err("the scale is not a usable number".into());
         }
-        let size = if self.o.fit {
+        let size = if fit {
             let (w, h) = self.fit_box(b);
             craft_geom::Size::new(w, h)
         } else {
@@ -480,7 +566,7 @@ impl<'d, 'a> Build<'d, 'a> {
         // bottom-left corner) on the artboard's bottom-left corner.
         let offset = if self.o.center {
             Point::new(size.width / 2.0 - b.center().x * k, size.height / 2.0 + b.center().y * k)
-        } else if self.o.fit {
+        } else if fit {
             Point::new(-b.x0 * k, size.height + b.y0 * k)
         } else {
             Point::new(0.0, size.height)
@@ -945,6 +1031,9 @@ impl<'d, 'a> Build<'d, 'a> {
         // Whether merged art lies on a layer that plots, and shown art on one that does not.
         let (mut plots, mut unplotted) = (false, false);
         for it in items {
+            if cancel::is_cancelled() {
+                break;
+            }
             let Some(mut node) = self.item(it, map, &top, 0) else { continue };
             if merge {
                 let def = d.layer(&it.props.layer);
@@ -2058,7 +2147,7 @@ mod tests {
 
     #[test]
     fn mixed_patterns_fit_every_object_and_point_or_charge_nothing() {
-        let (tags, _) = super::super::tags(EMPTY).unwrap();
+        let tags = craft_dxf::parse(EMPTY).unwrap();
         let d = Drawing::read(craft_dxf::model::Document::read(&tags));
         let o = ImportOptions::default();
         let (p, inh) = (props(), Inherit::default());

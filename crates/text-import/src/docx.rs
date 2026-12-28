@@ -79,11 +79,13 @@
 use std::collections::HashMap;
 
 use craft_xml::{Canonical, Doctype, El, Limits, Names, Options};
+use vectorcraft_doc::source::{Source as FileSource, SourceError};
 use vectorcraft_doc::text::{INLINE_CHAR, Kashida, ParaList};
 use vectorcraft_doc::{CharPosition, CharStyle, Justify, ParaDirection, ParaStyle, ScriptMetrics, TextRun};
 use vectorcraft_zip::{self as zip, Archive, ReadError};
 
 pub(super) use self::lists::{Changed, Format, Legal, Level, Lists, MAX_MARKER, Marker, marker_stop, settle, symbol_font};
+use super::files::{self, Failed};
 use super::pictures::Readers;
 use super::text::{self, Story};
 use super::{DOCX_EXTS, EngineError, Format as FileFormat, Paint, Result, bad, extension};
@@ -166,22 +168,38 @@ const NAMESPACES: [(&str, &str); 13] = [
     ("w16se", "http://schemas.microsoft.com/office/word/2015/wordml/symex"),
 ];
 
-/// Is the file `name` with `bytes` a Word document: a ZIP archive named `.docx`, or one that holds
-/// `word/document.xml`?
-pub fn is_docx(name: &str, bytes: &[u8]) -> bool {
-    zip::is_zip(bytes)
-        && (DOCX_EXTS.contains(&extension(name).as_str()) || Archive::open(bytes, MAX_FILES).is_ok_and(|z| z.contains("word/document.xml")))
+/// Is `file`, named `name`, a Word document: a ZIP archive named `.docx`, or one that holds
+/// `word/document.xml`? An error when the list of its files can't be read from the disk.
+pub fn is_docx(name: &str, file: FileSource<'_>) -> std::result::Result<bool, SourceError> {
+    if !zip::is_zip(file.head()) {
+        return Ok(false);
+    }
+    if DOCX_EXTS.contains(&extension(name).as_str()) {
+        return Ok(true);
+    }
+    let failed = Failed::default();
+    let found = files::archive(file, MAX_FILES, &failed).is_ok_and(|z| z.contains("word/document.xml"));
+    failed.check()?;
+    Ok(found)
 }
 
-/// The text of a Word document's `bytes` (a ZIP package) with its character and paragraph
-/// formatting and its pictures, and warnings about what it changed.
-pub fn import(bytes: &[u8], readers: Readers, cmd: &str) -> Result<(Story, Vec<String>)> {
-    import_within(bytes, pictures::Limits::default(), readers, cmd)
+/// The text of the Word document `file` (a ZIP package) with its character and paragraph formatting
+/// and its pictures, and warnings about what it changed. For a file on disk, the list of parts
+/// and the parts needed for import are read on demand.
+pub fn import(file: FileSource<'_>, readers: Readers, cmd: &str) -> Result<(Story, Vec<String>)> {
+    import_within(file, pictures::Limits::default(), readers, cmd)
 }
 
 /// [`import`], with its pictures within `limits`.
-fn import_within(bytes: &[u8], limits: pictures::Limits, readers: Readers, cmd: &str) -> Result<(Story, Vec<String>)> {
-    let zip = Archive::open(bytes, MAX_FILES).map_err(|e| package_error(cmd, e))?;
+fn import_within(file: FileSource<'_>, limits: pictures::Limits, readers: Readers, cmd: &str) -> Result<(Story, Vec<String>)> {
+    let failed = Failed::default();
+    let read = files::archive(file, MAX_FILES, &failed).map_err(|e| package_error(cmd, e)).and_then(|zip| import_package(zip, limits, readers, cmd));
+    failed.check()?;
+    read
+}
+
+/// [`import_within`] of the package `zip`.
+fn import_package(zip: Archive<'_>, limits: pictures::Limits, readers: Readers, cmd: &str) -> Result<(Story, Vec<String>)> {
     let main = relationship(&zip, "", "officeDocument", cmd)?.unwrap_or_else(|| "word/document.xml".into());
     let Some(xml) = part(&zip, &main, cmd)? else { return Err(bad(cmd, "not a Word document: its package has no main document part")) };
     let doc = parse(&xml, &main, cmd)?;

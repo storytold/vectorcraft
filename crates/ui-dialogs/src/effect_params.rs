@@ -105,6 +105,25 @@ pub fn effect_params(cx: &EffectCx, fields: &DialogFields) -> Vec<Param> {
         // With no rows every key passes through: the values the manifest's visibility reads.
         return form::plugin_params(plugin.manifest(), &form::json_of(&[], fields));
     }
+    form::paired(own_params(cx, fields), pairs(id))
+}
+
+/// The rows of the effects that share a line ([`form::paired`]).
+fn pairs(id: &str) -> &'static [(&'static str, &'static str)] {
+    match id {
+        "convertToShape.rectangle" | "convertToShape.roundedRectangle" | "convertToShape.ellipse" => &[("extraW", "extraH"), ("width", "height")],
+        "pixelate.colorHalftone" => &[("channel1", "channel2"), ("channel3", "channel4")],
+        vectorcraft_effects::addons::path::DASHES => &[("dash1", "gap1"), ("dash2", "gap2"), ("dash3", "gap3"), ("dash4", "gap4"), ("dash5", "gap5")],
+        SCRIBBLE => &[("overlap", "overlapVariation"), ("curviness", "curvinessVariation"), ("spacing", "spacingVariation")],
+        TRANSFORM => &[("reflectX", "reflectY")],
+        DROP_SHADOW => &[("x", "y")],
+        _ => &[],
+    }
+}
+
+/// The rows of a built-in effect other than a warp, before [`pairs`] puts some on one line.
+fn own_params(cx: &EffectCx, fields: &DialogFields) -> Vec<Param> {
+    let id = cx.id.as_str();
     match id {
         _ if vectorcraft_effects::is_adjustment(id) && !vectorcraft_effects::addons::color::is_color_effect(id) => effect_adjust::params(cx, fields),
         vectorcraft_effects::addons::halftone::HALFTONE => halftone::screen_params(true, fields),

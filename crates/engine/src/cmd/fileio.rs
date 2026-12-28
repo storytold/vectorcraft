@@ -23,6 +23,7 @@
 //! - `hpgl`: HP-GL export options and plots.
 //! - `importer`: files that importer plug-ins open (`document.open {importer}`, and extensions no
 //!   built-in format reads).
+//! - `in_order`: BMP, Targa, PCX and Pixar files, read a part at a time.
 //! - `mesh3d`: 3D assets as OBJ, glTF, USDA and USDZ mesh files (`assets.export3D`).
 //!
 //! `vectorcraft-import` decodes the files that need no session: images, PSD layers, `.pcraft`,
@@ -33,6 +34,7 @@
 
 mod action_batch;
 mod batch;
+mod bundles;
 mod cmx;
 mod crop;
 pub mod dxf;
@@ -51,6 +53,7 @@ mod imagepolicy;
 pub use imagepolicy::ImagePolicies;
 pub(crate) use imagepolicy::{keep_policy_note, rgb_icc, set_shown_profile, unusable_profile_note};
 pub(crate) mod importer;
+mod in_order;
 mod legacy_ai;
 mod load;
 mod losses;
@@ -74,6 +77,7 @@ mod save;
 mod screens;
 mod svg;
 mod text;
+mod tiffread;
 pub use vectorcraft_zip as zip;
 
 use serde_json::{Value, json};
@@ -117,6 +121,7 @@ pub(crate) use load::is_placeholder;
 pub(crate) use load::is_raster_image;
 pub(crate) use load::load_library_document;
 pub(crate) use load::load_shared_with;
+pub(crate) use load::load_source;
 pub(crate) use load::open_stored;
 pub(crate) use load::page_or_editing_data;
 pub(crate) use load::samples_png;
@@ -126,7 +131,7 @@ pub use load::{
     FileBytes, KEPT_LINKS, Loaded, OLD_INK_COLORS, RasterImage, ReadFile, ReadFrom, TemplatePrefs, check_opens_placeholder,
     check_opens_without_pdf_part, detect, file_name, gives_import_options, load, load_with, open_bytes, open_bytes_with, open_read, open_template,
     raster_image, read_file_for_open, read_for_open, read_for_open_asking, read_for_template, read_input_for_open, read_input_for_template,
-    read_shared_for_open, read_shared_for_template, read_stamped_for_open, share_file, texture_image, trimmed,
+    read_open_file_for_open, read_shared_for_open, read_shared_for_template, read_stamped_for_open, share_file, texture_image, trimmed,
 };
 pub(crate) use load::{InkColors, kept_bytes, lost_images, with_ink_colors};
 pub(crate) use load::{KnownFiles, check_files_not_lossy_overwrite, check_not_lossy_overwrite, same_file};
@@ -154,7 +159,8 @@ pub use psdlayers::{LAYER_WARNINGS as PSD_LAYER_WARNINGS, MERGED_WARNING as PSD_
 pub(crate) use psdread::SpotError;
 pub(crate) use psdread::uses_cmyk_context as psd_uses_cmyk_context;
 pub(crate) use psdslices::over as psd_slices;
-pub use reader::{FileInput, OpenFile, Read, ReadSource, Reader, Reading, opens_in_parts};
+pub(crate) use reader::read_library_file;
+pub use reader::{FileInput, OpenFile, Read, ReadImage, ReadSource, Reader, Reading, file_opens_in_parts, imports_in_parts, opens_in_parts};
 pub(crate) use save::job_for;
 pub(crate) use save::save as save_document;
 pub use save::{
@@ -178,6 +184,7 @@ pub use screens::{
 pub(crate) use svg::{
     art_page_bounds as svg_art_page_bounds, lost_artboards_warning as svg_lost_artboards_warning, preserves_editing as svg_preserves_editing,
 };
+pub use vectorcraft_import::psdsource::PsdSource;
 
 /// Does a save in `format` (a format id) with options `p` write a legacy version 7 `.ai` file,
 /// which holds the artboards its own options pick? An unknown version counts as one.
@@ -230,6 +237,7 @@ pub(crate) use access::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use access::{Placed, copy_new, file_metadata, hash_file_from_metadata, hash_read_allowed};
+pub(crate) use access::{can_read, file_sha256, same_contents};
 #[cfg(all(test, windows))]
 pub(crate) use access::{document_path_on, document_path_with};
 #[cfg(test)]
@@ -268,6 +276,9 @@ mod tests;
 mod tests_artboard_fill;
 #[cfg(test)]
 mod tests_brushpage;
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+mod tests_bundles;
 #[cfg(test)]
 mod tests_cdr;
 #[cfg(test)]
