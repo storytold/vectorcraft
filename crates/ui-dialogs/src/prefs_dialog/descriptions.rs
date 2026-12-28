@@ -294,6 +294,10 @@ pub const DESCRIPTIONS: &[(&str, &str)] = &[
         "altDragKeepsCopy",
         "Once an Alt/Option-drag on the canvas shows a copy, letting go of Alt/Option before the mouse button keeps the copy; Escape still cancels the drag. When off, the drag copies only if Alt/Option is down when you release the mouse button. On or off, an Alt/Option-drag that starts on one of several selected width points stays a copy.",
     ),
+    (
+        "reflectDragDrawsAxis",
+        "With the Reflect tool, a drag draws the mirror line from the point where you press to the pointer, and an outline shows where moved art was. Hold Alt/Option as you release to keep the original and add a copy. When off, a drag turns the mirror line about the reference point.",
+    ),
     ("anchorSize", "The size of anchor points and direction handle ends on the canvas; larger anchors can also be picked from farther away."),
     ("handleStyle", "Draws the ends of direction handles as solid dots, hollow dots or larger solid dots."),
     ("highlightAnchorsOnHover", "With the Direct Selection tool, the anchor under the pointer is highlighted."),
@@ -477,6 +481,10 @@ pub const DESCRIPTIONS: &[(&str, &str)] = &[
         "The color of the canvas around the artboards; Match User Interface Brightness takes it from Brightness. Outline view always shows it white.",
     ),
     ("showArtboardShadows", "Shows the shadows around artboards in normal Preview."),
+    (
+        "panelDividers",
+        "The lines between the sections of panels. Accent Tint and Accent Glow use the accent color of the interface. With high contrast the lines keep their high contrast color, and this setting has no effect.",
+    ),
     (
         "autoCollapseIconPanels",
         "A panel opened from its icon closes when you press Esc or click outside it; off, it stays open until you click an icon.",

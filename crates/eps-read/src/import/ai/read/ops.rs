@@ -5,9 +5,11 @@ use super::document::{drawn_as, slot_of};
 use super::legacy_object::{LEGACY_TEXT, is_legacy_text, last_kept, legacy_data_end};
 use super::masks::weight_with_looks;
 use super::member_looks::{MemberLooks, Moves, PutBack};
+#[cfg(test)]
+use super::types::MAX_NODES;
 use super::types::{
-    BLENDS, FLIP, Frame, GRAPH_UNENDED, IGNORED, Kind, MAX_DEPTH, MAX_NODES, MAX_TAG_TEXT, MAX_TAGS, ObjectState, Place, PluginEnded, SetFor,
-    URL_TAG, default_black, line_width,
+    BLENDS, FLIP, Frame, GRAPH_UNENDED, IGNORED, Kind, MAX_DEPTH, MAX_TAG_TEXT, MAX_TAGS, ObjectState, Place, PluginEnded, SetFor, URL_TAG,
+    default_black, line_width,
 };
 use super::{
     Affine, Appearance, AppearanceItem, Arc, BlendMode, ColorMode, CustomArrowhead, Dash, FillLayer, FillRule, Global, Gradient, GradientDef,
@@ -215,7 +217,7 @@ impl<'a> Reader<'a> {
     /// its drawn look if a Calligraphic setting varies with the pen or an Art brush has two different
     /// pen widths and follows no width profile ([`Self::style_marker`]).
     fn pen_samples_op(&mut self) {
-        if !self.after_object || self.pen_samples.len() >= MAX_NODES {
+        if !self.after_object || self.pen_samples.len() >= self.node_room.most {
             return;
         }
         if let Some(n) = self.frames.last().and_then(|f| f.children.last()) {
@@ -600,6 +602,9 @@ impl<'a> Reader<'a> {
         let ended = id.is_some() && look_ended == id;
         if name == crate::import::ai::envelope::PLUGIN {
             self.end_envelope();
+        } else if name == super::live_paint::PLUGIN && self.end_live_paint() {
+            // Its faces and edges are read, but the group's own style can't paint them.
+            self.partly_read.extend(id.filter(|_| ended));
         } else {
             // What the plug-in draws from its group isn't read.
             self.skip_if(shows);
@@ -781,6 +786,10 @@ impl<'a> Reader<'a> {
         let code = Self::nums(vals).last().copied();
         // An object's own state block ends `6 () XW`: an `Xy` after a mesh's end was the mesh's.
         if code == Some(6.0) && self.mesh_undo.take().is_some() {
+            self.layer_state = None;
+        }
+        // So was one after an object that is left out, whatever ends its block: only the layer's ends `7 () XW`.
+        if self.after_unread_object && code != Some(7.0) {
             self.layer_state = None;
         }
         match code {
@@ -1059,7 +1068,7 @@ impl<'a> Reader<'a> {
         // An object whose effects aren't all as its style has them isn't linked to that style.
         if left_out {
             self.warn(super::types::APPEARANCE_LEFT_OUT);
-        } else if !hidden && self.style_links.len() < MAX_NODES {
+        } else if !hidden && self.style_links.len() < self.node_room.most {
             self.style_links.push((id, style.to_string()));
         }
     }
@@ -1296,7 +1305,7 @@ impl<'a> Reader<'a> {
                 let compared = compared_art(object, &ap, look, self.alpha_masked.contains(&object.id));
                 let fitted = shows_aligned_dashes(&ap);
                 let compared = compared.filter(|(_, needed)| self.envelope_checks >= *needed && (!fitted || self.dash_checks > 0));
-                let compared = compared.filter(|_| !crate::import::ai::envelope::copies_rows(&ap) || self.copy_checks.take(object, &ap));
+                let compared = compared.filter(|_| !crate::import::ai::envelope::draws_copies_of_rows(&ap) || self.copy_checks.take(object, &ap));
                 let compared = compared.filter(|_| holds_row_copies(object, &ap, (look, hidden), (ids, states)));
                 let alike = compared.is_some_and(|(bare, needed)| {
                     self.envelope_checks -= needed;
@@ -1379,7 +1388,10 @@ impl<'a> Reader<'a> {
             // Warped type is checked against its look once it is laid out. The look stands in for
             // the type only when it holds all that the object draws: not when it draws nothing or
             // draws type of its own, in its opacity masks too.
-            if slot_of(object.name.as_deref()).is_some() && crate::import::ai::envelope::warps(&appearance) && self.warped_type.len() < MAX_NODES {
+            if slot_of(object.name.as_deref()).is_some()
+                && crate::import::ai::envelope::warps(&appearance)
+                && self.warped_type.len() < self.node_room.most
+            {
                 let mut saved = with_looks_in_room(look.clone(), &self.masked_looks, &mut self.looks_room);
                 // When the object itself is on `%_` lines, every child of its look is too, so the
                 // look's own copies can't be told apart from the rest.
@@ -1422,7 +1434,7 @@ impl<'a> Reader<'a> {
                 self.member_looks.keep(&object, look);
             }
             // Linked to the style when the style list has its name ([`Reader::finish`]).
-            if self.style_links.len() < MAX_NODES {
+            if self.style_links.len() < self.node_room.most {
                 self.style_links.push((object.id, style.clone()));
             }
             let id = object.id;
@@ -3035,8 +3047,8 @@ pub(super) fn holds_row_copies(
     (look, hidden): (&Node, bool),
     (ids, states): (LookIds<'_>, LookStates<'_>),
 ) -> bool {
-    use crate::import::ai::envelope::{copies_rows, draws_row_copies};
-    !copies_rows(appearance) || draws_row_copies(appearance, &to_compare(object, appearance, look, ids, states, hidden).1)
+    use crate::import::ai::envelope::{draws_copies_of_rows, draws_row_copies};
+    !draws_copies_of_rows(appearance) || draws_row_copies(appearance, &to_compare(object, appearance, look, ids, states, hidden).1)
 }
 
 /// Does `n`, or an object in it, have an opacity mask?
@@ -3076,8 +3088,8 @@ fn makes_copies(object: &Node, appearance: &Appearance) -> bool {
 
 /// Take the checks that comparing `object` with `appearance` with its drawn look needs: one of
 /// `dash_checks` when `stroked` (it has a stroke with aligned dashes or one centered width array),
-/// and one of `copy_checks` when its Transform, or one of a fill or stroke, makes copies. Returns
-/// whether they were left; when they weren't, none is taken.
+/// and one of `copy_checks` when its Transform, or one of a fill or stroke that isn't at 0% opacity,
+/// makes copies. Returns whether they were left; when they weren't, none is taken.
 pub(super) fn take_checks(
     object: &Node,
     appearance: &Appearance,
@@ -3085,7 +3097,7 @@ pub(super) fn take_checks(
     dash_checks: &mut usize,
     copy_checks: &mut crate::import::ai::CopyChecks,
 ) -> bool {
-    let copied = makes_copies(object, appearance) || crate::import::ai::envelope::copies_rows(appearance);
+    let copied = makes_copies(object, appearance) || crate::import::ai::envelope::draws_copies_of_rows(appearance);
     if stroked && *dash_checks == 0 || copied && !copy_checks.take(object, appearance) {
         return false;
     }
@@ -6021,6 +6033,24 @@ mod tests {
     use super::*;
     use craft_geom::shapes;
     use vectorcraft_doc::ImageObject;
+
+    /// The copies of a fill take a check, but not those of one at 0% opacity, which draws none.
+    #[test]
+    fn copies_of_a_fill_at_no_opacity_take_no_check() {
+        use crate::import::ai::CopyChecks;
+
+        let object = Node::group(NodeId(1), vec![]);
+        for (opacity, takes) in [(1.0, true), (0.5, true), (0.0, false)] {
+            let mut fill = FillLayer::new(Paint::solid(default_black(ColorMode::Rgb)));
+            fill.opacity = opacity;
+            fill.effects.push(Effect { id: "distort.transform".into(), params: serde_json::json!({"copies": 2}), visible: true });
+            let appearance = Appearance { items: vec![AppearanceItem::Fill(fill)], ..Default::default() };
+            let mut left = CopyChecks::ALL;
+            assert!(take_checks(&object, &appearance, false, &mut 0, &mut left), "{opacity}");
+            assert_eq!(left != CopyChecks::ALL, takes, "{opacity}");
+            assert_eq!(take_checks(&object, &appearance, false, &mut 0, &mut CopyChecks::default()), !takes, "{opacity}: none left");
+        }
+    }
 
     #[test]
     fn shown_row_effect_lengths_stay_within_the_scaled_limits() {

@@ -1,6 +1,7 @@
 use super::*;
 use craft::ui::dialog::{DialogId, HeldOk};
 use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDialog};
+use vectorcraft_color::Color;
 use vectorcraft_engine::Session;
 
 include!("../../tests/support/dialogs/brush_options/tests.rs");
@@ -285,6 +286,22 @@ fn brush_key_color_eyedropper_updates_the_open_dialog() {
     assert_ne!(fields_of(&app).bool("keyColorPick"), Some(true), "the pick is over");
 }
 
+/// Setting `keyColorPick` to false ends the pick: the tool that was active returns and the Key Color stays.
+#[test]
+fn setting_the_key_color_pick_to_false_returns_to_the_tool() {
+    let mut app = app();
+    open(&mut app, "Confetti");
+    let back = app.session.tool_id().to_string();
+    set(&mut app, json!({"colorization": "hueShift", "keyColor": "#446688", "keyColorPick": true}));
+    frame(&mut app, vec![]);
+    assert_eq!(app.session.tool_id(), "eyedropper");
+    set(&mut app, json!({"keyColorPick": false}));
+    frame(&mut app, vec![]);
+    assert_eq!(app.session.tool_id(), back);
+    assert!(app.ui.brush_key_color_pick.is_none());
+    assert_eq!(preview_key_color(&fields_of(&app)), Color::rgb8(0x44, 0x66, 0x88));
+}
+
 #[test]
 fn the_key_color_eyedropper_samples_the_original_art_in_the_brush_preview() {
     // The preview shows at its own size in the first window and is smaller in the second.
@@ -307,6 +324,7 @@ fn sample_the_brush_preview(width: f32) {
     panel.exact_window(vec2(width, 1200.0));
     open(&mut panel.app(), "Preview color");
     set(&mut panel.app(), json!({"colorization": "hueShift", "keyColor": "#446688", "keyColorPick": true}));
+    assert_eq!(preview_key_color(&fields_of(&panel.app())), Color::rgb8(0x44, 0x66, 0x88));
     panel.frame();
     assert_eq!(panel.app().session.tool_id(), "eyedropper");
     let blank = panel.rect("Sample Key Color from Brush Preview").left_top() + vec2(1.0, 1.0);
@@ -340,6 +358,7 @@ fn sampling_the_scatter_preview_uses_source_color_and_preserves_jitter_settings(
         json!({"colorization": "hueShift", "keyColor": "#446688", "keyColorPick": true,
                "hueJitter": 90, "saturationJitter": 50, "brightnessJitter": 30}),
     );
+    assert_eq!(preview_key_color(&fields_of(&panel.app())), Color::rgb8(0x44, 0x66, 0x88));
     panel.frame();
     panel.click("Sample Key Color from Brush Preview");
     panel.frame();
@@ -355,8 +374,70 @@ fn sampling_the_scatter_preview_uses_source_color_and_preserves_jitter_settings(
     assert_eq!(brush["brightness_jitter"], 30.0);
 }
 
-fn preview_key_color(fields: &DialogFields) -> vectorcraft_color::Color {
+fn preview_key_color(fields: &DialogFields) -> Color {
     serde_json::from_value(brush_art_options::params(fields)["colorization"]["key"].clone()).expect("the preview supplied a color")
+}
+
+/// The Key Color takes each form of a color that the commands read, and OK saves that color.
+#[test]
+fn a_key_color_set_in_any_form_is_saved() {
+    let mut app = app();
+    for (given, want) in [
+        (json!("#446688"), Color::rgb8(0x44, 0x66, 0x88)),
+        (json!({"model": "rgb", "r": 0.25, "g": 0.5, "b": 0.75}), Color::rgb(0.25, 0.5, 0.75)),
+        (json!({"c": 100, "m": 50, "y": 0, "k": 25}), Color::cmyk(1.0, 0.5, 0.0, 0.25)),
+        // A color object holds inks from 0 to 1, so an ink above 1 is not a percentage.
+        (json!({"model": "cmyk", "c": 1.5, "m": 0.5, "y": 0, "k": 0}), Color::cmyk(1.5, 0.5, 0.0, 0.0)),
+    ] {
+        open(&mut app, "Confetti");
+        set(&mut app, json!({"colorization": "hueShift", "keyColor": given}));
+        confirm(&mut app).unwrap();
+        let brush = app.run("brush.get", json!({"name": "Confetti"})).unwrap();
+        assert_eq!(brush["colorization"], json!({"method": "hueShift", "key": want}), "{given}");
+        // The color as the dialog reports it can be set again.
+        open(&mut app, "Confetti");
+        let reported = json!(fields_of(&app))["keyColor"].clone();
+        set(&mut app, json!({"keyColor": reported}));
+        assert_eq!(preview_key_color(&fields_of(&app)), want, "{given}");
+        cancel(&mut app);
+    }
+}
+
+/// The Key Color refuses a value that is not a color and its eyedropper a value that is not a switch. The dialog keeps
+/// the values it had. A brush that is a nib has no Key Color.
+#[test]
+fn a_key_color_that_is_not_a_color_is_refused() {
+    let mut app = app();
+    open(&mut app, "Confetti");
+    set(&mut app, json!({"colorization": "hueShift", "keyColor": "#446688"}));
+    let (before, id, ctx) = (json!(fields_of(&app)), open_id(&app), ctx(&app));
+    for (key, bad) in [
+        ("keyColor", json!("mauvish")),
+        ("keyColor", json!("#44668880")),
+        ("keyColor", json!({"model": "rgb", "r": 0.5})),
+        ("keyColor", json!({"model": "gray", "k": 1e300})),
+        ("keyColor", json!({"model": "rgb", "c": 100, "m": 50, "y": 0, "k": 25})),
+        ("keyColor", json!(5)),
+        ("keyColor", json!(null)),
+        ("keyColorPick", json!("yes")),
+        ("keyColors", json!("#446688")),
+        ("preview", json!(true)),
+    ] {
+        let refused = app.dialogs().unwrap().with(|host| host.set_json_field(&ctx, id, key, bad.clone()));
+        assert_eq!(refused, Err(FieldRefusal::Rejects(&bad).message(key)));
+        assert_eq!(json!(fields_of(&app)), before, "{key} {bad}");
+    }
+    cancel(&mut app);
+
+    for nib in ["6 pt. Flat", "Bristle Round"] {
+        open(&mut app, nib);
+        let id = open_id(&app);
+        for (key, value) in [("keyColor", json!("#446688")), ("keyColorPick", json!(true))] {
+            let refused = app.dialogs().unwrap().with(|host| host.set_json_field(&ctx, id, key, value));
+            assert_eq!(refused, Err(FieldRefusal::Unknown.message(key)), "{nib}");
+        }
+        cancel(&mut app);
+    }
 }
 
 #[test]
@@ -378,6 +459,7 @@ fn sampling_the_brush_preview_preserves_the_document_rgb_profile() {
     panel.room(vec2(1200.0, 1200.0));
     open(&mut panel.app(), "Preview color");
     set(&mut panel.app(), json!({"colorization": "hueShift", "keyColor": "#446688", "keyColorPick": true}));
+    assert_eq!(preview_key_color(&fields_of(&panel.app())), Color::rgb8(0x44, 0x66, 0x88));
     panel.frame();
     panel.click("Sample Key Color from Brush Preview");
 
@@ -525,7 +607,7 @@ fn art_pictures_print_two_spot_inks_over_each_other() {
 fn art_pictures_use_the_documents_patterns_and_symbols() {
     use crate::tests::panel_harness::Panel;
     use craft_geom::{Affine, Rect, shapes};
-    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_color::Paint;
     use vectorcraft_doc::{Appearance, Node, NodeKind, PatternDef, Symbol};
 
     let blue = Color::rgb(0.0, 0.0, 1.0);
@@ -1189,6 +1271,45 @@ fn the_rows_and_the_preview_show_in_full_in_a_wide_and_in_a_narrow_dialog() {
         assert_eq!((open_wide.0, narrow.0), (false, true), "{brush}: whether the last control is on another line");
         assert!(narrow.1 < open_wide.1, "{brush}: {} and {}", narrow.1, open_wide.1);
         assert!(narrow.2.abs() < 1.5, "{brush}: the preview ends {} before the edge of the narrow dialog", narrow.2);
+    }
+}
+
+/// Each value of a Calligraphic brush has its name before its number, in a wide and in a narrow window.
+#[test]
+fn the_calligraphic_values_have_their_names_before_them() {
+    use craft::ui::contract::Role;
+
+    for window in [1200.0, 420.0] {
+        let panel = dialog_in_window(app(), window, |app| open(app, "6 pt. Flat"));
+        for name in ["Angle:", "Roundness:", "Size:"] {
+            // The colon is a text of its own.
+            let runs = panel.painted_runs(name.trim_end_matches(':'));
+            let [(caption, clip, false)] = runs[..] else { panic!("{name} in a window {window} wide: {runs:?}") };
+            let number = uncut(&panel, name, Role::SPIN_BUTTON);
+            assert!(clip.contains_rect(caption), "{name}: {caption:?} in {clip:?}");
+            assert!(caption.right() <= number.left(), "{name}: {caption:?} and {number:?}");
+            assert!(number.y_range().contains(caption.center().y), "{name}: {caption:?} and {number:?}");
+        }
+    }
+}
+
+/// The help line under a Variation of 0 shows in full and does not widen the dialog, in a wide and in a narrow window.
+#[test]
+fn the_help_of_a_zero_variation_keeps_the_dialogs_width() {
+    let help = tl!("At a Variation of 0, the value does not change.");
+    for window in [1200.0, 420.0] {
+        let mut panel = dialog_in_window(app(), window, |app| open(app, "6 pt. Flat"));
+        assert_eq!(panel.painted(help), []);
+        let edge = right_edge(&panel);
+        set(&mut panel.app(), json!({"angleMode": "random"}));
+        for _ in 0..6 {
+            panel.advance(0.1);
+            panel.frame();
+        }
+        let runs = panel.painted_runs(help);
+        let [(shown, clip, false)] = runs[..] else { panic!("in a window {window} wide: {runs:?}") };
+        assert!(clip.contains_rect(shown), "in a window {window} wide: {shown:?} in {clip:?}");
+        assert!((right_edge(&panel) - edge).abs() < 1.0, "in a window {window} wide: {} and {edge}", right_edge(&panel));
     }
 }
 
