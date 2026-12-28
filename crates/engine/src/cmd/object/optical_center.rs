@@ -7,7 +7,7 @@ use craft_geom::kurbo::{ParamCurve, ParamCurveDeriv};
 use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Vec2};
 use vectorcraft_brush::{Brush, BrushKind, BrushLookup};
 use vectorcraft_color::{GradientKind, Paint};
-use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, Node, NodeKind, StrokeLayer, TextObject};
+use vectorcraft_doc::{Appearance, AppearanceItem, Document, Node, NodeKind, StrokeLayer, TextObject};
 use vectorcraft_render::effects;
 
 /// The enclosed area and its center for painted vector artwork and outlined text. Unsupported
@@ -326,8 +326,7 @@ fn brush_art_can_draw(doc: &Document, node: &Node, placement: BrushPlacement, in
         return true;
     }
     // These effects can paint the bounds of otherwise blank art.
-    let painted_box = has_painting_raster(&node.appearance.effects) || node.appearance.items.iter().any(|item| row_has_painting_raster(node, item));
-    if (painted_box || effects::has_crop_marks(node)) && node.visual_bounds().is_some() {
+    if (effects_paint_alone(node) || effects::has_crop_marks(node)) && node.visual_bounds().is_some() {
         return true;
     }
     if !matches!(placement, BrushPlacement::Evaluated)
@@ -359,21 +358,12 @@ fn brush_art_can_draw(doc: &Document, node: &Node, placement: BrushPlacement, in
     }
 }
 
-fn row_has_painting_raster(node: &Node, item: &AppearanceItem) -> bool {
-    let container = matches!(node.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
-    effects::draws_effects(node, item) && (!container || effects::paints(item)) && has_painting_raster(item.effects())
-}
-
-/// Has `stack` a visible raster effect that can paint where the art it applies to draws nothing: a
-/// white Rasterize background or an SVG filter, as in [`effects::raster_effects_draw`]?
-fn has_painting_raster(stack: &[Effect]) -> bool {
-    stack.iter().filter(|e| e.visible && (e.id == effects::RASTERIZE || e.id == effects::SVG_FILTER)).any(|e| {
-        effects::raster_effects(std::slice::from_ref(e)).iter().any(|fx| match fx {
-            effects::RasterFx::Rasterize(r) => r.white,
-            effects::RasterFx::Pixel(effects::PixelFx::Svg(_)) => true,
-            _ => false,
-        })
-    })
+/// Do the effects of `node`, or of a fill or stroke of it, leave pixels where the art they apply to
+/// draws nothing: a white Rasterize background or an SVG filter that creates pixels
+/// ([`effects::paints_without_input`], [`effects::item_paints_without_input`])?
+fn effects_paint_alone(node: &Node) -> bool {
+    let row = |item: &AppearanceItem| effects::draws_effects(node, item) && effects::item_paints_without_input(item);
+    effects::paints_without_input(&node.appearance.effects) || node.appearance.items.iter().any(row)
 }
 
 /// These effects can supply their own paint even when the input has no paint rows. Only an
@@ -557,7 +547,7 @@ mod tests {
 
     use serde_json::json;
     use vectorcraft_color::{Color, Gradient, GradientPaint};
-    use vectorcraft_doc::{Appearance, CharStyle, NodeId};
+    use vectorcraft_doc::{Appearance, CharStyle, Effect, NodeId};
 
     type BrushLog = Vec<Option<Arc<Brush>>>;
 
@@ -692,6 +682,48 @@ mod tests {
             // The pattern brush visits its side, outer corner, and inner corner roots once each.
             assert_eq!(ART_VISITS.get(), 5, "{command}: visits each brush's art once, including unpainted art");
             s.execute("edit.undo", &json!({})).unwrap();
+        }
+    }
+
+    /// Brush art that paints nothing itself draws when its effects leave pixels: those of a path or a
+    /// group, and those of a stroke of no weight on it. Create Clipping Mask empties the white image
+    /// of the stroke, whose outline has no area, and an SVG filter that only moves what it is given
+    /// has nothing to move.
+    #[test]
+    fn brush_art_without_paint_draws_when_its_effects_leave_pixels() {
+        let effect = |id: &str, params: serde_json::Value| Effect { id: id.into(), params, visible: true };
+        let image = |background: &str, mask: bool| effect(effects::RASTERIZE, json!({"background": background, "clippingMask": mask}));
+        let filter = |primitive: &str| effect(effects::SVG_FILTER, json!({"xml": format!(r#"<filter id="f">{primitive}</filter>"#)}));
+        let white_under = |count: usize| -> Vec<Effect> {
+            std::iter::once(image("white", false)).chain(std::iter::repeat_n(image("transparent", false), count)).collect()
+        };
+        let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
+        let doc = Document::new(100.0, 100.0);
+        for (case, stack, on_stroke, on_object) in [
+            ("a white image", vec![image("white", false)], true, true),
+            ("a clear image", vec![image("transparent", false)], false, false),
+            ("a masked white image", vec![image("white", true)], false, true),
+            ("a flood", vec![filter("<feFlood/>")], true, true),
+            ("an offset", vec![filter(r#"<feOffset dx="4"/>"#)], false, false),
+            ("a white image under 15 clear ones", white_under(15), true, true),
+            ("a white image under 16 clear ones", white_under(16), false, false),
+        ] {
+            for grouped in [false, true] {
+                let art = |look: Appearance| {
+                    if !grouped {
+                        return Node::path(NodeId(0), path.clone(), look);
+                    }
+                    let unpainted = Appearance::basic(Paint::None, Paint::None, 0.0);
+                    let mut group = Node::group(NodeId(0), vec![Arc::new(Node::path(NodeId(0), path.clone(), unpainted))]);
+                    group.appearance = look.into();
+                    group
+                };
+                let mut row = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 0.0);
+                row.stroke_mut().unwrap().effects = stack.clone();
+                assert_eq!(brush_pieces_can_draw(&doc, &[art(row)]), on_stroke, "{case} on the stroke, grouped: {grouped}");
+                let own = Appearance { effects: stack.clone(), ..Appearance::basic(Paint::None, Paint::None, 0.0) };
+                assert_eq!(brush_pieces_can_draw(&doc, &[art(own)]), on_object, "{case} on the object, grouped: {grouped}");
+            }
         }
     }
 

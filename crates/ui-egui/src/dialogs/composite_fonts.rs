@@ -71,7 +71,14 @@ use crate::font_library::LibraryFonts;
 use crate::font_menu::{PickerHold, family_picker_with_store, family_sets};
 use crate::preset_keys::PresetKeys;
 
-mod sample;
+mod sample {
+    #[cfg(test)]
+    pub(crate) use vectorcraft_ui_dialogs::composite_fonts::sample::testing::*;
+    pub use vectorcraft_ui_dialogs::composite_fonts::sample::*;
+
+    #[cfg(test)]
+    mod zoom_tests;
+}
 
 /// The dialog kind of Composite Fonts: the host's key of the dialog.
 pub const KIND: &str = "compositeFonts";
@@ -434,10 +441,11 @@ fn installed_refusal(name: &str, defined: &[CompositeFont]) -> Option<String> {
     Some(crate::i18n::msg(&reason))
 }
 
-/// The suggested file name of a font's export: its name without the characters a path may not hold.
-fn export_name(name: &str) -> String {
+/// The suggested name of a file with extension `ext` for a font or set named `name`: the name without the
+/// characters a path may not hold.
+pub(super) fn export_name(name: &str, ext: &str) -> String {
     let safe: String = name.chars().map(|c| if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') { '_' } else { c }).collect();
-    format!("{safe}.{}", EXTS[0])
+    format!("{safe}.{ext}")
 }
 
 /// The file entries of the Composite Font row over `fonts`: Load…, Replace… and Save…, which writes the
@@ -446,7 +454,7 @@ fn files<'a>(fonts: &'a [CompositeFont], keys: &'a PresetKeys) -> PresetFiles<'a
     PresetFiles::new(PURPOSE, tl!("Composite fonts"), EXTS).replace(true).export(move |key: Option<&u64>| {
         let font = fonts.get(keys.position(*key?)?)?;
         let bytes = file_bytes(std::slice::from_ref(font)).ok()?;
-        Some(PresetExport::new(export_name(&font.name), bytes))
+        Some(PresetExport::new(export_name(&font.name, EXTS[0]), bytes))
     })
 }
 

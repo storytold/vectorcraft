@@ -1366,6 +1366,22 @@ fn a_dragged_last_arc_still_flips() {
     assert_eq!(undo_steps(&s), undo + 3);
 }
 
+/// `]` with no arc to change sets the turn of the next one. A batch that makes a document, which starts the tool
+/// afresh, and then fails keeps that turn.
+#[test]
+fn a_failed_batch_keeps_the_turn_a_key_set() {
+    let mut s = session();
+    quick_pen(&mut s);
+    key(&mut s, ToolKey::BracketRight);
+    assert_eq!(s.tool_options()["turn"], json!(195.0));
+    let steps = json!([
+        {"command": "file.new", "params": {"width": 100, "height": 100}},
+        {"command": "select.set", "params": {"ids": [999_999]}},
+    ]);
+    s.execute("command.batch", &json!({ "commands": steps })).unwrap_err();
+    assert_eq!(s.tool_options()["turn"], json!(195.0));
+}
+
 /// Dragged back past its start, the last sharp-corner arc stops at 1°.
 #[test]
 fn a_dragged_last_arc_keeps_at_least_one_degree() {
@@ -2278,6 +2294,7 @@ fn path_quick_pen_draws_on_a_turned_key_where_the_canvas_shows_it() {
 #[test]
 fn drawn_pieces_join_the_points_of_a_turned_key_far_from_the_origin() {
     let mut s = session();
+    s.execute("document.setup", &json!({"canvas": "infinite"})).unwrap();
     let (line, blend) = quarter_turned_line(&mut s, false);
     bend(&mut s, blend, 80.0, 90.0);
     let (mut short, mut added) = (0, 0);

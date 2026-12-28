@@ -1,15 +1,18 @@
 //! The outline that Clip to Art clips the dots to: the areas of the art, with the strokes of the
-//! paths that paint nothing else. Without those strokes, the dots of a stroked line would be clipped
-//! to a path that encloses no area, and the line would disappear.
+//! paths that paint nothing else and what outward contour gradients paint around them. Without those
+//! strokes, the dots of a stroked line would be clipped to a path that encloses no area, and the line
+//! would disappear.
 
 use std::sync::Arc;
 
 use craft_geom::kurbo::{ParamCurveExtrema, Vec2};
-use craft_geom::{BezPath, FillRule, ParamCurve, PathData, PathSeg, Point, Rect, Shape, SubPath};
+use craft_geom::{Affine, BezPath, FillRule, ParamCurve, PathData, PathSeg, Point, Rect, Shape, SubPath};
+use vectorcraft_doc::color::{Color, ContourGradient, Paint};
+use vectorcraft_doc::contour_corners::OutwardCorner;
 use vectorcraft_doc::live::with_placement_work;
-use vectorcraft_doc::{AppearanceItem, Document, Node, NodeId, NodeKind, StrokeLayer};
+use vectorcraft_doc::{AppearanceItem, Document, LineJoin, Node, NodeId, NodeKind, StrokeLayer};
 
-use super::strokes::{DEEPEST, MOST_EVALUATED, Piece, drawn_art, is_plain_container, not_drawn, pieces};
+use super::strokes::{DEEPEST, MOST_EVALUATED, Piece, drawn_art_within, is_plain_container, not_drawn, pieces};
 
 /// The most strokes the outline takes in.
 const MOST_STROKES: usize = 4096;
@@ -26,6 +29,8 @@ const MOST_COPIES: usize = 8;
 const MOST_CLIPS: usize = 16;
 /// The most strokes with too many path elements that the walk makes before it stops.
 const MOST_OVERSIZED: usize = 16;
+/// The most spikes of sharp corners that are united with their area. More of them overlap it.
+const MOST_SPIKES: usize = 1024;
 
 /// The art a brushed stroke paints along a path, as objects that have no brush. `None` for a stroke
 /// that draws without a brush. The objects and anchors made of a brush's own art come off the number
@@ -35,7 +40,8 @@ pub type BrushPieces<'a> = &'a dyn Fn(&PathData, &StrokeLayer, &mut usize) -> Op
 /// The outline Clip to Art clips the dots of `nodes`, art drawn in `doc`, to: their clip outline
 /// taken together, with what the strokes paint of each path that has no visible fill, and of the
 /// subpaths that enclose no area on a path that has one. A brushed stroke with such a subpath is taken
-/// in whole.
+/// in whole. An outward contour gradient on a fill, or on a stroke that is taken in, adds the area it
+/// paints around it.
 ///
 /// The strokes past [`MOST_STROKES`] are left out, and so is a stroke that would take the elements past
 /// [`MOST_ELEMENTS`]. After [`MOST_OVERSIZED`] of the latter, the rest of the strokes are too.
@@ -56,6 +62,11 @@ fn art_outline_within(doc: &Document, nodes: &[Node], brush_pieces: BrushPieces,
         strokes_left: strokes,
         elements_left: elements,
         evaluated_left: MOST_EVALUATED,
+        inline_left: MOST_EVALUATED,
+        placed: Affine::IDENTITY,
+        grown: vec![],
+        grown_left: elements,
+        grown_out: 0,
         regions: vec![],
         missed: false,
         left_out: 0,
@@ -63,14 +74,18 @@ fn art_outline_within(doc: &Document, nodes: &[Node], brush_pieces: BrushPieces,
     for n in nodes {
         walk.add(&doc.with_open_fills_hidden_in(n), DEEPEST);
     }
-    if walk.left_out == 0 && walk.regions.is_empty() {
+    // The dots stay whole without an outline.
+    if walk.left_out > 0 && !has_area(&outline.0) {
+        return None;
+    }
+    if walk.grown_out > 0 {
+        crate::note_incomplete_effect();
+    }
+    if walk.left_out == 0 && walk.regions.is_empty() && walk.grown.is_empty() {
         return (!walk.missed || has_area(&outline.0)).then_some(outline);
     }
     let outline = has_area(&outline.0).then_some(outline);
-    if walk.left_out > 0 && outline.is_none() {
-        return None;
-    }
-    match unite(outline.iter().chain(&walk.regions)) {
+    match unite(outline.iter().chain(&walk.regions).chain(&walk.grown)) {
         Some(united) => (!walk.missed || has_area(&united)).then_some((united, FillRule::NonZero)),
         None => outline,
     }
@@ -99,6 +114,93 @@ fn wound_alike(paths: &[(&PathData, FillRule)]) -> Option<PathData> {
     Some(PathData::new(subpaths))
 }
 
+/// The area `contour`, an outward gradient, paints on the fill of `path` under `rule` and around it:
+/// the box around that paint when the area cannot be worked out. `None` when the fill has no area, or
+/// is too complex for the gradient, which then paints only the fill. The distance is measured in the
+/// space that `placed` brings to that of `path`, as in type with a transform. The path is enlarged as
+/// it is to be painted, so a tiny one keeps its area.
+fn grown(path: &PathData, rule: FillRule, contour: ContourGradient, placed: Affine) -> Option<(BezPath, FillRule)> {
+    let placed = if placed.determinant().abs() > 0.0 && placed.inverse().is_finite() { placed } else { Affine::IDENTITY };
+    let path = path.clone().transformed(placed.inverse());
+    let shape = path.bounds()?;
+    let (area, there, scale) = crate::contour::enlarged_region(&path.to_bezpath(), rule, contour)?;
+    let large = ContourGradient { distance: contour.distance * scale, ..contour };
+    let around = grown_area(&area, large).map(|around| there.inverse() * around);
+    let around = around.unwrap_or_else(|| contour.bounds(shape).to_path(0.1));
+    Some((placed * around, FillRule::NonZero))
+}
+
+/// [`grown`] of `area`, a clean path. A stroke of twice the distance reaches as far as round corners
+/// do, and the spikes of sharp ones are added to it.
+fn grown_area(area: &PathData, contour: ContourGradient) -> Option<BezPath> {
+    let corners = if contour.is_sharp() { OutwardCorner::of(area) } else { vec![] };
+    let mut edge = StrokeLayer::new(Paint::solid(Color::BLACK), 2.0 * contour.distance);
+    edge.join = LineJoin::Round;
+    let edge = crate::stroke::without_lobe_fallback(|| crate::stroke::try_outline_region(area, FillRule::NonZero, &edge)).ok()?;
+    let spikes = corners.iter().map(|corner| {
+        let mut spike = BezPath::new();
+        for (i, p) in corner.spike(contour.distance).into_iter().enumerate() {
+            if i == 0 { spike.move_to(p) } else { spike.line_to(p) }
+        }
+        spike.close_path();
+        PathData::from_bezpath(&spike)
+    });
+    let parts: Vec<PathData> = [area.clone(), edge].into_iter().chain(spikes).collect();
+    let refs: Vec<(&PathData, FillRule)> = parts.iter().map(|part| (part, FillRule::NonZero)).collect();
+    let united = if corners.len() > MOST_SPIKES { None } else { craft_pathops::try_unite_all(&refs).ok() };
+    united.or_else(|| wound_alike(&refs)).map(|area| area.to_bezpath())
+}
+
+/// The contour gradient of `paint`, when it paints around what it is on.
+fn outward(paint: &Paint) -> Option<ContourGradient> {
+    let clear = matches!(paint, Paint::Gradient(g) if g.has_only_transparent_stops());
+    paint.contour().filter(|contour| contour.outset() > 0.0 && !clear)
+}
+
+/// Type `n` split into character paint and object paint, retaining strokes that can grow the outline.
+fn outward_type(n: &Node) -> [Option<Node>; 2] {
+    let NodeKind::Text(t) = &n.kind else { return [None, None] };
+    let visible_fill = |item: &AppearanceItem| item.is_fill() && crate::paints(item) && item.opacity() > 0.0;
+    let object_fill = n.appearance.items.iter().any(visible_fill);
+    let character_fill = t.runs.iter().any(|r| !r.style.fill.is_none());
+    let bare_object = !character_fill && !object_fill;
+    let bare_character = |style: &vectorcraft_doc::CharStyle| !object_fill && style.fill.is_none() && style.has_stroke();
+    let on_items = |items: &[AppearanceItem], allow_strokes| {
+        items.iter().any(|item| (item.is_fill() || allow_strokes && crate::paints(item) && item.opacity() > 0.0) && outward(item.paint()).is_some())
+    };
+    let characters =
+        t.runs.iter().any(|r| outward(&r.style.fill).is_some() || bare_character(&r.style) && outward(&r.style.stroke).is_some()).then(|| {
+            let mut n = n.clone();
+            n.appearance.items.clear();
+            if let NodeKind::Text(t) = &mut n.kind {
+                t.type_path_paint = None;
+                for run in &mut t.runs {
+                    if !bare_character(&run.style) && outward(&run.style.stroke).is_some() {
+                        run.style.stroke = Paint::None;
+                    }
+                }
+            }
+            n
+        });
+    let whole = (on_items(&n.appearance.items, bare_object) || t.type_path_appearance().is_some_and(|a| on_items(&a.items, true))).then(|| {
+        let mut n = n.clone();
+        if !bare_object {
+            for item in &mut n.appearance.items {
+                if !item.is_fill() && outward(item.paint()).is_some() {
+                    *item.paint_mut() = Paint::None;
+                }
+            }
+        }
+        if let NodeKind::Text(t) = &mut n.kind {
+            for run in &mut t.runs {
+                (run.style.fill, run.style.stroke) = (Paint::None, Paint::None);
+            }
+        }
+        n
+    });
+    [characters, whole]
+}
+
 fn group(nodes: &[Node]) -> Node {
     Node::group(NodeId(u64::MAX), nodes.iter().cloned().map(Arc::new).collect())
 }
@@ -110,19 +212,27 @@ struct Strokes<'a> {
     strokes_left: usize,
     elements_left: usize,
     evaluated_left: usize,
+    /// The evaluation budget for contour paint in inline graphics.
+    inline_left: usize,
+    /// The transform of live type whose character gradients are measured in text space.
+    placed: Affine,
+    /// What outward gradients paint, with the fills and strokes they are on, how many more path
+    /// elements that may have, and how many were left out for having more.
+    grown: Vec<(BezPath, FillRule)>,
+    grown_left: usize,
+    grown_out: usize,
     /// What the strokes paint, each under its own fill rule.
     regions: Vec<(BezPath, FillRule)>,
     /// Whether the art draws something that is neither in its clip outline nor in `regions`.
     missed: bool,
-    /// How many strokes were left out for having too many elements in what they paint. The walk stops
-    /// at [`MOST_OVERSIZED`], which it also has when there are too many strokes.
+    /// How many strokes were left out. At [`MOST_OVERSIZED`] only contour growth is collected.
     left_out: usize,
 }
 
 impl Strokes<'_> {
     fn add(&mut self, n: &Node, deeper: usize) {
         // A clip group shows its art in the area of its clipping path, which is in the clip outline.
-        if self.left_out >= MOST_OVERSIZED || not_drawn(n, false) || n.opacity <= 0.0 || n.clips() {
+        if (self.left_out >= MOST_OVERSIZED && self.grown_out >= MOST_OVERSIZED) || not_drawn(n, false) || n.opacity <= 0.0 || n.clips() {
             return;
         }
         if crate::has_revolve(n) || crate::has_solid(n) || crate::has_plugin_effect(n) {
@@ -138,9 +248,34 @@ impl Strokes<'_> {
                     self.add(c, deeper);
                 }
             }
-            // The clip outline holds their glyphs and frames.
-            NodeKind::Text(_) | NodeKind::Image(_) | NodeKind::PlacedDocument(_) => {}
+            // The clip outline holds their glyphs and frames, and not the paint around the glyphs.
+            NodeKind::Text(t) => {
+                let characters = if crate::reshape::reshapes_for_drawing(n) { Affine::IDENTITY } else { t.xf };
+                if deeper > 0
+                    && self.grown_out < MOST_OVERSIZED
+                    && self.inline_left > 0
+                    && t.runs.iter().any(|r| r.inline.is_some())
+                    && let Some(art) = crate::measuring_effects(|| Self::evaluated_type(self.doc, n, &mut self.inline_left))
+                {
+                    crate::reshape::each_inline(&art, &mut |graphic| self.grow_inline(graphic, deeper - 1));
+                }
+                for (part, placed) in outward_type(n).into_iter().zip([characters, Affine::IDENTITY]) {
+                    let Some(part) = part else { continue };
+                    let Some((mut art, deeper)) =
+                        deeper.checked_sub(1).and_then(|deeper| Some((Self::evaluated_type(self.doc, &part, &mut self.evaluated_left)?, deeper)))
+                    else {
+                        self.missed = true;
+                        continue;
+                    };
+                    crate::reshape::without_inlines(&mut art);
+                    let around = std::mem::replace(&mut self.placed, placed);
+                    self.add(&art, deeper);
+                    self.placed = around;
+                }
+            }
+            NodeKind::Image(_) | NodeKind::PlacedDocument(_) => {}
             NodeKind::SymbolInstance { .. } => self.missed = true,
+            _ if self.left_out >= MOST_OVERSIZED && !may_grow(n) => {}
             _ => match deeper.checked_sub(1).and_then(|deeper| Some((self.evaluated(n)?, deeper))) {
                 Some((art, deeper)) => self.add(&art, deeper),
                 None => self.missed = true,
@@ -149,30 +284,80 @@ impl Strokes<'_> {
     }
 
     /// `n` as the art it draws, taken from the budget of evaluated nodes.
+    /// Without evaluated art, the outline takes in no strokes of `n`.
     fn evaluated(&mut self, n: &Node) -> Option<Node> {
-        let doc = self.doc;
-        let made = with_placement_work(&mut self.evaluated_left, || {
-            let art = drawn_art(doc, n);
-            let nodes = art.as_ref().map_or(0, Node::count_with_masks);
-            (art, nodes)
-        });
-        made.and_then(|(art, _)| art)
+        drawn_art_within(self.doc, n, &mut self.evaluated_left).flatten()
     }
 
-    /// The strokes of `n`, a path or compound path.
+    /// Type laid out with its inline graphics and reshaped by its object effects.
+    fn evaluated_type(doc: &Document, n: &Node, left: &mut usize) -> Option<Node> {
+        with_placement_work(left, || {
+            let art = crate::reshape::painted_type_art(doc, n);
+            let nodes = art.as_ref().map_or(0, Node::count_with_masks);
+            (art, nodes)
+        })?
+        .0
+    }
+
+    /// Add the contour paint of placed inline artwork in document units.
+    fn grow_inline(&mut self, n: &Node, deeper: usize) {
+        if self.grown_out >= MOST_OVERSIZED || not_drawn(n, false) || n.opacity <= 0.0 || n.clips() {
+            return;
+        }
+        if !matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) || crate::has_transform_art(n) || crate::has_transform_copies(n) {
+            if is_plain_container(n)
+                && let Some(children) = n.children()
+            {
+                for child in children.iter().skip(usize::from(n.extras().shaper.is_some())) {
+                    self.grow_inline(child, deeper);
+                }
+            } else if let Some(deeper) = deeper.checked_sub(1)
+                && let Some(art) = crate::measuring_effects(|| drawn_art_within(self.doc, n, &mut self.inline_left)).flatten()
+            {
+                self.grow_inline(&art, deeper);
+            }
+            return;
+        }
+        if n.appearance.items.iter().any(|item| outward(item.paint()).is_some()) {
+            for piece in pieces(n).into_iter().filter(|piece| outward(piece.item.paint()).is_some()) {
+                match &piece.item {
+                    AppearanceItem::Fill(fill) => self.grow_at(&fill.paint, &piece.path, piece.rule, Affine::IDENTITY),
+                    AppearanceItem::Stroke(stroke) if stroke.brush.is_none() => {
+                        if let Ok(region) =
+                            crate::stroke::without_lobe_fallback(|| crate::stroke::try_outline_region(&piece.path, piece.rule, stroke))
+                        {
+                            self.grow_at(&stroke.paint, &region, FillRule::NonZero, Affine::IDENTITY);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// The strokes of `n`, a path or compound path, and what its fills paint around it.
     fn leaf(&mut self, n: &Node, deeper: usize) {
+        if self.grown_out < MOST_OVERSIZED && n.appearance.items.iter().any(|item| item.is_fill() && outward(item.paint()).is_some()) {
+            for piece in pieces(n).into_iter().filter(|p| p.item.is_fill()) {
+                self.grow(piece.item.paint(), &piece.path, piece.rule);
+            }
+        }
+        let grows_stroke = |item: &AppearanceItem| !item.is_fill() && outward(item.paint()).is_some();
+        if self.left_out >= MOST_OVERSIZED && (self.grown_out >= MOST_OVERSIZED || !n.appearance.items.iter().any(grows_stroke)) {
+            return;
+        }
         for (piece, bare) in bare_strokes(n) {
             let AppearanceItem::Stroke(stroke) = &piece.item else { continue };
-            // The strokes of one path count like those of several.
-            if self.left_out >= MOST_OVERSIZED {
-                return;
-            }
-            let Some(left) = self.strokes_left.checked_sub(1) else {
+            let keep = self.left_out < MOST_OVERSIZED && self.strokes_left > 0;
+            if keep {
+                self.strokes_left -= 1;
+            } else {
                 self.left_out = MOST_OVERSIZED;
-                return;
-            };
-            self.strokes_left = left;
-            self.stroke(piece.path, &bare, piece.rule, stroke, deeper);
+                if self.grown_out >= MOST_OVERSIZED || !grows_stroke(&piece.item) {
+                    continue;
+                }
+            }
+            self.stroke(piece.path, &bare, piece.rule, stroke, deeper, keep);
         }
     }
 
@@ -187,32 +372,64 @@ impl Strokes<'_> {
         }
     }
 
+    /// Adds what `paint` on the fill of `path` paints around it. What has no room in `grown` is left
+    /// out, and takes no room from the strokes.
+    fn grow(&mut self, paint: &Paint, path: &PathData, rule: FillRule) {
+        self.grow_at(paint, path, rule, self.placed);
+    }
+
+    fn grow_at(&mut self, paint: &Paint, path: &PathData, rule: FillRule, placed: Affine) {
+        if self.grown_out >= MOST_OVERSIZED {
+            return;
+        }
+        let Some(around) = outward(paint).and_then(|contour| grown(path, rule, contour, placed)) else { return };
+        match self.grown_left.checked_sub(around.0.elements().len()) {
+            Some(left) => {
+                self.grown_left = left;
+                self.grown.push(around);
+            }
+            None => self.grown_out += 1,
+        }
+    }
+
     /// What `stroke` paints along the `bare` subpaths of `path`. A brush draws along the whole path:
     /// where it puts its art can depend on every subpath.
-    fn stroke(&mut self, mut path: PathData, bare: &[bool], rule: FillRule, stroke: &StrokeLayer, deeper: usize) {
+    fn stroke(&mut self, mut path: PathData, bare: &[bool], rule: FillRule, stroke: &StrokeLayer, deeper: usize, keep: bool) {
         // Making one more than is left tells a brush with too much art from one that fills the room.
-        let mut left = self.elements_left.saturating_add(1);
+        let mut left = if keep { self.elements_left } else { self.grown_left }.saturating_add(1);
         let Some(art) = (self.brush_pieces)(&path, stroke, &mut left) else {
             keep_bare(&mut path, bare);
             // The outline only clips the dots: an inner lobe it keeps is not a warning about the art.
             match crate::stroke::without_lobe_fallback(|| crate::stroke::try_outline_region(&path, rule, stroke)) {
                 Ok(region) if region.is_empty() => {}
-                Ok(region) => self.push((region.to_bezpath(), FillRule::NonZero)),
+                Ok(region) => {
+                    if keep {
+                        self.push((region.to_bezpath(), FillRule::NonZero));
+                    }
+                    self.grow(&stroke.paint, &region, FillRule::NonZero);
+                }
                 Err(_) => self.missed = true,
             }
             return;
         };
         if left == 0 {
-            self.left_out += 1;
+            if keep {
+                self.left_out += 1;
+            }
+            if outward(&stroke.paint).is_some() {
+                self.grown_out += 1;
+            }
             return;
         }
         if art.is_empty() {
             return;
         }
-        match crate::clip_outline(&group(&art)) {
-            Some(outline) if has_area(&outline.0) => self.push(outline),
-            Some(_) => {}
-            None => self.missed = true,
+        if keep {
+            match crate::clip_outline(&group(&art)) {
+                Some(outline) if has_area(&outline.0) => self.push(outline),
+                Some(_) => {}
+                None => self.missed = true,
+            }
         }
         // The brush's art can hold strokes too.
         let Some(deeper) = deeper.checked_sub(1) else {
@@ -223,6 +440,17 @@ impl Strokes<'_> {
             self.add(n, deeper);
         }
     }
+}
+
+/// Whether the source art has contour paint or inline artwork that can supply it.
+fn may_grow(n: &Node) -> bool {
+    let rows = |a: &vectorcraft_doc::Appearance| a.items.iter().any(|item| outward(item.paint()).is_some());
+    n.try_walk(&mut |n| {
+        let characters = matches!(&n.kind, NodeKind::Text(t) if t.type_path_appearance().is_some_and(rows)
+            || t.runs.iter().any(|r| r.inline.is_some() || outward(&r.style.fill).is_some() || outward(&r.style.stroke).is_some()));
+        if characters || rows(&n.appearance) { std::ops::ControlFlow::Break(()) } else { std::ops::ControlFlow::Continue(()) }
+    })
+    .is_break()
 }
 
 /// The strokes of `n`, a path or compound path, that the outline takes in, bottom to top. Each comes
@@ -370,10 +598,12 @@ pub(super) fn clip_dots(dots: &[PathData], clip: impl Fn(&PathData) -> Option<Pa
 #[cfg(test)]
 mod tests {
     use craft_geom::hit::fill_contains;
-    use craft_geom::{Affine, Line, shapes};
+    use craft_geom::{Line, shapes};
     use serde_json::json;
-    use vectorcraft_doc::color::{Color, Paint};
-    use vectorcraft_doc::{Appearance, BlendSpacing, BlendSpec, Dash, FillLayer};
+    use vectorcraft_doc::color::{ContourCorners, ContourDirection, Gradient, GradientKind, GradientPaint};
+    use vectorcraft_doc::{
+        Appearance, BlendSpacing, BlendSpec, CharStyle, Dash, FillLayer, InlineArt, PerspectiveAttachment, Symbol, TextObject, TextRun,
+    };
 
     use super::*;
 
@@ -426,6 +656,240 @@ mod tests {
         let o = outline(&[slanted]).unwrap();
         assert!(holds(&o, 50.0, 28.0) && holds(&o, 50.0, 42.0), "{:?}", o.0.bounding_box());
         assert!(!holds(&o, 50.0, 10.0) && !holds(&o, 50.0, 60.0), "{:?}", o.0.bounding_box());
+    }
+
+    fn contour(distance: f64, direction: ContourDirection, corners: ContourCorners) -> Paint {
+        let contour = Some(ContourGradient { distance, direction, corners });
+        let gradient = Gradient { kind: GradientKind::Contour, ..Gradient::default() };
+        Paint::Gradient(Box::new(GradientPaint { contour, ..GradientPaint::new(gradient) }))
+    }
+
+    #[test]
+    fn halftone_inline_contours_keep_their_document_distance() {
+        let mut doc = Document::new(400.0, 400.0);
+        let paint = contour(12.0, ContourDirection::Outward, ContourCorners::Round);
+        let square = path(2, shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), vec![AppearanceItem::Fill(FillLayer::new(paint.clone()))]);
+        doc.symbols.push(Symbol { name: "Square".into(), art: Arc::new(square), dynamic: false });
+        for fill in [paint, Paint::solid(Color::BLACK)] {
+            let style = CharStyle { fill, size: 40.0, ..Default::default() };
+            let mut t = TextObject::point(Point::new(100.0, 150.0), "H", style.clone());
+            t.xf *= Affine::scale(0.5);
+            let mut inline = InlineArt::new("Square");
+            inline.baseline_shift = 100.0;
+            t.runs.push(TextRun::inline(inline, style.clone()));
+            t.runs.push(TextRun::new("H", style));
+            let n = Node::new(NodeId(1), NodeKind::Text(Box::new(t)));
+            let art = crate::reshape::painted_type_art(&doc, &n).unwrap();
+            let mut graphic = None;
+            crate::reshape::each_inline(&art, &mut |n| graphic = n.geometric_bounds());
+            let b = graphic.unwrap();
+            let o = art_outline(&doc, &[n], UNBRUSHED).unwrap();
+            let x = b.center().x;
+            assert!(holds(&o, x, b.y0 - 10.0), "{b:?}");
+            assert!(!holds(&o, x, b.y0 - 14.0), "{b:?}");
+        }
+    }
+
+    #[test]
+    fn halftone_projected_type_contours_keep_their_document_distance() {
+        let fill = contour(20.0, ContourDirection::Outward, ContourCorners::Round);
+        let style = CharStyle { fill, size: 40.0, ..Default::default() };
+        let mut t = TextObject::point(Point::new(40.0, 60.0), "H", style);
+        t.xf *= Affine::scale(0.25);
+        let mut n = Node::new(NodeId(1), NodeKind::Text(Box::new(t)));
+        let mut plane = PerspectiveAttachment::new("left", 0.0);
+        plane.projection = Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.002, 0.0, 1.0]);
+        n.extras_mut().perspective = Some(Box::new(plane));
+        let b = crate::clip_outline(&n).unwrap().0.bounding_box();
+        let o = outline(&[n]).unwrap().0.bounding_box();
+        assert!(o.x1 > b.x1 + 18.0 && o.x1 < b.x1 + 21.0, "{o:?} around {b:?}");
+    }
+
+    #[test]
+    fn halftone_reshaped_type_contours_keep_their_document_distance() {
+        let fill = contour(20.0, ContourDirection::Outward, ContourCorners::Round);
+        let style = CharStyle { fill, size: 40.0, ..Default::default() };
+        let mut t = TextObject::point(Point::new(40.0, 60.0), "H", style);
+        t.xf *= Affine::scale(0.25);
+        let mut n = Node::new(NodeId(1), NodeKind::Text(Box::new(t)));
+        n.appearance.effects.push(crate::new_effect("distort.transform", &json!({"moveV": 70})).unwrap());
+        let b = crate::clip_outline(&n).unwrap().0.bounding_box();
+        let o = outline(&[n]).unwrap().0.bounding_box();
+        assert!(o.x1 > b.x1 + 18.0 && o.x1 < b.x1 + 21.0, "{o:?} around {b:?}");
+    }
+
+    #[test]
+    fn halftone_grows_only_bare_type_contour_strokes() {
+        let paint = contour(12.0, ContourDirection::Outward, ContourCorners::Round);
+        for character_stroke in [true, false] {
+            for (character_fill, object_fill) in [(false, false), (true, false), (false, true)] {
+                let mut style = CharStyle { fill: Paint::None, size: 40.0, ..Default::default() };
+                if character_fill {
+                    style.fill = Paint::solid(Color::BLACK);
+                }
+                if character_stroke {
+                    style.stroke = paint.clone();
+                    style.stroke_width = 4.0;
+                }
+                let t = TextObject::point(Point::new(40.0, 60.0), "H", style);
+                let mut n = Node::new(NodeId(1), NodeKind::Text(Box::new(t)));
+                if object_fill {
+                    n.appearance.items.push(fill());
+                }
+                if !character_stroke {
+                    n.appearance.items.push(AppearanceItem::Stroke(StrokeLayer::new(paint.clone(), 4.0)));
+                }
+                let b = crate::clip_outline(&n).unwrap().0.bounding_box();
+                let o = outline(&[n]).unwrap().0.bounding_box();
+                let bare = !character_fill && !object_fill;
+                assert_eq!(o.x1 > b.x1 + 10.0, bare, "{character_stroke}, {character_fill}, {object_fill}: {o:?} around {b:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn halftone_reports_when_contour_growth_exceeds_the_outline_budget() {
+        let square = |id, x| {
+            let paint = contour(10.0, ContourDirection::Outward, ContourCorners::Round);
+            path(id, shapes::rectangle(Rect::new(x, 0.0, x + 40.0, 40.0)), vec![AppearanceItem::Fill(FillLayer::new(paint))])
+        };
+        let nodes = [square(1, 0.0), square(2, 100.0)];
+        let doc = Document::new(200.0, 200.0);
+        let path = shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0));
+        let paint = nodes[0].appearance.items[0].paint();
+        let one = grown(&path, FillRule::NonZero, outward(paint).unwrap(), Affine::IDENTITY).unwrap().0.elements().len();
+        let (partial, incomplete) = crate::noting_incomplete_effects(|| art_outline_within(&doc, &nodes, UNBRUSHED, (MOST_STROKES, one)));
+        let partial = partial.unwrap();
+        assert!(holds(&partial, 45.0, 20.0) && !holds(&partial, 145.0, 20.0));
+        assert!(incomplete);
+    }
+
+    #[test]
+    fn halftone_contours_have_a_budget_separate_from_bare_strokes() {
+        let paint = contour(10.0, ContourDirection::Outward, ContourCorners::Round);
+        let square = path(2, shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0)), vec![AppearanceItem::Fill(FillLayer::new(paint.clone()))]);
+        let contour_line = line(3, 80.0, vec![AppearanceItem::Stroke(StrokeLayer::new(paint, 4.0))]);
+        let nodes = [line(1, 60.0, vec![stroke(4.0)]), square, contour_line];
+        let doc = Document::new(200.0, 200.0);
+        for (elements, fits) in [(MOST_ELEMENTS, true), (0, false)] {
+            let (o, incomplete) = crate::noting_incomplete_effects(|| art_outline_within(&doc, &nodes, UNBRUSHED, (0, elements)));
+            let o = o.unwrap();
+            assert!(!holds(&o, 50.0, 60.0));
+            assert_eq!(holds(&o, 45.0, 20.0), fits);
+            assert_eq!(holds(&o, 50.0, 89.0), fits);
+            assert_eq!(incomplete, !fits);
+        }
+        // Lines alone go without an outline when a stroke is left out: the gradient around one of them
+        // must not clip the others away.
+        let lines = [nodes[0].clone(), nodes[2].clone()];
+        assert!(art_outline_within(&doc, &lines, UNBRUSHED, (0, MOST_ELEMENTS)).is_none());
+
+        let small = shapes::line(Point::new(0.0, 60.0), Point::new(100.0, 60.0));
+        let region = crate::stroke::try_outline_region(&small, FillRule::NonZero, &StrokeLayer::new(Paint::solid(Color::BLACK), 4.0)).unwrap();
+        let elements = region.to_bezpath().elements().len();
+        let mut many = vec![nodes[1].clone(); MOST_OVERSIZED];
+        many.push(nodes[0].clone());
+        let (o, incomplete) = crate::noting_incomplete_effects(|| art_outline_within(&doc, &many, UNBRUSHED, (1, elements)));
+        assert!(incomplete);
+        assert!(holds(&o.unwrap(), 50.0, 60.0));
+    }
+
+    /// An outward gradient paints around the square, so its dots are kept there: as far as the
+    /// distance, with the corners the gradient has. An inward one adds nothing.
+    #[test]
+    fn an_outward_gradient_grows_the_outline_by_its_distance() {
+        let square = |paint| path(1, shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0)), vec![AppearanceItem::Fill(FillLayer::new(paint))]);
+        for (corners, at_corner) in [(ContourCorners::Round, false), (ContourCorners::Sharp, true)] {
+            let o = outline(&[square(contour(10.0, ContourDirection::Outward, corners))]).unwrap();
+            assert!(holds(&o, 20.0, 20.0) && holds(&o, 49.0, 20.0) && holds(&o, 20.0, -9.0), "{corners:?}: {:?}", o.0);
+            assert!(!holds(&o, 51.0, 20.0) && !holds(&o, 20.0, -11.0), "{corners:?}: {:?}", o.0);
+            assert_eq!(holds(&o, 49.0, 49.0), at_corner, "{corners:?}: {:?}", o.0);
+        }
+        let o = outline(&[square(contour(10.0, ContourDirection::Inward, ContourCorners::Round))]).unwrap();
+        assert!(holds(&o, 39.0, 20.0) && !holds(&o, 41.0, 20.0), "{:?}", o.0);
+    }
+
+    /// A square too small to resolve at its own size is painted around all the same.
+    #[test]
+    fn an_outward_gradient_grows_a_tiny_square() {
+        let tiny = shapes::rectangle(Rect::new(50.0, 50.0, 50.008, 50.008));
+        let paint = contour(10.0, ContourDirection::Outward, ContourCorners::Round);
+        let o = outline(&[path(1, tiny, vec![AppearanceItem::Fill(FillLayer::new(paint))])]).unwrap();
+        assert!(holds(&o, 59.0, 50.0) && holds(&o, 50.0, 41.0) && !holds(&o, 61.0, 50.0), "{:?}", o.0);
+    }
+
+    /// The tips of sharp corners are kept however many there are.
+    #[test]
+    fn an_outward_gradient_keeps_the_tips_of_many_sharp_corners() {
+        // Each triangle's sides meet at about 11 degrees at its top, past the miter limit.
+        let triangle = |i: usize| {
+            let x = 100.0 * i as f64;
+            let mut t = BezPath::new();
+            t.move_to((x, 0.0));
+            t.line_to((x + 2.0, 20.0));
+            t.line_to((x - 2.0, 20.0));
+            t.close_path();
+            PathData::from_bezpath(&t).subpaths
+        };
+        let paint = contour(5.0, ContourDirection::Outward, ContourCorners::Sharp);
+        for count in [1, MOST_SPIKES / 3 + 1] {
+            let many = PathData::new((0..count).flat_map(triangle).collect());
+            let o = outline(&[path(1, many, vec![AppearanceItem::Fill(FillLayer::new(paint.clone()))])]).unwrap();
+            assert!(holds(&o, 0.0, -19.0) && !holds(&o, 0.0, -21.0), "{count}");
+        }
+    }
+
+    /// A path with too many points for the gradient is painted inside only.
+    #[test]
+    fn an_outward_gradient_does_not_grow_a_path_it_cannot_paint_around() {
+        let steps = 5000;
+        let around = (0..steps).map(|i| 40.0 * Vec2::from_angle(std::f64::consts::TAU * f64::from(i) / f64::from(steps)));
+        let mut circle = BezPath::new();
+        for (i, v) in around.enumerate() {
+            let p = Point::new(50.0, 50.0) + v;
+            if i == 0 { circle.move_to(p) } else { circle.line_to(p) }
+        }
+        circle.close_path();
+        let paint = contour(10.0, ContourDirection::Outward, ContourCorners::Round);
+        let o = outline(&[path(1, PathData::from_bezpath(&circle), vec![AppearanceItem::Fill(FillLayer::new(paint))])]).unwrap();
+        assert!(holds(&o, 89.0, 50.0) && !holds(&o, 92.0, 50.0), "{:?}", o.0.bounding_box());
+    }
+
+    /// A gradient with only transparent stops paints nothing around the square.
+    #[test]
+    fn a_transparent_outward_gradient_does_not_grow_the_outline() {
+        let mut paint = contour(10.0, ContourDirection::Outward, ContourCorners::Round);
+        if let Paint::Gradient(g) = &mut paint {
+            g.gradient.stops.iter_mut().for_each(|stop| stop.opacity = 0.0);
+        }
+        let square = shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0));
+        let solid = AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::BLACK)));
+        let o = outline(&[path(1, square, vec![solid, AppearanceItem::Fill(FillLayer::new(paint))])]).unwrap();
+        assert!(holds(&o, 39.0, 20.0) && !holds(&o, 41.0, 20.0), "{:?}", o.0);
+    }
+
+    /// The gradient of a stroke that the outline takes in grows it too.
+    #[test]
+    fn an_outward_gradient_on_a_bare_stroke_grows_the_outline() {
+        let paint = contour(10.0, ContourDirection::Outward, ContourCorners::Round);
+        let o = outline(&[line(1, 50.0, vec![AppearanceItem::Stroke(StrokeLayer::new(paint, 20.0))])]).unwrap();
+        assert!(holds(&o, 50.0, 31.0) && holds(&o, 50.0, 69.0), "{:?}", o.0.bounding_box());
+        assert!(!holds(&o, 50.0, 29.0) && !holds(&o, 50.0, 71.0), "{:?}", o.0.bounding_box());
+    }
+
+    /// The area in the hole of a frame that is farther from it than the gradient reaches stays out.
+    #[test]
+    fn an_outward_gradient_grows_into_a_hole() {
+        let mut frame = shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0));
+        frame.subpaths.extend(shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0)).subpaths);
+        let paint = contour(10.0, ContourDirection::Outward, ContourCorners::Round);
+        let mut n = path(1, frame, vec![AppearanceItem::Fill(FillLayer::new(paint))]);
+        if let NodeKind::Path { rule, .. } = &mut n.kind {
+            *rule = FillRule::EvenOdd;
+        }
+        let o = outline(&[n]).unwrap();
+        assert!(holds(&o, 29.0, 50.0) && holds(&o, 109.0, 50.0), "{:?}", o.0);
+        assert!(!holds(&o, 31.0, 50.0) && !holds(&o, 50.0, 50.0), "{:?}", o.0);
     }
 
     /// A line that no stroke paints draws nothing, so its outline stays without area.

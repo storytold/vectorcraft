@@ -4,6 +4,11 @@ on:
     paths:
       - "Cargo.toml"
       - "Cargo.lock"
+      - "crates/engine-base/Cargo.toml"
+      - "crates/engine-base/src/file_access.rs"
+      - "crates/engine-base/src/lib.rs"
+      - "crates/engine-base/src/locked_file.rs"
+      - "crates/engine-base/src/paths.rs"
       - "crates/engine/Cargo.toml"
       - "crates/engine/src/file_access.rs"
       - "crates/engine/src/script/**"
@@ -39,6 +44,7 @@ on:
       - "crates/engine-tests-session/src/tests/store.rs"
       - "crates/plugins/Cargo.toml"
       - "crates/plugins/src/registry.rs"
+      - "crates/script/**"
       - ".github/workflows/windows-paths.yml"
 permissions:
   contents: read
@@ -47,8 +53,8 @@ concurrency:
   group: windows-paths-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
-  # The library tests of vectorcraft-engine, the vectorcraft-engine-tests crates and
-  # vectorcraft-plugins on Windows, through the suite's shared gate, for pull requests that change
+  # The library tests of vectorcraft-engine, vectorcraft-engine-base, vectorcraft-script, the
+  # vectorcraft-engine-tests crates and vectorcraft-plugins on Windows, through the suite's shared gate, for pull requests that change
   # how the engine reads, compares or grants file paths (script file access, links, the Links
   # folder, folder search) or how the plug-in registry and the plug-in store check the files they
   # open. ci.yml's Linux jobs do not exercise how Windows handles paths: the `\\?\` paths it
@@ -74,6 +80,7 @@ jobs:
       command: |
         status=0
         cargo test --locked -p vectorcraft-plugins --lib --no-fail-fast || status=$?
+        cargo test --locked -p vectorcraft-engine-base -p vectorcraft-script --lib --no-fail-fast || status=$?
         cargo test --locked -p vectorcraft-engine --lib --no-fail-fast || status=$?
         cargo test --locked -p vectorcraft-engine-tests-draw -p vectorcraft-engine-tests-paint \
           -p vectorcraft-engine-tests-files -p vectorcraft-engine-tests-session --lib --no-fail-fast || status=$?

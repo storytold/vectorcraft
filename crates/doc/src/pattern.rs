@@ -19,6 +19,7 @@ use std::sync::Arc;
 use craft_geom::kurbo::PathEl;
 use craft_geom::{Affine, BezPath, FillRule, Point, Rect, Vec2};
 use serde::{Deserialize, Serialize};
+use vectorcraft_color::freeform::PAGE_PX;
 use vectorcraft_color::{BlendMode, Color, GradientKind, Paint};
 
 use crate::appearance::{AppearanceItem, LineCap, StrokeLayer};
@@ -31,6 +32,24 @@ use crate::{Document, SymbolBoxes, swatches};
 /// The most pattern tiles drawn one inside another, on the canvas and in every file format. A
 /// pattern inside that many tiles is drawn in one paint ([`PatternDef::stand_in_paint`]).
 pub const MAX_TILE_DEPTH: u32 = 4;
+/// The longest side, in pixels, of the image the canvas draws a tiling's period
+/// ([`PatternDef::period`]) as.
+pub const MAX_TILE_PX: f64 = 2048.0;
+/// The most objects an export compares to tell how those in the tiles of an overprinting pattern overlap.
+pub const MAX_COMPARED_TILE_OBJECTS: usize = 512;
+/// The most objects an export looks at in a pattern's art for that, those in its symbols included.
+pub const MAX_SEARCHED_TILE_OBJECTS: usize = 1 << 14;
+/// The deepest groups and symbols of a pattern's art are looked into for that.
+pub const MAX_SEARCHED_TILE_LEVELS: usize = 32;
+/// How far the boxes of two objects in a pattern's tiles reach into each other before the objects
+/// overlap: more than rounding moves the shared side of two boxes. A pattern can be placed at a large
+/// scale.
+pub const TOUCHING_TILE_OBJECTS: f64 = 1e-9;
+/// [`TOUCHING_TILE_OBJECTS`] for tiles drawn up to `stretch` times as large: an overlap that shows on
+/// the page counts, down to the distances that rounding makes.
+pub fn touching_tile_objects(stretch: f64) -> f64 {
+    (TOUCHING_TILE_OBJECTS / stretch.max(1.0)).max(1e-13)
+}
 /// What an export says about the patterns nested past [`MAX_TILE_DEPTH`].
 pub const NESTED_WARNING: &str = "patterns nested more than 4 deep are written as one color";
 /// What an export of a separation's plate says about those it has no color for
@@ -184,6 +203,33 @@ pub fn tile_period(tt: TileType, w: f64, h: f64) -> (f64, f64) {
     }
 }
 
+/// Returns the raster pixels per pattern unit along x and y. `placed` maps pattern space to canvas
+/// pixels. The shared base rounds the placement's geometric mean scale up to a power of two and caps
+/// it at [`MAX_TILE_PX`] over the longer period. Each axis can increase its scale to its own rounded
+/// canvas scale, capped by its own period.
+/// An axis's own canvas scale is the distance between the sides of a placed unit square across that
+/// axis. This is the axis's unit length on the canvas if the placement leaves the axes perpendicular.
+/// Before rounding, a scale that is NaN or below `1e-3` counts as `1e-3`. A scale above `1000` counts
+/// as `1000`.
+pub fn raster_scale(placed: Affine, period: (f64, f64)) -> (f64, f64) {
+    let [a, b, c, d, _, _] = placed.as_coeffs();
+    let area = placed.determinant().abs();
+    let rounded = |s: f64| {
+        // Treat NaN as zero. Allow for roundoff just above a power of two.
+        let s = (s.max(0.0) * (1.0 - 1e-6)).clamp(1e-3, 1e3);
+        2f64.powf(s.log2().ceil())
+    };
+    let cap = |len: f64| MAX_TILE_PX / len.max(1e-6);
+    let base = rounded(area.sqrt()).min(cap(period.0.max(period.1)));
+    let along = |side: f64, len: f64| {
+        // Area divided by the other axis's unit length gives the spacing between parallel sides.
+        let own = rounded(area / side).min(cap(len));
+        // Keep the scale positive even when the period is infinite.
+        base.max(own).max(f64::MIN_POSITIVE)
+    };
+    (along(c.hypot(d), period.0), along(a.hypot(b), period.1))
+}
+
 /// Pattern Options → Overlap.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -242,6 +288,13 @@ fn with_sides(tile: Rect) -> Rect {
 }
 
 impl PatternDef {
+    /// The pattern that `v` holds. Outside this crate, use this instead of `serde_json::from_value`,
+    /// for the reason [`Node::from_value`] gives.
+    #[inline(never)]
+    pub fn from_value(v: serde_json::Value) -> Result<PatternDef, serde_json::Error> {
+        serde_json::from_value(v)
+    }
+
     /// A pattern of `art` whose tile is the art's bounds, each symbol instance in it measured by its
     /// art in `doc`. A side on which the art has no length is 1 pt.
     pub fn sized_to_art(name: &str, art: Vec<Arc<Node>>, doc: &Document) -> Self {
@@ -312,6 +365,27 @@ impl PatternDef {
     /// The rectangular period of the tiling (the super-tile).
     pub fn period(&self) -> (f64, f64) {
         tile_period(self.tile_type, self.width(), self.height())
+    }
+    /// The width and height, in whole pixels, of the image the canvas draws the tiling's period as at
+    /// `scale` pixels a unit along x and y ([`raster_scale`]).
+    pub fn raster_size(&self, scale: (f64, f64)) -> (u16, u16) {
+        let (w, h) = self.period();
+        let along = |len: f64, scale: f64| (len * scale).ceil().clamp(1.0, MAX_TILE_PX) as u16;
+        (along(w, scale.0), along(h, scale.1))
+    }
+    /// Maps the page to the space the canvas draws the tiles' image in at two pixels a point
+    /// ([`Self::raster_size`]), for tiles that `placed` maps to the page. The map measures lengths and
+    /// leaves out the placement's translation. A length is longer there where the scale or the
+    /// image's size is rounded up, and shorter where a period would pass [`MAX_TILE_PX`]. `around` is
+    /// this map for the surrounding tiles and is the identity outside of tiles. Returns `around` if
+    /// the placement has no inverse or a period is too long to represent as a finite number.
+    pub fn drawn_space(&self, placed: Affine, around: Affine) -> Affine {
+        let (w, h) = self.period();
+        let placed = placed.with_translation(Vec2::ZERO);
+        let (cols, rows) = self.raster_size(raster_scale(Affine::scale(PAGE_PX) * around * placed, (w, h)));
+        let (x, y) = (f64::from(cols) / w / PAGE_PX, f64::from(rows) / h / PAGE_PX);
+        let space = Affine::scale_non_uniform(x, y) * placed.inverse();
+        if x > 0.0 && y > 0.0 && space.is_finite() { space } else { around }
     }
     /// The swatch bounds (Show Swatch Bounds): the period of the tiling from the tile's origin.
     pub fn swatch_bounds(&self) -> Rect {
@@ -466,7 +540,8 @@ impl PatternDef {
     /// [`Self::instances_in`], each instance placed with `scaling` (what scales with `paint_xf`
     /// besides geometry).
     pub fn instances_in_with(&self, paint_xf: Affine, region: Rect, scaling: impl Into<Scaling>) -> Vec<Node> {
-        self.place_tiles(paint_xf, region, scaling.into(), |_, _| true).unwrap_or_default()
+        let offsets = self.offsets_covering(paint_xf.inverse().transform_rect_bbox(region));
+        self.place_tiles(&self.art, &offsets, paint_xf, scaling.into())
     }
 
     /// The tile's art where it is stored, without ids (id 0), for a writer that places it itself:
@@ -498,11 +573,11 @@ impl PatternDef {
     /// [`Self::nests_too_deep`]): the first solid fill or stroke its art shows, or the first visible
     /// stop of a gradient (the first visible point of a freeform one that has its own). `Paint::None`
     /// for art that paints nothing, and `None` for art whose color isn't looked up (images, symbols,
-    /// type, brushed strokes, other patterns and art with an opacity mask, unless the mask is black
-    /// all over and hides it). `brushed` tells whether a stroke draws with a brush: one that names a
-    /// brush the document lacks draws as a plain line. In a document separated for one plate
-    /// (`plate`), an overprinting item without a paint is one that puts no ink on that plate, and is
-    /// the first there too, so that every plate takes the same item.
+    /// type, brushed strokes, other patterns, freeform gradients without points or stops, and art with
+    /// an opacity mask, unless the mask is black all over and hides it). `brushed` tells whether a
+    /// stroke draws with a brush: one that names a brush the document lacks draws as a plain line. In a
+    /// document separated for one plate (`plate`), an overprinting item without a paint is one that
+    /// puts no ink on that plate, and is the first there too, so that every plate takes the same item.
     pub fn stand_in_paint(&self, plate: bool, brushed: &dyn Fn(&StrokeLayer) -> bool) -> Option<StandIn> {
         let mut search = StandInSearch { plate, brushed, other: false, reshaped: false };
         let first = self.art.iter().find_map(|a| search.object(a, None));
@@ -511,8 +586,7 @@ impl PatternDef {
 
     /// Whether `tiles` copies of the tile's art hold at most [`MAX_TILE_WORK`] ([`art_size`]).
     pub fn copies_fit(&self, tiles: usize) -> bool {
-        let size = self.art.iter().map(|a| art_size(a)).fold(0, usize::saturating_add);
-        tiles.saturating_mul(size) <= MAX_TILE_WORK
+        art_copies_fit(&self.art, tiles)
     }
 
     /// Whether a fill whose tiles aren't placed draws anything: a color its art shows
@@ -528,47 +602,72 @@ impl PatternDef {
         self.art.iter().map(|a| a.count_with_masks()).fold(1, usize::saturating_add)
     }
 
-    /// Place tiles for an envelope, reserving their artwork before cloning them in a bounded expansion.
-    /// `None` when the expansion refuses them, when [`Self::offsets_covering`] places nothing because
-    /// the region takes too many tiles, and when the tiles are too detailed ([`Self::copies_fit`]), so
-    /// the caller keeps the pattern fill.
-    pub fn instances_in_for_warp(&self, paint_xf: Affine, region: Rect) -> Option<Vec<Node>> {
-        self.place_tiles(paint_xf, region, false.into(), |tiles, count| self.copies_fit(tiles) && crate::live::reserve_placement_work(count))
+    /// Place tiles for an envelope, each instance of the art as `art` evaluates it, once, where the
+    /// pattern stores it, with `scaling`. A bounded expansion reserves the tiles' artwork before
+    /// cloning it. `None` when the expansion has no room for the art or the tiles, for a fill that
+    /// needs too many tiles ([`Self::exceeds_tile_limit`]), and when the tiles are too detailed, as
+    /// stored ([`Self::copies_fit`]) or as evaluated, so the caller keeps the pattern fill. A placement
+    /// that can't be inverted lays none.
+    pub fn instances_in_for_warp(&self, paint_xf: Affine, region: Rect, scaling: impl Into<Scaling>, art: crate::live::TileArt) -> Option<Vec<Node>> {
+        self.instances_in_for_warp_reserving(paint_xf, region, scaling, art, |_| true)
     }
 
-    /// [`Self::instances_in_for_warp`] with `reserve` charged for the tiles' objects before any of
-    /// them is cloned; `None` also when it refuses.
-    pub fn instances_in_for_warp_reserving(&self, paint_xf: Affine, region: Rect, reserve: impl FnOnce(usize) -> bool) -> Option<Vec<Node>> {
-        self.place_tiles(paint_xf, region, false.into(), |tiles, count| self.copies_fit(tiles) && reserve(count()))
-    }
-
-    /// The tiles over `region`, once `reserve` accepts how many there are and how many objects they
-    /// hold. `None` when it refuses and for a region that takes too many tiles
-    /// ([`Self::exceeds_tile_limit`]). A placement that can't be inverted lays none.
-    fn place_tiles(
+    /// [`Self::instances_in_for_warp`] with `reserve` also charged for the tiles' objects: those of the
+    /// art as it is stored before it is evaluated, and what evaluating adds to them before any tile
+    /// is cloned. `None` also when it refuses.
+    pub fn instances_in_for_warp_reserving(
         &self,
         paint_xf: Affine,
         region: Rect,
-        scaling: Scaling,
-        reserve: impl FnOnce(usize, &dyn Fn() -> usize) -> bool,
+        scaling: impl Into<Scaling>,
+        art: crate::live::TileArt,
+        reserve: impl Fn(usize) -> bool,
     ) -> Option<Vec<Node>> {
         if self.exceeds_tile_limit(paint_xf, region) {
             return None;
         }
         let offsets = self.offsets_covering(paint_xf.inverse().transform_rect_bbox(region));
-        let count = || {
-            let tile_size = self.art.iter().map(|a| a.count_with_masks()).fold(0usize, usize::saturating_add);
-            offsets.len().saturating_mul(tile_size)
-        };
-        if !reserve(offsets.len(), &count) {
+        if offsets.is_empty() {
+            return Some(vec![]);
+        }
+        if !self.copies_fit(offsets.len()) {
             return None;
         }
-        let instance = |o: Vec2| {
-            let m = paint_xf * self.instance_xf(o);
-            self.art.iter().map(move |a| placed_copy(a, m, scaling))
-        };
-        Some(offsets.into_iter().flat_map(instance).collect())
+        let size = |art: &[Arc<Node>], of: fn(&Node) -> usize| art.iter().map(|a| of(a)).fold(0usize, usize::saturating_add);
+        // Evaluating the art spends its work an object at a time, which is lost where the tiles then
+        // do not fit: look for room for the tiles first.
+        let work = crate::live::TileWork::start(|| size(&self.art, crate::live::placement_size), offsets.len())?;
+        let stored = size(&self.art, Node::count_with_masks);
+        if !reserve(stored.saturating_mul(offsets.len())) {
+            return None;
+        }
+        let art = self.art.iter().map(|a| art(a).map(Arc::new)).collect::<Option<Vec<_>>>()?;
+        if !art_copies_fit(&art, offsets.len()) {
+            return None;
+        }
+        let evaluated = size(&art, Node::count_with_masks);
+        let added = evaluated.saturating_sub(stored);
+        let objects = size(&art, Node::count);
+        let masked = evaluated.saturating_sub(objects).saturating_sub(stored.saturating_sub(size(&self.art, Node::count)));
+        let work_fits = work.reserve_copies(|| size(&art, crate::live::placement_size), objects, masked, offsets.len());
+        let fits = work_fits && reserve(added.saturating_mul(offsets.len()));
+        fits.then(|| self.place_tiles(&art, &offsets, paint_xf, scaling.into()))
     }
+
+    /// `art` placed at each of `offsets` ([`Self::instance_xf`]) under `paint_xf`.
+    fn place_tiles(&self, art: &[Arc<Node>], offsets: &[Vec2], paint_xf: Affine, scaling: Scaling) -> Vec<Node> {
+        let instance = |&o: &Vec2| {
+            let m = paint_xf * self.instance_xf(o);
+            art.iter().map(move |a| placed_copy(a, m, scaling))
+        };
+        offsets.iter().flat_map(instance).collect()
+    }
+}
+
+/// Whether `tiles` copies of `art` hold at most [`MAX_TILE_WORK`] ([`art_size`]).
+fn art_copies_fit(art: &[Arc<Node>], tiles: usize) -> bool {
+    let size = art.iter().map(|a| art_size(a)).fold(0, usize::saturating_add);
+    tiles.saturating_mul(size) <= MAX_TILE_WORK
 }
 
 /// A copy of pattern art `a` placed by `m` with `scaling` ([`place_art`]), without ids (id 0).
@@ -595,9 +694,7 @@ pub(crate) fn placed_copy_work(art: &[Arc<Node>], symbols: &SymbolBoxes<'_>) -> 
             NodeKind::SymbolInstance { symbol, .. } if seen.insert(symbol.as_str()) => left.extend(symbols.symbol_art(symbol)),
             _ => {}
         }
-        if n.clips()
-            && let Some(mask) = n.children().and_then(|children| children.first())
-        {
+        if let Some(mask) = n.clipping_path() {
             for c in mask.clip_objects().into_iter().filter(|c| c.clips_in_part()) {
                 let size = c.evaluated_clip().map_or(crate::hit::LIVE_KEPT_SIZE, |shapes| shapes.size);
                 clips = clips.saturating_add(size as u64);
@@ -729,8 +826,8 @@ impl StandInSearch<'_> {
                 extent.fits(&whole, *rule)
             }
             NodeKind::Compound { children, rule } => children.iter().filter_map(|c| c.path_data()).any(|p| has(p, *rule)),
-            NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } if n.clips() => {
-                children.first().is_some_and(|c| c.has_clip_shapes() && !(extent != Extent::Point && Self::boxed(c) && Self::clips_below(c, extent)))
+            NodeKind::Group { .. } | NodeKind::Layer { .. } if n.clips() => {
+                n.clipping_path().is_some_and(|c| c.has_clip_shapes() && !(extent != Extent::Point && Self::boxed(c) && Self::clips_below(c, extent)))
             }
             NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => children.iter().filter(|c| c.visible).any(|c| {
                 let changed = c.appearance.items.iter().any(|i| any_shown(i.effects()));
@@ -796,6 +893,8 @@ impl StandInSearch<'_> {
                         return shown(Paint::solid(p.color), p.opacity);
                     }
                 }
+                // One without points or stops is drawn from the points placed automatically.
+                Paint::Gradient(g) if g.gradient.kind == GradientKind::Freeform && g.gradient.stops.is_empty() => self.other = true,
                 Paint::Gradient(g) => {
                     if let Some(s) = g.gradient.stops.iter().find(|s| s.opacity > 0.0) {
                         // A spot ink mixed with process inks is written as the mix looks.
@@ -816,7 +915,7 @@ impl StandInSearch<'_> {
             NodeKind::Path { .. } | NodeKind::Compound { .. } => None,
             NodeKind::Group { .. } if n.is_compound_shape() => None,
             NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } if n.clips() => {
-                let (path, clipped) = children.split_first()?;
+                let (path, mut clipped) = crate::split_clipping_path(children)?;
                 let paint = path.clip_paint_on(self.plate);
                 if let Some(found) = paint.background.and_then(|b| self.object(&b, clip)) {
                     return Some(found);
@@ -834,7 +933,7 @@ impl StandInSearch<'_> {
                     (b, c) => b.or(c),
                 };
                 if area.is_none_or(|a| !a.is_zero_area())
-                    && let Some(found) = paint.fill.and_then(|f| self.object(&f, area)).or_else(|| clipped.iter().find_map(|c| self.object(c, area)))
+                    && let Some(found) = paint.fill.and_then(|f| self.object(&f, area)).or_else(|| clipped.find_map(|c| self.object(c, area)))
                 {
                     return Some(found);
                 }
@@ -1012,13 +1111,17 @@ pub fn place_unlinked_masks(n: &mut Node, m: Affine, scaling: crate::node::Scali
 pub struct MaskScope {
     /// The objects around are in a graph.
     graph: bool,
-    /// The objects around are in a graph's copy of a design.
+    /// The objects around are in a graph's copy of a design, or in a pattern's tile.
     design: bool,
 }
 
 impl MaskScope {
     /// The scope of a graph's children.
     pub const GRAPH: Self = Self { graph: true, design: false };
+
+    /// The scope of the art of a pattern's tile, which its placement moves with all its masks
+    /// ([`place_art`]).
+    pub const TILE: Self = Self { graph: false, design: true };
 
     /// The scope of `n`'s own mask and children, where `self` is the scope around `n`.
     pub fn at(self, n: &Node) -> Self {
@@ -1105,9 +1208,10 @@ pub(crate) fn color_repeat_copy_for_plate(node: &mut Node, color: &Paint, plate:
         if let Some(path) = &mut text.type_path_paint {
             colorize_items(&mut path.items);
         }
-        for run in &mut text.runs {
-            colorize(&mut run.style.fill, &mut run.style.fill_source_inks);
-            colorize(&mut run.style.stroke, &mut run.style.stroke_source_inks);
+        for style in text.runs.iter_mut().map(|run| &mut run.style) {
+            color_repeat_run_sources(style, plate);
+            colorize(&mut style.fill, &mut style.fill_source_inks);
+            colorize(&mut style.stroke, &mut style.stroke_source_inks);
         }
     }
     if let NodeKind::Mesh(mesh) = &mut node.kind {
@@ -1123,6 +1227,17 @@ pub(crate) fn color_repeat_copy_for_plate(node: &mut Node, color: &Paint, plate:
     } else if let Some(children) = node.children_mut() {
         for child in children {
             color_repeat_copy_for_plate(Arc::make_mut(child), color, plate);
+        }
+    }
+}
+
+/// Replace retained run paints for the channels that the repeat copy paints.
+fn color_repeat_run_sources(style: &mut crate::CharStyle, plate: &Paint) {
+    for (paint, source) in [(&style.fill, &mut style.fill_plate_source), (&style.stroke, &mut style.stroke_plate_source)] {
+        if !paint.is_none()
+            && let Some(source) = source.as_deref_mut()
+        {
+            *source = plate.clone();
         }
     }
 }
@@ -1286,6 +1401,15 @@ pub fn transform_pattern_paints(n: &mut Node, m: Affine) {
     }
 }
 
+/// The pattern placement `xf` moved by `m`: `m * xf`. A placement that flattens its tile to a line or
+/// a point paints nothing, and still does once moved: where rounding would make a thin sliver of it,
+/// which paints, it becomes a point at its origin.
+pub fn moved_placement(m: Affine, xf: Affine) -> Affine {
+    let moved = m * xf;
+    let sliver = xf.is_finite() && xf.determinant() == 0.0 && moved.is_finite() && moved.determinant() != 0.0;
+    if sliver { Affine::scale(0.0).then_translate(moved.translation()) } else { moved }
+}
+
 /// Apply `m`, a transform of the space `n` is stored in, to the pattern placement of every pattern
 /// paint of the characters of type `n`, which stay where they are. A placement is in the type's own
 /// space, so it takes `m` through the type's transform; type flattened to a line or a point has no
@@ -1304,7 +1428,7 @@ pub fn transform_character_patterns(n: &mut Node, m: Affine) {
         let sources = [style.fill_plate_source.as_deref_mut(), style.stroke_plate_source.as_deref_mut()].into_iter().flatten();
         for p in [&mut style.fill, &mut style.stroke].into_iter().chain(sources) {
             if let Paint::Pattern { xf, .. } = p {
-                *xf = in_type * *xf;
+                *xf = moved_placement(in_type, *xf);
             }
         }
     }
@@ -1315,7 +1439,7 @@ pub fn transform_character_patterns(n: &mut Node, m: Affine) {
 pub fn move_pattern_tiles<'a>(items: impl Iterator<Item = &'a mut AppearanceItem>, m: Affine) {
     let transform = |p: &mut Paint| {
         if let Paint::Pattern { xf, .. } = p {
-            *xf = m * *xf;
+            *xf = moved_placement(m, *xf);
         }
     };
     for it in items {
@@ -1679,7 +1803,7 @@ impl<'a> NestedCount<'a> {
                 return art.map_or(Some(()), |art| self.charge_placed_art(art, true, copies, depth + 1));
             }
             NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => {
-                let clip = children.first();
+                let clip = crate::split_clipping_path(children).map(|(clip, _)| clip);
                 let overlap = clip.is_some_and(|clip| clip.extras().clip_intersect);
                 if !outside && !overlap {
                     // The shapes these clip by are evaluated, on top of the copy charged below.
@@ -2017,7 +2141,7 @@ fn turned_grid_excess(nodes: &[Arc<Node>], placing: Placing, count: &NestedCount
             // A clipping group measures as the objects in its clipping path that clip. Hidden members
             // of other layers count, since visual bounds measure them.
             NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. }
-                if children.first().is_some_and(|c| !c.extras().clip_intersect) =>
+                if crate::split_clipping_path(children).is_some_and(|(c, _)| !c.extras().clip_intersect) =>
             {
                 turned_grid_excess(&clip_objects_of(children), placing, count)
             }
@@ -2048,7 +2172,7 @@ fn turned_grid_excess(nodes: &[Arc<Node>], placing: Placing, count: &NestedCount
 /// The objects that a clip group or clipping layer with these `children` is measured by
 /// ([`Node::clip_objects`]).
 fn clip_objects_of(children: &[Arc<Node>]) -> Vec<Arc<Node>> {
-    children.first().into_iter().flat_map(|c| c.clip_objects()).cloned().collect()
+    crate::split_clipping_path(children).into_iter().flat_map(|(c, _)| c.clip_objects()).cloned().collect()
 }
 
 /// How far the copy of `nodes` at each of `transforms` can draw past its placed box, across and down
@@ -2286,7 +2410,7 @@ fn node_grid_reach(n: &Node, least: f64, most: f64, count: &NestedCount, memo: &
         }
         // A clipping group measures as the objects in its clipping path that clip.
         NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. }
-            if children.first().is_some_and(|c| !c.extras().clip_intersect) =>
+            if crate::split_clipping_path(children).is_some_and(|(c, _)| !c.extras().clip_intersect) =>
         {
             clamped_grid_reach(&clip_objects_of(children), least, most, count, memo)
         }
@@ -2640,10 +2764,10 @@ fn measured_node_bounds(n: &Arc<Node>, m: Affine, count: &NestedCount, blank_typ
             })
         }
         NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. }
-            if children.first().is_some_and(|c| !c.extras().clip_intersect) =>
+            if crate::split_clipping_path(children).is_some_and(|(c, _)| !c.extras().clip_intersect) =>
         {
             // The box of the objects in the clipping path that clip, as in [`Node::clip_box`].
-            let mask = children.first()?;
+            let (mask, _) = crate::split_clipping_path(children)?;
             if count.charge_layout.is_some() {
                 for c in mask.clip_objects().into_iter().filter(|c| c.clips_in_part()) {
                     // The evaluation stops at `LIVE_KEPT_SIZE`.
@@ -2738,7 +2862,7 @@ fn fitted_node_bounds(n: &Arc<Node>, m: Affine, drawn_repeats: bool, count: &Nes
         // The Repeats in a clipping path, as [`measured_node_bounds`] finds them. Live art that clips
         // only in part ([`Node::clips_in_part`]) is measured there, by the shapes it clips by.
         NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. }
-            if drawn_repeats && children.first().is_some_and(|c| !c.extras().clip_intersect) =>
+            if drawn_repeats && crate::split_clipping_path(children).is_some_and(|(c, _)| !c.extras().clip_intersect) =>
         {
             clip_objects_of(children).iter().fold(None, |acc, c| {
                 let bounds = if c.clips_in_part() {
@@ -2945,7 +3069,8 @@ impl RepeatSpec {
 
     /// How far the paint of the sources reaches past the copies in the frame `to_frame`.
     fn paint_outset(&self, symbols: &SymbolBoxes<'_>, to_frame: Affine) -> f64 {
-        crate::live::max_outset_turned(self.repeated(), Some(symbols), self.turns_copies() || !keeps_axes(to_frame))
+        let turned = self.turns_copies() || !keeps_axes(to_frame);
+        crate::live::max_outset_reshaped(self.repeated(), Some(symbols), turned, crate::brush_room::Reshaping::by_repeat(self))
     }
 
     /// The farthest paint that reaches `reach` past each source ([`Self::repeated`]) can reach past
@@ -3134,7 +3259,31 @@ impl RepeatSpec {
         self.template_sources(&count).is_some_and(|sources| sources.interrupted || sources.tiles.iter().any(|tile| positive(tile.bounds)))
     }
 
+    /// The name of the area in which this Template Repeater can place `node` as a source, by the
+    /// rule of [`Self::has_template_source`], and the box of `node` along the Repeater's own axes that
+    /// the area fits. The box is `None` when its measurement is interrupted. `node` need not be one of
+    /// the Repeater's shapes. `None` when it can't place `node`, or is not a Template Repeater.
+    pub fn as_template_source(&self, node: &Arc<Node>, symbols: &SymbolBoxes<'_>) -> Option<(&str, Option<Rect>)> {
+        let RepeatKind::Repeater(grid) = &self.kind else { return None };
+        let frame = grid.source_frame();
+        let template = grid.template.as_deref().filter(|_| self.template_layout() && frame.is_finite())?;
+        let count = NestedCount::new(None).with_template_symbols(Some(symbols));
+        let name = count.template_name(node)?;
+        let area = template.areas().iter().find(|area| area.name == name)?;
+        let interrupted = Cell::new(false);
+        let bounds = fitted_node_bounds(node, frame, false, &count, &interrupted);
+        if interrupted.get() {
+            return Some((area.name.as_str(), None));
+        }
+        bounds.filter(|b| positive(*b)).map(|b| (area.name.as_str(), Some(b)))
+    }
+
     fn template_sources(&self, count: &NestedCount) -> Option<TemplateSources<'_>> {
+        self.template_sources_in(self.repeated(), count)
+    }
+
+    /// `nodes` as the sources of this Template Repeater.
+    fn template_sources_in(&self, nodes: &[Arc<Node>], count: &NestedCount) -> Option<TemplateSources<'_>> {
         let RepeatKind::Repeater(grid) = &self.kind else { return None };
         if grid.geometry != RepeaterGeometry::Template {
             return None;
@@ -3145,8 +3294,7 @@ impl RepeatSpec {
         };
         let names: HashSet<_> = template.areas().iter().map(|area| area.name.as_str()).collect();
         let interrupted = Cell::new(false);
-        let tiles = self
-            .repeated()
+        let tiles = nodes
             .iter()
             .map(|node| {
                 let name = count.template_name(node).and_then(|name| names.get(name).copied()).unwrap_or_default();
@@ -3636,9 +3784,7 @@ impl RepeatSpec {
                     zero_ids(&mut clip);
                 }
                 clip.appearance = crate::Appearance::basic(Paint::None, Paint::None, 0.0).into();
-                if let NodeKind::Path { clipping, .. } = &mut clip.kind {
-                    *clipping = true;
-                }
+                clip.set_clipping_path(true);
                 let children = std::iter::once(clip).chain(copies).map(Arc::new).collect();
                 vec![Node::new(NodeId(0), NodeKind::Group { children, clip: true })]
             }
@@ -4692,6 +4838,23 @@ mod tests {
         }
         assert!(cycled.iter().filter_map(|copy| copy.children()?.first()?.name.as_deref()).any(|name| name == "First"));
         assert!(cycled.iter().filter_map(|copy| copy.children()?.first()?.name.as_deref()).any(|name| name == "Second"));
+    }
+
+    /// A placement that flattens its tile to a line stays flat when it is moved, and one that is not
+    /// flat takes the move as it is, however thin it is.
+    #[test]
+    fn a_moved_flat_placement_stays_flat() {
+        let line = Affine::new([1.0, 3.0, 3.0, 9.0, 5.0, 6.0]);
+        let tenth = Affine::scale(0.1);
+        // GUARDS: the products round apart, and the line became a sliver that paints.
+        assert_ne!((tenth * line).determinant(), 0.0);
+        let moved = moved_placement(tenth, line);
+        assert_eq!(moved.determinant(), 0.0);
+        assert_eq!(moved.translation(), (tenth * line).translation());
+        let thin = Affine::new([1.0, 1.0, 1.0, 1.0 + f64::EPSILON, 5.0, 6.0]);
+        assert_eq!(moved_placement(tenth, thin), tenth * thin);
+        let infinite = Affine::scale(f64::INFINITY);
+        assert!(!moved_placement(infinite, line).is_finite());
     }
 
     /// The tiles on characters take a transform of the document through the type's own transform;
@@ -6952,6 +7115,125 @@ mod tests {
         }
     }
 
+    /// The pixels a unit of pattern space has along x and y in the image of `def`'s tiles at two
+    /// pixels a point, for tiles `placed` on the page inside the tiles drawn in the space `around`.
+    fn drawn_pixels(def: &PatternDef, placed: Affine, around: Affine) -> [f64; 2] {
+        let [a, b, c, d, _, _] = (Affine::scale(PAGE_PX) * def.drawn_space(placed, around) * placed).as_coeffs();
+        assert!(b.abs() < 1e-9 && c.abs() < 1e-9, "the image's axes are the tile's: {b}, {c}");
+        [a, d]
+    }
+
+    fn assert_drawn(got: [f64; 2], want: [f64; 2], case: &str) {
+        assert!(got.iter().zip(want).all(|(got, want)| (got / want - 1.0).abs() < 1e-6), "{case}: {got:?}, not {want:?}");
+    }
+
+    /// An axis whose period would pass the longest side is drawn smaller, and the other one is not.
+    #[test]
+    fn tiles_are_drawn_smaller_where_their_period_passes_the_longest_side() {
+        let mut def = PatternDef::new("tile", vec![]);
+        def.tile = Rect::new(0.0, 0.0, 512.0, 100.0);
+        for (scale, want) in [(1.0, [2.0, 2.0]), (2.0, [4.0, 4.0]), (8.0, [4.0, 16.0])] {
+            assert_drawn(drawn_pixels(&def, Affine::scale(scale), Affine::IDENTITY), want, &format!("scale {scale}"));
+        }
+        // A period of four columns.
+        def.tile_type = TileType::BrickByColumn { offset: 0.25 };
+        for (scale, want) in [(0.5, [1.0, 1.0]), (1.0, [1.0, 2.0])] {
+            assert_drawn(drawn_pixels(&def, Affine::scale(scale), Affine::IDENTITY), want, &format!("four columns at scale {scale}"));
+        }
+        // Tiles placed without an inverse keep the space around them.
+        for scale in [0.0, f64::INFINITY, f64::NAN] {
+            assert_eq!(def.drawn_space(Affine::scale(scale), Affine::scale(3.0)), Affine::scale(3.0), "scale {scale}");
+        }
+    }
+
+    /// Tiles inside others are drawn at the scale of the image of the tiles around them, along each
+    /// axis: 12 pixels a unit are rounded up to 16, and 1.25 times as many to 32.
+    #[test]
+    fn tiles_inside_stretched_tiles_are_drawn_at_the_scale_of_the_image_around_them() {
+        let mut def = PatternDef::new("tile", vec![]);
+        def.tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+        let (outer, inner) = (Affine::scale_non_uniform(6.0, 1.0), Affine::scale_non_uniform(1.25, 1.0));
+        assert_drawn(drawn_pixels(&def, outer, Affine::IDENTITY), [16.0, 8.0], "the outer tiles");
+        let around = def.drawn_space(outer, Affine::IDENTITY);
+        assert_drawn(drawn_pixels(&def, outer * inner, around), [32.0, 16.0], "the inner tiles");
+        assert_drawn(drawn_pixels(&def, outer * inner, Affine::IDENTITY), [16.0, 8.0], "the same tiles inside no others");
+    }
+
+    /// Three pixels a unit are drawn as four, up to the longest side, and a scale of a power of two
+    /// that comes out a little larger is not drawn twice as large.
+    #[test]
+    fn tiles_are_drawn_larger_where_their_scale_is_rounded_up() {
+        let mut def = PatternDef::new("tile", vec![]);
+        def.tile = Rect::new(0.0, 0.0, 200.0, 200.0);
+        for (scale, pixels) in [(1.5, 4.0), (3.0, 8.0), (4.5, 10.24), (2.0 * (1.0 + 1e-8), 4.0)] {
+            assert_drawn(drawn_pixels(&def, Affine::scale(scale), Affine::IDENTITY), [pixels, pixels], &format!("scale {scale}"));
+        }
+        // A period of 80.5 by 80 pixels is drawn 81 by 80 pixels large.
+        def.tile = Rect::new(0.0, 0.0, 40.25, 40.0);
+        assert_eq!(def.raster_size((2.0, 2.0)), (81, 80));
+        assert_drawn(drawn_pixels(&def, Affine::IDENTITY, Affine::IDENTITY), [81.0 / 40.25, 2.0], "a size rounded up");
+    }
+
+    /// A period of millions of units still gets an image of at most the longest side, and the space of
+    /// the size it has there.
+    #[test]
+    fn the_longest_periods_are_drawn_at_the_longest_side() {
+        let mut def = PatternDef::new("tile", vec![]);
+        for side in [2_048_001.0, 1e9, 1e200] {
+            def.tile = Rect::new(0.0, 0.0, side, side);
+            let longest = MAX_TILE_PX as u16;
+            assert_eq!(def.raster_size(raster_scale(Affine::scale(PAGE_PX), def.period())), (longest, longest), "{side}");
+            assert_drawn(drawn_pixels(&def, Affine::IDENTITY, Affine::IDENTITY), [MAX_TILE_PX / side; 2], &format!("side {side}"));
+        }
+        // The width of a brick tiling's period can pass the largest number.
+        def.tile = Rect::new(0.0, 0.0, 1e308, 10.0);
+        def.tile_type = TileType::BrickByColumn { offset: 0.25 };
+        let (cols, rows) = def.raster_size(raster_scale(Affine::scale(PAGE_PX), def.period()));
+        assert_eq!((cols, rows), (MAX_TILE_PX as u16, 20));
+        let around = Affine::scale(2.0);
+        assert_eq!(def.drawn_space(Affine::IDENTITY, around), around);
+    }
+
+    #[test]
+    fn raster_scale_is_power_of_two_and_capped() {
+        let even = |s: f64| raster_scale(Affine::scale(s), (10.0, 10.0));
+        assert_eq!(even(1.0), (1.0, 1.0));
+        assert_eq!(even(1.5), (2.0, 2.0));
+        assert_eq!(even(3.0), (4.0, 4.0));
+        // Turning art by a degree a few times leaves its scale a rounding error above 2.
+        assert_eq!(even(2.0 + 4.0 * f64::EPSILON), (2.0, 2.0));
+        // A change within 2× keeps the raster.
+        assert_eq!(even(2.1), even(3.9));
+        // Only the axis with the long period is capped.
+        assert_eq!(raster_scale(Affine::scale(64.0), (1000.0, 10.0)), (MAX_TILE_PX / 1000.0, 64.0));
+    }
+
+    #[test]
+    fn raster_scale_limits_a_subpixel_axis_when_the_longer_period_caps_the_base() {
+        let placed = Affine::scale_non_uniform(0.25, 64.0);
+        assert_eq!(raster_scale(placed, (1.0, 2048.0)), (1.0, 1.0));
+    }
+
+    /// The longer axis of a stretched tile has the pixels its length on the canvas asks for, however
+    /// the tile is turned, and the other one those of the mean scale. A placement that is not a number,
+    /// or shows nothing, still gives a scale.
+    #[test]
+    fn raster_scale_follows_the_stretch_of_the_longer_axis() {
+        let scale = |placed: Affine| raster_scale(placed, (10.0, 10.0));
+        let stretched = Affine::scale_non_uniform(16.0, 1.0 / 16.0);
+        assert_eq!(scale(stretched), (16.0, 1.0));
+        assert_eq!(scale(craft_geom::rotate_deg(30.0) * stretched), (16.0, 1.0));
+        assert_eq!(scale(Affine::scale_non_uniform(-0.5, 8.0)), (2.0, 8.0));
+        // A slant makes a unit along y longer and leaves its rows as far apart as they were. Squeezed
+        // along a line between its axes, a tile has two long sides close together.
+        assert_eq!(scale(Affine::new([1.0, 0.0, 8.0, 1.0, 0.0, 0.0])), (1.0, 1.0));
+        assert_eq!(scale(Affine::scale_non_uniform(0.002, 7500.0) * craft_geom::rotate_deg(37.0)), (4.0, 4.0));
+        for placed in [Affine::scale(0.0), Affine::scale_non_uniform(0.0, 1.0), Affine::scale(f64::NAN), Affine::scale(f64::INFINITY)] {
+            let (x, y) = scale(placed);
+            assert!(x.is_finite() && x > 0.0 && y.is_finite() && y > 0.0, "{placed:?}: {x}, {y}");
+        }
+    }
+
     #[test]
     fn tile_type_parse() {
         assert_eq!(TileType::parse("brickByRow", Some(0.25)), Some(TileType::BrickByRow { offset: 0.25 }));
@@ -7045,12 +7327,39 @@ mod tests {
     fn tiles_past_the_position_cap_leave_the_pattern_fill_to_the_envelope() {
         let def = PatternDef::new("p", vec![sq(0.0, 0.0, 10.0)]);
         let past = Rect::new(0.0, 0.0, 470.0, 47_110.0);
-        assert!(def.instances_in_for_warp(Affine::IDENTITY, past).is_none());
-        assert!(def.instances_in_for_warp_reserving(Affine::IDENTITY, past, |_| true).is_none());
+        let as_stored = |a: &Node| Some(a.clone());
+        assert!(def.instances_in_for_warp(Affine::IDENTITY, past, false, &as_stored).is_none());
+        assert!(def.instances_in_for_warp_reserving(Affine::IDENTITY, past, false, &as_stored, |_| true).is_none());
         let near = Rect::new(1.0, 1.0, 9.0, 9.0);
-        assert_eq!(def.instances_in_for_warp(Affine::IDENTITY, near).map(|tiles| tiles.len()), Some(1));
-        assert_eq!(def.instances_in_for_warp_reserving(Affine::IDENTITY, near, |_| true).map(|tiles| tiles.len()), Some(1));
+        assert_eq!(def.instances_in_for_warp(Affine::IDENTITY, near, false, &as_stored).map(|tiles| tiles.len()), Some(1));
+        assert_eq!(def.instances_in_for_warp_reserving(Affine::IDENTITY, near, false, &as_stored, |_| true).map(|tiles| tiles.len()), Some(1));
         assert!(def.instances_in(Affine::IDENTITY, past).is_empty());
+    }
+
+    /// A caller is charged for the tiles' objects as the art is stored before it is evaluated, and
+    /// then for what evaluating adds to every tile. When it refuses the first, nothing is evaluated.
+    #[test]
+    fn a_warp_asks_its_caller_for_the_objects_of_the_tiles() {
+        let def = PatternDef::new("p", vec![sq(0.0, 0.0, 10.0)]);
+        let evaluated = std::cell::Cell::new(0);
+        // The object in a group: two objects for the one stored.
+        let grouped = |a: &Node| {
+            evaluated.set(evaluated.get() + 1);
+            Some(Node::group(NodeId(0), vec![Arc::new(a.clone())]))
+        };
+        let placed = |room: usize| {
+            let charged = std::cell::RefCell::new(vec![]);
+            let reserve = |count: usize| {
+                charged.borrow_mut().push(count);
+                charged.borrow().iter().sum::<usize>() <= room
+            };
+            evaluated.set(0);
+            let tiles = def.instances_in_for_warp_reserving(Affine::IDENTITY, Rect::new(1.0, 1.0, 19.0, 19.0), false, &grouped, reserve);
+            (tiles.map(|tiles| tiles.len()), charged.into_inner(), evaluated.get())
+        };
+        assert_eq!(placed(8), (Some(4), vec![4, 4], 1));
+        assert_eq!(placed(7), (None, vec![4, 4], 1));
+        assert_eq!(placed(3), (None, vec![4], 0));
     }
 
     /// A region far too large to count for either box gives none, though the two boxes' counts
@@ -7164,14 +7473,67 @@ mod tests {
         assert!(!PatternDef::new("empty", vec![]).exceeds_tile_limit(Affine::scale(1e-3), region));
     }
 
-    /// An envelope is told that a fill needs too many tiles, apart from one that lays none.
+    /// An envelope is told that a fill needs too many tiles, apart from one that lays none. The art is
+    /// evaluated once for all the tiles, and not for a fill that lays none.
     #[test]
     fn a_warp_gets_no_tiles_for_a_fill_of_too_many() {
         let def = PatternDef::new("p", vec![sq(0.0, 0.0, 10.0)]);
         let region = Rect::new(0.0, 0.0, 100.0, 100.0);
-        assert_eq!(def.instances_in_for_warp(Affine::scale(1e-3), region), None);
-        assert!(def.instances_in_for_warp(Affine::IDENTITY, region).is_some_and(|tiles| tiles.len() >= 100));
-        assert_eq!(def.instances_in_for_warp(Affine::scale(0.0), region), Some(vec![]));
+        let evaluated = std::cell::Cell::new(0);
+        let tiles = |xf: Affine| {
+            evaluated.set(0);
+            let art = |a: &Node| {
+                evaluated.set(evaluated.get() + 1);
+                Some(a.clone())
+            };
+            (def.instances_in_for_warp(xf, region, false, &art), evaluated.get())
+        };
+        assert_eq!(tiles(Affine::scale(1e-3)), (None, 0));
+        let (placed, times) = tiles(Affine::IDENTITY);
+        assert!(placed.is_some_and(|tiles| tiles.len() >= 100));
+        assert_eq!(times, 1, "the art is evaluated once for all the tiles");
+        assert_eq!(tiles(Affine::scale(0.0)), (Some(vec![]), 0));
+        assert_eq!(def.instances_in_for_warp(Affine::IDENTITY, region, false, &|_| None), None, "art that the budget refuses");
+    }
+
+    /// The tiles of a warp have the work of evaluating their art counted for the first of them, and
+    /// the live art in every one of them, without spending what is left when they do not fit.
+    #[test]
+    fn a_warp_charges_the_tiles_it_places() {
+        use crate::live::{charge_generated, generation_left, reserve_placement_work, with_generation_budget, with_placement_work};
+        let def = PatternDef::new("p", vec![sq(0.0, 0.0, 10.0)]);
+        // Four tiles of one object each.
+        let place = |art: crate::live::TileArt| def.instances_in_for_warp(Affine::IDENTITY, Rect::new(1.0, 1.0, 19.0, 19.0), false, art);
+        let bounded = |mut left: usize| {
+            let evaluate = |a: &Node| reserve_placement_work(|| 1).then(|| a.clone());
+            let placed = with_placement_work(&mut left, || (place(&evaluate).map_or(0, |tiles| tiles.len()), 0));
+            (placed.map(|(tiles, _)| tiles), left)
+        };
+        assert_eq!((bounded(4), bounded(3)), ((Some(4), 0), (None, 3)));
+        // Evaluating the art generates 10 objects, and each tile is an object of the finished art.
+        let generated = |budget: usize| {
+            let evaluate = |a: &Node| charge_generated(10).then(|| a.clone());
+            with_generation_budget(budget, || (place(&evaluate).map(|tiles| tiles.len()), generation_left()))
+        };
+        assert_eq!((generated(44), generated(43)), ((Some(4), Some(4)), (None, Some(33))));
+        // Evaluating the art gives 3 objects that nothing is charged for.
+        let uncharged = |budget: usize| {
+            let evaluate = |a: &Node| Some(Node::group(NodeId(9), vec![Arc::new(a.clone()), Arc::new(a.clone())]));
+            with_generation_budget(budget, || (place(&evaluate).map(|tiles| tiles.len()), generation_left()))
+        };
+        assert_eq!((uncharged(12), uncharged(11)), ((Some(4), Some(12)), (None, Some(11))));
+        // Evaluating the art gives it a mask of 3 objects, which the finished art's charge leaves out:
+        // each tile is one object and those 3.
+        let masked = |budget: usize| {
+            let evaluate = |a: &Node| {
+                let mask = Node::group(NodeId(9), vec![Arc::new(a.clone()), Arc::new(a.clone())]);
+                let mut n = a.clone();
+                n.extras_mut().mask = Some(Box::new(crate::OpacityMask::new(mask, true)));
+                Some(n)
+            };
+            with_generation_budget(budget, || (place(&evaluate).map(|tiles| tiles.len()), generation_left()))
+        };
+        assert_eq!((masked(16), masked(15)), ((Some(4), Some(4)), (None, Some(15))));
     }
 
     /// The tiles of a detailed pattern are counted with their path points: 100 tiles that hold
@@ -7189,8 +7551,9 @@ mod tests {
         assert!(!def.copies_fit(usize::MAX));
         // 101 tiles in a row.
         assert_eq!(def.offsets_covering(Rect::new(0.0, 0.0, 1010.0, 10.0)).len(), 101);
-        assert_eq!(def.instances_in_for_warp(Affine::IDENTITY, Rect::new(0.0, 0.0, 1010.0, 10.0)), None);
-        assert!(def.instances_in_for_warp(Affine::IDENTITY, Rect::new(0.0, 0.0, 20.0, 10.0)).is_some_and(|tiles| tiles.len() == 2));
+        let tiles = |width: f64| def.instances_in_for_warp(Affine::IDENTITY, Rect::new(0.0, 0.0, width, 10.0), false, &|a| Some(a.clone()));
+        assert_eq!(tiles(1010.0), None);
+        assert!(tiles(20.0).is_some_and(|tiles| tiles.len() == 2));
     }
 
     /// The paths that objects of other kinds keep count toward the detail of a tile as a path's own do:
@@ -7646,6 +8009,26 @@ mod tests {
             shape.appearance = look(own).into();
             let found = PatternDef::new("p", vec![Arc::new(shape.clone())]).stand_in_paint(false, &|_| false).unwrap();
             assert_eq!(&found.paint, want);
+        }
+    }
+
+    /// A clip group is searched inside its clipping path wherever that lies: art outside the clipping
+    /// path gives no color, and the clipping path is not taken for art.
+    #[test]
+    fn the_stand_in_paint_of_a_clip_group_is_inside_its_clipping_path_wherever_it_lies() {
+        let (red, blue) = (Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::solid(Color::rgb(0.0, 0.0, 1.0)));
+        let filled = |id: u64, at: f64, fill: &Paint| {
+            let r = Rect::new(at, at, at + 10.0, at + 10.0);
+            Node::path(NodeId(id), shapes::rectangle(r), Appearance::basic(fill.clone(), Paint::None, 0.0))
+        };
+        let (outside, inside) = (filled(1, 50.0, &red), filled(2, 0.0, &blue));
+        let mut mask = filled(3, 0.0, &Paint::None);
+        mask.set_clipping_path(true);
+        for order in [[&mask, &outside, &inside], [&outside, &mask, &inside], [&outside, &inside, &mask]] {
+            let children = order.map(|n| Arc::new(n.clone())).to_vec();
+            let group = Node::new(NodeId(4), NodeKind::Group { children, clip: true });
+            let found = PatternDef::new("p", vec![Arc::new(group)]).stand_in_paint(false, &|_| false).unwrap();
+            assert_eq!(found.paint, blue, "{:?}", order.map(|n| n.id));
         }
     }
 

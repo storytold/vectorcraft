@@ -2,7 +2,10 @@
 //! is cropped to ([`CropTo`]) and [`info`].
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
+use craft::pdf::syntax::content::TypedIter;
+use craft::pdf::syntax::content::ops::TypedInstruction;
 use craft::pdf::syntax::object::{Array, Dict, MaybeRef, Name, Object, ObjectIdentifier, Stream, dict_or_stream};
 use craft::pdf::syntax::page::Page;
 use craft::pdf::syntax::xref::XRef;
@@ -237,7 +240,25 @@ pub(crate) fn decoded_size(bytes: usize) -> String {
 /// predictors before interpretation ([`hostile`], [`crate::streams`]), retaining its stricter
 /// refusal policy alongside the shared backend's bounded decoding and construction.
 pub(crate) fn open(bytes: &[u8], password: Option<&str>) -> Result<Pdf, PdfError> {
-    open_with_options(bytes, password, &open_options())
+    open_with_options(bytes, password, &open_options(bytes.len()))
+}
+
+/// A file to read as a PDF. The reader keeps the whole file for as long as the PDF is in use.
+#[derive(Clone, Copy)]
+enum Input<'a> {
+    /// Copied for the reader.
+    Borrowed(&'a [u8]),
+    /// Held by the reader without a copy.
+    Shared(&'a Arc<Vec<u8>>),
+}
+
+impl<'a> Input<'a> {
+    fn bytes(self) -> &'a [u8] {
+        match self {
+            Self::Borrowed(bytes) => bytes,
+            Self::Shared(bytes) => bytes.as_slice(),
+        }
+    }
 }
 
 /// A PDF read and checked once ([`open_pdf`]), for reading several things from one file: the
@@ -254,6 +275,12 @@ pub struct Opened {
 /// [`info`] takes it, and on a thread with the import's stack), to read several things from.
 pub fn open_pdf(bytes: &[u8], password: Option<&str>) -> Result<Opened, PdfError> {
     vectorcraft_doc::depth::with_deep_stack(|| open(bytes, password)).map(|pdf| Opened { pdf })
+}
+
+/// [`open_pdf`] of a file the caller shares: the reader holds `bytes` itself, where [`open_pdf`] makes
+/// a copy of the whole file for it.
+pub fn open_shared_pdf(bytes: &Arc<Vec<u8>>, password: Option<&str>) -> Result<Opened, PdfError> {
+    vectorcraft_doc::depth::with_deep_stack(|| open_input(Input::Shared(bytes), password, &open_options(bytes.len()))).map(|pdf| Opened { pdf })
 }
 
 impl Opened {
@@ -338,10 +365,22 @@ impl Opened {
     }
 
     /// Does any page state where its art is, by an art, trim or bleed box? The notice that an `.ai`
-    /// saved without its PDF part shows in place of its art states none, and its fonts aren't the
-    /// art's.
+    /// saved without its PDF part shows in place of its art states no place of its own, and its fonts
+    /// aren't the art's.
     pub fn states_art(&self) -> bool {
         self.pdf.pages().iter().any(|p| states_art(p))
+    }
+
+    /// Can an import of the `pages` (0-based; `None`: every page) fail with [`PdfError::PlaceholderOnly`]?
+    /// Each of them then carries the `.ai` form of the editing data and states no box for its art. The
+    /// import also fails only when they hold nothing but text, which this doesn't read.
+    pub fn may_be_placeholder(&self, pages: Option<&[usize]>) -> bool {
+        let all = self.pdf.pages();
+        let notice = |page: &Page<'_>| has_private_data(page) && !states_art(page);
+        match pages {
+            Some(pages) => pages.iter().filter_map(|&n| all.get(n)).all(notice),
+            None => all.iter().all(notice),
+        }
     }
 
     /// How many pages the PDF has, as [`info`] lists them.
@@ -410,18 +449,23 @@ pub struct TrimPages {
 }
 
 /// The shared reader's options: files of any size are accepted. Ordinary stream decoding uses the shared reader's immutable per-document limits, and its input
-/// copy is fallible. One image may decode to the bytes and pixels of
-/// [`crate::streams::image_limits`] for this build, past the shared reader's defaults.
-pub(crate) fn open_options() -> craft::pdf::OpenOptions {
-    let (bytes, pixels) = crate::streams::image_limits(crate::streams::LARGE_IMAGES);
+/// copy is fallible. One image of a file of `len` bytes may decode to the bytes and pixels of
+/// [`crate::streams::image_limits_for`], past the shared reader's defaults.
+pub(crate) fn open_options(len: usize) -> craft::pdf::OpenOptions {
+    let (bytes, pixels) = crate::streams::image_limits_for(len);
     let decode_limits = craft::pdf::syntax::DecodeLimits::default().with_max_decoded_image(bytes).with_max_image_pixels(pixels);
     craft::pdf::OpenOptions { max_input_bytes: usize::MAX, decode_limits }
 }
 
 pub(crate) fn open_with_options(bytes: &[u8], password: Option<&str>, options: &craft::pdf::OpenOptions) -> Result<Pdf, PdfError> {
+    open_input(Input::Borrowed(bytes), password, options)
+}
+
+/// [`open_with_options`] of `input`.
+fn open_input(input: Input<'_>, password: Option<&str>, options: &craft::pdf::OpenOptions) -> Result<Pdf, PdfError> {
     // Twice: looking at every object makes the reader repair a damaged table of objects (once
     // only), and the objects are other ones after that.
-    open_structural_with_options(bytes, password, options).and_then(|pdf| match (0..2).find_map(|_| hostile(&pdf)) {
+    open_structural_input(input, password, options).and_then(|pdf| match (0..2).find_map(|_| hostile(&pdf)) {
         Some(why) => Err(PdfError::Parse(why)),
         None => Ok(pdf),
     })
@@ -460,6 +504,12 @@ pub fn reads_of_since(bytes: &[u8], mark: u64) -> usize {
 /// table of objects and its page tree, and nothing on a page is read. For reading one object that
 /// is checked on its own ([`illustrator_data_without_pdf_part`]), never for importing a page.
 fn open_structural_with_options(bytes: &[u8], password: Option<&str>, options: &craft::pdf::OpenOptions) -> Result<Pdf, PdfError> {
+    open_structural_input(Input::Borrowed(bytes), password, options)
+}
+
+/// [`open_structural_with_options`] of `input`.
+fn open_structural_input(input: Input<'_>, password: Option<&str>, options: &craft::pdf::OpenOptions) -> Result<Pdf, PdfError> {
+    let bytes = input.bytes();
     #[cfg(any(test, feature = "read-count"))]
     if let Ok(mut reads) = READS.lock() {
         let n = reads.0;
@@ -473,7 +523,10 @@ fn open_structural_with_options(bytes: &[u8], password: Option<&str>, options: &
         return Err(PdfError::Parse(STREAM_NOTE.into()));
     }
     let password = password.unwrap_or_default();
-    let read = |pw: &str| craft::pdf::open_slice_with_options(bytes, Some(pw), options);
+    let read = |pw: &str| match input {
+        Input::Borrowed(bytes) => craft::pdf::open_slice_with_options(bytes, Some(pw), options),
+        Input::Shared(bytes) => craft::pdf::open_with_options(Arc::clone(bytes), Some(pw), options),
+    };
     read(password)
         .or_else(|e| match e {
             // The reader takes only the open password of RC4 and 128-bit AES files: the
@@ -625,7 +678,7 @@ pub fn illustrator_data_without_pdf_part(bytes: &[u8], password: Option<&str>) -
 /// when the file can't be opened or has no private data, `Err` (for a note, such as "it is larger
 /// than 256 MB") when it has private data that can't be read.
 pub fn read_illustrator_data_without_pdf_part(bytes: &[u8], password: Option<&str>) -> Result<Option<IllustratorData>, String> {
-    let Ok(pdf) = open_structural_with_options(bytes, password, &open_options()) else { return Ok(None) };
+    let Ok(pdf) = open_structural_with_options(bytes, password, &open_options(bytes.len())) else { return Ok(None) };
     let Some(data) = read_private_data(&pdf)? else { return Ok(None) };
     Ok(with_first_page(&pdf, data))
 }
@@ -639,7 +692,26 @@ pub fn read_illustrator_data_without_pdf_part_with<T>(
     password: Option<&str>,
     read: impl FnOnce(&mut dyn std::io::Read) -> T,
 ) -> Result<Option<IllustratorData<T>>, String> {
-    let Ok(pdf) = open_structural_with_options(bytes, password, &open_options()) else { return Ok(None) };
+    illustrator_data_of_input(Input::Borrowed(bytes), password, read)
+}
+
+/// [`read_illustrator_data_without_pdf_part_with`] of a file the caller shares: the reader holds
+/// `bytes` itself, without a copy of the whole file, until the private data is read.
+pub fn read_shared_illustrator_data_without_pdf_part_with<T>(
+    bytes: &Arc<Vec<u8>>,
+    password: Option<&str>,
+    read: impl FnOnce(&mut dyn std::io::Read) -> T,
+) -> Result<Option<IllustratorData<T>>, String> {
+    illustrator_data_of_input(Input::Shared(bytes), password, read)
+}
+
+/// [`read_illustrator_data_without_pdf_part_with`] of `input`.
+fn illustrator_data_of_input<T>(
+    input: Input<'_>,
+    password: Option<&str>,
+    read: impl FnOnce(&mut dyn std::io::Read) -> T,
+) -> Result<Option<IllustratorData<T>>, String> {
+    let Ok(pdf) = open_structural_input(input, password, &open_options(input.bytes().len())) else { return Ok(None) };
     let Some(data) = streamed_private_data(&pdf, read)? else { return Ok(None) };
     Ok(with_first_page(&pdf, data))
 }
@@ -754,7 +826,12 @@ pub fn has_illustrator_data(bytes: &[u8], password: Option<&str>) -> bool {
 
 /// [`has_illustrator_data`] of a parsed PDF.
 fn has_private_data_keys(pdf: &Pdf) -> bool {
-    pdf.pages().first().is_some_and(|p| piece_info_has(p, &[b"AIPrivateData", b"AIPDFPrivateData"]))
+    pdf.pages().first().is_some_and(has_editing_data)
+}
+
+/// Does `page` carry the editing data of the art in either form ([`has_illustrator_data`])?
+pub(crate) fn has_editing_data(page: &Page<'_>) -> bool {
+    piece_info_has(page, &[b"AIPrivateData", b"AIPDFPrivateData"])
 }
 
 /// `stream` decoded, up to `most` bytes: the decoder is run here rather than by the PDF reader's
@@ -822,10 +899,68 @@ pub(crate) fn has_private_data(page: &Page<'_>) -> bool {
 
 /// Does `page` state where its art is: an art, trim or bleed box (ISO 32000-1 §14.11.2, the
 /// extent of the page's meaningful content and of the finished page)? A page written from an
-/// artboard has them; the notice a file saved without its PDF part shows instead of its art is
-/// the same page whatever the document, with no art to state the place of.
+/// artboard has them. The notice a file saved without its PDF part shows instead of its art states
+/// no place of art: it has no box, or the boxes of the art it stands in for ([`repeats_a_notice`]).
 pub(crate) fn states_art(page: &Page<'_>) -> bool {
-    [&b"ArtBox"[..], b"TrimBox", b"BleedBox"].iter().any(|k| page.raw().get::<[f32; 4]>(*k).is_some())
+    [&b"ArtBox"[..], b"TrimBox", b"BleedBox"].iter().any(|k| page.raw().get::<[f32; 4]>(*k).is_some()) && !repeats_a_notice(page)
+}
+
+/// The number of times the notice of a file saved without its PDF part is drawn over a page with boxes.
+const NOTICE_DRAWS: usize = 8;
+
+/// The most content [`repeats_a_notice`] reads of a page: a notice's takes under 500 bytes.
+const NOTICE_CONTENT: usize = 4096;
+
+/// Does `page`, which holds an editor's private data, draw one form of type [`NOTICE_DRAWS`] times and
+/// nothing else, as the notice of a file saved without its PDF part does to cover its page? The form is
+/// the page's only resource, has no transparency group and has its box centered on its origin, and each
+/// time it is drawn upside down, in two columns of four. A page of art names more resources (the layers its
+/// art is on, its fonts or its colors), and copies of a label on it stand as the label does.
+fn repeats_a_notice(page: &Page<'_>) -> bool {
+    if !has_private_data(page) {
+        return false;
+    }
+    let Some(resources) = page.raw().get::<Dict<'_>>(b"Resources") else { return false };
+    if resources.keys().any(|k| !matches!(k.as_ref(), b"XObject" | b"ProcSet")) {
+        return false;
+    }
+    let Some(objects) = resources.get::<Dict<'_>>(b"XObject").filter(|d| d.len() == 1) else { return false };
+    let Some(form) = objects.keys().next().and_then(|name| objects.get::<Stream<'_>>(name.as_ref())) else { return false };
+    let dict = form.dict();
+    let is_form = dict.get::<Name<'_>>(b"Subtype").is_some_and(|n| n.as_ref() == b"Form");
+    let sets_type = dict.get::<Dict<'_>>(b"Resources").is_some_and(|r| r.contains_key(b"Font") && !r.contains_key(b"XObject"));
+    let centered = dict.get::<[f32; 4]>(b"BBox").is_some_and(|[x0, y0, x1, y1]| (x0 + x1).abs() < 0.1 && (y0 + y1).abs() < 0.1);
+    let turned = dict.get::<[f64; 6]>(b"Matrix").is_some_and(|m| m != Affine::IDENTITY.as_coeffs());
+    if !is_form || !sets_type || !centered || turned || dict.contains_key(b"Group") || dict.contains_key(b"OC") {
+        return false;
+    }
+    let Some(content) = page.raw().get::<Stream<'_>>(b"Contents").and_then(|s| inflated(&s, NOTICE_CONTENT).ok()) else { return false };
+    let Some(places) = form_draws(&content, &objects) else { return false };
+    let distinct = |i: usize| places.iter().map(|m| m[i].to_bits()).collect::<HashSet<_>>().len();
+    places.len() == NOTICE_DRAWS && places.iter().all(|m| m[..4] == [1.0, 0.0, 0.0, -1.0]) && (distinct(4), distinct(5)) == (2, 4)
+}
+
+/// The transformation matrix each draw of one of `objects` has in `content`, from every `cm` in effect there
+/// (ISO 32000-1 §8.4.2 and §8.4.4). `None` when `content` does more than clip and draw them, each placed by
+/// one `cm` of its own.
+fn form_draws(content: &[u8], objects: &Dict<'_>) -> Option<Vec<[f64; 6]>> {
+    let (mut ctm, mut saved, mut draws, mut own) = (Affine::IDENTITY, vec![], vec![], vec![]);
+    let mut ops = TypedIter::new(content);
+    while let Some(op) = ops.next() {
+        match op {
+            TypedInstruction::XObject(x) if objects.contains_key(x.0) => draws.push(ctm.as_coeffs()),
+            TypedInstruction::Transform(t) => {
+                let m = crate::import_scan::cm_matrix(&t);
+                own.push(m.as_coeffs());
+                ctm *= m;
+            }
+            TypedInstruction::SaveState(_) => saved.push(ctm),
+            TypedInstruction::RestoreState(_) => ctm = saved.pop().unwrap_or(ctm),
+            TypedInstruction::RectPath(_) | TypedInstruction::ClipNonZero(_) | TypedInstruction::EndPath(_) | TypedInstruction::TextLeading(_) => {}
+            _ => return None,
+        }
+    }
+    (draws == own).then_some(draws)
 }
 
 /// Does `page`'s `PieceInfo` hold a key starting with one of `prefixes`, up to four dictionaries in?
@@ -855,11 +990,11 @@ mod tests {
     fn reads_since_a_mark_leave_out_earlier_reads_at_the_same_address() {
         let bytes = b"not a pdf".to_vec();
         let start = super::read_mark();
-        let _ = super::open_structural_with_options(&bytes, None, &super::open_options());
+        let _ = super::open_structural_with_options(&bytes, None, &super::open_options(bytes.len()));
         let mark = super::read_mark();
         assert_eq!(super::reads_of_since(&bytes, start), 1, "the read from the start");
         assert_eq!(super::reads_of_since(&bytes, mark), 0, "the read before the mark");
-        let _ = super::open_structural_with_options(&bytes, None, &super::open_options());
+        let _ = super::open_structural_with_options(&bytes, None, &super::open_options(bytes.len()));
         assert_eq!(super::reads_of_since(&bytes, mark), 1, "the read after the mark");
     }
 }

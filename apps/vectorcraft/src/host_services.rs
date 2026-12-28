@@ -2,14 +2,16 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use craft::artcraft_account::{AccountConfig, ArtCraftAccount};
+use craft::artcraft_account::generate::Folders;
+use craft::artcraft_account::{AccountConfig, ArtCraftAccount, SuiteStore};
 use craft::artcraft_ui::Installation;
 use craft::dialogs::ShowHook;
 use craft::dialogs::service::{ExtensionPolicy, FilePanels, FileService};
 use craft::host::Wake;
 use craft::platform::clipboard::ClipboardBackend;
-use craft::suite_account::paths;
+use craft::suite_account::{Keychain, Store, paths};
 use craft::ui::runtime::pen::PenSource;
+use vectorcraft_ui_egui::OpenedFile;
 use vectorcraft_ui_egui::artcraft_account::{ArtCraftHost, SharedStore};
 use vectorcraft_ui_egui::hang_beacon::{Activity, BEACON, Beacon};
 
@@ -866,7 +868,7 @@ fn read_file_refuses_what_is_not_a_regular_file() {
     assert!(read_file("/dev/zero").is_err());
 }
 
-fn open_reader(path: &str) -> Result<Box<dyn std::io::Read>, String> {
+fn open_reader(path: &str) -> Result<OpenedFile, String> {
     if !std::fs::metadata(path).map_err(|e| e.to_string())?.is_file() {
         return Err(format!("{path}: not a file"));
     }
@@ -874,7 +876,7 @@ fn open_reader(path: &str) -> Result<Box<dyn std::io::Read>, String> {
     if !file.metadata().map_err(|e| e.to_string())?.is_file() {
         return Err(format!("{path}: not a file"));
     }
-    Ok(Box::new(file))
+    Ok(OpenedFile::new(file, path))
 }
 
 /// Read the first `max` bytes of a file (all of it when it is shorter), and nothing past them. Only
@@ -882,7 +884,7 @@ fn open_reader(path: &str) -> Result<Box<dyn std::io::Read>, String> {
 fn read_file_head(path: &str, max: usize) -> Result<Vec<u8>, String> {
     use std::io::Read;
     let mut out = vec![];
-    open_reader(path)?.take(max as u64).read_to_end(&mut out).map_err(|e| e.to_string())?;
+    open_reader(path)?.reader.take(max as u64).read_to_end(&mut out).map_err(|e| e.to_string())?;
     Ok(out)
 }
 
@@ -922,13 +924,22 @@ fn write_new_file(path: &str, bytes: &[u8]) -> Result<bool, String> {
 pub(crate) fn services(window: Parent) -> Services {
     let probe_window = window.clone();
     let print = printing::SystemPrint::new(&window);
+    #[cfg(unix)]
+    let clipboard_offer = Some(clipboard::offer_capture(window.clone()));
+    #[cfg(target_os = "macos")]
+    let drag_window = window.clone();
     Services {
+        // Art dragged out of the app's windows, with the formats Copy offers.
+        #[cfg(target_os = "macos")]
+        drag_out: Some(super::mac_drag::source(drag_window)),
         // Every format Copy offers and Paste reads. Its calls are marked for the hang report (`hang_watch`).
         clipboard: Some(Box::new(vectorcraft_ui_egui::hang_beacon::Marked(clipboard::system_clipboard(window)))),
         #[cfg(windows)]
         clipboard_read_later: Some(Box::new(clipboard::prepare_paste)),
         #[cfg(windows)]
         clipboard_check: Some(Box::new(clipboard::check_clipboard)),
+        #[cfg(unix)]
+        clipboard_offer,
         #[cfg(target_os = "macos")]
         clipboard_changes: Some(Box::new(clipboard::change_count)),
         // Linux checks whether Paste has something to take on a background thread: an X11 clipboard
@@ -940,6 +951,7 @@ pub(crate) fn services(window: Parent) -> Services {
             .then(|| Box::new(move || clipboard::system_clipboard(probe_window)) as Box<dyn FnOnce() -> Box<dyn ClipboardBackend> + Send>),
         read: Some(Box::new(read_file)),
         open_reader: Some(Box::new(open_reader)),
+        open_source: Some(Box::new(|p: &str| fileio::OpenFile::open(std::path::Path::new(p)))),
         // Load Actions… refuses a file over its size limit without reading all of it.
         read_head: Some(Box::new(read_file_head)),
         write: Some(Box::new(write_file)),
@@ -949,7 +961,7 @@ pub(crate) fn services(window: Parent) -> Services {
         write_new: Some(std::sync::Arc::new(write_new_file)),
         save_write: Some(std::sync::Arc::new(fileio::write_save_file)),
         save_stream: Some(std::sync::Arc::new(fileio::write_save_file_with)),
-        // Native saves stream into the file as they are encoded.
+        // Streams native saves and exports to disk.
         stream_shared: Some(std::sync::Arc::new(|p: &str, fill: &mut dyn FnMut(&mut dyn std::io::Write) -> std::io::Result<()>| {
             fileio::write_file_with(p, fill).map_err(|e| e.to_string())
         })),
@@ -991,7 +1003,29 @@ pub(crate) fn artcraft() -> Option<ArtCraftHost> {
         }
     };
     let (folder, installation) = sign_in_folder(paths::resolve(&paths::Probe::default()), crate::prefs_dir::profile::portable_dir());
-    Some(ArtCraftHost { account, store: Arc::new(SharedStore::at(folder)), open_page: Arc::new(opens_in_browser), installation })
+    let folders = picture_folders(folder.clone(), dirs::picture_dir());
+    Some(ArtCraftHost { account, store: Arc::new(SharedStore::at(folder)), open_page: Arc::new(opens_in_browser), installation, folders })
+}
+
+/// Where the pictures made at ArtCraft go: the ArtCraft folder in the system's `pictures` folder, or without one a folder
+/// beside their records. The records are in the `suite` folder of the sign-in, and without it no picture can be made.
+fn picture_folders(suite: Option<PathBuf>, pictures: Option<PathBuf>) -> Option<Folders> {
+    let mut folders = Folders::in_suite(&SuiteStore::new(Store::at(suite, Keychain)), "vectorcraft", PathBuf::new())?;
+    folders.pictures = pictures.map_or_else(|| folders.records.join("pictures"), |pictures| pictures.join("ArtCraft"));
+    Some(folders)
+}
+
+#[cfg(test)]
+#[test]
+fn generated_pictures_go_to_the_pictures_folder_or_beside_their_records() {
+    let suite = || Some(PathBuf::from("/home/artcraft"));
+    let own = picture_folders(suite(), Some("/home/me/Pictures".into())).unwrap();
+    assert!(own.records.starts_with("/home/artcraft"));
+    assert_eq!(own.pictures, std::path::Path::new("/home/me/Pictures/ArtCraft"));
+    let beside = picture_folders(suite(), None).unwrap();
+    assert_eq!(beside.records, own.records);
+    assert!(beside.pictures.starts_with(&own.records) && beside.pictures != own.records);
+    assert!(picture_folders(None, Some("/home/me/Pictures".into())).is_none());
 }
 
 /// The folder of the account list and which Craft apps use it. A copy with `portable` settings keeps the list beside
@@ -1141,35 +1175,81 @@ fn launch_application(app: &std::path::Path, path: &str) -> Result<bool, String>
     #[cfg(target_os = "macos")]
     {
         const WAIT: std::time::Duration = std::time::Duration::from_secs(2);
-        let fail = |why: String| format!("can't open {path} in {}: {why}", app.display());
-        let mut child = c.stderr(std::process::Stdio::piped()).spawn().map_err(|e| fail(e.to_string()))?;
-        let started = std::time::Instant::now();
-        loop {
-            match child.try_wait() {
-                Ok(Some(status)) if status.success() => return Ok(true),
-                Ok(Some(status)) => {
-                    let mut why = String::new();
-                    if let Some(mut err) = child.stderr.take() {
-                        // Best effort: without its message the exit status says why.
-                        let _ = std::io::Read::read_to_string(&mut err, &mut why);
-                    }
-                    let why = why.trim().to_string();
-                    return Err(fail(if why.is_empty() { status.to_string() } else { why }));
-                }
-                Ok(None) if started.elapsed() < WAIT => std::thread::sleep(std::time::Duration::from_millis(20)),
-                Ok(None) => {
-                    // Reaped off the UI thread once it ends.
-                    std::thread::spawn(move || {
-                        let _ = child.wait();
-                    });
-                    return Ok(true);
-                }
-                Err(e) => return Err(fail(e.to_string())),
-            }
-        }
+        let reaper = std::thread::Builder::new().name("process reaper".into());
+        launch_within(&mut c, WAIT, reaper).map(|()| true).map_err(|why| format!("can't open {path} in {}: {why}", app.display()))
     }
     #[cfg(not(target_os = "macos"))]
     spawn_detached(&mut c).map(|_| true).map_err(|e| format!("can't open {path} in {}: {e}", app.display()))
+}
+
+/// Starts `c` and waits up to `most` for it to fail. The error is what it wrote to stderr, else its
+/// exit status. A process that still runs after `most` has not failed and is left to run. As in
+/// [`spawn_detached`], a thread waits for the process. It reads stderr to its end first, so a process
+/// that ended while another one it started still holds its stderr counts as running. `reaper` makes
+/// that thread before `c` starts: when the system does not start it, `c` is not started either.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn launch_within(c: &mut std::process::Command, most: std::time::Duration, reaper: std::thread::Builder) -> Result<(), String> {
+    use std::sync::mpsc::{RecvTimeoutError, channel};
+    let (send, receive) = channel::<std::process::Child>();
+    let (tell, ended) = channel();
+    reaper
+        .spawn(move || {
+            if let Ok(child) = receive.recv() {
+                // Nobody listens once `most` is over.
+                let _ = tell.send(child.wait_with_output());
+            }
+        })
+        .map_err(|e| e.to_string())?;
+    let child = c.stderr(std::process::Stdio::piped()).spawn().map_err(|e| e.to_string())?;
+    // The reaper holds the receiver until it gets the child, so this send always arrives.
+    let _ = send.send(child);
+    match ended.recv_timeout(most) {
+        Ok(Ok(end)) if end.status.success() => Ok(()),
+        Ok(Ok(end)) => {
+            let why = String::from_utf8_lossy(&end.stderr);
+            let why = why.trim();
+            Err(if why.is_empty() { end.status.to_string() } else { why.to_string() })
+        }
+        Ok(Err(e)) => Err(e.to_string()),
+        Err(RecvTimeoutError::Timeout) => Ok(()),
+        Err(e @ RecvTimeoutError::Disconnected) => Err(e.to_string()),
+    }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn a_launch_fails_by_its_exit_status_and_not_by_staying() {
+    let run = |script: &str, input: std::process::Stdio, most: std::time::Duration| {
+        let mut c = std::process::Command::new("sh");
+        launch_within(c.arg("-c").arg(script).stdin(input), most, std::thread::Builder::new())
+    };
+    let long = std::time::Duration::from_secs(60);
+    assert_eq!(run("exit 0", std::process::Stdio::null(), long), Ok(()));
+    assert_eq!(run("echo no such app >&2; exit 1", std::process::Stdio::null(), long), Err("no such app".to_string()));
+    // More than a pipe holds.
+    let much = run("head -c 200000 /dev/zero | tr '\\0' x >&2; exit 1", std::process::Stdio::null(), long);
+    assert_eq!(much.unwrap_err().len(), 200_000);
+    // With nothing on stderr the exit status is the message.
+    assert!(run("exit 3", std::process::Stdio::null(), long).unwrap_err().contains('3'));
+    // It waits for its input, which ends when `keep` is dropped.
+    let (input, keep) = std::io::pipe().unwrap();
+    assert_eq!(run("read line; exit 3", input.into(), std::time::Duration::ZERO), Ok(()));
+    drop(keep);
+}
+
+#[cfg(all(test, unix, target_pointer_width = "64"))]
+#[test]
+fn a_launch_without_a_thread_to_wait_for_it_is_an_error_and_starts_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let launch = |reaper| {
+        let mut missing = std::process::Command::new(dir.path().join("missing"));
+        launch_within(&mut missing, std::time::Duration::from_secs(60), reaper).unwrap_err()
+    };
+    let not_found = launch(std::thread::Builder::new());
+    // (No system has room for a stack this large.)
+    let no_thread = launch(std::thread::Builder::new().stack_size(1 << 62));
+    // The thread's error, so the missing program was not tried.
+    assert_ne!(no_thread, not_found);
 }
 
 /// PhotoCraft where it is installed: the first of [`photocraft_candidates`] that is an application.

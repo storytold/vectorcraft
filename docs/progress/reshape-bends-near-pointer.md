@@ -1,0 +1,3 @@
+# Preference for bending segments most near the pointer
+
+Dragging a curved segment moves both of its handles alike, wherever it is grabbed. With Preferences › Selection & Anchor Display › Bend Segments Most Near the Pointer (`reshapeBendsNearPointer`), VectorCraft's own preference, off by default, the handle nearer the pointer moves more, as Smart Pen's `free` mode does. It applies to Direct Selection, the Anchor Point tool, the Pen with Alt and blend spines. Straight segments bend as before, and Keep Handle Angles When Reshaping Segments and Shift win over it. `path.reshapeSegment` and `object.blend.spine.reshapeSegment` take it as `nearPointer`.

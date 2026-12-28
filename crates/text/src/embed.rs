@@ -3,9 +3,16 @@
 
 use std::borrow::Cow;
 
-use skrifa::MetadataProvider;
+use craft_font_cmap::CharacterMap;
+use skrifa::instance::{LocationRef, Size};
 use skrifa::raw::TableProvider;
+use skrifa::raw::tables::head::MacStyle;
 use skrifa::raw::types::Tag;
+use skrifa::{GlyphId, MetadataProvider};
+use write_fonts::dump_table;
+use write_fonts::tables::os2::{Os2, SelectionFlags};
+use write_fonts::tables::post::Post;
+use write_fonts::types::{FWord, Version16Dot16};
 
 use crate::FontFace;
 pub(crate) use crate::sfnt::cmap;
@@ -38,6 +45,19 @@ impl Embedding {
     }
 }
 
+/// The license flags (OS/2 `fsType`) of `a` and `b` that allow less: a restricted font beats one
+/// that may be embedded whole, which beats one that may be embedded as a subset; `a` when they
+/// allow the same. A font without flags reads as print and preview (4), as a font built from it
+/// does ([`crate::build_file_font`]).
+pub fn stricter_fs_type(a: Option<u16>, b: Option<u16>) -> Option<u16> {
+    let rank = |f: Option<u16>| match Embedding::from_fs_type(f.unwrap_or(4)) {
+        Embedding::Subset => 0,
+        Embedding::Whole => 1,
+        Embedding::Forbidden => 2,
+    };
+    if rank(b) > rank(a) { b } else { a }
+}
+
 /// A font file a document carries.
 #[derive(Clone, Debug)]
 pub struct EmbeddedFont {
@@ -52,29 +72,47 @@ pub struct EmbeddedFont {
 
 const CMAP: Tag = Tag::new(b"cmap");
 const OS2: Tag = Tag::new(b"OS/2");
+const POST: Tag = Tag::new(b"post");
+/// The length of a version 0 `OS/2` table.
+const OS2_LEN: usize = 78;
+/// The length of the header of a `post` table.
+const POST_LEN: usize = 32;
+/// The version of a `post` table with a list of glyph names.
+const POST_V2: [u8; 4] = [0, 2, 0, 0];
+
+/// The embedding permissions (`fsType`) of `font`'s `OS/2` table, also of one that ends before the
+/// last field of version 0, as those of some old Mac fonts do. `None` when it has no such table or
+/// the table ends before them.
+pub fn fs_type_of(font: &skrifa::FontRef<'_>) -> Option<u16> {
+    let table = font.table_data(OS2)?;
+    Some(u16::from_be_bytes(table.as_bytes().get(8..10)?.try_into().ok()?))
+}
 
 impl FontFace {
     /// What the face's licence allows (a face without an `OS/2` table states no restriction).
     pub fn embedding(&self) -> Embedding {
-        self.skrifa().and_then(|f| f.os2().ok()).map_or(Embedding::Subset, |os2| Embedding::from_fs_type(os2.fs_type()))
+        Embedding::from_fs_type(self.fs_type())
     }
 
     /// The face as a font file to embed: the glyphs of `chars` alone when its licence allows
     /// subsetting, else the whole face. Ligatures, kerning and other layout features are left out
     /// of subsets (viewers draw each character's own glyph). A named instance of a variable font
     /// ([`FontFace::variations`]) is embedded as a static font of that instance (the variable file
-    /// would show its default instance), CFF2 outlines becoming TrueType ones. `None` when the
-    /// licence forbids embedding or the font can't be read.
+    /// would show its default instance), CFF2 outlines becoming TrueType ones. A face that maps its
+    /// characters only in a Mac Roman table, which browsers refuse, gets a Unicode `cmap`, also
+    /// when it is embedded whole. One without an `OS/2` or `post` table, or with one too short,
+    /// gets that table: browsers refuse a font without them. `None` when the licence forbids
+    /// embedding or the font can't be read.
     pub fn embed(&self, chars: &[char]) -> Option<EmbeddedFont> {
         let font = self.skrifa()?;
         let cff = [b"CFF ", b"CFF2"].iter().any(|t| font.table_data(Tag::new(t)).is_some());
-        let whole = || Some(EmbeddedFont { data: sfnt(font.table_directory.sfnt_version(), tables(&font))?, cff, subset: false });
+        let whole = || Some(EmbeddedFont { data: sfnt(font.table_directory.sfnt_version(), whole_tables(&font))?, cff, subset: false });
         let instance = !self.variations().is_empty();
         match self.embedding() {
             Embedding::Forbidden => None,
             // Every glyph of the instance, keeping their ids.
             Embedding::Whole if instance => {
-                let all: Vec<char> = font.charmap().mappings().filter_map(|(c, _)| char::from_u32(c)).collect();
+                let all: Vec<char> = CharacterMap::new(&font).mappings().filter_map(|(c, _)| char::from_u32(c)).collect();
                 subset(self, &font, &all, true).map(|(data, cff)| EmbeddedFont { data, cff, subset: false })
             }
             Embedding::Whole => whole(),
@@ -87,6 +125,35 @@ impl FontFace {
             },
         }
     }
+
+    /// The font file to take a subset of the face from, and the face's index in it: the face's own
+    /// file ([`Self::file_data`]), or a copy of the face alone when its `post` table is damaged: cut
+    /// inside its header, or of version 2 without a name index for every glyph. The subsetter can fail
+    /// on such a table. The copy has one without glyph names, which keeps the header's whole fields. `None` when the copy can't be made.
+    pub fn subset_source(&self) -> Option<(Cow<'_, [u8]>, u32)> {
+        let font = self.skrifa()?;
+        let glyphs = font.maxp().map_or(0, |m| m.num_glyphs());
+        if font.table_data(POST).is_none_or(|post| post_is_whole(post.as_bytes(), glyphs)) {
+            return Some((Cow::Borrowed(self.data()), self.index()));
+        }
+        let mut tables = tables(&font);
+        put(&mut tables, POST, Cow::Owned(nameless_post(&font)?));
+        Some((Cow::Owned(sfnt(font.table_directory.sfnt_version(), tables)?), 0))
+    }
+}
+
+/// Whether the `post` table `post` of a font with `glyphs` glyphs has every field of its header and,
+/// in version 2, a name index for every glyph.
+fn post_is_whole(post: &[u8], glyphs: u16) -> bool {
+    if post.len() < POST_LEN {
+        return false;
+    }
+    if !post.starts_with(&POST_V2) {
+        return true;
+    }
+    let Some((count, indices)) = post.get(POST_LEN..).and_then(|names| names.split_first_chunk::<2>()) else { return false };
+    let count = u16::from_be_bytes(*count);
+    count >= glyphs && indices.len() >= 2 * usize::from(count)
 }
 
 /// Every table of `font`, by tag.
@@ -95,11 +162,130 @@ fn tables<'a>(font: &skrifa::FontRef<'a>) -> Vec<([u8; 4], Cow<'a, [u8]>)> {
     records.filter_map(|r| font.table_data(r.tag()).map(|d| (r.tag().to_be_bytes(), Cow::Borrowed(d.as_bytes())))).collect()
 }
 
+/// Puts `data` in `tables` as the table `tag`, in place of one already there.
+fn put<'a>(tables: &mut Vec<([u8; 4], Cow<'a, [u8]>)>, tag: Tag, data: Cow<'a, [u8]>) {
+    let tag = tag.to_be_bytes();
+    tables.retain(|(t, _)| *t != tag);
+    tables.push((tag, data));
+}
+
+/// The `OS/2` table for a copy of `font`: its own when that has every field of version 0, else a
+/// version 0 table with the fields its own has and the others from [`default_os2`]. `None` when it
+/// needs those and `font` has no readable `head` or `hhea` table.
+pub(crate) fn os2_table<'a>(font: &skrifa::FontRef<'a>) -> Option<Cow<'a, [u8]>> {
+    instance_os2_table(font, None)
+}
+
+/// [`os2_table`] for a copy of named instance `instance` of `font`. A table too short for version 0 gets
+/// the average width, weight and style of the instance, as its own are the default instance's.
+pub(crate) fn instance_os2_table<'a>(font: &skrifa::FontRef<'a>, instance: Option<&FontFace>) -> Option<Cow<'a, [u8]>> {
+    let own = font.table_data(OS2).map_or(&[][..], |t| t.as_bytes());
+    if own.len() >= OS2_LEN {
+        return Some(Cow::Borrowed(own));
+    }
+    let mut out = dump_table(&default_os2(font, instance)?).ok()?;
+    // All but the version, in whole 16-bit words, and for an instance without `xAvgCharWidth` and
+    // `usWeightClass` (bytes 2 to 5) and `fsSelection` (bytes 62 and 63).
+    let fields = if instance.is_some() { [6..62, 64..OS2_LEN] } else { [2..62, 62..OS2_LEN] };
+    for field in fields {
+        let kept = field.start..field.end.min(own.len() & !1);
+        if let (Some(to), Some(from)) = (out.get_mut(kept.clone()), own.get(kept)) {
+            to.copy_from_slice(from);
+        }
+    }
+    Some(Cow::Owned(out))
+}
+
+/// A version 0 `OS/2` table that allows installable embedding, with `font`'s ascent, descent and
+/// line gap (`hhea`), bold and italic style (`head`), average advance width and first and last
+/// character. The weight, style and advances of a named instance are those of `instance`, as `font`'s
+/// tables have the default instance's. `None` when `font` has no readable `head` or `hhea` table.
+fn default_os2(font: &skrifa::FontRef<'_>, instance: Option<&FontFace>) -> Option<Os2> {
+    let (head, hhea) = (font.head().ok()?, font.hhea().ok()?);
+    let (ascent, descent) = (hhea.ascender().to_i16(), hhea.descender().to_i16());
+    let (weight, italic) = match instance {
+        Some(face) => (face.weight.round().clamp(1.0, 1000.0) as u16, face.italic),
+        None => (if head.mac_style().contains(MacStyle::BOLD) { 700 } else { 400 }, head.mac_style().contains(MacStyle::ITALIC)),
+    };
+    let bold = weight >= 700;
+    let part = |n: u16| i16::try_from(head.units_per_em() / n).unwrap_or(i16::MAX);
+    let metrics = font.glyph_metrics(Size::unscaled(), instance.map_or_else(LocationRef::default, FontFace::location));
+    let glyphs = 0..font.maxp().map_or(0, |m| m.num_glyphs());
+    let advances = glyphs.filter_map(|g| metrics.advance_width(GlyphId::from(g))).map(|a| a.round() as u64).filter(|a| *a > 0);
+    let (sum, count) = advances.fold((0, 0), |(sum, count), a| (sum + a, count + 1));
+    let chars = CharacterMap::new(font).mappings().map(|(c, _)| u16::try_from(c).unwrap_or(u16::MAX));
+    let (first, last) = chars.fold((u16::MAX, 0), |(first, last), c| (c.min(first), c.max(last)));
+    Some(Os2 {
+        x_avg_char_width: i16::try_from(sum.checked_div(count).unwrap_or(0)).unwrap_or(i16::MAX),
+        us_weight_class: weight,
+        y_strikeout_size: part(20),
+        y_strikeout_position: part(4),
+        fs_selection: SelectionFlags::from_bits_truncate(if bold || italic { u16::from(italic) | (u16::from(bold) << 5) } else { 0x40 }),
+        // A font that maps nothing has the first character after the last: 0 for both.
+        us_first_char_index: first.min(last),
+        us_last_char_index: last,
+        s_typo_ascender: ascent,
+        s_typo_descender: descent,
+        s_typo_line_gap: hhea.line_gap().to_i16(),
+        us_win_ascent: u16::try_from(ascent.max(head.y_max())).unwrap_or(0),
+        us_win_descent: u16::try_from(-i32::from(descent.min(head.y_min()))).unwrap_or(0),
+        ..Os2::default()
+    })
+}
+
+/// Puts a `post` table without glyph names in `tables`, a copy of `font`, unless they have one with
+/// every field of its header.
+fn add_post(tables: &mut Vec<([u8; 4], Cow<'_, [u8]>)>, font: &skrifa::FontRef<'_>) {
+    if tables.iter().any(|(tag, data)| *tag == POST.to_be_bytes() && data.len() >= POST_LEN) {
+        return;
+    }
+    if let Some(data) = nameless_post(font) {
+        put(tables, POST, Cow::Owned(data));
+    }
+}
+
+/// A `post` table without glyph names for `font`, with the header fields its own table has in full.
+fn nameless_post(font: &skrifa::FontRef<'_>) -> Option<Vec<u8>> {
+    // Thousandths of an em.
+    let em = font.head().map_or(1000, |h| i32::from(h.units_per_em()));
+    let units = |n: i32| FWord::new(i16::try_from(em * n / 1000).unwrap_or(0));
+    let post = Post { version: Version16Dot16::VERSION_3_0, underline_position: units(-75), underline_thickness: units(50), ..Post::default() };
+    let mut out = dump_table(&post).ok()?;
+    let own = font.table_data(POST).map_or(&[][..], |t| t.as_bytes());
+    // Where each field after the version ends: a field that is cut in the middle is not kept.
+    let ends = [8, 10, 12, 16, 20, 24, 28, POST_LEN];
+    if let Some(end) = ends.into_iter().rfind(|end| *end <= own.len()) {
+        let kept = POST_V2.len()..end;
+        out.get_mut(kept.clone())?.copy_from_slice(own.get(kept)?);
+    }
+    Some(out)
+}
+
+/// The tables of `font` for a copy with all its glyphs: its own, with a Unicode `cmap` in place of
+/// one that maps characters only in a Mac Roman table, and with the `OS/2` ([`os2_table`]) and
+/// `post` ([`add_post`]) tables that browsers require. A character mapped to a glyph past the font's
+/// last is left out of that `cmap`.
+fn whole_tables<'a>(font: &skrifa::FontRef<'a>) -> Vec<([u8; 4], Cow<'a, [u8]>)> {
+    let mut out = tables(font);
+    if let Some(os2) = os2_table(font) {
+        put(&mut out, OS2, os2);
+    }
+    add_post(&mut out, font);
+    if !font.charmap().has_map() {
+        let count = font.maxp().map_or(0, |m| m.num_glyphs());
+        let pairs = CharacterMap::new(font).mappings().filter_map(|(c, g)| Some((c, u16::try_from(g.to_u32()).ok().filter(|g| *g < count)?)));
+        if let (Some(unicode), Some(slot)) = (cmap(&pairs.collect::<Vec<_>>()), out.iter_mut().find(|(tag, _)| *tag == CMAP.to_be_bytes())) {
+            slot.1 = Cow::Owned(unicode);
+        }
+    }
+    out
+}
+
 /// `face` reduced to the glyphs of `chars` (every glyph, keeping their ids, when `all`), with a
-/// `cmap` mapping them and the face's `OS/2`; a named instance instanced. Returns the font and
-/// whether its outlines are CFF ones.
+/// `cmap` mapping them and the `OS/2` ([`instance_os2_table`]) and `post` ([`add_post`]) tables that browsers
+/// require; a named instance instanced. Returns the font and whether its outlines are CFF ones.
 fn subset(face: &FontFace, font: &skrifa::FontRef<'_>, chars: &[char], all: bool) -> Option<(Vec<u8>, bool)> {
-    let charmap = font.charmap();
+    let charmap = CharacterMap::new(font);
     let mut remapper = subsetter::GlyphRemapper::new();
     if all {
         for gid in 0..font.maxp().ok()?.num_glyphs() {
@@ -115,19 +301,21 @@ fn subset(face: &FontFace, font: &skrifa::FontRef<'_>, chars: &[char], all: bool
         .collect();
     map.sort_unstable();
     map.dedup_by_key(|m| m.0);
+    let (source, index) = face.subset_source()?;
     let data = if face.variations().is_empty() {
-        subsetter::subset(face.data(), face.index(), &remapper).ok()?
+        subsetter::subset(&source, index, &remapper).ok()?
     } else {
         let coords: Vec<(subsetter::Tag, f32)> = face.variations().iter().map(|(t, v)| (subsetter::Tag::new(t), *v)).collect();
-        subsetter::subset_with_variations(face.data(), face.index(), &coords, &remapper).ok()?
+        subsetter::subset_with_variations(&source, index, &coords, &remapper).ok()?
     };
     let sub = skrifa::FontRef::new(&data).ok()?;
     let cff = [b"CFF ", b"CFF2"].iter().any(|t| sub.table_data(Tag::new(t)).is_some());
     let (cmap_tag, os2_tag) = (CMAP.to_be_bytes(), OS2.to_be_bytes());
     let mut t: Vec<_> = tables(&sub).into_iter().filter(|(tag, _)| *tag != cmap_tag && *tag != os2_tag).collect();
     t.push((cmap_tag, Cow::Owned(cmap(&map)?)));
-    if let Some(os2) = font.table_data(OS2) {
-        t.push((os2_tag, Cow::Owned(os2_for(os2.as_bytes(), &map))));
+    if let Some(os2) = instance_os2_table(font, Some(face).filter(|f| !f.variations().is_empty())) {
+        t.push((os2_tag, Cow::Owned(os2_for(&os2, &map))));
     }
+    add_post(&mut t, font);
     Some((sfnt(sub.table_directory.sfnt_version(), t)?, cff))
 }

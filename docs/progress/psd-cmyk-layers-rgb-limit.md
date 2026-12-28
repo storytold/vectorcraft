@@ -1,0 +1,1 @@
+When a CMYK PSD or PSB is opened or placed with its layers, an opaque layer or a solid color fill over the canvas whose inks don't fit in memory is read as RGB only up to 2 GiB (512 MiB in the web app), also on a computer where one image may take more. Tests: `cmyk_layers_past_the_usual_limit_are_not_read_in_rgb` in `crates/import/src/tests_psdlayers.rs`.

@@ -27,6 +27,7 @@ craft-cdr = { workspace = true }
 craft-codepage = { workspace = true }
 # `.pcraft` documents opened and placed as images (pcraftread.rs).
 craft-doc = { workspace = true }
+craft-docpath = { workspace = true }
 craft-geom = { workspace = true }
 craft-image-codecs = { workspace = true }
 craft-pathops = { workspace = true }
@@ -38,7 +39,6 @@ vectorcraft-engine-base = { workspace = true }
 vectorcraft-freehand = { workspace = true }
 vectorcraft-render = { workspace = true }
 vectorcraft-text = { workspace = true }
-vectorcraft-zip = { workspace = true }
 flate2 = { workspace = true }
 image = { workspace = true }
 jxl-color = { workspace = true }
@@ -69,7 +69,12 @@ vectorcraft-text = { workspace = true, features = ["bundled-fonts", "test-fonts"
 # The archive reader of the `.pcraft` tests.
 vectorcraft-zip = { workspace = true, features = ["test-access"] }
 craft-cdr = { workspace = true, features = ["synth"] }
-# JPEG XL files for the `.jxl` tests.
+# The PNG files of the FreeHand tests.
+crc32fast = { workspace = true }
+# Files on disk for the tests of the readers that take parts of them.
+tempfile = "3"
+# JPEG XL files for the `.jxl` tests. craft-jxl writes the ones with an ICC profile.
+craft-jxl = { workspace = true }
 zune-core = { workspace = true }
 zune-jpegxl = { workspace = true }
 

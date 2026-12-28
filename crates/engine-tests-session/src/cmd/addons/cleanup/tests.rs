@@ -320,6 +320,25 @@ fn each_check_finds_and_fixes_its_issue_and_leaves_clean_art_alone() {
     }
 }
 
+/// With Don't Fill Open Paths on, a fill that is not drawn is no issue, and closing the path would
+/// make it draw. The path stays in the document, since it keeps the fill.
+#[test]
+fn an_open_path_whose_fill_is_hidden_is_neither_closed_nor_removed() {
+    let mut s = session();
+    make_issue(&mut s, "filledOpenPaths");
+    select(&mut s, &[]);
+    assert_eq!(found(&mut s, "filledOpenPaths", "document"), 1);
+    s.execute("document.setup", &json!({"dontFillOpenPaths": true})).unwrap();
+    for kind in ["filledOpenPaths", "unpainted"] {
+        assert_eq!(found(&mut s, kind, "document"), 0, "{kind}");
+    }
+    let (before, steps) = (s.doc().unwrap().doc.layers.clone(), undo_steps(&s));
+    let kinds = json!({"kinds": ["filledOpenPaths", "unpainted"], "scope": "document"});
+    assert_eq!(s.execute("addon.cleanup.fix", &kinds).unwrap()["total"], 0);
+    assert!(s.doc().unwrap().doc.layers == before);
+    assert_eq!(undo_steps(&s), steps);
+}
+
 /// A clip group whose clipping path lies away from its art is needless though the clipping path
 /// also holds a symbol instance over the art, which adds nothing to the region. So is one whose
 /// clipping path is that instance alone.
@@ -599,6 +618,61 @@ fn art_with_a_clip_that_cannot_be_measured_is_kept() {
     }
 }
 
+/// Art in a symbol or an Intertwine is kept when the clipping path there is a Repeater whose boundary's
+/// Transform effect moves the region onto the artboard. Without that effect, or with the Repeater hidden
+/// beside the path that clips, the art does not show.
+#[test]
+fn art_clipped_by_a_distorted_repeater_is_kept() {
+    use std::sync::Arc;
+    use vectorcraft_doc::{Effect, RepeatKind, RepeatSpec, repeater::BoundaryDistortion};
+
+    for in_symbol in [false, true] {
+        for (distorted, hidden) in [(false, false), (true, false), (true, true)] {
+            let mut s = session();
+            let mask = rect(&mut s, 600.0, 0.0, 20.0, 20.0);
+            let art = rect(&mut s, 0.0, 0.0, 30.0, 30.0);
+            let group = wrap_all(&mut s, &[mask, art], |children| NodeKind::Group { children, clip: true });
+            s.edit("t", |d, _| {
+                let shape = d.node(mask).unwrap().clone();
+                let mut boundary = Node { id: d.alloc_id(), ..shape.clone() };
+                let shape = Node { id: d.alloc_id(), ..shape };
+                let beside = Arc::new(Node { id: d.alloc_id(), ..shape.clone() });
+                // The effect is on the boundary, from which an edit makes the distortion again.
+                let moved = Effect { id: "distort.transform".into(), params: json!({"moveH": -590}), visible: true };
+                let effects = if distorted { vec![moved] } else { vec![] };
+                boundary.appearance.effects.clone_from(&effects);
+                let mut spec = RepeatSpec::repeater(vec![Arc::new(shape)], Arc::new(boundary));
+                let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+                (grid.clipped, grid.distorted) = (true, distorted);
+                grid.boundary_distortion = Some(Box::new(BoundaryDistortion { outline: None, effects }));
+                let clip = if hidden {
+                    let repeater = Node { visible: false, ..Node::new(d.alloc_id(), NodeKind::Repeat(spec)) };
+                    Node::group(mask, vec![beside, Arc::new(repeater)])
+                } else {
+                    Node::new(mask, NodeKind::Repeat(spec))
+                };
+                *d.node_mut(mask).unwrap() = clip;
+                Ok(())
+            })
+            .unwrap();
+            let live = wrap(&mut s, group, |children| NodeKind::Intertwine { children });
+            if in_symbol {
+                s.edit("t", |d, _| {
+                    let art = Arc::new(d.node(group).unwrap().clone());
+                    let art = Arc::new(Node::group(d.alloc_id(), vec![art]));
+                    d.symbols.push(vectorcraft_doc::Symbol { name: "Badge".into(), art, dynamic: false });
+                    d.node_mut(live).unwrap().kind = NodeKind::SymbolInstance { symbol: "Badge".into(), xf: craft_geom::Affine::IDENTITY };
+                    Ok(())
+                })
+                .unwrap();
+            }
+            let off = usize::from(!distorted || hidden);
+            let what = format!("in a symbol: {in_symbol}, distorted: {distorted}, hidden: {hidden}");
+            assert_eq!(found(&mut s, "offArtboard", "document"), off, "{what}");
+        }
+    }
+}
+
 /// Type on a path clips by its glyphs, which stand above the path: art over the glyphs that does
 /// not touch the path is shown, and art above them is not.
 #[test]
@@ -719,6 +793,24 @@ fn doubled_type_within_a_point_is_a_duplicate() {
     for id in [base, other, far] {
         assert!(node(&s, id).is_some(), "{id:?} stays");
     }
+}
+
+/// Type set twice is a duplicate also when a person set the language of one copy or of a part of it,
+/// to the default language that the other was made in. A copy in another language stays.
+#[test]
+fn doubled_type_is_a_duplicate_whoever_set_its_language() {
+    let mut s = session();
+    s.prefs.hyphenation_language = "German".into();
+    let text = json!({"x": 20, "y": 100, "text": "Total"});
+    let base = id_of(&s.execute("text.create", &text).unwrap());
+    let doubled = id_of(&s.execute("text.create", &text).unwrap());
+    s.execute("text.setRangeStyle", &json!({"id": doubled.0, "start": 0, "end": 2, "language": "de"})).unwrap();
+    assert_eq!(found(&mut s, "duplicateObjects", "document"), 1, "a part of it");
+    for (language, duplicates) in [("de", 1), ("fr", 0)] {
+        s.execute("text.setFormat", &json!({"ids": [doubled.0], "language": language})).unwrap();
+        assert_eq!(found(&mut s, "duplicateObjects", "document"), duplicates, "{language}");
+    }
+    assert!(node(&s, base).is_some());
 }
 
 #[test]
@@ -963,7 +1055,16 @@ fn plain_group(c: Vec<std::sync::Arc<Node>>) -> NodeKind {
 }
 
 fn sublayer(c: Vec<std::sync::Arc<Node>>) -> NodeKind {
-    NodeKind::Layer { color: LayerColor::Preset(0), template: false, printable: true, children: c, clip: false, preview: true, dim_images: None }
+    NodeKind::Layer {
+        color: LayerColor::Preset(0),
+        template: false,
+        printable: true,
+        children: c,
+        clip: false,
+        preview: true,
+        dim_images: None,
+        dim_all_art: false,
+    }
 }
 
 /// Named by `ids`, Deep Ungroup takes apart locked and hidden groups, those nested in a group it
@@ -1051,7 +1152,9 @@ fn deep_ungroup_named_locked_and_hidden_groups() {
     assert_eq!(s.doc().unwrap().selection.objects, [off_board]);
 }
 
-fn clipping_group(c: Vec<std::sync::Arc<Node>>) -> NodeKind {
+/// A clip group that clips by the first of `c`.
+fn clipping_group(mut c: Vec<std::sync::Arc<Node>>) -> NodeKind {
+    std::sync::Arc::make_mut(&mut c[0]).set_clipping_path(true);
     NodeKind::Group { children: c, clip: true }
 }
 
@@ -1095,7 +1198,10 @@ fn deep_ungroup_of_a_clipping_layer_keeps_its_clipping_path() {
     let art = rect(&mut s, 5.0, 5.0, 100.0, 50.0);
     let mask = wrap_all(&mut s, &[a, b], plain_group);
     let above = wrap_all(&mut s, &[art], plain_group);
-    change(&mut s, layer, |n| n.set_clips(true));
+    change(&mut s, layer, |n| {
+        n.set_clips(true);
+        std::sync::Arc::make_mut(&mut n.children_mut().unwrap()[0]).set_clipping_path(true);
+    });
     let steps = undo_steps(&s);
     let r = s.execute("addon.cleanup.deepUngroup", &json!({"ids": [layer.0]})).unwrap();
     assert_eq!((r["ungrouped"].clone(), r["ids"].clone(), undo_steps(&s)), (json!(1), json!([art.0]), steps + 1));

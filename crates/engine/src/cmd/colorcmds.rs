@@ -285,9 +285,9 @@ type Remake<'a> = dyn Fn(&ImageBlob, bool) -> std::result::Result<Option<ImageBl
 /// canvas: a CMYK image's inks through the profile it embeds with `use_embedded_profile`, else through
 /// the document's. One whose inks can't be read has the colors its file decodes to. `None` when the
 /// image can't be decoded, [`TooLarge`] when there isn't enough memory for its inks.
-fn shown_rgba(blob: &ImageBlob, use_embedded_profile: bool) -> std::result::Result<Option<(u32, u32, Vec<u8>)>, TooLarge> {
+pub(crate) fn shown_rgba(blob: &ImageBlob, use_embedded_profile: bool) -> std::result::Result<Option<(u32, u32, Vec<u8>)>, TooLarge> {
     if blob.is_cmyk() {
-        if let Some(shown) = vectorcraft_render::cmyk_rgba(blob, use_embedded_profile) {
+        if let Some(shown) = vectorcraft_render::cmyk_rgba(blob, use_embedded_profile)? {
             return Ok(Some(shown));
         }
         blob.try_cmyk()?;
@@ -2200,7 +2200,12 @@ fn proxy_color(s: &Session, given_opacity: bool, below: bool, targets_layer_row:
         return Err("the selected objects' colors differ: give `color`".into());
     }
     let (fill, stroke_paint) = s.proxy_paints();
-    let proxy = linked_paint_color(s, if stroke { &stroke_paint } else { &fill });
+    let freeform = s
+        .proxy_text_selection()
+        .filter(|_| !targets_layer_row && !s.tool_paints(stroke))
+        .and_then(|scope| super::freeform::characters_freeform(&s.active()?.doc, scope, stroke))
+        .map(|(f, _)| f);
+    let proxy = linked_paint_color(s, if stroke { &stroke_paint } else { &fill }, freeform);
     // The Fill proxy shows a gradient mesh's picked points, each drawn at its own opacity.
     let points = if stroke { vec![] } else { s.fill_mesh_points() };
     let source = || {
@@ -2227,23 +2232,45 @@ fn proxy_color(s: &Session, given_opacity: bool, below: bool, targets_layer_row:
         let mut drawn = vec![];
         let mut adjusted = vec![];
         let spots = effects::addons::duotone::swatch_kinds(&st.doc);
-        for n in st.selection.subjects().iter().filter_map(|id| st.doc.node(*id)).filter(|n| shown(n.id)) {
-            for (n, item) in shown_sources(st, n, active, stroke).into_iter().filter(|(c, _)| shown(c.id)) {
+        // Characters selected with the Type tool are measured alone, each run in its own paint and swatch link.
+        let ranges = if targets_layer_row { vec![] } else { super::gradient::character_ranges(s) };
+        let characters = !ranges.is_empty();
+        let subjects = if characters { ranges.iter().map(|(id, ..)| *id).collect() } else { st.selection.subjects().to_vec() };
+        for n in subjects.iter().filter_map(|id| st.doc.node(*id)).filter(|n| shown(n.id)) {
+            let sources = if characters { vec![(n, None)] } else { shown_sources(st, n, active, stroke) };
+            for (n, item) in sources.into_iter().filter(|(c, _)| shown(c.id)) {
                 let d = drawn_settings(s, n, item, stroke)?;
-                let paint = super::paint::proxy_paint(n, stroke, item);
-                // Picked mesh points have their own colors instead of an appearance row's paint.
-                let source = if points.iter().any(|(id, _)| *id == n.id) { proxy.clone() } else { linked_paint_color(s, &paint) };
+                // Picked mesh points and type's runs have their own colors instead of an appearance row's paint. Runs of
+                // one color can differ in their swatch links, which the live adjustments read.
+                let colors: Vec<_> = if points.iter().any(|(id, _)| *id == n.id) {
+                    vec![proxy.clone()]
+                } else if let Some((_, start, end)) = ranges.iter().find(|(id, ..)| *id == n.id)
+                    && let NodeKind::Text(text) = &n.kind
+                {
+                    super::paint::character_styles(&text.runs, *start, *end)
+                        .map(|(_, style)| {
+                            let paint = if stroke { &style.stroke } else { &style.fill };
+                            let freeform = super::freeform::character_freeform(text, style, stroke).map(|(f, _)| f);
+                            linked_paint_color(s, paint, freeform)
+                        })
+                        .collect()
+                } else if item.is_none() {
+                    super::paint::compared_paints(n, stroke).map(|paint| linked_paint_color(s, &paint, None)).collect()
+                } else {
+                    vec![linked_paint_color(s, &super::paint::proxy_paint(n, stroke, item), None)]
+                };
                 if measured.is_none() {
-                    measured = source.clone();
+                    measured = colors.iter().flatten().next().cloned();
                 }
-                let color = source.map(|((mut c, link), _)| {
-                    let (mut name, mut tint) = link.map_or((None, 1.0), |(n, t)| (Some(n), t));
-                    for map in &d.adjust {
-                        map.apply_link(&mut c, &mut name, &mut tint, &|n| spots.get(n).copied());
-                    }
-                    c
-                });
-                adjusted.push(color);
+                adjusted.extend(colors.into_iter().map(|source| {
+                    source.map(|((mut c, link), _)| {
+                        let (mut name, mut tint) = link.map_or((None, 1.0), |(n, t)| (Some(n), t));
+                        for map in &d.adjust {
+                            map.apply_link(&mut c, &mut name, &mut tint, &|n| spots.get(n).copied());
+                        }
+                        c
+                    })
+                }));
                 let picked = picked_opacities(n, &points);
                 if picked.is_empty() {
                     drawn.push(d);
@@ -2280,12 +2307,12 @@ fn proxy_color(s: &Session, given_opacity: bool, below: bool, targets_layer_row:
 }
 
 /// The proxy's color, swatch link and opacity in `paint`, at its selected stop or freeform point.
-fn linked_paint_color(s: &Session, paint: &Paint) -> Option<(LinkedColor, f32)> {
+fn linked_paint_color(s: &Session, paint: &Paint, freeform: Option<vectorcraft_color::Freeform>) -> Option<(LinkedColor, f32)> {
     let linked = |swatch: &Option<String>, tint: f32| swatch.clone().map(|n| (n, tint));
     match paint {
         Paint::Solid { color, swatch, tint } => Some(((*color, linked(swatch, *tint)), 1.0)),
         Paint::Gradient(g) if g.gradient.kind == vectorcraft_color::GradientKind::Freeform => {
-            let f = g.freeform_on(craft_geom::Rect::new(0.0, 0.0, 1.0, 1.0));
+            let f = freeform.map_or_else(|| g.freeform_on(craft_geom::Rect::new(0.0, 0.0, 1.0, 1.0)), std::borrow::Cow::Owned);
             let i = s.selected_freeform_point().filter(|i| *i < f.points.len()).unwrap_or(0);
             f.points.get(i).map(|pt| ((pt.color, None), pt.opacity))
         }
@@ -2438,7 +2465,9 @@ fn colorize_coverage(s: &Session, n: &Node) -> std::result::Result<f32, String> 
     let h = BELOW_SIDE / 2.0;
     let region = craft_geom::Rect::new(center.x - h, center.y - h, center.x + h, center.y + h);
     let opts = vectorcraft_render::RenderOptions { background: None, artboards: false, hidden, skip_templates: true, ..Default::default() };
+    let failed = vectorcraft_render::decode_failures();
     let img = vectorcraft_render::Renderer::new().render_region_with(&doc.without_template_sublayers(), region, BELOW_SCALE, &opts);
+    super::rasterfx::refuse_without_inks(failed).map_err(|e| e.to_string())?;
     let px = img.pixels.as_chunks::<4>().0;
     if px.is_empty() {
         return Ok(0.0);
@@ -2682,7 +2711,9 @@ fn color_below(
         vectorcraft_render::RenderOptions { background: None, artboards: false, hidden, rich_black, skip_templates: true, ..Default::default() };
     exclude_hidden_effect_sources(&st.doc, &mut copy, &opts.hidden);
     let doc = copy.as_ref().unwrap_or(&st.doc).without_template_sublayers();
+    let failed = vectorcraft_render::decode_failures();
     let sample = renderer.render_region_sample(&doc, region, BELOW_SCALE, &opts);
+    super::rasterfx::refuse_without_inks(failed).map_err(|e| e.to_string())?;
     let (img, inks, coverage_px) = (sample.display, sample.inks, sample.black_coverage);
     let px = img.pixels.as_chunks::<4>().0;
     let ink_px = inks.as_deref().map(|i| i.as_chunks::<4>().0);
@@ -2813,11 +2844,6 @@ struct Stack {
     art_rows_above: Vec<(Vec<u32>, usize)>,
 }
 
-/// Whether `n` is a group or layer that clips the art it holds with its first object.
-fn clips(n: &Node) -> bool {
-    matches!(n.kind, NodeKind::Group { clip: true, .. } | NodeKind::Layer { clip: true, .. })
-}
-
 /// What [`Stack::walk`] lists: an object, a container appearance row, or the stroke of a clipping
 /// path, drawn after the art its group clips.
 #[derive(PartialEq)]
@@ -2873,21 +2899,26 @@ impl Stack {
                     let target = if row < n.appearance.contents_at() { &mut out.art_rows_below } else { &mut out.art_rows_above };
                     target.push((sp.path[..k].to_vec(), row));
                 }
-                if clips(n) && at > 0 {
+                let clip_at = n.clipping_path_index().and_then(|index| u32::try_from(index).ok());
+                if let Some(clip_at) = clip_at.filter(|&clip_at| clip_at != at) {
                     let mut path = sp.path[..k].to_vec();
-                    path.push(0);
+                    path.push(clip_at);
                     out.art_clip_strokes.push(path);
                 }
-                let clip_stroke = stroke && clips(n) && at == 0 && children.first().is_some_and(|c| c.clip_paint().stroke.is_some());
+                let picked_clip = clip_at == Some(at);
+                let clip_stroke = stroke && picked_clip && n.clipping_path().is_some_and(|c| c.clip_paint().stroke.is_some());
                 for j in 0..children.len() {
                     let Ok(j32) = u32::try_from(j) else { break };
+                    if j32 == at {
+                        continue;
+                    }
                     let mut path = sp.path[..k].to_vec();
                     path.push(j32);
-                    match j32.cmp(&at) {
-                        std::cmp::Ordering::Less => out.art_below.push(path),
-                        std::cmp::Ordering::Greater if clip_stroke => out.art_below.push(path),
-                        std::cmp::Ordering::Greater => out.art_above.push(path),
-                        std::cmp::Ordering::Equal => {}
+                    let below = if picked_clip { clip_stroke } else { clip_at == Some(j32) || j32 < at };
+                    if below {
+                        out.art_below.push(path);
+                    } else {
+                        out.art_above.push(path);
                     }
                 }
                 let Some(c) = usize::try_from(at).ok().and_then(|i| children.get(i)) else { break };
@@ -2918,19 +2949,18 @@ impl Stack {
                         out.push((n.id, *seen + usize::from(i > row.index), Drawing::Row(i)));
                     }
                     if let Some(children) = n.children() {
-                        let contents = if let Some((path, rest)) = children.split_first().filter(|_| clips(n)) {
+                        let path = n.clipping_path();
+                        if let Some(path) = path {
                             // A clipping path paints its fill before all layer rows and its stroke after them.
                             out.push((path.id, *seen, Drawing::Object));
                             if path.clip_paint().stroke.is_some() {
                                 out.push((path.id, *seen + 1, Drawing::ClipStroke));
                             }
-                            rest
-                        } else {
-                            children.as_slice()
-                        };
+                        }
                         // Contents is rendered before the row at its insertion index.
                         let before = *seen + usize::from(n.appearance.contents_at() > row.index);
-                        out.extend(contents.iter().map(|child| (child.id, before, Drawing::Object)));
+                        let contents = children.iter().filter(|c| path.is_none_or(|p| p.id != c.id));
+                        out.extend(contents.map(|child| (child.id, before, Drawing::Object)));
                     }
                 }
                 *seen += 1;
@@ -2939,22 +2969,29 @@ impl Stack {
                     for row in 0..n.appearance.contents_at() {
                         out.push((n.id, *seen, Drawing::Row(row)));
                     }
-                    if stroke
-                        && clips(n)
-                        && children.first().is_some_and(|c| (targets.contains(&c.id) || around.contains(&c.id)) && c.clip_paint().stroke.is_some())
+                    if let Some(mask) = n.clipping_path()
+                        && let Some(index) = n.clipping_path_index()
                     {
+                        let clip = std::slice::from_ref(mask);
+                        let (before, after) = (children.get(..index).unwrap_or_default(), children.get(index + 1..).unwrap_or_default());
                         // A measured clipping stroke draws after the clipped art; a fill draws before it.
-                        Self::walk(&children[1..], targets, around, stroke, layer_row, seen, out);
-                        Self::walk(&children[..1], targets, around, stroke, layer_row, seen, out);
+                        let measured_stroke =
+                            stroke && (targets.contains(&mask.id) || around.contains(&mask.id)) && mask.clip_paint().stroke.is_some();
+                        if !measured_stroke {
+                            Self::walk(clip, targets, around, stroke, layer_row, seen, out);
+                        }
+                        Self::walk(before, targets, around, stroke, layer_row, seen, out);
+                        Self::walk(after, targets, around, stroke, layer_row, seen, out);
+                        if measured_stroke {
+                            Self::walk(clip, targets, around, stroke, layer_row, seen, out);
+                        }
                     } else {
                         Self::walk(children, targets, around, stroke, layer_row, seen, out);
                     }
                     for row in n.appearance.contents_at()..n.appearance.items.len() {
                         out.push((n.id, *seen, Drawing::Row(row)));
                     }
-                    if clips(n)
-                        && let Some(path) = children.first().filter(|c| !targets.contains(&c.id))
-                    {
+                    if let Some(path) = n.clipping_path().filter(|c| !targets.contains(&c.id)) {
                         out.push((path.id, *seen, Drawing::ClipStroke));
                     }
                 }
@@ -3074,7 +3111,9 @@ fn covered(
         vectorcraft_render::RenderOptions { background: None, artboards: false, hidden, rich_black, skip_templates: true, ..Default::default() };
     exclude_hidden_effect_sources(&st.doc, &mut copy, &opts.hidden);
     let doc = copy.as_ref().unwrap_or(&st.doc).without_template_sublayers();
+    let failed = vectorcraft_render::decode_failures();
     let img = renderer.render_region_with(&doc, region, BELOW_SCALE, &opts);
+    super::rasterfx::refuse_without_inks(failed).map_err(|e| e.to_string())?;
     Ok(img.pixels.as_chunks::<4>().0.iter().any(|p| p[3] > 0))
 }
 

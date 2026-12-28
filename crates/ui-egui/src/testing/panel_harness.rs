@@ -462,6 +462,18 @@ impl Panel {
         self.after();
     }
 
+    /// Clicks at `pos` with the keys `pressed` held at the press and `released` at the release.
+    pub fn click_at_changing(&mut self, pos: Pos2, pressed: Modifiers, released: Modifiers) {
+        let button = |pressed, modifiers| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers };
+        self.fixture.hold(pressed);
+        self.frame_with(vec![Event::PointerMoved(pos)]);
+        self.frame_with(vec![button(true, pressed)]);
+        self.fixture.hold(released);
+        self.frame_with(vec![button(false, released)]);
+        self.fixture.hold(Modifiers::NONE);
+        self.after();
+    }
+
     /// Presses at `pos` in the next frame without a preceding hover frame and keeps the button down until [`Panel::release`].
     pub fn press_at_next_frame(&mut self, pos: Pos2) {
         self.frame_with(vec![
@@ -1074,6 +1086,11 @@ impl Panel {
         self.fixture.tree().toggled_of(self.look(name).node)
     }
 
+    /// [`Panel::toggled`] for the control of `role` named `name`, where controls of other roles share the name.
+    pub fn toggled_role(&self, name: &str, role: craft::ui::contract::Role) -> Option<craft::behavior::Mixed<bool>> {
+        self.fixture.tree().toggled_of(self.look_role(name, role).node)
+    }
+
     /// The selected state of the control of `role` named `name`, where nodes of other roles share the name (a list
     /// option beside its tooltip).
     pub fn selected_role(&self, name: &str, role: craft::ui::contract::Role) -> Option<bool> {
@@ -1140,6 +1157,16 @@ impl Shown {
         let found: Vec<Rect> = self.nodes.iter().filter(|(label, _)| label == shown).map(|(_, r)| *r).collect();
         assert!(!found.is_empty(), "the panel shows no {shown:?}");
         found
+    }
+
+    /// The nodes named by each caption of `captions` (catalog strings asked for, such as `Spread:`), each with its rect:
+    /// a field and its control, whose name is the caption's translation without the colon.
+    pub fn captioned(&self, captions: &[&str]) -> Vec<(String, Rect)> {
+        let of = |caption: &&str| {
+            let name = self.shown(caption).trim_end_matches([':', '：', ' ', '\u{a0}', '\u{202f}']).to_owned();
+            self.rects(&name).into_iter().map(move |r| (name.clone(), r))
+        };
+        captions.iter().flat_map(of).collect()
     }
 
     /// The nodes of `nodes` that reach past either side of the body or that a full row left less than half a point

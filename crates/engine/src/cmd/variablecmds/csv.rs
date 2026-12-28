@@ -3,8 +3,8 @@ use super::{
     json, read_file_head, str_param, variables_unlocked, write_file,
 };
 pub use vectorcraft_engine_art::utf16_order_without_mark;
+use vectorcraft_text_import::text::windows_1252;
 
-use crate::cmd::place::text::windows_1252;
 use crate::cmd::{MAX_GRAPH_DATA_FILE, text_param};
 
 pub(super) use vectorcraft_doc::graph::MAX_GRAPH_CSV;

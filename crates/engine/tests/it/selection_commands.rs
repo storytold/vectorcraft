@@ -83,6 +83,28 @@ fn selection_commands_report_the_resulting_selection() {
     }
 }
 
+/// `select.add` leaves a partly selected path as it is, and with `whole` it selects it whole.
+#[test]
+fn add_with_whole_clears_the_picks_of_a_listed_path() {
+    let (mut s, a, b) = session();
+    s.execute("select.anchors", &json!({"id": a.0, "anchors": [[0, 0]]})).unwrap();
+    s.execute("select.segments", &json!({"id": b.0, "segments": [[0, 1]], "mode": "add"})).unwrap();
+    let before = s.active().unwrap().selection.clone();
+    assert_eq!((before.anchors.len(), before.segments.len()), (2, 1));
+    for params in [json!({"ids": [a.0, b.0]}), json!({"ids": [a.0, b.0], "whole": false}), json!({"ids": [], "whole": true})] {
+        s.execute("select.add", &params).unwrap();
+        assert_eq!(s.active().unwrap().selection, before, "{params}");
+    }
+    let error = s.execute("select.add", &json!({"ids": [a.0], "whole": 1})).unwrap_err().to_string();
+    assert!(error.contains("`whole` must be true or false"), "{error}");
+    assert_eq!(s.active().unwrap().selection, before);
+    let result = s.execute("select.add", &json!({"ids": [b.0], "whole": true})).unwrap();
+    assert_eq!(result, json!({"count": 2, "ids": [a.0, b.0]}));
+    let sel = &s.active().unwrap().selection;
+    assert_eq!(sel.anchors.get(&a), before.anchors.get(&a));
+    assert!(!sel.anchors.contains_key(&b) && sel.segments.is_empty());
+}
+
 #[test]
 fn toggle_and_add_handle_each_listed_id_in_order() {
     let (mut s, a, b) = session();
@@ -384,6 +406,24 @@ fn select_segments_mode_toggle_and_add() {
     assert!(!sel.contains(a));
     assert!(sel.segments.is_empty());
     assert!(sel.anchors.is_empty());
+}
+
+/// On a path with a picked segment, `select.anchors` with toggle or add starts from the anchors
+/// selected themselves: the segment is let go with its ends, and the other anchors stay.
+#[test]
+fn toggling_an_anchor_beside_a_picked_segment_keeps_the_other_anchors() {
+    // Anchors 2 and 3 are selected, and segment 0 with its ends 0 and 1.
+    for (mode, anchor, expected) in
+        [("toggle", 3, vec![(0, 2)]), ("toggle", 0, vec![(0, 0), (0, 2), (0, 3)]), ("add", 1, vec![(0, 1), (0, 2), (0, 3)])]
+    {
+        let (mut s, a, _) = session();
+        s.execute("select.anchors", &json!({"id": a.0, "anchors": [[0, 2], [0, 3]], "mode": "set"})).unwrap();
+        s.execute("select.segments", &json!({"id": a.0, "segments": [[0, 0]], "mode": "add"})).unwrap();
+        s.execute("select.anchors", &json!({"id": a.0, "anchors": [[0, anchor]], "mode": mode})).unwrap();
+        let sel = &s.active().unwrap().selection;
+        assert_eq!(sel.partial(a), Some(&expected.into_iter().collect()), "{mode} of anchor {anchor}");
+        assert!(!sel.segments.contains_key(&a), "{mode} of anchor {anchor}");
+    }
 }
 
 #[test]

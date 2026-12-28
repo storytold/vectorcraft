@@ -23,11 +23,14 @@ pub fn menu_tree() -> Vec<(&'static str, Vec<Node>)> {
     menu_tree_named(true, &Listed::default())
 }
 
+/// [`menu_tree`] with the Window menu's panels in one list or, as they are by default, some of them in submenus.
+pub(crate) fn menu_tree_with_panels(one_list: bool) -> Vec<(&'static str, Vec<Node>)> {
+    menu_tree_named(true, &Listed { panels_in_one_list: one_list, ..Listed::default() })
+}
+
 /// The names the menus list as rows of their own after their fixed rows.
 #[derive(Default, Hash, PartialEq)]
 pub struct Listed {
-    /// Whether Path Precision Tools lists its Centerline command.
-    pub show_centerline_command: bool,
     /// Whether Object › Repeat › Radial, Grid and Mirror open Repeat Options after making the repeat
     /// (Preferences › General › Repeat), so their labels end in "…".
     pub repeat_options_on_make: bool,
@@ -41,19 +44,27 @@ pub struct Listed {
     pub svg_filters: Vec<String>,
     /// Type › Recent Fonts: the font names in slot order. While the list is empty, a disabled "No Recent Fonts" row shows.
     pub recent_fonts: Vec<String>,
+    /// Whether Window leaves out Generate Image: the window has no ArtCraft account page, or Use ArtCraft in This App is
+    /// off.
+    pub hide_generate_image: bool,
+    /// Whether Window moves items from Color Tools, Object Tools, Images, Output, Web and Scripting, and Artwork
+    /// Libraries to its top level, along with the bars in Toolbars and Fonts and Retype in Type
+    /// (User Interface › Menus › Show All Panels in One List).
+    pub panels_in_one_list: bool,
 }
 
 impl Listed {
     /// The names `app` holds now.
     pub fn of(app: &crate::VectorcraftApp) -> Listed {
         Listed {
-            show_centerline_command: app.session.prefs.show_centerline_command,
             repeat_options_on_make: app.session.prefs.repeat_options_on_make,
             application_frame: crate::application_frame::listed(app),
             workspaces: app.ui.workspaces.set.saved.iter().map(|w| w.name.clone()).collect(),
             toolbars: app.ui.custom_toolbars.iter().map(|b| b.name.clone()).collect(),
             svg_filters: app.session.active().map(|st| crate::dialogs::svg_filter::own_names(&st.doc.svg_filters)).unwrap_or_default(),
             recent_fonts: app.recent_fonts().to_vec(),
+            hide_generate_image: !crate::artcraft_generate::listed(app),
+            panels_in_one_list: app.session.prefs.window_panels_in_one_list,
         }
     }
 }
@@ -67,7 +78,6 @@ pub fn menu_tree_named(english_names: bool, listed: &Listed) -> Vec<(&'static st
 /// The menus with each plug-in command in its plug-in's submenu, before
 /// [`crate::dialogs::plugin::place_commands`] moves those whose manifest names another menu.
 fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec<Node>)> {
-    let panel = |label: &'static str, id: &'static str| cp(label, "window.panel", json!({ "panel": id, "toggle": true }));
     vec![
         (
             // The application menu, shown on macOS only: the layout merges it with the items the
@@ -409,6 +419,14 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                     ],
                 ),
                 sub(
+                    "Mockup",
+                    vec![
+                        c("Make", "object.mockup.make"),
+                        c("Replace Artwork", "object.mockup.replaceArtwork"),
+                        c("Release", "object.mockup.release"),
+                    ],
+                ),
+                sub(
                     "Perspective",
                     vec![
                         c("Attach to Active Plane", "perspective.attach"),
@@ -492,12 +510,7 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                 Sep,
                 sub(
                     "Plug-ins",
-                    [
-                        crate::dialogs::plugin::last_filter_menu(),
-                        crate::addons::plugin_menu(listed.show_centerline_command),
-                        crate::dialogs::plugin::object_menu(),
-                    ]
-                    .concat(),
+                    [crate::dialogs::plugin::last_filter_menu(), crate::addons::plugin_menu(), crate::dialogs::plugin::object_menu()].concat(),
                 ),
             ],
         ),
@@ -525,7 +538,7 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                 c("Bold", "type.bold"),
                 c("Italic", "type.italic"),
                 Sep,
-                panel("Glyphs", "glyphs"),
+                cp("Glyphs", "window.panel", json!({ "panel": "glyphs", "toggle": true })),
                 sub("Insert Special Character", insert_items(INSERT_SPECIAL)),
                 sub("Insert Whitespace Character", insert_items(INSERT_WHITESPACE)),
                 sub("Insert Break Character", insert_items(INSERT_BREAK)),
@@ -547,6 +560,8 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                         ])
                         .collect(),
                 ),
+                c("Fit Text to Path", "type.fitTextToPath"),
+                c("Break Path Text Apart", "type.breakPathText"),
                 c("Dynamic Text", "type.dynamicText"),
                 sub(
                     "Dynamic Text Presets",
@@ -573,6 +588,7 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                 c("Add Font Files…", "type.addSessionFonts").platforms(Platforms::WEB),
                 c("Composite Fonts…", crate::dialogs::composite_fonts::COMMAND),
                 c("Kinsoku Shori Settings…", crate::dialogs::kinsoku_sets::COMMAND),
+                c("Mojikumi Settings…", crate::dialogs::mojikumi_sets::COMMAND),
                 sub(
                     "Change Case",
                     crate::keymap::CHANGE_CASES.iter().map(|&(label, case)| cp(label, "type.changeCase", json!({ "case": case }))).collect(),
@@ -731,6 +747,7 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                     ],
                 ),
                 c("Hide Bounding Box", "view.boundingBox"),
+                c("Keep Bounding Box Square to the Page", "view.boundingBoxStaysSquare"),
                 c("Show Transparency Grid", "view.transparencyGrid"),
                 c("Show Missing Links", "view.showMissingLinks"),
                 c("Hide Text Threads", "view.textThreads"),
@@ -738,6 +755,7 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                 c("Hide Corner Widget", "view.cornerWidget"),
                 c("Show Live Paint Gaps", "view.livePaintGaps"),
                 c("Show Curvature Comb", "view.curvatureComb"),
+                c("Show Font Metric Guides", "view.fontMetricGuides"),
                 Sep,
                 sub(
                     "Guides",
@@ -749,7 +767,7 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                         c("Clear Guides", "view.guides.clear"),
                     ],
                 ),
-                c("Smart Guides", "view.smartGuides"),
+                sub("Smart Guides", super::smart_guides::menu_items()),
                 sub(
                     "Perspective Grid",
                     vec![
@@ -772,19 +790,27 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                 c("Snap to Pixel", "view.snapToPixel"),
                 c("Snap to Point", "view.snapToPoint"),
                 c("Snap to Glyph", "view.snapToGlyph"),
-                sub(
-                    "Snapping",
-                    vec![
-                        c("Smart Guides", "view.smartGuides"),
+                sub("Snapping", {
+                    use super::smart_guides::{Group, SCOPE_HEADING, rows};
+                    let mut snapping: Vec<Node> = rows(Group::Allow).collect();
+                    snapping.extend([
+                        Sep,
                         c("Snap to Point", "view.snapToPoint"),
                         c("Snap to Grid", "view.snapToGrid"),
                         c("Snap to Pixel", "view.snapToPixel"),
                         c("Snap to Glyph", "view.snapToGlyph"),
                         Sep,
+                        super::heading(SCOPE_HEADING),
+                    ]);
+                    snapping.extend(rows(Group::Scope));
+                    snapping.extend([
+                        Sep,
                         sub("Presets", super::snapping_presets::menu_items()),
                         c("Pixel Snapping Options…", "view.snapToPixel.options"),
-                    ],
-                ),
+                        c("Snap to Glyph Options…", "view.snapToGlyph.options"),
+                    ]);
+                    snapping
+                }),
                 Sep,
                 c("New View…", "view.saved.new"),
                 c("Edit Views…", "view.saved.edit"),
@@ -793,116 +819,7 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
             v.extend(SAVED_VIEW_IDS.iter().map(|id| c("Saved View", id)));
             v
         }),
-        ("Window", {
-            let mut window_items = vec![
-                c("New Window", "window.newWindow"),
-                sub("Arrange", {
-                    let mut arrange = vec![c("Cascade", "window.arrange.cascade")];
-                    arrange.extend(tile_items());
-                    arrange.extend([
-                        c("Float in Window", "window.arrange.floatInWindow"),
-                        c("Float All in Windows", "window.arrange.floatAllInWindows"),
-                        c("Consolidate All Windows", "window.arrange.consolidateAllWindows"),
-                    ]);
-                    arrange
-                }),
-                sub("Workspace", crate::workspaces::menu_items(&listed.workspaces)),
-                Sep,
-            ];
-            if listed.application_frame {
-                window_items.extend([c("Application Frame", crate::application_frame::FRAME), c("Application Bar", crate::application_frame::BAR)]);
-            }
-            window_items.extend([
-                c("Control", "window.control"),
-                c("Document Bar", "window.documentBar"),
-                c("Help Bar", "window.helpBar"),
-                c("Contextual Task Bar", "window.taskBar"),
-                c("Quick Pen Toolbar", "window.quickPenToolbar"),
-                c("Tools", "window.toolbar"),
-                sub("Toolbars", crate::custom_toolbars::menu_items(&listed.toolbars)),
-                Sep,
-            ]);
-            let lang = crate::i18n::current();
-            let mut panels = vec![
-                panel("3D and Materials", crate::panels::three_d::ID),
-                panel("Actions", "actions"),
-                panel("Align", "align"),
-                panel("Appearance", "appearance"),
-                panel("Artboards", "artboards"),
-                panel("Asset Export", crate::panels::asset_export::ID),
-                panel("Attributes", "attributes"),
-                panel("Blend", crate::panels::blend::ID),
-                panel("Brushes", "brushes"),
-                panel("Color", "color"),
-                panel("Color Guide", "colorGuide"),
-                panel("Color Themes", "colorThemes"),
-                panel("Color Wheel", crate::panels::color_wheel::ID),
-                panel("Concept to Vector", crate::panels::concept_vector::ID),
-                panel("CSS Properties", crate::panels::css_properties::ID),
-                panel("Document Info", "docInfo"),
-                panel("Flattener Preview", crate::panels::flattener_preview::ID),
-                panel("Gradient", "gradient"),
-                panel("Graphic Styles", "graphicStyles"),
-                panel("History", "history"),
-                panel("Image Trace", "imageTrace"),
-                panel("Info", "info"),
-                panel("Layers", "layers"),
-                cp("Learn", "window.learn", json!({})),
-                panel("Libraries", "libraries"),
-                panel("Links", crate::panels::links::ID),
-                panel("Magic Wand", "magicWand"),
-                panel("Navigator", "navigator"),
-                panel("Path Length", crate::panels::path_length::ID),
-                panel("Pathfinder", "pathfinder"),
-                panel("Pattern Options", "patternOptions"),
-                panel("Properties", "properties"),
-                panel("Quick Actions", crate::panels::properties::QUICK_ACTIONS_ID),
-                panel("Production Preflight", crate::panels::preflight::ID),
-                panel("Repeater", crate::panels::repeater::ID),
-                panel("Retype", crate::panels::retype::ID),
-                panel("Script Console", crate::panels::script_console::ID),
-                panel("Separations Preview", "separations"),
-                panel("Stroke", "stroke"),
-                panel("SVG Interactivity", crate::panels::svg_interactivity::ID),
-                panel("SVG Source", crate::panels::svg_source::ID),
-                panel("Swatch Strip", crate::panels::swatch_strip::ID),
-                panel("Swatches", "swatches"),
-                panel("Symbols", "symbols"),
-                panel("Transform", "transform"),
-                panel("Transparency", "transparency"),
-                sub("Type", {
-                    let mut type_items = vec![
-                        panel("Character", "character"),
-                        panel("Character Styles", "charStyles"),
-                        panel("Glyphs", "glyphs"),
-                        panel("OpenType", "openType"),
-                        panel("Paragraph", "paragraph"),
-                        panel("Paragraph Styles", "paraStyles"),
-                        panel("Tabs", "tabs"),
-                    ];
-                    sort_by_localized_label(&mut type_items, lang);
-                    type_items
-                }),
-                panel("Variables", crate::panels::variables::ID),
-            ];
-            // The web build has no font store to install into.
-            #[cfg(not(target_arch = "wasm32"))]
-            panels.push(panel("Fonts", crate::panels::FONTS_ID));
-            sort_by_localized_label(&mut panels, lang);
-            window_items.extend(panels);
-            window_items.push(Sep);
-            let mut lib_items = vec![
-                sub("Brush Libraries", crate::panels::brushes::window_menu()),
-                sub("Graphic Style Libraries", crate::panels::graphic_styles::window_menu()),
-                sub("Swatch Libraries", crate::panels::swatches::window_menu()),
-                sub("Symbol Libraries", crate::panels::symbols::window_menu()),
-            ];
-            sort_by_localized_label(&mut lib_items, lang);
-            window_items.extend(lib_items);
-            window_items.push(Sep);
-            window_items.push(sub("Plug-ins", crate::panels::plugin_panel::window_menu()));
-            window_items
-        }),
+        ("Window", super::window_menu::rows(listed)),
         (
             "Help",
             vec![
@@ -943,19 +860,6 @@ pub(super) fn transform_items() -> Vec<Node> {
     ]
 }
 
-/// Window → Arrange's Tile layouts, one `window.arrange.tile` `layout` each.
-fn tile_items() -> Vec<Node> {
-    vec![
-        c("Tile", "window.arrange.tile"),
-        cp("Tile All Vertically", "window.arrange.tile", json!({"layout": "vertical"})),
-        cp("Tile All Horizontally", "window.arrange.tile", json!({"layout": "horizontal"})),
-        cp("2-Up Layout", "window.arrange.tile", json!({"layout": "2up"})),
-        cp("3-Up Layout", "window.arrange.tile", json!({"layout": "3up"})),
-        cp("4-Up Layout", "window.arrange.tile", json!({"layout": "4up"})),
-        cp("6-Up Layout", "window.arrange.tile", json!({"layout": "6up"})),
-    ]
-}
-
 /// Object → Arrange (also in the canvas context menu).
 pub(super) fn arrange_items() -> Vec<Node> {
     vec![
@@ -970,7 +874,7 @@ pub(super) fn arrange_items() -> Vec<Node> {
 
 /// Sort menu items alphabetically by their display label in `lang`, folding Latin accents so
 /// panels and submenus appear in the expected alphabetical order in every interface language (#4143).
-fn sort_by_localized_label(items: &mut [Node], lang: crate::i18n::Lang) {
+pub(super) fn sort_by_localized_label(items: &mut [Node], lang: crate::i18n::Lang) {
     items.sort_by_cached_key(|node| {
         let (shown, english) = match node {
             Node::Item(it) => (crate::i18n::tr_id(lang, &it.command.id, &it.label), it.label.as_str()),

@@ -3,6 +3,7 @@
 
 use super::load::raster_image;
 use super::psdread::decode;
+use super::psdsource::{Part, PsdSource};
 use super::*;
 use vectorcraft_doc::ImageBlob;
 
@@ -30,9 +31,22 @@ fn layered_tiff_resource_scan_respects_allocation_allowance() {
 #[test]
 fn cmyk_psd_native_budget_keeps_the_rgba_fallback_available() {
     let bytes = psd(1, 4, (2, 1), 16, 4, &[], &[], &[], &raw(&[&[0xff; 4], &[0xff; 4], &[0xff; 4], &[0; 4]]));
-    assert!(super::psdread::decode_cmyk(&bytes, 24).unwrap().is_none());
+    assert!(super::psdread::decode_cmyk(&PsdSource::from(&bytes), 24).unwrap().is_none());
     assert_eq!(decode(&bytes, 24, naive).unwrap().into_raw(), [0, 0, 0, 255, 0, 0, 0, 255]);
     assert!(decode(&bytes, 1, naive).is_err());
+}
+
+/// The inks of a CMYK PSD are read within the limit one image has now: two 16-bit pixels of four
+/// inks take 32 bytes, their planes and the samples put together. Within less they are read in RGB.
+#[test]
+fn a_cmyk_psd_keeps_its_inks_within_the_current_limit() {
+    let file = psd(1, 4, (2, 1), 16, 4, &[], &[], &[], &raw(&[&[0xff; 4], &[0xff; 4], &[0xff; 4], &[0; 4]]));
+    let inks = |max: u64| vectorcraft_doc::with_max_raster_alloc(max, || raster_image(&file)).unwrap().blob.is_cmyk();
+    assert!(inks(32));
+    assert!(!inks(31));
+    assert!(super::psdread::opaque_cmyk(&PsdSource::from(&file)));
+    let gray = psd(1, 1, (2, 1), 8, 1, &[], &[], &[], &raw(&[&[10, 200]]));
+    assert!(!super::psdread::opaque_cmyk(&PsdSource::from(&gray)));
 }
 
 /// PSD files and their layers are refused as too large when there isn't enough memory for their
@@ -57,12 +71,12 @@ fn a_psd_without_the_memory_for_its_samples_is_refused() {
         assert_eq!(e.to_string(), "the image is too large to read", "compression {method}");
         let read = with_image_room(8, || raster_image(&file)).unwrap();
         assert_eq!(read.blob.cmyk().unwrap().data, [64, 128, 192, 32, 0, 255, 128, 255], "compression {method}");
-        let layer = |room| with_image_room(room, || super::psdread::layer_channel(&data, 8, 1, false, 8));
+        let layer = |room| with_image_room(room, || super::psdread::layer_channel(&Part::from(&data[..]), 8, 1, false, 8));
         assert_eq!(layer(7), Err("the image is too large to read".to_string()), "layer, compression {method}");
         assert_eq!(layer(8), Ok(samples.to_vec()), "layer, compression {method}");
         // The layer reader tries a plane again after a lack of memory, not after damaged data.
         assert!(super::psdread::no_memory(&layer(7).unwrap_err()), "compression {method}");
-        let cut = super::psdread::layer_channel(&data[..6], 8, 1, false, 8);
+        let cut = super::psdread::layer_channel(&Part::from(&data[..6]), 8, 1, false, 8);
         assert!(cut.is_err_and(|e| !super::psdread::no_memory(&e)), "compression {method}");
     }
     // Two gray pixels take 2 bytes, their RGBA pixels 8.
@@ -108,8 +122,9 @@ fn cmyk_psd_depth_and_compression_preserve_exact_samples() {
                 let expected: Vec<u8> =
                     values.iter().flat_map(|v| if depth == 8 { vec![255 - *v as u8] } else { (65535 - v).to_ne_bytes().to_vec() }).collect();
                 assert_eq!(decoded.data(), expected);
-                assert!(super::psdread::decode_cmyk(&bytes, 1).unwrap().is_none());
-                assert!(super::psdread::decode_cmyk(&bytes[..bytes.len() - data.len() + 2], 1 << 30).is_err());
+                assert!(super::psdread::decode_cmyk(&PsdSource::from(&bytes), 1).unwrap().is_none());
+                let cut = &bytes[..bytes.len() - data.len() + 2];
+                assert!(super::psdread::decode_cmyk(&PsdSource::from(cut), 1 << 30).is_err());
             }
         }
     }
@@ -185,6 +200,8 @@ fn gray_merged_images_carry_the_embedded_profile() {
         let [left, right] = [0, 1].map(|x| px.get_pixel(x, 0).0);
         assert!(near(left, [90, 90, 90, alpha], 1), "{what}: keeps the numbers: {left:?}");
         assert_eq!(right, [200, 200, 200, 255], "{what}: keeps the numbers");
+        // An opaque image has no alpha channel, so any color can colorize it.
+        assert_eq!(blob.gray_source().map(|gray| gray.alpha), Some(alpha < 255), "{what}");
     }
 }
 
@@ -317,7 +334,7 @@ fn unusable_profiles_leave_the_merged_image_untagged() {
 fn a_cmyk_file_with_tagged_transparency_is_not_read_as_opaque_inks() {
     let planes: [&[u8]; 5] = [&[255], &[255], &[255], &[255], &[128]];
     let file = |layers: &[u8]| psd(1, 5, (1, 1), 8, 4, &[], &[], layers, &raw(&planes));
-    let read = |f: &[u8]| super::psdread::decode_cmyk(f, 1 << 30).unwrap();
+    let read = |f: &[u8]| super::psdread::decode_cmyk(&PsdSource::from(f), 1 << 30).unwrap();
     assert!(read(&file(&tagged_layers(1, &[(b"8BIM", b"Mt32", &[])], false))).is_none());
     // The fifth channel of a file without the tag is a saved selection.
     assert!(read(&file(&tagged_layers(1, &[], false))).is_some());
@@ -344,5 +361,87 @@ fn cmyk_with_transparency_converts_through_the_embedded_profile() {
     broken[36] = b'x';
     for (what, bad) in [("no signature", broken), ("cut short", icc[..icc.len() - 1].to_vec()), ("RGB", swapped_rgb_profile())] {
         assert!(read(&icc_resource(&bad)).1 == active, "{what}: the active settings");
+    }
+}
+
+/// A sound CMYK profile under the size limit whose two tags share a table of 41⁴ colors, which
+/// together hold more values than the color engine takes.
+fn large_table_ink_profile() -> Vec<u8> {
+    let mut lut = lookup_table(4, 3, vec![128; 48]);
+    // The table's points along each ink, and its colors after the four 256-byte input ramps.
+    lut[10] = 41;
+    lut.splice(48 + 1024..48 + 1024 + 48, vec![128; 41usize.pow(4) * 3]);
+    lut.resize(lut.len().next_multiple_of(4), 0);
+    let icc = table_profile(b"prtrCMYKLab ", &[([b"A2B0", b"A2B1"], lut)]);
+    assert!(icc.len() < 10 << 20);
+    icc
+}
+
+/// A CMYK profile that nothing converts into can't show the inks of a merged image that comes in as
+/// RGB, and the image says so. A readable profile with trailing padding also gives a note on
+/// conversion. An image that keeps its inks carries either profile with no note. Even under Convert
+/// to Working Space, the reader keeps a well-formed profile that exceeds the color engine's size
+/// limit and warns about it.
+/// A damaged profile is left out with a note, also one whose only fault is a tag listed twice.
+#[test]
+fn a_cmyk_profile_that_cannot_convert_the_inks_is_noted() {
+    use vectorcraft_color::cms::{Cms, ColorSettings, Policy, with_active};
+
+    let planes: [&[u8]; 5] = [&[0], &[255], &[255], &[255], &[128]];
+    let make = |icc: &[u8]| psd(1, 5, (1, 1), 8, 4, &[], &icc_resource(icc), &layer_count(-1, false), &raw(&planes));
+    assert_eq!(raster_image(&make(&one_way_ink_profile())).unwrap().note.as_deref(), Some(psdread::UNUSABLE_INK_PROFILE));
+    assert_eq!(raster_image(&make(&black_ink_only_profile())).unwrap().note, None);
+    let opaque = |icc: &[u8]| psd(1, 4, (1, 1), 8, 4, &[], &icc_resource(icc), &[], &raw(&planes[..4]));
+    let img = raster_image(&opaque(&one_way_ink_profile())).unwrap();
+    assert_eq!((img.blob.is_cmyk(), img.blob.icc_of_cmyk_image().is_some(), img.note), (true, true, None));
+    let mut padded = black_ink_only_profile();
+    padded.extend_from_slice(&[0; 4]);
+    let img = raster_image(&opaque(&padded)).unwrap();
+    assert!(img.blob.is_cmyk());
+    assert_eq!(img.blob.icc_of_cmyk_image().as_deref(), Some(padded.as_slice()));
+    assert_eq!(img.note, None);
+    assert_eq!(raster_image(&make(&padded)).unwrap().note.as_deref(), Some(psdread::DAMAGED_INK_PROFILE));
+    let large = large_ink_profile();
+    let settings = ColorSettings { cmyk_policy: Policy::Convert, ..Default::default() };
+    let cms = std::sync::Arc::new(Cms::new(&settings).unwrap());
+    let img = with_active(cms, || raster_image(&opaque(&large))).unwrap();
+    assert!(img.blob.is_cmyk());
+    assert!(img.blob.icc_of_cmyk_image().as_deref() == Some(large.as_slice()), "the image keeps its profile");
+    let why = "invalid ICC profile: it takes 10 MB or more";
+    let want = format!("the profile the file embeds can't be used for its CMYK colors ({why}), so they show as those of a file without one");
+    assert_eq!(img.note.as_deref(), Some(want.as_str()));
+    let tables = large_table_ink_profile();
+    let img = raster_image(&opaque(&tables)).unwrap();
+    assert!(img.blob.icc_of_cmyk_image().as_deref() == Some(tables.as_slice()), "the image keeps a sound profile");
+    let note = img.note.expect("a note");
+    assert!(note.contains("its lookup tables are too large"), "{note}");
+    let plain = raster_image(&psd(1, 4, (1, 1), 8, 4, &[], &[], &[], &raw(&planes[..4]))).unwrap();
+    let mut large_and_repeated = large;
+    large_and_repeated[144..148].copy_from_slice(b"A2B0");
+    let not = "it is damaged or isn't a profile of CMYK colors";
+    let twice = "its tag table lists the `A2B0` tag more than once";
+    for (icc, why) in [(b"\0\0\0\0not a profile".to_vec(), not), (repeated_tag_ink_profile(), twice), (large_and_repeated, twice)] {
+        let bad = opaque(&icc);
+        let native = psdread::decode_cmyk(&PsdSource::from(&bad), 1 << 30).unwrap().unwrap();
+        let img = raster_image(&bad).unwrap();
+        assert_eq!((img.blob.is_cmyk(), img.blob.icc_of_cmyk_image().is_some()), (true, false));
+        assert!(img.blob.bytes == plain.blob.bytes, "the image without a profile");
+        assert_eq!(img.note, native.note);
+        let note = img.note.expect("a note");
+        assert!(note.starts_with("the profile the file embeds can't be used for its CMYK colors") && note.contains(why), "{note}");
+    }
+}
+
+/// A profile whose resource block says it is longer than the resources are is a damaged one, and an
+/// empty block, or another block cut short, is a file without a profile.
+#[test]
+fn a_cut_short_profile_block_is_noted() {
+    let note = |r: &[u8]| raster_image(&psd(1, 3, (1, 1), 8, 3, &[], r, &[], &raw(&[&[200], &[40], &[90]]))).unwrap().note;
+    let whole = icc_resource(&swapped_rgb_profile());
+    let said = note(&whole[..whole.len() - 40]).expect("a note");
+    assert!(said.contains("it is damaged or isn't a profile of RGB colors"), "{said}");
+    let other = resource(1005, b"", &[0; 16]);
+    for (what, r) in [("whole", whole), ("empty", icc_resource(&[])), ("another block", other[..other.len() - 4].to_vec())] {
+        assert_eq!(note(&r), None, "{what}");
     }
 }

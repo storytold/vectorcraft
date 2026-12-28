@@ -7,6 +7,7 @@ use egui::{FontFamily, FontId};
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, LazyLock};
 use vectorcraft_engine::Prefs;
+pub use vectorcraft_ui_dialogs::theme::Accent;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Brightness {
@@ -37,53 +38,6 @@ impl Brightness {
     }
     pub fn parse(s: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|b| b.id().eq_ignore_ascii_case(s) || b.label().eq_ignore_ascii_case(s))
-    }
-}
-
-/// User Interface › Accent Color: the one colour for what is on, chosen or focused. Coral, the
-/// default, is the app icon's.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Accent {
-    #[default]
-    Coral,
-    Blue,
-    Violet,
-    Green,
-    Amber,
-    Pink,
-}
-
-impl Accent {
-    pub const ALL: [Accent; 6] = [Accent::Coral, Accent::Blue, Accent::Violet, Accent::Green, Accent::Amber, Accent::Pink];
-    pub fn id(self) -> &'static str {
-        match self {
-            Accent::Coral => "coral",
-            Accent::Blue => "blue",
-            Accent::Violet => "violet",
-            Accent::Green => "green",
-            Accent::Amber => "amber",
-            Accent::Pink => "pink",
-        }
-    }
-    pub fn parse(s: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|a| a.id().eq_ignore_ascii_case(s))
-    }
-    /// The accent's seed colour (`0xRRGGBB`) on dark panels and on light ones.
-    pub(crate) fn seed_hex(self, dark: bool) -> u32 {
-        match (self, dark) {
-            (Accent::Coral, true) => 0xf06a52,
-            (Accent::Coral, false) => 0xd9472f,
-            (Accent::Blue, true) => 0x5b96ff,
-            (Accent::Blue, false) => 0x2563eb,
-            (Accent::Violet, true) => 0xa98bff,
-            (Accent::Violet, false) => 0x7146dc,
-            (Accent::Green, true) => 0x3fcf8e,
-            (Accent::Green, false) => 0x16955a,
-            (Accent::Amber, true) => 0xf5b544,
-            (Accent::Amber, false) => 0xb06d06,
-            (Accent::Pink, true) => 0xf36aa3,
-            (Accent::Pink, false) => 0xcc3672,
-        }
     }
 }
 
@@ -251,6 +205,25 @@ pub fn app_sizes() -> Arc<AppSizes> {
         return sizes;
     }
     Arc::clone(&SHARED)
+}
+
+/// The app's sizes for the given `compact_tabs` preference. With `compact_tabs` on, panel tabs
+/// (`size.panel_header`) shrink from 33 pt to 22 pt and standard document tabs (`size.bar.tab`)
+/// shrink from 35 pt to 24 pt (22 pt with `DocumentTabHeight::Compact`), leaving Large Tabs unchanged.
+/// Kept as one shared `Arc` so the token cache pointer stays stable across frames.
+pub fn app_sizes_for(compact_tabs: bool) -> Arc<AppSizes> {
+    if !compact_tabs {
+        return app_sizes();
+    }
+    static COMPACT_TABS: LazyLock<Arc<AppSizes>> = LazyLock::new(|| {
+        let mut sizes: serde_json::Value = serde_json::from_slice(SIZES).unwrap_or_default();
+        if let Some(compact) = sizes.get_mut("compact").and_then(serde_json::Value::as_object_mut) {
+            compact.insert("size.panel_header".into(), serde_json::json!(22));
+            compact.insert("size.bar.tab".into(), serde_json::json!(24));
+        }
+        Arc::new(AppSizes::parse_or_default(&serde_json::to_vec(&sizes).unwrap_or_default()))
+    });
+    Arc::clone(&COMPACT_TABS)
 }
 
 #[cfg(test)]
@@ -428,5 +401,28 @@ mod tests {
         let panicked = std::panic::catch_unwind(|| with_comfortable_gaps(|| panic!("a failing layout test")));
         assert!(panicked.is_err());
         assert!(Arc::ptr_eq(&app_sizes(), &own), "the app's sizes come back after a panic");
+    }
+
+    /// `app_sizes_for(false)` shares `app_sizes()`, and `app_sizes_for(true)` shrinks only
+    /// `size.panel_header` (22 pt) and `size.bar.tab` (24 pt) with a stable pointer.
+    #[test]
+    fn compact_tabs_shrinks_panel_header_only() {
+        use craft::theme::SizeValue;
+        let standard = app_sizes();
+        assert!(Arc::ptr_eq(&app_sizes_for(false), &standard));
+        let compact = app_sizes_for(true);
+        assert!(Arc::ptr_eq(&compact, &app_sizes_for(true)));
+        assert_eq!(standard.compact.get("size.panel_header"), Some(&SizeValue::Number(33.0)));
+        assert_eq!(compact.compact.get("size.panel_header"), Some(&SizeValue::Number(22.0)));
+        assert_eq!(standard.compact.get("size.bar.tab"), Some(&SizeValue::Number(35.0)));
+        assert_eq!(compact.compact.get("size.bar.tab"), Some(&SizeValue::Number(24.0)));
+        let mut rest = compact.compact.clone();
+        rest.remove("size.panel_header");
+        rest.remove("size.bar.tab");
+        let mut std_rest = standard.compact.clone();
+        std_rest.remove("size.panel_header");
+        std_rest.remove("size.bar.tab");
+        assert_eq!(rest, std_rest);
+        assert_eq!((&compact.all, &compact.comfortable), (&standard.all, &standard.comfortable));
     }
 }

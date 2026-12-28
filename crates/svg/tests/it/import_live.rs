@@ -938,6 +938,31 @@ fn faded_square(opacity: f32, blend: BlendMode, effects: &[Effect], backdrop: bo
     d
 }
 
+/// The filter of a Feather with the wide fade draws it as the canvas does, corners and a translucent
+/// fill included, and opens as an SVG filter effect that draws the same.
+#[test]
+fn a_wide_feather_exports_as_the_canvas_draws_it() {
+    let feather = Effect { id: "stylize.feather".into(), params: json!({"radius": 8.0, "wide": true}), visible: true };
+    let clear_fill = |mut d: Document| {
+        let id = art(&d)[0].id;
+        d.node_mut(id).unwrap().appearance.fill_mut().unwrap().opacity = 0.4;
+        d
+    };
+    let faint = clear_fill(faded_square(1.0, BlendMode::Normal, std::slice::from_ref(&feather), false));
+    let (canvas, exported) = (render_artboard(&faint), resvg_render(&export(&faint, &ExportOptions::default()), 200, 120));
+    assert!(canvas.over_white(100, 60)[0] < 170, "the middle of the faint square shows: {:?}", canvas.over_white(100, 60));
+    assert_similar(&canvas, &exported, 24.0, 0.002);
+    let d = faded_square(1.0, BlendMode::Normal, &[feather], false);
+    let out = export(&d, &ExportOptions::default());
+    let canvas = render_artboard(&d);
+    assert_similar(&canvas, &resvg_render(&out, 200, 120), 24.0, 0.002);
+    let (back, w) = import_with_report(&out).unwrap();
+    assert!(w.is_empty(), "{w:?}");
+    let [effect] = art(&back)[0].appearance.effects.as_slice() else { panic!("{:?}", art(&back)[0].appearance) };
+    assert_eq!(effect.id, "svg.filter");
+    assert_similar(&canvas, &render_artboard(&back), 24.0, 0.002);
+}
+
 /// An object's opacity and blend mode apply to it together with its shadows, glows, blurs and
 /// feathers: the outermost filter's group has them, not the art inside it.
 #[test]
@@ -1082,6 +1107,26 @@ fn an_exported_filter_image_has_an_xlink_reference() {
             assert!(f.xml().contains(&format!(r#"<feImage href="{data}"/>"#)), "the filter as it is drawn: {}", f.xml())
         }
         other => panic!("{other:?}"),
+    }
+}
+
+/// An SVG filter whose image's URL has a tab or a line break in its scheme or its data stays an
+/// effect, its URL read without them.
+#[test]
+fn a_filter_image_with_a_tab_in_its_scheme_is_kept() {
+    let data = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==";
+    let xml = format!(r#"<filter id="i"><feImage href="{data}"/><feComposite in2="SourceGraphic" operator="in"/></filter>"#);
+    let svg = export(&filtered_rect(&xml), &ExportOptions::default());
+    for scheme in ["da&#9;ta", "da&#13;&#10;ta"] {
+        let spelled = svg.replacen("\"data:image/png;base64,iVBOR", &format!("\"{scheme}:image/png;base64,iV&#10;BOR"), 1);
+        assert_ne!(spelled, svg);
+        let (back, _) = import_with_report(&spelled).unwrap();
+        match vectorcraft_effects::raster_effects(&effects(&back)).as_slice() {
+            [RasterFx::Pixel(vectorcraft_effects::PixelFx::Svg(f))] => {
+                assert!(f.xml().contains(&format!(r#"<feImage href="{data}"/>"#)), "{scheme}: {}", f.xml())
+            }
+            other => panic!("{scheme}: {other:?}"),
+        }
     }
 }
 

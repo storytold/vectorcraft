@@ -12,28 +12,42 @@
 //! image boxes, the image's size is checked from its header before any pixels are decoded, and the
 //! decoder's image buffers are capped.
 
+use std::io::Read as _;
+use std::ops::Range;
+
 use jxl_color::ColorTransform;
 use jxl_oxide::color::{ColourEncoding, TransferFunction};
 use jxl_oxide::{AllocTracker, ColorEncodingWithProfile, EnumColourEncoding, HdrType, InitializeResult, JxlImage, NullCms, RenderingIntent};
+use vectorcraft_doc::source::{Source, SourceError};
+
+use super::load::err;
 
 /// A bare JPEG XL codestream starts with these bytes.
 const CODESTREAM: [u8; 2] = [0xff, 0x0a];
 /// The signature box an ISOBMFF JPEG XL container starts with.
-const CONTAINER: [u8; 12] = [0, 0, 0, 0x0c, b'J', b'X', b'L', b' ', 0x0d, 0x0a, 0x87, 0x0a];
+pub(super) const CONTAINER: [u8; 12] = [0, 0, 0, 0x0c, b'J', b'X', b'L', b' ', 0x0d, 0x0a, 0x87, 0x0a];
 /// How many bytes the decoder is given first to read the header. Each later try gives it twice as
 /// many bytes, and each try decodes the embedded ICC profile from its start again.
 const HEAD: usize = 4096;
-/// The most the decoder's buffers may take while it reads the header. Its `AllocTracker` counts the
-/// image buffers only: an embedded ICC profile is decoded into buffers of its own, which jxl-color
-/// limits to 256 MiB.
+/// The most bytes read into memory at a time for the decoder.
+const PIECE: usize = 1 << 20;
+/// The most separate parts read from a JPEG XL container.
+const MAX_PARTS: usize = 1 << 16;
+/// The least the decoder's buffers may take while it reads the header. They may take the `max_alloc` of
+/// [`decode`] when that is more, because an embedded ICC profile is decoded then.
 const HEADER_BUFFERS: usize = 16 << 20;
 /// The most the decoder's buffers may take for the pixels: this many times the image's size as
-/// RGBA, plus [`HEADER_BUFFERS`], and never more than the `max_alloc` of [`decode`], the limit the
-/// `image` crate's decoders get in `raster_image`. The decoder keeps each channel as 32-bit
-/// samples: a lossless 16-bit RGBA image of 1024 × 768 pixels took 12 times its size as RGBA.
+/// RGBA, plus [`PROFILE_BUFFERS`] and [`HEADER_BUFFERS`], and never more than the `max_alloc` of
+/// [`decode`], the limit the `image` crate's decoders get in `raster_image`. The decoder keeps each
+/// channel as 32-bit samples: a lossless 16-bit RGBA image of 1024 × 768 pixels took 12 times its size
+/// as RGBA.
 const DECODER_BUFFERS: u64 = 16;
+/// The buffers of an embedded ICC profile, in times its size: as stored, decoded and reordered, and the
+/// copy the pixels are rendered with.
+const PROFILE_BUFFERS: u64 = 4;
 
-const TRUNCATED: &str = "the JPEG XL file is cut short";
+/// The error for a file that ends before its first frame does.
+pub(super) const TRUNCATED: &str = "the JPEG XL file is cut short";
 
 /// Is `bytes` a JPEG XL image (a bare codestream or a container)?
 pub fn is_jxl(bytes: &[u8]) -> bool {
@@ -51,33 +65,48 @@ pub(crate) fn oriented_resolution(ppi: Option<(f64, f64)>, orientation: u32) -> 
 /// pixels, when the image would take more than `max_alloc` bytes as RGBA. The image is also too
 /// large to draw when the decoder's buffers for its pixels need more than they are allowed. A
 /// container whose selected boxes exceed `max_alloc` or [`HEADER_BUFFERS`], whichever is greater,
-/// is refused with "the JPEG XL container is too large to read".
-pub fn decode(bytes: &[u8], max_alloc: u64) -> Result<(image::RgbaImage, Option<Vec<u8>>, u32), String> {
-    let pixel_boxes = pixel_boxes(bytes, max_alloc.max(HEADER_BUFFERS as u64))?;
-    let bytes = pixel_boxes.as_deref().unwrap_or(bytes);
-    // The decoder reads the header first, with buffers for the header alone.
-    let (head, _) = header(bytes, HEADER_BUFFERS, None)?;
+/// is refused with "the JPEG XL container is too large to read", as is a container with more than
+/// [`MAX_PARTS`] separate parts.
+pub fn decode(bytes: &[u8], max_alloc: u64) -> Result<Decoded, String> {
+    decode_source(Source::Borrowed(bytes), max_alloc).map_err(|e| e.to_string())
+}
+
+/// The first frame of an image: its pixels, the ICC profile they are in and the header orientation.
+type Decoded = (image::RgbaImage, Option<Vec<u8>>, u32);
+
+/// [`decode`] of the file `source`, read up to the end of its first frame.
+pub(super) fn decode_source(source: Source<'_>, max_alloc: u64) -> super::Result<Decoded> {
+    let most = max_alloc.max(HEADER_BUFFERS as u64);
+    let parts = pixel_parts(source, most)?;
+    // The decoder reads the header and the ICC profile first, and no pixels.
+    let (head, _) = header(source, &parts, usize::try_from(most).unwrap_or(usize::MAX), None)?;
     let (w, h) = (head.width(), head.height());
     let rgba = u64::from(w) * u64::from(h) * 4;
     if rgba > max_alloc {
-        return Err(too_large(w, h));
+        return Err(err(too_large(w, h)));
     }
     if head.pixel_format().has_black() {
-        return Err("CMYK JPEG XL images can't be read".into());
+        return Err(err("CMYK JPEG XL images can't be read"));
     }
     // Then it reads the file again until the first frame is loaded, with buffers for the pixels.
-    let budget = rgba.saturating_mul(DECODER_BUFFERS).saturating_add(HEADER_BUFFERS as u64).min(max_alloc);
+    let profile = head.original_icc().map_or(0, |icc| icc.len() as u64).saturating_mul(PROFILE_BUFFERS);
+    drop(head);
+    let budget = rgba.saturating_mul(DECODER_BUFFERS).saturating_add(profile).saturating_add(HEADER_BUFFERS as u64).min(max_alloc);
     let budget = usize::try_from(budget).unwrap_or(usize::MAX);
     let size = Some((w, h));
-    let (mut image, mut at) = header(bytes, budget, size)?;
-    let mut end = at;
+    let (mut image, mut input) = header(source, &parts, budget, size)?;
     while image.num_loaded_keyframes() == 0 {
-        if end == bytes.len() {
-            return Err(TRUNCATED.into());
+        if input.ended() {
+            return Err(err(TRUNCATED));
         }
-        end = end.saturating_mul(2).max(HEAD).min(bytes.len());
-        at += image.feed_bytes(&bytes[at..end]).map_err(|e| failed(e, size))?;
+        input.feed(PIECE, |bytes| image.feed_bytes(bytes).map_err(|e| failed(e, size)))?;
     }
+    first_frame(image, size).map_err(err)
+}
+
+/// The first frame of `image`, which is loaded, as [`decode`] gives it. `size` is for the error when
+/// the buffers need more ([`failed`]).
+fn first_frame(mut image: JxlImage, size: Option<(u32, u32)>) -> Result<Decoded, String> {
     let metadata = &image.image_header().metadata;
     let associated = metadata.alpha().and_then(|i| metadata.ec_info.get(i)).and_then(|ec| ec.alpha_associated()) == Some(true);
     let intent = RenderingIntent::Relative;
@@ -176,52 +205,131 @@ pub(crate) fn to_rgba(
     Ok(())
 }
 
-/// A container's signature and the boxes the decoder reads pixels from (`ftyp`, `jxll`, `jxlc` and
-/// `jxlp`). Every other box is left out: Exif, XMP, JPEG reconstruction data and Brotli-compressed
-/// `brob` boxes, which the decoder would otherwise store and unpack without a size limit. A box
-/// cut short ends the file. Selected boxes exceeding `max_copy` are refused with "the JPEG XL
-/// container is too large to read". `None` for a bare codestream.
-pub(super) fn pixel_boxes(bytes: &[u8], max_copy: u64) -> Result<Option<Vec<u8>>, String> {
-    let Some(mut rest) = bytes.strip_prefix(&CONTAINER) else { return Ok(None) };
-    let mut out = CONTAINER.to_vec();
-    while let (Some(size), Some(ty)) = (rest.get(..4).and_then(|s| <[u8; 4]>::try_from(s).ok()), rest.get(4..8)) {
-        let (head, len) = match u32::from_be_bytes(size) {
-            0 => (8, rest.len() as u64),
-            1 => match rest.get(8..16).and_then(|l| l.try_into().ok()) {
-                Some(l) => (16, u64::from_be_bytes(l)),
-                None => break,
-            },
-            n => (8, u64::from(n)),
-        };
-        if len < head {
-            break;
-        }
-        let len = usize::try_from(len).unwrap_or(usize::MAX).min(rest.len());
-        let (b, after) = rest.split_at(len);
-        if matches!(ty, b"ftyp" | b"jxll" | b"jxlc" | b"jxlp") {
-            if (out.len() as u64).saturating_add(b.len() as u64) > max_copy {
-                return Err("the JPEG XL container is too large to read".into());
-            }
-            out.try_reserve_exact(b.len()).map_err(|_| "the JPEG XL container is too large to read")?;
-            out.extend_from_slice(b);
-        }
-        rest = after;
-    }
-    Ok(Some(out))
+/// A part of a file that the decoder is given.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Part {
+    /// The box header it gets before `bytes`, in place of the one in the file. Empty when `bytes` has it.
+    pub(super) header: Vec<u8>,
+    /// Where the bytes are in the file.
+    pub(super) bytes: Range<u64>,
 }
 
-/// A decoder whose buffers may take `buffers` bytes, given as few of `bytes` as it needs to read
-/// the header → (the decoder, how many bytes it took). `size` is the image's size when it is
-/// known, for the error when the buffers need more ([`failed`]).
-fn header(bytes: &[u8], buffers: usize, size: Option<(u32, u32)>) -> Result<(JxlImage, usize), String> {
+impl Part {
+    fn is_empty(&self) -> bool {
+        self.header.is_empty() && self.bytes.is_empty()
+    }
+}
+
+/// The header the decoder gets for a box of `kind` with a 64-bit `size`, its 16-byte header included: a
+/// 32-bit size, or 0 (up to the end of the file) for a box that is `cut` short and too large for one.
+/// A whole box that is too large for one keeps its size.
+///
+/// jxl-oxide stops with an error when a piece ends in the last 8 bytes of a 16-byte header, so [`Feed`]
+/// gives it the header in one piece. On a 32-bit target it also reads a size over 4 GiB as a smaller one.
+pub(super) fn wide_header(kind: [u8; 4], size: u64, cut: bool) -> Vec<u8> {
+    let short = u32::try_from(size.saturating_sub(8)).ok().or(cut.then_some(0));
+    let mut header = [short.unwrap_or(1).to_be_bytes(), kind].concat();
+    if short.is_none() {
+        header.extend(size.to_be_bytes());
+    }
+    header
+}
+
+/// A container's signature and the boxes the decoder reads pixels from (`jxlc` and `jxlp`). Every
+/// other box is left out: the file type and level, Exif, XMP, JPEG reconstruction data and
+/// Brotli-compressed `brob` boxes, which the decoder would otherwise store and unpack without a size
+/// limit. A box cut short ends the file. Selected boxes exceeding `max` bytes are refused with "the
+/// JPEG XL container is too large to read". All of a bare codestream.
+pub(super) fn pixel_parts(source: Source<'_>, max: u64) -> super::Result<Vec<Part>> {
+    let len = source.len();
+    let container = source.head().starts_with(&CONTAINER);
+    let signature = CONTAINER.len() as u64;
+    let mut parts = vec![Part { header: vec![], bytes: 0..if container { signature } else { len } }];
+    if !container {
+        return Ok(parts);
+    }
+    let mut total = signature;
+    super::boxparts::each_box(source, signature, |b| {
+        if !matches!(&b.kind, b"jxlc" | b"jxlp") {
+            return true;
+        }
+        let end = b.end.min(len);
+        total = total.saturating_add(end - b.start);
+        match parts.last_mut() {
+            _ if b.data - b.start == 16 => parts.push(Part { header: wide_header(b.kind, b.end - b.start, b.end > len), bytes: b.data..end }),
+            Some(last) if last.bytes.end == b.start => last.bytes.end = end,
+            _ => parts.push(Part { header: vec![], bytes: b.start..end }),
+        }
+        total <= max && parts.len() <= MAX_PARTS
+    })?;
+    if total > max || parts.len() > MAX_PARTS {
+        return Err(err("the JPEG XL container is too large to read"));
+    }
+    Ok(parts)
+}
+
+/// Gives the decoder some parts of a file, one piece after another, so that the file is read no further
+/// than the decoder needs.
+pub(super) struct Feed<'a> {
+    source: Source<'a>,
+    /// What is not read yet.
+    parts: Vec<Part>,
+    /// Read, and not taken by the decoder yet.
+    pending: Vec<u8>,
+    /// How many bytes were read.
+    read: usize,
+}
+
+impl<'a> Feed<'a> {
+    /// Takes the parts in file order without reading any bytes yet.
+    pub(super) fn new(source: Source<'a>, parts: &[Part]) -> Self {
+        Self { source, parts: parts.iter().rev().cloned().collect(), pending: vec![], read: 0 }
+    }
+
+    /// Whether every byte was read.
+    fn ended(&self) -> bool {
+        self.parts.iter().all(Part::is_empty)
+    }
+
+    /// Reads as many bytes as were read before, at least [`HEAD`] and at most `most`, and gives
+    /// `decoder` those that it did not take yet, at most [`PIECE`] new ones at a time. The header of a
+    /// [`Part`] is not counted, and comes whole. `decoder` answers how many it takes.
+    pub(super) fn feed(&mut self, most: usize, mut decoder: impl FnMut(&[u8]) -> Result<usize, String>) -> super::Result<()> {
+        let mut want = self.read.max(HEAD).min(most);
+        while want > 0
+            && let Some(part) = self.parts.last_mut()
+        {
+            let range = &mut part.bytes;
+            let n = usize::try_from(range.end - range.start).unwrap_or(usize::MAX).min(want).min(PIECE);
+            self.pending.try_reserve(part.header.len() + n).map_err(|_| SourceError::Memory)?;
+            self.pending.append(&mut part.header);
+            let at = self.pending.len();
+            self.pending.resize(at + n, 0);
+            self.source.reader(range.start).read_exact(&mut self.pending[at..]).map_err(SourceError::from)?;
+            range.start += n as u64;
+            self.read += n;
+            want -= n;
+            if range.is_empty() {
+                self.parts.pop();
+            }
+            let taken = decoder(&self.pending).map_err(err)?;
+            self.pending.drain(..taken.min(self.pending.len()));
+        }
+        Ok(())
+    }
+}
+
+/// A decoder whose buffers may take `buffers` bytes, given as few of the bytes in `parts` of `source`
+/// as it needs to read the header → (the decoder, the rest of the bytes). `size` is the image's size
+/// when it is known, for the error when the buffers need more ([`failed`]).
+fn header<'a>(source: Source<'a>, parts: &[Part], buffers: usize, size: Option<(u32, u32)>) -> super::Result<(JxlImage, Feed<'a>)> {
     let mut uninit = JxlImage::builder().alloc_tracker(AllocTracker::with_limit(buffers)).build_uninit();
-    let (mut at, mut end) = (0, 0usize);
+    let mut input = Feed::new(source, parts);
     loop {
-        end = end.saturating_mul(2).max(HEAD).min(bytes.len());
-        at += uninit.feed_bytes(&bytes[at..end]).map_err(|e| failed(e, size))?;
-        match uninit.try_init().map_err(|e| failed(e, size))? {
-            InitializeResult::Initialized(image) => return Ok((image, at)),
-            InitializeResult::NeedMoreData(_) if end == bytes.len() => return Err(TRUNCATED.into()),
+        input.feed(usize::MAX, |bytes| uninit.feed_bytes(bytes).map_err(|e| failed(e, size)))?;
+        match uninit.try_init().map_err(|e| err(failed(e, size)))? {
+            InitializeResult::Initialized(image) => return Ok((image, input)),
+            InitializeResult::NeedMoreData(_) if input.ended() => return Err(err(TRUNCATED)),
             InitializeResult::NeedMoreData(more) => uninit = more,
         }
     }

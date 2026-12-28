@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use craft_geom::{BezPath, PathData, Point, Rect, Shape, shapes};
 use serde_json::{Value, json};
+use vectorcraft_addons::testing::weed::{MAX_POINTS, indexed_spans, region_of, spans};
 use vectorcraft_doc::{Appearance, Node, NodeKind};
 
 use super::super::super::super::pathops::text_outline;
@@ -68,7 +69,7 @@ fn art_in_a_hidden_group_is_not_measured() {
     let shown = rect(&mut s, 300.0, 300.0, 20.0, 20.0);
     let mut p = BezPath::new();
     p.move_to((100.0, 100.0));
-    for i in 1..=super::geometry::MAX_POINTS as u32 {
+    for i in 1..=MAX_POINTS as u32 {
         p.line_to((100.0 + f64::from(i) * 0.001, if i % 2 == 0 { 100.0 } else { 101.0 }));
     }
     let dense = insert(&mut s, |id| Node::path(id, PathData::from_bezpath(&p), Appearance::default()));
@@ -107,59 +108,22 @@ fn indexed_crossings_find_the_same_stretches() {
     ids.push(id_of(&s.execute("object.group", &json!({})).unwrap()));
     let d = &s.doc().unwrap().doc;
     let nodes: Vec<&Node> = ids.iter().filter_map(|id| d.node(*id)).collect();
-    let region = super::geometry::Reader::new(d).read(&nodes).unwrap().unwrap();
-    let (layout, _) = super::geometry::Layout::of(&region);
+    let region = region_of(d, &nodes).unwrap().unwrap();
     let count = 97;
     for vertical in [false, true] {
         let (v0, v1) = (30.0, 400.0);
         let step = (v1 - v0) / (count as f64 + 1.0);
-        let crossed = super::geometry::crossings(&region, vertical, v0, step, count).unwrap();
+        let crossed = indexed_spans(&region, vertical, v0, step, count).unwrap();
         assert_eq!(crossed.len(), count);
         let mut hit = 0;
         for (k, line) in crossed.iter().enumerate() {
             let c = v0 + step * (k as f64 + 1.0);
-            let want = region.spans(vertical, c);
+            let want = spans(&region, vertical, c);
             hit += usize::from(!want.is_empty());
-            assert_eq!(region.spans_on(&layout, line, 0), want, "line {k}, vertical {vertical}");
+            assert_eq!(*line, want, "line {k}, vertical {vertical}");
         }
         assert!(hit > count / 2, "most lines cross the art ({hit})");
     }
-}
-
-/// An outline that lies on a weeding line stops it even when the line's position rounds just past
-/// the outline's: the one line across 0.1 to 0.5 lies at 0.1 + 0.2, which is 0.30000000000000004,
-/// and (0.30000000000000004 - 0.1) / 0.2 is 1.0000000000000002.
-#[test]
-fn an_outline_on_a_rounded_line_position_stops_the_line() {
-    let doc = vectorcraft_doc::Document::new(800.0, 600.0);
-    let c = 0.1 + 0.2;
-    let mut p = BezPath::new();
-    p.move_to((20.0, c));
-    p.line_to((80.0, c));
-    let n = Node::path(NodeId(1), PathData::from_bezpath(&p), Appearance::default());
-    let region = super::geometry::Reader::new(&doc).read(&[&n]).unwrap().unwrap();
-    let outline = region.outline().unwrap();
-    let counts = super::geometry::Counts { horizontal: 1, vertical: 0 };
-    let pieces = super::geometry::lines(&region, &outline, Rect::new(0.0, 0.1, 100.0, 0.5), counts, 0.0, 100).unwrap();
-    assert_eq!(pieces, [(Point::new(0.0, c), Point::new(20.0, c)), (Point::new(80.0, c), Point::new(100.0, c))]);
-}
-
-#[test]
-fn art_nested_too_deep_is_refused() {
-    // A rectangle inside `levels` groups, each holding the next. A document keeps none this deep,
-    // but the art symbol instances and live objects draw nests further.
-    let doc = vectorcraft_doc::Document::new(800.0, 600.0);
-    let nested = |levels: usize| {
-        let mut n = Node::path(NodeId(1), shapes::rectangle(Rect::new(100.0, 100.0, 150.0, 140.0)), Appearance::default());
-        for i in 0..levels {
-            n = Node::group(NodeId(i as u64 + 2), vec![Arc::new(n)]);
-        }
-        n
-    };
-    let read = |n: &Node| super::geometry::Reader::new(&doc).read(&[n]);
-    assert!(read(&nested(super::geometry::MAX_DEPTH)).unwrap().is_some());
-    let e = read(&nested(super::geometry::MAX_DEPTH + 1)).unwrap_err();
-    assert!(e.contains("nested more than"), "{e}");
 }
 
 /// Adds one path of `count` open vertical subpaths 2 pt apart, from (100, 100) down to y = 200.
@@ -201,10 +165,10 @@ fn art_with_more_than_the_most_outline_points_is_refused() {
         insert(s, |id| Node::path(id, PathData::from_bezpath(&p), Appearance::default()));
     };
     let mut s = session();
-    zigzag(&mut s, super::geometry::MAX_POINTS as u32);
+    zigzag(&mut s, MAX_POINTS as u32);
     s.execute("addon.cutting.weed", &json!({"count": 0})).unwrap();
     let mut s = session();
-    zigzag(&mut s, super::geometry::MAX_POINTS as u32 + 1);
+    zigzag(&mut s, MAX_POINTS as u32 + 1);
     let e = s.execute("addon.cutting.weed", &json!({"count": 0})).unwrap_err();
     assert!(e.to_string().contains("too many outline points"), "{e}");
 }

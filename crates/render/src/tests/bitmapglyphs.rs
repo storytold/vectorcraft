@@ -11,6 +11,10 @@ use crate::*;
 /// 100 pt [`COLOUR_CHAR`] in the colour bitmap test font (`sbix` or `CBDT`), filled blue, its
 /// baseline at (20, 120), on a white 160×160 page.
 fn render(sbix: bool, opts: RenderOptions) -> Rendered {
+    render_with_fill(sbix, opts, None)
+}
+
+fn render_with_fill(sbix: bool, opts: RenderOptions, fill: Option<vectorcraft_doc::FillLayer>) -> Rendered {
     let _adding = crate::tests_fontchange::adding_fonts();
     vectorcraft_text::FontDb::global().add_font(colour_bitmap_font(sbix).unwrap());
     let mut d = Document::new(160.0, 160.0);
@@ -20,7 +24,11 @@ fn render(sbix: bool, opts: RenderOptions) -> Rendered {
         fill: Paint::solid(Color::rgb(0.0, 0.0, 1.0)),
         ..Default::default()
     };
-    let n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(TextObject::point(Point::new(20.0, 120.0), &COLOUR_CHAR.to_string(), st))));
+    let mut n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(TextObject::point(Point::new(20.0, 120.0), &COLOUR_CHAR.to_string(), st))));
+    if let Some(fill) = fill {
+        n.appearance.items.push(vectorcraft_doc::AppearanceItem::Fill(fill));
+        n.appearance.set_contents_at(1);
+    }
     let l = d.layers[0].id;
     d.insert(Some(l), 0, n).unwrap();
     Renderer::new().render(&d, 160, 160, Affine::IDENTITY, &RenderOptions { background: Some([255, 255, 255, 255]), ..opts })
@@ -35,6 +43,18 @@ fn a_bitmap_glyph_draws_its_largest_strike_not_the_fill() {
         assert_eq!(img.pixel(70, 80), COLOUR_LARGE, "sbix {sbix}");
         let blue = (0..160).flat_map(|y| (0..160).map(move |x| (x, y))).any(|(x, y)| img.pixel(x, y)[2] > 200 && img.pixel(x, y)[0] < 50);
         assert!(!blue, "the fill doesn't paint the glyph (sbix {sbix})");
+    }
+}
+
+#[test]
+fn a_bitmap_glyph_is_not_a_shadow_from_an_appearance_fill_below_it() {
+    for sbix in [true, false] {
+        let mut fill = vectorcraft_doc::FillLayer::new(Paint::solid(Color::BLACK));
+        fill.effects.push(effect("stylize.dropShadow", serde_json::json!({"x": 8, "y": 8, "blur": 0, "opacity": 100})));
+        let normal = render_with_fill(sbix, RenderOptions::default(), Some(fill.clone()));
+        assert_eq!(normal.pixel(70, 80), COLOUR_LARGE, "the glyph itself paints");
+        let shadows = render_with_fill(sbix, RenderOptions { shadows_only: true, ..Default::default() }, Some(fill));
+        assert_eq!(shadows.pixel(70, 80), [255; 4], "the glyph has no outline for the fill to shadow");
     }
 }
 

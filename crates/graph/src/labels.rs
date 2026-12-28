@@ -62,7 +62,7 @@ pub fn each_kept_paint(g: &mut GraphSpec, visit: &mut dyn FnMut(&mut Paint, Opti
     let kinds: Vec<GraphKind> = (0..g.series_paints.len()).map(|i| g.series_kind(i)).collect();
     for ((i, p), kind) in g.series_paints.iter_mut().enumerate().zip(kinds) {
         let gray = Defaults::of(|mode| default_series_color(i, mode));
-        if let Some(fill) = &mut p.fill {
+        for fill in [&mut p.fill, &mut p.band_fill].into_iter().flatten() {
             visit(fill, Some(gray));
         }
         let stroke = match kind {
@@ -193,9 +193,11 @@ fn kept_rows(styles: &vectorcraft_doc::LabelStyles, role: Role) -> Option<&vecto
 }
 
 /// What a graph line is, for the rows it keeps: an axis line or tick mark, or a ring of a radar graph.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum Line {
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Line {
+    /// An axis line or tick mark.
     Axis,
+    /// A radar ring.
     Ring,
 }
 
@@ -234,7 +236,7 @@ impl Line {
 }
 
 /// The rows lines of kind `line` keep, if any.
-pub(super) fn kept_line_rows(styles: &vectorcraft_doc::LabelStyles, line: Line) -> Option<&vectorcraft_doc::LabelRows> {
+pub fn kept_line_rows(styles: &vectorcraft_doc::LabelStyles, line: Line) -> Option<&vectorcraft_doc::LabelRows> {
     match line {
         Line::Axis => styles.axis_rows.as_ref(),
         Line::Ring => styles.ring_rows.as_ref(),
@@ -242,10 +244,18 @@ pub(super) fn kept_line_rows(styles: &vectorcraft_doc::LabelStyles, line: Line) 
 }
 
 /// The slot of `styles` that holds the rows lines of kind `line` keep.
-pub(super) fn line_slot(styles: &mut vectorcraft_doc::LabelStyles, line: Line) -> &mut Option<vectorcraft_doc::LabelRows> {
+pub fn line_slot(styles: &mut vectorcraft_doc::LabelStyles, line: Line) -> &mut Option<vectorcraft_doc::LabelRows> {
     match line {
         Line::Axis => &mut styles.axis_rows,
         Line::Ring => &mut styles.ring_rows,
+    }
+}
+
+/// The fold angle lines of kind `line` keep, if any.
+pub(super) fn kept_line_angle(styles: &vectorcraft_doc::LabelStyles, line: Line) -> Option<f64> {
+    match line {
+        Line::Axis => styles.axis_fold_angle,
+        Line::Ring => styles.ring_fold_angle,
     }
 }
 
@@ -300,12 +310,16 @@ impl Gen<'_> {
     pub(super) fn ring(&mut self, pd: PathData) -> Arc<Node> {
         self.kept_line(Line::Ring, pd)
     }
-    /// A graph line of kind `line` through `pd`, with the rows lines of its kind keep, else its default stroke.
+    /// A graph line of kind `line` through `pd`, with the rows lines of its kind keep, else its default stroke, and the
+    /// fold angle they keep.
     fn kept_line(&mut self, line: Line, pd: PathData) -> Arc<Node> {
         let (stroke, width) = line.default_stroke(self.d.color_mode);
         let mut n = Node::path(self.d.alloc_id(), pd, Appearance::basic(Paint::None, stroke, width));
         if let Some(rows) = kept_line_rows(&self.g.label_styles, line) {
             apply_label_rows(&mut n, rows);
+        }
+        if let Some(angle) = kept_line_angle(&self.g.label_styles, line) {
+            crate::fold_angle::draw(&mut n, angle);
         }
         Arc::new(n)
     }
@@ -359,6 +373,11 @@ impl Gen<'_> {
         g.name = Some(name.into());
         Arc::new(g)
     }
+    pub(super) fn axes(&mut self, children: Vec<Arc<Node>>) -> Arc<Node> {
+        let mut axes = self.group("Axes", children);
+        Arc::make_mut(&mut axes).extras_mut().graph_axes = true;
+        axes
+    }
     /// A series' line joining its data points (Connect Data Points): a 1 pt stroke in the series colour, or with Draw
     /// Filled Lines a band as wide as the graph's Line Width ([`GraphSpec::filled_line_width`]) filled with it and outlined
     /// in black.
@@ -371,10 +390,11 @@ impl Gen<'_> {
         };
         // A run the outline can't be made for (its points all in one place) stays a thin line.
         if !band.is_empty() {
-            // The band takes the series' color, set as a fill or, on a thin line, as a stroke with paint; a thin black outline.
+            // The band takes the series' color, set as a fill, kept for the bands alone or, on a thin line, as a stroke with
+            // paint; a thin black outline.
             let slot = g.series_paints.get(s);
             let fill = slot
-                .and_then(|p| p.fill.clone().or_else(|| p.stroke.clone().filter(|st| !st.is_none())))
+                .and_then(|p| p.fill.clone().or_else(|| p.band_fill.clone()).or_else(|| p.stroke.clone().filter(|st| !st.is_none())))
                 .unwrap_or_else(|| default_series_paint(s, mode));
             let n = self.path(band, fill, Paint::solid(default_black(mode)), vectorcraft_doc::FILLED_LINE_OUTLINE_WIDTH);
             self.bands.insert(n.id);

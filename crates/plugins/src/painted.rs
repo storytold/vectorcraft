@@ -429,13 +429,16 @@ fn number_value(v: &Value, key: &str, at: &str) -> Result<()> {
     Ok(())
 }
 
-/// Refuses an unknown key of a gradient's `contour`, a `distance` that is not a number and a
-/// `direction` that is not a direction's name.
+/// Refuses an unknown key of a gradient's `contour`, a `distance` that is not a number, and a
+/// `direction` or `corners` that is not one of its names.
 fn contour_values(contour: &Value, at: &str) -> Result<()> {
-    only_keys(contour, at, &["distance", "direction"])?;
+    only_keys(contour, at, &["distance", "direction", "corners"])?;
     number_value(contour, "distance", at)?;
     if contour.get("direction").is_some_and(|d| !matches!(d.as_str(), Some("inward" | "outward"))) {
         return Err(out_err(&format!("{at}.direction"), "`direction` must be \"inward\" or \"outward\""));
+    }
+    if contour.get("corners").is_some_and(|c| !matches!(c.as_str(), Some("round" | "sharp"))) {
+        return Err(out_err(&format!("{at}.corners"), "`corners` must be \"round\" or \"sharp\""));
     }
     Ok(())
 }
@@ -457,8 +460,12 @@ fn paint_keys(v: &Value, at: &str) -> Result<()> {
             only_keys(v, at, &["type", "gradient", "geom", "angle", "swatch", "freeform", "contour"])?;
             if let Some(g) = v.get("gradient") {
                 let at = format!("{at}.gradient");
-                only_keys(g, &at, &["kind", "stops", "dither", "method", "spread", "repeats"])?;
+                only_keys(g, &at, &["kind", "stops", "dither", "method", "spread", "repeats", "midpoints"])?;
                 spread_values(g, &at)?;
+                // A document reads a curve it doesn't have as Straight; a plug-in's is an error.
+                if g.get("midpoints").is_some_and(|m| m.as_str().and_then(vectorcraft_color::MidpointCurve::parse).is_none()) {
+                    return Err(out_err(&at, "`midpoints` must be \"Straight\" or \"Smooth\""));
+                }
                 each(g.get("stops"), &format!("{at}.stops"), |s, at| {
                     only_keys(s, at, &["offset", "color", "opacity", "midpoint", "swatch", "tint", "plates"])?;
                     s.get("color").map_or(Ok(()), |c| color_keys(c, &format!("{at}.color")))

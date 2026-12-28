@@ -8,7 +8,7 @@ use std::mem::size_of;
 
 use serde::{Deserialize, Serialize};
 
-use super::Mojikumi;
+use super::{Mojikumi, ParaStyle};
 
 /// A character or a line boundary in a custom Japanese composition rule.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -27,6 +27,27 @@ pub enum MojikumiClass {
     WesternDigit,
     WordSpace,
     LineEnd,
+}
+
+impl MojikumiClass {
+    const ALL: [Self; 13] = {
+        use MojikumiClass::*;
+        [
+            LineStart,
+            OpeningBracket,
+            ClosingBracket,
+            FullStop,
+            Comma,
+            MiddleDot,
+            Hiragana,
+            Katakana,
+            Ideographic,
+            WesternLetter,
+            WesternDigit,
+            WordSpace,
+            LineEnd,
+        ]
+    };
 }
 
 /// The allowed spacing for a pair, and when to adjust it relative to other pairs.
@@ -154,6 +175,58 @@ impl Mojikumi {
             (WesternLetter | WesternDigit, WesternLetter | WesternDigit) => None,
         }
     }
+
+    /// The space the preset gives any two neighbors, a line's start and end among them: the range of
+    /// [`Self::pair_spacing`], and otherwise the empty part of the marks' own width that the preset
+    /// leaves, with the space between Japanese and Latin text.
+    pub fn full_spacing(self, before: MojikumiClass, after: MojikumiClass) -> MojikumiSpacing {
+        use MojikumiClass::*;
+        if let Some(spacing) = self.pair_spacing(before, after) {
+            return spacing;
+        }
+        let half_width = matches!(self, Mojikumi::YakumonoHankaku | Mojikumi::TsumeGumi);
+        let mark = |class| matches!(class, OpeningBracket | ClosingBracket | FullStop | Comma);
+        let closing = |class| matches!(class, ClosingBracket | FullStop | Comma);
+        // Line-end Punctuation Half Width gives marks in a row one half em between them.
+        let shared = self == Mojikumi::LineEndHalf && mark(before) && mark(after);
+        let (flush_start, half_end) = match self {
+            // A closing mark that ends a line is full width where it fits, and half width where it does not.
+            Mojikumi::GyomatsuYakumonoZenkakuOrHankaku | Mojikumi::BetaGumi if closing(before) && after == LineEnd => {
+                return MojikumiSpacing::preset(0, 500, 500, 3);
+            }
+            Mojikumi::GyomatsuYakumonoZenkakuOrHankaku | Mojikumi::BetaGumi => (true, false),
+            Mojikumi::LineEndHalf | Mojikumi::GyomatsuYakumonoHankaku => (true, true),
+            _ => (false, false),
+        };
+        let trailing = match before {
+            _ if half_width => 0,
+            ClosingBracket | FullStop | Comma if shared || (half_end && after == LineEnd) => 0,
+            ClosingBracket | FullStop | Comma => 500,
+            MiddleDot if self == Mojikumi::GyomatsuYakumonoHankaku && after == LineEnd => 0,
+            MiddleDot => 250,
+            _ => 0,
+        };
+        let leading = match after {
+            _ if half_width => 0,
+            OpeningBracket if (flush_start && before == LineStart) || (shared && before == OpeningBracket) => 0,
+            OpeningBracket => 500,
+            MiddleDot => 250,
+            _ => 0,
+        };
+        let paragraph = ParaStyle { mojikumi: self, ..ParaStyle::default() };
+        let western = |class| match class {
+            WesternLetter => paragraph.mojikumi_roman_spacing(),
+            WesternDigit => paragraph.mojikumi_digit_spacing(),
+            _ => (0, 0),
+        };
+        let between = match (before, after) {
+            (Hiragana | Katakana | Ideographic, after) => western(after).0,
+            (before, Hiragana | Katakana | Ideographic) => western(before).1,
+            _ => 0,
+        };
+        let space = trailing + leading + between;
+        MojikumiSpacing::preset(space, space, space, 0)
+    }
 }
 
 impl From<MojikumiSpacing> for SpacingValues {
@@ -193,8 +266,45 @@ impl MojikumiSet {
         self.rules.get(&before)?.get(&after).copied()
     }
 
+    /// The space between two neighbors: the set's own rule, else its base preset's ([`Mojikumi::full_spacing`]).
+    pub fn full_spacing(&self, before: MojikumiClass, after: MojikumiClass) -> MojikumiSpacing {
+        self.spacing(before, after).unwrap_or_else(|| self.base.full_spacing(before, after))
+    }
+
+    /// Compares the base, the full spacing of all pairs, the priority of adjustable gaps and which pairs have a rule:
+    /// a justified line opens a gap that comes from the base further, and one with a rule only as far as it says. The
+    /// names are ignored.
+    pub fn has_same_spacing(&self, other: &Self) -> bool {
+        self.base == other.base
+            && MojikumiClass::ALL.into_iter().all(|before| {
+                MojikumiClass::ALL.into_iter().all(|after| {
+                    let own = self.full_spacing(before, after);
+                    let theirs = other.full_spacing(before, after);
+                    let range = own.ems();
+                    range == theirs.ems()
+                        && (range[0] == range[2] || own.priority() == theirs.priority())
+                        && self.spacing(before, after).is_some() == other.spacing(before, after).is_some()
+                })
+            })
+    }
+
     pub fn set_spacing(&mut self, before: MojikumiClass, after: MojikumiClass, spacing: MojikumiSpacing) {
         self.rules.entry(before).or_default().insert(after, spacing);
+    }
+
+    /// Takes the rule of a pair out, which then has the spacing of the base preset.
+    pub fn remove_spacing(&mut self, before: MojikumiClass, after: MojikumiClass) {
+        if let Some(next) = self.rules.get_mut(&before) {
+            next.remove(&after);
+            if next.is_empty() {
+                self.rules.remove(&before);
+            }
+        }
+    }
+
+    /// The pairs with a rule of their own.
+    pub fn pairs(&self) -> impl Iterator<Item = (MojikumiClass, MojikumiClass)> + '_ {
+        self.rules.iter().flat_map(|(before, next)| next.keys().map(|after| (*before, *after)))
     }
 
     /// Whether a rule names a line's end as its first class or a line's start as its second: no text
@@ -215,7 +325,6 @@ impl MojikumiSet {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::text::ParaStyle;
     use std::sync::Arc;
 
     #[test]
@@ -236,26 +345,60 @@ mod tests {
         assert_eq!(loaded.spacing(ClosingBracket, Hiragana), None);
     }
 
+    /// A set whose last rule was taken out equals one that never had a rule, so saving it changes nothing.
+    #[test]
+    fn a_removed_rule_leaves_no_trace_in_the_set() {
+        use MojikumiClass::{Comma, FullStop, LineEnd};
+
+        let plain = MojikumiSet::new("Editorial".into(), Mojikumi::BetaGumi);
+        let mut set = plain.clone();
+        let spacing = MojikumiSpacing::new(0, 250, 500, 3).unwrap();
+        set.set_spacing(Comma, LineEnd, spacing);
+        set.set_spacing(FullStop, LineEnd, spacing);
+        set.remove_spacing(Comma, LineEnd);
+        set.remove_spacing(LineEnd, Comma);
+        assert_eq!(set.pairs().collect::<Vec<_>>(), [(FullStop, LineEnd)]);
+        set.remove_spacing(FullStop, LineEnd);
+        assert_eq!(set, plain);
+    }
+
+    #[test]
+    fn mojikumi_set_spacing_comparison_checks_adjustment_and_rules() {
+        use MojikumiClass::{Comma, Hiragana, Ideographic, LineEnd, WesternDigit, WesternLetter};
+
+        let mut own = MojikumiSet::new("Editorial".into(), Mojikumi::BetaGumi);
+        own.set_spacing(WesternLetter, WesternDigit, MojikumiSpacing::new(100, 100, 100, 1).unwrap());
+        let mut other = own.clone();
+        other.name = "Book".into();
+        other.set_spacing(WesternLetter, WesternDigit, MojikumiSpacing::new(100, 100, 100, 2).unwrap());
+        assert!(own.has_same_spacing(&other));
+
+        let mut adjusted = other.clone();
+        let MojikumiSpacing(spacing) = own.full_spacing(Comma, LineEnd);
+        adjusted.set_spacing(Comma, LineEnd, MojikumiSpacing(SpacingValues { priority: spacing.priority + 1, ..spacing }));
+        assert!(!own.has_same_spacing(&adjusted));
+
+        // A rule holds a gap that a justified line opens without it, also when it has the base's own spacing.
+        for (before, after) in [(Hiragana, Ideographic), (Comma, Ideographic), (Comma, LineEnd), (WesternDigit, WesternLetter)] {
+            let mut ruled = other.clone();
+            ruled.set_spacing(before, after, own.full_spacing(before, after));
+            assert!(!own.has_same_spacing(&ruled), "{before:?} {after:?}");
+            assert!(!ruled.has_same_spacing(&own), "{before:?} {after:?}");
+        }
+
+        other.set_spacing(WesternLetter, WesternDigit, MojikumiSpacing::new(200, 200, 200, 1).unwrap());
+        assert!(!own.has_same_spacing(&other));
+        let plain = MojikumiSet::new("Plain".into(), Mojikumi::None);
+        let mut different_base = plain.clone();
+        different_base.base = Mojikumi::BetaGumi;
+        assert!(!plain.has_same_spacing(&different_base));
+    }
+
     /// Every preset keeps its saved name, and the values the three presets with a range give each
     /// pair are in order.
     #[test]
     fn mojikumi_presets_give_pairs_ordered_ranges() {
         use MojikumiClass::*;
-        let classes = [
-            LineStart,
-            OpeningBracket,
-            ClosingBracket,
-            FullStop,
-            Comma,
-            MiddleDot,
-            Hiragana,
-            Katakana,
-            Ideographic,
-            WesternLetter,
-            WesternDigit,
-            WordSpace,
-            LineEnd,
-        ];
         for (name, preset, latin) in [
             ("gyomatsuYakumonoZenkakuOrHankaku", Mojikumi::GyomatsuYakumonoZenkakuOrHankaku, [0.0, 0.0, 0.125]),
             ("tsumeGumi", Mojikumi::TsumeGumi, [0.0, 0.0, 0.125]),
@@ -265,8 +408,8 @@ mod tests {
             assert_eq!(serde_json::from_value::<Mojikumi>(name.into()).unwrap(), preset);
             assert_eq!(preset.pair_spacing(Hiragana, WesternLetter).unwrap().ems(), latin, "{name}");
             assert_eq!(preset.pair_spacing(Comma, LineEnd), None, "{name}");
-            for before in classes {
-                for after in classes {
+            for before in MojikumiClass::ALL {
+                for after in MojikumiClass::ALL {
                     if let Some(spacing) = preset.pair_spacing(before, after) {
                         let [minimum, desired, maximum] = spacing.ems();
                         assert!(minimum <= desired && desired <= maximum, "{name} {before:?} {after:?}");
@@ -280,6 +423,27 @@ mod tests {
             |preset: Mojikumi| [Ideographic, MiddleDot, ClosingBracket].map(|after| preset.pair_spacing(FullStop, after).unwrap().ems());
         assert_eq!(after_full_stop(Mojikumi::BetaGumi), [[0.125, 0.5, 0.5], [0.0, 0.25, 0.25], [0.0; 3]]);
         assert_eq!(after_full_stop(Mojikumi::TsumeGumi), [[0.0, 0.125, 0.5], [0.0, 0.0, 0.25], [0.0; 3]]);
+    }
+
+    /// `full_spacing` has a value for every pair: the set's rule, then the preset's range, then the
+    /// empty part of the marks' width with the space next to Latin text.
+    #[test]
+    fn full_mojikumi_spacing_names_the_space_of_pairs_without_a_rule() {
+        use MojikumiClass::*;
+        let thousandths = |preset: Mojikumi, before, after| preset.full_spacing(before, after).ems().map(|em| (em * 1000.0) as u16);
+        assert_eq!(thousandths(Mojikumi::None, FullStop, MiddleDot), [750; 3], "half an em after the stop, a quarter before the dot");
+        assert_eq!(thousandths(Mojikumi::GyomatsuYakumonoZenkaku, Hiragana, WesternDigit), [250; 3]);
+        assert_eq!(thousandths(Mojikumi::BetaGumi, Comma, LineEnd), [0, 500, 500], "full width where the line has room for it");
+        assert_eq!(
+            thousandths(Mojikumi::BetaGumi, Comma, Hiragana),
+            Mojikumi::BetaGumi.pair_spacing(Comma, Hiragana).unwrap().ems().map(|em| (em * 1000.0) as u16)
+        );
+
+        let mut set = MojikumiSet::new("Editorial".into(), Mojikumi::YakumonoHankaku);
+        let own = MojikumiSpacing::new(0, 100, 200, 1).unwrap();
+        set.set_spacing(Comma, LineEnd, own);
+        assert_eq!(set.full_spacing(Comma, LineEnd), own);
+        assert_eq!(set.full_spacing(FullStop, LineEnd), Mojikumi::YakumonoHankaku.full_spacing(FullStop, LineEnd));
     }
 
     #[test]

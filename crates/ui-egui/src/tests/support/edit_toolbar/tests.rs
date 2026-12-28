@@ -12,6 +12,15 @@ fn app() -> VectorcraftApp {
     app
 }
 
+fn slots(app: &VectorcraftApp) -> Vec<Vec<&'static str>> {
+    crate::toolbar::slots(app).into_iter().map(|(_, s)| s).collect()
+}
+
+/// The slot holding `tool`.
+fn slot_of(app: &VectorcraftApp, tool: &str) -> Option<usize> {
+    slots(app).iter().position(|s| s.contains(&tool))
+}
+
 fn ctx() -> egui::Context {
     let ctx = crate::testing::ui_context();
     ctx.enable_accesskit();

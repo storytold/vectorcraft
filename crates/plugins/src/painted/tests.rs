@@ -212,6 +212,10 @@ fn unknown_keys_inside_a_paint_are_refused_by_field() {
                    "freeform": {"points": [{"at": point, "color": gray, "glow": 1}]}}),
             "objects[0].fills[0].freeform.points[0].glow",
         ),
+        (
+            json!({"type": "gradient", "gradient": {"kind": "Linear", "midpoints": "Stepped", "stops": [{"offset": 0, "color": gray}]}}),
+            "objects[0].fills[0].gradient",
+        ),
     ] {
         let e = decode(&out(json!([{"path": square(), "fills": [fill]}])), Scope::Object, FillRule::NonZero).unwrap_err().to_string();
         assert!(e.contains(&format!("{at}:")), "{at}: {e}");
@@ -226,7 +230,7 @@ fn unknown_keys_inside_a_paint_are_refused_by_field() {
     assert!(e.contains("objects[0].strokes[0].paint.opacity:"), "{e}");
     // Every key a paint does have is still taken.
     let full = json!({"type": "gradient", "angle": 30, "swatch": "Ramp",
-        "gradient": {"kind": "Freeform", "dither": true, "method": "Perceptual",
+        "gradient": {"kind": "Freeform", "dither": true, "method": "Perceptual", "midpoints": "Smooth",
                      "stops": [{"offset": 0, "color": gray, "opacity": 1, "midpoint": 0.5, "swatch": "Ink", "tint": 0.5, "plates": [0, 0, 0, 0]}]},
         "geom": {"start": point, "end": {"x": 1, "y": 0}, "aspect": 1, "focal": point},
         "freeform": {"points": [{"at": point, "color": gray, "opacity": 1, "spread": 0.5}], "lines": [[0]], "mode": "lines"}});
@@ -242,12 +246,12 @@ fn unknown_keys_inside_a_paint_are_refused_by_field() {
 #[test]
 fn a_gradient_the_effect_was_given_is_taken_back_unchanged() {
     use craft_geom::Point;
-    use vectorcraft_color::{ContourDirection, Gradient, GradientGeom, GradientPaint};
+    use vectorcraft_color::{ContourCorners, ContourDirection, Gradient, GradientGeom, GradientPaint};
     let of = |kind, spread, repeats| GradientPaint::new(Gradient { kind, spread, repeats, ..Gradient::default() });
     let mut mirrored = of(GradientKind::Conic, GradientSpread::Reflect, MAX_REPEATS);
     mirrored.geom = Some(GradientGeom { start: Point::new(5.0, 5.0), end: Point::new(10.0, 5.0), aspect: -0.5, focal: None });
     let mut contour = of(GradientKind::Contour, GradientSpread::Pad, 1);
-    contour.contour = Some(ContourGradient { distance: 18.0, direction: ContourDirection::Outward });
+    contour.contour = Some(ContourGradient { distance: 18.0, direction: ContourDirection::Outward, corners: ContourCorners::Sharp });
     let fills = [mirrored, contour].map(|g| Paint::Gradient(Box::new(g))).to_vec();
     let banded = Paint::Gradient(Box::new(of(GradientKind::Linear, GradientSpread::Repeat, 3)));
     let mut items: Vec<_> = fills.iter().map(|f| AppearanceItem::Fill(FillLayer::new(f.clone()))).collect();
@@ -286,6 +290,7 @@ fn gradient_spread_aspect_and_contour_faults_are_refused_by_field() {
         (contour(json!({"distance": 5, "direction": "inward", "width": 2})), "contour.width"),
         (contour(json!({"distance": "5", "direction": "inward"})), "contour.distance"),
         (contour(json!({"distance": 5, "direction": "up"})), "contour.direction"),
+        (contour(json!({"distance": 5, "direction": "outward", "corners": "beveled"})), "contour.corners"),
         (fill("Radial", json!({}), json!({"geom": {"start": {"x": 0, "y": 0}, "end": {"x": 1, "y": 0}, "aspect": "1"}})), "geom.aspect"),
     ] {
         let e = read(&fill).unwrap_err().to_string();
@@ -316,7 +321,7 @@ fn gradient_settings_out_of_range_are_taken_as_given() {
     };
     let contour = |distance: f64| {
         let mut g = GradientPaint::new(Gradient { kind: GradientKind::Contour, ..Gradient::default() });
-        g.contour = Some(ContourGradient { distance, direction: ContourDirection::Outward });
+        g.contour = Some(ContourGradient { distance, direction: ContourDirection::Outward, ..Default::default() });
         Paint::Gradient(Box::new(g))
     };
     // The last two are the same `f32`, and each comes back as itself.

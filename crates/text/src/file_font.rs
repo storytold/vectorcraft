@@ -62,7 +62,9 @@ const LIGATURE_SUBTABLE_BYTES: usize = 30_000;
 pub struct FileFontInfo {
     pub family: String,
     pub style: String,
-    /// The PostScript name of the file's font (without a subset's tag).
+    /// The PostScript name of the file's font (without a subset's tag). The font built is named
+    /// from `family` and `style` when this has characters outside ASCII, or none that a PostScript
+    /// name can hold.
     pub postscript: String,
     /// Ascent and descent (thousandths of an em, the descent below the baseline negative).
     pub ascent: f64,
@@ -236,8 +238,8 @@ pub fn build_merged_file_font(info: &FileFontInfo, others: &[String], glyphs: &[
     let cmap = Cmap::from_mappings(made.iter().enumerate().map(|(i, (c, ..))| (*c, GlyphId::new(i as u32 + 1)))).ok()?;
     let hmtx = Hmtx::new(metrics, vec![]);
     let full = if info.style.is_empty() { info.family.clone() } else { format!("{} {}", info.family, info.style) };
-    let postscript = postscript_name(&info.postscript);
-    let others: Vec<String> = others.iter().take(MAX_MERGED_NAMES).map(|n| postscript_name(n)).collect();
+    let postscript = postscript_name(info);
+    let others: Vec<String> = others.iter().take(MAX_MERGED_NAMES).map(|n| written_name(n).unwrap_or_else(|| name_part("Font", n))).collect();
     let mut records = vec![(1, info.family.as_str()), (2, &info.style), (4, &full), (5, "Version 1.0"), (6, &postscript)];
     records.extend((MERGED_NAME_ID..).zip(others.iter().map(String::as_str)));
     let name = name_table(&records)?;
@@ -308,10 +310,19 @@ fn ligature_glyphs(
     out
 }
 
+/// The scripts with a shaping model that sets signs before their consonant, in the order of their
+/// tags. But for Khmer, the shaper uses it only for a font without a `GSUB` table or with the script
+/// in it. For the scripts of India, the tags that end in 3 choose the model that applies `ccmp` before
+/// it moves the signs.
+const REORDERED_SCRIPTS: [&[u8; 4]; 12] =
+    [b"bng3", b"dev3", b"gjr3", b"gur3", b"khmr", b"knd3", b"mlm3", b"mym2", b"ory3", b"sinh", b"tel3", b"tml3"];
+
 /// A `GSUB` table that draws each of `ligatures` (as [`ligature_glyphs`] gives them, numbered after
-/// `made`, the font's other glyphs, and `.notdef`) for its characters. Standard ligatures (`liga`)
-/// apply by default. A separate discretionary lookup (`dlig`) lets imported text preserve the
-/// boundary between adjacent ligatures. Each lookup tries the longest ligatures first.
+/// `made`, the font's other glyphs, and `.notdef`) for its characters, in any script. In
+/// [`REORDERED_SCRIPTS`] the ligatures form with `ccmp` and `locl` too, while the characters are in
+/// the order they are read. Standard ligatures (`liga`) apply by default. A separate
+/// discretionary lookup (`dlig`) lets imported text preserve the boundary between adjacent
+/// ligatures. Each lookup tries the longest ligatures first.
 fn ligature_table(made: &[(char, Glyph, u16)], ligatures: &[(Vec<char>, Glyph, u16)]) -> Option<write_fonts::tables::gsub::Gsub> {
     use write_fonts::tables::gsub::{Gsub, Ligature, LigatureSet, LigatureSubstFormat1, SubstitutionLookup, SubstitutionLookupList};
     use write_fonts::tables::layout::{Feature, FeatureList, FeatureRecord, LangSys, Lookup, LookupFlag, Script, ScriptList, ScriptRecord};
@@ -357,13 +368,12 @@ fn ligature_table(made: &[(char, Glyph, u16)], ligatures: &[(Vec<char>, Glyph, u
         })
         .collect();
     let lookup = SubstitutionLookup::Ligature(Lookup::new(LookupFlag::empty(), subtables));
-    let script = Script::new(Some(LangSys::new(vec![0, 1])), vec![]);
+    let script = |tag: &[u8; 4], features| ScriptRecord::new(Tag::new(tag), Script::new(Some(LangSys::new(features)), vec![]));
+    let reordered = REORDERED_SCRIPTS.into_iter().map(|tag| script(tag, vec![0, 1, 2, 3]));
+    let feature = |tag: &[u8; 4], lookup| FeatureRecord::new(Tag::new(tag), Feature::new(None, vec![lookup]));
     Some(Gsub::new(
-        ScriptList::new(vec![ScriptRecord::new(Tag::new(b"DFLT"), script)]),
-        FeatureList::new(vec![
-            FeatureRecord::new(Tag::new(b"dlig"), Feature::new(None, vec![1])),
-            FeatureRecord::new(Tag::new(b"liga"), Feature::new(None, vec![0])),
-        ]),
+        ScriptList::new(std::iter::once(script(b"DFLT", vec![1, 2])).chain(reordered).collect()),
+        FeatureList::new(vec![feature(b"ccmp", 0), feature(b"dlig", 1), feature(b"liga", 0), feature(b"locl", 1)]),
         SubstitutionLookupList::new(vec![lookup.clone(), lookup]),
     ))
 }
@@ -448,11 +458,53 @@ fn glyph(outline: &BezPath) -> Option<Glyph> {
     SimpleGlyph::from_bezpath(&out).ok().map(Glyph::Simple)
 }
 
-/// `name` as a PostScript name: printable ASCII other than the characters PostScript reserves, at
-/// most 63 of them ("Font" when none is left).
-fn postscript_name(name: &str) -> String {
-    let s: String = name.chars().filter(|c| c.is_ascii_graphic() && !"[](){}<>/%".contains(*c)).take(63).collect();
-    if s.is_empty() { "Font".to_string() } else { s }
+/// The most characters of a PostScript name.
+const MAX_POSTSCRIPT_NAME: usize = 63;
+
+/// The PostScript name of the font `info` describes: the file's name for it, or one made from its
+/// family and style when that can't be written ([`written_name`]).
+fn postscript_name(info: &FileFontInfo) -> String {
+    written_name(&info.postscript).unwrap_or_else(|| {
+        let family = name_part("Font", &info.family);
+        if info.style.is_empty() { family } else { format!("{family}-{}", name_part("Style", &info.style)) }
+    })
+}
+
+/// Keeps the PostScript names of `fonts`, those of one file, apart. Two families that differ only in
+/// their spaces or hyphens can make one name, and it can be the file's name for another font. A font that
+/// the file gives no name that can be written then takes a hash of its family and style in place of its
+/// family. Names are compared by their ASCII letters and digits in any case, as readers find a family by them.
+pub fn separate_file_font_names<'a>(fonts: impl IntoIterator<Item = &'a mut FileFontInfo>) {
+    let key = |name: &str| name.chars().filter(char::is_ascii_alphanumeric).map(|c| c.to_ascii_lowercase()).collect::<String>();
+    let (named, unnamed): (Vec<_>, Vec<_>) = fonts.into_iter().partition(|info| written_name(&info.postscript).is_some());
+    let mut taken: std::collections::HashSet<String> = named.iter().map(|info| key(&postscript_name(info))).collect();
+    for info in unnamed {
+        let mut name = postscript_name(info);
+        let mut again = String::new();
+        while !taken.insert(key(&name)) {
+            let hash = vectorcraft_doc::text::text_hash([info.family.as_str(), info.style.as_str(), again.as_str()]);
+            name = postscript_name(&FileFontInfo { family: format!("Font{hash:016x}"), style: info.style.clone(), ..Default::default() });
+            again.push('+');
+            info.postscript.clone_from(&name);
+        }
+    }
+}
+
+/// `name` as a PostScript name: its printable characters other than those PostScript reserves, at
+/// most [`MAX_POSTSCRIPT_NAME`] of them. `None` when none is left, or when it has characters
+/// outside ASCII: without those, two fonts could have one name.
+fn written_name(name: &str) -> Option<String> {
+    let kept: String = name.chars().filter(|c| c.is_ascii_graphic() && !"[](){}<>/%".contains(*c)).take(MAX_POSTSCRIPT_NAME).collect();
+    (name.is_ascii() && !kept.is_empty()).then_some(kept)
+}
+
+/// `text` as a part of a PostScript name: its written form ([`written_name`]) when that leaves out
+/// only whitespace and is short enough for two parts and a hyphen, else `prefix` and a hash of
+/// `text`.
+fn name_part(prefix: &str, text: &str) -> String {
+    written_name(text)
+        .filter(|name| name.len() <= MAX_POSTSCRIPT_NAME / 2 && text.chars().filter(|c| !c.is_whitespace()).eq(name.chars()))
+        .unwrap_or_else(|| format!("{prefix}{:016x}", vectorcraft_doc::text::text_hash([text])))
 }
 
 /// A `name` table of Windows English (US) records (name id, string).
@@ -542,6 +594,43 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A font whose file gives it no PostScript name that can be written is named from its family
+    /// and style, so that no two of them share a name.
+    #[test]
+    fn a_font_without_a_postscript_name_is_named_from_its_family_and_style() {
+        let name = |family: &str, style: &str, postscript: &str, others: &[String]| {
+            let info = FileFontInfo { family: family.into(), style: style.into(), postscript: postscript.into(), ..Default::default() };
+            let bytes = build_merged_file_font(&info, others, &[boxed('x', 400.0, 500.0)], &[]).unwrap();
+            let db = FontDb::with_font_dirs(vec![]);
+            let face = db.keep_file_font(&vectorcraft_doc::ImageBlob::new(vectorcraft_doc::FILE_FONT_MIME, bytes)).unwrap();
+            (face.postscript_name(), face.merged_postscript_names())
+        };
+        let named = |family: &str, style: &str, postscript: &str| name(family, style, postscript, &[]).0;
+        assert_eq!(named("Kept Serif", "Bold Italic", ""), "KeptSerif-BoldItalic");
+        assert_eq!(named("Kept Serif", "", "()"), "KeptSerif");
+        assert_eq!(named("Kept Serif", "Bold", "Kept (Serif)"), "KeptSerif", "the file's name, without what PostScript reserves");
+        assert_eq!(named("Nova Sans", "Regular", "NovaSans甲-Regular"), "NovaSans-Regular");
+        let long = "Long Family Name ".repeat(5);
+        let names = [
+            named("宋体", "Bold", "宋体-Bold"),
+            named("黑体", "Bold", "黑体-Bold"),
+            named("黑体", "太い", "黑体-太い"),
+            named("Nova Text", "Bold", ""),
+            named("Nova (Text)", "Bold", ""),
+            named(&format!("{long}One"), "Bold", ""),
+            named(&format!("{long}Two"), "Bold", ""),
+        ];
+        for (i, name) in names.iter().enumerate() {
+            assert!(name.is_ascii() && name.len() <= MAX_POSTSCRIPT_NAME, "{name}");
+            assert_eq!(name.ends_with("-Bold"), i != 2, "{name}");
+            assert!(!names[..i].contains(name), "{names:?}");
+        }
+        // The other names of a merged font stay apart too.
+        let (_, others) = name("Kept Serif", "Bold", "KeptSerif-Bold", &["宋体-Bold".into(), "黑体-Bold".into(), "Other-Bold".into()]);
+        assert_eq!(others.len(), 3, "{others:?}");
+        assert!(others[0] != others[1] && others[2] == "Other-Bold", "{others:?}");
     }
 
     /// The file's font's licence flags travel with the font built from its glyphs, so an export
@@ -654,6 +743,37 @@ mod tests {
         // Letterspaced type sets ligatures apart, as with an installed font.
         let apart = laid_out(&letters, &[fi()], "fil", CharStyle { tracking: 200.0, ..CharStyle::default() });
         assert_eq!(apart.len(), 3, "{apart:?}");
+    }
+
+    /// A vowel sign written after its consonant is drawn before it in a font with ligatures too, and
+    /// the ligatures form before it moves: a conjunct with the sign after it, and a syllable drawn as
+    /// one glyph with its sign.
+    #[test]
+    fn a_vowel_sign_is_drawn_before_its_consonant_in_a_font_with_ligatures() {
+        // Ka, Ga and the vowel sign I, with glyphs for Ka, virama and Ssa and for Ga with the sign.
+        let letters = [boxed('\u{0915}', 400.0, 500.0), boxed('\u{0917}', 350.0, 500.0), boxed('\u{093F}', 200.0, 700.0)];
+        let ligature = |text: &str, width: f64| FileLigature {
+            text: text.into(),
+            outline: Rect::new(0.0, 0.0, width, 700.0).to_path(0.1),
+            advance: width + 50.0,
+        };
+        let ligatures = [ligature("\u{0915}\u{094D}\u{0937}", 600.0), ligature("\u{0917}\u{093F}", 500.0)];
+        let text = "\u{0915}\u{094D}\u{0937}\u{093F}\u{0915}\u{093F}\u{0917}\u{093F}";
+        let got = laid_out(&letters, &ligatures, text, CharStyle::default());
+        let advances: Vec<f64> = got.iter().map(|g| g.2).collect();
+        assert_eq!(advances, [250.0, 650.0, 250.0, 450.0, 550.0], "the sign and the conjunct, the sign and Ka, then Ga with its sign: {got:?}");
+    }
+
+    #[test]
+    fn retained_indic_ligatures_follow_standard_controls_without_import_tags() {
+        let letters = [boxed('\u{0917}', 350.0, 500.0), boxed('\u{093F}', 200.0, 700.0)];
+        let text = "\u{0917}\u{093F}";
+        let ligatures = [FileLigature { text: text.into(), outline: letters[0].outline.clone(), advance: 550.0 }];
+        assert_eq!(laid_out(&letters, &ligatures, text, CharStyle::default()).len(), 1);
+        for style in [CharStyle { features: vec!["-liga".into()], ..Default::default() }, CharStyle { tracking: 200.0, ..Default::default() }] {
+            let apart = laid_out(&letters, &ligatures, text, style);
+            assert_eq!(apart.len(), 2, "{apart:?}");
+        }
     }
 
     /// Longer ligatures win over the shorter ones they start with (ffi over ff), and a character the

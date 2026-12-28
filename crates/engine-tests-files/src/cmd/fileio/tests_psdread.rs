@@ -667,6 +667,22 @@ fn a_plain_image_replacing_a_clipped_psd_keeps_its_rotation() {
     assert!(after.iter().zip(before).all(|(a, b)| (a - b).abs() < 1e-9), "{after:?} != {before:?}");
 }
 
+/// Opening a clipped PSD returns the inner image object's id as `imageId`, not the clip group's.
+#[test]
+fn opening_a_clipped_psd_returns_its_image_id() {
+    let data = vectorcraft_format::base64_encode(&red_psd(&triangle_resources()));
+    let mut s = Session::new();
+    let opened = s.execute("document.open", &json!({"name": "cut.psd", "dataBase64": data})).unwrap();
+    assert_eq!(opened["format"], "psd", "{opened}");
+    let d = &s.doc().unwrap().doc;
+    let group = d.layers[0].children().unwrap()[0].id;
+    let (_, _, image) = clip_group(d, group);
+    assert_eq!(opened["imageId"], json!(image.0), "{opened}");
+    assert!(s.doc().unwrap().selection.objects.is_empty(), "selection stays empty");
+    let info = s.execute("image.info", &json!({"id": opened["imageId"]})).unwrap();
+    assert_eq!(info["id"], json!(image.0));
+}
+
 /// A clipped PSD file replacing a placed document that was scaled and turned takes the placed
 /// box's center, scale and turn relative to its 100% size (#11329).
 #[test]
@@ -1018,8 +1034,7 @@ fn unembed_mask_case(out: &std::path::Path, data: &str, edit: &str, distort: boo
         s.execute("select.set", &json!({"ids": [group.0]})).unwrap();
         s.execute("object.clippingMask.release", &json!({})).unwrap();
     } else {
-        let Some(NodeKind::Group { children, .. }) = s.doc().unwrap().doc.node(group).map(|n| &n.kind) else { panic!("a clip group") };
-        let mask = children[0].id;
+        let mask = s.doc().unwrap().doc.node(group).and_then(|n| n.clipping_path()).expect("a clip group").id;
         s.execute("select.set", &json!({"ids": [mask.0]})).unwrap();
         s.execute("object.move", &json!({"dx": 10, "dy": 0})).unwrap();
     }
@@ -1047,13 +1062,14 @@ fn unembed_mask_case(out: &std::path::Path, data: &str, edit: &str, distort: boo
         ("release", Some(NodeKind::Group { clip, .. }), _) => assert!(!clip, "folder: {folder}: the released mask came back"),
         ("release", _, _) => {}
         // Moved: the same clip group of the moved path holds just the image.
-        (_, Some(NodeKind::Group { children: a, clip: true }), Some(NodeKind::Group { children: b, clip: true })) => {
+        (_, Some(NodeKind::Group { children: a, clip: true }), Some(NodeKind::Group { clip: true, .. })) => {
             assert_eq!(a.len(), 2, "{edit}, folder: {folder}: a clip group was nested inside the edited mask");
-            let path = |c: &std::sync::Arc<vectorcraft_doc::Node>| match &c.kind {
-                NodeKind::Path { path, .. } => path.anchors().map(|(_, _, a)| [a.p.x, a.p.y]).collect::<Vec<_>>(),
-                _ => vec![],
+            assert!(a.iter().any(|c| c.id == image), "{edit}, folder: {folder}: the clip group holds the image");
+            let path = |clip: Option<&vectorcraft_doc::Node>| match clip.and_then(|n| n.clipping_path()).map(|c| (c.id, &c.kind)) {
+                Some((id, NodeKind::Path { path, .. })) => (id, path.anchors().map(|(_, _, a)| [a.p.x, a.p.y]).collect::<Vec<_>>()),
+                other => panic!("{edit}, folder: {folder}: the clipping mask: {other:?}"),
             };
-            assert_eq!((path(&a[0]), a[1].id), (path(&b[0]), image), "{edit}, folder: {folder}: the clipping mask");
+            assert_eq!(path(after), path(before.1.as_ref()), "{edit}, folder: {folder}: the clipping mask");
         }
         other => panic!("{edit}, folder: {folder}: {other:?}"),
     }
@@ -1076,10 +1092,7 @@ fn a_plain_image_relinked_to_a_clipped_psd_is_clipped_by_its_path() {
     assert_eq!(clip_group(d, group), (vec![[50.0, 0.0], [100.0, 50.0], [0.0, 50.0]], true, image));
     // The clipping path's fill rule changed in the document makes it the document's own mask: a
     // relink keeps it and puts the file's clip group inside it.
-    let clip = match d.node(group).map(|n| &n.kind) {
-        Some(NodeKind::Group { children, .. }) => children[0].id,
-        other => panic!("{other:?}"),
-    };
+    let clip = d.node(group).and_then(|n| n.clipping_path()).expect("a clipping path").id;
     let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
     if let Some(vectorcraft_doc::Node { kind: NodeKind::Path { rule, .. }, .. }) = doc.node_mut(clip) {
         *rule = craft_geom::FillRule::NonZero;
@@ -1089,6 +1102,58 @@ fn a_plain_image_relinked_to_a_clipped_psd_is_clipped_by_its_path() {
     let inner = d.parent_of(image).unwrap();
     assert_eq!(d.parent_of(inner), Some(group), "the document's mask holds the file's clip group");
     assert!(clip_group(d, inner).1, "the file's clip group is even-odd");
+}
+
+/// A drawing placed into a rectangle after the artboard changed fills it by the clipping path of the PSD
+/// file it links to, also when that file is gone by then.
+#[test]
+fn a_drawing_laid_out_again_is_measured_with_the_clipping_path_of_a_psd_that_is_gone() {
+    let left_half = saved_path(false, &[(true, &[[0.0, 0.0], [0.5, 0.0], [0.5, 1.0], [0.0, 1.0]])]);
+    let cut = red_psd(&[resource(2000, b"Half", &left_half), clipping_name(b"Half")].concat());
+    let pairs = [
+        (0, "SECTION"),
+        (2, "ENTITIES"),
+        (0, "IMAGE"),
+        (8, "0"),
+        (10, "0"),
+        (20, "0"),
+        (11, "1"),
+        (21, "0"),
+        (12, "0"),
+        (22, "1"),
+        (13, "100"),
+        (23, "50"),
+        (340, "1F"),
+        (0, "ENDSEC"),
+        (0, "SECTION"),
+        (2, "OBJECTS"),
+        (0, "IMAGEDEF"),
+        (5, "1F"),
+        (1, "cut.psd"),
+        (10, "100"),
+        (20, "50"),
+        (0, "ENDSEC"),
+        (0, "EOF"),
+    ];
+    let drawing: String = pairs.iter().map(|(code, value)| format!("{code:>3}\n{value}\n")).collect();
+    let place = |gone: bool| {
+        let dir = vectorcraft_testkit::TempDir::new("psd-drawing-again");
+        let file = write_file(&dir, "cut.psd", &cut);
+        let path = write_file(&dir, "plan.dxf", drawing.as_bytes());
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 600, "height": 400})).unwrap();
+        let params = json!({"path": path, "rect": [0, 0, 200, 200], "dxf": {"fit": true}});
+        let read = s.prepare_place(&params).unwrap().read().unwrap();
+        s.execute("artboard.setProps", &json!({"index": 0, "width": 1200, "height": 800})).unwrap();
+        if gone {
+            std::fs::remove_file(file).unwrap();
+        }
+        let r = s.place_read(read).unwrap();
+        s.doc().unwrap().doc.node(NodeId(r["ids"][0].as_u64().unwrap())).unwrap().geometric_bounds().unwrap()
+    };
+    let (there, gone) = (place(false), place(true));
+    let off = [gone.x0 - there.x0, gone.y0 - there.y0, gone.x1 - there.x1, gone.y1 - there.y1].into_iter().fold(0.0f64, |m, d| m.max(d.abs()));
+    assert!(off < 1e-6, "{gone:?}, not {there:?}");
 }
 
 #[test]

@@ -1,8 +1,9 @@
 use serde_json::{Value, json};
+use vectorcraft_addons::testing::font_sheet::{DEFAULT_TEXT, MAX_CHARS};
 use vectorcraft_doc::{Node, NodeId, NodeKind, TextObject};
 use vectorcraft_text::FontDb;
 
-use super::{COMMAND, DEFAULT_TEXT, MAX_CHARS};
+use super::COMMAND;
 use crate::Session;
 
 include!("../../../../tests/support/cmd/addons/typetools/font_sheet/tests.rs");
@@ -354,6 +355,18 @@ fn coverage_checks_the_capitals_small_caps_draws() {
         .unwrap_or_else(|| panic!("Inter has every lowercase letter whose capitals it has"));
     let r = s.execute(COMMAND, &json!({"families": families, "labels": false, "text": uncased.to_string()})).unwrap();
     assert_eq!((&r["fallback"], r.get("warning")), (&json!([]), None), "{uncased:?}: {r}");
+}
+
+#[test]
+fn coverage_uses_composed_letters_in_the_sample() {
+    const FAMILY: &str = "Composed Sheet Test";
+    let font = vectorcraft_text::test_fonts::limited_font(FAMILY, "ComposedSheetTest-Regular", "eé").unwrap();
+    assert_eq!(FontDb::global().add_font(font), 1);
+    let mut s = session();
+    for (text, fallback) in [("e\u{301}", json!([])), ("e\u{302}", json!([FAMILY]))] {
+        let r = s.execute(COMMAND, &json!({"families": [FAMILY], "labels": false, "text": text})).unwrap();
+        assert_eq!(r["fallback"], fallback, "{text:?}");
+    }
 }
 
 #[test]

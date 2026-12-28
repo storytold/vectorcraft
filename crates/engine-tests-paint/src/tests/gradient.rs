@@ -21,6 +21,34 @@ fn fill_gradient(s: &Session, id: NodeId) -> GradientPaint {
     }
 }
 
+/// `midpoints` picks the curve midpoints are drawn with, keeps the midpoints themselves, and is one
+/// undo step, or none when it changes nothing. A name that is no curve is an error.
+#[test]
+fn commands_set_the_curve_of_midpoints() {
+    use vectorcraft_color::MidpointCurve;
+    let mut s = session();
+    let id = rect(&mut s, 60.0, 60.0, 90.0, 90.0);
+    let stops = json!([{"offset": 0, "color": "#000000", "midpoint": 0.8}, {"offset": 1, "color": "#ffffff"}]);
+    s.execute("paint.setFill", &json!({"gradient": {"stops": stops}})).unwrap();
+    let straight = fill_gradient(&s, id).gradient;
+    assert_eq!(straight.midpoints, MidpointCurve::Straight, "the default");
+    let undo = |s: &Session| s.doc().unwrap().history.undo.len();
+    let before = undo(&s);
+    s.execute("paint.editGradient", &json!({"midpoints": "smooth"})).unwrap();
+    let smooth = fill_gradient(&s, id).gradient;
+    assert_eq!((smooth.midpoints, &smooth.stops, undo(&s)), (MidpointCurve::Smooth, &straight.stops, before + 1));
+    s.execute("paint.editGradient", &json!({"midpoints": "smooth"})).unwrap();
+    assert_eq!(undo(&s), before + 1, "nothing changed");
+    for bad in [json!("curved"), json!(true)] {
+        let e = s.execute("paint.editGradient", &json!({"midpoints": bad})).unwrap_err().to_string();
+        assert!(e.contains("`midpoints` must be straight or smooth"), "{bad}: {e}");
+        assert!(s.execute("paint.setFill", &json!({"gradient": {"midpoints": bad}})).is_err(), "{bad}");
+    }
+    assert_eq!(fill_gradient(&s, id).gradient, smooth);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(fill_gradient(&s, id).gradient, straight);
+}
+
 #[test]
 fn commands_take_contour_gradients_while_the_panels_do_not_offer_them() {
     let mut s = session();
@@ -68,6 +96,34 @@ fn contour_gradient_edits_keep_valid_geometry() {
     assert_eq!(opened.node(id).unwrap().appearance.fill_paint(), node(&s, id).appearance.fill_paint());
     assert!(s.execute("object.expand", &json!({"object": false, "fill": true, "stroke": false})).unwrap_err().to_string().contains("Contour"));
     assert_eq!(opened.node(id).unwrap().appearance.fill_paint(), node(&s, id).appearance.fill_paint());
+}
+
+/// Sharp corners go through a command, the file and undo, and widen the bounds of a corner that
+/// points out. Round ones, the default, leave no entry, and any other value is refused.
+#[test]
+fn contour_corners_are_set_read_back_and_undone() {
+    let mut s = session();
+    let r = s.execute("shape.polygon", &json!({"cx": 300, "cy": 300, "radius": 60, "sides": 3})).unwrap();
+    let id = NodeId(r["id"].as_u64().unwrap());
+    let contour = |s: &Session| vectorcraft_tools::params::gradient_params(&fill_gradient(s, id))["contour"].clone();
+    s.execute("paint.editGradient", &json!({"kind": "contour", "contour": {"direction": "outward", "distance": 20}})).unwrap();
+    assert_eq!(contour(&s), json!({"direction": "outward", "distance": 20.0}));
+    let round = node(&s, id).visual_bounds().unwrap();
+
+    for wrong in [json!("miter"), json!("Sharp"), json!(true), Value::Null] {
+        let error = s.execute("paint.editGradient", &json!({"contour": {"corners": wrong}})).unwrap_err().to_string();
+        assert!(error.contains("round or sharp"), "{wrong}: {error}");
+        assert_eq!(contour(&s), json!({"direction": "outward", "distance": 20.0}), "{wrong} changes nothing");
+    }
+    s.execute("paint.editGradient", &json!({"contour": {"corners": "sharp"}})).unwrap();
+    assert_eq!(contour(&s), json!({"direction": "outward", "distance": 20.0, "corners": "sharp"}));
+    // The corner of a regular triangle reaches two distances.
+    let sharp = node(&s, id).visual_bounds().unwrap();
+    assert!((round.y0 - sharp.y0 - 20.0).abs() < 1e-3, "{sharp:?} with sharp corners, {round:?} with round ones");
+    let opened = vectorcraft_format::load(&vectorcraft_format::save(&s.doc().unwrap().doc, false)).unwrap();
+    assert_eq!(opened.node(id).unwrap().appearance.fill_paint(), node(&s, id).appearance.fill_paint());
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(contour(&s), json!({"direction": "outward", "distance": 20.0}));
 }
 
 #[test]
@@ -850,6 +906,36 @@ fn gradient_proxy_skips_a_graph_with_only_generated_paint() {
     assert_eq!(s.proxy_source_id(false), Some((generated, None)));
     s.select_tool("gradient", ViewInfo::default()).unwrap();
     assert_eq!(s.proxy_source_id(false), Some((editable, None)));
+}
+
+/// An edit of graph design art alone changes nothing, but its params are checked also when the drawing
+/// default is a gradient of a kind that does not take them.
+#[test]
+fn gradient_edits_of_design_art_alone_check_params_the_default_does_not_take() {
+    let mut s = session();
+    let art = rect(&mut s, 20.0, 100.0, 100.0, 100.0);
+    wrap_in_graph_design(std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc), art);
+    let before = node(&s, art).clone();
+    let one_stop = json!([{"offset": 0, "color": "#ff0000"}]);
+    let cases = [
+        ("linear", json!({"contour": {"corners": "sharp"}}), json!({"contour": {"corners": "miter"}})),
+        ("linear", json!({"contour": {"distance": 5}}), json!({"contour": {"distance": -5}})),
+        ("linear", json!({"contour": {"direction": "inward"}}), json!({"contour": {"direction": "up"}})),
+        ("linear", json!({"contour": {}}), json!({"contour": {}, "stops": one_stop})),
+        ("contour", json!({"angle": 40}), json!({"angle": 40, "stops": one_stop})),
+        ("contour", json!({"mode": "lines"}), json!({"mode": "circles"})),
+    ];
+    for (kind, right, wrong) in cases {
+        s.execute("paint.setFill", &json!({"defaultsOnly": true, "gradient": {"kind": kind}})).unwrap();
+        let default = s.paint.fill.clone();
+        for (params, taken) in [(right, true), (wrong, false)] {
+            let mut p = params.clone();
+            p["ids"] = json!([art.0]);
+            let reply = s.execute("paint.editGradient", &p);
+            assert_eq!(reply.is_ok(), taken, "{kind} default, {params}: {reply:?}");
+            assert_eq!((node(&s, art), &s.paint.fill), (&before, &default), "{kind} default, {params}");
+        }
+    }
 }
 
 fn freeform_frame(s: &mut Session, x: f64, count: usize) -> NodeId {
@@ -2971,7 +3057,8 @@ fn contour_character_stroke_bounds_follow_anisotropic_text_scaling() {
     use vectorcraft_doc::{CharStyle, StrokeAlign, TextObject};
 
     let g = Gradient::new(GradientKind::Contour, vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)]);
-    let paint = GradientPaint { contour: Some(ContourGradient { direction: ContourDirection::Outward, distance: 20.0 }), ..GradientPaint::new(g) };
+    let contour = Some(ContourGradient { direction: ContourDirection::Outward, distance: 20.0, ..Default::default() });
+    let paint = GradientPaint { contour, ..GradientPaint::new(g) };
     let style = CharStyle { stroke: Paint::Gradient(Box::new(paint)), stroke_width: 2.0, stroke_align: StrokeAlign::Inside, ..Default::default() };
     let mut text = TextObject::point(Point::ORIGIN, "A", style);
     let initial = text.char_stroke_outset();

@@ -757,6 +757,7 @@ impl Session {
                 let hit = self.plane_widget_hit(ev.pos, view)?;
                 // The tool sees neither this press nor its release.
                 let released = self.release_lost_press(view);
+                self.tool_press_elsewhere();
                 self.pointer_held = true;
                 self.plane_widget_press = true;
                 let r = match hit {

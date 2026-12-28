@@ -5,7 +5,7 @@ use crate::*;
 use craft_geom::shapes;
 use vectorcraft_color::blend::{blend_rgb, composite};
 use vectorcraft_color::{BlendMode as Blend, Color, Paint};
-use vectorcraft_doc::{Appearance, Knockout, Node};
+use vectorcraft_doc::{Appearance, Knockout, Node, OpacityMask};
 
 /// The backdrop colour (a full-page rectangle) and the blended child's colour.
 const B: [f32; 3] = [0.8, 0.6, 0.2];
@@ -298,6 +298,289 @@ fn a_group_around_symbols_that_hold_each_other_is_drawn() {
     assert!(drawn[3] == 255 && rgb(drawn).iter().zip(once).filter(|(got, most)| **got <= most + 2).count() == 3, "{drawn:?}, at most {once:?}");
 }
 
+/// A 100 × 100 file placed in place under `key`, read as `art`. A read file holds no layers of its own.
+fn placed_as(d: &mut Document, key: &str, mut file: Document, art: Node) -> Node {
+    use vectorcraft_doc::{ImageBlob, LinkInfo, PlacedDocument, placed_document};
+    file.layers.clear();
+    let p = PlacedDocument {
+        link: LinkInfo::new("/art/card.vectorcraft"),
+        key: key.into(),
+        bounding: false,
+        page_box: Default::default(),
+        width: 100.0,
+        height: 100.0,
+        xf: Affine::IDENTITY,
+        placement: Default::default(),
+    };
+    let blob = ImageBlob::new("application/json", key.as_bytes().to_vec());
+    placed_document::prime(&p, blob.bytes.clone(), (file, art, Rect::new(0.0, 0.0, 100.0, 100.0)));
+    d.images.insert(key.into(), blob);
+    Node::new(d.alloc_id(), NodeKind::PlacedDocument(Box::new(p)))
+}
+
+/// The groups [`assert_blends_as_drawn_directly`] puts around art: a half-opaque one, a masked one
+/// and one that isolates.
+fn around(d: &mut Document, how: &str, n: Node) -> Node {
+    match how {
+        "masked" => {
+            let g = group(d, vec![n], 1.0, Blend::Normal, false);
+            half_masked(d, g)
+        }
+        _ => group(d, vec![n], 0.5, Blend::Normal, how == "isolated"),
+    }
+}
+
+/// In each group of [`around`], what `show` makes draws as `direct`, the same art as objects of the
+/// document. Both get the blend mode of the art, and `direct` blends with the art below the group
+/// unless that isolates.
+fn assert_blends_as_drawn_directly(what: &str, show: &dyn Fn(&mut Document, Blend) -> Node, direct: &dyn Fn(&mut Document, Blend) -> Node) {
+    for how in ["half opaque", "masked", "isolated"] {
+        let drawn = |make: &dyn Fn(&mut Document, Blend) -> Node, blend| {
+            render(&doc(|d| {
+                let n = make(d, blend);
+                around(d, how, n)
+            }))
+        };
+        let [plain, multiplied] = [Blend::Normal, Blend::Multiply].map(|blend| {
+            let art = drawn(direct, blend);
+            assert_same_picture(&drawn(show, blend), &art, &format!("{what}, {how}, {blend:?}"));
+            art
+        });
+        // The blue channel of the art is full: Multiply lets the backdrop's 20% through.
+        let blue = |r: &Rendered| r.pixels.iter().skip(2).step_by(4).copied().collect::<Vec<u8>>();
+        let differ = blue(&plain).into_iter().zip(blue(&multiplied)).filter(|(a, b)| a.abs_diff(*b) > 40).count();
+        assert_eq!(differ >= 100, how != "isolated", "{what}, {how}: {differ} pixels show the blend mode");
+    }
+}
+
+/// A group around a placed document blends with the art below as the group around the art of its file
+/// does, also when that art is in a file placed in the file or in a symbol of it.
+#[test]
+fn a_group_around_a_placed_document_blends_as_the_files_art_does() {
+    let art = |d: &mut Document, blend: Blend| {
+        let mut member = multiply(d);
+        member.blend = blend;
+        group(d, vec![member], 1.0, Blend::Normal, false)
+    };
+    for how in ["file", "symbol in a file", "file in a file"] {
+        let show = |d: &mut Document, blend: Blend| {
+            let mut file = Document::new(100.0, 100.0);
+            let mut n = art(&mut file, blend);
+            if how == "symbol in a file" {
+                n = instance_of(&mut file, "Mark", n);
+            } else if how == "file in a file" {
+                let mut inner = Document::new(100.0, 100.0);
+                let page = art(&mut inner, blend);
+                n = placed_as(&mut file, &format!("isolation-inner {blend:?}"), inner, page);
+            }
+            placed_as(d, &format!("isolation {how} {blend:?}"), file, n)
+        };
+        assert_blends_as_drawn_directly(how, &show, &art);
+    }
+}
+
+/// Separations Preview blends what a placed file overprints with the ink below a half-opaque placed
+/// document, or a half-opaque group around it: 50% cyan leaves solid cyan solid on the cyan plate.
+#[test]
+fn an_overprint_in_a_half_opaque_file_leaves_the_solid_ink_below_solid_on_its_plate() {
+    use vectorcraft_doc::ColorMode;
+    let cyan = |ink: f32| Paint::solid(Color::cmyk(ink, 0.0, 0.0, 0.0));
+    let covered = |how: &str, grouped: bool, overprint: bool| {
+        let mut d = doc(|d| {
+            let mut file = Document::new(100.0, 100.0);
+            file.color_mode = ColorMode::Cmyk;
+            let mut tint = rect(&mut file, Rect::new(20.0, 20.0, 80.0, 80.0), S);
+            tint.appearance.set_fill(cyan(0.5));
+            tint.appearance.fill_mut().unwrap().overprint = overprint;
+            let mut art = group(&mut file, vec![tint], 1.0, Blend::Normal, false);
+            let key = format!("isolation-plate {how}, {grouped}, {overprint}");
+            if how == "symbol in a file" {
+                art = instance_of(&mut file, "Mark", art);
+            } else if how == "file in a file" {
+                let mut outer = Document::new(100.0, 100.0);
+                outer.color_mode = ColorMode::Cmyk;
+                art = placed_as(&mut outer, &format!("inner {key}"), file, art);
+                file = outer;
+            }
+            let mut n = placed_as(d, &key, file, art);
+            if grouped {
+                return group(d, vec![n], 0.5, Blend::Normal, false);
+            }
+            n.opacity = 0.5;
+            n
+        });
+        d.color_mode = ColorMode::Cmyk;
+        let below = d.layers[0].children().unwrap()[0].id;
+        d.node_mut(below).unwrap().appearance.set_fill(cyan(1.0));
+        // The same objects drawn before in their own colors.
+        let mut r = Renderer::new();
+        render_with(&mut r, &d, &RenderOptions::default());
+        proof::sample_plate(&mut r, &d, &proof::ProofSetup::default(), "Cyan", craft_geom::Point::new(50.0, 50.0)).unwrap()
+    };
+    for how in ["file", "symbol in a file", "file in a file"] {
+        for grouped in [false, true] {
+            let [over, out] = [true, false].map(|overprint| covered(how, grouped, overprint));
+            assert!(over > 98.0, "{how}, grouped {grouped}: {over}% cyan");
+            assert!((60.0..90.0).contains(&out), "{how}, grouped {grouped}: {out}% cyan where it knocks out");
+        }
+    }
+}
+
+/// A line from x 20 to 80 with the brush "Brush" of `d`.
+fn brushed_line(d: &mut Document) -> Node {
+    let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+    look.stroke_mut().unwrap().brush = Some("Brush".into());
+    Node::path(d.alloc_id(), shapes::line((20.0, 50.0).into(), (80.0, 50.0).into()), look)
+}
+
+/// An overprinting brushed stroke in a half-opaque group keeps the stronger ink of each channel on a
+/// print plate, also when the group is in a placed file, in the tile of a pattern in that file or in a
+/// file that a repeat in that file shows.
+#[test]
+fn an_overprinting_brushed_stroke_in_a_file_blends_on_the_plate_it_is_drawn_on() {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter, store};
+    use vectorcraft_doc::{BrushPlate, pattern::PatternDef};
+    let art = |d: &mut Document| {
+        let mark = rect(d, Rect::new(0.0, 0.0, 20.0, 20.0), S);
+        let kind = BrushKind::Scatter(Scatter { art: mark, spacing: (150.0, 150.0), ..Default::default() });
+        store(d, &[Brush { name: "Brush".into(), kind }]);
+        let mut line = brushed_line(d);
+        line.appearance.stroke_mut().unwrap().overprint = true;
+        let half = group(d, vec![line], 0.5, Blend::Normal, false);
+        let below = rect(d, Rect::new(0.0, 0.0, 100.0, 100.0), B);
+        group(d, vec![below, half], 1.0, Blend::Normal, false)
+    };
+    let drawn = |how: &str| {
+        let mut d = doc(|d| {
+            if how == "document" {
+                return art(d);
+            }
+            let mut file = Document::new(100.0, 100.0);
+            let mut n = art(&mut file);
+            if how == "pattern in a file" {
+                let tile = Rect::new(0.0, 0.0, 100.0, 100.0);
+                file.patterns.push(PatternDef { tile, ..PatternDef::new("Tile", vec![Arc::new(n)]) });
+                n = rect(&mut file, tile, B);
+                n.appearance.set_fill(Paint::Pattern { pattern: "Tile".into(), xf: Affine::IDENTITY });
+            } else if how == "file in a repeat in a file" {
+                let mut outer = Document::new(100.0, 100.0);
+                let inner = placed_as(&mut outer, "isolation-brush-plate inner", file, n);
+                let repeat = vectorcraft_doc::RepeatSpec::mirror(vec![Arc::new(inner)], 45.0, 6.0);
+                n = Node::new(outer.alloc_id(), NodeKind::Repeat(repeat));
+                file = outer;
+            }
+            placed_as(d, &format!("isolation-brush-plate {how}"), file, n)
+        });
+        d.brush_plate = Some(BrushPlate::new(|_| {}, None));
+        render(&d)
+    };
+    for how in ["document", "file", "pattern in a file", "file in a repeat in a file"] {
+        let r = drawn(how);
+        // The mark has less red than the art below and more blue: Darken takes its red alone.
+        let count = |shows: fn(&[u8]) -> bool| r.pixels.chunks(4).filter(|p| shows(p)).count();
+        assert!(count(|p| p[0] < 175) > 100, "{how}: the mark darkens the red below");
+        assert_eq!(count(|p| p[2] > 55), 0, "{how}: the mark leaves the blue below as it is");
+    }
+}
+
+/// A group around a stroke with a Scatter, Art or Pattern brush blends with the art below as the
+/// group around the pieces of the brush does.
+#[test]
+fn a_group_around_a_brushed_stroke_blends_as_the_brush_art_does() {
+    use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Colorization, PatternBrush, Scatter, store, stroke_pieces};
+    type Kind = fn(Node) -> BrushKind;
+    let kinds: [(&str, Kind); 3] = [
+        ("Scatter", |art| BrushKind::Scatter(Scatter { art, spacing: (150.0, 150.0), ..Default::default() })),
+        ("Art", |art| BrushKind::Art(ArtBrush { art, colorization: Colorization::None, ..Default::default() })),
+        ("Pattern", |side| BrushKind::Pattern(PatternBrush { side, colorization: Colorization::None, ..Default::default() })),
+    ];
+    for (what, kind) in kinds {
+        let brush = |d: &mut Document, blend| {
+            let mut art = rect(d, Rect::new(0.0, 0.0, 20.0, 20.0), S);
+            art.blend = blend;
+            Brush { name: "Brush".into(), kind: kind(art) }
+        };
+        let show = |d: &mut Document, blend: Blend| {
+            let brush = brush(d, blend);
+            store(d, &[brush]);
+            brushed_line(d)
+        };
+        let direct = |d: &mut Document, blend: Blend| {
+            let (brush, line) = (brush(d, blend), brushed_line(d));
+            let path = line.path_data().unwrap().to_bezpath();
+            let mut pieces = stroke_pieces(d, &brush, &path, line.appearance.stroke().unwrap());
+            assert!(!pieces.is_empty(), "{what}");
+            for n in &mut pieces {
+                n.id = d.alloc_id();
+            }
+            group(d, pieces, 1.0, Blend::Normal, false)
+        };
+        assert_blends_as_drawn_directly(what, &show, &direct);
+    }
+}
+
+/// The tile of a pattern is drawn as a picture of its own: a blend mode in it shows neither the art
+/// below a half-opaque group nor what is below the painted object.
+#[test]
+fn a_blend_mode_in_a_pattern_tile_does_not_reach_the_art_below() {
+    let drawn = |blend: Blend, grouped: bool| {
+        render(&doc(|d| {
+            let mut art = rect(d, Rect::new(0.0, 0.0, 20.0, 20.0), S);
+            art.blend = blend;
+            d.patterns.push(vectorcraft_doc::PatternDef::new("Tile", vec![Arc::new(art)]));
+            let mut n = rect(d, Rect::new(20.0, 20.0, 80.0, 80.0), S);
+            n.appearance.set_fill(vectorcraft_doc::pattern::pattern_paint("Tile"));
+            if grouped { group(d, vec![n], 0.5, Blend::Normal, false) } else { n }
+        }))
+    };
+    for grouped in [false, true] {
+        let plain = drawn(Blend::Normal, grouped);
+        assert_near(plain.pixel(50, 50), if grouped { lerp(B, S, 0.5) } else { S }, &format!("Normal, grouped {grouped}"));
+        assert_same_picture(&drawn(Blend::Multiply, grouped), &plain, &format!("grouped {grouped}"));
+    }
+}
+
+/// A renderer that drew a group around a brushed stroke or a placed document draws it anew when the
+/// brush, or the file, takes another blend mode. The group itself is the same object throughout.
+#[test]
+fn a_group_around_brush_art_or_a_file_follows_its_blend_mode() {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter, store};
+    const KEY: &str = "isolation-follows";
+    for file in [false, true] {
+        let mut d = doc(|d| {
+            let n = if file {
+                let mut read = Document::new(100.0, 100.0);
+                let art = multiply(&mut read);
+                placed_as(d, KEY, read, art)
+            } else {
+                brushed_line(d)
+            };
+            let inner = group(d, vec![n], 1.0, Blend::Normal, false);
+            group(d, vec![inner], 0.5, Blend::Normal, false)
+        });
+        let mut r = Renderer::new();
+        for blend in [Blend::Normal, Blend::Multiply, Blend::Screen, Blend::Normal] {
+            if file {
+                let mut read = Document::new(100.0, 100.0);
+                let mut art = multiply(&mut read);
+                art.blend = blend;
+                placed_as(&mut d, KEY, read, art);
+            } else {
+                let mut art = rect(&mut d, Rect::new(0.0, 0.0, 20.0, 20.0), S);
+                art.blend = blend;
+                let kind = BrushKind::Scatter(Scatter { art, spacing: (150.0, 150.0), ..Default::default() });
+                store(&mut d, &[Brush { name: "Brush".into(), kind }]);
+            }
+            let drawn = render_with(&mut r, &d, &RenderOptions::default());
+            let again = render(&d);
+            assert_same_picture(&drawn, &again, &format!("{blend:?}, file {file}"));
+            if file {
+                assert_near(drawn.pixel(50, 50), lerp(B, blend_rgb(blend, B, S), 0.5), &format!("{blend:?}"));
+            }
+        }
+    }
+}
+
 /// A symbol whose art holds an instance of that symbol draws without that instance, however it is
 /// held: by itself, with effects, in a group with effects or a clip group, as an opacity mask, or in a
 /// live object. The square beside it is drawn once.
@@ -354,6 +637,106 @@ fn a_symbol_that_holds_itself_draws_without_the_inner_instance() {
         });
         // In the square, beside the steps of the blend. A second square would multiply once more.
         assert_near(render(&d).pixel(25, 75), blend_rgb(Blend::Multiply, B, S), what);
+    }
+}
+
+/// The opacity mask of an instance can be another instance of its symbol: the mask is not art of the
+/// symbol, so it is drawn, for the instance alone, with effects and in an envelope.
+#[test]
+fn an_instance_masked_by_its_own_symbol_shows_through_the_mask() {
+    use vectorcraft_doc::live::EnvelopeKind;
+    for what in ["plain", "blurred", "roughened", "envelope"] {
+        let d = doc(|d| {
+            // The art fills the 20 × 20 square that an envelope measures an instance by, and the instance
+            // shows it from 20 to 80.
+            let art = rect(d, Rect::new(-10.0, -10.0, 10.0, 10.0), [1.0; 3]);
+            let mut n = instance_of(d, "Mark", art);
+            let shown = |x: f64| NodeKind::SymbolInstance { symbol: "Mark".into(), xf: Affine::translate((x, 50.0)) * Affine::scale(3.0) };
+            n.kind = shown(50.0);
+            // The mask shows the art from x 50 on.
+            let over = shown(80.0);
+            n.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(Node::new(d.alloc_id(), over), true)));
+            let effect = match what {
+                "blurred" => Some(("blur.gaussian", serde_json::json!({"radius": 1}))),
+                "roughened" => Some(("distort.roughen", serde_json::json!({"size": 1}))),
+                _ => None,
+            };
+            if let Some((id, params)) = effect {
+                n.appearance.effects.push(vectorcraft_doc::Effect { id: id.into(), params, visible: true });
+            }
+            if what != "envelope" {
+                return n;
+            }
+            let envelope = NodeKind::Envelope {
+                content: vec![Arc::new(n)],
+                kind: Box::new(EnvelopeKind::Warp { style: "arc".into(), bend: 10.0, h: 0.0, v: 0.0, horizontal: true, version: 1 }),
+                fidelity: 50.0,
+                editing: false,
+                options: Default::default(),
+                frame: Box::new(Affine::IDENTITY),
+            };
+            Node::new(d.alloc_id(), envelope)
+        });
+        let drawn = render(&d);
+        assert_near(drawn.pixel(65, 50), [1.0; 3], &format!("{what}, where the mask is white"));
+        assert_near(drawn.pixel(32, 50), B, &format!("{what}, where the mask is empty"));
+    }
+}
+
+/// A group that blends with the art below is drawn offscreen in the box of what it draws. An instance
+/// in it of a symbol that holds itself, whose art has no known box, widens it to the canvas when that
+/// instance draws or the steps of a blend can show it, not when it is hidden or left out of the frame.
+#[test]
+fn only_a_drawn_symbol_that_holds_itself_widens_the_offscreen_box_of_a_group() {
+    let whole = |what: &str| {
+        let mut left_out = None;
+        let d = doc(|d| {
+            let inner = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Self".into(), xf: Affine::IDENTITY });
+            let mark = rect(d, Rect::new(40.0, 40.0, 50.0, 50.0), S);
+            let art = group(d, vec![mark, inner], 1.0, Blend::Normal, false);
+            let mut shown = instance_of(d, "Self", art);
+            // The square that stands for the art in the bounds of the group lies inside `square`.
+            shown.kind = NodeKind::SymbolInstance { symbol: "Self".into(), xf: Affine::translate((50.0, 50.0)) };
+            let mut hidden = shown.clone();
+            hidden.visible = false;
+            let held = match what {
+                "shown" => shown,
+                "hidden" => hidden,
+                "in a hidden group" => {
+                    let mut g = group(d, vec![shown], 1.0, Blend::Normal, false);
+                    g.visible = false;
+                    g
+                }
+                "left out" => {
+                    left_out = Some(shown.id);
+                    shown
+                }
+                // The copies of a Repeat have other ids, so they draw.
+                "left out in a repeat" => {
+                    left_out = Some(shown.id);
+                    let copies = vectorcraft_doc::RepeatSpec::radial(vec![Arc::new(shown)], 3, Some(5.0));
+                    Node::new(d.alloc_id(), NodeKind::Repeat(copies))
+                }
+                "blended" => {
+                    let mut other = hidden.clone();
+                    other.id = d.alloc_id();
+                    Node::new(d.alloc_id(), NodeKind::Blend { children: vec![Arc::new(hidden), Arc::new(other)], spec: Default::default() })
+                }
+                _ => panic!("{what}"),
+            };
+            let square = multiply(d);
+            group(d, vec![square, held], 0.5, Blend::Normal, false)
+        });
+        let opts = RenderOptions { hidden: left_out.into_iter().collect(), ..Default::default() };
+        OFFSCREEN_PIXELS.set(0);
+        render_with(&mut Renderer::new(), &d, &opts);
+        OFFSCREEN_PIXELS.get() >= 10_000
+    };
+    for what in ["shown", "blended", "left out in a repeat"] {
+        assert!(whole(what), "{what}");
+    }
+    for what in ["hidden", "in a hidden group", "left out"] {
+        assert!(!whole(what), "{what}");
     }
 }
 
@@ -1112,6 +1495,72 @@ fn isolation_mode_dims_the_art_around_the_isolated_group() {
     }
     // An object that isn't in the document dims nothing.
     assert_eq!(isolated(NodeId(u64::MAX)).pixels, plain.pixels);
+}
+
+/// Isolation mode doesn't dim the opacity mask of the isolated object or of a group around it: a
+/// white mask, a path or a group of one, shows the masked art whole. The art around the isolated
+/// object still dims after the mask is drawn.
+#[test]
+fn isolation_mode_does_not_dim_the_opacity_mask_of_the_isolated_art() {
+    let page = Rect::new(0.0, 0.0, 100.0, 100.0);
+    for grouped in [false, true] {
+        let mut d = Document::new(100.0, 100.0);
+        let l = d.layers[0].id;
+        let inside = rect(&mut d, Rect::new(10.0, 10.0, 40.0, 40.0), [0.0, 0.0, 0.0]);
+        let beside = rect(&mut d, Rect::new(60.0, 10.0, 90.0, 40.0), [0.0, 0.0, 0.0]);
+        let inner = group(&mut d, vec![inside], 1.0, Blend::Normal, false);
+        let mut mask = rect(&mut d, page, [1.0, 1.0, 1.0]);
+        if grouped {
+            mask = group(&mut d, vec![mask], 1.0, Blend::Normal, false);
+        }
+        // The group beside it has the mask too, drawn while that group is dimmed.
+        let beside = group(&mut d, vec![beside], 1.0, Blend::Normal, false).with_mask(Some(Box::new(OpacityMask::new(mask.clone(), true))));
+        let inner_id = inner.id;
+        let outer = group(&mut d, vec![inner, beside], 1.0, Blend::Normal, false).with_mask(Some(Box::new(OpacityMask::new(mask, true))));
+        let outer_id = outer.id;
+        d.insert(Some(l), usize::MAX, outer).unwrap();
+        let alphas = |isolated: Option<NodeId>| {
+            let img = render_with(&mut Renderer::new(), &d, &RenderOptions { isolated, ..Default::default() });
+            (img.pixel(25, 25)[3], img.pixel(75, 25)[3])
+        };
+        assert_eq!(alphas(None), (255, 255), "grouped {grouped}: outside isolation mode");
+        assert_eq!(alphas(Some(outer_id)), (255, 255), "grouped {grouped}: the masked group isolated");
+        let (isolated, around) = alphas(Some(inner_id));
+        assert_eq!(isolated, 255, "grouped {grouped}: a group in the masked group isolated");
+        assert!((120..=135).contains(&around), "grouped {grouped}: the art beside it: {around}");
+    }
+}
+
+/// Isolation mode draws the brush art of an isolated path as usual.
+#[test]
+fn isolation_mode_does_not_dim_the_brush_art_of_the_isolated_path() {
+    use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Colorization};
+    let mut d = Document::new(100.0, 100.0);
+    let l = d.layers[0].id;
+    let art = rect(&mut d, Rect::new(0.0, 0.0, 80.0, 20.0), [0.0, 0.0, 0.0]);
+    let kind = BrushKind::Art(ArtBrush { art, colorization: Colorization::None, ..Default::default() });
+    vectorcraft_brush::store(&mut d, &[Brush { name: "Bar".into(), kind }]);
+    let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+    look.stroke_mut().unwrap().brush = Some("Bar".into());
+    let line = Node::path(d.alloc_id(), shapes::line((10.0, 50.0).into(), (90.0, 50.0).into()), look);
+    let id = line.id;
+    d.insert(Some(l), usize::MAX, line).unwrap();
+    let other = rect(&mut d, Rect::new(0.0, 0.0, 20.0, 20.0), [0.0, 0.0, 0.0]);
+    let other_id = other.id;
+    d.insert(Some(l), usize::MAX, other).unwrap();
+    // One renderer draws every frame, so what a frame leaves behind shows in the next.
+    let mut r = Renderer::new();
+    let mut alphas = |isolated| {
+        let img = render_with(&mut r, &d, &RenderOptions { isolated, ..Default::default() });
+        (img.pixel(50, 50)[3], img.pixel(10, 10)[3])
+    };
+    assert_eq!(alphas(None), (255, 255), "outside isolation mode");
+    let (brushed, around) = alphas(Some(id));
+    assert_eq!(brushed, 255, "the path isolated");
+    assert!((120..=135).contains(&around), "the art around the path: {around}");
+    let (brushed, isolated) = alphas(Some(other_id));
+    assert_eq!(isolated, 255, "the other object isolated");
+    assert!((120..=135).contains(&brushed), "the brush art around it: {brushed}");
 }
 
 /// Symbol editing mode entered from an instance of art at 50% opacity, plain, with a drop shadow,

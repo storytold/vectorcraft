@@ -28,20 +28,21 @@
 
 use std::sync::{Arc, Mutex, PoisonError};
 
-use craft::ui::contract::{Bind, Entry, Props as _, Show as _, ShowContainer as _};
+use craft::ui::contract::{Bind, Entry, Props as _, Show as _, ShowContainer as _, WrapWidth};
+use craft::ui::dialog::FieldRefusal;
 use craft::ui::display::{Picture, PictureSize};
-use craft::ui::form::{Field, SliderField, SliderFieldLayout};
-use craft::ui::layout_components::Row;
+use craft::ui::form::{Field, FieldDecimals, SliderField, SliderFieldLayout};
+use craft::ui::layout_components::{Row, Stack};
 use craft::ui::list::{ThumbAspect, ThumbSize};
 use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDialog, Param, ParamDialog, ParamKind, ParamResult};
 use craft::ui::pickers::Select;
 use craft::ui::primitives::{ContentPainterCx, StrokeWidth};
-use craft::ui::runtime::env::{Label, UnitKind};
+use craft::ui::runtime::env::{Env, Label, UnitKind};
 use craft::ui::text::NumberField;
-use egui::{Color32, Rect, Stroke, pos2, vec2};
+use egui::{Color32, Rect, Stroke, Ui, pos2, vec2};
 use serde_json::{Map, Value, json};
 use vectorcraft_brush::{Bristle, Brush, BrushKind, Calligraphic, Variation};
-use vectorcraft_doc::{AppearanceItem, ColorProfiles, Document, NodeId};
+use vectorcraft_doc::{AppearanceItem, ClippingPathAt, ColorProfiles, Document, NodeId};
 
 use super::brush_art_options::ArtSource;
 use super::color_context::OwnerProfiles;
@@ -113,7 +114,7 @@ fn flag(d: &DialogFields, key: &str) -> bool {
 }
 
 /// The JSON value a private marker or an edited definition is kept as in field `key`.
-fn json<'a>(d: &'a DialogFields, key: &str) -> Option<&'a Value> {
+pub(crate) fn json<'a>(d: &'a DialogFields, key: &str) -> Option<&'a Value> {
     match d.get(key)? {
         FieldValue::Json(value) => Some(value),
         _ => None,
@@ -153,13 +154,24 @@ pub fn open(app: &mut VectorcraftApp, name: Option<&str>) -> Result<Value, Strin
         None => target(app).ok_or("no brush selected")?,
     };
     let def = app.run("brush.get", json!({ "name": name }))?;
-    let b: Brush = serde_json::from_value(def.clone()).map_err(|e| e.to_string())?;
+    let b = Brush::from_value(def.clone()).map_err(|e| e.to_string())?;
     let mut f = fields(&b, def)?;
     f.insert("__brush".into(), json!(b.name));
     if let Some(st) = app.session.active() {
-        f.insert("__patterns".into(), serde_json::to_value(&st.doc.patterns).unwrap_or_default());
+        f.insert("__patterns".into(), pattern_snapshot(&st.doc));
     }
     open_dialog(app, &f, None)
+}
+
+/// The document's patterns as JSON, each clipping path first among its clip's members: JSON does
+/// not keep the mark of a compound path or type, so its place names it. The document keeps its
+/// order.
+fn pattern_snapshot(doc: &Document) -> Value {
+    let mut patterns = doc.patterns.clone();
+    for root in patterns.iter_mut().flat_map(|p| p.art.iter_mut()) {
+        Arc::make_mut(root).put_clipping_paths(ClippingPathAt::First);
+    }
+    serde_json::to_value(&patterns).unwrap_or_default()
 }
 
 /// Opens the hosted dialog over the fields `f` (`__type` says which brush type's rows it has).
@@ -404,7 +416,7 @@ fn confirm_object(app: &mut VectorcraftApp, d: &DialogFields) -> Result<(), Stri
 /// opens.
 pub(super) fn open_new(app: &mut VectorcraftApp, ty: &str, ids: Option<Value>) -> Result<Value, String> {
     let st = app.session.active().ok_or("no document open")?;
-    let patterns = serde_json::to_value(&st.doc.patterns).unwrap_or_default();
+    let patterns = pattern_snapshot(&st.doc);
     let title: String = ty.chars().take(1).flat_map(char::to_uppercase).chain(ty.chars().skip(1)).collect();
     let name = vectorcraft_brush::unique_name(&vectorcraft_brush::library(&st.doc), &format!("New {title} Brush"));
     let mut def = json!({ "name": name, "type": ty });
@@ -421,7 +433,7 @@ pub(super) fn open_new(app: &mut VectorcraftApp, ty: &str, ids: Option<Value>) -
         }
         def[key] = art;
     }
-    let mut b: Brush = serde_json::from_value(def).map_err(|e| e.to_string())?;
+    let mut b = Brush::from_value(def).map_err(|e| e.to_string())?;
     b.sanitize();
     let def = serde_json::to_value(&b).map_err(|e| e.to_string())?;
     let mut f = fields(&b, def)?;
@@ -499,6 +511,28 @@ pub(super) fn clamped(fields: &DialogFields, key: &str, (lo, hi): (f64, f64)) ->
     fields.number(key).unwrap_or(lo).clamp(lo, hi)
 }
 
+/// Sets number field `key` to `value` from outside its row, and refuses a value that is not a number.
+pub(super) fn set_number(f: &mut DialogFields, key: &str, value: Value) -> Result<(), String> {
+    f.set(key, value.as_f64().ok_or_else(|| FieldRefusal::Rejects(&value).message(key))?);
+    Ok(())
+}
+
+/// Sets menu field `key` to `value` from outside its row: one of `ids`, or the id the field holds. Any other value is
+/// refused.
+pub(super) fn set_choice<'a>(f: &mut DialogFields, key: &str, value: &Value, ids: impl IntoIterator<Item = &'a str>) -> Result<(), String> {
+    let id = value.as_str().filter(|id| f.text(key) == Some(*id) || ids.into_iter().any(|offered| offered == *id));
+    f.set(key, id.ok_or_else(|| FieldRefusal::Rejects(value).message(key))?);
+    Ok(())
+}
+
+/// Sets field `key` of a row with a variation from outside the row: the menu of [`mode_key`] or a number.
+pub(super) fn set_varied(f: &mut DialogFields, key: &str, value: Value) -> Result<(), String> {
+    match key.strip_suffix("Mode") {
+        Some(of) => set_choice(f, key, &value, Variation::offered(of == "size").iter().map(|mode| mode.id())),
+        None => set_number(f, key, value),
+    }
+}
+
 /// The Calligraphic brush the fields describe.
 fn calligraphic(d: &DialogFields) -> Calligraphic {
     let value = |i: usize| CALLI.get(i).zip(Calligraphic::RANGES.get(i)).map_or(0.0, |((key, ..), r)| clamped(d, key, *r));
@@ -562,30 +596,70 @@ fn calligraphic_rows(doc: Option<Arc<Document>>, profiles: &OwnerProfiles) -> Ve
     std::iter::once(preview_row(doc, profiles, "calligraphic")).chain(values).collect()
 }
 
-/// The Bristle rows: Shape, Size in the document's unit, the five sliders, then the stroke preview.
+/// The Bristle rows: Shape (with a stroke preview per tip shape in its menu), Size in the
+/// document's unit, the five sliders, then the stroke preview.
 fn bristle_rows(doc: Option<Arc<Document>>, profiles: &OwnerProfiles, unit: UnitKind) -> Vec<Param> {
-    let shapes = SHAPES.into_iter().map(|(id, label)| (id.to_string(), Label::from(tl!(label)))).collect();
     let (lo, hi) = Bristle::SIZE_RANGE;
-    let mut rows = vec![
-        Param::new("shape", tl!("Shape:"), ParamKind::choice(shapes, Some("roundPoint".into()))),
-        Param::new("size", tl!("Size:"), ParamKind::number(Some(lo), Some(hi), lo, 1.0, 1)).unit(unit),
-    ];
+    let mut rows = vec![bristle_shape_row(), Param::new("size", tl!("Size:"), ParamKind::number(Some(lo), Some(hi), lo, 1.0, 1)).unit(unit)];
     rows.extend(BRISTLE.into_iter().map(|(key, label, range)| bristle_slider(key, tl!(label), range)));
     rows.push(preview_row(doc, profiles, "bristle"));
     rows
+}
+
+/// The Bristle Shape menu: each tip shape entry shows a miniature bristle stroke preview beside its
+/// name in the dropdown and on the closed field.
+fn bristle_shape_row() -> Param {
+    let entries: Vec<Entry<String>> = SHAPES.into_iter().map(|(id, label)| Entry::new(id.to_string(), tl!(label))).collect();
+    Param::custom("shape", tl!("Shape:"), move |ui, d, _| {
+        let current = string(d, "shape");
+        let shown = Select::new(tl!("Shape:"), Bind::given(current), &entries)
+            .picture(|shape, cx, rect| {
+                stroke_preview(
+                    cx,
+                    rect,
+                    None,
+                    "bristle",
+                    json!({
+                        "shape": shape,
+                        "size": 10.0,
+                        "length": 100.0,
+                        "density": 50.0,
+                        "thickness": 50.0,
+                        "opacity": 75.0,
+                        "stiffness": 50.0,
+                    }),
+                );
+            })
+            .picture_aspect(ThumbAspect::new(3, 1))
+            .id_salt("shape")
+            .show(ui);
+        if let Some(picked) = shown.events.committed() {
+            d.set("shape", picked.as_str());
+        }
+        shown.response.clone()
+    })
+    .opens_with("roundPoint")
+    .on_set(|f: &mut DialogFields, key: &str, value: Value| set_choice(f, key, &value, SHAPES.iter().map(|(id, _)| *id)))
 }
 
 /// A Bristle slider, kept within `range` while typed or dragged. A custom row: a value set by command
 /// outside the range is kept and clamped on OK ([`params`]), not refused.
 fn bristle_slider(key: &'static str, label: &'static str, range: (f64, f64)) -> Param {
     Param::custom(key, label, move |ui, d, _| {
-        let shown =
-            SliderField::new(label, Bind::given(clamped(d, key, range)), range.0..=range.1).layout(SliderFieldLayout::Inline).id_salt(key).show(ui);
+        let shown = SliderField::new(label, Bind::given(clamped(d, key, range)), range.0..=range.1)
+            .layout(SliderFieldLayout::Inline)
+            .step(1.0)
+            .typed_decimals(0)
+            .unit_kind(UnitKind::Percent)
+            .field_decimals(FieldDecimals::Fixed(0))
+            .id_salt(key)
+            .show(ui);
         if let Some(v) = shown.edit.events.landed() {
             d.set(key, *v);
         }
         shown.edit.response.clone()
     })
+    .on_set(set_number)
 }
 
 /// One Calligraphic value: its number, the mode of its variation, and (enabled while the mode is not
@@ -598,7 +672,7 @@ fn variation_row(key: &'static str, label: Label, suffix: &'static str, decimals
     Param::custom(key, label, move |ui, d, _| {
         let mode = string(d, &mode_id);
         let mut edits: Vec<(String, FieldValue)> = Vec::new();
-        let shown = Row::new().show(ui, |ui, _| {
+        let shown = controls_row().show(ui, |ui, _| {
             let typed = NumberField::new(name.clone(), Bind::given(Some(clamped(d, key, range))))
                 .range(range.0..=range.1)
                 .unit(suffix)
@@ -632,6 +706,7 @@ fn variation_row(key: &'static str, label: Label, suffix: &'static str, decimals
         shown.output
     })
     .companions(companions)
+    .on_set(set_varied)
     .full_width()
 }
 
@@ -688,34 +763,75 @@ fn preview_row(doc: Option<Arc<Document>>, profiles: &OwnerProfiles, ty: &str) -
                 }
             }
         }
-        let (doc, extent) = (doc.as_deref(), PictureSize::Sample(ThumbSize::Large));
-        Row::new()
-            .show(ui, |ui, _| {
-                if let Some(c) = &nib {
-                    Picture::painter("", ThumbAspect::new(10, 7), |cx, rect| nib_preview(cx, rect, c)).extent(extent).show(ui);
-                }
-                let wide = if nib.is_some() { ThumbAspect::new(34, 10) } else { ThumbAspect::new(48, 10) };
-                let preview =
-                    Picture::painter(tl!("Brush Preview"), wide, |cx, rect| stroke_preview(cx, rect, doc, &ty, def.clone())).extent(extent).show(ui);
-                if sampling && let Some(doc) = doc {
-                    let sample = ui
-                        .interact(preview.rect, preview.id.with("key-color-sample"), egui::Sense::click())
-                        .on_hover_cursor(egui::CursorIcon::Crosshair);
-                    sample.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tl!("Sample Key Color from Brush Preview")));
-                    if sample.clicked() {
-                        let at = sample.interact_pointer_pos().unwrap_or_else(|| sample.rect.center());
-                        let def = preview_definition(&ty, def.clone());
-                        if let Some(color) = crate::panels::brushes::sample_definition(doc, &def, preview.rect, at, ui.ctx().pixels_per_point()) {
-                            d.set("keyColor", FieldValue::Json(json!(color)));
-                            d.set("keyColorPick", false);
-                        }
+        let doc = doc.as_deref();
+        let stroke = if nib.is_some() { NIB_STROKE_SAMPLE } else { STROKE_SAMPLE };
+        let extent = sample_extent(ui, stroke);
+        let mut pictures = |ui: &mut Ui| {
+            if let Some(c) = &nib {
+                let extent = PictureSize::Sample(ThumbSize::Large);
+                Picture::painter("", ratio(NIB_SAMPLE), |cx, rect| nib_preview(cx, rect, c)).extent(extent).show(ui);
+            }
+            let preview = Picture::painter(tl!("Brush Preview"), ratio(stroke), |cx, rect| stroke_preview(cx, rect, doc, &ty, def.clone()))
+                .extent(extent)
+                .show(ui);
+            if sampling && let Some(doc) = doc {
+                let sample =
+                    ui.interact(preview.rect, preview.id.with("key-color-sample"), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::Crosshair);
+                sample.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tl!("Sample Key Color from Brush Preview")));
+                if sample.clicked() {
+                    let at = sample.interact_pointer_pos().unwrap_or_else(|| sample.rect.center());
+                    let def = preview_definition(&ty, def.clone());
+                    if let Some(color) = crate::panels::brushes::sample_definition(doc, &def, preview.rect, at, ui.ctx().pixels_per_point()) {
+                        d.set("keyColor", FieldValue::Json(json!(color)));
+                        d.set("keyColorPick", false);
                     }
                 }
-            })
-            .output
+            }
+        };
+        let one_line = if nib.is_some() { samples_fit(ui, &[NIB_SAMPLE, stroke]) } else { samples_fit(ui, &[stroke]) };
+        if one_line { Row::new().show(ui, |ui, _| pictures(ui)).output } else { sample_stack(extent).show(ui, |ui, _| pictures(ui)).output }
     })
     .companions(["keyColor", "keyColorPick"])
     .full_width()
+}
+
+/// The width and the height of the nib preview, as a ratio.
+const NIB_SAMPLE: (u16, u16) = (10, 7);
+
+/// The width and the height of the stroke preview beside the nib preview, as a ratio.
+const NIB_STROKE_SAMPLE: (u16, u16) = (34, 10);
+
+/// The width and the height of a stroke preview of its own, as a ratio.
+const STROKE_SAMPLE: (u16, u16) = (48, 10);
+
+/// The aspect of a picture `wide` to `high`.
+pub(super) fn ratio((wide, high): (u16, u16)) -> ThumbAspect {
+    ThumbAspect::new(wide, high)
+}
+
+/// Whether `ui` has the room for large samples of these ratios of width to height side by side.
+fn samples_fit(ui: &Ui, samples: &[(u16, u16)]) -> bool {
+    let tokens = &Env::of(ui).tokens;
+    let pictures: f32 = samples.iter().map(|&(wide, high)| tokens.size.thumb.sample.lg * f32::from(wide) / f32::from(high)).sum();
+    let gaps = tokens.space.gap.row * samples.len().saturating_sub(1) as f32;
+    // A dialog as wide as its samples offers them their own width, less a rounding.
+    pictures + gaps <= ui.available_width() + 0.5
+}
+
+/// The extent of a large sample of this ratio of width to height in `ui`: the width of the room where it is narrower
+/// than the sample. The sample goes in a [`sample_stack`].
+pub(super) fn sample_extent(ui: &Ui, sample: (u16, u16)) -> PictureSize {
+    if samples_fit(ui, &[sample]) { PictureSize::Sample(ThumbSize::Large) } else { PictureSize::Fill }
+}
+
+/// The stack that holds a sample of `extent`: as wide as the room for a sample that fills it.
+pub(super) fn sample_stack(extent: PictureSize) -> Stack<'static> {
+    if extent == PictureSize::Fill { Stack::new().fill_width() } else { Stack::new() }
+}
+
+/// The row of a value's controls. A control that has no room beside the others goes on the next line.
+pub(super) fn controls_row() -> Row {
+    Row::new().wrap(true).wrap_width(WrapWidth::Room)
 }
 
 /// A stroke painted with the brush the fields describe (type `ty`, definition fields `def`), with
@@ -799,27 +915,3 @@ fn confirm(app: &mut VectorcraftApp, d: &DialogFields) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests;
-
-#[cfg(test)]
-mod document_tests {
-    use super::*;
-    use crate::dialogs::tests_export;
-
-    #[test]
-    fn brush_options_does_not_rename_the_other_drawings_brush() {
-        let (mut app, _) = tests_export::app(1);
-        open(&mut app, Some("Diamonds")).unwrap();
-        tests_export::set(&mut app, "name", json!("Source diamonds"));
-        app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
-        let previous = app.run("brush.get", json!({"name": "Diamonds"})).unwrap();
-        let undo = app.session.active().unwrap().history.undo.len();
-        let error = tests_export::try_confirm(&mut app).expect_err("Brush Options must refuse the other drawing");
-        assert!(error.contains("original drawing"), "{error}");
-        assert_eq!(app.run("brush.get", json!({"name": "Diamonds"})).unwrap(), previous);
-        assert_eq!(app.session.active().unwrap().history.undo.len(), undo);
-        assert_eq!(tests_export::fields(&app)["name"], "Source diamonds");
-        app.run("document.activate", json!({"index": 0})).unwrap();
-        tests_export::try_confirm(&mut app).unwrap();
-        assert_eq!(app.run("brush.get", json!({"name": "Source diamonds"})).unwrap()["name"], "Source diamonds");
-    }
-}

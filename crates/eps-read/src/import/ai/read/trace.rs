@@ -265,6 +265,7 @@ impl Reader<'_> {
         let unread = self.unread.any_in(source) || self.unread.any_in(drawn);
         // The name and state after the `XP` are the tracing's, live or not.
         self.after_object = true;
+        self.after_unread_object = false;
         let settings = trace.params.and_then(|p| serde_json::to_value(p).ok());
         let (Some(mut image), Some(settings), false, true) = (image, settings, unread, matches!(drawn.kind, NodeKind::Group { clip: false, .. }))
         else {
@@ -299,7 +300,7 @@ impl Reader<'_> {
         }
         group.extras_mut().trace = Some(Box::new(record));
         group.set_trace_made(&TraceMade::of(made.into_iter().filter(|n| *n != id)));
-        f.children.remove(at);
+        super::containers::remove_group(f, at, &mut self.wrapped_masks, &mut self.type_paints);
     }
 }
 

@@ -211,6 +211,9 @@ fn known_message(message: &str) -> Option<&'static str> {
         "Use an advance of 0 for a combining mark in a font that positions marks.",
         "Use matching anchors on the glyph and its weight master.",
         "Use a weight master with an advance for a spacing glyph.",
+        "Add a master where a weight and an optical size combine. The other masters leave this glyph no advance there.",
+        "Add a master where a weight and an optical size combine. The other masters move the outline of this glyph too far there.",
+        "Use fewer masters for this glyph, or turn off the width or slant axis.",
         "Use a mapped glyph and metrics within 16,000 font units.",
         "Keep outlines within 16,000 units of the origin.",
     ];
@@ -222,7 +225,7 @@ fn has_extent(rect: Rect) -> bool {
 }
 
 /// Checks every glyph artboard in one pass and lists each problem with the glyph it belongs to.
-/// Weight masters are compared from `features.weight_masters` and `features.intermediate_masters`.
+/// Masters are compared from `features.weight_masters`, `features.intermediate_masters` and `features.location_masters`.
 pub fn outline_audit(
     doc: &Document,
     sequence: &str,
@@ -325,14 +328,19 @@ fn outline_audit_with_master(
     let export_checks = Features {
         weight_masters: features.weight_masters.clone(),
         intermediate_masters: features.intermediate_masters.clone(),
+        optical_size: features.optical_size,
+        location_masters: features.location_masters.clone(),
         glyph_metrics: features.glyph_metrics.clone(),
         components: features.components.clone(),
         base_anchors: features.base_anchors.clone(),
         mark_anchors: features.mark_anchors.clone(),
+        width_axis: features.width_axis,
+        slant_axis: features.slant_axis,
         true_type_bearings: features.true_type_bearings,
         ..Default::default()
     };
-    let unbuilt = (!features.glyph_metrics.is_empty()
+    let unbuilt = (!features.location_masters.is_empty()
+        || !features.glyph_metrics.is_empty()
         || [&features.components, &features.base_anchors, &features.mark_anchors].iter().any(|text| !text.trim().is_empty()))
     .then(|| Letters {
         baseline: letters.baseline,
@@ -345,6 +353,8 @@ fn outline_audit_with_master(
     let masters = Features {
         weight_masters: features.weight_masters.clone(),
         intermediate_masters: features.intermediate_masters.clone(),
+        optical_size: features.optical_size,
+        location_masters: features.location_masters.clone(),
         ..Default::default()
     };
     // This reads the rules alone. The comparison reports a master without an advance on its glyph.
@@ -405,8 +415,8 @@ fn outline_audit_with_master(
         if !features.glyph_metrics.is_empty() && (weight_error.is_some() || masters.validate_draft(&mut unbuilt, auto_space).is_ok()) {
             place_metric_glyphs(&mut unbuilt, features, &placeable, &mut issues);
         }
-        // When nothing else stops export, its checks at the custom bearings decide whether the settings export.
-        if exports && let Err(error) = export_checks.apply(&mut unbuilt) {
+        // When nothing else stops export, check the outlines at their export positions.
+        if exports && let Err(error) = check_export_outlines(export_checks, unbuilt, &mut issues) {
             match error_glyph(&error).filter(|ch| indices.contains_key(ch)) {
                 Some(ch) => issues.add_error(ch, &error),
                 None => component_error = Some(error),
@@ -421,6 +431,14 @@ fn outline_audit_with_master(
         .collect();
     issues.sort_by(|a, b| (a.index, &a.message, &a.detail).cmp(&(b.index, &b.message, &b.detail)));
     Ok((OutlineAudit { issues, named_issues, variation_error, weight_error, component_error }, master_view))
+}
+
+fn check_export_outlines(checks: Features, mut letters: Letters, issues: &mut Issues) -> Result<(), String> {
+    checks.apply(&mut letters)?;
+    for (ch, error) in crate::font_opentype::optical_variation_errors(&letters) {
+        issues.add_error(ch, &error);
+    }
+    Ok(())
 }
 
 /// Audit named and nominal artwork with the same source traversal, then return the nominal data for
@@ -901,8 +919,7 @@ fn compare_masters(letters: &mut Letters, components: &Components, issues: &mut 
     let usable = |ch: char| usable.contains(&ch);
     let mut skipped = Vec::new();
     let mut errors = Vec::new();
-    let bases: Vec<char> = letters.plan.masters.keys().copied().collect();
-    for base in bases {
+    for base in letters.plan.family_bases() {
         // Export rejects a spacing glyph whose weight master has no advance. Its other masters are still compared.
         // The advance of a recipe that was not built, or of an artboard with an invalid size, is unknown.
         let advance = |ch: char| {
@@ -935,7 +952,7 @@ fn compare_masters(letters: &mut Letters, components: &Components, issues: &mut 
                 skipped.push((base, message, rules.join(" ")));
             }
         }
-        if letters.plan.masters.contains_key(&base)
+        if letters.plan.weight_sources(base).next().is_some()
             && let Err(error) = crate::font_opentype::check_weight_masters(letters, base)
         {
             errors.push((base, error));
@@ -994,11 +1011,21 @@ pub(crate) fn command(session: &mut crate::Session, p: &Value) -> crate::Result<
         Some(Value::Object(features)) => {
             if features.keys().any(|key| {
                 !TEXT_FEATURES.iter().any(|(name, _)| name == key)
-                    && !matches!(key.as_str(), "intermediateMasters" | "glyphMetrics" | "trueTypeBearings" | "variationSequences")
+                    && !matches!(
+                        key.as_str(),
+                        "intermediateMasters"
+                            | "opticalSize"
+                            | "locationMasters"
+                            | "glyphMetrics"
+                            | "trueTypeBearings"
+                            | "widthAxis"
+                            | "slantAxis"
+                            | "variationSequences"
+                    )
             }) {
                 return Err(bad(
                     CMD,
-                    "The audit accepts only weightMasters, intermediateMasters, glyphMetrics, components, baseAnchors, markAnchors, trueTypeBearings and variationSequences as features.",
+                    "The audit accepts only weightMasters, intermediateMasters, opticalSize, locationMasters, glyphMetrics, components, baseAnchors, markAnchors, trueTypeBearings, widthAxis, slantAxis and variationSequences as features.",
                 ));
             }
             Some(features)
@@ -1044,6 +1071,14 @@ pub(crate) fn command(session: &mut crate::Session, p: &Value) -> crate::Result<
             features.intermediate_masters = serde_json::from_value(value.clone())
                 .map_err(|_| bad(CMD, "intermediateMasters must map weights from 401 to 899 to master rules."))?;
         }
+        if let Some(value) = source.get("opticalSize") {
+            features.optical_size =
+                serde_json::from_value(value.clone()).map_err(|_| bad(CMD, "opticalSize must be a whole number of points from 1 to 1,000."))?;
+        }
+        if let Some(value) = source.get("locationMasters") {
+            features.location_masters = serde_json::from_value(value.clone())
+                .map_err(|_| bad(CMD, "locationMasters must be a list of weight, opticalSize and rules entries."))?;
+        }
         if let Some(value) = source.get("glyphMetrics") {
             features.glyph_metrics =
                 serde_json::from_value(value.clone()).map_err(|_| bad(CMD, "glyphMetrics must map characters to an advance and a left bearing."))?;
@@ -1052,6 +1087,13 @@ pub(crate) fn command(session: &mut crate::Session, p: &Value) -> crate::Result<
             features.variation_sequences = serde_json::from_value(value.clone())
                 .map_err(|_| bad(CMD, "variationSequences must be a list of base, selector and optional glyph mappings."))?;
         }
+        let axis = |key, error| match source.get(key) {
+            None => Ok(false),
+            Some(Value::Bool(value)) => Ok(*value),
+            Some(_) => Err(bad(CMD, error)),
+        };
+        features.width_axis = axis("widthAxis", "widthAxis must be a boolean.")?;
+        features.slant_axis = axis("slantAxis", "slantAxis must be a boolean.")?;
         features.true_type_bearings = match source.get("trueTypeBearings") {
             None | Some(Value::Null) => None,
             Some(Value::Bool(value)) => Some(*value),
@@ -1071,6 +1113,7 @@ pub(crate) fn command(session: &mut crate::Session, p: &Value) -> crate::Result<
 mod tests {
     use super::*;
     use craft_geom::shapes;
+    use vectorcraft_color::{Gradient, GradientPaint, Paint};
     use vectorcraft_doc::{Appearance, Node};
 
     fn glyph_doc(names: &[&str], paths: Vec<PathData>) -> crate::Result<Document> {
@@ -1108,6 +1151,349 @@ mod tests {
 
     fn audit(doc: &Document, auto_space: bool, features: &Features) -> crate::Result<OutlineAudit> {
         outline_audit(doc, "", 800, auto_space, 50, features).map_err(|error| bad("audit", error))
+    }
+
+    /// The drawing with its first artboard as the glyph O at `board`.
+    fn with_board(doc: &Document, board: Rect) -> Document {
+        let mut doc = doc.clone();
+        doc.artboards.truncate(1);
+        doc.artboards[0].name = "O".into();
+        doc.artboards[0].rect = board;
+        doc
+    }
+
+    /// The box of all the art in `doc`.
+    fn art_box(doc: &Document) -> crate::Result<Rect> {
+        doc.layers.iter().filter_map(|layer| layer.geometric_bounds()).reduce(|a, b| a.union(b)).ok_or_else(|| bad("audit", "Expected art."))
+    }
+
+    /// Type reaches as far as its letters do, also turned, in an area and in perspective, so Create Outlines does not
+    /// change whether it is reported as outside its artboard.
+    #[test]
+    fn audit_measures_live_type_by_its_letters() -> crate::Result<()> {
+        let cases = [
+            ("level", json!({"x": 430, "y": 400, "text": "O", "size": 100})),
+            ("turned", json!({"x": 430, "y": 400, "text": "O", "size": 100, "rotation": 45})),
+            ("area", json!({"x": 430, "y": 300, "text": "O", "size": 100, "area": {"width": 300, "height": 200}})),
+            ("perspective", json!({"x": 430, "y": 400, "text": "O", "size": 100})),
+        ];
+        for (case, text) in cases {
+            let mut session = crate::Session::new();
+            session.execute("file.new", &json!({"width": 800, "height": 600}))?;
+            let id = session.execute("text.create", &text)?["id"].clone();
+            if case == "perspective" {
+                session.execute("perspective.grid.preset", &json!({"kind": 2}))?;
+                session.execute("perspective.attach", &json!({"ids": [id], "plane": "right"}))?;
+            }
+            session.execute("select.set", &json!({"ids": [id]}))?;
+            let live = Document::clone(&session.doc()?.doc);
+            session.execute("type.createOutlines", &json!({}))?;
+            let outlined = Document::clone(&session.doc()?.doc);
+            let (layout, letters) = (art_box(&live)?, art_box(&outlined)?);
+            let holds = letters.inflate(1., 1.);
+            assert_ne!(holds.union(layout), holds, "{case}: the layout box {layout:?} reaches past {holds:?}");
+            let cuts = Rect { x1: letters.x1 - 1., ..holds };
+            let node = live.layers[0].children().and_then(|children| children.first()).ok_or_else(|| bad("audit", "Expected type."))?;
+            assert_eq!(node.projection().is_some(), case == "perspective", "{case}");
+            for (state, doc) in [("live", &live), ("outlined", &outlined)] {
+                let fits = audit(&with_board(doc, holds), false, &Features::default())?;
+                assert!(!messages(&fits, 'O').contains(&OUTSIDE), "{case}, {state}: the letters fit {holds:?}");
+                assert_eq!(messages(&fits, 'O').contains(&"Convert the artwork to paths."), state == "live", "{case}, {state}");
+                let passes = audit(&with_board(doc, cuts), false, &Features::default())?;
+                assert!(messages(&passes, 'O').contains(&OUTSIDE), "{case}, {state}: the letters pass the right edge of {cuts:?}");
+            }
+        }
+        Ok(())
+    }
+
+    /// The painted frame of area type becomes a path as well, so it counts. A frame without paint does not.
+    #[test]
+    fn audit_measures_the_painted_frame_of_area_type() -> crate::Result<()> {
+        let mut session = crate::Session::new();
+        session.add_document(Document::new(600., 1000.), None);
+        let area = json!({"x": 100, "y": 100, "text": "O", "size": 100, "area": {"width": 300, "height": 200}});
+        session.execute("text.create", &area)?;
+        let plain = Document::clone(&session.doc()?.doc);
+        let id = plain.layers[0].children().and_then(|children| children.first()).ok_or_else(|| bad("audit", "Expected type."))?.id;
+        let mut gradient = Gradient::default();
+        for stop in &mut gradient.stops {
+            stop.opacity = 0.;
+        }
+        let transparent = Appearance::basic(Paint::Gradient(Box::new(GradientPaint::new(gradient))), Paint::None, 0.);
+        // Holds the letter and the middle of the frame, but not the right part of the frame.
+        let board = Rect::new(50., 50., 350., 350.);
+        for (case, paint, outside) in
+            [("no paint", None, false), ("transparent", Some(transparent), false), ("painted", Some(Appearance::default_art()), true)]
+        {
+            let mut doc = with_board(&plain, board);
+            if let Some(vectorcraft_doc::NodeKind::Text(text)) = doc.node_mut(id).map(|node| &mut node.kind) {
+                text.type_path_paint = paint.map(Box::new);
+            }
+            let found = audit(&doc, false, &Features::default())?;
+            assert_eq!(messages(&found, 'O').contains(&OUTSIDE), outside, "{case}: {:?}", found.issues);
+        }
+        Ok(())
+    }
+
+    /// Type belongs to the artboard its letters are on, for the check and for the letters of the font. A painted frame
+    /// belongs to the artboard it is centered on, as the path that Create Outlines makes of it does.
+    #[test]
+    fn area_type_belongs_to_the_glyph_its_letters_are_on() -> crate::Result<()> {
+        const CONVERT: &str = "Convert the artwork to paths.";
+        let mut session = crate::Session::new();
+        session.add_document(glyph_doc(&["A", "B"], vec![])?, None);
+        // The middle of the frame is on B, and its letter is on A.
+        let area = json!({"x": 100, "y": 100, "text": "O", "size": 100, "area": {"width": 1140, "height": 200}});
+        session.execute("text.create", &area)?;
+        let mut doc = Document::clone(&session.doc()?.doc);
+        let drawn = |doc: &Document| {
+            let letters = crate::font_letters::letters(doc, "", "").map_err(|error| bad("audit", error))?;
+            crate::Result::Ok(letters.iter().filter(|letter| letter.drawn).map(|letter| letter.character).collect::<String>())
+        };
+        let found = audit(&doc, false, &Features::default())?;
+        assert_eq!(messages(&found, 'A'), [CONVERT]);
+        assert_eq!(messages(&found, 'B'), [NO_OUTLINE]);
+        assert_eq!(drawn(&doc)?, "A");
+
+        let id = doc.layers[0].children().and_then(|children| children.first()).ok_or_else(|| bad("audit", "Expected type."))?.id;
+        if let Some(vectorcraft_doc::NodeKind::Text(text)) = doc.node_mut(id).map(|node| &mut node.kind) {
+            text.type_path_paint = Some(Box::new(Appearance::default_art()));
+        }
+        let found = audit(&doc, false, &Features::default())?;
+        for ch in ['A', 'B'] {
+            assert!(messages(&found, ch).contains(&CONVERT), "{ch}: {:?}", found.issues);
+        }
+        assert_eq!(drawn(&doc)?, "AB");
+        Ok(())
+    }
+
+    /// Letters of one type object on two artboards belong to both glyphs, also when their middle is between the artboards.
+    #[test]
+    fn each_letter_of_live_type_belongs_to_the_glyph_it_is_on() -> crate::Result<()> {
+        let typed = |x: f64| -> crate::Result<Document> {
+            let mut session = crate::Session::new();
+            session.add_document(glyph_doc(&["A", "B"], vec![])?, None);
+            session.execute("text.create", &json!({"x": x, "y": 600, "text": "OO", "size": 400}))?;
+            Ok(Document::clone(&session.doc()?.doc))
+        };
+        let letters = |doc: &Document| match doc.layers[0].children().and_then(|children| children.first()).map(|node| &node.kind) {
+            Some(vectorcraft_doc::NodeKind::Text(text)) => {
+                text.ink().flatten().map(|ink| text.xf.transform_rect_bbox(ink)).ok_or_else(|| bad("audit", "Expected letters."))
+            }
+            _ => Err(bad("audit", "Expected type.")),
+        };
+        // Centered on the gap, which is from 600 to 640.
+        let doc = typed(620. - letters(&typed(0.)?)?.center().x)?;
+        let middle = letters(&doc)?.center();
+        assert!(doc.artboards.iter().all(|board| !board.rect.contains(middle)), "{middle:?} is between the artboards");
+        let found = audit(&doc, false, &Features::default())?;
+        for ch in ['A', 'B'] {
+            assert_eq!(messages(&found, ch), ["Convert the artwork to paths."], "{ch}");
+        }
+        Ok(())
+    }
+
+    /// The painted run contributes the same glyph artwork wherever the artboard edge falls after it.
+    #[test]
+    fn audit_skips_unpainted_letters_when_live_type_crosses_artboards() -> crate::Result<()> {
+        let mut session = crate::Session::new();
+        session.add_document(glyph_doc(&["A", "B"], vec![])?, None);
+        session.execute("text.create", &json!({"x": 100, "y": 600, "text": "OO", "size": 400}))?;
+        let mut doc = Document::clone(&session.doc()?.doc);
+        let id = doc.layers[0].children().and_then(|children| children.first()).ok_or_else(|| bad("audit", "Expected type."))?.id;
+        let Some(vectorcraft_doc::NodeKind::Text(text)) = doc.node_mut(id).map(|node| &mut node.kind) else {
+            return Err(bad("audit", "Expected type."));
+        };
+        let painted = text.first_style();
+        let unpainted = vectorcraft_doc::CharStyle { fill: Paint::None, ..painted.clone() };
+        text.runs = vec![vectorcraft_doc::TextRun::new("O", painted), vectorcraft_doc::TextRun::new("O", unpainted)];
+        let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), text);
+        let [left, right] = layout.glyphs.as_slice() else { return Err(bad("audit", "Expected two letters.")) };
+        let left = (text.xf * &left.outline).bounding_box();
+        let right = (text.xf * &right.outline).bounding_box();
+        // Between the letters, through the unpainted letter, and past both letters.
+        for edge in [f64::midpoint(left.x1, right.x0), right.center().x, right.x1 + 10.] {
+            doc.artboards[0].rect.x1 = edge;
+            doc.artboards[1].rect.x0 = edge;
+            let found = audit(&doc, false, &Features::default())?;
+            assert_eq!(messages(&found, 'A'), ["Convert the artwork to paths."]);
+            assert_eq!(messages(&found, 'B'), [NO_OUTLINE]);
+            let symbols = doc.symbol_boxes();
+            let mut sources = outline_sources(&doc, &symbols, |_| {}, |source, _| source.bounds);
+            assert!(sources.next().is_some_and(|bounds| bounds.x1 < right.x0), "artboard edge at {edge}");
+            assert!(sources.next().is_none());
+        }
+        // A fill on the layer paints both letters, so both glyphs need it expanded. An effect of the layer paints neither.
+        let expand = "Expand group and layer appearances, traces, compound shapes and effects and flatten masks before exporting.";
+        let edge = f64::midpoint(left.x1, right.x0);
+        doc.artboards[0].rect.x1 = edge;
+        doc.artboards[1].rect.x0 = edge;
+        let mut effect = Appearance::default();
+        effect.effects.push(vectorcraft_doc::Effect { id: "stylize.dropShadow".into(), params: json!({}), visible: true });
+        let layer = doc.layers[0].id;
+        for (appearance, unpainted) in [(Appearance::default_art(), expand), (effect, NO_OUTLINE)] {
+            doc.node_mut(layer).ok_or_else(|| bad("audit", "Expected a layer."))?.appearance = appearance.into();
+            let found = audit(&doc, false, &Features::default())?;
+            assert_eq!(messages(&found, 'A'), [expand]);
+            assert_eq!(messages(&found, 'B'), [unpainted]);
+        }
+        Ok(())
+    }
+
+    /// Blank type still has to go before export, but it has no letters that could be outside.
+    #[test]
+    fn audit_does_not_place_blank_type_outside_its_artboard() -> crate::Result<()> {
+        let mut session = crate::Session::new();
+        session.add_document(Document::new(600., 1000.), None);
+        session.execute("text.create", &json!({"x": 100, "y": 100, "text": "   ", "size": 100}))?;
+        let doc = &session.doc()?.doc;
+        let layout = art_box(doc)?;
+        let quarter = layout.height() / 4.;
+        assert!(quarter > 0., "blank type has a line height: {layout:?}");
+        // The layout box passes the top and the bottom edge.
+        let board = Rect::new(layout.x0 - 50., layout.y0 + quarter, layout.x1 + 50., layout.y1 - quarter);
+        assert_eq!(messages(&audit(&with_board(doc, board), false, &Features::default())?, 'O'), ["Convert the artwork to paths."]);
+        Ok(())
+    }
+
+    #[test]
+    fn audit_compares_the_masters_of_an_optical_size() -> crate::Result<()> {
+        let doc = glyph_doc(
+            &["A", "B", "C"],
+            vec![
+                shapes::rectangle(Rect::new(100., 100., 300., 300.)),
+                polygon(&[(740., 100.), (960., 100.), (960., 340.)]),
+                shapes::rectangle(Rect::new(1400., 100., 1500., 300.)),
+            ],
+        )?;
+        let mut session = crate::Session::new();
+        session.add_document(doc, None);
+        let master = |optical_size: u16, rules: &str| json!({"opticalSize": optical_size, "rules": rules});
+        let mut run = |features: Value| session.execute("document.auditFontOutlines", &json!({"features": features, "masterCharacter": "A"}));
+        let report = run(json!({"locationMasters": [master(8, "A=B"), master(72, "A=C")]}))?;
+        assert!(report["weightError"].is_null(), "{report}");
+        let issues: Vec<_> = report["issues"].as_array().into_iter().flatten().filter(|issue| issue["character"] == "A").collect();
+        assert_eq!(issues.len(), 1, "only the triangle differs from the regular drawing: {report}");
+        assert_eq!(report["masterCompatibility"]["comparison"]["character"], "B");
+        let matching = run(json!({"locationMasters": [master(72, "A=C")]}))?;
+        assert_eq!(matching["issues"], json!([]), "{matching}");
+        // The size of the regular drawings cannot have masters of its own.
+        assert!(run(json!({"opticalSize": 72, "locationMasters": [master(72, "A=C")]})).is_err());
+        Ok(())
+    }
+
+    const CORNER_ADVANCE: &str = "Add a master where a weight and an optical size combine. The other masters leave this glyph no advance there.";
+    const CORNER_OUTLINE: &str =
+        "Add a master where a weight and an optical size combine. The other masters move the outline of this glyph too far there.";
+    const CORNER: &str = "weight 900, optical size 72";
+
+    fn run_audit_command(doc: Document, params: Value) -> crate::Result<OutlineAudit> {
+        let mut session = crate::Session::new();
+        session.add_document(doc, None);
+        let report = session.execute("document.auditFontOutlines", &params)?;
+        serde_json::from_value(report).map_err(|error| bad("audit", error.to_string()))
+    }
+
+    fn optical_corner_features() -> Features {
+        Features {
+            weight_masters: "A=B".into(),
+            location_masters: vec![crate::font_opentype::LocationMaster { weight: 400, optical_size: 72, rules: "A=C".into() }],
+            ..Default::default()
+        }
+    }
+
+    fn corner_artboards(names: &[&str], advances: [u16; 3]) -> crate::Result<Document> {
+        let paths = (0..3)
+            .map(|index| {
+                let x = f64::from(index) * 640.;
+                shapes::rectangle(Rect::new(x + 20., 100., x + 120., 300.))
+            })
+            .collect();
+        let mut doc = glyph_doc(names, paths)?;
+        for (board, advance) in doc.artboards.iter_mut().zip(advances) {
+            board.rect.x1 = board.rect.x0 + f64::from(advance);
+        }
+        Ok(doc)
+    }
+
+    fn assert_variation_issue(audit: OutlineAudit, message: &str, detail: &str) {
+        assert_eq!(audit.issues.len(), 1, "{audit:?}");
+        let issue = &audit.issues[0];
+        assert_eq!((issue.character, issue.message.as_str(), issue.detail.as_str()), ('A', message, detail));
+    }
+
+    #[test]
+    fn audit_reports_the_same_undrawn_corner_as_export() -> crate::Result<()> {
+        let incomplete = corner_artboards(&["A", "B", "C", "D"], [600, 200, 200])?;
+        let mut doc = incomplete.clone();
+        doc.artboards.truncate(3);
+        let mut features = optical_corner_features();
+        assert_eq!(export_error(&doc, false, &features), Some(format!("{CORNER_ADVANCE}\nA {CORNER}")));
+        let run = |doc, features: &Features| {
+            run_audit_command(doc, json!({"features": {"weightMasters": features.weight_masters, "locationMasters": features.location_masters}}))
+        };
+        assert_variation_issue(run(doc, &features)?, CORNER_ADVANCE, CORNER);
+        features.location_masters.push(crate::font_opentype::LocationMaster { weight: 900, optical_size: 72, rules: "A=D".into() });
+        assert_eq!(messages(&run(incomplete, &features)?, 'A'), [MASTER_SKIPPED]);
+        Ok(())
+    }
+
+    #[test]
+    fn audit_checks_optical_variations_at_custom_bearings() -> crate::Result<()> {
+        let doc = corner_artboards(&["A", "B", "C"], [600; 3])?;
+        let mut features = optical_corner_features();
+        assert_eq!(export_error(&doc, false, &features), None);
+        features.glyph_metrics = [('A', -15000), ('B', 15000), ('C', 15000)]
+            .map(|(ch, left_bearing)| (ch, crate::font_opentype::GlyphMetrics { advance: 600, left_bearing }))
+            .into();
+        assert_eq!(export_error(&doc, false, &features), Some(format!("{CORNER_OUTLINE}\nA {CORNER}")));
+        let report = run_audit_command(
+            doc,
+            json!({"features": {
+                "weightMasters": features.weight_masters, "locationMasters": features.location_masters, "glyphMetrics": features.glyph_metrics,
+            }}),
+        )?;
+        assert_variation_issue(report, CORNER_OUTLINE, CORNER);
+        Ok(())
+    }
+
+    #[test]
+    fn audit_checks_the_narrow_end_with_the_saved_width_axis() -> crate::Result<()> {
+        let mut doc = corner_artboards(&["A", "B", "C"], [601, 299, 303])?;
+        let mut features = optical_corner_features();
+        assert_eq!(export_error(&doc, false, &features), None);
+        features.width_axis = true;
+        assert_eq!(export_error(&doc, false, &features), Some(format!("{CORNER_ADVANCE}\nA {CORNER}")));
+        doc.unknown.insert(KEY.into(), json!({"features": features}));
+        assert_variation_issue(run_audit_command(doc, json!({}))?, CORNER_ADVANCE, CORNER);
+        Ok(())
+    }
+
+    #[test]
+    fn audit_checks_the_truetype_variation_limit() -> crate::Result<()> {
+        let rect = |x, right, top| shapes::rectangle(Rect::new(x + 20., top, x + right, 500.));
+        let doc = glyph_doc(&["A", "B", "C"], vec![rect(0., 200., 200.), rect(640., 300., 100.), rect(1280., 100., 300.)])?;
+        let location_masters = (13..=28)
+            .map(|optical_size| crate::font_opentype::LocationMaster {
+                weight: 400,
+                optical_size,
+                rules: if optical_size.is_multiple_of(2) { "A=B" } else { "A=C" }.into(),
+            })
+            .collect();
+        let mut features = Features { location_masters, ..Default::default() };
+        let message = "Use fewer masters for this glyph, or turn off the width or slant axis.";
+        assert_eq!(export_error(&doc, false, &features), None);
+        for (width_axis, slant_axis) in [(true, false), (false, true)] {
+            features.width_axis = width_axis;
+            features.slant_axis = slant_axis;
+            assert_eq!(export_error(&doc, false, &features), Some(format!("{message}\nA")));
+            let report = run_audit_command(
+                doc.clone(),
+                json!({"features": {"locationMasters": features.location_masters, "widthAxis": width_axis, "slantAxis": slant_axis}}),
+            )?;
+            assert_variation_issue(report, message, "");
+        }
+        Ok(())
     }
 
     #[test]
@@ -1292,6 +1678,11 @@ mod tests {
             json!({"features": {"ligatures": "fi=A"}}),
             json!({"features": {"components": 3}}),
             json!({"features": {"intermediateMasters": {"500": 3}}}),
+            json!({"features": {"opticalSize": 1.5}}),
+            json!({"features": {"widthAxis": "yes"}}),
+            json!({"features": {"slantAxis": 1}}),
+            json!({"features": {"locationMasters": {"8": "A=B"}}}),
+            json!({"features": {"locationMasters": [{"weight": 400, "rules": "A=B"}]}}),
             json!({"features": []}),
             json!({"pairs": ""}),
             json!([]),
@@ -1672,7 +2063,15 @@ mod tests {
             mark_anchors: r"\u{0301}=top:100:0".into(),
             ..Default::default()
         };
-        assert!(audit(&doc, false, &marked)?.issues.is_empty());
+        let found = audit(&doc, false, &marked)?;
+        assert!(found.issues.is_empty());
+        assert_eq!(found.component_error, None);
+        for (width_axis, slant_axis) in [(true, false), (false, true), (true, true)] {
+            let switched = Features { width_axis, slant_axis, ..marked.clone() };
+            let found = audit(&doc, false, &switched)?;
+            assert!(found.issues.is_empty());
+            assert_eq!(found.component_error.as_deref(), Some("Turn off the width and slant axes to position combining marks."));
+        }
         let wide = crate::font_opentype::GlyphMetrics { advance: 300, left_bearing: 0 };
         let found = audit(&doc, false, &Features { glyph_metrics: [('\u{301}', wide)].into(), ..marked })?;
         assert!(messages(&found, '\u{301}').contains(&"Use an advance of 0 for a positioned combining mark."), "{:?}", found.issues);

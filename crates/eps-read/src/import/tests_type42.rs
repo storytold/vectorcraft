@@ -131,6 +131,56 @@ fn type_in_a_carried_type42_font_draws_with_the_files_glyphs() {
     assert!((o[1] - o[0] - 50.0 * wh).abs() < 0.05, "{o:?}");
 }
 
+/// A program that shows `ch`, a box `width` wide, in a font program of its own for `/Plain42`
+/// with license flags `fs_type`, `y` up the page.
+fn boxed_in_plain42(ch: char, width: f64, fs_type: u16, y: u32) -> String {
+    use vectorcraft_text::{FileFontInfo, FileGlyph, build_file_font};
+
+    let info = FileFontInfo { family: "Plain42".into(), style: "Regular".into(), fs_type: Some(fs_type), ..Default::default() };
+    let outline = kurbo::Shape::to_path(&kurbo::Rect::new(50.0, 0.0, width, 700.0), 0.1);
+    let mut data = build_file_font(&info, &[FileGlyph { ch, outline, advance: 800.0 }]).unwrap();
+    let gid = FontRef::new(&data).unwrap().charmap().map(ch).unwrap().to_u32();
+    // The last byte of a string of odd length isn't part of the font.
+    data.resize(data.len().next_multiple_of(2), 0);
+    let hex: String = data.iter().map(|b| format!("{b:02x}")).collect();
+    format!("{} /Plain42 findfont 50 scalefont setfont 10 {y} moveto (\\001) show\n", font_of(&format!("<{hex}>"), &[gid]))
+}
+
+/// Two font programs of one family and style share one kept font, and its license flags are the
+/// stricter of theirs whichever the file shows first. A program whose glyph the kept font can't
+/// take, which is drawn as outlines, or that shows only spaces leaves the flags as they were.
+#[test]
+fn two_type42_programs_of_one_font_keep_the_stricter_license() {
+    use vectorcraft_text::embed::Embedding;
+
+    let (editable, restricted, whole) = (0x0008, 0x0002, 0x0100);
+    for (first, second, shown, outlined, want) in [
+        (('H', 400.0, editable), ('I', 300.0, restricted), "HI", 0, Embedding::Forbidden),
+        (('H', 400.0, restricted), ('I', 300.0, editable), "HI", 0, Embedding::Forbidden),
+        (('H', 400.0, editable), ('I', 300.0, whole), "HI", 0, Embedding::Whole),
+        (('H', 400.0, editable), ('I', 300.0, editable), "HI", 0, Embedding::Subset),
+        // The glyph the kept font has already.
+        (('H', 400.0, editable), ('H', 400.0, restricted), "HH", 0, Embedding::Forbidden),
+        // Another glyph for its character.
+        (('H', 400.0, editable), ('H', 300.0, restricted), "H", 1, Embedding::Subset),
+        // Nothing but a space, after the type and before it.
+        (('H', 400.0, editable), (' ', 300.0, restricted), "H", 0, Embedding::Subset),
+        ((' ', 300.0, restricted), ('H', 400.0, editable), "H", 0, Embedding::Subset),
+    ] {
+        let program = |(ch, width, fs_type), y| boxed_in_plain42(ch, width, fs_type, y);
+        let r = read(&(program(first, 10) + &program(second, 55)));
+        let paths = all(&r.document).iter().filter(|n| matches!(n.kind, NodeKind::Path { .. })).count();
+        assert_eq!(paths, outlined, "{first:?} {second:?}");
+        let texts = texts(&r);
+        assert_eq!(texts.iter().map(TextObject::plain_text).collect::<String>(), shown, "{:?}", r.warnings);
+        let keys: std::collections::BTreeSet<&str> =
+            texts.iter().flat_map(|t| &t.file_fonts.as_ref().unwrap().fonts).map(|f| f.key.as_str()).collect();
+        let [key] = keys.into_iter().collect::<Vec<_>>()[..] else { panic!("{shown}: one font is kept for both programs") };
+        let face = vectorcraft_text::FontDb::global().keep_file_font(&r.document.images[key]).unwrap();
+        assert_eq!(face.embedding(), want, "{shown}");
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn a_document_folder_family_does_not_discard_type42_glyphs() {
@@ -184,6 +234,73 @@ fn named_fonts_take_the_show_operators_spacing() {
     let r = read("/Helvetica findfont 20 scalefont setfont 10 20 moveto (AB) show");
     let t = texts(&r);
     assert!(t[0].runs.len() == 1 && t[0].runs[0].style.tracking == 0.0, "{:?}", t[0].runs);
+}
+
+/// `show` moves by each character's own width (PLRM 3rd ed., §5.4) and `stringwidth` and `charpath`
+/// measure by it, so type in a font the file only names is as wide as its letters shown one by one (#14328), and
+/// what follows it stays where the file puts it. Type the font has no kerning for stays automatic.
+#[test]
+fn type_in_a_named_font_is_not_kerned() {
+    let widths: Vec<f64> = "AVAToYo".chars().map(|c| 50.0 * glyph(c).1).collect();
+    let set = "/SourceSans3-Regular findfont 50 scalefont setfont 10 20 moveto";
+    let r = read(&format!("{set} (AVAToYo) show"));
+    let t = texts(&r);
+    let style = &t[0].runs[0].style;
+    assert_eq!((t[0].runs.len(), style.tracking, style.kerning), (1, 0.0, Some(0.0)));
+    let o = origins(&t[0]);
+    assert_eq!(o.len(), widths.len());
+    assert!(o.windows(2).zip(&widths).all(|(o, w)| (o[1] - o[0] - w).abs() < 0.05), "{o:?} {widths:?}");
+
+    let one_by_one = "(AVAToYo) { 1 string dup 0 4 -1 roll put";
+    let same = |whole: &str, each: &str| super::tests::check(&format!("{set} {whole} {set} {each} sub abs 0.01 lt"));
+    same("(AVAToYo) stringwidth pop", &format!("0 {one_by_one} stringwidth pop add }} forall"));
+    let at = "currentpoint pop grestore";
+    same(&format!("gsave nulldevice (AVAToYo) show {at}"), &format!("gsave nulldevice {one_by_one} show }} forall {at}"));
+    let right = "pathbbox pop exch pop exch pop newpath";
+    same(&format!("(AVAToYo) false charpath {right}"), &format!("{one_by_one} false charpath }} forall {right}"));
+
+    let r = read(&format!("{set} (HIH) show"));
+    assert_eq!(texts(&r)[0].runs[0].style.kerning, None);
+}
+
+/// Letters the file spaces by hand stand where it puts them. Those placed as the font kerns them
+/// keep the font's kerning and take no tracking; evenly spaced ones share one tracking value.
+#[test]
+fn hand_spaced_letters_take_the_kerning_they_follow() {
+    let set = "/SourceSans3-Regular findfont 50 scalefont setfont 10 20 moveto";
+    let style = vectorcraft_doc::CharStyle { font_family: "Source Sans 3".into(), size: 50.0, ..Default::default() };
+    let kerned = |text: &str| -> Vec<f64> {
+        let t = TextObject::point(craft_geom::Point::ZERO, text, style.clone());
+        vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t).glyphs.iter().map(|g| g.advance).collect()
+    };
+    let spaced = |text: &str, moves: &[f64]| {
+        let list: String = moves.iter().map(|m| format!("{m} ")).collect();
+        let r = read(&format!("{set} ({text}) [{list}] xshow"));
+        let t = texts(&r)[0].clone();
+        let o = origins(&t);
+        assert_eq!(o.len(), moves.len());
+        assert!(o.windows(2).zip(moves).all(|(o, m)| (o[1] - o[0] - m).abs() < 0.05), "{o:?} {moves:?}");
+        t
+    };
+    for text in ["AVAToYo", "AV"] {
+        let t = spaced(text, &kerned(text));
+        assert_eq!((t.runs.len(), t.runs[0].style.kerning), (1, None), "{:?}", t.runs);
+    }
+    // One letter moved from where the font's kerning, then its widths, would put it.
+    let mut some = kerned("AVAToYo");
+    some[1] += 5.0;
+    assert_eq!(spaced("AVAToYo", &some).runs[0].style.kerning, None);
+    let widths: Vec<f64> = "AVAToYo".chars().map(|c| 50.0 * glyph(c).1).collect();
+    let mut odd = widths.clone();
+    odd[3] += 5.0;
+    assert_eq!(spaced("AVAToYo", &odd).runs[0].style.kerning, Some(0.0));
+
+    let r = read(&format!("{set} 6 0 (AVAToYo) ashow"));
+    let t = texts(&r);
+    assert_eq!((t[0].runs.len(), t[0].runs[0].style.kerning), (1, Some(0.0)), "{:?}", t[0].runs);
+    let o = origins(&t[0]);
+    assert_eq!(o.len(), widths.len());
+    assert!(o.windows(2).zip(&widths).all(|(o, w)| (o[1] - o[0] - w - 6.0).abs() < 0.05), "{o:?} {widths:?}");
 }
 
 /// A character farther from the one before it than tracking reaches (ten ems on, one em back) is

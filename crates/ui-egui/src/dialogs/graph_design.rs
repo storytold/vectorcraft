@@ -25,13 +25,14 @@ use std::cell::RefCell;
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use craft::behavior::{DisplayOrder, ItemSource, Selection};
+use craft::behavior::{ColumnWidth, DisplayOrder, ItemSource, Selection};
 use craft::ui::buttons::Button;
 use craft::ui::contract::{Bind, Entry, Pad, Props as _, SelectMode, Show as _, ShowCollection as _, ShowContainer as _, Sizing, clicked};
 use craft::ui::dialog::{Dialog, DialogId, DialogResult, DialogStack, FieldRefusal, HeldAnswer, HeldOk, StackDialog, dialog_id};
 use craft::ui::display::{Picture, PictureSize, Text};
-use craft::ui::form::Field;
-use craft::ui::layout_components::{Row, Stack};
+use craft::ui::form::{Field, FieldGroup};
+use craft::ui::layout::CellAlign;
+use craft::ui::layout_components::{Grid, Stack};
 use craft::ui::list::{List, ListRow, ThumbSize};
 use craft::ui::patterns::form_dialogs::FormDialog;
 use craft::ui::pickers::Select;
@@ -49,6 +50,9 @@ use crate::VectorcraftApp;
 pub const DESIGN: &str = "graphDesign";
 pub const COLUMN: &str = "graphColumn";
 pub const MARKER: &str = "graphMarker";
+
+/// The design list, and the preview beside it or, in a narrow window, under it.
+const BESIDE: [ColumnWidth; 2] = [ColumnWidth::Content; 2];
 
 /// The rows the design list shows, empty or not, before it scrolls.
 const LIST_ROWS: u16 = 7;
@@ -582,8 +586,8 @@ struct Side<'a> {
     actions: &'a mut Vec<Action>,
 }
 
-/// The list of designs with a preview of the first one picked beside it; `under_list` and `under_preview` add the
-/// dialog's own rows below each, sharing `side`.
+/// The list of designs with a preview of the first one picked beside it, or under it where the window is too narrow
+/// for both; `under_list` and `under_preview` add the dialog's own rows below each, sharing `side`.
 fn picker<S>(
     ui: &mut egui::Ui,
     kind: Kind,
@@ -595,7 +599,7 @@ fn picker<S>(
 ) {
     let rows = lists.rows(kind);
     let source = Rows(&rows);
-    Row::new().show(ui, |ui, _| {
+    Grid::new(&BESIDE).cells(CellAlign::Top).show(ui, |ui, _| {
         Stack::new().show(ui, |ui, _| {
             design_list(kind, selection).show_items(ui, &source, &mut |key, _| row(key, lists));
             under_list(ui, selection, side);
@@ -637,22 +641,24 @@ fn column_options(ui: &mut egui::Ui, options: &mut ColumnOptions) {
         Entry::new(ColumnType::Repeating, tl!("Repeating").to_owned()),
         Entry::new(ColumnType::Sliding, tl!("Sliding").to_owned()),
     ];
-    Field::new(tl!("Column Type:").to_owned()).show(ui, |ui, _| {
-        Select::new(tl!("Column Type").to_owned(), Bind::bound(&mut options.column_type), &types).show(ui);
-    });
-    Field::new(tl!("Each Design Represents:").to_owned()).show(ui, |ui, _| {
-        let mut each = Some(options.each);
-        NumberField::new(tl!("Each Design Represents").to_owned(), Bind::bound(&mut each))
-            .range(EACH_RANGE)
-            .fixed_decimals(4)
-            .enabled(repeating)
-            .show(ui);
-        // A cleared field keeps the last number.
-        options.each = each.unwrap_or(options.each);
-    });
     let fractions = [Entry::new(Fractions::Chop, tl!("Chop Design").to_owned()), Entry::new(Fractions::Scale, tl!("Scale Design").to_owned())];
-    Field::new(tl!("For Fractions:").to_owned()).show(ui, |ui, _| {
-        Select::new(tl!("For Fractions").to_owned(), Bind::bound(&mut options.fractions), &fractions).enabled(repeating).show(ui);
+    FieldGroup::new(tl!("Graph Column")).show(ui, |ui, _| {
+        Field::new(tl!("Column Type:").to_owned()).show(ui, |ui, _| {
+            Select::new(tl!("Column Type").to_owned(), Bind::bound(&mut options.column_type), &types).show(ui);
+        });
+        Field::new(tl!("Each Design Represents:").to_owned()).show(ui, |ui, _| {
+            let mut each = Some(options.each);
+            NumberField::new(tl!("Each Design Represents").to_owned(), Bind::bound(&mut each))
+                .range(EACH_RANGE)
+                .fixed_decimals(4)
+                .enabled(repeating)
+                .show(ui);
+            // A cleared field keeps the last number.
+            options.each = each.unwrap_or(options.each);
+        });
+        Field::new(tl!("For Fractions:").to_owned()).show(ui, |ui, _| {
+            Select::new(tl!("For Fractions").to_owned(), Bind::bound(&mut options.fractions), &fractions).enabled(repeating).show(ui);
+        });
     });
 }
 
@@ -969,6 +975,26 @@ mod tests {
         for designs in [0, 1] {
             assert_eq!(list_height(designs), full, "{designs} designs");
         }
+    }
+
+    /// The buttons under the preview show their whole names in a narrow window, and work there.
+    #[test]
+    fn the_buttons_show_their_whole_names_in_a_narrow_window() {
+        use craft::ui::contract::Role;
+
+        use crate::tests::panel_harness::Panel;
+
+        let (app, _) = app_with_design();
+        let mut panel = Panel::new(crate::testing::windowed(app), crate::tests::picks::dialogs);
+        panel.exact_window(egui::vec2(420.0, 1200.0));
+        super::open_design(&mut panel.app()).unwrap();
+        for _ in 0..4 {
+            panel.frame();
+        }
+        panel.assert_whole(&[tl!("Rename"), tl!("Delete Design"), tl!("Paste Design"), tl!("Select Unused")], 420.0);
+        panel.click_role(tl!("Delete Design"), Role::BUTTON);
+        panel.frame();
+        assert_eq!(super::names(&panel.app()).unwrap(), [""; 0]);
     }
 
     /// The open dialog's fields, as automation lists them.

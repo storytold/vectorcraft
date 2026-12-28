@@ -37,21 +37,33 @@ pub(super) fn linear_rgb_ids(xml: &roxmltree::Document, tree: &usvg::Tree) -> Ha
     if linear.is_empty() {
         return linear;
     }
+    let copies = for_copies(tree, &named, |id| linear.contains(id).then_some(()));
+    linear.extend(copies.into_iter().map(|(id, ())| id));
+    linear
+}
+
+/// The ids of the copies usvg made of the gradients of the file, whose ids are `named`, each with
+/// what `own` gives for the id of the gradient it is a copy of: the ones with the same stops and
+/// geometry, when `own` gives one thing for all of them.
+pub(super) fn for_copies<T: Clone + PartialEq>(tree: &usvg::Tree, named: &HashSet<&str>, own: impl Fn(&str) -> Option<T>) -> Vec<(String, T)> {
     let gradients = || {
         let lin = tree.linear_gradients().iter().map(|g| (g.id(), signature(g, &[g.x1(), g.y1(), g.x2(), g.y2()])));
         let rad = tree.radial_gradients().iter().map(|g| (g.id(), signature(g, &[g.cx(), g.cy(), g.r().get(), g.fx(), g.fy(), g.fr().get()])));
         lin.chain(rad)
     };
-    // Each original gradient's look → whether all the originals that look so are linearRGB.
-    let mut by_look: HashMap<Vec<u32>, bool> = HashMap::new();
+    let mut by_look: HashMap<Vec<u32>, Option<T>> = HashMap::new();
     for (id, sig) in gradients().filter(|(id, _)| named.contains(id)) {
-        let is_linear = linear.contains(id);
-        by_look.entry(sig).and_modify(|v| *v &= is_linear).or_insert(is_linear);
+        let given = own(id);
+        by_look
+            .entry(sig)
+            .and_modify(|v| {
+                if *v != given {
+                    *v = None;
+                }
+            })
+            .or_insert_with(|| given.clone());
     }
-    let copies: Vec<String> =
-        gradients().filter(|(id, sig)| !named.contains(id) && by_look.get(sig) == Some(&true)).map(|(id, _)| id.to_string()).collect();
-    linear.extend(copies);
-    linear
+    gradients().filter(|(id, _)| !named.contains(id)).filter_map(|(id, sig)| Some((id.to_string(), by_look.get(&sig)?.clone()?))).collect()
 }
 
 /// What tells two usvg gradients apart but for their id, units and transform (what usvg changes
@@ -72,8 +84,8 @@ fn signature(g: &usvg::BaseGradient, geom: &[f32]) -> Vec<u32> {
 }
 
 /// `stops`, mixed in linear light: between each two stops, stops where the display-RGB line
-/// strays from the linear-light mix (opacity still mixes evenly). Spans with a moved midpoint
-/// (only our own export writes those, never with linearRGB) keep their midpoint unbaked.
+/// strays from the linear-light mix (opacity still mixes evenly). Spans with a moved midpoint keep
+/// it unbaked; the import leaves the stops of such midpoints as they are in a linearRGB gradient.
 pub(super) fn bake(stops: Vec<GradientStop>) -> Vec<GradientStop> {
     let mut out: Vec<GradientStop> = Vec::with_capacity(stops.len());
     let mut it = stops.into_iter().peekable();

@@ -10,7 +10,8 @@ use vectorcraft_doc::segment_length::{segment_length, segment_param, segment_poi
 use vectorcraft_doc::{Appearance, Effect};
 
 use crate::util::{
-    catmull_rom, fit_piece, flag, map_handles_within, map_nonlinear_within, mean_size, noise, normal_at, num, pieces, seed, smooth_points,
+    catmull_rom, fit_piece, flag, map_handles_within, map_nonlinear_within, mean_size, noise, nonlinear_anchors, normal_at, num, pieces, seed,
+    smooth_points,
 };
 use crate::warp::map_version;
 
@@ -39,7 +40,35 @@ pub fn free_distort(path: &PathData, b: Rect, p: &Value, max: usize) -> PathData
         }
         return out;
     }
-    map_nonlinear_within(path, diag(b) / 16.0, max, f)
+    map_nonlinear_within(path, free_distort_piece(b), max, f)
+}
+
+/// About how long the pieces are that Free Distort splits a path into for bounding box `b`.
+fn free_distort_piece(b: Rect) -> f64 {
+    diag(b) / 16.0
+}
+
+/// How many anchors Distort & Transform effect `id` with params `p` makes of `path`, whose reference
+/// box is `b`, within `max`: counted, without making them. `None` for an effect that doesn't add
+/// anchors.
+pub(crate) fn counted_anchors(id: &str, p: &Value, path: &PathData, b: Rect, seed: u64, max: usize) -> Option<usize> {
+    match id {
+        "distort.freeDistort" => (map_version(p) == 0).then(|| nonlinear_anchors(path, free_distort_piece(b))),
+        "distort.roughen" => {
+            let (lens, spacing) = roughen_pieces(path, p, max);
+            Some(lens.iter().map(|&len| pieces(len, spacing, MAX_ROUGHEN_POINTS) - 1).fold(path.anchor_count(), usize::saturating_add))
+        }
+        "distort.transform" => Some(path.anchor_count().saturating_mul(transform_map(b, p, seed).1.saturating_add(1))),
+        "distort.twist" => {
+            let ang = twist_angle(num(p, "angle", 10.0));
+            (ang != 0.0).then(|| nonlinear_anchors(path, twist_piece(b, ang)))
+        }
+        "distort.zigZag" => {
+            let (segs, ends, ridges) = zig_zag_points(path, p, max);
+            Some(segs.saturating_mul(ridges + 1).saturating_add(ends))
+        }
+        _ => None,
+    }
 }
 
 /// The four corners (top left, top right, bottom right, bottom left) Free Distort with params `p`
@@ -92,6 +121,18 @@ fn cut_at(sp: &SubPath, places: &[(usize, f64)]) -> SubPath {
 /// Most points Roughen resamples one segment into.
 const MAX_ROUGHEN_POINTS: usize = 2000;
 
+/// The length of each segment of `path`, and how far apart [`roughen`] with params `p` spaces its
+/// points on them to make at most `max` anchors.
+fn roughen_pieces(path: &PathData, p: &Value, max: usize) -> (Vec<f64>, f64) {
+    let detail = num(p, "detail", 10.0).clamp(0.0, 100.0);
+    let spacing = if detail > 0.0 { 72.0 / detail } else { f64::INFINITY };
+    // A segment of k points adds k - 1 anchors to the path.
+    let lens: Vec<f64> =
+        path.subpaths.iter().flat_map(|sp| (0..sp.segment_count()).map(|i| segment_length(&PathSeg::Cubic(sp.segment(i)), 0.1))).collect();
+    let spacing = fit_piece(&lens, spacing, MAX_ROUGHEN_POINTS, max.saturating_sub(path.anchor_count()));
+    (lens, spacing)
+}
+
 /// Roughen: resample at `detail` points per inch and jitter each point by up to `size`. Where
 /// that would make more than `max` anchors, the points are spaced further apart until it doesn't
 /// (stacked Roughens multiply their points, #3578). At size 0 no point moves: each segment is
@@ -99,12 +140,7 @@ const MAX_ROUGHEN_POINTS: usize = 2000;
 pub fn roughen(path: &PathData, b: Rect, p: &Value, max: usize) -> PathData {
     let size = num(p, "size", 5.0).clamp(0.0, 1e4);
     let amp = if flag(p, "relative", true) { size / 100.0 * mean_size(b) } else { size };
-    let detail = num(p, "detail", 10.0).clamp(0.0, 100.0);
-    let spacing = if detail > 0.0 { 72.0 / detail } else { f64::INFINITY };
-    // A segment of k points adds k - 1 anchors to the path.
-    let lens: Vec<f64> =
-        path.subpaths.iter().flat_map(|sp| (0..sp.segment_count()).map(|i| segment_length(&PathSeg::Cubic(sp.segment(i)), 0.1))).collect();
-    let spacing = fit_piece(&lens, spacing, MAX_ROUGHEN_POINTS, max.saturating_sub(path.anchor_count()));
+    let (lens, spacing) = roughen_pieces(path, p, max);
     let mut lens = lens.iter();
     if amp == 0.0 {
         // Each segment's pieces, cut at equal lengths as `pathtools::add_points` cuts them.
@@ -510,6 +546,39 @@ pub(crate) fn fix_reference(e: &mut Effect, seed: u64, measure: impl Fn(Affine) 
     Some(())
 }
 
+/// Leaves out of Transform effect `e` the reference point ([`fix_reference`]) and the raster effects
+/// ([`crate::raster::pin_transforms`]) stored on it, so that it measures its reference point on the
+/// object it is on.
+pub(crate) fn forget_measured(e: &mut Effect) {
+    if let Some(p) = e.params.as_object_mut() {
+        p.remove(REFERENCE_POINT);
+        p.remove(vectorcraft_doc::random_transform::RASTER_BEFORE);
+    }
+}
+
+/// Adds `by` to the move of the Transform effect with params `p`, whose Random is off. `None`, with `p`
+/// as it was, when the sum is longer than [`MAX_MOVE`] along an axis.
+pub(crate) fn add_move(p: &mut Value, by: Vec2) -> Option<()> {
+    /// The rounding of the two reference points that `by` comes from.
+    const ROUNDING: f64 = 1e-9;
+    if by.x.abs().max(by.y.abs()) <= ROUNDING {
+        return Some(());
+    }
+    let own = move_values(p);
+    let to = move_map(p).map_or(own, |map| mapped_move(map, own)) + by;
+    if !to.is_finite() || to.x.abs().max(to.y.abs()) > MAX_MOVE {
+        return None;
+    }
+    if !p.is_object() {
+        *p = Value::Object(Map::new());
+    }
+    let p = p.as_object_mut()?;
+    p.remove(MOVE_MAP);
+    p.insert("moveH".into(), serde_json::json!(to.x));
+    p.insert("moveV".into(), serde_json::json!(to.y));
+    Some(())
+}
+
 /// The furthest (pt) from the origin that a stored reference point is used at, along each axis. Art within
 /// [`MAX_REACH`] and the room of its raster effects have their reference points well inside it.
 const MAX_REFERENCE: f64 = 1000.0 * MAX_REACH;
@@ -518,6 +587,62 @@ const MAX_REFERENCE: f64 = 1000.0 * MAX_REACH;
 fn pinned_reference(p: &Value) -> Option<Point> {
     let [x, y] = numbers(p.get(REFERENCE_POINT)?)?.map(|v| v.clamp(-MAX_REFERENCE, MAX_REFERENCE));
     Some(Point::new(x, y))
+}
+
+/// The most Transform effects that [`pinned_transforms`] scales with, and the most it moves with.
+const MOST_STEPS: i32 = 8;
+
+/// Transform effects that together move an object by `map`, whatever its bounds, with Scale Strokes &
+/// Effects as `strokes` says: one that scales and then turns it about the origin, after one that turns
+/// it when `map` skews it, and more of them when `map` scales or moves it by more than one Transform
+/// effect does. Returns `None` when `map` flattens the object, needs more than [`MOST_STEPS`] of either,
+/// or either residual scale changes by more than `1e-3` relative error when read by [`transform_affine`].
+pub(crate) fn pinned_transforms(map: Affine, strokes: bool) -> Option<Vec<Effect>> {
+    let [a, b, c, d, x, y] = map.as_coeffs();
+    if !map.is_finite() || !map.inverse().is_finite() || map.determinant().abs() <= 1e-12 {
+        return None;
+    }
+    // Two sides at right angles stay so when the map scales along the axes and then turns.
+    let square = (a * c + b * d).abs() <= 1e-12 * a.hypot(b) * c.hypot(d);
+    let (first, scales, turn) = if square {
+        let h = a.hypot(b);
+        (0.0, (h, map.determinant() / h), b.atan2(a))
+    } else {
+        // `map` as a turn, scales along the axes and another turn.
+        let (e, f, g, h) = ((a + d) / 2.0, (a - d) / 2.0, (b + c) / 2.0, (b - c) / 2.0);
+        let (even, uneven) = (e.hypot(h), f.hypot(g));
+        let (from, to) = (g.atan2(f), h.atan2(e));
+        let scale = even + uneven;
+        ((to - from) / 2.0, (scale, map.determinant() / scale), (to + from) / 2.0)
+    };
+    // What one Transform effect does not scale or move goes in steps before and after it.
+    let (step, most) = (MAX_SCALE / 100.0, scales.0.abs().max(scales.1.abs()));
+    let ups = (0..=MOST_STEPS).find(|n| most <= step.powi(*n))?.max(1) - 1;
+    let moves = (1..=MOST_STEPS).find(|n| x.abs().max(y.abs()) <= MAX_MOVE * f64::from(*n))?;
+    let rest = (scales.0 / step.powi(ups), scales.1 / step.powi(ups));
+    if [rest.0, rest.1].into_iter().any(|s| ((1.0 + (s - 1.0)) - s).abs() > 1e-3 * s.abs()) {
+        return None;
+    }
+    let to = (x / f64::from(moves), y / f64::from(moves));
+    let transform = |turn: f64, scales: (f64, f64), to: (f64, f64)| {
+        let mut params = serde_json::json!({
+            "rotate": -turn.to_degrees(),
+            "scaleH": scales.0 * 100.0,
+            "scaleV": scales.1 * 100.0,
+            "moveH": to.0,
+            "moveV": to.1,
+            "strokes": strokes,
+        });
+        params[REFERENCE_POINT] = serde_json::json!([0.0, 0.0]);
+        Effect { id: "distort.transform".into(), params, visible: true }
+    };
+    let mut list: Vec<Effect> = (0..ups).map(|_| transform(0.0, (step, step), (0.0, 0.0))).collect();
+    if first != 0.0 {
+        list.push(transform(first, (1.0, 1.0), (0.0, 0.0)));
+    }
+    list.push(transform(turn, rest, to));
+    list.extend((1..moves).map(|_| transform(0.0, (1.0, 1.0), to)));
+    Some(list)
 }
 
 /// Prepares the stored params `cur` of effect `id` for the values `new`: another reference point for
@@ -701,11 +826,23 @@ pub fn tweak(path: &PathData, b: Rect, p: &Value) -> PathData {
     out
 }
 
+/// The angle, in radians, that [`twist`] turns the center by for `angle` degrees.
+fn twist_angle(angle: f64) -> f64 {
+    angle.clamp(-3600.0, 3600.0).to_radians()
+}
+
+/// About how long the pieces are that [`twist`] splits a path into for box `b` and an angle of `ang`
+/// radians.
+fn twist_piece(b: Rect, ang: f64) -> f64 {
+    let r = diag(b) / 2.0;
+    (r / 8.0).min(r / (1.0 + ang.abs() * 2.0))
+}
+
 /// Twist: rotation that is strongest at the centre and fades to zero at the bounding circle,
 /// clockwise on the page for a positive `angle`, making at most `max` anchors. Its handles follow
 /// the rotation's directional derivative, including each side of the outer circle.
 pub fn twist(path: &PathData, b: Rect, angle: f64, max: usize) -> PathData {
-    let ang = angle.clamp(-3600.0, 3600.0).to_radians();
+    let ang = twist_angle(angle);
     if ang == 0.0 {
         return path.clone();
     }
@@ -734,8 +871,7 @@ pub fn twist(path: &PathData, b: Rect, angle: f64, max: usize) -> PathData {
         let (s, co) = a.sin_cos();
         c + Vec2::new(d.x * co - d.y * s, d.x * s + d.y * co)
     };
-    let piece = (r / 8.0).min(r / (1.0 + ang.abs() * 2.0));
-    map_handles_within(path, piece, max, f, |p, h| {
+    map_handles_within(path, twist_piece(b, ang), max, f, |p, h| {
         let v = h - p;
         if !v.hypot().is_finite() {
             return f(p);
@@ -777,6 +913,17 @@ struct Ridge {
     h_out: f64,
 }
 
+/// The segments of `path`, the points [`zig_zag`] adds at the ends of its open subpaths, and the
+/// ridges it gives each segment with params `p`: as many as make at most `max` anchors.
+fn zig_zag_points(path: &PathData, p: &Value, max: usize) -> (usize, usize, usize) {
+    // Each segment makes `ridges + 1` points, and an open path's end one more (all its anchors
+    // when it has no segment). With no ridges, that is at most the path's own anchors.
+    let segs = path.subpaths.iter().map(SubPath::segment_count).fold(0, usize::saturating_add);
+    let ends: usize = path.subpaths.iter().filter(|sp| !sp.closed).map(|sp| if sp.segment_count() > 0 { 1 } else { sp.anchors.len() }).sum();
+    let fit = (max.saturating_sub(ends) / segs.max(1)).saturating_sub(1);
+    (segs, ends, (num(p, "ridges", 4.0).clamp(0.0, 100.0) as usize).min(fit))
+}
+
 /// Zig Zag: `ridges` extra points per segment, evenly spaced along its length and alternately
 /// displaced along the normal. The ridge on a corner between straight segments stands square to the
 /// line between the points one step before and after it, so it leans toward the segment with the
@@ -791,12 +938,7 @@ struct Ridge {
 pub fn zig_zag(path: &PathData, b: Rect, p: &Value, max: usize) -> PathData {
     let size = num(p, "size", 10.0).clamp(-1e4, 1e4);
     let amp = if flag(p, "relative", false) { size / 100.0 * mean_size(b) } else { size };
-    // Each segment makes `ridges + 1` points, and an open path's end one more (all its anchors
-    // when it has no segment). With no ridges, that is at most the path's own anchors.
-    let segs = path.subpaths.iter().map(SubPath::segment_count).fold(0, usize::saturating_add);
-    let ends: usize = path.subpaths.iter().filter(|sp| !sp.closed).map(|sp| if sp.segment_count() > 0 { 1 } else { sp.anchors.len() }).sum();
-    let fit = (max.saturating_sub(ends) / segs.max(1)).saturating_sub(1);
-    let ridges = (num(p, "ridges", 4.0).clamp(0.0, 100.0) as usize).min(fit);
+    let (_, _, ridges) = zig_zag_points(path, p, max);
     let smooth = smooth_points(p);
     let mut subs = vec![];
     for sp in &path.subpaths {

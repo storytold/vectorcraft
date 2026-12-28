@@ -6,6 +6,7 @@ pub(crate) use vectorcraft_engine_test_support::{
 
 mod anchor_edit_work;
 mod bboxrotate;
+mod bend_near_pointer;
 mod blendfidelity;
 mod blendopts;
 mod blendspine;
@@ -36,6 +37,7 @@ mod live;
 mod live_ellipse_anchors;
 mod livecorners;
 mod mesh_picks;
+mod mockup;
 mod moved;
 mod newart;
 mod objects_on_path;

@@ -60,6 +60,12 @@ pub fn installed_memory() -> Option<u64> {
     physical_memory()
 }
 
+/// Lets one image take more memory on a computer with more of it ([`vectorcraft_doc::follow_memory`]
+/// with [`installed_memory`]). The desktop app and the command line tool call it as they start.
+pub fn follow_installed_memory() {
+    vectorcraft_doc::follow_memory(installed_memory);
+}
+
 /// Installed memory in bytes (`MemTotal` in `/proc/meminfo`), or the memory limit of the process's
 /// cgroups where that is lower.
 #[cfg(target_os = "linux")]
@@ -229,6 +235,23 @@ pub(crate) struct ImageKey {
     pub stack: u64,
 }
 
+impl ImageKey {
+    /// A hash that names the key without keeping what it refers to alive.
+    /// An embedded conversion is identified by its CMS and profile, regardless of generation.
+    pub(crate) fn id(&self) -> u64 {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut hasher = DefaultHasher::new();
+        if let Some(source) = &self.source {
+            let key = Self { luts: (0, self.luts.1), source: None, ..self.clone() };
+            key.hash(&mut hasher);
+            source.registry_key().hash(&mut hasher);
+        } else {
+            self.hash(&mut hasher);
+        }
+        hasher.finish()
+    }
+}
+
 /// A blob's content key and whether it holds CMYK inks, worked out once per blob allocation, and
 /// the size of its pixels once they have been decoded ([`remember_size`]).
 #[derive(Clone)]
@@ -242,6 +265,8 @@ struct Entry {
     pm: Arc<Pixmap>,
     /// [`ImageStore::tick`] of the last request.
     used: u64,
+    /// [`ImageKey::id`] of its key.
+    id: u64,
 }
 
 /// Decoded images within a byte budget (see the module docs).
@@ -369,7 +394,8 @@ impl ImageStore {
         note_taken(&key, &pm);
         self.bytes += pixmap_bytes(&pm);
         self.added += 1;
-        self.entries.insert(key, Entry { pm: pm.clone(), used: tick });
+        let id = key.id();
+        self.entries.insert(key, Entry { pm: pm.clone(), used: tick, id });
         self.evict();
         pm
     }
@@ -435,6 +461,11 @@ impl ImageStore {
                 raster.room = Some(raster.room.map_or(room, |least| least.min(room)));
             }
         });
+    }
+
+    /// Whether the store holds pixels whose key has one of `ids` ([`ImageKey::id`]), in order.
+    pub(crate) fn holds_any(&self, ids: &[u64]) -> bool {
+        !ids.is_empty() && self.entries.values().any(|e| ids.binary_search(&e.id).is_ok())
     }
 
     pub(crate) fn set_budget(&mut self, budget: usize) {
@@ -556,18 +587,22 @@ pub fn image_cache_bytes() -> usize {
 /// `blob` uses them instead of decoding it. Returns whether `img` was kept or the store already held
 /// `blob`'s pixels. It returns false, without looking at the store, for a CMYK image and for pixels
 /// a renderer would refuse to decode: more than the decode allowance as RGBA, or more than fits
-/// beside the pixels being drawn now. The store then drops the least recently used entries beyond
-/// its budget, as it does whenever a renderer adds pixels, and returns false when that leaves `img`
-/// out: pixels larger than the budget are never kept.
+/// beside the pixels being drawn now. It also returns false for pixels the store doesn't hold when
+/// `img` and its copy as premultiplied RGBA don't both fit there. The store then drops the least
+/// recently used entries beyond its budget, as it does whenever a renderer adds pixels, and returns
+/// false when that leaves `img` out: pixels larger than the budget are never kept.
 pub fn keep_decoded_image(blob: &ImageBlob, img: image::DynamicImage) -> bool {
     let (key, lut, _) = crate::blobs::blob_key(blob);
-    if lut.is_some() || !crate::paint::within_allowance(img.width(), img.height()) {
+    if lut.is_some() || crate::paint::within_allowance(img.width(), img.height(), 1).is_err() {
         return false;
     }
     let kept = store().get(&key);
     let size = match kept {
         Some(pm) => (pm.width(), pm.height()),
         None => {
+            if !crate::paint::pixmap_fits(&img) {
+                return false;
+            }
             let Some(pm) = crate::paint::decoded_pixmap(img) else { return false };
             let size = (pm.width(), pm.height());
             if !store().keep(key, Arc::new(pm)) {
@@ -731,12 +766,12 @@ pub(crate) fn crop(pm: &Pixmap, x: u32, y: u32, w: u32, h: u32) -> Option<Pixmap
     (data.len() == w * h as usize).then(|| Pixmap::from_parts(data, w as u16, h as u16))
 }
 
-/// `src` copied into `dst` with its top left at (`x`, `y`), as far as `dst` reaches.
-pub(crate) fn paste(dst: &mut Pixmap, src: &Pixmap, x: usize, y: usize) {
+/// `src` from its pixel (`left`, `top`) copied into `dst` at (`x`, `y`), as far as `dst` reaches.
+pub(crate) fn paste(dst: &mut Pixmap, src: &Pixmap, (left, top): (usize, usize), (x, y): (usize, usize)) {
     let (dw, sw) = (usize::from(dst.width()), usize::from(src.width()));
     let dst_rows = dst.data_mut().chunks_exact_mut(dw).skip(y);
-    for (to, from) in dst_rows.zip(src.data().chunks_exact(sw)) {
-        let row = to.get_mut(x..).unwrap_or_default();
+    for (to, from) in dst_rows.zip(src.data().chunks_exact(sw).skip(top)) {
+        let (row, from) = (to.get_mut(x..).unwrap_or_default(), from.get(left..).unwrap_or_default());
         let n = row.len().min(from.len());
         if let (Some(to), Some(from)) = (row.get_mut(..n), from.get(..n)) {
             to.copy_from_slice(from);
@@ -748,6 +783,8 @@ pub(crate) fn paste(dst: &mut Pixmap, src: &Pixmap, x: usize, y: usize) {
 thread_local! {
     /// Pixels allocated when assembling a complete retained tile window on this thread.
     pub(crate) static KEPT_WINDOW_PIXELS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Pixels allocated for the parts of images drawn from tiles on this thread.
+    pub(crate) static WINDOW_PIXELS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static CROP_PIXELS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static TINT_SAMPLES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
