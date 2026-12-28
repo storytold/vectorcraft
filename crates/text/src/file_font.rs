@@ -470,6 +470,26 @@ fn postscript_name(info: &FileFontInfo) -> String {
     })
 }
 
+/// Keeps the PostScript names of `fonts`, those of one file, apart. Two families that differ only in
+/// their spaces or hyphens can make one name, and it can be the file's name for another font. A font that
+/// the file gives no name that can be written then takes a hash of its family and style in place of its
+/// family. Names are compared by their ASCII letters and digits in any case, as readers find a family by them.
+pub fn separate_file_font_names<'a>(fonts: impl IntoIterator<Item = &'a mut FileFontInfo>) {
+    let key = |name: &str| name.chars().filter(char::is_ascii_alphanumeric).map(|c| c.to_ascii_lowercase()).collect::<String>();
+    let (named, unnamed): (Vec<_>, Vec<_>) = fonts.into_iter().partition(|info| written_name(&info.postscript).is_some());
+    let mut taken: std::collections::HashSet<String> = named.iter().map(|info| key(&postscript_name(info))).collect();
+    for info in unnamed {
+        let mut name = postscript_name(info);
+        let mut again = String::new();
+        while !taken.insert(key(&name)) {
+            let hash = vectorcraft_doc::text::text_hash([info.family.as_str(), info.style.as_str(), again.as_str()]);
+            name = postscript_name(&FileFontInfo { family: format!("Font{hash:016x}"), style: info.style.clone(), ..Default::default() });
+            again.push('+');
+            info.postscript.clone_from(&name);
+        }
+    }
+}
+
 /// `name` as a PostScript name: its printable characters other than those PostScript reserves, at
 /// most [`MAX_POSTSCRIPT_NAME`] of them. `None` when none is left, or when it has characters
 /// outside ASCII: without those, two fonts could have one name.

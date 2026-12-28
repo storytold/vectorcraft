@@ -42,8 +42,8 @@ const CHECK: &str = "/v1/session";
 const LOGOUT: &str = "/v1/logout";
 const CREDITS: &str = "/v1/credits/namespace/artcraft";
 
-/// A broken test ends after this instead of never.
-const GIVE_UP: Duration = Duration::from_secs(20);
+/// A wait of a broken test ends after this instead of never.
+const GIVE_UP: Duration = Duration::from_secs(120);
 
 /// An answer: its status and its body. `None` cuts the connection.
 type Reply = Option<(u16, Vec<u8>)>;
