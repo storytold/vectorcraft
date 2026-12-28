@@ -44,16 +44,6 @@ fn install(app: &mut VectorcraftApp, id: &str, steps: u64, params: &str) {
     app.run("plugin.install", json!({"dataBase64": data, "allowHeavy": true})).unwrap();
 }
 
-/// Applies the runs' results as the frames would, until none is left (at most 30 s).
-fn wait(app: &mut VectorcraftApp) {
-    let t0 = Instant::now();
-    while !app.plugin_runs.running.is_empty() && t0.elapsed() < Duration::from_secs(30) {
-        plugin_runs::poll(app);
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    assert!(app.plugin_runs.running.is_empty(), "still running");
-}
-
 /// The id of the dialog the host shows, if one is open.
 fn open_id(app: &VectorcraftApp) -> Option<DialogId> {
     // PLAN: assumed `OpenDialog::id: DialogId`

@@ -13,7 +13,7 @@ use vectorcraft_doc::Node;
 use vectorcraft_engine::Session;
 use vectorcraft_engine::cmd::clipboard::{BITMAP, Flavour, OBJECTS, PASTE_ORDER, PRIVATE, PUBLIC_ORDER, SVG, TEXT};
 
-use crate::sysclip::engine_flavour;
+use crate::sysclip::{OfferState, engine_flavour};
 use crate::{Services, VectorcraftApp, background};
 
 /// The fake clipboard's contents: what the app wrote, or what "another app" copied.
@@ -293,6 +293,22 @@ pub fn app() -> (VectorcraftApp, Arc<Mutex<Board>>) {
 pub fn copy_elsewhere(board: &Arc<Mutex<Board>>, flavours: Vec<(&'static str, Vec<u8>)>) {
     let flavours = flavours.into_iter().map(|(mime, data)| Flavour { mime, data }).collect();
     board.lock().unwrap().copy_elsewhere(flavours);
+}
+
+/// Capture the clipboard's offer as a paste is given.
+pub fn capture_offers(app: &mut VectorcraftApp, board: &Arc<Mutex<Board>>) {
+    let board = Arc::clone(board);
+    app.services.clipboard_offer = Some(Box::new(move || {
+        let captured = board.lock().unwrap().changes;
+        let board = Arc::clone(&board);
+        Some(Box::new(move || {
+            let b = board.lock().unwrap();
+            if b.changes == captured || b.flavours.is_empty() {
+                return OfferState::Kept;
+            }
+            OfferState::Replaced(b.flavours.iter().find(|f| f.mime == TEXT).map(|f| f.data.clone()))
+        }))
+    }));
 }
 
 /// Another app opens the clipboard (`true`) or closes it.

@@ -3,7 +3,7 @@
 
 use std::io::{self, Read, Seek, SeekFrom};
 
-use craft_metafile::{Cgm, CgmError, Error, Kind, PartReader, Picture, UnitFacts};
+use craft_metafile::{Blended, Cgm, CgmError, Error, Kind, PartReader, Picture, UnitFacts};
 use vectorcraft_doc::source::{Source, SourceError};
 
 /// Why a metafile gives no document.
@@ -81,10 +81,10 @@ impl<'a> Metafile<'a> {
         }
     }
 
-    pub(crate) fn parse_pict(&mut self) -> io::Result<Result<Picture, Error>> {
+    pub(crate) fn parse_pict_blended(&mut self) -> io::Result<Result<Blended, Error>> {
         match self {
-            Self::Memory(bytes) => Ok(craft_metafile::parse_pict(bytes)),
-            Self::Disk(file) => file.parse_pict(),
+            Self::Memory(bytes) => Ok(craft_metafile::parse_pict_blended(bytes)),
+            Self::Disk(file) => file.parse_pict_blended(),
         }
     }
 

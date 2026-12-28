@@ -190,7 +190,7 @@ fn font_sheet_in(s: &mut Session, p: &Value, db: &FontDb) -> Result<Value> {
             let wanted = db.canonical(&family, "").0;
             match db.face(&sample_style.font_family, &sample_style.font_style) {
                 Some(face) if face.family.eq_ignore_ascii_case(&wanted) && style.as_ref().is_none_or(|st| face.style.eq_ignore_ascii_case(st)) => {
-                    (true, vectorcraft_text::cased_chars(&text, &sample_style).all(|c| face.covers(c)))
+                    (true, vectorcraft_text::undrawn_chars(Some(&face), &text, &sample_style).is_empty())
                 }
                 _ => (false, true),
             }

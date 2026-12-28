@@ -287,7 +287,9 @@ impl Writer<'_> {
         match &n.kind {
             NodeKind::Image(im) => {
                 let doc = self.doc;
-                ap.items.is_empty() && doc.image_blob(im).and_then(|b| self.samples(b)).is_some_and(|read| read.0.opaque())
+                let Some(blob) = doc.image_blob(im).filter(|_| ap.items.is_empty()) else { return false };
+                let in_profile = self.image_in_profile(n, blob, self.image_placed(im));
+                self.samples(blob, in_profile).is_some_and(|read| read.0.opaque())
             }
             NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } => ap.items.iter().all(covers),
             NodeKind::Group { children, .. } => ap.items.is_empty() && children.iter().all(|c| self.opaque(c)),
