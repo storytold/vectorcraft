@@ -1115,6 +1115,19 @@ impl VectorcraftApp {
         }
     }
 
+    /// Show `notice` before the message the status bar shows now, so a start with several notices keeps all of them.
+    /// The status bar cuts a line that does not fit at its end and shows the whole of it on hover. Only the message's
+    /// text is kept, without the list of notes a save, an open or a script gave with it.
+    pub fn status_first(&mut self, notice: impl Into<String>) {
+        let mut notices = match &self.ui.status_command_warnings {
+            Some((status, notices)) if *status == self.ui.status => notices.clone(),
+            _ if self.ui.status.is_empty() => Vec::new(),
+            _ => vec![self.ui.status.clone()],
+        };
+        notices.insert(0, notice.into());
+        self.status_with_command_warnings(&notices.iter().map(String::as_str).collect::<Vec<_>>());
+    }
+
     /// Begin the interaction a dialog or a panel previews on. Typing in progress is kept as its own
     /// undo step first, and the warning of the preview that keeping it applied shows in the status
     /// bar, as it does when a tool's drag begins. On an error no interaction begins, so the caller

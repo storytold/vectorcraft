@@ -245,10 +245,44 @@ fn tell_opengl_start(app: &mut VectorcraftApp, gl: &eframe::glow::Context) {
     let version = gl.version();
     let summary = format!("OpenGL {}.{} ({})", version.major, version.minor, version.vendor_info.trim());
     log::info!("rendering with {summary}");
-    app.status(format!(
+    app.status_first(format!(
         "Metal found no graphics processor that could show the window, so VectorCraft started again with {summary}. Showing it through Metal needs a graphics processor that supports Metal"
     ));
     app.graphics_adapter = Some(summary);
+}
+
+/// Tells why the app started on `summary` instead of the graphics it tries first: no graphics processor could show the
+/// window (`software`), the ones in `skipped` could not, or the last start ended in `crash`. `chosen_gpu` says whether
+/// the user chose the processor.
+#[cfg(feature = "wgpu")]
+fn tell_graphics_start(app: &mut VectorcraftApp, summary: &str, software: bool, skipped: &[String], chosen_gpu: bool, crash: Option<&gpu::Crash>) {
+    let notice = if software {
+        // No graphics processor could show the window, so Mesa draws it on the CPU (#2654).
+        format!(
+            "No graphics processor could show the window, so VectorCraft started again on {summary}, which draws on the CPU and is slower. Showing it on the graphics processor needs a driver with {}",
+            gpu::NEEDS
+        )
+    } else if !skipped.is_empty() {
+        // A processor chosen in Settings can be the one that can't show the window.
+        if chosen_gpu {
+            format!(
+                "The graphics processor tried first couldn't show the window, so VectorCraft started again on {summary} (Settings › Performance › Graphics Processor › Automatic uses the one that drives your display)"
+            )
+        } else {
+            format!("The graphics processor tried first couldn't show the window, so VectorCraft started again on {summary}")
+        }
+    } else {
+        match crash {
+            Some(gpu::Crash::Adapter { name, .. }) => format!(
+                "The last start of VectorCraft ended on {name} before its window appeared, so it started on {summary}. To try that graphics processor again, change Preferences › Performance › Graphics Processor or start with WGPU_BACKEND set"
+            ),
+            Some(gpu::Crash::Listing) => format!(
+                "The last start of VectorCraft ended while it listed the graphics processors, so it started on {summary} with OpenGL alone. To try the other graphics backends again, change Preferences › Performance › Graphics Processor or start with WGPU_BACKEND set"
+            ),
+            None => return,
+        }
+    };
+    app.status_first(notice);
 }
 
 /// "name (backend, kind)" of the adapter the window renders with, for Help › About and bug reports.
@@ -1246,33 +1280,8 @@ fn main() -> std::process::ExitCode {
                     created.created(&cc.egui_ctx);
                     // On macOS wgpu draws a fallback start only when `WGPU_BACKEND` or
                     // `WGPU_ADAPTER_NAME` names the graphics, and then it draws on the GPU (#11042).
-                    if gpu::software_start() && !cfg!(target_os = "macos") {
-                        // No graphics processor could show the window, so Mesa draws it on the CPU (#2654).
-                        app.status(format!(
-                            "No graphics processor could show the window, so VectorCraft started again on {summary}, which draws on the CPU and is slower. Showing it on the graphics processor needs a driver with {}",
-                            gpu::NEEDS
-                        ));
-                    } else if !gpu::skipped().is_empty() {
-                        // A processor chosen in Settings can be the one that can't show the window.
-                        if chosen_gpu {
-                            app.status(format!(
-                                "The graphics processor tried first couldn't show the window, so VectorCraft started again on {summary} (Settings › Performance › Graphics Processor › Automatic uses the one that drives your display)"
-                            ));
-                        } else {
-                            app.status(format!(
-                                "The graphics processor tried first couldn't show the window, so VectorCraft started again on {summary}"
-                            ));
-                        }
-                    } else if let Some(crash) = &crash {
-                        app.status(match crash {
-                            gpu::Crash::Adapter { name, .. } => format!(
-                                "The last start of VectorCraft ended on {name} before its window appeared, so it started on {summary}. To try that graphics processor again, change Preferences › Performance › Graphics Processor or start with WGPU_BACKEND set"
-                            ),
-                            gpu::Crash::Listing => format!(
-                                "The last start of VectorCraft ended while it listed the graphics processors, so it started on {summary} with OpenGL alone. To try the other graphics backends again, change Preferences › Performance › Graphics Processor or start with WGPU_BACKEND set"
-                            ),
-                        });
-                    }
+                    let software = gpu::software_start() && !cfg!(target_os = "macos");
+                    tell_graphics_start(&mut app, &summary, software, &gpu::skipped(), chosen_gpu, crash.as_ref());
                     app.graphics_adapter = Some(summary);
                     app.services.invert_triangles = vectorcraft_overlay_gpu::invert_triangles(rs).map(|invert| Arc::new(invert) as _);
                     app::watch_device_loss(rs, graphics_loss.clone(), cc.egui_ctx.clone());
