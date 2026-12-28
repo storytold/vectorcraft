@@ -51,8 +51,6 @@ pub struct PropertiesUi {
     rows_draft: Option<tool_rows::RowsDraft>,
     /// What the tool's option rows remember beside the saved options.
     remembered: tool_rows::Remembered,
-    /// The values the tool's option rows showed last.
-    last_shown: Option<tool_rows::LastShown>,
 }
 
 impl PropertiesUi {
@@ -719,10 +717,12 @@ mod type_sections;
 pub(crate) use appearance_section::{GlobalEditKey, global_edit_popover};
 pub(crate) use artboard_sections::{ArtboardSizeChoice, artboard_presets, artboard_size_controls, artboard_size_row};
 pub(crate) use object_sections::objects_on_path_detachable;
+#[cfg(any(test, feature = "testing"))]
+pub(crate) use tool_section::commit_tool_draft;
 pub use tool_section::install_tool_draft_input;
 #[cfg(any(test, feature = "testing"))]
 pub(crate) use tool_section::note_routed_text_input;
-pub(crate) use tool_section::{commit_tool_draft, drop_unshown_tool_draft};
+pub(crate) use tool_section::{commit_tool_draft_on_press, drop_unshown_tool_draft};
 pub use transform_section::transform_section;
 pub(crate) use type_sections::focus_off_canvas;
 pub use type_sections::type_sections;

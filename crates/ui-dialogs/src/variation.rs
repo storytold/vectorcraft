@@ -60,8 +60,8 @@ fn variation_rows(
     let (mut set_value, mut set_mode, mut set_spread) = (None, None, None);
     let mut edits = EditEvents::new();
     let name = |label: &str| format!("{caption} {label}");
-    let mut field = |label: &str, shown: f64, (lo, hi): (f64, f64), enabled: bool, salt: &str, ui: &mut Ui| {
-        let events = NumberField::new(name(label), Bind::given(Some(shown)))
+    let mut field = |label: String, shown: f64, (lo, hi): (f64, f64), enabled: bool, salt: &str, ui: &mut Ui| {
+        let events = NumberField::new(label, Bind::given(Some(shown)))
             .range(lo..=hi)
             .unit_kind(unit)
             .fixed_decimals(decimals)
@@ -79,11 +79,13 @@ fn variation_rows(
             if let Some(picked) = Select::new(name(tl!("Mode")), Bind::given(mode_at), &entries).id_salt("mode").show(ui).events.committed() {
                 set_mode = offered.get(*picked).copied();
             }
-            set_value = field(tl!("Value"), value, range, true, "value", ui);
+            set_value = field(name(tl!("Value")), value, range, true, "value", ui);
         });
-        let variation_field = Field::new(tl!("Variation:")).side(SideLabel::new().role(FieldLabelRole::Describes)).id_salt("variation");
+        let variation_label = tl!("Variation:");
+        let variation_field = Field::new(variation_label).side(SideLabel::new().role(FieldLabelRole::Describes)).id_salt("variation");
         zero_variation_help(variation_field, mode != Variation::Fixed, spread).show(ui, |ui, _| {
-            set_spread = field(tl!("Variation"), spread, variation, mode != Variation::Fixed, "spread", ui);
+            let label = variation_label.trim_end_matches([':', '：', ' ', '\u{a0}']);
+            set_spread = field(format!("{label} ({caption})"), spread, variation, mode != Variation::Fixed, "spread", ui);
         });
     });
     if let Some(m) = set_mode {

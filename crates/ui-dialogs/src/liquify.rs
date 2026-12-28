@@ -9,7 +9,7 @@
 //! Crystallize, Wrinkle); `horizontal`, `vertical` (Wrinkle, %); `showBrush`.
 
 use craft::ui::contract::Bind;
-use craft::ui::patterns::form_dialogs::{HostedParamDialog, Param, ParamDialog, ParamKind, ParamResult};
+use craft::ui::patterns::form_dialogs::{FieldValue, HostedParamDialog, Param, ParamDialog, ParamKind, ParamResult};
 use craft::ui::runtime::env::{LengthUnits, UnitKind};
 use craft::ui::value_drag::SliderScale;
 use serde_json::{Map, Value, json};
@@ -95,8 +95,8 @@ fn params(k: LiquifyKind, lengths: LengthUnits) -> Vec<Param> {
     rows
 }
 
-/// The option rows of Liquify tool `k` with their current values, one under the other.
-pub fn rows(app: &VectorcraftApp, k: LiquifyKind) -> ToolRows {
+/// The option rows of Liquify tool `k` with their current values.
+fn rows(app: &VectorcraftApp, k: LiquifyKind) -> ToolRows {
     let params = params(k, crate::canvas::general_lengths(app));
     let o = app.session().tool_options_of(k.id());
     let mut values: Map<String, Value> = KEYS.iter().filter_map(|key| Some((key.to_string(), o.get(*key)?.clone()))).collect();
@@ -107,6 +107,23 @@ pub fn rows(app: &VectorcraftApp, k: LiquifyKind) -> ToolRows {
     }
     let fields = form::fields_of(&params, &values);
     ToolRows { params, fields, save }
+}
+
+/// The Liquify option rows for Properties. Percentage sliders display whole numbers and hold the exact saved values
+/// until edited.
+pub fn panel_rows(app: &VectorcraftApp, k: LiquifyKind) -> ToolRows {
+    let mut rows = rows(app, k);
+    let options = app.session().tool_options_of(k.id());
+    for row in &mut rows.params {
+        if matches!(row.kind, ParamKind::Range { .. })
+            && PERCENT.contains(&row.key.as_str())
+            && let Some(value) = options[&row.key].as_f64()
+        {
+            rows.fields.set(row.key.as_str(), FieldValue::Number(value * 100.0));
+            *row = row.clone().decimals(0).range_edit_target((row.key.as_str(), value.to_bits()));
+        }
+    }
+    rows
 }
 
 /// Sets the options of Liquify tool `tool` to the rows' `values`.

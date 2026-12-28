@@ -6,7 +6,8 @@ use craft::behavior::EditEvent;
 use craft::ui::contract::{Bind, LabelScheme};
 use craft::ui::form::SliderFieldLayout;
 use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, ParamRows};
-use craft::ui::runtime::measure;
+use craft::ui::runtime::{env::Env, measure};
+use craft::ui::text::{RangeAlert, TextWords};
 use egui::Ui;
 use serde_json::{Map, Value};
 
@@ -88,26 +89,6 @@ impl Remembered {
     }
 }
 
-/// What the rows showed last, and how many times an option has changed under a value that stayed the same on screen, as
-/// a fraction does under its whole percentage. A field cannot tell that change from none, so the count is part of the
-/// rows' ids: the change ends an edit in progress.
-#[derive(Clone, Debug)]
-pub(super) struct LastShown {
-    saved: Saved,
-    hidden_changes: u64,
-}
-
-/// Notes that the rows show `saved` and returns the count of [`LastShown`].
-fn hidden_changes(last: &mut Option<LastShown>, saved: &Saved, rows: &ToolRows) -> u64 {
-    let hidden_changes = last.as_ref().map_or(0, |last| {
-        let hidden = |key: &str| last.saved.options[key] != saved.options[key] && last.saved.values.get(key) == saved.values.get(key);
-        let same_fields = last.saved.target.same_fields(&saved.target);
-        last.hidden_changes + u64::from(same_fields && rows.params.iter().any(|row| hidden(row.key.as_str())))
-    });
-    *last = Some(LastShown { saved: saved.clone(), hidden_changes });
-    hidden_changes
-}
-
 /// Draws the option rows of the active tool, `tool`. A finished edit saves the options it changed in one command.
 /// Escape during an edit saves nothing. An error goes to the status bar.
 pub(super) fn option_rows(app: &mut VectorcraftApp, ui: &mut Ui, tool: &'static str, rows_of: RowsOf) {
@@ -122,10 +103,9 @@ pub(super) fn option_rows(app: &mut VectorcraftApp, ui: &mut Ui, tool: &'static 
         }
     };
     let title = crate::dialogs::tool_options::title(tool);
-    let hidden_changes = hidden_changes(&mut app.ui.properties_panel.last_shown, &saved, &rows);
     let painted = painted_shapes(ui);
     let out = ui
-        .push_id(("tool-rows", saved.target.fields_id(), hidden_changes), |ui| {
+        .push_id(("tool-rows", saved.target.fields_id()), |ui| {
             ParamRows::new(title, &rows.params, Bind::bound(&mut fields)).sliders(SliderFieldLayout::Stacked).labels(LabelScheme::Inline).show(ui)
         })
         .inner;
@@ -144,10 +124,36 @@ pub(super) fn option_rows(app: &mut VectorcraftApp, ui: &mut Ui, tool: &'static 
         let ready = !out.unparsed && plain.unwrap_or_else(|| !edits_text(ui) && (updated || draft.is_some_and(|draft| draft.ready)));
         Some(RowsDraft { saved, rows: rows_of, fields: fields.clone(), ready, shown: true })
     };
+    if let Some(alert) = &out.out_of_range {
+        app.status(range_message(alert, &Env::of(ui)));
+    }
     if committed {
         app.ui.properties_panel.remembered.keep(tool, &fields);
         save(app, tool, &rows, changes);
     }
+}
+
+/// Formats the range and units for a clamped entry using the dialog's range messages.
+fn range_message(alert: &RangeAlert, env: &Env) -> String {
+    let words = env.words::<TextWords>();
+    let units = env.units();
+    let unit = alert.unit.as_ref().map(|unit| env.view().resolve(unit));
+    let end = |n| match (&unit, alert.unit_kind) {
+        (Some(unit), _) => {
+            let number = units.number(n, alert.decimals.clone());
+            words.range_end.fill(&[("n", number.as_str()), ("unit", unit.as_str())])
+        }
+        (None, Some(kind)) => units.text(kind, n, alert.decimals.clone()),
+        (None, None) => units.number(n, alert.decimals.clone()),
+    };
+    let sentence = if alert.whole {
+        &words.range_integer
+    } else if unit.is_some() || alert.unit_kind.is_some() {
+        &words.range_value
+    } else {
+        &words.range_number
+    };
+    sentence.fill(&[("low", &end(*alert.range.start())), ("high", &end(*alert.range.end()))])
 }
 
 fn save(app: &mut VectorcraftApp, tool: &str, rows: &ToolRows, changes: Map<String, Value>) {

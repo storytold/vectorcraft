@@ -42,6 +42,8 @@ pub(super) struct ToolDraft {
 pub(super) struct EditTarget {
     /// The active document's uid, used in the Properties field ids.
     document: Option<u64>,
+    /// The number of times the active document has been reverted.
+    reverts: u64,
     /// The active tool.
     tool: &'static str,
     /// The General unit's label.
@@ -57,11 +59,13 @@ pub(super) struct EditTarget {
 }
 
 impl EditTarget {
+    /// Captures the document, tool and field settings of the active Tool Options section.
     pub(super) fn of(app: &VectorcraftApp) -> Self {
         let tool = app.session.tool_id();
         let options = app.session.tool_options_of(tool);
         EditTarget {
             document: super::target_key(app),
+            reverts: app.session.active().map_or(0, |st| st.reverts),
             tool,
             unit: app.session.general_unit().label(),
             bare_points: app.session.prefs.numbers_without_units_are_points,
@@ -71,9 +75,14 @@ impl EditTarget {
         }
     }
 
-    /// Identifies rows that edit the same document and tool, and read and show lengths the same way.
-    pub(super) fn fields_id(&self) -> (Option<u64>, &'static str, &'static str, bool) {
-        (self.document, self.tool, self.unit, self.bare_points)
+    /// Identifies the active tool and the loaded version of its document.
+    fn document_tool(&self) -> (Option<u64>, u64, &'static str) {
+        (self.document, self.reverts, self.tool)
+    }
+
+    /// Identifies rows by the active document, its revert count, the tool and the length settings.
+    pub(super) fn fields_id(&self) -> (Option<u64>, u64, &'static str, &'static str, bool) {
+        (self.document, self.reverts, self.tool, self.unit, self.bare_points)
     }
 
     /// The active tool.
@@ -88,8 +97,7 @@ impl EditTarget {
 
     /// Whether option `key` still has the same document, tool, and field settings in `now`.
     fn holds(&self, key: &str, now: &Self) -> bool {
-        self.document == now.document
-            && self.tool == now.tool
+        self.document_tool() == now.document_tool()
             && match key {
                 "width" if self.tool == "livePaintBucket" => self.highlight == now.highlight,
                 "width" if self.tool == "livePaintSelection" => true,
@@ -117,6 +125,13 @@ pub(crate) fn commit_tool_draft(app: &mut VectorcraftApp) {
         && panel_shows_options(app)
     {
         draft.commit(app);
+    }
+}
+
+/// Applies a pending tool option on canvas press unless the field can still receive text in this pass.
+pub(crate) fn commit_tool_draft_on_press(app: &mut VectorcraftApp, ui: &Ui) {
+    if !edits_text(ui) {
+        commit_tool_draft(app);
     }
 }
 
@@ -205,14 +220,15 @@ fn liquify_fields(app: &mut VectorcraftApp, ui: &mut Ui, tool: &'static str) {
     let Some(kind) = LiquifyKind::parse(tool) else { return };
     let opts = app.session.tool_options_of(kind.id());
     let edit_target = EditTarget::of(app);
-    let EditTarget { tool: target, unit, bare_points, pressure, .. } = edit_target;
-    let length_target = (target, unit, bare_points);
+    let pressure = edit_target.pressure;
+    let target = edit_target.document_tool();
     let lengths = crate::canvas::rulers::general_lengths(app);
     let mut edits = ToolEdits::begin(app, &opts, edit_target);
     for (key, name) in [("width", tl!("Width")), ("height", tl!("Height"))] {
         let now = opts[key].as_f64();
         Field::new(name).show(ui, |ui, _| {
-            let field = NumberField::length(name, Bind::given(now), lengths).range(0.5..=10_000.0).scrub_by_label().edit_target(length_target);
+            let field =
+                NumberField::length(name, Bind::given(now), lengths).range(0.5..=10_000.0).scrub_by_label().edit_target(edit_target.fields_id());
             let (out, text) = show_number(ui, field);
             edits.edited(key, now, &out, text, |v| v);
         });
@@ -261,7 +277,7 @@ fn liquify_fields(app: &mut VectorcraftApp, ui: &mut Ui, tool: &'static str) {
 /// The rows of Liquify tool `tool`'s dialog that [`liquify_fields`] does not draw itself.
 fn liquify_rows(app: &VectorcraftApp, tool: &str) -> ToolRows {
     let Some(kind) = LiquifyKind::parse(tool) else { return ToolRows::of(app, tool, Vec::new()) };
-    let mut rows = crate::dialogs::liquify::rows(app, kind);
+    let mut rows = crate::dialogs::liquify::panel_rows(app, kind);
     rows.params.retain(|row| !matches!(row.key.as_str(), "width" | "height" | "intensity" | "rate" | "complexity"));
     rows
 }
@@ -278,11 +294,8 @@ fn symbolism_fields(app: &mut VectorcraftApp, ui: &mut Ui, tool: &'static str) {
 
     let diameter = opts["diameter"].as_f64();
     Field::new(tl!("Diameter")).show(ui, |ui, _| {
-        let field = NumberField::length(tl!("Diameter"), Bind::given(diameter), lengths).range(2.0..=2000.0).scrub_by_label().edit_target((
-            tool,
-            target.unit,
-            target.bare_points,
-        ));
+        let field =
+            NumberField::length(tl!("Diameter"), Bind::given(diameter), lengths).range(2.0..=2000.0).scrub_by_label().edit_target(target.fields_id());
         let (out, text) = show_number(ui, field);
         edits.edited("diameter", diameter, &out, text, |v| v);
     });
@@ -296,8 +309,11 @@ fn symbolism_fields(app: &mut VectorcraftApp, ui: &mut Ui, tool: &'static str) {
 fn symbolism_number(ui: &mut Ui, edits: &mut ToolEdits<'_>, key: &'static str, name: &'static str, enabled: bool) {
     let value = edits.opts[key].as_f64();
     Field::new(name).show(ui, |ui, _| {
-        let field =
-            NumberField::new(name, Bind::given(value)).range(1.0..=10.0).enabled(enabled).scrub_by_label().edit_target((edits.target.tool, key));
+        let field = NumberField::new(name, Bind::given(value))
+            .range(1.0..=10.0)
+            .enabled(enabled)
+            .scrub_by_label()
+            .edit_target((edits.target.document_tool(), key));
         let (out, text) = show_number(ui, field);
         edits.edited(key, value, &out, text, |v| v);
     });
@@ -407,7 +423,8 @@ fn option_form_fields(app: &mut VectorcraftApp, ui: &mut Ui, tool: &'static str)
     let mut shown = false;
     crate::dialogs::option_form::tool_properties(app, ui, tool, &mut |ui, key, field, current, enabled| {
         let before = options[key].as_f64();
-        let (out, text) = show_number(ui, field.edit_target((tool, target.highlight, target.gap_detection, before.map(f64::to_bits))));
+        let field = field.edit_target((target.document_tool(), target.highlight, target.gap_detection, before.map(f64::to_bits)));
+        let (out, text) = show_number(ui, field);
         if enabled {
             shown = true;
             track_number_draft(&mut draft, target, key, before, Some(current), (&out, text), |value| value);

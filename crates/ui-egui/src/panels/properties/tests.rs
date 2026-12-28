@@ -1,6 +1,7 @@
 // PLAN: control names are the accessible names of the controls (a field "X", not its label "X:"); a name that
 // differs from the one assumed here fails with the visible names listed.
 use craft::ui::contract::Role;
+use craft::ui::runtime::env::{Env, UnitKind};
 use egui::{Event, Key, Modifiers, vec2};
 use serde_json::Value;
 use vectorcraft_engine::Session;
@@ -2177,6 +2178,85 @@ fn a_rotation_typed_for_objects_on_path_is_saved_before_the_canvas_takes_the_pre
 }
 
 #[test]
+fn a_clamped_rotation_reports_the_dialogs_range_message() {
+    use craft::ui::text::TextWords;
+
+    let mut panel = tool_panel("objectsOnPath");
+    type_over(&mut panel, "Rotate", "999");
+    panel.key(Key::Enter, Modifiers::NONE);
+    let env = Env::of_root(panel.ctx());
+    let units = env.units();
+    let degrees = |value| units.text(UnitKind::Degrees, value, 0..=1);
+    let expected = env.words::<TextWords>().range_value.fill(&[("low", &degrees(-360.0)), ("high", &degrees(360.0))]);
+    assert_eq!(tool_option(&panel, "objectsOnPath", "rotate").as_f64(), Some(360.0));
+    assert_eq!(panel.app().ui.status, expected);
+}
+
+#[test]
+fn text_in_the_canvas_press_frame_commits_the_final_value() {
+    for (tool, field, key, expected) in [("scallop", "Intensity", "intensity", 0.73), ("objectsOnPath", "Rotate", "rotate", 73.0)] {
+        let mut app = new_app();
+        app.select_tool(tool);
+        app.run("window.panel", json!({"panel": "properties", "open": true})).unwrap();
+        let before = app.session.tool_options_of(tool)[key].clone();
+        let mut panel = Panel::new(app, |app, ui| {
+            app.tick(ui.ctx());
+            app.ui(ui);
+        });
+        panel.room(vec2(1600.0, 900.0));
+        type_over(&mut panel, field, "7");
+        assert_eq!(tool_option(&panel, tool, key), before);
+        let at = panel.app().canvas_view().unwrap().to_screen(craft_geom::Point::new(200.0, 150.0));
+        panel.frame_with(vec![
+            Event::Text("3".into()),
+            Event::PointerMoved(at),
+            Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE },
+        ]);
+        assert_eq!(tool_option(&panel, tool, key).as_f64(), Some(expected), "{tool}");
+    }
+}
+
+#[test]
+fn reverting_the_document_drops_both_kinds_of_tool_draft() {
+    for (tool, field, key) in [("scallop", "Intensity", "intensity"), ("objectsOnPath", "Rotate", "rotate")] {
+        for press in [true, false] {
+            let mut panel = tool_panel(tool);
+            let before = tool_option(&panel, tool, key);
+            type_over(&mut panel, field, "73");
+            // Revert increments the counter while keeping the document uid.
+            panel.app().session.active_mut().unwrap().reverts += 1;
+            if press {
+                commit_tool_draft(&mut panel.app());
+            }
+            panel.frame();
+            panel.key(Key::Enter, Modifiers::NONE);
+            assert_eq!(tool_option(&panel, tool, key), before, "{tool}, canvas press: {press}");
+        }
+    }
+}
+
+#[test]
+fn a_saver_error_reports_the_reason_and_leaves_the_option_unchanged() {
+    use crate::dialogs::objects_on_path_options;
+    use crate::dialogs::tool_options::ToolRows;
+
+    const REASON: &str = "Options refused";
+    fn rejecting_rows(app: &VectorcraftApp, _: &str) -> ToolRows {
+        ToolRows { save: |_, _, _| Err(REASON.into()), ..objects_on_path_options::rows(app) }
+    }
+
+    let tool = "objectsOnPath";
+    let mut app = new_app();
+    app.select_tool(tool);
+    let mut panel = Panel::new(app, |app, ui| tool_rows::option_rows(app, ui, "objectsOnPath", rejecting_rows));
+    let before = tool_option(&panel, tool, "rotate");
+    type_over(&mut panel, "Rotate", "30");
+    panel.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(panel.app().ui.status, REASON);
+    assert_eq!(tool_option(&panel, tool, "rotate"), before);
+}
+
+#[test]
 fn reset_puts_back_the_pivot_and_the_rotation_of_objects_on_path() {
     let mut app = new_app();
     app.select_tool("objectsOnPath");
@@ -2216,6 +2296,54 @@ fn a_switch_in_the_section_saves_only_its_own_option() {
 }
 
 #[test]
+fn a_tool_highlight_picker_applies_only_to_the_option_it_opened_on() {
+    use craft::color_ui::ui::{ColorChoiceWords, ColorPickerDialog};
+    use craft::ui::dialog::StackDialog as _;
+
+    for (tool, enabled, key) in [("livePaintBucket", "highlight", "color"), ("shapeBuilder", "highlightStroke", "highlightColor")] {
+        for action in ["accept", "cancel", "disable", "replace"] {
+            let mut app = new_app();
+            app.select_tool(tool);
+            app.run("tool.setOption", json!({"key": enabled, "value": true})).unwrap();
+            let before = app.session.tool_options_of(tool)[key].clone();
+            let mut panel = Panel::new(app, |app, ui| {
+                show(app, ui);
+                crate::tests::picks::dialogs(app, ui);
+            });
+            let words = Env::of_root(panel.ctx()).words::<ColorChoiceWords>();
+            panel.click_role("Color", Role::COMBO_BOX);
+            panel.click(words.select_custom.as_str());
+            panel.frame();
+            let dialogs = panel.app().dialogs().unwrap();
+            let ctx = panel.ctx().clone();
+            let id = dialogs.with(|host| host.get::<ColorPickerDialog>().map(|picker| picker.id())).unwrap();
+            let picked = json!("#123456");
+            dialogs.with(|host| host.set_json_field(&ctx, id, "color", picked.clone())).unwrap();
+            panel.frame();
+            let expected = match action {
+                "accept" => picked,
+                "disable" => {
+                    panel.app().run("tool.setOption", json!({"key": enabled, "value": false})).unwrap();
+                    before
+                }
+                "replace" => {
+                    panel.app().run("tool.setOption", json!({"key": key, "value": "#abcdef"})).unwrap();
+                    tool_option(&panel, tool, key)
+                }
+                _ => before,
+            };
+            if action == "cancel" {
+                assert!(dialogs.with(|host| host.cancel_by_id(&ctx, id)));
+            } else {
+                assert!(dialogs.with(|host| host.confirm_by_id(&ctx, id)));
+            }
+            panel.frame();
+            assert_eq!(tool_option(&panel, tool, key), expected, "{tool}: {action}");
+        }
+    }
+}
+
+#[test]
 fn fill_area_shows_only_the_options_it_takes_from_the_shape_builder() {
     let panel = tool_panel("fillArea");
     assert!(panel.shows("Gap Detection") && panel.shows("Gap Length") && panel.shows("Consider Open Filled Paths as Closed"));
@@ -2225,23 +2353,25 @@ fn fill_area_shows_only_the_options_it_takes_from_the_shape_builder() {
 
 #[test]
 fn a_custom_gap_length_is_saved_before_the_canvas_takes_the_press() {
-    let typed = || {
-        let mut app = new_app();
-        app.select_tool("shapeBuilder");
-        app.run("tool.setOption", json!({"values": {"gapDetection": true, "gapLength": 9.5}})).unwrap();
-        let mut panel = Panel::new(app, show);
-        type_over(&mut panel, "Custom", "7");
-        panel
-    };
-    let gap = |panel: &Panel| tool_option(panel, "shapeBuilder", "gapLength").as_f64();
-    let panel = typed();
-    commit_tool_draft(&mut panel.app());
-    assert_eq!(gap(&panel), Some(7.0));
+    for tool in ["shapeBuilder", "fillArea"] {
+        let typed = || {
+            let mut app = new_app();
+            app.select_tool(tool);
+            app.run("tool.setOption", json!({"values": {"gapDetection": true, "gapLength": 9.5}})).unwrap();
+            let mut panel = Panel::new(app, show);
+            type_over(&mut panel, "Custom", "7");
+            panel
+        };
+        let gap = |panel: &Panel| tool_option(panel, tool, "gapLength").as_f64();
+        let panel = typed();
+        commit_tool_draft(&mut panel.app());
+        assert_eq!(gap(&panel), Some(7.0), "{tool}");
 
-    let panel = typed();
-    panel.app().run("tool.setOption", json!({"key": "gapDetection", "value": false})).unwrap();
-    commit_tool_draft(&mut panel.app());
-    assert_eq!(gap(&panel), Some(9.5), "Gap Detection dims the field, which drops the draft");
+        let panel = typed();
+        panel.app().run("tool.setOption", json!({"key": "gapDetection", "value": false})).unwrap();
+        commit_tool_draft(&mut panel.app());
+        assert_eq!(gap(&panel), Some(9.5), "{tool}: Gap Detection dims the field and drops the draft");
+    }
 }
 
 #[test]
@@ -2349,6 +2479,28 @@ fn a_liquify_edit_leaves_the_other_fractions_exact() {
     let options = panel.app().session.tool_options_of("wrinkle");
     let kept = ["horizontal", "vertical", "intensity"].map(|key| options[key].as_f64());
     assert_eq!(kept, [Some(0.304), Some(0.55), Some(0.123)]);
+}
+
+#[test]
+fn explicitly_typing_the_shown_liquify_percentage_replaces_the_saved_fraction() {
+    for (field, key) in [("Horizontal", "horizontal"), ("Vertical", "vertical")] {
+        for press in [true, false] {
+            let mut app = new_app();
+            app.select_tool("wrinkle");
+            app.run("tool.setOption", json!({"key": key, "value": 0.304})).unwrap();
+            let mut panel = Panel::new(app, show);
+            panel.focus_role(field, Role::SPIN_BUTTON);
+            panel.key(Key::Enter, Modifiers::NONE);
+            assert_eq!(tool_option(&panel, "wrinkle", key).as_f64(), Some(0.304));
+            type_over(&mut panel, field, "30");
+            if press {
+                commit_tool_draft(&mut panel.app());
+            } else {
+                panel.key(Key::Enter, Modifiers::NONE);
+            }
+            assert_eq!(tool_option(&panel, "wrinkle", key).as_f64(), Some(0.3), "{field}, canvas press: {press}");
+        }
+    }
 }
 
 #[test]
