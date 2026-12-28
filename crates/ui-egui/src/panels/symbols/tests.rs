@@ -398,6 +398,57 @@ fn drop_to_command() {
     }
 }
 
+/// Art dropped in the blank space of the panel makes a symbol of it in one undo step: beside a thumbnail, below the
+/// last symbol in both views, and beside and below the message of a document without symbols.
+#[test]
+fn art_dropped_in_the_blank_space_around_the_symbols_makes_a_symbol() {
+    const EMPTY: &str = "No symbols in this document";
+    // What the drop is next to, whether it lands at the panel's end edge, and whether it lands halfway to the footer.
+    let cases: [(&str, Setup, &str, &str, bool, bool); _] = [
+        ("beside a thumbnail", drop_doc, "thumbnail", "Dot", true, false),
+        ("below the thumbnails", drop_doc, "thumbnail", "Dot", false, true),
+        ("below the rows", drop_doc, "smallList", "Dot", false, true),
+        ("beside the empty message", art_only, "thumbnail", EMPTY, true, false),
+        ("below the empty message", art_only, "thumbnail", EMPTY, false, true),
+    ];
+    for (what, setup, view, anchor, beside, below) in cases {
+        let mut app = setup();
+        app.run("ui.panelView", json!({"panel": "symbols", "view": view})).unwrap();
+        let undo = undo_len(&app);
+        let before = symbols(&mut app);
+        let mut p = harness(app, art_and_symbols);
+        // A name or a title as it is painted, whose control is as wide as the panel; a thumbnail paints no name.
+        let near = p.painted(anchor).first().copied().unwrap_or_else(|| p.rect(anchor));
+        let footer = p.rect("New Symbol");
+        let x = if beside { footer.center().x } else { near.center().x };
+        let y = if below { near.bottom().midpoint(footer.top()) } else { near.center().y };
+        assert!(!near.contains(egui::pos2(x, y)), "{what}: the drop is clear of {near:?}");
+        p.drag_to("Art", egui::pos2(x, y), Modifiers::NONE);
+        let mut app = p.app();
+        assert_eq!(symbols(&mut app), [before, vec!["New Symbol".to_string()]].concat(), "{what}");
+        assert_eq!(art(&app, "New Symbol"), (1, 0), "{what}: the art became an instance");
+        assert_eq!(undo_len(&app), undo + 1, "{what}: one undo step");
+    }
+}
+
+/// Art dragged from contents that File › Revert replaced during the drag makes no symbol in the blank space.
+#[test]
+fn stale_art_dropped_below_the_symbols_makes_no_symbol() {
+    let mut p = harness(drop_doc(), art_and_symbols);
+    let undo = undo_len(&p.app());
+    let (near, footer) = (p.rect("Dot"), p.rect("New Symbol"));
+    let to = egui::pos2(near.center().x, near.bottom().midpoint(footer.top()));
+    let from = p.rect("Art").center();
+    p.drag_hold_between(from, to);
+    p.app().session.active_mut().unwrap().reverts += 1;
+    p.frame();
+    assert!(craft::ui::runtime::drag::active::<PanelDrag>(p.ctx()).is_some(), "the art is still dragged");
+    p.release();
+    let mut app = p.app();
+    assert_eq!(symbols(&mut app), ["Leaf", "Dot"]);
+    assert_eq!(undo_len(&app), undo);
+}
+
 /// The panel's footer buttons, a click and a double click on a symbol, its item menu, the panel
 /// menu's rows and the Control bar's symbol controls run their commands, with what the modifiers
 /// held decide: Shift on New Symbol (the button or the menu row) and on Redefine Symbol keeps the
