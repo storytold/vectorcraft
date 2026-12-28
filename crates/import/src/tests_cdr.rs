@@ -891,6 +891,23 @@ fn fountain_fills_and_graded_transparency_open_without_a_warning() {
     }
 }
 
+/// The mask of a graded transparency takes four anchors and one object from what a saved document
+/// may hold, as its square does. When it does not fit, the square opens without it, with a warning.
+#[test]
+fn a_mask_past_what_a_saved_document_may_hold_is_left_out() {
+    use craft_cdr::Warning;
+    let red = synth::color(5, [0, 0, 255, 0]);
+    let [white, black] = white_and_black();
+    let fills = vec![fountain(2, white, black), V(1300).fill(3, &red)];
+    let bytes = tiled_drawing(fills, vec![], vec![filled_square(3, None, vec![graded_transparency(2)])]);
+    for (anchors, objects, masked) in [(8, 2, true), (7, 2, false), (8, 1, false)] {
+        let (doc, notes) = super::cdr::document_within(&bytes, anchors, objects);
+        let [square] = paths(&doc).try_into().unwrap_or_else(|p| panic!("{anchors} {objects}: {p:?}"));
+        assert_eq!(square.extras().mask.is_some(), masked, "{anchors} {objects}");
+        assert_eq!(notes, if masked { vec![] } else { vec![Warning::TooDeep, Warning::Lenses] }, "{anchors} {objects}");
+    }
+}
+
 /// The gray inks of the opaque and the clear end of a graded transparency.
 fn white_and_black() -> [[u8; 12]; 2] {
     [synth::color(9, [255, 0, 0, 0]), synth::color(9, [0; 4])]

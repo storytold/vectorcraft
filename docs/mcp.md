@@ -24725,8 +24725,10 @@ Text of versions before 7, blends, drop shadows, extrusions, other objects the r
 without a picture the reader reads are left out. Tiles that the drawing shifts, mirrors or
 changes with their object open as plain tiles, and lenses, graded transparency of other kinds or versions or on text or bitmaps or a clipping container, other transparency and merge modes without a VectorCraft
 blend mode are not applied. The `warnings` of `document.open` name each of these kinds the drawing had, and say when
-damaged parts or parts past the import limits were left out. Drawings of versions after 27 are refused with a message, and so are packages that are
-encrypted, ZIP64 archives or split across files. VectorCraft doesn't write `.cdr` files. After a drawing opens with
+damaged parts or parts past the import limits were left out. A `.cdr`, `.cdt` or `.cmx` file opens with at most the
+4,194,304 objects and 33,554,432 anchor points that a saved document opens with (524,288 and 4,194,304 on the web).
+Of those objects, 10,000 are reserved for layers. Drawings of versions after 27 are refused with a message, and so
+are packages that are encrypted, ZIP64 archives or split across files. VectorCraft doesn't write `.cdr` files. After a drawing opens with
 warnings, an export or Save As to its own path needs `acknowledgeLoss: true`.
 
 Public specifications cover only parts of versions 1 to 4, so for the rest the importer reads the layouts found in public sample files. A

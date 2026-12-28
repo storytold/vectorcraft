@@ -22,6 +22,7 @@ use crate::Result;
 mod arrows;
 mod bitmaps;
 mod fountain;
+mod room;
 mod shapes;
 mod text;
 mod tiles;
@@ -178,6 +179,17 @@ pub fn import_cmx(bytes: &[u8]) -> Result<(Document, Vec<String>)> {
     Ok((doc, warnings))
 }
 
+/// Maps a `.cdr` file within the given limits and returns the document and the mapping's own notes.
+/// Reader warnings are excluded. The `objects` limit excludes layers.
+#[cfg(test)]
+pub(crate) fn document_within(bytes: &[u8], anchors: usize, objects: usize) -> (Document, Vec<Warning>) {
+    let d = craft_cdr::read(bytes, Limits::default()).unwrap();
+    let mut b = shapes::Builder::new();
+    b.room = room::Room { anchors, objects };
+    let doc = b.document(&d);
+    (doc, b.notes)
+}
+
 /// The document of `d`, one warning for each kind of content left out or changed, and whether a
 /// container was left clipping nothing because the mapping left out its contents. `with_arrowheads`
 /// is the warning of a drawing that opens with arrowheads.
@@ -317,7 +329,6 @@ impl shapes::Builder {
                 if l.kind != LayerKind::Drawing && l.kind != LayerKind::Desktop {
                     continue;
                 }
-                let art = self.objects(&l.objects, p.to_doc);
                 let n = seen.entry(l.name.as_str()).or_insert(0);
                 let key = (l.name.clone(), *n);
                 *n += 1;
@@ -328,7 +339,7 @@ impl shapes::Builder {
                 match by_name.get(&key).and_then(|is| is.iter().copied().find(|&i| below.is_none_or(|b| i > b))) {
                     Some(i) => {
                         if let Some(out) = layers.get_mut(i) {
-                            out.add(art, l.flags);
+                            out.add(self.objects(&l.objects, p.to_doc), l.flags);
                         }
                         below = Some(i);
                     }
@@ -365,7 +376,7 @@ impl shapes::Builder {
                         let is = by_name.entry(key).or_default();
                         is.insert(is.partition_point(|&i| i < at), at);
                         let mut out = LayerOut::new(l.name.clone());
-                        out.add(art, l.flags);
+                        out.add(self.objects(&l.objects, p.to_doc), l.flags);
                         layers.insert(at, out);
                         below = Some(at);
                     }
@@ -486,13 +497,13 @@ impl shapes::Builder {
                 self.notes.push(Warning::TooDeep);
                 continue;
             }
-            let list = if g.hidden { &mut self.hidden_guides } else { &mut self.guide_list };
-            if turn.abs() < 1e-9 {
-                list.push(Guide { artboard, ..Guide::new(false, at.y) });
-            } else if (turn - 90.0).abs() < 1e-9 {
-                list.push(Guide { artboard, ..Guide::new(true, at.x) });
-            } else {
+            let vertical = (turn - 90.0).abs() < 1e-9;
+            let straight = vertical || turn.abs() < 1e-9;
+            if !straight {
                 self.angled_guide(at, g.angle, p.rect, g.hidden);
+            } else if self.take_room(0, 1) {
+                let list = if g.hidden { &mut self.hidden_guides } else { &mut self.guide_list };
+                list.push(Guide { artboard, ..Guide::new(vertical, if vertical { at.x } else { at.y }) });
             }
         }
     }

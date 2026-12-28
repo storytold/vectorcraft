@@ -14,31 +14,33 @@ use super::shapes::{Builder, bez};
 
 /// The most anchors the arrowheads of all strokes may have together, an arrowhead counted for each
 /// stroke end that shows it: a saved document stores it for each. An eighth of the anchors a saved
-/// document is read with, which leaves the rest for the paths: 4,194,304, or 524,288 on the web.
+/// document is read with, so that at least the rest is left for the paths: 4,194,304, or 524,288 on
+/// the web. They also take from [`super::room::Room`].
 const MAX_HEAD_ANCHORS: usize = vectorcraft_doc::geom::path::MAX_READ_ANCHORS / 8;
 /// The miter limit of the lines of an arrowhead: a new stroke's.
 const MITER_LIMIT: f64 = 10.0;
 /// The precision, in outline widths, that keeps narrow gaps of an arrowhead.
 const HEAD_PRECISION: f64 = 1e-4;
 
-/// The arrowheads made so far.
+/// Cached arrowheads and the stroke arrowhead budget.
 pub(super) struct Made {
-    /// By the drawing's arrowhead and whether it is at the end of a line; `None` for one a document
-    /// can't hold.
+    /// By source arrowhead and stroke end. `None` means conversion failed.
     heads: HashMap<(*const cd::Arrowhead, bool), Option<Arc<CustomArrowhead>>>,
     /// How many anchors the arrowheads of further strokes may have.
     anchors_left: usize,
+    /// Whether any stroke got an arrowhead.
+    shown: bool,
 }
 
 impl Made {
-    /// No arrowheads have been made yet, and the whole anchor limit is left.
+    /// An empty cache with the full arrowhead budget.
     pub(super) fn new() -> Self {
-        Made { heads: HashMap::new(), anchors_left: MAX_HEAD_ANCHORS }
+        Made { heads: HashMap::new(), anchors_left: MAX_HEAD_ANCHORS, shown: false }
     }
 
     /// Whether any stroke got an arrowhead.
     pub(super) fn any(&self) -> bool {
-        self.heads.values().any(Option::is_some)
+        self.shown
     }
 }
 
@@ -70,6 +72,7 @@ impl Builder {
         if l.start_arrow.is_none() && l.end_arrow.is_none() {
             return l;
         }
+        self.arrows.shown = true;
         // The end of the line is the arrowhead's origin, and the line stops short of it.
         l.arrow_align = ArrowAlign::Tip;
         self.thin_heads |= l.width < StrokeLayer::LEAST_ARROW_WEIGHT;
@@ -97,14 +100,17 @@ impl Builder {
             Some(made) => made.clone(),
             None => custom_head(format!("Arrowhead {}", self.arrows.heads.len() + 1), head, end).map(Arc::new),
         };
-        let Some(left) = self.arrows.anchors_left.checked_sub(made.as_ref().map_or(0, |made| made.path.anchor_count())) else {
-            // No arrowhead after this one is made.
+        let anchors = made.as_ref().map_or(0, |made| made.path.anchor_count());
+        let Some(left) = self.arrows.anchors_left.checked_sub(anchors) else {
             self.arrows.anchors_left = 0;
             self.note(Warning::TooDeep);
             return None;
         };
-        self.arrows.anchors_left = left;
         self.arrows.heads.entry(key).or_insert_with(|| made.clone());
+        if !self.take_room(anchors, 0) {
+            return None;
+        }
+        self.arrows.anchors_left = left;
         if made.is_none() {
             self.note(Warning::Arrowheads);
         }
@@ -150,7 +156,7 @@ fn custom_head(name: String, head: &cd::Arrowhead, end: bool) -> Option<CustomAr
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::cdr) mod tests {
     use craft_cdr::model::{Geometry, Matrix, Path, Pt, Segment};
     use craft_geom::bez::subpaths;
     use kurbo::{BezPath, Point, Rect, Shape as _};
@@ -168,7 +174,7 @@ mod tests {
         Arc::new(cd::Arrowhead { path: Path { subpaths }, stop })
     }
 
-    fn triangle() -> Arc<cd::Arrowhead> {
+    pub(in crate::cdr) fn triangle() -> Arc<cd::Arrowhead> {
         head(vec![sub(&[(0.0, 0.0), (-4.0, 2.0), (-4.0, -2.0)], true)], 2.0)
     }
 
@@ -351,7 +357,7 @@ mod tests {
         assert!(b.notes.is_empty(), "{:?}", b.notes);
     }
 
-    /// The first arrowhead past the import's limit ends the making of arrowheads, and is not kept.
+    /// Exceeding the arrowhead cap stops conversion and leaves the cache unchanged.
     #[test]
     fn no_arrowhead_is_made_after_the_limit() {
         let mut b = Builder::new();
@@ -360,6 +366,27 @@ mod tests {
         for (s, left) in shapes.iter().zip([1, 0, 0]) {
             stroked(&mut b, s);
             assert_eq!((b.arrows.heads.len(), b.arrows.anchors_left), (1, left));
+        }
+    }
+
+    #[test]
+    fn a_smaller_arrowhead_can_use_the_remaining_room() {
+        let start = head(vec![sub(&[(0.0, 2.0), (-4.0, 2.0), (-4.0, -2.0), (0.0, -2.0)], true)], 2.0);
+        for (end, used) in [(Some(triangle()), 3), (None, 0)] {
+            let has_end = end.is_some();
+            let s = shape(vec![line(0.0)], Some(Arc::clone(&start)), end);
+            let mut b = Builder::new();
+            b.room.anchors = 3;
+            let (_, stroke) = stroked(&mut b, &s);
+
+            assert!(stroke.start_arrow.is_none());
+            assert_eq!(stroke.end_arrow.is_some(), has_end);
+            assert_eq!(b.notes, [Warning::TooDeep]);
+            assert_eq!(b.arrows.anchors_left, MAX_HEAD_ANCHORS - used);
+            assert_eq!(b.room.anchors, 3 - used);
+            assert_eq!(b.arrows.any(), has_end);
+            let cached = b.arrows.heads[&(Arc::as_ptr(&start), false)].as_ref().unwrap();
+            assert_eq!(cached.path.anchor_count(), 4);
         }
     }
 
