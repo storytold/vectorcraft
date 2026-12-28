@@ -161,17 +161,19 @@ fn sliders_row(table: Vec<AdjustField>) -> Param {
     .full_width()
 }
 
-/// Whether every point is readable and at least two distinct inputs remain after the effect normalizes the curve.
+/// Whether the curve fits the point limit and scale and has at least two distinct inputs after normalization.
 pub(crate) fn readable_curve(value: &Value, scale: f64, limit: usize) -> bool {
-    let number = |text: &str| text.trim().parse::<f64>().is_ok_and(f64::is_finite);
+    let in_scale = |n| (0.0..=scale).contains(&n);
+    let number = |text: &str| text.trim().parse::<f64>().is_ok_and(in_scale);
     let readable = match value {
         Value::String(text) => text
             .split(|c: char| c.is_whitespace() || c == ';')
             .filter(|pair| !pair.is_empty())
-            .all(|pair| pair.split_once(',').is_some_and(|(x, y)| number(x) && number(y))),
+            .enumerate()
+            .all(|(i, pair)| i < limit && pair.split_once(',').is_some_and(|(x, y)| number(x) && number(y))),
         Value::Array(points) => {
-            let point = |xy: &Value| xy.as_array().is_some_and(|xy| xy.len() == 2 && xy.iter().all(|n| n.as_f64().is_some_and(f64::is_finite)));
-            points.iter().all(point)
+            let point = |xy: &Value| xy.as_array().is_some_and(|xy| xy.len() == 2 && xy.iter().all(|n| n.as_f64().is_some_and(in_scale)));
+            points.len() <= limit && points.iter().all(point)
         }
         _ => false,
     };
@@ -182,7 +184,7 @@ pub(crate) fn readable_curve(value: &Value, scale: f64, limit: usize) -> bool {
 fn set_curve(fields: &mut DialogFields, key: &str, value: Value) -> Result<(), String> {
     if !value.is_null() && !readable_curve(&value, 255.0, CURVE_POINT_LIMIT) {
         return Err(format!(
-            "{}: it takes two or more points as \"x,y x,y\" or [x, y] pairs, with distinct inputs on the 0 to 255 scale",
+            "{}: it takes two or more points as \"x,y x,y\" or [x, y] pairs, with distinct inputs on the 0 to 255 scale and at most {CURVE_POINT_LIMIT} points",
             FieldRefusal::Rejects(&value).message(key)
         ));
     }
@@ -199,7 +201,7 @@ fn points_text(pts: impl IntoIterator<Item = [f32; 2]>) -> String {
 fn curve_row() -> Param {
     Param::custom(CURVE_ROW, tl!("Curve"), |ui, fields, _| {
         let pts = curve_points(json_value(fields, CURVE_ROW).as_ref());
-        let (response, text) = curve_body(ui, 255, &pts);
+        let (response, text) = curve_body(ui, 255, CURVE_POINT_LIMIT, &pts);
         if let Some(text) = text {
             fields.set(CURVE_ROW, FieldValue::Text(text));
         }
@@ -210,9 +212,9 @@ fn curve_row() -> Param {
 }
 
 /// The graph of the curve through `pts` (0..1 each; input across, output up) on a scale of 0..`levels`
-/// and its points as text. Returns the body's response and the new points text when the graph or
-/// the text was edited. The graph draws the curve the effect applies.
-pub(crate) fn curve_body(ui: &mut Ui, levels: u32, pts: &[(f32, f32)]) -> (Response, Option<String>) {
+/// and its points as text. Returns the body's response and the new points text after a graph edit or a text
+/// edit that fits the scale and point limit. The graph draws the curve the effect applies.
+pub(crate) fn curve_body(ui: &mut Ui, levels: u32, limit: usize, pts: &[(f32, f32)]) -> (Response, Option<String>) {
     let scale = levels.max(1) as f32;
     let curve = Curve::smooth(pts.iter().map(|&(x, y)| [(x * scale).round(), (y * scale).round()]).collect());
     let text = points_text(pts.iter().map(|&(x, y)| [x * scale, y * scale]));
@@ -232,7 +234,10 @@ pub(crate) fn curve_body(ui: &mut Ui, levels: u32, pts: &[(f32, f32)]) -> (Respo
             edited = Some(points_text(points.iter().copied()));
         }
         Field::new(tl!("Points")).show(ui, |ui, _| {
-            if let Some(typed) = TextField::new(tl!("Points"), Bind::given(text.clone())).id_salt("points").show(ui).events.landed() {
+            let shown = TextField::new(tl!("Points"), Bind::given(text.clone())).id_salt("points").show(ui);
+            if let Some(typed) = shown.events.landed()
+                && readable_curve(&Value::String(typed.clone()), f64::from(levels.max(1)), limit)
+            {
                 edited = Some(typed.clone());
             }
         });
@@ -252,8 +257,8 @@ pub mod testing {
     pub const SLIDERS: [Slider; 12] = super::SLIDERS;
 
     /// `curve_body` of this module.
-    pub fn curve_body(ui: &mut Ui, levels: u32, pts: &[(f32, f32)]) -> (Response, Option<String>) {
-        super::curve_body(ui, levels, pts)
+    pub fn curve_body(ui: &mut Ui, levels: u32, limit: usize, pts: &[(f32, f32)]) -> (Response, Option<String>) {
+        super::curve_body(ui, levels, limit, pts)
     }
 
     /// The points of a curve of `levels` levels (0..1 each): the effect's own reader of that scale.

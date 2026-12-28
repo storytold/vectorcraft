@@ -738,7 +738,14 @@ impl StackDialog for EffectGalleryDialog {
         match self.session.field_change(&self.catalog, self.selected, field, &value)? {
             Some(SessionField::Change(mut change)) => {
                 if let EffectChange::Replace { effects, .. } = &mut change {
-                    effects.iter_mut().for_each(|effect| self.type_colors(effect));
+                    for effect in effects {
+                        if let Some(FieldValue::Json(source @ Value::Object(_))) = effect.fields.get(TEXTURE_IMAGE) {
+                            let stored =
+                                vectorcraft_engine::cmd::read_texture_image(source, "ui.dialog.set").map_err(|e| format!("`{field}`: {e}"))?;
+                            effect.fields.set(TEXTURE_IMAGE, stored);
+                        }
+                        self.type_colors(effect);
+                    }
                 }
                 self.apply(change);
                 self.held.clear_refusal();
@@ -1167,6 +1174,39 @@ mod tests {
         assert!(matches!(held, Some(craft::ui::dialog::HeldOk::Refused(reason)) if reason.as_str().contains("Load a texture image")));
         assert!(app.effect_dialogs.gallery.is_some());
         assert!(effects(&app, node).is_empty());
+    }
+
+    #[test]
+    fn gallery_layers_decode_texture_sources_when_set() {
+        use vectorcraft_effects::pixel::texture;
+
+        let (mut app, ctx, node) = drawing();
+        let layers = |source: Value| json!([{"filter": "distort.glass", "visible": true, "params": {"texture": "loaded", "textureImage": source}}]);
+        let dialogs = app.dialogs().unwrap();
+        let shown = || dialogs.with(|h| h.get_mut_by_id::<EffectGalleryDialog>(id()).unwrap().json_fields().unwrap());
+        let png = texture_png(6);
+        let dir = vectorcraft_testkit::TempDir::new("gallery-texture-source");
+        let path = dir.join("texture.png");
+        std::fs::write(&path, &png).unwrap();
+        for source in [json!({"name": "texture.png", "dataBase64": vectorcraft_format::base64_encode(&png)}), json!({"path": path})] {
+            set(&app, &ctx, "effects", layers(source));
+            let shown = shown();
+            let stored = shown["effects"][0]["params"]["textureImage"].as_str().unwrap();
+            assert_eq!(texture(stored).map(|image| image.size()), Some((6, 4)));
+        }
+        let before = shown();
+        let stored = before["effects"][0]["params"]["textureImage"].as_str().unwrap();
+
+        let bad = layers(json!({"name": "texture.png", "dataBase64": "bm90IGFuIGltYWdl"}));
+        assert!(dialogs.with(|h| h.set_json_field(&ctx, id(), "effects", bad)).unwrap_err().contains("`effects`"));
+        assert_eq!(shown(), before);
+
+        frame(&mut app, &ctx);
+        assert_eq!(effects(&app, node)[0].params["textureImage"], stored, "the canvas previews the decoded texture");
+        hold_ok(&app, &ctx);
+        frame(&mut app, &ctx);
+        assert!(app.effect_dialogs.gallery.is_none());
+        assert_eq!(effects(&app, node)[0].params["textureImage"], stored);
     }
 
     #[test]

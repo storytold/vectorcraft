@@ -158,8 +158,13 @@ fn rows(selection: bool, has_selection: bool, note: bool, dwg: bool) -> Vec<Para
 }
 
 /// The units the Scale row's menu lists.
-fn scale_units() -> impl Iterator<Item = Unit> {
+pub(super) fn scale_units() -> impl Iterator<Item = Unit> {
     Unit::ALL.into_iter().filter(|unit| *unit != Unit::FeetInches)
+}
+
+/// Reads a unit by any spelling of a unit in the Scale menu.
+pub(super) fn read_scale_unit(value: &Value) -> Option<Unit> {
+    value.as_str().and_then(Unit::named).filter(|unit| scale_units().any(|listed| listed == *unit))
 }
 
 /// The scales the Scale row takes, as (smallest, largest).
@@ -198,7 +203,7 @@ pub(crate) fn scale_param(disabled_when: Option<(&str, FieldValue)>) -> Param {
         "scale" => set_number_in(fields, key, &value, scale_range()),
         // The menu holds a unit by its name, which `Unit::named` reads from its other spellings too.
         _ => {
-            let unit = value.as_str().and_then(Unit::named).filter(|unit| scale_units().any(|listed| listed == *unit));
+            let unit = read_scale_unit(&value);
             fields.set(key, unit.ok_or_else(|| FieldRefusal::Rejects(&value).message(key))?.label());
             Ok(())
         }

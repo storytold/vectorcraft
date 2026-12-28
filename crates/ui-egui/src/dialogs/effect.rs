@@ -515,7 +515,7 @@ fn launch(app: &mut VectorcraftApp, mut open: Open, baseline: Map<String, Value>
     let rows = effect_params(&open.cx, &DialogFields::new());
     open.opened = params_of_rows(&id, &rows, &form::fields_of(&rows, &baseline));
     let fields = form::fields_of(&rows, &shown);
-    let opened_loaded = is_loaded_texture(fields.text("texture"));
+    let opened_without_texture = is_loaded_texture(fields.text("texture")) && fields.text(TEXTURE_IMAGE).and_then(texture).is_none();
 
     let (cx, title) = (open.cx.clone(), heading(&open.cx));
     // A new effect's dialog opens with the values it was last confirmed with; an edit (or an
@@ -555,7 +555,7 @@ fn launch(app: &mut VectorcraftApp, mut open: Open, baseline: Map<String, Value>
     });
     let options = HeldOptions { cancel: Some(cancel), ..Default::default() };
     let dialog_id =
-        open_held_with(app, dialog, move |app, result| finish(app, &ctx, &confirmed, result, opened_loaded), options).ok_or("no window")?;
+        open_held_with(app, dialog, move |app, result| finish(app, &ctx, &confirmed, result, opened_without_texture), options).ok_or("no window")?;
     open.id = dialog_id;
     open.asking = false;
     app.effect_dialogs.effect = Some(open);
@@ -570,7 +570,13 @@ fn take_opening(app: &mut VectorcraftApp, opening: &Arc<()>) -> Option<Open> {
 
 /// What OK runs: the command keeps the preview as one undo step. An `Err` keeps the dialog open
 /// with the reason, and the record with a fresh preview.
-fn finish(app: &mut VectorcraftApp, ctx: &egui::Context, opening: &Arc<()>, result: &ParamResult, opened_loaded: bool) -> Result<(), String> {
+fn finish(
+    app: &mut VectorcraftApp,
+    ctx: &egui::Context,
+    opening: &Arc<()>,
+    result: &ParamResult,
+    opened_without_texture: bool,
+) -> Result<(), String> {
     let Some(mut open) = take_opening(app, opening) else { return Ok(()) };
     if let Err(why) = open.check_source(app) {
         app.effect_dialogs.effect = Some(open);
@@ -580,7 +586,7 @@ fn finish(app: &mut VectorcraftApp, ctx: &egui::Context, opening: &Arc<()>, resu
         app.effect_dialogs.effect = Some(open);
         return Err(why);
     }
-    if !opened_loaded && let Err(why) = check_loaded_texture(&open.cx.id, result.fields.text("texture"), result.fields.text(TEXTURE_IMAGE)) {
+    if !opened_without_texture && let Err(why) = check_loaded_texture(&open.cx.id, result.fields.text("texture"), result.fields.text(TEXTURE_IMAGE)) {
         app.effect_dialogs.effect = Some(open);
         return Err(why);
     }
@@ -641,6 +647,7 @@ fn is_loaded_texture(selected: Option<&str>) -> bool {
     selected.is_some_and(|id| id.eq_ignore_ascii_case(LOADED))
 }
 
+/// Refuses Loaded Texture on an effect with a texture menu when its stored image is missing or unreadable.
 pub(super) fn check_loaded_texture(effect: &str, selected: Option<&str>, image: Option<&str>) -> Result<(), String> {
     if super::effect_params::loads_texture(effect) && is_loaded_texture(selected) && image.and_then(texture).is_none() {
         return Err(tl!("Load a texture image before applying the effect.").into());
@@ -1271,6 +1278,29 @@ mod tests {
         assert!(app.effect_dialogs.effect.is_none());
         assert_eq!(params(&app, node)["texture"], "loaded");
         assert_eq!(params(&app, node)["distortion"], 12);
+    }
+
+    #[test]
+    fn ok_refuses_a_loaded_texture_after_its_image_is_cleared() {
+        let mut app = app();
+        let node = rect(&mut app, 10);
+        app.run("select.all", json!({})).unwrap();
+        let mut png = Vec::new();
+        image::RgbaImage::from_pixel(4, 4, image::Rgba([40, 60, 90, 255]))
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let source = json!({"name": "texture.png", "dataBase64": vectorcraft_format::base64_encode(&png)});
+        app.run("effect.apply", json!({"effect": GLASS, "item": null, "params": {"textureImage": source}})).unwrap();
+        let before = params(&app, node);
+        app.run("effect.dialog", json!({"effect": GLASS, "item": null, "index": 0})).unwrap();
+        let dialog = id(&app);
+        set(&mut app, "preview", json!(false));
+        set(&mut app, "textureImage", Value::Null);
+        ok(&mut app);
+
+        let held = app.dialogs().unwrap().with(|h| h.held_state(dialog));
+        assert!(matches!(held, Some(craft::ui::dialog::HeldOk::Refused(reason)) if reason.as_str().contains("Load a texture image")));
+        assert_eq!(params(&app, node), before);
     }
 
     #[test]

@@ -35,7 +35,10 @@ use vectorcraft_effects::{
     SIDE_STAYS_WHOLE, SurfaceKind, SurfaceMap,
 };
 
-use super::revolve::{Place, bevel_row, c3, cap_row, light_editor, parse_rgb_hex};
+use super::revolve::{
+    BLEND_STEPS_RANGE, CLASSIC_BEVEL_HEIGHT_RANGE, CLASSIC_OFFSET_RANGE, DEPTH_RANGE, PERCENT_RANGE, Place, SWEEP_RANGE, bevel_row, c3, cap_row,
+    light_editor, parse_rgb_hex,
+};
 use super::set_rules::{outside, set_flag};
 use super::three_d::{Data, with_fields};
 use super::track_cube::{SHADE_DARK, SHADE_LIGHT};
@@ -129,11 +132,11 @@ pub(crate) fn object_params(data: &Data, place: Place, effect: &str) -> Vec<Para
     let shaped: Vec<&str> = options_of(effect, "bevel").into_iter().map(|(value, _)| value).filter(|v| *v != "none").collect();
     let mut rows = vec![
         Param::section(tl!("Object")),
-        length_row(effect, "depth", tl!("Depth"), (0.0, 2000.0), lengths),
+        length_row(effect, "depth", tl!("Depth"), DEPTH_RANGE, lengths),
         cap_row(),
         Param::section(c3("Bevel")),
         bevel_row(data, CLASSIC_EXTRUDE, place),
-        length_row(effect, "bevelHeight", tl!("Height"), (1.0, 100.0), lengths).enabled_when_in("bevel", shaped.clone()),
+        length_row(effect, "bevelHeight", tl!("Height"), CLASSIC_BEVEL_HEIGHT_RANGE, lengths).enabled_when_in("bevel", shaped.clone()),
         toggle_row(effect, "bevelInside", tl!("Bevel Inside")).enabled_when_in("bevel", shaped),
     ];
     rows.extend(map_art_button(place));
@@ -144,9 +147,9 @@ pub(crate) fn object_params(data: &Data, place: Place, effect: &str) -> Vec<Para
 pub(crate) fn revolve_params(data: &Data, place: Place, effect: &str) -> Vec<Param> {
     let mut rows = vec![
         Param::section(tl!("Object")),
-        range_row(effect, "angle", tl!("Angle"), (0.0, 360.0), Some(UnitKind::Degrees), 1),
+        range_row(effect, "angle", tl!("Angle"), SWEEP_RANGE, Some(UnitKind::Degrees), 1),
         cap_row(),
-        length_row(effect, "offset", tl!("Offset"), (0.0, 1000.0), length_units(data.unit, data.bare_points)),
+        length_row(effect, "offset", tl!("Offset"), CLASSIC_OFFSET_RANGE, length_units(data.unit, data.bare_points)),
         choice_row(effect, "edge", tl!("Axis side")),
     ];
     rows.extend(map_art_button(place));
@@ -163,14 +166,14 @@ pub(crate) fn surface_params(data: &Data, fields: &DialogFields, place: Place, e
     let is_lit = fields.text("surface").is_some_and(|s| lit.contains(&s));
     let custom = fields.text("shadingColor") == Some("custom");
     let unlit_off = |row: Param| row.enabled_when_in("surface", lit);
-    let percent = |key: &str, label: &'static str| place.lighting_row(range_row(effect, key, label, (0.0, 100.0), Some(UnitKind::Percent), 1));
+    let percent = |key: &str, label: &'static str| place.lighting_row(range_row(effect, key, label, PERCENT_RANGE, Some(UnitKind::Percent), 1));
     let mut rows =
         vec![choice_row(options, "surface", tl!("Surface")), light_editor(data, place, true), unlit_off(percent("ambient", tl!("Ambient Light")))];
     if effect != CLASSIC_ROTATE {
         rows.push(percent("highlightIntensity", tl!("Highlight Intensity")).enabled_when("surface", "plastic"));
         rows.push(percent("highlightSize", tl!("Highlight Size")).enabled_when("surface", "plastic"));
     }
-    rows.push(unlit_off(place.lighting_row(range_row(effect, "blendSteps", tl!("Blend Steps"), (1.0, 256.0), None, 0))));
+    rows.push(unlit_off(place.lighting_row(range_row(effect, "blendSteps", tl!("Blend Steps"), BLEND_STEPS_RANGE, None, 0))));
     rows.push(unlit_off(choice_row(options, "shadingColor", tl!("Shading Color"))));
     if custom {
         rows.push(shading_custom());

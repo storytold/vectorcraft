@@ -305,6 +305,7 @@ pub fn curve_points_on(v: Option<&Value>, max: f64, cap: usize) -> Vec<(f32, f32
 }
 
 /// Reads up to `cap` finite points on the given scale, clamps them to 0..1, and sorts and deduplicates by input.
+/// The scale maximum `max` must be positive and finite.
 pub fn normalized_curve_points(v: Option<&Value>, max: f64, cap: usize) -> Vec<(f32, f32)> {
     let mut pts: Vec<(f64, f64)> = match v {
         Some(Value::String(s)) => s

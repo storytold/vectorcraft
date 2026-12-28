@@ -87,6 +87,29 @@ fn curves_need_two_inputs_after_normalization_on_the_effects_scale() {
 }
 
 #[test]
+fn curves_refuse_points_outside_the_scale_or_over_the_limit() {
+    use vectorcraft_effects::CURVE_POINT_LIMIT;
+    use vectorcraft_effects::addons::duotone::{DUOTONE, MAX_CURVE_POINTS};
+
+    let mut app = effect("adjust.curves");
+    let too_many = Value::Array((0..=CURVE_POINT_LIMIT).map(|x| json!([x % CURVE_POINT_LIMIT, 0])).collect());
+    refuses(&mut app, &[("points", json!([[0, -1], [255, 255]]), "0 to 255"), ("points", too_many, "0 to 255")]);
+
+    let mut app = effect(DUOTONE);
+    let tones = |curve| json!([{"color": "#ff0000", "curve": curve}]);
+    let too_many = (0..=MAX_CURVE_POINTS).map(|x| format!("{x},0")).collect::<Vec<_>>().join(" ");
+    refuses(&mut app, &[("tones", tones("0,0 100,101"), "1 to 4 tones"), ("tones", tones(too_many.as_str()), "1 to 4 tones")]);
+}
+
+#[test]
+fn duotone_refuses_a_color_component_too_large_to_store() {
+    let mut app = effect(vectorcraft_effects::addons::duotone::DUOTONE);
+    let tones = |r: f64| json!([{"color": {"model": "rgb", "r": r, "g": 0, "b": 0}}]);
+    set(&mut app, "tones", tones(1.0));
+    refuses(&mut app, &[("tones", tones(1e100), "1 to 4 tones")]);
+}
+
+#[test]
 fn scribble_and_texture_menus_refuse_a_name_they_do_not_list() {
     let mut app = effect("stylize.scribble");
     refuses(&mut app, &[("__scribbleSetting", json!("wobbly"), ""), ("__scribbleSetting", json!(3), "")]);
@@ -137,6 +160,30 @@ fn revolve_and_tip_rows_name_their_range() {
 }
 
 #[test]
+fn three_d_numbers_use_the_same_bounds_off_their_page() {
+    let mut app = effect("threeD.classicRevolve");
+    refuses(&mut app, &[("perspectiveAngle", json!(161), "from 0 to 160"), ("ambient", json!(101), "from 0 to 100")]);
+    set(&mut app, "perspectiveAngle", json!(160));
+    set(&mut app, "__page", json!("rotation"));
+    settle(&mut app);
+    refuses(&mut app, &[("perspectiveAngle", json!(161), ""), ("offset", json!(1001), "from 0 to 1000")]);
+}
+
+#[test]
+fn selected_light_must_exist_in_modern_and_classic_dialogs() {
+    for id in [vectorcraft_effects::REVOLVE, vectorcraft_effects::CLASSIC_REVOLVE] {
+        let mut app = effect(id);
+        set(&mut app, "__page", json!("lighting"));
+        settle(&mut app);
+        refuses(&mut app, &[("__light", json!(1), "from 0 to 0")]);
+        set(&mut app, "lights", json!([{"intensity": 50}, {"intensity": 60}]));
+        set(&mut app, "__light", json!(1));
+        refuses(&mut app, &[("__light", json!(2), "from 0 to 1")]);
+        assert_eq!(fields(&app)["__light"], 1);
+    }
+}
+
+#[test]
 fn guide_and_grid_counts_name_their_range() {
     let mut app = with_art();
     color_guide_options::open(&mut app);
@@ -162,6 +209,9 @@ fn drawing_export_rows_refuse_a_scale_a_unit_and_pens_they_cannot_write() {
     app.run("ui.hpglOptionsDialog", json!({"path": "/out/a.plt"})).unwrap();
     refuses(&mut app, &[("pens", json!([]), "#rrggbb"), ("pens", json!(["red"]), "#rrggbb"), ("pens", json!(["#+f0000"]), "#rrggbb")]);
     set(&mut app, "pens", json!(["#ff0000"]));
+    refuses(&mut app, &[("__pens", json!(["#00ff00"]), "read only")]);
+    set(&mut app, "pens", Value::Null);
+    assert_eq!(fields(&app).get("pens"), Some(&Value::Null));
 }
 
 #[test]

@@ -78,6 +78,24 @@ fn map_art_places_art_on_each_part_of_a_revolved_profile() {
     h.cancel();
 }
 
+#[test]
+fn map_art_refuses_duplicate_surfaces_and_non_boolean_map_runs() {
+    let mut h = opened(with_symbol(SQUARE), json!({"effect": CLASSIC_REVOLVE, "item": null}));
+    h.set("__page", json!("mapArt"));
+    let map = json!({"surface": 1, "symbol": "Mark"});
+    h.set("mapArt", json!([map]));
+    h.set("mapRuns", json!(true));
+    let before = (h.json("mapArt"), h.json("mapRuns"));
+    assert_eq!(before, (json!([map]), json!(true)));
+
+    let ctx = h.fixture.ctx().clone();
+    for (key, value, reason) in [("mapArt", json!([map, map]), "more than once"), ("mapRuns", json!("false"), "`mapRuns`")] {
+        let refused = super::super::three_d::with_fields(&mut h.app(), |dialog| dialog.set_json_field(&ctx, key, value)).unwrap().unwrap_err();
+        assert!(refused.contains(reason), "{refused}");
+        assert_eq!((h.json("mapArt"), h.json("mapRuns")), before);
+    }
+}
+
 /// A map of a drawing saved before the parts were numbered lies around the whole side, the one surface listed, until
 /// Split gives each part its own.
 #[test]

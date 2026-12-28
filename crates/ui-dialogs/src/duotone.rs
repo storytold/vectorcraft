@@ -22,6 +22,7 @@ use craft::ui::text::HexField;
 use egui::{Response, Ui};
 use serde_json::{Map, Value, json};
 use vectorcraft_color::Color;
+use vectorcraft_color::value::color_is_finite;
 use vectorcraft_effects::addons::duotone::{MAX_CURVE_POINTS, MAX_TONES, tone_curve_points};
 
 use super::effect_adjust::{curve_body, json_value, readable_curve};
@@ -85,7 +86,7 @@ fn tones(fields: &DialogFields) -> Vec<Value> {
 /// where it has them.
 fn readable_tone(tone: &Value) -> bool {
     let given = |key: &str, reads: fn(&Value) -> bool| tone.get(key).is_none_or(|v| v.is_null() || reads(v));
-    read_color(tone).is_some()
+    read_color(tone).is_some_and(|color| color_is_finite(&color))
         && given("curve", |curve| readable_curve(curve, 100.0, MAX_CURVE_POINTS))
         && given("swatch", Value::is_string)
         && tone.get("active").is_none_or(Value::is_boolean)
@@ -230,7 +231,7 @@ fn curve_rows(ui: &mut Ui, fields: &mut DialogFields) -> Response {
             }
         });
         // Duotone uses the shared graph and text controls for a curve stored inside a tone.
-        set_curve = curve_body(ui, 100, &pts).1;
+        set_curve = curve_body(ui, 100, MAX_CURVE_POINTS, &pts).1;
         Row::new().show(ui, |ui, _| {
             for (label, curve) in [(tl!("Reset to Linear"), LINEAR), (tl!("Reset to Inverse"), INVERSE)] {
                 if Button::new(label).id_salt(curve).show(ui).clicked() {

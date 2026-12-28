@@ -2410,12 +2410,15 @@ For `ui.dialog.*`, until the next pass closes a dialog whose OK the app accepted
 its range is not moved to the nearer end. The error names the value, and in many dialogs also the range, for example
 "`rows` can't take 501: it takes a whole number from 1 to 500" in Split Into Grid.
 
-In Preferences, `ui.dialog.set` takes the values that `prefs.set` takes and refuses the others: a menu preference takes
-the id of a choice or its label, in any case, and `ui.dialog.fields` then shows the id.
+In Preferences, for preferences with one value, `ui.dialog.set` takes the values that `prefs.set` takes and refuses
+the others. A menu preference takes the ID of a choice or its label in any case, and `ui.dialog.fields` shows the ID.
+OK checks preferences that are set as a group.
 
-In Export for Screens, `boards` takes one `true` or `false` for each artboard. Setting `boards`, `select` or `range`
-sets the other two, as the controls do: checked artboards `[true, false, true]` give `select: "range"` and
-`range: "1, 3"`. A `range` that does not read stays as given, leaves `boards` as it was, and OK refuses it.
+In Export for Screens, `boards` takes one `true` or `false` for each artboard. The dialog keeps `boards`, `select`,
+and `range` in sync for artboard selections. For example, checked artboards `[true, false, true]` give
+`select: "range"` and `range: "1, 3"`. With Full Document selected, setting `range` leaves `select` as it is, and OK
+does not read the range. With an artboard selection, an invalid `range` stays as given, leaves `boards` as it was,
+and OK refuses it.
 
 When a Preferences button opens Eyedropper, Pathfinder, Perspective Grid, Pixel Snapping or Snap to Glyph Options,
 `ui.inspect` lists the options dialog last in `dialogs`, and `ui.dialog.fields` still shows the Preferences draft.
