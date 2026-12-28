@@ -423,7 +423,7 @@ enum Act {
     Options(String),
 }
 
-/// Draw document variables, data sets and their two-row footer of capture and binding controls.
+/// Draw document variables, data sets and their footer of binding and capture buttons, which wraps to the panel's width.
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let Some(st) = app.session.active() else {
         Text::new(tl!("No document")).shade(Shade::Muted).show(ui);

@@ -200,8 +200,8 @@ fn the_character_and_transform_panels_open_with_two_fields_to_a_line() {
 #[test]
 fn the_glyphs_and_color_effects_panels_open_with_their_buttons_on_one_line() {
     let glyphs = at(type_app(), opening_room("glyphs"), crate::panels::glyphs::show);
-    let (smaller, larger) = (glyphs.rect("Scale down glyphs"), glyphs.rect("Scale up glyphs"));
-    assert!(beside(smaller, larger), "{smaller:?} {larger:?}");
+    let [zoom, smaller, larger] = ["Zoom", "Scale down glyphs", "Scale up glyphs"].map(|name| glyphs.rect(name));
+    assert!(beside(zoom, smaller) && beside(smaller, larger), "{zoom:?} {smaller:?} {larger:?}");
     let effects = at(app(), opening_room("colorEffects"), crate::addons::color::show);
     let [effect, filter, reset] = [tl!("Add as Effect"), tl!("Apply as Filter"), tl!("Reset")].map(|name| effects.rect(name));
     assert!(beside(effect, filter) && beside(filter, reset), "{effect:?} {filter:?} {reset:?}");
@@ -219,15 +219,40 @@ fn the_variables_buttons_fill_each_line_of_the_footer() {
     assert!(beside(first, lock) && beside(lock, capture) && beside(capture, update), "one line: {first:?} {lock:?} {capture:?} {update:?}");
 }
 
-/// The dock leaves the padding of a panel with a frame of its own to that frame, so the panel at its least width has room
-/// for its footer on one line.
-#[test]
-fn the_symbols_footer_stays_on_one_line_in_the_narrowest_window() {
+/// The app's window with `panel` floating in it at the least width, its left edge at [`FLOAT_LEFT`].
+fn floating_narrow(panel: &str) -> Panel {
     let mut window = Panel::new(app(), |app, ui| app.ui(ui));
     window.room(egui::vec2(900.0, 1000.0)).frame();
-    window.app().run("window.panel.float", json!({"panel": "symbols", "x": 60, "y": 90, "width": PANEL_MIN_WIDTH, "height": 400})).unwrap();
+    let place = json!({"panel": panel, "x": FLOAT_LEFT, "y": 90, "width": PANEL_MIN_WIDTH, "height": 400});
+    window.app().run("window.panel.float", place).unwrap();
     window.frame();
     window.frame();
+    window
+}
+
+/// Where [`floating_narrow`] puts the window.
+const FLOAT_LEFT: f32 = 60.0;
+
+#[test]
+fn the_symbols_footer_stays_on_one_line_in_the_narrowest_window() {
+    let window = floating_narrow("symbols");
     let (place, delete) = (window.rect(tl!("Place Symbol Instance")), window.rect(tl!("Delete Symbol")));
     assert!(beside(place, delete), "{place:?} {delete:?}");
+}
+
+/// The dock leaves the padding of a panel with a frame of its own to that frame.
+#[test]
+fn a_framed_panels_footer_ends_one_padding_from_the_windows_edge() {
+    let end = FLOAT_LEFT + PANEL_MIN_WIDTH;
+    for (panel, last) in [
+        ("colorGuide", tl!("Save color group to Swatch panel")),
+        ("graphicStyles", tl!("Delete Graphic Style (Alt-click: without asking)")),
+        ("symbols", tl!("Delete Symbol")),
+        (crate::panels::links::ID, tl!("Edit Original")),
+    ] {
+        let button = floating_narrow(panel).rect(last);
+        let room = end - button.right();
+        // The panel padding is about 10 points.
+        assert!((5.0..15.0).contains(&room), "{panel}: {room} between {button:?} and the edge");
+    }
 }
