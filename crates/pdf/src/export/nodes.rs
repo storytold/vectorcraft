@@ -3159,7 +3159,12 @@ impl Exporter<'_> {
                     pushes += 1;
                 } else if outlines.len() > 1 && self.blends_in_group(s) {
                     // They take the blend mode of the stroke, or of its object, once too.
-                    s.push_group(krilla::blend::GroupOptions { isolated: !overprint.asked(), knockout: false });
+                    if overprint.asked() {
+                        // The inks below stay in a group that does not isolate.
+                        self.push_constant_mask(s, page, 1.0);
+                    } else {
+                        s.push_isolated();
+                    }
                     pushes += 1;
                 }
                 let opacity = if grouped { NormalizedF32::ONE } else { norm(st.opacity) };
@@ -3525,11 +3530,9 @@ fn transparency(s: &mut Surface, symbols: &SymbolBoxes, n: &Node, page: Rect, wh
     }
     let mut isolation = Isolation::None;
     if n.opacity < 1.0 || whole != Whole::No {
-        if whole == Whole::Open {
-            s.push_group(krilla::blend::GroupOptions { isolated: false, knockout: false });
-            pushes += 1;
-        } else if !n.isolate && n.blends_through_in(symbols) {
-            // Not isolated: blending inside reaches the art below the group.
+        if whole == Whole::Open || (!n.isolate && n.blends_through_in(symbols)) {
+            // Not isolated: blending inside reaches the art below the group. The writer's own group
+            // with neither attribute is a plain form, whose parts each take the blend mode.
             let alpha = constant_mask(s, page, n.opacity);
             s.push_mask(alpha);
             pushes += 1;

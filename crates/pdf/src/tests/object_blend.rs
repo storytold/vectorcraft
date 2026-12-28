@@ -50,6 +50,13 @@ fn text(d: &Document) -> String {
     String::from_utf8_lossy(&bytes).replace(' ', "")
 }
 
+/// How many transparency groups of art the file's text `t` has: the isolated ones, and all of them. One
+/// that does not isolate is drawn through a constant alpha mask, whose own group is left out.
+fn groups_of_art(t: &str) -> (usize, usize) {
+    let count = |key: &str| t.matches(key).count();
+    (count("/Itrue"), count("/S/Transparency") - count("/S/Alpha"))
+}
+
 /// An instance of a symbol whose art is `parts`, in place.
 fn instance(d: &mut Document, parts: Vec<Node>) -> Node {
     let art = Node::group(NodeId(0), parts.into_iter().map(Arc::new).collect());
@@ -106,11 +113,8 @@ fn a_fill_with_a_blend_mode_keeps_the_mode_of_its_object() {
 /// is one isolated group, whatever its paints are, unless a blend mode in it reaches the page.
 #[test]
 fn only_an_object_that_paints_several_times_is_a_group() {
-    let stroke = |st: StrokeLayer| {
-        let mut n = square(Paint::None, false);
-        n.appearance.items = vec![AppearanceItem::Stroke(st)];
-        n
-    };
+    // An open path, as a closed one has no arrowheads.
+    let stroke = |st: StrokeLayer| super::stroke::line_doc(st).1;
     let line = StrokeLayer::new(solid(BLUE), 4.0);
     let mut hidden = square(solid(YELLOW), true);
     if let Some(AppearanceItem::Stroke(st)) = hidden.appearance.items.last_mut() {
@@ -146,15 +150,15 @@ fn only_an_object_that_paints_several_times_is_a_group() {
         assert_eq!((t.matches("/Itrue").count(), t.contains("/SMask")), (groups, false), "{what}: {t}");
     }
     let t = text(&over_page(blending_doc, blending, BlendMode::Multiply));
-    assert_eq!((t.matches("/Itrue").count(), t.matches("/S/Transparency").count()), (0, 1), "a symbol of an object that blends: {t}");
+    assert_eq!(groups_of_art(&t), (0, 1), "a symbol of an object that blends: {t}");
 }
 
 /// A line and its separate arrowhead take the stroke's blend mode together. Overprint keeps the
-/// inks below the stroke in the group.
+/// inks below the stroke in the group. The form that sets the overprint around it is a group too.
 #[test]
 fn a_blending_stroke_groups_its_separate_arrowhead() {
     for (blend, overprint, groups, isolated) in
-        [(BlendMode::Normal, false, 0, 0), (BlendMode::Difference, false, 1, 1), (BlendMode::Difference, true, 1, 0)]
+        [(BlendMode::Normal, false, 0, 0), (BlendMode::Difference, false, 1, 1), (BlendMode::Difference, true, 2, 0)]
     {
         let stroke = StrokeLayer {
             blend,
@@ -164,7 +168,7 @@ fn a_blending_stroke_groups_its_separate_arrowhead() {
         };
         let (_, line) = super::stroke::line_doc(stroke);
         let t = text(&over_page(page(), line, BlendMode::Normal));
-        assert_eq!((t.matches("/S/Transparency").count(), t.matches("/Itrue").count()), (groups, isolated), "{blend:?}, overprint {overprint}: {t}");
+        assert_eq!(groups_of_art(&t), (isolated, groups), "{blend:?}, overprint {overprint}: {t}");
         assert_eq!(t.contains("/BM/Difference"), blend == BlendMode::Difference, "{t}");
         assert_eq!(t.contains("/OPtrue"), overprint, "{t}");
     }
@@ -203,7 +207,9 @@ fn letters_of_type_drawn_apart_that_overlap_are_a_group() {
         let style = CharStyle { size: 40.0, fill: solid(YELLOW), leading: Some(leading), ..Default::default() };
         let mut text = TextObject::point(Point::new(20.0, 50.0), letters, style);
         if curved {
-            let path = shapes::ellipse(Rect::new(40.0, 40.0, 60.0, 60.0));
+            // A valley: the letters on its two sides lean into each other.
+            let sides = [Point::new(30.0, 40.0), Point::new(50.0, 60.0), Point::new(70.0, 40.0)];
+            let path = craft_geom::PathData::single(craft_geom::SubPath::polyline(&sides, false));
             (text.kind, text.xf) = (vectorcraft_doc::TextKind::OnPath { path, start: 0.0, end: None }, Affine::IDENTITY);
         }
         let found = isolated_groups(page(), Node::new(NodeId(0), NodeKind::Text(Box::new(text))));
@@ -241,8 +247,8 @@ fn an_object_that_overprints_is_no_isolated_group() {
             n = instance(&mut d, vec![n]);
         }
         let t = text(&over_page(d, n, BlendMode::Difference));
-        assert!(t.contains("/OPtrue") && t.contains("/S/Transparency"), "{t}");
-        assert!(!t.contains("/Itrue"), "in a symbol: {in_symbol}: {t}");
+        assert!(t.contains("/OPtrue"), "{t}");
+        assert_eq!(groups_of_art(&t), (0, 1), "in a symbol: {in_symbol}: {t}");
     }
 }
 
@@ -271,7 +277,7 @@ fn a_blending_object_in_a_blended_placed_document_is_in_no_isolated_group() {
     let mut d = page();
     d.images.insert(placed.key.clone(), blob);
     let t = text(&over_page(d, Node::new(NodeId(0), NodeKind::PlacedDocument(Box::new(placed))), BlendMode::Screen));
-    assert_eq!((t.matches("/Itrue").count(), t.matches("/S/Transparency").count()), (0, 1), "{t}");
+    assert_eq!(groups_of_art(&t), (0, 1), "{t}");
     assert!(t.contains("/BM/Screen") && t.contains("/BM/Multiply"), "{t}");
 }
 

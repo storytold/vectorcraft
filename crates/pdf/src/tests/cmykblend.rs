@@ -586,13 +586,14 @@ fn own_page_group(d: &Document) -> &'static str {
     own_group_in(d, |d| page_file(d, 0))
 }
 
-/// [`own_page_group`] of the file that `write` writes.
+/// [`own_page_group`] of the file that `write` writes. The uses of masks are counted, as a group in the
+/// art that does not isolate shares the mask of the page's group.
 fn own_group_in(d: &Document, write: impl Fn(&Document) -> Vec<u8>) -> &'static str {
     let mut rgb = d.clone();
     rgb.color_mode = ColorMode::Rgb;
     let [own, art] = [write(d), write(&rgb)].map(|file| {
         let t = spaceless(&file);
-        ["/S/Transparency", "/S/Alpha"].map(|key| t.matches(key).count())
+        ["/S/Transparency", "/SMask"].map(|key| t.matches(key).count())
     });
     match (own[0] > art[0], own[1] > art[1]) {
         (false, _) => "none",

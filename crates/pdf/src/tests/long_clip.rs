@@ -587,12 +587,13 @@ fn a_gradient_overprints_in_the_group_of_a_long_path_or_a_screen_object() {
         let id = tiled.layers[0].children().unwrap()[0].id;
         tiled.node_mut(id).unwrap().blend = BlendMode::Screen;
 
-        for (case, mut d, grouped) in [("brush art", brushed, long), ("tiles", tiled, true)] {
+        for (case, mut d, grouped, masks) in [("brush art", brushed, long, 0), ("tiles", tiled, true, 1)] {
             d.color_mode = ColorMode::Cmyk;
             // The group of a page that blends with the paper has a mask of its own.
             d.page_isolate = true;
             let pdf = pdf(&d);
-            assert_eq!(is_masked(&pdf), long, "{case}, {n}");
+            // The mask of the long path, and that of the object's group, which does not isolate.
+            assert_eq!(pdf.replace(' ', "").matches("/S/Alpha").count(), masks + usize::from(long), "{case}, {n}");
             assert_eq!(pdf.contains("[/DeviceN[/Cyan/Magenta]/DeviceCMYK"), grouped, "{case}, {n}");
             assert!(pdf.contains("/ShadingType 2"), "{case}, {n}");
         }
