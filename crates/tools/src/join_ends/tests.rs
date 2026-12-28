@@ -334,6 +334,7 @@ fn a_constrained_pencil_stroke_rejects_off_angle_fallback_ends() {
             assert_eq!(shown, if join { Cursor::Pencil } else { cursor }, "{v}");
             if join {
                 let points = v["points"].as_array().unwrap();
+                assert!(points.len() >= 2, "{v}");
                 assert!(points.iter().all(|p| (p[1].as_f64().unwrap() - 100.0).abs() < 1e-6), "{v}");
             }
         }
@@ -454,7 +455,8 @@ fn the_paintbrush_does_not_brush_a_path_it_continues() {
 #[test]
 fn locked_and_hidden_paths_and_guides_are_left_alone() {
     let (s, p) = (Selection::default(), paint());
-    let changes: [(&str, fn(&mut Node)); 3] = [
+    type Change = fn(&mut Node);
+    let changes: [(&str, Change); _] = [
         ("locked", |n| n.locked = true),
         ("hidden", |n| n.visible = false),
         ("a guide", |n| {

@@ -69,8 +69,8 @@ fn join_tool(s: &mut Session, id: &str) {
 fn a_line_continues_joins_and_closes_paths() {
     let mut s = session();
     let a = open_path(&mut s, "M100 100 L200 100");
-    s.execute("style.strokeWidth", &json!({"width": 7})).unwrap();
     let b = open_path(&mut s, "M300 100 L300 200");
+    s.execute("stroke.set", &json!({"weight": 7})).unwrap();
     let look = s.doc().unwrap().doc.node(a).unwrap().appearance.clone();
     let line = |s: &mut Session, [x1, y1, x2, y2]: [f64; 4]| {
         s.execute("shape.line", &json!({"x1": x1, "y1": y1, "x2": x2, "y2": y2, "join": true})).unwrap()
