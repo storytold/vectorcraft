@@ -527,6 +527,10 @@ fn info_reports_mixed_values_as_null() {
     );
     let one = s.execute("transparency.info", &json!({"id": a.0})).unwrap();
     assert_eq!((one["opacity"].clone(), one["isolate"].clone()), (json!(50.0), json!(true)));
+    let named = s.transparency_info_of(&[a]);
+    assert_eq!((named.ids, named.opacity), (vec![a], Some(50.0)), "the named object alone, with both selected");
+    assert_eq!(s.transparency_info_of(&[a, b]).opacity, None, "their opacities differ");
+    assert_eq!(s.transparency_info_of(&[NodeId(u64::MAX)]).opacity, None, "no such object");
     let i = s.transparency_info();
     assert_eq!((i.opacity, i.blend, i.knockout), (None, Some(vectorcraft_color::BlendMode::Screen), Some(vectorcraft_doc::Knockout::Neutral)));
     s.execute("select.none", &json!({})).unwrap();

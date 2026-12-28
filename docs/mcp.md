@@ -15121,6 +15121,15 @@ and `layerRows`, the rows highlighted in the panel.
   one of those states (an empty list takes every row) and its name holds the search text, or when a row inside it
   stays. A key left out keeps its list. The filter lasts the session and does not change the document, its open rows
   or the selection. `ui.layersFilter` answers `{objects, layers}`.
+- **Opacity in the Layers panel** (control channel and the app's MCP): `ui.layers.showOpacity {on?}` (Show Opacity in
+  the panel's menu, off by default) shows or hides an Opacity slider and number field under the Search All field, and
+  switches them without `on`. It answers `{on}`, and the choice is saved with the panel's options. The control runs
+  `transparency.set` with the `ids` of the highlighted rows, so a layer or group gets the opacity as a whole. A drag or a
+  typed value is one undo step, and the value the objects already have adds none. With no row highlighted it sets the
+  object whose opacity mask is edited, else the targeted or selected art, else the current layer. Rows with different
+  opacities leave the field blank. As for the panel's other commands, a row that the search or the filter leaves out stays
+  highlighted. Locked and hidden objects are left out, and the control is dimmed when nothing else is left to set. The
+  picked points of a highlighted gradient mesh take the opacity in place of the mesh.
 
 These Layers panel commands refuse a string, a number or another value that is not true or false with
 `` `copy` must be true or false ``, naming the key, and leave the document, the selection, the highlighted rows and

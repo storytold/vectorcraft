@@ -2332,19 +2332,32 @@ impl Session {
     /// gradient mesh with points picked, and while the Appearance panel's active item takes the
     /// opacity (outside opacity mask editing).
     pub fn mesh_points_picked(&self) -> Option<Vec<(NodeId, Vec<usize>)>> {
-        if self.tool_mesh_points().is_none() && self.tool_id() != "eyedropper" {
+        if !self.can_pick_mesh_points() {
             return None;
         }
         let st = self.active()?;
         let ids = super::opacitymask::transparency_targets(self, &Value::Null).ok()?;
-        // Only gradient meshes have points to pick: other targets skip reading the tool's options.
-        if ids.is_empty() || !ids.iter().all(|id| matches!(st.doc.node(*id).map(|n| &n.kind), Some(NodeKind::Mesh(_)))) {
-            return None;
-        }
         if st.doc.mask_edit.is_none() && self.appearance_item().is_some() {
             return None;
         }
-        picked_mesh_points_of(self, &ids)
+        self.mesh_points_picked_on(&ids)
+    }
+
+    /// The picked gradient mesh points that `transparency.set` with `ids` fades instead of the objects, whatever is
+    /// selected: `None` unless each of `ids` is a gradient mesh with points picked.
+    pub fn mesh_points_picked_on(&self, ids: &[NodeId]) -> Option<Vec<(NodeId, Vec<usize>)>> {
+        if !self.can_pick_mesh_points() {
+            return None;
+        }
+        let st = self.active()?;
+        // Only gradient meshes have points to pick: other targets skip reading the tool's options.
+        let mesh = |id: &NodeId| matches!(st.doc.node(*id).map(|n| &n.kind), Some(NodeKind::Mesh(_)));
+        if ids.iter().all(mesh) { picked_mesh_points_of(self, ids) } else { None }
+    }
+
+    /// Whether the active tool can hold picked gradient mesh points now.
+    fn can_pick_mesh_points(&self) -> bool {
+        self.tool_mesh_points().is_some() || self.tool_id() == "eyedropper"
     }
 }
 
@@ -2795,10 +2808,11 @@ fn transparency(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "transparency.set";
     let recorded_ids = super::typepath::recorded_targets(s, p, C)?;
     let recorded = recorded_ids.is_some();
-    if recorded && s.doc()?.doc.mask_edit.is_some() {
+    let mask_editing = s.doc()?.doc.mask_edit.is_some();
+    if recorded && mask_editing {
         return Err(bad(C, "a recorded frame edit cannot run while editing an opacity mask"));
     }
-    if s.doc()?.doc.mask_edit.is_none() && (recorded || !super::typepath::targets(s, p)?.is_empty()) {
+    if !mask_editing && (recorded || !super::typepath::targets(s, p)?.is_empty()) {
         for key in p.as_object().into_iter().flat_map(|p| p.keys()) {
             if !(matches!(key.as_str(), "item" | "opacity" | "blend" | "aligned" | "target" | "ids" | "id")
                 || (recorded && key == "recordedTypePath"))
@@ -2851,7 +2865,8 @@ fn transparency(s: &mut Session, p: &Value) -> Result<Value> {
     // An object of a dynamic symbol instance's art selected with Direct Selection: opacity and
     // blend change that object for this instance only. Isolate, knockout and Appearance `item` /
     // `target` stay refused here (they act on the instance or a stack row).
-    if p.get("ids").is_none()
+    if !mask_editing
+        && p.get("ids").is_none()
         && p.get("id").is_none()
         && p.get("item").is_none()
         && let Some((id, path)) = super::brushsym::selected_part(s)?
@@ -2892,8 +2907,7 @@ fn transparency(s: &mut Session, p: &Value) -> Result<Value> {
         return ok();
     }
     super::opacitymask::refuse_symbol_part_unnamed(s, p)?;
-    // While an opacity mask is edited the selection is its art, not the masked object.
-    let editing_mask = p.get("ids").is_none() && p.get("id").is_none() && s.doc()?.doc.mask_edit.is_some();
+    let editing_mask = mask_editing && p.get("ids").is_none() && p.get("id").is_none();
     let mut ids = super::opacitymask::transparency_targets(s, p)?;
     if super::appearance::targets_contents(p)? {
         ids = transparency_contents(s, p, &ids, editing_mask)?;
